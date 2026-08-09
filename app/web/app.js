@@ -22,11 +22,19 @@ const FILLS = {
 };
 const DARK_FILLS = new Set(['ink']);
 
-const THEMES = [
-  { id: 'paper', name: 'Paper',  chip: '#F7F6F3', card: '#FFFFFF' },
-  { id: 'press', name: 'Press',  chip: '#EDE9E1', card: '#FBF9F4' },
-  { id: 'slate', name: 'Slate',  chip: '#16171A', card: '#1E2024' },
-];
+/* Four fonts, one per job.
+ *
+ * ui-serif comes first so the real system serif is used even though macOS
+ * registers it as the private family ".New York", which CSS cannot name.
+ * Bradley Hand over Noteworthy: real letterforms rather than a marker face. */
+const FONTS = {
+  serif: { label: 'Serif',       stack: "ui-serif, 'New York', Georgia, serif" },
+  sans:  { label: 'Sans',        stack: "-apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif" },
+  hand:  { label: 'Handwritten', stack: "'Bradley Hand', Noteworthy, cursive" },
+  mono:  { label: 'Mono',        stack: "ui-monospace, 'SF Mono', Menlo, monospace" },
+};
+
+const FONT_KEYS = Object.keys(FONTS);
 
 const KINDS = [
   ['title',     'Title'],
@@ -44,30 +52,6 @@ const KINDS = [
   ['divider',   'Divider'],
 ];
 
-/* ---------------------------------------------------------------- typography
- *
- * One system. A theme defines typography by ROLE, a board may override those
- * roles, and a component stores only what it personally overrides. Resolution is
- * component → board → theme, so setting "headings are handwritten" once applies
- * everywhere instead of card by card.
- *
- * Fonts are the ones actually present on macOS, checked rather than assumed.
- */
-
-/* Four fonts, one per job.
- *
- * ui-serif comes first so the real system serif is used even though macOS
- * registers it as the private family ".New York", which CSS cannot name.
- * Bradley Hand over Noteworthy: real letterforms rather than a marker face. */
-const FONTS = {
-  serif: { label: 'Serif',       stack: "ui-serif, 'New York', Georgia, serif" },
-  sans:  { label: 'Sans',        stack: "-apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif" },
-  hand:  { label: 'Handwritten', stack: "'Bradley Hand', Noteworthy, cursive" },
-  mono:  { label: 'Mono',        stack: "ui-monospace, 'SF Mono', Menlo, monospace" },
-};
-
-const FONT_KEYS = Object.keys(FONTS);
-
 /** The roles a theme sets type for. Every text-bearing component has one. */
 const ROLES = [
   ['title',     'Title'],
@@ -79,45 +63,12 @@ const ROLES = [
   ['code',      'Code'],
 ];
 
-/* Headings handwritten, everything readable set in New York. Sans stays
-   available but is not used by default anywhere. */
-const THEME_TYPE = {
-  paper: {
-    title:     { family: 'hand',  size: 38, weight: 700, tone: 'ink'  },
-    headline:  { family: 'hand',  size: 24, weight: 700, tone: 'ink'  },
-    text:      { family: 'serif', size: 16, weight: 400, tone: 'ink'  },
-    bullets:   { family: 'serif', size: 16, weight: 400, tone: 'ink'  },
-    toggle:    { family: 'hand',  size: 19, weight: 700, tone: 'ink'  },
-    quote:     { family: 'serif', size: 18, weight: 400, tone: 'soft' },
-    code:      { family: 'mono',  size: 13, weight: 400, tone: 'ink'  },
-    accordion: { family: 'hand',  size: 19, weight: 700, tone: 'ink'  },
-    link:      { family: 'serif', size: 15, weight: 400, tone: 'ink'  },
-    board:     { family: 'serif', size: 15, weight: 400, tone: 'ink'  },
-    image:     { family: 'serif', size: 15, weight: 400, tone: 'ink'  },
-    widget:    { family: 'serif', size: 15, weight: 400, tone: 'ink'  },
-    divider:   { family: 'serif', size: 15, weight: 400, tone: 'ink'  },
-  },
-};
-THEME_TYPE.press = {
-  ...THEME_TYPE.paper,
-  title:    { family: 'serif', size: 40, weight: 700, tone: 'ink' },
-  headline: { family: 'serif', size: 25, weight: 700, tone: 'ink' },
-  toggle:   { family: 'serif', size: 19, weight: 700, tone: 'ink' },
-};
-THEME_TYPE.slate = {
-  ...THEME_TYPE.paper,
-  title:    { family: 'hand',  size: 38, weight: 700, tone: 'ink' },
-  headline: { family: 'hand',  size: 24, weight: 700, tone: 'ink' },
-  text:     { family: 'serif', size: 16, weight: 400, tone: 'ink' },
-};
-
 const TEXT_KINDS = new Set(['title', 'headline', 'text', 'bullets', 'quote', 'code', 'accordion', 'toggle']);
 const isTextKind = k => TEXT_KINDS.has(k);
 
 /** component override → board role override → theme role default. */
 function typeOf(k) {
-  const theme = THEME_TYPE[Atlas.board?.theme] || THEME_TYPE.paper;
-  const role = theme[k.kind] || theme.text;
+  const role = Themes.role(k.kind);
   const board = (Atlas.board?.type || {})[k.kind] || {};
   return {
     family: k.family ?? board.family ?? role.family,
@@ -130,8 +81,7 @@ function typeOf(k) {
 
 /** What this board sets for a role, falling back to the theme. */
 function roleOf(kind) {
-  const theme = THEME_TYPE[Atlas.board?.theme] || THEME_TYPE.paper;
-  return { ...(theme[kind] || theme.text), ...((Atlas.board?.type || {})[kind] || {}) };
+  return { ...Themes.role(kind), ...((Atlas.board?.type || {})[kind] || {}) };
 }
 
 /* Boards written before typography moved into the theme baked these values into
@@ -248,7 +198,7 @@ function starterBoard() {
   const e = newCard({ x: 500, y: 520, chrome: { background: true, border: false, fill: 'ink' },
     components: [{ ...newComponent('headline'), text: 'If you cannot cite it, you cannot claim it.' }] });
   return {
-    id: nid('b'), name: 'Untitled board', theme: 'paper',
+    id: nid('b'), name: 'Untitled board', theme: 'brutalist',
     links: [], arrows: [{ id: nid('a'), from: { cardId: b.id }, to: { cardId: c.id } }],
     cards: [a, b, c, d, e],
   };
@@ -487,7 +437,7 @@ const OPS = {
   setTheme(A, op) {
     const before = A.board.theme;
     A.board.theme = op.theme;
-    document.documentElement.dataset.theme = op.theme;
+    Themes.apply(op.theme);
     return { type: 'setTheme', theme: before };
   },
   setBoard(A, op) {
@@ -525,6 +475,7 @@ async function openBoard(path) {
   board.arrows = board.arrows || [];
   board.links = board.links || [];
   board.type = board.type || {};
+  if (Themes.get(board.theme).id !== board.theme) board.theme = Themes.get(board.theme).id;
   shedLegacyDefaults(board);
   board.name = r.name || board.name;
 
@@ -544,7 +495,7 @@ async function openBoard(path) {
       hydrateHistory(again.history);
     }
   }
-  document.documentElement.dataset.theme = board.theme || 'paper';
+  Themes.apply(board.theme || 'brutalist');
   pendingReflow = true;
   Atlas.emit();
   Store.watch(r.path);
@@ -733,6 +684,9 @@ function tidy() {
 
 // ---------------------------------------------------------------- render
 
+/** Stable hash, so a card's tilt never changes between renders. */
+function hashId(id) { let h = 0; for (let i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) | 0; return Math.abs(h); }
+
 const esc = t => String(t ?? '').replace(/[&<>]/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[m]));
 /** For values going inside a double-quoted HTML attribute. */
 const attrEsc = t => String(t ?? '').replace(/[&<>"]/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[m]));
@@ -811,8 +765,15 @@ function cardHTML(c, nested = false) {
     c.height.mode === 'fixed' ? 'hfixed' : '',
   ].filter(Boolean).join(' ');
 
+  // Placement jitter. Biased away from zero, or half the cards land dead square
+  // and the hand-placed feeling only shows up on some of them.
+  const jit = Themes.active?.jitter || 0;
+  const h = hashId(c.id);
+  const tilt = jit ? (((h & 1) ? 1 : -1) * (0.45 + 0.55 * ((h >> 1) % 1000) / 1000) * jit).toFixed(2) : 0;
+
   const style = [
     nested ? '' : `left:${c.x}px`, nested ? '' : `top:${c.y}px`,
+    tilt ? `transform:rotate(${tilt}deg)` : '',
     `--fill:var(${FILLS[c.chrome.fill] || FILLS.white})`,
     `--stroke:${dark ? 'rgba(255,255,255,.16)' : 'var(--line)'}`,
     c.width.mode === 'fixed' ? `width:${c.width.value}px` : 'width:max-content;max-width:760px',
@@ -878,9 +839,28 @@ function anchorPair(a, b) {
 }
 
 function wirePath(p, q) {
+  const style = Themes.active?.arrows?.style || 'smooth';
+
+  if (style === 'straight') {
+    // An elbow rather than a diagonal: brutalist wants right angles.
+    const horiz = p.dir === 'e' || p.dir === 'w';
+    const mx = horiz ? (p.x + q.x) / 2 : p.x;
+    const my = horiz ? p.y : (p.y + q.y) / 2;
+    return horiz
+      ? `M ${p.x} ${p.y} L ${mx} ${my} L ${mx} ${q.y} L ${q.x} ${q.y}`
+      : `M ${p.x} ${p.y} L ${mx} ${my} L ${q.x} ${my} L ${q.x} ${q.y}`;
+  }
+
   const bend = Math.max(40, Math.min(160, Math.hypot(q.x - p.x, q.y - p.y) * 0.42));
   const off = d => d === 'e' ? [bend, 0] : d === 'w' ? [-bend, 0] : d === 's' ? [0, bend] : [0, -bend];
   const [c1x, c1y] = off(p.dir), [c2x, c2y] = off(q.dir);
+
+  if (style === 'sketch') {
+    // A little wobble, seeded from the endpoints so it holds still.
+    const seed = Math.abs(Math.round(p.x + q.y)) % 13 - 6;
+    return `M ${p.x} ${p.y} C ${p.x + c1x + seed} ${p.y + c1y - seed}, ` +
+           `${q.x + c2x - seed} ${q.y + c2y + seed}, ${q.x} ${q.y}`;
+  }
   return `M ${p.x} ${p.y} C ${p.x + c1x} ${p.y + c1y}, ${q.x + c2x} ${q.y + c2y}, ${q.x} ${q.y}`;
 }
 
@@ -1034,11 +1014,13 @@ function boardPanel() {
   <div class="sec">
     <h3>Theme</h3>
     <div class="themes">
-      ${THEMES.map(t => `<button class="theme ${b.theme === t.id ? 'on' : ''}" data-theme="${t.id}">
-        <span class="chip" style="background:${t.chip}"><i style="background:${t.card};box-shadow:0 0 0 1px rgba(128,128,128,.35)"></i></span>
-        <span>${t.name}</span></button>`).join('')}
+      ${Themes.all.map(t => `<button class="theme ${b.theme === t.id ? 'on' : ''}" data-theme="${esc(t.id)}">
+        <span class="chip" style="${attrEsc(`background:${t.colors.canvas}`)}">
+          <i style="${attrEsc(`background:${t.colors.paper};box-shadow:0 0 0 ${Math.max(t.shape.border,1)}px ${t.colors.line}`)}"></i></span>
+        <span>${esc(t.name)}</span></button>`).join('')}
     </div>
-    <div class="muted" style="margin-top:9px">Every colour and size in Atlas comes from one token file. A theme is that file.</div>
+    <button class="b wide" data-act="revealThemes" style="margin-top:9px">Open the themes folder</button>
+    <div class="muted" style="margin-top:6px">A theme is one JSON file holding colour, shape, surface, motion and typography. Duplicate one to try something; delete it to throw it away.</div>
   </div>
 
   <div class="sec">
@@ -1423,6 +1405,7 @@ const MENU = {
   },
   library: () => showLibrary(),
   present: () => Present.start(),
+  revealThemes: () => Themes.reveal(),
   resetType: () => {
     Atlas.apply({ type: 'setBoard', patch: { type: {} } }, { label: 'Typography' });
     flash("Back to the theme's typography");
@@ -1974,6 +1957,8 @@ async function boot() {
   camera.apply();
 
   settings = await Store.readSettings();
+  await Themes.load();
+  Themes.apply('brutalist');
 
   const lib = await refreshLibrary();
   const boards = flatten(lib?.entries || []).filter(e => e.type === 'board');

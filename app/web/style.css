@@ -30,6 +30,9 @@
   --font-mono:  ui-monospace, "SF Mono", Menlo, monospace;
 
   --r-card: 14px;
+  --border: 1px;
+  --grain: 0;
+  --arrow-w: 1.8;
   --card-pad: 22px;
   --gap: 26px;                /* breathing room reflow keeps between cards */
   --shadow-card: 0 2px 10px rgba(0,0,0,.055);
@@ -37,26 +40,6 @@
   --ease: cubic-bezier(.22,.61,.36,1);
   --t-fast: 110ms;
   --t-base: 200ms;
-}
-
-/* Themes are token overrides, nothing more. */
-:root[data-theme="slate"] {
-  --canvas: #16171A; --canvas-dot: #2C2E33; --paper: #1E2024; --paper-2: #24262B;
-  --line: #33363D; --ink: #ECEBE8; --ink-2: #A8A69F; --ink-3: #78766F;
-  --accent: #7C9CFF; --accent-soft: rgba(124,156,255,.16);
-  --panel: rgba(30,32,36,.86); --panel-line: rgba(255,255,255,.09);
-  --fill-white: #1E2024; --fill-paper: #24262B; --fill-butter: #3B3524;
-  --fill-sky: #1F2A3D; --fill-sage: #1F3029; --fill-blush: #3A2429; --fill-ink: #0E0F11;
-  --shadow-card: 0 2px 12px rgba(0,0,0,.4);
-  --shadow-panel: 0 8px 34px rgba(0,0,0,.5);
-}
-:root[data-theme="press"] {
-  --canvas: #EDE9E1; --canvas-dot: #CFC8BA; --paper: #FBF9F4; --paper-2: #F0EBE1;
-  --line: #DAD2C4; --ink: #241F1A; --ink-2: #5E564B; --ink-3: #8B8274;
-  --accent: #9A4A2E; --accent-soft: rgba(154,74,46,.12);
-  --fill-white: #FBF9F4; --fill-paper: #F0EBE1; --fill-butter: #F3E3B8;
-  --fill-sky: #DCE5E8; --fill-sage: #DDE5D4; --fill-blush: #EFD9D2; --fill-ink: #241F1A;
-  --r-card: 4px;
 }
 
 * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -74,11 +57,41 @@ button { background: none; border: 0; cursor: default; }
 /* ---------------------------------------------------------------- canvas */
 
 #stage { position: fixed; inset: 0; overflow: hidden; }
-#dots {
-  position: absolute; inset: -400px; pointer-events: none;
+/* The canvas surface is a theme decision: dots, graph paper, ruled, or nothing. */
+#dots { position: absolute; inset: -400px; pointer-events: none; }
+:root[data-surface="dots"] #dots {
   background-image: radial-gradient(circle at 1px 1px, var(--canvas-dot) 1.1px, transparent 1.1px);
   background-size: 26px 26px;
 }
+:root[data-surface="graph"] #dots {
+  background-image:
+    linear-gradient(to right, var(--canvas-dot) 1px, transparent 1px),
+    linear-gradient(to bottom, var(--canvas-dot) 1px, transparent 1px);
+  background-size: 26px 26px;
+  opacity: .5;
+}
+:root[data-surface="ruled"] #dots {
+  background-image: linear-gradient(to bottom, var(--canvas-dot) 1px, transparent 1px);
+  background-size: 100% 26px;
+  opacity: .6;
+}
+:root[data-surface="none"] #dots { background: none; }
+
+/* Grain. Cheap, survives compression, and does more for paper than any colour.
+   Drawn once as an SVG turbulence and tiled. */
+#grain {
+  position: fixed; inset: 0; z-index: 1; pointer-events: none;
+  opacity: var(--grain);
+  background-image: url("data:image/svg+xml;utf8,\
+<svg xmlns='http://www.w3.org/2000/svg' width='160' height='160'>\
+<filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.82' numOctaves='3' stitchTiles='stitch'/>\
+<feColorMatrix type='saturate' values='0'/></filter>\
+<rect width='160' height='160' filter='url(%23n)' opacity='.55'/></svg>");
+  background-size: 160px 160px;
+  mix-blend-mode: multiply;
+}
+:root[data-shadow="soft"] .card.bg { box-shadow: var(--shadow-card); }
+:root[data-shadow="hard"] .card.bg { box-shadow: 4px 4px 0 var(--line); }
 #viewport { position: absolute; top: 0; left: 0; transform-origin: 0 0; }
 #stage.panning { cursor: grabbing; }
 
@@ -90,8 +103,8 @@ button { background: none; border: 0; cursor: default; }
   transition: top var(--t-base) var(--ease), left var(--t-base) var(--ease);
 }
 .card.settling { transition: none; }
-.card.bg { background: var(--fill); box-shadow: var(--shadow-card); }
-.card.bd { border: 1px solid var(--stroke); }
+.card.bg { background: var(--fill); }
+.card.bd { border: var(--border) solid var(--stroke); }
 .card.bare { padding: 6px 8px; }
 .card.dark { color: #F6F5F2; --stroke: rgba(255,255,255,.16); }
 .card.dark .cmp.tone-ink    { color: #F6F5F2; }
@@ -102,7 +115,7 @@ button { background: none; border: 0; cursor: default; }
 .card.dark .cmp.divider { background: rgba(255,255,255,.16); }
 .card.dark .cmp.link { border-color: rgba(255,255,255,.18); }
 .card.dark .cmp.link span { color: rgba(246,245,242,.55); }
-.card.sel { outline: 2px solid var(--accent); }
+.card.sel { outline: max(var(--border), 2px) solid var(--accent); outline-offset: 0; }
 .card.hfixed { overflow: hidden; }
 .card.hfixed.clipped::after {
   content: ""; position: absolute; left: 1px; right: 1px; bottom: 1px; height: 42px;
@@ -355,12 +368,12 @@ input.num {
 
 #wires { position: absolute; left: 0; top: 0; width: 1px; height: 1px; overflow: visible; pointer-events: none; }
 .wire {
-  fill: none; stroke: var(--ink-3); stroke-width: 1.8; stroke-linecap: round;
+  fill: none; stroke: var(--ink-2); stroke-width: var(--arrow-w); stroke-linecap: round;
   pointer-events: stroke; cursor: default;
 }
-.wire.on { stroke: var(--accent); stroke-width: 2.4; }
+.wire.on { stroke: var(--accent); stroke-width: calc(var(--arrow-w) + .8); }
 .wire.preview { stroke: var(--accent); stroke-dasharray: 5 4; }
-.wirehead { fill: var(--ink-3); pointer-events: auto; }
+.wirehead { fill: var(--ink-2); pointer-events: auto; }
 .wirehead.on { fill: var(--accent); }
 .wirelabel { fill: var(--ink-2); font: 11px var(--font-sans); text-anchor: middle; }
 
@@ -478,3 +491,24 @@ body.presenting #presentbar:hover { opacity: 1; }
 .rolectl select.b { flex: 1; min-width: 0; height: 26px; font-size: 12px; }
 .rolectl input.num { width: 46px; height: 26px; font-size: 12px; }
 .rolectl select.b[data-role-weight] { flex: 0 0 62px; }
+
+/* Right angles want mitred joins, not rounded ones. */
+:root[data-arrows="straight"] .wire { stroke-linecap: butt; stroke-linejoin: miter; }
+
+/* ---------------------------------------------------------------- rhythm
+ * Spacing inside a card is not uniform. A heading belongs to what follows it,
+ * so it sits closer to it than the gap between unrelated blocks. */
+.cmp + .cmp { margin-top: 14px; }
+.cmp.headline + .cmp, .cmp.title + .cmp, .cmp.toggle + .cmp { margin-top: 8px; }
+.cmp + .cmp.headline, .cmp + .cmp.title { margin-top: 22px; }
+.cmp + .cmp.divider, .cmp.divider + .cmp { margin-top: 10px; }
+.cmp.bullets li + li { margin-top: 5px; }
+
+/* Present: darken the periphery rather than only dimming cards, so the eye has
+   nowhere else to go. */
+#vignette {
+  position: fixed; inset: 0; z-index: 2; pointer-events: none; opacity: 0;
+  transition: opacity var(--t-base) linear;
+  background: radial-gradient(ellipse at center, transparent 42%, rgba(0,0,0,.30) 100%);
+}
+body.presenting #vignette { opacity: 1; }

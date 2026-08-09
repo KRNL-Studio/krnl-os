@@ -449,7 +449,33 @@ because they were defaults rather than decisions.
 Four fonts, one per job: serif, sans, handwritten, mono. Constraint is the
 feature — a board cannot become a font sampler.
 
-### 11.2 The rest
+### 11.2 A theme is a file
+
+Themes are JSON under `~/Atlas/.atlas/themes/`, one file each, seeded on first run
+and never overwritten afterwards: an edited theme belongs to the user and a deleted
+one stays deleted. Duplicating a file is how you try an idea; deleting it is how you
+throw it away.
+
+A theme carries more than colour, because colour is not what makes a canvas look
+designed:
+
+| | |
+|---|---|
+| `colors` | palette, including the card fills |
+| `shape` | radius, border weight, card padding, the gap reflow preserves |
+| `surface` | dots, graph, ruled or nothing |
+| `grain` | paper noise, which survives video compression where shadows do not |
+| `jitter` | degrees of tilt, so notes read as hand-placed |
+| `shadow` | none, soft or hard |
+| `arrows` | straight, smooth or sketch, and stroke weight |
+| `motion` | durations and easing, so a theme has a tempo |
+| `type` | the typography roles above |
+
+**Brutalist is the default.** Not taste: YouTube's encoder mushes hairlines and
+soft shadows, and a moving camera makes them shimmer. Heavy strokes, flat fills and
+high contrast survive the medium the work is actually made for.
+
+### 11.3 The rest
 
 - A theme is a token document: palette, spacing scale, radii, shadows, borders, grid,
   motion curves and durations, plus the typography roles above.

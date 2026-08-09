@@ -35,6 +35,11 @@ enum Lib {
         return u
     }
     static var settings: URL { support.appendingPathComponent("settings.json") }
+    static var themes: URL {
+        let u = support.appendingPathComponent("themes", isDirectory: true)
+        try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
+        return u
+    }
     static var debugLog: URL { support.appendingPathComponent("debug.log") }
 
     /// Small append-only log. Diagnosing a running app through screenshots is
@@ -407,6 +412,32 @@ final class Shell: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNa
             try ([head] + lines).joined(separator: "\n").appending("\n")
                 .write(to: file, atomically: true, encoding: .utf8)
             return ["compacted": dropped]
+
+        case "themes.list":
+            // Themes are files so they can be duplicated, edited and deleted
+            // without touching the app.
+            let items = (try? fm.contentsOfDirectory(at: Lib.themes, includingPropertiesForKeys: nil,
+                                                     options: [.skipsHiddenFiles])) ?? []
+            return items.filter { $0.pathExtension == "json" }
+                        .sorted { $0.lastPathComponent < $1.lastPathComponent }
+                        .compactMap { try? String(contentsOf: $0, encoding: .utf8) }
+
+        case "themes.write":
+            guard let id = p["id"] as? String, let json = p["data"] as? String else { throw Err.bad("bad theme") }
+            let safe = id.replacingOccurrences(of: "/", with: "-")
+            try json.write(to: Lib.themes.appendingPathComponent("\(safe).json"),
+                           atomically: true, encoding: .utf8)
+            return true
+
+        case "themes.delete":
+            guard let id = p["id"] as? String else { throw Err.bad("bad theme") }
+            let safe = id.replacingOccurrences(of: "/", with: "-")
+            try? fm.removeItem(at: Lib.themes.appendingPathComponent("\(safe).json"))
+            return true
+
+        case "themes.reveal":
+            DispatchQueue.main.async { NSWorkspace.shared.activateFileViewerSelecting([Lib.themes]) }
+            return true
 
         case "settings.read":
             return (try? String(contentsOf: Lib.settings, encoding: .utf8)) ?? "{}"
