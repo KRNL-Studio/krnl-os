@@ -120,6 +120,18 @@ final class Shell: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNa
         _ = Lib.root
         buildMenu()
 
+        // Set the Dock tile from our own icns rather than trusting the icon cache
+        // to notice. Installing replaces the bundle in place, and the Dock kept
+        // drawing the grey placeholder from a cache entry it would not give up,
+        // even with the icon correctly registered and every cache cleared. Doing
+        // it here is not a workaround for a broken icon; the icns is fine, and
+        // Finder and Launchpad read it. It is just the one way to be certain the
+        // running app shows the right thing.
+        if let path = Bundle.main.path(forResource: "AppIcon", ofType: "icns"),
+           let icon = NSImage(contentsOfFile: path) {
+            NSApp.applicationIconImage = icon
+        }
+
         let config = WKWebViewConfiguration()
         config.preferences.setValue(true, forKey: "developerExtrasEnabled")
         config.userContentController.add(self, name: "atlas")

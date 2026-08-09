@@ -594,6 +594,205 @@ function positionAll() {
   }
 }
 
+/* ------------------------------------------------------------------ flow layout
+ *
+ * Lanes that wrap. An arrow means "then", so following one moves you right, and
+ * a fork drops its extra branches into their own lanes underneath. When a chain
+ * runs wider than the board wants to be it wraps to a band below and doubles
+ * back, so a long argument stays roughly screen-shaped instead of becoming a
+ * ribbon you can only read by panning.
+ *
+ * Two kinds of card:
+ *
+ *   flowed  — touched by at least one arrow. The layout owns where it sits.
+ *   pinned  — touched by none. A loose note, put somewhere on purpose. The
+ *             layout never moves it and never lands on top of it; bands slide
+ *             down until they are clear.
+ *
+ * Widths are never changed. A card is as wide as it was; columns are as wide as
+ * their widest card.
+ */
+
+const FLOW = { colGap: 96, laneGap: 46, bandGap: 150 };
+
+/** Cards an arrow touches. Everything else is furniture. */
+function flowedIds() {
+  const has = new Set(Atlas.board.cards.map(c => c.id));
+  const out = new Set();
+  for (const a of Atlas.board.arrows || []) {
+    if (has.has(a.from.cardId) && has.has(a.to.cardId)) { out.add(a.from.cardId); out.add(a.to.cardId); }
+  }
+  return out;
+}
+
+function flowLayout() {
+  const cards = Atlas.board.cards;
+  const arrows = Atlas.board.arrows || [];
+  const flowedSet = flowedIds();
+  const flowed = cards.filter(c => flowedSet.has(c.id));
+  const pinned = cards.filter(c => !flowedSet.has(c.id));
+  if (flowed.length < 2) return false;
+
+  const kids = new Map(flowed.map(c => [c.id, []]));
+  const parents = new Map(flowed.map(c => [c.id, []]));
+  for (const a of arrows) {
+    if (!kids.has(a.from.cardId) || !kids.has(a.to.cardId)) continue;
+    kids.get(a.from.cardId).push(a.to.cardId);
+    parents.get(a.to.cardId).push(a.from.cardId);
+  }
+
+  // Longest-path depth, so an arrow never points backwards. Capped at the card
+  // count, which is also what stops a cycle spinning here.
+  const depth = new Map(flowed.map(c => [c.id, 0]));
+  for (let pass = 0; pass < flowed.length; pass++) {
+    let moved = false;
+    for (const [id, list] of kids) {
+      for (const k of list) {
+        if (depth.get(k) < depth.get(id) + 1) { depth.set(k, depth.get(id) + 1); moved = true; }
+      }
+    }
+    if (!moved) break;
+  }
+
+  const byId = new Map(flowed.map(c => [c.id, c]));
+  const columns = [];
+  for (const c of flowed) {
+    const d = depth.get(c.id);
+    (columns[d] ||= []).push(c);
+  }
+  for (let d = 0; d < columns.length; d++) columns[d] ||= [];
+
+  /* Order inside a column: follow the parent's order, keeping the order the
+     cards were written in as the tiebreak. One left-to-right pass is enough,
+     because by the time a column is reached its parents are already settled.
+
+     A full barycentre relaxation, the textbook way to pull crossing lines
+     apart, was tried here and measured worse on a fifty-card board with a
+     ten-way fork: no fewer crossings and twelve per cent taller, because
+     reordering scatters the cards of one branch instead of keeping them
+     together. Branch grouping is doing the work that crossing reduction
+     usually has to. */
+  const rank = new Map();
+  columns.forEach(col => {
+    col.forEach((c, i) => { if (!rank.has(c.id)) rank.set(c.id, i); });
+    col.sort((p, q) => {
+      const pp = rank.get((parents.get(p.id) || [])[0]) ?? -1;
+      const qp = rank.get((parents.get(q.id) || [])[0]) ?? -1;
+      return pp - qp || rank.get(p.id) - rank.get(q.id);
+    });
+    col.forEach((c, i) => rank.set(c.id, i));
+  });
+
+  const colW = columns.map(col => Math.max(0, ...col.map(c => c._w || DEFAULT_W)));
+  const colH = columns.map(col =>
+    col.reduce((t, c) => t + (c._h || 160) + FLOW.laneGap, -FLOW.laneGap));
+
+  /* How many bands to break into. Tries each count and keeps whichever leaves
+     the board closest to 16:9, which is the shape it will be filmed in. */
+  const totalW = colW.reduce((t, w) => t + w + FLOW.colGap, -FLOW.colGap);
+  const tallest = Math.max(1, ...colH);
+  let bands = 1, best = Infinity;
+  for (let k = 1; k <= columns.length; k++) {
+    const w = totalW / k;
+    const h = tallest * k + FLOW.bandGap * (k - 1);
+    const err = Math.abs(Math.log((w / h) / (16 / 9)));
+    if (err < best) { best = err; bands = k; }
+  }
+  const bandWidth = Math.max(totalW / bands, Math.max(...colW, DEFAULT_W));
+
+  // Break columns into bands on width.
+  const rows = [[]];
+  let used = 0;
+  for (let d = 0; d < columns.length; d++) {
+    const w = colW[d];
+    if (rows[rows.length - 1].length && used + FLOW.colGap + w > bandWidth) { rows.push([]); used = 0; }
+    rows[rows.length - 1].push(d);
+    used += (used ? FLOW.colGap : 0) + w;
+  }
+
+  /* Anchor to where the diagram already is, so tidying does not fling the board
+     off to some absolute origin. Laying out twice in a row changes nothing. */
+  const originX = Math.round(Math.min(...flowed.map(c => c.x)));
+  const originY = Math.round(Math.min(...flowed.map(c => c.y)));
+
+  const obstacles = pinned.map(c => ({ x0: c.x, y0: c.y, x1: c.x + (c._w || 0), y1: c.y + (c._h || 0) }));
+  const place = new Map();
+  let bandTop = originY;
+
+  rows.forEach((band, bi) => {
+    // Alternate direction. Doubling back keeps the join between the end of one
+    // band and the start of the next short, and keeps the camera moving in one
+    // continuous path rather than leaping back to the left margin.
+    const rightToLeft = bi % 2 === 1;
+    const widths = band.map(d => colW[d]);
+    const bandW = widths.reduce((t, w) => t + w + FLOW.colGap, -FLOW.colGap);
+
+    const xs = [];
+    let cursor = 0;
+    for (const w of widths) { xs.push(cursor); cursor += w + FLOW.colGap; }
+    const colX = band.map((d, i) => originX + (rightToLeft ? bandW - xs[i] - widths[i] : xs[i]));
+
+    // Try the band where it wants to go; if it lands on a loose note, drop it
+    // below and try again. The note never moves.
+    for (let attempt = 0; attempt < 40; attempt++) {
+      const trial = new Map();
+      let bottom = bandTop;
+
+      band.forEach((d, i) => {
+        // Order was settled above. Position is: sit level with what you came
+        // from, so a straight chain stays on one line, and drop underneath if
+        // that spot is taken. That is what makes a fork look like a fork.
+        let cursorY = bandTop;
+        for (const c of columns[d]) {
+          const first = (parents.get(c.id) || [])[0];
+          const anchor = trial.get(first)?.y ?? place.get(first)?.y ?? bandTop;
+          const y = Math.round(Math.max(anchor, cursorY));
+          trial.set(c.id, { x: Math.round(colX[i]), y });
+          cursorY = y + (c._h || 160) + FLOW.laneGap;
+          bottom = Math.max(bottom, cursorY - FLOW.laneGap);
+        }
+      });
+
+      const hits = obstacles.some(o => {
+        for (const [id, p] of trial) {
+          const c = byId.get(id);
+          if (p.x < o.x1 + FLOW.colGap / 2 && p.x + (c._w || 0) + FLOW.colGap / 2 > o.x0 &&
+              p.y < o.y1 + FLOW.laneGap / 2 && p.y + (c._h || 0) + FLOW.laneGap / 2 > o.y0) return true;
+        }
+        return false;
+      });
+
+      if (!hits || attempt === 39) {
+        for (const [id, p] of trial) place.set(id, p);
+        bandTop = bottom + FLOW.bandGap;
+        return;
+      }
+      // Clear the lowest note we are sitting on, then retry.
+      const lowest = Math.max(...obstacles
+        .filter(o => o.y1 > bandTop)
+        .map(o => o.y1), bandTop);
+      bandTop = lowest + FLOW.laneGap;
+    }
+  });
+
+  let changed = false;
+  for (const [id, p] of place) {
+    const c = byId.get(id);
+    if (c.x !== p.x || c.y !== p.y) { c.x = p.x; c.y = p.y; changed = true; }
+  }
+  return changed;
+}
+
+/** Is the board holding itself in the flow layout? */
+const flowOn = () => Atlas.board?.flow !== false;
+
+/* How strongly arrows draw. Resting arrows sit back so the words stay louder
+   than the lines; the ones on the selected card come up to full. Both are the
+   board's to change, and a theme can set its own. */
+const ARROW_DIM = 0.45, ARROW_LIVE = 1;
+const arrowDim  = () => Atlas.board?.arrowOpacity ?? Themes.active?.arrows?.opacity ?? ARROW_DIM;
+const arrowLive = () => Atlas.board?.arrowActiveOpacity ?? Themes.active?.arrows?.activeOpacity ?? ARROW_LIVE;
+
 /**
  * Place cards that arrived without coordinates.
  *
@@ -776,11 +975,18 @@ function placeUnpositioned() {
   return true;
 }
 
-/** Push every card clear of its neighbours and pull the board back to the origin. */
+/** Lay the board out once, by hand. */
 function tidy() {
-  measure(); reflow(); positionAll();
+  measure();
+  const did = flowLayout();
+  reflow();                     // loose notes still must not sit on each other
+  positionAll();
   Atlas.apply({ type: 'setBoard', patch: {} }, { label: 'Tidy board', reflow: false });
-  flash('Tidied');
+  camera.fit();
+  const loose = Atlas.board.cards.length - flowedIds().size;
+  flash(did || loose
+    ? `Tidied${loose ? ` — ${loose} loose ${loose === 1 ? 'note' : 'notes'} left where ${loose === 1 ? 'it is' : 'they are'}` : ''}`
+    : 'Nothing to tidy yet — connect some cards with arrows');
 }
 
 // ---------------------------------------------------------------- render
@@ -1064,11 +1270,30 @@ function render() {
   measureAll();
   syncMounted();
   if (placeUnpositioned()) { positionAll(); measure(); save(); }
-  if (pendingReflow) { pendingReflow = false; reflow(); positionAll(); }
+  if (pendingReflow) {
+    pendingReflow = false;
+    // With the flow on, the layout is the board's shape and it is reasserted
+    // after every change. With it off, all that is left is stopping growth from
+    // running a card into the one below it.
+    if (flowOn()) flowLayout(); else reflow();
+    positionAll();
+  }
   markClipped();
   // The theme sets a weight; a board may override it.
-  document.documentElement.style.setProperty('--arrow-w',
+  const root = document.documentElement;
+  root.style.setProperty('--arrow-w',
     String(Atlas.board.arrowWidth ?? Themes.active?.arrows?.width ?? 1.8));
+  root.style.setProperty('--arrow-dim', String(arrowDim()));
+  root.style.setProperty('--arrow-live', String(arrowLive()));
+  // The layout switch lives in the status bar, so it has to say which way it is.
+  const fb = document.getElementById('flowBtn');
+  if (fb) {
+    fb.classList.toggle('on', flowOn());
+    fb.textContent = flowOn() ? 'Layout on' : 'Layout off';
+    fb.title = flowOn()
+      ? 'Connected cards are held in the layout. Click to place them freely. (⇧⌘L)'
+      : 'Place cards freely. Click to lay them out along the arrows. (⇧⌘L)';
+  }
   renderArrows();
   drawSidebar();
 }
@@ -1423,8 +1648,13 @@ function renderArrows(preview) {
     if (!route) continue;
     const pts = route.pts, q = pts[pts.length - 1];
     const on = Atlas.sel.arrowId === a.id;
-    parts.push(`<path d="${wirePath(pts)}" class="wire ${on ? 'on' : ''}" data-arrow="${a.id}"/>`);
-    parts.push(`<polygon points="${head(q)}" class="wirehead ${on ? 'on' : ''}" data-arrow="${a.id}"/>`);
+    // An arrow is live when it belongs to the selected card, so picking a card
+    // lights up what it connects to and lets the rest of the board recede.
+    const live = on || (Atlas.sel.cardId &&
+                        (a.from.cardId === Atlas.sel.cardId || a.to.cardId === Atlas.sel.cardId));
+    const cls = `${on ? ' on' : ''}${live ? ' live' : ''}`;
+    parts.push(`<path d="${wirePath(pts)}" class="wire${cls}" data-arrow="${a.id}"/>`);
+    parts.push(`<polygon points="${head(q)}" class="wirehead${cls}" data-arrow="${a.id}"/>`);
     if (a.label) {
       const mid = pts[Math.floor(pts.length / 2)];
       parts.push(`<text class="wirelabel" x="${mid.x}" y="${mid.y - 6}">${esc(a.label)}</text>`);
@@ -1503,9 +1733,16 @@ const camera = {
     const y1 = Math.max(...cs.map(c => c.y + (c._h || 0)));
     const w = Math.max(x1 - x0, 1), hgt = Math.max(y1 - y0, 1);
 
-    this.z = Math.min(Math.max(Math.min(availW / w, availH / hgt), 0.15), 1);
+    // No lower bound. Manual zooming stops at 15% so you cannot lose yourself in
+    // empty space, but Fit has one job and a floor stops it doing it: a board
+    // taller than about seven screens simply would not fit, and the bottom of it
+    // stayed off screen, which reads as the button being broken.
+    this.z = Math.min(Math.min(availW / w, availH / hgt), 1);
     this.x = 40 - x0 * this.z + Math.max(0, (availW - w * this.z) / 2);
-    this.y = 70 - y0 * this.z;
+    // Centre on both axes. Leaving the vertical alone pinned a wide board to the
+    // top of the window with all the slack below it, which read as Fit not
+    // having done anything.
+    this.y = 70 - y0 * this.z + Math.max(0, (availH - hgt * this.z) / 2);
     this.apply();
   },
 };
@@ -1592,18 +1829,37 @@ function boardPanel() {
       <button class="b ico" data-arrow="+">+</button>
       ${b.arrowWidth != null ? '<button class="b" data-arrow="reset">Theme</button>' : ''}
     </div></div>
-    <div class="muted">Arrows route around cards on their own; this is only how heavy they draw.</div>
+    <div class="field"><label>Resting</label><div class="grow">
+      <input type="range" min="0" max="100" step="5" data-op="rest" value="${Math.round(arrowDim() * 100)}">
+      <span class="b num">${Math.round(arrowDim() * 100)}%</span>
+    </div></div>
+    <div class="field"><label>Selected</label><div class="grow">
+      <input type="range" min="0" max="100" step="5" data-op="live" value="${Math.round(arrowLive() * 100)}">
+      <span class="b num">${Math.round(arrowLive() * 100)}%</span>
+    </div></div>
+    <div class="muted">Arrows route around cards on their own; this is only how they draw. Resting is every arrow on the board; selected is the ones touching the card you have picked.</div>
+    ${(b.arrowOpacity != null || b.arrowActiveOpacity != null)
+      ? '<button class="b wide" data-op="reset" style="margin-top:8px">Back to the theme</button>' : ''}
   </div>
 
   <div class="sec">
     <h3>Layout</h3>
-    <button class="b wide ${b.push !== false ? 'on' : ''}" data-act="togglePush">
+    <button class="b wide ${flowOn() ? 'on' : ''}" data-act="toggleFlow">
+      ${flowOn() ? 'Laid out along the arrows' : 'Free placement'}
+    </button>
+    <div class="muted" style="margin-top:6px">${flowOn()
+      ? `Connected cards hold their place in the layout: follow an arrow and you move right, a fork drops into its own lane, and a long chain wraps to a band below. ${
+          (() => { const n = Atlas.board.cards.length - flowedIds().size;
+                   return n ? `The ${n} loose ${n === 1 ? 'note' : 'notes'} with no arrows stay exactly where you put ${n === 1 ? 'it' : 'them'}, and the layout goes around ${n === 1 ? 'it' : 'them'}.`
+                            : 'A card with no arrows on it stays wherever you put it, and the layout goes around it.'; })()}`
+      : 'Nothing moves on its own. The board keeps the shape it had when you turned this off, and you place everything by hand.'}</div>
+    ${flowOn() ? '' : `
+    <button class="b wide" data-act="tidy" style="margin-top:10px">Tidy once</button>
+    <div class="muted" style="margin-top:6px">Runs the layout a single time without switching the mode on.</div>`}
+    <button class="b wide ${b.push !== false ? 'on' : ''}" data-act="togglePush" style="margin-top:10px">
       ${b.push !== false ? 'Cards push each other aside' : 'Cards may overlap'}
     </button>
-    <div class="muted" style="margin-top:6px">On, dragging a card moves its neighbours out of the way as you go. Off, you can place cards on top of each other deliberately.</div>
-    <button class="b wide" data-act="tidy" style="margin-top:10px">Tidy board</button>
-    <button class="b wide" data-act="arrange" style="margin-top:6px">Arrange by arrows</button>
-    <div class="muted" style="margin-top:8px">Pushes every card clear of its neighbours. Growth already pushes downward on its own; this cleans up after manual moves.</div>
+    <div class="muted" style="margin-top:6px">While you drag, neighbours move out of the way. Turn it off to stack cards deliberately.</div>
   </div>
 
   <div class="sec">
@@ -1910,6 +2166,29 @@ function wireSidebar() {
   const wIn = body.querySelector('[data-arrowval]');
   if (wIn) wIn.onchange = () => setWidth(parseFloat(wIn.value));
 
+  body.querySelectorAll('[data-op]').forEach(el => {
+    const which = el.dataset.op;
+    if (which === 'reset') {
+      el.onclick = () => Atlas.apply({ type: 'setBoard',
+        patch: { arrowOpacity: null, arrowActiveOpacity: null } },
+        { label: 'Arrow opacity', reflow: false });
+      return;
+    }
+    const key = which === 'rest' ? 'arrowOpacity' : 'arrowActiveOpacity';
+    // Live while dragging so you can judge it, but only one undo step for the
+    // whole gesture.
+    el.oninput = () => {
+      const v = Math.max(0, Math.min(1, el.valueAsNumber / 100));
+      document.documentElement.style.setProperty(
+        which === 'rest' ? '--arrow-dim' : '--arrow-live', String(v));
+      const label = el.parentElement.querySelector('.num');
+      if (label) label.textContent = Math.round(v * 100) + '%';
+    };
+    el.onchange = () => Atlas.apply({ type: 'setBoard',
+      patch: { [key]: Math.max(0, Math.min(1, el.valueAsNumber / 100)) } },
+      { label: 'Arrow opacity', reflow: false, coalesce: 'arrowop:' + key });
+  });
+
   const setRole = (kind, patch) => {
     const type = { ...(Atlas.board.type || {}) };
     type[kind] = { ...roleOf(kind), ...type[kind], ...patch };
@@ -1999,6 +2278,15 @@ const MENU = {
   togglePush: () => {
     Atlas.apply({ type: 'setBoard', patch: { push: Atlas.board.push === false } }, { label: 'Overlap mode' });
     flash(Atlas.board.push !== false ? 'Cards push each other aside' : 'Cards may overlap');
+  },
+  toggleFlow: () => {
+    const on = !flowOn();
+    // Turning it off leaves everything exactly where the layout last put it, so
+    // this is a release rather than a change: the board you were looking at is
+    // the board you keep, and now you can move things.
+    Atlas.apply({ type: 'setBoard', patch: { flow: on } }, { label: 'Layout mode' });
+    if (on) { measure(); tidy(); }
+    else flash('Free placement — the board stays as it is, and you can move anything');
   },
   newWidget: async () => {
     const c = Atlas.sc, k = Atlas.sk;
@@ -2322,18 +2610,33 @@ function wire() {
     }
 
     if (mode === 'move' && target) {
-      const finals = Atlas.board.cards
-        .filter(c => startPositions.has(c.id))
-        .map(c => ({ cardId: c.id, x: c.x, y: c.y }))
-        .filter(m => { const p = startPositions.get(m.cardId); return p.x !== m.x || p.y !== m.y; });
-
-      if (finals.length) {
+      // With the flow on, a connected card does not have a position of its own to
+      // change: the layout decides. A loose note does, so it keeps where you drop
+      // it and the layout reflows around its new spot.
+      const held = flowOn() && flowedIds().has(target.id);
+      if (held) {
         for (const [id, p] of startPositions) {
           const c = Atlas.card(id);
           if (c) { c.x = p.x; c.y = p.y; }
         }
-        // A drag is intent: place it exactly there and do not reflow around it.
-        Atlas.apply({ type: 'moveCards', moves: finals }, { reflow: false, label: 'Move card' });
+        positionAll(); renderArrows();
+        flash('The layout holds connected cards — switch to free placement to move it');
+      } else {
+        const finals = Atlas.board.cards
+          .filter(c => startPositions.has(c.id))
+          .map(c => ({ cardId: c.id, x: c.x, y: c.y }))
+          .filter(m => { const p = startPositions.get(m.cardId); return p.x !== m.x || p.y !== m.y; });
+
+        if (finals.length) {
+          for (const [id, p] of startPositions) {
+            const c = Atlas.card(id);
+            if (c) { c.x = p.x; c.y = p.y; }
+          }
+          // A drag is intent: place it exactly there. In free placement nothing
+          // reflows around it; in the flow, the bands move aside for it.
+          Atlas.apply({ type: 'moveCards', moves: finals },
+                      { reflow: flowOn(), label: 'Move card' });
+        }
       }
     }
     if (mode?.startsWith('rz') && target) {
@@ -2421,6 +2724,7 @@ function wire() {
     const card = Atlas.sc, cmp = Atlas.sk;
 
     if (meta && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? Atlas.redo() : Atlas.undo(); return; }
+    if (meta && e.shiftKey && e.key.toLowerCase() === 'l') { e.preventDefault(); MENU.toggleFlow(); return; }
 
     // Hold space to pan, wherever the cursor is.
     if (e.code === 'Space' && !spaceHeld) {

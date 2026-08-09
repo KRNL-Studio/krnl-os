@@ -390,11 +390,30 @@ input.num {
   fill: none; stroke: var(--ink-2); stroke-width: var(--arrow-w); stroke-linecap: round;
   pointer-events: stroke; cursor: default;
 }
-.wire.on { stroke: var(--accent); stroke-width: calc(var(--arrow-w) + .8); }
-.wire.preview { stroke: var(--accent); stroke-dasharray: 5 4; }
+/* Arrows sit back until they are the ones you are looking at. A board of fifty
+   cards has sixty lines on it, and at full strength they read louder than the
+   words. Selecting a card brings its own connections up to full. */
+.wire, .wirehead { opacity: var(--arrow-dim); transition: opacity var(--t-fast) var(--ease); }
+.wire.live, .wirehead.live { opacity: var(--arrow-live); }
+.wire.on { stroke: var(--accent); stroke-width: calc(var(--arrow-w) + .8); opacity: var(--arrow-live); }
+.wire.preview { stroke: var(--accent); stroke-dasharray: 5 4; opacity: var(--arrow-live); }
 .wirehead { fill: var(--ink-2); pointer-events: auto; }
-.wirehead.on { fill: var(--accent); }
+.wirehead.on { fill: var(--accent); opacity: var(--arrow-live); }
 .wirelabel { fill: var(--ink-2); font: 11px var(--font-sans); text-anchor: middle; }
+
+/* Sliders, in the theme rather than the browser's blue. */
+.field input[type=range] {
+  flex: 1; min-width: 90px; height: 20px; -webkit-appearance: none; appearance: none;
+  background: transparent; cursor: pointer;
+}
+.field input[type=range]::-webkit-slider-runnable-track {
+  height: 3px; border-radius: 2px; background: var(--line);
+}
+.field input[type=range]::-webkit-slider-thumb {
+  -webkit-appearance: none; appearance: none; margin-top: -6px;
+  width: 15px; height: 15px; border-radius: 50%;
+  background: var(--accent); border: 2px solid var(--paper);
+}
 
 /* connector dots, only on the selected card */
 .dot {
