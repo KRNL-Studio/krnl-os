@@ -1,0 +1,51 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>Atlas — font check</title>
+<style>
+  body { background:#F7F6F3; color:#1B1A19; margin:0; padding:28px 34px;
+         font:14px -apple-system, system-ui, sans-serif; }
+  h1 { font-size:13px; letter-spacing:.08em; text-transform:uppercase; color:#8E8A82; margin:0 0 18px; }
+  .row { display:grid; grid-template-columns:132px 1fr; gap:18px; align-items:baseline;
+         padding:13px 0; border-bottom:1px solid #E5E2DB; }
+  .name { font-size:11.5px; color:#8E8A82; font-variant-numeric:tabular-nums; }
+  .name b { display:block; color:#1B1A19; font-size:12.5px; font-weight:600; }
+  .head { font-size:27px; font-weight:700; letter-spacing:-.01em; }
+  .body { font-size:16px; line-height:1.5; margin-top:5px; max-width:60ch; }
+  section { margin-bottom:30px; }
+</style></head><body>
+
+<section>
+  <h1>Serif — is the system serif actually resolving?</h1>
+  <div class="row"><span class="name"><b>'New York'</b>by family name</span>
+    <div><div class="head" style="font-family:'New York',serif">How retrieval actually works</div>
+    <div class="body" style="font-family:'New York',serif">A card holds components. Whether it shows a background or a border is just a property of the card.</div></div></div>
+  <div class="row"><span class="name"><b>ui-serif</b>the system serif</span>
+    <div><div class="head" style="font-family:ui-serif,serif">How retrieval actually works</div>
+    <div class="body" style="font-family:ui-serif,serif">A card holds components. Whether it shows a background or a border is just a property of the card.</div></div></div>
+  <div class="row"><span class="name"><b>Charter</b></span>
+    <div><div class="head" style="font-family:Charter,serif">How retrieval actually works</div>
+    <div class="body" style="font-family:Charter,serif">A card holds components. Whether it shows a background or a border is just a property of the card.</div></div></div>
+  <div class="row"><span class="name"><b>Georgia</b></span>
+    <div><div class="head" style="font-family:Georgia,serif">How retrieval actually works</div>
+    <div class="body" style="font-family:Georgia,serif">A card holds components. Whether it shows a background or a border is just a property of the card.</div></div></div>
+</section>
+
+<section>
+  <h1>Handwriting — one of these becomes the heading font</h1>
+  <div class="row"><span class="name"><b>Bradley Hand</b></span>
+    <div><div class="head" style="font-family:'Bradley Hand',cursive">How retrieval actually works</div>
+    <div class="body" style="font-family:'Bradley Hand',cursive">One card, many parts — and a second line to judge it at reading size.</div></div></div>
+  <div class="row"><span class="name"><b>Noteworthy</b>current</span>
+    <div><div class="head" style="font-family:Noteworthy,cursive">How retrieval actually works</div>
+    <div class="body" style="font-family:Noteworthy,cursive">One card, many parts — and a second line to judge it at reading size.</div></div></div>
+  <div class="row"><span class="name"><b>Marker Felt</b></span>
+    <div><div class="head" style="font-family:'Marker Felt',cursive">How retrieval actually works</div>
+    <div class="body" style="font-family:'Marker Felt',cursive">One card, many parts — and a second line to judge it at reading size.</div></div></div>
+  <div class="row"><span class="name"><b>Chalkboard SE</b></span>
+    <div><div class="head" style="font-family:'Chalkboard SE',cursive">How retrieval actually works</div>
+    <div class="body" style="font-family:'Chalkboard SE',cursive">One card, many parts — and a second line to judge it at reading size.</div></div></div>
+  <div class="row"><span class="name"><b>Snell Roundhand</b></span>
+    <div><div class="head" style="font-family:'Snell Roundhand',cursive">How retrieval actually works</div>
+    <div class="body" style="font-family:'Snell Roundhand',cursive">One card, many parts — and a second line to judge it at reading size.</div></div></div>
+</section>
+
+</body></html>

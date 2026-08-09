@@ -54,10 +54,15 @@ const KINDS = [
  * Fonts are the ones actually present on macOS, checked rather than assumed.
  */
 
+/* Four fonts, one per job.
+ *
+ * ui-serif comes first so the real system serif is used even though macOS
+ * registers it as the private family ".New York", which CSS cannot name.
+ * Bradley Hand over Noteworthy: real letterforms rather than a marker face. */
 const FONTS = {
-  serif: { label: 'Serif',       stack: "'New York', ui-serif, Georgia, serif" },
+  serif: { label: 'Serif',       stack: "ui-serif, 'New York', Georgia, serif" },
   sans:  { label: 'Sans',        stack: "-apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif" },
-  hand:  { label: 'Handwritten', stack: "Noteworthy, 'Bradley Hand', cursive" },
+  hand:  { label: 'Handwritten', stack: "'Bradley Hand', Noteworthy, cursive" },
   mono:  { label: 'Mono',        stack: "ui-monospace, 'SF Mono', Menlo, monospace" },
 };
 

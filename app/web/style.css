@@ -26,7 +26,7 @@
   --fill-ink:    #2A2926;
 
   --font-sans:  -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif;
-  --font-serif: "New York", ui-serif, Georgia, serif;
+  --font-serif: ui-serif, 'New York', Georgia, serif;
   --font-mono:  ui-monospace, "SF Mono", Menlo, monospace;
 
   --r-card: 14px;
