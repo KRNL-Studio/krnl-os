@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Atlas · control demos</title>
+<link rel="stylesheet" href="tokens.css">
+<style>
+  body { overflow: auto; display: grid; place-items: center; min-height: 100%; padding: 48px 24px; }
+  main { width: min(760px, 100%); }
+  h1 { font-size: 30px; letter-spacing: -.02em; margin-bottom: var(--s-2); }
+  .sub { color: var(--ink-2); margin-bottom: var(--s-6); max-width: 60ch; }
+  .row { display: grid; gap: var(--s-3); }
+  a.card2 {
+    display: block; text-decoration: none; color: inherit;
+    background: var(--paper); border: 1px solid var(--line);
+    border-radius: var(--r-card); padding: var(--s-5);
+    transition: border-color var(--t-fast) linear, transform var(--t-fast) var(--ease);
+  }
+  a.card2:hover { border-color: var(--accent); transform: translateY(-1px); }
+  a.card2 b { display: block; font-size: 17px; margin-bottom: 4px; }
+  a.card2 p { color: var(--ink-2); font-size: var(--t-small); }
+  a.card2 .trade { margin-top: var(--s-3); font-size: var(--t-micro); color: var(--ink-3); }
+  .note { margin-top: var(--s-6); font-size: var(--t-small); color: var(--ink-2); line-height: 1.6; }
+  code { font: 12px ui-monospace, Menlo, monospace; background: var(--paper-2); padding: 1px 5px; border-radius: 4px; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Atlas · three ways the controls could work</h1>
+  <p class="sub">Same board, same model, same control registry. Only the surface that
+  renders the controls differs. Judge them by using them, not by looking at them.</p>
+
+  <div class="row">
+    <a class="card2" href="a-inspector.html">
+      <b>A · Inspector</b>
+      <p>A persistent panel on the right, always present, contents driven by the
+      selection. Plus a floating toolbar above the selected card for the things you
+      reach for constantly. Figma's model.</p>
+      <div class="trade">Discoverable and dense · permanently spends screen width, and sits between you and the board while recording</div>
+    </a>
+
+    <a class="card2" href="b-inplace.html">
+      <b>B · In place</b>
+      <p>Almost no persistent chrome. Handles appear beside each component of the
+      selected card, a <code>+</code> line sits between them, card chrome lives in a
+      pill on the card. Everything else is behind <code>⌘K</code>. Notion's model.</p>
+      <div class="trade">Cleanest canvas, best for recording · you must select something before you can see what applies to it</div>
+    </a>
+
+    <a class="card2" href="c-dock.html">
+      <b>C · Dock</b>
+      <p>One bar at the bottom that morphs with the selection: board tools, then card
+      controls, then component controls, with a breadcrumb telling you where you are.
+      Keynote's model.</p>
+      <div class="trade">Always exactly one place to look · a bar has limited room, and your eye travels between object and controls</div>
+    </a>
+  </div>
+
+  <p class="note">
+    <b>Try in each:</b> click a card, then click again inside it to select one component.
+    Toggle fill and border off to get naked text. Add a component. Reorder and remove one.
+    Drag the right edge to set a fixed width; drag the corner to force a height and watch
+    the card refuse to silently clip. Edit any text directly. <code>⌘Z</code> undoes
+    everything, including typing, because every control emits the same operations an agent
+    would.
+  </p>
+</main>
+</body>
+</html>

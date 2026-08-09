@@ -1,0 +1,193 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Atlas · C — Dock</title>
+<link rel="stylesheet" href="tokens.css">
+<style>
+  /* Direction C: one bar at the bottom that changes with what is selected.
+     Nothing selected shows board tools; a card shows card controls; a component
+     shows component controls. There is always exactly one place to look, and it
+     never covers the board horizontally.
+
+     The trade is that a bar can only hold so much before it needs an overflow,
+     and your eye travels between the object and the controls. */
+
+  #dock {
+    position: fixed; left: 50%; transform: translateX(-50%);
+    bottom: 20px; z-index: 30;
+    display: flex; align-items: center; gap: var(--s-2);
+    padding: 7px 9px; max-width: min(1100px, calc(100vw - 40px));
+    transition: transform var(--t-base) var(--ease-out);
+  }
+  #dock .crumb {
+    display: flex; align-items: center; gap: 6px; padding-right: var(--s-2);
+    font-size: var(--t-micro); color: var(--ink-3); white-space: nowrap;
+  }
+  #dock .crumb b { color: var(--ink); font-weight: 600; font-size: var(--t-small); }
+  #dock .crumb .dot { width: 5px; height: 5px; border-radius: 50%; background: var(--accent); }
+  #dock .sep { width: 1px; height: 24px; background: var(--line); flex: none; }
+  /* A bar has finite room. When the controls outgrow it they scroll, and the
+     fade says so rather than leaving a button looking chopped in half. This is
+     the honest limitation of the single-bar approach, not a bug to hide. */
+  #dock .items {
+    display: flex; align-items: center; gap: 4px; overflow-x: auto;
+    -webkit-mask-image: linear-gradient(90deg, #000 calc(100% - 26px), transparent);
+    mask-image: linear-gradient(90deg, #000 calc(100% - 26px), transparent);
+  }
+  #dock .items::-webkit-scrollbar { height: 0; }
+  #dock .seg { display: flex; gap: 3px; background: rgba(0,0,0,.045); padding: 3px; border-radius: 11px; }
+  #dock .seg .btn { height: 24px; background: none; font-size: var(--t-micro); }
+  #dock .seg .btn.on { background: var(--paper); box-shadow: 0 1px 3px rgba(0,0,0,.1); }
+  #dock .danger { color: #B4342A; }
+  #dock select.btn { padding-right: 6px; }
+
+  /* An always-visible add affordance under the selected card, so building a card
+     up never requires travelling to the dock. */
+  #adder {
+    position: absolute; z-index: 25; display: none;
+    align-items: center; gap: 4px; padding: 3px;
+  }
+  #adder.on { display: flex; }
+  #adder .btn { height: 24px; font-size: var(--t-micro); }
+
+  #dock .zoom { display: flex; align-items: center; gap: 2px; flex: none; }
+  #dock #zoomLabel { font-size: var(--t-micro); width: 40px; text-align: center; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+
+  .rz { position: absolute; z-index: 6; }
+  .rz.e  { top: 12px; bottom: 12px; right: -5px; width: 10px; cursor: ew-resize; }
+  .rz.se { right: -6px; bottom: -6px; width: 14px; height: 14px; cursor: nwse-resize;
+           background: var(--paper); border: 1.5px solid var(--accent); border-radius: 4px; }
+</style>
+</head>
+<body>
+
+<div id="stage">
+  <div id="dots"></div>
+  <div id="viewport"></div>
+  <div id="adder" class="panel chrome-ui"></div>
+</div>
+
+<div id="dock" class="panel chrome-ui"></div>
+
+<script src="core.js"></script>
+<script>
+// ------------------------------------------------------------------ the dock
+//
+// One surface. What it holds is entirely derived from the selection, read off
+// the same registry the other two directions use.
+
+function crumb() {
+  const c = Atlas.selectedCard, k = Atlas.selectedCmp;
+  if (!c) return `<div class="crumb">Board</div>`;
+  const kindLabel = k ? (COMPONENT_KINDS.find(x => x[0] === k.kind)?.[1] || k.kind) : null;
+  return `<div class="crumb"><span class="dot"></span>
+    ${k ? `Card <b>›</b> <b>${kindLabel}</b>` : `<b>Card</b> · ${c.components.length} component${c.components.length === 1 ? '' : 's'}`}
+  </div>`;
+}
+
+function drawDock() {
+  const dock = document.getElementById('dock');
+  const ctrls = controlsFor('dock');
+
+  const html = ctrls.map(c => {
+    switch (c.kind) {
+      case 'toggle':
+        return `<button class="btn ${c._v ? 'on' : ''}" data-ctrl="${c.id}">${c.label}</button>`;
+      case 'swatches':
+        return `<div class="seg">${c.options().map(o =>
+          `<button class="sw ${c._v === o ? 'on' : ''}" data-ctrl="${c.id}" data-v="${o}"
+                   style="width:20px;height:20px;background:${FILLS[o].css}" title="${o}"></button>`).join('')}</div>`;
+      case 'segmented':
+        return `<div class="seg">${c.options().map(([v, label]) =>
+          `<button class="btn ${c._v === v ? 'on' : ''}" data-ctrl="${c.id}" data-v="${v}">${label}</button>`).join('')}</div>`;
+      case 'menu':
+        return `<select class="btn" data-menu="${c.id}"><option value="">+ ${c.label.replace('Add ', '')}</option>
+          ${c.options().map(([v, l]) => `<option value="${v}">${l}</option>`).join('')}</select>`;
+      case 'button':
+        return `<button class="btn ${c.danger ? 'danger' : ''}" data-ctrl="${c.id}">${c.icon ? c.icon + ' ' : ''}${c.label}</button>`;
+      default: return '';
+    }
+  }).join('');
+
+  dock.innerHTML = crumb() + `<div class="sep"></div><div class="items">${html}</div>` +
+    `<div class="sep"></div><div class="zoom">
+       <button class="btn icon" data-z="0.8">−</button>
+       <span id="zoomLabel">${Math.round(camera.z * 100)}%</span>
+       <button class="btn icon" data-z="1.25">+</button>
+     </div>`;
+
+  dock.querySelectorAll('[data-z]').forEach(b => b.onclick = () =>
+    camera.zoomAt(innerWidth / 2, innerHeight / 2, +b.dataset.z));
+
+  dock.querySelectorAll('[data-ctrl]').forEach(b => b.onclick = () => {
+    const c = ctrls.find(x => x.id === b.dataset.ctrl);
+    if (c.kind === 'toggle') runControl(c, !c._v);
+    else if (b.dataset.v !== undefined) runControl(c, b.dataset.v);
+    else runControl(c);
+  });
+  dock.querySelectorAll('[data-menu]').forEach(s => s.onchange = () => {
+    const c = ctrls.find(x => x.id === s.dataset.menu);
+    if (s.value) { runControl(c, s.value); s.value = ''; }
+  });
+}
+
+// ------------------------------------------------------------------ adder under the card
+
+function drawAdder() {
+  const box = document.getElementById('adder');
+  const c = Atlas.selectedCard;
+  if (!c) { box.classList.remove('on'); return; }
+  const el = document.querySelector(`[data-c="${c.id}"]`);
+  if (!el) { box.classList.remove('on'); return; }
+
+  const add = controlsFor('card').find(x => x.id === 'component.add');
+  if (!add) { box.classList.remove('on'); return; }
+
+  const quick = ['headline', 'text', 'bullets', 'image'];
+  box.innerHTML = quick.map(k =>
+    `<button class="btn" data-add="${k}">+ ${COMPONENT_KINDS.find(x => x[0] === k)[1]}</button>`).join('') +
+    `<select class="btn" data-more><option value="">More…</option>
+      ${add.options().filter(([v]) => !quick.includes(v)).map(([v, l]) => `<option value="${v}">${l}</option>`).join('')}
+    </select>`;
+
+  box.querySelectorAll('[data-add]').forEach(b => b.onclick = () => runControl(add, b.dataset.add));
+  box.querySelector('[data-more]').onchange = (e) => { if (e.target.value) runControl(add, e.target.value); };
+
+  const r = el.getBoundingClientRect();
+  box.classList.add('on');
+  box.style.left = Math.max(12, Math.min(r.left, innerWidth - box.offsetWidth - 14)) + 'px';
+  box.style.top = Math.min(r.bottom + 9, innerHeight - 130) + 'px';
+}
+
+// ------------------------------------------------------------------ boot
+
+function drawHandles() {
+  document.querySelectorAll('.rz').forEach(e => e.remove());
+  const c = Atlas.selectedCard;
+  if (!c) return;
+  const el = document.querySelector(`[data-c="${c.id}"]`);
+  if (!el) return;
+  for (const dir of ['e', 'se']) {
+    const h = document.createElement('div');
+    h.className = 'rz'; h.classList.add(dir);
+    h.dataset.resize = c.id; h.dataset.dir = dir;
+    el.appendChild(h);
+  }
+}
+
+function refresh() { render(); drawHandles(); drawDock(); drawAdder(); }
+
+Atlas.on(() => refresh());
+wireCanvas({ onSelect: () => {} });
+camera.x = 120; camera.y = 30; camera.apply();
+refresh();
+switcher('c-');
+addEventListener('resize', () => { drawAdder(); });
+document.getElementById('stage').addEventListener('pointermove', () => {
+  if (Atlas.selectedCard) drawAdder();
+}, { passive: true });
+flash('Direction C · one bar at the bottom, it changes with what you select');
+</script>
+</body>
+</html>

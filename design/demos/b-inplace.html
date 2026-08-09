@@ -1,0 +1,281 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Atlas · B — In place</title>
+<link rel="stylesheet" href="tokens.css">
+<style>
+  /* Direction B: almost no persistent chrome. Editing what is inside a card
+     happens on the card. A handle appears beside each component of the selected
+     card, and a + line sits between them to insert. Card-level chrome lives in a
+     small pill attached to the card. Everything else is in a command palette.
+
+     The canvas stays clean, which matters when the screen is being recorded, at
+     the cost of discoverability: you have to select something before you see the
+     controls that apply to it. */
+
+  /* Sit the handles fully outside the component's left edge, whatever their
+     combined width, rather than at a guessed offset that overlaps the text. */
+  .gutter {
+    position: absolute; right: calc(100% + 10px); top: -3px;
+    display: flex; gap: 2px;
+    opacity: 0; transition: opacity var(--t-fast) linear;
+  }
+  .cmp:hover > .gutter, .cmp.selcmp > .gutter { opacity: 1; }
+  .gutter button {
+    width: 22px; height: 22px; border-radius: 6px; color: var(--ink-3);
+    font-size: 12px; display: flex; align-items: center; justify-content: center;
+  }
+  .gutter button:hover { background: rgba(0,0,0,.07); color: var(--ink); }
+
+  /* insert line between components */
+  .ins {
+    position: absolute; left: 0; right: 0; height: 14px; z-index: 5;
+    display: flex; align-items: center; opacity: 0;
+    transition: opacity var(--t-fast) linear;
+  }
+  .ins:hover { opacity: 1; }
+  .ins::before { content: ""; flex: 1; height: 1.5px; background: var(--accent); border-radius: 2px; }
+  .ins button {
+    position: absolute; left: -26px; width: 20px; height: 20px; border-radius: 50%;
+    background: var(--accent); color: #fff; font-size: 13px; line-height: 1;
+    display: flex; align-items: center; justify-content: center;
+  }
+
+  /* card pill, attached to the card rather than floating over the board */
+  #pill {
+    position: absolute; z-index: 25; display: none; gap: 2px; padding: 3px; align-items: center;
+  }
+  #pill.on { display: flex; }
+  #pill .btn { height: 26px; font-size: var(--t-micro); padding: 0 9px; }
+
+  /* command palette */
+  #pal {
+    position: fixed; inset: 0; z-index: 50; display: none;
+    background: rgba(20,19,18,.22); -webkit-backdrop-filter: blur(2px); backdrop-filter: blur(2px);
+  }
+  #pal.on { display: block; }
+  #palbox {
+    position: absolute; top: 15%; left: 50%; transform: translateX(-50%);
+    width: min(520px, 92vw); padding: 8px; overflow: hidden;
+  }
+  #palin {
+    width: 100%; border: 0; outline: 0; background: none; font: inherit; font-size: 16px;
+    padding: 10px 12px; color: var(--ink);
+  }
+  #pallist { max-height: 320px; overflow-y: auto; margin-top: 4px; }
+  #pallist button {
+    display: flex; width: 100%; align-items: center; gap: 10px; text-align: left;
+    padding: 9px 12px; border-radius: 9px; font-size: var(--t-body);
+  }
+  #pallist button .g { margin-left: auto; font-size: var(--t-micro); color: var(--ink-3); }
+  #pallist button.cur { background: var(--accent-soft); color: var(--accent); }
+  #palhint { padding: 8px 12px 4px; font-size: var(--t-micro); color: var(--ink-3); }
+
+  #kbd {
+    position: fixed; left: 18px; bottom: 18px; z-index: 30;
+    padding: 8px 13px; font-size: var(--t-small); color: var(--ink-2);
+  }
+  #kbd b { font-weight: 600; color: var(--ink); }
+
+  #zoom { position: fixed; right: 18px; bottom: 18px; z-index: 30; display: flex; padding: 4px; gap: 2px; align-items: center; }
+  #zoom #zoomLabel { font-size: var(--t-small); width: 44px; text-align: center; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+
+  .rz { position: absolute; z-index: 6; }
+  .rz.e  { top: 12px; bottom: 12px; right: -5px; width: 10px; cursor: ew-resize; }
+  .rz.se { right: -6px; bottom: -6px; width: 14px; height: 14px; cursor: nwse-resize;
+           background: var(--paper); border: 1.5px solid var(--accent); border-radius: 4px; }
+</style>
+</head>
+<body>
+
+<div id="stage">
+  <div id="dots"></div>
+  <div id="viewport"></div>
+  <div id="pill" class="panel chrome-ui"></div>
+</div>
+
+<div id="kbd" class="panel chrome-ui"><b>⌘K</b> for everything else</div>
+
+<div id="zoom" class="panel chrome-ui">
+  <button class="btn icon" onclick="camera.zoomAt(innerWidth/2,innerHeight/2,.8)">−</button>
+  <span id="zoomLabel">100%</span>
+  <button class="btn icon" onclick="camera.zoomAt(innerWidth/2,innerHeight/2,1.25)">+</button>
+</div>
+
+<div id="pal" class="chrome-ui">
+  <div id="palbox" class="panel">
+    <input id="palin" placeholder="Search controls…" autocomplete="off">
+    <div id="palhint">every control, by name — the same registry the on-card handles use</div>
+    <div id="pallist"></div>
+  </div>
+</div>
+
+<script src="core.js"></script>
+<script>
+// ------------------------------------------------------------------ on-card controls
+//
+// Rendered only for the selected card, so an unselected board is completely
+// clean. Everything here comes from the same registry the palette reads.
+
+function drawInPlace() {
+  const c = Atlas.selectedCard;
+  if (!c) return;
+  const cardEl = document.querySelector(`[data-c="${c.id}"]`);
+  if (!cardEl) return;
+
+  c.components.forEach((k, i) => {
+    const el = cardEl.querySelector(`[data-k="${k.id}"]`);
+    if (!el) return;
+
+    const g = document.createElement('div');
+    g.className = 'gutter chrome-ui';
+    g.innerHTML = `<button data-act="up" title="Move up">↑</button>
+                   <button data-act="down" title="Move down">↓</button>
+                   <button data-act="rm" title="Remove">✕</button>`;
+    g.onpointerdown = e => e.stopPropagation();
+    g.onclick = (e) => {
+      const act = e.target.dataset.act;
+      if (!act) return;
+      Atlas.select(c.id, k.id);
+      const map = { up: 'component.up', down: 'component.down', rm: 'component.remove' };
+      const ctrl = controlsFor('card').find(x => x.id === map[act]);
+      if (ctrl) runControl(ctrl);
+    };
+    el.appendChild(g);
+
+    // insert line after this component
+    const ins = document.createElement('div');
+    ins.className = 'ins chrome-ui';
+    ins.style.bottom = '-13px';
+    ins.innerHTML = `<button title="Insert a component here">+</button>`;
+    ins.onpointerdown = e => e.stopPropagation();
+    ins.onclick = () => { Atlas.select(c.id, k.id); openPalette('add'); };
+    el.appendChild(ins);
+  });
+}
+
+function drawPill() {
+  const pill = document.getElementById('pill');
+  const c = Atlas.selectedCard;
+  if (!c) { pill.classList.remove('on'); return; }
+  const el = document.querySelector(`[data-c="${c.id}"]`);
+  if (!el) { pill.classList.remove('on'); return; }
+
+  const ctrls = controlsFor('card');
+  const fill = ctrls.find(x => x.id === 'chrome.fill');
+
+  pill.innerHTML =
+    ctrls.filter(x => x.kind === 'toggle')
+         .map(x => `<button class="btn ${x._v ? 'on' : ''}" data-ctrl="${x.id}">${x.label}</button>`).join('') +
+    (fill ? fill.options().map(o =>
+      `<button class="sw ${fill._v === o ? 'on' : ''}" data-ctrl="chrome.fill" data-v="${o}"
+               style="width:20px;height:20px;background:${FILLS[o].css}"></button>`).join('') : '') +
+    `<button class="btn" data-more>⋯</button>`;
+
+  pill.querySelectorAll('[data-ctrl]').forEach(b => b.onclick = () => {
+    const x = ctrls.find(y => y.id === b.dataset.ctrl);
+    runControl(x, b.dataset.v !== undefined ? b.dataset.v : !x._v);
+  });
+  pill.querySelector('[data-more]').onclick = () => openPalette('');
+
+  const r = el.getBoundingClientRect();
+  pill.classList.add('on');
+  pill.style.left = Math.min(r.left, innerWidth - pill.offsetWidth - 14) + 'px';
+  pill.style.top = Math.max(12, r.top - pill.offsetHeight - 8) + 'px';
+}
+
+// ------------------------------------------------------------------ palette
+
+let palItems = [], palCur = 0;
+
+function openPalette(seed) {
+  const pal = document.getElementById('pal');
+  pal.classList.add('on');
+  const input = document.getElementById('palin');
+  input.value = seed === 'add' ? 'add ' : '';
+  input.focus();
+  fillPalette();
+}
+function closePalette() { document.getElementById('pal').classList.remove('on'); }
+
+function fillPalette() {
+  const q = document.getElementById('palin').value.trim().toLowerCase();
+  const ctrls = controlsFor('palette');
+
+  palItems = [];
+  for (const c of ctrls) {
+    if (c.kind === 'menu') {
+      for (const [v, label] of c.options()) {
+        palItems.push({ label: `${c.label}: ${label}`, group: c.group, run: () => runControl(c, v) });
+      }
+    } else if (c.kind === 'segmented') {
+      for (const [v, label] of c.options()) {
+        palItems.push({ label: `${c.label}: ${label}`, group: c.group, run: () => runControl(c, v) });
+      }
+    } else if (c.kind === 'toggle') {
+      palItems.push({ label: `${c._v ? 'Hide' : 'Show'} ${c.label.toLowerCase()}`, group: c.group, run: () => runControl(c, !c._v) });
+    } else {
+      palItems.push({ label: c.label, group: c.group, run: () => runControl(c) });
+    }
+  }
+  palItems = palItems.filter(i => i.label.toLowerCase().includes(q.replace(/^add\s*/, '')));
+  palCur = 0;
+  paintPalette();
+}
+
+function paintPalette() {
+  const list = document.getElementById('pallist');
+  list.innerHTML = palItems.length
+    ? palItems.map((i, n) => `<button class="${n === palCur ? 'cur' : ''}" data-i="${n}">${i.label}<span class="g">${i.group}</span></button>`).join('')
+    : `<button style="color:var(--ink-3)">Nothing matches. Select a card first?</button>`;
+  list.querySelectorAll('[data-i]').forEach(b => b.onclick = () => {
+    palItems[+b.dataset.i].run(); closePalette();
+  });
+}
+
+document.getElementById('palin').addEventListener('input', fillPalette);
+document.getElementById('pal').addEventListener('pointerdown', e => {
+  if (e.target.id === 'pal') closePalette();
+});
+addEventListener('keydown', (e) => {
+  const open = document.getElementById('pal').classList.contains('on');
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); open ? closePalette() : openPalette(''); return; }
+  if (!open) return;
+  if (e.key === 'Escape') { e.preventDefault(); closePalette(); }
+  if (e.key === 'ArrowDown') { e.preventDefault(); palCur = Math.min(palCur + 1, palItems.length - 1); paintPalette(); }
+  if (e.key === 'ArrowUp') { e.preventDefault(); palCur = Math.max(palCur - 1, 0); paintPalette(); }
+  if (e.key === 'Enter') { e.preventDefault(); palItems[palCur]?.run(); closePalette(); }
+}, true);
+
+// ------------------------------------------------------------------ boot
+
+function drawHandles() {
+  document.querySelectorAll('.rz').forEach(e => e.remove());
+  const c = Atlas.selectedCard;
+  if (!c) return;
+  const el = document.querySelector(`[data-c="${c.id}"]`);
+  if (!el) return;
+  for (const dir of ['e', 'se']) {
+    const h = document.createElement('div');
+    h.className = 'rz'; h.classList.add(dir);
+    h.dataset.resize = c.id; h.dataset.dir = dir;
+    el.appendChild(h);
+  }
+}
+
+function refresh() { render(); drawInPlace(); drawHandles(); drawPill(); }
+
+Atlas.on(() => refresh());
+wireCanvas({ onSelect: () => {} });
+camera.x = 120; camera.y = 40; camera.apply();
+refresh();
+switcher('b-');
+addEventListener('resize', drawPill);
+document.getElementById('stage').addEventListener('pointermove', () => {
+  if (Atlas.selectedCard) drawPill();
+}, { passive: true });
+flash('Direction B · select a card, then use the handles on it. ⌘K for everything else');
+</script>
+</body>
+</html>

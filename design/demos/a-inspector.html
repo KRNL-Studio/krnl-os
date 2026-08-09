@@ -1,0 +1,202 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Atlas · A — Inspector</title>
+<link rel="stylesheet" href="tokens.css">
+<style>
+  /* Direction A: a persistent inspector on the right, always present, contents
+     driven by the selection. Plus a floating toolbar directly above the selected
+     card for the two or three things you reach for constantly.
+
+     Familiar to anyone who has used Figma. Dense and discoverable, at the cost of
+     permanently spending screen width and putting a panel between you and the
+     board while recording. */
+
+  #inspector {
+    position: fixed; top: 62px; right: 18px; bottom: 18px; width: 258px; z-index: 30;
+    padding: var(--s-4); overflow-y: auto;
+    display: flex; flex-direction: column; gap: var(--s-4);
+  }
+  #inspector .grp { display: flex; flex-direction: column; gap: var(--s-2); }
+  #inspector .grp > .lbl { margin-bottom: 2px; }
+  #inspector .rowwrap { display: flex; flex-wrap: wrap; gap: var(--s-2); }
+  #inspector .empty { font-size: var(--t-small); color: var(--ink-3); line-height: 1.5; }
+  #inspector .seg { display: flex; gap: 3px; background: rgba(0,0,0,.045); padding: 3px; border-radius: 11px; }
+  #inspector .seg .btn { flex: 1; background: none; height: 26px; justify-content: center; }
+  #inspector .seg .btn.on { background: var(--paper); box-shadow: 0 1px 3px rgba(0,0,0,.1); color: var(--ink); }
+  #inspector .wide { width: 100%; justify-content: center; }
+  #inspector .danger { color: #B4342A; }
+
+  #cardbar {
+    position: absolute; z-index: 25; display: none; gap: 3px; padding: 4px;
+    align-items: center;
+  }
+  #cardbar.on { display: flex; }
+  #cardbar .sep { width: 1px; height: 20px; background: var(--line); margin: 0 3px; }
+
+  #zoom { position: fixed; right: 292px; bottom: 18px; z-index: 30; display: flex; padding: 4px; gap: 2px; align-items: center; }
+  #zoom #zoomLabel { font-size: var(--t-small); width: 44px; text-align: center; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+
+  .rz { position: absolute; z-index: 6; }
+  .rz.e  { top: 12px; bottom: 12px; right: -5px; width: 10px; cursor: ew-resize; }
+  .rz.se { right: -6px; bottom: -6px; width: 14px; height: 14px; cursor: nwse-resize;
+           background: var(--paper); border: 1.5px solid var(--accent); border-radius: 4px; }
+</style>
+</head>
+<body>
+
+<div id="stage">
+  <div id="dots"></div>
+  <div id="viewport"></div>
+  <div id="cardbar" class="panel chrome-ui"></div>
+</div>
+
+<div id="inspector" class="panel chrome-ui"></div>
+
+<div id="zoom" class="panel chrome-ui">
+  <button class="btn icon" onclick="camera.zoomAt(innerWidth/2,innerHeight/2,.8)">−</button>
+  <span id="zoomLabel">100%</span>
+  <button class="btn icon" onclick="camera.zoomAt(innerWidth/2,innerHeight/2,1.25)">+</button>
+</div>
+
+<script src="core.js"></script>
+<script>
+// ------------------------------------------------------------------ inspector
+
+function drawInspector() {
+  const host = document.getElementById('inspector');
+  const ctrls = controlsFor('inspector');
+
+  if (!ctrls.length) {
+    host.innerHTML = `<div class="grp"><div class="lbl">Board</div>
+      <div class="empty">Nothing selected. Click a card to edit it, then click again
+      inside it to reach a single component.</div></div>`;
+    return;
+  }
+
+  const groups = [...new Set(ctrls.map(c => c.group))];
+  host.innerHTML = groups.map(g => `
+    <div class="grp">
+      <div class="lbl">${g}</div>
+      ${renderGroup(ctrls.filter(c => c.group === g))}
+    </div>`).join('');
+
+  host.querySelectorAll('[data-ctrl]').forEach(el => {
+    el.onclick = () => {
+      const c = ctrls.find(x => x.id === el.dataset.ctrl);
+      if (c.kind === 'toggle') runControl(c, !c._v);
+      else if (c.kind === 'button') runControl(c);
+      else if (el.dataset.v !== undefined) runControl(c, el.dataset.v);
+    };
+  });
+  host.querySelectorAll('[data-menu]').forEach(el => {
+    el.onchange = () => {
+      const c = ctrls.find(x => x.id === el.dataset.menu);
+      if (el.value) { runControl(c, el.value); el.value = ''; }
+    };
+  });
+}
+
+function renderGroup(list) {
+  return list.map(c => {
+    switch (c.kind) {
+      case 'toggle':
+        return `<button class="btn wide ${c._v ? 'on' : ''}" data-ctrl="${c.id}">${c.label}</button>`;
+      case 'swatches':
+        return `<div class="rowwrap">${c.options().map(o =>
+          `<button class="sw ${c._v === o ? 'on' : ''}" data-ctrl="${c.id}" data-v="${o}"
+                   style="background:${FILLS[o].css}" title="${o}"></button>`).join('')}</div>`;
+      case 'segmented':
+        return `<div class="seg">${c.options().map(([v, label]) =>
+          `<button class="btn ${c._v === v ? 'on' : ''}" data-ctrl="${c.id}" data-v="${v}">${label}</button>`).join('')}</div>`;
+      case 'menu':
+        return `<select class="btn wide" data-menu="${c.id}">
+          <option value="">${c.label}…</option>
+          ${c.options().map(([v, label]) => `<option value="${v}">${label}</option>`).join('')}
+        </select>`;
+      case 'button':
+        return `<button class="btn wide ${c.danger ? 'danger' : ''}" data-ctrl="${c.id}">
+          ${c.icon ? c.icon + ' ' : ''}${c.label}</button>`;
+      default: return '';
+    }
+  }).join('');
+}
+
+// ------------------------------------------------------------------ card toolbar
+// The same registry, filtered to the 'card' surface: what you reach for most.
+
+function drawCardBar() {
+  const bar = document.getElementById('cardbar');
+  const c = Atlas.selectedCard;
+  if (!c) { bar.classList.remove('on'); return; }
+
+  const el = document.querySelector(`[data-c="${c.id}"]`);
+  if (!el) { bar.classList.remove('on'); return; }
+
+  const ctrls = controlsFor('card').filter(x =>
+    ['chrome.background', 'chrome.border', 'component.add',
+     'component.up', 'component.down', 'component.remove', 'card.delete'].includes(x.id));
+
+  bar.innerHTML = ctrls.map((x, i) => {
+    const sep = (x.id === 'component.add' || x.id === 'card.delete') ? '<span class="sep"></span>' : '';
+    if (x.kind === 'menu') {
+      return sep + `<select class="btn" data-menu="${x.id}"><option value="">+ Component</option>
+        ${x.options().map(([v, l]) => `<option value="${v}">${l}</option>`).join('')}</select>`;
+    }
+    if (x.kind === 'toggle') {
+      return sep + `<button class="btn ${x._v ? 'on' : ''}" data-ctrl="${x.id}">${x.label}</button>`;
+    }
+    return sep + `<button class="btn icon" data-ctrl="${x.id}" title="${x.label}">${x.icon || '✕'}</button>`;
+  }).join('');
+
+  bar.querySelectorAll('[data-ctrl]').forEach(b => b.onclick = () => {
+    const x = ctrls.find(y => y.id === b.dataset.ctrl);
+    runControl(x, x.kind === 'toggle' ? !x._v : undefined);
+  });
+  bar.querySelectorAll('[data-menu]').forEach(s => s.onchange = () => {
+    const x = ctrls.find(y => y.id === s.dataset.menu);
+    if (s.value) { runControl(x, s.value); s.value = ''; }
+  });
+
+  const r = el.getBoundingClientRect();
+  bar.classList.add('on');
+  const w = bar.offsetWidth;
+  bar.style.left = Math.max(12, Math.min(innerWidth - w - 288, r.left)) + 'px';
+  bar.style.top = Math.max(58, r.top - bar.offsetHeight - 10) + 'px';
+}
+
+// ------------------------------------------------------------------ resize handles
+
+function drawHandles() {
+  document.querySelectorAll('.rz').forEach(e => e.remove());
+  const c = Atlas.selectedCard;
+  if (!c) return;
+  const el = document.querySelector(`[data-c="${c.id}"]`);
+  if (!el) return;
+  for (const dir of ['e', 'se']) {
+    const h = document.createElement('div');
+    h.className = 'rz ' + dir;
+    h.dataset.resize = c.id;
+    h.dataset.dir = dir;
+    el.appendChild(h);
+  }
+}
+
+// ------------------------------------------------------------------ boot
+
+function refresh() { render(); drawInspector(); drawHandles(); drawCardBar(); }
+
+Atlas.on(() => refresh());
+wireCanvas({ onSelect: () => {} });
+camera.x = 90; camera.y = 40; camera.apply();
+refresh();
+switcher('a-');
+addEventListener('resize', drawCardBar);
+document.getElementById('stage').addEventListener('pointermove', () => {
+  if (Atlas.selectedCard) { drawCardBar(); }
+}, { passive: true });
+flash('Direction A · click a card, then click again inside it to select one component');
+</script>
+</body>
+</html>
