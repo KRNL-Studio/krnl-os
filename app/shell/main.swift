@@ -763,6 +763,9 @@ final class Shell: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNa
         card.addItem(item("Duplicate Card", "d", "duplicate"))
         card.addItem(.separator())
         card.addItem(item("Tidy Board", "t", "tidy", [.command, .shift]))
+        // Not shift-command-L: that is Library, and the menu takes the key
+        // before the web view ever sees it, so a second binding there is dead.
+        card.addItem(item("Layout Along Arrows", "l", "toggleFlow", [.command, .option]))
         cardItem.submenu = card; main.addItem(cardItem)
 
         let viewItem = NSMenuItem(); let view = NSMenu(title: "View")

@@ -2829,7 +2829,8 @@ function wire() {
     const card = Atlas.sc, cmp = Atlas.sk;
 
     if (meta && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? Atlas.redo() : Atlas.undo(); return; }
-    if (meta && e.shiftKey && e.key.toLowerCase() === 'l') { e.preventDefault(); MENU.toggleFlow(); return; }
+    // The layout toggle is a menu item like every other command, so the shortcut
+    // lives there. Binding it here as well only shadowed it.
 
     // Hold space to pan, wherever the cursor is.
     if (e.code === 'Space' && !spaceHeld) {
