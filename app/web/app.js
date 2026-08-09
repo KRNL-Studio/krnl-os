@@ -2522,6 +2522,27 @@ function wire() {
       return;
     }
 
+    /* Toggles and accordions open on press, like every other control here.
+       They used to be handled on click, which never arrived: pressing one
+       selects the card, selecting re-renders it, and the button that was
+       pressed no longer exists by the time the click would have landed on it.
+       Every other control on this card is already handled on pointerdown for
+       the same reason; these two were the ones left behind. */
+    const tog = e.target.closest('[data-toggle]');
+    if (tog && cardEl) {
+      const k = Atlas.component(cardEl.dataset.c, tog.dataset.toggle);
+      if (k) Atlas.apply({ type: 'patchComponent', cardId: cardEl.dataset.c, cmpId: k.id,
+                           patch: { open: !k.open } }, { label: 'Toggle' });
+      return;
+    }
+    const acc = e.target.closest('[data-acc]');
+    if (acc && cardEl && !e.target.hasAttribute('contenteditable')) {
+      const k = Atlas.component(cardEl.dataset.c, acc.dataset.acc);
+      if (k) Atlas.apply({ type: 'patchComponent', cardId: cardEl.dataset.c, cmpId: k.id,
+                           patch: { open: !k.open } }, { label: 'Toggle accordion' });
+      return;
+    }
+
     const pick = e.target.closest('[data-pickimage]');
     if (pick && cardEl) {
       chooseImageFor(cardEl.dataset.c, pick.dataset.pickimage);
@@ -2742,20 +2763,8 @@ function wire() {
   });
   document.addEventListener('blur', () => commitEdit(), true);
 
-  document.addEventListener('click', e => {
-    const tog = e.target.closest('[data-toggle]');
-    if (tog) {
-      const cardId = tog.closest('[data-c]').dataset.c;
-      const k = Atlas.component(cardId, tog.dataset.toggle);
-      if (k) Atlas.apply({ type: 'patchComponent', cardId, cmpId: k.id, patch: { open: !k.open } }, { label: 'Toggle' });
-      return;
-    }
-    const head = e.target.closest('[data-acc]');
-    if (!head || e.target.hasAttribute('contenteditable')) return;
-    const cardId = head.closest('[data-c]').dataset.c;
-    const k = Atlas.component(cardId, head.dataset.acc);
-    Atlas.apply({ type: 'patchComponent', cardId, cmpId: k.id, patch: { open: !k.open } }, { label: 'Toggle accordion' });
-  });
+  // Toggles and accordions are opened on pointerdown, next to every other
+  // control on a card. Nothing is left for click to do.
 
   // Paste an image from the clipboard, or drop files onto the canvas.
   document.addEventListener('paste', async e => {

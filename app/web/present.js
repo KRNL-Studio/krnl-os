@@ -66,41 +66,69 @@ function deriveStops(board) {
 
   const stops = [];
   const seen = new Set();
+  const waiting = new Map(indeg);         // parents still to be shown
 
   const push = (cardIds, extra = {}) =>
     stops.push({ cardIds, reveals: 0, fork: false, ...extra });
 
+  /* A card is ready once every arrow pointing into it has already been shown.
+     Without that rule the first branch out of a fork ran straight through the
+     rejoin and took the whole rest of the board with it: on a seventeen-card
+     board the conclusion landed at stop 15 of 23 and the talk finished on two
+     dead-end branches. A rejoin belongs after the branches, not inside the
+     first one that happens to reach it. */
+  const ready = id => !seen.has(id) && (waiting.get(id) || 0) === 0;
+
   function emit(id) {
-    if (seen.has(id)) return false;
     seen.add(id);
     push([id], { reveals: revealUnits(byId.get(id)).length });
-    return true;
+    for (const k of children.get(id) || []) waiting.set(k, (waiting.get(k) || 0) - 1);
   }
 
-  function walk(id) {
+  /**
+   * Walk from one card as far as the shape allows.
+   *
+   * `inBranch` marks a walk that is inside one arm of a fork. There it will not
+   * step into a card that several arrows point at, because that card is where
+   * the arms come back together and it has to wait for its siblings.
+   */
+  function run(id, inBranch) {
     emit(id);
-    const kids = (children.get(id) || []).filter(k => !seen.has(k));
-    if (kids.length === 0) return;
-    if (kids.length === 1) { walk(kids[0]); return; }
+    for (;;) {
+      let kids = (children.get(id) || []).filter(ready);
+      if (inBranch) kids = kids.filter(k => (indeg.get(k) || 0) <= 1);
+      if (!kids.length) return;
 
-    // A fork: show the shape of the choice before taking it.
-    const forkFrame = [id, ...kids];
-    const forkStop = { cardIds: forkFrame, reveals: 0, fork: true, branchStarts: [] };
-    stops.push(forkStop);
+      if (kids.length === 1) { emit(kids[0]); id = kids[0]; continue; }
 
-    kids.forEach((k, i) => {
-      forkStop.branchStarts.push(stops.length);
-      walk(k);
-      if (i < kids.length - 1) {
-        push(forkFrame, { fork: true, back: true, branchStarts: forkStop.branchStarts });
-      }
-    });
+      // A fork: show the shape of the choice before taking it.
+      const forkFrame = [id, ...kids];
+      const forkStop = { cardIds: forkFrame, reveals: 0, fork: true, branchStarts: [] };
+      stops.push(forkStop);
+      kids.forEach((k, i) => {
+        forkStop.branchStarts.push(stops.length);
+        if (ready(k)) run(k, true);
+        if (i < kids.length - 1) {
+          push(forkFrame, { fork: true, back: true, branchStarts: forkStop.branchStarts });
+        }
+      });
+      return;                             // the rejoin is picked up below
+    }
   }
 
-  const roots = cards.filter(c => indeg.get(c.id) === 0).map(c => c.id).sort(order);
-  for (const r of roots) walk(r);
-  // Anything unreachable (a cycle, or an island) still gets its turn.
-  for (const id of cards.map(c => c.id).sort(order)) walk(id);
+  const byReadingOrder = cards.map(c => c.id).sort(order);
+  while (seen.size < cards.length) {
+    let next = byReadingOrder.find(ready);
+    if (next == null) {
+      // A cycle, or an island nothing points into from outside it. Start with
+      // whatever is closest to being ready so the walk can never stall.
+      const stuck = byReadingOrder.filter(id => !seen.has(id));
+      if (!stuck.length) break;
+      next = stuck.reduce((a, b) => ((waiting.get(a) || 0) <= (waiting.get(b) || 0) ? a : b));
+      waiting.set(next, 0);
+    }
+    run(next, false);
+  }
 
   return stops;
 }
