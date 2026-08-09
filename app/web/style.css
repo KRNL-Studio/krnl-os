@@ -386,7 +386,12 @@ input.num {
 }
 .libcard .acts button:hover { background: var(--accent); color: #fff; border-color: transparent; }
 .libfolders { display: flex; flex-wrap: wrap; gap: 8px; }
-.cmp.image img { display: block; width: 100%; border-radius: 8px; }
+/* A picture takes the theme's corner, not its own. Hardcoded at 8px it sat
+   rounded inside a Brutalist card with square corners, which is exactly where
+   the eye goes. The card's own radius, not a derived one: an image spans the
+   full width inside the padding, so the usual concentric subtraction drives it
+   to nothing and a rounded card ends up holding a hard-cornered picture. */
+.cmp.image img { display: block; width: 100%; border-radius: var(--r-card); }
 
 /* ---------------------------------------------------------------- arrows */
 

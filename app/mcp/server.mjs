@@ -18,7 +18,7 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { randomUUID } from 'node:crypto';
+import { randomUUID, createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
 
 const LIB = process.env.ATLAS_LIBRARY || path.join(os.homedir(), 'Atlas');
@@ -71,6 +71,42 @@ function resolveBoard(nameOrPath) {
 const readBoard = dir => JSON.parse(fs.readFileSync(path.join(dir, 'board.json'), 'utf8'));
 const writeBoard = (dir, b) => fs.writeFileSync(path.join(dir, 'board.json'), JSON.stringify(b, null, 2));
 
+/* Put a picture into a board and return the name an image component refers to.
+ *
+ * Without this an agent could add an image component but never fill it: the only
+ * writer was the app's own file picker, so a board built entirely by an agent
+ * could not contain a single picture. Same convention as the app uses, content
+ * hash for the name, so writing the same file twice costs nothing and never
+ * makes a second copy. */
+function addMedia(dir, { file, data, ext }) {
+  const buf = file ? fs.readFileSync(file) : Buffer.from(data, 'base64');
+  const e = (ext || (file ? path.extname(file).slice(1) : 'png') || 'png').toLowerCase();
+  const digest = createHash('sha256').update(buf).digest('hex');
+  const name = `${digest}.${e}`;
+  const mediaDir = path.join(dir, 'media');
+  fs.mkdirSync(mediaDir, { recursive: true });
+  const dest = path.join(mediaDir, name);
+  if (!fs.existsSync(dest)) fs.writeFileSync(dest, buf);
+  return { name, bytes: buf.length };
+}
+
+/** Swap every `file` an image component carried for a stored media name. */
+function ingestMedia(dir, cards) {
+  let n = 0;
+  const walk = list => {
+    for (const k of list || []) {
+      if (k._file) {
+        try { k.media = addMedia(dir, { file: k._file }).name; n++; }
+        catch (e) { throw new Error(`could not read image ${k._file}: ${e.message}`); }
+        delete k._file;
+      }
+      if (k.children) walk(k.children);
+    }
+  };
+  for (const c of cards) { walk(c.components); (c.children || []).forEach(ch => walk(ch.components)); }
+  return n;
+}
+
 function readHistory(dir) {
   const f = path.join(dir, 'history.jsonl');
   if (!fs.existsSync(f)) return [];
@@ -103,7 +139,14 @@ function makeComponent(spec) {
   if (spec.reveal !== undefined) base.reveal = spec.reveal;
 
   if (kind === 'bullets') base.items = spec.items || [];
-  else if (kind === 'image') base.media = spec.media || null;
+  else if (kind === 'image') {
+    base.media = spec.media || null;
+    // A path is carried through and swapped for a stored name once the board
+    // directory is known. Without it, building a board with pictures took three
+    // round trips — make the board, add the media, then edit the cards — because
+    // the media has nowhere to live until the board exists.
+    if (spec.file) base._file = spec.file;
+  }
   else if (kind === 'link') { base.title = spec.title || spec.text || 'Link'; base.host = spec.host || ''; }
   else if (kind === 'accordion') { base.text = spec.text || ''; base.body = spec.body || ''; base.open = false; }
   else if (kind === 'toggle') {
@@ -263,6 +306,8 @@ const CARD_SCHEMA = {
                   description: 'A toggle is a collapsible heading that holds other components in its children.' },
           text: { type: 'string' },
           items: { type: 'array', items: { type: 'string' }, description: 'Lines of a bullet list. These reveal one at a time when presenting.' },
+          media: { type: 'string', description: 'For kind "image": the name returned by atlas_add_image.' },
+          file: { type: 'string', description: 'For kind "image": an absolute path to a picture on disk. Simplest way to include images — the board stores a copy itself, so a board with pictures can be made in one call.' },
           body: { type: 'string', description: 'Hidden content of an accordion.' },
           children: { type: 'array', items: { type: 'object' },
                       description: 'Components inside a toggle. Same shape as any component.' },
@@ -294,14 +339,33 @@ const TOOLS = [
       properties: {
         name: { type: 'string' },
         folder: { type: 'string', description: 'Folder inside the library, created if missing.' },
-        theme: { type: 'string', enum: ['paper', 'press', 'slate'],
-                 description: 'Sets colour and typography for the whole board. Do not set fonts per component.' },
+        theme: { type: 'string', enum: ['brutalist', 'paper', 'editorial', 'marker'],
+                 description: 'Sets colour and typography for the whole board. Do not set fonts per component. ' +
+                              'brutalist is flat and heavy, paper is warm and hand-placed, editorial is hairlines ' +
+                              'and whitespace, marker is drawn rather than printed.' },
         cards: { type: 'array', items: CARD_SCHEMA },
         links: { type: 'array', description: 'Pairs of card ids, [from, to]. These become arrows and set the order the camera walks.',
                  items: { type: 'array', items: { type: 'string' } } },
         open: { type: 'boolean', description: 'Open it in Atlas when done. Defaults to true.' },
       },
       required: ['name', 'cards'],
+    },
+  },
+  {
+    name: 'atlas_add_image',
+    description:
+      'Put a picture into a board and get back the name to use as an image component\'s "media". ' +
+      'Give it a file on disk, or raw base64. Do this first, then add a card with ' +
+      '{kind:"image", media:"<the name returned>"}. Writing the same picture twice is free and ' +
+      'makes no second copy.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        board: { type: 'string', description: 'Board name or path. Defaults to the most recent.' },
+        file: { type: 'string', description: 'Absolute path to an image on disk.' },
+        data: { type: 'string', description: 'Base64 image bytes, if you have no file.' },
+        ext: { type: 'string', description: 'png, jpg, gif, webp. Inferred from the file when not given.' },
+      },
     },
   },
   {
@@ -362,6 +426,14 @@ const TOOLS = [
 
 function call(name, args) {
   switch (name) {
+    case 'atlas_add_image': {
+      if (!args.file && !args.data) throw new Error('give either file or data');
+      const dir = resolveBoard(args.board);
+      const { name: media, bytes } = addMedia(dir, args);
+      return `${media}\n${(bytes / 1024).toFixed(0)}KB, stored in ${path.basename(dir)}/media/.\n` +
+             `Use it as: {"kind":"image","media":"${media}"}`;
+    }
+
     case 'atlas_list_boards': {
       const all = listBoards();
       if (!all.length) return 'No boards yet.';
@@ -383,11 +455,14 @@ function call(name, args) {
 
       const key = new Map();
       const ops = [];
+      const made = [];
       for (const spec of args.cards || []) {
         const card = makeCard(spec);
         key.set(spec.id, card.id);
+        made.push(card);
         ops.push({ type: 'createCard', card });
       }
+      const pics = ingestMedia(dir, made);
       for (const [a, b] of args.links || []) {
         const from = key.get(a), to = key.get(b);
         if (from && to) ops.push({ type: 'createArrow', arrow: { id: uid('a'), from: { cardId: from }, to: { cardId: to } } });
@@ -395,7 +470,8 @@ function call(name, args) {
       fs.writeFileSync(path.join(dir, 'history.jsonl'), '');
       commit(dir, board, ops, 'Agent created the board');
       if (args.open !== false) openInApp(dir);
-      return `Created "${board.name}" with ${args.cards?.length || 0} cards and ${(args.links || []).length} arrows.\n${dir}\n` +
+      return `Created "${board.name}" with ${args.cards?.length || 0} cards, ${(args.links || []).length} arrows` +
+             `${pics ? ` and ${pics} image${pics === 1 ? '' : 's'}` : ''}.\n${dir}\n` +
              `Layout is assigned by the app when it opens the board.`;
     }
 
@@ -429,11 +505,14 @@ function call(name, args) {
       const board = readBoard(dir);
       const key = new Map();
       const ops = [];
+      const made = [];
       for (const spec of args.cards || []) {
         const card = makeCard(spec);
         key.set(spec.id, card.id);
+        made.push(card);
         ops.push({ type: 'createCard', card });
       }
+      ingestMedia(dir, made);
       for (const [a, b] of args.links || []) {
         const from = key.get(a) || a, to = key.get(b) || b;
         ops.push({ type: 'createArrow', arrow: { id: uid('a'), from: { cardId: from }, to: { cardId: to } } });
