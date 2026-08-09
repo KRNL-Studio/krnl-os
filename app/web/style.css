@@ -115,6 +115,11 @@ body.dragging .card { transition: none; }
 .card.dark .cmp.divider { background: rgba(255,255,255,.16); }
 .card.dark .cmp.link { border-color: rgba(255,255,255,.18); }
 .card.dark .cmp.link span { color: rgba(246,245,242,.55); }
+/* Until a card is selected it behaves as one object: an arrow cursor over all of
+   it, and dragging across it moves the card instead of highlighting a sentence.
+   Its text is not editable yet, so there is no caret to land in either. */
+.card:not(.sel) { user-select: none; -webkit-user-select: none; cursor: default; }
+
 /* The selected card carries controls that hang outside its edges, so it has to
    sit above its neighbours or they paint over them. */
 .card.sel { outline: max(var(--border), 2px) solid var(--accent); outline-offset: 0; z-index: 5; }
@@ -392,13 +397,21 @@ input.num {
 }
 /* Arrows sit back until they are the ones you are looking at. A board of fifty
    cards has sixty lines on it, and at full strength they read louder than the
-   words. Selecting a card brings its own connections up to full. */
-.wire, .wirehead { opacity: var(--arrow-dim); transition: opacity var(--t-fast) var(--ease); }
-.wire.live, .wirehead.live { opacity: var(--arrow-live); }
-.wire.on { stroke: var(--accent); stroke-width: calc(var(--arrow-w) + .8); opacity: var(--arrow-live); }
-.wire.preview { stroke: var(--accent); stroke-dasharray: 5 4; opacity: var(--arrow-live); }
+   words. Selecting a card brings its own connections up to full.
+ *
+ * The opacity belongs to the group, never to the individual arrow. Faded one by
+ * one, arrows sharing a lane composite with each other and the lane goes darker
+ * with every arrow in it — three at 45% render darker than one at 85% — so a
+ * well-used trunk looked like a heavier, misplaced line even though the routing
+ * underneath was exact. A group is rendered once and faded once, so thirteen
+ * arrows down one lane look exactly like one. */
+#wires .lane { transition: opacity var(--t-fast) var(--ease); }
+#wires .lane.rest { opacity: var(--arrow-dim); }
+#wires .lane.live { opacity: var(--arrow-live); }
+.wire.on { stroke: var(--accent); stroke-width: calc(var(--arrow-w) + .8); }
+.wire.preview { stroke: var(--accent); stroke-dasharray: 5 4; }
 .wirehead { fill: var(--ink-2); pointer-events: auto; }
-.wirehead.on { fill: var(--accent); opacity: var(--arrow-live); }
+.wirehead.on { fill: var(--accent); }
 .wirelabel { fill: var(--ink-2); font: 11px var(--font-sans); text-anchor: middle; }
 
 /* Sliders, in the theme rather than the browser's blue. */
@@ -445,7 +458,9 @@ body.presenting .card.sel { outline: none; }
 .card.unseen { opacity: 0; transform: translateY(10px); pointer-events: none; }
 .card.lift { transform: scale(1.012); box-shadow: 0 22px 60px rgba(0,0,0,.14); z-index: 3; }
 .card.dark.lift { box-shadow: 0 22px 60px rgba(0,0,0,.4); }
-body.presenting #wires .wire { opacity: .5; }
+/* Presenting used to force arrows to 50%. Now that the weight of the arrows is
+   yours to set, overriding it on the one screen you actually film would be the
+   wrong way round: the board presents at the strength you chose for it. */
 
 .hidden-unit { opacity: 0 !important; transform: translateY(6px); pointer-events: none; }
 .cmp, .cmp li { transition: opacity var(--t-base) linear, transform var(--t-base) var(--ease); }

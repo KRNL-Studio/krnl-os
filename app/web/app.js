@@ -142,13 +142,6 @@ function newComponent(kind) {
     case 'code':      return { ...base, text: 'code goes here' };
     case 'image':     return { ...base };
     case 'link':      return { ...base, title: 'A page worth showing', host: 'example.com' };
-    case 'toggle':
-      return `<div ${attr.replace('class="cmp', `class="cmp${k.open ? ' open' : ''}`)}>
-        <div class="thead"><button class="tchev" data-toggle="${k.id}">▶</button><span contenteditable data-edit="text">${esc(k.text)}</span></div>
-        <div class="tbody"><div class="tinner">
-          ${(k.children || []).map(child => componentHTML(child, selectedId === child.id, selectedId)).join('')
-            || '<div class="tempty">Nothing inside yet</div>'}
-        </div></div>${grip}</div>`;
     case 'accordion': return { ...base, text: 'Reveal on cue', body: 'Beats can open this, and so can a click.', open: false };
     case 'board':     return { ...base, boardId: null, boardName: 'Pick a board' };
     case 'widget':    return { ...base, file: null, height: 260 };
@@ -1083,19 +1076,27 @@ function typeStyle(k) {
          `line-height:${big ? 1.16 : 1.5};letter-spacing:${big ? '-.015em' : '0'}`;
 }
 
-function componentHTML(k, selected, selectedId) {
+/* `editable` is the card's, not the component's. Text on an unselected card is
+   not editable at all, so the pointer stays an arrow, the first click lands on
+   the card rather than dropping a caret into a sentence, and the card can be
+   dragged by its writing like any other part of it. Select it and the words
+   become words again. The order was always the intent — the panel has said
+   "click a card, then click again inside it" from the start — but permanently
+   editable text meant the very first click skipped the card entirely. */
+function componentHTML(k, selected, selectedId, editable = false) {
   const cls = ['cmp', k.kind, 'tone-' + typeOf(k).tone, selected ? 'selcmp' : ''].filter(Boolean).join(' ');
   const attr = `class="${cls}" data-k="${k.id}" style="${attrEsc(typeStyle(k))}"`;
+  const ce = editable ? 'contenteditable' : '';
   const grip = `<span class="grip">
       <button class="draghandle" data-dragcmp="${k.id}" title="Drag to move">⠿</button>
       <button data-act="rm" title="Remove">✕</button></span>`;
 
   switch (k.kind) {
     case 'title': case 'headline': case 'text': case 'quote': case 'code':
-      return `<div ${attr}><span contenteditable data-edit="text">${esc(k.text)}</span>${grip}</div>`;
+      return `<div ${attr}><span ${ce} data-edit="text">${esc(k.text)}</span>${grip}</div>`;
     case 'bullets':
       return `<div ${attr}><ul>${k.items.map((it, i) =>
-        `<li><span contenteditable data-edit="items.${i}">${esc(it)}</span></li>`).join('')}</ul>${grip}</div>`;
+        `<li><span ${ce} data-edit="items.${i}">${esc(it)}</span></li>`).join('')}</ul>${grip}</div>`;
     case 'image': {
       const src = Store.mediaSrc(k.media);
       return `<div ${attr}>${src
@@ -1126,14 +1127,14 @@ function componentHTML(k, selected, selectedId) {
     }
     case 'toggle':
       return `<div ${attr.replace('class="cmp', `class="cmp${k.open ? ' open' : ''}`)}>
-        <div class="thead"><button class="tchev" data-toggle="${k.id}">▶</button><span contenteditable data-edit="text">${esc(k.text)}</span></div>
+        <div class="thead"><button class="tchev" data-toggle="${k.id}">▶</button><span ${ce} data-edit="text">${esc(k.text)}</span></div>
         <div class="tbody"><div class="tinner">
-          ${(k.children || []).map(child => componentHTML(child, selectedId === child.id, selectedId)).join('')
+          ${(k.children || []).map(child => componentHTML(child, selectedId === child.id, selectedId, editable)).join('')
             || '<div class="tempty">Nothing inside yet</div>'}
         </div></div>${grip}</div>`;
     case 'accordion':
       return `<div ${attr.replace('class="cmp', `class="cmp${k.open ? ' open' : ''}`)}>
-        <div class="head" data-acc="${k.id}"><span class="chev">▶</span><span contenteditable data-edit="text">${esc(k.text)}</span></div>
+        <div class="head" data-acc="${k.id}"><span class="chev">▶</span><span ${ce} data-edit="text">${esc(k.text)}</span></div>
         <div class="body"><div><p>${esc(k.body)}</p></div></div>${grip}</div>`;
     default: return '';
   }
@@ -1182,7 +1183,7 @@ function cardHTML(c, nested = false) {
     : '';
 
   return `<div id="${c.id}" class="${cls}" data-c="${c.id}" style="${style}">
-    ${c.components.map(k => componentHTML(k, selected && Atlas.sel.cmpId === k.id, selected ? Atlas.sel.cmpId : null)).join('')}
+    ${c.components.map(k => componentHTML(k, selected && Atlas.sel.cmpId === k.id, selected ? Atlas.sel.cmpId : null, selected)).join('')}
     ${kids}${adder}${handles}
   </div>`;
 }
@@ -1714,7 +1715,9 @@ function renderArrows(preview) {
   const svg = document.getElementById('wires');
   if (!svg) return;
   const arrows = Atlas.board.arrows || [];
-  const parts = [];
+  // Two groups, each faded as a whole. Which group an arrow is in is the only
+  // thing that decides how strongly it draws.
+  const rest = [], live = [];
 
   const cards = Atlas.board.cards;
   for (const a of arrows) {
@@ -1726,22 +1729,24 @@ function renderArrows(preview) {
     const on = Atlas.sel.arrowId === a.id;
     // An arrow is live when it belongs to the selected card, so picking a card
     // lights up what it connects to and lets the rest of the board recede.
-    const live = on || (Atlas.sel.cardId &&
-                        (a.from.cardId === Atlas.sel.cardId || a.to.cardId === Atlas.sel.cardId));
-    const cls = `${on ? ' on' : ''}${live ? ' live' : ''}`;
-    parts.push(`<path d="${wirePath(pts)}" class="wire${cls}" data-arrow="${a.id}"/>`);
-    parts.push(`<polygon points="${head(q)}" class="wirehead${cls}" data-arrow="${a.id}"/>`);
+    const isLive = on || (Atlas.sel.cardId &&
+                          (a.from.cardId === Atlas.sel.cardId || a.to.cardId === Atlas.sel.cardId));
+    const into = isLive ? live : rest;
+    const cls = on ? ' on' : '';
+    into.push(`<path d="${wirePath(pts)}" class="wire${cls}" data-arrow="${a.id}"/>`);
+    into.push(`<polygon points="${head(q)}" class="wirehead${cls}" data-arrow="${a.id}"/>`);
     if (a.label) {
       const mid = pts[Math.floor(pts.length / 2)];
-      parts.push(`<text class="wirelabel" x="${mid.x}" y="${mid.y - 6}">${esc(a.label)}</text>`);
+      into.push(`<text class="wirelabel" x="${mid.x}" y="${mid.y - 6}">${esc(a.label)}</text>`);
     }
   }
 
   if (preview) {
-    parts.push(`<path d="M ${preview.x0} ${preview.y0} L ${preview.x1} ${preview.y1}" class="wire preview"/>`);
+    live.push(`<path d="M ${preview.x0} ${preview.y0} L ${preview.x1} ${preview.y1}" class="wire preview"/>`);
   }
 
-  svg.innerHTML = parts.join('');
+  // Live last, so a lit arrow reads over the bundle it belongs to.
+  svg.innerHTML = `<g class="lane rest">${rest.join('')}</g><g class="lane live">${live.join('')}</g>`;
 }
 
 /** A card with a forced height must never silently swallow its content. */
