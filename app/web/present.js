@@ -185,6 +185,7 @@ const Present = {
 
   stop() {
     if (!this.on) return;
+    pinned = new Set();
     this.on = false;
     glide.cancel();
     document.body.classList.remove('presenting');
@@ -235,10 +236,13 @@ const Present = {
     const s = this.stop_;
     if (!s) return;
     for (const id of s.cardIds) this.seen.add(id);
+    // Virtualisation must not unmount the cards the camera is flying towards.
+    pinned = new Set(s.cardIds);
+    syncMounted();
 
     const focus = new Set(s.cardIds);
     for (const c of Atlas.board.cards) {
-      const el = document.getElementById(c.id);
+      const el = mountedEls.get(c.id);
       if (!el) continue;
       const isFocus = focus.has(c.id);
       // Cards not yet reached stay out of the picture entirely; ones already

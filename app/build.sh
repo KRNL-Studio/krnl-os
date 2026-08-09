@@ -11,17 +11,17 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-APP="build/Atlas.app"
+APP="build.noindex/Atlas.app"
 SDK="$(xcrun --show-sdk-path)"
 BUNDLE_ID="studio.krnl.atlas"
 
-mkdir -p build
+mkdir -p build.noindex
 
 # ---------------------------------------------------------------- icon
-if [ ! -f build/AppIcon.icns ] || [ tools/make-icon.swift -nt build/AppIcon.icns ]; then
+if [ ! -f build.noindex/AppIcon.icns ] || [ tools/make-icon.swift -nt build.noindex/AppIcon.icns ]; then
   if [ -f tools/make-icon.swift ]; then
-    swift tools/make-icon.swift build/AppIcon.iconset >/dev/null 2>&1 || true
-    [ -d build/AppIcon.iconset ] && iconutil -c icns build/AppIcon.iconset -o build/AppIcon.icns 2>/dev/null || true
+    swift tools/make-icon.swift build.noindex/AppIcon.iconset >/dev/null 2>&1 || true
+    [ -d build.noindex/AppIcon.iconset ] && iconutil -c icns build.noindex/AppIcon.iconset -o build.noindex/AppIcon.icns 2>/dev/null || true
   fi
 fi
 
@@ -39,7 +39,7 @@ swiftc \
   shell/main.swift
 
 cp -R web/. "$APP/Contents/Resources/web/"
-[ -f build/AppIcon.icns ] && cp build/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+[ -f build.noindex/AppIcon.icns ] && cp build.noindex/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

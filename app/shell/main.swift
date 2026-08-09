@@ -498,6 +498,20 @@ final class Shell: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNa
             DispatchQueue.main.async { NSWorkspace.shared.activateFileViewerSelecting([Lib.themes]) }
             return true
 
+        case "sidecar.read":
+            // Derived data that lives beside a board: measured card sizes today.
+            // Disk is cheap and memory is not, so this is a deliberate trade.
+            guard let url = (p["path"] as? String).flatMap({ Lib.inside($0) }),
+                  let name = p["name"] as? String else { throw Err.bad("bad sidecar") }
+            return (try? String(contentsOf: url.appendingPathComponent(name), encoding: .utf8)) ?? ""
+
+        case "sidecar.write":
+            guard let url = (p["path"] as? String).flatMap({ Lib.inside($0) }),
+                  let name = p["name"] as? String, let data = p["data"] as? String else { throw Err.bad("bad sidecar") }
+            try fm.createDirectory(at: url, withIntermediateDirectories: true)
+            try data.write(to: url.appendingPathComponent(name), atomically: true, encoding: .utf8)
+            return true
+
         case "settings.read":
             return (try? String(contentsOf: Lib.settings, encoding: .utf8)) ?? "{}"
 

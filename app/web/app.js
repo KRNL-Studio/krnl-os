@@ -252,6 +252,8 @@ const Atlas = {
       }
       const entry = { label: label || LABELS[op.type] || op.type, inverse, time: Date.now(), by, coalesce };
       this.log.push(entry);
+      // History lives in the file. Memory only needs enough to undo comfortably.
+      if (this.log.length > 300) this.log.splice(0, this.log.length - 300);
       this.redoStack.length = 0;
       // The durable record. Every operation, forever, append-only.
       Store.appendHistory({ t: entry.time, by, label: entry.label, op, inv: inverse });
@@ -484,6 +486,7 @@ function hydrateHistory(text) {
   const entries = Store.parseHistory(text);
   Atlas.log = entries
     .filter(e => e && e.inv)
+    .slice(-300)          // the file is the record; memory holds the recent tail
     .map(e => ({ label: e.label || 'Change', inverse: e.inv, time: e.t || Date.now(), by: e.by || 'user' }));
   Atlas.historyLoaded = entries.length;
   Atlas.redoStack = [];
@@ -505,6 +508,7 @@ async function openBoard(path) {
   Store.path = r.path;
   Store.name = r.name;
   Atlas.board = board;
+  await loadSizes();
   Atlas.sel = { cardId: null, cmpId: null };
   hydrateHistory(r.history);
   // Once the log grows past its bound, fold everything older than the recent tail
@@ -540,11 +544,15 @@ async function newBoard(parent) {
 
 /** Read real sizes back out of the DOM. The browser is the only measurer. */
 function measure() {
+  measureAll();
+  // A mounted card is the authority on its own size; the cache follows it.
   for (const c of Atlas.board.cards) {
-    const el = document.getElementById(c.id);
-    if (!el) continue;
+    const el = mountedEls.get(c.id);
+    if (!el || !el.isConnected) continue;
     c._w = el.offsetWidth;
     c._h = el.offsetHeight;
+    const hit = sizeCache.get(c.id);
+    if (hit && (hit.w !== c._w || hit.h !== c._h)) { hit.w = c._w; hit.h = c._h; scheduleSizeSave(); }
   }
 }
 
@@ -581,7 +589,7 @@ let pendingReflow = false;
 
 function positionAll() {
   for (const c of Atlas.board.cards) {
-    const el = document.getElementById(c.id);
+    const el = mountedEls.get(c.id);
     if (el) { el.style.left = c.x + 'px'; el.style.top = c.y + 'px'; }
   }
 }
@@ -827,10 +835,152 @@ function cardHTML(c, nested = false) {
   </div>`;
 }
 
+/* ---------------------------------------------------------------- virtualisation
+ *
+ * Only cards near the viewport exist as DOM. A 2,000-card board held every one
+ * live, which cost 254MB; RAM is the one resource worth spending effort on here.
+ *
+ * Everything else still needs to know how big every card is — reflow, arrow
+ * routing and fit all work off the model — so sizes are measured once, in
+ * chunks, and cached against the card's content. Nothing above this layer can
+ * tell the difference.
+ */
+
+const CELL = 1200;
+const MOUNT_MARGIN = 700;      // mount this far outside the viewport
+const KEEP_MARGIN = 1500;      // and do not unmount until this far out
+const sizeCache = new Map();   // cardId -> { key, w, h }
+const mountedEls = new Map();  // cardId -> element
+const elPool = [];
+let pinned = new Set();   // cards that must stay mounted regardless of the camera
+
+/** What a card's measured size depends on. */
+function sizeKey(c) {
+  return JSON.stringify([c.width, c.height, c.chrome.background, c.chrome.border,
+                         Atlas.board.theme, Atlas.board.type,
+                         allCmps(c).map(({ cmp }) => [cmp.kind, cmp.text, cmp.items, cmp.open,
+                                                      cmp.size, cmp.family, cmp.weight, cmp.height])]);
+}
+
+function takeEl() { return elPool.pop() || document.createElement('div'); }
+
+/* The size cache is derived and disposable, but rebuilding it means laying out
+   every card on the board, which on 2,000 cards costs three seconds and leaves
+   the renderer holding memory it does not need. So it is written beside the
+   board and read back on open. Delete the file and nothing is lost. */
+let sizesDirty = false;
+let sizesTimer = null;
+
+async function loadSizes() {
+  sizeCache.clear();
+  try {
+    const raw = await Store.readSidecar('sizes.json');
+    if (!raw) return;
+    for (const [id, v] of Object.entries(JSON.parse(raw))) sizeCache.set(id, v);
+  } catch {}
+}
+
+function scheduleSizeSave() {
+  sizesDirty = true;
+  clearTimeout(sizesTimer);
+  sizesTimer = setTimeout(() => {
+    if (!sizesDirty) return;
+    sizesDirty = false;
+    const live = new Set(Atlas.board.cards.map(c => c.id));
+    const out = {};
+    for (const [id, v] of sizeCache) if (live.has(id)) out[id] = v;
+    Store.writeSidecar('sizes.json', JSON.stringify(out));
+  }, 1500);
+}
+
+function mountCard(c, vp) {
+  let el = mountedEls.get(c.id);
+  if (!el) { el = takeEl(); mountedEls.set(c.id, el); vp.appendChild(el); }
+  const html = cardHTML(c);
+  // Replace in place so the pooled node keeps its position in the viewport.
+  const tmp = document.createElement('div');
+  tmp.innerHTML = html;
+  const fresh = tmp.firstElementChild;
+  el.replaceWith(fresh);
+  mountedEls.set(c.id, fresh);
+  return fresh;
+}
+
+function unmountCard(id) {
+  const el = mountedEls.get(id);
+  if (!el) return;
+  el.remove();
+  if (elPool.length < 80) elPool.push(el);
+  mountedEls.delete(id);
+}
+
+/** Cards whose rectangle falls within a margin of the viewport. */
+function cardsNear(margin) {
+  const m = margin / camera.z;
+  const x0 = (0 - camera.x) / camera.z - m, y0 = (0 - camera.y) / camera.z - m;
+  const x1 = (innerWidth - camera.x) / camera.z + m, y1 = (innerHeight - camera.y) / camera.z + m;
+  const out = new Set();
+  for (const c of Atlas.board.cards) {
+    const w = c._w || 380, h = c._h || 160;
+    if (c.x < x1 && c.x + w > x0 && c.y < y1 && c.y + h > y0) out.add(c.id);
+  }
+  return out;
+}
+
+/** Sizes for every card, measured in chunks so peak memory stays flat. */
+function measureAll() {
+  const vp = document.getElementById('viewport');
+  const todo = [];
+  for (const c of Atlas.board.cards) {
+    const key = sizeKey(c);
+    const hit = sizeCache.get(c.id);
+    if (hit && hit.key === key) { c._w = hit.w; c._h = hit.h; continue; }
+    todo.push({ c, key });
+  }
+  if (!todo.length) return;
+
+  const scratch = document.createElement('div');
+  scratch.style.cssText = 'position:absolute;left:0;top:0;visibility:hidden;pointer-events:none';
+  vp.appendChild(scratch);
+  for (let i = 0; i < todo.length; i += 150) {
+    const batch = todo.slice(i, i + 150);
+    scratch.innerHTML = batch.map(({ c }) => cardHTML(c)).join('');
+    const els = scratch.children;
+    for (let j = 0; j < batch.length; j++) {
+      const { c, key } = batch[j], el = els[j];
+      c._w = el.offsetWidth; c._h = el.offsetHeight;
+      sizeCache.set(c.id, { key, w: c._w, h: c._h });
+    }
+  }
+  scratch.remove();
+  scheduleSizeSave();
+}
+
+/** Bring the DOM in line with what is actually on screen. */
+function syncMounted() {
+  const vp = document.getElementById('viewport');
+  if (!vp) return;
+  const need = cardsNear(MOUNT_MARGIN);
+  const keep = cardsNear(KEEP_MARGIN);
+  // The card being edited or selected stays put wherever the camera goes.
+  if (Atlas.sel.cardId) { need.add(Atlas.sel.cardId); keep.add(Atlas.sel.cardId); }
+  for (const id of pinned) { need.add(id); keep.add(id); }
+
+  for (const id of [...mountedEls.keys()]) if (!keep.has(id)) unmountCard(id);
+  for (const id of need) {
+    if (mountedEls.has(id)) continue;
+    const c = Atlas.card(id);
+    if (c) mountCard(c, vp);
+  }
+}
+
 function render() {
-  document.getElementById('viewport').innerHTML =
-    '<svg id="wires"></svg>' + Atlas.board.cards.map(c => cardHTML(c)).join('');
-  measure();
+  const vp = document.getElementById('viewport');
+  vp.innerHTML = '<svg id="wires"></svg>';
+  mountedEls.clear();
+  elPool.length = 0;
+  measureAll();
+  syncMounted();
   if (placeUnpositioned()) { positionAll(); measure(); save(); }
   if (pendingReflow) { pendingReflow = false; reflow(); positionAll(); }
   markClipped();
@@ -1182,7 +1332,7 @@ function renderArrows(preview) {
 function markClipped() {
   for (const c of Atlas.board.cards) {
     if (c.height.mode !== 'fixed') continue;
-    const el = document.getElementById(c.id);
+    const el = mountedEls.get(c.id);
     if (el) el.classList.toggle('clipped', el.scrollHeight > el.clientHeight + 2);
   }
 }
@@ -1206,6 +1356,7 @@ const camera = {
     grid.style.backgroundPosition = `${this.x % step}px ${this.y % step}px`;
     const l = document.getElementById('zoomLabel');
     if (l) l.textContent = Math.round(this.z * 100) + '%';
+    if (typeof syncMounted === 'function' && Atlas.board) { syncMounted(); renderArrows(); }
   },
   toBoard(sx, sy) { return { x: (sx - this.x) / this.z, y: (sy - this.y) / this.z }; },
   zoomAt(sx, sy, f) {
@@ -1939,7 +2090,7 @@ function wire() {
         start = { x: target.x, y: target.y };
         startPositions = new Map(Atlas.board.cards.map(c => [c.id, { x: c.x, y: c.y }]));
         mode = 'move';
-        document.getElementById(cardId)?.classList.add('settling');
+        mountedEls.get(cardId)?.classList.add('settling');
         stage.setPointerCapture(e.pointerId);
       }
       return;
@@ -1975,12 +2126,12 @@ function wire() {
     if (mode === 'move') {
       target.x = Math.round(start.x + dx / camera.z);
       target.y = Math.round(start.y + dy / camera.z);
-      const el = document.getElementById(target.id);
+      const el = mountedEls.get(target.id);
       if (el) { el.style.left = target.x + 'px'; el.style.top = target.y + 'px'; }
       if (Atlas.board.push !== false) {
         // Neighbours keep their transition, so they glide aside rather than snap.
         for (const id of pushNeighbours(target)) {
-          const e2 = document.getElementById(id);
+          const e2 = mountedEls.get(id);
           const c2 = Atlas.card(id);
           if (e2 && c2) { e2.style.left = c2.x + 'px'; e2.style.top = c2.y + 'px'; }
         }
@@ -1991,7 +2142,7 @@ function wire() {
 
     if (mode.startsWith('rz')) {
       const dir = mode.slice(3);
-      const el = document.getElementById(target.id);
+      const el = mountedEls.get(target.id);
       if (dir.includes('e')) {
         const w = Math.max(MIN_W, Math.round(start.w + dx / camera.z));
         target.width = { mode: 'fixed', value: w };

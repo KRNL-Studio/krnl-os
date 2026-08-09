@@ -50,6 +50,11 @@ const Store = {
   setTitle(text) { return this.call('title', { text }); },
   log(text) { return this.call('log', { text: String(text) }); },
 
+  // Derived, disposable, and kept beside the board so reopening does not have to
+  // lay out every card again.
+  readSidecar(name) { return this.call('sidecar.read', { path: this.path, name }); },
+  writeSidecar(name, data) { return this.call('sidecar.write', { path: this.path, name, data }); },
+
   // ---------------------------------------------------------------- board writes
   //
   // board.json is a materialised cache of the log. It is written on a debounce;
@@ -213,6 +218,8 @@ const Fallback = {
   'watch'() { return true; },
   'title'() { return true; },
   'library.reveal'() { return true; },
+  'sidecar.read'({ name }) { return localStorage.getItem('atlas.sidecar.' + name) || ''; },
+  'sidecar.write'({ name, data }) { localStorage.setItem('atlas.sidecar.' + name, data); return true; },
   'library.index'() {
     return Object.entries(Fallback._all()).map(([path, b]) => {
       let obj = {}; try { obj = JSON.parse(b.board || '{}'); } catch {}
