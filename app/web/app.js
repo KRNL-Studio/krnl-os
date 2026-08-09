@@ -787,9 +787,16 @@ function flowLayout() {
         }
         // Centring can push a card into its own neighbour, so settle the column
         // again afterwards, and never above where the column was allowed to start.
+        /* Settle in the column's own order, never in the order centring left
+           them in. Branches of a fork that all lead to the same next card get
+           centred on it, and centring subtracts half a card's height — so the
+           tallest branch floats to the top and the order silently changes.
+           Three roles written planner, worker, auditor came out worker first,
+           and Present then walked them that way. Centring may move a column,
+           never reshuffle it. */
         const top = skylineUnder(colX[i], colX[i] + colW[d], floor);
         let cy = top;
-        for (const c of columns[d].slice().sort((p, q) => trial.get(p.id).y - trial.get(q.id).y)) {
+        for (const c of columns[d]) {
           const t = trial.get(c.id);
           t.y = Math.round(Math.max(t.y, cy));
           cy = t.y + (c._h || 160) + FLOW.laneGap;
