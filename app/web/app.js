@@ -487,7 +487,15 @@ function hydrateHistory(text) {
 
 async function openBoard(path) {
   await Store.flushAll();
-  const r = await Store.readBoard(path);
+  let r;
+  try {
+    r = await Store.readBoard(path);
+  } catch (e) {
+    // Say so rather than leaving the window on a board that is no longer there.
+    flash('Could not open that board — it may have been moved or deleted');
+    Store.log?.('openBoard failed for ' + path + ': ' + (e?.message || e));
+    return;
+  }
   let board = null;
   try { board = JSON.parse(r.board); } catch {}
   if (!board || !Array.isArray(board.cards)) board = starterBoard();

@@ -103,8 +103,21 @@ const Store = {
     await this.call('history.append', { path: this.path, lines });
   },
 
+  /* Never let a failed save stop you leaving a board.
+   *
+   * Opening a board flushes the one you are leaving first, and if that board's
+   * folder has been deleted underneath the app the write rejects — so the open
+   * never ran and the app sat on a board that no longer existed, with no way
+   * out and nothing said. There is nothing to rescue by refusing: the place the
+   * writes were going is gone. */
   async flushAll() {
-    await Promise.all([this.flushHistory(), this.flushBoard()]);
+    const results = await Promise.allSettled([this.flushHistory(), this.flushBoard()]);
+    const failed = results.filter(r => r.status === 'rejected');
+    if (failed.length) {
+      this.log('flush failed on leaving a board: ' +
+        failed.map(f => String(f.reason?.message || f.reason)).join('; ')).catch(() => {});
+    }
+    return failed.length === 0;
   },
 
   parseHistory(text) {
