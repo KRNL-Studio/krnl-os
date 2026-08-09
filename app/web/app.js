@@ -77,7 +77,7 @@ function newComponent(kind) {
     case 'text':      return { ...base, text: 'Write something.' };
     case 'bullets':   return { ...base, items: ['First point', 'Second point'] };
     case 'quote':     return { ...base, text: 'A line worth setting apart.' };
-    case 'code':      return { ...base, text: 'atlas.apply(op)' };
+    case 'code':      return { ...base, text: 'code goes here' };
     case 'image':     return { ...base, kind: 'image' };
     case 'link':      return { ...base, title: 'A page worth showing', host: 'example.com' };
     case 'accordion': return { ...base, text: 'Reveal on cue', body: 'Beats can open this, and so can a click.', open: false };
@@ -158,6 +158,7 @@ const Atlas = {
       this.redoStack.length = 0;
       // The durable record. Every operation, forever, append-only.
       Store.appendHistory({ t: entry.time, by, label: entry.label, op, inv: inverse });
+      this.historyLoaded++;   // our own write is not an external change
     }
     pendingReflow = pendingReflow || reflow;
     this.emit();
@@ -173,6 +174,7 @@ const Atlas = {
     // An undo is itself an operation in the record. Nothing is ever erased from
     // history; the board moves forward to a previous state.
     Store.appendHistory({ t: Date.now(), by: 'user', label: 'Undo ' + e.label, op: e.inverse, inv: back, undo: true });
+    this.historyLoaded++;
     pendingReflow = true;
     this.emit(); save();
     return true;
@@ -184,6 +186,7 @@ const Atlas = {
     const back = OPS[e.inverse.type](this, e.inverse);
     this.log.push({ label: e.label, inverse: back, time: Date.now() });
     Store.appendHistory({ t: Date.now(), by: 'user', label: 'Redo ' + e.label, op: e.inverse, inv: back });
+    this.historyLoaded++;
     pendingReflow = true;
     this.emit(); save();
     return true;
@@ -240,7 +243,7 @@ const LABELS = {
   addComponent: 'Add component', removeComponent: 'Remove component',
   moveComponent: 'Reorder component', patchComponent: 'Edit component',
   createCard: 'New card', deleteCard: 'Delete card', setTheme: 'Theme', setBoard: 'Board',
-  createArrow: 'Connect cards', deleteArrow: 'Remove arrow',
+  createArrow: 'Connect cards', deleteArrow: 'Remove arrow', moveCards: 'Move cards',
 };
 
 const OPS = {
@@ -248,6 +251,18 @@ const OPS = {
     const c = A.card(op.cardId), before = { ...c.chrome };
     Object.assign(c.chrome, op.patch);
     return { type: 'setChrome', cardId: op.cardId, patch: before };
+  },
+  /** One drag can displace several cards. They undo together or not at all. */
+  moveCards(A, op) {
+    const before = op.moves.map(m => {
+      const c = A.card(m.cardId);
+      return c ? { cardId: m.cardId, x: c.x, y: c.y } : null;
+    }).filter(Boolean);
+    for (const m of op.moves) {
+      const c = A.card(m.cardId);
+      if (c) { c.x = m.x; c.y = m.y; }
+    }
+    return { type: 'moveCards', moves: before };
   },
   moveCard(A, op) {
     const c = A.card(op.cardId), before = { x: c.x, y: c.y };
@@ -513,6 +528,44 @@ function arrange(ids) {
     rowIndex++;
   }
   return true;
+}
+
+/**
+ * Push neighbours out of the way of a card being dragged, live.
+ *
+ * Reflow only runs when something grows, and only downward, because a general
+ * resolve pass overrides deliberate placement. This is the opposite case: while
+ * you are actively dragging, you have said where the card goes, so everything
+ * else yields. Displacement is along the axis of least overlap and cascades, so
+ * a shoved card shoves the next one.
+ */
+function pushNeighbours(lead, passes = 4) {
+  const cards = Atlas.board.cards;
+  const moved = new Set([lead.id]);
+  const pad = GAP / 2;
+
+  for (let pass = 0; pass < passes; pass++) {
+    let any = false;
+    for (const a of cards) {
+      if (!moved.has(a.id)) continue;
+      const ax0 = a.x - pad, ay0 = a.y - pad;
+      const ax1 = a.x + (a._w || 0) + pad, ay1 = a.y + (a._h || 0) + pad;
+      for (const b of cards) {
+        if (b.id === a.id || b.id === lead.id) continue;
+        const bw = b._w || 0, bh = b._h || 0;
+        const ox = Math.min(ax1, b.x + bw) - Math.max(ax0, b.x);
+        const oy = Math.min(ay1, b.y + bh) - Math.max(ay0, b.y);
+        if (ox <= 0 || oy <= 0) continue;
+        if (ox < oy) b.x = Math.round(b.x + (b.x + bw / 2 >= a.x + (a._w || 0) / 2 ? ox : -ox));
+        else         b.y = Math.round(b.y + (b.y + bh / 2 >= a.y + (a._h || 0) / 2 ? oy : -oy));
+        moved.add(b.id);
+        any = true;
+      }
+    }
+    if (!any) break;
+  }
+  moved.delete(lead.id);
+  return moved;
 }
 
 /** Cards written by an agent arrive with no position. Give them one. */
@@ -805,7 +858,11 @@ function boardPanel() {
 
   <div class="sec">
     <h3>Layout</h3>
-    <button class="b wide" data-act="tidy">Tidy board</button>
+    <button class="b wide ${b.push !== false ? 'on' : ''}" data-act="togglePush">
+      ${b.push !== false ? 'Cards push each other aside' : 'Cards may overlap'}
+    </button>
+    <div class="muted" style="margin-top:6px">On, dragging a card moves its neighbours out of the way as you go. Off, you can place cards on top of each other deliberately.</div>
+    <button class="b wide" data-act="tidy" style="margin-top:10px">Tidy board</button>
     <button class="b wide" data-act="arrange" style="margin-top:6px">Arrange by arrows</button>
     <div class="muted" style="margin-top:8px">Pushes every card clear of its neighbours. Growth already pushes downward on its own; this cleans up after manual moves.</div>
   </div>
@@ -923,6 +980,18 @@ function selectionPanel() {
       </select>
     </div></div>
   </div>
+
+  ${k ? `
+  <div class="sec">
+    <h3>Reveal when presenting</h3>
+    ${k.kind === 'bullets' ? `
+      <button class="b wide ${k.reveal !== false ? 'on' : ''}" data-reveal="bullets">One point at a time</button>
+      <div class="muted" style="margin-top:8px">Each press reveals the next point without moving the camera. Turn it off and the whole list arrives with the card.</div>
+    ` : `
+      <button class="b wide ${k.reveal === true ? 'on' : ''}" data-reveal="own">Give this its own step</button>
+      <div class="muted" style="margin-top:8px">On, this waits for a press of its own. Off, it arrives with the card.</div>
+    `}
+  </div>` : ''}
 
   ${k && k.kind === 'board' ? `
   <div class="sec">
@@ -1100,6 +1169,15 @@ function wireSidebar() {
     settings.lastBoard = r.path; Store.writeSettings(settings);
     await refreshLibrary();
   };
+  const reveal = body.querySelector('[data-reveal]');
+  if (reveal) reveal.onclick = () => {
+    const kind = reveal.dataset.reveal;
+    const patch = kind === 'bullets'
+      ? { reveal: k().reveal === false }          // bullets stagger unless told not to
+      : { reveal: k().reveal !== true };
+    Atlas.apply({ type: 'patchComponent', cardId: c().id, cmpId: k().id, patch }, { label: 'Reveal setting' });
+  };
+
   const pickBoard = body.querySelector('[data-pickboard]');
   if (pickBoard) pickBoard.onchange = () => {
     const target = boardIndex.find(b => b.id === pickBoard.value);
@@ -1129,6 +1207,10 @@ const MENU = {
   },
   library: () => showLibrary(),
   present: () => Present.start(),
+  togglePush: () => {
+    Atlas.apply({ type: 'setBoard', patch: { push: Atlas.board.push === false } }, { label: 'Overlap mode' });
+    flash(Atlas.board.push !== false ? 'Cards push each other aside' : 'Cards may overlap');
+  },
   newWidget: async () => {
     const c = Atlas.sc, k = Atlas.sk;
     if (!c || !k || k.kind !== 'widget') return;
@@ -1217,6 +1299,9 @@ function commitEdit() {
 function wire() {
   const stage = document.getElementById('stage');
   let mode = null, sx = 0, sy = 0, start = null, target = null;
+  // Every card's position when the drag began, so the whole displacement undoes
+  // as one step rather than leaving the shoved cards where they landed.
+  let startPositions = new Map();
 
   stage.addEventListener('pointerdown', e => {
     if (e.target.closest('#side, #status, #toggleSide')) return;
@@ -1280,6 +1365,7 @@ function wire() {
       if (!e.target.hasAttribute('contenteditable') && !Atlas.find(cardId).parent) {
         target = Atlas.card(cardId);
         start = { x: target.x, y: target.y };
+        startPositions = new Map(Atlas.board.cards.map(c => [c.id, { x: c.x, y: c.y }]));
         mode = 'move';
         document.getElementById(cardId)?.classList.add('settling');
         stage.setPointerCapture(e.pointerId);
@@ -1314,6 +1400,14 @@ function wire() {
       target.y = Math.round(start.y + dy / camera.z);
       const el = document.getElementById(target.id);
       if (el) { el.style.left = target.x + 'px'; el.style.top = target.y + 'px'; }
+      if (Atlas.board.push !== false) {
+        // Neighbours keep their transition, so they glide aside rather than snap.
+        for (const id of pushNeighbours(target)) {
+          const e2 = document.getElementById(id);
+          const c2 = Atlas.card(id);
+          if (e2 && c2) { e2.style.left = c2.x + 'px'; e2.style.top = c2.y + 'px'; }
+        }
+      }
       renderArrows();
       return;
     }
@@ -1365,11 +1459,18 @@ function wire() {
     }
 
     if (mode === 'move' && target) {
-      const to = { x: target.x, y: target.y };
-      if (to.x !== start.x || to.y !== start.y) {
-        target.x = start.x; target.y = start.y;
+      const finals = Atlas.board.cards
+        .filter(c => startPositions.has(c.id))
+        .map(c => ({ cardId: c.id, x: c.x, y: c.y }))
+        .filter(m => { const p = startPositions.get(m.cardId); return p.x !== m.x || p.y !== m.y; });
+
+      if (finals.length) {
+        for (const [id, p] of startPositions) {
+          const c = Atlas.card(id);
+          if (c) { c.x = p.x; c.y = p.y; }
+        }
         // A drag is intent: place it exactly there and do not reflow around it.
-        Atlas.apply({ type: 'moveCard', cardId: target.id, ...to }, { reflow: false });
+        Atlas.apply({ type: 'moveCards', moves: finals }, { reflow: false, label: 'Move card' });
       }
     }
     if (mode?.startsWith('rz') && target) {

@@ -94,7 +94,14 @@ button { background: none; border: 0; cursor: default; }
 .card.bd { border: 1px solid var(--stroke); }
 .card.bare { padding: 6px 8px; }
 .card.dark { color: #F6F5F2; --stroke: rgba(255,255,255,.16); }
-.card.dark .cmp.soft { color: rgba(246,245,242,.6); }
+.card.dark .cmp.tone-ink    { color: #F6F5F2; }
+.card.dark .cmp.tone-soft   { color: rgba(246,245,242,.62); }
+.card.dark .cmp.tone-accent { color: #A8BEFF; }
+.card.dark .cmp.bullets li::before { background: rgba(246,245,242,.55); }
+.card.dark .cmp.quote { border-left-color: rgba(255,255,255,.22); }
+.card.dark .cmp.divider { background: rgba(255,255,255,.16); }
+.card.dark .cmp.link { border-color: rgba(255,255,255,.18); }
+.card.dark .cmp.link span { color: rgba(246,245,242,.55); }
 .card.sel { outline: 2px solid var(--accent); }
 .card.hfixed { overflow: hidden; }
 .card.hfixed.clipped::after {
@@ -121,7 +128,11 @@ button { background: none; border: 0; cursor: default; }
   width: 4px; height: 4px; border-radius: 50%; background: currentColor; opacity: .45;
 }
 .cmp.divider { height: 1px; background: var(--line); margin: 6px 0; min-height: 0; }
-.cmp.code { background: rgba(0,0,0,.045); border-radius: 8px; padding: 12px; white-space: pre-wrap; }
+.cmp.code {
+  background: rgba(0,0,0,.045); border-radius: 8px; padding: 12px 13px;
+  white-space: pre-wrap; border-left: 2px solid var(--line);
+  font-variant-ligatures: none; tab-size: 2;
+}
 .card.dark .cmp.code { background: rgba(255,255,255,.07); }
 .cmp.quote { border-left: 2px solid var(--line); padding-left: 14px; }
 .cmp.image .ph {
