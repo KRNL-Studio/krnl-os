@@ -29,11 +29,13 @@ const THEMES = [
 ];
 
 const KINDS = [
+  ['title',     'Title'],
   ['headline',  'Headline'],
   ['board',     'Link to a board'],
   ['widget',    'HTML widget'],
   ['text',      'Text'],
   ['bullets',   'Bullet list'],
+  ['toggle',    'Toggle'],
   ['quote',     'Quote'],
   ['code',      'Code'],
   ['image',     'Image'],
@@ -42,7 +44,95 @@ const KINDS = [
   ['divider',   'Divider'],
 ];
 
-const TYPE_DEFAULTS = {
+/* ---------------------------------------------------------------- typography
+ *
+ * One system. A theme defines typography by ROLE, a board may override those
+ * roles, and a component stores only what it personally overrides. Resolution is
+ * component → board → theme, so setting "headings are handwritten" once applies
+ * everywhere instead of card by card.
+ *
+ * Fonts are the ones actually present on macOS, checked rather than assumed.
+ */
+
+const FONTS = {
+  serif: { label: 'Serif',       stack: "'New York', ui-serif, Georgia, serif" },
+  sans:  { label: 'Sans',        stack: "-apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif" },
+  hand:  { label: 'Handwritten', stack: "Noteworthy, 'Bradley Hand', cursive" },
+  mono:  { label: 'Mono',        stack: "ui-monospace, 'SF Mono', Menlo, monospace" },
+};
+
+const FONT_KEYS = Object.keys(FONTS);
+
+/** The roles a theme sets type for. Every text-bearing component has one. */
+const ROLES = [
+  ['title',     'Title'],
+  ['headline',  'Headline'],
+  ['text',      'Body text'],
+  ['bullets',   'Bullet list'],
+  ['toggle',    'Toggle heading'],
+  ['quote',     'Quote'],
+  ['code',      'Code'],
+];
+
+/* Headings handwritten, everything readable set in New York. Sans stays
+   available but is not used by default anywhere. */
+const THEME_TYPE = {
+  paper: {
+    title:     { family: 'hand',  size: 38, weight: 700, tone: 'ink'  },
+    headline:  { family: 'hand',  size: 24, weight: 700, tone: 'ink'  },
+    text:      { family: 'serif', size: 16, weight: 400, tone: 'ink'  },
+    bullets:   { family: 'serif', size: 16, weight: 400, tone: 'ink'  },
+    toggle:    { family: 'hand',  size: 19, weight: 700, tone: 'ink'  },
+    quote:     { family: 'serif', size: 18, weight: 400, tone: 'soft' },
+    code:      { family: 'mono',  size: 13, weight: 400, tone: 'ink'  },
+    accordion: { family: 'hand',  size: 19, weight: 700, tone: 'ink'  },
+    link:      { family: 'serif', size: 15, weight: 400, tone: 'ink'  },
+    board:     { family: 'serif', size: 15, weight: 400, tone: 'ink'  },
+    image:     { family: 'serif', size: 15, weight: 400, tone: 'ink'  },
+    widget:    { family: 'serif', size: 15, weight: 400, tone: 'ink'  },
+    divider:   { family: 'serif', size: 15, weight: 400, tone: 'ink'  },
+  },
+};
+THEME_TYPE.press = {
+  ...THEME_TYPE.paper,
+  title:    { family: 'serif', size: 40, weight: 700, tone: 'ink' },
+  headline: { family: 'serif', size: 25, weight: 700, tone: 'ink' },
+  toggle:   { family: 'serif', size: 19, weight: 700, tone: 'ink' },
+};
+THEME_TYPE.slate = {
+  ...THEME_TYPE.paper,
+  title:    { family: 'hand',  size: 38, weight: 700, tone: 'ink' },
+  headline: { family: 'hand',  size: 24, weight: 700, tone: 'ink' },
+  text:     { family: 'serif', size: 16, weight: 400, tone: 'ink' },
+};
+
+const TEXT_KINDS = new Set(['title', 'headline', 'text', 'bullets', 'quote', 'code', 'accordion', 'toggle']);
+const isTextKind = k => TEXT_KINDS.has(k);
+
+/** component override → board role override → theme role default. */
+function typeOf(k) {
+  const theme = THEME_TYPE[Atlas.board?.theme] || THEME_TYPE.paper;
+  const role = theme[k.kind] || theme.text;
+  const board = (Atlas.board?.type || {})[k.kind] || {};
+  return {
+    family: k.family ?? board.family ?? role.family,
+    size:   k.size   ?? board.size   ?? role.size,
+    weight: k.weight ?? board.weight ?? role.weight,
+    tone:   k.tone   ?? board.tone   ?? role.tone,
+    align:  k.align  ?? board.align  ?? 'left',
+  };
+}
+
+/** What this board sets for a role, falling back to the theme. */
+function roleOf(kind) {
+  const theme = THEME_TYPE[Atlas.board?.theme] || THEME_TYPE.paper;
+  return { ...(theme[kind] || theme.text), ...((Atlas.board?.type || {})[kind] || {}) };
+}
+
+/* Boards written before typography moved into the theme baked these values into
+   every component. They were defaults, not decisions, so strip them and let the
+   theme speak. Anything the user actually chose is a different number and stays. */
+const LEGACY_DEFAULTS = {
   headline:  { size: 22, weight: 650, family: 'sans',  tone: 'ink'  },
   text:      { size: 15, weight: 400, family: 'sans',  tone: 'ink'  },
   bullets:   { size: 15, weight: 400, family: 'sans',  tone: 'ink'  },
@@ -51,7 +141,20 @@ const TYPE_DEFAULTS = {
   accordion: { size: 15, weight: 560, family: 'sans',  tone: 'ink'  },
 };
 
-const isTextKind = k => k in TYPE_DEFAULTS;
+function shedLegacyDefaults(board) {
+  const walk = list => {
+    for (const k of list || []) {
+      const d = LEGACY_DEFAULTS[k.kind];
+      if (d) for (const prop of ['size', 'weight', 'family', 'tone']) {
+        if (k[prop] === d[prop]) delete k[prop];
+      }
+      if (k.align === 'left') delete k.align;
+      if (k.children) walk(k.children);
+    }
+  };
+  const cards = c => { walk(c.components); (c.children || []).forEach(cards); };
+  (board.cards || []).forEach(cards);
+}
 
 // ---------------------------------------------------------------- model
 
@@ -70,16 +173,26 @@ function newCard(o = {}) {
 }
 
 function newComponent(kind) {
-  const t = TYPE_DEFAULTS[kind] || TYPE_DEFAULTS.text;
-  const base = { id: nid('k'), kind, align: 'left', ...t };
+  // No typography baked in. Unset properties resolve through the theme, which is
+  // what makes "headings are handwritten" a decision you make once.
+  const base = { id: nid('k'), kind };
   switch (kind) {
+    case 'title':     return { ...base, text: 'Title' };
     case 'headline':  return { ...base, text: 'Headline' };
     case 'text':      return { ...base, text: 'Write something.' };
     case 'bullets':   return { ...base, items: ['First point', 'Second point'] };
+    case 'toggle':    return { ...base, text: 'Toggle', open: true, children: [newComponent('bullets')] };
     case 'quote':     return { ...base, text: 'A line worth setting apart.' };
     case 'code':      return { ...base, text: 'code goes here' };
-    case 'image':     return { ...base, kind: 'image' };
+    case 'image':     return { ...base };
     case 'link':      return { ...base, title: 'A page worth showing', host: 'example.com' };
+    case 'toggle':
+      return `<div ${attr.replace('class="cmp', `class="cmp${k.open ? ' open' : ''}`)}>
+        <div class="thead"><button class="tchev" data-toggle="${k.id}">▶</button><span contenteditable data-edit="text">${esc(k.text)}</span></div>
+        <div class="tbody"><div class="tinner">
+          ${(k.children || []).map(child => componentHTML(child, selectedId === child.id, selectedId)).join('')
+            || '<div class="tempty">Nothing inside yet</div>'}
+        </div></div>${grip}</div>`;
     case 'accordion': return { ...base, text: 'Reveal on cue', body: 'Beats can open this, and so can a click.', open: false };
     case 'board':     return { ...base, boardId: null, boardName: 'Pick a board' };
     case 'widget':    return { ...base, file: null, height: 260 };
@@ -88,10 +201,31 @@ function newComponent(kind) {
   }
 }
 
+/** Components can nest (a toggle holds components), so lookups recurse. */
+function findCmp(card, cmpId) {
+  const walk = list => {
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].id === cmpId) return { list, index: i, cmp: list[i] };
+      if (list[i].children) { const hit = walk(list[i].children); if (hit) return hit; }
+    }
+    return null;
+  };
+  return card ? walk(card.components) : null;
+}
+
+/** Every component on a card, flattened, with its depth. */
+function allCmps(card, list = card.components, depth = 0, out = []) {
+  for (const k of list) {
+    out.push({ cmp: k, depth });
+    if (k.children) allCmps(card, k.children, depth + 1, out);
+  }
+  return out;
+}
+
 function starterBoard() {
   const a = newCard({ x: 60, y: 60, chrome: { background: false, border: false, fill: 'white' },
     width: { mode: 'hug' },
-    components: [{ ...newComponent('headline'), text: 'A board about something', size: 34, weight: 700 }] });
+    components: [{ ...newComponent('headline'), kind: 'title', text: 'A board about something' }] });
   const b = newCard({ x: 60, y: 170, components: [
     { ...newComponent('headline'), text: 'One card, many parts' },
     { ...newComponent('text'), text: 'A card holds components. Whether it shows a background or a border is a property of the card, not a different kind of thing.' },
@@ -104,7 +238,7 @@ function starterBoard() {
     ]});
   const d = newCard({ x: 500, y: 170, components: [
     newComponent('image'),
-    { ...newComponent('text'), text: 'Screenshots drop straight in.', tone: 'soft', size: 13 },
+    { ...newComponent('text'), text: 'Screenshots drop straight in.', tone: 'soft' },
   ]});
   const e = newCard({ x: 500, y: 520, chrome: { background: true, border: false, fill: 'ink' },
     components: [{ ...newComponent('headline'), text: 'If you cannot cite it, you cannot claim it.' }] });
@@ -138,8 +272,7 @@ const Atlas = {
   },
   card(id) { return id ? this.find(id)?.card ?? null : null; },
   component(cardId, cmpId) {
-    const c = this.card(cardId);
-    return c ? c.components.find(k => k.id === cmpId) ?? null : null;
+    return findCmp(this.card(cardId), cmpId)?.cmp ?? null;
   },
   get sc() { return this.card(this.sel.cardId); },
   get sk() { return this.component(this.sel.cardId, this.sel.cmpId); },
@@ -278,26 +411,30 @@ const OPS = {
   },
   addComponent(A, op) {
     const c = A.card(op.cardId);
-    const at = op.index == null ? c.components.length : op.index;
-    c.components.splice(at, 0, op.component);
+    if (!c) return { type: 'noop' };
+    // A toggle is a container, so a component can be added inside one.
+    const parent = op.parentCmpId ? findCmp(c, op.parentCmpId)?.cmp : null;
+    const list = parent ? (parent.children ||= []) : c.components;
+    list.splice(op.index == null ? list.length : op.index, 0, op.component);
     A.sel = { cardId: op.cardId, cmpId: op.component.id };
     return { type: 'removeComponent', cardId: op.cardId, cmpId: op.component.id };
   },
   removeComponent(A, op) {
-    const c = A.card(op.cardId);
-    const i = c.components.findIndex(k => k.id === op.cmpId);
-    if (i < 0) return { type: 'noop' };
-    const [gone] = c.components.splice(i, 1);
+    const hit = findCmp(A.card(op.cardId), op.cmpId);
+    if (!hit) return { type: 'noop' };
+    const parent = allCmps(A.card(op.cardId)).find(x => x.cmp.children === hit.list);
+    hit.list.splice(hit.index, 1);
     if (A.sel.cmpId === op.cmpId) A.sel.cmpId = null;
-    return { type: 'addComponent', cardId: op.cardId, index: i, component: gone };
+    return { type: 'addComponent', cardId: op.cardId, parentCmpId: parent?.cmp.id ?? null,
+             index: hit.index, component: hit.cmp };
   },
   moveComponent(A, op) {
-    const c = A.card(op.cardId);
-    const from = c.components.findIndex(k => k.id === op.cmpId);
-    if (from < 0) return { type: 'noop' };
-    const to = Math.max(0, Math.min(c.components.length - 1, op.to));
-    const [k] = c.components.splice(from, 1);
-    c.components.splice(to, 0, k);
+    const hit = findCmp(A.card(op.cardId), op.cmpId);
+    if (!hit) return { type: 'noop' };
+    const to = Math.max(0, Math.min(hit.list.length - 1, op.to));
+    const from = hit.index;
+    const [k] = hit.list.splice(from, 1);
+    hit.list.splice(to, 0, k);
     return { type: 'moveComponent', cardId: op.cardId, cmpId: op.cmpId, to: from };
   },
   patchComponent(A, op) {
@@ -305,7 +442,9 @@ const OPS = {
     if (!k) return { type: 'noop' };
     const before = {};
     for (const key of Object.keys(op.patch)) before[key] = k[key];
-    Object.assign(k, op.patch);
+    for (const [key, v] of Object.entries(op.patch)) {
+      if (v === undefined) delete k[key]; else k[key] = v;   // undefined means "inherit"
+    }
     return { type: 'patchComponent', cardId: op.cardId, cmpId: op.cmpId, patch: before };
   },
   createCard(A, op) {
@@ -380,6 +519,8 @@ async function openBoard(path) {
   if (!board || !Array.isArray(board.cards)) board = starterBoard();
   board.arrows = board.arrows || [];
   board.links = board.links || [];
+  board.type = board.type || {};
+  shedLegacyDefaults(board);
   board.name = r.name || board.name;
 
   Store.path = r.path;
@@ -588,24 +729,28 @@ function tidy() {
 // ---------------------------------------------------------------- render
 
 const esc = t => String(t ?? '').replace(/[&<>]/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[m]));
+/** For values going inside a double-quoted HTML attribute. */
+const attrEsc = t => String(t ?? '').replace(/[&<>"]/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[m]));
 
 function typeStyle(k) {
   if (!isTextKind(k.kind)) return '';
-  const fam = { sans: 'var(--font-sans)', serif: 'var(--font-serif)', mono: 'var(--font-mono)' }[k.family] || 'var(--font-sans)';
-  return `font-family:${fam};font-size:${k.size}px;font-weight:${k.weight};text-align:${k.align || 'left'};` +
-         `line-height:${k.size >= 26 ? 1.18 : 1.5};letter-spacing:${k.size >= 26 ? '-.02em' : '0'}`;
+  const t = typeOf(k);
+  const fam = (FONTS[t.family] || FONTS.serif).stack;
+  const big = t.size >= 26;
+  return `font-family:${fam};font-size:${t.size}px;font-weight:${t.weight};text-align:${t.align};` +
+         `line-height:${big ? 1.16 : 1.5};letter-spacing:${big ? '-.015em' : '0'}`;
 }
 
-function componentHTML(k, selected) {
-  const cls = ['cmp', k.kind, 'tone-' + (k.tone || 'ink'), selected ? 'selcmp' : ''].filter(Boolean).join(' ');
-  const attr = `class="${cls}" data-k="${k.id}" style="${typeStyle(k)}"`;
+function componentHTML(k, selected, selectedId) {
+  const cls = ['cmp', k.kind, 'tone-' + typeOf(k).tone, selected ? 'selcmp' : ''].filter(Boolean).join(' ');
+  const attr = `class="${cls}" data-k="${k.id}" style="${attrEsc(typeStyle(k))}"`;
   const grip = `<span class="grip">
       <button data-act="up" title="Move up">↑</button>
       <button data-act="down" title="Move down">↓</button>
       <button data-act="rm" title="Remove">✕</button></span>`;
 
   switch (k.kind) {
-    case 'headline': case 'text': case 'quote': case 'code':
+    case 'title': case 'headline': case 'text': case 'quote': case 'code':
       return `<div ${attr}><span contenteditable data-edit="text">${esc(k.text)}</span>${grip}</div>`;
     case 'bullets':
       return `<div ${attr}><ul>${k.items.map((it, i) =>
@@ -636,6 +781,13 @@ function componentHTML(k, selected) {
         ? `<iframe class="widget" style="height:${k.height || 260}px" sandbox="allow-scripts" src="${esc(src)}"></iframe>`
         : '<div class="ph widgetph">HTML widget — no file yet</div>'}${grip}</div>`;
     }
+    case 'toggle':
+      return `<div ${attr.replace('class="cmp', `class="cmp${k.open ? ' open' : ''}`)}>
+        <div class="thead"><button class="tchev" data-toggle="${k.id}">▶</button><span contenteditable data-edit="text">${esc(k.text)}</span></div>
+        <div class="tbody"><div class="tinner">
+          ${(k.children || []).map(child => componentHTML(child, selectedId === child.id, selectedId)).join('')
+            || '<div class="tempty">Nothing inside yet</div>'}
+        </div></div>${grip}</div>`;
     case 'accordion':
       return `<div ${attr.replace('class="cmp', `class="cmp${k.open ? ' open' : ''}`)}>
         <div class="head" data-acc="${k.id}"><span class="chev">▶</span><span contenteditable data-edit="text">${esc(k.text)}</span></div>
@@ -666,11 +818,13 @@ function cardHTML(c, nested = false) {
   const kids = c.children.length ? `<div class="kids">${c.children.map(k => cardHTML(k, true)).join('')}</div>` : '';
   const adder = `<div class="adder">
       <button data-add="text">+ Text</button>
+      <button data-add="title">+ Title</button>
       <button data-add="headline">+ Headline</button>
       <button data-add="bullets">+ List</button>
       <button data-add="image">+ Image</button>
       <button data-add="code">+ Code</button>
       <button data-add="divider">+ Divider</button>
+      <button data-add="toggle">+ Toggle</button>
     </div>`;
   const handles = selected && !nested
     ? `<div class="rz e" data-rz="e"></div><div class="rz s" data-rz="s"></div><div class="rz se" data-rz="se"></div>` +
@@ -678,7 +832,7 @@ function cardHTML(c, nested = false) {
     : '';
 
   return `<div id="${c.id}" class="${cls}" data-c="${c.id}" style="${style}">
-    ${c.components.map(k => componentHTML(k, selected && Atlas.sel.cmpId === k.id)).join('')}
+    ${c.components.map(k => componentHTML(k, selected && Atlas.sel.cmpId === k.id, selected ? Atlas.sel.cmpId : null)).join('')}
     ${kids}${adder}${handles}
   </div>`;
 }
@@ -847,6 +1001,32 @@ function boardPanel() {
   </div>
 
   <div class="sec">
+    <h3>Typography</h3>
+    <div class="muted" style="margin-bottom:10px">Set once here and every card follows. A card only differs where you deliberately overrode it.</div>
+    ${ROLES.map(([kind, label]) => {
+      const r = roleOf(kind);
+      const overridden = !!(b.type || {})[kind];
+      return `<div class="rolerow ${overridden ? 'set' : ''}">
+        <div class="rolename">${esc(label)}</div>
+        <div class="rolectl">
+          <select class="b" data-role-family="${kind}">
+            ${FONT_KEYS.map(f => `<option value="${f}" ${r.family === f ? 'selected' : ''}>${esc(FONTS[f].label)}</option>`).join('')}
+          </select>
+          <input class="num" data-role-size="${kind}" value="${r.size}" title="Size">
+          <select class="b" data-role-weight="${kind}" title="Weight">
+            ${[[400,'Reg'],[560,'Med'],[650,'Semi'],[750,'Bold']].map(([v,n]) =>
+              `<option value="${v}" ${r.weight === v ? 'selected' : ''}>${n}</option>`).join('')}
+          </select>
+        </div>
+        <div class="rolepreview" style="${attrEsc(`font-family:${(FONTS[r.family]||FONTS.serif).stack};font-weight:${r.weight}`)}">Aa</div>
+      </div>`;
+    }).join('')}
+    ${b.type && Object.keys(b.type).length
+      ? `<button class="b wide" data-act="resetType" style="margin-top:8px">Back to the theme's typography</button>` : ''}
+    <button class="b wide" data-act="clearOverrides" style="margin-top:6px">Clear every card's own overrides</button>
+  </div>
+
+  <div class="sec">
     <h3>Theme</h3>
     <div class="themes">
       ${THEMES.map(t => `<button class="theme ${b.theme === t.id ? 'on' : ''}" data-theme="${t.id}">
@@ -917,30 +1097,41 @@ function selectionPanel() {
     </div></div>`;
   };
 
-  const type = k && isTextKind(k.kind) ? `
+  const fontSelect = (value, attr, inherited) => `
+    <select class="b" style="flex:1" ${attr}>
+      ${inherited ? `<option value="">Theme default · ${esc(FONTS[value]?.label || value)}</option>` : ''}
+      ${FONT_KEYS.map(f => `<option value="${f}" ${!inherited && value === f ? 'selected' : ''}>${esc(FONTS[f].label)}</option>`).join('')}
+    </select>`;
+
+  const t = k && isTextKind(k.kind) ? typeOf(k) : null;
+  const own = p => k && k[p] !== undefined;
+
+  const type = t ? `
   <div class="sec">
     <h3>Text · ${KINDS.find(x => x[0] === k.kind)?.[1] ?? k.kind}</h3>
-    <div class="field"><label>Font</label><div class="grow"><div class="seg">
-      ${[['sans', 'Sans'], ['serif', 'Serif'], ['mono', 'Mono']].map(([v, n]) =>
-        `<button class="b ${k.family === v ? 'on' : ''}" data-type="family:${v}">${n}</button>`).join('')}
-    </div></div></div>
+    <div class="field"><label>Font</label><div class="grow">
+      ${fontSelect(t.family, 'data-type-family', !own('family'))}
+    </div></div>
     <div class="field"><label>Size</label><div class="grow">
       <button class="b ico" data-type="size:-1">−</button>
-      <input class="num" data-typeval="size" value="${k.size}">
+      <input class="num" data-typeval="size" value="${t.size}">
       <button class="b ico" data-type="size:+1">+</button>
     </div></div>
     <div class="field"><label>Weight</label><div class="grow"><div class="seg">
       ${[[400, 'Reg'], [560, 'Med'], [650, 'Semi'], [750, 'Bold']].map(([v, n]) =>
-        `<button class="b ${k.weight === v ? 'on' : ''}" data-type="weight:${v}">${n}</button>`).join('')}
+        `<button class="b ${own('weight') && t.weight === v ? 'on' : ''}" data-type="weight:${v}">${n}</button>`).join('')}
     </div></div></div>
     <div class="field"><label>Align</label><div class="grow"><div class="seg">
-      ${[['left', '⌫'], ['center', '≡'], ['right', '⌦']].map(([v, n]) =>
-        `<button class="b ${(k.align || 'left') === v ? 'on' : ''}" data-type="align:${v}" title="${v}">${n}</button>`).join('')}
+      ${[['left', 'Left'], ['center', 'Centre'], ['right', 'Right']].map(([v, n]) =>
+        `<button class="b ${t.align === v ? 'on' : ''}" data-type="align:${v}">${n}</button>`).join('')}
     </div></div></div>
     <div class="field"><label>Tone</label><div class="grow"><div class="seg">
       ${[['ink', 'Ink'], ['soft', 'Soft'], ['accent', 'Accent']].map(([v, n]) =>
-        `<button class="b ${(k.tone || 'ink') === v ? 'on' : ''}" data-type="tone:${v}">${n}</button>`).join('')}
+        `<button class="b ${own('tone') && t.tone === v ? 'on' : ''}" data-type="tone:${v}">${n}</button>`).join('')}
     </div></div></div>
+    ${['family','size','weight','tone','align'].some(own)
+      ? `<button class="b wide" data-type-reset style="margin-top:4px">Use the theme's ${esc((ROLES.find(r=>r[0]===k.kind)||['','text'])[1].toLowerCase())} style</button>`
+      : `<div class="muted">Inheriting this board's ${esc((ROLES.find(r=>r[0]===k.kind)||['','text'])[1].toLowerCase())} style. Change it here to override just this one, or set it for the whole board under Board · Typography.</div>`}
   </div>` : '';
 
   return `
@@ -964,12 +1155,12 @@ function selectionPanel() {
   <div class="sec">
     <h3>Components</h3>
     <div class="clist">
-      ${c.components.map((x, i) => `
-        <div class="crow ${Atlas.sel.cmpId === x.id ? 'on' : ''}" data-pick="${x.id}">
+      ${allCmps(c).map(({ cmp: x, depth }, i) => `
+        <div class="crow ${Atlas.sel.cmpId === x.id ? 'on' : ''}" data-pick="${x.id}" style="padding-left:${9 + depth * 14}px">
           <span class="name">${esc(componentLabel(x))}</span>
           <span class="kind">${x.kind}</span>
-          <button data-cmp="up:${x.id}" ${i === 0 ? 'style="visibility:hidden"' : ''}>↑</button>
-          <button data-cmp="down:${x.id}" ${i === c.components.length - 1 ? 'style="visibility:hidden"' : ''}>↓</button>
+          <button data-cmp="up:${x.id}">↑</button>
+          <button data-cmp="down:${x.id}">↓</button>
           <button data-cmp="rm:${x.id}">✕</button>
         </div>`).join('') || '<div class="muted">Empty card.</div>'}
     </div>
@@ -1124,14 +1315,21 @@ function wireSidebar() {
   body.querySelectorAll('[data-type]').forEach(b => b.onclick = () => {
     const [prop, raw] = b.dataset.type.split(':');
     let value = raw;
-    if (prop === 'size') value = Math.max(9, Math.min(96, k().size + (raw === '+1' ? 1 : -1)));
+    if (prop === 'size') value = Math.max(9, Math.min(120, typeOf(k()).size + (raw === '+1' ? 1 : -1)));
     if (prop === 'weight') value = +raw;
     Atlas.apply({ type: 'patchComponent', cardId: c().id, cmpId: k().id, patch: { [prop]: value } });
   });
   body.querySelectorAll('[data-typeval]').forEach(inp => inp.onchange = () => {
-    const v = Math.max(9, Math.min(96, parseInt(inp.value, 10) || k().size));
+    const v = Math.max(9, Math.min(120, parseInt(inp.value, 10) || typeOf(k()).size));
     Atlas.apply({ type: 'patchComponent', cardId: c().id, cmpId: k().id, patch: { size: v } });
   });
+  const famSel = body.querySelector('[data-type-family]');
+  if (famSel) famSel.onchange = () => Atlas.apply({ type: 'patchComponent', cardId: c().id, cmpId: k().id,
+    patch: { family: famSel.value || undefined } }, { label: 'Font' });
+  const reset = body.querySelector('[data-type-reset]');
+  if (reset) reset.onclick = () => Atlas.apply({ type: 'patchComponent', cardId: c().id, cmpId: k().id,
+    patch: { family: undefined, size: undefined, weight: undefined, tone: undefined, align: undefined } },
+    { label: 'Use theme style' });
 
   body.querySelectorAll('[data-pick]').forEach(r => r.onclick = e => {
     if (e.target.closest('[data-cmp]')) return;
@@ -1139,15 +1337,28 @@ function wireSidebar() {
   });
   body.querySelectorAll('[data-cmp]').forEach(b => b.onclick = () => {
     const [act, id] = b.dataset.cmp.split(':');
-    const list = c().components, i = list.findIndex(x => x.id === id);
+    const hit = findCmp(c(), id);
+    if (!hit) return;
     if (act === 'rm') Atlas.apply({ type: 'removeComponent', cardId: c().id, cmpId: id });
-    else Atlas.apply({ type: 'moveComponent', cardId: c().id, cmpId: id, to: i + (act === 'up' ? -1 : 1) });
+    else Atlas.apply({ type: 'moveComponent', cardId: c().id, cmpId: id, to: hit.index + (act === 'up' ? -1 : 1) });
   });
   const addSel = body.querySelector('[data-addsel]');
   if (addSel) addSel.onchange = () => {
     if (!addSel.value) return;
     Atlas.apply({ type: 'addComponent', cardId: c().id, component: newComponent(addSel.value) });
   };
+
+  const setRole = (kind, patch) => {
+    const type = { ...(Atlas.board.type || {}) };
+    type[kind] = { ...roleOf(kind), ...type[kind], ...patch };
+    Atlas.apply({ type: 'setBoard', patch: { type } }, { label: 'Typography' });
+  };
+  body.querySelectorAll('[data-role-family]').forEach(el => el.onchange = () =>
+    setRole(el.dataset.roleFamily, { family: el.value }));
+  body.querySelectorAll('[data-role-weight]').forEach(el => el.onchange = () =>
+    setRole(el.dataset.roleWeight, { weight: +el.value }));
+  body.querySelectorAll('[data-role-size]').forEach(el => el.onchange = () =>
+    setRole(el.dataset.roleSize, { size: Math.max(9, Math.min(120, parseInt(el.value, 10) || 16)) }));
 
   body.querySelectorAll('[data-theme]').forEach(b => b.onclick = () =>
     Atlas.apply({ type: 'setTheme', theme: b.dataset.theme }));
@@ -1207,6 +1418,21 @@ const MENU = {
   },
   library: () => showLibrary(),
   present: () => Present.start(),
+  resetType: () => {
+    Atlas.apply({ type: 'setBoard', patch: { type: {} } }, { label: 'Typography' });
+    flash("Back to the theme's typography");
+  },
+  clearOverrides: () => {
+    // Every card goes back to inheriting. What the theme says is what you see.
+    const strip = list => { for (const k of list) {
+      for (const prop of ['family', 'size', 'weight', 'tone', 'align']) delete k[prop];
+      if (k.children) strip(k.children);
+    }};
+    const cards = c => { strip(c.components); (c.children || []).forEach(cards); };
+    Atlas.board.cards.forEach(cards);
+    Atlas.apply({ type: 'setBoard', patch: {} }, { label: 'Clear text overrides' });
+    flash('Every card now follows the board');
+  },
   togglePush: () => {
     Atlas.apply({ type: 'setBoard', patch: { push: Atlas.board.push === false } }, { label: 'Overlap mode' });
     flash(Atlas.board.push !== false ? 'Cards push each other aside' : 'Cards may overlap');
@@ -1341,7 +1567,19 @@ function wire() {
 
     if (e.target.closest('[data-add]')) {
       const kind = e.target.closest('[data-add]').dataset.add;
-      Atlas.apply({ type: 'addComponent', cardId: cardEl.dataset.c, component: newComponent(kind) });
+      // With a component inside a toggle selected, new components land in that
+      // toggle rather than at the bottom of the card.
+      const sel = Atlas.sk;
+      let parentCmpId = null;
+      if (sel) {
+        const card = Atlas.card(cardEl.dataset.c);
+        if (sel.kind === 'toggle') parentCmpId = sel.id;
+        else {
+          const owner = allCmps(card).find(x => x.cmp.children?.some(ch => ch.id === sel.id));
+          if (owner) parentCmpId = owner.cmp.id;
+        }
+      }
+      Atlas.apply({ type: 'addComponent', cardId: cardEl.dataset.c, parentCmpId, component: newComponent(kind) });
       return;
     }
     if (e.target.closest('[data-act]') && cardEl) return;
@@ -1496,6 +1734,13 @@ function wire() {
   document.addEventListener('blur', () => commitEdit(), true);
 
   document.addEventListener('click', e => {
+    const tog = e.target.closest('[data-toggle]');
+    if (tog) {
+      const cardId = tog.closest('[data-c]').dataset.c;
+      const k = Atlas.component(cardId, tog.dataset.toggle);
+      if (k) Atlas.apply({ type: 'patchComponent', cardId, cmpId: k.id, patch: { open: !k.open } }, { label: 'Toggle' });
+      return;
+    }
     const head = e.target.closest('[data-acc]');
     if (!head || e.target.hasAttribute('contenteditable')) return;
     const cardId = head.closest('[data-c]').dataset.c;

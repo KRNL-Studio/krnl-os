@@ -88,29 +88,29 @@ const uid = p => p + randomUUID().replace(/-/g, '').slice(0, 10);
 
 // ---------------------------------------------------------------- model helpers
 
-const TYPE_DEFAULTS = {
-  headline:  { size: 22, weight: 650, family: 'sans',  tone: 'ink'  },
-  text:      { size: 15, weight: 400, family: 'sans',  tone: 'ink'  },
-  bullets:   { size: 15, weight: 400, family: 'sans',  tone: 'ink'  },
-  quote:     { size: 17, weight: 400, family: 'serif', tone: 'soft' },
-  code:      { size: 13, weight: 400, family: 'mono',  tone: 'ink'  },
-  accordion: { size: 15, weight: 560, family: 'sans',  tone: 'ink'  },
-};
-
+/**
+ * Components carry no typography unless the caller deliberately overrides it.
+ * Font, size, weight and tone resolve through the board's theme by role, so a
+ * board stays coherent and "headings are handwritten" is one decision rather
+ * than a property repeated on every card.
+ */
 function makeComponent(spec) {
   const kind = spec.kind || 'text';
-  const base = { id: uid('k'), kind, align: spec.align || 'left',
-                 ...(TYPE_DEFAULTS[kind] || TYPE_DEFAULTS.text) };
-  if (spec.size) base.size = spec.size;
-  if (spec.weight) base.weight = spec.weight;
-  if (spec.tone) base.tone = spec.tone;
-  if (spec.family) base.family = spec.family;
+  const base = { id: uid('k'), kind };
+  for (const prop of ['size', 'weight', 'tone', 'family', 'align']) {
+    if (spec[prop] !== undefined) base[prop] = spec[prop];
+  }
   if (spec.reveal !== undefined) base.reveal = spec.reveal;
 
   if (kind === 'bullets') base.items = spec.items || [];
   else if (kind === 'image') base.media = spec.media || null;
   else if (kind === 'link') { base.title = spec.title || spec.text || 'Link'; base.host = spec.host || ''; }
   else if (kind === 'accordion') { base.text = spec.text || ''; base.body = spec.body || ''; base.open = false; }
+  else if (kind === 'toggle') {
+    base.text = spec.text || 'Toggle';
+    base.open = spec.open !== false;
+    base.children = (spec.children || []).map(makeComponent);
+  }
   else if (kind !== 'divider') base.text = spec.text || '';
   return base;
 }
@@ -258,14 +258,20 @@ const CARD_SCHEMA = {
       items: {
         type: 'object',
         properties: {
-          kind: { type: 'string', enum: ['headline', 'text', 'bullets', 'quote', 'code', 'image', 'link', 'accordion', 'divider'] },
+          kind: { type: 'string',
+                  enum: ['title', 'headline', 'text', 'bullets', 'toggle', 'quote', 'code', 'image', 'link', 'board', 'widget', 'accordion', 'divider'],
+                  description: 'A toggle is a collapsible heading that holds other components in its children.' },
           text: { type: 'string' },
           items: { type: 'array', items: { type: 'string' }, description: 'Lines of a bullet list. These reveal one at a time when presenting.' },
           body: { type: 'string', description: 'Hidden content of an accordion.' },
-          size: { type: 'number' },
+          children: { type: 'array', items: { type: 'object' },
+                      description: 'Components inside a toggle. Same shape as any component.' },
+          size: { type: 'number', description: 'Only set this to deliberately break from the board style.' },
           weight: { type: 'number', enum: [400, 560, 650, 750] },
           tone: { type: 'string', enum: ['ink', 'soft', 'accent'] },
-          family: { type: 'string', enum: ['sans', 'serif', 'mono'] },
+          family: { type: 'string',
+                    enum: ['serif', 'sans', 'hand', 'mono'],
+                    description: 'Leave unset. The board decides fonts by role; set this only for a deliberate exception.' },
           align: { type: 'string', enum: ['left', 'center', 'right'] },
           reveal: { type: 'boolean', description: 'Give this component its own step when presenting.' },
         },
@@ -279,7 +285,7 @@ const TOOLS = [
   {
     name: 'atlas_create_board',
     description:
-      'Create a finished Atlas board. Give the cards and how they link; the app handles all layout, ' +
+      'Create a finished Atlas board. Give the cards and how they link; the app handles all layout, typography, ' +
       'arrow routing and the walkthrough order. Never provide coordinates. Use one title card with ' +
       'background:false, then body cards, and link them in the order you would explain them. Branch the ' +
       'links where the explanation genuinely branches — the camera pulls back to show a fork.',
@@ -288,7 +294,8 @@ const TOOLS = [
       properties: {
         name: { type: 'string' },
         folder: { type: 'string', description: 'Folder inside the library, created if missing.' },
-        theme: { type: 'string', enum: ['paper', 'press', 'slate'] },
+        theme: { type: 'string', enum: ['paper', 'press', 'slate'],
+                 description: 'Sets colour and typography for the whole board. Do not set fonts per component.' },
         cards: { type: 'array', items: CARD_SCHEMA },
         links: { type: 'array', description: 'Pairs of card ids, [from, to]. These become arrows and set the order the camera walks.',
                  items: { type: 'array', items: { type: 'string' } } },

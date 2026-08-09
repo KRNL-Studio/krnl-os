@@ -426,10 +426,33 @@ arrow key again and it picks you back up. Chrome hides completely for recording.
 
 ## 11. Theme system
 
-All design decisions live in one place and nowhere else.
+All design decisions live in one place and nowhere else. **Colour and typography
+are one system**, not two: a theme defines both, and typography is addressed by
+role rather than set per card.
 
-- A theme is a token document: palette, type scale, spacing scale, radii, shadows, borders,
-  grid, motion curves and durations, plus a small set of card recipes.
+### 11.1 Typography by role
+
+A theme sets type for each role — title, headline, body text, bullet list, toggle
+heading, quote, code. A board may override any role. A component stores **only
+what it personally overrides**, so resolution is:
+
+```
+component override  →  board role override  →  theme role default
+```
+
+This is what makes "headings are handwritten" a single decision instead of a
+property repeated on every card, and it is why changing a theme restyles work that
+already exists rather than only affecting new cards. Components created before
+this existed had the old defaults baked in; those exact values are shed on load,
+because they were defaults rather than decisions.
+
+Four fonts, one per job: serif, sans, handwritten, mono. Constraint is the
+feature — a board cannot become a font sampler.
+
+### 11.2 The rest
+
+- A theme is a token document: palette, spacing scale, radii, shadows, borders, grid,
+  motion curves and durations, plus the typography roles above.
 - Tokens compile to CSS custom properties. Switching a theme is swapping one file, live, with
   no rebuild.
 - **Nothing outside the token layer may name a literal colour, size, radius or duration.**

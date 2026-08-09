@@ -17,13 +17,18 @@
 
 function revealUnits(card) {
   const units = [];
-  for (const k of card.components) {
-    if (k.kind === 'bullets' && k.reveal !== false) {
-      for (let i = 1; i < (k.items || []).length; i++) units.push({ cmpId: k.id, item: i });
-    } else if (k.reveal === true) {
-      units.push({ cmpId: k.id, item: null });
+  // Toggles hold components, so reveal has to walk into them.
+  const walk = list => {
+    for (const k of list) {
+      if (k.kind === 'bullets' && k.reveal !== false) {
+        for (let i = 1; i < (k.items || []).length; i++) units.push({ cmpId: k.id, item: i });
+      } else if (k.reveal === true) {
+        units.push({ cmpId: k.id, item: null });
+      }
+      if (k.children) walk(k.children);
     }
-  }
+  };
+  walk(card.components);
   return units;
 }
 
@@ -136,12 +141,22 @@ function frameFor(cardIds) {
   const y1 = Math.max(...cards.map(c => c.y + (c._h || 0)));
   const w = Math.max(x1 - x0, 1), h = Math.max(y1 - y0, 1);
 
+  // The sidebar covers part of the window while editing and is hidden while
+  // presenting, so the usable area is not simply the window.
+  const side = document.getElementById('side');
+  const sideW = (side && !side.classList.contains('hidden') && !document.body.classList.contains('presenting'))
+    ? side.offsetWidth : 0;
+
   const padX = 120, padY = 110;
-  const availW = Math.max(innerWidth - padX * 2, 200);
+  const availW = Math.max(innerWidth - sideW - padX * 2, 200);
   const availH = Math.max(innerHeight - padY * 2, 200);
   const z = Math.min(Math.max(Math.min(availW / w, availH / h), 0.2), 1.8);
 
-  return { x: (innerWidth - w * z) / 2 - x0 * z, y: (innerHeight - h * z) / 2 - y0 * z, z };
+  return {
+    x: padX + (availW - w * z) / 2 - x0 * z,
+    y: padY + (availH - h * z) / 2 - y0 * z,
+    z,
+  };
 }
 
 // ---------------------------------------------------------------- controller
