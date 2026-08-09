@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Atlas</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<div id="stage">
+  <div id="dots"></div>
+  <div id="viewport"></div>
+</div>
+
+<button id="toggleSide" title="Toggle sidebar (⌘\)">☰</button>
+
+<aside id="side">
+  <div id="grab"></div>
+  <div id="tabs">
+    <button data-tab="selection">Selection</button>
+    <button data-tab="board">Board</button>
+    <button data-tab="library">Library</button>
+    <button data-tab="history">History</button>
+  </div>
+  <div id="body"></div>
+</aside>
+
+<div id="status">
+  <button class="b ico" data-act="zoomOut" title="Zoom out">−</button>
+  <span id="zoomLabel">100%</span>
+  <button class="b ico" data-act="zoomIn" title="Zoom in">+</button>
+  <button class="b" data-act="fit" title="Fit board (⌘0)">Fit</button>
+  <button class="b" data-act="tidy" title="Tidy board (⇧⌘T)">Tidy</button>
+  <button class="b" data-act="newCard" title="New card (⌘↩)">+ Card</button>
+</div>
+
+<div id="hint"></div>
+
+<!-- The library: everything at once, with search and management. -->
+<div id="library">
+  <div id="libpanel">
+    <header>
+      <input id="libSearch" placeholder="Search boards…" autocomplete="off" spellcheck="false">
+      <button class="b" id="libFolder">New folder</button>
+      <button class="b primary" id="libNew">New board</button>
+      <button class="b ico" id="libClose" title="Close">✕</button>
+    </header>
+    <div id="libBody"></div>
+  </div>
+</div>
+
+<script src="store.js"></script>
+<script src="app.js"></script>
+</body>
+</html>

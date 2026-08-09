@@ -1,0 +1,96 @@
+#!/bin/bash
+# Build Atlas.app and install it.
+#
+# SwiftPM cannot build anything on this machine (Command Line Tools ships a
+# PackageDescription dylib missing Package.__allocating_init, so every manifest
+# fails to link). swiftc directly is both the only option and faster.
+#
+#   ./build.sh            build into ./build
+#   ./build.sh install    build, then install to /Applications
+
+set -euo pipefail
+cd "$(dirname "$0")"
+
+APP="build/Atlas.app"
+SDK="$(xcrun --show-sdk-path)"
+BUNDLE_ID="studio.krnl.atlas"
+
+mkdir -p build
+
+# ---------------------------------------------------------------- icon
+if [ ! -f build/AppIcon.icns ] || [ tools/make-icon.swift -nt build/AppIcon.icns ]; then
+  if [ -f tools/make-icon.swift ]; then
+    swift tools/make-icon.swift build/AppIcon.iconset >/dev/null 2>&1 || true
+    [ -d build/AppIcon.iconset ] && iconutil -c icns build/AppIcon.iconset -o build/AppIcon.icns 2>/dev/null || true
+  fi
+fi
+
+# ---------------------------------------------------------------- bundle
+rm -rf "$APP"
+mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/web"
+
+swiftc \
+  -swift-version 5 \
+  -target arm64-apple-macos14.0 \
+  -sdk "$SDK" \
+  -O \
+  -framework AppKit -framework WebKit -framework CryptoKit \
+  -o "$APP/Contents/MacOS/Atlas" \
+  shell/main.swift
+
+cp -R web/. "$APP/Contents/Resources/web/"
+[ -f build/AppIcon.icns ] && cp build/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
+
+cat > "$APP/Contents/Info.plist" <<PLIST
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>Atlas</string>
+  <key>CFBundleDisplayName</key><string>Atlas</string>
+  <key>CFBundleExecutable</key><string>Atlas</string>
+  <key>CFBundleIdentifier</key><string>${BUNDLE_ID}</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>0.1</string>
+  <key>CFBundleVersion</key><string>$(date +%Y%m%d%H%M)</string>
+  <key>CFBundleIconFile</key><string>AppIcon</string>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+  <key>NSPrincipalClass</key><string>NSApplication</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.productivity</string>
+  <key>NSHumanReadableCopyright</key><string>Rohit</string>
+</dict>
+</plist>
+PLIST
+
+printf 'APPL????' > "$APP/Contents/PkgInfo"
+codesign --force --deep --sign - "$APP" >/dev/null 2>&1 || true
+
+echo "built $APP"
+
+# ---------------------------------------------------------------- install
+if [ "${1:-}" = "install" ]; then
+  DEST="/Applications/Atlas.app"
+  if [ ! -w /Applications ]; then
+    mkdir -p "$HOME/Applications"; DEST="$HOME/Applications/Atlas.app"
+  fi
+
+  # Only ever replace our own bundle, never something else sharing the name.
+  if [ -e "$DEST" ]; then
+    EXISTING="$(defaults read "$DEST/Contents/Info" CFBundleIdentifier 2>/dev/null || echo "")"
+    if [ "$EXISTING" != "$BUNDLE_ID" ]; then
+      echo "refusing to replace $DEST (bundle id '$EXISTING', expected '$BUNDLE_ID')"
+      exit 1
+    fi
+    osascript -e 'quit app "Atlas"' >/dev/null 2>&1 || true
+    sleep 1
+    rm -rf "$DEST"
+  fi
+
+  cp -R "$APP" "$DEST"
+  codesign --force --deep --sign - "$DEST" >/dev/null 2>&1 || true
+  xattr -dr com.apple.quarantine "$DEST" 2>/dev/null || true
+  /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
+    -f "$DEST" >/dev/null 2>&1 || true
+  echo "installed $DEST"
+fi

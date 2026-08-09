@@ -465,23 +465,106 @@ than by discipline.
 
 ---
 
-## 13. File format
+## 13. Storage and the library
 
-Clean break from `.vantage`. No migration code; the three v1 boards are archived.
+The single rule: **files are the truth, anything fast is derived and disposable.**
+Delete every derived artefact and nothing is lost. This is the only shape where the
+app, Finder, backup, git and an agent can all work on the same data without a
+server arbitrating between them.
+
+### 13.1 Layout
 
 ```
-Name.atlas/
-  board.json          current model
-  ops.jsonl           append-only operation log, the revision history
-  media/<sha256>.ext  images and video, content-addressed
-  widgets/<id>/       local HTML widget bundles
-  links/<hash>.json   cached link previews
-  theme.json          optional per-board theme override
-  preview.png         library thumbnail
+~/Atlas/                                  the library, its own top-level folder
+  Research/                               folders, nested to any depth
+    Retrieval pipeline.atlas/
+      board.json                          materialised current state
+      history.jsonl                       append-only operation log
+      media/<sha256>.png                  content-addressed, duplicates cost nothing
+      widgets/<id>/index.html             local HTML widgets
+      links/<sha1>.json                   cached link previews
+      preview.png                         library thumbnail
+  Videos/
+    Why agents forget.atlas/
+  .atlas/
+    index.sqlite                          derived: search, recents, backlinks
+    settings.json                         theme, preferences, window state
+    trash/                                deleted boards, recoverable
 ```
 
-A directory package, diffable, agent-writable, and nothing outside the user's own
-filesystem. This part of v1 was right.
+A board is a folder. It can be moved in Finder, zipped, committed, or handed to
+someone. Nothing about it requires Atlas to be running.
+
+### 13.2 Identity
+
+`board.json` carries a stable `id` (UUID) assigned at creation. **Links reference
+that id, never a path**, so renaming a board or dragging it into another folder
+never breaks anything pointing at it. The index maps id to current path; if the
+index is missing it is rebuilt by walking the library.
+
+### 13.3 History
+
+`history.jsonl` is append-only, one operation per line, with a timestamp, the
+operation, its inverse, and the actor (`user` or an agent name).
+
+```jsonl
+{"t":1765270440123,"by":"user","op":{"type":"patchComponent",...},"inv":{...},"label":"Edit text"}
+```
+
+- **Durable.** History survives quitting. The current in-memory approach loses it,
+  which is a defect against the requirement, not a simplification.
+- **Replayable.** Any prior state is reachable by applying inverses back down the
+  log. The version list in the sidebar is a view of this file.
+- **The agent's diff.** `changes_since(revision)` is a slice of this log. This is
+  what makes "tidy up the bit I just changed" possible.
+- **Compaction.** When the log passes 5,000 entries, everything older than the last
+  200 is folded into a `snapshot` line holding the full board at that point. The log
+  stays bounded, and history before the snapshot collapses to "restore to here"
+  rather than per-operation. Compaction never runs while the app is mid-edit.
+
+`board.json` is a materialised cache of replaying the log. If the two ever
+disagree, the log wins and `board.json` is rewritten from it.
+
+### 13.4 Concurrency with agents
+
+The app watches `history.jsonl`. When an agent appends operations, the app applies
+only the new lines to its in-memory board rather than reloading the file. Undo
+stays valid because it is a list of operations rather than a snapshot of a world
+that no longer exists. This is the direct fix for v1 destroying agent work on Cmd-Z.
+
+Writes are append-only and line-atomic, so interleaving is safe without a lock.
+
+### 13.5 The derived index
+
+`index.sqlite` holds board metadata, full text of every component, and the link
+graph. It powers search, recents and backlinks. It is **never authoritative**: it is
+rebuilt by walking the library, and deleting it cannot lose work. Every write goes
+to the files first and the index second.
+
+### 13.6 Navigating the library
+
+Two surfaces, because they serve different moments:
+
+- **Sidebar** — recents and the folder tree, for jumping between boards without
+  leaving what you are doing.
+- **Library screen** — a full-window view of everything: folders, thumbnails,
+  search, sort by recently changed, move, rename, duplicate, trash and restore.
+
+### 13.7 Links between boards
+
+A card can point at another board by id. The target board shows its backlinks, so a
+folder of boards becomes one connected map rather than isolated files. Link
+integrity is maintained by the index; a link to a trashed board degrades to a dead
+reference that the UI shows plainly rather than hiding.
+
+Atlas has **no dependency on the rohit_brain vault**. It is a self-contained
+application with its own library.
+
+### 13.8 Media
+
+Imported images and video are hashed and stored as `media/<sha256>.<ext>`, so the
+same screenshot dropped into ten cards is stored once. Media referenced by no
+component is swept into the board's trash on close, never deleted outright.
 
 ---
 
