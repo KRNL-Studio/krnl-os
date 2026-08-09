@@ -1383,8 +1383,8 @@ function render() {
     fb.classList.toggle('on', flowOn());
     fb.textContent = flowOn() ? 'Layout on' : 'Layout off';
     fb.title = flowOn()
-      ? 'Connected cards are held in the layout. Click to place them freely. (⇧⌘L)'
-      : 'Place cards freely. Click to lay them out along the arrows. (⇧⌘L)';
+      ? 'Connected cards are held in the layout. Click to place them freely. (⌥⌘L)'
+      : 'Place cards freely. Click to lay them out along the arrows. (⌥⌘L)';
   }
   renderArrows();
   drawSidebar();
