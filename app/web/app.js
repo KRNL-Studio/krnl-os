@@ -846,9 +846,15 @@ function cardHTML(c, nested = false) {
  * tell the difference.
  */
 
-const CELL = 1200;
-const MOUNT_MARGIN = 700;      // mount this far outside the viewport
-const KEEP_MARGIN = 1500;      // and do not unmount until this far out
+/* Virtualisation only earns its keep on a board big enough to need it. Below
+   this, every card is mounted and the camera does no DOM work at all, which is
+   the behaviour that was working. Memory was never the bottleneck at this size:
+   a 200-card board measured 120MB either way. */
+const VIRTUALISE_ABOVE = 400;
+const MOUNT_MARGIN = 1400;     // mount this far outside the viewport
+const KEEP_MARGIN = 2600;      // and do not unmount until this far out
+
+const virtualising = () => Atlas.board && Atlas.board.cards.length > VIRTUALISE_ABOVE;
 const sizeCache = new Map();   // cardId -> { key, w, h }
 const mountedEls = new Map();  // cardId -> element
 const elPool = [];
@@ -916,6 +922,7 @@ function unmountCard(id) {
 
 /** Cards whose rectangle falls within a margin of the viewport. */
 function cardsNear(margin) {
+  if (!virtualising()) return new Set(Atlas.board.cards.map(c => c.id));
   const m = margin / camera.z;
   const x0 = (0 - camera.x) / camera.z - m, y0 = (0 - camera.y) / camera.z - m;
   const x1 = (innerWidth - camera.x) / camera.z + m, y1 = (innerHeight - camera.y) / camera.z + m;
@@ -1047,7 +1054,7 @@ function leavesCorrectly(a, b, dir) {
  * few hundred nodes at most, so A* over it costs well under a millisecond and
  * can run while a card is being dragged.
  */
-function routeArrow(from, to, cards) {
+function routeArrow(from, to, cards, arrowId) {
   const a = rectOf(from), b = rectOf(to);
 
   // Only cards near the run can be in the way.
@@ -1069,6 +1076,7 @@ function routeArrow(from, to, cards) {
   const endSides = sidesFor(Math.abs(dx) >= Math.abs(dy) ? 'h' : 'v')
     .map(sd => ({ e: 'w', w: 'e', s: 'n', n: 's' }[sd]));
 
+  const remembered = arrowId ? routeMemory.get(arrowId) : null;
   let best = null;
   const trySides = (starts, ends) => {
     for (const ss of starts) {
@@ -1076,10 +1084,15 @@ function routeArrow(from, to, cards) {
         const p = anchorOn(a, ss), q = anchorOn(b, es);
         const path = latticePath(p, q, rects, [a, b]);
         if (!path) continue;
-        const cost = path.cost + (ss === startSides[0] ? 0 : 70) + (es === endSides[0] ? 0 : 70);
-        if (!best || cost < best.cost) best = { pts: path.pts, cost };
-        // A clean, near-direct run is not going to be beaten; stop looking.
-        if (best.cost < Math.abs(dx) + Math.abs(dy) + 200) return true;
+        // Favour the obvious facing sides, and favour whatever this arrow used
+        // last, so it settles instead of hunting.
+        let cost = path.cost
+                 + (ss === startSides[0] ? 0 : 90)
+                 + (es === endSides[0] ? 0 : 90)
+                 + (path.pts.length - 2) * 40;
+        if (remembered && remembered.ss === ss && remembered.es === es) cost *= 0.8;
+        if (!best || cost < best.cost) best = { pts: path.pts, cost, ss, es };
+        if (best.cost < Math.abs(dx) + Math.abs(dy) + 160) return true;
       }
     }
     return false;
@@ -1087,6 +1100,7 @@ function routeArrow(from, to, cards) {
   if (!trySides(startSides.slice(0, 2), endSides.slice(0, 2))) {
     trySides(startSides, endSides);
   }
+  if (best && arrowId) routeMemory.set(arrowId, { ss: best.ss, es: best.es });
 
   // Fully enclosed: draw the direct line rather than nothing at all.
   if (!best) {
@@ -1271,6 +1285,10 @@ function head(q) {
 }
 
 const routeCache = new Map();
+/* Which sides an arrow last used. A route that is only marginally better is not
+   worth switching to: an arrow that keeps flipping between two equally good
+   paths while a card moves reads as a glitch, however correct each frame is. */
+const routeMemory = new Map();
 
 /** Geometry that a route depends on: the two cards, and anything near the run. */
 function routeKey(from, to, cards) {
@@ -1289,11 +1307,11 @@ function routeKey(from, to, cards) {
   return k;
 }
 
-function cachedRoute(from, to, cards) {
-  const key = routeKey(from, to, cards);
+function cachedRoute(from, to, cards, arrowId) {
+  const key = (arrowId || '') + '|' + routeKey(from, to, cards);
   const hit = routeCache.get(key);
   if (hit) return hit;
-  const route = routeArrow(from, to, cards);
+  const route = routeArrow(from, to, cards, arrowId);
   if (routeCache.size > 400) routeCache.clear();
   routeCache.set(key, route);
   return route;
@@ -1309,7 +1327,7 @@ function renderArrows(preview) {
   for (const a of arrows) {
     const from = Atlas.card(a.from.cardId), to = Atlas.card(a.to.cardId);
     if (!from || !to) continue;
-    const route = cachedRoute(from, to, cards);
+    const route = cachedRoute(from, to, cards, a.id);
     if (!route) continue;
     const pts = route.pts, q = pts[pts.length - 1];
     const on = Atlas.sel.arrowId === a.id;
@@ -1356,7 +1374,9 @@ const camera = {
     grid.style.backgroundPosition = `${this.x % step}px ${this.y % step}px`;
     const l = document.getElementById('zoomLabel');
     if (l) l.textContent = Math.round(this.z * 100) + '%';
-    if (typeof syncMounted === 'function' && Atlas.board) { syncMounted(); renderArrows(); }
+    // On a normal board nothing here depends on the camera, so the camera does
+    // no work beyond the transform. Only a virtualised board needs to re-cull.
+    if (Atlas.board && virtualising()) { syncMounted(); renderArrows(); }
   },
   toBoard(sx, sy) { return { x: (sx - this.x) / this.z, y: (sy - this.y) / this.z }; },
   zoomAt(sx, sy, f) {
