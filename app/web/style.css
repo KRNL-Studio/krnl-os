@@ -99,7 +99,10 @@ button { background: none; border: 0; cursor: default; }
   display: flex; flex-direction: column;
   transition: top var(--t-base) var(--ease), left var(--t-base) var(--ease);
 }
-.card.settling { transition: none; }
+/* While a card is being dragged nothing eases. Neighbours are being told a new
+   position every frame, and a transition just makes them chase the cursor a
+   couple of hundred milliseconds behind it. */
+body.dragging .card { transition: none; }
 .card.bg { background: var(--fill); }
 .card.bd { border: var(--border) solid var(--stroke); }
 .card.bare { padding: 6px 8px; }
@@ -112,7 +115,9 @@ button { background: none; border: 0; cursor: default; }
 .card.dark .cmp.divider { background: rgba(255,255,255,.16); }
 .card.dark .cmp.link { border-color: rgba(255,255,255,.18); }
 .card.dark .cmp.link span { color: rgba(246,245,242,.55); }
-.card.sel { outline: max(var(--border), 2px) solid var(--accent); outline-offset: 0; }
+/* The selected card carries controls that hang outside its edges, so it has to
+   sit above its neighbours or they paint over them. */
+.card.sel { outline: max(var(--border), 2px) solid var(--accent); outline-offset: 0; z-index: 5; }
 .card.hfixed { overflow: hidden; }
 .card.hfixed.clipped::after {
   content: ""; position: absolute; left: 1px; right: 1px; bottom: 1px; height: 42px;
@@ -180,14 +185,23 @@ button { background: none; border: 0; cursor: default; }
 .grip button:hover { background: rgba(0,0,0,.09); color: var(--ink); }
 
 /* in-card quick add: composing a card happens on the card */
-.adder { display: none; gap: 4px; align-items: center; flex-wrap: wrap; margin-top: 12px; padding-top: 11px; border-top: 1px dashed var(--line); }
-.card.sel > .adder { display: flex; }
-.card.dark.sel > .adder { border-top-color: rgba(255,255,255,.16); }
+/* The add-a-part strip is a control, not content, so it hangs below the card
+   rather than sitting inside its layout. In the flow it made a card 78px taller
+   the instant you selected it, and that growth shoved the card's neighbours
+   aside just because you had clicked on it. */
+.adder {
+  display: none; position: absolute; left: 0; top: calc(100% + 8px);
+  gap: 4px; align-items: center; flex-wrap: wrap; max-width: 460px;
+  padding: 6px; border-radius: var(--r-ctrl);
+  background: var(--panel); border: 1px solid var(--panel-line);
+  backdrop-filter: blur(8px);
+}
+.card.sel > .adder { display: flex; z-index: 6; }
 .adder button {
   height: 25px; padding: 0 9px; border-radius: 7px; font-size: 12px;
   color: var(--ink-3); background: rgba(0,0,0,.05);
 }
-.card.dark .adder button { color: rgba(246,245,242,.72); background: rgba(255,255,255,.1); }
+.card.dark .adder button { color: var(--ink-3); background: rgba(0,0,0,.05); }
 .adder button:hover { background: var(--accent-soft); color: var(--accent); }
 
 .rz { position: absolute; z-index: 8; }

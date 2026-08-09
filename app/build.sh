@@ -89,10 +89,15 @@ if [ "${1:-}" = "install" ]; then
     # `open -a Atlas` failing with -600 against a half-dead process.
     for _ in $(seq 1 40); do pgrep -x Atlas >/dev/null || break; sleep 0.25; done
     pgrep -x Atlas >/dev/null && { pkill -x Atlas; sleep 1; }
-    rm -rf "$DEST"
   fi
 
-  cp -R "$APP" "$DEST"
+  # Update the bundle's contents in place rather than deleting and recreating it.
+  # Deleting gives the new bundle a different inode, and the Dock, which tracks
+  # recent apps by bookmark rather than by path, stops recognising it as the app
+  # already listed and adds a second entry. That is where the duplicate Atlas
+  # icons came from: one more every time it was rebuilt.
+  mkdir -p "$DEST"
+  rsync -a --delete "$APP/" "$DEST/"
   codesign --force --deep --sign - "$DEST" >/dev/null 2>&1 || true
   xattr -dr com.apple.quarantine "$DEST" 2>/dev/null || true
   /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \

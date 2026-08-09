@@ -664,35 +664,105 @@ function arrange(ids) {
  * Reflow only runs when something grows, and only downward, because a general
  * resolve pass overrides deliberate placement. This is the opposite case: while
  * you are actively dragging, you have said where the card goes, so everything
- * else yields. Displacement is along the axis of least overlap and cascades, so
- * a shoved card shoves the next one.
+ * else yields.
+ *
+ * The whole layout is recomputed from `baseline` — where every card sat when the
+ * drag began — on every frame. That is what makes it feel solid. The result is a
+ * pure function of where the lead card is right now, so the same gesture always
+ * lands the same way, dragging back brings everything home, and how fast you
+ * move the mouse changes nothing.
+ *
+ * Nudging cards by their current overlap and keeping the result, which is what
+ * this did before, accumulates instead: a slow drag and a fast drag over the same
+ * path ended somewhere different, shoved cards never came back, and once a card
+ * was pushed past the lead's centre the direction test inverted and it oscillated.
  */
-function pushNeighbours(lead, passes = 4) {
+function pushNeighbours(lead, baseline, axisLock) {
   const cards = Atlas.board.cards;
-  const moved = new Set([lead.id]);
   const pad = GAP / 2;
 
-  for (let pass = 0; pass < passes; pass++) {
-    let any = false;
-    for (const a of cards) {
-      if (!moved.has(a.id)) continue;
-      const ax0 = a.x - pad, ay0 = a.y - pad;
-      const ax1 = a.x + (a._w || 0) + pad, ay1 = a.y + (a._h || 0) + pad;
-      for (const b of cards) {
-        if (b.id === a.id || b.id === lead.id) continue;
-        const bw = b._w || 0, bh = b._h || 0;
-        const ox = Math.min(ax1, b.x + bw) - Math.max(ax0, b.x);
-        const oy = Math.min(ay1, b.y + bh) - Math.max(ay0, b.y);
-        if (ox <= 0 || oy <= 0) continue;
-        if (ox < oy) b.x = Math.round(b.x + (b.x + bw / 2 >= a.x + (a._w || 0) / 2 ? ox : -ox));
-        else         b.y = Math.round(b.y + (b.y + bh / 2 >= a.y + (a._h || 0) / 2 ? oy : -oy));
-        moved.add(b.id);
-        any = true;
-      }
-    }
-    if (!any) break;
+  // Everything starts the frame where it started the drag, then we solve.
+  for (const c of cards) {
+    if (c.id === lead.id) continue;
+    const p = baseline.get(c.id);
+    if (p) { c.x = p.x; c.y = p.y; }
   }
-  moved.delete(lead.id);
+
+  /* A shoved card shoves the next one, so this runs as a queue rather than a
+     fixed number of sweeps. A fixed count silently gives up part way down a long
+     line: at six sweeps, dragging into the top of an eight-row column left the
+     bottom cards still overlapping, because the shove had further to travel than
+     it was allowed to. The cap below only exists so a pathological board cannot
+     spin; ordinary boards drain the queue long before reaching it. */
+  const moved = new Set();
+  const queue = [lead];
+  const cap = cards.length * 8 + 16;
+  let pops = 0;
+
+  while (queue.length && pops++ < cap) {
+    const a = queue.shift();
+    const aw = a._w || 0, ah = a._h || 0;
+    for (const b of cards) {
+      if (b.id === a.id || b.id === lead.id) continue;
+      const bw = b._w || 0, bh = b._h || 0;
+
+      /* Two cards placed closer together than the standard gap were put there on
+         purpose, so this keeps whatever clearance they already had rather than
+         prising them apart to the full gap. Without that, dragging any card on a
+         tightly packed board made the whole thing spring open, and it stayed
+         open. The pair is still never allowed to actually overlap. */
+      const ap = baseline.get(a.id) || a, bp = baseline.get(b.id) || b;
+      const rest = Math.max(ap.x - (bp.x + bw), bp.x - (ap.x + aw),
+                            ap.y - (bp.y + bh), bp.y - (ap.y + ah));
+      const gap = Math.max(0, Math.min(pad, rest));
+
+      // How far b would have to travel each way to be clear of a. Measuring the
+      // escape rather than the width of the overlap matters once a card is
+      // dragged far enough to cover a neighbour outright: the overlap is then
+      // narrower than the distance needed to get out, so shifting by it leaves
+      // the two still on top of each other, every frame, for the rest of the
+      // drag. That is the overlapping that would not go away.
+      const exR = (a.x + aw + gap) - b.x;
+      const exL = (b.x + bw) - (a.x - gap);
+      const exD = (a.y + ah + gap) - b.y;
+      const exU = (b.y + bh) - (a.y - gap);
+      if (exR <= 0 || exL <= 0 || exD <= 0 || exU <= 0) continue;   // already clear
+
+      // Axis and direction are settled at first contact and held until the card
+      // is clear. Recomputed every frame they invert the moment the lead passes
+      // the card's centre, and it gets hauled back through the card pushing it.
+      // Fixing them on contact is also what makes this read as shoving things
+      // along ahead of you rather than cards deciding for themselves.
+      const ex = Math.min(exR, exL), ey = Math.min(exD, exU);
+      const shortestWayOut = () => ex < ey
+        ? { axis: 'x', sign: exR <= exL ? 1 : -1 }
+        : { axis: 'y', sign: exD <= exU ? 1 : -1 };
+
+      let lock = axisLock.get(b.id);
+      if (!lock) axisLock.set(b.id, lock = shortestWayOut());
+      else {
+        // The hold is what stops a card flip-flopping as ex and ey cross, but
+        // it is not absolute: once the other way out is less than half as far,
+        // clinging to the original axis would fling the card across the board
+        // to escape an overlap it could step out of.
+        const held  = lock.axis === 'x' ? ex : ey;
+        const other = lock.axis === 'x' ? ey : ex;
+        if (other * 2 < held) axisLock.set(b.id, lock = shortestWayOut());
+      }
+
+      if (lock.axis === 'x') b.x = Math.round(b.x + (lock.sign > 0 ? exR : -exL));
+      else                   b.y = Math.round(b.y + (lock.sign > 0 ? exD : -exU));
+
+      // Re-queued every time it actually moves, because a card already shoved
+      // once can be caught again by whatever it shoved into.
+      moved.add(b.id);
+      queue.push(b);
+    }
+  }
+
+  // A card that is clear again forgets its lock, so a later approach from a
+  // different side is free to choose afresh.
+  for (const id of [...axisLock.keys()]) if (!moved.has(id)) axisLock.delete(id);
   return moved;
 }
 
@@ -862,10 +932,15 @@ let pinned = new Set();   // cards that must stay mounted regardless of the came
 
 /** What a card's measured size depends on. */
 function sizeKey(c) {
-  return JSON.stringify([c.width, c.height, c.chrome.background, c.chrome.border,
-                         Atlas.board.theme, Atlas.board.type,
-                         allCmps(c).map(({ cmp }) => [cmp.kind, cmp.text, cmp.items, cmp.open,
-                                                      cmp.size, cmp.family, cmp.weight, cmp.height])]);
+  const own = x => [x.width, x.height, x.chrome.background, x.chrome.border,
+                    allCmps(x).map(({ cmp }) => [cmp.kind, cmp.text, cmp.items, cmp.open,
+                                                 cmp.size, cmp.family, cmp.weight, cmp.height]),
+                    // A card renders its nested children inside itself, so its height
+                    // depends on them. Leaving them out left the cache handing back a
+                    // stale size forever, and a card with a wrong size is invisible to
+                    // the push system.
+                    (x.children || []).map(own)];
+  return JSON.stringify([own(c), Atlas.board.theme, Atlas.board.type]);
 }
 
 function takeEl() { return elPool.pop() || document.createElement('div'); }
@@ -996,6 +1071,23 @@ function render() {
     String(Atlas.board.arrowWidth ?? Themes.active?.arrows?.width ?? 1.8));
   renderArrows();
   drawSidebar();
+}
+
+/** Put one card's element where the model says it is. */
+function paintCard(id) {
+  const el = mountedEls.get(id), c = Atlas.card(id);
+  if (el && c) { el.style.left = c.x + 'px'; el.style.top = c.y + 'px'; }
+}
+
+/* Pointer events can arrive faster than the screen refreshes, and routing every
+   arrow is real work. Coalescing to one pass per frame means a fast drag does the
+   work once per painted frame instead of several times for the same frame. */
+let arrowFrame = 0;
+function queueArrows() {
+  if (arrowFrame) return;
+  // The flag is cleared before the work, not after, so a throw inside routing
+  // cannot leave it stuck on and silently stop arrows redrawing for good.
+  arrowFrame = requestAnimationFrame(() => { arrowFrame = 0; renderArrows(); });
 }
 
 // ---------------------------------------------------------------- arrows
@@ -2003,6 +2095,9 @@ function wire() {
   // Every card's position when the drag began, so the whole displacement undoes
   // as one step rather than leaving the shoved cards where they landed.
   let startPositions = new Map();
+  // Which way each neighbour agreed to yield, held for the length of the drag.
+  let pushAxis = new Map();
+  let pushedNow = new Set();
   let dragCmp = null;
 
   stage.addEventListener('pointerdown', e => {
@@ -2107,10 +2202,17 @@ function wire() {
 
       if (!e.target.hasAttribute('contenteditable') && !Atlas.find(cardId).parent) {
         target = Atlas.card(cardId);
+        // Push works off measured rectangles, so they have to be right before the
+        // first frame, not a frame or two into the gesture.
+        measure();
         start = { x: target.x, y: target.y };
         startPositions = new Map(Atlas.board.cards.map(c => [c.id, { x: c.x, y: c.y }]));
+        pushAxis = new Map();
+        pushedNow = new Set();
         mode = 'move';
-        mountedEls.get(cardId)?.classList.add('settling');
+        // Nothing eases while a drag is in flight. A transition on a target that
+        // moves every frame never arrives, and the neighbours trail the cursor.
+        document.body.classList.add('dragging');
         stage.setPointerCapture(e.pointerId);
       }
       return;
@@ -2146,17 +2248,16 @@ function wire() {
     if (mode === 'move') {
       target.x = Math.round(start.x + dx / camera.z);
       target.y = Math.round(start.y + dy / camera.z);
-      const el = mountedEls.get(target.id);
-      if (el) { el.style.left = target.x + 'px'; el.style.top = target.y + 'px'; }
+      paintCard(target.id);
       if (Atlas.board.push !== false) {
-        // Neighbours keep their transition, so they glide aside rather than snap.
-        for (const id of pushNeighbours(target)) {
-          const e2 = mountedEls.get(id);
-          const c2 = Atlas.card(id);
-          if (e2 && c2) { e2.style.left = c2.x + 'px'; e2.style.top = c2.y + 'px'; }
-        }
+        const now = pushNeighbours(target, startPositions, pushAxis);
+        // Cards that were shoved a moment ago and are clear now have been put
+        // back in the model, so their DOM has to follow them home.
+        for (const id of pushedNow) if (!now.has(id)) paintCard(id);
+        for (const id of now) paintCard(id);
+        pushedNow = now;
       }
-      renderArrows();
+      queueArrows();
       return;
     }
 
@@ -2180,7 +2281,9 @@ function wire() {
 
   stage.addEventListener('pointerup', e => {
     stage.classList.remove('panning');
-    document.querySelectorAll('.settling').forEach(el => el.classList.remove('settling'));
+    document.body.classList.remove('dragging');
+    pushAxis = new Map();
+    pushedNow = new Set();
     document.querySelectorAll('.card.linkto').forEach(el => el.classList.remove('linkto'));
 
     if (mode === 'cmpdrag' && dragCmp) {
