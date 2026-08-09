@@ -1,0 +1,4 @@
+design/perf/webkit-run
+*.dSYM
+node_modules/
+.DS_Store

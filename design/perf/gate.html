@@ -1,0 +1,650 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<title>Atlas — canvas performance gate</title>
+<style>
+  :root {
+    --canvas-bg: #F7F6F3;
+    --grid-dot: #D6D4CD;
+    --card-fill: #FFFFFF;
+    --card-border: #E5E2DB;
+    --ink: #1B1A19;
+    --ink-soft: #73706B;
+    --accent: #3B5BDB;
+    --radius: 14px;
+    --pad: 20px;
+  }
+  * { box-sizing: border-box; margin: 0; }
+  html, body { height: 100%; overflow: hidden; font: 14px/1.45 -apple-system, BlinkMacSystemFont, "SF Pro Text", system-ui, sans-serif; }
+  body { background: var(--canvas-bg); color: var(--ink); }
+
+  #stage { position: fixed; inset: 0; overflow: hidden; cursor: grab; }
+  #stage.dragging { cursor: grabbing; }
+
+  /* Grid is a fixed-size repeating background on the stage, phase-shifted on pan
+     only. Zoom-independent: constant screen spacing, zero per-frame cost. */
+  #grid {
+    position: absolute; inset: -100px;
+    background-image: radial-gradient(circle at 1px 1px, var(--grid-dot) 1.1px, transparent 1.1px);
+    background-size: 28px 28px;
+    pointer-events: none;
+  }
+
+  /* The camera. One composited transform for the entire board. */
+  #viewport { position: absolute; top: 0; left: 0; transform-origin: 0 0; }
+  #viewport.hidden { display: none; }
+
+  /* Far-zoom overview. Below ~18% a card is under 50px wide, so individual DOM
+     nodes are pure cost. The whole board draws as rectangles into one canvas
+     instead: no DOM churn at all, and it reads as a map. */
+  #overview { position: absolute; inset: 0; pointer-events: none; display: none; }
+  #overview.on { display: block; }
+
+  .card {
+    position: absolute;
+    background: var(--card-fill);
+    border: 1px solid var(--card-border);
+    border-radius: var(--radius);
+    padding: var(--pad);
+    box-shadow: 0 3px 12px rgba(0,0,0,.06);
+    contain: layout style paint;
+  }
+  /* Level of detail. Below ~45% zoom the text is unreadable anyway, so it is
+     replaced by bars: cheaper to lay out, and a zoomed-out board reads as a map
+     instead of a field of noise. Below ~18% only the card shape survives. */
+  .card.lod1 > .bar { height: 7px; border-radius: 3px; background: #E8E5DE; margin-bottom: 7px; }
+  .card.lod1 > .bar.t { height: 10px; background: #D8D4CB; width: 62%; margin-bottom: 11px; }
+  .card.lod0 { box-shadow: none; padding: 0; }
+  .card.naked { background: none; border-color: transparent; box-shadow: none; }
+  .card.sel   { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+  .card h3    { font-size: 17px; font-weight: 600; letter-spacing: -.01em; margin-bottom: 6px; }
+  .card p     { font-size: 14px; color: var(--ink); }
+  .card ul    { margin: 8px 0 0 16px; font-size: 14px; }
+  .card .meta { font-size: 11.5px; color: var(--ink-soft); margin-top: 8px; }
+
+  #hud {
+    position: fixed; top: 16px; left: 16px; z-index: 10;
+    background: rgba(255,255,255,.92); backdrop-filter: blur(20px);
+    border: 1px solid rgba(0,0,0,.09); border-radius: 14px;
+    box-shadow: 0 8px 30px rgba(0,0,0,.10);
+    padding: 14px 16px; min-width: 290px;
+    font-variant-numeric: tabular-nums;
+  }
+  #hud h1 { font-size: 12px; text-transform: uppercase; letter-spacing: .07em; color: var(--ink-soft); margin-bottom: 10px; }
+  #hud .row { display: flex; justify-content: space-between; gap: 20px; padding: 2px 0; font-size: 13px; }
+  #hud .row b { font-weight: 600; }
+  #hud .good { color: #1B7F4B; }
+  #hud .bad  { color: #C0392B; }
+  #hud button {
+    margin-top: 12px; width: 100%; padding: 8px; font: inherit; font-weight: 600; font-size: 13px;
+    background: var(--accent); color: #fff; border: 0; border-radius: 9px; cursor: pointer;
+  }
+  #hud button.secondary { background: rgba(0,0,0,.05); color: var(--ink); margin-top: 6px; }
+  #results { margin-top: 12px; font-size: 12px; white-space: pre; color: var(--ink-soft); display: none; }
+</style>
+</head>
+<body>
+
+<div id="stage">
+  <div id="grid"></div>
+  <div id="viewport"></div>
+  <canvas id="overview"></canvas>
+</div>
+
+<div id="hud">
+  <h1>Atlas perf gate</h1>
+  <div class="row"><span>Cards on board</span><b id="total">0</b></div>
+  <div class="row"><span>Mounted in DOM</span><b id="mounted">0</b></div>
+  <div class="row"><span>Zoom</span><b id="zoom">100%</b></div>
+  <div class="row"><span>Frame (last)</span><b id="fps">—</b></div>
+  <button id="run">Run benchmark</button>
+  <button id="mountall" class="secondary">Stress: mount everything</button>
+  <div id="results"></div>
+</div>
+
+<script>
+// ---------------------------------------------------------------- board data
+// A realistic board: mixed content, mixed sizes, some naked cards.
+
+const COUNT = Number(new URLSearchParams(location.search).get('n') || 5000);
+const CELL = 1000;
+
+const WORDS = ('retrieval embedding rerank latency budget context window compaction ' +
+  'summarise lossy reasoning decision provenance citation grounding chunk overlap ' +
+  'index recall precision pipeline harness agent memory cache token').split(' ');
+
+function words(n, seed) {
+  let s = seed, out = [];
+  for (let i = 0; i < n; i++) { s = (s * 1103515245 + 12345) & 0x7fffffff; out.push(WORDS[s % WORDS.length]); }
+  return out.join(' ');
+}
+
+const DENSE = new URLSearchParams(location.search).has('dense');
+
+// Two board shapes, because they stress completely different things.
+//
+//   realistic (default) — clusters of 6-20 cards separated by whitespace, which
+//                         is what a research map actually looks like.
+//   dense    (?dense)   — a uniform grid packed edge to edge. Pathological, and
+//                         useful only as a worst case.
+const cards = [];
+if (DENSE) {
+  for (let i = 0; i < COUNT; i++) {
+    const col = i % 40, row = (i / 40) | 0;
+    cards.push(makeCard(i, col * 460, row * 300));
+  }
+} else {
+  let made = 0, cluster = 0;
+  while (made < COUNT) {
+    // Clusters sit on a coarse lattice with a lot of empty board between them.
+    const cx = (cluster % 8) * 5200 + rnd(cluster * 3) * 900;
+    const cy = ((cluster / 8) | 0) * 4200 + rnd(cluster * 5) * 700;
+    const size = 6 + Math.floor(rnd(cluster * 7) * 14);
+    for (let k = 0; k < size && made < COUNT; k++, made++) {
+      const col = k % 3, row = (k / 3) | 0;
+      cards.push(makeCard(made, cx + col * 470, cy + row * 320));
+    }
+    cluster++;
+  }
+}
+
+function rnd(seed) {
+  const x = Math.sin(seed * 12.9898) * 43758.5453;
+  return x - Math.floor(x);
+}
+
+function makeCard(i, x, y) {
+  const kind = i % 7;
+  return {
+    id: i, x, y,
+    w: kind === 3 ? 520 : 380,
+    h: kind === 1 ? 240 : kind === 3 ? 150 : 190,
+    kind,
+    title: words(3, i * 7 + 1),
+    body: words(kind === 1 ? 26 : 14, i * 13 + 5),
+    bullets: kind === 1 ? [words(4, i + 31), words(5, i + 37), words(3, i + 41)] : null,
+    naked: kind === 5,
+  };
+}
+
+// ---------------------------------------------------------------- spatial index
+// Uniform hash grid. Query is O(cells in view), not O(cards on board).
+
+const index = new Map();
+const key = (cx, cy) => cx + ',' + cy;
+function indexCard(c) {
+  const x0 = Math.floor(c.x / CELL), x1 = Math.floor((c.x + c.w) / CELL);
+  const y0 = Math.floor(c.y / CELL), y1 = Math.floor((c.y + c.h) / CELL);
+  for (let cx = x0; cx <= x1; cx++) for (let cy = y0; cy <= y1; cy++) {
+    const k = key(cx, cy);
+    let bucket = index.get(k);
+    if (!bucket) index.set(k, bucket = []);
+    bucket.push(c);
+  }
+}
+function unindexCard(c, ox, oy) {
+  const x0 = Math.floor(ox / CELL), x1 = Math.floor((ox + c.w) / CELL);
+  const y0 = Math.floor(oy / CELL), y1 = Math.floor((oy + c.h) / CELL);
+  for (let cx = x0; cx <= x1; cx++) for (let cy = y0; cy <= y1; cy++) {
+    const bucket = index.get(key(cx, cy));
+    if (bucket) { const i = bucket.indexOf(c); if (i >= 0) bucket.splice(i, 1); }
+  }
+}
+cards.forEach(indexCard);
+
+function query(x0, y0, x1, y1) {
+  const out = new Set();
+  const cx0 = Math.floor(x0 / CELL), cx1 = Math.floor(x1 / CELL);
+  const cy0 = Math.floor(y0 / CELL), cy1 = Math.floor(y1 / CELL);
+  for (let cx = cx0; cx <= cx1; cx++) for (let cy = cy0; cy <= cy1; cy++) {
+    const bucket = index.get(key(cx, cy));
+    if (!bucket) continue;
+    for (const c of bucket) {
+      if (c.x < x1 && c.x + c.w > x0 && c.y < y1 && c.y + c.h > y0) out.add(c);
+    }
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------- camera + mounting
+
+const stage = document.getElementById('stage');
+const viewport = document.getElementById('viewport');
+const grid = document.getElementById('grid');
+
+let tx = 60, ty = 60, z = 1;
+let mountAll = false;
+
+const mounted = new Map();   // card -> element
+const pool = [];             // recycled elements
+const elLod = new WeakMap(); // element -> the lod it was built at
+
+// Mounting is budgeted per frame. Zooming out can bring hundreds of cards into
+// view at once; building them all in one frame is what produced a 214ms stall.
+// Spread the work and the camera never drops a frame; cards fill in behind it.
+const MOUNT_BUDGET = 10;
+let catchUp = false;
+
+function lodFor(zoom) { return zoom >= 0.45 ? 2 : zoom >= 0.18 ? 1 : 0; }
+let lod = lodFor(z);
+
+function build(el, c, level) {
+  el.className = 'card lod' + level + (c.naked ? ' naked' : '');
+  el.style.left = c.x + 'px';
+  el.style.top = c.y + 'px';
+  el.style.width = c.w + 'px';
+  el.style.height = c.h + 'px';
+  if (level === 2) {
+    el.innerHTML =
+      '<h3>' + c.title + '</h3><p>' + c.body + '</p>' +
+      (c.bullets ? '<ul><li>' + c.bullets.join('</li><li>') + '</li></ul>' : '') +
+      '<div class="meta">card ' + c.id + '</div>';
+  } else if (level === 1) {
+    const lines = c.bullets ? 5 : 3;
+    el.innerHTML = '<div class="bar t"></div>' + '<div class="bar"></div>'.repeat(lines);
+  } else {
+    el.textContent = '';
+  }
+  elLod.set(el, level);
+}
+
+// Below this zoom the board is drawn into a canvas instead of the DOM.
+const OVERVIEW_Z = 0.18;
+const canvas = document.getElementById('overview');
+const ctx = canvas.getContext('2d', { alpha: true });
+let overview = false;
+let pendingUnmount = false;
+let overviewLatched = false;
+
+// Scaling a layer that holds text forces WebKit to re-rasterise it every frame,
+// so free-zooming over a dense region is expensive no matter how little JS runs.
+// Above this many mounted cards, a scale gesture falls back to the canvas and
+// the DOM is restored when it settles.
+//
+// This costs nothing where it matters: a Present glide frames one beat, which is
+// a handful of cards, so it stays live DOM and stays beautiful. Only a manual
+// zoom across a crowded board degrades, and there the text is illegible anyway.
+const OVERVIEW_MOUNT_LIMIT = 400;
+
+function sizeCanvas() {
+  const dpr = Math.min(devicePixelRatio || 1, 2);
+  canvas.width = innerWidth * dpr;
+  canvas.height = innerHeight * dpr;
+  canvas.style.width = innerWidth + 'px';
+  canvas.style.height = innerHeight + 'px';
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+}
+sizeCanvas();
+addEventListener('resize', () => { sizeCanvas(); applyCamera(); });
+
+function drawOverview() {
+  ctx.clearRect(0, 0, innerWidth, innerHeight);
+  const m = 200 / z;
+  const x0 = (0 - tx) / z - m, y0 = (0 - ty) / z - m;
+  const x1 = (innerWidth - tx) / z + m, y1 = (innerHeight - ty) / z + m;
+  const visible = query(x0, y0, x1, y1);
+
+  // Blank boxes read as broken. Painting the text as bars costs a few fillRects
+  // per card and makes the far view read as a deliberate map of the board.
+  ctx.lineWidth = 1;
+  for (const c of visible) {
+    const sx = c.x * z + tx, sy = c.y * z + ty, sw = c.w * z, sh = c.h * z;
+
+    if (!c.naked) {
+      ctx.fillStyle = '#FFFFFF';
+      ctx.fillRect(sx, sy, sw, sh);
+      ctx.strokeStyle = '#DBD8D1';
+      ctx.strokeRect(sx + .5, sy + .5, sw - 1, sh - 1);
+    }
+
+    // Below about 6px a bar is a smear, so stop drawing them.
+    const line = 7 * z;
+    if (line < 1.2) continue;
+
+    const pad = 20 * z;
+    let y = sy + pad;
+    ctx.fillStyle = '#D3CFC6';                       // the heading
+    ctx.fillRect(sx + pad, y, (sw - pad * 2) * 0.62, Math.max(line * 1.3, 1));
+    y += line * 2.4;
+
+    ctx.fillStyle = '#E8E5DE';                       // body lines
+    const lines = c.bullets ? 5 : 3;
+    for (let i = 0; i < lines && y + line < sy + sh - pad; i++) {
+      const w = (sw - pad * 2) * (i === lines - 1 ? 0.55 : 1);
+      ctx.fillRect(sx + pad, y, w, Math.max(line * 0.72, 1));
+      y += line * 1.7;
+    }
+  }
+  return visible.size;
+}
+
+function unmountAll() {
+  for (const [c, el] of mounted) { el.remove(); pool.push(el); }
+  mounted.clear();
+}
+
+function cull(full) {
+  // Far zoom: one canvas pass, zero DOM. Mount/unmount churn disappears with it.
+  if (!gestureScaling) overviewLatched = false;
+  else if (mounted.size > OVERVIEW_MOUNT_LIMIT) overviewLatched = true;
+  const wantOverview = !mountAll && (z < OVERVIEW_Z || overviewLatched);
+  if (wantOverview !== overview) {
+    overview = wantOverview;
+    canvas.classList.toggle('on', overview);
+    viewport.classList.toggle('hidden', overview);
+    // Tearing down a large subtree mid-gesture costs a full relayout.
+    // display:none already stops it painting; drop the nodes on settle.
+    if (overview) pendingUnmount = true;
+  }
+  if (overview) { drawOverview(); return; }
+
+  // Scale is animating: leave the DOM alone, settle() finishes the job.
+  if (gestureScaling && !full) return;
+
+  let need;
+  if (mountAll) {
+    need = new Set(cards);
+  } else {
+    const m = 900 / z;                     // margin in board units: runway for panning
+    const x0 = (0 - tx) / z - m, y0 = (0 - ty) / z - m;
+    const x1 = (innerWidth - tx) / z + m, y1 = (innerHeight - ty) / z + m;
+    need = query(x0, y0, x1, y1);
+  }
+  prof.queryHits += need.size;
+
+  lod = lodFor(z);
+
+  // Hysteresis: mount inside a 400px margin, but do not unmount until a card is
+  // outside 1000px. Without the gap, panning along an edge thrashes the pool.
+  if (!mountAll) {
+    const k = 1800 / z;
+    const kx0 = (0 - tx) / z - k, ky0 = (0 - ty) / z - k;
+    const kx1 = (innerWidth - tx) / z + k, ky1 = (innerHeight - ty) / z + k;
+    for (const [c, el] of mounted) {
+      const keep = c.x < kx1 && c.x + c.w > kx0 && c.y < ky1 && c.y + c.h > ky0;
+      if (!keep) { el.remove(); pool.push(el); mounted.delete(c); }
+    }
+  }
+
+  let budget = mountAll ? Infinity : (full ? 64 : MOUNT_BUDGET);
+  let deferred = false;
+
+  for (const c of need) {
+    const existing = mounted.get(c);
+    if (existing) {
+      if (elLod.get(existing) === lod) continue;      // already correct
+      if (budget-- <= 0) { deferred = true; break; }  // needs a rebuild at the new lod
+      build(existing, c, lod); prof.rebuilds++;
+      continue;
+    }
+    if (budget-- <= 0) { deferred = true; break; }
+    const el = pool.pop() || document.createElement('div');
+    build(el, c, lod);
+    viewport.appendChild(el);
+    mounted.set(c, el); prof.mounts++;
+  }
+
+  // Finish the remainder on later frames rather than blocking this one.
+  if (deferred && !catchUp) {
+    catchUp = true;
+    requestAnimationFrame(() => { catchUp = false; cull(); });
+  }
+}
+
+// Instrumentation, so a slow phase can be attributed instead of guessed at.
+const prof = { cull: 0, cullMax: 0, calls: 0, mounts: 0, rebuilds: 0, queryHits: 0 };
+
+function applyCamera() {
+  viewport.style.transform = 'translate(' + tx + 'px,' + ty + 'px) scale(' + z + ')';
+  // Grid stays at constant screen spacing, phase-shifted by the pan only.
+  grid.style.backgroundPosition = (tx % 28) + 'px ' + (ty % 28) + 'px';
+  const t0 = performance.now();
+  cull();
+  const d = performance.now() - t0;
+  prof.cull += d; prof.calls++;
+  if (d > prof.cullMax) prof.cullMax = d;
+}
+
+// Gesture state.
+//
+// Two things happen at the end of a gesture, and both matter.
+//
+// 1. Sharpening. While moving, the viewport is promoted with will-change so the
+//    compositor scales a cached raster: fast, slightly soft. Dropping the
+//    promotion when it stops makes WebKit re-rasterise text at the final scale.
+//
+// 2. Mounting. Adding DOM children invalidates that cached raster, forcing a
+//    full re-rasterisation at the new scale, every frame. That is what cost 69ms
+//    a frame while zooming, even though the cull itself took 0.28ms. So while
+//    the *scale* is changing, the DOM is left completely alone and the work is
+//    done once the camera settles. Translation does not invalidate the raster
+//    the same way, so panning may still mount, on a small budget.
+let settleTimer = null;
+let gestureScaling = false;
+let gestureHeld = 0;          // explicit begin/end depth
+
+function beginGesture() { gestureHeld++; }
+function endGesture() { gestureHeld = Math.max(0, gestureHeld - 1); if (!gestureHeld) settle(); }
+
+function moving(scaleChanged) {
+  if (scaleChanged) gestureScaling = true;
+  viewport.style.willChange = 'transform';
+  clearTimeout(settleTimer);
+  // Fallback only: a wheel has no end event. A dropped frame must never let
+  // this fire mid-gesture, or settle() mounts hundreds of cards and causes a
+  // far bigger stall than the one that triggered it.
+  settleTimer = setTimeout(() => { if (!gestureHeld) settle(); }, 160);
+}
+
+function settle() {
+  if (gestureHeld) return;
+  clearTimeout(settleTimer);
+  gestureScaling = false;
+  viewport.style.willChange = 'auto';
+  if (pendingUnmount) { pendingUnmount = false; unmountAll(); }
+  cull(true);
+}
+
+// ---------------------------------------------------------------- interaction
+
+let panning = false, lastX = 0, lastY = 0, dragCard = null, dragOX = 0, dragOY = 0;
+
+stage.addEventListener('mousedown', e => {
+  const el = e.target.closest('.card');
+  if (el) {
+    for (const [c, m] of mounted) if (m === el) { dragCard = c; break; }
+    if (dragCard) { dragOX = dragCard.x; dragOY = dragCard.y; el.classList.add('sel'); }
+  } else {
+    panning = true; stage.classList.add('dragging');
+  }
+  beginGesture();
+  lastX = e.clientX; lastY = e.clientY;
+});
+
+addEventListener('mousemove', e => {
+  const dx = e.clientX - lastX, dy = e.clientY - lastY;
+  if (dragCard) {
+    const ox = dragCard.x, oy = dragCard.y;
+    dragCard.x += dx / z; dragCard.y += dy / z;
+    unindexCard(dragCard, ox, oy); indexCard(dragCard);
+    const el = mounted.get(dragCard);
+    if (el) { el.style.left = dragCard.x + 'px'; el.style.top = dragCard.y + 'px'; }
+    frameMark();
+  } else if (panning) {
+    tx += dx; ty += dy; moving(false); applyCamera(); frameMark();
+  }
+  lastX = e.clientX; lastY = e.clientY;
+});
+
+addEventListener('mouseup', () => {
+  if (dragCard) { const el = mounted.get(dragCard); if (el) el.classList.remove('sel'); }
+  const was = dragCard || panning;
+  dragCard = null; panning = false; stage.classList.remove('dragging');
+  if (was) endGesture();
+});
+
+stage.addEventListener('wheel', e => {
+  e.preventDefault();
+  if (e.ctrlKey || e.metaKey) {
+    zoomAt(e.clientX, e.clientY, Math.exp(-e.deltaY * 0.01));
+  } else {
+    moving(false); tx -= e.deltaX; ty -= e.deltaY; applyCamera();
+  }
+  frameMark();
+}, { passive: false });
+
+function zoomAt(sx, sy, factor) {
+  moving(true);
+  const nz = Math.min(Math.max(z * factor, 0.05), 6);
+  if (nz === z) return;
+  const bx = (sx - tx) / z, by = (sy - ty) / z;
+  z = nz; tx = sx - bx * z; ty = sy - by * z;
+  applyCamera();
+}
+
+// ---------------------------------------------------------------- measurement
+
+let lastFrame = performance.now();
+let recording = null;
+function frameMark() {
+  const now = performance.now();
+  const dt = now - lastFrame; lastFrame = now;
+  if (dt < 200) {
+    document.getElementById('fps').textContent = dt.toFixed(1) + ' ms';
+    if (recording) recording.push(dt);
+  }
+}
+
+// WebKit quantises performance.now() to 1ms, and rAF is locked to the display,
+// so a frame that renders in 3ms and one that renders in 15ms both report ~17ms.
+// Absolute frame time is therefore meaningless here; what matters is whether a
+// vsync was missed. A 60Hz frame is ~16.7ms, so anything over 25ms dropped one.
+const VSYNC = 1000 / 60;
+const DROPPED = VSYNC * 1.5;
+
+// Anything this long is the OS starving requestAnimationFrame (window occluded,
+// machine swapping), not the canvas being slow. Report it rather than letting a
+// multi-second stall quietly pollute the percentiles.
+const STARVED = 400;
+
+function stats(raw) {
+  // Drop the first two frames: they carry phase setup, not steady-state cost.
+  const a = raw.slice(2);
+  if (!a.length) return null;
+  const starved = a.filter(d => d > STARVED).length;
+  const clean = a.filter(d => d <= STARVED);
+  const s = [...clean].sort((p, q) => p - q);
+  const at = f => s[Math.min(s.length - 1, Math.floor(s.length * f))];
+  const dropped = clean.filter(d => d > DROPPED).length;
+  return {
+    frames: s.length,
+    p50: +at(.50).toFixed(1),
+    p95: +at(.95).toFixed(1),
+    worst: +s[s.length - 1].toFixed(1),
+    dropped,
+    droppedPct: +(100 * dropped / s.length).toFixed(1),
+    starved,
+  };
+}
+
+// A scripted pan, zoom and drag driven off rAF, so the numbers come from real
+// frames rather than from a synthetic loop.
+function phase(name, frames, step) {
+  prof.cull = prof.cullMax = prof.calls = prof.mounts = prof.rebuilds = prof.queryHits = 0;
+  beginGesture();
+  return new Promise(resolve => {
+    const samples = [];
+    let i = 0, prev = performance.now();
+    function tick() {
+      step(i);
+      requestAnimationFrame(() => {
+        const now = performance.now();
+        const dt = now - prev; prev = now;
+        samples.push(dt);
+        document.getElementById('fps').textContent = dt.toFixed(1) + ' ms';
+        if (++i < frames) tick(); else { endGesture(); resolve([name, Object.assign(stats(samples), {cullAvg:+(prof.cull/Math.max(prof.calls,1)).toFixed(2), cullMax:+prof.cullMax.toFixed(1), mounts:prof.mounts, rebuilds:prof.rebuilds, visAvg:Math.round(prof.queryHits/Math.max(prof.calls,1))})]); }
+      });
+    }
+    tick();
+  });
+}
+
+async function benchmark() {
+  const out = document.getElementById('results');
+  out.style.display = 'block';
+  out.textContent = 'running…';
+
+  tx = 60; ty = 60; z = 1; applyCamera();
+  await new Promise(r => setTimeout(r, 300));
+
+  const results = [];
+  viewport.style.willChange = 'transform';
+
+  results.push(await phase('pan', 180, () => { moving(false); tx -= 26; ty -= 9; applyCamera(); }));
+
+  settle();
+  await new Promise(r => setTimeout(r, 250));
+
+  results.push(await phase('zoom out', 120, i => {
+    zoomAt(innerWidth / 2, innerHeight / 2, i < 60 ? 0.965 : 1 / 0.965);
+  }));
+
+  const target = cards[Math.floor(COUNT / 2)];
+  settle();
+  tx = -target.x * z + innerWidth / 2; ty = -target.y * z + innerHeight / 2; applyCamera(); settle();
+  await new Promise(r => setTimeout(r, 200));
+
+  results.push(await phase('drag card', 150, i => {
+    const ox = target.x, oy = target.y;
+    target.x += Math.cos(i / 9) * 14; target.y += Math.sin(i / 7) * 14;
+    unindexCard(target, ox, oy); indexCard(target);
+    const el = mounted.get(target);
+    if (el) { el.style.left = target.x + 'px'; el.style.top = target.y + 'px'; }
+  }));
+
+  viewport.style.willChange = 'auto';
+
+  // Pass = the camera held 60fps. Allow 1% dropped frames for scheduler noise,
+  // and no single stall long enough to be visible in a recording.
+  const ok = s => s.droppedPct <= 1.0 && s.worst <= 40 && s.starved === 0;
+  const report = {
+    cards: COUNT,
+    mounted: mounted.size,
+    phases: Object.fromEntries(results),
+    pass: results.every(([, s]) => ok(s)),
+  };
+  window.__RESULT__ = report;
+
+  out.textContent = results.map(([n, s]) =>
+    n.padEnd(10) + 'drop ' + String(s.droppedPct).padStart(5) + '%  worst ' +
+    String(s.worst).padStart(6) + 'ms  ' + (ok(s) ? 'PASS' : 'FAIL')
+  ).join('\n') + '\n\nmounted ' + mounted.size + ' of ' + COUNT;
+
+  document.getElementById('fps').className = report.pass ? 'good' : 'bad';
+  return report;
+}
+
+document.getElementById('run').onclick = benchmark;
+document.getElementById('mountall').onclick = () => {
+  mountAll = !mountAll;
+  document.getElementById('mountall').textContent =
+    mountAll ? 'Stress: ON (everything mounted)' : 'Stress: mount everything';
+  applyCamera();
+  document.getElementById('mounted').textContent = mounted.size;
+};
+
+// ---------------------------------------------------------------- boot
+
+document.getElementById('total').textContent = COUNT.toLocaleString();
+applyCamera();
+setInterval(() => {
+  document.getElementById('mounted').textContent = mounted.size;
+  document.getElementById('zoom').textContent = Math.round(z * 100) + '%';
+}, 200);
+
+window.__READY__ = true;
+if (location.search.includes('auto')) setTimeout(benchmark, 400);
+</script>
+</body>
+</html>
