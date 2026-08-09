@@ -26,6 +26,14 @@ const Store = {
   // ---------------------------------------------------------------- library
 
   listLibrary() { return this.call('library.list'); },
+  index() { return this.call('library.index'); },
+  writeWidget(name, html) { return this.call('widget.write', { path: this.path, name, html }); },
+  linkPreview(url) { return this.call('link.preview', { url }); },
+  compact(keep, snapshot) { return this.call('history.compact', { path: this.path, keep, snapshot }); },
+  fileSrc(rel) {
+    const base = this.relPath;
+    return base ? 'atlas-media:///' + encodeURI(base + '/' + rel) : null;
+  },
   createFolder(parent, name) { return this.call('folder.create', { parent, name }); },
   revealInFinder(path) { return this.call('library.reveal', { path }); },
 
@@ -205,6 +213,16 @@ const Fallback = {
   'watch'() { return true; },
   'title'() { return true; },
   'library.reveal'() { return true; },
+  'library.index'() {
+    return Object.entries(Fallback._all()).map(([path, b]) => {
+      let obj = {}; try { obj = JSON.parse(b.board || '{}'); } catch {}
+      return { id: obj.id || '', name: b.name, path, folder: '', links: [],
+               text: JSON.stringify(obj).toLowerCase() };
+    });
+  },
+  'widget.write'({ name }) { return { name }; },
+  'link.preview'({ url }) { try { const u = new URL(url); return { title: u.hostname + u.pathname, description: '', host: u.hostname, url }; } catch { return { title: url, description: '', host: '', url }; } },
+  'history.compact'() { return { compacted: 0 }; },
 };
 
 window.Store = Store;

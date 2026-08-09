@@ -177,6 +177,7 @@ button { background: none; border: 0; cursor: default; }
   transition: transform var(--t-base) var(--ease);
 }
 #side.hidden { transform: translateX(100%); }
+body.sidehidden #toggleSide { right: 14px; }
 #grab { position: absolute; left: -3px; top: 0; bottom: 0; width: 6px; cursor: ew-resize; z-index: 41; }
 
 #tabs { display: flex; gap: 2px; padding: 12px 12px 0; flex: none; }
@@ -258,8 +259,10 @@ input.num {
 .theme .chip i { width: 26px; height: 17px; border-radius: 3px; display: block; }
 .theme span { display: block; font-size: 11px; padding: 5px 7px; color: var(--ink-2); }
 
+/* Sits just outside the sidebar's edge rather than on top of its last tab. */
 #toggleSide {
-  position: fixed; top: 14px; right: 14px; z-index: 45;
+  position: fixed; top: 14px; right: 336px; z-index: 45;
+  transition: right var(--t-base) var(--ease);
   width: 32px; height: 32px; border-radius: 9px;
   background: var(--panel); border: 1px solid var(--panel-line);
   box-shadow: var(--shadow-panel);
@@ -336,3 +339,89 @@ input.num {
 .libcard .acts button:hover { background: var(--accent); color: #fff; border-color: transparent; }
 .libfolders { display: flex; flex-wrap: wrap; gap: 8px; }
 .cmp.image img { display: block; width: 100%; border-radius: 8px; }
+
+/* ---------------------------------------------------------------- arrows */
+
+#wires { position: absolute; left: 0; top: 0; width: 1px; height: 1px; overflow: visible; pointer-events: none; }
+.wire {
+  fill: none; stroke: var(--ink-3); stroke-width: 1.8; stroke-linecap: round;
+  pointer-events: stroke; cursor: default;
+}
+.wire.on { stroke: var(--accent); stroke-width: 2.4; }
+.wire.preview { stroke: var(--accent); stroke-dasharray: 5 4; }
+.wirehead { fill: var(--ink-3); pointer-events: auto; }
+.wirehead.on { fill: var(--accent); }
+.wirelabel { fill: var(--ink-2); font: 11px var(--font-sans); text-anchor: middle; }
+
+/* connector dots, only on the selected card */
+.dot {
+  position: absolute; width: 11px; height: 11px; border-radius: 50%;
+  background: var(--paper); border: 2px solid var(--accent); z-index: 9; cursor: crosshair;
+}
+.dot.n { top: -6px; left: 50%; margin-left: -5.5px; }
+.dot.s { bottom: -6px; left: 50%; margin-left: -5.5px; }
+.dot.w { left: -6px; top: 50%; margin-top: -5.5px; }
+.dot.e { right: -6px; top: 50%; margin-top: -5.5px; }
+.card.linkto { outline: 2px dashed var(--accent); outline-offset: 2px; }
+
+/* ---------------------------------------------------------------- present mode */
+
+body.presenting #side,
+body.presenting #status,
+body.presenting #toggleSide { opacity: 0; pointer-events: none; }
+body.presenting #side, body.presenting #status, body.presenting #toggleSide { transition: opacity var(--t-base) linear; }
+body.presenting .dot, body.presenting .rz, body.presenting .adder, body.presenting .grip { display: none !important; }
+body.presenting .card.sel { outline: none; }
+
+/* Emphasis: everything else dims back, the focused card lifts, and new content
+   arrives rather than appearing. Neighbours fade instead of being cropped at
+   the frame edge. */
+.card { transition: top var(--t-base) var(--ease), left var(--t-base) var(--ease),
+                    opacity var(--t-base) linear, transform var(--t-base) var(--ease),
+                    box-shadow var(--t-base) var(--ease), filter var(--t-base) linear; }
+.card.dim { opacity: .28; filter: saturate(.55); }
+.card.unseen { opacity: 0; transform: translateY(10px); pointer-events: none; }
+.card.lift { transform: scale(1.012); box-shadow: 0 22px 60px rgba(0,0,0,.14); z-index: 3; }
+.card.dark.lift { box-shadow: 0 22px 60px rgba(0,0,0,.4); }
+body.presenting #wires .wire { opacity: .5; }
+
+.hidden-unit { opacity: 0 !important; transform: translateY(6px); pointer-events: none; }
+.cmp, .cmp li { transition: opacity var(--t-base) linear, transform var(--t-base) var(--ease); }
+
+#presentbar {
+  position: fixed; left: 50%; transform: translateX(-50%) translateY(14px);
+  bottom: 22px; z-index: 55; display: none; align-items: center; gap: 4px;
+  padding: 6px 8px; background: rgba(255,255,255,.9);
+  -webkit-backdrop-filter: saturate(180%) blur(22px); backdrop-filter: saturate(180%) blur(22px);
+  border: 1px solid var(--panel-line); border-radius: 13px; box-shadow: var(--shadow-panel);
+  opacity: 0; transition: opacity var(--t-base) linear, transform var(--t-base) var(--ease);
+}
+#presentbar.on { display: flex; opacity: 1; transform: translateX(-50%) translateY(0); }
+#presentbar:hover { opacity: 1; }
+body.presenting #presentbar { opacity: .25; }
+body.presenting #presentbar:hover { opacity: 1; }
+#presentbar .pcount { font-size: 12.5px; font-variant-numeric: tabular-nums; min-width: 52px; text-align: center; color: var(--ink-2); }
+#presentbar .pdot { font-size: 11.5px; color: var(--ink-3); padding: 0 4px; }
+#presentbar .sep { width: 1px; height: 18px; background: var(--line); margin: 0 3px; }
+
+/* ---------------------------------------------------------------- links, widgets */
+
+.cmp.link { cursor: default; }
+.cmp.link .linkbody { min-width: 0; }
+.cmp.link .linkbody em { display: block; font-style: normal; font-size: 11.5px; color: var(--ink-2); margin-top: 2px; }
+.cmp.board .boardchip {
+  display: flex; gap: 11px; align-items: center;
+  border: 1px solid var(--line); border-radius: 10px; padding: 11px; background: rgba(0,0,0,.02);
+}
+.card.dark .cmp.board .boardchip { background: rgba(255,255,255,.06); }
+.cmp.board .bicon {
+  width: 30px; height: 30px; border-radius: 7px; flex: none; display: grid; place-items: center;
+  background: var(--accent-soft); color: var(--accent); font-size: 14px;
+}
+.cmp.board b { display: block; font-size: 13.5px; }
+.cmp.board span span { font-size: 11px; color: var(--ink-3); }
+.cmp.widget iframe.widget { width: 100%; border: 0; border-radius: 8px; background: rgba(0,0,0,.02); display: block; }
+.cmp.widget .widgetph {
+  display: grid; place-items: center; aspect-ratio: auto; height: 120px;
+  font-size: 12px; color: var(--ink-3); border: 1px dashed var(--line); border-radius: 8px; background: none;
+}

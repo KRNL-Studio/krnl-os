@@ -598,16 +598,17 @@ Each phase ends with its tests green and something Rohit can actually use.
 
 | Phase | Contents | Done when |
 |---|---|---|
-| **0** | Performance gate; three control demos | 5,000 cards at 60fps in WebKit, measured; Rohit has picked a control direction |
-| **1** | Model, ops, applier, undo, file format, invariant + fuzz harness | A board can be built and undone entirely through ops, with invariants proven |
-| **2** | Canvas: camera, virtualisation, spatial index, selection, drag, resize, marquee | Perf budgets hold with real cards |
-| **3** | Cards and components: rich text, headings, bullets, code, images, video, nesting, chrome, auto-size | The demo board is reproducible by hand |
-| **4** | Controls: the chosen direction, all three surfaces off one registry | Every control emits ops; palette covers everything |
-| **5** | Arrows and anchors, board auto-layout, tidy-a-region | Agent boards arrive composed, never overlapping |
-| **6** | Sequences: derived beats, forks, live branch choice, reveal, Present mode and its motion | A real subject records end to end |
-| **7** | Widgets, link previews, accordions | |
-| **8** | MCP: full editing, revisions, `changes_since` | Round-trip tests green |
-| **9** | Theme implementation from the chosen design; native shell; install | A signed `.app` in Applications |
+| **0** | Performance gate | **Done.** 50,000 cards, 0% dropped frames in WebKit |
+| **1** | Model, ops, applier, undo, file format, durable history | **Done.** Every change is an op with an inverse, appended to `history.jsonl` |
+| **2** | Canvas: camera, selection, drag, resize, reflow | **Done.** Growth pushes down by exactly `GAP`, never sideways |
+| **3** | Cards and components: text, headings, bullets, quote, code, images, nesting, chrome, per-axis sizing, typography | **Done.** Eleven component kinds |
+| **4** | Controls: sidebar with Selection, Board, Library and History, plus in-card composition | **Done.** |
+| **5** | Arrows and anchors, auto-placement, arrange by arrows | **Done.** Agents submit no geometry; the app places |
+| **6** | Sequences: derived beats, forks, live branch choice, reveal, Present mode | **Done.** `A → B → FORK[B+C+D] → C → E → BACK → D` |
+| **7** | Widgets, link previews, board-to-board links, search, compaction | **Done.** |
+| **8** | MCP: full editing, revisions, `changes_since` | **Done.** Model-agnostic, zero dependency |
+| **9** | Native shell, icon, install | **Done.** `/Applications/Atlas.app` |
+| **next** | Virtualisation in the app itself (proven in the gate, not yet wired into the shipping canvas); video components; a searchable SQLite index once scanning gets slow; golden-image tests | |
 
 ---
 

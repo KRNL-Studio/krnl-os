@@ -30,6 +30,8 @@ const THEMES = [
 
 const KINDS = [
   ['headline',  'Headline'],
+  ['board',     'Link to a board'],
+  ['widget',    'HTML widget'],
   ['text',      'Text'],
   ['bullets',   'Bullet list'],
   ['quote',     'Quote'],
@@ -79,6 +81,8 @@ function newComponent(kind) {
     case 'image':     return { ...base, kind: 'image' };
     case 'link':      return { ...base, title: 'A page worth showing', host: 'example.com' };
     case 'accordion': return { ...base, text: 'Reveal on cue', body: 'Beats can open this, and so can a click.', open: false };
+    case 'board':     return { ...base, boardId: null, boardName: 'Pick a board' };
+    case 'widget':    return { ...base, file: null, height: 260 };
     case 'divider':   return { ...base };
     default:          return { ...base, text: '' };
   }
@@ -104,7 +108,11 @@ function starterBoard() {
   ]});
   const e = newCard({ x: 500, y: 520, chrome: { background: true, border: false, fill: 'ink' },
     components: [{ ...newComponent('headline'), text: 'If you cannot cite it, you cannot claim it.' }] });
-  return { id: nid('b'), name: 'Untitled board', theme: 'paper', links: [], cards: [a, b, c, d, e] };
+  return {
+    id: nid('b'), name: 'Untitled board', theme: 'paper',
+    links: [], arrows: [{ id: nid('a'), from: { cardId: b.id }, to: { cardId: c.id } }],
+    cards: [a, b, c, d, e],
+  };
 }
 
 // ---------------------------------------------------------------- store
@@ -137,8 +145,8 @@ const Atlas = {
   get sk() { return this.component(this.sel.cardId, this.sel.cmpId); },
 
   select(cardId, cmpId = null) {
-    if (this.sel.cardId === cardId && this.sel.cmpId === cmpId) return;
-    this.sel = { cardId, cmpId };
+    if (this.sel.cardId === cardId && this.sel.cmpId === cmpId && !this.sel.arrowId) return;
+    this.sel = { cardId, cmpId, arrowId: null };
     this.emit();
   },
 
@@ -224,6 +232,7 @@ const LABELS = {
   addComponent: 'Add component', removeComponent: 'Remove component',
   moveComponent: 'Reorder component', patchComponent: 'Edit component',
   createCard: 'New card', deleteCard: 'Delete card', setTheme: 'Theme', setBoard: 'Board',
+  createArrow: 'Connect cards', deleteArrow: 'Remove arrow',
 };
 
 const OPS = {
@@ -278,6 +287,7 @@ const OPS = {
   },
   createCard(A, op) {
     (op.parentId ? A.card(op.parentId).children : A.board.cards).push(op.card);
+    if (op.arrows?.length) { A.board.arrows = (A.board.arrows || []).concat(op.arrows); }
     A.sel = { cardId: op.card.id, cmpId: null };
     return { type: 'deleteCard', cardId: op.card.id };
   },
@@ -286,8 +296,26 @@ const OPS = {
     if (!f) return { type: 'noop' };
     const i = f.list.indexOf(f.card);
     f.list.splice(i, 1);
+    // An arrow to nowhere is worse than no arrow. Carry them in the inverse so
+    // undo restores the connections too.
+    const orphaned = (A.board.arrows || []).filter(a => a.from.cardId === op.cardId || a.to.cardId === op.cardId);
+    A.board.arrows = (A.board.arrows || []).filter(a => !orphaned.includes(a));
+    if (orphaned.length) op._orphaned = orphaned;
     if (A.sel.cardId === op.cardId) A.sel = { cardId: null, cmpId: null };
-    return { type: 'createCard', parentId: f.parent?.id ?? null, card: f.card };
+    return { type: 'createCard', parentId: f.parent?.id ?? null, card: f.card, arrows: op._orphaned || [] };
+  },
+  createArrow(A, op) {
+    A.board.arrows = A.board.arrows || [];
+    A.board.arrows.push(op.arrow);
+    return { type: 'deleteArrow', arrowId: op.arrow.id };
+  },
+  deleteArrow(A, op) {
+    const list = A.board.arrows || [];
+    const i = list.findIndex(x => x.id === op.arrowId);
+    if (i < 0) return { type: 'noop' };
+    const [gone] = list.splice(i, 1);
+    if (A.sel.arrowId === op.arrowId) A.sel.arrowId = null;
+    return { type: 'createArrow', arrow: gone };
   },
   setTheme(A, op) {
     const before = A.board.theme;
@@ -327,6 +355,8 @@ async function openBoard(path) {
   let board = null;
   try { board = JSON.parse(r.board); } catch {}
   if (!board || !Array.isArray(board.cards)) board = starterBoard();
+  board.arrows = board.arrows || [];
+  board.links = board.links || [];
   board.name = r.name || board.name;
 
   Store.path = r.path;
@@ -334,6 +364,17 @@ async function openBoard(path) {
   Atlas.board = board;
   Atlas.sel = { cardId: null, cmpId: null };
   hydrateHistory(r.history);
+  // Once the log grows past its bound, fold everything older than the recent tail
+  // into a single snapshot line. History before that point collapses to "restore
+  // to here" rather than per-operation, and nothing is lost.
+  if (Atlas.historyLoaded > 5000) {
+    const res = await Store.compact(200, JSON.stringify(board));
+    if (res?.compacted) {
+      flash(`Compacted ${res.compacted} old history entries`);
+      const again = await Store.readBoard(r.path);
+      hydrateHistory(again.history);
+    }
+  }
   document.documentElement.dataset.theme = board.theme || 'paper';
   pendingReflow = true;
   Atlas.emit();
@@ -402,6 +443,80 @@ function positionAll() {
   }
 }
 
+/**
+ * Place cards that arrived without coordinates.
+ *
+ * An agent describes cards and how they link; it never computes geometry, because
+ * only the browser can measure text and a second estimator is exactly what drifted
+ * out of sync in v1. Columns follow the arrow graph and wrap toward a 16:9 shape
+ * rather than growing rightward into an unreadable ribbon.
+ */
+function arrange(ids) {
+  const cards = Atlas.board.cards;
+  const set = ids ? new Set(ids) : new Set(cards.map(c => c.id));
+  const subject = cards.filter(c => set.has(c.id));
+  if (!subject.length) return false;
+
+  const children = new Map(cards.map(c => [c.id, []]));
+  const indeg = new Map(cards.map(c => [c.id, 0]));
+  for (const a of Atlas.board.arrows || []) {
+    if (!children.has(a.from.cardId) || !indeg.has(a.to.cardId)) continue;
+    children.get(a.from.cardId).push(a.to.cardId);
+    indeg.set(a.to.cardId, indeg.get(a.to.cardId) + 1);
+  }
+
+  // Longest-path depth, so an arrow always points forward.
+  const depth = new Map(cards.map(c => [c.id, 0]));
+  const order = cards.map(c => c.id).sort((p, q) => (indeg.get(p) || 0) - (indeg.get(q) || 0));
+  for (let pass = 0; pass < cards.length; pass++) {
+    let moved = false;
+    for (const id of order) {
+      for (const kid of children.get(id) || []) {
+        if (depth.get(kid) < depth.get(id) + 1) { depth.set(kid, depth.get(id) + 1); moved = true; }
+      }
+    }
+    if (!moved) break;
+  }
+
+  const columns = new Map();
+  for (const c of subject) {
+    const d = depth.get(c.id) || 0;
+    if (!columns.has(d)) columns.set(d, []);
+    columns.get(d).push(c);
+  }
+
+  const colW = DEFAULT_W + 120;
+  // Wrap once the strip is wider than it is tall, aiming at a frame-shaped board.
+  const perRow = Math.max(1, Math.min(columns.size, Math.ceil(Math.sqrt(columns.size * 1.9))));
+  const originX = 60, originY = 60;
+  let rowTop = originY;
+  let rowIndex = 0, rowMaxH = 0;
+
+  for (const key of [...columns.keys()].sort((a, b) => a - b)) {
+    const col = rowIndex % perRow;
+    if (col === 0 && rowIndex > 0) { rowTop += rowMaxH + 90; rowMaxH = 0; }
+    let y = rowTop;
+    for (const c of columns.get(key)) {
+      c.x = originX + col * colW;
+      c.y = Math.round(y);
+      y += (c._h || 180) + GAP;
+    }
+    rowMaxH = Math.max(rowMaxH, y - rowTop);
+    rowIndex++;
+  }
+  return true;
+}
+
+/** Cards written by an agent arrive with no position. Give them one. */
+function placeUnpositioned() {
+  const need = Atlas.board.cards.filter(c => c.x == null || c.y == null);
+  if (!need.length) return false;
+  for (const c of need) { c.x = c.x ?? 0; c.y = c.y ?? 0; }
+  measure();
+  arrange(null);
+  return true;
+}
+
 /** Push every card clear of its neighbours and pull the board back to the origin. */
 function tidy() {
   measure(); reflow(); positionAll();
@@ -441,7 +556,25 @@ function componentHTML(k, selected) {
     case 'divider':
       return `<div ${attr}>${grip}</div>`;
     case 'link':
-      return `<div ${attr}><div class="fav"></div><div><b>${esc(k.title)}</b><span>${esc(k.host)}</span></div>${grip}</div>`;
+      return `<div ${attr} data-openurl="${esc(k.url || '')}">
+        <div class="fav"></div>
+        <div class="linkbody"><b>${esc(k.title)}</b>${k.description ? `<em>${esc(k.description.slice(0, 120))}</em>` : ''}<span>${esc(k.host)}</span></div>
+        ${grip}</div>`;
+    case 'board': {
+      const target = k.boardId ? boardIndex.find(b => b.id === k.boardId) : null;
+      return `<div ${attr} data-goboard="${esc(k.boardId || '')}">
+        <div class="boardchip">
+          <span class="bicon">▦</span>
+          <span><b>${esc(target?.name || k.boardName || 'Missing board')}</b>
+          <span>${target ? 'board in your library' : 'not found — it may have been trashed'}</span></span>
+        </div>${grip}</div>`;
+    }
+    case 'widget': {
+      const src = k.file ? Store.fileSrc('widgets/' + k.file) : null;
+      return `<div ${attr}>${src
+        ? `<iframe class="widget" style="height:${k.height || 260}px" sandbox="allow-scripts" src="${esc(src)}"></iframe>`
+        : '<div class="ph widgetph">HTML widget — no file yet</div>'}${grip}</div>`;
+    }
     case 'accordion':
       return `<div ${attr.replace('class="cmp', `class="cmp${k.open ? ' open' : ''}`)}>
         <div class="head" data-acc="${k.id}"><span class="chev">▶</span><span contenteditable data-edit="text">${esc(k.text)}</span></div>
@@ -479,7 +612,8 @@ function cardHTML(c, nested = false) {
       <button data-add="divider">+ Divider</button>
     </div>`;
   const handles = selected && !nested
-    ? `<div class="rz e" data-rz="e"></div><div class="rz s" data-rz="s"></div><div class="rz se" data-rz="se"></div>`
+    ? `<div class="rz e" data-rz="e"></div><div class="rz s" data-rz="s"></div><div class="rz se" data-rz="se"></div>` +
+      ['n', 'e', 's', 'w'].map(d => `<div class="dot ${d}" data-dot="${d}" title="Drag to connect"></div>`).join('')
     : '';
 
   return `<div id="${c.id}" class="${cls}" data-c="${c.id}" style="${style}">
@@ -489,11 +623,78 @@ function cardHTML(c, nested = false) {
 }
 
 function render() {
-  document.getElementById('viewport').innerHTML = Atlas.board.cards.map(c => cardHTML(c)).join('');
+  document.getElementById('viewport').innerHTML =
+    '<svg id="wires"></svg>' + Atlas.board.cards.map(c => cardHTML(c)).join('');
   measure();
+  if (placeUnpositioned()) { positionAll(); measure(); save(); }
   if (pendingReflow) { pendingReflow = false; reflow(); positionAll(); }
   markClipped();
+  renderArrows();
   drawSidebar();
+}
+
+// ---------------------------------------------------------------- arrows
+//
+// Anchors are chosen from the facing sides at draw time, so moving or resizing a
+// card reroutes rather than leaving a line pointing at where it used to be.
+
+const GAP_ARROW = 9;
+
+function rectOf(c) { return { x: c.x, y: c.y, w: c._w || 0, h: c._h || 0 }; }
+
+function anchorPair(a, b) {
+  const ax = a.x + a.w / 2, ay = a.y + a.h / 2;
+  const bx = b.x + b.w / 2, by = b.y + b.h / 2;
+  const dx = bx - ax, dy = by - ay;
+  const g = GAP_ARROW;
+  if (Math.abs(dx) >= Math.abs(dy)) {
+    return dx >= 0
+      ? [{ x: a.x + a.w + g, y: ay, dir: 'e' }, { x: b.x - g, y: by, dir: 'w' }]
+      : [{ x: a.x - g, y: ay, dir: 'w' }, { x: b.x + b.w + g, y: by, dir: 'e' }];
+  }
+  return dy >= 0
+    ? [{ x: ax, y: a.y + a.h + g, dir: 's' }, { x: bx, y: b.y - g, dir: 'n' }]
+    : [{ x: ax, y: a.y - g, dir: 'n' }, { x: bx, y: b.y + b.h + g, dir: 's' }];
+}
+
+function wirePath(p, q) {
+  const bend = Math.max(40, Math.min(160, Math.hypot(q.x - p.x, q.y - p.y) * 0.42));
+  const off = d => d === 'e' ? [bend, 0] : d === 'w' ? [-bend, 0] : d === 's' ? [0, bend] : [0, -bend];
+  const [c1x, c1y] = off(p.dir), [c2x, c2y] = off(q.dir);
+  return `M ${p.x} ${p.y} C ${p.x + c1x} ${p.y + c1y}, ${q.x + c2x} ${q.y + c2y}, ${q.x} ${q.y}`;
+}
+
+function head(q) {
+  const a = { e: Math.PI, w: 0, s: -Math.PI / 2, n: Math.PI / 2 }[q.dir] ?? 0;
+  const s = 8, spread = 0.42;
+  const p1 = [q.x + s * Math.cos(a - spread), q.y + s * Math.sin(a - spread)];
+  const p2 = [q.x + s * Math.cos(a + spread), q.y + s * Math.sin(a + spread)];
+  return `${q.x},${q.y} ${p1[0]},${p1[1]} ${p2[0]},${p2[1]}`;
+}
+
+function renderArrows(preview) {
+  const svg = document.getElementById('wires');
+  if (!svg) return;
+  const arrows = Atlas.board.arrows || [];
+  const parts = [];
+
+  for (const a of arrows) {
+    const from = Atlas.card(a.from.cardId), to = Atlas.card(a.to.cardId);
+    if (!from || !to) continue;
+    const [p, q] = anchorPair(rectOf(from), rectOf(to));
+    const on = Atlas.sel.arrowId === a.id;
+    parts.push(`<path d="${wirePath(p, q)}" class="wire ${on ? 'on' : ''}" data-arrow="${a.id}"/>`);
+    parts.push(`<polygon points="${head(q)}" class="wirehead ${on ? 'on' : ''}" data-arrow="${a.id}"/>`);
+    if (a.label) {
+      parts.push(`<text class="wirelabel" x="${(p.x + q.x) / 2}" y="${(p.y + q.y) / 2 - 6}">${esc(a.label)}</text>`);
+    }
+  }
+
+  if (preview) {
+    parts.push(`<path d="M ${preview.x0} ${preview.y0} L ${preview.x1} ${preview.y1}" class="wire preview"/>`);
+  }
+
+  svg.innerHTML = parts.join('');
 }
 
 /** A card with a forced height must never silently swallow its content. */
@@ -597,6 +798,7 @@ function boardPanel() {
   <div class="sec">
     <h3>Layout</h3>
     <button class="b wide" data-act="tidy">Tidy board</button>
+    <button class="b wide" data-act="arrange" style="margin-top:6px">Arrange by arrows</button>
     <div class="muted" style="margin-top:8px">Pushes every card clear of its neighbours. Growth already pushes downward on its own; this cleans up after manual moves.</div>
   </div>
 
@@ -611,8 +813,16 @@ function boardPanel() {
   </div>
 
   <div class="sec">
+    <h3>Present</h3>
+    <button class="b wide primary" data-act="present">Present this board</button>
+    <div class="muted" style="margin-top:8px">The camera walks the arrows, falling back to reading order.
+    Forks pull back to show the choice, then take each branch in turn.
+    → reveals, then travels. Esc stops.</div>
+  </div>
+
+  <div class="sec">
     <h3>New</h3>
-    <button class="b wide primary" data-act="newCard">New card</button>
+    <button class="b wide" data-act="newCard">New card</button>
   </div>`;
 }
 
@@ -706,6 +916,26 @@ function selectionPanel() {
     </div></div>
   </div>
 
+  ${k && k.kind === 'board' ? `
+  <div class="sec">
+    <h3>Points at</h3>
+    <select class="b wide" data-pickboard>
+      <option value="">Choose a board…</option>
+      ${boardIndex.filter(b => b.path !== Store.path).map(b =>
+        `<option value="${esc(b.id)}" ${k.boardId === b.id ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}
+    </select>
+    <div class="muted" style="margin-top:8px">Double-click the card to follow the link. Links use the board's id, so renaming or moving it never breaks them.</div>
+  </div>` : ''}
+
+  ${k && k.kind === 'widget' ? `
+  <div class="sec">
+    <h3>Widget</h3>
+    <button class="b wide" data-act="newWidget">${k.file ? 'Replace HTML' : 'Create starter HTML'}</button>
+    <div class="field" style="margin-top:8px"><label>Height</label><div class="grow">
+      <input class="num" data-widgeth value="${k.height || 260}"></div></div>
+    <div class="muted">Runs sandboxed with no network access, so it cannot break mid-recording.</div>
+  </div>` : ''}
+
   <div class="sec">
     <h3>Card actions</h3>
     <div class="field"><div class="grow">
@@ -736,6 +966,12 @@ function libraryPanel() {
       <button class="b" style="flex:1" data-libact="dup">Duplicate</button>
     </div></div>
   </div>
+  ${backlinks().length ? `<div class="sec">
+    <h3>Linked from</h3>
+    <div class="clist">${backlinks().map(b =>
+      `<div class="crow" data-openboard="${esc(b.path)}"><span class="name">${esc(b.name)}</span><span class="kind">board</span></div>`).join('')}</div>
+  </div>` : ''}
+
   <div class="sec">
     <h3>Recent boards</h3>
     <div class="clist">
@@ -856,6 +1092,16 @@ function wireSidebar() {
     settings.lastBoard = r.path; Store.writeSettings(settings);
     await refreshLibrary();
   };
+  const pickBoard = body.querySelector('[data-pickboard]');
+  if (pickBoard) pickBoard.onchange = () => {
+    const target = boardIndex.find(b => b.id === pickBoard.value);
+    Atlas.apply({ type: 'patchComponent', cardId: c().id, cmpId: k().id,
+      patch: { boardId: pickBoard.value || null, boardName: target?.name || '' } }, { label: 'Link to board' });
+  };
+  const widgetH = body.querySelector('[data-widgeth]');
+  if (widgetH) widgetH.onchange = () => Atlas.apply({ type: 'patchComponent', cardId: c().id, cmpId: k().id,
+    patch: { height: Math.max(80, parseInt(widgetH.value, 10) || 260) } });
+
   body.querySelectorAll('[data-revert]').forEach(r => r.onclick = () => Atlas.revertTo(+r.dataset.revert));
   body.querySelectorAll('[data-act]').forEach(b => b.onclick = () => MENU[b.dataset.act]?.());
 }
@@ -874,10 +1120,40 @@ const MENU = {
     flash('Folder created');
   },
   library: () => showLibrary(),
-  toggleSide: () => document.getElementById('side').classList.toggle('hidden'),
+  present: () => Present.start(),
+  newWidget: async () => {
+    const c = Atlas.sc, k = Atlas.sk;
+    if (!c || !k || k.kind !== 'widget') return;
+    const name = `${k.id}.html`;
+    const html = `<!doctype html>
+<meta charset="utf-8">
+<style>
+  body { margin:0; font:14px -apple-system,system-ui,sans-serif; color:#1B1A19;
+         display:grid; place-items:center; height:100vh; background:transparent; }
+  .bar { width:220px; height:14px; border-radius:7px; background:#E5E2DB; overflow:hidden; }
+  .bar i { display:block; height:100%; width:0; background:#3B5BDB; animation:go 2.4s ease-in-out infinite alternate; }
+  @keyframes go { to { width:100%; } }
+</style>
+<div>
+  <p style="text-align:center;margin-bottom:10px">Anything you can write in HTML.</p>
+  <div class="bar"><i></i></div>
+</div>`;
+    const r = await Store.writeWidget(name, html);
+    Atlas.apply({ type: 'patchComponent', cardId: c.id, cmpId: k.id, patch: { file: r.name } }, { label: 'Create widget' });
+    flash('Widget created in widgets/' + r.name);
+  },
+  toggleSide: () => {
+    const hidden = document.getElementById('side').classList.toggle('hidden');
+    document.body.classList.toggle('sidehidden', hidden);
+  },
   reveal: () => Store.revealInFinder(Store.path),
   redo: () => Atlas.redo(),
   tidy,
+  arrange: () => {
+    measure(); arrange(null); positionAll();
+    Atlas.apply({ type: 'setBoard', patch: {} }, { label: 'Arrange by arrows', reflow: false });
+    camera.fit(); flash('Arranged by arrows');
+  },
   fit: () => camera.fit(),
   zoomIn: () => camera.zoomAt(innerWidth / 2, innerHeight / 2, 1.25),
   zoomOut: () => camera.zoomAt(innerWidth / 2, innerHeight / 2, 0.8),
@@ -896,6 +1172,7 @@ const MENU = {
   },
   deleteCard: () => { const c = Atlas.sc; if (c) Atlas.apply({ type: 'deleteCard', cardId: c.id }); },
   delete: () => {
+    if (Atlas.sel.arrowId) { Atlas.apply({ type: 'deleteArrow', arrowId: Atlas.sel.arrowId }); return; }
     const c = Atlas.sc, k = Atlas.sk;
     if (k) Atlas.apply({ type: 'removeComponent', cardId: c.id, cmpId: k.id });
     else if (c) Atlas.apply({ type: 'deleteCard', cardId: c.id });
@@ -937,9 +1214,29 @@ function wire() {
     if (e.target.closest('#side, #status, #toggleSide')) return;
     if (!e.target.hasAttribute('contenteditable')) commitEdit();
 
+    const dot = e.target.closest('[data-dot]');
     const rz = e.target.closest('[data-rz]');
     const cardEl = e.target.closest('[data-c]');
     sx = e.clientX; sy = e.clientY;
+
+    if (dot && Atlas.sc) {
+      target = Atlas.sc;
+      mode = 'connect';
+      stage.setPointerCapture(e.pointerId);
+      return;
+    }
+
+    const goBoard = e.target.closest('[data-goboard]');
+    if (goBoard && goBoard.dataset.goboard && e.detail === 2) {
+      const target = boardIndex.find(b => b.id === goBoard.dataset.goboard);
+      if (target) { openBoard(target.path); return; }
+      flash('That board is no longer in the library');
+      return;
+    }
+
+    // Clicking an arrow selects it, so it can be removed.
+    const wire = e.target.closest('[data-arrow]');
+    if (wire) { Atlas.sel = { cardId: null, cmpId: null, arrowId: wire.dataset.arrow }; Atlas.emit(); return; }
 
     if (rz && Atlas.sc) {
       target = Atlas.sc;
@@ -992,6 +1289,16 @@ function wire() {
     if (!mode) return;
     const dx = e.clientX - sx, dy = e.clientY - sy;
 
+    if (mode === 'connect') {
+      const a = rectOf(target);
+      const p = camera.toBoard(e.clientX, e.clientY);
+      renderArrows({ x0: a.x + a.w / 2, y0: a.y + a.h / 2, x1: p.x, y1: p.y });
+      const over = document.elementFromPoint(e.clientX, e.clientY)?.closest('[data-c]');
+      document.querySelectorAll('.card.linkto').forEach(el => el.classList.remove('linkto'));
+      if (over && over.dataset.c !== target.id) over.classList.add('linkto');
+      return;
+    }
+
     if (mode === 'pan') { camera.x = start.x + dx; camera.y = start.y + dy; camera.apply(); return; }
 
     if (mode === 'move') {
@@ -999,6 +1306,7 @@ function wire() {
       target.y = Math.round(start.y + dy / camera.z);
       const el = document.getElementById(target.id);
       if (el) { el.style.left = target.x + 'px'; el.style.top = target.y + 'px'; }
+      renderArrows();
       return;
     }
 
@@ -1015,6 +1323,7 @@ function wire() {
         target.height = { mode: 'fixed', value: hh };
         el.style.height = hh + 'px';
       }
+      measure(); renderArrows();
       return;
     }
   });
@@ -1022,6 +1331,30 @@ function wire() {
   stage.addEventListener('pointerup', e => {
     stage.classList.remove('panning');
     document.querySelectorAll('.settling').forEach(el => el.classList.remove('settling'));
+    document.querySelectorAll('.card.linkto').forEach(el => el.classList.remove('linkto'));
+
+    if (mode === 'connect' && target) {
+      const over = document.elementFromPoint(e.clientX, e.clientY)?.closest('[data-c]');
+      const source = target.id;
+      if (over && over.dataset.c !== source) {
+        Atlas.apply({ type: 'createArrow',
+          arrow: { id: nid('a'), from: { cardId: source }, to: { cardId: over.dataset.c } } });
+      } else if (!over) {
+        // Dropping on empty canvas creates the card you were about to write,
+        // already connected. Thinking out loud should not need two steps.
+        const p = camera.toBoard(e.clientX, e.clientY);
+        const fresh = newCard({ x: Math.round(p.x - DEFAULT_W / 2), y: Math.round(p.y - 30),
+                                components: [newComponent('text')] });
+        Atlas.apply({ type: 'createCard', parentId: null, card: fresh }, { label: 'New connected card' });
+        Atlas.apply({ type: 'createArrow',
+          arrow: { id: nid('a'), from: { cardId: source }, to: { cardId: fresh.id } } });
+      } else {
+        renderArrows();
+      }
+      mode = null; target = null;
+      try { stage.releasePointerCapture(e.pointerId); } catch {}
+      return;
+    }
 
     if (mode === 'move' && target) {
       const to = { x: target.x, y: target.y };
@@ -1065,10 +1398,28 @@ function wire() {
   document.addEventListener('paste', async e => {
     const items = [...(e.clipboardData?.items || [])];
     const img = items.find(i => i.type.startsWith('image/'));
-    if (!img) return;                       // plain text falls through to the editor
+    if (img) {
+      e.preventDefault();
+      const file = img.getAsFile();
+      if (file) await insertImage(file);
+      return;
+    }
+    // A pasted URL becomes a preview card, fetched once. Not a live embed:
+    // a board should not change under you, or show a cookie banner on camera.
+    if (e.target.hasAttribute?.('contenteditable')) return;
+    const text = (e.clipboardData?.getData('text') || '').trim();
+    if (!/^https?:\/\/\S+$/.test(text)) return;
     e.preventDefault();
-    const file = img.getAsFile();
-    if (file) await insertImage(file);
+    flash('Fetching preview…');
+    let meta = { title: text, description: '', host: '', url: text };
+    try { meta = (await Store.linkPreview(text)) || meta; } catch {}
+    const cmp = { ...newComponent('link'), ...meta };
+    if (Atlas.sc) Atlas.apply({ type: 'addComponent', cardId: Atlas.sc.id, component: cmp }, { label: 'Add link' });
+    else {
+      const p = camera.toBoard(innerWidth / 2 - 190, 200);
+      Atlas.apply({ type: 'createCard', parentId: null,
+        card: newCard({ x: Math.round(p.x), y: Math.round(p.y), components: [cmp] }) }, { label: 'Add link' });
+    }
   });
 
   stage.addEventListener('dragover', e => { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; });
@@ -1094,7 +1445,8 @@ function wire() {
     tab = b.dataset.tab; drawSidebar();
   };
   document.getElementById('toggleSide').onclick = () => {
-    document.getElementById('side').classList.toggle('hidden');
+    const hidden = document.getElementById('side').classList.toggle('hidden');
+    document.body.classList.toggle('sidehidden', hidden);
   };
   document.querySelectorAll('#status [data-act]').forEach(b => b.onclick = () => MENU[b.dataset.act]?.());
 
@@ -1102,7 +1454,11 @@ function wire() {
   const grab = document.getElementById('grab'), side = document.getElementById('side');
   grab.addEventListener('pointerdown', e => {
     const startX = e.clientX, startW = side.offsetWidth;
-    const move = ev => { side.style.width = Math.max(260, Math.min(560, startW - (ev.clientX - startX))) + 'px'; };
+    const move = ev => {
+      const w = Math.max(260, Math.min(560, startW - (ev.clientX - startX)));
+      side.style.width = w + 'px';
+      document.getElementById('toggleSide').style.right = (w + 16) + 'px';
+    };
     const up = () => { removeEventListener('pointermove', move); removeEventListener('pointerup', up); };
     addEventListener('pointermove', move); addEventListener('pointerup', up);
   });
@@ -1146,6 +1502,7 @@ function flash(msg) {
 // This is the other surface: everything at once, with search and management.
 
 let libraryTree = null;
+let boardIndex = [];
 
 function flatten(entries, out = [], depth = 0, folder = null) {
   for (const e of entries) {
@@ -1161,7 +1518,14 @@ function flatten(entries, out = [], depth = 0, folder = null) {
 
 async function refreshLibrary() {
   libraryTree = await Store.listLibrary();
+  boardIndex = (await Store.index()) || [];
   return libraryTree;
+}
+
+/** Boards whose cards point at this one. Resolved by id, so renames never break it. */
+function backlinks() {
+  const me = Atlas.board.id;
+  return boardIndex.filter(b => b.path !== Store.path && (b.links || []).includes(me));
 }
 
 async function showLibrary() {
@@ -1177,7 +1541,10 @@ function hideLibrary() { document.getElementById('library').classList.remove('on
 function drawLibrary() {
   const q = (document.getElementById('libSearch')?.value || '').toLowerCase();
   const all = flatten(libraryTree?.entries || []);
-  const boards = all.filter(e => e.type === 'board' && (!q || e.name.toLowerCase().includes(q)))
+  // Search covers every word on every board, not just titles.
+  const hits = q ? new Set(boardIndex.filter(b => b.text.includes(q)).map(b => b.path)) : null;
+  const boards = all.filter(e => e.type === 'board' &&
+                    (!q || e.name.toLowerCase().includes(q) || hits.has(e.path)))
                     .sort((a, b) => b.modified - a.modified);
   const folders = all.filter(e => e.type === 'folder');
 

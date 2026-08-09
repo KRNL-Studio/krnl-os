@@ -85,7 +85,9 @@ final class MediaScheme: NSObject, WKURLSchemeHandler {
 
         let types = ["png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
                      "gif": "image/gif", "webp": "image/webp", "heic": "image/heic",
-                     "mp4": "video/mp4", "mov": "video/quicktime"]
+                     "mp4": "video/mp4", "mov": "video/quicktime",
+                     "html": "text/html; charset=utf-8", "css": "text/css", "js": "text/javascript",
+                     "svg": "image/svg+xml", "json": "application/json"]
         let mime = types[file.pathExtension.lowercased()] ?? "application/octet-stream"
 
         let response = URLResponse(url: url, mimeType: mime,
@@ -331,6 +333,61 @@ final class Shell: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNa
             try data.write(to: url.appendingPathComponent("preview.png"), options: .atomic)
             return true
 
+        case "library.index":
+            // One walk gives search and the link graph. Derived and disposable:
+            // deleting it costs nothing because it is rebuilt from the files.
+            var index: [[String: Any]] = []
+            for dir in try boardDirs(Lib.root) {
+                guard let data = try? Data(contentsOf: dir.appendingPathComponent("board.json")),
+                      let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+                var text: [String] = [obj["name"] as? String ?? ""]
+                var links: [String] = []
+                for card in (obj["cards"] as? [[String: Any]]) ?? [] {
+                    for k in (card["components"] as? [[String: Any]]) ?? [] {
+                        if let t = k["text"] as? String { text.append(t) }
+                        if let t = k["title"] as? String { text.append(t) }
+                        if let items = k["items"] as? [String] { text.append(contentsOf: items) }
+                        if let b = k["boardId"] as? String { links.append(b) }
+                    }
+                }
+                index.append([
+                    "id": obj["id"] as? String ?? "",
+                    "name": dir.deletingPathExtension().lastPathComponent,
+                    "path": dir.path,
+                    "folder": dir.deletingLastPathComponent().path,
+                    "links": links,
+                    "text": text.joined(separator: " \n ").lowercased(),
+                ])
+            }
+            return index
+
+        case "widget.write":
+            guard let url = (p["path"] as? String).flatMap({ Lib.inside($0) }),
+                  let name = p["name"] as? String, let html = p["html"] as? String else { throw Err.bad("bad widget") }
+            let dir = url.appendingPathComponent("widgets", isDirectory: true)
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            let safe = name.replacingOccurrences(of: "/", with: "-")
+            try html.write(to: dir.appendingPathComponent(safe), atomically: true, encoding: .utf8)
+            return ["name": safe]
+
+        case "link.preview":
+            guard let raw = p["url"] as? String, let url = URL(string: raw) else { throw Err.bad("bad url") }
+            return try fetchPreview(url)
+
+        case "history.compact":
+            guard let url = (p["path"] as? String).flatMap({ Lib.inside($0) }),
+                  let keep = p["keep"] as? Int, let snapshot = p["snapshot"] as? String else { throw Err.bad("bad compact") }
+            let file = url.appendingPathComponent("history.jsonl")
+            let text = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+            var lines = text.split(separator: "\n", omittingEmptySubsequences: true).map(String.init)
+            guard lines.count > keep else { return ["compacted": 0] }
+            let dropped = lines.count - keep
+            lines = Array(lines.suffix(keep))
+            let head = "{\"t\":\(Int(Date().timeIntervalSince1970 * 1000)),\"by\":\"system\",\"label\":\"Snapshot\",\"snapshot\":\(snapshot)}"
+            try ([head] + lines).joined(separator: "\n").appending("\n")
+                .write(to: file, atomically: true, encoding: .utf8)
+            return ["compacted": dropped]
+
         case "settings.read":
             return (try? String(contentsOf: Lib.settings, encoding: .utf8)) ?? "{}"
 
@@ -402,6 +459,65 @@ final class Shell: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNa
         }
         return out
     }
+
+    /// Every .atlas package under a root, at any depth.
+    func boardDirs(_ root: URL) throws -> [URL] {
+        var out: [URL] = []
+        let fm = FileManager.default
+        let items = (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey],
+                                                 options: [.skipsHiddenFiles])) ?? []
+        for url in items {
+            guard ((try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false) else { continue }
+            if url.lastPathComponent == ".atlas" { continue }
+            if url.pathExtension == Lib.ext { out.append(url) } else { out.append(contentsOf: try boardDirs(url)) }
+        }
+        return out
+    }
+
+    /// Fetch a page once and keep the bits worth showing. Deliberately not a live
+    /// embed: a board should not change under you, or show a cookie banner on camera.
+    func fetchPreview(_ url: URL) throws -> [String: Any] {
+        var req = URLRequest(url: url, timeoutInterval: 8)
+        req.setValue("Mozilla/5.0 (Macintosh) AtlasPreview/1.0", forHTTPHeaderField: "User-Agent")
+        let sem = DispatchSemaphore(value: 0)
+        var body = ""
+        URLSession.shared.dataTask(with: req) { data, _, _ in
+            if let data { body = String(data: data.prefix(400_000), encoding: .utf8) ?? "" }
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + 10)
+
+        func meta(_ keys: [String]) -> String? {
+            for key in keys {
+                for pattern in ["<meta[^>]+(?:property|name)=[\"']\(key)[\"'][^>]+content=[\"']([^\"']+)",
+                                "<meta[^>]+content=[\"']([^\"']+)[\"'][^>]+(?:property|name)=[\"']\(key)"] {
+                    if let re = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
+                       let m = re.firstMatch(in: body, range: NSRange(body.startIndex..., in: body)),
+                       let r = Range(m.range(at: 1), in: body) {
+                        return String(body[r])
+                    }
+                }
+            }
+            return nil
+        }
+        var title = meta(["og:title", "twitter:title"])
+        if title == nil, let re = try? NSRegularExpression(pattern: "<title[^>]*>([^<]+)", options: [.caseInsensitive]),
+           let m = re.firstMatch(in: body, range: NSRange(body.startIndex..., in: body)),
+           let r = Range(m.range(at: 1), in: body) { title = String(body[r]) }
+
+        func clean(_ s: String?) -> String {
+            (s ?? "").replacingOccurrences(of: "&amp;", with: "&")
+                     .replacingOccurrences(of: "&#39;", with: "'")
+                     .replacingOccurrences(of: "&quot;", with: "\"")
+                     .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return ["title": clean(title).isEmpty ? (url.host ?? raw(url)) : clean(title),
+                "description": clean(meta(["og:description", "description", "twitter:description"])),
+                "host": url.host ?? "",
+                "url": url.absoluteString]
+    }
+
+    func raw(_ u: URL) -> String { u.absoluteString }
 
     func safeName(_ s: String) -> String {
         let cleaned = s.replacingOccurrences(of: "/", with: "-")

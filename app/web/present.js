@@ -1,0 +1,293 @@
+/* Atlas — sequences and Present mode.
+ *
+ * A beat frames a set of cards and optionally reveals content inside them. Beats
+ * point at cards, never at coordinates, so moving or rewriting anything reframes
+ * correctly instead of leaving a stale slide behind.
+ *
+ * Where the arrow graph branches, the camera pulls back to frame the fork with
+ * all of its branches, walks one, returns to the fork frame, then walks the next.
+ * That pull-back and return is what makes a branch legible on video rather than
+ * looking like a jump cut.
+ */
+
+// ---------------------------------------------------------------- reveal units
+//
+// Bullet lists stagger by default, because that is what an explainer wants.
+// Anything else appears with its card unless it is explicitly marked.
+
+function revealUnits(card) {
+  const units = [];
+  for (const k of card.components) {
+    if (k.kind === 'bullets' && k.reveal !== false) {
+      for (let i = 1; i < (k.items || []).length; i++) units.push({ cmpId: k.id, item: i });
+    } else if (k.reveal === true) {
+      units.push({ cmpId: k.id, item: null });
+    }
+  }
+  return units;
+}
+
+// ---------------------------------------------------------------- derivation
+
+/**
+ * Flatten the board into an ordered list of stops. A fork becomes a stop that
+ * frames the fork point together with its branches, followed by each branch, with
+ * a return to the fork frame in between. Flattening keeps navigation a single
+ * index while still expressing the shape.
+ */
+function deriveStops(board) {
+  const cards = board.cards;
+  if (!cards.length) return [];
+
+  const byId = new Map(cards.map(c => [c.id, c]));
+  const children = new Map(cards.map(c => [c.id, []]));
+  const indeg = new Map(cards.map(c => [c.id, 0]));
+
+  for (const a of board.arrows || []) {
+    if (!children.has(a.from.cardId) || !indeg.has(a.to.cardId)) continue;
+    children.get(a.from.cardId).push(a.to.cardId);
+    indeg.set(a.to.cardId, indeg.get(a.to.cardId) + 1);
+  }
+
+  // Reading order: top to bottom, then left to right, with a tolerance band so a
+  // roughly horizontal row reads as one row rather than by exact pixel.
+  const band = 120;
+  const order = (p, q) => {
+    const A = byId.get(p), B = byId.get(q);
+    const ra = Math.floor(A.y / band), rb = Math.floor(B.y / band);
+    return ra !== rb ? ra - rb : A.x - B.x;
+  };
+  for (const list of children.values()) list.sort(order);
+
+  const stops = [];
+  const seen = new Set();
+
+  const push = (cardIds, extra = {}) =>
+    stops.push({ cardIds, reveals: 0, fork: false, ...extra });
+
+  function emit(id) {
+    if (seen.has(id)) return false;
+    seen.add(id);
+    push([id], { reveals: revealUnits(byId.get(id)).length });
+    return true;
+  }
+
+  function walk(id) {
+    emit(id);
+    const kids = (children.get(id) || []).filter(k => !seen.has(k));
+    if (kids.length === 0) return;
+    if (kids.length === 1) { walk(kids[0]); return; }
+
+    // A fork: show the shape of the choice before taking it.
+    const forkFrame = [id, ...kids];
+    const forkStop = { cardIds: forkFrame, reveals: 0, fork: true, branchStarts: [] };
+    stops.push(forkStop);
+
+    kids.forEach((k, i) => {
+      forkStop.branchStarts.push(stops.length);
+      walk(k);
+      if (i < kids.length - 1) {
+        push(forkFrame, { fork: true, back: true, branchStarts: forkStop.branchStarts });
+      }
+    });
+  }
+
+  const roots = cards.filter(c => indeg.get(c.id) === 0).map(c => c.id).sort(order);
+  for (const r of roots) walk(r);
+  // Anything unreachable (a cycle, or an island) still gets its turn.
+  for (const id of cards.map(c => c.id).sort(order)) walk(id);
+
+  return stops;
+}
+
+// ---------------------------------------------------------------- camera glide
+
+const glide = {
+  raf: null,
+  cancel() { if (this.raf) cancelAnimationFrame(this.raf); this.raf = null; },
+
+  to(target, ms = 620) {
+    this.cancel();
+    const from = { x: camera.x, y: camera.y, z: camera.z };
+    const start = performance.now();
+    const ease = t => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
+
+    const step = () => {
+      const t = Math.min((performance.now() - start) / ms, 1);
+      const e = ease(t);
+      camera.x = from.x + (target.x - from.x) * e;
+      camera.y = from.y + (target.y - from.y) * e;
+      // Interpolate zoom logarithmically, or the middle of a big zoom lurches.
+      camera.z = Math.exp(Math.log(from.z) + (Math.log(target.z) - Math.log(from.z)) * e);
+      camera.apply();
+      if (t < 1) this.raf = requestAnimationFrame(step); else this.raf = null;
+    };
+    this.raf = requestAnimationFrame(step);
+  },
+};
+
+/** Camera that frames these cards, filling the frame without cropping them. */
+function frameFor(cardIds) {
+  const cards = cardIds.map(id => Atlas.card(id)).filter(Boolean);
+  if (!cards.length) return null;
+  const x0 = Math.min(...cards.map(c => c.x));
+  const y0 = Math.min(...cards.map(c => c.y));
+  const x1 = Math.max(...cards.map(c => c.x + (c._w || 0)));
+  const y1 = Math.max(...cards.map(c => c.y + (c._h || 0)));
+  const w = Math.max(x1 - x0, 1), h = Math.max(y1 - y0, 1);
+
+  const padX = 120, padY = 110;
+  const availW = Math.max(innerWidth - padX * 2, 200);
+  const availH = Math.max(innerHeight - padY * 2, 200);
+  const z = Math.min(Math.max(Math.min(availW / w, availH / h), 0.2), 1.8);
+
+  return { x: (innerWidth - w * z) / 2 - x0 * z, y: (innerHeight - h * z) / 2 - y0 * z, z };
+}
+
+// ---------------------------------------------------------------- controller
+
+const Present = {
+  on: false,
+  stops: [],
+  i: 0,
+  revealed: 0,
+  seen: new Set(),
+
+  start() {
+    if (this.on) return;
+    measure();
+    this.stops = deriveStops(Atlas.board);
+    if (!this.stops.length) { flash('Nothing to present yet'); return; }
+    this.on = true;
+    this.i = 0;
+    this.revealed = 0;
+    this.seen = new Set();
+    Atlas.select(null, null);
+    document.body.classList.add('presenting');
+    document.getElementById('presentbar').classList.add('on');
+    this.apply(false);
+  },
+
+  stop() {
+    if (!this.on) return;
+    this.on = false;
+    glide.cancel();
+    document.body.classList.remove('presenting');
+    document.getElementById('presentbar').classList.remove('on');
+    for (const el of document.querySelectorAll('.card')) {
+      el.classList.remove('dim', 'lift', 'unseen', 'arriving');
+    }
+    for (const el of document.querySelectorAll('.hidden-unit')) el.classList.remove('hidden-unit');
+    render();
+  },
+
+  get stop_() { return this.stops[this.i]; },
+
+  /** One key. Reveal in place until the card is complete, then travel. */
+  next() {
+    const s = this.stop_;
+    if (!s) return;
+    if (this.revealed < s.reveals) { this.revealed++; this.apply(true); return; }
+    if (this.i >= this.stops.length - 1) { flash('End of the board'); return; }
+    this.i++; this.revealed = 0;
+    this.apply(true);
+  },
+
+  prev() {
+    if (this.revealed > 0) { this.revealed--; this.apply(true); return; }
+    if (this.i === 0) return;
+    this.i--;
+    this.revealed = this.stops[this.i].reveals;
+    this.apply(true);
+  },
+
+  /** At a fork, jump straight into a branch instead of taking them in order. */
+  branch(n) {
+    const s = this.stop_;
+    if (!s?.fork || !s.branchStarts?.[n]) return;
+    this.i = s.branchStarts[n];
+    this.revealed = 0;
+    this.apply(true);
+  },
+
+  goto(i) {
+    this.i = Math.max(0, Math.min(i, this.stops.length - 1));
+    this.revealed = 0;
+    this.apply(true);
+  },
+
+  apply(animate) {
+    const s = this.stop_;
+    if (!s) return;
+    for (const id of s.cardIds) this.seen.add(id);
+
+    const focus = new Set(s.cardIds);
+    for (const c of Atlas.board.cards) {
+      const el = document.getElementById(c.id);
+      if (!el) continue;
+      const isFocus = focus.has(c.id);
+      // Cards not yet reached stay out of the picture entirely; ones already
+      // covered dim back rather than being cropped at the frame edge.
+      el.classList.toggle('unseen', !this.seen.has(c.id));
+      el.classList.toggle('dim', this.seen.has(c.id) && !isFocus);
+      el.classList.toggle('lift', isFocus);
+    }
+
+    // Reveal units inside the focused card.
+    for (const el of document.querySelectorAll('.hidden-unit')) el.classList.remove('hidden-unit');
+    if (s.cardIds.length === 1) {
+      const card = Atlas.card(s.cardIds[0]);
+      if (card) {
+        const units = revealUnits(card);
+        units.forEach((u, idx) => {
+          if (idx < this.revealed) return;
+          const cmp = document.querySelector(`#${CSS.escape(card.id)} [data-k="${u.cmpId}"]`);
+          if (!cmp) return;
+          if (u.item == null) cmp.classList.add('hidden-unit');
+          else cmp.querySelectorAll('li')[u.item]?.classList.add('hidden-unit');
+        });
+      }
+    }
+
+    const f = frameFor(s.cardIds);
+    if (f) animate ? glide.to(f) : (Object.assign(camera, f), camera.apply());
+    this.chrome();
+  },
+
+  chrome() {
+    const s = this.stop_;
+    const bar = document.getElementById('presentbar');
+    const total = this.stops.length;
+    const branches = s?.fork ? (s.branchStarts || []).length : 0;
+    bar.innerHTML = `
+      <button class="b ico" data-p="prev" title="Back (←)">‹</button>
+      <span class="pcount">${this.i + 1} / ${total}</span>
+      <button class="b ico" data-p="next" title="Forward (→)">›</button>
+      ${s?.reveals ? `<span class="pdot">${this.revealed}/${s.reveals} revealed</span>` : ''}
+      ${branches ? `<span class="sep"></span><span class="pdot">${s.back ? 'back at the fork' : 'a fork'} — press ${
+        Array.from({ length: branches }, (_, n) => n + 1).join(' or ')} to choose</span>` : ''}
+      <span class="sep"></span>
+      <button class="b" data-p="stop" title="Stop presenting (Esc)">Stop</button>`;
+    bar.querySelectorAll('[data-p]').forEach(b => b.onclick = () => {
+      const a = b.dataset.p;
+      if (a === 'next') this.next(); else if (a === 'prev') this.prev(); else this.stop();
+    });
+  },
+};
+
+// The camera never traps you: grab it at any point and the glide gives way.
+addEventListener('pointerdown', () => { if (Present.on) glide.cancel(); }, true);
+addEventListener('wheel', () => { if (Present.on) glide.cancel(); }, { passive: true, capture: true });
+
+addEventListener('keydown', e => {
+  if (!Present.on) return;
+  if (e.target.hasAttribute?.('contenteditable') || e.target.tagName === 'INPUT') return;
+  const k = e.key;
+  if (k === 'ArrowRight' || k === ' ' || k === 'PageDown') { e.preventDefault(); Present.next(); }
+  else if (k === 'ArrowLeft' || k === 'PageUp') { e.preventDefault(); Present.prev(); }
+  else if (k === 'Escape') { e.preventDefault(); Present.stop(); }
+  else if (/^[1-9]$/.test(k)) { e.preventDefault(); Present.branch(+k - 1); }
+}, true);
+
+window.Present = Present;
+window.deriveStops = deriveStops;

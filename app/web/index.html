@@ -9,7 +9,9 @@
 
 <div id="stage">
   <div id="dots"></div>
-  <div id="viewport"></div>
+  <div id="viewport">
+    <svg id="wires"></svg>
+  </div>
 </div>
 
 <button id="toggleSide" title="Toggle sidebar (⌘\)">☰</button>
@@ -34,6 +36,7 @@
   <button class="b" data-act="newCard" title="New card (⌘↩)">+ Card</button>
 </div>
 
+<div id="presentbar"></div>
 <div id="hint"></div>
 
 <!-- The library: everything at once, with search and management. -->
@@ -51,5 +54,6 @@
 
 <script src="store.js"></script>
 <script src="app.js"></script>
+<script src="present.js"></script>
 </body>
 </html>

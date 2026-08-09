@@ -99,6 +99,15 @@ if [ "${1:-}" = "install" ]; then
     -f "$DEST" >/dev/null 2>&1 || true
   echo "installed $DEST"
 
+  # The agent server lives outside the repo so client config keeps working across
+  # branches and worktrees. MCP over stdio is an open protocol, so this is not
+  # Claude-specific: any MCP client can run it.
+  SUPPORT="$HOME/Library/Application Support/Atlas"
+  mkdir -p "$SUPPORT/mcp"
+  cp mcp/server.mjs "$SUPPORT/mcp/server.mjs"
+  chmod +x "$SUPPORT/mcp/server.mjs"
+  echo "agent server: $SUPPORT/mcp/server.mjs"
+
   # Put it back the way we found it, so an update does not leave the app closed.
   if [ "${WAS_RUNNING:-0}" = "1" ] || [ "${2:-}" = "--launch" ]; then
     sleep 0.5
