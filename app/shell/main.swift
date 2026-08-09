@@ -107,7 +107,7 @@ final class MediaScheme: NSObject, WKURLSchemeHandler {
 
 // ---------------------------------------------------------------- shell
 
-final class Shell: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate {
+final class Shell: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
 
     var window: NSWindow!
     var web: WKWebView!
@@ -151,6 +151,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNa
         let frame = NSRect(x: 0, y: 0, width: 1480, height: 940)
         web = WKWebView(frame: frame, configuration: config)
         web.navigationDelegate = self
+        web.uiDelegate = self
         web.setValue(false, forKey: "drawsBackground")
         web.autoresizingMask = [.width, .height]
         web.allowsMagnification = false
@@ -202,6 +203,64 @@ final class Shell: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNa
             Lib.log("open request: \(target)")
             self.web.evaluateJavaScript("window.Atlas && Atlas.openPath ? (Atlas.openPath(\(self.jsLiteral(target))), 1) : 0")
         }
+    }
+
+    // ---------------------------------------------------------------- ui delegate
+    //
+    // A WKWebView does none of this on its own. Without these, <input type="file">
+    // silently does nothing and window.confirm / window.prompt return immediately,
+    // so "choose an image" and "rename this board" both looked broken.
+
+    func webView(_ webView: WKWebView,
+                 runOpenPanelWith parameters: WKOpenPanelParameters,
+                 initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping ([URL]?) -> Void) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = parameters.allowsMultipleSelection
+        panel.beginSheetModal(for: window) { response in
+            completionHandler(response == .OK ? panel.urls : nil)
+        }
+    }
+
+    func webView(_ webView: WKWebView,
+                 runJavaScriptAlertPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping () -> Void) {
+        let a = NSAlert()
+        a.messageText = message
+        a.addButton(withTitle: "OK")
+        a.beginSheetModal(for: window) { _ in completionHandler() }
+    }
+
+    func webView(_ webView: WKWebView,
+                 runJavaScriptConfirmPanelWithMessage message: String,
+                 initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping (Bool) -> Void) {
+        let a = NSAlert()
+        a.messageText = message
+        a.addButton(withTitle: "OK")
+        a.addButton(withTitle: "Cancel")
+        a.beginSheetModal(for: window) { r in completionHandler(r == .alertFirstButtonReturn) }
+    }
+
+    func webView(_ webView: WKWebView,
+                 runJavaScriptTextInputPanelWithPrompt prompt: String,
+                 defaultText: String?,
+                 initiatedByFrame frame: WKFrameInfo,
+                 completionHandler: @escaping (String?) -> Void) {
+        let a = NSAlert()
+        a.messageText = prompt
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 280, height: 24))
+        field.stringValue = defaultText ?? ""
+        a.accessoryView = field
+        a.addButton(withTitle: "OK")
+        a.addButton(withTitle: "Cancel")
+        a.beginSheetModal(for: window) { r in
+            completionHandler(r == .alertFirstButtonReturn ? field.stringValue : nil)
+        }
+        DispatchQueue.main.async { field.becomeFirstResponder() }
     }
 
     // ---------------------------------------------------------------- bridge
@@ -687,6 +746,8 @@ final class Shell: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNa
         view.addItem(item("Fit Board", "0", "fit"))
         view.addItem(.separator())
         view.addItem(item("Toggle Sidebar", "\\", "toggleSide"))
+        view.addItem(.separator())
+        view.addItem(item("Present", "p", "present", [.command, .shift]))
         viewItem.submenu = view; main.addItem(viewItem)
 
         NSApp.mainMenu = main

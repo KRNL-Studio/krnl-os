@@ -31,6 +31,7 @@ const FONTS = {
   serif: { label: 'Serif',       stack: "ui-serif, 'New York', Georgia, serif" },
   sans:  { label: 'Sans',        stack: "-apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif" },
   hand:  { label: 'Handwritten', stack: "'Bradley Hand', Noteworthy, cursive" },
+  marker:{ label: 'Marker',      stack: "Noteworthy, 'Chalkboard SE', cursive" },
   mono:  { label: 'Mono',        stack: "ui-monospace, 'SF Mono', Menlo, monospace" },
 };
 
@@ -238,10 +239,18 @@ const Atlas = {
     this.emit();
   },
 
-  apply(op, { label, record = true, reflow = true, by = 'user' } = {}) {
+  apply(op, { label, record = true, reflow = true, by = 'user', coalesce = null } = {}) {
     const inverse = OPS[op.type](this, op);
     if (record) {
-      const entry = { label: label || LABELS[op.type] || op.type, inverse, time: Date.now(), by };
+      // Holding an arrow key should be one undo step, not forty.
+      const last = this.log[this.log.length - 1];
+      if (coalesce && last && last.coalesce === coalesce && Date.now() - last.time < 1200) {
+        last.time = Date.now();
+        pendingReflow = pendingReflow || reflow;
+        this.emit(); save();
+        return inverse;
+      }
+      const entry = { label: label || LABELS[op.type] || op.type, inverse, time: Date.now(), by, coalesce };
       this.log.push(entry);
       this.redoStack.length = 0;
       // The durable record. Every operation, forever, append-only.
@@ -329,7 +338,7 @@ const Atlas = {
 const LABELS = {
   setChrome: 'Card style', moveCard: 'Move card', resizeCard: 'Resize card',
   addComponent: 'Add component', removeComponent: 'Remove component',
-  moveComponent: 'Reorder component', patchComponent: 'Edit component',
+  moveComponent: 'Reorder component', placeComponent: 'Move component', patchComponent: 'Edit component',
   createCard: 'New card', deleteCard: 'Delete card', setTheme: 'Theme', setBoard: 'Board',
   createArrow: 'Connect cards', deleteArrow: 'Remove arrow', moveCards: 'Move cards',
 };
@@ -382,6 +391,20 @@ const OPS = {
     if (A.sel.cmpId === op.cmpId) A.sel.cmpId = null;
     return { type: 'addComponent', cardId: op.cardId, parentCmpId: parent?.cmp.id ?? null,
              index: hit.index, component: hit.cmp };
+  },
+  /** Move a component to any position, including into or out of a toggle. */
+  placeComponent(A, op) {
+    const card = A.card(op.cardId);
+    const hit = findCmp(card, op.cmpId);
+    if (!hit) return { type: 'noop' };
+    const owner = allCmps(card).find(x => x.cmp.children === hit.list);
+    const from = { parentCmpId: owner?.cmp.id ?? null, index: hit.index };
+
+    hit.list.splice(hit.index, 1);
+    const parent = op.parentCmpId ? findCmp(card, op.parentCmpId)?.cmp : null;
+    const target = parent ? (parent.children ||= []) : card.components;
+    target.splice(Math.max(0, Math.min(op.index, target.length)), 0, hit.cmp);
+    return { type: 'placeComponent', cardId: op.cardId, cmpId: op.cmpId, ...from };
   },
   moveComponent(A, op) {
     const hit = findCmp(A.card(op.cardId), op.cmpId);
@@ -704,8 +727,7 @@ function componentHTML(k, selected, selectedId) {
   const cls = ['cmp', k.kind, 'tone-' + typeOf(k).tone, selected ? 'selcmp' : ''].filter(Boolean).join(' ');
   const attr = `class="${cls}" data-k="${k.id}" style="${attrEsc(typeStyle(k))}"`;
   const grip = `<span class="grip">
-      <button data-act="up" title="Move up">↑</button>
-      <button data-act="down" title="Move down">↓</button>
+      <button class="draghandle" data-dragcmp="${k.id}" title="Drag to move">⠿</button>
       <button data-act="rm" title="Remove">✕</button></span>`;
 
   switch (k.kind) {
@@ -716,7 +738,9 @@ function componentHTML(k, selected, selectedId) {
         `<li><span contenteditable data-edit="items.${i}">${esc(it)}</span></li>`).join('')}</ul>${grip}</div>`;
     case 'image': {
       const src = Store.mediaSrc(k.media);
-      return `<div ${attr}>${src ? `<img src="${esc(src)}" alt="">` : '<div class="ph"></div>'}${grip}</div>`;
+      return `<div ${attr}>${src
+        ? `<img src="${attrEsc(src)}" alt="">`
+        : `<button class="ph" data-pickimage="${k.id}"><span>Click to choose an image</span><em>or paste, or drop one on the canvas</em></button>`}${grip}</div>`;
     }
     case 'divider':
       return `<div ${attr}>${grip}</div>`;
@@ -810,6 +834,9 @@ function render() {
   if (placeUnpositioned()) { positionAll(); measure(); save(); }
   if (pendingReflow) { pendingReflow = false; reflow(); positionAll(); }
   markClipped();
+  // The theme sets a weight; a board may override it.
+  document.documentElement.style.setProperty('--arrow-w',
+    String(Atlas.board.arrowWidth ?? Themes.active?.arrows?.width ?? 1.8));
   renderArrows();
   drawSidebar();
 }
@@ -819,49 +846,270 @@ function render() {
 // Anchors are chosen from the facing sides at draw time, so moving or resizing a
 // card reroutes rather than leaving a line pointing at where it used to be.
 
-const GAP_ARROW = 9;
+const GAP_ARROW = 10;
+const CLEAR = 10;          // how far a route stays off a card it is passing
 
 function rectOf(c) { return { x: c.x, y: c.y, w: c._w || 0, h: c._h || 0 }; }
 
-function anchorPair(a, b) {
-  const ax = a.x + a.w / 2, ay = a.y + a.h / 2;
-  const bx = b.x + b.w / 2, by = b.y + b.h / 2;
-  const dx = bx - ax, dy = by - ay;
+/** Where an arrow leaves or meets a card, on a given side. */
+function anchorOn(r, side) {
   const g = GAP_ARROW;
-  if (Math.abs(dx) >= Math.abs(dy)) {
-    return dx >= 0
-      ? [{ x: a.x + a.w + g, y: ay, dir: 'e' }, { x: b.x - g, y: by, dir: 'w' }]
-      : [{ x: a.x - g, y: ay, dir: 'w' }, { x: b.x + b.w + g, y: by, dir: 'e' }];
+  switch (side) {
+    case 'e': return { x: r.x + r.w + g, y: r.y + r.h / 2, dir: 'e' };
+    case 'w': return { x: r.x - g,       y: r.y + r.h / 2, dir: 'w' };
+    case 's': return { x: r.x + r.w / 2, y: r.y + r.h + g, dir: 's' };
+    default:  return { x: r.x + r.w / 2, y: r.y - g,       dir: 'n' };
   }
-  return dy >= 0
-    ? [{ x: ax, y: a.y + a.h + g, dir: 's' }, { x: bx, y: b.y - g, dir: 'n' }]
-    : [{ x: ax, y: a.y - g, dir: 'n' }, { x: bx, y: b.y + b.h + g, dir: 's' }];
 }
 
-function wirePath(p, q) {
+/** Does an axis-aligned segment cut through any of these rectangles? */
+function segHits(x1, y1, x2, y2, rects) {
+  for (const r of rects) {
+    if (Math.abs(x1 - x2) < 0.5) {
+      if (x1 > r.x && x1 < r.x + r.w &&
+          Math.max(y1, y2) > r.y && Math.min(y1, y2) < r.y + r.h) return true;
+    } else {
+      if (y1 > r.y && y1 < r.y + r.h &&
+          Math.max(x1, x2) > r.x && Math.min(x1, x2) < r.x + r.w) return true;
+    }
+  }
+  return false;
+}
+
+/** Does this segment set off the way the anchor points? */
+function leavesCorrectly(a, b, dir) {
+  const dx = b.x - a.x, dy = b.y - a.y;
+  if (dir === 'e') return dx >= -0.5;
+  if (dir === 'w') return dx <= 0.5;
+  if (dir === 's') return dy >= -0.5;
+  return dy <= 0.5;
+}
+
+/**
+ * Route an arrow so it respects every card it passes.
+ *
+ * A single dog-leg has one free variable, which is not enough on a grid: some
+ * runs have to step around two ways at once. So this is a real orthogonal search
+ * rather than a handful of guessed channels.
+ *
+ * The lattice is built only from the coordinates that can matter: the two
+ * anchors, and each nearby card's edges pushed out by the clearance. That is a
+ * few hundred nodes at most, so A* over it costs well under a millisecond and
+ * can run while a card is being dragged.
+ */
+function routeArrow(from, to, cards) {
+  const a = rectOf(from), b = rectOf(to);
+
+  // Only cards near the run can be in the way.
+  const bx = Math.min(a.x, b.x) - 260, by = Math.min(a.y, b.y) - 260;
+  const bw = Math.abs(a.x - b.x) + Math.max(a.w, b.w) + 520;
+  const bh = Math.abs(a.y - b.y) + Math.max(a.h, b.h) + 520;
+  const rects = cards
+    .filter(c => c.id !== from.id && c.id !== to.id)
+    .map(rectOf)
+    .filter(r => r.x < bx + bw && r.x + r.w > bx && r.y < by + bh && r.y + r.h > by)
+    .map(r => ({ x: r.x - CLEAR, y: r.y - CLEAR, w: r.w + CLEAR * 2, h: r.h + CLEAR * 2 }));
+
+  const dx = (b.x + b.w / 2) - (a.x + a.w / 2);
+  const dy = (b.y + b.h / 2) - (a.y + a.h / 2);
+  const sidesFor = (primary) => primary === 'h'
+    ? (dx >= 0 ? ['e', 's', 'n', 'w'] : ['w', 's', 'n', 'e'])
+    : (dy >= 0 ? ['s', 'e', 'w', 'n'] : ['n', 'e', 'w', 's']);
+  const startSides = sidesFor(Math.abs(dx) >= Math.abs(dy) ? 'h' : 'v');
+  const endSides = sidesFor(Math.abs(dx) >= Math.abs(dy) ? 'h' : 'v')
+    .map(sd => ({ e: 'w', w: 'e', s: 'n', n: 's' }[sd]));
+
+  let best = null;
+  const trySides = (starts, ends) => {
+    for (const ss of starts) {
+      for (const es of ends) {
+        const p = anchorOn(a, ss), q = anchorOn(b, es);
+        const path = latticePath(p, q, rects, [a, b]);
+        if (!path) continue;
+        const cost = path.cost + (ss === startSides[0] ? 0 : 70) + (es === endSides[0] ? 0 : 70);
+        if (!best || cost < best.cost) best = { pts: path.pts, cost };
+        // A clean, near-direct run is not going to be beaten; stop looking.
+        if (best.cost < Math.abs(dx) + Math.abs(dy) + 200) return true;
+      }
+    }
+    return false;
+  };
+  if (!trySides(startSides.slice(0, 2), endSides.slice(0, 2))) {
+    trySides(startSides, endSides);
+  }
+
+  // Fully enclosed: draw the direct line rather than nothing at all.
+  if (!best) {
+    const p = anchorOn(a, dx >= 0 ? 'e' : 'w'), q = anchorOn(b, dx >= 0 ? 'w' : 'e');
+    return { pts: [p, { x: (p.x + q.x) / 2, y: p.y }, { x: (p.x + q.x) / 2, y: q.y }, q], cost: 0 };
+  }
+  return best;
+}
+
+/** A* over the lattice of interesting coordinates. Turns cost extra. */
+function latticePath(p, q, rects, ownRects) {
+  // Padding wider than the gap between two cards seals the corridor between
+  // them, and the search then reports no path at all. Hug the edges instead and
+  // add the middle of every real gap as a channel.
+  const pad = 4;
+  const xs = new Set([p.x, q.x]);
+  const ys = new Set([p.y, q.y]);
+  for (const r of rects) {
+    xs.add(r.x - pad); xs.add(r.x + r.w + pad); xs.add(r.x + r.w / 2);
+    ys.add(r.y - pad); ys.add(r.y + r.h + pad); ys.add(r.y + r.h / 2);
+  }
+  const gapMids = (edges) => {
+    const sorted = [...edges].sort((m, n) => m - n);
+    const out = [];
+    for (let i = 1; i < sorted.length; i++) {
+      if (sorted[i] - sorted[i - 1] > 16) out.push((sorted[i] + sorted[i - 1]) / 2);
+    }
+    return out;
+  };
+  for (const v of gapMids(rects.flatMap(r => [r.x, r.x + r.w]))) xs.add(v);
+  for (const v of gapMids(rects.flatMap(r => [r.y, r.y + r.h]))) ys.add(v);
+  // Give the anchors somewhere to step out to before turning.
+  const step = 46;
+  if (p.dir === 'e') xs.add(p.x + step); if (p.dir === 'w') xs.add(p.x - step);
+  if (p.dir === 's') ys.add(p.y + step); if (p.dir === 'n') ys.add(p.y - step);
+  if (q.dir === 'e') xs.add(q.x + step); if (q.dir === 'w') xs.add(q.x - step);
+  if (q.dir === 's') ys.add(q.y + step); if (q.dir === 'n') ys.add(q.y - step);
+
+  const X = [...xs].sort((m, n) => m - n);
+  const Y = [...ys].sort((m, n) => m - n);
+  if (X.length * Y.length > 4000) return null;      // refuse to grind
+  const xi = new Map(X.map((v, i) => [v, i]));
+  const yi = new Map(Y.map((v, i) => [v, i]));
+
+  const blocked = (x1, y1, x2, y2) => segHits(x1, y1, x2, y2, rects);
+  // A card may be left and entered, but not travelled across.
+  const overOwn = (x1, y1, x2, y2) => segHits(x1, y1, x2, y2, ownRects);
+
+  const si = xi.get(p.x), sj = yi.get(p.y);
+  const ti = xi.get(q.x), tj = yi.get(q.y);
+  const key = (i, j, d) => (j * X.length + i) * 4 + d;
+  const DIRS = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+  const dirIndex = { e: 0, w: 1, s: 2, n: 3 };
+
+  // Binary heap. Sorting the whole frontier on every pop turned a sub-millisecond
+  // search into a five-millisecond one.
+  const heap = [];
+  const push = (node) => {
+    heap.push(node);
+    let c = heap.length - 1;
+    while (c > 0) {
+      const par = (c - 1) >> 1;
+      if (heap[par].f <= heap[c].f) break;
+      [heap[par], heap[c]] = [heap[c], heap[par]];
+      c = par;
+    }
+  };
+  const pop = () => {
+    const top = heap[0], last = heap.pop();
+    if (heap.length) {
+      heap[0] = last;
+      let c = 0;
+      for (;;) {
+        const l = c * 2 + 1, r = l + 1;
+        let m = c;
+        if (l < heap.length && heap[l].f < heap[m].f) m = l;
+        if (r < heap.length && heap[r].f < heap[m].f) m = r;
+        if (m === c) break;
+        [heap[m], heap[c]] = [heap[c], heap[m]];
+        c = m;
+      }
+    }
+    return top;
+  };
+  push({ i: si, j: sj, d: dirIndex[p.dir], g: 0, f: 0 });
+  const seen = new Map();
+  const came = new Map();
+  const h = (i, j) => Math.abs(X[i] - q.x) + Math.abs(Y[j] - q.y);
+
+  let found = null;
+  let guard = 0;
+  while (heap.length && guard++ < 20000) {
+    const cur = pop();
+    const ck = key(cur.i, cur.j, cur.d);
+    if (seen.has(ck) && seen.get(ck) <= cur.g) continue;
+    seen.set(ck, cur.g);
+
+    if (cur.i === ti && cur.j === tj) { found = cur; break; }
+
+    for (let d = 0; d < 4; d++) {
+      const ni = cur.i + DIRS[d][0], nj = cur.j + DIRS[d][1];
+      if (ni < 0 || nj < 0 || ni >= X.length || nj >= Y.length) continue;
+      const x1 = X[cur.i], y1 = Y[cur.j], x2 = X[ni], y2 = Y[nj];
+      if (blocked(x1, y1, x2, y2)) continue;
+      const own = overOwn(x1, y1, x2, y2);
+      const g = cur.g + Math.abs(x2 - x1) + Math.abs(y2 - y1)
+              + (d === cur.d ? 0 : 40) + (own ? 1200 : 0);
+      const nk = key(ni, nj, d);
+      if (seen.has(nk) && seen.get(nk) <= g) continue;
+      came.set(nk, { i: cur.i, j: cur.j, d: cur.d });
+      push({ i: ni, j: nj, d, g, f: g + h(ni, nj) });
+    }
+  }
+  if (!found) return null;
+
+  const pts = [];
+  let node = { i: found.i, j: found.j, d: found.d };
+  while (node) {
+    pts.push({ x: X[node.i], y: Y[node.j] });
+    node = came.get(key(node.i, node.j, node.d));
+  }
+  pts.reverse();
+  pts[0] = p;
+  pts[pts.length - 1] = q;
+
+  // Collapse the lattice's collinear steps into real corners.
+  const out = [pts[0]];
+  for (let i = 1; i < pts.length - 1; i++) {
+    const a2 = out[out.length - 1], b2 = pts[i], c2 = pts[i + 1];
+    const straight = (Math.abs(a2.x - b2.x) < .5 && Math.abs(b2.x - c2.x) < .5)
+                  || (Math.abs(a2.y - b2.y) < .5 && Math.abs(b2.y - c2.y) < .5);
+    if (!straight) out.push(b2);
+  }
+  out.push(pts[pts.length - 1]);
+  out[0].dir = p.dir;
+  out[out.length - 1].dir = q.dir;
+  return { pts: out, cost: found.g };
+}
+
+/** Waypoints to an SVG path, in the theme's arrow style. */
+function wirePath(pts) {
   const style = Themes.active?.arrows?.style || 'smooth';
+  if (!pts || pts.length < 2) return '';
 
   if (style === 'straight') {
-    // An elbow rather than a diagonal: brutalist wants right angles.
-    const horiz = p.dir === 'e' || p.dir === 'w';
-    const mx = horiz ? (p.x + q.x) / 2 : p.x;
-    const my = horiz ? p.y : (p.y + q.y) / 2;
-    return horiz
-      ? `M ${p.x} ${p.y} L ${mx} ${my} L ${mx} ${q.y} L ${q.x} ${q.y}`
-      : `M ${p.x} ${p.y} L ${mx} ${my} L ${q.x} ${my} L ${q.x} ${q.y}`;
+    // Right angles, with just enough radius that a corner is not a pixel notch.
+    const r = 8;
+    let d = `M ${pts[0].x} ${pts[0].y}`;
+    for (let i = 1; i < pts.length - 1; i++) {
+      const prev = pts[i - 1], cur = pts[i], next = pts[i + 1];
+      const inX = Math.sign(cur.x - prev.x), inY = Math.sign(cur.y - prev.y);
+      const outX = Math.sign(next.x - cur.x), outY = Math.sign(next.y - cur.y);
+      const back = Math.min(r, Math.hypot(cur.x - prev.x, cur.y - prev.y) / 2);
+      const fwd  = Math.min(r, Math.hypot(next.x - cur.x, next.y - cur.y) / 2);
+      d += ` L ${cur.x - inX * back} ${cur.y - inY * back}`;
+      d += ` Q ${cur.x} ${cur.y} ${cur.x + outX * fwd} ${cur.y + outY * fwd}`;
+    }
+    const last = pts[pts.length - 1];
+    return d + ` L ${last.x} ${last.y}`;
   }
 
-  const bend = Math.max(40, Math.min(160, Math.hypot(q.x - p.x, q.y - p.y) * 0.42));
-  const off = d => d === 'e' ? [bend, 0] : d === 'w' ? [-bend, 0] : d === 's' ? [0, bend] : [0, -bend];
-  const [c1x, c1y] = off(p.dir), [c2x, c2y] = off(q.dir);
+  const wobbleAt = style === 'sketch'
+    ? i => ((Math.sin(i * 12.9898 + pts[0].x * 0.017) * 43758.5453) % 1) * 7 - 3.5
+    : () => 0;
 
-  if (style === 'sketch') {
-    // A little wobble, seeded from the endpoints so it holds still.
-    const seed = Math.abs(Math.round(p.x + q.y)) % 13 - 6;
-    return `M ${p.x} ${p.y} C ${p.x + c1x + seed} ${p.y + c1y - seed}, ` +
-           `${q.x + c2x - seed} ${q.y + c2y + seed}, ${q.x} ${q.y}`;
+  let d = `M ${pts[0].x} ${pts[0].y}`;
+  for (let i = 1; i < pts.length; i++) {
+    const a = pts[i - 1], b = pts[i], w = wobbleAt(i);
+    const cx = (a.x + b.x) / 2 + (Math.abs(a.y - b.y) > 1 ? w : 0);
+    const cy = (a.y + b.y) / 2 + (Math.abs(a.x - b.x) > 1 ? w : 0);
+    d += ` Q ${cx} ${cy} ${b.x} ${b.y}`;
   }
-  return `M ${p.x} ${p.y} C ${p.x + c1x} ${p.y + c1y}, ${q.x + c2x} ${q.y + c2y}, ${q.x} ${q.y}`;
+  return d;
 }
 
 function head(q) {
@@ -872,21 +1120,54 @@ function head(q) {
   return `${q.x},${q.y} ${p1[0]},${p1[1]} ${p2[0]},${p2[1]}`;
 }
 
+const routeCache = new Map();
+
+/** Geometry that a route depends on: the two cards, and anything near the run. */
+function routeKey(from, to, cards) {
+  const a = rectOf(from), b = rectOf(to);
+  const bx = Math.min(a.x, b.x) - 260, by = Math.min(a.y, b.y) - 260;
+  const bw = Math.abs(a.x - b.x) + Math.max(a.w, b.w) + 520;
+  const bh = Math.abs(a.y - b.y) + Math.max(a.h, b.h) + 520;
+  let k = `${a.x},${a.y},${a.w},${a.h}|${b.x},${b.y},${b.w},${b.h}`;
+  for (const c of cards) {
+    if (c.id === from.id || c.id === to.id) continue;
+    const r = rectOf(c);
+    if (r.x < bx + bw && r.x + r.w > bx && r.y < by + bh && r.y + r.h > by) {
+      k += `|${r.x},${r.y},${r.w},${r.h}`;
+    }
+  }
+  return k;
+}
+
+function cachedRoute(from, to, cards) {
+  const key = routeKey(from, to, cards);
+  const hit = routeCache.get(key);
+  if (hit) return hit;
+  const route = routeArrow(from, to, cards);
+  if (routeCache.size > 400) routeCache.clear();
+  routeCache.set(key, route);
+  return route;
+}
+
 function renderArrows(preview) {
   const svg = document.getElementById('wires');
   if (!svg) return;
   const arrows = Atlas.board.arrows || [];
   const parts = [];
 
+  const cards = Atlas.board.cards;
   for (const a of arrows) {
     const from = Atlas.card(a.from.cardId), to = Atlas.card(a.to.cardId);
     if (!from || !to) continue;
-    const [p, q] = anchorPair(rectOf(from), rectOf(to));
+    const route = cachedRoute(from, to, cards);
+    if (!route) continue;
+    const pts = route.pts, q = pts[pts.length - 1];
     const on = Atlas.sel.arrowId === a.id;
-    parts.push(`<path d="${wirePath(p, q)}" class="wire ${on ? 'on' : ''}" data-arrow="${a.id}"/>`);
+    parts.push(`<path d="${wirePath(pts)}" class="wire ${on ? 'on' : ''}" data-arrow="${a.id}"/>`);
     parts.push(`<polygon points="${head(q)}" class="wirehead ${on ? 'on' : ''}" data-arrow="${a.id}"/>`);
     if (a.label) {
-      parts.push(`<text class="wirelabel" x="${(p.x + q.x) / 2}" y="${(p.y + q.y) / 2 - 6}">${esc(a.label)}</text>`);
+      const mid = pts[Math.floor(pts.length / 2)];
+      parts.push(`<text class="wirelabel" x="${mid.x}" y="${mid.y - 6}">${esc(a.label)}</text>`);
     }
   }
 
@@ -913,7 +1194,16 @@ const camera = {
   apply() {
     document.getElementById('viewport').style.transform =
       `translate(${this.x}px,${this.y}px) scale(${this.z})`;
-    document.getElementById('dots').style.backgroundPosition = `${this.x % 26}px ${this.y % 26}px`;
+    // The grid belongs to the board, not to the screen. Panning it while leaving
+    // its spacing fixed is what read as parallax: everything else zoomed and it
+    // did not. Spacing now scales with the camera and steps in powers of four, so
+    // it stays legible from 15% to 400% without ever drifting out of step.
+    const grid = document.getElementById('dots');
+    let step = 26 * this.z;
+    while (step < 13) step *= 4;
+    while (step > 96) step /= 4;
+    grid.style.backgroundSize = `${step}px ${step}px`;
+    grid.style.backgroundPosition = `${this.x % step}px ${this.y % step}px`;
     const l = document.getElementById('zoomLabel');
     if (l) l.textContent = Math.round(this.z * 100) + '%';
   },
@@ -979,6 +1269,14 @@ function boardPanel() {
   const cmps = b.cards.reduce((n, c) => n + c.components.length, 0);
   return `
   <div class="sec">
+    <h3>Present</h3>
+    <button class="b wide primary" data-act="present">Present this board</button>
+    <div class="muted" style="margin-top:8px">The camera walks the arrows, falling back to reading order.
+    Forks pull back to show the choice, then take each branch in turn.
+    → reveals, then travels. Esc stops.</div>
+  </div>
+
+  <div class="sec">
     <h3>Board</h3>
     <div class="field"><label>Name</label><div class="grow">
       <input class="num" style="width:100%" id="boardName" value="${esc(b.name)}"></div></div>
@@ -1024,6 +1322,17 @@ function boardPanel() {
   </div>
 
   <div class="sec">
+    <h3>Arrows</h3>
+    <div class="field"><label>Thickness</label><div class="grow">
+      <button class="b ico" data-arrow="-">−</button>
+      <input class="num" data-arrowval value="${(b.arrowWidth ?? Themes.active?.arrows?.width ?? 1.8)}">
+      <button class="b ico" data-arrow="+">+</button>
+      ${b.arrowWidth != null ? '<button class="b" data-arrow="reset">Theme</button>' : ''}
+    </div></div>
+    <div class="muted">Arrows route around cards on their own; this is only how heavy they draw.</div>
+  </div>
+
+  <div class="sec">
     <h3>Layout</h3>
     <button class="b wide ${b.push !== false ? 'on' : ''}" data-act="togglePush">
       ${b.push !== false ? 'Cards push each other aside' : 'Cards may overlap'}
@@ -1042,14 +1351,6 @@ function boardPanel() {
       <button class="b ico" data-act="zoomIn">+</button>
       <button class="b" data-act="fit">Fit</button>
     </div></div>
-  </div>
-
-  <div class="sec">
-    <h3>Present</h3>
-    <button class="b wide primary" data-act="present">Present this board</button>
-    <div class="muted" style="margin-top:8px">The camera walks the arrows, falling back to reading order.
-    Forks pull back to show the choice, then take each branch in turn.
-    → reveals, then travels. Esc stops.</div>
   </div>
 
   <div class="sec">
@@ -1335,6 +1636,17 @@ function wireSidebar() {
     Atlas.apply({ type: 'addComponent', cardId: c().id, component: newComponent(addSel.value) });
   };
 
+  const setWidth = v => Atlas.apply({ type: 'setBoard',
+    patch: { arrowWidth: v == null ? null : Math.max(0.5, Math.min(10, Math.round(v * 10) / 10)) } },
+    { label: 'Arrow thickness', reflow: false });
+  body.querySelectorAll('[data-arrow]').forEach(el => el.onclick = () => {
+    const cur = Atlas.board.arrowWidth ?? Themes.active?.arrows?.width ?? 1.8;
+    const a = el.dataset.arrow;
+    setWidth(a === 'reset' ? null : cur + (a === '+' ? 0.5 : -0.5));
+  });
+  const wIn = body.querySelector('[data-arrowval]');
+  if (wIn) wIn.onchange = () => setWidth(parseFloat(wIn.value));
+
   const setRole = (kind, patch) => {
     const type = { ...(Atlas.board.type || {}) };
     type[kind] = { ...roleOf(kind), ...type[kind], ...patch };
@@ -1510,16 +1822,38 @@ function commitEdit() {
 
 // ---------------------------------------------------------------- interaction
 
+let spaceHeld = false;
+
+const cardElOf = e => e.target.closest('[data-c]');
+
 function wire() {
   const stage = document.getElementById('stage');
   let mode = null, sx = 0, sy = 0, start = null, target = null;
   // Every card's position when the drag began, so the whole displacement undoes
   // as one step rather than leaving the shoved cards where they landed.
   let startPositions = new Map();
+  let dragCmp = null;
 
   stage.addEventListener('pointerdown', e => {
     if (e.target.closest('#side, #status, #toggleSide')) return;
     if (!e.target.hasAttribute('contenteditable')) commitEdit();
+
+    if (spaceHeld) {
+      mode = 'pan'; start = { x: camera.x, y: camera.y };
+      sx = e.clientX; sy = e.clientY;
+      stage.setPointerCapture(e.pointerId);
+      return;
+    }
+
+    const handle = e.target.closest('[data-dragcmp]');
+    if (handle && cardElOf(e)) {
+      dragCmp = { cardId: cardElOf(e).dataset.c, cmpId: handle.dataset.dragcmp };
+      dragCmpState = dragCmp;
+      mode = 'cmpdrag';
+      sx = e.clientX; sy = e.clientY;
+      stage.setPointerCapture(e.pointerId);
+      return;
+    }
 
     const dot = e.target.closest('[data-dot]');
     const rz = e.target.closest('[data-rz]');
@@ -1550,6 +1884,18 @@ function wire() {
       start = { w: target._w, h: target._h };
       mode = 'rz-' + rz.dataset.rz;
       stage.setPointerCapture(e.pointerId);
+      return;
+    }
+
+    const pick = e.target.closest('[data-pickimage]');
+    if (pick && cardEl) {
+      chooseImageFor(cardEl.dataset.c, pick.dataset.pickimage);
+      return;
+    }
+    const mkWidget = e.target.closest('[data-newwidget]');
+    if (mkWidget && cardEl) {
+      Atlas.select(cardEl.dataset.c, mkWidget.dataset.newwidget);
+      MENU.newWidget();
       return;
     }
 
@@ -1609,6 +1955,11 @@ function wire() {
     if (!mode) return;
     const dx = e.clientX - sx, dy = e.clientY - sy;
 
+    if (mode === 'cmpdrag') {
+      showInsertion(e.clientX, e.clientY);
+      return;
+    }
+
     if (mode === 'connect') {
       const a = rectOf(target);
       const p = camera.toBoard(e.clientX, e.clientY);
@@ -1660,6 +2011,18 @@ function wire() {
     stage.classList.remove('panning');
     document.querySelectorAll('.settling').forEach(el => el.classList.remove('settling'));
     document.querySelectorAll('.card.linkto').forEach(el => el.classList.remove('linkto'));
+
+    if (mode === 'cmpdrag' && dragCmp) {
+      const drop = insertionTarget(e.clientX, e.clientY);
+      clearInsertion();
+      if (drop) {
+        Atlas.apply({ type: 'placeComponent', cardId: dragCmp.cardId, cmpId: dragCmp.cmpId,
+                      parentCmpId: drop.parentCmpId, index: drop.index });
+      }
+      dragCmp = null; dragCmpState = null; mode = null;
+      try { stage.releasePointerCapture(e.pointerId); } catch {}
+      return;
+    }
 
     if (mode === 'connect' && target) {
       const over = document.elementFromPoint(e.clientX, e.clientY)?.closest('[data-c]');
@@ -1774,12 +2137,89 @@ function wire() {
   });
 
   addEventListener('keydown', e => {
-    if (e.target.hasAttribute?.('contenteditable')) { if (e.key === 'Escape') e.target.blur(); return; }
-    if (e.target.tagName === 'INPUT') return;
+    if (e.target.hasAttribute?.('contenteditable')) {
+      if (e.key === 'Escape') { e.target.blur(); }
+      return;
+    }
+    if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA') return;
+
     const meta = e.metaKey || e.ctrlKey;
+    const card = Atlas.sc, cmp = Atlas.sk;
+
     if (meta && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? Atlas.redo() : Atlas.undo(); return; }
+
+    // Hold space to pan, wherever the cursor is.
+    if (e.code === 'Space' && !spaceHeld) {
+      spaceHeld = true;
+      document.getElementById('stage').classList.add('panning');
+      e.preventDefault();
+      return;
+    }
+
     if (e.key === 'Backspace' || e.key === 'Delete') { e.preventDefault(); MENU.delete(); return; }
-    if (e.key === 'Escape') Atlas.select(null, null);
+
+    // Escape steps out one level rather than clearing everything at once.
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      if (Present.on) return;
+      if (cmp) Atlas.select(card.id, null);
+      else Atlas.select(null, null);
+      return;
+    }
+
+    if (!card) return;
+
+    // Arrow keys nudge; shift moves by a grid step.
+    if (/^Arrow/.test(e.key) && !meta) {
+      e.preventDefault();
+      const step = e.shiftKey ? 26 : 1;
+      const dx = (e.key === 'ArrowRight' ? step : e.key === 'ArrowLeft' ? -step : 0);
+      const dy = (e.key === 'ArrowDown' ? step : e.key === 'ArrowUp' ? -step : 0);
+      Atlas.apply({ type: 'moveCard', cardId: card.id, x: card.x + dx, y: card.y + dy },
+                  { reflow: false, label: 'Nudge card', coalesce: 'nudge:' + card.id });
+      return;
+    }
+
+    // Cmd-arrow reorders the selected component.
+    if (meta && (e.key === 'ArrowUp' || e.key === 'ArrowDown') && cmp) {
+      e.preventDefault();
+      const hit = findCmp(card, cmp.id);
+      Atlas.apply({ type: 'moveComponent', cardId: card.id, cmpId: cmp.id,
+                    to: hit.index + (e.key === 'ArrowUp' ? -1 : 1) });
+      return;
+    }
+
+    // Enter edits: the selected component, or the card's first piece of text.
+    if (e.key === 'Enter' && !meta) {
+      e.preventDefault();
+      const target = cmp && isTextKind(cmp.kind) ? cmp : allCmps(card).map(x => x.cmp).find(x => isTextKind(x.kind));
+      if (!target) return;
+      if (!cmp) Atlas.select(card.id, target.id);
+      requestAnimationFrame(() => {
+        const el = document.querySelector(`#${CSS.escape(card.id)} [data-k="${target.id}"] [contenteditable]`);
+        if (el) { el.focus(); document.getSelection()?.selectAllChildren(el); }
+      });
+      return;
+    }
+
+    // Tab walks the components of the selected card.
+    if (e.key === 'Tab') {
+      e.preventDefault();
+      const list = allCmps(card).map(x => x.cmp);
+      if (!list.length) return;
+      const dir = e.shiftKey ? -1 : 1;
+      const i = cmp ? list.findIndex(x => x.id === cmp.id) : (dir > 0 ? -1 : 0);
+      const next = list[((i + dir) % list.length + list.length) % list.length];
+      Atlas.select(card.id, next.id);
+      return;
+    }
+  });
+
+  addEventListener('keyup', e => {
+    if (e.code === 'Space') {
+      spaceHeld = false;
+      document.getElementById('stage').classList.remove('panning');
+    }
   });
 
   document.getElementById('tabs').onclick = e => {
@@ -1810,7 +2250,26 @@ function wire() {
  * Import an image into the board package and place it. Dropped on empty canvas it
  * becomes its own card; with a card selected it joins that card.
  */
-async function insertImage(file, at) {
+/** Open a file picker and drop the result into an existing image component. */
+function chooseImageFor(cardId, cmpId) {
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = 'image/*';
+  input.style.display = 'none';
+  document.body.appendChild(input);
+  input.onchange = async () => {
+    const file = input.files?.[0];
+    input.remove();
+    if (!file) return;
+    const written = await writeImage(file);
+    if (!written) return;
+    Atlas.apply({ type: 'patchComponent', cardId, cmpId, patch: { media: written } }, { label: 'Add image' });
+  };
+  input.click();
+}
+
+/** Import a file into the board package and return its stored name. */
+async function writeImage(file) {
   const base64 = await new Promise(res => {
     const r = new FileReader();
     r.onload = () => res(String(r.result).split(',')[1]);
@@ -1818,9 +2277,14 @@ async function insertImage(file, at) {
   });
   const ext = (file.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
   const written = await Store.writeMedia(base64, ext);
-  if (!written?.name) { flash('Could not import that image'); return; }
+  if (!written?.name) { flash('Could not import that image'); return null; }
+  return written.name;
+}
 
-  const cmp = { ...newComponent('image'), media: written.name };
+async function insertImage(file, at) {
+  const name = await writeImage(file);
+  if (!name) return;
+  const cmp = { ...newComponent('image'), media: name };
   if (Atlas.sc && !at) {
     Atlas.apply({ type: 'addComponent', cardId: Atlas.sc.id, component: cmp }, { label: 'Add image' });
   } else {
@@ -1830,6 +2294,65 @@ async function insertImage(file, at) {
   }
   flash('Image added');
 }
+
+/* ---------------------------------------------------------------- component drag
+ * Components reorder by dragging their handle, and can be dropped into or out of
+ * a toggle. The line shows exactly where it will land. */
+
+function insertionTarget(px, py) {
+  if (!dragCmpState) return null;
+  const cardEl = document.getElementById(dragCmpState.cardId);
+  if (!cardEl) return null;
+  const card = Atlas.card(dragCmpState.cardId);
+
+  let best = null;
+  const consider = (list, parentCmpId, container) => {
+    const rects = list.map(k => {
+      const el = cardEl.querySelector(`[data-k="${k.id}"]`);
+      return el ? { k, r: el.getBoundingClientRect() } : null;
+    }).filter(Boolean);
+
+    const box = container.getBoundingClientRect();
+    if (px < box.left - 24 || px > box.right + 24 || py < box.top - 24 || py > box.bottom + 24) return;
+
+    let index = rects.length;
+    for (let i = 0; i < rects.length; i++) {
+      if (py < rects[i].r.top + rects[i].r.height / 2) { index = i; break; }
+    }
+    const depth = parentCmpId ? 1 : 0;
+    if (!best || depth >= best.depth) {
+      const y = index < rects.length ? rects[index].r.top - 3
+              : (rects.length ? rects[rects.length - 1].r.bottom + 3 : box.top + 6);
+      best = { parentCmpId, index, depth, y, left: box.left, right: box.right };
+    }
+  };
+
+  consider(card.components, null, cardEl);
+  for (const { cmp } of allCmps(card)) {
+    if (cmp.kind !== 'toggle') continue;
+    const inner = cardEl.querySelector(`[data-k="${cmp.id}"] .tinner`);
+    if (inner && cmp.open) consider(cmp.children || [], cmp.id, inner);
+  }
+  return best;
+}
+
+let dragCmpState = null;
+
+function showInsertion(px, py) {
+  const t = insertionTarget(px, py);
+  let line = document.getElementById('insertline');
+  if (!t) { line?.remove(); return; }
+  if (!line) {
+    line = document.createElement('div');
+    line.id = 'insertline';
+    document.body.appendChild(line);
+  }
+  line.style.left = t.left + 'px';
+  line.style.width = (t.right - t.left) + 'px';
+  line.style.top = t.y + 'px';
+}
+
+function clearInsertion() { document.getElementById('insertline')?.remove(); }
 
 function flash(msg) {
   const el = document.getElementById('hint');
