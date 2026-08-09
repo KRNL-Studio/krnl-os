@@ -192,6 +192,14 @@ const Atlas = {
   /** Called by the shell before quitting, and before switching boards. */
   flush() { return Store.flushAll(); },
 
+  /** An agent asked for a particular board. */
+  async openPath(target) {
+    if (!target || target === Store.path) return;
+    await refreshLibrary();
+    await openBoard(target);
+    flash('Opened by an agent');
+  },
+
   /** An agent appended to history.jsonl underneath us. Replay only what is new. */
   async externalChange() {
     try {

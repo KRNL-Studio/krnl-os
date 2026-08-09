@@ -164,6 +164,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNa
         NSApp.activate(ignoringOtherApps: true)
 
         loadPage()
+        watchSettings()
     }
 
     func loadPage() {
@@ -177,6 +178,25 @@ final class Shell: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNa
         let sem = DispatchSemaphore(value: 0)
         web.evaluateJavaScript("window.Atlas && Atlas.flush ? Atlas.flush() : null") { _, _ in sem.signal() }
         _ = sem.wait(timeout: .now() + 2.0)
+    }
+
+    /// An agent asking for a specific board writes a one-shot request file.
+    ///
+    /// This was a file watcher first. Atomic writes replace the inode, so the
+    /// descriptor ends up watching a file nobody writes to again, and re-arming
+    /// races the next write. A request file polled on a timer has none of that:
+    /// it either exists or it does not.
+    func watchSettings() {
+        Timer.scheduledTimer(withTimeInterval: 0.8, repeats: true) { [weak self] _ in
+            guard let self else { return }
+            let req = Lib.support.appendingPathComponent("open-request")
+            guard let path = try? String(contentsOf: req, encoding: .utf8) else { return }
+            try? FileManager.default.removeItem(at: req)
+            let target = path.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !target.isEmpty, Lib.inside(target) != nil else { return }
+            Lib.log("open request: \(target)")
+            self.web.evaluateJavaScript("window.Atlas && Atlas.openPath ? (Atlas.openPath(\(self.jsLiteral(target))), 1) : 0")
+        }
     }
 
     // ---------------------------------------------------------------- bridge

@@ -2,7 +2,7 @@
 
 An infinite canvas for building a subject up in one place, then walking through it on camera.
 
-Status: specification. Nothing built yet beyond the performance gate and the control demos.
+Status: built and installed. `/Applications/Atlas.app`, library at `~/Atlas`.
 Supersedes Vantage (rohit3a/rohit_brain PR #239), which is retired.
 
 ---

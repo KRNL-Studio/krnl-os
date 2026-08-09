@@ -216,7 +216,26 @@ function commit(dir, board, ops, label) {
   return entries.length;
 }
 
+/**
+ * Ask for this board specifically. `open -a Atlas` only brings the app forward; if
+ * it is already running with another board open, nothing would happen.
+ *
+ * settings.lastBoard covers a cold start; pendingOpen is what a running app
+ * watches for and switches to.
+ */
 function openInApp(dir) {
+  try {
+    const support = path.join(LIB, '.atlas');
+    fs.mkdirSync(support, { recursive: true });
+    const file = path.join(support, 'settings.json');
+    let settings = {};
+    try { settings = JSON.parse(fs.readFileSync(file, 'utf8')); } catch {}
+    settings.lastBoard = dir;
+    fs.writeFileSync(file, JSON.stringify(settings));
+    // A one-shot request the running app polls for. lastBoard alone only covers
+    // a cold start; this is what makes an already-open app switch.
+    fs.writeFileSync(path.join(support, 'open-request'), dir);
+  } catch {}
   try { spawn('open', ['-a', 'Atlas'], { stdio: 'ignore', detached: true }).unref(); } catch {}
   return dir;
 }
