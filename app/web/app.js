@@ -969,9 +969,36 @@ function pushNeighbours(lead, baseline, axisLock) {
 function placeUnpositioned() {
   const need = Atlas.board.cards.filter(c => c.x == null || c.y == null);
   if (!need.length) return false;
+  const fresh = new Set(need.map(c => c.id));
   for (const c of need) { c.x = c.x ?? 0; c.y = c.y ?? 0; }
   measure();
-  arrange(null);
+
+  // Agent-written cards arrive with no coordinates at all, so this is the first
+  // and often only layout the board ever gets. It has to be the same one the
+  // Tidy button gives, or a board looks different depending on who built it.
+  if (!flowOn()) { arrange(null); return true; }
+
+  /* Loose cards get a position before the flow runs. The rule that a card with
+     no arrows is furniture, never to be moved, is about respecting where you put
+     something — and a card that has never been placed has no such position to
+     respect. Left as furniture at the origin, every loose note an agent wrote
+     landed in the same spot, stacked on top of the others. They go in a margin
+     to the left of the diagram, and are furniture from then on. */
+  const flowed = flowedIds();
+  const loose = need.filter(c => !flowed.has(c.id));
+  if (loose.length) {
+    const settled = Atlas.board.cards.filter(c => !fresh.has(c.id));
+    const leftEdge = settled.length ? Math.min(...settled.map(c => c.x)) : 0;
+    const topEdge  = settled.length ? Math.min(...settled.map(c => c.y)) : 0;
+    const widest = Math.max(DEFAULT_W, ...loose.map(c => c._w || DEFAULT_W));
+    let y = topEdge;
+    for (const c of loose) {
+      c.x = Math.round(leftEdge - widest - FLOW.colGap * 2);
+      c.y = Math.round(y);
+      y += (c._h || 160) + FLOW.laneGap;
+    }
+  }
+  flowLayout();
   return true;
 }
 
