@@ -82,8 +82,13 @@ if [ "${1:-}" = "install" ]; then
       echo "refusing to replace $DEST (bundle id '$EXISTING', expected '$BUNDLE_ID')"
       exit 1
     fi
+    WAS_RUNNING=0
+    pgrep -x Atlas >/dev/null && WAS_RUNNING=1
     osascript -e 'quit app "Atlas"' >/dev/null 2>&1 || true
-    sleep 1
+    # Wait for it to actually exit. A fixed sleep raced the shutdown and left
+    # `open -a Atlas` failing with -600 against a half-dead process.
+    for _ in $(seq 1 40); do pgrep -x Atlas >/dev/null || break; sleep 0.25; done
+    pgrep -x Atlas >/dev/null && { pkill -x Atlas; sleep 1; }
     rm -rf "$DEST"
   fi
 
@@ -93,4 +98,11 @@ if [ "${1:-}" = "install" ]; then
   /System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister \
     -f "$DEST" >/dev/null 2>&1 || true
   echo "installed $DEST"
+
+  # Put it back the way we found it, so an update does not leave the app closed.
+  if [ "${WAS_RUNNING:-0}" = "1" ] || [ "${2:-}" = "--launch" ]; then
+    sleep 0.5
+    open "$DEST" || true
+    echo "relaunched"
+  fi
 fi

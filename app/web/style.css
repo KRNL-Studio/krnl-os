@@ -335,3 +335,4 @@ input.num {
 }
 .libcard .acts button:hover { background: var(--accent); color: #fff; border-color: transparent; }
 .libfolders { display: flex; flex-wrap: wrap; gap: 8px; }
+.cmp.image img { display: block; width: 100%; border-radius: 8px; }

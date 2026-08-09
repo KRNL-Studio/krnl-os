@@ -40,6 +40,7 @@ const Store = {
   moveBoard(path, parent) { return this.call('board.move', { path, parent }); },
   watch(path) { return this.call('watch', { path }); },
   setTitle(text) { return this.call('title', { text }); },
+  log(text) { return this.call('log', { text: String(text) }); },
 
   // ---------------------------------------------------------------- board writes
   //
@@ -105,10 +106,29 @@ const Store = {
   },
 
   // ---------------------------------------------------------------- media
+  //
+  // Files are written into the board package and referenced by name. The page is
+  // sandboxed to the app bundle and cannot read ~/Atlas directly, so images are
+  // served over the private atlas-media scheme rather than inlined as base64.
 
   async writeMedia(base64, ext) {
     if (!this.path) return null;
     return this.call('media.write', { path: this.path, data: base64, ext });
+  },
+
+  /** The board package's path relative to the library root. */
+  get relPath() {
+    const root = window.__atlasRoot;
+    if (!root || !this.path) return null;
+    return this.path.startsWith(root) ? this.path.slice(root.length).replace(/^\/+/, '') : null;
+  },
+
+  mediaSrc(name) {
+    if (!name) return null;
+    if (name.startsWith('data:')) return name;          // browser fallback
+    const rel = this.relPath;
+    if (!rel) return null;
+    return 'atlas-media:///' + encodeURI(rel + '/media/' + name);
   },
 
   // ---------------------------------------------------------------- settings
@@ -179,7 +199,7 @@ const Fallback = {
     const all = Fallback._all(); delete all[path]; Fallback._put(all); return { restore: null };
   },
   'board.move'({ path }) { return { path }; },
-  'media.write'() { return { name: null }; },
+  'media.write'({ data, ext }) { return { name: 'data:image/' + (ext === 'jpg' ? 'jpeg' : ext) + ';base64,' + data }; },
   'settings.read'() { return localStorage.getItem('atlas.settings') || '{}'; },
   'settings.write'({ data }) { localStorage.setItem('atlas.settings', data); return true; },
   'watch'() { return true; },

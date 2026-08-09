@@ -35,6 +35,19 @@ enum Lib {
         return u
     }
     static var settings: URL { support.appendingPathComponent("settings.json") }
+    static var debugLog: URL { support.appendingPathComponent("debug.log") }
+
+    /// Small append-only log. Diagnosing a running app through screenshots is
+    /// how v1 shipped bugs; the app should be able to say what happened.
+    static func log(_ msg: String) {
+        let line = "\(Date().ISO8601Format())  \(msg)\n"
+        if let h = try? FileHandle(forWritingTo: debugLog) {
+            defer { try? h.close() }
+            try? h.seekToEnd(); try? h.write(contentsOf: Data(line.utf8))
+        } else {
+            try? line.write(to: debugLog, atomically: true, encoding: .utf8)
+        }
+    }
     static let ext = "atlas"
 
     /// Refuse anything that resolves outside the library. The web side should
@@ -43,6 +56,46 @@ enum Lib {
         let u = URL(fileURLWithPath: path).standardizedFileURL
         return u.path.hasPrefix(root.standardizedFileURL.path) ? u : nil
     }
+}
+
+// ---------------------------------------------------------------- media scheme
+//
+// The page is loaded from inside the bundle and WebKit will only let it read
+// files from there, so an <img> cannot point at ~/Atlas directly. Rather than
+// inlining megabytes of base64 into board.json, media is served over a private
+// scheme that resolves paths relative to the library and refuses anything
+// outside it.
+//
+//   atlas-media:///Board%20name.atlas/media/<sha256>.png
+
+final class MediaScheme: NSObject, WKURLSchemeHandler {
+    static let name = "atlas-media"
+
+    func webView(_ webView: WKWebView, start task: WKURLSchemeTask) {
+        guard let url = task.request.url else { task.didFailWithError(URLError(.badURL)); return }
+
+        let rel = url.path.removingPercentEncoding ?? url.path
+        let file = Lib.root.appendingPathComponent(rel).standardizedFileURL
+
+        guard file.path.hasPrefix(Lib.root.standardizedFileURL.path),
+              let data = try? Data(contentsOf: file) else {
+            task.didFailWithError(URLError(.fileDoesNotExist))
+            return
+        }
+
+        let types = ["png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
+                     "gif": "image/gif", "webp": "image/webp", "heic": "image/heic",
+                     "mp4": "video/mp4", "mov": "video/quicktime"]
+        let mime = types[file.pathExtension.lowercased()] ?? "application/octet-stream"
+
+        let response = URLResponse(url: url, mimeType: mime,
+                                   expectedContentLength: data.count, textEncodingName: nil)
+        task.didReceive(response)
+        task.didReceive(data)
+        task.didFinish()
+    }
+
+    func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {}
 }
 
 // ---------------------------------------------------------------- shell
@@ -63,10 +116,12 @@ final class Shell: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNa
         let config = WKWebViewConfiguration()
         config.preferences.setValue(true, forKey: "developerExtrasEnabled")
         config.userContentController.add(self, name: "atlas")
+        config.setURLSchemeHandler(MediaScheme(), forURLScheme: MediaScheme.name)
 
         // The reply channel the bridge resolves promises through.
-        let boot = """
+        let boot = ("""
         window.__atlasNative = true;
+        window.__atlasRoot = "LIBROOT";
         window.__atlasPending = {};
         window.__atlasSeq = 0;
         window.atlasCall = function(method, params) {
@@ -82,7 +137,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNa
           delete window.__atlasPending[id];
           ok ? p.resolve(payload) : p.reject(new Error(payload));
         };
-        """
+        """).replacingOccurrences(of: "LIBROOT", with: Lib.root.path)
         config.userContentController.addUserScript(
             WKUserScript(source: boot, injectionTime: .atDocumentStart, forMainFrameOnly: true))
 
@@ -289,6 +344,10 @@ final class Shell: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNa
             DispatchQueue.main.async { self.watch(path) }
             return true
 
+        case "log":
+            Lib.log("js: " + ((p["text"] as? String) ?? ""))
+            return true
+
         case "title":
             let t = p["text"] as? String ?? "Atlas"
             DispatchQueue.main.async { self.window.title = t }
@@ -374,13 +433,18 @@ final class Shell: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNa
         guard let boardPath, let url = Lib.inside(boardPath) else { return }
         let file = url.appendingPathComponent("history.jsonl").path
         let fd = open(file, O_EVTONLY)
-        guard fd >= 0 else { return }
+        guard fd >= 0 else { Lib.log("watch: could not open \(file)"); return }
+        Lib.log("watching \(file)")
         watchedFD = fd
         watchedPath = file
         let src = DispatchSource.makeFileSystemObjectSource(
             fileDescriptor: fd, eventMask: [.write, .extend], queue: .main)
         src.setEventHandler { [weak self] in
-            self?.web.evaluateJavaScript("window.Atlas && Atlas.externalChange && Atlas.externalChange()")
+            Lib.log("watcher fired")
+            self?.web.evaluateJavaScript("window.Atlas && Atlas.externalChange ? (Atlas.externalChange(), 1) : 0") { v, err in
+                if let err { Lib.log("externalChange failed to start: \(err)") }
+                else if (v as? Int) == 0 { Lib.log("externalChange missing on page") }
+            }
         }
         src.setCancelHandler { [weak self] in
             if let d = self?.watchedFD, d >= 0 { close(d) }

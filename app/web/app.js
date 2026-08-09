@@ -186,20 +186,26 @@ const Atlas = {
 
   /** An agent appended to history.jsonl underneath us. Replay only what is new. */
   async externalChange() {
-    if (!Store.path) return;
-    const r = await Store.readBoard(Store.path);
-    const entries = Store.parseHistory(r.history);
-    if (entries.length <= this.historyLoaded) return;
-    const fresh = entries.slice(this.historyLoaded);
-    for (const e of fresh) {
-      if (!e.op || !OPS[e.op.type]) continue;
-      OPS[e.op.type](this, e.op);
-      this.log.push({ label: e.label || 'Change', inverse: e.inv, time: e.t, by: e.by || 'agent' });
+    try {
+      if (!Store.path) { Store.log('externalChange: no path'); return; }
+      const r = await Store.readBoard(Store.path);
+      const entries = Store.parseHistory(r.history);
+      Store.log(`externalChange: ${entries.length} entries on disk, ${this.historyLoaded} already applied`);
+      if (entries.length <= this.historyLoaded) return;
+      const fresh = entries.slice(this.historyLoaded);
+      for (const e of fresh) {
+        if (!e.op || !OPS[e.op.type]) { Store.log('skipped op: ' + JSON.stringify(e.op && e.op.type)); continue; }
+        OPS[e.op.type](this, e.op);
+        this.log.push({ label: e.label || 'Change', inverse: e.inv, time: e.t, by: e.by || 'agent' });
+      }
+      this.historyLoaded = entries.length;
+      pendingReflow = true;
+      this.emit();
+      save();
+      flash(fresh.length + ' change' + (fresh.length === 1 ? '' : 's') + ' from an agent');
+    } catch (err) {
+      Store.log('externalChange error: ' + (err && err.message ? err.message : err));
     }
-    this.historyLoaded = entries.length;
-    pendingReflow = true;
-    this.emit();
-    flash(fresh.length + ' change' + (fresh.length === 1 ? '' : 's') + ' from an agent');
   },
 
   /** Step the board back to just after log entry `index`. */
@@ -428,8 +434,10 @@ function componentHTML(k, selected) {
     case 'bullets':
       return `<div ${attr}><ul>${k.items.map((it, i) =>
         `<li><span contenteditable data-edit="items.${i}">${esc(it)}</span></li>`).join('')}</ul>${grip}</div>`;
-    case 'image':
-      return `<div ${attr}><div class="ph"></div>${grip}</div>`;
+    case 'image': {
+      const src = Store.mediaSrc(k.media);
+      return `<div ${attr}>${src ? `<img src="${esc(src)}" alt="">` : '<div class="ph"></div>'}${grip}</div>`;
+    }
     case 'divider':
       return `<div ${attr}>${grip}</div>`;
     case 'link':
@@ -1053,6 +1061,25 @@ function wire() {
     Atlas.apply({ type: 'patchComponent', cardId, cmpId: k.id, patch: { open: !k.open } }, { label: 'Toggle accordion' });
   });
 
+  // Paste an image from the clipboard, or drop files onto the canvas.
+  document.addEventListener('paste', async e => {
+    const items = [...(e.clipboardData?.items || [])];
+    const img = items.find(i => i.type.startsWith('image/'));
+    if (!img) return;                       // plain text falls through to the editor
+    e.preventDefault();
+    const file = img.getAsFile();
+    if (file) await insertImage(file);
+  });
+
+  stage.addEventListener('dragover', e => { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; });
+  stage.addEventListener('drop', async e => {
+    e.preventDefault();
+    const at = camera.toBoard(e.clientX, e.clientY);
+    for (const f of e.dataTransfer.files) {
+      if (f.type.startsWith('image/')) await insertImage(f, at);
+    }
+  });
+
   addEventListener('keydown', e => {
     if (e.target.hasAttribute?.('contenteditable')) { if (e.key === 'Escape') e.target.blur(); return; }
     if (e.target.tagName === 'INPUT') return;
@@ -1079,6 +1106,31 @@ function wire() {
     const up = () => { removeEventListener('pointermove', move); removeEventListener('pointerup', up); };
     addEventListener('pointermove', move); addEventListener('pointerup', up);
   });
+}
+
+/**
+ * Import an image into the board package and place it. Dropped on empty canvas it
+ * becomes its own card; with a card selected it joins that card.
+ */
+async function insertImage(file, at) {
+  const base64 = await new Promise(res => {
+    const r = new FileReader();
+    r.onload = () => res(String(r.result).split(',')[1]);
+    r.readAsDataURL(file);
+  });
+  const ext = (file.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
+  const written = await Store.writeMedia(base64, ext);
+  if (!written?.name) { flash('Could not import that image'); return; }
+
+  const cmp = { ...newComponent('image'), media: written.name };
+  if (Atlas.sc && !at) {
+    Atlas.apply({ type: 'addComponent', cardId: Atlas.sc.id, component: cmp }, { label: 'Add image' });
+  } else {
+    const p = at || camera.toBoard(innerWidth / 2 - 190, 200);
+    Atlas.apply({ type: 'createCard', parentId: null,
+      card: newCard({ x: Math.round(p.x), y: Math.round(p.y), components: [cmp] }) }, { label: 'Add image' });
+  }
+  flash('Image added');
 }
 
 function flash(msg) {
