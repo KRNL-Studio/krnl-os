@@ -703,7 +703,7 @@ function flowLayout() {
    * ribbon you can only read by panning. So a board that already fits gets one
    * band, always, and nothing wraps until the strip is wider than about two
    * screens. */
-  const bandWidth = Math.max(FLOW.band, Math.max(...colW, DEFAULT_W));
+  const bandWidth = wrapOn() ? Math.max(FLOW.band, Math.max(...colW, DEFAULT_W)) : Infinity;
 
   // Break columns into bands on width.
   const rows = [[]];
@@ -846,6 +846,14 @@ function flowLayout() {
 
 /** Is the board holding itself in the flow layout? */
 const flowOn = () => Atlas.board?.flow !== false;
+
+/* Whether a long chain wraps to a band below, or just keeps going right.
+ *
+ * Wrapping suits a board you want to see whole — an establishing shot, or a
+ * still. Not wrapping suits one you read as a timeline, where the camera only
+ * ever travels one way and the board is allowed to be as wide as the argument
+ * is long. */
+const wrapOn = () => Atlas.board?.wrap !== false;
 
 /* How strongly arrows draw. Resting arrows sit back so the words stay louder
    than the lines; the ones on the selected card come up to full. Both are the
@@ -1948,11 +1956,19 @@ function boardPanel() {
       ${flowOn() ? 'Laid out along the arrows' : 'Free placement'}
     </button>
     <div class="muted" style="margin-top:6px">${flowOn()
-      ? `Connected cards hold their place in the layout: follow an arrow and you move right, a fork drops into its own lane, and a long chain wraps to a band below. ${
+      ? `Connected cards hold their place: follow an arrow and you move right, and a fork drops into its own lane. ${
           (() => { const n = Atlas.board.cards.length - flowedIds().size;
                    return n ? `The ${n} loose ${n === 1 ? 'note' : 'notes'} with no arrows stay exactly where you put ${n === 1 ? 'it' : 'them'}, and the layout goes around ${n === 1 ? 'it' : 'them'}.`
                             : 'A card with no arrows on it stays wherever you put it, and the layout goes around it.'; })()}`
       : 'Nothing moves on its own. The board keeps the shape it had when you turned this off, and you place everything by hand.'}</div>
+    ${flowOn() ? `
+    <div class="field" style="margin-top:12px"><label>Shape</label><div class="grow">
+      <button class="b ${wrapOn() ? 'on' : ''}" data-act="toggleWrap">Wrap</button>
+      <button class="b ${wrapOn() ? '' : 'on'}" data-act="toggleWrap">One strip</button>
+    </div></div>
+    <div class="muted" style="margin-top:6px">${wrapOn()
+      ? 'A chain runs right for about six columns, then carries on in a band below. Keeps the whole board close to a screen shape, which is what you want for an establishing shot.'
+      : 'The chain never wraps. The board runs right as far as the argument goes, and the camera only ever travels one way — a timeline rather than a page.'}</div>` : ''}
     ${flowOn() ? '' : `
     <button class="b wide" data-act="tidy" style="margin-top:10px">Tidy once</button>
     <div class="muted" style="margin-top:6px">Runs the layout a single time without switching the mode on.</div>`}
@@ -2378,6 +2394,13 @@ const MENU = {
   togglePush: () => {
     Atlas.apply({ type: 'setBoard', patch: { push: Atlas.board.push === false } }, { label: 'Overlap mode' });
     flash(Atlas.board.push !== false ? 'Cards push each other aside' : 'Cards may overlap');
+  },
+  toggleWrap: () => {
+    const on = !wrapOn();
+    Atlas.apply({ type: 'setBoard', patch: { wrap: on } }, { label: 'Wrapping' });
+    flash(on ? 'Long chains wrap to a band below'
+             : 'One strip — the board runs right as far as the chain goes');
+    camera.fit();
   },
   toggleFlow: () => {
     const on = !flowOn();
