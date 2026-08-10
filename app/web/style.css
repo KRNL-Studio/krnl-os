@@ -135,7 +135,16 @@ body.dragging .card { transition: none; }
 
 /* ---------------------------------------------------------------- components */
 
-.cmp { position: relative; min-height: 1em; }
+/* Long words break rather than running out of the card.
+ *
+ * This was never actually set anywhere: WebKit's own stylesheet gives editable
+ * elements overflow-wrap: break-word, and every component used to be editable
+ * all the time, so the wrapping came for free and nobody noticed where from.
+ * Once text was only editable on a selected card, a deselected card lost it —
+ * "CareerOS/ResumeGuru" as a title measured 451px inside a 380px card and sat
+ * on one line, straight over its own border and into the next card. Set here so
+ * it holds whether the card is selected or not. */
+.cmp { position: relative; min-height: 1em; overflow-wrap: break-word; }
 .cmp + .cmp { margin-top: 10px; }
 .cmp.tone-ink { color: var(--ink); }
 .cmp.tone-soft { color: var(--ink-2); }
