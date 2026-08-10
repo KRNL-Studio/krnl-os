@@ -614,7 +614,12 @@ function positionAll() {
  * their widest card.
  */
 
-const FLOW = { colGap: 96, laneGap: 46, bandGap: 150 };
+const FLOW = {
+  colGap: 96, laneGap: 46, bandGap: 150,
+  // How wide a chain may run before it wraps: about six columns, which is a wide
+  // screen and a half. Under this, a board never wraps at all.
+  band: 2900,
+};
 
 /** Cards an arrow touches. Everything else is furniture. */
 function flowedIds() {
@@ -685,21 +690,20 @@ function flowLayout() {
   });
 
   const colW = columns.map(col => Math.max(0, ...col.map(c => c._w || DEFAULT_W)));
-  const colH = columns.map(col =>
-    col.reduce((t, c) => t + (c._h || 160) + FLOW.laneGap, -FLOW.laneGap));
-
-  /* How many bands to break into. Tries each count and keeps whichever leaves
-     the board closest to 16:9, which is the shape it will be filmed in. */
-  const totalW = colW.reduce((t, w) => t + w + FLOW.colGap, -FLOW.colGap);
-  const tallest = Math.max(1, ...colH);
-  let bands = 1, best = Infinity;
-  for (let k = 1; k <= columns.length; k++) {
-    const w = totalW / k;
-    const h = tallest * k + FLOW.bandGap * (k - 1);
-    const err = Math.abs(Math.log((w / h) / (16 / 9)));
-    if (err < best) { best = err; bands = k; }
-  }
-  const bandWidth = Math.max(totalW / bands, Math.max(...colW, DEFAULT_W));
+  /* How wide a band is allowed to get before the next column drops to a new one.
+   *
+   * A plain width budget, deliberately. This used to try every band count and
+   * keep whichever left the whole board closest to 16:9, which sounds right and
+   * behaves absurdly: one row of short cards is a very wide, very flat strip —
+   * two cards side by side are 11:1 — so stacking them always scored better.
+   * A two-card chain wrapped, putting the second card directly underneath the
+   * first, and an eight-card chain only 3,700px wide was broken into three.
+   *
+   * Wrapping exists for exactly one reason: to stop a long chain becoming a
+   * ribbon you can only read by panning. So a board that already fits gets one
+   * band, always, and nothing wraps until the strip is wider than about two
+   * screens. */
+  const bandWidth = Math.max(FLOW.band, Math.max(...colW, DEFAULT_W));
 
   // Break columns into bands on width.
   const rows = [[]];
