@@ -2614,15 +2614,18 @@ function wire() {
       Atlas.apply({ type: 'addComponent', cardId: cardEl.dataset.c, parentCmpId, component: newComponent(kind) });
       return;
     }
-    if (e.target.closest('[data-act]') && cardEl) return;
-
-    const gripBtn = e.target.closest('.grip button');
-    if (gripBtn && cardEl) {
-      const cardId = cardEl.dataset.c, cmpId = e.target.closest('[data-k]').dataset.k;
-      const list = Atlas.card(cardId).components, i = list.findIndex(x => x.id === cmpId);
-      const act = gripBtn.dataset.act;
-      if (act === 'rm') Atlas.apply({ type: 'removeComponent', cardId, cmpId });
-      else Atlas.apply({ type: 'moveComponent', cardId, cmpId, to: i + (act === 'up' ? -1 : 1) });
+    /* Remove a part of a card.
+     *
+     * There used to be a guard above this that bailed out of pointerdown on any
+     * element carrying data-act. Inside a card the only such element is this
+     * button, so the guard protected nothing and did exactly one thing: it
+     * returned before the remove could run, which is why the cross did nothing
+     * at all. Sidebar and status-bar controls never reach here — the top of this
+     * handler already returns for those. */
+    const rm = e.target.closest('.grip button[data-act="rm"]');
+    if (rm && cardEl) {
+      const cmp = e.target.closest('[data-k]');
+      if (cmp) Atlas.apply({ type: 'removeComponent', cardId: cardEl.dataset.c, cmpId: cmp.dataset.k });
       return;
     }
 
