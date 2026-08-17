@@ -6,7 +6,7 @@ argument as cards and arrows, then Present flies the camera along it, pulling
 back at each fork so a branch reads as a branch rather than a jump cut.
 
 Everything is a card. A card holds components — a heading, text, a list, a
-toggle, a picture, a code block — and can hold other cards. Whether it shows a
+checklist, a toggle, a picture, a code block — and can hold other cards. Whether it shows a
 background or a border is just a property, so a card can be a solid block or
 bare text sitting on the canvas.
 
@@ -93,6 +93,7 @@ first version of this.
 | Drag a card | grab it anywhere, including its text |
 | Connect two cards | drag from a dot on the edge of a selected card |
 | Edit text | click a card to select it, then click the text |
+| Checklist | click a box to tick it; `Enter` adds a line, `Backspace` on an empty one removes it |
 | Present | `⇧⌘P`, then arrow keys; `1`–`9` pick a branch at a fork |
 | Layout on / off | `⌥⌘L` |
 | Tidy once | `⇧⌘T` |

@@ -152,6 +152,32 @@ body.dragging .card { transition: none; }
 .cmp.bullets ul { list-style: none; }
 .cmp.bullets li { position: relative; padding-left: 17px; }
 .cmp.bullets li + li { margin-top: 3px; }
+
+/* ---- checklist. A box you can tick, taking the theme's own shapes: the box
+   follows the control radius and the border weight, so it is square and heavy
+   in Brutalist and rounded in Paper without a second set of values. */
+.cmp.checklist ul { list-style: none; }
+.cmp.checklist li { display: flex; align-items: flex-start; gap: 9px; }
+.cmp.checklist li + li { margin-top: 5px; }
+.cmp.checklist li > span { flex: 1; min-width: 0; }
+.cmp.checklist .tick {
+  flex: none; width: 1.05em; height: 1.05em; margin-top: .14em;
+  display: grid; place-items: center; cursor: pointer;
+  font-size: .78em; line-height: 1; color: transparent;
+  background: transparent;
+  border: max(1.5px, calc(var(--border) * .8)) solid var(--ink-3);
+  border-radius: max(2px, calc(var(--r-ctrl) * .55));
+  transition: background var(--t-fast) var(--ease), border-color var(--t-fast) var(--ease);
+}
+.cmp.checklist .tick:hover { border-color: var(--accent); }
+.cmp.checklist .tick:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.cmp.checklist li.ticked .tick {
+  background: var(--accent); border-color: var(--accent); color: var(--paper);
+}
+/* Done, not deleted: struck through and stepped back, still perfectly readable. */
+.cmp.checklist li.ticked > span { text-decoration: line-through; opacity: .5; }
+.card.dark .cmp.checklist .tick { border-color: rgba(255,255,255,.42); }
+.card.dark .cmp.checklist li.ticked .tick { color: var(--ink); }
 .cmp.bullets li::before {
   content: ""; position: absolute; left: 4px; top: .6em;
   width: 4px; height: 4px; border-radius: 50%; background: currentColor; opacity: .45;

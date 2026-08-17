@@ -44,6 +44,7 @@ const KINDS = [
   ['widget',    'HTML widget'],
   ['text',      'Text'],
   ['bullets',   'Bullet list'],
+  ['checklist', 'Checklist'],
   ['toggle',    'Toggle'],
   ['quote',     'Quote'],
   ['code',      'Code'],
@@ -59,12 +60,13 @@ const ROLES = [
   ['headline',  'Headline'],
   ['text',      'Body text'],
   ['bullets',   'Bullet list'],
+  ['checklist', 'Checklist'],
   ['toggle',    'Toggle heading'],
   ['quote',     'Quote'],
   ['code',      'Code'],
 ];
 
-const TEXT_KINDS = new Set(['title', 'headline', 'text', 'bullets', 'quote', 'code', 'accordion', 'toggle']);
+const TEXT_KINDS = new Set(['title', 'headline', 'text', 'bullets', 'checklist', 'quote', 'code', 'accordion', 'toggle']);
 const isTextKind = k => TEXT_KINDS.has(k);
 
 /** component override → board role override → theme role default. */
@@ -137,6 +139,7 @@ function newComponent(kind) {
     case 'headline':  return { ...base, text: 'Headline' };
     case 'text':      return { ...base, text: 'Write something.' };
     case 'bullets':   return { ...base, items: ['First point', 'Second point'] };
+    case 'checklist': return { ...base, items: ['First thing', 'Second thing'], done: [false, false] };
     case 'toggle':    return { ...base, text: 'Toggle', open: true, children: [newComponent('bullets')] };
     case 'quote':     return { ...base, text: 'A line worth setting apart.' };
     case 'code':      return { ...base, text: 'code goes here' };
@@ -1124,6 +1127,16 @@ function componentHTML(k, selected, selectedId, editable = false) {
     case 'bullets':
       return `<div ${attr}><ul>${k.items.map((it, i) =>
         `<li><span ${ce} data-edit="items.${i}">${esc(it)}</span></li>`).join('')}</ul>${grip}</div>`;
+    case 'checklist': {
+      const done = k.done || [];
+      return `<div ${attr}><ul>${k.items.map((it, i) => `
+        <li class="${done[i] ? 'ticked' : ''}">
+          <button class="tick" data-tick="${k.id}.${i}"
+                  role="checkbox" aria-checked="${done[i] ? 'true' : 'false'}"
+                  aria-label="${done[i] ? 'Untick' : 'Tick'} ${attrEsc(it)}">${done[i] ? '✓' : ''}</button>
+          <span ${ce} data-edit="items.${i}">${esc(it)}</span>
+        </li>`).join('')}</ul>${grip}</div>`;
+    }
     case 'image': {
       const src = Store.mediaSrc(k.media);
       return `<div ${attr}>${src
@@ -1199,6 +1212,7 @@ function cardHTML(c, nested = false) {
       <button data-add="title">+ Title</button>
       <button data-add="headline">+ Headline</button>
       <button data-add="bullets">+ List</button>
+      <button data-add="checklist">+ Checklist</button>
       <button data-add="image">+ Image</button>
       <button data-add="code">+ Code</button>
       <button data-add="divider">+ Divider</button>
@@ -1243,7 +1257,7 @@ let pinned = new Set();   // cards that must stay mounted regardless of the came
 /** What a card's measured size depends on. */
 function sizeKey(c) {
   const own = x => [x.width, x.height, x.chrome.background, x.chrome.border,
-                    allCmps(x).map(({ cmp }) => [cmp.kind, cmp.text, cmp.items, cmp.open,
+                    allCmps(x).map(({ cmp }) => [cmp.kind, cmp.text, cmp.items, cmp.done, cmp.open,
                                                  cmp.size, cmp.family, cmp.weight, cmp.height]),
                     // A card renders its nested children inside itself, so its height
                     // depends on them. Leaving them out left the cache handing back a
@@ -2098,7 +2112,7 @@ function selectionPanel() {
   ${k ? `
   <div class="sec">
     <h3>Reveal when presenting</h3>
-    ${k.kind === 'bullets' ? `
+    ${(k.kind === 'bullets' || k.kind === 'checklist') ? `
       <button class="b wide ${k.reveal !== false ? 'on' : ''}" data-reveal="bullets">One point at a time</button>
       <div class="muted" style="margin-top:8px">Each press reveals the next point without moving the camera. Turn it off and the whole list arrives with the card.</div>
     ` : `
@@ -2341,7 +2355,7 @@ function wireSidebar() {
   if (reveal) reveal.onclick = () => {
     const kind = reveal.dataset.reveal;
     const patch = kind === 'bullets'
-      ? { reveal: k().reveal === false }          // bullets stagger unless told not to
+      ? { reveal: k().reveal === false }          // lists stagger unless told not to
       : { reveal: k().reveal !== true };
     Atlas.apply({ type: 'patchComponent', cardId: c().id, cmpId: k().id, patch }, { label: 'Reveal setting' });
   };
@@ -2472,6 +2486,43 @@ const MENU = {
 // ---------------------------------------------------------------- editing
 
 let dirty = null;
+
+/* Every change to a checklist's lines goes through here.
+ *
+ * The text lives in `items` so editing, sizing, presenting and the agent API all
+ * treat it exactly like a bullet list, and the ticks ride alongside in `done`.
+ * Two arrays that must stay the same length is a standing invitation to drift,
+ * so nothing else is allowed to add or remove a line. */
+function editChecklist(cardId, cmpId, change) {
+  const k = Atlas.component(cardId, cmpId);
+  if (!k) return null;
+  const items = [...(k.items || [])];
+  const done = items.map((_, i) => !!(k.done || [])[i]);   // normalise length first
+
+  const at = change.at;
+  if (change.op === 'tick') done[at] = !done[at];
+  else if (change.op === 'insert') { items.splice(at, 0, ''); done.splice(at, 0, false); }
+  else if (change.op === 'remove') {
+    if (items.length <= 1) return null;                    // never leave an empty list
+    items.splice(at, 1); done.splice(at, 1);
+  }
+
+  Atlas.apply({ type: 'patchComponent', cardId, cmpId, patch: { items, done } },
+              { label: change.op === 'tick' ? 'Tick' : change.op === 'insert' ? 'Add line' : 'Remove line' });
+  return { items, done };
+}
+
+/** Put the caret in a checklist line, once the card has re-rendered. */
+function focusChecklistLine(cardId, cmpId, i) {
+  requestAnimationFrame(() => {
+    const el = document.querySelector(
+      `#${CSS.escape(cardId)} [data-k="${cmpId}"] [data-edit="items.${i}"]`);
+    if (!el) return;
+    el.focus();
+    const r = document.createRange(); r.selectNodeContents(el); r.collapse(false);
+    const sel = getSelection(); sel.removeAllRanges(); sel.addRange(r);
+  });
+}
 
 function commitEdit() {
   const ed = dirty; dirty = null;
@@ -2622,6 +2673,16 @@ function wire() {
      * returned before the remove could run, which is why the cross did nothing
      * at all. Sidebar and status-bar controls never reach here — the top of this
      * handler already returns for those. */
+    // Ticking happens on pointerdown, next to every other control on a card:
+    // pressing one selects the card, selecting re-renders it, and a click would
+    // land on a button that no longer exists.
+    const tick = e.target.closest('[data-tick]');
+    if (tick && cardEl) {
+      const [cmpId, i] = tick.dataset.tick.split('.');
+      editChecklist(cardEl.dataset.c, cmpId, { op: 'tick', at: +i });
+      return;
+    }
+
     const rm = e.target.closest('.grip button[data-act="rm"]');
     if (rm && cardEl) {
       const cmp = e.target.closest('[data-k]');
@@ -2850,7 +2911,33 @@ function wire() {
 
   addEventListener('keydown', e => {
     if (e.target.hasAttribute?.('contenteditable')) {
-      if (e.key === 'Escape') { e.target.blur(); }
+      if (e.key === 'Escape') { e.target.blur(); return; }
+
+      /* A checklist grows and shrinks from the keyboard, because reaching for a
+         button to add the next line is not how anyone writes a list. Enter opens
+         the next line, backspace on an empty one closes it. */
+      const field = e.target.dataset.edit || '';
+      const cmpEl = e.target.closest('[data-k]'), cardEl2 = e.target.closest('[data-c]');
+      const kind = cmpEl && cardEl2
+        ? Atlas.component(cardEl2.dataset.c, cmpEl.dataset.k)?.kind : null;
+      if (kind === 'checklist' && field.startsWith('items.')) {
+        const i = +field.split('.')[1];
+        const cardId = cardEl2.dataset.c, cmpId = cmpEl.dataset.k;
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          commitEdit();                                  // keep what was typed
+          if (editChecklist(cardId, cmpId, { op: 'insert', at: i + 1 }))
+            focusChecklistLine(cardId, cmpId, i + 1);
+          return;
+        }
+        if (e.key === 'Backspace' && e.target.textContent === '') {
+          e.preventDefault();
+          dirty = null;                                  // nothing to save from an empty line
+          if (editChecklist(cardId, cmpId, { op: 'remove', at: i }))
+            focusChecklistLine(cardId, cmpId, Math.max(0, i - 1));
+          return;
+        }
+      }
       return;
     }
     if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA') return;

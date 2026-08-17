@@ -139,6 +139,11 @@ function makeComponent(spec) {
   if (spec.reveal !== undefined) base.reveal = spec.reveal;
 
   if (kind === 'bullets') base.items = spec.items || [];
+  else if (kind === 'checklist') {
+    base.items = spec.items || [];
+    // Always the same length as items, so nothing downstream has to wonder.
+    base.done = base.items.map((_, i) => !!(spec.done || [])[i]);
+  }
   else if (kind === 'image') {
     base.media = spec.media || null;
     // A path is carried through and swapped for a stored name once the board
@@ -302,10 +307,11 @@ const CARD_SCHEMA = {
         type: 'object',
         properties: {
           kind: { type: 'string',
-                  enum: ['title', 'headline', 'text', 'bullets', 'toggle', 'quote', 'code', 'image', 'link', 'board', 'widget', 'accordion', 'divider'],
+                  enum: ['title', 'headline', 'text', 'bullets', 'checklist', 'toggle', 'quote', 'code', 'image', 'link', 'board', 'widget', 'accordion', 'divider'],
                   description: 'A toggle is a collapsible heading that holds other components in its children.' },
           text: { type: 'string' },
-          items: { type: 'array', items: { type: 'string' }, description: 'Lines of a bullet list. These reveal one at a time when presenting.' },
+          items: { type: 'array', items: { type: 'string' }, description: 'Lines of a bullet list or a checklist. These reveal one at a time when presenting.' },
+          done: { type: 'array', items: { type: 'boolean' }, description: 'For kind "checklist": which lines start ticked, one per item. Omit for an all-unticked list.' },
           media: { type: 'string', description: 'For kind "image": the name returned by atlas_add_image.' },
           file: { type: 'string', description: 'For kind "image": an absolute path to a picture on disk. Simplest way to include images — the board stores a copy itself, so a board with pictures can be made in one call.' },
           body: { type: 'string', description: 'Hidden content of an accordion.' },

@@ -20,7 +20,7 @@ function revealUnits(card) {
   // Toggles hold components, so reveal has to walk into them.
   const walk = list => {
     for (const k of list) {
-      if (k.kind === 'bullets' && k.reveal !== false) {
+      if ((k.kind === 'bullets' || k.kind === 'checklist') && k.reveal !== false) {
         for (let i = 1; i < (k.items || []).length; i++) units.push({ cmpId: k.id, item: i });
       } else if (k.reveal === true) {
         units.push({ cmpId: k.id, item: null });

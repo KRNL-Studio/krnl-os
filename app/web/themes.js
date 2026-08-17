@@ -219,6 +219,11 @@ const Themes = {
   /** Typography for a role, from the active theme. */
   role(kind) {
     const t = this.active || BUILTIN_THEMES[0];
+    // A checklist reads as a list, so it follows the list role rather than body
+    // text. Named here rather than added to every theme file: the four that ship
+    // were seeded to disk long ago and are never overwritten, so a theme the
+    // user already has would have no entry for it.
+    if (kind === 'checklist') return t.type.checklist || t.type.bullets || t.type.text;
     return t.type[kind] || t.type.text;
   },
 
