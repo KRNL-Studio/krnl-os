@@ -140,7 +140,9 @@ function newComponent(kind) {
     case 'text':      return { ...base, text: 'Write something.' };
     case 'bullets':   return { ...base, items: ['First point', 'Second point'] };
     case 'checklist': return { ...base, items: ['First thing', 'Second thing'], done: [false, false] };
-    case 'toggle':    return { ...base, text: 'Toggle', open: true, children: [newComponent('bullets')] };
+    // A toggle you have just made should be a toggle with somewhere to write in
+    // it, not a toggle that has decided you wanted a bullet list.
+    case 'toggle':    return { ...base, text: 'Toggle', open: true, children: [newComponent('text')] };
     case 'quote':     return { ...base, text: 'A line worth setting apart.' };
     case 'code':      return { ...base, text: 'code goes here' };
     case 'image':     return { ...base };
@@ -229,13 +231,28 @@ const Atlas = {
   get sc() { return this.card(this.sel.cardId); },
   get sk() { return this.component(this.sel.cardId, this.sel.cmpId); },
 
+  /* Moving the highlight from one part of a card to another is not a structural
+     change: whether text is editable depends on the card being selected, not on
+     which part of it is, so every word on that card was already editable before
+     the click and still is after. Rebuilding it would throw away the element the
+     click is on its way into — which is what made clicking straight from one
+     piece of text into another land on nothing, and drop whatever was typed next
+     onto the canvas as shortcuts. Only the highlight moves. */
   select(cardId, cmpId = null) {
     if (this.sel.cardId === cardId && this.sel.cmpId === cmpId && !this.sel.arrowId) return;
+    const sameCard = cardId && this.sel.cardId === cardId && !this.sel.arrowId;
     this.sel = { cardId, cmpId, arrowId: null };
-    this.emit();
+    if (sameCard && markSelected()) drawSidebar();
+    else this.emit();
   },
 
-  apply(op, { label, record = true, reflow = true, by = 'user', coalesce = null } = {}) {
+  /* `quiet` updates the model and the file but does not redraw.
+   *
+   * Typing is the one change the screen already shows: the letters are in the
+   * contenteditable before we hear about them. Redrawing would rebuild the card
+   * from the model and throw away the very element being typed into, so the model
+   * follows the writing silently and the redraw waits until the caret leaves. */
+  apply(op, { label, record = true, reflow = true, by = 'user', coalesce = null, quiet = false } = {}) {
     const inverse = OPS[op.type](this, op);
     if (record) {
       // Holding an arrow key should be one undo step, not forty.
@@ -243,7 +260,8 @@ const Atlas = {
       if (coalesce && last && last.coalesce === coalesce && Date.now() - last.time < 1200) {
         last.time = Date.now();
         pendingReflow = pendingReflow || reflow;
-        this.emit(); save();
+        if (!quiet) this.emit();
+        save();
         return inverse;
       }
       const entry = { label: label || LABELS[op.type] || op.type, inverse, time: Date.now(), by, coalesce };
@@ -256,7 +274,7 @@ const Atlas = {
       this.historyLoaded++;   // our own write is not an external change
     }
     pendingReflow = pendingReflow || reflow;
-    this.emit();
+    if (!quiet) this.emit();
     save();
     return inverse;
   },
@@ -1074,6 +1092,41 @@ function placeUnpositioned() {
   return true;
 }
 
+/* The next card in a direction.
+ *
+ * Scored on distance with a strong bias along the axis you asked for, so a card
+ * slightly off to the side is still reachable but the one straight ahead wins.
+ * Anything behind you does not count. With nothing selected, start from whatever
+ * is nearest the middle of the screen. */
+function nearestCard(from, dir) {
+  const cards = Atlas.board.cards;
+  if (!cards.length) return null;
+  const mid = c => ({ x: c.x + (c._w || DEFAULT_W) / 2, y: c.y + (c._h || 160) / 2 });
+  if (!from) {
+    const at = camera.toBoard(innerWidth / 2, innerHeight / 2);
+    return cards.reduce((best, c) => {
+      const m = mid(c), d = (m.x - at.x) ** 2 + (m.y - at.y) ** 2;
+      return !best || d < best.d ? { c, d } : best;
+    }, null)?.c ?? null;
+  }
+  const a = mid(from);
+  const along = { left: -1, right: 1, up: 0, down: 0 }[dir];
+  const vert = dir === 'up' || dir === 'down';
+  const sign = vert ? (dir === 'down' ? 1 : -1) : along;
+
+  let best = null;
+  for (const c of cards) {
+    if (c.id === from.id) continue;
+    const m = mid(c);
+    const forward = vert ? (m.y - a.y) * sign : (m.x - a.x) * sign;
+    if (forward <= 1) continue;                       // behind, or level with us
+    const sideways = Math.abs(vert ? m.x - a.x : m.y - a.y);
+    const score = forward + sideways * 2.2;
+    if (!best || score < best.score) best = { c, score };
+  }
+  return best?.c ?? null;
+}
+
 /** Lay the board out once, by hand. */
 function tidy() {
   measure();
@@ -1170,7 +1223,7 @@ function componentHTML(k, selected, selectedId, editable = false) {
         <div class="thead"><button class="tchev" data-toggle="${k.id}">▶</button><span ${ce} data-edit="text">${esc(k.text)}</span></div>
         <div class="tbody"><div class="tinner">
           ${(k.children || []).map(child => componentHTML(child, selectedId === child.id, selectedId, editable)).join('')
-            || '<div class="tempty">Nothing inside yet</div>'}
+            || `<button class="tempty" data-fill="${k.id}">Nothing inside yet — click to write</button>`}
         </div></div>${grip}</div>`;
     case 'accordion':
       return `<div ${attr.replace('class="cmp', `class="cmp${k.open ? ' open' : ''}`)}>
@@ -1380,8 +1433,12 @@ function syncMounted() {
   }
 }
 
+let renderSeq = 0;
+
 function render() {
+  renderSeq++;
   const vp = document.getElementById('viewport');
+  const caret = editingCaret();   // the rebuild below is about to throw it away
   vp.innerHTML = '<svg id="wires"></svg>';
   mountedEls.clear();
   elPool.length = 0;
@@ -1414,6 +1471,18 @@ function render() {
   }
   renderArrows();
   drawSidebar();
+  restoreCaret(caret);
+}
+
+/* Move the selected-part highlight inside a card that is already mounted.
+   Returns false if there is no such card on screen, in which case the caller
+   still needs a full redraw. */
+function markSelected() {
+  const el = mountedEls.get(Atlas.sel.cardId);
+  if (!el) return false;
+  for (const n of el.querySelectorAll('.cmp.selcmp')) n.classList.remove('selcmp');
+  if (Atlas.sel.cmpId) el.querySelector(`[data-k="${Atlas.sel.cmpId}"]`)?.classList.add('selcmp');
+  return true;
 }
 
 /** Put one card's element where the model says it is. */
@@ -1823,6 +1892,22 @@ const camera = {
     if (Atlas.board && virtualising()) { syncMounted(); renderArrows(); }
   },
   toBoard(sx, sy) { return { x: (sx - this.x) / this.z, y: (sy - this.y) / this.z }; },
+
+  /* Bring a card into view without moving if it is already there. Stepping the
+     camera on every jump makes the board swim about under you; it should only
+     move when the thing you asked for is off the edge. */
+  reveal(c) {
+    const pad = 70;
+    const w = (c._w || DEFAULT_W) * this.z, h = (c._h || 160) * this.z;
+    const sx = c.x * this.z + this.x, sy = c.y * this.z + this.y;
+    const side = document.getElementById('side');
+    const right = innerWidth - (side.classList.contains('hidden') ? pad : side.offsetWidth + pad);
+    if (sx < pad) this.x += pad - sx;
+    else if (sx + w > right) this.x -= (sx + w) - right;
+    if (sy < pad) this.y += pad - sy;
+    else if (sy + h > innerHeight - pad) this.y -= (sy + h) - (innerHeight - pad);
+    this.apply();
+  },
   zoomAt(sx, sy, f) {
     const nz = Math.min(Math.max(this.z * f, 0.15), 4);
     if (nz === this.z) return;
@@ -2485,17 +2570,38 @@ const MENU = {
 
 // ---------------------------------------------------------------- editing
 
-let dirty = null;
+/* What is being typed, held as a value rather than as the element holding it.
+ *
+ * This used to be a reference to the contenteditable node, and commitEdit began
+ * by checking the node was still in the document. Every selection change rebuilds
+ * the whole viewport, so any render between a keystroke and the commit detached
+ * that node and the commit silently returned — the typing was gone and the card
+ * snapped back to whatever the model still said. Clicking from one piece of text
+ * straight into another did it every time, because a contenteditable target skips
+ * the commit on pointerdown and then the selection change renders.
+ *
+ * Reading the text out at input time instead means the edit no longer depends on
+ * the DOM outliving it. */
+let pending = null;   // { cardId, cmpId, field, text }
 
-/* Every change to a checklist's lines goes through here.
+/* Every change to a list's lines goes through here.
  *
  * The text lives in `items` so editing, sizing, presenting and the agent API all
- * treat it exactly like a bullet list, and the ticks ride alongside in `done`.
- * Two arrays that must stay the same length is a standing invitation to drift,
- * so nothing else is allowed to add or remove a line. */
-function editChecklist(cardId, cmpId, change) {
+ * treat a checklist exactly like a bullet list, and the ticks ride alongside in
+ * `done`. Two arrays that must stay the same length is a standing invitation to
+ * drift, so nothing else is allowed to add or remove a line.
+ *
+ * Both kinds come through here. Enter used to open a new line on a checklist and
+ * do nothing on a bullet list, where it fell through to the browser instead and
+ * put a bare line break inside the bullet you were on — a second line with no dot
+ * against it, and no way to get one. They are the same list with different
+ * furniture, so they get the same keys. */
+const LIST_KINDS = new Set(['bullets', 'checklist']);
+
+function editList(cardId, cmpId, change) {
   const k = Atlas.component(cardId, cmpId);
   if (!k) return null;
+  const ticks = k.kind === 'checklist';
   const items = [...(k.items || [])];
   const done = items.map((_, i) => !!(k.done || [])[i]);   // normalise length first
 
@@ -2507,14 +2613,16 @@ function editChecklist(cardId, cmpId, change) {
     items.splice(at, 1); done.splice(at, 1);
   }
 
-  Atlas.apply({ type: 'patchComponent', cardId, cmpId, patch: { items, done } },
+  // A bullet list has no ticks, and should not acquire a `done` array by being edited.
+  const patch = ticks ? { items, done } : { items };
+  Atlas.apply({ type: 'patchComponent', cardId, cmpId, patch },
               { label: change.op === 'tick' ? 'Tick' : change.op === 'insert' ? 'Add line' : 'Remove line' });
   return { items, done };
 }
 
-/** Put the caret in a checklist line, once the card has re-rendered. */
-function focusChecklistLine(cardId, cmpId, i) {
-  requestAnimationFrame(() => {
+/** Put the caret in a list line, once the card has re-rendered. */
+function focusListLine(cardId, cmpId, i) {
+  setTimeout(() => {
     const el = document.querySelector(
       `#${CSS.escape(cardId)} [data-k="${cmpId}"] [data-edit="items.${i}"]`);
     if (!el) return;
@@ -2524,25 +2632,148 @@ function focusChecklistLine(cardId, cmpId, i) {
   });
 }
 
-function commitEdit() {
-  const ed = dirty; dirty = null;
-  if (!ed || !ed.isConnected) return;
+/* What the writer actually typed.
+ *
+ * innerText, not textContent. A blank line between two paragraphs is a <br> or a
+ * wrapping <div> in the DOM, and textContent cannot see either: it welds the two
+ * paragraphs together with nothing between them, so "…time to do that." and "even
+ * if i make videos" came back as "that.even if i make videos". innerText reads the
+ * text as it is laid out, breaks included.
+ *
+ * A contenteditable also writes &nbsp; for spaces it wants to keep, which look
+ * identical on screen and sort, search and wrap differently. They are spaces. */
+function readEditable(ed) {
+  return ed.innerText.replace(/\u00a0/g, ' ').replace(/\n+$/, '');
+}
+
+/* Keeping the caret across a rebuild.
+ *
+ * Every redraw replaces the whole viewport, so the element being typed into is a
+ * different object afterwards and the caret is gone with the old one. Anything
+ * that redraws mid-sentence — selecting a component, a swatch, an agent writing —
+ * therefore used to drop you out of the text, and the rest of what you typed went
+ * to the canvas as shortcuts. A character offset is the one description of a caret
+ * that survives its element being thrown away. */
+function caretOffset(el) {
+  const sel = getSelection();
+  if (!sel || !sel.rangeCount) return null;
+  const r = sel.getRangeAt(0);
+  if (!el.contains(r.startContainer)) return null;
+  const pre = r.cloneRange();
+  pre.selectNodeContents(el);
+  pre.setEnd(r.startContainer, r.startOffset);
+  return pre.toString().length;
+}
+
+function putCaret(el, offset) {
+  const walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+  let seen = 0, node = null, at = 0;
+  while (walk.nextNode()) {
+    const len = walk.currentNode.nodeValue.length;
+    if (seen + len >= offset) { node = walk.currentNode; at = offset - seen; break; }
+    seen += len;
+  }
+  const r = document.createRange();
+  if (node) r.setStart(node, Math.min(at, node.nodeValue.length));
+  else { r.selectNodeContents(el); r.collapse(false); }
+  r.collapse(true);
+  const sel = getSelection();
+  sel.removeAllRanges(); sel.addRange(r);
+}
+
+/** Describe the caret so it can be found again once the DOM is rebuilt. */
+function editingCaret() {
+  const el = document.activeElement;
+  if (!el || !el.hasAttribute?.('contenteditable')) return null;
+  const cardEl = el.closest('[data-c]'), cmpEl = el.closest('[data-k]');
+  if (!cardEl || !cmpEl || !el.dataset.edit) return null;
+  return { cardId: cardEl.dataset.c, cmpId: cmpEl.dataset.k,
+           field: el.dataset.edit, offset: caretOffset(el) };
+}
+
+/* Drop the caret where a click landed, after the card was rebuilt under it.
+ *
+ * Clicking straight from one piece of text into another selects the component,
+ * which rebuilds the card — so the element the browser was about to put the caret
+ * into is gone before it gets there, and the click lands on nothing. The point on
+ * screen is still meaningful though, so the caret is placed from that instead. */
+function caretFromPoint(x, y) {
+  /* After this press, not during it: the browser finishes its own focus handling
+     once the handler returns, and that lands on the element the rebuild just threw
+     away — putting focus on the body and taking ours with it.
+     A timeout rather than a frame, because a window that is not drawing does not
+     get frames, and losing the caret in a background window is a real way to lose
+     what someone then types. */
+  setTimeout(() => {
+    const ed = document.elementFromPoint(x, y)?.closest?.('[contenteditable]');
+    if (!ed) return;
+    ed.focus({ preventScroll: true });
+    const r = document.caretRangeFromPoint?.(x, y);
+    if (!r || !ed.contains(r.startContainer)) return;
+    const sel = getSelection();
+    sel.removeAllRanges(); sel.addRange(r);
+  });
+}
+
+function restoreCaret(c) {
+  if (!c) return;
+  const el = document.querySelector(
+    `#${CSS.escape(c.cardId)} [data-k="${c.cmpId}"] [data-edit="${c.field}"]`);
+  if (!el || !el.hasAttribute('contenteditable')) return;
+  el.focus({ preventScroll: true });
+  if (c.offset != null) putCaret(el, c.offset);
+}
+
+/** Note what is in an editable, so the value outlives the element holding it. */
+function noteEdit(ed) {
   const cardEl = ed.closest('[data-c]'), cmpEl = ed.closest('[data-k]');
-  if (!cardEl || !cmpEl) return;
-  const cardId = cardEl.dataset.c, cmpId = cmpEl.dataset.k;
-  const k = Atlas.component(cardId, cmpId);
-  if (!k) return;
-  const text = ed.textContent, field = ed.dataset.edit;
+  if (!cardEl || !cmpEl || !ed.dataset.edit) return;
+  pending = {
+    cardId: cardEl.dataset.c,
+    cmpId:  cmpEl.dataset.k,
+    field:  ed.dataset.edit,
+    text:   readEditable(ed),
+  };
+  // Keep the model level with the screen while the writing is still going on. A
+  // redraw can be provoked by anything — a click on a swatch, an agent, a card
+  // growing — and if the model were still a keystroke behind, that redraw would
+  // rebuild the card from stale text and the letters would vanish as they were
+  // typed. Quietly, because the screen is already right.
+  writeEdit(pending, { quiet: true, coalesce: 'text:' + pending.cmpId });
+}
+
+/** Put a noted edit into the model. Returns true if anything actually changed. */
+function writeEdit(p, opts = {}) {
+  const k = Atlas.component(p.cardId, p.cmpId);
+  if (!k) return false;
+  const { cardId, cmpId, field, text } = p;
+  const o = { label: 'Edit text', ...opts };
 
   if (field.startsWith('items.')) {
     const i = +field.split('.')[1];
-    if (k.items[i] === text) return;
+    if (!k.items || k.items[i] === text) return false;
     const items = [...k.items]; items[i] = text;
-    Atlas.apply({ type: 'patchComponent', cardId, cmpId, patch: { items } }, { label: 'Edit text' });
+    Atlas.apply({ type: 'patchComponent', cardId, cmpId, patch: { items } }, o);
   } else {
-    if (k[field] === text) return;
-    Atlas.apply({ type: 'patchComponent', cardId, cmpId, patch: { [field]: text } }, { label: 'Edit text' });
+    if (k[field] === text) return false;
+    Atlas.apply({ type: 'patchComponent', cardId, cmpId, patch: { [field]: text } }, o);
   }
+  return true;
+}
+
+/* The caret has left, or is about to. Settle the text and let the board redraw.
+ *
+ * Typing has already written the value, so most of the time there is nothing left
+ * to do and nothing is redrawn — which is what keeps clicking between two pieces
+ * of text from flickering. */
+function commitEdit() {
+  const p = pending; pending = null;
+  if (!p) return;
+  if (writeEdit(p)) return;
+  // Written quietly while typing, so the card has grown without the board
+  // hearing about it. Let it settle now.
+  pendingReflow = true;
+  Atlas.emit();
 }
 
 // ---------------------------------------------------------------- interaction
@@ -2636,6 +2867,17 @@ function wire() {
       return;
     }
 
+    // An empty toggle had nothing in it to put a caret in, so there was no way to
+    // write the first line except through the sidebar. Its empty state says so and
+    // makes the line.
+    const fill = e.target.closest('[data-fill]');
+    if (fill && cardEl) {
+      Atlas.apply({ type: 'addComponent', cardId: cardEl.dataset.c,
+                    parentCmpId: fill.dataset.fill, component: newComponent('text') },
+                  { label: 'Add component' });
+      return;
+    }
+
     const pick = e.target.closest('[data-pickimage]');
     if (pick && cardEl) {
       chooseImageFor(cardEl.dataset.c, pick.dataset.pickimage);
@@ -2679,7 +2921,7 @@ function wire() {
     const tick = e.target.closest('[data-tick]');
     if (tick && cardEl) {
       const [cmpId, i] = tick.dataset.tick.split('.');
-      editChecklist(cardEl.dataset.c, cmpId, { op: 'tick', at: +i });
+      editList(cardEl.dataset.c, cmpId, { op: 'tick', at: +i });
       return;
     }
 
@@ -2694,7 +2936,15 @@ function wire() {
       const cardId = cardEl.dataset.c;
       const cmpEl = e.target.closest('[data-k]');
       const already = Atlas.sel.cardId === cardId;
+      /* Clicking inside a card that is already selected means "edit this", so the
+         caret goes where the click landed. Selecting the component rebuilds the
+         card first, which is why this cannot be left to the browser: the element
+         it was aiming at no longer exists by the time it gets there, and the click
+         used to land on nothing at all. Only when the rebuild actually happened,
+         so pressing down to drag out a text selection still works. */
+      const seq = renderSeq;
       Atlas.select(cardId, already && cmpEl ? cmpEl.dataset.k : null);
+      if (already && cmpEl && renderSeq !== seq) caretFromPoint(e.clientX, e.clientY);
 
       if (!e.target.hasAttribute('contenteditable') && !Atlas.find(cardId).parent) {
         target = Atlas.card(cardId);
@@ -2865,7 +3115,7 @@ function wire() {
 
   document.addEventListener('input', e => {
     const ed = e.target.closest?.('[contenteditable]');
-    if (ed) dirty = ed;
+    if (ed) noteEdit(ed);
   });
   document.addEventListener('blur', () => commitEdit(), true);
 
@@ -2913,28 +3163,44 @@ function wire() {
     if (e.target.hasAttribute?.('contenteditable')) {
       if (e.key === 'Escape') { e.target.blur(); return; }
 
-      /* A checklist grows and shrinks from the keyboard, because reaching for a
-         button to add the next line is not how anyone writes a list. Enter opens
-         the next line, backspace on an empty one closes it. */
+      /* Removing the part you are writing in.
+       *
+       * Backspace inside text means backspace, so there was no key that deleted a
+       * component once the caret was in one — and since clicking a part of a card
+       * puts the caret in it, that was most of the time. Whether you could delete
+       * something depended on whether you happened to have landed in its text,
+       * which is not a rule anyone can hold. This one works either way. */
+      if ((e.metaKey || e.ctrlKey) && (e.key === 'Backspace' || e.key === 'Delete')) {
+        e.preventDefault();
+        pending = null;            // no sense saving text into something being removed
+        MENU.delete();
+        return;
+      }
+
+      /* A list grows and shrinks from the keyboard, because reaching for a button
+         to add the next line is not how anyone writes a list. Enter opens the next
+         line, backspace on an empty one closes it. Bullet lists and checklists
+         both: they are the same list, and Enter doing nothing on one of them was
+         only ever an oversight. */
       const field = e.target.dataset.edit || '';
       const cmpEl = e.target.closest('[data-k]'), cardEl2 = e.target.closest('[data-c]');
       const kind = cmpEl && cardEl2
         ? Atlas.component(cardEl2.dataset.c, cmpEl.dataset.k)?.kind : null;
-      if (kind === 'checklist' && field.startsWith('items.')) {
+      if (LIST_KINDS.has(kind) && field.startsWith('items.')) {
         const i = +field.split('.')[1];
         const cardId = cardEl2.dataset.c, cmpId = cmpEl.dataset.k;
-        if (e.key === 'Enter') {
+        if (e.key === 'Enter' && !e.shiftKey) {
           e.preventDefault();
           commitEdit();                                  // keep what was typed
-          if (editChecklist(cardId, cmpId, { op: 'insert', at: i + 1 }))
-            focusChecklistLine(cardId, cmpId, i + 1);
+          if (editList(cardId, cmpId, { op: 'insert', at: i + 1 }))
+            focusListLine(cardId, cmpId, i + 1);
           return;
         }
         if (e.key === 'Backspace' && e.target.textContent === '') {
           e.preventDefault();
-          dirty = null;                                  // nothing to save from an empty line
-          if (editChecklist(cardId, cmpId, { op: 'remove', at: i }))
-            focusChecklistLine(cardId, cmpId, Math.max(0, i - 1));
+          pending = null;                                // nothing to save from an empty line
+          if (editList(cardId, cmpId, { op: 'remove', at: i }))
+            focusListLine(cardId, cmpId, Math.max(0, i - 1));
           return;
         }
       }
@@ -2959,12 +3225,37 @@ function wire() {
 
     if (e.key === 'Backspace' || e.key === 'Delete') { e.preventDefault(); MENU.delete(); return; }
 
+    if (e.key === '?' && !meta) { e.preventDefault(); showKeys(); return; }
+
     // Escape steps out one level rather than clearing everything at once.
     if (e.key === 'Escape') {
       e.preventDefault();
       if (Present.on) return;
       if (cmp) Atlas.select(card.id, null);
       else Atlas.select(null, null);
+      return;
+    }
+
+    /* Walking the board by keyboard.
+     *
+     * Option and an arrow goes to the nearest card that way, so a board can be
+     * read without touching the trackpad; the plain arrows keep nudging, which is
+     * what they have always done to a card you have picked up. With nothing
+     * selected they have nothing to nudge, so they pan instead of doing nothing. */
+    if (/^Arrow/.test(e.key) && e.altKey) {
+      e.preventDefault();
+      const dir = e.key.slice(5).toLowerCase();
+      const next = nearestCard(card, dir);
+      if (next) { Atlas.select(next.id, null); camera.reveal(next); }
+      return;
+    }
+
+    if (/^Arrow/.test(e.key) && !meta && !card) {
+      e.preventDefault();
+      const step = e.shiftKey ? 320 : 90;
+      camera.x -= (e.key === 'ArrowRight' ? step : e.key === 'ArrowLeft' ? -step : 0);
+      camera.y -= (e.key === 'ArrowDown' ? step : e.key === 'ArrowUp' ? -step : 0);
+      camera.apply();
       return;
     }
 
@@ -3155,6 +3446,70 @@ function showInsertion(px, py) {
 
 function clearInsertion() { document.getElementById('insertline')?.remove(); }
 
+/* ---------------------------------------------------------------- the keys
+ *
+ * Written down once, here, and shown on the canvas. The shortcuts existed before
+ * this — in tooltips, and in a menu bar you have to go looking through — which is
+ * the same as not existing: nobody found them, so the whole board was driven by
+ * dragging. */
+const KEYS = [
+  ['Getting around', [
+    ['Move around the board', 'drag, or Space + drag'],
+    ['Pan with the keys', '← ↑ → ↓'],
+    ['Jump to the next card', '⌥ ← ↑ → ↓'],
+    ['Zoom', '⌘ = / ⌘ −'],
+    ['Fit the whole board', '⌘ 0'],
+    ['Actual size', '⌘ 1'],
+  ]],
+  ['Writing', [
+    ['Edit the selected card', '↩'],
+    ['Next part of the card', '⇥ / ⇧ ⇥'],
+    ['New line in a list', '↩'],
+    ['Line break in text', '↩'],
+    ['Remove an empty list line', '⌫'],
+    ['Stop editing', 'esc'],
+  ]],
+  ['Building', [
+    ['New card', '⌘ ↩'],
+    ['Duplicate card', '⌘ D'],
+    ['Delete what is selected', '⌘ ⌫'],
+    ['Move the selected card', '← ↑ → ↓'],
+    ['Move it further', '⇧ + arrows'],
+    ['Reorder a part', '⌘ ↑ / ⌘ ↓'],
+  ]],
+  ['The board', [
+    ['Undo / redo', '⌘ Z / ⇧ ⌘ Z'],
+    ['Tidy the board', '⇧ ⌘ T'],
+    ['Layout on or off', '⌥ ⌘ L'],
+    ['Present', '⇧ ⌘ P'],
+    ['Library', '⇧ ⌘ L'],
+    ['Sidebar', '⌘ \\'],
+    ['This list', '?'],
+  ]],
+];
+
+function drawKeys() {
+  const body = document.getElementById('keysBody');
+  if (!body || body.dataset.built) return;
+  body.dataset.built = '1';
+  body.innerHTML = KEYS.map(([group, rows]) => `<h4>${esc(group)}</h4>` + rows.map(([what, key]) =>
+    `<div class="krow"><span>${esc(what)}</span><kbd>${esc(key)}</kbd></div>`).join('')).join('');
+}
+
+function showKeys(on) {
+  const box = document.getElementById('keys');
+  const body = document.getElementById('keysBody');
+  const head = document.getElementById('keysHead');
+  if (!box) return;
+  if (on === undefined) on = !box.classList.contains('open');
+  drawKeys();
+  box.classList.toggle('open', on);
+  body.hidden = !on;
+  head.setAttribute('aria-expanded', on ? 'true' : 'false');
+  settings.keys = on;
+  Store.writeSettings(settings);
+}
+
 function flash(msg) {
   const el = document.getElementById('hint');
   el.textContent = msg; el.classList.add('on');
@@ -3283,6 +3638,13 @@ async function boot() {
   settings = await Store.readSettings();
   await Themes.load();
   Themes.apply('brutalist');
+
+  /* Closed to a single button until it is asked for. The button is the discovery —
+     a shortcut nobody has seen is a shortcut nobody uses — but a standing wall of
+     keys over the canvas is furniture you stop seeing, and it covers the board. */
+  document.getElementById('keys').hidden = false;
+  document.getElementById('keysHead').onclick = () => showKeys();
+  showKeys(settings.keys === true);
 
   const lib = await refreshLibrary();
   const boards = flatten(lib?.entries || []).filter(e => e.type === 'board');
