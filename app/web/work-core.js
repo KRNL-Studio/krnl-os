@@ -95,7 +95,11 @@
 
   // ---------------------------------------------------------------- selectors
 
-  const today = () => new Date().toISOString().slice(0, 10);
+  // Local, not UTC: in IST the UTC date is yesterday until 05:30.
+  const today = () => {
+    const d = new Date(), p = n => String(n).padStart(2, '0');
+    return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate());
+  };
   const list = o => Object.values(o);
 
   const sel = {

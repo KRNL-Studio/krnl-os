@@ -11,6 +11,7 @@
 // Library layout is specified in SPEC.md §13. Files are the truth.
 
 import AppKit
+import Carbon.HIToolbox
 import CryptoKit
 import WebKit
 
@@ -35,6 +36,21 @@ enum Lib {
         return u
     }
     static var settings: URL { support.appendingPathComponent("settings.json") }
+
+    /// Projects, tasks and messages. Its own folder rather than a file in .atlas,
+    /// because this is work rather than preference: losing .atlas costs you a
+    /// window size, losing this costs you the week.
+    static var workspace: URL {
+        let u = root.appendingPathComponent(".workspace", isDirectory: true)
+        try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
+        return u
+    }
+    static var workLog: URL { workspace.appendingPathComponent("log.jsonl") }
+
+    /// Where a share publishes to, and what has been published. Both are the
+    /// user's, not the app's: the first holds a key, the second a list of links.
+    static var shareConfig: URL { support.appendingPathComponent("share.json") }
+    static var sharesList: URL { support.appendingPathComponent("shares.json") }
     static var themes: URL {
         let u = support.appendingPathComponent("themes", isDirectory: true)
         try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
@@ -54,6 +70,10 @@ enum Lib {
         }
     }
     static let ext = "atlas"
+    static let noteExt = "note"
+    /// The two package kinds. A folder with either extension is a document, not
+    /// a folder, everywhere the library is walked.
+    static let packageExts: Set<String> = [ext, noteExt]
 
     /// Refuse anything that resolves outside the library. The web side should
     /// never be able to name a path the shell will then happily write to.
@@ -105,19 +125,108 @@ final class MediaScheme: NSObject, WKURLSchemeHandler {
     func webView(_ webView: WKWebView, stop task: WKURLSchemeTask) {}
 }
 
+// ---------------------------------------------------------------- file watching
+//
+// Three things can change underneath the app: the open board's history, the
+// workspace log, and the open note. Each gets one of these.
+//
+// Two facts shape it. An atomic write replaces the inode, so a descriptor opened
+// on the old file never hears about the new one — every watcher re-arms itself
+// on delete or rename. And a file that does not exist yet cannot be opened at
+// all, so watching creates it; an empty log.jsonl is a valid empty log.
+
+final class FileWatcher {
+    private var src: DispatchSourceFileSystemObject?
+    private var fd: Int32 = -1
+    private var path: String?
+    private let fire: () -> Void
+
+    init(fire: @escaping () -> Void) { self.fire = fire }
+
+    /// Watch this file, or nothing when `path` is nil. Safe to call repeatedly.
+    func watch(_ path: String?) {
+        if path == self.path && src != nil { return }
+        stop()
+        self.path = path
+        if path != nil { arm() }
+    }
+
+    func stop() { src?.cancel(); src = nil }
+
+    private func arm() {
+        guard let path else { return }
+        let fm = FileManager.default
+        if !fm.fileExists(atPath: path) { fm.createFile(atPath: path, contents: Data()) }
+        let d = open(path, O_EVTONLY)
+        guard d >= 0 else { Lib.log("watch: could not open \(path)"); return }
+        fd = d
+        let s = DispatchSource.makeFileSystemObjectSource(
+            fileDescriptor: d, eventMask: [.write, .extend, .delete, .rename], queue: .main)
+        s.setEventHandler { [weak self] in
+            guard let self, let current = self.src else { return }
+            let flags = current.data
+            if flags.contains(.delete) || flags.contains(.rename) {
+                // Replaced, not edited. Follow the name to whatever is there now,
+                // then report the change the replacement carried.
+                self.stop()
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
+                    self.arm()
+                    self.fire()
+                }
+                return
+            }
+            self.fire()
+        }
+        s.setCancelHandler { [weak self] in
+            if let f = self?.fd, f >= 0 { close(f) }
+            self?.fd = -1
+        }
+        src = s
+        s.resume()
+    }
+}
+
 // ---------------------------------------------------------------- shell
+
+/// The running shell, for the places a C callback cannot carry context — the
+/// Carbon hotkey handler is a function pointer and captures nothing.
+var gShell: Shell?
 
 final class Shell: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate, WKUIDelegate {
 
     var window: NSWindow!
     var web: WKWebView!
-    var watcher: DispatchSourceFileSystemObject?
-    var watchedFD: Int32 = -1
-    var watchedPath: String?
+
+    lazy var boardWatcher = FileWatcher { [weak self] in
+        self?.callJS("window.Atlas && Atlas.externalChange ? (Atlas.externalChange(), 1) : 0", what: "Atlas.externalChange")
+    }
+    lazy var workWatcher = FileWatcher { [weak self] in
+        self?.callJS("window.Work && Work.externalChange ? (Work.externalChange(), 1) : 0", what: "Work.externalChange")
+    }
+    lazy var noteWatcher = FileWatcher { [weak self] in
+        guard let self, let note = self.watchedNote else { return }
+        // Our own atomic save fires this too. The web side ignores a change whose
+        // text it just wrote, but not waking it at all is cheaper than telling it.
+        if Date().timeIntervalSince(self.noteSavedAt) < 0.8 { return }
+        self.callJS("window.Notes && Notes.externalChange ? (Notes.externalChange(\(self.jsLiteral(note))), 1) : 0",
+                    what: "Notes.externalChange")
+    }
+    var watchedNote: String?
+    var noteSavedAt = Date.distantPast
+    var hotKey: EventHotKeyRef?
+
+    func callJS(_ js: String, what: String) {
+        web.evaluateJavaScript(js) { v, err in
+            if let err { Lib.log("\(what) failed: \(err)") }
+            else if (v as? Int) == 0 { Lib.log("\(what) missing on page") }
+        }
+    }
 
     func applicationDidFinishLaunching(_ n: Notification) {
         NSApp.appearance = NSAppearance(named: .aqua)
+        gShell = self
         _ = Lib.root
+        _ = Lib.workspace
         buildMenu()
 
         // Set the Dock tile from our own icns rather than trusting the icon cache
@@ -183,6 +292,38 @@ final class Shell: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNa
 
         loadPage()
         watchSettings()
+        // The workspace log is watched for the whole life of the app, not just
+        // while something is open: an agent can add a task at any moment.
+        workWatcher.watch(Lib.workLog.path)
+        registerHotKey()
+    }
+
+    // ---------------------------------------------------------------- global hotkey
+    //
+    // ⌃⌥Space from anywhere. Carbon is the only API that still registers a system
+    // hotkey without asking for accessibility permission, which for one key that
+    // opens a text field would be a disproportionate thing to ask for.
+
+    func registerHotKey() {
+        var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard),
+                                 eventKind: UInt32(kEventHotKeyPressed))
+        InstallEventHandler(GetApplicationEventTarget(), { _, _, _ -> OSStatus in
+            DispatchQueue.main.async { gShell?.quickCapture() }
+            return noErr
+        }, 1, &spec, nil, nil)
+
+        let id = EventHotKeyID(signature: OSType(0x41544C53), id: 1)   // 'ATLS'
+        let status = RegisterEventHotKey(UInt32(kVK_Space),
+                                         UInt32(controlKey | optionKey),
+                                         id, GetApplicationEventTarget(), 0, &hotKey)
+        if status != noErr { Lib.log("hotkey: ⌃⌥Space not registered (\(status))") }
+    }
+
+    /// Whatever else is in front, Atlas comes forward with the field already up.
+    @objc func quickCapture() {
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+        callJS("window.Shell && Shell.capture ? (Shell.capture(), 1) : 0", what: "Shell.capture")
     }
 
     func loadPage() {
@@ -386,8 +527,11 @@ final class Shell: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNa
         case "board.rename":
             guard let url = (p["path"] as? String).flatMap({ Lib.inside($0) }),
                   let raw = p["name"] as? String else { throw Err.bad("bad rename") }
+            // Boards and notes both come through here, and a note renamed into a
+            // .atlas package is a note nothing can open. Keep what it already is.
+            let ext = url.pathExtension.isEmpty ? Lib.ext : url.pathExtension
             let target = unique(url.deletingLastPathComponent()
-                .appendingPathComponent("\(safeName(raw)).\(Lib.ext)", isDirectory: true))
+                .appendingPathComponent("\(safeName(raw)).\(ext)", isDirectory: true))
             try fm.moveItem(at: url, to: target)
             return ["path": target.path, "name": target.deletingPathExtension().lastPathComponent]
 
@@ -407,8 +551,9 @@ final class Shell: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNa
         case "board.duplicate":
             guard let url = (p["path"] as? String).flatMap({ Lib.inside($0) }) else { throw Err.bad("bad duplicate") }
             let base = url.deletingPathExtension().lastPathComponent
+            let ext = url.pathExtension.isEmpty ? Lib.ext : url.pathExtension
             let target = unique(url.deletingLastPathComponent()
-                .appendingPathComponent("\(base) copy.\(Lib.ext)", isDirectory: true))
+                .appendingPathComponent("\(base) copy.\(ext)", isDirectory: true))
             try fm.copyItem(at: url, to: target)
             return ["path": target.path, "name": target.deletingPathExtension().lastPathComponent]
 
@@ -433,7 +578,20 @@ final class Shell: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNa
             // One walk gives search and the link graph. Derived and disposable:
             // deleting it costs nothing because it is rebuilt from the files.
             var index: [[String: Any]] = []
-            for dir in try boardDirs(Lib.root) {
+            for dir in try packageDirs(Lib.root) {
+                if dir.pathExtension == Lib.noteExt {
+                    let text = (try? String(contentsOf: dir.appendingPathComponent("note.md"), encoding: .utf8)) ?? ""
+                    let name = dir.deletingPathExtension().lastPathComponent
+                    index.append([
+                        "kind": "note", "id": "",
+                        "name": name,
+                        "path": dir.path,
+                        "folder": dir.deletingLastPathComponent().path,
+                        "links": [],
+                        "text": (name + "\n" + text).lowercased(),
+                    ])
+                    continue
+                }
                 guard let data = try? Data(contentsOf: dir.appendingPathComponent("board.json")),
                       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
                 var text: [String] = [obj["name"] as? String ?? ""]
@@ -447,6 +605,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNa
                     }
                 }
                 index.append([
+                    "kind": "board",
                     "id": obj["id"] as? String ?? "",
                     "name": dir.deletingPathExtension().lastPathComponent,
                     "path": dir.path,
@@ -537,6 +696,103 @@ final class Shell: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNa
             DispatchQueue.main.async { self.watch(path) }
             return true
 
+        // ------------------------------------------------------------ workspace
+        //
+        // One append-only log for projects, tasks and messages, written by the
+        // app, by agents and by the sync loop at the same time. See work-core.js.
+
+        case "work.read":
+            return ["text": (try? String(contentsOf: Lib.workLog, encoding: .utf8)) ?? ""]
+
+        case "work.append":
+            guard let lines = p["lines"] as? [String], !lines.isEmpty else { return true }
+            let file = Lib.workLog          // touching it creates .workspace/
+            if !fm.fileExists(atPath: file.path) { fm.createFile(atPath: file.path, contents: Data()) }
+            // O_APPEND, so the kernel places the write at the end of the file as
+            // one operation. Two writers cannot interleave inside a line, which is
+            // the whole reason this is a log and not a JSON document.
+            let d = open(file.path, O_WRONLY | O_APPEND | O_CREAT, 0o644)
+            guard d >= 0 else { throw Err.bad("cannot open the workspace log") }
+            defer { close(d) }
+            let payload = Data((lines.joined(separator: "\n") + "\n").utf8)
+            let n = payload.withUnsafeBytes { write(d, $0.baseAddress, payload.count) }
+            guard n == payload.count else { throw Err.bad("short write to the workspace log") }
+            return true
+
+        case "work.compact":
+            // One line in, everything else gone. Atomic, so a reader either sees
+            // the old log or the new one and never a half-written file.
+            guard let snapshot = p["snapshot"] as? String else { throw Err.bad("bad compact") }
+            let line = snapshot.hasSuffix("\n") ? snapshot : snapshot + "\n"
+            try line.write(to: Lib.workLog, atomically: true, encoding: .utf8)
+            return true
+
+        // ------------------------------------------------------------ notes
+
+        case "note.create":
+            let parent = (p["parent"] as? String).flatMap { Lib.inside($0) } ?? Lib.root
+            let name = safeName(p["name"] as? String ?? "Untitled note")
+            let url = unique(parent.appendingPathComponent("\(name).\(Lib.noteExt)", isDirectory: true))
+            try fm.createDirectory(at: url, withIntermediateDirectories: true)
+            try (p["text"] as? String ?? "").write(to: url.appendingPathComponent("note.md"),
+                                                   atomically: true, encoding: .utf8)
+            return ["path": url.path, "name": url.deletingPathExtension().lastPathComponent]
+
+        case "note.read":
+            guard let url = (p["path"] as? String).flatMap({ Lib.inside($0) }) else { throw Err.bad("path outside library") }
+            let file = url.appendingPathComponent("note.md")
+            return ["path": url.path,
+                    "name": url.deletingPathExtension().lastPathComponent,
+                    "text": (try? String(contentsOf: file, encoding: .utf8)) ?? "",
+                    "modified": modifiedMs(file)]
+
+        case "note.save":
+            guard let url = (p["path"] as? String).flatMap({ Lib.inside($0) }),
+                  let text = p["text"] as? String else { throw Err.bad("bad note save") }
+            try fm.createDirectory(at: url, withIntermediateDirectories: true)
+            noteSavedAt = Date()        // set before the write, so the watcher sees it
+            try text.write(to: url.appendingPathComponent("note.md"), atomically: true, encoding: .utf8)
+            return true
+
+        case "note.watch":
+            let note = (p["path"] as? String).flatMap { Lib.inside($0) }
+            DispatchQueue.main.async {
+                self.watchedNote = note?.path
+                self.noteWatcher.watch(note?.appendingPathComponent("note.md").path)
+            }
+            return true
+
+        // ------------------------------------------------------------ sharing
+
+        case "share.config":
+            return (try? String(contentsOf: Lib.shareConfig, encoding: .utf8)) ?? NSNull()
+
+        case "shares.read":
+            return (try? String(contentsOf: Lib.sharesList, encoding: .utf8)) ?? "[]"
+
+        case "shares.write":
+            guard let data = p["data"] as? String else { throw Err.bad("bad shares") }
+            try data.write(to: Lib.sharesList, atomically: true, encoding: .utf8)
+            return true
+
+        case "clipboard.write":
+            let text = p["text"] as? String ?? ""
+            DispatchQueue.main.async {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(text, forType: .string)
+            }
+            return true
+
+        case "open.url":
+            // Only the two schemes a share link can use. The web side must not be
+            // able to hand the shell a file:// or a custom scheme to launch.
+            guard let raw = p["url"] as? String, let u = URL(string: raw),
+                  let scheme = u.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+                throw Err.bad("only http and https urls can be opened")
+            }
+            DispatchQueue.main.async { NSWorkspace.shared.open(u) }
+            return true
+
         case "log":
             Lib.log("js: " + ((p["text"] as? String) ?? ""))
             return true
@@ -565,10 +821,18 @@ final class Shell: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNa
             guard isDir else { continue }
             if url.lastPathComponent == ".atlas" { continue }
 
-            if url.pathExtension == Lib.ext {
+            if url.pathExtension == Lib.noteExt {
+                let file = url.appendingPathComponent("note.md")
+                let text = (try? String(contentsOf: file, encoding: .utf8)) ?? ""
+                out.append([
+                    "type": "note",
+                    "name": url.deletingPathExtension().lastPathComponent,
+                    "path": url.path,
+                    "modified": modifiedMs(file),
+                    "words": text.split(whereSeparator: { $0.isWhitespace }).count,
+                ])
+            } else if url.pathExtension == Lib.ext {
                 let boardFile = url.appendingPathComponent("board.json")
-                let modified = (try? boardFile.resourceValues(forKeys: [.contentModificationDateKey])
-                    .contentModificationDate) ?? Date.distantPast
                 var cards = 0
                 var id = ""
                 if let data = try? Data(contentsOf: boardFile),
@@ -581,7 +845,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNa
                     "name": url.deletingPathExtension().lastPathComponent,
                     "path": url.path,
                     "cards": cards,
-                    "modified": modified.timeIntervalSince1970 * 1000,
+                    "modified": modifiedMs(boardFile),
                     "hasPreview": FileManager.default.fileExists(atPath: url.appendingPathComponent("preview.png").path),
                 ])
             } else {
@@ -596,8 +860,8 @@ final class Shell: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNa
         return out
     }
 
-    /// Every .atlas package under a root, at any depth.
-    func boardDirs(_ root: URL) throws -> [URL] {
+    /// Every .atlas and .note package under a root, at any depth.
+    func packageDirs(_ root: URL) throws -> [URL] {
         var out: [URL] = []
         let fm = FileManager.default
         let items = (try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey],
@@ -605,9 +869,17 @@ final class Shell: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNa
         for url in items {
             guard ((try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false) else { continue }
             if url.lastPathComponent == ".atlas" { continue }
-            if url.pathExtension == Lib.ext { out.append(url) } else { out.append(contentsOf: try boardDirs(url)) }
+            if Lib.packageExts.contains(url.pathExtension) { out.append(url) }
+            else { out.append(contentsOf: try packageDirs(url)) }
         }
         return out
+    }
+
+    /// A file's modification time in milliseconds, the unit the web side counts in.
+    func modifiedMs(_ file: URL) -> Double {
+        let d = (try? file.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate)
+            ?? Date.distantPast
+        return d.timeIntervalSince1970 * 1000
     }
 
     /// Fetch a page once and keep the bits worth showing. Deliberately not a live
@@ -680,30 +952,8 @@ final class Shell: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNa
     // An agent appending to history.jsonl should show up in the running app.
 
     func watch(_ boardPath: String?) {
-        watcher?.cancel(); watcher = nil
-        if watchedFD >= 0 { close(watchedFD); watchedFD = -1 }
-        guard let boardPath, let url = Lib.inside(boardPath) else { return }
-        let file = url.appendingPathComponent("history.jsonl").path
-        let fd = open(file, O_EVTONLY)
-        guard fd >= 0 else { Lib.log("watch: could not open \(file)"); return }
-        Lib.log("watching \(file)")
-        watchedFD = fd
-        watchedPath = file
-        let src = DispatchSource.makeFileSystemObjectSource(
-            fileDescriptor: fd, eventMask: [.write, .extend], queue: .main)
-        src.setEventHandler { [weak self] in
-            Lib.log("watcher fired")
-            self?.web.evaluateJavaScript("window.Atlas && Atlas.externalChange ? (Atlas.externalChange(), 1) : 0") { v, err in
-                if let err { Lib.log("externalChange failed to start: \(err)") }
-                else if (v as? Int) == 0 { Lib.log("externalChange missing on page") }
-            }
-        }
-        src.setCancelHandler { [weak self] in
-            if let d = self?.watchedFD, d >= 0 { close(d) }
-            self?.watchedFD = -1
-        }
-        src.resume()
-        watcher = src
+        guard let boardPath, let url = Lib.inside(boardPath) else { boardWatcher.watch(nil); return }
+        boardWatcher.watch(url.appendingPathComponent("history.jsonl").path)
     }
 
     // ---------------------------------------------------------------- menu
@@ -735,11 +985,13 @@ final class Shell: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNa
         app.addItem(withTitle: "Quit Atlas", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         appItem.submenu = app; main.addItem(appItem)
 
+        // What you make most often gets the plainest key. Writing something down
+        // is the common case, so ⌘N is a note and a board moves one modifier out.
         let fileItem = NSMenuItem(); let file = NSMenu(title: "File")
-        file.addItem(item("New Board", "n", "newBoard"))
-        file.addItem(item("New Folder", "n", "newFolder", [.command, .shift]))
-        file.addItem(.separator())
-        file.addItem(item("Library", "l", "library", [.command, .shift]))
+        file.addItem(item("New Note", "n", "newNote"))
+        file.addItem(item("New Board", "n", "newBoard", [.command, .shift]))
+        file.addItem(item("New Task", "t", "newTask"))
+        file.addItem(item("New Folder", "n", "newFolder", [.command, .option]))
         file.addItem(.separator())
         let reload = NSMenuItem(title: "Reload", action: #selector(reloadPage(_:)), keyEquivalent: "r")
         reload.target = self; file.addItem(reload)
@@ -771,13 +1023,28 @@ final class Shell: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNa
         let viewItem = NSMenuItem(); let view = NSMenu(title: "View")
         view.addItem(item("Zoom In", "=", "zoomIn"))
         view.addItem(item("Zoom Out", "-", "zoomOut"))
-        view.addItem(item("Actual Size", "1", "zoom100"))
+        // ⌘1 belongs to Home now. A menu key equivalent is taken before the web
+        // view ever sees the keystroke, so the two cannot share it.
+        view.addItem(item("Actual Size", "0", "zoom100", [.command, .option]))
         view.addItem(item("Fit Board", "0", "fit"))
         view.addItem(.separator())
         view.addItem(item("Toggle Sidebar", "\\", "toggleSide"))
         view.addItem(.separator())
         view.addItem(item("Present", "p", "present", [.command, .shift]))
         viewItem.submenu = view; main.addItem(viewItem)
+
+        let goItem = NSMenuItem(); let go = NSMenu(title: "Go")
+        go.addItem(item("Home", "1", "goHome"))
+        go.addItem(item("Inbox", "2", "goInbox"))
+        go.addItem(item("Tasks", "3", "goTasks"))
+        go.addItem(item("Notes", "4", "goNotes"))
+        go.addItem(item("Boards", "5", "goBoards"))
+        go.addItem(.separator())
+        go.addItem(item("Go to Anything…", "k", "palette"))
+        // The same command the global ⌃⌥Space fires, written down where someone
+        // can find it. Bound here too so it works when Atlas is already in front.
+        go.addItem(item("Quick Capture", " ", "capture", [.control, .option]))
+        goItem.submenu = go; main.addItem(goItem)
 
         NSApp.mainMenu = main
     }
