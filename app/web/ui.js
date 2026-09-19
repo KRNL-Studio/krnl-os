@@ -160,7 +160,19 @@ const UI = {
     drawRail();
     const t = typeof def.title === 'function' ? def.title(this.route.params) : def.title;
     if (name !== 'board') Store.setTitle(t ? 'Atlas — ' + t : 'Atlas');
+    this._fire(this._routeHooks, this.route);
     return true;
+  },
+
+  /* Hooks for code that is not a screen and so has no mount to hang off — the
+     share button in the canvas chrome is the one caller. A screen should still
+     use its own `onLibrary`; these are for everything outside #screen. */
+  _routeHooks: [],
+  _libHooks: [],
+  onRoute(fn) { this._routeHooks.push(fn); return () => { this._routeHooks = this._routeHooks.filter(f => f !== fn); }; },
+  onLibrary(fn) { this._libHooks.push(fn); return () => { this._libHooks = this._libHooks.filter(f => f !== fn); }; },
+  _fire(list, arg) {
+    for (const f of list.slice()) { try { f(arg); } catch (e) { Store.log('ui hook: ' + e); } }
   },
 
   /** Every mounted screen hears about workspace changes; the rail always does. */
@@ -177,6 +189,7 @@ const UI = {
     if (this._mounted && this._mounted.onLibrary) {
       try { this._mounted.onLibrary(); } catch (e) { Store.log('onLibrary: ' + e); }
     }
+    this._fire(this._libHooks);
   },
 };
 

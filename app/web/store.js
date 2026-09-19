@@ -68,6 +68,9 @@ const Store = {
   watchNote(path) { return this.call('note.watch', { path }); },
   /** Media goes into whichever package you name — a note has a media/ folder too. */
   writeMediaTo(path, base64, ext) { return this.call('media.write', { path, data: base64, ext }); },
+  /** One file back out of a package's media/ folder, for uploading to a share.
+   *  `{ data (base64), mime, bytes }`, or null when there is no such file. */
+  readMedia(path, name) { return this.call('media.read', { path, name }); },
 
   // ---------------------------------------------------------------- sharing
 
@@ -292,6 +295,9 @@ const Fallback = {
     all[np] = b; Fallback._put(all); return { path: np };
   },
   'media.write'({ data, ext }) { return { name: 'data:image/' + (ext === 'jpg' ? 'jpeg' : ext) + ';base64,' + data }; },
+  /* The fallback never writes a media file: `media.write` hands back a data URL
+     and the name IS the image, so there is nothing on disk to read back. */
+  'media.read'() { return null; },
 
   // ---------------------------------------------------------------- workspace
 

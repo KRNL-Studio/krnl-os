@@ -568,6 +568,30 @@ final class Shell: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNa
             if !fm.fileExists(atPath: file.path) { try data.write(to: file, options: .atomic) }
             return ["name": "\(digest).\(ext)"]
 
+        /* One media file back out, base64, so share.js can upload it.
+         *
+         * The page is sandboxed to the app bundle and reads images over the
+         * atlas-media scheme, which a fetch() cannot turn into bytes, so this is
+         * the only way a published board can carry its pictures. Deliberately
+         * narrow: a package inside the library, its own media/ folder, a name
+         * that is a hex digest with a raster extension, and nothing else — no
+         * traversal, no other folder, no SVG. */
+        case "media.read":
+            guard let url = (p["path"] as? String).flatMap({ Lib.inside($0) }),
+                  let name = p["name"] as? String else { throw Err.bad("bad media.read") }
+            let parts = name.split(separator: ".", maxSplits: 1, omittingEmptySubsequences: false)
+            let mimes = ["png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg",
+                         "gif": "image/gif", "webp": "image/webp"]
+            guard parts.count == 2,
+                  let mime = mimes[String(parts[1]).lowercased()],
+                  parts[0].count >= 16, parts[0].count <= 64,
+                  parts[0].allSatisfy({ $0.isHexDigit && !$0.isUppercase })
+            else { throw Err.bad("bad media name") }
+            let file = url.appendingPathComponent("media", isDirectory: true)
+                          .appendingPathComponent(name)
+            guard let data = try? Data(contentsOf: file) else { return NSNull() }
+            return ["data": data.base64EncodedString(), "mime": mime, "bytes": data.count]
+
         case "preview.write":
             guard let url = (p["path"] as? String).flatMap({ Lib.inside($0) }),
                   let b64 = p["data"] as? String, let data = Data(base64Encoded: b64) else { throw Err.bad("bad preview") }
