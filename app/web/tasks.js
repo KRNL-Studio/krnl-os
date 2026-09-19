@@ -814,6 +814,9 @@
 
     mount(el, params) {
       this.el = el;
+      /* mount() is handed an empty element, so every cached "already drawn this"
+         signature from the last time this screen was up is a lie. */
+      this.sideSig = '';
       el.innerHTML = `
         <header class="shead">
           <h1>Tasks</h1><span class="sub" id="tsub"></span>
@@ -1080,6 +1083,7 @@
     mount(el, params) {
       this.el = el;
       this.id = params && params.id;
+      this.headSig = this.refsSig = '';      // see the note in Tasks.mount
       const p = projectOf(this.id);
       if (!p) {
         el.innerHTML = `<header class="shead"><h1>Project</h1></header>
