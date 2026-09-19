@@ -50,6 +50,36 @@ const Store = {
   setTitle(text) { return this.call('title', { text }); },
   log(text) { return this.call('log', { text: String(text) }); },
 
+  // ---------------------------------------------------------------- workspace
+  //
+  // Projects, tasks and messages: one append-only log for the whole library,
+  // shared with the agents. work.js is the only thing above this that uses it.
+
+  readWork() { return this.call('work.read'); },
+  appendWork(lines) { return this.call('work.append', { lines }); },
+  /** `snapshot` is one whole JSONL line: the compacted log, complete. */
+  compactWork(snapshot) { return this.call('work.compact', { snapshot }); },
+
+  // ---------------------------------------------------------------- notes
+
+  createNote(parent, name, text) { return this.call('note.create', { parent: parent ?? null, name, text: text || '' }); },
+  readNote(path) { return this.call('note.read', { path }); },
+  saveNote(path, text) { return this.call('note.save', { path, text }); },
+  watchNote(path) { return this.call('note.watch', { path }); },
+  /** Media goes into whichever package you name — a note has a media/ folder too. */
+  writeMediaTo(path, base64, ext) { return this.call('media.write', { path, data: base64, ext }); },
+  /** One file back out of a package's media/ folder, for uploading to a share.
+   *  `{ data (base64), mime, bytes }`, or null when there is no such file. */
+  readMedia(path, name) { return this.call('media.read', { path, name }); },
+
+  // ---------------------------------------------------------------- sharing
+
+  shareConfig() { return this.call('share.config'); },
+  readShares() { return this.call('shares.read'); },
+  writeShares(data) { return this.call('shares.write', { data }); },
+  clipboard(text) { return this.call('clipboard.write', { text }); },
+  openURL(url) { return this.call('open.url', { url }); },
+
   // Derived, disposable, and kept beside the board so reopening does not have to
   // lay out every card again.
   readSidecar(name) { return this.call('sidecar.read', { path: this.path, name }); },
@@ -175,23 +205,52 @@ const Fallback = {
   _all() { try { return JSON.parse(localStorage.getItem('atlas.library') || '{}'); } catch { return {}; } },
   _put(all) { localStorage.setItem('atlas.library', JSON.stringify(all)); },
 
+  /* Paths are synthetic but behave like paths, extensions included: the rest of
+     the app tells a board from a note by the extension on its package, and a
+     fallback that dropped them would be a different app to test against. */
+  _unique(all, dir, name, ext) {
+    const at = n => (dir === '/' ? '' : dir) + '/' + n + (ext ? '.' + ext : '');
+    let path = at(name), n = 2;
+    while (all[path]) path = at(name + ' ' + n++);
+    return path;
+  },
+  _dirOf(path) { const i = path.lastIndexOf('/'); return i <= 0 ? '/' : path.slice(0, i); },
+  _nameOf(path) { return path.slice(path.lastIndexOf('/') + 1).replace(/\.(atlas|note)$/, ''); },
+  _entry(path, e) {
+    if (e.type === 'note') {
+      return { type: 'note', name: e.name, path,
+               modified: e.modified || Date.now(),
+               words: String(e.text || '').split(/\s+/).filter(Boolean).length };
+    }
+    let cards = 0;
+    try { cards = (JSON.parse(e.board || '{}').cards || []).length; } catch {}
+    return { type: 'board', id: e.id || '', name: e.name, path, cards,
+             modified: e.modified || Date.now(), hasPreview: false };
+  },
+
   'library.list'() {
     const all = Fallback._all();
-    const entries = Object.entries(all).map(([path, b]) => ({
-      type: 'board', id: b.id || '', name: b.name, path,
-      cards: (JSON.parse(b.board || '{}').cards || []).length,
-      modified: b.modified || Date.now(), hasPreview: false,
-    }));
-    return { root: '(browser)', entries };
+    const kids = dir => Object.entries(all)
+      .filter(([path]) => Fallback._dirOf(path) === dir)
+      .sort((a, b) => (a[0] < b[0] ? -1 : 1))
+      .map(([path, e]) => e.type === 'folder'
+        ? { type: 'folder', name: e.name, path, children: kids(path) }
+        : Fallback._entry(path, e));
+    return { root: '(browser)', entries: kids('/') };
   },
-  'folder.create'({ name }) { return { path: '/' + name }; },
-  'board.create'({ name, board }) {
+  'folder.create'({ parent, name }) {
     const all = Fallback._all();
-    let path = '/' + (name || 'Untitled board'), n = 2;
-    while (all[path]) path = '/' + name + ' ' + n++;
-    all[path] = { name, board, history: '', modified: Date.now() };
+    const path = Fallback._unique(all, parent || '/', name || 'New folder', '');
+    all[path] = { type: 'folder', name: Fallback._nameOf(path), modified: Date.now() };
     Fallback._put(all);
-    return { path, name };
+    return { path };
+  },
+  'board.create'({ parent, name, board }) {
+    const all = Fallback._all();
+    const path = Fallback._unique(all, parent || '/', name || 'Untitled board', 'atlas');
+    all[path] = { type: 'board', name: Fallback._nameOf(path), board, history: '', modified: Date.now() };
+    Fallback._put(all);
+    return { path, name: all[path].name };
   },
   'board.read'({ path }) {
     const b = Fallback._all()[path];
@@ -200,32 +259,91 @@ const Fallback = {
   },
   'board.save'({ path, board }) {
     const all = Fallback._all();
-    if (!all[path]) all[path] = { name: path.slice(1), history: '' };
+    if (!all[path]) all[path] = { type: 'board', name: Fallback._nameOf(path), history: '' };
     all[path].board = board; all[path].modified = Date.now();
     Fallback._put(all); return true;
   },
   'history.append'({ path, lines }) {
     const all = Fallback._all();
-    if (!all[path]) all[path] = { name: path.slice(1), board: 'null', history: '' };
+    if (!all[path]) all[path] = { type: 'board', name: Fallback._nameOf(path), board: 'null', history: '' };
     all[path].history = (all[path].history || '') + lines.join('\n') + '\n';
     Fallback._put(all); return true;
   },
   'board.rename'({ path, name }) {
     const all = Fallback._all(); const b = all[path]; if (!b) return { path, name };
-    delete all[path]; const np = '/' + name; b.name = name; all[np] = b;
-    Fallback._put(all); return { path: np, name };
+    const ext = (path.match(/\.(atlas|note)$/) || [, ''])[1];
+    delete all[path];
+    const np = Fallback._unique(all, Fallback._dirOf(path), name, ext);
+    b.name = Fallback._nameOf(np); all[np] = b;
+    Fallback._put(all); return { path: np, name: b.name };
   },
   'board.duplicate'({ path }) {
     const all = Fallback._all(); const b = all[path]; if (!b) return { path };
-    const np = path + ' copy';
-    all[np] = { ...b, name: b.name + ' copy', modified: Date.now() };
+    const ext = (path.match(/\.(atlas|note)$/) || [, ''])[1];
+    const np = Fallback._unique(all, Fallback._dirOf(path), b.name + ' copy', ext);
+    all[np] = { ...b, name: Fallback._nameOf(np), modified: Date.now() };
     Fallback._put(all); return { path: np, name: all[np].name };
   },
   'board.trash'({ path }) {
     const all = Fallback._all(); delete all[path]; Fallback._put(all); return { restore: null };
   },
-  'board.move'({ path }) { return { path }; },
+  'board.move'({ path, parent }) {
+    const all = Fallback._all(); const b = all[path]; if (!b) return { path };
+    const ext = (path.match(/\.(atlas|note)$/) || [, ''])[1];
+    delete all[path];
+    const np = Fallback._unique(all, parent || '/', b.name, ext);
+    all[np] = b; Fallback._put(all); return { path: np };
+  },
   'media.write'({ data, ext }) { return { name: 'data:image/' + (ext === 'jpg' ? 'jpeg' : ext) + ';base64,' + data }; },
+  /* The fallback never writes a media file: `media.write` hands back a data URL
+     and the name IS the image, so there is nothing on disk to read back. */
+  'media.read'() { return null; },
+
+  // ---------------------------------------------------------------- workspace
+
+  'work.read'() { return { text: localStorage.getItem('atlas.work') || '' }; },
+  'work.append'({ lines }) {
+    if (!lines || !lines.length) return true;
+    localStorage.setItem('atlas.work', (localStorage.getItem('atlas.work') || '') + lines.join('\n') + '\n');
+    return true;
+  },
+  'work.compact'({ snapshot }) {
+    localStorage.setItem('atlas.work', snapshot.endsWith('\n') ? snapshot : snapshot + '\n');
+    return true;
+  },
+
+  // ---------------------------------------------------------------- notes
+
+  'note.create'({ parent, name, text }) {
+    const all = Fallback._all();
+    const path = Fallback._unique(all, parent || '/', name || 'Untitled note', 'note');
+    all[path] = { type: 'note', name: Fallback._nameOf(path), text: text || '', modified: Date.now() };
+    Fallback._put(all);
+    return { path, name: all[path].name };
+  },
+  'note.read'({ path }) {
+    const n = Fallback._all()[path];
+    return { path, name: n ? n.name : Fallback._nameOf(path),
+             text: n ? (n.text || '') : '', modified: n?.modified || Date.now() };
+  },
+  'note.save'({ path, text }) {
+    const all = Fallback._all();
+    if (!all[path]) all[path] = { type: 'note', name: Fallback._nameOf(path) };
+    all[path].type = 'note'; all[path].text = text; all[path].modified = Date.now();
+    Fallback._put(all); return true;
+  },
+  'note.watch'() { return true; },
+
+  // ---------------------------------------------------------------- sharing
+  //
+  // No endpoint in the browser unless one was put there by hand, which is how a
+  // share can be developed without a Mac build.
+
+  'share.config'() { return localStorage.getItem('atlas.share') || null; },
+  'shares.read'() { return localStorage.getItem('atlas.shares') || '[]'; },
+  'shares.write'({ data }) { localStorage.setItem('atlas.shares', data); return true; },
+  'clipboard.write'({ text }) { try { navigator.clipboard?.writeText(text); } catch {} return true; },
+  'open.url'({ url }) { if (/^https?:/i.test(url)) window.open(url, '_blank', 'noopener'); return true; },
   'settings.read'() { return localStorage.getItem('atlas.settings') || '{}'; },
   'settings.write'({ data }) { localStorage.setItem('atlas.settings', data); return true; },
   'watch'() { return true; },
@@ -234,11 +352,17 @@ const Fallback = {
   'sidecar.read'({ name }) { return localStorage.getItem('atlas.sidecar.' + name) || ''; },
   'sidecar.write'({ name, data }) { localStorage.setItem('atlas.sidecar.' + name, data); return true; },
   'library.index'() {
-    return Object.entries(Fallback._all()).map(([path, b]) => {
-      let obj = {}; try { obj = JSON.parse(b.board || '{}'); } catch {}
-      return { id: obj.id || '', name: b.name, path, folder: '', links: [],
-               text: JSON.stringify(obj).toLowerCase() };
-    });
+    return Object.entries(Fallback._all())
+      .filter(([, e]) => e.type !== 'folder')
+      .map(([path, e]) => {
+        if (e.type === 'note') {
+          return { kind: 'note', id: '', name: e.name, path, folder: Fallback._dirOf(path), links: [],
+                   text: (e.name + '\n' + (e.text || '')).toLowerCase() };
+        }
+        let obj = {}; try { obj = JSON.parse(e.board || '{}'); } catch {}
+        return { kind: 'board', id: obj.id || '', name: e.name, path, folder: Fallback._dirOf(path), links: [],
+                 text: JSON.stringify(obj).toLowerCase() };
+      });
   },
   'widget.write'({ name }) { return { name }; },
   'link.preview'({ url }) { try { const u = new URL(url); return { title: u.hostname + u.pathname, description: '', host: u.hostname, url }; } catch { return { title: url, description: '', host: '', url }; } },

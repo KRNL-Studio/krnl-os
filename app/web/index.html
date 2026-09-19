@@ -4,11 +4,24 @@
 <meta charset="utf-8">
 <title>Atlas</title>
 <link rel="stylesheet" href="style.css">
+<link rel="stylesheet" href="workspace.css">
+<link rel="stylesheet" href="home.css">
+<link rel="stylesheet" href="tasks.css">
+<link rel="stylesheet" href="messages.css">
+<link rel="stylesheet" href="notes.css">
+<link rel="stylesheet" href="share.css">
 </head>
 <body>
 
 <div id="grain"></div>
 <div id="vignette"></div>
+
+<!-- The five places, then the projects. Always there except while presenting. -->
+<nav id="rail"></nav>
+
+<!-- Every screen mounts here. The canvas below is shown only on a board route. -->
+<main id="screen"></main>
+
 <div id="stage">
   <div id="dots"></div>
   <div id="viewport">
@@ -55,22 +68,45 @@
 <div id="presentbar"></div>
 <div id="hint"></div>
 
-<!-- The library: everything at once, with search and management. -->
-<div id="library">
-  <div id="libpanel">
-    <header>
-      <input id="libSearch" placeholder="Search boards…" autocomplete="off" spellcheck="false">
-      <button class="b" id="libFolder">New folder</button>
-      <button class="b primary" id="libNew">New board</button>
-      <button class="b ico" id="libClose" title="Close">✕</button>
-    </header>
-    <div id="libBody"></div>
+<!-- Go to anything: boards, notes, projects, tasks, commands. -->
+<div id="palette" hidden>
+  <div class="palbox">
+    <input placeholder="Go to anything…" autocomplete="off" spellcheck="false">
+    <div id="palettelist"></div>
   </div>
 </div>
 
+<!-- One field. Plain text is a task; ⇥ makes it a note. -->
+<div id="capture" hidden data-mode="task">
+  <div class="capbox">
+    <textarea rows="2" spellcheck="false"></textarea>
+    <div class="capfoot">
+      <button class="capmode" title="Switch between a task and a note (⇥)">Task</button>
+      <div class="capbits"></div>
+      <div class="caphint"><kbd>↩</kbd> save <kbd>⇧↩</kbd> keep going <kbd>⇥</kbd> note</div>
+    </div>
+  </div>
+</div>
+
+<div id="popover" hidden></div>
+<div id="modal" hidden></div>
+<div id="toasts"></div>
+
 <script src="store.js"></script>
 <script src="themes.js"></script>
+<script src="work-core.js"></script>
+<script src="work.js"></script>
+<script src="ui.js"></script>
+<script src="sync.js"></script>
 <script src="app.js"></script>
 <script src="present.js"></script>
+<!-- One file per screen. A file that is not there yet 404s, the browser fires
+     onerror on the tag and moves on, and the route falls back to a placeholder
+     until the screen lands. Nothing else is affected. -->
+<script src="home.js"></script>
+<script src="tasks.js"></script>
+<script src="messages.js"></script>
+<script src="notes.js"></script>
+<script src="share.js"></script>
 </body>
 </html>

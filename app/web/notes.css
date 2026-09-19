@@ -1,0 +1,309 @@
+/* Atlas — notes.
+ *
+ * Two panes that fill the window: the library on the left, the page you are
+ * writing on the right. The right pane is a reading surface before it is a UI,
+ * so almost everything here is about measure, leading and the vertical rhythm
+ * between blocks — the things that decide whether a screenful of text is
+ * something you want to stay in.
+ *
+ * No literal colour, radius or font. Only var() off a theme token, exactly as
+ * workspace.css requires, so all four themes get a page that looks made for
+ * them rather than tinted.
+ */
+
+:root {
+  --n-measure: 70ch;          /* a comfortable line, and the only width here */
+  --n-lead: 1.65;             /* body leading */
+  --n-gap: 0.85em;            /* the space between two blocks */
+}
+
+/* The screen is the window. #screen's own padding and scrolling are handed to
+   the two panes, which scroll independently — a long note must not scroll the
+   list of notes away. */
+#screen[data-screen="notes"],
+#screen[data-screen="note"] { padding: 0; overflow: hidden; }
+
+.nwrap {
+  height: 100%;
+  display: grid;
+  grid-template-columns: minmax(250px, 320px) 1fr;
+}
+
+/* ---------------------------------------------------------------- the list */
+
+.nside {
+  min-width: 0; height: 100%;
+  display: flex; flex-direction: column;
+  border-right: var(--border) solid var(--rule);
+  background: var(--paper);
+}
+.nsidehead {
+  padding: 34px 14px 10px;
+  display: flex; flex-direction: column; gap: 8px;
+}
+.nsidehead .nsearch { width: 100%; }
+.nsidehead .nnew { width: 100%; height: 32px; }
+.nfolders { padding: 0 14px; }
+.nfolders .chips { margin-bottom: 10px; }
+
+.nlist { flex: 1; overflow-y: auto; overscroll-behavior: contain; padding: 0 8px 20px; }
+.nlist::-webkit-scrollbar { width: 9px; }
+.nlist::-webkit-scrollbar-thumb {
+  background: var(--hover-2); border-radius: var(--r-ctrl);
+  border: 3px solid transparent; background-clip: padding-box;
+}
+
+.nrow { cursor: default; align-items: flex-start; }
+.nrow .rmain { font-weight: 600; font-size: 13.5px; }
+.nrow .rsub { font-size: 12px; }
+.nrow .npreview {
+  font-style: normal; display: block;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+  max-width: 100%;
+}
+.nrow .rend { align-self: flex-start; padding-top: 1px; }
+
+/* ---------------------------------------------------------------- the page */
+
+.nmain {
+  min-width: 0; height: 100%;
+  display: flex; flex-direction: column;
+  position: relative;
+  overflow: hidden;
+}
+
+.nhead {
+  display: flex; align-items: center; gap: 8px;
+  padding: 26px 30px 8px;
+  flex: none;
+}
+.nhead .nback { display: none; }
+.nacts { margin-left: auto; display: flex; align-items: center; gap: 7px; }
+
+/* The title is the package name. It is the biggest thing on the page because
+   it is the thing you name before you have written anything. */
+.ntitle {
+  flex: 1; min-width: 0;
+  border: 0; background: none; outline: none; padding: 2px 0;
+  font-family: inherit;
+  font-size: 25px; font-weight: 700; letter-spacing: -.012em; line-height: 1.2;
+  color: var(--ink);
+  -webkit-user-select: text; user-select: text;
+}
+.ntitle::placeholder { color: var(--ink-3); }
+.ntitle:focus { border-bottom: var(--border) solid var(--accent); }
+
+/* A change on disk while you were writing. Quiet, and never automatic. */
+.nbar {
+  margin: 0 30px 6px; padding: 7px 11px;
+  display: flex; align-items: center; gap: 12px;
+  border: var(--border) solid var(--rule);
+  border-radius: var(--r-ctrl);
+  background: var(--paper-2);
+  font-size: 12.5px; color: var(--ink-2);
+}
+.nbar[hidden] { display: none; }
+.nbaracts { margin-left: auto; display: flex; gap: 6px; }
+
+.nfoot {
+  flex: none; display: flex; justify-content: flex-end; gap: 14px;
+  padding: 6px 30px 12px;
+  font-size: 11.5px; color: var(--ink-3);
+  font-variant-numeric: tabular-nums;
+  -webkit-user-select: none; user-select: none;
+}
+
+/* ---------------------------------------------------------------- the editor
+ *
+ * One editing host. Every child is a block and every block is styled here; the
+ * editor sets no colour of its own, so pasted text cannot arrive wearing
+ * somebody else's.
+ */
+
+.ned {
+  flex: 1; overflow-y: auto; overscroll-behavior: contain;
+  padding: 6px 30px 45vh;              /* room to write past the fold */
+  outline: none;
+  -webkit-user-select: text; user-select: text;
+  font-family: var(--font-sans);
+  font-size: 16.5px; line-height: var(--n-lead); color: var(--ink);
+  -webkit-font-smoothing: antialiased;
+  caret-color: var(--accent);
+  word-wrap: break-word;
+}
+.ned::-webkit-scrollbar { width: 10px; }
+.ned::-webkit-scrollbar-thumb {
+  background: var(--hover-2); border-radius: var(--r-ctrl);
+  border: 3px solid transparent; background-clip: padding-box;
+}
+
+/* Two themes set their body text in a serif; a page of prose should follow
+   them rather than stay on the interface font. */
+:root[data-theme="paper"] .ned,
+:root[data-theme="editorial"] .ned { font-family: var(--font-serif); font-size: 17.5px; }
+
+.ned > .nb {
+  max-width: var(--n-measure);
+  margin: var(--n-gap) 0;
+  position: relative;
+}
+
+/* No `content-visibility: auto` here, and that is a decision rather than an
+   omission. In a 5,000-line note it takes Blink's keystroke from 15.6ms to
+   0.1ms — and Safari's from 2.0ms to 146ms, measured. WebKit lays this out
+   well already and the "optimisation" is a catastrophe in the engine we ship.
+   Anyone tempted to add it back: measure in Safari first. */
+.ned > .nb:first-child { margin-top: 0; }
+
+/* Headings have presence: size, weight, and more air above than below, so they
+   belong to what follows them. */
+.ned > h1, .ned > h2, .ned > h3 {
+  font-weight: 750; letter-spacing: -.012em; line-height: 1.22;
+  margin-top: 1.5em; margin-bottom: .45em;
+}
+.ned > h1 { font-size: 1.62em; }
+.ned > h2 { font-size: 1.32em; }
+.ned > h3 { font-size: 1.12em; color: var(--ink-2); }
+.ned > h1:first-child, .ned > h2:first-child, .ned > h3:first-child { margin-top: 0; }
+
+.ned > blockquote {
+  padding-left: 1em;
+  border-left: 3px solid var(--accent-soft);
+  color: var(--ink-2);
+  font-style: italic;
+}
+:root[data-theme="editorial"] .ned > blockquote,
+:root[data-theme="paper"] .ned > blockquote { font-size: 1.04em; }
+
+.ned > pre {
+  font: 13.5px/1.55 var(--font-mono);
+  background: var(--paper-2);
+  border: var(--border) solid var(--rule-2);
+  border-radius: var(--r-ctrl);
+  padding: 11px 13px;
+  white-space: pre-wrap; word-break: break-word;
+  color: var(--ink);
+  tab-size: 2;
+}
+.ned > pre[data-lang]::before {
+  content: attr(data-lang);
+  float: right; margin: -3px -4px 0 8px;
+  font: 10px var(--font-mono); letter-spacing: .06em; text-transform: uppercase;
+  color: var(--ink-3);
+  -webkit-user-select: none; user-select: none;
+}
+
+.ned > div[data-t="hr"] { padding: .35em 0; }
+.ned > div[data-t="hr"] hr {
+  border: 0; border-top: var(--border) solid var(--rule);
+  margin: 0;
+}
+
+.ned > figure { margin-left: 0; margin-right: 0; }
+.ned > figure img {
+  max-width: 100%; display: block;
+  border-radius: var(--r-card);
+  border: var(--border) solid var(--rule-2);
+}
+.ned > figure figcaption {
+  margin-top: 5px; font-size: 12px; color: var(--ink-3);
+}
+
+/* --------------------------------------------------------------- list items
+ *
+ * Every list item is one block element at the top level, with its marker drawn
+ * outside the text column. Nothing but text lives in the editable flow, so the
+ * caret can never get stuck behind a bullet.
+ */
+
+.ned > .li {
+  padding-left: 1.5em;
+  margin: .2em 0;
+}
+.ned > .li[data-i="1"] { padding-left: 3.1em; }
+.ned > .li + .li { margin-top: .12em; }
+
+.ned > .li[data-k="bullet"]::before {
+  content: '•';
+  position: absolute; left: .45em; top: 0;
+  color: var(--ink-3);
+  -webkit-user-select: none; user-select: none;
+}
+.ned > .li[data-k="bullet"][data-i="1"]::before { left: 2.05em; content: '◦'; }
+
+.ned > .li[data-k="number"]::before {
+  content: attr(data-n) '.';
+  position: absolute; left: 0; top: 0; width: 1.25em;
+  text-align: right;
+  color: var(--ink-3); font-variant-numeric: tabular-nums;
+  -webkit-user-select: none; user-select: none;
+}
+.ned > .li[data-k="number"][data-i="1"]::before { left: 1.6em; }
+
+/* The checkbox is a real target and absolutely positioned, so it is next to
+   the text without being in it. */
+.ned > .li[data-k="check"] { padding-left: 1.75em; }
+.ned > .li[data-k="check"][data-i="1"] { padding-left: 3.35em; }
+.ned .ck {
+  position: absolute; left: .1em; top: .28em;
+  width: 16px; height: 16px;
+  border: var(--border) solid var(--ink-3);
+  border-radius: var(--r-ctrl);
+  display: block; cursor: default;
+  transition: background var(--t-in) linear, border-color var(--t-in) linear;
+  -webkit-user-select: none; user-select: none;
+}
+.ned > .li[data-i="1"] .ck { left: 1.7em; }
+.ned .ck:hover { border-color: var(--ink); }
+.ned > .li[data-c="1"] .ck { background: var(--accent); border-color: var(--accent); }
+.ned > .li[data-c="1"] .ck::after {
+  content: '✓';
+  position: absolute; inset: 0;
+  display: flex; align-items: center; justify-content: center;
+  font-size: 11px; line-height: 1; color: var(--paper);
+}
+.ned > .li[data-c="1"] { color: var(--ink-3); text-decoration: line-through; text-decoration-color: var(--rule); }
+
+/* ---------------------------------------------------------------- inline */
+
+.ned strong { font-weight: 750; }
+.ned em { font-style: italic; }
+.ned code {
+  font: .875em/1.4 var(--font-mono);
+  background: var(--hover);
+  border-radius: var(--r-ctrl);
+  padding: .1em .32em;
+}
+.ned .nlink {
+  color: var(--accent);
+  text-decoration: underline;
+  text-underline-offset: 2px;
+  text-decoration-thickness: 1px;
+  cursor: text;
+}
+.ned .nimg { max-width: 100%; vertical-align: text-bottom; }
+
+/* An empty document says so, once, and the line goes the moment a key is
+   pressed — it is drawn, not typed, so it can never end up in the file. */
+.ned > p[data-t="p"]:first-child:last-child:has(> br:only-child)::before {
+  content: 'Start writing…';
+  position: absolute; left: 0; top: 0;
+  color: var(--ink-3);
+  pointer-events: none;
+  -webkit-user-select: none; user-select: none;
+}
+
+/* ---------------------------------------------------------------- narrow
+ *
+ * Under 900px there is only room for one pane, so the list and the page take
+ * turns and the back arrow appears.
+ */
+
+@media (max-width: 900px) {
+  .nwrap { grid-template-columns: 1fr; }
+  .nwrap[data-pane="note"] .nside { display: none; }
+  .nwrap[data-pane="list"] .nmain { display: none; }
+  .nhead .nback { display: flex; }
+  .nhead, .ned, .nfoot, .nbar { padding-left: 18px; padding-right: 18px; }
+  .nbar { margin-left: 18px; margin-right: 18px; }
+}

@@ -34,7 +34,7 @@ swiftc \
   -target arm64-apple-macos14.0 \
   -sdk "$SDK" \
   -O \
-  -framework AppKit -framework WebKit -framework CryptoKit \
+  -framework AppKit -framework WebKit -framework CryptoKit -framework Carbon \
   -o "$APP/Contents/MacOS/Atlas" \
   shell/main.swift
 
@@ -111,6 +111,10 @@ if [ "${1:-}" = "install" ]; then
   mkdir -p "$SUPPORT/mcp"
   cp mcp/server.mjs "$SUPPORT/mcp/server.mjs"
   chmod +x "$SUPPORT/mcp/server.mjs"
+  # The app and the agents must agree on what an event means, so they run the
+  # same file. It travels with the server rather than being read out of the app
+  # bundle, which is a path the server has no business knowing.
+  cp web/work-core.js "$SUPPORT/mcp/work-core.js"
   echo "agent server: $SUPPORT/mcp/server.mjs"
 
   # Put it back the way we found it, so an update does not leave the app closed.

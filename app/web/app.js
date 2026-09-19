@@ -176,30 +176,19 @@ function allCmps(card, list = card.components, depth = 0, out = []) {
   return out;
 }
 
+/* A new board is one empty card with the caret already in it.
+ *
+ * It used to be five cards of explanatory furniture — a title reading "A board
+ * about something", a card explaining what a card is, a quote, an empty image —
+ * so the first thing anyone did with a new board was delete all of it. A demo is
+ * documentation, and documentation belongs in the panel that is already saying
+ * "click a card, then click again inside it", not in someone's file. Opening a
+ * board should be the same gesture as opening a notebook: you are writing. */
 function starterBoard() {
-  const a = newCard({ x: 60, y: 60, chrome: { background: false, border: false, fill: 'white' },
-    width: { mode: 'hug' },
-    components: [{ ...newComponent('headline'), kind: 'title', text: 'A board about something' }] });
-  const b = newCard({ x: 60, y: 170, components: [
-    { ...newComponent('headline'), text: 'One card, many parts' },
-    { ...newComponent('text'), text: 'A card holds components. Whether it shows a background or a border is a property of the card, not a different kind of thing.' },
-    { ...newComponent('bullets'), items: ['Headlines and text', 'Bullet lists like this', 'Images, code and links'] },
-  ]});
-  const c = newCard({ x: 60, y: 520, chrome: { background: true, border: false, fill: 'butter' },
-    components: [
-      { ...newComponent('text'), text: 'This is the step everyone skips.' },
-      newComponent('accordion'),
-    ]});
-  const d = newCard({ x: 500, y: 170, components: [
-    newComponent('image'),
-    { ...newComponent('text'), text: 'Screenshots drop straight in.', tone: 'soft' },
-  ]});
-  const e = newCard({ x: 500, y: 520, chrome: { background: true, border: false, fill: 'ink' },
-    components: [{ ...newComponent('headline'), text: 'If you cannot cite it, you cannot claim it.' }] });
   return {
     id: nid('b'), name: 'Untitled board', theme: 'brutalist',
-    links: [], arrows: [{ id: nid('a'), from: { cardId: b.id }, to: { cardId: c.id } }],
-    cards: [a, b, c, d, e],
+    links: [], arrows: [],
+    cards: [newCard({ x: 0, y: 0, components: [{ ...newComponent('text'), text: '' }] })],
   };
 }
 
@@ -282,6 +271,10 @@ const Atlas = {
   undo() {
     const e = this.log.pop();
     if (!e) return false;
+    /* Half-typed text belongs to the state being undone. Left noted, it was
+       written straight back the moment the caret left the card, so undoing while
+       still in the sentence you were writing appeared to do nothing at all. */
+    pending = null;
     const back = OPS[e.inverse.type](this, e.inverse);
     this.redoStack.push({ label: e.label, inverse: back, time: Date.now() });
     // An undo is itself an operation in the record. Nothing is ever erased from
@@ -296,6 +289,7 @@ const Atlas = {
   redo() {
     const e = this.redoStack.pop();
     if (!e) return false;
+    pending = null;                       // as undo, for the same reason
     const back = OPS[e.inverse.type](this, e.inverse);
     this.log.push({ label: e.label, inverse: back, time: Date.now() });
     Store.appendHistory({ t: Date.now(), by: 'user', label: 'Redo ' + e.label, op: e.inverse, inv: back });
@@ -310,10 +304,10 @@ const Atlas = {
 
   /** An agent asked for a particular board. */
   async openPath(target) {
-    if (!target || target === Store.path) return;
-    await refreshLibrary();
-    await openBoard(target);
-    flash('Opened by an agent');
+    if (!target) return;
+    await UI.refresh();
+    UI.go('board', { path: target });
+    UI.toast('Opened by an agent');
   },
 
   /** An agent appended to history.jsonl underneath us. Replay only what is new. */
@@ -348,8 +342,33 @@ const Atlas = {
 
   reset() { newBoard(null); },
 
-  menu(cmd) { MENU[cmd]?.(); },
+  /* Menu commands all arrive here, and most of them are about a board. The menu
+     bar takes a key equivalent before the page ever sees it. Text editors keep
+     their own Undo/Redo; with no editor focused, canvas commands require a
+     board. "Tidy Board" with no board open is worth saying out loud. */
+  menu(cmd) {
+    // Native menu equivalents arrive before the page's key handler. Keep text
+    // editing in the focused editor instead of changing the underlying board
+    // (or silently ignoring Undo on a note, task title, or message draft).
+    const focused = document.activeElement;
+    if ((cmd === 'undo' || cmd === 'redo') && focused &&
+        (focused.isContentEditable || /^(INPUT|TEXTAREA)$/.test(focused.tagName))) {
+      document.execCommand(cmd);
+      return;
+    }
+    if (BOARD_ONLY.has(cmd) && !onBoard()) {
+      if (!QUIET.has(cmd)) UI.toast('Open a board first');
+      return;
+    }
+    MENU[cmd]?.();
+  },
 };
+
+const onBoard = () => UI.route.name === 'board' && !!Atlas.board;
+const BOARD_ONLY = new Set(['undo', 'redo', 'delete', 'deleteCard', 'duplicate', 'newCard',
+  'present', 'tidy', 'arrange', 'fit', 'zoomIn', 'zoomOut', 'zoom100', 'toggleSide',
+  'toggleFlow', 'togglePush', 'toggleWrap', 'resetType', 'clearOverrides', 'newWidget', 'reveal']);
+const QUIET = new Set(['undo', 'redo', 'delete', 'deleteCard']);
 
 const LABELS = {
   setChrome: 'Card style', moveCard: 'Move card', resizeCard: 'Resize card',
@@ -442,27 +461,54 @@ const OPS = {
     return { type: 'patchComponent', cardId: op.cardId, cmpId: op.cmpId, patch: before };
   },
   createCard(A, op) {
-    (op.parentId ? A.card(op.parentId).children : A.board.cards).push(op.card);
-    if (op.arrows?.length) { A.board.arrows = (A.board.arrows || []).concat(op.arrows); }
+    const list = op.parentId ? A.card(op.parentId)?.children : A.board.cards;
+    if (!list) return { type: 'noop' };
+    // Where it goes, not simply last. Undoing a delete has to give back the
+    // board that was there, and a board holding the same cards in a different
+    // order is a different board — it draws in a different order, it saves to a
+    // different file, and a second undo on top of it no longer lines up.
+    const at = op.index == null ? list.length : Math.max(0, Math.min(op.index, list.length));
+    list.splice(at, 0, op.card);
+    if (op.arrows?.length) {
+      const arrows = A.board.arrows = A.board.arrows || [];
+      for (const a of op.arrows) {
+        // History written before an arrow carried its place holds bare arrows.
+        if (a && a.arrow) arrows.splice(Math.max(0, Math.min(a.index, arrows.length)), 0, a.arrow);
+        else arrows.push(a);
+      }
+    }
     A.sel = { cardId: op.card.id, cmpId: null };
     return { type: 'deleteCard', cardId: op.card.id };
   },
   deleteCard(A, op) {
     const f = A.find(op.cardId);
     if (!f) return { type: 'noop' };
-    const i = f.list.indexOf(f.card);
-    f.list.splice(i, 1);
-    // An arrow to nowhere is worse than no arrow. Carry them in the inverse so
-    // undo restores the connections too.
-    const orphaned = (A.board.arrows || []).filter(a => a.from.cardId === op.cardId || a.to.cardId === op.cardId);
-    A.board.arrows = (A.board.arrows || []).filter(a => !orphaned.includes(a));
-    if (orphaned.length) op._orphaned = orphaned;
+    const index = f.list.indexOf(f.card);
+    f.list.splice(index, 1);
+    /* An arrow to nowhere is worse than no arrow. Carry them in the inverse,
+       each with the place it held, so undo gives back the connections and gives
+       them back where they were. The inverse is the only record of any of this:
+       writing it onto the op, which is what this did, meant the op had to be the
+       same object on the way back — which it is not when it comes off disk. */
+    const arrows = A.board.arrows || [];
+    const orphaned = [];
+    for (let i = arrows.length - 1; i >= 0; i--) {
+      const a = arrows[i];
+      if (a.from.cardId === op.cardId || a.to.cardId === op.cardId) {
+        orphaned.unshift({ index: i, arrow: a });
+        arrows.splice(i, 1);
+      }
+    }
+    A.board.arrows = arrows;
     if (A.sel.cardId === op.cardId) A.sel = { cardId: null, cmpId: null };
-    return { type: 'createCard', parentId: f.parent?.id ?? null, card: f.card, arrows: op._orphaned || [] };
+    return { type: 'createCard', parentId: f.parent?.id ?? null, index, card: f.card, arrows: orphaned };
   },
   createArrow(A, op) {
-    A.board.arrows = A.board.arrows || [];
-    A.board.arrows.push(op.arrow);
+    const list = A.board.arrows = A.board.arrows || [];
+    // Its place, as with a card: undoing a removal has to give back the board
+    // that was there, not one holding the same arrows in a different order.
+    const at = op.index == null ? list.length : Math.max(0, Math.min(op.index, list.length));
+    list.splice(at, 0, op.arrow);
     return { type: 'deleteArrow', arrowId: op.arrow.id };
   },
   deleteArrow(A, op) {
@@ -471,7 +517,7 @@ const OPS = {
     if (i < 0) return { type: 'noop' };
     const [gone] = list.splice(i, 1);
     if (A.sel.arrowId === op.arrowId) A.sel.arrowId = null;
-    return { type: 'createArrow', arrow: gone };
+    return { type: 'createArrow', index: i, arrow: gone };
   },
   setTheme(A, op) {
     const before = A.board.theme;
@@ -506,7 +552,18 @@ function hydrateHistory(text) {
   Atlas.redoStack = [];
 }
 
+/* Which open is the current one.
+ *
+ * Opening a board waits on the shell twice — once to flush the board being left,
+ * once to read the new one — and nothing stops a second board being asked for in
+ * between. Whichever read finished last used to win and set `Store.path`, so
+ * picking two boards quickly out of ⌘K could leave the path of one and the cards
+ * of the other, and the next save wrote one board's contents over the other's
+ * file. An open that has been overtaken now stops instead. */
+let openSeq = 0;
+
 async function openBoard(path) {
+  const mine = ++openSeq;
   await Store.flushAll();
   let r;
   try {
@@ -517,6 +574,7 @@ async function openBoard(path) {
     Store.log?.('openBoard failed for ' + path + ': ' + (e?.message || e));
     return;
   }
+  if (mine !== openSeq) return;          // another board was asked for while we read
   let board = null;
   try { board = JSON.parse(r.board); } catch {}
   if (!board || !Array.isArray(board.cards)) board = starterBoard();
@@ -530,6 +588,9 @@ async function openBoard(path) {
   Store.path = r.path;
   Store.name = r.name;
   Atlas.board = board;
+  // Routes are geometry belonging to the board that has just left. Kept, they
+  // are a set of stale answers under the new board's arrow ids.
+  forgetRoutes();
   await loadSizes();
   Atlas.sel = { cardId: null, cmpId: null };
   hydrateHistory(r.history);
@@ -552,15 +613,54 @@ async function openBoard(path) {
   Store.writeSettings({ ...settings, lastBoard: r.path });
   settings.lastBoard = r.path;
   camera.fit();
+  // A board made a moment ago is a board you are about to write in.
+  if (typeOnOpen === r.path) { typeOnOpen = null; typeIn(board.cards[0]?.id); }
 }
+
+/* A board asked for by name, so `openBoard` knows to hand it the caret rather
+   than leaving someone looking at an empty card wondering where to click. */
+let typeOnOpen = null;
 
 async function newBoard(parent) {
   await Store.flushAll();
   const board = starterBoard();
   const r = await Store.createBoard(parent ?? null, board.name, board);
-  await openBoard(r.path);
-  flash('New board');
+  typeOnOpen = r.path;
+  await UI.refresh();
+  UI.go('board', { path: r.path });
+  UI.toast('New board');
 }
+
+/* The canvas is a screen like any other.
+ *
+ * It does not draw into #screen — it has its own fixed stage underneath, and the
+ * route decides whether that stage is on show. What this registration buys is
+ * that everything else can say `UI.go('board', { path })` and not know any of
+ * that, and that leaving a board flushes it exactly once, here. */
+UI.register('board', {
+  title: () => Store.name,
+  mount(el, params) {
+    const path = params.path || Store.path || settings.lastBoard;
+    if (!path) {
+      // Nothing to open. Say so once, on the library, rather than an empty canvas.
+      queueMicrotask(() => { UI.go('boards'); UI.toast('No board open yet'); });
+      return;
+    }
+    if (path !== Store.path) { openBoard(path); return; }
+    // Coming back to the board that is already loaded. It was not on screen, so
+    // nothing has been measured against a real viewport since it left.
+    pendingReflow = true;
+    Atlas.emit();
+    camera.apply();
+    Store.setTitle(Store.name);
+  },
+  unmount() {
+    // Same promise as switching boards: what you typed is on disk before the
+    // board leaves the screen.
+    Store.flushAll();
+    if (Present.on) Present.stop();
+  },
+});
 
 // ---------------------------------------------------------------- geometry
 
@@ -1204,7 +1304,7 @@ function componentHTML(k, selected, selectedId, editable = false) {
         <div class="linkbody"><b>${esc(k.title)}</b>${k.description ? `<em>${esc(k.description.slice(0, 120))}</em>` : ''}<span>${esc(k.host)}</span></div>
         ${grip}</div>`;
     case 'board': {
-      const target = k.boardId ? boardIndex.find(b => b.id === k.boardId) : null;
+      const target = k.boardId ? UI.lib.index.find(b => b.id === k.boardId) : null;
       return `<div ${attr} data-goboard="${esc(k.boardId || '')}">
         <div class="boardchip">
           <span class="bicon">▦</span>
@@ -1436,6 +1536,11 @@ function syncMounted() {
 let renderSeq = 0;
 
 function render() {
+  /* Nothing to draw with no board, and nothing worth drawing while another
+     screen is in front: the stage is `display:none` then, so every card measures
+     zero and the size cache would fill up with rubbish. Coming back to a board
+     re-renders it. */
+  if (!Atlas.board || document.body.dataset.route !== 'board') return;
   renderSeq++;
   const vp = document.getElementById('viewport');
   const caret = editingCaret();   // the rebuild below is about to throw it away
@@ -1512,6 +1617,40 @@ const CLEAR = 10;          // how far a route stays off a card it is passing
 
 function rectOf(c) { return { x: c.x, y: c.y, w: c._w || 0, h: c._h || 0 }; }
 
+/* Every card near a run, without asking every card on the board.
+ *
+ * Routing and its cache key both need that list, and taking it by scanning the
+ * whole board once per arrow is O(arrows × cards): one pass over a 2,000-card
+ * board cost 104ms, which is v1's "work proportional to the board, per frame"
+ * wearing a different hat. A uniform grid answers it in the size of the answer.
+ *
+ * Rebuilt per pass rather than maintained. A pass already walks every card once
+ * to draw them, so building it is free next to what it saves, and an index that
+ * could go stale would be a new way to route an arrow straight through a card. */
+const CELL = 1000;
+
+function nearIndex(cards) {
+  const cells = new Map();
+  for (const c of cards) {
+    const i1 = Math.floor((c.x + (c._w || 0)) / CELL), j1 = Math.floor((c.y + (c._h || 0)) / CELL);
+    for (let i = Math.floor(c.x / CELL); i <= i1; i++) {
+      for (let j = Math.floor(c.y / CELL); j <= j1; j++) {
+        const k = i + ',' + j, list = cells.get(k);
+        if (list) list.push(c); else cells.set(k, [c]);
+      }
+    }
+  }
+  return (x0, y0, x1, y1) => {
+    const out = new Set();
+    for (let i = Math.floor(x0 / CELL); i <= Math.floor(x1 / CELL); i++) {
+      for (let j = Math.floor(y0 / CELL); j <= Math.floor(y1 / CELL); j++) {
+        for (const c of cells.get(i + ',' + j) || []) out.add(c);
+      }
+    }
+    return out;
+  };
+}
+
 /** Where an arrow leaves or meets a card, on a given side. */
 function anchorOn(r, side) {
   const g = GAP_ARROW;
@@ -1558,18 +1697,10 @@ function leavesCorrectly(a, b, dir) {
  * few hundred nodes at most, so A* over it costs well under a millisecond and
  * can run while a card is being dragged.
  */
-function routeArrow(from, to, cards, arrowId) {
-  const a = rectOf(from), b = rectOf(to);
-
-  // Only cards near the run can be in the way.
-  const bx = Math.min(a.x, b.x) - 260, by = Math.min(a.y, b.y) - 260;
-  const bw = Math.abs(a.x - b.x) + Math.max(a.w, b.w) + 520;
-  const bh = Math.abs(a.y - b.y) + Math.max(a.h, b.h) + 520;
-  const rects = cards
-    .filter(c => c.id !== from.id && c.id !== to.id)
-    .map(rectOf)
-    .filter(r => r.x < bx + bw && r.x + r.w > bx && r.y < by + bh && r.y + r.h > by)
-    .map(r => ({ x: r.x - CLEAR, y: r.y - CLEAR, w: r.w + CLEAR * 2, h: r.h + CLEAR * 2 }));
+function routeArrow(a, b, near, arrowId) {
+  // `near` is already only the cards that can be in the way. Give each of them
+  // the clearance a route keeps off a card it is passing.
+  const rects = near.map(r => ({ x: r.x - CLEAR, y: r.y - CLEAR, w: r.w + CLEAR * 2, h: r.h + CLEAR * 2 }));
 
   const dx = (b.x + b.w / 2) - (a.x + a.w / 2);
   const dy = (b.y + b.h / 2) - (a.y + a.h / 2);
@@ -1794,29 +1925,78 @@ const routeCache = new Map();
    paths while a card moves reads as a glitch, however correct each frame is. */
 const routeMemory = new Map();
 
-/** Geometry that a route depends on: the two cards, and anything near the run. */
-function routeKey(from, to, cards) {
-  const a = rectOf(from), b = rectOf(to);
-  const bx = Math.min(a.x, b.x) - 260, by = Math.min(a.y, b.y) - 260;
-  const bw = Math.abs(a.x - b.x) + Math.max(a.w, b.w) + 520;
-  const bh = Math.abs(a.y - b.y) + Math.max(a.h, b.h) + 520;
-  let k = `${a.x},${a.y},${a.w},${a.h}|${b.x},${b.y},${b.w},${b.h}`;
-  for (const c of cards) {
-    if (c.id === from.id || c.id === to.id) continue;
-    const r = rectOf(c);
-    if (r.x < bx + bw && r.x + r.w > bx && r.y < by + bh && r.y + r.h > by) {
-      k += `|${r.x},${r.y},${r.w},${r.h}`;
-    }
-  }
-  return k;
+/* The route each arrow came out with last time, and where every card was when
+ * that happened.
+ *
+ * A route is decided by its two cards and by whatever is near the run, so an
+ * arrow whose run is nowhere near anything that has moved cannot have changed.
+ * One rectangle test answers that, where asking the cache costs a grid query and
+ * a key built out of every rectangle near the run. On a 2,000-card board that is
+ * the difference between dragging a card at sixty frames a second and at
+ * seventeen, and the two thousand routes it saves re-deriving were all already
+ * right. */
+const routeLast = new Map();   // arrowId -> route
+const lastRects = new Map();   // cardId -> { x, y, w, h } as of the last pass
+
+function forgetRoutes() {
+  routeCache.clear(); routeMemory.clear(); routeLast.clear(); lastRects.clear();
 }
 
-function cachedRoute(from, to, cards, arrowId) {
-  const key = (arrowId || '') + '|' + routeKey(from, to, cards);
+/** Everything that has moved since the last pass, as one rectangle. */
+function movedSince(cards) {
+  // Nothing remembered, or a card has come or gone: take it that all of it moved.
+  if (!lastRects.size || lastRects.size !== cards.length) return null;
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const c of cards) {
+    const was = lastRects.get(c.id);
+    if (!was) return null;
+    const w = c._w || 0, h = c._h || 0;
+    if (was.x === c.x && was.y === c.y && was.w === w && was.h === h) continue;
+    x0 = Math.min(x0, was.x, c.x);            y0 = Math.min(y0, was.y, c.y);
+    x1 = Math.max(x1, was.x + was.w, c.x + w); y1 = Math.max(y1, was.y + was.h, c.y + h);
+  }
+  return x0 === Infinity ? { x0: 0, y0: 0, x1: 0, y1: 0, empty: true } : { x0, y0, x1, y1 };
+}
+
+/** Every card on the board by id, nested ones included. One walk, not one each. */
+function cardsById() {
+  const map = new Map();
+  const walk = list => { for (const c of list) { map.set(c.id, c); if (c.children?.length) walk(c.children); } };
+  walk(Atlas.board.cards);
+  return map;
+}
+
+function rememberRects(cards) {
+  lastRects.clear();
+  for (const c of cards) lastRects.set(c.id, { x: c.x, y: c.y, w: c._w || 0, h: c._h || 0 });
+}
+
+function cachedRoute(from, to, index, arrowId) {
+  const a = rectOf(from), b = rectOf(to);
+  // The window a route can be affected by: the two cards, plus a margin.
+  const x0 = Math.min(a.x, b.x) - 260, y0 = Math.min(a.y, b.y) - 260;
+  const x1 = x0 + Math.abs(a.x - b.x) + Math.max(a.w, b.w) + 520;
+  const y1 = y0 + Math.abs(a.y - b.y) + Math.max(a.h, b.h) + 520;
+
+  // The cells the grid hands back are conservative, so test the rectangles too.
+  const near = [];
+  for (const c of index(x0, y0, x1, y1)) {
+    if (c.id === from.id || c.id === to.id) continue;
+    const r = rectOf(c);
+    if (r.x < x1 && r.x + r.w > x0 && r.y < y1 && r.y + r.h > y0) near.push(r);
+  }
+  near.sort((p, q) => p.x - q.x || p.y - q.y);   // the key must not depend on grid order
+
+  let key = (arrowId || '') + `|${a.x},${a.y},${a.w},${a.h}|${b.x},${b.y},${b.w},${b.h}`;
+  for (const r of near) key += `|${r.x},${r.y},${r.w},${r.h}`;
   const hit = routeCache.get(key);
   if (hit) return hit;
-  const route = routeArrow(from, to, cards, arrowId);
-  if (routeCache.size > 400) routeCache.clear();
+
+  const route = routeArrow(a, b, near, arrowId);
+  /* Room for every arrow on the board and then some. A flat 400 meant a board
+     with more arrows than that flushed the cache part way through its own pass,
+     so the next pass re-routed everything the last one had just worked out. */
+  if (routeCache.size > Math.max(800, (Atlas.board?.arrows?.length || 0) * 3)) routeCache.clear();
   routeCache.set(key, route);
   return route;
 }
@@ -1830,31 +2010,61 @@ function renderArrows(preview) {
   const rest = [], live = [];
 
   const cards = Atlas.board.cards;
+  const moved = movedSince(cards);
+  const index = nearIndex(cards);
+  /* Every card by id, once.
+   *
+   * `Atlas.card` is a walk of the whole board, and an arrow needs two of them.
+   * On a 2,000-card board that is four thousand walks of two thousand cards —
+   * eight million steps — to redraw a picture that in the usual case has not
+   * changed at all, and it was the largest single cost left in dragging. */
+  const byId = cardsById();
   for (const a of arrows) {
-    const from = Atlas.card(a.from.cardId), to = Atlas.card(a.to.cardId);
+    const from = byId.get(a.from.cardId), to = byId.get(a.to.cardId);
     if (!from || !to) continue;
-    const route = cachedRoute(from, to, cards, a.id);
+
+    // Clear of everything that moved, and already drawn once: it is still right.
+    let route = null;
+    const prev = routeLast.get(a.id);
+    if (prev && moved) {
+      const fr = rectOf(from), tr = rectOf(to);
+      const x0 = Math.min(fr.x, tr.x) - 260, y0 = Math.min(fr.y, tr.y) - 260;
+      const x1 = x0 + Math.abs(fr.x - tr.x) + Math.max(fr.w, tr.w) + 520;
+      const y1 = y0 + Math.abs(fr.y - tr.y) + Math.max(fr.h, tr.h) + 520;
+      if (moved.empty || moved.x0 > x1 || moved.x1 < x0 || moved.y0 > y1 || moved.y1 < y0) route = prev;
+    }
+    if (!route) route = cachedRoute(from, to, index, a.id);
+    routeLast.set(a.id, route);
     if (!route) continue;
-    const pts = route.pts, q = pts[pts.length - 1];
     const on = Atlas.sel.arrowId === a.id;
     // An arrow is live when it belongs to the selected card, so picking a card
     // lights up what it connects to and lets the rest of the board recede.
     const isLive = on || (Atlas.sel.cardId &&
                           (a.from.cardId === Atlas.sel.cardId || a.to.cardId === Atlas.sel.cardId));
-    const into = isLive ? live : rest;
-    const cls = on ? ' on' : '';
-    into.push(`<path d="${wirePath(pts)}" class="wire${cls}" data-arrow="${a.id}"/>`);
-    into.push(`<polygon points="${head(q)}" class="wirehead${cls}" data-arrow="${a.id}"/>`);
-    if (a.label) {
+
+    /* The markup a route draws as only changes when the route, its emphasis or
+       the theme's arrow style does — never with the camera, and not because some
+       other card moved. Building two thousand path strings a frame, all of them
+       identical to last frame's, was the rest of what made dragging on a large
+       board slow. Which group it goes in is not part of it: a lane is faded as a
+       whole, so moving an arrow between them changes nothing about the arrow. */
+    const style = Themes.active?.arrows?.style || 'smooth';
+    if (route.html === undefined || route.on !== on || route.style !== style || route.label !== a.label) {
+      const pts = route.pts, q = pts[pts.length - 1], cls = on ? ' on' : '';
       const mid = pts[Math.floor(pts.length / 2)];
-      into.push(`<text class="wirelabel" x="${mid.x}" y="${mid.y - 6}">${esc(a.label)}</text>`);
+      route.html = `<path d="${wirePath(pts)}" class="wire${cls}" data-arrow="${a.id}"/>`
+                 + `<polygon points="${head(q)}" class="wirehead${cls}" data-arrow="${a.id}"/>`
+                 + (a.label ? `<text class="wirelabel" x="${mid.x}" y="${mid.y - 6}">${esc(a.label)}</text>` : '');
+      route.on = on; route.style = style; route.label = a.label;
     }
+    (isLive ? live : rest).push(route.html);
   }
 
   if (preview) {
     live.push(`<path d="M ${preview.x0} ${preview.y0} L ${preview.x1} ${preview.y1}" class="wire preview"/>`);
   }
 
+  rememberRects(cards);
   // Live last, so a lit arrow reads over the bundle it belongs to.
   svg.innerHTML = `<g class="lane rest">${rest.join('')}</g><g class="lane live">${live.join('')}</g>`;
 }
@@ -1869,6 +2079,35 @@ function markClipped() {
 }
 
 // ---------------------------------------------------------------- camera
+
+/* The rail covers the left edge of the canvas, the way the sidebar covers the
+   right. Neither moves the stage — every screen coordinate on this page is
+   measured from the window — so both are insets the camera has to know about
+   when it decides what "in view" means. Presenting hides the rail. */
+function railInset() {
+  const rail = document.getElementById('rail');
+  // On a board the rail waits off the edge (workspace.css), so it takes no room.
+  return !rail || document.body.classList.contains('presenting') || document.body.dataset.route === 'board' ? 0 : rail.offsetWidth;
+}
+
+/* Whether the panel is up is a preference, not a per-board accident.
+ *
+ * It opened every single time, so the first thing to do on every board was close
+ * it again — and until you did, the canvas was 320px narrower than the window
+ * and Fit framed the board into what was left. Closed is the default, because
+ * the canvas is the thing and the panel is one key away (⌘\). */
+const sidebarHidden = () => document.getElementById('side').classList.contains('hidden');
+
+function paintSidebar(hidden) {
+  document.getElementById('side').classList.toggle('hidden', hidden);
+  document.body.classList.toggle('sidehidden', hidden);
+}
+
+function setSidebar(hidden) {
+  paintSidebar(hidden);
+  settings.side = hidden ? 'hidden' : 'open';
+  Store.writeSettings(settings);
+}
 
 const camera = {
   x: 40, y: 30, z: 1,
@@ -1887,9 +2126,14 @@ const camera = {
     grid.style.backgroundPosition = `${this.x % step}px ${this.y % step}px`;
     const l = document.getElementById('zoomLabel');
     if (l) l.textContent = Math.round(this.z * 100) + '%';
-    // On a normal board nothing here depends on the camera, so the camera does
-    // no work beyond the transform. Only a virtualised board needs to re-cull.
-    if (Atlas.board && virtualising()) { syncMounted(); renderArrows(); }
+    /* On a normal board nothing here depends on the camera, so the camera does
+       no work beyond the transform. Only a virtualised board needs to re-cull.
+       Not the arrows: they are drawn in board coordinates inside #viewport, so
+       this transform already moves them and nothing about a route depends on
+       where the camera is. Re-routing them here redrew a picture identical to
+       the one already on screen, at 104ms a frame on a 2,000-card board — ten
+       frames a second, for nothing. */
+    if (Atlas.board && virtualising()) syncMounted();
   },
   toBoard(sx, sy) { return { x: (sx - this.x) / this.z, y: (sy - this.y) / this.z }; },
 
@@ -1901,8 +2145,9 @@ const camera = {
     const w = (c._w || DEFAULT_W) * this.z, h = (c._h || 160) * this.z;
     const sx = c.x * this.z + this.x, sy = c.y * this.z + this.y;
     const side = document.getElementById('side');
+    const left = railInset() + pad;
     const right = innerWidth - (side.classList.contains('hidden') ? pad : side.offsetWidth + pad);
-    if (sx < pad) this.x += pad - sx;
+    if (sx < left) this.x += left - sx;
     else if (sx + w > right) this.x -= (sx + w) - right;
     if (sy < pad) this.y += pad - sy;
     else if (sy + h > innerHeight - pad) this.y -= (sy + h) - (innerHeight - pad);
@@ -1919,7 +2164,8 @@ const camera = {
     const cs = Atlas.board.cards;
     if (!cs.length) return;
     const side = document.getElementById('side');
-    const availW = innerWidth - (side.classList.contains('hidden') ? 40 : side.offsetWidth + 60);
+    const rail = railInset();
+    const availW = innerWidth - rail - (side.classList.contains('hidden') ? 40 : side.offsetWidth + 60);
     const availH = innerHeight - 130;
 
     // At boot the window has not laid out yet and innerWidth reads 0, which made
@@ -1945,7 +2191,7 @@ const camera = {
     // taller than about seven screens simply would not fit, and the bottom of it
     // stayed off screen, which reads as the button being broken.
     this.z = Math.min(Math.min(availW / w, availH / hgt), 1);
-    this.x = 40 - x0 * this.z + Math.max(0, (availW - w * this.z) / 2);
+    this.x = rail + 40 - x0 * this.z + Math.max(0, (availW - w * this.z) / 2);
     // Centre on both axes. Leaving the vertical alone pinned a wide board to the
     // top of the window with all the slack below it, which read as Fit not
     // having done anything.
@@ -2211,7 +2457,7 @@ function selectionPanel() {
     <h3>Points at</h3>
     <select class="b wide" data-pickboard>
       <option value="">Choose a board…</option>
-      ${boardIndex.filter(b => b.path !== Store.path).map(b =>
+      ${UI.lib.index.filter(b => b.kind !== 'note' && b.path !== Store.path).map(b =>
         `<option value="${esc(b.id)}" ${k.boardId === b.id ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}
     </select>
     <div class="muted" style="margin-top:8px">Double-click the card to follow the link. Links use the board's id, so renaming or moving it never breaks them.</div>
@@ -2236,9 +2482,7 @@ function selectionPanel() {
 }
 
 function libraryPanel() {
-  const boards = flatten(libraryTree?.entries || [])
-    .filter(e => e.type === 'board')
-    .sort((a, b) => b.modified - a.modified);
+  const boards = UI.lib.boards().slice().sort((a, b) => b.modified - a.modified);
   const when = t => {
     const s = (Date.now() - t) / 1000;
     if (s < 90) return 'now';
@@ -2423,7 +2667,7 @@ function wireSidebar() {
   if (name) name.onchange = () => Atlas.apply({ type: 'setBoard', patch: { name: name.value } });
 
   body.querySelectorAll('[data-openboard]').forEach(r => r.onclick = async () => {
-    if (r.dataset.openboard !== Store.path) await openBoard(r.dataset.openboard);
+    if (r.dataset.openboard !== Store.path) UI.go('board', { path: r.dataset.openboard });
   });
   body.querySelectorAll('[data-libact]').forEach(b => b.onclick = async () => {
     if (b.dataset.libact === 'dup') { await Store.duplicateBoard(Store.path); await refreshLibrary(); drawSidebar(); flash('Duplicated'); }
@@ -2447,7 +2691,7 @@ function wireSidebar() {
 
   const pickBoard = body.querySelector('[data-pickboard]');
   if (pickBoard) pickBoard.onchange = () => {
-    const target = boardIndex.find(b => b.id === pickBoard.value);
+    const target = UI.lib.index.find(b => b.id === pickBoard.value);
     Atlas.apply({ type: 'patchComponent', cardId: c().id, cmpId: k().id,
       patch: { boardId: pickBoard.value || null, boardName: target?.name || '' } }, { label: 'Link to board' });
   };
@@ -2462,17 +2706,37 @@ function wireSidebar() {
 // ---------------------------------------------------------------- commands
 
 const MENU = {
-  undo: () => Atlas.undo(),
+  // ------------------------------------------------------------- getting about
+  goHome: () => UI.go('home'),
+  goInbox: () => UI.go('inbox'),
+  goTasks: () => UI.go('tasks'),
+  goNotes: () => UI.go('notes'),
+  goBoards: () => UI.go('boards'),
+  palette: () => UI.palette.open(),
+  capture: () => UI.capture.open(),
+
+  // ------------------------------------------------------------- making things
+  //
+  // Nothing asks you to name it first. A new note is a note you are already
+  // typing in, and what you write becomes its name.
+  newNote: async () => {
+    const r = await Store.createNote(null, 'Untitled note', '');
+    await UI.refresh();
+    UI.go('note', { path: r.path, fresh: true });
+  },
+  newTask: () => UI.capture.open(),
   newBoard: () => newBoard(null),
   newFolder: async () => {
-    const name = prompt('Folder name', 'New folder');
+    const name = await UI.prompt('New folder', 'New folder');
     if (!name) return;
     await Store.createFolder(null, name);
-    await refreshLibrary();
-    if (tab === 'library') drawSidebar();
-    flash('Folder created');
+    await UI.refresh();
+    if (onBoard() && tab === 'library') drawSidebar();
+    UI.toast('Folder created');
   },
-  library: () => showLibrary(),
+  library: () => UI.go('boards'),
+
+  undo: () => Atlas.undo(),
   present: () => Present.start(),
   revealThemes: () => Themes.reveal(),
   resetType: () => {
@@ -2531,10 +2795,7 @@ const MENU = {
     Atlas.apply({ type: 'patchComponent', cardId: c.id, cmpId: k.id, patch: { file: r.name } }, { label: 'Create widget' });
     flash('Widget created in widgets/' + r.name);
   },
-  toggleSide: () => {
-    const hidden = document.getElementById('side').classList.toggle('hidden');
-    document.body.classList.toggle('sidehidden', hidden);
-  },
+  toggleSide: () => setSidebar(!sidebarHidden()),
   reveal: () => Store.revealInFinder(Store.path),
   redo: () => Atlas.redo(),
   tidy,
@@ -2548,9 +2809,11 @@ const MENU = {
   zoomOut: () => camera.zoomAt(innerWidth / 2, innerHeight / 2, 0.8),
   zoom100: () => camera.zoomAt(innerWidth / 2, innerHeight / 2, 1 / camera.z),
   newCard: () => {
-    const at = camera.toBoard(innerWidth / 2 - 200, 160);
-    Atlas.apply({ type: 'createCard', parentId: null,
-      card: newCard({ x: Math.round(at.x), y: Math.round(at.y), components: [newComponent('text')] }) });
+    const mid = visibleCentre();
+    const at = camera.toBoard(mid.x, mid.y);
+    const card = blankCard(at.x - DEFAULT_W / 2, at.y - 40);
+    Atlas.apply({ type: 'createCard', parentId: null, card });
+    typeIn(card.id);
   },
   duplicate: () => {
     const c = Atlas.sc; if (!c) return;
@@ -2681,6 +2944,48 @@ function putCaret(el, offset) {
   sel.removeAllRanges(); sel.addRange(r);
 }
 
+/* Put the caret in a card's first piece of writing.
+ *
+ * Making a card and being able to write in it are one intention. Needing a
+ * second key between them — select the card, press ↩, then type over what the
+ * card came with — is three of the steps this app was accused of having. */
+function typeIn(cardId) {
+  const card = Atlas.card(cardId);
+  if (!card) return;
+  const first = allCmps(card).map(x => x.cmp).find(x => isTextKind(x.kind));
+  if (!first) return;
+  Atlas.select(cardId, first.id);
+  /* After the render that selection has just provoked, not during it: the
+     element being aimed at does not exist until the card has been rebuilt.
+     A timeout rather than a frame, because a window that is not drawing gets no
+     frames and losing the caret is a way to lose what is typed next. */
+  setTimeout(() => {
+    const el = document.querySelector(`#${CSS.escape(cardId)} [data-k="${first.id}"] [contenteditable]`);
+    if (!el) return;
+    el.focus({ preventScroll: true });
+    const r = document.createRange();
+    r.selectNodeContents(el); r.collapse(false);
+    const sel = getSelection(); sel.removeAllRanges(); sel.addRange(r);
+  });
+}
+
+/* The middle of the canvas you can actually see.
+ *
+ * The rail covers the left of the window and the sidebar covers the right, so
+ * the middle of the window is not the middle of anything. A new card put there
+ * lands off to one side of where you are looking, or under the panel. */
+function visibleCentre() {
+  const side = document.getElementById('side');
+  const right = innerWidth - (side.classList.contains('hidden') ? 0 : side.offsetWidth);
+  return { x: (railInset() + right) / 2, y: innerHeight / 2 };
+}
+
+/** A card holding one empty line, ready to be written in. */
+function blankCard(bx, by) {
+  return newCard({ x: Math.round(bx), y: Math.round(by),
+                   components: [{ ...newComponent('text'), text: '' }] });
+}
+
 /** Describe the caret so it can be found again once the DOM is rebuilt. */
 function editingCaret() {
   const el = document.activeElement;
@@ -2794,6 +3099,7 @@ function wire() {
   let dragCmp = null;
 
   stage.addEventListener('pointerdown', e => {
+    if (!onBoard()) return;
     if (e.target.closest('#side, #status, #toggleSide')) return;
     if (!e.target.hasAttribute('contenteditable')) commitEdit();
 
@@ -2828,8 +3134,8 @@ function wire() {
 
     const goBoard = e.target.closest('[data-goboard]');
     if (goBoard && goBoard.dataset.goboard && e.detail === 2) {
-      const target = boardIndex.find(b => b.id === goBoard.dataset.goboard);
-      if (target) { openBoard(target.path); return; }
+      const target = UI.lib.index.find(b => b.id === goBoard.dataset.goboard);
+      if (target) { UI.go('board', { path: target.path }); return; }
       flash('That board is no longer in the library');
       return;
     }
@@ -2964,6 +3270,18 @@ function wire() {
       return;
     }
 
+    /* Double-clicking empty canvas makes a card there, with the caret in it.
+       On an infinite canvas the gesture for "something goes here" is pointing at
+       where it goes; having to find a button in a bar first is the step. */
+    if (e.detail === 2) {
+      const p = camera.toBoard(e.clientX, e.clientY);
+      const fresh = blankCard(p.x - DEFAULT_W / 2, p.y - 30);
+      Atlas.apply({ type: 'createCard', parentId: null, card: fresh });
+      typeIn(fresh.id);
+      mode = null;
+      return;
+    }
+
     Atlas.select(null, null);
     mode = 'pan'; start = { x: camera.x, y: camera.y };
     stage.classList.add('panning');
@@ -3054,11 +3372,11 @@ function wire() {
         // Dropping on empty canvas creates the card you were about to write,
         // already connected. Thinking out loud should not need two steps.
         const p = camera.toBoard(e.clientX, e.clientY);
-        const fresh = newCard({ x: Math.round(p.x - DEFAULT_W / 2), y: Math.round(p.y - 30),
-                                components: [newComponent('text')] });
+        const fresh = blankCard(p.x - DEFAULT_W / 2, p.y - 30);
         Atlas.apply({ type: 'createCard', parentId: null, card: fresh }, { label: 'New connected card' });
         Atlas.apply({ type: 'createArrow',
           arrow: { id: nid('a'), from: { cardId: source }, to: { cardId: fresh.id } } });
+        typeIn(fresh.id);
       } else {
         renderArrows();
       }
@@ -3108,6 +3426,7 @@ function wire() {
   });
 
   stage.addEventListener('wheel', e => {
+    if (!onBoard()) return;          // a screen is in front; let it scroll
     e.preventDefault();
     if (e.ctrlKey || e.metaKey) camera.zoomAt(e.clientX, e.clientY, Math.exp(-e.deltaY * 0.01));
     else { camera.x -= e.deltaX; camera.y -= e.deltaY; camera.apply(); }
@@ -3124,6 +3443,7 @@ function wire() {
 
   // Paste an image from the clipboard, or drop files onto the canvas.
   document.addEventListener('paste', async e => {
+    if (!onBoard()) return;          // a screen's own fields handle their paste
     const items = [...(e.clipboardData?.items || [])];
     const img = items.find(i => i.type.startsWith('image/'));
     if (img) {
@@ -3132,11 +3452,41 @@ function wire() {
       if (file) await insertImage(file);
       return;
     }
+    /* Into a card: the words, and nothing else.
+     *
+     * A contenteditable accepts whatever HTML the clipboard is carrying — another
+     * app's fonts, colours, sizes and links — and the card then shows type nobody
+     * chose, in a board whose whole point is that type is a theme decision. The
+     * model has only ever held text, so only text goes in. insertText rather than
+     * writing the node ourselves, so the browser's own undo stays in step. */
+    if (e.target.hasAttribute?.('contenteditable')) {
+      e.preventDefault();
+      const plain = (e.clipboardData?.getData('text/plain') || '').replace(/\r\n?/g, '\n');
+      if (plain) document.execCommand('insertText', false, plain);
+      return;
+    }
+
+    const text = (e.clipboardData?.getData('text') || '').trim();
+    if (!text) return;
+    /* Text pasted onto the canvas is a card. It was going to be one anyway, and
+       making the card first, then clicking into it, then pasting, is three steps
+       for something the paste already said. */
+    if (!/^https?:\/\/\S+$/.test(text)) {
+      e.preventDefault();
+      const cmp = { ...newComponent('text'), text };
+      if (Atlas.sc) {
+        Atlas.apply({ type: 'addComponent', cardId: Atlas.sc.id, component: cmp }, { label: 'Paste text' });
+      } else {
+        const mid = visibleCentre();
+        const p = camera.toBoard(mid.x, mid.y);
+        Atlas.apply({ type: 'createCard', parentId: null,
+          card: newCard({ x: Math.round(p.x - DEFAULT_W / 2), y: Math.round(p.y - 40), components: [cmp] }) },
+          { label: 'Paste text' });
+      }
+      return;
+    }
     // A pasted URL becomes a preview card, fetched once. Not a live embed:
     // a board should not change under you, or show a cookie banner on camera.
-    if (e.target.hasAttribute?.('contenteditable')) return;
-    const text = (e.clipboardData?.getData('text') || '').trim();
-    if (!/^https?:\/\/\S+$/.test(text)) return;
     e.preventDefault();
     flash('Fetching preview…');
     let meta = { title: text, description: '', host: '', url: text };
@@ -3160,7 +3510,23 @@ function wire() {
   });
 
   addEventListener('keydown', e => {
+    /* The canvas keyboard is the canvas's. Off a board every one of these keys
+       belongs to whatever screen is up — Backspace in a task title is a
+       backspace, not "delete the selection". */
+    if (!onBoard()) return;
+
+    /* Present has a keyboard of its own, in present.js, and the canvas's must
+       stay out of its way. Every one of these leaked through: an arrow key both
+       glided the camera to the next beat and nudged it 90px sideways, space
+       armed the pan cursor mid-glide, `?` put the shortcut list on screen in the
+       middle of a recording, and Backspace deleted the card being presented. */
+    if (Present.on) return;
+
     if (e.target.hasAttribute?.('contenteditable')) {
+      /* Mid-composition the keys belong to the input method. Enter means "accept
+         this candidate", not "open the next line of the list", and taking it
+         here loses the word being written. */
+      if (e.isComposing || e.keyCode === 229) return;
       if (e.key === 'Escape') { e.target.blur(); return; }
 
       /* Removing the part you are writing in.
@@ -3308,6 +3674,7 @@ function wire() {
   });
 
   addEventListener('keyup', e => {
+    if (!onBoard()) { spaceHeld = false; return; }
     if (e.code === 'Space') {
       spaceHeld = false;
       document.getElementById('stage').classList.remove('panning');
@@ -3318,10 +3685,7 @@ function wire() {
     const b = e.target.closest('button'); if (!b) return;
     tab = b.dataset.tab; drawSidebar();
   };
-  document.getElementById('toggleSide').onclick = () => {
-    const hidden = document.getElementById('side').classList.toggle('hidden');
-    document.body.classList.toggle('sidehidden', hidden);
-  };
+  document.getElementById('toggleSide').onclick = () => setSidebar(!sidebarHidden());
   document.querySelectorAll('#status [data-act]').forEach(b => b.onclick = () => MENU[b.dataset.act]?.());
 
   // resizable sidebar
@@ -3510,134 +3874,59 @@ function showKeys(on) {
   Store.writeSettings(settings);
 }
 
+/** A word over the canvas. Off a board the canvas is not there, so it is a toast. */
 function flash(msg) {
+  if (document.body.dataset.route !== 'board') { UI.toast(msg); return; }
   const el = document.getElementById('hint');
   el.textContent = msg; el.classList.add('on');
   clearTimeout(flash._t);
   flash._t = setTimeout(() => el.classList.remove('on'), 1800);
 }
 
-// ---------------------------------------------------------------- library screen
+// ---------------------------------------------------------------- the library
 //
-// The sidebar is for jumping between boards without leaving what you are doing.
-// This is the other surface: everything at once, with search and management.
+// The sidebar tab is for jumping between boards without leaving the one you are
+// on. The full view is the Boards screen, in ui.js — there is one library and
+// that is it. Both read the same cached walk, UI.lib.
 
-let libraryTree = null;
-let boardIndex = [];
-
-function flatten(entries, out = [], depth = 0, folder = null) {
-  for (const e of entries) {
-    if (e.type === 'folder') {
-      out.push({ ...e, depth });
-      flatten(e.children || [], out, depth + 1, e.path);
-    } else {
-      out.push({ ...e, depth, folder });
-    }
-  }
-  return out;
-}
-
-async function refreshLibrary() {
-  libraryTree = await Store.listLibrary();
-  boardIndex = (await Store.index()) || [];
-  return libraryTree;
-}
+const refreshLibrary = () => UI.refresh();
 
 /** Boards whose cards point at this one. Resolved by id, so renames never break it. */
 function backlinks() {
-  const me = Atlas.board.id;
-  return boardIndex.filter(b => b.path !== Store.path && (b.links || []).includes(me));
-}
-
-async function showLibrary() {
-  await refreshLibrary();
-  const el = document.getElementById('library');
-  el.classList.add('on');
-  drawLibrary();
-  document.getElementById('libSearch')?.focus();
-}
-
-function hideLibrary() { document.getElementById('library').classList.remove('on'); }
-
-function drawLibrary() {
-  const q = (document.getElementById('libSearch')?.value || '').toLowerCase();
-  const all = flatten(libraryTree?.entries || []);
-  // Search covers every word on every board, not just titles.
-  const hits = q ? new Set(boardIndex.filter(b => b.text.includes(q)).map(b => b.path)) : null;
-  const boards = all.filter(e => e.type === 'board' &&
-                    (!q || e.name.toLowerCase().includes(q) || hits.has(e.path)))
-                    .sort((a, b) => b.modified - a.modified);
-  const folders = all.filter(e => e.type === 'folder');
-
-  const when = t => {
-    const s = (Date.now() - t) / 1000;
-    if (s < 90) return 'just now';
-    if (s < 3600) return Math.round(s / 60) + 'm ago';
-    if (s < 86400) return Math.round(s / 3600) + 'h ago';
-    return new Date(t).toLocaleDateString();
-  };
-
-  document.getElementById('libBody').innerHTML = `
-    <div class="libgrid">
-      ${boards.map(b => `
-        <button class="libcard ${b.path === Store.path ? 'on' : ''}" data-open="${esc(b.path)}">
-          <span class="thumb"></span>
-          <span class="meta">
-            <b>${esc(b.name)}</b>
-            <i>${b.folder ? esc(b.folder.split('/').pop()) + ' · ' : ''}${b.cards} card${b.cards === 1 ? '' : 's'} · ${when(b.modified)}</i>
-          </span>
-          <span class="acts">
-            <button data-lib="dup:${esc(b.path)}" title="Duplicate">⧉</button>
-            <button data-lib="ren:${esc(b.path)}" title="Rename">✎</button>
-            <button data-lib="del:${esc(b.path)}" title="Move to trash">✕</button>
-          </span>
-        </button>`).join('') || '<div class="muted">No boards yet.</div>'}
-    </div>
-    ${folders.length ? `<div class="sec" style="margin-top:26px"><h3>Folders</h3>
-      <div class="libfolders">${folders.map(f =>
-        `<button class="b" data-newin="${esc(f.path)}">+ Board in ${esc(f.name)}</button>`).join('')}</div></div>` : ''}
-  `;
-
-  const body = document.getElementById('libBody');
-  body.querySelectorAll('[data-open]').forEach(b => b.onclick = async e => {
-    if (e.target.closest('[data-lib]')) return;
-    hideLibrary();
-    await openBoard(b.dataset.open);
-  });
-  body.querySelectorAll('[data-lib]').forEach(b => b.onclick = async e => {
-    e.stopPropagation();
-    const [act, path] = b.dataset.lib.split(/:(.+)/);
-    if (act === 'dup') { await Store.duplicateBoard(path); }
-    if (act === 'del') {
-      if (!confirm('Move this board to the Atlas trash? It stays recoverable in .atlas/trash.')) return;
-      await Store.trashBoard(path);
-      if (path === Store.path) { Store.path = null; }
-    }
-    if (act === 'ren') {
-      const name = prompt('Rename board', path.split('/').pop().replace(/\.atlas$/, ''));
-      if (!name) return;
-      const r = await Store.renameBoard(path, name);
-      if (path === Store.path) { Store.path = r.path; Store.setTitle(r.name); }
-    }
-    await refreshLibrary(); drawLibrary();
-  });
-  body.querySelectorAll('[data-newin]').forEach(b => b.onclick = async () => {
-    hideLibrary(); await newBoard(b.dataset.newin);
-  });
+  const me = Atlas.board?.id;
+  if (!me) return [];
+  return UI.lib.index.filter(b => b.path !== Store.path && (b.links || []).includes(me));
 }
 
 // ---------------------------------------------------------------- boot
 
 let settings = {};
 
+/* A JavaScript error used to be invisible: the window simply stopped responding
+   and the only way to see why was to attach a debugger to a running app. The
+   shell keeps a log; this puts errors in it. */
+addEventListener('error', e => {
+  Store.log(`js error: ${e.message} @ ${(e.filename || '').split('/').pop()}:${e.lineno}`);
+});
+addEventListener('unhandledrejection', e => {
+  const r = e.reason;
+  Store.log('js rejection: ' + (r?.stack || r?.message || r));
+});
+
 async function boot() {
+  const t0 = performance.now();
   Atlas.on(() => render());
   wire();
   camera.apply();
 
-  settings = await Store.readSettings();
-  await Themes.load();
+  /* Three reads, none of which needs the others, so they are one round trip's
+     worth of waiting rather than three. Every bridge call is a hop to the shell
+     and back, and at boot that is the whole budget. */
+  const [read] = await Promise.all([Store.readSettings(), Themes.load(), Work.load()]);
+  settings = read;
+  UI.settings = settings;
   Themes.apply('brutalist');
+  paintSidebar(settings.side !== 'open');
 
   /* Closed to a single button until it is asked for. The button is the discovery —
      a shortcut nobody has seen is a shortcut nobody uses — but a standing wall of
@@ -3646,31 +3935,25 @@ async function boot() {
   document.getElementById('keysHead').onclick = () => showKeys();
   showKeys(settings.keys === true);
 
-  const lib = await refreshLibrary();
-  const boards = flatten(lib?.entries || []).filter(e => e.type === 'board');
-  const last = settings.lastBoard && boards.find(b => b.path === settings.lastBoard);
+  /* Home is on screen now. The library walk is not waited for: Home wants
+     recents, and a list of boards arriving a frame later is better than a window
+     arriving a frame later. This is the whole point of the change — the app used
+     to open a board, lay it out and fit the camera before it showed you
+     anything at all. */
+  UI.init();
+  UI.go('home');
+  Store.log(`boot: home mounted in ${Math.round(performance.now() - t0)}ms`);
 
-  if (last) {
-    await openBoard(last.path);
-  } else if (boards.length) {
-    await openBoard(boards.sort((a, b) => b.modified - a.modified)[0].path);
-  } else {
-    await newBoard(null);
-  }
-
-  document.getElementById('libSearch').addEventListener('input', drawLibrary);
-  document.getElementById('libClose').onclick = hideLibrary;
-  document.getElementById('libNew').onclick = async () => { hideLibrary(); await newBoard(null); };
-  document.getElementById('libFolder').onclick = async () => {
-    const name = prompt('Folder name', 'New folder');
-    if (!name) return;
-    await Store.createFolder(null, name);
-    await refreshLibrary(); drawLibrary();
-  };
-  document.getElementById('library').addEventListener('pointerdown', e => {
-    if (e.target.id === 'library') hideLibrary();
-  });
+  UI.refresh().then(() => Store.log(
+    `library: ${UI.lib.boards().length} boards, ${UI.lib.notes().length} notes, ` +
+    `${UI.lib.folders.length} folders; workspace: ${Object.keys(Work.state.tasks).length} tasks, ` +
+    `${Object.keys(Work.state.projects).length} projects`));
 }
 
 window.Atlas = Atlas;
-boot();
+/* Screen files load after this one, so a screen can only register itself once
+   every script in the document has run. Booting on DOMContentLoaded is what
+   makes Home a real screen on the first frame rather than a placeholder that
+   gets swapped a moment later. */
+if (document.readyState === 'loading') addEventListener('DOMContentLoaded', boot);
+else boot();

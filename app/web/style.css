@@ -411,56 +411,9 @@ kbd {
 }
 #hint.on { opacity: 1; }
 
-/* ---------------------------------------------------------------- library screen */
+/* The library overlay that used to live here is gone: Boards is a screen now,
+   in ui.js, and workspace.css dresses it. */
 
-#library {
-  position: fixed; inset: 0; z-index: 60; display: none;
-  background: rgba(20,19,18,.30);
-  -webkit-backdrop-filter: blur(3px); backdrop-filter: blur(3px);
-}
-#library.on { display: block; }
-#libpanel {
-  position: absolute; inset: 46px 60px; display: flex; flex-direction: column;
-  background: var(--paper); border: 1px solid var(--panel-line);
-  border-radius: 18px; box-shadow: 0 30px 90px rgba(0,0,0,.3); overflow: hidden;
-}
-#libpanel header {
-  display: flex; align-items: center; gap: 8px; padding: 14px 16px;
-  border-bottom: 1px solid var(--line); flex: none;
-}
-#libSearch {
-  flex: 1; height: 34px; border: 1px solid var(--panel-line); border-radius: 9px;
-  background: var(--canvas); padding: 0 12px; font-size: 13.5px; outline: none;
-}
-#libSearch:focus { border-color: var(--accent); }
-#libBody { flex: 1; overflow-y: auto; padding: 18px; }
-
-.libgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 12px; }
-.libcard {
-  position: relative; display: flex; flex-direction: column; text-align: left;
-  border: 1px solid var(--line); border-radius: 12px; overflow: hidden;
-  background: var(--canvas); transition: border-color var(--t-fast) linear;
-}
-.libcard:hover { border-color: var(--accent); }
-.libcard.on { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
-.libcard .thumb {
-  display: block; height: 104px;
-  background:
-    radial-gradient(circle at 1px 1px, var(--canvas-dot) 1px, transparent 1px) 0 0/16px 16px,
-    var(--canvas);
-  border-bottom: 1px solid var(--line);
-}
-.libcard .meta { padding: 10px 12px; }
-.libcard .meta b { display: block; font-size: 13.5px; font-weight: 600; }
-.libcard .meta i { display: block; font-style: normal; font-size: 11.5px; color: var(--ink-3); margin-top: 2px; }
-.libcard .acts { position: absolute; top: 8px; right: 8px; display: flex; gap: 3px; opacity: 0; }
-.libcard:hover .acts { opacity: 1; }
-.libcard .acts button {
-  width: 24px; height: 24px; border-radius: 6px; font-size: 11px;
-  background: rgba(255,255,255,.92); border: 1px solid var(--panel-line); color: var(--ink-2);
-}
-.libcard .acts button:hover { background: var(--accent); color: #fff; border-color: transparent; }
-.libfolders { display: flex; flex-wrap: wrap; gap: 8px; }
 /* A picture takes the theme's corner, not its own. Hardcoded at 8px it sat
    rounded inside a Brutalist card with square corners, which is exactly where
    the eye goes. The card's own radius, not a derived one: an image spans the
@@ -513,6 +466,13 @@ kbd {
   position: absolute; width: 11px; height: 11px; border-radius: 50%;
   background: var(--paper); border: 2px solid var(--accent); z-index: 9; cursor: crosshair;
 }
+/* The dot you see is small so it does not cover the card; the target you hit is
+   not. These live inside the viewport and so shrink with the camera — at 40% an
+   11px dot is four pixels of screen, which nobody can aim at. The same for the
+   resize edges, which are a 12px strip of nothing in particular. */
+.dot::after, .rz.e::after, .rz.s::after, .rz.se::after {
+  content: ""; position: absolute; inset: -9px;
+}
 .dot.n { top: -6px; left: 50%; margin-left: -5.5px; }
 .dot.s { bottom: -6px; left: 50%; margin-left: -5.5px; }
 .dot.w { left: -6px; top: 50%; margin-top: -5.5px; }
@@ -523,8 +483,19 @@ kbd {
 
 body.presenting #side,
 body.presenting #status,
-body.presenting #toggleSide { opacity: 0; pointer-events: none; }
+body.presenting #toggleSide { visibility: hidden; opacity: 0; pointer-events: none; }
 body.presenting #side, body.presenting #status, body.presenting #toggleSide { transition: opacity var(--t-base) linear; }
+/* The shortcut list and the hint were left behind when the rest of the chrome
+   learned to go. Both sit over the canvas at full strength, which on the one
+   screen that is actually filmed means a panel of keyboard shortcuts in the
+   corner of the video. */
+body.presenting #keys, body.presenting #hint { display: none !important; }
+
+/* Left alone for a couple of seconds, the frame is only the board: the pointer
+   goes and the bar goes with it. Any movement brings both straight back. The
+   cursor has to be taken off the children too, because a card sets its own. */
+body.presenting.idle, body.presenting.idle * { cursor: none !important; }
+body.presenting.idle #presentbar { opacity: 0; pointer-events: none; }
 body.presenting .dot, body.presenting .rz, body.presenting .adder, body.presenting .grip { display: none !important; }
 body.presenting .card.sel { outline: none; }
 

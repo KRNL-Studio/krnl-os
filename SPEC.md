@@ -46,7 +46,7 @@ three, not merely in Present. See `design/perf/RESULTS.md`.
 - **No handwriting or ink.** No pen, no stylus, no freehand strokes.
 - **Not a browser.** A URL becomes a static link-preview card, fetched once. Local HTML
   widgets render live; arbitrary live websites do not.
-- **No collaboration, no accounts, no server.** Local files only.
+- ~~No collaboration, no accounts, no server.~~ Reversed in `docs/WORKSPACE.md`: share links and a synced workspace log, still no accounts.
 - **No mobile, no iPad.** macOS only.
 
 ---

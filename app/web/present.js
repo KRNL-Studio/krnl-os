@@ -187,6 +187,24 @@ function frameFor(cardIds) {
   };
 }
 
+// ---------------------------------------------------------------- idle
+//
+// Nothing on screen but the board. A pointer parked over the frame is in the
+// recording, and so is the bar in the corner; both come back the moment the
+// mouse moves, which is also the moment they are wanted.
+
+const idle = {
+  t: null,
+  wake() {
+    document.body.classList.remove('idle');
+    clearTimeout(this.t);
+    if (Present.on) this.t = setTimeout(() => document.body.classList.add('idle'), 2400);
+  },
+  stop() { clearTimeout(this.t); this.t = null; document.body.classList.remove('idle'); },
+};
+
+addEventListener('pointermove', () => { if (Present.on) idle.wake(); }, { passive: true, capture: true });
+
 // ---------------------------------------------------------------- controller
 
 const Present = {
@@ -201,6 +219,13 @@ const Present = {
     measure();
     this.stops = deriveStops(Atlas.board);
     if (!this.stops.length) { flash('Nothing to present yet'); return; }
+    /* Where you were before the camera took over.
+     *
+     * Presenting is a look at the board, not a move. Leaving it used to drop you
+     * wherever the last beat happened to be — some card five thousand points
+     * down the board at 180% — and finding your way back to the card you were
+     * editing was a job on its own. */
+    this.was = { x: camera.x, y: camera.y, z: camera.z, sel: { ...Atlas.sel } };
     this.on = true;
     this.i = 0;
     this.revealed = 0;
@@ -208,6 +233,7 @@ const Present = {
     Atlas.select(null, null);
     document.body.classList.add('presenting');
     document.getElementById('presentbar').classList.add('on');
+    idle.wake();
     this.apply(false);
   },
 
@@ -216,13 +242,22 @@ const Present = {
     pinned = new Set();
     this.on = false;
     glide.cancel();
+    idle.stop();
     document.body.classList.remove('presenting');
     document.getElementById('presentbar').classList.remove('on');
     for (const el of document.querySelectorAll('.card')) {
       el.classList.remove('dim', 'lift', 'unseen', 'arriving');
     }
     for (const el of document.querySelectorAll('.hidden-unit')) el.classList.remove('hidden-unit');
+    // Put back exactly what was there, selection included, before redrawing: the
+    // render below is what paints the selection.
+    if (this.was) {
+      Atlas.sel = this.was.sel;
+      camera.x = this.was.x; camera.y = this.was.y; camera.z = this.was.z;
+      this.was = null;
+    }
     render();
+    camera.apply();
   },
 
   get stop_() { return this.stops[this.i]; },
@@ -298,6 +333,8 @@ const Present = {
 
     const f = frameFor(s.cardIds);
     if (f) animate ? glide.to(f) : (Object.assign(camera, f), camera.apply());
+    // Moving on is worth showing the bar for; it says where in the talk you are.
+    idle.wake();
     this.chrome();
   },
 

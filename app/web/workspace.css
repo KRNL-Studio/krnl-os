@@ -1,0 +1,425 @@
+/* Atlas — the workspace UI kit.
+ *
+ * Everything outside the canvas: the rail, the screen area, and the handful of
+ * shared pieces five screens all need. style.css owns the canvas and the design
+ * tokens; this file owns the application chrome and invents no values of its own.
+ *
+ * Rules that make four very different themes all work:
+ *   — no literal colour, radius or font here, ever. Only var() off a token.
+ *   — separators are mixed down from --line, because Brutalist's line is a 2px
+ *     near-black rule and Editorial's is a hairline, and a list of forty rows
+ *     cannot be forty black rules.
+ *   — nothing animates in over 120ms and nothing animates size or position on
+ *     arrival. A screen that slides is a screen you wait for.
+ */
+
+:root {
+  /* Themes set this; named here so the kit still draws before one is applied. */
+  --r-ctrl: 8px;
+
+  /* Surfaces derived from the theme's ink, so they follow it into any palette. */
+  --hover:    color-mix(in srgb, var(--ink) 6%, transparent);
+  --hover-2:  color-mix(in srgb, var(--ink) 12%, transparent);
+  --rule:     color-mix(in srgb, var(--line) 45%, transparent);
+  --rule-2:   color-mix(in srgb, var(--line) 22%, transparent);
+  --scrim:    color-mix(in srgb, var(--ink) 30%, transparent);
+
+  --rail-w: 196px;
+  --t-in: 100ms;               /* every entrance in the kit */
+}
+
+/* ---------------------------------------------------------------- shell layout
+ *
+ * The rail is always there and the screen fills the rest. The canvas is fixed to
+ * the window underneath, so switching to a board is a visibility change and not
+ * a relayout of anything the canvas measured.
+ */
+
+#rail {
+  position: fixed; left: 0; top: 0; bottom: 0; width: var(--rail-w);
+  z-index: 30;
+  display: flex; flex-direction: column; gap: 2px;
+  padding: 38px 10px 10px;
+  background: var(--paper);
+  border-right: var(--border) solid var(--rule);
+  -webkit-user-select: none; user-select: none;
+  overflow-y: auto; overscroll-behavior: contain;
+}
+#rail::-webkit-scrollbar { width: 0; }
+
+.rail-item {
+  display: flex; align-items: center; gap: 9px; width: 100%;
+  height: 30px; padding: 0 9px; border-radius: var(--r-ctrl);
+  font-size: 13.5px; color: var(--ink-2); text-align: left;
+  transition: background var(--t-in) linear, color var(--t-in) linear;
+}
+.rail-item:hover { background: var(--hover); color: var(--ink); }
+.rail-item.on { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.rail-item.sub { height: 27px; font-size: 13px; }
+.rail-ico { width: 15px; text-align: center; font-size: 12.5px; opacity: .85; flex: none; }
+.rail-dot { width: 7px; height: 7px; border-radius: 50%; margin: 0 4px; flex: none; }
+.rail-label { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.rail-badge {
+  font-size: 10.5px; font-variant-numeric: tabular-nums; font-weight: 600;
+  min-width: 17px; height: 17px; padding: 0 5px; border-radius: var(--r-ctrl);
+  display: flex; align-items: center; justify-content: center;
+  background: var(--accent); color: var(--paper);
+}
+.rail-group { margin-top: 14px; display: flex; flex-direction: column; gap: 2px; }
+.rail-head {
+  font-size: 10.5px; text-transform: uppercase; letter-spacing: .07em;
+  color: var(--ink-3); padding: 0 9px 5px;
+}
+.rail-foot { margin-top: auto; padding-top: 10px; display: flex; flex-direction: column; gap: 2px; }
+
+/* Cloud sync, and only when it is not working. #railsync is empty the rest of
+   the time, so it takes no room and says nothing. */
+.rail-sync {
+  display: flex; align-items: center; gap: 7px;
+  height: 26px; padding: 0 9px; margin-top: 2px;
+  font-size: 11.5px; color: var(--ink-3);
+}
+.rail-sync-dot {
+  width: 6px; height: 6px; border-radius: 50%; flex: none;
+  background: var(--ink-3);
+}
+.rail-sync.bad { color: var(--ink-2); }
+.rail-sync.bad .rail-sync-dot { background: var(--danger); }
+
+/* The rail is navigation. Presenting is the one time the window is the board. */
+body.presenting #rail { display: none; }
+
+/* On a board the canvas is the whole window: the rail would be a slab down the
+   left edge of every manual-camera recording. It waits off the edge and comes
+   back when the pointer reaches for it, or when anything in it has focus. */
+body[data-route="board"] #rail {
+  transform: translateX(calc(-100% + 10px)); opacity: 0;
+  transition: transform var(--t-in) var(--ease), opacity var(--t-in) var(--ease);
+}
+body[data-route="board"] #rail:hover,
+body[data-route="board"] #rail:focus-within { transform: none; opacity: 1; }
+
+#screen {
+  position: fixed; left: var(--rail-w); right: 0; top: 0; bottom: 0;
+  overflow-y: auto; overscroll-behavior: contain;
+  padding: 34px 30px 60px;
+  -webkit-user-select: none; user-select: none;
+}
+#screen::-webkit-scrollbar { width: 10px; }
+#screen::-webkit-scrollbar-thumb {
+  background: var(--hover-2); border-radius: var(--r-ctrl);
+  border: 3px solid transparent; background-clip: padding-box;
+}
+
+/* A board is the only route that shows the canvas, and it shows nothing else. */
+body[data-route="board"] #screen { display: none; }
+body:not([data-route="board"]) #stage,
+body:not([data-route="board"]) #side,
+body:not([data-route="board"]) #status,
+body:not([data-route="board"]) #keys,
+body:not([data-route="board"]) #toggleSide,
+body:not([data-route="board"]) #presentbar,
+body:not([data-route="board"]) #hint { display: none !important; }
+
+/* The rail sits over the canvas the way the sidebar already does, rather than
+   pushing it: every screen coordinate the canvas works in — pointer to board,
+   zoom anchor, virtualisation window — is measured from the window's edge, and
+   moving the stage would put all of it out by 196px. The camera treats the rail
+   as an inset when it fits and reveals, exactly as it treats the sidebar.
+   The chrome style.css pins to the left edge or the window's middle does move,
+   because otherwise it is pinned to the middle of the rail. */
+body[data-route="board"] #status,
+body[data-route="board"] #keys { left: calc(var(--rail-w) + 16px); }
+body[data-route="board"] #hint,
+body[data-route="board"] #presentbar { margin-left: calc(var(--rail-w) / 2); }
+body.presenting #status, body.presenting #keys { left: 16px; }
+body.presenting #hint, body.presenting #presentbar { margin-left: 0; }
+
+/* ---------------------------------------------------------------- screen parts */
+
+.shead {
+  display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap;
+  margin-bottom: 22px; max-width: 1080px;
+}
+.shead h1 { font-size: 27px; font-weight: 700; letter-spacing: -.01em; line-height: 1.1; }
+.shead .sub { font-size: 13px; color: var(--ink-3); }
+.shead .actions { margin-left: auto; display: flex; align-items: center; gap: 7px; }
+
+.sect { margin-bottom: 30px; max-width: 1080px; }
+.sect > h2 {
+  font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .08em;
+  color: var(--ink-3); margin-bottom: 9px;
+  display: flex; align-items: center; gap: 8px;
+}
+.sect > h2 .count { font-weight: 500; letter-spacing: 0; text-transform: none; font-size: 11.5px; }
+.sect > h2 .actions { margin-left: auto; display: flex; gap: 6px; }
+
+/* ---------------------------------------------------------------- list rows
+ *
+ * One row shape for tasks, notes, messages and search results. It is a grid of
+ * lead / main / trail so that every screen's lists line up with every other's.
+ */
+
+.rows { display: flex; flex-direction: column; }
+.rows > .row + .row { border-top: 1px solid var(--rule-2); }
+
+.row {
+  display: flex; align-items: center; gap: 10px; width: 100%;
+  min-height: 34px; padding: 6px 9px; border-radius: var(--r-ctrl);
+  text-align: left; font-size: 14px; color: var(--ink);
+  transition: background var(--t-in) linear;
+}
+.row:hover { background: var(--hover); }
+.row.on { background: var(--accent-soft); }
+.row .rico { width: 16px; flex: none; text-align: center; color: var(--ink-3); font-size: 12px; }
+.row .rmain { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row .rsub { font-size: 12px; color: var(--ink-3); flex: none; }
+.row .rend { margin-left: auto; display: flex; align-items: center; gap: 7px; flex: none; }
+.row .racts { display: flex; gap: 2px; opacity: 0; transition: opacity var(--t-in) linear; }
+.row:hover .racts, .row.on .racts { opacity: 1; }
+.row.done .rmain { color: var(--ink-3); text-decoration: line-through; }
+.row.two-line { align-items: flex-start; padding-top: 8px; padding-bottom: 8px; }
+.row .rbody { flex: 1; min-width: 0; }
+.row .rbody .rmain { white-space: normal; }
+.row .rbody .rsub { display: block; margin-top: 2px; }
+
+/* A checkbox is the most-pressed thing in the app, so it is a real target. */
+.check {
+  width: 17px; height: 17px; flex: none; border-radius: var(--r-ctrl);
+  border: var(--border) solid var(--ink-3);
+  display: flex; align-items: center; justify-content: center;
+  font-size: 11px; color: transparent;
+  transition: background var(--t-in) linear, border-color var(--t-in) linear;
+}
+.check:hover { border-color: var(--ink); }
+.check.on { background: var(--accent); border-color: var(--accent); color: var(--paper); }
+.check.doing { border-color: var(--accent); box-shadow: inset 0 0 0 3px var(--accent-soft); }
+
+/* ---------------------------------------------------------------- pills & chips */
+
+.pill {
+  font-size: 11px; line-height: 1; padding: 4px 7px; border-radius: var(--r-ctrl);
+  background: var(--hover); color: var(--ink-2); white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.pill.accent { background: var(--accent-soft); color: var(--accent); }
+.pill.danger { background: color-mix(in srgb, var(--danger) 13%, transparent); color: var(--danger); }
+.pill.done   { background: color-mix(in srgb, var(--ink) 8%, transparent); color: var(--ink-3); }
+.pill.soft   { background: none; color: var(--ink-3); padding-left: 0; padding-right: 0; }
+
+/* Scoped to the screen surfaces: style.css already has a `.theme .chip`, the
+   colour swatch in the sidebar's theme picker, and these would dress it. */
+#screen .chip, #palette .chip, #capture .chip, #modal .chip {
+  font-size: 12px; padding: 5px 10px; border-radius: var(--r-ctrl);
+  border: var(--border) solid var(--rule); color: var(--ink-2);
+  transition: background var(--t-in) linear;
+}
+#screen .chip:hover, #modal .chip:hover { background: var(--hover); color: var(--ink); }
+#screen .chip.on, #modal .chip.on {
+  background: var(--accent-soft); border-color: var(--accent); color: var(--accent); font-weight: 600;
+}
+.chips { display: flex; flex-wrap: wrap; gap: 6px; margin-bottom: 16px; }
+
+/* Who a thing belongs to: initials, then the name when there is room. */
+.who { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ink-2); }
+.who i {
+  width: 19px; height: 19px; border-radius: 50%; flex: none;
+  display: flex; align-items: center; justify-content: center;
+  font-style: normal; font-size: 9.5px; font-weight: 700; letter-spacing: .02em;
+  background: var(--hover-2); color: var(--ink-2);
+}
+.who.me i    { background: var(--accent-soft); color: var(--accent); }
+.who.agent i { background: color-mix(in srgb, var(--fill-sage) 70%, transparent); color: var(--ink-2); }
+
+/* ---------------------------------------------------------------- buttons & inputs
+ *
+ * `.b` and its variants come from style.css and are used unchanged, so the
+ * sidebar and the screens press the same. Only what was missing is added.
+ */
+
+.b.sm { height: 24px; font-size: 12px; padding: 0 8px; }
+.b.ghost { background: none; color: var(--ink-3); }
+.b.ghost:hover { background: var(--hover); color: var(--ink); }
+
+.inp {
+  height: 32px; padding: 0 10px; border-radius: var(--r-ctrl);
+  border: var(--border) solid var(--rule); background: var(--paper);
+  color: var(--ink); font-size: 14px; min-width: 0;
+  -webkit-user-select: text; user-select: text;
+  transition: border-color var(--t-in) linear;
+}
+.inp::placeholder { color: var(--ink-3); }
+.inp:focus { outline: none; border-color: var(--accent); }
+.inp.big { height: 40px; font-size: 16px; }
+.inp.search { width: 230px; }
+.inp.wide { width: 100%; }
+textarea.inp { height: auto; padding: 9px 10px; line-height: 1.5; resize: vertical; font-family: var(--font-sans); }
+
+/* Inline quick-add: every list has one, and it is never a dialog. */
+.qa { display: flex; align-items: center; gap: 8px; padding: 4px 9px; }
+.qa .inp {
+  flex: 1; border: 0; background: none; padding-left: 0; height: 30px;
+}
+.qa .inp:focus { border: 0; }
+.qa::before { content: '+'; color: var(--ink-3); width: 16px; text-align: center; font-size: 14px; }
+
+/* ---------------------------------------------------------------- empty states */
+
+.empty {
+  padding: 40px 20px; text-align: center; color: var(--ink-3);
+  display: flex; flex-direction: column; align-items: center; gap: 7px;
+}
+.empty b { font-size: 14.5px; font-weight: 600; color: var(--ink-2); }
+.empty p { font-size: 13px; max-width: 42ch; line-height: 1.5; }
+.empty .b { margin-top: 6px; }
+.empty.small { padding: 22px 14px; }
+
+/* ---------------------------------------------------------------- two-pane */
+
+.two { display: grid; grid-template-columns: minmax(220px, 300px) 1fr; gap: 26px; align-items: start; }
+.two > .twoside { position: sticky; top: 0; }
+.two > .twomain { min-width: 0; }
+@media (max-width: 900px) { .two { grid-template-columns: 1fr; } .two > .twoside { position: static; } }
+
+/* ---------------------------------------------------------------- grid & tiles */
+
+.grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(216px, 1fr)); gap: 12px; max-width: 1080px; }
+.tile {
+  position: relative; border: var(--border) solid var(--rule); border-radius: var(--r-card);
+  background: var(--paper); overflow: hidden; cursor: default;
+  transition: border-color var(--t-in) linear;
+}
+.tile:hover { border-color: var(--accent); }
+.tile.on { border-color: var(--accent); box-shadow: inset 0 0 0 1px var(--accent); }
+.tile .thumb { height: 92px; background: var(--paper-2); border-bottom: var(--border) solid var(--rule-2); }
+.tile .tmeta { padding: 9px 11px 11px; }
+.tile .tmeta b { display: block; font-size: 13.5px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tile .tmeta i { display: block; font-style: normal; font-size: 11.5px; color: var(--ink-3); margin-top: 2px; }
+.tile .more {
+  position: absolute; top: 7px; right: 7px; opacity: 0;
+  background: var(--panel); border: var(--border) solid var(--rule);
+}
+.tile:hover .more { opacity: 1; }
+
+/* ---------------------------------------------------------------- popover menu */
+
+#popover { position: fixed; inset: 0; z-index: 70; pointer-events: none; }
+#popover[hidden] { display: none; }
+.pop {
+  position: fixed; pointer-events: auto; min-width: 176px; max-width: 280px;
+  padding: 5px; border-radius: var(--r-card);
+  background: var(--paper); border: var(--border) solid var(--rule);
+  box-shadow: var(--shadow-panel);
+  animation: popin var(--t-in) var(--ease);
+}
+@keyframes popin { from { opacity: 0 } to { opacity: 1 } }
+.popitem {
+  display: flex; align-items: center; gap: 10px; width: 100%;
+  height: 28px; padding: 0 8px; border-radius: var(--r-ctrl);
+  font-size: 13px; color: var(--ink); text-align: left;
+}
+.popitem span { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.popitem i { font-style: normal; font-size: 11px; color: var(--ink-3); }
+.popitem:hover { background: var(--hover); }
+.popitem.danger { color: var(--danger); }
+.popitem.on { color: var(--accent); font-weight: 600; }
+.popsep { height: 1px; background: var(--rule-2); margin: 4px 6px; }
+
+/* ---------------------------------------------------------------- overlays */
+
+.ovl {
+  position: fixed; inset: 0; z-index: 60;
+  background: var(--scrim);
+  display: flex; align-items: flex-start; justify-content: center;
+  padding-top: 14vh;
+  animation: fade var(--t-in) linear;
+}
+@keyframes fade { from { opacity: 0 } to { opacity: 1 } }
+
+#modal { position: fixed; inset: 0; z-index: 80; }
+#modal[hidden], #palette[hidden], #capture[hidden] { display: none; }
+
+.modalbox {
+  width: min(420px, 90vw); padding: 20px;
+  background: var(--paper); border: var(--border) solid var(--rule);
+  border-radius: var(--r-card); box-shadow: var(--shadow-panel);
+  display: flex; flex-direction: column; gap: 12px;
+}
+.modaltext { font-size: 14px; line-height: 1.5; color: var(--ink); }
+.modalacts { display: flex; justify-content: flex-end; gap: 8px; }
+
+/* ---------------------------------------------------------------- palette */
+
+#palette { position: fixed; inset: 0; z-index: 75; background: var(--scrim);
+           display: flex; align-items: flex-start; justify-content: center; padding-top: 12vh;
+           animation: fade var(--t-in) linear; }
+.palbox {
+  width: min(600px, 92vw); max-height: 62vh; display: flex; flex-direction: column;
+  background: var(--paper); border: var(--border) solid var(--rule);
+  border-radius: var(--r-card); box-shadow: var(--shadow-panel); overflow: hidden;
+}
+.palbox > input {
+  height: 48px; padding: 0 16px; border: 0; background: none;
+  font-size: 16px; color: var(--ink); outline: none;
+  border-bottom: var(--border) solid var(--rule-2);
+  -webkit-user-select: text; user-select: text;
+}
+.palbox > input::placeholder { color: var(--ink-3); }
+#palettelist { overflow-y: auto; padding: 5px; }
+#palettelist .row { border-radius: var(--r-ctrl); }
+
+/* ---------------------------------------------------------------- capture */
+
+#capture { position: fixed; inset: 0; z-index: 76; background: var(--scrim);
+           display: flex; align-items: flex-start; justify-content: center; padding-top: 18vh;
+           animation: fade var(--t-in) linear; }
+.capbox {
+  width: min(560px, 92vw);
+  background: var(--paper); border: var(--border) solid var(--rule);
+  border-radius: var(--r-card); box-shadow: var(--shadow-panel);
+  padding: 14px; display: flex; flex-direction: column; gap: 10px;
+}
+.capbox textarea {
+  border: 0; background: none; outline: none; resize: none;
+  font: 16px/1.45 var(--font-sans); color: var(--ink); min-height: 62px;
+  -webkit-user-select: text; user-select: text;
+}
+.capbox textarea::placeholder { color: var(--ink-3); }
+.capfoot { display: flex; align-items: center; gap: 8px; }
+.capmode {
+  font-size: 11px; font-weight: 700; text-transform: uppercase; letter-spacing: .07em;
+  padding: 4px 8px; border-radius: var(--r-ctrl);
+  background: var(--accent-soft); color: var(--accent);
+}
+#capture[data-mode="note"] .capmode { background: var(--hover-2); color: var(--ink-2); }
+.capbits { display: flex; gap: 5px; }
+.caphint { margin-left: auto; font-size: 11.5px; color: var(--ink-3); display: flex; align-items: center; gap: 6px; }
+
+/* ---------------------------------------------------------------- toasts */
+
+#toasts {
+  position: fixed; left: 50%; bottom: 26px; transform: translateX(-50%);
+  z-index: 90; display: flex; flex-direction: column; align-items: center; gap: 7px;
+  pointer-events: none;
+}
+.toast {
+  pointer-events: auto; display: flex; align-items: center; gap: 12px;
+  padding: 9px 14px; border-radius: var(--r-card);
+  background: var(--ink); color: var(--canvas);
+  font-size: 13px; box-shadow: var(--shadow-panel);
+  animation: toastin var(--t-in) var(--ease);
+}
+@keyframes toastin { from { opacity: 0 } to { opacity: 1 } }
+.toast.out { opacity: 0; transition: opacity var(--t-in) linear; }
+.toast .tact { color: var(--canvas); font-weight: 600; text-decoration: underline; }
+
+/* ---------------------------------------------------------------- keys */
+
+/* style.css already dresses <kbd> for the canvas key list; this is the screen
+   version, scoped so the two do not fight. */
+#screen kbd, #rail kbd, #palette kbd, #capture kbd, #modal kbd, .kbd {
+  font: 11px var(--font-mono); line-height: 1; white-space: nowrap;
+  padding: 3px 5px; border-radius: var(--r-ctrl);
+  background: var(--hover); color: var(--ink-2);
+  border: 1px solid var(--rule-2);
+}

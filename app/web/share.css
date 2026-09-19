@@ -1,0 +1,32 @@
+/* Atlas — sharing.
+ *
+ * Almost nothing: the Share button is a kit `.b`, the popover is `UI.menu`, the
+ * Shared screen is `.shead` + `.rows`. Only the few things the kit has no class
+ * for live here, and every value is a theme token.
+ */
+
+/* Shared reads as a state, not as an action, so it carries the accent the way a
+   selected control does rather than shouting in primary. */
+.sharebtn.on {
+  color: var(--accent);
+  border-color: var(--accent-soft);
+  background: var(--accent-soft);
+}
+
+/* In the canvas status bar it sits with the other small controls. */
+#status .sharebtn { margin-left: 2px; }
+
+/* A link is a long, uninteresting string: it may ellipsise, and it reads in the
+   monospace the rest of Atlas uses for anything literal. */
+#screen .sharelink {
+  font-family: ui-monospace, 'SF Mono', Menlo, monospace;
+  font-size: 11.5px;
+  color: var(--ink-3);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  direction: ltr;
+}
+
+#screen [data-screen='shared'] .row,
+#screen .row .rbody { min-width: 0; }

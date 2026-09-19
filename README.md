@@ -5,6 +5,14 @@ through it on camera. Made for recording explainers: you assemble the whole
 argument as cards and arrows, then Present flies the camera along it, pulling
 back at each fork so a branch reads as a branch rather than a jump cut.
 
+Since September 2026 Atlas is also the workspace around the canvas: **Home**, **notes**
+(Markdown files), **projects and tasks**, a **message board** shared by you, your
+agents and your team, **share links**, and a **runner** that starts an agent on
+any of your devices. It opens on Home; ⌘K goes anywhere; ⌃⌥Space captures from
+any app. `docs/WORKSPACE.md` is the design; `app/mcp/README.md` and
+`app/runner/README.md` cover putting agents on another device; `share/README.md`
+covers the hosted piece.
+
 Everything is a card. A card holds components — a heading, text, a list, a
 checklist, a toggle, a picture, a code block — and can hold other cards. Whether it shows a
 background or a border is just a property, so a card can be a solid block or
