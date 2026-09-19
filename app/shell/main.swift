@@ -1030,6 +1030,7 @@ final class Shell: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNa
         edit.addItem(withTitle: "Cut", action: Selector(("cut:")), keyEquivalent: "x")
         edit.addItem(withTitle: "Copy", action: Selector(("copy:")), keyEquivalent: "c")
         edit.addItem(withTitle: "Paste", action: Selector(("paste:")), keyEquivalent: "v")
+        edit.addItem(withTitle: "Select All", action: Selector(("selectAll:")), keyEquivalent: "a")
         edit.addItem(.separator())
         edit.addItem(item("Delete Selection", "\u{8}", "delete"))
         editItem.submenu = edit; main.addItem(editItem)

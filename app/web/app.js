@@ -343,10 +343,19 @@ const Atlas = {
   reset() { newBoard(null); },
 
   /* Menu commands all arrive here, and most of them are about a board. The menu
-     bar takes a key equivalent before the page ever sees it, so ⌘Z pressed on
-     the Tasks screen still lands here — it has to mean nothing rather than
-     complain, while "Tidy Board" with no board open is worth saying out loud. */
+     bar takes a key equivalent before the page ever sees it. Text editors keep
+     their own Undo/Redo; with no editor focused, canvas commands require a
+     board. "Tidy Board" with no board open is worth saying out loud. */
   menu(cmd) {
+    // Native menu equivalents arrive before the page's key handler. Keep text
+    // editing in the focused editor instead of changing the underlying board
+    // (or silently ignoring Undo on a note, task title, or message draft).
+    const focused = document.activeElement;
+    if ((cmd === 'undo' || cmd === 'redo') && focused &&
+        (focused.isContentEditable || /^(INPUT|TEXTAREA)$/.test(focused.tagName))) {
+      document.execCommand(cmd);
+      return;
+    }
     if (BOARD_ONLY.has(cmd) && !onBoard()) {
       if (!QUIET.has(cmd)) UI.toast('Open a board first');
       return;

@@ -483,7 +483,7 @@ kbd {
 
 body.presenting #side,
 body.presenting #status,
-body.presenting #toggleSide { opacity: 0; pointer-events: none; }
+body.presenting #toggleSide { visibility: hidden; opacity: 0; pointer-events: none; }
 body.presenting #side, body.presenting #status, body.presenting #toggleSide { transition: opacity var(--t-base) linear; }
 /* The shortcut list and the hint were left behind when the rest of the chrome
    learned to go. Both sit over the canvas at full strength, which on the one
