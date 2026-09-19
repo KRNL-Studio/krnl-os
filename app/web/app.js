@@ -271,6 +271,10 @@ const Atlas = {
   undo() {
     const e = this.log.pop();
     if (!e) return false;
+    /* Half-typed text belongs to the state being undone. Left noted, it was
+       written straight back the moment the caret left the card, so undoing while
+       still in the sentence you were writing appeared to do nothing at all. */
+    pending = null;
     const back = OPS[e.inverse.type](this, e.inverse);
     this.redoStack.push({ label: e.label, inverse: back, time: Date.now() });
     // An undo is itself an operation in the record. Nothing is ever erased from
@@ -285,6 +289,7 @@ const Atlas = {
   redo() {
     const e = this.redoStack.pop();
     if (!e) return false;
+    pending = null;                       // as undo, for the same reason
     const back = OPS[e.inverse.type](this, e.inverse);
     this.log.push({ label: e.label, inverse: back, time: Date.now() });
     Store.appendHistory({ t: Date.now(), by: 'user', label: 'Redo ' + e.label, op: e.inverse, inv: back });
