@@ -57,7 +57,7 @@ const Work = {
   /** Upsert. `id` null creates one and returns it; patch is a shallow merge,
    *  and null on a field deletes it. */
   put(kind, id, patch, by) {
-    const prefix = { task: 't', project: 'p', msg: 'm' }[kind];
+    const prefix = { task: 't', project: 'p', msg: 'm', run: 'r' }[kind];
     if (!prefix) throw new Error('unknown kind ' + kind);
     const key = id || WorkCore.id(prefix);
     this.append(WorkCore.event(by || this.me, kind + '.put', { id: key, patch: patch || {} }));

@@ -1,0 +1,122 @@
+/* Atlas — Home.
+ *
+ * Home is the first thing the app shows, every time, so this file adds as little
+ * as it can get away with: the list rows, pills, checks and empty states all come
+ * from workspace.css and look the same here as they do on every other screen.
+ * What is here is the shape of the page (one column, and a second one only when
+ * the window is genuinely wide) and the handful of parts Home invented — the
+ * capture line, the progress bar, the run tail, the agent dot.
+ *
+ * Same rules as the kit: no literal colour, radius or font, only var() off a
+ * theme token, so all four themes get a Home that looks like they meant it.
+ * Nothing animates over --t-in, and nothing animates position or size, because
+ * a screen that settles is a screen you wait for.
+ */
+
+.home { max-width: 1180px; }
+
+/* ---------------------------------------------------------------- capture line
+ *
+ * The fastest thing on the screen and the first thing the caret lands in. It is
+ * one field for the same reason the overlay is: a form you fill in is a reason
+ * not to write it down at all.
+ */
+
+.hcap { display: flex; align-items: center; gap: 8px; margin: -8px 0 26px; max-width: 1080px; }
+.hcap .inp { flex: 1; }
+.hcapbits { display: flex; gap: 5px; flex: none; }
+
+/* ---------------------------------------------------------------- the columns
+ *
+ * One column until there is room for two without either getting narrow. The
+ * right-hand one holds only what is a memory aid rather than a queue, so a
+ * window that cannot take it loses nothing — the sections simply follow on.
+ */
+
+.hgrid { display: grid; grid-template-columns: minmax(0, 1fr); gap: 0 34px; align-items: start; }
+.hmain, .hside { min-width: 0; }
+@media (min-width: 1240px) {
+  .hgrid { grid-template-columns: minmax(0, 1fr) 300px; }
+  .hside .sect { margin-bottom: 26px; }
+}
+
+.hsect > h2 .pill { margin-left: -2px; }
+
+/* ---------------------------------------------------------------- needs you */
+
+.hneed .rico { color: var(--accent); font-weight: 700; }
+.hfail .rico { color: var(--danger); font-weight: 700; }
+
+/* Two or three lines of a question, then an ellipsis: the whole thing is one
+   click away and a wall of text here is a wall of text you scroll past. */
+.hclamp {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2;
+  overflow: hidden; white-space: normal;
+}
+
+/* The reply is in the row. Answering an agent should not be a screen you go to. */
+.hreply { display: flex; align-items: center; gap: 7px; margin-top: 7px; }
+.hreply .inp { flex: 1; height: 28px; font-size: 13px; }
+.hreply kbd { opacity: 0; transition: opacity var(--t-in) linear; }
+.hreply:focus-within kbd { opacity: 1; }
+
+/* ---------------------------------------------------------------- tasks */
+
+.htask .htitle { cursor: text; }
+.htask .htitle:hover { text-decoration: underline; text-decoration-color: var(--rule); text-underline-offset: 3px; }
+.hedit { flex: 1; min-width: 0; height: 26px; font-size: 14px; }
+
+/* One quiet line, not an illustration: an empty Today is the good outcome. */
+.hquiet { font-size: 13px; color: var(--ink-3); padding: 3px 9px 0; }
+
+/* The collapsed group, and "show all" — the same small, calm control. */
+.hmore {
+  display: flex; align-items: center; gap: 8px; width: 100%;
+  height: 29px; padding: 0 9px; margin-top: 4px; border-radius: var(--r-ctrl);
+  font-size: 12px; color: var(--ink-3); text-align: left;
+  transition: background var(--t-in) linear, color var(--t-in) linear;
+}
+.hmore:hover { background: var(--hover); color: var(--ink); }
+.hmore .count { font-variant-numeric: tabular-nums; }
+.hmore .chev { display: inline-block; font-size: 9px; transition: transform var(--t-in) linear; }
+.hmore.open .chev { transform: rotate(90deg); }
+.rows.hnext { margin-left: 16px; }
+.hquietrow .rmain { color: var(--ink-3); font-size: 13px; }
+
+/* ---------------------------------------------------------------- projects */
+
+.hproj .pdot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
+.hbar {
+  width: 52px; height: 5px; flex: none; display: block; overflow: hidden;
+  border-radius: var(--r-ctrl); background: var(--hover-2);
+}
+.hbar i { display: block; height: 100%; background: var(--accent); }
+
+/* ---------------------------------------------------------------- agents & runs */
+
+.hdot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
+.hdot.on  { background: var(--accent); }
+.hdot.off { background: color-mix(in srgb, var(--ink) 22%, transparent); }
+.hrun .rico { color: var(--accent); }
+.hagent .hclip, .hrun .hclip { max-width: 15ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+/* A run's last words. Monospace because it is output, selectable because the
+   first thing you do with a failure is paste it somewhere. */
+.htail {
+  margin-top: 7px; padding: 6px 8px;
+  font: 11.5px/1.5 var(--font-mono); color: var(--ink-2);
+  background: var(--paper-2); border: var(--border) solid var(--rule-2); border-radius: var(--r-ctrl);
+  white-space: pre-wrap; word-break: break-word;
+  -webkit-user-select: text; user-select: text;
+  /* Whole lines, never half of one: a tail cut through the middle of a row of
+     text reads as a rendering fault rather than as "there is more". */
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 3; overflow: hidden;
+}
+.htail.open { display: block; max-height: 15em; overflow: auto; }
+
+/* ---------------------------------------------------------------- narrow */
+
+@media (max-width: 720px) {
+  .hcap { flex-wrap: wrap; }
+  .hcapbits { order: 3; }
+}

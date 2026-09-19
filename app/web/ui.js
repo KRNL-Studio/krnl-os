@@ -854,3 +854,4 @@ UI.init = function () {
 
 window.UI = UI;
 window.parseCapture = parseCapture;
+UI.parseCapture = parseCapture;      // §3.3 names it on UI; it is the same function

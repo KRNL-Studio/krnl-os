@@ -1,0 +1,314 @@
+/* Atlas — the message board.
+ *
+ * A feed and a box to type in. Everything here is a var() off a theme token, so
+ * the same board is a black-ruled Brutalist slab, a warm Paper page, an Editorial
+ * hairline column and a Marker sketch without a line of theme-specific CSS.
+ *
+ * Two widths matter: the Inbox's main pane, and the ~360px column the project
+ * page embeds a thread in. `.narrow` is set from a ResizeObserver rather than a
+ * media query, because a 360px column inside a 1400px window is not a small
+ * window. Nothing animates for longer than --t-in.
+ */
+
+/* ---------------------------------------------------------------- the board */
+
+.mbd {
+  display: flex; flex-direction: column;
+  height: 100%; min-height: 340px; min-width: 0;
+  -webkit-user-select: text; user-select: text;
+}
+
+.mfeed {
+  flex: 1; min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+  padding: 2px 2px 8px;
+}
+.mfeed::-webkit-scrollbar { width: 10px; }
+.mfeed::-webkit-scrollbar-thumb {
+  background: var(--hover-2); border-radius: var(--r-ctrl);
+  border: 3px solid transparent; background-clip: padding-box;
+}
+
+.mlist { display: flex; flex-direction: column; }
+
+.mearlier { display: flex; justify-content: center; padding: 6px 0 10px; }
+.mearlier[hidden] { display: none; }
+
+/* ---------------------------------------------------------------- day rule */
+
+.mday {
+  display: flex; align-items: center; gap: 10px;
+  margin: 16px 0 8px; color: var(--ink-3);
+  font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .08em;
+}
+.mday::before, .mday::after { content: ''; flex: 1; height: 1px; background: var(--rule-2); }
+.mlist > .mday:first-child { margin-top: 2px; }
+
+/* ---------------------------------------------------------------- a message */
+
+.mmsg {
+  position: relative;
+  display: grid;
+  grid-template-columns: 1fr auto;
+  align-items: start;
+  gap: 0 10px;
+  padding: 6px 10px 7px;
+  border-radius: var(--r-ctrl);
+  transition: background var(--t-in) linear;
+}
+.mmsg:hover { background: var(--hover); }
+.mmsg.cont { padding-top: 1px; }
+.mmsg.sub {
+  margin-left: 18px;
+  border-left: var(--border) solid var(--rule-2);
+  border-top-left-radius: 0; border-bottom-left-radius: 0;
+}
+
+/* Waiting on Rohit. The one thing in the feed that is allowed to shout. */
+.mmsg.needs {
+  background: var(--accent-soft);
+  box-shadow: inset 2px 0 0 var(--accent);
+}
+.mmsg.needs:hover { background: var(--accent-soft); }
+.mmsg.resolved .mtext { color: var(--ink-2); }
+
+/* UI.go('inbox', {id}) lands here. It fades in and out at the kit's one speed. */
+.mmsg.mflash { background: var(--accent-soft); box-shadow: inset 0 0 0 var(--border) var(--accent); }
+
+.mhead {
+  grid-column: 1 / -1;
+  display: flex; align-items: center; gap: 7px; flex-wrap: wrap;
+  margin-bottom: 2px;
+}
+.mhead .who { gap: 5px; }
+.mhead .who b { font-weight: 600; font-size: 12.5px; color: var(--ink); }
+.mhead .who i { width: 18px; height: 18px; font-size: 9px; }
+
+.mtag {
+  font-size: 9.5px; font-weight: 700; letter-spacing: .06em; text-transform: uppercase;
+  padding: 2px 5px; border-radius: var(--r-ctrl);
+  background: var(--hover-2); color: var(--ink-3);
+}
+.mtag.guest { background: color-mix(in srgb, var(--fill-butter) 60%, transparent); color: var(--ink-2); }
+.mtag.bolt { background: none; padding: 0; font-size: 11px; letter-spacing: 0; }
+
+.mdev {
+  font-size: 11px; color: var(--ink-3); font-family: var(--font-mono);
+}
+.mdev::before { content: '@'; opacity: .6; }
+
+.mkind { padding: 2px 6px; font-size: 10px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; }
+.mkind.question { background: var(--accent-soft); color: var(--accent); }
+.mkind.result   { background: color-mix(in srgb, var(--fill-sage) 75%, transparent); color: var(--ink-2); }
+.mkind.status   { background: var(--hover); color: var(--ink-3); }
+
+.mto { font-size: 11.5px; color: var(--ink-3); }
+.mage { font-size: 11px; color: var(--ink-3); font-variant-numeric: tabular-nums; margin-left: auto; }
+.mage.mtiny { margin-left: 0; }
+
+.mbody { grid-column: 1; min-width: 0; }
+.mtext {
+  font-size: 14px; line-height: 1.5; color: var(--ink);
+  white-space: pre-wrap; overflow-wrap: anywhere;
+}
+.mtext a.mlink { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; cursor: pointer; }
+.mtext code.mtick {
+  font: 12.5px/1.4 var(--font-mono);
+  padding: 1px 4px; border-radius: var(--r-ctrl);
+  background: var(--hover-2); color: var(--ink);
+}
+.mtext pre.mcode {
+  margin: 6px 0; padding: 9px 11px; overflow-x: auto;
+  background: var(--paper-2); border: var(--border) solid var(--rule-2);
+  border-radius: var(--r-ctrl);
+  white-space: pre;
+}
+.mtext pre.mcode code { font: 12.5px/1.5 var(--font-mono); color: var(--ink); }
+
+.mfoot { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; margin-top: 5px; }
+.mfoot:empty { display: none; }
+.mtask { color: var(--ink-2); cursor: pointer; }
+.mtask:hover { background: var(--hover-2); color: var(--ink); }
+.mchan { cursor: pointer; font-size: 11px; }
+.mchan:hover { color: var(--accent); }
+
+/* Actions sit in the second column so the text never reflows when they appear. */
+.macts {
+  grid-column: 2; grid-row: 2;
+  display: flex; align-items: center; gap: 2px;
+  opacity: 0; transition: opacity var(--t-in) linear;
+}
+.mmsg:hover .macts, .mmsg:focus-within .macts, .mmsg.needs .macts { opacity: 1; }
+.mbd.narrow .macts { opacity: 1; }
+
+.mmore {
+  align-self: flex-start;
+  margin: 2px 0 2px 28px; padding: 3px 8px;
+  font-size: 11.5px; color: var(--ink-3);
+  border-radius: var(--r-ctrl); background: var(--hover);
+  transition: color var(--t-in) linear;
+}
+.mmore:hover { color: var(--accent); }
+
+/* ---------------------------------------------------------------- reply box */
+
+.mreply {
+  margin: 4px 0 8px 28px; padding: 9px 10px;
+  border: var(--border) solid var(--rule); border-radius: var(--r-ctrl);
+  background: var(--paper);
+  display: flex; flex-direction: column; gap: 7px;
+}
+.mreplyto { font-size: 11.5px; color: var(--ink-3); display: flex; align-items: center; gap: 6px; }
+.mrin { width: 100%; resize: none; min-height: 34px; }
+.mreplyacts { display: flex; justify-content: flex-end; gap: 6px; }
+
+/* ---------------------------------------------------------------- composer */
+
+.mcomp {
+  position: relative; flex: none;
+  padding: 10px 2px 2px;
+  border-top: var(--border) solid var(--rule-2);
+  display: flex; flex-direction: column; gap: 7px;
+}
+
+.mcto { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.mcto[hidden] { display: none; }
+.mctol {
+  font-size: 10px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase;
+  color: var(--ink-3);
+}
+.mctoname { display: inline-flex; align-items: center; gap: 6px; }
+.mctox { color: var(--ink-3); }
+.mneeds {
+  display: inline-flex; align-items: center; gap: 6px; cursor: pointer;
+  font-size: 12px; color: var(--ink-2);
+  padding: 3px 8px; border-radius: var(--r-ctrl); background: var(--hover);
+}
+.mneeds input { accent-color: var(--accent); margin: 0; }
+
+.mcrow { display: flex; align-items: flex-end; gap: 8px; }
+.mcin { flex: 1; resize: none; min-height: 36px; max-height: 190px; }
+.msend { flex: none; height: 30px; }
+
+.mchint {
+  display: flex; align-items: center; gap: 6px;
+  font-size: 11px; color: var(--ink-3);
+}
+.msep { opacity: .5; }
+.mbd.narrow .mchint, .mbd.compact .mchint { display: none; }
+
+/* The @ picker. Anchored to the composer, above the caret, never a popover the
+   feed has to know about. */
+.mpick {
+  position: absolute; left: 0; right: 0; bottom: calc(100% - 4px);
+  max-height: 232px; overflow-y: auto; z-index: 20;
+  padding: 5px; border-radius: var(--r-card);
+  background: var(--paper); border: var(--border) solid var(--rule);
+  box-shadow: var(--shadow-panel);
+}
+.mpick[hidden] { display: none; }
+.mpickitem {
+  display: flex; align-items: center; gap: 8px; width: 100%;
+  height: 30px; padding: 0 8px; border-radius: var(--r-ctrl);
+  text-align: left; font-size: 13px; color: var(--ink);
+}
+.mpickitem:hover, .mpickitem.on { background: var(--hover); }
+.mpickitem.on { color: var(--accent); }
+.mpickdot {
+  width: 6px; height: 6px; border-radius: 50%; flex: none;
+  background: var(--ink-3); opacity: .35;
+}
+.mpickdot.on { background: var(--fill-sage); opacity: 1; box-shadow: 0 0 0 2px color-mix(in srgb, var(--fill-sage) 35%, transparent); }
+.mpickdoing {
+  margin-left: auto; font-style: normal; font-size: 11px; color: var(--ink-3);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 45%;
+}
+
+/* ---------------------------------------------------------------- compact */
+
+.mbd.compact .mmsg, .mbd.narrow .mmsg { padding: 5px 7px 6px; }
+.mbd.compact .mtext, .mbd.narrow .mtext { font-size: 13.5px; }
+.mbd.compact .mday, .mbd.narrow .mday { margin: 12px 0 6px; }
+.mbd.narrow .mmsg { grid-template-columns: 1fr; }
+.mbd.narrow .macts { grid-column: 1; grid-row: auto; margin-top: 4px; }
+.mbd.narrow .mmsg.sub { margin-left: 10px; }
+.mbd.narrow .mreply, .mbd.narrow .mmore { margin-left: 10px; }
+.mbd.narrow .mdev, .mbd.narrow .mtag:not(.bolt) { display: none; }
+
+/* ---------------------------------------------------------------- inbox screen
+ *
+ * Channels on the left, one thread on the right, both full height. The screen
+ * does not scroll; the feed does.
+ */
+
+#screen[data-screen="inbox"] { padding: 26px 26px 20px; }
+
+.ibx {
+  display: grid; grid-template-columns: 218px minmax(0, 1fr);
+  gap: 22px; height: 100%; min-height: 0;
+}
+
+.ibxside {
+  min-height: 0; overflow-y: auto; overscroll-behavior: contain;
+  border-right: var(--border) solid var(--rule-2); padding-right: 10px;
+}
+.ibxside::-webkit-scrollbar { width: 0; }
+.ibxlist { display: flex; flex-direction: column; gap: 1px; }
+
+.ibxhead {
+  font-size: 10.5px; font-weight: 700; text-transform: uppercase; letter-spacing: .08em;
+  color: var(--ink-3); padding: 14px 8px 5px;
+}
+
+.ibxrow {
+  display: flex; align-items: center; gap: 7px; width: 100%;
+  min-height: 28px; padding: 3px 8px; border-radius: var(--r-ctrl);
+  font-size: 13px; color: var(--ink-2); text-align: left;
+  transition: background var(--t-in) linear, color var(--t-in) linear;
+}
+.ibxrow:hover { background: var(--hover); color: var(--ink); }
+.ibxrow.on { background: var(--accent-soft); color: var(--accent); font-weight: 600; }
+.ibxico { width: 13px; flex: none; text-align: center; color: var(--ink-3); font-size: 12px; }
+.ibxname { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.ibxname i { font-style: normal; color: var(--ink-3); font-size: 11px; }
+.ibxn {
+  flex: none; font-size: 10.5px; font-weight: 600; font-variant-numeric: tabular-nums;
+  min-width: 16px; height: 16px; padding: 0 4px; border-radius: var(--r-ctrl);
+  display: flex; align-items: center; justify-content: center;
+  background: var(--hover-2); color: var(--ink-2);
+}
+.ibxn.needs { background: var(--accent); color: var(--paper); }
+
+.ibxrow.agent { flex-wrap: wrap; }
+.ibxdot {
+  width: 6px; height: 6px; border-radius: 50%; flex: none; margin: 0 3px;
+  background: var(--ink-3); opacity: .35;
+}
+.ibxdot.on { background: var(--fill-sage); opacity: 1; box-shadow: 0 0 0 2px color-mix(in srgb, var(--fill-sage) 35%, transparent); }
+.ibxdoing {
+  flex-basis: 100%; padding-left: 19px; font-size: 11px; color: var(--ink-3);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.ibxdoing:empty { display: none; }
+
+.ibxmain { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+.ibxtop {
+  display: flex; align-items: baseline; gap: 12px; flex-wrap: wrap;
+  padding-bottom: 12px; margin-bottom: 4px;
+  border-bottom: var(--border) solid var(--rule-2);
+}
+.ibxtop h1 { font-size: 21px; font-weight: 700; letter-spacing: -.01em; }
+.ibxtop .sub {
+  font-size: 12.5px; color: var(--ink-3);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 52ch;
+}
+.ibxtop .actions { margin-left: auto; display: flex; gap: 6px; }
+.ibxthread { flex: 1; min-height: 0; }
+.ibxthread .mbd { min-height: 0; }
+
+@media (max-width: 760px) {
+  .ibx { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); gap: 12px; }
+  .ibxside {
+    border-right: 0; border-bottom: var(--border) solid var(--rule-2);
+    padding-right: 0; padding-bottom: 8px; max-height: 172px;
+  }
+}
