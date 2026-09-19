@@ -223,6 +223,9 @@
     this.view = opts.view || null;          // { kind:'needs'|'all'|'agent', agent? }
     this.compact = !!opts.compact;
     this.limit = PAGE;
+    this.tail = 0;
+    this.older = 0;
+    this.newer = 0;
     this.openReply = null;
     this.replyEl = null;
     this.expanded = new Set();
@@ -261,6 +264,7 @@
         <div class="mfeed">
           <div class="mearlier" hidden><button class="b sm ghost" data-act="earlier">Load earlier</button></div>
           <div class="mlist"></div>
+          <div class="mearlier mnewer" hidden><button class="b sm ghost" data-act="newer">Jump to the latest</button></div>
         </div>
       </div>`);
     host.appendChild(box);
@@ -268,11 +272,15 @@
     this.feedEl = box.querySelector('.mfeed');
     this.listEl = box.querySelector('.mlist');
     this.earlierEl = box.querySelector('.mearlier');
+    this.newerEl = box.querySelector('.mnewer');
 
     this.onClick = e => this.click(e);
     box.addEventListener('click', this.onClick);
     this.onScroll = () => {
-      if (this.feedEl.scrollTop < 48) this.loadEarlier();
+      const f = this.feedEl;
+      if (!f) return;
+      if (f.scrollTop < 48) this.loadEarlier();
+      else if (this.newer && f.scrollHeight - f.scrollTop - f.clientHeight < 48) this.loadNewer();
     };
     this.feedEl.addEventListener('scroll', this.onScroll, { passive: true });
 
@@ -371,9 +379,15 @@
   Thread.prototype.items = function () {
     const st = Work.state;
     const pool = this.pool(st);
-    const from = Math.max(0, pool.length - this.limit);
-    const win = pool.slice(from);
+    /* The window is `limit` messages ending `tail` short of the newest. Normally
+       tail is 0 and this is simply the end of the channel; revealing something
+       from last month moves the window there rather than rendering everything
+       in between. */
+    const end = Math.max(1, pool.length - this.tail);
+    const from = Math.max(0, end - this.limit);
+    const win = pool.slice(from, end);
     this.older = from;
+    this.newer = pool.length - end;
 
     const inWin = new Set(win.map(m => m.id));
     const kids = new Map();
@@ -467,12 +481,15 @@
   Thread.prototype.draw = function (force) {
     if (this.dead) return;
     const f = this.feedEl;
-    const stick = force || this.atBottom();
+    // Sticking means "keep showing the newest". When the window is parked in
+    // history there is no newest on screen to keep showing.
+    const stick = (force || this.atBottom()) && !this.tail;
     const wasH = f.scrollHeight, wasTop = f.scrollTop;
 
     this.reconcile(this.items());
 
     this.earlierEl.hidden = !this.older;
+    this.newerEl.hidden = !this.newer;
     if (stick) this.stick();
     else if (this.grew) f.scrollTop = wasTop + (f.scrollHeight - wasH);
     this.grew = false;
@@ -786,7 +803,8 @@
         this.openPick(this.pickQuery(), this.pick.at);
         return;
       }
-      if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); this.choose(this.pick.i); return; }
+      // ⇧↩ is a newline, always. The picker does not get to take it.
+      if ((e.key === 'Enter' && !e.shiftKey) || e.key === 'Tab') { e.preventDefault(); this.choose(this.pick.i); return; }
       if (e.key === 'Escape') { e.preventDefault(); this.closePick(); return; }
     }
     if (e.key === 'Enter' && !e.shiftKey && !e.altKey && !e.isComposing) { e.preventDefault(); this.send(); }
@@ -814,6 +832,7 @@
     this.paintTo();
     this.closePick();
     this.grow();
+    this.tail = 0;               // saying something puts you back at the end
     this.draw(true);
     ta.focus();
   };
@@ -834,6 +853,7 @@
     const id = b.dataset.id;
     const act = b.dataset.act;
     if (act === 'earlier') { e.preventDefault(); this.loadEarlier(true); return; }
+    if (act === 'newer') { e.preventDefault(); this.loadNewer(true); return; }
     if (act === 'expand') { this.expanded.add(id); this.draw(); return; }
     if (act === 'cancelreply') { this.closeReply(); return; }
     if (act === 'reply') { this.openReplyFor(id); return; }
@@ -899,6 +919,14 @@
     setTimeout(() => { this.loading = false; }, 60);
   };
 
+  /** Coming back down out of history. */
+  Thread.prototype.loadNewer = function (all) {
+    if (!this.newer) return;
+    if (all || this.newer <= PAGE) { this.tail = 0; this.limit = PAGE; }
+    else this.tail = Math.max(0, this.tail - PAGE);
+    this.draw(this.tail === 0);
+  };
+
   /** Scroll to a message and mark it, without animating anything for longer than
    *  the kit's one entrance duration. */
   Thread.prototype.reveal = function (id) {
@@ -907,7 +935,9 @@
     const pool = this.pool(st);
     const at = pool.findIndex(m => m.id === id);
     if (at < 0) return false;
-    while (pool.length - this.limit > at && this.limit < pool.length) this.limit += PAGE;
+    // Park the window over it rather than rendering everything since.
+    this.limit = PAGE;
+    this.tail = Math.max(0, pool.length - 1 - at - Math.floor(PAGE / 2));
     this.expanded.add(st.messages[id].replyTo || id);
     this.draw();
     const node = this.nodes.get(id);
