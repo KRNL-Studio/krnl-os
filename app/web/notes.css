@@ -147,6 +147,12 @@
   margin: var(--n-gap) 0;
   position: relative;
 }
+
+/* No `content-visibility: auto` here, and that is a decision rather than an
+   omission. In a 5,000-line note it takes Blink's keystroke from 15.6ms to
+   0.1ms — and Safari's from 2.0ms to 146ms, measured. WebKit lays this out
+   well already and the "optimisation" is a catastrophe in the engine we ship.
+   Anyone tempted to add it back: measure in Safari first. */
 .ned > .nb:first-child { margin-top: 0; }
 
 /* Headings have presence: size, weight, and more air above than below, so they

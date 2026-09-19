@@ -27,8 +27,8 @@
  * ---------------------------------------------------------------- the model
  *
  * Every block element carries `_m`, the model it was rendered from, including
- * `src` — the exact source lines it was parsed from. A block is re-read from the
- * DOM only when a MutationObserver has seen it change; otherwise `src` is
+ * `raw` — the exact source lines it was parsed from. A block is re-read from the
+ * DOM only when a MutationObserver has seen it change; otherwise `raw` is
  * written straight back out. So a note an agent wrote with `1)` numbering, four
  * space indents and a trailing blank line inside a fence comes back byte for
  * byte after you fix a typo in the title, and a 5,000 line note serialises in
@@ -51,8 +51,10 @@
 const esc = t => String(t == null ? '' : t)
   .replace(/[&<>"]/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[m]));
 
-/* A block. `src` is the lines it was parsed from and is dropped the moment the
-   block is edited; `gap` is the blank lines that came before it.
+/* A block. `raw` is the lines it was parsed from and is dropped the moment the
+   block is edited; `gap` is the blank lines that came before it. It is NOT
+   called `src`: an image block has a `src` of its own, and one field meaning
+   two things is how an image quietly loses its file.
 
      { t:'h',     level:1|2|3, text }
      { t:'p',     text }                       text may hold soft breaks
@@ -97,7 +99,7 @@ function fromMarkdown(md) {
 
   const out = [];
   let i = 0, gap = 0;
-  const push = (b, src) => { b.gap = gap; b.src = src; out.push(b); gap = 0; };
+  const push = (b, lines) => { b.gap = gap; b.raw = lines; out.push(b); gap = 0; };
 
   while (i < lines.length) {
     const line = lines[i];
@@ -200,12 +202,14 @@ function renderBlock(b, n) {
   }
 }
 
-/** Blank lines between two blocks when the source did not say. */
+/* Blank lines between two blocks when the source did not say. Items of one
+   list sit together; a bullet list that runs straight into a numbered one is
+   two lists, and gets the blank line that says so. */
 function defaultGap(prev, b) {
-  return prev && b && prev.t === 'li' && b.t === 'li' ? 0 : 1;
+  return prev && b && prev.t === 'li' && b.t === 'li' && prev.kind === b.kind ? 0 : 1;
 }
 
-/** Blocks -> Markdown. A block that still carries `src` is written back exactly. */
+/** Blocks -> Markdown. A block that still carries `raw` is written back exactly. */
 function toMarkdown(blocks) {
   const list = Array.isArray(blocks) ? blocks.filter(Boolean) : [];
   const nums = numbering(list);
@@ -213,9 +217,15 @@ function toMarkdown(blocks) {
   let prev = null;
   for (let j = 0; j < list.length; j++) {
     const b = list[j];
-    const lines = b.src ? b.src.slice() : renderBlock(b, nums[j]);
+    const lines = b.raw ? b.raw.slice() : renderBlock(b, nums[j]);
     if (out.length) {
-      const g = b.gap == null ? defaultGap(prev, b) : b.gap;
+      let g = b.gap == null ? defaultGap(prev, b) : b.gap;
+      /* A gap of none is only true if the next block can stand on its own line.
+         Two paragraphs written back to back are one paragraph when they are
+         read again, and two quotes are one quote — so a zero here, whether it
+         came from a parse or from a paste, is corrected rather than obeyed.
+         The serialiser has to be safe for any model, not only its own. */
+      if (!g && (!startsBlock(lines[0]) || (prev && prev.t === 'quote' && b.t === 'quote'))) g = 1;
       for (let k = 0; k < g; k++) out.push('');
     }
     for (let k = 0; k < lines.length; k++) out.push(lines[k]);
@@ -228,7 +238,7 @@ function toMarkdown(blocks) {
 function canon(blocks) {
   return (blocks || []).map(b => {
     const c = {};
-    for (const k in b) if (k !== 'src' && k !== 'gap') c[k] = b[k];
+    for (const k in b) if (k !== 'raw' && k !== 'gap') c[k] = b[k];
     return c;
   });
 }
@@ -474,19 +484,57 @@ function caretOffset(el) {
 }
 
 function putCaret(el, offset) {
-  const walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
-  let seen = 0, node = null, at = 0;
-  while (walk.nextNode()) {
-    const n = walk.currentNode;
-    if (n.parentNode && n.parentNode.closest && n.parentNode.closest('[data-skip]')) continue;
-    const len = n.nodeValue.length;
-    if (seen + len >= offset) { node = n; at = offset - seen; break; }
-    seen += len;
-  }
+  const p = pointIn(el, offset);
   const r = document.createRange();
-  if (node) r.setStart(node, Math.max(0, Math.min(at, node.nodeValue.length)));
+  if (p) r.setStart(p.node, p.at);
   else { r.selectNodeContents(el); r.collapse(false); }
   r.collapse(true);
+  const sel = getSelection();
+  sel.removeAllRanges(); sel.addRange(r);
+  return r;
+}
+
+/* The (node, offset) `n` characters into a block.
+ *
+ * Empty text nodes are skipped, and that is not a tidiness question. WebKit and
+ * Chromium both leave a zero-length text node behind after extractContents, and
+ * one of those sitting at the front of a paragraph matches offset 0 — so the
+ * caret would land beside the <em> the writer is standing in rather than inside
+ * it, and a second ⌘I would nest another one instead of taking it off. */
+function pointIn(el, n, inner) {
+  const walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+  let seen = 0, last = null;
+  while (walk.nextNode()) {
+    const node = walk.currentNode;
+    if (node.parentNode && node.parentNode.closest && node.parentNode.closest('[data-skip]')) continue;
+    const len = node.nodeValue.length;
+    if (!len) continue;
+    /* `inner` asks a different question. An offset on a node boundary belongs
+       to two nodes at once, and for a caret the end of the earlier one is
+       right — it is where typing continues. For "what is the character here
+       wearing?" it is wrong: offset 10 of "make this **bold**" would answer
+       with the plain text before the bold rather than the bold itself. */
+    if (inner ? seen + len > n : seen + len >= n) return { node, at: Math.max(0, n - seen) };
+    seen += len;
+    last = node;
+  }
+  return last ? { node: last, at: last.nodeValue.length } : null;
+}
+
+/** How many characters into `el` a (node, offset) point is. */
+function offsetIn(el, node, off) {
+  const r = document.createRange();
+  r.selectNodeContents(el);
+  try { r.setEnd(node, off); } catch { return 0; }
+  return r.toString().length;
+}
+
+/** Select characters a..b of a block. */
+function selectIn(el, a, b) {
+  const p = pointIn(el, a), q = pointIn(el, b);
+  if (!p || !q) return null;
+  const r = document.createRange();
+  r.setStart(p.node, p.at); r.setEnd(q.node, q.at);
   const sel = getSelection();
   sel.removeAllRanges(); sel.addRange(r);
   return r;
@@ -1137,7 +1185,17 @@ const Screen = {
     const tail = document.createRange();
     tail.selectNodeContents(el);
     try { tail.setStart(r.endContainer, r.endOffset); } catch { return document.createDocumentFragment(); }
-    return tail.extractContents();
+    const frag = tail.extractContents();
+    /* An empty block holds a <br> so it has somewhere to put the caret. That
+       filler is furniture, not content, and carrying it into the next block
+       turns it into a blank line the writer never typed — which inside a code
+       fence is a blank line in their file. */
+    if (!frag.textContent) {
+      let onlyFiller = frag.childNodes.length > 0;
+      frag.childNodes.forEach(n => { if (!(n.nodeType === 1 && n.nodeName === 'BR')) onlyFiller = false; });
+      if (onlyFiller) return document.createDocumentFragment();
+    }
+    return frag;
   },
 
   insertAfter(el, model, frag) {
@@ -1247,14 +1305,22 @@ const Screen = {
     /* A fence you cannot get out of is a trap. Enter on a trailing empty line
        leaves it, the way it leaves a list — and ⌘↩ leaves from anywhere. */
     if (t === 'code') {
-      const all = plainFrom(el).replace(/\n$/, '');
-      const at = caretOffset(el);
-      if ((e.metaKey || e.ctrlKey) || (at >= all.length && /\n[ \t]*$/.test(all))) {
-        if (!(e.metaKey || e.ctrlKey)) {
+      const sel = getSelection();
+      const r = sel && sel.rangeCount ? sel.getRangeAt(0) : null;
+      let before = '', after = '';
+      if (r) {
+        const a = r.cloneRange(); a.selectNodeContents(el); a.setEnd(r.startContainer, r.startOffset);
+        const b = r.cloneRange(); b.selectNodeContents(el); b.setStart(r.endContainer, r.endOffset);
+        before = a.toString(); after = b.toString();
+      }
+      const onBlankLastLine = /\n[ \t]*$/.test(before) && !after.replace(/\n$/, '');
+      if ((e.metaKey || e.ctrlKey) || onBlankLastLine) {
+        if (onBlankLastLine && !(e.metaKey || e.ctrlKey)) {
+          // Take the blank line with us; it was the way out, not content.
+          const keep = before.replace(/\n[ \t]*$/, '').length;
           this.quiet(() => {
-            const p = this.pointAt(el, all.replace(/\n[ \t]*$/, '').length);
-            const end = this.pointAt(el, all.length);
-            if (p && end) { const r = document.createRange(); r.setStart(p.node, p.at); r.setEnd(end.node, end.at); r.deleteContents(); }
+            const p = this.pointAt(el, keep);
+            if (p && r) { const d = document.createRange(); d.setStart(p.node, p.at); d.setEnd(r.startContainer, r.startOffset); d.deleteContents(); }
             el._d = 1;
           });
         }
@@ -1431,19 +1497,7 @@ const Screen = {
     putCaret(nb, 0);
   },
 
-  /** The (node, offset) `n` characters into a block. */
-  pointAt(el, n) {
-    const walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
-    let seen = 0;
-    while (walk.nextNode()) {
-      const node = walk.currentNode;
-      if (node.parentNode && node.parentNode.closest('[data-skip]')) continue;
-      const len = node.nodeValue.length;
-      if (seen + len >= n) return { node, at: n - seen };
-      seen += len;
-    }
-    return null;
-  },
+  pointAt(el, n) { return pointIn(el, n); },
 
   // ------------------------------------------------------------- keys
 
@@ -1523,18 +1577,36 @@ const Screen = {
   },
 
   /* Bold, italic and code without execCommand, which in WebKit produces
-     <span style> as happily as <b> and would put foreign styling in the file. */
+     <span style> as happily as <b> and would put foreign styling in the file.
+     Everything is done in character offsets rather than node references,
+     because the DOM under a selection is rearranged by the very edit we are
+     making — and because that is what lets one ⌘B cover three paragraphs. */
   wrapSel(tag) {
     const ed = this.ed;
     const sel = getSelection();
     if (!ed || !sel || !sel.rangeCount || sel.isCollapsed) return;
     const r = sel.getRangeAt(0);
     if (!ed.contains(r.commonAncestorContainer)) return;
-    const el = this.cur();
-    if (el && el.dataset.t === 'code') return;
 
-    const inside = node => {
-      let n = node.nodeType === 3 ? node.parentNode : node;
+    const dead = { code: 1, hr: 1, img: 1 };
+    const blocks = [];
+    for (let el = ed.firstElementChild; el; el = el.nextElementSibling) {
+      if (!el.classList.contains('nb') || dead[el.dataset.t]) continue;
+      if (r.intersectsNode(el)) blocks.push(el);
+    }
+    if (!blocks.length) return;
+
+    // Where the selection starts and ends inside each block, measured now.
+    const spans = blocks.map(el => {
+      const a = el.contains(r.startContainer) || el === r.startContainer
+        ? offsetIn(el, r.startContainer, r.startOffset) : 0;
+      const z = el.contains(r.endContainer) || el === r.endContainer
+        ? offsetIn(el, r.endContainer, r.endOffset) : blockLen(el);
+      return [a, z];
+    });
+
+    const nearest = node => {
+      let n = node && node.nodeType === 3 ? node.parentNode : node;
       while (n && n !== ed) {
         const t = n.nodeName.toLowerCase();
         if (t === tag || (tag === 'strong' && t === 'b') || (tag === 'em' && t === 'i')) return n;
@@ -1543,29 +1615,51 @@ const Screen = {
       return null;
     };
 
-    const have = inside(r.startContainer);
+    // Already formatted? Ask about the characters inside the selection, not
+    // about the boundary they sit on.
+    const p0 = pointIn(blocks[0], spans[0][0], true);
+    const p1 = pointIn(blocks[0], Math.max(spans[0][0], spans[0][1] - 1), true);
+    const have = p0 && nearest(p0.node);
+    const off = !!(have && p1 && have.contains(p1.node));
+
     this.quiet(() => {
-      if (have && have.contains(r.endContainer)) {
-        const parent = have.parentNode;
-        const kids = [];
-        while (have.firstChild) { kids.push(have.firstChild); parent.insertBefore(have.firstChild, have); }
-        have.remove();
+      blocks.forEach((el, i) => {
+        const [a, z] = spans[i];
+        if (a >= z) return;
+        const sr = selectIn(el, a, z);
+        if (!sr) return;
+        if (off) {
+          const ip = pointIn(el, a, true);
+          const tgt = nearest(ip ? ip.node : sr.startContainer);
+          if (tgt) {
+            const parent = tgt.parentNode;
+            while (tgt.firstChild) parent.insertBefore(tgt.firstChild, tgt);
+            tgt.remove();
+          }
+        } else {
+          const frag = sr.extractContents();
+          const w = document.createElement(tag);
+          w.appendChild(frag);
+          if (tag === 'code') w.textContent = w.textContent;   // no formatting inside code
+          sr.insertNode(w);
+        }
+        el.normalize();            // no empty text nodes left for the caret to find
+        el._d = 1;
+      });
+    });
+
+    // Put the selection back where the writer left it.
+    const first = blocks[0], last = blocks[blocks.length - 1];
+    const a = spans[0][0], z = spans[spans.length - 1][1];
+    if (first === last) selectIn(first, a, z);
+    else {
+      const p = pointIn(first, a), q = pointIn(last, z);
+      if (p && q) {
         const nr = document.createRange();
-        if (kids.length) { nr.setStartBefore(kids[0]); nr.setEndAfter(kids[kids.length - 1]); }
-        sel.removeAllRanges(); sel.addRange(nr);
-      } else {
-        const frag = r.extractContents();
-        const w = document.createElement(tag);
-        w.appendChild(frag);
-        if (tag === 'code') w.textContent = w.textContent;   // no formatting inside code
-        r.insertNode(w);
-        const nr = document.createRange();
-        nr.selectNodeContents(w);
+        nr.setStart(p.node, p.at); nr.setEnd(q.node, q.at);
         sel.removeAllRanges(); sel.addRange(nr);
       }
-      const b = this.cur();
-      if (b) b._d = 1;
-    });
+    }
     this.schedule();
   },
 
@@ -1668,7 +1762,8 @@ const Screen = {
     let at = el, lastEl = null;
     this.quiet(() => {
       for (const b of blocks) {
-        delete b.src;
+        delete b.raw;
+        delete b.gap;              // it is going somewhere else now
         const nb = blockEl(b, resolve);
         nb._d = 1;
         at.after(nb); at = nb; lastEl = nb;
@@ -1756,8 +1851,10 @@ function htmlToMarkdown(html) {
     return s;
   };
 
-  const walk = (node, depth) => {
-    node.childNodes.forEach(n => {
+  const walk = (node, depth) => { node.childNodes.forEach(n => walkOne(n, depth)); };
+
+  const walkOne = (n, depth) => {
+    {
       if (n.nodeType === 3) { const t = n.nodeValue.trim(); if (t) out.push(t, ''); return; }
       if (n.nodeType !== 1) return;
       const tag = n.nodeName.toLowerCase();
@@ -1775,19 +1872,19 @@ function htmlToMarkdown(html) {
         let i = 1;
         n.childNodes.forEach(li => {
           if (li.nodeType !== 1 || li.nodeName.toLowerCase() !== 'li') return;
-          const nested = li.querySelector(':scope > ul, :scope > ol');
           const clone = li.cloneNode(true);
-          clone.querySelectorAll(':scope > ul, :scope > ol').forEach(x => x.remove());
+          clone.querySelectorAll('ul, ol').forEach(x => x.remove());
           const pad = '    '.repeat(Math.min(1, depth));
           out.push(pad + (tag === 'ol' ? (i++) + '. ' : '- ') + inline(clone).trim());
-          if (nested) walk(li, depth + 1);
+          // Only the nested lists, not the item's own text again.
+          li.querySelectorAll(':scope > ul, :scope > ol').forEach(sub => walkOne(sub, depth + 1));
         });
         if (!depth) out.push('');
         return;
       }
       if (tag === 'table' || tag === 'br') { const t = inline(n).trim(); if (t) out.push(t, ''); return; }
       walk(n, depth);
-    });
+    }
   };
 
   walk(doc.body, 0);
