@@ -512,11 +512,107 @@ behaviour otherwise. Board and note tools stay local-only (they need the
 library); on a machine with no `~/Atlas` they say so plainly. Registering an
 agent is just `atlas_checkin` with a name like `codex@rog` — no accounts.
 
-**The app** (`sync.js`): when `share.json` exists, local writes still apply
-instantly and land in `log.jsonl`, and are pushed; it pulls every 5s while
-focused, 30s otherwise, and on focus. `log.jsonl` is rewritten in server order
-when foreign events arrive, with unsent events kept as the tail. Offline: keeps
-working, pushes later.
+**The app** (`sync.js`, with `work.js` owning the file). No `share.json`, or one
+without both an `endpoint` and an `ownerKey`, and sync is simply off: nothing is
+wired up and the app is as local as it was before. Otherwise:
+
+*The cache and its invariant.* `log.jsonl` stops being the record and becomes a
+cache of the shared log, always in this shape:
+
+```
+log.jsonl = [ events the server has ordered, each carrying its seq ]
+         ++ [ local events it has not acknowledged, with no seq ]
+```
+
+There is no sidecar cursor: the last seq is the largest seq in the file. In
+memory that file is `Work.events`, and `Work.applied` is how many of its entries
+are physically on disk — the tail past `applied` is what is buffered for the next
+append. `Work.pending()`, `Work.lastSeq()`, `Work.integrate()` and
+`Work.rewrite()` are the only additions to §3.1; the public contract there is
+unchanged, because five screens depend on it.
+
+*Push.* Every event with no seq, in batches of ≤ 500. A pushed event is **not**
+marked as sent — it gets its seq when it comes back through `events.pull`, keyed
+by `eid`. That one decision is what makes a lost response harmless: the retry
+pushes the same eids, the server ignores them, and the pull that follows says
+where they landed. Nothing is counted twice because an answer went missing.
+
+*Pull.* `events.pull { since: lastSeq }`, looped until it comes back empty, every
+page collected and handed to `work.js` in one go so a cycle can cause at most one
+rewrite. Because the function assigns seq under a per-owner lock, a puller never
+sees a gap, so `since` can safely be the largest seq received. What arrives is
+then one of three things, cheapest first:
+
+- **only seqs** — every eid was already here and nothing foreign came with them.
+  The lines on disk are already in the right order, so the seqs are recorded in
+  memory and written out at the next rewrite. A restart before that just pulls
+  them again and matches them by eid: no loss, no duplication, one wasted push.
+- **an append** — the cache is a prefix of where it should be. The new events are
+  reduced and appended. This is the common case on a device with nothing unsent.
+- **a rewrite** — a foreign event belongs in front of something still unsent, so
+  the order would differ. State is replayed from `server-ordered ++ pending` and
+  the whole file is replaced.
+
+*Rewrites* go through `work.compact`, which needs no new bridge method: the Swift
+side writes whatever string it is handed, atomically, so §2's "one snapshot line"
+is really "replace the file with this text". Three things make it safe to swap
+the file under other writers. Everything on disk that the new list does not
+mention is read back and carried across first, so an agent's append cannot be
+dropped by the replace. Anything the user types while the write is in flight is
+still buffered, so it goes back on the tail afterwards. And a rewrite that fails
+commits nothing at all — not even the seqs it learned — because moving the cursor
+past events it failed to store is how a device loses them for good. There is
+still a window of one atomic rename during which a local append can land in the
+old inode; it is narrow, rewrites are rare, and `work.compact` always had it.
+
+*Snapshots.* The cloud log is never compacted by clients, and while sync is on
+the app does not compact locally either: `Work.compact()` returns immediately and
+rewrites keep the file honest instead. A `snapshot` line already in a local log
+is not pushable — a device replaying one would discard everything another device
+said before it — so on the first sync it is expanded back into one `put` per
+item, with eids derived deterministically from the snapshot's own contents, and
+the snapshot line is dropped. It replays to the same state, with one wrinkle: a
+done task's `doneAt` becomes its `updated`, because that is all a single put can
+say. Note that compacting locally before a first sync throws away the original
+event identities, so those puts are new events and win over anything already on
+the server for the same ids — another reason compaction and sync do not mix.
+
+*Migration.* An event written before eids existed gets one at the first sync: a
+128-bit FNV digest of the line, so two devices holding the same legacy file
+invent the same eid and the server unions them instead of filing everything
+twice. Two byte-identical lines collapse into one, which is safe because every
+event this log carries is idempotent. First sync with an existing local log and
+an empty server pushes everything; with a non-empty server it is a union by eid.
+
+*Local agents.* An MCP server on this Mac in local mode appends to the same file.
+`Work.externalChange()` picks those lines up, they have no seq, so they are
+pending and go out on the next push. The bookkeeping survives a rewrite because
+`applied` is always the number of lines on disk, however they got there.
+
+*Cadence.* Pull every 5s while the window is focused and visible, 30s otherwise,
+immediately on focus, on `visibilitychange` and on `online`; push immediately
+after a local write, debounced 300ms. Failures back off 5s → 60s, doubling, and
+any of those wake-ups clears the backoff. A rejected key (401/403) is reported
+rather than retried hard.
+
+*Status.* `Sync.status` is `{ on, online, pending, lastSync, error }` and
+`Sync.on(fn)` reports changes. `ui.js` shows nothing while that is healthy; when
+it is not, a dot and a few words appear at the foot of the rail — `offline · 3
+unsent`, or `key rejected`. The key is read once, sent in `x-atlas-owner`, and
+never written to a log, a message or an error.
+
+*The wire.* `fetch(endpoint, { method:'POST', headers:{ 'content-type':
+'application/json', 'x-atlas-owner': key }, body })`, straight from the page. A
+`file://` page inside WKWebView sends `Origin: null`; WebKit accepts that against
+`access-control-allow-origin: *` provided the preflight also names
+`x-atlas-owner`, which the function and the dev server both do. Verified from a
+real WKWebView against `share/dev-server.mjs` before any of this was written, so
+there is no `http.post` bridge method and the shell is untouched.
+
+Tested by `app/sync-test.mjs` (`node app/sync-test.mjs`, zero dependencies): two
+app instances and an MCP-style remote writer over one server, plus 200 randomised
+schedules, asserting convergence, no loss and no double-application every time.
+It finishes against a real `share/dev-server.mjs` it spawns itself.
 
 **Phone / any browser**: the viewer has an owner mode — open
 `…/atlas-share/?me`, paste the workspace key once — showing projects, tasks and

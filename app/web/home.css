@@ -46,6 +46,7 @@
 
 .hneed .rico { color: var(--accent); font-weight: 700; }
 .hfail .rico { color: var(--danger); font-weight: 700; }
+.hlink:hover { color: var(--accent); text-decoration: underline; text-underline-offset: 2px; }
 
 /* Two or three lines of a question, then an ellipsis: the whole thing is one
    click away and a wall of text here is a wall of text you scroll past. */
@@ -98,7 +99,12 @@
 .hdot.on  { background: var(--accent); }
 .hdot.off { background: color-mix(in srgb, var(--ink) 22%, transparent); }
 .hrun .rico { color: var(--accent); }
-.hagent .hclip, .hrun .hclip { max-width: 15ch; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+/* A two-line row's body wraps by default; an agent name and its one-line status
+   should ellipsise instead, so a long `doing` cannot make the row three deep. */
+.hagent .rmain { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hagent .rsub {
+  display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden;
+}
 
 /* A run's last words. Monospace because it is output, selectable because the
    first thing you do with a failure is paste it somewhere. */

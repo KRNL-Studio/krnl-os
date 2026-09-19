@@ -473,9 +473,26 @@
     this.reconcile(this.items());
 
     this.earlierEl.hidden = !this.older;
-    if (stick) f.scrollTop = f.scrollHeight;
+    if (stick) this.stick();
     else if (this.grew) f.scrollTop = wasTop + (f.scrollHeight - wasH);
     this.grew = false;
+  };
+
+  /* Messages off screen are not laid out (content-visibility), so scrollHeight
+     is partly an estimate and one write lands near the bottom rather than on it.
+     Landing near it is what makes the real sizes down there get computed, so the
+     second write is exact. A frame callback would be the natural place for it,
+     but a window that is not painting never gets one. */
+  Thread.prototype.stick = function () {
+    const f = this.feedEl;
+    if (!f) return;
+    f.scrollTop = f.scrollHeight;
+    clearTimeout(this.stickT);
+    this.stickT = setTimeout(() => {
+      if (this.dead || !this.feedEl) return;
+      const g = this.feedEl;
+      if (g.scrollHeight - g.scrollTop - g.clientHeight > 1) g.scrollTop = g.scrollHeight;
+    }, 0);
   };
 
   Thread.prototype.reconcile = function (list) {
@@ -687,6 +704,7 @@
     const p = people().find(x => x.name === this.to);
     this.toNameEl.innerHTML =
       `<span class="who ${kindOf(this.to)}"><i>${esc(initials(this.to))}</i><b>${esc(shown(this.to))}</b></span>` +
+      (device(this.to) ? `<span class="mdev">${esc(device(this.to))}</span>` : '') +
       (p && p.runner ? '<span class="mtag bolt" title="can be summoned on its device">⚡</span>' : '');
     this.needsBox.checked = this.needsReply;
   };
@@ -703,14 +721,24 @@
   Thread.prototype.openPick = function (query, at) {
     const q = String(query || '').toLowerCase();
     const sum = new Set(WorkCore.sel.summonable(Work.state).map(a => a.agent));
-    const list = people().filter(p =>
-      !q || p.name.toLowerCase().includes(q) || shown(p.name).toLowerCase().includes(q)).slice(0, 8);
+    /* Two agents can share a name across devices, so the device is part of what
+       is shown. What you typed at the front of a name beats it in the middle. */
+    const hit = p => {
+      const n = p.name.toLowerCase(), d = shown(p.name).toLowerCase();
+      if (!q) return 2;
+      if (n.startsWith(q) || d.startsWith(q)) return 2;
+      if (n.includes(q) || d.includes(q)) return 1;
+      return 0;
+    };
+    const list = people().map(p => [p, hit(p)]).filter(x => x[1])
+      .sort((a, b) => b[1] - a[1]).map(x => x[0]).slice(0, 8);
     if (!list.length) { this.closePick(); return; }
     this.pick = { list, at, i: Math.min(this.pick ? this.pick.i : 0, list.length - 1) };
     this.pickEl.hidden = false;
     this.pickEl.innerHTML = list.map((p, i) => `
       <button type="button" class="mpickitem${i === this.pick.i ? ' on' : ''}" data-i="${i}">
         <span class="who ${p.kind}"><i>${esc(initials(p.name))}</i><b>${esc(shown(p.name))}</b></span>
+        ${device(p.name) ? `<span class="mdev">${esc(device(p.name))}</span>` : ''}
         ${p.kind === 'agent' ? `<span class="mpickdot${p.online ? ' on' : ''}"></span>` : ''}
         ${sum.has(p.name) ? '<span class="mtag bolt">⚡</span>' : ''}
         <i class="mpickdoing">${esc(p.doing || (p.kind === 'person' ? 'collaborator' : p.name === 'me' ? 'you' : ''))}</i>
@@ -898,7 +926,11 @@
     if (!document.body.contains(this.host)) { this.unmount(); return; }
     const stick = this.atBottom();
     this.draw();
-    if (stick) markRead(this.readChannel(), Work.state);
+    /* The rail and the channel list are drawn by listeners that ran before this
+       one, so a channel that has just been read would stay bold until the next
+       change. Saying so once is cheaper than ordering the listeners; markRead is
+       idempotent, so this settles immediately. */
+    if (stick && markRead(this.readChannel(), Work.state)) UI.onWork();
     if (this.toEl && !this.toEl.hidden) this.paintTo();
   };
 
@@ -910,6 +942,7 @@
     try { this.off && this.off(); } catch (e) { /* already gone */ }
     clearInterval(this.tick);
     clearTimeout(this.flashT);
+    clearTimeout(this.stickT);
     if (this.ro) { try { this.ro.disconnect(); } catch (e) {} this.ro = null; }
     if (this.feedEl) this.feedEl.removeEventListener('scroll', this.onScroll);
     if (this.box) this.box.removeEventListener('click', this.onClick);
@@ -973,7 +1006,11 @@
       this.openThread(true);
       if (params && params.id) {
         const id = params.id;
-        requestAnimationFrame(() => { if (this.thread) this.thread.reveal(id); });
+        // Synchronously, because a background window does not paint and a frame
+        // callback would never come; then once more, in case the pane was still
+        // being laid out and scrollIntoView had nothing to measure.
+        this.thread.reveal(id);
+        setTimeout(() => { if (this.thread) this.thread.reveal(id); }, 0);
       }
     },
 
@@ -1091,6 +1128,7 @@
                  : s.kind === 'agent' ? { channel: 'general', view: { kind: 'agent', agent: s.id } }
                  : { channel: 'general', view: { kind: s.kind } };
       this.thread = thread(this.hostEl, opts);
+      this.drawSide();         // the thread has just marked this channel read
     },
   });
 })();

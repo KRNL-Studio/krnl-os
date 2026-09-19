@@ -54,6 +54,14 @@
   padding: 6px 10px 7px;
   border-radius: var(--r-ctrl);
   transition: background var(--t-in) linear;
+
+  /* Two hundred messages of wrapped text is ~120ms of layout, and all but a
+     dozen of them are off screen. This lets the engine skip the rest until they
+     are scrolled to; the intrinsic size is a measured average of a two-line
+     message, and `auto` makes the engine remember each one's real size once it
+     has been seen, so scrolling back over it does not move anything. */
+  content-visibility: auto;
+  contain-intrinsic-size: auto 58px;
 }
 .mmsg:hover { background: var(--hover); }
 .mmsg.cont { padding-top: 1px; }

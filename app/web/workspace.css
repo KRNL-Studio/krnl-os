@@ -72,6 +72,20 @@
 }
 .rail-foot { margin-top: auto; padding-top: 10px; display: flex; flex-direction: column; gap: 2px; }
 
+/* Cloud sync, and only when it is not working. #railsync is empty the rest of
+   the time, so it takes no room and says nothing. */
+.rail-sync {
+  display: flex; align-items: center; gap: 7px;
+  height: 26px; padding: 0 9px; margin-top: 2px;
+  font-size: 11.5px; color: var(--ink-3);
+}
+.rail-sync-dot {
+  width: 6px; height: 6px; border-radius: 50%; flex: none;
+  background: var(--ink-3);
+}
+.rail-sync.bad { color: var(--ink-2); }
+.rail-sync.bad .rail-sync-dot { background: var(--danger); }
+
 /* The rail is navigation. Presenting is the one time the window is the board. */
 body.presenting #rail { display: none; }
 

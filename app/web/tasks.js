@@ -35,6 +35,9 @@
   const orderOf = t => (t.order ?? t.created ?? 0);
   const isMine = a => !a || a === 'me';
   const projectOf = id => (id && S().projects[id]) || null;
+  /* A projectId pointing at a project that no longer exists — deleted on another
+     device, most likely — must not make the task disappear. It is loose. */
+  const homeless = t => !projectOf(t.projectId);
 
   function initials(name) {
     const s = String(name || '').replace(/^@/, '').trim();
@@ -365,19 +368,29 @@
     host.addEventListener('dragend', () => this.clearDrop());
     /* A row is skipped while it holds the focus, so it is redrawn the moment the
        focus leaves — that is where a change an agent made mid-typing lands. */
-    host.addEventListener('focusout', () => setTimeout(() => this.draw(), 0));
+    host.addEventListener('focusout', e => {
+      /* Write before redrawing, not after: the redraw rebuilds this panel from
+         state, and anything still sitting in the debounce would be rendered
+         away and then written back a beat later. */
+      const ta = e.target.closest?.('textarea[data-notes]');
+      if (ta) this.notesNow(ta.dataset.notes, ta.value);
+      setTimeout(() => this.draw(), 0);
+    });
     host.addEventListener('input', e => {
       const ta = e.target.closest('textarea[data-notes]');
       if (ta) this.notesLater(ta.dataset.notes, ta.value);
     });
   };
 
+  List.prototype.notesNow = function (id, text) {
+    clearTimeout(this.notesTimers.get(id));
+    this.notesTimers.delete(id);
+    if (S().tasks[id] && (S().tasks[id].notes || '') !== text) Work.put('task', id, { notes: text || null });
+  };
+
   List.prototype.notesLater = function (id, text) {
     clearTimeout(this.notesTimers.get(id));
-    this.notesTimers.set(id, setTimeout(() => {
-      this.notesTimers.delete(id);
-      if (S().tasks[id] && (S().tasks[id].notes || '') !== text) Work.put('task', id, { notes: text || null });
-    }, 700));
+    this.notesTimers.set(id, setTimeout(() => this.notesNow(id, text), 700));
   };
 
   List.prototype.flushNotes = function () {
@@ -393,6 +406,10 @@
 
   List.prototype.draw = function () {
     if (!document.body.contains(this.host)) return;
+    /* Where the cursor was standing, in case what it was standing on leaves the
+       list — ticking a task off an open-only view is the common case, and the
+       cursor belongs on whatever moved up into its place, not back at the top. */
+    const wasAt = this.order.indexOf(this.cursor);
     this.groups = this.opts.groups() || [];
     const keys = this.groups.map(g => g.key);
     keyed(this.host, keys, k => UI.h(`<section class="tgroup" data-g="${E(k)}">
@@ -402,7 +419,17 @@
       </section>`));
     this.order = [];
     for (const g of this.groups) this.drawGroup(g);
-    if (this.cursor && !this.order.includes(this.cursor)) this.cursor = this.order[0] || null;
+    if (this.cursor && !this.order.includes(this.cursor)) {
+      const at = wasAt < 0 ? 0 : Math.min(wasAt, this.order.length - 1);
+      this.cursor = this.order.length ? this.order[at] : null;
+      const el = this.rowEl(this.cursor);
+      if (el) { el._sig = null; this.drawRow(el, S().tasks[this.cursor], this.groupOf(this.cursor)); }
+    }
+  };
+
+  /** The group a drawn task currently sits in. */
+  List.prototype.groupOf = function (id) {
+    return this.groups.find(g => g.tasks.some(t => t.id === id)) || { key: '', tasks: [] };
   };
 
   List.prototype.drawGroup = function (g) {
@@ -486,7 +513,16 @@
     let exp = row.querySelector('.texp');
     if (!expanded) { exp && exp.remove(); return; }
     if (!exp) { exp = UI.h('<div class="texp"></div>'); row.appendChild(exp); }
+    /* Notes that are typed but not yet written outlive the redraw. Writing them
+       here instead would re-enter draw() halfway through it; the debounce that
+       is already pending will land them a moment later. */
+    const old = exp.querySelector('textarea[data-notes]');
+    const pending = old && this.notesTimers.has(t.id) ? old.value : null;
     exp.innerHTML = this.expandedHTML(t);
+    if (pending !== null) {
+      const ta = exp.querySelector('textarea[data-notes]');
+      if (ta) ta.value = pending;
+    }
   };
 
   List.prototype.expandedHTML = function (t) {
@@ -613,6 +649,10 @@
       this.editing = null;
       const v = input.value.trim();
       if (save && v && v !== t.title) Work.put('task', id, { title: v });
+      /* Let the focus go before redrawing: a row that holds the caret is
+         skipped, which is exactly what protects a half-typed word — and would
+         otherwise leave this field on screen after it has been committed. */
+      if (document.activeElement === input) input.blur();
       const row2 = this.rowEl(id);
       if (row2) row2._sig = null;
       this.draw();
@@ -851,7 +891,7 @@
       const open = openTasks();
       const t = UI.today();
       return {
-        inbox: open.filter(x => !x.projectId).length,
+        inbox: open.filter(homeless).length,
         today: Work.sel.today(S()).length,
         upcoming: open.filter(x => x.due && x.due > t).length,
         all: open.length,
@@ -949,7 +989,7 @@
       const t = UI.today();
 
       if (f.kind === 'inbox') {
-        const tasks = open.filter(x => !x.projectId).sort(byManual);
+        const tasks = open.filter(homeless).sort(byManual);
         return [{ key: 'inbox', label: '', tasks, manual: true, patch: { projectId: null } }];
       }
 
@@ -980,7 +1020,7 @@
 
       if (f.kind === 'all') {
         const out = [];
-        const loose = open.filter(x => !x.projectId).sort(byManual);
+        const loose = open.filter(homeless).sort(byManual);
         if (loose.length) out.push({ key: 'p:none', label: 'No project', tasks: loose, manual: true, patch: { projectId: null }, showProject: false });
         for (const p of Work.sel.projects(S())) {
           const tasks = open.filter(x => x.projectId === p.id).sort(byManual);
@@ -1009,7 +1049,7 @@
       if (f.kind === 'person') {
         const mine = open.filter(x => (x.assignee || 'me') === f.id).sort(byManual);
         const out = [];
-        const loose = mine.filter(x => !x.projectId);
+        const loose = mine.filter(homeless);
         if (loose.length) out.push({ key: 'x:none', label: 'No project', tasks: loose, manual: true, patch: { projectId: null, assignee: f.id } });
         for (const p of Work.sel.projects(S())) {
           const tasks = mine.filter(x => x.projectId === p.id);

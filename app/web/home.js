@@ -116,6 +116,7 @@ const Home = {
   sig: {},              // the HTML each section last drew
   dirty: false,         // a patch was held back because something had focus
   navKey: null,         // the row the keyboard is on, by identity not index
+  navAt: 0,             // where that row was, for when it stops existing
   open7: false,         // Next 7 days, collapsed until asked for
   timer: null,
 
@@ -221,13 +222,50 @@ const Home = {
   paint() {
     if (!this.el || !document.body.contains(this.el)) return;
     const s = Work.state;
+    const m = this.model(s);
     this.dirty = false;
     this.set('needs', this.needsHTML(s));
-    this.set('today', this.todayHTML(s));
-    this.set('projects', this.projectsHTML(s));
+    this.set('today', this.todayHTML(s, m));
+    this.set('projects', this.projectsHTML(s, m));
     this.set('jump', this.jumpHTML());
     this.set('agents', this.agentsHTML(s));
     this.applyCursor();
+  },
+
+  /* One pass over the workspace per paint.
+   *
+   * Home asks three questions of the same thousand tasks — what is due, what is
+   * open in each project, how far along is each project — and asking them one at
+   * a time is three scans and three sorts to draw one screen, every time an
+   * agent checks in. `open` is `sel.tasks({ open: true })`, sorted once; `today`
+   * is exactly what `sel.today` selects out of it; `total`/`done` are
+   * `sel.progress` for every project at once rather than a scan per project.
+   */
+  model(s) {
+    const day = UI.today(), week = UI.addDays(day, 7);
+    const open = Work.sel.tasks(s, { open: true });
+    const total = {}, done = {}, openCount = {}, nextDue = {}, unread = {};
+    const today = [], soon = [];
+
+    for (const id in s.tasks) {
+      const t = s.tasks[id];
+      if (!t.projectId) continue;
+      total[t.projectId] = (total[t.projectId] || 0) + 1;
+      if (t.status === 'done') done[t.projectId] = (done[t.projectId] || 0) + 1;
+    }
+    for (const t of open) {
+      if ((t.due && t.due <= day) || t.status === 'doing') today.push(t);
+      else if (t.due && t.due <= week) soon.push(t);
+      if (!t.projectId) continue;
+      openCount[t.projectId] = (openCount[t.projectId] || 0) + 1;
+      if (t.due && (!nextDue[t.projectId] || t.due < nextDue[t.projectId])) nextDue[t.projectId] = t.due;
+    }
+    for (const id in s.messages) {
+      const msg = s.messages[id];
+      if (msg.resolved || msg.by === 'me' || !msg.channel || msg.channel === 'general') continue;
+      unread[msg.channel] = (unread[msg.channel] || 0) + 1;
+    }
+    return { day, open, today, soon, total, done, openCount, nextDue, unread };
   },
 
   /** Write a section only when it changed, and never while it is being typed in. */
@@ -277,7 +315,9 @@ const Home = {
         <span class="rico">?</span>
         <div class="rbody">
           <div class="rmain hclamp" data-act="open-msg" data-id="${id}">${UI.esc(m.text || '')}</div>
-          <div class="rsub">${who(m.by)} · ${proj ? UI.esc(proj.name) + ' · ' : ''}${UI.esc(UI.ago(m.created))}</div>
+          <div class="rsub">${who(m.by)} · ${proj
+            ? `<span class="hlink" data-act="open-project" data-id="${UI.esc(proj.id)}">${UI.esc(proj.name)}</span> · `
+            : ''}${UI.esc(UI.ago(m.created))}</div>
           <div class="hreply">
             <input class="inp" data-reply="${id}" data-keep="reply:${id}" placeholder="Reply…"
                    autocomplete="off" spellcheck="false">
@@ -312,12 +352,10 @@ const Home = {
 
   // ------------------------------------------------------- 2. today
 
-  todayHTML(s) {
-    const today = UI.today();
-    const list = Work.sel.today(s);                       // due today or earlier, or doing
+  todayHTML(s, m) {
+    const list = m.today;                                 // due today or earlier, or doing
     const shown = list.slice(0, CAP.today);
-    const soonAll = Work.sel.tasks(s, { open: true })
-      .filter(t => t.due && t.due > today && t.due <= UI.addDays(today, 7));
+    const soonAll = m.soon;
     const soon = soonAll.slice(0, CAP.next7);
 
     const body = list.length
@@ -336,7 +374,7 @@ const Home = {
               soonAll.length - soon.length} more in Tasks</span></button>` : ''}</div>` : ''}` : '';
 
     const overdue = list.filter(t => UI.overdue(t.due)).length;
-    return `<h2>Today <span class="count">${list.length}</span>${
+    return `<h2>Today${list.length ? ` <span class="count">${list.length}</span>` : ''}${
       overdue ? `<span class="pill danger">${overdue} overdue</span>` : ''}
       <span class="actions"><button class="b sm ghost" data-act="go-tasks">All tasks</button></span></h2>
       ${body}${next7}`;
@@ -362,26 +400,13 @@ const Home = {
 
   // ------------------------------------------------------- 3. projects
 
-  projectsHTML(s) {
+  projectsHTML(s, m) {
     const projects = Work.sel.projects(s).filter(p => p.status === 'active');
-    const open = Work.sel.tasks(s, { open: true });
-
-    // One pass for the two counts that would otherwise be a scan per project.
-    const nextDue = {}, openCount = {};
-    for (const t of open) {
-      if (!t.projectId) continue;
-      openCount[t.projectId] = (openCount[t.projectId] || 0) + 1;
-      if (t.due && (!nextDue[t.projectId] || t.due < nextDue[t.projectId])) nextDue[t.projectId] = t.due;
-    }
-    const unread = {};
-    for (const m of Object.values(s.messages)) {
-      if (m.resolved || !m.channel || m.channel === 'general' || m.by === 'me') continue;
-      unread[m.channel] = (unread[m.channel] || 0) + 1;
-    }
+    const { openCount, nextDue, unread } = m;
 
     const shown = projects.slice(0, CAP.projects);
     const rows = shown.map(p => {
-      const n = Work.sel.progress(s, p.id);
+      const n = { total: m.total[p.id] || 0, done: m.done[p.id] || 0 };
       const pct = n.total ? Math.round((n.done / n.total) * 100) : 0;
       const due = nextDue[p.id];
       return `
@@ -436,13 +461,17 @@ const Home = {
     const agents = Object.values(s.agents || {}).sort((a, b) => b.t - a.t);
     const running = Work.sel.runs(s, { status: 'running' }).slice(0, CAP.runs);
     if (!agents.length && !running.length) return '';
+    /* Who a device has offered to start on request — the selector's rule, not a
+       re-reading of the `runner` flag, so "summonable" means here what it means
+       in Run with ▸. */
+    const summonable = new Set(Work.sel.summonable(s, now).map(a => a.agent));
 
     const runRows = running.map(r => {
       const task = r.taskId && s.tasks[r.taskId];
       const tail = tailText(r.tail, 2);
       return `
         <div class="row two-line hrun" data-nav data-navkey="r:${UI.esc(r.id)}" data-kind="run" data-id="${UI.esc(r.id)}">
-          <span class="rico hspin">▸</span>
+          <span class="rico">▸</span>
           <div class="rbody">
             <div class="rmain hclamp" data-act="tail">${UI.esc(r.to || 'run')}${task ? ' — ' + UI.esc(task.title) : ''}</div>
             <div class="rsub">running · ${UI.esc(UI.ago(r.startedAt || r.created))}</div>
@@ -451,17 +480,22 @@ const Home = {
         </div>`;
     }).join('');
 
-    const agentRows = agents.slice(0, CAP.agents).map(a => `
-      <div class="row hagent" data-nav data-navkey="a:${UI.esc(a.agent)}" data-kind="agent" data-id="${UI.esc(a.agent)}">
-        <span class="rico"><span class="hdot ${now - a.t < ONLINE ? 'on' : 'off'}"
-              title="${now - a.t < ONLINE ? 'online' : 'last seen ' + UI.esc(UI.ago(a.t))}"></span></span>
-        <span class="rmain">${UI.esc(a.agent)}</span>
-        <span class="rend">
-          ${a.doing ? `<span class="rsub hclip">${UI.esc(a.doing)}</span>` : ''}
-          ${a.runner ? '<span class="pill soft">summonable</span>' : ''}
-          <span class="rsub">${UI.esc(UI.ago(a.t))}</span>
-        </span>
-      </div>`).join('');
+    /* Two lines, because this section is the one that lands in a 300px column on
+       a wide window: a name, what it is doing and when it last spoke do not fit
+       on one line there, and a name squeezed to an ellipsis is a useless row. */
+    const agentRows = agents.slice(0, CAP.agents).map(a => {
+      const online = now - a.t < ONLINE;
+      return `
+      <div class="row two-line hagent" data-nav data-navkey="a:${UI.esc(a.agent)}" data-kind="agent" data-id="${UI.esc(a.agent)}">
+        <span class="rico"><span class="hdot ${online ? 'on' : 'off'}"
+              title="${online ? 'online' : 'last seen ' + UI.esc(UI.ago(a.t))}"></span></span>
+        <div class="rbody">
+          <div class="rmain hclip">${UI.esc(a.agent)}</div>
+          <div class="rsub">${[a.doing, UI.ago(a.t), summonable.has(a.agent) ? 'summonable' : '']
+            .filter(Boolean).map(x => UI.esc(x)).join(' · ')}</div>
+        </div>
+      </div>`;
+    }).join('');
 
     return `<h2>Agents <span class="count">${agents.length}</span></h2>
       ${runRows ? `<div class="rows">${runRows}</div>` : ''}
@@ -619,15 +653,19 @@ const Home = {
 
   rows() { return this.el ? Array.from(this.el.querySelectorAll('[data-nav]')) : []; },
 
+  /* The cursor is a row's identity, not its index, so a redraw does not move it.
+     When the row it was on goes away — ticked, resolved, taken by an agent — it
+     stays at that place in the list instead of jumping back to the top, which is
+     what makes ticking your way down Today with `x` work. */
   applyCursor() {
     const rows = this.rows();
-    let found = null;
-    for (const r of rows) {
-      if (r.dataset.navkey === this.navKey) found = r;
-      else r.classList.remove('on');
+    let at = rows.findIndex(r => r.dataset.navkey === this.navKey);
+    if (at < 0 && this.navKey) {
+      at = Math.min(this.navAt, rows.length - 1);
+      this.navKey = at >= 0 ? rows[at].dataset.navkey : null;
     }
-    if (found) found.classList.add('on');
-    else this.navKey = null;
+    rows.forEach((r, i) => r.classList.toggle('on', at >= 0 && i === at));
+    if (at >= 0) this.navAt = at;
   },
 
   move(d) {

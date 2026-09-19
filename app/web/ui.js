@@ -250,8 +250,18 @@ function drawRail() {
       <button class="rail-item" data-palette title="Go to anything (⌘K)">
         <span class="rail-ico">⌕</span><span class="rail-label">Search</span>
       </button>
+      <div id="railsync"></div>
     </div>`;
+  UI.syncPaint();
 }
+
+/* Cloud sync (sync.js) is plumbing, and plumbing you can see is plumbing that is
+   leaking — so it writes nothing here while it is healthy. The rail only lends
+   it the corner and repaints it whenever the rail itself is redrawn. */
+UI.syncPaint = function () {
+  const el = document.getElementById('railsync');
+  if (el) el.innerHTML = (window.Sync && Sync.railHTML) ? Sync.railHTML() : '';
+};
 
 function wireRail() {
   document.getElementById('rail').addEventListener('click', e => {
