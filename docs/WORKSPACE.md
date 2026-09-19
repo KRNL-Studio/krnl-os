@@ -348,47 +348,130 @@ when blocked.
 
 ## 5. Sharing
 
+*This section describes what is built. Where §6 changes it, §6 wins and this
+section already reflects that.*
+
 One Supabase edge function, `atlas-share`, in project `KRNL Marketing OS`
-(`vbdsqeteqvsvvtgyqdkq`), schema `atlas`. Tables have RLS on and no policies; the
-function connects with `SUPABASE_DB_URL` and is the only door. A public storage
-bucket `atlas-share` holds media. The viewer is a static page on GitHub Pages
-(`rohit3a/atlas-share`).
+(`vbdsqeteqvsvvtgyqdkq`), schema `atlas`. Tables have RLS on and no policies, and
+are revoked from `anon`/`authenticated`; the function connects with
+`SUPABASE_DB_URL` and is the only door. It is deployed with `verify_jwt` **off**,
+deliberately: readers have no account. A public storage bucket `atlas-share`
+holds media at `<token>/<name>`. The viewer is a static page on GitHub Pages
+(`rohit3a/atlas-share`); links are `…/atlas-share/?s=<token>`.
+
+Everything that is not I/O — validation, authorisation, limits, response shapes —
+lives in `share/function/logic.js`, imported unchanged by the edge function, by
+the zero-dependency Node dev server (`share/dev-server.mjs`) and by the test
+suite (`share/test.mjs`), so what is tested is what is deployed.
 
 `POST {endpoint}` with JSON `{ action, ... }`. Owner actions send header
-`x-atlas-owner: <ownerKey>`; the function compares its SHA-256 to
-`atlas.owners.key_hash`. CORS: `*`.
+`x-atlas-owner: <workspace key>`; the function compares its SHA-256, in constant
+time, to `atlas.owners.key_hash`. CORS `*`, with an `OPTIONS` preflight allowing
+`x-atlas-owner, content-type`. Errors are `{ error: { code, message } }` with an
+HTTP status: 400 `bad_request`, 401 `unauthorized`, 403 `forbidden`, 404
+`not_found`, 409 `conflict`, 413 `payload_too_large`, 415
+`unsupported_media_type`, 429 `rate_limited`, 500 `server_error`.
+
+Tokens are 24 random bytes as base64url — 32 characters, 192 bits. **Every token
+that does not resolve gets the same bare 404 `Not found`**, whether it never
+existed, was revoked, or belongs to someone else: no oracle.
 
 | action | who | body → result |
 |---|---|---|
-| `publish` | owner | `{ token?, kind:'board'|'note'|'project', ref, title, payload }` → `{ token, url, missingMedia: [name] }` (upsert; new token when absent) |
-| `media` | owner | `{ token, name, mime, data(base64) }` → `{ url }` |
-| `unpublish` | owner | `{ token }` → `{ ok }` — deletes share, comments, task updates, media |
-| `inbox` | owner | `{ since? (ISO) }` → `{ comments:[…], taskUpdates:[…], now }` across all the owner's shares |
-| `reply` | owner | `{ token, body, anchor?, parentId? }` → comment (author `Rohit`, `is_owner`) |
-| `resolve` | owner | `{ commentId, resolved }` |
-| `get` | anyone with token | `{ token }` → `{ kind, title, payload, mediaBase, updatedAt, comments:[…] }` |
-| `comment` | anyone with token | `{ token, author, body, anchor?, parentId? }` → comment. `author` 1–40 chars, `body` 1–4000; ≤ 30 comments per token per hour |
-| `task` | anyone with token | `{ token, author, taskId, status }` → `{ ok }` — only for a `project` share, only when that task's assignee in the payload is `'@'+author` (case-insensitive) |
+| `publish` | owner | `{ token?, kind:'board'\|'note'\|'project', ref, title, payload }` → `{ token, url, kind, title, missingMedia:[name], updatedAt }`. Upsert keyed on `token` when given, else on `(owner, ref)` — republishing an item always keeps its link. |
+| `media` | owner | `{ token, name, mime, data(base64) }` → `{ url, name, bytes }` |
+| `unpublish` | owner | `{ token }` → `{ ok }` — deletes the share, its comments and its storage objects. Workspace events are **not** touched. |
+| `inbox` | owner | `{ since? (ISO) }` → `{ comments:[…], now }` across the owner's board and note shares. Each comment carries `token, title, kind, ref`. |
+| `reply` | owner | `{ token, body, anchor?, parentId? }` → `{ comment }` (author = the owner's name, `isOwner: true`) |
+| `resolve` | owner | `{ commentId, resolved }` → `{ ok, commentId, resolved }` |
+| `events.push` | owner | `{ events:[…] }` → `{ seq, inserted }` — see §6 |
+| `events.pull` | owner | `{ since? (seq) }` → `{ events:[…], seq }` — see §6 |
+| `get` | anyone with the token | `{ token }` → `{ token, kind, title, payload, mediaBase, updatedAt, comments:[…] }`. For a `project` the payload is built live and `comments` is always `[]`. |
+| `comment` | anyone with the token | `{ token, author, body, anchor?, parentId? }` → `{ comment }`. `author` 1–40, `body` 1–4000. Refused on a project link (use `message`). |
+| `task` | anyone with the token | `{ token, author, taskId, status }` → `{ ok, taskId, status, seq }` — see §6 |
+| `message` | anyone with the token | `{ token, author, text, replyTo? }` → `{ ok, id, seq }` — see §6 |
 
-Payloads:
+A comment is `{ id, author, body, anchor, parentId, isOwner, resolved, createdAt }`.
+`anchor` is a card id or `null` (the whole item); on a note it is always `null`.
+**Threads are two levels**: a `parentId` pointing at a reply is re-pointed at that
+reply's root. `atlas.comments` has a `deleted` flag that `get` filters on;
+nothing in the API sets it, so moderation is a manual `UPDATE` for now.
 
-- **board** `{ html, css, width, height, cards:[{id,x,y,w,h}] }` — the app renders
-  the board to static HTML at publish time (cards absolutely positioned in board
-  coordinates, arrows as one SVG, theme variables as `css`). The viewer injects
-  it into a sandboxed iframe and provides pan, zoom and fit; it never re-implements
-  layout. Media `src` are rewritten to `{mediaBase}/{name}`. Widgets become a
-  placeholder.
-- **note** `{ markdown }` — viewer renders the §1.2 subset.
-- **project** `{ project, tasks:[…], people:[names] }`.
+Limits: request body 12 MB, payload 4 MB of JSON, one media file 8 MB, 400 media
+per share, title 200, ref 512, author 40, comment 4000, 5000 cards.
+Rate limits: 30 comments per link per hour; for collaborators writing into the
+workspace, 30 messages and 120 task updates per display name per hour, and 300
+and 600 per owner per hour across every name, so switching names buys nothing.
 
-`anchor` on a comment is a card id, a task id, or null (whole item).
+Media names must match `^[a-f0-9]{16,64}\.(png|jpg|jpeg|gif|webp)$`, the mime must
+be one of `image/png|jpeg|gif|webp` **and** agree with the extension **and** with
+the file's own magic bytes. **SVG is not allowed and must never be added**: the
+bucket is public and an SVG can carry script.
 
-The app (`share.js`): Share button on board, note and project → publishes,
-copies the link, lists existing shares with Republish / Copy / Stop sharing.
-While any share exists it polls `inbox` every 30s and on window focus: new
-comments raise a Home "Needs you" item and show in a comments panel for that
-item; task updates become `task.put` events `by: '@Name'`. Published items
-auto-republish 5s after they change.
+### 5.1 What the app must emit
+
+`payload.media` is, for every kind, the list of media file names the payload
+refers to. `publish` answers with `missingMedia` — the subset not yet in storage —
+so the app uploads only those, then need not republish.
+
+**board** — `{ html, css, attrs, width, height, cards, media }`
+
+- `html`: one `<div class="card …" data-c="<id>" style="left:<x>px;top:<y>px;…">…</div>`
+  per top-level card, exactly what `cardHTML()` produces, **minus the editing
+  chrome**: no `.adder`, `.rz`, `.dot` or `.grip`, and no `contenteditable`.
+  Then one `<svg id="wires">…</svg>` holding `renderArrows()`'s output, in the
+  same coordinate space.
+- Normalise coordinates so the content starts near `(0,0)` with a small margin;
+  `width`/`height` are the bounds of everything, in board pixels.
+- `cards`: `[{ id, x, y, w, h }]` for every top-level card, measured (`c._w`,
+  `c._h`), in that same space, in paint order. This is what the viewer hit-tests
+  to turn a click into "comment on this card", so it must be accurate.
+- **Images**: emit `<img data-media="<name>">` with **no** `src`. The viewer sets
+  `src="{mediaBase}/<name>"`. (A legacy `src="atlas-media:…/media/<name>"` is also
+  rewritten, and a `data:image/...` src is left alone, but `data-media` is the
+  format to write.)
+- **Links**: `<div class="cmp link" data-openurl="https://…">` — the app's existing
+  shape. The frame cannot navigate, so the viewer opens the URL itself; only
+  `http`, `https` and `mailto` survive.
+- **Widgets** become a placeholder: `<div class="cmp widget"><div class="ph widgetph">HTML widget</div></div>`.
+  Never publish the widget file.
+- `css`: a stylesheet, not inline style — `:root{ … }` carrying every custom
+  property `Themes.apply()` sets, **plus `--arrow-dim` and `--arrow-live`**, which
+  `render()` sets at runtime and which the arrow lanes need.
+- `attrs`: `{ surface, shadow, arrows, theme }` — the four `data-*` values
+  `Themes.apply()` puts on `documentElement`. The viewer puts them on the frame's
+  `<html>`, which is what makes `:root[data-surface="dots"]` and friends work.
+- Do not emit `<script>`, `<iframe>`, `<link>`, `<meta>`, `<base>`, `<form>`,
+  `<object>`, `<embed>`, `on*=` attributes or `javascript:` URLs. The viewer
+  strips all of them and renders in an iframe with **no** `allow-scripts`, but
+  the app should not be producing them in the first place.
+
+**note** — `{ markdown, media }`. Plain Markdown, the §1.2 subset. Images are
+`![alt](media/<file>)`; the viewer resolves `media/<file>` against `mediaBase`
+and drops anything else. A single newline inside a paragraph is a soft wrap; two
+trailing spaces or a trailing backslash is a hard break.
+
+**project** — `{ projectId }` and nothing else. §6: the share is a live view,
+rebuilt from the workspace on every `get`, so a project never needs republishing.
+`get` returns `payload = { project, tasks, messages, people }`, where `tasks` is
+every task of that project, `messages` is the project's channel oldest first, and
+`people` is the distinct `'@'` names appearing as an assignee or an author.
+Publishing a `projectId` that is not in the workspace is a 400; a project that is
+deleted or archived afterwards makes its link 404.
+
+`ref` is the app's own handle for the item — a package path for a board or note,
+the project id for a project — and is opaque to the server; it is what makes
+republishing idempotent.
+
+### 5.2 The app side (`share.js`)
+
+Share button on board, note and project → publishes, copies the link, lists
+existing shares with Republish / Copy / Stop sharing. While any board or note
+share exists it polls `inbox` every 30s and on window focus: new comments raise a
+Home "Needs you" item and show in a comments panel for that item. Board and note
+shares auto-republish 5s after the item changes; **project shares never need it**.
+Everything a collaborator does to a project arrives instead through `events.pull`
+(§6), like any other device's writes.
 
 ## 6. One workspace across devices (added after §1–5; where they conflict, this wins)
 
@@ -438,6 +521,68 @@ working, pushes later.
 **Phone / any browser**: the viewer has an owner mode — open
 `…/atlas-share/?me`, paste the workspace key once — showing projects, tasks and
 the message board with full edit, using `events.pull/push` directly.
+
+### 6.1 The protocol, exactly
+
+`atlas.events` as built:
+
+```sql
+atlas.events ( seq bigint identity pk, owner_id fk, eid text, t bigint,
+               "by" text default 'me', ev text, body jsonb, created_at timestamptz )
+unique (owner_id, eid)      index (owner_id, seq)      index (owner_id, ev, created_at desc)
+```
+
+`body` holds the whole original event object; `eid`/`t`/`by`/`ev` are lifted out
+into columns only so they can be indexed and rate-limited on. `"by"` is always
+quoted — `BY` is a keyword.
+
+**`events.push`** `{ events: [ { eid, t, ev, by?, …rest } ] }` → `{ seq, inserted }`.
+At most 500 per call and 64 KB per event. `eid` must match
+`^[A-Za-z0-9_.:-]{1,64}$` (`WorkCore.id('e')` does), `ev` must look like
+`task.put`, `t` must be a finite number of milliseconds, `by` defaults to `'me'`.
+Insertion is one statement with `on conflict (owner_id, eid) do nothing`, so
+retrying a batch whose answer was lost changes nothing and returns
+`inserted: 0`. A client-supplied `seq` is stripped; only the server assigns one.
+`seq` in the reply is the owner's new maximum.
+
+**`events.pull`** `{ since? }` → `{ events, seq }`, ascending, at most 5000 per
+call; loop while the batch is full. Each returned event is the original object
+plus `seq`. `since` is a number, not a timestamp; omit it for everything.
+
+Both actions require the workspace key and answer 401 without one.
+
+**Project links.** `get` on a `project` share replays that owner's events with
+the bundled `work-core.js` and returns `{ project, tasks, messages, people }`.
+The replay is cached in the function's memory against the seq it was built from,
+so a request only reduces what has arrived since; the log is append-only, so this
+can never be stale in a way a fresh replay would fix, and a cold instance simply
+replays once.
+
+**`task`** `{ token, author, taskId, status }`. Checked against the *replayed*
+workspace, never against anything the caller sent: the task must exist, must have
+`projectId` equal to the link's project, and `assignee` must equal `'@' + author`
+compared case-insensitively. Anything else is 404 (unknown, or another project's)
+or 403 (not yours). On success it appends
+`{ ev:'task.put', id: taskId, patch:{ status }, by:'@Name' }`.
+
+**`message`** `{ token, author, text, replyTo? }` appends
+`{ ev:'msg.put', id, patch:{ channel: projectId, by:'@Name', text, kind:'note', replyTo, created }, by:'@Name' }`.
+`replyTo` must name a message already in that channel and is flattened to its
+root, so the board is two levels deep like the comment panel. `author` may not
+contain `@` or a newline — otherwise a stranger could write events that look like
+they came from an agent or from Rohit.
+
+### 6.2 Owner mode in the viewer
+
+`…/atlas-share/?me` asks once for the workspace key, keeps it in `localStorage`
+on that device only, and offers **Forget this device** on the projects screen. It
+pulls on a 5s timer while the tab is visible and pauses when hidden, replays with
+the same `work-core.js` the app loads, and writes by building events `by:'me'`,
+applying them locally at once and pushing in the background — queued and retried
+if the network is down, which `eid` makes safe. Screens: projects (with an Inbox
+count of unresolved `needsReply` messages), a project (quick-add, status,
+assignee, due date, delete, and the message board with a composer), and the
+Inbox. Phone-first.
 
 ## 7. Summoning an agent
 

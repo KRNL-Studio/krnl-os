@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="referrer" content="no-referrer">
+<meta name="color-scheme" content="light dark">
+<meta name="robots" content="noindex, nofollow">
+<title>Atlas</title>
+<link rel="stylesheet" href="viewer.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%231F2BFF'/><rect x='8' y='9' width='16' height='3' rx='1.5' fill='white'/><rect x='8' y='15' width='16' height='3' rx='1.5' fill='white' opacity='.7'/><rect x='8' y='21' width='10' height='3' rx='1.5' fill='white' opacity='.45'/></svg>">
+</head>
+<body>
+
+<a class="skip" href="#main">Skip to content</a>
+
+<header id="top" hidden>
+  <div class="head-id">
+    <h1 id="title">&nbsp;</h1>
+    <p class="sub"><span id="subtitle">Shared from Atlas</span></p>
+  </div>
+  <div class="head-tools">
+    <div id="zoomtools" class="zoomtools" hidden role="group" aria-label="Zoom">
+      <button type="button" data-cam="out" aria-label="Zoom out">&minus;</button>
+      <button type="button" data-cam="reset" id="zoomLabel" aria-label="Zoom level, click to reset">100%</button>
+      <button type="button" data-cam="in" aria-label="Zoom in">+</button>
+      <button type="button" data-cam="fit" class="wide">Fit</button>
+    </div>
+    <button type="button" id="panelBtn" class="panel-btn" aria-expanded="false" aria-controls="panel" hidden>
+      <span id="panelBtnLabel">Comments</span><b id="panelCount" hidden>0</b>
+    </button>
+  </div>
+</header>
+
+<main id="main" tabindex="-1"></main>
+
+<aside id="panel" hidden aria-label="Comments"></aside>
+<div id="scrim" hidden></div>
+
+<div id="toast" role="status" aria-live="polite" hidden></div>
+
+<script src="config.js"></script>
+<script src="work-core.js"></script>
+<script src="viewer.js"></script>
+</body>
+</html>
