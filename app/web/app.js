@@ -452,27 +452,54 @@ const OPS = {
     return { type: 'patchComponent', cardId: op.cardId, cmpId: op.cmpId, patch: before };
   },
   createCard(A, op) {
-    (op.parentId ? A.card(op.parentId).children : A.board.cards).push(op.card);
-    if (op.arrows?.length) { A.board.arrows = (A.board.arrows || []).concat(op.arrows); }
+    const list = op.parentId ? A.card(op.parentId)?.children : A.board.cards;
+    if (!list) return { type: 'noop' };
+    // Where it goes, not simply last. Undoing a delete has to give back the
+    // board that was there, and a board holding the same cards in a different
+    // order is a different board — it draws in a different order, it saves to a
+    // different file, and a second undo on top of it no longer lines up.
+    const at = op.index == null ? list.length : Math.max(0, Math.min(op.index, list.length));
+    list.splice(at, 0, op.card);
+    if (op.arrows?.length) {
+      const arrows = A.board.arrows = A.board.arrows || [];
+      for (const a of op.arrows) {
+        // History written before an arrow carried its place holds bare arrows.
+        if (a && a.arrow) arrows.splice(Math.max(0, Math.min(a.index, arrows.length)), 0, a.arrow);
+        else arrows.push(a);
+      }
+    }
     A.sel = { cardId: op.card.id, cmpId: null };
     return { type: 'deleteCard', cardId: op.card.id };
   },
   deleteCard(A, op) {
     const f = A.find(op.cardId);
     if (!f) return { type: 'noop' };
-    const i = f.list.indexOf(f.card);
-    f.list.splice(i, 1);
-    // An arrow to nowhere is worse than no arrow. Carry them in the inverse so
-    // undo restores the connections too.
-    const orphaned = (A.board.arrows || []).filter(a => a.from.cardId === op.cardId || a.to.cardId === op.cardId);
-    A.board.arrows = (A.board.arrows || []).filter(a => !orphaned.includes(a));
-    if (orphaned.length) op._orphaned = orphaned;
+    const index = f.list.indexOf(f.card);
+    f.list.splice(index, 1);
+    /* An arrow to nowhere is worse than no arrow. Carry them in the inverse,
+       each with the place it held, so undo gives back the connections and gives
+       them back where they were. The inverse is the only record of any of this:
+       writing it onto the op, which is what this did, meant the op had to be the
+       same object on the way back — which it is not when it comes off disk. */
+    const arrows = A.board.arrows || [];
+    const orphaned = [];
+    for (let i = arrows.length - 1; i >= 0; i--) {
+      const a = arrows[i];
+      if (a.from.cardId === op.cardId || a.to.cardId === op.cardId) {
+        orphaned.unshift({ index: i, arrow: a });
+        arrows.splice(i, 1);
+      }
+    }
+    A.board.arrows = arrows;
     if (A.sel.cardId === op.cardId) A.sel = { cardId: null, cmpId: null };
-    return { type: 'createCard', parentId: f.parent?.id ?? null, card: f.card, arrows: op._orphaned || [] };
+    return { type: 'createCard', parentId: f.parent?.id ?? null, index, card: f.card, arrows: orphaned };
   },
   createArrow(A, op) {
-    A.board.arrows = A.board.arrows || [];
-    A.board.arrows.push(op.arrow);
+    const list = A.board.arrows = A.board.arrows || [];
+    // Its place, as with a card: undoing a removal has to give back the board
+    // that was there, not one holding the same arrows in a different order.
+    const at = op.index == null ? list.length : Math.max(0, Math.min(op.index, list.length));
+    list.splice(at, 0, op.arrow);
     return { type: 'deleteArrow', arrowId: op.arrow.id };
   },
   deleteArrow(A, op) {
@@ -481,7 +508,7 @@ const OPS = {
     if (i < 0) return { type: 'noop' };
     const [gone] = list.splice(i, 1);
     if (A.sel.arrowId === op.arrowId) A.sel.arrowId = null;
-    return { type: 'createArrow', arrow: gone };
+    return { type: 'createArrow', index: i, arrow: gone };
   },
   setTheme(A, op) {
     const before = A.board.theme;
@@ -1922,6 +1949,14 @@ function movedSince(cards) {
   return x0 === Infinity ? { x0: 0, y0: 0, x1: 0, y1: 0, empty: true } : { x0, y0, x1, y1 };
 }
 
+/** Every card on the board by id, nested ones included. One walk, not one each. */
+function cardsById() {
+  const map = new Map();
+  const walk = list => { for (const c of list) { map.set(c.id, c); if (c.children?.length) walk(c.children); } };
+  walk(Atlas.board.cards);
+  return map;
+}
+
 function rememberRects(cards) {
   lastRects.clear();
   for (const c of cards) lastRects.set(c.id, { x: c.x, y: c.y, w: c._w || 0, h: c._h || 0 });
@@ -1968,8 +2003,15 @@ function renderArrows(preview) {
   const cards = Atlas.board.cards;
   const moved = movedSince(cards);
   const index = nearIndex(cards);
+  /* Every card by id, once.
+   *
+   * `Atlas.card` is a walk of the whole board, and an arrow needs two of them.
+   * On a 2,000-card board that is four thousand walks of two thousand cards —
+   * eight million steps — to redraw a picture that in the usual case has not
+   * changed at all, and it was the largest single cost left in dragging. */
+  const byId = cardsById();
   for (const a of arrows) {
-    const from = Atlas.card(a.from.cardId), to = Atlas.card(a.to.cardId);
+    const from = byId.get(a.from.cardId), to = byId.get(a.to.cardId);
     if (!from || !to) continue;
 
     // Clear of everything that moved, and already drawn once: it is still right.
@@ -1985,20 +2027,28 @@ function renderArrows(preview) {
     if (!route) route = cachedRoute(from, to, index, a.id);
     routeLast.set(a.id, route);
     if (!route) continue;
-    const pts = route.pts, q = pts[pts.length - 1];
     const on = Atlas.sel.arrowId === a.id;
     // An arrow is live when it belongs to the selected card, so picking a card
     // lights up what it connects to and lets the rest of the board recede.
     const isLive = on || (Atlas.sel.cardId &&
                           (a.from.cardId === Atlas.sel.cardId || a.to.cardId === Atlas.sel.cardId));
-    const into = isLive ? live : rest;
-    const cls = on ? ' on' : '';
-    into.push(`<path d="${wirePath(pts)}" class="wire${cls}" data-arrow="${a.id}"/>`);
-    into.push(`<polygon points="${head(q)}" class="wirehead${cls}" data-arrow="${a.id}"/>`);
-    if (a.label) {
+
+    /* The markup a route draws as only changes when the route, its emphasis or
+       the theme's arrow style does — never with the camera, and not because some
+       other card moved. Building two thousand path strings a frame, all of them
+       identical to last frame's, was the rest of what made dragging on a large
+       board slow. Which group it goes in is not part of it: a lane is faded as a
+       whole, so moving an arrow between them changes nothing about the arrow. */
+    const style = Themes.active?.arrows?.style || 'smooth';
+    if (route.html === undefined || route.on !== on || route.style !== style || route.label !== a.label) {
+      const pts = route.pts, q = pts[pts.length - 1], cls = on ? ' on' : '';
       const mid = pts[Math.floor(pts.length / 2)];
-      into.push(`<text class="wirelabel" x="${mid.x}" y="${mid.y - 6}">${esc(a.label)}</text>`);
+      route.html = `<path d="${wirePath(pts)}" class="wire${cls}" data-arrow="${a.id}"/>`
+                 + `<polygon points="${head(q)}" class="wirehead${cls}" data-arrow="${a.id}"/>`
+                 + (a.label ? `<text class="wirelabel" x="${mid.x}" y="${mid.y - 6}">${esc(a.label)}</text>` : '');
+      route.on = on; route.style = style; route.label = a.label;
     }
+    (isLive ? live : rest).push(route.html);
   }
 
   if (preview) {

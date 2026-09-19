@@ -58,8 +58,10 @@
 /* The reply is in the row. Answering an agent should not be a screen you go to. */
 .hreply { display: flex; align-items: center; gap: 7px; margin-top: 7px; }
 .hreply .inp { flex: 1; height: 28px; font-size: 13px; }
-.hreply kbd { opacity: 0; transition: opacity var(--t-in) linear; }
-.hreply:focus-within kbd { opacity: 1; }
+/* Quiet until the box has something in it, but always a real target: a hint you
+   can only read is not a button, and it was being clicked like one. */
+.hreply .hsend { flex: none; color: var(--ink-3); }
+.hreply:focus-within .hsend { color: var(--accent); font-weight: 600; }
 
 /* ---------------------------------------------------------------- tasks */
 

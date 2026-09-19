@@ -31,6 +31,10 @@
    same way, and the answer to "there are 43 due" is a line that takes you to
    Tasks, not 43 rows on Home. */
 const CAP = { needs: 6, fails: 3, today: 14, next7: 8, projects: 8, jump: 8, agents: 6, runs: 3 };
+
+/* Anything a click means something else inside: a field, a control, or the
+   little form a reply box makes of part of a row. */
+const FORM = 'input, textarea, button, .hreply, .qa';
 const DAY = 86400000;
 const ONLINE = 180000;            // an agent that pinged in the last 3 minutes
 
@@ -168,7 +172,10 @@ const Home = {
        have to be wired again every time. */
     const root = el.querySelector('.home');
     root.addEventListener('click', e => this.onClick(e));
-    root.addEventListener('keydown', e => this.onFieldKey(e));
+    /* Capture, not bubble: Return in a reply box has to reach this screen even
+       if some other layer between the field and here stops the event on its way
+       up. Home's fields are Home's, whatever else is on the page. */
+    root.addEventListener('keydown', e => this.onFieldKey(e), true);
     root.addEventListener('input', e => this.onInput(e));
     root.addEventListener('focusout', () => {
       /* The next element has not been focused yet, so the catch-up waits a turn
@@ -321,7 +328,7 @@ const Home = {
           <div class="hreply">
             <input class="inp" data-reply="${id}" data-keep="reply:${id}" placeholder="Reply…"
                    autocomplete="off" spellcheck="false">
-            <kbd>↩</kbd>
+            <button class="b sm hsend" data-act="reply" data-id="${id}" title="Send the reply (↩)">Reply</button>
           </div>
         </div>
         <span class="rend">
@@ -507,7 +514,11 @@ const Home = {
   onClick(e) {
     const act = e.target.closest('[data-act]');
     if (act && this.el.contains(act)) { this.run(act.dataset.act, act); return; }
-    if (e.target.closest('input, textarea, button')) return;
+    /* A row you can type in is not a row you can click through. The reply box
+       and the quick-adds are forms sitting inside a list row, and a click that
+       lands a few pixels off the field used to count as "open this" — which
+       navigated away and took the half-typed reply with it. */
+    if (e.target.closest(FORM)) return;
     const row = e.target.closest('[data-nav]');
     if (row) { this.navKey = row.dataset.navkey; this.applyCursor(); this.open(row); }
   },
@@ -517,6 +528,7 @@ const Home = {
     switch (act) {
       case 'toggle': this.toggleTask(id); break;
       case 'resolve': this.resolve(id); break;
+      case 'reply': this.sendReply(id); break;
       case 'edit': this.editTitle(id, el); break;
       case 'open-msg': UI.go('inbox', { id }); break;
       case 'open-task': {
@@ -598,8 +610,14 @@ const Home = {
      and the question it answers is handled — one step, not three. */
   sendReply(id, input) {
     const m = Work.state.messages[id];
+    /* Called from the field by Return, and from the Reply button beside it —
+       which knows the message but not the box, so find it. */
+    if (!input && this.el) {
+      input = Array.from(this.el.querySelectorAll('[data-reply]')).find(i => i.dataset.reply === id);
+    }
+    if (!m || !input) return;
     const text = (input.value || '').trim();
-    if (!m || !text) return;
+    if (!text) { input.focus(); return; }
     Work.put('msg', null, {
       channel: m.channel || 'general',
       to: m.by,
