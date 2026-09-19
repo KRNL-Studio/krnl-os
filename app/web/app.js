@@ -2077,7 +2077,8 @@ function markClipped() {
    when it decides what "in view" means. Presenting hides the rail. */
 function railInset() {
   const rail = document.getElementById('rail');
-  return !rail || document.body.classList.contains('presenting') ? 0 : rail.offsetWidth;
+  // On a board the rail waits off the edge (workspace.css), so it takes no room.
+  return !rail || document.body.classList.contains('presenting') || document.body.dataset.route === 'board' ? 0 : rail.offsetWidth;
 }
 
 /* Whether the panel is up is a preference, not a per-board accident.

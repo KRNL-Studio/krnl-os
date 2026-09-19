@@ -89,6 +89,16 @@
 /* The rail is navigation. Presenting is the one time the window is the board. */
 body.presenting #rail { display: none; }
 
+/* On a board the canvas is the whole window: the rail would be a slab down the
+   left edge of every manual-camera recording. It waits off the edge and comes
+   back when the pointer reaches for it, or when anything in it has focus. */
+body[data-route="board"] #rail {
+  transform: translateX(calc(-100% + 10px)); opacity: 0;
+  transition: transform var(--t-in) var(--ease), opacity var(--t-in) var(--ease);
+}
+body[data-route="board"] #rail:hover,
+body[data-route="board"] #rail:focus-within { transform: none; opacity: 1; }
+
 #screen {
   position: fixed; left: var(--rail-w); right: 0; top: 0; bottom: 0;
   overflow-y: auto; overscroll-behavior: contain;
