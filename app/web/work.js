@@ -250,13 +250,30 @@ const Work = {
    *  Off while sync is on — see §6 and rewrite() below. */
   async compact() {
     if (this.syncOn) return;
-    const line = JSON.stringify({ t: Date.now(), ev: 'snapshot', state: this.state });
-    try {
-      await Store.compactWork(line);
-      this.events = WorkCore.parse(line).concat(this._buf);
-      this.applied = 1;
-      Store.log('work: compacted the log to a snapshot');
-    } catch (e) { Store.log('work.compact failed: ' + (e?.message || e)); }
+    return this._serial(async () => {
+      await this._writeBuf();
+      /* A local agent may have appended lines the watcher has not replayed yet.
+         A snapshot of our state would silently drop them, so leave the log alone
+         until externalChange has caught up; the next flush tries again. */
+      let onDisk = null;
+      try { onDisk = WorkCore.parse((await Store.readWork())?.text || ''); }
+      catch (e) { Store.log('work.compact: cannot read the log: ' + (e?.message || e)); return; }
+      if (onDisk.length !== this.applied) return;
+      const line = JSON.stringify({ t: Date.now(), ev: 'snapshot', state: this.state });
+      try {
+        await Store.compactWork(line);
+        this.events = WorkCore.parse(line).concat(this._buf);
+        this.applied = 1;
+        Store.log('work: compacted the log to a snapshot');
+      } catch (e) { Store.log('work.compact failed: ' + (e?.message || e)); }
+    });
+  },
+
+  /** Run fn on the write chain, so no append can land between its read and its replace. */
+  _serial(fn) {
+    const p = this._chain.then(fn, fn);
+    this._chain = p.catch(() => {});
+    return p;
   },
 
   // ---------------------------------------------------------------- sync (§6)
@@ -381,8 +398,12 @@ const Work = {
    *  write is in flight is still in `_buf`, so it goes back on the tail
    *  afterwards and is written by the next append. State is then replayed from
    *  the whole list, which is the only way to be sure nothing landed twice. */
-  async rewrite(next, learn) {
-    await this.flush();
+  rewrite(next, learn) {
+    return this._serial(() => this._rewrite(next, learn));
+  },
+
+  async _rewrite(next, learn) {
+    await this._writeBuf();
 
     let onDisk = [];
     try { onDisk = WorkCore.parse((await Store.readWork())?.text || ''); }

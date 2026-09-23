@@ -331,9 +331,14 @@ export async function workspaceState(store, ownerId) {
   while (entry.seq < top) {
     const batch = await store.pullEvents(ownerId, entry.seq, LIMITS.eventsPerPull);
     if (!batch.length) break;
+    /* Two requests can be catching up the same entry at once, each from the
+       seq it read before awaiting. Anything at or below the entry's seq now has
+       already been reduced by the other one; reducing it again would replay an
+       old put over a newer delete. */
     for (const e of batch) {
+      if (e.seq <= entry.seq) continue;
       WorkCore.reduce(entry.state, e);
-      entry.seq = Math.max(entry.seq, e.seq);
+      entry.seq = e.seq;
     }
   }
   return entry.state;

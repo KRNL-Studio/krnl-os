@@ -646,6 +646,10 @@ const Screen = {
   el: null,
 
   lastWrittenText: '',
+  /* The last few texts we saved. A watcher event for an older save can arrive
+     after a newer one has started, and must not read as someone else's edit. */
+  written: [],
+  held: false,        // a conflict is on screen: autosave waits for Reload or Keep mine
   dirty: false,
   touched: 0,
   savedAt: 0,
@@ -700,7 +704,7 @@ const Screen = {
     clearTimeout(this.saveTimer);
     clearInterval(this.tickTimer);
     document.removeEventListener('visibilitychange', this.onVis);
-    this.save();
+    this.save(false, true);
     if (this.mo) { this.mo.disconnect(); this.mo = null; }
     this.ed = null; this.el = null;
   },
@@ -844,7 +848,7 @@ const Screen = {
   async open(path, fresh) {
     if (!path) return;
     if (path === this.path && this.ed) { this.focusTitle(fresh); return; }
-    await this.save();
+    await this.save(false, true);
     this.path = path;
     this.remember();
     if (this.el) this.el.querySelector('.nwrap').dataset.pane = 'note';
@@ -979,7 +983,9 @@ const Screen = {
 
     this.quiet(() => { ed.innerHTML = ''; ed.appendChild(frag); });
     this.lastWrittenText = toMarkdown(this.blocks());
+    this.written = [this.lastWrittenText];
     this.dirty = false;
+    this.held = false;
     this.bar(null);
     this.stat();
   },
@@ -1012,13 +1018,24 @@ const Screen = {
     this.saveTimer = setTimeout(() => this.save(), SAVE_MS);
   },
 
-  async save(force) {
+  async save(force, leaving) {
     clearTimeout(this.saveTimer);
     if (!this.path || !this.ed) return;
     const text = this.text();
     this.dirty = false;
+    if (this.held && !force) {
+      this.dirty = true;
+      // Leaving with the conflict unanswered: keep both, never pick a loser silently.
+      if (leaving) {
+        const name = (this.path.split('/').pop() || 'Note').replace(/\.note$/, '') + ' (my version)';
+        try { await Store.createNote(null, name, text); UI.toast(`Kept your edits as “${name}”`); }
+        catch (e) { Store.log('notes: conflict copy failed: ' + e); }
+      }
+      return;
+    }
     if (!force && text === this.lastWrittenText) { this.stat(text); return; }
     this.lastWrittenText = text;
+    this.written = this.written.concat(text).slice(-8);
     try {
       await Store.saveNote(this.path, text);
       this.savedAt = Date.now();
@@ -1063,15 +1080,16 @@ const Screen = {
     try { r = await Store.readNote(path); } catch { return; }
     if (!r || !this.ed || path !== this.path) return;
     const text = r.text || '';
-    if (text === this.lastWrittenText) return;
+    if (text === this.lastWrittenText || this.written.includes(text)) return;
 
     const busy = this.dirty || (Date.now() - this.touched) < GUARD_MS;
     if (busy) {
+      this.held = true;
       this.bar(`<span>This note changed on disk while you were writing.</span>
         <span class="nbaracts"><button class="b sm" data-reload>Reload</button>
         <button class="b sm" data-mine>Keep mine</button></span>`, b => {
         b.querySelector('[data-reload]').onclick = () => { this.load(text); this.stat(); };
-        b.querySelector('[data-mine]').onclick = () => { this.bar(null); this.save(true); };
+        b.querySelector('[data-mine]').onclick = () => { this.held = false; this.bar(null); this.save(true); };
       });
       return;
     }
