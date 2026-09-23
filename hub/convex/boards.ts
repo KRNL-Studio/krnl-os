@@ -1,0 +1,229 @@
+import { v } from 'convex/values';
+import { mutation, query } from './_generated/server';
+import type { MutationCtx, QueryCtx } from './_generated/server';
+import type { Doc, Id } from './_generated/dataModel';
+import { assertCan, atLeast, fail, memberOf, permsFor, requireMember } from './lib/access';
+
+const MAX_OP = 200_000; // one op's JSON; a pasted image is a hash, not bytes
+const MAX_BOARD = 900_000;
+
+function starter(name: string) {
+  return JSON.stringify({ id: 'b' + Math.random().toString(36).slice(2, 10), name, theme: 'paper', links: [], arrows: [], cards: [] });
+}
+
+async function readable(ctx: QueryCtx, boardId: Id<'boards'>) {
+  const board = await ctx.db.get('boards', boardId);
+  if (!board || board.archived) return null;
+  const me = await memberOf(ctx, board.workspaceId);
+  if (!me) return null;
+  const perms = await permsFor(ctx, me, board.projectId);
+  return atLeast(perms.boards, 'view') ? { board, me, canEdit: atLeast(perms.boards, 'edit') } : null;
+}
+
+async function editable(ctx: MutationCtx, boardId: Id<'boards'>) {
+  const board = await ctx.db.get('boards', boardId);
+  if (!board || board.archived) fail('not_found', 'No such board');
+  const me = await requireMember(ctx, board.workspaceId);
+  await assertCan(ctx, me, board.projectId, 'boards', 'edit');
+  return { board, me };
+}
+
+const meta = v.object({
+  _id: v.id('boards'),
+  key: v.string(), // the id inside board.json, which board-link cards point at
+  name: v.string(),
+  theme: v.string(),
+  updatedAt: v.number(),
+  updatedBy: v.string(),
+  cards: v.number(),
+});
+
+export const list = query({
+  args: { workspaceId: v.id('workspaces'), projectId: v.optional(v.id('projects')) },
+  returns: v.union(v.null(), v.object({ boards: v.array(meta), canEdit: v.boolean() })),
+  handler: async (ctx, { workspaceId, projectId }) => {
+    const me = await memberOf(ctx, workspaceId);
+    if (!me) return null;
+    const perms = await permsFor(ctx, me, projectId);
+    if (!atLeast(perms.boards, 'view')) return null;
+    const rows = await ctx.db.query('boards').withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', workspaceId).eq('projectId', projectId)).take(500);
+    const out = [];
+    for (const b of rows) {
+      if (b.archived) continue;
+      const who = await ctx.db.get('members', b.updatedBy);
+      let cards = 0;
+      let key = '';
+      try {
+        const parsed = JSON.parse(b.board);
+        cards = (parsed.cards ?? []).length;
+        key = parsed.id ?? '';
+      } catch { /* a board mid-migration */ }
+      out.push({ _id: b._id, key, name: b.name, theme: b.theme, updatedAt: b.updatedAt, updatedBy: who?.name ?? 'someone', cards });
+    }
+    out.sort((a, b) => b.updatedAt - a.updatedAt);
+    return { boards: out, canEdit: atLeast(perms.boards, 'edit') };
+  },
+});
+
+export async function createBoard(ctx: MutationCtx, me: Doc<'members'>, a: { projectId?: Id<'projects'>; name?: string; board?: string; theme?: string }) {
+  if (a.projectId) {
+    const p = await ctx.db.get('projects', a.projectId);
+    if (!p || p.workspaceId !== me.workspaceId) fail('not_found', 'No such project');
+  }
+  await assertCan(ctx, me, a.projectId, 'boards', 'edit');
+  const name = (a.name ?? '').trim().slice(0, 120) || 'Untitled board';
+  const board = a.board ?? starter(name);
+  if (board.length > MAX_BOARD) fail('bad_request', 'That board is too large');
+  let theme = a.theme ?? 'paper';
+  try { theme = a.theme ?? JSON.parse(board).theme ?? 'paper'; } catch { fail('bad_request', 'Board is not valid JSON'); }
+  return await ctx.db.insert('boards', {
+    workspaceId: me.workspaceId,
+    projectId: a.projectId,
+    name,
+    theme,
+    board,
+    snapshotAt: 0,
+    createdBy: me._id,
+    updatedBy: me._id,
+    updatedAt: Date.now(),
+    archived: false,
+  });
+}
+
+export const create = mutation({
+  args: { workspaceId: v.id('workspaces'), projectId: v.optional(v.id('projects')), name: v.optional(v.string()) },
+  returns: v.id('boards'),
+  handler: async (ctx, { workspaceId, ...a }) => {
+    const me = await requireMember(ctx, workspaceId);
+    return await createBoard(ctx, me, a);
+  },
+});
+
+/** What a canvas needs to open: the snapshot, and who may edit. The ops after
+ *  the snapshot come from `ops`. */
+export const load = query({
+  args: { boardId: v.id('boards') },
+  returns: v.union(
+    v.null(),
+    v.object({
+      _id: v.id('boards'),
+      name: v.string(),
+      theme: v.string(),
+      projectId: v.optional(v.id('projects')),
+      board: v.string(),
+      snapshotAt: v.number(),
+      canEdit: v.boolean(),
+      me: v.id('members'),
+    }),
+  ),
+  handler: async (ctx, { boardId }) => {
+    const r = await readable(ctx, boardId);
+    if (!r) return null;
+    return { _id: r.board._id, name: r.board.name, theme: r.board.theme, projectId: r.board.projectId, board: r.board.board, snapshotAt: r.board.snapshotAt, canEdit: r.canEdit, me: r.me._id };
+  },
+});
+
+/** Ops after a point, oldest first. The page subscribes and feeds new ones to the canvas. */
+export const ops = query({
+  args: { boardId: v.id('boards'), after: v.number() },
+  returns: v.array(v.object({ _id: v.id('boardOps'), _creationTime: v.number(), hid: v.string(), by: v.id('members'), label: v.string(), op: v.string(), inv: v.string() })),
+  handler: async (ctx, { boardId, after }) => {
+    if (!(await readable(ctx, boardId))) return [];
+    const rows = await ctx.db
+      .query('boardOps')
+      .withIndex('by_boardId', (q) => q.eq('boardId', boardId).gt('_creationTime', after))
+      .take(1000);
+    return rows.map(({ boardId: _b, ...r }) => r);
+  },
+});
+
+export const appendOps = mutation({
+  args: { boardId: v.id('boards'), ops: v.array(v.object({ hid: v.string(), label: v.string(), op: v.string(), inv: v.string() })) },
+  returns: v.null(),
+  handler: async (ctx, { boardId, ops }) => {
+    const { me } = await editable(ctx, boardId);
+    if (ops.length > 200) fail('bad_request', 'Too many ops at once');
+    for (const o of ops) {
+      if (o.op.length + o.inv.length > MAX_OP) fail('bad_request', 'That change is too large');
+      await ctx.db.insert('boardOps', { boardId, hid: o.hid.slice(0, 80), by: me._id, label: o.label.slice(0, 80), op: o.op, inv: o.inv });
+    }
+    await ctx.db.patch('boards', boardId, { updatedAt: Date.now(), updatedBy: me._id });
+    return null;
+  },
+});
+
+/** Fold the ops up to `at` into the snapshot. The caller has seen every op up
+ *  to `at` and has none of its own still unconfirmed. */
+export const saveSnapshot = mutation({
+  args: { boardId: v.id('boards'), board: v.string(), at: v.number() },
+  returns: v.null(),
+  handler: async (ctx, { boardId, board, at }) => {
+    const { board: b } = await editable(ctx, boardId);
+    if (at < b.snapshotAt) return null; // someone saved a later one already
+    if (board.length > MAX_BOARD) fail('bad_request', 'That board is too large');
+    let theme = b.theme;
+    try { theme = JSON.parse(board).theme ?? theme; } catch { fail('bad_request', 'Board is not valid JSON'); }
+    await ctx.db.patch('boards', boardId, { board, snapshotAt: at, theme });
+    return null;
+  },
+});
+
+export const update = mutation({
+  args: { boardId: v.id('boards'), name: v.optional(v.string()), archived: v.optional(v.boolean()) },
+  returns: v.null(),
+  handler: async (ctx, { boardId, name, archived }) => {
+    const board = await ctx.db.get('boards', boardId);
+    if (!board) fail('not_found', 'No such board');
+    const me = await requireMember(ctx, board.workspaceId);
+    await assertCan(ctx, me, board.projectId, 'boards', 'edit');
+    const patch: Partial<Doc<'boards'>> = { updatedAt: Date.now(), updatedBy: me._id };
+    if (name !== undefined) patch.name = name.trim().slice(0, 120) || 'Untitled board';
+    if (archived !== undefined) patch.archived = archived;
+    await ctx.db.patch('boards', boardId, patch);
+    return null;
+  },
+});
+
+// ------------------------------------------------------------ media
+
+export const uploadUrl = mutation({
+  args: { boardId: v.id('boards') },
+  returns: v.string(),
+  handler: async (ctx, { boardId }) => {
+    await editable(ctx, boardId);
+    return await ctx.storage.generateUploadUrl();
+  },
+});
+
+export const addMedia = mutation({
+  args: { boardId: v.id('boards'), name: v.string(), storageId: v.id('_storage') },
+  returns: v.union(v.string(), v.null()),
+  handler: async (ctx, { boardId, name, storageId }) => {
+    await editable(ctx, boardId);
+    if (!/^[a-f0-9]{16,64}\.(png|jpe?g|gif|webp)$/.test(name)) fail('bad_request', 'Only images, named by their hash');
+    const meta = await ctx.db.system.get('_storage', storageId);
+    if (!meta || !/^image\/(png|jpeg|gif|webp)$/.test(meta.contentType ?? '')) {
+      await ctx.storage.delete(storageId);
+      fail('bad_request', 'That is not an image');
+    }
+    const existing = await ctx.db.query('boardMedia').withIndex('by_boardId_and_name', (q) => q.eq('boardId', boardId).eq('name', name)).unique();
+    if (existing) await ctx.storage.delete(storageId);
+    else await ctx.db.insert('boardMedia', { boardId, name, storageId });
+    return await ctx.storage.getUrl(existing?.storageId ?? storageId);
+  },
+});
+
+export const media = query({
+  args: { boardId: v.id('boards') },
+  returns: v.record(v.string(), v.string()),
+  handler: async (ctx, { boardId }) => {
+    if (!(await readable(ctx, boardId))) return {};
+    const rows = await ctx.db.query('boardMedia').withIndex('by_boardId_and_name', (q) => q.eq('boardId', boardId)).take(1000);
+    const out: Record<string, string> = {};
+    for (const r of rows) {
+      const url = await ctx.storage.getUrl(r.storageId);
+      if (url) out[r.name] = url;
+    }
+    return out;
+  },
+});

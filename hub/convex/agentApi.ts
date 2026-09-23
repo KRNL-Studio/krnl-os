@@ -11,11 +11,12 @@ import { v, ConvexError } from 'convex/values';
 import { internalMutation } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
-import { atLeast, fail, permsFor, visibleProjectIds } from './lib/access';
+import { assertCan, atLeast, fail, permsFor, visibleProjectIds } from './lib/access';
 import { keyFor } from './keys';
 import { post } from './messages';
 import { commentOn, createIssue, updateIssue } from './issues';
 import { createDoc } from './docs';
+import { createBoard } from './boards';
 import { defaultChannel, finish, summon, TAIL_MAX } from './runs';
 import { mentionIds, plain } from './lib/mentions';
 import { pickColor, projectKey } from './lib/colors';
@@ -212,6 +213,91 @@ async function messageOut(ctx: QueryCtx, m: Doc<'messages'>) {
     replies: m.replyCount || undefined,
   };
 }
+
+
+// ------------------------------------------------------------ boards
+
+const FILL = new Set(['white', 'paper', 'butter', 'sky', 'sage', 'blush', 'ink']);
+const rid = (p: string) => p + Math.random().toString(36).slice(2, 12);
+
+type CardSpec = {
+  key?: string;
+  title?: string;
+  headline?: string;
+  text?: string;
+  bullets?: string[];
+  checklist?: string[];
+  quote?: string;
+  code?: string;
+  fill?: string;
+};
+
+/** A card as the canvas engine stores it, with no position: the canvas lays
+ *  out cards that arrive without one, the same way Tidy would. */
+function cardFrom(spec: CardSpec) {
+  const components: Record<string, unknown>[] = [];
+  const k = (kind: string, rest: Record<string, unknown>) => components.push({ id: rid('k'), kind, ...rest });
+  const str = (x: unknown, max = 5000) => (typeof x === 'string' ? x.slice(0, max) : undefined);
+  if (str(spec.title)) k('title', { text: str(spec.title, 300) });
+  if (str(spec.headline)) k('headline', { text: str(spec.headline, 300) });
+  if (str(spec.text)) k('text', { text: str(spec.text) });
+  if (Array.isArray(spec.bullets)) k('bullets', { items: spec.bullets.slice(0, 50).map((x) => String(x).slice(0, 500)) });
+  if (Array.isArray(spec.checklist)) {
+    const items = spec.checklist.slice(0, 50).map((x) => String(x).slice(0, 500));
+    k('checklist', { items, done: items.map(() => false) });
+  }
+  if (str(spec.quote)) k('quote', { text: str(spec.quote) });
+  if (str(spec.code)) k('code', { text: str(spec.code, 20000) });
+  if (!components.length) fail('bad_request', 'A card needs at least one of title, headline, text, bullets, checklist, quote or code');
+  const fill = spec.fill && FILL.has(spec.fill) ? spec.fill : 'white';
+  return {
+    id: rid('c'),
+    width: { mode: 'fixed', value: 380 },
+    height: { mode: 'hug' },
+    chrome: { background: true, border: true, fill },
+    components,
+    children: [],
+  };
+}
+
+/** Cards and arrows from an agent's description. Arrows name cards by `key`
+ *  (or by position in the list, from 0). */
+function buildCards(a: Args) {
+  const specs = Array.isArray(a.cards) ? (a.cards as CardSpec[]).slice(0, 200) : [];
+  if (!specs.length) fail('bad_request', 'cards is required: [{ title, text, bullets, … }]');
+  const cards = specs.map(cardFrom);
+  const byKey = new Map<string, string>();
+  specs.forEach((sp, i) => {
+    byKey.set(String(i), cards[i].id);
+    if (sp.key) byKey.set(String(sp.key), cards[i].id);
+  });
+  const arrows = (Array.isArray(a.arrows) ? (a.arrows as { from: unknown; to: unknown }[]) : []).slice(0, 400).map((ar) => {
+    const from = byKey.get(String(ar.from));
+    const to = byKey.get(String(ar.to));
+    if (!from || !to) fail('bad_request', `An arrow points at a card that is not in this call: ${ar.from} → ${ar.to}`);
+    return { id: rid('a'), from: { cardId: from }, to: { cardId: to } };
+  });
+  return { cards, arrows };
+}
+
+async function boardFor(ctx: Ctx, me: Doc<'members'>, a: Args, need: 'view' | 'edit') {
+  const ref = str(a, 'id') ?? str(a, 'name', 120) ?? fail('bad_request', 'Give a board id or name');
+  const id = ctx.db.normalizeId('boards', ref);
+  let b = id ? await ctx.db.get('boards', id) : null;
+  if (!b) {
+    const project = await projectFor(ctx, me, str(a, 'project'));
+    const rows = await ctx.db
+      .query('boards')
+      .withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', me.workspaceId).eq('projectId', project?._id))
+      .take(500);
+    b = rows.find((x) => !x.archived && x.name.toLowerCase() === ref.toLowerCase()) ?? null;
+  }
+  if (!b || b.workspaceId !== me.workspaceId || b.archived) fail('not_found', `No board "${ref}". atlas_boards lists them.`);
+  if (!atLeast((await permsFor(ctx, me, b.projectId))[`boards`], need)) fail(need === 'edit' ? 'forbidden' : 'not_found', need === 'edit' ? 'This agent cannot edit that board' : `No board "${ref}"`);
+  return b;
+}
+
+const assertCanBoards = (ctx: Ctx, me: Doc<'members'>, projectId?: Id<'projects'>) => assertCan(ctx, me, projectId, 'boards', 'edit');
 
 // ------------------------------------------------------------ the calls
 
@@ -486,6 +572,74 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
         .slice(0, 30)
         .map(async (r) => ({ id: r._id, to: await nameOf(ctx, r.agentId), status: r.status, device: r.device, exit: r.exit, started: r.startedAt && new Date(r.startedAt).toISOString(), tail: r.tail?.slice(-500) })),
     );
+  },
+
+
+  async boards(ctx, me, a) {
+    const project = await projectFor(ctx, me, str(a, 'project'));
+    if (!atLeast((await permsFor(ctx, me, project?._id)).boards, 'view')) fail('forbidden', 'This agent cannot see boards here');
+    const rows = await ctx.db
+      .query('boards')
+      .withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', me.workspaceId).eq('projectId', project?._id))
+      .take(500);
+    return rows.filter((b) => !b.archived).map((b) => ({ id: b._id, name: b.name, theme: b.theme, updated: new Date(b.updatedAt).toISOString() }));
+  },
+
+  /** A new board from cards and arrows; the canvas lays it out when it opens. */
+  async board_create(ctx, me, a) {
+    const project = await projectFor(ctx, me, str(a, 'project'), true);
+    await assertCanBoards(ctx, me, project?._id);
+    const { cards, arrows } = buildCards(a);
+    const name = need(a, 'name', 120);
+    const theme = ['brutalist', 'paper', 'editorial', 'marker'].includes(str(a, 'theme', 20) ?? '') ? str(a, 'theme', 20)! : 'paper';
+    const board = JSON.stringify({ id: rid('b'), name, theme, links: [], arrows, cards, type: {} });
+    const id = await createBoard(ctx, me, { projectId: project?._id, name, board, theme });
+    return { id, name, project: project?.name, cards: cards.length, arrows: arrows.length };
+  },
+
+  /** Add cards (and arrows) to an existing board. Anyone with it open sees them arrive. */
+  async board_add(ctx, me, a) {
+    const b = await boardFor(ctx, me, a, 'edit');
+    const { cards, arrows } = buildCards(a);
+    // Arrows may also join the new cards to cards already on the board, by card id.
+    let existing: { cards: { id: string }[] } = { cards: [] };
+    try { existing = JSON.parse(b.board); } catch { /* treat as empty */ }
+    const known = new Set([...existing.cards.map((c) => c.id), ...cards.map((c) => c.id)]);
+    const extra = (Array.isArray(a.link) ? (a.link as { from: string; to: string }[]) : []).slice(0, 200).map((l) => {
+      if (!known.has(l.from) || !known.has(l.to)) fail('bad_request', 'link names a card id that is not on the board');
+      return { id: rid('a'), from: { cardId: l.from }, to: { cardId: l.to } };
+    });
+    const hid = () => 'agent-' + rid('');
+    for (const card of cards) {
+      await ctx.db.insert('boardOps', { boardId: b._id, hid: hid(), by: me._id, label: 'Add card', op: JSON.stringify({ type: 'createCard', parentId: null, card }), inv: JSON.stringify({ type: 'deleteCard', cardId: card.id }) });
+    }
+    for (const arrow of [...arrows, ...extra]) {
+      await ctx.db.insert('boardOps', { boardId: b._id, hid: hid(), by: me._id, label: 'Add arrow', op: JSON.stringify({ type: 'createArrow', arrow }), inv: JSON.stringify({ type: 'deleteArrow', arrowId: arrow.id }) });
+    }
+    await ctx.db.patch('boards', b._id, { updatedAt: Date.now(), updatedBy: me._id });
+    return { id: b._id, added: cards.map((c) => c.id), arrows: arrows.length + extra.length };
+  },
+
+  /** What is on a board, as text: cards with their words, and the arrows. Includes edits since the last save. */
+  async board_read(ctx, me, a) {
+    const b = await boardFor(ctx, me, a, 'view');
+    type C = { id: string; components: { kind: string; text?: string; items?: string[] }[] };
+    let board: { cards: C[]; arrows: { from: { cardId: string }; to: { cardId: string } }[] } = { cards: [], arrows: [] };
+    try { board = JSON.parse(b.board); } catch { /* empty */ }
+    const later = await ctx.db.query('boardOps').withIndex('by_boardId', (q) => q.eq('boardId', b._id).gt('_creationTime', b.snapshotAt)).take(500);
+    for (const o of later) {
+      const op = JSON.parse(o.op) as { type: string; card?: C; arrow?: { from: { cardId: string }; to: { cardId: string } } };
+      if (op.type === 'createCard' && op.card) board.cards.push(op.card);
+      if (op.type === 'createArrow' && op.arrow) board.arrows.push(op.arrow);
+    }
+    const words = (c: C) => c.components.map((k) => k.text ?? (k.items ?? []).map((x) => '• ' + x).join('\n')).filter(Boolean).join('\n');
+    return {
+      id: b._id,
+      name: b.name,
+      cards: board.cards.map((c) => ({ id: c.id, text: words(c) })),
+      arrows: board.arrows.map((x) => `${x.from.cardId} → ${x.to.cardId}`),
+      note: later.length ? `${later.length} change(s) since the last save are included as cards and arrows only.` : undefined,
+    };
   },
 
   // ---------------------------------------------------------- the runner

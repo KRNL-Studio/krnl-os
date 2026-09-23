@@ -1,0 +1,72 @@
+import { useMutation, useQuery } from 'convex/react';
+import { Link, useNavigate, useParams } from 'react-router';
+import { formatDistanceToNowStrict } from 'date-fns';
+import { Plus, Waypoints } from 'lucide-react';
+import { toast } from 'sonner';
+import { api } from '../../convex/_generated/api';
+import type { Id } from '../../convex/_generated/dataModel';
+import { Button } from '@/components/ui/button';
+import { Empty, PageHeader } from '@/shell/PageHeader';
+import { useProject, useWorkspace } from '@/shell/workspace';
+import { errorText } from '@/lib/errors';
+
+export function BoardsPage() {
+  const { projectId } = useParams();
+  const w = useWorkspace();
+  const entry = useProject(projectId)!;
+  const data = useQuery(api.boards.list, { workspaceId: w.workspace._id, projectId: projectId as Id<'projects'> });
+  const create = useMutation(api.boards.create);
+  const navigate = useNavigate();
+  const base = `/w/${w.workspace._id}/p/${projectId}/boards`;
+
+  const make = async () => {
+    try {
+      const id = await create({ workspaceId: w.workspace._id, projectId: projectId as Id<'projects'> });
+      navigate(`${base}/${id}`);
+    } catch (e) {
+      toast.error(errorText(e));
+    }
+  };
+
+  return (
+    <>
+      <PageHeader
+        crumbs={<span className="flex items-center gap-1.5"><span className="size-2.5 rounded-sm" style={{ background: entry.project.color }} aria-hidden />{entry.project.name}</span>}
+        title="Boards"
+      >
+        {data?.canEdit && (
+          <Button size="sm" onClick={() => void make()}>
+            <Plus /> New board
+          </Button>
+        )}
+      </PageHeader>
+      <div className="mx-auto w-full max-w-5xl px-3 py-4">
+        {data === undefined ? (
+          <p className="text-sm text-muted-foreground">Loading…</p>
+        ) : data === null ? (
+          <Empty title="You cannot see boards here" />
+        ) : !data.boards.length ? (
+          <Empty title="No boards yet" action={data.canEdit && <Button onClick={() => void make()}><Plus /> Make the first one</Button>}>
+            A board is an infinite canvas to lay a subject out on — cards, arrows, images — and then present it, one step at a time.
+          </Empty>
+        ) : (
+          <ul className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+            {data.boards.map((b) => (
+              <li key={b._id}>
+                <Link to={`${base}/${b._id}`} className="group block rounded-lg border p-4 transition-colors hover:bg-muted/50">
+                  <div className="mb-3 flex h-24 items-center justify-center rounded-md bg-muted/60">
+                    <Waypoints className="size-8 text-muted-foreground/60 transition-transform group-hover:scale-110" aria-hidden />
+                  </div>
+                  <p className="truncate font-medium">{b.name}</p>
+                  <p className="text-xs text-muted-foreground">
+                    {b.cards} card{b.cards === 1 ? '' : 's'} · {b.updatedBy} · {formatDistanceToNowStrict(b.updatedAt, { addSuffix: true })}
+                  </p>
+                </Link>
+              </li>
+            ))}
+          </ul>
+        )}
+      </div>
+    </>
+  );
+}

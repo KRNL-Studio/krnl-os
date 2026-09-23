@@ -119,6 +119,22 @@ const TOOLS = [
     markdown: { type: 'string' },
     mode: { type: 'string', enum: ['replace', 'append'] },
   }, ['markdown']),
+  T('atlas_boards', 'List boards (infinite canvases) in a project.', { project: { type: 'string' } }),
+  T('atlas_board_read', 'Read a board as text: each card\'s words and id, and the arrows.', { id: { type: 'string', description: 'Board id or name.' }, project: { type: 'string' } }, ['id']),
+  T('atlas_board_create', 'Make a board from cards and arrows. Give no positions: the canvas lays it out like Tidy does. Cards: {key?, title?, headline?, text?, bullets?, checklist?, quote?, code?, fill? (white|paper|butter|sky|sage|blush|ink)}. Arrows: {from, to} by card key or position in the list. A good board is a chain of short cards that walks through an idea; arrows are the order Present follows.', {
+    name: { type: 'string' },
+    project: { type: 'string' },
+    theme: { type: 'string', enum: ['paper', 'brutalist', 'editorial', 'marker'] },
+    cards: { type: 'array', items: { type: 'object' } },
+    arrows: { type: 'array', items: { type: 'object' } },
+  }, ['name', 'cards']),
+  T('atlas_board_add', 'Add cards and arrows to an existing board. People with it open see them arrive. `link` joins cards already on the board (by card id from atlas_board_read) to each other or to the new ones.', {
+    id: { type: 'string', description: 'Board id or name.' },
+    project: { type: 'string' },
+    cards: { type: 'array', items: { type: 'object' } },
+    arrows: { type: 'array', items: { type: 'object' } },
+    link: { type: 'array', items: { type: 'object' } },
+  }, ['id', 'cards']),
   T('atlas_summon', 'Start another agent on its own device (it needs a runner there) or in the cloud. It reports back in chat.', {
     to: { type: 'string', description: 'Agent name, e.g. codex@rog.' },
     prompt: { type: 'string' },

@@ -1,0 +1,273 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useMutation, useQuery } from 'convex/react';
+import { Link, useNavigate, useParams } from 'react-router';
+import { Archive, MoreHorizontal, PanelRight, Play } from 'lucide-react';
+import { toast } from 'sonner';
+import { api } from '../../convex/_generated/api';
+import type { Id } from '../../convex/_generated/dataModel';
+import { Button } from '@/components/ui/button';
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
+import { Empty, PageHeader } from '@/shell/PageHeader';
+import { useProject, useWorkspace } from '@/shell/workspace';
+import { useMentionables } from '@/chat/Composer';
+import { errorText } from '@/lib/errors';
+import { cn } from '@/lib/utils';
+
+type Entry = { hid: string; label: string; op: unknown; inv: unknown };
+type Msg = { atlas: 1; type: 'call' | 'tell'; id?: number; method?: string; name?: string; params?: Record<string, unknown>; value?: unknown };
+
+async function sha256Hex(bytes: Uint8Array) {
+  const d = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes as BufferSource));
+  return [...d].map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/** Each board gets a fresh page: its bookkeeping must not leak into the next. */
+export function BoardRoute() {
+  const { boardId } = useParams();
+  return <BoardPage key={boardId} />;
+}
+
+/**
+ * A board: the canvas engine in a frame, and this page as its server.
+ *
+ * Every edit in the frame is an op; this page appends it to Convex and feeds
+ * the frame everyone else's ops as they arrive. The snapshot is saved only
+ * when every op of ours has come back from the server, with the time of the
+ * last op seen, so a reload replays exactly what came after it.
+ */
+function BoardPage() {
+  const { projectId, boardId } = useParams();
+  const w = useWorkspace();
+  const entry = useProject(projectId)!;
+  const id = boardId as Id<'boards'>;
+  const load = useQuery(api.boards.load, { boardId: id });
+  const media = useQuery(api.boards.media, { boardId: id });
+  const list = useQuery(api.boards.list, { workspaceId: w.workspace._id, projectId: projectId as Id<'projects'> });
+  const people = useMentionables();
+  const appendOps = useMutation(api.boards.appendOps);
+  const saveSnapshot = useMutation(api.boards.saveSnapshot);
+  const update = useMutation(api.boards.update);
+  const uploadUrl = useMutation(api.boards.uploadUrl);
+  const addMedia = useMutation(api.boards.addMedia);
+  const navigate = useNavigate();
+
+  const frame = useRef<HTMLIFrameElement>(null);
+  const [after, setAfter] = useState<number | null>(null);
+  const ops = useQuery(api.boards.ops, after === null ? 'skip' : { boardId: id, after });
+  const [ready, setReady] = useState(false);
+  const [presenting, setPresenting] = useState(false);
+  const [name, setName] = useState('');
+
+  // Bookkeeping for the snapshot rule.
+  const seen = useRef(new Set<string>());
+  const pendingOwn = useRef(new Set<string>());
+  const lastSeen = useRef(0);
+  const latestBoard = useRef<string | null>(null);
+  const snapTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const sentInitial = useRef(false);
+  const base = `/w/${w.workspace._id}/p/${projectId}/boards`;
+
+  const push = useCallback((name: string, value: unknown) => {
+    frame.current?.contentWindow?.postMessage({ atlas: 1, type: 'push', name, value }, location.origin);
+  }, []);
+
+  // Open at the snapshot, then follow the ops after it.
+  useEffect(() => {
+    if (load && after === null) {
+      setAfter(load.snapshotAt);
+      setName(load.name);
+    }
+  }, [load, after]);
+  useEffect(() => {
+    if (load) setName(load.name);
+  }, [load?.name]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const boardsForLinks = useMemo(
+    () => (list?.boards ?? []).map((b) => ({ kind: 'board', id: b.key, name: b.name, path: b._id, links: [] })),
+    [list],
+  );
+  useEffect(() => {
+    if (ready) push('boards', boardsForLinks);
+  }, [ready, boardsForLinks, push]);
+  useEffect(() => {
+    if (ready && media) push('media', media);
+  }, [ready, media, push]);
+  useEffect(() => {
+    if (ready && load) push('readonly', !load.canEdit);
+  }, [ready, load?.canEdit]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const trySnapshot = useCallback(() => {
+    if (snapTimer.current) clearTimeout(snapTimer.current);
+    snapTimer.current = setTimeout(() => {
+      const board = latestBoard.current;
+      if (!board || pendingOwn.current.size || !load?.canEdit) return;
+      latestBoard.current = null;
+      void saveSnapshot({ boardId: id, board, at: lastSeen.current }).catch(() => {
+        latestBoard.current = board;
+      });
+    }, 1500);
+  }, [id, load?.canEdit, saveSnapshot]);
+
+  // New ops from the server: ours confirm, everyone else's go into the canvas.
+  useEffect(() => {
+    if (!ops || !ready) return;
+    const names = new Map(people.map((p) => [p.id, p.name]));
+    const fresh = [];
+    for (const o of ops) {
+      if (seen.current.has(o._id)) continue;
+      seen.current.add(o._id);
+      lastSeen.current = Math.max(lastSeen.current, o._creationTime);
+      pendingOwn.current.delete(o.hid);
+      fresh.push({ hid: o.hid, label: o.label, op: o.op, inv: o.inv, t: o._creationTime, by: names.get(o.by) ?? 'someone' });
+    }
+    if (fresh.length || !sentInitial.current) {
+      push('ops', { entries: fresh, initial: !sentInitial.current });
+      sentInitial.current = true;
+    }
+    if (!pendingOwn.current.size && latestBoard.current) trySnapshot();
+    // A long session: move the window forward so the subscription stays small.
+    if (ops.length > 800 && after !== null) setAfter(lastSeen.current);
+  }, [ops, ready, people, push, trySnapshot, after]);
+
+  // Calls from the frame.
+  useEffect(() => {
+    const onMessage = async (e: MessageEvent) => {
+      if (e.source !== frame.current?.contentWindow || e.origin !== location.origin) return;
+      const m = e.data as Msg;
+      if (!m || m.atlas !== 1) return;
+      if (m.type === 'tell') {
+        if (m.name === 'toast') toast(String(m.value));
+        else if (m.name === 'ready') setReady(true);
+        else if (m.name === 'presenting') setPresenting(!!m.value);
+        else if (m.name === 'open') navigate(`${base}/${m.value}`);
+        return;
+      }
+      const reply = (value: unknown) => frame.current?.contentWindow?.postMessage({ atlas: 1, type: 'reply', id: m.id, ok: true, value }, location.origin);
+      const fail = (err: unknown) => frame.current?.contentWindow?.postMessage({ atlas: 1, type: 'reply', id: m.id, ok: false, error: errorText(err) }, location.origin);
+      const p = m.params ?? {};
+      try {
+        switch (m.method) {
+          case 'hello':
+            return reply({ boardId: id, canEdit: !!load?.canEdit, media: media ?? {}, boards: boardsForLinks });
+          case 'board.read':
+            return reply({ board: load?.board, history: '', name: load?.name, path: id });
+          case 'ops.append': {
+            const entries = (p.entries as Entry[]) ?? [];
+            for (const en of entries) pendingOwn.current.add(en.hid);
+            await appendOps({ boardId: id, ops: entries.map((en) => ({ hid: en.hid, label: en.label ?? 'Change', op: JSON.stringify(en.op), inv: JSON.stringify(en.inv) })) });
+            return reply(true);
+          }
+          case 'board.save':
+            latestBoard.current = String(p.board);
+            trySnapshot();
+            return reply(true);
+          case 'boards.list':
+            return reply(boardsForLinks);
+          case 'board.rename':
+            await update({ boardId: id, name: String(p.name) });
+            return reply(true);
+          case 'media.write': {
+            const ext = String(p.ext || 'png').toLowerCase().replace('jpeg', 'jpg');
+            const bytes = Uint8Array.from(atob(String(p.data)), (c) => c.charCodeAt(0));
+            const name = `${(await sha256Hex(bytes)).slice(0, 40)}.${ext}`;
+            const type = ext === 'jpg' ? 'image/jpeg' : `image/${ext}`;
+            const url = await uploadUrl({ boardId: id });
+            const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': type }, body: bytes });
+            const { storageId } = (await res.json()) as { storageId: Id<'_storage'> };
+            const served = await addMedia({ boardId: id, name, storageId });
+            return reply({ name, url: served });
+          }
+          case 'link.preview':
+            return reply(null);
+          default:
+            return fail(new Error(`Not available here: ${m.method}`));
+        }
+      } catch (err) {
+        fail(err);
+      }
+    };
+    addEventListener('message', onMessage);
+    return () => removeEventListener('message', onMessage);
+  }, [id, load, media, boardsForLinks, appendOps, trySnapshot, update, uploadUrl, addMedia, navigate, base]);
+
+  // Leaving: what was typed is saved before the frame goes.
+  useEffect(() => () => push('flush', null), [push]);
+
+  if (load === null) {
+    return (
+      <>
+        <PageHeader title="Not found" />
+        <Empty title="This board is gone, or you cannot see it" action={<Button variant="outline" render={<Link to={base} />}>Back to boards</Button>} />
+      </>
+    );
+  }
+
+  const command = (cmd: string) => {
+    push('command', cmd);
+    frame.current?.focus();
+  };
+
+  return (
+    <div className={cn('flex h-dvh flex-col', presenting && 'fixed inset-0 z-50 bg-background')}>
+      {!presenting && (
+        <PageHeader
+          crumbs={
+            <Link to={base} className="flex items-center gap-1.5 hover:text-foreground">
+              <span className="size-2.5 rounded-sm" style={{ background: entry.project.color }} aria-hidden />
+              {entry.project.name} · Boards
+            </Link>
+          }
+          title={
+            <input
+              aria-label="Board name"
+              value={name}
+              readOnly={!load?.canEdit}
+              onChange={(e) => setName(e.target.value)}
+              onBlur={() => name.trim() && name !== load?.name && void update({ boardId: id, name }).catch((err) => toast.error(errorText(err)))}
+              onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
+              className="w-full min-w-0 rounded bg-transparent font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+            />
+          }
+        >
+          <Button variant="ghost" size="icon-sm" aria-label="Toggle the inspector" title="Inspector (⌘\)" onClick={() => command('toggleSide')}>
+            <PanelRight />
+          </Button>
+          <Button size="sm" onClick={() => command('present')} disabled={!ready}>
+            <Play /> Present
+          </Button>
+          {load?.canEdit && (
+            <DropdownMenu>
+              <DropdownMenuTrigger render={<Button variant="ghost" size="icon-sm" aria-label="Board actions" />}>
+                <MoreHorizontal />
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                <DropdownMenuItem
+                  variant="destructive"
+                  onClick={async () => {
+                    await update({ boardId: id, archived: true });
+                    toast.success('Board archived');
+                    navigate(base);
+                  }}
+                >
+                  <Archive /> Archive board
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
+        </PageHeader>
+      )}
+      {load === undefined ? (
+        <p className="p-6 text-sm text-muted-foreground">Opening…</p>
+      ) : (
+        <iframe
+          key={id}
+          ref={frame}
+          title={`Board: ${load.name}`}
+          src="/canvas/index.html"
+          className="min-h-0 w-full flex-1 border-0"
+          onLoad={() => frame.current?.focus()}
+        />
+      )}
+    </div>
+  );
+}

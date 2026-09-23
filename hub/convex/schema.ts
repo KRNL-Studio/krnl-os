@@ -204,17 +204,38 @@ export default defineSchema({
     .index('by_workspaceId_and_projectId', ['workspaceId', 'projectId'])
     .searchIndex('search_markdown', { searchField: 'markdown', filterFields: ['workspaceId'] }),
 
+  /* A board is a snapshot plus the operations since. Every edit is an op (the
+     canvas engine's own: createCard, patchComponent, …), appended here and
+     played into every open copy of the board; the snapshot is refreshed by an
+     editor once its own ops have all come back, so a reload replays only what
+     came after it. */
   boards: defineTable({
     workspaceId: v.id('workspaces'),
     projectId: v.optional(v.id('projects')),
     name: v.string(),
     theme: v.string(),
-    board: v.string(), // the canvas engine's board.json
-    version: v.number(),
+    board: v.string(), // the canvas engine's board.json, as of snapshotAt
+    snapshotAt: v.number(), // _creationTime of the last op folded into `board`
     createdBy: v.id('members'),
     updatedBy: v.id('members'),
+    updatedAt: v.number(),
     archived: v.boolean(),
   }).index('by_workspaceId_and_projectId', ['workspaceId', 'projectId']),
+
+  boardOps: defineTable({
+    boardId: v.id('boards'),
+    hid: v.string(), // the client's id for the op, so it can skip its own echo
+    by: v.id('members'),
+    label: v.string(),
+    op: v.string(), // JSON
+    inv: v.string(), // JSON, the inverse, for undo
+  }).index('by_boardId', ['boardId']),
+
+  boardMedia: defineTable({
+    boardId: v.id('boards'),
+    name: v.string(), // content hash + extension, as the engine names it
+    storageId: v.id('_storage'),
+  }).index('by_boardId_and_name', ['boardId', 'name']),
 
   // What each agent is doing right now. High churn, so it lives apart from members.
   agentStatus: defineTable({

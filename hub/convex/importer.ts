@@ -175,3 +175,62 @@ export const workspaceLog = internalMutation({
     return { projects: madeProjects, issues, messages };
   },
 });
+
+/** One board from the first Atlas, into a project (created by name if needed). */
+export const board = internalMutation({
+  args: { workspaceId: v.id('workspaces'), project: v.string(), name: v.string(), board: v.string() },
+  returns: v.object({ boardId: v.id('boards'), created: v.boolean() }),
+  handler: async (ctx, a) => {
+    const ws = await ctx.db.get('workspaces', a.workspaceId);
+    if (!ws) fail('not_found', 'No such workspace');
+    const humans = await ctx.db.query('members').withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', ws._id).eq('kind', 'human')).take(500);
+    const owner = humans.find((m) => m.role === 'owner' && !m.removed);
+    if (!owner) fail('bad_request', 'The workspace has no owner');
+    const projects = await ctx.db.query('projects').withIndex('by_workspaceId_and_order', (q) => q.eq('workspaceId', ws._id)).take(500);
+    let project = projects.find((p) => p.name.toLowerCase() === a.project.toLowerCase());
+    if (!project) {
+      const id = await ctx.db.insert('projects', {
+        workspaceId: ws._id,
+        name: a.project,
+        key: projectKey(a.project),
+        color: pickColor(a.project),
+        status: 'active',
+        nextIssueNumber: 1,
+        order: projects.reduce((m, p) => Math.max(m, p.order), 0) + 1,
+      });
+      await ctx.db.insert('channels', { workspaceId: ws._id, projectId: id, name: 'general', topic: `Talk about ${a.project}` });
+      project = (await ctx.db.get('projects', id))!;
+    }
+    const existing = await ctx.db.query('boards').withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', ws._id).eq('projectId', project._id)).take(500);
+    const same = existing.find((b) => b.name === a.name && !b.archived);
+    if (same) return { boardId: same._id, created: false };
+    let theme = 'paper';
+    try { theme = JSON.parse(a.board).theme ?? theme; } catch { fail('bad_request', 'Board is not valid JSON'); }
+    const boardId = await ctx.db.insert('boards', {
+      workspaceId: ws._id,
+      projectId: project._id,
+      name: a.name,
+      theme,
+      board: a.board,
+      snapshotAt: 0,
+      createdBy: owner._id,
+      updatedBy: owner._id,
+      updatedAt: Date.now(),
+      archived: false,
+    });
+    return { boardId, created: true };
+  },
+});
+
+export const uploadUrl = internalMutation({ args: {}, returns: v.string(), handler: async (ctx) => ctx.storage.generateUploadUrl() });
+
+export const attachMedia = internalMutation({
+  args: { boardId: v.id('boards'), name: v.string(), storageId: v.id('_storage') },
+  returns: v.null(),
+  handler: async (ctx, { boardId, name, storageId }) => {
+    const existing = await ctx.db.query('boardMedia').withIndex('by_boardId_and_name', (q) => q.eq('boardId', boardId).eq('name', name)).unique();
+    if (existing) await ctx.storage.delete(storageId);
+    else await ctx.db.insert('boardMedia', { boardId, name, storageId });
+    return null;
+  },
+});

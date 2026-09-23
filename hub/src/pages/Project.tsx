@@ -7,6 +7,8 @@ import { IssuesPage } from '@/issues/IssuesPage';
 import { IssueDetail } from '@/issues/IssueDetail';
 import { DocsPage } from '@/docs/DocsPage';
 import { DocPage } from '@/docs/DocPage';
+import { BoardsPage } from '@/boards/BoardsPage';
+import { BoardRoute } from '@/boards/BoardPage';
 import { Empty, PageHeader } from '@/shell/PageHeader';
 import { InviteDialog } from '@/shell/InviteDialog';
 import { isAdmin, useProject, useWorkspace } from '@/shell/workspace';
@@ -24,6 +26,8 @@ export function ProjectPage() {
       <Route path="issues/:issueId" element={<IssueDetail />} />
       <Route path="docs" element={<DocsPage />} />
       <Route path="docs/:docId" element={<DocPage />} />
+      <Route path="boards" element={<BoardsPage />} />
+      <Route path="boards/:boardId" element={<BoardRoute />} />
       <Route path="*" element={<Coming />} />
     </Routes>
   );

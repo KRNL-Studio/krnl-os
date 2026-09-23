@@ -1,0 +1,47 @@
+/* The hub's canvas chrome: tools on the left, view controls bottom right,
+   inspector on the right, nothing else floating over the board. */
+
+#tools {
+  position: fixed; left: 12px; top: 50%; transform: translateY(-50%); z-index: 30;
+  display: flex; flex-direction: column; gap: 2px; padding: 6px;
+  background: var(--panel); border: 1px solid var(--panel-line); border-radius: 12px;
+  box-shadow: 0 6px 24px rgba(0,0,0,.08);
+}
+#tools button {
+  display: flex; flex-direction: column; align-items: center; gap: 2px;
+  width: 54px; padding: 7px 2px 5px; border: 0; border-radius: 8px; background: none;
+  color: var(--ink-2); font: 500 10px/1.1 -apple-system, system-ui, sans-serif; cursor: pointer;
+}
+#tools button:hover { background: rgba(0,0,0,.06); color: var(--ink); }
+#tools button:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+#tools svg { width: 20px; height: 20px; fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round; }
+#tools svg circle[r="1"] { fill: currentColor; }
+
+#status {
+  left: auto !important; right: 12px; bottom: 12px !important; transform: none !important;
+}
+body:not(.sidehidden) #status { right: calc(var(--side-w, 320px) + 12px); }
+#status #zoomLabel { min-width: 52px; font-variant-numeric: tabular-nums; }
+
+#toggleSide { top: 12px !important; right: 12px !important; display: grid; place-items: center; }
+#toggleSide svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.7; }
+body:not(.sidehidden) #toggleSide { right: calc(var(--side-w, 320px) + 12px) !important; }
+
+#keys { left: auto !important; right: 12px !important; bottom: 58px !important; }
+#keys:not(.open) { display: none; }
+body:not(.sidehidden) #keys { right: calc(var(--side-w, 320px) + 12px) !important; }
+
+#readonly {
+  position: fixed; top: 12px; left: 50%; transform: translateX(-50%); z-index: 30;
+  padding: 4px 10px; border-radius: 999px; background: var(--panel); border: 1px solid var(--panel-line);
+  font: 500 12px -apple-system, system-ui, sans-serif; color: var(--ink-2);
+}
+body.readonly #tools { display: none; }
+
+body.presenting #tools, body.presenting #readonly { display: none !important; }
+
+@media (max-width: 640px) {
+  #tools { top: auto; bottom: 64px; left: 50%; transform: translateX(-50%); flex-direction: row; overflow-x: auto; max-width: calc(100vw - 24px); }
+  #tools button { width: 48px; }
+  #tools span { display: none; }
+}
