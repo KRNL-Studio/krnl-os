@@ -532,7 +532,7 @@
       <textarea class="inp tnotes" data-notes="${E(t.id)}" rows="3" placeholder="Notes…" spellcheck="false">${E(t.notes || '')}</textarea>
       ${runs.length ? `<div class="truns">${runs.slice(-3).map(r => `
         <div class="trun">
-          <span class="pill run ${r.status}">▸ ${E(RUN_LABEL[r.status] || r.status)}</span>
+          <span class="pill run ${E(r.status)}">▸ ${E(RUN_LABEL[r.status] || r.status)}</span>
           <span class="trunto">${E(r.to || '')}</span>
           <span class="trunage">${E(UI.ago(r.updated || r.created))}</span>
           ${r.status === 'queued' || r.status === 'running'

@@ -109,12 +109,14 @@
   // scheme check so `https://x?a=1&amp;b=2` is recognised as the http URL it is.
   const unescapeEntities = s => String(s).replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'");
 
+  function safeDecode(s) { try { return decodeURIComponent(s); } catch { return s; } }
+
   /** `media/<file>` becomes a real URL; an absolute http(s) image stays as it is. */
   function mediaUrl(url, mediaBase) {
     const u = unescapeEntities(String(url || '').trim());
     if (/^https?:\/\//i.test(u)) return u;
     const m = /^(?:\.\/)?media\/([^/\\?#]+)$/.exec(u);
-    if (m && mediaBase) return mediaBase.replace(/\/+$/, '') + '/' + encodeURIComponent(decodeURIComponent(m[1]));
+    if (m && mediaBase) return mediaBase.replace(/\/+$/, '') + '/' + encodeURIComponent(safeDecode(m[1]));
     return null;
   }
 
@@ -1339,7 +1341,9 @@
     for (;;) {
       const r = await api('events.pull', { since: O.seq }, O.key);
       for (const e of r.events) { WorkCore.reduce(O.state, e); O.seq = Math.max(O.seq, e.seq); }
-      if (r.events.length < 5000) { O.seq = Math.max(O.seq, r.seq || 0); break; }
+      // Not r.seq: that is read after the page, so an event committed in between
+      // would sit below it and never be pulled. The largest seq received is exact.
+      if (r.events.length < 5000) break;
     }
   }
 

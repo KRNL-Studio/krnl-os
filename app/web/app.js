@@ -199,7 +199,11 @@ const Atlas = {
   sel: { cardId: null, cmpId: null },
   log: [],            // {label, inverse, time, by} — newest last
   redoStack: [],
-  historyLoaded: 0,   // how many durable entries we have already replayed
+  historyLoaded: 0,   // how many lines of history.jsonl externalChange has looked at
+  /* Our own entries, by id, until externalChange sees them on disk. Counting them
+     instead broke when an agent's line landed while ours sat in Store's 350ms
+     buffer: the agent's op was skipped, and ours was later replayed a second time. */
+  ownHist: new Set(),
   listeners: [],
 
   on(fn) { this.listeners.push(fn); },
@@ -259,8 +263,7 @@ const Atlas = {
       if (this.log.length > 300) this.log.splice(0, this.log.length - 300);
       this.redoStack.length = 0;
       // The durable record. Every operation, forever, append-only.
-      Store.appendHistory({ t: entry.time, by, label: entry.label, op, inv: inverse });
-      this.historyLoaded++;   // our own write is not an external change
+      this.appendOwn({ t: entry.time, by, label: entry.label, op, inv: inverse });
     }
     pendingReflow = pendingReflow || reflow;
     if (!quiet) this.emit();
@@ -279,8 +282,7 @@ const Atlas = {
     this.redoStack.push({ label: e.label, inverse: back, time: Date.now() });
     // An undo is itself an operation in the record. Nothing is ever erased from
     // history; the board moves forward to a previous state.
-    Store.appendHistory({ t: Date.now(), by: 'user', label: 'Undo ' + e.label, op: e.inverse, inv: back, undo: true });
-    this.historyLoaded++;
+    this.appendOwn({ t: Date.now(), by: 'user', label: 'Undo ' + e.label, op: e.inverse, inv: back, undo: true });
     pendingReflow = true;
     this.emit(); save();
     return true;
@@ -292,11 +294,17 @@ const Atlas = {
     pending = null;                       // as undo, for the same reason
     const back = OPS[e.inverse.type](this, e.inverse);
     this.log.push({ label: e.label, inverse: back, time: Date.now() });
-    Store.appendHistory({ t: Date.now(), by: 'user', label: 'Redo ' + e.label, op: e.inverse, inv: back });
-    this.historyLoaded++;
+    this.appendOwn({ t: Date.now(), by: 'user', label: 'Redo ' + e.label, op: e.inverse, inv: back });
     pendingReflow = true;
     this.emit(); save();
     return true;
+  },
+
+  /** Append to history.jsonl, tagged so externalChange knows the line is ours. */
+  appendOwn(entry) {
+    entry.hid = nid('h') + Date.now().toString(36);
+    this.ownHist.add(entry.hid);
+    Store.appendHistory(entry);
   },
 
   /** Called by the shell before quitting, and before switching boards. */
@@ -318,13 +326,17 @@ const Atlas = {
       const entries = Store.parseHistory(r.history);
       Store.log(`externalChange: ${entries.length} entries on disk, ${this.historyLoaded} already applied`);
       if (entries.length <= this.historyLoaded) return;
-      const fresh = entries.slice(this.historyLoaded);
-      for (const e of fresh) {
-        if (!e.op || !OPS[e.op.type]) { Store.log('skipped op: ' + JSON.stringify(e.op && e.op.type)); continue; }
+      const fresh = [];
+      for (const e of entries.slice(this.historyLoaded)) {
+        if (e && e.hid && this.ownHist.delete(e.hid)) continue;   // ours, already applied
+        if (!e || !e.op || !OPS[e.op.type]) { Store.log('skipped op: ' + JSON.stringify(e && e.op && e.op.type)); continue; }
+        safeIds(e.op); safeIds(e.inv);
         OPS[e.op.type](this, e.op);
         this.log.push({ label: e.label || 'Change', inverse: e.inv, time: e.t, by: e.by || 'agent' });
+        fresh.push(e);
       }
       this.historyLoaded = entries.length;
+      if (!fresh.length) return;
       pendingReflow = true;
       this.emit();
       save();
@@ -534,6 +546,23 @@ const OPS = {
   noop() { return { type: 'noop' }; },
 };
 
+/* Ids are written into markup unescaped (data-k, data-c, element ids, CSS
+   selectors), and board.json and history.jsonl can be written by an agent or any
+   editor. Every id that arrives from disk is forced into [A-Za-z0-9_-] first.
+   The rewrite is deterministic, so references between cards and arrows agree. */
+const ID_OK = /^[A-Za-z0-9_-]{1,64}$/;
+function safeIds(x) {
+  if (Array.isArray(x)) { for (const v of x) safeIds(v); return x; }
+  if (!x || typeof x !== 'object') return x;
+  for (const k of Object.keys(x)) {
+    const v = x[k];
+    if (typeof v === 'string' && (k === 'id' || k.endsWith('Id')) && !ID_OK.test(v)) {
+      x[k] = (v.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64)) || '_';
+    } else if (v && typeof v === 'object') safeIds(v);
+  }
+  return x;
+}
+
 // ---------------------------------------------------------------- persistence
 //
 // board.json is a cache; history.jsonl is the durable record. Both go through
@@ -549,6 +578,7 @@ function hydrateHistory(text) {
     .slice(-300)          // the file is the record; memory holds the recent tail
     .map(e => ({ label: e.label || 'Change', inverse: e.inv, time: e.t || Date.now(), by: e.by || 'user' }));
   Atlas.historyLoaded = entries.length;
+  Atlas.ownHist.clear();
   Atlas.redoStack = [];
 }
 
@@ -578,6 +608,7 @@ async function openBoard(path) {
   let board = null;
   try { board = JSON.parse(r.board); } catch {}
   if (!board || !Array.isArray(board.cards)) board = starterBoard();
+  safeIds(board);
   board.arrows = board.arrows || [];
   board.links = board.links || [];
   board.type = board.type || {};
@@ -1246,7 +1277,9 @@ function tidy() {
 /** Stable hash, so a card's tilt never changes between renders. */
 function hashId(id) { let h = 0; for (let i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) | 0; return Math.abs(h); }
 
-const esc = t => String(t ?? '').replace(/[&<>]/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[m]));
+/* Escapes `"` too: templates put esc() output inside attributes (a link's URL,
+   a board's name and path), and a pasted or agent-written value is untrusted. */
+const esc = t => String(t ?? '').replace(/[&<>"]/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[m]));
 /** For values going inside a double-quoted HTML attribute. */
 const attrEsc = t => String(t ?? '').replace(/[&<>"]/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[m]));
 
@@ -1268,7 +1301,7 @@ function typeStyle(k) {
    editable text meant the very first click skipped the card entirely. */
 function componentHTML(k, selected, selectedId, editable = false) {
   const cls = ['cmp', k.kind, 'tone-' + typeOf(k).tone, selected ? 'selcmp' : ''].filter(Boolean).join(' ');
-  const attr = `class="${cls}" data-k="${k.id}" style="${attrEsc(typeStyle(k))}"`;
+  const attr = `class="${cls}" data-k="${attrEsc(k.id)}" style="${attrEsc(typeStyle(k))}"`;
   const ce = editable ? 'contenteditable' : '';
   const grip = `<span class="grip">
       <button class="draghandle" data-dragcmp="${k.id}" title="Drag to move">⠿</button>
@@ -1315,7 +1348,7 @@ function componentHTML(k, selected, selectedId, editable = false) {
     case 'widget': {
       const src = k.file ? Store.fileSrc('widgets/' + k.file) : null;
       return `<div ${attr}>${src
-        ? `<iframe class="widget" style="height:${k.height || 260}px" sandbox="allow-scripts" src="${esc(src)}"></iframe>`
+        ? `<iframe class="widget" style="height:${Number(k.height) || 260}px" sandbox="allow-scripts" src="${esc(src)}"></iframe>`
         : '<div class="ph widgetph">HTML widget — no file yet</div>'}${grip}</div>`;
     }
     case 'toggle':
@@ -1376,7 +1409,7 @@ function cardHTML(c, nested = false) {
       ['n', 'e', 's', 'w'].map(d => `<div class="dot ${d}" data-dot="${d}" title="Drag to connect"></div>`).join('')
     : '';
 
-  return `<div id="${c.id}" class="${cls}" data-c="${c.id}" style="${style}">
+  return `<div id="${c.id}" class="${cls}" data-c="${c.id}" style="${attrEsc(style)}">
     ${c.components.map(k => componentHTML(k, selected && Atlas.sel.cmpId === k.id, selected ? Atlas.sel.cmpId : null, selected)).join('')}
     ${kids}${adder}${handles}
   </div>`;

@@ -79,7 +79,16 @@ enum Lib {
     /// never be able to name a path the shell will then happily write to.
     static func inside(_ path: String) -> URL? {
         let u = URL(fileURLWithPath: path).standardizedFileURL
-        return u.path.hasPrefix(root.standardizedFileURL.path) ? u : nil
+        return contains(u) ? u : nil
+    }
+
+    /// A path prefix alone would let `~/AtlasBackup` pass for `~/Atlas`, and a
+    /// symlink inside the library could point anywhere, so compare resolved paths
+    /// component-wise.
+    static func contains(_ u: URL) -> Bool {
+        let base = root.standardizedFileURL.resolvingSymlinksInPath().path
+        let p = u.standardizedFileURL.resolvingSymlinksInPath().path
+        return p == base || p.hasPrefix(base.hasSuffix("/") ? base : base + "/")
     }
 }
 
@@ -102,7 +111,7 @@ final class MediaScheme: NSObject, WKURLSchemeHandler {
         let rel = url.path.removingPercentEncoding ?? url.path
         let file = Lib.root.appendingPathComponent(rel).standardizedFileURL
 
-        guard file.path.hasPrefix(Lib.root.standardizedFileURL.path),
+        guard Lib.contains(file),
               let data = try? Data(contentsOf: file) else {
             task.didFailWithError(URLError(.fileDoesNotExist))
             return
@@ -115,8 +124,14 @@ final class MediaScheme: NSObject, WKURLSchemeHandler {
                      "svg": "image/svg+xml", "json": "application/json"]
         let mime = types[file.pathExtension.lowercased()] ?? "application/octet-stream"
 
-        let response = URLResponse(url: url, mimeType: mime,
-                                   expectedContentLength: data.count, textEncodingName: nil)
+        var headers = ["Content-Type": mime, "Content-Length": String(data.count)]
+        // A widget is a local page and must stay one: no requests off the machine,
+        // so it cannot phone home or break mid-recording when the network drops.
+        if mime.hasPrefix("text/html") {
+            headers["Content-Security-Policy"] =
+                "default-src \(MediaScheme.name): data: blob: 'unsafe-inline' 'unsafe-eval'"
+        }
+        let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: headers)!
         task.didReceive(response)
         task.didReceive(data)
         task.didFinish()
@@ -205,14 +220,13 @@ final class Shell: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNa
     }
     lazy var noteWatcher = FileWatcher { [weak self] in
         guard let self, let note = self.watchedNote else { return }
-        // Our own atomic save fires this too. The web side ignores a change whose
-        // text it just wrote, but not waking it at all is cheaper than telling it.
-        if Date().timeIntervalSince(self.noteSavedAt) < 0.8 { return }
+        // Our own atomic save fires this too. The web side ignores any text it
+        // wrote recently; skipping by time here also hid an agent's write that
+        // landed within the window, which the next autosave then overwrote.
         self.callJS("window.Notes && Notes.externalChange ? (Notes.externalChange(\(self.jsLiteral(note))), 1) : 0",
                     what: "Notes.externalChange")
     }
     var watchedNote: String?
-    var noteSavedAt = Date.distantPast
     var hotKey: EventHotKeyRef?
 
     func callJS(_ js: String, what: String) {
@@ -242,7 +256,11 @@ final class Shell: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNa
         }
 
         let config = WKWebViewConfiguration()
-        config.preferences.setValue(true, forKey: "developerExtrasEnabled")
+        // Web Inspector only when asked for: ATLAS_DEV=1 open -a Atlas, or
+        // `defaults write studio.krnl.atlas devTools -bool true`.
+        if ProcessInfo.processInfo.environment["ATLAS_DEV"] == "1" || UserDefaults.standard.bool(forKey: "devTools") {
+            config.preferences.setValue(true, forKey: "developerExtrasEnabled")
+        }
         config.userContentController.add(self, name: "atlas")
         config.setURLSchemeHandler(MediaScheme(), forURLScheme: MediaScheme.name)
 
@@ -419,6 +437,9 @@ final class Shell: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNa
     // ---------------------------------------------------------------- bridge
 
     func userContentController(_ c: WKUserContentController, didReceive message: WKScriptMessage) {
+        // Only the app's own page may use the bridge. HTML widgets are iframes
+        // running someone else's script; the handler is visible to them too.
+        guard message.frameInfo.isMainFrame else { return }
         guard let m = message.body as? [String: Any],
               let id = m["id"] as? Int,
               let method = m["method"] as? String else { return }
@@ -774,7 +795,6 @@ final class Shell: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNa
             guard let url = (p["path"] as? String).flatMap({ Lib.inside($0) }),
                   let text = p["text"] as? String else { throw Err.bad("bad note save") }
             try fm.createDirectory(at: url, withIntermediateDirectories: true)
-            noteSavedAt = Date()        // set before the write, so the watcher sees it
             try text.write(to: url.appendingPathComponent("note.md"), atomically: true, encoding: .utf8)
             return true
 
