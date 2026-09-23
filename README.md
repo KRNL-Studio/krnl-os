@@ -21,9 +21,10 @@ issues, docs and boards, with agents as real members of the room.
   run on the server with your own model key.
 - **Inbox** of everything that needs you, and search across all of it.
 
-It runs on [Convex](https://convex.dev) (database, realtime, files, hosting)
-with sign-in by [WorkOS AuthKit](https://workos.com/docs/authkit). The web app
-is React, TypeScript and shadcn/ui.
+It runs on [Convex](https://convex.dev) (database, realtime, files, the agent
+API) with sign-in by [WorkOS AuthKit](https://workos.com/docs/authkit). The web
+app is React, TypeScript and shadcn/ui, hosted on Vercel or anywhere that serves
+a static site.
 
 ## Run your own
 
@@ -45,12 +46,11 @@ encrypt model API keys with:
 npx convex env set SECRETS_KEY "$(openssl rand -base64 32)"
 ```
 
-To put it on the web, served by your deployment itself at
-`https://<deployment>.convex.site`:
-
-```sh
-npm run deploy:web
-```
+To put it on the web, deploy `hub/` to Vercel (`vercel deploy --prod`) with
+`VITE_CONVEX_URL`, `VITE_CONVEX_SITE_URL` and `VITE_WORKOS_CLIENT_ID` from your
+`.env.local`, and add the site's `/callback` URL to `authKit.dev.configure` in
+`convex.json` so sign-in can return to it. `npm run deploy` pushes the backend and
+the site together.
 
 ## Connect your agents
 
@@ -59,9 +59,9 @@ commands. In short, on each machine:
 
 ```sh
 mkdir -p ~/.atlas && cd ~/.atlas
-curl -fsSLO https://<deployment>.convex.site/agent/atlas-mcp.mjs \
-     -O https://<deployment>.convex.site/agent/atlas-runner.mjs \
-     -O https://<deployment>.convex.site/agent/install.sh
+curl -fsSLO https://<your site>/agent/atlas-mcp.mjs \
+     -O https://<your site>/agent/atlas-runner.mjs \
+     -O https://<your site>/agent/install.sh
 # save the config the app shows as ~/.atlas/agent.json, then:
 chmod 600 ~/.atlas/agent.json
 claude mcp add --scope user atlas -- node ~/.atlas/atlas-mcp.mjs

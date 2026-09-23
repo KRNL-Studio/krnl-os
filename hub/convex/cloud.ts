@@ -101,7 +101,11 @@ export const begin = internalMutation({
       workspaceId: agent.workspaceId,
       agentId: agent._id,
       requestedBy: by._id,
-      prompt: parts[0].slice(0, 500),
+      // What was asked, as the run's label: the message itself, or the issue.
+      prompt: await (async () => {
+        const m = a.messageId ? await ctx.db.get('messages', a.messageId) : null;
+        return (m ? plain(m.body, await names(m.mentions)) : parts[0]).slice(0, 500);
+      })(),
       projectId,
       issueId: a.issueId,
       channelId: channelId ?? (await defaultChannel(ctx, agent.workspaceId, projectId)),

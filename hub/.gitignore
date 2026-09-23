@@ -27,3 +27,5 @@ dist-ssr
 .claude/skills/
 .agents/
 skills-lock.json
+.vercel
+.env*

@@ -5,12 +5,14 @@
       "configure": {
         "redirectUris": [
           "http://localhost:5173/callback",
-          "https://wry-toad-365.convex.site/callback"
+          "https://atlas.krnl.studio/callback",
+          "https://atlas-nine-eta.vercel.app/callback"
         ],
         "appHomepageUrl": "http://localhost:5173",
         "corsOrigins": [
           "http://localhost:5173",
-          "https://wry-toad-365.convex.site"
+          "https://atlas.krnl.studio",
+          "https://atlas-nine-eta.vercel.app"
         ]
       },
       "localEnvVars": {
