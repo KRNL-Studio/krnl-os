@@ -1,0 +1,89 @@
+/* eslint-disable */
+/**
+ * Generated `api` utility.
+ *
+ * THIS CODE IS AUTOMATICALLY GENERATED.
+ *
+ * To regenerate, run `npx convex dev`.
+ * @module
+ */
+
+import type * as channels from "../channels.js";
+import type * as docs from "../docs.js";
+import type * as docsNode from "../docsNode.js";
+import type * as inbox from "../inbox.js";
+import type * as issues from "../issues.js";
+import type * as lib_access from "../lib/access.js";
+import type * as lib_agentHooks from "../lib/agentHooks.js";
+import type * as lib_blocknote from "../lib/blocknote.js";
+import type * as lib_colors from "../lib/colors.js";
+import type * as lib_mentions from "../lib/mentions.js";
+import type * as lib_notify from "../lib/notify.js";
+import type * as members from "../members.js";
+import type * as messages from "../messages.js";
+import type * as presence from "../presence.js";
+import type * as projects from "../projects.js";
+import type * as prosemirror from "../prosemirror.js";
+import type * as rooms from "../rooms.js";
+import type * as users from "../users.js";
+import type * as workspaces from "../workspaces.js";
+
+import type {
+  ApiFromModules,
+  FilterApi,
+  FunctionReference,
+} from "convex/server";
+
+declare const fullApi: ApiFromModules<{
+  channels: typeof channels;
+  docs: typeof docs;
+  docsNode: typeof docsNode;
+  inbox: typeof inbox;
+  issues: typeof issues;
+  "lib/access": typeof lib_access;
+  "lib/agentHooks": typeof lib_agentHooks;
+  "lib/blocknote": typeof lib_blocknote;
+  "lib/colors": typeof lib_colors;
+  "lib/mentions": typeof lib_mentions;
+  "lib/notify": typeof lib_notify;
+  members: typeof members;
+  messages: typeof messages;
+  presence: typeof presence;
+  projects: typeof projects;
+  prosemirror: typeof prosemirror;
+  rooms: typeof rooms;
+  users: typeof users;
+  workspaces: typeof workspaces;
+}>;
+
+/**
+ * A utility for referencing Convex functions in your app's public API.
+ *
+ * Usage:
+ * ```js
+ * const myFunctionReference = api.myModule.myFunction;
+ * ```
+ */
+export declare const api: FilterApi<
+  typeof fullApi,
+  FunctionReference<any, "public">
+>;
+
+/**
+ * A utility for referencing Convex functions in your app's internal API.
+ *
+ * Usage:
+ * ```js
+ * const myFunctionReference = internal.myModule.myFunction;
+ * ```
+ */
+export declare const internal: FilterApi<
+  typeof fullApi,
+  FunctionReference<any, "internal">
+>;
+
+export declare const components: {
+  rateLimiter: import("@convex-dev/rate-limiter/_generated/component.js").ComponentApi<"rateLimiter">;
+  presence: import("@convex-dev/presence/_generated/component.js").ComponentApi<"presence">;
+  prosemirrorSync: import("@convex-dev/prosemirror-sync/_generated/component.js").ComponentApi<"prosemirrorSync">;
+};

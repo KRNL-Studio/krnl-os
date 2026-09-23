@@ -1,0 +1,127 @@
+import { useEffect, useState } from 'react';
+import { useMutation } from 'convex/react';
+import { toast } from 'sonner';
+import { api } from '../../convex/_generated/api';
+import type { Id } from '../../convex/_generated/dataModel';
+import { Button } from '@/components/ui/button';
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { Input } from '@/components/ui/input';
+import { Textarea } from '@/components/ui/textarea';
+import { Label } from '@/components/ui/label';
+import { useMentionables } from '@/chat/Composer';
+import { errorText } from '@/lib/errors';
+import { AssigneePicker, PriorityPicker, StatusPicker } from './pickers';
+import type { Status } from './meta';
+
+export function NewIssueDialog({
+  projectId,
+  open,
+  onOpenChange,
+  defaults,
+}: {
+  projectId: Id<'projects'>;
+  open: boolean;
+  onOpenChange: (o: boolean) => void;
+  defaults?: { status?: Status; description?: string; title?: string };
+}) {
+  const create = useMutation(api.issues.create);
+  const people = useMentionables();
+  const [title, setTitle] = useState('');
+  const [description, setDescription] = useState('');
+  const [status, setStatus] = useState<Status>('todo');
+  const [priority, setPriority] = useState(0);
+  const [assignee, setAssignee] = useState<Id<'members'> | null>(null);
+  const [due, setDue] = useState('');
+  const [more, setMore] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (!open) return;
+    setTitle(defaults?.title ?? '');
+    setDescription(defaults?.description ?? '');
+    setStatus(defaults?.status ?? 'todo');
+    setPriority(0);
+    setAssignee(null);
+    setDue('');
+  }, [open, defaults?.status, defaults?.description, defaults?.title]);
+
+  const who = people.find((p) => p.id === assignee);
+
+  const submit = async () => {
+    if (!title.trim() || busy) return;
+    setBusy(true);
+    try {
+      const r = await create({
+        projectId,
+        title,
+        description: description || undefined,
+        status,
+        priority,
+        assigneeId: assignee ?? undefined,
+        dueDate: due || undefined,
+      });
+      toast.success(`${r.key} created`);
+      if (more) {
+        setTitle('');
+        setDescription('');
+      } else onOpenChange(false);
+    } catch (e) {
+      toast.error(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <Dialog open={open} onOpenChange={onOpenChange}>
+      <DialogContent className="sm:max-w-xl">
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void submit();
+          }}
+          onKeyDown={(e) => {
+            if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+              e.preventDefault();
+              void submit();
+            }
+          }}
+        >
+          <DialogHeader>
+            <DialogTitle>New issue</DialogTitle>
+            <DialogDescription className="sr-only">Describe the work and who should do it</DialogDescription>
+          </DialogHeader>
+          <div className="my-4 space-y-3">
+            <Label htmlFor="issue-title" className="sr-only">Title</Label>
+            <Input id="issue-title" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Issue title" className="h-10 text-base" autoFocus />
+            <Label htmlFor="issue-desc" className="sr-only">Description</Label>
+            <Textarea id="issue-desc" value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Add a description… (Markdown works)" rows={5} />
+            <div className="flex flex-wrap items-center gap-1 rounded-md border p-1">
+              <StatusPicker value={status} onChange={setStatus} />
+              <PriorityPicker value={priority} onChange={setPriority} />
+              <AssigneePicker value={who ? { _id: who.id, name: who.name, kind: who.kind, avatarUrl: who.avatarUrl } : undefined} onChange={setAssignee} />
+              <label className="inline-flex h-7 items-center gap-1.5 rounded-md px-1.5 text-sm hover:bg-muted">
+                <span className="text-muted-foreground">Due</span>
+                <input type="date" value={due} onChange={(e) => setDue(e.target.value)} className="bg-transparent text-sm outline-none" aria-label="Due date" />
+              </label>
+            </div>
+            {who?.kind === 'agent' && (
+              <p className="text-xs text-muted-foreground">{who.name} is an agent: assigning it hands it the work.</p>
+            )}
+          </div>
+          <DialogFooter className="items-center sm:justify-between">
+            <label className="flex items-center gap-2 text-sm text-muted-foreground">
+              <input type="checkbox" checked={more} onChange={(e) => setMore(e.target.checked)} /> Create more
+            </label>
+            <div className="flex gap-2">
+              <Button type="button" variant="ghost" onClick={() => onOpenChange(false)}>Cancel</Button>
+              <Button type="submit" disabled={!title.trim() || busy}>
+                Create issue <kbd className="ml-1 hidden text-xs opacity-70 sm:inline">⌘↩</kbd>
+              </Button>
+            </div>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
+  );
+}

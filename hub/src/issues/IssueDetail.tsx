@@ -1,0 +1,236 @@
+import { useEffect, useState } from 'react';
+import { useMutation, useQuery } from 'convex/react';
+import { Link, useNavigate, useParams } from 'react-router';
+import { format, formatDistanceToNowStrict } from 'date-fns';
+import { Pencil, Trash2, X } from 'lucide-react';
+import { toast } from 'sonner';
+import { api } from '../../convex/_generated/api';
+import type { Id } from '../../convex/_generated/dataModel';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { Textarea } from '@/components/ui/textarea';
+import { Badge } from '@/components/ui/badge';
+import { Empty, PageHeader } from '@/shell/PageHeader';
+import { Avatar } from '@/shell/Avatar';
+import { isAdmin, useProject, useWorkspace } from '@/shell/workspace';
+import { Markdown } from '@/chat/Markdown';
+import { Composer } from '@/chat/Composer';
+import { errorText } from '@/lib/errors';
+import { AssigneePicker, PriorityPicker, StatusPicker } from './pickers';
+
+export function IssueDetail() {
+  const { projectId, issueId } = useParams();
+  const w = useWorkspace();
+  const entry = useProject(projectId)!;
+  const data = useQuery(api.issues.get, { issueId: issueId as Id<'issues'> });
+  const update = useMutation(api.issues.update);
+  const comment = useMutation(api.issues.comment);
+  const remove = useMutation(api.issues.remove);
+  const navigate = useNavigate();
+  const [title, setTitle] = useState('');
+  const [editingDesc, setEditingDesc] = useState(false);
+  const [desc, setDesc] = useState('');
+  const [label, setLabel] = useState('');
+  const back = `/w/${w.workspace._id}/p/${projectId}/issues`;
+
+  useEffect(() => {
+    if (data) setTitle(data.issue.title);
+  }, [data?.issue.title]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      const t = e.target as HTMLElement;
+      if (e.key === 'Escape' && !t.closest('input, textarea, [role="dialog"], [role="menu"]')) navigate(back);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [navigate, back]);
+
+  if (data === undefined) return <PageHeader title="Loading…" />;
+  if (data === null)
+    return (
+      <>
+        <PageHeader title="Not found" />
+        <Empty title="This issue is gone, or you cannot see it" action={<Button variant="outline" render={<Link to={back} />}>Back to issues</Button>} />
+      </>
+    );
+
+  const { issue, canEdit, canComment } = data;
+  const set = (patch: Omit<Parameters<typeof update>[0], 'issueId'>) => update({ issueId: issue._id, ...patch }).catch((e) => toast.error(errorText(e)));
+  const canDelete = issue.creatorId === w.me._id || isAdmin(w);
+
+  return (
+    <div className="flex h-dvh flex-col">
+      <PageHeader
+        crumbs={
+          <Link to={back} className="flex items-center gap-1.5 hover:text-foreground">
+            <span className="size-2.5 rounded-sm" style={{ background: entry.project.color }} aria-hidden />
+            {entry.project.name} · Issues
+          </Link>
+        }
+        title={data.key}
+      >
+        {canDelete && (
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            aria-label="Delete issue"
+            title="Delete issue"
+            onClick={async () => {
+              if (!confirm(`Delete ${data.key}? This cannot be undone.`)) return;
+              try {
+                await remove({ issueId: issue._id });
+                navigate(back);
+              } catch (e) {
+                toast.error(errorText(e));
+              }
+            }}
+          >
+            <Trash2 />
+          </Button>
+        )}
+        <Button variant="ghost" size="icon-sm" aria-label="Close" title="Close (Esc)" render={<Link to={back} />}>
+          <X />
+        </Button>
+      </PageHeader>
+
+      <div className="flex min-h-0 flex-1 flex-col overflow-y-auto lg:flex-row lg:overflow-hidden">
+        <main className="min-w-0 flex-1 px-4 py-6 lg:overflow-y-auto lg:px-10">
+          <div className="mx-auto max-w-3xl">
+            <label htmlFor="issue-title-edit" className="sr-only">Title</label>
+            <input
+              id="issue-title-edit"
+              value={title}
+              readOnly={!canEdit}
+              onChange={(e) => setTitle(e.target.value)}
+              onBlur={() => title.trim() && title !== issue.title && void set({ title })}
+              onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
+              className="w-full rounded-md bg-transparent text-2xl font-semibold tracking-tight outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+            />
+
+            <div className="mt-4">
+              {editingDesc ? (
+                <div className="space-y-2">
+                  <Textarea value={desc} onChange={(e) => setDesc(e.target.value)} rows={10} autoFocus aria-label="Description (Markdown)" />
+                  <div className="flex justify-end gap-2">
+                    <Button variant="ghost" size="sm" onClick={() => setEditingDesc(false)}>Cancel</Button>
+                    <Button size="sm" onClick={() => { void set({ description: desc }); setEditingDesc(false); }}>Save</Button>
+                  </div>
+                </div>
+              ) : issue.description ? (
+                <div className="group relative">
+                  <Markdown body={issue.description} className="text-[15px]" />
+                  {canEdit && (
+                    <Button variant="ghost" size="xs" className="mt-2" onClick={() => { setDesc(issue.description ?? ''); setEditingDesc(true); }}>
+                      <Pencil /> Edit description
+                    </Button>
+                  )}
+                </div>
+              ) : canEdit ? (
+                <button type="button" onClick={() => { setDesc(''); setEditingDesc(true); }} className="text-sm text-muted-foreground hover:text-foreground">
+                  Add a description…
+                </button>
+              ) : null}
+            </div>
+
+            <section className="mt-10" aria-label="Activity">
+              <h2 className="mb-3 text-sm font-semibold">Activity</h2>
+              <ol className="space-y-3">
+                <li className="flex items-center gap-2 text-sm text-muted-foreground">
+                  <Avatar name={data.creator?.name ?? '?'} url={data.creator?.avatarUrl} agent={data.creator?.kind === 'agent'} size={18} />
+                  <span><b className="font-medium text-foreground">{data.creator?.name}</b> created the issue · {formatDistanceToNowStrict(issue._creationTime, { addSuffix: true })}</span>
+                </li>
+                {data.activity.map(({ entry, author, names }) =>
+                  entry.kind === 'change' ? (
+                    <li key={entry._id} className="flex items-center gap-2 text-sm text-muted-foreground">
+                      <Avatar name={author?.name ?? '?'} url={author?.avatarUrl} agent={author?.kind === 'agent'} size={18} />
+                      <span><b className="font-medium text-foreground">{author?.name}</b> {entry.body} · {formatDistanceToNowStrict(entry._creationTime, { addSuffix: true })}</span>
+                    </li>
+                  ) : (
+                    <li key={entry._id} className="rounded-lg border p-3">
+                      <div className="mb-1 flex items-center gap-2 text-sm">
+                        <Avatar name={author?.name ?? '?'} url={author?.avatarUrl} agent={author?.kind === 'agent'} size={20} />
+                        <b className="font-medium">{author?.name}</b>
+                        {author?.kind === 'agent' && <Badge variant="secondary" className="h-4 px-1 text-[10px]">agent</Badge>}
+                        <time className="text-xs text-muted-foreground" title={format(entry._creationTime, 'PPpp')}>
+                          {formatDistanceToNowStrict(entry._creationTime, { addSuffix: true })}
+                        </time>
+                      </div>
+                      <Markdown body={entry.body} names={names} className="text-sm" />
+                    </li>
+                  ),
+                )}
+              </ol>
+              {canComment && (
+                <div className="mt-4">
+                  <Composer
+                    allowQuestion={false}
+                    placeholder="Leave a comment — @mention a person or an agent"
+                    onSend={async (body) => {
+                      try {
+                        await comment({ issueId: issue._id, body });
+                      } catch (e) {
+                        toast.error(errorText(e));
+                        throw e;
+                      }
+                    }}
+                  />
+                </div>
+              )}
+            </section>
+          </div>
+        </main>
+
+        <aside className="shrink-0 border-t px-4 py-4 lg:w-72 lg:border-t-0 lg:border-l" aria-label="Properties">
+          <dl className="grid grid-cols-[88px_1fr] items-center gap-y-2 text-sm">
+            <dt className="text-muted-foreground">Status</dt>
+            <dd><StatusPicker value={issue.status} disabled={!canEdit} onChange={(status) => void set({ status })} /></dd>
+            <dt className="text-muted-foreground">Priority</dt>
+            <dd><PriorityPicker value={issue.priority} disabled={!canEdit} onChange={(priority) => void set({ priority })} /></dd>
+            <dt className="text-muted-foreground">Assignee</dt>
+            <dd><AssigneePicker value={data.assignee} disabled={!canEdit} onChange={(assigneeId) => void set({ assigneeId })} /></dd>
+            <dt className="text-muted-foreground">Due</dt>
+            <dd className="flex items-center gap-1">
+              <input
+                type="date"
+                value={issue.dueDate ?? ''}
+                disabled={!canEdit}
+                onChange={(e) => void set({ dueDate: e.target.value || null })}
+                className="h-7 rounded-md bg-transparent px-1.5 text-sm hover:bg-muted"
+                aria-label="Due date"
+              />
+            </dd>
+            <dt className="self-start pt-1 text-muted-foreground">Labels</dt>
+            <dd className="flex flex-wrap items-center gap-1">
+              {issue.labels.map((l) => (
+                <Badge key={l} variant="outline" className="gap-1 font-normal">
+                  {l}
+                  {canEdit && (
+                    <button type="button" aria-label={`Remove label ${l}`} onClick={() => void set({ labels: issue.labels.filter((x) => x !== l) })}>
+                      <X className="size-3" />
+                    </button>
+                  )}
+                </Badge>
+              ))}
+              {canEdit && (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (label.trim()) void set({ labels: [...issue.labels, label] });
+                    setLabel('');
+                  }}
+                >
+                  <Input value={label} onChange={(e) => setLabel(e.target.value)} placeholder="Add label" aria-label="Add label" className="h-7 w-28 text-xs" />
+                </form>
+              )}
+            </dd>
+          </dl>
+          <p className="mt-6 text-xs text-muted-foreground">
+            Updated {formatDistanceToNowStrict(Math.max(issue._creationTime, ...data.activity.map((a) => a.entry._creationTime)), { addSuffix: true })}
+            {issue.completedAt && <> · done {format(issue.completedAt, 'd MMM')}</>}
+          </p>
+        </aside>
+      </div>
+    </div>
+  );
+}

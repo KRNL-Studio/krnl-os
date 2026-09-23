@@ -1,0 +1,114 @@
+import { expect, test } from 'vitest';
+import { api } from './_generated/api';
+import { setup, signIn } from '../tests/setup';
+
+async function world() {
+  const t = setup();
+  const owner = await signIn(t, 'Rohit');
+  const ws = await owner.mutation(api.workspaces.create, { name: 'KRNL' });
+  const vale = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Vale by ResumeGuru' });
+  const site = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Website' });
+  return { t, owner, ws, vale, site };
+}
+
+test('creating a workspace makes you its owner with a general channel', async () => {
+  const { owner, ws } = await world();
+  const w = await owner.query(api.workspaces.get, { workspaceId: ws });
+  expect(w!.me.role).toBe('owner');
+  expect(w!.projects.map((p) => p.project.key)).toEqual(['VBR', 'WEB']);
+  expect(w!.channels.map((c) => c.name)).toEqual(['general', 'general', 'general']);
+});
+
+test('a project code lets a guest into that project only', async () => {
+  const { t, owner, ws, vale } = await world();
+  const { display } = await owner.mutation(api.rooms.createCode, { workspaceId: ws, projectId: vale });
+  const guest = await signIn(t, 'Manmeet');
+  expect(await guest.query(api.workspaces.get, { workspaceId: ws })).toBeNull();
+
+  const r = await guest.mutation(api.rooms.enter, { code: display.toLowerCase() });
+  expect(r).toMatchObject({ workspaceId: ws, projectId: vale });
+
+  const w = await guest.query(api.workspaces.get, { workspaceId: ws });
+  expect(w!.me.role).toBe('guest');
+  expect(w!.projects.map((p) => p.project._id)).toEqual([vale]);
+  // The workspace #general is out of reach; the project's channel is in.
+  expect(w!.channels.every((c) => c.projectId === vale)).toBe(true);
+  await expect(guest.mutation(api.projects.create, { workspaceId: ws, name: 'Mine' })).rejects.toThrow(/Guests cannot/);
+  await expect(guest.mutation(api.rooms.createCode, { workspaceId: ws })).rejects.toThrow(/owner or admin/);
+});
+
+test('a workspace code makes a member who sees every project', async () => {
+  const { t, owner, ws } = await world();
+  const { display } = await owner.mutation(api.rooms.createCode, { workspaceId: ws });
+  const priya = await signIn(t, 'Priya');
+  await priya.mutation(api.rooms.enter, { code: display });
+  const w = await priya.query(api.workspaces.get, { workspaceId: ws });
+  expect(w!.me.role).toBe('member');
+  expect(w!.projects).toHaveLength(2);
+});
+
+test('the access a code carries is what the joiner gets', async () => {
+  const { t, owner, ws, vale } = await world();
+  const perms = { chat: 'edit', issues: 'comment', docs: 'view', boards: 'none', agents: 'none' } as const;
+  const { display } = await owner.mutation(api.rooms.createCode, { workspaceId: ws, projectId: vale, perms });
+  const guest = await signIn(t, 'Client');
+  await guest.mutation(api.rooms.enter, { code: display });
+  const w = await guest.query(api.workspaces.get, { workspaceId: ws });
+  expect(w!.projects[0].perms).toEqual(perms);
+});
+
+test('dead codes all fail the same way', async () => {
+  const { t, owner, ws } = await world();
+  const once = await owner.mutation(api.rooms.createCode, { workspaceId: ws, maxUses: 1 });
+  const revoked = await owner.mutation(api.rooms.createCode, { workspaceId: ws });
+  await owner.mutation(api.rooms.revokeCode, { codeId: revoked.id });
+  const a = await signIn(t, 'A');
+  const b = await signIn(t, 'B');
+  await a.mutation(api.rooms.enter, { code: once.display });
+  for (const code of [once.display, revoked.display, 'ZZZZ-ZZZZ']) {
+    expect(await b.mutation(api.rooms.enter, { code })).toMatchObject({ ok: false, error: expect.stringMatching(/does not open anything/) });
+  }
+});
+
+test('guessing codes is rate limited', async () => {
+  const { t } = await world();
+  const x = await signIn(t, 'Guesser');
+  for (let i = 0; i < 10; i++) {
+    expect(await x.mutation(api.rooms.enter, { code: `AAAA-AAA${i}` })).toMatchObject({ ok: false, error: expect.stringMatching(/does not open/) });
+  }
+  expect(await x.mutation(api.rooms.enter, { code: 'AAAA-AAAB' })).toMatchObject({ ok: false, error: expect.stringMatching(/Too many tries/) });
+});
+
+test('admins can narrow access and remove people; the last owner stays', async () => {
+  const { t, owner, ws, vale } = await world();
+  const { display } = await owner.mutation(api.rooms.createCode, { workspaceId: ws });
+  const priya = await signIn(t, 'Priya');
+  await priya.mutation(api.rooms.enter, { code: display });
+  const members = await owner.query(api.members.list, { workspaceId: ws });
+  const p = members.find((m) => m.member.name === 'Priya')!;
+  const me = members.find((m) => m.member.name === 'Rohit')!;
+
+  // Take away the workspace grant and give her Vale only.
+  await owner.mutation(api.members.setAccess, { memberId: p.member._id, perms: null });
+  await owner.mutation(api.members.setAccess, {
+    memberId: p.member._id,
+    projectId: vale,
+    perms: { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'edit', agents: 'view' },
+  });
+  const w = await priya.query(api.workspaces.get, { workspaceId: ws });
+  expect(w!.projects.map((x) => x.project._id)).toEqual([vale]);
+
+  await expect(priya.mutation(api.members.setRole, { memberId: p.member._id, role: 'admin' })).rejects.toThrow(/owner or admin/);
+  await expect(owner.mutation(api.members.setRole, { memberId: me.member._id, role: 'member' })).rejects.toThrow(/at least one owner/);
+  await expect(owner.mutation(api.members.remove, { memberId: me.member._id })).rejects.toThrow(/at least one owner/);
+
+  await owner.mutation(api.members.remove, { memberId: p.member._id });
+  expect(await priya.query(api.workspaces.get, { workspaceId: ws })).toBeNull();
+});
+
+test('signed-out callers get nothing', async () => {
+  const { t, ws } = await world();
+  expect(await t.query(api.workspaces.get, { workspaceId: ws })).toBeNull();
+  expect(await t.query(api.workspaces.mine, {})).toEqual([]);
+  await expect(t.mutation(api.rooms.enter, { code: 'AAAA-AAAA' })).rejects.toThrow(/Sign in/);
+});

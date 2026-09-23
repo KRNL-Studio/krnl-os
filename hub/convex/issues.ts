@@ -1,0 +1,422 @@
+import { v } from 'convex/values';
+import { mutation, query } from './_generated/server';
+import type { MutationCtx, QueryCtx } from './_generated/server';
+import type { Doc, Id } from './_generated/dataModel';
+import schema, { issueStatus } from './schema';
+import { assertCan, atLeast, fail, isAdmin, memberOf, permsFor, requireMember } from './lib/access';
+import { mentionIds, plain } from './lib/mentions';
+import { notify } from './lib/notify';
+import { onAgentAddressed } from './lib/agentHooks';
+
+export const STATUSES = ['backlog', 'todo', 'in_progress', 'in_review', 'done', 'canceled'] as const;
+type Status = (typeof STATUSES)[number];
+const STATUS_LABEL: Record<Status, string> = {
+  backlog: 'Backlog',
+  todo: 'Todo',
+  in_progress: 'In progress',
+  in_review: 'In review',
+  done: 'Done',
+  canceled: 'Canceled',
+};
+const PRIORITY_LABEL = ['No priority', 'Urgent', 'High', 'Medium', 'Low'];
+
+const person = v.object({
+  _id: v.id('members'),
+  name: v.string(),
+  kind: v.union(v.literal('human'), v.literal('agent')),
+  avatarUrl: v.optional(v.string()),
+});
+
+async function personOf(ctx: QueryCtx, id: Id<'members'> | undefined) {
+  if (!id) return undefined;
+  const m = await ctx.db.get('members', id);
+  if (!m) return undefined;
+  const u = m.userId ? await ctx.db.get('users', m.userId) : null;
+  return { _id: m._id, name: m.name, kind: m.kind, avatarUrl: u?.avatarUrl };
+}
+
+const row = v.object({ issue: schema.doc('issues'), assignee: v.optional(person), key: v.string() });
+
+async function readableProject(ctx: QueryCtx, projectId: Id<'projects'>) {
+  const project = await ctx.db.get('projects', projectId);
+  if (!project) return null;
+  const me = await memberOf(ctx, project.workspaceId);
+  if (!me) return null;
+  const perms = await permsFor(ctx, me, projectId);
+  return atLeast(perms.issues, 'view') ? { project, me, perms } : null;
+}
+
+/** Every issue in a project, by status and rank. */
+export const list = query({
+  args: { projectId: v.id('projects') },
+  returns: v.union(v.null(), v.object({ rows: v.array(row), canEdit: v.boolean(), canComment: v.boolean() })),
+  handler: async (ctx, { projectId }) => {
+    const r = await readableProject(ctx, projectId);
+    if (!r) return null;
+    const rows = [];
+    const people = new Map<string, Awaited<ReturnType<typeof personOf>>>();
+    for (const status of STATUSES) {
+      const issues = await ctx.db
+        .query('issues')
+        .withIndex('by_projectId_and_status_and_rank', (q) => q.eq('projectId', projectId).eq('status', status))
+        .take(status === 'done' || status === 'canceled' ? 200 : 1000);
+      for (const issue of issues) {
+        const a = issue.assigneeId;
+        if (a && !people.has(a)) people.set(a, await personOf(ctx, a));
+        rows.push({ issue, assignee: a ? people.get(a) : undefined, key: `${r.project.key}-${issue.number}` });
+      }
+    }
+    return { rows, canEdit: atLeast(r.perms.issues, 'edit'), canComment: atLeast(r.perms.issues, 'comment') };
+  },
+});
+
+/** Open issues assigned to me, across every project I can see. */
+export const mine = query({
+  args: { workspaceId: v.id('workspaces') },
+  returns: v.array(v.object({ issue: schema.doc('issues'), key: v.string(), project: v.object({ _id: v.id('projects'), name: v.string(), color: v.string() }) })),
+  handler: async (ctx, { workspaceId }) => {
+    const me = await memberOf(ctx, workspaceId);
+    if (!me) return [];
+    const issues = await ctx.db
+      .query('issues')
+      .withIndex('by_workspaceId_and_assigneeId', (q) => q.eq('workspaceId', workspaceId).eq('assigneeId', me._id))
+      .take(500);
+    const out = [];
+    const projects = new Map<string, Doc<'projects'> | null>();
+    for (const issue of issues) {
+      if (issue.status === 'done' || issue.status === 'canceled') continue;
+      if (!projects.has(issue.projectId)) projects.set(issue.projectId, await ctx.db.get('projects', issue.projectId));
+      const p = projects.get(issue.projectId);
+      if (!p || !atLeast((await permsFor(ctx, me, p._id)).issues, 'view')) continue;
+      out.push({ issue, key: `${p.key}-${issue.number}`, project: { _id: p._id, name: p.name, color: p.color } });
+    }
+    return out;
+  },
+});
+
+export const get = query({
+  args: { issueId: v.id('issues') },
+  returns: v.union(
+    v.null(),
+    v.object({
+      issue: schema.doc('issues'),
+      key: v.string(),
+      assignee: v.optional(person),
+      creator: v.optional(person),
+      activity: v.array(v.object({ entry: schema.doc('issueActivity'), author: v.optional(person), names: v.record(v.string(), v.string()) })),
+      canEdit: v.boolean(),
+      canComment: v.boolean(),
+    }),
+  ),
+  handler: async (ctx, { issueId }) => {
+    const issue = await ctx.db.get('issues', issueId);
+    if (!issue) return null;
+    const r = await readableProject(ctx, issue.projectId);
+    if (!r) return null;
+    const rows = await ctx.db.query('issueActivity').withIndex('by_issueId', (q) => q.eq('issueId', issueId)).take(500);
+    const activity = [];
+    for (const entry of rows) {
+      const names: Record<string, string> = {};
+      for (const id of mentionIds(entry.body)) {
+        const mid = ctx.db.normalizeId('members', id);
+        const m = mid ? await ctx.db.get('members', mid) : null;
+        if (m) names[id] = m.name;
+      }
+      activity.push({ entry, author: await personOf(ctx, entry.authorId), names });
+    }
+    return {
+      issue,
+      key: `${r.project.key}-${issue.number}`,
+      assignee: await personOf(ctx, issue.assigneeId),
+      creator: await personOf(ctx, issue.creatorId),
+      activity,
+      canEdit: atLeast(r.perms.issues, 'edit'),
+      canComment: atLeast(r.perms.issues, 'comment'),
+    };
+  },
+});
+
+async function nextRank(ctx: QueryCtx, projectId: Id<'projects'>, status: Status) {
+  const last = await ctx.db
+    .query('issues')
+    .withIndex('by_projectId_and_status_and_rank', (q) => q.eq('projectId', projectId).eq('status', status))
+    .order('desc')
+    .first();
+  return (last?.rank ?? 0) + 1024;
+}
+
+async function validAssignee(ctx: QueryCtx, workspaceId: Id<'workspaces'>, id: Id<'members'> | undefined) {
+  if (!id) return undefined;
+  const m = await ctx.db.get('members', id);
+  if (!m || m.workspaceId !== workspaceId || m.removed) fail('bad_request', 'That person is not in this workspace');
+  return m;
+}
+
+async function tellAssignee(ctx: MutationCtx, me: Doc<'members'>, issue: Doc<'issues'>, key: string, assignee: Doc<'members'>) {
+  await notify(ctx, assignee._id, {
+    workspaceId: issue.workspaceId,
+    kind: 'assigned',
+    actorId: me._id,
+    title: `${key} ${issue.title}`,
+    preview: `${me.name} assigned this to ${assignee._id === me._id ? 'themselves' : 'you'}`,
+    issueId: issue._id,
+  });
+  if (assignee.kind === 'agent' && assignee._id !== me._id) await onAgentAddressed(ctx, { agent: assignee, by: me, issueId: issue._id });
+}
+
+export type CreateIssueArgs = {
+  projectId: Id<'projects'>;
+  title: string;
+  description?: string;
+  status?: Status;
+  priority?: number;
+  assigneeId?: Id<'members'>;
+  dueDate?: string;
+  labels?: string[];
+};
+
+/** Create as a member — used by the browser and by agents over the API. */
+export async function createIssue(ctx: MutationCtx, me: Doc<'members'>, a: CreateIssueArgs) {
+  const project = await ctx.db.get('projects', a.projectId);
+  if (!project || project.workspaceId !== me.workspaceId) fail('not_found', 'No such project');
+  await assertCan(ctx, me, project._id, 'issues', 'edit');
+  const title = a.title.trim().slice(0, 300);
+  if (!title) fail('bad_request', 'Give the issue a title');
+  const assignee = await validAssignee(ctx, me.workspaceId, a.assigneeId);
+  const status = a.status ?? 'todo';
+  const number = project.nextIssueNumber;
+  await ctx.db.patch('projects', project._id, { nextIssueNumber: number + 1 });
+  const id = await ctx.db.insert('issues', {
+    workspaceId: me.workspaceId,
+    projectId: project._id,
+    number,
+    title,
+    description: a.description?.slice(0, 50000),
+    status,
+    priority: clampPriority(a.priority ?? 0),
+    assigneeId: assignee?._id,
+    creatorId: me._id,
+    dueDate: validDate(a.dueDate),
+    labels: cleanLabels(a.labels ?? []),
+    rank: await nextRank(ctx, project._id, status),
+    completedAt: status === 'done' ? Date.now() : undefined,
+  });
+  const issue = (await ctx.db.get('issues', id))!;
+  if (assignee) await tellAssignee(ctx, me, issue, `${project.key}-${number}`, assignee);
+  return { id, key: `${project.key}-${number}` };
+}
+
+export const create = mutation({
+  args: {
+    projectId: v.id('projects'),
+    title: v.string(),
+    description: v.optional(v.string()),
+    status: v.optional(issueStatus),
+    priority: v.optional(v.number()),
+    assigneeId: v.optional(v.id('members')),
+    dueDate: v.optional(v.string()),
+    labels: v.optional(v.array(v.string())),
+  },
+  returns: v.object({ id: v.id('issues'), key: v.string() }),
+  handler: async (ctx, a) => {
+    const project = await ctx.db.get('projects', a.projectId);
+    if (!project) fail('not_found', 'No such project');
+    const me = await requireMember(ctx, project.workspaceId);
+    return await createIssue(ctx, me, a);
+  },
+});
+
+function clampPriority(p: number) {
+  return Math.max(0, Math.min(4, Math.round(p)));
+}
+function validDate(d: string | undefined) {
+  if (!d) return undefined;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) fail('bad_request', 'Dates are YYYY-MM-DD');
+  return d;
+}
+function cleanLabels(labels: string[]) {
+  return [...new Set(labels.map((l) => l.trim().toLowerCase().slice(0, 30)).filter(Boolean))].slice(0, 10);
+}
+
+export type UpdateIssueArgs = {
+  title?: string;
+  description?: string;
+  status?: Status;
+  priority?: number;
+  assigneeId?: Id<'members'> | null;
+  dueDate?: string | null;
+  labels?: string[];
+};
+
+/** Change an issue as a member. Each visible change is written to the activity. */
+export async function updateIssue(ctx: MutationCtx, me: Doc<'members'>, issueId: Id<'issues'>, a: UpdateIssueArgs) {
+  const issue = await ctx.db.get('issues', issueId);
+  if (!issue || issue.workspaceId !== me.workspaceId) fail('not_found', 'No such issue');
+  await assertCan(ctx, me, issue.projectId, 'issues', 'edit');
+  const project = (await ctx.db.get('projects', issue.projectId))!;
+  const patch: Partial<Doc<'issues'>> = {};
+  const changes: string[] = [];
+
+  if (a.title !== undefined) {
+    const t = a.title.trim().slice(0, 300);
+    if (!t) fail('bad_request', 'An issue needs a title');
+    if (t !== issue.title) {
+      patch.title = t;
+      changes.push(`renamed it to “${t}”`);
+    }
+  }
+  if (a.description !== undefined && a.description !== issue.description) patch.description = a.description.slice(0, 50000);
+  if (a.status !== undefined && a.status !== issue.status) {
+    patch.status = a.status;
+    patch.rank = await nextRank(ctx, issue.projectId, a.status);
+    patch.completedAt = a.status === 'done' ? Date.now() : undefined;
+    changes.push(`moved it from ${STATUS_LABEL[issue.status]} to ${STATUS_LABEL[a.status]}`);
+  }
+  if (a.priority !== undefined && clampPriority(a.priority) !== issue.priority) {
+    patch.priority = clampPriority(a.priority);
+    changes.push(`set priority to ${PRIORITY_LABEL[patch.priority]}`);
+  }
+  let newAssignee: Doc<'members'> | undefined;
+  if (a.assigneeId !== undefined && (a.assigneeId ?? undefined) !== issue.assigneeId) {
+    newAssignee = await validAssignee(ctx, issue.workspaceId, a.assigneeId ?? undefined);
+    patch.assigneeId = newAssignee?._id;
+    changes.push(newAssignee ? `assigned it to ${newAssignee.name}` : 'unassigned it');
+  }
+  if (a.dueDate !== undefined && (a.dueDate ?? undefined) !== issue.dueDate) {
+    patch.dueDate = validDate(a.dueDate ?? undefined);
+    changes.push(patch.dueDate ? `set the due date to ${patch.dueDate}` : 'removed the due date');
+  }
+  if (a.labels !== undefined) {
+    const next = cleanLabels(a.labels);
+    if (next.join() !== issue.labels.join()) {
+      patch.labels = next;
+      changes.push(next.length ? `set labels to ${next.join(', ')}` : 'removed the labels');
+    }
+  }
+  if (!Object.keys(patch).length) return;
+  await ctx.db.patch('issues', issueId, patch);
+  for (const c of changes) await ctx.db.insert('issueActivity', { issueId, authorId: me._id, kind: 'change', body: c });
+
+  const updated = (await ctx.db.get('issues', issueId))!;
+  const key = `${project.key}-${issue.number}`;
+  if (newAssignee) await tellAssignee(ctx, me, updated, key, newAssignee);
+  // Whoever filed it hears when it is finished.
+  if (patch.status === 'done' && issue.creatorId !== me._id) {
+    await notify(ctx, issue.creatorId, {
+      workspaceId: issue.workspaceId,
+      kind: 'comment',
+      actorId: me._id,
+      title: `${key} ${updated.title}`,
+      preview: `${me.name} marked it done`,
+      issueId,
+    });
+  }
+}
+
+export const update = mutation({
+  args: {
+    issueId: v.id('issues'),
+    title: v.optional(v.string()),
+    description: v.optional(v.string()),
+    status: v.optional(issueStatus),
+    priority: v.optional(v.number()),
+    assigneeId: v.optional(v.union(v.id('members'), v.null())),
+    dueDate: v.optional(v.union(v.string(), v.null())),
+    labels: v.optional(v.array(v.string())),
+  },
+  returns: v.null(),
+  handler: async (ctx, { issueId, ...a }) => {
+    const issue = await ctx.db.get('issues', issueId);
+    if (!issue) fail('not_found', 'No such issue');
+    const me = await requireMember(ctx, issue.workspaceId);
+    await updateIssue(ctx, me, issueId, a);
+    return null;
+  },
+});
+
+/** Drag on the board: into a column, between two cards. */
+export const move = mutation({
+  args: {
+    issueId: v.id('issues'),
+    status: issueStatus,
+    before: v.optional(v.id('issues')), // the card that ends up just above
+    after: v.optional(v.id('issues')), // the card that ends up just below
+  },
+  returns: v.null(),
+  handler: async (ctx, { issueId, status, before, after }) => {
+    const issue = await ctx.db.get('issues', issueId);
+    if (!issue) fail('not_found', 'No such issue');
+    const me = await requireMember(ctx, issue.workspaceId);
+    if (status !== issue.status) await updateIssue(ctx, me, issueId, { status });
+    else await assertCan(ctx, me, issue.projectId, 'issues', 'edit');
+    const above = before ? await ctx.db.get('issues', before) : null;
+    const below = after ? await ctx.db.get('issues', after) : null;
+    let rank: number;
+    if (above && below) rank = (above.rank + below.rank) / 2;
+    else if (above) rank = above.rank + 1024;
+    else if (below) rank = below.rank - 1024;
+    else return null;
+    await ctx.db.patch('issues', issueId, { rank });
+    return null;
+  },
+});
+
+export async function commentOn(ctx: MutationCtx, me: Doc<'members'>, issueId: Id<'issues'>, body: string) {
+  const issue = await ctx.db.get('issues', issueId);
+  if (!issue || issue.workspaceId !== me.workspaceId) fail('not_found', 'No such issue');
+  await assertCan(ctx, me, issue.projectId, 'issues', 'comment');
+  const text = body.trim().slice(0, 20000);
+  if (!text) fail('bad_request', 'Write something first');
+  await ctx.db.insert('issueActivity', { issueId, authorId: me._id, kind: 'comment', body: text });
+  const project = (await ctx.db.get('projects', issue.projectId))!;
+  const key = `${project.key}-${issue.number}`;
+  const names = new Map<string, string>();
+  const mentioned: Doc<'members'>[] = [];
+  for (const raw of mentionIds(text)) {
+    const id = ctx.db.normalizeId('members', raw);
+    const m = id ? await ctx.db.get('members', id) : null;
+    if (m && m.workspaceId === issue.workspaceId) {
+      names.set(m._id, m.name);
+      mentioned.push(m);
+    }
+  }
+  const preview = plain(text, names);
+  const told = new Set<string>();
+  for (const m of mentioned) {
+    told.add(m._id);
+    await notify(ctx, m._id, { workspaceId: issue.workspaceId, kind: 'mention', actorId: me._id, title: `${key} ${issue.title}`, preview, issueId });
+    if (m.kind === 'agent') await onAgentAddressed(ctx, { agent: m, by: me, issueId });
+  }
+  for (const to of [issue.assigneeId, issue.creatorId]) {
+    if (!to || told.has(to)) continue;
+    told.add(to);
+    await notify(ctx, to, { workspaceId: issue.workspaceId, kind: 'comment', actorId: me._id, title: `${key} ${issue.title}`, preview, issueId });
+  }
+}
+
+export const comment = mutation({
+  args: { issueId: v.id('issues'), body: v.string() },
+  returns: v.null(),
+  handler: async (ctx, { issueId, body }) => {
+    const issue = await ctx.db.get('issues', issueId);
+    if (!issue) fail('not_found', 'No such issue');
+    const me = await requireMember(ctx, issue.workspaceId);
+    await commentOn(ctx, me, issueId, body);
+    return null;
+  },
+});
+
+export const remove = mutation({
+  args: { issueId: v.id('issues') },
+  returns: v.null(),
+  handler: async (ctx, { issueId }) => {
+    const issue = await ctx.db.get('issues', issueId);
+    if (!issue) fail('not_found', 'No such issue');
+    const me = await requireMember(ctx, issue.workspaceId);
+    if (issue.creatorId !== me._id && !isAdmin(me)) fail('forbidden', 'Only whoever filed it, or an admin, can delete an issue');
+    const activity = await ctx.db.query('issueActivity').withIndex('by_issueId', (q) => q.eq('issueId', issueId)).take(1000);
+    for (const a of activity) await ctx.db.delete('issueActivity', a._id);
+    await ctx.db.delete('issues', issueId);
+    return null;
+  },
+});

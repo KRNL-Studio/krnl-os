@@ -1,0 +1,202 @@
+import { forwardRef, useImperativeHandle, useMemo, useRef, useState } from 'react';
+import { useQuery } from 'convex/react';
+import { ArrowUp, CircleHelp } from 'lucide-react';
+import { api } from '../../convex/_generated/api';
+import { Button } from '@/components/ui/button';
+import { Avatar } from '@/shell/Avatar';
+import { useWorkspace } from '@/shell/workspace';
+import { cn } from '@/lib/utils';
+
+export type ComposerHandle = { focus: () => void; setText: (s: string) => void };
+
+type Candidate = { id: string; name: string; kind: 'human' | 'agent'; avatarUrl?: string };
+
+/** Everyone who can be @mentioned in this workspace. */
+export function useMentionables(): Candidate[] {
+  const w = useWorkspace();
+  const rows = useQuery(api.members.list, { workspaceId: w.workspace._id });
+  return useMemo(
+    () => (rows ?? []).map((r) => ({ id: r.member._id, name: r.member.name, kind: r.member.kind, avatarUrl: r.avatarUrl })),
+    [rows],
+  );
+}
+
+/** Turn the @Name text people typed back into `<@id>` tokens for the names they picked. */
+export function encodeMentions(text: string, picked: Map<string, string>) {
+  let out = text;
+  // Longest names first, so "@Rohit Goyal" wins over "@Rohit".
+  for (const [name, id] of [...picked].sort((a, b) => b[0].length - a[0].length)) {
+    out = out.split('@' + name).join(`<@${id}>`);
+  }
+  return out;
+}
+
+export function decodeMentions(body: string, names: Record<string, string>) {
+  const picked = new Map<string, string>();
+  const text = body.replace(/<@([a-z0-9]{10,64})>/g, (_, id: string) => {
+    const n = names[id] ?? 'someone';
+    picked.set(n, id);
+    return '@' + n;
+  });
+  return { text, picked };
+}
+
+export const Composer = forwardRef<
+  ComposerHandle,
+  {
+    placeholder: string;
+    onSend: (body: string, opts: { needsReply: boolean }) => Promise<unknown>;
+    disabled?: boolean;
+    onArrowUpEmpty?: () => void;
+    allowQuestion?: boolean;
+    initial?: { text: string; picked: Map<string, string> };
+    onCancel?: () => void;
+    compact?: boolean;
+  }
+>(function Composer({ placeholder, onSend, disabled, onArrowUpEmpty, allowQuestion = true, initial, onCancel, compact }, ref) {
+  const people = useMentionables();
+  const [text, setText] = useState(initial?.text ?? '');
+  const [question, setQuestion] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [query, setQuery] = useState<{ start: number; q: string } | null>(null);
+  const [active, setActive] = useState(0);
+  const picked = useRef(new Map<string, string>(initial?.picked ?? []));
+  const area = useRef<HTMLTextAreaElement>(null);
+
+  useImperativeHandle(ref, () => ({
+    focus: () => area.current?.focus(),
+    setText: (s: string) => setText(s),
+  }));
+
+  const matches = useMemo(() => {
+    if (!query) return [];
+    const q = query.q.toLowerCase();
+    return people.filter((p) => p.name.toLowerCase().includes(q)).slice(0, 6);
+  }, [people, query]);
+
+  const grow = (el: HTMLTextAreaElement) => {
+    el.style.height = 'auto';
+    el.style.height = Math.min(el.scrollHeight, 240) + 'px';
+  };
+
+  const onChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+    const value = e.target.value;
+    setText(value);
+    grow(e.target);
+    const caret = e.target.selectionStart;
+    const before = value.slice(0, caret);
+    const m = /(^|\s)@([^\s@]{0,30})$/.exec(before);
+    if (m) {
+      setQuery({ start: caret - m[2].length - 1, q: m[2] });
+      setActive(0);
+    } else setQuery(null);
+  };
+
+  const pick = (c: Candidate) => {
+    if (!query) return;
+    const caret = area.current?.selectionStart ?? text.length;
+    const next = text.slice(0, query.start) + '@' + c.name + ' ' + text.slice(caret);
+    picked.current.set(c.name, c.id);
+    setText(next);
+    setQuery(null);
+    requestAnimationFrame(() => {
+      const pos = query.start + c.name.length + 2;
+      area.current?.focus();
+      area.current?.setSelectionRange(pos, pos);
+    });
+  };
+
+  const send = async () => {
+    const body = encodeMentions(text.trim(), picked.current);
+    if (!body || busy) return;
+    setBusy(true);
+    try {
+      await onSend(body, { needsReply: question });
+      setText('');
+      setQuestion(false);
+      picked.current.clear();
+      if (area.current) area.current.style.height = 'auto';
+    } finally {
+      setBusy(false);
+      area.current?.focus();
+    }
+  };
+
+  const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (query && matches.length) {
+      if (e.key === 'ArrowDown') { e.preventDefault(); setActive((a) => (a + 1) % matches.length); return; }
+      if (e.key === 'ArrowUp') { e.preventDefault(); setActive((a) => (a - 1 + matches.length) % matches.length); return; }
+      if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); pick(matches[active]); return; }
+      if (e.key === 'Escape') { e.preventDefault(); setQuery(null); return; }
+    }
+    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      void send();
+      return;
+    }
+    if (e.key === 'Escape' && onCancel) { e.preventDefault(); onCancel(); return; }
+    if (e.key === 'ArrowUp' && !text && onArrowUpEmpty) { e.preventDefault(); onArrowUpEmpty(); }
+  };
+
+  const listId = useMemo(() => 'mentions-' + Math.random().toString(36).slice(2), []);
+
+  return (
+    <div className={cn('relative rounded-lg border bg-background focus-within:ring-3 focus-within:ring-ring/40', compact && 'rounded-md')}>
+      {query && matches.length > 0 && (
+        <ul id={listId} role="listbox" aria-label="Mention someone" className="absolute bottom-full left-0 z-20 mb-1 w-64 overflow-hidden rounded-lg border bg-popover p-1 shadow-lg">
+          {matches.map((c, i) => (
+            <li
+              key={c.id}
+              role="option"
+              aria-selected={i === active}
+              onMouseDown={(e) => { e.preventDefault(); pick(c); }}
+              className={cn('flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-sm', i === active && 'bg-muted')}
+            >
+              <Avatar name={c.name} url={c.avatarUrl} agent={c.kind === 'agent'} size={20} />
+              <span className="truncate">{c.name}</span>
+              {c.kind === 'agent' && <span className="ml-auto text-xs text-muted-foreground">agent</span>}
+            </li>
+          ))}
+        </ul>
+      )}
+      <textarea
+        ref={area}
+        value={text}
+        onChange={onChange}
+        onKeyDown={onKeyDown}
+        placeholder={disabled ? 'You can read this channel but not post in it' : placeholder}
+        disabled={disabled || busy}
+        rows={1}
+        aria-label={placeholder}
+        aria-autocomplete="list"
+        aria-controls={query ? listId : undefined}
+        aria-expanded={!!(query && matches.length)}
+        className="block max-h-60 w-full resize-none bg-transparent px-3 pt-2.5 pb-1 text-sm outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed"
+      />
+      <div className="flex items-center gap-1 px-2 pb-1.5">
+        {allowQuestion && (
+          <Button
+            type="button"
+            variant={question ? 'secondary' : 'ghost'}
+            size="xs"
+            aria-pressed={question}
+            onClick={() => setQuestion((q) => !q)}
+            disabled={disabled}
+            title="Ask a question that needs an answer: it goes to the inbox of whoever you mention"
+          >
+            <CircleHelp /> {question ? 'Needs reply' : 'Ask'}
+          </Button>
+        )}
+        <span className="ml-auto hidden text-xs text-muted-foreground sm:inline">
+          <kbd className="font-sans">Enter</kbd> to send · <kbd className="font-sans">Shift+Enter</kbd> new line · <kbd className="font-sans">@</kbd> mention
+        </span>
+        {onCancel && (
+          <Button type="button" size="xs" variant="ghost" onClick={onCancel}>Cancel</Button>
+        )}
+        <Button type="button" size="icon-sm" aria-label="Send" onClick={() => void send()} disabled={disabled || busy || !text.trim()}>
+          <ArrowUp />
+        </Button>
+      </div>
+    </div>
+  );
+});

@@ -1,0 +1,292 @@
+import { defineSchema, defineTable } from 'convex/server';
+import { v } from 'convex/values';
+
+/*
+ * Atlas is rooms inside rooms. A workspace is the outer room (a team: "KRNL");
+ * a project is a room inside it ("Vale by ResumeGuru"). Either can have codes,
+ * and a code is how you get in: enter it, and you become a member with the
+ * access that code carries.
+ *
+ * Everyone who can act in a workspace is a member — a person or an agent — so
+ * authors, assignees and mentions all point at `members`, never at users.
+ */
+
+// What a member may do with one kind of thing. Higher levels include lower.
+export const level = v.union(v.literal('none'), v.literal('view'), v.literal('comment'), v.literal('edit'));
+
+export const perms = v.object({
+  chat: level,
+  issues: level,
+  docs: level,
+  boards: level,
+  // 'view' sees agents and runs; 'edit' may summon them and manage agents.
+  agents: level,
+});
+
+export const role = v.union(v.literal('owner'), v.literal('admin'), v.literal('member'), v.literal('guest'));
+
+export const issueStatus = v.union(
+  v.literal('backlog'),
+  v.literal('todo'),
+  v.literal('in_progress'),
+  v.literal('in_review'),
+  v.literal('done'),
+  v.literal('canceled'),
+);
+
+export const messageKind = v.union(
+  v.literal('note'),
+  v.literal('question'),
+  v.literal('result'),
+  v.literal('status'),
+  v.literal('system'),
+);
+
+export const runStatus = v.union(
+  v.literal('queued'),
+  v.literal('running'),
+  v.literal('done'),
+  v.literal('failed'),
+  v.literal('cancelled'),
+);
+
+export default defineSchema({
+  users: defineTable({
+    tokenIdentifier: v.string(),
+    name: v.string(),
+    email: v.optional(v.string()),
+    avatarUrl: v.optional(v.string()),
+    lastWorkspaceId: v.optional(v.id('workspaces')),
+  }).index('by_tokenIdentifier', ['tokenIdentifier']),
+
+  workspaces: defineTable({
+    name: v.string(),
+    color: v.string(),
+    createdBy: v.id('users'),
+  }),
+
+  projects: defineTable({
+    workspaceId: v.id('workspaces'),
+    name: v.string(),
+    key: v.string(), // issue prefix: "VAL" -> VAL-12
+    color: v.string(),
+    description: v.optional(v.string()),
+    status: v.union(v.literal('active'), v.literal('paused'), v.literal('done'), v.literal('archived')),
+    nextIssueNumber: v.number(),
+    order: v.number(),
+  }).index('by_workspaceId_and_order', ['workspaceId', 'order']),
+
+  members: defineTable({
+    workspaceId: v.id('workspaces'),
+    kind: v.union(v.literal('human'), v.literal('agent')),
+    userId: v.optional(v.id('users')), // humans only
+    name: v.string(),
+    role,
+    // Agents: where it runs and, for cloud agents, how it thinks.
+    agent: v.optional(
+      v.object({
+        runtime: v.union(v.literal('local'), v.literal('cloud')),
+        model: v.optional(v.string()),
+        instructions: v.optional(v.string()),
+        createdBy: v.id('members'),
+      }),
+    ),
+    removed: v.optional(v.boolean()),
+  })
+    .index('by_workspaceId_and_kind', ['workspaceId', 'kind'])
+    .index('by_userId_and_workspaceId', ['userId', 'workspaceId']),
+
+  /* What a member can reach. One row per room: projectId absent means the whole
+     workspace. A guest who came in through a project code holds only that
+     project's row. */
+  grants: defineTable({
+    workspaceId: v.id('workspaces'),
+    memberId: v.id('members'),
+    projectId: v.optional(v.id('projects')),
+    perms,
+  })
+    .index('by_memberId_and_projectId', ['memberId', 'projectId'])
+    .index('by_workspaceId_and_projectId', ['workspaceId', 'projectId']),
+
+  /* Room codes. Entering one makes you a member with this role and these perms,
+     scoped to the project when it has one. */
+  roomCodes: defineTable({
+    code: v.string(), // "KRNL-7Q4X", stored normalised: upper case, no dash
+    display: v.string(),
+    workspaceId: v.id('workspaces'),
+    projectId: v.optional(v.id('projects')),
+    role,
+    perms,
+    createdBy: v.id('members'),
+    uses: v.number(),
+    maxUses: v.optional(v.number()),
+    expiresAt: v.optional(v.number()),
+    revoked: v.boolean(),
+  })
+    .index('by_code', ['code'])
+    .index('by_workspaceId', ['workspaceId']),
+
+  channels: defineTable({
+    workspaceId: v.id('workspaces'),
+    projectId: v.optional(v.id('projects')),
+    name: v.string(),
+    topic: v.optional(v.string()),
+    lastMessageAt: v.optional(v.number()),
+  }).index('by_workspaceId_and_projectId', ['workspaceId', 'projectId']),
+
+  messages: defineTable({
+    workspaceId: v.id('workspaces'),
+    channelId: v.id('channels'),
+    parentId: v.optional(v.id('messages')), // thread replies point at the root
+    authorId: v.id('members'),
+    body: v.string(), // markdown
+    kind: messageKind,
+    mentions: v.array(v.id('members')),
+    needsReply: v.optional(v.boolean()),
+    resolved: v.optional(v.boolean()),
+    issueId: v.optional(v.id('issues')),
+    runId: v.optional(v.id('runs')),
+    editedAt: v.optional(v.number()),
+    replyCount: v.optional(v.number()),
+    lastReplyAt: v.optional(v.number()),
+  })
+    .index('by_channelId_and_parentId', ['channelId', 'parentId'])
+    .index('by_parentId', ['parentId'])
+    .searchIndex('search_body', { searchField: 'body', filterFields: ['workspaceId'] }),
+
+  issues: defineTable({
+    workspaceId: v.id('workspaces'),
+    projectId: v.id('projects'),
+    number: v.number(),
+    title: v.string(),
+    description: v.optional(v.string()), // markdown
+    status: issueStatus,
+    priority: v.number(), // 0 none, 1 urgent, 2 high, 3 medium, 4 low
+    assigneeId: v.optional(v.id('members')),
+    creatorId: v.id('members'),
+    dueDate: v.optional(v.string()), // YYYY-MM-DD
+    labels: v.array(v.string()),
+    rank: v.number(), // order within a status column
+    completedAt: v.optional(v.number()),
+  })
+    .index('by_projectId_and_status_and_rank', ['projectId', 'status', 'rank'])
+    .index('by_workspaceId_and_assigneeId', ['workspaceId', 'assigneeId'])
+    .index('by_projectId_and_number', ['projectId', 'number'])
+    .searchIndex('search_title', { searchField: 'title', filterFields: ['workspaceId'] }),
+
+  // Comments and history on an issue, oldest first.
+  issueActivity: defineTable({
+    issueId: v.id('issues'),
+    authorId: v.id('members'),
+    kind: v.union(v.literal('comment'), v.literal('change')),
+    body: v.string(),
+  }).index('by_issueId', ['issueId']),
+
+  docs: defineTable({
+    workspaceId: v.id('workspaces'),
+    projectId: v.optional(v.id('projects')),
+    parentId: v.optional(v.id('docs')),
+    title: v.string(),
+    icon: v.optional(v.string()),
+    // The live document is in the prosemirror-sync component, keyed by this
+    // doc's id. This is its Markdown, refreshed after each snapshot, for search,
+    // export and agents.
+    markdown: v.string(),
+    createdBy: v.id('members'),
+    updatedBy: v.id('members'),
+    updatedAt: v.number(),
+    archived: v.boolean(),
+  })
+    .index('by_workspaceId_and_projectId', ['workspaceId', 'projectId'])
+    .searchIndex('search_markdown', { searchField: 'markdown', filterFields: ['workspaceId'] }),
+
+  boards: defineTable({
+    workspaceId: v.id('workspaces'),
+    projectId: v.optional(v.id('projects')),
+    name: v.string(),
+    theme: v.string(),
+    board: v.string(), // the canvas engine's board.json
+    version: v.number(),
+    createdBy: v.id('members'),
+    updatedBy: v.id('members'),
+    archived: v.boolean(),
+  }).index('by_workspaceId_and_projectId', ['workspaceId', 'projectId']),
+
+  // What each agent is doing right now. High churn, so it lives apart from members.
+  agentStatus: defineTable({
+    memberId: v.id('members'),
+    workspaceId: v.id('workspaces'),
+    doing: v.string(),
+    device: v.optional(v.string()),
+    runner: v.boolean(), // a runner on a device can start this agent on request
+    lastSeen: v.number(),
+  })
+    .index('by_memberId', ['memberId'])
+    .index('by_workspaceId', ['workspaceId']),
+
+  runs: defineTable({
+    workspaceId: v.id('workspaces'),
+    agentId: v.id('members'),
+    requestedBy: v.id('members'),
+    prompt: v.string(),
+    projectId: v.optional(v.id('projects')),
+    issueId: v.optional(v.id('issues')),
+    channelId: v.optional(v.id('channels')),
+    cwd: v.optional(v.string()),
+    status: runStatus,
+    device: v.optional(v.string()),
+    claimedBy: v.optional(v.string()), // the runner instance that won it
+    startedAt: v.optional(v.number()),
+    endedAt: v.optional(v.number()),
+    exit: v.optional(v.number()),
+    tail: v.optional(v.string()),
+    expiresAt: v.number(),
+  })
+    .index('by_workspaceId_and_status', ['workspaceId', 'status'])
+    .index('by_agentId_and_status', ['agentId', 'status'])
+    .index('by_issueId', ['issueId']),
+
+  // Tokens an agent uses from outside the browser (MCP server, runner).
+  agentTokens: defineTable({
+    workspaceId: v.id('workspaces'),
+    memberId: v.id('members'),
+    tokenHash: v.string(), // sha-256 hex; the token itself is shown once
+    label: v.string(),
+    lastUsedAt: v.optional(v.number()),
+    revoked: v.boolean(),
+  })
+    .index('by_tokenHash', ['tokenHash'])
+    .index('by_memberId', ['memberId']),
+
+  // Model API keys for cloud agents, per workspace. Encrypted at rest.
+  secrets: defineTable({
+    workspaceId: v.id('workspaces'),
+    name: v.string(), // 'anthropic' | 'openai'
+    ciphertext: v.string(),
+    hint: v.string(), // last four characters, to recognise it
+  }).index('by_workspaceId_and_name', ['workspaceId', 'name']),
+
+  // The inbox: things a member should look at, each one actionable.
+  notifications: defineTable({
+    workspaceId: v.id('workspaces'),
+    recipientId: v.id('members'),
+    kind: v.union(
+      v.literal('mention'),
+      v.literal('reply'),
+      v.literal('question'),
+      v.literal('assigned'),
+      v.literal('comment'),
+      v.literal('run'),
+    ),
+    actorId: v.optional(v.id('members')),
+    title: v.string(),
+    preview: v.optional(v.string()),
+    messageId: v.optional(v.id('messages')),
+    issueId: v.optional(v.id('issues')),
+    docId: v.optional(v.id('docs')),
+    runId: v.optional(v.id('runs')),
+    channelId: v.optional(v.id('channels')),
+    readAt: v.optional(v.number()),
+    doneAt: v.optional(v.number()),
+  }).index('by_recipientId_and_doneAt', ['recipientId', 'doneAt']),
+});

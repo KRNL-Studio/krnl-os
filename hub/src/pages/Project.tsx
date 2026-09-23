@@ -1,0 +1,98 @@
+import { useState } from 'react';
+import { Link, Navigate, Route, Routes, useParams } from 'react-router';
+import { CircleDot, FileText, Hash, UserPlus, Waypoints } from 'lucide-react';
+import { Button } from '@/components/ui/button';
+import { ProjectChat } from '@/chat/ChatPage';
+import { IssuesPage } from '@/issues/IssuesPage';
+import { IssueDetail } from '@/issues/IssueDetail';
+import { DocsPage } from '@/docs/DocsPage';
+import { DocPage } from '@/docs/DocPage';
+import { Empty, PageHeader } from '@/shell/PageHeader';
+import { InviteDialog } from '@/shell/InviteDialog';
+import { isAdmin, useProject, useWorkspace } from '@/shell/workspace';
+
+export function ProjectPage() {
+  const { projectId } = useParams();
+  const w = useWorkspace();
+  const entry = useProject(projectId);
+  if (!entry) return <Navigate to={`/w/${w.workspace._id}/inbox`} replace />;
+  return (
+    <Routes>
+      <Route index element={<Overview />} />
+      <Route path="chat/:channelId?" element={<ProjectChat />} />
+      <Route path="issues" element={<IssuesPage />} />
+      <Route path="issues/:issueId" element={<IssueDetail />} />
+      <Route path="docs" element={<DocsPage />} />
+      <Route path="docs/:docId" element={<DocPage />} />
+      <Route path="*" element={<Coming />} />
+    </Routes>
+  );
+}
+
+function ProjectCrumb() {
+  const { projectId } = useParams();
+  const entry = useProject(projectId)!;
+  return (
+    <span className="flex items-center gap-1.5">
+      <span className="size-2.5 rounded-sm" style={{ background: entry.project.color }} aria-hidden />
+      {entry.project.name}
+    </span>
+  );
+}
+
+function Overview() {
+  const { projectId } = useParams();
+  const w = useWorkspace();
+  const { project, perms } = useProject(projectId)!;
+  const [invite, setInvite] = useState(false);
+  const base = `/w/${w.workspace._id}/p/${project._id}`;
+  const areas = [
+    { to: 'chat', icon: Hash, label: 'Chat', hint: 'Talk with the team and agents', show: perms.chat !== 'none' },
+    { to: 'issues', icon: CircleDot, label: 'Issues', hint: 'What needs doing, and who has it', show: perms.issues !== 'none' },
+    { to: 'docs', icon: FileText, label: 'Docs', hint: 'Specs, briefs, scripts, notes', show: perms.docs !== 'none' },
+    { to: 'boards', icon: Waypoints, label: 'Boards', hint: 'Canvases to think and present on', show: perms.boards !== 'none' },
+  ];
+  return (
+    <>
+      <PageHeader title={project.name}>
+        {isAdmin(w) && (
+          <Button variant="outline" size="sm" onClick={() => setInvite(true)}>
+            <UserPlus /> Invite
+          </Button>
+        )}
+      </PageHeader>
+      <div className="mx-auto w-full max-w-4xl px-4 py-8">
+        <div className="flex items-center gap-3">
+          <span className="flex size-10 items-center justify-center rounded-lg text-lg font-semibold text-white" style={{ background: project.color }} aria-hidden>
+            {project.name[0]}
+          </span>
+          <div>
+            <h2 className="text-xl font-semibold tracking-tight">{project.name}</h2>
+            <p className="text-sm text-muted-foreground">{project.description || `Issues are ${project.key}-1, ${project.key}-2 and so on.`}</p>
+          </div>
+        </div>
+        <div className="mt-8 grid gap-3 sm:grid-cols-2">
+          {areas
+            .filter((a) => a.show)
+            .map((a) => (
+              <Link key={a.to} to={`${base}/${a.to}`} className="group rounded-lg border p-4 transition-colors hover:bg-muted/60">
+                <a.icon className="size-5 text-primary" aria-hidden />
+                <p className="mt-3 font-medium">{a.label}</p>
+                <p className="text-sm text-muted-foreground">{a.hint}</p>
+              </Link>
+            ))}
+        </div>
+      </div>
+      <InviteDialog open={invite} onOpenChange={setInvite} projectId={project._id} />
+    </>
+  );
+}
+
+function Coming() {
+  return (
+    <>
+      <PageHeader title="Coming next" crumbs={<ProjectCrumb />} />
+      <Empty title="Being built">This part of the project lands in the next step.</Empty>
+    </>
+  );
+}

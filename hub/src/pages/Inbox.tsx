@@ -1,0 +1,109 @@
+import { useState } from 'react';
+import { useMutation, useQuery } from 'convex/react';
+import { useNavigate } from 'react-router';
+import { formatDistanceToNowStrict } from 'date-fns';
+import { Archive, ArchiveRestore, AtSign, CircleDot, CircleHelp, MessageSquare, Play, Reply } from 'lucide-react';
+import { api } from '../../convex/_generated/api';
+import type { FunctionReturnType } from 'convex/server';
+import { Button } from '@/components/ui/button';
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { Empty, PageHeader } from '@/shell/PageHeader';
+import { Avatar } from '@/shell/Avatar';
+import { useWorkspace } from '@/shell/workspace';
+import { cn } from '@/lib/utils';
+
+type Item = FunctionReturnType<typeof api.inbox.list>[number];
+
+const KIND = {
+  mention: { icon: AtSign, label: 'Mentioned you' },
+  reply: { icon: Reply, label: 'Replied' },
+  question: { icon: CircleHelp, label: 'Needs your answer' },
+  assigned: { icon: CircleDot, label: 'Assigned to you' },
+  comment: { icon: MessageSquare, label: 'Commented' },
+  run: { icon: Play, label: 'Agent run' },
+} as const;
+
+export function Inbox() {
+  const w = useWorkspace();
+  const [tab, setTab] = useState<'open' | 'done'>('open');
+  const items = useQuery(api.inbox.list, { workspaceId: w.workspace._id, done: tab === 'done' });
+  const markAll = useMutation(api.inbox.markAllRead);
+  const unread = items?.filter((i) => !i.n.readAt).length ?? 0;
+
+  return (
+    <>
+      <PageHeader title="Inbox">
+        {tab === 'open' && unread > 0 && (
+          <Button variant="ghost" size="sm" onClick={() => void markAll({ workspaceId: w.workspace._id })}>
+            Mark all read
+          </Button>
+        )}
+      </PageHeader>
+      <div className="mx-auto w-full max-w-3xl px-3 py-4">
+        <Tabs value={tab} onValueChange={(v) => setTab(v as 'open' | 'done')}>
+          <TabsList>
+            <TabsTrigger value="open">Open</TabsTrigger>
+            <TabsTrigger value="done">Done</TabsTrigger>
+          </TabsList>
+        </Tabs>
+        <ul className="mt-3 divide-y rounded-lg border" aria-label={tab === 'open' ? 'Open inbox items' : 'Done inbox items'}>
+          {items?.map((i) => <Row key={i.n._id} item={i} />)}
+        </ul>
+        {items && !items.length && (
+          <Empty title={tab === 'open' ? 'Nothing needs you' : 'Nothing done yet'}>
+            {tab === 'open'
+              ? 'Mentions, questions from agents, assignments and finished runs land here.'
+              : 'Items you mark done move here.'}
+          </Empty>
+        )}
+      </div>
+    </>
+  );
+}
+
+function Row({ item }: { item: Item }) {
+  const w = useWorkspace();
+  const navigate = useNavigate();
+  const markRead = useMutation(api.inbox.markRead);
+  const setDone = useMutation(api.inbox.setDone);
+  const { n, actor, projectId } = item;
+  const k = KIND[n.kind];
+  const base = `/w/${w.workspace._id}`;
+
+  const open = () => {
+    void markRead({ id: n._id });
+    if (n.issueId && projectId) navigate(`${base}/p/${projectId}/issues/${n.issueId}`);
+    else if (n.docId && projectId) navigate(`${base}/p/${projectId}/docs/${n.docId}`);
+    else if (n.channelId) {
+      const thread = n.messageId ? `?m=${n.messageId}` : '';
+      navigate(projectId ? `${base}/p/${projectId}/chat${thread}` : `${base}/chat/${n.channelId}${thread}`);
+    } else if (n.runId) navigate(`${base}/agents?run=${n.runId}`);
+  };
+
+  return (
+    <li className={cn('group flex items-start gap-3 px-3 py-3', !n.readAt && 'bg-primary/5')}>
+      {actor ? <Avatar name={actor.name} agent={actor.kind === 'agent'} size={28} /> : <k.icon className="size-7 p-1 text-muted-foreground" aria-hidden />}
+      <button type="button" onClick={open} className="min-w-0 flex-1 text-left">
+        <span className="flex items-center gap-2 text-sm">
+          {!n.readAt && <span className="size-2 shrink-0 rounded-full bg-primary" aria-label="Unread" />}
+          <span className="truncate font-medium">{n.title}</span>
+        </span>
+        <span className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
+          <k.icon className="size-3.5" aria-hidden />
+          {actor ? `${actor.name} · ` : ''}
+          {k.label} · {formatDistanceToNowStrict(n._creationTime, { addSuffix: true })}
+        </span>
+        {n.preview && <span className="mt-1 line-clamp-2 block text-sm text-muted-foreground">{n.preview}</span>}
+      </button>
+      <Button
+        variant="ghost"
+        size="icon-sm"
+        aria-label={n.doneAt ? 'Move back to open' : 'Mark done'}
+        title={n.doneAt ? 'Move back to open' : 'Mark done'}
+        onClick={() => void setDone({ id: n._id, done: !n.doneAt })}
+      >
+        {n.doneAt ? <ArchiveRestore /> : <Archive />}
+      </Button>
+    </li>
+  );
+}

@@ -1,0 +1,64 @@
+import { expect, test } from 'vitest';
+import { api } from './_generated/api';
+import { setup, signIn } from '../tests/setup';
+
+async function world() {
+  const t = setup();
+  const owner = await signIn(t, 'Rohit');
+  const ws = await owner.mutation(api.workspaces.create, { name: 'KRNL' });
+  const vale = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Vale' });
+  const { display } = await owner.mutation(api.rooms.createCode, { workspaceId: ws });
+  const priya = await signIn(t, 'Priya');
+  await priya.mutation(api.rooms.enter, { code: display });
+  const members = await owner.query(api.members.list, { workspaceId: ws });
+  const priyaId = members.find((m) => m.member.name === 'Priya')!.member._id;
+  return { t, owner, ws, vale, priya, priyaId };
+}
+
+test('issues get sequential keys and land in the assignee inbox', async () => {
+  const { owner, ws, vale, priya, priyaId } = await world();
+  const a = await owner.mutation(api.issues.create, { projectId: vale, title: 'Write the brief' });
+  const b = await owner.mutation(api.issues.create, { projectId: vale, title: 'Ship it', assigneeId: priyaId, priority: 1, dueDate: '2026-10-01' });
+  expect([a.key, b.key]).toEqual(['VAL-1', 'VAL-2']);
+  const inbox = await priya.query(api.inbox.list, { workspaceId: ws });
+  expect(inbox[0].n).toMatchObject({ kind: 'assigned', title: 'VAL-2 Ship it' });
+  const mine = await priya.query(api.issues.mine, { workspaceId: ws });
+  expect(mine.map((m) => m.key)).toEqual(['VAL-2']);
+});
+
+test('changes are recorded, done notifies the creator, and moves reorder', async () => {
+  const { owner, ws, vale, priya } = await world();
+  const x = await owner.mutation(api.issues.create, { projectId: vale, title: 'One' });
+  const y = await owner.mutation(api.issues.create, { projectId: vale, title: 'Two' });
+  const z = await owner.mutation(api.issues.create, { projectId: vale, title: 'Three' });
+  await priya.mutation(api.issues.update, { issueId: x.id, status: 'done', labels: ['Launch', 'launch', ' web '] });
+  const got = await owner.query(api.issues.get, { issueId: x.id });
+  expect(got!.issue.labels).toEqual(['launch', 'web']);
+  expect(got!.issue.completedAt).toBeTypeOf('number');
+  expect(got!.activity.map((a) => a.entry.body)).toEqual(['moved it from Todo to Done', 'set labels to launch, web']);
+  expect((await owner.query(api.inbox.list, { workspaceId: ws }))[0].n.preview).toBe('Priya marked it done');
+
+  // Drag Three to the top of Todo.
+  await owner.mutation(api.issues.move, { issueId: z.id, status: 'todo', after: y.id });
+  const list = await owner.query(api.issues.list, { projectId: vale });
+  expect(list!.rows.filter((r) => r.issue.status === 'todo').map((r) => r.issue.title)).toEqual(['Three', 'Two']);
+});
+
+test('comments notify assignee and creator; view-only cannot comment or edit', async () => {
+  const { t, owner, ws, vale, priya, priyaId } = await world();
+  const i = await priya.mutation(api.issues.create, { projectId: vale, title: 'Logo' });
+  await owner.mutation(api.issues.update, { issueId: i.id, assigneeId: priyaId });
+  await owner.mutation(api.issues.comment, { issueId: i.id, body: 'Looks good' });
+  const inbox = await priya.query(api.inbox.list, { workspaceId: ws });
+  expect(inbox.map((n) => n.n.kind)).toContain('comment');
+
+  const perms = { chat: 'view', issues: 'view', docs: 'view', boards: 'view', agents: 'none' } as const;
+  const { display } = await owner.mutation(api.rooms.createCode, { workspaceId: ws, projectId: vale, perms });
+  const client = await signIn(t, 'Client');
+  await client.mutation(api.rooms.enter, { code: display });
+  const seen = await client.query(api.issues.get, { issueId: i.id });
+  expect(seen).toMatchObject({ canEdit: false, canComment: false });
+  await expect(client.mutation(api.issues.comment, { issueId: i.id, body: 'x' })).rejects.toThrow(/comment access to issues/);
+  await expect(client.mutation(api.issues.update, { issueId: i.id, title: 'x' })).rejects.toThrow(/edit access to issues/);
+  await expect(client.mutation(api.issues.remove, { issueId: i.id })).rejects.toThrow(/filed it/);
+});
