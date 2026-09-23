@@ -12,6 +12,7 @@ import { ProjectPage } from '@/pages/Project';
 import { Settings } from '@/pages/Settings';
 import { WorkspaceChat } from '@/chat/ChatPage';
 import { MyIssues } from '@/issues/MyIssues';
+import { AgentsPage } from '@/agents/AgentsPage';
 import { Loading } from '@/shell/Loading';
 import { takePendingCode } from '@/lib/pending';
 
@@ -59,6 +60,7 @@ function SignedIn() {
         <Route path="inbox" element={<Inbox />} />
         <Route path="chat/:channelId" element={<WorkspaceChat />} />
         <Route path="my-issues" element={<MyIssues />} />
+        <Route path="agents" element={<AgentsPage />} />
         <Route path="p/:projectId/*" element={<ProjectPage />} />
         <Route path="settings/:tab?" element={<Settings />} />
       </Route>

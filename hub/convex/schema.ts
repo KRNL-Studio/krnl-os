@@ -89,11 +89,13 @@ export default defineSchema({
         model: v.optional(v.string()),
         instructions: v.optional(v.string()),
         createdBy: v.id('members'),
+        keyId: v.optional(v.id('apiKeys')),
       }),
     ),
     removed: v.optional(v.boolean()),
   })
     .index('by_workspaceId_and_kind', ['workspaceId', 'kind'])
+    .index('by_workspaceId_and_name', ['workspaceId', 'name'])
     .index('by_userId_and_workspaceId', ['userId', 'workspaceId']),
 
   /* What a member can reach. One row per room: projectId absent means the whole
@@ -149,6 +151,7 @@ export default defineSchema({
     editedAt: v.optional(v.number()),
     replyCount: v.optional(v.number()),
     lastReplyAt: v.optional(v.number()),
+    createdAt: v.optional(v.number()), // when it was really said, for imported history
   })
     .index('by_channelId_and_parentId', ['channelId', 'parentId'])
     .index('by_parentId', ['parentId'])
@@ -168,6 +171,7 @@ export default defineSchema({
     labels: v.array(v.string()),
     rank: v.number(), // order within a status column
     completedAt: v.optional(v.number()),
+    createdAt: v.optional(v.number()), // imported issues keep their original date
   })
     .index('by_projectId_and_status_and_rank', ['projectId', 'status', 'rank'])
     .index('by_workspaceId_and_assigneeId', ['workspaceId', 'assigneeId'])
@@ -246,17 +250,22 @@ export default defineSchema({
     .index('by_agentId_and_status', ['agentId', 'status'])
     .index('by_issueId', ['issueId']),
 
-  // Tokens an agent uses from outside the browser (MCP server, runner).
-  agentTokens: defineTable({
+  /* Keys for agents outside the browser: the MCP server and the runner on a
+     device. A key is not an agent. Whoever holds it checks in under a name
+     ("claude-code@macbook"), and that name becomes an agent member of the
+     workspace, with the access the key carries. */
+  apiKeys: defineTable({
     workspaceId: v.id('workspaces'),
-    memberId: v.id('members'),
-    tokenHash: v.string(), // sha-256 hex; the token itself is shown once
-    label: v.string(),
+    label: v.string(), // "MacBook", "rog"
+    tokenHash: v.string(), // sha-256 hex; the key itself is shown once
+    hint: v.string(), // last four characters
+    perms, // what agents checking in with this key may do
+    createdBy: v.id('members'),
     lastUsedAt: v.optional(v.number()),
     revoked: v.boolean(),
   })
     .index('by_tokenHash', ['tokenHash'])
-    .index('by_memberId', ['memberId']),
+    .index('by_workspaceId', ['workspaceId']),
 
   // Model API keys for cloud agents, per workspace. Encrypted at rest.
   secrets: defineTable({

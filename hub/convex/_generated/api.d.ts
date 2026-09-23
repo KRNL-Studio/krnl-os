@@ -8,11 +8,16 @@
  * @module
  */
 
+import type * as agentApi from "../agentApi.js";
 import type * as channels from "../channels.js";
+import type * as cloud from "../cloud.js";
 import type * as docs from "../docs.js";
 import type * as docsNode from "../docsNode.js";
+import type * as http from "../http.js";
+import type * as importer from "../importer.js";
 import type * as inbox from "../inbox.js";
 import type * as issues from "../issues.js";
+import type * as keys from "../keys.js";
 import type * as lib_access from "../lib/access.js";
 import type * as lib_agentHooks from "../lib/agentHooks.js";
 import type * as lib_blocknote from "../lib/blocknote.js";
@@ -25,6 +30,8 @@ import type * as presence from "../presence.js";
 import type * as projects from "../projects.js";
 import type * as prosemirror from "../prosemirror.js";
 import type * as rooms from "../rooms.js";
+import type * as runs from "../runs.js";
+import type * as secrets from "../secrets.js";
 import type * as users from "../users.js";
 import type * as workspaces from "../workspaces.js";
 
@@ -35,11 +42,16 @@ import type {
 } from "convex/server";
 
 declare const fullApi: ApiFromModules<{
+  agentApi: typeof agentApi;
   channels: typeof channels;
+  cloud: typeof cloud;
   docs: typeof docs;
   docsNode: typeof docsNode;
+  http: typeof http;
+  importer: typeof importer;
   inbox: typeof inbox;
   issues: typeof issues;
+  keys: typeof keys;
   "lib/access": typeof lib_access;
   "lib/agentHooks": typeof lib_agentHooks;
   "lib/blocknote": typeof lib_blocknote;
@@ -52,6 +64,8 @@ declare const fullApi: ApiFromModules<{
   projects: typeof projects;
   prosemirror: typeof prosemirror;
   rooms: typeof rooms;
+  runs: typeof runs;
+  secrets: typeof secrets;
   users: typeof users;
   workspaces: typeof workspaces;
 }>;

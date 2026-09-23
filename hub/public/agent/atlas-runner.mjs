@@ -1,0 +1,380 @@
+#!/usr/bin/env node
+/*
+ * atlas-runner: start agents on this device when someone in Atlas asks.
+ * One file, no dependencies, Node 18+. Run it at login (install.sh does).
+ *
+ * Every few seconds it tells the hub which agents this device offers
+ * ("codex@rog can be started") and gets back the runs queued for them. It
+ * claims one — the hub decides the winner in a single transaction — starts the
+ * agent's command line with the prompt, streams the tail of its output back,
+ * and reports how it ended. If the agent said nothing in Atlas itself, the hub
+ * posts the tail for it, so a run is never a dead end.
+ *
+ * Config: ~/.atlas/agent.json (chmod 600; override with --config)
+ * {
+ *   "url": "https://<deployment>.convex.site",
+ *   "key": "<key from Settings → Agents>",
+ *   "device": "macbook",
+ *   "agents": {
+ *     "claude-code": { "cmd": ["claude", "-p", "{prompt}", "--permission-mode", "acceptEdits"] },
+ *     "codex":       { "cmd": ["codex", "exec", "{prompt}"] }
+ *   },
+ *   "dirs": { "default": "~/code", "Vale by ResumeGuru": "~/code/vale" },
+ *   "maxConcurrent": 1,
+ *   "timeoutMinutes": 60
+ * }
+ *
+ * Security, unchanged from the first runner: the command line comes from this
+ * file, never from the run; no shell; the prompt is one argv element (or
+ * stdin); the working directory must resolve inside a `dirs` entry after
+ * realpath; the key goes only to the Authorization header and the child's env.
+ *
+ * Flags: --once (one cycle, wait for what it started, exit), --check
+ * (validate config and connection, exit), --verbose.
+ */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+
+const WIN = process.platform === 'win32';
+const argv = process.argv.slice(2);
+const flag = (f) => argv.includes(`--${f}`);
+const opt = (f) => {
+  const i = argv.indexOf(`--${f}`);
+  return i >= 0 ? argv[i + 1] : undefined;
+};
+const ONCE = flag('once');
+const CHECK = flag('check');
+const VERBOSE = flag('verbose');
+const CONFIG_PATH = path.resolve(opt('config') || process.env.ATLAS_CONFIG || path.join(os.homedir(), '.atlas', 'agent.json'));
+
+const POLL_MS = Number(process.env.ATLAS_RUNNER_POLL_MS) || 5000;
+const TAIL_MS = Number(process.env.ATLAS_RUNNER_TAIL_MS) || 15000;
+const KILL_GRACE_MS = 10_000;
+const TAIL_BYTES = 3000;
+const RING_BYTES = 32768;
+const RUNNER_ID = randomUUID();
+
+const log = (...a) => VERBOSE && console.error('[atlas-runner]', ...a);
+const say = (...a) => console.log('[atlas-runner]', ...a);
+function die(msg) {
+  console.error(`[atlas-runner] ${msg}`);
+  process.exit(1);
+}
+
+// ------------------------------------------------------------ config
+
+const TEMPLATE = JSON.stringify(
+  {
+    url: 'https://<deployment>.convex.site',
+    key: '<key from Settings → Agents>',
+    device: os.hostname().split('.')[0].toLowerCase().replace(/[^a-z0-9-]/g, ''),
+    agents: { 'claude-code': { cmd: ['claude', '-p', '{prompt}'] }, codex: { cmd: ['codex', 'exec', '{prompt}'] } },
+    dirs: { default: '~' },
+    maxConcurrent: 1,
+    timeoutMinutes: 60,
+  },
+  null,
+  2,
+);
+
+function loadConfig() {
+  let raw;
+  try {
+    raw = fs.readFileSync(CONFIG_PATH, 'utf8');
+  } catch (e) {
+    die(e.code === 'ENOENT' ? `no config at ${CONFIG_PATH}. Write one (chmod 600):\n\n${TEMPLATE}\n` : `cannot read ${CONFIG_PATH}: ${e.message}`);
+  }
+  // It holds the key. Another account on this machine being able to read it is a refusal, not a warning.
+  if (!WIN && fs.statSync(CONFIG_PATH).mode & 0o077) die(`${CONFIG_PATH} can be read by other accounts. Run: chmod 600 ${CONFIG_PATH}`);
+  let c;
+  try {
+    c = JSON.parse(raw);
+  } catch (e) {
+    die(`${CONFIG_PATH} is not valid JSON: ${e.message}`);
+  }
+  const bad = [];
+  if (!/^https?:\/\//.test(c.url || '')) bad.push('url must be the deployment site URL (https://…convex.site)');
+  if (typeof c.key !== 'string' || c.key.length < 20) bad.push('key must be a key from Settings → Agents');
+  if (typeof c.device !== 'string' || !/^[A-Za-z0-9_-]+$/.test(c.device || '')) bad.push('device must be a short name with no spaces or "@"');
+  const agents = {};
+  for (const [name, a] of Object.entries(c.agents || {})) {
+    if (!/^[A-Za-z0-9_.-]+$/.test(name)) bad.push(`agent name "${name}" must have no spaces or "@"`);
+    else if (!Array.isArray(a?.cmd) || !a.cmd.length || a.cmd.some((x) => typeof x !== 'string' || !x)) bad.push(`agents["${name}"].cmd must be an array of strings`);
+    else agents[name] = a.cmd.slice();
+  }
+  if (!Object.keys(agents).length) bad.push('agents needs at least one entry');
+  const dirs = c.dirs && typeof c.dirs === 'object' ? c.dirs : {};
+  if (!Object.keys(dirs).length) bad.push('dirs needs at least one entry, e.g. {"default": "~/code"}; runs may only work inside these');
+  const maxConcurrent = c.maxConcurrent === undefined ? 1 : Number(c.maxConcurrent);
+  const timeoutMinutes = c.timeoutMinutes === undefined ? 60 : Number(c.timeoutMinutes);
+  if (!Number.isInteger(maxConcurrent) || maxConcurrent < 1) bad.push('maxConcurrent must be a whole number ≥ 1');
+  if (!(timeoutMinutes > 0)) bad.push('timeoutMinutes must be positive');
+  if (bad.length) die(`${CONFIG_PATH} is not usable:\n  - ${bad.join('\n  - ')}\n\nThe shape is:\n\n${TEMPLATE}\n`);
+  return { url: c.url.replace(/\/+$/, ''), key: c.key, device: c.device, agents, dirs, maxConcurrent, timeoutMinutes };
+}
+
+const cfg = loadConfig();
+const full = (name) => `${name}@${cfg.device}`;
+const MINE = Object.fromEntries(Object.keys(cfg.agents).map((n) => [full(n), n]));
+const SPEAKER = full(Object.keys(cfg.agents)[0]);
+
+async function api(action, args = {}) {
+  const res = await fetch(`${cfg.url}/api/agent`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${cfg.key}` },
+    body: JSON.stringify({ agent: SPEAKER, action, args }),
+    signal: AbortSignal.timeout(30_000),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.error) {
+    const err = new Error(data.error?.message || `HTTP ${res.status}`);
+    err.status = res.status;
+    throw err;
+  }
+  return data.result;
+}
+
+// ------------------------------------------------------------ where a run may work
+
+const expandHome = (p) => (p === '~' || p.startsWith('~/') || (WIN && p.startsWith('~\\')) ? path.join(os.homedir(), p.slice(1)) : p);
+const norm = (p) => (WIN ? p.toLowerCase() : p);
+const inside = (root, p) => norm(p) === norm(root) || norm(p).startsWith(norm(root.endsWith(path.sep) ? root : root + path.sep));
+
+async function resolveCwd(run) {
+  const roots = [];
+  for (const [name, raw] of Object.entries(cfg.dirs)) {
+    try {
+      roots.push({ name, real: await fs.promises.realpath(path.resolve(expandHome(String(raw)))) });
+    } catch {
+      log(`dirs["${name}"] does not exist here`);
+    }
+  }
+  const raw = run.cwd || (run.project && cfg.dirs[run.project]) || cfg.dirs.default;
+  const allowed = roots.map((r) => `${r.name} → ${r.real}`).join(', ') || '(none exist)';
+  if (!raw) throw new Error(`no working directory: the run named none, no dirs entry matches its project, and dirs.default is unset. Allowed: ${allowed}`);
+  const want = path.resolve(expandHome(String(raw)));
+  let real;
+  try {
+    real = await fs.promises.realpath(want);
+    if (!(await fs.promises.stat(real)).isDirectory()) throw new Error('not a directory');
+  } catch (e) {
+    throw new Error(`working directory ${want} cannot be used (${e.code || e.message})`);
+  }
+  if (!roots.some((r) => inside(r.real, real))) throw new Error(`refusing to run in ${want}: it is not inside any dirs entry. Allowed: ${allowed}`);
+  return real;
+}
+
+// ------------------------------------------------------------ the command line
+
+const PATHEXT = (process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean);
+const SHIM = /\.(cmd|bat)$/i;
+const isFile = (p) => {
+  try {
+    return fs.statSync(p).isFile();
+  } catch {
+    return false;
+  }
+};
+
+function resolveCommand(cmd0) {
+  const out = [];
+  const add = (base) => {
+    if (!WIN || path.extname(base)) return out.push(base);
+    // A real executable beats an npm .cmd shim.
+    for (const ext of PATHEXT.slice().sort((a, b) => Number(SHIM.test(a)) - Number(SHIM.test(b)))) out.push(base + ext);
+  };
+  if (cmd0.includes('/') || (WIN && cmd0.includes('\\'))) add(path.resolve(expandHome(cmd0)));
+  else for (const dir of String(process.env.PATH || '').split(path.delimiter).filter(Boolean)) add(path.join(dir, cmd0));
+  return out.find(isFile) || null;
+}
+
+const CMD_SAFE = /^[A-Za-z0-9_\-=+.,:@/\\]*$/;
+
+/** argv for the child. `{prompt}` becomes exactly one element; with none, the
+ *  prompt goes to stdin. On Windows a .cmd shim needs cmd.exe, so there the
+ *  prompt always goes to stdin and the other arguments must be plain. */
+function plan(cmd, prompt) {
+  const args = cmd.slice();
+  const i = args.findIndex((a) => a.includes('{prompt}'));
+  let stdin = null;
+  if (i >= 0) args[i] = args[i].split('{prompt}').join(prompt);
+  else stdin = prompt;
+  const file = resolveCommand(args[0]);
+  if (!file) throw new Error(`${args[0]} is not on this device's PATH; install it or give an absolute path in ${CONFIG_PATH}`);
+  if (!(WIN && SHIM.test(file))) return { file, args: args.slice(1), stdin };
+  const rest = cmd.slice(1).filter((a) => !a.includes('{prompt}'));
+  const unsafe = rest.filter((a) => !CMD_SAFE.test(a));
+  if (unsafe.length) throw new Error(`${path.basename(file)} is a .cmd shim; these arguments cannot pass through cmd.exe safely: ${unsafe.join(' ')}`);
+  const comspec = process.env.ComSpec || 'cmd.exe';
+  return { file: comspec, args: ['/d', '/s', '/c', [`"${file}"`, ...rest.map((a) => `"${a}"`)].join(' ')], stdin: prompt, opts: { windowsVerbatimArguments: true } };
+}
+
+// ------------------------------------------------------------ runs
+
+const ANSI = /\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001b\[[0-?]*[ -/]*[@-~]|\u001b[@-Z\\-_]/g;
+const tailOf = (ring) => {
+  const clean = ring.replace(ANSI, '').replace(/\r(?!\n)/g, '\n').replace(/\u0000/g, '').trimEnd();
+  return clean.length > TAIL_BYTES ? '…' + clean.slice(-TAIL_BYTES) : clean;
+};
+
+const active = new Map(); // runId -> entry
+let stopping = false;
+
+async function report(runId, args) {
+  for (let delay = 2000; ; delay = Math.min(delay * 2, 60_000)) {
+    try {
+      return await api('run_update', { id: runId, ...args });
+    } catch (e) {
+      // A lost report is a run stuck "running" forever; keep trying unless the hub says no.
+      if (e.status && e.status < 500 && e.status !== 429) return say(`could not report run ${runId}: ${e.message}`);
+      log(`report failed (${e.message}); retrying in ${delay / 1000}s`);
+      await new Promise((r) => setTimeout(r, delay));
+    }
+  }
+}
+
+async function launch(run) {
+  const agent = MINE[run.agent];
+  let cwd, p;
+  try {
+    cwd = await resolveCwd(run);
+    p = plan(cfg.agents[agent], run.prompt);
+  } catch (e) {
+    say(`run ${run.id} refused: ${e.message}`);
+    return report(run.id, { status: 'failed', tail: `[atlas-runner] ${e.message}` });
+  }
+  const env = { ...process.env, ATLAS_AGENT: run.agent, ATLAS_URL: cfg.url, ATLAS_KEY: cfg.key, ATLAS_RUN_ID: run.id };
+  let child;
+  try {
+    child = spawn(p.file, p.args, { cwd, env, shell: false, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, ...(p.opts || {}) });
+  } catch (e) {
+    return report(run.id, { status: 'failed', tail: `[atlas-runner] could not start ${p.file}: ${e.message}` });
+  }
+  const entry = { run, child, ring: '', lastTail: '', killed: null, done: false, started: Date.now() };
+  active.set(run.id, entry);
+  say(`▸ ${run.agent} started run ${run.id} in ${cwd}`);
+
+  const soak = (b) => {
+    entry.ring = (entry.ring + b.toString('utf8')).slice(-RING_BYTES);
+    if (VERBOSE) process.stderr.write(b);
+  };
+  child.stdout.on('data', soak);
+  child.stderr.on('data', soak);
+  child.stdin.on('error', () => {});
+  if (p.stdin !== null) child.stdin.end(p.stdin, 'utf8');
+  else child.stdin.end();
+
+  entry.tailTimer = setInterval(() => {
+    const tail = tailOf(entry.ring);
+    if (tail && tail !== entry.lastTail) {
+      entry.lastTail = tail;
+      api('run_update', { id: run.id, tail }).catch((e) => log(`tail: ${e.message}`));
+    }
+  }, TAIL_MS);
+  entry.timeout = setTimeout(() => terminate(entry, 'timeout'), cfg.timeoutMinutes * 60_000);
+
+  const end = (code, signal, err) => {
+    if (entry.done) return;
+    entry.done = true;
+    clearInterval(entry.tailTimer);
+    clearTimeout(entry.timeout);
+    clearTimeout(entry.killTimer);
+    active.delete(run.id);
+    const tail = tailOf(entry.ring);
+    const note = (t) => (tail ? `${tail}\n[atlas-runner] ${t}` : `[atlas-runner] ${t}`);
+    let status, exit, out;
+    if (err) [status, out] = ['failed', note(`could not start: ${err.message}`)];
+    else if (entry.killed === 'stopped') [status, out] = ['failed', note('runner stopped')];
+    else if (entry.killed === 'timeout') [status, out] = ['failed', note(`timed out after ${cfg.timeoutMinutes} minute(s)`)];
+    else if (entry.killed === 'cancelled') [status, out] = ['cancelled', note('cancelled')];
+    else if (typeof code === 'number') [status, exit, out] = [code === 0 ? 'done' : 'failed', code, tail];
+    else [status, out] = ['failed', note(`killed by ${signal}`)];
+    say(`■ ${run.agent} run ${run.id}: ${status}${exit !== undefined ? ` (exit ${exit})` : ''} after ${Math.round((Date.now() - entry.started) / 1000)}s`);
+    return report(run.id, { status, exit, tail: out });
+  };
+  child.on('error', (e) => end(null, null, e));
+  child.on('close', (code, signal) => end(code, signal));
+}
+
+function terminate(entry, why) {
+  if (entry.done || entry.killed) return;
+  entry.killed = why;
+  try {
+    entry.child.kill('SIGTERM');
+  } catch {
+    /* gone */
+  }
+  entry.killTimer = setTimeout(() => {
+    try {
+      entry.child.kill('SIGKILL');
+    } catch {
+      /* gone */
+    }
+  }, KILL_GRACE_MS);
+}
+
+async function cycle() {
+  const r = await api('runner_poll', { device: cfg.device, agents: Object.keys(MINE) });
+  for (const id of r.cancelled) {
+    const e = active.get(id);
+    if (e) terminate(e, 'cancelled');
+  }
+  for (const run of r.runs) {
+    if (stopping || active.size >= cfg.maxConcurrent) break;
+    if (active.has(run.id) || !MINE[run.agent]) continue;
+    const claim = await api('run_claim', { id: run.id, device: cfg.device, runner: RUNNER_ID });
+    if (claim.won) void launch(run);
+  }
+}
+
+async function loop() {
+  let backoff = 0;
+  for (;;) {
+    if (stopping) return;
+    try {
+      await cycle();
+      backoff = 0;
+    } catch (e) {
+      if (e.status === 401) die('the key was rejected; make a new one in Settings → Agents');
+      backoff = Math.min(backoff ? backoff * 2 : 5000, 60_000);
+      say(`hub unreachable (${e.message}); retrying in ${backoff / 1000}s`);
+    }
+    if (ONCE) {
+      while (active.size) await new Promise((r) => setTimeout(r, 500));
+      return;
+    }
+    await new Promise((r) => setTimeout(r, backoff || POLL_MS));
+  }
+}
+
+async function shutdown(signal) {
+  if (stopping) return;
+  stopping = true;
+  say(`${signal}: stopping ${active.size} run(s)`);
+  for (const e of active.values()) terminate(e, 'stopped');
+  const deadline = Date.now() + KILL_GRACE_MS + 5000;
+  while (active.size && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200));
+  process.exit(0);
+}
+process.on('SIGINT', () => void shutdown('SIGINT'));
+process.on('SIGTERM', () => void shutdown('SIGTERM'));
+
+if (CHECK) {
+  const missing = Object.entries(cfg.agents).filter(([, cmd]) => !resolveCommand(cmd[0]));
+  for (const [n, cmd] of missing) console.log(`✗ ${full(n)}: ${cmd[0]} is not on PATH`);
+  try {
+    await api('checkin', { doing: 'runner check' });
+    console.log(`✓ connected to ${cfg.url}`);
+    console.log(`✓ offering: ${Object.keys(MINE).join(', ')}`);
+  } catch (e) {
+    console.log(`✗ ${e.message}`);
+    process.exit(1);
+  }
+  process.exit(missing.length ? 1 : 0);
+}
+
+say(`offering ${Object.keys(MINE).join(', ')} from ${cfg.device}`);
+await loop();

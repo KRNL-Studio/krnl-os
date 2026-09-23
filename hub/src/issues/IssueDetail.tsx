@@ -2,7 +2,7 @@ import { useEffect, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { Link, useNavigate, useParams } from 'react-router';
 import { format, formatDistanceToNowStrict } from 'date-fns';
-import { Pencil, Trash2, X } from 'lucide-react';
+import { Pencil, Play, Trash2, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
@@ -17,6 +17,8 @@ import { Markdown } from '@/chat/Markdown';
 import { Composer } from '@/chat/Composer';
 import { errorText } from '@/lib/errors';
 import { AssigneePicker, PriorityPicker, StatusPicker } from './pickers';
+import { SummonDialog } from '@/agents/SummonDialog';
+import { atLeast } from '@/shell/workspace';
 
 export function IssueDetail() {
   const { projectId, issueId } = useParams();
@@ -31,6 +33,7 @@ export function IssueDetail() {
   const [editingDesc, setEditingDesc] = useState(false);
   const [desc, setDesc] = useState('');
   const [label, setLabel] = useState('');
+  const [running, setRunning] = useState(false);
   const back = `/w/${w.workspace._id}/p/${projectId}/issues`;
 
   useEffect(() => {
@@ -70,6 +73,11 @@ export function IssueDetail() {
         }
         title={data.key}
       >
+        {atLeast(entry.perms.agents, 'edit') && (
+          <Button variant="outline" size="sm" onClick={() => setRunning(true)}>
+            <Play /> Hand to an agent
+          </Button>
+        )}
         {canDelete && (
           <Button
             variant="ghost"
@@ -138,7 +146,7 @@ export function IssueDetail() {
               <ol className="space-y-3">
                 <li className="flex items-center gap-2 text-sm text-muted-foreground">
                   <Avatar name={data.creator?.name ?? '?'} url={data.creator?.avatarUrl} agent={data.creator?.kind === 'agent'} size={18} />
-                  <span><b className="font-medium text-foreground">{data.creator?.name}</b> created the issue · {formatDistanceToNowStrict(issue._creationTime, { addSuffix: true })}</span>
+                  <span><b className="font-medium text-foreground">{data.creator?.name}</b> created the issue · {formatDistanceToNowStrict(issue.createdAt ?? issue._creationTime, { addSuffix: true })}</span>
                 </li>
                 {data.activity.map(({ entry, author, names }) =>
                   entry.kind === 'change' ? (
@@ -231,6 +239,14 @@ export function IssueDetail() {
           </p>
         </aside>
       </div>
+      {running && (
+        <SummonDialog
+          issueId={issue._id}
+          projectId={issue.projectId}
+          defaultPrompt={`Work on ${data.key}: ${issue.title}. Claim it, do it, and comment on the issue when you are done.`}
+          onClose={() => setRunning(false)}
+        />
+      )}
     </div>
   );
 }

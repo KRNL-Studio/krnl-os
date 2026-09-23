@@ -21,6 +21,9 @@ import { Composer, decodeMentions, type ComposerHandle } from './Composer';
 
 type Item = FunctionReturnType<typeof api.messages.list>['page'][number];
 
+/** When it was said: imported history keeps its original time. */
+const at = (m: { createdAt?: number; _creationTime: number }) => m.createdAt ?? m._creationTime;
+
 /** One channel: the feed, the composer, and a thread beside it. */
 export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
   const info = useQuery(api.messages.channel, { channelId });
@@ -62,11 +65,11 @@ export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
           {results.map((r, i) => {
             const older = results[i + 1];
             const grouped =
-              !!older && older.message.authorId === r.message.authorId && r.message._creationTime - older.message._creationTime < 5 * 60_000 && r.message.kind === older.message.kind;
-            const newDay = !older || !isSameDay(older.message._creationTime, r.message._creationTime);
+              !!older && older.message.authorId === r.message.authorId && at(r.message) - at(older.message) < 5 * 60_000 && r.message.kind === older.message.kind;
+            const newDay = !older || !isSameDay(at(older.message), at(r.message));
             return (
               <div key={r.message._id}>
-                {newDay && <DayDivider t={r.message._creationTime} />}
+                {newDay && <DayDivider t={at(r.message)} />}
                 <Message
                   item={r}
                   grouped={grouped && !newDay}
@@ -223,7 +226,7 @@ function Message({
   const resolve = useMutation(api.messages.resolve);
   const mine = m.authorId === w.me._id;
   const canDelete = mine || isAdmin(w);
-  const time = format(m._creationTime, 'HH:mm');
+  const time = format(at(m), 'HH:mm');
   const act = (p: Promise<unknown>) => p.catch((e) => toast.error(errorText(e)));
 
   return (
@@ -238,7 +241,7 @@ function Message({
     >
       <div className="w-8 shrink-0 pt-0.5">
         {grouped ? (
-          <time className="hidden text-[10px] leading-6 text-muted-foreground group-hover:block" dateTime={new Date(m._creationTime).toISOString()}>
+          <time className="hidden text-[10px] leading-6 text-muted-foreground group-hover:block" dateTime={new Date(at(m)).toISOString()}>
             {time}
           </time>
         ) : (
@@ -250,7 +253,7 @@ function Message({
           <div className="flex flex-wrap items-baseline gap-x-2">
             <span className="text-sm font-semibold">{author.name}</span>
             {author.kind === 'agent' && <Badge variant="secondary" className="h-4 px-1 text-[10px]">agent</Badge>}
-            <time className="text-xs text-muted-foreground" dateTime={new Date(m._creationTime).toISOString()} title={format(m._creationTime, 'PPpp')}>
+            <time className="text-xs text-muted-foreground" dateTime={new Date(at(m)).toISOString()} title={format(at(m), 'PPpp')}>
               {time}
             </time>
           </div>
