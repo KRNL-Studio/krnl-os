@@ -25,6 +25,7 @@ import type * as lib_blocknote from "../lib/blocknote.js";
 import type * as lib_colors from "../lib/colors.js";
 import type * as lib_mentions from "../lib/mentions.js";
 import type * as lib_notify from "../lib/notify.js";
+import type * as linkPreview from "../linkPreview.js";
 import type * as members from "../members.js";
 import type * as messages from "../messages.js";
 import type * as presence from "../presence.js";
@@ -61,6 +62,7 @@ declare const fullApi: ApiFromModules<{
   "lib/colors": typeof lib_colors;
   "lib/mentions": typeof lib_mentions;
   "lib/notify": typeof lib_notify;
+  linkPreview: typeof linkPreview;
   members: typeof members;
   messages: typeof messages;
   presence: typeof presence;

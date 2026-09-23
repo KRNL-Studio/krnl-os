@@ -18,6 +18,34 @@ export function DocsPage() {
   const create = useMutation(api.docs.create);
   const navigate = useNavigate();
   const base = `/w/${w.workspace._id}/p/${projectId}/docs`;
+  const docs = data?.docs ?? [];
+  const ids = new Set(docs.map((doc) => doc._id));
+  const byParent = new Map<string, typeof docs>();
+  for (const doc of docs) {
+    const parent = doc.parentId && ids.has(doc.parentId) && doc.parentId !== doc._id ? doc.parentId : '';
+    byParent.set(parent, [...(byParent.get(parent) ?? []), doc]);
+  }
+
+  const renderDoc = (doc: (typeof docs)[number], ancestors = new Set<string>()) => {
+    if (ancestors.has(doc._id)) return null;
+    const next = new Set(ancestors).add(doc._id);
+    const children = byParent.get(doc._id) ?? [];
+    return (
+      <li key={doc._id}>
+        <Link to={`${base}/${doc._id}`} className="flex items-start gap-3 px-4 py-3 hover:bg-muted/50">
+          <span className="mt-0.5 text-lg leading-none" aria-hidden>{doc.icon ?? <FileText className="size-5 text-muted-foreground" />}</span>
+          <span className="min-w-0 flex-1">
+            <span className="block truncate font-medium">{doc.title}</span>
+            {doc.excerpt && <span className="mt-0.5 line-clamp-1 block text-sm text-muted-foreground">{doc.excerpt}</span>}
+          </span>
+          <span className="shrink-0 text-xs text-muted-foreground">
+            {doc.updatedBy.name} · {formatDistanceToNowStrict(doc.updatedAt, { addSuffix: true })}
+          </span>
+        </Link>
+        {children.length > 0 && <ul className="ml-6 border-l border-border">{children.map((child) => renderDoc(child, next))}</ul>}
+      </li>
+    );
+  };
 
   const newDoc = async () => {
     try {
@@ -50,22 +78,7 @@ export function DocsPage() {
             Specs, briefs, scripts, meeting notes. Everyone here — and your agents — can read and edit them together.
           </Empty>
         ) : (
-          <ul className="divide-y rounded-lg border">
-            {data.docs.map((d) => (
-              <li key={d._id}>
-                <Link to={`${base}/${d._id}`} className="flex items-start gap-3 px-4 py-3 hover:bg-muted/50">
-                  <span className="mt-0.5 text-lg leading-none" aria-hidden>{d.icon ?? <FileText className="size-5 text-muted-foreground" />}</span>
-                  <span className="min-w-0 flex-1">
-                    <span className="block truncate font-medium">{d.title}</span>
-                    {d.excerpt && <span className="mt-0.5 line-clamp-1 block text-sm text-muted-foreground">{d.excerpt}</span>}
-                  </span>
-                  <span className="shrink-0 text-xs text-muted-foreground">
-                    {d.updatedBy.name} · {formatDistanceToNowStrict(d.updatedAt, { addSuffix: true })}
-                  </span>
-                </Link>
-              </li>
-            ))}
-          </ul>
+          <ul className="divide-y rounded-lg border">{(byParent.get('') ?? []).map((doc) => renderDoc(doc))}</ul>
         )}
       </div>
     </>

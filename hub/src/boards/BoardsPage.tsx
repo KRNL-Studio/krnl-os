@@ -54,9 +54,7 @@ export function BoardsPage() {
             {data.boards.map((b) => (
               <li key={b._id}>
                 <Link to={`${base}/${b._id}`} className="group block rounded-lg border p-4 transition-colors hover:bg-muted/50">
-                  <div className="mb-3 flex h-24 items-center justify-center rounded-md bg-muted/60">
-                    <Waypoints className="size-8 text-muted-foreground/60 transition-transform group-hover:scale-110" aria-hidden />
-                  </div>
+                  <BoardThumbnail cards={b.preview} />
                   <p className="truncate font-medium">{b.name}</p>
                   <p className="text-xs text-muted-foreground">
                     {b.cards} card{b.cards === 1 ? '' : 's'} · {b.updatedBy} · {formatDistanceToNowStrict(b.updatedAt, { addSuffix: true })}
@@ -68,5 +66,25 @@ export function BoardsPage() {
         )}
       </div>
     </>
+  );
+}
+
+function BoardThumbnail({ cards }: { cards: { x: number; y: number; w: number; h: number; label: string }[] }) {
+  if (!cards.length) return <div className="mb-3 flex h-24 items-center justify-center rounded-md bg-muted/60"><Waypoints className="size-8 text-muted-foreground/60" aria-hidden /></div>;
+  const minX = Math.min(...cards.map((c) => c.x));
+  const minY = Math.min(...cards.map((c) => c.y));
+  const maxX = Math.max(...cards.map((c) => c.x + c.w));
+  const maxY = Math.max(...cards.map((c) => c.y + c.h));
+  const width = Math.max(500, maxX - minX + 120);
+  const height = Math.max(240, maxY - minY + 100);
+  return (
+    <svg className="mb-3 h-24 w-full rounded-md bg-muted/60" viewBox={`${minX - 60} ${minY - 50} ${width} ${height}`} preserveAspectRatio="xMidYMid meet" role="img" aria-label="Board card preview">
+      {cards.map((card, i) => (
+        <g key={i}>
+          <rect x={card.x} y={card.y} width={card.w} height={card.h} rx="14" fill="var(--card)" stroke="var(--border)" strokeWidth="3" />
+          <text x={card.x + 18} y={card.y + 36} fill="var(--foreground)" fontSize="22" fontWeight="600">{card.label}</text>
+        </g>
+      ))}
+    </svg>
   );
 }

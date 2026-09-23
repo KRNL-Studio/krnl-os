@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useMutation, useQuery } from 'convex/react';
+import { useAction, useMutation, useQuery } from 'convex/react';
 import { Link, useNavigate, useParams } from 'react-router';
 import { Archive, MoreHorizontal, PanelRight, Play } from 'lucide-react';
 import { toast } from 'sonner';
@@ -49,6 +49,7 @@ function BoardPage() {
   const update = useMutation(api.boards.update);
   const uploadUrl = useMutation(api.boards.uploadUrl);
   const addMedia = useMutation(api.boards.addMedia);
+  const linkPreview = useAction(api.linkPreview.fetchPreview);
   const navigate = useNavigate();
 
   const frame = useRef<HTMLIFrameElement>(null);
@@ -140,6 +141,16 @@ function BoardPage() {
         else if (m.name === 'ready') setReady(true);
         else if (m.name === 'presenting') setPresenting(!!m.value);
         else if (m.name === 'open') navigate(`${base}/${m.value}`);
+        else if (m.name === 'shortcut' && m.value && typeof m.value === 'object') {
+          const key = m.value as { key?: string; code?: string; metaKey?: boolean; ctrlKey?: boolean; altKey?: boolean; shiftKey?: boolean };
+          if ((key.metaKey || key.ctrlKey) && typeof key.key === 'string') {
+            window.dispatchEvent(new KeyboardEvent('keydown', {
+              key: key.key, code: key.code, metaKey: !!key.metaKey,
+              ctrlKey: !!key.ctrlKey, altKey: !!key.altKey, shiftKey: !!key.shiftKey,
+              bubbles: true,
+            }));
+          }
+        }
         return;
       }
       const reply = (value: unknown) => frame.current?.contentWindow?.postMessage({ atlas: 1, type: 'reply', id: m.id, ok: true, value }, location.origin);
@@ -178,7 +189,7 @@ function BoardPage() {
             return reply({ name, url: served });
           }
           case 'link.preview':
-            return reply(null);
+            return reply(await linkPreview({ boardId: id, url: String(p.url ?? '') }));
           default:
             return fail(new Error(`Not available here: ${m.method}`));
         }
@@ -188,7 +199,7 @@ function BoardPage() {
     };
     addEventListener('message', onMessage);
     return () => removeEventListener('message', onMessage);
-  }, [id, load, media, boardsForLinks, appendOps, trySnapshot, update, uploadUrl, addMedia, navigate, base]);
+  }, [id, load, media, boardsForLinks, appendOps, trySnapshot, update, uploadUrl, addMedia, linkPreview, navigate, base]);
 
   // Leaving: what was typed is saved before the frame goes.
   useEffect(() => () => push('flush', null), [push]);

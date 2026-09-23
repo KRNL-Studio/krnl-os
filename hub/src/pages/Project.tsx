@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { lazy, Suspense, useState } from 'react';
 import { Link, Navigate, Route, Routes, useParams } from 'react-router';
 import { CircleDot, FileText, Hash, UserPlus, Waypoints } from 'lucide-react';
 import { Button } from '@/components/ui/button';
@@ -6,12 +6,13 @@ import { ProjectChat } from '@/chat/ChatPage';
 import { IssuesPage } from '@/issues/IssuesPage';
 import { IssueDetail } from '@/issues/IssueDetail';
 import { DocsPage } from '@/docs/DocsPage';
-import { DocPage } from '@/docs/DocPage';
 import { BoardsPage } from '@/boards/BoardsPage';
-import { BoardRoute } from '@/boards/BoardPage';
 import { Empty, PageHeader } from '@/shell/PageHeader';
 import { InviteDialog } from '@/shell/InviteDialog';
 import { isAdmin, useProject, useWorkspace } from '@/shell/workspace';
+
+const DocPage = lazy(() => import('@/docs/DocPage').then((m) => ({ default: m.DocPage })));
+const BoardRoute = lazy(() => import('@/boards/BoardPage').then((m) => ({ default: m.BoardRoute })));
 
 export function ProjectPage() {
   const { projectId } = useParams();
@@ -25,9 +26,9 @@ export function ProjectPage() {
       <Route path="issues" element={<IssuesPage />} />
       <Route path="issues/:issueId" element={<IssueDetail />} />
       <Route path="docs" element={<DocsPage />} />
-      <Route path="docs/:docId" element={<DocPage />} />
+      <Route path="docs/:docId" element={<Suspense fallback={<PageHeader title="Opening doc…" />}><DocPage /></Suspense>} />
       <Route path="boards" element={<BoardsPage />} />
-      <Route path="boards/:boardId" element={<BoardRoute />} />
+      <Route path="boards/:boardId" element={<Suspense fallback={<PageHeader title="Opening board…" />}><BoardRoute /></Suspense>} />
       <Route path="*" element={<Coming />} />
     </Routes>
   );

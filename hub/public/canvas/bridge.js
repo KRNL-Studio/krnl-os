@@ -38,4 +38,16 @@
       handlers[name] = fn;
     },
   };
+
+  // Keyboard events do not cross an iframe boundary. Let the app shell see
+  // modified shortcuts while the canvas has focus; the canvas keeps its own
+  // editing shortcuts and the shell decides which app-wide keys it handles.
+  addEventListener('keydown', (e) => {
+    if (!e.metaKey && !e.ctrlKey) return;
+    if (e.key.toLowerCase() === 'k') e.preventDefault();
+    parent.postMessage({ atlas: 1, type: 'tell', name: 'shortcut', value: {
+      key: e.key, code: e.code, metaKey: e.metaKey, ctrlKey: e.ctrlKey,
+      altKey: e.altKey, shiftKey: e.shiftKey,
+    } }, location.origin);
+  }, true);
 })();

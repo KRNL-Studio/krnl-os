@@ -211,6 +211,8 @@ body.dragging .card { transition: none; }
 .cmp.image .ph:hover, .cmp.widget .ph:hover { border-color: var(--accent); background: var(--accent-soft); }
 .card.dark .cmp.image .ph, .card.dark .cmp.widget .ph { background: rgba(255,255,255,.05); }
 .cmp.link { display: flex; gap: 12px; align-items: center; border: 1px solid var(--line); border-radius: 10px; padding: 11px; }
+.cmp.link:has(.linkimage) { flex-wrap: wrap; }
+.cmp.link .linkimage { display: block; width: 100%; height: 150px; border-radius: 7px; object-fit: cover; }
 .cmp.link .fav { width: 30px; height: 30px; border-radius: 7px; background: var(--fill-sky); flex: none; }
 .cmp.link b { display: block; font-size: 13px; }
 .cmp.link span { font-size: 11px; color: var(--ink-3); }

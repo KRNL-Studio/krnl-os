@@ -1,20 +1,21 @@
-import { useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { Authenticated, AuthLoading, Unauthenticated, useConvexAuth, useMutation, useQuery } from 'convex/react';
 import { Navigate, Route, Routes } from 'react-router';
 import { useAuth } from '@workos-inc/authkit-react';
 import { api } from '../../convex/_generated/api';
 import { SignIn } from '@/pages/SignIn';
-import { Welcome } from '@/pages/Welcome';
-import { Join } from '@/pages/Join';
-import { Shell } from '@/shell/Shell';
-import { Inbox } from '@/pages/Inbox';
-import { ProjectPage } from '@/pages/Project';
-import { Settings } from '@/pages/Settings';
-import { WorkspaceChat } from '@/chat/ChatPage';
-import { MyIssues } from '@/issues/MyIssues';
-import { AgentsPage } from '@/agents/AgentsPage';
 import { Loading } from '@/shell/Loading';
 import { takePendingCode } from '@/lib/pending';
+
+const Welcome = lazy(() => import('@/pages/Welcome').then((m) => ({ default: m.Welcome })));
+const Join = lazy(() => import('@/pages/Join').then((m) => ({ default: m.Join })));
+const Shell = lazy(() => import('@/shell/Shell').then((m) => ({ default: m.Shell })));
+const Inbox = lazy(() => import('@/pages/Inbox').then((m) => ({ default: m.Inbox })));
+const ProjectPage = lazy(() => import('@/pages/Project').then((m) => ({ default: m.ProjectPage })));
+const Settings = lazy(() => import('@/pages/Settings').then((m) => ({ default: m.Settings })));
+const WorkspaceChat = lazy(() => import('@/chat/ChatPage').then((m) => ({ default: m.WorkspaceChat })));
+const MyIssues = lazy(() => import('@/issues/MyIssues').then((m) => ({ default: m.MyIssues })));
+const AgentsPage = lazy(() => import('@/agents/AgentsPage').then((m) => ({ default: m.AgentsPage })));
 
 export function App() {
   return (
@@ -51,7 +52,7 @@ function SignedIn() {
   }, [isAuthenticated, ensure, user?.id]); // eslint-disable-line react-hooks/exhaustive-deps
   if (!ready) return <Loading />;
   return (
-    <Routes>
+    <Suspense fallback={<Loading />}><Routes>
       <Route path="/" element={<Home />} />
       <Route path="/welcome" element={<Welcome />} />
       <Route path="/join/:code?" element={<Join />} />
@@ -65,7 +66,7 @@ function SignedIn() {
         <Route path="settings/:tab?" element={<Settings />} />
       </Route>
       <Route path="*" element={<Navigate to="/" replace />} />
-    </Routes>
+    </Routes></Suspense>
   );
 }
 

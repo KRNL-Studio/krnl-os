@@ -53,7 +53,7 @@ async function agentFor(ctx: Ctx, tokenHash: string, name: string) {
   if (existing && existing.kind === 'human') fail('conflict', `"${clean}" is a person here; pick another agent name`);
   if (existing) {
     if (existing.removed) fail('forbidden', `${clean} was removed from this workspace`);
-    if (existing.agent?.keyId !== key._id) await ctx.db.patch('members', existing._id, { agent: { ...existing.agent!, keyId: key._id } });
+    if (existing.agent?.keyId !== key._id) fail('forbidden', `${clean} belongs to another key`);
     return { key, me: existing };
   }
   const id = await ctx.db.insert('members', {
@@ -661,7 +661,13 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     }
     // Runs this device marked running that someone has since cancelled.
     const cancelled = await ctx.db.query('runs').withIndex('by_workspaceId_and_status', (q) => q.eq('workspaceId', me.workspaceId).eq('status', 'cancelled')).order('desc').take(50);
-    return { runs: out, cancelled: cancelled.filter((r) => r.device === device && !r.endedAt).map((r) => r._id) };
+    const ownedCancelled = [];
+    for (const r of cancelled) {
+      if (r.device !== device || r.endedAt) continue;
+      const agent = await ctx.db.get('members', r.agentId);
+      if (agent?.agent?.keyId === key._id) ownedCancelled.push(r._id);
+    }
+    return { runs: out, cancelled: ownedCancelled };
   },
 
   /** Claim a queued run. A transaction: exactly one runner wins. */
@@ -669,11 +675,12 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const id = ctx.db.normalizeId('runs', need(a, 'id'));
     const run = id ? await ctx.db.get('runs', id) : null;
     if (!run || run.workspaceId !== me.workspaceId) fail('not_found', 'No such run');
+    const agent = await ctx.db.get('members', run.agentId);
+    if (agent?.agent?.keyId !== me.agent?.keyId) fail('not_found', 'No such run');
     if (run.status !== 'queued') return { won: false, status: run.status };
     const device = need(a, 'device', 60);
-    const agent = (await ctx.db.get('members', run.agentId))!;
     await ctx.db.patch('runs', run._id, { status: 'running', device, claimedBy: str(a, 'runner', 80), startedAt: Date.now() });
-    await setStatus(ctx, agent, { doing: `running ${run.issueId ? 'an issue' : 'a task'}` });
+    await setStatus(ctx, agent!, { doing: `running ${run.issueId ? 'an issue' : 'a task'}` });
     return { won: true };
   },
 
@@ -681,14 +688,15 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const id = ctx.db.normalizeId('runs', need(a, 'id'));
     const run = id ? await ctx.db.get('runs', id) : null;
     if (!run || run.workspaceId !== me.workspaceId) fail('not_found', 'No such run');
+    const agent = await ctx.db.get('members', run.agentId);
+    if (agent?.agent?.keyId !== me.agent?.keyId || (run.status !== 'running' && run.status !== 'cancelled' && !run.endedAt)) fail('not_found', 'No such run');
     const tail = str(a, 'tail', TAIL_MAX * 2)?.slice(-TAIL_MAX);
     const status = str(a, 'status', 20);
     if (status === 'done' || status === 'failed' || status === 'cancelled') {
       if (run.endedAt) return { status: run.status };
       const final = run.status === 'cancelled' ? 'cancelled' : status;
       await finish(ctx, run, final, typeof a.exit === 'number' ? a.exit : undefined, tail);
-      const agent = (await ctx.db.get('members', run.agentId))!;
-      await setStatus(ctx, agent, { doing: 'idle' });
+      await setStatus(ctx, agent!, { doing: 'idle' });
       return { status: final };
     }
     if (tail !== undefined) await ctx.db.patch('runs', run._id, { tail });

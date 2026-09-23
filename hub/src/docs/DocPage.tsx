@@ -1,12 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router';
 import { formatDistanceToNowStrict } from 'date-fns';
 import { Archive, Copy, Download, MoreHorizontal } from 'lucide-react';
 import { toast } from 'sonner';
-import { useTheme } from '@/lib/theme';
-import { useBlockNoteSync } from '@convex-dev/prosemirror-sync/blocknote';
-import { BlockNoteView } from '@blocknote/shadcn';
 import '@blocknote/core/fonts/inter.css';
 import '@blocknote/shadcn/style.css';
 import { api } from '../../convex/_generated/api';
@@ -16,6 +13,8 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSepara
 import { Empty, PageHeader } from '@/shell/PageHeader';
 import { useProject, useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
+
+const Editor = lazy(() => import('./DocEditor').then((m) => ({ default: m.DocEditor })));
 
 export function DocPage() {
   const { projectId, docId } = useParams();
@@ -142,16 +141,10 @@ export function DocPage() {
           }}
           className="mb-4 w-full bg-transparent px-[54px] text-4xl font-bold tracking-tight outline-none placeholder:text-muted-foreground/50"
         />
-        <Editor docId={doc._id} editable={canEdit} />
+        <Suspense fallback={<p className="px-[54px] text-sm text-muted-foreground">Opening…</p>}>
+          <Editor docId={doc._id} editable={canEdit} />
+        </Suspense>
       </main>
     </div>
   );
-}
-
-function Editor({ docId, editable }: { docId: Id<'docs'>; editable: boolean }) {
-  const sync = useBlockNoteSync(api.prosemirror, docId);
-  const { resolvedTheme } = useTheme();
-  if (sync.isLoading) return <p className="px-[54px] text-sm text-muted-foreground">Opening…</p>;
-  if (!sync.editor) return <p className="px-[54px] text-sm text-muted-foreground">Preparing the page…</p>;
-  return <BlockNoteView editor={sync.editor} editable={editable} theme={resolvedTheme === 'dark' ? 'dark' : 'light'} />;
 }

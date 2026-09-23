@@ -1,5 +1,5 @@
 import { v } from 'convex/values';
-import { mutation, query } from './_generated/server';
+import { internalQuery, mutation, query } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { assertCan, atLeast, fail, memberOf, permsFor, requireMember } from './lib/access';
@@ -20,6 +20,13 @@ async function readable(ctx: QueryCtx, boardId: Id<'boards'>) {
   return atLeast(perms.boards, 'view') ? { board, me, canEdit: atLeast(perms.boards, 'edit') } : null;
 }
 
+/** Kept internal so a preview action can check edit access before fetching a URL. */
+export const canPreview = internalQuery({
+  args: { boardId: v.id('boards') },
+  returns: v.boolean(),
+  handler: async (ctx, { boardId }) => (await readable(ctx, boardId))?.canEdit ?? false,
+});
+
 async function editable(ctx: MutationCtx, boardId: Id<'boards'>) {
   const board = await ctx.db.get('boards', boardId);
   if (!board || board.archived) fail('not_found', 'No such board');
@@ -36,6 +43,7 @@ const meta = v.object({
   updatedAt: v.number(),
   updatedBy: v.string(),
   cards: v.number(),
+  preview: v.array(v.object({ x: v.number(), y: v.number(), w: v.number(), h: v.number(), label: v.string() })),
 });
 
 export const list = query({
@@ -53,12 +61,23 @@ export const list = query({
       const who = await ctx.db.get('members', b.updatedBy);
       let cards = 0;
       let key = '';
+      let preview: { x: number; y: number; w: number; h: number; label: string }[] = [];
       try {
         const parsed = JSON.parse(b.board);
         cards = (parsed.cards ?? []).length;
         key = parsed.id ?? '';
+        preview = (parsed.cards ?? []).slice(0, 24).filter((c: { x?: unknown; y?: unknown }) =>
+          Number.isFinite(c.x) && Number.isFinite(c.y)).map((c: {
+            x: number; y: number; width?: { value?: number }; height?: { value?: number };
+            components?: { text?: string; title?: string }[];
+          }) => ({
+            x: c.x, y: c.y,
+            w: Math.max(100, Math.min(760, c.width?.value ?? 380)),
+            h: Math.max(80, Math.min(500, c.height?.value ?? 180)),
+            label: (c.components?.[0]?.text ?? c.components?.[0]?.title ?? '').slice(0, 36),
+          }));
       } catch { /* a board mid-migration */ }
-      out.push({ _id: b._id, key, name: b.name, theme: b.theme, updatedAt: b.updatedAt, updatedBy: who?.name ?? 'someone', cards });
+      out.push({ _id: b._id, key, name: b.name, theme: b.theme, updatedAt: b.updatedAt, updatedBy: who?.name ?? 'someone', cards, preview });
     }
     out.sort((a, b) => b.updatedAt - a.updatedAt);
     return { boards: out, canEdit: atLeast(perms.boards, 'edit') };

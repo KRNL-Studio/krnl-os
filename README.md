@@ -26,6 +26,16 @@ API) with sign-in by [WorkOS AuthKit](https://workos.com/docs/authkit). The web
 app is React, TypeScript and shadcn/ui, hosted on Vercel or anywhere that serves
 a static site.
 
+## Screenshots
+
+**Board canvas** — arrange ideas as cards, connect them, and present the result.
+
+![Atlas board canvas](docs/screenshots/canvas.jpg)
+
+**Board library** — previews show the cards in each board.
+
+![Atlas board library](docs/screenshots/boards.jpg)
+
 ## Run your own
 
 You need Node 20+ and a free Convex account.

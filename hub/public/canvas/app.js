@@ -1328,6 +1328,7 @@ function componentHTML(k, selected, selectedId, editable = false) {
       return `<div ${attr}>${grip}</div>`;
     case 'link':
       return `<div ${attr} data-openurl="${esc(k.url || '')}">
+        ${k.image ? `<img class="linkimage" src="${attrEsc(k.image)}" alt="">` : ''}
         <div class="fav"></div>
         <div class="linkbody"><b>${esc(k.title)}</b>${k.description ? `<em>${esc(k.description.slice(0, 120))}</em>` : ''}<span>${esc(k.host)}</span></div>
         ${grip}</div>`;
