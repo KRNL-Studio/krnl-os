@@ -4,11 +4,13 @@
     "dev": {
       "configure": {
         "redirectUris": [
-          "http://localhost:5173/callback"
+          "http://localhost:5173/callback",
+          "https://wry-toad-365.convex.site/callback"
         ],
         "appHomepageUrl": "http://localhost:5173",
         "corsOrigins": [
-          "http://localhost:5173"
+          "http://localhost:5173",
+          "https://wry-toad-365.convex.site"
         ]
       },
       "localEnvVars": {

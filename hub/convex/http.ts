@@ -1,7 +1,8 @@
 import { httpRouter } from 'convex/server';
+import { registerStaticRoutes } from '@convex-dev/static-hosting';
 import { ConvexError } from 'convex/values';
 import { httpAction } from './_generated/server';
-import { internal } from './_generated/api';
+import { components, internal } from './_generated/api';
 import { sha256 } from './keys';
 
 const http = httpRouter();
@@ -64,5 +65,8 @@ http.route({
     }
   }),
 });
+
+// Everything else is the web app, with the SPA fallback to index.html.
+registerStaticRoutes(http, components.staticHosting);
 
 export default http;
