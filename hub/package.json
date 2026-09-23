@@ -1,17 +1,8 @@
 {
-  "name": "hub",
+  "name": "atlas-hub",
   "private": true,
-  "version": "0.0.0",
+  "version": "0.1.0",
   "type": "module",
-  "license": "MIT",
-  "homepage": "https://github.com/workos/template-convex-react-vite-authkit/#readme",
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/workos/template-convex-react-vite-authkit.git"
-  },
-  "bugs": {
-    "url": "https://github.com/workos/template-convex-react-vite-authkit/issues"
-  },
   "scripts": {
     "dev": "convex dev --start 'vite --open'",
     "typecheck": "tsc -b",

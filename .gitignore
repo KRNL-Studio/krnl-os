@@ -1,7 +1,7 @@
-design/perf/webkit-run
+legacy/design/perf/webkit-run
 *.dSYM
 node_modules/
 .DS_Store
-app/build/
-app/build.noindex/
-share/.dev/
+legacy/app/build/
+legacy/app/build.noindex/
+legacy/share/.dev/

@@ -20,7 +20,7 @@ if (!workspaceId) {
 }
 const library = path.resolve((libraryArg || '~/Atlas').replace(/^~/, os.homedir()));
 const require = createRequire(import.meta.url);
-const W = require(path.resolve(path.dirname(new URL(import.meta.url).pathname), '../../app/web/work-core.js'));
+const W = require(path.resolve(path.dirname(new URL(import.meta.url).pathname), '../../legacy/app/web/work-core.js'));
 const state = W.replay(fs.readFileSync(path.join(library, '.workspace', 'log.jsonl'), 'utf8'));
 
 const payload = {
