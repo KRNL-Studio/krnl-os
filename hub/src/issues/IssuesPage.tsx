@@ -222,7 +222,7 @@ function ListView({
           </section>
         );
       })}
-      <p className="px-3 py-3 text-xs text-muted-foreground">
+      <p className="hidden px-3 py-3 text-xs text-muted-foreground md:block">
         <Kbd>J</Kbd> <Kbd>K</Kbd> move · <Kbd>Enter</Kbd> open · <Kbd>C</Kbd> new · <Kbd>/</Kbd> filter
       </p>
     </div>

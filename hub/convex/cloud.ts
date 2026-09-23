@@ -177,7 +177,7 @@ export const respond = internalAction({
         ok: false,
         answered: false,
         rootId: a.rootId,
-        note: `I need a ${turn.provider === 'openai' ? 'OpenAI' : 'Anthropic'} API key before I can work. An owner can add one in Settings → Agents.`,
+        note: `I need an ${turn.provider === 'openai' ? 'OpenAI' : 'Anthropic'} API key before I can work. An owner can add one in Settings → Agents.`,
       });
       return null;
     }

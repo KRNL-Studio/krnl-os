@@ -156,7 +156,9 @@ function Thread({ rootId, canPost }: { rootId: Id<'messages'>; canPost: boolean 
   const send = useMutation(api.messages.send);
   const [editing, setEditing] = useState<Id<'messages'> | null>(null);
   const end = useRef<HTMLDivElement>(null);
-  useEffect(() => end.current?.scrollIntoView({ block: 'end' }), [t?.replies.length]);
+  useEffect(() => {
+    end.current?.scrollIntoView({ block: 'end' });
+  }, [t?.replies.length]);
   if (t === undefined) return <p className="p-4 text-sm text-muted-foreground">Loading…</p>;
   if (t === null) return <p className="p-4 text-sm text-muted-foreground">This thread is gone.</p>;
   return (

@@ -187,7 +187,7 @@ export const Composer = forwardRef<
             <CircleHelp /> {question ? 'Needs reply' : 'Ask'}
           </Button>
         )}
-        <span className="ml-auto hidden text-xs text-muted-foreground sm:inline">
+        <span className="ml-auto hidden text-xs text-muted-foreground md:inline">
           <kbd className="font-sans">Enter</kbd> to send · <kbd className="font-sans">Shift+Enter</kbd> new line · <kbd className="font-sans">@</kbd> mention
         </span>
         {onCancel && (

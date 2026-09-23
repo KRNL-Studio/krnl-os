@@ -49,6 +49,24 @@ export function DocPage() {
     );
 
   const { doc, canEdit } = data;
+  if (doc.archived) {
+    return (
+      <>
+        <PageHeader title={doc.title} />
+        <Empty
+          title="This doc is archived"
+          action={
+            <div className="flex gap-2">
+              {canEdit && <Button onClick={() => void update({ docId: doc._id, archived: false })}>Restore it</Button>}
+              <Button variant="outline" render={<Link to={back} />}>Back to docs</Button>
+            </div>
+          }
+        >
+          It is out of the list, and nobody can edit it until it is restored.
+        </Empty>
+      </>
+    );
+  }
   const saveTitle = () => {
     const t = title.trim() || 'Untitled';
     if (t !== doc.title) void update({ docId: doc._id, title: t }).catch((e) => toast.error(errorText(e)));

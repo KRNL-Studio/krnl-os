@@ -12,7 +12,7 @@ export function PageHeader({ title, children, crumbs }: { title: React.ReactNode
       <SidebarTrigger className="md:hidden" aria-label="Open navigation" />
       <Separator orientation="vertical" className="mr-1 h-4 md:hidden" />
       <div className="flex min-w-0 flex-1 items-center gap-1.5 text-sm">
-        {crumbs && <span className="flex shrink-0 items-center gap-1.5 text-muted-foreground">{crumbs}<span aria-hidden>/</span></span>}
+        {crumbs && <span className="hidden shrink-0 items-center gap-1.5 text-muted-foreground sm:flex">{crumbs}<span aria-hidden>/</span></span>}
         <h1 className="truncate font-medium">{title}</h1>
       </div>
       <div className="flex shrink-0 items-center gap-1.5">
