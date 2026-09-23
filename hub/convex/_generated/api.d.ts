@@ -32,6 +32,7 @@ import type * as projects from "../projects.js";
 import type * as prosemirror from "../prosemirror.js";
 import type * as rooms from "../rooms.js";
 import type * as runs from "../runs.js";
+import type * as search from "../search.js";
 import type * as secrets from "../secrets.js";
 import type * as users from "../users.js";
 import type * as workspaces from "../workspaces.js";
@@ -67,6 +68,7 @@ declare const fullApi: ApiFromModules<{
   prosemirror: typeof prosemirror;
   rooms: typeof rooms;
   runs: typeof runs;
+  search: typeof search;
   secrets: typeof secrets;
   users: typeof users;
   workspaces: typeof workspaces;

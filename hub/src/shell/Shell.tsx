@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { NavLink, Outlet, useLocation, useNavigate, useParams } from 'react-router';
 import { useAuth } from '@workos-inc/authkit-react';
@@ -57,7 +57,7 @@ import {
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { Kbd } from '@/components/ui/kbd';
 import { Loading } from './Loading';
-import { WorkspaceContext, isAdmin, atLeast, type WorkspaceData } from './workspace';
+import { WorkspaceContext, isAdmin, atLeast, type WorkspaceData, ShellActions, useShellActions } from './workspace';
 import { CommandMenu } from './CommandMenu';
 import { NewProjectDialog } from './NewProjectDialog';
 import { InviteDialog } from './InviteDialog';
@@ -80,25 +80,17 @@ export function Shell() {
   if (!data) return <Loading />;
   return (
     <WorkspaceContext.Provider value={data}>
-      <SidebarProvider>
-        <AppSidebar data={data} />
-        <SidebarInset className="min-w-0">
-          <Outlet />
-        </SidebarInset>
-      </SidebarProvider>
+      <ShellFrame data={data} />
     </WorkspaceContext.Provider>
   );
 }
 
-function AppSidebar({ data }: { data: WorkspaceData }) {
-  const base = `/w/${data.workspace._id}`;
+/* The palette and the dialogs live here, not in the sidebar: on a phone the
+   sidebar is not mounted until it is opened, and ⌘K has to work regardless. */
+function ShellFrame({ data }: { data: WorkspaceData }) {
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [newProject, setNewProject] = useState(false);
   const [invite, setInvite] = useState(false);
-  const inboxCount = useQuery(api.inbox.unreadCount, { workspaceId: data.workspace._id }) ?? 0;
-  const general = data.channels.find((c) => !c.projectId);
-  const canCreateProject = data.me.role !== 'guest';
-
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
@@ -109,6 +101,31 @@ function AppSidebar({ data }: { data: WorkspaceData }) {
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
   }, []);
+  const actions = useMemo(
+    () => ({ openPalette: () => setPaletteOpen(true), newProject: () => setNewProject(true), invite: () => setInvite(true) }),
+    [],
+  );
+  return (
+    <ShellActions.Provider value={actions}>
+      <SidebarProvider>
+        <AppSidebar data={data} />
+        <SidebarInset className="min-w-0">
+          <Outlet />
+        </SidebarInset>
+      </SidebarProvider>
+      <CommandMenu open={paletteOpen} onOpenChange={setPaletteOpen} onNewProject={() => setNewProject(true)} onInvite={() => setInvite(true)} />
+      <NewProjectDialog open={newProject} onOpenChange={setNewProject} />
+      <InviteDialog open={invite} onOpenChange={setInvite} />
+    </ShellActions.Provider>
+  );
+}
+
+function AppSidebar({ data }: { data: WorkspaceData }) {
+  const base = `/w/${data.workspace._id}`;
+  const { openPalette, newProject: openNewProject, invite: openInvite } = useShellActions();
+  const inboxCount = useQuery(api.inbox.unreadCount, { workspaceId: data.workspace._id }) ?? 0;
+  const general = data.channels.find((c) => !c.projectId);
+  const canCreateProject = data.me.role !== 'guest';
 
   return (
     <Sidebar collapsible="offcanvas" aria-label="Workspace navigation">
@@ -116,7 +133,7 @@ function AppSidebar({ data }: { data: WorkspaceData }) {
         <WorkspaceSwitcher data={data} />
         <button
           type="button"
-          onClick={() => setPaletteOpen(true)}
+          onClick={openPalette}
           className="flex h-8 w-full items-center gap-2 rounded-md border bg-background px-2 text-sm text-muted-foreground hover:bg-muted"
         >
           <Search className="size-4" aria-hidden />
@@ -140,7 +157,7 @@ function AppSidebar({ data }: { data: WorkspaceData }) {
         <SidebarGroup>
           <SidebarGroupLabel>Projects</SidebarGroupLabel>
           {canCreateProject && (
-            <SidebarGroupAction title="New project" aria-label="New project" onClick={() => setNewProject(true)}>
+            <SidebarGroupAction title="New project" aria-label="New project" onClick={openNewProject}>
               <Plus />
             </SidebarGroupAction>
           )}
@@ -165,7 +182,7 @@ function AppSidebar({ data }: { data: WorkspaceData }) {
         <SidebarMenu>
           {isAdmin(data) && (
             <SidebarMenuItem>
-              <SidebarMenuButton onClick={() => setInvite(true)}>
+              <SidebarMenuButton onClick={openInvite}>
                 <UserPlus aria-hidden /> Invite people or agents
               </SidebarMenuButton>
             </SidebarMenuItem>
@@ -176,9 +193,6 @@ function AppSidebar({ data }: { data: WorkspaceData }) {
         </SidebarMenu>
       </SidebarFooter>
 
-      <CommandMenu open={paletteOpen} onOpenChange={setPaletteOpen} onNewProject={() => setNewProject(true)} onInvite={() => setInvite(true)} />
-      <NewProjectDialog open={newProject} onOpenChange={setNewProject} />
-      <InviteDialog open={invite} onOpenChange={setInvite} />
     </Sidebar>
   );
 }

@@ -1,6 +1,9 @@
+import { useEffect, useState } from 'react';
+import { useQuery } from 'convex/react';
 import { useNavigate } from 'react-router';
+import { api } from '../../convex/_generated/api';
 import { useTheme } from '@/lib/theme';
-import { Bot, CircleDot, FileText, Hash, Inbox, KeyRound, Moon, Plus, Settings, Sun, UserPlus, Waypoints } from 'lucide-react';
+import { Bot, CircleDot, FileText, Hash, Inbox, KeyRound, MessageSquare, Moon, Plus, Settings, Sun, UserPlus, Waypoints } from 'lucide-react';
 import {
   Command,
   CommandDialog,
@@ -29,6 +32,27 @@ export function CommandMenu({
   const navigate = useNavigate();
   const { resolvedTheme, setTheme } = useTheme();
   const base = `/w/${w.workspace._id}`;
+  const [q, setQ] = useState('');
+  const [debounced, setDebounced] = useState('');
+  useEffect(() => {
+    const t = setTimeout(() => setDebounced(q), 150);
+    return () => clearTimeout(t);
+  }, [q]);
+  useEffect(() => {
+    if (!open) setQ('');
+  }, [open]);
+  const hits = useQuery(api.search.all, debounced.trim().length >= 2 ? { workspaceId: w.workspace._id, q: debounced } : 'skip') ?? [];
+  const ICON = { issue: CircleDot, doc: FileText, board: Waypoints, message: MessageSquare } as const;
+  const hrefOf = (h: (typeof hits)[number]) =>
+    h.kind === 'issue'
+      ? `${base}/p/${h.projectId}/issues/${h.id}`
+      : h.kind === 'doc'
+        ? `${base}/p/${h.projectId}/docs/${h.id}`
+        : h.kind === 'board'
+          ? `${base}/p/${h.projectId}/boards/${h.id}`
+          : h.projectId
+            ? `${base}/p/${h.projectId}/chat/${h.channelId}?m=${h.threadId}`
+            : `${base}/chat/${h.channelId}?m=${h.threadId}`;
   const run = (fn: () => void) => () => {
     onOpenChange(false);
     fn();
@@ -36,9 +60,23 @@ export function CommandMenu({
   return (
     <CommandDialog open={open} onOpenChange={onOpenChange} title="Search and commands" description="Jump anywhere or run a command">
       <Command>
-        <CommandInput placeholder="Search projects, pages and commands…" />
+        <CommandInput autoFocus placeholder="Search issues, docs, chat, boards and commands…" value={q} onValueChange={setQ} />
         <CommandList>
           <CommandEmpty>Nothing matches.</CommandEmpty>
+          {hits.length > 0 && (
+            <CommandGroup heading="Results">
+              {hits.map((h) => {
+                const Icon = ICON[h.kind];
+                return (
+                  <CommandItem key={h.kind + h.id} value={`${q} ${h.kind} ${h.title} ${h.id}`} onSelect={run(() => navigate(hrefOf(h)))}>
+                    <Icon />
+                    <span className="min-w-0 flex-1 truncate">{h.title}</span>
+                    <span className="shrink-0 text-xs text-muted-foreground">{h.sub}</span>
+                  </CommandItem>
+                );
+              })}
+            </CommandGroup>
+          )}
           <CommandGroup heading="Go to">
             <CommandItem onSelect={run(() => navigate(`${base}/inbox`))}><Inbox /> Inbox</CommandItem>
             <CommandItem onSelect={run(() => navigate(`${base}/my-issues`))}><CircleDot /> My issues</CommandItem>
