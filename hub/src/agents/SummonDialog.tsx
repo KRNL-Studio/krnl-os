@@ -1,0 +1,102 @@
+import { useMemo, useState } from 'react';
+import { useMutation, useQuery } from 'convex/react';
+import { toast } from 'sonner';
+import { api } from '../../convex/_generated/api';
+import type { Id } from '../../convex/_generated/dataModel';
+import { Button } from '@/components/ui/button';
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { Label } from '@/components/ui/label';
+import { Textarea } from '@/components/ui/textarea';
+import { NativeSelect } from '@/components/NativeSelect';
+import { useWorkspace } from '@/shell/workspace';
+import { errorText } from '@/lib/errors';
+import { agentState } from './AgentsPage';
+
+/** Start a local agent on its device with a prompt. Cloud agents are mentioned instead. */
+export function SummonDialog({
+  agentId,
+  issueId,
+  projectId,
+  defaultPrompt = '',
+  onClose,
+}: {
+  agentId?: Id<'members'>;
+  issueId?: Id<'issues'>;
+  projectId?: Id<'projects'>;
+  defaultPrompt?: string;
+  onClose: () => void;
+}) {
+  const w = useWorkspace();
+  const members = useQuery(api.members.list, { workspaceId: w.workspace._id });
+  const start = useMutation(api.runs.start);
+  const now = Date.now();
+  const startable = useMemo(
+    () => (members ?? []).filter((m) => m.member.kind === 'agent' && m.member.agent?.runtime !== 'cloud' && agentState(m, now).summonable),
+    [members, now],
+  );
+  const [who, setWho] = useState<string>(agentId ?? '');
+  const [project, setProject] = useState<string>(projectId ?? '');
+  const [prompt, setPrompt] = useState(defaultPrompt);
+  const chosen = who || startable[0]?.member._id || '';
+
+  return (
+    <Dialog open onOpenChange={(o) => !o && onClose()}>
+      <DialogContent className="sm:max-w-lg">
+        <DialogHeader>
+          <DialogTitle>Start a run</DialogTitle>
+          <DialogDescription>The agent starts on its device, works, and reports back in chat. You can stop it from the Agents page.</DialogDescription>
+        </DialogHeader>
+        {members && !startable.length ? (
+          <p className="py-4 text-sm text-muted-foreground">No agent can be started right now. Connect a device and turn its runner on (Agents → Connect a device).</p>
+        ) : (
+          <div className="space-y-4 py-2">
+            <div className="grid grid-cols-2 gap-3">
+              <div className="space-y-2">
+                <Label htmlFor="run-agent">Agent</Label>
+                <NativeSelect
+                  id="run-agent"
+                  className="w-full"
+                  value={chosen}
+                  onChange={setWho}
+                  options={startable.map((m) => ({ value: m.member._id, label: `${m.member.name}${agentState(m, now).online ? '' : ' (offline: runs when back)'}` }))}
+                />
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="run-project">Project</Label>
+                <NativeSelect
+                  id="run-project"
+                  className="w-full"
+                  value={project}
+                  onChange={setProject}
+                  disabled={!!issueId}
+                  options={[{ value: '', label: 'None' }, ...w.projects.map((p) => ({ value: p.project._id, label: p.project.name }))]}
+                />
+              </div>
+            </div>
+            <div className="space-y-2">
+              <Label htmlFor="run-prompt">What should it do?</Label>
+              <Textarea id="run-prompt" rows={6} value={prompt} onChange={(e) => setPrompt(e.target.value)} autoFocus placeholder="e.g. Read the Vale launch brief and draft the landing page copy as a doc." />
+            </div>
+          </div>
+        )}
+        <DialogFooter>
+          <Button variant="ghost" onClick={onClose}>Cancel</Button>
+          <Button
+            disabled={!chosen || !prompt.trim()}
+            onClick={async () => {
+              try {
+                await start({ agentId: chosen as Id<'members'>, prompt, issueId, projectId: (project || undefined) as Id<'projects'> | undefined });
+                toast.success('Run queued');
+                onClose();
+              } catch (e) {
+                toast.error(errorText(e));
+              }
+            }}
+          >
+            Start
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}

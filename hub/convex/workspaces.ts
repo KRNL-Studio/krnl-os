@@ -1,0 +1,130 @@
+import { v } from 'convex/values';
+import { mutation, query } from './_generated/server';
+import schema from './schema';
+import {
+  fail,
+  isAdmin,
+  memberOf,
+  permsFor,
+  requireMember,
+  requireUser,
+  visibleProjectIds,
+  currentUser,
+} from './lib/access';
+import { pickColor } from './lib/colors';
+import { perms as permsV } from './schema';
+
+export const create = mutation({
+  args: { name: v.string() },
+  returns: v.id('workspaces'),
+  handler: async (ctx, { name }) => {
+    const user = await requireUser(ctx);
+    const clean = name.trim().slice(0, 60);
+    if (!clean) fail('bad_request', 'Give the workspace a name');
+    const workspaceId = await ctx.db.insert('workspaces', { name: clean, color: pickColor(clean), createdBy: user._id });
+    await ctx.db.insert('members', { workspaceId, kind: 'human', userId: user._id, name: user.name, role: 'owner' });
+    await ctx.db.insert('channels', { workspaceId, name: 'general', topic: 'Everyone in the workspace' });
+    await ctx.db.patch('users', user._id, { lastWorkspaceId: workspaceId });
+    return workspaceId;
+  },
+});
+
+/** Every workspace the signed-in user is in, for the switcher. */
+export const mine = query({
+  args: {},
+  returns: v.array(
+    v.object({
+      _id: v.id('workspaces'),
+      name: v.string(),
+      color: v.string(),
+      role: schema.tables.members.validator.fields.role,
+    }),
+  ),
+  handler: async (ctx) => {
+    const user = await currentUser(ctx);
+    if (!user) return [];
+    const rows = await ctx.db
+      .query('members')
+      .withIndex('by_userId_and_workspaceId', (q) => q.eq('userId', user._id))
+      .take(100);
+    const out = [];
+    for (const m of rows) {
+      if (m.removed) continue;
+      const w = await ctx.db.get('workspaces', m.workspaceId);
+      if (w) out.push({ _id: w._id, name: w.name, color: w.color, role: m.role });
+    }
+    return out;
+  },
+});
+
+/** Everything the shell needs to draw a workspace: who I am here, what I can
+ *  do, and the rooms I can see. */
+export const get = query({
+  args: { workspaceId: v.id('workspaces') },
+  returns: v.union(
+    v.null(),
+    v.object({
+      workspace: schema.doc('workspaces'),
+      me: schema.doc('members'),
+      perms: permsV,
+      projects: v.array(v.object({ project: schema.doc('projects'), perms: permsV })),
+      channels: v.array(schema.doc('channels')),
+    }),
+  ),
+  handler: async (ctx, { workspaceId }) => {
+    const me = await memberOf(ctx, workspaceId);
+    if (!me) return null;
+    const workspace = await ctx.db.get('workspaces', workspaceId);
+    if (!workspace) return null;
+    const visible = await visibleProjectIds(ctx, me);
+    const all = await ctx.db
+      .query('projects')
+      .withIndex('by_workspaceId_and_order', (q) => q.eq('workspaceId', workspaceId))
+      .take(500);
+    const projects = [];
+    for (const p of all) {
+      if (visible !== 'all' && !visible.has(p._id)) continue;
+      projects.push({ project: p, perms: await permsFor(ctx, me, p._id) });
+    }
+    const wide = await permsFor(ctx, me);
+    const channels = [];
+    const rows = await ctx.db
+      .query('channels')
+      .withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', workspaceId))
+      .take(1000);
+    for (const c of rows) {
+      const p = c.projectId ? projects.find((x) => x.project._id === c.projectId)?.perms : wide;
+      if (p && p.chat !== 'none') channels.push(c);
+    }
+    return { workspace, me, perms: wide, projects, channels };
+  },
+});
+
+export const update = mutation({
+  args: { workspaceId: v.id('workspaces'), name: v.optional(v.string()), color: v.optional(v.string()) },
+  returns: v.null(),
+  handler: async (ctx, { workspaceId, name, color }) => {
+    const me = await requireMember(ctx, workspaceId);
+    if (!isAdmin(me)) fail('forbidden', 'Only an owner or admin can change the workspace');
+    const patch: { name?: string; color?: string } = {};
+    if (name !== undefined) {
+      const clean = name.trim().slice(0, 60);
+      if (!clean) fail('bad_request', 'Name cannot be empty');
+      patch.name = clean;
+    }
+    if (color !== undefined) patch.color = color;
+    await ctx.db.patch('workspaces', workspaceId, patch);
+    return null;
+  },
+});
+
+/** Remember where the user was, so the app reopens there. */
+export const visit = mutation({
+  args: { workspaceId: v.id('workspaces') },
+  returns: v.null(),
+  handler: async (ctx, { workspaceId }) => {
+    const me = await requireMember(ctx, workspaceId);
+    if (me.userId) await ctx.db.patch('users', me.userId, { lastWorkspaceId: workspaceId });
+    return null;
+  },
+});

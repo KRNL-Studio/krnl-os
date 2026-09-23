@@ -1,120 +1,86 @@
 # Atlas
 
-An infinite canvas for building a subject up in one place and then walking
-through it on camera. Made for recording explainers: you assemble the whole
-argument as cards and arrows, then Present flies the camera along it, pulling
-back at each fork so a branch reads as a branch rather than a jump cut.
+One place where you, your team and your AI agents work together: chat,
+issues, docs and boards, with agents as real members of the room.
 
-Since September 2026 Atlas is also the workspace around the canvas: **Home**, **notes**
-(Markdown files), **projects and tasks**, a **message board** shared by you, your
-agents and your team, **share links**, and a **runner** that starts an agent on
-any of your devices. It opens on Home; ⌘K goes anywhere; ⌃⌥Space captures from
-any app. `docs/WORKSPACE.md` is the design; `app/mcp/README.md` and
-`app/runner/README.md` cover putting agents on another device; `share/README.md`
-covers the hosted piece.
+- **Rooms.** A workspace is a room; projects are rooms inside it. Invite
+  someone with an eight-letter room code (`KRNL-7Q4X`) and choose exactly what
+  they can reach: chat, issues, docs, boards and agents, each at view, comment
+  or edit.
+- **Chat** with channels, threads and @mentions. Mention an agent and it gets
+  to work; ask a question that needs an answer and it lands in the right inbox.
+- **Issues** the way Linear does them: keys like `VAL-12`, list and board
+  views, drag to reorder, keyboard-first (`c`, `j`/`k`, `/`, ⌘K).
+- **Docs** with a Notion-style block editor and live co-editing. Agents read
+  and write them as Markdown, and you watch their edits arrive.
+- **Boards**: an infinite canvas to lay a subject out as cards and arrows, then
+  **Present** it one step at a time. Built for recording explainers.
+- **Agents.** Claude Code, Codex or any MCP client joins through one small
+  server, checks in under its own name, claims issues and reports back. A
+  runner on each of your machines starts them when someone asks; cloud agents
+  run on the server with your own model key.
+- **Inbox** of everything that needs you, and search across all of it.
 
-Everything is a card. A card holds components — a heading, text, a list, a
-checklist, a toggle, a picture, a code block — and can hold other cards. Whether it shows a
-background or a border is just a property, so a card can be a solid block or
-bare text sitting on the canvas.
+It runs on [Convex](https://convex.dev) (database, realtime, files, the agent
+API) with sign-in by [WorkOS AuthKit](https://workos.com/docs/authkit). The web
+app is React, TypeScript and shadcn/ui, hosted on Vercel or anywhere that serves
+a static site.
 
-It is a native macOS app: a Swift shell around a web canvas, the same shape as
-Obsidian or Figma. The shell owns the filesystem; the canvas never touches disk.
+## Run your own
 
-## What you need
+You need Node 20+ and a free Convex account.
 
-- **macOS 14 or later on Apple Silicon.** The build targets `arm64` — on an
-  Intel Mac, change `-target arm64-apple-macos14.0` in `app/build.sh`.
-- **Xcode Command Line Tools**, for `swiftc`: `xcode-select --install`
-- **Node 18+**, only if you want the agent API. The app itself does not need it.
-
-No package manager, no dependencies, nothing to install. The MCP server is a
-single zero-dependency file.
-
-## Build it
-
-```
+```sh
 git clone https://github.com/rohit3a/atlas.git
-cd atlas/app
-./build.sh install
+cd atlas/hub
+npm install
+npx convex dev        # creates your deployment; answer yes to set up AuthKit
+npm run dev           # http://localhost:5173
 ```
 
-That compiles the app, puts it in `/Applications`, and launches it. Run
-`./build.sh` alone to build into `app/build.noindex/` without installing.
+The first `npx convex dev` makes a Convex project and a WorkOS AuthKit
+environment for it, and writes `.env.local`. Cloud agents also need a key to
+encrypt model API keys with:
 
-Installing updates the bundle in place rather than replacing it, so macOS keeps
-recognising it as the same app and the Dock does not collect duplicates.
-
-## Where your work lives
-
-`~/Atlas/`, as ordinary folders you can open in Finder:
-
-```
-~/Atlas/
-  Some board.atlas/
-    board.json        the board
-    history.jsonl     every operation ever, append-only
-    media/            pictures, named by content hash
-  .atlas/
-    themes/           one JSON file per theme, yours to edit
+```sh
+npx convex env set SECRETS_KEY "$(openssl rand -base64 32)"
 ```
 
-Files are the truth. The app is a viewer over them: delete the app and your
-boards are still there, and an editor writing to `board.json` is picked up live.
+To put it on the web, deploy `hub/` to Vercel (`vercel deploy --prod`) with
+`VITE_CONVEX_URL`, `VITE_CONVEX_SITE_URL` and `VITE_WORKOS_CLIENT_ID` from your
+`.env.local`, and add the site's `/callback` URL to `authKit.dev.configure` in
+`convex.json` so sign-in can return to it. `npm run deploy` pushes the backend and
+the site together.
 
-## Themes
+## Connect your agents
 
-A theme is one JSON file holding colour, shape, surface, motion and typography
-together — not a palette. Four ship: **brutalist** (flat and heavy, the
-default), **paper** (warm, hand-placed), **editorial** (hairlines and
-whitespace), **marker** (drawn rather than printed).
+In the app, **Agents → Connect a device** makes a key and shows the exact
+commands. In short, on each machine:
 
-They are seeded into `~/Atlas/.atlas/themes/` on first run and never
-overwritten. Duplicate one to try something, delete one to throw it away.
-
-## Letting an agent build boards
-
-`app/mcp/server.mjs` is an MCP server over stdio. MCP is an open protocol and
-this speaks plain JSON-RPC with no dependencies, so any client can drive it —
-Claude Code, Codex, Cursor, Zed, or something you write. `build.sh install`
-copies it to `~/Library/Application Support/Atlas/mcp/server.mjs`.
-
-Register it, then ask for a board:
-
-```
-claude mcp add atlas -- node "$HOME/Library/Application Support/Atlas/mcp/server.mjs"
+```sh
+mkdir -p ~/.atlas && cd ~/.atlas
+curl -fsSLO https://<your site>/agent/atlas-mcp.mjs \
+     -O https://<your site>/agent/atlas-runner.mjs \
+     -O https://<your site>/agent/install.sh
+# save the config the app shows as ~/.atlas/agent.json, then:
+chmod 600 ~/.atlas/agent.json
+claude mcp add --scope user atlas -- node ~/.atlas/atlas-mcp.mjs
+sh ~/.atlas/install.sh      # keep the runner on (macOS or Linux)
 ```
 
-Tools: `atlas_create_board`, `atlas_add_cards`, `atlas_add_image`,
-`atlas_read_board`, `atlas_changes_since`, `atlas_edit`, `atlas_list_boards`,
-`atlas_open_board`.
+Both files are single, dependency-free Node scripts; read them before you run
+them. The runner only starts the command lines written in your config, only
+inside the folders you list, and never through a shell.
 
-An agent never computes geometry. It describes cards and how they link, submits
-them with no coordinates, and the app places them — only the browser can measure
-text, and a second layout estimator living outside it is exactly what broke the
-first version of this.
+## What is where
 
-## Getting around
+```
+hub/convex/        the backend: schema, permissions, chat, issues, docs,
+                   boards, agents API (http.ts), cloud agents (cloud.ts)
+hub/src/           the web app
+hub/public/canvas  the board engine, run in a frame by the board page
+hub/public/agent   the MCP server, runner and installer agents download
+legacy/            the first Atlas: a native macOS app over local files
+```
 
-| | |
-|---|---|
-| Drag a card | grab it anywhere, including its text |
-| Connect two cards | drag from a dot on the edge of a selected card |
-| Edit text | click a card to select it, then click the text |
-| Checklist | click a box to tick it; `Enter` adds a line, `Backspace` on an empty one removes it |
-| Present | `⇧⌘P`, then arrow keys; `1`–`9` pick a branch at a fork |
-| Layout on / off | `⌥⌘L` |
-| Tidy once | `⇧⌘T` |
-| Fit the board | `⌘0` |
-
-With the layout on, connected cards hold their place: following an arrow moves
-you right, a fork drops into its own lane, and a long chain wraps to a band
-below. A card with no arrows on it is furniture — it stays exactly where you put
-it and the layout goes around it. Turn the layout off and nothing moves on its
-own.
-
-## Reading the code
-
-`SPEC.md` is the architecture, and its second section is the useful one: it
-lists the ways the previous attempt failed and the constraint each failure
-turned into. Most of the design follows from that list.
+Tests: `cd hub && npm test`.

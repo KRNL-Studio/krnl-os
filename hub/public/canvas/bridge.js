@@ -1,0 +1,41 @@
+/*
+ * The canvas runs in a frame inside the hub. It never talks to the server
+ * itself: everything goes to the page around it, which owns the Convex
+ * connection, permissions and navigation. Calls are request/reply over
+ * postMessage; the page also pushes (remote ops, media, commands).
+ */
+(() => {
+  const pending = new Map();
+  let seq = 0;
+  const handlers = {};
+
+  addEventListener('message', (e) => {
+    if (e.source !== parent || e.origin !== location.origin) return;
+    const m = e.data;
+    if (!m || m.atlas !== 1) return;
+    if (m.type === 'reply') {
+      const p = pending.get(m.id);
+      if (!p) return;
+      pending.delete(m.id);
+      m.ok ? p.resolve(m.value) : p.reject(new Error(m.error || 'failed'));
+    } else if (m.type === 'push' && handlers[m.name]) {
+      handlers[m.name](m.value);
+    }
+  });
+
+  window.Bridge = {
+    call(method, params) {
+      const id = ++seq;
+      return new Promise((resolve, reject) => {
+        pending.set(id, { resolve, reject });
+        parent.postMessage({ atlas: 1, type: 'call', id, method, params: params ?? {} }, location.origin);
+      });
+    },
+    tell(name, value) {
+      parent.postMessage({ atlas: 1, type: 'tell', name, value }, location.origin);
+    },
+    on(name, fn) {
+      handlers[name] = fn;
+    },
+  };
+})();

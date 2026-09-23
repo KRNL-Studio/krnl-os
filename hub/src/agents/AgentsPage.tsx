@@ -1,0 +1,180 @@
+import { useMemo, useState } from 'react';
+import { useMutation, useQuery } from 'convex/react';
+import { useSearchParams } from 'react-router';
+import { formatDistanceToNowStrict } from 'date-fns';
+import { Cloud, Laptop, Play, Square, Terminal } from 'lucide-react';
+import { toast } from 'sonner';
+import type { FunctionReturnType } from 'convex/server';
+import { api } from '../../convex/_generated/api';
+import type { Id } from '../../convex/_generated/dataModel';
+import { Button } from '@/components/ui/button';
+import { Badge } from '@/components/ui/badge';
+import { Empty, PageHeader } from '@/shell/PageHeader';
+import { Avatar } from '@/shell/Avatar';
+import { atLeast, isAdmin, useWorkspace } from '@/shell/workspace';
+import { errorText } from '@/lib/errors';
+import { cn } from '@/lib/utils';
+import { SummonDialog } from './SummonDialog';
+import { ConnectDevice } from './ConnectDevice';
+import { NewCloudAgent } from './NewCloudAgent';
+
+type Member = FunctionReturnType<typeof api.members.list>[number];
+type Run = FunctionReturnType<typeof api.runs.list>[number];
+
+const ONLINE_MS = 3 * 60_000;
+
+export function agentState(m: Member, now: number) {
+  if (m.member.agent?.runtime === 'cloud') return { label: 'Cloud', online: true, summonable: true };
+  const s = m.status;
+  const online = !!s && now - s.lastSeen < ONLINE_MS;
+  return { label: online ? (s!.doing || 'online') : s ? `seen ${formatDistanceToNowStrict(s.lastSeen, { addSuffix: true })}` : 'never connected', online, summonable: !!s?.runner };
+}
+
+export function AgentsPage() {
+  const w = useWorkspace();
+  const members = useQuery(api.members.list, { workspaceId: w.workspace._id });
+  const runs = useQuery(api.runs.list, { workspaceId: w.workspace._id });
+  const [summon, setSummon] = useState<Id<'members'> | null | 'pick'>(null);
+  const [connect, setConnect] = useState(false);
+  const [cloud, setCloud] = useState(false);
+  const [params] = useSearchParams();
+  const focusRun = params.get('run');
+  const canUse = atLeast(w.perms.agents, 'edit');
+  const now = Date.now();
+  const agents = useMemo(() => (members ?? []).filter((m) => m.member.kind === 'agent'), [members]);
+
+  return (
+    <>
+      <PageHeader title="Agents">
+        {isAdmin(w) && (
+          <Button variant="outline" size="sm" onClick={() => setConnect(true)}>
+            <Laptop /> Connect a device
+          </Button>
+        )}
+        {canUse && (
+          <>
+            <Button variant="outline" size="sm" onClick={() => setCloud(true)}>
+              <Cloud /> New cloud agent
+            </Button>
+            <Button size="sm" onClick={() => setSummon('pick')} disabled={!agents.length}>
+              <Play /> Start a run
+            </Button>
+          </>
+        )}
+      </PageHeader>
+      <div className="mx-auto grid w-full max-w-6xl gap-6 px-3 py-4 lg:grid-cols-[320px_1fr]">
+        <section aria-label="Agents">
+          <h2 className="mb-2 text-sm font-semibold">Agents</h2>
+          {members && !agents.length ? (
+            <div className="rounded-lg border p-4 text-sm">
+              <p className="font-medium">No agents yet</p>
+              <p className="mt-1 text-muted-foreground">
+                Connect a device so Claude Code, Codex or any MCP client can work here, or make a cloud agent that runs on its own.
+              </p>
+            </div>
+          ) : (
+            <ul className="divide-y rounded-lg border">
+              {agents.map((m) => {
+                const st = agentState(m, now);
+                return (
+                  <li key={m.member._id} className="flex items-center gap-3 px-3 py-2.5">
+                    <span className="relative">
+                      <Avatar name={m.member.name} agent size={30} />
+                      <span
+                        className={cn('absolute -right-0.5 -bottom-0.5 size-2.5 rounded-full ring-2 ring-background', st.online ? 'bg-emerald-500' : 'bg-muted-foreground/40')}
+                        aria-label={st.online ? 'online' : 'offline'}
+                      />
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate text-sm font-medium">{m.member.name}</span>
+                      <span className="block truncate text-xs text-muted-foreground">
+                        {m.member.agent?.runtime === 'cloud' ? `Cloud · ${m.member.agent.model}` : st.label}
+                        {m.status?.runner && m.member.agent?.runtime !== 'cloud' && ' · can be started'}
+                      </span>
+                    </span>
+                    {canUse && st.summonable && (
+                      <Button variant="ghost" size="icon-sm" aria-label={`Start a run with ${m.member.name}`} title="Start a run" onClick={() => setSummon(m.member._id)}>
+                        <Play />
+                      </Button>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          )}
+          <p className="mt-3 text-xs text-muted-foreground">
+            Mention an agent in chat or assign it an issue to hand it work. Local agents start on their device when its runner is on.
+          </p>
+        </section>
+
+        <section aria-label="Runs">
+          <h2 className="mb-2 text-sm font-semibold">Runs</h2>
+          {runs && !runs.length ? (
+            <Empty title="No runs yet">Every time an agent is started — by you, a mention, or another agent — it shows up here, live.</Empty>
+          ) : (
+            <ul className="space-y-2">
+              {runs?.map((r) => <RunRow key={r.run._id} r={r} open={r.run._id === focusRun} canUse={canUse} />)}
+            </ul>
+          )}
+        </section>
+      </div>
+      {summon && (
+        <SummonDialog agentId={summon === 'pick' ? undefined : summon} onClose={() => setSummon(null)} />
+      )}
+      {connect && <ConnectDevice onClose={() => setConnect(false)} />}
+      {cloud && <NewCloudAgent onClose={() => setCloud(false)} />}
+    </>
+  );
+}
+
+const RUN_STYLE: Record<string, string> = {
+  queued: 'bg-muted text-muted-foreground',
+  running: 'bg-amber-500/15 text-amber-700 dark:text-amber-400',
+  done: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400',
+  failed: 'bg-red-500/15 text-red-700 dark:text-red-400',
+  cancelled: 'bg-muted text-muted-foreground',
+};
+
+function RunRow({ r, open, canUse }: { r: Run; open: boolean; canUse: boolean }) {
+  const cancel = useMutation(api.runs.cancel);
+  const [expanded, setExpanded] = useState(open);
+  const { run } = r;
+  const live = run.status === 'queued' || run.status === 'running';
+  const ask = run.prompt.split('\n\n').slice(1).join('\n\n').trim() || run.prompt;
+  return (
+    <li className={cn('rounded-lg border', open && 'ring-2 ring-primary/40')}>
+      <div className="flex items-start gap-3 p-3">
+        <Avatar name={r.agent.name} agent size={26} />
+        <div className="min-w-0 flex-1">
+          <div className="flex flex-wrap items-center gap-2 text-sm">
+            <span className="font-medium">{r.agent.name}</span>
+            <Badge className={cn('h-5 border-0 capitalize', RUN_STYLE[run.status])}>
+              {run.status === 'running' && <span className="size-1.5 animate-pulse rounded-full bg-current" aria-hidden />}
+              {run.status}
+            </Badge>
+            <span className="text-xs text-muted-foreground">
+              {run.device === 'cloud' ? <Cloud className="inline size-3" aria-label="cloud" /> : run.device ? <><Terminal className="inline size-3" aria-hidden /> {run.device}</> : 'waiting for its device'} ·{' '}
+              {r.requestedBy} · {formatDistanceToNowStrict(run._creationTime, { addSuffix: true })}
+              {run.exit !== undefined && ` · exit ${run.exit}`}
+            </span>
+          </div>
+          <p className="mt-1 line-clamp-2 text-sm text-muted-foreground">{ask}</p>
+          {run.tail && (
+            <button type="button" className="mt-1 text-xs font-medium text-primary hover:underline" onClick={() => setExpanded((e) => !e)} aria-expanded={expanded}>
+              {expanded ? 'Hide output' : 'Show output'}
+            </button>
+          )}
+        </div>
+        {canUse && live && (
+          <Button variant="ghost" size="sm" onClick={() => void cancel({ runId: run._id }).catch((e) => toast.error(errorText(e)))}>
+            <Square /> Stop
+          </Button>
+        )}
+      </div>
+      {expanded && run.tail && (
+        <pre className="max-h-72 overflow-auto border-t bg-muted/50 p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap">{run.tail}</pre>
+      )}
+    </li>
+  );
+}
+

@@ -1,0 +1,4018 @@
+/* Atlas — the application.
+ *
+ * Everything on the canvas is a card. A card is chrome plus an ordered list of
+ * components, plus optionally other cards. There are no card types, no presets
+ * that double as identity, and no second layout engine: the browser measures,
+ * and that measurement is the only truth about how big anything is.
+ *
+ * Every change is an Op. Controls emit them, undo applies their inverses, and an
+ * agent will emit exactly the same ones. Nothing else writes to the model.
+ */
+
+// ---------------------------------------------------------------- constants
+
+const DEFAULT_W = 380;          // every new card starts the same width
+const MIN_W = 180, MIN_H = 60;
+const GAP = 26;                 // breathing room reflow preserves between cards
+
+const FILLS = {
+  white:  '--fill-white',  paper: '--fill-paper', butter: '--fill-butter',
+  sky:    '--fill-sky',    sage:  '--fill-sage',  blush:  '--fill-blush',
+  ink:    '--fill-ink',
+};
+const DARK_FILLS = new Set(['ink']);
+
+/* Four fonts, one per job.
+ *
+ * ui-serif comes first so the real system serif is used even though macOS
+ * registers it as the private family ".New York", which CSS cannot name.
+ * Bradley Hand over Noteworthy: real letterforms rather than a marker face. */
+const FONTS = {
+  serif: { label: 'Serif',       stack: "ui-serif, 'New York', Georgia, serif" },
+  sans:  { label: 'Sans',        stack: "-apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif" },
+  hand:  { label: 'Handwritten', stack: "'Bradley Hand', Noteworthy, cursive" },
+  marker:{ label: 'Marker',      stack: "Noteworthy, 'Chalkboard SE', cursive" },
+  mono:  { label: 'Mono',        stack: "ui-monospace, 'SF Mono', Menlo, monospace" },
+};
+
+const FONT_KEYS = Object.keys(FONTS);
+
+const KINDS = [
+  ['title',     'Title'],
+  ['headline',  'Headline'],
+  ['board',     'Link to a board'],
+  ['widget',    'HTML widget'],
+  ['text',      'Text'],
+  ['bullets',   'Bullet list'],
+  ['checklist', 'Checklist'],
+  ['toggle',    'Toggle'],
+  ['quote',     'Quote'],
+  ['code',      'Code'],
+  ['image',     'Image'],
+  ['link',      'Link'],
+  ['accordion', 'Accordion'],
+  ['divider',   'Divider'],
+];
+
+/** The roles a theme sets type for. Every text-bearing component has one. */
+const ROLES = [
+  ['title',     'Title'],
+  ['headline',  'Headline'],
+  ['text',      'Body text'],
+  ['bullets',   'Bullet list'],
+  ['checklist', 'Checklist'],
+  ['toggle',    'Toggle heading'],
+  ['quote',     'Quote'],
+  ['code',      'Code'],
+];
+
+const TEXT_KINDS = new Set(['title', 'headline', 'text', 'bullets', 'checklist', 'quote', 'code', 'accordion', 'toggle']);
+const isTextKind = k => TEXT_KINDS.has(k);
+
+/** component override → board role override → theme role default. */
+function typeOf(k) {
+  const role = Themes.role(k.kind);
+  const board = (Atlas.board?.type || {})[k.kind] || {};
+  return {
+    family: k.family ?? board.family ?? role.family,
+    size:   k.size   ?? board.size   ?? role.size,
+    weight: k.weight ?? board.weight ?? role.weight,
+    tone:   k.tone   ?? board.tone   ?? role.tone,
+    align:  k.align  ?? board.align  ?? 'left',
+  };
+}
+
+/** What this board sets for a role, falling back to the theme. */
+function roleOf(kind) {
+  return { ...Themes.role(kind), ...((Atlas.board?.type || {})[kind] || {}) };
+}
+
+/* Boards written before typography moved into the theme baked these values into
+   every component. They were defaults, not decisions, so strip them and let the
+   theme speak. Anything the user actually chose is a different number and stays. */
+const LEGACY_DEFAULTS = {
+  headline:  { size: 22, weight: 650, family: 'sans',  tone: 'ink'  },
+  text:      { size: 15, weight: 400, family: 'sans',  tone: 'ink'  },
+  bullets:   { size: 15, weight: 400, family: 'sans',  tone: 'ink'  },
+  quote:     { size: 17, weight: 400, family: 'serif', tone: 'soft' },
+  code:      { size: 13, weight: 400, family: 'mono',  tone: 'ink'  },
+  accordion: { size: 15, weight: 560, family: 'sans',  tone: 'ink'  },
+};
+
+function shedLegacyDefaults(board) {
+  const walk = list => {
+    for (const k of list || []) {
+      const d = LEGACY_DEFAULTS[k.kind];
+      if (d) for (const prop of ['size', 'weight', 'family', 'tone']) {
+        if (k[prop] === d[prop]) delete k[prop];
+      }
+      if (k.align === 'left') delete k.align;
+      if (k.children) walk(k.children);
+    }
+  };
+  const cards = c => { walk(c.components); (c.children || []).forEach(cards); };
+  (board.cards || []).forEach(cards);
+}
+
+// ---------------------------------------------------------------- model
+
+let seq = 0;
+const nid = p => p + (++seq).toString(36) + Math.floor(Math.random() * 1e4).toString(36);
+
+function newCard(o = {}) {
+  return {
+    id: nid('c'), x: 0, y: 0,
+    width:  { mode: 'fixed', value: DEFAULT_W },
+    height: { mode: 'hug' },
+    chrome: { background: true, border: true, fill: 'white' },
+    components: [], children: [],
+    ...o,
+  };
+}
+
+function newComponent(kind) {
+  // No typography baked in. Unset properties resolve through the theme, which is
+  // what makes "headings are handwritten" a decision you make once.
+  const base = { id: nid('k'), kind };
+  switch (kind) {
+    case 'title':     return { ...base, text: 'Title' };
+    case 'headline':  return { ...base, text: 'Headline' };
+    case 'text':      return { ...base, text: 'Write something.' };
+    case 'bullets':   return { ...base, items: ['First point', 'Second point'] };
+    case 'checklist': return { ...base, items: ['First thing', 'Second thing'], done: [false, false] };
+    // A toggle you have just made should be a toggle with somewhere to write in
+    // it, not a toggle that has decided you wanted a bullet list.
+    case 'toggle':    return { ...base, text: 'Toggle', open: true, children: [newComponent('text')] };
+    case 'quote':     return { ...base, text: 'A line worth setting apart.' };
+    case 'code':      return { ...base, text: 'code goes here' };
+    case 'image':     return { ...base };
+    case 'link':      return { ...base, title: 'A page worth showing', host: 'example.com' };
+    case 'accordion': return { ...base, text: 'Reveal on cue', body: 'Beats can open this, and so can a click.', open: false };
+    case 'board':     return { ...base, boardId: null, boardName: 'Pick a board' };
+    case 'widget':    return { ...base, file: null, height: 260 };
+    case 'divider':   return { ...base };
+    default:          return { ...base, text: '' };
+  }
+}
+
+/** Components can nest (a toggle holds components), so lookups recurse. */
+function findCmp(card, cmpId) {
+  const walk = list => {
+    for (let i = 0; i < list.length; i++) {
+      if (list[i].id === cmpId) return { list, index: i, cmp: list[i] };
+      if (list[i].children) { const hit = walk(list[i].children); if (hit) return hit; }
+    }
+    return null;
+  };
+  return card ? walk(card.components) : null;
+}
+
+/** Every component on a card, flattened, with its depth. */
+function allCmps(card, list = card.components, depth = 0, out = []) {
+  for (const k of list) {
+    out.push({ cmp: k, depth });
+    if (k.children) allCmps(card, k.children, depth + 1, out);
+  }
+  return out;
+}
+
+/* A new board is one empty card with the caret already in it.
+ *
+ * It used to be five cards of explanatory furniture — a title reading "A board
+ * about something", a card explaining what a card is, a quote, an empty image —
+ * so the first thing anyone did with a new board was delete all of it. A demo is
+ * documentation, and documentation belongs in the panel that is already saying
+ * "click a card, then click again inside it", not in someone's file. Opening a
+ * board should be the same gesture as opening a notebook: you are writing. */
+function starterBoard() {
+  return {
+    id: nid('b'), name: 'Untitled board', theme: 'brutalist',
+    links: [], arrows: [],
+    cards: [newCard({ x: 0, y: 0, components: [{ ...newComponent('text'), text: '' }] })],
+  };
+}
+
+// ---------------------------------------------------------------- store
+
+const Atlas = {
+  board: null,
+  sel: { cardId: null, cmpId: null },
+  log: [],            // {label, inverse, time, by} — newest last
+  redoStack: [],
+  historyLoaded: 0,   // how many lines of history.jsonl externalChange has looked at
+  /* Our own entries, by id, until externalChange sees them on disk. Counting them
+     instead broke when an agent's line landed while ours sat in Store's 350ms
+     buffer: the agent's op was skipped, and ours was later replayed a second time. */
+  ownHist: new Set(),
+  listeners: [],
+
+  on(fn) { this.listeners.push(fn); },
+  emit() { for (const f of this.listeners) f(); },
+
+  find(id, list = this.board.cards, parent = null) {
+    for (const c of list) {
+      if (c.id === id) return { card: c, parent, list };
+      const hit = this.find(id, c.children, c);
+      if (hit) return hit;
+    }
+    return null;
+  },
+  card(id) { return id ? this.find(id)?.card ?? null : null; },
+  component(cardId, cmpId) {
+    return findCmp(this.card(cardId), cmpId)?.cmp ?? null;
+  },
+  get sc() { return this.card(this.sel.cardId); },
+  get sk() { return this.component(this.sel.cardId, this.sel.cmpId); },
+
+  /* Moving the highlight from one part of a card to another is not a structural
+     change: whether text is editable depends on the card being selected, not on
+     which part of it is, so every word on that card was already editable before
+     the click and still is after. Rebuilding it would throw away the element the
+     click is on its way into — which is what made clicking straight from one
+     piece of text into another land on nothing, and drop whatever was typed next
+     onto the canvas as shortcuts. Only the highlight moves. */
+  select(cardId, cmpId = null) {
+    if (this.sel.cardId === cardId && this.sel.cmpId === cmpId && !this.sel.arrowId) return;
+    const sameCard = cardId && this.sel.cardId === cardId && !this.sel.arrowId;
+    this.sel = { cardId, cmpId, arrowId: null };
+    if (sameCard && markSelected()) drawSidebar();
+    else this.emit();
+  },
+
+  /* `quiet` updates the model and the file but does not redraw.
+   *
+   * Typing is the one change the screen already shows: the letters are in the
+   * contenteditable before we hear about them. Redrawing would rebuild the card
+   * from the model and throw away the very element being typed into, so the model
+   * follows the writing silently and the redraw waits until the caret leaves. */
+  apply(op, { label, record = true, reflow = true, by = 'user', coalesce = null, quiet = false } = {}) {
+    if (window.READONLY) { flash('View only: you cannot change this board'); return null; }
+    const inverse = OPS[op.type](this, op);
+    if (record) {
+      // Holding an arrow key should be one undo step, not forty.
+      const last = this.log[this.log.length - 1];
+      if (coalesce && last && last.coalesce === coalesce && Date.now() - last.time < 1200) {
+        last.time = Date.now();
+        pendingReflow = pendingReflow || reflow;
+        if (!quiet) this.emit();
+        save();
+        return inverse;
+      }
+      const entry = { label: label || LABELS[op.type] || op.type, inverse, time: Date.now(), by, coalesce };
+      this.log.push(entry);
+      // History lives in the file. Memory only needs enough to undo comfortably.
+      if (this.log.length > 300) this.log.splice(0, this.log.length - 300);
+      this.redoStack.length = 0;
+      // The durable record. Every operation, forever, append-only.
+      this.appendOwn({ t: entry.time, by, label: entry.label, op, inv: inverse });
+    }
+    pendingReflow = pendingReflow || reflow;
+    if (!quiet) this.emit();
+    save();
+    return inverse;
+  },
+
+  undo() {
+    const e = this.log.pop();
+    if (!e) return false;
+    /* Half-typed text belongs to the state being undone. Left noted, it was
+       written straight back the moment the caret left the card, so undoing while
+       still in the sentence you were writing appeared to do nothing at all. */
+    pending = null;
+    const back = OPS[e.inverse.type](this, e.inverse);
+    this.redoStack.push({ label: e.label, inverse: back, time: Date.now() });
+    // An undo is itself an operation in the record. Nothing is ever erased from
+    // history; the board moves forward to a previous state.
+    this.appendOwn({ t: Date.now(), by: 'user', label: 'Undo ' + e.label, op: e.inverse, inv: back, undo: true });
+    pendingReflow = true;
+    this.emit(); save();
+    return true;
+  },
+
+  redo() {
+    const e = this.redoStack.pop();
+    if (!e) return false;
+    pending = null;                       // as undo, for the same reason
+    const back = OPS[e.inverse.type](this, e.inverse);
+    this.log.push({ label: e.label, inverse: back, time: Date.now() });
+    this.appendOwn({ t: Date.now(), by: 'user', label: 'Redo ' + e.label, op: e.inverse, inv: back });
+    pendingReflow = true;
+    this.emit(); save();
+    return true;
+  },
+
+  /** Append to history.jsonl, tagged so externalChange knows the line is ours. */
+  appendOwn(entry) {
+    entry.hid = nid('h') + Date.now().toString(36);
+    this.ownHist.add(entry.hid);
+    Store.appendHistory(entry);
+  },
+
+  /** Called by the shell before quitting, and before switching boards. */
+  flush() { return Store.flushAll(); },
+
+  /** An agent asked for a particular board. */
+  async openPath(target) {
+    if (!target) return;
+    await UI.refresh();
+    UI.go('board', { path: target });
+    UI.toast('Opened by an agent');
+  },
+
+  /** Ops from someone else — a person in another tab, or an agent — pushed by
+   *  the page around the canvas. Our own come back too and are skipped by id. */
+  receive(entries) {
+    const fresh = [];
+    const sel = this.sel;
+    for (const e of entries) {
+      if (e && e.hid && this.ownHist.delete(e.hid)) continue; // ours, already applied
+      if (!e || !e.op || !OPS[e.op.type]) { Store.log('skipped op: ' + JSON.stringify(e && e.op && e.op.type)); continue; }
+      safeIds(e.op); safeIds(e.inv);
+      try { OPS[e.op.type](this, e.op); } catch (err) { Store.log('op failed: ' + err.message); continue; }
+      this.log.push({ label: e.label || 'Change', inverse: e.inv, time: e.t, by: e.by || 'someone' });
+      fresh.push(e);
+    }
+    if (!fresh.length) return;
+    // Someone else's edit never takes your selection (createCard selects what it makes).
+    this.sel = sel && (!sel.cardId || this.card(sel.cardId)) ? sel : { cardId: null, cmpId: null };
+    pendingReflow = true;
+    this.emit();
+    const who = [...new Set(fresh.map((e) => e.by).filter(Boolean))];
+    if (entries.initial !== true) flash(`${fresh.length} change${fresh.length === 1 ? '' : 's'} from ${who.join(', ') || 'someone'}`);
+  },
+
+  /** Step the board back to just after log entry `index`. */
+  revertTo(index) {
+    while (this.log.length - 1 > index) this.undo();
+    flash('Reverted');
+  },
+
+  reset() { newBoard(null); },
+
+  /* Menu commands all arrive here, and most of them are about a board. The menu
+     bar takes a key equivalent before the page ever sees it. Text editors keep
+     their own Undo/Redo; with no editor focused, canvas commands require a
+     board. "Tidy Board" with no board open is worth saying out loud. */
+  menu(cmd) {
+    // Native menu equivalents arrive before the page's key handler. Keep text
+    // editing in the focused editor instead of changing the underlying board
+    // (or silently ignoring Undo on a note, task title, or message draft).
+    const focused = document.activeElement;
+    if ((cmd === 'undo' || cmd === 'redo') && focused &&
+        (focused.isContentEditable || /^(INPUT|TEXTAREA)$/.test(focused.tagName))) {
+      document.execCommand(cmd);
+      return;
+    }
+    if (BOARD_ONLY.has(cmd) && !onBoard()) {
+      if (!QUIET.has(cmd)) UI.toast('Open a board first');
+      return;
+    }
+    MENU[cmd]?.();
+  },
+};
+
+const onBoard = () => UI.route.name === 'board' && !!Atlas.board;
+const BOARD_ONLY = new Set(['undo', 'redo', 'delete', 'deleteCard', 'duplicate', 'newCard',
+  'present', 'tidy', 'arrange', 'fit', 'zoomIn', 'zoomOut', 'zoom100', 'toggleSide',
+  'toggleFlow', 'togglePush', 'toggleWrap', 'resetType', 'clearOverrides', 'newWidget', 'reveal']);
+const QUIET = new Set(['undo', 'redo', 'delete', 'deleteCard']);
+
+const LABELS = {
+  setChrome: 'Card style', moveCard: 'Move card', resizeCard: 'Resize card',
+  addComponent: 'Add component', removeComponent: 'Remove component',
+  moveComponent: 'Reorder component', placeComponent: 'Move component', patchComponent: 'Edit component',
+  createCard: 'New card', deleteCard: 'Delete card', setTheme: 'Theme', setBoard: 'Board',
+  createArrow: 'Connect cards', deleteArrow: 'Remove arrow', moveCards: 'Move cards',
+};
+
+const OPS = {
+  setChrome(A, op) {
+    const c = A.card(op.cardId), before = { ...c.chrome };
+    Object.assign(c.chrome, op.patch);
+    return { type: 'setChrome', cardId: op.cardId, patch: before };
+  },
+  /** One drag can displace several cards. They undo together or not at all. */
+  moveCards(A, op) {
+    const before = op.moves.map(m => {
+      const c = A.card(m.cardId);
+      return c ? { cardId: m.cardId, x: c.x, y: c.y } : null;
+    }).filter(Boolean);
+    for (const m of op.moves) {
+      const c = A.card(m.cardId);
+      if (c) { c.x = m.x; c.y = m.y; }
+    }
+    return { type: 'moveCards', moves: before };
+  },
+  moveCard(A, op) {
+    const c = A.card(op.cardId), before = { x: c.x, y: c.y };
+    c.x = op.x; c.y = op.y;
+    return { type: 'moveCard', cardId: op.cardId, ...before };
+  },
+  resizeCard(A, op) {
+    const c = A.card(op.cardId);
+    const before = { width: { ...c.width }, height: { ...c.height } };
+    if (op.width) c.width = { ...op.width };
+    if (op.height) c.height = { ...op.height };
+    return { type: 'resizeCard', cardId: op.cardId, ...before };
+  },
+  addComponent(A, op) {
+    const c = A.card(op.cardId);
+    if (!c) return { type: 'noop' };
+    // A toggle is a container, so a component can be added inside one.
+    const parent = op.parentCmpId ? findCmp(c, op.parentCmpId)?.cmp : null;
+    const list = parent ? (parent.children ||= []) : c.components;
+    list.splice(op.index == null ? list.length : op.index, 0, op.component);
+    A.sel = { cardId: op.cardId, cmpId: op.component.id };
+    return { type: 'removeComponent', cardId: op.cardId, cmpId: op.component.id };
+  },
+  removeComponent(A, op) {
+    const hit = findCmp(A.card(op.cardId), op.cmpId);
+    if (!hit) return { type: 'noop' };
+    const parent = allCmps(A.card(op.cardId)).find(x => x.cmp.children === hit.list);
+    hit.list.splice(hit.index, 1);
+    if (A.sel.cmpId === op.cmpId) A.sel.cmpId = null;
+    return { type: 'addComponent', cardId: op.cardId, parentCmpId: parent?.cmp.id ?? null,
+             index: hit.index, component: hit.cmp };
+  },
+  /** Move a component to any position, including into or out of a toggle. */
+  placeComponent(A, op) {
+    const card = A.card(op.cardId);
+    const hit = findCmp(card, op.cmpId);
+    if (!hit) return { type: 'noop' };
+    const owner = allCmps(card).find(x => x.cmp.children === hit.list);
+    const from = { parentCmpId: owner?.cmp.id ?? null, index: hit.index };
+
+    hit.list.splice(hit.index, 1);
+    const parent = op.parentCmpId ? findCmp(card, op.parentCmpId)?.cmp : null;
+    const target = parent ? (parent.children ||= []) : card.components;
+    target.splice(Math.max(0, Math.min(op.index, target.length)), 0, hit.cmp);
+    return { type: 'placeComponent', cardId: op.cardId, cmpId: op.cmpId, ...from };
+  },
+  moveComponent(A, op) {
+    const hit = findCmp(A.card(op.cardId), op.cmpId);
+    if (!hit) return { type: 'noop' };
+    const to = Math.max(0, Math.min(hit.list.length - 1, op.to));
+    const from = hit.index;
+    const [k] = hit.list.splice(from, 1);
+    hit.list.splice(to, 0, k);
+    return { type: 'moveComponent', cardId: op.cardId, cmpId: op.cmpId, to: from };
+  },
+  patchComponent(A, op) {
+    const k = A.component(op.cardId, op.cmpId);
+    if (!k) return { type: 'noop' };
+    const before = {};
+    for (const key of Object.keys(op.patch)) before[key] = k[key];
+    for (const [key, v] of Object.entries(op.patch)) {
+      if (v === undefined) delete k[key]; else k[key] = v;   // undefined means "inherit"
+    }
+    return { type: 'patchComponent', cardId: op.cardId, cmpId: op.cmpId, patch: before };
+  },
+  createCard(A, op) {
+    const list = op.parentId ? A.card(op.parentId)?.children : A.board.cards;
+    if (!list) return { type: 'noop' };
+    // Where it goes, not simply last. Undoing a delete has to give back the
+    // board that was there, and a board holding the same cards in a different
+    // order is a different board — it draws in a different order, it saves to a
+    // different file, and a second undo on top of it no longer lines up.
+    const at = op.index == null ? list.length : Math.max(0, Math.min(op.index, list.length));
+    list.splice(at, 0, op.card);
+    if (op.arrows?.length) {
+      const arrows = A.board.arrows = A.board.arrows || [];
+      for (const a of op.arrows) {
+        // History written before an arrow carried its place holds bare arrows.
+        if (a && a.arrow) arrows.splice(Math.max(0, Math.min(a.index, arrows.length)), 0, a.arrow);
+        else arrows.push(a);
+      }
+    }
+    A.sel = { cardId: op.card.id, cmpId: null };
+    return { type: 'deleteCard', cardId: op.card.id };
+  },
+  deleteCard(A, op) {
+    const f = A.find(op.cardId);
+    if (!f) return { type: 'noop' };
+    const index = f.list.indexOf(f.card);
+    f.list.splice(index, 1);
+    /* An arrow to nowhere is worse than no arrow. Carry them in the inverse,
+       each with the place it held, so undo gives back the connections and gives
+       them back where they were. The inverse is the only record of any of this:
+       writing it onto the op, which is what this did, meant the op had to be the
+       same object on the way back — which it is not when it comes off disk. */
+    const arrows = A.board.arrows || [];
+    const orphaned = [];
+    for (let i = arrows.length - 1; i >= 0; i--) {
+      const a = arrows[i];
+      if (a.from.cardId === op.cardId || a.to.cardId === op.cardId) {
+        orphaned.unshift({ index: i, arrow: a });
+        arrows.splice(i, 1);
+      }
+    }
+    A.board.arrows = arrows;
+    if (A.sel.cardId === op.cardId) A.sel = { cardId: null, cmpId: null };
+    return { type: 'createCard', parentId: f.parent?.id ?? null, index, card: f.card, arrows: orphaned };
+  },
+  createArrow(A, op) {
+    const list = A.board.arrows = A.board.arrows || [];
+    // Its place, as with a card: undoing a removal has to give back the board
+    // that was there, not one holding the same arrows in a different order.
+    const at = op.index == null ? list.length : Math.max(0, Math.min(op.index, list.length));
+    list.splice(at, 0, op.arrow);
+    return { type: 'deleteArrow', arrowId: op.arrow.id };
+  },
+  deleteArrow(A, op) {
+    const list = A.board.arrows || [];
+    const i = list.findIndex(x => x.id === op.arrowId);
+    if (i < 0) return { type: 'noop' };
+    const [gone] = list.splice(i, 1);
+    if (A.sel.arrowId === op.arrowId) A.sel.arrowId = null;
+    return { type: 'createArrow', index: i, arrow: gone };
+  },
+  setTheme(A, op) {
+    const before = A.board.theme;
+    A.board.theme = op.theme;
+    Themes.apply(op.theme);
+    return { type: 'setTheme', theme: before };
+  },
+  setBoard(A, op) {
+    const before = {};
+    for (const k of Object.keys(op.patch)) before[k] = A.board[k];
+    Object.assign(A.board, op.patch);
+    return { type: 'setBoard', patch: before };
+  },
+  noop() { return { type: 'noop' }; },
+};
+
+/* Ids are written into markup unescaped (data-k, data-c, element ids, CSS
+   selectors), and board.json and history.jsonl can be written by an agent or any
+   editor. Every id that arrives from disk is forced into [A-Za-z0-9_-] first.
+   The rewrite is deterministic, so references between cards and arrows agree. */
+const ID_OK = /^[A-Za-z0-9_-]{1,64}$/;
+function safeIds(x) {
+  if (Array.isArray(x)) { for (const v of x) safeIds(v); return x; }
+  if (!x || typeof x !== 'object') return x;
+  for (const k of Object.keys(x)) {
+    const v = x[k];
+    if (typeof v === 'string' && (k === 'id' || k.endsWith('Id')) && !ID_OK.test(v)) {
+      x[k] = (v.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64)) || '_';
+    } else if (v && typeof v === 'object') safeIds(v);
+  }
+  return x;
+}
+
+// ---------------------------------------------------------------- persistence
+//
+// board.json is a cache; history.jsonl is the durable record. Both go through
+// Store, which is the only module that knows where anything lives.
+
+function save() { Store.saveBoard(Atlas.board); }
+
+/** Rebuild the in-memory log from the board's durable history. */
+function hydrateHistory(text) {
+  const entries = Store.parseHistory(text);
+  Atlas.log = entries
+    .filter(e => e && e.inv)
+    .slice(-300)          // the file is the record; memory holds the recent tail
+    .map(e => ({ label: e.label || 'Change', inverse: e.inv, time: e.t || Date.now(), by: e.by || 'user' }));
+  Atlas.historyLoaded = entries.length;
+  Atlas.ownHist.clear();
+  Atlas.redoStack = [];
+}
+
+/* Which open is the current one.
+ *
+ * Opening a board waits on the shell twice — once to flush the board being left,
+ * once to read the new one — and nothing stops a second board being asked for in
+ * between. Whichever read finished last used to win and set `Store.path`, so
+ * picking two boards quickly out of ⌘K could leave the path of one and the cards
+ * of the other, and the next save wrote one board's contents over the other's
+ * file. An open that has been overtaken now stops instead. */
+let openSeq = 0;
+
+async function openBoard(path) {
+  const mine = ++openSeq;
+  await Store.flushAll();
+  let r;
+  try {
+    r = await Store.readBoard(path);
+  } catch (e) {
+    // Say so rather than leaving the window on a board that is no longer there.
+    flash('Could not open that board — it may have been moved or deleted');
+    Store.log?.('openBoard failed for ' + path + ': ' + (e?.message || e));
+    return;
+  }
+  if (mine !== openSeq) return;          // another board was asked for while we read
+  let board = null;
+  try { board = JSON.parse(r.board); } catch {}
+  if (!board || !Array.isArray(board.cards)) board = starterBoard();
+  safeIds(board);
+  board.arrows = board.arrows || [];
+  board.links = board.links || [];
+  board.type = board.type || {};
+  if (Themes.get(board.theme).id !== board.theme) board.theme = Themes.get(board.theme).id;
+  shedLegacyDefaults(board);
+  board.name = r.name || board.name;
+
+  Store.path = r.path;
+  Store.name = r.name;
+  Atlas.board = board;
+  // Routes are geometry belonging to the board that has just left. Kept, they
+  // are a set of stale answers under the new board's arrow ids.
+  forgetRoutes();
+  await loadSizes();
+  Atlas.sel = { cardId: null, cmpId: null };
+  hydrateHistory(r.history);
+  // Once the log grows past its bound, fold everything older than the recent tail
+  // into a single snapshot line. History before that point collapses to "restore
+  // to here" rather than per-operation, and nothing is lost.
+  if (Atlas.historyLoaded > 5000) {
+    const res = await Store.compact(200, JSON.stringify(board));
+    if (res?.compacted) {
+      flash(`Compacted ${res.compacted} old history entries`);
+      const again = await Store.readBoard(r.path);
+      hydrateHistory(again.history);
+    }
+  }
+  Themes.apply(board.theme || 'brutalist');
+  pendingReflow = true;
+  Atlas.emit();
+  Store.watch(r.path);
+  Store.setTitle(r.name);
+  Store.writeSettings({ ...settings, lastBoard: r.path });
+  settings.lastBoard = r.path;
+  camera.fit();
+  // A board made a moment ago is a board you are about to write in.
+  if (typeOnOpen === r.path) { typeOnOpen = null; typeIn(board.cards[0]?.id); }
+}
+
+/* A board asked for by name, so `openBoard` knows to hand it the caret rather
+   than leaving someone looking at an empty card wondering where to click. */
+let typeOnOpen = null;
+
+async function newBoard(parent) {
+  await Store.flushAll();
+  const board = starterBoard();
+  const r = await Store.createBoard(parent ?? null, board.name, board);
+  typeOnOpen = r.path;
+  await UI.refresh();
+  UI.go('board', { path: r.path });
+  UI.toast('New board');
+}
+
+/* The canvas is a screen like any other.
+ *
+ * It does not draw into #screen — it has its own fixed stage underneath, and the
+ * route decides whether that stage is on show. What this registration buys is
+ * that everything else can say `UI.go('board', { path })` and not know any of
+ * that, and that leaving a board flushes it exactly once, here. */
+UI.register('board', {
+  title: () => Store.name,
+  mount(el, params) {
+    const path = params.path || Store.path || settings.lastBoard;
+    if (!path) {
+      // Nothing to open. Say so once, on the library, rather than an empty canvas.
+      queueMicrotask(() => { UI.go('boards'); UI.toast('No board open yet'); });
+      return;
+    }
+    if (path !== Store.path) { openBoard(path); return; }
+    // Coming back to the board that is already loaded. It was not on screen, so
+    // nothing has been measured against a real viewport since it left.
+    pendingReflow = true;
+    Atlas.emit();
+    camera.apply();
+    Store.setTitle(Store.name);
+  },
+  unmount() {
+    // Same promise as switching boards: what you typed is on disk before the
+    // board leaves the screen.
+    Store.flushAll();
+    if (Present.on) Present.stop();
+  },
+});
+
+// ---------------------------------------------------------------- geometry
+
+/** Read real sizes back out of the DOM. The browser is the only measurer. */
+function measure() {
+  measureAll();
+  // A mounted card is the authority on its own size; the cache follows it.
+  for (const c of Atlas.board.cards) {
+    const el = mountedEls.get(c.id);
+    if (!el || !el.isConnected) continue;
+    c._w = el.offsetWidth;
+    c._h = el.offsetHeight;
+    const hit = sizeCache.get(c.id);
+    if (hit && (hit.w !== c._w || hit.h !== c._h)) { hit.w = c._w; hit.h = c._h; scheduleSizeSave(); }
+  }
+}
+
+/**
+ * Growth pushes down, never sideways, and only cards whose horizontal range
+ * overlaps the one that grew.
+ *
+ * A general "resolve every overlap" pass is what turns a board to chaos: it
+ * cascades in ambiguous directions and overrides deliberate placement. This is
+ * deterministic, local and reversible, and it never runs after a manual drag,
+ * because a drag is intent.
+ */
+function reflow() {
+  const cards = Atlas.board.cards;
+  const overlapX = (a, b) => a.x < b.x + (b._w || 0) && a.x + (a._w || 0) > b.x;
+
+  for (let pass = 0; pass < 4; pass++) {
+    let moved = false;
+    const order = [...cards].sort((p, q) => p.y - q.y);
+    for (let i = 0; i < order.length; i++) {
+      const a = order[i];
+      for (let j = i + 1; j < order.length; j++) {
+        const b = order[j];
+        if (!overlapX(a, b)) continue;
+        const floor = a.y + (a._h || 0) + GAP;
+        if (b.y < floor) { b.y = Math.round(floor); moved = true; }
+      }
+    }
+    if (!moved) break;
+  }
+}
+
+let pendingReflow = false;
+
+function positionAll() {
+  for (const c of Atlas.board.cards) {
+    const el = mountedEls.get(c.id);
+    if (el) { el.style.left = c.x + 'px'; el.style.top = c.y + 'px'; }
+  }
+}
+
+/* ------------------------------------------------------------------ flow layout
+ *
+ * Lanes that wrap. An arrow means "then", so following one moves you right, and
+ * a fork drops its extra branches into their own lanes underneath. When a chain
+ * runs wider than the board wants to be it wraps to a band below and doubles
+ * back, so a long argument stays roughly screen-shaped instead of becoming a
+ * ribbon you can only read by panning.
+ *
+ * Two kinds of card:
+ *
+ *   flowed  — touched by at least one arrow. The layout owns where it sits.
+ *   pinned  — touched by none. A loose note, put somewhere on purpose. The
+ *             layout never moves it and never lands on top of it; bands slide
+ *             down until they are clear.
+ *
+ * Widths are never changed. A card is as wide as it was; columns are as wide as
+ * their widest card.
+ */
+
+const FLOW = {
+  colGap: 96, laneGap: 46, bandGap: 150,
+  // How wide a chain may run before it wraps: about six columns, which is a wide
+  // screen and a half. Under this, a board never wraps at all.
+  band: 2900,
+};
+
+/** Cards an arrow touches. Everything else is furniture. */
+function flowedIds() {
+  const has = new Set(Atlas.board.cards.map(c => c.id));
+  const out = new Set();
+  for (const a of Atlas.board.arrows || []) {
+    if (has.has(a.from.cardId) && has.has(a.to.cardId)) { out.add(a.from.cardId); out.add(a.to.cardId); }
+  }
+  return out;
+}
+
+function flowLayout() {
+  const cards = Atlas.board.cards;
+  const arrows = Atlas.board.arrows || [];
+  const flowedSet = flowedIds();
+  const flowed = cards.filter(c => flowedSet.has(c.id));
+  const pinned = cards.filter(c => !flowedSet.has(c.id));
+  if (flowed.length < 2) return false;
+
+  const kids = new Map(flowed.map(c => [c.id, []]));
+  const parents = new Map(flowed.map(c => [c.id, []]));
+  for (const a of arrows) {
+    if (!kids.has(a.from.cardId) || !kids.has(a.to.cardId)) continue;
+    kids.get(a.from.cardId).push(a.to.cardId);
+    parents.get(a.to.cardId).push(a.from.cardId);
+  }
+
+  // Longest-path depth, so an arrow never points backwards. Capped at the card
+  // count, which is also what stops a cycle spinning here.
+  const depth = new Map(flowed.map(c => [c.id, 0]));
+  for (let pass = 0; pass < flowed.length; pass++) {
+    let moved = false;
+    for (const [id, list] of kids) {
+      for (const k of list) {
+        if (depth.get(k) < depth.get(id) + 1) { depth.set(k, depth.get(id) + 1); moved = true; }
+      }
+    }
+    if (!moved) break;
+  }
+
+  const byId = new Map(flowed.map(c => [c.id, c]));
+  const columns = [];
+  for (const c of flowed) {
+    const d = depth.get(c.id);
+    (columns[d] ||= []).push(c);
+  }
+  for (let d = 0; d < columns.length; d++) columns[d] ||= [];
+
+  /* Order inside a column: follow the parent's order, keeping the order the
+     cards were written in as the tiebreak. One left-to-right pass is enough,
+     because by the time a column is reached its parents are already settled.
+
+     A full barycentre relaxation, the textbook way to pull crossing lines
+     apart, was tried here and measured worse on a fifty-card board with a
+     ten-way fork: no fewer crossings and twelve per cent taller, because
+     reordering scatters the cards of one branch instead of keeping them
+     together. Branch grouping is doing the work that crossing reduction
+     usually has to. */
+  const rank = new Map();
+  columns.forEach(col => {
+    col.forEach((c, i) => { if (!rank.has(c.id)) rank.set(c.id, i); });
+    col.sort((p, q) => {
+      const pp = rank.get((parents.get(p.id) || [])[0]) ?? -1;
+      const qp = rank.get((parents.get(q.id) || [])[0]) ?? -1;
+      return pp - qp || rank.get(p.id) - rank.get(q.id);
+    });
+    col.forEach((c, i) => rank.set(c.id, i));
+  });
+
+  const colW = columns.map(col => Math.max(0, ...col.map(c => c._w || DEFAULT_W)));
+  /* How wide a band is allowed to get before the next column drops to a new one.
+   *
+   * A plain width budget, deliberately. This used to try every band count and
+   * keep whichever left the whole board closest to 16:9, which sounds right and
+   * behaves absurdly: one row of short cards is a very wide, very flat strip —
+   * two cards side by side are 11:1 — so stacking them always scored better.
+   * A two-card chain wrapped, putting the second card directly underneath the
+   * first, and an eight-card chain only 3,700px wide was broken into three.
+   *
+   * Wrapping exists for exactly one reason: to stop a long chain becoming a
+   * ribbon you can only read by panning. So a board that already fits gets one
+   * band, always, and nothing wraps until the strip is wider than about two
+   * screens. */
+  const bandWidth = wrapOn() ? Math.max(FLOW.band, Math.max(...colW, DEFAULT_W)) : Infinity;
+
+  // Break columns into bands on width.
+  const rows = [[]];
+  let used = 0;
+  for (let d = 0; d < columns.length; d++) {
+    const w = colW[d];
+    if (rows[rows.length - 1].length && used + FLOW.colGap + w > bandWidth) { rows.push([]); used = 0; }
+    rows[rows.length - 1].push(d);
+    used += (used ? FLOW.colGap : 0) + w;
+  }
+
+  /* Anchor to where the diagram already is, so tidying does not fling the board
+     off to some absolute origin. Laying out twice in a row changes nothing. */
+  const originX = Math.round(Math.min(...flowed.map(c => c.x)));
+  const originY = Math.round(Math.min(...flowed.map(c => c.y)));
+
+  const obstacles = pinned.map(c => ({ x0: c.x, y0: c.y, x1: c.x + (c._w || 0), y1: c.y + (c._h || 0) }));
+  const place = new Map();
+
+  /* The lowest anything already placed reaches within a span of x, which is how
+     far down a new column has to start. Reading the skyline per column rather
+     than taking the bottom of the whole previous band is what lets a short
+     column tuck up beside a tall one. */
+  const skylineUnder = (x0, x1, floor) => {
+    let top = floor;
+    for (const [id, p] of place) {
+      const c = byId.get(id);
+      if (p.x < x1 + FLOW.colGap && p.x + (c._w || 0) + FLOW.colGap > x0) {
+        top = Math.max(top, p.y + (c._h || 0) + FLOW.bandGap);
+      }
+    }
+    return top;
+  };
+
+  rows.forEach((band, bi) => {
+    // Alternate direction. Doubling back keeps the join between the end of one
+    // band and the start of the next short, and keeps the camera moving in one
+    // continuous path rather than leaping back to the left margin.
+    const rightToLeft = bi % 2 === 1;
+    const widths = band.map(d => colW[d]);
+    const bandW = widths.reduce((t, w) => t + w + FLOW.colGap, -FLOW.colGap);
+
+    const xs = [];
+    let cursor = 0;
+    for (const w of widths) { xs.push(cursor); cursor += w + FLOW.colGap; }
+    const colX = band.map((d, i) => originX + (rightToLeft ? bandW - xs[i] - widths[i] : xs[i]));
+
+    /* The floor a band may not rise above. It starts at the top of the board and
+       is only pushed down by loose notes in the way, so the skyline is free to
+       tuck columns up wherever there is room. */
+    let floor = originY;
+
+    // Try the band where it wants to go; if it lands on a loose note, drop it
+    // below and try again. The note never moves.
+    for (let attempt = 0; attempt < 40; attempt++) {
+      const trial = new Map();
+
+      band.forEach((d, i) => {
+        /* Each column starts under whatever is actually above it, not under the
+           tallest thing in the whole band before it. One wide fork used to hold
+           every later column down to its depth, leaving a void beside the short
+           columns; now a column slides up into that space. Chains still read
+           straight, because a card is never placed above the card it came from —
+           the skyline can only push a column down, never lift it past its own
+           parent. */
+        let cursorY = skylineUnder(colX[i], colX[i] + colW[d], floor);
+        for (const c of columns[d]) {
+          const first = (parents.get(c.id) || [])[0];
+          const anchor = trial.get(first)?.y ?? place.get(first)?.y ?? cursorY;
+          const y = Math.round(Math.max(anchor, cursorY));
+          trial.set(c.id, { x: Math.round(colX[i]), y });
+          cursorY = y + (c._h || 160) + FLOW.laneGap;
+        }
+      });
+
+      /* Now walk back the other way and sit every card level with the middle of
+         what comes after it. Going forwards only, a card can be pushed down to
+         make room but never follows its own branches back up, so a ten-way fork
+         stayed pinned to the top of its branches and the whole spine leading
+         into it stayed at the top of the board, with the emptiness collected
+         underneath. Pulling parents down onto their children closes that: it
+         cuts the largest empty area on this board by about forty per cent
+         against no centring at all, and takes some crossings with it. */
+      for (let i = band.length - 2; i >= 0; i--) {
+        const d = band[i], nextDepth = band[i + 1];
+        for (const c of columns[d]) {
+          const branchIds = (kids.get(c.id) || [])
+            .filter(k => trial.has(k) && depth.get(k) === nextDepth);
+          if (!branchIds.length) continue;
+          const top = Math.min(...branchIds.map(k => trial.get(k).y));
+          const bot = Math.max(...branchIds.map(k => trial.get(k).y + (byId.get(k)._h || 160)));
+          trial.get(c.id).y = Math.round((top + bot) / 2 - (c._h || 160) / 2);
+        }
+        // Centring can push a card into its own neighbour, so settle the column
+        // again afterwards, and never above where the column was allowed to start.
+        /* Settle in the column's own order, never in the order centring left
+           them in. Branches of a fork that all lead to the same next card get
+           centred on it, and centring subtracts half a card's height — so the
+           tallest branch floats to the top and the order silently changes.
+           Three roles written planner, worker, auditor came out worker first,
+           and Present then walked them that way. Centring may move a column,
+           never reshuffle it. */
+        const top = skylineUnder(colX[i], colX[i] + colW[d], floor);
+        let cy = top;
+        for (const c of columns[d]) {
+          const t = trial.get(c.id);
+          t.y = Math.round(Math.max(t.y, cy));
+          cy = t.y + (c._h || 160) + FLOW.laneGap;
+        }
+      }
+
+      const hits = obstacles.some(o => {
+        for (const [id, p] of trial) {
+          const c = byId.get(id);
+          if (p.x < o.x1 + FLOW.colGap / 2 && p.x + (c._w || 0) + FLOW.colGap / 2 > o.x0 &&
+              p.y < o.y1 + FLOW.laneGap / 2 && p.y + (c._h || 0) + FLOW.laneGap / 2 > o.y0) return true;
+        }
+        return false;
+      });
+
+      if (!hits || attempt === 39) {
+        for (const [id, p] of trial) place.set(id, p);
+        return;
+      }
+      // Clear the lowest note we are sitting on, then retry.
+      const lowest = Math.max(...obstacles
+        .filter(o => o.y1 > floor)
+        .map(o => o.y1), floor);
+      floor = lowest + FLOW.laneGap;
+    }
+  });
+
+  let changed = false;
+  for (const [id, p] of place) {
+    const c = byId.get(id);
+    if (c.x !== p.x || c.y !== p.y) { c.x = p.x; c.y = p.y; changed = true; }
+  }
+  return changed;
+}
+
+/** Is the board holding itself in the flow layout? */
+const flowOn = () => Atlas.board?.flow !== false;
+
+/* Whether a long chain wraps to a band below, or just keeps going right.
+ *
+ * Wrapping suits a board you want to see whole — an establishing shot, or a
+ * still. Not wrapping suits one you read as a timeline, where the camera only
+ * ever travels one way and the board is allowed to be as wide as the argument
+ * is long. */
+const wrapOn = () => Atlas.board?.wrap !== false;
+
+/* How strongly arrows draw. Resting arrows sit back so the words stay louder
+   than the lines; the ones on the selected card come up to full. Both are the
+   board's to change, and a theme can set its own. */
+const ARROW_DIM = 0.45, ARROW_LIVE = 1;
+const arrowDim  = () => Atlas.board?.arrowOpacity ?? Themes.active?.arrows?.opacity ?? ARROW_DIM;
+const arrowLive = () => Atlas.board?.arrowActiveOpacity ?? Themes.active?.arrows?.activeOpacity ?? ARROW_LIVE;
+
+/**
+ * Place cards that arrived without coordinates.
+ *
+ * An agent describes cards and how they link; it never computes geometry, because
+ * only the browser can measure text and a second estimator is exactly what drifted
+ * out of sync in v1. Columns follow the arrow graph and wrap toward a 16:9 shape
+ * rather than growing rightward into an unreadable ribbon.
+ */
+function arrange(ids) {
+  const cards = Atlas.board.cards;
+  const set = ids ? new Set(ids) : new Set(cards.map(c => c.id));
+  const subject = cards.filter(c => set.has(c.id));
+  if (!subject.length) return false;
+
+  const children = new Map(cards.map(c => [c.id, []]));
+  const indeg = new Map(cards.map(c => [c.id, 0]));
+  for (const a of Atlas.board.arrows || []) {
+    if (!children.has(a.from.cardId) || !indeg.has(a.to.cardId)) continue;
+    children.get(a.from.cardId).push(a.to.cardId);
+    indeg.set(a.to.cardId, indeg.get(a.to.cardId) + 1);
+  }
+
+  // Longest-path depth, so an arrow always points forward.
+  const depth = new Map(cards.map(c => [c.id, 0]));
+  const order = cards.map(c => c.id).sort((p, q) => (indeg.get(p) || 0) - (indeg.get(q) || 0));
+  for (let pass = 0; pass < cards.length; pass++) {
+    let moved = false;
+    for (const id of order) {
+      for (const kid of children.get(id) || []) {
+        if (depth.get(kid) < depth.get(id) + 1) { depth.set(kid, depth.get(id) + 1); moved = true; }
+      }
+    }
+    if (!moved) break;
+  }
+
+  const columns = new Map();
+  for (const c of subject) {
+    const d = depth.get(c.id) || 0;
+    if (!columns.has(d)) columns.set(d, []);
+    columns.get(d).push(c);
+  }
+
+  const colW = DEFAULT_W + 120;
+  // Wrap once the strip is wider than it is tall, aiming at a frame-shaped board.
+  const perRow = Math.max(1, Math.min(columns.size, Math.ceil(Math.sqrt(columns.size * 1.9))));
+  const originX = 60, originY = 60;
+  let rowTop = originY;
+  let rowIndex = 0, rowMaxH = 0;
+
+  for (const key of [...columns.keys()].sort((a, b) => a - b)) {
+    const col = rowIndex % perRow;
+    if (col === 0 && rowIndex > 0) { rowTop += rowMaxH + 90; rowMaxH = 0; }
+    let y = rowTop;
+    for (const c of columns.get(key)) {
+      c.x = originX + col * colW;
+      c.y = Math.round(y);
+      y += (c._h || 180) + GAP;
+    }
+    rowMaxH = Math.max(rowMaxH, y - rowTop);
+    rowIndex++;
+  }
+  return true;
+}
+
+/**
+ * Push neighbours out of the way of a card being dragged, live.
+ *
+ * Reflow only runs when something grows, and only downward, because a general
+ * resolve pass overrides deliberate placement. This is the opposite case: while
+ * you are actively dragging, you have said where the card goes, so everything
+ * else yields.
+ *
+ * The whole layout is recomputed from `baseline` — where every card sat when the
+ * drag began — on every frame. That is what makes it feel solid. The result is a
+ * pure function of where the lead card is right now, so the same gesture always
+ * lands the same way, dragging back brings everything home, and how fast you
+ * move the mouse changes nothing.
+ *
+ * Nudging cards by their current overlap and keeping the result, which is what
+ * this did before, accumulates instead: a slow drag and a fast drag over the same
+ * path ended somewhere different, shoved cards never came back, and once a card
+ * was pushed past the lead's centre the direction test inverted and it oscillated.
+ */
+function pushNeighbours(lead, baseline, axisLock) {
+  const cards = Atlas.board.cards;
+  const pad = GAP / 2;
+
+  // Everything starts the frame where it started the drag, then we solve.
+  for (const c of cards) {
+    if (c.id === lead.id) continue;
+    const p = baseline.get(c.id);
+    if (p) { c.x = p.x; c.y = p.y; }
+  }
+
+  /* A shoved card shoves the next one, so this runs as a queue rather than a
+     fixed number of sweeps. A fixed count silently gives up part way down a long
+     line: at six sweeps, dragging into the top of an eight-row column left the
+     bottom cards still overlapping, because the shove had further to travel than
+     it was allowed to. The cap below only exists so a pathological board cannot
+     spin; ordinary boards drain the queue long before reaching it. */
+  const moved = new Set();
+  const queue = [lead];
+  const cap = cards.length * 8 + 16;
+  let pops = 0;
+
+  while (queue.length && pops++ < cap) {
+    const a = queue.shift();
+    const aw = a._w || 0, ah = a._h || 0;
+    for (const b of cards) {
+      if (b.id === a.id || b.id === lead.id) continue;
+      const bw = b._w || 0, bh = b._h || 0;
+
+      /* Two cards placed closer together than the standard gap were put there on
+         purpose, so this keeps whatever clearance they already had rather than
+         prising them apart to the full gap. Without that, dragging any card on a
+         tightly packed board made the whole thing spring open, and it stayed
+         open. The pair is still never allowed to actually overlap. */
+      const ap = baseline.get(a.id) || a, bp = baseline.get(b.id) || b;
+      const rest = Math.max(ap.x - (bp.x + bw), bp.x - (ap.x + aw),
+                            ap.y - (bp.y + bh), bp.y - (ap.y + ah));
+      const gap = Math.max(0, Math.min(pad, rest));
+
+      // How far b would have to travel each way to be clear of a. Measuring the
+      // escape rather than the width of the overlap matters once a card is
+      // dragged far enough to cover a neighbour outright: the overlap is then
+      // narrower than the distance needed to get out, so shifting by it leaves
+      // the two still on top of each other, every frame, for the rest of the
+      // drag. That is the overlapping that would not go away.
+      const exR = (a.x + aw + gap) - b.x;
+      const exL = (b.x + bw) - (a.x - gap);
+      const exD = (a.y + ah + gap) - b.y;
+      const exU = (b.y + bh) - (a.y - gap);
+      if (exR <= 0 || exL <= 0 || exD <= 0 || exU <= 0) continue;   // already clear
+
+      // Axis and direction are settled at first contact and held until the card
+      // is clear. Recomputed every frame they invert the moment the lead passes
+      // the card's centre, and it gets hauled back through the card pushing it.
+      // Fixing them on contact is also what makes this read as shoving things
+      // along ahead of you rather than cards deciding for themselves.
+      const ex = Math.min(exR, exL), ey = Math.min(exD, exU);
+      const shortestWayOut = () => ex < ey
+        ? { axis: 'x', sign: exR <= exL ? 1 : -1 }
+        : { axis: 'y', sign: exD <= exU ? 1 : -1 };
+
+      let lock = axisLock.get(b.id);
+      if (!lock) axisLock.set(b.id, lock = shortestWayOut());
+      else {
+        // The hold is what stops a card flip-flopping as ex and ey cross, but
+        // it is not absolute: once the other way out is less than half as far,
+        // clinging to the original axis would fling the card across the board
+        // to escape an overlap it could step out of.
+        const held  = lock.axis === 'x' ? ex : ey;
+        const other = lock.axis === 'x' ? ey : ex;
+        if (other * 2 < held) axisLock.set(b.id, lock = shortestWayOut());
+      }
+
+      if (lock.axis === 'x') b.x = Math.round(b.x + (lock.sign > 0 ? exR : -exL));
+      else                   b.y = Math.round(b.y + (lock.sign > 0 ? exD : -exU));
+
+      // Re-queued every time it actually moves, because a card already shoved
+      // once can be caught again by whatever it shoved into.
+      moved.add(b.id);
+      queue.push(b);
+    }
+  }
+
+  // A card that is clear again forgets its lock, so a later approach from a
+  // different side is free to choose afresh.
+  for (const id of [...axisLock.keys()]) if (!moved.has(id)) axisLock.delete(id);
+  return moved;
+}
+
+/** Cards written by an agent arrive with no position. Give them one. */
+function placeUnpositioned() {
+  const need = Atlas.board.cards.filter(c => c.x == null || c.y == null);
+  if (!need.length) return false;
+  const fresh = new Set(need.map(c => c.id));
+  for (const c of need) { c.x = c.x ?? 0; c.y = c.y ?? 0; }
+  measure();
+
+  // Agent-written cards arrive with no coordinates at all, so this is the first
+  // and often only layout the board ever gets. It has to be the same one the
+  // Tidy button gives, or a board looks different depending on who built it.
+  if (!flowOn()) { arrange(null); return true; }
+
+  /* Loose cards get a position before the flow runs. The rule that a card with
+     no arrows is furniture, never to be moved, is about respecting where you put
+     something — and a card that has never been placed has no such position to
+     respect. Left as furniture at the origin, every loose note an agent wrote
+     landed in the same spot, stacked on top of the others. They go in a margin
+     to the left of the diagram, and are furniture from then on. */
+  const flowed = flowedIds();
+  const loose = need.filter(c => !flowed.has(c.id));
+  if (loose.length) {
+    const settled = Atlas.board.cards.filter(c => !fresh.has(c.id));
+    const leftEdge = settled.length ? Math.min(...settled.map(c => c.x)) : 0;
+    const topEdge  = settled.length ? Math.min(...settled.map(c => c.y)) : 0;
+    const widest = Math.max(DEFAULT_W, ...loose.map(c => c._w || DEFAULT_W));
+    let y = topEdge;
+    for (const c of loose) {
+      c.x = Math.round(leftEdge - widest - FLOW.colGap * 2);
+      c.y = Math.round(y);
+      y += (c._h || 160) + FLOW.laneGap;
+    }
+  }
+  flowLayout();
+  return true;
+}
+
+/* The next card in a direction.
+ *
+ * Scored on distance with a strong bias along the axis you asked for, so a card
+ * slightly off to the side is still reachable but the one straight ahead wins.
+ * Anything behind you does not count. With nothing selected, start from whatever
+ * is nearest the middle of the screen. */
+function nearestCard(from, dir) {
+  const cards = Atlas.board.cards;
+  if (!cards.length) return null;
+  const mid = c => ({ x: c.x + (c._w || DEFAULT_W) / 2, y: c.y + (c._h || 160) / 2 });
+  if (!from) {
+    const at = camera.toBoard(innerWidth / 2, innerHeight / 2);
+    return cards.reduce((best, c) => {
+      const m = mid(c), d = (m.x - at.x) ** 2 + (m.y - at.y) ** 2;
+      return !best || d < best.d ? { c, d } : best;
+    }, null)?.c ?? null;
+  }
+  const a = mid(from);
+  const along = { left: -1, right: 1, up: 0, down: 0 }[dir];
+  const vert = dir === 'up' || dir === 'down';
+  const sign = vert ? (dir === 'down' ? 1 : -1) : along;
+
+  let best = null;
+  for (const c of cards) {
+    if (c.id === from.id) continue;
+    const m = mid(c);
+    const forward = vert ? (m.y - a.y) * sign : (m.x - a.x) * sign;
+    if (forward <= 1) continue;                       // behind, or level with us
+    const sideways = Math.abs(vert ? m.x - a.x : m.y - a.y);
+    const score = forward + sideways * 2.2;
+    if (!best || score < best.score) best = { c, score };
+  }
+  return best?.c ?? null;
+}
+
+/** Lay the board out once, by hand. */
+function tidy() {
+  measure();
+  const did = flowLayout();
+  reflow();                     // loose notes still must not sit on each other
+  positionAll();
+  Atlas.apply({ type: 'setBoard', patch: {} }, { label: 'Tidy board', reflow: false });
+  camera.fit();
+  const loose = Atlas.board.cards.length - flowedIds().size;
+  flash(did || loose
+    ? `Tidied${loose ? ` — ${loose} loose ${loose === 1 ? 'note' : 'notes'} left where ${loose === 1 ? 'it is' : 'they are'}` : ''}`
+    : 'Nothing to tidy yet — connect some cards with arrows');
+}
+
+// ---------------------------------------------------------------- render
+
+/** Stable hash, so a card's tilt never changes between renders. */
+function hashId(id) { let h = 0; for (let i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) | 0; return Math.abs(h); }
+
+/* Escapes `"` too: templates put esc() output inside attributes (a link's URL,
+   a board's name and path), and a pasted or agent-written value is untrusted. */
+const esc = t => String(t ?? '').replace(/[&<>"]/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[m]));
+/** For values going inside a double-quoted HTML attribute. */
+const attrEsc = t => String(t ?? '').replace(/[&<>"]/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[m]));
+
+function typeStyle(k) {
+  if (!isTextKind(k.kind)) return '';
+  const t = typeOf(k);
+  const fam = (FONTS[t.family] || FONTS.serif).stack;
+  const big = t.size >= 26;
+  return `font-family:${fam};font-size:${t.size}px;font-weight:${t.weight};text-align:${t.align};` +
+         `line-height:${big ? 1.16 : 1.5};letter-spacing:${big ? '-.015em' : '0'}`;
+}
+
+/* `editable` is the card's, not the component's. Text on an unselected card is
+   not editable at all, so the pointer stays an arrow, the first click lands on
+   the card rather than dropping a caret into a sentence, and the card can be
+   dragged by its writing like any other part of it. Select it and the words
+   become words again. The order was always the intent — the panel has said
+   "click a card, then click again inside it" from the start — but permanently
+   editable text meant the very first click skipped the card entirely. */
+function componentHTML(k, selected, selectedId, editable = false) {
+  const cls = ['cmp', k.kind, 'tone-' + typeOf(k).tone, selected ? 'selcmp' : ''].filter(Boolean).join(' ');
+  const attr = `class="${cls}" data-k="${attrEsc(k.id)}" style="${attrEsc(typeStyle(k))}"`;
+  const ce = editable ? 'contenteditable' : '';
+  const grip = `<span class="grip">
+      <button class="draghandle" data-dragcmp="${k.id}" title="Drag to move">⠿</button>
+      <button data-act="rm" title="Remove">✕</button></span>`;
+
+  switch (k.kind) {
+    case 'title': case 'headline': case 'text': case 'quote': case 'code':
+      return `<div ${attr}><span ${ce} data-edit="text">${esc(k.text)}</span>${grip}</div>`;
+    case 'bullets':
+      return `<div ${attr}><ul>${k.items.map((it, i) =>
+        `<li><span ${ce} data-edit="items.${i}">${esc(it)}</span></li>`).join('')}</ul>${grip}</div>`;
+    case 'checklist': {
+      const done = k.done || [];
+      return `<div ${attr}><ul>${k.items.map((it, i) => `
+        <li class="${done[i] ? 'ticked' : ''}">
+          <button class="tick" data-tick="${k.id}.${i}"
+                  role="checkbox" aria-checked="${done[i] ? 'true' : 'false'}"
+                  aria-label="${done[i] ? 'Untick' : 'Tick'} ${attrEsc(it)}">${done[i] ? '✓' : ''}</button>
+          <span ${ce} data-edit="items.${i}">${esc(it)}</span>
+        </li>`).join('')}</ul>${grip}</div>`;
+    }
+    case 'image': {
+      const src = Store.mediaSrc(k.media);
+      return `<div ${attr}>${src
+        ? `<img src="${attrEsc(src)}" alt="">`
+        : `<button class="ph" data-pickimage="${k.id}"><span>Click to choose an image</span><em>or paste, or drop one on the canvas</em></button>`}${grip}</div>`;
+    }
+    case 'divider':
+      return `<div ${attr}>${grip}</div>`;
+    case 'link':
+      return `<div ${attr} data-openurl="${esc(k.url || '')}">
+        <div class="fav"></div>
+        <div class="linkbody"><b>${esc(k.title)}</b>${k.description ? `<em>${esc(k.description.slice(0, 120))}</em>` : ''}<span>${esc(k.host)}</span></div>
+        ${grip}</div>`;
+    case 'board': {
+      const target = k.boardId ? UI.lib.index.find(b => b.id === k.boardId) : null;
+      return `<div ${attr} data-goboard="${esc(k.boardId || '')}">
+        <div class="boardchip">
+          <span class="bicon">▦</span>
+          <span><b>${esc(target?.name || k.boardName || 'Missing board')}</b>
+          <span>${target ? 'board in your library' : 'not found — it may have been trashed'}</span></span>
+        </div>${grip}</div>`;
+    }
+    case 'widget': {
+      const src = k.file ? Store.fileSrc('widgets/' + k.file) : null;
+      return `<div ${attr}>${src
+        ? `<iframe class="widget" style="height:${Number(k.height) || 260}px" sandbox="allow-scripts" src="${esc(src)}"></iframe>`
+        : '<div class="ph widgetph">HTML widget — no file yet</div>'}${grip}</div>`;
+    }
+    case 'toggle':
+      return `<div ${attr.replace('class="cmp', `class="cmp${k.open ? ' open' : ''}`)}>
+        <div class="thead"><button class="tchev" data-toggle="${k.id}">▶</button><span ${ce} data-edit="text">${esc(k.text)}</span></div>
+        <div class="tbody"><div class="tinner">
+          ${(k.children || []).map(child => componentHTML(child, selectedId === child.id, selectedId, editable)).join('')
+            || `<button class="tempty" data-fill="${k.id}">Nothing inside yet — click to write</button>`}
+        </div></div>${grip}</div>`;
+    case 'accordion':
+      return `<div ${attr.replace('class="cmp', `class="cmp${k.open ? ' open' : ''}`)}>
+        <div class="head" data-acc="${k.id}"><span class="chev">▶</span><span ${ce} data-edit="text">${esc(k.text)}</span></div>
+        <div class="body"><div><p>${esc(k.body)}</p></div></div>${grip}</div>`;
+    default: return '';
+  }
+}
+
+function cardHTML(c, nested = false) {
+  const chrome = c.chrome.background || c.chrome.border;
+  const dark = c.chrome.background && DARK_FILLS.has(c.chrome.fill);
+  const cls = ['card',
+    c.chrome.background ? 'bg' : '', c.chrome.border ? 'bd' : '',
+    chrome ? '' : 'bare', dark ? 'dark' : '',
+    Atlas.sel.cardId === c.id ? 'sel' : '',
+    c.height.mode === 'fixed' ? 'hfixed' : '',
+  ].filter(Boolean).join(' ');
+
+  // Placement jitter. Biased away from zero, or half the cards land dead square
+  // and the hand-placed feeling only shows up on some of them.
+  const jit = Themes.active?.jitter || 0;
+  const h = hashId(c.id);
+  const tilt = jit ? (((h & 1) ? 1 : -1) * (0.45 + 0.55 * ((h >> 1) % 1000) / 1000) * jit).toFixed(2) : 0;
+
+  const style = [
+    nested ? '' : `left:${c.x}px`, nested ? '' : `top:${c.y}px`,
+    tilt ? `transform:rotate(${tilt}deg)` : '',
+    `--fill:var(${FILLS[c.chrome.fill] || FILLS.white})`,
+    `--stroke:${dark ? 'rgba(255,255,255,.16)' : 'var(--line)'}`,
+    c.width.mode === 'fixed' ? `width:${c.width.value}px` : 'width:max-content;max-width:760px',
+    c.height.mode === 'fixed' ? `height:${c.height.value}px` : '',
+  ].filter(Boolean).join(';');
+
+  const selected = Atlas.sel.cardId === c.id;
+  const kids = c.children.length ? `<div class="kids">${c.children.map(k => cardHTML(k, true)).join('')}</div>` : '';
+  const adder = `<div class="adder">
+      <button data-add="text">+ Text</button>
+      <button data-add="title">+ Title</button>
+      <button data-add="headline">+ Headline</button>
+      <button data-add="bullets">+ List</button>
+      <button data-add="checklist">+ Checklist</button>
+      <button data-add="image">+ Image</button>
+      <button data-add="code">+ Code</button>
+      <button data-add="divider">+ Divider</button>
+      <button data-add="toggle">+ Toggle</button>
+    </div>`;
+  const handles = selected && !nested
+    ? `<div class="rz e" data-rz="e"></div><div class="rz s" data-rz="s"></div><div class="rz se" data-rz="se"></div>` +
+      ['n', 'e', 's', 'w'].map(d => `<div class="dot ${d}" data-dot="${d}" title="Drag to connect"></div>`).join('')
+    : '';
+
+  return `<div id="${c.id}" class="${cls}" data-c="${c.id}" style="${attrEsc(style)}">
+    ${c.components.map(k => componentHTML(k, selected && Atlas.sel.cmpId === k.id, selected ? Atlas.sel.cmpId : null, selected)).join('')}
+    ${kids}${adder}${handles}
+  </div>`;
+}
+
+/* ---------------------------------------------------------------- virtualisation
+ *
+ * Only cards near the viewport exist as DOM. A 2,000-card board held every one
+ * live, which cost 254MB; RAM is the one resource worth spending effort on here.
+ *
+ * Everything else still needs to know how big every card is — reflow, arrow
+ * routing and fit all work off the model — so sizes are measured once, in
+ * chunks, and cached against the card's content. Nothing above this layer can
+ * tell the difference.
+ */
+
+/* Virtualisation only earns its keep on a board big enough to need it. Below
+   this, every card is mounted and the camera does no DOM work at all, which is
+   the behaviour that was working. Memory was never the bottleneck at this size:
+   a 200-card board measured 120MB either way. */
+const VIRTUALISE_ABOVE = 400;
+const MOUNT_MARGIN = 1400;     // mount this far outside the viewport
+const KEEP_MARGIN = 2600;      // and do not unmount until this far out
+
+const virtualising = () => Atlas.board && Atlas.board.cards.length > VIRTUALISE_ABOVE;
+const sizeCache = new Map();   // cardId -> { key, w, h }
+const mountedEls = new Map();  // cardId -> element
+const elPool = [];
+let pinned = new Set();   // cards that must stay mounted regardless of the camera
+
+/** What a card's measured size depends on. */
+function sizeKey(c) {
+  const own = x => [x.width, x.height, x.chrome.background, x.chrome.border,
+                    allCmps(x).map(({ cmp }) => [cmp.kind, cmp.text, cmp.items, cmp.done, cmp.open,
+                                                 cmp.size, cmp.family, cmp.weight, cmp.height]),
+                    // A card renders its nested children inside itself, so its height
+                    // depends on them. Leaving them out left the cache handing back a
+                    // stale size forever, and a card with a wrong size is invisible to
+                    // the push system.
+                    (x.children || []).map(own)];
+  return JSON.stringify([own(c), Atlas.board.theme, Atlas.board.type]);
+}
+
+function takeEl() { return elPool.pop() || document.createElement('div'); }
+
+/* The size cache is derived and disposable, but rebuilding it means laying out
+   every card on the board, which on 2,000 cards costs three seconds and leaves
+   the renderer holding memory it does not need. So it is written beside the
+   board and read back on open. Delete the file and nothing is lost. */
+let sizesDirty = false;
+let sizesTimer = null;
+
+async function loadSizes() {
+  sizeCache.clear();
+  try {
+    const raw = await Store.readSidecar('sizes.json');
+    if (!raw) return;
+    for (const [id, v] of Object.entries(JSON.parse(raw))) sizeCache.set(id, v);
+  } catch {}
+}
+
+function scheduleSizeSave() {
+  sizesDirty = true;
+  clearTimeout(sizesTimer);
+  sizesTimer = setTimeout(() => {
+    if (!sizesDirty) return;
+    sizesDirty = false;
+    const live = new Set(Atlas.board.cards.map(c => c.id));
+    const out = {};
+    for (const [id, v] of sizeCache) if (live.has(id)) out[id] = v;
+    Store.writeSidecar('sizes.json', JSON.stringify(out));
+  }, 1500);
+}
+
+function mountCard(c, vp) {
+  let el = mountedEls.get(c.id);
+  if (!el) { el = takeEl(); mountedEls.set(c.id, el); vp.appendChild(el); }
+  const html = cardHTML(c);
+  // Replace in place so the pooled node keeps its position in the viewport.
+  const tmp = document.createElement('div');
+  tmp.innerHTML = html;
+  const fresh = tmp.firstElementChild;
+  el.replaceWith(fresh);
+  mountedEls.set(c.id, fresh);
+  return fresh;
+}
+
+function unmountCard(id) {
+  const el = mountedEls.get(id);
+  if (!el) return;
+  el.remove();
+  if (elPool.length < 80) elPool.push(el);
+  mountedEls.delete(id);
+}
+
+/** Cards whose rectangle falls within a margin of the viewport. */
+function cardsNear(margin) {
+  if (!virtualising()) return new Set(Atlas.board.cards.map(c => c.id));
+  const m = margin / camera.z;
+  const x0 = (0 - camera.x) / camera.z - m, y0 = (0 - camera.y) / camera.z - m;
+  const x1 = (innerWidth - camera.x) / camera.z + m, y1 = (innerHeight - camera.y) / camera.z + m;
+  const out = new Set();
+  for (const c of Atlas.board.cards) {
+    const w = c._w || 380, h = c._h || 160;
+    if (c.x < x1 && c.x + w > x0 && c.y < y1 && c.y + h > y0) out.add(c.id);
+  }
+  return out;
+}
+
+/** Sizes for every card, measured in chunks so peak memory stays flat. */
+function measureAll() {
+  const vp = document.getElementById('viewport');
+  const todo = [];
+  for (const c of Atlas.board.cards) {
+    const key = sizeKey(c);
+    const hit = sizeCache.get(c.id);
+    if (hit && hit.key === key) { c._w = hit.w; c._h = hit.h; continue; }
+    todo.push({ c, key });
+  }
+  if (!todo.length) return;
+
+  const scratch = document.createElement('div');
+  scratch.style.cssText = 'position:absolute;left:0;top:0;visibility:hidden;pointer-events:none';
+  vp.appendChild(scratch);
+  for (let i = 0; i < todo.length; i += 150) {
+    const batch = todo.slice(i, i + 150);
+    scratch.innerHTML = batch.map(({ c }) => cardHTML(c)).join('');
+    const els = scratch.children;
+    for (let j = 0; j < batch.length; j++) {
+      const { c, key } = batch[j], el = els[j];
+      c._w = el.offsetWidth; c._h = el.offsetHeight;
+      sizeCache.set(c.id, { key, w: c._w, h: c._h });
+    }
+  }
+  scratch.remove();
+  scheduleSizeSave();
+}
+
+/** Bring the DOM in line with what is actually on screen. */
+function syncMounted() {
+  const vp = document.getElementById('viewport');
+  if (!vp) return;
+  const need = cardsNear(MOUNT_MARGIN);
+  const keep = cardsNear(KEEP_MARGIN);
+  // The card being edited or selected stays put wherever the camera goes.
+  if (Atlas.sel.cardId) { need.add(Atlas.sel.cardId); keep.add(Atlas.sel.cardId); }
+  for (const id of pinned) { need.add(id); keep.add(id); }
+
+  for (const id of [...mountedEls.keys()]) if (!keep.has(id)) unmountCard(id);
+  for (const id of need) {
+    if (mountedEls.has(id)) continue;
+    const c = Atlas.card(id);
+    if (c) mountCard(c, vp);
+  }
+}
+
+let renderSeq = 0;
+
+function render() {
+  /* Nothing to draw with no board, and nothing worth drawing while another
+     screen is in front: the stage is `display:none` then, so every card measures
+     zero and the size cache would fill up with rubbish. Coming back to a board
+     re-renders it. */
+  if (!Atlas.board || document.body.dataset.route !== 'board') return;
+  renderSeq++;
+  const vp = document.getElementById('viewport');
+  const caret = editingCaret();   // the rebuild below is about to throw it away
+  vp.innerHTML = '<svg id="wires"></svg>';
+  mountedEls.clear();
+  elPool.length = 0;
+  measureAll();
+  syncMounted();
+  if (placeUnpositioned()) { positionAll(); measure(); save(); }
+  if (pendingReflow) {
+    pendingReflow = false;
+    // With the flow on, the layout is the board's shape and it is reasserted
+    // after every change. With it off, all that is left is stopping growth from
+    // running a card into the one below it.
+    if (flowOn()) flowLayout(); else reflow();
+    positionAll();
+  }
+  markClipped();
+  // The theme sets a weight; a board may override it.
+  const root = document.documentElement;
+  root.style.setProperty('--arrow-w',
+    String(Atlas.board.arrowWidth ?? Themes.active?.arrows?.width ?? 1.8));
+  root.style.setProperty('--arrow-dim', String(arrowDim()));
+  root.style.setProperty('--arrow-live', String(arrowLive()));
+  // The layout switch lives in the status bar, so it has to say which way it is.
+  const fb = document.getElementById('flowBtn');
+  if (fb) {
+    fb.classList.toggle('on', flowOn());
+    fb.textContent = flowOn() ? 'Layout on' : 'Layout off';
+    fb.title = flowOn()
+      ? 'Connected cards are held in the layout. Click to place them freely. (⌥⌘L)'
+      : 'Place cards freely. Click to lay them out along the arrows. (⌥⌘L)';
+  }
+  renderArrows();
+  drawSidebar();
+  restoreCaret(caret);
+}
+
+/* Move the selected-part highlight inside a card that is already mounted.
+   Returns false if there is no such card on screen, in which case the caller
+   still needs a full redraw. */
+function markSelected() {
+  const el = mountedEls.get(Atlas.sel.cardId);
+  if (!el) return false;
+  for (const n of el.querySelectorAll('.cmp.selcmp')) n.classList.remove('selcmp');
+  if (Atlas.sel.cmpId) el.querySelector(`[data-k="${Atlas.sel.cmpId}"]`)?.classList.add('selcmp');
+  return true;
+}
+
+/** Put one card's element where the model says it is. */
+function paintCard(id) {
+  const el = mountedEls.get(id), c = Atlas.card(id);
+  if (el && c) { el.style.left = c.x + 'px'; el.style.top = c.y + 'px'; }
+}
+
+/* Pointer events can arrive faster than the screen refreshes, and routing every
+   arrow is real work. Coalescing to one pass per frame means a fast drag does the
+   work once per painted frame instead of several times for the same frame. */
+let arrowFrame = 0;
+function queueArrows() {
+  if (arrowFrame) return;
+  // The flag is cleared before the work, not after, so a throw inside routing
+  // cannot leave it stuck on and silently stop arrows redrawing for good.
+  arrowFrame = requestAnimationFrame(() => { arrowFrame = 0; renderArrows(); });
+}
+
+// ---------------------------------------------------------------- arrows
+//
+// Anchors are chosen from the facing sides at draw time, so moving or resizing a
+// card reroutes rather than leaving a line pointing at where it used to be.
+
+const GAP_ARROW = 10;
+const CLEAR = 10;          // how far a route stays off a card it is passing
+
+function rectOf(c) { return { x: c.x, y: c.y, w: c._w || 0, h: c._h || 0 }; }
+
+/* Every card near a run, without asking every card on the board.
+ *
+ * Routing and its cache key both need that list, and taking it by scanning the
+ * whole board once per arrow is O(arrows × cards): one pass over a 2,000-card
+ * board cost 104ms, which is v1's "work proportional to the board, per frame"
+ * wearing a different hat. A uniform grid answers it in the size of the answer.
+ *
+ * Rebuilt per pass rather than maintained. A pass already walks every card once
+ * to draw them, so building it is free next to what it saves, and an index that
+ * could go stale would be a new way to route an arrow straight through a card. */
+const CELL = 1000;
+
+function nearIndex(cards) {
+  const cells = new Map();
+  for (const c of cards) {
+    const i1 = Math.floor((c.x + (c._w || 0)) / CELL), j1 = Math.floor((c.y + (c._h || 0)) / CELL);
+    for (let i = Math.floor(c.x / CELL); i <= i1; i++) {
+      for (let j = Math.floor(c.y / CELL); j <= j1; j++) {
+        const k = i + ',' + j, list = cells.get(k);
+        if (list) list.push(c); else cells.set(k, [c]);
+      }
+    }
+  }
+  return (x0, y0, x1, y1) => {
+    const out = new Set();
+    for (let i = Math.floor(x0 / CELL); i <= Math.floor(x1 / CELL); i++) {
+      for (let j = Math.floor(y0 / CELL); j <= Math.floor(y1 / CELL); j++) {
+        for (const c of cells.get(i + ',' + j) || []) out.add(c);
+      }
+    }
+    return out;
+  };
+}
+
+/** Where an arrow leaves or meets a card, on a given side. */
+function anchorOn(r, side) {
+  const g = GAP_ARROW;
+  switch (side) {
+    case 'e': return { x: r.x + r.w + g, y: r.y + r.h / 2, dir: 'e' };
+    case 'w': return { x: r.x - g,       y: r.y + r.h / 2, dir: 'w' };
+    case 's': return { x: r.x + r.w / 2, y: r.y + r.h + g, dir: 's' };
+    default:  return { x: r.x + r.w / 2, y: r.y - g,       dir: 'n' };
+  }
+}
+
+/** Does an axis-aligned segment cut through any of these rectangles? */
+function segHits(x1, y1, x2, y2, rects) {
+  for (const r of rects) {
+    if (Math.abs(x1 - x2) < 0.5) {
+      if (x1 > r.x && x1 < r.x + r.w &&
+          Math.max(y1, y2) > r.y && Math.min(y1, y2) < r.y + r.h) return true;
+    } else {
+      if (y1 > r.y && y1 < r.y + r.h &&
+          Math.max(x1, x2) > r.x && Math.min(x1, x2) < r.x + r.w) return true;
+    }
+  }
+  return false;
+}
+
+/** Does this segment set off the way the anchor points? */
+function leavesCorrectly(a, b, dir) {
+  const dx = b.x - a.x, dy = b.y - a.y;
+  if (dir === 'e') return dx >= -0.5;
+  if (dir === 'w') return dx <= 0.5;
+  if (dir === 's') return dy >= -0.5;
+  return dy <= 0.5;
+}
+
+/**
+ * Route an arrow so it respects every card it passes.
+ *
+ * A single dog-leg has one free variable, which is not enough on a grid: some
+ * runs have to step around two ways at once. So this is a real orthogonal search
+ * rather than a handful of guessed channels.
+ *
+ * The lattice is built only from the coordinates that can matter: the two
+ * anchors, and each nearby card's edges pushed out by the clearance. That is a
+ * few hundred nodes at most, so A* over it costs well under a millisecond and
+ * can run while a card is being dragged.
+ */
+function routeArrow(a, b, near, arrowId) {
+  // `near` is already only the cards that can be in the way. Give each of them
+  // the clearance a route keeps off a card it is passing.
+  const rects = near.map(r => ({ x: r.x - CLEAR, y: r.y - CLEAR, w: r.w + CLEAR * 2, h: r.h + CLEAR * 2 }));
+
+  const dx = (b.x + b.w / 2) - (a.x + a.w / 2);
+  const dy = (b.y + b.h / 2) - (a.y + a.h / 2);
+  const sidesFor = (primary) => primary === 'h'
+    ? (dx >= 0 ? ['e', 's', 'n', 'w'] : ['w', 's', 'n', 'e'])
+    : (dy >= 0 ? ['s', 'e', 'w', 'n'] : ['n', 'e', 'w', 's']);
+  const startSides = sidesFor(Math.abs(dx) >= Math.abs(dy) ? 'h' : 'v');
+  const endSides = sidesFor(Math.abs(dx) >= Math.abs(dy) ? 'h' : 'v')
+    .map(sd => ({ e: 'w', w: 'e', s: 'n', n: 's' }[sd]));
+
+  const remembered = arrowId ? routeMemory.get(arrowId) : null;
+  let best = null;
+  const trySides = (starts, ends) => {
+    for (const ss of starts) {
+      for (const es of ends) {
+        const p = anchorOn(a, ss), q = anchorOn(b, es);
+        const path = latticePath(p, q, rects, [a, b]);
+        if (!path) continue;
+        // Favour the obvious facing sides, and favour whatever this arrow used
+        // last, so it settles instead of hunting.
+        let cost = path.cost
+                 + (ss === startSides[0] ? 0 : 90)
+                 + (es === endSides[0] ? 0 : 90)
+                 + (path.pts.length - 2) * 40;
+        if (remembered && remembered.ss === ss && remembered.es === es) cost *= 0.8;
+        if (!best || cost < best.cost) best = { pts: path.pts, cost, ss, es };
+        if (best.cost < Math.abs(dx) + Math.abs(dy) + 160) return true;
+      }
+    }
+    return false;
+  };
+  if (!trySides(startSides.slice(0, 2), endSides.slice(0, 2))) {
+    trySides(startSides, endSides);
+  }
+  if (best && arrowId) routeMemory.set(arrowId, { ss: best.ss, es: best.es });
+
+  // Fully enclosed: draw the direct line rather than nothing at all.
+  if (!best) {
+    const p = anchorOn(a, dx >= 0 ? 'e' : 'w'), q = anchorOn(b, dx >= 0 ? 'w' : 'e');
+    return { pts: [p, { x: (p.x + q.x) / 2, y: p.y }, { x: (p.x + q.x) / 2, y: q.y }, q], cost: 0 };
+  }
+  return best;
+}
+
+/** A* over the lattice of interesting coordinates. Turns cost extra. */
+function latticePath(p, q, rects, ownRects) {
+  // Padding wider than the gap between two cards seals the corridor between
+  // them, and the search then reports no path at all. Hug the edges instead and
+  // add the middle of every real gap as a channel.
+  const pad = 4;
+  const xs = new Set([p.x, q.x]);
+  const ys = new Set([p.y, q.y]);
+  for (const r of rects) {
+    xs.add(r.x - pad); xs.add(r.x + r.w + pad); xs.add(r.x + r.w / 2);
+    ys.add(r.y - pad); ys.add(r.y + r.h + pad); ys.add(r.y + r.h / 2);
+  }
+  const gapMids = (edges) => {
+    const sorted = [...edges].sort((m, n) => m - n);
+    const out = [];
+    for (let i = 1; i < sorted.length; i++) {
+      if (sorted[i] - sorted[i - 1] > 16) out.push((sorted[i] + sorted[i - 1]) / 2);
+    }
+    return out;
+  };
+  for (const v of gapMids(rects.flatMap(r => [r.x, r.x + r.w]))) xs.add(v);
+  for (const v of gapMids(rects.flatMap(r => [r.y, r.y + r.h]))) ys.add(v);
+  // Give the anchors somewhere to step out to before turning.
+  const step = 46;
+  if (p.dir === 'e') xs.add(p.x + step); if (p.dir === 'w') xs.add(p.x - step);
+  if (p.dir === 's') ys.add(p.y + step); if (p.dir === 'n') ys.add(p.y - step);
+  if (q.dir === 'e') xs.add(q.x + step); if (q.dir === 'w') xs.add(q.x - step);
+  if (q.dir === 's') ys.add(q.y + step); if (q.dir === 'n') ys.add(q.y - step);
+
+  const X = [...xs].sort((m, n) => m - n);
+  const Y = [...ys].sort((m, n) => m - n);
+  if (X.length * Y.length > 4000) return null;      // refuse to grind
+  const xi = new Map(X.map((v, i) => [v, i]));
+  const yi = new Map(Y.map((v, i) => [v, i]));
+
+  const blocked = (x1, y1, x2, y2) => segHits(x1, y1, x2, y2, rects);
+  // A card may be left and entered, but not travelled across.
+  const overOwn = (x1, y1, x2, y2) => segHits(x1, y1, x2, y2, ownRects);
+
+  const si = xi.get(p.x), sj = yi.get(p.y);
+  const ti = xi.get(q.x), tj = yi.get(q.y);
+  const key = (i, j, d) => (j * X.length + i) * 4 + d;
+  const DIRS = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+  const dirIndex = { e: 0, w: 1, s: 2, n: 3 };
+
+  // Binary heap. Sorting the whole frontier on every pop turned a sub-millisecond
+  // search into a five-millisecond one.
+  const heap = [];
+  const push = (node) => {
+    heap.push(node);
+    let c = heap.length - 1;
+    while (c > 0) {
+      const par = (c - 1) >> 1;
+      if (heap[par].f <= heap[c].f) break;
+      [heap[par], heap[c]] = [heap[c], heap[par]];
+      c = par;
+    }
+  };
+  const pop = () => {
+    const top = heap[0], last = heap.pop();
+    if (heap.length) {
+      heap[0] = last;
+      let c = 0;
+      for (;;) {
+        const l = c * 2 + 1, r = l + 1;
+        let m = c;
+        if (l < heap.length && heap[l].f < heap[m].f) m = l;
+        if (r < heap.length && heap[r].f < heap[m].f) m = r;
+        if (m === c) break;
+        [heap[m], heap[c]] = [heap[c], heap[m]];
+        c = m;
+      }
+    }
+    return top;
+  };
+  push({ i: si, j: sj, d: dirIndex[p.dir], g: 0, f: 0 });
+  const seen = new Map();
+  const came = new Map();
+  const h = (i, j) => Math.abs(X[i] - q.x) + Math.abs(Y[j] - q.y);
+
+  let found = null;
+  let guard = 0;
+  while (heap.length && guard++ < 20000) {
+    const cur = pop();
+    const ck = key(cur.i, cur.j, cur.d);
+    if (seen.has(ck) && seen.get(ck) <= cur.g) continue;
+    seen.set(ck, cur.g);
+
+    if (cur.i === ti && cur.j === tj) { found = cur; break; }
+
+    for (let d = 0; d < 4; d++) {
+      const ni = cur.i + DIRS[d][0], nj = cur.j + DIRS[d][1];
+      if (ni < 0 || nj < 0 || ni >= X.length || nj >= Y.length) continue;
+      const x1 = X[cur.i], y1 = Y[cur.j], x2 = X[ni], y2 = Y[nj];
+      if (blocked(x1, y1, x2, y2)) continue;
+      const own = overOwn(x1, y1, x2, y2);
+      const g = cur.g + Math.abs(x2 - x1) + Math.abs(y2 - y1)
+              + (d === cur.d ? 0 : 40) + (own ? 1200 : 0);
+      const nk = key(ni, nj, d);
+      if (seen.has(nk) && seen.get(nk) <= g) continue;
+      came.set(nk, { i: cur.i, j: cur.j, d: cur.d });
+      push({ i: ni, j: nj, d, g, f: g + h(ni, nj) });
+    }
+  }
+  if (!found) return null;
+
+  const pts = [];
+  let node = { i: found.i, j: found.j, d: found.d };
+  while (node) {
+    pts.push({ x: X[node.i], y: Y[node.j] });
+    node = came.get(key(node.i, node.j, node.d));
+  }
+  pts.reverse();
+  pts[0] = p;
+  pts[pts.length - 1] = q;
+
+  // Collapse the lattice's collinear steps into real corners.
+  const out = [pts[0]];
+  for (let i = 1; i < pts.length - 1; i++) {
+    const a2 = out[out.length - 1], b2 = pts[i], c2 = pts[i + 1];
+    const straight = (Math.abs(a2.x - b2.x) < .5 && Math.abs(b2.x - c2.x) < .5)
+                  || (Math.abs(a2.y - b2.y) < .5 && Math.abs(b2.y - c2.y) < .5);
+    if (!straight) out.push(b2);
+  }
+  out.push(pts[pts.length - 1]);
+  out[0].dir = p.dir;
+  out[out.length - 1].dir = q.dir;
+  return { pts: out, cost: found.g };
+}
+
+/** Waypoints to an SVG path, in the theme's arrow style. */
+function wirePath(pts) {
+  const style = Themes.active?.arrows?.style || 'smooth';
+  if (!pts || pts.length < 2) return '';
+
+  if (style === 'straight') {
+    // Right angles, with just enough radius that a corner is not a pixel notch.
+    const r = 8;
+    let d = `M ${pts[0].x} ${pts[0].y}`;
+    for (let i = 1; i < pts.length - 1; i++) {
+      const prev = pts[i - 1], cur = pts[i], next = pts[i + 1];
+      const inX = Math.sign(cur.x - prev.x), inY = Math.sign(cur.y - prev.y);
+      const outX = Math.sign(next.x - cur.x), outY = Math.sign(next.y - cur.y);
+      const back = Math.min(r, Math.hypot(cur.x - prev.x, cur.y - prev.y) / 2);
+      const fwd  = Math.min(r, Math.hypot(next.x - cur.x, next.y - cur.y) / 2);
+      d += ` L ${cur.x - inX * back} ${cur.y - inY * back}`;
+      d += ` Q ${cur.x} ${cur.y} ${cur.x + outX * fwd} ${cur.y + outY * fwd}`;
+    }
+    const last = pts[pts.length - 1];
+    return d + ` L ${last.x} ${last.y}`;
+  }
+
+  const wobbleAt = style === 'sketch'
+    ? i => ((Math.sin(i * 12.9898 + pts[0].x * 0.017) * 43758.5453) % 1) * 7 - 3.5
+    : () => 0;
+
+  let d = `M ${pts[0].x} ${pts[0].y}`;
+  for (let i = 1; i < pts.length; i++) {
+    const a = pts[i - 1], b = pts[i], w = wobbleAt(i);
+    const cx = (a.x + b.x) / 2 + (Math.abs(a.y - b.y) > 1 ? w : 0);
+    const cy = (a.y + b.y) / 2 + (Math.abs(a.x - b.x) > 1 ? w : 0);
+    d += ` Q ${cx} ${cy} ${b.x} ${b.y}`;
+  }
+  return d;
+}
+
+function head(q) {
+  const a = { e: Math.PI, w: 0, s: -Math.PI / 2, n: Math.PI / 2 }[q.dir] ?? 0;
+  const s = 8, spread = 0.42;
+  const p1 = [q.x + s * Math.cos(a - spread), q.y + s * Math.sin(a - spread)];
+  const p2 = [q.x + s * Math.cos(a + spread), q.y + s * Math.sin(a + spread)];
+  return `${q.x},${q.y} ${p1[0]},${p1[1]} ${p2[0]},${p2[1]}`;
+}
+
+const routeCache = new Map();
+/* Which sides an arrow last used. A route that is only marginally better is not
+   worth switching to: an arrow that keeps flipping between two equally good
+   paths while a card moves reads as a glitch, however correct each frame is. */
+const routeMemory = new Map();
+
+/* The route each arrow came out with last time, and where every card was when
+ * that happened.
+ *
+ * A route is decided by its two cards and by whatever is near the run, so an
+ * arrow whose run is nowhere near anything that has moved cannot have changed.
+ * One rectangle test answers that, where asking the cache costs a grid query and
+ * a key built out of every rectangle near the run. On a 2,000-card board that is
+ * the difference between dragging a card at sixty frames a second and at
+ * seventeen, and the two thousand routes it saves re-deriving were all already
+ * right. */
+const routeLast = new Map();   // arrowId -> route
+const lastRects = new Map();   // cardId -> { x, y, w, h } as of the last pass
+
+function forgetRoutes() {
+  routeCache.clear(); routeMemory.clear(); routeLast.clear(); lastRects.clear();
+}
+
+/** Everything that has moved since the last pass, as one rectangle. */
+function movedSince(cards) {
+  // Nothing remembered, or a card has come or gone: take it that all of it moved.
+  if (!lastRects.size || lastRects.size !== cards.length) return null;
+  let x0 = Infinity, y0 = Infinity, x1 = -Infinity, y1 = -Infinity;
+  for (const c of cards) {
+    const was = lastRects.get(c.id);
+    if (!was) return null;
+    const w = c._w || 0, h = c._h || 0;
+    if (was.x === c.x && was.y === c.y && was.w === w && was.h === h) continue;
+    x0 = Math.min(x0, was.x, c.x);            y0 = Math.min(y0, was.y, c.y);
+    x1 = Math.max(x1, was.x + was.w, c.x + w); y1 = Math.max(y1, was.y + was.h, c.y + h);
+  }
+  return x0 === Infinity ? { x0: 0, y0: 0, x1: 0, y1: 0, empty: true } : { x0, y0, x1, y1 };
+}
+
+/** Every card on the board by id, nested ones included. One walk, not one each. */
+function cardsById() {
+  const map = new Map();
+  const walk = list => { for (const c of list) { map.set(c.id, c); if (c.children?.length) walk(c.children); } };
+  walk(Atlas.board.cards);
+  return map;
+}
+
+function rememberRects(cards) {
+  lastRects.clear();
+  for (const c of cards) lastRects.set(c.id, { x: c.x, y: c.y, w: c._w || 0, h: c._h || 0 });
+}
+
+function cachedRoute(from, to, index, arrowId) {
+  const a = rectOf(from), b = rectOf(to);
+  // The window a route can be affected by: the two cards, plus a margin.
+  const x0 = Math.min(a.x, b.x) - 260, y0 = Math.min(a.y, b.y) - 260;
+  const x1 = x0 + Math.abs(a.x - b.x) + Math.max(a.w, b.w) + 520;
+  const y1 = y0 + Math.abs(a.y - b.y) + Math.max(a.h, b.h) + 520;
+
+  // The cells the grid hands back are conservative, so test the rectangles too.
+  const near = [];
+  for (const c of index(x0, y0, x1, y1)) {
+    if (c.id === from.id || c.id === to.id) continue;
+    const r = rectOf(c);
+    if (r.x < x1 && r.x + r.w > x0 && r.y < y1 && r.y + r.h > y0) near.push(r);
+  }
+  near.sort((p, q) => p.x - q.x || p.y - q.y);   // the key must not depend on grid order
+
+  let key = (arrowId || '') + `|${a.x},${a.y},${a.w},${a.h}|${b.x},${b.y},${b.w},${b.h}`;
+  for (const r of near) key += `|${r.x},${r.y},${r.w},${r.h}`;
+  const hit = routeCache.get(key);
+  if (hit) return hit;
+
+  const route = routeArrow(a, b, near, arrowId);
+  /* Room for every arrow on the board and then some. A flat 400 meant a board
+     with more arrows than that flushed the cache part way through its own pass,
+     so the next pass re-routed everything the last one had just worked out. */
+  if (routeCache.size > Math.max(800, (Atlas.board?.arrows?.length || 0) * 3)) routeCache.clear();
+  routeCache.set(key, route);
+  return route;
+}
+
+function renderArrows(preview) {
+  const svg = document.getElementById('wires');
+  if (!svg) return;
+  const arrows = Atlas.board.arrows || [];
+  // Two groups, each faded as a whole. Which group an arrow is in is the only
+  // thing that decides how strongly it draws.
+  const rest = [], live = [];
+
+  const cards = Atlas.board.cards;
+  const moved = movedSince(cards);
+  const index = nearIndex(cards);
+  /* Every card by id, once.
+   *
+   * `Atlas.card` is a walk of the whole board, and an arrow needs two of them.
+   * On a 2,000-card board that is four thousand walks of two thousand cards —
+   * eight million steps — to redraw a picture that in the usual case has not
+   * changed at all, and it was the largest single cost left in dragging. */
+  const byId = cardsById();
+  for (const a of arrows) {
+    const from = byId.get(a.from.cardId), to = byId.get(a.to.cardId);
+    if (!from || !to) continue;
+
+    // Clear of everything that moved, and already drawn once: it is still right.
+    let route = null;
+    const prev = routeLast.get(a.id);
+    if (prev && moved) {
+      const fr = rectOf(from), tr = rectOf(to);
+      const x0 = Math.min(fr.x, tr.x) - 260, y0 = Math.min(fr.y, tr.y) - 260;
+      const x1 = x0 + Math.abs(fr.x - tr.x) + Math.max(fr.w, tr.w) + 520;
+      const y1 = y0 + Math.abs(fr.y - tr.y) + Math.max(fr.h, tr.h) + 520;
+      if (moved.empty || moved.x0 > x1 || moved.x1 < x0 || moved.y0 > y1 || moved.y1 < y0) route = prev;
+    }
+    if (!route) route = cachedRoute(from, to, index, a.id);
+    routeLast.set(a.id, route);
+    if (!route) continue;
+    const on = Atlas.sel.arrowId === a.id;
+    // An arrow is live when it belongs to the selected card, so picking a card
+    // lights up what it connects to and lets the rest of the board recede.
+    const isLive = on || (Atlas.sel.cardId &&
+                          (a.from.cardId === Atlas.sel.cardId || a.to.cardId === Atlas.sel.cardId));
+
+    /* The markup a route draws as only changes when the route, its emphasis or
+       the theme's arrow style does — never with the camera, and not because some
+       other card moved. Building two thousand path strings a frame, all of them
+       identical to last frame's, was the rest of what made dragging on a large
+       board slow. Which group it goes in is not part of it: a lane is faded as a
+       whole, so moving an arrow between them changes nothing about the arrow. */
+    const style = Themes.active?.arrows?.style || 'smooth';
+    if (route.html === undefined || route.on !== on || route.style !== style || route.label !== a.label) {
+      const pts = route.pts, q = pts[pts.length - 1], cls = on ? ' on' : '';
+      const mid = pts[Math.floor(pts.length / 2)];
+      route.html = `<path d="${wirePath(pts)}" class="wire${cls}" data-arrow="${a.id}"/>`
+                 + `<polygon points="${head(q)}" class="wirehead${cls}" data-arrow="${a.id}"/>`
+                 + (a.label ? `<text class="wirelabel" x="${mid.x}" y="${mid.y - 6}">${esc(a.label)}</text>` : '');
+      route.on = on; route.style = style; route.label = a.label;
+    }
+    (isLive ? live : rest).push(route.html);
+  }
+
+  if (preview) {
+    live.push(`<path d="M ${preview.x0} ${preview.y0} L ${preview.x1} ${preview.y1}" class="wire preview"/>`);
+  }
+
+  rememberRects(cards);
+  // Live last, so a lit arrow reads over the bundle it belongs to.
+  svg.innerHTML = `<g class="lane rest">${rest.join('')}</g><g class="lane live">${live.join('')}</g>`;
+}
+
+/** A card with a forced height must never silently swallow its content. */
+function markClipped() {
+  for (const c of Atlas.board.cards) {
+    if (c.height.mode !== 'fixed') continue;
+    const el = mountedEls.get(c.id);
+    if (el) el.classList.toggle('clipped', el.scrollHeight > el.clientHeight + 2);
+  }
+}
+
+// ---------------------------------------------------------------- camera
+
+/* The rail covers the left edge of the canvas, the way the sidebar covers the
+   right. Neither moves the stage — every screen coordinate on this page is
+   measured from the window — so both are insets the camera has to know about
+   when it decides what "in view" means. Presenting hides the rail. */
+function railInset() {
+  // In the hub the tool rail sits over the left edge; presenting hides it.
+  const tools = document.getElementById('tools');
+  if (!tools || document.body.classList.contains('presenting') || document.body.classList.contains('readonly')) return 0;
+  const r = tools.getBoundingClientRect();
+  return r.height > innerHeight * 0.5 ? r.right + 12 : 0; // docked at the bottom on narrow screens
+}
+
+/* Whether the panel is up is a preference, not a per-board accident.
+ *
+ * It opened every single time, so the first thing to do on every board was close
+ * it again — and until you did, the canvas was 320px narrower than the window
+ * and Fit framed the board into what was left. Closed is the default, because
+ * the canvas is the thing and the panel is one key away (⌘\). */
+const sidebarHidden = () => document.getElementById('side').classList.contains('hidden');
+
+function paintSidebar(hidden) {
+  document.getElementById('side').classList.toggle('hidden', hidden);
+  document.body.classList.toggle('sidehidden', hidden);
+}
+
+function setSidebar(hidden) {
+  paintSidebar(hidden);
+  settings.side = hidden ? 'hidden' : 'open';
+  Store.writeSettings(settings);
+}
+
+const camera = {
+  x: 40, y: 30, z: 1,
+  apply() {
+    document.getElementById('viewport').style.transform =
+      `translate(${this.x}px,${this.y}px) scale(${this.z})`;
+    // The grid belongs to the board, not to the screen. Panning it while leaving
+    // its spacing fixed is what read as parallax: everything else zoomed and it
+    // did not. Spacing now scales with the camera and steps in powers of four, so
+    // it stays legible from 15% to 400% without ever drifting out of step.
+    const grid = document.getElementById('dots');
+    let step = 26 * this.z;
+    while (step < 13) step *= 4;
+    while (step > 96) step /= 4;
+    grid.style.backgroundSize = `${step}px ${step}px`;
+    grid.style.backgroundPosition = `${this.x % step}px ${this.y % step}px`;
+    const l = document.getElementById('zoomLabel');
+    if (l) l.textContent = Math.round(this.z * 100) + '%';
+    /* On a normal board nothing here depends on the camera, so the camera does
+       no work beyond the transform. Only a virtualised board needs to re-cull.
+       Not the arrows: they are drawn in board coordinates inside #viewport, so
+       this transform already moves them and nothing about a route depends on
+       where the camera is. Re-routing them here redrew a picture identical to
+       the one already on screen, at 104ms a frame on a 2,000-card board — ten
+       frames a second, for nothing. */
+    if (Atlas.board && virtualising()) syncMounted();
+  },
+  toBoard(sx, sy) { return { x: (sx - this.x) / this.z, y: (sy - this.y) / this.z }; },
+
+  /* Bring a card into view without moving if it is already there. Stepping the
+     camera on every jump makes the board swim about under you; it should only
+     move when the thing you asked for is off the edge. */
+  reveal(c) {
+    const pad = 70;
+    const w = (c._w || DEFAULT_W) * this.z, h = (c._h || 160) * this.z;
+    const sx = c.x * this.z + this.x, sy = c.y * this.z + this.y;
+    const side = document.getElementById('side');
+    const left = railInset() + pad;
+    const right = innerWidth - (side.classList.contains('hidden') ? pad : side.offsetWidth + pad);
+    if (sx < left) this.x += left - sx;
+    else if (sx + w > right) this.x -= (sx + w) - right;
+    if (sy < pad) this.y += pad - sy;
+    else if (sy + h > innerHeight - pad) this.y -= (sy + h) - (innerHeight - pad);
+    this.apply();
+  },
+  zoomAt(sx, sy, f) {
+    const nz = Math.min(Math.max(this.z * f, 0.15), 4);
+    if (nz === this.z) return;
+    const b = this.toBoard(sx, sy);
+    this.z = nz; this.x = sx - b.x * nz; this.y = sy - b.y * nz;
+    this.apply();
+  },
+  fit() {
+    const cs = Atlas.board.cards;
+    if (!cs.length) return;
+    const side = document.getElementById('side');
+    const rail = railInset();
+    const availW = innerWidth - rail - (side.classList.contains('hidden') ? 40 : side.offsetWidth + 60);
+    const availH = innerHeight - 130;
+
+    // At boot the window has not laid out yet and innerWidth reads 0, which made
+    // the available width negative and pinned zoom to the 15% floor. Wait for a
+    // real viewport rather than fitting to a lie.
+    if (availW < 200 || availH < 200) {
+      // setTimeout rather than requestAnimationFrame: rAF never fires while the
+      // window is hidden or occluded, which would leave the camera unset forever.
+      if (this._fitTries === undefined) this._fitTries = 0;
+      if (this._fitTries++ < 40) setTimeout(() => this.fit(), 50);
+      return;
+    }
+    this._fitTries = 0;
+
+    measure();
+    const x0 = Math.min(...cs.map(c => c.x)), y0 = Math.min(...cs.map(c => c.y));
+    const x1 = Math.max(...cs.map(c => c.x + (c._w || 0)));
+    const y1 = Math.max(...cs.map(c => c.y + (c._h || 0)));
+    const w = Math.max(x1 - x0, 1), hgt = Math.max(y1 - y0, 1);
+
+    // No lower bound. Manual zooming stops at 15% so you cannot lose yourself in
+    // empty space, but Fit has one job and a floor stops it doing it: a board
+    // taller than about seven screens simply would not fit, and the bottom of it
+    // stayed off screen, which reads as the button being broken.
+    this.z = Math.min(Math.min(availW / w, availH / hgt), 1);
+    this.x = rail + 40 - x0 * this.z + Math.max(0, (availW - w * this.z) / 2);
+    // Centre on both axes. Leaving the vertical alone pinned a wide board to the
+    // top of the window with all the slack below it, which read as Fit not
+    // having done anything.
+    this.y = 70 - y0 * this.z + Math.max(0, (availH - hgt * this.z) / 2);
+    this.apply();
+  },
+};
+
+// ---------------------------------------------------------------- sidebar
+
+let tab = 'selection';
+
+function h(html) { const d = document.createElement('div'); d.innerHTML = html.trim(); return d.firstElementChild; }
+
+function drawSidebar() {
+  const body = document.getElementById('body');
+  document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
+  body.innerHTML = tab === 'board' ? boardPanel()
+    : tab === 'history' ? historyPanel()
+    : tab === 'library' ? libraryPanel()
+    : selectionPanel();
+  wireSidebar();
+}
+
+function boardPanel() {
+  const b = Atlas.board;
+  const count = b.cards.length;
+  const cmps = b.cards.reduce((n, c) => n + c.components.length, 0);
+  return `
+  <div class="sec">
+    <h3>Present</h3>
+    <button class="b wide primary" data-act="present">Present this board</button>
+    <div class="muted" style="margin-top:8px">The camera walks the arrows, falling back to reading order.
+    Forks pull back to show the choice, then take each branch in turn.
+    → reveals, then travels. Esc stops.</div>
+  </div>
+
+  <div class="sec">
+    <h3>Board</h3>
+    <div class="field"><label>Name</label><div class="grow">
+      <input class="num" style="width:100%" id="boardName" value="${esc(b.name)}"></div></div>
+    <div class="muted">${count} card${count === 1 ? '' : 's'} · ${cmps} component${cmps === 1 ? '' : 's'}</div>
+  </div>
+
+  <div class="sec">
+    <h3>Typography</h3>
+    <div class="muted" style="margin-bottom:10px">Set once here and every card follows. A card only differs where you deliberately overrode it.</div>
+    ${ROLES.map(([kind, label]) => {
+      const r = roleOf(kind);
+      const overridden = !!(b.type || {})[kind];
+      return `<div class="rolerow ${overridden ? 'set' : ''}">
+        <div class="rolename">${esc(label)}</div>
+        <div class="rolectl">
+          <select class="b" data-role-family="${kind}">
+            ${FONT_KEYS.map(f => `<option value="${f}" ${r.family === f ? 'selected' : ''}>${esc(FONTS[f].label)}</option>`).join('')}
+          </select>
+          <input class="num" data-role-size="${kind}" value="${r.size}" title="Size">
+          <select class="b" data-role-weight="${kind}" title="Weight">
+            ${[[400,'Reg'],[560,'Med'],[650,'Semi'],[750,'Bold']].map(([v,n]) =>
+              `<option value="${v}" ${r.weight === v ? 'selected' : ''}>${n}</option>`).join('')}
+          </select>
+        </div>
+        <div class="rolepreview" style="${attrEsc(`font-family:${(FONTS[r.family]||FONTS.serif).stack};font-weight:${r.weight}`)}">Aa</div>
+      </div>`;
+    }).join('')}
+    ${b.type && Object.keys(b.type).length
+      ? `<button class="b wide" data-act="resetType" style="margin-top:8px">Back to the theme's typography</button>` : ''}
+    <button class="b wide" data-act="clearOverrides" style="margin-top:6px">Clear every card's own overrides</button>
+  </div>
+
+  <div class="sec">
+    <h3>Theme</h3>
+    <div class="themes">
+      ${Themes.all.map(t => `<button class="theme ${b.theme === t.id ? 'on' : ''}" data-theme="${esc(t.id)}">
+        <span class="chip" style="${attrEsc(`background:${t.colors.canvas}`)}">
+          <i style="${attrEsc(`background:${t.colors.paper};box-shadow:0 0 0 ${Math.max(t.shape.border,1)}px ${t.colors.line}`)}"></i></span>
+        <span>${esc(t.name)}</span></button>`).join('')}
+    </div>
+    <button class="b wide" data-act="revealThemes" style="margin-top:9px">Open the themes folder</button>
+    <div class="muted" style="margin-top:6px">A theme is one JSON file holding colour, shape, surface, motion and typography. Duplicate one to try something; delete it to throw it away.</div>
+  </div>
+
+  <div class="sec">
+    <h3>Arrows</h3>
+    <div class="field"><label>Thickness</label><div class="grow">
+      <button class="b ico" data-arrow="-">−</button>
+      <input class="num" data-arrowval value="${(b.arrowWidth ?? Themes.active?.arrows?.width ?? 1.8)}">
+      <button class="b ico" data-arrow="+">+</button>
+      ${b.arrowWidth != null ? '<button class="b" data-arrow="reset">Theme</button>' : ''}
+    </div></div>
+    <div class="field"><label>Resting</label><div class="grow">
+      <input type="range" min="0" max="100" step="5" data-op="rest" value="${Math.round(arrowDim() * 100)}">
+      <span class="b num">${Math.round(arrowDim() * 100)}%</span>
+    </div></div>
+    <div class="field"><label>Selected</label><div class="grow">
+      <input type="range" min="0" max="100" step="5" data-op="live" value="${Math.round(arrowLive() * 100)}">
+      <span class="b num">${Math.round(arrowLive() * 100)}%</span>
+    </div></div>
+    <div class="muted">Arrows route around cards on their own; this is only how they draw. Resting is every arrow on the board; selected is the ones touching the card you have picked.</div>
+    ${(b.arrowOpacity != null || b.arrowActiveOpacity != null)
+      ? '<button class="b wide" data-op="reset" style="margin-top:8px">Back to the theme</button>' : ''}
+  </div>
+
+  <div class="sec">
+    <h3>Layout</h3>
+    <button class="b wide ${flowOn() ? 'on' : ''}" data-act="toggleFlow">
+      ${flowOn() ? 'Laid out along the arrows' : 'Free placement'}
+    </button>
+    <div class="muted" style="margin-top:6px">${flowOn()
+      ? `Connected cards hold their place: follow an arrow and you move right, and a fork drops into its own lane. ${
+          (() => { const n = Atlas.board.cards.length - flowedIds().size;
+                   return n ? `The ${n} loose ${n === 1 ? 'note' : 'notes'} with no arrows stay exactly where you put ${n === 1 ? 'it' : 'them'}, and the layout goes around ${n === 1 ? 'it' : 'them'}.`
+                            : 'A card with no arrows on it stays wherever you put it, and the layout goes around it.'; })()}`
+      : 'Nothing moves on its own. The board keeps the shape it had when you turned this off, and you place everything by hand.'}</div>
+    ${flowOn() ? `
+    <div class="field" style="margin-top:12px"><label>Shape</label><div class="grow">
+      <button class="b ${wrapOn() ? 'on' : ''}" data-act="toggleWrap">Wrap</button>
+      <button class="b ${wrapOn() ? '' : 'on'}" data-act="toggleWrap">One strip</button>
+    </div></div>
+    <div class="muted" style="margin-top:6px">${wrapOn()
+      ? 'A chain runs right for about six columns, then carries on in a band below. Keeps the whole board close to a screen shape, which is what you want for an establishing shot.'
+      : 'The chain never wraps. The board runs right as far as the argument goes, and the camera only ever travels one way — a timeline rather than a page.'}</div>` : ''}
+    ${flowOn() ? '' : `
+    <button class="b wide" data-act="tidy" style="margin-top:10px">Tidy once</button>
+    <div class="muted" style="margin-top:6px">Runs the layout a single time without switching the mode on.</div>`}
+    <button class="b wide ${b.push !== false ? 'on' : ''}" data-act="togglePush" style="margin-top:10px">
+      ${b.push !== false ? 'Cards push each other aside' : 'Cards may overlap'}
+    </button>
+    <div class="muted" style="margin-top:6px">While you drag, neighbours move out of the way. Turn it off to stack cards deliberately.</div>
+  </div>
+
+  <div class="sec">
+    <h3>View</h3>
+    <div class="field"><label>Zoom</label><div class="grow">
+      <button class="b ico" data-act="zoomOut">−</button>
+      <span class="b num" id="zoomLabel2">${Math.round(camera.z * 100)}%</span>
+      <button class="b ico" data-act="zoomIn">+</button>
+      <button class="b" data-act="fit">Fit</button>
+    </div></div>
+  </div>
+
+  <div class="sec">
+    <h3>New</h3>
+    <button class="b wide" data-act="newCard">New card</button>
+  </div>`;
+}
+
+function selectionPanel() {
+  const c = Atlas.sc, k = Atlas.sk;
+  if (!c) {
+    return `<div class="sec"><h3>Nothing selected</h3>
+      <div class="muted">Click a card to edit it. Click again inside it to select one component.
+      Everything here is also reachable from the card itself.</div></div>
+      <div class="sec"><button class="b wide primary" data-act="newCard">New card</button></div>`;
+  }
+
+  const fills = Object.keys(FILLS).map(f =>
+    `<button class="sw ${c.chrome.fill === f ? 'on' : ''}" data-fill="${f}"
+             style="background:var(${FILLS[f]})" title="${f}"></button>`).join('');
+
+  const sizing = (axis) => {
+    const s = c[axis];
+    return `<div class="field"><label>${axis === 'width' ? 'Width' : 'Height'}</label><div class="grow">
+      <div class="seg">
+        <button class="b ${s.mode === 'hug' ? 'on' : ''}" data-size="${axis}:hug">Hug</button>
+        <button class="b ${s.mode === 'fixed' ? 'on' : ''}" data-size="${axis}:fixed">Fixed</button>
+      </div>
+      ${s.mode === 'fixed'
+        ? `<input class="num" data-sizeval="${axis}" value="${Math.round(s.value ?? (axis === 'width' ? c._w : c._h) ?? 0)}">`
+        : `<span class="b num" style="background:none;color:var(--ink-3)">${Math.round((axis === 'width' ? c._w : c._h) || 0)}</span>`}
+    </div></div>`;
+  };
+
+  const fontSelect = (value, attr, inherited) => `
+    <select class="b" style="flex:1" ${attr}>
+      ${inherited ? `<option value="">Theme default · ${esc(FONTS[value]?.label || value)}</option>` : ''}
+      ${FONT_KEYS.map(f => `<option value="${f}" ${!inherited && value === f ? 'selected' : ''}>${esc(FONTS[f].label)}</option>`).join('')}
+    </select>`;
+
+  const t = k && isTextKind(k.kind) ? typeOf(k) : null;
+  const own = p => k && k[p] !== undefined;
+
+  const type = t ? `
+  <div class="sec">
+    <h3>Text · ${KINDS.find(x => x[0] === k.kind)?.[1] ?? k.kind}</h3>
+    <div class="field"><label>Font</label><div class="grow">
+      ${fontSelect(t.family, 'data-type-family', !own('family'))}
+    </div></div>
+    <div class="field"><label>Size</label><div class="grow">
+      <button class="b ico" data-type="size:-1">−</button>
+      <input class="num" data-typeval="size" value="${t.size}">
+      <button class="b ico" data-type="size:+1">+</button>
+    </div></div>
+    <div class="field"><label>Weight</label><div class="grow"><div class="seg">
+      ${[[400, 'Reg'], [560, 'Med'], [650, 'Semi'], [750, 'Bold']].map(([v, n]) =>
+        `<button class="b ${own('weight') && t.weight === v ? 'on' : ''}" data-type="weight:${v}">${n}</button>`).join('')}
+    </div></div></div>
+    <div class="field"><label>Align</label><div class="grow"><div class="seg">
+      ${[['left', 'Left'], ['center', 'Centre'], ['right', 'Right']].map(([v, n]) =>
+        `<button class="b ${t.align === v ? 'on' : ''}" data-type="align:${v}">${n}</button>`).join('')}
+    </div></div></div>
+    <div class="field"><label>Tone</label><div class="grow"><div class="seg">
+      ${[['ink', 'Ink'], ['soft', 'Soft'], ['accent', 'Accent']].map(([v, n]) =>
+        `<button class="b ${own('tone') && t.tone === v ? 'on' : ''}" data-type="tone:${v}">${n}</button>`).join('')}
+    </div></div></div>
+    ${['family','size','weight','tone','align'].some(own)
+      ? `<button class="b wide" data-type-reset style="margin-top:4px">Use the theme's ${esc((ROLES.find(r=>r[0]===k.kind)||['','text'])[1].toLowerCase())} style</button>`
+      : `<div class="muted">Inheriting this board's ${esc((ROLES.find(r=>r[0]===k.kind)||['','text'])[1].toLowerCase())} style. Change it here to override just this one, or set it for the whole board under Board · Typography.</div>`}
+  </div>` : '';
+
+  return `
+  ${type}
+  <div class="sec">
+    <h3>Card</h3>
+    <div class="field"><label>Chrome</label><div class="grow">
+      <button class="b ${c.chrome.background ? 'on' : ''}" data-chrome="background" style="flex:1">Fill</button>
+      <button class="b ${c.chrome.border ? 'on' : ''}" data-chrome="border" style="flex:1">Border</button>
+    </div></div>
+    ${c.chrome.background ? `<div class="field"><label>Colour</label><div class="grow swrow">${fills}</div></div>` : ''}
+  </div>
+
+  <div class="sec">
+    <h3>Size</h3>
+    ${sizing('width')}
+    ${sizing('height')}
+    <div class="muted">Each axis is independent. Hug means the card is exactly as big as its content.</div>
+  </div>
+
+  <div class="sec">
+    <h3>Components</h3>
+    <div class="clist">
+      ${allCmps(c).map(({ cmp: x, depth }, i) => `
+        <div class="crow ${Atlas.sel.cmpId === x.id ? 'on' : ''}" data-pick="${x.id}" style="padding-left:${9 + depth * 14}px">
+          <span class="name">${esc(componentLabel(x))}</span>
+          <span class="kind">${x.kind}</span>
+          <button data-cmp="up:${x.id}">↑</button>
+          <button data-cmp="down:${x.id}">↓</button>
+          <button data-cmp="rm:${x.id}">✕</button>
+        </div>`).join('') || '<div class="muted">Empty card.</div>'}
+    </div>
+    <div class="field" style="margin-top:9px"><div class="grow">
+      <select class="b" style="flex:1" data-addsel>
+        <option value="">Add component…</option>
+        ${KINDS.map(([v, n]) => `<option value="${v}">${n}</option>`).join('')}
+      </select>
+    </div></div>
+  </div>
+
+  ${k ? `
+  <div class="sec">
+    <h3>Reveal when presenting</h3>
+    ${(k.kind === 'bullets' || k.kind === 'checklist') ? `
+      <button class="b wide ${k.reveal !== false ? 'on' : ''}" data-reveal="bullets">One point at a time</button>
+      <div class="muted" style="margin-top:8px">Each press reveals the next point without moving the camera. Turn it off and the whole list arrives with the card.</div>
+    ` : `
+      <button class="b wide ${k.reveal === true ? 'on' : ''}" data-reveal="own">Give this its own step</button>
+      <div class="muted" style="margin-top:8px">On, this waits for a press of its own. Off, it arrives with the card.</div>
+    `}
+  </div>` : ''}
+
+  ${k && k.kind === 'board' ? `
+  <div class="sec">
+    <h3>Points at</h3>
+    <select class="b wide" data-pickboard>
+      <option value="">Choose a board…</option>
+      ${UI.lib.index.filter(b => b.kind !== 'note' && b.path !== Store.path).map(b =>
+        `<option value="${esc(b.id)}" ${k.boardId === b.id ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}
+    </select>
+    <div class="muted" style="margin-top:8px">Double-click the card to follow the link. Links use the board's id, so renaming or moving it never breaks them.</div>
+  </div>` : ''}
+
+  ${k && k.kind === 'widget' ? `
+  <div class="sec">
+    <h3>Widget</h3>
+    <button class="b wide" data-act="newWidget">${k.file ? 'Replace HTML' : 'Create starter HTML'}</button>
+    <div class="field" style="margin-top:8px"><label>Height</label><div class="grow">
+      <input class="num" data-widgeth value="${k.height || 260}"></div></div>
+    <div class="muted">Runs sandboxed with no network access, so it cannot break mid-recording.</div>
+  </div>` : ''}
+
+  <div class="sec">
+    <h3>Card actions</h3>
+    <div class="field"><div class="grow">
+      <button class="b" style="flex:1" data-act="duplicate">Duplicate</button>
+      <button class="b danger" style="flex:1" data-act="deleteCard">Delete</button>
+    </div></div>
+  </div>`;
+}
+
+function libraryPanel() {
+  const boards = UI.lib.boards().slice().sort((a, b) => b.modified - a.modified);
+  const when = t => {
+    const s = (Date.now() - t) / 1000;
+    if (s < 90) return 'now';
+    if (s < 3600) return Math.round(s / 60) + 'm';
+    if (s < 86400) return Math.round(s / 3600) + 'h';
+    return Math.round(s / 86400) + 'd';
+  };
+  return `
+  <div class="sec">
+    <h3>This board</h3>
+    <div class="field"><label>Name</label><div class="grow">
+      <input class="num" style="width:100%" id="boardName2" value="${esc(Atlas.board.name)}"></div></div>
+    <div class="field"><div class="grow">
+      <button class="b" style="flex:1" data-act="reveal">Show in Finder</button>
+      <button class="b" style="flex:1" data-libact="dup">Duplicate</button>
+    </div></div>
+  </div>
+  ${backlinks().length ? `<div class="sec">
+    <h3>Linked from</h3>
+    <div class="clist">${backlinks().map(b =>
+      `<div class="crow" data-openboard="${esc(b.path)}"><span class="name">${esc(b.name)}</span><span class="kind">board</span></div>`).join('')}</div>
+  </div>` : ''}
+
+  <div class="sec">
+    <h3>Recent boards</h3>
+    <div class="clist">
+      ${boards.slice(0, 12).map(b => `
+        <div class="crow ${b.path === Store.path ? 'on' : ''}" data-openboard="${esc(b.path)}">
+          <span class="name">${esc(b.name)}</span>
+          <span class="kind">${when(b.modified)}</span>
+        </div>`).join('') || '<div class="muted">No other boards yet.</div>'}
+    </div>
+  </div>
+  <div class="sec">
+    <button class="b wide primary" data-act="library">Open library</button>
+    <div class="field" style="margin-top:8px"><div class="grow">
+      <button class="b" style="flex:1" data-act="newBoard">New board</button>
+      <button class="b" style="flex:1" data-act="newFolder">New folder</button>
+    </div></div>
+  </div>`;
+}
+
+function componentLabel(k) {
+  if (k.text) return k.text.slice(0, 40);
+  if (k.items) return k.items[0]?.slice(0, 40) ?? 'List';
+  if (k.title) return k.title.slice(0, 40);
+  return KINDS.find(x => x[0] === k.kind)?.[1] ?? k.kind;
+}
+
+function historyPanel() {
+  if (!Atlas.log.length) {
+    return `<div class="sec"><h3>History</h3><div class="muted">No changes yet. Every edit lands
+      here and you can step the board back to any point.</div></div>`;
+  }
+  const fmt = t => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
+  const rows = Atlas.log.map((e, i) =>
+    `<div class="hrow ${i === Atlas.log.length - 1 ? 'now' : ''}" data-revert="${i}">
+       <span>${esc(e.label)}</span><span class="when">${fmt(e.time)}</span></div>`).reverse().join('');
+  return `
+  <div class="sec">
+    <h3>History</h3>
+    <div class="field"><div class="grow">
+      <button class="b" style="flex:1" data-act="undo">Undo</button>
+      <button class="b" style="flex:1" data-act="redo" ${Atlas.redoStack.length ? '' : 'disabled'}>Redo</button>
+    </div></div>
+    <div style="margin-top:6px">${rows}</div>
+    <div class="muted" style="margin-top:9px">Click any point to step the board back to it.</div>
+  </div>`;
+}
+
+// ---------------------------------------------------------------- sidebar wiring
+
+function wireSidebar() {
+  const body = document.getElementById('body');
+  const c = () => Atlas.sc, k = () => Atlas.sk;
+
+  body.querySelectorAll('[data-chrome]').forEach(b => b.onclick = () => {
+    const key = b.dataset.chrome;
+    Atlas.apply({ type: 'setChrome', cardId: c().id, patch: { [key]: !c().chrome[key] } });
+  });
+  body.querySelectorAll('[data-fill]').forEach(b => b.onclick = () =>
+    Atlas.apply({ type: 'setChrome', cardId: c().id, patch: { fill: b.dataset.fill } }));
+
+  body.querySelectorAll('[data-size]').forEach(b => b.onclick = () => {
+    const [axis, mode] = b.dataset.size.split(':');
+    const current = axis === 'width' ? (c()._w || DEFAULT_W) : (c()._h || 120);
+    Atlas.apply({ type: 'resizeCard', cardId: c().id,
+      [axis]: mode === 'hug' ? { mode: 'hug' } : { mode: 'fixed', value: Math.round(current) } });
+  });
+  body.querySelectorAll('[data-sizeval]').forEach(inp => inp.onchange = () => {
+    const axis = inp.dataset.sizeval;
+    const v = Math.max(axis === 'width' ? MIN_W : MIN_H, parseInt(inp.value, 10) || 0);
+    Atlas.apply({ type: 'resizeCard', cardId: c().id, [axis]: { mode: 'fixed', value: v } });
+  });
+
+  body.querySelectorAll('[data-type]').forEach(b => b.onclick = () => {
+    const [prop, raw] = b.dataset.type.split(':');
+    let value = raw;
+    if (prop === 'size') value = Math.max(9, Math.min(120, typeOf(k()).size + (raw === '+1' ? 1 : -1)));
+    if (prop === 'weight') value = +raw;
+    Atlas.apply({ type: 'patchComponent', cardId: c().id, cmpId: k().id, patch: { [prop]: value } });
+  });
+  body.querySelectorAll('[data-typeval]').forEach(inp => inp.onchange = () => {
+    const v = Math.max(9, Math.min(120, parseInt(inp.value, 10) || typeOf(k()).size));
+    Atlas.apply({ type: 'patchComponent', cardId: c().id, cmpId: k().id, patch: { size: v } });
+  });
+  const famSel = body.querySelector('[data-type-family]');
+  if (famSel) famSel.onchange = () => Atlas.apply({ type: 'patchComponent', cardId: c().id, cmpId: k().id,
+    patch: { family: famSel.value || undefined } }, { label: 'Font' });
+  const reset = body.querySelector('[data-type-reset]');
+  if (reset) reset.onclick = () => Atlas.apply({ type: 'patchComponent', cardId: c().id, cmpId: k().id,
+    patch: { family: undefined, size: undefined, weight: undefined, tone: undefined, align: undefined } },
+    { label: 'Use theme style' });
+
+  body.querySelectorAll('[data-pick]').forEach(r => r.onclick = e => {
+    if (e.target.closest('[data-cmp]')) return;
+    Atlas.select(c().id, r.dataset.pick);
+  });
+  body.querySelectorAll('[data-cmp]').forEach(b => b.onclick = () => {
+    const [act, id] = b.dataset.cmp.split(':');
+    const hit = findCmp(c(), id);
+    if (!hit) return;
+    if (act === 'rm') Atlas.apply({ type: 'removeComponent', cardId: c().id, cmpId: id });
+    else Atlas.apply({ type: 'moveComponent', cardId: c().id, cmpId: id, to: hit.index + (act === 'up' ? -1 : 1) });
+  });
+  const addSel = body.querySelector('[data-addsel]');
+  if (addSel) addSel.onchange = () => {
+    if (!addSel.value) return;
+    Atlas.apply({ type: 'addComponent', cardId: c().id, component: newComponent(addSel.value) });
+  };
+
+  const setWidth = v => Atlas.apply({ type: 'setBoard',
+    patch: { arrowWidth: v == null ? null : Math.max(0.5, Math.min(10, Math.round(v * 10) / 10)) } },
+    { label: 'Arrow thickness', reflow: false });
+  body.querySelectorAll('[data-arrow]').forEach(el => el.onclick = () => {
+    const cur = Atlas.board.arrowWidth ?? Themes.active?.arrows?.width ?? 1.8;
+    const a = el.dataset.arrow;
+    setWidth(a === 'reset' ? null : cur + (a === '+' ? 0.5 : -0.5));
+  });
+  const wIn = body.querySelector('[data-arrowval]');
+  if (wIn) wIn.onchange = () => setWidth(parseFloat(wIn.value));
+
+  body.querySelectorAll('[data-op]').forEach(el => {
+    const which = el.dataset.op;
+    if (which === 'reset') {
+      el.onclick = () => Atlas.apply({ type: 'setBoard',
+        patch: { arrowOpacity: null, arrowActiveOpacity: null } },
+        { label: 'Arrow opacity', reflow: false });
+      return;
+    }
+    const key = which === 'rest' ? 'arrowOpacity' : 'arrowActiveOpacity';
+    // Live while dragging so you can judge it, but only one undo step for the
+    // whole gesture.
+    el.oninput = () => {
+      const v = Math.max(0, Math.min(1, el.valueAsNumber / 100));
+      document.documentElement.style.setProperty(
+        which === 'rest' ? '--arrow-dim' : '--arrow-live', String(v));
+      const label = el.parentElement.querySelector('.num');
+      if (label) label.textContent = Math.round(v * 100) + '%';
+    };
+    el.onchange = () => Atlas.apply({ type: 'setBoard',
+      patch: { [key]: Math.max(0, Math.min(1, el.valueAsNumber / 100)) } },
+      { label: 'Arrow opacity', reflow: false, coalesce: 'arrowop:' + key });
+  });
+
+  const setRole = (kind, patch) => {
+    const type = { ...(Atlas.board.type || {}) };
+    type[kind] = { ...roleOf(kind), ...type[kind], ...patch };
+    Atlas.apply({ type: 'setBoard', patch: { type } }, { label: 'Typography' });
+  };
+  body.querySelectorAll('[data-role-family]').forEach(el => el.onchange = () =>
+    setRole(el.dataset.roleFamily, { family: el.value }));
+  body.querySelectorAll('[data-role-weight]').forEach(el => el.onchange = () =>
+    setRole(el.dataset.roleWeight, { weight: +el.value }));
+  body.querySelectorAll('[data-role-size]').forEach(el => el.onchange = () =>
+    setRole(el.dataset.roleSize, { size: Math.max(9, Math.min(120, parseInt(el.value, 10) || 16)) }));
+
+  body.querySelectorAll('[data-theme]').forEach(b => b.onclick = () =>
+    Atlas.apply({ type: 'setTheme', theme: b.dataset.theme }));
+
+  const name = body.querySelector('#boardName');
+  if (name) name.onchange = () => Atlas.apply({ type: 'setBoard', patch: { name: name.value } });
+
+  body.querySelectorAll('[data-openboard]').forEach(r => r.onclick = async () => {
+    if (r.dataset.openboard !== Store.path) UI.go('board', { path: r.dataset.openboard });
+  });
+  body.querySelectorAll('[data-libact]').forEach(b => b.onclick = async () => {
+    if (b.dataset.libact === 'dup') { await Store.duplicateBoard(Store.path); await refreshLibrary(); drawSidebar(); flash('Duplicated'); }
+  });
+  const name2 = body.querySelector('#boardName2');
+  if (name2) name2.onchange = async () => {
+    Atlas.apply({ type: 'setBoard', patch: { name: name2.value } });
+    const r = await Store.renameBoard(Store.path, name2.value);
+    Store.path = r.path; Store.name = r.name; Store.setTitle(r.name);
+    settings.lastBoard = r.path; Store.writeSettings(settings);
+    await refreshLibrary();
+  };
+  const reveal = body.querySelector('[data-reveal]');
+  if (reveal) reveal.onclick = () => {
+    const kind = reveal.dataset.reveal;
+    const patch = kind === 'bullets'
+      ? { reveal: k().reveal === false }          // lists stagger unless told not to
+      : { reveal: k().reveal !== true };
+    Atlas.apply({ type: 'patchComponent', cardId: c().id, cmpId: k().id, patch }, { label: 'Reveal setting' });
+  };
+
+  const pickBoard = body.querySelector('[data-pickboard]');
+  if (pickBoard) pickBoard.onchange = () => {
+    const target = UI.lib.index.find(b => b.id === pickBoard.value);
+    Atlas.apply({ type: 'patchComponent', cardId: c().id, cmpId: k().id,
+      patch: { boardId: pickBoard.value || null, boardName: target?.name || '' } }, { label: 'Link to board' });
+  };
+  const widgetH = body.querySelector('[data-widgeth]');
+  if (widgetH) widgetH.onchange = () => Atlas.apply({ type: 'patchComponent', cardId: c().id, cmpId: k().id,
+    patch: { height: Math.max(80, parseInt(widgetH.value, 10) || 260) } });
+
+  body.querySelectorAll('[data-revert]').forEach(r => r.onclick = () => Atlas.revertTo(+r.dataset.revert));
+  body.querySelectorAll('[data-act]').forEach(b => b.onclick = () => MENU[b.dataset.act]?.());
+}
+
+// ---------------------------------------------------------------- commands
+
+const MENU = {
+  // ------------------------------------------------------------- getting about
+  goHome: () => UI.go('home'),
+  goInbox: () => UI.go('inbox'),
+  goTasks: () => UI.go('tasks'),
+  goNotes: () => UI.go('notes'),
+  goBoards: () => UI.go('boards'),
+  palette: () => UI.palette.open(),
+  capture: () => UI.capture.open(),
+
+  // ------------------------------------------------------------- making things
+  //
+  // Nothing asks you to name it first. A new note is a note you are already
+  // typing in, and what you write becomes its name.
+  newNote: async () => {
+    const r = await Store.createNote(null, 'Untitled note', '');
+    await UI.refresh();
+    UI.go('note', { path: r.path, fresh: true });
+  },
+  newTask: () => UI.capture.open(),
+  newBoard: () => newBoard(null),
+  newFolder: async () => {
+    const name = await UI.prompt('New folder', 'New folder');
+    if (!name) return;
+    await Store.createFolder(null, name);
+    await UI.refresh();
+    if (onBoard() && tab === 'library') drawSidebar();
+    UI.toast('Folder created');
+  },
+  library: () => UI.go('boards'),
+
+  undo: () => Atlas.undo(),
+  present: () => Present.start(),
+  revealThemes: () => Themes.reveal(),
+  resetType: () => {
+    Atlas.apply({ type: 'setBoard', patch: { type: {} } }, { label: 'Typography' });
+    flash("Back to the theme's typography");
+  },
+  clearOverrides: () => {
+    // Every card goes back to inheriting. What the theme says is what you see.
+    const strip = list => { for (const k of list) {
+      for (const prop of ['family', 'size', 'weight', 'tone', 'align']) delete k[prop];
+      if (k.children) strip(k.children);
+    }};
+    const cards = c => { strip(c.components); (c.children || []).forEach(cards); };
+    Atlas.board.cards.forEach(cards);
+    Atlas.apply({ type: 'setBoard', patch: {} }, { label: 'Clear text overrides' });
+    flash('Every card now follows the board');
+  },
+  togglePush: () => {
+    Atlas.apply({ type: 'setBoard', patch: { push: Atlas.board.push === false } }, { label: 'Overlap mode' });
+    flash(Atlas.board.push !== false ? 'Cards push each other aside' : 'Cards may overlap');
+  },
+  toggleWrap: () => {
+    const on = !wrapOn();
+    Atlas.apply({ type: 'setBoard', patch: { wrap: on } }, { label: 'Wrapping' });
+    flash(on ? 'Long chains wrap to a band below'
+             : 'One strip — the board runs right as far as the chain goes');
+    camera.fit();
+  },
+  toggleFlow: () => {
+    const on = !flowOn();
+    // Turning it off leaves everything exactly where the layout last put it, so
+    // this is a release rather than a change: the board you were looking at is
+    // the board you keep, and now you can move things.
+    Atlas.apply({ type: 'setBoard', patch: { flow: on } }, { label: 'Layout mode' });
+    if (on) { measure(); tidy(); }
+    else flash('Free placement — the board stays as it is, and you can move anything');
+  },
+  newWidget: async () => {
+    const c = Atlas.sc, k = Atlas.sk;
+    if (!c || !k || k.kind !== 'widget') return;
+    const name = `${k.id}.html`;
+    const html = `<!doctype html>
+<meta charset="utf-8">
+<style>
+  body { margin:0; font:14px -apple-system,system-ui,sans-serif; color:#1B1A19;
+         display:grid; place-items:center; height:100vh; background:transparent; }
+  .bar { width:220px; height:14px; border-radius:7px; background:#E5E2DB; overflow:hidden; }
+  .bar i { display:block; height:100%; width:0; background:#3B5BDB; animation:go 2.4s ease-in-out infinite alternate; }
+  @keyframes go { to { width:100%; } }
+</style>
+<div>
+  <p style="text-align:center;margin-bottom:10px">Anything you can write in HTML.</p>
+  <div class="bar"><i></i></div>
+</div>`;
+    const r = await Store.writeWidget(name, html);
+    Atlas.apply({ type: 'patchComponent', cardId: c.id, cmpId: k.id, patch: { file: r.name } }, { label: 'Create widget' });
+    flash('Widget created in widgets/' + r.name);
+  },
+  toggleSide: () => setSidebar(!sidebarHidden()),
+  keys: () => showKeys(),
+  reveal: () => Store.revealInFinder(Store.path),
+  redo: () => Atlas.redo(),
+  tidy,
+  arrange: () => {
+    measure(); arrange(null); positionAll();
+    Atlas.apply({ type: 'setBoard', patch: {} }, { label: 'Arrange by arrows', reflow: false });
+    camera.fit(); flash('Arranged by arrows');
+  },
+  fit: () => camera.fit(),
+  zoomIn: () => camera.zoomAt(innerWidth / 2, innerHeight / 2, 1.25),
+  zoomOut: () => camera.zoomAt(innerWidth / 2, innerHeight / 2, 0.8),
+  zoom100: () => camera.zoomAt(innerWidth / 2, innerHeight / 2, 1 / camera.z),
+  newCard: () => {
+    const mid = visibleCentre();
+    const at = camera.toBoard(mid.x, mid.y);
+    const card = blankCard(at.x - DEFAULT_W / 2, at.y - 40);
+    Atlas.apply({ type: 'createCard', parentId: null, card });
+    typeIn(card.id);
+  },
+  /** From the tool rail: a new card holding one block, where you are looking. */
+  add: (kind) => {
+    const cmp = newComponent(kind);
+    if ('text' in cmp && (kind === 'text' || kind === 'title' || kind === 'quote')) cmp.text = '';
+    // A heading stands on the board by itself; everything else sits on a card.
+    const bare = kind === 'title';
+    // Under the card you are on, like the next line in a document; otherwise in
+    // the middle of the view. Either way, never on top of another card.
+    measure();
+    const from = Atlas.sc && Atlas.board.cards.includes(Atlas.sc) ? Atlas.sc : null;
+    const mid = camera.toBoard(visibleCentre().x, visibleCentre().y);
+    let x = from ? from.x : mid.x - DEFAULT_W / 2;
+    let y = from ? from.y + (from._h || 120) + 24 : mid.y - 40;
+    const hits = (px, py) => Atlas.board.cards.some((c) => px < c.x + (c._w || DEFAULT_W) + 16 && px + DEFAULT_W + 16 > c.x && py < c.y + (c._h || 120) + 16 && py + 120 > c.y);
+    for (let i = 0; i < 60 && hits(x, y); i++) y += 40;
+    const card = blankCard(x, y);
+    card.components = [cmp];
+    if (bare) card.chrome = { ...card.chrome, background: false, border: false };
+    Atlas.apply({ type: 'createCard', parentId: null, card }, { label: 'Add ' + (kind === 'text' ? 'note' : kind) });
+    Atlas.select(card.id, cmp.id);
+    if (kind === 'image') chooseImageFor(card.id, cmp.id);
+    else typeIn(card.id);
+  },
+  duplicate: () => {
+    const c = Atlas.sc; if (!c) return;
+    const copy = JSON.parse(JSON.stringify(c));
+    const rename = x => { x.id = nid('c'); x.components.forEach(k => k.id = nid('k')); x.children.forEach(rename); };
+    rename(copy); copy.x += 30; copy.y += 30;
+    Atlas.apply({ type: 'createCard', parentId: null, card: copy });
+  },
+  deleteCard: () => { const c = Atlas.sc; if (c) Atlas.apply({ type: 'deleteCard', cardId: c.id }); },
+  delete: () => {
+    if (Atlas.sel.arrowId) { Atlas.apply({ type: 'deleteArrow', arrowId: Atlas.sel.arrowId }); return; }
+    const c = Atlas.sc, k = Atlas.sk;
+    if (k) Atlas.apply({ type: 'removeComponent', cardId: c.id, cmpId: k.id });
+    else if (c) Atlas.apply({ type: 'deleteCard', cardId: c.id });
+  },
+};
+
+// ---------------------------------------------------------------- editing
+
+/* What is being typed, held as a value rather than as the element holding it.
+ *
+ * This used to be a reference to the contenteditable node, and commitEdit began
+ * by checking the node was still in the document. Every selection change rebuilds
+ * the whole viewport, so any render between a keystroke and the commit detached
+ * that node and the commit silently returned — the typing was gone and the card
+ * snapped back to whatever the model still said. Clicking from one piece of text
+ * straight into another did it every time, because a contenteditable target skips
+ * the commit on pointerdown and then the selection change renders.
+ *
+ * Reading the text out at input time instead means the edit no longer depends on
+ * the DOM outliving it. */
+let pending = null;   // { cardId, cmpId, field, text }
+
+/* Every change to a list's lines goes through here.
+ *
+ * The text lives in `items` so editing, sizing, presenting and the agent API all
+ * treat a checklist exactly like a bullet list, and the ticks ride alongside in
+ * `done`. Two arrays that must stay the same length is a standing invitation to
+ * drift, so nothing else is allowed to add or remove a line.
+ *
+ * Both kinds come through here. Enter used to open a new line on a checklist and
+ * do nothing on a bullet list, where it fell through to the browser instead and
+ * put a bare line break inside the bullet you were on — a second line with no dot
+ * against it, and no way to get one. They are the same list with different
+ * furniture, so they get the same keys. */
+const LIST_KINDS = new Set(['bullets', 'checklist']);
+
+function editList(cardId, cmpId, change) {
+  const k = Atlas.component(cardId, cmpId);
+  if (!k) return null;
+  const ticks = k.kind === 'checklist';
+  const items = [...(k.items || [])];
+  const done = items.map((_, i) => !!(k.done || [])[i]);   // normalise length first
+
+  const at = change.at;
+  if (change.op === 'tick') done[at] = !done[at];
+  else if (change.op === 'insert') { items.splice(at, 0, ''); done.splice(at, 0, false); }
+  else if (change.op === 'remove') {
+    if (items.length <= 1) return null;                    // never leave an empty list
+    items.splice(at, 1); done.splice(at, 1);
+  }
+
+  // A bullet list has no ticks, and should not acquire a `done` array by being edited.
+  const patch = ticks ? { items, done } : { items };
+  Atlas.apply({ type: 'patchComponent', cardId, cmpId, patch },
+              { label: change.op === 'tick' ? 'Tick' : change.op === 'insert' ? 'Add line' : 'Remove line' });
+  return { items, done };
+}
+
+/** Put the caret in a list line, once the card has re-rendered. */
+function focusListLine(cardId, cmpId, i) {
+  setTimeout(() => {
+    const el = document.querySelector(
+      `#${CSS.escape(cardId)} [data-k="${cmpId}"] [data-edit="items.${i}"]`);
+    if (!el) return;
+    el.focus();
+    const r = document.createRange(); r.selectNodeContents(el); r.collapse(false);
+    const sel = getSelection(); sel.removeAllRanges(); sel.addRange(r);
+  });
+}
+
+/* What the writer actually typed.
+ *
+ * innerText, not textContent. A blank line between two paragraphs is a <br> or a
+ * wrapping <div> in the DOM, and textContent cannot see either: it welds the two
+ * paragraphs together with nothing between them, so "…time to do that." and "even
+ * if i make videos" came back as "that.even if i make videos". innerText reads the
+ * text as it is laid out, breaks included.
+ *
+ * A contenteditable also writes &nbsp; for spaces it wants to keep, which look
+ * identical on screen and sort, search and wrap differently. They are spaces. */
+function readEditable(ed) {
+  return ed.innerText.replace(/\u00a0/g, ' ').replace(/\n+$/, '');
+}
+
+/* Keeping the caret across a rebuild.
+ *
+ * Every redraw replaces the whole viewport, so the element being typed into is a
+ * different object afterwards and the caret is gone with the old one. Anything
+ * that redraws mid-sentence — selecting a component, a swatch, an agent writing —
+ * therefore used to drop you out of the text, and the rest of what you typed went
+ * to the canvas as shortcuts. A character offset is the one description of a caret
+ * that survives its element being thrown away. */
+function caretOffset(el) {
+  const sel = getSelection();
+  if (!sel || !sel.rangeCount) return null;
+  const r = sel.getRangeAt(0);
+  if (!el.contains(r.startContainer)) return null;
+  const pre = r.cloneRange();
+  pre.selectNodeContents(el);
+  pre.setEnd(r.startContainer, r.startOffset);
+  return pre.toString().length;
+}
+
+function putCaret(el, offset) {
+  const walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+  let seen = 0, node = null, at = 0;
+  while (walk.nextNode()) {
+    const len = walk.currentNode.nodeValue.length;
+    if (seen + len >= offset) { node = walk.currentNode; at = offset - seen; break; }
+    seen += len;
+  }
+  const r = document.createRange();
+  if (node) r.setStart(node, Math.min(at, node.nodeValue.length));
+  else { r.selectNodeContents(el); r.collapse(false); }
+  r.collapse(true);
+  const sel = getSelection();
+  sel.removeAllRanges(); sel.addRange(r);
+}
+
+/* Put the caret in a card's first piece of writing.
+ *
+ * Making a card and being able to write in it are one intention. Needing a
+ * second key between them — select the card, press ↩, then type over what the
+ * card came with — is three of the steps this app was accused of having. */
+function typeIn(cardId) {
+  const card = Atlas.card(cardId);
+  if (!card) return;
+  const first = allCmps(card).map(x => x.cmp).find(x => isTextKind(x.kind));
+  if (!first) return;
+  Atlas.select(cardId, first.id);
+  /* After the render that selection has just provoked, not during it: the
+     element being aimed at does not exist until the card has been rebuilt.
+     A timeout rather than a frame, because a window that is not drawing gets no
+     frames and losing the caret is a way to lose what is typed next. */
+  setTimeout(() => {
+    const el = document.querySelector(`#${CSS.escape(cardId)} [data-k="${first.id}"] [contenteditable]`);
+    if (!el) return;
+    el.focus({ preventScroll: true });
+    const r = document.createRange();
+    r.selectNodeContents(el); r.collapse(false);
+    const sel = getSelection(); sel.removeAllRanges(); sel.addRange(r);
+  });
+}
+
+/* The middle of the canvas you can actually see.
+ *
+ * The rail covers the left of the window and the sidebar covers the right, so
+ * the middle of the window is not the middle of anything. A new card put there
+ * lands off to one side of where you are looking, or under the panel. */
+function visibleCentre() {
+  const side = document.getElementById('side');
+  const right = innerWidth - (side.classList.contains('hidden') ? 0 : side.offsetWidth);
+  return { x: (railInset() + right) / 2, y: innerHeight / 2 };
+}
+
+/** A card holding one empty line, ready to be written in. */
+function blankCard(bx, by) {
+  return newCard({ x: Math.round(bx), y: Math.round(by),
+                   components: [{ ...newComponent('text'), text: '' }] });
+}
+
+/** Describe the caret so it can be found again once the DOM is rebuilt. */
+function editingCaret() {
+  const el = document.activeElement;
+  if (!el || !el.hasAttribute?.('contenteditable')) return null;
+  const cardEl = el.closest('[data-c]'), cmpEl = el.closest('[data-k]');
+  if (!cardEl || !cmpEl || !el.dataset.edit) return null;
+  return { cardId: cardEl.dataset.c, cmpId: cmpEl.dataset.k,
+           field: el.dataset.edit, offset: caretOffset(el) };
+}
+
+/* Drop the caret where a click landed, after the card was rebuilt under it.
+ *
+ * Clicking straight from one piece of text into another selects the component,
+ * which rebuilds the card — so the element the browser was about to put the caret
+ * into is gone before it gets there, and the click lands on nothing. The point on
+ * screen is still meaningful though, so the caret is placed from that instead. */
+function caretFromPoint(x, y) {
+  /* After this press, not during it: the browser finishes its own focus handling
+     once the handler returns, and that lands on the element the rebuild just threw
+     away — putting focus on the body and taking ours with it.
+     A timeout rather than a frame, because a window that is not drawing does not
+     get frames, and losing the caret in a background window is a real way to lose
+     what someone then types. */
+  setTimeout(() => {
+    const ed = document.elementFromPoint(x, y)?.closest?.('[contenteditable]');
+    if (!ed) return;
+    ed.focus({ preventScroll: true });
+    const r = document.caretRangeFromPoint?.(x, y);
+    if (!r || !ed.contains(r.startContainer)) return;
+    const sel = getSelection();
+    sel.removeAllRanges(); sel.addRange(r);
+  });
+}
+
+function restoreCaret(c) {
+  if (!c) return;
+  const el = document.querySelector(
+    `#${CSS.escape(c.cardId)} [data-k="${c.cmpId}"] [data-edit="${c.field}"]`);
+  if (!el || !el.hasAttribute('contenteditable')) return;
+  el.focus({ preventScroll: true });
+  if (c.offset != null) putCaret(el, c.offset);
+}
+
+/** Note what is in an editable, so the value outlives the element holding it. */
+function noteEdit(ed) {
+  const cardEl = ed.closest('[data-c]'), cmpEl = ed.closest('[data-k]');
+  if (!cardEl || !cmpEl || !ed.dataset.edit) return;
+  pending = {
+    cardId: cardEl.dataset.c,
+    cmpId:  cmpEl.dataset.k,
+    field:  ed.dataset.edit,
+    text:   readEditable(ed),
+  };
+  // Keep the model level with the screen while the writing is still going on. A
+  // redraw can be provoked by anything — a click on a swatch, an agent, a card
+  // growing — and if the model were still a keystroke behind, that redraw would
+  // rebuild the card from stale text and the letters would vanish as they were
+  // typed. Quietly, because the screen is already right.
+  writeEdit(pending, { quiet: true, coalesce: 'text:' + pending.cmpId });
+}
+
+/** Put a noted edit into the model. Returns true if anything actually changed. */
+function writeEdit(p, opts = {}) {
+  const k = Atlas.component(p.cardId, p.cmpId);
+  if (!k) return false;
+  const { cardId, cmpId, field, text } = p;
+  const o = { label: 'Edit text', ...opts };
+
+  if (field.startsWith('items.')) {
+    const i = +field.split('.')[1];
+    if (!k.items || k.items[i] === text) return false;
+    const items = [...k.items]; items[i] = text;
+    Atlas.apply({ type: 'patchComponent', cardId, cmpId, patch: { items } }, o);
+  } else {
+    if (k[field] === text) return false;
+    Atlas.apply({ type: 'patchComponent', cardId, cmpId, patch: { [field]: text } }, o);
+  }
+  return true;
+}
+
+/* The caret has left, or is about to. Settle the text and let the board redraw.
+ *
+ * Typing has already written the value, so most of the time there is nothing left
+ * to do and nothing is redrawn — which is what keeps clicking between two pieces
+ * of text from flickering. */
+function commitEdit() {
+  const p = pending; pending = null;
+  if (!p) return;
+  if (writeEdit(p)) return;
+  // Written quietly while typing, so the card has grown without the board
+  // hearing about it. Let it settle now.
+  pendingReflow = true;
+  Atlas.emit();
+}
+
+// ---------------------------------------------------------------- interaction
+
+let spaceHeld = false;
+
+const cardElOf = e => e.target.closest('[data-c]');
+
+function wire() {
+  const stage = document.getElementById('stage');
+  let mode = null, sx = 0, sy = 0, start = null, target = null;
+  // Every card's position when the drag began, so the whole displacement undoes
+  // as one step rather than leaving the shoved cards where they landed.
+  let startPositions = new Map();
+  // Which way each neighbour agreed to yield, held for the length of the drag.
+  let pushAxis = new Map();
+  let pushedNow = new Set();
+  let dragCmp = null;
+
+  stage.addEventListener('pointerdown', e => {
+    if (!onBoard()) return;
+    if (e.target.closest('#side, #status, #toggleSide')) return;
+    if (!e.target.hasAttribute('contenteditable')) commitEdit();
+
+    if (spaceHeld) {
+      mode = 'pan'; start = { x: camera.x, y: camera.y };
+      sx = e.clientX; sy = e.clientY;
+      stage.setPointerCapture(e.pointerId);
+      return;
+    }
+
+    const handle = e.target.closest('[data-dragcmp]');
+    if (handle && cardElOf(e)) {
+      dragCmp = { cardId: cardElOf(e).dataset.c, cmpId: handle.dataset.dragcmp };
+      dragCmpState = dragCmp;
+      mode = 'cmpdrag';
+      sx = e.clientX; sy = e.clientY;
+      stage.setPointerCapture(e.pointerId);
+      return;
+    }
+
+    const dot = e.target.closest('[data-dot]');
+    const rz = e.target.closest('[data-rz]');
+    const cardEl = e.target.closest('[data-c]');
+    sx = e.clientX; sy = e.clientY;
+
+    if (dot && Atlas.sc) {
+      target = Atlas.sc;
+      mode = 'connect';
+      stage.setPointerCapture(e.pointerId);
+      return;
+    }
+
+    const goBoard = e.target.closest('[data-goboard]');
+    if (goBoard && goBoard.dataset.goboard && e.detail === 2) {
+      const target = UI.lib.index.find(b => b.id === goBoard.dataset.goboard);
+      if (target) { UI.go('board', { path: target.path }); return; }
+      flash('That board is no longer in the library');
+      return;
+    }
+
+    // Clicking an arrow selects it, so it can be removed.
+    const wire = e.target.closest('[data-arrow]');
+    if (wire) { Atlas.sel = { cardId: null, cmpId: null, arrowId: wire.dataset.arrow }; Atlas.emit(); return; }
+
+    if (rz && Atlas.sc) {
+      target = Atlas.sc;
+      start = { w: target._w, h: target._h };
+      mode = 'rz-' + rz.dataset.rz;
+      stage.setPointerCapture(e.pointerId);
+      return;
+    }
+
+    /* Toggles and accordions open on press, like every other control here.
+       They used to be handled on click, which never arrived: pressing one
+       selects the card, selecting re-renders it, and the button that was
+       pressed no longer exists by the time the click would have landed on it.
+       Every other control on this card is already handled on pointerdown for
+       the same reason; these two were the ones left behind. */
+    const tog = e.target.closest('[data-toggle]');
+    if (tog && cardEl) {
+      const k = Atlas.component(cardEl.dataset.c, tog.dataset.toggle);
+      if (k) Atlas.apply({ type: 'patchComponent', cardId: cardEl.dataset.c, cmpId: k.id,
+                           patch: { open: !k.open } }, { label: 'Toggle' });
+      return;
+    }
+    const acc = e.target.closest('[data-acc]');
+    if (acc && cardEl && !e.target.hasAttribute('contenteditable')) {
+      const k = Atlas.component(cardEl.dataset.c, acc.dataset.acc);
+      if (k) Atlas.apply({ type: 'patchComponent', cardId: cardEl.dataset.c, cmpId: k.id,
+                           patch: { open: !k.open } }, { label: 'Toggle accordion' });
+      return;
+    }
+
+    // An empty toggle had nothing in it to put a caret in, so there was no way to
+    // write the first line except through the sidebar. Its empty state says so and
+    // makes the line.
+    const fill = e.target.closest('[data-fill]');
+    if (fill && cardEl) {
+      Atlas.apply({ type: 'addComponent', cardId: cardEl.dataset.c,
+                    parentCmpId: fill.dataset.fill, component: newComponent('text') },
+                  { label: 'Add component' });
+      return;
+    }
+
+    const pick = e.target.closest('[data-pickimage]');
+    if (pick && cardEl) {
+      chooseImageFor(cardEl.dataset.c, pick.dataset.pickimage);
+      return;
+    }
+    const mkWidget = e.target.closest('[data-newwidget]');
+    if (mkWidget && cardEl) {
+      Atlas.select(cardEl.dataset.c, mkWidget.dataset.newwidget);
+      MENU.newWidget();
+      return;
+    }
+
+    if (e.target.closest('[data-add]')) {
+      const kind = e.target.closest('[data-add]').dataset.add;
+      // With a component inside a toggle selected, new components land in that
+      // toggle rather than at the bottom of the card.
+      const sel = Atlas.sk;
+      let parentCmpId = null;
+      if (sel) {
+        const card = Atlas.card(cardEl.dataset.c);
+        if (sel.kind === 'toggle') parentCmpId = sel.id;
+        else {
+          const owner = allCmps(card).find(x => x.cmp.children?.some(ch => ch.id === sel.id));
+          if (owner) parentCmpId = owner.cmp.id;
+        }
+      }
+      Atlas.apply({ type: 'addComponent', cardId: cardEl.dataset.c, parentCmpId, component: newComponent(kind) });
+      return;
+    }
+    /* Remove a part of a card.
+     *
+     * There used to be a guard above this that bailed out of pointerdown on any
+     * element carrying data-act. Inside a card the only such element is this
+     * button, so the guard protected nothing and did exactly one thing: it
+     * returned before the remove could run, which is why the cross did nothing
+     * at all. Sidebar and status-bar controls never reach here — the top of this
+     * handler already returns for those. */
+    // Ticking happens on pointerdown, next to every other control on a card:
+    // pressing one selects the card, selecting re-renders it, and a click would
+    // land on a button that no longer exists.
+    const tick = e.target.closest('[data-tick]');
+    if (tick && cardEl) {
+      const [cmpId, i] = tick.dataset.tick.split('.');
+      editList(cardEl.dataset.c, cmpId, { op: 'tick', at: +i });
+      return;
+    }
+
+    const rm = e.target.closest('.grip button[data-act="rm"]');
+    if (rm && cardEl) {
+      const cmp = e.target.closest('[data-k]');
+      if (cmp) Atlas.apply({ type: 'removeComponent', cardId: cardEl.dataset.c, cmpId: cmp.dataset.k });
+      return;
+    }
+
+    if (cardEl) {
+      const cardId = cardEl.dataset.c;
+      const cmpEl = e.target.closest('[data-k]');
+      const already = Atlas.sel.cardId === cardId;
+      /* Clicking inside a card that is already selected means "edit this", so the
+         caret goes where the click landed. Selecting the component rebuilds the
+         card first, which is why this cannot be left to the browser: the element
+         it was aiming at no longer exists by the time it gets there, and the click
+         used to land on nothing at all. Only when the rebuild actually happened,
+         so pressing down to drag out a text selection still works. */
+      const seq = renderSeq;
+      Atlas.select(cardId, already && cmpEl ? cmpEl.dataset.k : null);
+      if (already && cmpEl && renderSeq !== seq) caretFromPoint(e.clientX, e.clientY);
+
+      if (!e.target.hasAttribute('contenteditable') && !Atlas.find(cardId).parent) {
+        target = Atlas.card(cardId);
+        // Push works off measured rectangles, so they have to be right before the
+        // first frame, not a frame or two into the gesture.
+        measure();
+        start = { x: target.x, y: target.y };
+        startPositions = new Map(Atlas.board.cards.map(c => [c.id, { x: c.x, y: c.y }]));
+        pushAxis = new Map();
+        pushedNow = new Set();
+        mode = 'move';
+        // Nothing eases while a drag is in flight. A transition on a target that
+        // moves every frame never arrives, and the neighbours trail the cursor.
+        document.body.classList.add('dragging');
+        stage.setPointerCapture(e.pointerId);
+      }
+      return;
+    }
+
+    /* Double-clicking empty canvas makes a card there, with the caret in it.
+       On an infinite canvas the gesture for "something goes here" is pointing at
+       where it goes; having to find a button in a bar first is the step. */
+    if (e.detail === 2) {
+      const p = camera.toBoard(e.clientX, e.clientY);
+      const fresh = blankCard(p.x - DEFAULT_W / 2, p.y - 30);
+      Atlas.apply({ type: 'createCard', parentId: null, card: fresh });
+      typeIn(fresh.id);
+      mode = null;
+      return;
+    }
+
+    Atlas.select(null, null);
+    mode = 'pan'; start = { x: camera.x, y: camera.y };
+    stage.classList.add('panning');
+    stage.setPointerCapture(e.pointerId);
+  });
+
+  stage.addEventListener('pointermove', e => {
+    if (!mode) return;
+    const dx = e.clientX - sx, dy = e.clientY - sy;
+
+    if (mode === 'cmpdrag') {
+      showInsertion(e.clientX, e.clientY);
+      return;
+    }
+
+    if (mode === 'connect') {
+      const a = rectOf(target);
+      const p = camera.toBoard(e.clientX, e.clientY);
+      renderArrows({ x0: a.x + a.w / 2, y0: a.y + a.h / 2, x1: p.x, y1: p.y });
+      const over = document.elementFromPoint(e.clientX, e.clientY)?.closest('[data-c]');
+      document.querySelectorAll('.card.linkto').forEach(el => el.classList.remove('linkto'));
+      if (over && over.dataset.c !== target.id) over.classList.add('linkto');
+      return;
+    }
+
+    if (mode === 'pan') { camera.x = start.x + dx; camera.y = start.y + dy; camera.apply(); return; }
+
+    if (mode === 'move') {
+      target.x = Math.round(start.x + dx / camera.z);
+      target.y = Math.round(start.y + dy / camera.z);
+      paintCard(target.id);
+      if (Atlas.board.push !== false) {
+        const now = pushNeighbours(target, startPositions, pushAxis);
+        // Cards that were shoved a moment ago and are clear now have been put
+        // back in the model, so their DOM has to follow them home.
+        for (const id of pushedNow) if (!now.has(id)) paintCard(id);
+        for (const id of now) paintCard(id);
+        pushedNow = now;
+      }
+      queueArrows();
+      return;
+    }
+
+    if (mode.startsWith('rz')) {
+      const dir = mode.slice(3);
+      const el = mountedEls.get(target.id);
+      if (dir.includes('e')) {
+        const w = Math.max(MIN_W, Math.round(start.w + dx / camera.z));
+        target.width = { mode: 'fixed', value: w };
+        el.style.width = w + 'px'; el.style.maxWidth = 'none';
+      }
+      if (dir.includes('s')) {
+        const hh = Math.max(MIN_H, Math.round(start.h + dy / camera.z));
+        target.height = { mode: 'fixed', value: hh };
+        el.style.height = hh + 'px';
+      }
+      measure(); renderArrows();
+      return;
+    }
+  });
+
+  stage.addEventListener('pointerup', e => {
+    stage.classList.remove('panning');
+    document.body.classList.remove('dragging');
+    pushAxis = new Map();
+    pushedNow = new Set();
+    document.querySelectorAll('.card.linkto').forEach(el => el.classList.remove('linkto'));
+
+    if (mode === 'cmpdrag' && dragCmp) {
+      const drop = insertionTarget(e.clientX, e.clientY);
+      clearInsertion();
+      if (drop) {
+        Atlas.apply({ type: 'placeComponent', cardId: dragCmp.cardId, cmpId: dragCmp.cmpId,
+                      parentCmpId: drop.parentCmpId, index: drop.index });
+      }
+      dragCmp = null; dragCmpState = null; mode = null;
+      try { stage.releasePointerCapture(e.pointerId); } catch {}
+      return;
+    }
+
+    if (mode === 'connect' && target) {
+      const over = document.elementFromPoint(e.clientX, e.clientY)?.closest('[data-c]');
+      const source = target.id;
+      if (over && over.dataset.c !== source) {
+        Atlas.apply({ type: 'createArrow',
+          arrow: { id: nid('a'), from: { cardId: source }, to: { cardId: over.dataset.c } } });
+      } else if (!over) {
+        // Dropping on empty canvas creates the card you were about to write,
+        // already connected. Thinking out loud should not need two steps.
+        const p = camera.toBoard(e.clientX, e.clientY);
+        const fresh = blankCard(p.x - DEFAULT_W / 2, p.y - 30);
+        Atlas.apply({ type: 'createCard', parentId: null, card: fresh }, { label: 'New connected card' });
+        Atlas.apply({ type: 'createArrow',
+          arrow: { id: nid('a'), from: { cardId: source }, to: { cardId: fresh.id } } });
+        typeIn(fresh.id);
+      } else {
+        renderArrows();
+      }
+      mode = null; target = null;
+      try { stage.releasePointerCapture(e.pointerId); } catch {}
+      return;
+    }
+
+    if (mode === 'move' && target) {
+      // With the flow on, a connected card does not have a position of its own to
+      // change: the layout decides. A loose note does, so it keeps where you drop
+      // it and the layout reflows around its new spot.
+      const held = flowOn() && flowedIds().has(target.id);
+      if (held) {
+        for (const [id, p] of startPositions) {
+          const c = Atlas.card(id);
+          if (c) { c.x = p.x; c.y = p.y; }
+        }
+        positionAll(); renderArrows();
+        flash('The layout holds connected cards — switch to free placement to move it');
+      } else {
+        const finals = Atlas.board.cards
+          .filter(c => startPositions.has(c.id))
+          .map(c => ({ cardId: c.id, x: c.x, y: c.y }))
+          .filter(m => { const p = startPositions.get(m.cardId); return p.x !== m.x || p.y !== m.y; });
+
+        if (finals.length) {
+          for (const [id, p] of startPositions) {
+            const c = Atlas.card(id);
+            if (c) { c.x = p.x; c.y = p.y; }
+          }
+          // A drag is intent: place it exactly there. In free placement nothing
+          // reflows around it; in the flow, the bands move aside for it.
+          Atlas.apply({ type: 'moveCards', moves: finals },
+                      { reflow: flowOn(), label: 'Move card' });
+        }
+      }
+    }
+    if (mode?.startsWith('rz') && target) {
+      const w = { ...target.width }, hh = { ...target.height };
+      target.width = { mode: 'fixed', value: start.w };
+      target.height = { mode: 'hug' };
+      Atlas.apply({ type: 'resizeCard', cardId: target.id, width: w, height: hh });
+    }
+    mode = null; target = null;
+    try { stage.releasePointerCapture(e.pointerId); } catch {}
+  });
+
+  stage.addEventListener('wheel', e => {
+    if (!onBoard()) return;          // a screen is in front; let it scroll
+    e.preventDefault();
+    if (e.ctrlKey || e.metaKey) camera.zoomAt(e.clientX, e.clientY, Math.exp(-e.deltaY * 0.01));
+    else { camera.x -= e.deltaX; camera.y -= e.deltaY; camera.apply(); }
+  }, { passive: false });
+
+  document.addEventListener('input', e => {
+    const ed = e.target.closest?.('[contenteditable]');
+    if (ed) noteEdit(ed);
+  });
+  document.addEventListener('blur', () => commitEdit(), true);
+
+  // Toggles and accordions are opened on pointerdown, next to every other
+  // control on a card. Nothing is left for click to do.
+
+  // Paste an image from the clipboard, or drop files onto the canvas.
+  document.addEventListener('paste', async e => {
+    if (!onBoard()) return;          // a screen's own fields handle their paste
+    const items = [...(e.clipboardData?.items || [])];
+    const img = items.find(i => i.type.startsWith('image/'));
+    if (img) {
+      e.preventDefault();
+      const file = img.getAsFile();
+      if (file) await insertImage(file);
+      return;
+    }
+    /* Into a card: the words, and nothing else.
+     *
+     * A contenteditable accepts whatever HTML the clipboard is carrying — another
+     * app's fonts, colours, sizes and links — and the card then shows type nobody
+     * chose, in a board whose whole point is that type is a theme decision. The
+     * model has only ever held text, so only text goes in. insertText rather than
+     * writing the node ourselves, so the browser's own undo stays in step. */
+    if (e.target.hasAttribute?.('contenteditable')) {
+      e.preventDefault();
+      const plain = (e.clipboardData?.getData('text/plain') || '').replace(/\r\n?/g, '\n');
+      if (plain) document.execCommand('insertText', false, plain);
+      return;
+    }
+
+    const text = (e.clipboardData?.getData('text') || '').trim();
+    if (!text) return;
+    /* Text pasted onto the canvas is a card. It was going to be one anyway, and
+       making the card first, then clicking into it, then pasting, is three steps
+       for something the paste already said. */
+    if (!/^https?:\/\/\S+$/.test(text)) {
+      e.preventDefault();
+      const cmp = { ...newComponent('text'), text };
+      if (Atlas.sc) {
+        Atlas.apply({ type: 'addComponent', cardId: Atlas.sc.id, component: cmp }, { label: 'Paste text' });
+      } else {
+        const mid = visibleCentre();
+        const p = camera.toBoard(mid.x, mid.y);
+        Atlas.apply({ type: 'createCard', parentId: null,
+          card: newCard({ x: Math.round(p.x - DEFAULT_W / 2), y: Math.round(p.y - 40), components: [cmp] }) },
+          { label: 'Paste text' });
+      }
+      return;
+    }
+    // A pasted URL becomes a preview card, fetched once. Not a live embed:
+    // a board should not change under you, or show a cookie banner on camera.
+    e.preventDefault();
+    flash('Fetching preview…');
+    let meta = { title: text, description: '', host: '', url: text };
+    try { meta = (await Store.linkPreview(text)) || meta; } catch {}
+    const cmp = { ...newComponent('link'), ...meta };
+    if (Atlas.sc) Atlas.apply({ type: 'addComponent', cardId: Atlas.sc.id, component: cmp }, { label: 'Add link' });
+    else {
+      const p = camera.toBoard(innerWidth / 2 - 190, 200);
+      Atlas.apply({ type: 'createCard', parentId: null,
+        card: newCard({ x: Math.round(p.x), y: Math.round(p.y), components: [cmp] }) }, { label: 'Add link' });
+    }
+  });
+
+  stage.addEventListener('dragover', e => { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; });
+  stage.addEventListener('drop', async e => {
+    e.preventDefault();
+    const at = camera.toBoard(e.clientX, e.clientY);
+    for (const f of e.dataTransfer.files) {
+      if (f.type.startsWith('image/')) await insertImage(f, at);
+    }
+  });
+
+  addEventListener('keydown', e => {
+    /* The canvas keyboard is the canvas's. Off a board every one of these keys
+       belongs to whatever screen is up — Backspace in a task title is a
+       backspace, not "delete the selection". */
+    if (!onBoard()) return;
+
+    /* Present has a keyboard of its own, in present.js, and the canvas's must
+       stay out of its way. Every one of these leaked through: an arrow key both
+       glided the camera to the next beat and nudged it 90px sideways, space
+       armed the pan cursor mid-glide, `?` put the shortcut list on screen in the
+       middle of a recording, and Backspace deleted the card being presented. */
+    if (Present.on) return;
+
+    if (e.target.hasAttribute?.('contenteditable')) {
+      /* Mid-composition the keys belong to the input method. Enter means "accept
+         this candidate", not "open the next line of the list", and taking it
+         here loses the word being written. */
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === 'Escape') { e.target.blur(); return; }
+
+      /* Removing the part you are writing in.
+       *
+       * Backspace inside text means backspace, so there was no key that deleted a
+       * component once the caret was in one — and since clicking a part of a card
+       * puts the caret in it, that was most of the time. Whether you could delete
+       * something depended on whether you happened to have landed in its text,
+       * which is not a rule anyone can hold. This one works either way. */
+      if ((e.metaKey || e.ctrlKey) && (e.key === 'Backspace' || e.key === 'Delete')) {
+        e.preventDefault();
+        pending = null;            // no sense saving text into something being removed
+        MENU.delete();
+        return;
+      }
+
+      /* A list grows and shrinks from the keyboard, because reaching for a button
+         to add the next line is not how anyone writes a list. Enter opens the next
+         line, backspace on an empty one closes it. Bullet lists and checklists
+         both: they are the same list, and Enter doing nothing on one of them was
+         only ever an oversight. */
+      const field = e.target.dataset.edit || '';
+      const cmpEl = e.target.closest('[data-k]'), cardEl2 = e.target.closest('[data-c]');
+      const kind = cmpEl && cardEl2
+        ? Atlas.component(cardEl2.dataset.c, cmpEl.dataset.k)?.kind : null;
+      if (LIST_KINDS.has(kind) && field.startsWith('items.')) {
+        const i = +field.split('.')[1];
+        const cardId = cardEl2.dataset.c, cmpId = cmpEl.dataset.k;
+        if (e.key === 'Enter' && !e.shiftKey) {
+          e.preventDefault();
+          commitEdit();                                  // keep what was typed
+          if (editList(cardId, cmpId, { op: 'insert', at: i + 1 }))
+            focusListLine(cardId, cmpId, i + 1);
+          return;
+        }
+        if (e.key === 'Backspace' && e.target.textContent === '') {
+          e.preventDefault();
+          pending = null;                                // nothing to save from an empty line
+          if (editList(cardId, cmpId, { op: 'remove', at: i }))
+            focusListLine(cardId, cmpId, Math.max(0, i - 1));
+          return;
+        }
+      }
+      return;
+    }
+    if (e.target.tagName === 'INPUT' || e.target.tagName === 'SELECT' || e.target.tagName === 'TEXTAREA') return;
+
+    const meta = e.metaKey || e.ctrlKey;
+    const card = Atlas.sc, cmp = Atlas.sk;
+
+    if (meta && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? Atlas.redo() : Atlas.undo(); return; }
+    // The layout toggle is a menu item like every other command, so the shortcut
+    // lives there. Binding it here as well only shadowed it.
+
+    // Hold space to pan, wherever the cursor is.
+    if (e.code === 'Space' && !spaceHeld) {
+      spaceHeld = true;
+      document.getElementById('stage').classList.add('panning');
+      e.preventDefault();
+      return;
+    }
+
+    if (e.key === 'Backspace' || e.key === 'Delete') { e.preventDefault(); MENU.delete(); return; }
+
+    if (e.key === '?' && !meta) { e.preventDefault(); showKeys(); return; }
+
+    // Escape steps out one level rather than clearing everything at once.
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      if (Present.on) return;
+      if (cmp) Atlas.select(card.id, null);
+      else Atlas.select(null, null);
+      return;
+    }
+
+    /* Walking the board by keyboard.
+     *
+     * Option and an arrow goes to the nearest card that way, so a board can be
+     * read without touching the trackpad; the plain arrows keep nudging, which is
+     * what they have always done to a card you have picked up. With nothing
+     * selected they have nothing to nudge, so they pan instead of doing nothing. */
+    if (/^Arrow/.test(e.key) && e.altKey) {
+      e.preventDefault();
+      const dir = e.key.slice(5).toLowerCase();
+      const next = nearestCard(card, dir);
+      if (next) { Atlas.select(next.id, null); camera.reveal(next); }
+      return;
+    }
+
+    if (/^Arrow/.test(e.key) && !meta && !card) {
+      e.preventDefault();
+      const step = e.shiftKey ? 320 : 90;
+      camera.x -= (e.key === 'ArrowRight' ? step : e.key === 'ArrowLeft' ? -step : 0);
+      camera.y -= (e.key === 'ArrowDown' ? step : e.key === 'ArrowUp' ? -step : 0);
+      camera.apply();
+      return;
+    }
+
+    if (!card) return;
+
+    // Arrow keys nudge; shift moves by a grid step.
+    if (/^Arrow/.test(e.key) && !meta) {
+      e.preventDefault();
+      const step = e.shiftKey ? 26 : 1;
+      const dx = (e.key === 'ArrowRight' ? step : e.key === 'ArrowLeft' ? -step : 0);
+      const dy = (e.key === 'ArrowDown' ? step : e.key === 'ArrowUp' ? -step : 0);
+      Atlas.apply({ type: 'moveCard', cardId: card.id, x: card.x + dx, y: card.y + dy },
+                  { reflow: false, label: 'Nudge card', coalesce: 'nudge:' + card.id });
+      return;
+    }
+
+    // Cmd-arrow reorders the selected component.
+    if (meta && (e.key === 'ArrowUp' || e.key === 'ArrowDown') && cmp) {
+      e.preventDefault();
+      const hit = findCmp(card, cmp.id);
+      Atlas.apply({ type: 'moveComponent', cardId: card.id, cmpId: cmp.id,
+                    to: hit.index + (e.key === 'ArrowUp' ? -1 : 1) });
+      return;
+    }
+
+    // Enter edits: the selected component, or the card's first piece of text.
+    if (e.key === 'Enter' && !meta) {
+      e.preventDefault();
+      const target = cmp && isTextKind(cmp.kind) ? cmp : allCmps(card).map(x => x.cmp).find(x => isTextKind(x.kind));
+      if (!target) return;
+      if (!cmp) Atlas.select(card.id, target.id);
+      requestAnimationFrame(() => {
+        const el = document.querySelector(`#${CSS.escape(card.id)} [data-k="${target.id}"] [contenteditable]`);
+        if (el) { el.focus(); document.getSelection()?.selectAllChildren(el); }
+      });
+      return;
+    }
+
+    // Tab walks the components of the selected card.
+    if (e.key === 'Tab') {
+      e.preventDefault();
+      const list = allCmps(card).map(x => x.cmp);
+      if (!list.length) return;
+      const dir = e.shiftKey ? -1 : 1;
+      const i = cmp ? list.findIndex(x => x.id === cmp.id) : (dir > 0 ? -1 : 0);
+      const next = list[((i + dir) % list.length + list.length) % list.length];
+      Atlas.select(card.id, next.id);
+      return;
+    }
+  });
+
+  addEventListener('keyup', e => {
+    if (!onBoard()) { spaceHeld = false; return; }
+    if (e.code === 'Space') {
+      spaceHeld = false;
+      document.getElementById('stage').classList.remove('panning');
+    }
+  });
+
+  document.getElementById('tabs').onclick = e => {
+    const b = e.target.closest('button'); if (!b) return;
+    tab = b.dataset.tab; drawSidebar();
+  };
+  document.getElementById('toggleSide').onclick = () => setSidebar(!sidebarHidden());
+  document.querySelectorAll('#status [data-act]').forEach(b => b.onclick = () => MENU[b.dataset.act]?.());
+
+  // resizable sidebar
+  const grab = document.getElementById('grab'), side = document.getElementById('side');
+  grab.addEventListener('pointerdown', e => {
+    const startX = e.clientX, startW = side.offsetWidth;
+    const move = ev => {
+      const w = Math.max(260, Math.min(560, startW - (ev.clientX - startX)));
+      side.style.width = w + 'px';
+      document.getElementById('toggleSide').style.right = (w + 16) + 'px';
+    };
+    const up = () => { removeEventListener('pointermove', move); removeEventListener('pointerup', up); };
+    addEventListener('pointermove', move); addEventListener('pointerup', up);
+  });
+}
+
+/**
+ * Import an image into the board package and place it. Dropped on empty canvas it
+ * becomes its own card; with a card selected it joins that card.
+ */
+/** Open a file picker and drop the result into an existing image component. */
+function chooseImageFor(cardId, cmpId) {
+  const input = document.createElement('input');
+  input.type = 'file';
+  input.accept = 'image/*';
+  input.style.display = 'none';
+  document.body.appendChild(input);
+  input.onchange = async () => {
+    const file = input.files?.[0];
+    input.remove();
+    if (!file) return;
+    const written = await writeImage(file);
+    if (!written) return;
+    Atlas.apply({ type: 'patchComponent', cardId, cmpId, patch: { media: written } }, { label: 'Add image' });
+  };
+  input.click();
+}
+
+/** Import a file into the board package and return its stored name. */
+async function writeImage(file) {
+  const base64 = await new Promise(res => {
+    const r = new FileReader();
+    r.onload = () => res(String(r.result).split(',')[1]);
+    r.readAsDataURL(file);
+  });
+  const ext = (file.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
+  const written = await Store.writeMedia(base64, ext);
+  if (!written?.name) { flash('Could not import that image'); return null; }
+  return written.name;
+}
+
+async function insertImage(file, at) {
+  const name = await writeImage(file);
+  if (!name) return;
+  const cmp = { ...newComponent('image'), media: name };
+  if (Atlas.sc && !at) {
+    Atlas.apply({ type: 'addComponent', cardId: Atlas.sc.id, component: cmp }, { label: 'Add image' });
+  } else {
+    const p = at || camera.toBoard(innerWidth / 2 - 190, 200);
+    Atlas.apply({ type: 'createCard', parentId: null,
+      card: newCard({ x: Math.round(p.x), y: Math.round(p.y), components: [cmp] }) }, { label: 'Add image' });
+  }
+  flash('Image added');
+}
+
+/* ---------------------------------------------------------------- component drag
+ * Components reorder by dragging their handle, and can be dropped into or out of
+ * a toggle. The line shows exactly where it will land. */
+
+function insertionTarget(px, py) {
+  if (!dragCmpState) return null;
+  const cardEl = document.getElementById(dragCmpState.cardId);
+  if (!cardEl) return null;
+  const card = Atlas.card(dragCmpState.cardId);
+
+  let best = null;
+  const consider = (list, parentCmpId, container) => {
+    const rects = list.map(k => {
+      const el = cardEl.querySelector(`[data-k="${k.id}"]`);
+      return el ? { k, r: el.getBoundingClientRect() } : null;
+    }).filter(Boolean);
+
+    const box = container.getBoundingClientRect();
+    if (px < box.left - 24 || px > box.right + 24 || py < box.top - 24 || py > box.bottom + 24) return;
+
+    let index = rects.length;
+    for (let i = 0; i < rects.length; i++) {
+      if (py < rects[i].r.top + rects[i].r.height / 2) { index = i; break; }
+    }
+    const depth = parentCmpId ? 1 : 0;
+    if (!best || depth >= best.depth) {
+      const y = index < rects.length ? rects[index].r.top - 3
+              : (rects.length ? rects[rects.length - 1].r.bottom + 3 : box.top + 6);
+      best = { parentCmpId, index, depth, y, left: box.left, right: box.right };
+    }
+  };
+
+  consider(card.components, null, cardEl);
+  for (const { cmp } of allCmps(card)) {
+    if (cmp.kind !== 'toggle') continue;
+    const inner = cardEl.querySelector(`[data-k="${cmp.id}"] .tinner`);
+    if (inner && cmp.open) consider(cmp.children || [], cmp.id, inner);
+  }
+  return best;
+}
+
+let dragCmpState = null;
+
+function showInsertion(px, py) {
+  const t = insertionTarget(px, py);
+  let line = document.getElementById('insertline');
+  if (!t) { line?.remove(); return; }
+  if (!line) {
+    line = document.createElement('div');
+    line.id = 'insertline';
+    document.body.appendChild(line);
+  }
+  line.style.left = t.left + 'px';
+  line.style.width = (t.right - t.left) + 'px';
+  line.style.top = t.y + 'px';
+}
+
+function clearInsertion() { document.getElementById('insertline')?.remove(); }
+
+/* ---------------------------------------------------------------- the keys
+ *
+ * Written down once, here, and shown on the canvas. The shortcuts existed before
+ * this — in tooltips, and in a menu bar you have to go looking through — which is
+ * the same as not existing: nobody found them, so the whole board was driven by
+ * dragging. */
+const KEYS = [
+  ['Getting around', [
+    ['Move around the board', 'drag, or Space + drag'],
+    ['Pan with the keys', '← ↑ → ↓'],
+    ['Jump to the next card', '⌥ ← ↑ → ↓'],
+    ['Zoom', '⌘ = / ⌘ −'],
+    ['Fit the whole board', '⌘ 0'],
+    ['Actual size', '⌘ 1'],
+  ]],
+  ['Writing', [
+    ['Edit the selected card', '↩'],
+    ['Next part of the card', '⇥ / ⇧ ⇥'],
+    ['New line in a list', '↩'],
+    ['Line break in text', '↩'],
+    ['Remove an empty list line', '⌫'],
+    ['Stop editing', 'esc'],
+  ]],
+  ['Building', [
+    ['New card', '⌘ ↩'],
+    ['Duplicate card', '⌘ D'],
+    ['Delete what is selected', '⌘ ⌫'],
+    ['Move the selected card', '← ↑ → ↓'],
+    ['Move it further', '⇧ + arrows'],
+    ['Reorder a part', '⌘ ↑ / ⌘ ↓'],
+  ]],
+  ['The board', [
+    ['Undo / redo', '⌘ Z / ⇧ ⌘ Z'],
+    ['Tidy the board', '⇧ ⌘ T'],
+    ['Layout on or off', '⌥ ⌘ L'],
+    ['Present', '⇧ ⌘ P'],
+    ['Library', '⇧ ⌘ L'],
+    ['Sidebar', '⌘ \\'],
+    ['This list', '?'],
+  ]],
+];
+
+function drawKeys() {
+  const body = document.getElementById('keysBody');
+  if (!body || body.dataset.built) return;
+  body.dataset.built = '1';
+  body.innerHTML = KEYS.map(([group, rows]) => `<h4>${esc(group)}</h4>` + rows.map(([what, key]) =>
+    `<div class="krow"><span>${esc(what)}</span><kbd>${esc(key)}</kbd></div>`).join('')).join('');
+}
+
+function showKeys(on) {
+  const box = document.getElementById('keys');
+  const body = document.getElementById('keysBody');
+  const head = document.getElementById('keysHead');
+  if (!box) return;
+  if (on === undefined) on = !box.classList.contains('open');
+  drawKeys();
+  box.classList.toggle('open', on);
+  body.hidden = !on;
+  head.setAttribute('aria-expanded', on ? 'true' : 'false');
+  settings.keys = on;
+  Store.writeSettings(settings);
+}
+
+/** A word over the canvas. Off a board the canvas is not there, so it is a toast. */
+function flash(msg) {
+  if (document.body.dataset.route !== 'board') { UI.toast(msg); return; }
+  const el = document.getElementById('hint');
+  el.textContent = msg; el.classList.add('on');
+  clearTimeout(flash._t);
+  flash._t = setTimeout(() => el.classList.remove('on'), 1800);
+}
+
+// ---------------------------------------------------------------- the library
+//
+// The sidebar tab is for jumping between boards without leaving the one you are
+// on. The full view is the Boards screen, in ui.js — there is one library and
+// that is it. Both read the same cached walk, UI.lib.
+
+const refreshLibrary = () => UI.refresh();
+
+/** Boards whose cards point at this one. Resolved by id, so renames never break it. */
+function backlinks() {
+  const me = Atlas.board?.id;
+  if (!me) return [];
+  return UI.lib.index.filter(b => b.path !== Store.path && (b.links || []).includes(me));
+}
+
+// ---------------------------------------------------------------- boot
+
+let settings = {};
+
+/* A JavaScript error used to be invisible: the window simply stopped responding
+   and the only way to see why was to attach a debugger to a running app. The
+   shell keeps a log; this puts errors in it. */
+addEventListener('error', e => {
+  Store.log(`js error: ${e.message} @ ${(e.filename || '').split('/').pop()}:${e.lineno}`);
+});
+addEventListener('unhandledrejection', e => {
+  const r = e.reason;
+  Store.log('js rejection: ' + (r?.stack || r?.message || r));
+});
+
+function setReadonly(on) {
+  window.READONLY = !!on;
+  document.body.classList.toggle('readonly', !!on);
+  document.getElementById('readonly').hidden = !on;
+}
+
+/* Inside the hub the page around the frame says which board to open, keeps us
+   fed with everyone else's ops and the media URLs, and sends commands from its
+   header (Present, Undo…). */
+async function boot() {
+  Atlas.on(() => render());
+  wire();
+  camera.apply();
+  settings = await Store.readSettings();
+  UI.settings = settings;
+  await Themes.load();
+  Themes.apply('brutalist');
+  paintSidebar(settings.side !== 'open');
+  document.getElementById('keys').hidden = false;
+  document.getElementById('keysHead').onclick = () => showKeys();
+  document.getElementById('keysBtn').onclick = () => showKeys();
+  document.querySelectorAll('#tools [data-tool]').forEach((b) => { b.onclick = () => MENU.add(b.dataset.tool); });
+
+  Bridge.on('ops', ({ entries, initial }) => {
+    const list = entries.map((e) => ({ ...e, op: JSON.parse(e.op), inv: JSON.parse(e.inv) }));
+    list.initial = !!initial;
+    Atlas.receive(list);
+  });
+  Bridge.on('media', (map) => { Object.assign(Store.media, map); pendingReflow = true; Atlas.emit(); });
+  Bridge.on('command', (cmd) => { if (MENU[cmd]) MENU[cmd](); });
+  Bridge.on('readonly', setReadonly);
+  Bridge.on('boards', (list) => { UI.lib.index = list; });
+  Bridge.on('flush', () => Store.flushAll());
+
+  const hello = await Bridge.call('hello');
+  Object.assign(Store.media, hello.media || {});
+  UI.lib.index = hello.boards || [];
+  setReadonly(!hello.canEdit);
+  await openBoard(hello.boardId);
+  Bridge.tell('ready', { theme: Atlas.board?.theme });
+}
+
+window.Atlas = Atlas;
+/* Screen files load after this one, so a screen can only register itself once
+   every script in the document has run. Booting on DOMContentLoaded is what
+   makes Home a real screen on the first frame rather than a placeholder that
+   gets swapped a moment later. */
+if (document.readyState === 'loading') addEventListener('DOMContentLoaded', boot);
+else boot();

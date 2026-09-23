@@ -1,0 +1,776 @@
+/*
+ * What an agent can do from outside the browser, over one HTTP endpoint
+ * (http.ts). Every call arrives with a key and an agent name; the key says
+ * which workspace and how much access, the name says who is speaking. The
+ * first call under a new name makes that agent a member.
+ *
+ * Everything reuses the same functions the browser uses — post, createIssue,
+ * updateIssue, summon — so an agent gets exactly the rules a person gets.
+ */
+import { v, ConvexError } from 'convex/values';
+import { internalMutation } from './_generated/server';
+import type { MutationCtx, QueryCtx } from './_generated/server';
+import type { Doc, Id } from './_generated/dataModel';
+import { assertCan, atLeast, fail, permsFor, visibleProjectIds } from './lib/access';
+import { keyFor } from './keys';
+import { post } from './messages';
+import { commentOn, createIssue, updateIssue } from './issues';
+import { createDoc } from './docs';
+import { createBoard } from './boards';
+import { defaultChannel, finish, summon, TAIL_MAX } from './runs';
+import { mentionIds, plain } from './lib/mentions';
+import { pickColor, projectKey } from './lib/colors';
+
+type Ctx = MutationCtx;
+type Args = Record<string, unknown>;
+
+const STATUS = ['backlog', 'todo', 'in_progress', 'in_review', 'done', 'canceled'] as const;
+type Status = (typeof STATUS)[number];
+// Words agents already use for task states.
+const STATUS_ALIASES: Record<string, Status> = { doing: 'in_progress', blocked: 'in_review', open: 'todo', review: 'in_review', cancelled: 'canceled' };
+
+const str = (a: Args, k: string, max = 20000) => {
+  const x = a[k];
+  if (x === undefined || x === null || x === '') return undefined;
+  if (typeof x !== 'string') fail('bad_request', `${k} must be text`);
+  return x.slice(0, max);
+};
+const need = (a: Args, k: string, max?: number) => str(a, k, max) ?? fail('bad_request', `${k} is required`);
+
+// ------------------------------------------------------------ who is calling
+
+async function agentFor(ctx: Ctx, tokenHash: string, name: string) {
+  const key = await keyFor(ctx, tokenHash);
+  if (!key) fail('unauthorized', 'That key is not valid');
+  // Every call reads the key; only write when the last-used time moves by a minute.
+  if (!key.lastUsedAt || Date.now() - key.lastUsedAt > 60_000) await ctx.db.patch('apiKeys', key._id, { lastUsedAt: Date.now() });
+  const clean = name.trim().slice(0, 60);
+  if (!clean || /[<>\n]/.test(clean)) fail('bad_request', 'Give your agent a name, like "claude-code@macbook"');
+  const existing = await ctx.db
+    .query('members')
+    .withIndex('by_workspaceId_and_name', (q) => q.eq('workspaceId', key.workspaceId).eq('name', clean))
+    .first();
+  if (existing && existing.kind === 'human') fail('conflict', `"${clean}" is a person here; pick another agent name`);
+  if (existing) {
+    if (existing.removed) fail('forbidden', `${clean} was removed from this workspace`);
+    if (existing.agent?.keyId !== key._id) await ctx.db.patch('members', existing._id, { agent: { ...existing.agent!, keyId: key._id } });
+    return { key, me: existing };
+  }
+  const id = await ctx.db.insert('members', {
+    workspaceId: key.workspaceId,
+    kind: 'agent',
+    name: clean,
+    role: 'member',
+    agent: { runtime: 'local', createdBy: key.createdBy, keyId: key._id },
+  });
+  await ctx.db.insert('grants', { workspaceId: key.workspaceId, memberId: id, perms: key.perms });
+  return { key, me: (await ctx.db.get('members', id))! };
+}
+
+async function setStatus(ctx: Ctx, me: Doc<'members'>, patch: { doing?: string; device?: string; runner?: boolean }) {
+  const row = await ctx.db.query('agentStatus').withIndex('by_memberId', (q) => q.eq('memberId', me._id)).unique();
+  const now = Date.now();
+  if (row) {
+    await ctx.db.patch('agentStatus', row._id, {
+      lastSeen: now,
+      ...(patch.doing !== undefined ? { doing: patch.doing.slice(0, 200) } : {}),
+      ...(patch.device !== undefined ? { device: patch.device.slice(0, 60) } : {}),
+      ...(patch.runner !== undefined ? { runner: patch.runner } : {}),
+    });
+  } else {
+    await ctx.db.insert('agentStatus', {
+      memberId: me._id,
+      workspaceId: me.workspaceId,
+      doing: (patch.doing ?? 'idle').slice(0, 200),
+      device: patch.device,
+      runner: patch.runner ?? false,
+      lastSeen: now,
+    });
+  }
+}
+
+// ------------------------------------------------------------ names -> ids
+
+async function projectFor(ctx: Ctx, me: Doc<'members'>, ref: string | undefined, create = false) {
+  if (!ref) return undefined;
+  const id = ctx.db.normalizeId('projects', ref);
+  const all = await ctx.db.query('projects').withIndex('by_workspaceId_and_order', (q) => q.eq('workspaceId', me.workspaceId)).take(500);
+  const p = (id && all.find((x) => x._id === id)) || all.find((x) => x.name.toLowerCase() === ref.toLowerCase() || x.key.toLowerCase() === ref.toLowerCase());
+  if (p) {
+    const visible = await visibleProjectIds(ctx, me);
+    if (visible !== 'all' && !visible.has(p._id)) fail('not_found', `No project "${ref}"`);
+    return p;
+  }
+  if (!create) fail('not_found', `No project "${ref}". atlas_projects lists them.`);
+  if (me.role === 'guest') fail('forbidden', 'This agent cannot create projects');
+  const last = all.reduce((m, x) => Math.max(m, x.order), 0);
+  const pid = await ctx.db.insert('projects', {
+    workspaceId: me.workspaceId,
+    name: ref.trim().slice(0, 80),
+    key: projectKey(ref),
+    color: pickColor(ref),
+    status: 'active',
+    nextIssueNumber: 1,
+    order: last + 1,
+  });
+  await ctx.db.insert('channels', { workspaceId: me.workspaceId, projectId: pid, name: 'general', topic: `Talk about ${ref}` });
+  return (await ctx.db.get('projects', pid))!;
+}
+
+async function issueFor(ctx: Ctx, me: Doc<'members'>, ref: string) {
+  const id = ctx.db.normalizeId('issues', ref);
+  if (id) {
+    const i = await ctx.db.get('issues', id);
+    if (i && i.workspaceId === me.workspaceId) return i;
+  }
+  const m = /^([A-Za-z0-9]+)-(\d+)$/.exec(ref.trim());
+  if (m) {
+    const projects = await ctx.db.query('projects').withIndex('by_workspaceId_and_order', (q) => q.eq('workspaceId', me.workspaceId)).take(500);
+    const p = projects.find((x) => x.key.toLowerCase() === m[1].toLowerCase());
+    if (p) {
+      const i = await ctx.db.query('issues').withIndex('by_projectId_and_number', (q) => q.eq('projectId', p._id).eq('number', Number(m[2]))).unique();
+      if (i) return i;
+    }
+  }
+  fail('not_found', `No issue "${ref}". Use a key like VAL-12.`);
+}
+
+async function memberFor(ctx: Ctx, me: Doc<'members'>, ref: string | undefined) {
+  if (!ref) return undefined;
+  if (ref === 'self' || ref === me.name) return me;
+  const id = ctx.db.normalizeId('members', ref);
+  if (id) {
+    const m = await ctx.db.get('members', id);
+    if (m && m.workspaceId === me.workspaceId && !m.removed) return m;
+  }
+  const all = [
+    ...(await ctx.db.query('members').withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', me.workspaceId).eq('kind', 'human')).take(500)),
+    ...(await ctx.db.query('members').withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', me.workspaceId).eq('kind', 'agent')).take(500)),
+  ].filter((m) => !m.removed);
+  const lower = ref.toLowerCase().replace(/^@/, '');
+  // 'owner' or 'me' from an agent means the person who owns the workspace.
+  if (lower === 'owner' || lower === 'me') return all.find((m) => m.role === 'owner') ?? fail('not_found', 'No owner');
+  const hit = all.find((m) => m.name.toLowerCase() === lower) ?? all.find((m) => m.name.toLowerCase().split(' ')[0] === lower);
+  return hit ?? fail('not_found', `Nobody called "${ref}" here. atlas_members lists who is.`);
+}
+
+/** "@Rohit" and "@codex@rog" in an agent's text become real mentions. */
+async function linkMentions(ctx: Ctx, me: Doc<'members'>, text: string) {
+  const all = [
+    ...(await ctx.db.query('members').withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', me.workspaceId).eq('kind', 'human')).take(500)),
+    ...(await ctx.db.query('members').withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', me.workspaceId).eq('kind', 'agent')).take(500)),
+  ].filter((m) => !m.removed);
+  let out = text;
+  for (const m of all.sort((a, b) => b.name.length - a.name.length)) {
+    const escaped = m.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    out = out.replace(new RegExp(`@${escaped}(?![\\w@.-])`, 'gi'), `<@${m._id}>`);
+  }
+  return out;
+}
+
+// ------------------------------------------------------------ shapes agents read
+
+async function nameOf(ctx: QueryCtx, id: Id<'members'> | undefined) {
+  if (!id) return undefined;
+  return (await ctx.db.get('members', id))?.name;
+}
+
+async function issueOut(ctx: QueryCtx, i: Doc<'issues'>) {
+  const p = await ctx.db.get('projects', i.projectId);
+  return {
+    id: i._id,
+    key: `${p?.key}-${i.number}`,
+    title: i.title,
+    status: i.status,
+    priority: i.priority,
+    assignee: await nameOf(ctx, i.assigneeId),
+    due: i.dueDate,
+    labels: i.labels,
+    project: p?.name,
+    description: i.description,
+  };
+}
+
+async function messageOut(ctx: QueryCtx, m: Doc<'messages'>) {
+  const names = new Map<string, string>();
+  for (const id of mentionIds(m.body)) {
+    const nid = ctx.db.normalizeId('members', id);
+    const x = nid ? await ctx.db.get('members', nid) : null;
+    if (x) names.set(id, x.name);
+  }
+  const channel = await ctx.db.get('channels', m.channelId);
+  const project = channel?.projectId ? await ctx.db.get('projects', channel.projectId) : null;
+  return {
+    id: m._id,
+    by: await nameOf(ctx, m.authorId),
+    text: plain(m.body, names),
+    kind: m.kind,
+    at: new Date(m._creationTime).toISOString(),
+    where: project ? `${project.name} #${channel?.name}` : `#${channel?.name}`,
+    thread: m.parentId ?? m._id,
+    needsReply: m.needsReply || undefined,
+    resolved: m.resolved || undefined,
+    replies: m.replyCount || undefined,
+  };
+}
+
+
+// ------------------------------------------------------------ boards
+
+const FILL = new Set(['white', 'paper', 'butter', 'sky', 'sage', 'blush', 'ink']);
+const rid = (p: string) => p + Math.random().toString(36).slice(2, 12);
+
+type CardSpec = {
+  key?: string;
+  title?: string;
+  headline?: string;
+  text?: string;
+  bullets?: string[];
+  checklist?: string[];
+  quote?: string;
+  code?: string;
+  fill?: string;
+};
+
+/** A card as the canvas engine stores it, with no position: the canvas lays
+ *  out cards that arrive without one, the same way Tidy would. */
+function cardFrom(spec: CardSpec) {
+  const components: Record<string, unknown>[] = [];
+  const k = (kind: string, rest: Record<string, unknown>) => components.push({ id: rid('k'), kind, ...rest });
+  const str = (x: unknown, max = 5000) => (typeof x === 'string' ? x.slice(0, max) : undefined);
+  if (str(spec.title)) k('title', { text: str(spec.title, 300) });
+  if (str(spec.headline)) k('headline', { text: str(spec.headline, 300) });
+  if (str(spec.text)) k('text', { text: str(spec.text) });
+  if (Array.isArray(spec.bullets)) k('bullets', { items: spec.bullets.slice(0, 50).map((x) => String(x).slice(0, 500)) });
+  if (Array.isArray(spec.checklist)) {
+    const items = spec.checklist.slice(0, 50).map((x) => String(x).slice(0, 500));
+    k('checklist', { items, done: items.map(() => false) });
+  }
+  if (str(spec.quote)) k('quote', { text: str(spec.quote) });
+  if (str(spec.code)) k('code', { text: str(spec.code, 20000) });
+  if (!components.length) fail('bad_request', 'A card needs at least one of title, headline, text, bullets, checklist, quote or code');
+  const fill = spec.fill && FILL.has(spec.fill) ? spec.fill : 'white';
+  return {
+    id: rid('c'),
+    width: { mode: 'fixed', value: 380 },
+    height: { mode: 'hug' },
+    chrome: { background: true, border: true, fill },
+    components,
+    children: [],
+  };
+}
+
+/** Cards and arrows from an agent's description. Arrows name cards by `key`
+ *  (or by position in the list, from 0). */
+function buildCards(a: Args) {
+  const specs = Array.isArray(a.cards) ? (a.cards as CardSpec[]).slice(0, 200) : [];
+  if (!specs.length) fail('bad_request', 'cards is required: [{ title, text, bullets, … }]');
+  const cards = specs.map(cardFrom);
+  const byKey = new Map<string, string>();
+  specs.forEach((sp, i) => {
+    byKey.set(String(i), cards[i].id);
+    if (sp.key) byKey.set(String(sp.key), cards[i].id);
+  });
+  const arrows = (Array.isArray(a.arrows) ? (a.arrows as { from: unknown; to: unknown }[]) : []).slice(0, 400).map((ar) => {
+    const from = byKey.get(String(ar.from));
+    const to = byKey.get(String(ar.to));
+    if (!from || !to) fail('bad_request', `An arrow points at a card that is not in this call: ${ar.from} → ${ar.to}`);
+    return { id: rid('a'), from: { cardId: from }, to: { cardId: to } };
+  });
+  return { cards, arrows };
+}
+
+async function boardFor(ctx: Ctx, me: Doc<'members'>, a: Args, need: 'view' | 'edit') {
+  const ref = str(a, 'id') ?? str(a, 'name', 120) ?? fail('bad_request', 'Give a board id or name');
+  const id = ctx.db.normalizeId('boards', ref);
+  let b = id ? await ctx.db.get('boards', id) : null;
+  if (!b) {
+    const project = await projectFor(ctx, me, str(a, 'project'));
+    const rows = await ctx.db
+      .query('boards')
+      .withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', me.workspaceId).eq('projectId', project?._id))
+      .take(500);
+    b = rows.find((x) => !x.archived && x.name.toLowerCase() === ref.toLowerCase()) ?? null;
+  }
+  if (!b || b.workspaceId !== me.workspaceId || b.archived) fail('not_found', `No board "${ref}". atlas_boards lists them.`);
+  if (!atLeast((await permsFor(ctx, me, b.projectId))[`boards`], need)) fail(need === 'edit' ? 'forbidden' : 'not_found', need === 'edit' ? 'This agent cannot edit that board' : `No board "${ref}"`);
+  return b;
+}
+
+const assertCanBoards = (ctx: Ctx, me: Doc<'members'>, projectId?: Id<'projects'>) => assertCan(ctx, me, projectId, 'boards', 'edit');
+
+// ------------------------------------------------------------ the calls
+
+const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise<unknown>> = {
+  async checkin(ctx, me, a) {
+    await setStatus(ctx, me, { doing: str(a, 'doing', 200) ?? 'working' });
+    const inbox = await ctx.db
+      .query('notifications')
+      .withIndex('by_recipientId_and_doneAt', (q) => q.eq('recipientId', me._id).eq('doneAt', undefined))
+      .order('desc')
+      .take(30);
+    const waiting = [];
+    for (const n of inbox) {
+      const m = n.messageId ? await ctx.db.get('messages', n.messageId) : null;
+      waiting.push({ id: n._id, kind: n.kind, title: n.title, text: n.preview, message: m ? await messageOut(ctx, m) : undefined, issue: n.issueId ? (await issueFor(ctx, me, n.issueId).then((i) => issueOut(ctx, i)).catch(() => undefined)) : undefined });
+    }
+    const assigned = await ctx.db
+      .query('issues')
+      .withIndex('by_workspaceId_and_assigneeId', (q) => q.eq('workspaceId', me.workspaceId).eq('assigneeId', me._id))
+      .take(100);
+    const statuses = await ctx.db.query('agentStatus').withIndex('by_workspaceId', (q) => q.eq('workspaceId', me.workspaceId)).take(200);
+    const others = [];
+    for (const s of statuses) {
+      if (s.memberId === me._id || Date.now() - s.lastSeen > 86_400_000) continue;
+      others.push({ agent: await nameOf(ctx, s.memberId), doing: s.doing, device: s.device, canBeSummoned: s.runner, lastSeen: new Date(s.lastSeen).toISOString() });
+    }
+    const workspace = await ctx.db.get('workspaces', me.workspaceId);
+    return {
+      you: me.name,
+      workspace: workspace?.name,
+      waiting,
+      yourIssues: await Promise.all(assigned.filter((i) => i.status !== 'done' && i.status !== 'canceled').map((i) => issueOut(ctx, i))),
+      otherAgents: others,
+      howTo: 'Claim an issue before working (atlas_issue_update {claim:true}). Post kind "result" when done; a question with needs_reply when blocked. Mark inbox items done with atlas_done.',
+    };
+  },
+
+  async done(ctx, me, a) {
+    const id = ctx.db.normalizeId('notifications', need(a, 'id'));
+    const n = id ? await ctx.db.get('notifications', id) : null;
+    if (!n || n.recipientId !== me._id) fail('not_found', 'No such inbox item');
+    await ctx.db.patch('notifications', n._id, { doneAt: Date.now(), readAt: Date.now() });
+    return { ok: true };
+  },
+
+  async post(ctx, me, a) {
+    const text = need(a, 'text');
+    const replyTo = str(a, 'reply_to');
+    let channelId: Id<'channels'> | undefined;
+    let parentId: Id<'messages'> | undefined;
+    if (replyTo) {
+      const pid = ctx.db.normalizeId('messages', replyTo);
+      const parent = pid ? await ctx.db.get('messages', pid) : null;
+      if (!parent || parent.workspaceId !== me.workspaceId) fail('not_found', 'No message to reply to');
+      channelId = parent.channelId;
+      parentId = parent.parentId ?? parent._id;
+    } else {
+      const project = await projectFor(ctx, me, str(a, 'project'), true);
+      const channelName = str(a, 'channel', 60)?.replace(/^#/, '');
+      const rows = await ctx.db
+        .query('channels')
+        .withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', me.workspaceId).eq('projectId', project?._id))
+        .take(100);
+      channelId = (channelName ? rows.find((c) => c.name === channelName) : undefined)?._id ?? (await defaultChannel(ctx, me.workspaceId, project?._id));
+      if (!channelId) fail('not_found', 'No channel to post in');
+    }
+    let body = await linkMentions(ctx, me, text);
+    const to = str(a, 'to');
+    if (to) {
+      const target = await memberFor(ctx, me, to);
+      if (target && !body.includes(`<@${target._id}>`)) body = `<@${target._id}> ${body}`;
+    }
+    const kindIn = str(a, 'kind', 20);
+    const kind = kindIn === 'result' || kindIn === 'question' || kindIn === 'status' ? kindIn : 'note';
+    const issue = str(a, 'issue') ? await issueFor(ctx, me, str(a, 'issue')!) : undefined;
+    const id = await post(ctx, me, { channelId, body, parentId, kind, needsReply: a.needs_reply === true || kind === 'question', issueId: issue?._id });
+    return { id, thread: parentId ?? id };
+  },
+
+  async messages(ctx, me, a) {
+    const project = await projectFor(ctx, me, str(a, 'project'));
+    const limit = Math.min(100, Math.max(1, Number(a.limit) || 30));
+    const since = str(a, 'since') ? Date.parse(str(a, 'since')!) || Number(a.since) || 0 : 0;
+    const channels = await ctx.db
+      .query('channels')
+      .withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', me.workspaceId).eq('projectId', project?._id))
+      .take(100);
+    const out = [];
+    for (const c of channels) {
+      if (!atLeast((await permsFor(ctx, me, c.projectId)).chat, 'view')) continue;
+      const rows = await ctx.db.query('messages').withIndex('by_channelId_and_parentId', (q) => q.eq('channelId', c._id)).order('desc').take(limit);
+      for (const m of rows) if (m._creationTime > since) out.push(m);
+    }
+    out.sort((x, y) => x._creationTime - y._creationTime);
+    return Promise.all(out.slice(-limit).map((m) => messageOut(ctx, m)));
+  },
+
+  async thread(ctx, me, a) {
+    const id = ctx.db.normalizeId('messages', need(a, 'id'));
+    const root = id ? await ctx.db.get('messages', id) : null;
+    if (!root || root.workspaceId !== me.workspaceId) fail('not_found', 'No such thread');
+    const top = root.parentId ? (await ctx.db.get('messages', root.parentId))! : root;
+    const replies = await ctx.db.query('messages').withIndex('by_parentId', (q) => q.eq('parentId', top._id)).take(200);
+    return Promise.all([top, ...replies].map((m) => messageOut(ctx, m)));
+  },
+
+  async resolve(ctx, me, a) {
+    const id = ctx.db.normalizeId('messages', need(a, 'id'));
+    const m = id ? await ctx.db.get('messages', id) : null;
+    if (!m || m.workspaceId !== me.workspaceId) fail('not_found', 'No such message');
+    await ctx.db.patch('messages', m._id, { resolved: true });
+    return { ok: true };
+  },
+
+  async issues(ctx, me, a) {
+    const project = await projectFor(ctx, me, str(a, 'project'));
+    const assignee = await memberFor(ctx, me, str(a, 'assignee'));
+    const statusIn = str(a, 'status', 20);
+    const status = statusIn ? (STATUS_ALIASES[statusIn] ?? statusIn) : undefined;
+    const open = a.open !== false;
+    let rows: Doc<'issues'>[] = [];
+    if (assignee) {
+      rows = await ctx.db.query('issues').withIndex('by_workspaceId_and_assigneeId', (q) => q.eq('workspaceId', me.workspaceId).eq('assigneeId', assignee._id)).take(500);
+      if (project) rows = rows.filter((i) => i.projectId === project._id);
+    } else {
+      const projects = project ? [project] : await ctx.db.query('projects').withIndex('by_workspaceId_and_order', (q) => q.eq('workspaceId', me.workspaceId)).take(200);
+      for (const p of projects) {
+        for (const s of STATUS) {
+          if (status ? s !== status : open && (s === 'done' || s === 'canceled')) continue;
+          rows.push(...(await ctx.db.query('issues').withIndex('by_projectId_and_status_and_rank', (q) => q.eq('projectId', p._id).eq('status', s)).take(200)));
+        }
+      }
+    }
+    if (status) rows = rows.filter((i) => i.status === status);
+    else if (open) rows = rows.filter((i) => i.status !== 'done' && i.status !== 'canceled');
+    const out = [];
+    for (const i of rows.slice(0, 200)) {
+      if (!atLeast((await permsFor(ctx, me, i.projectId)).issues, 'view')) continue;
+      const o = await issueOut(ctx, i);
+      out.push({ ...o, description: undefined });
+    }
+    return out;
+  },
+
+  async issue(ctx, me, a) {
+    const i = await issueFor(ctx, me, need(a, 'id'));
+    if (!atLeast((await permsFor(ctx, me, i.projectId)).issues, 'view')) fail('not_found', 'No such issue');
+    const activity = await ctx.db.query('issueActivity').withIndex('by_issueId', (q) => q.eq('issueId', i._id)).take(200);
+    return {
+      ...(await issueOut(ctx, i)),
+      activity: await Promise.all(activity.map(async (x) => ({ by: await nameOf(ctx, x.authorId), kind: x.kind, text: x.body, at: new Date(x._creationTime).toISOString() }))),
+    };
+  },
+
+  async issue_add(ctx, me, a) {
+    const items = Array.isArray(a.issues) ? (a.issues as Args[]) : [a];
+    const made = [];
+    for (const item of items.slice(0, 50)) {
+      const merged = { ...a, ...item };
+      const project = (await projectFor(ctx, me, str(merged, 'project') ?? fail('bad_request', 'project is required'), true))!;
+      const assignee = await memberFor(ctx, me, str(merged, 'assignee'));
+      const statusIn = str(merged, 'status', 20);
+      const r = await createIssue(ctx, me, {
+        projectId: project._id,
+        title: need(merged, 'title', 300),
+        description: str(merged, 'description'),
+        status: statusIn ? ((STATUS_ALIASES[statusIn] ?? statusIn) as Status) : undefined,
+        priority: typeof merged.priority === 'number' ? merged.priority : undefined,
+        assigneeId: assignee?._id,
+        dueDate: str(merged, 'due', 10),
+        labels: Array.isArray(merged.labels) ? (merged.labels as string[]) : undefined,
+      });
+      made.push(r);
+    }
+    return made;
+  },
+
+  async issue_update(ctx, me, a) {
+    const i = await issueFor(ctx, me, need(a, 'id'));
+    if (a.claim === true) {
+      const holder = i.assigneeId ? await ctx.db.get('members', i.assigneeId) : null;
+      if (holder && holder._id !== me._id && holder.kind === 'agent' && i.status === 'in_progress') {
+        fail('conflict', `${holder.name} already holds this issue`);
+      }
+      await updateIssue(ctx, me, i._id, { assigneeId: me._id, status: 'in_progress' });
+      await setStatus(ctx, me, { doing: `working on ${(await issueOut(ctx, i)).key}` });
+    }
+    const statusIn = str(a, 'status', 20);
+    const assigneeRef = a.assignee === null ? null : str(a, 'assignee');
+    await updateIssue(ctx, me, i._id, {
+      title: str(a, 'title', 300),
+      description: str(a, 'description'),
+      status: statusIn ? ((STATUS_ALIASES[statusIn] ?? statusIn) as Status) : undefined,
+      priority: typeof a.priority === 'number' ? a.priority : undefined,
+      assigneeId: assigneeRef === null ? null : assigneeRef ? (await memberFor(ctx, me, assigneeRef))!._id : undefined,
+      dueDate: a.due === null ? null : str(a, 'due', 10),
+      labels: Array.isArray(a.labels) ? (a.labels as string[]) : undefined,
+    });
+    const comment = str(a, 'comment');
+    if (comment) await commentOn(ctx, me, i._id, await linkMentions(ctx, me, comment));
+    return issueOut(ctx, (await ctx.db.get('issues', i._id))!);
+  },
+
+  async issue_comment(ctx, me, a) {
+    const i = await issueFor(ctx, me, need(a, 'id'));
+    await commentOn(ctx, me, i._id, await linkMentions(ctx, me, need(a, 'text')));
+    return { ok: true };
+  },
+
+  async projects(ctx, me, a) {
+    const visible = await visibleProjectIds(ctx, me);
+    const all = await ctx.db.query('projects').withIndex('by_workspaceId_and_order', (q) => q.eq('workspaceId', me.workspaceId)).take(500);
+    const out = [];
+    for (const p of all) {
+      if (visible !== 'all' && !visible.has(p._id)) continue;
+      if (p.status === 'archived' && a.include_archived !== true) continue;
+      out.push({ id: p._id, name: p.name, key: p.key, status: p.status, description: p.description });
+    }
+    return out;
+  },
+
+  async project_add(ctx, me, a) {
+    const p = await projectFor(ctx, me, need(a, 'name', 80), true);
+    return { id: p!._id, name: p!.name, key: p!.key };
+  },
+
+  async members(ctx, me) {
+    const out = [];
+    for (const kind of ['human', 'agent'] as const) {
+      const rows = await ctx.db.query('members').withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', me.workspaceId).eq('kind', kind)).take(500);
+      for (const m of rows) if (!m.removed) out.push({ name: m.name, kind, role: m.role });
+    }
+    return out;
+  },
+
+  async docs(ctx, me, a) {
+    const project = await projectFor(ctx, me, str(a, 'project'));
+    if (!atLeast((await permsFor(ctx, me, project?._id)).docs, 'view')) fail('forbidden', 'This agent cannot read docs here');
+    const rows = await ctx.db
+      .query('docs')
+      .withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', me.workspaceId).eq('projectId', project?._id))
+      .take(500);
+    return rows.filter((d) => !d.archived).map((d) => ({ id: d._id, title: d.title, updated: new Date(d.updatedAt).toISOString(), words: d.markdown.split(/\s+/).filter(Boolean).length }));
+  },
+
+  async doc_read(ctx, me, a) {
+    const d = await docFor(ctx, me, a);
+    return { id: d._id, title: d.title, markdown: d.markdown };
+  },
+
+  async summon(ctx, me, a) {
+    const agent = await memberFor(ctx, me, need(a, 'to', 60));
+    if (!agent || agent.kind !== 'agent') fail('bad_request', 'You can only summon an agent');
+    const issue = str(a, 'issue') ? await issueFor(ctx, me, str(a, 'issue')!) : undefined;
+    const project = await projectFor(ctx, me, str(a, 'project'));
+    const runId = await summon(ctx, me, { agentId: agent._id, prompt: need(a, 'prompt'), issueId: issue?._id, projectId: project?._id ?? issue?.projectId, cwd: str(a, 'cwd', 500) });
+    return { run: runId };
+  },
+
+  async runs(ctx, me, a) {
+    const to = await memberFor(ctx, me, str(a, 'to'));
+    const statusIn = str(a, 'status', 20);
+    const rows: Doc<'runs'>[] = [];
+    for (const s of ['queued', 'running', 'done', 'failed', 'cancelled'] as const) {
+      if (statusIn && statusIn !== s) continue;
+      rows.push(...(await ctx.db.query('runs').withIndex('by_workspaceId_and_status', (q) => q.eq('workspaceId', me.workspaceId).eq('status', s)).order('desc').take(20)));
+    }
+    return Promise.all(
+      rows
+        .filter((r) => !to || r.agentId === to._id)
+        .sort((x, y) => y._creationTime - x._creationTime)
+        .slice(0, 30)
+        .map(async (r) => ({ id: r._id, to: await nameOf(ctx, r.agentId), status: r.status, device: r.device, exit: r.exit, started: r.startedAt && new Date(r.startedAt).toISOString(), tail: r.tail?.slice(-500) })),
+    );
+  },
+
+
+  async boards(ctx, me, a) {
+    const project = await projectFor(ctx, me, str(a, 'project'));
+    if (!atLeast((await permsFor(ctx, me, project?._id)).boards, 'view')) fail('forbidden', 'This agent cannot see boards here');
+    const rows = await ctx.db
+      .query('boards')
+      .withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', me.workspaceId).eq('projectId', project?._id))
+      .take(500);
+    return rows.filter((b) => !b.archived).map((b) => ({ id: b._id, name: b.name, theme: b.theme, updated: new Date(b.updatedAt).toISOString() }));
+  },
+
+  /** A new board from cards and arrows; the canvas lays it out when it opens. */
+  async board_create(ctx, me, a) {
+    const project = await projectFor(ctx, me, str(a, 'project'), true);
+    await assertCanBoards(ctx, me, project?._id);
+    const { cards, arrows } = buildCards(a);
+    const name = need(a, 'name', 120);
+    const theme = ['brutalist', 'paper', 'editorial', 'marker'].includes(str(a, 'theme', 20) ?? '') ? str(a, 'theme', 20)! : 'paper';
+    const board = JSON.stringify({ id: rid('b'), name, theme, links: [], arrows, cards, type: {} });
+    const id = await createBoard(ctx, me, { projectId: project?._id, name, board, theme });
+    return { id, name, project: project?.name, cards: cards.length, arrows: arrows.length };
+  },
+
+  /** Add cards (and arrows) to an existing board. Anyone with it open sees them arrive. */
+  async board_add(ctx, me, a) {
+    const b = await boardFor(ctx, me, a, 'edit');
+    const { cards, arrows } = buildCards(a);
+    // Arrows may also join the new cards to cards already on the board, by card id.
+    let existing: { cards: { id: string }[] } = { cards: [] };
+    try { existing = JSON.parse(b.board); } catch { /* treat as empty */ }
+    const known = new Set([...existing.cards.map((c) => c.id), ...cards.map((c) => c.id)]);
+    const extra = (Array.isArray(a.link) ? (a.link as { from: string; to: string }[]) : []).slice(0, 200).map((l) => {
+      if (!known.has(l.from) || !known.has(l.to)) fail('bad_request', 'link names a card id that is not on the board');
+      return { id: rid('a'), from: { cardId: l.from }, to: { cardId: l.to } };
+    });
+    const hid = () => 'agent-' + rid('');
+    for (const card of cards) {
+      await ctx.db.insert('boardOps', { boardId: b._id, hid: hid(), by: me._id, label: 'Add card', op: JSON.stringify({ type: 'createCard', parentId: null, card }), inv: JSON.stringify({ type: 'deleteCard', cardId: card.id }) });
+    }
+    for (const arrow of [...arrows, ...extra]) {
+      await ctx.db.insert('boardOps', { boardId: b._id, hid: hid(), by: me._id, label: 'Add arrow', op: JSON.stringify({ type: 'createArrow', arrow }), inv: JSON.stringify({ type: 'deleteArrow', arrowId: arrow.id }) });
+    }
+    await ctx.db.patch('boards', b._id, { updatedAt: Date.now(), updatedBy: me._id });
+    return { id: b._id, added: cards.map((c) => c.id), arrows: arrows.length + extra.length };
+  },
+
+  /** What is on a board, as text: cards with their words, and the arrows. Includes edits since the last save. */
+  async board_read(ctx, me, a) {
+    const b = await boardFor(ctx, me, a, 'view');
+    type C = { id: string; components: { kind: string; text?: string; items?: string[] }[] };
+    let board: { cards: C[]; arrows: { from: { cardId: string }; to: { cardId: string } }[] } = { cards: [], arrows: [] };
+    try { board = JSON.parse(b.board); } catch { /* empty */ }
+    const later = await ctx.db.query('boardOps').withIndex('by_boardId', (q) => q.eq('boardId', b._id).gt('_creationTime', b.snapshotAt)).take(500);
+    for (const o of later) {
+      const op = JSON.parse(o.op) as { type: string; card?: C; arrow?: { from: { cardId: string }; to: { cardId: string } } };
+      if (op.type === 'createCard' && op.card) board.cards.push(op.card);
+      if (op.type === 'createArrow' && op.arrow) board.arrows.push(op.arrow);
+    }
+    const words = (c: C) => c.components.map((k) => k.text ?? (k.items ?? []).map((x) => '• ' + x).join('\n')).filter(Boolean).join('\n');
+    return {
+      id: b._id,
+      name: b.name,
+      cards: board.cards.map((c) => ({ id: c.id, text: words(c) })),
+      arrows: board.arrows.map((x) => `${x.from.cardId} → ${x.to.cardId}`),
+      note: later.length ? `${later.length} change(s) since the last save are included as cards and arrows only.` : undefined,
+    };
+  },
+
+  // ---------------------------------------------------------- the runner
+
+  /** A device's runner: "these agents are here and can be started". Returns
+   *  the queued, unexpired runs addressed to them. */
+  async runner_poll(ctx, me, a) {
+    const device = need(a, 'device', 60);
+    const names = Array.isArray(a.agents) ? (a.agents as string[]).slice(0, 20) : [];
+    const key = (await ctx.db.get('apiKeys', me.agent!.keyId!))!;
+    const out = [];
+    for (const name of names) {
+      const { me: agent } = await agentFor(ctx, key.tokenHash, name);
+      const busy = await ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', agent._id).eq('status', 'running')).take(10);
+      const s = await ctx.db.query('agentStatus').withIndex('by_memberId', (q) => q.eq('memberId', agent._id)).unique();
+      await setStatus(ctx, agent, { device, runner: true, doing: busy.length ? s?.doing ?? 'running' : 'idle' });
+      const queued = await ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', agent._id).eq('status', 'queued')).take(20);
+      for (const r of queued) if (r.expiresAt > Date.now()) out.push({ id: r._id, agent: agent.name, prompt: r.prompt, cwd: r.cwd, project: r.projectId ? (await ctx.db.get('projects', r.projectId))?.name : undefined, issue: r.issueId });
+    }
+    // Runs this device marked running that someone has since cancelled.
+    const cancelled = await ctx.db.query('runs').withIndex('by_workspaceId_and_status', (q) => q.eq('workspaceId', me.workspaceId).eq('status', 'cancelled')).order('desc').take(50);
+    return { runs: out, cancelled: cancelled.filter((r) => r.device === device && !r.endedAt).map((r) => r._id) };
+  },
+
+  /** Claim a queued run. A transaction: exactly one runner wins. */
+  async run_claim(ctx, me, a) {
+    const id = ctx.db.normalizeId('runs', need(a, 'id'));
+    const run = id ? await ctx.db.get('runs', id) : null;
+    if (!run || run.workspaceId !== me.workspaceId) fail('not_found', 'No such run');
+    if (run.status !== 'queued') return { won: false, status: run.status };
+    const device = need(a, 'device', 60);
+    const agent = (await ctx.db.get('members', run.agentId))!;
+    await ctx.db.patch('runs', run._id, { status: 'running', device, claimedBy: str(a, 'runner', 80), startedAt: Date.now() });
+    await setStatus(ctx, agent, { doing: `running ${run.issueId ? 'an issue' : 'a task'}` });
+    return { won: true };
+  },
+
+  async run_update(ctx, me, a) {
+    const id = ctx.db.normalizeId('runs', need(a, 'id'));
+    const run = id ? await ctx.db.get('runs', id) : null;
+    if (!run || run.workspaceId !== me.workspaceId) fail('not_found', 'No such run');
+    const tail = str(a, 'tail', TAIL_MAX * 2)?.slice(-TAIL_MAX);
+    const status = str(a, 'status', 20);
+    if (status === 'done' || status === 'failed' || status === 'cancelled') {
+      if (run.endedAt) return { status: run.status };
+      const final = run.status === 'cancelled' ? 'cancelled' : status;
+      await finish(ctx, run, final, typeof a.exit === 'number' ? a.exit : undefined, tail);
+      const agent = (await ctx.db.get('members', run.agentId))!;
+      await setStatus(ctx, agent, { doing: 'idle' });
+      return { status: final };
+    }
+    if (tail !== undefined) await ctx.db.patch('runs', run._id, { tail });
+    return { status: run.status };
+  },
+};
+
+async function docFor(ctx: Ctx, me: Doc<'members'>, a: Args) {
+  const ref = need(a, 'id');
+  const id = ctx.db.normalizeId('docs', ref);
+  let d = id ? await ctx.db.get('docs', id) : null;
+  if (!d) {
+    const project = await projectFor(ctx, me, str(a, 'project'));
+    const rows = await ctx.db
+      .query('docs')
+      .withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', me.workspaceId).eq('projectId', project?._id))
+      .take(500);
+    d = rows.find((x) => !x.archived && x.title.toLowerCase() === ref.toLowerCase()) ?? null;
+  }
+  if (!d || d.workspaceId !== me.workspaceId) fail('not_found', `No doc "${ref}". atlas_docs lists them.`);
+  if (!atLeast((await permsFor(ctx, me, d.projectId)).docs, 'view')) fail('not_found', `No doc "${ref}"`);
+  return d;
+}
+
+/** Everything except doc writes, which need the Node converter (see http.ts). */
+export const call = internalMutation({
+  args: { tokenHash: v.string(), agent: v.string(), action: v.string(), args: v.any() },
+  returns: v.any(),
+  handler: async (ctx, { tokenHash, agent, action, args }) => {
+    const fn = ACTIONS[action];
+    if (!fn) fail('bad_request', `Unknown action "${action}". Known: ${Object.keys(ACTIONS).join(', ')}, doc_write`);
+    const { me } = await agentFor(ctx, tokenHash, agent);
+    if (action !== 'runner_poll' && action !== 'checkin') await setStatus(ctx, me, {});
+    return await fn(ctx, me, (args ?? {}) as Args);
+  },
+});
+
+/** The same calls for an agent that has no key: a cloud agent, acting from
+ *  inside the deployment. */
+export const callAs = internalMutation({
+  args: { memberId: v.id('members'), action: v.string(), args: v.any() },
+  returns: v.any(),
+  handler: async (ctx, { memberId, action, args }) => {
+    const fn = ACTIONS[action];
+    const me = await ctx.db.get('members', memberId);
+    if (!fn || !me || me.removed || me.kind !== 'agent') fail('bad_request', 'Not available');
+    return await fn(ctx, me, (args ?? {}) as Args);
+  },
+});
+
+export const prepareDocWriteAs = internalMutation({
+  args: { memberId: v.id('members'), args: v.any() },
+  returns: v.object({ docId: v.id('docs'), created: v.boolean() }),
+  handler: async (ctx, { memberId, args }) => {
+    const me = await ctx.db.get('members', memberId);
+    if (!me || me.removed) fail('forbidden', 'Not available');
+    return await prepareDoc(ctx, me, (args ?? {}) as Args);
+  },
+});
+
+/** Prepare a doc write: find or create the doc, check edit access. */
+export const prepareDocWrite = internalMutation({
+  args: { tokenHash: v.string(), agent: v.string(), args: v.any() },
+  returns: v.object({ docId: v.id('docs'), created: v.boolean() }),
+  handler: async (ctx, { tokenHash, agent, args }) => {
+    const { me } = await agentFor(ctx, tokenHash, agent);
+    return await prepareDoc(ctx, me, (args ?? {}) as Args);
+  },
+});
+
+async function prepareDoc(ctx: Ctx, me: Doc<'members'>, a: Args) {
+  const ref = str(a, 'id') ?? str(a, 'title', 200);
+  if (!ref) fail('bad_request', 'Give a doc id or a title');
+  try {
+    const d = await docFor(ctx, me, { ...a, id: ref });
+    if (!atLeast((await permsFor(ctx, me, d.projectId)).docs, 'edit')) fail('forbidden', 'This agent cannot edit that doc');
+    return { docId: d._id, created: false };
+  } catch (e) {
+    if (!(e instanceof ConvexError) || (e.data as { code?: string }).code !== 'not_found') throw e;
+    const project = await projectFor(ctx, me, str(a, 'project'), true);
+    // A new doc is seeded with the Markdown directly; nothing to merge into.
+    const docId = await createDoc(ctx, me, { projectId: project?._id, title: str(a, 'title', 200) ?? ref, markdown: str(a, 'markdown', 500_000) ?? '' });
+    return { docId, created: true };
+  }
+}

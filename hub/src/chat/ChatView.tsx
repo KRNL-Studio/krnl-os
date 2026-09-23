@@ -1,0 +1,342 @@
+import { useEffect, useRef, useState } from 'react';
+import { useMutation, usePaginatedQuery, useQuery } from 'convex/react';
+import { useSearchParams } from 'react-router';
+import { format, formatDistanceToNowStrict, isSameDay, isToday, isYesterday } from 'date-fns';
+import { CheckCircle2, CircleHelp, MessageSquareReply, MoreHorizontal, Pencil, Trash2, X } from 'lucide-react';
+import { toast } from 'sonner';
+import type { FunctionReturnType } from 'convex/server';
+import { api } from '../../convex/_generated/api';
+import type { Id } from '../../convex/_generated/dataModel';
+import { Button } from '@/components/ui/button';
+import { Badge } from '@/components/ui/badge';
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
+import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet';
+import { useIsMobile } from '@/hooks/use-mobile';
+import { Avatar } from '@/shell/Avatar';
+import { useWorkspace, isAdmin } from '@/shell/workspace';
+import { errorText } from '@/lib/errors';
+import { cn } from '@/lib/utils';
+import { Markdown } from './Markdown';
+import { Composer, decodeMentions, type ComposerHandle } from './Composer';
+
+type Item = FunctionReturnType<typeof api.messages.list>['page'][number];
+
+/** When it was said: imported history keeps its original time. */
+const at = (m: { createdAt?: number; _creationTime: number }) => m.createdAt ?? m._creationTime;
+
+/** One channel: the feed, the composer, and a thread beside it. */
+export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
+  const info = useQuery(api.messages.channel, { channelId });
+  const { results, status, loadMore } = usePaginatedQuery(api.messages.list, { channelId }, { initialNumItems: 40 });
+  const send = useMutation(api.messages.send);
+  const [params, setParams] = useSearchParams();
+  const threadId = params.get('m') as Id<'messages'> | null;
+  const composer = useRef<ComposerHandle>(null);
+  const top = useRef<HTMLDivElement>(null);
+  const [editing, setEditing] = useState<Id<'messages'> | null>(null);
+  const w = useWorkspace();
+  const isMobile = useIsMobile();
+
+  // Older pages load when the top of the feed scrolls into view.
+  useEffect(() => {
+    const el = top.current;
+    if (!el) return;
+    const io = new IntersectionObserver((e) => {
+      if (e[0].isIntersecting && status === 'CanLoadMore') loadMore(40);
+    });
+    io.observe(el);
+    return () => io.disconnect();
+  }, [status, loadMore]);
+
+  const openThread = (id: Id<'messages'> | null) => {
+    const next = new URLSearchParams(params);
+    if (id) next.set('m', id);
+    else next.delete('m');
+    setParams(next, { replace: true });
+  };
+
+  const mineLast = results.find((r) => r.message.authorId === w.me._id);
+  const canPost = info?.canPost ?? false;
+
+  const feed = (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="flex min-h-0 flex-1 flex-col-reverse overflow-y-auto px-2 py-3 sm:px-4" role="log" aria-label={`Messages in #${info?.channel.name ?? ''}`} aria-live="polite">
+        <div className="flex flex-col-reverse">
+          {results.map((r, i) => {
+            const older = results[i + 1];
+            const grouped =
+              !!older && older.message.authorId === r.message.authorId && at(r.message) - at(older.message) < 5 * 60_000 && r.message.kind === older.message.kind;
+            const newDay = !older || !isSameDay(at(older.message), at(r.message));
+            return (
+              <div key={r.message._id}>
+                {newDay && <DayDivider t={at(r.message)} />}
+                <Message
+                  item={r}
+                  grouped={grouped && !newDay}
+                  editing={editing === r.message._id}
+                  onEdit={() => setEditing(r.message._id)}
+                  onDoneEditing={() => setEditing(null)}
+                  onThread={() => openThread(r.message._id)}
+                  active={threadId === r.message._id}
+                />
+              </div>
+            );
+          })}
+        </div>
+        <div ref={top} className="py-2 text-center text-xs text-muted-foreground">
+          {status === 'LoadingMore' || status === 'LoadingFirstPage' ? 'Loading…' : status === 'Exhausted' && results.length > 0 ? `This is the start of #${info?.channel.name}.` : null}
+        </div>
+        {status === 'Exhausted' && results.length === 0 && (
+          <div className="mx-auto max-w-sm px-4 py-16 text-center">
+            <p className="font-medium">#{info?.channel.name} is quiet</p>
+            <p className="mt-1 text-sm text-muted-foreground">Say hello, or @mention an agent to hand it something.</p>
+          </div>
+        )}
+      </div>
+      <div className="px-2 pb-3 sm:px-4">
+        <Composer
+          ref={composer}
+          placeholder={`Message #${info?.channel.name ?? ''}`}
+          disabled={!canPost}
+          onArrowUpEmpty={() => mineLast && setEditing(mineLast.message._id)}
+          onSend={async (body, { needsReply }) => {
+            try {
+              await send({ channelId, body, needsReply });
+            } catch (e) {
+              toast.error(errorText(e));
+              throw e;
+            }
+          }}
+        />
+      </div>
+    </div>
+  );
+
+  return (
+    <div className="flex min-h-0 flex-1">
+      {feed}
+      {threadId &&
+        (isMobile ? (
+          <Sheet open onOpenChange={(o) => !o && openThread(null)}>
+            <SheetContent side="right" className="flex w-full flex-col p-0 sm:max-w-md">
+              <SheetHeader className="border-b">
+                <SheetTitle>Thread</SheetTitle>
+              </SheetHeader>
+              <Thread rootId={threadId} canPost={canPost} />
+            </SheetContent>
+          </Sheet>
+        ) : (
+          <aside className="flex w-[380px] shrink-0 flex-col border-l" aria-label="Thread">
+            <div className="flex h-11 items-center justify-between border-b px-3">
+              <h2 className="text-sm font-medium">Thread</h2>
+              <Button variant="ghost" size="icon-sm" aria-label="Close thread" onClick={() => openThread(null)}>
+                <X />
+              </Button>
+            </div>
+            <Thread rootId={threadId} canPost={canPost} />
+          </aside>
+        ))}
+    </div>
+  );
+}
+
+function DayDivider({ t }: { t: number }) {
+  const label = isToday(t) ? 'Today' : isYesterday(t) ? 'Yesterday' : format(t, 'EEEE d MMMM');
+  return (
+    <div className="my-3 flex items-center gap-3 px-2 text-xs font-medium text-muted-foreground" role="separator" aria-label={label}>
+      <span className="h-px flex-1 bg-border" />
+      {label}
+      <span className="h-px flex-1 bg-border" />
+    </div>
+  );
+}
+
+function Thread({ rootId, canPost }: { rootId: Id<'messages'>; canPost: boolean }) {
+  const t = useQuery(api.messages.thread, { rootId });
+  const send = useMutation(api.messages.send);
+  const [editing, setEditing] = useState<Id<'messages'> | null>(null);
+  const end = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    end.current?.scrollIntoView({ block: 'end' });
+  }, [t?.replies.length]);
+  if (t === undefined) return <p className="p-4 text-sm text-muted-foreground">Loading…</p>;
+  if (t === null) return <p className="p-4 text-sm text-muted-foreground">This thread is gone.</p>;
+  return (
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="min-h-0 flex-1 overflow-y-auto py-2">
+        <Message item={t.root} grouped={false} inThread editing={editing === t.root.message._id} onEdit={() => setEditing(t.root.message._id)} onDoneEditing={() => setEditing(null)} />
+        <div className="mx-4 my-2 flex items-center gap-2 text-xs text-muted-foreground">
+          {t.replies.length} {t.replies.length === 1 ? 'reply' : 'replies'}
+          <span className="h-px flex-1 bg-border" />
+        </div>
+        {t.replies.map((r, i) => (
+          <Message
+            key={r.message._id}
+            item={r}
+            inThread
+            grouped={i > 0 && t.replies[i - 1].message.authorId === r.message.authorId}
+            editing={editing === r.message._id}
+            onEdit={() => setEditing(r.message._id)}
+            onDoneEditing={() => setEditing(null)}
+          />
+        ))}
+        <div ref={end} />
+      </div>
+      <div className="p-2">
+        <Composer
+          compact
+          allowQuestion={false}
+          placeholder="Reply in thread"
+          disabled={!canPost}
+          onSend={async (body) => {
+            try {
+              await send({ channelId: t.root.message.channelId, body, parentId: rootId });
+            } catch (e) {
+              toast.error(errorText(e));
+              throw e;
+            }
+          }}
+        />
+      </div>
+    </div>
+  );
+}
+
+function Message({
+  item,
+  grouped,
+  inThread = false,
+  editing,
+  onEdit,
+  onDoneEditing,
+  onThread,
+  active,
+}: {
+  item: Item;
+  grouped: boolean;
+  inThread?: boolean;
+  editing: boolean;
+  onEdit: () => void;
+  onDoneEditing: () => void;
+  onThread?: () => void;
+  active?: boolean;
+}) {
+  const w = useWorkspace();
+  const { message: m, author, names } = item;
+  const edit = useMutation(api.messages.edit);
+  const remove = useMutation(api.messages.remove);
+  const resolve = useMutation(api.messages.resolve);
+  const mine = m.authorId === w.me._id;
+  const canDelete = mine || isAdmin(w);
+  const time = format(at(m), 'HH:mm');
+  const act = (p: Promise<unknown>) => p.catch((e) => toast.error(errorText(e)));
+
+  return (
+    <article
+      className={cn(
+        'group relative flex gap-3 rounded-md px-2 hover:bg-muted/50',
+        grouped ? 'py-0.5' : 'mt-2 py-1',
+        active && 'bg-primary/5',
+        m.needsReply && !m.resolved && 'border-l-2 border-amber-500',
+      )}
+      aria-label={`${author.name} at ${time}`}
+    >
+      <div className="w-8 shrink-0 pt-0.5">
+        {grouped ? (
+          <time className="hidden text-[10px] leading-6 text-muted-foreground group-hover:block" dateTime={new Date(at(m)).toISOString()}>
+            {time}
+          </time>
+        ) : (
+          <Avatar name={author.name} url={author.avatarUrl} agent={author.kind === 'agent'} size={32} />
+        )}
+      </div>
+      <div className="min-w-0 flex-1">
+        {!grouped && (
+          <div className="flex flex-wrap items-baseline gap-x-2">
+            <span className="text-sm font-semibold">{author.name}</span>
+            {author.kind === 'agent' && <Badge variant="secondary" className="h-4 px-1 text-[10px]">agent</Badge>}
+            <time className="text-xs text-muted-foreground" dateTime={new Date(at(m)).toISOString()} title={format(at(m), 'PPpp')}>
+              {time}
+            </time>
+          </div>
+        )}
+        {(m.kind === 'result' || m.kind === 'status' || m.needsReply) && (
+          <div className="mt-0.5 flex gap-1.5">
+            {m.kind === 'result' && <Badge className="h-5 bg-emerald-600 text-white">Result</Badge>}
+            {m.kind === 'status' && <Badge variant="secondary" className="h-5">Status</Badge>}
+            {m.needsReply && (
+              <Badge variant="outline" className={cn('h-5', m.resolved ? 'text-muted-foreground' : 'border-amber-500 text-amber-700 dark:text-amber-400')}>
+                {m.resolved ? <CheckCircle2 /> : <CircleHelp />} {m.resolved ? 'Answered' : 'Needs a reply'}
+              </Badge>
+            )}
+          </div>
+        )}
+        {editing ? (
+          <div className="mt-1">
+            <Composer
+              compact
+              allowQuestion={false}
+              placeholder="Edit message"
+              initial={decodeMentions(m.body, names)}
+              onCancel={onDoneEditing}
+              onSend={async (body) => {
+                await act(edit({ id: m._id, body }));
+                onDoneEditing();
+              }}
+            />
+          </div>
+        ) : (
+          <Markdown body={m.body} names={names} className="text-sm" />
+        )}
+        {m.editedAt && !editing && <span className="text-xs text-muted-foreground">(edited)</span>}
+        {!inThread && !!m.replyCount && (
+          <button type="button" onClick={onThread} className="mt-1 flex items-center gap-1.5 text-xs font-medium text-primary hover:underline">
+            <MessageSquareReply className="size-3.5" aria-hidden />
+            {m.replyCount} {m.replyCount === 1 ? 'reply' : 'replies'}
+            {m.lastReplyAt && <span className="font-normal text-muted-foreground">· last {formatDistanceToNowStrict(m.lastReplyAt, { addSuffix: true })}</span>}
+          </button>
+        )}
+      </div>
+
+      {!editing && (
+        <div className="absolute top-0 right-2 hidden -translate-y-1/2 items-center rounded-md border bg-background shadow-sm group-focus-within:flex group-hover:flex">
+          {!inThread && onThread && (
+            <Button variant="ghost" size="icon-sm" aria-label="Reply in thread" title="Reply in thread" onClick={onThread}>
+              <MessageSquareReply />
+            </Button>
+          )}
+          {m.needsReply && (
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              aria-label={m.resolved ? 'Reopen question' : 'Mark answered'}
+              title={m.resolved ? 'Reopen question' : 'Mark answered'}
+              onClick={() => void act(resolve({ id: m._id, resolved: !m.resolved }))}
+            >
+              <CheckCircle2 />
+            </Button>
+          )}
+          {(mine || canDelete) && (
+            <DropdownMenu>
+              <DropdownMenuTrigger render={<Button variant="ghost" size="icon-sm" aria-label="More actions" />}>
+                <MoreHorizontal />
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                {mine && (
+                  <DropdownMenuItem onClick={onEdit}>
+                    <Pencil /> Edit
+                  </DropdownMenuItem>
+                )}
+                {canDelete && (
+                  <DropdownMenuItem variant="destructive" onClick={() => void act(remove({ id: m._id }))}>
+                    <Trash2 /> Delete
+                  </DropdownMenuItem>
+                )}
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
+        </div>
+      )}
+    </article>
+  );
+}

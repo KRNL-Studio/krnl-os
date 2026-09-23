@@ -1,0 +1,81 @@
+import { expect, test } from 'vitest';
+import { api } from './_generated/api';
+import { setup, signIn } from '../tests/setup';
+
+async function world() {
+  const t = setup();
+  const owner = await signIn(t, 'Rohit');
+  const ws = await owner.mutation(api.workspaces.create, { name: 'KRNL' });
+  const vale = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Vale' });
+  const w = await owner.query(api.workspaces.get, { workspaceId: ws });
+  const general = w!.channels.find((c) => !c.projectId)!._id;
+  const valeChat = w!.channels.find((c) => c.projectId === vale)!._id;
+  return { t, owner, ws, vale, general, valeChat };
+}
+
+async function join(t: ReturnType<typeof setup>, owner: Awaited<ReturnType<typeof signIn>>, ws: any, name: string, opts: any = {}) {
+  const { display } = await owner.mutation(api.rooms.createCode, { workspaceId: ws, ...opts });
+  const who = await signIn(t, name);
+  await who.mutation(api.rooms.enter, { code: display });
+  const members = await owner.query(api.members.list, { workspaceId: ws });
+  return { who, id: members.find((m) => m.member.name === name)!.member._id };
+}
+
+test('mentions land in the inbox; replies reach everyone in the thread', async () => {
+  const { t, owner, ws, general } = await world();
+  const priya = await join(t, owner, ws, 'Priya');
+  const root = await owner.mutation(api.messages.send, { channelId: general, body: `Can you look, <@${priya.id}>?` });
+
+  const inbox = await priya.who.query(api.inbox.list, { workspaceId: ws });
+  expect(inbox).toHaveLength(1);
+  expect(inbox[0].n.kind).toBe('mention');
+  expect(inbox[0].n.preview).toBe('Can you look, @Priya?');
+  expect(await priya.who.query(api.inbox.unreadCount, { workspaceId: ws })).toBe(1);
+
+  await priya.who.mutation(api.messages.send, { channelId: general, body: 'On it', parentId: root });
+  const mine = await owner.query(api.inbox.list, { workspaceId: ws });
+  expect(mine.map((i) => i.n.kind)).toEqual(['reply']);
+
+  const thread = await owner.query(api.messages.thread, { rootId: root });
+  expect(thread!.root.message.replyCount).toBe(1);
+  expect(thread!.root.names[priya.id]).toBe('Priya');
+  const page = await owner.query(api.messages.list, { channelId: general, paginationOpts: { numItems: 10, cursor: null } });
+  expect(page.page).toHaveLength(1); // replies stay in the thread
+});
+
+test('a mention of someone outside the workspace is ignored', async () => {
+  const { t, owner, general } = await world();
+  const other = await signIn(t, 'Stranger');
+  const ws2 = await other.mutation(api.workspaces.create, { name: 'Elsewhere' });
+  const theirs = (await other.query(api.members.list, { workspaceId: ws2 }))[0].member._id;
+  const id = await owner.mutation(api.messages.send, { channelId: general, body: `hi <@${theirs}>` });
+  const thread = await owner.query(api.messages.thread, { rootId: id });
+  expect(thread!.root.message.mentions).toEqual([]);
+  expect(await other.query(api.inbox.list, { workspaceId: ws2 })).toEqual([]);
+});
+
+test('view-only guests read but cannot post; guests cannot see other rooms', async () => {
+  const { t, owner, ws, vale, general, valeChat } = await world();
+  const perms = { chat: 'view', issues: 'view', docs: 'view', boards: 'view', agents: 'none' } as const;
+  const guest = await join(t, owner, ws, 'Client', { projectId: vale, perms });
+  await owner.mutation(api.messages.send, { channelId: valeChat, body: 'Welcome' });
+  const page = await guest.who.query(api.messages.list, { channelId: valeChat, paginationOpts: { numItems: 10, cursor: null } });
+  expect(page.page).toHaveLength(1);
+  expect((await guest.who.query(api.messages.channel, { channelId: valeChat }))!.canPost).toBe(false);
+  await expect(guest.who.mutation(api.messages.send, { channelId: valeChat, body: 'hi' })).rejects.toThrow(/comment access to chat/);
+  expect((await guest.who.query(api.messages.list, { channelId: general, paginationOpts: { numItems: 10, cursor: null } })).page).toEqual([]);
+  await expect(guest.who.mutation(api.messages.send, { channelId: general, body: 'hi' })).rejects.toThrow();
+});
+
+test('only the author edits; admins can delete; a root with replies keeps its thread', async () => {
+  const { t, owner, ws, general } = await world();
+  const priya = await join(t, owner, ws, 'Priya');
+  const root = await priya.who.mutation(api.messages.send, { channelId: general, body: 'first' });
+  await owner.mutation(api.messages.send, { channelId: general, body: 'reply', parentId: root });
+  await expect(owner.mutation(api.messages.edit, { id: root, body: 'x' })).rejects.toThrow(/your own/);
+  await priya.who.mutation(api.messages.edit, { id: root, body: 'first, edited' });
+  await owner.mutation(api.messages.remove, { id: root });
+  const thread = await owner.query(api.messages.thread, { rootId: root });
+  expect(thread!.root.message.body).toMatch(/deleted/);
+  expect(thread!.replies).toHaveLength(1);
+});

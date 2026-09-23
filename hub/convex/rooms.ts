@@ -1,0 +1,188 @@
+import { v } from 'convex/values';
+import { RateLimiter, MINUTE } from '@convex-dev/rate-limiter';
+import { components } from './_generated/api';
+import { mutation, query } from './_generated/server';
+import { perms as permsV, role as roleV } from './schema';
+import { ALL_EDIT, fail, isAdmin, requireMember, requireUser, type Perms } from './lib/access';
+
+const limiter = new RateLimiter(components.rateLimiter, {
+  // Codes are short enough to type, so guessing them must be slow.
+  enterCode: { kind: 'token bucket', rate: 10, period: MINUTE, capacity: 10 },
+});
+
+// No 0/O, 1/I/L: a code is read aloud and typed from a screenshot.
+const ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+
+export function normalise(code: string) {
+  return code.toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
+function newCode() {
+  const bytes = new Uint8Array(8);
+  crypto.getRandomValues(bytes);
+  let s = '';
+  for (const b of bytes) s += ALPHABET[b % ALPHABET.length];
+  return s;
+}
+
+const codeOut = v.object({
+  _id: v.id('roomCodes'),
+  display: v.string(),
+  projectId: v.optional(v.id('projects')),
+  projectName: v.optional(v.string()),
+  role: roleV,
+  perms: permsV,
+  uses: v.number(),
+  maxUses: v.optional(v.number()),
+  expiresAt: v.optional(v.number()),
+  revoked: v.boolean(),
+  createdAt: v.number(),
+});
+
+export const createCode = mutation({
+  args: {
+    workspaceId: v.id('workspaces'),
+    projectId: v.optional(v.id('projects')),
+    role: v.optional(roleV),
+    perms: v.optional(permsV),
+    maxUses: v.optional(v.number()),
+    expiresInDays: v.optional(v.number()),
+  },
+  returns: v.object({ id: v.id('roomCodes'), display: v.string() }),
+  handler: async (ctx, args) => {
+    const me = await requireMember(ctx, args.workspaceId);
+    if (!isAdmin(me)) fail('forbidden', 'Only an owner or admin can make room codes');
+    if (args.projectId) {
+      const p = await ctx.db.get('projects', args.projectId);
+      if (!p || p.workspaceId !== args.workspaceId) fail('not_found', 'No such project');
+    }
+    const role = args.role ?? (args.projectId ? 'guest' : 'member');
+    if (role === 'owner') fail('bad_request', 'A code cannot make someone an owner');
+    let code = newCode();
+    for (let i = 0; i < 5; i++) {
+      const clash = await ctx.db.query('roomCodes').withIndex('by_code', (q) => q.eq('code', code)).first();
+      if (!clash) break;
+      code = newCode();
+    }
+    const display = `${code.slice(0, 4)}-${code.slice(4)}`;
+    const id = await ctx.db.insert('roomCodes', {
+      code,
+      display,
+      workspaceId: args.workspaceId,
+      projectId: args.projectId,
+      role,
+      perms: args.perms ?? ALL_EDIT,
+      createdBy: me._id,
+      uses: 0,
+      maxUses: args.maxUses,
+      expiresAt: args.expiresInDays ? Date.now() + args.expiresInDays * 86400000 : undefined,
+      revoked: false,
+    });
+    return { id, display };
+  },
+});
+
+export const listCodes = query({
+  args: { workspaceId: v.id('workspaces') },
+  returns: v.array(codeOut),
+  handler: async (ctx, { workspaceId }) => {
+    const me = await requireMember(ctx, workspaceId);
+    if (!isAdmin(me)) return [];
+    const rows = await ctx.db
+      .query('roomCodes')
+      .withIndex('by_workspaceId', (q) => q.eq('workspaceId', workspaceId))
+      .order('desc')
+      .take(200);
+    const out = [];
+    for (const c of rows) {
+      const p = c.projectId ? await ctx.db.get('projects', c.projectId) : null;
+      out.push({
+        _id: c._id,
+        display: c.display,
+        projectId: c.projectId,
+        projectName: p?.name,
+        role: c.role,
+        perms: c.perms,
+        uses: c.uses,
+        maxUses: c.maxUses,
+        expiresAt: c.expiresAt,
+        revoked: c.revoked,
+        createdAt: c._creationTime,
+      });
+    }
+    return out;
+  },
+});
+
+export const revokeCode = mutation({
+  args: { codeId: v.id('roomCodes') },
+  returns: v.null(),
+  handler: async (ctx, { codeId }) => {
+    const c = await ctx.db.get('roomCodes', codeId);
+    if (!c) fail('not_found', 'No such code');
+    const me = await requireMember(ctx, c.workspaceId);
+    if (!isAdmin(me)) fail('forbidden', 'Only an owner or admin can revoke codes');
+    await ctx.db.patch('roomCodes', codeId, { revoked: true });
+    return null;
+  },
+});
+
+const RANK = { none: 0, view: 1, comment: 2, edit: 3 } as const;
+function widen(a: Perms, b: Perms): Perms {
+  const out = { ...a };
+  for (const k of Object.keys(b) as (keyof Perms)[]) if (RANK[b[k]] > RANK[out[k]]) out[k] = b[k];
+  return out;
+}
+
+const BAD = 'That code does not open anything. Check it and try again.';
+
+/** Enter a room. Makes you a member (or widens what you already have) and says
+ *  where to go. Every wrong code looks the same, whatever the reason.
+ *
+ *  A wrong code is an answer, not an exception: a mutation that throws rolls
+ *  back everything it wrote, the rate limiter's count included, and guessing
+ *  would then be free. */
+export const enter = mutation({
+  args: { code: v.string() },
+  returns: v.union(
+    v.object({ ok: v.literal(true), workspaceId: v.id('workspaces'), projectId: v.optional(v.id('projects')), name: v.string() }),
+    v.object({ ok: v.literal(false), error: v.string() }),
+  ),
+  handler: async (ctx, { code }) => {
+    const user = await requireUser(ctx);
+    const limit = await limiter.limit(ctx, 'enterCode', { key: user._id });
+    if (!limit.ok) return { ok: false as const, error: `Too many tries. Wait ${Math.ceil((limit.retryAfter ?? 60000) / 1000)}s and try again.` };
+    const c = await ctx.db.query('roomCodes').withIndex('by_code', (q) => q.eq('code', normalise(code))).first();
+    const dead =
+      !c || c.revoked || (c.expiresAt !== undefined && c.expiresAt < Date.now()) || (c.maxUses !== undefined && c.uses >= c.maxUses);
+    if (!c || dead) return { ok: false as const, error: BAD };
+    const workspace = await ctx.db.get('workspaces', c.workspaceId);
+    if (!workspace) return { ok: false as const, error: BAD };
+    const project = c.projectId ? await ctx.db.get('projects', c.projectId) : null;
+    if (c.projectId && !project) return { ok: false as const, error: BAD };
+
+    const existing = await ctx.db
+      .query('members')
+      .withIndex('by_userId_and_workspaceId', (q) => q.eq('userId', user._id).eq('workspaceId', c.workspaceId))
+      .unique();
+    let memberId;
+    if (!existing) {
+      memberId = await ctx.db.insert('members', { workspaceId: c.workspaceId, kind: 'human', userId: user._id, name: user.name, role: c.role });
+    } else {
+      memberId = existing._id;
+      // Someone let back in comes back with what this code grants, not what they had.
+      if (existing.removed) await ctx.db.patch('members', memberId, { removed: false, role: c.role });
+    }
+    const grant = await ctx.db
+      .query('grants')
+      .withIndex('by_memberId_and_projectId', (q) => q.eq('memberId', memberId).eq('projectId', c.projectId))
+      .unique();
+    if (grant) await ctx.db.patch('grants', grant._id, { perms: widen(grant.perms, c.perms) });
+    else await ctx.db.insert('grants', { workspaceId: c.workspaceId, memberId, projectId: c.projectId, perms: c.perms });
+
+    await ctx.db.patch('roomCodes', c._id, { uses: c.uses + 1 });
+    await ctx.db.patch('users', user._id, { lastWorkspaceId: c.workspaceId });
+    return { ok: true as const, workspaceId: c.workspaceId, projectId: c.projectId, name: project ? `${workspace.name} / ${project.name}` : workspace.name };
+  },
+});
+

@@ -1,0 +1,346 @@
+import { useEffect, useMemo, useState } from 'react';
+import { useMutation, useQuery } from 'convex/react';
+import { NavLink, Outlet, useLocation, useNavigate, useParams } from 'react-router';
+import { useAuth } from '@workos-inc/authkit-react';
+import { useTheme } from '@/lib/theme';
+import {
+  Bot,
+  ChevronDown,
+  CircleDot,
+  FileText,
+  Hash,
+  Inbox as InboxIcon,
+  KeyRound,
+  LayoutDashboard,
+  LogOut,
+  Monitor,
+  Moon,
+  Plus,
+  Search,
+  Settings as SettingsIcon,
+  Sun,
+  UserPlus,
+  Waypoints,
+} from 'lucide-react';
+import { api } from '../../convex/_generated/api';
+import type { Id } from '../../convex/_generated/dataModel';
+import {
+  Sidebar,
+  SidebarContent,
+  SidebarFooter,
+  SidebarGroup,
+  SidebarGroupAction,
+  SidebarGroupContent,
+  SidebarGroupLabel,
+  SidebarHeader,
+  SidebarInset,
+  SidebarMenu,
+  SidebarMenuBadge,
+  SidebarMenuButton,
+  SidebarMenuItem,
+  SidebarMenuSub,
+  SidebarMenuSubButton,
+  SidebarMenuSubItem,
+  SidebarProvider,
+} from '@/components/ui/sidebar';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuGroup,
+  DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
+  DropdownMenuSeparator,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
+import { Kbd } from '@/components/ui/kbd';
+import { Loading } from './Loading';
+import { WorkspaceContext, isAdmin, atLeast, type WorkspaceData, ShellActions, useShellActions } from './workspace';
+import { CommandMenu } from './CommandMenu';
+import { NewProjectDialog } from './NewProjectDialog';
+import { InviteDialog } from './InviteDialog';
+import { Avatar } from './Avatar';
+
+export function Shell() {
+  const { workspaceId } = useParams();
+  const data = useQuery(api.workspaces.get, { workspaceId: workspaceId as Id<'workspaces'> });
+  const visit = useMutation(api.workspaces.visit);
+  const navigate = useNavigate();
+
+  useEffect(() => {
+    if (data) void visit({ workspaceId: data.workspace._id }).catch(() => {});
+  }, [data?.workspace._id]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (data === null) navigate('/', { replace: true });
+  }, [data, navigate]);
+
+  if (!data) return <Loading />;
+  return (
+    <WorkspaceContext.Provider value={data}>
+      <ShellFrame data={data} />
+    </WorkspaceContext.Provider>
+  );
+}
+
+/* The palette and the dialogs live here, not in the sidebar: on a phone the
+   sidebar is not mounted until it is opened, and ⌘K has to work regardless. */
+function ShellFrame({ data }: { data: WorkspaceData }) {
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const [newProject, setNewProject] = useState(false);
+  const [invite, setInvite] = useState(false);
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setPaletteOpen((o) => !o);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+  const actions = useMemo(
+    () => ({ openPalette: () => setPaletteOpen(true), newProject: () => setNewProject(true), invite: () => setInvite(true) }),
+    [],
+  );
+  return (
+    <ShellActions.Provider value={actions}>
+      <SidebarProvider>
+        <AppSidebar data={data} />
+        <SidebarInset className="min-w-0">
+          <Outlet />
+        </SidebarInset>
+      </SidebarProvider>
+      <CommandMenu open={paletteOpen} onOpenChange={setPaletteOpen} onNewProject={() => setNewProject(true)} onInvite={() => setInvite(true)} />
+      <NewProjectDialog open={newProject} onOpenChange={setNewProject} />
+      <InviteDialog open={invite} onOpenChange={setInvite} />
+    </ShellActions.Provider>
+  );
+}
+
+function AppSidebar({ data }: { data: WorkspaceData }) {
+  const base = `/w/${data.workspace._id}`;
+  const { openPalette, newProject: openNewProject, invite: openInvite } = useShellActions();
+  const inboxCount = useQuery(api.inbox.unreadCount, { workspaceId: data.workspace._id }) ?? 0;
+  const general = data.channels.find((c) => !c.projectId);
+  const canCreateProject = data.me.role !== 'guest';
+
+  return (
+    <Sidebar collapsible="offcanvas" aria-label="Workspace navigation">
+      <SidebarHeader>
+        <WorkspaceSwitcher data={data} />
+        <button
+          type="button"
+          onClick={openPalette}
+          className="flex h-8 w-full items-center gap-2 rounded-md border bg-background px-2 text-sm text-muted-foreground hover:bg-muted"
+        >
+          <Search className="size-4" aria-hidden />
+          <span className="flex-1 text-left">Search or jump to…</span>
+          <Kbd>⌘K</Kbd>
+        </button>
+      </SidebarHeader>
+
+      <SidebarContent>
+        <SidebarGroup>
+          <SidebarGroupContent>
+            <SidebarMenu>
+              <NavItem to={`${base}/inbox`} icon={InboxIcon} label="Inbox" badge={inboxCount || undefined} />
+              <NavItem to={`${base}/my-issues`} icon={CircleDot} label="My issues" />
+              {general && <NavItem to={`${base}/chat/${general._id}`} icon={Hash} label="general" />}
+              {atLeast(data.perms.agents, 'view') && <NavItem to={`${base}/agents`} icon={Bot} label="Agents" />}
+            </SidebarMenu>
+          </SidebarGroupContent>
+        </SidebarGroup>
+
+        <SidebarGroup>
+          <SidebarGroupLabel>Projects</SidebarGroupLabel>
+          {canCreateProject && (
+            <SidebarGroupAction title="New project" aria-label="New project" onClick={openNewProject}>
+              <Plus />
+            </SidebarGroupAction>
+          )}
+          <SidebarGroupContent>
+            <SidebarMenu>
+              {data.projects
+                .filter((p) => p.project.status !== 'archived')
+                .map(({ project, perms }) => (
+                  <ProjectItem key={project._id} base={base} project={project} perms={perms} />
+                ))}
+              {!data.projects.length && (
+                <p className="px-2 py-1.5 text-sm text-muted-foreground">
+                  {canCreateProject ? 'No projects yet. Press + to add one.' : 'No projects shared with you yet.'}
+                </p>
+              )}
+            </SidebarMenu>
+          </SidebarGroupContent>
+        </SidebarGroup>
+      </SidebarContent>
+
+      <SidebarFooter>
+        <SidebarMenu>
+          {isAdmin(data) && (
+            <SidebarMenuItem>
+              <SidebarMenuButton onClick={openInvite}>
+                <UserPlus aria-hidden /> Invite people or agents
+              </SidebarMenuButton>
+            </SidebarMenuItem>
+          )}
+          <SidebarMenuItem>
+            <UserMenu data={data} />
+          </SidebarMenuItem>
+        </SidebarMenu>
+      </SidebarFooter>
+
+    </Sidebar>
+  );
+}
+
+function NavItem({ to, icon: Icon, label, badge }: { to: string; icon: typeof InboxIcon; label: string; badge?: number }) {
+  const { pathname } = useLocation();
+  const active = pathname === to || pathname.startsWith(to + '/');
+  return (
+    <SidebarMenuItem>
+      <SidebarMenuButton isActive={active} render={<NavLink to={to} />}>
+        <Icon aria-hidden />
+        <span>{label}</span>
+      </SidebarMenuButton>
+      {badge ? <SidebarMenuBadge aria-label={`${badge} unread`}>{badge}</SidebarMenuBadge> : null}
+    </SidebarMenuItem>
+  );
+}
+
+function ProjectItem({
+  base,
+  project,
+  perms,
+}: {
+  base: string;
+  project: WorkspaceData['projects'][number]['project'];
+  perms: WorkspaceData['projects'][number]['perms'];
+}) {
+  const { pathname } = useLocation();
+  const root = `${base}/p/${project._id}`;
+  const here = pathname.startsWith(root);
+  const [open, setOpen] = useState(here);
+  useEffect(() => {
+    if (here) setOpen(true);
+  }, [here]);
+  const tabs = [
+    { key: 'overview', label: 'Overview', icon: LayoutDashboard, show: true, to: root },
+    { key: 'chat', label: 'Chat', icon: Hash, show: perms.chat !== 'none', to: `${root}/chat` },
+    { key: 'issues', label: 'Issues', icon: CircleDot, show: perms.issues !== 'none', to: `${root}/issues` },
+    { key: 'docs', label: 'Docs', icon: FileText, show: perms.docs !== 'none', to: `${root}/docs` },
+    { key: 'boards', label: 'Boards', icon: Waypoints, show: perms.boards !== 'none', to: `${root}/boards` },
+  ];
+  return (
+    <Collapsible open={open} onOpenChange={setOpen} render={<SidebarMenuItem />}>
+      <CollapsibleTrigger render={<SidebarMenuButton isActive={pathname === root} />}>
+        <span className="size-2.5 shrink-0 rounded-sm" style={{ background: project.color }} aria-hidden />
+        <span className="truncate">{project.name}</span>
+        <ChevronDown className="ml-auto transition-transform group-data-[panel-open]/collapsible:rotate-180" aria-hidden />
+      </CollapsibleTrigger>
+      <CollapsibleContent>
+        <SidebarMenuSub>
+          {tabs
+            .filter((t) => t.show)
+            .map((t) => (
+              <SidebarMenuSubItem key={t.key}>
+                <SidebarMenuSubButton
+                  isActive={t.key === 'overview' ? pathname === root : pathname.startsWith(t.to)}
+                  render={<NavLink to={t.to} end={t.key === 'overview'} />}
+                >
+                  <t.icon aria-hidden />
+                  <span>{t.label}</span>
+                </SidebarMenuSubButton>
+              </SidebarMenuSubItem>
+            ))}
+        </SidebarMenuSub>
+      </CollapsibleContent>
+    </Collapsible>
+  );
+}
+
+function WorkspaceSwitcher({ data }: { data: WorkspaceData }) {
+  const mine = useQuery(api.workspaces.mine) ?? [];
+  const navigate = useNavigate();
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger
+        render={
+          <button
+            type="button"
+            className="flex h-10 w-full items-center gap-2 rounded-md px-2 text-left hover:bg-sidebar-accent"
+            aria-label={`Workspace: ${data.workspace.name}. Switch workspace`}
+          />
+        }
+      >
+        <span
+          className="flex size-6 shrink-0 items-center justify-center rounded-md text-xs font-semibold text-white"
+          style={{ background: data.workspace.color }}
+          aria-hidden
+        >
+          {data.workspace.name.slice(0, 1).toUpperCase()}
+        </span>
+        <span className="flex-1 truncate font-semibold">{data.workspace.name}</span>
+        <ChevronDown className="size-4 text-muted-foreground" aria-hidden />
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="start" className="w-64">
+        <DropdownMenuGroup>
+          <DropdownMenuLabel>Workspaces</DropdownMenuLabel>
+          {mine.map((w) => (
+            <DropdownMenuItem key={w._id} onClick={() => navigate(`/w/${w._id}/inbox`)}>
+              <span className="size-4 rounded" style={{ background: w.color }} aria-hidden />
+              <span className="flex-1 truncate">{w.name}</span>
+              {w._id === data.workspace._id && <span className="text-xs text-muted-foreground">current</span>}
+            </DropdownMenuItem>
+          ))}
+        </DropdownMenuGroup>
+        <DropdownMenuSeparator />
+        <DropdownMenuItem onClick={() => navigate('/join')}>
+          <KeyRound aria-hidden /> Enter a room code
+        </DropdownMenuItem>
+        <DropdownMenuItem onClick={() => navigate('/welcome')}>
+          <Plus aria-hidden /> Create a workspace
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+function UserMenu({ data }: { data: WorkspaceData }) {
+  const { signOut, user } = useAuth();
+  const { theme, setTheme } = useTheme();
+  const navigate = useNavigate();
+  const base = `/w/${data.workspace._id}`;
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger render={<SidebarMenuButton size="lg" aria-label="Your account and settings" />}>
+        <Avatar name={data.me.name} url={user?.profilePictureUrl ?? undefined} size={28} />
+        <span className="flex min-w-0 flex-1 flex-col text-left leading-tight">
+          <span className="truncate text-sm font-medium">{data.me.name}</span>
+          <span className="truncate text-xs text-muted-foreground capitalize">{data.me.role}</span>
+        </span>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent side="top" align="start" className="w-60">
+        <DropdownMenuItem onClick={() => navigate(`${base}/settings`)}>
+          <SettingsIcon aria-hidden /> Settings
+        </DropdownMenuItem>
+        <DropdownMenuSeparator />
+        <DropdownMenuGroup>
+          <DropdownMenuLabel>Appearance</DropdownMenuLabel>
+          <DropdownMenuRadioGroup value={theme ?? 'system'} onValueChange={(v) => setTheme(String(v))}>
+            <DropdownMenuRadioItem value="system"><Monitor aria-hidden /> System</DropdownMenuRadioItem>
+            <DropdownMenuRadioItem value="light"><Sun aria-hidden /> Light</DropdownMenuRadioItem>
+            <DropdownMenuRadioItem value="dark"><Moon aria-hidden /> Dark</DropdownMenuRadioItem>
+          </DropdownMenuRadioGroup>
+        </DropdownMenuGroup>
+        <DropdownMenuSeparator />
+        <DropdownMenuItem onClick={() => signOut()}>
+          <LogOut aria-hidden /> Sign out
+        </DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}

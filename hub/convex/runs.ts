@@ -1,0 +1,186 @@
+import { v } from 'convex/values';
+import { mutation, query } from './_generated/server';
+import type { MutationCtx } from './_generated/server';
+import type { Doc, Id } from './_generated/dataModel';
+import schema, { runStatus } from './schema';
+import { assertCan, atLeast, fail, memberOf, permsFor, requireMember } from './lib/access';
+import { notify } from './lib/notify';
+import { post } from './messages';
+
+const DAY = 86_400_000;
+export const TAIL_MAX = 4000;
+
+/** The fixed words in front of every summoned prompt: who asked, about what,
+ *  and how to report back. */
+function preamble(agent: Doc<'members'>, by: Doc<'members'>, where: string, issueKey?: string) {
+  return [
+    `You are ${agent.name}, an agent in Atlas (${where}). ${by.name} started this run.`,
+    issueKey ? `It is about issue ${issueKey}.` : '',
+    `Use the Atlas tools: call atlas_checkin as "${agent.name}" first${issueKey ? `, claim ${issueKey} with atlas_issue_update {claim: true}` : ''},`,
+    'post a result with atlas_post {kind: "result"} when you finish, or a question with needs_reply if you are blocked.',
+  ]
+    .filter(Boolean)
+    .join('\n') + '\n\n';
+}
+
+export type SummonArgs = {
+  agentId: Id<'members'>;
+  prompt: string;
+  projectId?: Id<'projects'>;
+  issueId?: Id<'issues'>;
+  channelId?: Id<'channels'>;
+  cwd?: string;
+};
+
+/** Queue a run for an agent. A runner on its device picks it up. */
+export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs): Promise<Id<'runs'>> {
+  const agent = await ctx.db.get('members', a.agentId);
+  if (!agent || agent.kind !== 'agent' || agent.removed || agent.workspaceId !== by.workspaceId) fail('not_found', 'No such agent');
+  if (agent._id === by._id) fail('bad_request', 'An agent cannot summon itself');
+  const issue = a.issueId ? await ctx.db.get('issues', a.issueId) : null;
+  if (a.issueId && (!issue || issue.workspaceId !== by.workspaceId)) fail('not_found', 'No such issue');
+  const projectId = a.projectId ?? issue?.projectId;
+  await assertCan(ctx, by, projectId, 'agents', 'edit');
+  const project = projectId ? await ctx.db.get('projects', projectId) : null;
+  const workspace = (await ctx.db.get('workspaces', by.workspaceId))!;
+  const key = issue && project ? `${project.key}-${issue.number}` : undefined;
+  const prompt = a.prompt.trim().slice(0, 20000);
+  if (!prompt) fail('bad_request', 'Say what the agent should do');
+  const runId = await ctx.db.insert('runs', {
+    workspaceId: by.workspaceId,
+    agentId: agent._id,
+    requestedBy: by._id,
+    prompt: preamble(agent, by, project ? `${workspace.name} / ${project.name}` : workspace.name, key) + prompt,
+    projectId,
+    issueId: a.issueId,
+    channelId: a.channelId,
+    cwd: a.cwd?.slice(0, 500),
+    status: 'queued',
+    expiresAt: Date.now() + DAY,
+  });
+  return runId;
+}
+
+export const start = mutation({
+  args: {
+    agentId: v.id('members'),
+    prompt: v.string(),
+    projectId: v.optional(v.id('projects')),
+    issueId: v.optional(v.id('issues')),
+    channelId: v.optional(v.id('channels')),
+  },
+  returns: v.id('runs'),
+  handler: async (ctx, a) => {
+    const agent = await ctx.db.get('members', a.agentId);
+    if (!agent) fail('not_found', 'No such agent');
+    const me = await requireMember(ctx, agent.workspaceId);
+    return await summon(ctx, me, a);
+  },
+});
+
+export const cancel = mutation({
+  args: { runId: v.id('runs') },
+  returns: v.null(),
+  handler: async (ctx, { runId }) => {
+    const run = await ctx.db.get('runs', runId);
+    if (!run) fail('not_found', 'No such run');
+    const me = await requireMember(ctx, run.workspaceId);
+    await assertCan(ctx, me, run.projectId, 'agents', 'edit');
+    if (run.status !== 'queued' && run.status !== 'running') return null;
+    // The runner sees `cancelled`, stops the process, and adds the tail.
+    await ctx.db.patch('runs', runId, { status: 'cancelled', endedAt: run.status === 'queued' ? Date.now() : undefined });
+    return null;
+  },
+});
+
+const runRow = v.object({
+  run: schema.doc('runs'),
+  agent: v.object({ _id: v.id('members'), name: v.string() }),
+  requestedBy: v.string(),
+});
+
+/** Recent runs in a workspace, or for one issue. */
+export const list = query({
+  args: { workspaceId: v.id('workspaces'), issueId: v.optional(v.id('issues')) },
+  returns: v.array(runRow),
+  handler: async (ctx, { workspaceId, issueId }) => {
+    const me = await memberOf(ctx, workspaceId);
+    if (!me) return [];
+    let rows: Doc<'runs'>[];
+    if (issueId) rows = await ctx.db.query('runs').withIndex('by_issueId', (q) => q.eq('issueId', issueId)).order('desc').take(20);
+    else {
+      rows = [];
+      for (const s of ['running', 'queued', 'done', 'failed', 'cancelled'] as const) {
+        rows.push(
+          ...(await ctx.db
+            .query('runs')
+            .withIndex('by_workspaceId_and_status', (q) => q.eq('workspaceId', workspaceId).eq('status', s))
+            .order('desc')
+            .take(s === 'running' || s === 'queued' ? 50 : 25)),
+        );
+      }
+    }
+    const out = [];
+    for (const run of rows) {
+      if (run.workspaceId !== workspaceId) continue;
+      if (!atLeast((await permsFor(ctx, me, run.projectId)).agents, 'view')) continue;
+      const agent = await ctx.db.get('members', run.agentId);
+      const by = await ctx.db.get('members', run.requestedBy);
+      out.push({ run, agent: { _id: run.agentId, name: agent?.name ?? 'agent' }, requestedBy: by?.name ?? 'someone' });
+    }
+    return out.sort((a, b) => b.run._creationTime - a.run._creationTime);
+  },
+});
+
+/** A run ended. If the agent said nothing itself, say it for it: a finished run
+ *  always leaves a trace where it was asked for, and the person who started it hears. */
+export async function finish(ctx: MutationCtx, run: Doc<'runs'>, status: Doc<'runs'>['status'], exit?: number, tail?: string) {
+  const endedAt = Date.now();
+  await ctx.db.patch('runs', run._id, { status, exit, tail: tail?.slice(-TAIL_MAX) ?? run.tail, endedAt });
+  const agent = await ctx.db.get('members', run.agentId);
+  if (!agent) return;
+  const outcome = status === 'done' ? 'finished' : status === 'cancelled' ? 'was stopped' : 'failed';
+  if (status !== 'cancelled') {
+    const channelId = run.channelId ?? (await defaultChannel(ctx, run.workspaceId, run.projectId));
+    const spoke = channelId ? await agentSpokeSince(ctx, channelId, agent._id, run.startedAt ?? run._creationTime) : true;
+    if (channelId && !spoke) {
+      const last = (tail ?? run.tail ?? '').trim().split('\n').slice(-15).join('\n');
+      await post(ctx, agent, {
+        channelId,
+        kind: 'result',
+        runId: run._id,
+        issueId: run.issueId,
+        body: `Run ${outcome}${exit !== undefined ? ` (exit ${exit})` : ''}. It posted nothing itself, so here is the end of its output:\n\n\`\`\`\n${last || '(no output)'}\n\`\`\``,
+      });
+    }
+  }
+  await notify(ctx, run.requestedBy, {
+    workspaceId: run.workspaceId,
+    kind: 'run',
+    actorId: agent._id,
+    title: `${agent.name} ${outcome}`,
+    preview: run.prompt.split('\n').filter(Boolean).slice(-1)[0]?.slice(0, 200),
+    runId: run._id,
+    issueId: run.issueId,
+    channelId: run.channelId,
+  });
+}
+
+export async function defaultChannel(ctx: MutationCtx, workspaceId: Id<'workspaces'>, projectId?: Id<'projects'>) {
+  const rows = await ctx.db
+    .query('channels')
+    .withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', workspaceId).eq('projectId', projectId))
+    .take(50);
+  return (rows.find((c) => c.name === 'general') ?? rows[0])?._id;
+}
+
+async function agentSpokeSince(ctx: MutationCtx, channelId: Id<'channels'>, agentId: Id<'members'>, since: number) {
+  const recent = await ctx.db
+    .query('messages')
+    .withIndex('by_channelId_and_parentId', (q) => q.eq('channelId', channelId))
+    .order('desc')
+    .take(100);
+  return recent.some((m) => m.authorId === agentId && m._creationTime >= since && (m.kind === 'result' || m.kind === 'question' || m.kind === 'note'));
+}
+
+export { runStatus };
