@@ -31,7 +31,7 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     document.documentElement.style.colorScheme = resolvedTheme;
   }, [resolvedTheme]);
   const setTheme = (t: string) => {
-    const next = (t === 'light' || t === 'dark' ? t : 'system') as Theme;
+    const next = (t === 'light' || t === 'dark' ? t : 'system');
     set(next);
     try { localStorage.setItem(KEY, next); } catch { /* ignore */ }
   };

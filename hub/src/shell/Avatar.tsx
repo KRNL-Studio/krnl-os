@@ -30,7 +30,7 @@ export function Avatar({
     .split(/[\s@._-]+/)
     .filter(Boolean)
     .slice(0, 2)
-    .map((w) => w[0]!.toUpperCase())
+    .map((w) => w[0].toUpperCase())
     .join('');
   return (
     <span

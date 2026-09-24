@@ -140,7 +140,7 @@ function BoardPage() {
         if (m.name === 'toast') toast(String(m.value));
         else if (m.name === 'ready') setReady(true);
         else if (m.name === 'presenting') setPresenting(!!m.value);
-        else if (m.name === 'open') navigate(`${base}/${m.value}`);
+        else if (m.name === 'open') navigate(`${base}/${String(m.value)}`);
         else if (m.name === 'shortcut' && m.value && typeof m.value === 'object') {
           const key = m.value as { key?: string; code?: string; metaKey?: boolean; ctrlKey?: boolean; altKey?: boolean; shiftKey?: boolean };
           if ((key.metaKey || key.ctrlKey) && typeof key.key === 'string') {
@@ -178,7 +178,7 @@ function BoardPage() {
             await update({ boardId: id, name: String(p.name) });
             return reply(true);
           case 'media.write': {
-            const ext = String(p.ext || 'png').toLowerCase().replace('jpeg', 'jpg');
+            const ext = String((p.ext as string | undefined) || 'png').toLowerCase().replace('jpeg', 'jpg');
             const bytes = Uint8Array.from(atob(String(p.data)), (c) => c.charCodeAt(0));
             const name = `${(await sha256Hex(bytes)).slice(0, 40)}.${ext}`;
             const type = ext === 'jpg' ? 'image/jpeg' : `image/${ext}`;
@@ -189,7 +189,7 @@ function BoardPage() {
             return reply({ name, url: served });
           }
           case 'link.preview':
-            return reply(await linkPreview({ boardId: id, url: String(p.url ?? '') }));
+            return reply(await linkPreview({ boardId: id, url: String((p.url as string | undefined) ?? '') }));
           default:
             return fail(new Error(`Not available here: ${m.method}`));
         }
@@ -197,8 +197,9 @@ function BoardPage() {
         fail(err);
       }
     };
-    addEventListener('message', onMessage);
-    return () => removeEventListener('message', onMessage);
+    const listener = (e: MessageEvent) => void onMessage(e);
+    addEventListener('message', listener);
+    return () => removeEventListener('message', listener);
   }, [id, load, media, boardsForLinks, appendOps, trySnapshot, update, uploadUrl, addMedia, linkPreview, navigate, base]);
 
   // Leaving: what was typed is saved before the frame goes.

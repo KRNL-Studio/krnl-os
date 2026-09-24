@@ -53,7 +53,7 @@ export function CommandMenu({
           : h.projectId
             ? `${base}/p/${h.projectId}/chat/${h.channelId}?m=${h.threadId}`
             : `${base}/chat/${h.channelId}?m=${h.threadId}`;
-  const run = (fn: () => void) => () => {
+  const run = (fn: () => unknown) => () => {
     onOpenChange(false);
     fn();
   };

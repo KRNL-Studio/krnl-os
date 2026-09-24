@@ -20,5 +20,14 @@ jobs:
           cache: npm
           cache-dependency-path: hub/package-lock.json
       - run: npm ci
-      - run: npm run typecheck
+      - name: Typecheck and lint
+        run: npm run lint
       - run: npm test
+      - name: Build
+        run: npx vite build
+        env:
+          # Stand-ins so the bundle builds as it would on Vercel; nothing calls them.
+          VITE_CONVEX_URL: https://ci-smoke-check-123.convex.cloud
+          VITE_CONVEX_SITE_URL: https://ci-smoke-check-123.convex.site
+      - name: Smoke check the built site
+        run: node scripts/smoke.mjs
