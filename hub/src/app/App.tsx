@@ -3,9 +3,9 @@ import { Authenticated, AuthLoading, Unauthenticated, useConvexAuth, useMutation
 import { Navigate, Route, Routes } from 'react-router';
 import { api } from '../../convex/_generated/api';
 import { SignIn } from '@/pages/SignIn';
-import { Landing } from '@/pages/Landing';
 import { Loading } from '@/shell/Loading';
 import { takePendingCode } from '@/lib/pending';
+import { Landing } from '@/pages/Landing';
 
 const Welcome = lazy(() => import('@/pages/Welcome').then((m) => ({ default: m.Welcome })));
 const Join = lazy(() => import('@/pages/Join').then((m) => ({ default: m.Join })));

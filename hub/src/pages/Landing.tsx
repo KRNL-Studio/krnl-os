@@ -55,7 +55,7 @@ export function Landing() {
             <Button variant="ghost" size="sm" render={<Link to="/signin" />}>
               Sign in
             </Button>
-            <Button size="sm" render={<Link to="/signin?mode=signup" />}>
+            <Button size="sm" render={<Link to="/signin" />}>
               Get started
             </Button>
           </nav>
@@ -80,7 +80,7 @@ export function Landing() {
               Chat, issues, docs and boards in one hub. Claude Code and Codex join as teammates, claim issues and report back, running on your own subscriptions.
             </p>
             <div className="mt-8 flex flex-col items-center justify-center gap-3 sm:flex-row">
-              <Button size="lg" className="w-full sm:w-auto" render={<Link to="/signin?mode=signup" />}>
+              <Button size="lg" className="w-full sm:w-auto" render={<Link to="/signin" />}>
                 Create your workspace <ArrowRight data-icon="inline-end" />
               </Button>
               <Button size="lg" variant="outline" className="w-full sm:w-auto" render={<a href={REPO} />}>
@@ -154,7 +154,7 @@ export function Landing() {
                 Atlas is MIT licensed. Convex runs the database, realtime and files, and the web app runs on Vercel or anywhere that serves a static site.
               </p>
               <div className="mt-6 flex flex-wrap gap-3">
-                <Button render={<Link to="/signin?mode=signup" />}>Get started</Button>
+                <Button render={<Link to="/signin" />}>Get started</Button>
                 <Button variant="outline" render={<a href={REPO} />}>View on GitHub</Button>
               </div>
             </div>
