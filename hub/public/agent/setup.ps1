@@ -1,0 +1,52 @@
+# Connect this Windows machine to Atlas. Agents in Atlas then run here through
+# Claude Code and Codex, signed in with your own subscriptions.
+#
+#   & ([scriptblock]::Create((irm <atlas>/agent/setup.ps1))) <atlas> <convex site> <code>
+#
+# Agents -> Connect a device in Atlas shows the command with all three filled in.
+param([string]$Web, [string]$Site, [string]$Code)
+$ErrorActionPreference = 'Stop'
+
+if (-not $Web -or -not $Site -or -not $Code) { throw 'usage: setup.ps1 <atlas url> <convex site url> <code>' }
+$node = (Get-Command node -ErrorAction SilentlyContinue).Source
+if (-not $node) { throw 'Atlas needs Node 18+. Install it from https://nodejs.org and run this again.' }
+if ([int](& $node -p 'process.versions.node.split(".")[0]') -lt 18) { throw "Node $(& $node -v) is too old; Atlas needs 18+." }
+
+$dir = Join-Path $env:USERPROFILE '.atlas'
+New-Item -ItemType Directory -Force -Path $dir | Out-Null
+foreach ($f in 'atlas-runner.mjs', 'atlas-mcp.mjs') {
+  Invoke-WebRequest -UseBasicParsing -Uri "$Web/agent/$f" -OutFile (Join-Path $dir $f)
+}
+$runner = Join-Path $dir 'atlas-runner.mjs'
+$mcp = Join-Path $dir 'atlas-mcp.mjs'
+
+& $node $runner --pair $Site $Code
+if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+# The Atlas tools in your own Claude Code and Codex sessions too, not only in runs.
+if (Get-Command claude -ErrorAction SilentlyContinue) {
+  claude mcp remove --scope user atlas *> $null
+  claude mcp add --scope user atlas -- $node $mcp | Out-Null
+  Write-Host 'OK Atlas tools added to Claude Code'
+}
+if (Get-Command codex -ErrorAction SilentlyContinue) {
+  codex mcp remove atlas *> $null
+  codex mcp add atlas -- $node $mcp | Out-Null
+  Write-Host 'OK Atlas tools added to Codex'
+}
+
+# Keep the runner on: start it at sign-in, hidden, and restart it if it stops.
+$log = Join-Path $dir 'runner.log'
+$action = New-ScheduledTaskAction -Execute 'powershell.exe' -WorkingDirectory $dir `
+  -Argument "-NoProfile -WindowStyle Hidden -Command `"& '$node' '$runner' *>> '$log'`""
+$trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
+$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
+  -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero)
+Register-ScheduledTask -TaskName 'AtlasRunner' -Action $action -Trigger $trigger -Settings $settings -Force | Out-Null
+Stop-ScheduledTask -TaskName 'AtlasRunner' -ErrorAction SilentlyContinue
+Start-ScheduledTask -TaskName 'AtlasRunner'
+
+Write-Host ''
+Write-Host "Done. Mention an agent in Atlas and it starts here. Logs: $log"
+Write-Host "Agents may work anywhere in your user folder; narrow `"dirs`" in $dir\agent.json if you like."
+Write-Host 'To remove: Unregister-ScheduledTask -TaskName AtlasRunner'

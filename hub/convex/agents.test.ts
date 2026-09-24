@@ -56,3 +56,18 @@ test('setting a device up again takes over its agents', async () => {
   await expect(t.mutation(internal.agentApi.call, { tokenHash, agent: 'claude-code@macbook', action: 'checkin', args: {} })).resolves.toBeTruthy();
   await expect(t.mutation(internal.agentApi.call, { tokenHash, agent: 'Scout', action: 'checkin', args: {} })).resolves.toBeTruthy();
 });
+
+test("an agent never gets more than its device key allows", async () => {
+  const { t, owner, workspaceId, as } = await paired();
+  await as('claude-code@macbook', 'checkin', {});
+  const host = (await owner.query(api.members.list, { workspaceId })).find((m) => m.member.name === 'claude-code@macbook')!.member._id;
+  await expect(owner.mutation(api.members.setRole, { memberId: host, role: 'admin' })).rejects.toThrow();
+  // The key only allows viewing issues; a generous grant does not lift that.
+  await t.run(async (ctx) => {
+    const key = (await ctx.db.query('apiKeys').first())!;
+    await ctx.db.patch('apiKeys', key._id, { perms: { ...key.perms, issues: 'view' } });
+  });
+  await owner.mutation(api.members.setAccess, { memberId: host, perms: { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'edit', agents: 'edit' } });
+  await owner.mutation(api.projects.create, { workspaceId, name: 'Site' });
+  await expect(as('claude-code@macbook', 'issue_add', { title: 'Nope', project: 'Site' })).rejects.toThrow(/edit access to issues/);
+});

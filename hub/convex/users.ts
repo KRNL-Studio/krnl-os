@@ -1,16 +1,9 @@
 import { v } from 'convex/values';
 import { mutation, query } from './_generated/server';
+import schema from './schema';
 import { currentUser, fail } from './lib/access';
 
-const userDoc = v.object({
-  _id: v.id('users'),
-  _creationTime: v.number(),
-  tokenIdentifier: v.string(),
-  name: v.string(),
-  email: v.optional(v.string()),
-  avatarUrl: v.optional(v.string()),
-  lastWorkspaceId: v.optional(v.id('workspaces')),
-});
+const userDoc = schema.doc('users');
 
 export const me = query({
   args: {},
@@ -18,41 +11,14 @@ export const me = query({
   handler: async (ctx) => currentUser(ctx),
 });
 
-/** Called once the browser has a session: creates or refreshes the user row. */
+/** Called once the browser has a session. Sign-up made the row; this returns it. */
 export const ensure = mutation({
-  // WorkOS access tokens carry no name or picture, so the browser passes the
-  // profile it got at sign-in. It is only a display name: identity always comes
-  // from the token.
-  args: { name: v.optional(v.string()), email: v.optional(v.string()), avatarUrl: v.optional(v.string()) },
+  args: {},
   returns: v.id('users'),
-  handler: async (ctx, hint) => {
-    const identity = await ctx.auth.getUserIdentity();
-    if (!identity) fail('unauthenticated', 'Sign in first');
-    const name =
-      identity.name ||
-      hint.name?.trim().slice(0, 60) ||
-      [identity.givenName, identity.familyName].filter(Boolean).join(' ') ||
-      identity.email?.split('@')[0] ||
-      hint.email?.split('@')[0] ||
-      'Someone';
-    const email = identity.email ?? hint.email;
-    const avatarUrl = identity.pictureUrl ?? (hint.avatarUrl?.startsWith('https://') ? hint.avatarUrl : undefined);
-    const existing = await currentUser(ctx);
-    if (existing) {
-      const patch: { email?: string; avatarUrl?: string; name?: string } = {};
-      if (email && email !== existing.email) patch.email = email;
-      if (avatarUrl && avatarUrl !== existing.avatarUrl) patch.avatarUrl = avatarUrl;
-      // Replace the placeholder once a real name is known.
-      if (existing.name === 'Someone' && name !== 'Someone') patch.name = name;
-      if (Object.keys(patch).length) await ctx.db.patch('users', existing._id, patch);
-      return existing._id;
-    }
-    return await ctx.db.insert('users', {
-      tokenIdentifier: identity.tokenIdentifier,
-      name,
-      email,
-      avatarUrl,
-    });
+  handler: async (ctx) => {
+    const user = await currentUser(ctx);
+    if (!user) fail('unauthenticated', 'Sign in first');
+    return user._id;
   },
 });
 

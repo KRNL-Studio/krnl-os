@@ -60,6 +60,7 @@ export const setRole = mutation({
     const me = await requireMember(ctx, target.workspaceId);
     if (!isAdmin(me)) fail('forbidden', 'Only an owner or admin can change roles');
     if ((role === 'owner' || target.role === 'owner') && me.role !== 'owner') fail('forbidden', 'Only an owner can make or unmake owners');
+    if (target.kind === 'agent' && (role === 'owner' || role === 'admin')) fail('bad_request', 'Agents get access per room, not an admin role');
     if (target.role === 'owner' && role !== 'owner') await assertAnotherOwner(ctx, target);
     await ctx.db.patch('members', memberId, { role });
     return null;
