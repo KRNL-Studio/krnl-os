@@ -4,7 +4,7 @@ import type { Doc, Id } from '../_generated/dataModel';
 type Kind = Doc<'notifications'>['kind'];
 
 /** Drop something in a member's inbox. Never notifies you about yourself, and
- *  agents only when a runner or cloud agent will act on it. */
+ *  agents only when a runner will act on it. */
 export async function notify(
   ctx: MutationCtx,
   to: Id<'members'>,

@@ -8,7 +8,7 @@
           "https://atlas.krnl.studio/callback",
           "https://atlas-nine-eta.vercel.app/callback"
         ],
-        "appHomepageUrl": "http://localhost:5173",
+        "appHomepageUrl": "https://atlas.krnl.studio",
         "corsOrigins": [
           "http://localhost:5173",
           "https://atlas.krnl.studio",

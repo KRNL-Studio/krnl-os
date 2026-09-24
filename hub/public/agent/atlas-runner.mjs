@@ -10,14 +10,20 @@
  * and reports how it ended. If the agent said nothing in Atlas itself, the hub
  * posts the tail for it, so a run is never a dead end.
  *
- * Config: ~/.atlas/agent.json (chmod 600; override with --config)
+ * Agents run through the official Claude Code and Codex CLIs, signed in with
+ * this machine owner's own subscription. The runner never sees a model key or
+ * a login token; it only starts the CLI.
+ *
+ * Config: ~/.atlas/agent.json (chmod 600; override with --config). setup.sh
+ * writes it with `--pair`:
  * {
  *   "url": "https://<deployment>.convex.site",
- *   "key": "<key from Settings → Agents>",
+ *   "key": "<the device key>",
  *   "device": "macbook",
  *   "agents": {
- *     "claude-code": { "cmd": ["claude", "-p", "{prompt}", "--permission-mode", "acceptEdits"] },
- *     "codex":       { "cmd": ["codex", "exec", "{prompt}"] }
+ *     "claude-code": { "preset": "claude" },
+ *     "codex":       { "preset": "codex" },
+ *     "my-tool":     { "cmd": ["my-tool", "--prompt", "{prompt}"] }
  *   },
  *   "dirs": { "default": "~/code", "Vale by ResumeGuru": "~/code/vale" },
  *   "maxConcurrent": 1,
@@ -30,12 +36,14 @@
  * realpath; the key goes only to the Authorization header and the child's env.
  *
  * Flags: --once (one cycle, wait for what it started, exit), --check
- * (validate config and connection, exit), --verbose.
+ * (validate config and connection, exit), --verbose,
+ * --pair <site url> <code> (connect this device and write the config).
  */
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawn } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 
 const WIN = process.platform === 'win32';
@@ -64,6 +72,132 @@ function die(msg) {
   process.exit(1);
 }
 
+// ------------------------------------------------------------ finding programs
+
+const expandHome = (p) => (p === '~' || p.startsWith('~/') || (WIN && p.startsWith('~\\')) ? path.join(os.homedir(), p.slice(1)) : p);
+const PATHEXT = (process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean);
+const SHIM = /\.(cmd|bat)$/i;
+const isFile = (p) => {
+  try {
+    return fs.statSync(p).isFile();
+  } catch {
+    return false;
+  }
+};
+
+function resolveCommand(cmd0) {
+  const out = [];
+  const add = (base) => {
+    if (!WIN || path.extname(base)) return out.push(base);
+    // A real executable beats an npm .cmd shim.
+    for (const ext of PATHEXT.slice().sort((a, b) => Number(SHIM.test(a)) - Number(SHIM.test(b)))) out.push(base + ext);
+  };
+  if (cmd0.includes('/') || (WIN && cmd0.includes('\\'))) add(path.resolve(expandHome(cmd0)));
+  else for (const dir of String(process.env.PATH || '').split(path.delimiter).filter(Boolean)) add(path.join(dir, cmd0));
+  return out.find(isFile) || null;
+}
+
+// ------------------------------------------------------------ presets
+
+const MCP_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), 'atlas-mcp.mjs');
+const ATLAS_TOOLS = [
+  'atlas_checkin', 'atlas_done', 'atlas_post', 'atlas_messages', 'atlas_thread', 'atlas_resolve',
+  'atlas_issues', 'atlas_issue', 'atlas_issue_add', 'atlas_issue_update', 'atlas_issue_comment',
+  'atlas_projects', 'atlas_project_add', 'atlas_members', 'atlas_docs', 'atlas_doc_read', 'atlas_doc_write',
+  'atlas_boards', 'atlas_board_read', 'atlas_board_create', 'atlas_board_add', 'atlas_runs',
+];
+
+/** The command line for a built-in agent. The Atlas MCP server is handed to
+ *  the CLI for this run only; its key reaches it through the environment. */
+const PRESETS = {
+  claude: (bin) => [
+    bin, '-p', '{prompt}',
+    '--permission-mode', 'acceptEdits',
+    '--allowedTools', 'mcp__atlas',
+    '--strict-mcp-config',
+    '--mcp-config', JSON.stringify({ mcpServers: { atlas: { command: process.execPath, args: [MCP_PATH], env: { ATLAS_AGENT: '{agent}' } } } }),
+  ],
+  codex: (bin) => [
+    bin, '-a', 'never', 'exec', '--skip-git-repo-check',
+    '--sandbox', 'workspace-write',
+    '-c', 'mcp_servers.atlas.enabled=true',
+    '-c', `mcp_servers.atlas.command=${JSON.stringify(process.execPath)}`,
+    '-c', `mcp_servers.atlas.args=${JSON.stringify([MCP_PATH])}`,
+    '-c', 'mcp_servers.atlas.env_vars=["ATLAS_AGENT","ATLAS_URL","ATLAS_KEY","ATLAS_RUN_ID"]',
+    '-c', `mcp_servers.atlas.enabled_tools=${JSON.stringify(ATLAS_TOOLS)}`,
+    ...ATLAS_TOOLS.flatMap((t) => ['-c', `mcp_servers.atlas.tools.${t}.approval_mode="approve"`]),
+    '{prompt}',
+  ],
+};
+const PRESET_BIN = { claude: 'claude', codex: 'codex' };
+
+/** Is this CLI here, and signed in? Asks the CLI itself; reads no tokens. */
+function probe(preset) {
+  const bin = resolveCommand(PRESET_BIN[preset]);
+  if (!bin) return { installed: false, ready: false, note: 'not installed' };
+  const run = (args) => spawnSync(bin, args, { encoding: 'utf8', timeout: 20_000, shell: false });
+  if (preset === 'claude') {
+    const r = run(['auth', 'status']);
+    let ok = false;
+    try {
+      ok = !!JSON.parse(r.stdout || '{}').loggedIn;
+    } catch {
+      ok = r.status === 0 && !/not logged in/i.test(r.stdout + r.stderr);
+    }
+    return { installed: true, bin, ready: ok, note: ok ? 'signed in' : 'run: claude auth login' };
+  }
+  const r = run(['login', 'status']);
+  const ok = r.status === 0 && /logged in/i.test(r.stdout + r.stderr);
+  return { installed: true, bin, ready: ok, note: ok ? (r.stdout + r.stderr).trim().split('\n')[0] : 'run: codex login' };
+}
+
+/** --pair <site> <code>: trade the one-time code for this device's key and
+ *  write the config. Keeps an existing config's folders and custom agents. */
+async function pair(site, code) {
+  if (!/^https?:\/\//.test(site || '') || !code) die('usage: atlas-runner.mjs --pair <site url> <code>');
+  const device = (opt('device') || os.hostname().split('.')[0]).toLowerCase().replace(/[^a-z0-9-]/g, '-').replace(/^-+|-+$/g, '') || 'device';
+  const found = { 'claude-code': probe('claude'), codex: probe('codex') };
+  const here = Object.entries(found).filter(([, f]) => f.installed);
+  if (!here.length) die('Neither Claude Code nor Codex is installed here. Install one, sign in, and run this again.');
+  const res = await fetch(`${site.replace(/\/+$/, '')}/api/pair`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ code, device, found: Object.entries(found).map(([name, f]) => ({ name, ready: f.ready, note: f.note })) }),
+    signal: AbortSignal.timeout(30_000),
+  }).catch((e) => die(`cannot reach ${site}: ${e.message}`));
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.error) die(data.error?.message || `pairing failed (HTTP ${res.status})`);
+  let old = {};
+  try {
+    old = JSON.parse(fs.readFileSync(CONFIG_PATH, 'utf8'));
+  } catch {
+    /* first time */
+  }
+  const agents = { ...(old.agents || {}) };
+  for (const [name] of here) agents[name] = { preset: name === 'codex' ? 'codex' : 'claude' };
+  const config = {
+    url: site.replace(/\/+$/, ''),
+    key: data.result.key,
+    device,
+    agent: `${here[0][0]}@${device}`,
+    agents,
+    dirs: old.dirs && Object.keys(old.dirs).length ? old.dirs : { default: '~' },
+    maxConcurrent: old.maxConcurrent ?? 1,
+    timeoutMinutes: old.timeoutMinutes ?? 60,
+  };
+  fs.mkdirSync(path.dirname(CONFIG_PATH), { recursive: true, mode: 0o700 });
+  fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2) + '\n', { mode: 0o600 });
+  fs.chmodSync(CONFIG_PATH, 0o600);
+  console.log(`✓ connected to ${data.result.workspace} as ${device}`);
+  for (const [name, f] of Object.entries(found)) console.log(`${f.ready ? '✓' : f.installed ? '!' : '·'} ${name}@${device}: ${f.note}`);
+  process.exit(0);
+}
+
+if (flag('pair')) {
+  const i = argv.indexOf('--pair');
+  await pair(argv[i + 1], argv[i + 2]);
+}
+
 // ------------------------------------------------------------ config
 
 const TEMPLATE = JSON.stringify(
@@ -71,7 +205,7 @@ const TEMPLATE = JSON.stringify(
     url: 'https://<deployment>.convex.site',
     key: '<key from Settings → Agents>',
     device: os.hostname().split('.')[0].toLowerCase().replace(/[^a-z0-9-]/g, ''),
-    agents: { 'claude-code': { cmd: ['claude', '-p', '{prompt}'] }, codex: { cmd: ['codex', 'exec', '{prompt}'] } },
+    agents: { 'claude-code': { preset: 'claude' }, codex: { preset: 'codex' } },
     dirs: { default: '~' },
     maxConcurrent: 1,
     timeoutMinutes: 60,
@@ -102,7 +236,10 @@ function loadConfig() {
   const agents = {};
   for (const [name, a] of Object.entries(c.agents || {})) {
     if (!/^[A-Za-z0-9_.-]+$/.test(name)) bad.push(`agent name "${name}" must have no spaces or "@"`);
-    else if (!Array.isArray(a?.cmd) || !a.cmd.length || a.cmd.some((x) => typeof x !== 'string' || !x)) bad.push(`agents["${name}"].cmd must be an array of strings`);
+    else if (a?.preset) {
+      if (!PRESETS[a.preset]) bad.push(`agents["${name}"].preset must be "claude" or "codex"`);
+      else agents[name] = PRESETS[a.preset](resolveCommand(PRESET_BIN[a.preset]) || PRESET_BIN[a.preset]);
+    } else if (!Array.isArray(a?.cmd) || !a.cmd.length || a.cmd.some((x) => typeof x !== 'string' || !x)) bad.push(`agents["${name}"] needs a preset ("claude" or "codex") or a cmd array`);
     else agents[name] = a.cmd.slice();
   }
   if (!Object.keys(agents).length) bad.push('agents needs at least one entry');
@@ -113,7 +250,8 @@ function loadConfig() {
   if (!Number.isInteger(maxConcurrent) || maxConcurrent < 1) bad.push('maxConcurrent must be a whole number ≥ 1');
   if (!(timeoutMinutes > 0)) bad.push('timeoutMinutes must be positive');
   if (bad.length) die(`${CONFIG_PATH} is not usable:\n  - ${bad.join('\n  - ')}\n\nThe shape is:\n\n${TEMPLATE}\n`);
-  return { url: c.url.replace(/\/+$/, ''), key: c.key, device: c.device, agents, dirs, maxConcurrent, timeoutMinutes };
+  const presets = Object.fromEntries(Object.entries(c.agents || {}).filter(([, a]) => a?.preset).map(([n, a]) => [n, a.preset]));
+  return { url: c.url.replace(/\/+$/, ''), key: c.key, device: c.device, agents, presets, dirs, maxConcurrent, timeoutMinutes };
 }
 
 const cfg = loadConfig();
@@ -139,7 +277,6 @@ async function api(action, args = {}) {
 
 // ------------------------------------------------------------ where a run may work
 
-const expandHome = (p) => (p === '~' || p.startsWith('~/') || (WIN && p.startsWith('~\\')) ? path.join(os.homedir(), p.slice(1)) : p);
 const norm = (p) => (WIN ? p.toLowerCase() : p);
 const inside = (root, p) => norm(p) === norm(root) || norm(p).startsWith(norm(root.endsWith(path.sep) ? root : root + path.sep));
 
@@ -169,35 +306,14 @@ async function resolveCwd(run) {
 
 // ------------------------------------------------------------ the command line
 
-const PATHEXT = (process.env.PATHEXT || '.COM;.EXE;.BAT;.CMD').split(';').filter(Boolean);
-const SHIM = /\.(cmd|bat)$/i;
-const isFile = (p) => {
-  try {
-    return fs.statSync(p).isFile();
-  } catch {
-    return false;
-  }
-};
-
-function resolveCommand(cmd0) {
-  const out = [];
-  const add = (base) => {
-    if (!WIN || path.extname(base)) return out.push(base);
-    // A real executable beats an npm .cmd shim.
-    for (const ext of PATHEXT.slice().sort((a, b) => Number(SHIM.test(a)) - Number(SHIM.test(b)))) out.push(base + ext);
-  };
-  if (cmd0.includes('/') || (WIN && cmd0.includes('\\'))) add(path.resolve(expandHome(cmd0)));
-  else for (const dir of String(process.env.PATH || '').split(path.delimiter).filter(Boolean)) add(path.join(dir, cmd0));
-  return out.find(isFile) || null;
-}
-
 const CMD_SAFE = /^[A-Za-z0-9_\-=+.,:@/\\]*$/;
 
 /** argv for the child. `{prompt}` becomes exactly one element; with none, the
  *  prompt goes to stdin. On Windows a .cmd shim needs cmd.exe, so there the
  *  prompt always goes to stdin and the other arguments must be plain. */
-function plan(cmd, prompt) {
-  const args = cmd.slice();
+function plan(cmd, prompt, agent) {
+  // `{agent}` sits inside JSON in the claude preset; escape it for that.
+  const args = cmd.map((a) => a.split('{agent}').join(JSON.stringify(agent).slice(1, -1)));
   const i = args.findIndex((a) => a.includes('{prompt}'));
   let stdin = null;
   if (i >= 0) args[i] = args[i].split('{prompt}').join(prompt);
@@ -237,11 +353,12 @@ async function report(runId, args) {
 }
 
 async function launch(run) {
-  const agent = MINE[run.agent];
+  // A named agent (Scout) runs as one of this device's agents (claude-code@macbook).
+  const agent = MINE[run.via || run.agent];
   let cwd, p;
   try {
     cwd = await resolveCwd(run);
-    p = plan(cfg.agents[agent], run.prompt);
+    p = plan(cfg.agents[agent], run.prompt, run.agent);
   } catch (e) {
     say(`run ${run.id} refused: ${e.message}`);
     return report(run.id, { status: 'failed', tail: `[atlas-runner] ${e.message}` });
@@ -324,7 +441,7 @@ async function cycle() {
   }
   for (const run of r.runs) {
     if (stopping || active.size >= cfg.maxConcurrent) break;
-    if (active.has(run.id) || !MINE[run.agent]) continue;
+    if (active.has(run.id) || !MINE[run.via || run.agent]) continue;
     const claim = await api('run_claim', { id: run.id, device: cfg.device, runner: RUNNER_ID });
     if (claim.won) void launch(run);
   }
@@ -365,6 +482,10 @@ process.on('SIGTERM', () => void shutdown('SIGTERM'));
 if (CHECK) {
   const missing = Object.entries(cfg.agents).filter(([, cmd]) => !resolveCommand(cmd[0]));
   for (const [n, cmd] of missing) console.log(`✗ ${full(n)}: ${cmd[0]} is not on PATH`);
+  for (const [n] of Object.entries(cfg.agents).filter(([n]) => !missing.some(([m]) => m === n))) {
+    const preset = cfg.presets[n];
+    if (preset) console.log(`${probe(preset).ready ? '✓' : '!'} ${full(n)}: ${probe(preset).note}`);
+  }
   try {
     await api('checkin', { doing: 'runner check' });
     console.log(`✓ connected to ${cfg.url}`);

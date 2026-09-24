@@ -82,12 +82,14 @@ export default defineSchema({
     userId: v.optional(v.id('users')), // humans only
     name: v.string(),
     role,
-    // Agents: where it runs and, for cloud agents, how it thinks.
+    // Agents run on someone's device, through Claude Code or Codex signed in
+    // with their own subscription. A named agent ("Scout") has standing
+    // instructions and borrows a device agent ("claude-code@macbook") to run.
     agent: v.optional(
       v.object({
-        runtime: v.union(v.literal('local'), v.literal('cloud')),
-        model: v.optional(v.string()),
+        runtime: v.literal('local'),
         instructions: v.optional(v.string()),
+        hostId: v.optional(v.id('members')), // the device agent a named agent runs as
         createdBy: v.id('members'),
         keyId: v.optional(v.id('apiKeys')),
       }),
@@ -288,13 +290,19 @@ export default defineSchema({
     .index('by_tokenHash', ['tokenHash'])
     .index('by_workspaceId', ['workspaceId']),
 
-  // Model API keys for cloud agents, per workspace. Encrypted at rest.
-  secrets: defineTable({
+  /* Connecting a device: Atlas shows a one-time code inside a single setup
+     command; the device trades it for its key. Only hashes are stored. */
+  pairings: defineTable({
     workspaceId: v.id('workspaces'),
-    name: v.string(), // 'anthropic' | 'openai'
-    ciphertext: v.string(),
-    hint: v.string(), // last four characters, to recognise it
-  }).index('by_workspaceId_and_name', ['workspaceId', 'name']),
+    label: v.string(),
+    perms,
+    codeHash: v.string(),
+    expiresAt: v.number(),
+    createdBy: v.id('members'),
+    keyId: v.optional(v.id('apiKeys')), // set once redeemed
+    device: v.optional(v.string()),
+    found: v.optional(v.array(v.object({ name: v.string(), ready: v.boolean(), note: v.optional(v.string()) }))),
+  }).index('by_codeHash', ['codeHash']),
 
   // The inbox: things a member should look at, each one actionable.
   notifications: defineTable({

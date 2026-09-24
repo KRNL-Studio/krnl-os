@@ -1,0 +1,66 @@
+import { v } from 'convex/values';
+import { mutation } from './_generated/server';
+import type { MutationCtx } from './_generated/server';
+import type { Doc, Id } from './_generated/dataModel';
+import { assertCan, fail, requireMember } from './lib/access';
+
+/** The device agent a named agent runs as: one that checked in with a key and
+ *  is not itself a named agent. */
+async function hostFor(ctx: MutationCtx, workspaceId: Id<'workspaces'>, hostId: Id<'members'>) {
+  const host = await ctx.db.get('members', hostId);
+  if (!host || host.workspaceId !== workspaceId || host.kind !== 'agent' || host.removed || !host.agent?.keyId || host.agent.hostId) {
+    fail('bad_request', 'Pick a connected device agent, like claude-code@macbook');
+  }
+  return host as Doc<'members'> & { agent: { keyId: Id<'apiKeys'> } };
+}
+
+/** A named agent with standing instructions. It has no model of its own: when
+ *  mentioned or assigned, it runs on a device through Claude Code or Codex,
+ *  signed in with that person's subscription. */
+export const createAgent = mutation({
+  args: { workspaceId: v.id('workspaces'), name: v.string(), instructions: v.optional(v.string()), hostId: v.id('members') },
+  returns: v.id('members'),
+  handler: async (ctx, { workspaceId, name, instructions, hostId }) => {
+    const me = await requireMember(ctx, workspaceId);
+    await assertCan(ctx, me, undefined, 'agents', 'edit');
+    if (me.role === 'guest') fail('forbidden', 'Guests cannot add agents');
+    const clean = name.trim().slice(0, 60);
+    if (!clean || /[<>@\n]/.test(clean)) fail('bad_request', 'Give the agent a name without "@"');
+    const taken = await ctx.db.query('members').withIndex('by_workspaceId_and_name', (q) => q.eq('workspaceId', workspaceId).eq('name', clean)).first();
+    if (taken && !taken.removed) fail('conflict', `There is already a member called ${clean}`);
+    const host = await hostFor(ctx, workspaceId, hostId);
+    const id = await ctx.db.insert('members', {
+      workspaceId,
+      kind: 'agent',
+      name: clean,
+      role: 'member',
+      agent: { runtime: 'local', instructions: instructions?.trim().slice(0, 8000) || undefined, hostId: host._id, keyId: host.agent.keyId, createdBy: me._id },
+    });
+    await ctx.db.insert('grants', {
+      workspaceId,
+      memberId: id,
+      perms: { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'edit', agents: 'view' },
+    });
+    return id;
+  },
+});
+
+export const updateAgent = mutation({
+  args: { memberId: v.id('members'), instructions: v.optional(v.string()), hostId: v.optional(v.id('members')) },
+  returns: v.null(),
+  handler: async (ctx, { memberId, instructions, hostId }) => {
+    const agent = await ctx.db.get('members', memberId);
+    if (!agent || agent.kind !== 'agent' || !agent.agent?.hostId) fail('not_found', 'No such named agent');
+    const me = await requireMember(ctx, agent.workspaceId);
+    await assertCan(ctx, me, undefined, 'agents', 'edit');
+    const host = hostId ? await hostFor(ctx, agent.workspaceId, hostId) : null;
+    await ctx.db.patch('members', memberId, {
+      agent: {
+        ...agent.agent,
+        ...(instructions !== undefined ? { instructions: instructions.trim().slice(0, 8000) || undefined } : {}),
+        ...(host ? { hostId: host._id, keyId: host.agent.keyId } : {}),
+      },
+    });
+    return null;
+  },
+});

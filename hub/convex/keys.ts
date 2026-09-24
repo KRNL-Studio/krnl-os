@@ -1,5 +1,7 @@
 import { v } from 'convex/values';
-import { mutation, query } from './_generated/server';
+import { RateLimiter, MINUTE } from '@convex-dev/rate-limiter';
+import { components } from './_generated/api';
+import { internalMutation, mutation, query } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import { perms as permsV } from './schema';
 import { ALL_EDIT, fail, isAdmin, requireMember } from './lib/access';
@@ -16,7 +18,101 @@ function newKey() {
   return 'atlas_' + b64;
 }
 
-/** Make a key for a device. The key is returned once and never stored. */
+const limiter = new RateLimiter(components.rateLimiter, {
+  redeemPairing: { kind: 'token bucket', rate: 20, period: MINUTE, capacity: 20 },
+});
+
+const PAIR_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+const PAIR_TTL = 15 * MINUTE;
+
+/** Start connecting a device: a one-time code for the setup command. The
+ *  device trades it for a key, so no key is ever copied by hand. */
+export const startPairing = mutation({
+  args: { workspaceId: v.id('workspaces'), label: v.string(), perms: v.optional(permsV) },
+  returns: v.object({ pairingId: v.id('pairings'), code: v.string() }),
+  handler: async (ctx, { workspaceId, label, perms }) => {
+    const me = await requireMember(ctx, workspaceId);
+    if (!isAdmin(me)) fail('forbidden', 'Only an owner or admin can connect devices');
+    const name = label.trim().slice(0, 60);
+    if (!name) fail('bad_request', 'Name the device');
+    const bytes = new Uint8Array(14);
+    crypto.getRandomValues(bytes);
+    const code = [...bytes].map((b) => PAIR_ALPHABET[b % PAIR_ALPHABET.length]).join('');
+    const pairingId = await ctx.db.insert('pairings', {
+      workspaceId,
+      label: name,
+      perms: perms ?? ALL_EDIT,
+      codeHash: await sha256(code),
+      expiresAt: Date.now() + PAIR_TTL,
+      createdBy: me._id,
+    });
+    return { pairingId, code };
+  },
+});
+
+/** The setup page watches this to show the device arriving. */
+export const pairing = query({
+  args: { pairingId: v.id('pairings') },
+  returns: v.union(
+    v.null(),
+    v.object({
+      state: v.union(v.literal('waiting'), v.literal('connected'), v.literal('expired')),
+      device: v.optional(v.string()),
+      found: v.array(v.object({ name: v.string(), ready: v.boolean(), note: v.optional(v.string()) })),
+    }),
+  ),
+  handler: async (ctx, { pairingId }) => {
+    const p = await ctx.db.get('pairings', pairingId);
+    if (!p) return null;
+    const me = await requireMember(ctx, p.workspaceId);
+    if (p.createdBy !== me._id && !isAdmin(me)) return null;
+    const state = p.keyId ? ('connected' as const) : p.expiresAt < Date.now() ? ('expired' as const) : ('waiting' as const);
+    return { state, device: p.device, found: p.found ?? [] };
+  },
+});
+
+/** The device side of pairing, called from POST /api/pair. */
+export const redeemPairing = internalMutation({
+  args: {
+    code: v.string(),
+    device: v.string(),
+    found: v.array(v.object({ name: v.string(), ready: v.boolean(), note: v.optional(v.string()) })),
+  },
+  returns: v.union(v.object({ ok: v.literal(true), key: v.string(), workspace: v.string() }), v.object({ ok: v.literal(false), error: v.string() })),
+  handler: async (ctx, { code, device, found }) => {
+    // Returned, not thrown, so the rate-limit count sticks.
+    const limit = await limiter.limit(ctx, 'redeemPairing');
+    if (!limit.ok) return { ok: false as const, error: 'Too many tries; wait a minute' };
+    const codeHash = await sha256(code.trim().toUpperCase());
+    const p = await ctx.db.query('pairings').withIndex('by_codeHash', (q) => q.eq('codeHash', codeHash)).unique();
+    if (!p || p.keyId || p.expiresAt < Date.now()) return { ok: false as const, error: 'That code is used or expired. Make a new one in Atlas: Agents → Connect a device.' };
+    const key = newKey();
+    const keyId = await ctx.db.insert('apiKeys', {
+      workspaceId: p.workspaceId,
+      label: p.label,
+      tokenHash: await sha256(key),
+      hint: key.slice(-4),
+      perms: p.perms,
+      createdBy: p.createdBy,
+      revoked: false,
+    });
+    await ctx.db.patch('pairings', p._id, { keyId, device: device.slice(0, 60), found: found.slice(0, 10) });
+    // Setting a device up again takes over its agents, and the named agents
+    // that run as them, so history and mentions carry on.
+    const agents = await ctx.db
+      .query('members')
+      .withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', p.workspaceId).eq('kind', 'agent'))
+      .take(500);
+    const hosts = agents.filter((m) => !m.removed && m.agent?.keyId && !m.agent.hostId && m.name.endsWith(`@${device}`));
+    for (const m of [...hosts, ...agents.filter((m) => hosts.some((h) => h._id === m.agent?.hostId))]) {
+      await ctx.db.patch('members', m._id, { agent: { ...m.agent!, keyId } });
+    }
+    const workspace = await ctx.db.get('workspaces', p.workspaceId);
+    return { ok: true as const, key, workspace: workspace?.name ?? 'Atlas' };
+  },
+});
+
+/** Make a key for a device by hand. The key is returned once and never stored. */
 export const create = mutation({
   args: { workspaceId: v.id('workspaces'), label: v.string(), perms: v.optional(permsV) },
   returns: v.object({ id: v.id('apiKeys'), key: v.string() }),

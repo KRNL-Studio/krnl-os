@@ -1,13 +1,12 @@
 import type { MutationCtx } from '../_generated/server';
 import type { Doc, Id } from '../_generated/dataModel';
-import { internal } from '../_generated/api';
 import { atLeast, permsFor } from './access';
 import { plain } from './mentions';
 import { summon } from '../runs';
 
 /** An agent was mentioned or given an issue. Put it to work:
- *  - a cloud agent is scheduled to think and answer in place;
- *  - a local agent whose device runs a runner gets a queued run;
+ *  - if its device runs a runner (for a named agent, the device of the agent
+ *    it runs as), it gets a queued run;
  *  - otherwise the inbox item is the hand-off, read at its next check-in.
  *  Only people who may use agents here can set one going. */
 export async function onAgentAddressed(
@@ -28,19 +27,8 @@ export async function onAgentAddressed(
   const projectId = a.channel?.projectId ?? issue?.projectId;
   if (!atLeast((await permsFor(ctx, a.by, projectId)).agents, 'edit')) return;
 
-  if (a.agent.agent?.runtime === 'cloud') {
-    await ctx.scheduler.runAfter(0, internal.cloud.respond, {
-      agentId: a.agent._id,
-      byId: a.by._id,
-      channelId: a.channel?._id,
-      rootId: a.rootId,
-      messageId: a.messageId,
-      issueId: a.issueId,
-    });
-    return;
-  }
-
-  const status = await ctx.db.query('agentStatus').withIndex('by_memberId', (q) => q.eq('memberId', a.agent._id)).unique();
+  const runsOn = a.agent.agent?.hostId ?? a.agent._id;
+  const status = await ctx.db.query('agentStatus').withIndex('by_memberId', (q) => q.eq('memberId', runsOn)).unique();
   if (!status?.runner) return;
 
   // One live run per agent per conversation: a second mention adds to the thread, not the queue.

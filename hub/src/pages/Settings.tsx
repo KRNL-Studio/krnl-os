@@ -26,7 +26,7 @@ const TABS = [
   { key: 'general', label: 'General' },
   { key: 'members', label: 'Members & access' },
   { key: 'codes', label: 'Room codes', admin: true },
-  { key: 'agents', label: 'Agents & keys', admin: true },
+  { key: 'agents', label: 'Devices', admin: true },
 ];
 
 export function Settings() {
@@ -325,56 +325,9 @@ function describePerms(p: Perms) {
 function AgentKeys() {
   const w = useWorkspace();
   const keys = useQuery(api.keys.list, { workspaceId: w.workspace._id });
-  const secrets = useQuery(api.secrets.list, { workspaceId: w.workspace._id });
   const revoke = useMutation(api.keys.revoke);
-  const setSecret = useMutation(api.secrets.set);
-  const [draft, setDraft] = useState<Record<string, string>>({});
-  const providers = [
-    { id: 'anthropic' as const, label: 'Anthropic', hint: 'sk-ant-…' },
-    { id: 'openai' as const, label: 'OpenAI', hint: 'sk-…' },
-  ];
   return (
     <>
-      <Section title="Model keys" desc="Cloud agents think with these. Each is encrypted before it is stored and never shown again; only its last four characters are.">
-        <div className="space-y-3">
-          {providers.map((p) => {
-            const have = secrets?.find((x) => x.provider === p.id);
-            return (
-              <form
-                key={p.id}
-                className="flex flex-wrap items-center gap-2"
-                onSubmit={async (e) => {
-                  e.preventDefault();
-                  try {
-                    await setSecret({ workspaceId: w.workspace._id, provider: p.id, key: draft[p.id] ?? '' });
-                    setDraft((d) => ({ ...d, [p.id]: '' }));
-                    toast.success(`${p.label} key saved`);
-                  } catch (err) {
-                    toast.error(errorText(err));
-                  }
-                }}
-              >
-                <Label htmlFor={`secret-${p.id}`} className="w-24">{p.label}</Label>
-                <Input
-                  id={`secret-${p.id}`}
-                  type="password"
-                  autoComplete="off"
-                  className="w-72"
-                  placeholder={have ? `Saved · ends in ${have.hint}` : p.hint}
-                  value={draft[p.id] ?? ''}
-                  onChange={(e) => setDraft((d) => ({ ...d, [p.id]: e.target.value }))}
-                />
-                <Button type="submit" variant="outline" size="sm" disabled={!draft[p.id]?.trim()}>{have ? 'Replace' : 'Save'}</Button>
-                {have && (
-                  <Button type="button" variant="ghost" size="sm" onClick={() => void setSecret({ workspaceId: w.workspace._id, provider: p.id, key: null }).then(() => toast.success('Removed'))}>
-                    Remove
-                  </Button>
-                )}
-              </form>
-            );
-          })}
-        </div>
-      </Section>
       <Section title="Device keys" desc="Each device's agents use its key. Revoking one cuts every agent on that device off at once.">
         <ul className="divide-y rounded-lg border">
           {keys?.map((k) => (

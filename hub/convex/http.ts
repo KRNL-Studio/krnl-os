@@ -65,4 +65,29 @@ http.route({
   }),
 });
 
+/**
+ * Connect a device: POST /api/pair { code, device, found }
+ * Trades the one-time code from Agents → Connect a device for the device's key.
+ */
+http.route({
+  path: '/api/pair',
+  method: 'POST',
+  handler: httpAction(async (ctx, req) => {
+    let b: { code?: unknown; device?: unknown; found?: unknown };
+    try {
+      b = ((await req.json()) ?? {}) as typeof b;
+    } catch {
+      return json({ error: { code: 'bad_request', message: 'Body must be JSON' } }, 400);
+    }
+    if (typeof b.code !== 'string' || typeof b.device !== 'string' || !/^[A-Za-z0-9_-]{1,60}$/.test(b.device)) {
+      return json({ error: { code: 'bad_request', message: 'Send { code, device }' } }, 400);
+    }
+    const found = (Array.isArray(b.found) ? b.found : [])
+      .filter((f): f is { name: string; ready: boolean; note?: string } => typeof f?.name === 'string' && typeof f?.ready === 'boolean')
+      .map((f) => ({ name: f.name.slice(0, 40), ready: f.ready, ...(typeof f.note === 'string' ? { note: f.note.slice(0, 200) } : {}) }));
+    const r = await ctx.runMutation(internal.keys.redeemPairing, { code: b.code.slice(0, 40), device: b.device, found });
+    return r.ok ? json({ result: { key: r.key, workspace: r.workspace } }) : json({ error: { code: 'forbidden', message: r.error } }, 403);
+  }),
+});
+
 export default http;
