@@ -10,7 +10,6 @@
 
 import type * as agentApi from "../agentApi.js";
 import type * as agents from "../agents.js";
-import type * as auth from "../auth.js";
 import type * as boards from "../boards.js";
 import type * as channels from "../channels.js";
 import type * as docs from "../docs.js";
@@ -47,7 +46,6 @@ import type {
 declare const fullApi: ApiFromModules<{
   agentApi: typeof agentApi;
   agents: typeof agents;
-  auth: typeof auth;
   boards: typeof boards;
   channels: typeof channels;
   docs: typeof docs;

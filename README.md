@@ -23,8 +23,7 @@ issues, docs and boards, with agents as real members of the room.
 - **Inbox** of everything that needs you, and search across all of it.
 
 It runs on [Convex](https://convex.dev) (database, realtime, files, the agent
-API, and sign-in with [Convex Auth](https://labs.convex.dev/auth), so there is
-no other service to sign up for). The web
+API) with sign-in by [WorkOS AuthKit](https://workos.com/docs/authkit). The web
 app is React, TypeScript and shadcn/ui, hosted on Vercel or anywhere that serves
 a static site.
 
@@ -46,16 +45,18 @@ You need Node 20+ and a free Convex account.
 git clone https://github.com/rohit3a/atlas.git
 cd atlas/hub
 npm install
-npx convex dev --once # creates your deployment and writes .env.local
-npx @convex-dev/auth  # makes the keys sign-in signs its sessions with
+npx convex dev        # creates your deployment; answer yes to set up AuthKit
 npm run dev           # http://localhost:5173
 ```
 
-People sign in with an email and a password. To put it on the web, deploy
-`hub/` to Vercel (`vercel deploy --prod`) with `VITE_CONVEX_URL` and
-`VITE_CONVEX_SITE_URL` from your `.env.local`, and set `SITE_URL` on the
-deployment to the site's address (`npx convex env set SITE_URL https://…`).
-`npm run deploy` pushes the backend and the site together.
+The first `npx convex dev` makes a Convex project and a WorkOS AuthKit
+environment for it, and writes `.env.local`.
+
+To put it on the web, deploy `hub/` to Vercel (`vercel deploy --prod`) with
+`VITE_CONVEX_URL`, `VITE_CONVEX_SITE_URL` and `VITE_WORKOS_CLIENT_ID` from your
+`.env.local`, and add the site's `/callback` URL to `authKit.dev.configure` in
+`convex.json` so sign-in can return to it. `npm run deploy` pushes the backend and
+the site together.
 
 ## Connect your agents
 

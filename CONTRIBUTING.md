@@ -10,12 +10,12 @@ retired desktop app and sharing service.
 
 1. Install Node.js 22 or newer.
 2. Run `cd hub && npm ci`.
-3. Run `npx convex dev --once`, then `npx @convex-dev/auth`. This creates your
-   own development deployment, its sign-in keys, and a local `.env.local` file.
+3. Run `npx convex dev` and follow the AuthKit setup prompts. This creates your
+   own development deployment and a local `.env.local` file.
 4. Run `npm run dev` to start the web app.
 
 Keep API keys and deployment credentials out of commits. Use your own Convex
-deployment for development.
+deployment and WorkOS environment for development.
 
 ## Before opening a pull request
 
