@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useAuthActions } from '@convex-dev/auth/react';
-import { useParams } from 'react-router';
+import { Link, useParams, useSearchParams } from 'react-router';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
@@ -11,7 +11,8 @@ import { Logo } from '@/shell/Logo';
 export function SignIn({ joining = false }: { joining?: boolean }) {
   const { signIn } = useAuthActions();
   const { code } = useParams();
-  const [flow, setFlow] = useState<'signIn' | 'signUp'>(joining ? 'signUp' : 'signIn');
+  const [search] = useSearchParams();
+  const [flow, setFlow] = useState<'signIn' | 'signUp'>(joining || search.get('mode') === 'signup' ? 'signUp' : 'signIn');
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const signingUp = flow === 'signUp';
@@ -19,7 +20,9 @@ export function SignIn({ joining = false }: { joining?: boolean }) {
   return (
     <main className="flex min-h-dvh flex-col items-center justify-center px-4">
       <div className="w-full max-w-sm">
-        <Logo className="mx-auto mb-8 size-10" />
+        <Link to="/" aria-label="Atlas home" className="mx-auto mb-8 block w-fit">
+          <Logo className="size-10" />
+        </Link>
         <h1 className="text-center text-2xl font-semibold tracking-tight">
           {joining ? 'Sign in to enter the room' : 'Atlas'}
         </h1>

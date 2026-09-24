@@ -3,6 +3,7 @@ import { Authenticated, AuthLoading, Unauthenticated, useConvexAuth, useMutation
 import { Navigate, Route, Routes } from 'react-router';
 import { api } from '../../convex/_generated/api';
 import { SignIn } from '@/pages/SignIn';
+import { Landing } from '@/pages/Landing';
 import { Loading } from '@/shell/Loading';
 import { takePendingCode } from '@/lib/pending';
 
@@ -24,6 +25,7 @@ export function App() {
       </AuthLoading>
       <Unauthenticated>
         <Routes>
+          <Route path="/" element={<Landing />} />
           <Route path="/join/:code?" element={<SignIn joining />} />
           <Route path="*" element={<SignIn />} />
         </Routes>
@@ -51,6 +53,7 @@ function SignedIn() {
   return (
     <Suspense fallback={<Loading />}><Routes>
       <Route path="/" element={<Home />} />
+      <Route path="/signin" element={<Navigate to="/" replace />} />
       <Route path="/welcome" element={<Welcome />} />
       <Route path="/join/:code?" element={<Join />} />
       <Route path="/w/:workspaceId" element={<Shell />}>
