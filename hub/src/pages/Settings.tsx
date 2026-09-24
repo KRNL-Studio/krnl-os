@@ -174,6 +174,9 @@ function AccessDialog({ row, onClose }: { row: Row; onClose: () => void }) {
   const grantFor = (r: string) => row.grants.find((g) => (r === 'workspace' ? !g.projectId : g.projectId === r));
   const [perms, setPerms] = useState<Perms | null>(grantFor('workspace')?.perms ?? null);
   const elevated = role === 'owner' || role === 'admin';
+  const isAgent = row.member.kind === 'agent';
+  const keys = useQuery(api.keys.list, isAgent ? { workspaceId: w.workspace._id } : 'skip');
+  const deviceKey = keys?.find((k) => k.agents.includes(row.member.name));
 
   const pickRoom = (r: string) => {
     setRoom(r);
@@ -194,10 +197,19 @@ function AccessDialog({ row, onClose }: { row: Row; onClose: () => void }) {
       <DialogContent className="sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>{row.member.name}</DialogTitle>
-          <DialogDescription>Role sets the baseline. Access decides what they reach in each room.</DialogDescription>
+          <DialogDescription>
+            {isAgent
+              ? 'Decide what this agent reaches in each room.'
+              : 'Role sets the baseline. Access decides what they reach in each room.'}
+          </DialogDescription>
         </DialogHeader>
         <div className="space-y-6 py-2">
-          <div className="flex items-center justify-between gap-3">
+          {isAgent && deviceKey && (
+            <p className="rounded-md bg-muted px-3 py-2 text-sm text-muted-foreground">
+              Never more than its device, {deviceKey.label}, allows: {describePerms(deviceKey.perms)}.
+            </p>
+          )}
+          <div className={isAgent ? 'hidden' : 'flex items-center justify-between gap-3'}>
             <Label htmlFor="member-role">Role</Label>
             <div className="flex items-center gap-2">
               <NativeSelect

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { NavLink, Outlet, useLocation, useNavigate, useParams } from 'react-router';
-import { useAuth } from '@workos-inc/authkit-react';
+import { useAuthActions } from '@convex-dev/auth/react';
 import { useTheme } from '@/lib/theme';
 import {
   Bot,
@@ -310,14 +310,15 @@ function WorkspaceSwitcher({ data }: { data: WorkspaceData }) {
 }
 
 function UserMenu({ data }: { data: WorkspaceData }) {
-  const { signOut, user } = useAuth();
+  const { signOut } = useAuthActions();
+  const user = useQuery(api.users.me);
   const { theme, setTheme } = useTheme();
   const navigate = useNavigate();
   const base = `/w/${data.workspace._id}`;
   return (
     <DropdownMenu>
       <DropdownMenuTrigger render={<SidebarMenuButton size="lg" aria-label="Your account and settings" />}>
-        <Avatar name={data.me.name} url={user?.profilePictureUrl ?? undefined} size={28} />
+        <Avatar name={data.me.name} url={user?.avatarUrl ?? undefined} size={28} />
         <span className="flex min-w-0 flex-1 flex-col text-left leading-tight">
           <span className="truncate text-sm font-medium">{data.me.name}</span>
           <span className="truncate text-xs text-muted-foreground capitalize">{data.me.role}</span>
@@ -337,7 +338,7 @@ function UserMenu({ data }: { data: WorkspaceData }) {
           </DropdownMenuRadioGroup>
         </DropdownMenuGroup>
         <DropdownMenuSeparator />
-        <DropdownMenuItem onClick={() => signOut()}>
+        <DropdownMenuItem onClick={() => void signOut()}>
           <LogOut aria-hidden /> Sign out
         </DropdownMenuItem>
       </DropdownMenuContent>

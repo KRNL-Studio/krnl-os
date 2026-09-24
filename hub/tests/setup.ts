@@ -13,10 +13,9 @@ export function setup() {
   return t;
 }
 
-/** A signed-in user with a provisioned row. */
+/** A signed-in user: a row as Convex Auth makes at sign-up, and a session token
+ *  whose subject is "<userId>|<sessionId>". */
 export async function signIn(t: ReturnType<typeof setup>, name: string) {
-  const as = t.withIdentity({ name, email: `${name.toLowerCase()}@example.com`, tokenIdentifier: `test|${name}`, subject: name });
-  const { api } = await import('../convex/_generated/api');
-  await as.mutation(api.users.ensure, {});
-  return as;
+  const userId = await t.run((ctx) => ctx.db.insert('users', { name, email: `${name.toLowerCase()}@example.com` }));
+  return t.withIdentity({ name, subject: `${userId}|session-${name}` });
 }

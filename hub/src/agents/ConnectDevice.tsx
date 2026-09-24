@@ -48,9 +48,14 @@ export function ConnectDevice({ onClose }: { onClose: () => void }) {
   const [perms, setPerms] = useState<Perms>(PRESETS[0].perms);
   const [pairing, setPairing] = useState<{ id: Id<'pairings'>; code: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [os, setOs] = useState<'unix' | 'windows'>(/Windows/i.test(navigator.userAgent) ? 'windows' : 'unix');
   const status = useQuery(api.keys.pairing, pairing ? { pairingId: pairing.id } : 'skip');
   const origin = window.location.origin;
-  const command = pairing ? `curl -fsSL ${origin}/agent/setup.sh | sh -s -- ${origin} ${SITE} ${pairing.code}` : '';
+  const command = !pairing
+    ? ''
+    : os === 'windows'
+      ? `& ([scriptblock]::Create((irm ${origin}/agent/setup.ps1))) ${origin} ${SITE} ${pairing.code}`
+      : `curl -fsSL ${origin}/agent/setup.sh | sh -s -- ${origin} ${SITE} ${pairing.code}`;
   const connected = status?.state === 'connected';
 
   return (
@@ -75,6 +80,18 @@ export function ConnectDevice({ onClose }: { onClose: () => void }) {
           </div>
         ) : (
           <div className="space-y-4 py-2">
+            <div className="flex gap-1" role="group" aria-label="Device's system">
+              {(
+                [
+                  ['unix', 'macOS or Linux'],
+                  ['windows', 'Windows (PowerShell)'],
+                ] as const
+              ).map(([k, label]) => (
+                <Button key={k} size="xs" variant={os === k ? 'secondary' : 'ghost'} aria-pressed={os === k} onClick={() => setOs(k)}>
+                  {label}
+                </Button>
+              ))}
+            </div>
             <Copyable text={command} label="setup command" />
             {!status || status.state === 'waiting' ? (
               <p className="flex items-center gap-2 text-sm text-muted-foreground" role="status">

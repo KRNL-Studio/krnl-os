@@ -3,8 +3,10 @@ import { ConvexError } from 'convex/values';
 import { httpAction } from './_generated/server';
 import { internal } from './_generated/api';
 import { sha256 } from './keys';
+import { auth } from './auth';
 
 const http = httpRouter();
+auth.addHttpRoutes(http);
 
 const STATUS: Record<string, number> = {
   bad_request: 400,

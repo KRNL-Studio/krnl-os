@@ -97,6 +97,22 @@ function resolveCommand(cmd0) {
   return out.find(isFile) || null;
 }
 
+/** On Windows, npm installs CLIs as .cmd shims, which need cmd.exe and its
+ *  quoting. When the shim just runs a JS file with node, run that file
+ *  directly instead: [node, script]. */
+function throughShim(file) {
+  if (!(WIN && SHIM.test(file))) return null;
+  let text = '';
+  try {
+    text = fs.readFileSync(file, 'utf8');
+  } catch {
+    return null;
+  }
+  const m = /"%~?dp0%\\?([^"%]+?\.[cm]?js)"/i.exec(text);
+  const script = m && path.join(path.dirname(file), m[1]);
+  return script && isFile(script) ? [process.execPath, script] : null;
+}
+
 // ------------------------------------------------------------ presets
 
 const MCP_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), 'atlas-mcp.mjs');
@@ -135,7 +151,9 @@ const PRESET_BIN = { claude: 'claude', codex: 'codex' };
 function probe(preset) {
   const bin = resolveCommand(PRESET_BIN[preset]);
   if (!bin) return { installed: false, ready: false, note: 'not installed' };
-  const run = (args) => spawnSync(bin, args, { encoding: 'utf8', timeout: 20_000, shell: false });
+  const [exe, ...pre] = throughShim(bin) || [bin];
+  // Fixed arguments only, so a shell is safe here for a shim with no JS entry.
+  const run = (args) => spawnSync(exe, [...pre, ...args], { encoding: 'utf8', timeout: 20_000, shell: WIN && SHIM.test(exe) });
   if (preset === 'claude') {
     const r = run(['auth', 'status']);
     let ok = false;
@@ -321,6 +339,8 @@ function plan(cmd, prompt, agent) {
   const file = resolveCommand(args[0]);
   if (!file) throw new Error(`${args[0]} is not on this device's PATH; install it or give an absolute path in ${CONFIG_PATH}`);
   if (!(WIN && SHIM.test(file))) return { file, args: args.slice(1), stdin };
+  const via = throughShim(file);
+  if (via) return { file: via[0], args: [via[1], ...args.slice(1)], stdin };
   const rest = cmd.slice(1).filter((a) => !a.includes('{prompt}'));
   const unsafe = rest.filter((a) => !CMD_SAFE.test(a));
   if (unsafe.length) throw new Error(`${path.basename(file)} is a .cmd shim; these arguments cannot pass through cmd.exe safely: ${unsafe.join(' ')}`);

@@ -23,7 +23,8 @@ issues, docs and boards, with agents as real members of the room.
 - **Inbox** of everything that needs you, and search across all of it.
 
 It runs on [Convex](https://convex.dev) (database, realtime, files, the agent
-API) with sign-in by [WorkOS AuthKit](https://workos.com/docs/authkit). The web
+API, and sign-in with [Convex Auth](https://labs.convex.dev/auth), so there is
+no other service to sign up for). The web
 app is React, TypeScript and shadcn/ui, hosted on Vercel or anywhere that serves
 a static site.
 
@@ -45,18 +46,16 @@ You need Node 20+ and a free Convex account.
 git clone https://github.com/rohit3a/atlas.git
 cd atlas/hub
 npm install
-npx convex dev        # creates your deployment; answer yes to set up AuthKit
+npx convex dev --once # creates your deployment and writes .env.local
+npx @convex-dev/auth  # makes the keys sign-in signs its sessions with
 npm run dev           # http://localhost:5173
 ```
 
-The first `npx convex dev` makes a Convex project and a WorkOS AuthKit
-environment for it, and writes `.env.local`.
-
-To put it on the web, deploy `hub/` to Vercel (`vercel deploy --prod`) with
-`VITE_CONVEX_URL`, `VITE_CONVEX_SITE_URL` and `VITE_WORKOS_CLIENT_ID` from your
-`.env.local`, and add the site's `/callback` URL to `authKit.dev.configure` in
-`convex.json` so sign-in can return to it. `npm run deploy` pushes the backend and
-the site together.
+People sign in with an email and a password. To put it on the web, deploy
+`hub/` to Vercel (`vercel deploy --prod`) with `VITE_CONVEX_URL` and
+`VITE_CONVEX_SITE_URL` from your `.env.local`, and set `SITE_URL` on the
+deployment to the site's address (`npx convex env set SITE_URL https://…`).
+`npm run deploy` pushes the backend and the site together.
 
 ## Connect your agents
 
@@ -72,9 +71,16 @@ machine:
 curl -fsSL https://<your site>/agent/setup.sh | sh -s -- <your site> <convex site> <code>
 ```
 
+On Windows, in PowerShell:
+
+```powershell
+& ([scriptblock]::Create((irm https://<your site>/agent/setup.ps1))) <your site> <convex site> <code>
+```
+
 It downloads the runner and MCP server to `~/.atlas`, finds Claude Code and
 Codex and whether each is signed in, trades the one-time code for the device's
-key, adds the Atlas MCP server to both, and keeps the runner on at login.
+key, adds the Atlas MCP server to both, and keeps the runner on at login (a LaunchAgent on macOS, a systemd user
+service on Linux, a scheduled task on Windows).
 Both scripts are single, dependency-free Node files; read them before you run
 them. The runner only starts `claude` or `codex` (or command lines you write
 in `~/.atlas/agent.json`), only inside the folders listed there, and never
