@@ -146,10 +146,10 @@ function AppSidebar({ data }: { data: WorkspaceData }) {
         <SidebarGroup>
           <SidebarGroupContent>
             <SidebarMenu>
-              <NavItem to={`${base}/inbox`} icon={InboxIcon} label="Inbox" badge={inboxCount || undefined} />
-              <NavItem to={`${base}/my-issues`} icon={CircleDot} label="My issues" />
-              {general && <NavItem to={`${base}/chat/${general._id}`} icon={Hash} label="general" />}
-              {atLeast(data.perms.agents, 'view') && <NavItem to={`${base}/agents`} icon={Bot} label="Agents" />}
+              <NavItem to={`${base}/inbox`} icon={InboxIcon} tone="text-room-inbox!" label="Inbox" badge={inboxCount || undefined} />
+              <NavItem to={`${base}/my-issues`} icon={CircleDot} tone="text-room-issues!" label="My issues" />
+              {general && <NavItem to={`${base}/chat/${general._id}`} icon={Hash} tone="text-room-chat!" label="general" />}
+              {atLeast(data.perms.agents, 'view') && <NavItem to={`${base}/agents`} icon={Bot} tone="text-room-agents!" label="Agents" />}
             </SidebarMenu>
           </SidebarGroupContent>
         </SidebarGroup>
@@ -197,13 +197,13 @@ function AppSidebar({ data }: { data: WorkspaceData }) {
   );
 }
 
-function NavItem({ to, icon: Icon, label, badge }: { to: string; icon: typeof InboxIcon; label: string; badge?: number }) {
+function NavItem({ to, icon: Icon, tone, label, badge }: { to: string; icon: typeof InboxIcon; tone: string; label: string; badge?: number }) {
   const { pathname } = useLocation();
   const active = pathname === to || pathname.startsWith(to + '/');
   return (
     <SidebarMenuItem>
       <SidebarMenuButton isActive={active} render={<NavLink to={to} />}>
-        <Icon aria-hidden />
+        <Icon className={tone} aria-hidden />
         <span>{label}</span>
       </SidebarMenuButton>
       {badge ? <SidebarMenuBadge aria-label={`${badge} unread`}>{badge}</SidebarMenuBadge> : null}
@@ -228,11 +228,11 @@ function ProjectItem({
     if (here) setOpen(true);
   }, [here]);
   const tabs = [
-    { key: 'overview', label: 'Overview', icon: LayoutDashboard, show: true, to: root },
-    { key: 'chat', label: 'Chat', icon: Hash, show: perms.chat !== 'none', to: `${root}/chat` },
-    { key: 'issues', label: 'Issues', icon: CircleDot, show: perms.issues !== 'none', to: `${root}/issues` },
-    { key: 'docs', label: 'Docs', icon: FileText, show: perms.docs !== 'none', to: `${root}/docs` },
-    { key: 'boards', label: 'Boards', icon: Waypoints, show: perms.boards !== 'none', to: `${root}/boards` },
+    { key: 'overview', label: 'Overview', icon: LayoutDashboard, tone: 'text-primary!', show: true, to: root },
+    { key: 'chat', label: 'Chat', icon: Hash, tone: 'text-room-chat!', show: perms.chat !== 'none', to: `${root}/chat` },
+    { key: 'issues', label: 'Issues', icon: CircleDot, tone: 'text-room-issues!', show: perms.issues !== 'none', to: `${root}/issues` },
+    { key: 'docs', label: 'Docs', icon: FileText, tone: 'text-room-docs!', show: perms.docs !== 'none', to: `${root}/docs` },
+    { key: 'boards', label: 'Boards', icon: Waypoints, tone: 'text-room-boards!', show: perms.boards !== 'none', to: `${root}/boards` },
   ];
   return (
     <Collapsible open={open} onOpenChange={setOpen} render={<SidebarMenuItem />}>
@@ -251,7 +251,7 @@ function ProjectItem({
                   isActive={t.key === 'overview' ? pathname === root : pathname.startsWith(t.to)}
                   render={<NavLink to={t.to} end={t.key === 'overview'} />}
                 >
-                  <t.icon aria-hidden />
+                  <t.icon className={t.tone} aria-hidden />
                   <span>{t.label}</span>
                 </SidebarMenuSubButton>
               </SidebarMenuSubItem>

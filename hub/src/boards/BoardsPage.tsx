@@ -9,6 +9,7 @@ import { Button } from '@/components/ui/button';
 import { Empty, PageHeader } from '@/shell/PageHeader';
 import { useProject, useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
+import { cn } from '@/lib/utils';
 
 export function BoardsPage() {
   const { projectId } = useParams();
@@ -69,8 +70,8 @@ export function BoardsPage() {
   );
 }
 
-function BoardThumbnail({ cards }: { cards: { x: number; y: number; w: number; h: number; label: string }[] }) {
-  if (!cards.length) return <div className="thumb-dots mb-3 flex h-32 items-center justify-center rounded-lg"><Waypoints className="size-8 text-muted-foreground/60" aria-hidden /></div>;
+export function BoardThumbnail({ cards, className = 'mb-3 h-32' }: { cards: { x: number; y: number; w: number; h: number; label: string }[]; className?: string }) {
+  if (!cards.length) return <div className={cn('thumb-dots flex items-center justify-center rounded-lg', className)}><Waypoints className="size-8 text-muted-foreground/60" aria-hidden /></div>;
   const minX = Math.min(...cards.map((c) => c.x));
   const minY = Math.min(...cards.map((c) => c.y));
   const maxX = Math.max(...cards.map((c) => c.x + c.w));
@@ -78,7 +79,7 @@ function BoardThumbnail({ cards }: { cards: { x: number; y: number; w: number; h
   const width = Math.max(500, maxX - minX + 120);
   const height = Math.max(240, maxY - minY + 100);
   return (
-    <svg className="thumb-dots mb-3 h-32 w-full rounded-lg" viewBox={`${minX - 60} ${minY - 50} ${width} ${height}`} preserveAspectRatio="xMidYMid meet" role="img" aria-label="Board card preview">
+    <svg className={cn('thumb-dots w-full rounded-lg', className)} viewBox={`${minX - 60} ${minY - 50} ${width} ${height}`} preserveAspectRatio="xMidYMid meet" role="img" aria-label="Board card preview">
       {cards.map((card, i) => (
         <g key={i}>
           <rect x={card.x} y={card.y} width={card.w} height={card.h} rx="14" fill="var(--card)" stroke="var(--border)" strokeWidth="3" />

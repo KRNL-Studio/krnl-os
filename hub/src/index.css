@@ -203,6 +203,7 @@
 
 /* The doc editor sits on the page, not in a box. */
 .bn-container .bn-editor { background: transparent; }
+.bn-container [data-content-type='heading'] { font-family: var(--font-display); letter-spacing: -0.02em; }
 .bn-container { --bn-colors-editor-background: transparent; }
 
 /* The content panel: full screen on a phone, a raised card beside the sidebar
@@ -226,11 +227,9 @@
 
 /* Behind sign in, welcome and join: a faded grid and a soft glow. */
 .auth-bg {
-  background:
-    radial-gradient(ellipse 50% 40% at 50% 38%, var(--glow), transparent 70%),
-    linear-gradient(to right, color-mix(in oklch, var(--foreground) 6%, transparent) 1px, transparent 1px) 0 0 / 48px 48px,
-    linear-gradient(to bottom, color-mix(in oklch, var(--foreground) 6%, transparent) 1px, transparent 1px) 0 0 / 48px 48px;
-  mask-image: radial-gradient(ellipse 70% 70% at 50% 45%, black 20%, transparent 80%);
+  background-image: radial-gradient(color-mix(in oklch, var(--foreground) 11%, transparent) 1px, transparent 1px);
+  background-size: 22px 22px;
+  mask-image: radial-gradient(ellipse 65% 65% at 50% 45%, black 25%, transparent 78%);
 }
 
 /* A board thumbnail's canvas. */

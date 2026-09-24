@@ -37,14 +37,14 @@ export function Settings() {
     <>
       <PageHeader title="Settings" />
       <div className="mx-auto flex w-full max-w-5xl flex-col gap-6 px-4 py-6 md:flex-row">
-        <nav aria-label="Settings sections" className="flex shrink-0 gap-1 md:w-48 md:flex-col">
+        <nav aria-label="Settings sections" className="-mx-4 flex shrink-0 gap-1 overflow-x-auto px-4 [scrollbar-width:none] md:mx-0 md:w-48 md:flex-col md:overflow-visible md:px-0">
           {TABS.filter((t) => !t.admin || isAdmin(w)).map((t) => (
             <NavLink
               key={t.key}
               to={t.key === 'general' ? base : `${base}/${t.key}`}
               end
               className={({ isActive }) =>
-                cn('rounded-md px-3 py-1.5 text-sm hover:bg-muted', (isActive || (t.key === 'general' && tab === 'general')) && 'bg-muted font-medium')
+                cn('shrink-0 rounded-md px-3 py-1.5 text-sm whitespace-nowrap hover:bg-muted', (isActive || (t.key === 'general' && tab === 'general')) && 'bg-muted font-medium')
               }
             >
               {t.label}

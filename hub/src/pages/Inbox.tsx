@@ -14,6 +14,11 @@ import { cn } from '@/lib/utils';
 
 type Item = FunctionReturnType<typeof api.inbox.list>[number];
 
+function greeting() {
+  const h = new Date().getHours();
+  return h < 5 ? 'Up late' : h < 12 ? 'Good morning' : h < 18 ? 'Good afternoon' : 'Good evening';
+}
+
 const KIND = {
   mention: { icon: AtSign, label: 'Mentioned you' },
   reply: { icon: Reply, label: 'Replied' },
@@ -40,6 +45,14 @@ export function Inbox() {
         )}
       </PageHeader>
       <div className="mx-auto w-full max-w-3xl px-3 py-4">
+        <div className="animate-rise px-1 pt-3 pb-5 sm:pt-5">
+          <h2 className="font-display text-[1.75rem] leading-tight font-bold tracking-[-0.03em]">
+            {greeting()}, <span className="font-serif font-normal tracking-normal italic">{w.me.name.split(' ')[0]}</span>
+          </h2>
+          <p className="mt-1 text-sm text-muted-foreground">
+            {items === undefined ? '\u00a0' : unread ? `${unread} unread ${unread === 1 ? 'item is' : 'items are'} waiting for you.` : 'You are all caught up.'}
+          </p>
+        </div>
         <Tabs value={tab} onValueChange={(v) => setTab(v as 'open' | 'done')}>
           <TabsList>
             <TabsTrigger value="open">Open</TabsTrigger>

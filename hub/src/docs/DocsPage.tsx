@@ -37,8 +37,11 @@ export function DocsPage() {
           <span className="min-w-0 flex-1">
             <span className="block truncate font-medium">{doc.title}</span>
             {doc.excerpt && <span className="mt-0.5 line-clamp-1 block text-sm text-muted-foreground">{doc.excerpt}</span>}
+            <span className="mt-1 block truncate text-xs text-muted-foreground sm:hidden">
+              {doc.updatedBy.name} · {formatDistanceToNowStrict(doc.updatedAt, { addSuffix: true })}
+            </span>
           </span>
-          <span className="shrink-0 text-xs text-muted-foreground">
+          <span className="hidden shrink-0 text-xs text-muted-foreground sm:inline">
             {doc.updatedBy.name} · {formatDistanceToNowStrict(doc.updatedAt, { addSuffix: true })}
           </span>
         </Link>

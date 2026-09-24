@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { useMutation, usePaginatedQuery, useQuery } from 'convex/react';
 import { useSearchParams } from 'react-router';
 import { format, formatDistanceToNowStrict, isSameDay, isToday, isYesterday } from 'date-fns';
-import { CheckCircle2, CircleHelp, MessageSquareReply, MoreHorizontal, Pencil, Trash2, X } from 'lucide-react';
+import { CheckCircle2, CircleHelp, Hash, MessageSquareReply, MoreHorizontal, Pencil, Trash2, X } from 'lucide-react';
 import { toast } from 'sonner';
 import type { FunctionReturnType } from 'convex/server';
 import { api } from '../../convex/_generated/api';
@@ -82,12 +82,25 @@ export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
             );
           })}
         </div>
-        <div ref={top} className="py-2 text-center text-xs text-muted-foreground">
-          {status === 'LoadingMore' || status === 'LoadingFirstPage' ? 'Loading…' : status === 'Exhausted' && results.length > 0 ? `This is the start of #${info?.channel.name}.` : null}
+        <div ref={top} className="text-muted-foreground">
+          {status === 'LoadingMore' || status === 'LoadingFirstPage' ? (
+            <p className="py-2 text-center text-xs">Loading…</p>
+          ) : status === 'Exhausted' && results.length > 0 ? (
+            <div className="px-2 pt-8 pb-4">
+              <span className="flex size-11 items-center justify-center rounded-2xl bg-room-chat/12 text-room-chat" aria-hidden>
+                <Hash className="size-5" />
+              </span>
+              <p className="mt-3 font-display text-2xl font-bold tracking-[-0.03em] text-foreground">#{info?.channel.name}</p>
+              <p className="mt-1 text-sm">{info?.channel.topic ? `${info.channel.topic}. ` : ''}This is the start of the channel.</p>
+            </div>
+          ) : null}
         </div>
         {status === 'Exhausted' && results.length === 0 && (
           <div className="mx-auto max-w-sm px-4 py-16 text-center">
-            <p className="font-medium">#{info?.channel.name} is quiet</p>
+            <span className="mx-auto flex size-11 items-center justify-center rounded-2xl bg-room-chat/12 text-room-chat" aria-hidden>
+              <Hash className="size-5" />
+            </span>
+            <p className="mt-3 font-display text-lg font-bold tracking-[-0.02em]">#{info?.channel.name} is quiet</p>
             <p className="mt-1 text-sm text-muted-foreground">Say hello, or @mention an agent to hand it something.</p>
           </div>
         )}

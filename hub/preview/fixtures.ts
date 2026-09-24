@@ -37,6 +37,7 @@ const channels: Any[] = [
   { _id: 'c_general', name: 'general', topic: 'Everyone in the workspace', lastMessageAt: NOW - 5 * min },
   { _id: 'c_design', name: 'design', topic: 'Screens, type and color', lastMessageAt: NOW - 2 * hour },
   { _id: 'c_vale', name: 'vale', projectId: 'p_vale', topic: 'Vale day to day', lastMessageAt: NOW - 20 * min },
+  { _id: 'c_vale_launch', name: 'vale-launch', projectId: 'p_vale', topic: 'Everything for the October launch', lastMessageAt: NOW - 3 * hour },
   { _id: 'c_atlas', name: 'atlas', projectId: 'p_atlas', lastMessageAt: NOW - day },
 ].map((c) => ({ _creationTime: NOW - 30 * day, workspaceId: 'ws1', ...c }));
 

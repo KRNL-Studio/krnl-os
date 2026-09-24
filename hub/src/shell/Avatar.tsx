@@ -1,7 +1,8 @@
 import { Bot } from 'lucide-react';
 import { cn } from '@/lib/utils';
 
-const TONES = ['#4f46e5', '#0e7490', '#15803d', '#b45309', '#be123c', '#7e22ce'];
+// The room colours, deep enough for white initials.
+const TONES = ['#5b4bff', '#1f7ae0', '#0e9f73', '#e0692a', '#e8466f', '#7c5cf5'];
 function tone(name: string) {
   let h = 0;
   for (let i = 0; i < name.length; i++) h = (h * 31 + name.charCodeAt(i)) | 0;

@@ -37,7 +37,7 @@ export function Welcome() {
   return (
     <AuthFrame className="max-w-md">
       <div>
-        <h1 className="text-xl font-semibold tracking-tight">Welcome{me ? `, ${me.name.split(' ')[0]}` : ''}</h1>
+        <h1 className="font-display text-[1.75rem] leading-tight font-bold tracking-[-0.03em]">Welcome{me ? `, ${me.name.split(' ')[0]}` : ''}</h1>
         <p className="mt-2 text-sm leading-relaxed text-muted-foreground">
           A workspace is your team's room. Projects are rooms inside it. You can invite people and agents to either.
         </p>

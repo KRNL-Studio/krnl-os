@@ -28,8 +28,12 @@ export function PageHeader({ title, children, crumbs }: { title: React.ReactNode
 export function Empty({ title, children, action }: { title: string; children?: React.ReactNode; action?: React.ReactNode }) {
   return (
     <div className="animate-rise mx-auto flex max-w-sm flex-col items-center px-4 py-20 text-center">
-      <span aria-hidden className="mb-4 size-10 rounded-xl bg-gradient-to-b from-muted to-transparent shadow-raised" />
-      <p className="font-medium tracking-tight">{title}</p>
+      <span aria-hidden className="relative mb-6 h-12 w-16">
+        <i className="absolute top-1 left-0 size-9 -rotate-12 rounded-xl bg-room-chat/20 ring-1 ring-room-chat/25" />
+        <i className="absolute top-0 left-4 size-10 rounded-xl bg-card shadow-raised ring-1 ring-border" />
+        <i className="absolute top-2 left-8 size-9 rotate-12 rounded-xl bg-room-boards/25 ring-1 ring-room-boards/30" />
+      </span>
+      <p className="font-display text-lg font-bold tracking-[-0.02em]">{title}</p>
       {children && <p className="mt-1.5 text-sm text-muted-foreground">{children}</p>}
       {action && <div className="mt-5">{action}</div>}
     </div>
