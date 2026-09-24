@@ -1,0 +1,91 @@
+#!/usr/bin/env node
+/*
+ * Check that a built or deployed Atlas site serves what people and agents need.
+ *
+ *   node scripts/smoke.mjs                          # serves the built dist/ with vite preview
+ *   node scripts/smoke.mjs https://atlas.krnl.studio
+ *
+ * It fetches the app shell, a deep link, the favicon, the board engine and the
+ * agent setup files, and checks that the app bundle was built with a Convex
+ * address. Exits non-zero if any check fails.
+ */
+import { spawn } from 'node:child_process';
+import path from 'node:path';
+
+const here = path.dirname(new URL(import.meta.url).pathname);
+let site = process.argv[2]?.replace(/\/+$/, '');
+let preview;
+
+if (!site) {
+  const port = 4199;
+  site = `http://localhost:${port}`;
+  const root = path.resolve(here, '..');
+  preview = spawn(process.execPath, [path.join(root, 'node_modules/vite/bin/vite.js'), 'preview', '--port', String(port), '--strictPort'], {
+    cwd: root,
+    stdio: ['ignore', 'ignore', 'inherit'],
+  });
+  await waitFor(site);
+}
+
+const failures = [];
+const check = (ok, what) => {
+  console.log(`${ok ? 'ok  ' : 'FAIL'} ${what}`);
+  if (!ok) failures.push(what);
+};
+
+async function get(pathname) {
+  const res = await fetch(site + pathname, { redirect: 'follow' });
+  return { status: res.status, type: res.headers.get('content-type') ?? '', body: await res.text() };
+}
+
+try {
+  const home = await get('/');
+  check(home.status === 200 && home.body.includes('<div id="root">'), '/ serves the app shell');
+
+  const deep = await get('/w/smoke-check/inbox');
+  check(deep.status === 200 && deep.body.includes('<div id="root">'), 'a deep link falls back to the app shell');
+
+  const scripts = [...home.body.matchAll(/<script[^>]+src="([^"]+\.js)"/g)].map((m) => m[1]);
+  check(scripts.length > 0, 'the app shell links its bundle');
+  let bundle = '';
+  for (const src of scripts) {
+    const js = await get(src.startsWith('http') ? new URL(src).pathname : src);
+    check(js.status === 200 && /javascript/.test(js.type), `${src} loads as JavaScript`);
+    bundle += js.body;
+  }
+  check(/https:\/\/[a-z0-9-]+\.[a-z0-9.-]*convex\.cloud/.test(bundle), 'the bundle was built with a Convex address (VITE_CONVEX_URL)');
+
+  const favicon = await get('/favicon.svg');
+  check(favicon.status === 200 && favicon.body.includes('<svg'), '/favicon.svg');
+
+  const canvas = await get('/canvas/index.html');
+  check(canvas.status === 200 && !canvas.body.includes('<div id="root">'), '/canvas/ serves the board engine, not the app shell');
+
+  for (const file of ['setup.sh', 'setup.ps1', 'install.sh', 'atlas-runner.mjs', 'atlas-mcp.mjs']) {
+    const r = await get(`/agent/${file}`);
+    check(r.status === 200 && !r.body.includes('<div id="root">'), `/agent/${file} is served as a file`);
+  }
+} catch (err) {
+  check(false, `could not reach ${site}: ${err.message}`);
+} finally {
+  preview?.kill();
+}
+
+if (failures.length) {
+  console.error(`\n${failures.length} check${failures.length === 1 ? '' : 's'} failed on ${site}`);
+  process.exit(1);
+}
+console.log(`\nAll checks passed on ${site}`);
+process.exit(0);
+
+async function waitFor(url) {
+  for (let i = 0; i < 60; i++) {
+    try {
+      await fetch(url);
+      return;
+    } catch {
+      await new Promise((r) => setTimeout(r, 500));
+    }
+  }
+  throw new Error(`vite preview did not start at ${url}`);
+}

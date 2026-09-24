@@ -97,4 +97,6 @@ hub/public/agent   the setup script, MCP server, runner and installer
 legacy/            the first Atlas: a native macOS app over local files
 ```
 
-Tests: `cd hub && npm test`.
+Tests: `cd hub && npm test`. CI also runs `npm run lint`, builds the site and
+runs `node scripts/smoke.mjs` against it. To launch your own copy, follow
+[docs/go-live.md](docs/go-live.md).

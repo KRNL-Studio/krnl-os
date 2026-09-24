@@ -26,7 +26,7 @@ const ONLINE_MS = 3 * 60_000;
 export function agentState(m: Member, now: number) {
   const s = m.status;
   const online = !!s && now - s.lastSeen < ONLINE_MS;
-  return { label: online ? (s!.doing || 'online') : s ? `seen ${formatDistanceToNowStrict(s.lastSeen, { addSuffix: true })}` : 'never connected', online, summonable: !!s?.runner };
+  return { label: online ? (s.doing || 'online') : s ? `seen ${formatDistanceToNowStrict(s.lastSeen, { addSuffix: true })}` : 'never connected', online, summonable: !!s?.runner };
 }
 
 export function AgentsPage() {

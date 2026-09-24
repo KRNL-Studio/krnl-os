@@ -16,6 +16,8 @@ export default defineConfig([
       'postcss.config.js',
       'tailwind.config.js',
       'vite.config.ts',
+      'vitest.config.ts',
+      'tests/setup.ts',
     ],
   },
   {
@@ -37,6 +39,10 @@ export default defineConfig([
     },
     rules: {
       ...reactHooks.configs.recommended.rules,
+      // These two come from the React Compiler rules, and Atlas does not use
+      // the compiler. Warn so they stay visible without failing CI.
+      'react-hooks/set-state-in-effect': 'warn',
+      'react-hooks/purity': 'warn',
       'react-refresh/only-export-components': ['warn', { allowConstantExport: true }],
       // All of these overrides ease getting into
       // TypeScript, and can be removed for stricter
@@ -62,6 +68,15 @@ export default defineConfig([
       // Allow async functions without await
       // for consistency (esp. Convex `handler`s)
       '@typescript-eslint/require-await': 'off',
+
+      // Let event handlers such as onClick be async; React ignores what they return
+      '@typescript-eslint/no-misused-promises': ['error', { checksVoidReturn: { attributes: false } }],
+
+      // React Router's navigate returns a promise that nothing needs to wait for
+      '@typescript-eslint/no-floating-promises': [
+        'error',
+        { allowForKnownSafeCalls: [{ from: 'package', package: 'react-router', name: 'NavigateFunction' }] },
+      ],
     },
   },
   ...convexPlugin.configs.recommended,

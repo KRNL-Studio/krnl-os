@@ -136,7 +136,7 @@ export function DocPage() {
             if (e.key === 'Enter') {
               e.preventDefault();
               saveTitle();
-              (document.querySelector('.bn-editor') as HTMLElement | null)?.focus();
+              document.querySelector<HTMLElement>('.bn-editor')?.focus();
             }
           }}
           className="mb-4 w-full bg-transparent px-[54px] text-4xl font-bold tracking-tight outline-none placeholder:text-muted-foreground/50"
