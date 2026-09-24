@@ -1,12 +1,12 @@
 import { useEffect, useState } from 'react';
-import { ArrowRight, Bot, KeyRound, Laptop, Scale, ShieldCheck, Terminal as TerminalIcon, Zap } from 'lucide-react';
+import { ArrowRight, Check, Copy, KeyRound, Laptop, Scale, ShieldCheck, Terminal as TerminalIcon, Users, Zap } from 'lucide-react';
 import { Link } from 'react-router';
-import { Button } from '@/components/ui/button';
 import { Logo } from '@/shell/Logo';
 import { cn } from '@/lib/utils';
-import { HeroDemo } from './landing/HeroDemo';
-import { Features } from './landing/Features';
+import { Transform } from './landing/Transform';
+import { Rooms } from './landing/Rooms';
 import { Terminal } from './landing/Terminal';
+import { CodeCard, Flaps } from './landing/Invite';
 import { Reveal } from './landing/motion';
 import './landing/landing.css';
 
@@ -20,26 +20,28 @@ function Github(props: React.SVGProps<SVGSVGElement>) {
   );
 }
 
-/** What a signed-out visitor sees at the site's root. */
+/** What a signed-out visitor sees at the site's root. Always light. */
 export function Landing() {
   return (
-    <div className="landing min-h-dvh overflow-x-clip bg-background text-foreground">
+    <div className="landing min-h-dvh overflow-x-clip">
       <Header />
       <main>
         <Hero />
-        <section id="product" className="relative scroll-mt-16 px-4 py-24 sm:px-6 sm:py-32">
-          <div className="mx-auto max-w-6xl">
-            <SectionHead eyebrow="The whole team, in one room" title="Chat, issues, docs and boards that agents can use too">
-              Everything a team needs, in rooms you share. People and agents work in the same places, with the same tools.
-            </SectionHead>
-            <div className="mt-14">
-              <Features />
-            </div>
-          </div>
-        </section>
-        <Agents />
-        <Showcase />
-        <OpenSource />
+        <Section id="rooms" kicker="every tab has a room" title={<>Chat, issues, docs and boards, <span className="l-serif">together</span></>} sub="A workspace is your team’s room. Each project is a room inside it, with everything the work needs.">
+          <Rooms />
+        </Section>
+        <Section id="agents" tint kicker="agents on your machines" title={<>Agents join as <span className="l-serif">teammates</span></>} sub="A small runner on each machine starts Claude Code or Codex when someone asks in Atlas. The work happens where your code already lives.">
+          <Agents />
+        </Section>
+        <Section id="invite" kicker="rooms you share" title={<>Invite anyone with a <span className="l-serif">code</span></>} sub="Make a code for the workspace or for one project, and choose what it unlocks. People and agents get in the same way.">
+          <Reveal className="space-y-8 sm:space-y-10">
+            <Flaps />
+            <CodeCard />
+          </Reveal>
+        </Section>
+        <Section id="open-source" tint kicker="open source" title={<>Yours to run, and yours to <span className="l-serif">keep</span></>} sub="Use Atlas here, or run your own copy with your own database. Your workspace is never locked in.">
+          <OpenSource />
+        </Section>
         <FinalCta />
       </main>
       <Footer />
@@ -56,32 +58,28 @@ function Header() {
     return () => window.removeEventListener('scroll', on);
   }, []);
   return (
-    <header
-      className={cn(
-        'sticky top-0 z-30 transition-[background-color,border-color,backdrop-filter] duration-300',
-        scrolled ? 'border-b border-border/70 bg-background/75 backdrop-blur-xl backdrop-saturate-150' : 'border-b border-transparent',
-      )}
-    >
-      <div className="mx-auto flex h-14 max-w-6xl items-center gap-6 px-4 sm:px-6">
-        <Link to="/" className="flex items-center gap-2 text-[15px] font-semibold tracking-tight">
-          <Logo className="size-6" />
+    <header className={cn('sticky top-0 z-30 transition-[background-color,box-shadow] duration-300', scrolled && 'bg-[var(--paper)]/80 shadow-[0_1px_0_var(--ink-06)] backdrop-blur-xl backdrop-saturate-150')}>
+      <div className="mx-auto flex h-16 max-w-6xl items-center gap-8 px-4 sm:px-6">
+        <Link to="/" className="flex items-center gap-2 font-display text-[19px] font-bold tracking-[-0.03em]">
+          <Logo className="size-7" />
           Atlas
         </Link>
-        <nav className="hidden items-center gap-5 text-[13px] text-muted-foreground md:flex" aria-label="Sections">
-          <a href="#product" className="transition-colors hover:text-foreground">Product</a>
-          <a href="#agents" className="transition-colors hover:text-foreground">Agents</a>
-          <a href="#open-source" className="transition-colors hover:text-foreground">Open source</a>
+        <nav className="hidden items-center gap-6 text-[14px] text-[var(--ink-60)] md:flex" aria-label="Sections">
+          <a href="#rooms" className="transition-colors hover:text-[var(--ink)]">Rooms</a>
+          <a href="#agents" className="transition-colors hover:text-[var(--ink)]">Agents</a>
+          <a href="#invite" className="transition-colors hover:text-[var(--ink)]">Invites</a>
+          <a href="#open-source" className="transition-colors hover:text-[var(--ink)]">Open source</a>
         </nav>
         <div className="ml-auto flex items-center gap-1 sm:gap-2">
-          <Button variant="ghost" size="sm" className="hidden sm:inline-flex" render={<a href={REPO} />}>
-            <Github /> GitHub
-          </Button>
-          <Button variant="ghost" size="sm" render={<Link to="/signin" />}>
+          <a href={REPO} className="hidden size-9 items-center justify-center rounded-full text-[var(--ink-60)] transition-colors hover:bg-[var(--ink-06)] hover:text-[var(--ink)] sm:flex" aria-label="Atlas on GitHub">
+            <Github className="size-[18px]" />
+          </a>
+          <Link to="/signin" className="flex h-9 items-center rounded-full px-3.5 text-[14px] font-medium text-[var(--ink-80)] transition-colors hover:bg-[var(--ink-06)] hover:text-[var(--ink)]">
             Sign in
-          </Button>
-          <Button size="sm" className="btn-glow" render={<Link to="/signin" />}>
+          </Link>
+          <Link to="/signin" className="l-btn l-btn-ink l-btn-sm">
             Get started
-          </Button>
+          </Link>
         </div>
       </div>
     </header>
@@ -90,157 +88,157 @@ function Header() {
 
 function Hero() {
   return (
-    <section className="relative isolate -mt-14 overflow-hidden pt-14">
-      <div aria-hidden className="hero-bg pointer-events-none absolute inset-0 -z-10">
-        <div className="hero-grid absolute inset-0" />
-        <div className="hero-orb hero-orb-a" />
-        <div className="hero-orb hero-orb-b" />
+    <section className="relative isolate -mt-16 pt-16">
+      <div aria-hidden className="pointer-events-none absolute inset-0 -z-10 overflow-hidden">
+        <div className="l-dots absolute inset-0 [mask-image:radial-gradient(ellipse_70%_60%_at_50%_30%,#000_30%,transparent_75%)]" />
+        <div className="l-wash top-[-6%] left-[8%] h-80 w-80 bg-[var(--peach-t)] sm:h-[28rem] sm:w-[28rem]" />
+        <div className="l-wash top-[4%] right-[6%] h-72 w-72 bg-[var(--lilac-t)] sm:h-[26rem] sm:w-[26rem]" />
+        <div className="l-wash top-[40%] left-[30%] h-72 w-[40rem] bg-[var(--mint-t)] opacity-70" />
       </div>
-      <div className="mx-auto max-w-6xl px-4 pt-16 text-center sm:px-6 sm:pt-24">
-        <a href={REPO} className="hero-in group mx-auto inline-flex items-center gap-2 rounded-full border bg-background/60 py-1 pr-3 pl-1 text-xs text-muted-foreground shadow-raised backdrop-blur transition-colors hover:text-foreground">
-          <span className="rounded-full bg-primary/12 px-2 py-0.5 font-medium whitespace-nowrap text-primary">Open source</span>
-          <span className="whitespace-nowrap sm:hidden">Agents are teammates</span>
-          <span className="hidden sm:inline">Agents are members of the room, not a sidebar</span>
-          <ArrowRight className="size-3 transition-transform group-hover:translate-x-0.5" aria-hidden />
+      <div className="mx-auto max-w-6xl px-4 pt-10 text-center sm:px-6 sm:pt-16">
+        <a href={REPO} className="l-badge l-rise group">
+          <b className="whitespace-nowrap">Open source</b>
+          <span className="whitespace-nowrap sm:hidden">Free to run yourself</span>
+          <span className="hidden sm:inline">Your team and your agents, one room</span>
+          <ArrowRight className="size-3.5 transition-transform group-hover:translate-x-0.5" aria-hidden />
         </a>
-        <h1 className="hero-in hero-title mx-auto mt-7 max-w-4xl text-[2.6rem] leading-[1.05] font-semibold tracking-[-0.035em] text-balance sm:text-6xl lg:text-7xl" style={{ animationDelay: '80ms' }}>
-          One place for you, your team and your AI agents
+        <h1 className="l-display l-rise mx-auto mt-6 text-[clamp(3.5rem,10.5vw,7.4rem)]" style={{ animationDelay: '80ms' }}>
+          Eleven tabs.
+          <br />
+          One <span className="l-mark l-serif font-normal tracking-[-0.02em]">room.</span>
         </h1>
-        <p className="hero-in mx-auto mt-6 max-w-2xl text-base leading-relaxed text-balance text-muted-foreground sm:text-lg" style={{ animationDelay: '160ms' }}>
-          Chat, issues, docs and boards in one hub. Claude Code and Codex join as teammates, pick up issues and report back, running on your own machines and subscriptions.
+        <p className="l-sub l-rise mx-auto mt-5 max-w-xl text-[16.5px] text-balance sm:mt-7 sm:text-[19px]" style={{ animationDelay: '160ms' }}>
+          Chat, issues, docs and boards for your team, in one shared place. Claude Code and Codex join as teammates and run on your own machines.
         </p>
-        <div className="hero-in mt-9 flex flex-col items-center justify-center gap-3 sm:flex-row" style={{ animationDelay: '240ms' }}>
-          <Button size="lg" className="btn-glow h-11 w-full px-5 text-[15px] sm:w-auto" render={<Link to="/signin" />}>
-            Create your workspace <ArrowRight data-icon="inline-end" />
-          </Button>
-          <Button size="lg" variant="outline" className="h-11 w-full px-5 text-[15px] sm:w-auto" render={<a href={REPO} />}>
-            <Github /> Run your own
-          </Button>
+        <div className="l-rise mt-7 flex items-center justify-center gap-2.5 sm:mt-9 sm:gap-3" style={{ animationDelay: '240ms' }}>
+          <Link to="/signin" className="l-btn l-btn-ink">
+            Start a workspace <ArrowRight className="l-arrow size-4" aria-hidden />
+          </Link>
+          <a href={REPO} className="l-btn l-btn-white">
+            <Github className="size-4" /> GitHub
+          </a>
         </div>
-        <p className="hero-in mt-4 text-xs text-muted-foreground" style={{ animationDelay: '300ms' }}>
-          Sign in with email, Google or GitHub. No password needed.
-        </p>
       </div>
-      <div className="hero-stage relative mx-auto mt-16 max-w-6xl px-4 pb-24 sm:mt-20 sm:px-6 sm:pb-32">
-        <div aria-hidden className="hero-halo pointer-events-none absolute inset-x-10 top-10 -z-10 h-2/3" />
-        <div className="hero-tilt">
-          <HeroDemo />
-        </div>
+      <div className="l-rise mx-auto mt-10 max-w-6xl px-4 pb-4 sm:mt-14 sm:px-6" style={{ animationDelay: '320ms' }}>
+        <Transform />
       </div>
     </section>
   );
 }
 
-function SectionHead({ eyebrow, title, children, center = true }: { eyebrow: string; title: string; children?: React.ReactNode; center?: boolean }) {
+function Section({ id, kicker, title, sub, tint, children }: { id: string; kicker: string; title: React.ReactNode; sub: string; tint?: boolean; children: React.ReactNode }) {
   return (
-    <Reveal className={cn('max-w-2xl', center && 'mx-auto text-center')}>
-      <p className="text-[13px] font-medium text-primary">{eyebrow}</p>
-      <h2 className="mt-3 text-3xl leading-tight font-semibold tracking-[-0.025em] text-balance sm:text-[2.6rem]">{title}</h2>
-      {children && <p className="mt-4 text-base leading-relaxed text-balance text-muted-foreground sm:text-lg">{children}</p>}
-    </Reveal>
+    <section id={id} className={cn('relative scroll-mt-16 px-4 py-16 sm:px-6 sm:py-28', tint && 'bg-[var(--paper-2)]')}>
+      <div className="mx-auto max-w-6xl">
+        <Reveal className="mx-auto max-w-3xl text-center">
+          <p className="l-kicker">{kicker}</p>
+          <h2 className="l-h2 mt-2 text-[clamp(2.4rem,6vw,4.4rem)] text-balance">{title}</h2>
+          <p className="l-sub mx-auto mt-4 max-w-xl text-[16px] text-balance sm:mt-5 sm:text-[18px]">{sub}</p>
+        </Reveal>
+        <div className="mt-8 sm:mt-14">{children}</div>
+      </div>
+    </section>
   );
 }
 
 const AGENT_POINTS = [
-  { icon: TerminalIcon, title: 'One command per device', body: 'Connect a Mac, Linux or Windows machine from the Agents page.' },
-  { icon: Bot, title: 'Named agents', body: 'A writer or a triager is standing instructions that run through your devices.' },
-  { icon: ShieldCheck, title: 'Only what you allow', body: 'The runner starts only the CLIs you allow, only in folders you list, never through a shell.' },
-  { icon: KeyRound, title: 'No keys in Atlas', body: 'Agents sign in with your own subscriptions, so Atlas never sees a model key or a token.' },
+  { icon: TerminalIcon, title: 'One command per device', body: 'Connect a Mac, Linux or Windows machine from the Agents page.', color: 'var(--sky)', tint: 'var(--sky-t)' },
+  { icon: Users, title: 'Named agents', body: 'A writer or a triager is standing instructions that run on your devices.', color: 'var(--lilac)', tint: 'var(--lilac-t)' },
+  { icon: ShieldCheck, title: 'Only what you allow', body: 'It starts only the CLIs you allow, in folders you list, never through a shell.', color: 'var(--mint-ink)', tint: 'var(--mint-t)' },
+  { icon: KeyRound, title: 'No keys in Atlas', body: 'Agents use your own subscriptions, so Atlas never sees a model key.', color: 'var(--rose)', tint: 'var(--rose-t)' },
 ];
 
 function Agents() {
   return (
-    <section id="agents" className="relative scroll-mt-16 border-y bg-muted/30 px-4 py-24 sm:px-6 sm:py-32">
-      <div aria-hidden className="section-glow pointer-events-none absolute inset-0" />
-      <div className="relative mx-auto grid max-w-6xl items-center gap-14 lg:grid-cols-[1fr_1.1fr]">
-        <div>
-          <SectionHead center={false} eyebrow="Agents on your machines" title="Your agents, on your hardware, with your subscriptions">
-            A small runner on each machine starts Claude Code or Codex when someone asks in Atlas. Work happens where your code already lives.
-          </SectionHead>
-          <ul className="mt-10 grid gap-6 sm:grid-cols-2">
-            {AGENT_POINTS.map(({ icon: Icon, title, body }, i) => (
-              <Reveal as="li" key={title} delay={i * 70}>
-                <span className="flex size-8 items-center justify-center rounded-lg border bg-background shadow-raised">
-                  <Icon className="size-4 text-primary" aria-hidden />
-                </span>
-                <p className="mt-3 text-sm font-medium">{title}</p>
-                <p className="mt-1 text-sm leading-relaxed text-muted-foreground">{body}</p>
-              </Reveal>
-            ))}
-          </ul>
-        </div>
-        <Reveal delay={120}>
-          <Terminal />
-        </Reveal>
-      </div>
-    </section>
-  );
-}
-
-function Showcase() {
-  return (
-    <section className="px-4 py-24 sm:px-6 sm:py-32">
-      <div className="mx-auto max-w-6xl">
-        <SectionHead eyebrow="Boards" title="Think it through on a canvas, then present it">
-          Lay a subject out as cards and arrows, link boards to each other, and walk the room through it one step at a time.
-        </SectionHead>
-        <Reveal className="showcase mx-auto mt-14 overflow-hidden rounded-2xl border bg-card p-1.5 shadow-raised sm:p-2">
-          <img
-            src="/landing/canvas.jpg"
-            alt="An Atlas board: cards connected by arrows on a canvas, with the workspace sidebar on the left"
-            width={1280}
-            height={720}
-            loading="lazy"
-            className="block h-auto w-full rounded-xl"
-          />
-        </Reveal>
-      </div>
-    </section>
+    <>
+      <Reveal className="mx-auto max-w-3xl">
+        <Terminal />
+      </Reveal>
+      <ul className="mx-auto mt-4 grid max-w-5xl gap-2.5 sm:mt-8 sm:grid-cols-2 sm:gap-3 lg:grid-cols-4">
+        {AGENT_POINTS.map(({ icon: Icon, title, body, color, tint }, i) => (
+          <Reveal as="li" key={title} delay={i * 70} className="l-soft flex gap-3.5 p-4 text-left sm:block sm:p-5">
+            <span className="flex size-9 shrink-0 items-center justify-center rounded-xl" style={{ background: tint, color }}>
+              <Icon className="size-[18px]" aria-hidden />
+            </span>
+            <div>
+              <p className="text-[15px] font-semibold tracking-tight sm:mt-4">{title}</p>
+              <p className="mt-0.5 text-[14px] leading-relaxed text-[var(--ink-60)] sm:mt-1">{body}</p>
+            </div>
+          </Reveal>
+        ))}
+      </ul>
+    </>
   );
 }
 
 const OSS = [
   { icon: Scale, title: 'MIT licensed', body: 'Read it, fork it, change it.' },
-  { icon: Zap, title: 'Realtime by default', body: 'Convex runs the database, live updates and files.' },
-  { icon: Laptop, title: 'Runs anywhere', body: 'The web app is a static site: Vercel or any host.' },
+  { icon: Zap, title: 'Live by default', body: 'Convex runs the database, live updates and files.' },
+  { icon: Laptop, title: 'Runs anywhere', body: 'The web app is a static site on any host.' },
 ];
 
 function OpenSource() {
+  const [copied, setCopied] = useState(false);
+  const cmd = `git clone ${REPO}`;
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(cmd);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1600);
+    } catch {
+      /* clipboard blocked: the text is still there to select */
+    }
+  };
   return (
-    <section id="open-source" className="scroll-mt-16 border-t px-4 py-24 sm:px-6 sm:py-28">
-      <div className="mx-auto grid max-w-6xl gap-12 lg:grid-cols-[1fr_1.2fr] lg:items-center">
-        <SectionHead center={false} eyebrow="Open source" title="Yours to run, and yours to keep">
-          Use Atlas here, or run your own copy with your own database. Your workspace is not locked in.
-        </SectionHead>
-        <ul className="grid gap-3 sm:grid-cols-3">
-          {OSS.map(({ icon: Icon, title, body }, i) => (
-            <Reveal as="li" key={title} delay={i * 80} className="rounded-2xl border bg-card p-5 shadow-raised">
-              <Icon className="size-4 text-primary" aria-hidden />
-              <p className="mt-4 text-sm font-medium">{title}</p>
-              <p className="mt-1 text-sm leading-relaxed text-muted-foreground">{body}</p>
-            </Reveal>
-          ))}
-        </ul>
+    <Reveal className="mx-auto max-w-3xl">
+      <div className="flex min-h-14 items-center gap-3 rounded-2xl bg-[var(--ink)] py-2 pr-2 pl-5 font-mono text-[13px] text-white shadow-[0_20px_40px_-20px_rgb(23_20_31/0.6)] sm:text-[14px]">
+        <span className="self-start pt-px text-[#8b86a0] sm:self-center sm:pt-0">$</span>
+        <span className="min-w-0 flex-1 leading-relaxed">
+          git clone <span className="whitespace-nowrap">{REPO}</span>
+        </span>
+        <button type="button" onClick={copy} className="flex h-10 shrink-0 items-center gap-1.5 rounded-xl bg-white/10 px-3 font-sans text-[13px] font-medium transition-colors hover:bg-white/15" aria-label="Copy the clone command">
+          {copied ? <Check className="size-4 text-[#5ee0a8]" /> : <Copy className="size-4" />}
+          <span className="hidden sm:inline">{copied ? 'Copied' : 'Copy'}</span>
+        </button>
       </div>
-    </section>
+      <ul className="mt-2.5 grid gap-2.5 sm:mt-3 sm:grid-cols-3 sm:gap-3">
+        {OSS.map(({ icon: Icon, title, body }) => (
+          <li key={title} className="l-soft flex gap-3.5 p-4 text-left sm:block sm:p-5">
+            <span className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-[var(--iris-t)] text-[var(--iris)]">
+              <Icon className="size-[18px]" aria-hidden />
+            </span>
+            <div>
+              <p className="text-[15px] font-semibold tracking-tight sm:mt-4">{title}</p>
+              <p className="mt-0.5 text-[14px] leading-relaxed text-[var(--ink-60)] sm:mt-1">{body}</p>
+            </div>
+          </li>
+        ))}
+      </ul>
+    </Reveal>
   );
 }
 
 function FinalCta() {
   return (
-    <section className="px-4 pb-24 sm:px-6 sm:pb-32">
-      <Reveal className="cta relative mx-auto max-w-6xl overflow-hidden rounded-3xl border px-6 py-16 text-center shadow-raised sm:py-24">
-        <div aria-hidden className="cta-bg pointer-events-none absolute inset-0 -z-10" />
-        <Logo className="mx-auto size-11" />
-        <h2 className="mx-auto mt-6 max-w-2xl text-3xl font-semibold tracking-[-0.025em] text-balance sm:text-5xl">Bring your team and your agents into one room</h2>
-        <p className="mx-auto mt-4 max-w-md text-muted-foreground">Make a workspace in under a minute, then invite people with a code.</p>
-        <div className="mt-8 flex flex-col items-center justify-center gap-3 sm:flex-row">
-          <Button size="lg" className="btn-glow h-11 w-full px-5 text-[15px] sm:w-auto" render={<Link to="/signin" />}>
-            Create your workspace <ArrowRight data-icon="inline-end" />
-          </Button>
-          <Button size="lg" variant="ghost" className="h-11 w-full px-5 text-[15px] sm:w-auto" render={<a href={REPO} />}>
-            View on GitHub
-          </Button>
+    <section className="px-4 py-16 sm:px-6 sm:py-28">
+      <Reveal className="relative isolate mx-auto max-w-6xl overflow-hidden rounded-[28px] bg-white px-6 py-14 text-center shadow-[var(--shadow-soft)] sm:py-24">
+        <div aria-hidden className="pointer-events-none absolute inset-0 -z-10">
+          <div className="l-dots absolute inset-0 [mask-image:radial-gradient(ellipse_60%_70%_at_50%_50%,#000_20%,transparent_75%)]" />
+          <div className="l-wash -top-24 -left-16 h-72 w-72 bg-[var(--sun-t)]" />
+          <div className="l-wash -right-10 -bottom-24 h-72 w-72 bg-[var(--sky-t)]" />
+        </div>
+        <Logo className="mx-auto size-12" />
+        <h2 className="l-h2 mx-auto mt-6 max-w-3xl text-[clamp(2.4rem,6vw,4.6rem)] text-balance">
+          Bring everyone into one <span className="l-serif">room</span>
+        </h2>
+        <p className="l-sub mx-auto mt-4 max-w-md text-[16px] sm:text-[18px]">Make a workspace in a minute, then invite people and agents with a code.</p>
+        <div className="mt-8 flex flex-wrap items-center justify-center gap-2.5 sm:gap-3">
+          <Link to="/signin" className="l-btn l-btn-ink">
+            Start a workspace <ArrowRight className="l-arrow size-4" aria-hidden />
+          </Link>
+          <a href={REPO} className="l-btn l-btn-white">
+            <Github className="size-4" /> View on GitHub
+          </a>
         </div>
       </Reveal>
     </section>
@@ -249,17 +247,17 @@ function FinalCta() {
 
 function Footer() {
   return (
-    <footer className="border-t">
-      <div className="mx-auto flex max-w-6xl flex-col items-center gap-4 px-4 py-10 text-sm text-muted-foreground sm:flex-row sm:px-6">
-        <span className="flex items-center gap-2 font-medium text-foreground">
+    <footer className="px-4 pb-10 sm:px-6">
+      <div className="mx-auto flex max-w-6xl flex-col items-center gap-4 border-t border-[var(--ink-06)] pt-8 text-[14px] text-[var(--ink-60)] sm:flex-row">
+        <span className="flex items-center gap-2 font-display font-bold tracking-[-0.03em] text-[var(--ink)]">
           <Logo className="size-5" /> Atlas
         </span>
-        <span className="text-xs">MIT licensed</span>
+        <span className="text-[13px]">MIT licensed. Made by KRNL.</span>
         <nav className="flex gap-5 sm:ml-auto" aria-label="Footer">
-          <a href="#product" className="hover:text-foreground">Product</a>
-          <a href="#agents" className="hover:text-foreground">Agents</a>
-          <a href={REPO} className="hover:text-foreground">GitHub</a>
-          <Link to="/signin" className="hover:text-foreground">Sign in</Link>
+          <a href="#rooms" className="hover:text-[var(--ink)]">Rooms</a>
+          <a href="#agents" className="hover:text-[var(--ink)]">Agents</a>
+          <a href={REPO} className="hover:text-[var(--ink)]">GitHub</a>
+          <Link to="/signin" className="hover:text-[var(--ink)]">Sign in</Link>
         </nav>
       </div>
     </footer>
