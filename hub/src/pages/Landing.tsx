@@ -151,7 +151,7 @@ export function Landing() {
             <div>
               <h2 className="text-3xl font-semibold tracking-tight text-balance">Open source, and yours to run</h2>
               <p className="mt-3 text-muted-foreground">
-                Atlas is MIT licensed and runs on Convex for the database, realtime, files and sign-in, so there is no other service to sign up for. Host the web app on Vercel or anywhere that serves a static site.
+                Atlas is MIT licensed. Convex runs the database, realtime and files, and the web app runs on Vercel or anywhere that serves a static site.
               </p>
               <div className="mt-6 flex flex-wrap gap-3">
                 <Button render={<Link to="/signin?mode=signup" />}>Get started</Button>
