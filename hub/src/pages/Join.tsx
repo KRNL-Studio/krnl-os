@@ -7,6 +7,7 @@ import { Button } from '@/components/ui/button';
 import { InputOTP, InputOTPGroup, InputOTPSeparator, InputOTPSlot } from '@/components/ui/input-otp';
 import { errorText } from '@/lib/errors';
 import { Logo } from '@/shell/Logo';
+import { AuthFrame } from '@/shell/AuthFrame';
 
 const clean = (s: string) => s.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
 
@@ -48,7 +49,7 @@ export function Join({ embedded = false }: { embedded?: boolean }) {
   const body = (
     <div className="w-full max-w-md text-center">
       {!embedded && <Logo className="mx-auto mb-8 size-10" />}
-      <h1 className="text-2xl font-semibold tracking-tight">Enter a room code</h1>
+      <h1 className="font-display text-[2rem] leading-tight font-bold tracking-[-0.03em]">Enter a room code</h1>
       <p className="mt-2 text-muted-foreground">Eight letters and numbers, from whoever invited you.</p>
       <form
         className="mt-8 flex flex-col items-center gap-6"
@@ -101,5 +102,5 @@ export function Join({ embedded = false }: { embedded?: boolean }) {
     </div>
   );
   if (embedded) return body;
-  return <main className="flex min-h-dvh items-center justify-center px-4">{body}</main>;
+  return <AuthFrame className="max-w-lg">{body}</AuthFrame>;
 }

@@ -7,15 +7,15 @@ const Ctx = createContext<{ theme: Theme; resolvedTheme: 'light' | 'dark'; setTh
 function read(): Theme {
   try {
     const t = localStorage.getItem(KEY);
-    return t === 'light' || t === 'dark' ? t : 'system';
+    return t === 'light' || t === 'dark' || t === 'system' ? t : 'light';
   } catch {
-    return 'system';
+    return 'light';
   }
 }
 
 const media = () => window.matchMedia('(prefers-color-scheme: dark)');
 
-/** Light, dark or follow the system. index.html sets the class before first paint. */
+/** Light, dark or follow the system; light until someone picks. index.html sets the class before first paint. */
 export function ThemeProvider({ children }: { children: React.ReactNode }) {
   const [theme, set] = useState<Theme>(read);
   const [systemDark, setSystemDark] = useState(() => media().matches);
@@ -31,7 +31,7 @@ export function ThemeProvider({ children }: { children: React.ReactNode }) {
     document.documentElement.style.colorScheme = resolvedTheme;
   }, [resolvedTheme]);
   const setTheme = (t: string) => {
-    const next = (t === 'light' || t === 'dark' ? t : 'system');
+    const next = t === 'light' || t === 'dark' ? t : 'system';
     set(next);
     try { localStorage.setItem(KEY, next); } catch { /* ignore */ }
   };

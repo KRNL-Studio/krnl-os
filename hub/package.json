@@ -11,7 +11,8 @@
     "preview": "vite preview",
     "format": "prettier --write .",
     "test": "vitest run",
-    "deploy": "npx convex dev --once && vercel deploy --prod"
+    "deploy": "npx convex dev --once && vercel deploy --prod",
+    "preview:design": "vite --config vite.preview.config.ts"
   },
   "dependencies": {
     "@base-ui/react": "^1.8.0",
@@ -21,7 +22,10 @@
     "@convex-dev/presence": "^0.4.0",
     "@convex-dev/prosemirror-sync": "^0.2.6",
     "@convex-dev/rate-limiter": "^0.4.0",
+    "@fontsource-variable/bricolage-grotesque": "^5.3.0",
     "@fontsource-variable/geist": "^5.3.0",
+    "@fontsource-variable/geist-mono": "^5.3.0",
+    "@fontsource/instrument-serif": "^5.3.0",
     "@tiptap/pm": "^3.31.3",
     "@workos-inc/authkit-react": "^0.16.2",
     "class-variance-authority": "^0.7.1",

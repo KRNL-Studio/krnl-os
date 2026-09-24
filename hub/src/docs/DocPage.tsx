@@ -9,6 +9,7 @@ import '@blocknote/shadcn/style.css';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
+import { TitleField } from '@/components/TitleField';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { Empty, PageHeader } from '@/shell/PageHeader';
 import { useProject, useWorkspace } from '@/shell/workspace';
@@ -25,7 +26,7 @@ export function DocPage() {
   const navigate = useNavigate();
   const [params] = useSearchParams();
   const [title, setTitle] = useState('');
-  const titleRef = useRef<HTMLInputElement>(null);
+  const titleRef = useRef<HTMLTextAreaElement>(null);
   const back = `/w/${w.workspace._id}/p/${projectId}/docs`;
 
   useEffect(() => {
@@ -80,7 +81,7 @@ export function DocPage() {
   };
 
   return (
-    <div className="flex min-h-dvh flex-col">
+    <div className="flex min-h-full flex-col">
       <PageHeader
         crumbs={
           <Link to={back} className="flex items-center gap-1.5 hover:text-foreground">
@@ -124,7 +125,7 @@ export function DocPage() {
       </PageHeader>
       <main className="mx-auto w-full max-w-3xl flex-1 px-2 py-8 sm:px-6">
         <label htmlFor="doc-title" className="sr-only">Title</label>
-        <input
+        <TitleField
           id="doc-title"
           ref={titleRef}
           value={title}
@@ -139,7 +140,7 @@ export function DocPage() {
               document.querySelector<HTMLElement>('.bn-editor')?.focus();
             }
           }}
-          className="mb-4 w-full bg-transparent px-[54px] text-4xl font-bold tracking-tight outline-none placeholder:text-muted-foreground/50"
+          className="mb-4 w-full bg-transparent px-[54px] font-display text-[2rem] leading-[1.1] font-bold tracking-[-0.035em] outline-none placeholder:text-muted-foreground/50 sm:text-[2.6rem]"
         />
         <Suspense fallback={<p className="px-[54px] text-sm text-muted-foreground">Opening…</p>}>
           <Editor docId={doc._id} editable={canEdit} />

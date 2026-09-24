@@ -37,8 +37,11 @@ export function DocsPage() {
           <span className="min-w-0 flex-1">
             <span className="block truncate font-medium">{doc.title}</span>
             {doc.excerpt && <span className="mt-0.5 line-clamp-1 block text-sm text-muted-foreground">{doc.excerpt}</span>}
+            <span className="mt-1 block truncate text-xs text-muted-foreground sm:hidden">
+              {doc.updatedBy.name} · {formatDistanceToNowStrict(doc.updatedAt, { addSuffix: true })}
+            </span>
           </span>
-          <span className="shrink-0 text-xs text-muted-foreground">
+          <span className="hidden shrink-0 text-xs text-muted-foreground sm:inline">
             {doc.updatedBy.name} · {formatDistanceToNowStrict(doc.updatedAt, { addSuffix: true })}
           </span>
         </Link>
@@ -75,10 +78,10 @@ export function DocsPage() {
           <Empty title="You cannot see docs here" />
         ) : !data.docs.length ? (
           <Empty title="No docs yet" action={data.canEdit && <Button onClick={() => void newDoc()}><Plus /> Write the first one</Button>}>
-            Specs, briefs, scripts, meeting notes. Everyone here — and your agents — can read and edit them together.
+            Specs, briefs, scripts, meeting notes. Everyone here, and your agents, can read and edit them together.
           </Empty>
         ) : (
-          <ul className="divide-y rounded-lg border">{(byParent.get('') ?? []).map((doc) => renderDoc(doc))}</ul>
+          <ul className="animate-rise divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised">{(byParent.get('') ?? []).map((doc) => renderDoc(doc))}</ul>
         )}
       </div>
     </>

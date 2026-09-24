@@ -14,6 +14,11 @@ import { cn } from '@/lib/utils';
 
 type Item = FunctionReturnType<typeof api.inbox.list>[number];
 
+function greeting() {
+  const h = new Date().getHours();
+  return h < 5 ? 'Up late' : h < 12 ? 'Good morning' : h < 18 ? 'Good afternoon' : 'Good evening';
+}
+
 const KIND = {
   mention: { icon: AtSign, label: 'Mentioned you' },
   reply: { icon: Reply, label: 'Replied' },
@@ -40,13 +45,21 @@ export function Inbox() {
         )}
       </PageHeader>
       <div className="mx-auto w-full max-w-3xl px-3 py-4">
+        <div className="animate-rise px-1 pt-3 pb-5 sm:pt-5">
+          <h2 className="font-display text-[1.75rem] leading-tight font-bold tracking-[-0.03em]">
+            {greeting()}, <span className="font-serif font-normal tracking-normal italic">{w.me.name.split(' ')[0]}</span>
+          </h2>
+          <p className="mt-1 text-sm text-muted-foreground">
+            {items === undefined ? '\u00a0' : unread ? `${unread} unread ${unread === 1 ? 'item is' : 'items are'} waiting for you.` : 'You are all caught up.'}
+          </p>
+        </div>
         <Tabs value={tab} onValueChange={(v) => setTab(v as 'open' | 'done')}>
           <TabsList>
             <TabsTrigger value="open">Open</TabsTrigger>
             <TabsTrigger value="done">Done</TabsTrigger>
           </TabsList>
         </Tabs>
-        <ul className="mt-3 divide-y rounded-lg border" aria-label={tab === 'open' ? 'Open inbox items' : 'Done inbox items'}>
+        <ul className="animate-rise mt-3 divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised" aria-label={tab === 'open' ? 'Open inbox items' : 'Done inbox items'}>
           {items?.map((i) => <Row key={i.n._id} item={i} />)}
         </ul>
         {items && !items.length && (
@@ -81,7 +94,7 @@ function Row({ item }: { item: Item }) {
   };
 
   return (
-    <li className={cn('group flex items-start gap-3 px-3 py-3', !n.readAt && 'bg-primary/5')}>
+    <li className={cn('group flex items-start gap-3 px-4 py-3.5 transition-colors hover:bg-muted/40', !n.readAt && 'bg-primary/[0.035]')}>
       {actor ? <Avatar name={actor.name} agent={actor.kind === 'agent'} size={28} /> : <k.icon className="size-7 p-1 text-muted-foreground" aria-hidden />}
       <button type="button" onClick={open} className="min-w-0 flex-1 text-left">
         <span className="flex items-center gap-2 text-sm">
@@ -99,6 +112,7 @@ function Row({ item }: { item: Item }) {
         variant="ghost"
         size="icon-sm"
         aria-label={n.doneAt ? 'Move back to open' : 'Mark done'}
+        className="opacity-60 transition-opacity group-hover:opacity-100 focus-visible:opacity-100"
         title={n.doneAt ? 'Move back to open' : 'Mark done'}
         onClick={() => void setDone({ id: n._id, done: !n.doneAt })}
       >

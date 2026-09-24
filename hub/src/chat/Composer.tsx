@@ -141,9 +141,9 @@ export const Composer = forwardRef<
   const listId = useMemo(() => 'mentions-' + Math.random().toString(36).slice(2), []);
 
   return (
-    <div className={cn('relative rounded-lg border bg-background focus-within:ring-3 focus-within:ring-ring/40', compact && 'rounded-md')}>
+    <div className={cn('relative rounded-xl bg-card shadow-raised transition-shadow focus-within:ring-2 focus-within:ring-ring/35', compact && 'rounded-md')}>
       {query && matches.length > 0 && (
-        <ul id={listId} role="listbox" aria-label="Mention someone" className="absolute bottom-full left-0 z-20 mb-1 w-64 overflow-hidden rounded-lg border bg-popover p-1 shadow-lg">
+        <ul id={listId} role="listbox" aria-label="Mention someone" className="absolute bottom-full left-0 z-20 mb-1 w-64 overflow-hidden rounded-xl border bg-popover p-1 shadow-raised">
           {matches.map((c, i) => (
             <li
               key={c.id}

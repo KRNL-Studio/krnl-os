@@ -46,14 +46,14 @@ export function AgentsPage() {
     <>
       <PageHeader title="Agents">
         {isAdmin(w) && (
-          <Button variant="outline" size="sm" onClick={() => setConnect(true)}>
-            <Laptop /> Connect a device
+          <Button variant="outline" size="sm" onClick={() => setConnect(true)} aria-label="Connect a device">
+            <Laptop /> <span className="hidden sm:inline">Connect a device</span>
           </Button>
         )}
         {canUse && (
           <>
-            <Button variant="outline" size="sm" onClick={() => setCreating(true)}>
-              <Plus /> New agent
+            <Button variant="outline" size="sm" onClick={() => setCreating(true)} aria-label="New agent">
+              <Plus /> <span className="hidden sm:inline">New agent</span>
             </Button>
             <Button size="sm" onClick={() => setSummon('pick')} disabled={!agents.length}>
               <Play /> Start a run
@@ -65,14 +65,14 @@ export function AgentsPage() {
         <section aria-label="Agents">
           <h2 className="mb-2 text-sm font-semibold">Agents</h2>
           {members && !agents.length ? (
-            <div className="rounded-lg border p-4 text-sm">
+            <div className="rounded-xl bg-card p-4 text-sm shadow-raised">
               <p className="font-medium">No agents yet</p>
               <p className="mt-1 text-muted-foreground">
                 Connect a device and its Claude Code and Codex join here, running on your own subscription. Then make named agents with standing instructions that run through them.
               </p>
             </div>
           ) : (
-            <ul className="divide-y rounded-lg border">
+            <ul className="animate-rise divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised">
               {agents.map((m) => {
                 const st = agentState(m, now);
                 return (
@@ -111,7 +111,7 @@ export function AgentsPage() {
         <section aria-label="Runs">
           <h2 className="mb-2 text-sm font-semibold">Runs</h2>
           {runs && !runs.length ? (
-            <Empty title="No runs yet">Every time an agent is started — by you, a mention, or another agent — it shows up here, live.</Empty>
+            <Empty title="No runs yet">Every time an agent is started, by you, a mention or another agent, it shows up here live.</Empty>
           ) : (
             <ul className="space-y-2">
               {runs?.map((r) => <RunRow key={r.run._id} r={r} open={r.run._id === focusRun} canUse={canUse} />)}
@@ -143,7 +143,7 @@ function RunRow({ r, open, canUse }: { r: Run; open: boolean; canUse: boolean })
   const live = run.status === 'queued' || run.status === 'running';
   const ask = run.prompt.split('\n\n').slice(1).join('\n\n').trim() || run.prompt;
   return (
-    <li className={cn('rounded-lg border', open && 'ring-2 ring-primary/40')}>
+    <li className={cn('animate-rise overflow-hidden rounded-xl bg-card shadow-raised', open && 'ring-2 ring-primary/40')}>
       <div className="flex items-start gap-3 p-3">
         <Avatar name={r.agent.name} agent size={26} />
         <div className="min-w-0 flex-1">

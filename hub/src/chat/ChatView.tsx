@@ -2,13 +2,12 @@ import { useEffect, useRef, useState } from 'react';
 import { useMutation, usePaginatedQuery, useQuery } from 'convex/react';
 import { useSearchParams } from 'react-router';
 import { format, formatDistanceToNowStrict, isSameDay, isToday, isYesterday } from 'date-fns';
-import { CheckCircle2, CircleHelp, MessageSquareReply, MoreHorizontal, Pencil, Trash2, X } from 'lucide-react';
+import { CheckCircle2, CircleHelp, Hash, MessageSquareReply, MoreHorizontal, Pencil, Trash2, X } from 'lucide-react';
 import { toast } from 'sonner';
 import type { FunctionReturnType } from 'convex/server';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
-import { Badge } from '@/components/ui/badge';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { useIsMobile } from '@/hooks/use-mobile';
@@ -83,12 +82,25 @@ export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
             );
           })}
         </div>
-        <div ref={top} className="py-2 text-center text-xs text-muted-foreground">
-          {status === 'LoadingMore' || status === 'LoadingFirstPage' ? 'Loading…' : status === 'Exhausted' && results.length > 0 ? `This is the start of #${info?.channel.name}.` : null}
+        <div ref={top} className="text-muted-foreground">
+          {status === 'LoadingMore' || status === 'LoadingFirstPage' ? (
+            <p className="py-2 text-center text-xs">Loading…</p>
+          ) : status === 'Exhausted' && results.length > 0 ? (
+            <div className="px-2 pt-8 pb-4">
+              <span className="flex size-11 items-center justify-center rounded-2xl bg-room-chat/12 text-room-chat" aria-hidden>
+                <Hash className="size-5" />
+              </span>
+              <p className="mt-3 font-display text-2xl font-bold tracking-[-0.03em] text-foreground">#{info?.channel.name}</p>
+              <p className="mt-1 text-sm">{info?.channel.topic ? `${info.channel.topic}. ` : ''}This is the start of the channel.</p>
+            </div>
+          ) : null}
         </div>
         {status === 'Exhausted' && results.length === 0 && (
           <div className="mx-auto max-w-sm px-4 py-16 text-center">
-            <p className="font-medium">#{info?.channel.name} is quiet</p>
+            <span className="mx-auto flex size-11 items-center justify-center rounded-2xl bg-room-chat/12 text-room-chat" aria-hidden>
+              <Hash className="size-5" />
+            </span>
+            <p className="mt-3 font-display text-lg font-bold tracking-[-0.02em]">#{info?.channel.name} is quiet</p>
             <p className="mt-1 text-sm text-muted-foreground">Say hello, or @mention an agent to hand it something.</p>
           </div>
         )}
@@ -234,10 +246,10 @@ function Message({
   return (
     <article
       className={cn(
-        'group relative flex gap-3 rounded-md px-2 hover:bg-muted/50',
-        grouped ? 'py-0.5' : 'mt-2 py-1',
-        active && 'bg-primary/5',
-        m.needsReply && !m.resolved && 'border-l-2 border-amber-500',
+        'group relative flex gap-3 rounded-lg px-2.5 transition-colors hover:bg-muted/45',
+        grouped ? 'py-0.5' : 'mt-2.5 py-1.5',
+        active && 'bg-primary/[0.06]',
+        m.needsReply && !m.resolved && 'bg-amber-500/[0.04] shadow-[inset_2px_0_0_var(--color-amber-500)]',
       )}
       aria-label={`${author.name} at ${time}`}
     >
@@ -252,23 +264,29 @@ function Message({
       </div>
       <div className="min-w-0 flex-1">
         {!grouped && (
-          <div className="flex flex-wrap items-baseline gap-x-2">
-            <span className="text-sm font-semibold">{author.name}</span>
-            {author.kind === 'agent' && <Badge variant="secondary" className="h-4 px-1 text-[10px]">agent</Badge>}
-            <time className="text-xs text-muted-foreground" dateTime={new Date(at(m)).toISOString()} title={format(at(m), 'PPpp')}>
+          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+            <span className="text-[13.5px] font-semibold tracking-tight">{author.name}</span>
+            {author.kind === 'agent' && <span className="rounded-[5px] bg-primary/10 px-1.5 py-px text-[10.5px] font-medium text-primary">agent</span>}
+            <time className="text-xs text-muted-foreground tabular-nums" dateTime={new Date(at(m)).toISOString()} title={format(at(m), 'PPpp')}>
               {time}
             </time>
+            {m.kind === 'result' && (
+              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-px text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+                <CheckCircle2 className="size-3" aria-hidden /> Result
+              </span>
+            )}
+            {m.kind === 'status' && <span className="rounded-full bg-muted px-2 py-px text-[11px] font-medium text-muted-foreground">Status</span>}
+            {m.needsReply && (
+              <span className={cn('inline-flex items-center gap-1 rounded-full px-2 py-px text-[11px] font-medium', m.resolved ? 'bg-muted text-muted-foreground' : 'bg-amber-500/12 text-amber-700 dark:text-amber-400')}>
+                {m.resolved ? <CheckCircle2 className="size-3" aria-hidden /> : <CircleHelp className="size-3" aria-hidden />} {m.resolved ? 'Answered' : 'Needs a reply'}
+              </span>
+            )}
           </div>
         )}
-        {(m.kind === 'result' || m.kind === 'status' || m.needsReply) && (
-          <div className="mt-0.5 flex gap-1.5">
-            {m.kind === 'result' && <Badge className="h-5 bg-emerald-600 text-white">Result</Badge>}
-            {m.kind === 'status' && <Badge variant="secondary" className="h-5">Status</Badge>}
-            {m.needsReply && (
-              <Badge variant="outline" className={cn('h-5', m.resolved ? 'text-muted-foreground' : 'border-amber-500 text-amber-700 dark:text-amber-400')}>
-                {m.resolved ? <CheckCircle2 /> : <CircleHelp />} {m.resolved ? 'Answered' : 'Needs a reply'}
-              </Badge>
-            )}
+        {grouped && (m.kind === 'result' || m.needsReply) && (
+          <div className="flex gap-1.5">
+            {m.kind === 'result' && <span className="rounded-full bg-emerald-500/12 px-2 py-px text-[11px] font-medium text-emerald-700 dark:text-emerald-400">Result</span>}
+            {m.needsReply && !m.resolved && <span className="rounded-full bg-amber-500/12 px-2 py-px text-[11px] font-medium text-amber-700 dark:text-amber-400">Needs a reply</span>}
           </div>
         )}
         {editing ? (
@@ -286,11 +304,11 @@ function Message({
             />
           </div>
         ) : (
-          <Markdown body={m.body} names={names} className="text-sm" />
+          <Markdown body={m.body} names={names} className="text-sm text-foreground/90" />
         )}
         {m.editedAt && !editing && <span className="text-xs text-muted-foreground">(edited)</span>}
         {!inThread && !!m.replyCount && (
-          <button type="button" onClick={onThread} className="mt-1 flex items-center gap-1.5 text-xs font-medium text-primary hover:underline">
+          <button type="button" onClick={onThread} className="mt-1.5 flex items-center gap-1.5 rounded-md border bg-background px-2 py-1 text-xs font-medium text-primary shadow-raised transition-colors hover:bg-muted/60">
             <MessageSquareReply className="size-3.5" aria-hidden />
             {m.replyCount} {m.replyCount === 1 ? 'reply' : 'replies'}
             {m.lastReplyAt && <span className="font-normal text-muted-foreground">· last {formatDistanceToNowStrict(m.lastReplyAt, { addSuffix: true })}</span>}
@@ -299,7 +317,7 @@ function Message({
       </div>
 
       {!editing && (
-        <div className="absolute top-0 right-2 hidden -translate-y-1/2 items-center rounded-md border bg-background shadow-sm group-focus-within:flex group-hover:flex">
+        <div className="absolute top-0 right-2 hidden -translate-y-1/2 items-center rounded-lg bg-popover p-0.5 shadow-raised group-focus-within:flex group-hover:flex">
           {!inThread && onThread && (
             <Button variant="ghost" size="icon-sm" aria-label="Reply in thread" title="Reply in thread" onClick={onThread}>
               <MessageSquareReply />

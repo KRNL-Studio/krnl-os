@@ -9,6 +9,7 @@ import { Button } from '@/components/ui/button';
 import { Empty, PageHeader } from '@/shell/PageHeader';
 import { useProject, useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
+import { cn } from '@/lib/utils';
 
 export function BoardsPage() {
   const { projectId } = useParams();
@@ -47,16 +48,16 @@ export function BoardsPage() {
           <Empty title="You cannot see boards here" />
         ) : !data.boards.length ? (
           <Empty title="No boards yet" action={data.canEdit && <Button onClick={() => void make()}><Plus /> Make the first one</Button>}>
-            A board is an infinite canvas to lay a subject out on — cards, arrows, images — and then present it, one step at a time.
+            A board is an infinite canvas to lay a subject out on with cards, arrows and images, and then present it, one step at a time.
           </Empty>
         ) : (
           <ul className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
             {data.boards.map((b) => (
               <li key={b._id}>
-                <Link to={`${base}/${b._id}`} className="group block rounded-lg border p-4 transition-colors hover:bg-muted/50">
+                <Link to={`${base}/${b._id}`} className="group block rounded-xl bg-card p-3 shadow-raised transition-[transform,box-shadow] duration-200 hover:-translate-y-0.5">
                   <BoardThumbnail cards={b.preview} />
-                  <p className="truncate font-medium">{b.name}</p>
-                  <p className="text-xs text-muted-foreground">
+                  <p className="truncate px-1 text-sm font-medium tracking-tight">{b.name}</p>
+                  <p className="px-1 pb-0.5 text-xs text-muted-foreground">
                     {b.cards} card{b.cards === 1 ? '' : 's'} · {b.updatedBy} · {formatDistanceToNowStrict(b.updatedAt, { addSuffix: true })}
                   </p>
                 </Link>
@@ -69,8 +70,8 @@ export function BoardsPage() {
   );
 }
 
-function BoardThumbnail({ cards }: { cards: { x: number; y: number; w: number; h: number; label: string }[] }) {
-  if (!cards.length) return <div className="mb-3 flex h-24 items-center justify-center rounded-md bg-muted/60"><Waypoints className="size-8 text-muted-foreground/60" aria-hidden /></div>;
+export function BoardThumbnail({ cards, className = 'mb-3 h-32' }: { cards: { x: number; y: number; w: number; h: number; label: string }[]; className?: string }) {
+  if (!cards.length) return <div className={cn('thumb-dots flex items-center justify-center rounded-lg', className)}><Waypoints className="size-8 text-muted-foreground/60" aria-hidden /></div>;
   const minX = Math.min(...cards.map((c) => c.x));
   const minY = Math.min(...cards.map((c) => c.y));
   const maxX = Math.max(...cards.map((c) => c.x + c.w));
@@ -78,7 +79,7 @@ function BoardThumbnail({ cards }: { cards: { x: number; y: number; w: number; h
   const width = Math.max(500, maxX - minX + 120);
   const height = Math.max(240, maxY - minY + 100);
   return (
-    <svg className="mb-3 h-24 w-full rounded-md bg-muted/60" viewBox={`${minX - 60} ${minY - 50} ${width} ${height}`} preserveAspectRatio="xMidYMid meet" role="img" aria-label="Board card preview">
+    <svg className={cn('thumb-dots w-full rounded-lg', className)} viewBox={`${minX - 60} ${minY - 50} ${width} ${height}`} preserveAspectRatio="xMidYMid meet" role="img" aria-label="Board card preview">
       {cards.map((card, i) => (
         <g key={i}>
           <rect x={card.x} y={card.y} width={card.w} height={card.h} rx="14" fill="var(--card)" stroke="var(--border)" strokeWidth="3" />

@@ -75,7 +75,7 @@ export function IssuesPage() {
   const open = rows.filter((r) => r.issue.status !== 'done' && r.issue.status !== 'canceled').length;
 
   return (
-    <div className="flex h-dvh flex-col">
+    <div className="flex h-(--shell-h) flex-col">
       <PageHeader
         crumbs={<span className="flex items-center gap-1.5"><span className="size-2.5 rounded-sm" style={{ background: entry.project.color }} aria-hidden />{entry.project.name}</span>}
         title="Issues"
@@ -86,7 +86,7 @@ export function IssuesPage() {
           </Button>
         )}
       </PageHeader>
-      <div className="flex flex-wrap items-center gap-2 border-b px-3 py-2">
+      <div className="flex flex-wrap items-center gap-2 border-b border-border/70 px-4 py-2">
         <div className="relative">
           <Search className="pointer-events-none absolute top-1/2 left-2 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden />
           <Input ref={search} value={q} onChange={(e) => setQ(e.target.value)} placeholder="Filter issues…" aria-label="Filter issues" className="h-8 w-56 pl-8" onKeyDown={(e) => e.key === 'Escape' && (setQ(''), e.currentTarget.blur())} />
@@ -103,11 +103,11 @@ export function IssuesPage() {
           ]}
         />
         <span className="text-sm text-muted-foreground">{open} open</span>
-        <div className="ml-auto flex rounded-md border p-0.5" role="group" aria-label="View">
-          <Button variant={view === 'list' ? 'secondary' : 'ghost'} size="xs" aria-pressed={view === 'list'} onClick={() => setView('list')}>
+        <div className="ml-auto flex rounded-lg bg-muted p-0.5" role="group" aria-label="View">
+          <Button variant="ghost" size="xs" className={cn(view === 'list' && 'bg-background text-foreground shadow-raised hover:bg-background dark:bg-white/10')} aria-pressed={view === 'list'} onClick={() => setView('list')}>
             <List /> List
           </Button>
-          <Button variant={view === 'board' ? 'secondary' : 'ghost'} size="xs" aria-pressed={view === 'board'} onClick={() => setView('board')}>
+          <Button variant="ghost" size="xs" className={cn(view === 'board' && 'bg-background text-foreground shadow-raised hover:bg-background dark:bg-white/10')} aria-pressed={view === 'board'} onClick={() => setView('board')}>
             <Columns3 /> Board
           </Button>
         </div>
@@ -122,7 +122,7 @@ export function IssuesPage() {
           title="No issues yet"
           action={data.canEdit && <Button onClick={() => setCreating('todo')}><Plus /> Create the first one</Button>}
         >
-          Issues are the work: give each one an owner — a person or an agent.
+          Issues are the work: give each one an owner, a person or an agent.
         </Empty>
       ) : view === 'list' ? (
         <ListView rows={rows} canEdit={data.canEdit} base={base} cursor={cursor} setCursor={setCursor} onAdd={setCreating} />
@@ -173,10 +173,10 @@ function ListView({
         const isCollapsed = collapsed[s];
         return (
           <section key={s} aria-label={STATUS[s].label}>
-            <div className="sticky top-0 z-[1] flex items-center gap-2 border-b bg-muted/60 px-3 py-1.5 backdrop-blur">
+            <div className="sticky top-0 z-[1] flex h-9 items-center gap-2 border-b border-border/60 bg-muted/70 px-4 backdrop-blur-md">
               <button
                 type="button"
-                className="flex items-center gap-2 text-sm font-medium"
+                className="flex items-center gap-2 text-[13px] font-medium"
                 aria-expanded={!isCollapsed}
                 onClick={() => setCollapsed((c) => ({ ...c, [s]: !c[s] }))}
               >
@@ -200,21 +200,21 @@ function ListView({
                     key={r.issue._id}
                     role="row"
                     aria-selected={selected}
-                    className={cn('group flex h-10 items-center gap-2 border-b px-3 text-sm hover:bg-muted/50', selected && 'bg-muted/70')}
+                    className={cn('group flex h-10 items-center gap-2.5 border-b border-border/50 px-4 text-[13px] transition-colors hover:bg-muted/45', selected && 'bg-accent')}
                     onMouseEnter={() => setCursor(i)}
                   >
                     <PriorityPicker compact value={r.issue.priority} disabled={!canEdit} onChange={(priority) => void act(r.issue._id, { priority })} />
-                    <span className="w-16 shrink-0 text-xs text-muted-foreground tabular-nums">{r.key}</span>
+                    <span className="w-12 shrink-0 font-mono sm:w-16 text-[11.5px] text-muted-foreground tabular-nums">{r.key}</span>
                     <StatusPicker compact value={r.issue.status} disabled={!canEdit} onChange={(status) => void act(r.issue._id, { status })} />
                     <button type="button" className="min-w-0 flex-1 truncate text-left" onClick={() => navigate(`${base}/${r.issue._id}`)}>
                       {r.issue.title}
                     </button>
                     <span className="hidden gap-1 md:flex">
                       {r.issue.labels.slice(0, 3).map((l) => (
-                        <Badge key={l} variant="outline" className="h-5 font-normal">{l}</Badge>
+                        <Badge key={l} variant="outline" className="h-5 gap-1.5 rounded-full font-normal text-muted-foreground"><span className="size-1.5 rounded-full bg-primary/70" aria-hidden />{l}</Badge>
                       ))}
                     </span>
-                    {r.issue.dueDate && <DueLabel date={r.issue.dueDate} done={r.issue.status === 'done'} />}
+                    {r.issue.dueDate && <span className="hidden sm:contents"><DueLabel date={r.issue.dueDate} done={r.issue.status === 'done'} /></span>}
                     <AssigneePicker compact value={r.assignee} disabled={!canEdit} onChange={(assigneeId) => void act(r.issue._id, { assigneeId })} />
                   </div>
                 );
@@ -253,7 +253,7 @@ function BoardView({ rows, canEdit, base, onAdd }: { rows: Row[]; canEdit: boole
           <section
             key={s}
             aria-label={`${STATUS[s].label}, ${column.length} issues`}
-            className={cn('flex w-72 shrink-0 flex-col rounded-lg bg-muted/40', over?.status === s && 'ring-2 ring-primary/40')}
+            className={cn('flex w-72 shrink-0 flex-col rounded-xl bg-muted/50', over?.status === s && 'ring-2 ring-primary/40')}
             onDragOver={(e) => {
               if (!canEdit || !dragging) return;
               e.preventDefault();
@@ -301,15 +301,15 @@ function BoardView({ rows, canEdit, base, onAdd }: { rows: Row[]; canEdit: boole
                     e.stopPropagation();
                     drop(s, over?.status === s ? over.index : i);
                   }}
-                  className={cn('rounded-md border bg-background p-2.5 shadow-xs', dragging === r.issue._id && 'opacity-40', canEdit && 'cursor-grab active:cursor-grabbing')}
+                  className={cn('rounded-lg bg-card p-3 shadow-raised transition-shadow', dragging === r.issue._id && 'opacity-40', canEdit && 'cursor-grab active:cursor-grabbing')}
                 >
                   <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                    <span className="tabular-nums">{r.key}</span>
+                    <span className="font-mono text-[11px] tabular-nums">{r.key}</span>
                     <span className="ml-auto">
                       {r.assignee && <Avatar name={r.assignee.name} url={r.assignee.avatarUrl} agent={r.assignee.kind === 'agent'} size={18} />}
                     </span>
                   </div>
-                  <button type="button" onClick={() => navigate(`${base}/${r.issue._id}`)} className="mt-1 block w-full text-left text-sm font-medium hover:underline">
+                  <button type="button" onClick={() => navigate(`${base}/${r.issue._id}`)} className="mt-1.5 block w-full text-left text-[13px] leading-snug font-medium">
                     {r.issue.title}
                   </button>
                   <div className="mt-2 flex flex-wrap items-center gap-1.5">
@@ -321,7 +321,7 @@ function BoardView({ rows, canEdit, base, onAdd }: { rows: Row[]; canEdit: boole
                     )}
                     {r.issue.dueDate && <DueLabel date={r.issue.dueDate} done={r.issue.status === 'done'} />}
                     {r.issue.labels.slice(0, 2).map((l) => (
-                      <Badge key={l} variant="outline" className="h-5 font-normal">{l}</Badge>
+                      <Badge key={l} variant="outline" className="h-5 gap-1.5 rounded-full font-normal text-muted-foreground"><span className="size-1.5 rounded-full bg-primary/70" aria-hidden />{l}</Badge>
                     ))}
                   </div>
                 </li>
