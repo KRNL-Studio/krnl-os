@@ -128,15 +128,15 @@ function AppSidebar({ data }: { data: WorkspaceData }) {
   const canCreateProject = data.me.role !== 'guest';
 
   return (
-    <Sidebar collapsible="offcanvas" aria-label="Workspace navigation">
+    <Sidebar variant="inset" collapsible="offcanvas" aria-label="Workspace navigation">
       <SidebarHeader>
         <WorkspaceSwitcher data={data} />
         <button
           type="button"
           onClick={openPalette}
-          className="flex h-8 w-full items-center gap-2 rounded-md border bg-background px-2 text-sm text-muted-foreground hover:bg-muted"
+          className="mt-1 flex h-8 w-full items-center gap-2 rounded-lg bg-background px-2.5 text-[13px] text-muted-foreground shadow-raised transition-colors hover:text-foreground dark:bg-white/[0.04]"
         >
-          <Search className="size-4" aria-hidden />
+          <Search className="size-3.5" aria-hidden />
           <span className="flex-1 text-left">Search or jump to…</span>
           <Kbd>⌘K</Kbd>
         </button>
@@ -237,9 +237,9 @@ function ProjectItem({
   return (
     <Collapsible open={open} onOpenChange={setOpen} render={<SidebarMenuItem />}>
       <CollapsibleTrigger render={<SidebarMenuButton isActive={pathname === root} />}>
-        <span className="size-2.5 shrink-0 rounded-sm" style={{ background: project.color }} aria-hidden />
+        <span className="size-2.5 shrink-0 rounded-[3px] shadow-[inset_0_0_0_1px_rgb(0_0_0/0.12)]" style={{ background: project.color }} aria-hidden />
         <span className="truncate">{project.name}</span>
-        <ChevronDown className="ml-auto transition-transform group-data-[panel-open]/collapsible:rotate-180" aria-hidden />
+        <ChevronDown className="ml-auto size-3.5! opacity-0 transition-[transform,opacity] group-hover/menu-button:opacity-60 group-data-[panel-open]/collapsible:rotate-180" aria-hidden />
       </CollapsibleTrigger>
       <CollapsibleContent>
         <SidebarMenuSub>
@@ -271,19 +271,19 @@ function WorkspaceSwitcher({ data }: { data: WorkspaceData }) {
         render={
           <button
             type="button"
-            className="flex h-10 w-full items-center gap-2 rounded-md px-2 text-left hover:bg-sidebar-accent"
+            className="flex h-10 w-full items-center gap-2.5 rounded-lg px-2 text-left transition-colors hover:bg-sidebar-accent"
             aria-label={`Workspace: ${data.workspace.name}. Switch workspace`}
           />
         }
       >
         <span
-          className="flex size-6 shrink-0 items-center justify-center rounded-md text-xs font-semibold text-white"
-          style={{ background: data.workspace.color }}
+          className="flex size-6 shrink-0 items-center justify-center rounded-md text-xs font-semibold text-white shadow-[inset_0_1px_0_0_rgb(255_255_255/0.25),0_1px_2px_rgb(0_0_0/0.2)]"
+          style={{ background: `linear-gradient(160deg, color-mix(in oklch, ${data.workspace.color}, white 18%), ${data.workspace.color})` }}
           aria-hidden
         >
           {data.workspace.name.slice(0, 1).toUpperCase()}
         </span>
-        <span className="flex-1 truncate font-semibold">{data.workspace.name}</span>
+        <span className="flex-1 truncate text-sm font-semibold tracking-tight text-sidebar-accent-foreground">{data.workspace.name}</span>
         <ChevronDown className="size-4 text-muted-foreground" aria-hidden />
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" className="w-64">

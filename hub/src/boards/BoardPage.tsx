@@ -220,7 +220,7 @@ function BoardPage() {
   };
 
   return (
-    <div className={cn('flex h-dvh flex-col', presenting && 'fixed inset-0 z-50 bg-background')}>
+    <div className={cn('flex h-(--shell-h) flex-col', presenting && 'fixed inset-0 z-50 bg-background')}>
       {!presenting && (
         <PageHeader
           crumbs={

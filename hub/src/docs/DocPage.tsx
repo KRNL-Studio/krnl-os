@@ -80,7 +80,7 @@ export function DocPage() {
   };
 
   return (
-    <div className="flex min-h-dvh flex-col">
+    <div className="flex min-h-full flex-col">
       <PageHeader
         crumbs={
           <Link to={back} className="flex items-center gap-1.5 hover:text-foreground">

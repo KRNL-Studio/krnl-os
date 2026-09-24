@@ -63,7 +63,7 @@ export function IssueDetail() {
   const canDelete = issue.creatorId === w.me._id || isAdmin(w);
 
   return (
-    <div className="flex h-dvh flex-col">
+    <div className="flex h-(--shell-h) flex-col">
       <PageHeader
         crumbs={
           <Link to={back} className="flex items-center gap-1.5 hover:text-foreground">
@@ -155,7 +155,7 @@ export function IssueDetail() {
                       <span><b className="font-medium text-foreground">{author?.name}</b> {entry.body} · {formatDistanceToNowStrict(entry._creationTime, { addSuffix: true })}</span>
                     </li>
                   ) : (
-                    <li key={entry._id} className="rounded-lg border p-3">
+                    <li key={entry._id} className="rounded-xl bg-card p-3 shadow-raised">
                       <div className="mb-1 flex items-center gap-2 text-sm">
                         <Avatar name={author?.name ?? '?'} url={author?.avatarUrl} agent={author?.kind === 'agent'} size={20} />
                         <b className="font-medium">{author?.name}</b>
@@ -173,7 +173,7 @@ export function IssueDetail() {
                 <div className="mt-4">
                   <Composer
                     allowQuestion={false}
-                    placeholder="Leave a comment — @mention a person or an agent"
+                    placeholder="Leave a comment. @mention a person or an agent"
                     onSend={async (body) => {
                       try {
                         await comment({ issueId: issue._id, body });

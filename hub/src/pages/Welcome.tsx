@@ -7,7 +7,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { errorText } from '@/lib/errors';
 import { takePendingCode } from '@/lib/pending';
-import { Logo } from '@/shell/Logo';
+import { AuthFrame } from '@/shell/AuthFrame';
 
 export function Welcome() {
   const me = useQuery(api.users.me);
@@ -35,14 +35,13 @@ export function Welcome() {
   };
 
   return (
-    <main className="flex min-h-dvh items-center justify-center px-4">
-      <div className="w-full max-w-md">
-        <Logo className="mb-8 size-10" />
-        <h1 className="text-2xl font-semibold tracking-tight">Welcome{me ? `, ${me.name.split(' ')[0]}` : ''}</h1>
-        <p className="mt-2 text-muted-foreground">
+    <AuthFrame className="max-w-md">
+      <div>
+        <h1 className="text-xl font-semibold tracking-tight">Welcome{me ? `, ${me.name.split(' ')[0]}` : ''}</h1>
+        <p className="mt-2 text-sm leading-relaxed text-muted-foreground">
           A workspace is your team's room. Projects are rooms inside it. You can invite people and agents to either.
         </p>
-        <form onSubmit={submit} className="mt-8 space-y-3">
+        <form onSubmit={submit} className="mt-7 space-y-2.5">
           <Label htmlFor="ws-name">Name your workspace</Label>
           <Input
             id="ws-name"
@@ -53,17 +52,17 @@ export function Welcome() {
             aria-invalid={!!error}
           />
           {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
-          <Button type="submit" className="w-full" disabled={!name.trim() || busy}>
+          <Button type="submit" className="!mt-4 h-9 w-full" disabled={!name.trim() || busy}>
             {busy ? 'Creating…' : 'Create workspace'}
           </Button>
         </form>
-        <div className="my-8 flex items-center gap-3 text-xs uppercase tracking-wide text-muted-foreground">
+        <div className="my-6 flex items-center gap-3 text-xs text-muted-foreground">
           <span className="h-px flex-1 bg-border" /> or <span className="h-px flex-1 bg-border" />
         </div>
-        <Button variant="outline" className="w-full" render={<Link to="/join" />}>
+        <Button variant="outline" className="h-9 w-full" render={<Link to="/join" />}>
           I have a room code
         </Button>
       </div>
-    </main>
+    </AuthFrame>
   );
 }

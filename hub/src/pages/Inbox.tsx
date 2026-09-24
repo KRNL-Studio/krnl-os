@@ -46,7 +46,7 @@ export function Inbox() {
             <TabsTrigger value="done">Done</TabsTrigger>
           </TabsList>
         </Tabs>
-        <ul className="mt-3 divide-y rounded-lg border" aria-label={tab === 'open' ? 'Open inbox items' : 'Done inbox items'}>
+        <ul className="animate-rise mt-3 divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised" aria-label={tab === 'open' ? 'Open inbox items' : 'Done inbox items'}>
           {items?.map((i) => <Row key={i.n._id} item={i} />)}
         </ul>
         {items && !items.length && (
@@ -81,7 +81,7 @@ function Row({ item }: { item: Item }) {
   };
 
   return (
-    <li className={cn('group flex items-start gap-3 px-3 py-3', !n.readAt && 'bg-primary/5')}>
+    <li className={cn('group flex items-start gap-3 px-4 py-3.5 transition-colors hover:bg-muted/40', !n.readAt && 'bg-primary/[0.035]')}>
       {actor ? <Avatar name={actor.name} agent={actor.kind === 'agent'} size={28} /> : <k.icon className="size-7 p-1 text-muted-foreground" aria-hidden />}
       <button type="button" onClick={open} className="min-w-0 flex-1 text-left">
         <span className="flex items-center gap-2 text-sm">
@@ -99,6 +99,7 @@ function Row({ item }: { item: Item }) {
         variant="ghost"
         size="icon-sm"
         aria-label={n.doneAt ? 'Move back to open' : 'Mark done'}
+        className="opacity-60 transition-opacity group-hover:opacity-100 focus-visible:opacity-100"
         title={n.doneAt ? 'Move back to open' : 'Mark done'}
         onClick={() => void setDone({ id: n._id, done: !n.doneAt })}
       >

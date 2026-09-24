@@ -75,10 +75,10 @@ export function DocsPage() {
           <Empty title="You cannot see docs here" />
         ) : !data.docs.length ? (
           <Empty title="No docs yet" action={data.canEdit && <Button onClick={() => void newDoc()}><Plus /> Write the first one</Button>}>
-            Specs, briefs, scripts, meeting notes. Everyone here — and your agents — can read and edit them together.
+            Specs, briefs, scripts, meeting notes. Everyone here, and your agents, can read and edit them together.
           </Empty>
         ) : (
-          <ul className="divide-y rounded-lg border">{(byParent.get('') ?? []).map((doc) => renderDoc(doc))}</ul>
+          <ul className="animate-rise divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised">{(byParent.get('') ?? []).map((doc) => renderDoc(doc))}</ul>
         )}
       </div>
     </>

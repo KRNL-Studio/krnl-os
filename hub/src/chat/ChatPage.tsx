@@ -49,7 +49,7 @@ export function WorkspaceChat() {
   const siblings = w.channels.filter((c) => !c.projectId);
   if (!channel) return <Navigate to={`/w/${w.workspace._id}/inbox`} replace />;
   return (
-    <div className="flex h-dvh flex-col">
+    <div className="flex h-(--shell-h) flex-col">
       <PageHeader title={<span className="flex items-center gap-1"><Hash className="size-4" aria-hidden />{channel.name}</span>}>
         <Online />
       </PageHeader>
@@ -68,7 +68,7 @@ export function ProjectChat() {
   const channel = channels.find((c) => c._id === channelId) ?? channels.find((c) => c.name === 'general') ?? channels[0];
   if (!channel) return <PageHeader title="No channels" />;
   return (
-    <div className="flex h-dvh flex-col">
+    <div className="flex h-(--shell-h) flex-col">
       <PageHeader
         crumbs={<span className="flex items-center gap-1.5"><span className="size-2.5 rounded-sm" style={{ background: entry.project.color }} aria-hidden />{entry.project.name}</span>}
         title={<span className="flex items-center gap-1"><Hash className="size-4" aria-hidden />{channel.name}</span>}

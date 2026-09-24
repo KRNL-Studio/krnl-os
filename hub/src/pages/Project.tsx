@@ -1,6 +1,6 @@
 import { lazy, Suspense, useState } from 'react';
 import { Link, Navigate, Route, Routes, useParams } from 'react-router';
-import { CircleDot, FileText, Hash, UserPlus, Waypoints } from 'lucide-react';
+import { ArrowRight, CircleDot, FileText, Hash, UserPlus, Waypoints } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { ProjectChat } from '@/chat/ChatPage';
 import { IssuesPage } from '@/issues/IssuesPage';
@@ -66,23 +66,28 @@ function Overview() {
           </Button>
         )}
       </PageHeader>
-      <div className="mx-auto w-full max-w-4xl px-4 py-8">
-        <div className="flex items-center gap-3">
-          <span className="flex size-10 items-center justify-center rounded-lg text-lg font-semibold text-white" style={{ background: project.color }} aria-hidden>
+      <div className="animate-rise mx-auto w-full max-w-4xl px-4 py-10 sm:px-6">
+        <div className="flex items-center gap-4">
+          <span className="flex size-12 items-center justify-center rounded-xl text-xl font-semibold text-white shadow-[inset_0_1px_0_rgb(255_255_255/0.25),0_4px_14px_-4px_rgb(0_0_0/0.3)]" style={{ background: `linear-gradient(155deg, color-mix(in oklch, ${project.color}, white 20%), ${project.color})` }} aria-hidden>
             {project.name[0]}
           </span>
           <div>
-            <h2 className="text-xl font-semibold tracking-tight">{project.name}</h2>
-            <p className="text-sm text-muted-foreground">{project.description || `Issues are ${project.key}-1, ${project.key}-2 and so on.`}</p>
+            <h2 className="text-2xl font-semibold tracking-[-0.02em]">{project.name}</h2>
+            <p className="mt-0.5 text-sm text-muted-foreground">{project.description || `Issues are ${project.key}-1, ${project.key}-2 and so on.`}</p>
           </div>
         </div>
-        <div className="mt-8 grid gap-3 sm:grid-cols-2">
+        <div className="mt-10 grid gap-3 sm:grid-cols-2">
           {areas
             .filter((a) => a.show)
             .map((a) => (
-              <Link key={a.to} to={`${base}/${a.to}`} className="group rounded-lg border p-4 transition-colors hover:bg-muted/60">
-                <a.icon className="size-5 text-primary" aria-hidden />
-                <p className="mt-3 font-medium">{a.label}</p>
+              <Link key={a.to} to={`${base}/${a.to}`} className="group rounded-xl bg-card p-4 shadow-raised transition-[transform,box-shadow] duration-200 hover:-translate-y-0.5">
+                <span className="flex size-9 items-center justify-center rounded-lg bg-primary/10 text-primary">
+                  <a.icon className="size-[18px]" aria-hidden />
+                </span>
+                <p className="mt-4 flex items-center gap-1.5 font-medium tracking-tight">
+                  {a.label}
+                  <ArrowRight className="size-3.5 -translate-x-1 opacity-0 transition-all group-hover:translate-x-0 group-hover:opacity-60" aria-hidden />
+                </p>
                 <p className="text-sm text-muted-foreground">{a.hint}</p>
               </Link>
             ))}

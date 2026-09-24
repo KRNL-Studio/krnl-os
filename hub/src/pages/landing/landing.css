@@ -1,0 +1,137 @@
+/* Landing page motion and backdrops. Everything here settles to its final
+   state under prefers-reduced-motion. */
+
+.landing {
+  --ease-out: cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+/* Hero backdrop: a fine grid that fades out, and two slow, soft orbs. */
+.hero-grid {
+  background-image:
+    linear-gradient(to right, color-mix(in oklch, var(--foreground) 7%, transparent) 1px, transparent 1px),
+    linear-gradient(to bottom, color-mix(in oklch, var(--foreground) 7%, transparent) 1px, transparent 1px);
+  background-size: 56px 56px;
+  mask-image: radial-gradient(ellipse 70% 55% at 50% 0%, black 30%, transparent 75%);
+}
+.hero-orb {
+  position: absolute;
+  border-radius: 9999px;
+  filter: blur(90px);
+  opacity: 0.55;
+  will-change: transform;
+}
+.hero-orb-a {
+  top: -14rem;
+  left: 50%;
+  width: 46rem;
+  height: 30rem;
+  margin-left: -30rem;
+  background: radial-gradient(closest-side, var(--glow), transparent);
+  animation: orb-a 18s ease-in-out infinite alternate;
+}
+.hero-orb-b {
+  top: -8rem;
+  left: 50%;
+  width: 36rem;
+  height: 26rem;
+  margin-left: -2rem;
+  background: radial-gradient(closest-side, oklch(0.7 0.14 220 / 18%), transparent);
+  animation: orb-b 22s ease-in-out infinite alternate;
+}
+@keyframes orb-a { to { transform: translate3d(8rem, 3rem, 0) scale(1.1); } }
+@keyframes orb-b { to { transform: translate3d(-10rem, 4rem, 0) scale(0.95); } }
+
+.hero-title {
+  background: linear-gradient(180deg, var(--foreground) 30%, color-mix(in oklch, var(--foreground) 62%, transparent));
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  padding-bottom: 0.06em;
+}
+
+.hero-in { animation: hero-in 0.9s var(--ease-out) both; }
+@keyframes hero-in {
+  from { opacity: 0; transform: translateY(14px); filter: blur(6px); }
+  to { opacity: 1; transform: none; filter: none; }
+}
+
+/* The product window rises and flattens out of a tilt. */
+.hero-stage { perspective: 1800px; }
+.hero-tilt {
+  transform-origin: 50% 0;
+  animation: hero-tilt 1.4s var(--ease-out) 0.35s both;
+}
+@keyframes hero-tilt {
+  from { opacity: 0; transform: translateY(40px) rotateX(18deg) scale(0.96); }
+  to { opacity: 1; transform: none; }
+}
+.hero-halo {
+  background: radial-gradient(ellipse at 50% 30%, var(--glow), transparent 70%);
+  filter: blur(40px);
+}
+.hero-window::before {
+  content: '';
+  position: absolute;
+  inset: 0 0 auto;
+  height: 1px;
+  background: linear-gradient(90deg, transparent, color-mix(in oklch, var(--primary) 70%, white), transparent);
+  opacity: 0.8;
+  z-index: 1;
+}
+
+.demo-msg { animation: demo-in 0.5s var(--ease-out) both; }
+.demo-pop { animation: demo-pop 0.45s var(--ease-out) both; }
+@keyframes demo-in { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: none; } }
+@keyframes demo-pop { from { opacity: 0; transform: scale(0.96); } to { opacity: 1; transform: none; } }
+.demo-dot { animation: dot 1s ease-in-out infinite; }
+@keyframes dot { 0%, 100% { opacity: 0.25; transform: none; } 50% { opacity: 1; transform: translateY(-2px); } }
+.term-caret { animation: caret 1s steps(1) infinite; }
+@keyframes caret { 50% { opacity: 0; } }
+
+.board-flow { stroke-dasharray: 4 5; animation: flow 1.6s linear infinite; }
+@keyframes flow { to { stroke-dashoffset: -18; } }
+
+/* Scroll reveals. */
+.reveal {
+  opacity: 0;
+  transform: translateY(18px);
+  transition: opacity 0.8s var(--ease-out), transform 0.8s var(--ease-out);
+}
+.reveal[data-shown] { opacity: 1; transform: none; }
+
+/* Tiles lift and pick up a soft light under the pointer. */
+.tile { transition: transform 0.4s var(--ease-out), box-shadow 0.4s var(--ease-out), opacity 0.8s var(--ease-out); }
+.tile::after {
+  content: '';
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  background: radial-gradient(600px circle at 50% 0%, var(--glow), transparent 45%);
+  opacity: 0;
+  transition: opacity 0.4s;
+}
+.tile:hover::after { opacity: 0.7; }
+@media (hover: hover) {
+  .tile[data-shown]:hover { transform: translateY(-3px); }
+}
+
+.section-glow { background: radial-gradient(ellipse 60% 50% at 80% 50%, var(--glow), transparent 70%); opacity: 0.6; }
+
+.btn-glow {
+  box-shadow: 0 1px 0 0 oklch(1 0 0 / 22%) inset, 0 0 0 1px color-mix(in oklch, var(--primary) 80%, black), 0 6px 20px -6px color-mix(in oklch, var(--primary) 70%, transparent);
+  background-image: linear-gradient(180deg, oklch(1 0 0 / 12%), transparent);
+}
+.btn-glow:hover { background-color: color-mix(in oklch, var(--primary) 90%, white); }
+
+.cta-bg {
+  background:
+    radial-gradient(ellipse 60% 70% at 50% 0%, var(--glow), transparent 70%),
+    linear-gradient(to bottom, var(--card), var(--background));
+}
+.cta { isolation: isolate; }
+
+@media (prefers-reduced-motion: reduce) {
+  .hero-orb, .hero-in, .hero-tilt, .demo-msg, .demo-pop, .demo-dot, .term-caret, .board-flow { animation: none !important; }
+  .reveal { opacity: 1; transform: none; transition: none; }
+}

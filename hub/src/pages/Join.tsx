@@ -7,6 +7,7 @@ import { Button } from '@/components/ui/button';
 import { InputOTP, InputOTPGroup, InputOTPSeparator, InputOTPSlot } from '@/components/ui/input-otp';
 import { errorText } from '@/lib/errors';
 import { Logo } from '@/shell/Logo';
+import { AuthFrame } from '@/shell/AuthFrame';
 
 const clean = (s: string) => s.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
 
@@ -101,5 +102,5 @@ export function Join({ embedded = false }: { embedded?: boolean }) {
     </div>
   );
   if (embedded) return body;
-  return <main className="flex min-h-dvh items-center justify-center px-4">{body}</main>;
+  return <AuthFrame className="max-w-lg">{body}</AuthFrame>;
 }

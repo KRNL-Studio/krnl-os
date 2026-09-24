@@ -49,7 +49,7 @@ export function NewAgent({ onClose, onConnect }: { onClose: () => void; onConnec
             </DialogDescription>
           </DialogHeader>
           {members && !hosts.length ? (
-            <div className="my-5 rounded-lg border p-4 text-sm">
+            <div className="my-5 rounded-xl bg-muted/50 p-4 text-sm">
               <p className="font-medium">Connect a device first</p>
               <p className="mt-1 text-muted-foreground">An agent needs a machine with Claude Code or Codex to run on.</p>
               <Button type="button" size="sm" className="mt-3" onClick={onConnect}>Connect a device</Button>

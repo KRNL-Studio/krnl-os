@@ -133,7 +133,7 @@ function Members() {
 function MemberList({ rows, onEdit }: { rows: Row[]; onEdit?: (r: Row) => void }) {
   const w = useWorkspace();
   return (
-    <ul className="divide-y rounded-lg border">
+    <ul className="animate-rise divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised">
       {rows.map((r) => (
         <li key={r.member._id} className="flex items-center gap-3 px-3 py-2.5">
           <Avatar name={r.member.name} url={r.avatarUrl} agent={r.member.kind === 'agent'} size={30} />
@@ -238,7 +238,7 @@ function AccessDialog({ row, onClose }: { row: Row; onClose: () => void }) {
           {elevated ? (
             <p className="rounded-md bg-muted px-3 py-2 text-sm text-muted-foreground">Owners and admins can do everything, in every room.</p>
           ) : (
-            <div className="space-y-4 rounded-lg border p-3">
+            <div className="space-y-4 rounded-xl bg-card p-4 shadow-raised">
               <div className="flex items-center justify-between gap-3">
                 <Label htmlFor="member-room">Room</Label>
                 <NativeSelect
@@ -300,7 +300,7 @@ function Codes() {
       <Button size="sm" onClick={() => setInvite(true)}>
         <Plus /> New code
       </Button>
-      <ul className="mt-4 divide-y rounded-lg border">
+      <ul className="animate-rise mt-4 divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised">
         {codes?.map((c) => {
           const dead = c.revoked || (c.expiresAt !== undefined && c.expiresAt < now) || (c.maxUses !== undefined && c.uses >= c.maxUses);
           return (
@@ -341,7 +341,7 @@ function AgentKeys() {
   return (
     <>
       <Section title="Device keys" desc="Each device's agents use its key. Revoking one cuts every agent on that device off at once.">
-        <ul className="divide-y rounded-lg border">
+        <ul className="animate-rise divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised">
           {keys?.map((k) => (
             <li key={k._id} className={cn('flex flex-wrap items-center gap-3 px-3 py-2.5', k.revoked && 'opacity-60')}>
               <span className="min-w-0 flex-1">
