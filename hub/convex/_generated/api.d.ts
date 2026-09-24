@@ -9,9 +9,9 @@
  */
 
 import type * as agentApi from "../agentApi.js";
+import type * as agents from "../agents.js";
 import type * as boards from "../boards.js";
 import type * as channels from "../channels.js";
-import type * as cloud from "../cloud.js";
 import type * as docs from "../docs.js";
 import type * as docsNode from "../docsNode.js";
 import type * as http from "../http.js";
@@ -34,7 +34,6 @@ import type * as prosemirror from "../prosemirror.js";
 import type * as rooms from "../rooms.js";
 import type * as runs from "../runs.js";
 import type * as search from "../search.js";
-import type * as secrets from "../secrets.js";
 import type * as users from "../users.js";
 import type * as workspaces from "../workspaces.js";
 
@@ -46,9 +45,9 @@ import type {
 
 declare const fullApi: ApiFromModules<{
   agentApi: typeof agentApi;
+  agents: typeof agents;
   boards: typeof boards;
   channels: typeof channels;
-  cloud: typeof cloud;
   docs: typeof docs;
   docsNode: typeof docsNode;
   http: typeof http;
@@ -71,7 +70,6 @@ declare const fullApi: ApiFromModules<{
   rooms: typeof rooms;
   runs: typeof runs;
   search: typeof search;
-  secrets: typeof secrets;
   users: typeof users;
   workspaces: typeof workspaces;
 }>;

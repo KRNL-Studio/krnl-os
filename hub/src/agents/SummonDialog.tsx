@@ -31,7 +31,7 @@ export function SummonDialog({
   const start = useMutation(api.runs.start);
   const now = Date.now();
   const startable = useMemo(
-    () => (members ?? []).filter((m) => m.member.kind === 'agent' && m.member.agent?.runtime !== 'cloud' && agentState(m, now).summonable),
+    () => (members ?? []).filter((m) => m.member.kind === 'agent' && agentState(m, now).summonable),
     [members, now],
   );
   const [who, setWho] = useState<string>(agentId ?? '');

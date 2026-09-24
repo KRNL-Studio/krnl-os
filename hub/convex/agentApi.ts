@@ -651,13 +651,23 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const names = Array.isArray(a.agents) ? (a.agents as string[]).slice(0, 20) : [];
     const key = (await ctx.db.get('apiKeys', me.agent!.keyId!))!;
     const out = [];
+    // Named agents (Scout, Editor…) run as one of this device's agents.
+    const named = (
+      await ctx.db.query('members').withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', me.workspaceId).eq('kind', 'agent')).take(500)
+    ).filter((m) => !m.removed && m.agent?.hostId && m.agent.keyId === key._id);
     for (const name of names) {
-      const { me: agent } = await agentFor(ctx, key.tokenHash, name);
-      const busy = await ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', agent._id).eq('status', 'running')).take(10);
-      const s = await ctx.db.query('agentStatus').withIndex('by_memberId', (q) => q.eq('memberId', agent._id)).unique();
-      await setStatus(ctx, agent, { device, runner: true, doing: busy.length ? s?.doing ?? 'running' : 'idle' });
-      const queued = await ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', agent._id).eq('status', 'queued')).take(20);
-      for (const r of queued) if (r.expiresAt > Date.now()) out.push({ id: r._id, agent: agent.name, prompt: r.prompt, cwd: r.cwd, project: r.projectId ? (await ctx.db.get('projects', r.projectId))?.name : undefined, issue: r.issueId });
+      const { me: host } = await agentFor(ctx, key.tokenHash, name);
+      for (const agent of [host, ...named.filter((m) => m.agent!.hostId === host._id)]) {
+        const busy = await ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', agent._id).eq('status', 'running')).take(10);
+        const s = await ctx.db.query('agentStatus').withIndex('by_memberId', (q) => q.eq('memberId', agent._id)).unique();
+        await setStatus(ctx, agent, { device, runner: true, doing: busy.length ? s?.doing ?? 'running' : 'idle' });
+        const queued = await ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', agent._id).eq('status', 'queued')).take(20);
+        for (const r of queued) {
+          if (r.expiresAt > Date.now()) {
+            out.push({ id: r._id, agent: agent.name, via: host.name, prompt: r.prompt, cwd: r.cwd, project: r.projectId ? (await ctx.db.get('projects', r.projectId))?.name : undefined, issue: r.issueId });
+          }
+        }
+      }
     }
     // Runs this device marked running that someone has since cancelled.
     const cancelled = await ctx.db.query('runs').withIndex('by_workspaceId_and_status', (q) => q.eq('workspaceId', me.workspaceId).eq('status', 'cancelled')).order('desc').take(50);
@@ -731,29 +741,6 @@ export const call = internalMutation({
     const { me } = await agentFor(ctx, tokenHash, agent);
     if (action !== 'runner_poll' && action !== 'checkin') await setStatus(ctx, me, {});
     return await fn(ctx, me, (args ?? {}) as Args);
-  },
-});
-
-/** The same calls for an agent that has no key: a cloud agent, acting from
- *  inside the deployment. */
-export const callAs = internalMutation({
-  args: { memberId: v.id('members'), action: v.string(), args: v.any() },
-  returns: v.any(),
-  handler: async (ctx, { memberId, action, args }) => {
-    const fn = ACTIONS[action];
-    const me = await ctx.db.get('members', memberId);
-    if (!fn || !me || me.removed || me.kind !== 'agent') fail('bad_request', 'Not available');
-    return await fn(ctx, me, (args ?? {}) as Args);
-  },
-});
-
-export const prepareDocWriteAs = internalMutation({
-  args: { memberId: v.id('members'), args: v.any() },
-  returns: v.object({ docId: v.id('docs'), created: v.boolean() }),
-  handler: async (ctx, { memberId, args }) => {
-    const me = await ctx.db.get('members', memberId);
-    if (!me || me.removed) fail('forbidden', 'Not available');
-    return await prepareDoc(ctx, me, (args ?? {}) as Args);
   },
 });
 

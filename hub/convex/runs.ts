@@ -15,6 +15,7 @@ export const TAIL_MAX = 4000;
 function preamble(agent: Doc<'members'>, by: Doc<'members'>, where: string, issueKey?: string) {
   return [
     `You are ${agent.name}, an agent in Atlas (${where}). ${by.name} started this run.`,
+    agent.agent?.instructions ? `Your standing instructions:\n${agent.agent.instructions}\n` : '',
     issueKey ? `It is about issue ${issueKey}.` : '',
     `Use the Atlas tools: call atlas_checkin as "${agent.name}" first${issueKey ? `, claim ${issueKey} with atlas_issue_update {claim: true}` : ''},`,
     'post a result with atlas_post {kind: "result"} when you finish, or a question with needs_reply if you are blocked.',
