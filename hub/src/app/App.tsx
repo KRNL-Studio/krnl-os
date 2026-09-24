@@ -6,6 +6,7 @@ import { api } from '../../convex/_generated/api';
 import { SignIn } from '@/pages/SignIn';
 import { Loading } from '@/shell/Loading';
 import { takePendingCode } from '@/lib/pending';
+import { Landing } from '@/pages/Landing';
 
 const Welcome = lazy(() => import('@/pages/Welcome').then((m) => ({ default: m.Welcome })));
 const Join = lazy(() => import('@/pages/Join').then((m) => ({ default: m.Join })));
@@ -25,6 +26,7 @@ export function App() {
       </AuthLoading>
       <Unauthenticated>
         <Routes>
+          <Route path="/" element={<Landing />} />
           <Route path="/join/:code?" element={<SignIn joining />} />
           <Route path="*" element={<SignIn />} />
         </Routes>
@@ -54,6 +56,7 @@ function SignedIn() {
   return (
     <Suspense fallback={<Loading />}><Routes>
       <Route path="/" element={<Home />} />
+      <Route path="/signin" element={<Navigate to="/" replace />} />
       <Route path="/welcome" element={<Welcome />} />
       <Route path="/join/:code?" element={<Join />} />
       <Route path="/w/:workspaceId" element={<Shell />}>
