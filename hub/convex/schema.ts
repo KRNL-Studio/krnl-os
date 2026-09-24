@@ -1,5 +1,4 @@
 import { defineSchema, defineTable } from 'convex/server';
-import { authTables } from '@convex-dev/auth/server';
 import { v } from 'convex/values';
 
 /*
@@ -52,26 +51,15 @@ export const runStatus = v.union(
 );
 
 export default defineSchema({
-  // Convex Auth's sessions, accounts and tokens, and its users table extended
-  // with ours.
-  ...authTables,
   users: defineTable({
+    // Optional so rows made while sign-in ran on Convex Auth still validate;
+    // those rows have none and are never matched to a WorkOS session.
+    tokenIdentifier: v.optional(v.string()),
     name: v.string(),
     email: v.optional(v.string()),
     avatarUrl: v.optional(v.string()),
     lastWorkspaceId: v.optional(v.id('workspaces')),
-    // Convex Auth's fields.
-    image: v.optional(v.string()),
-    emailVerificationTime: v.optional(v.number()),
-    phone: v.optional(v.string()),
-    phoneVerificationTime: v.optional(v.number()),
-    isAnonymous: v.optional(v.boolean()),
-    // Set on accounts from before Convex Auth (WorkOS). Cleared when the owner
-    // signs in again with the same email and the account is linked.
-    tokenIdentifier: v.optional(v.string()),
-  })
-    .index('email', ['email'])
-    .index('phone', ['phone']),
+  }).index('by_tokenIdentifier', ['tokenIdentifier']),
 
   workspaces: defineTable({
     name: v.string(),

@@ -1,5 +1,4 @@
 import { ConvexError } from 'convex/values';
-import { getAuthUserId } from '@convex-dev/auth/server';
 import type { Infer } from 'convex/values';
 import type { Doc, Id } from '../_generated/dataModel';
 import type { MutationCtx, QueryCtx } from '../_generated/server';
@@ -40,8 +39,12 @@ function minPerms(a: Perms, b: Perms): Perms {
 
 /** The signed-in user's row, or null if they are signed out or not yet provisioned. */
 export async function currentUser(ctx: Ctx): Promise<Doc<'users'> | null> {
-  const userId = await getAuthUserId(ctx);
-  return userId ? await ctx.db.get('users', userId) : null;
+  const identity = await ctx.auth.getUserIdentity();
+  if (!identity) return null;
+  return await ctx.db
+    .query('users')
+    .withIndex('by_tokenIdentifier', (q) => q.eq('tokenIdentifier', identity.tokenIdentifier))
+    .unique();
 }
 
 export async function requireUser(ctx: Ctx): Promise<Doc<'users'>> {
