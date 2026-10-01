@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
-import { Authenticated, AuthLoading, Unauthenticated, useConvexAuth, useMutation, useQuery } from 'convex/react';
-import { Navigate, Route, Routes } from 'react-router';
+import { useConvexAuth, useMutation, useQuery } from 'convex/react';
+import { Navigate, Route, Routes, useLocation } from 'react-router';
 import { useAuth } from '@workos-inc/authkit-react';
 import { api } from '../../convex/_generated/api';
 import { SignIn } from '@/pages/SignIn';
@@ -18,24 +18,58 @@ const WorkspaceChat = lazy(() => import('@/chat/ChatPage').then((m) => ({ defaul
 const MyIssues = lazy(() => import('@/issues/MyIssues').then((m) => ({ default: m.MyIssues })));
 const AgentsPage = lazy(() => import('@/agents/AgentsPage').then((m) => ({ default: m.AgentsPage })));
 
-export function App() {
+/** Remembers whether this browser had a session, so a first-time visitor sees
+ *  the landing page straight away instead of a spinner while auth settles. */
+const HINT = 'atlas.session';
+const hasSession = () => {
+  try {
+    return localStorage.getItem(HINT) === '1';
+  } catch {
+    return false;
+  }
+};
+const markSession = (on: boolean) => {
+  try {
+    if (on) localStorage.setItem(HINT, '1');
+    else localStorage.removeItem(HINT);
+  } catch {
+    /* private mode: the spinner is the fallback */
+  }
+};
+
+/** Warm the pages people open first once the app is idle, so the first click is instant. */
+function warmRoutes() {
+  void import('@/shell/Shell');
+  const run = () => {
+    void import('@/pages/Inbox');
+    void import('@/chat/ChatPage');
+    void import('@/pages/Project');
+    void import('@/issues/MyIssues');
+  };
+  if ('requestIdleCallback' in window) window.requestIdleCallback(run, { timeout: 3000 });
+  else setTimeout(run, 1500);
+}
+
+function SignedOut() {
+  const { isLoading } = useConvexAuth();
+  useEffect(() => {
+    if (!isLoading) markSession(false);
+  }, [isLoading]);
   return (
-    <>
-      <AuthLoading>
-        <Loading />
-      </AuthLoading>
-      <Unauthenticated>
-        <Routes>
-          <Route path="/" element={<Landing />} />
-          <Route path="/join/:code?" element={<SignIn joining />} />
-          <Route path="*" element={<SignIn />} />
-        </Routes>
-      </Unauthenticated>
-      <Authenticated>
-        <SignedIn />
-      </Authenticated>
-    </>
+    <Routes>
+      <Route path="/" element={<Landing />} />
+      <Route path="/join/:code?" element={<SignIn joining />} />
+      <Route path="*" element={<SignIn />} />
+    </Routes>
   );
+}
+
+export function App() {
+  const { pathname } = useLocation();
+  const { isLoading, isAuthenticated } = useConvexAuth();
+  if (isAuthenticated) return <SignedIn />;
+  if (isLoading && !(pathname === '/' && !hasSession())) return <Loading />;
+  return <SignedOut />;
 }
 
 /** Makes sure the user row exists before anything asks for it. */
@@ -43,7 +77,12 @@ function SignedIn() {
   const { isAuthenticated } = useConvexAuth();
   const { user } = useAuth();
   const ensure = useMutation(api.users.ensure);
-  const [ready, setReady] = useState(false);
+  // A returning browser already has its user row: show the app while ensure runs.
+  const [ready, setReady] = useState(hasSession);
+  useEffect(() => {
+    markSession(true);
+    warmRoutes();
+  }, []);
   useEffect(() => {
     if (!isAuthenticated) return;
     const name = [user?.firstName, user?.lastName].filter(Boolean).join(' ') || undefined;
