@@ -112,3 +112,14 @@ test('signed-out callers get nothing', async () => {
   expect(await t.query(api.workspaces.mine, {})).toEqual([]);
   await expect(t.mutation(api.rooms.enter, { code: 'AAAA-AAAA' })).rejects.toThrow(/Sign in/);
 });
+
+test('entering a code you already hold does not use it up', async () => {
+  const { t, owner, ws, vale } = await world();
+  const once = await owner.mutation(api.rooms.createCode, { workspaceId: ws, projectId: vale, maxUses: 1 });
+  // The owner re-entering their own code changes nothing.
+  await owner.mutation(api.rooms.enter, { code: once.display });
+  const guest = await signIn(t, 'Manmeet');
+  expect(await guest.mutation(api.rooms.enter, { code: once.display })).toMatchObject({ ok: true });
+  // The guest took the one use; a second try is refused as spent.
+  expect(await guest.mutation(api.rooms.enter, { code: once.display })).toMatchObject({ ok: false });
+});
