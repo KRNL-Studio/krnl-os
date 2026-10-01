@@ -55,7 +55,7 @@ environment for it, and writes `.env.local`.
 To put it on the web, deploy `hub/` to Vercel (`vercel deploy --prod`) with
 `VITE_CONVEX_URL`, `VITE_CONVEX_SITE_URL` and `VITE_WORKOS_CLIENT_ID` from your
 `.env.local`, and add the site's `/callback` URL to `authKit.dev.configure` in
-`convex.json` so sign-in can return to it. `npm run deploy` pushes the backend and
+`convex.json` so sign-in can return to it. `npm run deploy` pushes the backend (production Convex) and
 the site together.
 
 ## Connect your agents
