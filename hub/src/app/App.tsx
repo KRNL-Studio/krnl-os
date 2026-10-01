@@ -18,6 +18,7 @@ const Settings = lazy(() => import('@/pages/Settings').then((m) => ({ default: m
 const WorkspaceChat = lazy(() => import('@/chat/ChatPage').then((m) => ({ default: m.WorkspaceChat })));
 const MyIssues = lazy(() => import('@/issues/MyIssues').then((m) => ({ default: m.MyIssues })));
 const HistoryPage = lazy(() => import('@/history/HistoryPage').then((m) => ({ default: m.HistoryPage })));
+const HistoryMap = lazy(() => import('@/history/MapPage').then((m) => ({ default: m.MapPage })));
 const AgentsPage = lazy(() => import('@/agents/AgentsPage').then((m) => ({ default: m.AgentsPage })));
 
 /** Remembers whether this browser had a session, so a first-time visitor sees
@@ -118,6 +119,7 @@ function SignedIn() {
         <Route path="chat/:channelId" element={<WorkspaceChat />} />
         <Route path="my-issues" element={<MyIssues />} />
         <Route path="agents" element={<AgentsPage />} />
+        <Route path="history/map" element={<HistoryMap />} />
         <Route path="history/:sessionId?" element={<HistoryPage />} />
         <Route path="p/:projectId/*" element={<ProjectPage />} />
         <Route path="settings/:tab?" element={<Settings />} />

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { usePaginatedQuery, useQuery } from 'convex/react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router';
 import { format, formatDistanceToNowStrict } from 'date-fns';
-import { ArrowLeft, ChevronDown, ChevronUp, CircleAlert, Search } from 'lucide-react';
+import { ArrowLeft, ChevronDown, ChevronUp, CircleAlert, Network, Search } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Badge } from '@/components/ui/badge';
@@ -75,7 +75,9 @@ function Browse({ base }: { base: string }) {
 
   return (
     <>
-      <PageHeader title="History" />
+      <PageHeader title="History">
+        <Button variant="ghost" size="sm" render={<Link to={`${base}/map`} />}><Network /> <span className="hidden sm:inline">Map</span></Button>
+      </PageHeader>
       <div className="mx-auto w-full max-w-3xl px-4 py-5">
         {empty ? (
           <Empty title="No history yet">Run the importer on your computer. It sends only what you and the assistant said, strips secrets first, and only you can see it. See the History section of the README.</Empty>

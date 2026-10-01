@@ -362,6 +362,27 @@ export const list = query({
   },
 });
 
+/** What the map draws: sessions with their labels. Decisions and open work come separately, only when asked for. */
+export const map = query({
+  args: {},
+  returns: v.array(v.object({ id: v.id('historySessions'), title: v.string(), project: v.string(), source: v.string(), topic: v.optional(v.string()), kind: v.optional(v.string()), outcome: v.optional(v.string()), flagged: v.optional(v.boolean()), endedAt: v.number(), messages: v.number() })),
+  handler: async (ctx) => {
+    const user = await requireUser(ctx);
+    return (await all(ctx, user._id)).map((s) => ({ id: s._id, title: s.title.slice(0, 80), project: s.project, source: s.source, topic: s.topic, kind: s.kind, outcome: s.outcome, flagged: s.flagged, endedAt: s.endedAt, messages: s.messageCount }));
+  },
+});
+
+/** Decisions and open work of one project (the map shows them per project to stay light). */
+export const mapItems = query({
+  args: { project: v.string() },
+  returns: v.array(v.object({ id: v.id('historyItems'), session: v.id('historySessions'), type: v.union(v.literal('decision'), v.literal('open')), seq: v.number(), text: v.string(), state: v.optional(v.union(v.literal('superseded'), v.literal('resolved'))), flagged: v.optional(v.boolean()) })),
+  handler: async (ctx, { project }) => {
+    const user = await requireUser(ctx);
+    const items = await ctx.db.query('historyItems').withIndex('by_userId_and_project_and_at', (q) => q.eq('userId', user._id).eq('project', project)).order('desc').take(1500);
+    return items.map((i) => ({ id: i._id, session: i.sessionId, type: i.type, seq: i.seq, text: i.text.slice(0, 140), state: i.state, flagged: i.flagged }));
+  },
+});
+
 /** What you can filter by: kinds, outcomes and (within a project) topics, with counts. */
 export const facets = query({
   args: { project: v.optional(v.string()) },
