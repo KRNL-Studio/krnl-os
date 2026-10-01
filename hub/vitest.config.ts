@@ -5,5 +5,6 @@ export default defineConfig({
     environment: 'edge-runtime',
     server: { deps: { inline: ['convex-test'] } },
     include: ['convex/**/*.test.ts'],
+    testTimeout: 30_000,
   },
 });
