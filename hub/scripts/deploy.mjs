@@ -3,6 +3,8 @@
 import { spawnSync } from 'node:child_process';
 
 const env = { ...process.env, VERCEL_PROJECT_PRODUCTION_URL: process.env.VERCEL_PROJECT_PRODUCTION_URL || 'atlas.krnl.studio' };
+// Always target production, whatever dev deployment .env.local points at (unless a deploy key is set).
+if (!env.CONVEX_DEPLOY_KEY) env.CONVEX_DEPLOYMENT = process.env.ATLAS_CONVEX_PROD || 'prod:disciplined-chipmunk-840';
 const run = (cmd, args) => {
   console.log(`\n> ${cmd} ${args.join(' ')}`);
   const r = spawnSync(cmd, args, { stdio: 'inherit', env, shell: process.platform === 'win32' });

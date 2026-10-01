@@ -88,7 +88,8 @@ Ship with `npm run deploy` from `hub/`. It runs, in this order and stopping on t
 
 1. `npx convex deploy --yes`, the backend first, because the new site may call a new function.
    It needs `npx convex login` (or `CONVEX_DEPLOY_KEY`) and `VERCEL_PROJECT_PRODUCTION_URL`
-   (the script sets it to `atlas.krnl.studio`), which `convex.json` uses to resolve the AuthKit
+   (the script sets it to `atlas.krnl.studio`) and targets `prod:disciplined-chipmunk-840` itself
+   (override with `ATLAS_CONVEX_PROD`). `convex.json` uses `VERCEL_PROJECT_PRODUCTION_URL` to resolve the AuthKit
    redirect URI; without it the deploy fails with "Cannot resolve template".
 2. `vercel deploy --prod --yes`, the site (run `vercel link --project atlas` once first).
 
