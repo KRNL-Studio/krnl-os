@@ -145,7 +145,7 @@ function MemberList({ rows, onEdit }: { rows: Row[]; onEdit?: (r: Row) => void }
             <p className="truncate text-xs text-muted-foreground">{r.email ?? summarize(r, w)}</p>
           </div>
           <Badge variant="secondary" className="capitalize">{r.member.role}</Badge>
-          {onEdit && (
+          {onEdit && !(r.member._id === w.me._id && (r.member.role === 'owner' || r.member.role === 'admin')) && (
             <Button variant="ghost" size="sm" onClick={() => onEdit(r)} aria-label={`Edit access for ${r.member.name}`}>
               Access
             </Button>
