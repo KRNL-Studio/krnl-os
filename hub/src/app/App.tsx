@@ -6,6 +6,7 @@ import { api } from '../../convex/_generated/api';
 import { SignIn } from '@/pages/SignIn';
 import { Loading } from '@/shell/Loading';
 import { prefetchRoute } from '@/lib/prefetch';
+import { hasSession, markSession } from '@/lib/session';
 import { takePendingCode } from '@/lib/pending';
 import { Landing } from '@/pages/Landing';
 
@@ -20,25 +21,6 @@ const MyIssues = lazy(() => import('@/issues/MyIssues').then((m) => ({ default: 
 const HistoryPage = lazy(() => import('@/history/HistoryPage').then((m) => ({ default: m.HistoryPage })));
 const HistoryMap = lazy(() => import('@/history/MapPage').then((m) => ({ default: m.MapPage })));
 const AgentsPage = lazy(() => import('@/agents/AgentsPage').then((m) => ({ default: m.AgentsPage })));
-
-/** Remembers whether this browser had a session, so a first-time visitor sees
- *  the landing page straight away instead of a spinner while auth settles. */
-const HINT = 'atlas.session';
-const hasSession = () => {
-  try {
-    return localStorage.getItem(HINT) === '1';
-  } catch {
-    return false;
-  }
-};
-const markSession = (on: boolean) => {
-  try {
-    if (on) localStorage.setItem(HINT, '1');
-    else localStorage.removeItem(HINT);
-  } catch {
-    /* private mode: the spinner is the fallback */
-  }
-};
 
 /** Start the shell and the page this URL opens while the user row is ensured. */
 function warmRoutes() {

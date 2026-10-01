@@ -2,7 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import { Bell, Bot, CircleDot, FileText, GitPullRequest, Hash, Play, Plus, Send, Waypoints } from 'lucide-react';
 import { Logo } from '@/shell/Logo';
 import { cn } from '@/lib/utils';
-import { prefersReducedMotion, useInView, useSequence } from './motion';
+import { prefersReducedMotion, useLive, useSequence } from './motion';
 
 /* A tour of the rooms inside a project. One window, one room at a time: the
    chips pick a room, and it moves on by itself until someone picks one. */
@@ -17,16 +17,16 @@ const ROOMS = [
 type RoomKey = (typeof ROOMS)[number]['key'];
 
 export function Rooms() {
-  const [ref, seen] = useInView<HTMLDivElement>('0px 0px -20% 0px');
+  const [ref, live] = useLive<HTMLDivElement>('0px 0px -20% 0px');
   const [at, setAt] = useState(0);
   const [held, setHeld] = useState(false);
   const touched = useRef(false);
 
   useEffect(() => {
-    if (!seen || touched.current || held || prefersReducedMotion()) return;
+    if (!live || touched.current || held || prefersReducedMotion()) return;
     const t = setTimeout(() => setAt((i) => (i + 1) % ROOMS.length), 5200);
     return () => clearTimeout(t);
-  }, [seen, at, held]);
+  }, [live, at, held]);
 
   const room = ROOMS[at];
   const pick = (i: number) => {
@@ -35,7 +35,7 @@ export function Rooms() {
   };
 
   return (
-    <div ref={ref}>
+    <div ref={ref} data-live={live}>
       <div className="flex flex-wrap justify-center gap-2" role="tablist" aria-label="Rooms">
         {ROOMS.map((r, i) => (
           <button
@@ -100,21 +100,21 @@ export function Rooms() {
           </div>
         </aside>
         <div className="relative min-w-0 flex-1 overflow-hidden">
-          <Pane key={room.key} k={room.key} />
+          <Pane key={room.key} k={room.key} live={live} />
         </div>
       </div>
     </div>
   );
 }
 
-function Pane({ k }: { k: RoomKey }) {
+function Pane({ k, live }: { k: RoomKey; live: boolean }) {
   switch (k) {
     case 'chat':
       return <ChatPane />;
     case 'issues':
       return <IssuesPane />;
     case 'docs':
-      return <DocsPane />;
+      return <DocsPane live={live} />;
     case 'boards':
       return <BoardsPane />;
     case 'inbox':
@@ -234,8 +234,8 @@ function IssuesPane() {
 
 const TYPED = 'Resumes should read in six seconds, so Vale leads with the result.';
 
-function DocsPane() {
-  const step = useSequence(TYPED.length + 1, 38, 2600, true);
+function DocsPane({ live }: { live: boolean }) {
+  const step = useSequence(TYPED.length + 1, 38, 2600, live);
   return (
     <div className="flex h-full flex-col" aria-hidden>
       <Head k="docs" title="Vale brief" meta="Edited just now">

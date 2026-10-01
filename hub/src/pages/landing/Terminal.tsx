@@ -1,4 +1,4 @@
-import { useInView, useSequence } from './motion';
+import { useLive, useSequence } from './motion';
 
 /* Connecting a device, as it looks in a terminal: one command, then the
    runner reports what it found. Types itself out while on screen. */
@@ -13,13 +13,13 @@ const OUT = [
 ] as const;
 
 export function Terminal() {
-  const [ref, seen] = useInView<HTMLDivElement>();
+  const [ref, live] = useLive<HTMLDivElement>('0px 0px -12% 0px');
   const total = CMD.length + OUT.length * 6 + 1;
-  const step = useSequence(total, 28, 5000, seen);
+  const step = useSequence(total, 28, 5000, live);
   const typed = CMD.slice(0, Math.min(step, CMD.length));
   const lines = step > CMD.length ? Math.min(OUT.length, Math.floor((step - CMD.length) / 6) + 1) : 0;
   return (
-    <div ref={ref} className="overflow-hidden rounded-[18px] bg-[#1c1a24] text-left font-mono text-[11.5px] leading-relaxed sm:text-[12.5px] text-[#d9d5e6] shadow-[0_0_0_1px_rgb(23_20_31/0.2),0_30px_60px_-24px_rgb(23_20_31/0.55)]">
+    <div ref={ref} data-live={live} className="overflow-hidden rounded-[18px] bg-[#1c1a24] text-left font-mono text-[11.5px] leading-relaxed sm:text-[12.5px] text-[#d9d5e6] shadow-[0_0_0_1px_rgb(23_20_31/0.2),0_30px_60px_-24px_rgb(23_20_31/0.55)]">
       <div className="flex h-10 items-center gap-1.5 bg-[#24212e] px-4" aria-hidden>
         <span className="size-2.5 rounded-full bg-[#ff5f57]" />
         <span className="size-2.5 rounded-full bg-[#febc2e]" />

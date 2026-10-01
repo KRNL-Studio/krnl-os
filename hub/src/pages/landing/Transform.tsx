@@ -133,7 +133,7 @@ export function Transform() {
             <div className="relative overflow-hidden" style={{ height: L.h, background: 'var(--paper-2)' }}>
               <div aria-hidden className="l-dots absolute inset-0 transition-opacity duration-700" style={{ opacity: tidy ? 0 : 1 }} />
               {L.pieces.map((p, i) => (
-                <Card key={p.key} p={p} i={i} tidy={tidy} narrow={L === NARROW} />
+                <Card key={p.key} p={p} i={i} tidy={tidy} narrow={L === NARROW} withTidy={tidy || seen} />
               ))}
               <Notes tidy={tidy} narrow={L === NARROW} />
             </div>
@@ -172,7 +172,7 @@ function Chrome({ tidy, narrow }: { tidy: boolean; narrow: boolean }) {
   );
 }
 
-function Card({ p, i, tidy, narrow }: { p: Piece; i: number; tidy: boolean; narrow: boolean }) {
+function Card({ p, i, tidy, narrow, withTidy }: { p: Piece; i: number; tidy: boolean; narrow: boolean; withTidy: boolean }) {
   const r = tidy ? p.after : p.before;
   const dark = p.key === 'terminal' && !tidy;
   return (
@@ -195,9 +195,12 @@ function Card({ p, i, tidy, narrow }: { p: Piece; i: number; tidy: boolean; narr
       <div className="absolute inset-0 transition-opacity duration-500" style={{ opacity: tidy ? 0 : 1, transitionDelay: tidy ? `${i * 45 + 120}ms` : `${i * 45 + 250}ms` }}>
         <Messy k={p.key as Key} />
       </div>
-      <div className="absolute inset-0 transition-opacity duration-500" style={{ opacity: tidy ? 1 : 0, transitionDelay: tidy ? `${i * 45 + 280}ms` : '0ms' }}>
-        <Tidy k={p.key as Key} narrow={narrow} on={tidy} />
-      </div>
+      {/* The tidy layer is built once the hero has painted, not in the first render. */}
+      {withTidy && (
+        <div className="absolute inset-0 transition-opacity duration-500" style={{ opacity: tidy ? 1 : 0, transitionDelay: tidy ? `${i * 45 + 280}ms` : '0ms' }}>
+          <Tidy k={p.key as Key} narrow={narrow} on={tidy} />
+        </div>
+      )}
     </div>
   );
 }
