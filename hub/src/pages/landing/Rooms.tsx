@@ -381,7 +381,7 @@ export function Av({ n, c, size = 24, agent = false, ring = false }: { n: string
   return (
     <span
       className={cn('inline-flex shrink-0 items-center justify-center font-semibold text-white', ring && 'ring-2 ring-white')}
-      style={{ width: size, height: size, borderRadius: agent ? size * 0.3 : 9999, background: c, fontSize: size * 0.4 }}
+      style={{ width: size, height: size, borderRadius: agent ? size * 0.3 : 9999, background: c === 'var(--mint)' ? 'var(--mint-ink)' : c, fontSize: size * 0.4 }}
     >
       {agent ? <Bot style={{ width: size * 0.58, height: size * 0.58 }} /> : initials}
     </span>
