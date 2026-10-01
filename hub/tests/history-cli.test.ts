@@ -1,0 +1,169 @@
+// @vitest-environment node
+// The importer's parser, against small samples with the real files' structure and invented words.
+import { expect, test } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+// @ts-expect-error plain JS module served to users
+import { clean, importFile, parseLine, run } from '../public/agent/atlas-history.mjs';
+
+const j = (o: unknown) => JSON.stringify(o);
+const T = (n: number) => `2026-09-0${n}T10:00:00.000Z`;
+
+const claudeSample = [
+  j({ type: 'user', sessionId: 'c1', cwd: '/home/dev/shop', gitBranch: 'main', timestamp: T(1), message: { role: 'user', content: 'Why does checkout hang on the coupon step?' } }),
+  j({ type: 'assistant', timestamp: T(1), message: { role: 'assistant', model: 'm', content: [{ type: 'thinking', thinking: 'secret thoughts', signature: 'x' }] } }),
+  j({ type: 'assistant', timestamp: T(1), message: { role: 'assistant', model: 'm', content: [{ type: 'tool_use', id: 't1', name: 'Read', input: { file_path: '/x' } }] } }),
+  j({ type: 'user', timestamp: T(1), message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 't1', content: 'HUGE TOOL OUTPUT' }] } }),
+  j({ type: 'assistant', timestamp: T(2), message: { role: 'assistant', model: 'm', content: [{ type: 'text', text: 'The coupon lookup retries forever when the API key is wrong.' }] } }),
+  j({ type: 'user', isSidechain: true, timestamp: T(2), message: { role: 'user', content: 'subagent prompt' } }),
+  j({ type: 'user', isMeta: true, timestamp: T(2), message: { role: 'user', content: 'meta line' } }),
+  j({ type: 'user', timestamp: T(2), message: { role: 'user', content: '<local-command-stdout>ok</local-command-stdout>' } }),
+  j({ type: 'assistant', timestamp: T(2), message: { role: 'assistant', model: '<synthetic>', content: [{ type: 'text', text: 'No response requested.' }] } }),
+  j({ type: 'attachment', timestamp: T(2), attachment: { type: 'x' } }),
+  'not json at all',
+  j({ type: 'user', timestamp: T(3), message: { role: 'user', content: [{ type: 'text', text: 'Use sk-ant-api03-AAAAAAAAAAAAAAAAAAAAAAAAAAAA to retry' }] } }),
+].join('\n') + '\n';
+
+const codexSample = [
+  j({ type: 'session_meta', timestamp: T(1), payload: { id: 'x1', timestamp: T(1), cwd: '/home/dev/api', git: { branch: 'dev' }, source: 'vscode', base_instructions: { text: 'long boilerplate' } } }),
+  j({ type: 'response_item', timestamp: T(1), payload: { type: 'message', role: 'developer', content: [{ type: 'input_text', text: 'system rules' }] } }),
+  j({ type: 'response_item', timestamp: T(1), payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: '<environment_context>\n<cwd>/x</cwd></environment_context>' }] } }),
+  j({ type: 'response_item', timestamp: T(2), payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Add pagination to the orders endpoint' }] } }),
+  j({ type: 'response_item', timestamp: T(2), payload: { type: 'reasoning', summary: [] } }),
+  j({ type: 'response_item', timestamp: T(2), payload: { type: 'function_call_output', output: 'TOOL' } }),
+  j({ type: 'event_msg', timestamp: T(2), payload: { type: 'item_completed' } }),
+  j({ type: 'response_item', timestamp: T(3), payload: { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'Added limit and cursor parameters.' }] } }),
+].join('\n') + '\n';
+
+const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'atlas-history-'));
+const collect = () => {
+  const sent: { id: string; from: number; messages: { role: string; text: string }[]; [k: string]: unknown }[] = [];
+  return { sent, send: async (s: (typeof sent)[number]) => void sent.push(s) };
+};
+
+test('Claude Code: keeps what was said, drops tools, thinking, helpers and injected text', async () => {
+  const dir = tmp();
+  const file = path.join(dir, 'c1.jsonl');
+  fs.writeFileSync(file, claudeSample);
+  const { sent, send } = collect();
+  await importFile('claude', file, {}, send);
+  expect(sent).toHaveLength(1);
+  expect(sent[0]).toMatchObject({ source: 'claude', id: 'c1', cwd: '/home/dev/shop', branch: 'main', title: 'Why does checkout hang on the coupon step?', from: 0 });
+  expect(sent[0].messages.map((m) => `${m.role}: ${m.text}`)).toEqual([
+    'user: Why does checkout hang on the coupon step?',
+    'assistant: The coupon lookup retries forever when the API key is wrong.',
+    'user: Use [redacted] to retry',
+  ]);
+});
+
+test('Codex: session meta, user and assistant messages only; helper sessions are skipped', async () => {
+  const dir = tmp();
+  const file = path.join(dir, 'rollout-2026-09-01T10-00-00-x1.jsonl');
+  fs.writeFileSync(file, codexSample);
+  const { sent, send } = collect();
+  await importFile('codex', file, {}, send);
+  expect(sent[0]).toMatchObject({ id: 'x1', cwd: '/home/dev/api', branch: 'dev', title: 'Add pagination to the orders endpoint' });
+  expect(sent[0].messages.map((m) => m.role)).toEqual(['user', 'assistant']);
+
+  const helper = path.join(dir, 'rollout-2026-09-01T11-00-00-x2.jsonl');
+  fs.writeFileSync(helper, j({ type: 'session_meta', timestamp: T(1), payload: { id: 'x2', cwd: '/x', source: { subagent: { n: 1 } } } }) + '\n' + codexSample.split('\n')[3] + '\n');
+  const again = collect();
+  await importFile('codex', helper, {}, again.send);
+  expect(again.sent).toEqual([]);
+});
+
+test('re-running sends only new lines, and waits for a half-written last line', async () => {
+  const dir = tmp();
+  const file = path.join(dir, 'c1.jsonl');
+  const lines = claudeSample.trim().split('\n');
+  fs.writeFileSync(file, lines.slice(0, 5).join('\n') + '\n');
+  const entry: Record<string, unknown> = {};
+  const a = collect();
+  await importFile('claude', file, entry, a.send);
+  expect(a.sent[0].messages).toHaveLength(2);
+
+  const more = j({ type: 'assistant', timestamp: T(4), message: { role: 'assistant', model: 'm', content: [{ type: 'text', text: 'Fixed by capping retries.' }] } });
+  fs.appendFileSync(file, more.slice(0, 30)); // still being written: no newline yet
+  const b = collect();
+  await importFile('claude', file, entry, b.send);
+  expect(b.sent).toEqual([]);
+
+  fs.appendFileSync(file, more.slice(30) + '\n');
+  await importFile('claude', file, entry, b.send);
+  expect(b.sent).toHaveLength(1);
+  expect(b.sent[0]).toMatchObject({ from: 2 });
+  expect(b.sent[0].messages.map((m) => m.text)).toEqual(['Fixed by capping retries.']);
+  expect(entry.seq).toBe(3);
+
+  const c = collect();
+  await importFile('claude', file, entry, c.send);
+  expect(c.sent).toEqual([]);
+});
+
+test('a pasted blob that is one enormous line is skipped, not loaded', async () => {
+  const dir = tmp();
+  const file = path.join(dir, 'c1.jsonl');
+  const big = j({ type: 'user', timestamp: T(1), message: { role: 'user', content: 'x'.repeat(17 * 1024 * 1024) } });
+  fs.writeFileSync(file, big + '\n' + claudeSample.split('\n')[0] + '\n');
+  const { sent, send } = collect();
+  await importFile('claude', file, {}, send);
+  expect(sent[0].messages).toHaveLength(1);
+});
+
+test('secrets are replaced; ordinary text, paths and commit ids are left alone', () => {
+  const secrets = [
+    'sk-ant-api03-' + 'a1B2'.repeat(10),
+    'ghp_' + 'A1b2C3'.repeat(7),
+    'AKIA' + 'ABCDEFGHIJKLMNOP',
+    'eyJhbGciOiJSUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.c2lnbmF0dXJlLXNpZ25hdHVyZQ',
+    'Bearer abcdefghijklmnopqrstuvwxyz012345',
+    'postgres://admin:hunter2hunter2@db.example.com/app',
+    'API_KEY=abcd1234efgh5678',
+    '-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBg\n-----END PRIVATE KEY-----',
+    'prod:happy-otter-123|' + 'Zm9vYmFy'.repeat(4),
+  ];
+  for (const s of secrets) {
+    const { text, redacted } = clean(`before ${s} after`);
+    expect(redacted, s).toBeGreaterThan(0);
+    expect(text).toContain('[redacted]');
+    expect(text).not.toMatch(/hunter2|MIIEvQ|abcd1234efgh|AAAAAAAA|A1b2C3A1b2/);
+  }
+  const fine = 'Commit 3e012c8a1b2c3d4e5f60718293a4b5c6d7e8f901 touched /home/dev/shop/src/checkout/CouponStep.tsx and the max_tokens limit.';
+  expect(clean(fine)).toEqual({ text: fine, redacted: 0 });
+  expect(clean('QUJD'.repeat(100)).text).toBe('[blob]');
+  expect(clean('a'.repeat(9000).replace(/(.{40})/g, '$1 ')).text.length).toBeLessThan(8100);
+});
+
+test('parseLine ignores lines that are not messages without parsing them', () => {
+  const st = {};
+  expect(parseLine('claude', Buffer.from(j({ type: 'queue-operation' })), st)).toBeNull();
+  expect(parseLine('codex', Buffer.from(j({ type: 'event_msg', payload: { type: 'token_count' } })), st)).toBeNull();
+});
+
+test('the whole run is resumable across files and a dry run sends nothing', async () => {
+  const dir = tmp();
+  fs.mkdirSync(path.join(dir, 'proj'));
+  fs.writeFileSync(path.join(dir, 'proj', 'c1.jsonl'), claudeSample);
+  fs.mkdirSync(path.join(dir, 'proj', 'c1', 'subagents'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'proj', 'c1', 'subagents', 'agent-1.jsonl'), claudeSample);
+  const statePath = path.join(dir, 'state.json');
+  const posts: unknown[] = [];
+  const realFetch = globalThis.fetch;
+  globalThis.fetch = (async (_u: unknown, init: { body: string }) => {
+    const { sessions } = JSON.parse(init.body);
+    posts.push(sessions);
+    return new Response(JSON.stringify({ result: sessions.map((s: { id: string; from: number; messages: unknown[] }) => ({ id: s.id, count: s.from + s.messages.length })) }));
+  }) as typeof fetch;
+  try {
+    const opts = { sources: ['claude'], limit: 0, since: 0, full: false, concurrency: 2, cfg: { url: 'http://x', key: 'k' }, statePath, dirs: { claude: dir }, log: () => {} };
+    expect((await run({ ...opts, dry: true })).messages).toBe(3);
+    expect(posts).toHaveLength(0);
+    expect((await run({ ...opts, dry: false })).messages).toBe(3);
+    expect(posts).toHaveLength(1);
+    expect((await run({ ...opts, dry: false })).messages).toBe(0);
+    expect(posts).toHaveLength(1);
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});

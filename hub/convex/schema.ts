@@ -329,4 +329,35 @@ export default defineSchema({
     readAt: v.optional(v.number()),
     doneAt: v.optional(v.number()),
   }).index('by_recipientId_and_doneAt', ['recipientId', 'doneAt']),
+  /* History: a user's own chat transcripts from Claude Code, Codex and the like,
+     imported by the local CLI. Private to `userId`: no member of any workspace
+     ever reads these, and nothing here is shared. */
+  historySessions: defineTable({
+    userId: v.id('users'),
+    source: v.string(), // 'claude' | 'codex'
+    sourceId: v.string(), // the tool's own session id
+    title: v.string(),
+    project: v.string(), // last folder of cwd
+    cwd: v.optional(v.string()),
+    branch: v.optional(v.string()),
+    startedAt: v.number(),
+    endedAt: v.number(),
+    messageCount: v.number(), // also the next seq the server expects
+  })
+    .index('by_userId_and_source_and_sourceId', ['userId', 'source', 'sourceId'])
+    .index('by_userId_and_endedAt', ['userId', 'endedAt'])
+    .index('by_userId_and_project_and_endedAt', ['userId', 'project', 'endedAt']),
+
+  historyMessages: defineTable({
+    userId: v.id('users'),
+    sessionId: v.id('historySessions'),
+    seq: v.number(),
+    role: v.union(v.literal('user'), v.literal('assistant')),
+    at: v.number(),
+    text: v.string(),
+    project: v.string(),
+    source: v.string(),
+  })
+    .index('by_sessionId_and_seq', ['sessionId', 'seq'])
+    .searchIndex('search_text', { searchField: 'text', filterFields: ['userId', 'project', 'source'] }),
 });

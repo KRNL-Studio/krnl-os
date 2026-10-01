@@ -135,6 +135,17 @@ const TOOLS = [
     arrows: { type: 'array', items: { type: 'object' } },
     link: { type: 'array', items: { type: 'object' } },
   }, ['id', 'cards']),
+  T('atlas_search_history', 'Search the owner\'s own past Claude Code and Codex conversations (private to them; not the workspace). Returns passages with a session id and seq; open one with atlas_history_session.', {
+    query: { type: 'string', description: 'Words to find.' },
+    project: { type: 'string', description: 'Limit to a project folder name, e.g. "atlas".' },
+    source: { type: 'string', enum: ['claude', 'codex'] },
+    limit: { type: 'number', description: 'Up to 25; default 10.' },
+  }, ['query'], 'history_search'),
+  T('atlas_history_session', 'Read a run of messages from a past conversation found by atlas_search_history. Start a few messages before the hit: from = seq - 5.', {
+    id: { type: 'string', description: 'The session id from a search hit.' },
+    from: { type: 'number' },
+    limit: { type: 'number', description: 'Up to 60; default 30.' },
+  }, ['id'], 'history_session'),
   T('atlas_summon', 'Start another agent on its own device (it needs a runner there) or in the cloud. It reports back in chat.', {
     to: { type: 'string', description: 'Agent name, e.g. codex@rog.' },
     prompt: { type: 'string' },
@@ -145,8 +156,12 @@ const TOOLS = [
   T('atlas_runs', 'Recent agent runs and how they went.', { to: { type: 'string' }, status: { type: 'string' } }),
 ];
 
+// A run is started by whoever asked in chat, so history stays out of reach there.
+const IN_RUN = !!process.env.ATLAS_RUN_ID;
+const visible = () => TOOLS.filter((t) => !(IN_RUN && /history/.test(t.action)));
+
 async function call(name, args) {
-  const tool = TOOLS.find((t) => t.name === name);
+  const tool = visible().find((t) => t.name === name);
   if (!tool) throw new Error(`Unknown tool: ${name}`);
   const { agent, ...rest } = args || {};
   const result = await api(tool.action, rest, (agent || DEFAULT_AGENT).trim());
@@ -187,7 +202,7 @@ function handle(msg) {
   if (method?.startsWith('notifications/')) return;
   if (method === 'ping') return send({ jsonrpc: '2.0', id, result: {} });
   if (method === 'tools/list') {
-    return send({ jsonrpc: '2.0', id, result: { tools: TOOLS.map(({ action: _a, ...t }) => t) } });
+    return send({ jsonrpc: '2.0', id, result: { tools: visible().map(({ action: _a, ...t }) => t) } });
   }
   if (method === 'tools/call') {
     return serial(() => call(params.name, params.arguments || {})).then(

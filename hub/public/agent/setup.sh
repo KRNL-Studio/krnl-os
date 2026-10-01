@@ -15,7 +15,7 @@ command -v node >/dev/null 2>&1 || { echo "Atlas needs Node 18+. Install it from
 [ "$(node -p 'process.versions.node.split(".")[0]')" -ge 18 ] || { echo "Node $(node -v) is too old; Atlas needs 18+." >&2; exit 1; }
 
 mkdir -p "$DIR" && chmod 700 "$DIR"
-for f in atlas-runner.mjs atlas-mcp.mjs install.sh; do
+for f in atlas-runner.mjs atlas-mcp.mjs atlas-history.mjs install.sh; do
   curl -fsSL "$WEB/agent/$f" -o "$DIR/$f"
 done
 
