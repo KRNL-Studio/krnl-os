@@ -163,6 +163,13 @@ test('labels: written, judged and cross-checked results are searchable and filte
   const w = await rohit.query(api.history.messages, { sessionId: list.page[0]._id, from: 0 });
   expect(w!.items.find((i) => i.type === 'open')).toMatchObject({ state: 'resolved' });
 
+  // The map's two queries return the same rows, and only to their owner.
+  const rows = await rohit.query(api.history.map, {});
+  expect(rows.map((r) => r.topic)).toEqual(['Invoice Export', 'Invoice Export']);
+  expect((await rohit.query(api.history.mapItems, { project: 'billing' })).map((i) => i.type).sort()).toEqual(['decision', 'decision', 'open']);
+  expect(await priya.query(api.history.map, {})).toEqual([]);
+  expect(await priya.query(api.history.mapItems, { project: 'billing' })).toEqual([]);
+
   // None of it is visible to another member of the workspace, or reachable with their key.
   expect((await priya.query(api.history.search, { q: 'regression' })).sessions).toEqual([]);
   expect(await priya.query(api.history.facets, {})).toEqual({ kinds: [], outcomes: [], topics: [] });
