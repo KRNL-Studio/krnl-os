@@ -301,7 +301,7 @@ function Messy({ k }: { k: Key }) {
             <br />
             Students writing their first resume…
             <br />
-            <span className="text-[var(--rose)]">outdated, see the other doc</span>
+            <span className="text-[#c81f52]">outdated, see the other doc</span>
           </div>
         </>
       );
@@ -342,7 +342,7 @@ function Messy({ k }: { k: Key }) {
           <Bar k={k} />
           <div className="p-3 text-[12px] text-[var(--ink-60)]">
             You need permission.
-            <div className="mt-2 inline-flex rounded-md bg-[#4c8dff] px-2.5 py-1 text-[11.5px] font-medium text-white">Request access</div>
+            <div className="mt-2 inline-flex rounded-md bg-[#2f6fe0] px-2.5 py-1 text-[11.5px] font-medium text-white">Request access</div>
           </div>
         </>
       );
