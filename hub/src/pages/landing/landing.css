@@ -196,3 +196,6 @@
   .reveal { opacity: 1; transform: none; transition: none; }
   .l-mark::after { transition: none; }
 }
+
+/* Sections below the fold skip style and layout until they scroll near the screen. */
+.l-defer { content-visibility: auto; contain-intrinsic-size: auto 720px; }
