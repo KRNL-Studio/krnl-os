@@ -7,6 +7,8 @@
  *   node atlas-history.mjs import --limit 20 # just the 20 most recent files
  *   node atlas-history.mjs import --dry-run  # parse only; print what would go
  *   node atlas-history.mjs import --source codex --since 2026-09-01 --full
+ *   node atlas-history.mjs import --file ~/Downloads/data-export.zip   # claude.ai or ChatGPT export
+ *   node atlas-history.mjs watch             # keep importing as new lines arrive
  *
  * It streams each transcript line by line and keeps only what a person said and
  * what the assistant answered: no tool calls, tool output, thinking or files.
@@ -19,6 +21,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 
 const TEXT_MAX = 8000;
 const LINE_MAX = 16 * 1024 * 1024; // a longer line is a pasted blob or tool dump; skip it
@@ -89,18 +92,20 @@ function codexLine(o, st) {
   return text.trim() ? { role: p.role, text, at: Date.parse(o.timestamp) } : null;
 }
 
+// Claude Desktop keeps its own sessions here; its Code tab writes transcripts to ~/.claude/projects like the CLI.
+const DESKTOP = [path.join(os.homedir(), '.config', 'Claude'), path.join(os.homedir(), 'Library', 'Application Support', 'Claude'), path.join(process.env.APPDATA || '', 'Claude')];
 const has = (buf, s) => buf.includes(s);
 export const ADAPTERS = {
   claude: {
-    dir: () => path.join(os.homedir(), '.claude', 'projects'),
-    wanted: (f) => f.endsWith('.jsonl') && !f.includes(`${path.sep}subagents${path.sep}`),
+    dirs: () => [path.join(os.homedir(), '.claude', 'projects'), ...DESKTOP.map((d) => path.join(d, 'local-agent-mode-sessions'))],
+    wanted: (f) => f.endsWith('.jsonl') && !f.includes(`${path.sep}subagents${path.sep}`) && (!f.includes('local-agent-mode-sessions') || f.includes(`${path.sep}.claude${path.sep}projects${path.sep}`)),
     id: (f) => path.basename(f, '.jsonl'),
     // Cheap test on the raw bytes, so tool results (most of the file) are never parsed.
     maybe: (b) => (has(b, '"type":"user"') || has(b, '"type":"assistant"')) && (has(b, '"content":"') || has(b, '"type":"text"')) && !has(b, '"type":"tool_result"'),
     line: claudeLine,
   },
   codex: {
-    dir: () => path.join(os.homedir(), '.codex', 'sessions'),
+    dirs: () => [path.join(os.homedir(), '.codex', 'sessions')],
     wanted: (f) => /rollout-.*\.jsonl$/.test(f),
     id: (f) => path.basename(f, '.jsonl').replace(/^rollout-[\dT-]+-/, ''),
     maybe: (b) => has(b, '"type":"session_meta"') || (has(b, '"type":"message"') && (has(b, '"role":"user"') || has(b, '"role":"assistant"'))),
@@ -210,6 +215,79 @@ export async function importFile(source, file, entry, send) {
   return stat;
 }
 
+// ------------------------------------------------------------ account exports (claude.ai, ChatGPT)
+
+/** The conversations.json files inside an export .zip (stored or deflated), without any zip library. */
+export function zipEntries(buf, want = /(^|\/)conversations(-\d+)?\.json$/) {
+  let e = buf.length - 22;
+  while (e >= 0 && buf.readUInt32LE(e) !== 0x06054b50) e--;
+  if (e < 0) throw new Error('not a zip file');
+  const out = [];
+  for (let n = buf.readUInt16LE(e + 10), p = buf.readUInt32LE(e + 16); n > 0; n--) {
+    const [method, size, local, nameLen, extraLen, commentLen] = [buf.readUInt16LE(p + 10), buf.readUInt32LE(p + 20), buf.readUInt32LE(p + 42), buf.readUInt16LE(p + 28), buf.readUInt16LE(p + 30), buf.readUInt16LE(p + 32)];
+    const name = buf.toString('utf8', p + 46, p + 46 + nameLen);
+    p += 46 + nameLen + extraLen + commentLen;
+    if (!want.test(name)) continue;
+    const data = buf.subarray(local + 30 + buf.readUInt16LE(local + 26) + buf.readUInt16LE(local + 28), local + 30 + buf.readUInt16LE(local + 26) + buf.readUInt16LE(local + 28) + size);
+    out.push({ name, data: method === 0 ? data : zlib.inflateRawSync(data) });
+  }
+  return out;
+}
+
+const blocks = (c) => (Array.isArray(c) ? c.filter((b) => b?.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('\n\n') : '');
+
+/** One conversation from an export, as { source, id, title, startedAt, messages: [{ role, at, text }] }, or null. */
+export function exportConversation(c) {
+  const msgs = [];
+  if (Array.isArray(c.chat_messages)) {
+    // claude.ai
+    for (const m of c.chat_messages) msgs.push({ role: m.sender === 'human' ? 'user' : m.sender === 'assistant' ? 'assistant' : null, at: Date.parse(m.created_at), text: blocks(m.content) || m.text || '' });
+    return pack('claude.ai', c.uuid, c.name, Date.parse(c.created_at), msgs);
+  }
+  if (c.mapping && typeof c.mapping === 'object') {
+    // ChatGPT: a tree of nodes; follow the branch that was kept, from the last message back to the root.
+    const chain = [];
+    for (let id = c.current_node || Object.keys(c.mapping).find((k) => !c.mapping[k].children?.length); id && c.mapping[id]; id = c.mapping[id].parent) chain.unshift(c.mapping[id].message);
+    for (const m of chain) {
+      if (!m || m.metadata?.is_visually_hidden_from_conversation) continue;
+      const parts = m.content?.content_type === 'text' || m.content?.content_type === 'multimodal_text' ? (m.content.parts || []).filter((x) => typeof x === 'string').join('\n\n') : '';
+      msgs.push({ role: m.author?.role === 'user' || m.author?.role === 'assistant' ? m.author.role : null, at: (m.create_time || c.create_time || 0) * 1000, text: parts });
+    }
+    return pack('chatgpt', c.conversation_id || c.id, c.title, (c.create_time || 0) * 1000, msgs);
+  }
+  return null;
+}
+
+function pack(source, id, title, startedAt, msgs) {
+  const messages = [];
+  const st = {};
+  for (const m of msgs) {
+    if (!m.role || !m.text?.trim()) continue;
+    const { text } = clean(m.text);
+    if (text) messages.push({ role: m.role, at: m.at > 0 ? m.at : startedAt || Date.now(), text });
+  }
+  st.title = title?.trim() || titleOf(messages.find((m) => m.role === 'user')?.text || messages[0]?.text || '');
+  return id && messages.length ? { source, id: String(id), title: st.title, project: source, startedAt: startedAt > 0 ? startedAt : messages[0].at, from: 0, messages } : null;
+}
+
+/** Send every conversation in an export file (.zip, or conversations.json itself). */
+export async function importExport(file, send) {
+  const raw = fs.readFileSync(file);
+  const parts = file.endsWith('.json') ? [{ data: raw }] : zipEntries(raw);
+  if (!parts.length) throw new Error('no conversations.json in that file; is it a claude.ai or ChatGPT export?');
+  const total = { sessions: 0, messages: 0 };
+  for (const { data } of parts) {
+    for (const c of JSON.parse(data.toString('utf8'))) {
+      const conv = exportConversation(c);
+      if (!conv) continue;
+      for (let i = 0; i < conv.messages.length; i += FLUSH_MSGS) await send({ ...conv, from: i, messages: conv.messages.slice(i, i + FLUSH_MSGS) });
+      total.sessions++;
+      total.messages += conv.messages.length;
+    }
+  }
+  return total;
+}
+
 function* walk(dir) {
   let names;
   try {
@@ -281,7 +359,7 @@ export async function run({ sources, limit, since, full, dry, concurrency, cfg, 
   let files = [];
   for (const source of sources) {
     const a = ADAPTERS[source];
-    for (const f of walk(dirs[source] || a.dir())) {
+    for (const f of (dirs[source] ? [dirs[source]] : a.dirs()).flatMap((d) => [...walk(d)])) {
       if (!a.wanted(f)) continue;
       const s = fs.statSync(f);
       if (since && s.mtimeMs < since) continue;
@@ -325,8 +403,8 @@ export async function run({ sources, limit, since, full, dry, concurrency, cfg, 
 
 async function main() {
   const cmd = argv[0];
-  if (cmd !== 'import') {
-    console.log('usage: atlas-history.mjs import [--source claude|codex] [--limit N] [--since YYYY-MM-DD] [--full] [--dry-run]');
+  if (cmd !== 'import' && cmd !== 'watch') {
+    console.log('usage: atlas-history.mjs import [--file export.zip] [--source claude|codex] [--limit N] [--since YYYY-MM-DD] [--full] [--dry-run]\n       atlas-history.mjs watch [--every 30]');
     process.exit(cmd ? 1 : 0);
   }
   const dry = flag('dry-run');
@@ -335,18 +413,34 @@ async function main() {
     console.error('Not configured: set ATLAS_URL and ATLAS_KEY, or pair this device first (~/.atlas/agent.json).');
     process.exit(1);
   }
+  const statePath = path.join(os.homedir(), '.atlas', 'history-state.json');
+  if (opt('file')) {
+    const file = path.resolve(opt('file'));
+    const t0 = Date.now();
+    const t = await importExport(file, dry ? async () => {} : async (s) => void (await post(cfg, [s])));
+    console.log(`${dry ? 'would send' : 'sent'} ${t.messages} messages from ${t.sessions} conversations in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
+    return;
+  }
   const want = opt('source');
-  const t = await run({
-    sources: want ? [want] : Object.keys(ADAPTERS),
-    limit: Number(opt('limit')) || 0,
-    since: opt('since') ? Date.parse(opt('since')) : 0,
-    full: flag('full'),
-    dry,
-    concurrency: Number(opt('concurrency')) || 4,
-    cfg,
-    statePath: path.join(os.homedir(), '.atlas', 'history-state.json'),
-  });
-  console.log(`${dry ? 'would send' : 'sent'} ${t.messages} messages from ${t.sessions} sessions (${t.files} files read, ${(t.bytes / 1e6).toFixed(1)} MB of text, ${t.redacted} secrets redacted) in ${t.seconds.toFixed(1)}s`);
+  const once = () =>
+    run({ sources: want ? [want] : Object.keys(ADAPTERS), limit: Number(opt('limit')) || 0, since: opt('since') ? Date.parse(opt('since')) : 0, full: flag('full'), dry, concurrency: Number(opt('concurrency')) || 4, cfg, statePath });
+  if (cmd === 'import') {
+    const t = await once();
+    console.log(`${dry ? 'would send' : 'sent'} ${t.messages} messages from ${t.sessions} sessions (${t.files} files read, ${(t.bytes / 1e6).toFixed(1)} MB of text, ${t.redacted} secrets redacted) in ${t.seconds.toFixed(1)}s`);
+    return;
+  }
+  // watch: a pass over the files every few seconds; unchanged files cost one stat each.
+  const every = (Number(opt('every')) || 30) * 1000;
+  console.log(`Watching Claude Code and Codex history, every ${every / 1000}s. Ctrl-C to stop.`);
+  for (;;) {
+    try {
+      const t = await once();
+      if (t.messages) console.log(`${new Date().toLocaleTimeString()}  sent ${t.messages} messages from ${t.sessions} sessions`);
+    } catch (e) {
+      console.error(`${new Date().toLocaleTimeString()}  ${e.message} (will retry)`);
+    }
+    await new Promise((r) => setTimeout(r, every));
+  }
 }
 
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(new URL(import.meta.url).pathname)) {
