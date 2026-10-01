@@ -137,7 +137,7 @@ function Browse({ base }: { base: string }) {
                   <li key={s._id}>
                     <Link to={`${base}/${s._id}`} className={cn(row, 'flex items-center gap-3')}>
                       <span className="min-w-0 flex-1">
-                        <span className="block truncate text-sm font-medium">{s.title}</span>
+                        <span className="block truncate text-sm font-medium">{s.heading ?? s.title}</span>
                         <span className="block truncate text-xs text-muted-foreground">{s.summary ?? `${s.messageCount} messages`} · {formatDistanceToNowStrict(s.endedAt, { addSuffix: true })}</span>
                       </span>
                       <span className="hidden shrink-0 items-center gap-1.5 sm:flex">{s.automated && <Badge variant="secondary">agent run</Badge>}<Labels s={s} /><Badge variant="outline">{s.project}</Badge></span>
@@ -192,7 +192,7 @@ function Session({ id, base }: { id: Id<'historySessions'>; base: string }) {
   };
   return (
     <>
-      <PageHeader title={data?.session.title ?? 'Session'}>
+      <PageHeader title={data?.session.heading ?? data?.session.title ?? 'Session'}>
         <Button variant="ghost" size="sm" render={<Link to={base} />}><ArrowLeft /> <span className="hidden sm:inline">Back</span></Button>
       </PageHeader>
       <div className="mx-auto w-full max-w-3xl px-4 py-5">

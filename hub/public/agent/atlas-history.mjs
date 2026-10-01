@@ -568,6 +568,7 @@ async function labelCommand() {
   if (!flag('no-write')) {
     console.log('Writing summaries with your Claude...');
     const w = await L.writePhase({ call, limit, concurrency: Number(opt('concurrency')) || 3, run: (p) => L.runClaude(p, { model: opt('model') || 'haiku' }) });
+    await L.clusterPhase({ call, run: (p) => L.runClaude(p, { model: opt('model') || 'haiku' }) });
     console.log(`  ${w.done} written, ${w.failed} failed, ${(w.ms / 1000).toFixed(0)}s of Claude time, ${w.tokens} tokens (about $${w.usd.toFixed(2)} at list price; billed to your subscription)`);
   }
   if (flag('no-jev') || !jevKey) {

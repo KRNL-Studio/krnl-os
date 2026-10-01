@@ -131,6 +131,61 @@ export async function writePhase({ call, limit = 1e9, concurrency = 3, run = run
   return stat;
 }
 
+// ------------------------------------------------------------ topics: group a project's sessions together
+
+export function clusterPrompt(project, rows) {
+  const max = Math.min(14, Math.max(2, Math.round(rows.length / 4)));
+  const settled = [...new Set(rows.filter((r) => r.settled).map((r) => r.topic))];
+  return `${MARK}
+These are the conversations from project "${project}". Group them into topics and give each a heading. Reply with ONLY a JSON object:
+{"topics": [{"name": "Title Case, 2-4 words", "sessions": [<ids>]}], "headings": {"<id>": "3-8 words saying what was done"}}
+Rules: every id belongs to exactly one topic; at most ${max} topics, each with several sessions where possible; a session that fits nowhere goes in "Miscellaneous". Headings say what the work was, not how the chat opened.${settled.length ? `\nEstablished topics (keep these names, and keep a session in its established topic unless it is clearly wrong): ${settled.join('; ')}.` : ''}
+Sessions marked NEW have no settled topic yet.
+
+${rows.map((r, i) => `[${i}] ${r.settled ? `(${r.topic})` : '(NEW)'} ${r.title} | ${r.summary}`).join('\n')}`;
+}
+
+export function parseCluster(text, n) {
+  const raw = /\{[\s\S]*\}/.exec(text)?.[0];
+  let o;
+  try {
+    o = JSON.parse(raw);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(o.topics)) return null;
+  const topic = {};
+  for (const t of o.topics) if (typeof t?.name === 'string') for (const i of Array.isArray(t.sessions) ? t.sessions : []) if (Number.isInteger(i) && i >= 0 && i < n && !(i in topic)) topic[i] = t.name.trim();
+  const heading = {};
+  for (const [i, h] of Object.entries(o.headings || {})) if (typeof h === 'string' && +i >= 0 && +i < n) heading[i] = h.trim();
+  return { topic, heading };
+}
+
+/** Group each project's sessions into a few named topics, and give every session a short heading. */
+export async function clusterPhase({ call, run = runClaude, concurrency = 2, log = console.log }) {
+  const projects = Object.entries(await call('pending_cluster', {}));
+  const stat = { projects: 0, sessions: 0 };
+  await pool(projects, concurrency, async ([project, rows]) => {
+    const results = [];
+    let grouped = null;
+    if (rows.length >= 3) {
+      try {
+        grouped = parseCluster((await run(clusterPrompt(project, rows))).text, rows.length);
+      } catch (e) {
+        log(`  topics skipped for ${project}: ${e.message}`);
+        return;
+      }
+      if (!grouped) return log(`  topics skipped for ${project}: unparseable answer`);
+    }
+    rows.forEach((r, i) => results.push({ source: r.source, id: r.id, topic: grouped?.topic[i] || (r.settled || !grouped ? r.topic || 'Miscellaneous' : 'Miscellaneous'), ...(grouped?.heading[i] ? { heading: grouped.heading[i] } : {}) }));
+    await call('retopic', { retopic: results });
+    stat.projects++;
+    stat.sessions += results.length;
+  });
+  log(`  grouped ${stat.sessions} sessions in ${stat.projects} projects`);
+  return stat;
+}
+
 // ------------------------------------------------------------ the judge: Jev
 
 export function jevClient(key, stats = { calls: 0, input: 0, output: 0, ms: 0 }) {
