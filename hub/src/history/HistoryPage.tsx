@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { usePaginatedQuery, useQuery } from 'convex/react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router';
 import { format, formatDistanceToNowStrict } from 'date-fns';
-import { ArrowLeft, ChevronDown, ChevronUp, Search } from 'lucide-react';
+import { ArrowLeft, ChevronDown, ChevronUp, CircleAlert, Search } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Badge } from '@/components/ui/badge';
@@ -15,7 +15,7 @@ import { cn } from '@/lib/utils';
 
 const PAGE = 60;
 
-/** Your own Claude Code and Codex history: search it, then open the passage in context. */
+/** Your own Claude Code, Codex and chat-export history: search it, then open the passage in context. */
 export function HistoryPage() {
   const { workspaceId, sessionId } = useParams();
   const base = `/w/${workspaceId}/history`;
@@ -44,15 +44,34 @@ function Marked({ text, q }: { text: string; q: string }) {
   );
 }
 
+/** What Jev and your Claude said about a session; an unsure one carries a flag. */
+export function Labels({ s }: { s: { kind?: string; outcome?: string; topic?: string; flagged?: boolean } }) {
+  return (
+    <>
+      {s.topic && <Badge variant="secondary">{s.topic}</Badge>}
+      {s.kind && <Badge variant="outline">{s.kind}</Badge>}
+      {s.outcome && <Badge variant="outline">{s.outcome}</Badge>}
+      {s.flagged && <CircleAlert className="size-3.5 text-room-boards" aria-label="Some labels are low confidence" />}
+    </>
+  );
+}
+
+const row = 'block w-full rounded-md px-2 py-2.5 text-left hover:bg-muted/60 focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none';
+const all = { value: '', label: '' };
+
 function Browse({ base }: { base: string }) {
   const [text, setText] = useState('');
-  const [project, setProject] = useState('');
+  const [f, setF] = useState({ project: '', kind: '', outcome: '', topic: '' });
   const q = useDebounced(text.trim(), 120);
   const navigate = useNavigate();
   const projects = useQuery(api.history.projects);
-  const hits = useQuery(api.history.search, q.length >= 2 ? { q, project: project || undefined } : 'skip');
-  const sessions = usePaginatedQuery(api.history.list, { project: project || undefined }, { initialNumItems: 40 });
-  const empty = sessions.status !== 'LoadingFirstPage' && !sessions.results.length && !project;
+  const facets = useQuery(api.history.facets, { project: f.project || undefined });
+  const filter = { project: f.project || undefined, kind: f.kind || undefined, outcome: f.outcome || undefined, topic: f.topic || undefined };
+  const found = useQuery(api.history.search, q.length >= 2 ? { q, ...filter } : 'skip');
+  const sessions = usePaginatedQuery(api.history.list, filter, { initialNumItems: 40 });
+  const empty = sessions.status !== 'LoadingFirstPage' && !sessions.results.length && !Object.values(f).some(Boolean);
+  const set = (k: keyof typeof f) => (v: string) => setF((x) => ({ ...x, [k]: v, ...(k === 'project' ? { topic: '' } : {}) }));
+  const opts = (label: string, xs: string[] = []) => [{ ...all, label }, ...xs.map((x) => ({ value: x, label: x }))];
 
   return (
     <>
@@ -62,27 +81,40 @@ function Browse({ base }: { base: string }) {
           <Empty title="No history yet">Run the importer on your computer. It sends only what you and the assistant said, strips secrets first, and only you can see it. See the History section of the README.</Empty>
         ) : (
           <>
-            <div className="flex gap-2">
-              <div className="relative flex-1">
-                <Search className="pointer-events-none absolute top-2.5 left-2.5 size-4 text-muted-foreground" aria-hidden />
-                <Input autoFocus value={text} onChange={(e) => setText(e.target.value)} placeholder="Search everything you have said to an agent" aria-label="Search history" className="pl-8" />
-              </div>
-              <NativeSelect
-                aria-label="Project"
-                value={project}
-                onChange={setProject}
-                options={[{ value: '', label: 'All projects' }, ...(projects ?? []).map((p) => ({ value: p.name, label: `${p.name} (${p.sessions})` }))]}
-                className="w-44 shrink-0"
-              />
+            <div className="relative">
+              <Search className="pointer-events-none absolute top-2.5 left-2.5 size-4 text-muted-foreground" aria-hidden />
+              <Input autoFocus value={text} onChange={(e) => setText(e.target.value)} placeholder="Search everything you have said to an agent" aria-label="Search history" className="pl-8" />
+            </div>
+            <div className="mt-2 flex flex-wrap gap-2">
+              <NativeSelect aria-label="Project" value={f.project} onChange={set('project')} className="min-w-32 flex-1" options={[{ ...all, label: 'All projects' }, ...(projects ?? []).map((p) => ({ value: p.name, label: `${p.name} (${p.sessions})` }))]} />
+              {!!facets?.kinds.length && <NativeSelect aria-label="Kind" value={f.kind} onChange={set('kind')} className="min-w-28 flex-1" options={opts('Any kind', facets.kinds)} />}
+              {!!facets?.outcomes.length && <NativeSelect aria-label="Outcome" value={f.outcome} onChange={set('outcome')} className="min-w-28 flex-1" options={opts('Any outcome', facets.outcomes)} />}
+              {!!facets?.topics.length && <NativeSelect aria-label="Topic" value={f.topic} onChange={set('topic')} className="min-w-28 flex-1" options={opts('Any topic', facets.topics)} />}
             </div>
 
             {q.length >= 2 ? (
-              <ul className="mt-4 divide-y divide-border/60" aria-label="Results">
-                {hits === undefined && [0, 1, 2].map((i) => <Skeleton key={i} className="my-3 h-14" />)}
-                {hits?.length === 0 && <li className="py-8 text-center text-sm text-muted-foreground">Nothing matches “{q}”.</li>}
-                {hits?.map((h) => (
+              <div className="mt-4" aria-label="Results">
+                {found === undefined && [0, 1, 2].map((i) => <Skeleton key={i} className="my-3 h-14" />)}
+                {found && !found.messages.length && !found.sessions.length && !found.items.length && <p className="py-8 text-center text-sm text-muted-foreground">Nothing matches “{q}”.</p>}
+                {!!found?.sessions.length && <Section title="Sessions">{found.sessions.map((s) => (
+                  <li key={s.sessionId}>
+                    <button type="button" onClick={() => navigate(`${base}/${s.sessionId}`)} className={row}>
+                      <span className="flex flex-wrap items-center gap-1.5 text-xs"><span className="truncate text-sm font-medium">{s.title}</span><Badge variant="outline">{s.project}</Badge><Labels s={s} /></span>
+                      {s.summary && <span className="mt-1 line-clamp-2 block text-sm text-muted-foreground"><Marked text={s.summary} q={q} /></span>}
+                    </button>
+                  </li>
+                ))}</Section>}
+                {!!found?.items.length && <Section title="Decisions and open work">{found.items.map((i) => (
+                  <li key={i.id}>
+                    <button type="button" onClick={() => navigate(`${base}/${i.sessionId}?seq=${i.seq}`)} className={row}>
+                      <span className="flex items-center gap-1.5 text-xs text-muted-foreground"><Badge variant={i.type === 'decision' ? 'secondary' : 'outline'}>{i.type === 'decision' ? 'decision' : 'open'}{i.state ? ` · ${i.state}` : ''}</Badge><span className="truncate">{i.title}</span>{i.flagged && <CircleAlert className="size-3.5 text-room-boards" aria-label="Low confidence" />}</span>
+                      <span className={cn('mt-1 block text-sm', i.state && 'text-muted-foreground line-through')}><Marked text={i.text} q={q} /></span>
+                    </button>
+                  </li>
+                ))}</Section>}
+                {!!found?.messages.length && <Section title="Passages">{found.messages.map((h) => (
                   <li key={`${h.sessionId}-${h.seq}`}>
-                    <button type="button" onClick={() => navigate(`${base}/${h.sessionId}?seq=${h.seq}`)} className="block w-full rounded-md px-2 py-2.5 text-left hover:bg-muted/60 focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none">
+                    <button type="button" onClick={() => navigate(`${base}/${h.sessionId}?seq=${h.seq}`)} className={row}>
                       <span className="flex items-center gap-2 text-xs text-muted-foreground">
                         <span className="truncate font-medium text-foreground">{h.title}</span>
                         <Badge variant="outline">{h.project}</Badge>
@@ -91,20 +123,19 @@ function Browse({ base }: { base: string }) {
                       <span className="mt-1 line-clamp-3 text-sm text-muted-foreground"><Marked text={h.text} q={q} /></span>
                     </button>
                   </li>
-                ))}
-              </ul>
+                ))}</Section>}
+              </div>
             ) : (
               <ul className="mt-4 divide-y divide-border/60" aria-label="Sessions">
                 {sessions.status === 'LoadingFirstPage' && [0, 1, 2, 3].map((i) => <Skeleton key={i} className="my-3 h-10" />)}
                 {sessions.results.map((s) => (
                   <li key={s._id}>
-                    <Link to={`${base}/${s._id}`} className="flex items-center gap-3 rounded-md px-2 py-2.5 hover:bg-muted/60 focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none">
+                    <Link to={`${base}/${s._id}`} className={cn(row, 'flex items-center gap-3')}>
                       <span className="min-w-0 flex-1">
                         <span className="block truncate text-sm font-medium">{s.title}</span>
-                        <span className="block text-xs text-muted-foreground">{s.messageCount} messages · {formatDistanceToNowStrict(s.endedAt, { addSuffix: true })}</span>
+                        <span className="block truncate text-xs text-muted-foreground">{s.summary ?? `${s.messageCount} messages`} · {formatDistanceToNowStrict(s.endedAt, { addSuffix: true })}</span>
                       </span>
-                      <Badge variant="outline">{s.project}</Badge>
-                      <Badge variant="secondary">{s.source}</Badge>
+                      <span className="hidden shrink-0 items-center gap-1.5 sm:flex"><Labels s={s} /><Badge variant="outline">{s.project}</Badge></span>
                     </Link>
                   </li>
                 ))}
@@ -122,28 +153,41 @@ function Browse({ base }: { base: string }) {
   );
 }
 
+function Section({ title, children }: { title: string; children: React.ReactNode }) {
+  return (
+    <section className="mb-4">
+      <h2 className="px-2 text-[11px] font-medium tracking-wide text-muted-foreground uppercase">{title}</h2>
+      <ul className="divide-y divide-border/60">{children}</ul>
+    </section>
+  );
+}
+
 function Session({ id, base }: { id: Id<'historySessions'>; base: string }) {
   const [params] = useSearchParams();
   const hit = params.has('seq') ? Number(params.get('seq')) : undefined;
   const [from, setFrom] = useState(Math.max(0, (hit ?? 0) - 15));
+  const [target, setTarget] = useState(hit);
   const data = useQuery(api.history.messages, { sessionId: id, from, limit: PAGE });
-  const scrolled = useRef(false);
+  const scrolled = useRef<number | undefined>(undefined);
 
   useEffect(() => {
-    if (!data || scrolled.current || hit === undefined) return;
-    const el = document.getElementById(`m-${hit}`);
+    if (!data || target === undefined || scrolled.current === target) return;
+    const el = document.getElementById(`m-${target}`);
     if (el) {
       el.scrollIntoView({ block: 'center' });
-      scrolled.current = true;
+      scrolled.current = target;
     }
-  }, [data, hit]);
+  }, [data, target]);
 
   const total = data?.session.messageCount ?? 0;
-  const title = data?.session.title ?? 'Session';
   const rows = useMemo(() => data?.messages ?? [], [data]);
+  const jump = (seq: number) => {
+    setTarget(seq);
+    if (seq < from || seq >= from + PAGE) setFrom(Math.max(0, seq - 15));
+  };
   return (
     <>
-      <PageHeader title={title}>
+      <PageHeader title={data?.session.title ?? 'Session'}>
         <Button variant="ghost" size="sm" render={<Link to={base} />}><ArrowLeft /> <span className="hidden sm:inline">Back</span></Button>
       </PageHeader>
       <div className="mx-auto w-full max-w-3xl px-4 py-5">
@@ -151,23 +195,34 @@ function Session({ id, base }: { id: Id<'historySessions'>; base: string }) {
         {data === undefined && [0, 1, 2].map((i) => <Skeleton key={i} className="my-3 h-16" />)}
         {data && (
           <>
-            <p className="mb-4 text-xs text-muted-foreground">
+            <p className="mb-2 text-xs text-muted-foreground">
               {data.session.project} · {data.session.source}{data.session.branch ? ` · ${data.session.branch}` : ''} · {format(data.session.startedAt, 'd MMM yyyy, HH:mm')} · {total} messages
             </p>
-            {from > 0 && (
-              <Button variant="outline" size="sm" className="mb-3 w-full" onClick={() => setFrom(Math.max(0, from - PAGE))}><ChevronUp /> Earlier</Button>
+            <div className="mb-3 flex flex-wrap items-center gap-1.5"><Labels s={data.session} /></div>
+            {data.session.summary && <p className="mb-4 text-sm leading-relaxed">{data.session.summary}</p>}
+            {!!data.items.length && (
+              <ul className="mb-5 space-y-1 rounded-lg border bg-muted/30 p-2.5" aria-label="Decisions and open work">
+                {data.items.map((i, k) => (
+                  <li key={k}>
+                    <button type="button" onClick={() => jump(i.seq)} className="flex w-full items-start gap-2 rounded px-1.5 py-1 text-left text-sm hover:bg-muted/70">
+                      <Badge variant={i.type === 'decision' ? 'secondary' : 'outline'} className="mt-0.5 shrink-0">{i.type === 'decision' ? 'decision' : 'open'}{i.state ? ` · ${i.state}` : ''}</Badge>
+                      <span className={cn(i.state && 'text-muted-foreground line-through')}>{i.text}</span>
+                      {i.flagged && <CircleAlert className="mt-0.5 size-3.5 shrink-0 text-room-boards" aria-label="Low confidence" />}
+                    </button>
+                  </li>
+                ))}
+              </ul>
             )}
+            {from > 0 && <Button variant="outline" size="sm" className="mb-3 w-full" onClick={() => setFrom(Math.max(0, from - PAGE))}><ChevronUp /> Earlier</Button>}
             <ol className="space-y-3">
               {rows.map((m) => (
-                <li key={m.seq} id={`m-${m.seq}`} className={cn('scroll-mt-20 rounded-lg border px-3 py-2.5', m.role === 'user' ? 'bg-muted/40' : 'bg-card', m.seq === hit && 'border-room-boards ring-2 ring-room-boards/40')}>
+                <li key={m.seq} id={`m-${m.seq}`} className={cn('scroll-mt-20 rounded-lg border px-3 py-2.5', m.role === 'user' ? 'bg-muted/40' : 'bg-card', m.seq === target && 'border-room-boards ring-2 ring-room-boards/40')}>
                   <p className="mb-1 text-[11px] font-medium tracking-wide text-muted-foreground uppercase">{m.role === 'user' ? 'You' : 'Assistant'} · {format(m.at, 'd MMM, HH:mm')}</p>
                   <p className="text-sm leading-relaxed break-words whitespace-pre-wrap">{m.text}</p>
                 </li>
               ))}
             </ol>
-            {from + PAGE < total && (
-              <Button variant="outline" size="sm" className="mt-3 w-full" onClick={() => setFrom(from + PAGE)}><ChevronDown /> Later</Button>
-            )}
+            {from + PAGE < total && <Button variant="outline" size="sm" className="mt-3 w-full" onClick={() => setFrom(from + PAGE)}><ChevronDown /> Later</Button>}
           </>
         )}
       </div>

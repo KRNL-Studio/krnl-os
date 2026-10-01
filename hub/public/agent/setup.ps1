@@ -14,7 +14,7 @@ if ([int](& $node -p 'process.versions.node.split(".")[0]') -lt 18) { throw "Nod
 
 $dir = Join-Path $env:USERPROFILE '.atlas'
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
-foreach ($f in 'atlas-runner.mjs', 'atlas-mcp.mjs', 'atlas-history.mjs') {
+foreach ($f in 'atlas-runner.mjs', 'atlas-mcp.mjs', 'atlas-history.mjs', 'atlas-history-label.mjs') {
   Invoke-WebRequest -UseBasicParsing -Uri "$Web/agent/$f" -OutFile (Join-Path $dir $f)
 }
 $runner = Join-Path $dir 'atlas-runner.mjs'

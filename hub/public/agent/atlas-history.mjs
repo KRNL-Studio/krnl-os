@@ -9,6 +9,7 @@
  *   node atlas-history.mjs import --source codex --since 2026-09-01 --full
  *   node atlas-history.mjs import --file ~/Downloads/data-export.zip   # claude.ai or ChatGPT export
  *   node atlas-history.mjs watch             # keep importing as new lines arrive
+ *   node atlas-history.mjs label             # summaries (your Claude) and labels (Jev); see atlas-history-label.mjs
  *
  * It streams each transcript line by line and keeps only what a person said and
  * what the assistant answered: no tool calls, tool output, thinking or files.
@@ -58,7 +59,7 @@ export function clean(text) {
 }
 
 // What the tools inject into the user's turn: not something the person typed.
-const INJECTED = /^\s*(?:<(?![a-z]*pasted)[a-z]+[_-][a-z_-]*[\s>]|<(?:bash|ide|INSTRUCTIONS)|Caveat: The messages below|\[Request interrupted|# AGENTS\.md instructions|# Files mentioned by the user|The following is the Codex agent history|This session is being continued from a previous conversation)/;
+const INJECTED = /^\s*(?:<(?![a-z]*pasted)[a-z]+[_-][a-z_-]*[\s>]|<(?:bash|ide|INSTRUCTIONS)|Caveat: The messages below|\[Request interrupted|\[atlas-history-writer\]|# AGENTS\.md instructions|# Files mentioned by the user|The following is the Codex agent history|This session is being continued from a previous conversation)/;
 
 // ------------------------------------------------------------ the two formats
 
@@ -317,7 +318,7 @@ function config() {
   }
   const url = (process.env.ATLAS_URL || file.url || '').replace(/\/+$/, '');
   const key = process.env.ATLAS_KEY || file.key || '';
-  return { url, key };
+  return { url, key, typesafeKey: file.typesafeKey };
 }
 
 async function post(cfg, sessions) {
@@ -401,10 +402,42 @@ export async function run({ sources, limit, since, full, dry, concurrency, cfg, 
   return total;
 }
 
+/** Summaries from your own Claude, labels from Jev (your TypeSafe key in TYPESAFE_API_KEY or "typesafeKey" in agent.json). */
+async function labelCommand() {
+  const cfg = config();
+  if (!cfg.url || !cfg.key) throw new Error('Not configured: set ATLAS_URL and ATLAS_KEY, or pair this device first.');
+  const L = await import('./atlas-history-label.mjs');
+  const call = async (op, body) => {
+    const res = await fetch(`${cfg.url}/api/history`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${cfg.key}` }, body: JSON.stringify({ op, ...body }), signal: AbortSignal.timeout(120_000) });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok || data.error) throw new Error(data.error?.message || `HTTP ${res.status}`);
+    return data.result;
+  };
+  const limit = Number(opt('limit')) || 1e9;
+  const jevKey = process.env.TYPESAFE_API_KEY || config().typesafeKey;
+  const t0 = Date.now();
+  if (!flag('no-write')) {
+    console.log('Writing summaries with your Claude...');
+    const w = await L.writePhase({ call, limit, concurrency: Number(opt('concurrency')) || 3, run: (p) => L.runClaude(p, { model: opt('model') || 'haiku' }) });
+    console.log(`  ${w.done} written, ${w.failed} failed, ${(w.ms / 1000).toFixed(0)}s of Claude time, ${w.tokens} tokens (about $${w.usd.toFixed(2)} at list price; billed to your subscription)`);
+  }
+  if (flag('no-jev') || !jevKey) {
+    if (!flag('no-jev')) console.log('No TypeSafe key (TYPESAFE_API_KEY): skipped Jev labels (kind, outcome, topics).');
+  } else {
+    console.log('Judging with Jev...');
+    const jev = L.jevClient(jevKey);
+    await L.judgePhase({ call, jev, limit });
+    await L.crossPhase({ call, jev });
+    console.log(`  ${jev.stats.calls} Jev calls, ${jev.stats.input} input and ${jev.stats.output} output tokens, ${jev.stats.calls ? Math.round(jev.stats.ms / jev.stats.calls) : 0} ms per call`);
+  }
+  console.log(`Done in ${((Date.now() - t0) / 1000).toFixed(0)}s.`);
+}
+
 async function main() {
   const cmd = argv[0];
+  if (cmd === 'label') return labelCommand();
   if (cmd !== 'import' && cmd !== 'watch') {
-    console.log('usage: atlas-history.mjs import [--file export.zip] [--source claude|codex] [--limit N] [--since YYYY-MM-DD] [--full] [--dry-run]\n       atlas-history.mjs watch [--every 30]');
+    console.log('usage: atlas-history.mjs import [--file export.zip] [--source claude|codex] [--limit N] [--since YYYY-MM-DD] [--full] [--dry-run]\n       atlas-history.mjs watch [--every 30]\n       atlas-history.mjs label [--limit N] [--no-write] [--no-jev] [--model haiku]');
     process.exit(cmd ? 1 : 0);
   }
   const dry = flag('dry-run');
@@ -423,7 +456,7 @@ async function main() {
   }
   const want = opt('source');
   const once = () =>
-    run({ sources: want ? [want] : Object.keys(ADAPTERS), limit: Number(opt('limit')) || 0, since: opt('since') ? Date.parse(opt('since')) : 0, full: flag('full'), dry, concurrency: Number(opt('concurrency')) || 4, cfg, statePath });
+    run({ dirs: opt('dir') && want ? { [want]: opt('dir') } : {}, sources: want ? [want] : Object.keys(ADAPTERS), limit: Number(opt('limit')) || 0, since: opt('since') ? Date.parse(opt('since')) : 0, full: flag('full'), dry, concurrency: Number(opt('concurrency')) || 4, cfg, statePath });
   if (cmd === 'import') {
     const t = await once();
     console.log(`${dry ? 'would send' : 'sent'} ${t.messages} messages from ${t.sessions} sessions (${t.files} files read, ${(t.bytes / 1e6).toFixed(1)} MB of text, ${t.redacted} secrets redacted) in ${t.seconds.toFixed(1)}s`);

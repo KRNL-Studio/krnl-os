@@ -1,0 +1,88 @@
+// @vitest-environment node
+// The label pipeline with invented sessions, a fake Claude and a fake Jev.
+import { expect, test } from 'vitest';
+// @ts-expect-error plain JS module served to users
+import { MARK, canonicalTopics, crossPhase, judgePhase, judgeQuestions, parseWriter, writePhase, writerPrompt } from '../public/agent/atlas-history-label.mjs';
+
+const session = (id: string, over = {}) => ({ source: 'claude', id, project: 'shop', title: `Session ${id}`, count: 6, messages: [{ seq: 0, role: 'user', text: 'Checkout hangs on coupons' }, { seq: 1, role: 'assistant', text: 'The coupon lookup retries forever.' }, { seq: 5, role: 'assistant', text: 'Fixed by capping retries.' }], ...over });
+
+test('the writer prompt numbers the real messages and is marked so the importer skips it', () => {
+  const p = writerPrompt(session('a'));
+  expect(p.startsWith(MARK)).toBe(true);
+  expect(p).toContain('[5] assistant: Fixed by capping retries.');
+  expect(writerPrompt(session('a'), ['Coupon Retries', 'Checkout Styling'])).toContain('already in use in this project: Coupon Retries; Checkout Styling');
+});
+
+test('writer answers are parsed from fenced or bare JSON, and message numbers snap to real ones', () => {
+  const w = parseWriter('```json\n{"summary":"Capped retries.","topic":"Coupon Retries","decisions":[{"n":2,"text":"Cap at three"}],"open":[{"n":9,"text":"Add a test"}]}\n```', [0, 1, 5]);
+  expect(w).toEqual({ summary: 'Capped retries.', topic: 'Coupon Retries', items: [{ type: 'decision', seq: 1, text: 'Cap at three' }, { type: 'open', seq: 5, text: 'Add a test' }] });
+  expect(parseWriter('sorry, no', [0])).toBeNull();
+  expect(parseWriter('{"summary":1}', [0])).toBeNull();
+});
+
+test('writing is resumable: results go to the server in batches, failures are skipped not retried forever', async () => {
+  const sent: { written: { id: string }[] }[] = [];
+  let pending = [session('a'), session('b'), session('c')];
+  const call = async (op: string, body: { written?: { id: string }[] }) => {
+    if (op === 'pending_write') return { sessions: pending, topics: { shop: ['Coupon Retries'] } };
+    sent.push(body as never);
+    pending = pending.filter((s) => !body.written!.some((w) => w.id === s.id));
+  };
+  // The second session's call fails; the others succeed.
+  let n = 0;
+  const flaky = async () => {
+    if (++n === 2) throw new Error('timeout');
+    return { text: '{"summary":"s","topic":"T","decisions":[],"open":[]}', usd: 0.002, tokens: 900, ms: 3000 };
+  };
+  const stat = await writePhase({ call, run: flaky, concurrency: 1, log: () => {} });
+  expect(stat).toMatchObject({ done: 2, failed: 1 });
+  expect(sent.flatMap((x) => x.written.map((w) => w.id))).toHaveLength(2);
+});
+
+test('near-duplicate topic names in one project are merged by Jev; unrelated ones stay apart', async () => {
+  const asked: string[] = [];
+  const jev = { ask: async (_s: unknown, qs: Record<string, { instructions: { a: string; b: string } }>) => Object.fromEntries(Object.entries(qs).map(([k, q]) => { asked.push(`${q.instructions.a}|${q.instructions.b}`); return [k, { noul: /Coupon/.test(q.instructions.a) && /Coupon/.test(q.instructions.b) ? 0.95 : 0.1 }]; })) };
+  const canon = await canonicalTopics({ shop: { 'Coupon Retries': 5, 'Coupon Retry Bug': 2, 'Checkout Styling': 3, 'Checkout Coupon UI': 1 } }, jev);
+  expect(canon.shop['Coupon Retry Bug']).toBe('Coupon Retries');
+  expect(canon.shop['Checkout Styling']).toBe('Checkout Styling');
+  expect(asked.every((p) => !p.includes('Styling') || p.includes('Checkout'))).toBe(true);
+});
+
+test('judging asks one typed call per session and turns answers into labels, flags and resolved work', async () => {
+  const s = { ...session('a'), summary: 'Capped retries.', topic: 'Coupon Retry Bug', opening: 'Checkout hangs', ending: 'assistant: Fixed.', items: [{ id: 'i1', type: 'decision', text: 'Cap at three' }, { id: 'i2', type: 'open', text: 'Add a test' }, { id: 'i3', type: 'open', text: 'Still broken thing' }] };
+  const qs = judgeQuestions(s, ['Coupon Retries']);
+  expect(Object.keys(qs)).toEqual(['kind', 'outcome', 'topic', 'i0', 'i1', 'i2']);
+  expect(qs.topic.criteria).toHaveProperty('none');
+
+  const calls: unknown[] = [];
+  let sentJudged: { judged: { topic: string; conf: Record<string, number>; items: { id: string; conf: number; state?: string }[] }[] } | undefined;
+  let served = false;
+  const call = async (op: string, body: typeof sentJudged) => {
+    if (op === 'pending_judge') return served ? { sessions: [], topics: {} } : ((served = true), { sessions: [s], topics: { shop: { 'Coupon Retry Bug': 1, 'Coupon Retries': 4 } } });
+    if (op === 'judged') sentJudged = body;
+  };
+  const jev = { ask: async (state: unknown, q: Record<string, { type: string; instructions: unknown }>) => {
+    calls.push(q);
+    if ('p0' in q) return { p0: { noul: 0.9 } };
+    return { kind: { choice: 'bug fix', confidence: 0.95 }, outcome: { choice: 'shipped', confidence: 0.4 }, topic: { choice: 'Coupon Retries', confidence: 0.8 }, i0: { noul: 0.92 }, i1: { noul: 0.8 }, i2: { noul: 0.1 } };
+  } };
+  expect(await judgePhase({ call, jev, log: () => {} })).toBe(1);
+  expect(sentJudged!.judged[0]).toMatchObject({ kind: 'bug fix', outcome: 'shipped', topic: 'Coupon Retries', conf: { kind: 0.95, outcome: 0.4, topic: 0.8 } });
+  expect(sentJudged!.judged[0].items).toEqual([{ id: 'i1', conf: 0.92 }, { id: 'i2', conf: 0.8 }, { id: 'i3', conf: 0.1, state: 'resolved' }]);
+});
+
+test('the cross-check supersedes older decisions and resolves open work a later session finished', async () => {
+  const items = [
+    { id: 'd1', session: 's1', type: 'decision', project: 'shop', topic: 'Coupons', at: 1, text: 'Retry coupon lookups forever', conf: 0.9 },
+    { id: 'd2', session: 's2', type: 'decision', project: 'shop', topic: 'Coupons', at: 5, text: 'Cap coupon lookups retries at three', conf: 0.9 },
+    { id: 'o1', session: 's1', type: 'open', project: 'shop', topic: 'Coupons', at: 1, text: 'Write coupon retry regression test', conf: 0.9 },
+    { id: 'x', session: 's9', type: 'decision', project: 'other', topic: 'Coupons', at: 2, text: 'Unrelated coupon lookups retries', conf: 0.9 },
+  ];
+  const sessions = [{ id: 's2', project: 'shop', topic: 'Coupons', at: 5, summary: 'Added the coupon retry regression test and capped retries.' }];
+  let states: { id: string; state: string }[] = [];
+  const call = async (op: string, body: { states?: typeof states }) => (op === 'crosscheck' ? { items, sessions } : void (states = body.states!));
+  const jev = { ask: async (_s: unknown, qs: Record<string, { instructions: Record<string, string> }>) => Object.fromEntries(Object.entries(qs).map(([k, q]) => [k, { noul: q.instructions.newer || q.instructions.later_summary ? 0.9 : 0 }])) };
+  const r = await crossPhase({ call, jev, log: () => {} });
+  expect(r.changed).toBe(2);
+  expect(states.sort((a, b) => a.id.localeCompare(b.id))).toEqual([{ id: 'd1', state: 'superseded' }, { id: 'o1', state: 'resolved' }]);
+});

@@ -43,11 +43,11 @@ test('importing is idempotent and resumable by position', async () => {
 test('search finds the passage and the session opens at it', async () => {
   const { send, rohit } = await world();
   await send([session(), session({ id: 's2', title: 'Other', cwd: '/home/dev/site', messages: [msg('user', 'make the footer blue')] })]);
-  const hits = await rohit.query(api.history.search, { q: 'rounding' });
+  const { messages: hits } = await rohit.query(api.history.search, { q: 'rounding' });
   expect(hits[0]).toMatchObject({ seq: 1, role: 'assistant', project: 'billing' });
   expect(hits[0].text).toContain('rounding');
-  expect(await rohit.query(api.history.search, { q: 'footer', project: 'billing' })).toEqual([]);
-  expect(await rohit.query(api.history.search, { q: 'footer', project: 'site' })).toHaveLength(1);
+  expect((await rohit.query(api.history.search, { q: 'footer', project: 'billing' })).messages).toEqual([]);
+  expect((await rohit.query(api.history.search, { q: 'footer', project: 'site' })).messages).toHaveLength(1);
   const w = await rohit.query(api.history.messages, { sessionId: hits[0].sessionId, from: 0 });
   expect(w!.messages.map((m) => m.seq)).toEqual([0, 1]);
 });
@@ -59,7 +59,7 @@ test('history is private to its owner: not to workspace members, not to other ke
 
   // Priya shares Rohit's workspace and still sees nothing of his.
   expect((await priya.query(api.history.list, { paginationOpts: { numItems: 5, cursor: null } })).page).toEqual([]);
-  expect(await priya.query(api.history.search, { q: 'invoice' })).toEqual([]);
+  expect((await priya.query(api.history.search, { q: 'invoice' })).messages).toEqual([]);
   expect(await priya.query(api.history.messages, { sessionId: mine._id, from: 0 })).toBeNull();
   expect(await priya.query(api.history.projects, {})).toEqual([]);
   // Signed out sees nothing either (and cannot ask).
@@ -70,8 +70,8 @@ test('history is private to its owner: not to workspace members, not to other ke
   if (hers) {
     const h = await sha256(hers.key);
     await t.mutation(internal.history.ingestWithKey, { tokenHash: h, sessions: [session({ id: 'p1', title: 'Priya only', messages: [msg('user', 'secret plan about zebras')] })] });
-    expect(await rohit.query(api.history.search, { q: 'zebras' })).toEqual([]);
-    expect(await priya.query(api.history.search, { q: 'zebras' })).toHaveLength(1);
+    expect((await rohit.query(api.history.search, { q: 'zebras' })).messages).toEqual([]);
+    expect((await priya.query(api.history.search, { q: 'zebras' })).messages).toHaveLength(1);
   }
   // An unknown key imports nothing.
   await expect(t.mutation(internal.history.ingestWithKey, { tokenHash: 'nope', sessions: [] })).rejects.toThrow(/not valid/);
@@ -81,7 +81,7 @@ test('agents search history through their key, scoped to the key owner', async (
   const { send, tokenHash, t, rohit } = await world();
   await send([session()]);
   const call = (action: string, args: Record<string, unknown>) => t.mutation(internal.agentApi.call, { tokenHash, agent: 'claude-code@macbook', action, args }) as Promise<any>;
-  const hits = await call('history_search', { query: 'tax line' });
+  const { passages: hits } = await call('history_search', { query: 'tax line' });
   expect(hits[0]).toMatchObject({ title: 'Fix the invoice export', seq: 0, project: 'billing' });
   const s = await call('history_session', { id: hits[0].session, from: 0 });
   expect(s.thread).toHaveLength(2);
@@ -107,6 +107,76 @@ test('clearing removes everything of yours and nothing of anyone else', async ()
   await rohit.mutation(api.history.clear, {});
   await t.finishAllScheduledFunctions(() => {});
   expect((await rohit.query(api.history.list, { paginationOpts: { numItems: 5, cursor: null } })).page).toEqual([]);
-  expect(await rohit.query(api.history.search, { q: 'invoice' })).toEqual([]);
+  expect((await rohit.query(api.history.search, { q: 'invoice' })).messages).toEqual([]);
   expect(priya).toBeDefined();
+});
+
+const op = (t: ReturnType<typeof setup>, tokenHash: string, name: string, extra: Record<string, unknown> = {}) =>
+  t.mutation(internal.history.labelOp, { tokenHash, op: name, ...extra } as never) as Promise<any>;
+
+test('labels: written, judged and cross-checked results are searchable and filterable, and stay private', async () => {
+  const { t, send, tokenHash, rohit, priya, workspaceId } = await world();
+  await send([
+    session({ messages: [msg('user', 'Billing export drops tax'), msg('assistant', 'Rounding first, tax after.'), msg('user', 'Ship it'), msg('assistant', 'Shipped. Regression test left for later.')] }),
+    session({ id: 's2', title: 'Later billing work', startedAt: 1_770_000_000_000, messages: [msg('user', 'Add the regression test', 1_770_000_000_000), msg('assistant', 'Done, the test covers rounding.', 1_770_000_000_001)] }),
+  ]);
+
+  const pending = (await op(t, tokenHash, 'pending_write')).sessions;
+  expect(pending.map((p: { id: string }) => p.id).sort()).toEqual(['s1', 's2']);
+  expect(pending[0].messages[0]).toHaveProperty('seq');
+
+  await op(t, tokenHash, 'written', { written: [
+    { source: 'claude', id: 's1', count: 4, summary: 'Fixed invoice rounding and shipped it.', topic: 'Invoice Export', items: [{ type: 'decision', seq: 1, text: 'Round after adding tax' }, { type: 'open', seq: 3, text: 'Add a regression test for rounding' }] },
+    { source: 'claude', id: 's2', count: 2, summary: 'Added the regression test.', topic: 'Invoice Exports', items: [{ type: 'decision', seq: 0, text: 'Cover rounding in a test' }] },
+  ] });
+  const after = await op(t, tokenHash, 'pending_write');
+  expect(after.sessions.length).toBe(0);
+  expect(after.topics.billing).toEqual(expect.arrayContaining(['Invoice Export', 'Invoice Exports']));
+  const j = await op(t, tokenHash, 'pending_judge');
+  expect(j.sessions).toHaveLength(2);
+  expect(j.topics.billing).toEqual({ 'Invoice Export': 1, 'Invoice Exports': 1 });
+  const s1 = j.sessions.find((x: { id: string }) => x.id === 's1');
+  expect(s1.items.map((i: { type: string }) => i.type)).toEqual(['decision', 'open']);
+
+  await op(t, tokenHash, 'judged', { judged: j.sessions.map((s: any) => ({
+    source: s.source, id: s.id, kind: 'bug fix', outcome: s.id === 's1' ? 'shipped' : 'unclear', topic: 'Invoice Export', conf: { kind: 0.9, outcome: s.id === 's1' ? 0.4 : 0.9, topic: 0.8 },
+    items: s.items.map((i: any) => ({ id: i.id, conf: i.type === 'open' ? 0.8 : 0.95 })),
+  })) });
+  expect((await op(t, tokenHash, 'pending_judge')).sessions).toHaveLength(0);
+
+  // Search reaches summaries, labels and decisions, and facets narrow it.
+  const found = await rohit.query(api.history.search, { q: 'regression' });
+  expect(found.sessions.map((s) => s.title)).toEqual(['Later billing work']);
+  expect(found.items.map((i) => i.type).sort()).toEqual(['open']);
+  expect((await rohit.query(api.history.search, { q: 'shipped', outcome: 'shipped' })).sessions.map((s) => s.title)).toEqual(['Fix the invoice export']);
+  expect((await rohit.query(api.history.search, { q: 'regression', outcome: 'unclear' })).sessions.map((s) => s.title)).toEqual(['Later billing work']);
+  const facets = await rohit.query(api.history.facets, { project: 'billing' });
+  expect(facets).toEqual({ kinds: ['bug fix'], outcomes: expect.arrayContaining(['shipped', 'unclear']), topics: ['Invoice Export'] });
+  const list = await rohit.query(api.history.list, { paginationOpts: { numItems: 10, cursor: null }, outcome: 'shipped' });
+  expect(list.page.map((p) => p.sourceId)).toEqual(['s1']);
+  expect(list.page[0]).toMatchObject({ kind: 'bug fix', topic: 'Invoice Export', flagged: true });
+
+  // The cross-check settles a later session's work against the earlier open item.
+  const cross = await op(t, tokenHash, 'crosscheck');
+  const open = cross.items.find((i: { type: string }) => i.type === 'open');
+  await op(t, tokenHash, 'item_states', { states: [{ id: open.id, state: 'resolved' }] });
+  const w = await rohit.query(api.history.messages, { sessionId: list.page[0]._id, from: 0 });
+  expect(w!.items.find((i) => i.type === 'open')).toMatchObject({ state: 'resolved' });
+
+  // None of it is visible to another member of the workspace, or reachable with their key.
+  expect((await priya.query(api.history.search, { q: 'regression' })).sessions).toEqual([]);
+  expect(await priya.query(api.history.facets, {})).toEqual({ kinds: [], outcomes: [], topics: [] });
+  const hers = await priya.mutation(api.keys.create, { workspaceId, label: 'Priya laptop' }).catch(() => null);
+  if (hers) {
+    const h = await sha256(hers.key);
+    expect((await op(t, h, 'pending_write')).sessions).toEqual([]);
+    await op(t, h, 'item_states', { states: [{ id: open.id, state: 'superseded' }] });
+    expect((await rohit.query(api.history.messages, { sessionId: list.page[0]._id, from: 0 }))!.items.find((i) => i.type === 'open')!.state).toBe('resolved');
+  }
+  await expect(op(t, 'bad', 'pending_write')).rejects.toThrow(/not valid/);
+
+  // An agent searching on the key sees the same labels.
+  const agent = await t.mutation(internal.agentApi.call, { tokenHash, agent: 'claude-code@mac', action: 'history_search', args: { query: 'regression' } }) as any;
+  expect(agent.sessions.length).toBe(1);
+  expect(agent.decisionsAndOpenWork[0]).toMatchObject({ type: 'open' });
 });

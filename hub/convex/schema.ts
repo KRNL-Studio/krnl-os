@@ -343,7 +343,19 @@ export default defineSchema({
     startedAt: v.number(),
     endedAt: v.number(),
     messageCount: v.number(), // also the next seq the server expects
+    // Labels, written by the user's own Claude and judged by Jev (see atlas-history-label.mjs).
+    summary: v.optional(v.string()),
+    topic: v.optional(v.string()),
+    kind: v.optional(v.string()),
+    outcome: v.optional(v.string()),
+    conf: v.optional(v.object({ kind: v.number(), outcome: v.number(), topic: v.number() })),
+    flagged: v.optional(v.boolean()), // a label Jev was unsure of
+    writtenAt: v.optional(v.number()),
+    labeledCount: v.optional(v.number()), // messageCount when the summary was written
+    judgedAt: v.optional(v.number()),
+    searchText: v.optional(v.string()), // title, summary and labels, for search
   })
+    .searchIndex('search_labels', { searchField: 'searchText', filterFields: ['userId', 'project', 'kind', 'outcome', 'topic'] })
     .index('by_userId_and_source_and_sourceId', ['userId', 'source', 'sourceId'])
     .index('by_userId_and_endedAt', ['userId', 'endedAt'])
     .index('by_userId_and_project_and_endedAt', ['userId', 'project', 'endedAt']),
@@ -360,4 +372,22 @@ export default defineSchema({
   })
     .index('by_sessionId_and_seq', ['sessionId', 'seq'])
     .searchIndex('search_text', { searchField: 'text', filterFields: ['userId', 'project', 'source'] }),
+
+  // What a session decided, and what it left open: each points at the message it came from.
+  historyItems: defineTable({
+    userId: v.id('users'),
+    sessionId: v.id('historySessions'),
+    type: v.union(v.literal('decision'), v.literal('open')),
+    seq: v.number(),
+    text: v.string(),
+    project: v.string(),
+    topic: v.optional(v.string()),
+    at: v.number(),
+    conf: v.optional(v.number()), // Jev: a real decision / still open, 0..1
+    state: v.optional(v.union(v.literal('superseded'), v.literal('resolved'))),
+    flagged: v.optional(v.boolean()),
+  })
+    .index('by_sessionId', ['sessionId'])
+    .index('by_userId_and_project_and_at', ['userId', 'project', 'at'])
+    .searchIndex('search_items', { searchField: 'text', filterFields: ['userId', 'type', 'project'] }),
 });
