@@ -9,6 +9,7 @@
  *   node atlas-history.mjs import --source codex --since 2026-09-01 --full
  *   node atlas-history.mjs import --file ~/Downloads/data-export.zip   # claude.ai or ChatGPT export
  *   node atlas-history.mjs watch             # keep importing as new lines arrive
+ *   node atlas-history.mjs reproject         # group worktrees under their repo, for data imported earlier
  *   node atlas-history.mjs label             # summaries (your Claude) and labels (Jev); see atlas-history-label.mjs
  *
  * It streams each transcript line by line and keeps only what a person said and
@@ -216,7 +217,7 @@ export async function importFile(source, file, entry, send) {
   const stat = { messages: 0, redacted: 0, bytes: 0 };
   const flush = async (end) => {
     if (batch.length) {
-      await send({ source, id: st.id, parent: st.parent, automated: st.automated, title: st.title || titleOf(batch[0].text), cwd: st.cwd, branch: st.branch, startedAt: st.startedAt || batch[0].at, from: entry.seq || 0, messages: batch });
+      await send({ source, id: st.id, project: projectOf(st.cwd), parent: st.parent, automated: st.automated, title: st.title || titleOf(batch[0].text), cwd: st.cwd, branch: st.branch, startedAt: st.startedAt || batch[0].at, from: entry.seq || 0, messages: batch });
       entry.seq = (entry.seq || 0) + batch.length;
       stat.messages += batch.length;
     }
@@ -311,6 +312,130 @@ export async function importExport(file, send) {
     }
   }
   return total;
+}
+
+// ------------------------------------------------------------ which project a folder belongs to
+
+const repoCache = new Map();
+const CONTAINERS = new Set(['coding', 'code', 'projects', 'src', 'dev', 'repos', 'repositories', 'developer', 'github', 'work', 'workspace']);
+const isDir = (p) => {
+  try {
+    return fs.statSync(p).isDirectory();
+  } catch {
+    return false;
+  }
+};
+
+/** The name of the repo whose .git is at `root` (or, for a linked worktree, the main repo it points back to). */
+function repoName(root) {
+  let git = path.join(root, '.git');
+  try {
+    if (fs.statSync(git).isFile()) {
+      // A linked worktree: ".git" holds "gitdir: <main>/.git/worktrees/<name>".
+      const dir = /gitdir:\s*(.+)/.exec(fs.readFileSync(git, 'utf8'))?.[1].trim() ?? '';
+      const main = dir.split(/[\\/]\.git[\\/]worktrees[\\/]/)[0];
+      if (main && main !== dir) return repoName(main);
+    }
+    const url = /\[remote "origin"\][^[]*?url\s*=\s*(\S+)/.exec(fs.readFileSync(path.join(git, 'config'), 'utf8'))?.[1];
+    const fromRemote = url && /([^/:\\]+?)(?:\.git)?\/?$/.exec(url)?.[1];
+    return fromRemote || path.basename(root);
+  } catch {
+    return path.basename(root);
+  }
+}
+
+/** The project a working folder belongs to: its repo (worktrees and subfolders fold into the main repo), else "General". */
+export function projectOf(cwd, home = os.homedir()) {
+  if (!cwd) return 'General';
+  const p = cwd.replace(/[\\/]+$/, '') || '/';
+  if (repoCache.has(p)) return repoCache.get(p);
+  const out = resolveProject(p, home);
+  repoCache.set(p, out);
+  return out;
+}
+
+function resolveProject(p, home) {
+  // Claude Code's own worktrees live inside the repo: <repo>/.claude/worktrees/<name>.
+  const wt = /^(.*?)[\\/]\.claude[\\/]worktrees[\\/]/.exec(p);
+  if (wt) return projectOf(wt[1], home);
+  // Scratch places that are not a project: Claude and Codex app workspaces.
+  if (/[\\/](?:\.config[\\/]Claude|Application Support[\\/]Claude|Documents[\\/]Codex)[\\/]/.test(p + '/')) return 'General';
+  // A real folder: walk up to the nearest repo.
+  for (let d = p; isDir(d) && d.length > 1; d = path.dirname(d)) {
+    // A stray .git in home, /tmp or a folder of repos does not make that folder a project.
+    if (d === home || path.dirname(d) === d || /^\/(?:tmp|var\/tmp)$/.test(d) || CONTAINERS.has(path.basename(d).toLowerCase())) break;
+    if (fs.existsSync(path.join(d, '.git'))) return repoName(d);
+  }
+  if (p === home || p === '/' || (isDir(p) && path.dirname(p) === home) || !p.includes('/') && !p.includes('\\')) return 'General';
+  // Folders that are gone (deleted worktrees): <container>/<repo>[-suffix]/...
+  const parts = p.split(/[\\/]/);
+  const at = parts.findIndex((x) => CONTAINERS.has(x.toLowerCase()));
+  if (at >= 0 && parts[at + 1]) {
+    const dir = parts.slice(0, at + 1).join('/') || '/';
+    let name = parts[at + 1];
+    // "atlas-fix" beside an existing "atlas" is a worktree of it.
+    try {
+      const siblings = fs.readdirSync(dir).filter((n) => name.startsWith(n + '-') && isDir(path.join(dir, n)) && fs.existsSync(path.join(dir, n, '.git')));
+      if (!isDir(path.join(dir, name)) && siblings.length) name = siblings.sort((a, b) => b.length - a.length)[0];
+    } catch {
+      /* container not here (another machine) */
+    }
+    const root = path.join(dir, name);
+    return isDir(root) && fs.existsSync(path.join(root, '.git')) ? repoName(root) : name;
+  }
+  if (/^(?:\/tmp|\/var\/tmp|\/private\/tmp|\/var\/folders)(?:[\\/]|$)/.test(p) || p.startsWith(os.tmpdir())) return 'General';
+  return 'General'; // a folder that is not in any repo
+}
+
+/** The first working folder and the session id found in a transcript, read from its first lines. */
+export async function sessionFolder(source, file) {
+  const a = ADAPTERS[source];
+  const st = { id: a.id(file), ...a.meta?.(file) };
+  let n = 0;
+  for await (const { line } of lines(file, 0)) {
+    if (line && (line.includes('"cwd"'))) {
+      try {
+        const o = JSON.parse(line.toString('utf8'));
+        const cwd = o.cwd || o.payload?.cwd;
+        if (cwd) return { id: source === 'codex' ? o.payload?.id || o.payload?.session_id || st.id : st.id, cwd };
+      } catch {
+        /* a long or odd line */
+      }
+    }
+    if (++n > 400) break;
+  }
+  return null;
+}
+
+/** Re-derive every imported session's project from its folder: for data imported before projects followed repos. */
+export async function reproject({ cfg, sources, concurrency = 4, dirs = {}, log = console.log }) {
+  const todo = [];
+  for (const source of sources) for (const d of dirs[source] ? [dirs[source]] : ADAPTERS[source].dirs()) for (const f of walk(d)) if (ADAPTERS[source].wanted(f)) todo.push([source, f]);
+  const stat = { sessions: 0, changed: 0, projects: new Set() };
+  let i = 0;
+  await Promise.all(Array.from({ length: concurrency }, async () => {
+    while (i < todo.length) {
+      const [source, file] = todo[i++];
+      const found = await sessionFolder(source, file);
+      if (!found) continue;
+      const project = projectOf(found.cwd);
+      stat.sessions++;
+      stat.projects.add(project);
+      for (let from = 0, r; from !== null; from = r.next) {
+        r = await call(cfg, 'reproject', { reproject: { source, id: found.id, project, fromSeq: from } });
+        if (r.changed) stat.changed++;
+      }
+    }
+  }));
+  log(`${stat.sessions} sessions in ${stat.projects.size} projects, ${stat.changed} moved`);
+  return stat;
+}
+
+async function call(cfg, op, body) {
+  const res = await fetch(`${cfg.url}/api/history`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${cfg.key}` }, body: JSON.stringify({ op, ...body }), signal: AbortSignal.timeout(120_000) });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.error) throw new Error(data.error?.message || `HTTP ${res.status}`);
+  return data.result;
 }
 
 function* walk(dir) {
@@ -460,8 +585,13 @@ async function labelCommand() {
 async function main() {
   const cmd = argv[0];
   if (cmd === 'label') return labelCommand();
+  if (cmd === 'reproject') {
+    const cfg = config();
+    if (!cfg.url || !cfg.key) throw new Error('Not configured: set ATLAS_URL and ATLAS_KEY, or pair this device first.');
+    return void (await reproject({ cfg, sources: opt('source') ? [opt('source')] : Object.keys(ADAPTERS), dirs: opt('dir') && opt('source') ? { [opt('source')]: opt('dir') } : {} }));
+  }
   if (cmd !== 'import' && cmd !== 'watch') {
-    console.log('usage: atlas-history.mjs import [--file export.zip] [--source claude|codex] [--limit N] [--since YYYY-MM-DD] [--full] [--dry-run]\n       atlas-history.mjs watch [--every 30]\n       atlas-history.mjs label [--limit N] [--no-write] [--no-jev] [--model haiku]');
+    console.log('usage: atlas-history.mjs import [--file export.zip] [--source claude|codex] [--limit N] [--since YYYY-MM-DD] [--full] [--dry-run]\n       atlas-history.mjs watch [--every 30]\n       atlas-history.mjs reproject   # re-derive projects of already imported sessions from their folders\n       atlas-history.mjs label [--limit N] [--no-write] [--no-jev] [--model haiku]');
     process.exit(cmd ? 1 : 0);
   }
   const dry = flag('dry-run');

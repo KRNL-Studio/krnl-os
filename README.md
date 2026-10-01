@@ -126,6 +126,11 @@ history. Agents on that key can search it with `atlas_search_history` and
 `atlas_history_session`, but those tools are not offered to runs started from chat,
 since someone else may have asked for the run.
 
+Projects follow the repo, not the folder: a worktree (`.claude/worktrees/<name>`, or a linked `git worktree`),
+a subfolder, or a deleted worktree beside its repo all count as that repo, named by its `origin` remote
+(else its folder). Home, `/tmp`, the folder of your repos and non-repo folders are "General". Sessions
+imported earlier can be regrouped with `node ~/.atlas/atlas-history.mjs reproject`.
+
 ### Labels
 
 ```sh

@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 // @ts-expect-error plain JS module served to users
-import { clean, exportConversation, importExport, importFile, parseLine, run, zipEntries } from '../public/agent/atlas-history.mjs';
+import { clean, projectOf, exportConversation, importExport, importFile, parseLine, run, zipEntries } from '../public/agent/atlas-history.mjs';
 
 const j = (o: unknown) => JSON.stringify(o);
 const T = (n: number) => `2026-09-0${n}T10:00:00.000Z`;
@@ -265,4 +265,40 @@ test('an export .zip is read without a zip library, and only conversations.json 
   await expect(importExport(path.join(dir, 'nope.zip'), async () => {})).rejects.toThrow();
   fs.writeFileSync(path.join(dir, 'empty.zip'), zip({ 'users.json': '[]' }));
   await expect(importExport(path.join(dir, 'empty.zip'), async () => {})).rejects.toThrow(/no conversations.json/);
+});
+
+test('projects follow the repo: worktrees, subfolders and deleted worktrees fold into it; bare folders are General', () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'atlas-proj-'));
+  const home = path.join(root, 'home');
+  const mk = (...p: string[]) => void fs.mkdirSync(path.join(home, ...p), { recursive: true });
+  const repo = (dir: string, remote?: string) => {
+    mk(dir, '.git');
+    if (remote) fs.writeFileSync(path.join(home, dir, '.git', 'config'), `[core]\n\tbare = false\n[remote "origin"]\n\turl = ${remote}\n\tfetch = +refs/heads/*:refs/remotes/origin/*\n`);
+  };
+  repo('Coding/atlas', 'git@github.com:rohit3a/atlas.git');
+  repo('Coding/ResumeGuru-Website');
+  mk('Coding/ResumeGuru-Website/apps/web');
+  mk('Coding/ResumeGuru-Website/.claude/worktrees/vale-writing');
+  // A linked worktree: its .git is a file pointing back into the main repo.
+  mk('Coding/atlas-history');
+  fs.writeFileSync(path.join(home, 'Coding/atlas-history/.git'), `gitdir: ${path.join(home, 'Coding/atlas/.git/worktrees/atlas-history')}\n`);
+  mk('hey');
+  mk('scratch/ideas');
+  const at = (...p: string[]) => projectOf(path.join(home, ...p), home);
+
+  expect(at('Coding/atlas')).toBe('atlas'); // the remote's name
+  expect(at('Coding/atlas/hub/src')).toBe('atlas');
+  expect(at('Coding/atlas-history/hub')).toBe('atlas'); // a worktree
+  expect(at('Coding/ResumeGuru-Website/apps/web')).toBe('ResumeGuru-Website');
+  expect(at('Coding/ResumeGuru-Website/.claude/worktrees/vale-writing')).toBe('ResumeGuru-Website');
+  expect(at('Coding/ResumeGuru-Website/.claude/worktrees/gone-already/apps/x')).toBe('ResumeGuru-Website');
+  expect(at('Coding/atlas-fix')).toBe('atlas'); // a deleted worktree beside its repo
+  expect(at('Coding/atlas-fix/hub')).toBe('atlas');
+  expect(at('Coding/never-existed')).toBe('never-existed');
+  expect(at()).toBe('General'); // home
+  expect(at('Coding')).toBe('General'); // the folder of repos
+  expect(at('hey')).toBe('General');
+  expect(projectOf('/tmp/some-run', home)).toBe('General');
+  expect(projectOf('/home/rohit/.config/Claude/scratch-workspaces/e2f/abc', '/home/rohit')).toBe('General');
+  expect(projectOf(undefined, home)).toBe('General');
 });
