@@ -114,8 +114,17 @@ function Room({ to, icon: Icon, tone, label, meta, children }: { to: string; ico
   );
 }
 
-function Quiet({ children }: { children: React.ReactNode }) {
-  return <p className="px-2 py-6 text-center text-sm text-muted-foreground">{children}</p>;
+function Quiet({ children, to, cta }: { children: React.ReactNode; to?: string; cta?: string }) {
+  return (
+    <div className="px-2 py-6 text-center text-sm text-muted-foreground">
+      <p>{children}</p>
+      {to && cta && (
+        <Link to={to} className="mt-2 inline-flex items-center gap-1 font-medium text-primary hover:underline">
+          {cta} <ArrowRight className="size-3.5" aria-hidden />
+        </Link>
+      )}
+    </div>
+  );
 }
 
 const Row = 'flex min-w-0 items-center gap-2.5 rounded-lg px-2 py-2 text-sm transition-colors hover:bg-muted/60';
@@ -132,7 +141,7 @@ function IssuesRoom({ projectId, to }: { projectId: Id<'projects'>; to: string }
       {data === undefined ? (
         <Quiet>Loading…</Quiet>
       ) : !open.length ? (
-        <Quiet>Nothing open. New issues land here.</Quiet>
+        <Quiet to={to} cta="Create an issue">Nothing open. New issues land here.</Quiet>
       ) : (
         <>
           <div className="grid grid-cols-3 gap-1.5 px-1 pb-1">
@@ -203,7 +212,7 @@ function DocsRoom({ projectId, to }: { projectId: Id<'projects'>; to: string }) 
       {data === undefined ? (
         <Quiet>Loading…</Quiet>
       ) : !docs.length ? (
-        <Quiet>No docs yet. Specs, briefs and notes live here.</Quiet>
+        <Quiet to={to} cta="Write the first doc">No docs yet. Specs, briefs and notes live here.</Quiet>
       ) : (
         <ul>
           {docs.slice(0, 4).map((d) => (
@@ -230,7 +239,7 @@ function BoardsRoom({ projectId, to }: { projectId: Id<'projects'>; to: string }
       {data === undefined ? (
         <Quiet>Loading…</Quiet>
       ) : !boards.length ? (
-        <Quiet>No boards yet. Lay a subject out on a canvas.</Quiet>
+        <Quiet to={to} cta="Draw the first board">No boards yet. Lay a subject out on a canvas.</Quiet>
       ) : (
         <ul className="grid grid-cols-2 gap-1.5 px-1 sm:grid-cols-3">
           {boards.slice(0, 3).map((b, i) => (

@@ -1,15 +1,15 @@
 import { useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
-import { useNavigate } from 'react-router';
+import { Link, useNavigate } from 'react-router';
 import { formatDistanceToNowStrict } from 'date-fns';
-import { Archive, ArchiveRestore, AtSign, CircleDot, CircleHelp, MessageSquare, Play, Reply } from 'lucide-react';
+import { Archive, ArchiveRestore, ArrowRight, AtSign, CircleDot, CircleHelp, FolderPlus, Hash, MessageSquare, Play, Reply, UserPlus } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import type { FunctionReturnType } from 'convex/server';
 import { Button } from '@/components/ui/button';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Empty, PageHeader } from '@/shell/PageHeader';
 import { Avatar } from '@/shell/Avatar';
-import { useWorkspace } from '@/shell/workspace';
+import { isAdmin, useShellActions, useWorkspace } from '@/shell/workspace';
 import { cn } from '@/lib/utils';
 
 type Item = FunctionReturnType<typeof api.inbox.list>[number];
@@ -62,7 +62,8 @@ export function Inbox() {
         <ul className="animate-rise mt-3 divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised" aria-label={tab === 'open' ? 'Open inbox items' : 'Done inbox items'}>
           {items?.map((i) => <Row key={i.n._id} item={i} />)}
         </ul>
-        {items && !items.length && (
+        {items && !items.length && tab === 'open' && !w.projects.length && <GetStarted />}
+        {items && !items.length && !(tab === 'open' && !w.projects.length) && (
           <Empty title={tab === 'open' ? 'Nothing needs you' : 'Nothing done yet'}>
             {tab === 'open'
               ? 'Mentions, questions from agents, assignments and finished runs land here.'
@@ -71,6 +72,51 @@ export function Inbox() {
         )}
       </div>
     </>
+  );
+}
+
+/** The first five minutes: a new workspace has a #general and nothing else, so say what to do next. */
+function GetStarted() {
+  const w = useWorkspace();
+  const { newProject, invite } = useShellActions();
+  const general = w.channels.find((c) => !c.projectId);
+  const step = 'group flex w-full items-center gap-3 rounded-xl px-3 py-3 text-left transition-colors hover:bg-muted/50';
+  const icon = 'flex size-9 shrink-0 items-center justify-center rounded-xl bg-primary/10 text-primary';
+  return (
+    <section className="animate-rise mt-6 rounded-2xl bg-card p-2 shadow-raised" aria-label="Get started">
+      <h3 className="px-3 pt-2 pb-1 font-display text-lg font-bold tracking-[-0.02em]">Get started</h3>
+      <p className="px-3 pb-2 text-sm text-muted-foreground">A project holds a team's issues, docs, boards and chat. Start with one.</p>
+      {w.me.role !== 'guest' && (
+        <button type="button" className={step} onClick={newProject}>
+          <span className={icon}><FolderPlus className="size-4" aria-hidden /></span>
+          <span className="min-w-0 flex-1">
+            <span className="block text-sm font-medium">Make your first project</span>
+            <span className="block text-xs text-muted-foreground">Then add an issue, a doc and a board to it</span>
+          </span>
+          <ArrowRight className="size-4 text-muted-foreground opacity-50 transition-opacity group-hover:opacity-100" aria-hidden />
+        </button>
+      )}
+      {isAdmin(w) && (
+        <button type="button" className={step} onClick={invite}>
+          <span className={icon}><UserPlus className="size-4" aria-hidden /></span>
+          <span className="min-w-0 flex-1">
+            <span className="block text-sm font-medium">Invite someone</span>
+            <span className="block text-xs text-muted-foreground">Make a room code for a teammate or an agent</span>
+          </span>
+          <ArrowRight className="size-4 text-muted-foreground opacity-50 transition-opacity group-hover:opacity-100" aria-hidden />
+        </button>
+      )}
+      {general && (
+        <Link to={`/w/${w.workspace._id}/chat/${general._id}`} className={step}>
+          <span className={icon}><Hash className="size-4" aria-hidden /></span>
+          <span className="min-w-0 flex-1">
+            <span className="block text-sm font-medium">Say hello in #{general.name}</span>
+            <span className="block text-xs text-muted-foreground">Everyone in the workspace is here</span>
+          </span>
+          <ArrowRight className="size-4 text-muted-foreground opacity-50 transition-opacity group-hover:opacity-100" aria-hidden />
+        </Link>
+      )}
+    </section>
   );
 }
 
