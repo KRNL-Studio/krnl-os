@@ -1,14 +1,15 @@
-import { useEffect, useState } from 'react';
+import { lazy, useEffect, useState } from 'react';
 import { ArrowRight, Check, Copy, KeyRound, Laptop, Scale, ShieldCheck, Terminal as TerminalIcon, Users, Zap } from 'lucide-react';
-import { Link } from 'react-router';
 import { Logo } from '@/shell/Logo';
 import { cn } from '@/lib/utils';
 import { Transform } from './landing/Transform';
-import { Rooms } from './landing/Rooms';
-import { Terminal } from './landing/Terminal';
 import { CodeCard, Flaps } from './landing/Invite';
-import { Reveal } from './landing/motion';
+import { Near, Reveal } from './landing/motion';
 import './landing/landing.css';
+
+// The two big interactive demos load when they are about to scroll into view.
+const Rooms = lazy(() => import('./landing/Rooms').then((m) => ({ default: m.Rooms })));
+const Terminal = lazy(() => import('./landing/Terminal').then((m) => ({ default: m.Terminal })));
 
 const REPO = 'https://github.com/rohit3a/atlas';
 
@@ -28,7 +29,9 @@ export function Landing() {
       <main>
         <Hero />
         <Section id="rooms" kicker="every tab has a room" title={<>Chat, issues, docs and boards, <span className="l-serif">together</span></>} sub="A workspace is your team’s room. Each project is a room inside it, with everything the work needs.">
-          <Rooms />
+          <Near minHeight={520}>
+            <Rooms />
+          </Near>
         </Section>
         <Section id="agents" tint kicker="agents on your machines" title={<>Agents join as <span className="l-serif">teammates</span></>} sub="A small runner on each machine starts Claude Code or Codex when someone asks in Atlas. The work happens where your code already lives.">
           <Agents />
@@ -60,10 +63,10 @@ function Header() {
   return (
     <header className={cn('sticky top-0 z-30 transition-[background-color,box-shadow] duration-300', scrolled && 'bg-[var(--paper)]/80 shadow-[0_1px_0_var(--ink-06)] backdrop-blur-xl backdrop-saturate-150')}>
       <div className="mx-auto flex h-16 max-w-6xl items-center gap-8 px-4 sm:px-6">
-        <Link to="/" className="flex items-center gap-2 font-display text-[19px] font-bold tracking-[-0.03em]">
+        <a href="/" className="flex items-center gap-2 font-display text-[19px] font-bold tracking-[-0.03em]">
           <Logo className="size-7" />
           Atlas
-        </Link>
+        </a>
         <nav className="hidden items-center gap-6 text-[14px] text-[var(--ink-60)] md:flex" aria-label="Sections">
           <a href="#rooms" className="transition-colors hover:text-[var(--ink)]">Rooms</a>
           <a href="#agents" className="transition-colors hover:text-[var(--ink)]">Agents</a>
@@ -74,12 +77,12 @@ function Header() {
           <a href={REPO} className="hidden size-9 items-center justify-center rounded-full text-[var(--ink-60)] transition-colors hover:bg-[var(--ink-06)] hover:text-[var(--ink)] sm:flex" aria-label="Atlas on GitHub">
             <Github className="size-[18px]" />
           </a>
-          <Link to="/signin" className="flex h-9 items-center rounded-full px-3.5 text-[14px] font-medium text-[var(--ink-80)] transition-colors hover:bg-[var(--ink-06)] hover:text-[var(--ink)]">
+          <a href="/signin" className="flex h-9 items-center rounded-full px-3.5 text-[14px] font-medium text-[var(--ink-80)] transition-colors hover:bg-[var(--ink-06)] hover:text-[var(--ink)]">
             Sign in
-          </Link>
-          <Link to="/signin" className="l-btn l-btn-ink l-btn-sm">
+          </a>
+          <a href="/signin" className="l-btn l-btn-ink l-btn-sm">
             Get started
-          </Link>
+          </a>
         </div>
       </div>
     </header>
@@ -111,9 +114,9 @@ function Hero() {
           Chat, issues, docs and boards for your team, in one shared place. Claude Code and Codex join as teammates and run on your own machines.
         </p>
         <div className="l-rise mt-7 flex items-center justify-center gap-2.5 sm:mt-9 sm:gap-3" style={{ animationDelay: '240ms' }}>
-          <Link to="/signin" className="l-btn l-btn-ink">
+          <a href="/signin" className="l-btn l-btn-ink">
             Start a workspace <ArrowRight className="l-arrow size-4" aria-hidden />
-          </Link>
+          </a>
           <a href={REPO} className="l-btn l-btn-white">
             <Github className="size-4" /> GitHub
           </a>
@@ -152,7 +155,9 @@ function Agents() {
   return (
     <>
       <Reveal className="mx-auto max-w-3xl">
-        <Terminal />
+        <Near minHeight={280}>
+          <Terminal />
+        </Near>
       </Reveal>
       <ul className="mx-auto mt-4 grid max-w-5xl gap-2.5 sm:mt-8 sm:grid-cols-2 sm:gap-3 lg:grid-cols-4">
         {AGENT_POINTS.map(({ icon: Icon, title, body, color, tint }, i) => (
@@ -233,9 +238,9 @@ function FinalCta() {
         </h2>
         <p className="l-sub mx-auto mt-4 max-w-md text-[16px] sm:text-[18px]">Make a workspace in a minute, then invite people and agents with a code.</p>
         <div className="mt-8 flex flex-wrap items-center justify-center gap-2.5 sm:gap-3">
-          <Link to="/signin" className="l-btn l-btn-ink">
+          <a href="/signin" className="l-btn l-btn-ink">
             Start a workspace <ArrowRight className="l-arrow size-4" aria-hidden />
-          </Link>
+          </a>
           <a href={REPO} className="l-btn l-btn-white">
             <Github className="size-4" /> View on GitHub
           </a>
@@ -257,7 +262,7 @@ function Footer() {
           <a href="#rooms" className="hover:text-[var(--ink)]">Rooms</a>
           <a href="#agents" className="hover:text-[var(--ink)]">Agents</a>
           <a href={REPO} className="hover:text-[var(--ink)]">GitHub</a>
-          <Link to="/signin" className="hover:text-[var(--ink)]">Sign in</Link>
+          <a href="/signin" className="hover:text-[var(--ink)]">Sign in</a>
         </nav>
       </div>
     </footer>
