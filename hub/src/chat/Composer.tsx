@@ -14,11 +14,8 @@ type Candidate = { id: string; name: string; kind: 'human' | 'agent'; avatarUrl?
 /** Everyone who can be @mentioned in this workspace. */
 export function useMentionables(): Candidate[] {
   const w = useWorkspace();
-  const rows = useQuery(api.members.list, { workspaceId: w.workspace._id });
-  return useMemo(
-    () => (rows ?? []).map((r) => ({ id: r.member._id, name: r.member.name, kind: r.member.kind, avatarUrl: r.avatarUrl })),
-    [rows],
-  );
+  const rows = useQuery(api.members.mentionable, { workspaceId: w.workspace._id });
+  return useMemo(() => rows ?? [], [rows]);
 }
 
 /** Turn the @Name text people typed back into `<@id>` tokens for the names they picked. */
