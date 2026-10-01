@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { useMutation, useQuery } from 'convex/react';
+import { useQuery } from 'convex/react';
+import { useMoveIssue, useUpdateIssue } from './optimistic';
 import { useNavigate, useParams } from 'react-router';
 import { ChevronRight, Columns3, List, Plus, Search } from 'lucide-react';
 import { toast } from 'sonner';
@@ -141,7 +142,7 @@ export function IssuesPage() {
 }
 
 function useIssueActions() {
-  const update = useMutation(api.issues.update);
+  const update = useUpdateIssue();
   return (issueId: Id<'issues'>, patch: Parameters<typeof update>[0] extends infer A ? Omit<A & object, 'issueId'> : never) =>
     update({ issueId, ...patch }).catch((e) => toast.error(errorText(e)));
 }
@@ -230,7 +231,7 @@ function ListView({
 }
 
 function BoardView({ rows, canEdit, base, onAdd }: { rows: Row[]; canEdit: boolean; base: string; onAdd: (s: Status) => void }) {
-  const move = useMutation(api.issues.move);
+  const move = useMoveIssue();
   const navigate = useNavigate();
   const [dragging, setDragging] = useState<Id<'issues'> | null>(null);
   const [over, setOver] = useState<{ status: Status; index: number } | null>(null);

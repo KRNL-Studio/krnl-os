@@ -4,6 +4,7 @@ import { useSearchParams } from 'react-router';
 import { format, formatDistanceToNowStrict, isSameDay, isToday, isYesterday } from 'date-fns';
 import { CheckCircle2, CircleHelp, Hash, MessageSquareReply, MoreHorizontal, Pencil, Trash2, X } from 'lucide-react';
 import { toast } from 'sonner';
+import { useAuth } from '@workos-inc/authkit-react';
 import type { FunctionReturnType } from 'convex/server';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
@@ -20,6 +21,41 @@ import { Composer, decodeMentions, type ComposerHandle } from './Composer';
 
 type Item = FunctionReturnType<typeof api.messages.list>['page'][number];
 
+/** Sending shows the message at once; the server's copy replaces it a moment later. */
+function useSend() {
+  const w = useWorkspace();
+  const { user } = useAuth();
+  return useMutation(api.messages.send).withOptimisticUpdate((store, a) => {
+    const now = Date.now();
+    const temp: Item = {
+      message: {
+        _id: `pending-${now}` as Id<'messages'>,
+        _creationTime: now,
+        workspaceId: w.workspace._id,
+        channelId: a.channelId,
+        parentId: a.parentId,
+        authorId: w.me._id,
+        body: a.body,
+        kind: 'note',
+        mentions: [],
+        needsReply: a.needsReply || undefined,
+      },
+      author: { _id: w.me._id, name: w.me.name, kind: w.me.kind, avatarUrl: user?.profilePictureUrl ?? undefined },
+      names: {},
+    };
+    if (a.parentId) {
+      const t = store.getQuery(api.messages.thread, { rootId: a.parentId });
+      if (t) store.setQuery(api.messages.thread, { rootId: a.parentId }, { ...t, replies: [...t.replies, temp] });
+      return;
+    }
+    // Only the newest page needs it: that is where a new message lands.
+    for (const q of store.getAllQueries(api.messages.list)) {
+      if (q.args.channelId !== a.channelId || q.args.paginationOpts.cursor !== null || !q.value) continue;
+      store.setQuery(api.messages.list, q.args, { ...q.value, page: [temp, ...q.value.page] });
+    }
+  });
+}
+
 /** When it was said: imported history keeps its original time. */
 const at = (m: { createdAt?: number; _creationTime: number }) => m.createdAt ?? m._creationTime;
 
@@ -27,7 +63,7 @@ const at = (m: { createdAt?: number; _creationTime: number }) => m.createdAt ?? 
 export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
   const info = useQuery(api.messages.channel, { channelId });
   const { results, status, loadMore } = usePaginatedQuery(api.messages.list, { channelId }, { initialNumItems: 40 });
-  const send = useMutation(api.messages.send);
+  const send = useSend();
   const [params, setParams] = useSearchParams();
   const threadId = params.get('m') as Id<'messages'> | null;
   const composer = useRef<ComposerHandle>(null);
@@ -165,7 +201,7 @@ function DayDivider({ t }: { t: number }) {
 
 function Thread({ rootId, canPost }: { rootId: Id<'messages'>; canPost: boolean }) {
   const t = useQuery(api.messages.thread, { rootId });
-  const send = useMutation(api.messages.send);
+  const send = useSend();
   const [editing, setEditing] = useState<Id<'messages'> | null>(null);
   const end = useRef<HTMLDivElement>(null);
   useEffect(() => {
