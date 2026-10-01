@@ -53,6 +53,13 @@ try {
     check(js.status === 200 && /javascript/.test(js.type), `${src} loads as JavaScript`);
     bundle += js.body;
   }
+  // The app boots from its own chunk (the entry only renders the landing page for signed-out visitors).
+  for (const m of bundle.matchAll(/boot-[\w-]+\.js/g)) {
+    const js = await get(`/assets/${m[0]}`);
+    check(js.status === 200 && /javascript/.test(js.type), `/assets/${m[0]} loads as JavaScript`);
+    bundle += js.body;
+    break;
+  }
   check(/https:\/\/[a-z0-9-]+\.[a-z0-9.-]*convex\.cloud/.test(bundle), 'the bundle was built with a Convex address (VITE_CONVEX_URL)');
 
   const favicon = await get('/favicon.svg');
