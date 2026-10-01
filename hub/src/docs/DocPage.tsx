@@ -24,20 +24,26 @@ export function DocPage() {
   const data = useQuery(api.docs.get, { docId: docId as Id<'docs'> });
   const update = useMutation(api.docs.update);
   const navigate = useNavigate();
-  const [params] = useSearchParams();
+  const [params, setParams] = useSearchParams();
+  const isNew = useRef(!!params.get('new')); // read once: the flag is dropped from the URL below
   const [title, setTitle] = useState('');
   const titleRef = useRef<HTMLTextAreaElement>(null);
   const back = `/w/${w.workspace._id}/p/${projectId}/docs`;
 
   useEffect(() => {
-    if (data) setTitle(data.doc.title === 'Untitled' && params.get('new') ? '' : data.doc.title);
+    if (data) setTitle(data.doc.title === 'Untitled' && isNew.current ? '' : data.doc.title);
   }, [data?.doc.title]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // A new doc opens with the caret in its title, once the doc has loaded.
   const loaded = !!data;
   useEffect(() => {
-    if (loaded && params.get('new')) titleRef.current?.focus();
-  }, [params, loaded]);
+    if (!loaded || !params.get('new')) return;
+    titleRef.current?.focus();
+    setParams((p) => {
+      p.delete('new');
+      return p;
+    }, { replace: true });
+  }, [params, setParams, loaded]);
 
   if (data === undefined) return <PageHeader title="Loading…" />;
   if (data === null)

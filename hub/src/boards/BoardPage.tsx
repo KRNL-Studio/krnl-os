@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useAction, useMutation, useQuery } from 'convex/react';
 import { Link, useNavigate, useParams } from 'react-router';
-import { Archive, MoreHorizontal, PanelRight, Play } from 'lucide-react';
+import { Archive, MoreHorizontal, Play } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
@@ -220,7 +220,7 @@ function BoardPage() {
   };
 
   return (
-    <div className={cn('flex h-(--shell-h) flex-col', presenting && 'fixed inset-0 z-50 bg-background')}>
+    <div className={cn('flex h-(--shell-h) flex-col', presenting && 'fixed inset-0 z-50 h-dvh bg-background')}>
       {!presenting && (
         <PageHeader
           crumbs={
@@ -241,9 +241,6 @@ function BoardPage() {
             />
           }
         >
-          <Button variant="ghost" size="icon-sm" aria-label="Toggle the inspector" title="Inspector (⌘\)" onClick={() => command('toggleSide')}>
-            <PanelRight />
-          </Button>
           <Button size="sm" onClick={() => command('present')} disabled={!ready}>
             <Play /> Present
           </Button>
