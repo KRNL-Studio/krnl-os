@@ -146,9 +146,9 @@ export function DocPage() {
               document.querySelector<HTMLElement>('.bn-editor')?.focus();
             }
           }}
-          className="mb-4 w-full bg-transparent px-[54px] font-display text-[2rem] leading-[1.1] font-bold tracking-[-0.035em] outline-none placeholder:text-muted-foreground/50 sm:text-[2.6rem]"
+          className="mb-4 w-full bg-transparent px-3 sm:px-[54px] font-display text-[2rem] leading-[1.1] font-bold tracking-[-0.035em] outline-none placeholder:text-muted-foreground/50 sm:text-[2.6rem]"
         />
-        <Suspense fallback={<p className="px-[54px] text-sm text-muted-foreground">Opening…</p>}>
+        <Suspense fallback={<p className="px-3 sm:px-[54px] text-sm text-muted-foreground">Opening…</p>}>
           <Editor docId={doc._id} editable={canEdit} />
         </Suspense>
       </main>

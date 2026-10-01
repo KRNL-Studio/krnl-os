@@ -7,9 +7,9 @@ const BlockNoteRender = lazy(() => import('./BlockNoteRender').then((m) => ({ de
 
 export function DocEditor({ docId, editable }: { docId: Id<'docs'>; editable: boolean }) {
   const sync = useBlockNoteSync(api.prosemirror, docId);
-  if (sync.isLoading) return <p className="px-[54px] text-sm text-muted-foreground">Opening…</p>;
-  if (!sync.editor) return <p className="px-[54px] text-sm text-muted-foreground">Preparing the page…</p>;
-  return <Suspense fallback={<p className="px-[54px] text-sm text-muted-foreground">Opening editor…</p>}>
+  if (sync.isLoading) return <p className="px-3 sm:px-[54px] text-sm text-muted-foreground">Opening…</p>;
+  if (!sync.editor) return <p className="px-3 sm:px-[54px] text-sm text-muted-foreground">Preparing the page…</p>;
+  return <Suspense fallback={<p className="px-3 sm:px-[54px] text-sm text-muted-foreground">Opening editor…</p>}>
     <BlockNoteRender editor={sync.editor} editable={editable} />
   </Suspense>;
 }
