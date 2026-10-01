@@ -97,7 +97,17 @@ After connecting a device, import from that machine:
 node ~/.atlas/atlas-history.mjs import              # new lines since the last run
 node ~/.atlas/atlas-history.mjs import --limit 20   # the 20 most recent files
 node ~/.atlas/atlas-history.mjs import --dry-run    # parse only, send nothing
+node ~/.atlas/atlas-history.mjs watch               # keep importing as new lines arrive
+node ~/.atlas/atlas-history.mjs import --file ~/Downloads/data-export.zip   # claude.ai or ChatGPT export
 ```
+
+Sources: Claude Code and Claude Desktop's Code tab (`~/.claude/projects`; Cowork
+sessions under Claude's `local-agent-mode-sessions` too), Codex CLI and the Codex
+desktop app (`~/.codex/sessions`), and the data-export zips from claude.ai
+(Settings → Privacy → Export data) and ChatGPT (Settings → Data controls → Export).
+claude.ai and ChatGPT chats live on the providers' servers (the desktop apps keep
+only caches or encrypted stores), so the export is the way in. On a Mac the same
+file runs unchanged; Claude Desktop's folder is `~/Library/Application Support/Claude`.
 
 It reads `~/.claude/projects/**/*.jsonl` and `~/.codex/sessions/**/*.jsonl` line by
 line and keeps only what you and the assistant said. Tool calls and output,

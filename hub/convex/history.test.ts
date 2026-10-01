@@ -94,6 +94,13 @@ test('agents search history through their key, scoped to the key owner', async (
   expect((await rohit.query(api.history.list, { paginationOpts: { numItems: 1, cursor: null } })).page).toHaveLength(1);
 });
 
+test('an export names its own project, and the same id from another source is a different session', async () => {
+  const { send, rohit } = await world();
+  await send([session({ source: 'chatgpt', id: 'g1', project: 'chatgpt', cwd: undefined, title: 'Trip ideas' }), session({ source: 'claude.ai', id: 'g1', project: 'claude.ai', cwd: undefined })]);
+  const projects = await rohit.query(api.history.projects, {});
+  expect(projects.map((p) => p.name).sort()).toEqual(['chatgpt', 'claude.ai']);
+});
+
 test('clearing removes everything of yours and nothing of anyone else', async () => {
   const { send, rohit, priya, t } = await world();
   await send([session()]);

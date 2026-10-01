@@ -22,6 +22,7 @@ const sessionIn = v.object({
   source: v.string(),
   id: v.string(),
   title: v.optional(v.string()),
+  project: v.optional(v.string()), // exports have no folder; they name their source
   cwd: v.optional(v.string()),
   branch: v.optional(v.string()),
   startedAt: v.number(),
@@ -43,7 +44,7 @@ export async function ingest(ctx: MutationCtx, userId: Id<'users'>, sessions: (t
       .withIndex('by_userId_and_source_and_sourceId', (q) => q.eq('userId', userId).eq('source', s.source.slice(0, 20)).eq('sourceId', s.id.slice(0, 80)))
       .unique();
     if (!row) {
-      const project = projectOf(s.cwd);
+      const project = s.project?.slice(0, 60) || projectOf(s.cwd);
       const id = await ctx.db.insert('historySessions', {
         userId,
         source: s.source.slice(0, 20),

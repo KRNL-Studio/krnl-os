@@ -4,8 +4,9 @@ import { expect, test } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import zlib from 'node:zlib';
 // @ts-expect-error plain JS module served to users
-import { clean, importFile, parseLine, run } from '../public/agent/atlas-history.mjs';
+import { clean, exportConversation, importExport, importFile, parseLine, run, zipEntries } from '../public/agent/atlas-history.mjs';
 
 const j = (o: unknown) => JSON.stringify(o);
 const T = (n: number) => `2026-09-0${n}T10:00:00.000Z`;
@@ -166,4 +167,69 @@ test('the whole run is resumable across files and a dry run sends nothing', asyn
   } finally {
     globalThis.fetch = realFetch;
   }
+});
+
+/** A real zip container around the given files (deflated), enough for the reader. */
+function zip(files: Record<string, string>) {
+  const locals: Buffer[] = [];
+  const central: Buffer[] = [];
+  let offset = 0;
+  for (const [name, text] of Object.entries(files)) {
+    const data = zlib.deflateRawSync(Buffer.from(text));
+    const n = Buffer.from(name);
+    const lh = Buffer.alloc(30);
+    lh.writeUInt32LE(0x04034b50, 0); lh.writeUInt16LE(8, 8); lh.writeUInt32LE(data.length, 18); lh.writeUInt32LE(text.length, 22); lh.writeUInt16LE(n.length, 26);
+    const ch = Buffer.alloc(46);
+    ch.writeUInt32LE(0x02014b50, 0); ch.writeUInt16LE(8, 10); ch.writeUInt32LE(data.length, 20); ch.writeUInt32LE(text.length, 24); ch.writeUInt16LE(n.length, 28); ch.writeUInt32LE(offset, 42);
+    locals.push(lh, n, data);
+    central.push(ch, n);
+    offset += 30 + n.length + data.length;
+  }
+  const cd = Buffer.concat(central);
+  const end = Buffer.alloc(22);
+  end.writeUInt32LE(0x06054b50, 0); end.writeUInt16LE(Object.keys(files).length, 10); end.writeUInt32LE(cd.length, 12); end.writeUInt32LE(offset, 16);
+  return Buffer.concat([...locals, cd, end]);
+}
+
+const claudeAi = [
+  { uuid: 'u-1', name: 'Plan the launch email', created_at: T(1), chat_messages: [
+    { sender: 'human', created_at: T(1), text: 'old field', content: [{ type: 'text', text: 'Draft a launch email for the new pricing page' }] },
+    { sender: 'assistant', created_at: T(1), text: '', content: [{ type: 'text', text: 'Here is a short draft with three paragraphs.' }, { type: 'tool_use', name: 'x' }] },
+    { sender: 'human', created_at: T(2), text: '   ', content: [] },
+  ] },
+];
+const chatgpt = [
+  { id: 'g-1', title: 'Trip ideas', create_time: 1_788_000_000, current_node: 'n4', mapping: {
+    n0: { id: 'n0', parent: null, children: ['n1'], message: null },
+    n1: { id: 'n1', parent: 'n0', children: ['n2'], message: { author: { role: 'system' }, content: { content_type: 'text', parts: ['hidden system prompt'] }, create_time: 1_788_000_001 } },
+    n2: { id: 'n2', parent: 'n1', children: ['n3', 'n3b'], message: { author: { role: 'user' }, content: { content_type: 'text', parts: ['Where should we go in March?'] }, create_time: 1_788_000_002 } },
+    n3b: { id: 'n3b', parent: 'n2', children: [], message: { author: { role: 'assistant' }, content: { content_type: 'text', parts: ['An abandoned branch'] }, create_time: 1_788_000_003 } },
+    n3: { id: 'n3', parent: 'n2', children: ['n4'], message: { author: { role: 'tool' }, content: { content_type: 'text', parts: ['tool noise'] }, create_time: 1_788_000_004 } },
+    n4: { id: 'n4', parent: 'n3', children: [], message: { author: { role: 'assistant' }, content: { content_type: 'multimodal_text', parts: [{ asset: 1 }, 'Lisbon or Seville, both are warm.'] }, create_time: 1_788_000_005 } },
+  } },
+];
+
+test('account exports: claude.ai and ChatGPT conversations become the same normalized sessions', async () => {
+  const c = exportConversation(claudeAi[0]);
+  expect(c).toMatchObject({ source: 'claude.ai', id: 'u-1', title: 'Plan the launch email', project: 'claude.ai' });
+  expect(c.messages.map((m: { role: string; text: string }) => `${m.role}: ${m.text}`)).toEqual(['user: Draft a launch email for the new pricing page', 'assistant: Here is a short draft with three paragraphs.']);
+
+  const g = exportConversation(chatgpt[0]);
+  expect(g).toMatchObject({ source: 'chatgpt', id: 'g-1', title: 'Trip ideas' });
+  expect(g.messages.map((m: { role: string; text: string }) => `${m.role}: ${m.text}`)).toEqual(['user: Where should we go in March?', 'assistant: Lisbon or Seville, both are warm.']);
+  expect(exportConversation({ something: 'else' })).toBeNull();
+});
+
+test('an export .zip is read without a zip library, and only conversations.json is sent', async () => {
+  const dir = tmp();
+  const file = path.join(dir, 'data-export.zip');
+  fs.writeFileSync(file, zip({ 'users.json': '[{"email":"a@b.c"}]', 'conversations.json': JSON.stringify(claudeAi), 'nested/conversations-001.json': JSON.stringify(chatgpt) }));
+  expect(zipEntries(fs.readFileSync(file)).map((e: { name: string }) => e.name)).toEqual(['conversations.json', 'nested/conversations-001.json']);
+  const sent: { source: string; project: string }[] = [];
+  const total = await importExport(file, async (s: { source: string; project: string }) => void sent.push(s));
+  expect(total).toEqual({ sessions: 2, messages: 4 });
+  expect(sent.map((s) => s.project)).toEqual(['claude.ai', 'chatgpt']);
+  await expect(importExport(path.join(dir, 'nope.zip'), async () => {})).rejects.toThrow();
+  fs.writeFileSync(path.join(dir, 'empty.zip'), zip({ 'users.json': '[]' }));
+  await expect(importExport(path.join(dir, 'empty.zip'), async () => {})).rejects.toThrow(/no conversations.json/);
 });
