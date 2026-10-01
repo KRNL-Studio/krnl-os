@@ -61,11 +61,30 @@ export function clean(text) {
 // What the tools inject into the user's turn: not something the person typed.
 const INJECTED = /^\s*(?:<(?![a-z]*pasted)[a-z]+[_-][a-z_-]*[\s>]|<(?:bash|ide|INSTRUCTIONS)|Caveat: The messages below|\[Request interrupted|\[atlas-history-writer\]|# AGENTS\.md instructions|# Files mentioned by the user|The following is the Codex agent history|This session is being continued from a previous conversation)/;
 
+/** A few injected wrappers still carry what the person said (an IDE request, an answer to a question, a spoken request): keep that part. */
+export function unwrap(text) {
+  const req = /^\s*#\s*(?:Files mentioned by the user|Context from my IDE setup)[\s\S]*?\n##\s*My request(?: for Codex)?:\s*\n([\s\S]*)$/.exec(text);
+  if (req) return req[1];
+  if (/^\s*<send_user_message_question_reply>/.test(text)) {
+    try {
+      const items = JSON.parse(text.replace(/^\s*<send_user_message_question_reply>/, '').replace(/<\/send_user_message_question_reply>\s*$/, '').trim());
+      return items.map((x) => `${x.question ? `Q: ${x.question}\n` : ''}A: ${x.answer}`).join('\n\n');
+    } catch {
+      return text;
+    }
+  }
+  if (/^\s*<realtime_delegation>/.test(text)) {
+    const tag = (n) => new RegExp(`<${n}>([\\s\\S]*?)</${n}>`).exec(text)?.[1].trim();
+    return (/<source>/.test(text) ? tag('transcript_delta') : tag('input')) || '';
+  }
+  return text;
+}
+
 // ------------------------------------------------------------ the two formats
 
 /** Claude Code: ~/.claude/projects/<project>/<session>.jsonl. One content block per line. */
 function claudeLine(o, st) {
-  if ((o.type !== 'user' && o.type !== 'assistant') || o.isSidechain || o.isMeta || o.isCompactSummary) return null;
+  if ((o.type !== 'user' && o.type !== 'assistant') || (o.isSidechain && !st.automated) || o.isMeta || o.isCompactSummary) return null;
   st.cwd ||= o.cwd;
   st.branch ||= o.gitBranch;
   const c = o.message?.content;
@@ -85,10 +104,12 @@ function codexLine(o, st) {
     st.cwd = p.cwd;
     st.branch = p.git?.branch;
     st.startedAt = Date.parse(p.timestamp) || undefined;
-    if (p.source?.subagent || p.parent_thread_id) st.skip = true; // a helper's side conversation, not yours
+    // A helper agent's thread: kept, tagged automated and tied to its parent. Its first lines are a copy of the parent's history, so only lines from its own start count.
+    if (p.source?.subagent || p.parent_thread_id) Object.assign(st, { automated: true, parent: p.parent_thread_id || p.forked_from_id, from: p.subagent_history_start_ordinal || 0 });
+    else if (p.source === 'exec') st.automated = true; // `codex exec` runs
     return null;
   }
-  if (o.type !== 'response_item' || p.type !== 'message' || (p.role !== 'user' && p.role !== 'assistant')) return null;
+  if (o.type !== 'response_item' || p.type !== 'message' || (p.role !== 'user' && p.role !== 'assistant') || o.ordinal < (st.from || 0)) return null;
   const text = (p.content || []).filter((b) => typeof b?.text === 'string').map((b) => b.text).join('\n\n');
   return text.trim() ? { role: p.role, text, at: Date.parse(o.timestamp) } : null;
 }
@@ -99,8 +120,10 @@ const has = (buf, s) => buf.includes(s);
 export const ADAPTERS = {
   claude: {
     dirs: () => [path.join(os.homedir(), '.claude', 'projects'), ...DESKTOP.map((d) => path.join(d, 'local-agent-mode-sessions'))],
-    wanted: (f) => f.endsWith('.jsonl') && !f.includes(`${path.sep}subagents${path.sep}`) && (!f.includes('local-agent-mode-sessions') || f.includes(`${path.sep}.claude${path.sep}projects${path.sep}`)),
+    wanted: (f) => f.endsWith('.jsonl') && (!f.includes('local-agent-mode-sessions') || f.includes(`${path.sep}.claude${path.sep}projects${path.sep}`)),
     id: (f) => path.basename(f, '.jsonl'),
+    // A subagent's transcript lives in <session>/subagents/: automated, and tied to the session that spawned it.
+    meta: (f) => (f.includes(`${path.sep}subagents${path.sep}`) ? { automated: true, parent: path.basename(path.dirname(path.dirname(f))) } : {}),
     // Cheap test on the raw bytes, so tool results (most of the file) are never parsed.
     maybe: (b) => (has(b, '"type":"user"') || has(b, '"type":"assistant"')) && (has(b, '"content":"') || has(b, '"type":"text"')) && !has(b, '"type":"tool_result"'),
     line: claudeLine,
@@ -128,6 +151,7 @@ export function parseLine(source, buf, st) {
   }
   const m = a.line(o, st);
   if (!m || !(m.at > 0)) return null;
+  if (m.role === 'user') m.text = unwrap(m.text);
   if (m.role === 'user' && INJECTED.test(m.text)) return null;
   const { text, redacted } = clean(m.text);
   if (!text) return null;
@@ -186,12 +210,13 @@ export async function importFile(source, file, entry, send) {
   const a = ADAPTERS[source];
   const st = entry.st || (entry.st = { id: a.id(file) });
   st.id ||= a.id(file);
+  Object.assign(st, a.meta?.(file));
   let batch = [];
   let bytes = 0;
   const stat = { messages: 0, redacted: 0, bytes: 0 };
   const flush = async (end) => {
-    if (batch.length && !st.skip) {
-      await send({ source, id: st.id, title: st.title || titleOf(batch[0].text), cwd: st.cwd, branch: st.branch, startedAt: st.startedAt || batch[0].at, from: entry.seq || 0, messages: batch });
+    if (batch.length) {
+      await send({ source, id: st.id, parent: st.parent, automated: st.automated, title: st.title || titleOf(batch[0].text), cwd: st.cwd, branch: st.branch, startedAt: st.startedAt || batch[0].at, from: entry.seq || 0, messages: batch });
       entry.seq = (entry.seq || 0) + batch.length;
       stat.messages += batch.length;
     }
@@ -202,7 +227,6 @@ export async function importFile(source, file, entry, send) {
   let end = entry.offset || 0;
   for await (const { line, end: lineEnd } of lines(file, entry.offset || 0)) {
     end = lineEnd;
-    if (st.skip) break;
     const m = line && parseLine(source, line, st);
     if (!m) continue;
     batch.push(m);

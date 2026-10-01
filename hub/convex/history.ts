@@ -21,6 +21,8 @@ const role = v.union(v.literal('user'), v.literal('assistant'));
 const sessionIn = v.object({
   source: v.string(),
   id: v.string(),
+  parent: v.optional(v.string()),
+  automated: v.optional(v.boolean()),
   title: v.optional(v.string()),
   project: v.optional(v.string()), // exports have no folder; they name their source
   cwd: v.optional(v.string()),
@@ -31,6 +33,16 @@ const sessionIn = v.object({
 });
 
 const projectOf = (cwd?: string) => cwd?.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || '(none)';
+
+/** Keep the slim map row in step with its session. */
+async function syncNode(ctx: MutationCtx, id: Id<'historySessions'>) {
+  const s = await ctx.db.get('historySessions', id);
+  if (!s || s.automated) return;
+  const row = { userId: s.userId, sessionId: s._id, title: s.title.slice(0, 80), project: s.project, source: s.source, topic: s.topic, kind: s.kind, outcome: s.outcome, flagged: s.flagged, endedAt: s.endedAt, messages: s.messageCount };
+  const old = await ctx.db.query('historyNodes').withIndex('by_sessionId', (q) => q.eq('sessionId', id)).unique();
+  if (old) await ctx.db.replace('historyNodes', old._id, row);
+  else await ctx.db.insert('historyNodes', row);
+}
 
 /** Add messages to sessions. Idempotent: a message the server already holds is skipped,
  *  and a batch that starts beyond what the server holds is refused (the client
@@ -56,6 +68,7 @@ export async function ingest(ctx: MutationCtx, userId: Id<'users'>, sessions: (t
         startedAt: s.startedAt,
         endedAt: s.startedAt,
         messageCount: 0,
+        ...(s.automated ? { automated: true, parent: s.parent?.slice(0, 80) } : {}),
         searchText: (s.title || 'Untitled').slice(0, 160),
       });
       row = (await ctx.db.get('historySessions', id))!;
@@ -81,6 +94,7 @@ export async function ingest(ctx: MutationCtx, userId: Id<'users'>, sessions: (t
     }
     const count = row.messageCount + fresh.length;
     if (fresh.length) await ctx.db.patch('historySessions', row._id, { messageCount: count, endedAt, startedAt: Math.min(row.startedAt, s.startedAt) });
+    if (fresh.length || s.from === 0) await syncNode(ctx, row._id);
     out.push({ id: s.id, count });
   }
   return out;
@@ -137,7 +151,10 @@ async function digest(ctx: QueryCtx, s: Doc<'historySessions'>, first = 10, last
   return [...rows.values()].sort((a, b) => a.seq - b.seq).map((m) => ({ seq: m.seq, role: m.role, text: m.text.slice(0, m.role === 'user' ? 600 : 450) }));
 }
 
-const all = (ctx: QueryCtx, userId: Id<'users'>) => ctx.db.query('historySessions').withIndex('by_userId_and_endedAt', (q) => q.eq('userId', userId)).order('desc').take(3000);
+const nodes = (ctx: QueryCtx, userId: Id<'users'>) => ctx.db.query('historyNodes').withIndex('by_userId_and_endedAt', (q) => q.eq('userId', userId)).order('desc').take(4000);
+const everything = (ctx: QueryCtx, userId: Id<'users'>) => ctx.db.query('historySessions').withIndex('by_userId_and_endedAt', (q) => q.eq('userId', userId)).order('desc').take(4000);
+/** Conversations you had. Helper threads are kept and searchable, but not summarised, mapped or listed unless asked for. */
+const all = async (ctx: QueryCtx, userId: Id<'users'>) => (await everything(ctx, userId)).filter((s) => !s.automated);
 
 /** Sessions that need a summary (new, or grown a lot since), with what the writer needs to read. */
 export async function pendingWrite(ctx: QueryCtx, userId: Id<'users'>, limit: number) {
@@ -181,6 +198,7 @@ export async function applyWritten(ctx: MutationCtx, userId: Id<'users'>, result
     const summary = r.summary.slice(0, 600);
     const topic = r.topic.slice(0, 60);
     await ctx.db.patch('historySessions', s._id, { summary, topic, writtenAt: Date.now(), labeledCount: r.count, searchText: labelText({ ...s, summary, topic, kind: undefined, outcome: undefined }) });
+    await syncNode(ctx, s._id);
     for (const old of await ctx.db.query('historyItems').withIndex('by_sessionId', (q) => q.eq('sessionId', s._id)).take(50)) await ctx.db.delete('historyItems', old._id);
     for (const i of r.items.slice(0, 12)) {
       const m = await ctx.db.query('historyMessages').withIndex('by_sessionId_and_seq', (q) => q.eq('sessionId', s._id).eq('seq', i.seq)).unique();
@@ -195,6 +213,7 @@ export async function applyJudged(ctx: MutationCtx, userId: Id<'users'>, results
     if (!s) continue;
     const flagged = Math.min(r.conf.kind, r.conf.outcome, r.conf.topic) < LOW;
     await ctx.db.patch('historySessions', s._id, { kind: r.kind, outcome: r.outcome, topic: r.topic.slice(0, 60), conf: r.conf, flagged, judgedAt: Date.now(), searchText: labelText({ ...s, ...r }) });
+    await syncNode(ctx, s._id);
     for (const i of r.items) {
       const item = await ctx.db.get('historyItems', i.id);
       if (item && item.userId === userId) await ctx.db.patch('historyItems', i.id, { conf: i.conf, topic: r.topic.slice(0, 60), flagged: i.conf < LOW && !i.state, ...(i.state ? { state: i.state } : {}) });
@@ -246,7 +265,7 @@ function snippet(text: string, q: string, width = 260) {
   return (from ? '… ' : '') + text.slice(from, from + width).replace(/\s+/g, ' ') + (from + width < text.length ? ' …' : '');
 }
 
-export type Hit = { sessionId: Id<'historySessions'>; seq: number; role: 'user' | 'assistant'; at: number; text: string; title: string; project: string; source: string };
+export type Hit = { automated?: boolean; sessionId: Id<'historySessions'>; seq: number; role: 'user' | 'assistant'; at: number; text: string; title: string; project: string; source: string };
 
 type Facets = { project?: string; kind?: string; outcome?: string; topic?: string };
 const facetOk = (s: Doc<'historySessions'> | null, f: Facets) => !!s && (!f.kind || s.kind === f.kind) && (!f.outcome || s.outcome === f.outcome) && (!f.topic || s.topic === f.topic);
@@ -268,7 +287,7 @@ export async function searchHistory(ctx: QueryCtx, userId: Id<'users'>, a: Facet
   for (const m of rows) {
     if (!sessions.has(m.sessionId)) sessions.set(m.sessionId, await ctx.db.get('historySessions', m.sessionId));
     const s = sessions.get(m.sessionId)!;
-    if (facetOk(s, a)) out.push({ sessionId: m.sessionId, seq: m.seq, role: m.role, at: m.at, text: snippet(m.text, q), title: s!.title, project: m.project, source: m.source });
+    if (facetOk(s, a)) out.push({ automated: s!.automated, sessionId: m.sessionId, seq: m.seq, role: m.role, at: m.at, text: snippet(m.text, q), title: s!.title, project: m.project, source: m.source });
   }
   return out;
 }
@@ -319,8 +338,12 @@ export async function sessionWindow(ctx: QueryCtx, userId: Id<'users'>, sessionI
     .withIndex('by_sessionId_and_seq', (q) => q.eq('sessionId', sessionId).gte('seq', start).lt('seq', start + Math.min(Math.max(limit, 1), 200)))
     .collect();
   const items = await ctx.db.query('historyItems').withIndex('by_sessionId', (q) => q.eq('sessionId', sessionId)).take(20);
+  const parent = s.parent ? await sessionBy(ctx, userId, s.source, s.parent) : null;
+  const children = await ctx.db.query('historySessions').withIndex('by_userId_and_parent', (q) => q.eq('userId', userId).eq('parent', s.sourceId)).take(30);
   return {
     session: s,
+    parent: parent ? { id: parent._id, title: parent.title } : null,
+    children: children.filter((c) => c.source === s.source).map((c) => ({ id: c._id, title: c.title, messages: c.messageCount })),
     from: start,
     messages: rows.map((m) => ({ seq: m.seq, role: m.role, at: m.at, text: m.text })),
     items: items.map((i) => ({ type: i.type, seq: i.seq, text: i.text, state: i.state, flagged: i.flagged })),
@@ -328,6 +351,7 @@ export async function sessionWindow(ctx: QueryCtx, userId: Id<'users'>, sessionI
 }
 
 const hitV = v.object({
+  automated: v.optional(v.boolean()),
   sessionId: v.id('historySessions'),
   seq: v.number(),
   role,
@@ -352,13 +376,13 @@ export const search = query({
 });
 
 export const list = query({
-  args: { paginationOpts: paginationOptsValidator, ...facetArgs },
-  handler: async (ctx, { paginationOpts, project, kind, outcome, topic }) => {
+  args: { paginationOpts: paginationOptsValidator, automated: v.optional(v.boolean()), ...facetArgs },
+  handler: async (ctx, { paginationOpts, project, kind, outcome, topic, automated }) => {
     const user = await requireUser(ctx);
     const q = project
       ? ctx.db.query('historySessions').withIndex('by_userId_and_project_and_endedAt', (x) => x.eq('userId', user._id).eq('project', project))
       : ctx.db.query('historySessions').withIndex('by_userId_and_endedAt', (x) => x.eq('userId', user._id));
-    return await q.order('desc').filter((x) => x.and(kind ? x.eq(x.field('kind'), kind) : true, outcome ? x.eq(x.field('outcome'), outcome) : true, topic ? x.eq(x.field('topic'), topic) : true)).paginate(paginationOpts);
+    return await q.order('desc').filter((x) => x.and(automated ? true : x.neq(x.field('automated'), true), kind ? x.eq(x.field('kind'), kind) : true, outcome ? x.eq(x.field('outcome'), outcome) : true, topic ? x.eq(x.field('topic'), topic) : true)).paginate(paginationOpts);
   },
 });
 
@@ -368,7 +392,7 @@ export const map = query({
   returns: v.array(v.object({ id: v.id('historySessions'), title: v.string(), project: v.string(), source: v.string(), topic: v.optional(v.string()), kind: v.optional(v.string()), outcome: v.optional(v.string()), flagged: v.optional(v.boolean()), endedAt: v.number(), messages: v.number() })),
   handler: async (ctx) => {
     const user = await requireUser(ctx);
-    return (await all(ctx, user._id)).map((s) => ({ id: s._id, title: s.title.slice(0, 80), project: s.project, source: s.source, topic: s.topic, kind: s.kind, outcome: s.outcome, flagged: s.flagged, endedAt: s.endedAt, messages: s.messageCount }));
+    return (await nodes(ctx, user._id)).map((n) => ({ id: n.sessionId, title: n.title, project: n.project, source: n.source, topic: n.topic, kind: n.kind, outcome: n.outcome, flagged: n.flagged, endedAt: n.endedAt, messages: n.messages }));
   },
 });
 
@@ -389,8 +413,8 @@ export const facets = query({
   returns: v.object({ kinds: v.array(v.string()), outcomes: v.array(v.string()), topics: v.array(v.string()) }),
   handler: async (ctx, { project }) => {
     const user = await requireUser(ctx);
-    const rows = await all(ctx, user._id);
-    const top = (f: (s: Doc<'historySessions'>) => string | undefined, of = rows) => {
+    const rows = await nodes(ctx, user._id);
+    const top = (f: (s: Doc<'historyNodes'>) => string | undefined, of = rows) => {
       const n = new Map<string, number>();
       for (const s of of) if (f(s)) n.set(f(s)!, (n.get(f(s)!) ?? 0) + 1);
       return [...n].sort((a, b) => b[1] - a[1]).slice(0, 40).map(([k]) => k);
@@ -405,7 +429,7 @@ export const projects = query({
   returns: v.array(v.object({ name: v.string(), sessions: v.number() })),
   handler: async (ctx) => {
     const user = await requireUser(ctx);
-    const rows = await ctx.db.query('historySessions').withIndex('by_userId_and_endedAt', (q) => q.eq('userId', user._id)).take(5000);
+    const rows = await nodes(ctx, user._id);
     const n = new Map<string, number>();
     for (const s of rows) n.set(s.project, (n.get(s.project) ?? 0) + 1);
     return [...n].map(([name, sessions]) => ({ name, sessions })).sort((a, b) => b.sessions - a.sessions).slice(0, 60);

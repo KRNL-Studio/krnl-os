@@ -187,3 +187,22 @@ test('labels: written, judged and cross-checked results are searchable and filte
   expect(agent.sessions.length).toBe(1);
   expect(agent.decisionsAndOpenWork[0]).toMatchObject({ type: 'open' });
 });
+
+test('helper threads are kept and searchable but stay out of the list, map and filters; the parent links to them', async () => {
+  const { send, rohit } = await world();
+  await send([
+    session(),
+    session({ id: 'h1', title: 'Find the callers', automated: true, parent: 's1', messages: [msg('user', 'Find every caller of the zebra exporter'), msg('assistant', 'Three callers.')] }),
+  ]);
+  const page = (automated?: boolean) => rohit.query(api.history.list, { paginationOpts: { numItems: 10, cursor: null }, automated });
+  expect((await page()).page.map((p) => p.sourceId)).toEqual(['s1']);
+  expect((await page(true)).page.map((p) => p.sourceId).sort()).toEqual(['h1', 's1']);
+  expect((await rohit.query(api.history.map, {})).map((n) => n.title)).toEqual(['Fix the invoice export']);
+  expect((await rohit.query(api.history.projects, {})).reduce((n, p) => n + p.sessions, 0)).toBe(1);
+  const hit = (await rohit.query(api.history.search, { q: 'zebra' })).messages[0];
+  expect(hit).toMatchObject({ automated: true, title: 'Find the callers' });
+  const parent = (await page()).page[0];
+  const w = await rohit.query(api.history.messages, { sessionId: parent._id, from: 0 });
+  expect(w!.children.map((c) => c.title)).toEqual(['Find the callers']);
+  expect((await rohit.query(api.history.messages, { sessionId: hit.sessionId, from: 0 }))!.parent).toMatchObject({ title: 'Fix the invoice export' });
+});
