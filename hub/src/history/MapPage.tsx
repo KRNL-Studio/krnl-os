@@ -37,7 +37,13 @@ function build(sessionRows: Sessions, itemRows: Items | undefined, f: { project:
     sessions++;
   }
   const projects: Node[] = [...byProject].map(([name, topics]) => {
-    const kids: Node[] = [...topics].map(([t, ss]): Node => ({ id: `${name}/${t}`, kind: 'topic', label: t, count: ss.length, children: ss, x: 0, y: 0 })).sort((a, b) => b.count - a.count);
+    let kids: Node[] = [...topics].map(([t, ss]): Node => ({ id: `${name}/${t}`, kind: 'topic', label: t, count: ss.length, children: ss, x: 0, y: 0 })).sort((a, b) => b.count - a.count);
+    // Topics of a single session crowd the map: fold them into one "one-off sessions" branch when there are many.
+    const single = kids.filter((k) => k.count === 1);
+    if (single.length > 4) {
+      const rest = kids.filter((k) => k.count > 1);
+      kids = [...rest, { id: `${name}/~one-offs`, kind: 'topic', label: 'One-off sessions', count: single.length, children: single.flatMap((k) => k.children), x: 0, y: 0 }];
+    }
     return { id: name, kind: 'project', label: name, count: kids.reduce((n, k) => n + k.count, 0), children: kids, x: 0, y: 0 };
   });
   projects.sort((a, b) => b.count - a.count);
@@ -77,8 +83,8 @@ export function MapPage() {
   const [view, setView] = useState({ top: 0, h: 800 });
 
   const tree = useMemo(() => (data ? build(data, itemRows, f) : null), [data, itemRows, f]);
-  // Until you touch it, every project is open (its topics show) and every topic is closed.
-  const openSet = useMemo(() => open ?? new Set(tree?.root.children.map((p) => p.id)), [open, tree]);
+  // Until you touch it: with a few projects they are open (their topics show), with many only the projects show.
+  const openSet = useMemo(() => open ?? new Set(tree && tree.root.children.length <= 3 ? tree.root.children.map((p) => p.id) : []), [open, tree]);
   const shown = useMemo(() => (tree ? layout(tree.root, openSet) : null), [tree, openSet]);
   const toggle = (id: string) => setOpen((o) => { const n = new Set(o ?? openSet); if (!n.delete(id)) n.add(id); return n; });
   const all = () => setOpen(new Set(tree?.root.children.flatMap((p) => [p.id, ...p.children.map((t) => t.id)])));
@@ -133,7 +139,7 @@ export function MapPage() {
                     <title>{n.label}{n.kind === 'project' || n.kind === 'topic' ? ` (${n.count} sessions)` : ''}</title>
                     {n.kind === 'decision' ? <rect x={-r} y={-r} width={r * 2} height={r * 2} transform="rotate(45)" className={FILL[n.kind]} /> : <circle r={r} className={cn(FILL[n.kind], n.kind === 'open' && 'fill-background stroke-room-inbox')} strokeWidth={n.kind === 'open' ? 2 : 0} strokeDasharray={n.flagged ? '2 2' : undefined} />}
                     {n.flagged && <circle r={r + 3} className="fill-none stroke-room-boards" strokeDasharray="2 2" />}
-                    <text x={r + 7} y={4} className={cn('fill-foreground text-[11px]', n.kind === 'session' || n.kind === 'decision' || n.kind === 'open' ? 'fill-muted-foreground' : 'font-medium')}>
+                    <text x={r + 7} y={4} paintOrder="stroke" strokeWidth={3} className={cn('stroke-background fill-foreground text-[11px]', n.kind === 'session' || n.kind === 'decision' || n.kind === 'open' ? 'fill-muted-foreground' : 'font-medium')}>
                       {(n.label.length > 38 ? n.label.slice(0, 37) + '…' : n.label) + (branch ? ` · ${n.count}` : '')}
                     </text>
                   </g>

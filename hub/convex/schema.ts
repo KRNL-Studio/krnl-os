@@ -348,6 +348,8 @@ export default defineSchema({
     parent: v.optional(v.string()),
     // Labels, written by the user's own Claude and judged by Jev (see atlas-history-label.mjs).
     summary: v.optional(v.string()),
+    heading: v.optional(v.string()), // a short name from the writer, shown instead of the first message
+    clusteredAt: v.optional(v.number()), // when the project's topics were last grouped
     topic: v.optional(v.string()),
     kind: v.optional(v.string()),
     outcome: v.optional(v.string()),

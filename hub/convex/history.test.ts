@@ -224,3 +224,19 @@ test('reprojecting moves a session, its messages, items and map row, and nobody 
   expect(await op(t, tokenHash, 'reproject', { reproject: { source: 'claude', id: 's1', project: 'billing', fromSeq: 0 } })).toEqual({ next: null, changed: false });
   expect(await priya.query(api.history.projects, {})).toEqual([]);
 });
+
+test('clustering regroups a project, gives headings, and sends the sessions back to the judge', async () => {
+  const { t, send, tokenHash, rohit } = await world();
+  await send([session(), session({ id: 's2', title: 'Second', messages: [msg('user', 'more billing'), msg('assistant', 'done')] })]);
+  await op(t, tokenHash, 'written', { written: ['s1', 's2'].map((id) => ({ source: 'claude', id, count: 2, summary: `Summary ${id}`, topic: `Topic ${id}`, items: [] })) });
+  const pending = await op(t, tokenHash, 'pending_cluster');
+  expect(pending.billing.map((s: { id: string; settled: boolean }) => [s.id, s.settled]).sort()).toEqual([['s1', false], ['s2', false]]);
+  await op(t, tokenHash, 'judged', { judged: (await op(t, tokenHash, 'pending_judge')).sessions.map((s: any) => ({ source: s.source, id: s.id, kind: 'bug fix', outcome: 'shipped', topic: s.topic, conf: { kind: 1, outcome: 1, topic: 1 }, items: [] })) });
+
+  await op(t, tokenHash, 'retopic', { retopic: [{ source: 'claude', id: 's1', topic: 'Billing Fixes', heading: 'Fixed the invoice tax line' }, { source: 'claude', id: 's2', topic: 'Billing Fixes' }] });
+  expect(await op(t, tokenHash, 'pending_cluster')).toEqual({}); // settled now
+  expect((await op(t, tokenHash, 'pending_judge')).sessions).toHaveLength(2); // and to be judged again
+  const rows = await rohit.query(api.history.map, {});
+  expect(rows.map((r) => [r.title, r.topic]).sort()).toEqual([['Fixed the invoice tax line', 'Billing Fixes'], ['Second', 'Billing Fixes']]);
+  expect((await rohit.query(api.history.search, { q: 'tax line' })).sessions.map((s) => s.title)).toEqual(['Fixed the invoice tax line']);
+});

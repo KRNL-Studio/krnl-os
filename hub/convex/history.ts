@@ -34,11 +34,13 @@ const sessionIn = v.object({
 
 const projectOf = (cwd?: string) => cwd?.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || 'General';
 
+const nameOf = (s: { title: string; heading?: string }) => s.heading ?? s.title;
+
 /** Keep the slim map row in step with its session. */
 async function syncNode(ctx: MutationCtx, id: Id<'historySessions'>) {
   const s = await ctx.db.get('historySessions', id);
   if (!s || s.automated) return;
-  const row = { userId: s.userId, sessionId: s._id, title: s.title.slice(0, 80), project: s.project, source: s.source, topic: s.topic, kind: s.kind, outcome: s.outcome, flagged: s.flagged, endedAt: s.endedAt, messages: s.messageCount };
+  const row = { userId: s.userId, sessionId: s._id, title: nameOf(s).slice(0, 80), project: s.project, source: s.source, topic: s.topic, kind: s.kind, outcome: s.outcome, flagged: s.flagged, endedAt: s.endedAt, messages: s.messageCount };
   const old = await ctx.db.query('historyNodes').withIndex('by_sessionId', (q) => q.eq('sessionId', id)).unique();
   if (old) await ctx.db.replace('historyNodes', old._id, row);
   else await ctx.db.insert('historyNodes', row);
@@ -137,7 +139,7 @@ const LOW = 0.6; // Jev answers below this are kept but flagged
 const sessionBy = (ctx: QueryCtx, userId: Id<'users'>, source: string, id: string) =>
   ctx.db.query('historySessions').withIndex('by_userId_and_source_and_sourceId', (q) => q.eq('userId', userId).eq('source', source).eq('sourceId', id)).unique();
 
-const labelText = (s: { title: string; summary?: string; topic?: string; kind?: string; outcome?: string }) => [s.title, s.summary, s.topic, s.kind, s.outcome].filter(Boolean).join(' · ');
+const labelText = (s: { title: string; heading?: string; summary?: string; topic?: string; kind?: string; outcome?: string }) => [s.heading, s.title, s.summary, s.topic, s.kind, s.outcome].filter(Boolean).join(' · ');
 
 /** A few messages from the start, middle and end of a session: enough to write about it. */
 async function digest(ctx: QueryCtx, s: Doc<'historySessions'>, first = 10, last = 8) {
@@ -221,6 +223,33 @@ export async function applyJudged(ctx: MutationCtx, userId: Id<'users'>, results
   }
 }
 
+
+/** Projects with sessions whose topics have not been grouped yet, with every recent session of each so the grouping sees them together. */
+export async function pendingCluster(ctx: QueryCtx, userId: Id<'users'>) {
+  const rows = (await all(ctx, userId)).filter((s) => s.writtenAt);
+  const byProject = new Map<string, Doc<'historySessions'>[]>();
+  for (const s of rows) byProject.set(s.project, [...(byProject.get(s.project) ?? []), s]);
+  const out: Record<string, { source: string; id: string; title: string; summary: string; topic: string; settled: boolean }[]> = {};
+  for (const [project, ss] of byProject) {
+    if (!ss.some((s) => !s.clusteredAt || s.writtenAt! > s.clusteredAt)) continue;
+    out[project] = ss.slice(0, 160).map((s) => ({ source: s.source, id: s.sourceId, title: nameOf(s).slice(0, 90), summary: (s.summary ?? '').slice(0, 260), topic: s.topic ?? '', settled: !!s.clusteredAt && s.writtenAt! <= s.clusteredAt }));
+  }
+  return out;
+}
+
+export async function applyRetopic(ctx: MutationCtx, userId: Id<'users'>, results: { source: string; id: string; topic: string; heading?: string }[]) {
+  for (const r of results) {
+    const s = await sessionBy(ctx, userId, r.source, r.id);
+    if (!s) continue;
+    const topic = r.topic.slice(0, 60);
+    const heading = r.heading?.slice(0, 90) || s.heading;
+    // judgedAt is cleared so the judge picks the topic (and labels) up again.
+    await ctx.db.patch('historySessions', s._id, { topic, heading, clusteredAt: Date.now(), judgedAt: undefined, searchText: labelText({ ...s, heading, topic }) });
+    for (const i of await ctx.db.query('historyItems').withIndex('by_sessionId', (q) => q.eq('sessionId', s._id)).take(50)) await ctx.db.patch('historyItems', i._id, { topic });
+    await syncNode(ctx, s._id);
+  }
+}
+
 /** Everything the cross-session pass compares: decisions and open items by topic, and what each session ended up saying. */
 export async function crosscheck(ctx: QueryCtx, userId: Id<'users'>) {
   const sessions = (await all(ctx, userId)).filter((s) => s.judgedAt);
@@ -252,7 +281,7 @@ export async function reprojectSession(ctx: MutationCtx, userId: Id<'users'>, r:
 
 /** The CLI's calls beyond importing, all under the device key. */
 export const labelOp = internalMutation({
-  args: { tokenHash: v.string(), op: v.string(), limit: v.optional(v.number()), written: v.optional(v.array(writtenIn)), judged: v.optional(v.array(judgedIn)), reproject: v.optional(v.object({ source: v.string(), id: v.string(), project: v.string(), fromSeq: v.number() })), states: v.optional(v.array(v.object({ id: v.id('historyItems'), state: v.union(v.literal('superseded'), v.literal('resolved')) }))) },
+  args: { tokenHash: v.string(), op: v.string(), limit: v.optional(v.number()), written: v.optional(v.array(writtenIn)), judged: v.optional(v.array(judgedIn)), retopic: v.optional(v.array(v.object({ source: v.string(), id: v.string(), topic: v.string(), heading: v.optional(v.string()) }))), reproject: v.optional(v.object({ source: v.string(), id: v.string(), project: v.string(), fromSeq: v.number() })), states: v.optional(v.array(v.object({ id: v.id('historyItems'), state: v.union(v.literal('superseded'), v.literal('resolved')) }))) },
   returns: v.any(),
   handler: async (ctx, a) => {
     const key = await keyFor(ctx, a.tokenHash);
@@ -264,6 +293,8 @@ export const labelOp = internalMutation({
     if (a.op === 'crosscheck') return await crosscheck(ctx, userId);
     if (a.op === 'written') return await applyWritten(ctx, userId, a.written ?? []);
     if (a.op === 'judged') return await applyJudged(ctx, userId, a.judged ?? []);
+    if (a.op === 'pending_cluster') return await pendingCluster(ctx, userId);
+    if (a.op === 'retopic') return await applyRetopic(ctx, userId, a.retopic ?? []);
     if (a.op === 'reproject') return await reprojectSession(ctx, userId, a.reproject!);
     if (a.op === 'item_states') return await applyItemStates(ctx, userId, a.states ?? []);
     return fail('bad_request', `Unknown op ${a.op}`);
@@ -302,7 +333,7 @@ export async function searchHistory(ctx: QueryCtx, userId: Id<'users'>, a: Facet
   for (const m of rows) {
     if (!sessions.has(m.sessionId)) sessions.set(m.sessionId, await ctx.db.get('historySessions', m.sessionId));
     const s = sessions.get(m.sessionId)!;
-    if (facetOk(s, a)) out.push({ automated: s!.automated, sessionId: m.sessionId, seq: m.seq, role: m.role, at: m.at, text: snippet(m.text, q), title: s!.title, project: m.project, source: m.source });
+    if (facetOk(s, a)) out.push({ automated: s!.automated, sessionId: m.sessionId, seq: m.seq, role: m.role, at: m.at, text: snippet(m.text, q), title: nameOf(s!), project: m.project, source: m.source });
   }
   return out;
 }
@@ -335,10 +366,10 @@ export async function searchLabels(ctx: QueryCtx, userId: Id<'users'>, a: Facets
   const items: ItemHit[] = [];
   for (const i of rows) {
     const s = await ctx.db.get('historySessions', i.sessionId);
-    if (facetOk(s, a)) items.push({ id: i._id, sessionId: i.sessionId, seq: i.seq, type: i.type, text: i.text, state: i.state, flagged: i.flagged, project: i.project, topic: i.topic, at: i.at, title: s!.title });
+    if (facetOk(s, a)) items.push({ id: i._id, sessionId: i.sessionId, seq: i.seq, type: i.type, text: i.text, state: i.state, flagged: i.flagged, project: i.project, topic: i.topic, at: i.at, title: nameOf(s!) });
   }
   return {
-    sessions: found.map((s) => ({ sessionId: s._id, title: s.title, project: s.project, source: s.source, summary: s.summary, kind: s.kind, outcome: s.outcome, topic: s.topic, flagged: s.flagged, endedAt: s.endedAt })),
+    sessions: found.map((s) => ({ sessionId: s._id, title: nameOf(s), project: s.project, source: s.source, summary: s.summary, kind: s.kind, outcome: s.outcome, topic: s.topic, flagged: s.flagged, endedAt: s.endedAt })),
     items,
   };
 }
@@ -357,8 +388,8 @@ export async function sessionWindow(ctx: QueryCtx, userId: Id<'users'>, sessionI
   const children = await ctx.db.query('historySessions').withIndex('by_userId_and_parent', (q) => q.eq('userId', userId).eq('parent', s.sourceId)).take(30);
   return {
     session: s,
-    parent: parent ? { id: parent._id, title: parent.title } : null,
-    children: children.filter((c) => c.source === s.source).map((c) => ({ id: c._id, title: c.title, messages: c.messageCount })),
+    parent: parent ? { id: parent._id, title: nameOf(parent) } : null,
+    children: children.filter((c) => c.source === s.source).map((c) => ({ id: c._id, title: nameOf(c), messages: c.messageCount })),
     from: start,
     messages: rows.map((m) => ({ seq: m.seq, role: m.role, at: m.at, text: m.text })),
     items: items.map((i) => ({ type: i.type, seq: i.seq, text: i.text, state: i.state, flagged: i.flagged })),

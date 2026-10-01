@@ -2,7 +2,7 @@
 // The label pipeline with invented sessions, a fake Claude and a fake Jev.
 import { expect, test } from 'vitest';
 // @ts-expect-error plain JS module served to users
-import { MARK, canonicalTopics, crossPhase, judgePhase, judgeQuestions, parseWriter, writePhase, writerPrompt } from '../public/agent/atlas-history-label.mjs';
+import { MARK, canonicalTopics, clusterPhase, clusterPrompt, parseCluster, crossPhase, judgePhase, judgeQuestions, parseWriter, writePhase, writerPrompt } from '../public/agent/atlas-history-label.mjs';
 
 const session = (id: string, over = {}) => ({ source: 'claude', id, project: 'shop', title: `Session ${id}`, count: 6, messages: [{ seq: 0, role: 'user', text: 'Checkout hangs on coupons' }, { seq: 1, role: 'assistant', text: 'The coupon lookup retries forever.' }, { seq: 5, role: 'assistant', text: 'Fixed by capping retries.' }], ...over });
 
@@ -85,4 +85,31 @@ test('the cross-check supersedes older decisions and resolves open work a later 
   const r = await crossPhase({ call, jev, log: () => {} });
   expect(r.changed).toBe(2);
   expect(states.sort((a, b) => a.id.localeCompare(b.id))).toEqual([{ id: 'd1', state: 'superseded' }, { id: 'o1', state: 'resolved' }]);
+});
+
+test('topics: a project\'s sessions are grouped together, settled ones keep their topic, headings come along', async () => {
+  const rows = [
+    { source: 'claude', id: 'a', title: 'Fix coupon retries', summary: 'Capped retries.', topic: 'Coupon Retry Bug', settled: false },
+    { source: 'claude', id: 'b', title: 'Coupon test', summary: 'Added the regression test.', topic: 'Coupon Retry Cap Test', settled: false },
+    { source: 'claude', id: 'c', title: 'Restyle checkout', summary: 'Sticky total.', topic: 'Checkout Styling', settled: true },
+    { source: 'claude', id: 'd', title: 'Staging', summary: 'Vercel staging.', topic: 'Staging Setup', settled: false },
+  ];
+  const p = clusterPrompt('shop', rows);
+  expect(p.startsWith(MARK)).toBe(true);
+  expect(p).toContain('Established topics (keep these names');
+  expect(p).toContain('[2] (Checkout Styling) Restyle checkout');
+  expect(p).toContain('[0] (NEW) Fix coupon retries');
+  expect(parseCluster('{"topics":[{"name":"Coupons","sessions":[0,1,1,9]}],"headings":{"0":"Capped coupon retries","7":"x"}}', 4)).toEqual({ topic: { 0: 'Coupons', 1: 'Coupons' }, heading: { 0: 'Capped coupon retries' } });
+  expect(parseCluster('nope', 4)).toBeNull();
+
+  let sent: { topic: string; heading?: string; id: string }[] = [];
+  const call = async (op: string, body: { retopic?: typeof sent }) => (op === 'pending_cluster' ? { shop: rows, tiny: [{ ...rows[0], id: 't', topic: 'Only One' }] } : void (sent = [...sent, ...body.retopic!]));
+  const run = async () => ({ text: '{"topics":[{"name":"Coupons","sessions":[0,1]},{"name":"Checkout Styling","sessions":[2]}],"headings":{"0":"Capped coupon retries","1":"Coupon retry test"}}' });
+  const r = await clusterPhase({ call, run, log: () => {} });
+  expect(r).toEqual({ projects: 2, sessions: 5 });
+  const by = Object.fromEntries(sent.map((x) => [x.id, x]));
+  expect(by.a).toMatchObject({ topic: 'Coupons', heading: 'Capped coupon retries' });
+  expect(by.c.topic).toBe('Checkout Styling');
+  expect(by.d.topic).toBe('Miscellaneous'); // the model left it out
+  expect(by.t.topic).toBe('Only One'); // too small to group: unchanged
 });
