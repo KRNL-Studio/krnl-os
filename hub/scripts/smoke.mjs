@@ -61,7 +61,7 @@ try {
   const canvas = await get('/canvas/index.html');
   check(canvas.status === 200 && !canvas.body.includes('<div id="root">'), '/canvas/ serves the board engine, not the app shell');
 
-  for (const file of ['setup.sh', 'setup.ps1', 'install.sh', 'atlas-runner.mjs', 'atlas-mcp.mjs']) {
+  for (const file of ['setup.sh', 'setup.ps1', 'install.sh', 'atlas-runner.mjs', 'atlas-mcp.mjs', 'atlas-history.mjs']) {
     const r = await get(`/agent/${file}`);
     check(r.status === 200 && !r.body.includes('<div id="root">'), `/agent/${file} is served as a file`);
   }

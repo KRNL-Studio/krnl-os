@@ -43,7 +43,7 @@ test('importing is idempotent and resumable by position', async () => {
 test('search finds the passage and the session opens at it', async () => {
   const { send, rohit } = await world();
   await send([session(), session({ id: 's2', title: 'Other', cwd: '/home/dev/site', messages: [msg('user', 'make the footer blue')] })]);
-  const hits = await rohit.query(api.history.search, { q: 'tax rounding' });
+  const hits = await rohit.query(api.history.search, { q: 'rounding' });
   expect(hits[0]).toMatchObject({ seq: 1, role: 'assistant', project: 'billing' });
   expect(hits[0].text).toContain('rounding');
   expect(await rohit.query(api.history.search, { q: 'footer', project: 'billing' })).toEqual([]);

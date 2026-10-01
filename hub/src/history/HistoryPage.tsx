@@ -37,7 +37,7 @@ function Marked({ text, q }: { text: string; q: string }) {
   if (!terms.length) return <>{text}</>;
   return (
     <>
-      {text.split(new RegExp(`(${terms.join('|')})`, 'ig')).map((part, i) =>
+      {text.split(new RegExp(`\\b((?:${terms.join('|')})\\w*)`, 'ig')).map((part, i) =>
         i % 2 ? <mark key={i} className="rounded-sm bg-room-boards/30 px-0.5 text-foreground">{part}</mark> : part,
       )}
     </>

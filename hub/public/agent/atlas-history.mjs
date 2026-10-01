@@ -108,6 +108,8 @@ export const ADAPTERS = {
   },
 };
 
+const titleOf = (text) => text.split('\n').map((l) => l.replace(/^[\s#>*-]+/, '').trim()).find(Boolean)?.slice(0, 120);
+
 /** One raw line -> { role, at, text } or null. `st` collects the session's id, cwd, branch, title. */
 export function parseLine(source, buf, st) {
   const a = ADAPTERS[source];
@@ -125,7 +127,7 @@ export function parseLine(source, buf, st) {
   if (!text) return null;
   st.redacted = (st.redacted || 0) + redacted;
   st.startedAt ||= m.at;
-  if (m.role === 'user' && !st.title) st.title = text.split('\n').find((l) => l.trim())?.trim().slice(0, 120);
+  if (m.role === 'user' && !st.title) st.title = titleOf(text);
   return { role: m.role, at: m.at, text };
 }
 
@@ -183,7 +185,7 @@ export async function importFile(source, file, entry, send) {
   const stat = { messages: 0, redacted: 0, bytes: 0 };
   const flush = async (end) => {
     if (batch.length && !st.skip) {
-      await send({ source, id: st.id, title: st.title, cwd: st.cwd, branch: st.branch, startedAt: st.startedAt || batch[0].at, from: entry.seq || 0, messages: batch });
+      await send({ source, id: st.id, title: st.title || titleOf(batch[0].text), cwd: st.cwd, branch: st.branch, startedAt: st.startedAt || batch[0].at, from: entry.seq || 0, messages: batch });
       entry.seq = (entry.seq || 0) + batch.length;
       stat.messages += batch.length;
     }
