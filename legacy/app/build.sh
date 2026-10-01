@@ -18,11 +18,14 @@ BUNDLE_ID="studio.krnl.atlas"
 mkdir -p build.noindex
 
 # ---------------------------------------------------------------- icon
-if [ ! -f build.noindex/AppIcon.icns ] || [ tools/make-icon.swift -nt build.noindex/AppIcon.icns ]; then
-  if [ -f tools/make-icon.swift ]; then
-    swift tools/make-icon.swift build.noindex/AppIcon.iconset >/dev/null 2>&1 || true
-    [ -d build.noindex/AppIcon.iconset ] && iconutil -c icns build.noindex/AppIcon.iconset -o build.noindex/AppIcon.icns 2>/dev/null || true
-  fi
+# The icon is the KRNL product icon (yellow cards and arrow on the ink tile),
+# drawn once as icon/AppIcon.svg and checked in as a rendered iconset on the
+# macOS grid (824 px tile centred in 1024). iconutil rebuilds the icns from the
+# iconset whenever the iconset changes; the checked-in icns is the fallback if
+# iconutil fails, so a build never ships without an icon.
+if [ ! -f build.noindex/AppIcon.icns ] || [ -n "$(find icon/AppIcon.iconset -newer build.noindex/AppIcon.icns 2>/dev/null)" ]; then
+  iconutil -c icns icon/AppIcon.iconset -o build.noindex/AppIcon.icns 2>/dev/null \
+    || cp icon/AppIcon.icns build.noindex/AppIcon.icns
 fi
 
 # ---------------------------------------------------------------- bundle
