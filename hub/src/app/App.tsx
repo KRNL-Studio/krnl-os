@@ -44,10 +44,24 @@ function warmRoutes() {
   prefetchRoute(window.location.pathname);
 }
 
+/** A refresh token is still stored but sign-in failed: usually a dropped connection. Try once more. */
+function retryDroppedSession() {
+  try {
+    const stored = Object.keys(localStorage).some((k) => k.startsWith('workos:refresh-token'));
+    if (!stored || sessionStorage.getItem('atlas.authRetry')) return;
+    sessionStorage.setItem('atlas.authRetry', '1');
+    setTimeout(() => window.location.reload(), 1200);
+  } catch {
+    /* storage blocked: show sign-in */
+  }
+}
+
 function SignedOut() {
   const { isLoading } = useConvexAuth();
   useEffect(() => {
-    if (!isLoading) markSession(false);
+    if (isLoading) return;
+    markSession(false);
+    retryDroppedSession();
   }, [isLoading]);
   return (
     <Routes>
@@ -75,6 +89,11 @@ function SignedIn() {
   const [ready, setReady] = useState(hasSession);
   useEffect(() => {
     markSession(true);
+    try {
+      sessionStorage.removeItem('atlas.authRetry');
+    } catch {
+      /* ignore */
+    }
     warmRoutes();
   }, []);
   useEffect(() => {

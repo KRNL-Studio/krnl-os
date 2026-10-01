@@ -41,7 +41,9 @@ export function CommandMenu({
   useEffect(() => {
     if (!open) setQ('');
   }, [open]);
-  const hits = useQuery(api.search.all, debounced.trim().length >= 2 ? { workspaceId: w.workspace._id, q: debounced } : 'skip') ?? [];
+  const found = useQuery(api.search.all, debounced.trim().length >= 2 ? { workspaceId: w.workspace._id, q: debounced } : 'skip');
+  const hits = found ?? [];
+  const searching = q.trim().length >= 2 && (debounced !== q || found === undefined);
   const ICON = { issue: CircleDot, doc: FileText, board: Waypoints, message: MessageSquare } as const;
   const hrefOf = (h: (typeof hits)[number]) =>
     h.kind === 'issue'
@@ -62,7 +64,7 @@ export function CommandMenu({
       <Command>
         <CommandInput autoFocus placeholder="Search issues, docs, chat, boards and commands…" value={q} onValueChange={setQ} />
         <CommandList>
-          <CommandEmpty>Nothing matches.</CommandEmpty>
+          <CommandEmpty>{searching ? 'Searching…' : 'Nothing matches.'}</CommandEmpty>
           {hits.length > 0 && (
             <CommandGroup heading="Results">
               {hits.map((h) => {
