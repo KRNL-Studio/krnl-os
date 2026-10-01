@@ -109,6 +109,12 @@ claude.ai and ChatGPT chats live on the providers' servers (the desktop apps kee
 only caches or encrypted stores), so the export is the way in. On a Mac the same
 file runs unchanged; Claude Desktop's folder is `~/Library/Application Support/Claude`.
 
+Helper threads are kept, not dropped: Claude subagent transcripts (`<session>/subagents/`), Codex subagent
+threads (without the copy of the parent's history they start with) and `codex exec` runs are tagged
+"agent run" and tied to the session that spawned them. They are searchable, and shown in the list
+with "Agent-spawned runs" ticked, but not summarised or mapped. Injected context is dropped, but the
+person's words inside some wrappers (an IDE request, an answer to a question, a spoken request) are kept.
+
 It reads `~/.claude/projects/**/*.jsonl` and `~/.codex/sessions/**/*.jsonl` line by
 line and keeps only what you and the assistant said. Tool calls and output,
 thinking, files, helper-agent chatter and anything over 16 MiB on one line are

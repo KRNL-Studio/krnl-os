@@ -67,11 +67,44 @@ test('Codex: session meta, user and assistant messages only; helper sessions are
   expect(sent[0]).toMatchObject({ id: 'x1', cwd: '/home/dev/api', branch: 'dev', title: 'Add pagination to the orders endpoint' });
   expect(sent[0].messages.map((m) => m.role)).toEqual(['user', 'assistant']);
 
+  // A helper's thread is kept, tagged automated and tied to its parent; the copy of the parent's history at its start is left out.
   const helper = path.join(dir, 'rollout-2026-09-01T11-00-00-x2.jsonl');
-  fs.writeFileSync(helper, j({ type: 'session_meta', timestamp: T(1), payload: { id: 'x2', cwd: '/x', source: { subagent: { n: 1 } } } }) + '\n' + codexSample.split('\n')[3] + '\n');
+  const asUser = (ordinal: number, text: string) => j({ type: 'response_item', ordinal, timestamp: T(2), payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] } });
+  fs.writeFileSync(helper, [j({ type: 'session_meta', timestamp: T(1), payload: { id: 'x2', cwd: '/x', parent_thread_id: 'x1', source: { subagent: { other: 'guardian' } }, subagent_history_start_ordinal: 5 } }), asUser(2, 'copied from the parent'), asUser(6, 'Review this change for risks')].join('\n') + '\n');
   const again = collect();
   await importFile('codex', helper, {}, again.send);
-  expect(again.sent).toEqual([]);
+  expect(again.sent[0]).toMatchObject({ id: 'x2', automated: true, parent: 'x1' });
+  expect(again.sent[0].messages.map((m) => m.text)).toEqual(['Review this change for risks']);
+
+  // `codex exec` runs are tagged automated too, and never silently dropped.
+  const exec = path.join(dir, 'rollout-2026-09-01T12-00-00-x3.jsonl');
+  fs.writeFileSync(exec, [j({ type: 'session_meta', timestamp: T(1), payload: { id: 'x3', cwd: '/x', source: 'exec' } }), asUser(1, 'Summarise the diff')].join('\n') + '\n');
+  const ex = collect();
+  await importFile('codex', exec, {}, ex.send);
+  expect(ex.sent[0]).toMatchObject({ id: 'x3', automated: true });
+});
+
+test('Claude subagent transcripts are kept, tagged automated, and tied to the session that spawned them', async () => {
+  const dir = tmp();
+  const sub = path.join(dir, 'proj', 'parent-session', 'subagents');
+  fs.mkdirSync(sub, { recursive: true });
+  const file = path.join(sub, 'agent-a1.jsonl');
+  fs.writeFileSync(file, [j({ type: 'user', isSidechain: true, timestamp: T(1), cwd: '/x', message: { role: 'user', content: 'Find every caller of the export function' } }), j({ type: 'assistant', isSidechain: true, timestamp: T(1), message: { role: 'assistant', model: 'm', content: [{ type: 'text', text: 'Three callers, all in billing.' }] } })].join('\n') + '\n');
+  const { sent, send } = collect();
+  await importFile('claude', file, {}, send);
+  expect(sent[0]).toMatchObject({ automated: true, parent: 'parent-session' });
+  expect(sent[0].messages).toHaveLength(2);
+});
+
+test('wrappers that still hold what the person said are unwrapped rather than dropped', () => {
+  const st = {};
+  const user = (text: string) => parseLine('codex', Buffer.from(j({ type: 'response_item', ordinal: 3, timestamp: T(1), payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text }] } })), st);
+  expect(user('# Files mentioned by the user:\n\n## a.png: /x/a.png\n\n## My request:\nFix the footer spacing')!.text).toBe('Fix the footer spacing');
+  expect(user('<send_user_message_question_reply>\n[{"question":"Which env?","answer":"Staging"}]\n</send_user_message_question_reply>')!.text).toBe('Q: Which env?\nA: Staging');
+  expect(user('<realtime_delegation>\n  <input>Check the build</input>\n  <transcript_delta>user: old</transcript_delta>\n</realtime_delegation>')!.text).toBe('Check the build');
+  expect(user('<realtime_delegation>\n  <source>transcript_tail_flush</source>\n  <input>boilerplate</input>\n  <transcript_delta>user: ship it</transcript_delta>\n</realtime_delegation>')!.text).toBe('user: ship it');
+  expect(user('<environment_context><cwd>/x</cwd></environment_context>')).toBeNull();
+  expect(user('<recommended_plugins>x</recommended_plugins>')).toBeNull();
 });
 
 test('re-running sends only new lines, and waits for a half-written last line', async () => {
@@ -158,12 +191,12 @@ test('the whole run is resumable across files and a dry run sends nothing', asyn
   }) as typeof fetch;
   try {
     const opts = { sources: ['claude'], limit: 0, since: 0, full: false, concurrency: 2, cfg: { url: 'http://x', key: 'k' }, statePath, dirs: { claude: dir }, log: () => {} };
-    expect((await run({ ...opts, dry: true })).messages).toBe(3);
+    expect((await run({ ...opts, dry: true })).messages).toBe(7); // the session and its subagent's thread
     expect(posts).toHaveLength(0);
-    expect((await run({ ...opts, dry: false })).messages).toBe(3);
-    expect(posts).toHaveLength(1);
+    expect((await run({ ...opts, dry: false })).messages).toBe(7);
+    expect(posts).toHaveLength(2);
     expect((await run({ ...opts, dry: false })).messages).toBe(0);
-    expect(posts).toHaveLength(1);
+    expect(posts).toHaveLength(2);
   } finally {
     globalThis.fetch = realFetch;
   }

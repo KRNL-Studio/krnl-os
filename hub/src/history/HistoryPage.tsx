@@ -62,13 +62,14 @@ const all = { value: '', label: '' };
 function Browse({ base }: { base: string }) {
   const [text, setText] = useState('');
   const [f, setF] = useState({ project: '', kind: '', outcome: '', topic: '' });
+  const [auto, setAuto] = useState(false);
   const q = useDebounced(text.trim(), 120);
   const navigate = useNavigate();
   const projects = useQuery(api.history.projects);
   const facets = useQuery(api.history.facets, { project: f.project || undefined });
   const filter = { project: f.project || undefined, kind: f.kind || undefined, outcome: f.outcome || undefined, topic: f.topic || undefined };
   const found = useQuery(api.history.search, q.length >= 2 ? { q, ...filter } : 'skip');
-  const sessions = usePaginatedQuery(api.history.list, filter, { initialNumItems: 40 });
+  const sessions = usePaginatedQuery(api.history.list, { ...filter, automated: auto || undefined }, { initialNumItems: 40 });
   const empty = sessions.status !== 'LoadingFirstPage' && !sessions.results.length && !Object.values(f).some(Boolean);
   const set = (k: keyof typeof f) => (v: string) => setF((x) => ({ ...x, [k]: v, ...(k === 'project' ? { topic: '' } : {}) }));
   const opts = (label: string, xs: string[] = []) => [{ ...all, label }, ...xs.map((x) => ({ value: x, label: x }))];
@@ -92,6 +93,7 @@ function Browse({ base }: { base: string }) {
               {!!facets?.kinds.length && <NativeSelect aria-label="Kind" value={f.kind} onChange={set('kind')} className="min-w-28 flex-1" options={opts('Any kind', facets.kinds)} />}
               {!!facets?.outcomes.length && <NativeSelect aria-label="Outcome" value={f.outcome} onChange={set('outcome')} className="min-w-28 flex-1" options={opts('Any outcome', facets.outcomes)} />}
               {!!facets?.topics.length && <NativeSelect aria-label="Topic" value={f.topic} onChange={set('topic')} className="min-w-28 flex-1" options={opts('Any topic', facets.topics)} />}
+              <label className="flex items-center gap-1.5 text-xs text-muted-foreground"><input type="checkbox" checked={auto} onChange={(e) => setAuto(e.target.checked)} /> Agent-spawned runs</label>
             </div>
 
             {q.length >= 2 ? (
@@ -120,6 +122,7 @@ function Browse({ base }: { base: string }) {
                       <span className="flex items-center gap-2 text-xs text-muted-foreground">
                         <span className="truncate font-medium text-foreground">{h.title}</span>
                         <Badge variant="outline">{h.project}</Badge>
+                        {h.automated && <Badge variant="secondary">agent run</Badge>}
                         <span className="shrink-0">{h.role === 'user' ? 'you' : 'assistant'} · {format(h.at, 'd MMM yyyy')}</span>
                       </span>
                       <span className="mt-1 line-clamp-3 text-sm text-muted-foreground"><Marked text={h.text} q={q} /></span>
@@ -137,7 +140,7 @@ function Browse({ base }: { base: string }) {
                         <span className="block truncate text-sm font-medium">{s.title}</span>
                         <span className="block truncate text-xs text-muted-foreground">{s.summary ?? `${s.messageCount} messages`} · {formatDistanceToNowStrict(s.endedAt, { addSuffix: true })}</span>
                       </span>
-                      <span className="hidden shrink-0 items-center gap-1.5 sm:flex"><Labels s={s} /><Badge variant="outline">{s.project}</Badge></span>
+                      <span className="hidden shrink-0 items-center gap-1.5 sm:flex">{s.automated && <Badge variant="secondary">agent run</Badge>}<Labels s={s} /><Badge variant="outline">{s.project}</Badge></span>
                     </Link>
                   </li>
                 ))}
@@ -200,7 +203,14 @@ function Session({ id, base }: { id: Id<'historySessions'>; base: string }) {
             <p className="mb-2 text-xs text-muted-foreground">
               {data.session.project} · {data.session.source}{data.session.branch ? ` · ${data.session.branch}` : ''} · {format(data.session.startedAt, 'd MMM yyyy, HH:mm')} · {total} messages
             </p>
-            <div className="mb-3 flex flex-wrap items-center gap-1.5"><Labels s={data.session} /></div>
+            <div className="mb-3 flex flex-wrap items-center gap-1.5">
+              {data.session.automated && <Badge variant="secondary">agent run</Badge>}
+              {data.parent && <Link to={`${base}/${data.parent.id}`} className="text-xs underline underline-offset-2">spawned by {data.parent.title}</Link>}
+              <Labels s={data.session} />
+            </div>
+            {!!data.children.length && (
+              <p className="mb-3 text-xs text-muted-foreground">Agent runs it started: {data.children.map((c, i) => <span key={c.id}>{i > 0 && ', '}<Link to={`${base}/${c.id}`} className="underline underline-offset-2">{c.title.slice(0, 40)}</Link></span>)}</p>
+            )}
             {data.session.summary && <p className="mb-4 text-sm leading-relaxed">{data.session.summary}</p>}
             {!!data.items.length && (
               <ul className="mb-5 space-y-1 rounded-lg border bg-muted/30 p-2.5" aria-label="Decisions and open work">

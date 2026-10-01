@@ -343,6 +343,9 @@ export default defineSchema({
     startedAt: v.number(),
     endedAt: v.number(),
     messageCount: v.number(), // also the next seq the server expects
+    // A helper thread (subagent, `codex exec`) rather than a conversation you had: kept, tagged, tied to its parent's sourceId.
+    automated: v.optional(v.boolean()),
+    parent: v.optional(v.string()),
     // Labels, written by the user's own Claude and judged by Jev (see atlas-history-label.mjs).
     summary: v.optional(v.string()),
     topic: v.optional(v.string()),
@@ -358,7 +361,26 @@ export default defineSchema({
     .searchIndex('search_labels', { searchField: 'searchText', filterFields: ['userId', 'project', 'kind', 'outcome', 'topic'] })
     .index('by_userId_and_source_and_sourceId', ['userId', 'source', 'sourceId'])
     .index('by_userId_and_endedAt', ['userId', 'endedAt'])
+    .index('by_userId_and_parent', ['userId', 'parent'])
     .index('by_userId_and_project_and_endedAt', ['userId', 'project', 'endedAt']),
+
+  /* One slim row per conversation (not helper threads), kept in step with historySessions
+     by syncNode. The map and the filters read these instead of the full session documents. */
+  historyNodes: defineTable({
+    userId: v.id('users'),
+    sessionId: v.id('historySessions'),
+    title: v.string(),
+    project: v.string(),
+    source: v.string(),
+    topic: v.optional(v.string()),
+    kind: v.optional(v.string()),
+    outcome: v.optional(v.string()),
+    flagged: v.optional(v.boolean()),
+    endedAt: v.number(),
+    messages: v.number(),
+  })
+    .index('by_sessionId', ['sessionId'])
+    .index('by_userId_and_endedAt', ['userId', 'endedAt']),
 
   historyMessages: defineTable({
     userId: v.id('users'),
