@@ -377,3 +377,7 @@ addEventListener('keydown', e => {
 
 window.Present = Present;
 window.deriveStops = deriveStops;
+
+// The hub grows this frame to the full screen just after Present starts (and a window can
+// be resized any time): frame the current stop again for the size it has now.
+addEventListener('resize', () => { if (Present.on) Present.apply(false); });
