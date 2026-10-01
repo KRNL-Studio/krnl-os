@@ -56,6 +56,7 @@ export async function ingest(ctx: MutationCtx, userId: Id<'users'>, sessions: (t
         startedAt: s.startedAt,
         endedAt: s.startedAt,
         messageCount: 0,
+        searchText: (s.title || 'Untitled').slice(0, 160),
       });
       row = (await ctx.db.get('historySessions', id))!;
     }
@@ -102,6 +103,139 @@ export const ingestWithKey = internalMutation({
   },
 });
 
+
+// ------------------------------------------------------------ labels
+// Written by the user's own Claude, judged by Jev, both run by the CLI; see atlas-history-label.mjs.
+
+const itemIn = v.object({ type: v.union(v.literal('decision'), v.literal('open')), seq: v.number(), text: v.string() });
+export const writtenIn = v.object({ source: v.string(), id: v.string(), summary: v.string(), topic: v.string(), count: v.number(), items: v.array(itemIn) });
+export const judgedIn = v.object({
+  source: v.string(),
+  id: v.string(),
+  kind: v.string(),
+  outcome: v.string(),
+  topic: v.string(),
+  conf: v.object({ kind: v.number(), outcome: v.number(), topic: v.number() }),
+  items: v.array(v.object({ id: v.id('historyItems'), conf: v.number(), state: v.optional(v.union(v.literal('superseded'), v.literal('resolved'))) })),
+});
+const LOW = 0.6; // Jev answers below this are kept but flagged
+
+const sessionBy = (ctx: QueryCtx, userId: Id<'users'>, source: string, id: string) =>
+  ctx.db.query('historySessions').withIndex('by_userId_and_source_and_sourceId', (q) => q.eq('userId', userId).eq('source', source).eq('sourceId', id)).unique();
+
+const labelText = (s: { title: string; summary?: string; topic?: string; kind?: string; outcome?: string }) => [s.title, s.summary, s.topic, s.kind, s.outcome].filter(Boolean).join(' · ');
+
+/** A few messages from the start, middle and end of a session: enough to write about it. */
+async function digest(ctx: QueryCtx, s: Doc<'historySessions'>, first = 10, last = 8) {
+  const at = (q: (x: any) => any, desc = false, n = 1) => ctx.db.query('historyMessages').withIndex('by_sessionId_and_seq', q).order(desc ? 'desc' : 'asc').take(n);
+  const rows = new Map<number, Doc<'historyMessages'>>();
+  for (const m of await at((x) => x.eq('sessionId', s._id), false, first)) rows.set(m.seq, m);
+  if (s.messageCount > first) for (const m of await at((x) => x.eq('sessionId', s._id), true, last)) rows.set(m.seq, m);
+  if (s.messageCount > 40) {
+    for (let k = 1; k <= 8; k++) for (const m of await at((x) => x.eq('sessionId', s._id).eq('seq', first + Math.floor(((s.messageCount - first - last) * k) / 9)))) rows.set(m.seq, m);
+  }
+  return [...rows.values()].sort((a, b) => a.seq - b.seq).map((m) => ({ seq: m.seq, role: m.role, text: m.text.slice(0, m.role === 'user' ? 600 : 450) }));
+}
+
+const all = (ctx: QueryCtx, userId: Id<'users'>) => ctx.db.query('historySessions').withIndex('by_userId_and_endedAt', (q) => q.eq('userId', userId)).order('desc').take(3000);
+
+/** Sessions that need a summary (new, or grown a lot since), with what the writer needs to read. */
+export async function pendingWrite(ctx: QueryCtx, userId: Id<'users'>, limit: number) {
+  const rows = await all(ctx, userId);
+  const need = rows.filter((s) => s.messageCount >= 2 && (!s.writtenAt || s.messageCount >= (s.labeledCount ?? 0) * 1.5 + 10)).slice(0, limit);
+  // Topic names already in use, so the writer reuses one when it fits instead of inventing a near-duplicate.
+  const names = topicCounts(rows);
+  const topics = Object.fromEntries(Object.entries(names).map(([p, n]) => [p, Object.entries(n).sort((a, b) => b[1] - a[1]).slice(0, 25).map(([t]) => t)]));
+  return { topics, sessions: await Promise.all(need.map(async (s) => ({ source: s.source, id: s.sourceId, project: s.project, title: s.title, count: s.messageCount, messages: await digest(ctx, s) }))) };
+}
+
+function topicCounts(rows: Doc<'historySessions'>[]) {
+  const topics: Record<string, Record<string, number>> = {};
+  for (const s of rows) if (s.topic) topics[s.project] = { ...topics[s.project], [s.topic]: (topics[s.project]?.[s.topic] ?? 0) + 1 };
+  return topics;
+}
+
+/** Sessions with a summary but no judgement yet, and the topic names the writer used in each project. */
+export async function pendingJudge(ctx: QueryCtx, userId: Id<'users'>, limit: number) {
+  const rows = await all(ctx, userId);
+  const topics = topicCounts(rows);
+  const need = rows.filter((s) => s.writtenAt && (!s.judgedAt || s.judgedAt < s.writtenAt)).slice(0, limit);
+  const sessions = await Promise.all(
+    need.map(async (s) => {
+      const d = await digest(ctx, s, 2, 3);
+      const items = await ctx.db.query('historyItems').withIndex('by_sessionId', (q) => q.eq('sessionId', s._id)).take(20);
+      return {
+        source: s.source, id: s.sourceId, project: s.project, title: s.title, summary: s.summary ?? '', topic: s.topic ?? '',
+        opening: d.find((m) => m.role === 'user')?.text ?? '', ending: d.slice(-3).map((m) => `${m.role}: ${m.text}`).join('\n'),
+        items: items.map((i) => ({ id: i._id, type: i.type, text: i.text })),
+      };
+    }),
+  );
+  return { sessions, topics };
+}
+
+export async function applyWritten(ctx: MutationCtx, userId: Id<'users'>, results: (typeof writtenIn.type)[]) {
+  for (const r of results) {
+    const s = await sessionBy(ctx, userId, r.source, r.id);
+    if (!s) continue;
+    const summary = r.summary.slice(0, 600);
+    const topic = r.topic.slice(0, 60);
+    await ctx.db.patch('historySessions', s._id, { summary, topic, writtenAt: Date.now(), labeledCount: r.count, searchText: labelText({ ...s, summary, topic, kind: undefined, outcome: undefined }) });
+    for (const old of await ctx.db.query('historyItems').withIndex('by_sessionId', (q) => q.eq('sessionId', s._id)).take(50)) await ctx.db.delete('historyItems', old._id);
+    for (const i of r.items.slice(0, 12)) {
+      const m = await ctx.db.query('historyMessages').withIndex('by_sessionId_and_seq', (q) => q.eq('sessionId', s._id).eq('seq', i.seq)).unique();
+      await ctx.db.insert('historyItems', { userId, sessionId: s._id, type: i.type, seq: m ? i.seq : 0, text: i.text.slice(0, 400), project: s.project, topic, at: m?.at ?? s.startedAt });
+    }
+  }
+}
+
+export async function applyJudged(ctx: MutationCtx, userId: Id<'users'>, results: (typeof judgedIn.type)[]) {
+  for (const r of results) {
+    const s = await sessionBy(ctx, userId, r.source, r.id);
+    if (!s) continue;
+    const flagged = Math.min(r.conf.kind, r.conf.outcome, r.conf.topic) < LOW;
+    await ctx.db.patch('historySessions', s._id, { kind: r.kind, outcome: r.outcome, topic: r.topic.slice(0, 60), conf: r.conf, flagged, judgedAt: Date.now(), searchText: labelText({ ...s, ...r }) });
+    for (const i of r.items) {
+      const item = await ctx.db.get('historyItems', i.id);
+      if (item && item.userId === userId) await ctx.db.patch('historyItems', i.id, { conf: i.conf, topic: r.topic.slice(0, 60), flagged: i.conf < LOW && !i.state, ...(i.state ? { state: i.state } : {}) });
+    }
+  }
+}
+
+/** Everything the cross-session pass compares: decisions and open items by topic, and what each session ended up saying. */
+export async function crosscheck(ctx: QueryCtx, userId: Id<'users'>) {
+  const sessions = (await all(ctx, userId)).filter((s) => s.judgedAt);
+  const items = [];
+  for (const s of sessions) for (const i of await ctx.db.query('historyItems').withIndex('by_sessionId', (q) => q.eq('sessionId', s._id)).take(20)) items.push({ id: i._id, session: s._id, type: i.type, project: i.project, topic: i.topic ?? '', at: i.at, text: i.text, conf: i.conf ?? 0, state: i.state });
+  return { items, sessions: sessions.map((s) => ({ id: s._id, project: s.project, topic: s.topic ?? '', at: s.endedAt, summary: s.summary ?? '' })) };
+}
+
+export async function applyItemStates(ctx: MutationCtx, userId: Id<'users'>, states: { id: Id<'historyItems'>; state: 'superseded' | 'resolved' }[]) {
+  for (const x of states) {
+    const i = await ctx.db.get('historyItems', x.id);
+    if (i && i.userId === userId) await ctx.db.patch('historyItems', x.id, { state: x.state });
+  }
+}
+
+/** The CLI's calls beyond importing, all under the device key. */
+export const labelOp = internalMutation({
+  args: { tokenHash: v.string(), op: v.string(), limit: v.optional(v.number()), written: v.optional(v.array(writtenIn)), judged: v.optional(v.array(judgedIn)), states: v.optional(v.array(v.object({ id: v.id('historyItems'), state: v.union(v.literal('superseded'), v.literal('resolved')) }))) },
+  returns: v.any(),
+  handler: async (ctx, a) => {
+    const key = await keyFor(ctx, a.tokenHash);
+    if (!key) fail('unauthorized', 'That key is not valid');
+    const userId = await keyOwner(ctx, key);
+    const limit = Math.min(a.limit ?? 20, 40);
+    if (a.op === 'pending_write') return await pendingWrite(ctx, userId, limit);
+    if (a.op === 'pending_judge') return await pendingJudge(ctx, userId, limit);
+    if (a.op === 'crosscheck') return await crosscheck(ctx, userId);
+    if (a.op === 'written') return await applyWritten(ctx, userId, a.written ?? []);
+    if (a.op === 'judged') return await applyJudged(ctx, userId, a.judged ?? []);
+    if (a.op === 'item_states') return await applyItemStates(ctx, userId, a.states ?? []);
+    return fail('bad_request', `Unknown op ${a.op}`);
+  },
+});
+
 // ------------------------------------------------------------ reading
 
 function snippet(text: string, q: string, width = 260) {
@@ -114,7 +248,10 @@ function snippet(text: string, q: string, width = 260) {
 
 export type Hit = { sessionId: Id<'historySessions'>; seq: number; role: 'user' | 'assistant'; at: number; text: string; title: string; project: string; source: string };
 
-export async function searchHistory(ctx: QueryCtx, userId: Id<'users'>, a: { q: string; project?: string; source?: string; limit?: number }): Promise<Hit[]> {
+type Facets = { project?: string; kind?: string; outcome?: string; topic?: string };
+const facetOk = (s: Doc<'historySessions'> | null, f: Facets) => !!s && (!f.kind || s.kind === f.kind) && (!f.outcome || s.outcome === f.outcome) && (!f.topic || s.topic === f.topic);
+
+export async function searchHistory(ctx: QueryCtx, userId: Id<'users'>, a: Facets & { q: string; source?: string; limit?: number }): Promise<Hit[]> {
   const q = a.q.trim().slice(0, 200);
   if (q.length < 2) return [];
   const rows = await ctx.db
@@ -126,13 +263,50 @@ export async function searchHistory(ctx: QueryCtx, userId: Id<'users'>, a: { q: 
       return x;
     })
     .take(Math.min(Math.max(a.limit ?? 30, 1), 60));
-  const titles = new Map<Id<'historySessions'>, string>();
+  const sessions = new Map<Id<'historySessions'>, Doc<'historySessions'> | null>();
   const out: Hit[] = [];
   for (const m of rows) {
-    if (!titles.has(m.sessionId)) titles.set(m.sessionId, (await ctx.db.get('historySessions', m.sessionId))?.title ?? '');
-    out.push({ sessionId: m.sessionId, seq: m.seq, role: m.role, at: m.at, text: snippet(m.text, q), title: titles.get(m.sessionId)!, project: m.project, source: m.source });
+    if (!sessions.has(m.sessionId)) sessions.set(m.sessionId, await ctx.db.get('historySessions', m.sessionId));
+    const s = sessions.get(m.sessionId)!;
+    if (facetOk(s, a)) out.push({ sessionId: m.sessionId, seq: m.seq, role: m.role, at: m.at, text: snippet(m.text, q), title: s!.title, project: m.project, source: m.source });
   }
   return out;
+}
+
+export type SessionHit = { sessionId: Id<'historySessions'>; title: string; project: string; source: string; summary?: string; kind?: string; outcome?: string; topic?: string; flagged?: boolean; endedAt: number };
+export type ItemHit = { id: Id<'historyItems'>; sessionId: Id<'historySessions'>; seq: number; type: 'decision' | 'open'; text: string; state?: 'superseded' | 'resolved'; flagged?: boolean; project: string; topic?: string; at: number; title: string };
+
+/** Sessions found by their summary or labels, and decisions or open work found by their words. */
+export async function searchLabels(ctx: QueryCtx, userId: Id<'users'>, a: Facets & { q: string }) {
+  const q = a.q.trim().slice(0, 200);
+  if (q.length < 2) return { sessions: [] as SessionHit[], items: [] as ItemHit[] };
+  const found = await ctx.db
+    .query('historySessions')
+    .withSearchIndex('search_labels', (s) => {
+      let x = s.search('searchText', q).eq('userId', userId);
+      if (a.project) x = x.eq('project', a.project);
+      if (a.kind) x = x.eq('kind', a.kind);
+      if (a.outcome) x = x.eq('outcome', a.outcome);
+      if (a.topic) x = x.eq('topic', a.topic);
+      return x;
+    })
+    .take(8);
+  const rows = await ctx.db
+    .query('historyItems')
+    .withSearchIndex('search_items', (s) => {
+      const x = s.search('text', q).eq('userId', userId);
+      return a.project ? x.eq('project', a.project) : x;
+    })
+    .take(12);
+  const items: ItemHit[] = [];
+  for (const i of rows) {
+    const s = await ctx.db.get('historySessions', i.sessionId);
+    if (facetOk(s, a)) items.push({ id: i._id, sessionId: i.sessionId, seq: i.seq, type: i.type, text: i.text, state: i.state, flagged: i.flagged, project: i.project, topic: i.topic, at: i.at, title: s!.title });
+  }
+  return {
+    sessions: found.map((s) => ({ sessionId: s._id, title: s.title, project: s.project, source: s.source, summary: s.summary, kind: s.kind, outcome: s.outcome, topic: s.topic, flagged: s.flagged, endedAt: s.endedAt })),
+    items,
+  };
 }
 
 /** A run of messages from one session, if it is the user's. */
@@ -144,7 +318,13 @@ export async function sessionWindow(ctx: QueryCtx, userId: Id<'users'>, sessionI
     .query('historyMessages')
     .withIndex('by_sessionId_and_seq', (q) => q.eq('sessionId', sessionId).gte('seq', start).lt('seq', start + Math.min(Math.max(limit, 1), 200)))
     .collect();
-  return { session: s, from: start, messages: rows.map((m) => ({ seq: m.seq, role: m.role, at: m.at, text: m.text })) };
+  const items = await ctx.db.query('historyItems').withIndex('by_sessionId', (q) => q.eq('sessionId', sessionId)).take(20);
+  return {
+    session: s,
+    from: start,
+    messages: rows.map((m) => ({ seq: m.seq, role: m.role, at: m.at, text: m.text })),
+    items: items.map((i) => ({ type: i.type, seq: i.seq, text: i.text, state: i.state, flagged: i.flagged })),
+  };
 }
 
 const hitV = v.object({
@@ -158,20 +338,43 @@ const hitV = v.object({
   source: v.string(),
 });
 
+const facetArgs = { project: v.optional(v.string()), kind: v.optional(v.string()), outcome: v.optional(v.string()), topic: v.optional(v.string()) };
+const sessionHitV = v.object({ sessionId: v.id('historySessions'), title: v.string(), project: v.string(), source: v.string(), summary: v.optional(v.string()), kind: v.optional(v.string()), outcome: v.optional(v.string()), topic: v.optional(v.string()), flagged: v.optional(v.boolean()), endedAt: v.number() });
+const itemHitV = v.object({ id: v.id('historyItems'), sessionId: v.id('historySessions'), seq: v.number(), type: v.union(v.literal('decision'), v.literal('open')), text: v.string(), state: v.optional(v.union(v.literal('superseded'), v.literal('resolved'))), flagged: v.optional(v.boolean()), project: v.string(), topic: v.optional(v.string()), at: v.number(), title: v.string() });
+
 export const search = query({
-  args: { q: v.string(), project: v.optional(v.string()), source: v.optional(v.string()) },
-  returns: v.array(hitV),
-  handler: async (ctx, a) => searchHistory(ctx, (await requireUser(ctx))._id, a),
+  args: { q: v.string(), source: v.optional(v.string()), ...facetArgs },
+  returns: v.object({ messages: v.array(hitV), sessions: v.array(sessionHitV), items: v.array(itemHitV) }),
+  handler: async (ctx, a) => {
+    const user = await requireUser(ctx);
+    return { messages: await searchHistory(ctx, user._id, a), ...(await searchLabels(ctx, user._id, a)) };
+  },
 });
 
 export const list = query({
-  args: { paginationOpts: paginationOptsValidator, project: v.optional(v.string()) },
-  handler: async (ctx, { paginationOpts, project }) => {
+  args: { paginationOpts: paginationOptsValidator, ...facetArgs },
+  handler: async (ctx, { paginationOpts, project, kind, outcome, topic }) => {
     const user = await requireUser(ctx);
     const q = project
       ? ctx.db.query('historySessions').withIndex('by_userId_and_project_and_endedAt', (x) => x.eq('userId', user._id).eq('project', project))
       : ctx.db.query('historySessions').withIndex('by_userId_and_endedAt', (x) => x.eq('userId', user._id));
-    return await q.order('desc').paginate(paginationOpts);
+    return await q.order('desc').filter((x) => x.and(kind ? x.eq(x.field('kind'), kind) : true, outcome ? x.eq(x.field('outcome'), outcome) : true, topic ? x.eq(x.field('topic'), topic) : true)).paginate(paginationOpts);
+  },
+});
+
+/** What you can filter by: kinds, outcomes and (within a project) topics, with counts. */
+export const facets = query({
+  args: { project: v.optional(v.string()) },
+  returns: v.object({ kinds: v.array(v.string()), outcomes: v.array(v.string()), topics: v.array(v.string()) }),
+  handler: async (ctx, { project }) => {
+    const user = await requireUser(ctx);
+    const rows = await all(ctx, user._id);
+    const top = (f: (s: Doc<'historySessions'>) => string | undefined, of = rows) => {
+      const n = new Map<string, number>();
+      for (const s of of) if (f(s)) n.set(f(s)!, (n.get(f(s)!) ?? 0) + 1);
+      return [...n].sort((a, b) => b[1] - a[1]).slice(0, 40).map(([k]) => k);
+    };
+    return { kinds: top((s) => s.kind), outcomes: top((s) => s.outcome), topics: top((s) => s.topic, rows.filter((s) => !project || s.project === project)) };
   },
 });
 

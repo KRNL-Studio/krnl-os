@@ -135,10 +135,12 @@ const TOOLS = [
     arrows: { type: 'array', items: { type: 'object' } },
     link: { type: 'array', items: { type: 'object' } },
   }, ['id', 'cards']),
-  T('atlas_search_history', 'Search the owner\'s own past Claude Code and Codex conversations (private to them; not the workspace). Returns passages with a session id and seq; open one with atlas_history_session.', {
+  T('atlas_search_history', 'Search the owner\'s own past Claude Code and Codex conversations (private to them; not the workspace). Returns matching passages, session summaries, and decisions or open work, each with a session id and seq; open one with atlas_history_session.', {
     query: { type: 'string', description: 'Words to find.' },
     project: { type: 'string', description: 'Limit to a project folder name, e.g. "atlas".' },
-    source: { type: 'string', enum: ['claude', 'codex'] },
+    source: { type: 'string', enum: ['claude', 'codex', 'claude.ai', 'chatgpt'] },
+    kind: { type: 'string', description: 'bug fix, feature build, deploy/ops, research, design/UI, writing/content, setup/config, review, other' },
+    outcome: { type: 'string', enum: ['shipped', 'abandoned', 'ongoing', 'unclear'] },
     limit: { type: 'number', description: 'Up to 25; default 10.' },
   }, ['query'], 'history_search'),
   T('atlas_history_session', 'Read a run of messages from a past conversation found by atlas_search_history. Start a few messages before the hit: from = seq - 5.', {

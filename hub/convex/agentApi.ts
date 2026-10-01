@@ -16,7 +16,7 @@ import { keyFor } from './keys';
 import { post } from './messages';
 import { commentOn, createIssue, updateIssue } from './issues';
 import { createDoc } from './docs';
-import { keyOwner, searchHistory, sessionWindow } from './history';
+import { keyOwner, searchHistory, searchLabels, sessionWindow } from './history';
 import { createBoard } from './boards';
 import { defaultChannel, finish, summon, TAIL_MAX } from './runs';
 import { mentionIds, plain } from './lib/mentions';
@@ -559,8 +559,14 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   /* History belongs to the person whose key this is, never to the workspace. */
   async history_search(ctx, me, a) {
     const owner = await keyOwner(ctx, (await ctx.db.get('apiKeys', me.agent!.keyId!))!);
-    const hits = await searchHistory(ctx, owner, { q: need(a, 'query', 200), project: str(a, 'project', 120), source: str(a, 'source', 20), limit: Math.min(Number(a.limit) || 10, 25) });
-    return hits.map((h) => ({ session: h.sessionId, seq: h.seq, title: h.title, project: h.project, source: h.source, role: h.role, at: new Date(h.at).toISOString(), text: h.text }));
+    const q = { q: need(a, 'query', 200), project: str(a, 'project', 120) };
+    const hits = await searchHistory(ctx, owner, { ...q, source: str(a, 'source', 20), kind: str(a, 'kind', 40), outcome: str(a, 'outcome', 40), topic: str(a, 'topic', 60), limit: Math.min(Number(a.limit) || 10, 25) });
+    const found = await searchLabels(ctx, owner, q);
+    return {
+      passages: hits.map((h) => ({ session: h.sessionId, seq: h.seq, title: h.title, project: h.project, source: h.source, role: h.role, at: new Date(h.at).toISOString(), text: h.text })),
+      sessions: found.sessions.map((x) => ({ session: x.sessionId, title: x.title, project: x.project, summary: x.summary, kind: x.kind, outcome: x.outcome, topic: x.topic, at: new Date(x.endedAt).toISOString() })),
+      decisionsAndOpenWork: found.items.map((i) => ({ session: i.sessionId, seq: i.seq, type: i.type, text: i.text, state: i.state, title: i.title, project: i.project })),
+    };
   },
 
   async history_session(ctx, me, a) {
@@ -569,7 +575,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const w = id ? await sessionWindow(ctx, owner, id, Number(a.from) || 0, Math.min(Number(a.limit) || 30, 60)) : null;
     if (!w) fail('not_found', 'No such history session');
     return {
-      title: w.session.title, project: w.session.project, source: w.session.source, messages: w.session.messageCount, from: w.from,
+      title: w.session.title, project: w.session.project, source: w.session.source, summary: w.session.summary, decisionsAndOpenWork: w.items, messages: w.session.messageCount, from: w.from,
       thread: w.messages.map((m) => ({ seq: m.seq, role: m.role, at: new Date(m.at).toISOString(), text: m.text.slice(0, 2000) })),
     };
   },

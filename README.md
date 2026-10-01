@@ -120,6 +120,30 @@ history. Agents on that key can search it with `atlas_search_history` and
 `atlas_history_session`, but those tools are not offered to runs started from chat,
 since someone else may have asked for the run.
 
+### Labels
+
+```sh
+TYPESAFE_API_KEY=... node ~/.atlas/atlas-history.mjs label   # or "typesafeKey" in ~/.atlas/agent.json
+```
+
+Run on your machine, in two steps, each resumable (Atlas knows which sessions still need it) and
+re-run by `watch`-style use whenever a session has grown:
+
+1. **Writer: your own Claude.** `claude -p` with a small model (`--model`, default `haiku`), no tools,
+   no memory files, nothing saved, on your subscription. It writes a 2-3 line summary, a topic name,
+   and the decisions and open work of each session, each linked to the message it came from.
+2. **Judge: Jev** (TypeSafe AI, `jev-latest`, your own TypeSafe key; skipped without one). One call of
+   typed questions per session: kind (feature build, bug fix, deploy/ops, research, design/UI,
+   writing/content, setup/config, review, other), outcome (shipped, abandoned, ongoing, unclear),
+   which topic it belongs to, whether each decision is real and each open item still open. Near-duplicate
+   topic names are merged, newer decisions mark older ones superseded, and open work a later session
+   finished is marked resolved. Jev's confidence is stored; answers under 0.6 are flagged in the app,
+   never hidden.
+
+Only the condensed text of a session (about 12 kB: the first and last messages plus a sample) goes to
+Claude, and summaries plus short excerpts go to Jev. Search covers summaries, labels, decisions and open
+work as well as the messages, and the kind, outcome, project and topic filters apply to all of it.
+
 ## What is where
 
 ```

@@ -67,7 +67,8 @@ http.route({
 
 /**
  * Import history: POST /api/history { sessions: [...] } with the same device key.
- * The CLI (atlas-history.mjs) sends compact messages; see history.ts.
+ * The CLI (atlas-history.mjs) sends compact messages; with an `op` it also reads
+ * and writes labels (atlas-history-label.mjs). See history.ts.
  */
 http.route({
   path: '/api/history',
@@ -75,15 +76,21 @@ http.route({
   handler: httpAction(async (ctx, req) => {
     const token = /^Bearer\s+(\S+)$/i.exec(req.headers.get('authorization') ?? '')?.[1];
     if (!token) return json({ error: { code: 'unauthorized', message: 'Send the key as "Authorization: Bearer <key>"' } }, 401);
-    let body: { sessions?: unknown };
+    let body: { op?: string; sessions?: unknown; limit?: number; written?: unknown; judged?: unknown; states?: unknown };
     try {
       body = ((await req.json()) ?? {}) as typeof body;
     } catch {
       return json({ error: { code: 'bad_request', message: 'Body must be JSON' } }, 400);
     }
-    if (!Array.isArray(body.sessions)) return json({ error: { code: 'bad_request', message: 'Send { sessions: [...] }' } }, 400);
+    const op = body.op ?? 'ingest';
+    if (op === 'ingest' && !Array.isArray(body.sessions)) return json({ error: { code: 'bad_request', message: 'Send { sessions: [...] }' } }, 400);
     try {
-      const result = await ctx.runMutation(internal.history.ingestWithKey, { tokenHash: await sha256(token), sessions: body.sessions });
+      const tokenHash = await sha256(token);
+      // Labels: the CLI reads what needs writing or judging and sends the results back (atlas-history-label.mjs).
+      const result =
+        op === 'ingest'
+          ? await ctx.runMutation(internal.history.ingestWithKey, { tokenHash, sessions: body.sessions as never })
+          : await ctx.runMutation(internal.history.labelOp, { tokenHash, op, limit: body.limit, written: body.written as never, judged: body.judged as never, states: body.states as never });
       return json({ result });
     } catch (e) {
       if (e instanceof ConvexError) {
