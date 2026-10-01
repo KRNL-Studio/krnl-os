@@ -1,4 +1,6 @@
+import { useEffect } from 'react';
 import { useMutation, useQuery } from 'convex/react';
+import { prefetchBoards } from '@/lib/prefetch';
 import { Link, useNavigate, useParams } from 'react-router';
 import { formatDistanceToNowStrict } from 'date-fns';
 import { Plus, Waypoints } from 'lucide-react';
@@ -17,6 +19,7 @@ export function BoardsPage() {
   const entry = useProject(projectId)!;
   const data = useQuery(api.boards.list, { workspaceId: w.workspace._id, projectId: projectId as Id<'projects'> });
   const create = useMutation(api.boards.create);
+  useEffect(prefetchBoards, []);
   const navigate = useNavigate();
   const base = `/w/${w.workspace._id}/p/${projectId}/boards`;
 

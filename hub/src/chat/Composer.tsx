@@ -57,7 +57,6 @@ export const Composer = forwardRef<
   const people = useMentionables();
   const [text, setText] = useState(initial?.text ?? '');
   const [question, setQuestion] = useState(false);
-  const [busy, setBusy] = useState(false);
   const [query, setQuery] = useState<{ start: number; q: string } | null>(null);
   const [active, setActive] = useState(0);
   const picked = useRef(new Map<string, string>(initial?.picked ?? []));
@@ -108,17 +107,19 @@ export const Composer = forwardRef<
 
   const send = async () => {
     const body = encodeMentions(text.trim(), picked.current);
-    if (!body || busy) return;
-    setBusy(true);
+    if (!body) return;
+    // Clear at once so the next message can be typed; put it back if sending fails.
+    const kept = { text, question, picked: new Map(picked.current) };
+    setText('');
+    setQuestion(false);
+    picked.current.clear();
+    if (area.current) area.current.style.height = 'auto';
     try {
       await onSend(body, { needsReply: question });
-      setText('');
-      setQuestion(false);
-      picked.current.clear();
-      if (area.current) area.current.style.height = 'auto';
-    } finally {
-      setBusy(false);
-      area.current?.focus();
+    } catch {
+      setText((now) => (now ? now : kept.text));
+      setQuestion(kept.question);
+      kept.picked.forEach((id, name) => picked.current.set(name, id));
     }
   };
 
@@ -165,7 +166,7 @@ export const Composer = forwardRef<
         onChange={onChange}
         onKeyDown={onKeyDown}
         placeholder={disabled ? 'You can read this channel but not post in it' : placeholder}
-        disabled={disabled || busy}
+        disabled={disabled}
         rows={1}
         aria-label={placeholder}
         aria-autocomplete="list"
@@ -193,7 +194,7 @@ export const Composer = forwardRef<
         {onCancel && (
           <Button type="button" size="xs" variant="ghost" onClick={onCancel}>Cancel</Button>
         )}
-        <Button type="button" size="icon-sm" aria-label="Send" onClick={() => void send()} disabled={disabled || busy || !text.trim()}>
+        <Button type="button" size="icon-sm" aria-label="Send" onClick={() => void send()} disabled={disabled || !text.trim()}>
           <ArrowUp />
         </Button>
       </div>

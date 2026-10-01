@@ -1,5 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
+import { useUpdateIssue } from './optimistic';
 import { Link, useNavigate, useParams } from 'react-router';
 import { format, formatDistanceToNowStrict } from 'date-fns';
 import { Pencil, Play, Trash2, X } from 'lucide-react';
@@ -26,7 +27,7 @@ export function IssueDetail() {
   const w = useWorkspace();
   const entry = useProject(projectId)!;
   const data = useQuery(api.issues.get, { issueId: issueId as Id<'issues'> });
-  const update = useMutation(api.issues.update);
+  const update = useUpdateIssue();
   const comment = useMutation(api.issues.comment);
   const remove = useMutation(api.issues.remove);
   const navigate = useNavigate();
