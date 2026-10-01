@@ -32,7 +32,7 @@ const sessionIn = v.object({
   messages: v.array(v.object({ role, at: v.number(), text: v.string() })),
 });
 
-const projectOf = (cwd?: string) => cwd?.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || '(none)';
+const projectOf = (cwd?: string) => cwd?.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || 'General';
 
 /** Keep the slim map row in step with its session. */
 async function syncNode(ctx: MutationCtx, id: Id<'historySessions'>) {
@@ -236,9 +236,23 @@ export async function applyItemStates(ctx: MutationCtx, userId: Id<'users'>, sta
   }
 }
 
+/** Move one session (and everything denormalised from it) to another project, a thousand messages per call. */
+export async function reprojectSession(ctx: MutationCtx, userId: Id<'users'>, r: { source: string; id: string; project: string; fromSeq: number }) {
+  const s = await sessionBy(ctx, userId, r.source, r.id);
+  const project = r.project.slice(0, 60);
+  if (!s || s.project === project) return { next: null, changed: false };
+  const rows = await ctx.db.query('historyMessages').withIndex('by_sessionId_and_seq', (q) => q.eq('sessionId', s._id).gte('seq', r.fromSeq)).take(1000);
+  for (const m of rows) if (m.project !== project) await ctx.db.patch('historyMessages', m._id, { project });
+  if (rows.length === 1000) return { next: rows[rows.length - 1].seq + 1, changed: false };
+  for (const i of await ctx.db.query('historyItems').withIndex('by_sessionId', (q) => q.eq('sessionId', s._id)).take(50)) await ctx.db.patch('historyItems', i._id, { project });
+  await ctx.db.patch('historySessions', s._id, { project });
+  await syncNode(ctx, s._id);
+  return { next: null, changed: true };
+}
+
 /** The CLI's calls beyond importing, all under the device key. */
 export const labelOp = internalMutation({
-  args: { tokenHash: v.string(), op: v.string(), limit: v.optional(v.number()), written: v.optional(v.array(writtenIn)), judged: v.optional(v.array(judgedIn)), states: v.optional(v.array(v.object({ id: v.id('historyItems'), state: v.union(v.literal('superseded'), v.literal('resolved')) }))) },
+  args: { tokenHash: v.string(), op: v.string(), limit: v.optional(v.number()), written: v.optional(v.array(writtenIn)), judged: v.optional(v.array(judgedIn)), reproject: v.optional(v.object({ source: v.string(), id: v.string(), project: v.string(), fromSeq: v.number() })), states: v.optional(v.array(v.object({ id: v.id('historyItems'), state: v.union(v.literal('superseded'), v.literal('resolved')) }))) },
   returns: v.any(),
   handler: async (ctx, a) => {
     const key = await keyFor(ctx, a.tokenHash);
@@ -250,6 +264,7 @@ export const labelOp = internalMutation({
     if (a.op === 'crosscheck') return await crosscheck(ctx, userId);
     if (a.op === 'written') return await applyWritten(ctx, userId, a.written ?? []);
     if (a.op === 'judged') return await applyJudged(ctx, userId, a.judged ?? []);
+    if (a.op === 'reproject') return await reprojectSession(ctx, userId, a.reproject!);
     if (a.op === 'item_states') return await applyItemStates(ctx, userId, a.states ?? []);
     return fail('bad_request', `Unknown op ${a.op}`);
   },

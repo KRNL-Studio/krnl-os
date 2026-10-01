@@ -206,3 +206,21 @@ test('helper threads are kept and searchable but stay out of the list, map and f
   expect(w!.children.map((c) => c.title)).toEqual(['Find the callers']);
   expect((await rohit.query(api.history.messages, { sessionId: hit.sessionId, from: 0 }))!.parent).toMatchObject({ title: 'Fix the invoice export' });
 });
+
+test('reprojecting moves a session, its messages, items and map row, and nobody else\'s', async () => {
+  const { t, send, tokenHash, rohit, priya } = await world();
+  await send([session({ cwd: '/home/dev/billing-fix', messages: [msg('user', 'Invoice export drops tax'), msg('assistant', 'Rounding first.')] })]);
+  await op(t, tokenHash, 'written', { written: [{ source: 'claude', id: 's1', count: 2, summary: 'Fixed rounding.', topic: 'Invoice', items: [{ type: 'decision', seq: 1, text: 'Round after tax' }] }] });
+  expect((await rohit.query(api.history.projects, {})).map((p) => p.name)).toEqual(['billing-fix']);
+
+  const r = await op(t, tokenHash, 'reproject', { reproject: { source: 'claude', id: 's1', project: 'billing', fromSeq: 0 } });
+  expect(r).toEqual({ next: null, changed: true });
+  expect((await rohit.query(api.history.projects, {})).map((p) => p.name)).toEqual(['billing']);
+  expect((await rohit.query(api.history.search, { q: 'rounding', project: 'billing' })).messages).toHaveLength(1);
+  expect((await rohit.query(api.history.search, { q: 'rounding', project: 'billing-fix' })).messages).toEqual([]);
+  expect((await rohit.query(api.history.mapItems, { project: 'billing' })).length).toBe(1);
+  expect((await rohit.query(api.history.map, {}))[0].project).toBe('billing');
+  // Again is a no-op; a stranger's key finds nothing to move.
+  expect(await op(t, tokenHash, 'reproject', { reproject: { source: 'claude', id: 's1', project: 'billing', fromSeq: 0 } })).toEqual({ next: null, changed: false });
+  expect(await priya.query(api.history.projects, {})).toEqual([]);
+});
