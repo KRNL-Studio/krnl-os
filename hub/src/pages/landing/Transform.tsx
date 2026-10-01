@@ -357,7 +357,7 @@ function MRow({ n, c, children }: { n: string; c: string; children: React.ReactN
 function Av({ n, c, size = 22, agent = false, ring = false }: { n: string; c: string; size?: number; agent?: boolean; ring?: boolean }) {
   const initials = n.split(/\s/).map((w) => w[0]).join('').slice(0, 2).toUpperCase();
   return (
-    <span className={cn('inline-flex shrink-0 items-center justify-center font-semibold text-white', ring && 'ring-2 ring-white')} style={{ width: size, height: size, borderRadius: agent ? size * 0.3 : 9999, background: c, fontSize: size * 0.4 }}>
+    <span className={cn('inline-flex shrink-0 items-center justify-center font-semibold text-white', ring && 'ring-2 ring-white')} style={{ width: size, height: size, borderRadius: agent ? size * 0.3 : 9999, background: c === 'var(--mint)' ? 'var(--mint-ink)' : c, fontSize: size * 0.4 }}>
       {agent ? <Bot style={{ width: size * 0.58, height: size * 0.58 }} /> : initials}
     </span>
   );
