@@ -32,7 +32,8 @@ function build(sessionRows: Sessions, itemRows: Items | undefined, f: { project:
     if ((f.project && s.project !== f.project) || (f.kind && s.kind !== f.kind) || (f.outcome && s.outcome !== f.outcome)) continue;
     const kids: Node[] = (mine.get(s.id) ?? []).map((i) => ({ id: i.id, kind: i.type, label: i.text, count: 1, to: `${s.id}?seq=${i.seq}`, flagged: i.flagged, faded: !!i.state, children: [], x: 0, y: 0 }));
     const topics = byProject.get(s.project) ?? new Map<string, Node[]>();
-    topics.set(s.topic ?? 'Not labelled yet', [...(topics.get(s.topic ?? 'Not labelled yet') ?? []), { id: s.id, kind: 'session', label: s.title, count: s.messages, to: s.id, flagged: s.flagged, children: kids, x: 0, y: 0 }]);
+    const topic = s.topic ?? (s.messages < 2 ? 'Too short to label' : 'Not labelled yet');
+    topics.set(topic, [...(topics.get(topic) ?? []), { id: s.id, kind: 'session', label: s.title, count: s.messages, to: s.id, flagged: s.flagged, children: kids, x: 0, y: 0 }]);
     byProject.set(s.project, topics);
     sessions++;
   }

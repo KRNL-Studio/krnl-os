@@ -131,6 +131,23 @@ a subfolder, or a deleted worktree beside its repo all count as that repo, named
 (else its folder). Home, `/tmp`, the folder of your repos and non-repo folders are "General". Sessions
 imported earlier can be regrouped with `node ~/.atlas/atlas-history.mjs reproject`.
 
+To keep it live on Linux, run the watcher as a user service (`~/.config/systemd/user/atlas-history-watch.service`, then
+`systemctl --user enable --now atlas-history-watch`; like the runner's unit it needs `loginctl enable-linger`):
+
+```ini
+[Unit]
+Description=Atlas history watcher
+After=network-online.target
+
+[Service]
+ExecStart=/path/to/node %h/.atlas/atlas-history.mjs watch
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=default.target
+```
+
 ### Labels
 
 ```sh
