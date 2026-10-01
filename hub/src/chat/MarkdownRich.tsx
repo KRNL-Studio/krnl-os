@@ -5,7 +5,7 @@ import { cn } from '@/lib/utils';
 const MENTION = /<@([a-z0-9]{10,64})>/g;
 
 /** Markdown with @mentions. No raw HTML, and links open in a new tab. */
-export function Markdown({ body, names = {}, className }: { body: string; names?: Record<string, string>; className?: string }) {
+export function MarkdownRich({ body, names = {}, className }: { body: string; names?: Record<string, string>; className?: string }) {
   const text = body.replace(MENTION, (_, id: string) => `[@${(names[id] ?? 'someone').replace(/[[\]]/g, '')}](mention:${id})`);
   return (
     <div className={cn('prose-chat', className)}>

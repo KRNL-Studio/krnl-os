@@ -1,4 +1,6 @@
+import { useEffect } from 'react';
 import { useMutation, useQuery } from 'convex/react';
+import { prefetchDocs } from '@/lib/prefetch';
 import { Link, useNavigate, useParams } from 'react-router';
 import { formatDistanceToNowStrict } from 'date-fns';
 import { FileText, Plus } from 'lucide-react';
@@ -17,6 +19,7 @@ export function DocsPage() {
   const data = useQuery(api.docs.list, { workspaceId: w.workspace._id, projectId: projectId as Id<'projects'> });
   const create = useMutation(api.docs.create);
   const navigate = useNavigate();
+  useEffect(prefetchDocs, []);
   const base = `/w/${w.workspace._id}/p/${projectId}/docs`;
   const docs = data?.docs ?? [];
   const ids = new Set(docs.map((doc) => doc._id));

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { Suspense, useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { NavLink, Outlet, useLocation, useNavigate, useParams } from 'react-router';
 import { useAuth } from '@workos-inc/authkit-react';
@@ -55,13 +55,15 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
+import { TooltipProvider } from '@/components/ui/tooltip';
 import { Kbd } from '@/components/ui/kbd';
-import { Loading } from './Loading';
+import { Loading, PageLoading } from './Loading';
 import { WorkspaceContext, isAdmin, atLeast, type WorkspaceData, ShellActions, useShellActions } from './workspace';
 import { CommandMenu } from './CommandMenu';
 import { NewProjectDialog } from './NewProjectDialog';
 import { InviteDialog } from './InviteDialog';
 import { Avatar } from './Avatar';
+import { prefetchFor } from '@/lib/prefetch';
 
 export function Shell() {
   const { workspaceId } = useParams();
@@ -107,12 +109,16 @@ function ShellFrame({ data }: { data: WorkspaceData }) {
   );
   return (
     <ShellActions.Provider value={actions}>
+      <TooltipProvider>
       <SidebarProvider>
         <AppSidebar data={data} />
         <SidebarInset className="min-w-0">
-          <Outlet />
+          <Suspense fallback={<PageLoading />}>
+            <Outlet />
+          </Suspense>
         </SidebarInset>
       </SidebarProvider>
+      </TooltipProvider>
       <CommandMenu open={paletteOpen} onOpenChange={setPaletteOpen} onNewProject={() => setNewProject(true)} onInvite={() => setInvite(true)} />
       <NewProjectDialog open={newProject} onOpenChange={setNewProject} />
       <InviteDialog open={invite} onOpenChange={setInvite} />
@@ -249,7 +255,7 @@ function ProjectItem({
               <SidebarMenuSubItem key={t.key}>
                 <SidebarMenuSubButton
                   isActive={t.key === 'overview' ? pathname === root : pathname.startsWith(t.to)}
-                  render={<NavLink to={t.to} end={t.key === 'overview'} />}
+                  render={<NavLink to={t.to} end={t.key === 'overview'} onPointerEnter={prefetchFor[t.key]} onFocus={prefetchFor[t.key]} />}
                 >
                   <t.icon className={t.tone} aria-hidden />
                   <span>{t.label}</span>
