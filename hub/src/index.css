@@ -205,6 +205,18 @@
 .bn-container .bn-editor { background: transparent; }
 .bn-container [data-content-type='heading'] { font-family: var(--font-display); letter-spacing: -0.02em; }
 .bn-container { --bn-colors-editor-background: transparent; }
+/* BlockNote leaves 54px for its drag handle; on a phone there is none, so give the room to the text. */
+@media (max-width: 639px) { .bn-container .bn-editor { padding-inline: 12px; } }
+
+/* Touch screens: no zoom-on-focus (inputs under 16px zoom the page on iOS) and a bigger tap area
+   around small buttons without changing how they look. In the base layer, so utilities still win. */
+@layer base {
+  @media (pointer: coarse) {
+    input, textarea, select { font-size: 16px; }
+    [data-slot='button']:not(.absolute, .fixed, .sticky) { position: relative; }
+    [data-slot='button']::before { content: ''; position: absolute; inset: -8px; }
+  }
+}
 
 /* The content panel: full screen on a phone, a raised card beside the sidebar
    from md up. Pages size themselves to it with --shell-h. */

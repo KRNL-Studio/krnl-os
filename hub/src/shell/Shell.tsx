@@ -145,7 +145,7 @@ function AppSidebar({ data }: { data: WorkspaceData }) {
         >
           <Search className="size-3.5" aria-hidden />
           <span className="flex-1 text-left">Search or jump to…</span>
-          <Kbd>⌘K</Kbd>
+          <Kbd className="max-md:hidden">⌘K</Kbd>
         </button>
       </SidebarHeader>
 
