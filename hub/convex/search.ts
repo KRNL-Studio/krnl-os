@@ -45,13 +45,20 @@ export const all = query({
       out.push({ kind: 'issue', id: i._id, title: i.title, sub: `${p.key}-${i.number} · ${p.name}`, projectId: i.projectId });
     }
 
-    const docs = await ctx.db.query('docs').withSearchIndex('search_markdown', (s) => s.search('markdown', text).eq('workspaceId', workspaceId)).take(10);
+    // Docs match on their title as well as their text; the text index only knows the body.
+    const lower = text.toLowerCase();
+    const seen = new Set<string>();
+    const docRows = await ctx.db.query('docs').withIndex('by_workspaceId_and_projectId', (q2) => q2.eq('workspaceId', workspaceId)).take(500);
+    const docs = [
+      ...docRows.filter((d) => d.title.toLowerCase().includes(lower)).slice(0, 5),
+      ...(await ctx.db.query('docs').withSearchIndex('search_markdown', (s) => s.search('markdown', text).eq('workspaceId', workspaceId)).take(10)),
+    ];
     for (const d of docs) {
-      if (d.archived || !atLeast((await perms(d.projectId)).docs, 'view')) continue;
+      if (seen.has(d._id) || d.archived || !atLeast((await perms(d.projectId)).docs, 'view')) continue;
+      seen.add(d._id);
       out.push({ kind: 'doc', id: d._id, title: d.title, sub: d.projectId ? (await project(d.projectId)).name : 'Doc', projectId: d.projectId });
     }
 
-    const lower = text.toLowerCase();
     const boards = await ctx.db.query('boards').withIndex('by_workspaceId_and_projectId', (q2) => q2.eq('workspaceId', workspaceId)).take(500);
     for (const b of boards) {
       if (b.archived || !b.name.toLowerCase().includes(lower)) continue;
