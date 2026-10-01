@@ -78,3 +78,11 @@ move on its own.
 - [ ] Devices paired against dev hold keys for the dev deployment. Pair them
       again from **Agents, Connect a device**.
 - [ ] Run section 5 again against the production setup.
+
+## Which deployment is live
+
+atlas.krnl.studio talks to the **production** Convex deployment `disciplined-chipmunk-840`
+(project `atlas-hub`), not the dev one in `.env.local`. `npm run deploy` only pushes to dev, so
+ship the backend with `npx convex deploy` (needs `npx convex login`, or a deploy key in
+`CONVEX_DEPLOY_KEY`), then `vercel deploy --prod` for the site. Deploy the backend first when
+the site needs a new function.

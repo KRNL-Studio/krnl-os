@@ -63,7 +63,7 @@ import { CommandMenu } from './CommandMenu';
 import { NewProjectDialog } from './NewProjectDialog';
 import { InviteDialog } from './InviteDialog';
 import { Avatar } from './Avatar';
-import { prefetchFor } from '@/lib/prefetch';
+import { prefetchFor, prefetchRoute } from '@/lib/prefetch';
 
 export function Shell() {
   const { workspaceId } = useParams();
@@ -208,7 +208,7 @@ function NavItem({ to, icon: Icon, tone, label, badge }: { to: string; icon: typ
   const active = pathname === to || pathname.startsWith(to + '/');
   return (
     <SidebarMenuItem>
-      <SidebarMenuButton isActive={active} render={<NavLink to={to} />}>
+      <SidebarMenuButton isActive={active} render={<NavLink to={to} onPointerEnter={() => prefetchRoute(to)} onFocus={() => prefetchRoute(to)} />}>
         <Icon className={tone} aria-hidden />
         <span>{label}</span>
       </SidebarMenuButton>
@@ -255,7 +255,7 @@ function ProjectItem({
               <SidebarMenuSubItem key={t.key}>
                 <SidebarMenuSubButton
                   isActive={t.key === 'overview' ? pathname === root : pathname.startsWith(t.to)}
-                  render={<NavLink to={t.to} end={t.key === 'overview'} onPointerEnter={prefetchFor[t.key]} onFocus={prefetchFor[t.key]} />}
+                  render={<NavLink to={t.to} end={t.key === 'overview'} onPointerEnter={() => (prefetchFor[t.key] ?? prefetchRoute)(t.to)} onFocus={() => (prefetchFor[t.key] ?? prefetchRoute)(t.to)} />}
                 >
                   <t.icon className={t.tone} aria-hidden />
                   <span>{t.label}</span>

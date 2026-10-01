@@ -17,4 +17,15 @@ export function prefetchBoards() {
   void import('@/boards/BoardPage');
 }
 
-export const prefetchFor: Record<string, (() => void) | undefined> = { docs: prefetchDocs, boards: prefetchBoards };
+export const prefetchFor: Record<string, ((path?: string) => void) | undefined> = { docs: prefetchDocs, boards: prefetchBoards };
+
+/** Load the page a path will open, ahead of the click. Only the one page, never the lot. */
+export function prefetchRoute(path: string) {
+  const page = path.replace(/^\/w\/[^/]+\/?/, '').split('/')[0];
+  if (path === '/' || page === '' || page === 'inbox') void import('@/pages/Inbox');
+  else if (page === 'chat') void import('@/chat/ChatPage');
+  else if (page === 'my-issues') void import('@/issues/MyIssues');
+  else if (page === 'agents') void import('@/agents/AgentsPage');
+  else if (page === 'settings') void import('@/pages/Settings');
+  else if (page === 'p') void import('@/pages/Project');
+}

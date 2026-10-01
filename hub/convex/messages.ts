@@ -23,24 +23,33 @@ const item = v.object({
   names: v.record(v.string(), v.string()),
 });
 
+type Cache = { authors: Map<string, ReturnType<typeof authorOf>>; names: Map<string, Promise<string | null>> };
+const newCache = (): Cache => ({ authors: new Map(), names: new Map() });
+
 async function authorOf(ctx: QueryCtx, id: Id<'members'>) {
   const m = await ctx.db.get('members', id);
   const user = m?.userId ? await ctx.db.get('users', m.userId) : null;
   return { _id: id, name: m?.name ?? 'Someone', kind: m?.kind ?? ('human' as const), avatarUrl: user?.avatarUrl };
 }
 
-async function namesFor(ctx: QueryCtx, ids: string[]) {
+/** Everyone in a page is looked up once, however many messages they wrote or were mentioned in. */
+async function namesFor(ctx: QueryCtx, ids: string[], cache: Cache) {
   const out: Record<string, string> = {};
   for (const id of ids) {
-    const mid = ctx.db.normalizeId('members', id);
-    const m = mid ? await ctx.db.get('members', mid) : null;
-    if (m) out[id] = m.name;
+    if (!cache.names.has(id)) {
+      const mid = ctx.db.normalizeId('members', id);
+      cache.names.set(id, mid ? ctx.db.get('members', mid).then((m) => m?.name ?? null) : Promise.resolve(null));
+    }
+    const name = await cache.names.get(id)!;
+    if (name) out[id] = name;
   }
   return out;
 }
 
-async function enrich(ctx: QueryCtx, message: Doc<'messages'>) {
-  return { message, author: await authorOf(ctx, message.authorId), names: await namesFor(ctx, message.mentions) };
+async function enrich(ctx: QueryCtx, message: Doc<'messages'>, cache: Cache) {
+  let author = cache.authors.get(message.authorId);
+  if (!author) cache.authors.set(message.authorId, (author = authorOf(ctx, message.authorId)));
+  return { message, author: await author, names: await namesFor(ctx, message.mentions, cache) };
 }
 
 /** Read access to a channel for the signed-in user, or null. */
@@ -65,8 +74,9 @@ export const list = query({
       .withIndex('by_channelId_and_parentId', (q) => q.eq('channelId', channelId).eq('parentId', undefined))
       .order('desc')
       .paginate(paginationOpts);
+    const cache = newCache();
     const page = [];
-    for (const m of res.page) page.push(await enrich(ctx, m));
+    for (const m of res.page) page.push(await enrich(ctx, m, cache));
     return { ...res, page };
   },
 });
@@ -79,9 +89,10 @@ export const thread = query({
     const root = await ctx.db.get('messages', rootId);
     if (!root || !(await readable(ctx, root.channelId))) return null;
     const rows = await ctx.db.query('messages').withIndex('by_parentId', (q) => q.eq('parentId', rootId)).take(500);
+    const cache = newCache();
     const replies = [];
-    for (const m of rows) replies.push(await enrich(ctx, m));
-    return { root: await enrich(ctx, root), replies };
+    for (const m of rows) replies.push(await enrich(ctx, m, cache));
+    return { root: await enrich(ctx, root, cache), replies };
   },
 });
 
@@ -146,7 +157,9 @@ export async function post(ctx: MutationCtx, me: Doc<'members'>, a: PostArgs): P
     issueId: a.issueId,
     runId: a.runId,
   });
-  await ctx.db.patch('channels', channel._id, { lastMessageAt: now });
+  // The channel doc is read by every open workspace and channel view, so touching it on every
+  // message would wake them all. A minute of precision is plenty for "last active".
+  if (!channel.lastMessageAt || now - channel.lastMessageAt > 60_000) await ctx.db.patch('channels', channel._id, { lastMessageAt: now });
   if (root) await ctx.db.patch('messages', root._id, { replyCount: (root.replyCount ?? 0) + 1, lastReplyAt: now });
 
   const preview = plain(body, names);

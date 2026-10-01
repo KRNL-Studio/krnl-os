@@ -51,6 +51,31 @@ export const list = query({
   },
 });
 
+/** Just enough to @mention someone: no grants and no agent status, so it does not re-run on heartbeats. */
+export const mentionable = query({
+  args: { workspaceId: v.id('workspaces') },
+  returns: v.array(
+    v.object({ id: v.id('members'), name: v.string(), kind: v.union(v.literal('human'), v.literal('agent')), avatarUrl: v.optional(v.string()) }),
+  ),
+  handler: async (ctx, { workspaceId }) => {
+    const me = await memberOf(ctx, workspaceId);
+    if (!me) return [];
+    const out = [];
+    for (const kind of ['human', 'agent'] as const) {
+      const rows = await ctx.db
+        .query('members')
+        .withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', workspaceId).eq('kind', kind))
+        .take(500);
+      for (const m of rows) {
+        if (m.removed) continue;
+        const user = m.userId ? await ctx.db.get('users', m.userId) : null;
+        out.push({ id: m._id, name: m.name, kind, avatarUrl: user?.avatarUrl });
+      }
+    }
+    return out;
+  },
+});
+
 export const setRole = mutation({
   args: { memberId: v.id('members'), role: roleV },
   returns: v.null(),
