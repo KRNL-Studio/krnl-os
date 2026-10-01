@@ -82,7 +82,14 @@ move on its own.
 ## Which deployment is live
 
 atlas.krnl.studio talks to the **production** Convex deployment `disciplined-chipmunk-840`
-(project `atlas-hub`), not the dev one in `.env.local`. `npm run deploy` only pushes to dev, so
-ship the backend with `npx convex deploy` (needs `npx convex login`, or a deploy key in
-`CONVEX_DEPLOY_KEY`), then `vercel deploy --prod` for the site. Deploy the backend first when
-the site needs a new function.
+(project `atlas-hub`), not the dev one in `.env.local`.
+
+Ship with `npm run deploy` from `hub/`. It runs, in this order and stopping on the first failure:
+
+1. `npx convex deploy --yes`, the backend first, because the new site may call a new function.
+   It needs `npx convex login` (or `CONVEX_DEPLOY_KEY`) and `VERCEL_PROJECT_PRODUCTION_URL`
+   (the script sets it to `atlas.krnl.studio`), which `convex.json` uses to resolve the AuthKit
+   redirect URI; without it the deploy fails with "Cannot resolve template".
+2. `vercel deploy --prod --yes`, the site (run `vercel link --project atlas` once first).
+
+`npm run deploy:dev` pushes only to your dev deployment (`npx convex dev --once`).

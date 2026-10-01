@@ -11,8 +11,9 @@
     "preview": "vite preview",
     "format": "prettier --write .",
     "test": "vitest run",
-    "deploy": "npx convex dev --once && vercel deploy --prod",
-    "preview:design": "vite --config vite.preview.config.ts"
+    "deploy": "node scripts/deploy.mjs",
+    "preview:design": "vite --config vite.preview.config.ts",
+    "deploy:dev": "npx convex dev --once"
   },
   "dependencies": {
     "@base-ui/react": "^1.8.0",
