@@ -179,16 +179,17 @@ function Card({ p, i, tidy, narrow }: { p: Piece; i: number; tidy: boolean; narr
     <div
       className="absolute overflow-hidden"
       style={{
-        left: r.x,
-        top: r.y,
+        // Moves by transform, not left/top: animating those counts as layout shift.
+        left: 0,
+        top: 0,
         width: r.w,
         height: r.h,
-        transform: `rotate(${r.r ?? 0}deg)`,
+        transform: `translate(${r.x}px, ${r.y}px) rotate(${r.r ?? 0}deg)`,
         borderRadius: tidy ? 14 : 12,
         background: dark ? '#1c1a24' : '#fff',
         boxShadow: tidy ? '0 0 0 1px rgb(23 20 31 / 0.07), 0 1px 2px rgb(23 20 31 / 0.04)' : 'var(--shadow-win)',
         zIndex: tidy ? 1 : 2 + i,
-        transition: `left 0.9s var(--ease-out) ${i * 45}ms, top 0.9s var(--ease-out) ${i * 45}ms, width 0.9s var(--ease-out) ${i * 45}ms, height 0.9s var(--ease-out) ${i * 45}ms, transform 0.9s var(--ease-out) ${i * 45}ms, box-shadow 0.6s, background-color 0.4s, border-radius 0.6s`,
+        transition: `width 0.9s var(--ease-out) ${i * 45}ms, height 0.9s var(--ease-out) ${i * 45}ms, transform 0.9s var(--ease-out) ${i * 45}ms, box-shadow 0.6s, background-color 0.4s, border-radius 0.6s`,
       }}
     >
       <div className="absolute inset-0 transition-opacity duration-500" style={{ opacity: tidy ? 0 : 1, transitionDelay: tidy ? `${i * 45 + 120}ms` : `${i * 45 + 250}ms` }}>

@@ -128,7 +128,7 @@ function Hero() {
 
 function Section({ id, kicker, title, sub, tint, children }: { id: string; kicker: string; title: React.ReactNode; sub: string; tint?: boolean; children: React.ReactNode }) {
   return (
-    <section id={id} className={cn('relative scroll-mt-16 px-4 py-16 sm:px-6 sm:py-28', tint && 'bg-[var(--paper-2)]')}>
+    <section id={id} className={cn('l-defer relative scroll-mt-16 px-4 py-16 sm:px-6 sm:py-28', tint && 'bg-[var(--paper-2)]')}>
       <div className="mx-auto max-w-6xl">
         <Reveal className="mx-auto max-w-3xl text-center">
           <p className="l-kicker">{kicker}</p>
@@ -220,7 +220,7 @@ function OpenSource() {
 
 function FinalCta() {
   return (
-    <section className="px-4 py-16 sm:px-6 sm:py-28">
+    <section className="l-defer px-4 py-16 sm:px-6 sm:py-28">
       <Reveal className="relative isolate mx-auto max-w-6xl overflow-hidden rounded-[28px] bg-white px-6 py-14 text-center shadow-[var(--shadow-soft)] sm:py-24">
         <div aria-hidden className="pointer-events-none absolute inset-0 -z-10">
           <div className="l-dots absolute inset-0 [mask-image:radial-gradient(ellipse_60%_70%_at_50%_50%,#000_20%,transparent_75%)]" />
