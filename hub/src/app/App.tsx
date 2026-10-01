@@ -5,6 +5,7 @@ import { useAuth } from '@workos-inc/authkit-react';
 import { api } from '../../convex/_generated/api';
 import { SignIn } from '@/pages/SignIn';
 import { Loading } from '@/shell/Loading';
+import { prefetchRoute } from '@/lib/prefetch';
 import { takePendingCode } from '@/lib/pending';
 import { Landing } from '@/pages/Landing';
 
@@ -37,17 +38,10 @@ const markSession = (on: boolean) => {
   }
 };
 
-/** Warm the pages people open first once the app is idle, so the first click is instant. */
+/** Start the shell and the page this URL opens while the user row is ensured. */
 function warmRoutes() {
   void import('@/shell/Shell');
-  const run = () => {
-    void import('@/pages/Inbox');
-    void import('@/chat/ChatPage');
-    void import('@/pages/Project');
-    void import('@/issues/MyIssues');
-  };
-  if ('requestIdleCallback' in window) window.requestIdleCallback(run, { timeout: 3000 });
-  else setTimeout(run, 1500);
+  prefetchRoute(window.location.pathname);
 }
 
 function SignedOut() {
