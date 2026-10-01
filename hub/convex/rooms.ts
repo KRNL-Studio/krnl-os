@@ -173,14 +173,28 @@ export const enter = mutation({
       // Someone let back in comes back with what this code grants, not what they had.
       if (existing.removed) await ctx.db.patch('members', memberId, { removed: false, role: c.role });
     }
-    const grant = await ctx.db
-      .query('grants')
-      .withIndex('by_memberId_and_projectId', (q) => q.eq('memberId', memberId).eq('projectId', c.projectId))
-      .unique();
-    if (grant) await ctx.db.patch('grants', grant._id, { perms: widen(grant.perms, c.perms) });
-    else await ctx.db.insert('grants', { workspaceId: c.workspaceId, memberId, projectId: c.projectId, perms: c.perms });
+    // Owners and admins already reach everything; a member re-entering a code they already used
+    // gains nothing. Neither should burn one of the code's uses.
+    const elevated = !!existing && !existing.removed && (existing.role === 'owner' || existing.role === 'admin');
+    let used = !existing || !!existing.removed;
+    if (!elevated) {
+      const grant = await ctx.db
+        .query('grants')
+        .withIndex('by_memberId_and_projectId', (q) => q.eq('memberId', memberId).eq('projectId', c.projectId))
+        .unique();
+      if (grant) {
+        const wider = widen(grant.perms, c.perms);
+        if (JSON.stringify(wider) !== JSON.stringify(grant.perms)) {
+          await ctx.db.patch('grants', grant._id, { perms: wider });
+          used = true;
+        }
+      } else {
+        await ctx.db.insert('grants', { workspaceId: c.workspaceId, memberId, projectId: c.projectId, perms: c.perms });
+        used = true;
+      }
+    }
 
-    await ctx.db.patch('roomCodes', c._id, { uses: c.uses + 1 });
+    if (used) await ctx.db.patch('roomCodes', c._id, { uses: c.uses + 1 });
     await ctx.db.patch('users', user._id, { lastWorkspaceId: c.workspaceId });
     return { ok: true as const, workspaceId: c.workspaceId, projectId: c.projectId, name: project ? `${workspace.name} / ${project.name}` : workspace.name };
   },
