@@ -91,6 +91,10 @@ Ship with `npm run deploy` from `hub/`. It runs, in this order and stopping on t
    (the script sets it to `atlas.krnl.studio`) and targets `prod:disciplined-chipmunk-840` itself
    (override with `ATLAS_CONVEX_PROD`). `convex.json` uses `VERCEL_PROJECT_PRODUCTION_URL` to resolve the AuthKit
    redirect URI; without it the deploy fails with "Cannot resolve template".
-2. `vercel deploy --prod --yes`, the site (run `vercel link --project atlas` once first).
+2. `vercel deploy --prod --yes`, the site (run `vercel link --project atlas` once first; `npm run deploy` refuses to run without that link, because `vercel deploy` would otherwise create a stray project).
 
 `npm run deploy:dev` pushes only to your dev deployment (`npx convex dev --once`).
+
+Old tabs: a tab opened before a deploy asks for hashed files the new deployment no longer has. The
+app reloads itself once when a chunk fails to load (`src/lib/chunkReload.ts`). Vercel's Skew Protection
+(project settings) would keep serving old files to old tabs; turn it on if the plan allows.

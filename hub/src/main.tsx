@@ -1,4 +1,5 @@
 import { createRoot } from 'react-dom/client';
+import { installChunkReload, reloadForUpdate } from '@/lib/chunkReload';
 import { hasSession } from '@/lib/session';
 import { Landing } from '@/pages/Landing';
 import './index.css';
@@ -6,6 +7,7 @@ import './index.css';
 // A visitor at "/" with no session gets the landing page and nothing else: no auth client, no
 // Convex, no router. Everything else (and anyone who was signed in) loads the app, which is a
 // separate chunk. The landing page's own links are plain <a href>s, so signing in is a full load.
+installChunkReload();
 const root = document.getElementById('root')!;
 if (window.location.pathname === '/' && !hasSession()) {
   createRoot(root).render(<Landing />);
@@ -20,5 +22,5 @@ if (window.location.pathname === '/' && !hasSession()) {
   document.addEventListener('pointerover', warm, { passive: true });
   document.addEventListener('focusin', warm);
 } else {
-  void import('./boot').then((m) => m.boot());
+  import('./boot').then((m) => m.boot(), () => void reloadForUpdate());
 }
