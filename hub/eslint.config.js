@@ -18,7 +18,7 @@ export default defineConfig([
       'vite.config.ts',
       'vite.preview.config.ts',
       'vitest.config.ts',
-      'tests/setup.ts',
+      'tests/**',
     ],
   },
   {

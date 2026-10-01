@@ -13,7 +13,7 @@ import type * as agents from "../agents.js";
 import type * as boards from "../boards.js";
 import type * as channels from "../channels.js";
 import type * as docs from "../docs.js";
-import type * as docsNode from "../docsNode.js";
+import type * as history from "../history.js";
 import type * as http from "../http.js";
 import type * as importer from "../importer.js";
 import type * as inbox from "../inbox.js";
@@ -49,7 +49,7 @@ declare const fullApi: ApiFromModules<{
   boards: typeof boards;
   channels: typeof channels;
   docs: typeof docs;
-  docsNode: typeof docsNode;
+  history: typeof history;
   http: typeof http;
   importer: typeof importer;
   inbox: typeof inbox;

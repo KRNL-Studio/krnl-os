@@ -87,6 +87,29 @@ them. The runner only starts `claude` or `codex` (or command lines you write
 in `~/.atlas/agent.json`), only inside the folders listed there, and never
 through a shell.
 
+## History
+
+**History** (in the sidebar) is your own Claude Code and Codex conversations, searchable
+and private to you: not visible to anyone else in any workspace, and not shared.
+After connecting a device, import from that machine:
+
+```sh
+node ~/.atlas/atlas-history.mjs import              # new lines since the last run
+node ~/.atlas/atlas-history.mjs import --limit 20   # the 20 most recent files
+node ~/.atlas/atlas-history.mjs import --dry-run    # parse only, send nothing
+```
+
+It reads `~/.claude/projects/**/*.jsonl` and `~/.codex/sessions/**/*.jsonl` line by
+line and keeps only what you and the assistant said. Tool calls and output,
+thinking, files, helper-agent chatter and anything over 16 MiB on one line are
+dropped; API keys, tokens, JWTs, private keys and `password=` values are replaced
+with `[redacted]` before upload. Progress is saved per file in
+`~/.atlas/history-state.json`, so a re-run sends only new lines (`--full` starts
+over). The device key stands for the person who made it, and that person owns the
+history. Agents on that key can search it with `atlas_search_history` and
+`atlas_history_session`, but those tools are not offered to runs started from chat,
+since someone else may have asked for the run.
+
 ## What is where
 
 ```

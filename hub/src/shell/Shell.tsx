@@ -9,6 +9,7 @@ import {
   CircleDot,
   FileText,
   Hash,
+  History,
   Inbox as InboxIcon,
   KeyRound,
   LayoutDashboard,
@@ -156,6 +157,7 @@ function AppSidebar({ data }: { data: WorkspaceData }) {
               <NavItem to={`${base}/my-issues`} icon={CircleDot} tone="text-room-issues!" label="My issues" />
               {general && <NavItem to={`${base}/chat/${general._id}`} icon={Hash} tone="text-room-chat!" label="general" />}
               {atLeast(data.perms.agents, 'view') && <NavItem to={`${base}/agents`} icon={Bot} tone="text-room-agents!" label="Agents" />}
+              <NavItem to={`${base}/history`} icon={History} tone="text-room-docs!" label="History" />
             </SidebarMenu>
           </SidebarGroupContent>
         </SidebarGroup>

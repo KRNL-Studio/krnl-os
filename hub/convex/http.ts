@@ -66,6 +66,37 @@ http.route({
 });
 
 /**
+ * Import history: POST /api/history { sessions: [...] } with the same device key.
+ * The CLI (atlas-history.mjs) sends compact messages; see history.ts.
+ */
+http.route({
+  path: '/api/history',
+  method: 'POST',
+  handler: httpAction(async (ctx, req) => {
+    const token = /^Bearer\s+(\S+)$/i.exec(req.headers.get('authorization') ?? '')?.[1];
+    if (!token) return json({ error: { code: 'unauthorized', message: 'Send the key as "Authorization: Bearer <key>"' } }, 401);
+    let body: { sessions?: unknown };
+    try {
+      body = ((await req.json()) ?? {}) as typeof body;
+    } catch {
+      return json({ error: { code: 'bad_request', message: 'Body must be JSON' } }, 400);
+    }
+    if (!Array.isArray(body.sessions)) return json({ error: { code: 'bad_request', message: 'Send { sessions: [...] }' } }, 400);
+    try {
+      const result = await ctx.runMutation(internal.history.ingestWithKey, { tokenHash: await sha256(token), sessions: body.sessions });
+      return json({ result });
+    } catch (e) {
+      if (e instanceof ConvexError) {
+        const d = e.data as { code?: string; message?: string };
+        return json({ error: { code: d.code ?? 'error', message: d.message ?? 'Failed' } }, STATUS[d.code ?? ''] ?? 400);
+      }
+      // A malformed batch fails validation before it reaches the mutation body.
+      return json({ error: { code: 'bad_request', message: e instanceof Error ? e.message.split('\n')[0].slice(0, 300) : 'Bad batch' } }, 400);
+    }
+  }),
+});
+
+/**
  * Connect a device: POST /api/pair { code, device, found }
  * Trades the one-time code from Agents → Connect a device for the device's key.
  */
