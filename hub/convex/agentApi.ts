@@ -381,10 +381,17 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const project = await projectFor(ctx, me, str(a, 'project'));
     const limit = Math.min(100, Math.max(1, Number(a.limit) || 30));
     const since = str(a, 'since') ? Date.parse(str(a, 'since')!) || Number(a.since) || 0 : 0;
-    const channels = await ctx.db
-      .query('channels')
-      .withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', me.workspaceId).eq('projectId', project?._id))
-      .take(100);
+    // With no project named, read everywhere: the workspace's own channels and every project the agent can see.
+    const scopes: (Id<'projects'> | undefined)[] = [project?._id];
+    if (!project) {
+      const visible = await visibleProjectIds(ctx, me);
+      const all = await ctx.db.query('projects').withIndex('by_workspaceId_and_order', (q) => q.eq('workspaceId', me.workspaceId)).take(200);
+      for (const p of all) if (p.status !== 'archived' && (visible === 'all' || visible.has(p._id))) scopes.push(p._id);
+    }
+    const channels = [];
+    for (const projectId of scopes) {
+      channels.push(...(await ctx.db.query('channels').withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', me.workspaceId).eq('projectId', projectId)).take(100)));
+    }
     const out = [];
     for (const c of channels) {
       if (!atLeast((await permsFor(ctx, me, c.projectId)).chat, 'view')) continue;

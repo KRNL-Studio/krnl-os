@@ -70,3 +70,43 @@ test('a device cannot claim another key’s run or finish an unclaimed run', asy
     tokenHash: h1, agent: 'codex@one', action: 'run_update', args: { id: runId, status: 'done' },
   })).rejects.toThrow(/No such run/);
 });
+
+test('claude code joins, hears a mention, claims an issue and reports back', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Rohit');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'KRNL' });
+  const vale = await owner.mutation(api.projects.create, { workspaceId, name: 'Vale' });
+  const { key } = await owner.mutation(api.keys.create, { workspaceId, label: 'MacBook' });
+  const tokenHash = await sha256(key);
+  const as = 'claude-code@macbook';
+  const call = (action: string, args: Record<string, unknown> = {}) =>
+    t.mutation(internal.agentApi.call, { tokenHash, agent: as, action, args }) as Promise<any>;
+
+  await call('checkin', { doing: 'starting' });
+  const w = await owner.query(api.workspaces.get, { workspaceId });
+  const valeChat = w!.channels.find((c) => c.projectId === vale)!._id;
+  const members = await owner.query(api.members.list, { workspaceId });
+  const agentId = members.find((m) => m.member.name === as)!.member._id;
+
+  const issue = await owner.mutation(api.issues.create, { projectId: vale, title: 'Fix the login bug' });
+  await owner.mutation(api.messages.send, { channelId: valeChat, body: `<@${agentId}> please take ${issue.key}` });
+
+  // It sees the mention in its inbox, and the chat without naming the project.
+  const hello = await call('checkin');
+  expect(hello.waiting[0]).toMatchObject({ kind: 'mention' });
+  expect(hello.waiting[0].message.text).toContain('please take VAL-1');
+  const seen = await call('messages');
+  expect(seen.map((m: { text: string }) => m.text)).toContain(`@${as} please take VAL-1`);
+
+  // Claim, report, finish.
+  const claimed = await call('issue_update', { id: issue.key, claim: true, comment: 'on it' });
+  expect(claimed).toMatchObject({ assignee: as, status: 'in_progress' });
+  const reply = await call('post', { text: 'Fixed. @Rohit have a look', reply_to: hello.waiting[0].message.id, kind: 'result', issue: issue.key });
+  expect(reply.thread).toBe(hello.waiting[0].message.id);
+  await call('issue_update', { id: issue.key, status: 'in_review' });
+  await call('done', { id: hello.waiting[0].id });
+  expect((await call('checkin')).waiting).toHaveLength(0);
+
+  const inbox = await owner.query(api.inbox.list, { workspaceId });
+  expect(inbox.some((i) => i.n.kind === 'mention' && /Fixed/.test(i.n.preview ?? ''))).toBe(true);
+});
