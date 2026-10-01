@@ -1,14 +1,32 @@
 import { Component, ReactNode } from 'react';
+import { isChunkError, reloadForUpdate } from '@/lib/chunkReload';
 
 // NOTE: Once you get WorkOS working you can simplify this error boundary
 // or remove it entirely.
-export class ErrorBoundary extends Component<{ children: ReactNode }, { error: ReactNode | null }> {
+export class ErrorBoundary extends Component<{ children: ReactNode }, { error: ReactNode | null; chunk?: boolean }> {
   constructor(props: { children: ReactNode }) {
     super(props);
     this.state = { error: null };
   }
 
   static getDerivedStateFromError(error: unknown) {
+    if (isChunkError(error)) {
+      // A deploy replaced the files this tab was built against: reload once, and say so.
+      const reloading = reloadForUpdate();
+      return {
+        error: (
+          <div className="flex flex-col items-start gap-3">
+            <p className="font-medium">{reloading ? 'Atlas was updated. Reloading…' : 'Atlas was updated.'}</p>
+            {!reloading && (
+              <button type="button" className="rounded-md border px-3 py-1.5 text-sm" onClick={() => window.location.reload()}>
+                Reload the page
+              </button>
+            )}
+          </div>
+        ),
+        chunk: true,
+      };
+    }
     const errorText = '' + (error as any).toString();
     if (errorText.includes('@workos-inc/authkit-react') && errorText.includes('clientId')) {
       return {
@@ -48,8 +66,8 @@ export class ErrorBoundary extends Component<{ children: ReactNode }, { error: R
   render() {
     if (this.state.error !== null) {
       return (
-        <div className="bg-red-500/20 border border-red-500/50 p-8 flex flex-col gap-4 container mx-auto">
-          <h1 className="text-xl font-bold">Caught an error while rendering:</h1>
+        <div className={this.state.chunk ? 'flex min-h-dvh items-center justify-center p-8' : 'bg-red-500/20 border border-red-500/50 p-8 flex flex-col gap-4 container mx-auto'}>
+          {!this.state.chunk && <h1 className="text-xl font-bold">Caught an error while rendering:</h1>}
           {this.state.error}
         </div>
       );
