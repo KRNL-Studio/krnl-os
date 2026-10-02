@@ -219,7 +219,37 @@ const answers: Record<string, (a: Any) => Any> = {
   ],
   'search:all': (a) => (a.q ? [{ kind: 'issue', id: 'i38', title: 'VAL-38 Stripe webhook retries', sub: 'Vale', projectId: 'p_vale' }] : []),
   'inbox:markRead': () => null,
+  'history:map': () => historySessions,
+  'historyWeb:mapItemsAll': () => historyItems,
+  'history:messages': ({ sessionId }: Any) => {
+    const s = historySessions.find((x) => x.id === sessionId);
+    if (!s) return null;
+    return { session: { ...s, _id: s.id, heading: undefined, summary: 'Worked through the options, compared the two approaches and settled on the smaller change. Left the migration for later.', messageCount: s.messages, conf: { kind: 0.9, outcome: 0.55, topic: 0.82 }, startedAt: s.endedAt - 3600000, branch: 'main' }, parent: null, children: [], from: 0, messages: [], items: historyItems.filter((i) => i.session === sessionId).map((i) => ({ type: i.type, seq: i.seq, text: i.text, state: i.state, flagged: i.flagged })) };
+  },
 };
+
+
+// ---- History: a sample shaped like a real one (15 projects, ~140 sessions, ~1.2k decisions and open items).
+const hRand = (() => { let a = 7; return () => { a = (a * 1664525 + 1013904223) % 4294967296; return a / 4294967296; }; })();
+const HP: [string, number][] = [['General', 44], ['ResumeGuru-Website', 29], ['rohit_brain', 16], ['marketing-os', 13], ['krnl-studio', 10], ['careerbubble', 6], ['krnl-os', 6], ['rog-control', 3], ['rohit-krnl-studio', 3], ['staffio', 3], ['krnl', 2], ['atlas', 1], ['smg-field-sales', 1], ['after-dark', 1]];
+const TOPICS = ['Pricing page copy', 'Stripe webhooks', 'Onboarding emails', 'Resume templates', 'SEO audit', 'Deploy pipeline', 'Design tokens', 'Auth and sessions', 'Search ranking', 'Invoice export', 'Agent runner', 'Landing performance'];
+const KINDS = ['build', 'debug', 'research', 'plan', 'review'];
+const OUTCOMES = ['shipped', 'abandoned', 'blocked', 'explored'];
+const WORDS = ['ship the', 'move to', 'drop the', 'use the', 'rename the', 'cache the', 'split the', 'defer the', 'fix the', 'keep the'];
+const THINGS = ['signup flow', 'pricing table', 'webhook retries', 'resume parser', 'token scale', 'queue worker', 'sitemap', 'billing page', 'search index', 'agent hooks', 'cron job', 'hero section'];
+export const historySessions: Any[] = [];
+export const historyItems: Any[] = [];
+HP.forEach(([project, n], pi) => {
+  const topics = TOPICS.slice(pi % 5, (pi % 5) + Math.max(1, Math.min(6, Math.ceil(n / 5))));
+  for (let i = 0; i < n; i++) {
+    const id = `ses_${pi}_${i}`;
+    const topic = topics[Math.floor(hRand() * topics.length)];
+    const thing = THINGS[Math.floor(hRand() * THINGS.length)];
+    historySessions.push({ id, title: `${WORDS[Math.floor(hRand() * WORDS.length)]} ${thing} (${project} #${i + 1})`, project, source: hRand() > 0.3 ? 'claude' : 'codex', topic: hRand() > 0.08 ? topic : undefined, kind: KINDS[Math.floor(hRand() * KINDS.length)], outcome: OUTCOMES[Math.floor(hRand() * OUTCOMES.length)], flagged: hRand() > 0.9, endedAt: Date.now() - Math.floor(hRand() * 90) * 86400000, messages: 2 + Math.floor(hRand() * 120) });
+    const k = Math.floor(hRand() * 14);
+    for (let j = 0; j < k; j++) historyItems.push({ id: `${id}_i${j}`, session: id, type: hRand() > 0.45 ? 'decision' : 'open', seq: j * 3 + 1, text: `${WORDS[Math.floor(hRand() * WORDS.length)]} ${THINGS[Math.floor(hRand() * THINGS.length)]} before the next release`, state: hRand() > 0.85 ? 'resolved' : undefined, flagged: hRand() > 0.93 });
+  }
+});
 
 export function answer(name: string, args: Any) {
   const f = answers[name];

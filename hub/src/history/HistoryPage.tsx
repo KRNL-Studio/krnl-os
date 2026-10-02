@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { usePaginatedQuery, useQuery } from 'convex/react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router';
 import { format, formatDistanceToNowStrict } from 'date-fns';
-import { ArrowLeft, ChevronDown, ChevronUp, CircleAlert, Network, Search } from 'lucide-react';
+import { ArrowLeft, ChevronDown, ChevronUp, CircleAlert, Network, Search, Upload } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Badge } from '@/components/ui/badge';
@@ -14,6 +14,7 @@ import { Empty, PageHeader } from '@/shell/PageHeader';
 import { cn } from '@/lib/utils';
 
 const PAGE = 60;
+const ImportDialog = lazy(() => import('./import/ImportDialog').then((m) => ({ default: m.ImportDialog })));
 
 /** Your own Claude Code, Codex and chat-export history: search it, then open the passage in context. */
 export function HistoryPage() {
@@ -65,6 +66,7 @@ function Browse({ base }: { base: string }) {
   const [auto, setAuto] = useState(false);
   const q = useDebounced(text.trim(), 120);
   const navigate = useNavigate();
+  const [importing, setImporting] = useState(false);
   const projects = useQuery(api.history.projects);
   const facets = useQuery(api.history.facets, { project: f.project || undefined });
   const filter = { project: f.project || undefined, kind: f.kind || undefined, outcome: f.outcome || undefined, topic: f.topic || undefined };
@@ -77,11 +79,13 @@ function Browse({ base }: { base: string }) {
   return (
     <>
       <PageHeader title="History">
+        <Button variant="ghost" size="sm" onClick={() => setImporting(true)}><Upload /> <span className="hidden sm:inline">Import from claude.ai / ChatGPT</span><span className="sm:hidden">Import</span></Button>
         <Button variant="ghost" size="sm" render={<Link to={`${base}/map`} />}><Network /> <span className="hidden sm:inline">Map</span></Button>
       </PageHeader>
+      {importing && <Suspense fallback={null}><ImportDialog open onOpenChange={setImporting} base={base} /></Suspense>}
       <div className="mx-auto w-full max-w-3xl px-4 py-5">
         {empty ? (
-          <Empty title="No history yet">Run the importer on your computer. It sends only what you and the assistant said, strips secrets first, and only you can see it. See the History section of the README.</Empty>
+          <Empty title="No history yet" action={<Button onClick={() => setImporting(true)}><Upload /> Import from claude.ai / ChatGPT</Button>}>Upload an account export here, or run the importer on your computer for Claude Code and Codex. Only what you and the assistant said is kept, secrets are stripped first, and only you can see it.</Empty>
         ) : (
           <>
             <div className="relative">
