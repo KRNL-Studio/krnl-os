@@ -8,7 +8,7 @@
  *   node atlas-history.mjs import --dry-run  # parse only; print what would go
  *   node atlas-history.mjs import --source codex --since 2026-09-01 --full
  *   node atlas-history.mjs import --file ~/Downloads/data-export.zip   # claude.ai or ChatGPT export
- *   node atlas-history.mjs watch             # keep importing as new lines arrive
+ *   node atlas-history.mjs watch             # keep importing as new lines arrive, and label sessions once they have been quiet 10 minutes
  *   node atlas-history.mjs reproject         # group worktrees under their repo, for data imported earlier
  *   node atlas-history.mjs label             # summaries (your Claude) and labels (Jev); see atlas-history-label.mjs
  *
@@ -24,6 +24,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
+import { spawnSync } from 'node:child_process';
 
 const TEXT_MAX = 8000;
 const LINE_MAX = 16 * 1024 * 1024; // a longer line is a pasted blob or tool dump; skip it
@@ -422,7 +423,7 @@ export async function reproject({ cfg, sources, concurrency = 4, dirs = {}, log 
       stat.sessions++;
       stat.projects.add(project);
       for (let from = 0, r; from !== null; from = r.next) {
-        r = await call(cfg, 'reproject', { reproject: { source, id: found.id, project, fromSeq: from } });
+        r = await api(cfg, 'reproject', { reproject: { source, id: found.id, project, fromSeq: from } });
         if (r.changed) stat.changed++;
       }
     }
@@ -431,7 +432,7 @@ export async function reproject({ cfg, sources, concurrency = 4, dirs = {}, log 
   return stat;
 }
 
-async function call(cfg, op, body) {
+export async function api(cfg, op, body) {
   const res = await fetch(`${cfg.url}/api/history`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${cfg.key}` }, body: JSON.stringify({ op, ...body }), signal: AbortSignal.timeout(120_000) });
   const data = await res.json().catch(() => ({}));
   if (!res.ok || data.error) throw new Error(data.error?.message || `HTTP ${res.status}`);
@@ -556,12 +557,7 @@ async function labelCommand() {
   const cfg = config();
   if (!cfg.url || !cfg.key) throw new Error('Not configured: set ATLAS_URL and ATLAS_KEY, or pair this device first.');
   const L = await import('./atlas-history-label.mjs');
-  const call = async (op, body) => {
-    const res = await fetch(`${cfg.url}/api/history`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${cfg.key}` }, body: JSON.stringify({ op, ...body }), signal: AbortSignal.timeout(120_000) });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok || data.error) throw new Error(data.error?.message || `HTTP ${res.status}`);
-    return data.result;
-  };
+  const call = (op, body) => api(cfg, op, body);
   const limit = Number(opt('limit')) || 1e9;
   const jevKey = process.env.TYPESAFE_API_KEY || config().typesafeKey;
   const t0 = Date.now();
@@ -592,7 +588,7 @@ async function main() {
     return void (await reproject({ cfg, sources: opt('source') ? [opt('source')] : Object.keys(ADAPTERS), dirs: opt('dir') && opt('source') ? { [opt('source')]: opt('dir') } : {} }));
   }
   if (cmd !== 'import' && cmd !== 'watch') {
-    console.log('usage: atlas-history.mjs import [--file export.zip] [--source claude|codex] [--limit N] [--since YYYY-MM-DD] [--full] [--dry-run]\n       atlas-history.mjs watch [--every 30]\n       atlas-history.mjs reproject   # re-derive projects of already imported sessions from their folders\n       atlas-history.mjs label [--limit N] [--no-write] [--no-jev] [--model haiku]');
+    console.log('usage: atlas-history.mjs import [--file export.zip] [--source claude|codex] [--limit N] [--since YYYY-MM-DD] [--full] [--dry-run]\n       atlas-history.mjs watch [--every 30] [--idle 10] [--no-label]\n       atlas-history.mjs reproject   # re-derive projects of already imported sessions from their folders\n       atlas-history.mjs label [--limit N] [--no-write] [--no-jev] [--model haiku]');
     process.exit(cmd ? 1 : 0);
   }
   const dry = flag('dry-run');
@@ -619,16 +615,47 @@ async function main() {
   }
   // watch: a pass over the files every few seconds; unchanged files cost one stat each.
   const every = (Number(opt('every')) || 30) * 1000;
-  console.log(`Watching Claude Code and Codex history, every ${every / 1000}s. Ctrl-C to stop.`);
+  const stamp = () => new Date().toLocaleTimeString();
+  const labelling = !flag('no-label') && claudeHere();
+  console.log(`Watching Claude Code and Codex history, every ${every / 1000}s${labelling ? `; labelling sessions after ${Number(opt('idle')) || 10} quiet minutes` : ''}. Ctrl-C to stop.`);
+  let L;
+  let busy = false;
+  let nextLabel = Date.now() + 60_000;
+  let strikes = 0;
+  const fails = new Map();
+  const labelRound = async () => {
+    busy = true;
+    try {
+      L ||= await import('./atlas-history-label.mjs');
+      const skip = new Set([...fails].filter(([, n]) => n >= 3).map(([id]) => id)); // a session that keeps failing is left alone
+      const r = await L.labelRound({ call: (op, body) => api(cfg, op, body), jevKey: process.env.TYPESAFE_API_KEY || cfg.typesafeKey, idleMs: (Number(opt('idle')) || 10) * 60_000, model: opt('model') || 'haiku', skip });
+      for (const id of r.failedIds) fails.set(id, (fails.get(id) || 0) + 1);
+      if (r.done || r.failed || r.judged) console.log(`${stamp()}  ${L.roundLine(r)}`);
+      strikes = r.failed && !r.done ? strikes + 1 : 0;
+    } catch (e) {
+      strikes++;
+      console.error(`${stamp()}  labelling failed: ${e.message}`);
+    } finally {
+      // Quiet: look again in 2 minutes. After errors, back off (4, 8, ... up to 60 minutes).
+      nextLabel = Date.now() + (strikes ? Math.min(60, 2 ** (strikes + 1)) : 2) * 60_000;
+      busy = false;
+    }
+  };
   for (;;) {
     try {
       const t = await once();
-      if (t.messages) console.log(`${new Date().toLocaleTimeString()}  sent ${t.messages} messages from ${t.sessions} sessions`);
+      if (t.messages) console.log(`${stamp()}  sent ${t.messages} messages from ${t.sessions} sessions`);
     } catch (e) {
-      console.error(`${new Date().toLocaleTimeString()}  ${e.message} (will retry)`);
+      console.error(`${stamp()}  ${e.message} (will retry)`);
     }
+    if (labelling && !busy && Date.now() >= nextLabel) void labelRound();
     await new Promise((r) => setTimeout(r, every));
   }
+}
+
+/** Is Claude Code here, to write summaries with? */
+function claudeHere() {
+  return spawnSync('claude', ['--version'], { stdio: 'ignore' }).status === 0;
 }
 
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(new URL(import.meta.url).pathname)) {

@@ -240,3 +240,21 @@ test('clustering regroups a project, gives headings, and sends the sessions back
   expect(rows.map((r) => [r.title, r.topic]).sort()).toEqual([['Fixed the invoice tax line', 'Billing Fixes'], ['Second', 'Billing Fixes']]);
   expect((await rohit.query(api.history.search, { q: 'tax line' })).sessions.map((s) => s.title)).toEqual(['Fixed the invoice tax line']);
 });
+
+test('quiet-time labelling: sessions still being written are not offered to the writer', async () => {
+  const { t, send, tokenHash } = await world();
+  const now = Date.now();
+  await send([
+    session({ id: 'old', startedAt: now - 3_600_000, messages: [msg('user', 'old chat', now - 3_600_000), msg('assistant', 'reply', now - 3_599_000)] }),
+    session({ id: 'live', startedAt: now - 30_000, messages: [msg('user', 'live chat', now - 30_000), msg('assistant', 'reply', now - 20_000)] }),
+  ]);
+  expect((await op(t, tokenHash, 'pending_write', { idleMs: 600_000 })).sessions.map((s: { id: string }) => s.id)).toEqual(['old']);
+  expect((await op(t, tokenHash, 'pending_write')).sessions.map((s: { id: string }) => s.id).sort()).toEqual(['live', 'old']);
+  await op(t, tokenHash, 'written', { written: [{ source: 'claude', id: 'old', count: 2, summary: 's', topic: 'T', items: [{ type: 'decision', seq: 0, text: 'x' }] }] });
+  const cross = await op(t, tokenHash, 'crosscheck');
+  expect(cross.items).toEqual([]); // not judged yet
+  await op(t, tokenHash, 'judged', { judged: [{ source: 'claude', id: 'old', kind: 'other', outcome: 'unclear', topic: 'T', conf: { kind: 1, outcome: 1, topic: 1 }, items: [] }] });
+  const after = await op(t, tokenHash, 'crosscheck');
+  expect(after.items[0].created).toBeGreaterThan(0);
+  expect(after.sessions[0].judged).toBeGreaterThan(0);
+});

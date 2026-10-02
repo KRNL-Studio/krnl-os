@@ -76,7 +76,7 @@ http.route({
   handler: httpAction(async (ctx, req) => {
     const token = /^Bearer\s+(\S+)$/i.exec(req.headers.get('authorization') ?? '')?.[1];
     if (!token) return json({ error: { code: 'unauthorized', message: 'Send the key as "Authorization: Bearer <key>"' } }, 401);
-    let body: { op?: string; sessions?: unknown; limit?: number; written?: unknown; judged?: unknown; states?: unknown; reproject?: unknown; retopic?: unknown };
+    let body: { op?: string; sessions?: unknown; limit?: number; idleMs?: number; written?: unknown; judged?: unknown; states?: unknown; reproject?: unknown; retopic?: unknown };
     try {
       body = ((await req.json()) ?? {}) as typeof body;
     } catch {
@@ -90,7 +90,7 @@ http.route({
       const result =
         op === 'ingest'
           ? await ctx.runMutation(internal.history.ingestWithKey, { tokenHash, sessions: body.sessions as never })
-          : await ctx.runMutation(internal.history.labelOp, { tokenHash, op, limit: body.limit, written: body.written as never, judged: body.judged as never, states: body.states as never, reproject: body.reproject as never, retopic: body.retopic as never });
+          : await ctx.runMutation(internal.history.labelOp, { tokenHash, op, limit: body.limit, idleMs: body.idleMs, written: body.written as never, judged: body.judged as never, states: body.states as never, reproject: body.reproject as never, retopic: body.retopic as never });
       return json({ result });
     } catch (e) {
       if (e instanceof ConvexError) {

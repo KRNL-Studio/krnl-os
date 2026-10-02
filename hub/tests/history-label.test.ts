@@ -2,7 +2,7 @@
 // The label pipeline with invented sessions, a fake Claude and a fake Jev.
 import { expect, test } from 'vitest';
 // @ts-expect-error plain JS module served to users
-import { MARK, canonicalTopics, clusterPhase, clusterPrompt, parseCluster, crossPhase, judgePhase, judgeQuestions, parseWriter, writePhase, writerPrompt } from '../public/agent/atlas-history-label.mjs';
+import { MARK, labelRound, roundLine, canonicalTopics, clusterPhase, clusterPrompt, parseCluster, crossPhase, judgePhase, judgeQuestions, parseWriter, writePhase, writerPrompt } from '../public/agent/atlas-history-label.mjs';
 
 const session = (id: string, over = {}) => ({ source: 'claude', id, project: 'shop', title: `Session ${id}`, count: 6, messages: [{ seq: 0, role: 'user', text: 'Checkout hangs on coupons' }, { seq: 1, role: 'assistant', text: 'The coupon lookup retries forever.' }, { seq: 5, role: 'assistant', text: 'Fixed by capping retries.' }], ...over });
 
@@ -112,4 +112,48 @@ test('topics: a project\'s sessions are grouped together, settled ones keep thei
   expect(by.c.topic).toBe('Checkout Styling');
   expect(by.d.topic).toBe('Miscellaneous'); // the model left it out
   expect(by.t.topic).toBe('Only One'); // too small to group: unchanged
+});
+
+test('a watcher round labels only what is idle, new or grown; nothing else is touched or paid for', async () => {
+  const seen: { op: string; idleMs?: number }[] = [];
+  let pending = [session('a'), session('b')];
+  let judgePending = false;
+  const call = async (op: string, body: any) => {
+    seen.push({ op, idleMs: body.idleMs });
+    if (op === 'pending_write') return { sessions: pending, topics: {} };
+    if (op === 'written') { pending = pending.filter((p) => !body.written.some((w: { id: string }) => w.id === p.id)); judgePending = true; return; }
+    if (op === 'pending_cluster') return {};
+    if (op === 'pending_judge') return judgePending ? ((judgePending = false), { sessions: [{ ...session('a'), summary: 's', topic: 'T', opening: 'o', ending: 'e', items: [] }], topics: { shop: { T: 1 } } }) : { sessions: [], topics: {} };
+    if (op === 'crosscheck') return { items: [], sessions: [] };
+    return;
+  };
+  const run = async () => ({ text: '{"summary":"s","topic":"T","decisions":[],"open":[]}', usd: 0.002, tokens: 800, ms: 3000 });
+  const jev = { stats: { calls: 0, input: 0, output: 0, ms: 0 }, ask: async () => { jev.stats.calls++; jev.stats.input += 500; jev.stats.output += 100; jev.stats.ms += 400; return { kind: { choice: 'bug fix', confidence: 1 }, outcome: { choice: 'shipped', confidence: 1 }, topic: { choice: 'T', confidence: 1 } }; } };
+
+  const r = await labelRound({ call, jevKey: 'k', jev, idleMs: 600_000, run, skip: new Set(['b']) });
+  expect(seen.find((x) => x.op === 'pending_write')!.idleMs).toBe(600_000); // sessions still active are left for later
+  expect(r).toMatchObject({ done: 1, failed: 0, judged: 1 }); // 'b' was skipped for failing repeatedly
+  expect(roundLine(r)).toMatch(/labelled 1 new or grown sessions: Claude 3s 800 tokens.*Jev 1 calls 600 tokens 400 ms each, 1 judged/);
+
+  // With nothing pending the round costs no Claude or Jev calls at all.
+  pending = [];
+  const idle = await labelRound({ call, jevKey: 'k', jev, idleMs: 600_000, run });
+  expect(idle).toMatchObject({ done: 0, judged: 0 });
+  expect(jev.stats.calls).toBe(1);
+});
+
+test('the cross-check in a round only compares what is fresh', async () => {
+  const items = [
+    { id: 'd1', created: 100, session: 's1', type: 'decision', project: 'shop', topic: 'T', at: 1, text: 'Retry coupon lookups forever', conf: 0.9 },
+    { id: 'd2', created: 200, session: 's2', type: 'decision', project: 'shop', topic: 'T', at: 5, text: 'Cap coupon lookups retries at three', conf: 0.9 },
+    { id: 'o1', created: 100, session: 's1', type: 'open', project: 'shop', topic: 'T', at: 1, text: 'Write coupon retry regression test', conf: 0.9 },
+  ];
+  const sessions = [{ id: 's2', project: 'shop', topic: 'T', at: 5, judged: 50, summary: 'Added the coupon retry regression test.' }];
+  let asked = 0;
+  const jev = { ask: async (_s: unknown, q: Record<string, unknown>) => ((asked += Object.keys(q).length), Object.fromEntries(Object.keys(q).map((k) => [k, { noul: 0.9 }]))) };
+  const { crossPhase } = await import('../public/agent/atlas-history-label.mjs');
+  const call = async (op: string) => (op === 'crosscheck' ? { items, sessions } : undefined);
+  expect((await crossPhase({ call, jev, since: 150, log: () => {} })).pairs).toBe(1); // d2 is fresh; o1's later session was judged before `since`
+  asked = 0;
+  expect((await crossPhase({ call, jev, since: 0, log: () => {} })).pairs).toBe(2);
 });

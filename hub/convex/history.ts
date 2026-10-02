@@ -159,9 +159,10 @@ const everything = (ctx: QueryCtx, userId: Id<'users'>) => ctx.db.query('history
 const all = async (ctx: QueryCtx, userId: Id<'users'>) => (await everything(ctx, userId)).filter((s) => !s.automated);
 
 /** Sessions that need a summary (new, or grown a lot since), with what the writer needs to read. */
-export async function pendingWrite(ctx: QueryCtx, userId: Id<'users'>, limit: number) {
+export async function pendingWrite(ctx: QueryCtx, userId: Id<'users'>, limit: number, idleMs = 0) {
   const rows = await all(ctx, userId);
-  const need = rows.filter((s) => s.messageCount >= 2 && (!s.writtenAt || s.messageCount >= (s.labeledCount ?? 0) * 1.5 + 10)).slice(0, limit);
+  // idleMs: leave sessions still being written alone; the watcher labels them once they have been quiet a while.
+  const need = rows.filter((s) => Date.now() - s.endedAt >= idleMs && s.messageCount >= 2 && (!s.writtenAt || s.messageCount >= (s.labeledCount ?? 0) * 1.5 + 10)).slice(0, limit);
   // Topic names already in use, so the writer reuses one when it fits instead of inventing a near-duplicate.
   const names = topicCounts(rows);
   const topics = Object.fromEntries(Object.entries(names).map(([p, n]) => [p, Object.entries(n).sort((a, b) => b[1] - a[1]).slice(0, 25).map(([t]) => t)]));
@@ -254,8 +255,8 @@ export async function applyRetopic(ctx: MutationCtx, userId: Id<'users'>, result
 export async function crosscheck(ctx: QueryCtx, userId: Id<'users'>) {
   const sessions = (await all(ctx, userId)).filter((s) => s.judgedAt);
   const items = [];
-  for (const s of sessions) for (const i of await ctx.db.query('historyItems').withIndex('by_sessionId', (q) => q.eq('sessionId', s._id)).take(20)) items.push({ id: i._id, session: s._id, type: i.type, project: i.project, topic: i.topic ?? '', at: i.at, text: i.text, conf: i.conf ?? 0, state: i.state });
-  return { items, sessions: sessions.map((s) => ({ id: s._id, project: s.project, topic: s.topic ?? '', at: s.endedAt, summary: s.summary ?? '' })) };
+  for (const s of sessions) for (const i of await ctx.db.query('historyItems').withIndex('by_sessionId', (q) => q.eq('sessionId', s._id)).take(20)) items.push({ id: i._id, created: i._creationTime, session: s._id, type: i.type, project: i.project, topic: i.topic ?? '', at: i.at, text: i.text, conf: i.conf ?? 0, state: i.state });
+  return { items, sessions: sessions.map((s) => ({ id: s._id, project: s.project, topic: s.topic ?? '', at: s.endedAt, judged: s.judgedAt ?? 0, summary: s.summary ?? '' })) };
 }
 
 export async function applyItemStates(ctx: MutationCtx, userId: Id<'users'>, states: { id: Id<'historyItems'>; state: 'superseded' | 'resolved' }[]) {
@@ -281,14 +282,14 @@ export async function reprojectSession(ctx: MutationCtx, userId: Id<'users'>, r:
 
 /** The CLI's calls beyond importing, all under the device key. */
 export const labelOp = internalMutation({
-  args: { tokenHash: v.string(), op: v.string(), limit: v.optional(v.number()), written: v.optional(v.array(writtenIn)), judged: v.optional(v.array(judgedIn)), retopic: v.optional(v.array(v.object({ source: v.string(), id: v.string(), topic: v.string(), heading: v.optional(v.string()) }))), reproject: v.optional(v.object({ source: v.string(), id: v.string(), project: v.string(), fromSeq: v.number() })), states: v.optional(v.array(v.object({ id: v.id('historyItems'), state: v.union(v.literal('superseded'), v.literal('resolved')) }))) },
+  args: { tokenHash: v.string(), op: v.string(), limit: v.optional(v.number()), idleMs: v.optional(v.number()), written: v.optional(v.array(writtenIn)), judged: v.optional(v.array(judgedIn)), retopic: v.optional(v.array(v.object({ source: v.string(), id: v.string(), topic: v.string(), heading: v.optional(v.string()) }))), reproject: v.optional(v.object({ source: v.string(), id: v.string(), project: v.string(), fromSeq: v.number() })), states: v.optional(v.array(v.object({ id: v.id('historyItems'), state: v.union(v.literal('superseded'), v.literal('resolved')) }))) },
   returns: v.any(),
   handler: async (ctx, a) => {
     const key = await keyFor(ctx, a.tokenHash);
     if (!key) fail('unauthorized', 'That key is not valid');
     const userId = await keyOwner(ctx, key);
     const limit = Math.min(a.limit ?? 20, 40);
-    if (a.op === 'pending_write') return await pendingWrite(ctx, userId, limit);
+    if (a.op === 'pending_write') return await pendingWrite(ctx, userId, limit, a.idleMs);
     if (a.op === 'pending_judge') return await pendingJudge(ctx, userId, limit);
     if (a.op === 'crosscheck') return await crosscheck(ctx, userId);
     if (a.op === 'written') return await applyWritten(ctx, userId, a.written ?? []);
