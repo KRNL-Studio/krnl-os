@@ -102,12 +102,15 @@ test('an export names its own project, and the same id from another source is a 
 });
 
 test('clearing removes everything of yours and nothing of anyone else', async () => {
-  const { send, rohit, priya, t } = await world();
+  const { send, rohit, priya, t, tokenHash } = await world();
   await send([session()]);
+  await op(t, tokenHash, 'written', { written: [{ source: 'claude', id: 's1', count: 2, summary: 's', topic: 'T', items: [{ type: 'decision', seq: 0, text: 'x' }] }] });
   await rohit.mutation(api.history.clear, {});
   await t.finishAllScheduledFunctions(() => {});
   expect((await rohit.query(api.history.list, { paginationOpts: { numItems: 5, cursor: null } })).page).toEqual([]);
   expect((await rohit.query(api.history.search, { q: 'invoice' })).messages).toEqual([]);
+  expect(await rohit.query(api.history.map, {})).toEqual([]); // the map rows go too
+  expect(await rohit.query(api.history.mapItems, { project: 'billing' })).toEqual([]);
   expect(priya).toBeDefined();
 });
 
@@ -233,11 +236,11 @@ test('clustering regroups a project, gives headings, and sends the sessions back
   expect(pending.billing.map((s: { id: string; settled: boolean }) => [s.id, s.settled]).sort()).toEqual([['s1', false], ['s2', false]]);
   await op(t, tokenHash, 'judged', { judged: (await op(t, tokenHash, 'pending_judge')).sessions.map((s: any) => ({ source: s.source, id: s.id, kind: 'bug fix', outcome: 'shipped', topic: s.topic, conf: { kind: 1, outcome: 1, topic: 1 }, items: [] })) });
 
-  await op(t, tokenHash, 'retopic', { retopic: [{ source: 'claude', id: 's1', topic: 'Billing Fixes', heading: 'Fixed the invoice tax line' }, { source: 'claude', id: 's2', topic: 'Billing Fixes' }] });
+  await op(t, tokenHash, 'retopic', { retopic: [{ source: 'claude', id: 's1', topic: 'Billing Fixes', heading: 'Fixed the invoice tax line' }, { source: 'claude', id: 's2', topic: 'Topic s2' }] });
   expect(await op(t, tokenHash, 'pending_cluster')).toEqual({}); // settled now
-  expect((await op(t, tokenHash, 'pending_judge')).sessions).toHaveLength(2); // and to be judged again
+  expect((await op(t, tokenHash, 'pending_judge')).sessions.map((x: { id: string }) => x.id)).toEqual(['s1']); // only the session that moved is judged again
   const rows = await rohit.query(api.history.map, {});
-  expect(rows.map((r) => [r.title, r.topic]).sort()).toEqual([['Fixed the invoice tax line', 'Billing Fixes'], ['Second', 'Billing Fixes']]);
+  expect(rows.map((r) => [r.title, r.topic]).sort()).toEqual([['Fixed the invoice tax line', 'Billing Fixes'], ['Second', 'Topic s2']]);
   expect((await rohit.query(api.history.search, { q: 'tax line' })).sessions.map((s) => s.title)).toEqual(['Fixed the invoice tax line']);
 });
 
