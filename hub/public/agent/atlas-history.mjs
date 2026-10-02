@@ -532,7 +532,7 @@ export async function run({ sources, limit, since, full, dry, concurrency, cfg, 
       if (!dry && entry.offset >= size && !full) continue;
       const send = dry ? async () => {} : async (s) => {
         const [r] = await post(cfg, [s]);
-        if (r.count !== s.from + s.messages.length) throw Object.assign(new Error(`the server holds ${r.count} messages of ${s.id} but this machine thinks ${s.from}; run again with --full`), { fatal: true });
+        if (r.count < s.from + s.messages.length) throw Object.assign(new Error(`the server holds ${r.count} messages of ${s.id} but this batch starts at ${s.from}; run again with --full`), { fatal: true });
       };
       const stat = await importFile(source, file, dry ? { ...entry } : entry, send);
       total.files++;

@@ -197,6 +197,11 @@ test('the whole run is resumable across files and a dry run sends nothing', asyn
     expect(posts).toHaveLength(2);
     expect((await run({ ...opts, dry: false })).messages).toBe(0);
     expect(posts).toHaveLength(2);
+    // The same sessions already on the server from another machine: nothing to add, and not an error.
+    const known = globalThis.fetch;
+    globalThis.fetch = (async (_u: unknown, init: { body: string }) => new Response(JSON.stringify({ result: JSON.parse(init.body).sessions.map((s: { id: string }) => ({ id: s.id, count: 5000 })) }))) as typeof fetch;
+    expect((await run({ ...opts, dry: false, full: true })).messages).toBe(7);
+    globalThis.fetch = known;
   } finally {
     globalThis.fetch = realFetch;
   }
