@@ -96,5 +96,7 @@ Ship with `npm run deploy` from `hub/`. It runs, in this order and stopping on t
 `npm run deploy:dev` pushes only to your dev deployment (`npx convex dev --once`).
 
 Old tabs: a tab opened before a deploy asks for hashed files the new deployment no longer has. The
-app reloads itself once when a chunk fails to load (`src/lib/chunkReload.ts`). Vercel's Skew Protection
-(project settings) would keep serving old files to old tabs; turn it on if the plan allows.
+app reloads itself once when a chunk fails to load (`src/lib/chunkReload.ts`). Do not write the
+`__vdpl` Skew Protection cookie from JavaScript: the browser requests the entry script before an inline
+script can set it, so the first load after a deploy used the old cookie and failed (tried and removed).
+`vercel.json` clears any such cookie for now; delete that header once a few days have passed.
