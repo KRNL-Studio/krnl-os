@@ -104,12 +104,12 @@ export function runClaude(prompt, { model = 'haiku', bin = 'claude' } = {}) {
   });
 }
 
-export async function writePhase({ call, limit = 1e9, concurrency = 3, run = runClaude, log = console.log }) {
-  const stat = { done: 0, failed: 0, usd: 0, tokens: 0, ms: 0 };
+export async function writePhase({ call, limit = 1e9, concurrency = 3, run = runClaude, idleMs = 0, skip = new Set(), log = console.log }) {
+  const stat = { done: 0, failed: 0, usd: 0, tokens: 0, ms: 0, failedIds: [] };
   const tried = new Set();
   while (stat.done + stat.failed < limit) {
-    const { sessions, topics } = await call('pending_write', { limit: Math.min(20, limit - stat.done - stat.failed) });
-    const batch = sessions.filter((s) => !tried.has(s.id));
+    const { sessions, topics } = await call('pending_write', { limit: Math.min(20, limit - stat.done - stat.failed + skip.size), idleMs });
+    const batch = sessions.filter((s) => !tried.has(s.id) && !skip.has(s.id)).slice(0, limit - stat.done - stat.failed);
     if (!batch.length) break;
     const written = [];
     await pool(batch, concurrency, async (s) => {
@@ -122,6 +122,7 @@ export async function writePhase({ call, limit = 1e9, concurrency = 3, run = run
         Object.assign(stat, { done: stat.done + 1, usd: stat.usd + r.usd, tokens: stat.tokens + r.tokens, ms: stat.ms + r.ms });
       } catch (e) {
         stat.failed++;
+        stat.failedIds.push(s.id);
         log(`  writer skipped "${s.title.slice(0, 40)}": ${e.message}`);
       }
     });
@@ -285,7 +286,7 @@ export async function judgePhase({ call, jev, limit = 1e9, concurrency = 4, log 
 }
 
 /** Newer decisions that replace older ones, and open work that a later session finished. */
-export async function crossPhase({ call, jev, log = console.log }) {
+export async function crossPhase({ call, jev, since = 0, log = console.log }) {
   const { items, sessions } = await call('crosscheck', {});
   const qs = [];
   const live = items.filter((i) => !i.state && i.conf >= 0.5);
@@ -293,10 +294,10 @@ export async function crossPhase({ call, jev, log = console.log }) {
   for (const i of live.filter((x) => x.type === 'decision')) (groups[`${i.project}|${i.topic}`] ||= []).push(i);
   for (const g of Object.values(groups)) {
     g.sort((a, b) => a.at - b.at);
-    g.forEach((newer, k) => g.slice(Math.max(0, k - 3), k).filter((o) => o.session !== newer.session && overlap(o.text, newer.text) >= 0.15).forEach((older) => qs.push({ id: older.id, state: 'superseded', q: { type: 'noul', instructions: { older: older.text, newer: newer.text, question: 'Does `newer` replace, reverse or contradict `older`, so that `older` no longer holds?' } } })));
+    g.forEach((newer, k) => g.slice(Math.max(0, k - 3), k).filter((o) => o.session !== newer.session && (!since || newer.created >= since) && overlap(o.text, newer.text) >= 0.15).forEach((older) => qs.push({ id: older.id, state: 'superseded', q: { type: 'noul', instructions: { older: older.text, newer: newer.text, question: 'Does `newer` replace, reverse or contradict `older`, so that `older` no longer holds?' } } })));
   }
   for (const o of live.filter((x) => x.type === 'open')) {
-    sessions.filter((s) => s.project === o.project && s.topic === o.topic && s.at > o.at && s.id !== o.session).sort((a, b) => a.at - b.at).slice(0, 3)
+    sessions.filter((s) => s.project === o.project && s.topic === o.topic && s.at > o.at && s.id !== o.session && (!since || s.judged >= since)).sort((a, b) => a.at - b.at).slice(0, 3)
       .forEach((later) => qs.push({ id: o.id, state: 'resolved', q: { type: 'noul', instructions: { open_item: o.text, later_summary: later.summary, question: 'Does `later_summary` show that `open_item` was completed?' } } }));
   }
   const states = new Map();
@@ -309,3 +310,26 @@ export async function crossPhase({ call, jev, log = console.log }) {
   log(`  cross-checked ${qs.length} pairs: ${states.size} decisions superseded or open items resolved`);
   return { pairs: qs.length, changed: states.size };
 }
+
+// ------------------------------------------------------------ the watcher's rounds
+
+/** One round of labelling for the watcher: only sessions that are new or have grown and been quiet for `idleMs`,
+ *  a bounded batch, one line of stats. Nothing unchanged is touched. */
+export async function labelRound({ call, jevKey, idleMs, model = 'haiku', batch = 12, skip = new Set(), run = (p) => runClaude(p, { model }), jev = jevKey && jevClient(jevKey) }) {
+  const t0 = Date.now();
+  const quiet = () => {};
+  const w = await writePhase({ call, limit: batch, concurrency: 2, run, idleMs, skip, log: quiet });
+  const g = w.done ? await clusterPhase({ call, run, concurrency: 2, log: quiet }) : { projects: 0, sessions: 0 };
+  let judged = 0;
+  let cross = { pairs: 0, changed: 0 };
+  if (jev) {
+    judged = await judgePhase({ call, jev, limit: 40, log: quiet });
+    if (judged) cross = await crossPhase({ call, jev, since: t0 - 120_000, log: quiet });
+  }
+  return { ...w, grouped: g.sessions, judged, cross, jev: jev?.stats, seconds: (Date.now() - t0) / 1000 };
+}
+
+export const roundLine = (r) =>
+  `labelled ${r.done} new or grown sessions: Claude ${Math.round(r.ms / 1000)}s ${r.tokens} tokens (~$${r.usd.toFixed(3)} list)${r.failed ? `, ${r.failed} failed` : ''}; ${r.grouped} regrouped; ` +
+  (r.jev ? `Jev ${r.jev.calls} calls ${r.jev.input + r.jev.output} tokens ${r.jev.calls ? Math.round(r.jev.ms / r.jev.calls) : 0} ms each, ${r.judged} judged, ${r.cross.pairs} pairs checked (${r.cross.changed} changed)` : 'no TypeSafe key, Jev skipped') +
+  `; ${r.seconds.toFixed(0)}s`;

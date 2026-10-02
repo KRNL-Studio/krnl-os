@@ -131,22 +131,20 @@ a subfolder, or a deleted worktree beside its repo all count as that repo, named
 (else its folder). Home, `/tmp`, the folder of your repos and non-repo folders are "General". Sessions
 imported earlier can be regrouped with `node ~/.atlas/atlas-history.mjs reproject`.
 
-To keep it live on Linux, run the watcher as a user service (`~/.config/systemd/user/atlas-history-watch.service`, then
-`systemctl --user enable --now atlas-history-watch`; like the runner's unit it needs `loginctl enable-linger`):
+To keep it live, install the watcher as a service (a LaunchAgent on macOS, a systemd user unit on Linux; opt-in,
+because it sends your chat history to your account):
 
-```ini
-[Unit]
-Description=Atlas history watcher
-After=network-online.target
-
-[Service]
-ExecStart=/path/to/node %h/.atlas/atlas-history.mjs watch
-Restart=always
-RestartSec=30
-
-[Install]
-WantedBy=default.target
+```sh
+sh ~/.atlas/install.sh history     # `sh ~/.atlas/install.sh uninstall` removes it and the runner
 ```
+
+On Linux add `loginctl enable-linger $USER` to keep it running while logged out. `watch` imports new lines every 30 s
+and, when Claude Code is installed, **labels automatically**: a session that is new or has grown a lot and has been
+quiet for 10 minutes (`--idle N`) is summarised by your Claude, its project's topics are regrouped incrementally
+(established topics are kept), Jev judges it (needs `"typesafeKey"` in `~/.atlas/agent.json`, chmod 600, or
+`TYPESAFE_API_KEY`), and the cross-check looks only at what changed. A round handles at most 12 sessions with two
+parallel Claude calls, looks every 2 minutes (one cheap call when nothing is due), backs off up to an hour after
+Claude or Jev errors, and leaves a session alone after three failures. One log line per batch; `--no-label` turns it off.
 
 ### Labels
 

@@ -1,81 +1,103 @@
 #!/bin/sh
-# Keep the Atlas runner on: start it at login and restart it if it stops.
+# Keep the Atlas runner (and, if you ask, the history watcher) on: start at login, restart if it stops.
 #
-#   sh ~/.atlas/install.sh            install (macOS LaunchAgent, Linux systemd --user)
-#   sh ~/.atlas/install.sh uninstall  stop and remove the service
+#   sh ~/.atlas/install.sh            the runner (macOS LaunchAgent, Linux systemd --user)
+#   sh ~/.atlas/install.sh history    the history watcher: imports your Claude Code and Codex chats as they
+#                                     happen and, once a session has been quiet, summarises and labels it
+#                                     (add --no-label on all but one machine: labelling reads the account's
+#                                     history, so one always-on machine is enough)
+#   sh ~/.atlas/install.sh uninstall  stop and remove both
 #
-# Expects ~/.atlas/atlas-runner.mjs and ~/.atlas/agent.json (chmod 600) to exist.
+# Expects ~/.atlas/agent.json (chmod 600) and the scripts it runs. The history watcher is opt-in: it sends
+# your chat history (secrets stripped) to your own Atlas account, so it is never started by connecting a device.
 set -eu
 
 DIR="$HOME/.atlas"
-RUNNER="$DIR/atlas-runner.mjs"
 CONFIG="$DIR/agent.json"
-LABEL=dev.atlas.runner
-PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
-UNIT="$HOME/.config/systemd/user/atlas-runner.service"
 die() { printf '%s\n' "$*" >&2; exit 1; }
 
 case "$(uname -s)" in Darwin) OS=mac ;; Linux) OS=linux ;; *) OS=other ;; esac
 
+# service NAME LABEL SCRIPT ARGS
+remove() {
+  case "$OS" in
+    mac) launchctl bootout "gui/$(id -u)/$2" 2>/dev/null || true; rm -f "$HOME/Library/LaunchAgents/$2.plist" ;;
+    linux) systemctl --user disable --now "$1.service" 2>/dev/null || true; rm -f "$HOME/.config/systemd/user/$1.service"; systemctl --user daemon-reload ;;
+  esac
+}
+
 if [ "${1:-}" = uninstall ]; then
   case "$OS" in
-    mac) launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true; rm -f "$PLIST"; echo "Runner removed." ;;
-    linux) systemctl --user disable --now atlas-runner.service 2>/dev/null || true; rm -f "$UNIT"; systemctl --user daemon-reload; echo "Runner removed." ;;
-    *) echo 'Windows: schtasks /Delete /TN AtlasRunner /F' ;;
+    other) echo 'Windows: schtasks /Delete /TN AtlasRunner /F' ;;
+    *) remove atlas-runner dev.atlas.runner; remove atlas-history-watch dev.atlas.history; echo "Removed." ;;
   esac
   exit 0
 fi
 
 NODE=$(command -v node || true)
-[ -n "$NODE" ] || die "node is not on PATH; the runner needs Node 18+."
-[ "$("$NODE" -p 'process.versions.node.split(".")[0]')" -ge 18 ] || die "Node $("$NODE" -v) is too old; the runner needs 18+."
-[ -f "$RUNNER" ] || die "Missing $RUNNER. Download it from your Atlas: Agents → Connect a device."
+[ -n "$NODE" ] || die "node is not on PATH; Atlas needs Node 18+."
+[ "$("$NODE" -p 'process.versions.node.split(".")[0]')" -ge 18 ] || die "Node $("$NODE" -v) is too old; Atlas needs 18+."
 [ -f "$CONFIG" ] || die "Missing $CONFIG. Copy it from Agents → Connect a device."
 chmod 600 "$CONFIG"
-"$NODE" "$RUNNER" --check || die "Fix the config above, then run this again."
+
+if [ "${1:-}" = history ]; then
+  shift
+  NAME=atlas-history-watch; LABEL=dev.atlas.history; SCRIPT="$DIR/atlas-history.mjs"; ARGS="watch $*"; LOG=atlas-history.log
+  [ -f "$SCRIPT" ] || die "Missing $SCRIPT."
+  DESC="Atlas history watcher"
+else
+  NAME=atlas-runner; LABEL=dev.atlas.runner; SCRIPT="$DIR/atlas-runner.mjs"; ARGS=; LOG=atlas-runner.log
+  [ -f "$SCRIPT" ] || die "Missing $SCRIPT. Download it from your Atlas: Agents → Connect a device."
+  "$NODE" "$SCRIPT" --check || die "Fix the config above, then run this again."
+  DESC="Atlas runner"
+fi
 
 case "$OS" in
   mac)
+    PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+    ARGXML=""; for a in $ARGS; do ARGXML="$ARGXML<string>$a</string>"; done
     mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
     cat > "$PLIST" <<PL
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>Label</key><string>$LABEL</string>
-  <key>ProgramArguments</key><array><string>$NODE</string><string>$RUNNER</string></array>
+  <key>ProgramArguments</key><array><string>$NODE</string><string>$SCRIPT</string>$ARGXML</array>
   <key>EnvironmentVariables</key><dict><key>PATH</key><string>$PATH</string></dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
-  <key>StandardOutPath</key><string>$HOME/Library/Logs/atlas-runner.log</string>
-  <key>StandardErrorPath</key><string>$HOME/Library/Logs/atlas-runner.log</string>
+  <key>ThrottleInterval</key><integer>30</integer>
+  <key>StandardOutPath</key><string>$HOME/Library/Logs/$LOG</string>
+  <key>StandardErrorPath</key><string>$HOME/Library/Logs/$LOG</string>
 </dict></plist>
 PL
     launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null || true
     launchctl bootstrap "gui/$(id -u)" "$PLIST"
-    echo "Runner is on. Logs: ~/Library/Logs/atlas-runner.log"
+    echo "$DESC is on. Logs: ~/Library/Logs/$LOG"
     ;;
   linux)
+    UNIT="$HOME/.config/systemd/user/$NAME.service"
     mkdir -p "$(dirname "$UNIT")"
     cat > "$UNIT" <<UN
 [Unit]
-Description=Atlas runner
+Description=$DESC
 After=network-online.target
 
 [Service]
-ExecStart=$NODE $RUNNER
+ExecStart=$NODE $SCRIPT $ARGS
 Environment=PATH=$PATH
 Restart=always
-RestartSec=5
+RestartSec=30
 
 [Install]
 WantedBy=default.target
 UN
     systemctl --user daemon-reload
-    systemctl --user enable --now atlas-runner.service
-    echo "Runner is on. Logs: journalctl --user -u atlas-runner -f"
+    systemctl --user enable --now "$NAME.service"
+    echo "$DESC is on. Logs: journalctl --user -u $NAME -f"
     echo "To keep it running while logged out: loginctl enable-linger $USER"
     ;;
   *)
-    echo "Windows: schtasks /Create /TN AtlasRunner /SC ONLOGON /TR \"node %USERPROFILE%\\.atlas\\atlas-runner.mjs\""
+    echo "Windows: schtasks /Create /TN $NAME /SC ONLOGON /TR \"node %USERPROFILE%\\.atlas\\$(basename "$SCRIPT") $ARGS\""
     ;;
 esac
