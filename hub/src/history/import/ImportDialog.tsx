@@ -24,6 +24,7 @@ export function ImportDialog({ open, onOpenChange, base }: { open: boolean; onOp
   const [over, setOver] = useState(false);
   const worker = useRef<Worker | null>(null);
   const file = useRef<File | null>(null);
+  const [name, setName] = useState('');
   const known = useRef<Known>({});
   const busy = step.s === 'scanning' || step.s === 'sending';
 
@@ -47,7 +48,7 @@ export function ImportDialog({ open, onOpenChange, base }: { open: boolean; onOp
       else if (m.type === 'preview') { setStep({ s: 'preview', p: m }); stop(); }
       else if (m.type === 'batch') {
         try {
-          const counts = await ingest({ sessions: m.sessions as never });
+          const counts = await ingest({ sessions: m.sessions });
           w.postMessage({ cmd: 'ack', id: m.id, counts } satisfies ToWorker);
         } catch (err) {
           setStep({ s: 'error', message: errorText(err) });
@@ -64,6 +65,7 @@ export function ImportDialog({ open, onOpenChange, base }: { open: boolean; onOp
   const choose = async (f: File | undefined | null) => {
     if (!f) return;
     file.current = f;
+    setName(f.name);
     setStep({ s: 'scanning', frac: 0 });
     try {
       // What the server already holds, so a second run only sends what is new.
@@ -106,7 +108,7 @@ export function ImportDialog({ open, onOpenChange, base }: { open: boolean; onOp
 
         {step.s === 'scanning' && (
           <div className="space-y-2 py-4" role="status">
-            <p className="flex items-center gap-2 text-sm"><LoaderCircle className="size-4 animate-spin" aria-hidden /> Reading {file.current?.name}…</p>
+            <p className="flex items-center gap-2 text-sm"><LoaderCircle className="size-4 animate-spin" aria-hidden /> Reading {name}…</p>
             <Bar frac={step.frac} />
           </div>
         )}

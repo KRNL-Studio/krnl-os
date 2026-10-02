@@ -35,7 +35,7 @@ export type Conversation = { source: string; id: string; title: string; project:
 
 const titleOf = (text: string) => text.split('\n').map((l) => l.replace(/^[\s#>*-]+/, '').trim()).find(Boolean)?.slice(0, 120);
 
-type Raw = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+type Raw = Record<string, any>;
 const blocks = (c: unknown) => (Array.isArray(c) ? c.filter((b) => b?.type === 'text' && typeof b.text === 'string').map((b) => b.text).join('\n\n') : '');
 
 /** One conversation from an export, in the shape the CLI sends, or null when it has nothing to say. */
@@ -60,7 +60,7 @@ export function exportConversation(c: Raw): Conversation | null {
   return null;
 }
 
-function pack(source: string, id: unknown, title: string | undefined, startedAt: number, msgs: { role: string | null; at: number; text: string }[]): Conversation | null {
+function pack(source: string, id: string | number | undefined, title: string | undefined, startedAt: number, msgs: { role: string | null; at: number; text: string }[]): Conversation | null {
   const messages: Msg[] = [];
   let redacted = 0;
   for (const m of msgs) {
