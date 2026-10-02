@@ -102,7 +102,7 @@ export const MapCanvas = forwardRef<MapHandle, Props>(function MapCanvas(props, 
       if (!ms) { Object.assign(cam, to); tween = null; } else tween = { from: { ...cam }, to, t0: performance.now(), ms };
       ask();
     };
-    const fitAll = (ms?: number) => goTo(camFor(live.current.tree.nodes.filter((n) => n.level < 4), 0.9, 1.4), ms);
+    const fitAll = (ms?: number) => goTo(camFor(live.current.tree.nodes.filter((n) => n.level < 4), 0.82, 1.4), ms);
     const zoomAt = (factor: number, sx: number, sy: number) => {
       const k = clamp(cam.k * factor, K_MIN, K_MAX);
       const wx = (sx - W / 2) / cam.k + cam.cx, wy = (sy - H / 2) / cam.k + cam.cy;
@@ -236,8 +236,10 @@ export const MapCanvas = forwardRef<MapHandle, Props>(function MapCanvas(props, 
       }
       const on = (n: MNode) => n.sx > -80 && n.sx < W + 80 && n.sy > -40 && n.sy < H + 40;
 
-      // Links: one gentle curve per child, fanning out along the radius.
+      // Links: one gentle curve per child, fanning out along the radius. Curves that look alike (level,
+      // colour, how dim) are stroked together, so a thousand links cost a few dozen draw calls.
       ctx.lineCap = 'round';
+      const buckets = new Map<number, { level: number; hue: number; a: number; d: number[] }>();
       for (const n of tree.nodes) {
         const q = n.parent;
         if (!q) continue;
@@ -246,12 +248,21 @@ export const MapCanvas = forwardRef<MapHandle, Props>(function MapCanvas(props, 
         const rm = q.r + (n.r - q.r) * 0.55;
         const [c1x, c1y] = toS(Math.cos(q.ang) * rm, Math.sin(q.ang) * rm);
         const [c2x, c2y] = toS(Math.cos(n.ang) * rm, Math.sin(n.ang) * rm);
-        ctx.globalAlpha = a * (n.level === 1 ? 0.55 : n.level === 2 ? 0.42 : 0.3);
-        ctx.strokeStyle = n.level === 1 ? c.fg : c.hues[n.hue % c.hues.length];
-        ctx.lineWidth = n.level === 1 ? 2.2 : n.level === 2 ? 1.6 : 1;
+        const hue = n.level === 1 ? -1 : n.hue % c.hues.length;
+        const id = (n.level * 64 + hue + 1) * 32 + Math.round(a * 20);
+        let b = buckets.get(id);
+        if (!b) buckets.set(id, (b = { level: n.level, hue, a: Math.round(a * 20) / 20, d: [] }));
+        b.d.push(q.sx, q.sy, c1x, c1y, c2x, c2y, n.sx, n.sy);
+      }
+      for (const b of buckets.values()) {
+        ctx.globalAlpha = b.a * (b.level === 1 ? 0.55 : b.level === 2 ? 0.42 : 0.3);
+        ctx.strokeStyle = b.hue < 0 ? c.fg : c.hues[b.hue];
+        ctx.lineWidth = b.level === 1 ? 2.2 : b.level === 2 ? 1.6 : 1;
         ctx.beginPath();
-        ctx.moveTo(q.sx, q.sy);
-        ctx.bezierCurveTo(c1x, c1y, c2x, c2y, n.sx, n.sy);
+        for (let i = 0; i < b.d.length; i += 8) {
+          ctx.moveTo(b.d[i], b.d[i + 1]);
+          ctx.bezierCurveTo(b.d[i + 2], b.d[i + 3], b.d[i + 4], b.d[i + 5], b.d[i + 6], b.d[i + 7]);
+        }
         ctx.stroke();
       }
 
@@ -395,6 +406,7 @@ export const MapCanvas = forwardRef<MapHandle, Props>(function MapCanvas(props, 
       pointers.set(e.pointerId, { x: e.clientX - r.left, y: e.clientY - r.top });
       drag = { x: e.clientX, y: e.clientY, moved: false, pinch: pointers.size === 2 ? dist() : 0 };
       tween = null;
+      if (hover) { hover = null; setTip(null); }
     };
     const dist = () => { const [a, b] = [...pointers.values()]; return Math.hypot(a.x - b.x, a.y - b.y); };
     const move = (e: PointerEvent) => {

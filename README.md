@@ -101,6 +101,10 @@ node ~/.atlas/atlas-history.mjs watch               # keep importing as new line
 node ~/.atlas/atlas-history.mjs import --file ~/Downloads/data-export.zip   # claude.ai or ChatGPT export
 ```
 
+An account export can also be uploaded from the History page (**Import from claude.ai / ChatGPT**):
+the zip is read in your browser, secrets are stripped with the same patterns as the CLI, you see how
+many conversations and messages it holds before anything is sent, and a second run sends only what is new.
+
 Sources: Claude Code and Claude Desktop's Code tab (`~/.claude/projects`; Cowork
 sessions under Claude's `local-agent-mode-sessions` too), Codex CLI and the Codex
 desktop app (`~/.codex/sessions`), and the data-export zips from claude.ai
