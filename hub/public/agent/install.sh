@@ -4,6 +4,8 @@
 #   sh ~/.atlas/install.sh            the runner (macOS LaunchAgent, Linux systemd --user)
 #   sh ~/.atlas/install.sh history    the history watcher: imports your Claude Code and Codex chats as they
 #                                     happen and, once a session has been quiet, summarises and labels it
+#                                     (add --no-label on all but one machine: labelling reads the account's
+#                                     history, so one always-on machine is enough)
 #   sh ~/.atlas/install.sh uninstall  stop and remove both
 #
 # Expects ~/.atlas/agent.json (chmod 600) and the scripts it runs. The history watcher is opt-in: it sends
@@ -39,7 +41,8 @@ NODE=$(command -v node || true)
 chmod 600 "$CONFIG"
 
 if [ "${1:-}" = history ]; then
-  NAME=atlas-history-watch; LABEL=dev.atlas.history; SCRIPT="$DIR/atlas-history.mjs"; ARGS=watch; LOG=atlas-history.log
+  shift
+  NAME=atlas-history-watch; LABEL=dev.atlas.history; SCRIPT="$DIR/atlas-history.mjs"; ARGS="watch $*"; LOG=atlas-history.log
   [ -f "$SCRIPT" ] || die "Missing $SCRIPT."
   DESC="Atlas history watcher"
 else
@@ -52,13 +55,14 @@ fi
 case "$OS" in
   mac)
     PLIST="$HOME/Library/LaunchAgents/$LABEL.plist"
+    ARGXML=""; for a in $ARGS; do ARGXML="$ARGXML<string>$a</string>"; done
     mkdir -p "$HOME/Library/LaunchAgents" "$HOME/Library/Logs"
     cat > "$PLIST" <<PL
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
   <key>Label</key><string>$LABEL</string>
-  <key>ProgramArguments</key><array><string>$NODE</string><string>$SCRIPT</string>${ARGS:+<string>$ARGS</string>}</array>
+  <key>ProgramArguments</key><array><string>$NODE</string><string>$SCRIPT</string>$ARGXML</array>
   <key>EnvironmentVariables</key><dict><key>PATH</key><string>$PATH</string></dict>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
