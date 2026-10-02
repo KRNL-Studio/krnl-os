@@ -507,7 +507,11 @@ export const clearBatch = internalMutation({
     for (const s of sessions) {
       const rows = await ctx.db.query('historyMessages').withIndex('by_sessionId_and_seq', (q) => q.eq('sessionId', s._id)).take(1000);
       for (const m of rows) await ctx.db.delete('historyMessages', m._id);
-      if (rows.length < 1000) await ctx.db.delete('historySessions', s._id);
+      if (rows.length < 1000) {
+        for (const i of await ctx.db.query('historyItems').withIndex('by_sessionId', (q) => q.eq('sessionId', s._id)).take(100)) await ctx.db.delete('historyItems', i._id);
+        for (const n of await ctx.db.query('historyNodes').withIndex('by_sessionId', (q) => q.eq('sessionId', s._id)).take(5)) await ctx.db.delete('historyNodes', n._id);
+        await ctx.db.delete('historySessions', s._id);
+      }
     }
     if (sessions.length) await ctx.scheduler.runAfter(0, internal.history.clearBatch, { userId });
     return null;

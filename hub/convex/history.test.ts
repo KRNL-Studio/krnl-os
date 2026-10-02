@@ -102,12 +102,15 @@ test('an export names its own project, and the same id from another source is a 
 });
 
 test('clearing removes everything of yours and nothing of anyone else', async () => {
-  const { send, rohit, priya, t } = await world();
+  const { send, rohit, priya, t, tokenHash } = await world();
   await send([session()]);
+  await op(t, tokenHash, 'written', { written: [{ source: 'claude', id: 's1', count: 2, summary: 's', topic: 'T', items: [{ type: 'decision', seq: 0, text: 'x' }] }] });
   await rohit.mutation(api.history.clear, {});
   await t.finishAllScheduledFunctions(() => {});
   expect((await rohit.query(api.history.list, { paginationOpts: { numItems: 5, cursor: null } })).page).toEqual([]);
   expect((await rohit.query(api.history.search, { q: 'invoice' })).messages).toEqual([]);
+  expect(await rohit.query(api.history.map, {})).toEqual([]); // the map rows go too
+  expect(await rohit.query(api.history.mapItems, { project: 'billing' })).toEqual([]);
   expect(priya).toBeDefined();
 });
 
