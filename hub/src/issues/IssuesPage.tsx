@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from 'convex/react';
 import { useMoveIssue, useUpdateIssue } from './optimistic';
-import { useNavigate, useParams } from 'react-router';
+import { Link, useNavigate, useParams } from 'react-router';
 import { ChevronRight, Columns3, List, Plus, Search } from 'lucide-react';
 import { toast } from 'sonner';
 import type { FunctionReturnType } from 'convex/server';
@@ -17,7 +17,8 @@ import { Avatar } from '@/shell/Avatar';
 import { useProject, useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
 import { cn } from '@/lib/utils';
-import { DueLabel, PRIORITIES, STATUS, STATUSES, StatusIcon, type Status } from './meta';
+import { useIsMobile } from '@/hooks/use-mobile';
+import { DueLabel, PRIORITIES, PriorityIcon, STATUS, STATUSES, StatusIcon, type Status } from './meta';
 import { AssigneePicker, PriorityPicker, StatusPicker } from './pickers';
 import { NewIssueDialog } from './NewIssue';
 
@@ -32,6 +33,7 @@ function savedView(): View {
 /** A project's issues, as a list or a board. Keyboard: c new, / search, j k move, Enter open. */
 export function IssuesPage() {
   const { projectId } = useParams();
+  const mobile = useIsMobile();
   const w = useWorkspace();
   const entry = useProject(projectId)!;
   const data = useQuery(api.issues.list, { projectId: projectId as Id<'projects'> });
@@ -82,29 +84,31 @@ export function IssuesPage() {
         title="Issues"
       >
         {data?.canEdit && (
-          <Button size="sm" onClick={() => setCreating('todo')}>
+          <Button size="sm" aria-haspopup="dialog" onClick={() => setCreating('todo')}>
             <Plus /> New issue <Kbd className="ml-1 hidden sm:inline-flex">C</Kbd>
           </Button>
         )}
       </PageHeader>
-      <div className="flex flex-wrap items-center gap-2 border-b border-border/70 px-4 py-2">
+      <div className="issue-filters flex flex-wrap items-center gap-2 border-b border-border/70 px-4 py-2">
         <div className="relative">
           <Search className="pointer-events-none absolute top-1/2 left-2 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden />
-          <Input ref={search} value={q} onChange={(e) => setQ(e.target.value)} placeholder="Filter issues…" aria-label="Filter issues" className="h-8 w-56 pl-8" onKeyDown={(e) => e.key === 'Escape' && (setQ(''), e.currentTarget.blur())} />
+          <Input ref={search} value={q} onChange={(e) => setQ(e.target.value)} placeholder={mobile ? 'Filter…' : 'Filter issues…'} aria-label="Filter issues" className="h-8 w-56 pl-8" onKeyDown={(e) => e.key === 'Escape' && (setQ(''), e.currentTarget.blur())} />
         </div>
         <NativeSelect
+          className="issue-assignee-filter"
           aria-label="Assignee filter"
           value={who}
           onChange={setWho}
           options={[
             { value: 'all', label: 'Everyone' },
-            { value: 'me', label: 'Assigned to me' },
-            { value: 'agents', label: 'Assigned to agents' },
+            { value: 'me', label: mobile ? 'Me' : 'Assigned to me' },
+            { value: 'agents', label: mobile ? 'Agents' : 'Assigned to agents' },
             { value: 'none', label: 'Unassigned' },
           ]}
         />
         <span className="text-sm text-muted-foreground">{open} open</span>
-        <div className="ml-auto flex rounded-lg bg-muted p-0.5" role="group" aria-label="View">
+        {mobile && <NativeSelect className="phone-issue-view" aria-label="Issue view" value={view} onChange={(v) => setView(v as View)} options={[{ value: 'list', label: 'List' }, { value: 'board', label: 'Board' }]} />}
+        <div data-mobile-hide className="ml-auto flex rounded-lg bg-muted p-0.5" role="group" aria-label="View">
           <Button variant="ghost" size="xs" className={cn(view === 'list' && 'bg-background text-foreground shadow-raised hover:bg-background dark:bg-white/10')} aria-pressed={view === 'list'} onClick={() => setView('list')}>
             <List /> List
           </Button>
@@ -121,7 +125,7 @@ export function IssuesPage() {
       ) : !data.rows.length ? (
         <Empty
           title="No issues yet"
-          action={data.canEdit && <Button onClick={() => setCreating('todo')}><Plus /> Create the first one</Button>}
+          action={data.canEdit && <Button aria-haspopup="dialog" onClick={() => setCreating('todo')}><Plus /> Create the first one</Button>}
         >
           Issues are the work: give each one an owner, a person or an agent.
         </Empty>
@@ -165,50 +169,70 @@ function ListView({
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({ done: true, canceled: true });
   const act = useIssueActions();
   const navigate = useNavigate();
+  const mobile = useIsMobile();
   let index = -1;
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto" role="grid" aria-label="Issues">
+    <div className="min-h-0 flex-1 overflow-y-auto" role="region" aria-label="Issues">
       {STATUSES.map((s) => {
         const group = rows.filter((r) => r.issue.status === s);
         if (!group.length) return null;
         const isCollapsed = collapsed[s];
         return (
           <section key={s} aria-label={STATUS[s].label}>
-            <div className="sticky top-0 z-[1] flex h-9 items-center gap-2 border-b border-border/60 bg-muted/70 px-4 backdrop-blur-md">
-              <button
-                type="button"
-                className="flex items-center gap-2 text-[13px] font-medium"
-                aria-expanded={!isCollapsed}
-                onClick={() => setCollapsed((c) => ({ ...c, [s]: !c[s] }))}
-              >
-                <ChevronRight className={cn('size-4 transition-transform', !isCollapsed && 'rotate-90')} aria-hidden />
-                <StatusIcon status={s} /> {STATUS[s].label}
-                <span className="font-normal text-muted-foreground">{group.length}</span>
-              </button>
-              {canEdit && (
-                <Button variant="ghost" size="icon-xs" className="ml-auto" aria-label={`New ${STATUS[s].label} issue`} onClick={() => onAdd(s)}>
-                  <Plus />
-                </Button>
-              )}
-            </div>
+            {mobile ? (
+              <div className="phone-issue-group-header sticky top-0 z-[1] flex items-center gap-2 border-b border-border/60 bg-muted/70 px-3 backdrop-blur-md">
+                <StatusIcon status={s} />
+                <h2 className="text-xs font-medium">{STATUS[s].label} <span className="ml-1 font-normal text-muted-foreground">{group.length}</span></h2>
+                {(s === 'done' || s === 'canceled') && <Button variant="ghost" size="sm" className="ml-auto" aria-expanded={!isCollapsed} onClick={() => setCollapsed((c) => ({ ...c, [s]: !c[s] }))}>{isCollapsed ? 'Show' : 'Hide'}</Button>}
+              </div>
+            ) : (
+              <div className="issue-group-header sticky top-0 z-[1] flex h-9 items-center gap-2 border-b border-border/60 bg-muted/70 px-4 backdrop-blur-md">
+                <button
+                  type="button"
+                  className="flex items-center gap-2 text-[13px] font-medium"
+                  aria-expanded={!isCollapsed}
+                  onClick={() => setCollapsed((c) => ({ ...c, [s]: !c[s] }))}
+                >
+                  <ChevronRight className={cn('size-4 transition-transform', !isCollapsed && 'rotate-90')} aria-hidden />
+                  <StatusIcon status={s} /> {STATUS[s].label}
+                  <span className="font-normal text-muted-foreground">{group.length}</span>
+                </button>
+                {canEdit && (
+                  <Button variant="ghost" size="icon-xs" className="ml-auto" aria-label={`New ${STATUS[s].label} issue`} aria-haspopup="dialog" onClick={() => onAdd(s)}>
+                    <Plus />
+                  </Button>
+                )}
+              </div>
+            )}
             {!isCollapsed &&
               group.map((r) => {
                 index++;
                 const i = index;
                 const selected = i === cursor;
+                if (mobile) return (
+                  <Link key={r.issue._id} to={`${base}/${r.issue._id}`} className="phone-issue-row">
+                    <span className="phone-list-title">{r.issue.title}</span>
+                    <span className="phone-issue-meta">
+                      <PriorityIcon priority={r.issue.priority} />
+                      <span className="font-mono text-[11.5px] tabular-nums">{r.key}</span>
+                      <StatusIcon status={r.issue.status} />
+                      {r.assignee && <span className="ml-auto"><Avatar name={r.assignee.name} url={r.assignee.avatarUrl} agent={r.assignee.kind === 'agent'} size={18} /></span>}
+                    </span>
+                  </Link>
+                );
                 return (
                   <div
                     key={r.issue._id}
-                    role="row"
-                    aria-selected={selected}
-                    className={cn('group flex h-10 items-center gap-2.5 border-b border-border/50 px-4 text-[13px] transition-colors hover:bg-muted/45', selected && 'bg-accent')}
+                    role="group"
+                    aria-label={`${r.key}: ${r.issue.title}`}
+                    className={cn('issue-row group flex h-10 items-center gap-2.5 border-b border-border/50 px-4 text-[13px] transition-colors hover:bg-muted/45', selected && 'bg-accent')}
                     onMouseEnter={() => setCursor(i)}
                   >
                     <PriorityPicker compact value={r.issue.priority} disabled={!canEdit} onChange={(priority) => void act(r.issue._id, { priority })} />
-                    <span className="w-12 shrink-0 font-mono sm:w-16 text-[11.5px] text-muted-foreground tabular-nums">{r.key}</span>
+                    <span className="issue-key w-12 shrink-0 font-mono sm:w-16 text-[11.5px] text-muted-foreground tabular-nums">{r.key}</span>
                     <StatusPicker compact value={r.issue.status} disabled={!canEdit} onChange={(status) => void act(r.issue._id, { status })} />
-                    <button type="button" className="min-w-0 flex-1 truncate text-left" onClick={() => navigate(`${base}/${r.issue._id}`)}>
-                      {r.issue.title}
+                    <button type="button" className="issue-title min-w-0 flex-1 truncate text-left" onClick={() => navigate(`${base}/${r.issue._id}`)}>
+                      <span className="block min-w-0 truncate">{r.issue.title}</span>
                     </button>
                     <span className="hidden gap-1 md:flex">
                       {r.issue.labels.slice(0, 3).map((l) => (
@@ -247,7 +271,7 @@ function BoardView({ rows, canEdit, base, onAdd }: { rows: Row[]; canEdit: boole
   };
 
   return (
-    <div className="flex min-h-0 flex-1 gap-3 overflow-x-auto p-3">
+    <div className="issue-board flex min-h-0 min-w-0 flex-1 gap-3 overflow-x-auto p-3">
       {STATUSES.map((s) => {
         const column = rows.filter((r) => r.issue.status === s);
         return (
@@ -269,8 +293,8 @@ function BoardView({ rows, canEdit, base, onAdd }: { rows: Row[]; canEdit: boole
               <StatusIcon status={s} /> {STATUS[s].label}
               <span className="font-normal text-muted-foreground">{column.length}</span>
               {canEdit && (
-                <Button variant="ghost" size="icon-xs" className="ml-auto" aria-label={`New ${STATUS[s].label} issue`} onClick={() => onAdd(s)}>
-                  <Plus />
+                <Button variant="ghost" size="icon-xs" className="ml-auto phone-add-issue" aria-label={`New ${STATUS[s].label} issue`} aria-haspopup="dialog" onClick={() => onAdd(s)}>
+                  <Plus /><span data-mobile-only className="hidden">Add</span>
                 </Button>
               )}
             </header>

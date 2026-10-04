@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
@@ -37,11 +37,12 @@ export function SummonDialog({
   const [who, setWho] = useState<string>(agentId ?? '');
   const [project, setProject] = useState<string>(projectId ?? '');
   const [prompt, setPrompt] = useState(defaultPrompt);
+  const promptInput = useRef<HTMLTextAreaElement>(null);
   const chosen = who || startable[0]?.member._id || '';
 
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent className="sm:max-w-lg">
+      <DialogContent className="sm:max-w-lg" initialFocus={promptInput}>
         <DialogHeader>
           <DialogTitle>Start a run</DialogTitle>
           <DialogDescription>The agent starts on its device, works, and reports back in chat. You can stop it from the Agents page.</DialogDescription>
@@ -75,7 +76,7 @@ export function SummonDialog({
             </div>
             <div className="space-y-2">
               <Label htmlFor="run-prompt">What should it do?</Label>
-              <Textarea id="run-prompt" rows={6} value={prompt} onChange={(e) => setPrompt(e.target.value)} autoFocus placeholder="e.g. Read the Vale launch brief and draft the landing page copy as a doc." />
+              <Textarea ref={promptInput} id="run-prompt" rows={6} value={prompt} onChange={(e) => setPrompt(e.target.value)} placeholder="e.g. Read the Vale launch brief and draft the landing page copy as a doc." />
             </div>
           </div>
         )}

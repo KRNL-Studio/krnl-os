@@ -43,7 +43,7 @@ export function MapPage() {
   return (
     <>
       <PageHeader title="History map">
-        <Button variant="ghost" size="sm" render={<Link to={base} />}><ArrowLeft /> <span className="hidden sm:inline">Search</span></Button>
+        <Button variant="ghost" size="sm" aria-label="Back to history search" render={<Link to={base} />}><ArrowLeft /> <span className="hidden sm:inline">Search</span></Button>
       </PageHeader>
       <div className="flex min-h-0 flex-1 flex-col">
         <div className="flex flex-wrap items-center gap-2 border-b px-3 py-2 text-sm sm:px-4">
@@ -79,7 +79,7 @@ export function MapPage() {
               <div className="absolute bottom-3 z-10 flex flex-col overflow-hidden rounded-xl border bg-card/90 shadow-raised backdrop-blur transition-[right] duration-300" style={{ right: 12 + (mobile ? 0 : inset.right), bottom: mobile ? 12 + inset.bottom : 12 }}>
                 <Button variant="ghost" size="icon" aria-label="Zoom in" onClick={() => handle.current?.zoom(1.5)}><Plus /></Button>
                 <Button variant="ghost" size="icon" aria-label="Zoom out" onClick={() => handle.current?.zoom(1 / 1.5)}><Minus /></Button>
-                <Button variant="ghost" size="icon" aria-label="Fit everything" onClick={() => { select(null); setFocusId(null); handle.current?.fit(); }}><Maximize2 /></Button>
+                <Button variant="ghost" size="icon" className="phone-fit-map" aria-label="Fit everything" onClick={() => { select(null); setFocusId(null); handle.current?.fit(); }}><Maximize2 /><span data-mobile-only className="hidden">Fit</span></Button>
               </div>
               <ul className="pointer-events-none absolute bottom-3.5 left-1/2 z-10 hidden -translate-x-1/2 items-center gap-3 rounded-full border bg-card/80 px-3 py-1 text-[11px] text-muted-foreground backdrop-blur lg:flex" aria-label="Legend" style={{ marginLeft: -inset.right / 2 }}>
                 <li className="flex items-center gap-1.5"><i className="size-2.5 rounded-full bg-foreground/70" /> project, topic, session</li>
@@ -87,7 +87,7 @@ export function MapPage() {
                 <li className="flex items-center gap-1.5"><i className="size-2.5 rounded-full border-2 border-room-inbox" /> open work</li>
                 <li className="flex items-center gap-1.5"><i className="size-2.5 rounded-full border border-dashed border-room-boards" /> low confidence</li>
               </ul>
-              <Panel open={!!open} mobile={mobile}>{open && <SessionPanel id={open} base={base} onClose={() => select(null)} onOpen={(p) => navigate(p)} />}</Panel>
+              <Panel open={!!open} mobile={mobile} onClose={() => select(null)}>{open && <SessionPanel id={open} base={base} onClose={() => select(null)} onOpen={(p) => navigate(p)} />}</Panel>
             </>
           )}
         </div>

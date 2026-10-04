@@ -92,7 +92,7 @@ export function ImportDialog({ open, onOpenChange, base }: { open: boolean; onOp
               onDragOver={(e) => { e.preventDefault(); setOver(true); }}
               onDragLeave={() => setOver(false)}
               onDrop={(e) => { e.preventDefault(); setOver(false); void choose(e.dataTransfer.files[0]); }}
-              className={cn('flex cursor-pointer flex-col items-center gap-2 rounded-xl border-2 border-dashed px-4 py-8 text-center transition-colors hover:bg-muted/40 focus-within:ring-3 focus-within:ring-ring/50', over && 'border-primary bg-primary/5')}
+              className={cn('flex cursor-pointer flex-col items-center gap-2 rounded-xl border-2 border-dashed px-4 py-8 text-center transition-colors hover:bg-muted/40 keyboard-focus-within:ring-3 keyboard-focus-within:ring-ring/50', over && 'border-primary bg-primary/5')}
             >
               <FileArchive className="size-7 text-muted-foreground" aria-hidden />
               <span className="text-sm font-medium">Choose the export .zip, or drop it here</span>

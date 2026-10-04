@@ -89,6 +89,7 @@ export function DocPage() {
   return (
     <div className="flex min-h-full flex-col">
       <PageHeader
+        back={{ to: back, label: 'Back to docs' }}
         crumbs={
           <Link to={back} className="flex items-center gap-1.5 hover:text-foreground">
             <span className="size-2.5 rounded-sm" style={{ background: entry.project.color }} aria-hidden />
@@ -129,7 +130,7 @@ export function DocPage() {
           </DropdownMenuContent>
         </DropdownMenu>
       </PageHeader>
-      <main className="mx-auto w-full max-w-3xl flex-1 px-2 py-8 sm:px-6">
+      <main className="mx-auto w-full min-w-0 max-w-3xl flex-1 px-2 py-8 sm:px-6">
         <label htmlFor="doc-title" className="sr-only">Title</label>
         <TitleField
           id="doc-title"

@@ -63,7 +63,7 @@ function Overview() {
     <>
       <PageHeader title={project.name}>
         {isAdmin(w) && (
-          <Button variant="outline" size="sm" onClick={() => setInvite(true)}>
+          <Button variant="outline" size="sm" aria-haspopup="dialog" onClick={() => setInvite(true)}>
             <UserPlus /> Invite
           </Button>
         )}
@@ -78,7 +78,7 @@ function Overview() {
             <p className="mt-0.5 text-sm text-muted-foreground">{project.description || `Issues are ${project.key}-1, ${project.key}-2 and so on.`}</p>
           </div>
         </div>
-        <div className="mt-8 grid gap-3 lg:grid-cols-2">
+        <div className="project-rooms mt-8 grid gap-3 lg:grid-cols-2">
           {perms.issues !== 'none' && <IssuesRoom projectId={project._id} to={`${base}/issues`} />}
           {perms.chat !== 'none' && <ChatRoom channels={channels} to={`${base}/chat`} />}
           {perms.docs !== 'none' && <DocsRoom projectId={project._id} to={`${base}/docs`} />}
@@ -127,7 +127,7 @@ function Quiet({ children, to, cta }: { children: React.ReactNode; to?: string; 
   );
 }
 
-const Row = 'flex min-w-0 items-center gap-2.5 rounded-lg px-2 py-2 text-sm transition-colors hover:bg-muted/60';
+const Row = 'project-row flex min-w-0 items-center gap-2.5 rounded-lg px-2 py-2 text-sm transition-colors hover:bg-muted/60';
 
 function IssuesRoom({ projectId, to }: { projectId: Id<'projects'>; to: string }) {
   const data = useQuery(api.issues.list, { projectId });
@@ -146,7 +146,7 @@ function IssuesRoom({ projectId, to }: { projectId: Id<'projects'>; to: string }
         <>
           <div className="grid grid-cols-3 gap-1.5 px-1 pb-1">
             {(['in_progress', 'in_review', 'todo'] as const).map((s) => (
-              <div key={s} className="rounded-xl bg-muted/60 px-3 py-2">
+              <div key={s} className="project-status rounded-xl bg-muted/60 px-3 py-2">
                 <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
                   <StatusIcon status={s} className="size-3.5" /> <span className="truncate">{STATUS[s].label}</span>
                 </div>
@@ -160,7 +160,7 @@ function IssuesRoom({ projectId, to }: { projectId: Id<'projects'>; to: string }
                 <Link to={`${to}/${r.issue._id}`} className={Row}>
                   <StatusIcon status={r.issue.status} />
                   <span className="w-14 shrink-0 font-mono text-xs text-muted-foreground">{r.key}</span>
-                  <span className="min-w-0 flex-1 truncate">{r.issue.title}</span>
+                  <span className="project-issue-title min-w-0 flex-1 truncate">{r.issue.title}</span>
                   {r.assignee && <Avatar name={r.assignee.name} url={r.assignee.avatarUrl} agent={r.assignee.kind === 'agent'} size={20} />}
                 </Link>
               </li>

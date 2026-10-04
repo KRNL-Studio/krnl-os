@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useAction, useMutation, useQuery } from 'convex/react';
 import { Link, useNavigate, useParams } from 'react-router';
 import { Archive, MoreHorizontal, Play } from 'lucide-react';
@@ -12,6 +12,7 @@ import { useProject, useWorkspace } from '@/shell/workspace';
 import { useMentionables } from '@/chat/Composer';
 import { errorText } from '@/lib/errors';
 import { cn } from '@/lib/utils';
+import { useIsMobile } from '@/hooks/use-mobile';
 
 type Entry = { hid: string; label: string; op: unknown; inv: unknown };
 type Msg = { atlas: 1; type: 'call' | 'tell'; id?: number; method?: string; name?: string; params?: Record<string, unknown>; value?: unknown };
@@ -38,6 +39,7 @@ export function BoardRoute() {
 function BoardPage() {
   const { projectId, boardId } = useParams();
   const w = useWorkspace();
+  const mobile = useIsMobile() || window.matchMedia('(pointer: coarse)').matches;
   const entry = useProject(projectId)!;
   const id = boardId as Id<'boards'>;
   const load = useQuery(api.boards.load, { boardId: id });
@@ -94,8 +96,8 @@ function BoardPage() {
     if (ready && media) push('media', media);
   }, [ready, media, push]);
   useEffect(() => {
-    if (ready && load) push('readonly', !load.canEdit);
-  }, [ready, load?.canEdit]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (ready && load) push('readonly', !load.canEdit || mobile);
+  }, [ready, load?.canEdit, mobile]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const trySnapshot = useCallback(() => {
     if (snapTimer.current) clearTimeout(snapTimer.current);
@@ -130,8 +132,8 @@ function BoardPage() {
     if (ops.length > 800 && after !== null) setAfter(lastSeen.current);
   }, [ops, ready, people, push, trySnapshot, after]);
 
-  // Calls from the frame.
-  useEffect(() => {
+  // Install before the frame can send hello; a passive effect can miss it.
+  useLayoutEffect(() => {
     const onMessage = async (e: MessageEvent) => {
       if (e.source !== frame.current?.contentWindow || e.origin !== location.origin) return;
       const m = e.data as Msg;
@@ -159,7 +161,7 @@ function BoardPage() {
       try {
         switch (m.method) {
           case 'hello':
-            return reply({ boardId: id, canEdit: !!load?.canEdit, media: media ?? {}, boards: boardsForLinks });
+            return reply({ boardId: id, canEdit: !!load?.canEdit && !mobile, media: media ?? {}, boards: boardsForLinks });
           case 'board.read':
             return reply({ board: load?.board, history: '', name: load?.name, path: id });
           case 'ops.append': {
@@ -200,7 +202,7 @@ function BoardPage() {
     const listener = (e: MessageEvent) => void onMessage(e);
     addEventListener('message', listener);
     return () => removeEventListener('message', listener);
-  }, [id, load, media, boardsForLinks, appendOps, trySnapshot, update, uploadUrl, addMedia, linkPreview, navigate, base]);
+  }, [id, load, media, boardsForLinks, appendOps, trySnapshot, update, uploadUrl, addMedia, linkPreview, navigate, base, mobile]);
 
   // Leaving: what was typed is saved before the frame goes.
   useEffect(() => () => push('flush', null), [push]);
@@ -220,9 +222,10 @@ function BoardPage() {
   };
 
   return (
-    <div className={cn('flex h-(--shell-h) flex-col', presenting && 'fixed inset-0 z-50 h-dvh bg-background')}>
+    <div data-presenting={presenting || undefined} className={cn('phone-board flex h-(--shell-h) flex-col', presenting && 'fixed inset-0 z-50 h-dvh bg-background')}>
       {!presenting && (
         <PageHeader
+          back={{ to: base, label: 'Back to boards' }}
           crumbs={
             <Link to={base} className="flex items-center gap-1.5 hover:text-foreground">
               <span className="size-2.5 rounded-sm" style={{ background: entry.project.color }} aria-hidden />
@@ -233,7 +236,7 @@ function BoardPage() {
             <input
               aria-label="Board name"
               value={name}
-              readOnly={!load?.canEdit}
+              readOnly={!load?.canEdit || mobile}
               onChange={(e) => setName(e.target.value)}
               onBlur={() => name.trim() && name !== load?.name && void update({ boardId: id, name }).catch((err) => toast.error(errorText(err)))}
               onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
@@ -244,7 +247,7 @@ function BoardPage() {
           <Button size="sm" onClick={() => command('present')} disabled={!ready}>
             <Play /> Present
           </Button>
-          {load?.canEdit && (
+          {load?.canEdit && !mobile && (
             <DropdownMenu>
               <DropdownMenuTrigger render={<Button variant="ghost" size="icon-sm" aria-label="Board actions" />}>
                 <MoreHorizontal />
@@ -265,6 +268,7 @@ function BoardPage() {
           )}
         </PageHeader>
       )}
+      {mobile && !presenting && <p className="shrink-0 border-b px-3 py-2 text-xs text-muted-foreground">Swipe to pan · pinch to zoom · tap Present to read each card</p>}
       {load === undefined ? (
         <p className="p-6 text-sm text-muted-foreground">Opening…</p>
       ) : (

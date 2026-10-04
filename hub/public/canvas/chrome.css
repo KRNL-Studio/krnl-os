@@ -45,3 +45,20 @@ body.presenting #tools, body.presenting #readonly { display: none !important; }
   #tools button { width: 48px; }
   #tools span { display: none; }
 }
+
+@media (pointer: coarse) {
+  #stage { touch-action: none; }
+  body.readonly #toggleSide, body.readonly #keysBtn,
+  body.readonly #status [data-act='toggleFlow'], body.readonly #status [data-act='tidy'],
+  body.readonly #status .statsep { display: none !important; }
+  #status { bottom: max(12px, env(safe-area-inset-bottom)) !important; right: max(12px, env(safe-area-inset-right)); max-width: calc(100vw - 24px); gap: 4px; }
+  #status .b, #readonly, #presentbar .pcount { color: var(--ink); }
+  #status .b, #presentbar .b { min-width: 44px; min-height: 44px; font-size: 14px; color: var(--ink); }
+  #presentbar { width: max-content; opacity: 1 !important; pointer-events: auto !important; max-width: calc(100vw - 24px); bottom: max(12px, env(safe-area-inset-bottom)); flex-wrap: wrap; justify-content: center; gap: 4px; }
+  #presentbar .pdot { display: none; }
+  #readonly { top: max(12px, env(safe-area-inset-top)); }
+  input, textarea, select, [contenteditable] { font-size: 16px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.01ms !important; transition-duration: 0.01ms !important; }
+}

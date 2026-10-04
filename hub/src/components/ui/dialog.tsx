@@ -3,6 +3,7 @@
 import * as React from "react"
 import { Dialog as DialogPrimitive } from "@base-ui/react/dialog"
 import { cn } from "@/lib/utils"
+import { useSwipeClose } from "@/hooks/use-swipe-close"
 
 import { Button } from "@/components/ui/button"
 import { XIcon } from "lucide-react"
@@ -47,6 +48,7 @@ function DialogContent({
 }: DialogPrimitive.Popup.Props & {
   showCloseButton?: boolean
 }) {
+  const swipe = useSwipeClose("bottom")
   return (
     <DialogPortal>
       <DialogOverlay />
@@ -57,6 +59,9 @@ function DialogContent({
           className
         )}
         {...props}
+        onTouchStart={(e) => { swipe.onTouchStart(e); props.onTouchStart?.(e) }}
+        onTouchEnd={(e) => { swipe.onTouchEnd(e); props.onTouchEnd?.(e) }}
+        onTouchCancel={(e) => { swipe.onTouchCancel(); props.onTouchCancel?.(e) }}
       >
         {children}
         {showCloseButton && (

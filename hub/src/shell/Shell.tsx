@@ -43,6 +43,7 @@ import {
   SidebarMenuSubButton,
   SidebarMenuSubItem,
   SidebarProvider,
+  useSidebar,
 } from '@/components/ui/sidebar';
 import {
   DropdownMenu,
@@ -128,6 +129,9 @@ function ShellFrame({ data }: { data: WorkspaceData }) {
 }
 
 function AppSidebar({ data }: { data: WorkspaceData }) {
+  const { pathname } = useLocation();
+  const { setOpenMobile } = useSidebar();
+  useEffect(() => { setOpenMobile(false); }, [pathname, setOpenMobile]);
   const base = `/w/${data.workspace._id}`;
   const { openPalette, newProject: openNewProject, invite: openInvite } = useShellActions();
   const inboxCount = useQuery(api.inbox.unreadCount, { workspaceId: data.workspace._id }) ?? 0;
@@ -140,7 +144,8 @@ function AppSidebar({ data }: { data: WorkspaceData }) {
         <WorkspaceSwitcher data={data} />
         <button
           type="button"
-          onClick={openPalette}
+          aria-haspopup="dialog"
+          onClick={(e) => { e.currentTarget.focus({ preventScroll: true }); openPalette(); }}
           className="mt-1 flex h-8 w-full items-center gap-2 rounded-lg bg-background px-2.5 text-[13px] text-muted-foreground shadow-raised transition-colors hover:text-foreground dark:bg-white/[0.04]"
         >
           <Search className="size-3.5" aria-hidden />
@@ -165,8 +170,8 @@ function AppSidebar({ data }: { data: WorkspaceData }) {
         <SidebarGroup>
           <SidebarGroupLabel>Projects</SidebarGroupLabel>
           {canCreateProject && (
-            <SidebarGroupAction title="New project" aria-label="New project" onClick={openNewProject}>
-              <Plus />
+            <SidebarGroupAction className="phone-new-project" title="New project" aria-label="New project" onClick={openNewProject}>
+              <Plus /><span data-mobile-only className="hidden">New</span>
             </SidebarGroupAction>
           )}
           <SidebarGroupContent>

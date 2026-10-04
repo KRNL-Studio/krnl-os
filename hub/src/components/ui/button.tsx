@@ -52,6 +52,12 @@ function Button({
       // Rendered as a link (render={<Link/>}), it is not a native button.
       nativeButton={props.render ? false : undefined}
       {...props}
+      onClick={(event) => {
+        // Safari does not focus a tapped button. Controlled dialogs need an
+        // opener to return to when their focus trap is released.
+        if (props["aria-haspopup"] === "dialog") event.currentTarget.focus({ preventScroll: true })
+        props.onClick?.(event)
+      }}
     />
   )
 }

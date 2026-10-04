@@ -9,6 +9,8 @@ import { prefetchRoute } from '@/lib/prefetch';
 import { hasSession, markSession } from '@/lib/session';
 import { takePendingCode } from '@/lib/pending';
 import { Landing } from '@/pages/Landing';
+import { useVisualViewport } from '@/hooks/use-visual-viewport';
+import { useInputModality } from '@/hooks/use-input-modality';
 
 const Welcome = lazy(() => import('@/pages/Welcome').then((m) => ({ default: m.Welcome })));
 const Join = lazy(() => import('@/pages/Join').then((m) => ({ default: m.Join })));
@@ -57,6 +59,8 @@ function SignedOut() {
 }
 
 export function App() {
+  useVisualViewport();
+  useInputModality();
   const { pathname } = useLocation();
   const { isLoading, isAuthenticated } = useConvexAuth();
   if (isAuthenticated) return <SignedIn />;

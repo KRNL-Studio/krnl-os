@@ -5,14 +5,14 @@ import { Logo } from './Logo';
 /** The screens around the app (sign in, welcome, join): a card on a quiet grid. */
 export function AuthFrame({ children, className }: { children: React.ReactNode; className?: string }) {
   return (
-    <main className="relative isolate flex min-h-dvh flex-col items-center justify-center overflow-hidden px-4 py-16">
+    <main className="auth-frame relative isolate flex min-h-dvh flex-col items-center justify-center overflow-hidden px-4 py-16">
       <div aria-hidden className="pointer-events-none absolute inset-0 -z-10 overflow-hidden">
         <div className="auth-bg absolute inset-0" />
         <div className="absolute top-[8%] left-[12%] size-80 rounded-full bg-room-inbox/15 blur-3xl dark:bg-room-inbox/8" />
         <div className="absolute top-[14%] right-[10%] size-80 rounded-full bg-room-agents/15 blur-3xl dark:bg-room-agents/10" />
         <div className="absolute bottom-[6%] left-[35%] h-64 w-[28rem] rounded-full bg-room-docs/12 blur-3xl dark:bg-room-docs/8" />
       </div>
-      <Link to="/" className="absolute top-5 left-5 flex items-center gap-2 font-display text-[17px] font-bold tracking-[-0.03em] sm:top-6 sm:left-6">
+      <Link to="/" className="auth-home absolute top-5 left-5 flex items-center gap-2 font-display text-[17px] font-bold tracking-[-0.03em] sm:top-6 sm:left-6">
         <Logo className="size-6" /> Atlas
       </Link>
       <div className={cn('animate-rise w-full max-w-sm rounded-2xl border bg-card/85 p-7 shadow-raised backdrop-blur-xl sm:p-8', className)}>

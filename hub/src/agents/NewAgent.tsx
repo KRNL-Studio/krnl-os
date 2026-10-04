@@ -58,7 +58,7 @@ export function NewAgent({ onClose, onConnect }: { onClose: () => void; onConnec
             <div className="my-5 space-y-4">
               <div className="space-y-2">
                 <Label htmlFor="agent-name">Name</Label>
-                <Input id="agent-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Scout, Editor, PM" autoFocus />
+                <Input id="agent-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Scout, Editor, PM" />
               </div>
               <div className="space-y-2">
                 <Label htmlFor="agent-host">Runs on</Label>

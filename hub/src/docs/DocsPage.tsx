@@ -35,11 +35,11 @@ export function DocsPage() {
     const children = byParent.get(doc._id) ?? [];
     return (
       <li key={doc._id}>
-        <Link to={`${base}/${doc._id}`} className="flex items-start gap-3 px-4 py-3 hover:bg-muted/50">
+        <Link to={`${base}/${doc._id}`} className="doc-library-row flex items-start gap-3 px-4 py-3 hover:bg-muted/50">
           <span className="mt-0.5 text-lg leading-none" aria-hidden>{doc.icon ?? <FileText className="size-5 text-muted-foreground" />}</span>
           <span className="min-w-0 flex-1">
-            <span className="block truncate font-medium">{doc.title}</span>
-            {doc.excerpt && <span className="mt-0.5 line-clamp-1 block text-sm text-muted-foreground">{doc.excerpt}</span>}
+            <span className="doc-library-title block truncate font-medium">{doc.title}</span>
+            {doc.excerpt && <span className="doc-library-excerpt mt-0.5 line-clamp-1 block text-sm text-muted-foreground">{doc.excerpt}</span>}
             <span className="mt-1 block truncate text-xs text-muted-foreground sm:hidden">
               {doc.updatedBy.name} · {formatDistanceToNowStrict(doc.updatedAt, { addSuffix: true })}
             </span>

@@ -13,7 +13,8 @@
     "test": "vitest run",
     "deploy": "node scripts/deploy.mjs",
     "preview:design": "vite --config vite.preview.config.ts",
-    "deploy:dev": "npx convex dev --once"
+    "deploy:dev": "npx convex dev --once",
+    "test:mobile": "playwright test --config playwright.mobile.config.mjs"
   },
   "dependencies": {
     "@base-ui/react": "^1.8.0",
@@ -54,9 +55,11 @@
     "yjs": "^13.6.33"
   },
   "devDependencies": {
+    "@axe-core/playwright": "^4.13.0",
     "@convex-dev/eslint-plugin": "^5.0.0",
     "@edge-runtime/vm": "^5.0.0",
     "@eslint/js": "^9.39.5",
+    "@playwright/test": "^1.63.0",
     "@tailwindcss/vite": "^4.3.3",
     "@types/mdast": "^4.0.4",
     "@types/node": "^24.13.3",

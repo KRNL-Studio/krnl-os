@@ -12,10 +12,12 @@ import { Empty, PageHeader } from '@/shell/PageHeader';
 import { useProject, useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
 import { cn } from '@/lib/utils';
+import { useIsMobile } from '@/hooks/use-mobile';
 
 export function BoardsPage() {
   const { projectId } = useParams();
   const w = useWorkspace();
+  const mobile = useIsMobile();
   const entry = useProject(projectId)!;
   const data = useQuery(api.boards.list, { workspaceId: w.workspace._id, projectId: projectId as Id<'projects'> });
   const create = useMutation(api.boards.create);
@@ -38,7 +40,7 @@ export function BoardsPage() {
         crumbs={<span className="flex items-center gap-1.5"><span className="size-2.5 rounded-sm" style={{ background: entry.project.color }} aria-hidden />{entry.project.name}</span>}
         title="Boards"
       >
-        {data?.canEdit && (
+        {data?.canEdit && !mobile && (
           <Button size="sm" onClick={() => void make()}>
             <Plus /> New board
           </Button>
@@ -50,17 +52,17 @@ export function BoardsPage() {
         ) : data === null ? (
           <Empty title="You cannot see boards here" />
         ) : !data.boards.length ? (
-          <Empty title="No boards yet" action={data.canEdit && <Button onClick={() => void make()}><Plus /> Make the first one</Button>}>
-            A board is an infinite canvas to lay a subject out on with cards, arrows and images, and then present it, one step at a time.
+          <Empty title="No boards yet" action={data.canEdit && !mobile && <Button onClick={() => void make()}><Plus /> Make the first one</Button>}>
+            {mobile ? 'Create a board on a computer. Once shared, you can explore it by touch and present each card here.' : 'A board is an infinite canvas to lay a subject out on with cards, arrows and images, and then present it, one step at a time.'}
           </Empty>
         ) : (
-          <ul className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          <ul className="board-library grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
             {data.boards.map((b) => (
               <li key={b._id}>
-                <Link to={`${base}/${b._id}`} className="group block rounded-xl bg-card p-3 shadow-raised transition-[transform,box-shadow] duration-200 hover:-translate-y-0.5">
-                  <BoardThumbnail cards={b.preview} />
-                  <p className="truncate px-1 text-sm font-medium tracking-tight">{b.name}</p>
-                  <p className="px-1 pb-0.5 text-xs text-muted-foreground">
+                <Link to={`${base}/${b._id}`} className="board-library-row group block rounded-xl bg-card p-3 shadow-raised transition-[transform,box-shadow] duration-200 hover:-translate-y-0.5">
+                  <BoardThumbnail cards={b.preview} className="board-library-preview mb-3 h-32" />
+                  <p className="board-library-title truncate px-1 text-sm font-medium tracking-tight">{b.name}</p>
+                  <p className="board-library-meta px-1 pb-0.5 text-xs text-muted-foreground">
                     {b.cards} card{b.cards === 1 ? '' : 's'} · {b.updatedBy} · {formatDistanceToNowStrict(b.updatedAt, { addSuffix: true })}
                   </p>
                 </Link>

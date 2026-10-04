@@ -73,7 +73,7 @@ export function ConnectDevice({ onClose }: { onClose: () => void }) {
           <div className="space-y-5 py-2">
             <div className="space-y-2">
               <Label htmlFor="device-name">Device name</Label>
-              <Input id="device-name" value={label} onChange={(e) => setLabel(e.target.value)} placeholder="e.g. MacBook, rog, office-linux" autoFocus />
+              <Input id="device-name" value={label} onChange={(e) => setLabel(e.target.value)} placeholder="e.g. MacBook, rog, office-linux" />
             </div>
             <PermsEditor idPrefix="key" value={perms} onChange={setPerms} />
             <p className="text-xs text-muted-foreground">Agents on this device get this access across the workspace. Narrow it per agent later in Settings.</p>

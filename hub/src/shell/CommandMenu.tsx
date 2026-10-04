@@ -62,7 +62,7 @@ export function CommandMenu({
   return (
     <CommandDialog open={open} onOpenChange={onOpenChange} title="Search and commands" description="Jump anywhere or run a command">
       <Command>
-        <CommandInput autoFocus placeholder="Search issues, docs, chat, boards and commands…" value={q} onValueChange={setQ} />
+        <CommandInput placeholder="Search issues, docs, chat, boards and commands…" value={q} onValueChange={setQ} />
         <CommandList>
           <CommandEmpty>{searching ? 'Searching…' : 'Nothing matches.'}</CommandEmpty>
           {hits.length > 0 && (
@@ -70,10 +70,10 @@ export function CommandMenu({
               {hits.map((h) => {
                 const Icon = ICON[h.kind];
                 return (
-                  <CommandItem key={h.kind + h.id} value={`${q} ${h.kind} ${h.title} ${h.id}`} onSelect={run(() => navigate(hrefOf(h)))}>
+                  <CommandItem className="search-result" key={h.kind + h.id} value={`${q} ${h.kind} ${h.title} ${h.id}`} onSelect={run(() => navigate(hrefOf(h)))}>
                     <Icon />
-                    <span className="min-w-0 flex-1 truncate">{h.title}</span>
-                    <span className="shrink-0 text-xs text-muted-foreground">{h.sub}</span>
+                    <span className="search-result-title min-w-0 flex-1 truncate">{h.title}</span>
+                    <span className="search-result-meta shrink-0 text-xs text-muted-foreground">{h.sub}</span>
                   </CommandItem>
                 );
               })}

@@ -35,7 +35,7 @@ const projects: Any[] = [
 
 const channels: Any[] = [
   { _id: 'c_general', name: 'general', topic: 'Everyone in the workspace', lastMessageAt: NOW - 5 * min },
-  { _id: 'c_design', name: 'design', topic: 'Screens, type and color', lastMessageAt: NOW - 2 * hour },
+  { _id: 'c_design', name: 'design-and-accessibility-review', topic: 'Screens, type and colour', lastMessageAt: NOW - 2 * hour },
   { _id: 'c_vale', name: 'vale', projectId: 'p_vale', topic: 'Vale day to day', lastMessageAt: NOW - 20 * min },
   { _id: 'c_vale_launch', name: 'vale-launch', projectId: 'p_vale', topic: 'Everything for the October launch', lastMessageAt: NOW - 3 * hour },
   { _id: 'c_atlas', name: 'atlas', projectId: 'p_atlas', lastMessageAt: NOW - day },
@@ -59,6 +59,7 @@ const msg = (channelId: string, authorId: string, body: string, ago: number, ext
 });
 
 const messages: Any[] = [
+  msg('c_general', 'mmaya00000', 'The mobile review is ready. Please check the onboarding journey, including the confirmation emails and the resume export. We need comfortable line lengths and clear actions on smaller screens.\n\nPreview: https://preview.krnl.studio/vale/review/' + 'onboarding-accessibility-'.repeat(8) + '\n\nTracking reference: ' + 'internationalisation'.repeat(9) + '. Use `exportResume({ format: "A4", includeCoverLetter: false })` to reproduce.\n\n```typescript\nconst review = await exportResume({ format: "A4", includeCoverLetter: false, template: "graduate-with-projects-and-volunteering" });\nconsole.log(review.pages);\nreturn review;\n```', min, { replyCount: 18 }),
   msg('c_general', 'mclaude000', 'Opened **#128** for VAL-38. Tests pass locally; the preview is up for review.', 5 * min, { kind: 'result', issueId: 'i38' }),
   msg('c_general', 'mrohit0000', '<@mclaude000> pick up VAL-38 and open a PR when it is ready', 40 * min, { mentions: ['mclaude000'], replyCount: 2, lastReplyAt: NOW - 5 * min }),
   msg('c_general', 'mmaya00000', 'The new onboarding copy is in the Vale brief. Can someone check the tone before Friday?', 2 * hour, { needsReply: true, kind: 'question' }),
@@ -73,7 +74,7 @@ for (const c of ['c_vale', 'c_design', 'c_atlas']) {
 
 const statuses = ['backlog', 'todo', 'in_progress', 'in_review', 'done'];
 const issueTitles: [string, number, string | undefined, string[]][] = [
-  ['Resume PDF export drops the last line on A4', 1, 'msam000000', ['bug']],
+  ['Resume PDF export drops the last line on A4 when a student includes volunteering, research and a particularly long project name', 1, 'msam000000', ['bug']],
   ['Onboarding checklist for new students', 2, 'mmaya00000', ['onboarding']],
   ['Template picker: show a live preview', 3, 'mclaude000', ['feature']],
   ['Dark mode for the editor', 4, undefined, ['design']],
@@ -111,6 +112,13 @@ const docsMeta: Any[] = [
 ].map((d) => ({ _creationTime: d.updatedAt - day, projectId: 'p_vale', ...d }));
 
 export const docBlocks: Any[] = [
+  { type: 'paragraph', content: 'Review the launch checklist together. The table below tracks owners, milestones and what needs checking before we share the first version with students.' },
+  { type: 'table', content: { type: 'tableContent', rows: [
+    { cells: ['Milestone', 'Owner', 'Acceptance criteria', 'Review date'] },
+    { cells: ['Accessible onboarding', 'Maya Chen', 'Every step works with VoiceOver and the keyboard', '9 October'] },
+    { cells: ['Resume export', 'Sam Okafor', 'All templates match the preview on A4 and Letter', '12 October'] },
+    { cells: ['Launch communications', 'Rohit Arora', 'Welcome emails and help articles reviewed', '15 October'] },
+  ] } },
   { type: 'heading', props: { level: 2 }, content: 'Who Vale is for' },
   { type: 'paragraph', content: 'Students writing their first resume, who have more to say than they think and no idea how to say it.' },
   { type: 'bulletListItem', content: 'Guided sections that ask the right questions' },
@@ -126,9 +134,10 @@ const boardCards = [
   { x: 920, y: 0, w: 380, h: 180, label: 'Idea' },
   { x: 230, y: 260, w: 380, h: 200, label: 'Prototype' },
   { x: 690, y: 260, w: 380, h: 200, label: 'Test with students' },
+  ...Array.from({ length: 15 }, (_, i) => ({ x: (i % 5) * 460, y: 560 + Math.floor(i / 5) * 260, w: 380, h: 180, label: ['Review feedback', 'Refine the copy', 'Check accessibility', 'Share with the team', 'Launch checklist'][i % 5] })),
 ];
 const boards: Any[] = [
-  { _id: 'b1', key: 'bk1', name: 'Vale journey map', theme: 'paper', updatedAt: NOW - hour, updatedBy: 'Maya Chen', cards: 5, preview: boardCards },
+  { _id: 'b1', key: 'bk1', name: 'Vale journey map', theme: 'paper', updatedAt: NOW - hour, updatedBy: 'Maya Chen', cards: boardCards.length, preview: boardCards },
   { _id: 'b2', key: 'bk2', name: 'Launch storyboard', theme: 'paper', updatedAt: NOW - day, updatedBy: 'Rohit Arora', cards: 3, preview: boardCards.slice(0, 3) },
   { _id: 'b3', key: 'bk3', name: 'Pricing options', theme: 'paper', updatedAt: NOW - 4 * day, updatedBy: 'Sam Okafor', cards: 4, preview: boardCards.slice(1) },
 ];
@@ -138,10 +147,11 @@ const boardJson = JSON.stringify({
   theme: 'paper',
   links: [],
   arrows: [],
-  cards: boardCards.map((c, i) => ({ id: `card${i}`, x: c.x, y: c.y, width: { value: c.w }, height: { value: c.h }, components: [{ type: 'text', text: c.label }] })),
+  cards: boardCards.map((c, i) => ({ id: `card${i}`, x: c.x, y: c.y, width: { mode: 'fixed', value: c.w }, height: { mode: 'fixed', value: c.h }, chrome: { background: true, border: true, fill: 'white' }, children: [], components: [{ id: `title${i}`, kind: 'title', text: c.label }, { id: `note${i}`, kind: 'text', text: ['Interview five students about their current CV and the first job they want to apply for.', 'Students need a clear first draft, without struggling to describe their experience.', 'Start with their education and one project, then suggest a concise personal statement.', 'Try the guided draft on a phone. Keep progress visible and save each step.', 'Ask students to export an A4 PDF and review it with a friend.'][i % 5] }] })),
 });
 
 const inbox: Any[] = [
+  ...Array.from({ length: 20 }, (_, i) => ({ kind: 'mention', actorId: 'mmaya00000', title: 'Maya mentioned you in #design-and-accessibility-review', preview: 'Please review the updated onboarding copy and the accessibility checklist before we share this with the team.', channelId: 'c_design', ago: (i + 3) * hour })),
   { kind: 'question', actorId: 'mmaya00000', title: 'Maya asked in #general', preview: 'The new onboarding copy is in the Vale brief. Can someone check the tone before Friday?', channelId: 'c_general', ago: 2 * hour },
   { kind: 'run', actorId: 'mclaude000', title: 'claude-code@macbook finished VAL-38', preview: 'Opened #128. Tests pass locally; the preview is up for review.', issueId: 'i38', ago: 5 * min },
   { kind: 'assigned', actorId: 'mscout0000', title: 'Scout assigned you VAL-38', preview: 'Stripe webhook retries', issueId: 'i38', ago: 9 * hour, readAt: NOW - 8 * hour },
@@ -150,7 +160,7 @@ const inbox: Any[] = [
 ].map((n, i) => ({
   n: { _id: `n${i}`, _creationTime: NOW - n.ago, workspaceId: 'ws1', recipientId: 'mrohit0000', ...n, ago: undefined },
   actor: { name: person(n.actorId).name, kind: person(n.actorId).kind },
-  projectId: n.issueId || n.channelId === 'c_vale' ? 'p_vale' : undefined,
+  projectId: ('issueId' in n && n.issueId) || n.channelId === 'c_vale' ? 'p_vale' : undefined,
 }));
 
 const status = (memberId: string, doing: string) => ({ _id: `s_${memberId}`, _creationTime: NOW, memberId, workspaceId: 'ws1', doing, device: 'macbook', runner: true, lastSeen: NOW - min });
@@ -163,7 +173,7 @@ const members = people.map((m) => ({
 }));
 
 const runs: Any[] = [
-  { _id: 'r1', status: 'running', prompt: 'Pick up VAL-38 and open a PR', startedAt: NOW - 12 * min, agentId: 'mclaude000' },
+  { _id: 'r1', status: 'running', prompt: 'Pick up VAL-38 and open a PR', startedAt: NOW - 12 * min, agentId: 'mclaude000', tail: 'Reviewing the webhook retry handler.\nUpdated the event identifier check.\nRunning the regression tests for duplicate deliveries.\nWaiting for the final review before opening a pull request.' },
   { _id: 'r2', status: 'done', prompt: 'Morning triage of new issues', startedAt: NOW - 9 * hour, endedAt: NOW - 9 * hour + 4 * min, exit: 0, agentId: 'mscout0000' },
   { _id: 'r3', status: 'failed', prompt: 'Update the launch plan from #general', startedAt: NOW - day, endedAt: NOW - day + min, exit: 1, agentId: 'mclaude000' },
 ].map((r) => ({
@@ -172,30 +182,40 @@ const runs: Any[] = [
   requestedBy: 'Rohit Arora',
 }));
 
+const threads = new Map<string, Any>();
+
 const answers: Record<string, (a: Any) => Any> = {
   'users:me': () => ({ _id: 'u1', _creationTime: NOW - 90 * day, name: 'Rohit Arora', email: 'rohit@krnl.studio', lastWorkspaceId: 'ws1' }),
   'workspaces:mine': () => [{ _id: 'ws1', name: 'KRNL', color: '#4f46e5', role: 'owner' }, { _id: 'ws2', name: 'ResumeGuru', color: '#0e7490', role: 'member' }],
   'workspaces:get': () => ({ workspace, me, perms: ALL, projects: projects.map((project) => ({ project, perms: ALL })), channels }),
   'members:list': () => members,
+  'members:mentionable': () => people.map((p) => ({ id: p._id, name: p.name, kind: p.kind })),
   'inbox:list': (a) => (a.done ? [] : inbox),
   'inbox:unreadCount': () => inbox.filter((i) => !i.n.readAt).length,
-  'messages:list': (a) => ({ page: messages.filter((m) => m.message.channelId === a.channelId), isDone: true, continueCursor: '' }),
+  'messages:list': (a) => ({ page: messages.filter((m) => m.message.channelId === a.channelId).sort((a, b) => b.message._creationTime - a.message._creationTime), isDone: true, continueCursor: '' }),
   'messages:channel': (a) => ({ channel: channels.find((c) => c._id === a.channelId) ?? channels[0], canPost: true }),
   'messages:thread': (a) => {
+    if (threads.has(a.rootId)) return threads.get(a.rootId);
     const root = messages.find((m) => m.message._id === a.rootId) ?? messages[1];
-    return { root, replies: [msg(root.message.channelId, 'mclaude000', 'On it. Reading the issue and the failing test first.', 38 * min, { parentId: root.message._id }), messages[0]] };
+    const thread = { root, replies: [...Array.from({ length: 16 }, (_, i) => msg(root.message.channelId, i % 2 ? 'mmaya00000' : 'msam000000', 'Review ' + (i + 1) + ': checked the smaller screen layout and recorded the remaining feedback in the launch checklist.', (30 - i) * min, { parentId: root.message._id })), msg(root.message.channelId, 'mclaude000', 'The fixes are ready for review. I have added the remaining checks to the issue.', 4 * min, { parentId: root.message._id }), msg(root.message.channelId, 'mmaya00000', 'Thanks. All eighteen checks are recorded in the launch checklist; I will review the final pass this afternoon.', 2 * min, { parentId: root.message._id })] };
+    threads.set(a.rootId, thread);
+    return thread;
   },
   'issues:list': () => ({ rows: issues.map(issueRow), canEdit: true, canComment: true }),
   'issues:mine': () => issues.slice(0, 5).map((issue) => ({ issue, key: `VAL-${issue.number}`, project: { _id: 'p_vale', name: 'Vale', color: '#0e7490' } })),
   'issues:get': (a) => {
-    const issue = { ...(issues.find((i) => i._id === a.issueId) ?? issues[8]), description: 'Stripe sometimes sends the same webhook twice when our handler is slow.\n\n- Make the handler idempotent\n- Retry failed deliveries with backoff\n- Log every attempt' };
+    const source = issues.find((i) => i._id === a.issueId) ?? issues[8];
+    const pdf = source._id === 'i30';
+    const issue = { ...source, description: pdf
+      ? "The final line of a student's CV disappears from the A4 PDF when several sections run onto a second page.\n\n- Keep the last line on the page\n- Check A4 and Letter on every template\n- Match the download to the preview"
+      : 'Stripe sometimes sends the same webhook twice when our handler is slow.\n\n- Make the handler idempotent\n- Retry failed deliveries with backoff\n- Log every attempt' };
     return {
       ...issueRow(issue),
       creator: person('mrohit0000'),
       activity: [
         { entry: { _id: 'a1', _creationTime: NOW - 9 * hour, issueId: issue._id, authorId: 'mscout0000', kind: 'change', body: 'set priority to Urgent' }, author: person('mscout0000'), names: {} },
-        { entry: { _id: 'a2', _creationTime: NOW - 40 * min, issueId: issue._id, authorId: 'mrohit0000', kind: 'comment', body: 'The duplicate charges came from this. Let us fix it before launch.' }, author: person('mrohit0000'), names: {} },
-        { entry: { _id: 'a3', _creationTime: NOW - 5 * min, issueId: issue._id, authorId: 'mclaude000', kind: 'comment', body: 'Opened **#128**: the handler now stores the event id and skips repeats. Tests pass.' }, author: person('mclaude000'), names: {} },
+        { entry: { _id: 'a2', _creationTime: NOW - 40 * min, issueId: issue._id, authorId: 'mrohit0000', kind: 'comment', body: pdf ? 'The second page loses the final project name. Let us fix it before launch.' : 'The duplicate charges came from this. Let us fix it before launch.' }, author: person('mrohit0000'), names: {} },
+        { entry: { _id: 'a3', _creationTime: NOW - 5 * min, issueId: issue._id, authorId: 'mclaude000', kind: 'comment', body: pdf ? 'Opened **#128**: every line now appears in the preview and the A4 and Letter downloads. Tests pass.' : 'Opened **#128**: the handler now stores the event id and skips repeats. Tests pass.' }, author: person('mclaude000'), names: {} },
       ],
       canEdit: true,
       canComment: true,
@@ -217,8 +237,16 @@ const answers: Record<string, (a: Any) => Any> = {
     { _id: 'rc1', display: 'KRNL-7Q4X', role: 'member', perms: ALL, uses: 3, revoked: false, createdAt: NOW - 5 * day },
     { _id: 'rc2', display: 'VALE-2M9K', projectId: 'p_vale', projectName: 'Vale', role: 'guest', perms: ALL, uses: 1, maxUses: 5, revoked: false, createdAt: NOW - 2 * day },
   ],
-  'search:all': (a) => (a.q ? [{ kind: 'issue', id: 'i38', title: 'VAL-38 Stripe webhook retries', sub: 'Vale', projectId: 'p_vale' }] : []),
+  'search:all': (a) => (a.q ? [
+    ...issues.map((issue) => ({ kind: 'issue', id: issue._id, title: issue.title, sub: `VAL-${issue.number} · Vale`, projectId: 'p_vale' })),
+    ...docsMeta.map((doc) => ({ kind: 'doc', id: doc._id, title: doc.title, sub: 'Document · Vale', projectId: 'p_vale' })),
+    ...boards.map((board) => ({ kind: 'board', id: board._id, title: board.name, sub: 'Board · Vale', projectId: 'p_vale' })),
+  ] : []),
   'inbox:markRead': () => null,
+  'history:projects': () => HP.map(([name, sessions]) => ({ name, sessions })),
+  'history:facets': () => ({ kinds: KINDS, outcomes: OUTCOMES, topics: TOPICS }),
+  'history:list': () => ({ page: historySessions.slice(0, 40).map((s) => ({ ...s, _id: s.id, messageCount: s.messages, summary: 'Reviewed the options and agreed the next steps with the team.' })), isDone: true, continueCursor: '' }),
+  'history:search': () => ({ messages: [], sessions: [], items: [] }),
   'history:map': () => historySessions,
   'historyWeb:mapItemsAll': () => historyItems,
   'history:messages': ({ sessionId }: Any) => {
@@ -259,3 +287,20 @@ export function answer(name: string, args: Any) {
   }
   return f(args);
 }
+
+/** Local preview interactions. This module is excluded from the production app. */
+export function previewMutation(name: string, args: Any) {
+  if (name === 'messages:send') {
+    const item = msg(args.channelId, args.authorId ?? 'mrohit0000', args.body, 0, { parentId: args.parentId, needsReply: args.needsReply });
+    if (args.parentId) answers['messages:thread']({ rootId: args.parentId }).replies.push(item);
+    else messages.unshift(item);
+    window.dispatchEvent(new Event('atlas-preview-update'));
+    return item.message._id;
+  }
+  if (name === 'rooms:createCode') return { display: 'KRNL-7Q4X' };
+  if (name === 'keys:startPairing') return { pairingId: 'preview-pairing', code: 'PREVIEW-ONLY' };
+  return null;
+}
+window.addEventListener('atlas-preview-incoming', ((event: CustomEvent) => {
+  previewMutation('messages:send', { ...event.detail, authorId: 'mmaya00000' });
+}) as EventListener);

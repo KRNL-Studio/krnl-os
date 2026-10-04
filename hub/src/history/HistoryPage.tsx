@@ -57,7 +57,7 @@ export function Labels({ s }: { s: { kind?: string; outcome?: string; topic?: st
   );
 }
 
-const row = 'block w-full rounded-md px-2 py-2.5 text-left hover:bg-muted/60 focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none';
+const row = 'history-list-row block w-full rounded-md px-2 py-2.5 text-left hover:bg-muted/60 focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none';
 const all = { value: '', label: '' };
 
 function Browse({ base }: { base: string }) {
@@ -79,13 +79,13 @@ function Browse({ base }: { base: string }) {
   return (
     <>
       <PageHeader title="History">
-        <Button variant="ghost" size="sm" onClick={() => setImporting(true)}><Upload /> <span className="hidden sm:inline">Import from claude.ai / ChatGPT</span><span className="sm:hidden">Import</span></Button>
-        <Button variant="ghost" size="sm" render={<Link to={`${base}/map`} />}><Network /> <span className="hidden sm:inline">Map</span></Button>
+        <Button variant="ghost" size="sm" aria-haspopup="dialog" onClick={() => setImporting(true)}><Upload /> <span className="hidden sm:inline">Import from claude.ai / ChatGPT</span><span className="sm:hidden">Import</span></Button>
+        <Button variant="ghost" size="sm" aria-label="History map" render={<Link to={`${base}/map`} />}><Network /> Map</Button>
       </PageHeader>
       {importing && <Suspense fallback={null}><ImportDialog open onOpenChange={setImporting} base={base} /></Suspense>}
       <div className="mx-auto w-full max-w-3xl px-4 py-5">
         {empty ? (
-          <Empty title="No history yet" action={<Button onClick={() => setImporting(true)}><Upload /> Import from claude.ai / ChatGPT</Button>}>Upload an account export here, or run the importer on your computer for Claude Code and Codex. Only what you and the assistant said is kept, secrets are stripped first, and only you can see it.</Empty>
+          <Empty title="No history yet" action={<Button aria-haspopup="dialog" onClick={() => setImporting(true)}><Upload /> Import from claude.ai / ChatGPT</Button>}>Upload an account export here, or run the importer on your computer for Claude Code and Codex. Only what you and the assistant said is kept, secrets are stripped first, and only you can see it.</Empty>
         ) : (
           <>
             <div className="relative">
@@ -141,7 +141,7 @@ function Browse({ base }: { base: string }) {
                   <li key={s._id}>
                     <Link to={`${base}/${s._id}`} className={cn(row, 'flex items-center gap-3')}>
                       <span className="min-w-0 flex-1">
-                        <span className="block truncate text-sm font-medium">{s.heading ?? s.title}</span>
+                        <span className="history-list-title block truncate text-sm font-medium">{s.heading ?? s.title}</span>
                         <span className="block truncate text-xs text-muted-foreground">{s.summary ?? `${s.messageCount} messages`} · {formatDistanceToNowStrict(s.endedAt, { addSuffix: true })}</span>
                       </span>
                       <span className="hidden shrink-0 items-center gap-1.5 sm:flex">{s.automated && <Badge variant="secondary">agent run</Badge>}<Labels s={s} /><Badge variant="outline">{s.project}</Badge></span>
@@ -197,7 +197,7 @@ function Session({ id, base }: { id: Id<'historySessions'>; base: string }) {
   return (
     <>
       <PageHeader title={data?.session.heading ?? data?.session.title ?? 'Session'}>
-        <Button variant="ghost" size="sm" render={<Link to={base} />}><ArrowLeft /> <span className="hidden sm:inline">Back</span></Button>
+        <Button variant="ghost" size="sm" aria-label="Back to history" render={<Link to={base} />}><ArrowLeft /> <span className="hidden sm:inline">Back</span></Button>
       </PageHeader>
       <div className="mx-auto w-full max-w-3xl px-4 py-5">
         {data === null && <Empty title="Not found">That session is not in your history.</Empty>}

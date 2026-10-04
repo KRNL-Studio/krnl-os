@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { NavLink, useParams } from 'react-router';
 import { formatDistanceToNowStrict } from 'date-fns';
@@ -31,16 +31,33 @@ const TABS = [
 
 export function Settings() {
   const { tab = 'general' } = useParams();
+  const activeTab = useRef<HTMLAnchorElement>(null);
   const w = useWorkspace();
   const base = `/w/${w.workspace._id}/settings`;
+  useLayoutEffect(() => {
+    const link = activeTab.current;
+    const nav = link?.parentElement;
+    if (!link || !nav) return;
+    const reveal = () => {
+      if (nav.scrollWidth > nav.clientWidth) {
+        link.scrollIntoView({ behavior: 'instant', block: 'nearest', inline: 'nearest' });
+      }
+    };
+    reveal();
+    const observer = new ResizeObserver(reveal);
+    observer.observe(nav);
+    observer.observe(link);
+    return () => observer.disconnect();
+  }, [tab]);
   return (
     <>
       <PageHeader title="Settings" />
       <div className="mx-auto flex w-full max-w-5xl flex-col gap-6 px-4 py-6 md:flex-row">
-        <nav aria-label="Settings sections" className="-mx-4 flex shrink-0 gap-1 overflow-x-auto px-4 [scrollbar-width:none] md:mx-0 md:w-48 md:flex-col md:overflow-visible md:px-0">
+        <nav aria-label="Settings sections" className="-mx-4 flex shrink-0 gap-1 overflow-x-auto scroll-px-4 px-4 [scrollbar-width:none] md:mx-0 md:w-48 md:flex-col md:overflow-visible md:px-0">
           {TABS.filter((t) => !t.admin || isAdmin(w)).map((t) => (
             <NavLink
               key={t.key}
+              ref={t.key === tab ? activeTab : undefined}
               to={t.key === 'general' ? base : `${base}/${t.key}`}
               end
               className={({ isActive }) =>
@@ -135,18 +152,18 @@ function MemberList({ rows, onEdit }: { rows: Row[]; onEdit?: (r: Row) => void }
   return (
     <ul className="animate-rise divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised">
       {rows.map((r) => (
-        <li key={r.member._id} className="flex items-center gap-3 px-3 py-2.5">
+        <li key={r.member._id} className="member-list-row flex items-center gap-3 px-3 py-2.5">
           <Avatar name={r.member.name} url={r.avatarUrl} agent={r.member.kind === 'agent'} size={30} />
           <div className="min-w-0 flex-1">
-            <p className="truncate text-sm font-medium">
+            <p className="member-list-title truncate text-sm font-medium">
               {r.member.name}
               {r.member._id === w.me._id && <span className="text-muted-foreground"> (you)</span>}
             </p>
-            <p className="truncate text-xs text-muted-foreground">{r.email ?? summarize(r, w)}</p>
+            <p className="truncate text-xs text-muted-foreground"><span className="member-role-inline hidden capitalize">{r.member.role} · </span>{r.email ?? summarize(r, w)}</p>
           </div>
-          <Badge variant="secondary" className="capitalize">{r.member.role}</Badge>
+          <Badge variant="secondary" className="member-list-role capitalize">{r.member.role}</Badge>
           {onEdit && !(r.member._id === w.me._id && (r.member.role === 'owner' || r.member.role === 'admin')) && (
-            <Button variant="ghost" size="sm" onClick={() => onEdit(r)} aria-label={`Edit access for ${r.member.name}`}>
+            <Button variant="ghost" size="sm" aria-haspopup="dialog" onClick={() => onEdit(r)} aria-label={`Edit access for ${r.member.name}`}>
               Access
             </Button>
           )}
@@ -297,7 +314,7 @@ function Codes() {
   const now = Date.now();
   return (
     <Section title="Room codes" desc="Anyone who enters a live code joins that room with its access. Revoke a code to close it; people already in stay in.">
-      <Button size="sm" onClick={() => setInvite(true)}>
+      <Button size="sm" aria-haspopup="dialog" onClick={() => setInvite(true)}>
         <Plus /> New code
       </Button>
       <ul className="animate-rise mt-4 divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised">
@@ -343,7 +360,7 @@ function AgentKeys() {
       <Section title="Device keys" desc="Each device's agents use its key. Revoking one cuts every agent on that device off at once.">
         <ul className="animate-rise divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised">
           {keys?.map((k) => (
-            <li key={k._id} className={cn('flex flex-wrap items-center gap-3 px-3 py-2.5', k.revoked && 'opacity-60')}>
+            <li key={k._id} className={cn('device-list-row flex flex-wrap items-center gap-3 px-3 py-2.5', k.revoked && 'opacity-60')}>
               <span className="min-w-0 flex-1">
                 <span className="block text-sm font-medium">{k.label} <span className="font-mono text-xs text-muted-foreground">…{k.hint}</span></span>
                 <span className="block text-xs text-muted-foreground">

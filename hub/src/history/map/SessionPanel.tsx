@@ -5,6 +5,7 @@ import { api } from '../../../convex/_generated/api';
 import type { Id } from '../../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
 import { Skeleton } from '@/components/ui/skeleton';
+import { Sheet, SheetContent, SheetTitle } from '@/components/ui/sheet';
 import { cn } from '@/lib/utils';
 
 /** Confidence as a small meter: how sure Jev was of a label. */
@@ -33,7 +34,7 @@ export function SessionPanel({ id, base, onClose, onOpen }: { id: string; base: 
   const s = data?.session;
   return (
     <div className="flex h-full min-h-0 flex-col">
-      <div className="flex items-start gap-2 border-b px-4 py-3">
+      <div data-sheet-handle className="flex items-start gap-2 border-b px-4 py-3">
         <div className="min-w-0 flex-1">
           {data === undefined ? <Skeleton className="h-5 w-3/4" /> : <h2 className="font-display text-base leading-snug font-bold tracking-[-0.02em]">{s?.heading ?? s?.title ?? 'Not found'}</h2>}
           {s && (
@@ -42,7 +43,7 @@ export function SessionPanel({ id, base, onClose, onOpen }: { id: string; base: 
             </p>
           )}
         </div>
-        <Button variant="ghost" size="icon-sm" aria-label="Close" onClick={onClose}><X /></Button>
+        <Button variant="ghost" size="icon-sm" data-sheet-dismiss aria-label="Close" onClick={onClose}><X /></Button>
       </div>
       <div className="min-h-0 flex-1 space-y-4 overflow-y-auto px-4 py-4">
         {data === undefined && <><Skeleton className="h-4" /><Skeleton className="h-4 w-5/6" /><Skeleton className="h-16" /></>}
@@ -88,17 +89,15 @@ export function SessionPanel({ id, base, onClose, onOpen }: { id: string; base: 
   );
 }
 
-export const Panel = ({ open, children, mobile }: { open: boolean; children: React.ReactNode; mobile: boolean }) => (
-  <aside
-    aria-label="Session"
-    aria-hidden={!open}
-    inert={!open}
-    className={cn(
-      'absolute z-30 bg-card shadow-raised transition-transform duration-300 ease-out',
-      mobile ? 'inset-x-0 bottom-0 h-[58%] rounded-t-2xl border-t' : 'top-0 right-0 h-full w-[380px] border-l',
-      open ? 'translate-x-0 translate-y-0' : mobile ? 'translate-y-full' : 'translate-x-full',
-    )}
-  >
-    {children}
-  </aside>
-);
+export function Panel({ open, children, mobile, onClose }: { open: boolean; children: React.ReactNode; mobile: boolean; onClose: () => void }) {
+  if (mobile) return <Sheet open={open} onOpenChange={(o) => !o && onClose()}>
+    <SheetContent side="bottom" className="map-sheet rounded-t-2xl p-0" showCloseButton={false}>
+      <SheetTitle className="sr-only">History session</SheetTitle>
+      {children}
+    </SheetContent>
+  </Sheet>;
+  return <aside aria-label="Session" aria-hidden={!open} inert={!open} className={cn(
+    'absolute top-0 right-0 z-30 h-full w-[380px] border-l bg-card shadow-raised transition-transform duration-300 ease-out',
+    open ? 'translate-x-0' : 'translate-x-full',
+  )}>{children}</aside>;
+}

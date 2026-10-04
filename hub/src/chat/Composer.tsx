@@ -1,6 +1,6 @@
-import { forwardRef, useImperativeHandle, useMemo, useRef, useState } from 'react';
+import { forwardRef, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from 'convex/react';
-import { ArrowUp, CircleHelp } from 'lucide-react';
+import { ArrowUp, Check, CircleHelp } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import { Button } from '@/components/ui/button';
 import { Avatar } from '@/shell/Avatar';
@@ -59,6 +59,18 @@ export const Composer = forwardRef<
   const picked = useRef(new Map<string, string>(initial?.picked ?? []));
   const area = useRef<HTMLTextAreaElement>(null);
 
+  useLayoutEffect(() => {
+    const el = area.current;
+    if (!el) return;
+    const resize = () => {
+      el.style.height = 'auto';
+      el.style.height = Math.min(el.scrollHeight, 240) + 'px';
+    };
+    resize();
+    window.addEventListener('resize', resize);
+    return () => window.removeEventListener('resize', resize);
+  }, [text]);
+
   useImperativeHandle(ref, () => ({
     focus: () => area.current?.focus(),
     setText: (s: string) => setText(s),
@@ -70,15 +82,9 @@ export const Composer = forwardRef<
     return people.filter((p) => p.name.toLowerCase().includes(q)).slice(0, 6);
   }, [people, query]);
 
-  const grow = (el: HTMLTextAreaElement) => {
-    el.style.height = 'auto';
-    el.style.height = Math.min(el.scrollHeight, 240) + 'px';
-  };
-
   const onChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const value = e.target.value;
     setText(value);
-    grow(e.target);
     const caret = e.target.selectionStart;
     const before = value.slice(0, caret);
     const m = /(^|\s)@([^\s@]{0,30})$/.exec(before);
@@ -136,18 +142,20 @@ export const Composer = forwardRef<
     if (e.key === 'ArrowUp' && !text && onArrowUpEmpty) { e.preventDefault(); onArrowUpEmpty(); }
   };
 
-  const listId = useMemo(() => 'mentions-' + Math.random().toString(36).slice(2), []);
+  const listId = useId();
 
   return (
     <div className={cn('relative rounded-xl bg-card shadow-raised transition-shadow focus-within:ring-2 focus-within:ring-ring/35', compact && 'rounded-md')}>
       {query && matches.length > 0 && (
-        <ul id={listId} role="listbox" aria-label="Mention someone" className="absolute bottom-full left-0 z-20 mb-1 w-64 overflow-hidden rounded-xl border bg-popover p-1 shadow-raised">
+        <ul id={listId} role="listbox" aria-label="Mention someone" className="absolute bottom-full left-0 z-20 mb-1 max-h-[min(280px,45vh)] w-72 max-w-full overflow-y-auto rounded-xl border bg-popover p-1 shadow-raised">
           {matches.map((c, i) => (
             <li
               key={c.id}
               role="option"
               aria-selected={i === active}
-              onMouseDown={(e) => { e.preventDefault(); pick(c); }}
+              onPointerDown={(e) => { e.preventDefault(); pick(c); }}
+              tabIndex={0}
+              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(c); } }}
               className={cn('flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-sm', i === active && 'bg-muted')}
             >
               <Avatar name={c.name} url={c.avatarUrl} agent={c.kind === 'agent'} size={20} />
@@ -168,7 +176,6 @@ export const Composer = forwardRef<
         aria-label={placeholder}
         aria-autocomplete="list"
         aria-controls={query ? listId : undefined}
-        aria-expanded={!!(query && matches.length)}
         className="block max-h-60 w-full resize-none bg-transparent px-3 pt-2.5 pb-1 text-sm outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed"
       />
       <div className="flex items-center gap-1 px-2 pb-1.5">
@@ -185,14 +192,14 @@ export const Composer = forwardRef<
             <CircleHelp /> {question ? 'Needs reply' : 'Ask'}
           </Button>
         )}
-        <span className="ml-auto hidden text-xs text-muted-foreground md:inline">
+        <span data-mobile-hide className="ml-auto hidden text-xs text-muted-foreground md:inline">
           <kbd className="font-sans">Enter</kbd> to send · <kbd className="font-sans">Shift+Enter</kbd> new line · <kbd className="font-sans">@</kbd> mention
         </span>
         {onCancel && (
           <Button type="button" size="xs" variant="ghost" onClick={onCancel}>Cancel</Button>
         )}
-        <Button type="button" size="icon-sm" aria-label="Send" onClick={() => void send()} disabled={disabled || !text.trim()}>
-          <ArrowUp />
+        <Button type="button" className="composer-send ml-auto md:ml-0" size={onCancel ? 'sm' : 'icon-sm'} aria-label={onCancel ? 'Save changes' : 'Send'} onClick={() => void send()} disabled={disabled || !text.trim()}>
+          {onCancel ? <><Check /> Save</> : <><ArrowUp /><span data-mobile-only className="hidden">Send</span></>}
         </Button>
       </div>
     </div>
