@@ -155,3 +155,18 @@ test('document tables can be edited with touch controls',async({page})=>{
  await page.getByRole('menuitem',{name:'Add row below',exact:true}).click();
  await expect(table.locator('tr')).toHaveCount(rows+1);
 });
+
+test('incoming content preserves an active message edit',async({page})=>{
+ await page.goto('/w/ws1/chat/c_general');
+ await page.getByRole('textbox',{name:'Message #general'}).fill('The final launch checklist is ready to review.');
+ await page.getByRole('button',{name:'Send',exact:true}).click();
+ const message=page.locator('article').filter({has:page.getByText('The final launch checklist is ready to review.',{exact:true})});
+ await message.getByRole('button',{name:'More actions',exact:true}).click();
+ await page.getByRole('menuitem',{name:'Edit',exact:true}).click();
+ const editor=page.locator('.message-editor');await expect(editor.getByRole('textbox',{name:'Edit message'})).toBeFocused();
+ const before=await editor.boundingBox();
+ await page.evaluate(()=>window.dispatchEvent(new CustomEvent('atlas-preview-incoming',{detail:{channelId:'c_general',body:'Please check the owners and review dates in the launch checklist. '.repeat(100)}})));
+ await expect(page.getByRole('log').locator('article')).toHaveCount(9);
+ const after=await editor.boundingBox();expect(after.y).toBeCloseTo(before.y,0);
+ await expect(editor.getByRole('button',{name:'Save changes'})).toBeInViewport();
+});

@@ -73,7 +73,7 @@ export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
   const w = useWorkspace();
   const isMobile = useIsMobile();
   const feedRef = useRef<HTMLDivElement>(null);
-  const onFeedScroll = useFeedScroll(feedRef, results[0]?.message._id, results.length);
+  const onFeedScroll = useFeedScroll(feedRef, results[0]?.message._id, results.length, editing !== null);
 
   // Older pages load when the top of the feed scrolls into view.
   useEffect(() => {
@@ -210,7 +210,7 @@ function Thread({ rootId, canPost }: { rootId: Id<'messages'>; canPost: boolean 
   const send = useSend();
   const [editing, setEditing] = useState<Id<'messages'> | null>(null);
   const feedRef = useRef<HTMLDivElement>(null);
-  const onFeedScroll = useFeedScroll(feedRef, t?.replies.slice(-1)[0]?.message._id, t?.replies.length ?? 0);
+  const onFeedScroll = useFeedScroll(feedRef, t?.replies.slice(-1)[0]?.message._id, t?.replies.length ?? 0, editing !== null);
   if (t === undefined) return <p className="p-4 text-sm text-muted-foreground">Loading…</p>;
   if (t === null) return <p className="p-4 text-sm text-muted-foreground">This thread is gone.</p>;
   return (
