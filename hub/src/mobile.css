@@ -9,7 +9,7 @@
 
 @media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
   /* Actual control boxes leave room between neighbours, unlike inflated pseudo hit areas. */
-  button, [role='button'], [role='tab'], [role='menuitem'], [role='option'], summary,
+  button, [role='button'], [role='tab'], [role='menuitem'], [role='menuitemradio'], [role='menuitemcheckbox'], [role='option'], summary,
   [data-slot='button'], nav a, [data-slot='sidebar-menu-button'], [data-slot='sidebar-menu-sub-button'] {
     min-height: 44px;
     min-width: 44px;

@@ -305,7 +305,7 @@ function Message({
       <div className="min-w-0 flex-1">
           <div className={cn("message-heading flex flex-wrap items-center gap-x-2 gap-y-1", grouped && "mobile-grouped-heading hidden")}>
             <b className="text-[13.5px] font-semibold tracking-tight">{author.name}</b>
-            {author.kind === 'agent' && <span className="rounded-[5px] bg-primary/10 px-1.5 py-px text-[10.5px] font-medium text-primary">agent</span>}
+            {author.kind === 'agent' && <span className="rounded-[5px] bg-primary/10 px-1.5 py-px text-[10.5px] font-medium text-primary dark:text-accent-foreground">agent</span>}
             <time className="text-xs text-muted-foreground tabular-nums" dateTime={new Date(at(m)).toISOString()} title={format(at(m), 'PPpp')}>
               {time}
             </time>

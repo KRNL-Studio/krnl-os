@@ -1,4 +1,4 @@
-import { forwardRef, useId, useImperativeHandle, useMemo, useRef, useState } from 'react';
+import { forwardRef, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from 'convex/react';
 import { ArrowUp, CircleHelp } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
@@ -59,6 +59,18 @@ export const Composer = forwardRef<
   const picked = useRef(new Map<string, string>(initial?.picked ?? []));
   const area = useRef<HTMLTextAreaElement>(null);
 
+  useLayoutEffect(() => {
+    const el = area.current;
+    if (!el) return;
+    const resize = () => {
+      el.style.height = 'auto';
+      el.style.height = Math.min(el.scrollHeight, 240) + 'px';
+    };
+    resize();
+    window.addEventListener('resize', resize);
+    return () => window.removeEventListener('resize', resize);
+  }, [text]);
+
   useImperativeHandle(ref, () => ({
     focus: () => area.current?.focus(),
     setText: (s: string) => setText(s),
@@ -70,15 +82,9 @@ export const Composer = forwardRef<
     return people.filter((p) => p.name.toLowerCase().includes(q)).slice(0, 6);
   }, [people, query]);
 
-  const grow = (el: HTMLTextAreaElement) => {
-    el.style.height = 'auto';
-    el.style.height = Math.min(el.scrollHeight, 240) + 'px';
-  };
-
   const onChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const value = e.target.value;
     setText(value);
-    grow(e.target);
     const caret = e.target.selectionStart;
     const before = value.slice(0, caret);
     const m = /(^|\s)@([^\s@]{0,30})$/.exec(before);
