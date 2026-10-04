@@ -222,7 +222,7 @@ function BoardPage() {
   };
 
   return (
-    <div className={cn('flex h-(--shell-h) flex-col', presenting && 'fixed inset-0 z-50 h-dvh bg-background')}>
+    <div data-presenting={presenting || undefined} className={cn('phone-board flex h-(--shell-h) flex-col', presenting && 'fixed inset-0 z-50 h-dvh bg-background')}>
       {!presenting && (
         <PageHeader
           back={{ to: base, label: 'Back to boards' }}

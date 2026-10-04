@@ -113,11 +113,18 @@
     overflow: hidden;
   }
   [data-slot='sheet-content'] > [data-slot='sheet-close'] { right: calc(12px + env(safe-area-inset-right)); top: calc(12px + env(safe-area-inset-top)); }
-  [data-slot='sheet-content'].thread-sheet { width: 100% !important; max-width: none; border: 0; }
+  [data-slot='sheet-content'].thread-sheet { width: 100% !important; max-width: none; border: 0; padding-bottom: 0; }
   [data-slot='sheet-content'].map-sheet { top: auto !important; bottom: max(0px, calc(100dvh - var(--visual-top, 0px) - var(--visual-h, 100dvh))) !important; height: calc(var(--visual-h, 100dvh) * 0.65) !important; }
   [data-slot='sheet-content'].properties-sheet { width: 100% !important; overflow-y: auto; }
   .chat-composer { padding-bottom: max(8px, env(safe-area-inset-bottom)); }
   :root[data-keyboard] .chat-composer { padding-bottom: 8px; }
+  /* Keep the embedded canvas itself above the home indicator. */
+  .phone-board { padding-bottom: env(safe-area-inset-bottom); }
+  .phone-board[data-presenting] {
+    top: var(--visual-top, 0px);
+    height: var(--visual-h, 100dvh);
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+  }
   .channel-tabs { padding: 4px 8px; }
   .channel-tabs a { min-height: 44px; max-width: 240px; }
   .channel-tabs a span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
