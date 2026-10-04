@@ -170,8 +170,8 @@ function AppSidebar({ data }: { data: WorkspaceData }) {
         <SidebarGroup>
           <SidebarGroupLabel>Projects</SidebarGroupLabel>
           {canCreateProject && (
-            <SidebarGroupAction title="New project" aria-label="New project" onClick={openNewProject}>
-              <Plus />
+            <SidebarGroupAction className="phone-new-project" title="New project" aria-label="New project" onClick={openNewProject}>
+              <Plus /><span data-mobile-only className="hidden">New</span>
             </SidebarGroupAction>
           )}
           <SidebarGroupContent>

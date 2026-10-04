@@ -173,7 +173,7 @@ const members = people.map((m) => ({
 }));
 
 const runs: Any[] = [
-  { _id: 'r1', status: 'running', prompt: 'Pick up VAL-38 and open a PR', startedAt: NOW - 12 * min, agentId: 'mclaude000' },
+  { _id: 'r1', status: 'running', prompt: 'Pick up VAL-38 and open a PR', startedAt: NOW - 12 * min, agentId: 'mclaude000', tail: 'Reviewing the webhook retry handler.\nUpdated the event identifier check.\nRunning the regression tests for duplicate deliveries.\nWaiting for the final review before opening a pull request.' },
   { _id: 'r2', status: 'done', prompt: 'Morning triage of new issues', startedAt: NOW - 9 * hour, endedAt: NOW - 9 * hour + 4 * min, exit: 0, agentId: 'mscout0000' },
   { _id: 'r3', status: 'failed', prompt: 'Update the launch plan from #general', startedAt: NOW - day, endedAt: NOW - day + min, exit: 1, agentId: 'mclaude000' },
 ].map((r) => ({
@@ -237,7 +237,11 @@ const answers: Record<string, (a: Any) => Any> = {
     { _id: 'rc1', display: 'KRNL-7Q4X', role: 'member', perms: ALL, uses: 3, revoked: false, createdAt: NOW - 5 * day },
     { _id: 'rc2', display: 'VALE-2M9K', projectId: 'p_vale', projectName: 'Vale', role: 'guest', perms: ALL, uses: 1, maxUses: 5, revoked: false, createdAt: NOW - 2 * day },
   ],
-  'search:all': (a) => (a.q ? [{ kind: 'issue', id: 'i38', title: 'VAL-38 Stripe webhook retries', sub: 'Vale', projectId: 'p_vale' }] : []),
+  'search:all': (a) => (a.q ? [
+    ...issues.map((issue) => ({ kind: 'issue', id: issue._id, title: issue.title, sub: `VAL-${issue.number} · Vale`, projectId: 'p_vale' })),
+    ...docsMeta.map((doc) => ({ kind: 'doc', id: doc._id, title: doc.title, sub: 'Document · Vale', projectId: 'p_vale' })),
+    ...boards.map((board) => ({ kind: 'board', id: board._id, title: board.name, sub: 'Board · Vale', projectId: 'p_vale' })),
+  ] : []),
   'inbox:markRead': () => null,
   'history:projects': () => HP.map(([name, sessions]) => ({ name, sessions })),
   'history:facets': () => ({ kinds: KINDS, outcomes: OUTCOMES, topics: TOPICS }),

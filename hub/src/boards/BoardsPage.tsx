@@ -56,13 +56,13 @@ export function BoardsPage() {
             {mobile ? 'Create a board on a computer. Once shared, you can explore it by touch and present each card here.' : 'A board is an infinite canvas to lay a subject out on with cards, arrows and images, and then present it, one step at a time.'}
           </Empty>
         ) : (
-          <ul className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+          <ul className="board-library grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
             {data.boards.map((b) => (
               <li key={b._id}>
-                <Link to={`${base}/${b._id}`} className="group block rounded-xl bg-card p-3 shadow-raised transition-[transform,box-shadow] duration-200 hover:-translate-y-0.5">
-                  <BoardThumbnail cards={b.preview} />
-                  <p className="truncate px-1 text-sm font-medium tracking-tight">{b.name}</p>
-                  <p className="px-1 pb-0.5 text-xs text-muted-foreground">
+                <Link to={`${base}/${b._id}`} className="board-library-row group block rounded-xl bg-card p-3 shadow-raised transition-[transform,box-shadow] duration-200 hover:-translate-y-0.5">
+                  <BoardThumbnail cards={b.preview} className="board-library-preview mb-3 h-32" />
+                  <p className="board-library-title truncate px-1 text-sm font-medium tracking-tight">{b.name}</p>
+                  <p className="board-library-meta px-1 pb-0.5 text-xs text-muted-foreground">
                     {b.cards} card{b.cards === 1 ? '' : 's'} · {b.updatedBy} · {formatDistanceToNowStrict(b.updatedAt, { addSuffix: true })}
                   </p>
                 </Link>

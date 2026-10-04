@@ -135,16 +135,16 @@ function MemberList({ rows, onEdit }: { rows: Row[]; onEdit?: (r: Row) => void }
   return (
     <ul className="animate-rise divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised">
       {rows.map((r) => (
-        <li key={r.member._id} className="flex items-center gap-3 px-3 py-2.5">
+        <li key={r.member._id} className="member-list-row flex items-center gap-3 px-3 py-2.5">
           <Avatar name={r.member.name} url={r.avatarUrl} agent={r.member.kind === 'agent'} size={30} />
           <div className="min-w-0 flex-1">
-            <p className="truncate text-sm font-medium">
+            <p className="member-list-title truncate text-sm font-medium">
               {r.member.name}
               {r.member._id === w.me._id && <span className="text-muted-foreground"> (you)</span>}
             </p>
-            <p className="truncate text-xs text-muted-foreground">{r.email ?? summarize(r, w)}</p>
+            <p className="truncate text-xs text-muted-foreground"><span className="member-role-inline hidden capitalize">{r.member.role} · </span>{r.email ?? summarize(r, w)}</p>
           </div>
-          <Badge variant="secondary" className="capitalize">{r.member.role}</Badge>
+          <Badge variant="secondary" className="member-list-role capitalize">{r.member.role}</Badge>
           {onEdit && !(r.member._id === w.me._id && (r.member.role === 'owner' || r.member.role === 'admin')) && (
             <Button variant="ghost" size="sm" aria-haspopup="dialog" onClick={() => onEdit(r)} aria-label={`Edit access for ${r.member.name}`}>
               Access
@@ -343,7 +343,7 @@ function AgentKeys() {
       <Section title="Device keys" desc="Each device's agents use its key. Revoking one cuts every agent on that device off at once.">
         <ul className="animate-rise divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised">
           {keys?.map((k) => (
-            <li key={k._id} className={cn('flex flex-wrap items-center gap-3 px-3 py-2.5', k.revoked && 'opacity-60')}>
+            <li key={k._id} className={cn('device-list-row flex flex-wrap items-center gap-3 px-3 py-2.5', k.revoked && 'opacity-60')}>
               <span className="min-w-0 flex-1">
                 <span className="block text-sm font-medium">{k.label} <span className="font-mono text-xs text-muted-foreground">…{k.hint}</span></span>
                 <span className="block text-xs text-muted-foreground">

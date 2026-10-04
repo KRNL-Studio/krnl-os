@@ -2,10 +2,11 @@ import { useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { Link, useNavigate } from 'react-router';
 import { formatDistanceToNowStrict } from 'date-fns';
-import { Archive, ArchiveRestore, ArrowRight, AtSign, CircleDot, CircleHelp, FolderPlus, Hash, MessageSquare, Play, Reply, UserPlus } from 'lucide-react';
+import { Archive, ArchiveRestore, ArrowRight, AtSign, CircleDot, CircleHelp, FolderPlus, Hash, MessageSquare, MoreHorizontal, Play, Reply, UserPlus } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import type { FunctionReturnType } from 'convex/server';
 import { Button } from '@/components/ui/button';
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { Empty, PageHeader } from '@/shell/PageHeader';
 import { Avatar } from '@/shell/Avatar';
@@ -140,7 +141,7 @@ function Row({ item }: { item: Item }) {
   };
 
   return (
-    <li className={cn('group flex items-start gap-3 px-4 py-3.5 transition-colors hover:bg-muted/40', !n.readAt && 'bg-primary/[0.035]')}>
+    <li className={cn('inbox-row group flex items-start gap-3 px-4 py-3.5 transition-colors hover:bg-muted/40', !n.readAt && 'bg-primary/[0.035]')}>
       {actor ? <Avatar name={actor.name} agent={actor.kind === 'agent'} size={28} /> : <k.icon className="size-7 p-1 text-muted-foreground" aria-hidden />}
       <button type="button" onClick={open} className="min-w-0 flex-1 text-left">
         <span className="flex items-center gap-2 text-sm">
@@ -152,9 +153,18 @@ function Row({ item }: { item: Item }) {
           {actor ? `${actor.name} · ` : ''}
           {k.label} · {formatDistanceToNowStrict(n._creationTime, { addSuffix: true })}
         </span>
-        {n.preview && <span className="mt-1 line-clamp-2 block text-sm text-muted-foreground">{n.preview}</span>}
+        {n.preview && <span className="inbox-preview mt-1 line-clamp-2 block text-sm text-muted-foreground">{n.preview}</span>}
       </button>
+      <DropdownMenu>
+        <DropdownMenuTrigger render={<Button data-mobile-only className="hidden" variant="ghost" size="icon-sm" aria-label={`Actions for ${n.title}`} />}><MoreHorizontal /></DropdownMenuTrigger>
+        <DropdownMenuContent align="end">
+          <DropdownMenuItem onClick={() => void setDone({ id: n._id, done: !n.doneAt })}>
+            {n.doneAt ? <ArchiveRestore /> : <Archive />}{n.doneAt ? 'Move back to open' : 'Mark done'}
+          </DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>
       <Button
+        data-mobile-hide
         variant="ghost"
         size="icon-sm"
         aria-label={n.doneAt ? 'Move back to open' : 'Mark done'}

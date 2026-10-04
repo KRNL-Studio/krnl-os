@@ -198,8 +198,8 @@ export const Composer = forwardRef<
         {onCancel && (
           <Button type="button" size="xs" variant="ghost" onClick={onCancel}>Cancel</Button>
         )}
-        <Button type="button" className="ml-auto md:ml-0" size={onCancel ? 'sm' : 'icon-sm'} aria-label={onCancel ? 'Save changes' : 'Send'} onClick={() => void send()} disabled={disabled || !text.trim()}>
-          {onCancel ? <><Check /> Save</> : <ArrowUp />}
+        <Button type="button" className="composer-send ml-auto md:ml-0" size={onCancel ? 'sm' : 'icon-sm'} aria-label={onCancel ? 'Save changes' : 'Send'} onClick={() => void send()} disabled={disabled || !text.trim()}>
+          {onCancel ? <><Check /> Save</> : <><ArrowUp /><span data-mobile-only className="hidden">Send</span></>}
         </Button>
       </div>
     </div>

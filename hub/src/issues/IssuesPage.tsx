@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from 'convex/react';
 import { useMoveIssue, useUpdateIssue } from './optimistic';
-import { useNavigate, useParams } from 'react-router';
+import { Link, useNavigate, useParams } from 'react-router';
 import { ChevronRight, Columns3, List, Plus, Search } from 'lucide-react';
 import { toast } from 'sonner';
 import type { FunctionReturnType } from 'convex/server';
@@ -17,7 +17,8 @@ import { Avatar } from '@/shell/Avatar';
 import { useProject, useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
 import { cn } from '@/lib/utils';
-import { DueLabel, PRIORITIES, STATUS, STATUSES, StatusIcon, type Status } from './meta';
+import { useIsMobile } from '@/hooks/use-mobile';
+import { DueLabel, PRIORITIES, PriorityIcon, STATUS, STATUSES, StatusIcon, type Status } from './meta';
 import { AssigneePicker, PriorityPicker, StatusPicker } from './pickers';
 import { NewIssueDialog } from './NewIssue';
 
@@ -32,6 +33,7 @@ function savedView(): View {
 /** A project's issues, as a list or a board. Keyboard: c new, / search, j k move, Enter open. */
 export function IssuesPage() {
   const { projectId } = useParams();
+  const mobile = useIsMobile();
   const w = useWorkspace();
   const entry = useProject(projectId)!;
   const data = useQuery(api.issues.list, { projectId: projectId as Id<'projects'> });
@@ -90,21 +92,23 @@ export function IssuesPage() {
       <div className="issue-filters flex flex-wrap items-center gap-2 border-b border-border/70 px-4 py-2">
         <div className="relative">
           <Search className="pointer-events-none absolute top-1/2 left-2 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden />
-          <Input ref={search} value={q} onChange={(e) => setQ(e.target.value)} placeholder="Filter issues…" aria-label="Filter issues" className="h-8 w-56 pl-8" onKeyDown={(e) => e.key === 'Escape' && (setQ(''), e.currentTarget.blur())} />
+          <Input ref={search} value={q} onChange={(e) => setQ(e.target.value)} placeholder={mobile ? 'Filter…' : 'Filter issues…'} aria-label="Filter issues" className="h-8 w-56 pl-8" onKeyDown={(e) => e.key === 'Escape' && (setQ(''), e.currentTarget.blur())} />
         </div>
         <NativeSelect
+          className="issue-assignee-filter"
           aria-label="Assignee filter"
           value={who}
           onChange={setWho}
           options={[
             { value: 'all', label: 'Everyone' },
-            { value: 'me', label: 'Assigned to me' },
-            { value: 'agents', label: 'Assigned to agents' },
+            { value: 'me', label: mobile ? 'Me' : 'Assigned to me' },
+            { value: 'agents', label: mobile ? 'Agents' : 'Assigned to agents' },
             { value: 'none', label: 'Unassigned' },
           ]}
         />
         <span className="text-sm text-muted-foreground">{open} open</span>
-        <div className="ml-auto flex rounded-lg bg-muted p-0.5" role="group" aria-label="View">
+        {mobile && <NativeSelect className="phone-issue-view" aria-label="Issue view" value={view} onChange={(v) => setView(v as View)} options={[{ value: 'list', label: 'List' }, { value: 'board', label: 'Board' }]} />}
+        <div data-mobile-hide className="ml-auto flex rounded-lg bg-muted p-0.5" role="group" aria-label="View">
           <Button variant="ghost" size="xs" className={cn(view === 'list' && 'bg-background text-foreground shadow-raised hover:bg-background dark:bg-white/10')} aria-pressed={view === 'list'} onClick={() => setView('list')}>
             <List /> List
           </Button>
@@ -165,6 +169,7 @@ function ListView({
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({ done: true, canceled: true });
   const act = useIssueActions();
   const navigate = useNavigate();
+  const mobile = useIsMobile();
   let index = -1;
   return (
     <div className="min-h-0 flex-1 overflow-y-auto" role="region" aria-label="Issues">
@@ -174,28 +179,47 @@ function ListView({
         const isCollapsed = collapsed[s];
         return (
           <section key={s} aria-label={STATUS[s].label}>
-            <div className="issue-group-header sticky top-0 z-[1] flex h-9 items-center gap-2 border-b border-border/60 bg-muted/70 px-4 backdrop-blur-md">
-              <button
-                type="button"
-                className="flex items-center gap-2 text-[13px] font-medium"
-                aria-expanded={!isCollapsed}
-                onClick={() => setCollapsed((c) => ({ ...c, [s]: !c[s] }))}
-              >
-                <ChevronRight className={cn('size-4 transition-transform', !isCollapsed && 'rotate-90')} aria-hidden />
-                <StatusIcon status={s} /> {STATUS[s].label}
-                <span className="font-normal text-muted-foreground">{group.length}</span>
-              </button>
-              {canEdit && (
-                <Button variant="ghost" size="icon-xs" className="ml-auto" aria-label={`New ${STATUS[s].label} issue`} aria-haspopup="dialog" onClick={() => onAdd(s)}>
-                  <Plus />
-                </Button>
-              )}
-            </div>
+            {mobile ? (
+              <div className="phone-issue-group-header sticky top-0 z-[1] flex items-center gap-2 border-b border-border/60 bg-muted/70 px-3 backdrop-blur-md">
+                <StatusIcon status={s} />
+                <h2 className="text-xs font-medium">{STATUS[s].label} <span className="ml-1 font-normal text-muted-foreground">{group.length}</span></h2>
+                {(s === 'done' || s === 'canceled') && <Button variant="ghost" size="sm" className="ml-auto" aria-expanded={!isCollapsed} onClick={() => setCollapsed((c) => ({ ...c, [s]: !c[s] }))}>{isCollapsed ? 'Show' : 'Hide'}</Button>}
+              </div>
+            ) : (
+              <div className="issue-group-header sticky top-0 z-[1] flex h-9 items-center gap-2 border-b border-border/60 bg-muted/70 px-4 backdrop-blur-md">
+                <button
+                  type="button"
+                  className="flex items-center gap-2 text-[13px] font-medium"
+                  aria-expanded={!isCollapsed}
+                  onClick={() => setCollapsed((c) => ({ ...c, [s]: !c[s] }))}
+                >
+                  <ChevronRight className={cn('size-4 transition-transform', !isCollapsed && 'rotate-90')} aria-hidden />
+                  <StatusIcon status={s} /> {STATUS[s].label}
+                  <span className="font-normal text-muted-foreground">{group.length}</span>
+                </button>
+                {canEdit && (
+                  <Button variant="ghost" size="icon-xs" className="ml-auto" aria-label={`New ${STATUS[s].label} issue`} aria-haspopup="dialog" onClick={() => onAdd(s)}>
+                    <Plus />
+                  </Button>
+                )}
+              </div>
+            )}
             {!isCollapsed &&
               group.map((r) => {
                 index++;
                 const i = index;
                 const selected = i === cursor;
+                if (mobile) return (
+                  <Link key={r.issue._id} to={`${base}/${r.issue._id}`} className="phone-issue-row">
+                    <span className="phone-list-title">{r.issue.title}</span>
+                    <span className="phone-issue-meta">
+                      <PriorityIcon priority={r.issue.priority} />
+                      <span className="font-mono text-[11.5px] tabular-nums">{r.key}</span>
+                      <StatusIcon status={r.issue.status} />
+                      {r.assignee && <span className="ml-auto"><Avatar name={r.assignee.name} url={r.assignee.avatarUrl} agent={r.assignee.kind === 'agent'} size={18} /></span>}
+                    </span>
+                  </Link>
+                );
                 return (
                   <div
                     key={r.issue._id}
@@ -269,8 +293,8 @@ function BoardView({ rows, canEdit, base, onAdd }: { rows: Row[]; canEdit: boole
               <StatusIcon status={s} /> {STATUS[s].label}
               <span className="font-normal text-muted-foreground">{column.length}</span>
               {canEdit && (
-                <Button variant="ghost" size="icon-xs" className="ml-auto" aria-label={`New ${STATUS[s].label} issue`} aria-haspopup="dialog" onClick={() => onAdd(s)}>
-                  <Plus />
+                <Button variant="ghost" size="icon-xs" className="ml-auto phone-add-issue" aria-label={`New ${STATUS[s].label} issue`} aria-haspopup="dialog" onClick={() => onAdd(s)}>
+                  <Plus /><span data-mobile-only className="hidden">Add</span>
                 </Button>
               )}
             </header>

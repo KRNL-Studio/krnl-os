@@ -2,18 +2,20 @@ import { useMemo, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { useSearchParams } from 'react-router';
 import { formatDistanceToNowStrict } from 'date-fns';
-import { Laptop, Play, Plus, Square, Terminal } from 'lucide-react';
+import { Laptop, MoreHorizontal, Play, Plus, Square, Terminal } from 'lucide-react';
 import { toast } from 'sonner';
 import type { FunctionReturnType } from 'convex/server';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { Badge } from '@/components/ui/badge';
 import { Empty, PageHeader } from '@/shell/PageHeader';
 import { Avatar } from '@/shell/Avatar';
 import { atLeast, isAdmin, useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
 import { cn } from '@/lib/utils';
+import { useIsMobile } from '@/hooks/use-mobile';
 import { SummonDialog } from './SummonDialog';
 import { ConnectDevice } from './ConnectDevice';
 import { NewAgent } from './NewAgent';
@@ -47,22 +49,22 @@ export function AgentsPage() {
       <PageHeader title="Agents">
         {isAdmin(w) && (
           <Button variant="outline" size="sm" aria-haspopup="dialog" onClick={() => setConnect(true)} aria-label="Connect a device">
-            <Laptop /> <span className="hidden sm:inline">Connect a device</span>
+            <Laptop /> <span data-mobile-hide>Connect a device</span><span data-mobile-only className="hidden">Connect</span>
           </Button>
         )}
         {canUse && (
           <>
             <Button variant="outline" size="sm" aria-haspopup="dialog" onClick={() => setCreating(true)} aria-label="New agent">
-              <Plus /> <span className="hidden sm:inline">New agent</span>
+              <Plus /> <span data-mobile-hide>New agent</span><span data-mobile-only className="hidden">New</span>
             </Button>
-            <Button size="sm" aria-haspopup="dialog" onClick={() => setSummon('pick')} disabled={!agents.length}>
-              <Play /> Start a run
+            <Button size="sm" aria-label="Start a run" aria-haspopup="dialog" onClick={() => setSummon('pick')} disabled={!agents.length}>
+              <Play /><span data-mobile-hide>Start a run</span><span data-mobile-only className="hidden">Run</span>
             </Button>
           </>
         )}
       </PageHeader>
-      <div className="mx-auto grid w-full max-w-6xl gap-6 px-3 py-4 lg:grid-cols-[320px_1fr]">
-        <section aria-label="Agents">
+      <div className="mx-auto grid w-full max-w-6xl grid-cols-1 gap-6 px-3 py-4 lg:grid-cols-[320px_1fr]">
+        <section className="min-w-0" aria-label="Agents">
           <h2 className="mb-2 text-sm font-semibold">Agents</h2>
           {members && !agents.length ? (
             <div className="rounded-xl bg-card p-4 text-sm shadow-raised">
@@ -76,7 +78,7 @@ export function AgentsPage() {
               {agents.map((m) => {
                 const st = agentState(m, now);
                 return (
-                  <li key={m.member._id} className="flex items-center gap-3 px-3 py-2.5">
+                  <li key={m.member._id} className="agent-list-row flex items-center gap-3 px-3 py-2.5">
                     <span className="relative">
                       <Avatar name={m.member.name} agent size={30} />
                       <span
@@ -85,7 +87,7 @@ export function AgentsPage() {
                       />
                     </span>
                     <span className="min-w-0 flex-1">
-                      <span className="block truncate text-sm font-medium">{m.member.name}</span>
+                      <span className="agent-list-title block truncate text-sm font-medium">{m.member.name}</span>
                       <span className="block truncate text-xs text-muted-foreground">
                         {st.label}
                         {m.member.agent?.hostId
@@ -94,8 +96,8 @@ export function AgentsPage() {
                       </span>
                     </span>
                     {canUse && st.summonable && (
-                      <Button variant="ghost" size="icon-sm" aria-label={`Start a run with ${m.member.name}`} title="Start a run" aria-haspopup="dialog" onClick={() => setSummon(m.member._id)}>
-                        <Play />
+                      <Button className="phone-agent-run" variant="ghost" size="icon-sm" aria-label={`Start a run with ${m.member.name}`} title="Start a run" aria-haspopup="dialog" onClick={() => setSummon(m.member._id)}>
+                        <Play /><span data-mobile-only className="hidden">Run</span>
                       </Button>
                     )}
                   </li>
@@ -108,7 +110,7 @@ export function AgentsPage() {
           </p>
         </section>
 
-        <section aria-label="Runs">
+        <section className="min-w-0" aria-label="Runs">
           <h2 className="mb-2 text-sm font-semibold">Runs</h2>
           {runs && !runs.length ? (
             <Empty title="No runs yet">Every time an agent is started, by you, a mention or another agent, it shows up here live.</Empty>
@@ -138,44 +140,65 @@ const RUN_STYLE: Record<string, string> = {
 
 function RunRow({ r, open, canUse }: { r: Run; open: boolean; canUse: boolean }) {
   const cancel = useMutation(api.runs.cancel);
+  const mobile = useIsMobile();
   const [expanded, setExpanded] = useState(open);
   const { run } = r;
   const live = run.status === 'queued' || run.status === 'running';
   const ask = run.prompt.split('\n\n').slice(1).join('\n\n').trim() || run.prompt;
+  const stop = () => void cancel({ runId: run._id }).catch((e) => toast.error(errorText(e)));
   return (
-    <li className={cn('animate-rise overflow-hidden rounded-xl bg-card shadow-raised', open && 'ring-2 ring-primary/40')}>
-      <div className="flex items-start gap-3 p-3">
-        <Avatar name={r.agent.name} agent size={26} />
-        <div className="min-w-0 flex-1">
-          <div className="flex flex-wrap items-center gap-2 text-sm">
-            <span className="font-medium">{r.agent.name}</span>
-            <Badge className={cn('h-5 border-0 capitalize', RUN_STYLE[run.status])}>
-              {run.status === 'running' && <span className="size-1.5 animate-pulse rounded-full bg-current" aria-hidden />}
-              {run.status}
-            </Badge>
-            <span className="text-xs text-muted-foreground">
-              {run.device ? <><Terminal className="inline size-3" aria-hidden /> {run.device}</> : 'waiting for its device'} ·{' '}
-              {r.requestedBy} · {formatDistanceToNowStrict(run._creationTime, { addSuffix: true })}
-              {run.exit !== undefined && ` · exit ${run.exit}`}
-            </span>
+    <li className={cn('agent-run-row animate-rise overflow-hidden rounded-xl bg-card shadow-raised', open && 'ring-2 ring-primary/40')}>
+      {mobile ? (
+        <div className="flex items-center gap-2 px-3 py-2">
+          <Avatar name={r.agent.name} agent size={26} />
+          <div className="min-w-0 flex-1">
+            <p className="phone-list-title">{ask}</p>
+            <p className="mt-0.5 truncate text-xs text-muted-foreground"><span className="font-medium text-foreground">{r.agent.name}</span> · {run.status} · {formatDistanceToNowStrict(run._creationTime, { addSuffix: true })}</p>
           </div>
-          <p className="mt-1 line-clamp-2 text-sm text-muted-foreground">{ask}</p>
-          {run.tail && (
-            <button type="button" className="mt-1 text-xs font-medium text-primary hover:underline" onClick={() => setExpanded((e) => !e)} aria-expanded={expanded}>
-              {expanded ? 'Hide output' : 'Show output'}
-            </button>
+          <DropdownMenu>
+            <DropdownMenuTrigger render={<Button variant="ghost" size="icon-sm" aria-label={`Run actions: ${ask}`} />}><MoreHorizontal /></DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuItem onClick={() => setExpanded((e) => !e)}>{expanded ? 'Hide details' : run.tail ? 'Show output' : 'Show details'}</DropdownMenuItem>
+              {canUse && live && <DropdownMenuItem onClick={stop}><Square /> Stop run</DropdownMenuItem>}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </div>
+      ) : (
+        <div className="flex items-start gap-3 p-3">
+          <Avatar name={r.agent.name} agent size={26} />
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-2 text-sm">
+              <span className="font-medium">{r.agent.name}</span>
+              <Badge className={cn('h-5 border-0 capitalize', RUN_STYLE[run.status])}>
+                {run.status === 'running' && <span className="size-1.5 animate-pulse rounded-full bg-current" aria-hidden />}
+                {run.status}
+              </Badge>
+              <span className="text-xs text-muted-foreground">
+                {run.device ? <><Terminal className="inline size-3" aria-hidden /> {run.device}</> : 'waiting for its device'} ·{' '}
+                {r.requestedBy} · {formatDistanceToNowStrict(run._creationTime, { addSuffix: true })}
+                {run.exit !== undefined && ` · exit ${run.exit}`}
+              </span>
+            </div>
+            <p className="mt-1 line-clamp-2 text-sm text-muted-foreground">{ask}</p>
+            {run.tail && (
+              <button type="button" className="mt-1 text-xs font-medium text-primary hover:underline" onClick={() => setExpanded((e) => !e)} aria-expanded={expanded}>
+                {expanded ? 'Hide output' : 'Show output'}
+              </button>
+            )}
+          </div>
+          {canUse && live && (
+            <Button variant="ghost" size="sm" onClick={stop}>
+              <Square /> Stop
+            </Button>
           )}
         </div>
-        {canUse && live && (
-          <Button variant="ghost" size="sm" onClick={() => void cancel({ runId: run._id }).catch((e) => toast.error(errorText(e)))}>
-            <Square /> Stop
-          </Button>
-        )}
-      </div>
-      {expanded && run.tail && (
-        <pre className="max-h-72 overflow-auto border-t bg-muted/50 p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap">{run.tail}</pre>
+      )}
+      {expanded && (run.tail || mobile) && (
+        <div className="border-t">
+          {mobile && <p className="px-3 pt-2 text-xs text-muted-foreground">{run.device ?? 'Waiting for its device'} · Requested by {r.requestedBy}{run.exit !== undefined && ` · exit ${run.exit}`}</p>}
+          {run.tail && <pre className="max-h-72 overflow-auto bg-muted/50 p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap">{run.tail}</pre>}
+        </div>
       )}
     </li>
   );
 }
-

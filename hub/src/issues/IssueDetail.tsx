@@ -3,7 +3,7 @@ import { useMutation, useQuery } from 'convex/react';
 import { useUpdateIssue } from './optimistic';
 import { Link, useNavigate, useParams } from 'react-router';
 import { format, formatDistanceToNowStrict } from 'date-fns';
-import { Pencil, Play, SlidersHorizontal, Trash2, X } from 'lucide-react';
+import { Bot, Pencil, SlidersHorizontal, Trash2, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
@@ -128,10 +128,10 @@ export function IssueDetail() {
         }
         title={data.key}
       >
-        <Button data-mobile-only className="md:hidden" variant="ghost" size="icon-sm" aria-label="Issue properties" aria-haspopup="dialog" onClick={() => setPropertiesOpen(true)}><SlidersHorizontal /></Button>
+        <Button data-mobile-only className="md:hidden" variant="ghost" size="sm" aria-label="Issue properties" aria-haspopup="dialog" onClick={() => setPropertiesOpen(true)}><SlidersHorizontal /> Details</Button>
         {atLeast(entry.perms.agents, 'edit') && (
           <Button variant="outline" size="sm" aria-label="Hand to an agent" aria-haspopup="dialog" onClick={() => setRunning(true)}>
-            <Play /> <span data-mobile-hide>Hand to an agent</span>
+            <Bot /> <span data-mobile-hide>Hand to an agent</span><span data-mobile-only className="hidden">Agent</span>
           </Button>
         )}
         {canDelete && (

@@ -118,7 +118,7 @@ function ChannelTabs({
       </nav>
       {canAdd && (
         <Button variant="ghost" size="sm" aria-label="Channel" aria-haspopup="dialog" onClick={() => setAdding(true)} className="shrink-0 text-muted-foreground">
-          <Plus /><span data-mobile-hide>Channel</span>
+          <Plus /><span>Channel</span>
         </Button>
       )}
       {topic && <p className="hidden max-w-xs truncate text-xs text-muted-foreground lg:block">{topic}</p>}
