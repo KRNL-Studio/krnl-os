@@ -11,7 +11,7 @@ for(const screen of screens){
   const problems=await page.evaluate(()=>{
    const visible=el=>{const r=el.getBoundingClientRect();return r.width>0&&r.height>0&&r.bottom>0&&r.top<innerHeight&&getComputedStyle(el).visibility!=='hidden'&&!el.closest('[inert],[aria-hidden="true"]')};
    const scope=document.querySelector('[role="menu"]')||document.querySelector('[role="dialog"]')||document;
-   const controls=[...scope.querySelectorAll('button,[role="tab"],[role="menuitem"],[role="menuitemradio"],[role="menuitemcheckbox"],[role="option"],nav a,[data-slot="button"],.project-rooms a,.landing header a,.landing .l-btn,.auth-home')].filter(visible);
+   const controls=[...scope.querySelectorAll('button,[role="tab"],[role="menuitem"],[role="menuitemradio"],[role="menuitemcheckbox"],[role="option"],nav a,[data-slot="button"],.project-rooms a,.landing a,.auth-frame a')].filter(visible);
    return controls.filter(el=>{const r=el.getBoundingClientRect();return r.width<43.5||r.height<43.5}).map(el=>({label:el.getAttribute('aria-label')||el.textContent?.trim(),width:el.getBoundingClientRect().width,height:el.getBoundingClientRect().height}));
   });
   expect(problems).toEqual([]);
