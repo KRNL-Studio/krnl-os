@@ -61,19 +61,19 @@ for (const name of ['snapshots', 'deltas']) {
 }
 // Files: _storage keeps Convex's IDs (see registry.ts); the bytes go to <schema>.files.
 const files: { id: string; path: string; type: string; size: number; storage: Row }[] = [];
-for (const d of read(join(dir, '_storage', 'documents.jsonl'))) {
-  const ext = String(d.contentType ?? '').split('/')[1] ?? 'bin';
+for (const d of read(join(dir, '_storage', 'documents.jsonl')) as (Doc & { contentType?: string; internalId?: string; size: number; sha256: string })[]) {
+  const ext = (d.contentType ?? '').split('/')[1] ?? 'bin';
   const candidates = readdirSync(join(dir, '_storage')).filter((f) => f.startsWith(d._id));
   const path = candidates[0] ? join(dir, '_storage', candidates[0]) : join(dir, '_storage', `${d._id}.${ext}`);
   if (!existsSync(path)) {
     problems.push(`_storage ${d._id}: file missing in export`);
     continue;
   }
-  const fileId = String(d.internalId ?? d._id);
+  const fileId = d.internalId ?? d._id;
   files.push({
     id: fileId,
     path,
-    type: String(d.contentType ?? 'application/octet-stream'),
+    type: d.contentType ?? 'application/octet-stream',
     size: Number(d.size),
     storage: { id: d._id, tbl: '_storage', creation_time: d._creationTime, doc: JSON.stringify({ path: fileId, size: d.size, sha256: d.sha256, contentType: d.contentType ?? null }) },
   });

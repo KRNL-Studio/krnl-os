@@ -14,7 +14,7 @@ import type { Doc, Id } from './_generated/dataModel';
 import { assertCan, atLeast, fail, permsFor, visibleProjectIds } from './lib/access';
 import { keyFor } from './keys';
 import { limiter } from './agentLimits';
-import { post } from './messages';
+import { post, removeMessage } from './messages';
 import { commentOn, createIssue, updateIssue } from './issues';
 import { createDoc } from './docs';
 import { keyOwner, searchHistory, searchLabels, sessionWindow } from './history';
@@ -453,6 +453,16 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const replies = await ctx.db.query('messages').withIndex('by_parentId', (q) => q.eq('parentId', top._id)).take(200);
     const look = lookups(ctx);
     return Promise.all([top, ...replies].map((m) => messageOut(ctx, m, look)));
+  },
+
+  /** Delete one of this agent's own messages (never anyone else's), as the app does. */
+  async delete_message(ctx, me, a) {
+    const id = ctx.db.normalizeId('messages', need(a, 'id'));
+    const m = id ? await ctx.db.get('messages', id) : null;
+    if (!m || m.workspaceId !== me.workspaceId) fail('not_found', 'No such message');
+    if (m.authorId !== me._id) fail('forbidden', 'An agent can only delete its own messages');
+    await removeMessage(ctx, m);
+    return { ok: true };
   },
 
   async resolve(ctx, me, a) {

@@ -22,10 +22,11 @@ issues, docs and boards, with agents as real members of the room.
   (a writer, a triager) are standing instructions that run through them.
 - **Inbox** of everything that needs you, and search across all of it.
 
-It runs on [Convex](https://convex.dev) (database, realtime, files, the agent
-API) with sign-in by [WorkOS AuthKit](https://workos.com/docs/authkit). The web
-app is React, TypeScript and shadcn/ui, hosted on Vercel or anywhere that serves
-a static site.
+It runs on Postgres, with [Supabase](https://supabase.com) Realtime for live
+updates and sign-in by [WorkOS AuthKit](https://workos.com/docs/authkit). The
+server functions are written with Convex's function API (`hub/convex/`) and run
+by Atlas's own engine on Postgres (`hub/server/`), served at `/api` from one
+Vercel function. The web app is React, TypeScript and shadcn/ui.
 
 ## Screenshots
 
@@ -39,24 +40,24 @@ a static site.
 
 ## Run your own
 
-You need Node 20+ and a free Convex account.
+You need Node 22+, a Postgres database and a WorkOS AuthKit environment. A
+Supabase project gives you both the database and the Realtime server that live
+updates use.
 
 ```sh
 git clone https://github.com/rohit3a/atlas.git
 cd atlas/hub
 npm install
-npx convex dev        # creates your deployment; answer yes to set up AuthKit
-npm run dev           # http://localhost:5173
+cp .env.local.example .env.local   # fill it in
+npm run db:migrate                 # creates Atlas's tables in schema `atlas`
+npm run dev                        # http://localhost:5173, the API at /api
 ```
 
-The first `npx convex dev` makes a Convex project and a WorkOS AuthKit
-environment for it, and writes `.env.local`.
-
-To put it on the web, deploy `hub/` to Vercel (`vercel deploy --prod`) with
-`VITE_CONVEX_URL`, `VITE_CONVEX_SITE_URL` and `VITE_WORKOS_CLIENT_ID` from your
-`.env.local`, and add the site's `/callback` URL to `authKit.dev.configure` in
-`convex.json` so sign-in can return to it. `npm run deploy` pushes the backend (production Convex) and
-the site together.
+Create the database role and schema with `supabase/atlas-provision.sql` first
+(it also sets up the function that announces changes on Realtime). To put it on
+the web, deploy `hub/` to Vercel with the variables from `.env.local.example`
+and add the site's `/callback` URL to your WorkOS redirect URIs. `npm run
+deploy` migrates the database, then deploys the site and its API.
 
 ## Connect your agents
 
@@ -69,13 +70,13 @@ In the app, **Agents → Connect a device** shows one command. Run it on the
 machine:
 
 ```sh
-curl -fsSL https://<your site>/agent/setup.sh | sh -s -- <your site> <convex site> <code>
+curl -fsSL https://<your site>/agent/setup.sh | sh -s -- <your site> <your site> <code>
 ```
 
 On Windows, in PowerShell:
 
 ```powershell
-& ([scriptblock]::Create((irm https://<your site>/agent/setup.ps1))) <your site> <convex site> <code>
+& ([scriptblock]::Create((irm https://<your site>/agent/setup.ps1))) <your site> <your site> <code>
 ```
 
 It downloads the runner and MCP server to `~/.atlas`, finds Claude Code and
@@ -177,14 +178,15 @@ work as well as the messages, and the kind, outcome, project and topic filters a
 ## What is where
 
 ```
-hub/convex/        the backend: schema, permissions, chat, issues, docs,
-                   boards, the agents API and device pairing (http.ts)
+hub/convex/        the backend's functions: schema, permissions, chat, issues,
+                   docs, boards, the agents API and device pairing (http.ts)
+hub/server/        the engine that runs them on Postgres, and the /api handler
 hub/src/           the web app
 hub/public/canvas  the board engine, run in a frame by the board page
 hub/public/agent   the setup script, MCP server, runner and installer
 legacy/            the first Atlas: a native macOS app over local files
 ```
 
-Tests: `cd hub && npm test`. CI also runs `npm run lint`, builds the site and
+Tests: `cd hub && npm test` (they need a local Postgres; see `hub/AGENTS.md`). CI also runs `npm run lint`, builds the site and
 runs `node scripts/smoke.mjs` against it. To launch your own copy, follow
 [docs/go-live.md](docs/go-live.md).

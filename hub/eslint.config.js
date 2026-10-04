@@ -10,6 +10,7 @@ export default defineConfig([
   {
     ignores: [
       'dist',
+      'api/_server.mjs',
       'eslint.config.js',
       'convex/_generated',
       'convex/**/*.ts',

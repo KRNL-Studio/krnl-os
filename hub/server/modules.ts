@@ -1,5 +1,5 @@
 // Every module of Convex functions the engine can run, by the path Convex names it with.
-// Generated from convex/*.ts; tests/engine-modules.test.ts fails if this list drifts.
+// Generated from convex/*.ts by `npm run codegen`; server/engine.test.ts fails if it drifts.
 type Loader = () => Promise<Record<string, unknown>>;
 
 export const appModules: Record<string, Loader> = {

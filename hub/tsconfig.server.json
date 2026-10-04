@@ -20,6 +20,6 @@
     "noUnusedParameters": true,
     "noFallthroughCasesInSwitch": true
   },
-  "include": ["server", "convex"],
+  "include": ["server", "convex", "scripts/*.ts"],
   "exclude": ["convex/_generated/*.js"]
 }

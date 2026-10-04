@@ -65,9 +65,20 @@ export type Root = {
   writes: Map<string, Set<string>>;
   background: Promise<unknown>[];
   scopeCache: Map<string, string | null>;
+  /** A write conflict seen inside a syscall. Convex's wrapper rethrows syscall errors as plain
+   *  Errors, dropping Postgres's code, so the retry loop looks here. */
+  conflict: unknown;
 };
 
+/* A transaction's lifetime, shared by everything running inside it. When a function fails,
+   its other async branches may still be running; once the transaction (or a nested
+   savepoint) has ended they must not touch the connection, which by then may belong to
+   another request's transaction. Every database call checks its gate first. */
+type Gate = { open: boolean; parent: Gate | null };
+const alive = (g: Gate): boolean => g.open && (!g.parent || alive(g.parent));
+
 type Exec = {
+  gate: Gate;
   root: Root;
   kind: 'query' | 'mutation' | 'action' | 'http';
   component: string;
@@ -88,11 +99,18 @@ const current = () => {
 };
 
 export function newRoot(identity: Identity | null): Root {
-  return { identity, reads: new Map(), writes: new Map(), background: [], scopeCache: new Map() };
+  return { identity, reads: new Map(), writes: new Map(), background: [], scopeCache: new Map(), conflict: null };
 }
 
-function exec(root: Root, kind: Exec['kind'], component: string, tx: Tx | null): Exec {
-  return { root, kind, component, tx, streams: new Map(), nextStream: 1, writes: new Map(), jobs: [], storageRemovals: [], paginated: 0 };
+function exec(root: Root, kind: Exec['kind'], component: string, tx: Tx | null, gate: Gate = { open: true, parent: null }): Exec {
+  return { gate, root, kind, component, tx, streams: new Map(), nextStream: 1, writes: new Map(), jobs: [], storageRemovals: [], paginated: 0 };
+}
+
+/** The connection to use for this function: its transaction while that is still open. */
+function dbOf(e: Exec): Tx {
+  if (!e.tx) return cfg().sql;
+  if (!alive(e.gate)) throw new Error('This function has already finished; its transaction is closed');
+  return e.tx;
 }
 
 const addTo = (m: Map<string, Set<string>>, scope: string, table: string) => {
@@ -116,7 +134,7 @@ const silent = (t: TableInfo) => t.component === 'rateLimiter' || t.key.startsWi
 async function viaScope(e: Exec, id: unknown): Promise<string | null> {
   if (typeof id !== 'string') return null;
   if (e.root.scopeCache.has(id)) return e.root.scopeCache.get(id)!;
-  const rows = (await (e.tx ?? cfg().sql).unsafe(`select doc->>'workspaceId' as w from ${D()} where id = $1`, [id])) as unknown as { w: string | null }[];
+  const rows = (await dbOf(e).unsafe(`select doc->>'workspaceId' as w from ${D()} where id = $1`, [id])) as unknown as { w: string | null }[];
   const scope = rows[0]?.w ? `ws:${rows[0].w}` : null;
   e.root.scopeCache.set(id, scope);
   return scope;
@@ -205,7 +223,7 @@ let lastCreation = 0;
 const creationTime = () => (lastCreation = Math.max(Date.now(), lastCreation + 0.001));
 
 async function readRow(e: Exec, id: string): Promise<Row | null> {
-  const rows = (await (e.tx ?? cfg().sql).unsafe(`select id, tbl, creation_time, doc from ${D()} where id = $1`, [id])) as unknown as Row[];
+  const rows = (await dbOf(e).unsafe(`select id, tbl, creation_time, doc from ${D()} where id = $1`, [id])) as unknown as Row[];
   return rows[0] ?? null;
 }
 
@@ -220,7 +238,7 @@ function tableOfId(e: Exec, id: string, table?: string | null): TableInfo {
 
 const needTx = (e: Exec) => {
   if (!e.tx || e.kind === 'query') throw new Error('Writes are only allowed in mutations');
-  return e.tx;
+  return dbOf(e);
 };
 
 /* ---------------------------------------------------------------- queries */
@@ -329,7 +347,7 @@ function openStream(e: Exec, plan: Plan): Stream {
 }
 
 async function fillStream(e: Exec, s: Stream) {
-  const db = e.tx ?? cfg().sql;
+  const db = dbOf(e);
   if (s.search) {
     s.exhausted = true;
     const q = tsQuery(s.search.query);
@@ -358,27 +376,28 @@ async function fillStream(e: Exec, s: Stream) {
 }
 
 async function streamNext(e: Exec, s: Stream): Promise<Record<string, any> | null> {
-  const found: Record<string, any>[] = [];
-  try {
-    for (;;) {
-      if (s.limit !== null && s.returned >= s.limit) return null;
-      if (!s.buffer.length) {
-        if (s.exhausted) return null;
-        await fillStream(e, s);
-        continue;
-      }
-      const doc = s.buffer.shift()!;
-      if (s.filters.every((f) => evalFilter(doc, f))) {
-        s.returned++;
-        found.push(doc);
-        return doc;
-      }
+  const doc = await nextMatch(e, s);
+  // Note the read only once it succeeded: on failure the transaction may be aborted, and a
+  // lookup here would replace the real error (a write conflict the caller retries).
+  if (!s.noted || doc) {
+    s.noted = true;
+    await noteRangeRead(e, s.t, s.eqs, doc ? [doc] : []);
+  }
+  return doc;
+}
+
+async function nextMatch(e: Exec, s: Stream): Promise<Record<string, any> | null> {
+  for (;;) {
+    if (s.limit !== null && s.returned >= s.limit) return null;
+    if (!s.buffer.length) {
+      if (s.exhausted) return null;
+      await fillStream(e, s);
+      continue;
     }
-  } finally {
-    // The first batch decides the scope; later docs only widen it.
-    if (!s.noted || found.length) {
-      s.noted = true;
-      await noteRangeRead(e, s.t, s.eqs, found);
+    const doc = s.buffer.shift()!;
+    if (s.filters.every((f) => evalFilter(doc, f))) {
+      s.returned++;
+      return doc;
     }
   }
 }
@@ -394,7 +413,7 @@ async function queryPage(e: Exec, a: { query: Plan; cursor: string | null; endCu
   if (++e.paginated > 1) throw new Error('Only a single paginated query (`.paginate()`) is allowed per function execution.');
   const s = openStream(e, a.query);
   if (s.search) throw new Error('Paginating a search is not supported');
-  const db = e.tx ?? cfg().sql;
+  const db = dbOf(e);
   const page: Record<string, any>[] = [];
   let continueCursor = '_end_cursor';
   let isDone = false;
@@ -518,20 +537,30 @@ export function restoreError(thrown: unknown): unknown {
 }
 
 const SERIALIZATION = new Set(['40001', '40P01']);
+const isConflict = (err: unknown) => {
+  const code = (err as { code?: string } | null)?.code;
+  return !!code && SERIALIZATION.has(code);
+};
 
 /** Run a query: inside `parent`'s transaction when nested, else in its own snapshot. */
 export async function runQuery(root: Root, path: FunctionPath, args: Record<string, any>, parent?: Exec): Promise<any> {
   const r = await resolve(path, 'query');
   checkArgs(r.args, args, path);
-  const go = async (tx: Tx) => {
-    const e = exec(root, 'query', path.component, tx);
+  const go = async (tx: Tx, gate: Gate) => {
+    const e = exec(root, 'query', path.component, tx, gate);
     const q = queryGeneric({ handler: (ctx: any, a: any) => r.handler({ ...ctx, auth: authFor(e) }, a) });
     const raw = await als.run(e, () => (q as any).invokeQuery(JSON.stringify(convexToJson([args])))).catch((err: unknown) => {
       throw restoreError(err) as Error;
     });
     return jsonToConvex(JSON.parse(raw));
   };
-  const value = parent?.tx ? await go(parent.tx) : await cfg().sql.begin('isolation level repeatable read read only', (tx) => go(tx as Tx));
+  const gate: Gate = { open: true, parent: parent?.tx ? parent.gate : null };
+  let value;
+  try {
+    value = parent?.tx ? await go(dbOf(parent), gate) : await cfg().sql.begin('isolation level repeatable read read only', (tx) => go(tx as Tx, gate));
+  } finally {
+    gate.open = false;
+  }
   checkReturn(r.returns, value, path);
   return value;
 }
@@ -559,25 +588,38 @@ async function mutate(root: Root, component: string, handler: (ctx: any, args: a
     return jsonToConvex(JSON.parse(raw));
   };
   if (parent?.tx && parent.kind === 'mutation') {
-    const tx = parent.tx as TransactionSql<Record<string, never>>;
+    const tx = dbOf(parent) as TransactionSql<Record<string, never>>;
+    const gate: Gate = { open: true, parent: parent.gate };
     return await tx.savepoint(async (sp) => {
-      const e = exec(root, 'mutation', component, sp);
-      const v = await invoke(e);
+      const e = exec(root, 'mutation', component, sp, gate);
+      const v = await invoke(e).catch((err: unknown) => {
+        gate.open = false; // before the savepoint rolls back: nothing more from this call may write
+        throw err as Error;
+      });
       for (const [s, ts] of e.writes) for (const t of ts) addTo(parent.writes, s, t);
       parent.jobs.push(...e.jobs);
       parent.storageRemovals.push(...e.storageRemovals);
       return v;
+    }).finally(() => {
+      gate.open = false;
     });
   }
   for (let attempt = 1; ; attempt++) {
     let e: Exec | null = null;
+    root.conflict = null;
+    const gate: Gate = { open: true, parent: null };
     try {
       const value = await cfg().sql.begin('isolation level serializable', async (tx) => {
-        e = exec(root, 'mutation', component, tx as Tx);
-        const v = await invoke(e);
+        e = exec(root, 'mutation', component, tx as Tx, gate);
+        const v = await invoke(e).catch((err: unknown) => {
+          gate.open = false; // before the rollback: nothing more from this attempt may write
+          throw err as Error;
+        });
         const notify = cfg().notify ?? defaultNotify;
         for (const [scope, tables] of e.writes) await notify(tx as Tx, topicFor(scope), [...tables]);
         return v;
+      }).finally(() => {
+        gate.open = false;
       });
       const done = e as Exec | null;
       if (done) {
@@ -587,10 +629,12 @@ async function mutate(root: Root, component: string, handler: (ctx: any, args: a
       }
       return value;
     } catch (err) {
-      const code = (err as { code?: string }).code;
-      if (code && SERIALIZATION.has(code) && attempt < 8) {
-        await new Promise((res) => setTimeout(res, Math.random() * 20 * attempt));
-        continue;
+      if (isConflict(err) || isConflict(root.conflict)) {
+        if (attempt < 10) {
+          // Back off with jitter: conflicting writers (a runner's poll and a check-in) retry apart.
+          await new Promise((res) => setTimeout(res, (5 + Math.random() * 25) * attempt));
+          continue;
+        }
       }
       throw err;
     }
@@ -636,7 +680,7 @@ async function schedule(e: Exec, a: any): Promise<string> {
     await tx.unsafe(`insert into ${D()} (id, tbl, creation_time, doc) values ($1, $2, $3, $4::text::jsonb)`, [id, t.key, creationTime(), JSON.stringify(convexToJson(doc as never))]);
   };
   if (e.tx && e.kind === 'mutation') {
-    await write(e.tx);
+    await write(dbOf(e));
     e.jobs.push(id);
   } else {
     await cfg().sql.begin((tx) => write(tx as Tx));
@@ -739,7 +783,7 @@ async function asyncSyscall(op: string, json: string): Promise<string> {
       return out(await queryPage(e, a));
     case '1.0/count': {
       const t = tableFor(e.component, a.table);
-      const rows = (await (e.tx ?? cfg().sql).unsafe(`select count(*)::int as n from ${D()} where tbl = $1`, [t.key])) as unknown as { n: number }[];
+      const rows = (await dbOf(e).unsafe(`select count(*)::int as n from ${D()} where tbl = $1`, [t.key])) as unknown as { n: number }[];
       addTo(e.root.reads, 'global', t.key);
       return JSON.stringify(rows[0].n);
     }
@@ -830,7 +874,7 @@ async function asyncSyscall(op: string, json: string): Promise<string> {
       if (!row || row.tbl !== '_storage') return out({});
       const path = String((row.doc as any).path);
       if (e.tx && e.kind === 'mutation') {
-        await e.tx.unsafe(`delete from ${D()} where id = $1`, [a.storageId]);
+        await dbOf(e).unsafe(`delete from ${D()} where id = $1`, [a.storageId]);
         e.storageRemovals.push(path);
       } else {
         await cfg().sql.unsafe(`delete from ${D()} where id = $1`, [a.storageId]);
@@ -851,10 +895,22 @@ async function asyncSyscall(op: string, json: string): Promise<string> {
   }
 }
 
+async function asyncSyscallNoting(op: string, json: string): Promise<string> {
+  try {
+    return await asyncSyscall(op, json);
+  } catch (err) {
+    if (isConflict(err)) {
+      const e = als.getStore();
+      if (e) e.root.conflict = err;
+    }
+    throw err;
+  }
+}
+
 function installGlobal() {
   (globalThis as any).Convex = {
     syscall,
-    asyncSyscall,
+    asyncSyscall: asyncSyscallNoting,
     jsSyscall: async (op: string) => {
       throw new Error(`Unsupported js syscall ${op}`);
     },

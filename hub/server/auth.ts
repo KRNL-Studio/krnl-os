@@ -36,6 +36,13 @@ function identityOf(p: JWTPayload): Identity {
 export async function identify(req: Request): Promise<Identity | null> {
   const token = /^Bearer\s+(\S+)$/i.exec(req.headers.get('authorization') ?? '')?.[1];
   if (!token) return null;
+  // Local development only: `ATLAS_DEV_AS=<tokenIdentifier>` signs the token "dev" in as that
+  // user, so the app can be tried without WorkOS. Never honoured on Vercel.
+  const devAs = process.env.ATLAS_DEV_AS;
+  if (devAs && token === 'dev' && !process.env.VERCEL) {
+    const [issuer, subject] = devAs.split('|');
+    return { tokenIdentifier: devAs, issuer, subject: subject ?? devAs };
+  }
   let lastError: unknown = null;
   for (const clientId of clientIds()) {
     for (const opts of [{ issuer: `https://api.workos.com/user_management/${clientId}` }, { issuer: 'https://api.workos.com/', audience: clientId }]) {

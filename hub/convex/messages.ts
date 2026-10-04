@@ -272,18 +272,23 @@ export const remove = mutation({
   handler: async (ctx, { id }) => {
     const { m, me } = await own(ctx, id);
     if (m.authorId !== me._id && !isAdmin(me)) fail('forbidden', 'You can only delete your own messages');
-    if (m.parentId) {
-      const root = await ctx.db.get('messages', m.parentId);
-      if (root) await ctx.db.patch('messages', root._id, { replyCount: Math.max(0, (root.replyCount ?? 1) - 1) });
-      await ctx.db.delete('messages', id);
-      return null;
-    }
-    // A root with replies keeps its thread: the text goes, the place stays.
-    if (m.replyCount) await ctx.db.patch('messages', id, { body: '_This message was deleted._', mentions: [], editedAt: Date.now() });
-    else await ctx.db.delete('messages', id);
+    await removeMessage(ctx, m);
     return null;
   },
 });
+
+/** Delete a message, as the app and the agent API both do it. A reply goes and its thread's
+ *  count drops; a root with replies keeps its thread: the text goes, the place stays. */
+export async function removeMessage(ctx: MutationCtx, m: Doc<'messages'>) {
+  if (m.parentId) {
+    const root = await ctx.db.get('messages', m.parentId);
+    if (root) await ctx.db.patch('messages', root._id, { replyCount: Math.max(0, (root.replyCount ?? 1) - 1) });
+    await ctx.db.delete('messages', m._id);
+    return;
+  }
+  if (m.replyCount) await ctx.db.patch('messages', m._id, { body: '_This message was deleted._', mentions: [], editedAt: Date.now() });
+  else await ctx.db.delete('messages', m._id);
+}
 
 /** Close a question (or reopen it). */
 export const resolve = mutation({

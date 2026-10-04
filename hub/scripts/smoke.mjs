@@ -6,8 +6,9 @@
  *   node scripts/smoke.mjs https://atlas.krnl.studio
  *
  * It fetches the app shell, a deep link, the favicon, the board engine and the
- * agent setup files, and checks that the app bundle was built with a Convex
- * address. Exits non-zero if any check fails.
+ * agent setup files, and checks that the app bundle was built with a Realtime
+ * address. Against a deployed site it also checks the API answers. Exits non-zero
+ * if any check fails.
  */
 import { spawn } from 'node:child_process';
 import path from 'node:path';
@@ -60,7 +61,7 @@ try {
     bundle += js.body;
     break;
   }
-  check(/https:\/\/[a-z0-9-]+\.[a-z0-9.-]*convex\.cloud/.test(bundle), 'the bundle was built with a Convex address (VITE_CONVEX_URL)');
+  check(/https:\/\/[a-z0-9-]+\.supabase\.co/.test(bundle), 'the bundle was built with a Realtime address (VITE_SUPABASE_URL)');
 
   const favicon = await get('/favicon.svg');
   check(favicon.status === 200 && favicon.body.includes('<svg'), '/favicon.svg');
@@ -68,9 +69,16 @@ try {
   const canvas = await get('/canvas/index.html');
   check(canvas.status === 200 && !canvas.body.includes('<div id="root">'), '/canvas/ serves the board engine, not the app shell');
 
-  for (const file of ['setup.sh', 'setup.ps1', 'install.sh', 'atlas-runner.mjs', 'atlas-mcp.mjs', 'atlas-history.mjs', 'atlas-history-label.mjs']) {
+  for (const file of ['setup.sh', 'setup.ps1', 'install.sh', 'update.sh', 'atlas-runner.mjs', 'atlas-live.mjs', 'atlas-feed.mjs', 'atlas-watch.mjs', 'atlas-mcp.mjs', 'atlas-history.mjs', 'atlas-history-label.mjs']) {
     const r = await get(`/agent/${file}`);
     check(r.status === 200 && !r.body.includes('<div id="root">'), `/agent/${file} is served as a file`);
+  }
+  if (!preview) {
+    // A deployed site: the API is served next to it.
+    const health = await get('/api/health');
+    check(health.status === 200 && health.body.includes('"ok":true'), '/api/health answers');
+    const config = await get('/api/config');
+    check(config.status === 200 && /supabase\.co/.test(config.body), '/api/config names the Realtime server');
   }
 } catch (err) {
   check(false, `could not reach ${site}: ${err.message}`);

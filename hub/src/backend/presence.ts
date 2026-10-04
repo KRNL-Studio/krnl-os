@@ -18,7 +18,7 @@ export default function usePresence(_api: unknown, roomId: string, userId: strin
   const client = useConvex();
   const room = useQuery(api.presence.room, { roomId });
   const [seen, setSeen] = useState<Map<string, number>>(() => new Map());
-  const [, tick] = useState(0);
+  const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
     const rt = client.realtime;
@@ -31,12 +31,17 @@ export default function usePresence(_api: unknown, roomId: string, userId: strin
         else next.delete(id);
         return next;
       });
-    channel.on('broadcast', { event: 'here' }, (msg) => typeof msg.payload?.userId === 'string' && mark(msg.payload.userId, Date.now()));
+    channel.on('broadcast', { event: 'here' }, (msg) => {
+      if (typeof msg.payload?.userId !== 'string') return;
+      const at = Date.now();
+      mark(msg.payload.userId, at);
+      setNow(at);
+    });
     channel.on('broadcast', { event: 'bye' }, (msg) => typeof msg.payload?.userId === 'string' && mark(msg.payload.userId, 0));
     const here = () => void channel.send({ type: 'broadcast', event: 'here', payload: { userId } });
     channel.subscribe((status) => status === REALTIME_SUBSCRIBE_STATES.SUBSCRIBED && here());
     const beat = setInterval(() => !document.hidden && here(), BEAT_MS);
-    const repaint = setInterval(() => tick((n) => n + 1), 10_000);
+    const repaint = setInterval(() => setNow(Date.now()), 10_000);
     const bye = () => void channel.send({ type: 'broadcast', event: 'bye', payload: { userId } });
     window.addEventListener('pagehide', bye);
     return () => {
@@ -49,7 +54,6 @@ export default function usePresence(_api: unknown, roomId: string, userId: strin
   }, [client, room?.topic, userId]);
 
   if (!room) return undefined;
-  const now = Date.now();
   const out: PresenceState[] = [{ userId, online: true, lastDisconnected: 0 }];
   for (const [id, at] of seen) if (id !== userId) out.push({ userId: id, online: now - at < ONLINE_MS, lastDisconnected: at });
   return out;

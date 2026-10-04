@@ -110,3 +110,23 @@ test('claude code joins, hears a mention, claims an issue and reports back', asy
   const inbox = await owner.query(api.inbox.list, { workspaceId });
   expect(inbox.some((i) => i.n.kind === 'mention' && /Fixed/.test(i.n.preview ?? ''))).toBe(true);
 });
+
+test('an agent deletes its own messages, and only its own', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Rohit');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
+  const { key } = await owner.mutation(api.keys.create, { workspaceId, label: 'Test device' });
+  const tokenHash = await sha256(key);
+  const call = (agent: string, action: string, args: object) => t.mutation(internal.agentApi.call, { tokenHash, agent, action, args });
+  const mine = (await call('codex@test', 'post', { text: 'oops, posted twice' })) as { id: string };
+  const theirs = (await call('claude@test', 'post', { text: 'not yours' })) as { id: string };
+  const w = await owner.query(api.workspaces.get, { workspaceId });
+  const general = w!.channels.find((c) => !c.projectId)!._id;
+  const byPerson = await owner.mutation(api.messages.send, { channelId: general, body: 'a person said this' });
+
+  await expect(call('codex@test', 'delete_message', { id: theirs.id })).rejects.toThrow(/only delete its own/);
+  await expect(call('codex@test', 'delete_message', { id: byPerson })).rejects.toThrow(/only delete its own/);
+  expect(await call('codex@test', 'delete_message', { id: mine.id })).toEqual({ ok: true });
+  const left = await owner.query(api.messages.list, { channelId: general, paginationOpts: { numItems: 20, cursor: null } });
+  expect(left.page.map((m) => m.message.body).sort()).toEqual(['a person said this', 'not yours']);
+});

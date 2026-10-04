@@ -5,7 +5,6 @@ import { readdirSync } from 'node:fs';
 import postgres from 'postgres';
 import { expect, test } from 'vitest';
 import { api, internal } from '../convex/_generated/api';
-import type { Id } from '../convex/_generated/dataModel';
 import { setup, signIn } from '../tests/setup';
 import { newId, tableNumberOf } from './engine/ids';
 import { depsOf, newRoot, pathOf, runQuery, topicFor } from './engine/runtime';
@@ -88,7 +87,7 @@ test('a scheduled function runs after the mutation commits', async () => {
   const { t } = await world();
   const userId = await t.run(async (ctx) => {
     const id = await ctx.db.query('users').first();
-    await ctx.scheduler.runAfter(0, internal.history.clearBatch, { userId: id!._id as Id<'users'> });
+    await ctx.scheduler.runAfter(0, internal.history.clearBatch, { userId: id!._id });
     return id!._id;
   });
   expect(userId).toBeTruthy();
@@ -105,4 +104,15 @@ test('every module of functions is registered with the engine', () => {
     .map((f) => f.replace(/\.ts$/, ''))
     .sort();
   expect(Object.keys(appModules).sort()).toEqual(onDisk);
+});
+
+test('concurrent writers to the same document are retried until each commits once', async () => {
+  const { owner, ws } = await world();
+  const project = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Race' });
+  // Every create bumps the project's nextIssueNumber: serializable transactions conflict, and retry.
+  const created = await Promise.all(Array.from({ length: 8 }, (_, i) => owner.mutation(api.issues.create, { projectId: project, title: `Issue ${i}` })));
+  expect(created).toHaveLength(8);
+  const rows = await owner.query(api.issues.list, { projectId: project });
+  const numbers = rows!.rows.map((r: { issue: { number: number } }) => r.issue.number).sort((a: number, b: number) => a - b);
+  expect(numbers).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
 });

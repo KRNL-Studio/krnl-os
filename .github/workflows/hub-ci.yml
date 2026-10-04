@@ -12,6 +12,17 @@ jobs:
     defaults:
       run:
         working-directory: hub
+    services:
+      # The tests run Atlas's functions on the real engine against a real Postgres.
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports: ['54329:5432']
+        options: >-
+          --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 5s --health-retries 20
+    env:
+      ATLAS_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:54329/postgres
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -24,10 +35,10 @@ jobs:
         run: npm run lint
       - run: npm test
       - name: Build
-        run: npx vite build
+        run: npx vite build && node scripts/build-server.mjs
         env:
           # Stand-ins so the bundle builds as it would on Vercel; nothing calls them.
-          VITE_CONVEX_URL: https://ci-smoke-check-123.convex.cloud
-          VITE_CONVEX_SITE_URL: https://ci-smoke-check-123.convex.site
+          VITE_SUPABASE_URL: https://ci-smoke-check.supabase.co
+          VITE_SUPABASE_PUBLISHABLE_KEY: sb_publishable_ci
       - name: Smoke check the built site
         run: node scripts/smoke.mjs
