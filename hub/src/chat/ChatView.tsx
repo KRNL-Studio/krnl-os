@@ -97,7 +97,7 @@ export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
 
   const feed = (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-      <div ref={scroll.ref} onScroll={scroll.onScroll} className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto overscroll-contain px-2 py-3 sm:px-4" role="log" aria-label={`Messages in #${info?.channel.name ?? ''}`} aria-live="polite">
+      <div ref={scroll.ref} onScroll={scroll.onScroll} className="feed-scroll flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto overscroll-contain px-2 py-3 sm:px-4" role="log" aria-label={`Messages in #${info?.channel.name ?? ''}`} aria-live="polite">
         <div className="mt-auto flex min-w-0 shrink-0 flex-col">
         <div ref={top} className="text-muted-foreground">
           {status === 'LoadingMore' || status === 'LoadingFirstPage' ? (
@@ -208,12 +208,12 @@ function Thread({ rootId, canPost }: { rootId: Id<'messages'>; canPost: boolean 
   const t = useQuery(api.messages.thread, { rootId });
   const send = useSend();
   const [editing, setEditing] = useState<Id<'messages'> | null>(null);
-  const scroll = useFeedScroll(t?.replies.at(-1)?.message._id, t?.replies.length ?? 0);
+  const scroll = useFeedScroll(t?.replies.slice(-1)[0]?.message._id, t?.replies.length ?? 0);
   if (t === undefined) return <p className="p-4 text-sm text-muted-foreground">Loading…</p>;
   if (t === null) return <p className="p-4 text-sm text-muted-foreground">This thread is gone.</p>;
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-      <div ref={scroll.ref} onScroll={scroll.onScroll} className="min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain py-2"><div>
+      <div ref={scroll.ref} onScroll={scroll.onScroll} className="feed-scroll min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain py-2"><div>
         <Message item={t.root} grouped={false} inThread editing={editing === t.root.message._id} onEdit={() => setEditing(t.root.message._id)} onDoneEditing={() => setEditing(null)} />
         <div className="mx-4 my-2 flex items-center gap-2 text-xs text-muted-foreground">
           {t.replies.length} {t.replies.length === 1 ? 'reply' : 'replies'}
@@ -276,7 +276,6 @@ function Message({
   const edit = useMutation(api.messages.edit);
   const remove = useMutation(api.messages.remove);
   const resolve = useMutation(api.messages.resolve);
-  const isMobile = useIsMobile();
   const mine = m.authorId === w.me._id;
   const canDelete = mine || isAdmin(w);
   const time = format(at(m), 'HH:mm');
@@ -302,8 +301,7 @@ function Message({
         )}
       </div>
       <div className="min-w-0 flex-1">
-        {(!grouped || isMobile) && (
-          <div className="message-heading flex flex-wrap items-center gap-x-2 gap-y-1">
+          <div className={cn("message-heading flex flex-wrap items-center gap-x-2 gap-y-1", grouped && "mobile-grouped-heading hidden")}>
             <b className="text-[13.5px] font-semibold tracking-tight">{author.name}</b>
             {author.kind === 'agent' && <span className="rounded-[5px] bg-primary/10 px-1.5 py-px text-[10.5px] font-medium text-primary">agent</span>}
             <time className="text-xs text-muted-foreground tabular-nums" dateTime={new Date(at(m)).toISOString()} title={format(at(m), 'PPpp')}>
@@ -330,9 +328,8 @@ function Message({
               </span>
             )}
           </div>
-        )}
         {grouped && (m.kind === 'result' || m.needsReply) && (
-          <div className="flex gap-1.5">
+          <div data-mobile-hide className="flex gap-1.5">
             {m.kind === 'result' && <span className="rounded-full bg-emerald-500/12 px-2 py-px text-[11px] font-medium text-emerald-700 dark:text-emerald-400">Result</span>}
             {m.needsReply && !m.resolved && <span className="rounded-full bg-amber-500/12 px-2 py-px text-[11px] font-medium text-amber-800 dark:text-amber-300">Needs a reply</span>}
           </div>

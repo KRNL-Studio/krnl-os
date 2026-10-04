@@ -21,6 +21,13 @@ export function BlockNoteRender({ editor, editable }: { editor: unknown; editabl
     if (!el) return;
     const label = () => {
       instance.domElement?.setAttribute('aria-label', 'Document content');
+      // BlockNote adds combobox-only aria-expanded to its multiline textbox.
+      instance.domElement?.removeAttribute('aria-expanded');
+      const menu = document.getElementById('bn-suggestion-menu');
+      if (menu) {
+        menu.setAttribute('aria-label', 'Add a document block');
+        menu.tabIndex = 0;
+      }
       for (const table of (instance.domElement ?? el).querySelectorAll<HTMLElement>('.tableWrapper')) {
         table.tabIndex = 0;
         table.setAttribute('role', 'region');
@@ -30,7 +37,7 @@ export function BlockNoteRender({ editor, editable }: { editor: unknown; editabl
     label();
     const timer = setTimeout(label, 0);
     const observer = new MutationObserver(label);
-    observer.observe(el, { childList: true, subtree: true });
+    observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-expanded'] });
     return () => { clearTimeout(timer); observer.disconnect(); };
   }, [instance]);
 
@@ -46,7 +53,7 @@ export function BlockNoteRender({ editor, editable }: { editor: unknown; editabl
           <DropdownMenu onOpenChange={(open) => { if (open) setInTable(instance.getTextCursorPosition().block.type === 'table'); }}>
             <DropdownMenuTrigger render={<Button variant="outline" size="sm" />}><Plus />Add block</DropdownMenuTrigger>
             <DropdownMenuContent align="start">
-              {inTable && ([['Add row below', addRowAfter], ['Add column after', addColumnAfter], ['Delete row', deleteRow], ['Delete column', deleteColumn]] as const).map(([label, command]) => <DropdownMenuItem key={label} onClick={() => { const view = instance.prosemirrorView; command(view.state, view.dispatch); instance.focus(); }}>{label}</DropdownMenuItem>)}
+              {inTable && ([['Add row below', addRowAfter], ['Add column after', addColumnAfter], ['Delete row', deleteRow], ['Delete column', deleteColumn]] as const).map(([label, command]) => <DropdownMenuItem key={label} onClick={() => { const view = instance.prosemirrorView; command(view.state, (tr) => view.dispatch(tr)); instance.focus(); }}>{label}</DropdownMenuItem>)}
               {([['paragraph', 'Paragraph'], ['heading', 'Heading'], ['bulletListItem', 'Bullet list'], ['table', 'Table'], ['codeBlock', 'Code block']] as const).map(([type, label]) => <DropdownMenuItem key={type} onClick={() => add(type)}>{label}</DropdownMenuItem>)}
             </DropdownMenuContent>
           </DropdownMenu>

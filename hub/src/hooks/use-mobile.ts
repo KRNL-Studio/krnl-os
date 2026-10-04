@@ -4,7 +4,7 @@ const MOBILE_BREAKPOINT = 768
 const mobileQuery = `(max-width: ${MOBILE_BREAKPOINT - 1}px), (max-height: 500px) and (pointer: coarse)`
 
 export function useIsMobile() {
-  const [isMobile, setIsMobile] = React.useState<boolean | undefined>(undefined)
+  const [isMobile, setIsMobile] = React.useState(() => window.matchMedia(mobileQuery).matches)
 
   React.useEffect(() => {
     const mql = window.matchMedia(mobileQuery)

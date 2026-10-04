@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useMutation } from 'convex/react';
 import { NavLink, Navigate, useNavigate, useParams } from 'react-router';
 import usePresence from '@convex-dev/presence/react';
@@ -95,10 +95,15 @@ function ChannelTabs({
   const w = useWorkspace();
   const canAdd = useCan('chat', 'edit', projectId) && (projectId || w.me.role !== 'guest');
   const [adding, setAdding] = useState(false);
+  const nav = useRef<HTMLElement>(null);
+  useEffect(() => {
+    const active = nav.current?.querySelector<HTMLElement>('[aria-current="page"]');
+    if (active && nav.current) nav.current.scrollLeft = Math.max(0, active.offsetLeft - nav.current.offsetLeft - 8);
+  }, [current]);
   const topic = channels.find((c) => c._id === current)?.topic;
   return (
     <div className="channel-tabs flex min-w-0 shrink-0 items-center gap-1 border-b px-2 py-1.5">
-      <nav aria-label="Channels" className="flex min-w-0 flex-1 gap-1 overflow-x-auto">
+      <nav ref={nav} aria-label="Channels" className="flex min-w-0 flex-1 gap-1 overflow-x-auto">
         {channels.map((c) => (
           <NavLink
             key={c._id}
@@ -110,12 +115,12 @@ function ChannelTabs({
             <span>{c.name}</span>
           </NavLink>
         ))}
-        {canAdd && (
-          <Button variant="ghost" size="sm" onClick={() => setAdding(true)} className="shrink-0 text-muted-foreground">
-            <Plus /> Channel
-          </Button>
-        )}
       </nav>
+      {canAdd && (
+        <Button variant="ghost" size="sm" aria-label="Channel" onClick={() => setAdding(true)} className="shrink-0 text-muted-foreground">
+          <Plus /><span data-mobile-hide>Channel</span>
+        </Button>
+      )}
       {topic && <p className="hidden max-w-xs truncate text-xs text-muted-foreground lg:block">{topic}</p>}
       {adding && <NewChannel projectId={projectId} base={base} onClose={() => setAdding(false)} />}
     </div>

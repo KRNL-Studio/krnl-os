@@ -5,6 +5,8 @@ export function useSwipeClose(side: 'left' | 'right' | 'top' | 'bottom') {
   const start = useRef<{ x: number; y: number } | null>(null);
   return {
     onTouchStart(e: TouchEvent<HTMLElement>) {
+      start.current = null;
+      if (e.touches.length !== 1) return;
       const touch = e.touches[0];
       const target = e.target as HTMLElement;
       if (!touch || target.closest('button, input, textarea, select, [contenteditable="true"]')) return;

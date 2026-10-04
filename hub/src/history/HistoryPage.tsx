@@ -80,7 +80,7 @@ function Browse({ base }: { base: string }) {
     <>
       <PageHeader title="History">
         <Button variant="ghost" size="sm" onClick={() => setImporting(true)}><Upload /> <span className="hidden sm:inline">Import from claude.ai / ChatGPT</span><span className="sm:hidden">Import</span></Button>
-        <Button variant="ghost" size="sm" render={<Link to={`${base}/map`} />}><Network /> <span className="hidden sm:inline">Map</span></Button>
+        <Button variant="ghost" size="sm" aria-label="History map" render={<Link to={`${base}/map`} />}><Network /> <span className="hidden sm:inline">Map</span></Button>
       </PageHeader>
       {importing && <Suspense fallback={null}><ImportDialog open onOpenChange={setImporting} base={base} /></Suspense>}
       <div className="mx-auto w-full max-w-3xl px-4 py-5">
@@ -197,7 +197,7 @@ function Session({ id, base }: { id: Id<'historySessions'>; base: string }) {
   return (
     <>
       <PageHeader title={data?.session.heading ?? data?.session.title ?? 'Session'}>
-        <Button variant="ghost" size="sm" render={<Link to={base} />}><ArrowLeft /> <span className="hidden sm:inline">Back</span></Button>
+        <Button variant="ghost" size="sm" aria-label="Back to history" render={<Link to={base} />}><ArrowLeft /> <span className="hidden sm:inline">Back</span></Button>
       </PageHeader>
       <div className="mx-auto w-full max-w-3xl px-4 py-5">
         {data === null && <Empty title="Not found">That session is not in your history.</Empty>}

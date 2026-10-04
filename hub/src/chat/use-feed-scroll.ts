@@ -23,10 +23,11 @@ export function useFeedScroll(latest: string | undefined, count: number) {
     if (!el) return;
     const observer = new ResizeObserver(() => {
       if (following.current) el.scrollTop = el.scrollHeight;
+      previous.current.height = el.scrollHeight;
     });
     observer.observe(el);
     if (el.firstElementChild) observer.observe(el.firstElementChild);
     return () => observer.disconnect();
-  }, []);
+  }, [latest, count]);
   return { ref, onScroll };
 }
