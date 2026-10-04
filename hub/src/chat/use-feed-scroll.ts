@@ -11,6 +11,10 @@ export function useFeedScroll(ref: RefObject<HTMLDivElement | null>, latest: str
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
+    // A scroll event can still be queued when an incoming message renders.
+    // Compare with the previous content height to recognise reaching the bottom.
+    const addedLatest = latest !== previous.current.latest && count > previous.current.count;
+    if (addedLatest && previous.current.height - el.clientHeight - el.scrollTop < 64) following.current = true;
     if (following.current) el.scrollTop = el.scrollHeight;
     else if (latest === previous.current.latest && count > previous.current.count) {
       el.scrollTop += el.scrollHeight - previous.current.height;

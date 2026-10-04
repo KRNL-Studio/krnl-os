@@ -120,6 +120,7 @@
   .chat-composer.phone-editing { display: none; }
   .message-editor { padding-bottom: max(8px, env(safe-area-inset-bottom)); }
   .message-editor textarea { max-height: max(48px, min(240px, calc(var(--visual-h, 100dvh) - 260px))); }
+  .chat-composer button[aria-label='Send'], .message-editor button[aria-label='Save changes'] { margin-left: auto; }
   :root[data-keyboard] .chat-composer { padding-bottom: 8px; }
   /* Keep the embedded canvas itself above the home indicator. */
   .phone-board { padding-bottom: env(safe-area-inset-bottom); }

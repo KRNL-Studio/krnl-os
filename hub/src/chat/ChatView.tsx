@@ -301,6 +301,7 @@ function Message({
     };
     const observer = new ResizeObserver(reveal);
     observer.observe(el);
+    observer.observe(feed);
     window.visualViewport?.addEventListener('resize', reveal);
     window.addEventListener('resize', reveal);
     reveal();
