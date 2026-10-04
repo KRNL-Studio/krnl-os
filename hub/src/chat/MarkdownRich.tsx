@@ -13,6 +13,12 @@ export function MarkdownRich({ body, names = {}, className }: { body: string; na
         remarkPlugins={[remarkGfm]}
         urlTransform={(url) => (url.startsWith('mention:') ? url : defaultUrlTransform(url))}
         components={{
+          pre({ children }) {
+            return <div><pre tabIndex={0} role="region" aria-label="Code block">{children}</pre><p className="scroll-hint">Scroll code horizontally →</p></div>;
+          },
+          table({ children }) {
+            return <div><div className="scroll-box" tabIndex={0} role="region" aria-label="Table"><table>{children}</table></div><p className="scroll-hint">Scroll table horizontally →</p></div>;
+          },
           a({ href, children }) {
             if (href?.startsWith('mention:')) {
               return <span className="rounded bg-primary/10 px-1 font-medium text-primary">{children}</span>;

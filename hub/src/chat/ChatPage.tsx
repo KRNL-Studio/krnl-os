@@ -27,7 +27,7 @@ export function Online() {
   if (!online.length) return null;
   const shown = online.slice(0, 5);
   return (
-    <div className="flex items-center" aria-label={`${online.length} online`} title={online.map((s) => people.find((p) => p.id === s.userId)?.name).filter(Boolean).join(', ')}>
+    <div role="group" className="flex items-center" aria-label={`${online.length} online`} title={online.map((s) => people.find((p) => p.id === s.userId)?.name).filter(Boolean).join(', ')}>
       {shown.map((s) => {
         const p = people.find((x) => x.id === s.userId);
         return (
@@ -50,7 +50,7 @@ export function WorkspaceChat() {
   if (!channel) return <Navigate to={`/w/${w.workspace._id}/inbox`} replace />;
   return (
     <div className="flex h-(--shell-h) flex-col">
-      <PageHeader title={<span className="flex items-center gap-1"><Hash className="size-4" aria-hidden />{channel.name}</span>}>
+      <PageHeader title={<span className="flex min-w-0 items-center gap-1"><Hash className="size-4 shrink-0" aria-hidden /><span className="truncate">{channel.name}</span></span>}>
         <Online />
       </PageHeader>
       <ChannelTabs channels={siblings} current={channel._id} base={`/w/${w.workspace._id}/chat`} />
@@ -71,7 +71,7 @@ export function ProjectChat() {
     <div className="flex h-(--shell-h) flex-col">
       <PageHeader
         crumbs={<span className="flex items-center gap-1.5"><span className="size-2.5 rounded-sm" style={{ background: entry.project.color }} aria-hidden />{entry.project.name}</span>}
-        title={<span className="flex items-center gap-1"><Hash className="size-4" aria-hidden />{channel.name}</span>}
+        title={<span className="flex min-w-0 items-center gap-1"><Hash className="size-4 shrink-0" aria-hidden /><span className="truncate">{channel.name}</span></span>}
       >
         <Online />
       </PageHeader>
@@ -97,7 +97,7 @@ function ChannelTabs({
   const [adding, setAdding] = useState(false);
   const topic = channels.find((c) => c._id === current)?.topic;
   return (
-    <div className="flex items-center gap-1 border-b px-2 py-1.5">
+    <div className="channel-tabs flex min-w-0 shrink-0 items-center gap-1 border-b px-2 py-1.5">
       <nav aria-label="Channels" className="flex min-w-0 flex-1 gap-1 overflow-x-auto">
         {channels.map((c) => (
           <NavLink
@@ -107,7 +107,7 @@ function ChannelTabs({
             aria-current={c._id === current ? 'page' : undefined}
           >
             <Hash className="size-3.5" aria-hidden />
-            {c.name}
+            <span>{c.name}</span>
           </NavLink>
         ))}
         {canAdd && (

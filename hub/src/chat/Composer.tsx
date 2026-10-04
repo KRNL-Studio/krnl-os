@@ -1,4 +1,4 @@
-import { forwardRef, useImperativeHandle, useMemo, useRef, useState } from 'react';
+import { forwardRef, useId, useImperativeHandle, useMemo, useRef, useState } from 'react';
 import { useQuery } from 'convex/react';
 import { ArrowUp, CircleHelp } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
@@ -136,18 +136,20 @@ export const Composer = forwardRef<
     if (e.key === 'ArrowUp' && !text && onArrowUpEmpty) { e.preventDefault(); onArrowUpEmpty(); }
   };
 
-  const listId = useMemo(() => 'mentions-' + Math.random().toString(36).slice(2), []);
+  const listId = useId();
 
   return (
     <div className={cn('relative rounded-xl bg-card shadow-raised transition-shadow focus-within:ring-2 focus-within:ring-ring/35', compact && 'rounded-md')}>
       {query && matches.length > 0 && (
-        <ul id={listId} role="listbox" aria-label="Mention someone" className="absolute bottom-full left-0 z-20 mb-1 w-64 overflow-hidden rounded-xl border bg-popover p-1 shadow-raised">
+        <ul id={listId} role="listbox" aria-label="Mention someone" className="absolute bottom-full left-0 z-20 mb-1 max-h-[min(280px,45vh)] w-72 max-w-full overflow-y-auto rounded-xl border bg-popover p-1 shadow-raised">
           {matches.map((c, i) => (
             <li
               key={c.id}
               role="option"
               aria-selected={i === active}
-              onMouseDown={(e) => { e.preventDefault(); pick(c); }}
+              onPointerDown={(e) => { e.preventDefault(); pick(c); }}
+              tabIndex={0}
+              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(c); } }}
               className={cn('flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-sm', i === active && 'bg-muted')}
             >
               <Avatar name={c.name} url={c.avatarUrl} agent={c.kind === 'agent'} size={20} />
@@ -168,7 +170,6 @@ export const Composer = forwardRef<
         aria-label={placeholder}
         aria-autocomplete="list"
         aria-controls={query ? listId : undefined}
-        aria-expanded={!!(query && matches.length)}
         className="block max-h-60 w-full resize-none bg-transparent px-3 pt-2.5 pb-1 text-sm outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed"
       />
       <div className="flex items-center gap-1 px-2 pb-1.5">
@@ -191,7 +192,7 @@ export const Composer = forwardRef<
         {onCancel && (
           <Button type="button" size="xs" variant="ghost" onClick={onCancel}>Cancel</Button>
         )}
-        <Button type="button" size="icon-sm" aria-label="Send" onClick={() => void send()} disabled={disabled || !text.trim()}>
+        <Button type="button" className="ml-auto md:ml-0" size="icon-sm" aria-label="Send" onClick={() => void send()} disabled={disabled || !text.trim()}>
           <ArrowUp />
         </Button>
       </div>
