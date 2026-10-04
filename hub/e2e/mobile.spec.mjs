@@ -105,8 +105,8 @@ test('sheet swipe dismisses and restores its trigger',async({page})=>{
  const trigger=page.getByRole('button',{name:'New issue',exact:true});await trigger.click();
  const dialog=page.getByRole('dialog');const box=await dialog.boundingBox();
  await page.keyboard.press('Tab');expect(await page.evaluate(()=>!!document.activeElement?.closest('[role="dialog"]'))).toBe(true);
- await dialog.dispatchEvent('touchstart',{touches:[{clientX:100,clientY:box.y+20}]});
- await dialog.dispatchEvent('touchend',{changedTouches:[{clientX:100,clientY:box.y+120}]});
+ await dialog.dispatchEvent('touchstart',{touches:[{identifier:1,clientX:100,clientY:box.y+20}]});
+ await dialog.dispatchEvent('touchend',{changedTouches:[{identifier:1,clientX:100,clientY:box.y+120}]});
  await expect(dialog).toHaveCount(0);await expect(trigger).toBeFocused();
 });
 
