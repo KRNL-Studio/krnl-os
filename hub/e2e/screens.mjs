@@ -1,0 +1,44 @@
+const w = '/w/ws1';
+const p = `${w}/p/p_vale`;
+export const screens = [
+ ['inbox', `${w}/inbox`], ['my-issues', `${w}/my-issues`], ['chat', `${w}/chat/c_general`], ['chat-thread', `${w}/chat/c_general?m=msg1`],
+ ['chat-mentions', `${w}/chat/c_general`, async page => { await page.getByRole('textbox', { name: 'Message #general' }).fill('@'); }],
+ ['chat-actions', `${w}/chat/c_general`, async page => { const button = page.getByRole('button', { name: 'More actions', exact: true, hidden: true }).last(); if (await button.isVisible()) await button.click(); }],
+ ['chat-channel-dialog', `${w}/chat/c_general`, async page => { await page.getByRole('button', { name: 'Channel', exact: true }).click(); }],
+ ['project', p], ['project-chat', `${p}/chat/c_vale`], ['long-channel', `${w}/chat/c_design`], ['issues', `${p}/issues`],
+ ['issues-board', `${p}/issues`, async page => { await page.getByRole('button', { name: 'Board', exact: true }).click(); }], ['issue', `${p}/issues/i30`],
+ ['issue-new', `${p}/issues`, async page => { await page.getByRole('button', { name: /New issue/ }).click(); }],
+ ['issue-agent', `${p}/issues/i30`, async page => { await page.getByRole('button', { name: /Hand to an agent/ }).click(); }],
+ ['issue-properties', `${p}/issues/i30`, async page => { await page.getByRole('button', { name: /Status:/ }).click(); }],
+ ['docs', `${p}/docs`], ['doc', `${p}/docs/d1`],
+ ['doc-actions', `${p}/docs/d1`, async page => { await page.getByRole('button', { name: 'Doc actions' }).click(); }],
+ ['boards', `${p}/boards`], ['board', `${p}/boards/b1`],
+ ['board-present', `${p}/boards/b1`, async page => { await page.getByRole('button', { name: 'Present', exact: true }).click(); }],
+ ['agents', `${w}/agents`],
+ ['agent-new', `${w}/agents`, async page => { await page.getByRole('button', { name: 'New agent' }).click(); }],
+ ['agent-connect', `${w}/agents`, async page => { await page.getByRole('button', { name: 'Connect a device' }).click(); }],
+ ['agent-run', `${w}/agents`, async page => { await page.getByRole('button', { name: 'Start a run', exact: true }).click(); }],
+ ['history', `${w}/history`], ['history-session', `${w}/history/ses_0_0`],
+ ['history-import', `${w}/history`, async page => { await page.getByRole('button', { name: /Import/ }).first().click(); }],
+ ['history-map', `${w}/history/map`], ['settings', `${w}/settings`], ['settings-members', `${w}/settings/members`],
+ ['settings-access', `${w}/settings/members`, async page => { await page.getByRole('button', { name: 'Edit access for Sam Okafor' }).click(); }],
+ ['settings-codes', `${w}/settings/codes`], ['invite', `${w}/settings/codes`, async page => { await page.getByRole('button', { name: 'New code' }).click(); }], ['settings-devices', `${w}/settings/agents`],
+ ['navigation', `${w}/inbox`, async page => { await page.getByRole('button', { name: 'Open navigation' }).click(); }],
+ ['project-new', `${w}/inbox`, async page => { await page.getByRole('button', { name: 'Search', exact: true }).click(); await page.getByRole('option', { name: 'New project' }).click(); }],
+ ['search', `${w}/inbox`, async page => { await page.getByRole('button', { name: 'Search', exact: true }).click(); }],
+ ['invite-ready', `${w}/settings/codes`, async page => { await page.getByRole('button', { name: 'New code' }).click(); await page.getByRole('button', { name: 'Make code' }).click(); await page.getByText('Room code ready').waitFor(); }],
+ ['agent-command', `${w}/agents`, async page => { await page.getByRole('button', { name: 'Connect a device' }).click(); await page.getByLabel('Device name').fill('MacBook'); await page.getByRole('button', { name: 'Get setup command' }).click(); await page.getByText('Run this on the device', { exact: true }).waitFor(); }],
+ ['doc-slash', `${p}/docs/d1`, async page => { const editor=page.locator('.tiptap'); await editor.press('Control+End'); await editor.press('Enter'); await editor.press('/'); await page.waitForTimeout(400); }],
+ ['history-map-panel', `${w}/history/map?s=ses_0_0`],
+ ['welcome', '/welcome'], ['join', '/join'], ['signin', '/signin?out'], ['signin-join', '/join?out'], ['landing', '/?out'],
+];
+export async function openScreen(page, [name, url, action]) {
+ await page.goto(url);
+ await page.locator('h1, [role="dialog"]').first().waitFor();
+ if (name.startsWith('doc') && name !== 'docs') await page.locator('.bn-editor').waitFor();
+ if (name.startsWith('board') && name !== 'boards') await page.getByRole('button', { name: 'Present', exact: true }).waitFor({state:'visible'});
+ await page.waitForTimeout(350);
+ if (action) await action(page);
+ if (['chat-channel-dialog','issue-new','issue-agent','agent-new','agent-connect','agent-run','history-import','settings-access','invite','project-new','search','navigation','chat-thread'].includes(name)) await page.getByRole('dialog').waitFor();
+ await page.waitForTimeout(250);
+}

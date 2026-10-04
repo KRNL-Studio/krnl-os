@@ -36,5 +36,11 @@ function noop(): Any {
   (fn as Any).withOptimisticUpdate = () => fn;
   return fn;
 }
-export const useMutation = (_ref: Any) => noop();
+export function useMutation(ref: Any) {
+  const name = getFunctionName(ref);
+  if (name === 'rooms:createCode') return async () => ({ display: 'KRNL-7Q4X' });
+  if (name === 'keys:startPairing') return async () => ({ id: 'preview-pairing', code: 'PREVIEW-ONLY' });
+  return noop();
+}
+export const useConvex = () => ({ query: async (ref: Any, args: Any) => answer(getFunctionName(ref), args) });
 export const useAction = (_ref: Any) => noop();
