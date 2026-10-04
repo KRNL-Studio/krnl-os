@@ -22,6 +22,7 @@ import {
   Sun,
   UserPlus,
   Waypoints,
+  X,
 } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
@@ -130,7 +131,7 @@ function ShellFrame({ data }: { data: WorkspaceData }) {
 
 function AppSidebar({ data }: { data: WorkspaceData }) {
   const { pathname } = useLocation();
-  const { setOpenMobile } = useSidebar();
+  const { setOpenMobile, isMobile } = useSidebar();
   useEffect(() => { setOpenMobile(false); }, [pathname, setOpenMobile]);
   const base = `/w/${data.workspace._id}`;
   const { openPalette, newProject: openNewProject, invite: openInvite } = useShellActions();
@@ -140,15 +141,27 @@ function AppSidebar({ data }: { data: WorkspaceData }) {
 
   return (
     <Sidebar variant="inset" collapsible="offcanvas" aria-label="Workspace navigation">
-      <SidebarHeader>
-        <WorkspaceSwitcher data={data} />
+      <SidebarHeader className="max-md:gap-1.5 max-md:px-2 max-md:pt-2 max-md:pb-1">
+        <div className="flex items-center gap-1">
+          <WorkspaceSwitcher data={data} />
+          {isMobile && (
+            <button
+              type="button"
+              aria-label="Close navigation"
+              onClick={() => setOpenMobile(false)}
+              className="-mr-1 ml-auto flex size-11 shrink-0 items-center justify-center rounded-full text-muted-foreground active:bg-sidebar-accent"
+            >
+              <X className="size-5" aria-hidden />
+            </button>
+          )}
+        </div>
         <button
           type="button"
           aria-haspopup="dialog"
           onClick={(e) => { e.currentTarget.focus({ preventScroll: true }); openPalette(); }}
-          className="mt-1 flex h-8 w-full items-center gap-2 rounded-lg bg-background px-2.5 text-[13px] text-muted-foreground shadow-raised transition-colors hover:text-foreground dark:bg-white/[0.04]"
+          className="mt-1 flex h-8 w-full items-center gap-2 rounded-lg bg-background px-2.5 text-[13px] text-muted-foreground shadow-raised transition-colors hover:text-foreground max-md:mt-0 max-md:h-11 max-md:gap-3 max-md:rounded-xl max-md:px-2.5 max-md:text-[15px] dark:bg-white/[0.04]"
         >
-          <Search className="size-3.5" aria-hidden />
+          <Search className="size-3.5 max-md:size-[18px]" aria-hidden />
           <span className="flex-1 text-left">Search or jump to…</span>
           <Kbd className="max-md:hidden">⌘K</Kbd>
         </button>
@@ -168,12 +181,14 @@ function AppSidebar({ data }: { data: WorkspaceData }) {
         </SidebarGroup>
 
         <SidebarGroup>
-          <SidebarGroupLabel>Projects</SidebarGroupLabel>
-          {canCreateProject && (
-            <SidebarGroupAction className="phone-new-project" title="New project" aria-label="New project" onClick={openNewProject}>
-              <Plus /><span data-mobile-only className="hidden">New</span>
-            </SidebarGroupAction>
-          )}
+          <div className="flex items-center justify-between">
+            <SidebarGroupLabel>Projects</SidebarGroupLabel>
+            {canCreateProject && (
+              <SidebarGroupAction className="static mr-1 after:hidden max-md:-my-1.5 max-md:-mr-1 max-md:size-11 max-md:rounded-full max-md:[&>svg]:size-5" title="New project" aria-label="New project" onClick={openNewProject}>
+                <Plus />
+              </SidebarGroupAction>
+            )}
+          </div>
           <SidebarGroupContent>
             <SidebarMenu>
               {data.projects
@@ -191,7 +206,7 @@ function AppSidebar({ data }: { data: WorkspaceData }) {
         </SidebarGroup>
       </SidebarContent>
 
-      <SidebarFooter>
+      <SidebarFooter className="max-md:gap-0 max-md:border-t max-md:border-sidebar-border max-md:px-2 max-md:py-1.5">
         <SidebarMenu>
           {isAdmin(data) && (
             <SidebarMenuItem>
@@ -252,7 +267,7 @@ function ProjectItem({
       <CollapsibleTrigger render={<SidebarMenuButton isActive={pathname === root} />}>
         <span className="size-2.5 shrink-0 rounded-[3px] shadow-[inset_0_0_0_1px_rgb(0_0_0/0.12)]" style={{ background: project.color }} aria-hidden />
         <span className="truncate">{project.name}</span>
-        <ChevronDown className="ml-auto size-3.5! opacity-0 transition-[transform,opacity] group-hover/menu-button:opacity-60 group-data-[panel-open]/collapsible:rotate-180" aria-hidden />
+        <ChevronDown className="ml-auto size-3.5! opacity-0 max-md:opacity-50 transition-[transform,opacity] group-hover/menu-button:opacity-60 group-data-[panel-open]/collapsible:rotate-180" aria-hidden />
       </CollapsibleTrigger>
       <CollapsibleContent>
         <SidebarMenuSub>
@@ -284,20 +299,20 @@ function WorkspaceSwitcher({ data }: { data: WorkspaceData }) {
         render={
           <button
             type="button"
-            className="flex h-10 w-full items-center gap-2.5 rounded-lg px-2 text-left transition-colors hover:bg-sidebar-accent"
+            className="flex h-10 w-full min-w-0 items-center gap-2.5 rounded-lg px-2 text-left transition-colors hover:bg-sidebar-accent max-md:h-11 max-md:w-auto max-md:max-w-full max-md:gap-2.5 max-md:px-1.5"
             aria-label={`Workspace: ${data.workspace.name}. Switch workspace`}
           />
         }
       >
         <span
-          className="flex size-6 shrink-0 items-center justify-center rounded-md text-xs font-semibold text-white shadow-[inset_0_1px_0_0_rgb(255_255_255/0.25),0_1px_2px_rgb(0_0_0/0.2)]"
+          className="flex size-6 shrink-0 items-center justify-center rounded-md max-md:size-7 text-xs font-semibold text-white shadow-[inset_0_1px_0_0_rgb(255_255_255/0.25),0_1px_2px_rgb(0_0_0/0.2)]"
           style={{ background: `linear-gradient(160deg, color-mix(in oklch, ${data.workspace.color}, white 18%), ${data.workspace.color})` }}
           aria-hidden
         >
           {data.workspace.name.slice(0, 1).toUpperCase()}
         </span>
-        <span className="flex-1 truncate text-sm font-semibold tracking-tight text-sidebar-accent-foreground">{data.workspace.name}</span>
-        <ChevronDown className="size-4 text-muted-foreground" aria-hidden />
+        <span className="flex-1 truncate text-sm font-semibold tracking-tight text-sidebar-accent-foreground max-md:flex-none max-md:text-base">{data.workspace.name}</span>
+        <ChevronDown className="size-4 shrink-0 text-muted-foreground" aria-hidden />
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" className="w-64">
         <DropdownMenuGroup>
