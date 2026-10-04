@@ -176,6 +176,7 @@
   .bn-container table { min-width: 640px; }
   .bn-suggestion-menu, .bn-toolbar { max-width: calc(100vw - 24px) !important; max-height: calc(var(--visual-h, 100dvh) * 0.5); overflow: auto; }
   .bn-toolbar { flex-wrap: wrap; }
+  :root[data-keyboard] .document-editor { padding-bottom: calc(var(--doc-keyboard-space, 0px) + 16px); }
   .bn-suggestion-menu-item[role="option"] { min-height: 44px; }
   .bn-suggestion-menu-item [data-position="right"] { display: none; }
   .cn-input-otp { width: 100%; gap: 8px; justify-content: center; }

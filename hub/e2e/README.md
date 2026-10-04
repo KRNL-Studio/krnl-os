@@ -4,6 +4,8 @@ Run `npm run test:mobile` (on ROG, wrap it in `/home/rohit/Coding/.krnl-orch/bin
 
 Headless engines do not open the native iOS keyboard. The suite exercises the visual viewport resize path; a physical iPhone check remains useful for the OS keyboard, predictive text and notch insets.
 
+The document keyboard case uses the touch block menu and native text insertion, then checks the caret, formatting toolbar and slash menu above a shortened visual viewport. A desktop hardware Return event cannot reproduce native iOS keyboard input in headless WebKit.
+
 For screenshots, start `npm run preview:design -- --port 3058 --strictPort`, then run `node e2e/capture.mjs after`. `ENGINE=chromium`, `WIDTHS=390,375,430,360` and `SCREENS=chat,doc,board` can narrow the run. Captures and measurements go to `/mnt/rog-data/Media/atlas-mobile/`. The screen inventory and interactions are in `screens.mjs`.
 
 Phone boards deliberately allow viewing, touch pan/pinch and presenting. Canvas editing remains a desktop interaction. This keeps taps and swipes from accidentally moving or changing cards.

@@ -14,8 +14,69 @@ export function BlockNoteRender({ editor, editable }: { editor: unknown; editabl
   const { resolvedTheme } = useTheme();
   const mobile = useIsMobile();
   const container = useRef<HTMLDivElement>(null);
+  const focusEditorAfterMenu = useRef(false);
   const [inTable, setInTable] = useState(false);
   const instance = editor as Editor;
+  useLayoutEffect(() => {
+    const el = container.current;
+    const dom = instance.domElement;
+    if (!mobile || !editable || !el || !dom) return;
+    const viewport = window.visualViewport;
+    let frame = 0;
+    let watched: Element | null = null;
+    const update = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        const toolbar = document.querySelector<HTMLElement>('.bn-mobile-formatting-toolbar');
+        if (toolbar !== watched) {
+          if (watched) size.unobserve(watched);
+          if (toolbar) size.observe(toolbar);
+          watched = toolbar;
+        }
+        const keyboard = (viewport?.height ?? innerHeight) < innerHeight * 0.8;
+        const space = `${keyboard ? toolbar?.offsetHeight ?? 0 : 0}px`;
+        if (el.style.getPropertyValue('--doc-keyboard-space') !== space) el.style.setProperty('--doc-keyboard-space', space);
+        const selection = document.getSelection();
+        if (!keyboard || !dom.contains(document.activeElement) || !selection?.rangeCount || !dom.contains(selection.anchorNode)) return;
+        const scroll = el.closest<HTMLElement>('[data-slot="sidebar-inset"]');
+        if (!scroll) return;
+        // WebKit can return an empty DOM range at a block boundary. The editor
+        // resolves that caret to the adjacent text without changing selection.
+        const view = instance.prosemirrorView;
+        if (view.composing) return;
+        if (!selection.focusNode || !dom.contains(selection.focusNode) || view.posAtDOM(selection.focusNode, selection.focusOffset) !== view.state.selection.head) return;
+        const rect = view.coordsAtPos(view.state.selection.head);
+        const bounds = scroll.getBoundingClientRect();
+        const top = Math.max(bounds.top, scroll.querySelector('.atlas-header')?.getBoundingClientRect().bottom ?? bounds.top) + 12;
+        const bottom = Math.min(bounds.bottom, toolbar?.getBoundingClientRect().top ?? bounds.bottom) - 12;
+        if (rect.bottom > bottom) scroll.scrollTop += rect.bottom - bottom;
+        else if (rect.top < top) scroll.scrollTop -= top - rect.top;
+      });
+    };
+    const size = new ResizeObserver(update);
+    size.observe(el);
+    const observer = new MutationObserver(() => {
+      if (document.querySelector('.bn-mobile-formatting-toolbar') !== watched) update();
+    });
+    observer.observe(document.body, { childList: true, subtree: true });
+    const stopSelection = instance.onSelectionChange(update);
+    const stopChange = instance.onChange(update);
+    viewport?.addEventListener('resize', update);
+    viewport?.addEventListener('scroll', update);
+    window.addEventListener('resize', update);
+    update();
+    return () => {
+      cancelAnimationFrame(frame);
+      size.disconnect();
+      observer.disconnect();
+      stopSelection();
+      stopChange();
+      viewport?.removeEventListener('resize', update);
+      viewport?.removeEventListener('scroll', update);
+      window.removeEventListener('resize', update);
+      el.style.removeProperty('--doc-keyboard-space');
+    };
+  }, [instance, mobile, editable]);
   useLayoutEffect(() => {
     const el = container.current;
     if (!el) return;
@@ -27,6 +88,9 @@ export function BlockNoteRender({ editor, editable }: { editor: unknown; editabl
       if (menu && menu.getAttribute('aria-label') !== 'Add a document block') {
         menu.setAttribute('aria-label', 'Add a document block');
         menu.tabIndex = 0;
+      }
+      for (const select of document.querySelectorAll('.bn-mobile-formatting-toolbar [role="combobox"]')) {
+        if (select.getAttribute('aria-label') !== 'Block type') select.setAttribute('aria-label', 'Block type');
       }
       for (const table of (instance.domElement ?? el).querySelectorAll<HTMLElement>('.tableWrapper')) {
         if (table.hasAttribute('aria-label')) continue;
@@ -44,18 +108,19 @@ export function BlockNoteRender({ editor, editable }: { editor: unknown; editabl
   }, [instance]);
 
   const add = (type: 'paragraph' | 'heading' | 'bulletListItem' | 'table' | 'codeBlock') => {
+    focusEditorAfterMenu.current = true;
     const [block] = instance.insertBlocks([{ type }], instance.getTextCursorPosition().block, 'after');
     instance.setTextCursorPosition(block, 'start');
     instance.focus();
   };
   return (
-    <div ref={container} className="min-w-0">
+    <div ref={container} className="document-editor min-w-0">
       {mobile && editable && (
         <div className="mb-4 flex items-center gap-2 px-3" role="toolbar" aria-label="Document tools">
-          <DropdownMenu onOpenChange={(open) => { if (open) setInTable(instance.getTextCursorPosition().block.type === 'table'); }}>
+          <DropdownMenu onOpenChange={(open) => { if (open) { focusEditorAfterMenu.current = false; setInTable(instance.getTextCursorPosition().block.type === 'table'); } }}>
             <DropdownMenuTrigger render={<Button variant="outline" size="sm" />}><Plus />Add block</DropdownMenuTrigger>
-            <DropdownMenuContent align="start">
-              {inTable && ([['Add row below', addRowAfter], ['Add column after', addColumnAfter], ['Delete row', deleteRow], ['Delete column', deleteColumn]] as const).map(([label, command]) => <DropdownMenuItem key={label} onClick={() => { const view = instance.prosemirrorView; command(view.state, (tr) => view.dispatch(tr)); instance.focus(); }}>{label}</DropdownMenuItem>)}
+            <DropdownMenuContent align="start" finalFocus={() => focusEditorAfterMenu.current ? instance.domElement : true}>
+              {inTable && ([['Add row below', addRowAfter], ['Add column after', addColumnAfter], ['Delete row', deleteRow], ['Delete column', deleteColumn]] as const).map(([label, command]) => <DropdownMenuItem key={label} onClick={() => { focusEditorAfterMenu.current = true; const view = instance.prosemirrorView; command(view.state, (tr) => view.dispatch(tr)); instance.focus(); }}>{label}</DropdownMenuItem>)}
               {([['paragraph', 'Paragraph'], ['heading', 'Heading'], ['bulletListItem', 'Bullet list'], ['table', 'Table'], ['codeBlock', 'Code block']] as const).map(([type, label]) => <DropdownMenuItem key={type} onClick={() => add(type)}>{label}</DropdownMenuItem>)}
             </DropdownMenuContent>
           </DropdownMenu>

@@ -173,3 +173,56 @@ test('incoming content preserves an active message edit',async({page})=>{
  const after=await editor.boundingBox();expect(after.y).toBeCloseTo(before.y,0);
  await expect(editor.getByRole('button',{name:'Save changes'})).toBeInViewport();
 });
+
+test('visual viewport keyboard events keep document tools and chat actions visible',async({page},testInfo)=>{
+ await page.addInitScript(()=>{
+  // Headless WebKit exposes zero touch points even with hasTouch enabled.
+  if(!navigator.maxTouchPoints) Object.defineProperty(navigator,'maxTouchPoints',{get:()=>5});
+  const native=window.visualViewport;const viewport=new EventTarget();let height=null;let top=0;
+  Object.defineProperties(viewport,{
+   height:{get:()=>height??native?.height??innerHeight},width:{get:()=>native?.width??innerWidth},
+   offsetTop:{get:()=>top},offsetLeft:{get:()=>0},pageTop:{get:()=>top},pageLeft:{get:()=>0},scale:{get:()=>1},
+  });
+  Object.defineProperty(window,'visualViewport',{value:viewport});
+  window.setPreviewViewport=(nextHeight,nextTop=0)=>{height=nextHeight;top=nextTop;viewport.dispatchEvent(new Event('resize'));viewport.dispatchEvent(new Event('scroll'));};
+ });
+ const fits=async locator=>{
+  const box=await locator.boundingBox();expect(box).not.toBeNull();
+  expect(box.y).toBeGreaterThanOrEqual(23);expect(box.y+box.height).toBeLessThanOrEqual(405);
+  expect(box.x).toBeGreaterThanOrEqual(0);expect(box.x+box.width).toBeLessThanOrEqual(page.viewportSize().width+1);
+ };
+ await loadPreview(page,'/w/ws1/p/p_vale/docs/d1');
+ const editor=page.getByRole('textbox',{name:'Document content'});await editor.tap();
+ await editor.press('Control+End');
+ // Use the touch block control: headless WebKit has no native iOS Return key.
+ await page.getByRole('button',{name:'Add block',exact:true}).tap();
+ await page.getByRole('menuitem',{name:'Paragraph',exact:true}).tap();
+ await page.evaluate(()=>window.setPreviewViewport(380,24));
+ const toolbar=page.locator('.bn-mobile-formatting-toolbar');await expect(toolbar).toBeVisible();await fits(toolbar);
+ const small=await toolbar.locator('button').evaluateAll(els=>els.filter(el=>{const r=el.getBoundingClientRect();return r.width<44||r.height<44}).map(el=>el.getAttribute('aria-label')));
+ expect(small).toEqual([]);
+ await page.keyboard.insertText('x');
+ await expect.poll(()=>page.evaluate(()=>{
+  const selection=document.getSelection();const tools=document.querySelector('.bn-mobile-formatting-toolbar');
+  const range=selection?.rangeCount?selection.getRangeAt(0):null;let rect=range?.getBoundingClientRect();
+  // Safari sometimes collapses to the paragraph element, giving a zero DOM range.
+  if(!rect?.height&&selection?.focusNode){
+   const node=selection.focusNode;
+   if(node.nodeType===Node.TEXT_NODE&&selection.focusOffset>0){const char=document.createRange();char.setStart(node,selection.focusOffset-1);char.setEnd(node,selection.focusOffset);rect=char.getBoundingClientRect();}
+   else if(node.nodeType===Node.ELEMENT_NODE) rect=(node.querySelector('.bn-inline-content')||node).getBoundingClientRect();
+  }
+  return !!rect?.height&&!!tools&&rect.top>=36&&rect.bottom<=tools.getBoundingClientRect().top-8;
+ })).toBe(true);
+ await editor.press('Backspace');await expect(editor.locator('.bn-inline-content').last()).toHaveText('');
+ await page.keyboard.insertText('/');
+ const menu=page.locator('#bn-suggestion-menu');await expect(menu).toBeVisible();await fits(menu);
+ const axe=await new AxeBuilder({page}).analyze();expect(axe.violations.filter(v=>['serious','critical'].includes(v.impact))).toEqual([]);
+ await expect(editor.locator('.bn-inline-content').last()).toHaveText('/');await expect(menu).toBeVisible();
+ const scroll=await page.evaluate(()=>document.documentElement.scrollWidth);expect(scroll).toBeLessThanOrEqual(page.viewportSize().width);
+ console.log(`doc-keyboard ${testInfo.project.use.colorScheme} ${page.viewportSize().width} ${scroll} ${testInfo.project.use.browserName}`);
+ await page.screenshot({path:`/mnt/rog-data/Media/atlas-mobile/after/doc-keyboard-${testInfo.project.use.colorScheme}-${page.viewportSize().width}-${testInfo.project.use.browserName}.png`,clip:{x:0,y:24,width:page.viewportSize().width,height:380}});
+ await loadPreview(page,'/w/ws1/chat/c_general');
+ await page.getByRole('textbox',{name:'Message #general'}).focus();await page.evaluate(()=>window.setPreviewViewport(380,24));
+ await expect.poll(()=>page.locator('.chat-composer').evaluate(el=>Math.round(el.getBoundingClientRect().bottom))).toBe(404);
+ await fits(page.getByRole('button',{name:'Send',exact:true}));
+});
