@@ -8,6 +8,8 @@
 @source "../node_modules/@blocknote/shadcn";
 
 @custom-variant dark (&:is(.dark *));
+/* Programmatic sheet focus must not invent keyboard focus after a touch. */
+@custom-variant focus-visible (&:focus-visible:where(:root:not([data-input-modality='pointer']) *));
 
 @theme inline {
   --font-heading: var(--font-sans);
@@ -173,10 +175,11 @@
   }
 }
 @layer base {
-  :focus-visible {
+  :root:not([data-input-modality='pointer']) :focus-visible {
     outline: 2px solid var(--ring);
     outline-offset: 2px;
   }
+  :root[data-input-modality='pointer'] :focus-visible { outline: none; }
   @media (prefers-reduced-motion: reduce) {
     *, *::before, *::after {
       animation-duration: 0.01ms !important;
