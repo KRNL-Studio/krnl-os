@@ -10,6 +10,7 @@ export default defineConfig([
   {
     ignores: [
       'dist',
+      'api/_server.mjs',
       'eslint.config.js',
       'convex/_generated',
       'convex/**/*.ts',
@@ -31,7 +32,7 @@ export default defineConfig([
         ...globals.node,
       },
       parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
+        project: ['./tsconfig.node.json', './tsconfig.app.json', './tsconfig.server.json'],
       },
     },
     plugins: {

@@ -1,16 +1,8 @@
-/// <reference types="vite/client" />
-import { convexTest } from 'convex-test';
-import rateLimiter from '@convex-dev/rate-limiter/test';
-import presence from '@convex-dev/presence/test';
-import schema from '../convex/schema';
+import { pgTest } from '../server/testing';
 
-export const modules = import.meta.glob('../convex/**/*.ts');
-
+/** A fresh Atlas on the real engine and a real Postgres (see server/testing.ts). */
 export function setup() {
-  const t = convexTest(schema, modules);
-  rateLimiter.register(t);
-  presence.register(t);
-  return t;
+  return pgTest();
 }
 
 /** A signed-in user with a provisioned row. */

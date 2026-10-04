@@ -10,12 +10,15 @@ retired desktop app and sharing service.
 
 1. Install Node.js 22 or newer.
 2. Run `cd hub && npm ci`.
-3. Run `npx convex dev` and follow the AuthKit setup prompts. This creates your
-   own development deployment and a local `.env.local` file.
-4. Run `npm run dev` to start the web app.
+3. Copy `.env.local.example` to `.env.local` and fill it in: your own Postgres
+   (set up with `supabase/atlas-provision.sql`, then `npm run db:migrate`) and
+   your own WorkOS environment.
+4. Run `npm run dev` to start the web app and its API.
 
-Keep API keys and deployment credentials out of commits. Use your own Convex
-deployment and WorkOS environment for development.
+For the tests, start a disposable Postgres:
+`docker run -d --name atlas-test-pg -p 54329:5432 -e POSTGRES_PASSWORD=postgres postgres:17-alpine`.
+
+Keep API keys and database credentials out of commits.
 
 ## Before opening a pull request
 

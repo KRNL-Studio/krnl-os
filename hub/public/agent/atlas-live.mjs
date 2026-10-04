@@ -1,38 +1,148 @@
 /*
- * atlas-live: live subscriptions to Atlas for the agent kit (the runner and atlas-feed).
+ * atlas-live: live queries for the agent kit (the runner and atlas-feed), with no dependencies.
  *
- * Polling is what makes background agents expensive: every poll is a function call and
- * reads, even when nothing changed. A subscription costs nothing while idle; Atlas pushes
- * a new result only when something the query read changes.
+ * Polling is what makes background agents expensive: every poll is a call and reads,
+ * even when nothing changed. A live query here costs nothing while idle: Atlas answers
+ * a query with the Realtime topics it read, and this re-runs it only when a write is
+ * announced on one of them (a message posted, a run queued).
  *
- * It uses Convex's own client when it is installed next to these scripts (setup.sh runs
- * `npm install convex` in ~/.atlas when npm is available). Without it, live() returns null
- * and the caller falls back to a slow poll.
+ * It speaks Supabase Realtime's websocket protocol directly (Node 22+ has WebSocket),
+ * so nothing needs installing. Without WebSocket, live() returns null and the caller
+ * falls back to a slow poll.
  */
 
-/** The deployment's client URL: the agent config holds the HTTP (.convex.site) one. */
-export const cloudUrl = (cfg) => cfg.cloud || String(cfg.url).replace(/\.convex\.site\/*$/, '.convex.cloud');
+const WORKS = typeof globalThis.WebSocket === 'function';
 
-/** A connection, or null when the Convex client is not installed or the runtime has no WebSocket. */
+/** Atlas's origin: agent.json's url (older kits pointed it at Convex; that is mapped here). */
+export const apiBase = (cfg) => String(cfg.url).replace(/\/+$/, '');
+
+async function rpc(cfg, name, args) {
+  const res = await fetch(`${apiBase(cfg)}/api/rpc`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ calls: [{ kind: 'query', path: name, args }] }),
+    signal: AbortSignal.timeout(30_000),
+  });
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const r = (await res.json()).results?.[0];
+  if (!r || r.status !== 'success') throw new Error(r?.errorData?.message || r?.errorMessage || 'Query failed');
+  return r;
+}
+
+/** A connection, or null when live updates are unavailable here. */
 export async function live(cfg, log = () => {}) {
-  if (typeof globalThis.WebSocket !== 'function') {
+  if (!WORKS) {
     log('no WebSocket in this Node (needs 22+); polling instead');
     return null;
   }
-  let browser, server;
+  let rt;
   try {
-    browser = await import('convex/browser');
-    server = await import('convex/server');
-  } catch {
-    log('the convex package is not installed next to this script; polling instead (npm install --prefix ~/.atlas convex)');
+    const res = await fetch(`${apiBase(cfg)}/api/config`, { signal: AbortSignal.timeout(15_000) });
+    rt = (await res.json()).realtime;
+  } catch (e) {
+    log(`could not reach Atlas for live updates (${e.message}); polling instead`);
     return null;
   }
-  const client = new browser.ConvexClient(cloudUrl(cfg), { unsavedChangesWarning: false });
+  if (!rt?.url || !rt?.key) {
+    log('this Atlas has no live updates; polling instead');
+    return null;
+  }
+
+  const watches = new Set();
+  const topics = new Map(); // topic -> number of watches on it
+  let ws = null;
+  let ref = 0;
+  let heartbeat = null;
+  let backoff = 1000;
+  let closed = false;
+
+  const send = (msg) => ws?.readyState === 1 && ws.send(JSON.stringify({ ...msg, ref: String(++ref) }));
+  const join = (topic) =>
+    send({ topic: `realtime:${topic}`, event: 'phx_join', join_ref: String(ref + 1), payload: { config: { broadcast: { self: false }, presence: { key: '' }, private: false } } });
+
+  function connect() {
+    ws = new WebSocket(`${rt.url.replace(/^http/, 'ws')}/realtime/v1/websocket?apikey=${encodeURIComponent(rt.key)}&vsn=1.0.0`);
+    ws.onopen = () => {
+      backoff = 1000;
+      for (const t of topics.keys()) join(t);
+      heartbeat = setInterval(() => send({ topic: 'phoenix', event: 'heartbeat', payload: {} }), 25_000);
+      // Anything may have happened while disconnected.
+      for (const w of watches) w.refresh();
+    };
+    ws.onmessage = (ev) => {
+      let m;
+      try {
+        m = JSON.parse(ev.data);
+      } catch {
+        return;
+      }
+      if (m.event !== 'broadcast' || m.payload?.event !== 'changed') return;
+      const topic = String(m.topic).replace(/^realtime:/, '');
+      const tables = m.payload.payload?.tables ?? [];
+      for (const w of watches) if (w.hears(topic, tables)) w.refresh();
+    };
+    ws.onclose = () => {
+      clearInterval(heartbeat);
+      if (closed) return;
+      setTimeout(connect, backoff);
+      backoff = Math.min(backoff * 2, 60_000);
+    };
+    ws.onerror = () => {};
+  }
+  connect();
+
+  function track(deps, delta) {
+    for (const d of deps) {
+      const n = (topics.get(d.topic) ?? 0) + delta;
+      if (n <= 0) {
+        topics.delete(d.topic);
+        send({ topic: `realtime:${d.topic}`, event: 'phx_leave', payload: {} });
+      } else {
+        if (!topics.has(d.topic)) join(d.topic);
+        topics.set(d.topic, n);
+      }
+    }
+  }
+
   return {
     /** Call onUpdate with every new result of the query; returns a function that stops watching. */
-    watch(name, args, onUpdate, onError) {
-      return client.onUpdate(server.makeFunctionReference(name), args, onUpdate, onError);
+    watch(name, args, onUpdate, onError = () => {}) {
+      let deps = [];
+      let running = false;
+      let again = false;
+      let stopped = false;
+      const w = {
+        hears: (topic, tables) => deps.some((d) => d.topic === topic && d.tables.some((t) => tables.includes(t))),
+        refresh: async () => {
+          if (stopped) return;
+          if (running) return void (again = true);
+          running = true;
+          do {
+            again = false;
+            try {
+              const r = await rpc(cfg, name, args);
+              track(r.deps ?? [], +1);
+              track(deps, -1);
+              deps = r.deps ?? [];
+              if (!stopped) onUpdate(r.value);
+            } catch (e) {
+              onError(e);
+            }
+          } while (again && !stopped);
+          running = false;
+        },
+      };
+      watches.add(w);
+      void w.refresh();
+      return () => {
+        stopped = true;
+        watches.delete(w);
+        track(deps, -1);
+      };
     },
-    close: () => client.close(),
+    close() {
+      closed = true;
+      ws?.close();
+    },
   };
 }

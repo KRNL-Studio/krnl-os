@@ -9,7 +9,8 @@ import { Toaster } from '@/components/ui/sonner';
 import { App } from './app/App';
 
 export function boot() {
-  const convex = new ConvexReactClient(import.meta.env.VITE_CONVEX_URL);
+  // The API is served from this origin (/api); VITE_ATLAS_API_URL points a local build elsewhere.
+  const convex = new ConvexReactClient(import.meta.env.VITE_ATLAS_API_URL || '');
 
   // Without a custom AuthKit domain (VITE_WORKOS_API_HOSTNAME) the browser cannot read WorkOS's
   // session cookie, so the session would end on every reload. Keeping the refresh token in

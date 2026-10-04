@@ -1,0 +1,118 @@
+// The engine itself: IDs compatible with Convex's, change notices scoped to a
+// workspace, pagination that holds still while messages arrive, search, and the
+// scheduler. The rest of the suite (convex/**/*.test.ts) runs the app's functions on it.
+import { readdirSync } from 'node:fs';
+import postgres from 'postgres';
+import { expect, test } from 'vitest';
+import { api, internal } from '../convex/_generated/api';
+import { setup, signIn } from '../tests/setup';
+import { newId, tableNumberOf } from './engine/ids';
+import { depsOf, newRoot, pathOf, runQuery, topicFor } from './engine/runtime';
+import { appModules } from './modules';
+
+const OWNER = { tokenIdentifier: 'test|Rohit', subject: 'Rohit', issuer: 'test' };
+
+async function world() {
+  const t = setup();
+  const owner = await signIn(t, 'Rohit');
+  const ws = await owner.mutation(api.workspaces.create, { name: 'KRNL' });
+  const w = await owner.query(api.workspaces.get, { workspaceId: ws });
+  const general = w!.channels.find((c) => !c.projectId)!._id;
+  return { t, owner, ws, general };
+}
+
+test('IDs exported from Convex decode to the same tables, and new IDs look the same', () => {
+  // Real IDs from the Convex export.
+  expect(tableNumberOf('m5743teqzkckpngsvz8stmtw4s8ezm14')).toBe(10017); // workspaces
+  expect(tableNumberOf('k570wff8kaye59qy60zjfwbjsn8fg13m')).toBe(10009); // members
+  expect(tableNumberOf('k9702dgs80tvxs9xqbfab51fen8fmk7g')).toBe(10010); // messages
+  for (const n of [540, 10010, 10100, 20002, 30011]) {
+    const id = newId(n);
+    expect(tableNumberOf(id)).toBe(n);
+    expect(id).toMatch(/^[0-9a-hjkmnp-tv-z]+$/);
+  }
+  expect(newId(10010)).toHaveLength(32);
+  expect(tableNumberOf('kg22tcktc0gneb6khsq2td2n1d8eyk3t')).toBe(540); // a file in Convex's _storage
+  expect(tableNumberOf('not-an-id')).toBeNull();
+});
+
+test('a query reports the workspace topic it read; a write announces on it', async () => {
+  const { t, ws, general } = await world();
+  await t.withIdentity(OWNER).query(api.users.me, {}); // make sure this harness is the active engine
+  const root = newRoot(OWNER);
+  await runQuery(root, pathOf(api.messages.list), { channelId: general, paginationOpts: { numItems: 10, cursor: null } });
+  const deps = depsOf(root);
+  const wsTopic = topicFor(`ws:${ws}`);
+  expect(deps.find((d) => d.topic === wsTopic)?.tables).toContain('messages');
+  t.notices.length = 0;
+  await t.withIdentity(OWNER).mutation(api.messages.send, { channelId: general, body: 'hello' });
+  expect(t.notices.find((n) => n.topic === wsTopic)?.tables).toContain('messages');
+  expect(t.notices.find((n) => n.topic === topicFor('global'))?.tables).toContain('messages');
+  // Nothing is announced for another workspace.
+  expect(t.notices.some((n) => n.topic === topicFor('ws:someone-else'))).toBe(false);
+});
+
+test('pages cover every message once, and a pinned page keeps its end as new ones arrive', async () => {
+  const { owner, general } = await world();
+  for (let i = 0; i < 7; i++) await owner.mutation(api.messages.send, { channelId: general, body: `m${i}` });
+  const seen: string[] = [];
+  let cursor: string | null = null;
+  for (let n = 0; n < 5; n++) {
+    const page: { page: { message: { body: string } }[]; isDone: boolean; continueCursor: string } = await owner.query(api.messages.list, { channelId: general, paginationOpts: { numItems: 3, cursor } });
+    seen.push(...page.page.map((p) => p.message.body));
+    if (page.isDone) break;
+    cursor = page.continueCursor;
+  }
+  expect(seen).toEqual(['m6', 'm5', 'm4', 'm3', 'm2', 'm1', 'm0']);
+
+  const first = await owner.query(api.messages.list, { channelId: general, paginationOpts: { numItems: 3, cursor: null } });
+  await owner.mutation(api.messages.send, { channelId: general, body: 'new' });
+  const pinned = await owner.query(api.messages.list, { channelId: general, paginationOpts: { numItems: 3, cursor: null, endCursor: first.continueCursor } });
+  // The newest page grew instead of pushing m4 into a gap between pages.
+  expect(pinned.page.map((p) => p.message.body)).toEqual(['new', 'm6', 'm5', 'm4']);
+  const next = await owner.query(api.messages.list, { channelId: general, paginationOpts: { numItems: 3, cursor: first.continueCursor } });
+  expect(next.page[0].message.body).toBe('m3');
+});
+
+test('search finds words by prefix inside the workspace', async () => {
+  const { owner, ws, general } = await world();
+  await owner.mutation(api.messages.send, { channelId: general, body: 'The quarterly roadmap is ready' });
+  await owner.mutation(api.messages.send, { channelId: general, body: 'Lunch?' });
+  const hits = await owner.query(api.search.all, { workspaceId: ws, q: 'roadm' });
+  expect(hits.length).toBeGreaterThan(0);
+  expect(JSON.stringify(hits)).toContain('roadmap');
+});
+
+test('a scheduled function runs after the mutation commits', async () => {
+  const { t } = await world();
+  const userId = await t.run(async (ctx) => {
+    const id = await ctx.db.query('users').first();
+    await ctx.scheduler.runAfter(0, internal.history.clearBatch, { userId: id!._id });
+    return id!._id;
+  });
+  expect(userId).toBeTruthy();
+  await t.finishInProgressScheduledFunctions();
+  const sql = postgres(process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres', { max: 1 });
+  const jobs = await sql.unsafe(`select doc->'state'->>'kind' as state from ${t.schema}.documents where tbl = '_scheduled_functions'`);
+  await sql.end();
+  expect(jobs.map((j) => j.state)).toEqual(['success']);
+});
+
+test('every module of functions is registered with the engine', () => {
+  const onDisk = readdirSync(new URL('../convex', import.meta.url))
+    .filter((f) => f.endsWith('.ts') && !f.endsWith('.test.ts') && !['schema.ts', 'auth.config.ts', 'convex.config.ts'].includes(f))
+    .map((f) => f.replace(/\.ts$/, ''))
+    .sort();
+  expect(Object.keys(appModules).sort()).toEqual(onDisk);
+});
+
+test('concurrent writers to the same document are retried until each commits once', async () => {
+  const { owner, ws } = await world();
+  const project = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Race' });
+  // Every create bumps the project's nextIssueNumber: serializable transactions conflict, and retry.
+  const created = await Promise.all(Array.from({ length: 8 }, (_, i) => owner.mutation(api.issues.create, { projectId: project, title: `Issue ${i}` })));
+  expect(created).toHaveLength(8);
+  const rows = await owner.query(api.issues.list, { projectId: project });
+  const numbers = rows!.rows.map((r: { issue: { number: number } }) => r.issue.number).sort((a: number, b: number) => a - b);
+  expect(numbers).toEqual([1, 2, 3, 4, 5, 6, 7, 8]);
+});

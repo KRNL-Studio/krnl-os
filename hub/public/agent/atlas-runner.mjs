@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 /*
  * atlas-runner: start agents on this device when someone in Atlas asks.
- * Node 18+, no dependencies (the convex package next to it makes it live). Run it at login (install.sh does).
+ * Node 18+, no dependencies (Node 22's WebSocket makes it live). Run it at login (install.sh does).
  *
  * It holds one live subscription to the hub (atlas-live.mjs) that says when a run is queued
  * for this device's agents or one of its runs is cancelled; only then, and for a heartbeat
@@ -19,7 +19,7 @@
  * Config: ~/.atlas/agent.json (chmod 600; override with --config). setup.sh
  * writes it with `--pair`:
  * {
- *   "url": "https://<deployment>.convex.site",
+ *   "url": "https://atlas.krnl.studio",
  *   "key": "<the device key>",
  *   "device": "macbook",
  *   "agents": {
@@ -228,7 +228,7 @@ if (flag('pair')) {
 
 const TEMPLATE = JSON.stringify(
   {
-    url: 'https://<deployment>.convex.site',
+    url: 'https://atlas.krnl.studio',
     key: '<key from Settings → Agents>',
     device: os.hostname().split('.')[0].toLowerCase().replace(/[^a-z0-9-]/g, ''),
     agents: { 'claude-code': { preset: 'claude' }, codex: { preset: 'codex' } },
@@ -256,7 +256,7 @@ function loadConfig() {
     die(`${CONFIG_PATH} is not valid JSON: ${e.message}`);
   }
   const bad = [];
-  if (!/^https?:\/\//.test(c.url || '')) bad.push('url must be the deployment site URL (https://…convex.site)');
+  if (!/^https?:\/\//.test(c.url || '')) bad.push('url must be Atlas\'s address (https://atlas.krnl.studio)');
   if (typeof c.key !== 'string' || c.key.length < 20) bad.push('key must be a key from Settings → Agents');
   if (typeof c.device !== 'string' || !/^[A-Za-z0-9_-]+$/.test(c.device || '')) bad.push('device must be a short name with no spaces or "@"');
   const agents = {};

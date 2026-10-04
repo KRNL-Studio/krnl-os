@@ -1,0 +1,358 @@
+// The browser's connection to Atlas's backend, with the interface of Convex's
+// ConvexReactClient so the app (and libraries written for Convex) run unchanged.
+//
+// Calls go to /api/rpc, batched per tick. A query's answer comes back with the
+// Realtime topics and tables it read; the client listens on those topics and re-runs
+// the query only when a write lands on one of its tables. A mutation's answer lists
+// the topics it wrote, so the writer's own queries refresh without waiting.
+import { REALTIME_SUBSCRIBE_STATES, RealtimeClient, type RealtimeChannel } from '@supabase/realtime-js';
+import { getFunctionName } from 'convex/server';
+import { ConvexError, convexToJson, jsonToConvex, type Value } from 'convex/values';
+
+type Dep = { topic: string; tables: string[] };
+type Result = { status: 'success'; value: any; deps?: Dep[]; writes?: Dep[] } | { status: 'error'; errorMessage: string; errorData?: any; code?: string };
+type Kind = 'query' | 'mutation' | 'action';
+type TokenFetcher = (args: { forceRefreshToken: boolean }) => Promise<string | null | undefined>;
+
+export const nameOf = (ref: any): string => (typeof ref === 'string' ? ref : getFunctionName(ref));
+const keyOf = (name: string, args: any) => `${name}|${JSON.stringify(convexToJson((args ?? {}) as Value))}`;
+
+function toError(r: Extract<Result, { status: 'error' }>): Error {
+  if (r.errorData !== undefined) {
+    const e = new ConvexError(jsonToConvex(r.errorData) as any);
+    return e;
+  }
+  return new Error(r.errorMessage);
+}
+
+class Entry {
+  value: any = undefined;
+  error: Error | null = null;
+  loaded = false;
+  deps: Dep[] = [];
+  listeners = new Set<() => void>();
+  watchers = 0;
+  inflight: Promise<void> | null = null;
+  again = false;
+  constructor(
+    readonly key: string,
+    readonly name: string,
+    readonly args: any,
+  ) {}
+}
+
+type Pending = { kind: Kind; name: string; args: any; resolve: (r: Result) => void };
+
+export type ClientOptions = { realtimeUrl?: string; realtimeKey?: string; apiBase?: string };
+
+export class ConvexReactClient {
+  private entries = new Map<string, Entry>();
+  private overlays: { id: number; values: Map<string, any> }[] = [];
+  private nextOverlay = 1;
+  private queue: Pending[] = [];
+  private flushing = false;
+  private fetchToken: TokenFetcher | null = null;
+  private onAuthChange: ((isAuthenticated: boolean) => void) | null = null;
+  private topics = new Map<string, { channel: RealtimeChannel; count: number }>();
+  private hiddenAt = 0;
+  readonly realtime: RealtimeClient | null;
+  private readonly base: string;
+
+  constructor(address?: string, opts: ClientOptions = {}) {
+    this.base = (opts.apiBase ?? address ?? '').replace(/\/+$/, '');
+    const url = opts.realtimeUrl ?? import.meta.env.VITE_SUPABASE_URL;
+    const key = opts.realtimeKey ?? import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY;
+    this.realtime = url && key ? new RealtimeClient(`${String(url).replace(/^http/, 'ws')}/realtime/v1`, { params: { apikey: key } }) : null;
+    if (typeof document !== 'undefined') {
+      // A tab that slept may have missed changes: refresh what it shows when it wakes.
+      document.addEventListener('visibilitychange', () => {
+        if (document.hidden) this.hiddenAt = Date.now();
+        else if (this.hiddenAt && Date.now() - this.hiddenAt > 30_000) this.refreshAll();
+      });
+      window.addEventListener('online', () => this.refreshAll());
+    }
+  }
+
+  /* ------------------------------------------------------------ auth */
+
+  setAuth(fetchToken: TokenFetcher, onChange?: (isAuthenticated: boolean) => void) {
+    this.fetchToken = fetchToken;
+    this.onAuthChange = onChange ?? null;
+    this.refreshAll();
+    void this.token(false).then((t) => this.onAuthChange?.(!!t));
+  }
+
+  clearAuth() {
+    this.fetchToken = null;
+    this.onAuthChange?.(false);
+    this.refreshAll();
+  }
+
+  private async token(force: boolean): Promise<string | null> {
+    if (!this.fetchToken) return null;
+    try {
+      return (await this.fetchToken({ forceRefreshToken: force })) ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /* ------------------------------------------------------------ transport */
+
+  private call(kind: Kind, name: string, args: any): Promise<Result> {
+    return new Promise((resolve) => {
+      this.queue.push({ kind, name, args, resolve });
+      if (!this.flushing) {
+        this.flushing = true;
+        setTimeout(() => void this.flush(), 0);
+      }
+    });
+  }
+
+  private async flush() {
+    const batch = this.queue.splice(0, 64);
+    this.flushing = false;
+    if (this.queue.length) {
+      this.flushing = true;
+      setTimeout(() => void this.flush(), 0);
+    }
+    if (!batch.length) return;
+    const body = JSON.stringify({ calls: batch.map((p) => ({ kind: p.kind, path: p.name, args: convexToJson((p.args ?? {}) as Value) })) });
+    let results: Result[] | null = null;
+    for (let attempt = 0; attempt < 4 && !results; attempt++) {
+      try {
+        const token = await this.token(attempt > 0);
+        const res = await fetch(`${this.base}/api/rpc`, { method: 'POST', headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) }, body });
+        if (res.status === 401 && attempt < 1) continue;
+        if (res.status === 401) {
+          results = batch.map(() => ({ status: 'error', errorMessage: 'Unauthenticated', code: 'unauthenticated' }));
+          break;
+        }
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        results = ((await res.json()) as { results: Result[] }).results;
+      } catch (e) {
+        if (attempt === 3) results = batch.map(() => ({ status: 'error', errorMessage: (e as Error).message || 'Network error' }));
+        else await new Promise((r) => setTimeout(r, 300 * 2 ** attempt));
+      }
+    }
+    batch.forEach((p, i) => p.resolve(results![i] ?? { status: 'error', errorMessage: 'No result' }));
+  }
+
+  /* ------------------------------------------------------------ queries */
+
+  private entry(name: string, args: any): Entry {
+    const key = keyOf(name, args);
+    let e = this.entries.get(key);
+    if (!e) this.entries.set(key, (e = new Entry(key, name, args)));
+    return e;
+  }
+
+  private fetchEntry(e: Entry): Promise<void> {
+    if (e.inflight) {
+      e.again = true;
+      return e.inflight;
+    }
+    e.inflight = (async () => {
+      do {
+        e.again = false;
+        const r = await this.call('query', e.name, e.args);
+        if (r.status === 'success') {
+          e.value = jsonToConvex(r.value);
+          e.error = null;
+          this.setDeps(e, r.deps ?? []);
+        } else {
+          e.error = toError(r);
+        }
+        e.loaded = true;
+      } while (e.again);
+      e.inflight = null;
+      this.emit(e);
+    })();
+    return e.inflight;
+  }
+
+  private emit(e: Entry) {
+    for (const l of [...e.listeners]) l();
+  }
+
+  private refreshAll() {
+    for (const e of this.entries.values()) if (e.watchers > 0) void this.fetchEntry(e);
+  }
+
+  /** Subscribe to a query; `onChange` runs whenever its value (or error) changes. */
+  subscribe(name: string, args: any, onChange: () => void): () => void {
+    const e = this.entry(name, args);
+    e.listeners.add(onChange);
+    e.watchers++;
+    if (!e.loaded && !e.inflight) void this.fetchEntry(e);
+    return () => {
+      e.listeners.delete(onChange);
+      e.watchers--;
+      if (e.watchers <= 0) {
+        // Keep the value briefly, so navigating back is instant, then let it go.
+        setTimeout(() => {
+          if (e.watchers <= 0 && !e.inflight) {
+            this.setDeps(e, []);
+            this.entries.delete(e.key);
+          }
+        }, 30_000);
+      }
+    };
+  }
+
+  /** The current value: optimistic overlays first, then the server's. */
+  current(name: string, args: any): { value: any; error: Error | null; loaded: boolean } {
+    const key = keyOf(name, args);
+    for (let i = this.overlays.length - 1; i >= 0; i--) {
+      if (this.overlays[i].values.has(key)) return { value: this.overlays[i].values.get(key), error: null, loaded: true };
+    }
+    const e = this.entries.get(key);
+    return e ? { value: e.value, error: e.error, loaded: e.loaded } : { value: undefined, error: null, loaded: false };
+  }
+
+  /* ------------------------------------------------------------ realtime */
+
+  private setDeps(e: Entry, deps: Dep[]) {
+    const before = new Set(e.deps.map((d) => d.topic));
+    const after = new Set(deps.map((d) => d.topic));
+    e.deps = deps;
+    for (const t of after) if (!before.has(t)) this.join(t);
+    for (const t of before) if (!after.has(t)) this.leave(t);
+  }
+
+  private join(topic: string) {
+    const have = this.topics.get(topic);
+    if (have) {
+      have.count++;
+      return;
+    }
+    if (!this.realtime) return;
+    let subscribedOnce = false;
+    const channel = this.realtime.channel(topic, { config: { broadcast: { self: false }, private: false } });
+    channel.on('broadcast', { event: 'changed' }, (msg) => this.changed(topic, (msg.payload?.tables as string[]) ?? []));
+    channel.subscribe((status) => {
+      if (status === REALTIME_SUBSCRIBE_STATES.SUBSCRIBED) {
+        // After a reconnect, anything may have changed while we were away.
+        if (subscribedOnce) this.changed(topic, null);
+        subscribedOnce = true;
+      }
+    });
+    this.topics.set(topic, { channel, count: 1 });
+  }
+
+  private leave(topic: string) {
+    const have = this.topics.get(topic);
+    if (!have) return;
+    if (--have.count > 0) return;
+    this.topics.delete(topic);
+    void this.realtime?.removeChannel(have.channel);
+  }
+
+  /** Something was written on `topic` (to these tables, or to anything when null). */
+  private changed(topic: string, tables: string[] | null) {
+    for (const e of this.entries.values()) {
+      if (e.watchers <= 0) continue;
+      if (e.deps.some((d) => d.topic === topic && (tables === null || d.tables.some((t) => tables.includes(t))))) void this.fetchEntry(e);
+    }
+  }
+
+  private applyWrites(writes: Dep[]): Promise<void>[] {
+    const out: Promise<void>[] = [];
+    for (const w of writes) {
+      for (const e of this.entries.values()) {
+        if (e.watchers > 0 && e.deps.some((d) => d.topic === w.topic && d.tables.some((t) => w.tables.includes(t)))) out.push(this.fetchEntry(e));
+      }
+    }
+    return out;
+  }
+
+  /* ------------------------------------------------------------ the Convex client API */
+
+  async query(ref: any, args?: any): Promise<any> {
+    const r = await this.call('query', nameOf(ref), args ?? {});
+    if (r.status === 'error') throw toError(r);
+    return jsonToConvex(r.value);
+  }
+
+  async mutation(ref: any, args?: any, opts?: { optimisticUpdate?: (store: LocalStore, args: any) => void }): Promise<any> {
+    const name = nameOf(ref);
+    let overlay: { id: number; values: Map<string, any> } | null = null;
+    if (opts?.optimisticUpdate) {
+      overlay = { id: this.nextOverlay++, values: new Map() };
+      this.overlays.push(overlay);
+      const touched = new Set<string>();
+      opts.optimisticUpdate(this.localStore(overlay, touched), args ?? {});
+      for (const k of touched) {
+        const e = this.entries.get(k);
+        if (e) this.emit(e);
+      }
+    }
+    const drop = () => {
+      if (!overlay) return;
+      this.overlays = this.overlays.filter((o) => o !== overlay);
+      for (const k of overlay.values.keys()) {
+        const e = this.entries.get(k);
+        if (e) this.emit(e);
+      }
+    };
+    const r = await this.call('mutation', name, args ?? {});
+    if (r.status === 'error') {
+      drop();
+      throw toError(r);
+    }
+    // Keep the optimistic value until the real one has arrived.
+    await Promise.allSettled(this.applyWrites(r.writes ?? []));
+    drop();
+    return jsonToConvex(r.value);
+  }
+
+  async action(ref: any, args?: any): Promise<any> {
+    const r = await this.call('action', nameOf(ref), args ?? {});
+    if (r.status === 'error') throw toError(r);
+    void Promise.allSettled(this.applyWrites(r.writes ?? []));
+    return jsonToConvex(r.value);
+  }
+
+  watchQuery(ref: any, args?: any) {
+    const name = nameOf(ref);
+    const a = args ?? {};
+    return {
+      onUpdate: (cb: () => void) => this.subscribe(name, a, cb),
+      localQueryResult: () => {
+        const c = this.current(name, a);
+        if (c.error) throw c.error;
+        return c.loaded ? c.value : undefined;
+      },
+      journal: () => undefined,
+    };
+  }
+
+  private localStore(overlay: { values: Map<string, any> }, touched: Set<string>): LocalStore {
+    return {
+      getQuery: (ref: any, args?: any) => {
+        const c = this.current(nameOf(ref), args ?? {});
+        return c.loaded ? c.value : undefined;
+      },
+      setQuery: (ref: any, args: any, value: any) => {
+        const key = keyOf(nameOf(ref), args ?? {});
+        overlay.values.set(key, value);
+        touched.add(key);
+      },
+      getAllQueries: (ref: any) => {
+        const name = nameOf(ref);
+        return [...this.entries.values()].filter((e) => e.name === name).map((e) => ({ args: e.args, value: this.current(name, e.args).value }));
+      },
+    };
+  }
+
+  async close() {
+    for (const t of [...this.topics.keys()]) this.leave(t);
+    void this.realtime?.disconnect();
+  }
+}
+
+export type LocalStore = {
+  getQuery: (ref: any, args?: any) => any;
+  setQuery: (ref: any, args: any, value: any) => void;
+  getAllQueries: (ref: any) => { args: any; value: any }[];
+};

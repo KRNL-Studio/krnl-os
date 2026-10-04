@@ -24,7 +24,9 @@
 
     /* Import paths */
     "paths": {
-      "@/*": ["./src/*"]
+      "@/*": ["./src/*"],
+      "convex/react": ["./src/backend/react.tsx"],
+      "@convex-dev/presence/react": ["./src/backend/presence.ts"]
     }
   },
   "include": ["src", "preview"]

@@ -122,6 +122,8 @@ test('the worker uploads in capped batches and a second run sends nothing', asyn
       queueMicrotask(() => void g.onmessage({ data: { cmd: 'ack', id: m.id, counts } }));
     }
   };
+  // The worker addresses its global as `self`, as a browser worker does.
+  (globalThis as { self?: unknown }).self ??= globalThis;
   await import('../src/history/import/worker');
   const long = JSON.stringify([
     { uuid: 'big', name: 'A very long chat', created_at: '2026-03-01T10:00:00Z', chat_messages: Array.from({ length: 1000 }, (_, i) => ({ sender: i % 2 ? 'assistant' : 'human', created_at: '2026-03-01T10:00:00Z', content: [{ type: 'text', text: `message ${i}` }] })) },

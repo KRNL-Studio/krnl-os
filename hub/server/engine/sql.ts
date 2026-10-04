@@ -1,0 +1,129 @@
+// How Convex documents, indexes and searches map onto Postgres.
+//
+// One table holds every document: `atlas.documents (id, tbl, creation_time, doc)`,
+// with `doc` the document's fields in Convex's JSON encoding. Each Convex index is
+// a partial expression index over the fields it names (missing fields sort first,
+// as `undefined` does in Convex), followed by creation_time and id. Each search
+// index is a GIN index over the searched field's text.
+import { createHash } from 'node:crypto';
+import { convexToJson, type Value } from 'convex/values';
+import { allTables, type TableInfo } from './registry';
+
+
+const quoteLit = (s: string) => `'${s.replace(/'/g, "''")}'`;
+
+/** SQL for a document field: `_id` and `_creationTime` are columns, the rest jsonb paths. */
+export function fieldExpr(path: string): string {
+  if (path === '_id') return 'id';
+  if (path === '_creationTime') return 'creation_time';
+  return 'doc' + path.split('.').map((p) => `->${quoteLit(p)}`).join('');
+}
+
+const textExpr = (path: string) =>
+  `coalesce(doc${path.split('.').map((p, i, a) => (i === a.length - 1 ? `->>${quoteLit(p)}` : `->${quoteLit(p)}`)).join('')}, '')`;
+export const tsvExpr = (path: string) => `to_tsvector('simple', ${textExpr(path)})`;
+
+function indexName(prefix: string, tbl: string, name: string) {
+  const plain = `${prefix}_${tbl.replace(/[^a-zA-Z0-9]/g, '_')}_${name}`.toLowerCase();
+  if (plain.length <= 60) return plain;
+  return `${prefix}_${createHash('sha1').update(`${tbl}.${name}`).digest('hex').slice(0, 20)}`;
+}
+
+/** The whole schema, idempotent: safe to run on every deploy. */
+export function ddl(schema = 'atlas'): string {
+  const DOCS = `${schema}.documents`;
+  const out = [
+    // Only when missing: a role that owns the schema need not be allowed to create schemas.
+    `do $$ begin if not exists (select 1 from pg_namespace where nspname = '${schema}') then create schema ${schema}; end if; end $$;`,
+    `create table if not exists ${DOCS} (
+  id text primary key,
+  tbl text not null,
+  creation_time double precision not null,
+  doc jsonb not null
+);`,
+    `create index if not exists documents_by_creation_time on ${DOCS} (tbl, creation_time, id);`,
+    `alter table ${DOCS} enable row level security;`,
+    // File storage: the bytes of ctx.storage uploads (see server/files.ts).
+    `create table if not exists ${schema}.files (
+  id text primary key,
+  content bytea not null,
+  content_type text not null,
+  size integer not null,
+  created_at timestamptz not null default now()
+);`,
+    `alter table ${schema}.files enable row level security;`,
+  ];
+  for (const t of allTables()) {
+    for (const i of t.indexes) {
+      const cols = [...i.fields.map((f) => `(${fieldExpr(f)}) nulls first`), 'creation_time', 'id'].join(', ');
+      out.push(`create index if not exists ${indexName('ix', t.key, i.name)} on ${DOCS} (${cols}) where tbl = ${quoteLit(t.key)};`);
+    }
+    for (const s of t.searchIndexes) {
+      out.push(`create index if not exists ${indexName('sx', t.key, s.name)} on ${DOCS} using gin (${tsvExpr(s.searchField)}) where tbl = ${quoteLit(t.key)};`);
+    }
+  }
+  return out.join('\n');
+}
+
+/** A Convex value as a jsonb literal parameter. */
+export const jsonParam = (v: Value) => JSON.stringify(convexToJson(v));
+
+export class Params {
+  values: unknown[] = [];
+  add(v: unknown): string {
+    this.values.push(v);
+    return `$${this.values.length}`;
+  }
+}
+
+/** `field op value`, with Convex's ordering of undefined (below everything). */
+export function compare(p: Params, path: string, op: '=' | '>' | '>=' | '<' | '<=', value: Value | undefined): string {
+  const e = fieldExpr(path);
+  const typed = (v: Value) => (path === '_creationTime' ? `${p.add(v)}::float8` : path === '_id' ? `${p.add(v)}::text` : `${p.add(jsonParam(v))}::text::jsonb`);
+  if (value === undefined) {
+    if (op === '=') return `${e} is null`;
+    if (op === '>=' || op === '<=') return op === '>=' ? 'true' : `${e} is null`;
+    if (op === '>') return `${e} is not null`;
+    return 'false'; // nothing is below undefined
+  }
+  if (op === '<' || op === '<=') return `(${e} ${op} ${typed(value)} or ${e} is null)`;
+  return `${e} ${op} ${typed(value)}`;
+}
+
+export type Order = 'asc' | 'desc';
+
+export function orderBy(fields: string[], order: Order): string {
+  return fields.map((f) => `${fieldExpr(f)} ${order === 'asc' ? 'asc nulls first' : 'desc nulls last'}`).join(', ');
+}
+
+/** Rows strictly after (or, `inclusive`, at or after) `keys` in index order. */
+export function after(p: Params, fields: string[], keys: (Value | undefined)[], order: Order, inclusive = false): string {
+  const ors: string[] = [];
+  for (let i = 0; i < fields.length; i++) {
+    const parts: string[] = [];
+    for (let j = 0; j < i; j++) parts.push(compare(p, fields[j], '=', keys[j]));
+    const last = i === fields.length - 1;
+    const op = order === 'asc' ? (last && inclusive ? '>=' : '>') : last && inclusive ? '<=' : '<';
+    parts.push(compare(p, fields[i], op, keys[i]));
+    ors.push(`(${parts.join(' and ')})`);
+  }
+  return `(${ors.join(' or ')})`;
+}
+
+/** Rows at or before `keys` in index order (the end of a page). */
+export function upTo(p: Params, fields: string[], keys: (Value | undefined)[], order: Order): string {
+  return `not ${after(p, fields, keys, order)}`;
+}
+
+/** A search string as a prefix-matching tsquery, or null if it has no words. */
+export function tsQuery(text: string): string | null {
+  const terms = (text.toLowerCase().match(/[\p{L}\p{N}_]+/gu) ?? []).slice(0, 16);
+  if (!terms.length) return null;
+  return terms.map((t) => `${t}:*`).join(' | ');
+}
+
+export type Row = { id: string; tbl: string; creation_time: number; doc: Record<string, unknown> };
+
+export function tableKey(t: TableInfo) {
+  return t.key;
+}

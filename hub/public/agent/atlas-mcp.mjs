@@ -8,7 +8,7 @@
  * call to the hub's agent API (POST <url>/api/agent).
  *
  * Configure with environment variables, or ~/.atlas/agent.json:
- *   ATLAS_URL    the deployment's site URL, e.g. https://happy-otter-123.convex.site
+ *   ATLAS_URL    Atlas's address, e.g. https://atlas.krnl.studio
  *   ATLAS_KEY    a key from Settings → Agents
  *   ATLAS_AGENT  who this is, e.g. claude-code@macbook
  *
@@ -76,6 +76,7 @@ const TOOLS = [
   }),
   T('atlas_thread', 'Read a whole thread by message id.', { id: { type: 'string' } }, ['id']),
   T('atlas_resolve', 'Mark a question as answered.', { id: { type: 'string' } }, ['id']),
+  T('atlas_delete_message', 'Delete one of your own messages by id (for a mistaken or duplicate post). Only messages you posted, never anyone else\'s.', { id: { type: 'string' } }, ['id']),
   T('atlas_issues', 'List issues. Open ones by default; filter by project, status (backlog, todo, in_progress, in_review, done, canceled) or assignee name.', {
     project: { type: 'string' },
     status: { type: 'string' },
