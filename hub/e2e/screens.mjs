@@ -38,9 +38,27 @@ export const screens = [
  ['history-map-panel', `${w}/history/map?s=ses_0_0`],
  ['welcome', '/welcome'], ['join', '/join'], ['signin', '/signin?out'], ['signin-join', '/join?out'], ['landing', '/?out'],
 ];
+async function loadPreview(page, url) {
+ for(let attempt=0;attempt<2;attempt++){
+  let networkChanged=false;
+  const failed=request=>{
+   if(request.url().startsWith('http://localhost:3058/') && request.failure()?.errorText==='net::ERR_NETWORK_CHANGED') networkChanged=true;
+  };
+  page.on('requestfailed',failed);
+  try {
+   await page.goto(url);
+   await page.locator('h1, [role="dialog"]').first().waitFor({timeout:15000});
+   return;
+  } catch(error) {
+   if(!networkChanged || attempt) throw error;
+   // A shared host can change interfaces while Chromium loads Vite's modules.
+   // Retry only this network failure, before any state-changing interaction.
+   console.warn(`Retrying preview bootstrap after ERR_NETWORK_CHANGED: ${url}`);
+  } finally { page.off('requestfailed',failed); }
+ }
+}
 export async function openScreen(page, [name, url, action]) {
- await page.goto(url);
- await page.locator('h1, [role="dialog"]').first().waitFor();
+ await loadPreview(page,url);
  if (name === 'chat-thread') await page.getByRole('textbox', { name: 'Reply in thread' }).waitFor();
  if (name.startsWith('doc') && name !== 'docs') await page.getByRole('textbox', { name: 'Document content' }).waitFor();
  if (name.startsWith('board') && name !== 'boards') await page.waitForFunction(() => document.querySelector('button') && [...document.querySelectorAll('button')].some(b => b.textContent.includes('Present') && !b.disabled));
