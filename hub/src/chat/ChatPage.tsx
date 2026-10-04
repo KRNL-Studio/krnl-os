@@ -94,6 +94,7 @@ function ChannelTitle({ channels, current, base, projectId, context }: { channel
   const canAdd = useCanAddChannel(projectId);
   const [open, setOpen] = useState(false);
   const [adding, setAdding] = useState(false);
+  const trigger = useRef<HTMLButtonElement>(null);
   const channel = channels.find((c) => c._id === current);
   const name = (
     <span className="flex min-w-0 items-center gap-1"><Hash className="size-4 shrink-0" aria-hidden /><span className="truncate">{channel?.name}</span></span>
@@ -103,6 +104,7 @@ function ChannelTitle({ channels, current, base, projectId, context }: { channel
     <>
       <span className="max-md:hidden">{name}</span>
       <button
+        ref={trigger}
         type="button"
         aria-haspopup="dialog"
         aria-label={`${channel?.name ?? 'Channel'}: switch channel`}
@@ -157,7 +159,7 @@ function ChannelTitle({ channels, current, base, projectId, context }: { channel
           </DialogContent>
         </Dialog>
       )}
-      {adding && <NewChannel projectId={projectId} base={base} onClose={() => setAdding(false)} />}
+      {adding && <NewChannel projectId={projectId} base={base} returnFocus={trigger} onClose={() => setAdding(false)} />}
     </>
   );
 }
@@ -207,7 +209,7 @@ function ChannelTabs({
   );
 }
 
-function NewChannel({ projectId, base, onClose }: { projectId?: Id<'projects'>; base: string; onClose: () => void }) {
+function NewChannel({ projectId, base, onClose, returnFocus }: { projectId?: Id<'projects'>; base: string; onClose: () => void; returnFocus?: React.RefObject<HTMLElement | null> }) {
   const w = useWorkspace();
   const create = useMutation(api.channels.create);
   const navigate = useNavigate();
@@ -215,7 +217,7 @@ function NewChannel({ projectId, base, onClose }: { projectId?: Id<'projects'>; 
   const [topic, setTopic] = useState('');
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
-      <DialogContent>
+      <DialogContent finalFocus={returnFocus}>
         <form
           onSubmit={async (e) => {
             e.preventDefault();

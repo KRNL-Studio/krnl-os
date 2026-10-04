@@ -409,7 +409,7 @@ function Message({
         )}
       </div>
 
-      {grouped && !editing && touchMenu('message-touch-actions absolute -top-1 right-0.5 z-[1]')}
+      {grouped && !editing && touchMenu('message-touch-actions absolute -top-1 -right-1.5 z-[1]')}
 
       {!editing && (
         <div className="message-hover-actions absolute top-0 right-2 hidden -translate-y-1/2 items-center rounded-lg bg-popover p-0.5 shadow-raised group-focus-within:flex group-hover:flex">
