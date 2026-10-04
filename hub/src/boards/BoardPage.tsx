@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useAction, useMutation, useQuery } from 'convex/react';
 import { Link, useNavigate, useParams } from 'react-router';
 import { Archive, MoreHorizontal, Play } from 'lucide-react';
@@ -132,8 +132,8 @@ function BoardPage() {
     if (ops.length > 800 && after !== null) setAfter(lastSeen.current);
   }, [ops, ready, people, push, trySnapshot, after]);
 
-  // Calls from the frame.
-  useEffect(() => {
+  // Install before the frame can send hello; a passive effect can miss it.
+  useLayoutEffect(() => {
     const onMessage = async (e: MessageEvent) => {
       if (e.source !== frame.current?.contentWindow || e.origin !== location.origin) return;
       const m = e.data as Msg;
