@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { NavLink, useParams } from 'react-router';
 import { formatDistanceToNowStrict } from 'date-fns';
@@ -31,16 +31,33 @@ const TABS = [
 
 export function Settings() {
   const { tab = 'general' } = useParams();
+  const activeTab = useRef<HTMLAnchorElement>(null);
   const w = useWorkspace();
   const base = `/w/${w.workspace._id}/settings`;
+  useLayoutEffect(() => {
+    const link = activeTab.current;
+    const nav = link?.parentElement;
+    if (!link || !nav) return;
+    const reveal = () => {
+      if (nav.scrollWidth > nav.clientWidth) {
+        link.scrollIntoView({ behavior: 'instant', block: 'nearest', inline: 'nearest' });
+      }
+    };
+    reveal();
+    const observer = new ResizeObserver(reveal);
+    observer.observe(nav);
+    observer.observe(link);
+    return () => observer.disconnect();
+  }, [tab]);
   return (
     <>
       <PageHeader title="Settings" />
       <div className="mx-auto flex w-full max-w-5xl flex-col gap-6 px-4 py-6 md:flex-row">
-        <nav aria-label="Settings sections" className="-mx-4 flex shrink-0 gap-1 overflow-x-auto px-4 [scrollbar-width:none] md:mx-0 md:w-48 md:flex-col md:overflow-visible md:px-0">
+        <nav aria-label="Settings sections" className="-mx-4 flex shrink-0 gap-1 overflow-x-auto scroll-px-4 px-4 [scrollbar-width:none] md:mx-0 md:w-48 md:flex-col md:overflow-visible md:px-0">
           {TABS.filter((t) => !t.admin || isAdmin(w)).map((t) => (
             <NavLink
               key={t.key}
+              ref={t.key === tab ? activeTab : undefined}
               to={t.key === 'general' ? base : `${base}/${t.key}`}
               end
               className={({ isActive }) =>
