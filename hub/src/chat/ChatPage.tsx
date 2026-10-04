@@ -117,7 +117,7 @@ function ChannelTabs({
         ))}
       </nav>
       {canAdd && (
-        <Button variant="ghost" size="sm" aria-label="Channel" onClick={() => setAdding(true)} className="shrink-0 text-muted-foreground">
+        <Button variant="ghost" size="sm" aria-label="Channel" aria-haspopup="dialog" onClick={() => setAdding(true)} className="shrink-0 text-muted-foreground">
           <Plus /><span data-mobile-hide>Channel</span>
         </Button>
       )}
@@ -154,7 +154,7 @@ function NewChannel({ projectId, base, onClose }: { projectId?: Id<'projects'>; 
           <div className="my-5 space-y-4">
             <div className="space-y-2">
               <Label htmlFor="ch-name">Name</Label>
-              <Input id="ch-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. design" autoFocus />
+              <Input id="ch-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. design" />
             </div>
             <div className="space-y-2">
               <Label htmlFor="ch-topic">Topic (optional)</Label>

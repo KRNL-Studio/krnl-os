@@ -146,7 +146,7 @@ function MemberList({ rows, onEdit }: { rows: Row[]; onEdit?: (r: Row) => void }
           </div>
           <Badge variant="secondary" className="capitalize">{r.member.role}</Badge>
           {onEdit && !(r.member._id === w.me._id && (r.member.role === 'owner' || r.member.role === 'admin')) && (
-            <Button variant="ghost" size="sm" onClick={() => onEdit(r)} aria-label={`Edit access for ${r.member.name}`}>
+            <Button variant="ghost" size="sm" aria-haspopup="dialog" onClick={() => onEdit(r)} aria-label={`Edit access for ${r.member.name}`}>
               Access
             </Button>
           )}
@@ -297,7 +297,7 @@ function Codes() {
   const now = Date.now();
   return (
     <Section title="Room codes" desc="Anyone who enters a live code joins that room with its access. Revoke a code to close it; people already in stay in.">
-      <Button size="sm" onClick={() => setInvite(true)}>
+      <Button size="sm" aria-haspopup="dialog" onClick={() => setInvite(true)}>
         <Plus /> New code
       </Button>
       <ul className="animate-rise mt-4 divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised">

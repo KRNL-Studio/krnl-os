@@ -82,7 +82,7 @@ export function IssuesPage() {
         title="Issues"
       >
         {data?.canEdit && (
-          <Button size="sm" onClick={() => setCreating('todo')}>
+          <Button size="sm" aria-haspopup="dialog" onClick={() => setCreating('todo')}>
             <Plus /> New issue <Kbd className="ml-1 hidden sm:inline-flex">C</Kbd>
           </Button>
         )}
@@ -121,7 +121,7 @@ export function IssuesPage() {
       ) : !data.rows.length ? (
         <Empty
           title="No issues yet"
-          action={data.canEdit && <Button onClick={() => setCreating('todo')}><Plus /> Create the first one</Button>}
+          action={data.canEdit && <Button aria-haspopup="dialog" onClick={() => setCreating('todo')}><Plus /> Create the first one</Button>}
         >
           Issues are the work: give each one an owner, a person or an agent.
         </Empty>
@@ -186,7 +186,7 @@ function ListView({
                 <span className="font-normal text-muted-foreground">{group.length}</span>
               </button>
               {canEdit && (
-                <Button variant="ghost" size="icon-xs" className="ml-auto" aria-label={`New ${STATUS[s].label} issue`} onClick={() => onAdd(s)}>
+                <Button variant="ghost" size="icon-xs" className="ml-auto" aria-label={`New ${STATUS[s].label} issue`} aria-haspopup="dialog" onClick={() => onAdd(s)}>
                   <Plus />
                 </Button>
               )}
@@ -269,7 +269,7 @@ function BoardView({ rows, canEdit, base, onAdd }: { rows: Row[]; canEdit: boole
               <StatusIcon status={s} /> {STATUS[s].label}
               <span className="font-normal text-muted-foreground">{column.length}</span>
               {canEdit && (
-                <Button variant="ghost" size="icon-xs" className="ml-auto" aria-label={`New ${STATUS[s].label} issue`} onClick={() => onAdd(s)}>
+                <Button variant="ghost" size="icon-xs" className="ml-auto" aria-label={`New ${STATUS[s].label} issue`} aria-haspopup="dialog" onClick={() => onAdd(s)}>
                   <Plus />
                 </Button>
               )}

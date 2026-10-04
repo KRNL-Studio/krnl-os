@@ -128,9 +128,9 @@ export function IssueDetail() {
         }
         title={data.key}
       >
-        <Button data-mobile-only className="md:hidden" variant="ghost" size="icon-sm" aria-label="Issue properties" onClick={() => setPropertiesOpen(true)}><SlidersHorizontal /></Button>
+        <Button data-mobile-only className="md:hidden" variant="ghost" size="icon-sm" aria-label="Issue properties" aria-haspopup="dialog" onClick={() => setPropertiesOpen(true)}><SlidersHorizontal /></Button>
         {atLeast(entry.perms.agents, 'edit') && (
-          <Button variant="outline" size="sm" aria-label="Hand to an agent" onClick={() => setRunning(true)}>
+          <Button variant="outline" size="sm" aria-label="Hand to an agent" aria-haspopup="dialog" onClick={() => setRunning(true)}>
             <Play /> <span data-mobile-hide>Hand to an agent</span>
           </Button>
         )}

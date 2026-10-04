@@ -93,7 +93,7 @@ export function NewIssueDialog({
           </DialogHeader>
           <div className="my-4 space-y-3">
             <Label htmlFor="issue-title" className="sr-only">Title</Label>
-            <Input id="issue-title" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Issue title" className="h-10 text-base" autoFocus />
+            <Input id="issue-title" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Issue title" className="h-10 text-base" />
             <Label htmlFor="issue-desc" className="sr-only">Description</Label>
             <Textarea id="issue-desc" value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Add a description… (Markdown works)" rows={5} />
             <div className="flex flex-wrap items-center gap-1 rounded-md border p-1">

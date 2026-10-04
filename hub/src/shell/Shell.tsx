@@ -144,7 +144,8 @@ function AppSidebar({ data }: { data: WorkspaceData }) {
         <WorkspaceSwitcher data={data} />
         <button
           type="button"
-          onClick={openPalette}
+          aria-haspopup="dialog"
+          onClick={(e) => { e.currentTarget.focus({ preventScroll: true }); openPalette(); }}
           className="mt-1 flex h-8 w-full items-center gap-2 rounded-lg bg-background px-2.5 text-[13px] text-muted-foreground shadow-raised transition-colors hover:text-foreground dark:bg-white/[0.04]"
         >
           <Search className="size-3.5" aria-hidden />

@@ -42,7 +42,7 @@ export function NewProjectDialog({ open, onOpenChange }: { open: boolean; onOpen
           </DialogHeader>
           <div className="my-5 space-y-2">
             <Label htmlFor="project-name">Name</Label>
-            <Input id="project-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Website relaunch" autoFocus />
+            <Input id="project-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Website relaunch" />
             {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
           </div>
           <DialogFooter>

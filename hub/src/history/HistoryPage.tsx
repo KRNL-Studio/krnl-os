@@ -79,13 +79,13 @@ function Browse({ base }: { base: string }) {
   return (
     <>
       <PageHeader title="History">
-        <Button variant="ghost" size="sm" onClick={() => setImporting(true)}><Upload /> <span className="hidden sm:inline">Import from claude.ai / ChatGPT</span><span className="sm:hidden">Import</span></Button>
+        <Button variant="ghost" size="sm" aria-haspopup="dialog" onClick={() => setImporting(true)}><Upload /> <span className="hidden sm:inline">Import from claude.ai / ChatGPT</span><span className="sm:hidden">Import</span></Button>
         <Button variant="ghost" size="sm" aria-label="History map" render={<Link to={`${base}/map`} />}><Network /> <span className="hidden sm:inline">Map</span></Button>
       </PageHeader>
       {importing && <Suspense fallback={null}><ImportDialog open onOpenChange={setImporting} base={base} /></Suspense>}
       <div className="mx-auto w-full max-w-3xl px-4 py-5">
         {empty ? (
-          <Empty title="No history yet" action={<Button onClick={() => setImporting(true)}><Upload /> Import from claude.ai / ChatGPT</Button>}>Upload an account export here, or run the importer on your computer for Claude Code and Codex. Only what you and the assistant said is kept, secrets are stripped first, and only you can see it.</Empty>
+          <Empty title="No history yet" action={<Button aria-haspopup="dialog" onClick={() => setImporting(true)}><Upload /> Import from claude.ai / ChatGPT</Button>}>Upload an account export here, or run the importer on your computer for Claude Code and Codex. Only what you and the assistant said is kept, secrets are stripped first, and only you can see it.</Empty>
         ) : (
           <>
             <div className="relative">

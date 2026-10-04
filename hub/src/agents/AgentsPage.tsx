@@ -46,16 +46,16 @@ export function AgentsPage() {
     <>
       <PageHeader title="Agents">
         {isAdmin(w) && (
-          <Button variant="outline" size="sm" onClick={() => setConnect(true)} aria-label="Connect a device">
+          <Button variant="outline" size="sm" aria-haspopup="dialog" onClick={() => setConnect(true)} aria-label="Connect a device">
             <Laptop /> <span className="hidden sm:inline">Connect a device</span>
           </Button>
         )}
         {canUse && (
           <>
-            <Button variant="outline" size="sm" onClick={() => setCreating(true)} aria-label="New agent">
+            <Button variant="outline" size="sm" aria-haspopup="dialog" onClick={() => setCreating(true)} aria-label="New agent">
               <Plus /> <span className="hidden sm:inline">New agent</span>
             </Button>
-            <Button size="sm" onClick={() => setSummon('pick')} disabled={!agents.length}>
+            <Button size="sm" aria-haspopup="dialog" onClick={() => setSummon('pick')} disabled={!agents.length}>
               <Play /> Start a run
             </Button>
           </>
@@ -94,7 +94,7 @@ export function AgentsPage() {
                       </span>
                     </span>
                     {canUse && st.summonable && (
-                      <Button variant="ghost" size="icon-sm" aria-label={`Start a run with ${m.member.name}`} title="Start a run" onClick={() => setSummon(m.member._id)}>
+                      <Button variant="ghost" size="icon-sm" aria-label={`Start a run with ${m.member.name}`} title="Start a run" aria-haspopup="dialog" onClick={() => setSummon(m.member._id)}>
                         <Play />
                       </Button>
                     )}

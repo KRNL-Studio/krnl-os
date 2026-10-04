@@ -18,7 +18,7 @@ export function PageHeader({ title, children, crumbs, back }: { title: React.Rea
       </div>
       <div data-header-actions className="flex shrink-0 items-center gap-1.5">
         {children}
-        <Button data-header-search variant="ghost" size="icon-sm" className="md:hidden" aria-label="Search" onClick={openPalette}>
+        <Button data-header-search variant="ghost" size="icon-sm" className="md:hidden" aria-label="Search" aria-haspopup="dialog" onClick={openPalette}>
           <Search />
         </Button>
       </div>

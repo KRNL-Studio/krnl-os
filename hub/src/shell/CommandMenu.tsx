@@ -62,7 +62,7 @@ export function CommandMenu({
   return (
     <CommandDialog open={open} onOpenChange={onOpenChange} title="Search and commands" description="Jump anywhere or run a command">
       <Command>
-        <CommandInput autoFocus placeholder="Search issues, docs, chat, boards and commands…" value={q} onValueChange={setQ} />
+        <CommandInput placeholder="Search issues, docs, chat, boards and commands…" value={q} onValueChange={setQ} />
         <CommandList>
           <CommandEmpty>{searching ? 'Searching…' : 'Nothing matches.'}</CommandEmpty>
           {hits.length > 0 && (

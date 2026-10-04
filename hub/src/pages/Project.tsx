@@ -63,7 +63,7 @@ function Overview() {
     <>
       <PageHeader title={project.name}>
         {isAdmin(w) && (
-          <Button variant="outline" size="sm" onClick={() => setInvite(true)}>
+          <Button variant="outline" size="sm" aria-haspopup="dialog" onClick={() => setInvite(true)}>
             <UserPlus /> Invite
           </Button>
         )}

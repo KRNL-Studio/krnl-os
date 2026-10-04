@@ -259,6 +259,7 @@ function SidebarTrigger({
   return (
     <Button
       data-sidebar="trigger"
+      aria-haspopup="dialog"
       data-slot="sidebar-trigger"
       variant="ghost"
       size="icon-sm"

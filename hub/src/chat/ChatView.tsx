@@ -355,7 +355,7 @@ function Message({
         )}
         {m.editedAt && !editing && <span className="text-xs text-muted-foreground">(edited)</span>}
         {!inThread && !!m.replyCount && (
-          <button type="button" onClick={onThread} className="mt-1.5 flex items-center gap-1.5 rounded-md border bg-background px-2 py-1 text-xs font-medium text-primary shadow-raised transition-colors hover:bg-muted/60">
+          <button type="button" aria-haspopup="dialog" onClick={(e) => { e.currentTarget.focus({ preventScroll: true }); onThread?.(); }} className="mt-1.5 flex items-center gap-1.5 rounded-md border bg-background px-2 py-1 text-xs font-medium text-primary shadow-raised transition-colors hover:bg-muted/60">
             <MessageSquareReply className="size-3.5" aria-hidden />
             {m.replyCount} {m.replyCount === 1 ? 'reply' : 'replies'}
             {m.lastReplyAt && <span className="font-normal text-muted-foreground">· last {formatDistanceToNowStrict(m.lastReplyAt, { addSuffix: true })}</span>}
@@ -366,7 +366,7 @@ function Message({
       {!editing && (
         <div className="message-hover-actions absolute top-0 right-2 hidden -translate-y-1/2 items-center rounded-lg bg-popover p-0.5 shadow-raised group-focus-within:flex group-hover:flex">
           {!inThread && onThread && (
-            <Button variant="ghost" size="icon-sm" aria-label="Reply in thread" title="Reply in thread" onClick={onThread}>
+            <Button variant="ghost" size="icon-sm" aria-label="Reply in thread" title="Reply in thread" aria-haspopup="dialog" onClick={onThread}>
               <MessageSquareReply />
             </Button>
           )}
