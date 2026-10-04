@@ -10,6 +10,7 @@ const userDoc = v.object({
   email: v.optional(v.string()),
   avatarUrl: v.optional(v.string()),
   lastWorkspaceId: v.optional(v.id('workspaces')),
+  previousTokenIdentifier: v.optional(v.string()),
 });
 
 export const me = query({
@@ -17,6 +18,9 @@ export const me = query({
   returns: v.union(userDoc, v.null()),
   handler: async (ctx) => currentUser(ctx),
 });
+
+/** The WorkOS environment Atlas signed in with until October 2026 (provisioned by Convex, staging). */
+export const FORMER_ISSUER = 'https://api.workos.com/user_management/client_01M3P7ZS712SZF53RQCWRNZYFH';
 
 /** Called once the browser has a session: creates or refreshes the user row. */
 export const ensure = mutation({
@@ -46,6 +50,22 @@ export const ensure = mutation({
       if (existing.name === 'Someone' && name !== 'Someone') patch.name = name;
       if (Object.keys(patch).length) await ctx.db.patch('users', existing._id, patch);
       return existing._id;
+    }
+    // First sign-in through the production WorkOS environment: the same person keeps their
+    // account. Only an email the signed token itself vouches for counts (never the browser's
+    // hint), and only an account last signed in through the environment Atlas moved from.
+    if (identity.email && identity.emailVerified === true) {
+      const former = (await ctx.db.query('users').withIndex('by_email', (q) => q.eq('email', identity.email)).take(10)).filter((u) =>
+        u.tokenIdentifier?.startsWith(`${FORMER_ISSUER}|`),
+      );
+      if (former.length === 1) {
+        await ctx.db.patch('users', former[0]._id, {
+          tokenIdentifier: identity.tokenIdentifier,
+          previousTokenIdentifier: former[0].tokenIdentifier,
+          ...(avatarUrl && avatarUrl !== former[0].avatarUrl ? { avatarUrl } : {}),
+        });
+        return former[0]._id;
+      }
     }
     return await ctx.db.insert('users', {
       tokenIdentifier: identity.tokenIdentifier,

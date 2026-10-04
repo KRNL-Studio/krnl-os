@@ -59,7 +59,11 @@ export default defineSchema({
     email: v.optional(v.string()),
     avatarUrl: v.optional(v.string()),
     lastWorkspaceId: v.optional(v.id('workspaces')),
-  }).index('by_tokenIdentifier', ['tokenIdentifier']),
+    // The sign-in this account used before it moved to another WorkOS environment.
+    previousTokenIdentifier: v.optional(v.string()),
+  })
+    .index('by_tokenIdentifier', ['tokenIdentifier'])
+    .index('by_email', ['email']),
 
   workspaces: defineTable({
     name: v.string(),

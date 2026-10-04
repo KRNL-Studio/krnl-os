@@ -25,6 +25,8 @@ function identityOf(p: JWTPayload): Identity {
     subject: String(p.sub),
     issuer: String(p.iss),
     email: claim('email'),
+    // Only set when the token says so: the access token's template adds it (see users.ensure).
+    emailVerified: p.email_verified === true,
     name: claim('name'),
     givenName: claim('given_name'),
     familyName: claim('family_name'),
