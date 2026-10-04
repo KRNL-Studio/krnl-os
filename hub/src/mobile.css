@@ -161,7 +161,7 @@
   .phone-issue-row { display: flex; min-height: 64px; flex-direction: column; justify-content: center; gap: 2px; padding: 8px 12px; border-bottom: 1px solid var(--border); }
   .phone-issue-row:hover { background: var(--muted); }
   .phone-issue-meta { display: flex; min-height: 18px; align-items: center; gap: 8px; font-size: 12px; color: var(--muted-foreground); }
-  .phone-list-title, .my-issue-row .issue-title, .doc-library-title, .board-library-title, .agent-list-title, .history-list-title, .member-list-title, .search-result-title {
+  .phone-list-title, .my-issue-row .issue-title, .inbox-title, .doc-library-title, .board-library-title, .agent-list-title, .history-list-title, .member-list-title, .search-result-title {
     min-width: 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; white-space: normal; font-size: 14px; font-weight: 500; line-height: 18px;
   }
   .issue-board { scroll-snap-type: x mandatory; scroll-padding-inline: 12px; overscroll-behavior-x: contain; }

@@ -40,6 +40,74 @@ test('drawer closes on navigation and restores focus on Escape',async({page})=>{
  await trigger.click();await page.getByRole('link',{name:'My issues',exact:true}).click();await expect(page).toHaveURL(/my-issues/);await expect(page.getByRole('dialog')).toHaveCount(0);
 });
 
+test('phone lists lead with titles and keep rows compact',async({page})=>{
+ test.setTimeout(120000);
+ for(const [url,selector] of [
+  ['/w/ws1/p/p_vale/issues','.phone-issue-row'],
+  ['/w/ws1/my-issues','.my-issue-row'],
+  ['/w/ws1/inbox','.inbox-row'],
+  ['/w/ws1/p/p_vale/docs','.doc-library-row'],
+  ['/w/ws1/p/p_vale/boards','.board-library-row'],
+  ['/w/ws1/agents','.agent-list-row'],
+  ['/w/ws1/agents','.agent-run-row > div:first-child'],
+  ['/w/ws1/history','.history-list-row'],
+  ['/w/ws1/settings/members','.member-list-row'],
+  ['/w/ws1/settings/agents','.device-list-row'],
+ ]){
+  await loadPreview(page,url);const rows=page.locator(selector);await rows.first().waitFor();
+  const heights=await rows.evaluateAll(els=>els.map(el=>el.getBoundingClientRect().height));
+  expect(heights.length).toBeGreaterThan(0);
+  expect(heights.every(h=>h>=44&&h<=76),`${selector}: ${heights}`).toBe(true);
+ }
+ await loadPreview(page,'/w/ws1/p/p_vale/issues');
+ if(page.viewportSize().height===844){
+  const visible=await page.locator('.phone-issue-row').evaluateAll(els=>els.filter(el=>{const r=el.getBoundingClientRect();return r.top>=0&&r.bottom<=innerHeight}).length);
+  expect(visible).toBeGreaterThanOrEqual(9);
+ }
+ const row=page.locator('.phone-issue-row').first();
+ const title=await row.locator('.phone-list-title').boundingBox();const meta=await row.locator('.phone-issue-meta').boundingBox();
+ expect(meta.y-title.y-title.height).toBeGreaterThanOrEqual(0);expect(meta.y-title.y-title.height).toBeLessThanOrEqual(3);
+ await row.tap();await expect(page).toHaveURL(/issues\/i30/);
+ await expect(page.getByRole('button',{name:'Hand to an agent'})).toHaveText('Agent',{useInnerText:true});
+ await expect(page.getByRole('button',{name:'Issue properties'})).toHaveText('Details');
+});
+
+test('touch sheet focus has no ring and keyboard focus remains visible',async({page})=>{
+ test.setTimeout(90000);
+ const hasRing=async()=>page.evaluate(()=>{
+  const style=getComputedStyle(document.activeElement);
+  return (style.outlineStyle!=='none'&&parseFloat(style.outlineWidth)>0)||style.getPropertyValue('--tw-ring-shadow').includes('3px');
+ });
+ await loadPreview(page,'/w/ws1/chat/c_general?m=msg1');
+ const back=page.getByRole('button',{name:'Back to channel'});await expect(back).toBeFocused();
+ expect(await hasRing()).toBe(false);
+ await page.keyboard.press('Tab');await page.keyboard.press('Shift+Tab');await expect(back).toBeFocused();
+ expect(await hasRing()).toBe(true);
+ for(const [url,name] of [['/w/ws1/inbox','Open navigation'],['/w/ws1/p/p_vale/issues/i30','Issue properties']]){
+  await loadPreview(page,url);const trigger=page.getByRole('button',{name,exact:true});await trigger.tap();
+  await expect(page.getByRole('dialog')).toBeVisible();
+  await expect.poll(()=>page.evaluate(()=>!!document.activeElement?.closest('[role="dialog"]'))).toBe(true);
+  expect(await hasRing()).toBe(false);
+  await page.keyboard.press('Escape');await expect(trigger).toBeFocused();
+  expect(await hasRing()).toBe(true);
+  await trigger.press('Enter');await expect(page.getByRole('dialog')).toBeVisible();
+  await expect.poll(()=>page.evaluate(()=>!!document.activeElement?.closest('[role="dialog"]'))).toBe(true);
+  expect(await hasRing()).toBe(true);
+ }
+ await loadPreview(page,'/w/ws1/history/map?s=ses_0_0');
+ const close=page.getByRole('button',{name:'Close',exact:true});await expect(close).toBeFocused();
+ expect(await hasRing()).toBe(false);
+ await page.keyboard.press('Tab');await page.keyboard.press('Shift+Tab');await expect(close).toBeFocused();
+ expect(await hasRing()).toBe(true);
+ await loadPreview(page,'/w/ws1/history');
+ await page.getByRole('button',{name:/Import/}).first().tap();
+ const file=page.locator('input[type="file"]');await expect(file).toBeFocused();
+ const uploadHasRing=()=>file.evaluate(el=>getComputedStyle(el.closest('label')).getPropertyValue('--tw-ring-shadow').includes('3px'));
+ expect(await uploadHasRing()).toBe(false);
+ await page.keyboard.press('Tab');await page.keyboard.press('Shift+Tab');await expect(file).toBeFocused();
+ expect(await uploadHasRing()).toBe(true);
+});
+
 test('incoming messages follow the bottom and preserve a reader above it',async({page})=>{
  await loadPreview(page,'/w/ws1/chat/c_general');
  const feed=page.getByRole('log');await feed.waitFor();
