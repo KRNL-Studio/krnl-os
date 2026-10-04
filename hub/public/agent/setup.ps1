@@ -14,8 +14,14 @@ if ([int](& $node -p 'process.versions.node.split(".")[0]') -lt 18) { throw "Nod
 
 $dir = Join-Path $env:USERPROFILE '.atlas'
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
-foreach ($f in 'atlas-runner.mjs', 'atlas-mcp.mjs', 'atlas-history.mjs', 'atlas-history-label.mjs') {
+foreach ($f in 'atlas-runner.mjs', 'atlas-live.mjs', 'atlas-feed.mjs', 'atlas-watch.mjs', 'atlas-mcp.mjs', 'atlas-history.mjs', 'atlas-history-label.mjs') {
   Invoke-WebRequest -UseBasicParsing -Uri "$Web/agent/$f" -OutFile (Join-Path $dir $f)
+}
+# The Convex client makes the runner and board feed live instead of polling.
+if (Get-Command npm -ErrorAction SilentlyContinue) {
+  $pkg = Join-Path $dir 'package.json'
+  if (-not (Test-Path $pkg)) { '{ "private": true, "type": "module" }' | Set-Content -Encoding utf8 $pkg }
+  npm install --prefix $dir --no-audit --no-fund --silent convex@^1.44.0 *> $null
 }
 $runner = Join-Path $dir 'atlas-runner.mjs'
 $mcp = Join-Path $dir 'atlas-mcp.mjs'
