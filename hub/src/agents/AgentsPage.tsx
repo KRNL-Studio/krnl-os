@@ -81,7 +81,7 @@ export function AgentsPage() {
                       <Avatar name={m.member.name} agent size={30} />
                       <span
                         className={cn('absolute -right-0.5 -bottom-0.5 size-2.5 rounded-full ring-2 ring-background', st.online ? 'bg-emerald-500' : 'bg-muted-foreground/40')}
-                        aria-label={st.online ? 'online' : 'offline'}
+                        role="img" aria-label={st.online ? 'online' : 'offline'}
                       />
                     </span>
                     <span className="min-w-0 flex-1">
@@ -130,7 +130,7 @@ export function AgentsPage() {
 
 const RUN_STYLE: Record<string, string> = {
   queued: 'bg-muted text-muted-foreground',
-  running: 'bg-amber-500/15 text-amber-700 dark:text-amber-400',
+  running: 'bg-amber-500/15 text-amber-800 dark:text-amber-300',
   done: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400',
   failed: 'bg-red-500/15 text-red-700 dark:text-red-400',
   cancelled: 'bg-muted text-muted-foreground',

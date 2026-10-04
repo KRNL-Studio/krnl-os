@@ -145,9 +145,9 @@ function Row({ item }: { item: Item }) {
       <button type="button" onClick={open} className="min-w-0 flex-1 text-left">
         <span className="flex items-center gap-2 text-sm">
           {!n.readAt && <span className="size-2 shrink-0 rounded-full bg-primary" aria-label="Unread" />}
-          <span className="truncate font-medium">{n.title}</span>
+          <span className="inbox-title truncate font-medium">{n.title}</span>
         </span>
-        <span className="mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
+        <span className="inbox-meta mt-0.5 flex items-center gap-1.5 text-xs text-muted-foreground">
           <k.icon className="size-3.5" aria-hidden />
           {actor ? `${actor.name} · ` : ''}
           {k.label} · {formatDistanceToNowStrict(n._creationTime, { addSuffix: true })}

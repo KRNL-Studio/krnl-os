@@ -3,11 +3,12 @@ import { useMutation, useQuery } from 'convex/react';
 import { useUpdateIssue } from './optimistic';
 import { Link, useNavigate, useParams } from 'react-router';
 import { format, formatDistanceToNowStrict } from 'date-fns';
-import { Pencil, Play, Trash2, X } from 'lucide-react';
+import { Pencil, Play, SlidersHorizontal, Trash2, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
+import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { TitleField } from '@/components/TitleField';
@@ -36,6 +37,7 @@ export function IssueDetail() {
   const [desc, setDesc] = useState('');
   const [label, setLabel] = useState('');
   const [running, setRunning] = useState(false);
+  const [propertiesOpen, setPropertiesOpen] = useState(false);
   const back = `/w/${w.workspace._id}/p/${projectId}/issues`;
 
   useEffect(() => {
@@ -64,9 +66,60 @@ export function IssueDetail() {
   const set = (patch: Omit<Parameters<typeof update>[0], 'issueId'>) => update({ issueId: issue._id, ...patch }).catch((e) => toast.error(errorText(e)));
   const canDelete = issue.creatorId === w.me._id || isAdmin(w);
 
+  const properties = (<>
+          <dl className="grid grid-cols-[88px_1fr] items-center gap-y-2 text-sm">
+            <dt className="text-muted-foreground">Status</dt>
+            <dd><StatusPicker value={issue.status} disabled={!canEdit} onChange={(status) => void set({ status })} /></dd>
+            <dt className="text-muted-foreground">Priority</dt>
+            <dd><PriorityPicker value={issue.priority} disabled={!canEdit} onChange={(priority) => void set({ priority })} /></dd>
+            <dt className="text-muted-foreground">Assignee</dt>
+            <dd><AssigneePicker value={data.assignee} disabled={!canEdit} onChange={(assigneeId) => void set({ assigneeId })} /></dd>
+            <dt className="text-muted-foreground">Due</dt>
+            <dd className="flex items-center gap-1">
+              <input
+                type="date"
+                value={issue.dueDate ?? ''}
+                disabled={!canEdit}
+                onChange={(e) => void set({ dueDate: e.target.value || null })}
+                className="h-7 min-w-0 max-w-48 rounded-md border border-input bg-background px-2.5 text-sm hover:bg-muted"
+                aria-label="Due date"
+              />
+            </dd>
+            <dt className="self-start pt-1 text-muted-foreground">Labels</dt>
+            <dd className="flex flex-wrap items-center gap-1">
+              {issue.labels.map((l) => (
+                <Badge key={l} variant="outline" className="gap-1 font-normal">
+                  {l}
+                  {canEdit && (
+                    <button type="button" aria-label={`Remove label ${l}`} onClick={() => void set({ labels: issue.labels.filter((x) => x !== l) })}>
+                      <X className="size-3" />
+                    </button>
+                  )}
+                </Badge>
+              ))}
+              {canEdit && (
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    if (label.trim()) void set({ labels: [...issue.labels, label] });
+                    setLabel('');
+                  }}
+                >
+                  <Input value={label} onChange={(e) => setLabel(e.target.value)} placeholder="Add label" aria-label="Add label" className="h-7 w-28 text-xs" />
+                </form>
+              )}
+            </dd>
+          </dl>
+          <p className="mt-6 text-xs text-muted-foreground">
+            Updated {formatDistanceToNowStrict(Math.max(issue._creationTime, ...data.activity.map((a) => a.entry._creationTime)), { addSuffix: true })}
+            {issue.completedAt && <> · done {format(issue.completedAt, 'd MMM')}</>}
+          </p>
+  </>);
+
   return (
     <div className="flex h-(--shell-h) flex-col">
       <PageHeader
+        back={{ to: back, label: 'Back to issues' }}
         crumbs={
           <Link to={back} className="flex items-center gap-1.5 hover:text-foreground">
             <span className="size-2.5 rounded-sm" style={{ background: entry.project.color }} aria-hidden />
@@ -75,9 +128,10 @@ export function IssueDetail() {
         }
         title={data.key}
       >
+        <Button data-mobile-only className="md:hidden" variant="ghost" size="icon-sm" aria-label="Issue properties" onClick={() => setPropertiesOpen(true)}><SlidersHorizontal /></Button>
         {atLeast(entry.perms.agents, 'edit') && (
-          <Button variant="outline" size="sm" onClick={() => setRunning(true)}>
-            <Play /> Hand to an agent
+          <Button variant="outline" size="sm" aria-label="Hand to an agent" onClick={() => setRunning(true)}>
+            <Play /> <span data-mobile-hide>Hand to an agent</span>
           </Button>
         )}
         {canDelete && (
@@ -99,7 +153,7 @@ export function IssueDetail() {
             <Trash2 />
           </Button>
         )}
-        <Button variant="ghost" size="icon-sm" aria-label="Close" title="Close (Esc)" render={<Link to={back} />}>
+        <Button data-mobile-hide variant="ghost" size="icon-sm" aria-label="Close" title="Close (Esc)" render={<Link to={back} />}>
           <X />
         </Button>
       </PageHeader>
@@ -158,7 +212,7 @@ export function IssueDetail() {
                     </li>
                   ) : (
                     <li key={entry._id} className="rounded-xl bg-card p-3 shadow-raised">
-                      <div className="mb-1 flex items-center gap-2 text-sm">
+                      <div className="issue-activity-heading mb-1 flex items-center gap-2 text-sm">
                         <Avatar name={author?.name ?? '?'} url={author?.avatarUrl} agent={author?.kind === 'agent'} size={20} />
                         <b className="font-medium">{author?.name}</b>
                         {author?.kind === 'agent' && <Badge variant="secondary" className="h-4 px-1 text-[10px]">agent</Badge>}
@@ -191,56 +245,16 @@ export function IssueDetail() {
           </div>
         </main>
 
-        <aside className="shrink-0 border-t px-4 py-4 lg:w-72 lg:border-t-0 lg:border-l" aria-label="Properties">
-          <dl className="grid grid-cols-[88px_1fr] items-center gap-y-2 text-sm">
-            <dt className="text-muted-foreground">Status</dt>
-            <dd><StatusPicker value={issue.status} disabled={!canEdit} onChange={(status) => void set({ status })} /></dd>
-            <dt className="text-muted-foreground">Priority</dt>
-            <dd><PriorityPicker value={issue.priority} disabled={!canEdit} onChange={(priority) => void set({ priority })} /></dd>
-            <dt className="text-muted-foreground">Assignee</dt>
-            <dd><AssigneePicker value={data.assignee} disabled={!canEdit} onChange={(assigneeId) => void set({ assigneeId })} /></dd>
-            <dt className="text-muted-foreground">Due</dt>
-            <dd className="flex items-center gap-1">
-              <input
-                type="date"
-                value={issue.dueDate ?? ''}
-                disabled={!canEdit}
-                onChange={(e) => void set({ dueDate: e.target.value || null })}
-                className="h-7 rounded-md bg-transparent px-1.5 text-sm hover:bg-muted"
-                aria-label="Due date"
-              />
-            </dd>
-            <dt className="self-start pt-1 text-muted-foreground">Labels</dt>
-            <dd className="flex flex-wrap items-center gap-1">
-              {issue.labels.map((l) => (
-                <Badge key={l} variant="outline" className="gap-1 font-normal">
-                  {l}
-                  {canEdit && (
-                    <button type="button" aria-label={`Remove label ${l}`} onClick={() => void set({ labels: issue.labels.filter((x) => x !== l) })}>
-                      <X className="size-3" />
-                    </button>
-                  )}
-                </Badge>
-              ))}
-              {canEdit && (
-                <form
-                  onSubmit={(e) => {
-                    e.preventDefault();
-                    if (label.trim()) void set({ labels: [...issue.labels, label] });
-                    setLabel('');
-                  }}
-                >
-                  <Input value={label} onChange={(e) => setLabel(e.target.value)} placeholder="Add label" aria-label="Add label" className="h-7 w-28 text-xs" />
-                </form>
-              )}
-            </dd>
-          </dl>
-          <p className="mt-6 text-xs text-muted-foreground">
-            Updated {formatDistanceToNowStrict(Math.max(issue._creationTime, ...data.activity.map((a) => a.entry._creationTime)), { addSuffix: true })}
-            {issue.completedAt && <> · done {format(issue.completedAt, 'd MMM')}</>}
-          </p>
+        <aside data-mobile-hide className="shrink-0 border-t px-4 py-4 lg:w-72 lg:border-t-0 lg:border-l" aria-label="Properties">
+          {properties}
         </aside>
       </div>
+      <Sheet open={propertiesOpen} onOpenChange={setPropertiesOpen}>
+        <SheetContent className="properties-sheet px-5">
+          <SheetHeader><SheetTitle>Issue properties</SheetTitle></SheetHeader>
+          {properties}
+        </SheetContent>
+      </Sheet>
       {running && (
         <SummonDialog
           issueId={issue._id}

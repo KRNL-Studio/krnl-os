@@ -87,7 +87,7 @@ export function MapPage() {
                 <li className="flex items-center gap-1.5"><i className="size-2.5 rounded-full border-2 border-room-inbox" /> open work</li>
                 <li className="flex items-center gap-1.5"><i className="size-2.5 rounded-full border border-dashed border-room-boards" /> low confidence</li>
               </ul>
-              <Panel open={!!open} mobile={mobile}>{open && <SessionPanel id={open} base={base} onClose={() => select(null)} onOpen={(p) => navigate(p)} />}</Panel>
+              <Panel open={!!open} mobile={mobile} onClose={() => select(null)}>{open && <SessionPanel id={open} base={base} onClose={() => select(null)} onOpen={(p) => navigate(p)} />}</Panel>
             </>
           )}
         </div>

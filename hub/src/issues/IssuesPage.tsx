@@ -87,7 +87,7 @@ export function IssuesPage() {
           </Button>
         )}
       </PageHeader>
-      <div className="flex flex-wrap items-center gap-2 border-b border-border/70 px-4 py-2">
+      <div className="issue-filters flex flex-wrap items-center gap-2 border-b border-border/70 px-4 py-2">
         <div className="relative">
           <Search className="pointer-events-none absolute top-1/2 left-2 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden />
           <Input ref={search} value={q} onChange={(e) => setQ(e.target.value)} placeholder="Filter issues…" aria-label="Filter issues" className="h-8 w-56 pl-8" onKeyDown={(e) => e.key === 'Escape' && (setQ(''), e.currentTarget.blur())} />
@@ -167,14 +167,14 @@ function ListView({
   const navigate = useNavigate();
   let index = -1;
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto" role="grid" aria-label="Issues">
+    <div className="min-h-0 flex-1 overflow-y-auto" role="region" aria-label="Issues">
       {STATUSES.map((s) => {
         const group = rows.filter((r) => r.issue.status === s);
         if (!group.length) return null;
         const isCollapsed = collapsed[s];
         return (
           <section key={s} aria-label={STATUS[s].label}>
-            <div className="sticky top-0 z-[1] flex h-9 items-center gap-2 border-b border-border/60 bg-muted/70 px-4 backdrop-blur-md">
+            <div className="issue-group-header sticky top-0 z-[1] flex h-9 items-center gap-2 border-b border-border/60 bg-muted/70 px-4 backdrop-blur-md">
               <button
                 type="button"
                 className="flex items-center gap-2 text-[13px] font-medium"
@@ -199,16 +199,16 @@ function ListView({
                 return (
                   <div
                     key={r.issue._id}
-                    role="row"
-                    aria-selected={selected}
-                    className={cn('group flex h-10 items-center gap-2.5 border-b border-border/50 px-4 text-[13px] transition-colors hover:bg-muted/45', selected && 'bg-accent')}
+                    role="group"
+                    aria-label={`${r.key}: ${r.issue.title}`}
+                    className={cn('issue-row group flex h-10 items-center gap-2.5 border-b border-border/50 px-4 text-[13px] transition-colors hover:bg-muted/45', selected && 'bg-accent')}
                     onMouseEnter={() => setCursor(i)}
                   >
                     <PriorityPicker compact value={r.issue.priority} disabled={!canEdit} onChange={(priority) => void act(r.issue._id, { priority })} />
-                    <span className="w-12 shrink-0 font-mono sm:w-16 text-[11.5px] text-muted-foreground tabular-nums">{r.key}</span>
+                    <span className="issue-key w-12 shrink-0 font-mono sm:w-16 text-[11.5px] text-muted-foreground tabular-nums">{r.key}</span>
                     <StatusPicker compact value={r.issue.status} disabled={!canEdit} onChange={(status) => void act(r.issue._id, { status })} />
-                    <button type="button" className="min-w-0 flex-1 truncate text-left" onClick={() => navigate(`${base}/${r.issue._id}`)}>
-                      {r.issue.title}
+                    <button type="button" className="issue-title min-w-0 flex-1 truncate text-left" onClick={() => navigate(`${base}/${r.issue._id}`)}>
+                      <span className="block min-w-0 truncate">{r.issue.title}</span>
                     </button>
                     <span className="hidden gap-1 md:flex">
                       {r.issue.labels.slice(0, 3).map((l) => (
@@ -247,7 +247,7 @@ function BoardView({ rows, canEdit, base, onAdd }: { rows: Row[]; canEdit: boole
   };
 
   return (
-    <div className="flex min-h-0 flex-1 gap-3 overflow-x-auto p-3">
+    <div className="issue-board flex min-h-0 min-w-0 flex-1 gap-3 overflow-x-auto p-3">
       {STATUSES.map((s) => {
         const column = rows.filter((r) => r.issue.status === s);
         return (
