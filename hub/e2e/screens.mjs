@@ -38,7 +38,7 @@ export const screens = [
  ['history-map-panel', `${w}/history/map?s=ses_0_0`],
  ['welcome', '/welcome'], ['join', '/join'], ['signin', '/signin?out'], ['signin-join', '/join?out'], ['landing', '/?out'],
 ];
-async function loadPreview(page, url) {
+export async function loadPreview(page, url) {
  for(let attempt=0;attempt<2;attempt++){
   let networkChanged=false;
   const failed=request=>{

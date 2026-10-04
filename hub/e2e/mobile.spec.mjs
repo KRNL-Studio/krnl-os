@@ -1,6 +1,6 @@
 import { test, expect } from '@playwright/test';
 import AxeBuilder from '@axe-core/playwright';
-import { screens, openScreen } from './screens.mjs';
+import { screens, openScreen, loadPreview } from './screens.mjs';
 test.beforeEach(async ({page},testInfo)=>{
  await page.addInitScript(theme=>{localStorage.setItem('atlas.theme',theme);localStorage.setItem('atlas.issues.view','list')},testInfo.project.use.colorScheme);
 });
@@ -23,7 +23,7 @@ for(const screen of screens){
 }
 test('chat and thread composer fit the visual viewport on focus',async({page})=>{
  for(const url of ['/w/ws1/chat/c_general','/w/ws1/chat/c_general?m=msg1']){
-  await page.goto(url);const area=page.getByRole('textbox',{name:url.includes('?')?'Reply in thread':'Message #general'});await area.fill('Reviewing this on my phone.');await area.focus();
+  await loadPreview(page,url);const area=page.getByRole('textbox',{name:url.includes('?')?'Reply in thread':'Message #general'});await area.fill('Reviewing this on my phone.');await area.focus();
   const assertVisible=async()=>{
    const box=await area.boundingBox();const send=await page.getByRole('button',{name:'Send',exact:true}).last().boundingBox();
    const viewport=await page.evaluate(()=>({top:visualViewport?.offsetTop||0,height:visualViewport?.height||innerHeight}));
@@ -35,13 +35,13 @@ test('chat and thread composer fit the visual viewport on focus',async({page})=>
  }
 });
 test('drawer closes on navigation and restores focus on Escape',async({page})=>{
- await page.goto('/w/ws1/inbox');const trigger=page.getByRole('button',{name:'Open navigation'});await trigger.click();
+ await loadPreview(page,'/w/ws1/inbox');const trigger=page.getByRole('button',{name:'Open navigation'});await trigger.click();
  await expect(page.getByRole('dialog')).toBeVisible();await page.keyboard.press('Escape');await expect(trigger).toBeFocused();
  await trigger.click();await page.getByRole('link',{name:'My issues',exact:true}).click();await expect(page).toHaveURL(/my-issues/);await expect(page.getByRole('dialog')).toHaveCount(0);
 });
 
 test('incoming messages follow the bottom and preserve a reader above it',async({page})=>{
- await page.goto('/w/ws1/chat/c_general');
+ await loadPreview(page,'/w/ws1/chat/c_general');
  const feed=page.getByRole('log');await feed.waitFor();
  await page.getByRole('textbox',{name:'Message #general'}).fill('A phone review note.');
  await page.getByRole('button',{name:'Send',exact:true}).click();
@@ -57,10 +57,10 @@ test('incoming messages follow the bottom and preserve a reader above it',async(
 });
 
 test('code and table overflow stays inside a focusable box',async({page})=>{
- await page.goto('/w/ws1/chat/c_general');const code=page.getByRole('region',{name:'Code block'}).last();await code.waitFor();
+ await loadPreview(page,'/w/ws1/chat/c_general');const code=page.getByRole('region',{name:'Code block'}).last();await code.waitFor();
  expect(await code.evaluate(el=>el.scrollWidth>el.clientWidth)).toBe(true);
  await code.evaluate(el=>{el.scrollLeft=100});expect(await code.evaluate(el=>el.scrollLeft)).toBeGreaterThan(0);
- await page.goto('/w/ws1/p/p_vale/docs/d1');const table=page.getByRole('region',{name:/Document table/});await table.waitFor();
+ await loadPreview(page,'/w/ws1/p/p_vale/docs/d1');const table=page.getByRole('region',{name:/Document table/});await table.waitFor();
  expect(await table.evaluate(el=>el.scrollWidth>el.clientWidth)).toBe(true);
  await table.evaluate(el=>{el.scrollLeft=100});expect(await table.evaluate(el=>el.scrollLeft)).toBeGreaterThan(0);
 });
@@ -101,7 +101,7 @@ test('landscape presentation keeps its current card readable',async({page})=>{
 });
 
 test('sheet swipe dismisses and restores its trigger',async({page})=>{
- await page.goto('/w/ws1/p/p_vale/issues');
+ await loadPreview(page,'/w/ws1/p/p_vale/issues');
  const trigger=page.getByRole('button',{name:'New issue',exact:true});await trigger.click();
  const dialog=page.getByRole('dialog');const box=await dialog.boundingBox();
  await page.keyboard.press('Tab');expect(await page.evaluate(()=>!!document.activeElement?.closest('[role="dialog"]'))).toBe(true);
@@ -124,7 +124,7 @@ test('controlled dialogs and sheets return focus after Escape',async({page})=>{
   ['/w/ws1/settings/codes','New code'],
   ['/w/ws1/inbox','Search'],
  ]){
-  await page.goto(url);const trigger=page.getByRole('button',{name,exact:true});await trigger.click();
+  await loadPreview(page,url);const trigger=page.getByRole('button',{name,exact:true});await trigger.click();
   await expect(page.getByRole('dialog')).toBeVisible();await page.keyboard.press('Escape');
   await expect(page.getByRole('dialog')).toHaveCount(0);await expect(trigger).toBeFocused();
  }
@@ -157,7 +157,7 @@ test('document tables can be edited with touch controls',async({page})=>{
 });
 
 test('incoming content preserves an active message edit',async({page})=>{
- await page.goto('/w/ws1/chat/c_general');
+ await loadPreview(page,'/w/ws1/chat/c_general');
  await page.evaluate(()=>document.fonts.ready);
  await page.getByRole('textbox',{name:'Message #general'}).fill('The final launch checklist is ready to review.');
  await page.getByRole('button',{name:'Send',exact:true}).click();
