@@ -10,6 +10,7 @@
 @custom-variant dark (&:is(.dark *));
 /* Programmatic sheet focus must not invent keyboard focus after a touch. */
 @custom-variant focus-visible (&:focus-visible:where(:root:not([data-input-modality='pointer']) *));
+@custom-variant keyboard-focus-within (&:focus-within:where(:root:not([data-input-modality='pointer']) *));
 
 @theme inline {
   --font-heading: var(--font-sans);
