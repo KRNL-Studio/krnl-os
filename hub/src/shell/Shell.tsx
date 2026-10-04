@@ -43,6 +43,7 @@ import {
   SidebarMenuSubButton,
   SidebarMenuSubItem,
   SidebarProvider,
+  useSidebar,
 } from '@/components/ui/sidebar';
 import {
   DropdownMenu,
@@ -128,6 +129,9 @@ function ShellFrame({ data }: { data: WorkspaceData }) {
 }
 
 function AppSidebar({ data }: { data: WorkspaceData }) {
+  const { pathname } = useLocation();
+  const { setOpenMobile } = useSidebar();
+  useEffect(() => { setOpenMobile(false); }, [pathname, setOpenMobile]);
   const base = `/w/${data.workspace._id}`;
   const { openPalette, newProject: openNewProject, invite: openInvite } = useShellActions();
   const inboxCount = useQuery(api.inbox.unreadCount, { workspaceId: data.workspace._id }) ?? 0;

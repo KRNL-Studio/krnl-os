@@ -3,6 +3,7 @@ import { installChunkReload, reloadForUpdate } from '@/lib/chunkReload';
 import { hasSession } from '@/lib/session';
 import { Landing } from '@/pages/Landing';
 import './index.css';
+import './mobile.css';
 
 // A visitor at "/" with no session gets the landing page and nothing else: no auth client, no
 // Convex, no router. Everything else (and anyone who was signed in) loads the app, which is a
