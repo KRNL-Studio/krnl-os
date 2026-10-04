@@ -15,7 +15,7 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHmac, randomUUID } from 'node:crypto';
 import { actionGeneric, getFunctionAddress, httpActionGeneric, makeFunctionReference, mutationGeneric, queryGeneric } from 'convex/server';
-import { compareValues, convexToJson, jsonToConvex, type Value } from 'convex/values';
+import { compareValues, ConvexError, convexToJson, jsonToConvex, type Value } from 'convex/values';
 import type { Sql, TransactionSql } from 'postgres';
 import { newId, tableNumberOf } from './ids';
 import { indexFields, tableByNumber, tableFor, type TableInfo } from './registry';
@@ -537,6 +537,7 @@ export function restoreError(thrown: unknown): unknown {
 }
 
 const SERIALIZATION = new Set(['40001', '40P01']);
+const MAX_ATTEMPTS = 16;
 const isConflict = (err: unknown) => {
   const code = (err as { code?: string } | null)?.code;
   return !!code && SERIALIZATION.has(code);
@@ -630,11 +631,14 @@ async function mutate(root: Root, component: string, handler: (ctx: any, args: a
       return value;
     } catch (err) {
       if (isConflict(err) || isConflict(root.conflict)) {
-        if (attempt < 10) {
-          // Back off with jitter: conflicting writers (a runner's poll and a check-in) retry apart.
-          await new Promise((res) => setTimeout(res, (5 + Math.random() * 25) * attempt));
+        if (attempt < MAX_ATTEMPTS) {
+          // Exponential backoff with full jitter, so writers to the same rows spread out.
+          await new Promise((res) => setTimeout(res, Math.random() * Math.min(400, 10 * 2 ** attempt)));
           continue;
         }
+        console.warn(`[engine] mutation in ${component || 'app'} still conflicting after ${attempt} attempts`);
+        // As Convex does on a hot document: give up with an error that says so.
+        throw new ConvexError({ code: 'conflict', message: 'Busy: too many simultaneous changes to the same data. Try again.' });
       }
       throw err;
     }
