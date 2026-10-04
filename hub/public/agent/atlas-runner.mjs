@@ -1,10 +1,12 @@
 #!/usr/bin/env node
 /*
  * atlas-runner: start agents on this device when someone in Atlas asks.
- * One file, no dependencies, Node 18+. Run it at login (install.sh does).
+ * Node 18+, no dependencies (the convex package next to it makes it live). Run it at login (install.sh does).
  *
- * Every few seconds it tells the hub which agents this device offers
- * ("codex@rog can be started") and gets back the runs queued for them. It
+ * It holds one live subscription to the hub (atlas-live.mjs) that says when a run is queued
+ * for this device's agents or one of its runs is cancelled; only then, and for a heartbeat
+ * every few minutes that keeps "codex@rog can be started" lit, does it call the hub. Without
+ * the Convex client installed it polls slowly instead. Given a run, it
  * claims one — the hub decides the winner in a single transaction — starts the
  * agent's command line with the prompt, streams the tail of its output back,
  * and reports how it ended. If the agent said nothing in Atlas itself, the hub
@@ -45,6 +47,7 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
+import { live } from './atlas-live.mjs';
 
 const WIN = process.platform === 'win32';
 const argv = process.argv.slice(2);
@@ -58,7 +61,12 @@ const CHECK = flag('check');
 const VERBOSE = flag('verbose');
 const CONFIG_PATH = path.resolve(opt('config') || process.env.ATLAS_CONFIG || path.join(os.homedir(), '.atlas', 'agent.json'));
 
+// While a run is going: how often to look for a cancel when there is no live connection.
 const POLL_MS = Number(process.env.ATLAS_RUNNER_POLL_MS) || 5000;
+// Without a live connection, idle: a poll every 30 s (it was every 5 s, which cost more than everything else together).
+const IDLE_POLL_MS = Number(process.env.ATLAS_RUNNER_IDLE_MS) || 30_000;
+// With one: just a heartbeat, so Atlas keeps showing this device's agents as ready (it shows them for 3 minutes).
+const HEARTBEAT_MS = 150_000;
 const TAIL_MS = Number(process.env.ATLAS_RUNNER_TAIL_MS) || 15000;
 const KILL_GRACE_MS = 10_000;
 const TAIL_BYTES = 3000;
@@ -469,6 +477,8 @@ async function cycle() {
 
 async function loop() {
   let backoff = 0;
+  let wake = null;
+  let link = null;
   for (;;) {
     if (stopping) return;
     try {
@@ -483,7 +493,31 @@ async function loop() {
       while (active.size) await new Promise((r) => setTimeout(r, 500));
       return;
     }
-    await new Promise((r) => setTimeout(r, backoff || POLL_MS));
+    // After the first successful cycle (which makes sure this device's agent exists), go live.
+    if (!link && !backoff) {
+      link = (await live(cfg, say)) || false;
+      if (link) {
+        link.watch(
+          'agentLive:runnerWatch',
+          { token: cfg.key, agent: SPEAKER, device: cfg.device },
+          (r) => {
+            const now = Date.now();
+            if (r.queued.some((q) => q.expiresAt > now && !active.has(q.id)) || r.cancelled.some((id) => active.has(id))) wake?.();
+          },
+          (e) => say(`live connection: ${e.message}`),
+        );
+        say('live: waiting for runs over a subscription (no polling)');
+      }
+    }
+    const wait = backoff || (link ? HEARTBEAT_MS : active.size ? POLL_MS : IDLE_POLL_MS);
+    await new Promise((r) => {
+      const t = setTimeout(r, wait);
+      wake = () => {
+        clearTimeout(t);
+        r();
+      };
+    });
+    wake = null;
   }
 }
 

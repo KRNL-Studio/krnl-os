@@ -3,6 +3,8 @@ import { ConvexError } from 'convex/values';
 import { httpAction } from './_generated/server';
 import { internal } from './_generated/api';
 import { sha256 } from './keys';
+import { READ_ACTIONS } from './agentApi';
+import { limiter } from './agentLimits';
 
 const http = httpRouter();
 
@@ -52,7 +54,15 @@ http.route({
         }
         return json({ result: { id: docId, created } });
       }
-      const result = await ctx.runMutation(internal.agentApi.call, { tokenHash, agent: b.agent, action: b.action, args: b.args ?? {} });
+      const call = { tokenHash, agent: b.agent, action: b.action, args: b.args ?? {} };
+      if (READ_ACTIONS.has(b.action)) {
+        // Reads run as a query (no writes). Throttled per key, so a runaway poll loop cannot eat the plan.
+        const { ok, retryAfter } = await limiter.limit(ctx, 'agentRead', { key: tokenHash });
+        if (!ok) return json({ error: { code: 'rate_limited', message: `Too many reads; try again in ${Math.ceil((retryAfter ?? 1000) / 1000)}s. Use the live feed instead of polling.` } }, 429);
+        const r = await ctx.runQuery(internal.agentApi.read, call);
+        if (!r.needsMember) return json({ result: r.result });
+      }
+      const result = await ctx.runMutation(internal.agentApi.call, call);
       return json({ result });
     } catch (e) {
       if (e instanceof ConvexError) {

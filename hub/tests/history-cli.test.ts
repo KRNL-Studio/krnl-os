@@ -90,10 +90,15 @@ test('Claude subagent transcripts are kept, tagged automated, and tied to the se
   fs.mkdirSync(sub, { recursive: true });
   const file = path.join(sub, 'agent-a1.jsonl');
   fs.writeFileSync(file, [j({ type: 'user', isSidechain: true, timestamp: T(1), cwd: '/x', message: { role: 'user', content: 'Find every caller of the export function' } }), j({ type: 'assistant', isSidechain: true, timestamp: T(1), message: { role: 'assistant', model: 'm', content: [{ type: 'text', text: 'Three callers, all in billing.' }] } })].join('\n') + '\n');
+  const entry = {};
   const { sent, send } = collect();
-  await importFile('claude', file, {}, send);
+  await importFile('claude', file, entry, send);
   expect(sent[0]).toMatchObject({ automated: true, parent: 'parent-session' });
-  expect(sent[0].messages).toHaveLength(2);
+  // The task now; the answer once the helper has gone quiet (see the automated-session test below).
+  expect(sent[0].messages.map((m: { text: string }) => m.text)).toEqual(['Find every caller of the export function']);
+  const later = collect();
+  await importFile('claude', file, entry, later.send, { quiet: true });
+  expect(later.sent[0].messages.map((m: { text: string }) => m.text)).toEqual(['Three callers, all in billing.']);
 });
 
 test('wrappers that still hold what the person said are unwrapped rather than dropped', () => {
@@ -191,16 +196,17 @@ test('the whole run is resumable across files and a dry run sends nothing', asyn
   }) as typeof fetch;
   try {
     const opts = { sources: ['claude'], limit: 0, since: 0, full: false, concurrency: 2, cfg: { url: 'http://x', key: 'k' }, statePath, dirs: { claude: dir }, log: () => {} };
-    expect((await run({ ...opts, dry: true })).messages).toBe(7); // the session and its subagent's thread
+    // The session's 3 messages, and its subagent's task (an automated thread sends its last answer once quiet).
+    expect((await run({ ...opts, dry: true })).messages).toBe(4);
     expect(posts).toHaveLength(0);
-    expect((await run({ ...opts, dry: false })).messages).toBe(7);
+    expect((await run({ ...opts, dry: false })).messages).toBe(4);
     expect(posts).toHaveLength(2);
     expect((await run({ ...opts, dry: false })).messages).toBe(0);
     expect(posts).toHaveLength(2);
     // The same sessions already on the server from another machine: nothing to add, and not an error.
     const known = globalThis.fetch;
     globalThis.fetch = (async (_u: unknown, init: { body: string }) => new Response(JSON.stringify({ result: JSON.parse(init.body).sessions.map((s: { id: string }) => ({ id: s.id, count: 5000 })) }))) as typeof fetch;
-    expect((await run({ ...opts, dry: false, full: true })).messages).toBe(7);
+    expect((await run({ ...opts, dry: false, full: true })).messages).toBe(4);
     globalThis.fetch = known;
   } finally {
     globalThis.fetch = realFetch;
@@ -306,4 +312,27 @@ test('projects follow the repo: worktrees, subfolders and deleted worktrees fold
   expect(projectOf('/tmp/some-run', home)).toBe('General');
   expect(projectOf('/home/rohit/.config/Claude/scratch-workspaces/e2f/abc', '/home/rohit')).toBe('General');
   expect(projectOf(undefined, home)).toBe('General');
+});
+
+test('an automated session sends its task at once and only its last answer once it goes quiet', async () => {
+  const dir = tmp();
+  const file = path.join(dir, 'rollout-2026-09-01T12-00-00-x9.jsonl');
+  const msg = (role: 'user' | 'assistant', text: string) =>
+    j({ type: 'response_item', timestamp: T(2), payload: { type: 'message', role, content: [{ type: role === 'user' ? 'input_text' : 'output_text', text }] } });
+  const lines = [j({ type: 'session_meta', timestamp: T(1), payload: { id: 'x9', cwd: '/x', source: 'exec' } }), msg('user', 'Fix the flaky test')];
+  for (let i = 0; i < 40; i++) lines.push(msg('assistant', `step ${i}`));
+  fs.writeFileSync(file, lines.join('\n') + '\n');
+  const entry: Record<string, unknown> = {};
+  const busy = collect();
+  await importFile('codex', file, entry, busy.send);
+  // While it is still going: the task only, not 40 working lines.
+  expect(busy.sent.flatMap((s: { messages: { text: string }[] }) => s.messages.map((m) => m.text))).toEqual(['Fix the flaky test']);
+  const quiet = collect();
+  await importFile('codex', file, entry, quiet.send, { quiet: true });
+  expect(quiet.sent[0]).toMatchObject({ id: 'x9', automated: true, from: 1 });
+  expect(quiet.sent[0].messages.map((m: { text: string }) => m.text)).toEqual(['step 39']);
+  // Nothing more to send once the last answer is out.
+  const again = collect();
+  await importFile('codex', file, entry, again.send, { quiet: true });
+  expect(again.sent).toEqual([]);
 });

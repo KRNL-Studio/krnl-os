@@ -206,9 +206,16 @@ export async function* lines(file, start = 0) {
 
 // ------------------------------------------------------------ importing
 
+// Automated sessions (`codex exec` runs, helper agents) can write thousands of lines an hour, and
+// an always-on watcher used to send every one. For them only the task (the first message) and the
+// last answer once the session has gone quiet are sent: enough to tie them to their parent and say
+// how they ended, at a sliver of the cost.
+export const QUIET_MS = 10 * 60_000;
+
 /** Read one file from where we left off and hand batches to `send`.
- *  `entry` is this file's saved progress; it moves forward only after `send` succeeds. */
-export async function importFile(source, file, entry, send) {
+ *  `entry` is this file's saved progress; it moves forward only after `send` succeeds.
+ *  `quiet`: the file has not changed for QUIET_MS (an automated session's last answer is due). */
+export async function importFile(source, file, entry, send, { quiet = false } = {}) {
   const a = ADAPTERS[source];
   const st = entry.st || (entry.st = { id: a.id(file) });
   st.id ||= a.id(file);
@@ -231,10 +238,19 @@ export async function importFile(source, file, entry, send) {
     end = lineEnd;
     const m = line && parseLine(source, line, st);
     if (!m) continue;
+    if (st.automated && (entry.seq || 0) + batch.length > 0) {
+      // Past the task: remember the latest answer, send it when the session goes quiet.
+      if (m.role === 'assistant') entry.last = m;
+      continue;
+    }
     batch.push(m);
     bytes += m.text.length + 40;
     stat.bytes += m.text.length;
     if (batch.length >= FLUSH_MSGS || bytes >= FLUSH_BYTES) await flush(end);
+  }
+  if (st.automated && quiet && entry.last) {
+    batch.push(entry.last);
+    delete entry.last;
   }
   await flush(end);
   stat.redacted = st.redacted || 0;
@@ -526,15 +542,16 @@ export async function run({ sources, limit, since, full, dry, concurrency, cfg, 
   let sinceSave = 0;
   const worker = async () => {
     while (next < files.length) {
-      const { source, file, size } = files[next++];
+      const { source, file, size, mtime } = files[next++];
       if (full) delete state[file];
       const entry = (state[file] ||= { offset: 0, seq: 0 });
-      if (!dry && entry.offset >= size && !full) continue;
+      const quiet = Date.now() - mtime > QUIET_MS;
+      if (!dry && entry.offset >= size && !full && !(entry.last && quiet)) continue;
       const send = dry ? async () => {} : async (s) => {
         const [r] = await post(cfg, [s]);
         if (r.count < s.from + s.messages.length) throw Object.assign(new Error(`the server holds ${r.count} messages of ${s.id} but this batch starts at ${s.from}; run again with --full`), { fatal: true });
       };
-      const stat = await importFile(source, file, dry ? { ...entry } : entry, send);
+      const stat = await importFile(source, file, dry ? { ...entry } : entry, send, { quiet });
       total.files++;
       total.messages += stat.messages;
       total.redacted += stat.redacted;
@@ -614,7 +631,9 @@ async function main() {
     return;
   }
   // watch: a pass over the files every few seconds; unchanged files cost one stat each.
-  const every = (Number(opt('every')) || 30) * 1000;
+  // Every 2 minutes (was 30 s): unchanged files cost a stat each, but every pass that finds new
+  // lines is an upload, and chats do not need to reach Atlas within seconds.
+  const every = (Number(opt('every')) || 120) * 1000;
   const stamp = () => new Date().toLocaleTimeString();
   const labelling = !flag('no-label') && claudeHere();
   console.log(`Watching Claude Code and Codex history, every ${every / 1000}s${labelling ? `; labelling sessions after ${Number(opt('idle')) || 10} quiet minutes` : ''}. Ctrl-C to stop.`);
@@ -623,21 +642,26 @@ async function main() {
   let nextLabel = Date.now() + 60_000;
   let strikes = 0;
   const fails = new Map();
+  let worked = false;
   const labelRound = async () => {
     busy = true;
+    worked = false;
     try {
       L ||= await import('./atlas-history-label.mjs');
       const skip = new Set([...fails].filter(([, n]) => n >= 3).map(([id]) => id)); // a session that keeps failing is left alone
       const r = await L.labelRound({ call: (op, body) => api(cfg, op, body), jevKey: process.env.TYPESAFE_API_KEY || cfg.typesafeKey, idleMs: (Number(opt('idle')) || 10) * 60_000, model: opt('model') || 'haiku', skip });
       for (const id of r.failedIds) fails.set(id, (fails.get(id) || 0) + 1);
       if (r.done || r.failed || r.judged) console.log(`${stamp()}  ${L.roundLine(r)}`);
+      worked = !!(r.done || r.judged);
       strikes = r.failed && !r.done ? strikes + 1 : 0;
     } catch (e) {
       strikes++;
       console.error(`${stamp()}  labelling failed: ${e.message}`);
     } finally {
-      // Quiet: look again in 2 minutes. After errors, back off (4, 8, ... up to 60 minutes).
-      nextLabel = Date.now() + (strikes ? Math.min(60, 2 ** (strikes + 1)) : 2) * 60_000;
+      // After a round that labelled something, look again in 2 minutes; when there was nothing
+      // to do, in 15 (each look reads the sessions waiting for labels). After errors, back off
+      // (4, 8, ... up to 60 minutes).
+      nextLabel = Date.now() + (strikes ? Math.min(60, 2 ** (strikes + 1)) : worked ? 2 : 15) * 60_000;
       busy = false;
     }
   };

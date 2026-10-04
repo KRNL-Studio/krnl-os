@@ -15,9 +15,16 @@ command -v node >/dev/null 2>&1 || { echo "Atlas needs Node 18+. Install it from
 [ "$(node -p 'process.versions.node.split(".")[0]')" -ge 18 ] || { echo "Node $(node -v) is too old; Atlas needs 18+." >&2; exit 1; }
 
 mkdir -p "$DIR" && chmod 700 "$DIR"
-for f in atlas-runner.mjs atlas-mcp.mjs atlas-history.mjs atlas-history-label.mjs install.sh; do
+for f in atlas-runner.mjs atlas-live.mjs atlas-feed.mjs atlas-watch.mjs atlas-mcp.mjs atlas-history.mjs atlas-history-label.mjs install.sh; do
   curl -fsSL "$WEB/agent/$f" -o "$DIR/$f"
 done
+
+# The Convex client lets the runner and the board feed wait on a live subscription instead of
+# polling (an idle device then costs nothing). Without npm they still work, polling slowly.
+if command -v npm >/dev/null 2>&1; then
+  [ -f "$DIR/package.json" ] || printf '{ "private": true, "type": "module" }\n' > "$DIR/package.json"
+  npm install --prefix "$DIR" --no-audit --no-fund --silent convex@^1.44.0 >/dev/null 2>&1 && echo "✓ live updates (no polling)" || echo "! could not install convex; Atlas will poll slowly instead"
+fi
 
 node "$DIR/atlas-runner.mjs" --pair "$SITE" "$CODE"
 

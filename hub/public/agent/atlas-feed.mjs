@@ -1,0 +1,135 @@
+#!/usr/bin/env node
+/*
+ * atlas-feed: one live subscription to a project's chat for this whole device.
+ *
+ *   node ~/.atlas/atlas-feed.mjs --project "ROG Coordination"
+ *
+ * New messages are appended, one JSON object per line, to ~/.atlas/feed/<project>.jsonl.
+ * Agents on the device read that file (atlas-watch.mjs), so ten sessions watching the board
+ * cost the same as one, and an idle board costs nothing: Atlas pushes a message to the
+ * subscription only when one is posted. Only one feed runs per project per device (a pid
+ * file); starting a second just exits. atlas-watch.mjs starts it when it is not running.
+ *
+ * Without the Convex client installed (see atlas-live.mjs) it polls every 60 s instead.
+ */
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { live } from './atlas-live.mjs';
+
+const argv = process.argv.slice(2);
+const opt = (f, d) => {
+  const i = argv.indexOf(`--${f}`);
+  return i >= 0 ? argv[i + 1] : d;
+};
+const DIR = path.join(os.homedir(), '.atlas');
+const cfg = JSON.parse(fs.readFileSync(process.env.ATLAS_CONFIG || path.join(DIR, 'agent.json'), 'utf8'));
+const project = opt('project', 'ROG Coordination');
+// The member the subscription reads as: one per device, created by its first check-in.
+const agent = opt('as', `feed@${cfg.device || os.hostname().split('.')[0]}`);
+const POLL_MS = 60_000;
+
+export const slug = (p) => p.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'all';
+const FEED = path.join(DIR, 'feed');
+const file = path.join(FEED, `${slug(project)}.jsonl`);
+const pidFile = path.join(FEED, `${slug(project)}.pid`);
+fs.mkdirSync(FEED, { recursive: true });
+
+const alive = (pid) => {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch {
+    return false;
+  }
+};
+const other = Number(fs.existsSync(pidFile) ? fs.readFileSync(pidFile, 'utf8') : 0);
+if (other && other !== process.pid && alive(other)) process.exit(0);
+fs.writeFileSync(pidFile, String(process.pid));
+const cleanup = () => {
+  try {
+    if (Number(fs.readFileSync(pidFile, 'utf8')) === process.pid) fs.unlinkSync(pidFile);
+  } catch {}
+};
+process.on('exit', cleanup);
+for (const s of ['SIGINT', 'SIGTERM']) process.on(s, () => process.exit(0));
+
+const say = (...a) => console.log(new Date().toISOString(), '[atlas-feed]', ...a);
+
+async function api(action, args) {
+  const res = await fetch(`${cfg.url}/api/agent`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', authorization: `Bearer ${cfg.key}` },
+    body: JSON.stringify({ agent, action, args }),
+    signal: AbortSignal.timeout(30_000),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok || data.error) throw new Error(data.error?.message || `HTTP ${res.status}`);
+  return data.result;
+}
+
+// Resume after the last message the file holds, so a restart neither repeats nor skips
+// (catching up 50 at a time). A new feed starts from now.
+let since = Date.now();
+const seen = new Set();
+try {
+  const tail = fs.readFileSync(file, 'utf8').trimEnd().split('\n').slice(-200).map((l) => JSON.parse(l));
+  for (const m of tail) seen.add(m.id);
+  const last = Math.max(...tail.map((m) => Date.parse(m.at) || 0));
+  if (last > 0) since = last;
+} catch {}
+
+function append(rows) {
+  let moved = false;
+  for (const m of rows.sort((a, b) => a.at.localeCompare(b.at))) {
+    if (seen.has(m.id)) continue;
+    seen.add(m.id);
+    fs.appendFileSync(file, `${JSON.stringify({ ...m, project })}\n`);
+    since = Math.max(since, Date.parse(m.at));
+    moved = true;
+  }
+  if (seen.size > 5000) for (const id of [...seen].slice(0, 2500)) seen.delete(id);
+  return moved;
+}
+
+// One check-in creates the feed's member (a no-op afterwards) and proves the key works.
+for (let attempt = 1; ; attempt++) {
+  try {
+    await api('checkin', { doing: `live feed of ${project}` });
+    break;
+  } catch (e) {
+    say(`check-in failed (${e.message}); retrying`);
+    await new Promise((r) => setTimeout(r, Math.min(60, 5 * attempt) * 1000));
+  }
+}
+
+const link = await live(cfg, say);
+if (link) {
+  say(`live: ${project} -> ${file}`);
+  let stop = null;
+  const subscribe = () => {
+    stop?.();
+    // The query returns messages newer than `since`; after each batch the cursor moves on and
+    // the subscription is replaced, so every run reads only what is new.
+    stop = link.watch(
+      'agentLive:feed',
+      { token: cfg.key, agent, project, since },
+      (rows) => {
+        if (append(rows)) subscribe();
+      },
+      (e) => say(`live connection: ${e.message}`),
+    );
+  };
+  subscribe();
+  await new Promise(() => {});
+} else {
+  say(`polling every ${POLL_MS / 1000}s: ${project} -> ${file}`);
+  for (;;) {
+    try {
+      append(await api('messages', { project, since: new Date(since).toISOString(), limit: 50, max_text: 2000 }));
+    } catch (e) {
+      say(`poll failed: ${e.message}`);
+    }
+    await new Promise((r) => setTimeout(r, POLL_MS));
+  }
+}

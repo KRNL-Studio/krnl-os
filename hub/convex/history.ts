@@ -12,6 +12,7 @@ import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { fail, requireUser } from './lib/access';
 import { internal } from './_generated/api';
+import { limiter } from './agentLimits';
 import { keyFor } from './keys';
 
 const TEXT_MAX = 8000;
@@ -115,6 +116,8 @@ export const ingestWithKey = internalMutation({
   handler: async (ctx, { tokenHash, sessions }) => {
     const key = await keyFor(ctx, tokenHash);
     if (!key) fail('unauthorized', 'That key is not valid');
+    const { ok, retryAfter } = await limiter.limit(ctx, 'historyIngest', { key: tokenHash });
+    if (!ok) fail('rate_limited', `Too many history uploads; try again in ${Math.ceil((retryAfter ?? 1000) / 1000)}s`);
     return ingest(ctx, await keyOwner(ctx, key), sessions);
   },
 });

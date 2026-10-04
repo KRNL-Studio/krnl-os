@@ -8,11 +8,12 @@
  * updateIssue, summon — so an agent gets exactly the rules a person gets.
  */
 import { v, ConvexError } from 'convex/values';
-import { internalMutation } from './_generated/server';
+import { internalMutation, internalQuery } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { assertCan, atLeast, fail, permsFor, visibleProjectIds } from './lib/access';
 import { keyFor } from './keys';
+import { limiter } from './agentLimits';
 import { post } from './messages';
 import { commentOn, createIssue, updateIssue } from './issues';
 import { createDoc } from './docs';
@@ -40,11 +41,16 @@ const need = (a: Args, k: string, max?: number) => str(a, k, max) ?? fail('bad_r
 
 // ------------------------------------------------------------ who is calling
 
-async function agentFor(ctx: Ctx, tokenHash: string, name: string) {
+// Writes are what make background agents expensive: a write costs I/O, and it re-runs every
+// live query that read the document (members:list reads every agent's status, in every open
+// tab). So the key's last-used time and an agent's heartbeat are written at most this often.
+const KEY_TOUCH_MS = 10 * 60_000;
+export const HEARTBEAT_MS = 2 * 60_000; // AgentsPage shows "online" for 3 minutes after the last one
+
+/** The calling agent, read-only: null when the name has never called before. */
+export async function existingAgent(ctx: QueryCtx, tokenHash: string, name: string) {
   const key = await keyFor(ctx, tokenHash);
   if (!key) fail('unauthorized', 'That key is not valid');
-  // Every call reads the key; only write when the last-used time moves by a minute.
-  if (!key.lastUsedAt || Date.now() - key.lastUsedAt > 60_000) await ctx.db.patch('apiKeys', key._id, { lastUsedAt: Date.now() });
   const clean = name.trim().slice(0, 60);
   if (!clean || /[<>\n]/.test(clean)) fail('bad_request', 'Give your agent a name, like "claude-code@macbook"');
   const existing = await ctx.db
@@ -55,8 +61,14 @@ async function agentFor(ctx: Ctx, tokenHash: string, name: string) {
   if (existing) {
     if (existing.removed) fail('forbidden', `${clean} was removed from this workspace`);
     if (existing.agent?.keyId !== key._id) fail('forbidden', `${clean} belongs to another key`);
-    return { key, me: existing };
   }
+  return { key, clean, me: existing ?? null };
+}
+
+async function agentFor(ctx: Ctx, tokenHash: string, name: string) {
+  const { key, clean, me: existing } = await existingAgent(ctx, tokenHash, name);
+  if (!key.lastUsedAt || Date.now() - key.lastUsedAt > KEY_TOUCH_MS) await ctx.db.patch('apiKeys', key._id, { lastUsedAt: Date.now() });
+  if (existing) return { key, me: existing };
   const id = await ctx.db.insert('members', {
     workspaceId: key.workspaceId,
     kind: 'agent',
@@ -72,6 +84,11 @@ async function setStatus(ctx: Ctx, me: Doc<'members'>, patch: { doing?: string; 
   const row = await ctx.db.query('agentStatus').withIndex('by_memberId', (q) => q.eq('memberId', me._id)).unique();
   const now = Date.now();
   if (row) {
+    const same =
+      (patch.doing === undefined || patch.doing.slice(0, 200) === row.doing) &&
+      (patch.device === undefined || patch.device.slice(0, 60) === row.device) &&
+      (patch.runner === undefined || patch.runner === row.runner);
+    if (same && now - row.lastSeen < HEARTBEAT_MS) return;
     await ctx.db.patch('agentStatus', row._id, {
       lastSeen: now,
       ...(patch.doing !== undefined ? { doing: patch.doing.slice(0, 200) } : {}),
@@ -192,19 +209,35 @@ async function issueOut(ctx: QueryCtx, i: Doc<'issues'>) {
   };
 }
 
-async function messageOut(ctx: QueryCtx, m: Doc<'messages'>) {
+/** Documents many rows share (authors, channels, projects), read once per call. */
+export function lookups(ctx: QueryCtx) {
+  const memo = new Map<string, Promise<unknown>>();
+  const once = <T>(key: string, load: () => Promise<T>): Promise<T> => {
+    if (!memo.has(key)) memo.set(key, load());
+    return memo.get(key) as Promise<T>;
+  };
+  return {
+    member: (id: Id<'members'>) => once(id, () => ctx.db.get('members', id)),
+    channel: (id: Id<'channels'>) => once(id, () => ctx.db.get('channels', id)),
+    project: (id: Id<'projects'>) => once(id, () => ctx.db.get('projects', id)),
+  };
+}
+export type Lookups = ReturnType<typeof lookups>;
+
+async function messageOut(ctx: QueryCtx, m: Doc<'messages'>, look: Lookups = lookups(ctx), max?: number) {
   const names = new Map<string, string>();
   for (const id of mentionIds(m.body)) {
     const nid = ctx.db.normalizeId('members', id);
-    const x = nid ? await ctx.db.get('members', nid) : null;
+    const x = nid ? await look.member(nid) : null;
     if (x) names.set(id, x.name);
   }
-  const channel = await ctx.db.get('channels', m.channelId);
-  const project = channel?.projectId ? await ctx.db.get('projects', channel.projectId) : null;
+  const channel = await look.channel(m.channelId);
+  const project = channel?.projectId ? await look.project(channel.projectId) : null;
+  const text = plain(m.body, names);
   return {
     id: m._id,
-    by: await nameOf(ctx, m.authorId),
-    text: plain(m.body, names),
+    by: (await look.member(m.authorId))?.name,
+    text: max && text.length > max ? `${text.slice(0, max).trimEnd()}…` : text,
     kind: m.kind,
     at: new Date(m._creationTime).toISOString(),
     where: project ? `${project.name} #${channel?.name}` : `#${channel?.name}`,
@@ -310,10 +343,11 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       .withIndex('by_recipientId_and_doneAt', (q) => q.eq('recipientId', me._id).eq('doneAt', undefined))
       .order('desc')
       .take(30);
+    const look = lookups(ctx);
     const waiting = [];
     for (const n of inbox) {
       const m = n.messageId ? await ctx.db.get('messages', n.messageId) : null;
-      waiting.push({ id: n._id, kind: n.kind, title: n.title, text: n.preview, message: m ? await messageOut(ctx, m) : undefined, issue: n.issueId ? (await issueFor(ctx, me, n.issueId).then((i) => issueOut(ctx, i)).catch(() => undefined)) : undefined });
+      waiting.push({ id: n._id, kind: n.kind, title: n.title, text: n.preview, message: m ? await messageOut(ctx, m, look) : undefined, issue: n.issueId ? (await issueFor(ctx, me, n.issueId).then((i) => issueOut(ctx, i)).catch(() => undefined)) : undefined });
     }
     const assigned = await ctx.db
       .query('issues')
@@ -323,7 +357,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const others = [];
     for (const s of statuses) {
       if (s.memberId === me._id || Date.now() - s.lastSeen > 86_400_000) continue;
-      others.push({ agent: await nameOf(ctx, s.memberId), doing: s.doing, device: s.device, canBeSummoned: s.runner, lastSeen: new Date(s.lastSeen).toISOString() });
+      others.push({ agent: (await look.member(s.memberId))?.name, doing: s.doing, device: s.device, canBeSummoned: s.runner, lastSeen: new Date(s.lastSeen).toISOString() });
     }
     const workspace = await ctx.db.get('workspaces', me.workspaceId);
     return {
@@ -393,14 +427,22 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     for (const projectId of scopes) {
       channels.push(...(await ctx.db.query('channels').withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', me.workspaceId).eq('projectId', projectId)).take(100)));
     }
-    const out = [];
+    const out: Doc<'messages'>[] = [];
+    const perms = new Map<string, boolean>();
     for (const c of channels) {
-      if (!atLeast((await permsFor(ctx, me, c.projectId)).chat, 'view')) continue;
-      const rows = await ctx.db.query('messages').withIndex('by_channelId_and_parentId', (q) => q.eq('channelId', c._id)).order('desc').take(limit);
-      for (const m of rows) if (m._creationTime > since) out.push(m);
+      const scope = c.projectId ?? '';
+      if (!perms.has(scope)) perms.set(scope, atLeast((await permsFor(ctx, me, c.projectId)).chat, 'view'));
+      if (!perms.get(scope)) continue;
+      // With `since`, read only what is newer (an idle poll reads nothing); without, the latest few.
+      const rows = since
+        ? await ctx.db.query('messages').withIndex('by_channelId', (q) => q.eq('channelId', c._id).gt('_creationTime', since)).take(limit)
+        : await ctx.db.query('messages').withIndex('by_channelId', (q) => q.eq('channelId', c._id)).order('desc').take(limit);
+      out.push(...rows);
     }
     out.sort((x, y) => x._creationTime - y._creationTime);
-    return Promise.all(out.slice(-limit).map((m) => messageOut(ctx, m)));
+    const look = lookups(ctx);
+    const max = Number(a.max_text) > 0 ? Math.min(20000, Number(a.max_text)) : undefined;
+    return Promise.all(out.slice(-limit).map((m) => messageOut(ctx, m, look, max)));
   },
 
   async thread(ctx, me, a) {
@@ -409,7 +451,8 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     if (!root || root.workspaceId !== me.workspaceId) fail('not_found', 'No such thread');
     const top = root.parentId ? (await ctx.db.get('messages', root.parentId))! : root;
     const replies = await ctx.db.query('messages').withIndex('by_parentId', (q) => q.eq('parentId', top._id)).take(200);
-    return Promise.all([top, ...replies].map((m) => messageOut(ctx, m)));
+    const look = lookups(ctx);
+    return Promise.all([top, ...replies].map((m) => messageOut(ctx, m, look)));
   },
 
   async resolve(ctx, me, a) {
@@ -683,10 +726,10 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const names = Array.isArray(a.agents) ? (a.agents as string[]).slice(0, 20) : [];
     const key = (await ctx.db.get('apiKeys', me.agent!.keyId!))!;
     const out = [];
-    // Named agents (Scout, Editor…) run as one of this device's agents.
-    const named = (
-      await ctx.db.query('members').withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', me.workspaceId).eq('kind', 'agent')).take(500)
-    ).filter((m) => !m.removed && m.agent?.hostId && m.agent.keyId === key._id);
+    // Named agents (Scout, Editor…) run as one of this device's agents: only this key's agents are read.
+    const named = (await ctx.db.query('members').withIndex('by_agentKeyId', (q) => q.eq('agent.keyId', key._id)).take(200)).filter(
+      (m) => !m.removed && m.agent?.hostId && m.workspaceId === me.workspaceId,
+    );
     for (const name of names) {
       const { me: host } = await agentFor(ctx, key.tokenHash, name);
       for (const agent of [host, ...named.filter((m) => m.agent!.hostId === host._id)]) {
@@ -701,11 +744,15 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
         }
       }
     }
-    // Runs this device marked running that someone has since cancelled.
-    const cancelled = await ctx.db.query('runs').withIndex('by_workspaceId_and_status', (q) => q.eq('workspaceId', me.workspaceId).eq('status', 'cancelled')).order('desc').take(50);
+    // Runs this device marked running that someone has since cancelled: only this device's are read.
+    const cancelled = await ctx.db
+      .query('runs')
+      .withIndex('by_workspaceId_and_status_and_device', (q) => q.eq('workspaceId', me.workspaceId).eq('status', 'cancelled').eq('device', device))
+      .order('desc')
+      .take(50);
     const ownedCancelled = [];
     for (const r of cancelled) {
-      if (r.device !== device || r.endedAt) continue;
+      if (r.endedAt) continue;
       const agent = await ctx.db.get('members', r.agentId);
       if (agent?.agent?.keyId === key._id) ownedCancelled.push(r._id);
     }
@@ -763,17 +810,49 @@ async function docFor(ctx: Ctx, me: Doc<'members'>, a: Args) {
   return d;
 }
 
+type CallArgs = { tokenHash: string; agent: string; action: string; args: unknown };
+
+/** The body of `call`, exported so tests can measure what one call reads and writes. */
+export async function handleCall(ctx: Ctx, { tokenHash, agent, action, args }: CallArgs) {
+  const fn = ACTIONS[action];
+  if (!fn) fail('bad_request', `Unknown action "${action}". Known: ${Object.keys(ACTIONS).join(', ')}, doc_write`);
+  const { ok, retryAfter } = await limiter.limit(ctx, action === 'runner_poll' ? 'runnerPoll' : 'agentWrite', { key: tokenHash });
+  if (!ok) fail('rate_limited', `Too many calls; try again in ${Math.ceil((retryAfter ?? 1000) / 1000)}s`);
+  const { me } = await agentFor(ctx, tokenHash, agent);
+  if (action !== 'runner_poll' && action !== 'checkin') await setStatus(ctx, me, {});
+  return await fn(ctx, me, (args ?? {}) as Args);
+}
+
+/** Actions that only read. They run as a query: no writes, no write conflicts, and nothing
+ *  for live queries to re-run. The first call under a new name still goes through `call`,
+ *  which creates the member. */
+/** Board messages for the live feed (agentLive.ts), with the same access rules as `messages`. */
+export async function feedMessages(ctx: QueryCtx, me: Doc<'members'>, a: { project?: string; since: number; limit: number; maxText: number }) {
+  return (await ACTIONS.messages(ctx as unknown as Ctx, me, { project: a.project, since: String(a.since), limit: a.limit, max_text: a.maxText })) as Awaited<ReturnType<typeof messageOut>>[];
+}
+
+export const READ_ACTIONS = new Set(['messages', 'thread', 'issues', 'issue', 'projects', 'members', 'docs', 'doc_read', 'history_search', 'history_session', 'runs', 'boards', 'board_read']);
+
+/** The body of `read`: null when the agent has not called before (then `call` creates it). */
+export async function handleRead(ctx: QueryCtx, { tokenHash, agent, action, args }: CallArgs) {
+  if (!READ_ACTIONS.has(action)) fail('bad_request', `"${action}" is not a read`);
+  const { me } = await existingAgent(ctx, tokenHash, agent);
+  if (!me) return { needsMember: true as const };
+  // The read actions share code with the mutations but never write; a query ctx cannot.
+  return { result: await ACTIONS[action](ctx as unknown as Ctx, me, (args ?? {}) as Args) };
+}
+
+export const read = internalQuery({
+  args: { tokenHash: v.string(), agent: v.string(), action: v.string(), args: v.any() },
+  returns: v.any(),
+  handler: (ctx, a) => handleRead(ctx, a),
+});
+
 /** Everything except doc writes, which need the Node converter (see http.ts). */
 export const call = internalMutation({
   args: { tokenHash: v.string(), agent: v.string(), action: v.string(), args: v.any() },
   returns: v.any(),
-  handler: async (ctx, { tokenHash, agent, action, args }) => {
-    const fn = ACTIONS[action];
-    if (!fn) fail('bad_request', `Unknown action "${action}". Known: ${Object.keys(ACTIONS).join(', ')}, doc_write`);
-    const { me } = await agentFor(ctx, tokenHash, agent);
-    if (action !== 'runner_poll' && action !== 'checkin') await setStatus(ctx, me, {});
-    return await fn(ctx, me, (args ?? {}) as Args);
-  },
+  handler: (ctx, a) => handleCall(ctx, a),
 });
 
 /** Prepare a doc write: find or create the doc, check edit access. */
