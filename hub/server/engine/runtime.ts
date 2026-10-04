@@ -180,8 +180,10 @@ export function writesOf(root: Root): { topic: string; tables: string[] }[] {
   return [...root.writes].map(([scope, tables]) => ({ topic: topicFor(scope), tables: [...tables] }));
 }
 
+// atlas_private.announce wraps realtime.send: Atlas's role may not write realtime.messages
+// itself (see supabase/atlas-provision.sql).
 async function defaultNotify(tx: Tx, topic: string, tables: string[]) {
-  await tx.unsafe(`select realtime.send($1::text::jsonb, 'changed', $2, false)`, [JSON.stringify({ tables }), topic]);
+  await tx.unsafe(`select atlas_private.announce($1::text::jsonb, $2)`, [JSON.stringify({ tables }), topic]);
 }
 
 /* ---------------------------------------------------------------- documents */
