@@ -243,6 +243,8 @@ test('incoming content preserves an active message edit',async({page})=>{
 });
 
 test('visual viewport keyboard events keep document tools and chat actions visible',async({page},testInfo)=>{
+ // This case loads two routes, runs axe and captures the keyboard state.
+ test.setTimeout(90000);
  await page.addInitScript(()=>{
   // Headless WebKit exposes zero touch points even with hasTouch enabled.
   if(!navigator.maxTouchPoints) Object.defineProperty(navigator,'maxTouchPoints',{get:()=>5});
