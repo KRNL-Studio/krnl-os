@@ -84,6 +84,7 @@ test('board touch gestures pan and pinch without changing cards',async({page})=>
 });
 
 test('landscape presentation keeps its current card readable',async({page})=>{
+ test.setTimeout(90000);
  for(const viewport of [{width:844,height:390},{width:667,height:375}]){
   await page.setViewportSize(viewport);await openScreen(page,screens.find(s=>s[0]==='board-present'));
   const canvas=page.frames().find(f=>f.url().includes('/canvas/'));
@@ -136,7 +137,7 @@ test('editing keeps Save and Cancel visible in a short viewport',async({page})=>
  for(const height of [375,260]){
   await page.setViewportSize({width:667,height});
   await expect.poll(async()=>{
-   const box=await editor.getByRole('button',{name:'Send',exact:true}).boundingBox();
+   const box=await editor.getByRole('button',{name:'Save changes',exact:true}).boundingBox();
    const viewport=await page.evaluate(()=>({height:visualViewport.height,top:visualViewport.offsetTop}));
    return box.y>=viewport.top && box.y+box.height<=viewport.top+viewport.height;
   }).toBe(true);

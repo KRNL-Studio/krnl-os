@@ -1,6 +1,6 @@
 import { forwardRef, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from 'convex/react';
-import { ArrowUp, CircleHelp } from 'lucide-react';
+import { ArrowUp, Check, CircleHelp } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import { Button } from '@/components/ui/button';
 import { Avatar } from '@/shell/Avatar';
@@ -198,8 +198,8 @@ export const Composer = forwardRef<
         {onCancel && (
           <Button type="button" size="xs" variant="ghost" onClick={onCancel}>Cancel</Button>
         )}
-        <Button type="button" className="ml-auto md:ml-0" size="icon-sm" aria-label="Send" onClick={() => void send()} disabled={disabled || !text.trim()}>
-          <ArrowUp />
+        <Button type="button" className="ml-auto md:ml-0" size={onCancel ? 'sm' : 'icon-sm'} aria-label={onCancel ? 'Save changes' : 'Send'} onClick={() => void send()} disabled={disabled || !text.trim()}>
+          {onCancel ? <><Check /> Save</> : <ArrowUp />}
         </Button>
       </div>
     </div>
