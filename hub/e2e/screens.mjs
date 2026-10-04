@@ -9,8 +9,10 @@ export const screens = [
  ['issues-board', `${p}/issues`, async page => { await page.getByRole('button', { name: 'Board', exact: true }).click(); }], ['issue', `${p}/issues/i30`],
  ['issue-new', `${p}/issues`, async page => { await page.getByRole('button', { name: /New issue/ }).click(); }],
  ['issue-agent', `${p}/issues/i30`, async page => { await page.getByRole('button', { name: /Hand to an agent/ }).click(); }],
- ['issue-properties', `${p}/issues/i30`, async page => { await page.getByRole('button', { name: /Status:/ }).click(); }],
+ ['issue-properties', `${p}/issues/i30`, async page => { const properties=page.getByRole('button', { name: 'Issue properties', exact: true }); if (await properties.isVisible()) await properties.click(); await page.getByRole('button', { name: /Status:/ }).last().click(); }],
+ ['issue-sheet', `${p}/issues/i30`, async page => { const button=page.getByRole('button', { name: 'Issue properties', exact: true }); if (await button.isVisible()) await button.click(); }],
  ['docs', `${p}/docs`], ['doc', `${p}/docs/d1`],
+ ['doc-blocks', `${p}/docs/d1`, async page => { const button=page.getByRole('button', { name: 'Add block', exact: true }); if (await button.isVisible()) await button.click(); }],
  ['doc-actions', `${p}/docs/d1`, async page => { await page.getByRole('button', { name: 'Doc actions' }).click(); }],
  ['boards', `${p}/boards`], ['board', `${p}/boards/b1`],
  ['board-present', `${p}/boards/b1`, async page => { await page.getByRole('button', { name: 'Present', exact: true }).click(); }],
@@ -35,10 +37,14 @@ export const screens = [
 export async function openScreen(page, [name, url, action]) {
  await page.goto(url);
  await page.locator('h1, [role="dialog"]').first().waitFor();
- if (name.startsWith('doc') && name !== 'docs') await page.locator('.bn-editor').waitFor();
- if (name.startsWith('board') && name !== 'boards') await page.getByRole('button', { name: 'Present', exact: true }).waitFor({state:'visible'});
+ if (name === 'chat-thread') await page.getByRole('textbox', { name: 'Reply in thread' }).waitFor();
+ if (name.startsWith('doc') && name !== 'docs') await page.getByRole('textbox', { name: 'Document content' }).waitFor();
+ if (name.startsWith('board') && name !== 'boards') await page.waitForFunction(() => document.querySelector('button') && [...document.querySelectorAll('button')].some(b => b.textContent.includes('Present') && !b.disabled));
+ if (name === 'board' || name === 'board-present') await page.frameLocator('iframe').locator('.card').first().waitFor();
  await page.waitForTimeout(350);
  if (action) await action(page);
  if (['chat-channel-dialog','issue-new','issue-agent','agent-new','agent-connect','agent-run','history-import','settings-access','invite','project-new','search','navigation','chat-thread'].includes(name)) await page.getByRole('dialog').waitFor();
- await page.waitForTimeout(250);
+ await page.evaluate(() => document.fonts.ready);
+ await page.waitForTimeout(400);
+ await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
 }

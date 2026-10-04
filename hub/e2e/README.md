@@ -1,0 +1,9 @@
+The phone suite uses the design preview and local sample data. It never needs a Convex deployment or sign-in.
+
+Run `npm run test:mobile` (on ROG, wrap it in `/home/rohit/Coding/.krnl-orch/bin/heavy`). The preview uses port 3058. The suite checks all main routes and overlays at 390 × 844 and 375 × 667, in WebKit and Chromium, in light and dark themes. It measures overflow, touch targets and input text sizes, runs axe without serious/critical exclusions, and exercises composer focus/resizing, scroll following, touch dismissal, table tools and board gestures.
+
+Headless engines do not open the native iOS keyboard. The suite exercises the visual viewport resize path; a physical iPhone check remains useful for the OS keyboard, predictive text and notch insets.
+
+For screenshots, start `npm run preview:design -- --port 3058 --strictPort`, then run `node e2e/capture.mjs after`. `ENGINE=chromium`, `WIDTHS=390,375,430,360` and `SCREENS=chat,doc,board` can narrow the run. Captures and measurements go to `/mnt/rog-data/Media/atlas-mobile/`. The screen inventory and interactions are in `screens.mjs`.
+
+Phone boards deliberately allow viewing, touch pan/pinch and presenting. Canvas editing remains a desktop interaction. This keeps taps and swipes from accidentally moving or changing cards.

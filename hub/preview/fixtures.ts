@@ -147,7 +147,7 @@ const boardJson = JSON.stringify({
   theme: 'paper',
   links: [],
   arrows: [],
-  cards: boardCards.map((c, i) => ({ id: `card${i}`, x: c.x, y: c.y, width: { mode: 'fixed', value: c.w }, height: { mode: 'fixed', value: c.h }, chrome: { background: true, border: true, fill: 'white' }, children: [], components: [{ id: `note${i}`, kind: 'text', text: c.label }] })),
+  cards: boardCards.map((c, i) => ({ id: `card${i}`, x: c.x, y: c.y, width: { mode: 'fixed', value: c.w }, height: { mode: 'fixed', value: c.h }, chrome: { background: true, border: true, fill: 'white' }, children: [], components: [{ id: `title${i}`, kind: 'title', text: c.label }, { id: `note${i}`, kind: 'text', text: ['Interview five students about their current CV and the first job they want to apply for.', 'Students need a clear first draft, without struggling to describe their experience.', 'Start with their education and one project, then suggest a concise personal statement.', 'Try the guided draft on a phone. Keep progress visible and save each step.', 'Ask students to export an A4 PDF and review it with a friend.'][i % 5] }] })),
 });
 
 const inbox: Any[] = [
@@ -160,7 +160,7 @@ const inbox: Any[] = [
 ].map((n, i) => ({
   n: { _id: `n${i}`, _creationTime: NOW - n.ago, workspaceId: 'ws1', recipientId: 'mrohit0000', ...n, ago: undefined },
   actor: { name: person(n.actorId).name, kind: person(n.actorId).kind },
-  projectId: n.issueId || n.channelId === 'c_vale' ? 'p_vale' : undefined,
+  projectId: ('issueId' in n && n.issueId) || n.channelId === 'c_vale' ? 'p_vale' : undefined,
 }));
 
 const status = (memberId: string, doing: string) => ({ _id: `s_${memberId}`, _creationTime: NOW, memberId, workspaceId: 'ws1', doing, device: 'macbook', runner: true, lastSeen: NOW - min });
@@ -182,6 +182,8 @@ const runs: Any[] = [
   requestedBy: 'Rohit Arora',
 }));
 
+const threads = new Map<string, Any>();
+
 const answers: Record<string, (a: Any) => Any> = {
   'users:me': () => ({ _id: 'u1', _creationTime: NOW - 90 * day, name: 'Rohit Arora', email: 'rohit@krnl.studio', lastWorkspaceId: 'ws1' }),
   'workspaces:mine': () => [{ _id: 'ws1', name: 'KRNL', color: '#4f46e5', role: 'owner' }, { _id: 'ws2', name: 'ResumeGuru', color: '#0e7490', role: 'member' }],
@@ -190,11 +192,14 @@ const answers: Record<string, (a: Any) => Any> = {
   'members:mentionable': () => people.map((p) => ({ id: p._id, name: p.name, kind: p.kind })),
   'inbox:list': (a) => (a.done ? [] : inbox),
   'inbox:unreadCount': () => inbox.filter((i) => !i.n.readAt).length,
-  'messages:list': (a) => ({ page: messages.filter((m) => m.message.channelId === a.channelId), isDone: true, continueCursor: '' }),
+  'messages:list': (a) => ({ page: messages.filter((m) => m.message.channelId === a.channelId).sort((a, b) => b.message._creationTime - a.message._creationTime), isDone: true, continueCursor: '' }),
   'messages:channel': (a) => ({ channel: channels.find((c) => c._id === a.channelId) ?? channels[0], canPost: true }),
   'messages:thread': (a) => {
+    if (threads.has(a.rootId)) return threads.get(a.rootId);
     const root = messages.find((m) => m.message._id === a.rootId) ?? messages[1];
-    return { root, replies: [...Array.from({ length: 16 }, (_, i) => msg(root.message.channelId, i % 2 ? 'mmaya00000' : 'msam000000', 'Review ' + (i + 1) + ': checked the smaller screen layout and recorded the remaining feedback in the launch checklist.', (30 - i) * min, { parentId: root.message._id })), msg(root.message.channelId, 'mclaude000', 'On it. Reading the issue and the failing test first.', 38 * min, { parentId: root.message._id }), messages[0]] };
+    const thread = { root, replies: [...Array.from({ length: 16 }, (_, i) => msg(root.message.channelId, i % 2 ? 'mmaya00000' : 'msam000000', 'Review ' + (i + 1) + ': checked the smaller screen layout and recorded the remaining feedback in the launch checklist.', (30 - i) * min, { parentId: root.message._id })), msg(root.message.channelId, 'mclaude000', 'The fixes are ready for review. I have added the remaining checks to the issue.', 4 * min, { parentId: root.message._id }), msg(root.message.channelId, 'mmaya00000', 'Thanks. All eighteen checks are recorded in the launch checklist; I will review the final pass this afternoon.', 2 * min, { parentId: root.message._id })] };
+    threads.set(a.rootId, thread);
+    return thread;
   },
   'issues:list': () => ({ rows: issues.map(issueRow), canEdit: true, canComment: true }),
   'issues:mine': () => issues.slice(0, 5).map((issue) => ({ issue, key: `VAL-${issue.number}`, project: { _id: 'p_vale', name: 'Vale', color: '#0e7490' } })),
@@ -274,3 +279,20 @@ export function answer(name: string, args: Any) {
   }
   return f(args);
 }
+
+/** Local preview interactions. This module is excluded from the production app. */
+export function previewMutation(name: string, args: Any) {
+  if (name === 'messages:send') {
+    const item = msg(args.channelId, args.authorId ?? 'mrohit0000', args.body, 0, { parentId: args.parentId, needsReply: args.needsReply });
+    if (args.parentId) answers['messages:thread']({ rootId: args.parentId }).replies.push(item);
+    else messages.unshift(item);
+    window.dispatchEvent(new Event('atlas-preview-update'));
+    return item.message._id;
+  }
+  if (name === 'rooms:createCode') return { display: 'KRNL-7Q4X' };
+  if (name === 'keys:startPairing') return { pairingId: 'preview-pairing', code: 'PREVIEW-ONLY' };
+  return null;
+}
+window.addEventListener('atlas-preview-incoming', ((event: CustomEvent) => {
+  previewMutation('messages:send', { ...event.detail, authorId: 'mmaya00000' });
+}) as EventListener);

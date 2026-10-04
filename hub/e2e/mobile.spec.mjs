@@ -11,7 +11,7 @@ for(const screen of screens){
   const problems=await page.evaluate(()=>{
    const visible=el=>{const r=el.getBoundingClientRect();return r.width>0&&r.height>0&&r.bottom>0&&r.top<innerHeight&&getComputedStyle(el).visibility!=='hidden'&&!el.closest('[inert],[aria-hidden="true"]')};
    const scope=document.querySelector('[role="dialog"]')||document;
-   const controls=[...scope.querySelectorAll('button,[role="tab"],[role="menuitem"],[role="option"],nav a,[data-slot="button"]')].filter(visible);
+   const controls=[...scope.querySelectorAll('button,[role="tab"],[role="menuitem"],[role="option"],nav a,[data-slot="button"],.project-rooms a')].filter(visible);
    return controls.filter(el=>{const r=el.getBoundingClientRect();return r.width<43.5||r.height<43.5}).map(el=>({label:el.getAttribute('aria-label')||el.textContent?.trim(),width:el.getBoundingClientRect().width,height:el.getBoundingClientRect().height}));
   });
   expect(problems).toEqual([]);
@@ -38,4 +38,66 @@ test('drawer closes on navigation and restores focus on Escape',async({page})=>{
  await page.goto('/w/ws1/inbox');const trigger=page.getByRole('button',{name:'Open navigation'});await trigger.click();
  await expect(page.getByRole('dialog')).toBeVisible();await page.keyboard.press('Escape');await expect(trigger).toBeFocused();
  await trigger.click();await page.getByRole('link',{name:'My issues',exact:true}).click();await expect(page).toHaveURL(/my-issues/);await expect(page.getByRole('dialog')).toHaveCount(0);
+});
+
+test('incoming messages follow the bottom and preserve a reader above it',async({page})=>{
+ await page.goto('/w/ws1/chat/c_general');
+ const feed=page.getByRole('log');await feed.waitFor();
+ await page.getByRole('textbox',{name:'Message #general'}).fill('A phone review note.');
+ await page.getByRole('button',{name:'Send',exact:true}).click();
+ await expect(feed.getByText('A phone review note.',{exact:true})).toBeVisible();
+ await expect.poll(()=>feed.evaluate(el=>el.scrollHeight-el.clientHeight-el.scrollTop)).toBeLessThan(2);
+ await feed.evaluate(el=>{el.scrollTop=200});await expect.poll(()=>feed.evaluate(el=>el.scrollTop)).toBe(200);
+ await page.evaluate(()=>window.dispatchEvent(new CustomEvent('atlas-preview-incoming',{detail:{channelId:'c_general',body:'The next review has arrived.'}})));
+ await expect(feed.getByText('The next review has arrived.',{exact:true})).toHaveCount(1);
+ expect(await feed.evaluate(el=>el.scrollTop)).toBeCloseTo(200,0);
+ await feed.evaluate(el=>{el.scrollTop=el.scrollHeight});
+ await page.evaluate(()=>window.dispatchEvent(new CustomEvent('atlas-preview-incoming',{detail:{channelId:'c_general',body:'The final review has arrived.'}})));
+ await expect.poll(()=>feed.evaluate(el=>el.scrollHeight-el.clientHeight-el.scrollTop)).toBeLessThan(2);
+});
+
+test('code and table overflow stays inside a focusable box',async({page})=>{
+ await page.goto('/w/ws1/chat/c_general');const code=page.getByRole('region',{name:'Code block'}).last();await code.waitFor();
+ expect(await code.evaluate(el=>el.scrollWidth>el.clientWidth)).toBe(true);
+ await code.evaluate(el=>{el.scrollLeft=100});expect(await code.evaluate(el=>el.scrollLeft)).toBeGreaterThan(0);
+ await page.goto('/w/ws1/p/p_vale/docs/d1');const table=page.getByRole('region',{name:/Document table/});await table.waitFor();
+ expect(await table.evaluate(el=>el.scrollWidth>el.clientWidth)).toBe(true);
+ await table.evaluate(el=>{el.scrollLeft=100});expect(await table.evaluate(el=>el.scrollLeft)).toBeGreaterThan(0);
+});
+
+test('board touch gestures pan and pinch without changing cards',async({page})=>{
+ await openScreen(page,screens.find(s=>s[0]==='board'));
+ const canvas=page.frames().find(f=>f.url().includes('/canvas/'));
+ const result=await canvas.evaluate(()=>{
+  const stage=document.querySelector('#stage');const view=document.querySelector('#viewport');const before=view.style.transform;const cards=JSON.stringify(window.Atlas.board.cards);
+  const send=(type,id,x,y)=>stage.dispatchEvent(new PointerEvent(type,{pointerType:'touch',pointerId:id,clientX:x,clientY:y,bubbles:true,cancelable:true}));
+  // Synthetic PointerEvents do not own real pointer capture. Keep the gesture path under test.
+  const capture=stage.setPointerCapture;stage.setPointerCapture=()=>{};
+  try { send('pointerdown',1,100,200);send('pointermove',1,150,220);send('pointerdown',2,250,220);send('pointermove',2,330,220);send('pointerup',1,150,220);send('pointerup',2,330,220); }
+  finally {stage.setPointerCapture=capture}
+  return {before,after:view.style.transform,unchanged:JSON.stringify(window.Atlas.board.cards)===cards,readonly:window.READONLY};
+ });
+ expect(result.readonly).toBe(true);expect(result.after).not.toBe(result.before);expect(result.unchanged).toBe(true);
+ await page.getByRole('button',{name:'Present',exact:true}).click();
+ await expect(canvas.getByRole('button',{name:'Next card'})).toBeVisible();await canvas.getByRole('button',{name:'Next card'}).click();
+ await canvas.getByRole('button',{name:'Stop',exact:true}).click();await expect(page.getByRole('button',{name:'Present',exact:true})).toBeVisible();
+});
+
+test('sheet swipe dismisses and restores its trigger',async({page})=>{
+ await page.goto('/w/ws1/p/p_vale/issues');
+ const trigger=page.getByRole('button',{name:'New issue',exact:true});await trigger.click();
+ const dialog=page.getByRole('dialog');const box=await dialog.boundingBox();
+ await page.keyboard.press('Tab');expect(await page.evaluate(()=>!!document.activeElement?.closest('[role="dialog"]'))).toBe(true);
+ await dialog.dispatchEvent('touchstart',{touches:[{clientX:100,clientY:box.y+20}]});
+ await dialog.dispatchEvent('touchend',{changedTouches:[{clientX:100,clientY:box.y+120}]});
+ await expect(dialog).toHaveCount(0);await expect(trigger).toBeFocused();
+});
+
+test('document tables can be edited with touch controls',async({page})=>{
+ await openScreen(page,screens.find(s=>s[0]==='doc'));
+ const table=page.getByRole('region',{name:/Document table/});const rows=await table.locator('tr').count();
+ await table.getByText('Maya Chen',{exact:true}).click();
+ await page.getByRole('button',{name:'Add block',exact:true}).click();
+ await page.getByRole('menuitem',{name:'Add row below',exact:true}).click();
+ await expect(table.locator('tr')).toHaveCount(rows+1);
 });

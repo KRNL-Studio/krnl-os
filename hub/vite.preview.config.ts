@@ -10,6 +10,7 @@ const p = (f: string) => path.resolve(import.meta.dirname, 'preview', f);
 export default mergeConfig(
   base,
   defineConfig({
+    define: { 'import.meta.env.VITE_CONVEX_SITE_URL': JSON.stringify('http://localhost:3058') },
     resolve: {
       alias: [
         { find: /^convex\/react$/, replacement: p('convex-react.tsx') },

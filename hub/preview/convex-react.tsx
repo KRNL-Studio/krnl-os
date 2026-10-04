@@ -1,8 +1,8 @@
 /* Stand-in for convex/react in the design preview: every query answers from
    fixtures.ts, every mutation resolves without doing anything. */
-import type { ReactNode } from 'react';
+import { useMemo, useSyncExternalStore, type ReactNode } from 'react';
 import { getFunctionName } from 'convex/server';
-import { answer } from './fixtures';
+import { answer, previewMutation } from './fixtures';
 import { signedIn } from './authkit';
 
 export class ConvexReactClient {
@@ -21,26 +21,31 @@ export const AuthLoading = (_: { children: ReactNode }) => null;
  
 type Any = any;
 
+let revision = 0;
+const listeners = new Set<() => void>();
+window.addEventListener('atlas-preview-update', () => { revision++; listeners.forEach((fn) => fn()); });
+const subscribe = (fn: () => void) => { listeners.add(fn); return () => listeners.delete(fn); };
+const snapshot = () => revision;
+
 export function useQuery(ref: Any, args?: Any): Any {
+  useSyncExternalStore(subscribe, snapshot);
   if (args === 'skip') return undefined;
   return answer(getFunctionName(ref), args ?? {});
 }
 
 export function usePaginatedQuery(ref: Any, args: Any): Any {
+  useSyncExternalStore(subscribe, snapshot);
   const results = args === 'skip' ? [] : (answer(getFunctionName(ref), args))?.page ?? [];
   return { results, status: 'Exhausted', isLoading: false, loadMore: () => {} };
 }
 
-function noop(): Any {
-  const fn = async () => null;
-  (fn as Any).withOptimisticUpdate = () => fn;
-  return fn;
-}
-export function useMutation(ref: Any) {
+export function useMutation(ref: Any): Any {
   const name = getFunctionName(ref);
-  if (name === 'rooms:createCode') return async () => ({ display: 'KRNL-7Q4X' });
-  if (name === 'keys:startPairing') return async () => ({ id: 'preview-pairing', code: 'PREVIEW-ONLY' });
-  return noop();
+  return useMemo(() => {
+    const fn: Any = async (args: Any) => previewMutation(name, args);
+    fn.withOptimisticUpdate = () => fn;
+    return fn;
+  }, [name]);
 }
 export const useConvex = () => ({ query: async (ref: Any, args: Any) => answer(getFunctionName(ref), args) });
-export const useAction = (_ref: Any) => noop();
+export const useAction = useMutation;
