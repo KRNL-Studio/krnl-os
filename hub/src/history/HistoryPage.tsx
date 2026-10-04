@@ -12,6 +12,7 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { NativeSelect } from '@/components/NativeSelect';
 import { Empty, PageHeader } from '@/shell/PageHeader';
 import { cn } from '@/lib/utils';
+import { useIsMobile } from '@/hooks/use-mobile';
 
 const PAGE = 60;
 const ImportDialog = lazy(() => import('./import/ImportDialog').then((m) => ({ default: m.ImportDialog })));
@@ -61,6 +62,7 @@ const row = 'history-list-row block w-full rounded-md px-2 py-2.5 text-left hove
 const all = { value: '', label: '' };
 
 function Browse({ base }: { base: string }) {
+  const mobile = useIsMobile();
   const [text, setText] = useState('');
   const [f, setF] = useState({ project: '', kind: '', outcome: '', topic: '' });
   const [auto, setAuto] = useState(false);
@@ -90,7 +92,7 @@ function Browse({ base }: { base: string }) {
           <>
             <div className="relative">
               <Search className="pointer-events-none absolute top-2.5 left-2.5 size-4 text-muted-foreground" aria-hidden />
-              <Input autoFocus value={text} onChange={(e) => setText(e.target.value)} placeholder="Search everything you have said to an agent" aria-label="Search history" className="pl-8" />
+              <Input autoFocus value={text} onChange={(e) => setText(e.target.value)} placeholder={mobile ? 'Search your history' : 'Search everything you have said to an agent'} aria-label="Search history" className="pl-8" />
             </div>
             <div className="mt-2 flex flex-wrap gap-2">
               <NativeSelect aria-label="Project" value={f.project} onChange={set('project')} className="min-w-32 flex-1" options={[{ ...all, label: 'All projects' }, ...(projects ?? []).map((p) => ({ value: p.name, label: `${p.name} (${p.sessions})` }))]} />
@@ -196,8 +198,8 @@ function Session({ id, base }: { id: Id<'historySessions'>; base: string }) {
   };
   return (
     <>
-      <PageHeader title={data?.session.heading ?? data?.session.title ?? 'Session'}>
-        <Button variant="ghost" size="sm" aria-label="Back to history" render={<Link to={base} />}><ArrowLeft /> <span className="hidden sm:inline">Back</span></Button>
+      <PageHeader back={{ to: base, label: 'Back to history' }} title={data?.session.heading ?? data?.session.title ?? 'Session'}>
+        <Button variant="ghost" size="sm" className="max-md:hidden" aria-label="Back to history" render={<Link to={base} />}><ArrowLeft /> Back</Button>
       </PageHeader>
       <div className="mx-auto w-full max-w-3xl px-4 py-5">
         {data === null && <Empty title="Not found">That session is not in your history.</Empty>}

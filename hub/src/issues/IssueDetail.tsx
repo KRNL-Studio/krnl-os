@@ -169,7 +169,7 @@ export function IssueDetail() {
               onChange={(e) => setTitle(e.target.value)}
               onBlur={() => title.trim() && title !== issue.title && void set({ title })}
               onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
-              className="w-full rounded-md bg-transparent font-display text-[1.75rem] leading-tight font-bold tracking-[-0.03em] outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+              className="w-full rounded-md bg-transparent font-display text-[1.5rem] leading-tight font-bold tracking-[-0.03em] outline-none sm:text-[1.75rem] focus-visible:ring-2 focus-visible:ring-ring/40"
             />
 
             <div className="mt-4">
@@ -177,8 +177,8 @@ export function IssueDetail() {
                 <div className="space-y-2">
                   <Textarea value={desc} onChange={(e) => setDesc(e.target.value)} rows={10} autoFocus aria-label="Description (Markdown)" />
                   <div className="flex justify-end gap-2">
-                    <Button variant="ghost" size="sm" onClick={() => setEditingDesc(false)}>Cancel</Button>
-                    <Button size="sm" onClick={() => { void set({ description: desc }); setEditingDesc(false); }}>Save</Button>
+                    <Button variant="ghost" size="sm" className="touch-face" onClick={() => setEditingDesc(false)}>Cancel</Button>
+                    <Button size="sm" className="touch-face" onClick={() => { void set({ description: desc }); setEditingDesc(false); }}>Save</Button>
                   </div>
                 </div>
               ) : issue.description ? (
@@ -250,8 +250,8 @@ export function IssueDetail() {
         </aside>
       </div>
       <Sheet open={propertiesOpen} onOpenChange={setPropertiesOpen}>
-        <SheetContent className="properties-sheet px-5">
-          <SheetHeader><SheetTitle>Issue properties</SheetTitle></SheetHeader>
+        <SheetContent side="bottom" className="properties-sheet">
+          <SheetHeader className="p-0 pr-10 pb-3"><SheetTitle>Issue properties</SheetTitle></SheetHeader>
           {properties}
         </SheetContent>
       </Sheet>

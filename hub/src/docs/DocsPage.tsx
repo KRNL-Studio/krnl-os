@@ -36,7 +36,7 @@ export function DocsPage() {
     return (
       <li key={doc._id}>
         <Link to={`${base}/${doc._id}`} className="doc-library-row flex items-start gap-3 px-4 py-3 hover:bg-muted/50">
-          <span className="mt-0.5 text-lg leading-none" aria-hidden>{doc.icon ?? <FileText className="size-5 text-muted-foreground" />}</span>
+          <span className="mt-0.5 flex w-6 shrink-0 justify-center text-lg leading-none" aria-hidden>{doc.icon ?? <FileText className="size-5 text-muted-foreground" />}</span>
           <span className="min-w-0 flex-1">
             <span className="doc-library-title block truncate font-medium">{doc.title}</span>
             {doc.excerpt && <span className="doc-library-excerpt mt-0.5 line-clamp-1 block text-sm text-muted-foreground">{doc.excerpt}</span>}
@@ -70,7 +70,7 @@ export function DocsPage() {
       >
         {data?.canEdit && (
           <Button size="sm" onClick={() => void newDoc()}>
-            <Plus /> New doc
+            <Plus /> <span className="max-md:sr-only">New doc</span>
           </Button>
         )}
       </PageHeader>

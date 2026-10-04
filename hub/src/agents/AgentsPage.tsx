@@ -49,13 +49,13 @@ export function AgentsPage() {
       <PageHeader title="Agents">
         {isAdmin(w) && (
           <Button variant="outline" size="sm" aria-haspopup="dialog" onClick={() => setConnect(true)} aria-label="Connect a device">
-            <Laptop /> <span data-mobile-hide>Connect a device</span><span data-mobile-only className="hidden">Connect</span>
+            <Laptop /> <span className="max-md:sr-only">Connect a device</span>
           </Button>
         )}
         {canUse && (
           <>
             <Button variant="outline" size="sm" aria-haspopup="dialog" onClick={() => setCreating(true)} aria-label="New agent">
-              <Plus /> <span data-mobile-hide>New agent</span><span data-mobile-only className="hidden">New</span>
+              <Plus /> <span className="max-md:sr-only">New agent</span>
             </Button>
             <Button size="sm" aria-label="Start a run" aria-haspopup="dialog" onClick={() => setSummon('pick')} disabled={!agents.length}>
               <Play /><span data-mobile-hide>Start a run</span><span data-mobile-only className="hidden">Run</span>

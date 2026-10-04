@@ -42,8 +42,8 @@ export function MapPage() {
 
   return (
     <>
-      <PageHeader title="History map">
-        <Button variant="ghost" size="sm" aria-label="Back to history search" render={<Link to={base} />}><ArrowLeft /> <span className="hidden sm:inline">Search</span></Button>
+      <PageHeader back={{ to: base, label: 'Back to history search' }} title="History map">
+        <Button variant="ghost" size="sm" className="max-md:hidden" aria-label="Back to history search" render={<Link to={base} />}><ArrowLeft /> Search</Button>
       </PageHeader>
       <div className="flex min-h-0 flex-1 flex-col">
         <div className="flex flex-wrap items-center gap-2 border-b px-3 py-2 text-sm sm:px-4">

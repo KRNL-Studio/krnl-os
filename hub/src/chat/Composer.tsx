@@ -145,7 +145,7 @@ export const Composer = forwardRef<
   const listId = useId();
 
   return (
-    <div className={cn('relative rounded-xl bg-card shadow-raised transition-shadow focus-within:ring-2 focus-within:ring-ring/35', compact && 'rounded-md')}>
+    <div className={cn('relative rounded-xl bg-card shadow-raised transition-shadow focus-within:ring-2 focus-within:ring-ring/35', compact && 'rounded-md', !onCancel && 'max-md:flex max-md:items-end max-md:rounded-[22px] max-md:p-1')}>
       {query && matches.length > 0 && (
         <ul id={listId} role="listbox" aria-label="Mention someone" className="absolute bottom-full left-0 z-20 mb-1 max-h-[min(280px,45vh)] w-72 max-w-full overflow-y-auto rounded-xl border bg-popover p-1 shadow-raised">
           {matches.map((c, i) => (
@@ -176,30 +176,44 @@ export const Composer = forwardRef<
         aria-label={placeholder}
         aria-autocomplete="list"
         aria-controls={query ? listId : undefined}
-        className="block max-h-60 w-full resize-none bg-transparent px-3 pt-2.5 pb-1 text-sm outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed"
+        className={cn('block max-h-60 w-full resize-none bg-transparent px-3 pt-2.5 pb-1 text-sm outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed', !onCancel && 'max-md:min-h-11 max-md:min-w-0 max-md:flex-1 max-md:px-2 max-md:py-[11px] max-md:leading-[22px]')}
       />
-      <div className="flex items-center gap-1 px-2 pb-1.5">
+      <div className={cn('flex items-center gap-1 px-2 pb-1.5', !onCancel && 'max-md:contents')}>
         {allowQuestion && (
           <Button
             type="button"
             variant={question ? 'secondary' : 'ghost'}
             size="xs"
+            className={cn('max-md:order-first max-md:rounded-full', question ? 'max-md:px-3.5' : 'max-md:size-11 max-md:p-0 max-md:text-muted-foreground')}
             aria-pressed={question}
             onClick={() => setQuestion((q) => !q)}
             disabled={disabled}
             title="Ask a question that needs an answer: it goes to the inbox of whoever you mention"
           >
-            <CircleHelp /> {question ? 'Needs reply' : 'Ask'}
+            <CircleHelp className="max-md:size-5" /> <span className={cn(!question && 'max-md:sr-only')}>{question ? 'Needs reply' : 'Ask'}</span>
           </Button>
         )}
         <span data-mobile-hide className="ml-auto hidden text-xs text-muted-foreground md:inline">
           <kbd className="font-sans">Enter</kbd> to send · <kbd className="font-sans">Shift+Enter</kbd> new line · <kbd className="font-sans">@</kbd> mention
         </span>
         {onCancel && (
-          <Button type="button" size="xs" variant="ghost" onClick={onCancel}>Cancel</Button>
+          <Button type="button" size="xs" variant="ghost" className="max-md:border-y-4 max-md:px-3" onClick={onCancel}>Cancel</Button>
         )}
-        <Button type="button" className="composer-send ml-auto md:ml-0" size={onCancel ? 'sm' : 'icon-sm'} aria-label={onCancel ? 'Save changes' : 'Send'} onClick={() => void send()} disabled={disabled || !text.trim()}>
-          {onCancel ? <><Check /> Save</> : <><ArrowUp /><span data-mobile-only className="hidden">Send</span></>}
+        <Button
+          type="button"
+          className={cn('composer-send group/send ml-auto md:ml-0', onCancel && 'max-md:border-y-4 max-md:px-3 max-md:shadow-none', !onCancel && 'max-md:order-last max-md:size-11 max-md:rounded-full max-md:bg-transparent max-md:bg-none max-md:p-0 max-md:shadow-none max-md:hover:bg-transparent max-md:disabled:opacity-100')}
+          size={onCancel ? 'sm' : 'icon-sm'}
+          aria-label={onCancel ? 'Save changes' : 'Send'}
+          onClick={() => void send()}
+          disabled={disabled || !text.trim()}
+        >
+          {onCancel ? (
+            <><Check /> Save</>
+          ) : (
+            <span className="contents max-md:grid max-md:size-9 max-md:place-items-center max-md:rounded-full max-md:bg-primary max-md:text-primary-foreground max-md:shadow-sm max-md:transition-colors max-md:group-disabled/send:bg-muted max-md:group-disabled/send:text-muted-foreground max-md:group-disabled/send:shadow-none">
+              <ArrowUp className="max-md:size-[18px]" />
+            </span>
+          )}
         </Button>
       </div>
     </div>

@@ -170,10 +170,10 @@ export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
         (isMobile ? (
           <Sheet open onOpenChange={(o) => !o && openThread(null)}>
             <SheetContent side="right" showCloseButton={false} className="thread-sheet flex w-full flex-col p-0 sm:max-w-md">
-              <SheetHeader className="shrink-0 border-b">
-                <div className="flex items-center gap-2">
-                  <Button variant="ghost" size="icon-sm" data-sheet-dismiss aria-label="Back to channel" onClick={() => openThread(null)}><ArrowLeft /></Button>
-                  <SheetTitle>Thread</SheetTitle>
+              <SheetHeader className="shrink-0 gap-0 border-b p-0">
+                <div className="flex h-[52px] items-center gap-0.5 px-1">
+                  <Button variant="ghost" size="icon" className="size-11 rounded-full" data-sheet-dismiss aria-label="Back to channel" onClick={() => openThread(null)}><ArrowLeft /></Button>
+                  <SheetTitle className="text-base font-semibold tracking-tight">Thread</SheetTitle>
                 </div>
               </SheetHeader>
               <Thread rootId={threadId} canPost={canPost} />
@@ -215,7 +215,7 @@ function Thread({ rootId, canPost }: { rootId: Id<'messages'>; canPost: boolean 
   if (t === null) return <p className="p-4 text-sm text-muted-foreground">This thread is gone.</p>;
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-      <div ref={feedRef} onScroll={onFeedScroll} className="feed-scroll min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain py-2"><div>
+      <div ref={feedRef} onScroll={onFeedScroll} className="feed-scroll min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain py-2 max-md:px-2"><div>
         <Message item={t.root} grouped={false} inThread editing={editing === t.root.message._id} onEdit={() => setEditing(t.root.message._id)} onDoneEditing={() => setEditing(null)} />
         <div className="mx-4 my-2 flex items-center gap-2 text-xs text-muted-foreground">
           {t.replies.length} {t.replies.length === 1 ? 'reply' : 'replies'}
@@ -250,6 +250,26 @@ function Thread({ rootId, canPost }: { rootId: Id<'messages'>; canPost: boolean 
           }}
         />
       </div>
+    </div>
+  );
+}
+
+/** Result, status and "needs a reply" markers. */
+function MessageTags({ m, className }: { m: Item['message']; className?: string }) {
+  if (m.kind !== 'result' && m.kind !== 'status' && !m.needsReply) return null;
+  return (
+    <div className={cn('message-tags flex items-center gap-1.5', className)}>
+      {m.kind === 'result' && (
+        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-px text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+          <CheckCircle2 className="size-3" aria-hidden /> Result
+        </span>
+      )}
+      {m.kind === 'status' && <span className="rounded-full bg-muted px-2 py-px text-[11px] font-medium text-muted-foreground">Status</span>}
+      {m.needsReply && (
+        <span className={cn('inline-flex items-center gap-1 rounded-full px-2 py-px text-[11px] font-medium', m.resolved ? 'bg-muted text-muted-foreground' : 'bg-amber-500/12 text-amber-800 dark:text-amber-300')}>
+          {m.resolved ? <CheckCircle2 className="size-3" aria-hidden /> : <CircleHelp className="size-3" aria-hidden />} {m.resolved ? 'Answered' : 'Needs a reply'}
+        </span>
+      )}
     </div>
   );
 }
@@ -313,11 +333,24 @@ function Message({
     };
   }, [editing]);
 
+  /** The phone's "…" menu. It stays one 44px target; the glyph is smaller than the box. */
+  const touchMenu = (className: string) => (
+    <DropdownMenu>
+      <DropdownMenuTrigger render={<Button className={cn('size-11 shrink-0 rounded-full text-muted-foreground md:hidden', className)} variant="ghost" size="icon" aria-label="More actions" />}><MoreHorizontal /></DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="min-w-52">
+        {!inThread && onThread && <DropdownMenuItem onClick={onThread}><MessageSquareReply />Reply in thread</DropdownMenuItem>}
+        {m.needsReply && <DropdownMenuItem onClick={() => void act(resolve({ id: m._id, resolved: !m.resolved }))}><CheckCircle2 />{m.resolved ? 'Reopen question' : 'Mark answered'}</DropdownMenuItem>}
+        {mine && <DropdownMenuItem onClick={onEdit}><Pencil />Edit</DropdownMenuItem>}
+        {canDelete && <DropdownMenuItem variant="destructive" onClick={() => void act(remove({ id: m._id }))}><Trash2 />Delete</DropdownMenuItem>}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+
   return (
     <article
       className={cn(
         'chat-message group relative flex min-w-0 gap-3 rounded-lg px-2.5 transition-colors hover:bg-muted/45',
-        grouped ? 'py-0.5' : 'mt-2.5 py-1.5',
+        grouped ? 'is-grouped py-0.5' : 'mt-2.5 py-1.5',
         active && 'bg-primary/[0.06]',
         m.needsReply && !m.resolved && 'bg-amber-500/[0.04] shadow-[inset_2px_0_0_var(--color-amber-500)]',
       )}
@@ -333,39 +366,20 @@ function Message({
         )}
       </div>
       <div className="min-w-0 flex-1">
-          <div className={cn("message-heading flex flex-wrap items-center gap-x-2 gap-y-1", grouped && "mobile-grouped-heading hidden")}>
-            <b className="text-[13.5px] font-semibold tracking-tight">{author.name}</b>
-            {author.kind === 'agent' && <span className="rounded-[5px] bg-primary/10 px-1.5 py-px text-[10.5px] font-medium text-primary dark:text-accent-foreground">agent</span>}
-            <time className="text-xs text-muted-foreground tabular-nums" dateTime={new Date(at(m)).toISOString()} title={format(at(m), 'PPpp')}>
+        {!grouped && (
+          <div className="message-heading flex min-w-0 items-center gap-x-2">
+            <b className="min-w-0 truncate text-[13.5px] font-semibold tracking-tight max-md:text-sm">{author.name}</b>
+            {author.kind === 'agent' && <span className="shrink-0 rounded-[5px] bg-primary/10 px-1.5 py-px text-[10.5px] font-medium text-primary dark:text-accent-foreground">agent</span>}
+            <time className="shrink-0 text-xs text-muted-foreground tabular-nums" dateTime={new Date(at(m)).toISOString()} title={format(at(m), 'PPpp')}>
               {time}
             </time>
-            <DropdownMenu>
-              <DropdownMenuTrigger render={<Button className="message-touch-actions hidden md:hidden" variant="ghost" size="icon-sm" aria-label="More actions" />}><MoreHorizontal /></DropdownMenuTrigger>
-              <DropdownMenuContent align="end">
-                {!inThread && onThread && <DropdownMenuItem onClick={onThread}><MessageSquareReply />Reply in thread</DropdownMenuItem>}
-                {m.needsReply && <DropdownMenuItem onClick={() => void act(resolve({ id: m._id, resolved: !m.resolved }))}><CheckCircle2 />{m.resolved ? 'Reopen question' : 'Mark answered'}</DropdownMenuItem>}
-                {mine && <DropdownMenuItem onClick={onEdit}><Pencil />Edit</DropdownMenuItem>}
-                {canDelete && <DropdownMenuItem variant="destructive" onClick={() => void act(remove({ id: m._id }))}><Trash2 />Delete</DropdownMenuItem>}
-              </DropdownMenuContent>
-            </DropdownMenu>
-            {m.kind === 'result' && (
-              <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-px text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
-                <CheckCircle2 className="size-3" aria-hidden /> Result
-              </span>
-            )}
-            {m.kind === 'status' && <span className="rounded-full bg-muted px-2 py-px text-[11px] font-medium text-muted-foreground">Status</span>}
-            {m.needsReply && (
-              <span className={cn('inline-flex items-center gap-1 rounded-full px-2 py-px text-[11px] font-medium', m.resolved ? 'bg-muted text-muted-foreground' : 'bg-amber-500/12 text-amber-800 dark:text-amber-300')}>
-                {m.resolved ? <CheckCircle2 className="size-3" aria-hidden /> : <CircleHelp className="size-3" aria-hidden />} {m.resolved ? 'Answered' : 'Needs a reply'}
-              </span>
-            )}
-          </div>
-        {grouped && (m.kind === 'result' || m.needsReply) && (
-          <div data-mobile-hide className="flex gap-1.5">
-            {m.kind === 'result' && <span className="rounded-full bg-emerald-500/12 px-2 py-px text-[11px] font-medium text-emerald-700 dark:text-emerald-400">Result</span>}
-            {m.needsReply && !m.resolved && <span className="rounded-full bg-amber-500/12 px-2 py-px text-[11px] font-medium text-amber-800 dark:text-amber-300">Needs a reply</span>}
+            <MessageTags m={m} className="max-md:hidden" />
+            {touchMenu('message-touch-actions -my-2.5 -mr-2.5 ml-auto')}
           </div>
         )}
+        <MessageTags m={m} className="mt-0.5 flex-wrap md:hidden" />
+        {grouped && <MessageTags m={m} className="max-md:hidden" />}
+        {grouped && <span aria-hidden className="float-right h-8 w-9 md:hidden" />}
         {editing ? (
           <div ref={editor} className="message-editor mt-1">
             <Composer
@@ -385,13 +399,17 @@ function Message({
         )}
         {m.editedAt && !editing && <span className="text-xs text-muted-foreground">(edited)</span>}
         {!inThread && !!m.replyCount && (
-          <button type="button" aria-haspopup="dialog" onClick={(e) => { e.currentTarget.focus({ preventScroll: true }); onThread?.(); }} className="mt-1.5 flex items-center gap-1.5 rounded-md border bg-background px-2 py-1 text-xs font-medium text-primary shadow-raised transition-colors hover:bg-muted/60">
-            <MessageSquareReply className="size-3.5" aria-hidden />
-            {m.replyCount} {m.replyCount === 1 ? 'reply' : 'replies'}
-            {m.lastReplyAt && <span className="font-normal text-muted-foreground">· last {formatDistanceToNowStrict(m.lastReplyAt, { addSuffix: true })}</span>}
+          <button type="button" aria-haspopup="dialog" onClick={(e) => { e.currentTarget.focus({ preventScroll: true }); onThread?.(); }} className="group/replies mt-0.5 -ml-1 flex min-w-0 max-w-full items-center rounded-lg px-1 py-0 text-xs font-medium text-primary max-md:min-h-11 md:mt-1.5 md:ml-0 md:p-0">
+            <span className="flex min-w-0 items-center gap-1.5 rounded-full border bg-background px-2.5 py-1 shadow-raised transition-colors group-hover/replies:bg-muted/60 md:rounded-md md:px-2">
+              <MessageSquareReply className="size-3.5 shrink-0" aria-hidden />
+              <span className="shrink-0">{m.replyCount} {m.replyCount === 1 ? 'reply' : 'replies'}</span>
+              {m.lastReplyAt && <span className="truncate font-normal text-muted-foreground">· last {formatDistanceToNowStrict(m.lastReplyAt, { addSuffix: true })}</span>}
+            </span>
           </button>
         )}
       </div>
+
+      {grouped && !editing && touchMenu('message-touch-actions absolute -top-1 right-0.5 z-[1]')}
 
       {!editing && (
         <div className="message-hover-actions absolute top-0 right-2 hidden -translate-y-1/2 items-center rounded-lg bg-popover p-0.5 shadow-raised group-focus-within:flex group-hover:flex">

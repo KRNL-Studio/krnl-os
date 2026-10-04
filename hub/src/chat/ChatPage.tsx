@@ -2,12 +2,12 @@ import { useEffect, useRef, useState } from 'react';
 import { useMutation } from 'convex/react';
 import { NavLink, Navigate, useNavigate, useParams } from 'react-router';
 import usePresence from '@convex-dev/presence/react';
-import { Hash, Plus } from 'lucide-react';
+import { Check, ChevronDown, Hash, Plus } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
-import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle, DialogDescription } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { PageHeader } from '@/shell/PageHeader';
@@ -27,7 +27,7 @@ export function Online() {
   if (!online.length) return null;
   const shown = online.slice(0, 5);
   return (
-    <div role="group" className="flex items-center" aria-label={`${online.length} online`} title={online.map((s) => people.find((p) => p.id === s.userId)?.name).filter(Boolean).join(', ')}>
+    <div role="group" className="hidden items-center sm:flex" aria-label={`${online.length} online`} title={online.map((s) => people.find((p) => p.id === s.userId)?.name).filter(Boolean).join(', ')}>
       {shown.map((s) => {
         const p = people.find((x) => x.id === s.userId);
         return (
@@ -50,7 +50,7 @@ export function WorkspaceChat() {
   if (!channel) return <Navigate to={`/w/${w.workspace._id}/inbox`} replace />;
   return (
     <div className="flex h-(--shell-h) flex-col">
-      <PageHeader title={<span className="flex min-w-0 items-center gap-1"><Hash className="size-4 shrink-0" aria-hidden /><span className="truncate">{channel.name}</span></span>}>
+      <PageHeader title={<ChannelTitle channels={siblings} current={channel._id} base={`/w/${w.workspace._id}/chat`} />}>
         <Online />
       </PageHeader>
       <ChannelTabs channels={siblings} current={channel._id} base={`/w/${w.workspace._id}/chat`} />
@@ -71,13 +71,94 @@ export function ProjectChat() {
     <div className="flex h-(--shell-h) flex-col">
       <PageHeader
         crumbs={<span className="flex items-center gap-1.5"><span className="size-2.5 rounded-sm" style={{ background: entry.project.color }} aria-hidden />{entry.project.name}</span>}
-        title={<span className="flex min-w-0 items-center gap-1"><Hash className="size-4 shrink-0" aria-hidden /><span className="truncate">{channel.name}</span></span>}
+        title={<ChannelTitle channels={channels} current={channel._id} base={`/w/${w.workspace._id}/p/${projectId}/chat`} projectId={projectId as Id<'projects'>} context={entry.project.name} />}
       >
         <Online />
       </PageHeader>
       <ChannelTabs channels={channels} current={channel._id} base={`/w/${w.workspace._id}/p/${projectId}/chat`} projectId={projectId as Id<'projects'>} />
       <ChatView key={channel._id} channelId={channel._id} />
     </div>
+  );
+}
+
+function useCanAddChannel(projectId?: Id<'projects'>) {
+  const w = useWorkspace();
+  return useCan('chat', 'edit', projectId) && !!(projectId || w.me.role !== 'guest');
+}
+
+/**
+ * The channel's name in the header. On a phone it opens a sheet to switch
+ * channel or add one, in place of a second row of tabs.
+ */
+function ChannelTitle({ channels, current, base, projectId, context }: { channels: { _id: Id<'channels'>; name: string; topic?: string }[]; current: Id<'channels'>; base: string; projectId?: Id<'projects'>; context?: string }) {
+  const canAdd = useCanAddChannel(projectId);
+  const [open, setOpen] = useState(false);
+  const [adding, setAdding] = useState(false);
+  const channel = channels.find((c) => c._id === current);
+  const name = (
+    <span className="flex min-w-0 items-center gap-1"><Hash className="size-4 shrink-0" aria-hidden /><span className="truncate">{channel?.name}</span></span>
+  );
+  if (channels.length < 2 && !canAdd) return name;
+  return (
+    <>
+      <span className="max-md:hidden">{name}</span>
+      <button
+        type="button"
+        aria-haspopup="dialog"
+        aria-label={`${channel?.name ?? 'Channel'}: switch channel`}
+        onClick={(e) => { e.currentTarget.focus({ preventScroll: true }); setOpen(true); }}
+        className="-ml-1 flex min-w-0 items-center gap-1 rounded-lg px-1 text-left md:hidden"
+      >
+        <span className="flex min-w-0 flex-col leading-tight">
+          <span className="flex min-w-0 items-center gap-1"><Hash className="size-4 shrink-0" aria-hidden /><span className="truncate">{channel?.name}</span></span>
+          {context && <span className="truncate pl-5 text-[11px] font-normal text-muted-foreground">{context}</span>}
+        </span>
+        <ChevronDown className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+      </button>
+      {open && (
+        <Dialog open onOpenChange={(o) => !o && setOpen(false)}>
+          <DialogContent className="gap-3" showCloseButton={false}>
+            <DialogHeader className="sr-only">
+              <DialogTitle>Channels</DialogTitle>
+              <DialogDescription>Switch channel{canAdd ? ' or add one' : ''}.</DialogDescription>
+            </DialogHeader>
+            <p aria-hidden className="px-2 text-xs font-medium text-muted-foreground">{context ? `${context} channels` : 'Channels'}</p>
+            <nav aria-label="Channels" className="-mx-2 flex max-h-[min(50vh,360px)] flex-col overflow-y-auto">
+              {channels.map((c) => (
+                <NavLink
+                  key={c._id}
+                  to={`${base}/${c._id}`}
+                  onClick={() => setOpen(false)}
+                  aria-current={c._id === current ? 'page' : undefined}
+                  className={cn('flex min-h-12 items-center gap-3 rounded-xl px-2.5 text-[15px] active:bg-muted', c._id === current && 'bg-muted font-medium')}
+                >
+                  <Hash className="size-[18px] shrink-0 text-room-chat" aria-hidden />
+                  <span className="flex min-w-0 flex-1 flex-col leading-tight">
+                    <span className="truncate">{c.name}</span>
+                    {c.topic && <span className="truncate text-xs font-normal text-muted-foreground">{c.topic}</span>}
+                  </span>
+                  {c._id === current && <Check className="size-4 shrink-0 text-primary" aria-hidden />}
+                </NavLink>
+              ))}
+            </nav>
+            {canAdd && (
+              <>
+                <div role="separator" className="-mx-5 h-px bg-border" />
+                <button
+                  type="button"
+                  aria-haspopup="dialog"
+                  onClick={() => { setOpen(false); setAdding(true); }}
+                  className="-mx-2 flex min-h-12 items-center gap-3 rounded-xl px-2.5 text-[15px] text-muted-foreground active:bg-muted"
+                >
+                  <Plus className="size-[18px] shrink-0" aria-hidden /> New channel
+                </button>
+              </>
+            )}
+          </DialogContent>
+        </Dialog>
+      )}
+      {adding && <NewChannel projectId={projectId} base={base} onClose={() => setAdding(false)} />}
+    </>
   );
 }
 
@@ -92,8 +173,7 @@ function ChannelTabs({
   base: string;
   projectId?: Id<'projects'>;
 }) {
-  const w = useWorkspace();
-  const canAdd = useCan('chat', 'edit', projectId) && (projectId || w.me.role !== 'guest');
+  const canAdd = useCanAddChannel(projectId);
   const [adding, setAdding] = useState(false);
   const nav = useRef<HTMLElement>(null);
   useEffect(() => {
@@ -102,7 +182,7 @@ function ChannelTabs({
   }, [current]);
   const topic = channels.find((c) => c._id === current)?.topic;
   return (
-    <div className="channel-tabs flex min-w-0 shrink-0 items-center gap-1 border-b px-2 py-1.5">
+    <div className="channel-tabs flex min-w-0 shrink-0 items-center gap-1 border-b px-2 py-1.5 max-md:hidden">
       <nav ref={nav} aria-label="Channels" className="flex min-w-0 flex-1 gap-1 overflow-x-auto">
         {channels.map((c) => (
           <NavLink
