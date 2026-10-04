@@ -85,7 +85,7 @@ export function IssuesPage() {
       >
         {data?.canEdit && (
           <Button size="sm" aria-haspopup="dialog" onClick={() => setCreating('todo')}>
-            <Plus /> New issue <Kbd className="ml-1 hidden sm:inline-flex">C</Kbd>
+            <Plus /> <span className="max-md:sr-only">New issue</span> <Kbd className="ml-1 hidden sm:inline-flex">C</Kbd>
           </Button>
         )}
       </PageHeader>

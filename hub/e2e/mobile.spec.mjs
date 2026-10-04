@@ -181,7 +181,7 @@ test('sheet swipe dismisses and restores its trigger',async({page})=>{
 test('controlled dialogs and sheets return focus after Escape',async({page})=>{
  test.setTimeout(120000);
  for(const [url,name] of [
-  ['/w/ws1/chat/c_general','Channel'],
+  ['/w/ws1/chat/c_general','general: switch channel'],
   ['/w/ws1/p/p_vale/issues','New issue'],
   ['/w/ws1/p/p_vale/issues/i30','Issue properties'],
   ['/w/ws1/p/p_vale/issues/i30','Hand to an agent'],
@@ -196,6 +196,10 @@ test('controlled dialogs and sheets return focus after Escape',async({page})=>{
   await expect(page.getByRole('dialog')).toBeVisible();await page.keyboard.press('Escape');
   await expect(page.getByRole('dialog')).toHaveCount(0);await expect(trigger).toBeFocused();
  }
+ // A channel made from the switcher hands focus back to the header control, not to the closed sheet.
+ await loadPreview(page,'/w/ws1/chat/c_general');const switcher=page.getByRole('button',{name:'general: switch channel',exact:true});await switcher.click();
+ await page.getByRole('button',{name:'New channel',exact:true}).click();await expect(page.getByRole('dialog')).toBeVisible();
+ await page.keyboard.press('Escape');await expect(page.getByRole('dialog')).toHaveCount(0);await expect(switcher).toBeFocused();
 });
 
 test('editing keeps Save and Cancel visible in a short viewport',async({page})=>{

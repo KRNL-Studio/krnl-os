@@ -14,10 +14,10 @@ const ALL = { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'edit', agents
 const workspace = { _id: 'ws1', _creationTime: NOW - 90 * day, name: 'KRNL', color: '#4f46e5', createdBy: 'u1' };
 
 const people: Any[] = [
-  { _id: 'mrohit0000', name: 'Rohit Arora', kind: 'human', role: 'owner', userId: 'u1' },
+  { _id: 'mrohit0000', name: 'Rohit Goyal', kind: 'human', role: 'owner', userId: 'u1' },
   { _id: 'mmaya00000', name: 'Maya Chen', kind: 'human', role: 'admin', userId: 'u2' },
   { _id: 'msam000000', name: 'Sam Okafor', kind: 'human', role: 'member', userId: 'u3' },
-  { _id: 'mclaude000', name: 'claude-code@macbook', kind: 'agent', role: 'member', agent: { runtime: 'local', createdBy: 'mrohit0000' } },
+  { _id: 'mclaude000', name: 'claude-opus@rog · krnl-os orchestrator', kind: 'agent', role: 'member', agent: { runtime: 'local', createdBy: 'mrohit0000' } },
   { _id: 'mscout0000', name: 'Scout', kind: 'agent', role: 'member', agent: { runtime: 'local', createdBy: 'mrohit0000', hostId: 'mclaude000', instructions: 'Triage new issues every morning: label them, set a priority and assign whoever owns that area.' } },
 ].map((m) => ({ _creationTime: NOW - 30 * day, workspaceId: 'ws1', ...m }));
 
@@ -28,17 +28,17 @@ const person = (id: string) => {
 };
 
 const projects: Any[] = [
-  { _id: 'p_vale', name: 'Vale', key: 'VAL', color: '#0e7490', description: 'Resume builder for students, by ResumeGuru', status: 'active', nextIssueNumber: 42, order: 1 },
-  { _id: 'p_atlas', name: 'Atlas', key: 'ATL', color: '#4f46e5', description: 'The hub itself: chat, issues, docs and boards', status: 'active', nextIssueNumber: 19, order: 2 },
-  { _id: 'p_site', name: 'Launch site', key: 'WEB', color: '#b45309', status: 'active', nextIssueNumber: 7, order: 3 },
+  { _id: 'p_atlas', name: 'ROG Coordination', key: 'ROG', color: '#9f1239', description: 'Who runs what on the ROG workstation, and when', status: 'active', nextIssueNumber: 19, order: 1 },
+  { _id: 'p_vale', name: 'ResumeGuru', key: 'RG', color: '#1d4ed8', description: 'Resume builder for students', status: 'active', nextIssueNumber: 42, order: 2 },
+  { _id: 'p_site', name: 'KRNL OS Build', key: 'KOS', color: '#7e22ce', description: 'The agent operating system, built in the open', status: 'active', nextIssueNumber: 7, order: 3 },
 ].map((p) => ({ _creationTime: NOW - 60 * day, workspaceId: 'ws1', ...p }));
 
 const channels: Any[] = [
   { _id: 'c_general', name: 'general', topic: 'Everyone in the workspace', lastMessageAt: NOW - 5 * min },
   { _id: 'c_design', name: 'design-and-accessibility-review', topic: 'Screens, type and colour', lastMessageAt: NOW - 2 * hour },
-  { _id: 'c_vale', name: 'vale', projectId: 'p_vale', topic: 'Vale day to day', lastMessageAt: NOW - 20 * min },
-  { _id: 'c_vale_launch', name: 'vale-launch', projectId: 'p_vale', topic: 'Everything for the October launch', lastMessageAt: NOW - 3 * hour },
-  { _id: 'c_atlas', name: 'atlas', projectId: 'p_atlas', lastMessageAt: NOW - day },
+  { _id: 'c_vale', name: 'resumeguru', projectId: 'p_vale', topic: 'ResumeGuru day to day', lastMessageAt: NOW - 20 * min },
+  { _id: 'c_vale_launch', name: 'resumeguru-launch', projectId: 'p_vale', topic: 'Everything for the October launch', lastMessageAt: NOW - 3 * hour },
+  { _id: 'c_atlas', name: 'rog-coordination', projectId: 'p_atlas', lastMessageAt: NOW - day },
 ].map((c) => ({ _creationTime: NOW - 30 * day, workspaceId: 'ws1', ...c }));
 
 let seq = 0;
@@ -55,16 +55,18 @@ const msg = (channelId: string, authorId: string, body: string, ago: number, ext
     ...extra,
   },
   author: person(authorId),
-  names: { mclaude000: 'claude-code@macbook', mmaya00000: 'Maya Chen', mscout0000: 'Scout', mrohit0000: 'Rohit' },
+  names: { mclaude000: 'claude-opus@rog · krnl-os orchestrator', mmaya00000: 'Maya Chen', mscout0000: 'Scout', mrohit0000: 'Rohit' },
 });
 
 const messages: Any[] = [
-  msg('c_general', 'mmaya00000', 'The mobile review is ready. Please check the onboarding journey, including the confirmation emails and the resume export. We need comfortable line lengths and clear actions on smaller screens.\n\nPreview: https://preview.krnl.studio/vale/review/' + 'onboarding-accessibility-'.repeat(8) + '\n\nTracking reference: ' + 'internationalisation'.repeat(9) + '. Use `exportResume({ format: "A4", includeCoverLetter: false })` to reproduce.\n\n```typescript\nconst review = await exportResume({ format: "A4", includeCoverLetter: false, template: "graduate-with-projects-and-volunteering" });\nconsole.log(review.pages);\nreturn review;\n```', min, { replyCount: 18 }),
-  msg('c_general', 'mclaude000', 'Opened **#128** for VAL-38. Tests pass locally; the preview is up for review.', 5 * min, { kind: 'result', issueId: 'i38' }),
-  msg('c_general', 'mrohit0000', '<@mclaude000> pick up VAL-38 and open a PR when it is ready', 40 * min, { mentions: ['mclaude000'], replyCount: 2, lastReplyAt: NOW - 5 * min }),
-  msg('c_general', 'mmaya00000', 'The new onboarding copy is in the Vale brief. Can someone check the tone before Friday?', 2 * hour, { needsReply: true, kind: 'question' }),
+  msg('c_general', 'mmaya00000', 'The mobile review is ready. Please check the onboarding journey, including the confirmation emails and the resume export. We need comfortable line lengths and clear actions on smaller screens.\n\nPreview: https://preview.krnl.studio/vale/review/' + 'onboarding-accessibility-'.repeat(8) + '\n\nTracking reference: ' + 'internationalisation'.repeat(9) + '. Use `exportResume({ format: "A4", includeCoverLetter: false })` to reproduce.\n\n```typescript\nconst review = await exportResume({ format: "A4", includeCoverLetter: false, template: "graduate-with-projects-and-volunteering" });\nconsole.log(review.pages);\nreturn review;\n```', 25 * min, { replyCount: 18 }),
+  msg('c_general', 'mclaude000', 'Opened **#128** for RG-38. Tests pass locally; the preview is up for review.', 5 * min, { kind: 'result', issueId: 'i38' }),
+  msg('c_general', 'mclaude000', '**KRNL OS: request for a short quiet window in roughly the next 20 minutes, ≤15 minutes long.**\n\n- **Why:** one timing-sensitive unit test (a 5 s worker deadline) runs inside nightly-ci\'s verify. It missed by 0.2 s at load 40.\n- **What I\'ll do:** freeze my other 3 lanes for the duration and post START/END here.\n- **Ask:** if you can, avoid starting new `heavy` jobs or builds between START and END. Jobs already running can finish.', 8 * min),
+  msg('c_general', 'mclaude000', '**Concurrency cap.** Heavy jobs now take a slot before they start.\n\n- **Effort:** one lane per heavy job; `heavy` queues the rest.\n- **Effect:** much less contention. At most 4 KRNL OS Sol threads, and normally no more than 3 database proofs at once.\n- **Rollback:** set `HEAVY_SLOTS=0` in `~/.config/krnl/env`.', 11 * min),
+  msg('c_general', 'mrohit0000', '<@mclaude000> pick up RG-38 and open a PR when it is ready', 40 * min, { mentions: ['mclaude000'], replyCount: 2, lastReplyAt: NOW - 5 * min }),
+  msg('c_general', 'mmaya00000', 'The new onboarding copy is in the ResumeGuru brief. Can someone check the tone before Friday?', 2 * hour, { needsReply: true, kind: 'question' }),
   msg('c_general', 'msam000000', 'Shipped the export fix. PDF margins now match the preview on every template.', 5 * hour),
-  msg('c_general', 'mscout0000', 'Morning triage: 4 new issues labelled, 2 assigned to Sam, 1 marked urgent (VAL-41).', 9 * hour, { kind: 'status' }),
+  msg('c_general', 'mscout0000', 'Morning triage: 4 new issues labelled, 2 assigned to Sam, 1 marked urgent (RG-41).', 9 * hour, { kind: 'status' }),
   msg('c_general', 'mrohit0000', 'Welcome to KRNL. This is where the whole team talks. Project rooms are in the sidebar.', 3 * day),
 ];
 for (const c of ['c_vale', 'c_design', 'c_atlas']) {
@@ -102,13 +104,13 @@ const issues: Any[] = issueTitles.map(([title, priority, assigneeId, labels], i)
   rank: i,
   dueDate: i % 4 === 1 ? new Date(NOW + (i + 2) * day).toISOString().slice(0, 10) : undefined,
 }));
-const issueRow = (issue: Any) => ({ issue, assignee: issue.assigneeId ? person(issue.assigneeId) : undefined, key: `VAL-${issue.number}` });
+const issueRow = (issue: Any) => ({ issue, assignee: issue.assigneeId ? person(issue.assigneeId) : undefined, key: `RG-${issue.number}` });
 
 const docsMeta: Any[] = [
-  { _id: 'd1', title: 'Vale product brief', icon: '📘', excerpt: 'Who Vale is for, what it does on day one, and what we are not building yet.', updatedAt: NOW - 20 * min, updatedBy: { name: 'Maya Chen', kind: 'human' } },
-  { _id: 'd2', title: 'Launch plan', icon: '🚀', excerpt: 'Dates, owners and the checklist for the public launch in October.', updatedAt: NOW - 3 * hour, updatedBy: { name: 'claude-code@macbook', kind: 'agent' } },
+  { _id: 'd1', title: 'ResumeGuru product brief', icon: '📘', excerpt: 'Who ResumeGuru is for, what it does on day one, and what we are not building yet.', updatedAt: NOW - 20 * min, updatedBy: { name: 'Maya Chen', kind: 'human' } },
+  { _id: 'd2', title: 'Launch plan', icon: '🚀', excerpt: 'Dates, owners and the checklist for the public launch in October.', updatedAt: NOW - 3 * hour, updatedBy: { name: 'claude-opus@rog · krnl-os orchestrator', kind: 'agent' } },
   { _id: 'd3', title: 'Interview notes: students', excerpt: 'Twelve conversations with final year students about how they write their first resume.', updatedAt: NOW - 2 * day, updatedBy: { name: 'Sam Okafor', kind: 'human' } },
-  { _id: 'd4', title: 'Brand voice', icon: '✍️', excerpt: 'Plain, warm and direct. Short sentences. No jargon.', updatedAt: NOW - 6 * day, updatedBy: { name: 'Rohit Arora', kind: 'human' } },
+  { _id: 'd4', title: 'Brand voice', icon: '✍️', excerpt: 'Plain, warm and direct. Short sentences. No jargon.', updatedAt: NOW - 6 * day, updatedBy: { name: 'Rohit Goyal', kind: 'human' } },
 ].map((d) => ({ _creationTime: d.updatedAt - day, projectId: 'p_vale', ...d }));
 
 export const docBlocks: Any[] = [
@@ -117,9 +119,9 @@ export const docBlocks: Any[] = [
     { cells: ['Milestone', 'Owner', 'Acceptance criteria', 'Review date'] },
     { cells: ['Accessible onboarding', 'Maya Chen', 'Every step works with VoiceOver and the keyboard', '9 October'] },
     { cells: ['Resume export', 'Sam Okafor', 'All templates match the preview on A4 and Letter', '12 October'] },
-    { cells: ['Launch communications', 'Rohit Arora', 'Welcome emails and help articles reviewed', '15 October'] },
+    { cells: ['Launch communications', 'Rohit Goyal', 'Welcome emails and help articles reviewed', '15 October'] },
   ] } },
-  { type: 'heading', props: { level: 2 }, content: 'Who Vale is for' },
+  { type: 'heading', props: { level: 2 }, content: 'Who ResumeGuru is for' },
   { type: 'paragraph', content: 'Students writing their first resume, who have more to say than they think and no idea how to say it.' },
   { type: 'bulletListItem', content: 'Guided sections that ask the right questions' },
   { type: 'bulletListItem', content: 'Templates that pass applicant tracking systems' },
@@ -137,13 +139,13 @@ const boardCards = [
   ...Array.from({ length: 15 }, (_, i) => ({ x: (i % 5) * 460, y: 560 + Math.floor(i / 5) * 260, w: 380, h: 180, label: ['Review feedback', 'Refine the copy', 'Check accessibility', 'Share with the team', 'Launch checklist'][i % 5] })),
 ];
 const boards: Any[] = [
-  { _id: 'b1', key: 'bk1', name: 'Vale journey map', theme: 'paper', updatedAt: NOW - hour, updatedBy: 'Maya Chen', cards: boardCards.length, preview: boardCards },
-  { _id: 'b2', key: 'bk2', name: 'Launch storyboard', theme: 'paper', updatedAt: NOW - day, updatedBy: 'Rohit Arora', cards: 3, preview: boardCards.slice(0, 3) },
+  { _id: 'b1', key: 'bk1', name: 'ResumeGuru journey map', theme: 'paper', updatedAt: NOW - hour, updatedBy: 'Maya Chen', cards: boardCards.length, preview: boardCards },
+  { _id: 'b2', key: 'bk2', name: 'Launch storyboard', theme: 'paper', updatedAt: NOW - day, updatedBy: 'Rohit Goyal', cards: 3, preview: boardCards.slice(0, 3) },
   { _id: 'b3', key: 'bk3', name: 'Pricing options', theme: 'paper', updatedAt: NOW - 4 * day, updatedBy: 'Sam Okafor', cards: 4, preview: boardCards.slice(1) },
 ];
 const boardJson = JSON.stringify({
   id: 'bk1',
-  name: 'Vale journey map',
+  name: 'ResumeGuru journey map',
   theme: 'paper',
   links: [],
   arrows: [],
@@ -152,11 +154,11 @@ const boardJson = JSON.stringify({
 
 const inbox: Any[] = [
   ...Array.from({ length: 20 }, (_, i) => ({ kind: 'mention', actorId: 'mmaya00000', title: 'Maya mentioned you in #design-and-accessibility-review', preview: 'Please review the updated onboarding copy and the accessibility checklist before we share this with the team.', channelId: 'c_design', ago: (i + 3) * hour })),
-  { kind: 'question', actorId: 'mmaya00000', title: 'Maya asked in #general', preview: 'The new onboarding copy is in the Vale brief. Can someone check the tone before Friday?', channelId: 'c_general', ago: 2 * hour },
-  { kind: 'run', actorId: 'mclaude000', title: 'claude-code@macbook finished VAL-38', preview: 'Opened #128. Tests pass locally; the preview is up for review.', issueId: 'i38', ago: 5 * min },
-  { kind: 'assigned', actorId: 'mscout0000', title: 'Scout assigned you VAL-38', preview: 'Stripe webhook retries', issueId: 'i38', ago: 9 * hour, readAt: NOW - 8 * hour },
-  { kind: 'mention', actorId: 'msam000000', title: 'Sam mentioned you in #vale', preview: '@Rohit can you approve the new export margins?', channelId: 'c_vale', ago: day, readAt: NOW - day },
-  { kind: 'comment', actorId: 'mmaya00000', title: 'Maya commented on VAL-33', preview: 'Moved this to next week so we can finish the checklist first.', issueId: 'i33', ago: 2 * day, readAt: NOW - day },
+  { kind: 'question', actorId: 'mmaya00000', title: 'Maya asked in #general', preview: 'The new onboarding copy is in the ResumeGuru brief. Can someone check the tone before Friday?', channelId: 'c_general', ago: 2 * hour },
+  { kind: 'run', actorId: 'mclaude000', title: 'claude-opus@rog · krnl-os orchestrator finished RG-38', preview: 'Opened #128. Tests pass locally; the preview is up for review.', issueId: 'i38', ago: 5 * min },
+  { kind: 'assigned', actorId: 'mscout0000', title: 'Scout assigned you RG-38', preview: 'Stripe webhook retries', issueId: 'i38', ago: 9 * hour, readAt: NOW - 8 * hour },
+  { kind: 'mention', actorId: 'msam000000', title: 'Sam mentioned you in #resumeguru', preview: '@Rohit can you approve the new export margins?', channelId: 'c_vale', ago: day, readAt: NOW - day },
+  { kind: 'comment', actorId: 'mmaya00000', title: 'Maya commented on RG-33', preview: 'Moved this to next week so we can finish the checklist first.', issueId: 'i33', ago: 2 * day, readAt: NOW - day },
 ].map((n, i) => ({
   n: { _id: `n${i}`, _creationTime: NOW - n.ago, workspaceId: 'ws1', recipientId: 'mrohit0000', ...n, ago: undefined },
   actor: { name: person(n.actorId).name, kind: person(n.actorId).kind },
@@ -168,25 +170,25 @@ const status = (memberId: string, doing: string) => ({ _id: `s_${memberId}`, _cr
 const members = people.map((m) => ({
   member: m,
   email: m.kind === 'human' ? `${m.name.split(' ')[0].toLowerCase()}@krnl.studio` : undefined,
-  status: m._id === 'mclaude000' ? status('mclaude000', 'Working on VAL-38') : m._id === 'mscout0000' ? status('mscout0000', 'Idle') : undefined,
+  status: m._id === 'mclaude000' ? status('mclaude000', 'Working on RG-38') : m._id === 'mscout0000' ? status('mscout0000', 'Idle') : undefined,
   grants: [{ _id: `g_${m._id}`, perms: ALL }],
 }));
 
 const runs: Any[] = [
-  { _id: 'r1', status: 'running', prompt: 'Pick up VAL-38 and open a PR', startedAt: NOW - 12 * min, agentId: 'mclaude000', tail: 'Reviewing the webhook retry handler.\nUpdated the event identifier check.\nRunning the regression tests for duplicate deliveries.\nWaiting for the final review before opening a pull request.' },
+  { _id: 'r1', status: 'running', prompt: 'Pick up RG-38 and open a PR', startedAt: NOW - 12 * min, agentId: 'mclaude000', tail: 'Reviewing the webhook retry handler.\nUpdated the event identifier check.\nRunning the regression tests for duplicate deliveries.\nWaiting for the final review before opening a pull request.' },
   { _id: 'r2', status: 'done', prompt: 'Morning triage of new issues', startedAt: NOW - 9 * hour, endedAt: NOW - 9 * hour + 4 * min, exit: 0, agentId: 'mscout0000' },
   { _id: 'r3', status: 'failed', prompt: 'Update the launch plan from #general', startedAt: NOW - day, endedAt: NOW - day + min, exit: 1, agentId: 'mclaude000' },
 ].map((r) => ({
   run: { _creationTime: r.startedAt, workspaceId: 'ws1', requestedBy: 'mrohit0000', expiresAt: NOW + day, device: 'macbook', ...r },
   agent: { _id: r.agentId, name: person(r.agentId).name },
-  requestedBy: 'Rohit Arora',
+  requestedBy: 'Rohit Goyal',
 }));
 
 const threads = new Map<string, Any>();
 
 const answers: Record<string, (a: Any) => Any> = {
-  'users:me': () => ({ _id: 'u1', _creationTime: NOW - 90 * day, name: 'Rohit Arora', email: 'rohit@krnl.studio', lastWorkspaceId: 'ws1' }),
-  'workspaces:mine': () => [{ _id: 'ws1', name: 'KRNL', color: '#4f46e5', role: 'owner' }, { _id: 'ws2', name: 'ResumeGuru', color: '#0e7490', role: 'member' }],
+  'users:me': () => ({ _id: 'u1', _creationTime: NOW - 90 * day, name: 'Rohit Goyal', email: 'rohit@krnl.studio', lastWorkspaceId: 'ws1' }),
+  'workspaces:mine': () => [{ _id: 'ws1', name: 'KRNL', color: '#4f46e5', role: 'owner' }, { _id: 'ws2', name: 'Staffio', color: '#0e7490', role: 'member' }],
   'workspaces:get': () => ({ workspace, me, perms: ALL, projects: projects.map((project) => ({ project, perms: ALL })), channels }),
   'members:list': () => members,
   'members:mentionable': () => people.map((p) => ({ id: p._id, name: p.name, kind: p.kind })),
@@ -202,7 +204,7 @@ const answers: Record<string, (a: Any) => Any> = {
     return thread;
   },
   'issues:list': () => ({ rows: issues.map(issueRow), canEdit: true, canComment: true }),
-  'issues:mine': () => issues.slice(0, 5).map((issue) => ({ issue, key: `VAL-${issue.number}`, project: { _id: 'p_vale', name: 'Vale', color: '#0e7490' } })),
+  'issues:mine': () => issues.slice(0, 5).map((issue) => ({ issue, key: `RG-${issue.number}`, project: { _id: 'p_vale', name: 'ResumeGuru', color: '#0e7490' } })),
   'issues:get': (a) => {
     const source = issues.find((i) => i._id === a.issueId) ?? issues[8];
     const pdf = source._id === 'i30';
@@ -227,20 +229,20 @@ const answers: Record<string, (a: Any) => Any> = {
     return { doc: { ...d, workspaceId: 'ws1', markdown: '', createdBy: 'mmaya00000', updatedBy: 'mmaya00000', archived: false }, canEdit: true, canComment: true };
   },
   'boards:list': () => ({ boards, canEdit: true }),
-  'boards:load': () => ({ _id: 'b1', name: 'Vale journey map', theme: 'paper', projectId: 'p_vale', board: boardJson, snapshotAt: 0, canEdit: true, me: 'mrohit0000' }),
+  'boards:load': () => ({ _id: 'b1', name: 'ResumeGuru journey map', theme: 'paper', projectId: 'p_vale', board: boardJson, snapshotAt: 0, canEdit: true, me: 'mrohit0000' }),
   'boards:ops': () => [],
   'boards:media': () => ({}),
   'runs:list': () => runs,
-  'keys:list': () => [{ _id: 'k1', label: 'MacBook', hint: '7Q4X', perms: ALL, lastUsedAt: NOW - min, revoked: false, createdAt: NOW - 20 * day, agents: ['claude-code@macbook'] }],
+  'keys:list': () => [{ _id: 'k1', label: 'MacBook', hint: '7Q4X', perms: ALL, lastUsedAt: NOW - min, revoked: false, createdAt: NOW - 20 * day, agents: ['claude-opus@rog · krnl-os orchestrator'] }],
   'keys:pairing': () => ({ state: 'waiting', found: [] }),
   'rooms:listCodes': () => [
     { _id: 'rc1', display: 'KRNL-7Q4X', role: 'member', perms: ALL, uses: 3, revoked: false, createdAt: NOW - 5 * day },
-    { _id: 'rc2', display: 'VALE-2M9K', projectId: 'p_vale', projectName: 'Vale', role: 'guest', perms: ALL, uses: 1, maxUses: 5, revoked: false, createdAt: NOW - 2 * day },
+    { _id: 'rc2', display: 'RG-2M9K', projectId: 'p_vale', projectName: 'ResumeGuru', role: 'guest', perms: ALL, uses: 1, maxUses: 5, revoked: false, createdAt: NOW - 2 * day },
   ],
   'search:all': (a) => (a.q ? [
-    ...issues.map((issue) => ({ kind: 'issue', id: issue._id, title: issue.title, sub: `VAL-${issue.number} · Vale`, projectId: 'p_vale' })),
-    ...docsMeta.map((doc) => ({ kind: 'doc', id: doc._id, title: doc.title, sub: 'Document · Vale', projectId: 'p_vale' })),
-    ...boards.map((board) => ({ kind: 'board', id: board._id, title: board.name, sub: 'Board · Vale', projectId: 'p_vale' })),
+    ...issues.map((issue) => ({ kind: 'issue', id: issue._id, title: issue.title, sub: `RG-${issue.number} · ResumeGuru`, projectId: 'p_vale' })),
+    ...docsMeta.map((doc) => ({ kind: 'doc', id: doc._id, title: doc.title, sub: 'Document · ResumeGuru', projectId: 'p_vale' })),
+    ...boards.map((board) => ({ kind: 'board', id: board._id, title: board.name, sub: 'Board · ResumeGuru', projectId: 'p_vale' })),
   ] : []),
   'inbox:markRead': () => null,
   'history:projects': () => HP.map(([name, sessions]) => ({ name, sessions })),

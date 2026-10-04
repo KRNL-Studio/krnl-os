@@ -6,7 +6,8 @@ export const screens = [
  ['chat-mentions', `${w}/chat/c_general`, async page => { await page.getByRole('textbox', { name: 'Message #general' }).fill('@'); }],
  ['chat-actions', `${w}/chat/c_general`, async page => { const button = page.getByRole('button', { name: 'More actions', exact: true, hidden: true }).last(); if (await button.isVisible()) await button.click(); }],
  ['chat-edit', `${w}/chat/c_general`, async page => { const message=page.locator('article').filter({has:page.getByText('Rohit Arora',{exact:true})}).last(); const more=message.getByRole('button',{name:'More actions',exact:true}); if(await more.isVisible()){await more.click();await page.getByRole('menuitem',{name:'Edit',exact:true}).click();}else{await page.getByRole('textbox',{name:'Message #general'}).press('ArrowUp');}await page.getByRole('textbox',{name:'Edit message'}).waitFor(); }],
- ['chat-channel-dialog', `${w}/chat/c_general`, async page => { await page.getByRole('button', { name: 'Channel', exact: true }).click(); }],
+ ['chat-channels', `${w}/chat/c_general`, async page => { const switcher=page.getByRole('button',{name:/switch channel/});if(await switcher.isVisible())await switcher.click(); }],
+ ['chat-channel-dialog', `${w}/chat/c_general`, async page => { const switcher=page.getByRole('button',{name:/switch channel/});if(await switcher.isVisible()){await switcher.click();await page.getByRole('button',{name:'New channel'}).click();}else await page.getByRole('button', { name: 'Channel', exact: true }).click(); }],
  ['project', p], ['project-chat', `${p}/chat/c_vale`], ['long-channel', `${w}/chat/c_design`], ['issues', `${p}/issues`],
  ['issues-board', `${p}/issues`, async page => { const view=page.getByRole('combobox',{name:'Issue view'});if(await view.isVisible())await view.selectOption('board');else await page.getByRole('button', { name: 'Board', exact: true }).click(); }], ['issue', `${p}/issues/i30`],
  ['issue-new', `${p}/issues`, async page => { await page.getByRole('button', { name: /New issue/ }).click(); }],
@@ -69,7 +70,7 @@ export async function openScreen(page, [name, url, action]) {
  if (name === 'board' || name === 'board-present') await page.frameLocator('iframe').locator('.card').first().waitFor();
  await page.waitForTimeout(350);
  if (action) await action(page);
- if (['chat-channel-dialog','issue-new','issue-agent','agent-new','agent-connect','agent-run','history-import','settings-access','invite','project-new','search','navigation'].includes(name)) await page.getByRole('dialog').waitFor();
+ if (['chat-channels','chat-channel-dialog','issue-new','issue-agent','agent-new','agent-connect','agent-run','history-import','settings-access','invite','project-new','search','navigation'].includes(name)) await page.getByRole('dialog').waitFor();
  await page.evaluate(() => document.fonts.ready);
  await page.waitForTimeout(400);
  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));

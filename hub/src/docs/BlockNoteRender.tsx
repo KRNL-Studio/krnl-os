@@ -116,16 +116,16 @@ export function BlockNoteRender({ editor, editable }: { editor: unknown; editabl
   return (
     <div ref={container} className="document-editor min-w-0">
       {mobile && editable && (
-        <div className="mb-4 flex items-center gap-2 px-3" role="toolbar" aria-label="Document tools">
+        <div className="mb-2 flex items-center gap-1 px-2" role="toolbar" aria-label="Document tools">
           <DropdownMenu onOpenChange={(open) => { if (open) { focusEditorAfterMenu.current = false; setInTable(instance.getTextCursorPosition().block.type === 'table'); } }}>
-            <DropdownMenuTrigger render={<Button variant="outline" size="sm" />}><Plus />Add block</DropdownMenuTrigger>
+            <DropdownMenuTrigger render={<Button variant="secondary" size="sm" className="touch-face" />}><Plus />Add block</DropdownMenuTrigger>
             <DropdownMenuContent align="start" finalFocus={() => focusEditorAfterMenu.current ? instance.domElement : true}>
               {inTable && ([['Add row below', addRowAfter], ['Add column after', addColumnAfter], ['Delete row', deleteRow], ['Delete column', deleteColumn]] as const).map(([label, command]) => <DropdownMenuItem key={label} onClick={() => { focusEditorAfterMenu.current = true; const view = instance.prosemirrorView; command(view.state, (tr) => view.dispatch(tr)); instance.focus(); }}>{label}</DropdownMenuItem>)}
               {([['paragraph', 'Paragraph'], ['heading', 'Heading'], ['bulletListItem', 'Bullet list'], ['table', 'Table'], ['codeBlock', 'Code block']] as const).map(([type, label]) => <DropdownMenuItem key={type} onClick={() => add(type)}>{label}</DropdownMenuItem>)}
             </DropdownMenuContent>
           </DropdownMenu>
-          <Button variant="ghost" size="icon-sm" aria-label="Undo" onClick={() => instance.undo()}><Undo2 /></Button>
-          <Button variant="ghost" size="icon-sm" aria-label="Redo" onClick={() => instance.redo()}><Redo2 /></Button>
+          <Button variant="ghost" size="icon-sm" className="touch-face" aria-label="Undo" onClick={() => instance.undo()}><Undo2 /></Button>
+          <Button variant="ghost" size="icon-sm" className="touch-face" aria-label="Redo" onClick={() => instance.redo()}><Redo2 /></Button>
         </div>
       )}
       <BlockNoteView editor={instance} editable={editable} theme={resolvedTheme === 'dark' ? 'dark' : 'light'} slashMenu={false} sideMenu={!mobile} tableHandles={!mobile}>

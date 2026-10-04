@@ -225,7 +225,10 @@
 }
 
 /* Thin, quiet scrollbars. */
-* { scrollbar-width: thin; scrollbar-color: color-mix(in oklch, var(--foreground) 16%, transparent) transparent; }
+@layer base {
+  /* In the base layer so a utility such as .no-scrollbar can still switch it off. */
+  * { scrollbar-width: thin; scrollbar-color: color-mix(in oklch, var(--foreground) 16%, transparent) transparent; }
+}
 
 /* Content arriving: a short rise and fade, used by pages inside the app. */
 @keyframes atlas-rise { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
