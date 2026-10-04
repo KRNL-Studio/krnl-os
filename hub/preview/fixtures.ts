@@ -204,14 +204,18 @@ const answers: Record<string, (a: Any) => Any> = {
   'issues:list': () => ({ rows: issues.map(issueRow), canEdit: true, canComment: true }),
   'issues:mine': () => issues.slice(0, 5).map((issue) => ({ issue, key: `VAL-${issue.number}`, project: { _id: 'p_vale', name: 'Vale', color: '#0e7490' } })),
   'issues:get': (a) => {
-    const issue = { ...(issues.find((i) => i._id === a.issueId) ?? issues[8]), description: 'Stripe sometimes sends the same webhook twice when our handler is slow.\n\n- Make the handler idempotent\n- Retry failed deliveries with backoff\n- Log every attempt' };
+    const source = issues.find((i) => i._id === a.issueId) ?? issues[8];
+    const pdf = source._id === 'i30';
+    const issue = { ...source, description: pdf
+      ? "The final line of a student's CV disappears from the A4 PDF when several sections run onto a second page.\n\n- Keep the last line on the page\n- Check A4 and Letter on every template\n- Match the download to the preview"
+      : 'Stripe sometimes sends the same webhook twice when our handler is slow.\n\n- Make the handler idempotent\n- Retry failed deliveries with backoff\n- Log every attempt' };
     return {
       ...issueRow(issue),
       creator: person('mrohit0000'),
       activity: [
         { entry: { _id: 'a1', _creationTime: NOW - 9 * hour, issueId: issue._id, authorId: 'mscout0000', kind: 'change', body: 'set priority to Urgent' }, author: person('mscout0000'), names: {} },
-        { entry: { _id: 'a2', _creationTime: NOW - 40 * min, issueId: issue._id, authorId: 'mrohit0000', kind: 'comment', body: 'The duplicate charges came from this. Let us fix it before launch.' }, author: person('mrohit0000'), names: {} },
-        { entry: { _id: 'a3', _creationTime: NOW - 5 * min, issueId: issue._id, authorId: 'mclaude000', kind: 'comment', body: 'Opened **#128**: the handler now stores the event id and skips repeats. Tests pass.' }, author: person('mclaude000'), names: {} },
+        { entry: { _id: 'a2', _creationTime: NOW - 40 * min, issueId: issue._id, authorId: 'mrohit0000', kind: 'comment', body: pdf ? 'The second page loses the final project name. Let us fix it before launch.' : 'The duplicate charges came from this. Let us fix it before launch.' }, author: person('mrohit0000'), names: {} },
+        { entry: { _id: 'a3', _creationTime: NOW - 5 * min, issueId: issue._id, authorId: 'mclaude000', kind: 'comment', body: pdf ? 'Opened **#128**: every line now appears in the preview and the A4 and Letter downloads. Tests pass.' : 'Opened **#128**: the handler now stores the event id and skips repeats. Tests pass.' }, author: person('mclaude000'), names: {} },
       ],
       canEdit: true,
       canComment: true,
