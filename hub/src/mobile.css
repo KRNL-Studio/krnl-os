@@ -183,7 +183,10 @@
   [data-slot='input-otp-slot'] { width: 25%; min-width: 0; height: 48px; }
   [data-slot='input-otp-separator'] { width: 8px; }
   .auth-frame { padding: calc(72px + env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) calc(32px + env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left)); }
-  .auth-home { min-height: 44px; top: env(safe-area-inset-top); }
+  .auth-home { min-height: 44px; top: env(safe-area-inset-top); left: max(20px, env(safe-area-inset-left)); }
+  .landing { padding-inline: env(safe-area-inset-left) env(safe-area-inset-right); padding-bottom: env(safe-area-inset-bottom); }
+  .landing header { padding-top: env(safe-area-inset-top); }
+  .landing header a, .landing .l-btn { min-width: 44px; min-height: 44px; }
 }
 
 @media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
