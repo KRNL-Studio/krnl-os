@@ -43,7 +43,7 @@ export async function openScreen(page, [name, url, action]) {
  if (name === 'board' || name === 'board-present') await page.frameLocator('iframe').locator('.card').first().waitFor();
  await page.waitForTimeout(350);
  if (action) await action(page);
- if (['chat-channel-dialog','issue-new','issue-agent','agent-new','agent-connect','agent-run','history-import','settings-access','invite','project-new','search','navigation','chat-thread'].includes(name)) await page.getByRole('dialog').waitFor();
+ if (['chat-channel-dialog','issue-new','issue-agent','agent-new','agent-connect','agent-run','history-import','settings-access','invite','project-new','search','navigation'].includes(name)) await page.getByRole('dialog').waitFor();
  await page.evaluate(() => document.fonts.ready);
  await page.waitForTimeout(400);
  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));

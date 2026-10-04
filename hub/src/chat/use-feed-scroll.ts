@@ -1,8 +1,7 @@
-import { useLayoutEffect, useRef } from 'react';
+import { useLayoutEffect, useRef, type RefObject } from 'react';
 
 /** Follow incoming replies only at the bottom; preserve the reader's position when loading history. */
-export function useFeedScroll(latest: string | undefined, count: number) {
-  const ref = useRef<HTMLDivElement>(null);
+export function useFeedScroll(ref: RefObject<HTMLDivElement | null>, latest: string | undefined, count: number) {
   const following = useRef(true);
   const previous = useRef({ latest, count, height: 0 });
   const onScroll = () => {
@@ -17,7 +16,7 @@ export function useFeedScroll(latest: string | undefined, count: number) {
       el.scrollTop += el.scrollHeight - previous.current.height;
     }
     previous.current = { latest, count, height: el.scrollHeight };
-  }, [latest, count]);
+  }, [ref, latest, count]);
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
@@ -28,6 +27,6 @@ export function useFeedScroll(latest: string | undefined, count: number) {
     observer.observe(el);
     if (el.firstElementChild) observer.observe(el.firstElementChild);
     return () => observer.disconnect();
-  }, [latest, count]);
-  return { ref, onScroll };
+  }, [ref, latest, count]);
+  return onScroll;
 }

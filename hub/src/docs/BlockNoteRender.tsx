@@ -20,15 +20,16 @@ export function BlockNoteRender({ editor, editable }: { editor: unknown; editabl
     const el = container.current;
     if (!el) return;
     const label = () => {
-      instance.domElement?.setAttribute('aria-label', 'Document content');
+      if (instance.domElement?.getAttribute('aria-label') !== 'Document content') instance.domElement?.setAttribute('aria-label', 'Document content');
       // BlockNote adds combobox-only aria-expanded to its multiline textbox.
       instance.domElement?.removeAttribute('aria-expanded');
       const menu = document.getElementById('bn-suggestion-menu');
-      if (menu) {
+      if (menu && menu.getAttribute('aria-label') !== 'Add a document block') {
         menu.setAttribute('aria-label', 'Add a document block');
         menu.tabIndex = 0;
       }
       for (const table of (instance.domElement ?? el).querySelectorAll<HTMLElement>('.tableWrapper')) {
+        if (table.hasAttribute('aria-label')) continue;
         table.tabIndex = 0;
         table.setAttribute('role', 'region');
         table.setAttribute('aria-label', 'Document table. Scroll horizontally to see all columns');
@@ -37,6 +38,7 @@ export function BlockNoteRender({ editor, editable }: { editor: unknown; editabl
     label();
     const timer = setTimeout(label, 0);
     const observer = new MutationObserver(label);
+    // The slash menu is portalled outside the editor container.
     observer.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['aria-expanded'] });
     return () => { clearTimeout(timer); observer.disconnect(); };
   }, [instance]);

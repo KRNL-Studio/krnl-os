@@ -72,7 +72,8 @@ export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
   const [editing, setEditing] = useState<Id<'messages'> | null>(null);
   const w = useWorkspace();
   const isMobile = useIsMobile();
-  const scroll = useFeedScroll(results[0]?.message._id, results.length);
+  const feedRef = useRef<HTMLDivElement>(null);
+  const onFeedScroll = useFeedScroll(feedRef, results[0]?.message._id, results.length);
 
   // Older pages load when the top of the feed scrolls into view.
   useEffect(() => {
@@ -97,7 +98,7 @@ export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
 
   const feed = (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-      <div ref={scroll.ref} onScroll={scroll.onScroll} className="feed-scroll flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto overscroll-contain px-2 py-3 sm:px-4" role="log" aria-label={`Messages in #${info?.channel.name ?? ''}`} aria-live="polite">
+      <div ref={feedRef} onScroll={onFeedScroll} className="feed-scroll flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto overscroll-contain px-2 py-3 sm:px-4" role="log" aria-label={`Messages in #${info?.channel.name ?? ''}`} aria-live="polite">
         <div className="mt-auto flex min-w-0 shrink-0 flex-col">
         <div ref={top} className="text-muted-foreground">
           {status === 'LoadingMore' || status === 'LoadingFirstPage' ? (
@@ -208,12 +209,13 @@ function Thread({ rootId, canPost }: { rootId: Id<'messages'>; canPost: boolean 
   const t = useQuery(api.messages.thread, { rootId });
   const send = useSend();
   const [editing, setEditing] = useState<Id<'messages'> | null>(null);
-  const scroll = useFeedScroll(t?.replies.slice(-1)[0]?.message._id, t?.replies.length ?? 0);
+  const feedRef = useRef<HTMLDivElement>(null);
+  const onFeedScroll = useFeedScroll(feedRef, t?.replies.slice(-1)[0]?.message._id, t?.replies.length ?? 0);
   if (t === undefined) return <p className="p-4 text-sm text-muted-foreground">Loading…</p>;
   if (t === null) return <p className="p-4 text-sm text-muted-foreground">This thread is gone.</p>;
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-      <div ref={scroll.ref} onScroll={scroll.onScroll} className="feed-scroll min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain py-2"><div>
+      <div ref={feedRef} onScroll={onFeedScroll} className="feed-scroll min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain py-2"><div>
         <Message item={t.root} grouped={false} inThread editing={editing === t.root.message._id} onEdit={() => setEditing(t.root.message._id)} onDoneEditing={() => setEditing(null)} />
         <div className="mx-4 my-2 flex items-center gap-2 text-xs text-muted-foreground">
           {t.replies.length} {t.replies.length === 1 ? 'reply' : 'replies'}
