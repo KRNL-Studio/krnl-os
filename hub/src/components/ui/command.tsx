@@ -140,6 +140,8 @@ function CommandSeparator({
 }: React.ComponentProps<typeof CommandPrimitive.Separator>) {
   return (
     <CommandPrimitive.Separator
+      aria-hidden="true"
+      role="presentation"
       data-slot="command-separator"
       className={cn("-mx-1 h-px bg-border", className)}
       {...props}
