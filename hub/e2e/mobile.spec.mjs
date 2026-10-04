@@ -83,6 +83,22 @@ test('board touch gestures pan and pinch without changing cards',async({page})=>
  await canvas.getByRole('button',{name:'Stop',exact:true}).click();await expect(page.getByRole('button',{name:'Present',exact:true})).toBeVisible();
 });
 
+test('landscape presentation keeps its current card readable',async({page})=>{
+ for(const viewport of [{width:844,height:390},{width:667,height:375}]){
+  await page.setViewportSize(viewport);await openScreen(page,screens.find(s=>s[0]==='board-present'));
+  const canvas=page.frames().find(f=>f.url().includes('/canvas/'));
+  // Boot-time camera fitting previously retried for two seconds on short frames,
+  // then replaced the presentation framing with a distant view of all cards.
+  await page.waitForTimeout(2200);
+  const card=await canvas.locator('.card.lift').boundingBox();
+  expect(card.width).toBeGreaterThan(250);expect(card.x).toBeGreaterThanOrEqual(0);
+  expect(card.y).toBeGreaterThanOrEqual(0);expect(card.x+card.width).toBeLessThanOrEqual(viewport.width);
+  expect(card.y+card.height).toBeLessThanOrEqual(viewport.height-60);
+  await canvas.getByRole('button',{name:'Next card'}).click();
+  await expect(canvas.getByRole('button',{name:'Stop',exact:true})).toBeVisible();
+ }
+});
+
 test('sheet swipe dismisses and restores its trigger',async({page})=>{
  await page.goto('/w/ws1/p/p_vale/issues');
  const trigger=page.getByRole('button',{name:'New issue',exact:true});await trigger.click();
@@ -91,6 +107,25 @@ test('sheet swipe dismisses and restores its trigger',async({page})=>{
  await dialog.dispatchEvent('touchstart',{touches:[{clientX:100,clientY:box.y+20}]});
  await dialog.dispatchEvent('touchend',{changedTouches:[{clientX:100,clientY:box.y+120}]});
  await expect(dialog).toHaveCount(0);await expect(trigger).toBeFocused();
+});
+
+test('controlled dialogs and sheets return focus after Escape',async({page})=>{
+ for(const [url,name] of [
+  ['/w/ws1/chat/c_general','Channel'],
+  ['/w/ws1/p/p_vale/issues','New issue'],
+  ['/w/ws1/p/p_vale/issues/i30','Issue properties'],
+  ['/w/ws1/p/p_vale/issues/i30','Hand to an agent'],
+  ['/w/ws1/agents','New agent'],
+  ['/w/ws1/agents','Connect a device'],
+  ['/w/ws1/agents','Start a run'],
+  ['/w/ws1/history','Import'],
+  ['/w/ws1/settings/codes','New code'],
+  ['/w/ws1/inbox','Search'],
+ ]){
+  await page.goto(url);const trigger=page.getByRole('button',{name,exact:true});await trigger.click();
+  await expect(page.getByRole('dialog')).toBeVisible();await page.keyboard.press('Escape');
+  await expect(page.getByRole('dialog')).toHaveCount(0);await expect(trigger).toBeFocused();
+ }
 });
 
 test('document tables can be edited with touch controls',async({page})=>{

@@ -2192,17 +2192,19 @@ const camera = {
     this.apply();
   },
   fit() {
+    // A boot-time retry can arrive after Present has taken over the camera.
+    if (document.body.classList.contains('presenting')) return;
     const cs = Atlas.board.cards;
     if (!cs.length) return;
     const side = document.getElementById('side');
     const rail = railInset();
     const availW = innerWidth - rail - (side.classList.contains('hidden') ? 40 : side.offsetWidth + 60);
-    const availH = innerHeight - (matchMedia('(pointer: coarse)').matches ? 160 : 130);
+    const availH = Math.max(innerHeight - (matchMedia('(pointer: coarse)').matches ? 160 : 130), 80);
 
     // At boot the window has not laid out yet and innerWidth reads 0, which made
     // the available width negative and pinned zoom to the 15% floor. Wait for a
     // real viewport rather than fitting to a lie.
-    if (availW < 200 || availH < 200) {
+    if (availW < 200 || innerHeight < 160) {
       // setTimeout rather than requestAnimationFrame: rAF never fires while the
       // window is hidden or occluded, which would leave the camera unset forever.
       if (this._fitTries === undefined) this._fitTries = 0;
