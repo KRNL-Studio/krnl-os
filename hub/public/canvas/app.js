@@ -2197,7 +2197,7 @@ const camera = {
     const side = document.getElementById('side');
     const rail = railInset();
     const availW = innerWidth - rail - (side.classList.contains('hidden') ? 40 : side.offsetWidth + 60);
-    const availH = innerHeight - 130;
+    const availH = innerHeight - (matchMedia('(pointer: coarse)').matches ? 160 : 130);
 
     // At boot the window has not laid out yet and innerWidth reads 0, which made
     // the available width negative and pinned zoom to the 15% floor. Wait for a
@@ -3153,8 +3153,31 @@ function wire() {
   let pushedNow = new Set();
   let dragCmp = null;
 
+  // A phone is a viewing surface. Touch gestures move the camera and never edit cards.
+  const fingers = new Map();
+  let gesture = null;
+  const beginGesture = () => {
+    const points = [...fingers.values()];
+    if (!points.length) { gesture = null; mode = null; return; }
+    const [a, b = a] = points;
+    gesture = { x: camera.x, y: camera.y, z: camera.z,
+      mx: (a.x + b.x) / 2, my: (a.y + b.y) / 2,
+      distance: Math.hypot(a.x - b.x, a.y - b.y) };
+    mode = 'touch';
+  };
+  stage.addEventListener('pointercancel', e => {
+    if (fingers.delete(e.pointerId)) beginGesture();
+  });
+
   stage.addEventListener('pointerdown', e => {
     if (!onBoard()) return;
+    if (e.pointerType === 'touch' && matchMedia('(pointer: coarse)').matches) {
+      e.preventDefault();
+      fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      stage.setPointerCapture(e.pointerId);
+      beginGesture();
+      return;
+    }
     if (e.target.closest('#side, #status, #toggleSide')) return;
     if (!e.target.hasAttribute('contenteditable')) commitEdit();
 
@@ -3344,6 +3367,19 @@ function wire() {
   });
 
   stage.addEventListener('pointermove', e => {
+    if (fingers.has(e.pointerId) && gesture) {
+      e.preventDefault();
+      fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      const [a, b = a] = [...fingers.values()];
+      const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
+      const distance = Math.hypot(a.x - b.x, a.y - b.y);
+      const z = gesture.distance ? Math.max(0.05, Math.min(4, gesture.z * distance / gesture.distance)) : gesture.z;
+      camera.x = mx - ((gesture.mx - gesture.x) / gesture.z) * z;
+      camera.y = my - ((gesture.my - gesture.y) / gesture.z) * z;
+      camera.z = z;
+      camera.apply();
+      return;
+    }
     if (!mode) return;
     const dx = e.clientX - sx, dy = e.clientY - sy;
 
@@ -3399,6 +3435,7 @@ function wire() {
   });
 
   stage.addEventListener('pointerup', e => {
+    if (fingers.delete(e.pointerId)) { beginGesture(); return; }
     stage.classList.remove('panning');
     document.body.classList.remove('dragging');
     pushAxis = new Map();

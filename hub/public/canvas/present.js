@@ -141,6 +141,7 @@ const glide = {
 
   to(target, ms = 620) {
     this.cancel();
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) { Object.assign(camera, target); camera.apply(); return; }
     const from = { x: camera.x, y: camera.y, z: camera.z };
     const start = performance.now();
     const ease = t => (t < 0.5 ? 4 * t * t * t : 1 - Math.pow(-2 * t + 2, 3) / 2);
@@ -175,7 +176,8 @@ function frameFor(cardIds) {
   const sideW = (side && !side.classList.contains('hidden') && !document.body.classList.contains('presenting'))
     ? side.offsetWidth : 0;
 
-  const padX = 120, padY = 110;
+  const phone = matchMedia('(pointer: coarse)').matches;
+  const padX = phone ? 24 : 120, padY = phone ? 80 : 110;
   const availW = Math.max(innerWidth - sideW - padX * 2, 200);
   const availH = Math.max(innerHeight - padY * 2, 200);
   const z = Math.min(Math.max(Math.min(availW / w, availH / h), 0.2), 1.8);
@@ -346,14 +348,16 @@ const Present = {
     const total = this.stops.length;
     const branches = s?.fork ? (s.branchStarts || []).length : 0;
     bar.innerHTML = `
-      <button class="b ico" data-p="prev" title="Back (←)">‹</button>
+      <button class="b ico" data-p="prev" aria-label="Previous card" title="Back (←)">‹</button>
       <span class="pcount">${this.i + 1} / ${total}</span>
-      <button class="b ico" data-p="next" title="Forward (→)">›</button>
+      <button class="b ico" data-p="next" aria-label="Next card" title="Forward (→)">›</button>
       ${s?.reveals ? `<span class="pdot">${this.revealed}/${s.reveals} revealed</span>` : ''}
       ${branches ? `<span class="sep"></span><span class="pdot">${s.back ? 'back at the fork' : 'a fork'} — press ${
         Array.from({ length: branches }, (_, n) => n + 1).join(' or ')} to choose</span>` : ''}
+      ${branches ? s.branchStarts.map((_, i) => `<button class="b" data-branch="${i}">Branch ${i + 1}</button>`).join('') : ''}
       <span class="sep"></span>
       <button class="b" data-p="stop" title="Stop presenting (Esc)">Stop</button>`;
+    bar.querySelectorAll('[data-branch]').forEach(b => b.onclick = () => this.branch(Number(b.dataset.branch)));
     bar.querySelectorAll('[data-p]').forEach(b => b.onclick = () => {
       const a = b.dataset.p;
       if (a === 'next') this.next(); else if (a === 'prev') this.prev(); else this.stop();
