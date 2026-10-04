@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useMutation, usePaginatedQuery, useQuery } from 'convex/react';
 import { useSearchParams } from 'react-router';
 import { format, formatDistanceToNowStrict, isSameDay, isToday, isYesterday } from 'date-fns';
@@ -144,7 +144,7 @@ export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
         )}
         </div>
       </div>
-      <div className="chat-composer shrink-0 px-2 pb-3 sm:px-4">
+      <div className={cn('chat-composer shrink-0 px-2 pb-3 sm:px-4', editing && 'phone-editing')}>
         <Composer
           ref={composer}
           placeholder={`Message #${info?.channel.name ?? ''}`}
@@ -234,7 +234,7 @@ function Thread({ rootId, canPost }: { rootId: Id<'messages'>; canPost: boolean 
         ))}
         </div>
       </div>
-      <div className="chat-composer shrink-0 p-2">
+      <div className={cn('chat-composer shrink-0 p-2', editing && 'phone-editing')}>
         <Composer
           compact
           allowQuestion={false}
@@ -282,6 +282,35 @@ function Message({
   const canDelete = mine || isAdmin(w);
   const time = format(at(m), 'HH:mm');
   const act = (p: Promise<unknown>) => p.catch((e) => toast.error(errorText(e)));
+  const editor = useRef<HTMLDivElement>(null);
+
+  useLayoutEffect(() => {
+    if (!editing) return;
+    const el = editor.current;
+    const feed = el?.closest<HTMLElement>('.feed-scroll');
+    if (!el || !feed) return;
+    el.querySelector('textarea')?.focus({ preventScroll: true });
+    let frame = 0;
+    const reveal = () => {
+      cancelAnimationFrame(frame);
+      frame = requestAnimationFrame(() => {
+        const box = el.getBoundingClientRect(), viewport = feed.getBoundingClientRect();
+        if (box.bottom > viewport.bottom - 8) feed.scrollTop += box.bottom - viewport.bottom + 8;
+        else if (box.top < viewport.top + 8) feed.scrollTop -= viewport.top - box.top + 8;
+      });
+    };
+    const observer = new ResizeObserver(reveal);
+    observer.observe(el);
+    window.visualViewport?.addEventListener('resize', reveal);
+    window.addEventListener('resize', reveal);
+    reveal();
+    return () => {
+      cancelAnimationFrame(frame);
+      observer.disconnect();
+      window.visualViewport?.removeEventListener('resize', reveal);
+      window.removeEventListener('resize', reveal);
+    };
+  }, [editing]);
 
   return (
     <article
@@ -337,7 +366,7 @@ function Message({
           </div>
         )}
         {editing ? (
-          <div className="mt-1">
+          <div ref={editor} className="message-editor mt-1">
             <Composer
               compact
               allowQuestion={false}

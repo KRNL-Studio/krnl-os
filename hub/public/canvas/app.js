@@ -1606,6 +1606,11 @@ function render() {
   renderArrows();
   drawSidebar();
   restoreCaret(caret);
+  // Incoming media/ops rebuild the card DOM, including presentation classes.
+  if (document.body.classList.contains('presenting')) {
+    glide.cancel();
+    Present.apply(false);
+  }
 }
 
 /* Move the selected-part highlight inside a card that is already mounted.

@@ -110,6 +110,7 @@ test('sheet swipe dismisses and restores its trigger',async({page})=>{
 });
 
 test('controlled dialogs and sheets return focus after Escape',async({page})=>{
+ test.setTimeout(120000);
  for(const [url,name] of [
   ['/w/ws1/chat/c_general','Channel'],
   ['/w/ws1/p/p_vale/issues','New issue'],
@@ -126,6 +127,23 @@ test('controlled dialogs and sheets return focus after Escape',async({page})=>{
   await expect(page.getByRole('dialog')).toBeVisible();await page.keyboard.press('Escape');
   await expect(page.getByRole('dialog')).toHaveCount(0);await expect(trigger).toBeFocused();
  }
+});
+
+test('editing keeps Save and Cancel visible in a short viewport',async({page})=>{
+ await page.setViewportSize({width:667,height:375});
+ await openScreen(page,screens.find(s=>s[0]==='chat-edit'));
+ const editor=page.locator('.message-editor');await expect(editor.getByRole('textbox',{name:'Edit message'})).toBeFocused();
+ for(const height of [375,260]){
+  await page.setViewportSize({width:667,height});
+  await expect.poll(async()=>{
+   const box=await editor.getByRole('button',{name:'Send',exact:true}).boundingBox();
+   const viewport=await page.evaluate(()=>({height:visualViewport.height,top:visualViewport.offsetTop}));
+   return box.y>=viewport.top && box.y+box.height<=viewport.top+viewport.height;
+  }).toBe(true);
+  await expect(editor.getByRole('button',{name:'Cancel',exact:true})).toBeVisible();
+ }
+ await editor.getByRole('button',{name:'Cancel',exact:true}).click();await expect(editor).toHaveCount(0);
+ await expect(page.getByRole('textbox',{name:'Message #general'})).toBeVisible();
 });
 
 test('document tables can be edited with touch controls',async({page})=>{

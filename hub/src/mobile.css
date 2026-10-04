@@ -117,6 +117,9 @@
   [data-slot='sheet-content'].map-sheet { top: auto !important; bottom: max(0px, calc(100dvh - var(--visual-top, 0px) - var(--visual-h, 100dvh))) !important; height: calc(var(--visual-h, 100dvh) * 0.65) !important; }
   [data-slot='sheet-content'].properties-sheet { width: 100% !important; overflow-y: auto; }
   .chat-composer { padding-bottom: max(8px, env(safe-area-inset-bottom)); }
+  .chat-composer.phone-editing { display: none; }
+  .message-editor { padding-bottom: max(8px, env(safe-area-inset-bottom)); }
+  .message-editor textarea { max-height: max(48px, min(240px, calc(var(--visual-h, 100dvh) - 260px))); }
   :root[data-keyboard] .chat-composer { padding-bottom: 8px; }
   /* Keep the embedded canvas itself above the home indicator. */
   .phone-board { padding-bottom: env(safe-area-inset-bottom); }
