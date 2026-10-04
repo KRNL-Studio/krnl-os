@@ -13,7 +13,8 @@ import { PRESETS, type Perms } from '@/shell/access';
 import { useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
 
-const SITE = import.meta.env.VITE_CONVEX_SITE_URL as string;
+// The agent API is served from this origin.
+const SITE = import.meta.env.VITE_ATLAS_API_URL || window.location.origin;
 
 function Copyable({ text, label }: { text: string; label: string }) {
   const [done, setDone] = useState(false);

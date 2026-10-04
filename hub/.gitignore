@@ -29,3 +29,5 @@ dist-ssr
 skills-lock.json
 .vercel
 .env*
+api/_server.mjs
+api/_server.mjs.map

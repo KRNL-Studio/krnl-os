@@ -1,0 +1,870 @@
+// A Convex runtime on Postgres.
+//
+// Atlas's functions (convex/*.ts) and the components they use run unchanged:
+// Convex's own client code builds every query into a plan and hands it to the
+// global `Convex.syscall` / `Convex.asyncSyscall`, and this file answers those
+// calls from Postgres, inside the transaction of the function being run.
+//
+// - A query runs in a read-only snapshot; a mutation in a serializable
+//   transaction, retried on conflict, so the code keeps Convex's guarantees.
+// - Actions and HTTP actions run outside any transaction; each runQuery or
+//   runMutation they make is its own transaction, as in Convex.
+// - Every read is noted by scope (a workspace, a user, or global) and table, and
+//   every committed write is announced on the matching Realtime topics, so a
+//   client re-runs a query only when something it read may have changed.
+import { AsyncLocalStorage } from 'node:async_hooks';
+import { createHmac, randomUUID } from 'node:crypto';
+import { actionGeneric, getFunctionAddress, httpActionGeneric, makeFunctionReference, mutationGeneric, queryGeneric } from 'convex/server';
+import { compareValues, convexToJson, jsonToConvex, type Value } from 'convex/values';
+import type { Sql, TransactionSql } from 'postgres';
+import { newId, tableNumberOf } from './ids';
+import { indexFields, tableByNumber, tableFor, type TableInfo } from './registry';
+import { after, compare, orderBy, Params, tsQuery, tsvExpr, upTo, type Order, type Row } from './sql';
+import { validate } from './validate';
+
+export type Identity = { tokenIdentifier: string; subject: string; issuer: string; [k: string]: unknown };
+type Module = Record<string, any>;
+type ModuleLoader = (path: string) => Promise<Module>;
+type Tx = TransactionSql<Record<string, never>> | Sql<Record<string, never>>;
+
+export type Storage = {
+  uploadUrl(): Promise<string>;
+  publicUrl(path: string): string;
+  remove(path: string): Promise<void>;
+};
+
+export type EngineConfig = {
+  sql: Sql<Record<string, never>>;
+  /** Module loader per component path ('' is the app). */
+  modules: Record<string, ModuleLoader>;
+  topicSecret: string;
+  /** The Postgres schema holding `documents` (tests use one per test). */
+  schema?: string;
+  storage?: Storage;
+  /** Announce committed changes. Defaults to Realtime broadcast in the same transaction. */
+  notify?: (tx: Tx, topic: string, tables: string[]) => Promise<void>;
+};
+
+let config: EngineConfig | null = null;
+export function configure(c: EngineConfig) {
+  config = c;
+  installGlobal();
+}
+const cfg = () => {
+  if (!config) throw new Error('Engine not configured');
+  return config;
+};
+const D = () => `${cfg().schema ?? 'atlas'}.documents`;
+
+/* ---------------------------------------------------------------- contexts */
+
+/** Shared by everything one request runs: the identity, what it read, what it wrote. */
+export type Root = {
+  identity: Identity | null;
+  reads: Map<string, Set<string>>;
+  writes: Map<string, Set<string>>;
+  background: Promise<unknown>[];
+  scopeCache: Map<string, string | null>;
+};
+
+type Exec = {
+  root: Root;
+  kind: 'query' | 'mutation' | 'action' | 'http';
+  component: string;
+  tx: Tx | null;
+  streams: Map<number, Stream>;
+  nextStream: number;
+  writes: Map<string, Set<string>>;
+  jobs: string[];
+  storageRemovals: string[];
+  paginated: number;
+};
+
+const als = new AsyncLocalStorage<Exec>();
+const current = () => {
+  const e = als.getStore();
+  if (!e) throw new Error('Not inside a Convex function');
+  return e;
+};
+
+export function newRoot(identity: Identity | null): Root {
+  return { identity, reads: new Map(), writes: new Map(), background: [], scopeCache: new Map() };
+}
+
+function exec(root: Root, kind: Exec['kind'], component: string, tx: Tx | null): Exec {
+  return { root, kind, component, tx, streams: new Map(), nextStream: 1, writes: new Map(), jobs: [], storageRemovals: [], paginated: 0 };
+}
+
+const addTo = (m: Map<string, Set<string>>, scope: string, table: string) => {
+  let s = m.get(scope);
+  if (!s) m.set(scope, (s = new Set()));
+  s.add(table);
+};
+
+/* ---------------------------------------------------------------- scopes */
+
+// Tables whose documents name no workspace themselves, and the field that leads to one.
+const VIA: Record<string, [string, string]> = {
+  issueActivity: ['issueId', 'issues'],
+  boardOps: ['boardId', 'boards'],
+  boardMedia: ['boardId', 'boards'],
+  'prosemirrorSync/snapshots': ['id', 'docs'],
+  'prosemirrorSync/deltas': ['id', 'docs'],
+};
+const silent = (t: TableInfo) => t.component === 'rateLimiter' || t.key.startsWith('_');
+
+async function viaScope(e: Exec, id: unknown): Promise<string | null> {
+  if (typeof id !== 'string') return null;
+  if (e.root.scopeCache.has(id)) return e.root.scopeCache.get(id)!;
+  const rows = (await (e.tx ?? cfg().sql).unsafe(`select doc->>'workspaceId' as w from ${D()} where id = $1`, [id])) as unknown as { w: string | null }[];
+  const scope = rows[0]?.w ? `ws:${rows[0].w}` : null;
+  e.root.scopeCache.set(id, scope);
+  return scope;
+}
+
+/** Every scope a document belongs to: its workspace, its user, and so on. */
+async function scopesOf(e: Exec, t: TableInfo, doc: Record<string, any>): Promise<string[]> {
+  const out: string[] = [];
+  if (t.key === 'workspaces') out.push(`ws:${doc._id}`);
+  if (t.key === 'users') out.push(`u:${doc._id}`);
+  if (typeof doc.workspaceId === 'string') out.push(`ws:${doc.workspaceId}`);
+  if (typeof doc.userId === 'string') out.push(`u:${doc.userId}`);
+  const via = VIA[t.key];
+  if (via && !out.length) {
+    const s = await viaScope(e, doc[via[0]]);
+    if (s) out.push(s);
+  }
+  return out;
+}
+
+async function noteDocRead(e: Exec, t: TableInfo, doc: Record<string, any>) {
+  if (silent(t)) return;
+  const scopes = await scopesOf(e, t, doc);
+  addTo(e.root.reads, scopes[0] ?? 'global', t.key);
+}
+
+/** A range read: scoped by the first ID it is pinned to (a workspace, a user, or anything in a
+ *  workspace, such as a channel), else by the documents it found, else global. */
+async function noteRangeRead(e: Exec, t: TableInfo, eqs: Map<string, Value | undefined>, docs: Record<string, any>[]) {
+  if (silent(t)) return;
+  for (const value of eqs.values()) {
+    if (typeof value !== 'string') continue;
+    const of = tableByNumber(tableNumberOf(value));
+    if (!of) continue;
+    if (of.key === 'workspaces') return addTo(e.root.reads, `ws:${value}`, t.key);
+    if (of.key === 'users') return addTo(e.root.reads, `u:${value}`, t.key);
+    if (of.documentType?.value?.workspaceId) {
+      const scope = await viaScope(e, value);
+      if (scope) return addTo(e.root.reads, scope, t.key);
+    }
+  }
+  if (!docs.length) return addTo(e.root.reads, 'global', t.key);
+  for (const d of docs) await noteDocRead(e, t, d);
+}
+
+async function noteWrite(e: Exec, t: TableInfo, ...docs: (Record<string, any> | null)[]) {
+  if (silent(t)) return;
+  addTo(e.writes, 'global', t.key);
+  for (const d of docs) if (d) for (const s of await scopesOf(e, t, d)) addTo(e.writes, s, t.key);
+}
+
+export function topicFor(scope: string): string {
+  return 'atlas-' + createHmac('sha256', cfg().topicSecret).update(scope).digest('base64url').slice(0, 22);
+}
+
+/** What a client should listen to, to know when this request's reads change. */
+export function depsOf(root: Root): { topic: string; tables: string[] }[] {
+  return [...root.reads].map(([scope, tables]) => ({ topic: topicFor(scope), tables: [...tables] }));
+}
+export function writesOf(root: Root): { topic: string; tables: string[] }[] {
+  return [...root.writes].map(([scope, tables]) => ({ topic: topicFor(scope), tables: [...tables] }));
+}
+
+async function defaultNotify(tx: Tx, topic: string, tables: string[]) {
+  await tx.unsafe(`select realtime.send($1::text::jsonb, 'changed', $2, false)`, [JSON.stringify({ tables }), topic]);
+}
+
+/* ---------------------------------------------------------------- documents */
+
+const toDoc = (r: Row): Record<string, any> => ({ ...(jsonToConvex(r.doc as never) as Record<string, Value>), _id: r.id, _creationTime: Number(r.creation_time) });
+
+function systemFree(value: Record<string, any>) {
+  const { _id, _creationTime, ...rest } = value;
+  void _id;
+  void _creationTime;
+  return rest;
+}
+
+function check(t: TableInfo, fields: Record<string, any>) {
+  if (t.documentType) validate(t.documentType, fields, t.key);
+}
+
+let lastCreation = 0;
+const creationTime = () => (lastCreation = Math.max(Date.now(), lastCreation + 0.001));
+
+async function readRow(e: Exec, id: string): Promise<Row | null> {
+  const rows = (await (e.tx ?? cfg().sql).unsafe(`select id, tbl, creation_time, doc from ${D()} where id = $1`, [id])) as unknown as Row[];
+  return rows[0] ?? null;
+}
+
+function tableOfId(e: Exec, id: string, table?: string | null): TableInfo {
+  const t = tableByNumber(tableNumberOf(id));
+  if (!t) throw new Error(`Invalid argument \`id\`: "${id}" is not an ID`);
+  if (table && t.key !== tableFor(e.component, table).key) {
+    throw new Error(`Invalid argument \`id\`: expected an ID in table "${table}", got one in "${t.name}"`);
+  }
+  return t;
+}
+
+const needTx = (e: Exec) => {
+  if (!e.tx || e.kind === 'query') throw new Error('Writes are only allowed in mutations');
+  return e.tx;
+};
+
+/* ---------------------------------------------------------------- queries */
+
+type RangeExpr = { type: 'Eq' | 'Gt' | 'Gte' | 'Lt' | 'Lte'; fieldPath: string; value: any };
+type Plan = {
+  source:
+    | { type: 'FullTableScan'; tableName: string; order: Order | null }
+    | { type: 'IndexRange'; indexName: string; range: RangeExpr[]; order: Order | null }
+    | { type: 'Search'; indexName: string; filters: { type: 'Search' | 'Eq'; fieldPath: string; value: any }[] };
+  operators: ({ filter: any } | { limit: number })[];
+};
+
+type Stream = {
+  t: TableInfo;
+  plan: Plan;
+  fields: string[];
+  order: Order;
+  where: (p: Params) => string;
+  eqs: Map<string, Value | undefined>;
+  filters: any[];
+  limit: number | null;
+  buffer: Record<string, any>[];
+  last: (Value | undefined)[] | null;
+  exhausted: boolean;
+  returned: number;
+  noted: boolean;
+  search?: { query: string; field: string };
+};
+
+const decodeValue = (v: any): Value | undefined => (v !== null && typeof v === 'object' && '$undefined' in v ? undefined : jsonToConvex(v));
+
+function fieldValue(doc: Record<string, any>, path: string): any {
+  let r: any = doc;
+  for (const p of path.split('.')) r = r !== null && typeof r === 'object' && !Array.isArray(r) ? r[p] : undefined;
+  return r;
+}
+
+function evalFilter(doc: Record<string, any>, f: any): any {
+  const two = (k: string) => [evalFilter(doc, f[k][0]), evalFilter(doc, f[k][1])];
+  if ('$eq' in f) return compareValues(...(two('$eq') as [Value, Value])) === 0;
+  if ('$neq' in f) return compareValues(...(two('$neq') as [Value, Value])) !== 0;
+  if ('$and' in f) return f.$and.every((c: any) => evalFilter(doc, c));
+  if ('$or' in f) return f.$or.some((c: any) => evalFilter(doc, c));
+  if ('$not' in f) return !evalFilter(doc, f.$not);
+  if ('$gt' in f) return compareValues(...(two('$gt') as [Value, Value])) > 0;
+  if ('$gte' in f) return compareValues(...(two('$gte') as [Value, Value])) >= 0;
+  if ('$lt' in f) return compareValues(...(two('$lt') as [Value, Value])) < 0;
+  if ('$lte' in f) return compareValues(...(two('$lte') as [Value, Value])) <= 0;
+  if ('$add' in f) return two('$add').reduce((a, b) => a + b);
+  if ('$sub' in f) return two('$sub').reduce((a, b) => a - b);
+  if ('$mul' in f) return two('$mul').reduce((a, b) => a * b);
+  if ('$div' in f) return two('$div').reduce((a, b) => a / b);
+  if ('$mod' in f) return two('$mod').reduce((a, b) => a % b);
+  if ('$field' in f) return fieldValue(doc, f.$field);
+  if ('$literal' in f) return decodeValue(f.$literal);
+  throw new Error(`Unsupported filter ${JSON.stringify(f)}`);
+}
+
+function openStream(e: Exec, plan: Plan): Stream {
+  const filters = plan.operators.filter((o): o is { filter: any } => 'filter' in o).map((o) => o.filter);
+  const limitOp = plan.operators.find((o): o is { limit: number } => 'limit' in o);
+  const limit = limitOp ? limitOp.limit : null;
+  const src = plan.source;
+  if (src.type === 'FullTableScan') {
+    const t = tableFor(e.component, src.tableName);
+    return { t, plan, fields: ['_creationTime', '_id'], order: src.order ?? 'asc', where: (p) => `tbl = ${p.add(t.key)}`, eqs: new Map(), filters, limit, buffer: [], last: null, exhausted: false, returned: 0, noted: false };
+  }
+  if (src.type === 'IndexRange') {
+    const [tableName, indexName] = src.indexName.split('.');
+    const t = tableFor(e.component, tableName);
+    const fields = indexFields(t, indexName);
+    const eqs = new Map<string, Value | undefined>();
+    for (const r of src.range) if (r.type === 'Eq') eqs.set(r.fieldPath, decodeValue(r.value));
+    const where = (p: Params) =>
+      [
+        `tbl = ${p.add(t.key)}`,
+        ...src.range.map((r) => compare(p, r.fieldPath, ({ Eq: '=', Gt: '>', Gte: '>=', Lt: '<', Lte: '<=' } as const)[r.type], decodeValue(r.value))),
+      ].join(' and ');
+    return { t, plan, fields, order: src.order ?? 'asc', where, eqs, filters, limit, buffer: [], last: null, exhausted: false, returned: 0, noted: false };
+  }
+  // Search: one ranked query, then the operators' filters.
+  const [tableName, indexName] = src.indexName.split('.');
+  const t = tableFor(e.component, tableName);
+  const index = t.searchIndexes.find((s) => s.name === indexName);
+  if (!index) throw new Error(`Search index "${indexName}" is not declared on "${tableName}"`);
+  const search = src.filters.find((f) => f.type === 'Search');
+  const eqs = new Map<string, Value | undefined>();
+  for (const f of src.filters) if (f.type === 'Eq') eqs.set(f.fieldPath, decodeValue(f.value));
+  return {
+    t,
+    plan,
+    fields: [],
+    order: 'asc',
+    where: (p) => [`tbl = ${p.add(t.key)}`, ...[...eqs].map(([k, v]) => compare(p, k, '=', v))].join(' and '),
+    eqs,
+    filters,
+    limit,
+    buffer: [],
+    last: null,
+    exhausted: false,
+    returned: 0,
+    noted: false,
+    search: { query: String(search?.value ?? ''), field: index.searchField },
+  };
+}
+
+async function fillStream(e: Exec, s: Stream) {
+  const db = e.tx ?? cfg().sql;
+  if (s.search) {
+    s.exhausted = true;
+    const q = tsQuery(s.search.query);
+    if (!q) return;
+    const p = new Params();
+    const where = s.where(p);
+    const tq = `to_tsquery('simple', ${p.add(q)})`;
+    const lim = Math.min(s.filters.length ? 1024 : (s.limit ?? 1024), 1024);
+    const rows = (await db.unsafe(
+      `select id, tbl, creation_time, doc from ${D()} where ${where} and ${tsvExpr(s.search.field)} @@ ${tq} order by ts_rank(${tsvExpr(s.search.field)}, ${tq}) desc, creation_time desc limit ${lim}`,
+      p.values as never[],
+    )) as unknown as Row[];
+    s.buffer.push(...rows.map(toDoc));
+    return;
+  }
+  const wanted = s.limit !== null && !s.filters.length ? s.limit - s.returned : s.returned === 0 ? 64 : 256;
+  const batch = Math.max(1, Math.min(wanted, 1000));
+  const p = new Params();
+  let where = s.where(p);
+  if (s.last) where += ` and ${after(p, s.fields, s.last, s.order)}`;
+  const rows = (await db.unsafe(`select id, tbl, creation_time, doc from ${D()} where ${where} order by ${orderBy(s.fields, s.order)} limit ${batch}`, p.values as never[])) as unknown as Row[];
+  if (rows.length < batch) s.exhausted = true;
+  const docs = rows.map(toDoc);
+  if (docs.length) s.last = s.fields.map((f) => fieldValue(docs[docs.length - 1], f));
+  s.buffer.push(...docs);
+}
+
+async function streamNext(e: Exec, s: Stream): Promise<Record<string, any> | null> {
+  const found: Record<string, any>[] = [];
+  try {
+    for (;;) {
+      if (s.limit !== null && s.returned >= s.limit) return null;
+      if (!s.buffer.length) {
+        if (s.exhausted) return null;
+        await fillStream(e, s);
+        continue;
+      }
+      const doc = s.buffer.shift()!;
+      if (s.filters.every((f) => evalFilter(doc, f))) {
+        s.returned++;
+        found.push(doc);
+        return doc;
+      }
+    }
+  } finally {
+    // The first batch decides the scope; later docs only widen it.
+    if (!s.noted || found.length) {
+      s.noted = true;
+      await noteRangeRead(e, s.t, s.eqs, found);
+    }
+  }
+}
+
+function encodeCursor(keys: (Value | undefined)[]) {
+  return JSON.stringify(keys.map((k) => (k === undefined ? null : JSON.stringify(convexToJson(k)))));
+}
+function decodeCursor(c: string): (Value | undefined)[] {
+  return (JSON.parse(c) as (string | null)[]).map((k) => (k === null ? undefined : jsonToConvex(JSON.parse(k))));
+}
+
+async function queryPage(e: Exec, a: { query: Plan; cursor: string | null; endCursor?: string | null; pageSize: number }) {
+  if (++e.paginated > 1) throw new Error('Only a single paginated query (`.paginate()`) is allowed per function execution.');
+  const s = openStream(e, a.query);
+  if (s.search) throw new Error('Paginating a search is not supported');
+  const db = e.tx ?? cfg().sql;
+  const page: Record<string, any>[] = [];
+  let continueCursor = '_end_cursor';
+  let isDone = false;
+  let lastKeys: (Value | undefined)[] | null = a.cursor && a.cursor !== '_end_cursor' ? decodeCursor(a.cursor) : null;
+  if (a.cursor === '_end_cursor') return { page, isDone: true, continueCursor, splitCursor: null, pageStatus: null };
+  const end = a.endCursor && a.endCursor !== '_end_cursor' ? decodeCursor(a.endCursor) : null;
+  const scanned: Record<string, any>[] = [];
+  for (;;) {
+    const p = new Params();
+    let where = s.where(p);
+    if (lastKeys) where += ` and ${after(p, s.fields, lastKeys, s.order)}`;
+    if (end) where += ` and ${upTo(p, s.fields, end, s.order)}`;
+    const batch = end ? 500 : Math.max(a.pageSize - page.length, 1) * (s.filters.length ? 4 : 1) + 1;
+    const rows = (await db.unsafe(`select id, tbl, creation_time, doc from ${D()} where ${where} order by ${orderBy(s.fields, s.order)} limit ${batch}`, p.values as never[])) as unknown as Row[];
+    const docs = rows.map(toDoc);
+    let stopped = false;
+    for (const d of docs) {
+      scanned.push(d);
+      lastKeys = s.fields.map((f) => fieldValue(d, f));
+      if (s.filters.every((f) => evalFilter(d, f))) page.push(d);
+      if (!end && page.length >= a.pageSize) {
+        stopped = true;
+        break;
+      }
+    }
+    if (stopped) {
+      // More may follow: point the cursor at the last row read.
+      const more = docs.indexOf(scanned[scanned.length - 1]) < docs.length - 1 || docs.length === batch;
+      if (more) continueCursor = encodeCursor(lastKeys!);
+      else isDone = true;
+      break;
+    }
+    if (docs.length < batch) {
+      if (end) continueCursor = a.endCursor!;
+      isDone = !end;
+      break;
+    }
+  }
+  if (continueCursor === '_end_cursor') isDone = true;
+  await noteRangeRead(e, s.t, s.eqs, page.length ? page : scanned);
+  return { page, isDone, continueCursor, splitCursor: null, pageStatus: null };
+}
+
+/* ---------------------------------------------------------------- functions */
+
+type FunctionPath = { component: string; udfPath: string };
+
+function pathFromAddress(e: Exec | undefined, a: { name?: string; reference?: string; functionHandle?: string }): FunctionPath {
+  const here = e?.component ?? '';
+  if (a.functionHandle) {
+    const [component, udfPath] = a.functionHandle.replace('function://', '').split(';');
+    return { component, udfPath };
+  }
+  if (a.name) return { component: here, udfPath: a.name };
+  if (a.reference) {
+    // "_reference/childComponent/<name>/path/to/file/fn" -> component <name>, "path/to/file:fn"
+    const parts = a.reference.split('/');
+    const component = here ? `${here}/${parts[2]}` : parts[2];
+    const rest = parts.slice(3);
+    return { component, udfPath: `${rest.slice(0, -1).join('/')}:${rest[rest.length - 1]}` };
+  }
+  throw new Error('Unsupported function address');
+}
+
+export function pathOf(ref: any): FunctionPath {
+  return pathFromAddress(undefined, getFunctionAddress(ref));
+}
+
+async function resolve(path: FunctionPath, kind: 'query' | 'mutation' | 'action' | 'any') {
+  const [modulePath, exportName = 'default'] = path.udfPath.split(':');
+  const load = cfg().modules[path.component];
+  if (!load) throw new Error(`Unknown component "${path.component}"`);
+  const mod = await load(modulePath);
+  const func = mod?.[exportName];
+  if (!func || typeof (func._handler ?? func) !== 'function') throw new Error(`Could not find function for '${path.udfPath}'`);
+  if (kind === 'query' && !func.isQuery) throw new Error(`'${path.udfPath}' is not a query`);
+  if (kind === 'mutation' && !func.isMutation) throw new Error(`'${path.udfPath}' is not a mutation`);
+  if (kind === 'action' && !func.isAction) throw new Error(`'${path.udfPath}' is not an action`);
+  return {
+    func,
+    handler: func._handler as (ctx: any, args: any) => any,
+    args: func.exportArgs ? JSON.parse(func.exportArgs()) : { type: 'any' },
+    returns: func.exportReturns ? JSON.parse(func.exportReturns()) : null,
+  };
+}
+
+const authFor = (e: Exec) => ({
+  // Auth stops at a component boundary, as in Convex.
+  getUserIdentity: async () => (e.component ? null : e.root.identity),
+});
+
+function checkArgs(validator: any, args: any, path: FunctionPath) {
+  if (validator.type === 'any') return;
+  try {
+    validate(validator, args);
+  } catch (err) {
+    throw new Error(`ArgumentValidationError: ${(err as Error).message} (in ${path.udfPath})`);
+  }
+}
+
+function checkReturn(validator: any, value: any, path: FunctionPath) {
+  if (!validator) return;
+  try {
+    validate(validator, value);
+  } catch (err) {
+    throw new Error(`ReturnsValidationError: ${(err as Error).message} (in ${path.udfPath})`);
+  }
+}
+
+/** Convex serializes a ConvexError's data on its way out of a function; callers get it back as a value. */
+export function restoreError(thrown: unknown): unknown {
+  const t = thrown as { data?: unknown } | null;
+  if (t && typeof t === 'object' && Symbol.for('ConvexError') in t && typeof t.data === 'string') {
+    try {
+      t.data = jsonToConvex(JSON.parse(t.data));
+    } catch {
+      // not serialized; leave it
+    }
+  }
+  return thrown;
+}
+
+const SERIALIZATION = new Set(['40001', '40P01']);
+
+/** Run a query: inside `parent`'s transaction when nested, else in its own snapshot. */
+export async function runQuery(root: Root, path: FunctionPath, args: Record<string, any>, parent?: Exec): Promise<any> {
+  const r = await resolve(path, 'query');
+  checkArgs(r.args, args, path);
+  const go = async (tx: Tx) => {
+    const e = exec(root, 'query', path.component, tx);
+    const q = queryGeneric({ handler: (ctx: any, a: any) => r.handler({ ...ctx, auth: authFor(e) }, a) });
+    const raw = await als.run(e, () => (q as any).invokeQuery(JSON.stringify(convexToJson([args])))).catch((err: unknown) => {
+      throw restoreError(err) as Error;
+    });
+    return jsonToConvex(JSON.parse(raw));
+  };
+  const value = parent?.tx ? await go(parent.tx) : await cfg().sql.begin('isolation level repeatable read read only', (tx) => go(tx as Tx));
+  checkReturn(r.returns, value, path);
+  return value;
+}
+
+/** Run a mutation: in its own serializable transaction, or a savepoint inside `parent`'s. */
+export async function runMutation(root: Root, path: FunctionPath, args: Record<string, any>, parent?: Exec): Promise<any> {
+  const r = await resolve(path, 'mutation');
+  checkArgs(r.args, args, path);
+  const value = await mutate(root, path.component, r.handler, args, parent);
+  checkReturn(r.returns, value, path);
+  return value;
+}
+
+/** Run a handler as a mutation without a module (tests' `t.run`). */
+export async function runInlineMutation(root: Root, handler: (ctx: any) => any): Promise<any> {
+  return await mutate(root, '', (ctx) => handler(ctx), {});
+}
+
+async function mutate(root: Root, component: string, handler: (ctx: any, args: any) => any, args: Record<string, any>, parent?: Exec): Promise<any> {
+  const invoke = async (e: Exec) => {
+    const m = mutationGeneric({ handler: (ctx: any, a: any) => handler({ ...ctx, auth: authFor(e) }, a) });
+    const raw = await als.run(e, () => (m as any).invokeMutation(JSON.stringify(convexToJson([args])))).catch((err: unknown) => {
+      throw restoreError(err) as Error;
+    });
+    return jsonToConvex(JSON.parse(raw));
+  };
+  if (parent?.tx && parent.kind === 'mutation') {
+    const tx = parent.tx as TransactionSql<Record<string, never>>;
+    return await tx.savepoint(async (sp) => {
+      const e = exec(root, 'mutation', component, sp);
+      const v = await invoke(e);
+      for (const [s, ts] of e.writes) for (const t of ts) addTo(parent.writes, s, t);
+      parent.jobs.push(...e.jobs);
+      parent.storageRemovals.push(...e.storageRemovals);
+      return v;
+    });
+  }
+  for (let attempt = 1; ; attempt++) {
+    let e: Exec | null = null;
+    try {
+      const value = await cfg().sql.begin('isolation level serializable', async (tx) => {
+        e = exec(root, 'mutation', component, tx as Tx);
+        const v = await invoke(e);
+        const notify = cfg().notify ?? defaultNotify;
+        for (const [scope, tables] of e.writes) await notify(tx as Tx, topicFor(scope), [...tables]);
+        return v;
+      });
+      const done = e as Exec | null;
+      if (done) {
+        for (const [s, ts] of done.writes) for (const t of ts) addTo(root.writes, s, t);
+        for (const job of done.jobs) root.background.push(runJob(job));
+        for (const p of done.storageRemovals) root.background.push(cfg().storage?.remove(p) ?? Promise.resolve());
+      }
+      return value;
+    } catch (err) {
+      const code = (err as { code?: string }).code;
+      if (code && SERIALIZATION.has(code) && attempt < 8) {
+        await new Promise((res) => setTimeout(res, Math.random() * 20 * attempt));
+        continue;
+      }
+      throw err;
+    }
+  }
+}
+
+export async function runAction(root: Root, path: FunctionPath, args: Record<string, any>): Promise<any> {
+  const r = await resolve(path, 'action');
+  checkArgs(r.args, args, path);
+  const e = exec(root, 'action', path.component, null);
+  const a = actionGeneric({ handler: (ctx: any, x: any) => r.handler({ ...ctx, auth: authFor(e) }, x) });
+  const raw = await als.run(e, () => (a as any).invokeAction(randomUUID(), JSON.stringify(convexToJson([args])))).catch((err: unknown) => {
+      throw restoreError(err) as Error;
+    });
+  const value = jsonToConvex(JSON.parse(raw));
+  checkReturn(r.returns, value, path);
+  return value;
+}
+
+/** Run any function by path, as the scheduler does. */
+async function runAny(root: Root, path: FunctionPath, args: Record<string, any>) {
+  const { func } = await resolve(path, 'any');
+  if (func.isQuery) return runQuery(root, path, args);
+  if (func.isMutation) return runMutation(root, path, args);
+  return runAction(root, path, args);
+}
+
+/** Run an HTTP action (a route's handler from convex/http.ts) for a request. */
+export async function runHttp(root: Root, handler: (ctx: any, req: Request) => Promise<Response>, req: Request): Promise<Response> {
+  const e = exec(root, 'http', '', null);
+  const h = httpActionGeneric((ctx: any, request: Request) => handler({ ...ctx, auth: authFor(e) }, request));
+  return await als.run(e, () => (h as any).invokeHttpAction(req));
+}
+
+/* ---------------------------------------------------------------- scheduler */
+
+async function schedule(e: Exec, a: any): Promise<string> {
+  const path = pathFromAddress(e, a);
+  const doc = { name: path.udfPath, component: path.component, args: [jsonToConvex(a.args)], scheduledTime: a.ts * 1000, state: { kind: 'pending' } };
+  const t = tableFor('', '_scheduled_functions');
+  const id = newId(t.number);
+  const write = async (tx: Tx) => {
+    await tx.unsafe(`insert into ${D()} (id, tbl, creation_time, doc) values ($1, $2, $3, $4::text::jsonb)`, [id, t.key, creationTime(), JSON.stringify(convexToJson(doc as never))]);
+  };
+  if (e.tx && e.kind === 'mutation') {
+    await write(e.tx);
+    e.jobs.push(id);
+  } else {
+    await cfg().sql.begin((tx) => write(tx as Tx));
+    e.root.background.push(runJob(id));
+  }
+  return id;
+}
+
+async function setJob(id: string, state: Record<string, unknown>) {
+  await cfg().sql.unsafe(`update ${D()} set doc = jsonb_set(doc, '{state}', $2::text::jsonb) where id = $1`, [id, JSON.stringify(state)]);
+}
+
+/** Run a scheduled job once it is due. Jobs run without a user, as in Convex. */
+export async function runJob(id: string): Promise<void> {
+  const rows = (await cfg().sql.unsafe(`select doc from ${D()} where id = $1`, [id])) as unknown as { doc: any }[];
+  const job = rows[0]?.doc;
+  if (!job || job.state?.kind !== 'pending') return;
+  const wait = job.scheduledTime - Date.now();
+  if (wait > 0) {
+    if (wait > 25_000) return; // left for the sweeper
+    await new Promise((res) => setTimeout(res, wait));
+  }
+  const claimed = (await cfg().sql.unsafe(
+    `update ${D()} set doc = jsonb_set(doc, '{state}', '{"kind":"inProgress"}') where id = $1 and doc->'state'->>'kind' = 'pending' returning id`,
+    [id],
+  )) as unknown as unknown[];
+  if (!claimed.length) return;
+  const root = newRoot(null);
+  try {
+    await runAny(root, { component: job.component ?? '', udfPath: job.name }, jsonToConvex(job.args[0]) as Record<string, any>);
+    await setJob(id, { kind: 'success' });
+  } catch (err) {
+    console.error(`Scheduled function ${job.name} failed`, err);
+    await setJob(id, { kind: 'failed', error: String((err as Error)?.message ?? err).slice(0, 500) });
+  }
+  await Promise.allSettled(root.background);
+}
+
+/** Run every job that is due (for a periodic sweep). */
+export async function runDueJobs(limit = 20): Promise<number> {
+  const rows = (await cfg().sql.unsafe(
+    `select id from ${D()} where tbl = '_scheduled_functions' and doc->'state'->>'kind' = 'pending' and (doc->>'scheduledTime')::float8 <= $1 order by creation_time limit ${limit}`,
+    [Date.now()],
+  )) as unknown as { id: string }[];
+  await Promise.allSettled(rows.map((r) => runJob(r.id)));
+  return rows.length;
+}
+
+/* ---------------------------------------------------------------- syscalls */
+
+function syscall(op: string, json: string): string {
+  const e = current();
+  const a = JSON.parse(json);
+  switch (op) {
+    case '1.0/queryStream': {
+      const id = e.nextStream++;
+      e.streams.set(id, openStream(e, a.query));
+      return JSON.stringify({ queryId: id });
+    }
+    case '1.0/queryCleanup':
+      e.streams.delete(a.queryId);
+      return JSON.stringify({});
+    case '1.0/db/normalizeId': {
+      const t = tableByNumber(tableNumberOf(a.idString));
+      let want: TableInfo | null = null;
+      try {
+        want = tableFor(e.component, a.table);
+      } catch {
+        want = null;
+      }
+      return JSON.stringify({ id: t && want && t.key === want.key ? a.idString : null });
+    }
+    case '1.0/getSnapshotTs':
+      return JSON.stringify(convexToJson(BigInt(Date.now()) * 1_000_000n));
+    default:
+      throw new Error(`Unsupported syscall ${op}`);
+  }
+}
+
+async function asyncSyscall(op: string, json: string): Promise<string> {
+  const e = current();
+  const a = JSON.parse(json);
+  const out = (v: unknown) => JSON.stringify(convexToJson(v as never));
+  switch (op) {
+    case '1.0/get': {
+      const t = tableOfId(e, a.id, a.table);
+      const row = await readRow(e, a.id);
+      if (!row || row.tbl !== t.key) return out(null);
+      const doc = toDoc(row);
+      await noteDocRead(e, t, doc);
+      return out(doc);
+    }
+    case '1.0/queryStreamNext': {
+      const s = e.streams.get(a.queryId);
+      if (!s) throw new Error('Unknown query');
+      const value = await streamNext(e, s);
+      return out(value === null ? { value: null, done: true } : { value, done: false });
+    }
+    case '1.0/queryPage':
+      return out(await queryPage(e, a));
+    case '1.0/count': {
+      const t = tableFor(e.component, a.table);
+      const rows = (await (e.tx ?? cfg().sql).unsafe(`select count(*)::int as n from ${D()} where tbl = $1`, [t.key])) as unknown as { n: number }[];
+      addTo(e.root.reads, 'global', t.key);
+      return JSON.stringify(rows[0].n);
+    }
+    case '1.0/insert': {
+      const tx = needTx(e);
+      const t = tableFor(e.component, a.table);
+      const fields = systemFree(jsonToConvex(a.value) as Record<string, any>);
+      check(t, fields);
+      const id = newId(t.number);
+      await tx.unsafe(`insert into ${D()} (id, tbl, creation_time, doc) values ($1, $2, $3, $4::text::jsonb)`, [id, t.key, creationTime(), JSON.stringify(convexToJson(fields as never))]);
+      await noteWrite(e, t, { ...fields, _id: id });
+      return JSON.stringify({ _id: id });
+    }
+    case '1.0/shallowMerge':
+    case '1.0/replace': {
+      const tx = needTx(e);
+      const t = tableOfId(e, a.id, a.table);
+      const row = await readRow(e, a.id);
+      if (!row || row.tbl !== t.key) throw new Error(`${op === '1.0/replace' ? 'Replace' : 'Patch'} on non-existent document with ID "${a.id}"`);
+      const before = toDoc(row);
+      const incoming = a.value as Record<string, any>;
+      for (const k of ['_id', '_creationTime']) {
+        if (incoming[k] !== undefined && JSON.stringify(incoming[k]) !== JSON.stringify(convexToJson(before[k] as never))) throw new Error(`Provided \`${k}\` does not match the document`);
+        delete incoming[k];
+      }
+      const next: Record<string, any> = op === '1.0/replace' ? {} : systemFree(before);
+      for (const [k, v] of Object.entries(incoming)) {
+        const val = decodeValue(v);
+        if (val === undefined) delete next[k];
+        else next[k] = val;
+      }
+      check(t, next);
+      await tx.unsafe(`update ${D()} set doc = $2::text::jsonb where id = $1`, [a.id, JSON.stringify(convexToJson(next as never))]);
+      await noteWrite(e, t, before, { ...next, _id: a.id });
+      return JSON.stringify({});
+    }
+    case '1.0/remove': {
+      const tx = needTx(e);
+      const t = tableOfId(e, a.id, a.table);
+      const row = await readRow(e, a.id);
+      if (!row || row.tbl !== t.key) throw new Error('Delete on non-existent doc');
+      await tx.unsafe(`delete from ${D()} where id = $1`, [a.id]);
+      await noteWrite(e, t, toDoc(row));
+      return JSON.stringify({});
+    }
+    case '1.0/runUdf': {
+      const path = pathFromAddress(e, a);
+      const args = jsonToConvex(a.args) as Record<string, any>;
+      if (a.udfType === 'mutation') return out(await runMutation(e.root, path, args, e));
+      return out(await runQuery(e.root, path, args, e));
+    }
+    case '1.0/actions/query':
+      return out(await runQuery(e.root, pathFromAddress(e, a), jsonToConvex(a.args) as Record<string, any>));
+    case '1.0/actions/mutation':
+      return out(await runMutation(e.root, pathFromAddress(e, a), jsonToConvex(a.args) as Record<string, any>));
+    case '1.0/actions/action':
+      return out(await runAction(e.root, pathFromAddress(e, a), jsonToConvex(a.args) as Record<string, any>));
+    case '1.0/schedule':
+    case '1.0/actions/schedule':
+      return out(await schedule(e, a));
+    case '1.0/cancel_job':
+    case '1.0/actions/cancel_job':
+      await setJob(a.id, { kind: 'canceled' });
+      return out({});
+    case '1.0/createFunctionHandle': {
+      const p = pathFromAddress(e, a);
+      return out(`function://${p.component};${p.udfPath}`);
+    }
+    case '1.0/storageGenerateUploadUrl': {
+      const s = cfg().storage;
+      if (!s) throw new Error('File storage is not configured');
+      return out(await s.uploadUrl());
+    }
+    case '1.0/storageGetUrl': {
+      const row = await readRow(e, a.storageId);
+      const s = cfg().storage;
+      if (!row || row.tbl !== '_storage' || !s) return out(null);
+      return out(s.publicUrl(String((row.doc as any).path)));
+    }
+    case '1.0/storageGetMetadata': {
+      const row = await readRow(e, a.storageId);
+      if (!row || row.tbl !== '_storage') return out(null);
+      const d = row.doc as any;
+      return out({ storageId: row.id, sha256: d.sha256, size: d.size, contentType: d.contentType ?? null });
+    }
+    case '1.0/storageDelete': {
+      const row = await readRow(e, a.storageId);
+      if (!row || row.tbl !== '_storage') return out({});
+      const path = String((row.doc as any).path);
+      if (e.tx && e.kind === 'mutation') {
+        await e.tx.unsafe(`delete from ${D()} where id = $1`, [a.storageId]);
+        e.storageRemovals.push(path);
+      } else {
+        await cfg().sql.unsafe(`delete from ${D()} where id = $1`, [a.storageId]);
+        await cfg().storage?.remove(path);
+      }
+      return out({});
+    }
+    case '1.0/getFunctionMetadata':
+      return out({ name: 'unknown', componentPath: e.component });
+    case '1.0/getRequestMetadata':
+      return out({ ip: null, userAgent: null, requestId: randomUUID(), scheduledFunctionId: null, authToken: null });
+    case '1.0/getDeploymentMetadata':
+      return out({ name: 'atlas', region: 'ap-south-1', class: 's16' });
+    case '1.0/auditLog':
+      return out(null);
+    default:
+      throw new Error(`Unsupported async syscall ${op}`);
+  }
+}
+
+function installGlobal() {
+  (globalThis as any).Convex = {
+    syscall,
+    asyncSyscall,
+    jsSyscall: async (op: string) => {
+      throw new Error(`Unsupported js syscall ${op}`);
+    },
+  };
+}
+
+/** Insert a `_storage` row for an uploaded file (used by the upload endpoint). */
+export async function recordUpload(meta: { path: string; size: number; sha256: string; contentType: string | null }): Promise<string> {
+  const t = tableFor('', '_storage');
+  const id = newId(t.number);
+  await cfg().sql.unsafe(`insert into ${D()} (id, tbl, creation_time, doc) values ($1, '_storage', $2, $3::text::jsonb)`, [id, creationTime(), JSON.stringify(meta)]);
+  return id;
+}
+
+export { makeFunctionReference };

@@ -1,0 +1,50 @@
+// Every module of Convex functions the engine can run, by the path Convex names it with.
+// Generated from convex/*.ts; tests/engine-modules.test.ts fails if this list drifts.
+type Loader = () => Promise<Record<string, unknown>>;
+
+export const appModules: Record<string, Loader> = {
+  agentApi: () => import('../convex/agentApi'),
+  agentLimits: () => import('../convex/agentLimits'),
+  agentLive: () => import('../convex/agentLive'),
+  agents: () => import('../convex/agents'),
+  boards: () => import('../convex/boards'),
+  channels: () => import('../convex/channels'),
+  docs: () => import('../convex/docs'),
+  docsNode: () => import('../convex/docsNode'),
+  history: () => import('../convex/history'),
+  historyWeb: () => import('../convex/historyWeb'),
+  http: () => import('../convex/http'),
+  importer: () => import('../convex/importer'),
+  inbox: () => import('../convex/inbox'),
+  issues: () => import('../convex/issues'),
+  keys: () => import('../convex/keys'),
+  linkPreview: () => import('../convex/linkPreview'),
+  members: () => import('../convex/members'),
+  messages: () => import('../convex/messages'),
+  presence: () => import('../convex/presence'),
+  projects: () => import('../convex/projects'),
+  prosemirror: () => import('../convex/prosemirror'),
+  rooms: () => import('../convex/rooms'),
+  runs: () => import('../convex/runs'),
+  search: () => import('../convex/search'),
+  users: () => import('../convex/users'),
+  workspaces: () => import('../convex/workspaces'),
+};
+
+export const componentModules: Record<string, Record<string, Loader>> = {
+  rateLimiter: { lib: () => import('../node_modules/@convex-dev/rate-limiter/dist/component/lib.js') },
+  prosemirrorSync: { lib: () => import('../node_modules/@convex-dev/prosemirror-sync/dist/component/lib.js') },
+};
+
+/** The loader map the engine takes: one function per component path. */
+export function moduleLoaders() {
+  const out: Record<string, (path: string) => Promise<Record<string, unknown>>> = {};
+  for (const [component, mods] of Object.entries({ '': appModules, ...componentModules })) {
+    out[component] = async (path) => {
+      const load = mods[path];
+      if (!load) throw new Error(`No module "${path}"${component ? ` in component ${component}` : ''}`);
+      return await load();
+    };
+  }
+  return out;
+}

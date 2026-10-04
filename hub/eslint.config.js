@@ -31,7 +31,7 @@ export default defineConfig([
         ...globals.node,
       },
       parserOptions: {
-        project: ['./tsconfig.node.json', './tsconfig.app.json'],
+        project: ['./tsconfig.node.json', './tsconfig.app.json', './tsconfig.server.json'],
       },
     },
     plugins: {

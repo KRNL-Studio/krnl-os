@@ -1,13 +1,13 @@
 # Connect this Windows machine to Atlas. Agents in Atlas then run here through
 # Claude Code and Codex, signed in with your own subscriptions.
 #
-#   & ([scriptblock]::Create((irm <atlas>/agent/setup.ps1))) <atlas> <convex site> <code>
+#   & ([scriptblock]::Create((irm <atlas>/agent/setup.ps1))) <atlas> <atlas api> <code>
 #
 # Agents -> Connect a device in Atlas shows the command with all three filled in.
 param([string]$Web, [string]$Site, [string]$Code)
 $ErrorActionPreference = 'Stop'
 
-if (-not $Web -or -not $Site -or -not $Code) { throw 'usage: setup.ps1 <atlas url> <convex site url> <code>' }
+if (-not $Web -or -not $Site -or -not $Code) { throw 'usage: setup.ps1 <atlas url> <atlas api url> <code>' }
 $node = (Get-Command node -ErrorAction SilentlyContinue).Source
 if (-not $node) { throw 'Atlas needs Node 18+. Install it from https://nodejs.org and run this again.' }
 if ([int](& $node -p 'process.versions.node.split(".")[0]') -lt 18) { throw "Node $(& $node -v) is too old; Atlas needs 18+." }
@@ -17,12 +17,8 @@ New-Item -ItemType Directory -Force -Path $dir | Out-Null
 foreach ($f in 'atlas-runner.mjs', 'atlas-live.mjs', 'atlas-feed.mjs', 'atlas-watch.mjs', 'atlas-mcp.mjs', 'atlas-history.mjs', 'atlas-history-label.mjs') {
   Invoke-WebRequest -UseBasicParsing -Uri "$Web/agent/$f" -OutFile (Join-Path $dir $f)
 }
-# The Convex client makes the runner and board feed live instead of polling.
-if (Get-Command npm -ErrorAction SilentlyContinue) {
-  $pkg = Join-Path $dir 'package.json'
-  if (-not (Test-Path $pkg)) { '{ "private": true, "type": "module" }' | Set-Content -Encoding utf8 $pkg }
-  npm install --prefix $dir --no-audit --no-fund --silent convex@^1.44.0 *> $null
-}
+# Live updates need nothing installed: atlas-live.mjs speaks Realtime over Node's own WebSocket.
+Remove-Item -Recurse -Force (Join-Path $dir 'node_modules') -ErrorAction SilentlyContinue
 $runner = Join-Path $dir 'atlas-runner.mjs'
 $mcp = Join-Path $dir 'atlas-mcp.mjs'
 

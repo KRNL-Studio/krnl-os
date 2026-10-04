@@ -1,5 +1,6 @@
-// Ship to production in the right order: the Convex backend first (the site may call a
-// function that is new), then the site. `npm run deploy:dev` pushes only to your dev deployment.
+// Ship to production in the right order: the database's tables and indexes first (the
+// new code may read an index that is new), then the site and its API.
+//   ATLAS_DATABASE_URL=... npm run deploy      (vault: Atlas → ATLAS_DATABASE_URL)
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 
@@ -8,18 +9,15 @@ if (!existsSync('.vercel/project.json')) {
   console.error('This folder is not linked to the Vercel project. Run: vercel link --project atlas --scope rohit-krnl');
   process.exit(1);
 }
-
-const env = { ...process.env, VERCEL_PROJECT_PRODUCTION_URL: process.env.VERCEL_PROJECT_PRODUCTION_URL || 'atlas.krnl.studio' };
-// Always target production, whatever dev deployment .env.local points at (unless a deploy key is set).
-if (!env.CONVEX_DEPLOY_KEY) env.CONVEX_DEPLOYMENT = process.env.ATLAS_CONVEX_PROD || 'prod:disciplined-chipmunk-840';
 const run = (cmd, args) => {
   console.log(`\n> ${cmd} ${args.join(' ')}`);
-  const r = spawnSync(cmd, args, { stdio: 'inherit', env, shell: process.platform === 'win32' });
+  const r = spawnSync(cmd, args, { stdio: 'inherit', shell: process.platform === 'win32' });
   if (r.status !== 0) {
     console.error(`\n${cmd} failed; nothing further was deployed.`);
     process.exit(r.status ?? 1);
   }
 };
 
-run('npx', ['convex', 'deploy', '--yes']);
+if (process.env.ATLAS_DATABASE_URL) run('npx', ['tsx', 'scripts/migrate-db.ts']);
+else console.warn('ATLAS_DATABASE_URL is not set: skipping the database migration (fine if the schema did not change).');
 run('npx', ['vercel', 'deploy', '--prod', '--yes']);

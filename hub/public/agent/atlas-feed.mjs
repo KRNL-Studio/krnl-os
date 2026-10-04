@@ -10,7 +10,7 @@
  * subscription only when one is posted. Only one feed runs per project per device (a pid
  * file); starting a second just exits. atlas-watch.mjs starts it when it is not running.
  *
- * Without the Convex client installed (see atlas-live.mjs) it polls every 60 s instead.
+ * Where live updates are unavailable (see atlas-live.mjs) it polls every 60 s instead.
  */
 import fs from 'node:fs';
 import os from 'node:os';

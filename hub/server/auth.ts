@@ -1,0 +1,52 @@
+// Who is calling: a WorkOS AuthKit access token, verified against WorkOS's keys.
+//
+// The identity has the shape Convex gave functions, so `users.tokenIdentifier`
+// ("<issuer>|<subject>") matches the rows made while Atlas ran on Convex.
+import { createRemoteJWKSet, jwtVerify, type JWTPayload } from 'jose';
+import type { Identity } from './engine/runtime';
+
+const clientIds = () =>
+  (process.env.WORKOS_CLIENT_ID ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+const jwks = new Map<string, ReturnType<typeof createRemoteJWKSet>>();
+const keysFor = (clientId: string) => {
+  let k = jwks.get(clientId);
+  if (!k) jwks.set(clientId, (k = createRemoteJWKSet(new URL(`https://api.workos.com/sso/jwks/${clientId}`))));
+  return k;
+};
+
+function identityOf(p: JWTPayload): Identity {
+  const claim = (k: string) => (typeof p[k] === 'string' ? p[k] : undefined);
+  return {
+    tokenIdentifier: `${p.iss}|${p.sub}`,
+    subject: String(p.sub),
+    issuer: String(p.iss),
+    email: claim('email'),
+    name: claim('name'),
+    givenName: claim('given_name'),
+    familyName: claim('family_name'),
+    pictureUrl: claim('picture'),
+  };
+}
+
+/** The caller's identity from `Authorization: Bearer <token>`, or null when there is none. Throws on a bad token. */
+export async function identify(req: Request): Promise<Identity | null> {
+  const token = /^Bearer\s+(\S+)$/i.exec(req.headers.get('authorization') ?? '')?.[1];
+  if (!token) return null;
+  let lastError: unknown = null;
+  for (const clientId of clientIds()) {
+    for (const opts of [{ issuer: `https://api.workos.com/user_management/${clientId}` }, { issuer: 'https://api.workos.com/', audience: clientId }]) {
+      try {
+        const { payload } = await jwtVerify(token, keysFor(clientId), { ...opts, algorithms: ['RS256'] });
+        if (!payload.sub) throw new Error('Token has no subject');
+        return identityOf(payload);
+      } catch (e) {
+        lastError = e;
+      }
+    }
+  }
+  throw Object.assign(new Error('Invalid or expired sign-in'), { status: 401, cause: lastError });
+}

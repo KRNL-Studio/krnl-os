@@ -8,7 +8,7 @@
  * call to the hub's agent API (POST <url>/api/agent).
  *
  * Configure with environment variables, or ~/.atlas/agent.json:
- *   ATLAS_URL    the deployment's site URL, e.g. https://happy-otter-123.convex.site
+ *   ATLAS_URL    Atlas's address, e.g. https://atlas.krnl.studio
  *   ATLAS_KEY    a key from Settings → Agents
  *   ATLAS_AGENT  who this is, e.g. claude-code@macbook
  *
