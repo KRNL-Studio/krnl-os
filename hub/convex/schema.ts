@@ -100,6 +100,8 @@ export default defineSchema({
   })
     .index('by_workspaceId_and_kind', ['workspaceId', 'kind'])
     .index('by_workspaceId_and_name', ['workspaceId', 'name'])
+    // The agents that run on one device key (its own agents and the named agents they host).
+    .index('by_agentKeyId', ['agent.keyId'])
     .index('by_userId_and_workspaceId', ['userId', 'workspaceId']),
 
   /* What a member can reach. One row per room: projectId absent means the whole
@@ -158,6 +160,8 @@ export default defineSchema({
     createdAt: v.optional(v.number()), // when it was really said, for imported history
   })
     .index('by_channelId_and_parentId', ['channelId', 'parentId'])
+    // Every index ends in _creationTime, so this reads "messages in a channel since t" with a range, not a scan.
+    .index('by_channelId', ['channelId'])
     .index('by_parentId', ['parentId'])
     .searchIndex('search_body', { searchField: 'body', filterFields: ['workspaceId'] }),
 
@@ -272,6 +276,8 @@ export default defineSchema({
     expiresAt: v.number(),
   })
     .index('by_workspaceId_and_status', ['workspaceId', 'status'])
+    // A runner asks only for its own device's cancelled runs.
+    .index('by_workspaceId_and_status_and_device', ['workspaceId', 'status', 'device'])
     .index('by_agentId_and_status', ['agentId', 'status'])
     .index('by_issueId', ['issueId']),
 
