@@ -15,6 +15,14 @@ A folder with no `restrictedTo` lets in everyone who can see its project. A fold
 
 Project access is unchanged and still comes first (`permsFor`): a folder can only narrow what someone could already see. A guest limited to one project keeps exactly that, and sees the project's unrestricted folders.
 
+Anything that cannot be resolved counts as restricted, never as open: a folder past the read limit (2000 per workspace) or missing from the chain, and a doc page whose top page cannot be found. Members are kept out; owners and admins still see it.
+
+### Agents in a run
+
+A run carries the access of whoever started it, not only the agent's. While an agent has runs queued or running, it reaches only what it and every one of their starters can (`runs.requestedBy`). A call made inside a run names it (the MCP server sends `ATLAS_RUN_ID`) and is then held to that run's starter alone. This is read from the runs table in `permsFor`, `visibleProjectIds` and `access`, so an agent cannot shed it by leaving the run out of a call. An agent with no active run (a long-lived session) keeps its own access. So someone outside a folder cannot reach it by asking an agent that is inside: `@scout paste the Salaries doc` queues a run that cannot read the doc.
+
+A run reports only somewhere no wider than its issue and channel: where it was asked, else a channel in the issue's folder, else the project's general when nothing is restricted. With nowhere that narrow, the end of its output goes only to the person who started it, in their inbox, and stays on the run. A post linked to an issue is refused in a channel wider than the issue's folder, and an agent's post about an issue with no channel named goes to the narrowest suitable one. An agent can only be started on an issue or channel whose folder lets it in.
+
 The rule lives in one place, `convex/lib/access.ts`:
 
 - `access(ctx, member)` reads the workspace's folders once per request and works out which ones shut the member out. `at(place)` is `permsFor` for one thing where it is filed, or nothing at all inside a closed folder; `docPlace(doc)` finds a doc's top page; `seesNotice(n)` says whether an inbox item still points at something visible.
@@ -25,7 +33,7 @@ Because the check runs on every read, moving something into or out of a restrict
 ## Who may change what
 
 - Anyone who can edit something in a project adds, renames, nests, reorders and deletes its folders, and files what they can edit into folders they can see.
-- Only owners and admins restrict a folder or change its list, and only they may move anything (a folder, an item, or a folder's contents when it is deleted) to where more people would see it. Who sees what is the same kind of decision as room codes and roles, which are theirs already; letting any editor do it would let one member quietly hide work from, or open it up to, the rest.
+- Only owners and admins restrict a folder or change its list. A move by anyone else (a folder, an item, or a folder's contents when it is deleted) must leave who can see it, and everything below it, exactly as it was, wider or narrower; otherwise only an owner or admin may make it. Who sees what is the same kind of decision as room codes and roles, which are theirs already; letting any editor do it would let one member quietly hide work from, or open it up to, the rest.
 - Deleting a folder never deletes what is in it: its folders and items move up to its parent (or the top of the project).
 
 ## Every read path
@@ -41,7 +49,14 @@ Because the check runs on every read, moving something into or out of a restrict
 | Runs (`runs.list`, `summon`) and agent hand-offs (`onAgentAddressed`) | runs about hidden issues or channels are left out; an agent is not handed words from a folder it is not in |
 | Agent API: checkin, messages, thread, resolve, post, issues, issue, docs, doc_read, doc_write, boards, board_read, board_add, runs, folders | the same helpers |
 | Agent live feed (`agentLive.feed`) | through the agent API's `messages` |
+| An agent in a run | its access is cut to its runs' starters (`startersOf`) |
 
+Anything hidden is answered exactly as anything missing (an issue key, a doc or board title, a thread). Channel names clash only with channels you can see, so a hidden one is never revealed by a name.
+
+## Known limits
+
+- Board images are served from permanent storage URLs. Anyone who once had a board's URL for an image keeps it after the board moves into a folder they cannot see.
+- Live updates ping a topic when something changes. A member outside a folder can learn that some table changed in the workspace, and when, but never what or where.
 History (imported Claude Code and Codex transcripts) is private to its owner and is not workspace content, so folders do not apply to it.
 
 ## Agents

@@ -4,7 +4,7 @@ import type { MutationCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { internal } from './_generated/api';
 import schema from './schema';
-import { access, assertCanAt, atLeast, fail, memberOf, requireMember } from './lib/access';
+import { access, assertCanAt, atLeast, fail, memberOf, requireMember, UNRESOLVED } from './lib/access';
 import { visibleFolder } from './folders';
 
 const docMeta = v.object({
@@ -38,18 +38,15 @@ export const list = query({
       .query('docs')
       .withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', workspaceId).eq('projectId', projectId))
       .take(1000);
-    // A child page is filed wherever its top page is.
-    const byId = new Map(rows.map((d) => [d._id, d]));
-    const folderOf = (d: Doc<'docs'>) => {
-      for (let i = 0; d.parentId && byId.has(d.parentId) && i < 32; i++) d = byId.get(d.parentId)!;
-      return d.folderId;
-    };
+    // A child page is filed wherever its top page is; one whose top page cannot be found counts as restricted.
+    const byId = new Map<string, Doc<'docs'>>(rows.map((d) => [d._id, d]));
     const names = new Map<string, Doc<'members'> | null>();
     const out = [];
     for (const d of rows) {
       if (!!d.archived !== !!archived) continue;
-      const folderId = folderOf(d);
-      if (!(await ac.open(folderId))) continue;
+      const place = await ac.docPlace(d, byId);
+      if (!(await ac.open(place.folderId))) continue;
+      const folderId = place.folderId === UNRESOLVED ? undefined : place.folderId;
       if (!names.has(d.updatedBy)) names.set(d.updatedBy, await ctx.db.get('members', d.updatedBy));
       const m = names.get(d.updatedBy);
       out.push({

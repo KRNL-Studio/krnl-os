@@ -5,10 +5,11 @@
  * Who may do what:
  * - anyone who can edit something in the project adds, renames, nests, reorders and deletes
  *   folders, and files what they can edit into the folders they can see;
- * - only owners and admins restrict a folder, or move anything (a folder's contents included,
- *   when it is deleted) to where more people would see it. Choosing who sees what is the same
- *   kind of decision as room codes and roles, which are theirs too; letting anyone with edit
- *   access do it would let one member quietly hide work from, or open it up to, the rest.
+ * - only owners and admins restrict a folder, or make any move that changes who can see
+ *   something (a folder, an item, or a deleted folder's contents, and everything below them),
+ *   wider or narrower. Choosing who sees what is the same kind of decision as room codes and
+ *   roles, which are theirs too; letting anyone with edit access do it would let one member
+ *   quietly hide work from, or open it up to, the rest.
  *
  * The access rule itself is in lib/access.ts (`access`).
  */
@@ -17,13 +18,28 @@ import { mutation, query } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import schema from './schema';
-import { access, audienceOf, fail, wider, isAdmin, requireMember, memberOf, widens, type Access, type Feature, type Perms } from './lib/access';
+import {
+  access,
+  audienceChanges,
+  audienceOf,
+  fail,
+  foldersOf,
+  isAdmin,
+  memberOf,
+  requireMember,
+  sameAudience,
+  widens,
+  type Access,
+  type Feature,
+  type Perms,
+} from './lib/access';
 
 export const itemKind = v.union(v.literal('channel'), v.literal('issue'), v.literal('doc'), v.literal('board'));
 export type ItemKind = 'channel' | 'issue' | 'doc' | 'board';
 export const FEATURE_OF: Record<ItemKind, Feature> = { channel: 'chat', issue: 'issues', doc: 'docs', board: 'boards' };
 
 const MAX_DEPTH = 20;
+const ASK_AN_ADMIN = 'That would change who can see it, which only an owner or admin can do. Ask an admin.';
 
 /** Anyone who can edit something in a project can organise its folders. */
 export const canOrganise = (p: Perms) => p.chat === 'edit' || p.issues === 'edit' || p.docs === 'edit' || p.boards === 'edit';
@@ -118,11 +134,8 @@ export const move = mutation({
       const height = (id: Id<'folders'>): number => 1 + Math.max(0, ...[...all.values()].filter((c) => c.parentId === id).map((c) => height(c._id)));
       if (depthOf(all, to) + height(f._id) > MAX_DEPTH) fail('bad_request', 'Folders go twenty deep at most');
     }
-    if (to !== f.parentId && !isAdmin(me)) {
-      const moved = new Map(all).set(f._id, { ...f, parentId: to });
-      if (wider(audienceOf(all, f._id), audienceOf(moved, f._id))) {
-        fail('forbidden', 'Only an owner or admin can move a folder to where more people would see it');
-      }
+    if (to !== f.parentId && !isAdmin(me) && audienceChanges(all, new Map(all).set(f._id, { ...f, parentId: to }))) {
+      fail('forbidden', ASK_AN_ADMIN);
     }
     const list = siblings(all, f.projectId, to).filter((x) => x._id !== f._id);
     const at = before ? list.findIndex((x) => x._id === before) : -1;
@@ -165,8 +178,12 @@ export const remove = mutation({
   returns: v.object({ moved: v.number() }),
   handler: async (ctx, { folderId }) => {
     const { f, me, all } = await organisable(ctx, folderId);
-    if (!isAdmin(me) && widens(all, f._id, f.parentId)) {
-      fail('forbidden', 'Only an owner or admin can delete a restricted folder: what is in it would open up');
+    if (!isAdmin(me)) {
+      // Its contents take its parent's audience, and its folders hang from its parent.
+      const after = new Map(all);
+      after.delete(f._id);
+      for (const c of siblings(all, f.projectId, f._id)) after.set(c._id, { ...c, parentId: f.parentId });
+      if (!sameAudience(audienceOf(all, f._id), audienceOf(all, f.parentId)) || audienceChanges(all, after)) fail('forbidden', ASK_AN_ADMIN);
     }
     const up = f.parentId;
     let moved = 0;
@@ -192,6 +209,39 @@ export const remove = mutation({
   },
 });
 
+/** Where something about an issue or channel may be said: a channel no wider than any of the
+ *  folders given. The preferred channel, else one filed in one of those folders, else the
+ *  project's general (or its first channel); undefined when none is narrow enough. */
+export async function channelWithin(
+  ctx: QueryCtx,
+  workspaceId: Id<'workspaces'>,
+  projectId: Id<'projects'> | undefined,
+  folderIds: (Id<'folders'> | undefined)[],
+  preferred?: Id<'channels'>,
+) {
+  const all = await foldersOf(ctx, workspaceId);
+  const rows = await ctx.db
+    .query('channels')
+    .withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', workspaceId).eq('projectId', projectId))
+    .take(200);
+  const fits = (c: Doc<'channels'> | undefined) => !!c && folderIds.every((f) => !widens(all, f, c.folderId));
+  const candidates = [
+    rows.find((c) => c._id === preferred),
+    ...rows.filter((c) => c.folderId && folderIds.includes(c.folderId)),
+    rows.find((c) => c.name === 'general'),
+    rows[0],
+  ];
+  return candidates.find(fits)?._id;
+}
+
+/** Where a run reports when it ends: where it was asked, if that is no wider than its issue. */
+export async function reportChannel(ctx: QueryCtx, run: Doc<'runs'>) {
+  const issue = run.issueId ? await ctx.db.get('issues', run.issueId) : null;
+  const asked = run.channelId ? await ctx.db.get('channels', run.channelId) : null;
+  const projectId = asked ? asked.projectId : (issue?.projectId ?? run.projectId);
+  return await channelWithin(ctx, run.workspaceId, projectId, [issue?.folderId, asked?.folderId], asked?._id);
+}
+
 async function itemOf(ctx: QueryCtx, kind: ItemKind, id: string) {
   const table = ({ channel: 'channels', issue: 'issues', doc: 'docs', board: 'boards' } as const)[kind];
   const nid = ctx.db.normalizeId(table, id);
@@ -214,9 +264,8 @@ export async function fileItem(ctx: MutationCtx, me: Doc<'members'>, kind: ItemK
     if (!(await ac.can({ projectId: item.projectId, folderId }, feature, 'edit'))) fail('forbidden', `You need edit access to ${feature} here`);
   }
   if (folderId === item.folderId) return;
-  if (!isAdmin(me) && widens(await ac.folders(), item.folderId, folderId)) {
-    fail('forbidden', 'Only an owner or admin can move something to where more people would see it');
-  }
+  const all = await ac.folders();
+  if (!isAdmin(me) && !sameAudience(audienceOf(all, item.folderId), audienceOf(all, folderId))) fail('forbidden', ASK_AN_ADMIN);
   if (kind === 'channel') await ctx.db.patch('channels', item._id as Id<'channels'>, { folderId });
   else if (kind === 'issue') await ctx.db.patch('issues', item._id as Id<'issues'>, { folderId });
   else if (kind === 'doc') await ctx.db.patch('docs', item._id as Id<'docs'>, { folderId });

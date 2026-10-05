@@ -74,8 +74,59 @@ export function isAdmin(m: Doc<'members'>) {
   return m.role === 'owner' || m.role === 'admin';
 }
 
-/** Everything a member can do in a project (or, with no project, workspace-wide). */
+/* ------------------------------------------------------------------ agents in a run
+   A run carries the access of whoever started it, not only the agent's. While an agent has
+   runs queued or running, it reaches only what it and every one of their starters can; a call
+   that names its run (atlas-mcp.mjs sends ATLAS_RUN_ID) is held to that run's starter alone.
+   It is read from the runs table, so an agent cannot shed it by leaving the run out of a call.
+   An agent with no run (a long-lived session) keeps its own access. */
+
+const RUN_OF = new WeakMap<Doc<'members'>, Id<'runs'>>();
+const STARTERS = new WeakMap<Doc<'members'>, Promise<(Doc<'members'> | null)[]>>();
+
+/** The run this call says it belongs to. */
+export function inRun(m: Doc<'members'>, runId: Id<'runs'>) {
+  RUN_OF.set(m, runId);
+}
+
+/** Whoever started this agent's active runs (null: a starter who is gone, and can reach nothing). */
+export function startersOf(ctx: Ctx, m: Doc<'members'>): Promise<(Doc<'members'> | null)[]> {
+  if (m.kind !== 'agent') return Promise.resolve([]);
+  let out = STARTERS.get(m);
+  if (!out) {
+    out = (async () => {
+      const named = RUN_OF.get(m);
+      const one = named ? await ctx.db.get('runs', named) : null;
+      let runs: Doc<'runs'>[];
+      if (one && one.agentId === m._id) runs = [one];
+      else {
+        const now = Date.now();
+        const q = (status: 'queued' | 'running') =>
+          ctx.db.query('runs').withIndex('by_agentId_and_status', (x) => x.eq('agentId', m._id).eq('status', status)).take(50);
+        runs = [...(await q('queued')).filter((r) => r.expiresAt > now), ...(await q('running'))];
+      }
+      const starters = [];
+      for (const id of new Set(runs.map((r) => r.requestedBy))) {
+        if (id === m._id) continue;
+        const s = await ctx.db.get('members', id);
+        starters.push(s && s.workspaceId === m.workspaceId && !s.removed ? s : null);
+      }
+      return starters;
+    })();
+    STARTERS.set(m, out);
+  }
+  return out;
+}
+
+/** Everything a member can do in a project (or, with no project, workspace-wide). An agent in a
+ *  run gets no more than the run's starter could do. */
 export async function permsFor(ctx: Ctx, m: Doc<'members'>, projectId?: Id<'projects'>): Promise<Perms> {
+  let p = await ownPerms(ctx, m, projectId);
+  for (const s of await startersOf(ctx, m)) p = minPerms(p, s ? await ownPerms(ctx, s, projectId) : NONE);
+  return p;
+}
+
+async function ownPerms(ctx: Ctx, m: Doc<'members'>, projectId?: Id<'projects'>): Promise<Perms> {
   if (m.removed) return NONE;
   // An agent never gets more than its device key allows, whatever its grants say.
   if (m.agent?.keyId) {
@@ -105,6 +156,16 @@ async function grantedPerms(ctx: Ctx, m: Doc<'members'>, projectId?: Id<'project
 
 /** A member with no workspace-wide grant sees only the projects they were let into. */
 export async function visibleProjectIds(ctx: Ctx, m: Doc<'members'>): Promise<Set<Id<'projects'>> | 'all'> {
+  let out = await ownProjects(ctx, m);
+  for (const s of await startersOf(ctx, m)) {
+    const theirs = s ? await ownProjects(ctx, s) : new Set<Id<'projects'>>();
+    if (theirs === 'all') continue;
+    out = out === 'all' ? theirs : new Set([...out].filter((x) => theirs.has(x)));
+  }
+  return out;
+}
+
+async function ownProjects(ctx: Ctx, m: Doc<'members'>): Promise<Set<Id<'projects'>> | 'all'> {
   if (isAdmin(m)) return 'all';
   const rows = await ctx.db
     .query('grants')
@@ -142,18 +203,52 @@ export type Audience = 'all' | Set<Id<'members'>>;
 
 const MAX_DEPTH = 32;
 
-/** Who a folder lets in, before project access: 'all', or the members every restriction on the way up names. */
+/** Read at most this many folders per workspace; any beyond count as restricted. */
+export const FOLDER_LIMIT = 2000;
+/** Where a doc's top page could not be found. No folder has this id, so it counts as restricted. */
+export const UNRESOLVED = 'unresolved' as Id<'folders'>;
+
+/** Who a folder lets in, before project access: 'all', or the members every restriction on the way
+ *  up names. A folder (or a parent) that cannot be found lets in nobody but owners and admins. */
 export function audienceOf(folders: Map<Id<'folders'>, Doc<'folders'>>, folderId: Id<'folders'> | undefined): Audience {
   let out = 'all' as Audience;
-  let f = folderId ? folders.get(folderId) : undefined;
-  for (let i = 0; f && i < MAX_DEPTH; i++) {
+  for (let id = folderId, i = 0; id; i++) {
+    const f = folders.get(id);
+    if (!f || i >= MAX_DEPTH) return new Set();
     if (f.restrictedTo) {
       const named: Set<Id<'members'>> = new Set(f.restrictedTo);
       out = out === 'all' ? named : new Set([...out].filter((x) => named.has(x)));
     }
-    f = f.parentId ? folders.get(f.parentId) : undefined;
+    id = f.parentId;
   }
   return out;
+}
+
+export function sameAudience(a: Audience, b: Audience) {
+  if (a === 'all' || b === 'all') return a === b;
+  return a.size === b.size && [...a].every((x) => b.has(x));
+}
+
+/** Some folder in both trees lets in different people in `after` than in `before`. */
+export function audienceChanges(before: Map<Id<'folders'>, Doc<'folders'>>, after: Map<Id<'folders'>, Doc<'folders'>>) {
+  for (const id of after.keys()) if (before.has(id) && !sameAudience(audienceOf(before, id), audienceOf(after, id))) return true;
+  return false;
+}
+
+/** Whether a folder lets this member in, by its lists alone (no runs, no project access). */
+export function letsIn(folders: Map<Id<'folders'>, Doc<'folders'>>, folderId: Id<'folders'> | undefined, m: Doc<'members'>) {
+  if (!folderId || isAdmin(m)) return true;
+  const who = audienceOf(folders, folderId);
+  return who === 'all' || who.has(m._id);
+}
+
+/** Every folder in a workspace, by id, and whether there were more than could be read. */
+export async function foldersOf(ctx: Ctx, workspaceId: Id<'workspaces'>) {
+  const rows = await ctx.db
+    .query('folders')
+    .withIndex('by_workspaceId_and_projectId_and_order', (q) => q.eq('workspaceId', workspaceId))
+    .take(FOLDER_LIMIT);
+  return Object.assign(new Map(rows.map((f) => [f._id, f])), { truncated: rows.length === FOLDER_LIMIT });
 }
 
 /** `now` lets in someone `was` did not. */
@@ -182,8 +277,8 @@ export function folderPath(folders: Map<Id<'folders'>, Doc<'folders'>>, folderId
  *  workspace's folders are read once, however many things are checked. */
 export function access(ctx: Ctx, m: Doc<'members'>) {
   const perms = new Map<string, Promise<Perms>>();
-  let folders: Promise<Map<Id<'folders'>, Doc<'folders'>>> | null = null;
-  let closed: Promise<Set<Id<'folders'>>> | null = null;
+  let folders: ReturnType<typeof foldersOf> | null = null;
+  let closed: Promise<{ all: boolean; ids: Set<Id<'folders'>> }> | null = null;
   const a = {
     me: m,
     perms: (projectId?: Id<'projects'>) => {
@@ -192,42 +287,47 @@ export function access(ctx: Ctx, m: Doc<'members'>) {
       return perms.get(k)!;
     },
     /** Every folder in the workspace, by id. */
-    folders: () =>
-      (folders ??= ctx.db
-        .query('folders')
-        .withIndex('by_workspaceId_and_projectId_and_order', (q) => q.eq('workspaceId', m.workspaceId))
-        .take(2000)
-        .then((rows) => new Map(rows.map((f) => [f._id, f])))),
-    /** The folders that shut this member out, with everything below them. */
+    folders: () => (folders ??= foldersOf(ctx, m.workspaceId)),
+    /** The folders that shut this member out (or, in a run, its starter), with everything below
+     *  them. `all` when every one of them is an owner or admin, and no folder is closed. */
     closed: () =>
       (closed ??= (async () => {
-        const out = new Set<Id<'folders'>>();
-        if (isAdmin(m) && !m.removed) return out;
+        const ids = new Set<Id<'folders'>>();
+        const parties = [m, ...(await startersOf(ctx, m))];
+        if (parties.every((x) => x && isAdmin(x) && !x.removed)) return { all: true, ids };
         const all = await a.folders();
-        for (const f of all.values()) {
-          const who = audienceOf(all, f._id);
-          if (who !== 'all' && !who.has(m._id)) out.add(f._id);
-        }
-        return out;
+        for (const f of all.values()) if (parties.some((x) => !x || !letsIn(all, f._id, x))) ids.add(f._id);
+        return { all: false, ids };
       })()),
-    /** Whether a folder (none: the project itself) lets this member in. */
-    open: async (folderId?: Id<'folders'>) => !folderId || !(await a.closed()).has(folderId),
+    /** Whether anything at all could be hidden from this member, so lists can skip the checks when not. */
+    hidesAny: async () => {
+      const c = await a.closed();
+      return !c.all && (c.ids.size > 0 || (await a.folders()).truncated);
+    },
+    /** Whether a folder (none: the project itself) lets this member in. One that cannot be found does not. */
+    open: async (folderId?: Id<'folders'>) => {
+      if (!folderId) return true;
+      const c = await a.closed();
+      if (c.all) return true;
+      return (await a.folders()).has(folderId) && !c.ids.has(folderId);
+    },
     /** The perms for one thing where it is filed: none at all inside a folder that shuts them out. */
     at: async (place: Place): Promise<Perms> => ((await a.open(place.folderId)) ? await a.perms(place.projectId) : NONE),
     can: async (place: Place, feature: Feature, need: Level) => atLeast((await a.at(place))[feature], need),
-    /** Where a doc is: a child page is filed wherever its top page is. */
-    docPlace: async (doc: Doc<'docs'>): Promise<Place> => {
+    /** Where a doc is: a child page is filed wherever its top page is. A page whose top page
+     *  cannot be found is UNRESOLVED, which counts as restricted. `known` saves reads for a list. */
+    docPlace: async (doc: Doc<'docs'>, known?: Map<string, Doc<'docs'>>): Promise<Place> => {
       let top = doc;
-      for (let i = 0; top.parentId && i < MAX_DEPTH; i++) {
-        const parent = await ctx.db.get('docs', top.parentId);
-        if (!parent) break;
+      for (let i = 0; top.parentId; i++) {
+        const parent = i < MAX_DEPTH ? (known?.get(top.parentId) ?? (await ctx.db.get('docs', top.parentId))) : null;
+        if (!parent) return { projectId: doc.projectId, folderId: UNRESOLVED };
         top = parent;
       }
       return { projectId: doc.projectId, folderId: top.folderId };
     },
     /** Whether an inbox item still points at something this member can see. */
     seesNotice: async (n: Doc<'notifications'>) => {
-      if (!(await a.closed()).size) return true;
+      if (!(await a.hidesAny())) return true;
       if (n.issueId) {
         const i = await ctx.db.get('issues', n.issueId);
         if (i && !(await a.open(i.folderId))) return false;

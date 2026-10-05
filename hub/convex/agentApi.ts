@@ -11,7 +11,7 @@ import { v, ConvexError } from 'convex/values';
 import { internalMutation, internalQuery } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
-import { access, assertCanAt, atLeast, fail, folderPath, permsFor, visibleProjectIds, type Access } from './lib/access';
+import { access, assertCanAt, atLeast, fail, folderPath, inRun, visibleProjectIds, type Access } from './lib/access';
 import { keyFor } from './keys';
 import { limiter } from './agentLimits';
 import { post, removeMessage } from './messages';
@@ -20,7 +20,7 @@ import { createDoc } from './docs';
 import { keyOwner, searchHistory, searchLabels, sessionWindow } from './history';
 import { createBoard } from './boards';
 import { createChannel } from './channels';
-import { createFolder, fileItem, visibleFolder, type ItemKind } from './folders';
+import { channelWithin, createFolder, fileItem, visibleFolder, type ItemKind } from './folders';
 import { defaultChannel, finish, summon, TAIL_MAX } from './runs';
 import { mentionIds, plain } from './lib/mentions';
 import { pickColor, projectKey } from './lib/colors';
@@ -148,7 +148,14 @@ async function projectFor(ctx: Ctx, me: Doc<'members'>, ref: string | undefined,
   return (await ctx.db.get('projects', pid))!;
 }
 
+/** An issue this agent can see, by id or key. One it cannot see is answered exactly as one that does not exist. */
 async function issueFor(ctx: Ctx, me: Doc<'members'>, ref: string) {
+  const i = await findIssue(ctx, me, ref);
+  if (!i || !(await access(ctx, me).can(i, 'issues', 'view'))) fail('not_found', `No issue "${ref}". Use a key like VAL-12.`);
+  return i;
+}
+
+async function findIssue(ctx: Ctx, me: Doc<'members'>, ref: string) {
   const id = ctx.db.normalizeId('issues', ref);
   if (id) {
     const i = await ctx.db.get('issues', id);
@@ -163,7 +170,7 @@ async function issueFor(ctx: Ctx, me: Doc<'members'>, ref: string) {
       if (i) return i;
     }
   }
-  fail('not_found', `No issue "${ref}". Use a key like VAL-12.`);
+  return null;
 }
 
 async function memberFor(ctx: Ctx, me: Doc<'members'>, ref: string | undefined) {
@@ -362,6 +369,10 @@ function buildCards(a: Args) {
 async function boardFor(ctx: Ctx, me: Doc<'members'>, a: Args, need: 'view' | 'edit') {
   const ref = str(a, 'id') ?? str(a, 'name', 120) ?? fail('bad_request', 'Give a board id or name');
   const id = ctx.db.normalizeId('boards', ref);
+  const ac = access(ctx, me);
+  // One it cannot see is answered exactly as one that does not exist.
+  const sees = async (x: Doc<'boards'> | null): Promise<boolean> =>
+    !!x && x.workspaceId === me.workspaceId && !x.archived && (await ac.can(x, 'boards', 'view'));
   let b = id ? await ctx.db.get('boards', id) : null;
   if (!b) {
     const project = await projectFor(ctx, me, str(a, 'project'));
@@ -369,10 +380,10 @@ async function boardFor(ctx: Ctx, me: Doc<'members'>, a: Args, need: 'view' | 'e
       .query('boards')
       .withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', me.workspaceId).eq('projectId', project?._id))
       .take(500);
-    b = rows.find((x) => !x.archived && x.name.toLowerCase() === ref.toLowerCase()) ?? null;
+    b = (await filterAsync(rows, async (x) => x.name.toLowerCase() === ref.toLowerCase() && (await sees(x))))[0] ?? null;
   }
-  if (!b || b.workspaceId !== me.workspaceId || b.archived || !(await access(ctx, me).open(b.folderId))) fail('not_found', `No board "${ref}". atlas_boards lists them.`);
-  if (!atLeast((await permsFor(ctx, me, b.projectId))[`boards`], need)) fail(need === 'edit' ? 'forbidden' : 'not_found', need === 'edit' ? 'This agent cannot edit that board' : `No board "${ref}"`);
+  if (!b || !(await sees(b))) fail('not_found', `No board "${ref}". atlas_boards lists them.`);
+  if (need === 'edit' && !(await ac.can(b, 'boards', 'edit'))) fail('forbidden', 'This agent cannot edit that board');
   return b;
 }
 
@@ -438,16 +449,18 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const replyTo = str(a, 'reply_to');
     let channelId: Id<'channels'> | undefined;
     let parentId: Id<'messages'> | undefined;
+    const issue = str(a, 'issue') ? await issueFor(ctx, me, str(a, 'issue')!) : undefined;
+    const ac = access(ctx, me);
     if (replyTo) {
       const pid = ctx.db.normalizeId('messages', replyTo);
       const parent = pid ? await ctx.db.get('messages', pid) : null;
-      if (!parent || parent.workspaceId !== me.workspaceId) fail('not_found', 'No message to reply to');
+      const where = parent ? await ctx.db.get('channels', parent.channelId) : null;
+      if (!parent || parent.workspaceId !== me.workspaceId || !where || !(await ac.can(where, 'chat', 'view'))) fail('not_found', 'No message to reply to');
       channelId = parent.channelId;
       parentId = parent.parentId ?? parent._id;
     } else {
-      const project = await projectFor(ctx, me, str(a, 'project'), true);
+      const project = str(a, 'project') ? await projectFor(ctx, me, str(a, 'project'), true) : issue ? await ctx.db.get('projects', issue.projectId) ?? undefined : undefined;
       const channelName = str(a, 'channel', 60)?.replace(/^#/, '');
-      const ac = access(ctx, me);
       const rows = await filterAsync(
         await ctx.db
           .query('channels')
@@ -456,7 +469,12 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
         (c) => ac.open(c.folderId),
       );
       if (channelName && !rows.some((c) => c.name === channelName)) fail('not_found', `No channel #${channelName} here`);
-      channelId = (channelName ? rows.find((c) => c.name === channelName) : undefined)?._id ?? (await defaultChannel(ctx, me.workspaceId, project?._id));
+      if (channelName) channelId = rows.find((c) => c.name === channelName)?._id;
+      else if (issue) {
+        // About an issue: the narrowest suitable channel, never one wider than the issue's folder.
+        channelId = await channelWithin(ctx, me.workspaceId, project?._id, [issue.folderId]);
+        if (!channelId) fail('bad_request', 'That issue is in a folder with no channel of its own. Comment on the issue instead (atlas_issue_comment), or name a channel in its folder.');
+      } else channelId = await defaultChannel(ctx, me.workspaceId, project?._id);
       if (!channelId) fail('not_found', 'No channel to post in');
     }
     let body = await linkMentions(ctx, me, text);
@@ -467,8 +485,6 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     }
     const kindIn = str(a, 'kind', 20);
     const kind = kindIn === 'result' || kindIn === 'question' || kindIn === 'status' ? kindIn : 'note';
-    const issue = str(a, 'issue') ? await issueFor(ctx, me, str(a, 'issue')!) : undefined;
-    if (issue && !(await access(ctx, me).open(issue.folderId))) fail('not_found', 'No such issue');
     const id = await post(ctx, me, { channelId, body, parentId, kind, needsReply: a.needs_reply === true || kind === 'question', issueId: issue?._id });
     return { id, thread: parentId ?? id };
   },
@@ -573,7 +589,6 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   async issue(ctx, me, a) {
     const i = await issueFor(ctx, me, need(a, 'id'));
     const ac = access(ctx, me);
-    if (!(await ac.can(i, 'issues', 'view'))) fail('not_found', 'No such issue');
     const activity = await ctx.db.query('issueActivity').withIndex('by_issueId', (q) => q.eq('issueId', i._id)).take(200);
     return {
       ...(await issueOut(ctx, i, ac)),
@@ -673,15 +688,14 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       .query('docs')
       .withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', me.workspaceId).eq('projectId', project?._id))
       .take(500);
-    const byId = new Map(rows.map((d) => [d._id, d]));
+    const byId = new Map<string, Doc<'docs'>>(rows.map((d) => [d._id, d]));
     const folders = await ac.folders();
     const out = [];
     for (const d of rows) {
       if (d.archived) continue;
-      let top = d;
-      for (let i = 0; top.parentId && byId.has(top.parentId) && i < 32; i++) top = byId.get(top.parentId)!;
-      if (!(await ac.open(top.folderId)) || (want && top.folderId !== want._id)) continue;
-      out.push({ id: d._id, title: d.title, ...(top.folderId ? { folder: folderPath(folders, top.folderId) } : {}), updated: new Date(d.updatedAt).toISOString(), words: d.markdown.split(/\s+/).filter(Boolean).length });
+      const { folderId } = await ac.docPlace(d, byId);
+      if (!(await ac.open(folderId)) || (want && folderId !== want._id)) continue;
+      out.push({ id: d._id, title: d.title, ...(folderId ? { folder: folderPath(folders, folderId) } : {}), updated: new Date(d.updatedAt).toISOString(), words: d.markdown.split(/\s+/).filter(Boolean).length });
     }
     return out;
   },
@@ -737,7 +751,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const hidden = async (r: Doc<'runs'>) =>
       (r.issueId && !(await ac.open((await ctx.db.get('issues', r.issueId))?.folderId))) ||
       (r.channelId && !(await ac.open((await ctx.db.get('channels', r.channelId))?.folderId)));
-    const seen = (await ac.closed()).size ? await filterAsync(rows, async (r) => !(await hidden(r))) : rows;
+    const seen = (await ac.hidesAny()) ? await filterAsync(rows, async (r) => !(await hidden(r))) : rows;
     return Promise.all(
       seen
         .filter((r) => !to || r.agentId === to._id)
@@ -958,6 +972,8 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
 
 async function docFor(ctx: Ctx, me: Doc<'members'>, a: Args) {
   const ref = need(a, 'id');
+  const ac = access(ctx, me);
+  const sees = async (x: Doc<'docs'>) => x.workspaceId === me.workspaceId && atLeast((await ac.at(await ac.docPlace(x))).docs, 'view');
   const id = ctx.db.normalizeId('docs', ref);
   let d = id ? await ctx.db.get('docs', id) : null;
   if (!d) {
@@ -966,25 +982,31 @@ async function docFor(ctx: Ctx, me: Doc<'members'>, a: Args) {
       .query('docs')
       .withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', me.workspaceId).eq('projectId', project?._id))
       .take(500);
-    d = rows.find((x) => !x.archived && x.title.toLowerCase() === ref.toLowerCase()) ?? null;
+    d = (await filterAsync(rows, async (x) => !x.archived && x.title.toLowerCase() === ref.toLowerCase() && (await sees(x))))[0] ?? null;
   }
-  if (!d || d.workspaceId !== me.workspaceId) fail('not_found', `No doc "${ref}". atlas_docs lists them.`);
-  const ac = access(ctx, me);
-  if (!atLeast((await ac.at(await ac.docPlace(d))).docs, 'view')) fail('not_found', `No doc "${ref}"`);
+  // One it cannot see is answered exactly as one that does not exist.
+  if (!d || !(await sees(d))) fail('not_found', `No doc "${ref}". atlas_docs lists them.`);
   return d;
 }
 
-type CallArgs = { tokenHash: string; agent: string; action: string; args: unknown };
+type CallArgs = { tokenHash: string; agent: string; action: string; args: unknown; run?: string };
+
+/** A call made inside a run (the MCP server sends ATLAS_RUN_ID) is held to that run's starter. */
+function scope(ctx: QueryCtx, me: Doc<'members'>, run: string | undefined) {
+  const id = run ? ctx.db.normalizeId('runs', run) : null;
+  if (id) inRun(me, id);
+  return me;
+}
 
 /** The body of `call`, exported so tests can measure what one call reads and writes. */
-export async function handleCall(ctx: Ctx, { tokenHash, agent, action, args }: CallArgs) {
+export async function handleCall(ctx: Ctx, { tokenHash, agent, action, args, run }: CallArgs) {
   const fn = ACTIONS[action];
   if (!fn) fail('bad_request', `Unknown action "${action}". Known: ${Object.keys(ACTIONS).join(', ')}, doc_write`);
   const { ok, retryAfter } = await limiter.limit(ctx, action === 'runner_poll' ? 'runnerPoll' : 'agentWrite', { key: tokenHash });
   if (!ok) fail('rate_limited', `Too many calls; try again in ${Math.ceil((retryAfter ?? 1000) / 1000)}s`);
   const { me } = await agentFor(ctx, tokenHash, agent);
   if (action !== 'runner_poll' && action !== 'checkin') await setStatus(ctx, me, {});
-  return await fn(ctx, me, (args ?? {}) as Args);
+  return await fn(ctx, scope(ctx, me, run), (args ?? {}) as Args);
 }
 
 /** Actions that only read. They run as a query: no writes, no write conflicts, and nothing
@@ -998,34 +1020,34 @@ export async function feedMessages(ctx: QueryCtx, me: Doc<'members'>, a: { proje
 export const READ_ACTIONS = new Set(['messages', 'thread', 'issues', 'issue', 'projects', 'members', 'docs', 'doc_read', 'history_search', 'history_session', 'runs', 'boards', 'board_read', 'folders']);
 
 /** The body of `read`: null when the agent has not called before (then `call` creates it). */
-export async function handleRead(ctx: QueryCtx, { tokenHash, agent, action, args }: CallArgs) {
+export async function handleRead(ctx: QueryCtx, { tokenHash, agent, action, args, run }: CallArgs) {
   if (!READ_ACTIONS.has(action)) fail('bad_request', `"${action}" is not a read`);
   const { me } = await existingAgent(ctx, tokenHash, agent);
   if (!me) return { needsMember: true as const };
   // The read actions share code with the mutations but never write; a query ctx cannot.
-  return { result: await ACTIONS[action](ctx as unknown as Ctx, me, (args ?? {}) as Args) };
+  return { result: await ACTIONS[action](ctx as unknown as Ctx, scope(ctx, me, run), (args ?? {}) as Args) };
 }
 
 export const read = internalQuery({
-  args: { tokenHash: v.string(), agent: v.string(), action: v.string(), args: v.any() },
+  args: { tokenHash: v.string(), agent: v.string(), action: v.string(), args: v.any(), run: v.optional(v.string()) },
   returns: v.any(),
   handler: (ctx, a) => handleRead(ctx, a),
 });
 
 /** Everything except doc writes, which need the Node converter (see http.ts). */
 export const call = internalMutation({
-  args: { tokenHash: v.string(), agent: v.string(), action: v.string(), args: v.any() },
+  args: { tokenHash: v.string(), agent: v.string(), action: v.string(), args: v.any(), run: v.optional(v.string()) },
   returns: v.any(),
   handler: (ctx, a) => handleCall(ctx, a),
 });
 
 /** Prepare a doc write: find or create the doc, check edit access. */
 export const prepareDocWrite = internalMutation({
-  args: { tokenHash: v.string(), agent: v.string(), args: v.any() },
+  args: { tokenHash: v.string(), agent: v.string(), args: v.any(), run: v.optional(v.string()) },
   returns: v.object({ docId: v.id('docs'), created: v.boolean() }),
-  handler: async (ctx, { tokenHash, agent, args }) => {
+  handler: async (ctx, { tokenHash, agent, args, run }) => {
     const { me } = await agentFor(ctx, tokenHash, agent);
-    return await prepareDoc(ctx, me, (args ?? {}) as Args);
+    return await prepareDoc(ctx, scope(ctx, me, run), (args ?? {}) as Args);
   },
 });
 

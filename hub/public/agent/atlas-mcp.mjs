@@ -34,7 +34,8 @@ async function api(action, args, agent) {
   const res = await fetch(`${URL_}/api/agent`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` },
-    body: JSON.stringify({ agent, action, args }),
+    // Inside a run, name it: the hub then holds every call to the access of whoever started the run.
+    body: JSON.stringify({ agent, action, args, run: process.env.ATLAS_RUN_ID || undefined }),
     signal: AbortSignal.timeout(60_000),
   });
   const data = await res.json().catch(() => ({}));

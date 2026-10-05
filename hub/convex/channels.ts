@@ -43,7 +43,9 @@ export async function createChannel(
     .query('channels')
     .withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', workspaceId).eq('projectId', projectId))
     .take(200);
-  if (siblings.some((c) => c.name === n)) fail('conflict', `#${n} already exists here`);
+  // Only names you can see clash: a channel in a folder you are not in may share one, and is never revealed.
+  const ac = access(ctx, me);
+  for (const c of siblings) if (c.name === n && (await ac.open(c.folderId))) fail('conflict', `#${n} already exists here`);
   return await ctx.db.insert('channels', { workspaceId, projectId, folderId, name: n, topic: topic?.slice(0, 200) });
 }
 

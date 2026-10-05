@@ -39,7 +39,9 @@ http.route({
     } catch {
       return json({ error: { code: 'bad_request', message: 'Body must be JSON' } }, 400);
     }
-    const b = (body ?? {}) as { agent?: unknown; action?: unknown; args?: unknown };
+    const b = (body ?? {}) as { agent?: unknown; action?: unknown; args?: unknown; run?: unknown };
+    // Inside a run, the MCP server names it; the call is then held to that run's starter's access.
+    const run = typeof b.run === 'string' ? b.run.slice(0, 64) : undefined;
     if (typeof b.agent !== 'string' || typeof b.action !== 'string') {
       return json({ error: { code: 'bad_request', message: 'Send { agent, action, args }' } }, 400);
     }
@@ -48,13 +50,13 @@ http.route({
       if (b.action === 'doc_write') {
         const a = (b.args ?? {}) as { markdown?: unknown; mode?: unknown };
         if (typeof a.markdown !== 'string') return json({ error: { code: 'bad_request', message: 'markdown is required' } }, 400);
-        const { docId, created } = await ctx.runMutation(internal.agentApi.prepareDocWrite, { tokenHash, agent: b.agent, args: b.args ?? {} });
+        const { docId, created } = await ctx.runMutation(internal.agentApi.prepareDocWrite, { tokenHash, agent: b.agent, args: b.args ?? {}, run });
         if (!created) {
           await ctx.runAction(internal.docsNode.writeMarkdown, { docId, markdown: a.markdown, mode: a.mode === 'append' ? 'append' : 'replace' });
         }
         return json({ result: { id: docId, created } });
       }
-      const call = { tokenHash, agent: b.agent, action: b.action, args: b.args ?? {} };
+      const call = { tokenHash, agent: b.agent, action: b.action, args: b.args ?? {}, run };
       if (READ_ACTIONS.has(b.action)) {
         // Reads run as a query (no writes). Throttled per key, so a runaway poll loop cannot eat the plan.
         const { ok, retryAfter } = await limiter.limit(ctx, 'agentRead', { key: tokenHash });

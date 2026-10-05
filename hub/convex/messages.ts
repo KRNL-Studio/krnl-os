@@ -4,7 +4,7 @@ import { mutation, query } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import schema, { messageKind } from './schema';
-import { assertCanAt, atLeast, fail, isAdmin, memberOf, permsAt, requireMember } from './lib/access';
+import { access, assertCanAt, atLeast, fail, isAdmin, memberOf, permsAt, requireMember, widens } from './lib/access';
 import { mentionIds, plain } from './lib/mentions';
 import { notify } from './lib/notify';
 import { onAgentAddressed } from './lib/agentHooks';
@@ -121,6 +121,15 @@ export async function post(ctx: MutationCtx, me: Doc<'members'>, a: PostArgs): P
   const channel = await ctx.db.get('channels', a.channelId);
   if (!channel || channel.workspaceId !== me.workspaceId) fail('not_found', 'No such channel');
   await assertCanAt(ctx, me, channel, 'chat', 'comment', 'channel');
+  // A post about an issue goes nowhere wider than the issue: its words would reach people its folder keeps out.
+  if (a.issueId) {
+    const issue = await ctx.db.get('issues', a.issueId);
+    const ac = access(ctx, me);
+    if (!issue || issue.workspaceId !== me.workspaceId || !(await ac.open(issue.folderId))) fail('not_found', 'No such issue');
+    if (widens(await ac.folders(), issue.folderId, channel.folderId)) {
+      fail('bad_request', 'That issue is in a folder fewer people can see than this channel. Post about it in a channel in its folder, or comment on the issue.');
+    }
+  }
   const body = a.body.trim();
   if (!body) fail('bad_request', 'Say something first');
   if (body.length > 20000) fail('bad_request', 'That message is too long');

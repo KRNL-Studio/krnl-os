@@ -118,7 +118,7 @@ test('a restricted folder and everything in it is invisible to anyone it does no
   // So does an agent that is not on the list, by every route.
   expect(await read('folders')).toEqual([]);
   expect(await read('issues', { project: 'ResumeGuru' })).toEqual([]);
-  await expect(read('issue', { id: 'RES-1' })).rejects.toThrow(/No such issue/);
+  await expect(read('issue', { id: 'RES-1' })).rejects.toThrow(/No issue .*RES-1.*Use a key like VAL-12/);
   expect(await read('docs', { project: 'ResumeGuru' })).toEqual([]);
   await expect(read('doc_read', { id: doc })).rejects.toThrow(/No doc/);
   expect(await read('boards', { project: 'ResumeGuru' })).toEqual([]);
@@ -140,22 +140,35 @@ test('a restricted folder and everything in it is invisible to anyone it does no
   expect(feedAfter.map((m: { where: string }) => m.where)).toContain('ResumeGuru / Admin #payroll');
 });
 
-test('moving something into or out of a restricted folder takes effect at once, and only admins open things up', async () => {
-  const { owner, res, priya, sam, priyaId } = await world();
+test('moving something into or out of a restricted folder takes effect at once, and only admins change who sees what', async () => {
+  const { owner, ws, res, priya, sam, priyaId, samId } = await world();
   const open = await priya.mutation(api.folders.create, { projectId: res, name: 'Marketing' });
   const closed = await owner.mutation(api.folders.create, { projectId: res, name: 'Admin' });
   await owner.mutation(api.folders.setAccess, { folderId: closed, members: [priyaId] });
   const issue = await sam.mutation(api.issues.create, { projectId: res, folderId: open, title: 'Pricing page' });
-  expect(await sam.query(api.issues.get, { issueId: issue.id })).not.toBeNull();
 
-  await priya.mutation(api.folders.file, { kind: 'issue', id: issue.id, folderId: closed });
+  // Priya may not narrow it (Sam would lose his own issue), nor widen it; the owner may do both.
+  await expect(priya.mutation(api.folders.file, { kind: 'issue', id: issue.id, folderId: closed })).rejects.toThrow(/Ask an admin/);
+  expect(await sam.query(api.issues.get, { issueId: issue.id })).not.toBeNull();
+  await owner.mutation(api.folders.file, { kind: 'issue', id: issue.id, folderId: closed });
   expect(await sam.query(api.issues.get, { issueId: issue.id })).toBeNull();
-  // Priya may not take it back out where everyone would see it; the owner may.
-  await expect(priya.mutation(api.folders.file, { kind: 'issue', id: issue.id, folderId: open })).rejects.toThrow(/owner or admin/);
-  await expect(priya.mutation(api.folders.remove, { folderId: closed })).rejects.toThrow(/owner or admin/);
-  await expect(priya.mutation(api.folders.move, { folderId: closed, parentId: open })).resolves.toBeNull(); // still restricted inside Marketing
+  await expect(priya.mutation(api.folders.file, { kind: 'issue', id: issue.id, folderId: open })).rejects.toThrow(/Ask an admin/);
+  await expect(priya.mutation(api.folders.remove, { folderId: closed })).rejects.toThrow(/Ask an admin/);
+  // Moving Admin into Marketing leaves who sees it exactly as it was, so anyone may.
+  await expect(priya.mutation(api.folders.move, { folderId: closed, parentId: open })).resolves.toBeNull();
   await owner.mutation(api.folders.file, { kind: 'issue', id: issue.id, folderId: null });
   expect(await sam.query(api.issues.get, { issueId: issue.id })).not.toBeNull();
+
+  // Sam may not move an open folder into one only he can see: Priya would lose the subfolder kept for her.
+  const shared = await sam.mutation(api.folders.create, { projectId: res, name: 'Shared' });
+  const secret = await owner.mutation(api.folders.create, { projectId: res, parentId: shared, name: 'Secret' });
+  await owner.mutation(api.folders.setAccess, { folderId: secret, members: [priyaId, samId] });
+  const mine = await owner.mutation(api.folders.create, { projectId: res, name: 'Sam only' });
+  await owner.mutation(api.folders.setAccess, { folderId: mine, members: [samId] });
+  await expect(sam.mutation(api.folders.move, { folderId: shared, parentId: mine })).rejects.toThrow(/Ask an admin/);
+  expect((await priya.query(api.workspaces.get, { workspaceId: ws }))!.folders.map((f) => f.name)).toContain('Secret');
+  // Nor delete a restricted folder (what is in it would open up), nor one whose contents would narrow.
+  await expect(sam.mutation(api.folders.remove, { folderId: secret })).rejects.toThrow(/Ask an admin/);
 });
 
 test('a subfolder is never wider than its parent', async () => {
@@ -268,7 +281,7 @@ test('restricting a folder, or filing into one, wakes the live views that showed
   };
   expect(await wakes(api.messages.list, { channelId: channel, paginationOpts: { numItems: 10, cursor: null } }, () =>
     owner.mutation(api.folders.setAccess, { folderId: folder, members: [priyaId] }))).toBe(true);
-  expect(await wakes(api.issues.list, { projectId: res }, () => priya.mutation(api.folders.file, { kind: 'issue', id: issue.id, folderId: folder }))).toBe(true);
+  expect(await wakes(api.issues.list, { projectId: res }, () => owner.mutation(api.folders.file, { kind: 'issue', id: issue.id, folderId: folder }))).toBe(true);
   expect((await sam.query(api.issues.list, { projectId: res }))!.rows).toEqual([]);
   expect(await wakes(api.workspaces.get, { workspaceId: ws }, () => owner.mutation(api.folders.setAccess, { folderId: folder, members: null }))).toBe(true);
 });
