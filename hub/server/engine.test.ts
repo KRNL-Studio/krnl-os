@@ -36,20 +36,30 @@ test('IDs exported from Convex decode to the same tables, and new IDs look the s
   expect(tableNumberOf('not-an-id')).toBeNull();
 });
 
-test('a query reports the workspace topic it read; a write announces on it', async () => {
+test('a query reports the topics it read; a write announces on them, and only them', async () => {
   const { t, ws, general } = await world();
   await t.withIdentity(OWNER).query(api.users.me, {}); // make sure this harness is the active engine
   const root = newRoot(OWNER);
   await runQuery(root, pathOf(api.messages.list), { channelId: general, paginationOpts: { numItems: 10, cursor: null } });
   const deps = depsOf(root);
   const wsTopic = topicFor(`ws:${ws}`);
-  expect(deps.find((d) => d.topic === wsTopic)?.tables).toContain('messages');
+  const channelTopic = topicFor(`id:${general}`);
+  // The channel's messages are read on the channel's own topic; its membership on the workspace's.
+  expect(deps.find((d) => d.topic === channelTopic)?.tables).toContain('messages');
+  expect(deps.find((d) => d.topic === wsTopic)?.tables ?? []).not.toContain('messages');
   t.notices.length = 0;
   await t.withIdentity(OWNER).mutation(api.messages.send, { channelId: general, body: 'hello' });
+  expect(t.notices.find((n) => n.topic === channelTopic)?.tables).toContain('messages');
   expect(t.notices.find((n) => n.topic === wsTopic)?.tables).toContain('messages');
   expect(t.notices.find((n) => n.topic === topicFor('global'))?.tables).toContain('messages');
   // Nothing is announced for another workspace.
   expect(t.notices.some((n) => n.topic === topicFor('ws:someone-else'))).toBe(false);
+  // A post in another channel leaves this channel's readers alone.
+  const other = await t.withIdentity(OWNER).mutation(api.channels.create, { workspaceId: ws, name: 'design' });
+  t.notices.length = 0;
+  await t.withIdentity(OWNER).mutation(api.messages.send, { channelId: other, body: 'elsewhere' });
+  expect(t.notices.some((n) => n.topic === channelTopic && n.tables.includes('messages'))).toBe(false);
+  expect(t.notices.find((n) => n.topic === topicFor(`id:${other}`))?.tables).toContain('messages');
 });
 
 test('pages cover every message once, and a pinned page keeps its end as new ones arrive', async () => {

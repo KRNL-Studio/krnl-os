@@ -174,6 +174,7 @@ async function memberFor(ctx: Ctx, me: Doc<'members'>, ref: string | undefined) 
 
 /** "@Rohit" and "@codex@rog" in an agent's text become real mentions. */
 async function linkMentions(ctx: Ctx, me: Doc<'members'>, text: string) {
+  if (!text.includes('@')) return text;
   const all = [
     ...(await ctx.db.query('members').withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', me.workspaceId).eq('kind', 'human')).take(500)),
     ...(await ctx.db.query('members').withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', me.workspaceId).eq('kind', 'agent')).take(500)),
