@@ -21,6 +21,8 @@ import { useIsMobile } from '@/hooks/use-mobile';
 import { DueLabel, PRIORITIES, PriorityIcon, STATUS, STATUSES, StatusIcon, type Status } from './meta';
 import { AssigneePicker, PriorityPicker, StatusPicker } from './pickers';
 import { NewIssueDialog } from './NewIssue';
+import { FolderChip, FolderFilter } from '@/folders/FolderUI';
+import { DRAG_TYPE, dragProps, matchesFolder, useFolders, type FolderTree } from '@/folders/model';
 
 type Row = NonNullable<FunctionReturnType<typeof api.issues.list>>['rows'][number];
 type View = 'list' | 'board';
@@ -40,6 +42,8 @@ export function IssuesPage() {
   const [view, setView] = useState<View>(savedView);
   const [q, setQ] = useState('');
   const [who, setWho] = useState('all');
+  const [folder, setFolder] = useState('all');
+  const tree = useFolders(projectId);
   const [creating, setCreating] = useState<Status | null>(null);
   const [cursor, setCursor] = useState(0);
   const search = useRef<HTMLInputElement>(null);
@@ -52,10 +56,11 @@ export function IssuesPage() {
       if (who === 'me' && r.issue.assigneeId !== w.me._id) return false;
       if (who === 'none' && r.issue.assigneeId) return false;
       if (who === 'agents' && r.assignee?.kind !== 'agent') return false;
+      if (!matchesFolder(tree, folder, r.issue.folderId)) return false;
       if (needle && !`${r.key} ${r.issue.title} ${r.issue.labels.join(' ')}`.toLowerCase().includes(needle)) return false;
       return true;
     });
-  }, [data, q, who, w.me._id]);
+  }, [data, q, who, folder, tree, w.me._id]);
 
   useEffect(() => {
     try { localStorage.setItem(VIEW_KEY, view); } catch { /* ignore */ }
@@ -106,6 +111,7 @@ export function IssuesPage() {
             { value: 'none', label: 'Unassigned' },
           ]}
         />
+        <FolderFilter tree={tree} value={folder} onChange={setFolder} />
         <span className="text-sm text-muted-foreground">{open} open</span>
         {mobile && <NativeSelect className="phone-issue-view" aria-label="Issue view" value={view} onChange={(v) => setView(v as View)} options={[{ value: 'list', label: 'List' }, { value: 'board', label: 'Board' }]} />}
         <div data-mobile-hide className="ml-auto flex rounded-lg bg-muted p-0.5" role="group" aria-label="View">
@@ -130,16 +136,16 @@ export function IssuesPage() {
           Issues are the work: give each one an owner, a person or an agent.
         </Empty>
       ) : view === 'list' ? (
-        <ListView rows={rows} canEdit={data.canEdit} base={base} cursor={cursor} setCursor={setCursor} onAdd={setCreating} />
+        <ListView rows={rows} canEdit={data.canEdit} base={base} cursor={cursor} setCursor={setCursor} onAdd={setCreating} tree={tree} />
       ) : (
-        <BoardView rows={rows} canEdit={data.canEdit} base={base} onAdd={setCreating} />
+        <BoardView rows={rows} canEdit={data.canEdit} base={base} onAdd={setCreating} tree={tree} />
       )}
 
       <NewIssueDialog
         projectId={projectId as Id<'projects'>}
         open={creating !== null}
         onOpenChange={(o) => !o && setCreating(null)}
-        defaults={{ status: creating ?? 'todo' }}
+        defaults={{ status: creating ?? 'todo', folderId: folder !== 'all' && folder !== 'none' ? (folder as Id<'folders'>) : undefined }}
       />
     </div>
   );
@@ -158,6 +164,7 @@ function ListView({
   cursor,
   setCursor,
   onAdd,
+  tree,
 }: {
   rows: Row[];
   canEdit: boolean;
@@ -165,6 +172,7 @@ function ListView({
   cursor: number;
   setCursor: (i: number) => void;
   onAdd: (s: Status) => void;
+  tree: FolderTree;
 }) {
   const [collapsed, setCollapsed] = useState<Record<string, boolean>>({ done: true, canceled: true });
   const act = useIssueActions();
@@ -216,6 +224,7 @@ function ListView({
                       <PriorityIcon priority={r.issue.priority} />
                       <span className="font-mono text-[11.5px] tabular-nums">{r.key}</span>
                       <StatusIcon status={r.issue.status} />
+                      <FolderChip tree={tree} folderId={r.issue.folderId} className="max-w-36" />
                       {r.assignee && <span className="ml-auto"><Avatar name={r.assignee.name} url={r.assignee.avatarUrl} agent={r.assignee.kind === 'agent'} size={18} /></span>}
                     </span>
                   </Link>
@@ -225,6 +234,7 @@ function ListView({
                     key={r.issue._id}
                     role="group"
                     aria-label={`${r.key}: ${r.issue.title}`}
+                    {...dragProps({ kind: 'issue', id: r.issue._id, projectId: r.issue.projectId }, canEdit)}
                     className={cn('issue-row group flex h-10 items-center gap-2.5 border-b border-border/50 px-4 text-[13px] transition-colors hover:bg-muted/45', selected && 'bg-accent')}
                     onMouseEnter={() => setCursor(i)}
                   >
@@ -234,6 +244,7 @@ function ListView({
                     <button type="button" className="issue-title min-w-0 flex-1 truncate text-left" onClick={() => navigate(`${base}/${r.issue._id}`)}>
                       <span className="block min-w-0 truncate">{r.issue.title}</span>
                     </button>
+                    <FolderChip tree={tree} folderId={r.issue.folderId} className="hidden max-w-44 lg:inline-flex" />
                     <span className="hidden gap-1 md:flex">
                       {r.issue.labels.slice(0, 3).map((l) => (
                         <Badge key={l} variant="outline" className="h-5 gap-1.5 rounded-full font-normal text-muted-foreground"><span className="size-1.5 rounded-full bg-primary/70" aria-hidden />{l}</Badge>
@@ -254,7 +265,7 @@ function ListView({
   );
 }
 
-function BoardView({ rows, canEdit, base, onAdd }: { rows: Row[]; canEdit: boolean; base: string; onAdd: (s: Status) => void }) {
+function BoardView({ rows, canEdit, base, onAdd, tree }: { rows: Row[]; canEdit: boolean; base: string; onAdd: (s: Status) => void; tree: FolderTree }) {
   const move = useMoveIssue();
   const navigate = useNavigate();
   const [dragging, setDragging] = useState<Id<'issues'> | null>(null);
@@ -305,6 +316,8 @@ function BoardView({ rows, canEdit, base, onAdd }: { rows: Row[]; canEdit: boole
                   draggable={canEdit}
                   onDragStart={(e) => {
                     setDragging(r.issue._id);
+                    // Also droppable on a folder in the sidebar.
+                    e.dataTransfer.setData(DRAG_TYPE, JSON.stringify({ kind: 'issue', id: r.issue._id, projectId: r.issue.projectId }));
                     e.dataTransfer.effectAllowed = 'move';
                   }}
                   onDragEnd={() => {
@@ -345,6 +358,7 @@ function BoardView({ rows, canEdit, base, onAdd }: { rows: Row[]; canEdit: boole
                       </span>
                     )}
                     {r.issue.dueDate && <DueLabel date={r.issue.dueDate} done={r.issue.status === 'done'} />}
+                    <FolderChip tree={tree} folderId={r.issue.folderId} className="max-w-full" />
                     {r.issue.labels.slice(0, 2).map((l) => (
                       <Badge key={l} variant="outline" className="h-5 gap-1.5 rounded-full font-normal text-muted-foreground"><span className="size-1.5 rounded-full bg-primary/70" aria-hidden />{l}</Badge>
                     ))}

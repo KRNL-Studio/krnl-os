@@ -67,6 +67,9 @@ import { NewProjectDialog } from './NewProjectDialog';
 import { InviteDialog } from './InviteDialog';
 import { Avatar } from './Avatar';
 import { prefetchFor, prefetchRoute } from '@/lib/prefetch';
+import { SidebarFolders } from '@/folders/SidebarFolders';
+import { useDropInto } from '@/folders/model';
+import { cn } from '@/lib/utils';
 
 export function Shell() {
   const { workspaceId } = useParams();
@@ -262,9 +265,11 @@ function ProjectItem({
     { key: 'docs', label: 'Docs', icon: FileText, tone: 'text-room-docs!', show: perms.docs !== 'none', to: `${root}/docs` },
     { key: 'boards', label: 'Boards', icon: Waypoints, tone: 'text-room-boards!', show: perms.boards !== 'none', to: `${root}/boards` },
   ];
+  // Dropping something on the project takes it out of its folder.
+  const drop = useDropInto(project._id, null);
   return (
     <Collapsible open={open} onOpenChange={setOpen} render={<SidebarMenuItem />}>
-      <CollapsibleTrigger render={<SidebarMenuButton isActive={pathname === root} />}>
+      <CollapsibleTrigger {...drop.props} render={<SidebarMenuButton isActive={pathname === root} className={cn(drop.over && 'bg-primary/10 ring-1 ring-primary/40')} />}>
         <span className="size-2.5 shrink-0 rounded-[3px] shadow-[inset_0_0_0_1px_rgb(0_0_0/0.12)]" style={{ background: project.color }} aria-hidden />
         <span className="truncate">{project.name}</span>
         <ChevronDown className="ml-auto size-3.5! opacity-0 max-md:opacity-50 transition-[transform,opacity] group-hover/menu-button:opacity-60 group-data-[panel-open]/collapsible:rotate-180" aria-hidden />
@@ -284,6 +289,7 @@ function ProjectItem({
                 </SidebarMenuSubButton>
               </SidebarMenuSubItem>
             ))}
+          {open && <SidebarFolders projectId={project._id} root={root} />}
         </SidebarMenuSub>
       </CollapsibleContent>
     </Collapsible>

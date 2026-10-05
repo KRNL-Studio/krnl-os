@@ -3,7 +3,7 @@ import { mutation, query } from './_generated/server';
 import type { MutationCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import schema from './schema';
-import { fail, memberOf, requireMember } from './lib/access';
+import { access, fail, memberOf, requireMember } from './lib/access';
 
 const item = v.object({
   n: schema.doc('notifications'),
@@ -11,7 +11,7 @@ const item = v.object({
   projectId: v.optional(v.id('projects')),
 });
 
-/** What needs me: open items first, newest first. */
+/** What needs me: open items first, newest first. Nothing about what is now in a folder I cannot see. */
 export const list = query({
   args: { workspaceId: v.id('workspaces'), done: v.optional(v.boolean()) },
   returns: v.array(item),
@@ -30,7 +30,9 @@ export const list = query({
           .order('desc')
           .take(200);
     const out = [];
+    const ac = access(ctx, me);
     for (const n of rows) {
+      if (!(await ac.seesNotice(n))) continue;
       const actor = n.actorId ? await ctx.db.get('members', n.actorId) : null;
       let projectId: Id<'projects'> | undefined;
       if (n.issueId) projectId = (await ctx.db.get('issues', n.issueId))?.projectId;
@@ -52,7 +54,10 @@ export const unreadCount = query({
       .query('notifications')
       .withIndex('by_recipientId_and_doneAt', (q) => q.eq('recipientId', me._id).eq('doneAt', undefined))
       .take(100);
-    return rows.filter((n) => !n.readAt).length;
+    const ac = access(ctx, me);
+    let count = 0;
+    for (const n of rows) if (!n.readAt && (await ac.seesNotice(n))) count++;
+    return count;
   },
 });
 

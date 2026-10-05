@@ -144,9 +144,25 @@ export default defineSchema({
     .index('by_code', ['code'])
     .index('by_workspaceId', ['workspaceId']),
 
+  /* Folders group a project's channels, issues, docs and boards (Marketing, Admin, and
+     inside them Campaigns, Q4…). Everything in a folder stays in the project: issues keep
+     the project's numbers. A folder with no `restrictedTo` is open to everyone who can see
+     the project; one with a list only to those members, and to owners and admins. A list
+     covers everything below it, so a subfolder is never wider than its parent
+     (lib/access.ts, `access`). */
+  folders: defineTable({
+    workspaceId: v.id('workspaces'),
+    projectId: v.id('projects'),
+    parentId: v.optional(v.id('folders')),
+    name: v.string(),
+    order: v.number(), // among its siblings
+    restrictedTo: v.optional(v.array(v.id('members'))),
+  }).index('by_workspaceId_and_projectId_and_order', ['workspaceId', 'projectId', 'order']),
+
   channels: defineTable({
     workspaceId: v.id('workspaces'),
     projectId: v.optional(v.id('projects')),
+    folderId: v.optional(v.id('folders')),
     name: v.string(),
     topic: v.optional(v.string()),
     lastMessageAt: v.optional(v.number()),
@@ -178,6 +194,7 @@ export default defineSchema({
   issues: defineTable({
     workspaceId: v.id('workspaces'),
     projectId: v.id('projects'),
+    folderId: v.optional(v.id('folders')),
     number: v.number(),
     title: v.string(),
     description: v.optional(v.string()), // markdown
@@ -194,6 +211,7 @@ export default defineSchema({
     .index('by_projectId_and_status_and_rank', ['projectId', 'status', 'rank'])
     .index('by_workspaceId_and_assigneeId', ['workspaceId', 'assigneeId'])
     .index('by_projectId_and_number', ['projectId', 'number'])
+    .index('by_folderId', ['folderId'])
     .searchIndex('search_title', { searchField: 'title', filterFields: ['workspaceId'] }),
 
   // Comments and history on an issue, oldest first.
@@ -208,6 +226,7 @@ export default defineSchema({
     workspaceId: v.id('workspaces'),
     projectId: v.optional(v.id('projects')),
     parentId: v.optional(v.id('docs')),
+    folderId: v.optional(v.id('folders')), // top pages only: a child page is wherever its parent is
     title: v.string(),
     icon: v.optional(v.string()),
     // The live document is in the prosemirror-sync component, keyed by this
@@ -230,6 +249,7 @@ export default defineSchema({
   boards: defineTable({
     workspaceId: v.id('workspaces'),
     projectId: v.optional(v.id('projects')),
+    folderId: v.optional(v.id('folders')),
     name: v.string(),
     theme: v.string(),
     board: v.string(), // the canvas engine's board.json, as of snapshotAt

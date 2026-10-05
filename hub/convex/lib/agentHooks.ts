@@ -1,6 +1,6 @@
 import type { MutationCtx } from '../_generated/server';
 import type { Doc, Id } from '../_generated/dataModel';
-import { atLeast, permsFor } from './access';
+import { access, atLeast, permsFor } from './access';
 import { plain } from './mentions';
 import { defaultChannel, summon } from '../runs';
 import { notify } from './notify';
@@ -27,6 +27,9 @@ export async function onAgentAddressed(
   const issue = a.issueId ? await ctx.db.get('issues', a.issueId) : null;
   const projectId = a.channel?.projectId ?? issue?.projectId;
   if (!atLeast((await permsFor(ctx, a.by, projectId)).agents, 'edit')) return;
+  // An agent that cannot see where it was addressed (a folder it is not in) is not handed the words.
+  const place = a.channel ?? issue;
+  if (place && !(await access(ctx, a.agent).open(place.folderId))) return;
 
   const runsOn = a.agent.agent?.hostId ?? a.agent._id;
   const status = await ctx.db.query('agentStatus').withIndex('by_memberId', (q) => q.eq('memberId', runsOn)).unique();

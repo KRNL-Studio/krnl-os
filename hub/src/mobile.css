@@ -163,6 +163,11 @@
   .issue-filters > .issue-assignee-filter { flex: 0 0 116px; }
   .issue-filters > .phone-issue-view { flex: 0 0 86px; }
   .issue-filters > span.text-muted-foreground { display: none; }
+  /* With folders there are four controls: the filter gets a row of its own. */
+  .issue-filters:has(> .folder-filter) { flex-wrap: wrap; }
+  .issue-filters:has(> .folder-filter) > div.relative { flex: 1 0 100%; }
+  .issue-filters > .folder-filter { min-width: 0; flex: 1; }
+  [data-header-actions] > .folder-filter { max-width: 132px; }
   .issue-group-header { height: auto; min-height: 48px; padding-inline: 12px; }
   .phone-issue-group-header { min-height: 28px; }
   .phone-add-issue, .phone-agent-run, .phone-fit-map { width: auto; gap: 4px; padding-inline: 8px; }

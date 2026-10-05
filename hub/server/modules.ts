@@ -11,6 +11,7 @@ export const appModules: Record<string, Loader> = {
   channels: () => import('../convex/channels'),
   docs: () => import('../convex/docs'),
   docsNode: () => import('../convex/docsNode'),
+  folders: () => import('../convex/folders'),
   history: () => import('../convex/history'),
   historyWeb: () => import('../convex/historyWeb'),
   http: () => import('../convex/http'),

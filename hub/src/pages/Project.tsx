@@ -2,7 +2,7 @@ import { lazy, Suspense, useState } from 'react';
 import { useQuery } from 'convex/react';
 import { Link, Navigate, Route, Routes, useParams } from 'react-router';
 import { formatDistanceToNowStrict } from 'date-fns';
-import { ArrowRight, CircleDot, FileText, Hash, MessageSquare, UserPlus, Waypoints } from 'lucide-react';
+import { ArrowRight, CircleDot, FileText, Folder as FolderIcon, FolderPlus, Hash, MessageSquare, UserPlus, Waypoints } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
@@ -17,6 +17,9 @@ import { DocsPage } from '@/docs/DocsPage';
 import { Empty, PageHeader } from '@/shell/PageHeader';
 import { InviteDialog } from '@/shell/InviteDialog';
 import { isAdmin, useProject, useWorkspace } from '@/shell/workspace';
+import { FolderPage } from '@/folders/FolderPage';
+import { FolderLock, FolderNameDialog } from '@/folders/FolderUI';
+import { useCanOrganise, useFolders } from '@/folders/model';
 
 const DocPage = lazy(() => import('@/docs/DocPage').then((m) => ({ default: m.DocPage })));
 const BoardRoute = lazy(() => import('@/boards/BoardPage').then((m) => ({ default: m.BoardRoute })));
@@ -35,6 +38,7 @@ export function ProjectPage() {
       <Route path="docs" element={<DocsPage />} />
       <Route path="docs/:docId" element={<Suspense fallback={<PageHeader title="Opening doc…" />}><DocPage /></Suspense>} />
       <Route path="boards" element={<BoardsPage />} />
+      <Route path="f/:folderId" element={<FolderPage />} />
       <Route path="boards/:boardId" element={<Suspense fallback={<PageHeader title="Opening board…" />}><BoardRoute /></Suspense>} />
       <Route path="*" element={<Coming />} />
     </Routes>
@@ -78,6 +82,7 @@ function Overview() {
             <p className="mt-0.5 text-sm text-muted-foreground">{project.description || `Issues are ${project.key}-1, ${project.key}-2 and so on.`}</p>
           </div>
         </div>
+        <FoldersRoom projectId={project._id} base={base} />
         <div className="project-rooms mt-8 grid gap-3 lg:grid-cols-2">
           {perms.issues !== 'none' && <IssuesRoom projectId={project._id} to={`${base}/issues`} />}
           {perms.chat !== 'none' && <ChatRoom channels={channels} to={`${base}/chat`} />}
@@ -254,6 +259,58 @@ function BoardsRoom({ projectId, to }: { projectId: Id<'projects'>; to: string }
         </ul>
       )}
     </Room>
+  );
+}
+
+const KIND_LABEL = { channel: ['channel', 'channels'], issue: ['issue', 'issues'], doc: ['doc', 'docs'], board: ['board', 'boards'] } as const;
+
+/** The project's top folders, each with what is inside it (its own folders included). */
+function FoldersRoom({ projectId, base }: { projectId: Id<'projects'>; base: string }) {
+  const tree = useFolders(projectId);
+  const canOrganise = useCanOrganise(projectId);
+  const contents = useQuery(api.folders.contents, tree.folders.length ? { projectId } : 'skip');
+  const [adding, setAdding] = useState(false);
+  const top = tree.children();
+  if (!top.length && !canOrganise) return null;
+  const summary = (id: Id<'folders'>) => {
+    const inside = tree.within(id);
+    const rows = (contents ?? []).filter((i) => inside.has(i.folderId));
+    const parts = (['channel', 'issue', 'doc', 'board'] as const)
+      .map((k) => [k, rows.filter((r) => r.kind === k).length] as const)
+      .filter(([, n]) => n)
+      .map(([k, n]) => `${n} ${KIND_LABEL[k][n === 1 ? 0 : 1]}`);
+    if (inside.size > 1) parts.unshift(`${inside.size - 1} folder${inside.size === 2 ? '' : 's'}`);
+    return parts.join(' · ') || 'Empty';
+  };
+  return (
+    <section className="project-folders mt-8" aria-label="Folders">
+      <div className="mb-2 flex items-center gap-2 px-1">
+        <h3 className="text-sm font-medium">Folders</h3>
+        {canOrganise && (
+          <Button variant="ghost" size="xs" className="ml-auto text-muted-foreground" aria-haspopup="dialog" onClick={() => setAdding(true)}>
+            <FolderPlus /> New folder
+          </Button>
+        )}
+      </div>
+      {!top.length ? (
+        <p className="px-1 text-sm text-muted-foreground">Group this project's channels, issues, docs and boards, say Marketing or Admin. Folders can nest, and an admin can restrict one to chosen people.</p>
+      ) : (
+        <ul className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
+          {top.map((f) => (
+            <li key={f._id}>
+              <Link to={`${base}/f/${f._id}`} className="project-folder flex min-h-14 items-center gap-3 rounded-xl border border-border/70 bg-card px-3 py-2.5 transition-colors hover:bg-muted/50">
+                <FolderIcon className="size-5 shrink-0 text-muted-foreground" aria-hidden />
+                <span className="min-w-0 flex-1">
+                  <span className="flex items-center gap-1.5 text-sm font-medium"><span className="truncate">{f.name}</span>{f.restrictedTo && <FolderLock own />}</span>
+                  <span className="block truncate text-xs text-muted-foreground">{contents === undefined ? '…' : summary(f._id)}</span>
+                </span>
+              </Link>
+            </li>
+          ))}
+        </ul>
+      )}
+      {adding && <FolderNameDialog projectId={projectId} onClose={() => setAdding(false)} />}
+    </section>
   );
 }
 

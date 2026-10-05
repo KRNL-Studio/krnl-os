@@ -3,7 +3,8 @@ import { mutation, query } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import schema, { issueStatus } from './schema';
-import { assertCan, atLeast, fail, isAdmin, memberOf, permsFor, requireMember } from './lib/access';
+import { access, assertCanAt, atLeast, fail, isAdmin, memberOf, requireMember } from './lib/access';
+import { visibleFolder } from './folders';
 import { mentionIds, plain } from './lib/mentions';
 import { notify } from './lib/notify';
 import { onAgentAddressed } from './lib/agentHooks';
@@ -42,11 +43,12 @@ async function readableProject(ctx: QueryCtx, projectId: Id<'projects'>) {
   if (!project) return null;
   const me = await memberOf(ctx, project.workspaceId);
   if (!me) return null;
-  const perms = await permsFor(ctx, me, projectId);
-  return atLeast(perms.issues, 'view') ? { project, me, perms } : null;
+  const ac = access(ctx, me);
+  const perms = await ac.perms(projectId);
+  return atLeast(perms.issues, 'view') ? { project, me, perms, ac } : null;
 }
 
-/** Every issue in a project, by status and rank. */
+/** Every issue in a project that I can see, by status and rank. */
 export const list = query({
   args: { projectId: v.id('projects') },
   returns: v.union(v.null(), v.object({ rows: v.array(row), canEdit: v.boolean(), canComment: v.boolean() })),
@@ -61,6 +63,7 @@ export const list = query({
         .withIndex('by_projectId_and_status_and_rank', (q) => q.eq('projectId', projectId).eq('status', status))
         .take(status === 'done' || status === 'canceled' ? 200 : 1000);
       for (const issue of issues) {
+        if (!(await r.ac.open(issue.folderId))) continue;
         const a = issue.assigneeId;
         if (a && !people.has(a)) people.set(a, await personOf(ctx, a));
         rows.push({ issue, assignee: a ? people.get(a) : undefined, key: `${r.project.key}-${issue.number}` });
@@ -82,12 +85,13 @@ export const mine = query({
       .withIndex('by_workspaceId_and_assigneeId', (q) => q.eq('workspaceId', workspaceId).eq('assigneeId', me._id))
       .take(500);
     const out = [];
+    const ac = access(ctx, me);
     const projects = new Map<string, Doc<'projects'> | null>();
     for (const issue of issues) {
       if (issue.status === 'done' || issue.status === 'canceled') continue;
       if (!projects.has(issue.projectId)) projects.set(issue.projectId, await ctx.db.get('projects', issue.projectId));
       const p = projects.get(issue.projectId);
-      if (!p || !atLeast((await permsFor(ctx, me, p._id)).issues, 'view')) continue;
+      if (!p || !(await ac.can(issue, 'issues', 'view'))) continue;
       out.push({ issue, key: `${p.key}-${issue.number}`, project: { _id: p._id, name: p.name, color: p.color } });
     }
     return out;
@@ -112,7 +116,7 @@ export const get = query({
     const issue = await ctx.db.get('issues', issueId);
     if (!issue) return null;
     const r = await readableProject(ctx, issue.projectId);
-    if (!r) return null;
+    if (!r || !(await r.ac.open(issue.folderId))) return null;
     const rows = await ctx.db.query('issueActivity').withIndex('by_issueId', (q) => q.eq('issueId', issueId)).take(500);
     const activity = [];
     for (const entry of rows) {
@@ -166,6 +170,7 @@ async function tellAssignee(ctx: MutationCtx, me: Doc<'members'>, issue: Doc<'is
 
 export type CreateIssueArgs = {
   projectId: Id<'projects'>;
+  folderId?: Id<'folders'>;
   title: string;
   description?: string;
   status?: Status;
@@ -179,7 +184,8 @@ export type CreateIssueArgs = {
 export async function createIssue(ctx: MutationCtx, me: Doc<'members'>, a: CreateIssueArgs) {
   const project = await ctx.db.get('projects', a.projectId);
   if (!project || project.workspaceId !== me.workspaceId) fail('not_found', 'No such project');
-  await assertCan(ctx, me, project._id, 'issues', 'edit');
+  if (a.folderId) await visibleFolder(access(ctx, me), a.folderId, project._id);
+  await assertCanAt(ctx, me, { projectId: project._id, folderId: a.folderId }, 'issues', 'edit');
   const title = a.title.trim().slice(0, 300);
   if (!title) fail('bad_request', 'Give the issue a title');
   const assignee = await validAssignee(ctx, me.workspaceId, a.assigneeId);
@@ -189,6 +195,7 @@ export async function createIssue(ctx: MutationCtx, me: Doc<'members'>, a: Creat
   const id = await ctx.db.insert('issues', {
     workspaceId: me.workspaceId,
     projectId: project._id,
+    folderId: a.folderId,
     number,
     title,
     description: a.description?.slice(0, 50000),
@@ -209,6 +216,7 @@ export async function createIssue(ctx: MutationCtx, me: Doc<'members'>, a: Creat
 export const create = mutation({
   args: {
     projectId: v.id('projects'),
+    folderId: v.optional(v.id('folders')),
     title: v.string(),
     description: v.optional(v.string()),
     status: v.optional(issueStatus),
@@ -252,7 +260,7 @@ export type UpdateIssueArgs = {
 export async function updateIssue(ctx: MutationCtx, me: Doc<'members'>, issueId: Id<'issues'>, a: UpdateIssueArgs) {
   const issue = await ctx.db.get('issues', issueId);
   if (!issue || issue.workspaceId !== me.workspaceId) fail('not_found', 'No such issue');
-  await assertCan(ctx, me, issue.projectId, 'issues', 'edit');
+  await assertCanAt(ctx, me, issue, 'issues', 'edit', 'issue');
   const project = (await ctx.db.get('projects', issue.projectId))!;
   const patch: Partial<Doc<'issues'>> = {};
   const changes: string[] = [];
@@ -348,7 +356,7 @@ export const move = mutation({
     if (!issue) fail('not_found', 'No such issue');
     const me = await requireMember(ctx, issue.workspaceId);
     if (status !== issue.status) await updateIssue(ctx, me, issueId, { status });
-    else await assertCan(ctx, me, issue.projectId, 'issues', 'edit');
+    else await assertCanAt(ctx, me, issue, 'issues', 'edit', 'issue');
     const above = before ? await ctx.db.get('issues', before) : null;
     const below = after ? await ctx.db.get('issues', after) : null;
     let rank: number;
@@ -364,7 +372,7 @@ export const move = mutation({
 export async function commentOn(ctx: MutationCtx, me: Doc<'members'>, issueId: Id<'issues'>, body: string) {
   const issue = await ctx.db.get('issues', issueId);
   if (!issue || issue.workspaceId !== me.workspaceId) fail('not_found', 'No such issue');
-  await assertCan(ctx, me, issue.projectId, 'issues', 'comment');
+  await assertCanAt(ctx, me, issue, 'issues', 'comment', 'issue');
   const text = body.trim().slice(0, 20000);
   if (!text) fail('bad_request', 'Write something first');
   await ctx.db.insert('issueActivity', { issueId, authorId: me._id, kind: 'comment', body: text });
@@ -413,6 +421,7 @@ export const remove = mutation({
     const issue = await ctx.db.get('issues', issueId);
     if (!issue) fail('not_found', 'No such issue');
     const me = await requireMember(ctx, issue.workspaceId);
+    if (!(await access(ctx, me).open(issue.folderId))) fail('not_found', 'No such issue');
     if (issue.creatorId !== me._id && !isAdmin(me)) fail('forbidden', 'Only whoever filed it, or an admin, can delete an issue');
     const activity = await ctx.db.query('issueActivity').withIndex('by_issueId', (q) => q.eq('issueId', issueId)).take(1000);
     for (const a of activity) await ctx.db.delete('issueActivity', a._id);

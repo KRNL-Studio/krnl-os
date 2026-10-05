@@ -17,6 +17,8 @@ import { errorText } from '@/lib/errors';
 import { cn } from '@/lib/utils';
 import { ChatView } from './ChatView';
 import { useMentionables } from './Composer';
+import { FolderChip, FolderFilter, FolderPicker } from '@/folders/FolderUI';
+import { dragProps, matchesFolder, useFileItem, useFolders } from '@/folders/model';
 
 /** Who is here right now: one presence room per workspace. */
 export function Online() {
@@ -90,8 +92,13 @@ function useCanAddChannel(projectId?: Id<'projects'>) {
  * The channel's name in the header. On a phone it opens a sheet to switch
  * channel or add one, in place of a second row of tabs.
  */
-function ChannelTitle({ channels, current, base, projectId, context }: { channels: { _id: Id<'channels'>; name: string; topic?: string }[]; current: Id<'channels'>; base: string; projectId?: Id<'projects'>; context?: string }) {
+type ChannelRow = { _id: Id<'channels'>; name: string; topic?: string; folderId?: Id<'folders'> };
+
+function ChannelTitle({ channels, current, base, projectId, context }: { channels: ChannelRow[]; current: Id<'channels'>; base: string; projectId?: Id<'projects'>; context?: string }) {
   const canAdd = useCanAddChannel(projectId);
+  const canFile = useCan('chat', 'edit', projectId);
+  const tree = useFolders(projectId);
+  const fileItem = useFileItem();
   const [open, setOpen] = useState(false);
   const [adding, setAdding] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
@@ -137,12 +144,18 @@ function ChannelTitle({ channels, current, base, projectId, context }: { channel
                   <Hash className="size-[18px] shrink-0 text-room-chat" aria-hidden />
                   <span className="flex min-w-0 flex-1 flex-col leading-tight">
                     <span className="truncate">{c.name}</span>
-                    {c.topic && <span className="truncate text-xs font-normal text-muted-foreground">{c.topic}</span>}
+                    {c.folderId ? <FolderChip tree={tree} folderId={c.folderId} /> : c.topic && <span className="truncate text-xs font-normal text-muted-foreground">{c.topic}</span>}
                   </span>
                   {c._id === current && <Check className="size-4 shrink-0 text-primary" aria-hidden />}
                 </NavLink>
               ))}
             </nav>
+            {projectId && canFile && channel && channel.name !== 'general' && tree.folders.length > 0 && (
+              <div className="-mx-2 flex min-h-12 items-center gap-3 px-2.5 text-[15px] text-muted-foreground">
+                <span className="shrink-0">#{channel.name} is in</span>
+                <FolderPicker projectId={projectId} value={channel.folderId} onChange={(to) => void fileItem('channel', channel._id, to)} className="min-w-0 text-[15px]" />
+              </div>
+            )}
             {canAdd && (
               <>
                 <div role="separator" className="-mx-5 h-px bg-border" />
@@ -170,25 +183,33 @@ function ChannelTabs({
   base,
   projectId,
 }: {
-  channels: { _id: Id<'channels'>; name: string; topic?: string }[];
+  channels: ChannelRow[];
   current: Id<'channels'>;
   base: string;
   projectId?: Id<'projects'>;
 }) {
   const canAdd = useCanAddChannel(projectId);
+  const canFile = useCan('chat', 'edit', projectId);
   const [adding, setAdding] = useState(false);
+  const [folder, setFolder] = useState('all');
+  const tree = useFolders(projectId);
+  const fileItem = useFileItem();
   const nav = useRef<HTMLElement>(null);
   useEffect(() => {
     const active = nav.current?.querySelector<HTMLElement>('[aria-current="page"]');
     if (active && nav.current) nav.current.scrollLeft = Math.max(0, active.offsetLeft - nav.current.offsetLeft - 8);
   }, [current]);
-  const topic = channels.find((c) => c._id === current)?.topic;
+  const here = channels.find((c) => c._id === current);
+  const topic = here?.topic;
+  const shown = channels.filter((c) => c._id === current || matchesFolder(tree, folder, c.folderId));
   return (
     <div className="channel-tabs flex min-w-0 shrink-0 items-center gap-1 border-b px-2 py-1.5 max-md:hidden">
+      {projectId && <FolderFilter tree={tree} value={folder} onChange={setFolder} />}
       <nav ref={nav} aria-label="Channels" className="flex min-w-0 flex-1 gap-1 overflow-x-auto">
-        {channels.map((c) => (
+        {shown.map((c) => (
           <NavLink
             key={c._id}
+            {...(projectId ? dragProps({ kind: 'channel', id: c._id, projectId }, canFile && c.name !== 'general') : {})}
             to={`${base}/${c._id}`}
             className={cn('flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-sm hover:bg-muted', c._id === current ? 'bg-muted font-medium' : 'text-muted-foreground')}
             aria-current={c._id === current ? 'page' : undefined}
@@ -204,12 +225,27 @@ function ChannelTabs({
         </Button>
       )}
       {topic && <p className="hidden max-w-xs truncate text-xs text-muted-foreground lg:block">{topic}</p>}
+      {projectId && here && here.name !== 'general' && (
+        <FolderPicker projectId={projectId} value={here.folderId} disabled={!canFile} onChange={(to) => void fileItem('channel', here._id, to)} className="max-w-48 shrink-0 text-muted-foreground" />
+      )}
       {adding && <NewChannel projectId={projectId} base={base} onClose={() => setAdding(false)} />}
     </div>
   );
 }
 
-function NewChannel({ projectId, base, onClose, returnFocus }: { projectId?: Id<'projects'>; base: string; onClose: () => void; returnFocus?: React.RefObject<HTMLElement | null> }) {
+export function NewChannel({
+  projectId,
+  folderId,
+  base,
+  onClose,
+  returnFocus,
+}: {
+  projectId?: Id<'projects'>;
+  folderId?: Id<'folders'>;
+  base: string;
+  onClose: () => void;
+  returnFocus?: React.RefObject<HTMLElement | null>;
+}) {
   const w = useWorkspace();
   const create = useMutation(api.channels.create);
   const navigate = useNavigate();
@@ -222,7 +258,7 @@ function NewChannel({ projectId, base, onClose, returnFocus }: { projectId?: Id<
           onSubmit={async (e) => {
             e.preventDefault();
             try {
-              const id = await create({ workspaceId: w.workspace._id, projectId, name, topic: topic || undefined });
+              const id = await create({ workspaceId: w.workspace._id, projectId, folderId, name, topic: topic || undefined });
               onClose();
               navigate(`${base}/${id}`);
             } catch (err) {

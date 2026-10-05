@@ -4,7 +4,7 @@ import { internal } from './_generated/api';
 import type { MutationCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import schema, { runStatus } from './schema';
-import { assertCan, atLeast, fail, memberOf, permsFor, requireMember } from './lib/access';
+import { access, assertCan, atLeast, fail, memberOf, permsFor, requireMember } from './lib/access';
 import { notify } from './lib/notify';
 import { post } from './messages';
 import { deviceAccess, deviceFor, notifyRefusal, starterFor } from './lib/runPolicy';
@@ -41,7 +41,7 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
   if (!agent || agent.kind !== 'agent' || agent.removed || agent.workspaceId !== by.workspaceId) fail('not_found', 'No such agent');
   if (agent._id === by._id) fail('bad_request', 'An agent cannot summon itself');
   const issue = a.issueId ? await ctx.db.get('issues', a.issueId) : null;
-  if (a.issueId && (!issue || issue.workspaceId !== by.workspaceId)) fail('not_found', 'No such issue');
+  if (a.issueId && (!issue || issue.workspaceId !== by.workspaceId || !(await access(ctx, by).open(issue.folderId)))) fail('not_found', 'No such issue');
   const projectId = a.projectId ?? issue?.projectId;
   await assertCan(ctx, by, projectId, 'agents', 'edit');
   const project = projectId ? await ctx.db.get('projects', projectId) : null;
@@ -151,9 +151,14 @@ export const list = query({
       }
     }
     const out = [];
+    const ac = access(ctx, me);
+    const hidden = (await ac.closed()).size > 0;
     for (const run of rows) {
       if (run.workspaceId !== workspaceId) continue;
       if (!atLeast((await permsFor(ctx, me, run.projectId)).agents, 'view')) continue;
+      // A run about something in a folder I cannot see carries its words in the prompt.
+      if (hidden && run.issueId && !(await ac.open((await ctx.db.get('issues', run.issueId))?.folderId))) continue;
+      if (hidden && run.channelId && !(await ac.open((await ctx.db.get('channels', run.channelId))?.folderId))) continue;
       const agent = await ctx.db.get('members', run.agentId);
       const by = await ctx.db.get('members', run.requestedBy);
       out.push({ run, agent: { _id: run.agentId, name: agent?.name ?? 'agent' }, requestedBy: by?.name ?? 'someone' });

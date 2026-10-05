@@ -4,7 +4,7 @@ import { mutation, query } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import schema, { messageKind } from './schema';
-import { assertCan, atLeast, fail, isAdmin, memberOf, permsFor, requireMember } from './lib/access';
+import { assertCanAt, atLeast, fail, isAdmin, memberOf, permsAt, requireMember } from './lib/access';
 import { mentionIds, plain } from './lib/mentions';
 import { notify } from './lib/notify';
 import { onAgentAddressed } from './lib/agentHooks';
@@ -58,7 +58,7 @@ async function readable(ctx: QueryCtx, channelId: Id<'channels'>) {
   if (!channel) return null;
   const me = await memberOf(ctx, channel.workspaceId);
   if (!me) return null;
-  const p = await permsFor(ctx, me, channel.projectId);
+  const p = await permsAt(ctx, me, channel);
   return atLeast(p.chat, 'view') ? { channel, me, perms: p } : null;
 }
 
@@ -120,7 +120,7 @@ export type PostArgs = {
 export async function post(ctx: MutationCtx, me: Doc<'members'>, a: PostArgs): Promise<Id<'messages'>> {
   const channel = await ctx.db.get('channels', a.channelId);
   if (!channel || channel.workspaceId !== me.workspaceId) fail('not_found', 'No such channel');
-  await assertCan(ctx, me, channel.projectId, 'chat', 'comment');
+  await assertCanAt(ctx, me, channel, 'chat', 'comment', 'channel');
   const body = a.body.trim();
   if (!body) fail('bad_request', 'Say something first');
   if (body.length > 20000) fail('bad_request', 'That message is too long');
@@ -244,7 +244,9 @@ async function own(ctx: MutationCtx, id: Id<'messages'>) {
   const m = await ctx.db.get('messages', id);
   if (!m) fail('not_found', 'That message is gone');
   const me = await requireMember(ctx, m.workspaceId);
-  return { m, me };
+  const channel = await ctx.db.get('channels', m.channelId);
+  if (!channel || !atLeast((await permsAt(ctx, me, channel)).chat, 'view')) fail('not_found', 'That message is gone');
+  return { m, me, channel };
 }
 
 export const edit = mutation({
@@ -295,9 +297,8 @@ export const resolve = mutation({
   args: { id: v.id('messages'), resolved: v.boolean() },
   returns: v.null(),
   handler: async (ctx, { id, resolved }) => {
-    const { m, me } = await own(ctx, id);
-    const channel = await ctx.db.get('channels', m.channelId);
-    await assertCan(ctx, me, channel?.projectId, 'chat', 'comment');
+    const { me, channel } = await own(ctx, id);
+    await assertCanAt(ctx, me, channel, 'chat', 'comment', 'message');
     await ctx.db.patch('messages', id, { resolved });
     return null;
   },

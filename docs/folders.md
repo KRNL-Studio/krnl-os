@@ -1,0 +1,49 @@
+# Folders
+
+A project can hold folders (Marketing, Admin, and inside them Campaigns, Q4…), and a folder can hold the project's channels, issues, docs and boards. Everything stays in the project: issues keep the project's numbers (RES-n), and what existed before folders stays unfiled until someone moves it.
+
+## Data
+
+- `folders`: `workspaceId`, `projectId`, optional `parentId` (nesting, any depth up to twenty), `name`, `order` among its siblings, and optional `restrictedTo` (member ids). Indexed by workspace, project and order.
+- `folderId` (optional) on `channels`, `issues`, `docs` and `boards`. Only a top page of a doc carries one: a child page is wherever its top page is. `issues` also has a `by_folderId` index.
+- Everything is additive: no backfill, and a missing `folderId` means "not in a folder". `npm run db:migrate` creates the table and indexes.
+- A project's `general` channel stays at the top: agents and runs post there by default, so everyone who can see the project keeps it.
+
+## Who sees what
+
+A folder with no `restrictedTo` lets in everyone who can see its project. A folder with a list lets in only those members, plus owners and admins (who see everything already). A member sees into a folder only when every folder on the way up lets them in, so a restriction covers everything below it and a subfolder can never be wider than its parent: its audience is the intersection of the lists above it.
+
+Project access is unchanged and still comes first (`permsFor`): a folder can only narrow what someone could already see. A guest limited to one project keeps exactly that, and sees the project's unrestricted folders.
+
+The rule lives in one place, `convex/lib/access.ts`:
+
+- `access(ctx, member)` reads the workspace's folders once per request and works out which ones shut the member out. `at(place)` is `permsFor` for one thing where it is filed, or nothing at all inside a closed folder; `docPlace(doc)` finds a doc's top page; `seesNotice(n)` says whether an inbox item still points at something visible.
+- `permsAt` and `assertCanAt` are the one-call forms. Inside a closed folder, things are "not found", never "forbidden".
+
+Because the check runs on every read, moving something into or out of a restricted folder, or changing a list, takes effect at once. The queries read the folders (and the item), so the change notice for that write wakes every live view that showed it.
+
+## Who may change what
+
+- Anyone who can edit something in a project adds, renames, nests, reorders and deletes its folders, and files what they can edit into folders they can see.
+- Only owners and admins restrict a folder or change its list, and only they may move anything (a folder, an item, or a folder's contents when it is deleted) to where more people would see it. Who sees what is the same kind of decision as room codes and roles, which are theirs already; letting any editor do it would let one member quietly hide work from, or open it up to, the rest.
+- Deleting a folder never deletes what is in it: its folders and items move up to its parent (or the top of the project).
+
+## Every read path
+
+| Path | How |
+| --- | --- |
+| Sidebar, project overview, mentions of channels (`workspaces.get`) | channels and folders filtered by `access` |
+| Issue lists, boards view, counts, My issues (`issues.list`, `issues.mine`) | each issue checked |
+| Direct fetches: `issues.get`, `docs.get`, `boards.load/ops/media`, `messages.list/thread/channel`, doc sync (`prosemirror.ts`) | `permsAt` / `docPlace` |
+| Writes: post, edit, resolve, comment, update, move, delete, doc and board edits, channel changes | `assertCanAt` |
+| Search and jump to (`search.all`) | each hit checked; folders are hits too |
+| Inbox and its count (`inbox.list`, `inbox.unreadCount`) | `seesNotice` |
+| Runs (`runs.list`, `summon`) and agent hand-offs (`onAgentAddressed`) | runs about hidden issues or channels are left out; an agent is not handed words from a folder it is not in |
+| Agent API: checkin, messages, thread, resolve, post, issues, issue, docs, doc_read, doc_write, boards, board_read, board_add, runs, folders | the same helpers |
+| Agent live feed (`agentLive.feed`) | through the agent API's `messages` |
+
+History (imported Claude Code and Codex transcripts) is private to its owner and is not workspace content, so folders do not apply to it.
+
+## Agents
+
+`atlas_folders` lists folder paths; `atlas_folder_add` adds one; `atlas_file` moves an issue, doc, board or channel into a folder (or out, with `folder: ""`); `atlas_channel_add` adds a channel. `atlas_issue_add`, `atlas_doc_write` and `atlas_board_create` take `folder`, and `atlas_issues`, `atlas_docs` and `atlas_boards` filter by it. Folders are named by path, `"Marketing / Campaigns"`, or by a name only one folder has.

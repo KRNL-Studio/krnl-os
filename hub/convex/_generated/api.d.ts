@@ -16,6 +16,7 @@ import type * as boards from "../boards.js";
 import type * as channels from "../channels.js";
 import type * as docs from "../docs.js";
 import type * as docsNode from "../docsNode.js";
+import type * as folders from "../folders.js";
 import type * as history from "../history.js";
 import type * as historyWeb from "../historyWeb.js";
 import type * as http from "../http.js";
@@ -58,6 +59,7 @@ declare const fullApi: ApiFromModules<{
   channels: typeof channels;
   docs: typeof docs;
   docsNode: typeof docsNode;
+  folders: typeof folders;
   history: typeof history;
   historyWeb: typeof historyWeb;
   http: typeof http;
