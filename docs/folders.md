@@ -63,6 +63,7 @@ Anything hidden is answered exactly as anything missing (an issue key, a doc or 
 ## Known limits
 
 - Board images are served from permanent storage URLs. Anyone who once had a board's URL for an image keeps it after the board moves into a folder they cannot see.
+- **Runs are not yet sealed (open, fix planned).** A run gets its device's key, so an agent in a run someone else started can call the API as another agent on the same device, which has no run narrowing it, or mark its own run finished, and reach that agent's full access. Until each run gets its own token (tied to its agent and starters, with finishing left to the runner), do not allow other people to start runs on a device whose agents can see restricted folders. The Agents page says so under "Who can start runs".
 - A long-lived agent session with no runner (an MCP client someone keeps open) acts with its own access, cut to its device owner's, on whatever it reads, including requests from people outside a folder in open channels. Only runs carry their starter's access.
 - Live updates ping a topic when something changes. A member outside a folder can learn that some table changed in the workspace, and when, but never what or where.
 History (imported Claude Code and Codex transcripts) is private to its owner and is not workspace content, so folders do not apply to it.

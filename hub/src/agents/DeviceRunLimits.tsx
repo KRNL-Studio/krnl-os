@@ -62,6 +62,7 @@ function OwnerLimits({ device, people }: { device: Device; people: Member[] }) {
       </label>
       <fieldset className="space-y-2">
         <legend className="mb-2 text-xs font-medium">Allow people</legend>
+        <p className="mb-2 text-xs text-muted-foreground">For now, a run someone starts here can still reach restricted folders your agents can see. Keep restricted work away from devices you open to others until runs get their own access.</p>
         {people.length === 0 && <p className="text-xs text-muted-foreground">Invite people to this workspace to allow them here.</p>}
         {people.map(({ member: person }) => {
           const checked = allowed.includes(person._id);
