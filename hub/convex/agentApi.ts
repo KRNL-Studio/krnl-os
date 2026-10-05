@@ -659,7 +659,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const issue = str(a, 'issue') ? await issueFor(ctx, me, str(a, 'issue')!) : undefined;
     const project = await projectFor(ctx, me, str(a, 'project'));
     const runId = await summon(ctx, me, { agentId: agent._id, prompt: need(a, 'prompt'), issueId: issue?._id, projectId: project?._id ?? issue?.projectId, cwd: str(a, 'cwd', 500) });
-    return { run: runId };
+    return typeof runId === 'string' ? { run: runId } : runId;
   },
 
   async runs(ctx, me, a) {

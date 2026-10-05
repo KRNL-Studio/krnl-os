@@ -63,6 +63,10 @@ http.route({
         if (!r.needsMember) return json({ result: r.result });
       }
       const result = await ctx.runMutation(internal.agentApi.call, call);
+      if (b.action === 'summon' && result && typeof result === 'object' && 'error' in result) {
+        const refusal = result as { error: { code: string; message: string } };
+        return json(refusal, STATUS[refusal.error.code] ?? 400);
+      }
       return json({ result });
     } catch (e) {
       if (e instanceof ConvexError) {

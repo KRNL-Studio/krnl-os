@@ -21,6 +21,7 @@ import { Composer } from '@/chat/Composer';
 import { errorText } from '@/lib/errors';
 import { AssigneePicker, PriorityPicker, StatusPicker } from './pickers';
 import { SummonDialog } from '@/agents/SummonDialog';
+import { useRunAvailability } from '@/agents/useRunAvailability';
 import { atLeast } from '@/shell/workspace';
 
 export function IssueDetail() {
@@ -28,6 +29,7 @@ export function IssueDetail() {
   const w = useWorkspace();
   const entry = useProject(projectId)!;
   const data = useQuery(api.issues.get, { issueId: issueId as Id<'issues'> });
+  const runAvailability = useRunAvailability();
   const update = useUpdateIssue();
   const comment = useMutation(api.issues.comment);
   const remove = useMutation(api.issues.remove);
@@ -130,7 +132,7 @@ export function IssueDetail() {
       >
         <Button data-mobile-only className="md:hidden" variant="ghost" size="sm" aria-label="Issue properties" aria-haspopup="dialog" onClick={() => setPropertiesOpen(true)}><SlidersHorizontal /> Details</Button>
         {atLeast(entry.perms.agents, 'edit') && (
-          <Button variant="outline" size="sm" aria-label="Hand to an agent" aria-haspopup="dialog" onClick={() => setRunning(true)}>
+          <Button variant="outline" size="sm" aria-label="Hand to an agent" aria-haspopup="dialog" onClick={() => setRunning(true)} disabled={!runAvailability?.some((a) => a.access.allowed)} title={runAvailability?.some((a) => a.access.allowed) ? 'Hand to an agent' : runAvailability?.[0]?.access.reason ?? 'Checking run access'}>
             <Bot /> <span data-mobile-hide>Hand to an agent</span><span data-mobile-only className="hidden">Agent</span>
           </Button>
         )}

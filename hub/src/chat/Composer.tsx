@@ -6,6 +6,7 @@ import { Button } from '@/components/ui/button';
 import { Avatar } from '@/shell/Avatar';
 import { useWorkspace } from '@/shell/workspace';
 import { cn } from '@/lib/utils';
+import { useRunAvailability } from '@/agents/useRunAvailability';
 
 export type ComposerHandle = { focus: () => void; setText: (s: string) => void };
 
@@ -52,6 +53,7 @@ export const Composer = forwardRef<
   }
 >(function Composer({ placeholder, onSend, disabled, onArrowUpEmpty, allowQuestion = true, initial, onCancel, compact }, ref) {
   const people = useMentionables();
+  const availability = useRunAvailability();
   const [text, setText] = useState(initial?.text ?? '');
   const [question, setQuestion] = useState(false);
   const [query, setQuery] = useState<{ start: number; q: string } | null>(null);
@@ -148,7 +150,9 @@ export const Composer = forwardRef<
     <div className={cn('relative rounded-xl bg-card shadow-raised transition-shadow focus-within:ring-2 focus-within:ring-ring/35', compact && 'rounded-md', !onCancel && 'max-md:flex max-md:items-end max-md:rounded-[22px] max-md:p-1')}>
       {query && matches.length > 0 && (
         <ul id={listId} role="listbox" aria-label="Mention someone" className="absolute bottom-full left-0 z-20 mb-1 max-h-[min(280px,45vh)] w-72 max-w-full overflow-y-auto rounded-xl border bg-popover p-1 shadow-raised">
-          {matches.map((c, i) => (
+          {matches.map((c, i) => {
+            const reason = c.kind === 'agent' ? availability?.find((a) => a.agentId === c.id)?.access.reason : undefined;
+            return (
             <li
               key={c.id}
               role="option"
@@ -159,10 +163,12 @@ export const Composer = forwardRef<
               className={cn('flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-sm', i === active && 'bg-muted')}
             >
               <Avatar name={c.name} url={c.avatarUrl} agent={c.kind === 'agent'} size={20} />
-              <span className="truncate">{c.name}</span>
-              {c.kind === 'agent' && <span className="ml-auto text-xs text-muted-foreground">agent</span>}
+              <span className="min-w-0 flex-1"><span className="block truncate">{c.name}</span>
+                {reason && <span className="block text-xs text-muted-foreground">Run unavailable: {reason} You can still mention this agent.</span>}
+              </span>
+              {c.kind === 'agent' && !reason && <span className="ml-auto text-xs text-muted-foreground">agent</span>}
             </li>
-          ))}
+          ); })}
         </ul>
       )}
       <textarea

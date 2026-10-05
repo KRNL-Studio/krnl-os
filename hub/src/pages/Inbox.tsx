@@ -138,6 +138,7 @@ function Row({ item }: { item: Item }) {
       const thread = n.messageId ? `?m=${n.messageId}` : '';
       navigate(projectId ? `${base}/p/${projectId}/chat${thread}` : `${base}/chat/${n.channelId}${thread}`);
     } else if (n.runId) navigate(`${base}/agents?run=${n.runId}`);
+    else if (n.kind === 'run') navigate(`${base}/agents`);
   };
 
   return (

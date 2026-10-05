@@ -1,0 +1,71 @@
+import { v } from 'convex/values';
+import type { Doc } from '../_generated/dataModel';
+import type { MutationCtx, QueryCtx } from '../_generated/server';
+import { notify } from './notify';
+
+type Ctx = MutationCtx | QueryCtx;
+export const DAY = 86_400_000;
+const USAGE_DISPLAY_MAX = 1000;
+export const accessOut = v.object({
+  allowed: v.boolean(),
+  reason: v.optional(v.string()),
+  used: v.number(),
+  usageCapped: v.boolean(),
+  limit: v.union(v.number(), v.null()),
+  remaining: v.union(v.number(), v.null()),
+  resetsAt: v.optional(v.number()),
+});
+
+/** Named agents run on their host's key. A name, createdBy or reported device
+ *  string cannot establish ownership. Disconnected and malformed agents fail closed. */
+export async function deviceFor(ctx: Ctx, agent: Doc<'members'>) {
+  if (agent.kind !== 'agent' || agent.removed) return null;
+  const host = agent.agent?.hostId ? await ctx.db.get('members', agent.agent.hostId) : agent;
+  if (!host || host.kind !== 'agent' || host.removed || host.workspaceId !== agent.workspaceId || host.agent?.hostId) return null;
+  const key = host.agent?.keyId ? await ctx.db.get('apiKeys', host.agent.keyId) : null;
+  if (!key || key.revoked || key.workspaceId !== agent.workspaceId || (agent.agent?.hostId && agent.agent.keyId !== key._id)) return null;
+  const owner = await ctx.db.get('members', key.createdBy);
+  if (!owner || owner.kind !== 'human' || owner.removed || owner.workspaceId !== agent.workspaceId) return null;
+  return { key, owner };
+}
+
+export async function starterFor(ctx: Ctx, by: Doc<'members'>) {
+  return by.kind === 'human' && !by.removed ? by : (await deviceFor(ctx, by))?.owner ?? null;
+}
+
+export async function deviceAccess(ctx: Ctx, key: Doc<'apiKeys'>, owner: Doc<'members'>, starter: Doc<'members'>) {
+  const own = starter._id === owner._id;
+  const permitted = own || !!key.runSettings?.allowed.includes(starter._id);
+  const override = key.runSettings?.overrides.find((o) => o.memberId === starter._id);
+  const limit = own ? null : override ? override.limit : key.runSettings?.dailyLimit ?? 20;
+  // The index appends _creationTime. Read only this person's rolling window,
+  // bounded by the configured quota, or by the display cap for unlimited
+  // people. One extra display row identifies a lower bound of 1000+.
+  const rows = await ctx.db.query('runs')
+    .withIndex('by_deviceKeyId_and_starterId', (q) => q.eq('deviceKeyId', key._id).eq('starterId', starter._id).gt('_creationTime', Date.now() - DAY))
+    .order('desc').take(Math.max(USAGE_DISPLAY_MAX + 1, limit ?? 0));
+  const used = Math.min(rows.length, USAGE_DISPLAY_MAX);
+  const full = limit !== null && rows.length >= limit;
+  // If a limit was reduced, enough of the newest runs must age out to get below it.
+  const resetsAt = rows.length && limit !== 0 ? rows[Math.min(rows.length, limit ?? rows.length) - 1]._creationTime + DAY : undefined;
+  const reason = !permitted
+    ? `Runs on ${key.label} are limited to people ${owner.name} allows. Ask ${owner.name} to add you on the Agents page.`
+    : full
+      ? limit === 0
+        ? `${owner.name} has set your run limit on ${key.label} to 0. Ask ${owner.name} to change it on the Agents page.`
+        : `You have used your ${limit} ${limit === 1 ? 'run' : 'runs'} on ${key.label} in the last 24 hours; the next run becomes available ${new Date(resetsAt!).toLocaleString('en-GB', { timeZone: 'UTC', dateStyle: 'medium', timeStyle: 'short' })} UTC. Ask ${owner.name} to change your limit on the Agents page.`
+      : undefined;
+  return { allowed: permitted && !full, reason, used, usageCapped: rows.length > USAGE_DISPLAY_MAX, limit, remaining: limit === null ? null : permitted ? Math.max(0, limit - rows.length) : 0, resetsAt };
+}
+
+/** Called before returning a refusal, so the receipt and notification commit
+ *  together. Serializable mutations also deduplicate concurrent refusals. */
+export async function notifyRefusal(ctx: MutationCtx, key: Doc<'apiKeys'>, owner: Doc<'members'>, starter: Doc<'members'>, reason: string) {
+  const row = await ctx.db.query('runRefusals')
+    .withIndex('by_deviceKeyId_and_starterId', (q) => q.eq('deviceKeyId', key._id).eq('starterId', starter._id)).unique();
+  const now = Date.now();
+  if (row && now - row.notifiedAt < DAY) return;
+  if (row) await ctx.db.patch('runRefusals', row._id, { notifiedAt: now });
+  else await ctx.db.insert('runRefusals', { workspaceId: key.workspaceId, deviceKeyId: key._id, starterId: starter._id, notifiedAt: now });
+  await notify(ctx, owner._id, { workspaceId: key.workspaceId, kind: 'run', actorId: starter._id, title: `${starter.name} could not start a run on ${key.label}`, preview: reason });
+}
