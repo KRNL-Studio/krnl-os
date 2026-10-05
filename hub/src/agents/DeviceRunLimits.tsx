@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { Fragment, useState } from 'react';
 import { useMutation } from 'convex/react';
 import type { FunctionReturnType } from 'convex/server';
 import { toast } from 'sonner';
@@ -44,14 +44,21 @@ function HeldRuns({ device }: { device: Device }) {
   const ask = (what: string) => confirm(`Release ${what}?\n\n${RELEASE_WARNING}`);
   return <div className="space-y-2 border-t border-border/70 px-3 py-3 text-xs">
     <p className="text-sm font-medium">Held to runs</p>
-    <p className="text-muted-foreground">While someone else's run is held here, every agent on {device.label}, your own sessions too, reaches only what that person can, and your history is closed. A run is let go of once its runner has seen everything it started end. A runner that was stopped or killed never lets go, so its runs stay here until you release them. {RELEASE_WARNING}</p>
+    <p className="text-muted-foreground">While someone else's run is held here, every agent on {device.label}, your own sessions too, reaches only what that person can, and your history is closed. A run is let go of once everything it started has ended. If its runner was stopped or killed, it stays until you release it.</p>
+    <p className="text-muted-foreground">Only release a run once nothing it started is still going on this device.</p>
     {held.unreadable && <p className="text-destructive">More runs are held here than Atlas reads at once, so this device reaches nothing restricted until they are released.</p>}
     <ul className="space-y-1">
-      {held.runs.map((r) => <li key={r.runId} className="flex flex-wrap items-center gap-2 rounded-md border p-2">
-        <span className="min-w-0 flex-1 break-words">
-          <span className="font-medium">{r.agent}</span> · started by {r.startedBy} · {r.status}
-          {r.quiet ? ` · runner not heard from since ${formatDistanceToNowStrict(r.heardAt, { addSuffix: true })}` : ''}
-          {r.foreign ? ' · narrows this device' : ''}
+      {held.runs.map((r) => <li key={r.runId} className="flex items-center gap-2 rounded-md border p-2">
+        <span className="min-w-0 flex-1">
+          <span className="block truncate font-medium">{r.agent}</span>
+          <span className="block text-muted-foreground">
+            <Facts items={[
+              `started by ${r.foreign ? r.startedBy : 'you'}`,
+              r.status,
+              r.quiet && `runner quiet since ${formatDistanceToNowStrict(r.heardAt, { addSuffix: true })}`,
+              r.foreign && 'narrows this device',
+            ]} />
+          </span>
         </span>
         <Button type="button" variant="outline" size="sm" onClick={() => {
           if (ask(`${r.agent}'s run, started by ${r.startedBy}`)) void release({ runId: r.runId }).then(() => toast.success('Run released'), (e) => toast.error(errorText(e)));
@@ -62,6 +69,12 @@ function HeldRuns({ device }: { device: Device }) {
       if (ask(`every run held on ${device.label}`)) void releaseAll({ keyId: device.keyId }).then((n) => toast.success(`${n} ${n === 1 ? 'run' : 'runs'} released`), (e) => toast.error(errorText(e)));
     }}>Release all</Button>}
   </div>;
+}
+
+/** Short facts joined by middle dots, each kept whole, so a line never starts with a dot. */
+function Facts({ items }: { items: (string | false)[] }) {
+  const shown = items.filter((x): x is string => !!x);
+  return <>{shown.map((x, i) => <Fragment key={x}>{i > 0 && ' '}<span className="whitespace-nowrap">{x}{i < shown.length - 1 && ' ·'}</span></Fragment>)}</>;
 }
 
 function OwnerLimits({ device, people }: { device: Device; people: Member[] }) {

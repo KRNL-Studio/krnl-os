@@ -1,7 +1,8 @@
 // @vitest-environment node
 // The device side of sealed runs (public/agent/atlas-runner.mjs and atlas-mcp.mjs), against a fake
-// hub on a local port: what the child is given, the heartbeats for a run that prints nothing, and
-// the release secret on the last report. The runner runs for real, with --once, from a temp copy.
+// hub on a local port: what the child is given, the heartbeats for a run that prints nothing, the
+// release secret on a held run's last report, and what is left going after a run (killed for a held
+// run, kept for the owner's own). The runner runs for real, mostly with --once, from a temp copy.
 import { afterEach, expect, test } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -18,6 +19,7 @@ const DEVICE_KEY = 'atlas_device-key-for-the-test-0123456789';
 const tempDirs: string[] = [];
 const servers: http.Server[] = [];
 const pids: number[] = []; // processes the tests' runs left going, stopped after each test
+const units: string[] = []; // transient systemd units the tests started, stopped after each test
 const alive = (pid: number) => {
   try {
     process.kill(pid, 0);
@@ -34,16 +36,19 @@ const tmp = () => {
 
 afterEach(async () => {
   for (const pid of pids.splice(0)) if (alive(pid)) process.kill(pid, 'SIGKILL');
+  for (const unit of units.splice(0)) spawnSync('systemctl', ['--user', 'stop', unit], { stdio: 'ignore', timeout: 15_000 });
   for (const s of servers.splice(0)) await new Promise((r) => s.close(r));
   for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
 });
 
 type Call = { auth: string; agent?: string; action: string; args: Record<string, unknown>; at: number };
 
-/** A hub that hands out one run, and answers its claim as a sealing hub does (or, with `old`, as one from before). */
-async function fakeHub({ old = false, id = 'run1' } = {}) {
+/** A hub that hands out its runs one at a time, each until it is claimed, and answers a claim as a
+ *  sealing hub does for someone else's run (or, with `owner`, for the device owner's own: no release
+ *  secret; with `old`, as a hub from before sealed runs). */
+async function fakeHub({ old = false, owner = false, id = 'run1', ids = [id] } = {}) {
   const calls: Call[] = [];
-  let handed = false;
+  const claimed = new Set<unknown>();
   const server = http.createServer((req, res) => {
     let body = '';
     req.on('data', (c) => (body += c));
@@ -52,9 +57,12 @@ async function fakeHub({ old = false, id = 'run1' } = {}) {
       calls.push({ auth: req.headers.authorization ?? '', agent: b.agent, action: b.action, args: b.args ?? {}, at: Date.now() });
       let result: unknown = {};
       if (b.action === 'runner_poll') {
-        result = { runs: handed ? [] : [{ id, agent: 'fake@testbox', prompt: 'hello' }], cancelled: [], update: null };
-        handed = true;
-      } else if (b.action === 'run_claim') result = old ? { won: true } : { won: true, token: 'atlasrun_the-run-token', release: 'atlasrel_the-release' };
+        const next = ids.find((i) => !claimed.has(i));
+        result = { runs: next ? [{ id: next, agent: 'fake@testbox', prompt: 'hello' }] : [], cancelled: [], update: null };
+      } else if (b.action === 'run_claim') {
+        claimed.add(b.args?.id);
+        result = old ? { won: true } : owner ? { won: true, token: 'atlasrun_the-run-token' } : { won: true, token: 'atlasrun_the-run-token', release: 'atlasrel_the-release' };
+      }
       else if (b.action === 'run_update') result = { status: 'running' };
       res.setHeader('content-type', 'application/json');
       res.end(JSON.stringify({ result }));
@@ -76,24 +84,43 @@ setTimeout(() => process.exit(0), ${quietMs});
   return { ...rest, env: JSON.parse(fs.readFileSync(path.join(dir, 'child-env.json'), 'utf8')) as { key: string | null; token: string | null; run: string; agent: string } };
 }
 
-/** Run the kit's runner once against `url`, with an agent whose code is `source(dir)`. */
-async function runChild(url: string, source: (dir: string) => string, env: Record<string, string> = {}) {
+/** A temp copy of the kit, with an agent whose code is `source(dir)` and a config for `url`. */
+function kitCopy(url: string, source: (dir: string) => string) {
   const dir = tmp();
   for (const f of KIT_FILES as string[]) fs.copyFileSync(path.join(AGENT, f), path.join(dir, f));
   const child = path.join(dir, 'child.mjs');
   fs.writeFileSync(child, source(dir));
   const config = path.join(dir, 'agent.json');
   fs.writeFileSync(config, JSON.stringify({ url, key: DEVICE_KEY, device: 'testbox', agents: { fake: { cmd: [process.execPath, child] } }, dirs: { default: dir } }), { mode: 0o600 });
-  const p = spawn(process.execPath, [path.join(dir, 'atlas-runner.mjs'), '--once', '--config', config], {
-    // A device key in the runner's own environment must not reach a sealed run's child either.
-    env: { ...process.env, HOME: dir, ATLAS_KEY: DEVICE_KEY, ATLAS_RUNNER_TAIL_MS: '40', ATLAS_RUNNER_BEAT_MS: '150', ...env },
+  return { dir, config, runner: path.join(dir, 'atlas-runner.mjs') };
+}
+
+// A device key in the runner's own environment must not reach a sealed run's child either.
+const RUNNER_ENV = { ATLAS_KEY: DEVICE_KEY, ATLAS_RUNNER_TAIL_MS: '40', ATLAS_RUNNER_BEAT_MS: '150', ATLAS_RUNNER_IDLE_MS: '200' };
+
+/** Start the kit's runner against `url` (with `once`, for one cycle), with an agent whose code is `source(dir)`. */
+function startRunner(url: string, source: (dir: string) => string, env: Record<string, string> = {}, once = true) {
+  const { dir, config, runner } = kitCopy(url, source);
+  const p = spawn(process.execPath, [runner, ...(once ? ['--once'] : []), '--config', config], {
+    env: { ...process.env, HOME: dir, ...RUNNER_ENV, ...env },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
-  let log = '';
-  p.stdout.on('data', (b) => (log += b));
-  p.stderr.on('data', (b) => (log += b));
-  const code = await new Promise<number | null>((r) => p.on('close', r));
-  return { dir, code, log };
+  const out = { dir, p, log: '', closed: new Promise<number | null>((r) => p.on('close', r)) };
+  p.stdout.on('data', (b) => (out.log += b));
+  p.stderr.on('data', (b) => (out.log += b));
+  return out;
+}
+
+/** Run the kit's runner once against `url`, with an agent whose code is `source(dir)`. */
+async function runChild(url: string, source: (dir: string) => string, env: Record<string, string> = {}) {
+  const r = startRunner(url, source, env);
+  const code = await r.closed;
+  return { dir: r.dir, code, log: r.log };
+}
+
+/** Wait for `ok()`, up to `ms`. */
+async function until(ok: () => boolean, ms = 15_000) {
+  for (const end = Date.now() + ms; !ok(); await new Promise((r) => setTimeout(r, 50))) if (Date.now() > end) throw new Error('timed out waiting');
 }
 
 /** An agent that starts a process of its own and exits at once. The process writes its pid, lives for
@@ -114,7 +141,21 @@ function leftPid(dir: string) {
   return pid;
 }
 
-const scopes = process.platform === 'linux' && spawnSync('systemd-run', ['--user', '--scope', '--quiet', '--collect', '--', 'true'], { stdio: 'ignore', timeout: 15_000 }).status === 0;
+/** Whether runs get systemd scopes here, and if not, why: said in the test output, so CI shows whether the scope tests ran. */
+const [scopes, noScopes] = ((): [boolean, string] => {
+  if (process.platform !== 'linux') return [false, `not Linux (${process.platform})`];
+  const r = spawnSync('systemd-run', ['--user', '--scope', '--quiet', '--collect', '--', 'true'], { encoding: 'utf8', timeout: 15_000 });
+  if (r.error) return [false, `systemd-run cannot be started (${r.error.message})`];
+  return r.status === 0 ? [true, ''] : [false, `systemd-run --user --scope failed (exit ${r.status}): ${(r.stderr || '').trim().split('\n')[0]}`];
+})();
+const isActive = (unit: string) => spawnSync('systemctl', ['--user', 'is-active', unit], { encoding: 'utf8' }).stdout.trim();
+
+// Says in the output whether the [systemd] tests run (straight to stdout: the default reporter keeps a passing test's console
+// quiet). CI sets ATLAS_REQUIRE_SCOPES, so there they cannot quietly be skipped.
+test('whether the systemd scope tests run here', () => {
+  process.stdout.write((scopes ? 'systemd scope tests: RUN (systemd-run --user --scope works here)' : `systemd scope tests: SKIPPED, ${noScopes}`) + '\n');
+  if (process.env.ATLAS_REQUIRE_SCOPES) expect(scopes, noScopes).toBe(true);
+});
 
 test('a sealed run gets its token, not the device key; a quiet run gets heartbeats; the last report lets go', async () => {
   const hub = await fakeHub();
@@ -166,7 +207,7 @@ test("the MCP server in a run speaks with the run's token, never the key on disk
 
 const reports = (calls: Call[]) => calls.filter((c) => c.action === 'run_update' && c.args.status);
 
-test.skipIf(!scopes)("with systemd, a run is not let go of while a process it left going lives, even in a new session", async () => {
+test.skipIf(!scopes)("[systemd] a held run is not let go of while a process it left going lives, even in a new session", async () => {
   const id = `test-${randomUUID()}`;
   const hub = await fakeHub({ id });
   // It outlives the agent by about 1.5 s, inside the 10 s grace, and ends by itself.
@@ -185,7 +226,7 @@ test.skipIf(!scopes)("with systemd, a run is not let go of while a process it le
   expect(log).toContain(`atlas-run-${id}.scope`);
 });
 
-test.skipIf(!scopes)('with systemd, what a run leaves going is killed after the grace, and then the run is let go of', async () => {
+test.skipIf(!scopes)('[systemd] what a held run leaves going is killed after the grace, and then the run is let go of', async () => {
   const id = `test-${randomUUID()}`;
   const hub = await fakeHub({ id });
   const { dir, code, log } = await runChild(hub.url, leavesBehind(60_000, true), { ATLAS_RUNNER_GRACE_MS: '300' });
@@ -196,7 +237,7 @@ test.skipIf(!scopes)('with systemd, what a run leaves going is killed after the 
   expect(reports(hub.calls).at(-1)!.args).toMatchObject({ id, status: 'done', release: 'atlasrel_the-release' });
 });
 
-test("without systemd, the run's process group is killed before the run is let go of", async () => {
+test("without systemd, a held run's process group is killed before the run is let go of", async () => {
   const hub = await fakeHub();
   const { dir, code, log } = await runChild(hub.url, leavesBehind(60_000, false), { ATLAS_RUNNER_SCOPE: '0', ATLAS_RUNNER_GRACE_MS: '300' });
   expect(code, log).toBe(0);
@@ -223,4 +264,98 @@ test('the runner says it holds its runs when it polls', async () => {
   const hub = await fakeHub();
   await runOnce(hub.url, 50);
   expect(hub.calls.find((c) => c.action === 'runner_poll')!.args).toMatchObject({ sealed: true, device: 'testbox' });
+});
+
+/* The device owner's own runs: the hub gives them no release secret, since they narrow nothing. What
+   they start (a dev server the owner asked for) keeps going after they end, and after the runner
+   stops; only a cancel, a timeout or the runner stopping while the run is still going stops it all. */
+
+/** An agent that starts a process of its own, in its own scope or group, writes `<run id>.left` with
+ *  its pid and exits. A run whose id ends in "busy" writes `<run id>.pid` and stays going instead. */
+const startsSomething = (dir: string) => `import { spawn } from 'node:child_process';
+import fs from 'node:fs';
+import path from 'node:path';
+const id = process.env.ATLAS_RUN_ID;
+const at = (n) => path.join(${JSON.stringify(dir)}, id + '.' + n);
+const p = spawn(process.execPath, ['-e', 'setTimeout(() => {}, 120000)'], { stdio: 'ignore' });
+p.unref();
+fs.writeFileSync(at('left'), String(p.pid));
+fs.writeFileSync(at('pid'), String(process.pid));
+setTimeout(() => process.exit(0), id.endsWith('busy') ? 120000 : 300);
+`;
+
+/** The pid a run's agent or what it started wrote, kept to be stopped after the test. */
+function pidOf(dir: string, file: string) {
+  const pid = Number(fs.readFileSync(path.join(dir, file), 'utf8'));
+  pids.push(pid);
+  return pid;
+}
+
+const modes = [
+  { name: 'systemd', on: scopes, env: {} },
+  { name: 'process group', on: process.platform !== 'win32', env: { ATLAS_RUNNER_SCOPE: '0' } },
+];
+
+for (const mode of modes) {
+  test.skipIf(!mode.on)(`[${mode.name}] the owner's own run is reported at once, and what it started keeps running`, async () => {
+    const id = `test-${randomUUID()}`;
+    const hub = await fakeHub({ owner: true, id });
+    const t0 = Date.now();
+    // A grace long enough that waiting for it would show.
+    const { dir, code, log } = await runChild(hub.url, startsSomething, { ...mode.env, ATLAS_RUNNER_GRACE_MS: '30000' });
+    expect(code, log).toBe(0);
+    expect(Date.now() - t0).toBeLessThan(15_000);
+    const left = pidOf(dir, `${id}.left`);
+    // One report, the end, with no release secret: nothing was held.
+    expect(reports(hub.calls).map((c) => c.args)).toEqual([{ id, status: 'done', exit: 0, tail: '' }]);
+    expect(log).toContain('they keep running');
+    expect(log).not.toContain('stopping what is left');
+    // The runner is gone; what the run started is not (the test stops it).
+    expect(alive(left)).toBe(true);
+    if (mode.name === 'systemd') expect(isActive(`atlas-run-${id}.scope`)).toBe('active');
+  });
+
+  test.skipIf(!mode.on)(`[${mode.name}] when the runner stops, it stops the runs still going, not what finished owner runs left`, async () => {
+    const id = `test-${randomUUID()}`;
+    const [finished, busy] = [`${id}-done`, `${id}-busy`];
+    const hub = await fakeHub({ owner: true, ids: [finished, busy] });
+    const r = startRunner(hub.url, startsSomething, mode.env, false);
+    await until(() => fs.existsSync(path.join(r.dir, `${busy}.left`)) && reports(hub.calls).some((c) => c.args.id === finished));
+    const kept = pidOf(r.dir, `${finished}.left`);
+    const [busyAgent, busyLeft] = [pidOf(r.dir, `${busy}.pid`), pidOf(r.dir, `${busy}.left`)];
+    r.p.kill('SIGTERM');
+    expect(await r.closed, r.log).toBe(0);
+    expect(r.log).toContain('stopping 1 run(s)');
+    // The run still going, and everything it started, is stopped and reported.
+    expect(alive(busyAgent)).toBe(false);
+    expect(alive(busyLeft)).toBe(false);
+    expect(reports(hub.calls).find((c) => c.args.id === busy)!.args).toMatchObject({ status: 'failed', tail: expect.stringContaining('runner stopped') });
+    // What the finished run started lives on.
+    expect(alive(kept)).toBe(true);
+    if (mode.name === 'systemd') {
+      expect(isActive(`atlas-run-${finished}.scope`)).toBe('active');
+      expect(isActive(`atlas-run-${busy}.scope`)).not.toBe('active');
+    }
+  });
+}
+
+test.skipIf(!scopes)("[systemd] what an owner run started outlives the runner's own service being stopped (as on an update or restart)", async () => {
+  const id = `test-${randomUUID()}`;
+  const hub = await fakeHub({ owner: true, id });
+  const { dir, config, runner } = kitCopy(hub.url, startsSomething);
+  // The runner as a user service, as install.sh sets it up: stopping a service kills everything in its cgroup.
+  const service = `atlas-runner-test-${randomUUID()}.service`;
+  units.push(service);
+  const setenv = Object.entries({ HOME: dir, PATH: process.env.PATH ?? '/usr/bin:/bin', ...RUNNER_ENV }).map(([k, v]) => `--setenv=${k}=${v}`);
+  const started = spawnSync('systemd-run', ['--user', '--quiet', '--collect', `--unit=${service}`, ...setenv, '--', process.execPath, runner, '--config', config], { encoding: 'utf8', timeout: 15_000 });
+  expect(started.status, started.stderr).toBe(0);
+  await until(() => fs.existsSync(path.join(dir, `${id}.left`)) && reports(hub.calls).length > 0);
+  const left = pidOf(dir, `${id}.left`);
+  const scope = `atlas-run-${id}.scope`;
+  // It is in the run's scope, not in the runner's service.
+  expect(fs.readFileSync(`/proc/${left}/cgroup`, 'utf8')).toContain(scope);
+  expect(spawnSync('systemctl', ['--user', 'stop', service], { timeout: 30_000 }).status).toBe(0);
+  expect(isActive(service)).not.toBe('active');
+  expect(alive(left)).toBe(true);
+  expect(isActive(scope)).toBe('active');
 });

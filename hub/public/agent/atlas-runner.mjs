@@ -51,17 +51,21 @@
  * Sealed runs: claiming a run returns its own token, and the child gets that
  * (ATLAS_RUN_TOKEN), never the device key. The token speaks only as the run's
  * agent, with no more than its starter can reach, and only while the run is
- * going. The claim also returns a release secret the runner keeps to itself.
- * While someone else's run is held, the hub cuts every call from this device to
- * that person's access, and only the release secret (or the owner, on the
- * Agents page) lets go. The runner sends it once everything the run started is
- * gone, not just the child: on Linux with a systemd user manager each run gets
- * its own scope (atlas-run-<id>.scope), elsewhere its own process group, and
- * what is left in it a few seconds after the child exits is killed first. A
- * run that sets out to escape can: `systemd-run --user`, cron or launchd leave
- * a scope, and setsid or a double fork leaves a process group (macOS, and Linux
- * without systemd). This keeps careless runs from outliving their release; it
- * is no wall against a hostile one (docs/folders.md, "Sealed runs"). The runner
+ * going. Every run gets its own systemd scope (atlas-run-<id>.scope) on Linux
+ * with a systemd user manager, elsewhere its own process group, so a cancel, a
+ * timeout or stopping the runner stops all of it, not just the child.
+ * For someone else's run (a held run), the claim also returns a release secret
+ * the runner keeps to itself. While such a run is held, the hub cuts every call
+ * from this device to that person's access, and only the release secret (or
+ * the owner, on the Agents page) lets go. The runner sends it once everything
+ * the run started is gone: what is left in its scope or group a few seconds
+ * after the child exits is killed first. A run that sets out to escape can:
+ * `systemd-run --user`, cron or launchd leave a scope, and setsid or a double
+ * fork leaves a process group (macOS, and Linux without systemd). This keeps
+ * careless runs from outliving their release; it is no wall against a hostile
+ * one (docs/folders.md, "Sealed runs"). The owner's own runs narrow nothing and
+ * get no secret, so what they start (a dev server the owner asked for) keeps
+ * going after they end, and after the runner stops or updates. The runner
  * also sends a heartbeat for each run at least every few minutes, quiet or not,
  * so its token keeps working. A hub that issues no token (an older one) gets
  * the old behaviour: the child has the device key. On Windows, only the child
@@ -473,7 +477,7 @@ function boxFor(run, p) {
   return box;
 }
 
-/** After the child exits: wait a little for what it left going, then stop it. True once all of it is gone. */
+/** After a held run's child exits, or a run is stopped: wait a little for what is left, then stop it. True once all of it is gone. */
 async function reap(box) {
   for (const [wait, sig] of [[LEFT_GRACE_MS, 'SIGTERM'], [KILL_GRACE_MS, 'SIGKILL'], [5000, null]]) {
     for (const until = Date.now() + wait; Date.now() < until; await sleep(200)) if (!(await box.alive())) return true;
@@ -517,10 +521,12 @@ async function report(runId, args) {
 }
 
 /** Start a claimed run. `started` is called once it is in `active` (or refused). `claim` is what
- *  run_claim returned: the run's own token for the child and the release secret for the last report,
- *  both missing from a hub that does not issue them. */
+ *  run_claim returned: the run's own token for the child and, for a held run (someone else's), the
+ *  release secret for the last report; a hub that does not issue them returns neither. */
 async function launch(run, started = () => {}, claim = {}) {
-  const finalReport = (args, letGo = true) => report(run.id, { ...args, ...(letGo && claim.release ? { release: claim.release } : {}) });
+  // Held: the device is narrowed to this run until its last report lets go, so nothing it started may outlive that.
+  const held = !!claim.release;
+  const finalReport = (args, letGo = true) => report(run.id, { ...args, ...(letGo && held ? { release: claim.release } : {}) });
   // A named agent (Scout) runs as one of this device's agents (claude-code@macbook).
   const agent = MINE[run.via || run.agent];
   let cwd, p;
@@ -547,7 +553,7 @@ async function launch(run, started = () => {}, claim = {}) {
     return finalReport({ status: 'failed', tail: `[atlas-runner] could not start ${p.file}: ${e.message}` });
   }
   box.pgid = child.pid;
-  const entry = { run, child, box, ring: '', lastTail: '', killed: null, done: false, started: Date.now(), lastSent: Date.now() };
+  const entry = { run, child, box, held, ring: '', lastTail: '', killed: null, done: false, started: Date.now(), lastSent: Date.now() };
   active.set(run.id, entry);
   started();
   say(`▸ ${run.agent} started run ${run.id} in ${cwd}`);
@@ -594,6 +600,16 @@ async function launch(run, started = () => {}, claim = {}) {
     try {
       const ended = { status, exit, tail: out };
       if (err || !(await box.alive())) return await finalReport(ended);
+      // The owner's own run (or one from a hub that holds none) ends now, and what it started keeps going
+      // (a dev server the owner asked for), unless the run was stopped: cancelled, timed out or the runner stopping.
+      if (!held && !entry.killed) {
+        say(`run ${run.id} left processes going in ${box.what}; they keep running`);
+        return await finalReport(ended);
+      }
+      if (!held) {
+        await Promise.all([finalReport(ended), reap(box)]);
+        return;
+      }
       // The child is gone but something it started is not. The run ends now (its token stops working);
       // the device stays held to it until all of that is gone too.
       say(`run ${run.id} left processes going in ${box.what}; letting go of it once they end`);
@@ -612,9 +628,10 @@ async function launch(run, started = () => {}, claim = {}) {
   child.on('exit', (code, signal) => void end(code, signal));
 }
 
-/** Stop a run: everything it started, not just the child. */
+/** Stop a run: everything it started, not just the child. Once an unheld run's child has exited the
+ *  run is over, and what it left going is not the runner's to stop (a cancel or shutdown leaves it). */
 function terminate(entry, why) {
-  if (entry.killed) return;
+  if (entry.killed || (entry.done && !entry.held)) return;
   entry.killed = why;
   const kill = (sig) => {
     try {

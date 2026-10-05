@@ -52,14 +52,17 @@ async function world() {
   const doc = await priya.mutation(api.docs.create, { workspaceId: ws, projectId: res, folderId: adminF, title: 'Salaries' });
   const issue = await priya.mutation(api.issues.create, { projectId: res, folderId: adminF, title: 'Salary review' });
 
+  const runOf = (runId: Id<'runs'>) => t.run(async (ctx: any) => ctx.db.get('runs', runId));
   /** Claim a queued run as the new runner does: it asks to hold the run, and gets the run's token
-   *  for the process and a release secret it keeps. */
+   *  for the process and, for someone else's run only, a release secret it keeps. */
   const claim = async (runId: Id<'runs'>) => {
+    const run = await runOf(runId);
+    const foreign = (run.starterId ?? run.requestedBy) !== ids.rohit;
     const r = await runner.call('run_claim', { id: runId, device: 'mac', runner: 'r1', hold: true });
-    expect(r).toMatchObject({ won: true, token: expect.stringMatching(/^atlasrun_/), release: expect.stringMatching(/^atlasrel_/) });
+    expect(r).toMatchObject({ won: true, token: expect.stringMatching(/^atlasrun_/) });
+    expect(r.release).toEqual(foreign ? expect.stringMatching(/^atlasrel_/) : undefined);
     return { token: r.token as string, release: r.release as string };
   };
-  const runOf = (runId: Id<'runs'>) => t.run(async (ctx: any) => ctx.db.get('runs', runId));
   /** Whether scout, on the device key, can read the Salaries doc right now. */
   const scoutReads = async () => (await scout.http('doc_read', { id: doc })).result?.title === 'Salaries';
   return { t, owner, ws, res, priya, sam, keyId, key, http, runner, scout, codex, ids, adminF, doc, issue, claim, runOf, scoutReads };
@@ -107,15 +110,23 @@ test("with the device key, every agent on the device is cut to the starters of s
   expect((await scout.call('checkin')).narrowed).toBeUndefined();
 });
 
-test("the owner's own runs narrow nothing", async () => {
-  const { owner, ids, claim, scoutReads, scout, http } = await world();
+test("the owner's own runs narrow nothing, and are not held past their end", async () => {
+  const { owner, ids, claim, scoutReads, scout, http, runner, runOf } = await world();
   const mine = await owner.action(api.runs.start, { agentId: ids.codex, prompt: 'tidy up' });
-  const { token } = await claim(mine);
+  // No release secret: there is nothing to hold, so the runner leaves what the run started going.
+  const { token, release } = await claim(mine);
+  expect(release).toBeUndefined();
   expect(await scoutReads()).toBe(true);
   expect((await scout.call('checkin')).narrowed).toBeUndefined();
   expect((await scout.http('history_search', { query: 'invoice' })).status).toBe(200);
   // Its token still never reads history.
   expect((await http(token, 'history_search', { query: 'invoice' })).status).toBe(403);
+  // Its end lets go of it at once, and its token dies with it.
+  await runner.call('run_update', { id: mine, status: 'done', exit: 0 });
+  const ended = await runOf(mine);
+  expect(ended).toMatchObject({ status: 'done', releasedAt: expect.any(Number) });
+  expect(ended.heldOn).toBeUndefined();
+  expect((await http(token, 'checkin')).status).toBe(401);
 });
 
 test('a run cannot end itself with its token', async () => {
@@ -307,9 +318,9 @@ test("an old kit's runner is not handed someone else's run; it waits, saying why
 test('with 50 runs held on a device, it fails closed: nothing restricted, no history', async () => {
   const { t, ws, ids, keyId, scoutReads, scout, owner } = await world();
   await t.run(async (ctx: any) => {
-    // The owner's own, ended but never let go of: they narrow nothing one by one, but cannot all be read.
+    // The owner's own, left running by runners that crashed: they narrow nothing one by one, but cannot all be read.
     for (let i = 0; i < 50; i++) {
-      await ctx.db.insert('runs', { workspaceId: ws, agentId: ids.scout, requestedBy: ids.rohit, starterId: ids.rohit, deviceKeyId: keyId, heldOn: keyId, releaseHash: 'x', prompt: 'x', status: 'done', startedAt: 1, endedAt: 2, expiresAt: 3 });
+      await ctx.db.insert('runs', { workspaceId: ws, agentId: ids.scout, requestedBy: ids.rohit, starterId: ids.rohit, deviceKeyId: keyId, heldOn: keyId, prompt: 'x', status: 'running', startedAt: 1, expiresAt: 3 });
     }
   });
   expect(await scoutReads()).toBe(false);

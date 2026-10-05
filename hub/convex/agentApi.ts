@@ -1094,10 +1094,13 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       return { won: false, status: 'queued' };
     }
     const device = need(a, 'device', 60);
-    // The run's own token goes to its process instead of the device key. A runner that asks to hold
-    // the run also gets a secret it keeps to itself: only its last report lets go of the run.
+    // The run's own token goes to its process instead of the device key. For someone else's run, a
+    // runner that asks to hold it also gets a secret it keeps to itself: only its last report lets go
+    // of the run, once what the run left going is gone. The owner's own runs narrow nothing, so there
+    // is nothing to hold: with no secret, the runner lets go at the end and leaves what they started
+    // running (a dev server the owner asked for), as before sealed runs.
     const token = newSecret('atlasrun_');
-    const release = a.hold === true ? newSecret('atlasrel_') : undefined;
+    const release = a.hold === true && foreignRun(run, key) ? newSecret('atlasrel_') : undefined;
     const now = Date.now();
     await ctx.db.patch('runs', run._id, {
       status: 'running', device, claimedBy: str(a, 'runner', 80), startedAt: now, heartbeatAt: now, deviceKeyId: key._id, heldOn: key._id, waiting: undefined,

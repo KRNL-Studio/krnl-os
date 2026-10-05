@@ -88,8 +88,8 @@ export function isAdmin(m: Doc<'members'>) {
    secret only the runner has, once everything the run started is gone; or by the device's
    owner, with Release on the Agents page. Going quiet does not let go of it: a runner that is
    stopped or killed leaves its run's process going, so a run whose runner is silent for 30 minutes
-   loses its token but keeps its device narrowed. A run from an older kit (no release secret) is
-   let go of when it ends.
+   loses its token but keeps its device narrowed. A run with no release secret (the owner's own,
+   which narrows nothing, or one from an older kit) is let go of when it ends.
    Anything that cannot be resolved (no device, no owner, a starter who is gone, more runs
    than can be read) is a party that reaches nothing. */
 
@@ -107,8 +107,8 @@ export function foreignRun(r: Doc<'runs'>, key: Doc<'apiKeys'>) {
 }
 
 /** A run its device is held to: claimed and not let go of. A run whose process reported its own end
- *  is held until the runner (or the owner) lets go of it. A run claimed by a runner with no release
- *  secret (an older kit) is let go of when it ends. Heartbeats do not count here (see liveRun). */
+ *  is held until the runner (or the owner) lets go of it. A run with no release secret (the owner's
+ *  own, or one claimed by an older kit) is let go of when it ends. Heartbeats do not count here (see liveRun). */
 export function heldRun(r: Doc<'runs'>) {
   return r.status !== 'queued' && !r.releasedAt && (!!r.releaseHash || !r.endedAt);
 }
