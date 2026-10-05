@@ -11,11 +11,16 @@
  * file); starting a second just exits. atlas-watch.mjs starts it when it is not running.
  *
  * Where live updates are unavailable (see atlas-live.mjs) it polls every 60 s instead.
+ * When the runner updates the kit (atlas-kit.mjs), the feed exits and atlas-watch.mjs starts
+ * it again on the new code within seconds.
  */
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { live } from './atlas-live.mjs';
+
+const kit = await import('./atlas-kit.mjs').catch(() => null);
+if (kit?.selfUpdating()) kit.exitWhenKitChanges(kit.RESTART_CODE);
 
 const argv = process.argv.slice(2);
 const opt = (f, d) => {

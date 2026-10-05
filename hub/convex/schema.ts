@@ -257,6 +257,9 @@ export default defineSchema({
     device: v.optional(v.string()),
     runner: v.boolean(), // a runner on a device can start this agent on request
     lastSeen: v.number(),
+    kit: v.optional(v.string()), // the agent kit version the device's runner reports
+    platform: v.optional(v.string()), // the runner's process.platform: win32, darwin, linux
+    updateRequestedAt: v.optional(v.number()), // a copy of apiKeys.updateRequestedAt, for the Agents page
   })
     .index('by_memberId', ['memberId'])
     .index('by_workspaceId', ['workspaceId']),
@@ -298,6 +301,9 @@ export default defineSchema({
     createdBy: v.id('members'),
     lastUsedAt: v.optional(v.number()),
     revoked: v.boolean(),
+    // Someone pressed Update for this device. Here because the runner's live query already reads
+    // its key, so the press reaches it at no extra cost (agentLive.runnerWatch).
+    updateRequestedAt: v.optional(v.number()),
   })
     .index('by_tokenHash', ['tokenHash'])
     .index('by_workspaceId', ['workspaceId']),

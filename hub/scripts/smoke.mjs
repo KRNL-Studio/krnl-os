@@ -4,17 +4,20 @@
  *
  *   node scripts/smoke.mjs                          # serves the built dist/ with vite preview
  *   node scripts/smoke.mjs https://atlas.krnl.studio
+ *   node scripts/smoke.mjs https://atlas.krnl.studio --kit   # only the signed agent kit (deploy.mjs runs this)
  *
  * It fetches the app shell, a deep link, the favicon, the board engine and the
  * agent setup files, and checks that the app bundle was built with a Realtime
- * address. Against a deployed site it also checks the API answers. Exits non-zero
- * if any check fails.
+ * address. Against a deployed site it also checks the API answers and that the
+ * agent kit is signed and matches the files served. Exits non-zero if any check fails.
  */
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 
 const here = path.dirname(new URL(import.meta.url).pathname);
-let site = process.argv[2]?.replace(/\/+$/, '');
+const KIT_ONLY = process.argv.includes('--kit');
+let site = process.argv.slice(2).find((a) => !a.startsWith('--'))?.replace(/\/+$/, '');
 let preview;
 
 if (!site) {
@@ -39,7 +42,18 @@ async function get(pathname) {
   return { status: res.status, type: res.headers.get('content-type') ?? '', body: await res.text() };
 }
 
-try {
+/** What every device's runner checks before updating itself (scripts/kit-sign.mjs, at deploy). */
+async function checkKit() {
+  const { signedManifest } = await import('../public/agent/atlas-kit.mjs');
+  const kit = await signedManifest({ url: site }).catch((e) => ({ error: e.message }));
+  check(!kit.error, `/agent/kit.json is signed with the pinned key${kit.error ? ` (${kit.error})` : ''}`);
+  for (const [file, hash] of Object.entries(kit.files ?? {})) {
+    const body = Buffer.from(await (await fetch(`${site}/agent/${file}`, { cache: 'no-store' })).arrayBuffer());
+    check(createHash('sha256').update(body).digest('hex') === hash, `/agent/${file} matches kit.json`);
+  }
+}
+
+async function checkSite() {
   const home = await get('/');
   check(home.status === 200 && home.body.includes('<div id="root">'), '/ serves the app shell');
 
@@ -69,7 +83,7 @@ try {
   const canvas = await get('/canvas/index.html');
   check(canvas.status === 200 && !canvas.body.includes('<div id="root">'), '/canvas/ serves the board engine, not the app shell');
 
-  for (const file of ['setup.sh', 'setup.ps1', 'install.sh', 'update.sh', 'atlas-runner.mjs', 'atlas-live.mjs', 'atlas-feed.mjs', 'atlas-watch.mjs', 'atlas-mcp.mjs', 'atlas-history.mjs', 'atlas-history-label.mjs']) {
+  for (const file of ['setup.sh', 'setup.ps1', 'install.sh', 'update.sh', 'atlas-runner.mjs', 'atlas-live.mjs', 'atlas-feed.mjs', 'atlas-watch.mjs', 'atlas-mcp.mjs', 'atlas-history.mjs', 'atlas-history-label.mjs', 'atlas-kit.mjs', 'atlas-kit-recover.mjs']) {
     const r = await get(`/agent/${file}`);
     check(r.status === 200 && !r.body.includes('<div id="root">'), `/agent/${file} is served as a file`);
   }
@@ -79,7 +93,12 @@ try {
     check(health.status === 200 && health.body.includes('"ok":true'), '/api/health answers');
     const config = await get('/api/config');
     check(config.status === 200 && /supabase\.co/.test(config.body), '/api/config names the Realtime server');
+    await checkKit();
   }
+}
+
+try {
+  await (KIT_ONLY ? checkKit() : checkSite());
 } catch (err) {
   check(false, `could not reach ${site}: ${err.message}`);
 } finally {

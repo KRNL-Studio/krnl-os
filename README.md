@@ -88,6 +88,10 @@ them. The runner only starts `claude` or `codex` (or command lines you write
 in `~/.atlas/agent.json`), only inside the folders listed there, and never
 through a shell.
 
+The kit keeps itself up to date: the runner installs a new one only when it is signed
+by Atlas and every file matches, and only between runs; **Update** on the Agents page
+asks a device to do it now. See [docs/go-live.md](docs/go-live.md#agent-kit-updates).
+
 ## History
 
 **History** (in the sidebar) is your own Claude Code and Codex conversations, searchable

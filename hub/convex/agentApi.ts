@@ -80,20 +80,24 @@ async function agentFor(ctx: Ctx, tokenHash: string, name: string) {
   return { key, me: (await ctx.db.get('members', id))! };
 }
 
-async function setStatus(ctx: Ctx, me: Doc<'members'>, patch: { doing?: string; device?: string; runner?: boolean }) {
+async function setStatus(ctx: Ctx, me: Doc<'members'>, patch: { doing?: string; device?: string; runner?: boolean; kit?: string; platform?: string }) {
   const row = await ctx.db.query('agentStatus').withIndex('by_memberId', (q) => q.eq('memberId', me._id)).unique();
   const now = Date.now();
   if (row) {
     const same =
       (patch.doing === undefined || patch.doing.slice(0, 200) === row.doing) &&
       (patch.device === undefined || patch.device.slice(0, 60) === row.device) &&
-      (patch.runner === undefined || patch.runner === row.runner);
+      (patch.runner === undefined || patch.runner === row.runner) &&
+      (patch.kit === undefined || patch.kit === row.kit) &&
+      (patch.platform === undefined || patch.platform === row.platform);
     if (same && now - row.lastSeen < HEARTBEAT_MS) return;
     await ctx.db.patch('agentStatus', row._id, {
       lastSeen: now,
       ...(patch.doing !== undefined ? { doing: patch.doing.slice(0, 200) } : {}),
       ...(patch.device !== undefined ? { device: patch.device.slice(0, 60) } : {}),
       ...(patch.runner !== undefined ? { runner: patch.runner } : {}),
+      ...(patch.kit !== undefined ? { kit: patch.kit } : {}),
+      ...(patch.platform !== undefined ? { platform: patch.platform } : {}),
     });
   } else {
     await ctx.db.insert('agentStatus', {
@@ -103,6 +107,8 @@ async function setStatus(ctx: Ctx, me: Doc<'members'>, patch: { doing?: string; 
       device: patch.device,
       runner: patch.runner ?? false,
       lastSeen: now,
+      kit: patch.kit,
+      platform: patch.platform,
     });
   }
 }
@@ -743,10 +749,13 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
 
   // ---------------------------------------------------------- the runner
 
-  /** A device's runner: "these agents are here and can be started". Returns
-   *  the queued, unexpired runs addressed to them. */
+  /** A device's runner: "these agents are here and can be started", and the
+   *  kit version and platform it runs. Returns the queued, unexpired runs
+   *  addressed to them, and when someone last asked this device to update its kit. */
   async runner_poll(ctx, me, a) {
     const device = need(a, 'device', 60);
+    const kit = str(a, 'kit', 40);
+    const platform = str(a, 'platform', 20);
     const names = Array.isArray(a.agents) ? (a.agents as string[]).slice(0, 20) : [];
     const key = (await ctx.db.get('apiKeys', me.agent!.keyId!))!;
     const out = [];
@@ -759,7 +768,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       for (const agent of [host, ...named.filter((m) => m.agent!.hostId === host._id)]) {
         const busy = await ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', agent._id).eq('status', 'running')).take(10);
         const s = await ctx.db.query('agentStatus').withIndex('by_memberId', (q) => q.eq('memberId', agent._id)).unique();
-        await setStatus(ctx, agent, { device, runner: true, doing: busy.length ? s?.doing ?? 'running' : 'idle' });
+        await setStatus(ctx, agent, { device, runner: true, doing: busy.length ? s?.doing ?? 'running' : 'idle', kit, platform });
         const queued = await ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', agent._id).eq('status', 'queued')).take(20);
         for (const r of queued) {
           if (r.expiresAt > Date.now()) {
@@ -780,7 +789,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       const agent = await ctx.db.get('members', r.agentId);
       if (agent?.agent?.keyId === key._id) ownedCancelled.push(r._id);
     }
-    return { runs: out, cancelled: ownedCancelled };
+    return { runs: out, cancelled: ownedCancelled, update: key.updateRequestedAt ?? null };
   },
 
   /** Claim a queued run. A transaction: exactly one runner wins. */

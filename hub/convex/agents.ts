@@ -2,7 +2,7 @@ import { v } from 'convex/values';
 import { mutation } from './_generated/server';
 import type { MutationCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
-import { assertCan, fail, requireMember } from './lib/access';
+import { assertCan, fail, isAdmin, requireMember } from './lib/access';
 
 /** The device agent a named agent runs as: one that checked in with a key and
  *  is not itself a named agent. */
@@ -61,6 +61,32 @@ export const updateAgent = mutation({
         ...(host ? { hostId: host._id, keyId: host.agent.keyId } : {}),
       },
     });
+    return null;
+  },
+});
+
+/** Ask a device to update its agent kit now (the Update button on the Agents page). Its runner
+ *  hears this over its live subscription (agentLive.runnerWatch), checks the signed kit and
+ *  applies it once no run is going. Owners, admins and whoever made the device's key may ask. */
+export const requestKitUpdate = mutation({
+  args: { memberId: v.id('members') },
+  returns: v.null(),
+  handler: async (ctx, { memberId }) => {
+    const agent = await ctx.db.get('members', memberId);
+    if (!agent || agent.kind !== 'agent' || agent.removed || !agent.agent?.keyId) fail('not_found', 'No such device agent');
+    const me = await requireMember(ctx, agent.workspaceId);
+    const key = await ctx.db.get('apiKeys', agent.agent.keyId);
+    if (!key || key.revoked || key.workspaceId !== agent.workspaceId) fail('not_found', 'That device is no longer connected');
+    if (!isAdmin(me) && key.createdBy !== me._id) fail('forbidden', 'Only an owner, an admin or whoever connected this device can update it');
+    const now = Date.now();
+    await ctx.db.patch('apiKeys', key._id, { updateRequestedAt: now });
+    // A copy on the device's status rows, which the Agents page reads, to show "Updating…".
+    const agents = await ctx.db.query('members').withIndex('by_agentKeyId', (q) => q.eq('agent.keyId', key._id)).take(200);
+    for (const m of agents) {
+      if (m.removed || m.workspaceId !== agent.workspaceId) continue;
+      const s = await ctx.db.query('agentStatus').withIndex('by_memberId', (q) => q.eq('memberId', m._id)).unique();
+      if (s) await ctx.db.patch('agentStatus', s._id, { updateRequestedAt: now });
+    }
     return null;
   },
 });

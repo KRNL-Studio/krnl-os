@@ -1,8 +1,8 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { useSearchParams } from 'react-router';
 import { formatDistanceToNowStrict } from 'date-fns';
-import { Laptop, MoreHorizontal, Play, Plus, Square, Terminal } from 'lucide-react';
+import { Laptop, MoreHorizontal, Play, Plus, RefreshCw, Square, Terminal } from 'lucide-react';
 import { toast } from 'sonner';
 import type { FunctionReturnType } from 'convex/server';
 import { api } from '../../convex/_generated/api';
@@ -24,6 +24,8 @@ type Member = FunctionReturnType<typeof api.members.list>[number];
 type Run = FunctionReturnType<typeof api.runs.list>[number];
 
 const ONLINE_MS = 3 * 60_000;
+// How long "Updating…" shows after Update is pressed, if the device never reports the new kit.
+const UPDATE_WAIT_MS = 10 * 60_000;
 
 export function agentState(m: Member, now: number) {
   const s = m.status;
@@ -43,6 +45,8 @@ export function AgentsPage() {
   const canUse = atLeast(w.perms.agents, 'edit');
   const now = Date.now();
   const agents = useMemo(() => (members ?? []).filter((m) => m.member.kind === 'agent'), [members]);
+  const devices = useMemo(() => devicesOf(agents), [agents]);
+  const latestKit = useLatestKit();
 
   return (
     <>
@@ -108,6 +112,19 @@ export function AgentsPage() {
           <p className="mt-3 text-xs text-muted-foreground">
             Mention an agent in chat or assign it an issue to hand it work. It starts on its device when that device's runner is on. Only orchestrator sessions keep a board watcher running; other agents finish and wait to be summoned.
           </p>
+          {devices.length > 0 && (
+            <>
+              <h2 className="mt-6 mb-2 text-sm font-semibold">Devices</h2>
+              <ul className="animate-rise divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised">
+                {devices.map((d) => (
+                  <DeviceRow key={d.keyId} device={d} latest={latestKit} now={now} canUpdate={isAdmin(w) || d.hosts.some((h) => h.member.agent?.createdBy === w.me._id)} />
+                ))}
+              </ul>
+              <p className="mt-3 text-xs text-muted-foreground">
+                Each device's runner keeps its agent kit up to date by itself, between runs. Update asks it to do so now.
+              </p>
+            </>
+          )}
         </section>
 
         <section className="min-w-0" aria-label="Runs">
@@ -127,6 +144,78 @@ export function AgentsPage() {
       {connect && <ConnectDevice onClose={() => setConnect(false)} />}
       {creating && <NewAgent onClose={() => setCreating(false)} onConnect={() => { setCreating(false); setConnect(true); }} />}
     </>
+  );
+}
+
+type Device = { keyId: Id<'apiKeys'>; name: string; hosts: Member[]; status: NonNullable<Member['status']> };
+
+/** Devices with a runner: one per key, from its own agents (claude-code@rog, codex@rog), not the named agents they host. */
+function devicesOf(agents: Member[]): Device[] {
+  const byKey = new Map<Id<'apiKeys'>, Member[]>();
+  for (const m of agents) {
+    const keyId = m.member.agent?.keyId;
+    if (!keyId || m.member.agent?.hostId || !m.status?.runner) continue;
+    byKey.set(keyId, [...(byKey.get(keyId) ?? []), m]);
+  }
+  return [...byKey].map(([keyId, hosts]) => {
+    const status = hosts.map((h) => h.status!).sort((a, b) => b.lastSeen - a.lastSeen)[0];
+    return { keyId, hosts, status, name: status.device ?? hosts[0].member.name.split('@').pop()! };
+  });
+}
+
+/** The newest agent kit, as published next to the site at deploy (scripts/kit-sign.mjs); null until known. */
+function useLatestKit() {
+  const [latest, setLatest] = useState<string | null>(null);
+  useEffect(() => {
+    let live = true;
+    fetch('/agent/kit.json', { cache: 'no-store' })
+      .then((r) => (r.ok ? (r.json() as Promise<{ version?: unknown }>) : null))
+      .then((k) => {
+        if (live && typeof k?.version === 'string') setLatest(k.version);
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, []);
+  return latest;
+}
+
+const UPDATE_SH = 'curl -fsSL https://atlas.krnl.studio/agent/update.sh | sh';
+const UPDATE_PS1 = '& ([scriptblock]::Create((irm https://atlas.krnl.studio/agent/setup.ps1))) -Update';
+const Command = ({ text }: { text: string }) => <code className="font-mono break-all text-foreground">{text}</code>;
+
+function DeviceRow({ device, latest, now, canUpdate }: { device: Device; latest: string | null; now: number; canUpdate: boolean }) {
+  const request = useMutation(api.agents.requestKitUpdate);
+  const { status: s } = device;
+  const online = now - s.lastSeen < ONLINE_MS;
+  const behind = !!s.kit && !!latest && s.kit !== latest;
+  const updating = behind && !!s.updateRequestedAt && now - s.updateRequestedAt < UPDATE_WAIT_MS;
+  const update = () => void request({ memberId: device.hosts[0].member._id }).catch((e) => toast.error(errorText(e)));
+  return (
+    <li className="agent-list-row flex items-center gap-3 px-3 py-2.5">
+      <span className="min-w-0 flex-1">
+        <span className="agent-list-title block truncate text-sm font-medium">{device.name}</span>
+        {s.kit ? (
+          <span className="block text-xs text-muted-foreground">
+            Kit <span className="font-mono">{s.kit}</span>
+            {latest && ` · ${updating ? 'Updating…' : behind ? 'Update available' : 'Up to date'}`}
+            {!online && ` · seen ${formatDistanceToNowStrict(s.lastSeen, { addSuffix: true })}`}
+          </span>
+        ) : (
+          <span className="block text-xs text-muted-foreground">
+            Kit too old to update itself: {s.platform === 'win32' ? <>in PowerShell, run <Command text={UPDATE_PS1} /> once</> : <>run <Command text={UPDATE_SH} /> once</>}
+            {/* Runners this old do not say which platform they are on, so name both. */}
+            {!s.platform && <> (on Windows, in PowerShell: <Command text={UPDATE_PS1} />)</>}
+          </span>
+        )}
+      </span>
+      {canUpdate && behind && (online || updating) && (
+        <Button className="phone-agent-run" variant="outline" size="sm" onClick={update} disabled={updating} aria-label={updating ? `Updating ${device.name}` : `Update ${device.name}`}>
+          <RefreshCw className={cn(updating && 'animate-spin')} /> {updating ? 'Updating…' : 'Update'}
+        </Button>
+      )}
+    </li>
   );
 }
 

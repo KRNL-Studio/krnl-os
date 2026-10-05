@@ -28,11 +28,16 @@ export const feed = query({
   },
 });
 
-/** Work waiting for this device: queued runs for its agents and its runs someone cancelled.
- *  Only ids come back; the runner then calls runner_poll to fetch and claim them. */
+/** Work waiting for this device: queued runs for its agents, its runs someone cancelled, and
+ *  when someone last pressed Update for it (agents.requestKitUpdate). Only ids come back; the
+ *  runner then calls runner_poll to fetch and claim them. */
 export const runnerWatch = query({
   args: { token: v.string(), agent: v.string(), device: v.string() },
-  returns: v.object({ queued: v.array(v.object({ id: v.id('runs'), expiresAt: v.number() })), cancelled: v.array(v.id('runs')) }),
+  returns: v.object({
+    queued: v.array(v.object({ id: v.id('runs'), expiresAt: v.number() })),
+    cancelled: v.array(v.id('runs')),
+    update: v.union(v.number(), v.null()),
+  }),
   handler: async (ctx, a) => {
     const { key, me } = await liveAgent(ctx, a.token, a.agent);
     return await runnerWork(ctx, key, me, a.device);
@@ -57,5 +62,7 @@ export async function runnerWork(ctx: QueryCtx, key: Doc<'apiKeys'>, me: Doc<'me
     )
       .filter((r) => !r.endedAt)
       .map((r) => r._id);
-    return { queued, cancelled };
+    // An Update press is on the key, which liveAgent has read already: no extra read, and nothing
+    // that changes on every heartbeat, so an idle device's subscription stays quiet.
+    return { queued, cancelled, update: key.updateRequestedAt ?? null };
 }
