@@ -24,7 +24,9 @@ export function recoverKit(dir = path.dirname(fileURLToPath(import.meta.url)), {
   const file = path.join(dir, JOURNAL);
   let journal;
   try {
-    if (Date.now() - fs.statSync(file).mtimeMs < minAgeMs) return null;
+    // With no age limit, recover immediately even if the filesystem's fractional mtime
+    // is ahead of Date.now()'s whole milliseconds, or the clock has moved backwards.
+    if (minAgeMs > 0 && Date.now() - fs.statSync(file).mtimeMs < minAgeMs) return null;
     journal = JSON.parse(fs.readFileSync(file, 'utf8'));
   } catch (e) {
     if (e.code === 'ENOENT') return null;
