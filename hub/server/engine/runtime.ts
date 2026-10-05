@@ -9,7 +9,8 @@
 //   transaction, retried on conflict, so the code keeps Convex's guarantees.
 // - Actions and HTTP actions run outside any transaction; each runQuery or
 //   runMutation they make is its own transaction, as in Convex.
-// - Every read is noted by scope (a workspace, a user, or global) and table, and
+// - Every read is noted by scope (a workspace, a user, a row other rows point at such
+//   as a channel, or global) and table, and
 //   every committed write is announced on the matching Realtime topics, so a
 //   client re-runs a query only when something it read may have changed.
 import { AsyncLocalStorage } from 'node:async_hooks';
@@ -161,16 +162,25 @@ async function noteDocRead(e: Exec, t: TableInfo, doc: Record<string, any>) {
   addTo(e.root.reads, scopes[0] ?? 'global', t.key);
 }
 
+/** A document in a workspace that other rows point at (a channel, a thread's first message, an
+ *  issue): reads pinned to it listen on `id:<it>`, so a post in one channel wakes only that
+ *  channel's readers rather than everything open in the workspace. */
+function pinnable(value: unknown): value is string {
+  return typeof value === 'string' && !!tableByNumber(tableNumberOf(value))?.documentType?.value?.workspaceId;
+}
+
 /** A range read: scoped by the first ID it is pinned to (a workspace, a user, or anything in a
  *  workspace, such as a channel), else by the documents it found, else global. */
 async function noteRangeRead(e: Exec, t: TableInfo, eqs: Map<string, Value | undefined>, docs: Record<string, any>[]) {
   if (silent(t)) return;
-  for (const value of eqs.values()) {
+  for (const [field, value] of eqs) {
     if (typeof value !== 'string') continue;
     const of = tableByNumber(tableNumberOf(value));
     if (!of) continue;
     if (of.key === 'workspaces') return addTo(e.root.reads, `ws:${value}`, t.key);
     if (of.key === 'users') return addTo(e.root.reads, `u:${value}`, t.key);
+    // Writes announce top-level fields only (noteWrite), so a nested one keeps the workspace.
+    if (pinnable(value) && !field.includes('.')) return addTo(e.root.reads, `id:${value}`, t.key);
     if (of.documentType?.value?.workspaceId) {
       const scope = await viaScope(e, value);
       if (scope) return addTo(e.root.reads, scope, t.key);
@@ -183,7 +193,12 @@ async function noteRangeRead(e: Exec, t: TableInfo, eqs: Map<string, Value | und
 async function noteWrite(e: Exec, t: TableInfo, ...docs: (Record<string, any> | null)[]) {
   if (silent(t)) return;
   addTo(e.writes, 'global', t.key);
-  for (const d of docs) if (d) for (const s of await scopesOf(e, t, d)) addTo(e.writes, s, t.key);
+  for (const d of docs) {
+    if (!d) continue;
+    for (const s of await scopesOf(e, t, d)) addTo(e.writes, s, t.key);
+    // Every row a read could be pinned to through this document (see pinnable).
+    for (const [k, v] of Object.entries(d)) if (k !== '_id' && pinnable(v)) addTo(e.writes, `id:${v}`, t.key);
+  }
 }
 
 export function topicFor(scope: string): string {
