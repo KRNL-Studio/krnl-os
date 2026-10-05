@@ -2,7 +2,8 @@ import { v } from 'convex/values';
 import { internalQuery, mutation, query } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
-import { assertCan, atLeast, fail, memberOf, permsFor, requireMember } from './lib/access';
+import { access, assertCanAt, atLeast, fail, memberOf, permsAt, requireMember } from './lib/access';
+import { visibleFolder } from './folders';
 
 const MAX_OP = 200_000; // one op's JSON; a pasted image is a hash, not bytes
 const MAX_BOARD = 900_000;
@@ -16,7 +17,7 @@ async function readable(ctx: QueryCtx, boardId: Id<'boards'>) {
   if (!board || board.archived) return null;
   const me = await memberOf(ctx, board.workspaceId);
   if (!me) return null;
-  const perms = await permsFor(ctx, me, board.projectId);
+  const perms = await permsAt(ctx, me, board);
   return atLeast(perms.boards, 'view') ? { board, me, canEdit: atLeast(perms.boards, 'edit') } : null;
 }
 
@@ -31,13 +32,14 @@ async function editable(ctx: MutationCtx, boardId: Id<'boards'>) {
   const board = await ctx.db.get('boards', boardId);
   if (!board || board.archived) fail('not_found', 'No such board');
   const me = await requireMember(ctx, board.workspaceId);
-  await assertCan(ctx, me, board.projectId, 'boards', 'edit');
+  await assertCanAt(ctx, me, board, 'boards', 'edit', 'board');
   return { board, me };
 }
 
 const meta = v.object({
   _id: v.id('boards'),
   key: v.string(), // the id inside board.json, which board-link cards point at
+  folderId: v.optional(v.id('folders')),
   name: v.string(),
   theme: v.string(),
   updatedAt: v.number(),
@@ -52,12 +54,13 @@ export const list = query({
   handler: async (ctx, { workspaceId, projectId }) => {
     const me = await memberOf(ctx, workspaceId);
     if (!me) return null;
-    const perms = await permsFor(ctx, me, projectId);
+    const ac = access(ctx, me);
+    const perms = await ac.perms(projectId);
     if (!atLeast(perms.boards, 'view')) return null;
     const rows = await ctx.db.query('boards').withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', workspaceId).eq('projectId', projectId)).take(500);
     const out = [];
     for (const b of rows) {
-      if (b.archived) continue;
+      if (b.archived || !(await ac.open(b.folderId))) continue;
       const who = await ctx.db.get('members', b.updatedBy);
       let cards = 0;
       let key = '';
@@ -77,19 +80,27 @@ export const list = query({
             label: (c.components?.[0]?.text ?? c.components?.[0]?.title ?? '').slice(0, 36),
           }));
       } catch { /* a board mid-migration */ }
-      out.push({ _id: b._id, key, name: b.name, theme: b.theme, updatedAt: b.updatedAt, updatedBy: who?.name ?? 'someone', cards, preview });
+      out.push({ _id: b._id, key, folderId: b.folderId, name: b.name, theme: b.theme, updatedAt: b.updatedAt, updatedBy: who?.name ?? 'someone', cards, preview });
     }
     out.sort((a, b) => b.updatedAt - a.updatedAt);
     return { boards: out, canEdit: atLeast(perms.boards, 'edit') };
   },
 });
 
-export async function createBoard(ctx: MutationCtx, me: Doc<'members'>, a: { projectId?: Id<'projects'>; name?: string; board?: string; theme?: string }) {
+export async function createBoard(
+  ctx: MutationCtx,
+  me: Doc<'members'>,
+  a: { projectId?: Id<'projects'>; folderId?: Id<'folders'>; name?: string; board?: string; theme?: string },
+) {
   if (a.projectId) {
     const p = await ctx.db.get('projects', a.projectId);
     if (!p || p.workspaceId !== me.workspaceId) fail('not_found', 'No such project');
   }
-  await assertCan(ctx, me, a.projectId, 'boards', 'edit');
+  if (a.folderId) {
+    if (!a.projectId) fail('bad_request', 'Only things in a project go in its folders');
+    await visibleFolder(access(ctx, me), a.folderId, a.projectId);
+  }
+  await assertCanAt(ctx, me, { projectId: a.projectId, folderId: a.folderId }, 'boards', 'edit', 'folder');
   const name = (a.name ?? '').trim().slice(0, 120) || 'Untitled board';
   const board = a.board ?? starter(name);
   if (board.length > MAX_BOARD) fail('bad_request', 'That board is too large');
@@ -98,6 +109,7 @@ export async function createBoard(ctx: MutationCtx, me: Doc<'members'>, a: { pro
   return await ctx.db.insert('boards', {
     workspaceId: me.workspaceId,
     projectId: a.projectId,
+    folderId: a.folderId,
     name,
     theme,
     board,
@@ -110,7 +122,7 @@ export async function createBoard(ctx: MutationCtx, me: Doc<'members'>, a: { pro
 }
 
 export const create = mutation({
-  args: { workspaceId: v.id('workspaces'), projectId: v.optional(v.id('projects')), name: v.optional(v.string()) },
+  args: { workspaceId: v.id('workspaces'), projectId: v.optional(v.id('projects')), folderId: v.optional(v.id('folders')), name: v.optional(v.string()) },
   returns: v.id('boards'),
   handler: async (ctx, { workspaceId, ...a }) => {
     const me = await requireMember(ctx, workspaceId);
@@ -194,7 +206,7 @@ export const update = mutation({
     const board = await ctx.db.get('boards', boardId);
     if (!board) fail('not_found', 'No such board');
     const me = await requireMember(ctx, board.workspaceId);
-    await assertCan(ctx, me, board.projectId, 'boards', 'edit');
+    await assertCanAt(ctx, me, board, 'boards', 'edit', 'board');
     const patch: Partial<Doc<'boards'>> = { updatedAt: Date.now(), updatedBy: me._id };
     if (name !== undefined) patch.name = name.trim().slice(0, 120) || 'Untitled board';
     if (archived !== undefined) patch.archived = archived;

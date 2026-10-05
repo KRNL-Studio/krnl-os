@@ -189,7 +189,7 @@ const threads = new Map<string, Any>();
 const answers: Record<string, (a: Any) => Any> = {
   'users:me': () => ({ _id: 'u1', _creationTime: NOW - 90 * day, name: 'Rohit Goyal', email: 'rohit@krnl.studio', lastWorkspaceId: 'ws1' }),
   'workspaces:mine': () => [{ _id: 'ws1', name: 'KRNL', color: '#4f46e5', role: 'owner' }, { _id: 'ws2', name: 'Staffio', color: '#0e7490', role: 'member' }],
-  'workspaces:get': () => ({ workspace, me, perms: ALL, projects: projects.map((project) => ({ project, perms: ALL })), channels }),
+  'workspaces:get': () => ({ workspace, me, perms: ALL, projects: projects.map((project) => ({ project, perms: ALL })), channels, folders: [] }),
   'members:list': () => members,
   'members:mentionable': () => people.map((p) => ({ id: p._id, name: p.name, kind: p.kind })),
   'inbox:list': (a) => (a.done ? [] : inbox),

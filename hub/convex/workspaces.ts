@@ -2,6 +2,7 @@ import { v } from 'convex/values';
 import { mutation, query } from './_generated/server';
 import schema from './schema';
 import {
+  access,
   fail,
   isAdmin,
   memberOf,
@@ -69,6 +70,7 @@ export const get = query({
       perms: permsV,
       projects: v.array(v.object({ project: schema.doc('projects'), perms: permsV })),
       channels: v.array(schema.doc('channels')),
+      folders: v.array(schema.doc('folders')),
     }),
   ),
   handler: async (ctx, { workspaceId }) => {
@@ -87,6 +89,7 @@ export const get = query({
       projects.push({ project: p, perms: await permsFor(ctx, me, p._id) });
     }
     const wide = await permsFor(ctx, me);
+    const ac = access(ctx, me);
     const channels = [];
     const rows = await ctx.db
       .query('channels')
@@ -94,9 +97,15 @@ export const get = query({
       .take(1000);
     for (const c of rows) {
       const p = c.projectId ? projects.find((x) => x.project._id === c.projectId)?.perms : wide;
-      if (p && p.chat !== 'none') channels.push(c);
+      if (p && p.chat !== 'none' && (await ac.open(c.folderId))) channels.push(c);
     }
-    return { workspace, me, perms: wide, projects, channels };
+    // The folders under each project in the sidebar: those in projects I can see, that let me in.
+    const folders = [];
+    for (const f of (await ac.folders()).values()) {
+      if (projects.some((x) => x.project._id === f.projectId) && (await ac.open(f._id))) folders.push(f);
+    }
+    folders.sort((a, b) => a.order - b.order);
+    return { workspace, me, perms: wide, projects, channels, folders };
   },
 });
 

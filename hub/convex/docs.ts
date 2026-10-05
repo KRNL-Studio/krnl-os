@@ -4,13 +4,15 @@ import type { MutationCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { internal } from './_generated/api';
 import schema from './schema';
-import { assertCan, atLeast, fail, memberOf, permsFor, requireMember } from './lib/access';
+import { access, assertCanAt, atLeast, fail, memberOf, requireMember, UNRESOLVED } from './lib/access';
+import { visibleFolder } from './folders';
 
 const docMeta = v.object({
   _id: v.id('docs'),
   _creationTime: v.number(),
   projectId: v.optional(v.id('projects')),
   parentId: v.optional(v.id('docs')),
+  folderId: v.optional(v.id('folders')), // where its top page is filed
   title: v.string(),
   icon: v.optional(v.string()),
   updatedAt: v.number(),
@@ -29,16 +31,22 @@ export const list = query({
   handler: async (ctx, { workspaceId, projectId, archived }) => {
     const me = await memberOf(ctx, workspaceId);
     if (!me) return null;
-    const perms = await permsFor(ctx, me, projectId);
+    const ac = access(ctx, me);
+    const perms = await ac.perms(projectId);
     if (!atLeast(perms.docs, 'view')) return null;
     const rows = await ctx.db
       .query('docs')
       .withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', workspaceId).eq('projectId', projectId))
       .take(1000);
+    // A child page is filed wherever its top page is; one whose top page cannot be found counts as restricted.
+    const byId = new Map<string, Doc<'docs'>>(rows.map((d) => [d._id, d]));
     const names = new Map<string, Doc<'members'> | null>();
     const out = [];
     for (const d of rows) {
       if (!!d.archived !== !!archived) continue;
+      const place = await ac.docPlace(d, byId);
+      if (!(await ac.open(place.folderId))) continue;
+      const folderId = place.folderId === UNRESOLVED ? undefined : place.folderId;
       if (!names.has(d.updatedBy)) names.set(d.updatedBy, await ctx.db.get('members', d.updatedBy));
       const m = names.get(d.updatedBy);
       out.push({
@@ -46,6 +54,7 @@ export const list = query({
         _creationTime: d._creationTime,
         projectId: d.projectId,
         parentId: d.parentId,
+        folderId,
         title: d.title,
         icon: d.icon,
         updatedAt: d.updatedAt,
@@ -66,7 +75,8 @@ export const get = query({
     if (!doc) return null;
     const me = await memberOf(ctx, doc.workspaceId);
     if (!me) return null;
-    const p = await permsFor(ctx, me, doc.projectId);
+    const ac = access(ctx, me);
+    const p = await ac.at(await ac.docPlace(doc));
     if (!atLeast(p.docs, 'view')) return null;
     return { doc, canEdit: atLeast(p.docs, 'edit'), canComment: atLeast(p.docs, 'comment') };
   },
@@ -75,22 +85,31 @@ export const get = query({
 export async function createDoc(
   ctx: MutationCtx,
   me: Doc<'members'>,
-  a: { projectId?: Id<'projects'>; parentId?: Id<'docs'>; title?: string; markdown?: string; icon?: string },
+  a: { projectId?: Id<'projects'>; parentId?: Id<'docs'>; folderId?: Id<'folders'>; title?: string; markdown?: string; icon?: string },
 ) {
   if (a.projectId) {
     const p = await ctx.db.get('projects', a.projectId);
     if (!p || p.workspaceId !== me.workspaceId) fail('not_found', 'No such project');
   }
-  await assertCan(ctx, me, a.projectId, 'docs', 'edit');
+  const ac = access(ctx, me);
+  // A child page goes wherever its parent is; only a top page is filed in a folder of its own.
+  let folderId = a.parentId ? undefined : a.folderId;
+  if (folderId) {
+    if (!a.projectId) fail('bad_request', 'Only things in a project go in its folders');
+    await visibleFolder(ac, folderId, a.projectId);
+  }
   if (a.parentId) {
     const parent = await ctx.db.get('docs', a.parentId);
     if (!parent || parent.workspaceId !== me.workspaceId || parent.projectId !== a.projectId) fail('bad_request', 'That parent page is elsewhere');
+    folderId = (await ac.docPlace(parent)).folderId;
   }
+  await assertCanAt(ctx, me, { projectId: a.projectId, folderId }, 'docs', 'edit', 'page');
   const now = Date.now();
   const id = await ctx.db.insert('docs', {
     workspaceId: me.workspaceId,
     projectId: a.projectId,
     parentId: a.parentId,
+    folderId: a.parentId ? undefined : folderId,
     title: (a.title ?? '').trim().slice(0, 200) || 'Untitled',
     icon: a.icon,
     markdown: a.markdown ?? '',
@@ -104,7 +123,13 @@ export async function createDoc(
 }
 
 export const create = mutation({
-  args: { workspaceId: v.id('workspaces'), projectId: v.optional(v.id('projects')), parentId: v.optional(v.id('docs')), title: v.optional(v.string()) },
+  args: {
+    workspaceId: v.id('workspaces'),
+    projectId: v.optional(v.id('projects')),
+    parentId: v.optional(v.id('docs')),
+    folderId: v.optional(v.id('folders')),
+    title: v.optional(v.string()),
+  },
   returns: v.id('docs'),
   handler: async (ctx, { workspaceId, ...a }) => {
     const me = await requireMember(ctx, workspaceId);
@@ -116,7 +141,8 @@ async function editable(ctx: MutationCtx, docId: Id<'docs'>) {
   const doc = await ctx.db.get('docs', docId);
   if (!doc) fail('not_found', 'No such doc');
   const me = await requireMember(ctx, doc.workspaceId);
-  await assertCan(ctx, me, doc.projectId, 'docs', 'edit');
+  const ac = access(ctx, me);
+  await assertCanAt(ctx, me, await ac.docPlace(doc), 'docs', 'edit', 'doc');
   return { doc, me };
 }
 

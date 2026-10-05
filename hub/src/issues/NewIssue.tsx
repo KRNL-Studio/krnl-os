@@ -10,6 +10,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { Label } from '@/components/ui/label';
 import { useMentionables } from '@/chat/Composer';
 import { errorText } from '@/lib/errors';
+import { FolderPicker } from '@/folders/FolderUI';
 import { AssigneePicker, PriorityPicker, StatusPicker } from './pickers';
 import type { Status } from './meta';
 
@@ -22,7 +23,7 @@ export function NewIssueDialog({
   projectId: Id<'projects'>;
   open: boolean;
   onOpenChange: (o: boolean) => void;
-  defaults?: { status?: Status; description?: string; title?: string };
+  defaults?: { status?: Status; description?: string; title?: string; folderId?: Id<'folders'> };
 }) {
   const create = useMutation(api.issues.create);
   const people = useMentionables();
@@ -32,6 +33,7 @@ export function NewIssueDialog({
   const [priority, setPriority] = useState(0);
   const [assignee, setAssignee] = useState<Id<'members'> | null>(null);
   const [due, setDue] = useState('');
+  const [folderId, setFolderId] = useState<Id<'folders'> | null>(null);
   const [more, setMore] = useState(false);
   const [busy, setBusy] = useState(false);
 
@@ -43,7 +45,8 @@ export function NewIssueDialog({
     setPriority(0);
     setAssignee(null);
     setDue('');
-  }, [open, defaults?.status, defaults?.description, defaults?.title]);
+    setFolderId(defaults?.folderId ?? null);
+  }, [open, defaults?.status, defaults?.description, defaults?.title, defaults?.folderId]);
 
   const who = people.find((p) => p.id === assignee);
 
@@ -53,6 +56,7 @@ export function NewIssueDialog({
     try {
       const r = await create({
         projectId,
+        folderId: folderId ?? undefined,
         title,
         description: description || undefined,
         status,
@@ -104,6 +108,7 @@ export function NewIssueDialog({
                 <span className="text-muted-foreground">Due</span>
                 <input type="date" value={due} onChange={(e) => setDue(e.target.value)} className="bg-transparent text-sm outline-none" aria-label="Due date" />
               </label>
+              <FolderPicker projectId={projectId} value={folderId ?? undefined} onChange={setFolderId} className="max-w-56" />
             </div>
             {who?.kind === 'agent' && (
               <p className="text-xs text-muted-foreground">{who.name} is an agent: assigning it hands it the work.</p>

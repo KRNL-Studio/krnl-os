@@ -211,8 +211,8 @@ test('device-less agents cannot bypass ownership, as a target or a summoner', as
   const orphan = await t.run((ctx) => ctx.db.insert('members', { workspaceId: ws, kind: 'agent', name: 'Orphan', role: 'member', agent: { runtime: 'local', createdBy: ownerId } }));
   await owner.mutation(api.members.setAccess, { memberId: orphan, perms: ALL_EDIT });
   await expect(owner.action(api.runs.start, { agentId: orphan, prompt: 'Go' })).rejects.toThrow(/no connected device/);
-  const result = await t.run(async (ctx) => summon(ctx, (await ctx.db.get('members', orphan))!, { agentId, prompt: 'Go' }));
-  expect(result).toMatchObject({ error: { message: expect.stringContaining('Cannot resolve Orphan') } });
+  // An agent with no device has no owner to answer for it, so it reaches nothing at all (lib/access.ts).
+  await expect(t.run(async (ctx) => summon(ctx, (await ctx.db.get('members', orphan))!, { agentId, prompt: 'Go' }))).rejects.toThrow(/edit access to agents/);
 });
 
 test('issue assignments are gated and leave a readable refusal', async () => {

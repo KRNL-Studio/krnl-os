@@ -23,6 +23,8 @@ import { AssigneePicker, PriorityPicker, StatusPicker } from './pickers';
 import { SummonDialog } from '@/agents/SummonDialog';
 import { useRunAvailability } from '@/agents/useRunAvailability';
 import { atLeast } from '@/shell/workspace';
+import { FolderPicker } from '@/folders/FolderUI';
+import { useFileItem, useFolders } from '@/folders/model';
 
 export function IssueDetail() {
   const { projectId, issueId } = useParams();
@@ -40,6 +42,8 @@ export function IssueDetail() {
   const [label, setLabel] = useState('');
   const [running, setRunning] = useState(false);
   const [propertiesOpen, setPropertiesOpen] = useState(false);
+  const folders = useFolders(projectId);
+  const fileItem = useFileItem();
   const back = `/w/${w.workspace._id}/p/${projectId}/issues`;
 
   useEffect(() => {
@@ -76,6 +80,12 @@ export function IssueDetail() {
             <dd><PriorityPicker value={issue.priority} disabled={!canEdit} onChange={(priority) => void set({ priority })} /></dd>
             <dt className="text-muted-foreground">Assignee</dt>
             <dd><AssigneePicker value={data.assignee} disabled={!canEdit} onChange={(assigneeId) => void set({ assigneeId })} /></dd>
+            {(folders.folders.length > 0 || issue.folderId) && (
+              <>
+                <dt className="text-muted-foreground">Folder</dt>
+                <dd className="min-w-0"><FolderPicker projectId={issue.projectId} value={issue.folderId} disabled={!canEdit} onChange={(to) => void fileItem('issue', issue._id, to)} className="max-w-full" /></dd>
+              </>
+            )}
             <dt className="text-muted-foreground">Due</dt>
             <dd className="flex items-center gap-1">
               <input

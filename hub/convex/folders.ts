@@ -1,0 +1,404 @@
+/*
+ * Folders inside a project: Marketing, Admin, and inside them Campaigns, Q4… A folder can
+ * hold the project's channels, issues, docs and boards; everything stays in the project.
+ *
+ * Who may do what:
+ * - anyone who can edit something in the project adds, renames, nests, reorders and deletes
+ *   folders, and files what they can edit into the folders they can see;
+ * - only owners and admins restrict a folder, or make any move that changes who can see
+ *   something (a folder, an item, or a deleted folder's contents, and everything below them),
+ *   wider or narrower. Choosing who sees what is the same kind of decision as room codes and
+ *   roles, which are theirs too; letting anyone with edit access do it would let one member
+ *   quietly hide work from, or open it up to, the rest.
+ *
+ * The access rule itself is in lib/access.ts (`access`).
+ */
+import { v } from 'convex/values';
+import { mutation, query } from './_generated/server';
+import type { MutationCtx, QueryCtx } from './_generated/server';
+import type { Doc, Id } from './_generated/dataModel';
+import schema from './schema';
+import {
+  access,
+  audienceChanges,
+  audienceOf,
+  fail,
+  foldersOf,
+  isAdmin,
+  memberOf,
+  requireMember,
+  sameAudience,
+  widens,
+  type Access,
+  type Feature,
+  type Perms,
+} from './lib/access';
+import { deviceFor } from './lib/runPolicy';
+
+export const itemKind = v.union(v.literal('channel'), v.literal('issue'), v.literal('doc'), v.literal('board'));
+export type ItemKind = 'channel' | 'issue' | 'doc' | 'board';
+export const FEATURE_OF: Record<ItemKind, Feature> = { channel: 'chat', issue: 'issues', doc: 'docs', board: 'boards' };
+
+const MAX_DEPTH = 20;
+const ASK_AN_ADMIN = 'That would change who can see it, which only an owner or admin can do. Ask an admin.';
+
+/** Anyone who can edit something in a project can organise its folders. */
+export const canOrganise = (p: Perms) => p.chat === 'edit' || p.issues === 'edit' || p.docs === 'edit' || p.boards === 'edit';
+const seesProject = (p: Perms) => p.chat !== 'none' || p.issues !== 'none' || p.docs !== 'none' || p.boards !== 'none';
+
+const cleanName = (name: string) => {
+  const n = name.trim().replace(/\s+/g, ' ').slice(0, 60);
+  if (!n) fail('bad_request', 'Give the folder a name');
+  return n;
+};
+
+/** A folder this member can see, in this project when one is given. */
+export async function visibleFolder(ac: Access, folderId: Id<'folders'>, projectId?: Id<'projects'>) {
+  const f = (await ac.folders()).get(folderId);
+  if (!f || (projectId && f.projectId !== projectId) || !(await ac.open(f._id)) || !seesProject(await ac.perms(f.projectId))) {
+    fail('not_found', 'No such folder');
+  }
+  return f;
+}
+
+function depthOf(all: Map<Id<'folders'>, Doc<'folders'>>, folderId: Id<'folders'> | undefined) {
+  let n = 0;
+  for (let f = folderId ? all.get(folderId) : undefined; f && n <= MAX_DEPTH; f = f.parentId ? all.get(f.parentId) : undefined) n++;
+  return n;
+}
+
+function siblings(all: Map<Id<'folders'>, Doc<'folders'>>, projectId: Id<'projects'>, parentId: Id<'folders'> | undefined) {
+  return [...all.values()].filter((f) => f.projectId === projectId && f.parentId === parentId).sort((a, b) => a.order - b.order);
+}
+
+export async function createFolder(ctx: MutationCtx, me: Doc<'members'>, a: { projectId: Id<'projects'>; parentId?: Id<'folders'>; name: string }) {
+  const project = await ctx.db.get('projects', a.projectId);
+  if (!project || project.workspaceId !== me.workspaceId) fail('not_found', 'No such project');
+  const ac = access(ctx, me);
+  if (!canOrganise(await ac.perms(project._id))) fail('forbidden', 'You need edit access in this project to add folders');
+  if (a.parentId) await visibleFolder(ac, a.parentId, project._id);
+  const all = await ac.folders();
+  if (depthOf(all, a.parentId) >= MAX_DEPTH) fail('bad_request', 'Folders go twenty deep at most');
+  const last = siblings(all, project._id, a.parentId).slice(-1)[0];
+  return await ctx.db.insert('folders', {
+    workspaceId: me.workspaceId,
+    projectId: project._id,
+    parentId: a.parentId,
+    name: cleanName(a.name),
+    order: (last?.order ?? 0) + 1,
+  });
+}
+
+export const create = mutation({
+  args: { projectId: v.id('projects'), parentId: v.optional(v.id('folders')), name: v.string() },
+  returns: v.id('folders'),
+  handler: async (ctx, a) => {
+    const project = await ctx.db.get('projects', a.projectId);
+    if (!project) fail('not_found', 'No such project');
+    return await createFolder(ctx, await requireMember(ctx, project.workspaceId), a);
+  },
+});
+
+/** A folder the signed-in member may organise. */
+async function organisable(ctx: MutationCtx, folderId: Id<'folders'>) {
+  const row = await ctx.db.get('folders', folderId);
+  if (!row) fail('not_found', 'No such folder');
+  const me = await requireMember(ctx, row.workspaceId);
+  const ac = access(ctx, me);
+  const f = await visibleFolder(ac, folderId);
+  if (!canOrganise(await ac.perms(f.projectId))) fail('forbidden', 'You need edit access in this project to change folders');
+  return { f, me, ac, all: await ac.folders() };
+}
+
+export const rename = mutation({
+  args: { folderId: v.id('folders'), name: v.string() },
+  returns: v.null(),
+  handler: async (ctx, { folderId, name }) => {
+    await organisable(ctx, folderId);
+    await ctx.db.patch('folders', folderId, { name: cleanName(name) });
+    return null;
+  },
+});
+
+/** Nest a folder in another (or, with parentId null, at the top of the project), placed just before `before`. */
+export const move = mutation({
+  args: { folderId: v.id('folders'), parentId: v.union(v.id('folders'), v.null()), before: v.optional(v.id('folders')) },
+  returns: v.null(),
+  handler: async (ctx, { folderId, parentId, before }) => {
+    const { f, me, ac, all } = await organisable(ctx, folderId);
+    const to = parentId ?? undefined;
+    if (to) {
+      await visibleFolder(ac, to, f.projectId);
+      for (let x = all.get(to), i = 0; x && i <= MAX_DEPTH; x = x.parentId ? all.get(x.parentId) : undefined, i++) {
+        if (x._id === f._id) fail('bad_request', 'A folder cannot go inside itself');
+      }
+      const height = (id: Id<'folders'>): number => 1 + Math.max(0, ...[...all.values()].filter((c) => c.parentId === id).map((c) => height(c._id)));
+      if (depthOf(all, to) + height(f._id) > MAX_DEPTH) fail('bad_request', 'Folders go twenty deep at most');
+    }
+    if (to !== f.parentId && !isAdmin(me) && audienceChanges(all, new Map(all).set(f._id, { ...f, parentId: to }))) {
+      fail('forbidden', ASK_AN_ADMIN);
+    }
+    const list = siblings(all, f.projectId, to).filter((x) => x._id !== f._id);
+    const at = before ? list.findIndex((x) => x._id === before) : -1;
+    list.splice(at < 0 ? list.length : at, 0, { ...f, parentId: to });
+    for (const [i, x] of list.entries()) {
+      if (x._id === f._id) await ctx.db.patch('folders', f._id, { parentId: to, order: i + 1 });
+      else if (x.order !== i + 1) await ctx.db.patch('folders', x._id, { order: i + 1 });
+    }
+    return null;
+  },
+});
+
+/** Restrict a folder to some members (owners and admins always see it), or with null open it to the project again. */
+export const setAccess = mutation({
+  args: { folderId: v.id('folders'), members: v.union(v.array(v.id('members')), v.null()) },
+  returns: v.null(),
+  handler: async (ctx, { folderId, members }) => {
+    const { f, me, all } = await organisable(ctx, folderId);
+    if (!isAdmin(me)) fail('forbidden', 'Only an owner or admin can choose who sees a folder');
+    if (members === null) {
+      await ctx.db.patch('folders', folderId, { restrictedTo: undefined });
+      return null;
+    }
+    const above = audienceOf(all, f.parentId);
+    const out: Id<'members'>[] = [];
+    for (const id of new Set(members)) {
+      const m = await ctx.db.get('members', id);
+      if (!m || m.workspaceId !== f.workspaceId || m.removed) fail('bad_request', 'That person is not in this workspace');
+      if (above !== 'all' && !above.has(id) && !isAdmin(m)) fail('bad_request', `${m.name} cannot see the folder this one is in`);
+      // An agent sees only what its device owner can too (the owner holds its key), so the owner comes first.
+      if (m.kind === 'agent') {
+        const owner = (await deviceFor(ctx, m))?.owner;
+        if (!owner) fail('bad_request', `${m.name} has no connected device with an owner here, so it cannot be let in`);
+        if (!isAdmin(owner) && !members.includes(owner._id)) fail('bad_request', `Add ${owner.name} first, or pick an agent on a device they own`);
+      }
+      out.push(id);
+    }
+    await ctx.db.patch('folders', folderId, { restrictedTo: out.slice(0, 500) });
+    return null;
+  },
+});
+
+/** Delete a folder. Nothing in it is lost: its folders and everything filed in it move up to its parent. */
+export const remove = mutation({
+  args: { folderId: v.id('folders') },
+  returns: v.object({ moved: v.number() }),
+  handler: async (ctx, { folderId }) => {
+    const { f, me, all } = await organisable(ctx, folderId);
+    if (!isAdmin(me)) {
+      // Its contents take its parent's audience, and its folders hang from its parent.
+      const after = new Map(all);
+      after.delete(f._id);
+      for (const c of siblings(all, f.projectId, f._id)) after.set(c._id, { ...c, parentId: f.parentId });
+      if (!sameAudience(audienceOf(all, f._id), audienceOf(all, f.parentId)) || audienceChanges(all, after)) fail('forbidden', ASK_AN_ADMIN);
+    }
+    const up = f.parentId;
+    let moved = 0;
+    let order = (siblings(all, f.projectId, up).slice(-1)[0]?.order ?? 0) + 1;
+    for (const c of siblings(all, f.projectId, f._id)) {
+      await ctx.db.patch('folders', c._id, { parentId: up, order: order++ });
+      moved++;
+    }
+    const issues = await ctx.db.query('issues').withIndex('by_folderId', (q) => q.eq('folderId', f._id)).take(2000);
+    const channels = await ctx.db.query('channels').withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', f.workspaceId).eq('projectId', f.projectId)).take(1000);
+    const docs = await ctx.db.query('docs').withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', f.workspaceId).eq('projectId', f.projectId)).take(2000);
+    const boards = await ctx.db.query('boards').withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', f.workspaceId).eq('projectId', f.projectId)).take(1000);
+    if (issues.length === 2000 || docs.length === 2000 || channels.length === 1000 || boards.length === 1000) {
+      fail('bad_request', 'This folder holds too much to delete at once; move some of it out first');
+    }
+    for (const i of issues) await ctx.db.patch('issues', i._id, { folderId: up });
+    for (const c of channels) if (c.folderId === f._id) await ctx.db.patch('channels', c._id, { folderId: up });
+    for (const d of docs) if (d.folderId === f._id) await ctx.db.patch('docs', d._id, { folderId: up });
+    for (const b of boards) if (b.folderId === f._id) await ctx.db.patch('boards', b._id, { folderId: up });
+    moved += issues.length + [...channels, ...docs, ...boards].filter((x) => x.folderId === f._id).length;
+    await ctx.db.delete('folders', f._id);
+    return { moved };
+  },
+});
+
+/** Where something about an issue or channel may be said: a channel no wider than any of the
+ *  folders given. The preferred channel, else one filed in one of those folders, else the
+ *  project's general (or its first channel); undefined when none is narrow enough. */
+export async function channelWithin(
+  ctx: QueryCtx,
+  workspaceId: Id<'workspaces'>,
+  projectId: Id<'projects'> | undefined,
+  folderIds: (Id<'folders'> | undefined)[],
+  preferred?: Id<'channels'>,
+) {
+  const all = await foldersOf(ctx, workspaceId);
+  const rows = await ctx.db
+    .query('channels')
+    .withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', workspaceId).eq('projectId', projectId))
+    .take(200);
+  const fits = (c: Doc<'channels'> | undefined) => !!c && folderIds.every((f) => !widens(all, f, c.folderId));
+  const candidates = [
+    rows.find((c) => c._id === preferred),
+    ...rows.filter((c) => c.folderId && folderIds.includes(c.folderId)),
+    rows.find((c) => c.name === 'general'),
+    rows[0],
+  ];
+  return candidates.find(fits)?._id;
+}
+
+/** Where a run reports when it ends: where it was asked, if that is no wider than its issue. */
+export async function reportChannel(ctx: QueryCtx, run: Doc<'runs'>) {
+  const issue = run.issueId ? await ctx.db.get('issues', run.issueId) : null;
+  const asked = run.channelId ? await ctx.db.get('channels', run.channelId) : null;
+  const projectId = asked ? asked.projectId : (issue?.projectId ?? run.projectId);
+  return await channelWithin(ctx, run.workspaceId, projectId, [issue?.folderId, asked?.folderId], asked?._id);
+}
+
+async function itemOf(ctx: QueryCtx, kind: ItemKind, id: string) {
+  const table = ({ channel: 'channels', issue: 'issues', doc: 'docs', board: 'boards' } as const)[kind];
+  const nid = ctx.db.normalizeId(table, id);
+  return nid ? ((await ctx.db.get(table, nid as never)) as Doc<'channels'> | Doc<'issues'> | Doc<'docs'> | Doc<'boards'> | null) : null;
+}
+
+/** File a channel, issue, doc or board in a folder of its project, or with none take it out. */
+export async function fileItem(ctx: MutationCtx, me: Doc<'members'>, kind: ItemKind, id: string, folderId: Id<'folders'> | undefined) {
+  const item = await itemOf(ctx, kind, id);
+  if (!item || item.workspaceId !== me.workspaceId) fail('not_found', `No such ${kind}`);
+  if (!item.projectId) fail('bad_request', 'Only things in a project go in its folders');
+  if (kind === 'doc' && (item as Doc<'docs'>).parentId) fail('bad_request', 'A page goes wherever its parent page is; move the top page');
+  if (kind === 'channel' && (item as Doc<'channels'>).name === 'general') fail('bad_request', 'Every project keeps its general channel at the top');
+  const ac = access(ctx, me);
+  const feature = FEATURE_OF[kind];
+  if (!(await ac.open(item.folderId))) fail('not_found', `No such ${kind}`);
+  if (!(await ac.can({ projectId: item.projectId, folderId: item.folderId }, feature, 'edit'))) fail('forbidden', `You need edit access to ${feature} here`);
+  if (folderId) {
+    await visibleFolder(ac, folderId, item.projectId);
+    if (!(await ac.can({ projectId: item.projectId, folderId }, feature, 'edit'))) fail('forbidden', `You need edit access to ${feature} here`);
+  }
+  if (folderId === item.folderId) return;
+  const all = await ac.folders();
+  if (!isAdmin(me) && !sameAudience(audienceOf(all, item.folderId), audienceOf(all, folderId))) fail('forbidden', ASK_AN_ADMIN);
+  if (kind === 'channel') await ctx.db.patch('channels', item._id as Id<'channels'>, { folderId });
+  else if (kind === 'issue') await ctx.db.patch('issues', item._id as Id<'issues'>, { folderId });
+  else if (kind === 'doc') await ctx.db.patch('docs', item._id as Id<'docs'>, { folderId });
+  else await ctx.db.patch('boards', item._id as Id<'boards'>, { folderId });
+}
+
+export const file = mutation({
+  args: { kind: itemKind, id: v.string(), folderId: v.union(v.id('folders'), v.null()) },
+  returns: v.null(),
+  handler: async (ctx, { kind, id, folderId }) => {
+    const item = await itemOf(ctx, kind, id);
+    if (!item) fail('not_found', `No such ${kind}`);
+    await fileItem(ctx, await requireMember(ctx, item.workspaceId), kind, id, folderId ?? undefined);
+    return null;
+  },
+});
+
+const filed = v.object({
+  kind: itemKind,
+  id: v.string(),
+  folderId: v.id('folders'),
+  title: v.string(),
+  key: v.optional(v.string()), // an issue's VAL-12
+  status: v.optional(v.string()),
+  icon: v.optional(v.string()),
+});
+
+/** What is filed in a project's folders, that this member can see. Unfiled things are on the project's own pages. */
+export const contents = query({
+  args: { projectId: v.id('projects') },
+  returns: v.union(v.null(), v.array(filed)),
+  handler: async (ctx, { projectId }) => {
+    const project = await ctx.db.get('projects', projectId);
+    if (!project) return null;
+    const me = await memberOf(ctx, project.workspaceId);
+    if (!me) return null;
+    const ac = access(ctx, me);
+    const p = await ac.perms(projectId);
+    if (!seesProject(p)) return null;
+    const folders = [...(await ac.folders()).values()].filter((f) => f.projectId === projectId);
+    const open = new Set<Id<'folders'>>();
+    for (const f of folders) if (await ac.open(f._id)) open.add(f._id);
+    const out: (typeof filed.type)[] = [];
+    const inOpen = (id: Id<'folders'> | undefined): id is Id<'folders'> => !!id && open.has(id);
+    if (p.chat !== 'none') {
+      const rows = await ctx.db.query('channels').withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', project.workspaceId).eq('projectId', projectId)).take(500);
+      for (const c of rows) if (inOpen(c.folderId)) out.push({ kind: 'channel', id: c._id, folderId: c.folderId, title: c.name });
+    }
+    if (p.issues !== 'none') {
+      for (const folderId of open) {
+        const rows = await ctx.db.query('issues').withIndex('by_folderId', (q) => q.eq('folderId', folderId)).take(200);
+        for (const i of rows) {
+          out.push({ kind: 'issue', id: i._id, folderId, title: i.title, key: `${project.key}-${i.number}`, status: i.status });
+        }
+      }
+    }
+    if (p.docs !== 'none') {
+      const rows = await ctx.db.query('docs').withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', project.workspaceId).eq('projectId', projectId)).take(1000);
+      for (const d of rows) if (!d.archived && !d.parentId && inOpen(d.folderId)) out.push({ kind: 'doc', id: d._id, folderId: d.folderId, title: d.title, icon: d.icon });
+    }
+    if (p.boards !== 'none') {
+      const rows = await ctx.db.query('boards').withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', project.workspaceId).eq('projectId', projectId)).take(500);
+      for (const b of rows) if (!b.archived && inOpen(b.folderId)) out.push({ kind: 'board', id: b._id, folderId: b.folderId, title: b.name });
+    }
+    return out;
+  },
+});
+
+/** For the access dialog: who could be given a folder (everyone who sees the project and its parent folder), and who has it. */
+export const audience = query({
+  args: { folderId: v.id('folders') },
+  returns: v.union(
+    v.null(),
+    v.object({
+      folder: schema.doc('folders'),
+      inherited: v.boolean(), // its parent folder is already restricted
+      people: v.array(
+        v.object({
+          _id: v.id('members'),
+          name: v.string(),
+          kind: v.union(v.literal('human'), v.literal('agent')),
+          role: v.string(),
+          avatarUrl: v.optional(v.string()),
+          always: v.boolean(), // an owner or admin
+          chosen: v.boolean(),
+          // An agent's device owner: it can be let in only with them (or when they are an owner or admin).
+          ownerId: v.optional(v.id('members')),
+          ownerName: v.optional(v.string()),
+        }),
+      ),
+    }),
+  ),
+  handler: async (ctx, { folderId }) => {
+    const row = await ctx.db.get('folders', folderId);
+    if (!row) return null;
+    const me = await memberOf(ctx, row.workspaceId);
+    if (!me || !isAdmin(me)) return null;
+    const ac = access(ctx, me);
+    const all = await ac.folders();
+    const above = audienceOf(all, row.parentId);
+    const people = [];
+    const eligible = new Set<Id<'members'>>();
+    for (const kind of ['human', 'agent'] as const) {
+      const rows = await ctx.db.query('members').withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', row.workspaceId).eq('kind', kind)).take(500);
+      for (const m of rows) {
+        if (m.removed) continue;
+        const always = isAdmin(m);
+        if (!always && above !== 'all' && !above.has(m._id)) continue;
+        if (!always && !seesProject(await access(ctx, m).perms(row.projectId))) continue;
+        // Only agents whose device owner could be let in too (humans come first, so they are known).
+        const owner = kind === 'agent' ? (await deviceFor(ctx, m))?.owner : undefined;
+        if (kind === 'agent' && (!owner || (!isAdmin(owner) && !eligible.has(owner._id)))) continue;
+        eligible.add(m._id);
+        const user = m.userId ? await ctx.db.get('users', m.userId) : null;
+        people.push({
+          _id: m._id,
+          name: m.name,
+          kind,
+          role: m.role,
+          avatarUrl: user?.avatarUrl,
+          always,
+          chosen: always || !row.restrictedTo || row.restrictedTo.includes(m._id),
+          ...(owner && !isAdmin(owner) ? { ownerId: owner._id, ownerName: owner.name } : {}),
+        });
+      }
+    }
+    return { folder: row, inherited: above !== 'all', people };
+  },
+});

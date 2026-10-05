@@ -2,7 +2,7 @@ import { ProsemirrorSync } from '@convex-dev/prosemirror-sync';
 import { components, internal } from './_generated/api';
 import type { DataModel } from './_generated/dataModel';
 import type { QueryCtx } from './_generated/server';
-import { atLeast, fail, memberOf, permsFor } from './lib/access';
+import { access as reach, atLeast, fail, memberOf } from './lib/access';
 
 export const prosemirrorSync = new ProsemirrorSync<string>(components.prosemirrorSync);
 
@@ -12,11 +12,12 @@ async function access(ctx: QueryCtx, id: string) {
   if (!doc || doc.archived) fail('not_found', 'No such doc');
   const me = await memberOf(ctx, doc.workspaceId);
   if (!me) fail('forbidden', 'You are not in this workspace');
-  return { doc, me, perms: await permsFor(ctx, me, doc.projectId) };
+  const ac = reach(ctx, me);
+  return { doc, me, perms: await ac.at(await ac.docPlace(doc)) };
 }
 
-/* The editor's sync endpoints. Reading needs view access to docs in the doc's
-   room; every step and snapshot needs edit. */
+/* The editor's sync endpoints. Reading needs view access to docs where the doc is
+   (its room, and its folder); every step and snapshot needs edit. */
 export const { getSnapshot, submitSnapshot, latestVersion, getSteps, submitSteps } = prosemirrorSync.syncApi<DataModel>({
   checkRead: async (ctx, id) => {
     const { perms } = await access(ctx, id);

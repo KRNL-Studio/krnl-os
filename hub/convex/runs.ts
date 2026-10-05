@@ -4,7 +4,8 @@ import { internal } from './_generated/api';
 import type { MutationCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import schema, { runStatus } from './schema';
-import { assertCan, atLeast, fail, memberOf, permsFor, requireMember } from './lib/access';
+import { access as reach, assertCan, atLeast, fail, lets, memberOf, permsAt, permsFor, requireMember } from './lib/access';
+import { reportChannel } from './folders';
 import { notify } from './lib/notify';
 import { post } from './messages';
 import { deviceAccess, deviceFor, notifyRefusal, starterFor } from './lib/runPolicy';
@@ -41,7 +42,12 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
   if (!agent || agent.kind !== 'agent' || agent.removed || agent.workspaceId !== by.workspaceId) fail('not_found', 'No such agent');
   if (agent._id === by._id) fail('bad_request', 'An agent cannot summon itself');
   const issue = a.issueId ? await ctx.db.get('issues', a.issueId) : null;
-  if (a.issueId && (!issue || issue.workspaceId !== by.workspaceId)) fail('not_found', 'No such issue');
+  if (a.issueId && (!issue || issue.workspaceId !== by.workspaceId || !(await reach(ctx, by).open(issue.folderId)))) fail('not_found', 'No such issue');
+  // The agent must be let into the issue's (and the channel's) folder too, or the run would hand it what it cannot see.
+  const asked = a.channelId ? await ctx.db.get('channels', a.channelId) : null;
+  if (a.channelId && (!asked || asked.workspaceId !== by.workspaceId || !(await reach(ctx, by).open(asked.folderId)))) fail('not_found', 'No such channel');
+  const folders = await reach(ctx, by).folders();
+  if (!(await lets(ctx, folders, issue?.folderId, agent)) || !(await lets(ctx, folders, asked?.folderId, agent))) fail('forbidden', `${agent.name} is not in the folder this is in`);
   const projectId = a.projectId ?? issue?.projectId;
   await assertCan(ctx, by, projectId, 'agents', 'edit');
   const project = projectId ? await ctx.db.get('projects', projectId) : null;
@@ -151,9 +157,14 @@ export const list = query({
       }
     }
     const out = [];
+    const ac = reach(ctx, me);
+    const hidden = await ac.hidesAny();
     for (const run of rows) {
       if (run.workspaceId !== workspaceId) continue;
       if (!atLeast((await permsFor(ctx, me, run.projectId)).agents, 'view')) continue;
+      // A run about something in a folder I cannot see carries its words in the prompt.
+      if (hidden && run.issueId && !(await ac.open((await ctx.db.get('issues', run.issueId))?.folderId))) continue;
+      if (hidden && run.channelId && !(await ac.open((await ctx.db.get('channels', run.channelId))?.folderId))) continue;
       const agent = await ctx.db.get('members', run.agentId);
       const by = await ctx.db.get('members', run.requestedBy);
       out.push({ run, agent: { _id: run.agentId, name: agent?.name ?? 'agent' }, requestedBy: by?.name ?? 'someone' });
@@ -170,13 +181,17 @@ export async function finish(ctx: MutationCtx, run: Doc<'runs'>, status: Doc<'ru
   const agent = await ctx.db.get('members', run.agentId);
   if (!agent) return;
   const outcome = status === 'done' ? 'finished' : status === 'cancelled' ? 'was stopped' : 'failed';
-  if (status !== 'cancelled') {
-    const channelId = run.channelId ?? (await defaultChannel(ctx, run.workspaceId, run.projectId));
-    const spoke = channelId ? await agentSpokeSince(ctx, channelId, agent._id, run.startedAt ?? run._creationTime) : true;
-    if (channelId && !spoke) {
-      const last = (tail ?? run.tail ?? '').trim().split('\n').slice(-15).join('\n');
+  const last = (tail ?? run.tail ?? '').trim().split('\n').slice(-15).join('\n');
+  // Only somewhere no wider than the run's issue and channel; with nowhere that narrow, only its starter hears.
+  const channelId = status === 'cancelled' ? undefined : await reportChannel(ctx, run);
+  const channel = channelId ? await ctx.db.get('channels', channelId) : null;
+  let reported = status === 'cancelled';
+  if (channel && atLeast((await permsAt(ctx, agent, channel)).chat, 'comment')) {
+    reported = true;
+    const spoke = await agentSpokeSince(ctx, channel._id, agent._id, run.startedAt ?? run._creationTime);
+    if (!spoke) {
       await post(ctx, agent, {
-        channelId,
+        channelId: channel._id,
         kind: 'result',
         runId: run._id,
         issueId: run.issueId,
@@ -189,7 +204,7 @@ export async function finish(ctx: MutationCtx, run: Doc<'runs'>, status: Doc<'ru
     kind: 'run',
     actorId: agent._id,
     title: `${agent.name} ${outcome}`,
-    preview: run.prompt.split('\n').filter(Boolean).slice(-1)[0]?.slice(0, 200),
+    preview: !reported && last ? last : run.prompt.split('\n').filter(Boolean).slice(-1)[0]?.slice(0, 200),
     runId: run._id,
     issueId: run.issueId,
     channelId: run.channelId,

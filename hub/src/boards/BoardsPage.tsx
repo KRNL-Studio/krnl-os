@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { prefetchBoards } from '@/lib/prefetch';
 import { Link, useNavigate, useParams } from 'react-router';
@@ -13,6 +13,8 @@ import { useProject, useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
 import { cn } from '@/lib/utils';
 import { useIsMobile } from '@/hooks/use-mobile';
+import { FolderChip, FolderFilter, FolderPicker } from '@/folders/FolderUI';
+import { dragProps, matchesFolder, useFileItem, useFolders } from '@/folders/model';
 
 export function BoardsPage() {
   const { projectId } = useParams();
@@ -24,10 +26,15 @@ export function BoardsPage() {
   useEffect(prefetchBoards, []);
   const navigate = useNavigate();
   const base = `/w/${w.workspace._id}/p/${projectId}/boards`;
+  const tree = useFolders(projectId);
+  const fileItem = useFileItem();
+  const [folder, setFolder] = useState('all');
+  const boards = (data?.boards ?? []).filter((b) => matchesFolder(tree, folder, b.folderId));
 
   const make = async () => {
     try {
-      const id = await create({ workspaceId: w.workspace._id, projectId: projectId as Id<'projects'> });
+      const folderId = folder !== 'all' && folder !== 'none' ? (folder as Id<'folders'>) : undefined;
+      const id = await create({ workspaceId: w.workspace._id, projectId: projectId as Id<'projects'>, folderId });
       navigate(`${base}/${id}`);
     } catch (e) {
       toast.error(errorText(e));
@@ -40,6 +47,7 @@ export function BoardsPage() {
         crumbs={<span className="flex items-center gap-1.5"><span className="size-2.5 rounded-sm" style={{ background: entry.project.color }} aria-hidden />{entry.project.name}</span>}
         title="Boards"
       >
+        <FolderFilter tree={tree} value={folder} onChange={setFolder} />
         {data?.canEdit && !mobile && (
           <Button size="sm" onClick={() => void make()}>
             <Plus /> New board
@@ -51,21 +59,27 @@ export function BoardsPage() {
           <p className="text-sm text-muted-foreground">Loading…</p>
         ) : data === null ? (
           <Empty title="You cannot see boards here" />
+        ) : data.boards.length && !boards.length ? (
+          <Empty title="No boards in this folder">Pick another folder, or move a board here with its folder button.</Empty>
         ) : !data.boards.length ? (
           <Empty title="No boards yet" action={data.canEdit && !mobile && <Button onClick={() => void make()}><Plus /> Make the first one</Button>}>
             {mobile ? 'Create a board on a computer. Once shared, you can explore it by touch and present each card here.' : 'A board is an infinite canvas to lay a subject out on with cards, arrows and images, and then present it, one step at a time.'}
           </Empty>
         ) : (
           <ul className="board-library grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
-            {data.boards.map((b) => (
-              <li key={b._id}>
-                <Link to={`${base}/${b._id}`} className="board-library-row group block rounded-xl bg-card p-3 shadow-raised transition-[transform,box-shadow] duration-200 hover:-translate-y-0.5">
+            {boards.map((b) => (
+              <li key={b._id} className="relative">
+                <Link to={`${base}/${b._id}`} {...dragProps({ kind: 'board', id: b._id, projectId: projectId! }, data.canEdit)} className="board-library-row group block rounded-xl bg-card p-3 shadow-raised transition-[transform,box-shadow] duration-200 hover:-translate-y-0.5">
                   <BoardThumbnail cards={b.preview} className="board-library-preview mb-3 h-32" />
                   <p className="board-library-title truncate px-1 text-sm font-medium tracking-tight">{b.name}</p>
                   <p className="board-library-meta px-1 pb-0.5 text-xs text-muted-foreground">
                     {b.cards} card{b.cards === 1 ? '' : 's'} · {b.updatedBy} · {formatDistanceToNowStrict(b.updatedAt, { addSuffix: true })}
                   </p>
+                  {folder === 'all' && <FolderChip tree={tree} folderId={b.folderId} className="mt-1 max-w-full px-1" />}
                 </Link>
+                {data.canEdit && (
+                  <FolderPicker compact projectId={projectId!} value={b.folderId} onChange={(to) => void fileItem('board', b._id, to)} className="board-folder-picker absolute top-4 right-4 bg-card/90" />
+                )}
               </li>
             ))}
           </ul>
