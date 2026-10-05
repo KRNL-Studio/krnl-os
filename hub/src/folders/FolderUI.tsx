@@ -184,7 +184,11 @@ export function FolderAccessDialog({ folderId, onClose }: { folderId: Id<'folder
   const save = async () => {
     setBusy(true);
     try {
-      await setAccess({ folderId, members: restricted ? ([...picked] as Id<'members'>[]) : null });
+      const ok = (id: string) => {
+        const owner = data?.people.find((x) => x._id === id)?.ownerId;
+        return !owner || picked.has(owner);
+      };
+      await setAccess({ folderId, members: restricted ? ([...picked].filter(ok) as Id<'members'>[]) : null });
       onClose();
     } catch (e) {
       toast.error(errorText(e));
@@ -219,26 +223,35 @@ export function FolderAccessDialog({ folderId, onClose }: { folderId: Id<'folder
             </div>
             {restricted && (
               <ul className="folder-people -mx-1 max-h-72 overflow-y-auto border-t pt-2" aria-label="People">
-                {data.people.map((p) => (
+                {data.people.map((p) => {
+                  // An agent comes in only with its device's owner, who holds its key.
+                  const waits = !!p.ownerId && !picked.has(p.ownerId);
+                  return (
                   <li key={p._id}>
-                    <label className={cn('flex min-h-10 items-center gap-3 rounded-lg px-2', p.always ? 'text-muted-foreground' : 'cursor-pointer hover:bg-muted/60')}>
+                    <label className={cn('flex min-h-10 items-center gap-3 rounded-lg px-2', p.always || waits ? 'text-muted-foreground' : 'cursor-pointer hover:bg-muted/60')}>
                       <Checkbox
-                        checked={p.always || picked.has(p._id)}
-                        disabled={p.always}
+                        checked={p.always || (picked.has(p._id) && !waits)}
+                        disabled={p.always || waits}
                         onCheckedChange={(on) => {
                           const next = new Set(picked);
                           if (on) next.add(p._id);
-                          else next.delete(p._id);
+                          else {
+                            next.delete(p._id);
+                            for (const x of data.people) if (x.ownerId === p._id) next.delete(x._id);
+                          }
                           setChosen(next);
                         }}
                         aria-label={p.name}
                       />
                       <Avatar name={p.name} url={p.avatarUrl} agent={p.kind === 'agent'} size={22} />
                       <span className="min-w-0 flex-1 truncate">{p.name}</span>
-                      <span className="shrink-0 text-xs text-muted-foreground">{p.always ? p.role : p.kind === 'agent' ? 'agent' : p.role === 'guest' ? 'guest' : ''}</span>
+                      <span className="shrink-0 text-xs text-muted-foreground">
+                        {p.always ? p.role : waits ? `needs ${p.ownerName}` : p.kind === 'agent' ? 'agent' : p.role === 'guest' ? 'guest' : ''}
+                      </span>
                     </label>
                   </li>
-                ))}
+                  );
+                })}
               </ul>
             )}
           </>

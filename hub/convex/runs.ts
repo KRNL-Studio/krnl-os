@@ -4,7 +4,7 @@ import { internal } from './_generated/api';
 import type { MutationCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import schema, { runStatus } from './schema';
-import { access as reach, assertCan, atLeast, fail, letsIn, memberOf, permsAt, permsFor, requireMember } from './lib/access';
+import { access as reach, assertCan, atLeast, fail, lets, memberOf, permsAt, permsFor, requireMember } from './lib/access';
 import { reportChannel } from './folders';
 import { notify } from './lib/notify';
 import { post } from './messages';
@@ -47,7 +47,7 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
   const asked = a.channelId ? await ctx.db.get('channels', a.channelId) : null;
   if (a.channelId && (!asked || asked.workspaceId !== by.workspaceId || !(await reach(ctx, by).open(asked.folderId)))) fail('not_found', 'No such channel');
   const folders = await reach(ctx, by).folders();
-  if (!letsIn(folders, issue?.folderId, agent) || !letsIn(folders, asked?.folderId, agent)) fail('forbidden', `${agent.name} is not in the folder this is in`);
+  if (!(await lets(ctx, folders, issue?.folderId, agent)) || !(await lets(ctx, folders, asked?.folderId, agent))) fail('forbidden', `${agent.name} is not in the folder this is in`);
   const projectId = a.projectId ?? issue?.projectId;
   await assertCan(ctx, by, projectId, 'agents', 'edit');
   const project = projectId ? await ctx.db.get('projects', projectId) : null;

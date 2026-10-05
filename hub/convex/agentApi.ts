@@ -11,7 +11,7 @@ import { v, ConvexError } from 'convex/values';
 import { internalMutation, internalQuery } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
-import { access, assertCanAt, atLeast, fail, folderPath, inRun, visibleProjectIds, type Access } from './lib/access';
+import { access, assertCanAt, atLeast, fail, folderPath, foldersOf, lets, runStarters, visibleProjectIds, type Access } from './lib/access';
 import { keyFor } from './keys';
 import { limiter } from './agentLimits';
 import { post, removeMessage } from './messages';
@@ -23,6 +23,7 @@ import { createChannel } from './channels';
 import { channelWithin, createFolder, fileItem, visibleFolder, type ItemKind } from './folders';
 import { defaultChannel, finish, summon, TAIL_MAX } from './runs';
 import { mentionIds, plain } from './lib/mentions';
+import { notify } from './lib/notify';
 import { pickColor, projectKey } from './lib/colors';
 
 type Ctx = MutationCtx;
@@ -387,6 +388,32 @@ async function boardFor(ctx: Ctx, me: Doc<'members'>, a: Args, need: 'view' | 'e
   return b;
 }
 
+// ------------------------------------------------------------ runs handed to a device
+
+const WITHHELD = 'Not started: what this run is about is no longer visible to everyone it would run for.';
+
+/** A queued run is handed over only while its issue and channel are still visible to the agent,
+ *  its device owner and whoever started it. Otherwise it fails, saying nothing of what it was. */
+async function stillVisible(ctx: Ctx, run: Doc<'runs'>, agent: Doc<'members'>) {
+  const issue = run.issueId ? await ctx.db.get('issues', run.issueId) : null;
+  const channel = run.channelId ? await ctx.db.get('channels', run.channelId) : null;
+  if ((run.issueId && !issue) || (run.channelId && !channel)) return false;
+  const folders = await foldersOf(ctx, run.workspaceId);
+  const people = [agent];
+  for (const id of new Set(run.starterId ? [run.requestedBy, run.starterId] : [run.requestedBy])) {
+    const m = await ctx.db.get('members', id);
+    if (!m || m.removed) return false;
+    people.push(m);
+  }
+  for (const place of [issue?.folderId, channel?.folderId]) for (const m of people) if (!(await lets(ctx, folders, place, m))) return false;
+  return true;
+}
+
+async function withhold(ctx: Ctx, run: Doc<'runs'>, agent: Doc<'members'>) {
+  await ctx.db.patch('runs', run._id, { status: 'failed', endedAt: Date.now(), tail: WITHHELD });
+  await notify(ctx, run.requestedBy, { workspaceId: run.workspaceId, kind: 'run', actorId: agent._id, title: `${agent.name} did not start`, preview: WITHHELD, runId: run._id });
+}
+
 // ------------------------------------------------------------ the calls
 
 const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise<unknown>> = {
@@ -422,9 +449,14 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       others.push({ agent: (await look.member(s.memberId))?.name, doing: s.doing, device: s.device, canBeSummoned: s.runner, lastSeen: new Date(s.lastSeen).toISOString() });
     }
     const workspace = await ctx.db.get('workspaces', me.workspaceId);
+    const starters = await runStarters(ctx, me);
     return {
       you: me.name,
       workspace: workspace?.name,
+      // Why it may reach less than usual: its active runs' starters (lib/access.ts).
+      ...(starters.length
+        ? { narrowed: `While runs started by ${[...new Set(starters.map((s) => s?.name ?? 'someone no longer here'))].join(', ')} are active, you reach only what they can too.` }
+        : {}),
       waiting,
       yourIssues: await Promise.all(
         (await filterAsync(assigned, async (i) => i.status !== 'done' && i.status !== 'canceled' && (await ac.open(i.folderId)))).map((i) => (full ? issueOut(ctx, i, ac) : issueSummary(i))),
@@ -916,6 +948,10 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
         const queued = await ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', agent._id).eq('status', 'queued')).take(20);
         for (const r of queued) {
           if (r.expiresAt > Date.now()) {
+            if (!(await stillVisible(ctx, r, agent))) {
+              await withhold(ctx, r, agent);
+              continue;
+            }
             out.push({ id: r._id, agent: agent.name, via: host.name, prompt: r.prompt, cwd: r.cwd, project: r.projectId ? (await ctx.db.get('projects', r.projectId))?.name : undefined, issue: r.issueId });
           }
         }
@@ -944,6 +980,10 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const agent = await ctx.db.get('members', run.agentId);
     if (agent?.agent?.keyId !== me.agent?.keyId) fail('not_found', 'No such run');
     if (run.status !== 'queued') return { won: false, status: run.status };
+    if (!(await stillVisible(ctx, run, agent!))) {
+      await withhold(ctx, run, agent!);
+      return { won: false, status: 'failed' };
+    }
     const device = need(a, 'device', 60);
     await ctx.db.patch('runs', run._id, { status: 'running', device, claimedBy: str(a, 'runner', 80), startedAt: Date.now() });
     await setStatus(ctx, agent!, { doing: `running ${run.issueId ? 'an issue' : 'a task'}` });
@@ -965,7 +1005,10 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       await setStatus(ctx, agent!, { doing: 'idle' });
       return { status: final };
     }
-    if (tail !== undefined) await ctx.db.patch('runs', run._id, { tail });
+    // The runner's updates keep a running run counted (lib/access.ts liveRun); one write a minute at most.
+    const now = Date.now();
+    const beat = run.status === 'running' && (!run.heartbeatAt || now - run.heartbeatAt > 60_000);
+    if (tail !== undefined || beat) await ctx.db.patch('runs', run._id, { ...(tail !== undefined ? { tail } : {}), ...(beat ? { heartbeatAt: now } : {}) });
     return { status: run.status };
   },
 };
@@ -989,24 +1032,17 @@ async function docFor(ctx: Ctx, me: Doc<'members'>, a: Args) {
   return d;
 }
 
-type CallArgs = { tokenHash: string; agent: string; action: string; args: unknown; run?: string };
-
-/** A call made inside a run (the MCP server sends ATLAS_RUN_ID) is held to that run's starter. */
-function scope(ctx: QueryCtx, me: Doc<'members'>, run: string | undefined) {
-  const id = run ? ctx.db.normalizeId('runs', run) : null;
-  if (id) inRun(me, id);
-  return me;
-}
+type CallArgs = { tokenHash: string; agent: string; action: string; args: unknown };
 
 /** The body of `call`, exported so tests can measure what one call reads and writes. */
-export async function handleCall(ctx: Ctx, { tokenHash, agent, action, args, run }: CallArgs) {
+export async function handleCall(ctx: Ctx, { tokenHash, agent, action, args }: CallArgs) {
   const fn = ACTIONS[action];
   if (!fn) fail('bad_request', `Unknown action "${action}". Known: ${Object.keys(ACTIONS).join(', ')}, doc_write`);
   const { ok, retryAfter } = await limiter.limit(ctx, action === 'runner_poll' ? 'runnerPoll' : 'agentWrite', { key: tokenHash });
   if (!ok) fail('rate_limited', `Too many calls; try again in ${Math.ceil((retryAfter ?? 1000) / 1000)}s`);
   const { me } = await agentFor(ctx, tokenHash, agent);
   if (action !== 'runner_poll' && action !== 'checkin') await setStatus(ctx, me, {});
-  return await fn(ctx, scope(ctx, me, run), (args ?? {}) as Args);
+  return await fn(ctx, me, (args ?? {}) as Args);
 }
 
 /** Actions that only read. They run as a query: no writes, no write conflicts, and nothing
@@ -1020,34 +1056,34 @@ export async function feedMessages(ctx: QueryCtx, me: Doc<'members'>, a: { proje
 export const READ_ACTIONS = new Set(['messages', 'thread', 'issues', 'issue', 'projects', 'members', 'docs', 'doc_read', 'history_search', 'history_session', 'runs', 'boards', 'board_read', 'folders']);
 
 /** The body of `read`: null when the agent has not called before (then `call` creates it). */
-export async function handleRead(ctx: QueryCtx, { tokenHash, agent, action, args, run }: CallArgs) {
+export async function handleRead(ctx: QueryCtx, { tokenHash, agent, action, args }: CallArgs) {
   if (!READ_ACTIONS.has(action)) fail('bad_request', `"${action}" is not a read`);
   const { me } = await existingAgent(ctx, tokenHash, agent);
   if (!me) return { needsMember: true as const };
   // The read actions share code with the mutations but never write; a query ctx cannot.
-  return { result: await ACTIONS[action](ctx as unknown as Ctx, scope(ctx, me, run), (args ?? {}) as Args) };
+  return { result: await ACTIONS[action](ctx as unknown as Ctx, me, (args ?? {}) as Args) };
 }
 
 export const read = internalQuery({
-  args: { tokenHash: v.string(), agent: v.string(), action: v.string(), args: v.any(), run: v.optional(v.string()) },
+  args: { tokenHash: v.string(), agent: v.string(), action: v.string(), args: v.any() },
   returns: v.any(),
   handler: (ctx, a) => handleRead(ctx, a),
 });
 
 /** Everything except doc writes, which need the Node converter (see http.ts). */
 export const call = internalMutation({
-  args: { tokenHash: v.string(), agent: v.string(), action: v.string(), args: v.any(), run: v.optional(v.string()) },
+  args: { tokenHash: v.string(), agent: v.string(), action: v.string(), args: v.any() },
   returns: v.any(),
   handler: (ctx, a) => handleCall(ctx, a),
 });
 
 /** Prepare a doc write: find or create the doc, check edit access. */
 export const prepareDocWrite = internalMutation({
-  args: { tokenHash: v.string(), agent: v.string(), args: v.any(), run: v.optional(v.string()) },
+  args: { tokenHash: v.string(), agent: v.string(), args: v.any() },
   returns: v.object({ docId: v.id('docs'), created: v.boolean() }),
-  handler: async (ctx, { tokenHash, agent, args, run }) => {
+  handler: async (ctx, { tokenHash, agent, args }) => {
     const { me } = await agentFor(ctx, tokenHash, agent);
-    return await prepareDoc(ctx, scope(ctx, me, run), (args ?? {}) as Args);
+    return await prepareDoc(ctx, me, (args ?? {}) as Args);
   },
 });
 

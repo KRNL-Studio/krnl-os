@@ -305,6 +305,7 @@ export default defineSchema({
     device: v.optional(v.string()),
     claimedBy: v.optional(v.string()), // the runner instance that won it
     startedAt: v.optional(v.number()),
+    heartbeatAt: v.optional(v.number()), // the runner's last update; a running run silent for 30 minutes stops narrowing its agent
     endedAt: v.optional(v.number()),
     exit: v.optional(v.number()),
     tail: v.optional(v.string()),

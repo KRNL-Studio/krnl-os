@@ -33,6 +33,7 @@ import {
   type Feature,
   type Perms,
 } from './lib/access';
+import { deviceFor } from './lib/runPolicy';
 
 export const itemKind = v.union(v.literal('channel'), v.literal('issue'), v.literal('doc'), v.literal('board'));
 export type ItemKind = 'channel' | 'issue' | 'doc' | 'board';
@@ -165,6 +166,12 @@ export const setAccess = mutation({
       const m = await ctx.db.get('members', id);
       if (!m || m.workspaceId !== f.workspaceId || m.removed) fail('bad_request', 'That person is not in this workspace');
       if (above !== 'all' && !above.has(id) && !isAdmin(m)) fail('bad_request', `${m.name} cannot see the folder this one is in`);
+      // An agent sees only what its device owner can too (the owner holds its key), so the owner comes first.
+      if (m.kind === 'agent') {
+        const owner = (await deviceFor(ctx, m))?.owner;
+        if (!owner) fail('bad_request', `${m.name} has no connected device with an owner here, so it cannot be let in`);
+        if (!isAdmin(owner) && !members.includes(owner._id)) fail('bad_request', `Add ${owner.name} first, or pick an agent on a device they own`);
+      }
       out.push(id);
     }
     await ctx.db.patch('folders', folderId, { restrictedTo: out.slice(0, 500) });
@@ -351,6 +358,9 @@ export const audience = query({
           avatarUrl: v.optional(v.string()),
           always: v.boolean(), // an owner or admin
           chosen: v.boolean(),
+          // An agent's device owner: it can be let in only with them (or when they are an owner or admin).
+          ownerId: v.optional(v.id('members')),
+          ownerName: v.optional(v.string()),
         }),
       ),
     }),
@@ -364,6 +374,7 @@ export const audience = query({
     const all = await ac.folders();
     const above = audienceOf(all, row.parentId);
     const people = [];
+    const eligible = new Set<Id<'members'>>();
     for (const kind of ['human', 'agent'] as const) {
       const rows = await ctx.db.query('members').withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', row.workspaceId).eq('kind', kind)).take(500);
       for (const m of rows) {
@@ -371,8 +382,21 @@ export const audience = query({
         const always = isAdmin(m);
         if (!always && above !== 'all' && !above.has(m._id)) continue;
         if (!always && !seesProject(await access(ctx, m).perms(row.projectId))) continue;
+        // Only agents whose device owner could be let in too (humans come first, so they are known).
+        const owner = kind === 'agent' ? (await deviceFor(ctx, m))?.owner : undefined;
+        if (kind === 'agent' && (!owner || (!isAdmin(owner) && !eligible.has(owner._id)))) continue;
+        eligible.add(m._id);
         const user = m.userId ? await ctx.db.get('users', m.userId) : null;
-        people.push({ _id: m._id, name: m.name, kind, role: m.role, avatarUrl: user?.avatarUrl, always, chosen: always || !row.restrictedTo || row.restrictedTo.includes(m._id) });
+        people.push({
+          _id: m._id,
+          name: m.name,
+          kind,
+          role: m.role,
+          avatarUrl: user?.avatarUrl,
+          always,
+          chosen: always || !row.restrictedTo || row.restrictedTo.includes(m._id),
+          ...(owner && !isAdmin(owner) ? { ownerId: owner._id, ownerName: owner.name } : {}),
+        });
       }
     }
     return { folder: row, inherited: above !== 'all', people };

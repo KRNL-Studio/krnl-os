@@ -19,11 +19,19 @@ async function world() {
   await sam.mutation(api.rooms.enter, { code: display });
   const { id: keyId, key } = await owner.mutation(api.keys.create, { workspaceId: ws, label: 'MacBook' });
   const tokenHash = await sha256(key);
-  const as = (agent: string) => ({
-    call: (action: string, args: Record<string, unknown> = {}, run?: string) =>
-      t.mutation(internal.agentApi.call, { tokenHash, agent, action, args, run }) as Promise<any>,
-    read: async (action: string, args: Record<string, unknown> = {}, run?: string) =>
-      ((await t.query(internal.agentApi.read, { tokenHash, agent, action, args, run })) as { result: any }).result,
+  const as = (agent: string, hash = tokenHash, raw = key) => ({
+    call: (action: string, args: Record<string, unknown> = {}) => t.mutation(internal.agentApi.call, { tokenHash: hash, agent, action, args }) as Promise<any>,
+    read: async (action: string, args: Record<string, unknown> = {}) =>
+      ((await t.query(internal.agentApi.read, { tokenHash: hash, agent, action, args })) as { result: any }).result,
+    /** Straight at the HTTP API with the device key, as anything holding it could, naming a run. */
+    http: async (action: string, args: Record<string, unknown>, run?: string) => {
+      const res = await t.fetch('/api/agent', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${raw}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ agent, action, args, run }),
+      });
+      return (await res.json()) as { result?: any; error?: { message: string } };
+    },
   });
   const scout = as('scout@mac');
   const codex = as('codex@mac');
@@ -48,7 +56,7 @@ async function world() {
   const general = w.channels.find((c) => c.projectId === res && c.name === 'general')!._id;
   const said = async (who: typeof sam, channelId: Id<'channels'>) =>
     (await who.query(api.messages.list, { channelId, paginationOpts: { numItems: 50, cursor: null } })).page.map((m) => m.message.body).join('\n');
-  return { t, owner, ws, res, priya, sam, scout, codex, ids, adminF, hr, payroll, issue, hrIssue, doc, board, general, said };
+  return { t, owner, ws, res, priya, sam, scout, codex, ids, adminF, hr, payroll, issue, hrIssue, doc, board, general, said, as, keyId };
 }
 
 /** The message of the error a call fails with. */
@@ -82,7 +90,7 @@ test('an agent outside a folder is kept out by every route', async () => {
   expect(checkin.waiting).toEqual([]);
   expect(checkin.yourIssues).toEqual([]);
   // Claiming an issue it cannot see says nothing about who holds it.
-  await scout.call('issue_update', { id: issue.key, claim: true }).catch(() => {});
+  expect((await scout.call('issue_update', { id: issue.key, claim: true })).assignee).toBe('scout@mac');
   expect(await why(codex.call('issue_update', { id: issue.key, claim: true }))).toBe(`No issue "${issue.key}". Use a key like VAL-12.`);
   expect((await codex.read('runs')).map((r: { id: string }) => r.id)).not.toContain(runId);
   expect(await why(codex.call('summon', { to: 'scout@mac', prompt: 'go', issue: issue.key }))).toBe(`No issue "${issue.key}". Use a key like VAL-12.`);
@@ -123,7 +131,7 @@ test('run results land only where the issue could be seen', async () => {
 });
 
 test('someone outside a folder cannot reach it through an agent that is inside', async () => {
-  const { owner, ws, priya, sam, scout, ids, general, doc } = await world();
+  const { t, owner, ws, priya, sam, scout, ids, general, doc } = await world();
   // With no run, scout reaches the doc on its own access.
   expect((await scout.read('doc_read', { id: 'Salaries', project: 'ResumeGuru' })).title).toBe('Salaries');
 
@@ -134,25 +142,82 @@ test('someone outside a folder cannot reach it through an agent that is inside',
   expect(queued).toHaveLength(1);
   const samRun = queued[0].run._id;
   expect(await why(scout.read('doc_read', { id: 'Salaries', project: 'ResumeGuru' }))).toBe('No doc "Salaries". atlas_docs lists them.');
-  await expect(scout.read('doc_read', { id: doc }, samRun)).rejects.toThrow(/No doc/);
-  // Leaving the run out of the call does not help: the runs table says it is in one.
   expect(await scout.read('folders')).toEqual([]);
+  // checkin says why.
+  expect((await scout.call('checkin')).narrowed).toMatch(/runs started by Sam are active/);
 
-  // A run Priya starts lets that run (named in the call) reach what she can.
+  // Naming a run never widens: not Priya's concurrent run, nor her finished one.
   const priyaRun = await priya.action(api.runs.start, { agentId: ids.scout, prompt: 'Check the bands' });
-  expect((await scout.read('doc_read', { id: doc }, priyaRun)).title).toBe('Salaries');
-  await expect(scout.read('doc_read', { id: doc })).rejects.toThrow(/No doc/);
-
-  // Once Sam's run ends, and Priya's, scout is back to its own access.
-  await finishRun(scout, samRun, 'nothing to paste');
+  expect((await scout.http('doc_read', { id: doc }, priyaRun)).error?.message).toMatch(/No doc/);
   await finishRun(scout, priyaRun, 'checked');
-  expect((await scout.read('doc_read', { id: doc })).title).toBe('Salaries');
+  expect((await scout.http('doc_read', { id: doc }, priyaRun)).error?.message).toMatch(/No doc/);
+  expect((await scout.http('doc_read', { id: doc }, samRun)).error?.message).toMatch(/No doc/);
 
-  // The same through runs.start.
+  // Once Sam's run ends, scout is back to its own access.
+  await finishRun(scout, samRun, 'nothing to paste');
+  expect((await scout.read('doc_read', { id: doc })).title).toBe('Salaries');
+  expect((await scout.call('checkin')).narrowed).toBeUndefined();
+
+  // The same through runs.start, and a run left running with no word from its runner stops counting after 30 minutes.
   const direct = await sam.action(api.runs.start, { agentId: ids.scout, prompt: 'read the Salaries doc' });
-  await expect(scout.read('doc_read', { id: doc }, direct)).rejects.toThrow(/No doc/);
   await expect(scout.read('docs', { project: 'ResumeGuru' })).resolves.toEqual([]);
-  void priya;
+  await scout.call('run_claim', { id: direct, device: 'mac' });
+  await expect(scout.read('doc_read', { id: doc })).rejects.toThrow(/No doc/);
+  await t.run(async (ctx: any) => ctx.db.patch('runs', direct, { startedAt: Date.now() - 31 * 60_000 }));
+  expect((await scout.read('doc_read', { id: doc })).title).toBe('Salaries');
+});
+
+test('more active runs than can be read leave an agent reaching nothing restricted', async () => {
+  const { t, ws, scout, ids, doc } = await world();
+  await t.run(async (ctx: any) => {
+    for (let i = 0; i < 50; i++) {
+      await ctx.db.insert('runs', { workspaceId: ws, agentId: ids.scout, requestedBy: ids.priya, prompt: 'x', status: 'queued', expiresAt: Date.now() + 86_400_000 });
+    }
+  });
+  await expect(scout.read('doc_read', { id: doc })).rejects.toThrow(/No doc/);
+  expect(await scout.read('folders')).toEqual([]);
+});
+
+test("an agent reaches no more than its device's owner", async () => {
+  const { t, owner, ws, sam, ids, adminF, doc, issue, as } = await world();
+  // Sam connected a device while he was an admin, then stopped being one.
+  await owner.mutation(api.members.setRole, { memberId: ids.sam, role: 'admin' });
+  const { key } = await sam.mutation(api.keys.create, { workspaceId: ws, label: 'Sam box' });
+  await owner.mutation(api.members.setRole, { memberId: ids.sam, role: 'member' });
+  const bot = as('sam-bot', await sha256(key), key);
+  await bot.call('checkin');
+  const botId = (await owner.query(api.members.list, { workspaceId: ws })).find((m) => m.member.name === 'sam-bot')!.member._id;
+
+  // It cannot be let in without Sam, and the dialog offers it only alongside him.
+  await expect(owner.mutation(api.folders.setAccess, { folderId: adminF, members: [ids.priya, ids.scout, botId] })).rejects.toThrow('Add Sam first, or pick an agent on a device they own');
+  const aud = await owner.query(api.folders.audience, { folderId: adminF });
+  expect(aud!.people.find((p) => p._id === botId)).toMatchObject({ ownerId: ids.sam, ownerName: 'Sam' });
+
+  // Even on the list by other means, it reads nothing Sam cannot.
+  await t.run(async (ctx: any) => ctx.db.patch('folders', adminF, { restrictedTo: [ids.priya, ids.scout, botId] }));
+  expect(await why(bot.read('doc_read', { id: doc }))).toBe(`No doc "${doc}". atlas_docs lists them.`);
+  expect(await bot.read('folders')).toEqual([]);
+  await expect(owner.action(api.runs.start, { agentId: botId, prompt: 'go', issueId: issue.id })).rejects.toThrow(/sam-bot is not in the folder/);
+
+  // With Sam on the list too, it may.
+  await owner.mutation(api.folders.setAccess, { folderId: adminF, members: [ids.priya, ids.scout, botId, ids.sam] });
+  expect((await bot.read('doc_read', { id: doc })).title).toBe('Salaries');
+});
+
+test('a queued run is not handed over once its issue is out of sight', async () => {
+  const { owner, ws, priya, scout, ids, adminF, issue } = await world();
+  const first = await priya.action(api.runs.start, { agentId: ids.scout, prompt: 'Secret task', issueId: issue.id });
+  const second = await priya.action(api.runs.start, { agentId: ids.scout, prompt: 'Another', issueId: issue.id });
+  // Scout comes off the list after the runs were queued.
+  await owner.mutation(api.folders.setAccess, { folderId: adminF, members: [ids.priya] });
+  const polled = await scout.call('runner_poll', { device: 'mac', agents: ['scout@mac'] });
+  expect(JSON.stringify(polled.runs)).not.toContain('Secret task');
+  expect(await scout.call('run_claim', { id: second, device: 'mac' })).toEqual({ won: false, status: 'failed' });
+  const runs = await owner.query(api.runs.list, { workspaceId: ws });
+  for (const id of [first, second]) {
+    expect(runs.find((r) => r.run._id === id)!.run).toMatchObject({ status: 'failed', tail: expect.stringMatching(/^Not started/) });
+  }
+  expect((await priya.query(api.inbox.list, { workspaceId: ws })).some((n) => n.n.title === 'scout@mac did not start')).toBe(true);
 });
 
 test('hidden and missing things are answered alike, and hidden names do not clash', async () => {

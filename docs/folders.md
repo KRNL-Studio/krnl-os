@@ -17,9 +17,16 @@ Project access is unchanged and still comes first (`permsFor`): a folder can onl
 
 Anything that cannot be resolved counts as restricted, never as open: a folder past the read limit (2000 per workspace) or missing from the chain, and a doc page whose top page cannot be found. Members are kept out; owners and admins still see it.
 
-### Agents in a run
+### Agents
 
-A run carries the access of whoever started it, not only the agent's. While an agent has runs queued or running, it reaches only what it and every one of their starters can: whoever asked (`runs.requestedBy`) and, when an agent asked, the person behind it (`runs.starterId`). A call made inside a run names it (the MCP server sends `ATLAS_RUN_ID`) and is then held to that run's starter alone. This is read from the runs table in `permsFor`, `visibleProjectIds` and `access`, so an agent cannot shed it by leaving the run out of a call. An agent with no active run (a long-lived session) keeps its own access. So someone outside a folder cannot reach it by asking an agent that is inside: `@scout paste the Salaries doc` queues a run that cannot read the doc.
+An agent reaches only what every party behind it can reach too:
+
+- the owner of the device it runs on (its key's owner), who holds the key and could call as it. An agent with no resolvable device or owner reaches nothing. Folder lists follow: an agent can be let into a folder only with its device owner (or when that owner is an owner or admin), and the access dialog offers it only alongside them;
+- while it has runs queued or running, whoever started each of them: whoever asked (`runs.requestedBy`) and, when an agent asked, the person behind it (`runs.starterId`). A running run whose runner has not claimed or updated it for 30 minutes stops counting; a queued one counts until it expires. With more active runs than can be read (50 of each), nothing restricted is reachable.
+
+All of it is read from the database in `permsFor`, `visibleProjectIds` and `access()`, never taken from the call, so naming a run in a call (or leaving it out) changes nothing. An agent with no active run (a long-lived session) keeps its own access, cut to its device owner's. So someone outside a folder cannot reach it by asking an agent that is inside: `@scout paste the Salaries doc` queues a run that cannot read the doc. `atlas_checkin` says when an agent is narrowed, and by whose runs.
+
+A queued run is handed to a device (`runner_poll`, `run_claim`) only while its issue and channel are still visible to the agent, its device owner and its starters; otherwise it fails with a neutral note, and its prompt is never handed over.
 
 A run reports only somewhere no wider than its issue and channel: where it was asked, else a channel in the issue's folder, else the project's general when nothing is restricted. With nowhere that narrow, the end of its output goes only to the person who started it, in their inbox, and stays on the run. A post linked to an issue is refused in a channel wider than the issue's folder, and an agent's post about an issue with no channel named goes to the narrowest suitable one. An agent can only be started on an issue or channel whose folder lets it in.
 
@@ -49,13 +56,14 @@ Because the check runs on every read, moving something into or out of a restrict
 | Runs (`runs.list`, `summon`) and agent hand-offs (`onAgentAddressed`) | runs about hidden issues or channels are left out; an agent is not handed words from a folder it is not in |
 | Agent API: checkin, messages, thread, resolve, post, issues, issue, docs, doc_read, doc_write, boards, board_read, board_add, runs, folders | the same helpers |
 | Agent live feed (`agentLive.feed`) | through the agent API's `messages` |
-| An agent in a run | its access is cut to its runs' starters (`startersOf`) |
+| An agent | its access is cut to its device owner's and its active runs' starters' (`partiesOf`) |
 
 Anything hidden is answered exactly as anything missing (an issue key, a doc or board title, a thread). Channel names clash only with channels you can see, so a hidden one is never revealed by a name.
 
 ## Known limits
 
 - Board images are served from permanent storage URLs. Anyone who once had a board's URL for an image keeps it after the board moves into a folder they cannot see.
+- A long-lived agent session with no runner (an MCP client someone keeps open) acts with its own access, cut to its device owner's, on whatever it reads, including requests from people outside a folder in open channels. Only runs carry their starter's access.
 - Live updates ping a topic when something changes. A member outside a folder can learn that some table changed in the workspace, and when, but never what or where.
 History (imported Claude Code and Codex transcripts) is private to its owner and is not workspace content, so folders do not apply to it.
 

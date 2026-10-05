@@ -3,6 +3,7 @@ import type { Infer } from 'convex/values';
 import type { Doc, Id } from '../_generated/dataModel';
 import type { MutationCtx, QueryCtx } from '../_generated/server';
 import type { level, perms } from '../schema';
+import { deviceFor } from './runPolicy';
 
 export type Level = Infer<typeof level>;
 export type Perms = Infer<typeof perms>;
@@ -74,57 +75,71 @@ export function isAdmin(m: Doc<'members'>) {
   return m.role === 'owner' || m.role === 'admin';
 }
 
-/* ------------------------------------------------------------------ agents in a run
-   A run carries the access of whoever started it, not only the agent's. While an agent has
-   runs queued or running, it reaches only what it and every one of their starters (who asked,
-   and the person behind an agent that asked) can; a call
-   that names its run (atlas-mcp.mjs sends ATLAS_RUN_ID) is held to that run's starter alone.
-   It is read from the runs table, so an agent cannot shed it by leaving the run out of a call.
-   An agent with no run (a long-lived session) keeps its own access. */
+/* ------------------------------------------------------------------ agents
+   An agent reaches only what every party behind it can reach as well:
+   - the owner of the device it runs on (its key's owner holds the key and could call as it);
+   - while it has runs queued or running, whoever started each of them (who asked, and the
+     person behind an agent that asked).
+   All of it is read from the database (keys, runs), never taken from the call, so an agent
+   cannot shed it. A running run with no claim or update for 30 minutes no longer counts.
+   Anything that cannot be resolved (no device, no owner, a starter who is gone, more runs
+   than can be read) is a party that reaches nothing. */
 
-const RUN_OF = new WeakMap<Doc<'members'>, Id<'runs'>>();
-const STARTERS = new WeakMap<Doc<'members'>, Promise<(Doc<'members'> | null)[]>>();
+export const STALE_RUN_MS = 30 * 60_000;
+const RUNS_READ = 50;
 
-/** The run this call says it belongs to. */
-export function inRun(m: Doc<'members'>, runId: Id<'runs'>) {
-  RUN_OF.set(m, runId);
+/** A running run still counts while its runner has claimed or updated it lately. */
+export function liveRun(r: Doc<'runs'>, now = Date.now()) {
+  return r.status === 'queued' ? r.expiresAt > now : (r.heartbeatAt ?? r.startedAt ?? r._creationTime) > now - STALE_RUN_MS;
 }
 
-/** Whoever started this agent's active runs (null: a starter who is gone, and can reach nothing). */
-export function startersOf(ctx: Ctx, m: Doc<'members'>): Promise<(Doc<'members'> | null)[]> {
-  if (m.kind !== 'agent') return Promise.resolve([]);
-  let out = STARTERS.get(m);
+type Parties = { owner: Doc<'members'> | null; starters: (Doc<'members'> | null)[] };
+const PARTIES = new WeakMap<Doc<'members'>, Promise<Parties>>();
+
+function partiesFor(ctx: Ctx, m: Doc<'members'>): Promise<Parties> {
+  let out = PARTIES.get(m);
   if (!out) {
     out = (async () => {
-      const named = RUN_OF.get(m);
-      const one = named ? await ctx.db.get('runs', named) : null;
-      let runs: Doc<'runs'>[];
-      if (one && one.agentId === m._id) runs = [one];
-      else {
-        const now = Date.now();
-        const q = (status: 'queued' | 'running') =>
-          ctx.db.query('runs').withIndex('by_agentId_and_status', (x) => x.eq('agentId', m._id).eq('status', status)).take(50);
-        runs = [...(await q('queued')).filter((r) => r.expiresAt > now), ...(await q('running'))];
-      }
+      const owner = (await deviceFor(ctx, m))?.owner ?? null;
+      const now = Date.now();
+      const q = (status: 'queued' | 'running') =>
+        ctx.db.query('runs').withIndex('by_agentId_and_status', (x) => x.eq('agentId', m._id).eq('status', status)).take(RUNS_READ);
+      const queued = await q('queued');
+      const running = await q('running');
+      // More runs than can be read: their starters are unknown, so nothing is reachable.
+      if (queued.length === RUNS_READ || running.length === RUNS_READ) return { owner, starters: [null] };
+      const runs = [...queued, ...running].filter((r) => liveRun(r, now));
       const starters = [];
-      // Whoever asked, and the person behind them when an agent asked (runs.starterId).
       for (const id of new Set(runs.flatMap((r) => (r.starterId ? [r.requestedBy, r.starterId] : [r.requestedBy])))) {
         if (id === m._id) continue;
         const s = await ctx.db.get('members', id);
         starters.push(s && s.workspaceId === m.workspaceId && !s.removed ? s : null);
       }
-      return starters;
+      return { owner, starters };
     })();
-    STARTERS.set(m, out);
+    PARTIES.set(m, out);
   }
   return out;
 }
 
-/** Everything a member can do in a project (or, with no project, workspace-wide). An agent in a
- *  run gets no more than the run's starter could do. */
+/** Everyone besides the member whose access theirs is cut to: for an agent, its device owner and
+ *  its active runs' starters (null: one that reaches nothing). None for a person. */
+export async function partiesOf(ctx: Ctx, m: Doc<'members'>): Promise<(Doc<'members'> | null)[]> {
+  if (m.kind !== 'agent') return [];
+  const { owner, starters } = await partiesFor(ctx, m);
+  return [owner, ...starters];
+}
+
+/** Whoever started an agent's active runs, for telling the agent why it reaches less. */
+export async function runStarters(ctx: Ctx, m: Doc<'members'>) {
+  return m.kind === 'agent' ? (await partiesFor(ctx, m)).starters : [];
+}
+
+/** Everything a member can do in a project (or, with no project, workspace-wide). An agent gets
+ *  no more than its device owner and its runs' starters could do. */
 export async function permsFor(ctx: Ctx, m: Doc<'members'>, projectId?: Id<'projects'>): Promise<Perms> {
   let p = await ownPerms(ctx, m, projectId);
-  for (const s of await startersOf(ctx, m)) p = minPerms(p, s ? await ownPerms(ctx, s, projectId) : NONE);
+  for (const s of await partiesOf(ctx, m)) p = minPerms(p, s ? await ownPerms(ctx, s, projectId) : NONE);
   return p;
 }
 
@@ -159,7 +174,7 @@ async function grantedPerms(ctx: Ctx, m: Doc<'members'>, projectId?: Id<'project
 /** A member with no workspace-wide grant sees only the projects they were let into. */
 export async function visibleProjectIds(ctx: Ctx, m: Doc<'members'>): Promise<Set<Id<'projects'>> | 'all'> {
   let out = await ownProjects(ctx, m);
-  for (const s of await startersOf(ctx, m)) {
+  for (const s of await partiesOf(ctx, m)) {
     const theirs = s ? await ownProjects(ctx, s) : new Set<Id<'projects'>>();
     if (theirs === 'all') continue;
     out = out === 'all' ? theirs : new Set([...out].filter((x) => theirs.has(x)));
@@ -244,6 +259,16 @@ export function letsIn(folders: Map<Id<'folders'>, Doc<'folders'>>, folderId: Id
   return who === 'all' || who.has(m._id);
 }
 
+/** Whether a folder's lists let a member in, and for an agent its device owner too (no device or
+ *  owner: not let in). Runs are not counted: this is for handing an agent work. */
+export async function lets(ctx: Ctx, folders: Map<Id<'folders'>, Doc<'folders'>>, folderId: Id<'folders'> | undefined, m: Doc<'members'>) {
+  if (!folderId) return true;
+  if (!letsIn(folders, folderId, m)) return false;
+  if (m.kind !== 'agent') return true;
+  const owner = (await deviceFor(ctx, m))?.owner;
+  return !!owner && letsIn(folders, folderId, owner);
+}
+
 /** Every folder in a workspace, by id, and whether there were more than could be read. */
 export async function foldersOf(ctx: Ctx, workspaceId: Id<'workspaces'>) {
   const rows = await ctx.db
@@ -295,7 +320,7 @@ export function access(ctx: Ctx, m: Doc<'members'>) {
     closed: () =>
       (closed ??= (async () => {
         const ids = new Set<Id<'folders'>>();
-        const parties = [m, ...(await startersOf(ctx, m))];
+        const parties = [m, ...(await partiesOf(ctx, m))];
         if (parties.every((x) => x && isAdmin(x) && !x.removed)) return { all: true, ids };
         const all = await a.folders();
         for (const f of all.values()) if (parties.some((x) => !x || !letsIn(all, f._id, x))) ids.add(f._id);

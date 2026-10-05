@@ -1,6 +1,6 @@
 import type { MutationCtx } from '../_generated/server';
 import type { Doc, Id } from '../_generated/dataModel';
-import { atLeast, foldersOf, letsIn, permsFor } from './access';
+import { atLeast, foldersOf, lets, permsFor } from './access';
 import { plain } from './mentions';
 import { summon } from '../runs';
 import { channelWithin } from '../folders';
@@ -31,7 +31,7 @@ export async function onAgentAddressed(
   // An agent that cannot see where it was addressed (a folder it is not in) is not handed the words.
   // Whoever addressed it is the run's starter, so the run reaches no more than they can (lib/access.ts).
   const place = a.channel ?? issue;
-  if (place && !letsIn(await foldersOf(ctx, a.agent.workspaceId), place.folderId, a.agent)) return;
+  if (place && !(await lets(ctx, await foldersOf(ctx, a.agent.workspaceId), place.folderId, a.agent))) return;
 
   const runsOn = a.agent.agent?.hostId ?? a.agent._id;
   const status = await ctx.db.query('agentStatus').withIndex('by_memberId', (q) => q.eq('memberId', runsOn)).unique();
