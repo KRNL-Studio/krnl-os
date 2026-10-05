@@ -10,8 +10,8 @@ deployment was disabled for going over the free plan. This is how it runs now.
 | Site and API | Vercel project `atlas` (team `rohit-krnl`), deployed from `hub/` by the CLI; functions in `bom1` (Mumbai) |
 | Database | Supabase project **KRNL OS** (Mumbai, `jrlkifrwgcabqyfnwwvf`), schema `atlas`, role `atlas_app` (owns `atlas`, nothing else) |
 | Live updates | Supabase Realtime in the same project; `atlas_private.announce` sends the change notices |
-| Sign-in | WorkOS AuthKit, client `client_01M3P7ZS712SZF53RQCWRNZYFH`. The environment was provisioned through Convex; move it to a WorkOS account you own before closing the Convex account |
-| Secrets | Vault OS → **Atlas**: `ATLAS_DATABASE_URL`, `ATLAS_TOPIC_SECRET`, `CRON_SECRET`, `WORKOS_*`; the same values are set on Vercel |
+| Sign-in | WorkOS AuthKit, **Production** environment of the team Convex created (now signed in with rohit2401a@gmail.com), client `client_01M37P9W1S4GXW1J31BNCCMJ36`. See [Sign-in](#sign-in) |
+| Secrets | Vault OS → **Atlas**: `ATLAS_DATABASE_URL`, `ATLAS_TOPIC_SECRET`, `CRON_SECRET`, `WORKOS_*`, `GOOGLE_OAUTH_CLIENT_*`, `GITHUB_OAUTH_CLIENT_*`; the first four are also set on Vercel |
 | The Convex export | `/mnt/rog-data/Media/atlas-migration/` on the ROG (with files: `convex-prod-export-files.zip`) |
 
 Session history was not carried over; it starts fresh. Everything else was imported with its
@@ -37,6 +37,29 @@ Production and Preview: `ATLAS_DATABASE_URL`, `ATLAS_TOPIC_SECRET`, `CRON_SECRET
 `VITE_SUPABASE_URL`, `VITE_SUPABASE_PUBLISHABLE_KEY`. Production also has
 `ATLAS_PUBLIC_URL=https://atlas.krnl.studio`. A cron calls `/api/jobs` every five minutes to run any
 scheduled function that is due.
+
+## Sign-in
+
+Atlas signs in through its own WorkOS **Production** environment (moved from the staging
+environment Convex provisioned, `client_01M3P7ZS712SZF53RQCWRNZYFH`, on 5 October 2026).
+
+- **Methods**: Google, GitHub and a one-time email code. No passwords, no SSO.
+- **Google**: OAuth client "Atlas sign-in (WorkOS)" in Google Cloud project **Atlas**
+  (`articulate-ego-510622-g7`, owned by team@krnl.studio), published to production.
+- **GitHub**: OAuth app **Atlas** on rohit3a (client `Ov23liIMlIhTCPhoBCH3`).
+- **Access token**: a JWT template adds `email` and `email_verified`.
+- **Sessions**: 365 days, refreshed every 5 minutes, ended after 2 days idle. There is no
+  custom AuthKit domain, so the browser keeps its refresh token in localStorage (`devMode`).
+
+Everyone's first sign-in after the move re-links their existing account by email (see
+`users.ensure`): only when the token says the email is verified, and only for an account
+last used with the former environment. The old sign-in stays in `previousTokenIdentifier`.
+`WORKOS_CLIENT_ID` on Vercel lists both clients, new first, so tokens from either verify while
+people move over. Once everyone has signed in again, drop the old client from it.
+
+To rotate a provider secret: add a new one at Google or GitHub, store it with
+`vault add Atlas GOOGLE_OAUTH_CLIENT_SECRET` (or `GITHUB_...`), paste it into WorkOS →
+Production → Authentication → Providers, then delete the old one at the provider.
 
 ## Check it
 
