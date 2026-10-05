@@ -135,8 +135,10 @@ export function watch(argv = process.argv.slice(2)) {
         }
         const decision = watchDecision(m, options);
         if (decision.join) threads.add(m.thread);
-        if (digest) batch = batchDigest(batch, m);
-        if (decision.wake && !digestOnly) console.log(`[atlas ${project}] ${messageLine(m)}`);
+        const now = decision.wake && !digestOnly;
+        if (now) console.log(`[atlas ${project}] ${messageLine(m)}`);
+        // The digest skips the agent's own posts and anything that already woke it.
+        else if (digest && m.by !== agent) batch = batchDigest(batch, m);
       }
     }
     if (digest && Date.now() >= nextDigest) {
