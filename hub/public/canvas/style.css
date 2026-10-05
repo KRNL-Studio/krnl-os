@@ -193,7 +193,7 @@ body.dragging .card { transition: none; }
 .cmp.divider { height: 1px; background: var(--line); margin: 6px 0; min-height: 0; }
 .cmp.code {
   background: rgba(0,0,0,.045); border-radius: 8px; padding: 12px 13px;
-  white-space: pre-wrap; border-left: 2px solid var(--line);
+  white-space: pre-wrap;
   font-variant-ligatures: none; tab-size: 2;
 }
 .card.dark .cmp.code { background: rgba(255,255,255,.07); }

@@ -71,12 +71,6 @@
   border-top-left-radius: 0; border-bottom-left-radius: 0;
 }
 
-/* Waiting on Rohit. The one thing in the feed that is allowed to shout. */
-.mmsg.needs {
-  background: var(--accent-soft);
-  box-shadow: inset 2px 0 0 var(--accent);
-}
-.mmsg.needs:hover { background: var(--accent-soft); }
 .mmsg.resolved .mtext { color: var(--ink-2); }
 
 /* UI.go('inbox', {id}) lands here. It fades in and out at the kit's one speed. */

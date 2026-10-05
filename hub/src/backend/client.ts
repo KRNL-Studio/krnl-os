@@ -29,6 +29,7 @@ class Entry {
   value: any = undefined;
   error: Error | null = null;
   loaded = false;
+  stale = true;
   deps: Dep[] = [];
   listeners = new Set<() => void>();
   watchers = 0;
@@ -155,6 +156,7 @@ export class ConvexReactClient {
     e.inflight = (async () => {
       do {
         e.again = false;
+        e.stale = false;
         const r = await this.call('query', e.name, e.args);
         if (r.status === 'success') {
           e.value = jsonToConvex(r.value);
@@ -162,6 +164,7 @@ export class ConvexReactClient {
           this.setDeps(e, r.deps ?? []);
         } else {
           e.error = toError(r);
+          e.stale = true;
         }
         e.loaded = true;
       } while (e.again);
@@ -176,7 +179,10 @@ export class ConvexReactClient {
   }
 
   private refreshAll() {
-    for (const e of this.entries.values()) if (e.watchers > 0) void this.fetchEntry(e);
+    for (const e of this.entries.values()) {
+      e.stale = true;
+      if (e.watchers > 0 || e.inflight) void this.fetchEntry(e);
+    }
   }
 
   /** Subscribe to a query; `onChange` runs whenever its value (or error) changes. */
@@ -184,7 +190,7 @@ export class ConvexReactClient {
     const e = this.entry(name, args);
     e.listeners.add(onChange);
     e.watchers++;
-    if (!e.loaded && !e.inflight) void this.fetchEntry(e);
+    if ((!e.loaded || e.stale) && !e.inflight) void this.fetchEntry(e);
     return () => {
       e.listeners.delete(onChange);
       e.watchers--;
@@ -250,18 +256,21 @@ export class ConvexReactClient {
 
   /** Something was written on `topic` (to these tables, or to anything when null). */
   private changed(topic: string, tables: string[] | null) {
-    for (const e of this.entries.values()) {
-      if (e.watchers <= 0) continue;
-      if (e.deps.some((d) => d.topic === topic && (tables === null || d.tables.some((t) => tables.includes(t))))) void this.fetchEntry(e);
-    }
+    void Promise.allSettled(this.invalidate([{ topic, tables }]));
   }
 
   private applyWrites(writes: Dep[]): Promise<void>[] {
+    return this.invalidate(writes);
+  }
+
+  private invalidate(writes: { topic: string; tables: string[] | null }[]): Promise<void>[] {
     const out: Promise<void>[] = [];
-    for (const w of writes) {
-      for (const e of this.entries.values()) {
-        if (e.watchers > 0 && e.deps.some((d) => d.topic === w.topic && d.tables.some((t) => w.tables.includes(t)))) out.push(this.fetchEntry(e));
-      }
+    for (const e of this.entries.values()) {
+      if (!writes.some(({ topic, tables }) => e.deps.some((d) => d.topic === topic && (tables === null || d.tables.some((t) => tables.includes(t)))))) continue;
+      // Navigation keeps queries cached briefly. Writes must invalidate those
+      // too, so subscribing again fetches the current value.
+      e.stale = true;
+      if (e.watchers > 0 || e.inflight) out.push(this.fetchEntry(e));
     }
     return out;
   }

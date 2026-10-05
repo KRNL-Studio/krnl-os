@@ -352,7 +352,6 @@ function Message({
         'chat-message group relative flex min-w-0 gap-3 rounded-lg px-2.5 transition-colors hover:bg-muted/45',
         grouped ? 'is-grouped py-0.5' : 'mt-2.5 py-1.5',
         active && 'bg-primary/[0.06]',
-        m.needsReply && !m.resolved && 'bg-amber-500/[0.04] shadow-[inset_2px_0_0_var(--color-amber-500)]',
       )}
       aria-label={`${author.name} at ${time}`}
     >
