@@ -24,6 +24,7 @@ export const KIT_FILES = [
   'atlas-history.mjs',
   'atlas-history-label.mjs',
   'atlas-kit.mjs',
+  'atlas-kit-recover.mjs',
   'install.sh',
   'update.sh',
 ];

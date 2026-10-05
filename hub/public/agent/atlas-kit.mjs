@@ -6,10 +6,14 @@
  *   kit.json  { version, files: { "<name>": "<sha-256 hex>" }, signedAt }
  *   kit.sig   an ed25519 signature over kit.json's exact bytes
  * An update is applied only when the signature verifies against the public key pinned below
- * AND every downloaded file's sha-256 matches kit.json. Files are downloaded to "<name>.new",
- * all of them are checked, and only then are they renamed into place; any failure removes the
- * .new files and leaves the current kit untouched, to be tried again at the next check. A kit
- * signed earlier than the one installed is refused, so an old kit cannot be replayed.
+ * AND every downloaded file's sha-256 matches kit.json. Files are downloaded (2 MB at most each)
+ * to "<name>.new" and flushed to disk, all of them are checked, and only then are they renamed
+ * into place; any failure before that removes the .new files and leaves the current kit
+ * untouched, to be tried again at the next check. A kit signed earlier than the one installed
+ * (or than MIN_SIGNED_AT, with no record of it) is refused, so an old kit cannot be replayed.
+ *
+ * The renames are journalled (kit.pending, see atlas-kit-recover.mjs) and the runner goes last,
+ * so a process that dies part way through leaves a kit the next start finishes swapping in.
  *
  * ~/.atlas/kit-version holds the installed version, written last. Long-running processes
  * (the runner, the history watcher, the feed) watch that file on local disk, which costs
@@ -29,6 +33,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash, createPublicKey, verify } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { JOURNAL, recoverKit } from './atlas-kit-recover.mjs';
+
+export { recoverKit };
 
 /** The public half of ATLAS_KIT_SIGNING_KEY (SPKI DER, base64). */
 export const KIT_PUBLIC_KEY = 'MCowBQYDK2VwAyEAhgBx5x5sTa+HPYtEc4OwZ+antMMIZt2CVfShOqCRQY8=';
@@ -36,6 +43,11 @@ export const KIT_PUBLIC_KEY = 'MCowBQYDK2VwAyEAhgBx5x5sTa+HPYtEc4OwZ+antMMIZt2CV
 export const KIT_DIR = path.dirname(fileURLToPath(import.meta.url));
 /** What a restart for new code exits with. systemd, launchd and setup.ps1's task all start it again. */
 export const RESTART_CODE = 75;
+/** No kit signed before self-updating kits existed is applied, even with no record of the installed one. */
+export const MIN_SIGNED_AT = '2026-10-05T00:00:00.000Z';
+/** Every kit file is far smaller; a bigger download is refused. */
+export const MAX_FILE_BYTES = 2 * 1024 * 1024;
+const RUNNER = 'atlas-runner.mjs';
 
 // Kit files are plain names, never paths, and only scripts: an update cannot touch agent.json.
 const FILE_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]*\.(?:mjs|sh|ps1)$/;
@@ -71,7 +83,48 @@ async function download(url, fetchImpl) {
     res = await fetchImpl(url, { headers: { 'cache-control': 'no-cache' }, signal });
   }
   if (!res.ok) throw new Error(`${url}: HTTP ${res.status}`);
-  return Buffer.from(await res.arrayBuffer());
+  const tooBig = () => new Error(`${url} is larger than ${MAX_FILE_BYTES / 1024 / 1024} MB; not updating`);
+  if (Number(res.headers.get('content-length')) > MAX_FILE_BYTES) throw tooBig();
+  if (!res.body) return Buffer.alloc(0);
+  const reader = res.body.getReader();
+  const chunks = [];
+  let size = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    size += value.length;
+    if (size > MAX_FILE_BYTES) {
+      await reader.cancel().catch(() => {});
+      throw tooBig();
+    }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks);
+}
+
+/** Write a file and flush it to disk, so a crash right after cannot leave it half written. */
+function writeDurable(file, data) {
+  const fd = fs.openSync(file, 'w', 0o644);
+  try {
+    fs.writeSync(fd, data);
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
+/** Flush a folder's entries (the renames in it). Not possible on Windows, where it is skipped. */
+function syncDir(dir) {
+  try {
+    const fd = fs.openSync(dir, 'r');
+    try {
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+  } catch {
+    /* best effort */
+  }
 }
 
 /** Check kit.json's bytes against its signature and return the manifest, or throw. */
@@ -91,11 +144,11 @@ export async function checkForUpdate(cfg, opts = {}) {
   const dir = dirOf(opts);
   const manifest = await signedManifest(cfg, opts);
   const current = localKitVersion(dir);
-  let installedAt = 0;
+  let installedAt = Date.parse(MIN_SIGNED_AT);
   try {
-    installedAt = Date.parse(JSON.parse(fs.readFileSync(path.join(dir, 'kit.json'), 'utf8')).signedAt) || 0;
+    installedAt = Math.max(installedAt, Date.parse(JSON.parse(fs.readFileSync(path.join(dir, 'kit.json'), 'utf8')).signedAt) || 0);
   } catch {
-    /* no record of the installed kit */
+    /* no record of the installed kit: MIN_SIGNED_AT stands */
   }
   if (current !== manifest.version && Date.parse(manifest.signedAt) < installedAt) {
     throw new Error(`kit ${manifest.version} was signed before the installed kit ${current}; not going back`);
@@ -124,16 +177,23 @@ export async function recordInstalledKit(cfg, opts = {}) {
     }
   });
   if (off.length) throw new Error(`these files differ from the published kit: ${off.map(([n]) => n).join(', ')}`);
+  // The files are whole and current, so an interrupted swap left behind has nothing to finish.
+  for (const name of Object.keys(manifest.files)) fs.rmSync(path.join(dir, `${name}.new`), { force: true });
+  fs.rmSync(path.join(dir, JOURNAL), { force: true });
   fs.writeFileSync(path.join(dir, 'kit.json'), JSON.stringify(manifest, null, 2) + '\n');
   fs.writeFileSync(path.join(dir, 'kit-version'), `${manifest.version}\n`);
   return manifest.version;
 }
 
 /** Download, verify and swap in the kit a manifest from checkForUpdate describes, then record
- *  its version. Throws, with the current kit untouched, if anything does not match. */
+ *  its version. Throws, with the current kit untouched, if anything does not match. If a rename
+ *  fails part way, it throws with `partial` set and the journal left for the next try. */
 export async function applyUpdate(cfg, manifest, opts = {}) {
   const dir = dirOf(opts);
   const fetchImpl = opts.fetch ?? fetch;
+  const rename = opts.rename ?? fs.renameSync; // tests stand in one that fails part way
+  // Finish an interrupted swap first, so this one starts from a whole kit.
+  recoverKit(dir);
   const base = String(cfg.url).replace(/\/+$/, '');
   const names = Object.keys(manifest.files);
   if (!names.length || names.some((n) => !FILE_NAME.test(n))) throw new Error('kit.json names no usable files');
@@ -149,8 +209,8 @@ export async function applyUpdate(cfg, manifest, opts = {}) {
       }
       if (have && sha256(have) === manifest.files[name]) continue; // unchanged; nothing to fetch
       const body = await download(`${base}/agent/${name}`, fetchImpl);
-      fs.writeFileSync(`${file}.new`, body, { mode: 0o644 });
       staged.push(name);
+      writeDurable(`${file}.new`, body);
     }
     // Every file, as it now sits on disk, must match the signed manifest before any is swapped in.
     for (const name of staged) {
@@ -160,9 +220,27 @@ export async function applyUpdate(cfg, manifest, opts = {}) {
     for (const name of staged) fs.rmSync(path.join(dir, `${name}.new`), { force: true });
     throw e;
   }
-  for (const name of staged) fs.renameSync(path.join(dir, `${name}.new`), path.join(dir, name));
-  fs.writeFileSync(path.join(dir, 'kit.json'), JSON.stringify(manifest, null, 2) + '\n');
-  fs.writeFileSync(path.join(dir, 'kit-version'), `${manifest.version}\n`);
+  if (staged.length) {
+    // The runner last: until it is swapped, a restart runs the runner that finishes the swap from the journal.
+    const order = [...staged].sort((a, b) => Number(a === RUNNER) - Number(b === RUNNER));
+    const journal = path.join(dir, JOURNAL);
+    writeDurable(`${journal}.tmp`, JSON.stringify({ version: manifest.version, order, files: Object.fromEntries(order.map((n) => [n, manifest.files[n]])), manifest }));
+    fs.renameSync(`${journal}.tmp`, journal);
+    syncDir(dir);
+    for (const name of order) {
+      try {
+        rename(path.join(dir, `${name}.new`), path.join(dir, name));
+      } catch (e) {
+        const err = new Error(`could not swap in ${name} (${e.message}); the rest follows at the next try`);
+        err.partial = true;
+        throw err;
+      }
+    }
+    syncDir(dir);
+  }
+  writeDurable(path.join(dir, 'kit.json'), JSON.stringify(manifest, null, 2) + '\n');
+  writeDurable(path.join(dir, 'kit-version'), `${manifest.version}\n`);
+  fs.rmSync(path.join(dir, JOURNAL), { force: true });
   return { version: manifest.version, changed: staged };
 }
 

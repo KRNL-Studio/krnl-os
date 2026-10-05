@@ -79,6 +79,8 @@ export const requestKitUpdate = mutation({
     if (!key || key.revoked || key.workspaceId !== agent.workspaceId) fail('not_found', 'That device is no longer connected');
     if (!isAdmin(me) && key.createdBy !== me._id) fail('forbidden', 'Only an owner, an admin or whoever connected this device can update it');
     const now = Date.now();
+    await ctx.db.patch('apiKeys', key._id, { updateRequestedAt: now });
+    // A copy on the device's status rows, which the Agents page reads, to show "Updating…".
     const agents = await ctx.db.query('members').withIndex('by_agentKeyId', (q) => q.eq('agent.keyId', key._id)).take(200);
     for (const m of agents) {
       if (m.removed || m.workspaceId !== agent.workspaceId) continue;

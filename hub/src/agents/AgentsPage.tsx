@@ -181,6 +181,10 @@ function useLatestKit() {
   return latest;
 }
 
+const UPDATE_SH = 'curl -fsSL https://atlas.krnl.studio/agent/update.sh | sh';
+const UPDATE_PS1 = '& ([scriptblock]::Create((irm https://atlas.krnl.studio/agent/setup.ps1))) -Update';
+const Command = ({ text }: { text: string }) => <code className="font-mono break-all text-foreground">{text}</code>;
+
 function DeviceRow({ device, latest, now, canUpdate }: { device: Device; latest: string | null; now: number; canUpdate: boolean }) {
   const request = useMutation(api.agents.requestKitUpdate);
   const { status: s } = device;
@@ -200,7 +204,9 @@ function DeviceRow({ device, latest, now, canUpdate }: { device: Device; latest:
           </span>
         ) : (
           <span className="block text-xs text-muted-foreground">
-            Kit too old to update itself: run <code className="font-mono break-all text-foreground">curl -fsSL https://atlas.krnl.studio/agent/update.sh | sh</code> once
+            Kit too old to update itself: {s.platform === 'win32' ? <>in PowerShell, run <Command text={UPDATE_PS1} /> once</> : <>run <Command text={UPDATE_SH} /> once</>}
+            {/* Runners this old do not say which platform they are on, so name both. */}
+            {!s.platform && <> (on Windows, in PowerShell: <Command text={UPDATE_PS1} />)</>}
           </span>
         )}
       </span>

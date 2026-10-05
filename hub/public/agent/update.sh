@@ -16,8 +16,8 @@ CONFIG="$DIR/agent.json"
 [ -f "$CONFIG" ] || { echo "No $CONFIG here. Connect this device from Atlas → Agents → Connect a device." >&2; exit 1; }
 command -v node >/dev/null 2>&1 || { echo "Atlas needs Node 18+." >&2; exit 1; }
 
-# The same files scripts/kit-sign.mjs lists in kit.json.
-for f in atlas-runner.mjs atlas-live.mjs atlas-feed.mjs atlas-watch.mjs atlas-mcp.mjs atlas-history.mjs atlas-history-label.mjs atlas-kit.mjs install.sh update.sh; do
+# The same files scripts/kit-sign.mjs lists in kit.json, the runner's own modules first.
+for f in atlas-kit-recover.mjs atlas-kit.mjs atlas-live.mjs atlas-runner.mjs atlas-feed.mjs atlas-watch.mjs atlas-mcp.mjs atlas-history.mjs atlas-history-label.mjs install.sh update.sh; do
   curl -fsSL "$WEB/agent/$f" -o "$DIR/$f.new" && mv "$DIR/$f.new" "$DIR/$f"
 done
 echo "✓ scripts updated"

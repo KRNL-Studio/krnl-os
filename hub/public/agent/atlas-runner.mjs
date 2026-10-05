@@ -19,10 +19,12 @@
  * It keeps the kit up to date (atlas-kit.mjs): it reports its kit version with
  * each poll, checks for a newer signed kit 30 to 90 s after it starts and every
  * 6 hours after, and checks at once when someone presses Update in Atlas. A new
- * kit is applied only when no run is going (a run is never killed for it); then
- * the runner exits with code 75 and its service manager starts it on the new
- * code. With "autoUpdate": false, the scheduled checks only report, and a kit is
- * applied only when someone presses Update.
+ * kit is applied only when no run is going (a run is never killed for it; after
+ * Update is pressed, new runs wait in the queue until it is in); then the runner
+ * exits with code 75 and its service manager starts it on the new code. A failed
+ * update is tried again in 5 minutes, up to 3 times. With "autoUpdate": false,
+ * the scheduled checks only report, and a kit is applied only when someone
+ * presses Update.
  *
  * Config: ~/.atlas/agent.json (chmod 600; override with --config). setup.sh
  * writes it with `--pair`:
@@ -56,8 +58,14 @@ import path from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
-import { live } from './atlas-live.mjs';
 
+// First, before anything else from the kit is loaded: finish a kit update that was interrupted
+// half way (atlas-kit-recover.mjs, builtins only). The kit's own modules are imported after it,
+// and dynamically, because static imports are all loaded before any code runs, so a half-swapped
+// atlas-live.mjs could otherwise stop the runner before the swap is repaired.
+const recovered = (await import('./atlas-kit-recover.mjs').catch(() => null))?.recoverKit();
+if (recovered) console.log(`[atlas-runner] finished an interrupted kit update${recovered.version ? ` to ${recovered.version}` : ` (${[...recovered.failed, ...recovered.stuck].join(', ')} left for the next check)`}`);
+const { live } = await import('./atlas-live.mjs');
 // Kit updates. Without atlas-kit.mjs beside it (a runner copied by hand) the runner works, without them.
 const kit = await import('./atlas-kit.mjs').catch(() => null);
 
@@ -487,14 +495,15 @@ function terminate(entry, why) {
 }
 
 async function cycle() {
-  const r = await api('runner_poll', { device: cfg.device, agents: Object.keys(MINE), kit: KIT ?? undefined });
+  const r = await api('runner_poll', { device: cfg.device, agents: Object.keys(MINE), kit: KIT ?? undefined, platform: process.platform });
   updateRequested(r.update);
   for (const id of r.cancelled) {
     const e = active.get(id);
     if (e) terminate(e, 'cancelled');
   }
   for (const run of r.runs) {
-    if (stopping || applying || active.size + starting >= cfg.maxConcurrent) break;
+    // While a kit someone asked for waits for the running work to end, new runs wait in the queue.
+    if (stopping || applying || pendingKit?.pressed || active.size + starting >= cfg.maxConcurrent) break;
     if (active.has(run.id) || !MINE[run.via || run.agent]) continue;
     starting++;
     let won = false;
@@ -512,28 +521,47 @@ async function cycle() {
 const KIT = kit?.localKitVersion() ?? null;
 // Only an installed kit (~/.atlas) updates itself, never a checkout the runner is started from.
 const KIT_ON = !!kit && !ONCE && kit.selfUpdating();
-const STARTED = Date.now();
 const KIT_EVERY_MS = 6 * 3_600_000;
-let pendingKit = null; // a verified manifest waiting for the runs to end
+const KIT_RETRY_MS = 5 * 60_000; // after a failed update (often a newer deploy landing mid-download)
+const KIT_RETRIES = 3;
+// The newest Update press this device has handled, kept on disk so a press made while the runner
+// was down is still acted on after it starts, and no press is acted on twice across a restart.
+const REQUEST_FILE = kit ? path.join(kit.KIT_DIR, 'kit-request') : null;
+let handledRequest = 0;
+try {
+  handledRequest = Number(fs.readFileSync(REQUEST_FILE, 'utf8')) || 0;
+} catch {
+  /* none handled yet: any press waiting is checked once (a no-op if the kit is current) */
+}
+let pendingKit = null; // { manifest, pressed }: a verified kit waiting for the runs to end
 let applying = false;
 let checking = false;
-let checkAgain = null; // a check asked for while one was running: null, or whether to apply
-let lastRequest = STARTED; // the newest Update press handled; older ones (before this start) are done
+let checkAgain = null; // a check asked for while one was running
+let retries = 0;
+let retryTimer = null;
 
-/** Look for a newer signed kit; with `apply`, install it as soon as no run is going. */
-async function checkKit(why, apply) {
+/** Look for a newer signed kit. `mode` is 'scheduled' (applies only with autoUpdate), 'pressed'
+ *  (someone pressed Update: applies, and new runs wait for it) or 'retry' (applies). */
+async function checkKit(why, mode) {
   if (!KIT_ON || stopping) return;
-  if (checking) return void (checkAgain = checkAgain || apply);
+  if (checking) return void (checkAgain = checkAgain === 'pressed' ? checkAgain : mode);
   checking = true;
+  const apply = mode !== 'scheduled' || cfg.autoUpdate;
   try {
     const r = await kit.checkForUpdate(cfg);
-    if (!r.available) return log(`kit ${r.current} is current (${why})`);
+    if (!r.available) {
+      retries = 0;
+      pendingKit = null;
+      return log(`kit ${r.current} is current (${why})`);
+    }
     if (!apply) return say(`kit ${r.latest} is available (this is ${r.current ?? 'an unversioned kit'}); autoUpdate is off, so it waits for Update in Atlas`);
-    say(`kit ${r.latest} is available (${why}); updating from ${r.current ?? 'an unversioned kit'}${active.size + starting ? ' once the running work ends' : ''}`);
-    pendingKit = r.manifest;
+    const busy = active.size + starting + reporting;
+    say(`kit ${r.latest} is available (${why}); updating from ${r.current ?? 'an unversioned kit'}${busy ? ` once the running work ends${mode === 'pressed' ? '; new runs wait until then' : ''}` : ''}`);
+    pendingKit = { manifest: r.manifest, pressed: mode === 'pressed' || !!pendingKit?.pressed };
     await kitWhenIdle();
   } catch (e) {
-    say(`kit update check failed (${e.message}); the current kit stays, trying again at the next check`);
+    say(`kit update check failed (${e.message}); the current kit stays`);
+    if (apply) retryKit(mode);
   } finally {
     checking = false;
     if (checkAgain !== null) {
@@ -544,35 +572,77 @@ async function checkKit(why, apply) {
   }
 }
 
-/** Apply a waiting kit if nothing is running, then exit so the service manager restarts the
- *  runner on the new code. New runs are not claimed meanwhile. */
+/** Try a failed update again in a few minutes, a few times, before leaving it to the 6-hourly check. */
+function retryKit(mode, apply = () => void checkKit(`retry ${retries}`, mode === 'pressed' ? 'pressed' : 'retry')) {
+  clearTimeout(retryTimer);
+  if (retries >= KIT_RETRIES) {
+    retries = 0;
+    pendingKit = null; // and new runs are claimed again
+    return say('kit update: giving up until the next scheduled check');
+  }
+  retries++;
+  say(`kit update: trying again in ${KIT_RETRY_MS / 60_000} minutes`);
+  retryTimer = setTimeout(apply, KIT_RETRY_MS);
+}
+
+/** Apply a waiting kit if nothing is running, then restart on the new code. */
 async function kitWhenIdle() {
   if (!pendingKit || applying || stopping || active.size || starting || reporting) return;
-  const m = pendingKit;
+  const waiting = pendingKit;
   pendingKit = null;
   applying = true;
   try {
-    await kit.applyUpdate(cfg, m);
+    await kit.applyUpdate(cfg, waiting.manifest);
   } catch (e) {
     applying = false;
-    return say(`kit update failed (${e.message}); the current kit stays, trying again at the next check`);
+    say(`kit update failed (${e.message}); the current kit stays`);
+    // A swap that stopped part way is finished from its journal, with no download, so keep the kit.
+    if (e.partial) {
+      pendingKit = waiting;
+      return retryKit('retry', () => void kitWhenIdle());
+    }
+    return retryKit(waiting.pressed ? 'pressed' : 'retry');
   }
   stopping = true;
-  say(`kit updated to ${m.version}; restarting on the new code`);
+  say(`kit updated to ${waiting.manifest.version}; restarting on the new code`);
+  restartOnNewCode();
+}
+
+/** Exit so the new code starts. systemd, launchd and setup.ps1's loop (ATLAS_RUNNER_LOOP) start
+ *  the runner again on exit code 75. A Windows task made by an older setup.ps1 would not, so
+ *  there the runner starts its replacement itself and exits 0, which nothing restarts: one runner. */
+function restartOnNewCode() {
+  if (WIN && !process.env.ATLAS_RUNNER_LOOP) {
+    try {
+      const out = fs.openSync(path.join(kit.KIT_DIR, 'runner.log'), 'a');
+      const me = fileURLToPath(import.meta.url);
+      spawn(process.execPath, [me, ...argv], { detached: true, stdio: ['ignore', out, out], windowsHide: true, env: { ...process.env, ATLAS_RUNNER_REPLACES: String(process.pid) } }).unref();
+      process.exit(0);
+    } catch (e) {
+      say(`could not start the new runner (${e.message})`);
+    }
+  }
   process.exit(kit.RESTART_CODE);
 }
 
-/** Someone pressed Update in Atlas (agents.requestKitUpdate): check now and apply, whatever autoUpdate says. */
+/** Someone pressed Update in Atlas (agents.requestKitUpdate): check now and apply, whatever
+ *  autoUpdate says. `at` is when, from the device key; each press is acted on once. */
 function updateRequested(at) {
-  if (!at || at <= lastRequest) return;
-  lastRequest = at;
-  void checkKit('Update pressed in Atlas', true);
+  if (!KIT_ON || !at || at <= handledRequest) return;
+  handledRequest = at;
+  try {
+    fs.writeFileSync(REQUEST_FILE, String(at));
+  } catch {
+    /* acted on all the same */
+  }
+  retries = 0;
+  void checkKit('Update pressed in Atlas', 'pressed');
 }
 
 function scheduleKitChecks() {
   if (!kit) return say('kit updates are off: atlas-kit.mjs is missing; run update.sh once to get it');
   if (!KIT_ON) return say(`kit updates are off: running from ${kit.KIT_DIR}, not ~/.atlas`);
-  const scheduled = () => void checkKit('scheduled check', cfg.autoUpdate);
+  const scheduled = () => void checkKit('scheduled check', 'scheduled');
   setTimeout(() => {
     scheduled();
     setInterval(scheduled, KIT_EVERY_MS);
@@ -654,6 +724,18 @@ if (CHECK) {
     process.exit(1);
   }
   process.exit(missing.length ? 1 : 0);
+}
+
+// Started by a runner that just updated itself on Windows (restartOnNewCode): let it exit first.
+const replaces = Number(process.env.ATLAS_RUNNER_REPLACES);
+delete process.env.ATLAS_RUNNER_REPLACES;
+for (let i = 0; replaces && i < 120; i++) {
+  try {
+    process.kill(replaces, 0);
+  } catch {
+    break;
+  }
+  await new Promise((r) => setTimeout(r, 500));
 }
 
 say(`offering ${Object.keys(MINE).join(', ')} from ${cfg.device}${KIT ? ` (kit ${KIT})` : ''}`);

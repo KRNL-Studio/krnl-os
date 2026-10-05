@@ -102,29 +102,43 @@ issues, other agents and usage guidance.
 
 ### Agent kit updates
 
-After that one manual update, a device keeps its kit (`~/.atlas`) up to date by itself:
+After one manual update (`update.sh` above; on Windows, in PowerShell,
+`& ([scriptblock]::Create((irm https://atlas.krnl.studio/agent/setup.ps1))) -Update`), a device keeps
+its kit (`~/.atlas`) up to date by itself. The Agents page shows those commands for a device that
+reports no kit version.
 
 - Every deploy publishes `/agent/kit.json` (each kit file's sha-256 and a version, the first 12
   hex characters of one sha-256 over all of them) and `/agent/kit.sig`, an ed25519 signature over
   kit.json made with `ATLAS_KIT_SIGNING_KEY`. The public key is pinned in
-  `public/agent/atlas-kit.mjs`.
-- The runner reports its kit version with every poll (Agents → Devices shows it). It checks for a
-  new kit 30 to 90 seconds after it starts, every 6 hours after that, and at once when someone
-  presses **Update** on the Agents page (owners, admins and whoever connected the device). It hears
-  the press over its live subscription, with no extra polling.
+  `public/agent/atlas-kit.mjs`. `npm run deploy` checks the published kit the way devices do
+  (`node scripts/smoke.mjs <site> --kit`) once the site is up.
+- The runner reports its kit version and platform with every poll (Agents → Devices shows the
+  version). It checks for a new kit 30 to 90 seconds after it starts, every 6 hours after that, and
+  at once when someone presses **Update** on the Agents page (owners, admins and whoever connected
+  the device). The press is stored on the device key, which the runner's live subscription already
+  reads, so it arrives with no extra polling. Each press is acted on once, including one made while
+  the runner was off (`~/.atlas/kit-request` holds the last one handled).
 - A kit is applied only if the signature verifies against the pinned key and every downloaded
-  file matches kit.json. Files land as `.new`, are all checked, and only then renamed into place;
-  anything else leaves the current kit untouched and is retried at the next check. A kit signed
-  earlier than the installed one is refused.
-- It is applied only when no run is going (a run is never stopped for an update). The runner then
-  exits with code 75 and its service manager starts it on the new code: systemd (`Restart=always`),
-  launchd (`KeepAlive`), and on Windows the scheduled task's loop (`setup.ps1`). The history
-  watcher (between import passes) and board feeds (atlas-watch starts them again) restart when
-  `~/.atlas/kit-version` changes. MCP servers load per session, so new sessions get the new code.
+  file (2 MB at most) matches kit.json. Files land as `.new` and are flushed to disk, all are
+  checked, and only then renamed into place, the runner last, under a journal (`kit.pending`). A
+  runner that dies part way finishes the swap from the journal the next time it starts
+  (`atlas-kit-recover.mjs`, which it loads before anything else). Any other failure leaves the
+  current kit untouched; a failed update is tried again in 5 minutes, up to 3 times, then at the
+  next 6-hourly check.
+- A kit signed earlier than the installed one, or than `MIN_SIGNED_AT` in atlas-kit.mjs, is
+  refused. So after a **Vercel rollback** (which serves an older deployment's kit.json) devices
+  that already updated keep their kit and refuse the old one. To really go back, deploy the older
+  commit with `npm run deploy`, which signs it afresh.
+- It is applied only when no run is going (a run is never stopped for an update). After Update is
+  pressed, new runs wait in the queue until the kit is in; a scheduled update waits for a quiet
+  moment instead. The runner then exits with code 75 and its service manager starts it on the new
+  code: systemd (`Restart=always`), launchd (`KeepAlive`), and on Windows the scheduled task's loop
+  (`setup.ps1`). Under a Windows task made by an older setup.ps1, which would not restart it, the
+  runner starts its own replacement and exits. The history watcher (between import passes) and
+  board feeds (atlas-watch starts them again) restart when `~/.atlas/kit-version` changes. MCP
+  servers load per session, so new sessions get the new code.
 - `"autoUpdate": false` in `~/.atlas/agent.json` makes the scheduled checks only report; the kit
   then changes only when someone presses Update.
-- A device that shows "Kit too old to update itself" predates this: run `update.sh` once, as above.
-  A Windows device gets the self-updating kit by connecting it again (Agents → Connect a device).
 
 **Rotating the signing key.** Devices trust only the key their installed `atlas-kit.mjs` pins, so a
 new key has to arrive inside a kit signed by the old one:
@@ -134,11 +148,11 @@ new key has to arrive inside a kit signed by the old one:
    `vault add Atlas ATLAS_KIT_SIGNING_KEY_NEXT`.
 2. Put the new public key in `KIT_PUBLIC_KEY` in `public/agent/atlas-kit.mjs` and deploy with the
    **old** key as usual, but with `npm run deploy -- --rotate`: kit-sign normally refuses a key that
-   differs from the pinned one. The smoke check reports this one kit as unsigned (it checks against
-   the new pinned key); that is expected.
+   differs from the pinned one, and the kit check after deploying is skipped (it would check
+   against the new pinned key).
 3. Leave that kit up until every device shows it (Agents → Devices), then make the new key
    `ATLAS_KIT_SIGNING_KEY` in the vault and deploy normally. A device that missed the
-   transition refuses later kits and needs `update.sh` once.
+   transition refuses later kits and needs the manual update once.
 
 ## If something breaks
 

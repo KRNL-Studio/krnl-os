@@ -5,9 +5,10 @@ import { afterEach, expect, test, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { spawnSync } from 'node:child_process';
 import { generateKeyPairSync, sign } from 'node:crypto';
 // @ts-expect-error plain JS module served to users
-import { applyUpdate, checkForUpdate, exitWhenKitChanges, localKitVersion, recordInstalledKit } from '../public/agent/atlas-kit.mjs';
+import { applyUpdate, checkForUpdate, exitWhenKitChanges, localKitVersion, recordInstalledKit, recoverKit } from '../public/agent/atlas-kit.mjs';
 // @ts-expect-error plain JS script
 import { KIT_FILES, manifestFor } from '../scripts/kit-sign.mjs';
 
@@ -22,10 +23,15 @@ const { privateKey, publicKey } = keypair();
 /** Every file in a folder, so a test can tell nothing changed. */
 const snapshot = (dir: string) => Object.fromEntries(fs.readdirSync(dir).sort().map((f) => [f, fs.readFileSync(path.join(dir, f), 'utf8')]));
 
-/** A published kit: files, a signed kit.json, and a fetch that serves them. */
-function publish(version: string, opts: { signedAt?: string; key?: typeof privateKey } = {}) {
+const AGENT = path.resolve(import.meta.dirname, '../public/agent');
+
+/** A published kit: files, a signed kit.json, and a fetch that serves them. With `real`, the
+ *  files are the actual kit with a line added, so they still run. */
+function publish(version: string, opts: { signedAt?: string; key?: typeof privateKey; real?: boolean } = {}) {
   const site = tmp();
-  for (const f of KIT_FILES as string[]) fs.writeFileSync(path.join(site, f), `// ${f}, release ${version}\n`);
+  for (const f of KIT_FILES as string[]) {
+    fs.writeFileSync(path.join(site, f), opts.real ? `${fs.readFileSync(path.join(AGENT, f), 'utf8')}\n// release ${version}\n` : `// ${f}, release ${version}\n`);
+  }
   const json = JSON.stringify(manifestFor(site, opts.signedAt), null, 2) + '\n';
   const served: Record<string, Buffer> = { 'kit.json': Buffer.from(json), 'kit.sig': Buffer.from(sign(null, Buffer.from(json), opts.key ?? privateKey).toString('base64')) };
   for (const f of KIT_FILES as string[]) served[f] = fs.readFileSync(path.join(site, f));
@@ -36,10 +42,13 @@ function publish(version: string, opts: { signedAt?: string; key?: typeof privat
   return { site, served, fetch, manifest: JSON.parse(json) as { version: string; files: Record<string, string>; signedAt: string } };
 }
 
-/** An installed kit from an earlier release. */
-function installed() {
+/** An installed kit from an earlier release (with `real`, the actual kit files). */
+function installed({ real = false } = {}) {
   const dir = tmp();
-  for (const f of KIT_FILES as string[]) fs.writeFileSync(path.join(dir, f), `// ${f}, the old release\n`);
+  for (const f of KIT_FILES as string[]) {
+    if (real) fs.copyFileSync(path.join(AGENT, f), path.join(dir, f));
+    else fs.writeFileSync(path.join(dir, f), `// ${f}, the old release\n`);
+  }
   fs.writeFileSync(path.join(dir, 'agent.json'), '{"url":"https://atlas.test"}\n');
   fs.writeFileSync(path.join(dir, 'kit-version'), '000000000000\n');
   return dir;
@@ -113,6 +122,80 @@ test('a kit signed before the installed one is not applied', async () => {
   const old = publish('2', { signedAt: '2026-10-01T12:00:00.000Z' });
   await expect(checkForUpdate({ url: URL_ }, { dir, fetch: old.fetch, publicKey })).rejects.toThrow(/not going back/);
   expect(snapshot(dir)).toEqual(before);
+});
+
+test('a kit signed before self-updating kits existed is refused, even with no record of the installed one', async () => {
+  const dir = installed();
+  const before = snapshot(dir);
+  const old = publish('2', { signedAt: '2026-09-01T12:00:00.000Z' });
+  await expect(checkForUpdate({ url: URL_ }, { dir, fetch: old.fetch, publicKey })).rejects.toThrow(/not going back/);
+  expect(snapshot(dir)).toEqual(before);
+});
+
+test('a download over 2 MB is refused', async () => {
+  const dir = installed();
+  const before = snapshot(dir);
+  const pub = publish('2');
+  const { manifest } = await checkForUpdate({ url: URL_ }, { dir, fetch: pub.fetch, publicKey });
+  pub.served['atlas-live.mjs'] = Buffer.alloc(3 * 1024 * 1024, 'a');
+  await expect(applyUpdate({ url: URL_ }, manifest, { dir, fetch: pub.fetch })).rejects.toThrow(/larger than 2 MB/);
+  expect(snapshot(dir)).toEqual(before);
+});
+
+/** Apply a kit with renames that stop working after `n`, as if the process died there. */
+async function crashAfter(n: number, dir: string, pub: ReturnType<typeof publish>) {
+  const { manifest } = await checkForUpdate({ url: URL_ }, { dir, fetch: pub.fetch, publicKey });
+  const order: string[] = [];
+  const rename = (from: string, to: string) => {
+    if (order.length >= n) throw new Error('killed');
+    order.push(path.basename(to));
+    fs.renameSync(from, to);
+  };
+  await expect(applyUpdate({ url: URL_ }, manifest, { dir, fetch: pub.fetch, rename })).rejects.toMatchObject({ partial: true });
+  return { manifest, order };
+}
+
+test('a swap interrupted part way is finished from its journal, runner last', async () => {
+  const dir = installed();
+  const pub = publish('2');
+  const { order } = await crashAfter(4, dir, pub);
+  expect(order).toHaveLength(4);
+  expect(order).not.toContain('atlas-runner.mjs');
+  expect(fs.existsSync(path.join(dir, 'kit.pending'))).toBe(true);
+  expect(localKitVersion(dir)).toBe('000000000000');
+  expect(fs.readFileSync(path.join(dir, 'atlas-runner.mjs'), 'utf8')).toContain('the old release');
+
+  const r = recoverKit(dir);
+  expect(r.version).toBe(pub.manifest.version);
+  expect(r.renamed.at(-1)).toBe('atlas-runner.mjs');
+  for (const f of KIT_FILES as string[]) expect(fs.readFileSync(path.join(dir, f), 'utf8')).toBe(`// ${f}, release 2\n`);
+  expect(localKitVersion(dir)).toBe(pub.manifest.version);
+  expect(fs.readdirSync(dir).filter((f) => f.endsWith('.new') || f.startsWith('kit.pending'))).toEqual([]);
+  expect(recoverKit(dir)).toBeNull();
+});
+
+test('the next try after an interrupted swap finishes it without downloading again', async () => {
+  const dir = installed();
+  const pub = publish('2');
+  const { manifest } = await crashAfter(2, dir, pub);
+  pub.fetch.mockClear();
+  await applyUpdate({ url: URL_ }, manifest, { dir, fetch: pub.fetch });
+  expect(pub.fetch).not.toHaveBeenCalled();
+  expect(localKitVersion(dir)).toBe(pub.manifest.version);
+  for (const f of KIT_FILES as string[]) expect(fs.readFileSync(path.join(dir, f), 'utf8')).toBe(`// ${f}, release 2\n`);
+});
+
+test('the runner repairs a half-swapped kit before loading the rest of it', async () => {
+  const dir = installed({ real: true });
+  const pub = publish('2', { real: true });
+  const { order } = await crashAfter(6, dir, pub);
+  expect(order).toContain('atlas-live.mjs'); // the new atlas-live.mjs is in, the old runner still runs
+  const r = spawnSync(process.execPath, [path.join(dir, 'atlas-runner.mjs'), '--config', path.join(dir, 'no-such-config.json')], { encoding: 'utf8', env: { ...process.env, HOME: dir } });
+  expect(r.stdout).toContain(`finished an interrupted kit update to ${pub.manifest.version}`);
+  expect(r.stderr).toContain('no config at'); // and then it carried on as usual
+  for (const f of KIT_FILES as string[]) expect(fs.readFileSync(path.join(dir, f), 'utf8')).toContain('// release 2');
+  expect(localKitVersion(dir)).toBe(pub.manifest.version);
+  expect(fs.existsSync(path.join(dir, 'kit.pending'))).toBe(false);
 });
 
 test('a kit downloaded by hand is recorded only when it matches the signed kit.json', async () => {

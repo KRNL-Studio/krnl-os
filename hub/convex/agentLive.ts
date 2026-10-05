@@ -48,13 +48,7 @@ export const runnerWatch = query({
 export async function runnerWork(ctx: QueryCtx, key: Doc<'apiKeys'>, me: Doc<'members'>, device: string) {
     const agents = (await ctx.db.query('members').withIndex('by_agentKeyId', (q) => q.eq('agent.keyId', key._id)).take(200)).filter((m) => !m.removed && m.workspaceId === me.workspaceId);
     const queued = [];
-    let update: number | null = null;
     for (const agent of agents) {
-      // Update requests land on every agent of the key; the device's own agents are enough to read.
-      if (!agent.agent?.hostId) {
-        const s = await ctx.db.query('agentStatus').withIndex('by_memberId', (q) => q.eq('memberId', agent._id)).unique();
-        if (s?.updateRequestedAt && s.updateRequestedAt > (update ?? 0)) update = s.updateRequestedAt;
-      }
       for (const r of await ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', agent._id).eq('status', 'queued')).take(20)) {
         queued.push({ id: r._id, expiresAt: r.expiresAt });
       }
@@ -68,5 +62,7 @@ export async function runnerWork(ctx: QueryCtx, key: Doc<'apiKeys'>, me: Doc<'me
     )
       .filter((r) => !r.endedAt)
       .map((r) => r._id);
-    return { queued, cancelled, update };
+    // An Update press is on the key, which liveAgent has read already: no extra read, and nothing
+    // that changes on every heartbeat, so an idle device's subscription stays quiet.
+    return { queued, cancelled, update: key.updateRequestedAt ?? null };
 }

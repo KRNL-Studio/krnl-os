@@ -5,6 +5,7 @@ import { api, internal } from './_generated/api';
 import type { Id } from './_generated/dataModel';
 import { sha256 } from './keys';
 import { setup, signIn } from '../tests/setup';
+import { depsOf, newRoot, pathOf, runQuery } from '../server/engine/runtime';
 
 type Role = 'owner' | 'admin' | 'member' | 'guest';
 
@@ -27,13 +28,20 @@ async function device() {
     });
     return { as, id };
   };
-  return { t, owner, workspaceId, keyId, poll, watch, statusOf, join };
+  /** The tables runnerWatch's result depends on: a write to any other never re-runs it. */
+  const watchTables = async () => {
+    await watch(); // points the engine at this test's database
+    const root = newRoot(null);
+    await runQuery(root, pathOf(api.agentLive.runnerWatch), { token: key, agent: 'claude-code@rog', device: 'rog' });
+    return new Set(depsOf(root).flatMap((d) => d.tables));
+  };
+  return { t, owner, workspaceId, keyId, poll, watch, watchTables, statusOf, join };
 }
 
-test('runner_poll stores the kit version the runner reports', async () => {
+test('runner_poll stores the kit version and platform the runner reports', async () => {
   const { poll, statusOf } = await device();
-  await poll({ kit: 'aaaaaaaaaaaa' });
-  expect((await statusOf('claude-code@rog')).status).toMatchObject({ kit: 'aaaaaaaaaaaa', runner: true, device: 'rog' });
+  await poll({ kit: 'aaaaaaaaaaaa', platform: 'win32' });
+  expect((await statusOf('claude-code@rog')).status).toMatchObject({ kit: 'aaaaaaaaaaaa', platform: 'win32', runner: true, device: 'rog' });
   expect((await statusOf('codex@rog')).status?.kit).toBe('aaaaaaaaaaaa');
   // A new kit is written at once, even inside the heartbeat window.
   await poll({ kit: 'bbbbbbbbbbbb' });
@@ -44,7 +52,7 @@ test('runner_poll stores the kit version the runner reports', async () => {
 });
 
 test('Update reaches the runner through runnerWatch and runner_poll', async () => {
-  const { owner, poll, watch, statusOf } = await device();
+  const { t, owner, keyId, poll, watch, statusOf } = await device();
   await poll({ kit: 'aaaaaaaaaaaa' });
   expect((await watch()).update).toBeNull();
   expect((await poll({ kit: 'aaaaaaaaaaaa' })).update).toBeNull();
@@ -55,8 +63,18 @@ test('Update reaches the runner through runnerWatch and runner_poll', async () =
   const seen = (await watch()).update;
   expect(seen).toBeGreaterThanOrEqual(before);
   expect((await poll({ kit: 'aaaaaaaaaaaa' })).update).toBe(seen);
-  // Every agent of the device carries the request.
+  // The press is on the device key; its agents' status rows carry a copy for the Agents page.
+  expect((await t.run(async (ctx) => ctx.db.get('apiKeys', keyId as Id<'apiKeys'>)))?.updateRequestedAt).toBe(seen);
   expect((await statusOf('codex@rog')).status?.updateRequestedAt).toBe(seen);
+});
+
+test("an idle runner's live subscription does not depend on agent status, so heartbeats leave it alone", async () => {
+  const { owner, poll, watchTables, statusOf } = await device();
+  await poll({ kit: 'aaaaaaaaaaaa' });
+  await owner.mutation(api.agents.requestKitUpdate, { memberId: (await statusOf('claude-code@rog')).member._id });
+  const tables = await watchTables();
+  expect(tables.has('apiKeys')).toBe(true); // where an Update press lands
+  expect(tables.has('agentStatus')).toBe(false);
 });
 
 test('only an owner, an admin or whoever made the device key may press Update', async () => {
