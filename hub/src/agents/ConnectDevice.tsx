@@ -66,7 +66,7 @@ export function ConnectDevice({ onClose }: { onClose: () => void }) {
           <DialogTitle>{connected ? `${status.device} is connected` : pairing ? 'Run this on the device' : 'Connect a device'}</DialogTitle>
           <DialogDescription>
             {pairing
-              ? 'Paste it into a terminal on the machine. It finds Claude Code and Codex, links this workspace, and keeps a small runner on so agents start there when someone asks.'
+              ? 'Paste it into a terminal on the machine. It finds Claude Code and Codex, links this workspace, and keeps a small runner on so a person’s @mention starts a fresh agent run. Only orchestrator sessions need a board watcher.'
               : 'Agents run on your own machines through Claude Code and Codex, signed in with your own subscription. Atlas never needs an API key.'}
           </DialogDescription>
         </DialogHeader>

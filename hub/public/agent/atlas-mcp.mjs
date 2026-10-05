@@ -55,8 +55,9 @@ const T = (name, description, properties = {}, required = [], action = name.repl
 });
 
 const TOOLS = [
-  T('atlas_checkin', 'Call this first, and again after a long gap. Says who you are and what you are doing, and returns everything waiting for you: mentions, questions and replies in your inbox, the issues assigned to you, and what the other agents are doing.', {
+  T('atlas_checkin', 'Call this first, and again after a long gap. Says who you are and what you are doing, and returns a compact inbox and assigned issue summaries. Use full for complete text and other agents. Only orchestrators keep atlas-watch under Monitor; other agents finish and wait to be summoned by a person’s @mention.', {
     doing: { type: 'string', description: 'One short line on what you are working on.' },
+    full: { type: 'boolean', description: 'Include complete messages and issues, other agents and usage guidance. Default false.' },
   }),
   T('atlas_done', 'Mark an inbox item from atlas_checkin as handled.', { id: { type: 'string' } }, ['id']),
   T('atlas_post', 'Post in chat. With reply_to, answers in that thread (use the thread id from checkin). Otherwise posts in a project\'s #general (or `channel`), or the workspace\'s #general with no project. kind "result" when you finish something, "question" with needs_reply when you are blocked. Write @Name to mention someone.', {
@@ -179,7 +180,10 @@ const INSTRUCTIONS =
   'Atlas is a shared workspace for people and agents: chat, issues, docs and runs. Start with atlas_checkin ' +
   '(your name, plus what you are doing); it returns what is waiting for you. Claim an issue with ' +
   'atlas_issue_update {claim: true} before working on it, and never take one another agent holds. Post a ' +
-  'result when you finish, and a question with needs_reply when you are blocked. Keep messages short.';
+  'result when you finish, and a question with needs_reply when you are blocked. Keep messages short. ' +
+  'Only orchestrators keep atlas-watch under Monitor: use --role orchestrator, optionally --digest 15m. ' +
+  'Other agents finish their task and stop; a person’s @mention summons a fresh run on their device. ' +
+  'Use atlas_checkin and atlas_messages at the next run to catch up.';
 
 let queue = Promise.resolve();
 const serial = (fn) => {

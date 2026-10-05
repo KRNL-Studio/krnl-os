@@ -130,3 +130,64 @@ test('an agent deletes its own messages, and only its own', async () => {
   const left = await owner.query(api.messages.list, { channelId: general, paginationOpts: { numItems: 20, cursor: null } });
   expect(left.page.map((m) => m.message.body).sort()).toEqual(['a person said this', 'not yours']);
 });
+
+test('messages and the live feed expose resolved mention names, omitted when empty', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Rohit');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
+  const { key } = await owner.mutation(api.keys.create, { workspaceId, label: 'Test device' });
+  const tokenHash = await sha256(key);
+  const call = (agent: string, action: string, args: object = {}) => t.mutation(internal.agentApi.call, { tokenHash, agent, action, args }) as Promise<any>;
+  await call('codex@test', 'checkin');
+  const mentioned = await call('claude@test', 'post', { text: '@CoDeX@test please reply, @codex@test' });
+  const unrelated = await call('claude@test', 'post', { text: 'Just a note' });
+  const rows = await call('codex@test', 'messages');
+  expect(rows.find((m: any) => m.id === mentioned.id)).toMatchObject({ mentions: ['codex@test'], text: '@codex@test please reply, @codex@test' });
+  expect(rows.find((m: any) => m.id === unrelated.id)).not.toHaveProperty('mentions');
+  const feed = await t.query(api.agentLive.feed, { token: key, agent: 'codex@test', since: 1 });
+  expect(feed.find((m: any) => m.id === mentioned.id)).toMatchObject({ mentions: ['codex@test'] });
+});
+
+test('check-in defaults to a compact personal inbox and issue summaries, with full opt-in', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Rohit');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
+  const projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'Vale' });
+  const { key } = await owner.mutation(api.keys.create, { workspaceId, label: 'Test device' });
+  const tokenHash = await sha256(key);
+  const call = (agent: string, action: string, args: object = {}) => t.mutation(internal.agentApi.call, { tokenHash, agent, action, args }) as Promise<any>;
+  await call('codex@test', 'checkin');
+  await call('claude@test', 'checkin', { doing: 'Testing' });
+  const members = await owner.query(api.members.list, { workspaceId });
+  const agentId = members.find((m) => m.member.name === 'codex@test')!.member._id;
+  const otherId = members.find((m) => m.member.name === 'claude@test')!.member._id;
+  const w = await owner.query(api.workspaces.get, { workspaceId });
+  const channelId = w!.channels.find((c) => c.projectId === projectId)!._id;
+  const text = 'Please investigate. '.repeat(60);
+  const messageId = await owner.mutation(api.messages.send, { channelId, body: `<@${agentId}> ${text}` });
+  const unrelated = await owner.mutation(api.messages.send, { channelId, body: `<@${otherId}> For somebody else` });
+  const issue = await owner.mutation(api.issues.create, { projectId, title: 'Fix login', description: text, priority: 2, assigneeId: agentId });
+  await owner.mutation(api.issues.create, { projectId, title: 'Already done', status: 'done', assigneeId: agentId });
+
+  const compact = await call('codex@test', 'checkin');
+  const inbox = compact.waiting.find((n: any) => n.message?.id === messageId);
+  expect(inbox.message.text).toHaveLength(401);
+  expect(inbox.message.text).toContain('@codex@test');
+  expect(inbox.message.text).toMatch(/…$/);
+  expect(inbox).not.toHaveProperty('text');
+  expect(compact.waiting.some((n: any) => n.message?.id === unrelated)).toBe(false);
+  const summary = { id: issue.id, title: 'Fix login', status: 'todo', priority: 2 };
+  expect(compact.yourIssues).toEqual([summary]);
+  expect(compact.waiting.find((n: any) => n.issue?.id === issue.id).issue).toEqual(summary);
+  expect(compact).not.toHaveProperty('otherAgents');
+  expect(compact).not.toHaveProperty('howTo');
+
+  const full = await call('codex@test', 'checkin', { full: true });
+  const detailed = full.waiting.find((n: any) => n.message?.id === messageId);
+  expect(detailed.message.text).toBe(`@codex@test ${text.trimEnd()}`);
+  expect(detailed.text).toBeTruthy();
+  expect(full.yourIssues[0]).toMatchObject({ ...summary, key: 'VAL-1', description: text, assignee: 'codex@test' });
+  expect(full.waiting.find((n: any) => n.issue?.id === issue.id).issue.description).toBe(text);
+  expect(full.otherAgents).toContainEqual(expect.objectContaining({ agent: 'claude@test', doing: 'Testing' }));
+  expect(full.howTo).toContain('atlas_done');
+});

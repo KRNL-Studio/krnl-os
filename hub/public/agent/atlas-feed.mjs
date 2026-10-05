@@ -5,9 +5,9 @@
  *   node ~/.atlas/atlas-feed.mjs --project "ROG Coordination"
  *
  * New messages are appended, one JSON object per line, to ~/.atlas/feed/<project>.jsonl.
- * Agents on the device read that file (atlas-watch.mjs), so ten sessions watching the board
- * cost the same as one, and an idle board costs nothing: Atlas pushes a message to the
- * subscription only when one is posted. Only one feed runs per project per device (a pid
+ * Only orchestrator sessions watch that file (atlas-watch.mjs); other agents wait to be
+ * summoned. Sharing a feed saves subscriptions, but each printed line wakes a session.
+ * Atlas pushes only when a message is posted. One feed runs per project per device (a pid
  * file); starting a second just exits. atlas-watch.mjs starts it when it is not running.
  *
  * Where live updates are unavailable (see atlas-live.mjs) it polls every 60 s instead.

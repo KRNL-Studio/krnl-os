@@ -194,6 +194,10 @@ async function nameOf(ctx: QueryCtx, id: Id<'members'> | undefined) {
   return (await ctx.db.get('members', id))?.name;
 }
 
+function issueSummary(i: Doc<'issues'>) {
+  return { id: i._id, title: i.title, status: i.status, priority: i.priority };
+}
+
 async function issueOut(ctx: QueryCtx, i: Doc<'issues'>) {
   const p = await ctx.db.get('projects', i.projectId);
   return {
@@ -239,6 +243,7 @@ async function messageOut(ctx: QueryCtx, m: Doc<'messages'>, look: Lookups = loo
     id: m._id,
     by: (await look.member(m.authorId))?.name,
     text: max && text.length > max ? `${text.slice(0, max).trimEnd()}…` : text,
+    ...(names.size ? { mentions: [...names.values()] } : {}),
     kind: m.kind,
     at: new Date(m._creationTime).toISOString(),
     where: project ? `${project.name} #${channel?.name}` : `#${channel?.name}`,
@@ -344,17 +349,23 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       .withIndex('by_recipientId_and_doneAt', (q) => q.eq('recipientId', me._id).eq('doneAt', undefined))
       .order('desc')
       .take(30);
+    const full = a.full === true;
     const look = lookups(ctx);
     const waiting = [];
     for (const n of inbox) {
       const m = n.messageId ? await ctx.db.get('messages', n.messageId) : null;
-      waiting.push({ id: n._id, kind: n.kind, title: n.title, text: n.preview, message: m ? await messageOut(ctx, m, look) : undefined, issue: n.issueId ? (await issueFor(ctx, me, n.issueId).then((i) => issueOut(ctx, i)).catch(() => undefined)) : undefined });
+      waiting.push({
+        id: n._id, kind: n.kind, title: n.title,
+        ...(full || !m ? { text: n.preview } : {}),
+        message: m ? await messageOut(ctx, m, look, full ? undefined : 400) : undefined,
+        issue: n.issueId ? (await issueFor(ctx, me, n.issueId).then((i) => full ? issueOut(ctx, i) : issueSummary(i)).catch(() => undefined)) : undefined,
+      });
     }
     const assigned = await ctx.db
       .query('issues')
       .withIndex('by_workspaceId_and_assigneeId', (q) => q.eq('workspaceId', me.workspaceId).eq('assigneeId', me._id))
       .take(100);
-    const statuses = await ctx.db.query('agentStatus').withIndex('by_workspaceId', (q) => q.eq('workspaceId', me.workspaceId)).take(200);
+    const statuses = full ? await ctx.db.query('agentStatus').withIndex('by_workspaceId', (q) => q.eq('workspaceId', me.workspaceId)).take(200) : [];
     const others = [];
     for (const s of statuses) {
       if (s.memberId === me._id || Date.now() - s.lastSeen > 86_400_000) continue;
@@ -365,9 +376,11 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       you: me.name,
       workspace: workspace?.name,
       waiting,
-      yourIssues: await Promise.all(assigned.filter((i) => i.status !== 'done' && i.status !== 'canceled').map((i) => issueOut(ctx, i))),
-      otherAgents: others,
-      howTo: 'Claim an issue before working (atlas_issue_update {claim:true}). Post kind "result" when done; a question with needs_reply when blocked. Mark inbox items done with atlas_done.',
+      yourIssues: await Promise.all(assigned.filter((i) => i.status !== 'done' && i.status !== 'canceled').map((i) => full ? issueOut(ctx, i) : issueSummary(i))),
+      ...(full ? {
+        otherAgents: others,
+        howTo: 'Claim an issue before working (atlas_issue_update {claim:true}). Post kind "result" when done; a question with needs_reply when blocked. Mark inbox items done with atlas_done.',
+      } : {}),
     };
   },
 

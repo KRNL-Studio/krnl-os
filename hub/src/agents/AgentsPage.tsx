@@ -106,7 +106,7 @@ export function AgentsPage() {
             </ul>
           )}
           <p className="mt-3 text-xs text-muted-foreground">
-            Mention an agent in chat or assign it an issue to hand it work. It starts on its device when that device's runner is on.
+            Mention an agent in chat or assign it an issue to hand it work. It starts on its device when that device's runner is on. Only orchestrator sessions keep a board watcher running; other agents finish and wait to be summoned.
           </p>
         </section>
 
