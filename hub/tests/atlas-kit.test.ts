@@ -13,7 +13,12 @@ import { applyUpdate, checkForUpdate, exitWhenKitChanges, localKitVersion, recor
 import { KIT_FILES, manifestFor } from '../scripts/kit-sign.mjs';
 
 const URL_ = 'https://atlas.test';
-const tmp = () => fs.mkdtempSync(path.join(os.tmpdir(), 'atlas-kit-'));
+const tempDirs: string[] = [];
+const tmp = () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'atlas-kit-'));
+  tempDirs.push(dir);
+  return dir;
+};
 const keypair = () => {
   const { privateKey, publicKey } = generateKeyPairSync('ed25519');
   return { privateKey, publicKey: publicKey.export({ type: 'spki', format: 'der' }).toString('base64') };
@@ -54,7 +59,10 @@ function installed({ real = false } = {}) {
   return dir;
 }
 
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.restoreAllMocks();
+  for (const dir of tempDirs.splice(0)) fs.rmSync(dir, { recursive: true, force: true });
+});
 
 test('a correctly signed kit is checked, downloaded, verified and swapped in', async () => {
   const dir = installed();
@@ -183,6 +191,48 @@ test('the next try after an interrupted swap finishes it without downloading aga
   expect(pub.fetch).not.toHaveBeenCalled();
   expect(localKitVersion(dir)).toBe(pub.manifest.version);
   for (const f of KIT_FILES as string[]) expect(fs.readFileSync(path.join(dir, f), 'utf8')).toBe(`// ${f}, release 2\n`);
+});
+
+test.each([0.5, 60_000])('a journal %s ms ahead of the clock is recovered without an age limit', async (aheadMs) => {
+  const dir = installed();
+  const pub = publish('2');
+  await crashAfter(4, dir, pub);
+  const journal = path.join(dir, 'kit.pending');
+  const now = 1_800_000_000_000;
+  // Filesystem mtimes have fractional milliseconds, unlike Date.now(). A clock rollback
+  // can put the journal further ahead too. Neither should delay default recovery.
+  fs.utimesSync(journal, now / 1000, (now + aheadMs) / 1000);
+  expect(fs.statSync(journal).mtimeMs).toBeGreaterThan(now);
+  vi.spyOn(Date, 'now').mockReturnValue(now);
+
+  const r = recoverKit(dir);
+  expect(r.version).toBe(pub.manifest.version);
+  expect(r.renamed.at(-1)).toBe('atlas-runner.mjs');
+  for (const f of KIT_FILES as string[]) expect(fs.readFileSync(path.join(dir, f), 'utf8')).toBe(`// ${f}, release 2\n`);
+  expect(localKitVersion(dir)).toBe(pub.manifest.version);
+  expect(fs.readdirSync(dir).filter((f) => f.endsWith('.new') || f.startsWith('kit.pending'))).toEqual([]);
+});
+
+test('an explicit recovery age limit leaves the kit untouched until the journal is old enough', async () => {
+  const dir = installed();
+  const pub = publish('2');
+  await crashAfter(4, dir, pub);
+  const writtenAt = 1_800_000_000_000;
+  const journal = path.join(dir, 'kit.pending');
+  fs.utimesSync(journal, writtenAt / 1000, writtenAt / 1000);
+  expect(fs.statSync(journal).mtimeMs).toBe(writtenAt);
+  const before = snapshot(dir);
+  const clock = vi.spyOn(Date, 'now');
+  for (const age of [-1, 0, 999]) {
+    clock.mockReturnValue(writtenAt + age);
+    expect(recoverKit(dir, { minAgeMs: 1000 })).toBeNull();
+    expect(snapshot(dir)).toEqual(before);
+  }
+  clock.mockReturnValue(writtenAt + 1000);
+  expect(recoverKit(dir, { minAgeMs: 1000 }).version).toBe(pub.manifest.version);
+  for (const f of KIT_FILES as string[]) expect(fs.readFileSync(path.join(dir, f), 'utf8')).toBe(`// ${f}, release 2\n`);
+  expect(localKitVersion(dir)).toBe(pub.manifest.version);
+  expect(fs.existsSync(journal)).toBe(false);
 });
 
 test('the runner repairs a half-swapped kit before loading the rest of it', async () => {
