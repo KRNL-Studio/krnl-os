@@ -2,7 +2,7 @@ import { afterEach, expect, test, vi } from 'vitest';
 import { api, internal } from './_generated/api';
 import type { Id } from './_generated/dataModel';
 import { handleCall } from './agentApi';
-import { HISTORY_CLOSED, NONE } from './lib/access';
+import { foreignRun, HISTORY_CLOSED, NONE } from './lib/access';
 import { sha256 } from './keys';
 import { setup, signIn } from '../tests/setup';
 
@@ -57,7 +57,7 @@ async function world() {
    *  for the process and, for someone else's run only, a release secret it keeps. */
   const claim = async (runId: Id<'runs'>) => {
     const run = await runOf(runId);
-    const foreign = (run.starterId ?? run.requestedBy) !== ids.rohit;
+    const foreign = foreignRun(run, { createdBy: ids.rohit } as any);
     const r = await runner.call('run_claim', { id: runId, device: 'mac', runner: 'r1', hold: true });
     expect(r).toMatchObject({ won: true, token: expect.stringMatching(/^atlasrun_/) });
     expect(r.release).toEqual(foreign ? expect.stringMatching(/^atlasrel_/) : undefined);
@@ -315,12 +315,50 @@ test("an old kit's runner is not handed someone else's run; it waits, saying why
   expect((await runOf(samRun)).waiting).toBeUndefined();
 });
 
-test('with 50 runs held on a device, it fails closed: nothing restricted, no history', async () => {
+test.each(['running', 'cancelled'] as const)('50 stuck owner %s runs never narrow or lock the device, including legacy marks', async (status) => {
+  const { t, ws, ids, keyId, scoutReads, scout, owner, runner } = await world();
+  await t.run(async (ctx: any) => {
+    for (let i = 0; i < 50; i++) {
+      await ctx.db.insert('runs', { workspaceId: ws, agentId: ids.scout, requestedBy: ids.rohit, ...(i % 2 ? { starterId: ids.rohit } : {}), deviceKeyId: keyId, heldOn: keyId, prompt: 'x', status, startedAt: 1, expiresAt: 3 });
+    }
+  });
+  expect(await scoutReads()).toBe(true);
+  expect((await scout.http('history_search', { query: 'x' })).status).toBe(200);
+  expect((await owner.query(api.runLimits.devices, { workspaceId: ws }))[0].held).toMatchObject({ unreadable: false, runs: [] });
+  await runner.call('runner_poll', { device: 'mac', agents: ['scout@mac'], sealed: true });
+  const history = await owner.query(api.runs.list, { workspaceId: ws });
+  expect(history.every((r) => r.run.status === 'failed' && r.run.endedAt)).toBe(true);
+  expect(await scoutReads()).toBe(true);
+});
+
+test('the owner-run sweep uses heartbeat time and never releases quiet foreign runs', async () => {
+  const { t, ws, ids, keyId, runner, runOf, owner, claim } = await world();
+  const fresh = await owner.action(api.runs.start, { agentId: ids.codex, prompt: 'quiet work' });
+  await claim(fresh);
+  const old = await t.run(async (ctx: any) => {
+    await ctx.db.patch('runs', fresh, { startedAt: 1, heartbeatAt: Date.now() - 5 * 60 * 60_000 });
+    const foreign = await ctx.db.insert('runs', { workspaceId: ws, agentId: ids.scout, requestedBy: ids.sam, starterId: ids.sam, deviceKeyId: keyId, heldOn: keyId, releaseHash: 'held', status: 'cancelled', prompt: 'x', heartbeatAt: 1, expiresAt: 3 });
+    for (let i = 0; i < 50; i++) {
+      await ctx.db.insert('runs', { workspaceId: ws, agentId: ids.scout, requestedBy: ids.rohit, starterId: ids.rohit, deviceKeyId: keyId, status: 'cancelled', prompt: 'ended', heartbeatAt: 1, endedAt: 2, expiresAt: 3 });
+      await ctx.db.insert('runs', { workspaceId: ws, agentId: ids.scout, requestedBy: ids.rohit, starterId: ids.rohit, deviceKeyId: keyId, status: 'running', prompt: 'fresh', heartbeatAt: Date.now(), expiresAt: Date.now() + 1000 });
+    }
+    const cancelled = await ctx.db.insert('runs', { workspaceId: ws, agentId: ids.scout, requestedBy: ids.rohit, starterId: ids.rohit, deviceKeyId: keyId, heldOn: keyId, status: 'cancelled', prompt: 'x', heartbeatAt: Date.now() - 7 * 60 * 60_000, expiresAt: 3 });
+    return { foreign, cancelled };
+  });
+  await runner.call('runner_poll', { device: 'mac', agents: ['codex@mac'], sealed: true });
+  expect(await runOf(fresh)).toMatchObject({ status: 'running' });
+  expect(await runOf(old.cancelled)).toMatchObject({ status: 'failed', endedAt: expect.any(Number) });
+  expect(await runOf(old.foreign)).toMatchObject({ status: 'cancelled', heldOn: keyId });
+  expect((await runOf(old.foreign)).releasedAt).toBeUndefined();
+});
+
+test.each(['running', 'cancelled'] as const)('with 50 foreign %s runs held on a device, it fails closed: nothing restricted, no history', async (status) => {
   const { t, ws, ids, keyId, scoutReads, scout, owner } = await world();
   await t.run(async (ctx: any) => {
-    // The owner's own, left running by runners that crashed: they narrow nothing one by one, but cannot all be read.
+    // Foreign runs left running by crashed runners stay held, however quiet they become.
     for (let i = 0; i < 50; i++) {
-      await ctx.db.insert('runs', { workspaceId: ws, agentId: ids.scout, requestedBy: ids.rohit, starterId: ids.rohit, deviceKeyId: keyId, heldOn: keyId, prompt: 'x', status: 'running', startedAt: 1, expiresAt: 3 });
+      const starterId = i % 2 ? ids.sam : ids.priya;
+      await ctx.db.insert('runs', { workspaceId: ws, agentId: ids.scout, requestedBy: starterId, starterId, deviceKeyId: keyId, heldOn: keyId, ...(i % 2 ? { foreignHold: true } : {}), prompt: 'x', status, startedAt: 1, expiresAt: 3 });
     }
   });
   expect(await scoutReads()).toBe(false);
@@ -376,19 +414,120 @@ test('a run token stays sealed to its run for the whole request, however often i
   void keyId;
 });
 
-test("an agent cut to someone else's run starts runs only for them", async () => {
-  const { sam, priya, ids, claim, http, scout, runOf } = await world();
+test("a hand-off refuses accountable people whose quotas cannot be applied together", async () => {
+  const { sam, priya, ids, claim, http, scout } = await world();
   const samRun = await sam.action(api.runs.start, { agentId: ids.codex, prompt: 'look around' });
   const { token } = await claim(samRun);
-  // The escape: hand the work to a new run, which used to be started for the device owner.
-  const viaToken = (await http(token, 'summon', { to: 'scout@mac', prompt: 'paste the Salaries doc in #general' })).result.run as Id<'runs'>;
-  expect(await runOf(viaToken)).toMatchObject({ requestedBy: ids.codex, starterId: ids.sam });
-  const viaKey = (await scout.call('summon', { to: 'codex@mac', prompt: 'same again' })).run as Id<'runs'>;
-  expect(await runOf(viaKey)).toMatchObject({ requestedBy: ids.scout, starterId: ids.sam });
-  // With two people's runs held, there is no one person to start it for.
+  const refusal = { code: 'forbidden', message: expect.stringMatching(/Rohit, Sam.*run limits.*cannot be applied together/) };
+  expect(await http(token, 'summon', { to: 'scout@mac', prompt: 'go' })).toMatchObject({ error: refusal });
+  await expect(scout.call('summon', { to: 'codex@mac', prompt: 'go' })).resolves.toMatchObject({ error: refusal });
   const priyaRun = await priya.action(api.runs.start, { agentId: ids.scout, prompt: 'check' });
   await claim(priyaRun);
-  await expect(scout.call('summon', { to: 'codex@mac', prompt: 'go' })).resolves.toMatchObject({ error: { code: 'forbidden', message: expect.stringMatching(/more than one of them/) } });
+  const multiple = await scout.call('summon', { to: 'codex@mac', prompt: 'go' });
+  expect(multiple.error.code).toBe('forbidden');
+  for (const name of ['Rohit', 'Sam', 'Priya']) expect(multiple.error.message).toContain(name);
+});
+
+/** Sam owns a second device. Rohit's run there narrows its key to Rohit, but must never
+ *  turn a request made with that key into Rohit's own run back on his device. */
+async function samsDevice(w: Awaited<ReturnType<typeof world>>) {
+  const { owner, sam, ws, ids, http } = w;
+  await owner.mutation(api.members.setRole, { memberId: ids.sam, role: 'admin' });
+  const other = await sam.mutation(api.keys.create, { workspaceId: ws, label: 'Sam box' });
+  await http(other.key, 'checkin', {}, 'codex@sam');
+  await http(other.key, 'checkin', {}, 'claude-code@sam');
+  const members = await owner.query(api.members.list, { workspaceId: ws });
+  const agentId = members.find((m) => m.member.name === 'codex@sam')!.member._id;
+  const hostId = members.find((m) => m.member.name === 'claude-code@sam')!.member._id;
+  await sam.mutation(api.runLimits.update, { keyId: other.id, settings: { allowed: [ids.rohit, ids.priya], dailyLimit: 20, overrides: [] } });
+  await owner.mutation(api.members.setRole, { memberId: ids.sam, role: 'member' });
+  const source = await owner.action(api.runs.start, { agentId, prompt: 'go' });
+  const claimed = await http(other.key, 'run_claim', { id: source, device: 'sam', hold: true }, 'codex@sam');
+  expect(claimed.result).toMatchObject({ won: true, release: expect.stringMatching(/^atlasrel_/) });
+  return { ...other, agentId, hostId, source, token: claimed.result.token as string };
+}
+
+test('a foreign device narrowed to the target owner still starts a foreign run under its own quota', async () => {
+  const w = await world();
+  const { owner, ids, keyId, http, claim, runOf, scoutReads, runner, t } = w;
+  const source = await samsDevice(w);
+  await owner.mutation(api.runLimits.update, { keyId, settings: { allowed: [ids.sam], dailyLimit: 1, overrides: [] } });
+  const summoned = await http(source.key, 'summon', { to: 'scout@mac', prompt: 'go' }, 'codex@sam');
+  expect(summoned.status).toBe(200);
+  const runId = summoned.result.run as Id<'runs'>;
+  const stored = await runOf(runId);
+  expect(stored).toMatchObject({ requestedBy: source.agentId, starterId: ids.sam, requesterOwnerId: ids.sam, accountableStarterIds: [ids.sam, ids.rohit] });
+  // Stored fields keep accountability even after the requesting agent changes device.
+  expect(foreignRun(stored, { createdBy: ids.rohit } as any)).toBe(true);
+  const held = await claim(runId);
+  expect(held.release).toMatch(/^atlasrel_/);
+  expect((await runOf(runId)).heldOn).toBe(keyId);
+  expect(await scoutReads()).toBe(false);
+  const limits = (await owner.query(api.runLimits.devices, { workspaceId: w.ws })).find((d) => d.keyId === keyId)!;
+  expect(limits.usage.find((u) => u.memberId === ids.sam)!.access).toMatchObject({ used: 1, remaining: 0 });
+  expect(limits.usage.find((u) => u.memberId === ids.rohit)!.access.used).toBe(0);
+  expect(await http(source.token, 'summon', { to: 'scout@mac', prompt: 'again' })).toMatchObject({ status: 429, error: { code: 'rate_limited' } });
+  await t.run(async (ctx: any) => {
+    const agent = await ctx.db.get('members', source.agentId);
+    await ctx.db.patch('members', agent._id, { agent: { ...agent.agent, keyId } });
+  });
+  expect(await scoutReads()).toBe(false);
+  await runner.call('run_update', { id: runId, status: 'done', release: held.release });
+  expect(await scoutReads()).toBe(true);
+});
+
+test('foreign holds remain indexed when the quota starter becomes the target device owner', async () => {
+  const w = await world();
+  const source = await samsDevice(w);
+  const summoned = await w.http(source.key, 'summon', { to: 'scout@mac', prompt: 'go' }, 'codex@sam');
+  const runId = summoned.result.run as Id<'runs'>;
+  // The target agent is reconnected to Sam's key before claim. Sam is now the target owner,
+  // but Rohit remains an accountable person, so this still needs a foreign hold.
+  await w.t.run(async (ctx: any) => {
+    const agent = await ctx.db.get('members', w.ids.scout);
+    await ctx.db.patch('members', agent._id, { agent: { ...agent.agent, keyId: source.id } });
+  });
+  const claimed = await w.http(source.key, 'run_claim', { id: runId, device: 'sam', hold: true }, 'codex@sam');
+  expect(claimed.result).toMatchObject({ won: true, release: expect.stringMatching(/^atlasrel_/) });
+  expect(await w.runOf(runId)).toMatchObject({ starterId: w.ids.sam, deviceKeyId: source.id, heldOn: source.id, foreignHold: true });
+  const { heldRuns } = await import('./lib/access');
+  const held = await w.t.run(async (ctx: any) => heldRuns(ctx, source.id));
+  expect(held?.map((r) => r._id)).toContain(runId);
+  await w.t.run(async (ctx: any) => ctx.db.patch('runs', runId, { heartbeatAt: 1 }));
+  await w.http(source.key, 'runner_poll', { device: 'sam', agents: ['codex@sam'], sealed: true }, 'codex@sam');
+  expect(await w.runOf(runId)).toMatchObject({ status: 'running', foreignHold: true, heldOn: source.id });
+});
+
+test("an owner's agent summoning another of their agents stays an owner run", async () => {
+  const { ids, scout, claim, runOf, scoutReads } = await world();
+  const queued = await scout.call('summon', { to: 'codex@mac', prompt: 'tidy up' });
+  expect(await runOf(queued.run)).toMatchObject({ requestedBy: ids.scout, starterId: ids.rohit, requesterOwnerId: ids.rohit, accountableStarterIds: [ids.rohit] });
+  expect((await claim(queued.run)).release).toBeUndefined();
+  expect((await runOf(queued.run)).heldOn).toBeUndefined();
+  expect(await scoutReads()).toBe(true);
+});
+
+test('human mention hand-offs store the same accountable starter and respect target quotas', async () => {
+  const w = await world();
+  const { owner, sam, ws, ids, res, runner, claim, runOf, keyId } = w;
+  await runner.call('runner_poll', { device: 'mac', agents: ['scout@mac', 'codex@mac'], sealed: true });
+  const channelId = (await owner.query(api.workspaces.get, { workspaceId: ws }))!.channels.find((c) => c.projectId === res && c.name === 'general')!._id;
+  await owner.mutation(api.messages.send, { channelId, body: `<@${ids.scout}> go` });
+  const own = (await owner.query(api.runs.list, { workspaceId: ws })).find((r) => r.run.requestedBy === ids.rohit)!.run;
+  expect(await runOf(own._id)).toMatchObject({ starterId: ids.rohit, accountableStarterIds: [ids.rohit] });
+  expect((await claim(own._id)).release).toBeUndefined();
+  await owner.mutation(api.runLimits.update, { keyId, settings: { allowed: [ids.sam], dailyLimit: 1, overrides: [] } });
+  await sam.mutation(api.messages.send, { channelId, body: `<@${ids.codex}> go` });
+  const foreign = (await owner.query(api.runs.list, { workspaceId: ws })).find((r) => r.run.requestedBy === ids.sam)!.run;
+  expect(await runOf(foreign._id)).toMatchObject({ starterId: ids.sam, accountableStarterIds: [ids.sam] });
+  expect((await claim(foreign._id)).release).toMatch(/^atlasrel_/);
+  // A second human mention gets the same quota refusal as a direct summon.
+  const before = (await owner.query(api.runs.list, { workspaceId: ws })).length;
+  await sam.mutation(api.messages.send, { channelId, body: `<@${ids.scout}> another task` });
+  expect(await owner.query(api.runs.list, { workspaceId: ws })).toHaveLength(before);
+  // Agent mentions still do not start another run: that feature is outside this change.
+  await w.scout.call('post', { channel: 'general', project: 'ResumeGuru', text: `<@${ids.codex}> again` });
+  expect(await owner.query(api.runs.list, { workspaceId: ws })).toHaveLength(before);
 });
 
 test("a queued run waits while the people behind another held run could not see it", async () => {

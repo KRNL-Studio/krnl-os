@@ -234,6 +234,7 @@ test.skipIf(!scopes)('[systemd] what a held run leaves going is killed after the
   const pid = leftPid(dir);
   expect(alive(pid)).toBe(false);
   expect(fs.existsSync(path.join(dir, 'left.done'))).toBe(false);
+  expect(reports(hub.calls)[0].args.release).toBeUndefined();
   expect(reports(hub.calls).at(-1)!.args).toMatchObject({ id, status: 'done', release: 'atlasrel_the-release' });
 });
 

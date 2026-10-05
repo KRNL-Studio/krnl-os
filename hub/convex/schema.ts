@@ -294,7 +294,9 @@ export default defineSchema({
     workspaceId: v.id('workspaces'),
     agentId: v.id('members'),
     requestedBy: v.id('members'),
-    starterId: v.optional(v.id('members')), // the human spending the device owner's subscription
+    starterId: v.optional(v.id('members')), // quota starter: the requesting human or requesting agent's device owner
+    requesterOwnerId: v.optional(v.id('members')), // requesting agent's device owner, fixed when queued
+    accountableStarterIds: v.optional(v.array(v.id('members'))), // all people behind the request, including its device owner and narrowing
     deviceKeyId: v.optional(v.id('apiKeys')),
     prompt: v.string(),
     projectId: v.optional(v.id('projects')),
@@ -309,7 +311,8 @@ export default defineSchema({
     tokenHash: v.optional(v.string()), // sha-256 of the run's own token, handed to its process instead of the device key
     releaseHash: v.optional(v.string()), // sha-256 of the secret only the runner holds: its last report lets go of the run
     releasedAt: v.optional(v.number()), // when it was let go of (by its runner once all it started is gone, or by the device owner); until then it narrows its device
-    heldOn: v.optional(v.id('apiKeys')), // the device it holds, from its claim until it is let go of (lib/access.ts heldRuns)
+    heldOn: v.optional(v.id('apiKeys')), // foreign runs only: the device it holds, from its claim until it is let go of (lib/access.ts heldRuns)
+    foreignHold: v.optional(v.boolean()), // stored at claim: indexes every new foreign hold, even if its quota starter owns the target
     waiting: v.optional(v.string()), // why a queued run is not handed to its device yet
     endedAt: v.optional(v.number()),
     exit: v.optional(v.number()),
@@ -324,7 +327,11 @@ export default defineSchema({
     // The runs a device is held to (lib/access.ts heldRuns): marked from their claim, and running ones
     // claimed before the mark existed.
     .index('by_heldOn', ['heldOn'])
+    .index('by_heldOn_and_foreignHold', ['heldOn', 'foreignHold'])
+    .index('by_heldOn_and_starterId', ['heldOn', 'starterId'])
     .index('by_deviceKeyId_and_status', ['deviceKeyId', 'status'])
+    .index('by_deviceKeyId_and_status_and_starterId', ['deviceKeyId', 'status', 'starterId'])
+    .index('by_deviceKeyId_and_status_and_starterId_and_heartbeatAt', ['deviceKeyId', 'status', 'starterId', 'heartbeatAt'])
     .index('by_tokenHash', ['tokenHash'])
     .index('by_issueId', ['issueId']),
 
