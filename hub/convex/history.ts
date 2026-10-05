@@ -10,7 +10,7 @@ import { paginationOptsValidator } from 'convex/server';
 import { internalMutation, mutation, query } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
-import { fail, requireUser } from './lib/access';
+import { fail, foreignStarters, HISTORY_CLOSED, requireUser } from './lib/access';
 import { internal } from './_generated/api';
 import { limiter } from './agentLimits';
 import { keyFor } from './keys';
@@ -116,6 +116,7 @@ export const ingestWithKey = internalMutation({
   handler: async (ctx, { tokenHash, sessions }) => {
     const key = await keyFor(ctx, tokenHash);
     if (!key) fail('unauthorized', 'That key is not valid');
+    if ((await foreignStarters(ctx, key)).length) fail('forbidden', HISTORY_CLOSED);
     const { ok, retryAfter } = await limiter.limit(ctx, 'historyIngest', { key: tokenHash });
     if (!ok) fail('rate_limited', `Too many history uploads; try again in ${Math.ceil((retryAfter ?? 1000) / 1000)}s`);
     return ingest(ctx, await keyOwner(ctx, key), sessions);
@@ -291,6 +292,7 @@ export const labelOp = internalMutation({
   handler: async (ctx, a) => {
     const key = await keyFor(ctx, a.tokenHash);
     if (!key) fail('unauthorized', 'That key is not valid');
+    if ((await foreignStarters(ctx, key)).length) fail('forbidden', HISTORY_CLOSED);
     const userId = await keyOwner(ctx, key);
     const limit = Math.min(a.limit ?? 20, 40);
     if (a.op === 'pending_write') return await pendingWrite(ctx, userId, limit, a.idleMs);

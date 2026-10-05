@@ -23,6 +23,9 @@ jobs:
           --health-cmd "pg_isready -U postgres" --health-interval 2s --health-timeout 5s --health-retries 20
     env:
       ATLAS_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:54329/postgres
+      # The runner's systemd scope tests run here (the runner user has a systemd user manager); this
+      # makes a run where they would be skipped fail instead.
+      ATLAS_REQUIRE_SCOPES: '1'
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4

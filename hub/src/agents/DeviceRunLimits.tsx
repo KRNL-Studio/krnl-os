@@ -1,7 +1,8 @@
-import { useState } from 'react';
+import { Fragment, useState } from 'react';
 import { useMutation } from 'convex/react';
 import type { FunctionReturnType } from 'convex/server';
 import { toast } from 'sonner';
+import { formatDistanceToNowStrict } from 'date-fns';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
@@ -26,7 +27,54 @@ export function DeviceRunLimits({ device, members }: { device: Device; members: 
       <p className="mt-1">{device.access.reason ?? 'You may start runs on this device where you have agent access.'}</p>
     </div>;
   }
-  return <OwnerLimits key={JSON.stringify(device.settings)} device={device} people={members.filter((m) => m.member.kind === 'human' && m.member._id !== w.me._id)} />;
+  return <>
+    <HeldRuns device={device} />
+    <OwnerLimits key={JSON.stringify(device.settings)} device={device} people={members.filter((m) => m.member.kind === 'human' && m.member._id !== w.me._id)} />
+  </>;
+}
+
+const RELEASE_WARNING = 'Only release if no run is still going on this device. Releasing tells Atlas that nothing this run started is left running there, and lifts the limits it puts on the device.';
+
+/** Why the device is narrowed: someone else's runs it is held to, and runs whose runner has gone quiet. */
+function HeldRuns({ device }: { device: Device }) {
+  const release = useMutation(api.runs.release);
+  const releaseAll = useMutation(api.runs.releaseDevice);
+  const held = device.held;
+  if (!held || (!held.unreadable && held.runs.length === 0)) return null;
+  const ask = (what: string) => confirm(`Release ${what}?\n\n${RELEASE_WARNING}`);
+  return <div className="space-y-2 border-t border-border/70 px-3 py-3 text-xs">
+    <p className="text-sm font-medium">Held to runs</p>
+    <p className="text-muted-foreground">While someone else's run is held here, every agent on {device.label}, your own sessions too, reaches only what that person can, and your history is closed. A run is let go of once everything it started has ended. If its runner was stopped or killed, it stays until you release it.</p>
+    <p className="text-muted-foreground">Only release a run once nothing it started is still going on this device.</p>
+    {held.unreadable && <p className="text-destructive">More runs are held here than Atlas reads at once, so this device reaches nothing restricted until they are released.</p>}
+    <ul className="space-y-1">
+      {held.runs.map((r) => <li key={r.runId} className="flex items-center gap-2 rounded-md border p-2">
+        <span className="min-w-0 flex-1">
+          <span className="block truncate font-medium">{r.agent}</span>
+          <span className="block text-muted-foreground">
+            <Facts items={[
+              `started by ${r.foreign ? r.startedBy : 'you'}`,
+              r.status,
+              r.quiet && `runner quiet since ${formatDistanceToNowStrict(r.heardAt, { addSuffix: true })}`,
+              r.foreign && 'narrows this device',
+            ]} />
+          </span>
+        </span>
+        <Button type="button" variant="outline" size="sm" onClick={() => {
+          if (ask(`${r.agent}'s run, started by ${r.startedBy}`)) void release({ runId: r.runId }).then(() => toast.success('Run released'), (e) => toast.error(errorText(e)));
+        }}>Release</Button>
+      </li>)}
+    </ul>
+    {(held.unreadable || held.runs.length > 1) && <Button type="button" variant="outline" size="sm" onClick={() => {
+      if (ask(`every run held on ${device.label}`)) void releaseAll({ keyId: device.keyId }).then((n) => toast.success(`${n} ${n === 1 ? 'run' : 'runs'} released`), (e) => toast.error(errorText(e)));
+    }}>Release all</Button>}
+  </div>;
+}
+
+/** Short facts joined by middle dots, each kept whole, so a line never starts with a dot. */
+function Facts({ items }: { items: (string | false)[] }) {
+  const shown = items.filter((x): x is string => !!x);
+  return <>{shown.map((x, i) => <Fragment key={x}>{i > 0 && ' '}<span className="whitespace-nowrap">{x}{i < shown.length - 1 && ' ·'}</span></Fragment>)}</>;
 }
 
 function OwnerLimits({ device, people }: { device: Device; people: Member[] }) {
@@ -62,7 +110,7 @@ function OwnerLimits({ device, people }: { device: Device; people: Member[] }) {
       </label>
       <fieldset className="space-y-2">
         <legend className="mb-2 text-xs font-medium">Allow people</legend>
-        <p className="mb-2 text-xs text-muted-foreground">For now, a run someone starts here can still reach restricted folders your agents can see. Keep restricted work away from devices you open to others until runs get their own access.</p>
+        <p className="mb-2 text-xs text-muted-foreground">Allowing someone here means trusting them with this device. Their runs work as your user account: Atlas limits what a run reaches through Atlas, but a run with a shell can read your files, this device's Atlas key and your browser's sign-ins. Only allow people you would hand this machine to.</p>
         {people.length === 0 && <p className="text-xs text-muted-foreground">Invite people to this workspace to allow them here.</p>}
         {people.map(({ member: person }) => {
           const checked = allowed.includes(person._id);

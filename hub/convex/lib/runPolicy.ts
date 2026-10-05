@@ -16,9 +16,23 @@ export const accessOut = v.object({
   resetsAt: v.optional(v.number()),
 });
 
+const MEMO = new WeakMap<object, Map<string, Promise<unknown>>>();
+
+/** Load something once per request: the same key in the same function call is read once. */
+export function perRequest<T>(ctx: Ctx, key: string, load: () => Promise<T>): Promise<T> {
+  let memo = MEMO.get(ctx.db);
+  if (!memo) MEMO.set(ctx.db, (memo = new Map()));
+  if (!memo.has(key)) memo.set(key, load());
+  return memo.get(key) as Promise<T>;
+}
+
 /** Named agents run on their host's key. A name, createdBy or reported device
  *  string cannot establish ownership. Disconnected and malformed agents fail closed. */
-export async function deviceFor(ctx: Ctx, agent: Doc<'members'>) {
+export function deviceFor(ctx: Ctx, agent: Doc<'members'>) {
+  return perRequest(ctx, `device:${agent._id}:${agent.removed}:${agent.agent?.keyId}:${agent.agent?.hostId}`, () => findDevice(ctx, agent));
+}
+
+async function findDevice(ctx: Ctx, agent: Doc<'members'>) {
   if (agent.kind !== 'agent' || agent.removed) return null;
   const host = agent.agent?.hostId ? await ctx.db.get('members', agent.agent.hostId) : agent;
   if (!host || host.kind !== 'agent' || host.removed || host.workspaceId !== agent.workspaceId || host.agent?.hostId) return null;
@@ -27,10 +41,6 @@ export async function deviceFor(ctx: Ctx, agent: Doc<'members'>) {
   const owner = await ctx.db.get('members', key.createdBy);
   if (!owner || owner.kind !== 'human' || owner.removed || owner.workspaceId !== agent.workspaceId) return null;
   return { key, owner };
-}
-
-export async function starterFor(ctx: Ctx, by: Doc<'members'>) {
-  return by.kind === 'human' && !by.removed ? by : (await deviceFor(ctx, by))?.owner ?? null;
 }
 
 export async function deviceAccess(ctx: Ctx, key: Doc<'apiKeys'>, owner: Doc<'members'>, starter: Doc<'members'>) {

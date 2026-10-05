@@ -11,12 +11,15 @@ export async function sha256(text: string) {
   return [...bytes].map((b) => b.toString(16).padStart(2, '0')).join('');
 }
 
-function newKey() {
+/** 32 random bytes, URL-safe, after a prefix that says what it is. */
+export function newSecret(prefix: string) {
   const bytes = new Uint8Array(32);
   crypto.getRandomValues(bytes);
-  let b64 = btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-  return 'atlas_' + b64;
+  const b64 = btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  return prefix + b64;
 }
+
+const newKey = () => newSecret('atlas_');
 
 const limiter = new RateLimiter(components.rateLimiter, {
   redeemPairing: { kind: 'token bucket', rate: 20, period: MINUTE, capacity: 20 },

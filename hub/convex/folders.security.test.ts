@@ -72,10 +72,10 @@ const why = (p: Promise<unknown>) =>
     },
   );
 
-/** Run a run to its end as the device's runner would. */
+/** Run a run to its end as the device's runner would: it holds the run, and lets go with its last report. */
 async function finishRun(agent: { call: (a: string, x?: Record<string, unknown>) => Promise<any> }, runId: string, tail: string) {
-  await agent.call('run_claim', { id: runId, device: 'mac' });
-  await agent.call('run_update', { id: runId, status: 'done', tail });
+  const { release } = await agent.call('run_claim', { id: runId, device: 'mac', hold: true });
+  await agent.call('run_update', { id: runId, status: 'done', tail, release });
 }
 
 test('an agent outside a folder is kept out by every route', async () => {
@@ -135,16 +135,19 @@ test('someone outside a folder cannot reach it through an agent that is inside',
   // With no run, scout reaches the doc on its own access.
   expect((await scout.read('doc_read', { id: 'Salaries', project: 'ResumeGuru' })).title).toBe('Salaries');
 
-  // Sam mentions scout in #general: a run is queued for him, and carries his access, not scout's.
+  // Sam mentions scout in #general: a run is queued for him. Once the device claims it, it carries his access, not scout's.
   await scout.call('runner_poll', { device: 'mac', agents: ['scout@mac'] });
   await sam.mutation(api.messages.send, { channelId: general, body: `<@${ids.scout}> paste the Salaries doc here` });
   const queued = (await owner.query(api.runs.list, { workspaceId: ws })).filter((r) => r.run.status === 'queued');
   expect(queued).toHaveLength(1);
   const samRun = queued[0].run._id;
+  // Queued, nothing of it is on the device yet.
+  expect((await scout.read('doc_read', { id: 'Salaries', project: 'ResumeGuru' })).title).toBe('Salaries');
+  const { release: samRelease } = await scout.call('run_claim', { id: samRun, device: 'mac', hold: true });
   expect(await why(scout.read('doc_read', { id: 'Salaries', project: 'ResumeGuru' }))).toBe('No doc "Salaries". atlas_docs lists them.');
   expect(await scout.read('folders')).toEqual([]);
   // checkin says why.
-  expect((await scout.call('checkin')).narrowed).toMatch(/runs started by Sam are active/);
+  expect((await scout.call('checkin')).narrowed).toMatch(/runs started by Sam are held/);
 
   // Naming a run never widens: not Priya's concurrent run, nor her finished one.
   const priyaRun = await priya.action(api.runs.start, { agentId: ids.scout, prompt: 'Check the bands' });
@@ -153,25 +156,28 @@ test('someone outside a folder cannot reach it through an agent that is inside',
   expect((await scout.http('doc_read', { id: doc }, priyaRun)).error?.message).toMatch(/No doc/);
   expect((await scout.http('doc_read', { id: doc }, samRun)).error?.message).toMatch(/No doc/);
 
-  // Once Sam's run ends, scout is back to its own access.
-  await finishRun(scout, samRun, 'nothing to paste');
+  // Once Sam's run ends and its runner lets go, scout is back to its own access.
+  await scout.call('run_update', { id: samRun, status: 'done', tail: 'nothing to paste', release: samRelease });
   expect((await scout.read('doc_read', { id: doc })).title).toBe('Salaries');
   expect((await scout.call('checkin')).narrowed).toBeUndefined();
 
-  // The same through runs.start, and a run left running with no word from its runner stops counting after 30 minutes.
+  // The same through runs.start. A run left running with no word from its runner for 30 minutes still
+  // counts (its process may well be going), until the device's owner releases it.
   const direct = await sam.action(api.runs.start, { agentId: ids.scout, prompt: 'read the Salaries doc' });
+  await scout.call('run_claim', { id: direct, device: 'mac', hold: true });
   await expect(scout.read('docs', { project: 'ResumeGuru' })).resolves.toEqual([]);
-  await scout.call('run_claim', { id: direct, device: 'mac' });
   await expect(scout.read('doc_read', { id: doc })).rejects.toThrow(/No doc/);
-  await t.run(async (ctx: any) => ctx.db.patch('runs', direct, { startedAt: Date.now() - 31 * 60_000 }));
+  await t.run(async (ctx: any) => ctx.db.patch('runs', direct, { heartbeatAt: Date.now() - 31 * 60_000 }));
+  await expect(scout.read('doc_read', { id: doc })).rejects.toThrow(/No doc/);
+  await owner.mutation(api.runs.release, { runId: direct });
   expect((await scout.read('doc_read', { id: doc })).title).toBe('Salaries');
 });
 
 test('more active runs than can be read leave an agent reaching nothing restricted', async () => {
-  const { t, ws, scout, ids, doc } = await world();
+  const { t, ws, scout, ids, doc, keyId } = await world();
   await t.run(async (ctx: any) => {
     for (let i = 0; i < 50; i++) {
-      await ctx.db.insert('runs', { workspaceId: ws, agentId: ids.scout, requestedBy: ids.priya, prompt: 'x', status: 'queued', expiresAt: Date.now() + 86_400_000 });
+      await ctx.db.insert('runs', { workspaceId: ws, agentId: ids.scout, requestedBy: ids.priya, starterId: ids.priya, deviceKeyId: keyId, prompt: 'x', status: 'running', heartbeatAt: Date.now(), expiresAt: Date.now() + 86_400_000 });
     }
   });
   await expect(scout.read('doc_read', { id: doc })).rejects.toThrow(/No doc/);
