@@ -100,7 +100,7 @@ test("with the device key, every agent on the device is cut to the starters of s
   // The escape: the run reads the device key from ~/.atlas/agent.json and calls as scout, which has no run.
   expect(await scoutReads()).toBe(false);
   expect(await scout.read('folders')).toEqual([]);
-  expect((await scout.call('checkin')).narrowed).toBe('While runs started by Sam are active on this device, you reach only what they can too.');
+  expect((await scout.call('checkin')).narrowed).toBe('While runs started by Sam are held on this device, you reach only what they can too.');
   // Rohit's own sessions on the device are narrowed alike, and lifted when the runner lets go of the run.
   await runner.call('run_update', { id: samRun, status: 'done', exit: 0, release });
   expect(await scoutReads()).toBe(true);
@@ -146,7 +146,7 @@ test('a run that ends itself with the device key keeps its device narrowed until
   // A report without the release secret, or with a wrong one, does not let go.
   await codex.call('run_update', { id: samRun, status: 'done', release: 'atlasrel_guess' });
   expect(await scoutReads()).toBe(false);
-  // While the process lives, the runner's heartbeats keep the run held well past 30 minutes.
+  // Well past 30 minutes, heartbeats or not, the run is held.
   for (let m = 4; m <= 40; m += 4) {
     vi.mocked(Date.now).mockReturnValue(now + m * 60_000);
     await runner.call('run_update', { id: samRun });
@@ -184,7 +184,7 @@ test('history stays closed to runs, over raw HTTP too', async () => {
   expect((await history(key, 'pending_write')).status).toBe(200);
 });
 
-test('a quiet run stays narrowed on heartbeats; its token stops when it goes stale or ends', async () => {
+test('a quiet run keeps its token on heartbeats; its token stops when it ends', async () => {
   const { sam, ids, claim, http, scoutReads, runner } = await world();
   const now = Date.now();
   vi.spyOn(Date, 'now').mockReturnValue(now);
@@ -197,18 +197,172 @@ test('a quiet run stays narrowed on heartbeats; its token stops when it goes sta
   }
   expect(await scoutReads()).toBe(false);
   expect((await http(token, 'checkin')).status).toBe(200);
-  // The runner goes silent (it crashed): 30 minutes on, the run stops counting and its token stops working.
-  vi.mocked(Date.now).mockReturnValue(now + 91 * 60_000);
-  expect(await scoutReads()).toBe(true);
-  expect(await http(token, 'checkin')).toMatchObject({ status: 401, error: { message: 'This run has ended; its token no longer works' } });
-  // Heard from again, it counts again.
-  await runner.call('run_update', { id: quiet });
-  expect(await scoutReads()).toBe(false);
-  expect((await http(token, 'checkin')).status).toBe(200);
   // Ended, its token is refused for good.
   await runner.call('run_update', { id: quiet, status: 'done', release });
   expect((await http(token, 'checkin')).status).toBe(401);
   expect(await scoutReads()).toBe(true);
+});
+
+test('a stopped runner (kill -STOP): its run keeps the device narrowed, but its token dies', async () => {
+  const { sam, ids, claim, http, scoutReads, scout, runner, owner, runOf } = await world();
+  const now = Date.now();
+  vi.spyOn(Date, 'now').mockReturnValue(now);
+  const samRun = await sam.action(api.runs.start, { agentId: ids.codex, prompt: 'kill -STOP $PPID' });
+  const { token, release } = await claim(samRun);
+  // The escape: the run stops its runner, so no heartbeat comes, and waits out the 30 minutes.
+  vi.mocked(Date.now).mockReturnValue(now + 31 * 60_000);
+  expect(await http(token, 'checkin')).toMatchObject({ status: 401, error: { message: 'This run has ended; its token no longer works' } });
+  // The process is still going and can read the device key, so the device stays narrowed, hours on.
+  vi.mocked(Date.now).mockReturnValue(now + 6 * 3_600_000);
+  expect(await scoutReads()).toBe(false);
+  expect((await scout.call('checkin')).narrowed).toMatch(/Sam/);
+  expect((await scout.http('history_search', { query: 'x' })).status).toBe(403);
+  // The owner sees why, on the Agents page.
+  const device = (await owner.query(api.runLimits.devices, { workspaceId: (await runOf(samRun)).workspaceId }))[0];
+  expect(device.held).toMatchObject({ unreadable: false, runs: [{ runId: samRun, agent: 'codex@mac', startedBy: 'Sam', status: 'running', foreign: true, quiet: true }] });
+  // Heard from again (the runner was continued), the token works again; the release secret lets go.
+  await runner.call('run_update', { id: samRun });
+  expect((await http(token, 'checkin')).status).toBe(200);
+  await runner.call('run_update', { id: samRun, status: 'done', release });
+  expect(await scoutReads()).toBe(true);
+});
+
+test("an ended run that is still held keeps the device narrowed when it goes quiet, until the release secret or the owner's Release", async () => {
+  const { t, sam, priya, ids, claim, scoutReads, codex, runner, owner, ws, runOf, keyId } = await world();
+  const now = Date.now();
+  vi.spyOn(Date, 'now').mockReturnValue(now);
+  // The process ends its own run with the device key; then the runner is killed and never lets go.
+  const first = await sam.action(api.runs.start, { agentId: ids.codex, prompt: 'one' });
+  const { release } = await claim(first);
+  await codex.call('run_update', { id: first, status: 'done', exit: 0 });
+  vi.mocked(Date.now).mockReturnValue(now + 24 * 3_600_000);
+  expect(await scoutReads()).toBe(false);
+  // The release secret still lets go, a day on.
+  await runner.call('run_update', { id: first, status: 'done', release });
+  expect(await scoutReads()).toBe(true);
+
+  const second = await sam.action(api.runs.start, { agentId: ids.codex, prompt: 'two' });
+  await claim(second);
+  await codex.call('run_update', { id: second, status: 'done', exit: 0 });
+  vi.mocked(Date.now).mockReturnValue(now + 48 * 3_600_000);
+  expect(await scoutReads()).toBe(false);
+  expect((await owner.query(api.runLimits.devices, { workspaceId: ws }))[0].held!.runs).toMatchObject([{ runId: second, status: 'done', quiet: true }]);
+  // Only the device's owner, signed in, can release it: not someone else, not the device key.
+  await expect(sam.mutation(api.runs.release, { runId: second })).rejects.toThrow(/Only the person who owns this device/);
+  await expect(priya.mutation(api.runs.releaseDevice, { keyId })).rejects.toThrow(/Only the person who owns this device/);
+  expect((await codex.http('release', { id: second })).status).toBe(400);
+  expect((await sam.query(api.runLimits.devices, { workspaceId: ws }))[0].held).toBeUndefined();
+  await owner.mutation(api.runs.release, { runId: second });
+  expect(await scoutReads()).toBe(true);
+  expect(await runOf(second)).toMatchObject({ status: 'done', releasedAt: expect.any(Number) });
+  expect((await owner.query(api.runLimits.devices, { workspaceId: ws }))[0].held!.runs).toEqual([]);
+  void t;
+});
+
+test("the owner's Release on a run still going cancels it, so a runner that is there stops it", async () => {
+  const { sam, ids, claim, scoutReads, runner, owner, runOf, http } = await world();
+  const samRun = await sam.action(api.runs.start, { agentId: ids.codex, prompt: 'go' });
+  const { token } = await claim(samRun);
+  await owner.mutation(api.runs.release, { runId: samRun });
+  expect(await scoutReads()).toBe(true);
+  expect((await runOf(samRun)).status).toBe('cancelled');
+  expect((await http(token, 'checkin')).status).toBe(401);
+  expect((await runner.call('runner_poll', { device: 'mac', agents: ['codex@mac'], sealed: true })).cancelled).toEqual([samRun]);
+});
+
+test('a run in flight at the deploy (claimed with no heartbeat or hold) narrows its device until it ends', async () => {
+  const { t, sam, ids, scoutReads, runner, runOf, owner } = await world();
+  const samRun = await sam.action(api.runs.start, { agentId: ids.codex, prompt: 'claimed by the old hub' });
+  // What the hub before sealed runs left on a claimed run: running, a device, nothing else.
+  await t.run(async (ctx: any) => ctx.db.patch('runs', samRun, { status: 'running', device: 'mac', startedAt: Date.now() - 3_600_000 }));
+  expect((await runOf(samRun)).heartbeatAt).toBeUndefined();
+  expect(await scoutReads()).toBe(false);
+  // Cancelled, it is marked as held, and still narrows until its runner reports the end.
+  await sam.mutation(api.runs.cancel, { runId: samRun });
+  expect(await scoutReads()).toBe(false);
+  await runner.call('run_update', { id: samRun, status: 'cancelled' });
+  expect(await scoutReads()).toBe(true);
+  expect((await runOf(samRun)).heldOn).toBeUndefined();
+  void owner;
+});
+
+test("an old kit's runner is not handed someone else's run; it waits, saying why, and the owner's runs still go", async () => {
+  const { sam, owner, ids, runner, runOf, claim } = await world();
+  const old = { device: 'mac', agents: ['claude-code@mac', 'scout@mac', 'codex@mac'] };
+  const samRun = await sam.action(api.runs.start, { agentId: ids.codex, prompt: 'look around' });
+  const mine = await owner.action(api.runs.start, { agentId: ids.scout, prompt: 'tidy up' });
+  // An old runner polls with no `sealed` and claims with no `hold`.
+  expect((await runner.call('runner_poll', old)).runs.map((r: { id: string }) => r.id)).toEqual([mine]);
+  expect(await runner.call('run_claim', { id: samRun, device: 'mac', runner: 'old' })).toEqual({ won: false, status: 'queued' });
+  expect(await runOf(samRun)).toMatchObject({ status: 'queued', waiting: "Waiting for this device's kit to update: its runner is older than sealed runs." });
+  expect((await sam.query(api.runs.list, { workspaceId: (await runOf(samRun)).workspaceId })).find((r) => r.run._id === samRun)!.run.waiting).toMatch(/kit to update/);
+  expect(await runner.call('run_claim', { id: mine, device: 'mac', runner: 'old' })).toMatchObject({ won: true });
+  await runner.call('run_update', { id: mine, status: 'done' });
+  // Once the kit is updated, it goes, and the reason is gone.
+  expect((await runner.call('runner_poll', { ...old, sealed: true })).runs.map((r: { id: string }) => r.id)).toEqual([samRun]);
+  await claim(samRun);
+  expect((await runOf(samRun)).waiting).toBeUndefined();
+});
+
+test('with 50 runs held on a device, it fails closed: nothing restricted, no history', async () => {
+  const { t, ws, ids, keyId, scoutReads, scout, owner } = await world();
+  await t.run(async (ctx: any) => {
+    // The owner's own, ended but never let go of: they narrow nothing one by one, but cannot all be read.
+    for (let i = 0; i < 50; i++) {
+      await ctx.db.insert('runs', { workspaceId: ws, agentId: ids.scout, requestedBy: ids.rohit, starterId: ids.rohit, deviceKeyId: keyId, heldOn: keyId, releaseHash: 'x', prompt: 'x', status: 'done', startedAt: 1, endedAt: 2, expiresAt: 3 });
+    }
+  });
+  expect(await scoutReads()).toBe(false);
+  expect((await scout.http('history_search', { query: 'x' })).status).toBe(403);
+  expect((await owner.query(api.runLimits.devices, { workspaceId: ws }))[0].held).toMatchObject({ unreadable: true });
+  // Release all lets go of them a batch at a time.
+  expect(await owner.mutation(api.runs.releaseDevice, { keyId })).toBe(50);
+  expect(await scoutReads()).toBe(true);
+});
+
+test('a run token works only on the device that claimed it, and not once its key is revoked', async () => {
+  const { t, owner, sam, ws, ids, claim, http, keyId, doc } = await world();
+  // Another device, Sam's, with an agent of its own.
+  await owner.mutation(api.members.setRole, { memberId: ids.sam, role: 'admin' });
+  const other = await sam.mutation(api.keys.create, { workspaceId: ws, label: 'Sam box' });
+  await http(other.key, 'checkin', {}, 'codex@sam');
+  const samRun = await sam.action(api.runs.start, { agentId: ids.codex, prompt: 'go' });
+  const { token } = await claim(samRun);
+  // Naming an agent on another device is refused like any other name.
+  expect(await http(token, 'checkin', {}, 'codex@sam')).toMatchObject({ status: 403, error: { message: 'This run is codex@mac; it cannot act as codex@sam' } });
+  // codex@mac moves to another key (the device is paired again): the token was for the old one.
+  await t.run(async (ctx: any) => {
+    const m = await ctx.db.get('members', ids.codex);
+    await ctx.db.patch('members', ids.codex, { agent: { ...m.agent, keyId: other.id } });
+  });
+  expect(await http(token, 'doc_read', { id: doc })).toMatchObject({ status: 401, error: { message: 'This run has ended; its token no longer works' } });
+  await t.run(async (ctx: any) => {
+    const m = await ctx.db.get('members', ids.codex);
+    await ctx.db.patch('members', ids.codex, { agent: { ...m.agent, keyId } });
+  });
+  expect((await http(token, 'checkin')).status).toBe(200);
+  // Revoking the device's key ends every token its runs hold.
+  await owner.mutation(api.keys.revoke, { keyId });
+  expect(await http(token, 'checkin')).toMatchObject({ status: 401 });
+});
+
+test('a run token stays sealed to its run for the whole request, however often its agent is read', async () => {
+  const { t, sam, ids, claim, keyId } = await world();
+  const samRun = await sam.action(api.runs.start, { agentId: ids.codex, prompt: 'go' });
+  await claim(samRun);
+  const { permsFor, sealTo, runStarters } = await import('./lib/access');
+  const starters = await t.run(async (ctx: any) => {
+    // Let the device go, so only the seal narrows.
+    await ctx.db.patch('runs', samRun, { releasedAt: Date.now(), heldOn: undefined });
+    const run = await ctx.db.get('runs', samRun);
+    sealTo(ctx, await ctx.db.get('members', ids.codex), run);
+    // A fresh read of the same member, as code deeper in a request does.
+    const again = await ctx.db.get('members', ids.codex);
+    await permsFor(ctx, again);
+    return (await runStarters(ctx, again)).map((m: any) => m?._id);
+  });
+  expect(starters).toEqual([ids.sam]);
+  void keyId;
 });
 
 test("an agent cut to someone else's run starts runs only for them", async () => {

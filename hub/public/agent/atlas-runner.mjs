@@ -51,12 +51,21 @@
  * Sealed runs: claiming a run returns its own token, and the child gets that
  * (ATLAS_RUN_TOKEN), never the device key. The token speaks only as the run's
  * agent, with no more than its starter can reach, and only while the run is
- * going. The claim also returns a release secret the runner keeps to itself:
- * its last report, sent once the child has exited, lets go of the run. Until
- * then the runner sends a heartbeat for it at least every few minutes, quiet
- * or not, so the hub keeps every call from this device cut to the run's
- * starter. A hub that issues no token (an older one) gets the old behaviour:
- * the child has the device key.
+ * going. The claim also returns a release secret the runner keeps to itself.
+ * While someone else's run is held, the hub cuts every call from this device to
+ * that person's access, and only the release secret (or the owner, on the
+ * Agents page) lets go. The runner sends it once everything the run started is
+ * gone, not just the child: on Linux with a systemd user manager each run gets
+ * its own scope (atlas-run-<id>.scope), elsewhere its own process group, and
+ * what is left in it a few seconds after the child exits is killed first. A
+ * run that sets out to escape can: `systemd-run --user`, cron or launchd leave
+ * a scope, and setsid or a double fork leaves a process group (macOS, and Linux
+ * without systemd). This keeps careless runs from outliving their release; it
+ * is no wall against a hostile one (docs/folders.md, "Sealed runs"). The runner
+ * also sends a heartbeat for each run at least every few minutes, quiet or not,
+ * so its token keeps working. A hub that issues no token (an older one) gets
+ * the old behaviour: the child has the device key. On Windows, only the child
+ * is tracked.
  *
  * Flags: --once (one cycle, wait for what it started, exit), --check
  * (validate config and connection, exit), --verbose,
@@ -98,9 +107,11 @@ const IDLE_POLL_MS = Number(process.env.ATLAS_RUNNER_IDLE_MS) || 30_000;
 // With one: just a heartbeat, so Atlas keeps showing this device's agents as ready (it shows them for 3 minutes).
 const HEARTBEAT_MS = 150_000;
 const TAIL_MS = Number(process.env.ATLAS_RUNNER_TAIL_MS) || 15000;
-// A run that prints nothing still gets a heartbeat this often, so the hub keeps counting it (it stops after 30 minutes of silence).
+// A run that prints nothing still gets a heartbeat this often, so its token keeps working (it stops after 30 minutes of silence).
 const RUN_BEAT_MS = Number(process.env.ATLAS_RUNNER_BEAT_MS) || 4 * 60_000;
 const KILL_GRACE_MS = 10_000;
+// After a run's child exits, what it left going gets this long to end by itself before it is killed.
+const LEFT_GRACE_MS = Number(process.env.ATLAS_RUNNER_GRACE_MS) || 5000;
 const TAIL_BYTES = 3000;
 const RING_BYTES = 32768;
 const RUNNER_ID = randomUUID();
@@ -389,6 +400,90 @@ function plan(cmd, prompt, agent) {
   return { file: comspec, args: ['/d', '/s', '/c', [`"${file}"`, ...rest.map((a) => `"${a}"`)].join(' ')], stdin: prompt, opts: { windowsVerbatimArguments: true } };
 }
 
+// ------------------------------------------------------------ keeping a run's processes together
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+/** Run a fixed command (no shell) and collect its output; never throws. */
+function quietly(file, args, timeout = 10_000) {
+  return new Promise((resolve) => {
+    let out = '';
+    let p;
+    try {
+      p = spawn(file, args, { stdio: ['ignore', 'pipe', 'ignore'], timeout });
+    } catch {
+      return resolve({ code: null, out });
+    }
+    p.stdout.on('data', (b) => (out += b));
+    p.on('error', () => resolve({ code: null, out }));
+    p.on('close', (code) => resolve({ code, out: out.trim() }));
+  });
+}
+
+let scopes = null;
+/** Whether runs can get their own systemd scope here: Linux with a working `systemd-run --user`
+ *  (ATLAS_RUNNER_SCOPE=0 turns it off). Asked once. */
+function scopesWork() {
+  if (scopes === null) {
+    scopes = process.platform === 'linux' && process.env.ATLAS_RUNNER_SCOPE !== '0' && !!resolveCommand('systemd-run') && !!resolveCommand('systemctl') &&
+      spawnSync('systemd-run', ['--user', '--scope', '--quiet', '--collect', '--', 'true'], { stdio: 'ignore', timeout: 15_000 }).status === 0;
+    log(scopes ? 'runs get their own systemd scope' : `runs get their own ${WIN ? 'child process (nothing else is tracked on Windows)' : 'process group'}`);
+  }
+  return scopes;
+}
+
+/** How a run's processes are started, signalled and found again. `alive()` is true while anything the
+ *  run started may still be going, and true when that cannot be told (so the run is not let go of). */
+function boxFor(run, p) {
+  if (scopesWork()) {
+    const unit = `atlas-run-${String(run.id).replace(/[^A-Za-z0-9_-]/g, '_')}.scope`;
+    return {
+      file: 'systemd-run',
+      args: ['--user', '--scope', '--quiet', '--collect', `--unit=${unit}`, '--', p.file, ...p.args],
+      opts: {},
+      what: unit,
+      alive: async () => !['inactive', 'failed'].includes((await quietly('systemctl', ['--user', 'is-active', unit])).out),
+      signal: (sig) => void quietly('systemctl', ['--user', 'kill', `--signal=${sig}`, unit]),
+    };
+  }
+  if (WIN) return { file: p.file, args: p.args, opts: {}, what: 'its process', alive: async () => false, signal: () => {} };
+  // detached: the child leads a new process group (and session), and the whole group is signalled.
+  const box = {
+    file: p.file,
+    args: p.args,
+    opts: { detached: true },
+    what: 'its process group',
+    pgid: 0,
+    alive: async () => {
+      try {
+        process.kill(-box.pgid, 0);
+        return true;
+      } catch (e) {
+        return e.code !== 'ESRCH';
+      }
+    },
+    signal: (sig) => {
+      try {
+        process.kill(-box.pgid, sig);
+      } catch {
+        /* gone */
+      }
+    },
+  };
+  return box;
+}
+
+/** After the child exits: wait a little for what it left going, then stop it. True once all of it is gone. */
+async function reap(box) {
+  for (const [wait, sig] of [[LEFT_GRACE_MS, 'SIGTERM'], [KILL_GRACE_MS, 'SIGKILL'], [5000, null]]) {
+    for (const until = Date.now() + wait; Date.now() < until; await sleep(200)) if (!(await box.alive())) return true;
+    if (!sig) break;
+    say(`stopping what is left in ${box.what} (${sig})`);
+    box.signal(sig);
+  }
+  return !(await box.alive());
+}
+
 // ------------------------------------------------------------ runs
 
 const ANSI = /\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001b\[[0-?]*[ -/]*[@-~]|\u001b[@-Z\\-_]/g;
@@ -425,7 +520,7 @@ async function report(runId, args) {
  *  run_claim returned: the run's own token for the child and the release secret for the last report,
  *  both missing from a hub that does not issue them. */
 async function launch(run, started = () => {}, claim = {}) {
-  const finalReport = (args) => report(run.id, { ...args, ...(claim.release ? { release: claim.release } : {}) });
+  const finalReport = (args, letGo = true) => report(run.id, { ...args, ...(letGo && claim.release ? { release: claim.release } : {}) });
   // A named agent (Scout) runs as one of this device's agents (claude-code@macbook).
   const agent = MINE[run.via || run.agent];
   let cwd, p;
@@ -443,14 +538,16 @@ async function launch(run, started = () => {}, claim = {}) {
     env.ATLAS_RUN_TOKEN = claim.token;
     delete env.ATLAS_KEY;
   } else env.ATLAS_KEY = cfg.key;
+  const box = boxFor(run, p);
   let child;
   try {
-    child = spawn(p.file, p.args, { cwd, env, shell: false, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, ...(p.opts || {}) });
+    child = spawn(box.file, box.args, { cwd, env, shell: false, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, ...(p.opts || {}), ...box.opts });
   } catch (e) {
     started();
     return finalReport({ status: 'failed', tail: `[atlas-runner] could not start ${p.file}: ${e.message}` });
   }
-  const entry = { run, child, ring: '', lastTail: '', killed: null, done: false, started: Date.now(), lastSent: Date.now() };
+  box.pgid = child.pid;
+  const entry = { run, child, box, ring: '', lastTail: '', killed: null, done: false, started: Date.now(), lastSent: Date.now() };
   active.set(run.id, entry);
   started();
   say(`▸ ${run.agent} started run ${run.id} in ${cwd}`);
@@ -476,13 +573,14 @@ async function launch(run, started = () => {}, claim = {}) {
   }, Math.min(TAIL_MS, RUN_BEAT_MS));
   entry.timeout = setTimeout(() => terminate(entry, 'timeout'), cfg.timeoutMinutes * 60_000);
 
-  const end = (code, signal, err) => {
+  const closed = new Promise((r) => child.on('close', r));
+  const end = async (code, signal, err) => {
     if (entry.done) return;
     entry.done = true;
     clearInterval(entry.tailTimer);
     clearTimeout(entry.timeout);
-    clearTimeout(entry.killTimer);
-    active.delete(run.id);
+    // Output still in the pipes; something the child left going may hold them open, so not for long.
+    if (!err) await Promise.race([closed, sleep(1000)]);
     const tail = tailOf(entry.ring);
     const note = (t) => (tail ? `${tail}\n[atlas-runner] ${t}` : `[atlas-runner] ${t}`);
     let status, exit, out;
@@ -493,31 +591,46 @@ async function launch(run, started = () => {}, claim = {}) {
     else if (typeof code === 'number') [status, exit, out] = [code === 0 ? 'done' : 'failed', code, tail];
     else [status, out] = ['failed', note(`killed by ${signal}`)];
     say(`■ ${run.agent} run ${run.id}: ${status}${exit !== undefined ? ` (exit ${exit})` : ''} after ${Math.round((Date.now() - entry.started) / 1000)}s`);
-    return finalReport({ status, exit, tail: out });
+    try {
+      const ended = { status, exit, tail: out };
+      if (err || !(await box.alive())) return await finalReport(ended);
+      // The child is gone but something it started is not. The run ends now (its token stops working);
+      // the device stays held to it until all of that is gone too.
+      say(`run ${run.id} left processes going in ${box.what}; letting go of it once they end`);
+      const first = finalReport(ended, false);
+      const gone = await reap(box);
+      await first;
+      if (gone) return await finalReport(ended);
+      say(`run ${run.id}: could not stop everything in ${box.what}, so it is not let go of; its device stays narrowed until its owner releases it on the Agents page`);
+    } finally {
+      clearTimeout(entry.killTimer);
+      active.delete(run.id);
+    }
   };
-  child.on('error', (e) => end(null, null, e));
-  child.on('close', (code, signal) => end(code, signal));
+  // An error after it started (a signal that could not be sent) is not the end of the run.
+  child.on('error', (e) => (child.pid === undefined ? void end(null, null, e) : log(`run ${run.id}: ${e.message}`)));
+  child.on('exit', (code, signal) => void end(code, signal));
 }
 
+/** Stop a run: everything it started, not just the child. */
 function terminate(entry, why) {
-  if (entry.done || entry.killed) return;
+  if (entry.killed) return;
   entry.killed = why;
-  try {
-    entry.child.kill('SIGTERM');
-  } catch {
-    /* gone */
-  }
-  entry.killTimer = setTimeout(() => {
+  const kill = (sig) => {
     try {
-      entry.child.kill('SIGKILL');
+      entry.box.signal(sig);
+      if (!entry.done) entry.child.kill(sig);
     } catch {
       /* gone */
     }
-  }, KILL_GRACE_MS);
+  };
+  kill('SIGTERM');
+  entry.killTimer = setTimeout(() => kill('SIGKILL'), KILL_GRACE_MS);
 }
 
 async function cycle() {
-  const r = await api('runner_poll', { device: cfg.device, agents: Object.keys(MINE), kit: KIT ?? undefined, platform: process.platform });
+  // sealed: this runner holds its runs (an older hub ignores it), so it may be handed other people's.
+  const r = await api('runner_poll', { device: cfg.device, agents: Object.keys(MINE), kit: KIT ?? undefined, platform: process.platform, sealed: true });
   updateRequested(r.update);
   for (const id of r.cancelled) {
     const e = active.get(id);
@@ -724,8 +837,8 @@ async function shutdown(signal) {
   stopping = true;
   say(`${signal}: stopping ${active.size} run(s)`);
   for (const e of active.values()) terminate(e, 'stopped');
-  const deadline = Date.now() + KILL_GRACE_MS + 5000;
-  while (active.size && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200));
+  const deadline = Date.now() + 2 * KILL_GRACE_MS + 5000;
+  while ((active.size || reporting) && Date.now() < deadline) await new Promise((r) => setTimeout(r, 200));
   process.exit(0);
 }
 process.on('SIGINT', () => void shutdown('SIGINT'));

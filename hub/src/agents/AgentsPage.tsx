@@ -278,7 +278,7 @@ function RunRow({ r, open, canUse }: { r: Run; open: boolean; canUse: boolean })
                 {run.status}
               </Badge>
               <span className="text-xs text-muted-foreground">
-                {run.device ? <><Terminal className="inline size-3" aria-hidden /> {run.device}</> : 'waiting for its device'} ·{' '}
+                {run.device ? <><Terminal className="inline size-3" aria-hidden /> {run.device}</> : (run.status === 'queued' && run.waiting) || 'waiting for its device'} ·{' '}
                 {r.requestedBy} · {formatDistanceToNowStrict(run._creationTime, { addSuffix: true })}
                 {run.exit !== undefined && ` · exit ${run.exit}`}
               </span>
@@ -299,7 +299,7 @@ function RunRow({ r, open, canUse }: { r: Run; open: boolean; canUse: boolean })
       )}
       {expanded && (run.tail || mobile) && (
         <div className="border-t">
-          {mobile && <p className="px-3 pt-2 text-xs text-muted-foreground">{run.device ?? 'Waiting for its device'} · Requested by {r.requestedBy}{run.exit !== undefined && ` · exit ${run.exit}`}</p>}
+          {mobile && <p className="px-3 pt-2 text-xs text-muted-foreground">{run.device ?? ((run.status === 'queued' && run.waiting) || 'Waiting for its device')} · Requested by {r.requestedBy}{run.exit !== undefined && ` · exit ${run.exit}`}</p>}
           {run.tail && <pre className="max-h-72 overflow-auto bg-muted/50 p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap">{run.tail}</pre>}
         </div>
       )}

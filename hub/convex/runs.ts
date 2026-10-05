@@ -4,7 +4,7 @@ import { internal } from './_generated/api';
 import type { MutationCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import schema, { runStatus } from './schema';
-import { access as reach, assertCan, atLeast, fail, lets, memberOf, permsAt, permsFor, requireMember, runStarters, starterFor } from './lib/access';
+import { access as reach, assertCan, atLeast, fail, heldRun, lets, memberOf, permsAt, permsFor, requireMember, runStarters, starterFor } from './lib/access';
 import { reportChannel } from './folders';
 import { notify } from './lib/notify';
 import { post } from './messages';
@@ -127,11 +127,65 @@ export const cancel = mutation({
     const me = await requireMember(ctx, run.workspaceId);
     await assertCan(ctx, me, run.projectId, 'agents', 'edit');
     if (run.status !== 'queued' && run.status !== 'running') return null;
-    // The runner sees `cancelled`, stops the process, and adds the tail.
-    await ctx.db.patch('runs', runId, { status: 'cancelled', endedAt: run.status === 'queued' ? Date.now() : undefined });
+    // The runner sees `cancelled`, stops the process, and adds the tail. A run claimed before runs were
+    // marked as held (in flight at a deploy) is marked now, so it keeps its device held once it is not running.
+    const mark = run.status === 'running' && !run.heldOn && run.deviceKeyId && heldRun(run) ? { heldOn: run.deviceKeyId } : {};
+    await ctx.db.patch('runs', runId, { status: 'cancelled', endedAt: run.status === 'queued' ? Date.now() : undefined, ...mark });
     return null;
   },
 });
+
+/** The device's owner lets go of a run its device is still held to: one whose runner was stopped or
+ *  killed, or whose process left something going, so it was never let go of. Only its owner may, from
+ *  a signed-in session (never with the device key, which a run's process can read): they are saying
+ *  nothing the run started is still going on that device. A run not yet ended is cancelled too. */
+export const release = mutation({
+  args: { runId: v.id('runs') },
+  returns: v.null(),
+  handler: async (ctx, { runId }) => {
+    const run = await ctx.db.get('runs', runId);
+    if (!run) fail('not_found', 'No such run');
+    if (!run.deviceKeyId) fail('not_found', 'That run holds no device');
+    await ownDevice(ctx, run.deviceKeyId);
+    await letGo(ctx, run);
+    return null;
+  },
+});
+
+/** Release every run a device is held to, a batch at a time: for when there are more than Atlas reads,
+ *  and the device reaches nothing restricted until they are gone. Returns how many were let go of. */
+export const releaseDevice = mutation({
+  args: { keyId: v.id('apiKeys') },
+  returns: v.number(),
+  handler: async (ctx, { keyId }) => {
+    await ownDevice(ctx, keyId);
+    const rows = [
+      ...(await ctx.db.query('runs').withIndex('by_heldOn', (q) => q.eq('heldOn', keyId)).take(100)),
+      ...(await ctx.db.query('runs').withIndex('by_deviceKeyId_and_status', (q) => q.eq('deviceKeyId', keyId).eq('status', 'running')).take(100)),
+    ];
+    let n = 0;
+    for (const run of new Map(rows.map((r) => [r._id, r])).values()) if (await letGo(ctx, run)) n++;
+    return n;
+  },
+});
+
+async function ownDevice(ctx: MutationCtx, keyId: Id<'apiKeys'>) {
+  const key = await ctx.db.get('apiKeys', keyId);
+  if (!key) fail('not_found', 'No such device');
+  const me = await requireMember(ctx, key.workspaceId);
+  if (me.kind !== 'human' || key.createdBy !== me._id) fail('forbidden', 'Only the person who owns this device can release its runs');
+  return key;
+}
+
+async function letGo(ctx: MutationCtx, run: Doc<'runs'>) {
+  if (!heldRun(run)) {
+    if (run.heldOn) await ctx.db.patch('runs', run._id, { heldOn: undefined });
+    return false;
+  }
+  // Not ended: it is cancelled as well, so a runner that is still there stops whatever is left.
+  await ctx.db.patch('runs', run._id, { releasedAt: Date.now(), heldOn: undefined, ...(run.endedAt ? {} : { status: 'cancelled' as const }) });
+  return true;
+}
 
 const runRow = v.object({
   run: schema.doc('runs'),
@@ -172,7 +226,7 @@ export const list = query({
       const agent = await ctx.db.get('members', run.agentId);
       const by = await ctx.db.get('members', run.requestedBy);
       // The hashes of a run's secrets stay on the server.
-      const { tokenHash: _t, releaseHash: _r, ...shown } = run;
+      const { tokenHash: _t, releaseHash: _r, heldOn: _h, ...shown } = run;
       out.push({ run: shown, agent: { _id: run.agentId, name: agent?.name ?? 'agent' }, requestedBy: by?.name ?? 'someone' });
     }
     return out.sort((a, b) => b.run._creationTime - a.run._creationTime);

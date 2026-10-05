@@ -1,7 +1,8 @@
 import { v } from 'convex/values';
-import { mutation, query } from './_generated/server';
+import { mutation, query, type QueryCtx } from './_generated/server';
+import type { Doc } from './_generated/dataModel';
 import { runSettings } from './schema';
-import { assertCan, fail, memberOf, requireMember } from './lib/access';
+import { assertCan, fail, foreignRun, heardAt, heldRuns, memberOf, requireMember, STALE_RUN_MS } from './lib/access';
 import { accessOut, deviceAccess, deviceFor } from './lib/runPolicy';
 
 /** Device policy only; project agents:edit is still checked when a run starts. */
@@ -30,12 +31,41 @@ export const availability = query({
   },
 });
 
+const heldOut = v.object({
+  unreadable: v.boolean(), // more held runs than can be read: the device reaches nothing restricted
+  runs: v.array(v.object({
+    runId: v.id('runs'), agent: v.string(), startedBy: v.string(), status: v.string(),
+    startedAt: v.optional(v.number()), heardAt: v.number(),
+    foreign: v.boolean(), // someone else's: it narrows the device
+    quiet: v.boolean(), // its runner has not been heard from for 30 minutes
+  })),
+});
+
+/** Someone else's runs held on the device, and any whose runner has gone quiet: why the device is narrowed. */
+async function heldOn(ctx: QueryCtx, key: Doc<'apiKeys'>) {
+  const rows = await heldRuns(ctx, key._id);
+  if (!rows) return { unreadable: true, runs: [] };
+  const now = Date.now();
+  const runs = [];
+  for (const r of rows) {
+    const quiet = heardAt(r) < now - STALE_RUN_MS;
+    const foreign = foreignRun(r, key);
+    if (!foreign && !quiet) continue;
+    const agent = await ctx.db.get('members', r.agentId);
+    const by = await ctx.db.get('members', r.starterId ?? r.requestedBy);
+    runs.push({ runId: r._id, agent: agent?.name ?? 'agent', startedBy: by?.name ?? 'someone', status: r.status, startedAt: r.startedAt, heardAt: heardAt(r), foreign, quiet });
+  }
+  return { unreadable: false, runs };
+}
+
 export const devices = query({
   args: { workspaceId: v.id('workspaces'), refreshAt: v.optional(v.number()) },
   returns: v.array(v.object({
     keyId: v.id('apiKeys'), label: v.string(), ownerId: v.id('members'), ownerName: v.string(),
     settings: v.optional(runSettings), access: accessOut,
     usage: v.array(v.object({ memberId: v.id('members'), access: accessOut })),
+    // For the owner only: the runs this device is held to that matter to them (lib/access.ts heldRuns).
+    held: v.optional(heldOut),
   })),
   handler: async (ctx, { workspaceId }) => {
     const me = await memberOf(ctx, workspaceId);
@@ -58,7 +88,7 @@ export const devices = query({
       // Never expose the key, its hash, or other people's quotas to a non-owner.
       out.push({ keyId: key._id, label: key.label, ownerId: owner._id, ownerName: owner.name,
         settings: own ? key.runSettings ?? { allowed: [], dailyLimit: 20, overrides: [] } : undefined,
-        access: await deviceAccess(ctx, key, owner, me), usage });
+        access: await deviceAccess(ctx, key, owner, me), usage, held: own ? await heldOn(ctx, key) : undefined });
     }
     return out;
   },

@@ -84,36 +84,54 @@ export function isAdmin(m: Doc<'members'>) {
      every request made with that device's key or one of its runs' tokens, under any agent name;
    - in a call made with a run's own token, whoever started that run.
    All of it is read from the database (keys, runs), never taken from the call, so an agent
-   cannot shed it. A run is held from its claim until its runner lets go of it, after its process
-   ends; one whose runner has not been heard from for 30 minutes no longer counts.
+   cannot shed it. A run is held from its claim until it is let go of: by its runner, with a
+   secret only the runner has, once everything the run started is gone; or by the device's
+   owner, with Release on the Agents page. Going quiet does not let go of it: a runner that is
+   stopped or killed leaves its run's process going, so a run whose runner is silent for 30 minutes
+   loses its token but keeps its device narrowed. A run from an older kit (no release secret) is
+   let go of when it ends.
    Anything that cannot be resolved (no device, no owner, a starter who is gone, more runs
    than can be read) is a party that reaches nothing. */
 
 export const STALE_RUN_MS = 30 * 60_000;
-const RUNS_READ = 50;
+export const RUNS_READ = 50;
 
 /** Whoever started a run: who asked and, when an agent asked, the person behind it. */
 export function startersOf(r: Doc<'runs'>) {
   return r.starterId && r.starterId !== r.requestedBy ? [r.requestedBy, r.starterId] : [r.requestedBy];
 }
 
-/** A run its device's runner still holds: claimed, not let go of, and heard from in the last 30 minutes.
- *  A run whose process reported its own end is held until the runner lets go of it. A run claimed by a
- *  runner with no release secret (an older kit) is let go of when it ends. */
-export function heldRun(r: Doc<'runs'>, now = Date.now()) {
-  if (r.releasedAt || (r.endedAt && !r.releaseHash)) return false;
-  return (r.heartbeatAt ?? 0) > now - STALE_RUN_MS;
+/** Whether someone other than the device's owner started a run. */
+export function foreignRun(r: Doc<'runs'>, key: Doc<'apiKeys'>) {
+  return (r.starterId ?? r.requestedBy) !== key.createdBy;
 }
 
-/** The runs a device's runner holds, read once per request; null when there are more than can be read. */
+/** A run its device is held to: claimed and not let go of. A run whose process reported its own end
+ *  is held until the runner (or the owner) lets go of it. A run claimed by a runner with no release
+ *  secret (an older kit) is let go of when it ends. Heartbeats do not count here (see liveRun). */
+export function heldRun(r: Doc<'runs'>) {
+  return r.status !== 'queued' && !r.releasedAt && (!!r.releaseHash || !r.endedAt);
+}
+
+/** When the runner was last heard from about a run. */
+export const heardAt = (r: Doc<'runs'>) => r.heartbeatAt ?? r.startedAt ?? r._creationTime;
+
+/** A run whose token still works: running, held, and its runner heard from in the last 30 minutes. */
+export function liveRun(r: Doc<'runs'>, now = Date.now()) {
+  return r.status === 'running' && heldRun(r) && heardAt(r) > now - STALE_RUN_MS;
+}
+
+/** The runs a device is held to, read once per request; null when there are more than can be read.
+ *  `heldOn` marks every run from its claim until it is let go of; a run claimed before it existed
+ *  (in flight at a deploy) is found by its status instead. Neither read depends on heartbeats. */
 export function heldRuns(ctx: Ctx, keyId: Id<'apiKeys'>) {
   return perRequest(ctx, `held:${keyId}`, async () => {
-    const now = Date.now();
-    const rows = await ctx.db
-      .query('runs')
-      .withIndex('by_deviceKeyId_and_releasedAt_and_heartbeatAt', (q) => q.eq('deviceKeyId', keyId).eq('releasedAt', undefined).gt('heartbeatAt', now - STALE_RUN_MS))
-      .take(RUNS_READ);
-    return rows.length === RUNS_READ ? null : rows.filter((r) => heldRun(r, now));
+    const marked = await ctx.db.query('runs').withIndex('by_heldOn', (q) => q.eq('heldOn', keyId)).take(RUNS_READ);
+    const running = await ctx.db.query('runs').withIndex('by_deviceKeyId_and_status', (q) => q.eq('deviceKeyId', keyId).eq('status', 'running')).take(RUNS_READ);
+    if (marked.length === RUNS_READ || running.length === RUNS_READ) return null;
+    const out = new Map<Id<'runs'>, Doc<'runs'>>();
+    for (const r of [...marked, ...running]) if (heldRun(r)) out.set(r._id, r);
+    return out.size >= RUNS_READ ? null : [...out.values()];
   });
 }
 
@@ -123,7 +141,7 @@ export function foreignStarters(ctx: Ctx, key: Doc<'apiKeys'>) {
   return perRequest(ctx, `foreign:${key._id}`, async () => {
     const runs = await heldRuns(ctx, key._id);
     if (!runs) return [null];
-    const ids = new Set(runs.filter((r) => (r.starterId ?? r.requestedBy) !== key.createdBy).flatMap(startersOf));
+    const ids = new Set(runs.filter((r) => foreignRun(r, key)).flatMap(startersOf));
     ids.delete(key.createdBy);
     const out: (Doc<'members'> | null)[] = [];
     for (const id of ids) {
@@ -139,35 +157,32 @@ export function foreignStarters(ctx: Ctx, key: Doc<'apiKeys'>) {
 export const HISTORY_CLOSED = 'History is closed while a run someone else started is going on this device. Try again when it ends.';
 
 type Parties = { owner: Doc<'members'> | null; starters: (Doc<'members'> | null)[] };
-const PARTIES = new WeakMap<Doc<'members'>, Promise<Parties>>();
-const SEALED = new WeakMap<Doc<'members'>, Doc<'runs'>>();
+// Per request, by member id: a member read again in the same request is the same party.
+const SEALED = new WeakMap<object, Map<Id<'members'>, Doc<'runs'>>>();
 
-/** This member is calling with a run's own token: it is cut to that run's starters as well. */
-export function sealTo(m: Doc<'members'>, run: Doc<'runs'>) {
-  SEALED.set(m, run);
-  PARTIES.delete(m);
+/** In this request, this member is calling with a run's own token: it is cut to that run's starters
+ *  as well, however often the member is read again. */
+export function sealTo(ctx: Ctx, m: Doc<'members'>, run: Doc<'runs'>) {
+  let sealed = SEALED.get(ctx.db);
+  if (!sealed) SEALED.set(ctx.db, (sealed = new Map()));
+  sealed.set(m._id, run);
 }
 
 function partiesFor(ctx: Ctx, m: Doc<'members'>): Promise<Parties> {
-  let out = PARTIES.get(m);
-  if (!out) {
-    out = (async () => {
-      const device = await deviceFor(ctx, m);
-      if (!device) return { owner: null, starters: [] };
-      const starters = new Map<string, Doc<'members'> | null>();
-      for (const s of await foreignStarters(ctx, device.key)) starters.set(s?._id ?? 'unknown', s);
-      const run = SEALED.get(m);
-      for (const id of run ? startersOf(run) : []) {
-        if (id === device.owner._id || starters.has(id)) continue;
-        const s = await ctx.db.get('members', id);
-        starters.set(id, s && s.workspaceId === m.workspaceId && !s.removed ? s : null);
-      }
-      starters.delete(m._id);
-      return { owner: device.owner, starters: [...starters.values()] };
-    })();
-    PARTIES.set(m, out);
-  }
-  return out;
+  const run = SEALED.get(ctx.db)?.get(m._id);
+  return perRequest(ctx, `parties:${m._id}:${m.removed}:${m.agent?.keyId}:${m.agent?.hostId}:${run?._id ?? ''}`, async () => {
+    const device = await deviceFor(ctx, m);
+    if (!device) return { owner: null, starters: [] };
+    const starters = new Map<string, Doc<'members'> | null>();
+    for (const s of await foreignStarters(ctx, device.key)) starters.set(s?._id ?? 'unknown', s);
+    for (const id of run ? startersOf(run) : []) {
+      if (id === device.owner._id || starters.has(id)) continue;
+      const s = await ctx.db.get('members', id);
+      starters.set(id, s && s.workspaceId === m.workspaceId && !s.removed ? s : null);
+    }
+    starters.delete(m._id);
+    return { owner: device.owner, starters: [...starters.values()] };
+  });
 }
 
 /** Everyone besides the member whose access theirs is cut to: for an agent, its device owner and

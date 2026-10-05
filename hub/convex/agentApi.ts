@@ -11,7 +11,7 @@ import { v, ConvexError } from 'convex/values';
 import { internalMutation, internalQuery } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
-import { access, assertCanAt, atLeast, fail, folderPath, foldersOf, foreignStarters, heldRun, heldRuns, HISTORY_CLOSED, runStarters, sealTo, seesOwn, startersOf, visibleProjectIds, type Access, type Feature, type Place } from './lib/access';
+import { access, assertCanAt, atLeast, fail, folderPath, foldersOf, foreignRun, foreignStarters, heldRun, heldRuns, HISTORY_CLOSED, liveRun, runStarters, sealTo, seesOwn, startersOf, visibleProjectIds, type Access, type Feature, type Place } from './lib/access';
 import { deviceFor } from './lib/runPolicy';
 import { keyFor, newSecret, sha256 } from './keys';
 import { limiter } from './agentLimits';
@@ -82,20 +82,20 @@ type Caller = { key: Doc<'apiKeys'>; clean: string; me: Doc<'members'> | null; r
 const RUN_OVER = 'This run has ended; its token no longer works';
 
 /** Who is calling: an agent on a device key, by the name it gives, or a run, by its own token. A run's
- *  token speaks only as that run's agent, only while the run is going and its runner is heard from,
- *  and is cut to that run's starters as well (lib/access.ts sealTo). */
+ *  token speaks only as that run's agent, on the device that claimed it, only while the run is going
+ *  and its runner is heard from, and is cut to that run's starters as well (lib/access.ts sealTo). */
 async function callerFor(ctx: QueryCtx, tokenHash: string, name: string): Promise<Caller> {
   const key = await keyFor(ctx, tokenHash);
   if (key) return { ...(await agentOnKey(ctx, key, name)), run: null };
   const run = await ctx.db.query('runs').withIndex('by_tokenHash', (q) => q.eq('tokenHash', tokenHash)).unique();
   if (!run) fail('unauthorized', 'That key is not valid');
-  if (run.status !== 'running' || !heldRun(run)) fail('unauthorized', RUN_OVER);
+  if (!liveRun(run)) fail('unauthorized', RUN_OVER);
   const me = await ctx.db.get('members', run.agentId);
   const device = me && (await deviceFor(ctx, me));
   if (!me || !device || device.key._id !== run.deviceKeyId) fail('unauthorized', RUN_OVER);
   const clean = name.trim().slice(0, 60);
   if (clean && clean !== me.name) fail('forbidden', `This run is ${me.name}; it cannot act as ${clean}`);
-  sealTo(me, run);
+  sealTo(ctx, me, run);
   return { key: device.key, clean: me.name, me, run };
 }
 
@@ -477,11 +477,19 @@ async function fitsDevice(ctx: Ctx, key: Doc<'apiKeys'>, folders: Folders, run: 
   if (!others.length) return true;
   const people = [...(await foreignStarters(ctx, key))];
   const spots = (await spotsOf(ctx, run)) ?? [];
-  if ((run.starterId ?? run.requestedBy) !== key.createdBy) {
+  if (foreignRun(run, key)) {
     for (const id of startersOf(run)) people.push(await ctx.db.get('members', id));
     for (const h of others) spots.push(...((await spotsOf(ctx, h)) ?? []));
   }
   return await allSee(ctx, folders, people, spots);
+}
+
+const OLD_KIT = "Waiting for this device's kit to update: its runner is older than sealed runs.";
+const SHARED = 'Waiting for another run on this device to end.';
+
+/** Say why a queued run is not handed over yet; written only when that changes. */
+async function waitFor(ctx: Ctx, run: Doc<'runs'>, why: string) {
+  if (run.waiting !== why) await ctx.db.patch('runs', run._id, { waiting: why });
 }
 
 async function withhold(ctx: Ctx, run: Doc<'runs'>, agent: Doc<'members'>) {
@@ -530,7 +538,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       workspace: workspace?.name,
       // Why it may reach less than usual: the starters of runs on its device, or of its own run (lib/access.ts).
       ...(starters.length
-        ? { narrowed: `While runs started by ${[...new Set(starters.map((s) => s?.name ?? 'someone who cannot be named'))].join(', ')} are active on this device, you reach only what they can too.` }
+        ? { narrowed: `While runs started by ${[...new Set(starters.map((s) => s?.name ?? 'someone who cannot be named'))].join(', ')} are held on this device, you reach only what they can too.` }
         : {}),
       waiting,
       yourIssues: await Promise.all(
@@ -1002,9 +1010,12 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
 
   /** A device's runner: "these agents are here and can be started", and the
    *  kit version and platform it runs. Returns the queued, unexpired runs
-   *  addressed to them, and when someone last asked this device to update its kit. */
+   *  addressed to them, and when someone last asked this device to update its kit.
+   *  Someone else's run goes only to a runner from a kit with sealed runs (`sealed: true`); an older
+   *  kit's runner leaves it waiting in the queue, saying why, until the kit updates. */
   async runner_poll(ctx, me, a) {
     const device = need(a, 'device', 60);
+    const sealed = a.sealed === true;
     const kit = str(a, 'kit', 40);
     const platform = str(a, 'platform', 20);
     const names = Array.isArray(a.agents) ? (a.agents as string[]).slice(0, 20) : [];
@@ -1029,7 +1040,15 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
               await withhold(ctx, r, agent);
               continue;
             }
-            if (!(await fitsDevice(ctx, key, folders, r))) continue;
+            if (!sealed && foreignRun(r, key)) {
+              await waitFor(ctx, r, OLD_KIT);
+              continue;
+            }
+            if (!(await fitsDevice(ctx, key, folders, r))) {
+              await waitFor(ctx, r, SHARED);
+              continue;
+            }
+            if (r.waiting) await ctx.db.patch('runs', r._id, { waiting: undefined });
             out.push({ id: r._id, agent: agent.name, via: host.name, prompt: r.prompt, cwd: r.cwd, project: r.projectId ? (await ctx.db.get('projects', r.projectId))?.name : undefined, issue: r.issueId });
           }
         }
@@ -1050,7 +1069,9 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     return { runs: out, cancelled: ownedCancelled, update: key.updateRequestedAt ?? null };
   },
 
-  /** Claim a queued run. A transaction: exactly one runner wins. */
+  /** Claim a queued run. A transaction: exactly one runner wins. Someone else's run is claimed only
+   *  by a runner that holds its runs (`hold: true`): one from an older kit hands its process the
+   *  device key and lets go of the run when the process exits, whatever it left going. */
   async run_claim(ctx, me, a) {
     const id = ctx.db.normalizeId('runs', need(a, 'id'));
     const run = id ? await ctx.db.get('runs', id) : null;
@@ -1064,7 +1085,14 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       return { won: false, status: 'failed' };
     }
     const key = (await ctx.db.get('apiKeys', me.agent!.keyId!))!;
-    if (!(await fitsDevice(ctx, key, folders, run))) return { won: false, status: 'queued' };
+    if (a.hold !== true && foreignRun(run, key)) {
+      await waitFor(ctx, run, OLD_KIT);
+      return { won: false, status: 'queued' };
+    }
+    if (!(await fitsDevice(ctx, key, folders, run))) {
+      await waitFor(ctx, run, SHARED);
+      return { won: false, status: 'queued' };
+    }
     const device = need(a, 'device', 60);
     // The run's own token goes to its process instead of the device key. A runner that asks to hold
     // the run also gets a secret it keeps to itself: only its last report lets go of the run.
@@ -1072,7 +1100,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const release = a.hold === true ? newSecret('atlasrel_') : undefined;
     const now = Date.now();
     await ctx.db.patch('runs', run._id, {
-      status: 'running', device, claimedBy: str(a, 'runner', 80), startedAt: now, heartbeatAt: now, deviceKeyId: key._id,
+      status: 'running', device, claimedBy: str(a, 'runner', 80), startedAt: now, heartbeatAt: now, deviceKeyId: key._id, heldOn: key._id, waiting: undefined,
       tokenHash: await sha256(token), ...(release ? { releaseHash: await sha256(release) } : {}),
     });
     await setStatus(ctx, agent!, { doing: `running ${run.issueId ? 'an issue' : 'a task'}` });
@@ -1088,26 +1116,25 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const tail = str(a, 'tail', TAIL_MAX * 2)?.slice(-TAIL_MAX);
     const status = str(a, 'status', 20);
     const now = Date.now();
-    // Its last report lets go of the run, with the secret only the runner holds. A report without it
-    // (the run's own process can read the device key) ends the run, but the device stays narrowed by
-    // it for as long as the runner still holds it (lib/access.ts heldRun).
+    // The runner lets go of the run with the secret only it holds, once everything the run started is
+    // gone (it may report the end first, and let go later). A report without it (the run's own process
+    // can read the device key) ends the run, but the device stays held to it until the runner or the
+    // device's owner lets go (lib/access.ts heldRun). Silence never lets go.
     const release = str(a, 'release', 200);
     const releases = !run.releasedAt && (!run.releaseHash || (!!release && (await sha256(release)) === run.releaseHash));
     if (status === 'done' || status === 'failed' || status === 'cancelled') {
       if (run.endedAt) {
-        if (releases && run.releaseHash) await ctx.db.patch('runs', run._id, { releasedAt: now });
+        if (releases && run.releaseHash) await ctx.db.patch('runs', run._id, { releasedAt: now, heldOn: undefined });
         return { status: run.status };
       }
-      if (releases) await ctx.db.patch('runs', run._id, { releasedAt: now });
+      if (releases) await ctx.db.patch('runs', run._id, { releasedAt: now, heldOn: undefined });
       const final = run.status === 'cancelled' ? 'cancelled' : status;
       await finish(ctx, run, final, typeof a.exit === 'number' ? a.exit : undefined, tail);
       await setStatus(ctx, agent!, { doing: 'idle' });
       return { status: final };
     }
-    // The runner's updates keep a run it holds counted (lib/access.ts heldRun), whatever its status
-    // says, until it lets go; one write a minute at most.
-    const held = !run.releasedAt && (!run.endedAt || !!run.releaseHash);
-    const beat = held && (!run.heartbeatAt || now - run.heartbeatAt > 60_000);
+    // The runner's updates keep a running run's token working (lib/access.ts liveRun); one write a minute at most.
+    const beat = heldRun(run) && (!run.heartbeatAt || now - run.heartbeatAt > 60_000);
     if (tail !== undefined || beat) await ctx.db.patch('runs', run._id, { ...(tail !== undefined ? { tail } : {}), ...(beat ? { heartbeatAt: now } : {}) });
     return { status: run.status };
   },
