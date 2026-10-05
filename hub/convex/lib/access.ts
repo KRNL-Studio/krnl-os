@@ -95,15 +95,16 @@ export function isAdmin(m: Doc<'members'>) {
 
 export const STALE_RUN_MS = 30 * 60_000;
 export const RUNS_READ = 50;
+export const STALE_OWNER_RUN_MS = 6 * 60 * 60_000;
 
 /** Whoever started a run: who asked and, when an agent asked, the person behind it. */
 export function startersOf(r: Doc<'runs'>) {
-  return r.starterId && r.starterId !== r.requestedBy ? [r.requestedBy, r.starterId] : [r.requestedBy];
+  return [...new Set([r.requestedBy, ...(r.starterId ? [r.starterId] : []), ...(r.requesterOwnerId ? [r.requesterOwnerId] : []), ...(r.accountableStarterIds ?? [])])];
 }
 
 /** Whether someone other than the device's owner started a run. */
 export function foreignRun(r: Doc<'runs'>, key: Doc<'apiKeys'>) {
-  return (r.starterId ?? r.requestedBy) !== key.createdBy;
+  return (r.accountableStarterIds ?? [r.requesterOwnerId ?? r.starterId ?? r.requestedBy]).some((id) => id !== key.createdBy);
 }
 
 /** A run its device is held to: claimed and not let go of. A run whose process reported its own end
@@ -121,17 +122,43 @@ export function liveRun(r: Doc<'runs'>, now = Date.now()) {
   return r.status === 'running' && heldRun(r) && heardAt(r) > now - STALE_RUN_MS;
 }
 
-/** The runs a device is held to, read once per request; null when there are more than can be read.
- *  `heldOn` marks every run from its claim until it is let go of; a run claimed before it existed
- *  (in flight at a deploy) is found by its status instead. Neither read depends on heartbeats. */
+/** Only foreign held runs count towards the cap. New claims record their foreign classification
+ *  in an index of their own. The compatibility reads split around the old quota starter, so even
+ *  old owner runs marked held cannot fill a read. Rows from before starterId use who asked. */
 export function heldRuns(ctx: Ctx, keyId: Id<'apiKeys'>) {
   return perRequest(ctx, `held:${keyId}`, async () => {
-    const marked = await ctx.db.query('runs').withIndex('by_heldOn', (q) => q.eq('heldOn', keyId)).take(RUNS_READ);
-    const running = await ctx.db.query('runs').withIndex('by_deviceKeyId_and_status', (q) => q.eq('deviceKeyId', keyId).eq('status', 'running')).take(RUNS_READ);
-    if (marked.length === RUNS_READ || running.length === RUNS_READ) return null;
+    const key = await ctx.db.get('apiKeys', keyId);
+    if (!key) return null;
+    const owner = key.createdBy;
+    const fresh = await ctx.db.query('runs').withIndex('by_heldOn_and_foreignHold', (q) => q.eq('heldOn', keyId).eq('foreignHold', true)).take(RUNS_READ);
+    if (fresh.length === RUNS_READ) return null;
+    const marked = ctx.db.query('runs').withIndex('by_heldOn_and_starterId', (q) => q.eq('heldOn', keyId).eq('starterId', undefined));
+    const running = ctx.db.query('runs').withIndex('by_deviceKeyId_and_status_and_starterId', (q) => q.eq('deviceKeyId', keyId).eq('status', 'running').eq('starterId', undefined));
+    // Undefined sorts before member ids. The compatibility reads exclude new claims already
+    // covered by foreignHold; their index ranges exclude the old owner's own runs.
+    const rows = [
+      fresh,
+      await marked.filter((q) => q.and(q.neq(q.field('requestedBy'), owner), q.neq(q.field('foreignHold'), true))).take(RUNS_READ),
+      await ctx.db.query('runs').withIndex('by_heldOn_and_starterId', (q) => q.eq('heldOn', keyId).gt('starterId', undefined).lt('starterId', owner)).filter((q) => q.neq(q.field('foreignHold'), true)).take(RUNS_READ),
+      await ctx.db.query('runs').withIndex('by_heldOn_and_starterId', (q) => q.eq('heldOn', keyId).gt('starterId', owner)).filter((q) => q.neq(q.field('foreignHold'), true)).take(RUNS_READ),
+      await running.filter((q) => q.and(q.neq(q.field('requestedBy'), owner), q.neq(q.field('foreignHold'), true))).take(RUNS_READ),
+      await ctx.db.query('runs').withIndex('by_deviceKeyId_and_status_and_starterId', (q) => q.eq('deviceKeyId', keyId).eq('status', 'running').gt('starterId', undefined).lt('starterId', owner)).filter((q) => q.neq(q.field('foreignHold'), true)).take(RUNS_READ),
+      await ctx.db.query('runs').withIndex('by_deviceKeyId_and_status_and_starterId', (q) => q.eq('deviceKeyId', keyId).eq('status', 'running').gt('starterId', owner)).filter((q) => q.neq(q.field('foreignHold'), true)).take(RUNS_READ),
+    ];
+    if (rows.some((r) => r.length === RUNS_READ)) return null;
     const out = new Map<Id<'runs'>, Doc<'runs'>>();
-    for (const r of [...marked, ...running]) if (heldRun(r)) out.set(r._id, r);
+    for (const r of rows.flat()) if (heldRun(r) && foreignRun(r, key)) out.set(r._id, r);
     return out.size >= RUNS_READ ? null : [...out.values()];
+  });
+}
+
+/** Owner runs still going on the device, for checking what a foreign process could read. They
+ *  never count towards the hold cap or narrow access. A full read only delays foreign claims. */
+export function ownerRuns(ctx: Ctx, key: Doc<'apiKeys'>) {
+  return perRequest(ctx, `owner-runs:${key._id}`, async () => {
+    const current = await ctx.db.query('runs').withIndex('by_deviceKeyId_and_status_and_starterId', (q) => q.eq('deviceKeyId', key._id).eq('status', 'running').eq('starterId', key.createdBy)).filter((q) => q.neq(q.field('foreignHold'), true)).take(RUNS_READ);
+    const legacy = await ctx.db.query('runs').withIndex('by_deviceKeyId_and_status_and_starterId', (q) => q.eq('deviceKeyId', key._id).eq('status', 'running').eq('starterId', undefined)).filter((q) => q.and(q.eq(q.field('requestedBy'), key.createdBy), q.neq(q.field('foreignHold'), true))).take(RUNS_READ);
+    return current.length + legacy.length >= RUNS_READ ? null : [...current, ...legacy];
   });
 }
 
@@ -198,22 +225,19 @@ export async function runStarters(ctx: Ctx, m: Doc<'members'>) {
   return m.kind === 'agent' ? (await partiesFor(ctx, m)).starters : [];
 }
 
-/** Who a run someone starts is for (whose limits it uses and whose access it carries): a person
- *  themself; an agent's device owner; but an agent narrowed to someone else's runs starts runs
- *  only for that person, so it cannot hand its work to a run that carries the owner's access.
- *  Null when that cannot be resolved, or is more than one person. */
+/** The quota starter is always the requesting device's owner. Keep every person narrowing the
+ *  request alongside them, instead of replacing that owner with one of the narrowing people. */
 export async function starterFor(ctx: Ctx, by: Doc<'members'>) {
-  if (by.kind === 'human') return by.removed ? null : by;
+  if (by.kind === 'human') return by.removed ? null : { owner: by, people: [by] };
   const { owner, starters } = await partiesFor(ctx, by);
-  let one = owner;
+  if (!owner) return null;
+  const people = new Map<Id<'members'>, Doc<'members'>>([[owner._id, owner]]);
   for (const s of starters) {
-    const p = s && (s.kind === 'human' ? s : (await deviceFor(ctx, s))?.owner);
-    if (!p || !owner) return null;
-    if (p._id === owner._id) continue;
-    if (one !== owner && one?._id !== p._id) return null;
-    one = p;
+    const person = s && (s.kind === 'human' ? s : (await deviceFor(ctx, s))?.owner);
+    if (!person || person.removed) return null;
+    people.set(person._id, person);
   }
-  return one;
+  return { owner, people: [...people.values()] };
 }
 
 /** Everything a member can do in a project (or, with no project, workspace-wide). An agent gets

@@ -4,7 +4,7 @@ import { internal } from './_generated/api';
 import type { MutationCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import schema, { runStatus } from './schema';
-import { access as reach, assertCan, atLeast, fail, heldRun, lets, memberOf, permsAt, permsFor, requireMember, runStarters, starterFor } from './lib/access';
+import { access as reach, assertCan, atLeast, fail, foreignRun, heldRun, lets, memberOf, permsAt, permsFor, requireMember, starterFor } from './lib/access';
 import { reportChannel } from './folders';
 import { notify } from './lib/notify';
 import { post } from './messages';
@@ -57,17 +57,19 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
   if (!prompt) fail('bad_request', 'Say what the agent should do');
   const device = await deviceFor(ctx, agent);
   if (!device) return { error: { code: 'bad_request', message: `${agent.name} has no connected device with an active human owner. Ask its owner to reconnect it on the Agents page.` } };
-  // An agent narrowed to someone else's runs starts runs only for them (lib/access.ts starterFor).
-  const starter = await starterFor(ctx, by);
-  if (!starter) {
-    const busy = (await runStarters(ctx, by)).length > 0;
-    return { error: { code: 'forbidden', message: busy ? `${by.name} is working on runs other people started, so it cannot start a run for more than one of them. Try again when they end.` : `Cannot resolve ${by.name} to a connected device's human owner. Ask ${device.owner.name} about runs on ${device.key.label}.` } };
+  const accountable = await starterFor(ctx, by);
+  if (!accountable) return { error: { code: 'forbidden', message: `Cannot resolve everyone behind ${by.name} to an active human device owner. Try again when its held runs are released.` } };
+  // Quotas belong to the requesting device owner. More people are safe to carry only when they
+  // are the target owner too, whose own access adds no foreign quota to apply. Never spend one
+  // person's allowance while carrying another foreign person's request.
+  if (accountable.people.some((p) => p._id !== accountable.owner._id && p._id !== device.owner._id)) {
+    return { error: { code: 'forbidden', message: `${by.name} is accountable to ${accountable.people.map((p) => p.name).join(', ')}. Their run limits on ${device.key.label} cannot be applied together. Try again when its held runs are released.` } };
   }
+  const starter = accountable.owner;
   const access = await deviceAccess(ctx, device.key, device.owner, starter);
   if (!access.allowed) {
     await notifyRefusal(ctx, device.key, device.owner, starter, access.reason!);
-    // Throwing here would roll back the owner's notification. API boundaries
-    // turn this committed refusal into an error after this mutation completes.
+    // Keep the refusal notification even though no run is queued.
     return { error: { code: device.key.runSettings?.allowed.includes(starter._id) ? 'rate_limited' : 'forbidden', message: access.reason! } };
   }
   const runId = await ctx.db.insert('runs', {
@@ -75,6 +77,8 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
     agentId: agent._id,
     requestedBy: by._id,
     starterId: starter._id,
+    requesterOwnerId: by.kind === 'agent' ? starter._id : undefined,
+    accountableStarterIds: accountable.people.map((p) => p._id),
     deviceKeyId: device.key._id,
     prompt: preamble(agent, by, project ? `${workspace.name} / ${project.name}` : workspace.name, key) + prompt,
     projectId,
@@ -129,7 +133,8 @@ export const cancel = mutation({
     if (run.status !== 'queued' && run.status !== 'running') return null;
     // The runner sees `cancelled`, stops the process, and adds the tail. A run claimed before runs were
     // marked as held (in flight at a deploy) is marked now, so it keeps its device held once it is not running.
-    const mark = run.status === 'running' && !run.heldOn && run.deviceKeyId && heldRun(run) ? { heldOn: run.deviceKeyId } : {};
+    const key = run.deviceKeyId ? await ctx.db.get('apiKeys', run.deviceKeyId) : null;
+    const mark = run.status === 'running' && !run.heldOn && key && foreignRun(run, key) && heldRun(run) ? { heldOn: key._id, foreignHold: true } : {};
     await ctx.db.patch('runs', runId, { status: 'cancelled', endedAt: run.status === 'queued' ? Date.now() : undefined, ...mark });
     return null;
   },

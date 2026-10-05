@@ -11,7 +11,7 @@ import { v, ConvexError } from 'convex/values';
 import { internalMutation, internalQuery } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
-import { access, assertCanAt, atLeast, fail, folderPath, foldersOf, foreignRun, foreignStarters, heldRun, heldRuns, HISTORY_CLOSED, liveRun, runStarters, sealTo, seesOwn, startersOf, visibleProjectIds, type Access, type Feature, type Place } from './lib/access';
+import { access, assertCanAt, atLeast, fail, folderPath, foldersOf, foreignRun, foreignStarters, heldRun, heldRuns, HISTORY_CLOSED, liveRun, ownerRuns, heardAt, STALE_OWNER_RUN_MS, RUNS_READ, runStarters, sealTo, seesOwn, startersOf, visibleProjectIds, type Access, type Feature, type Place } from './lib/access';
 import { deviceFor } from './lib/runPolicy';
 import { keyFor, newSecret, sha256 } from './keys';
 import { limiter } from './agentLimits';
@@ -473,7 +473,9 @@ async function stillVisible(ctx: Ctx, run: Doc<'runs'>, agent: Doc<'members'>, f
 async function fitsDevice(ctx: Ctx, key: Doc<'apiKeys'>, folders: Folders, run: Doc<'runs'>) {
   const held = await heldRuns(ctx, key._id);
   if (!held) return false;
-  const others = held.filter((h) => h._id !== run._id);
+  const owners = foreignRun(run, key) ? await ownerRuns(ctx, key) : [];
+  if (!owners) return false;
+  const others = [...held, ...owners].filter((h) => h._id !== run._id);
   if (!others.length) return true;
   const people = [...(await foreignStarters(ctx, key))];
   const spots = (await spotsOf(ctx, run)) ?? [];
@@ -482,6 +484,30 @@ async function fitsDevice(ctx: Ctx, key: Doc<'apiKeys'>, folders: Folders, run: 
     for (const h of others) spots.push(...((await spotsOf(ctx, h)) ?? []));
   }
   return await allSee(ctx, folders, people, spots);
+}
+
+/** A crashed owner runner leaves no narrowing to preserve. Retire a bounded batch each poll;
+ *  foreign runs are deliberately never swept, since their processes may still be going. */
+async function sweepOwnerRuns(ctx: Ctx, key: Doc<'apiKeys'>) {
+  const now = Date.now();
+  for (const status of ['running', 'cancelled'] as const) {
+    for (const starter of [key.createdBy, undefined]) {
+      const cutoff = now - STALE_OWNER_RUN_MS;
+      const rows = await ctx.db.query('runs').withIndex('by_deviceKeyId_and_status_and_starterId_and_heartbeatAt', (q) => q.eq('deviceKeyId', key._id).eq('status', status).eq('starterId', starter).lte('heartbeatAt', cutoff))
+        .filter((q) => q.and(
+          q.eq(q.field('endedAt'), undefined),
+          q.neq(q.field('foreignHold'), true),
+          starter ? true : q.eq(q.field('requestedBy'), key.createdBy),
+          q.or(q.neq(q.field('heartbeatAt'), undefined),
+            q.and(q.neq(q.field('startedAt'), undefined), q.lte(q.field('startedAt'), cutoff)),
+            q.and(q.eq(q.field('startedAt'), undefined), q.lte(q.field('_creationTime'), cutoff))),
+        )).take(RUNS_READ);
+      for (const run of rows) {
+        if (run.endedAt || foreignRun(run, key) || heardAt(run) > now - STALE_OWNER_RUN_MS) continue;
+        await ctx.db.patch('runs', run._id, { status: 'failed', endedAt: now, releasedAt: now, heldOn: undefined, tail: run.tail ?? 'Runner not heard from for six hours.' });
+      }
+    }
+  }
 }
 
 const OLD_KIT = "Waiting for this device's kit to update: its runner is older than sealed runs.";
@@ -1020,6 +1046,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const platform = str(a, 'platform', 20);
     const names = Array.isArray(a.agents) ? (a.agents as string[]).slice(0, 20) : [];
     const key = (await ctx.db.get('apiKeys', me.agent!.keyId!))!;
+    await sweepOwnerRuns(ctx, key);
     const out = [];
     // Named agents (Scout, Editor…) run as one of this device's agents: only this key's agents are read.
     const named = (await ctx.db.query('members').withIndex('by_agentKeyId', (q) => q.eq('agent.keyId', key._id)).take(200)).filter(
@@ -1103,7 +1130,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const release = a.hold === true && foreignRun(run, key) ? newSecret('atlasrel_') : undefined;
     const now = Date.now();
     await ctx.db.patch('runs', run._id, {
-      status: 'running', device, claimedBy: str(a, 'runner', 80), startedAt: now, heartbeatAt: now, deviceKeyId: key._id, heldOn: key._id, waiting: undefined,
+      status: 'running', device, claimedBy: str(a, 'runner', 80), startedAt: now, heartbeatAt: now, deviceKeyId: key._id, heldOn: foreignRun(run, key) ? key._id : undefined, foreignHold: foreignRun(run, key), waiting: undefined,
       tokenHash: await sha256(token), ...(release ? { releaseHash: await sha256(release) } : {}),
     });
     await setStatus(ctx, agent!, { doing: `running ${run.issueId ? 'an issue' : 'a task'}` });
