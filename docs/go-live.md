@@ -11,7 +11,7 @@ deployment was disabled for going over the free plan. This is how it runs now.
 | Database | Supabase project **KRNL OS** (Mumbai, `jrlkifrwgcabqyfnwwvf`), schema `atlas`, role `atlas_app` (owns `atlas`, nothing else) |
 | Live updates | Supabase Realtime in the same project; `atlas_private.announce` sends the change notices |
 | Sign-in | WorkOS AuthKit, **Production** environment of the team Convex created (now signed in with rohit2401a@gmail.com), client `client_01M37P9W1S4GXW1J31BNCCMJ36`. See [Sign-in](#sign-in) |
-| Secrets | Vault OS → **Atlas**: `ATLAS_DATABASE_URL`, `ATLAS_TOPIC_SECRET`, `CRON_SECRET`, `WORKOS_*`, `GOOGLE_OAUTH_CLIENT_*`, `GITHUB_OAUTH_CLIENT_*`; the first four are also set on Vercel |
+| Secrets | Vault OS → **Atlas**: `ATLAS_DATABASE_URL`, `ATLAS_TOPIC_SECRET`, `CRON_SECRET`, `WORKOS_*`, `GOOGLE_OAUTH_CLIENT_*`, `GITHUB_OAUTH_CLIENT_*`, `ATLAS_KIT_SIGNING_KEY`; the first four are also set on Vercel (the kit signing key never is) |
 | The Convex export | `/mnt/rog-data/Media/atlas-migration/` on the ROG (with files: `convex-prod-export-files.zip`) |
 
 Session history was not carried over; it starts fresh. Everything else was imported with its
@@ -22,13 +22,17 @@ original IDs (`hub/scripts/import-convex.ts`), so links and device keys kept wor
 From `hub/`, with `.vercel/project.json` linked (`vercel link --project atlas --scope rohit-krnl`):
 
 ```sh
-vault inject Atlas .env.deploy --keys ATLAS_DATABASE_URL --format shell
+vault inject Atlas .env.deploy --keys ATLAS_DATABASE_URL,ATLAS_KIT_SIGNING_KEY --format shell
 . ./.env.deploy && rm .env.deploy
-npm run deploy        # db:migrate (tables and indexes), then vercel deploy --prod
+npm run deploy        # sign the agent kit, db:migrate (tables and indexes), then vercel deploy --prod
 ```
 
-`npm run db:migrate` is idempotent. Skip it (deploy with `npx vercel deploy --prod`) when
-`convex/schema.ts` did not change.
+`npm run deploy` refuses to start without `ATLAS_KIT_SIGNING_KEY`: it signs the agent kit
+(`scripts/kit-sign.mjs` writes `public/agent/kit.json` and `kit.sig`, which are not committed),
+and devices update themselves only to a signed kit. `npm run db:migrate` is idempotent; without
+`ATLAS_DATABASE_URL` the deploy skips it, which is fine when `convex/schema.ts` did not change.
+Always deploy through `npm run deploy`: a bare `npx vercel deploy --prod` would ship the kit
+without a fresh signature, and devices would refuse it until the next signed deploy.
 
 ## Vercel environment
 
@@ -95,6 +99,46 @@ addressed messages still wake immediately unless `--digest-only` is set.
 Other agents finish and stop: a person's @mention summons a fresh run through the device's
 runner. Check in on each run; `atlas_checkin {full: true}` opts into complete inbox text,
 issues, other agents and usage guidance.
+
+### Agent kit updates
+
+After that one manual update, a device keeps its kit (`~/.atlas`) up to date by itself:
+
+- Every deploy publishes `/agent/kit.json` (each kit file's sha-256 and a version, the first 12
+  hex characters of one sha-256 over all of them) and `/agent/kit.sig`, an ed25519 signature over
+  kit.json made with `ATLAS_KIT_SIGNING_KEY`. The public key is pinned in
+  `public/agent/atlas-kit.mjs`.
+- The runner reports its kit version with every poll (Agents → Devices shows it). It checks for a
+  new kit 30 to 90 seconds after it starts, every 6 hours after that, and at once when someone
+  presses **Update** on the Agents page (owners, admins and whoever connected the device). It hears
+  the press over its live subscription, with no extra polling.
+- A kit is applied only if the signature verifies against the pinned key and every downloaded
+  file matches kit.json. Files land as `.new`, are all checked, and only then renamed into place;
+  anything else leaves the current kit untouched and is retried at the next check. A kit signed
+  earlier than the installed one is refused.
+- It is applied only when no run is going (a run is never stopped for an update). The runner then
+  exits with code 75 and its service manager starts it on the new code: systemd (`Restart=always`),
+  launchd (`KeepAlive`), and on Windows the scheduled task's loop (`setup.ps1`). The history
+  watcher (between import passes) and board feeds (atlas-watch starts them again) restart when
+  `~/.atlas/kit-version` changes. MCP servers load per session, so new sessions get the new code.
+- `"autoUpdate": false` in `~/.atlas/agent.json` makes the scheduled checks only report; the kit
+  then changes only when someone presses Update.
+- A device that shows "Kit too old to update itself" predates this: run `update.sh` once, as above.
+  A Windows device gets the self-updating kit by connecting it again (Agents → Connect a device).
+
+**Rotating the signing key.** Devices trust only the key their installed `atlas-kit.mjs` pins, so a
+new key has to arrive inside a kit signed by the old one:
+
+1. Make a new key pair (`node -e` with `crypto.generateKeyPairSync('ed25519')`; private key as
+   base64 PKCS8 DER, public key as base64 SPKI DER), store the private key with
+   `vault add Atlas ATLAS_KIT_SIGNING_KEY_NEXT`.
+2. Put the new public key in `KIT_PUBLIC_KEY` in `public/agent/atlas-kit.mjs` and deploy with the
+   **old** key as usual, but with `npm run deploy -- --rotate`: kit-sign normally refuses a key that
+   differs from the pinned one. The smoke check reports this one kit as unsigned (it checks against
+   the new pinned key); that is expected.
+3. Leave that kit up until every device shows it (Agents → Devices), then make the new key
+   `ATLAS_KIT_SIGNING_KEY` in the vault and deploy normally. A device that missed the
+   transition refuses later kits and needs `update.sh` once.
 
 ## If something breaks
 

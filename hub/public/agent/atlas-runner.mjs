@@ -16,6 +16,14 @@
  * this machine owner's own subscription. The runner never sees a model key or
  * a login token; it only starts the CLI.
  *
+ * It keeps the kit up to date (atlas-kit.mjs): it reports its kit version with
+ * each poll, checks for a newer signed kit 30 to 90 s after it starts and every
+ * 6 hours after, and checks at once when someone presses Update in Atlas. A new
+ * kit is applied only when no run is going (a run is never killed for it); then
+ * the runner exits with code 75 and its service manager starts it on the new
+ * code. With "autoUpdate": false, the scheduled checks only report, and a kit is
+ * applied only when someone presses Update.
+ *
  * Config: ~/.atlas/agent.json (chmod 600; override with --config). setup.sh
  * writes it with `--pair`:
  * {
@@ -29,7 +37,8 @@
  *   },
  *   "dirs": { "default": "~/code", "Vale by ResumeGuru": "~/code/vale" },
  *   "maxConcurrent": 1,
- *   "timeoutMinutes": 60
+ *   "timeoutMinutes": 60,
+ *   "autoUpdate": true
  * }
  *
  * Security, unchanged from the first runner: the command line comes from this
@@ -48,6 +57,9 @@ import { spawn, spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { randomUUID } from 'node:crypto';
 import { live } from './atlas-live.mjs';
+
+// Kit updates. Without atlas-kit.mjs beside it (a runner copied by hand) the runner works, without them.
+const kit = await import('./atlas-kit.mjs').catch(() => null);
 
 const WIN = process.platform === 'win32';
 const argv = process.argv.slice(2);
@@ -275,9 +287,10 @@ function loadConfig() {
   const timeoutMinutes = c.timeoutMinutes === undefined ? 60 : Number(c.timeoutMinutes);
   if (!Number.isInteger(maxConcurrent) || maxConcurrent < 1) bad.push('maxConcurrent must be a whole number ≥ 1');
   if (!(timeoutMinutes > 0)) bad.push('timeoutMinutes must be positive');
+  if (c.autoUpdate !== undefined && typeof c.autoUpdate !== 'boolean') bad.push('autoUpdate must be true or false');
   if (bad.length) die(`${CONFIG_PATH} is not usable:\n  - ${bad.join('\n  - ')}\n\nThe shape is:\n\n${TEMPLATE}\n`);
   const presets = Object.fromEntries(Object.entries(c.agents || {}).filter(([, a]) => a?.preset).map(([n, a]) => [n, a.preset]));
-  return { url: c.url.replace(/\/+$/, ''), key: c.key, device: c.device, agents, presets, dirs, maxConcurrent, timeoutMinutes };
+  return { url: c.url.replace(/\/+$/, ''), key: c.key, device: c.device, agents, presets, dirs, maxConcurrent, timeoutMinutes, autoUpdate: c.autoUpdate !== false };
 }
 
 const cfg = loadConfig();
@@ -365,22 +378,31 @@ const tailOf = (ring) => {
 };
 
 const active = new Map(); // runId -> entry
+let starting = 0; // runs being claimed or started that are not in `active` yet
+let reporting = 0; // how runs ended, still being sent
 let stopping = false;
 
 async function report(runId, args) {
-  for (let delay = 2000; ; delay = Math.min(delay * 2, 60_000)) {
-    try {
-      return await api('run_update', { id: runId, ...args });
-    } catch (e) {
-      // A lost report is a run stuck "running" forever; keep trying unless the hub says no.
-      if (e.status && e.status < 500 && e.status !== 429) return say(`could not report run ${runId}: ${e.message}`);
-      log(`report failed (${e.message}); retrying in ${delay / 1000}s`);
-      await new Promise((r) => setTimeout(r, delay));
+  reporting++;
+  try {
+    for (let delay = 2000; ; delay = Math.min(delay * 2, 60_000)) {
+      try {
+        return await api('run_update', { id: runId, ...args });
+      } catch (e) {
+        // A lost report is a run stuck "running" forever; keep trying unless the hub says no.
+        if (e.status && e.status < 500 && e.status !== 429) return say(`could not report run ${runId}: ${e.message}`);
+        log(`report failed (${e.message}); retrying in ${delay / 1000}s`);
+        await new Promise((r) => setTimeout(r, delay));
+      }
     }
+  } finally {
+    reporting--;
+    void kitWhenIdle(); // a kit update waiting for the runs to end goes ahead once their ends are sent
   }
 }
 
-async function launch(run) {
+/** Start a claimed run. `started` is called once it is in `active` (or refused). */
+async function launch(run, started = () => {}) {
   // A named agent (Scout) runs as one of this device's agents (claude-code@macbook).
   const agent = MINE[run.via || run.agent];
   let cwd, p;
@@ -388,6 +410,7 @@ async function launch(run) {
     cwd = await resolveCwd(run);
     p = plan(cfg.agents[agent], run.prompt, run.agent);
   } catch (e) {
+    started();
     say(`run ${run.id} refused: ${e.message}`);
     return report(run.id, { status: 'failed', tail: `[atlas-runner] ${e.message}` });
   }
@@ -396,10 +419,12 @@ async function launch(run) {
   try {
     child = spawn(p.file, p.args, { cwd, env, shell: false, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, ...(p.opts || {}) });
   } catch (e) {
+    started();
     return report(run.id, { status: 'failed', tail: `[atlas-runner] could not start ${p.file}: ${e.message}` });
   }
   const entry = { run, child, ring: '', lastTail: '', killed: null, done: false, started: Date.now() };
   active.set(run.id, entry);
+  started();
   say(`▸ ${run.agent} started run ${run.id} in ${cwd}`);
 
   const soak = (b) => {
@@ -462,17 +487,96 @@ function terminate(entry, why) {
 }
 
 async function cycle() {
-  const r = await api('runner_poll', { device: cfg.device, agents: Object.keys(MINE) });
+  const r = await api('runner_poll', { device: cfg.device, agents: Object.keys(MINE), kit: KIT ?? undefined });
+  updateRequested(r.update);
   for (const id of r.cancelled) {
     const e = active.get(id);
     if (e) terminate(e, 'cancelled');
   }
   for (const run of r.runs) {
-    if (stopping || active.size >= cfg.maxConcurrent) break;
+    if (stopping || applying || active.size + starting >= cfg.maxConcurrent) break;
     if (active.has(run.id) || !MINE[run.via || run.agent]) continue;
-    const claim = await api('run_claim', { id: run.id, device: cfg.device, runner: RUNNER_ID });
-    if (claim.won) void launch(run);
+    starting++;
+    let won = false;
+    try {
+      won = (await api('run_claim', { id: run.id, device: cfg.device, runner: RUNNER_ID })).won;
+    } finally {
+      if (!won) starting--;
+    }
+    if (won) void launch(run, () => starting--);
   }
+}
+
+// ------------------------------------------------------------ kit updates
+
+const KIT = kit?.localKitVersion() ?? null;
+// Only an installed kit (~/.atlas) updates itself, never a checkout the runner is started from.
+const KIT_ON = !!kit && !ONCE && kit.selfUpdating();
+const STARTED = Date.now();
+const KIT_EVERY_MS = 6 * 3_600_000;
+let pendingKit = null; // a verified manifest waiting for the runs to end
+let applying = false;
+let checking = false;
+let checkAgain = null; // a check asked for while one was running: null, or whether to apply
+let lastRequest = STARTED; // the newest Update press handled; older ones (before this start) are done
+
+/** Look for a newer signed kit; with `apply`, install it as soon as no run is going. */
+async function checkKit(why, apply) {
+  if (!KIT_ON || stopping) return;
+  if (checking) return void (checkAgain = checkAgain || apply);
+  checking = true;
+  try {
+    const r = await kit.checkForUpdate(cfg);
+    if (!r.available) return log(`kit ${r.current} is current (${why})`);
+    if (!apply) return say(`kit ${r.latest} is available (this is ${r.current ?? 'an unversioned kit'}); autoUpdate is off, so it waits for Update in Atlas`);
+    say(`kit ${r.latest} is available (${why}); updating from ${r.current ?? 'an unversioned kit'}${active.size + starting ? ' once the running work ends' : ''}`);
+    pendingKit = r.manifest;
+    await kitWhenIdle();
+  } catch (e) {
+    say(`kit update check failed (${e.message}); the current kit stays, trying again at the next check`);
+  } finally {
+    checking = false;
+    if (checkAgain !== null) {
+      const again = checkAgain;
+      checkAgain = null;
+      void checkKit('asked again', again);
+    }
+  }
+}
+
+/** Apply a waiting kit if nothing is running, then exit so the service manager restarts the
+ *  runner on the new code. New runs are not claimed meanwhile. */
+async function kitWhenIdle() {
+  if (!pendingKit || applying || stopping || active.size || starting || reporting) return;
+  const m = pendingKit;
+  pendingKit = null;
+  applying = true;
+  try {
+    await kit.applyUpdate(cfg, m);
+  } catch (e) {
+    applying = false;
+    return say(`kit update failed (${e.message}); the current kit stays, trying again at the next check`);
+  }
+  stopping = true;
+  say(`kit updated to ${m.version}; restarting on the new code`);
+  process.exit(kit.RESTART_CODE);
+}
+
+/** Someone pressed Update in Atlas (agents.requestKitUpdate): check now and apply, whatever autoUpdate says. */
+function updateRequested(at) {
+  if (!at || at <= lastRequest) return;
+  lastRequest = at;
+  void checkKit('Update pressed in Atlas', true);
+}
+
+function scheduleKitChecks() {
+  if (!kit) return say('kit updates are off: atlas-kit.mjs is missing; run update.sh once to get it');
+  if (!KIT_ON) return say(`kit updates are off: running from ${kit.KIT_DIR}, not ~/.atlas`);
+  const scheduled = () => void checkKit('scheduled check', cfg.autoUpdate);
+  setTimeout(() => {
+    scheduled();
+    setInterval(scheduled, KIT_EVERY_MS);
+  }, 30_000 + Math.random() * 60_000);
 }
 
 async function loop() {
@@ -503,6 +607,7 @@ async function loop() {
           (r) => {
             const now = Date.now();
             if (r.queued.some((q) => q.expiresAt > now && !active.has(q.id)) || r.cancelled.some((id) => active.has(id))) wake?.();
+            updateRequested(r.update);
           },
           (e) => say(`live connection: ${e.message}`),
         );
@@ -551,5 +656,6 @@ if (CHECK) {
   process.exit(missing.length ? 1 : 0);
 }
 
-say(`offering ${Object.keys(MINE).join(', ')} from ${cfg.device}`);
+say(`offering ${Object.keys(MINE).join(', ')} from ${cfg.device}${KIT ? ` (kit ${KIT})` : ''}`);
+if (!ONCE) scheduleKitChecks();
 await loop();

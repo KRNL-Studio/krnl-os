@@ -17,7 +17,7 @@ const people: Any[] = [
   { _id: 'mrohit0000', name: 'Rohit Goyal', kind: 'human', role: 'owner', userId: 'u1' },
   { _id: 'mmaya00000', name: 'Maya Chen', kind: 'human', role: 'admin', userId: 'u2' },
   { _id: 'msam000000', name: 'Sam Okafor', kind: 'human', role: 'member', userId: 'u3' },
-  { _id: 'mclaude000', name: 'claude-opus@rog · krnl-os orchestrator', kind: 'agent', role: 'member', agent: { runtime: 'local', createdBy: 'mrohit0000' } },
+  { _id: 'mclaude000', name: 'claude-opus@rog · krnl-os orchestrator', kind: 'agent', role: 'member', agent: { runtime: 'local', createdBy: 'mrohit0000', keyId: 'k_rog' } },
   { _id: 'mscout0000', name: 'Scout', kind: 'agent', role: 'member', agent: { runtime: 'local', createdBy: 'mrohit0000', hostId: 'mclaude000', instructions: 'Triage new issues every morning: label them, set a priority and assign whoever owns that area.' } },
 ].map((m) => ({ _creationTime: NOW - 30 * day, workspaceId: 'ws1', ...m }));
 
@@ -165,7 +165,7 @@ const inbox: Any[] = [
   projectId: ('issueId' in n && n.issueId) || n.channelId === 'c_vale' ? 'p_vale' : undefined,
 }));
 
-const status = (memberId: string, doing: string) => ({ _id: `s_${memberId}`, _creationTime: NOW, memberId, workspaceId: 'ws1', doing, device: 'macbook', runner: true, lastSeen: NOW - min });
+const status = (memberId: string, doing: string) => ({ _id: `s_${memberId}`, _creationTime: NOW, memberId, workspaceId: 'ws1', doing, device: 'macbook', runner: true, lastSeen: NOW - min, kit: '3f9c2a7b1e04' });
 
 const members = people.map((m) => ({
   member: m,

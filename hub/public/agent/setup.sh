@@ -15,9 +15,11 @@ command -v node >/dev/null 2>&1 || { echo "Atlas needs Node 18+. Install it from
 [ "$(node -p 'process.versions.node.split(".")[0]')" -ge 18 ] || { echo "Node $(node -v) is too old; Atlas needs 18+." >&2; exit 1; }
 
 mkdir -p "$DIR" && chmod 700 "$DIR"
-for f in atlas-runner.mjs atlas-live.mjs atlas-feed.mjs atlas-watch.mjs atlas-mcp.mjs atlas-history.mjs atlas-history-label.mjs install.sh; do
+# The same files scripts/kit-sign.mjs lists in kit.json; then record which kit this is.
+for f in atlas-runner.mjs atlas-live.mjs atlas-feed.mjs atlas-watch.mjs atlas-mcp.mjs atlas-history.mjs atlas-history-label.mjs atlas-kit.mjs install.sh update.sh; do
   curl -fsSL "$WEB/agent/$f" -o "$DIR/$f"
 done
+node "$DIR/atlas-kit.mjs" record "$WEB"
 
 # Live updates need nothing installed: atlas-live.mjs speaks Realtime over Node's own WebSocket.
 # An older kit installed the Convex client here; it is no longer used.

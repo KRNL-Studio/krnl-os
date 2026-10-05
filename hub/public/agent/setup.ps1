@@ -14,9 +14,12 @@ if ([int](& $node -p 'process.versions.node.split(".")[0]') -lt 18) { throw "Nod
 
 $dir = Join-Path $env:USERPROFILE '.atlas'
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
-foreach ($f in 'atlas-runner.mjs', 'atlas-live.mjs', 'atlas-feed.mjs', 'atlas-watch.mjs', 'atlas-mcp.mjs', 'atlas-history.mjs', 'atlas-history-label.mjs') {
+# The same files scripts/kit-sign.mjs lists in kit.json (the .sh ones too, so the kit matches it);
+# then record which kit this is. After that the runner keeps the kit up to date itself.
+foreach ($f in 'atlas-runner.mjs', 'atlas-live.mjs', 'atlas-feed.mjs', 'atlas-watch.mjs', 'atlas-mcp.mjs', 'atlas-history.mjs', 'atlas-history-label.mjs', 'atlas-kit.mjs', 'install.sh', 'update.sh') {
   Invoke-WebRequest -UseBasicParsing -Uri "$Web/agent/$f" -OutFile (Join-Path $dir $f)
 }
+& $node (Join-Path $dir 'atlas-kit.mjs') record $Web
 # Live updates need nothing installed: atlas-live.mjs speaks Realtime over Node's own WebSocket.
 Remove-Item -Recurse -Force (Join-Path $dir 'node_modules') -ErrorAction SilentlyContinue
 $runner = Join-Path $dir 'atlas-runner.mjs'
@@ -37,10 +40,11 @@ if (Get-Command codex -ErrorAction SilentlyContinue) {
   Write-Host 'OK Atlas tools added to Codex'
 }
 
-# Keep the runner on: start it at sign-in, hidden, and restart it if it stops.
+# Keep the runner on: start it at sign-in, hidden, and restart it if it stops. After a kit
+# update it exits with code 75; the loop starts it again on the new code at once.
 $log = Join-Path $dir 'runner.log'
 $action = New-ScheduledTaskAction -Execute 'powershell.exe' -WorkingDirectory $dir `
-  -Argument "-NoProfile -WindowStyle Hidden -Command `"& '$node' '$runner' *>> '$log'`""
+  -Argument "-NoProfile -WindowStyle Hidden -Command `"do { & '$node' '$runner' *>> '$log' } while (`$LASTEXITCODE -eq 75)`""
 $trigger = New-ScheduledTaskTrigger -AtLogOn -User $env:USERNAME
 $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
   -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1) -ExecutionTimeLimit ([TimeSpan]::Zero)

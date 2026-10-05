@@ -19,6 +19,9 @@
  *
  * Config is the runner's: ~/.atlas/agent.json (url, key) or ATLAS_URL / ATLAS_KEY.
  * The key stands for the person who made it, and that person owns the history.
+ *
+ * `watch` restarts itself on new code when the runner updates the kit (atlas-kit.mjs):
+ * between passes, never in the middle of an import or a labelling round.
  */
 import fs from 'node:fs';
 import os from 'node:os';
@@ -643,6 +646,10 @@ async function main() {
   let strikes = 0;
   const fails = new Map();
   let worked = false;
+  let importing = false;
+  // When the kit is updated, exit between passes (code 75) so the service manager starts the new code.
+  const kit = await import('./atlas-kit.mjs').catch(() => null);
+  if (kit?.selfUpdating()) kit.exitWhenKitChanges(kit.RESTART_CODE, { safe: () => !importing && !busy });
   const labelRound = async () => {
     busy = true;
     worked = false;
@@ -666,11 +673,14 @@ async function main() {
     }
   };
   for (;;) {
+    importing = true;
     try {
       const t = await once();
       if (t.messages) console.log(`${stamp()}  sent ${t.messages} messages from ${t.sessions} sessions`);
     } catch (e) {
       console.error(`${stamp()}  ${e.message} (will retry)`);
+    } finally {
+      importing = false;
     }
     if (labelling && !busy && Date.now() >= nextLabel) void labelRound();
     await new Promise((r) => setTimeout(r, every));

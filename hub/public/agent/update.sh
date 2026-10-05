@@ -4,8 +4,10 @@
 #
 #   curl -fsSL https://atlas.krnl.studio/agent/update.sh | sh
 #
-# It downloads the current scripts, points agent.json at Atlas if it still names the
-# old Convex address, and restarts the runner and history watcher if they are installed.
+# It downloads the current scripts, records the kit's version when they match the signed
+# kit.json (after that the runner keeps the kit up to date itself; see atlas-kit.mjs), points
+# agent.json at Atlas if it still names the old Convex address, and restarts the runner and
+# history watcher if they are installed.
 set -eu
 
 WEB=${1:-https://atlas.krnl.studio}
@@ -14,10 +16,12 @@ CONFIG="$DIR/agent.json"
 [ -f "$CONFIG" ] || { echo "No $CONFIG here. Connect this device from Atlas → Agents → Connect a device." >&2; exit 1; }
 command -v node >/dev/null 2>&1 || { echo "Atlas needs Node 18+." >&2; exit 1; }
 
-for f in atlas-runner.mjs atlas-live.mjs atlas-feed.mjs atlas-watch.mjs atlas-mcp.mjs atlas-history.mjs atlas-history-label.mjs install.sh update.sh; do
+# The same files scripts/kit-sign.mjs lists in kit.json.
+for f in atlas-runner.mjs atlas-live.mjs atlas-feed.mjs atlas-watch.mjs atlas-mcp.mjs atlas-history.mjs atlas-history-label.mjs atlas-kit.mjs install.sh update.sh; do
   curl -fsSL "$WEB/agent/$f" -o "$DIR/$f.new" && mv "$DIR/$f.new" "$DIR/$f"
 done
 echo "✓ scripts updated"
+node "$DIR/atlas-kit.mjs" record "$WEB"
 
 node -e '
 const fs = require("fs");

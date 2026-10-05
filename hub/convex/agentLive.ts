@@ -28,11 +28,16 @@ export const feed = query({
   },
 });
 
-/** Work waiting for this device: queued runs for its agents and its runs someone cancelled.
- *  Only ids come back; the runner then calls runner_poll to fetch and claim them. */
+/** Work waiting for this device: queued runs for its agents, its runs someone cancelled, and
+ *  when someone last pressed Update for it (agents.requestKitUpdate). Only ids come back; the
+ *  runner then calls runner_poll to fetch and claim them. */
 export const runnerWatch = query({
   args: { token: v.string(), agent: v.string(), device: v.string() },
-  returns: v.object({ queued: v.array(v.object({ id: v.id('runs'), expiresAt: v.number() })), cancelled: v.array(v.id('runs')) }),
+  returns: v.object({
+    queued: v.array(v.object({ id: v.id('runs'), expiresAt: v.number() })),
+    cancelled: v.array(v.id('runs')),
+    update: v.union(v.number(), v.null()),
+  }),
   handler: async (ctx, a) => {
     const { key, me } = await liveAgent(ctx, a.token, a.agent);
     return await runnerWork(ctx, key, me, a.device);
@@ -43,7 +48,13 @@ export const runnerWatch = query({
 export async function runnerWork(ctx: QueryCtx, key: Doc<'apiKeys'>, me: Doc<'members'>, device: string) {
     const agents = (await ctx.db.query('members').withIndex('by_agentKeyId', (q) => q.eq('agent.keyId', key._id)).take(200)).filter((m) => !m.removed && m.workspaceId === me.workspaceId);
     const queued = [];
+    let update: number | null = null;
     for (const agent of agents) {
+      // Update requests land on every agent of the key; the device's own agents are enough to read.
+      if (!agent.agent?.hostId) {
+        const s = await ctx.db.query('agentStatus').withIndex('by_memberId', (q) => q.eq('memberId', agent._id)).unique();
+        if (s?.updateRequestedAt && s.updateRequestedAt > (update ?? 0)) update = s.updateRequestedAt;
+      }
       for (const r of await ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', agent._id).eq('status', 'queued')).take(20)) {
         queued.push({ id: r._id, expiresAt: r.expiresAt });
       }
@@ -57,5 +68,5 @@ export async function runnerWork(ctx: QueryCtx, key: Doc<'apiKeys'>, me: Doc<'me
     )
       .filter((r) => !r.endedAt)
       .map((r) => r._id);
-    return { queued, cancelled };
+    return { queued, cancelled, update };
 }

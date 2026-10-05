@@ -1,12 +1,18 @@
-// Ship to production in the right order: the database's tables and indexes first (the
-// new code may read an index that is new), then the site and its API.
-//   ATLAS_DATABASE_URL=... npm run deploy      (vault: Atlas → ATLAS_DATABASE_URL)
+// Ship to production in the right order: sign the agent kit (a bad key stops here, before
+// anything changes), then the database's tables and indexes (the new code may read an index
+// that is new), then the site, its API and the kit.
+//   ATLAS_DATABASE_URL=... ATLAS_KIT_SIGNING_KEY=... npm run deploy      (vault: Atlas)
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 
 // Without a link, `vercel deploy` would quietly create a new project named after this folder.
 if (!existsSync('.vercel/project.json')) {
   console.error('This folder is not linked to the Vercel project. Run: vercel link --project atlas --scope rohit-krnl');
+  process.exit(1);
+}
+// Devices update themselves only to a signed kit, so a deploy without the key would leave them behind.
+if (!process.env.ATLAS_KIT_SIGNING_KEY) {
+  console.error('ATLAS_KIT_SIGNING_KEY is not set, so the agent kit cannot be signed. Inject it from the vault:\n  vault inject Atlas .env.deploy --keys ATLAS_DATABASE_URL,ATLAS_KIT_SIGNING_KEY --format shell');
   process.exit(1);
 }
 const run = (cmd, args) => {
@@ -18,6 +24,8 @@ const run = (cmd, args) => {
   }
 };
 
+// `npm run deploy -- --rotate` ships a kit pinning a new key, signed with the old one (docs/go-live.md).
+run('node', ['scripts/kit-sign.mjs', ...process.argv.slice(2).filter((a) => a === '--rotate')]);
 if (process.env.ATLAS_DATABASE_URL) run('npx', ['tsx', 'scripts/migrate-db.ts']);
 else console.warn('ATLAS_DATABASE_URL is not set: skipping the database migration (fine if the schema did not change).');
 run('npx', ['vercel', 'deploy', '--prod', '--yes']);

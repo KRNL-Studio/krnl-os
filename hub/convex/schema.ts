@@ -257,6 +257,8 @@ export default defineSchema({
     device: v.optional(v.string()),
     runner: v.boolean(), // a runner on a device can start this agent on request
     lastSeen: v.number(),
+    kit: v.optional(v.string()), // the agent kit version the device's runner reports
+    updateRequestedAt: v.optional(v.number()), // someone pressed Update; the runner hears it live
   })
     .index('by_memberId', ['memberId'])
     .index('by_workspaceId', ['workspaceId']),
