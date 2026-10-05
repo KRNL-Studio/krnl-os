@@ -1,5 +1,5 @@
 import { useMemo, useRef, useState } from 'react';
-import { useMutation, useQuery } from 'convex/react';
+import { useAction, useQuery } from 'convex/react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
@@ -11,6 +11,7 @@ import { NativeSelect } from '@/components/NativeSelect';
 import { useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
 import { agentState } from './AgentsPage';
+import { useQuotaClock, useRunAvailability } from './useRunAvailability';
 
 /** Start a local agent on its device with a prompt. Cloud agents are mentioned instead. */
 export function SummonDialog({
@@ -28,8 +29,9 @@ export function SummonDialog({
 }) {
   const w = useWorkspace();
   const members = useQuery(api.members.list, { workspaceId: w.workspace._id });
-  const start = useMutation(api.runs.start);
-  const now = Date.now();
+  const start = useAction(api.runs.start);
+  const availability = useRunAvailability();
+  const now = useQuotaClock() * 60_000;
   const startable = useMemo(
     () => (members ?? []).filter((m) => m.member.kind === 'agent' && agentState(m, now).summonable),
     [members, now],
@@ -38,7 +40,8 @@ export function SummonDialog({
   const [project, setProject] = useState<string>(projectId ?? '');
   const [prompt, setPrompt] = useState(defaultPrompt);
   const promptInput = useRef<HTMLTextAreaElement>(null);
-  const chosen = who || startable[0]?.member._id || '';
+  const chosen = who || startable.find((m) => availability?.find((a) => a.agentId === m.member._id)?.access.allowed)?.member._id || startable[0]?.member._id || '';
+  const access = availability?.find((a) => a.agentId === chosen)?.access;
 
   return (
     <Dialog open onOpenChange={(o) => !o && onClose()}>
@@ -74,6 +77,7 @@ export function SummonDialog({
                 />
               </div>
             </div>
+            {access?.reason && <p role="status" className="text-sm text-muted-foreground">{access.reason}</p>}
             <div className="space-y-2">
               <Label htmlFor="run-prompt">What should it do?</Label>
               <Textarea ref={promptInput} id="run-prompt" rows={6} value={prompt} onChange={(e) => setPrompt(e.target.value)} placeholder="e.g. Read the Vale launch brief and draft the landing page copy as a doc." />
@@ -83,7 +87,8 @@ export function SummonDialog({
         <DialogFooter>
           <Button variant="ghost" onClick={onClose}>Cancel</Button>
           <Button
-            disabled={!chosen || !prompt.trim()}
+            disabled={!chosen || !prompt.trim() || !access?.allowed}
+            title={access?.reason}
             onClick={async () => {
               try {
                 await start({ agentId: chosen as Id<'members'>, prompt, issueId, projectId: (project || undefined) as Id<'projects'> | undefined });

@@ -34,7 +34,7 @@ test('a named agent runs through its device agent, with its instructions', async
   const scoutId = await owner.mutation(api.agents.createAgent, { workspaceId, name: 'Scout', instructions: 'Be brief.', hostId: host });
   await expect(owner.mutation(api.agents.createAgent, { workspaceId, name: 'Echo', hostId: scoutId })).rejects.toThrow();
 
-  await owner.mutation(api.runs.start, { agentId: scoutId, prompt: 'Summarize the plan' });
+  await owner.action(api.runs.start, { agentId: scoutId, prompt: 'Summarize the plan' });
   const poll = (await as('claude-code@macbook', 'runner_poll', { device: 'macbook', agents: ['claude-code@macbook'] })) as { runs: { id: string; agent: string; via: string; prompt: string }[] };
   expect(poll.runs).toHaveLength(1);
   expect(poll.runs[0]).toMatchObject({ agent: 'Scout', via: 'claude-code@macbook' });

@@ -19,6 +19,8 @@ import { useIsMobile } from '@/hooks/use-mobile';
 import { SummonDialog } from './SummonDialog';
 import { ConnectDevice } from './ConnectDevice';
 import { NewAgent } from './NewAgent';
+import { DeviceRunLimits } from './DeviceRunLimits';
+import { useQuotaClock, useRunAvailability } from './useRunAvailability';
 
 type Member = FunctionReturnType<typeof api.members.list>[number];
 type Run = FunctionReturnType<typeof api.runs.list>[number];
@@ -37,13 +39,16 @@ export function AgentsPage() {
   const w = useWorkspace();
   const members = useQuery(api.members.list, { workspaceId: w.workspace._id });
   const runs = useQuery(api.runs.list, { workspaceId: w.workspace._id });
+  const availability = useRunAvailability();
+  const refreshAt = useQuotaClock();
+  const policies = useQuery(api.runLimits.devices, { workspaceId: w.workspace._id, refreshAt });
   const [summon, setSummon] = useState<Id<'members'> | null | 'pick'>(null);
   const [connect, setConnect] = useState(false);
   const [creating, setCreating] = useState(false);
   const [params] = useSearchParams();
   const focusRun = params.get('run');
   const canUse = atLeast(w.perms.agents, 'edit');
-  const now = Date.now();
+  const now = refreshAt * 60_000;
   const agents = useMemo(() => (members ?? []).filter((m) => m.member.kind === 'agent'), [members]);
   const devices = useMemo(() => devicesOf(agents), [agents]);
   const latestKit = useLatestKit();
@@ -61,7 +66,7 @@ export function AgentsPage() {
             <Button variant="outline" size="sm" aria-haspopup="dialog" onClick={() => setCreating(true)} aria-label="New agent">
               <Plus /> <span className="max-md:sr-only">New agent</span>
             </Button>
-            <Button size="sm" aria-label="Start a run" aria-haspopup="dialog" onClick={() => setSummon('pick')} disabled={!agents.length}>
+            <Button size="sm" aria-label="Start a run" aria-haspopup="dialog" onClick={() => setSummon('pick')} disabled={!agents.some((m) => agentState(m, now).summonable && availability?.find((a) => a.agentId === m.member._id)?.access.allowed)} title={availability?.some((a) => a.access.allowed) ? 'Start a run' : availability?.[0]?.access.reason ?? 'Checking run access'}>
               <Play /><span data-mobile-hide>Start a run</span><span data-mobile-only className="hidden">Run</span>
             </Button>
           </>
@@ -81,6 +86,7 @@ export function AgentsPage() {
             <ul className="animate-rise divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised">
               {agents.map((m) => {
                 const st = agentState(m, now);
+                const access = availability?.find((a) => a.agentId === m.member._id)?.access;
                 return (
                   <li key={m.member._id} className="agent-list-row flex items-center gap-3 px-3 py-2.5">
                     <span className="relative">
@@ -98,9 +104,10 @@ export function AgentsPage() {
                           ? ` · runs as ${agents.find((h) => h.member._id === m.member.agent!.hostId)?.member.name ?? 'a removed agent'}`
                           : m.status?.runner && ' · can be started'}
                       </span>
+                      {st.summonable && access?.reason && <span className="mt-1 block text-xs text-muted-foreground">{access.reason}</span>}
                     </span>
                     {canUse && st.summonable && (
-                      <Button className="phone-agent-run" variant="ghost" size="icon-sm" aria-label={`Start a run with ${m.member.name}`} title="Start a run" aria-haspopup="dialog" onClick={() => setSummon(m.member._id)}>
+                      <Button className="phone-agent-run" variant="ghost" size="icon-sm" aria-label={`Start a run with ${m.member.name}`} title={access?.reason ?? 'Start a run'} disabled={!access?.allowed} aria-haspopup="dialog" onClick={() => setSummon(m.member._id)}>
                         <Play /><span data-mobile-only className="hidden">Run</span>
                       </Button>
                     )}
@@ -112,13 +119,21 @@ export function AgentsPage() {
           <p className="mt-3 text-xs text-muted-foreground">
             Mention an agent in chat or assign it an issue to hand it work. It starts on its device when that device's runner is on. Only orchestrator sessions keep a board watcher running; other agents finish and wait to be summoned.
           </p>
-          {devices.length > 0 && (
+          {(devices.length > 0 || !!policies?.length) && (
             <>
               <h2 className="mt-6 mb-2 text-sm font-semibold">Devices</h2>
               <ul className="animate-rise divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised">
-                {devices.map((d) => (
-                  <DeviceRow key={d.keyId} device={d} latest={latestKit} now={now} canUpdate={isAdmin(w) || d.hosts.some((h) => h.member.agent?.createdBy === w.me._id)} />
-                ))}
+                {devices.map((d) => {
+                  const policy = policies?.find((p) => p.keyId === d.keyId);
+                  return <li key={d.keyId}>
+                    <DeviceRow device={d} latest={latestKit} now={now} canUpdate={isAdmin(w) || policy?.ownerId === w.me._id} />
+                    {policy && <DeviceRunLimits device={policy} members={members ?? []} />}
+                  </li>;
+                })}
+                {policies?.filter((p) => !devices.some((d) => d.keyId === p.keyId)).map((policy) => <li key={policy.keyId}>
+                  <p className="px-3 py-2.5 text-sm font-medium">{policy.label}</p>
+                  <DeviceRunLimits device={policy} members={members ?? []} />
+                </li>)}
               </ul>
               <p className="mt-3 text-xs text-muted-foreground">
                 Each device's runner keeps its agent kit up to date by itself, between runs. Update asks it to do so now.
@@ -193,7 +208,7 @@ function DeviceRow({ device, latest, now, canUpdate }: { device: Device; latest:
   const updating = behind && !!s.updateRequestedAt && now - s.updateRequestedAt < UPDATE_WAIT_MS;
   const update = () => void request({ memberId: device.hosts[0].member._id }).catch((e) => toast.error(errorText(e)));
   return (
-    <li className="agent-list-row flex items-center gap-3 px-3 py-2.5">
+    <div className="agent-list-row flex items-center gap-3 px-3 py-2.5">
       <span className="min-w-0 flex-1">
         <span className="agent-list-title block truncate text-sm font-medium">{device.name}</span>
         {s.kit ? (
@@ -215,7 +230,7 @@ function DeviceRow({ device, latest, now, canUpdate }: { device: Device; latest:
           <RefreshCw className={cn(updating && 'animate-spin')} /> {updating ? 'Updating…' : 'Update'}
         </Button>
       )}
-    </li>
+    </div>
   );
 }
 

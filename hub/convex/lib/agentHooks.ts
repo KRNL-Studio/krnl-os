@@ -2,7 +2,8 @@ import type { MutationCtx } from '../_generated/server';
 import type { Doc, Id } from '../_generated/dataModel';
 import { atLeast, permsFor } from './access';
 import { plain } from './mentions';
-import { summon } from '../runs';
+import { defaultChannel, summon } from '../runs';
+import { notify } from './notify';
 
 /** An agent was mentioned or given an issue. Put it to work:
  *  - if its device runs a runner (for a named agent, the device of the agent
@@ -56,5 +57,21 @@ export async function onAgentAddressed(
     prompt = `${a.by.name} assigned you ${project.key}-${issue.number}: ${issue.title}\n\n${issue.description ?? ''}`.trim();
   }
   if (!prompt) return;
-  await summon(ctx, a.by, { agentId: a.agent._id, prompt, projectId, issueId: a.issueId, channelId: a.channel?._id });
+  const result = await summon(ctx, a.by, { agentId: a.agent._id, prompt, projectId, issueId: a.issueId, channelId: a.channel?._id });
+  if (typeof result !== 'string') {
+    const channelId = a.channel?._id ?? await defaultChannel(ctx, a.by.workspaceId, projectId);
+    // A trusted system reply needs no posting grant on the target agent. The
+    // person's original message has already passed the channel's access check.
+    const messageId = channelId ? await ctx.db.insert('messages', {
+      workspaceId: a.by.workspaceId, authorId: a.agent._id, mentions: [],
+      channelId, parentId: a.rootId, kind: 'system', issueId: a.issueId,
+      body: `Run not started: ${result.error.message}`,
+    }) : undefined;
+    if (a.rootId && messageId) {
+      const root = await ctx.db.get('messages', a.rootId);
+      if (root) await ctx.db.patch('messages', root._id, { replyCount: (root.replyCount ?? 0) + 1, lastReplyAt: Date.now() });
+    }
+    await notify(ctx, a.by._id, { workspaceId: a.by.workspaceId, kind: 'run', actorId: a.agent._id,
+      title: `${a.agent.name} could not start`, preview: result.error.message, channelId, messageId, issueId: a.issueId });
+  }
 }

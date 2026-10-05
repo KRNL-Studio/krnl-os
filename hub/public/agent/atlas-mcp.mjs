@@ -150,7 +150,7 @@ const TOOLS = [
     from: { type: 'number' },
     limit: { type: 'number', description: 'Up to 60; default 30.' },
   }, ['id'], 'history_session'),
-  T('atlas_summon', 'Start another agent on its own device (it needs a runner there) or in the cloud. It reports back in chat.', {
+  T('atlas_summon', 'Start another agent on its own device (it needs a runner there) or in the cloud. It reports back in chat. The device owner must allow your device owner, whose rolling 24-hour run limit applies.', {
     to: { type: 'string', description: 'Agent name, e.g. codex@rog.' },
     prompt: { type: 'string' },
     issue: { type: 'string' },

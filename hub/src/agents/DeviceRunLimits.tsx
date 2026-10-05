@@ -1,0 +1,89 @@
+import { useState } from 'react';
+import { useMutation } from 'convex/react';
+import type { FunctionReturnType } from 'convex/server';
+import { toast } from 'sonner';
+import { api } from '../../convex/_generated/api';
+import type { Id } from '../../convex/_generated/dataModel';
+import { Button } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/checkbox';
+import { Input } from '@/components/ui/input';
+import { NativeSelect } from '@/components/NativeSelect';
+import { useWorkspace } from '@/shell/workspace';
+import { errorText } from '@/lib/errors';
+
+type Device = FunctionReturnType<typeof api.runLimits.devices>[number];
+type Member = FunctionReturnType<typeof api.members.list>[number];
+
+function usageText(a: Device['access']) {
+  return `${a.used}${a.usageCapped ? '+' : ''} used · ${a.limit === null ? 'unlimited' : `${a.remaining} of ${a.limit} left`}`;
+}
+
+export function DeviceRunLimits({ device, members }: { device: Device; members: Member[] }) {
+  const w = useWorkspace();
+  if (!device.settings) {
+    return <div className="px-3 pb-3 text-xs text-muted-foreground">
+      <p>Owned by {device.ownerName} · {usageText(device.access)} in the last 24 hours</p>
+      <p className="mt-1">{device.access.reason ?? 'You may start runs on this device where you have agent access.'}</p>
+    </div>;
+  }
+  return <OwnerLimits key={JSON.stringify(device.settings)} device={device} people={members.filter((m) => m.member.kind === 'human' && m.member._id !== w.me._id)} />;
+}
+
+function OwnerLimits({ device, people }: { device: Device; people: Member[] }) {
+  const update = useMutation(api.runLimits.update);
+  const [allowed, setAllowed] = useState(device.settings!.allowed);
+  const [daily, setDaily] = useState(String(device.settings!.dailyLimit));
+  const [overrides, setOverrides] = useState<Record<string, string>>(() => Object.fromEntries(device.settings!.overrides.map((o) => [o.memberId, o.limit === null ? 'unlimited' : String(o.limit)])));
+  const [saving, setSaving] = useState(false);
+  const toggle = (id: Id<'members'>, yes: boolean) => {
+    setAllowed((ids) => yes ? [...ids, id] : ids.filter((x) => x !== id));
+    if (!yes) setOverrides((prev) => { const next = { ...prev }; delete next[id]; return next; });
+  };
+  return <details className="border-t border-border/70 px-3 py-3">
+    <summary className="cursor-pointer text-sm font-medium">Who can start runs</summary>
+    <form className="mt-3 space-y-3" onSubmit={async (e) => {
+      e.preventDefault();
+      setSaving(true);
+      try {
+        const currentAllowed = allowed.filter((id) => people.some((p) => p.member._id === id));
+        await update({ keyId: device.keyId, settings: { allowed: currentAllowed, dailyLimit: Number(daily), overrides: currentAllowed.flatMap((memberId) => {
+          const value = overrides[memberId];
+          return value === undefined ? [] : [{ memberId, limit: value === 'unlimited' ? null : Number(value) }];
+        }) } });
+        toast.success('Run limits saved');
+      } catch (err) { toast.error(errorText(err)); }
+      finally { setSaving(false); }
+    }}>
+      <p className="text-xs text-muted-foreground">You always have unlimited runs. Limits count runs started in the last 24 hours, including runs your agents start.</p>
+      <p className="text-xs">You · {usageText(device.access)}</p>
+      <label className="block space-y-1 text-xs">
+        <span>Default daily limit</span>
+        <Input type="number" min={0} step={1} required value={daily} onChange={(e) => setDaily(e.target.value)} aria-label={`Default daily limit on ${device.label}`} />
+      </label>
+      <fieldset className="space-y-2">
+        <legend className="mb-2 text-xs font-medium">Allow people</legend>
+        {people.length === 0 && <p className="text-xs text-muted-foreground">Invite people to this workspace to allow them here.</p>}
+        {people.map(({ member: person }) => {
+          const checked = allowed.includes(person._id);
+          const value = overrides[person._id];
+          const usage = device.usage.find((u) => u.memberId === person._id)?.access;
+          return <div key={person._id} className="space-y-2 rounded-md border p-2">
+            <label className="flex min-h-8 items-center gap-2 text-sm">
+              <Checkbox checked={checked} onCheckedChange={(yes) => toggle(person._id, yes)} />
+              <span className="min-w-0 break-words">{person.name}</span>
+            </label>
+            {checked && <>
+              <NativeSelect className="w-full" aria-label={`Run limit for ${person.name} on ${device.label}`} value={value === undefined ? 'default' : value === 'unlimited' ? 'unlimited' : 'custom'}
+                onChange={(mode) => setOverrides((prev) => { const next = { ...prev }; if (mode === 'default') delete next[person._id]; else next[person._id] = mode === 'unlimited' ? 'unlimited' : daily; return next; })}
+                options={[{ value: 'default', label: `Default (${daily} per day)` }, { value: 'custom', label: 'Custom daily limit' }, { value: 'unlimited', label: 'Unlimited' }]} />
+              {value !== undefined && value !== 'unlimited' && <Input type="number" min={0} step={1} required value={value} aria-label={`Custom daily limit for ${person.name} on ${device.label}`}
+                onChange={(e) => setOverrides((prev) => ({ ...prev, [person._id]: e.target.value }))} />}
+              {usage && <p className="text-xs text-muted-foreground">{usageText(usage)} today (rolling 24 hours)</p>}
+            </>}
+          </div>;
+        })}
+      </fieldset>
+      <Button type="submit" size="sm" disabled={saving}>{saving ? 'Saving…' : 'Save run limits'}</Button>
+    </form>
+  </details>;
+}

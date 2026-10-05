@@ -1,11 +1,13 @@
 import { v } from 'convex/values';
-import { mutation, query } from './_generated/server';
+import { action, internalMutation, mutation, query } from './_generated/server';
+import { internal } from './_generated/api';
 import type { MutationCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import schema, { runStatus } from './schema';
 import { assertCan, atLeast, fail, memberOf, permsFor, requireMember } from './lib/access';
 import { notify } from './lib/notify';
 import { post } from './messages';
+import { deviceAccess, deviceFor, notifyRefusal, starterFor } from './lib/runPolicy';
 
 const DAY = 86_400_000;
 export const TAIL_MAX = 4000;
@@ -34,7 +36,7 @@ export type SummonArgs = {
 };
 
 /** Queue a run for an agent. A runner on its device picks it up. */
-export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs): Promise<Id<'runs'>> {
+export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs): Promise<Id<'runs'> | { error: { code: string; message: string } }> {
   const agent = await ctx.db.get('members', a.agentId);
   if (!agent || agent.kind !== 'agent' || agent.removed || agent.workspaceId !== by.workspaceId) fail('not_found', 'No such agent');
   if (agent._id === by._id) fail('bad_request', 'An agent cannot summon itself');
@@ -47,10 +49,23 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
   const key = issue && project ? `${project.key}-${issue.number}` : undefined;
   const prompt = a.prompt.trim().slice(0, 20000);
   if (!prompt) fail('bad_request', 'Say what the agent should do');
+  const device = await deviceFor(ctx, agent);
+  if (!device) return { error: { code: 'bad_request', message: `${agent.name} has no connected device with an active human owner. Ask its owner to reconnect it on the Agents page.` } };
+  const starter = await starterFor(ctx, by);
+  if (!starter) return { error: { code: 'forbidden', message: `Cannot resolve ${by.name} to a connected device's human owner. Ask ${device.owner.name} about runs on ${device.key.label}.` } };
+  const access = await deviceAccess(ctx, device.key, device.owner, starter);
+  if (!access.allowed) {
+    await notifyRefusal(ctx, device.key, device.owner, starter, access.reason!);
+    // Throwing here would roll back the owner's notification. API boundaries
+    // turn this committed refusal into an error after this mutation completes.
+    return { error: { code: device.key.runSettings?.allowed.includes(starter._id) ? 'rate_limited' : 'forbidden', message: access.reason! } };
+  }
   const runId = await ctx.db.insert('runs', {
     workspaceId: by.workspaceId,
     agentId: agent._id,
     requestedBy: by._id,
+    starterId: starter._id,
+    deviceKeyId: device.key._id,
     prompt: preamble(agent, by, project ? `${workspace.name} / ${project.name}` : workspace.name, key) + prompt,
     projectId,
     issueId: a.issueId,
@@ -62,20 +77,34 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
   return runId;
 }
 
-export const start = mutation({
-  args: {
-    agentId: v.id('members'),
-    prompt: v.string(),
-    projectId: v.optional(v.id('projects')),
-    issueId: v.optional(v.id('issues')),
-    channelId: v.optional(v.id('channels')),
-  },
-  returns: v.id('runs'),
+const startArgs = {
+  agentId: v.id('members'),
+  prompt: v.string(),
+  projectId: v.optional(v.id('projects')),
+  issueId: v.optional(v.id('issues')),
+  channelId: v.optional(v.id('channels')),
+};
+
+export const queue = internalMutation({
+  args: startArgs,
+  returns: v.union(v.id('runs'), v.object({ error: v.object({ code: v.string(), message: v.string() }) })),
   handler: async (ctx, a) => {
     const agent = await ctx.db.get('members', a.agentId);
     if (!agent) fail('not_found', 'No such agent');
     const me = await requireMember(ctx, agent.workspaceId);
     return await summon(ctx, me, a);
+  },
+});
+
+/** The queue mutation commits refusal notifications before the caller hears
+ *  an error. The run itself and its quota check remain one transaction. */
+export const start = action({
+  args: startArgs,
+  returns: v.id('runs'),
+  handler: async (ctx, a): Promise<Id<'runs'>> => {
+    const result = await ctx.runMutation(internal.runs.queue, a);
+    if (typeof result !== 'string') fail(result.error.code, result.error.message);
+    return result;
   },
 });
 

@@ -7,12 +7,13 @@ test('a summoned run has instructions, can be listed, and can be cancelled', asy
   const owner = await signIn(t, 'Rohit');
   const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
   const ownerId = (await owner.query(api.members.list, { workspaceId }))[0].member._id;
+  const { id: keyId } = await owner.mutation(api.keys.create, { workspaceId, label: 'Test device' });
   const agentId = await t.run(async (ctx) => ctx.db.insert('members', {
     workspaceId, kind: 'agent', name: 'codex@test', role: 'member',
-    agent: { runtime: 'local', createdBy: ownerId },
+    agent: { runtime: 'local', createdBy: ownerId, keyId },
   }));
 
-  const runId = await owner.mutation(api.runs.start, { agentId, prompt: 'Summarize the plan' });
+  const runId = await owner.action(api.runs.start, { agentId, prompt: 'Summarize the plan' });
   const rows = await owner.query(api.runs.list, { workspaceId });
   expect(rows).toHaveLength(1);
   expect(rows[0].run.prompt).toContain('Summarize the plan');
@@ -28,11 +29,12 @@ test('a stranger cannot see or cancel runs', async () => {
   const owner = await signIn(t, 'Rohit');
   const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
   const ownerId = (await owner.query(api.members.list, { workspaceId }))[0].member._id;
+  const { id: keyId } = await owner.mutation(api.keys.create, { workspaceId, label: 'Test device' });
   const agentId = await t.run(async (ctx) => ctx.db.insert('members', {
     workspaceId, kind: 'agent', name: 'codex@test', role: 'member',
-    agent: { runtime: 'local', createdBy: ownerId },
+    agent: { runtime: 'local', createdBy: ownerId, keyId },
   }));
-  const runId = await owner.mutation(api.runs.start, { agentId, prompt: 'Summarize' });
+  const runId = await owner.action(api.runs.start, { agentId, prompt: 'Summarize' });
   const stranger = await signIn(t, 'Stranger');
   expect(await stranger.query(api.runs.list, { workspaceId })).toEqual([]);
   await expect(stranger.mutation(api.runs.cancel, { runId })).rejects.toThrow();

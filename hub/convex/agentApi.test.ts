@@ -62,7 +62,7 @@ test('a device cannot claim another key’s run or finish an unclaimed run', asy
   await t.mutation(internal.agentApi.call, { tokenHash: h2, agent: 'codex@two', action: 'checkin', args: {} });
   const members = await owner.query(api.members.list, { workspaceId });
   const agentId = members.find((m) => m.member.name === 'codex@one')!.member._id;
-  const runId = await owner.mutation(api.runs.start, { agentId, prompt: 'Test the runner' });
+  const runId = await owner.action(api.runs.start, { agentId, prompt: 'Test the runner' });
   await expect(t.mutation(internal.agentApi.call, {
     tokenHash: h2, agent: 'codex@two', action: 'run_claim', args: { id: runId, device: 'two' },
   })).rejects.toThrow(/No such run/);

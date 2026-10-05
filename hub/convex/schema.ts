@@ -50,6 +50,12 @@ export const runStatus = v.union(
   v.literal('cancelled'),
 );
 
+export const runSettings = v.object({
+  allowed: v.array(v.id('members')),
+  dailyLimit: v.number(),
+  overrides: v.array(v.object({ memberId: v.id('members'), limit: v.union(v.number(), v.null()) })),
+});
+
 export default defineSchema({
   users: defineTable({
     // Optional so rows made while sign-in ran on Convex Auth still validate;
@@ -268,6 +274,8 @@ export default defineSchema({
     workspaceId: v.id('workspaces'),
     agentId: v.id('members'),
     requestedBy: v.id('members'),
+    starterId: v.optional(v.id('members')), // the human spending the device owner's subscription
+    deviceKeyId: v.optional(v.id('apiKeys')),
     prompt: v.string(),
     projectId: v.optional(v.id('projects')),
     issueId: v.optional(v.id('issues')),
@@ -286,6 +294,7 @@ export default defineSchema({
     // A runner asks only for its own device's cancelled runs.
     .index('by_workspaceId_and_status_and_device', ['workspaceId', 'status', 'device'])
     .index('by_agentId_and_status', ['agentId', 'status'])
+    .index('by_deviceKeyId_and_starterId', ['deviceKeyId', 'starterId'])
     .index('by_issueId', ['issueId']),
 
   /* Keys for agents outside the browser: the MCP server and the runner on a
@@ -301,12 +310,21 @@ export default defineSchema({
     createdBy: v.id('members'),
     lastUsedAt: v.optional(v.number()),
     revoked: v.boolean(),
+    runSettings: v.optional(runSettings), // absent means owner only, with a default of 20
     // Someone pressed Update for this device. Here because the runner's live query already reads
     // its key, so the press reaches it at no extra cost (agentLive.runnerWatch).
     updateRequestedAt: v.optional(v.number()),
   })
     .index('by_tokenHash', ['tokenHash'])
     .index('by_workspaceId', ['workspaceId']),
+
+  // One receipt per person and device, regardless of how often a run is refused.
+  runRefusals: defineTable({
+    workspaceId: v.id('workspaces'),
+    deviceKeyId: v.id('apiKeys'),
+    starterId: v.id('members'),
+    notifiedAt: v.number(),
+  }).index('by_deviceKeyId_and_starterId', ['deviceKeyId', 'starterId']),
 
   /* Connecting a device: Atlas shows a one-time code inside a single setup
      command; the device trades it for its key. Only hashes are stored. */
