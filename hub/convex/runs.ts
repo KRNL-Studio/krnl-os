@@ -4,11 +4,11 @@ import { internal } from './_generated/api';
 import type { MutationCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import schema, { runStatus } from './schema';
-import { access as reach, assertCan, atLeast, fail, lets, memberOf, permsAt, permsFor, requireMember } from './lib/access';
+import { access as reach, assertCan, atLeast, fail, lets, memberOf, permsAt, permsFor, requireMember, runStarters, starterFor } from './lib/access';
 import { reportChannel } from './folders';
 import { notify } from './lib/notify';
 import { post } from './messages';
-import { deviceAccess, deviceFor, notifyRefusal, starterFor } from './lib/runPolicy';
+import { deviceAccess, deviceFor, notifyRefusal } from './lib/runPolicy';
 
 const DAY = 86_400_000;
 export const TAIL_MAX = 4000;
@@ -57,8 +57,12 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
   if (!prompt) fail('bad_request', 'Say what the agent should do');
   const device = await deviceFor(ctx, agent);
   if (!device) return { error: { code: 'bad_request', message: `${agent.name} has no connected device with an active human owner. Ask its owner to reconnect it on the Agents page.` } };
+  // An agent narrowed to someone else's runs starts runs only for them (lib/access.ts starterFor).
   const starter = await starterFor(ctx, by);
-  if (!starter) return { error: { code: 'forbidden', message: `Cannot resolve ${by.name} to a connected device's human owner. Ask ${device.owner.name} about runs on ${device.key.label}.` } };
+  if (!starter) {
+    const busy = (await runStarters(ctx, by)).length > 0;
+    return { error: { code: 'forbidden', message: busy ? `${by.name} is working on runs other people started, so it cannot start a run for more than one of them. Try again when they end.` : `Cannot resolve ${by.name} to a connected device's human owner. Ask ${device.owner.name} about runs on ${device.key.label}.` } };
+  }
   const access = await deviceAccess(ctx, device.key, device.owner, starter);
   if (!access.allowed) {
     await notifyRefusal(ctx, device.key, device.owner, starter, access.reason!);
@@ -167,7 +171,9 @@ export const list = query({
       if (hidden && run.channelId && !(await ac.open((await ctx.db.get('channels', run.channelId))?.folderId))) continue;
       const agent = await ctx.db.get('members', run.agentId);
       const by = await ctx.db.get('members', run.requestedBy);
-      out.push({ run, agent: { _id: run.agentId, name: agent?.name ?? 'agent' }, requestedBy: by?.name ?? 'someone' });
+      // The hashes of a run's secrets stay on the server.
+      const { tokenHash: _t, releaseHash: _r, ...shown } = run;
+      out.push({ run: shown, agent: { _id: run.agentId, name: agent?.name ?? 'agent' }, requestedBy: by?.name ?? 'someone' });
     }
     return out.sort((a, b) => b.run._creationTime - a.run._creationTime);
   },

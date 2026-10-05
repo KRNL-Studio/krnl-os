@@ -8,9 +8,11 @@
  * call to the hub's agent API (POST <url>/api/agent).
  *
  * Configure with environment variables, or ~/.atlas/agent.json:
- *   ATLAS_URL    Atlas's address, e.g. https://atlas.krnl.studio
- *   ATLAS_KEY    a key from Settings → Agents
- *   ATLAS_AGENT  who this is, e.g. claude-code@macbook
+ *   ATLAS_URL        Atlas's address, e.g. https://atlas.krnl.studio
+ *   ATLAS_KEY        a key from Settings → Agents
+ *   ATLAS_AGENT      who this is, e.g. claude-code@macbook
+ *   ATLAS_RUN_TOKEN  in a run the runner started: the run's own token, used instead of any key.
+ *                    It speaks only as the run's agent, and only while the run is going.
  *
  *   claude mcp add atlas -- node /path/to/atlas-mcp.mjs
  */
@@ -26,7 +28,7 @@ try {
   /* no file: environment only */
 }
 const URL_ = (process.env.ATLAS_URL || file.url || '').replace(/\/+$/, '');
-const KEY = process.env.ATLAS_KEY || file.key || '';
+const KEY = process.env.ATLAS_RUN_TOKEN || process.env.ATLAS_KEY || file.key || '';
 const DEFAULT_AGENT = process.env.ATLAS_AGENT || file.agent || `agent@${os.hostname().split('.')[0]}`;
 
 async function api(action, args, agent) {
@@ -184,8 +186,8 @@ const TOOLS = [
   T('atlas_runs', 'Recent agent runs and how they went.', { to: { type: 'string' }, status: { type: 'string' } }),
 ];
 
-// A run is started by whoever asked in chat, so history stays out of reach there.
-const IN_RUN = !!process.env.ATLAS_RUN_ID;
+// A run is started by whoever asked in chat, so history stays out of reach there (the hub refuses it too).
+const IN_RUN = !!(process.env.ATLAS_RUN_ID || process.env.ATLAS_RUN_TOKEN);
 const visible = () => TOOLS.filter((t) => !(IN_RUN && /history/.test(t.action)));
 
 async function call(name, args) {

@@ -46,7 +46,17 @@
  * Security, unchanged from the first runner: the command line comes from this
  * file, never from the run; no shell; the prompt is one argv element (or
  * stdin); the working directory must resolve inside a `dirs` entry after
- * realpath; the key goes only to the Authorization header and the child's env.
+ * realpath; the key goes only to the Authorization header.
+ *
+ * Sealed runs: claiming a run returns its own token, and the child gets that
+ * (ATLAS_RUN_TOKEN), never the device key. The token speaks only as the run's
+ * agent, with no more than its starter can reach, and only while the run is
+ * going. The claim also returns a release secret the runner keeps to itself:
+ * its last report, sent once the child has exited, lets go of the run. Until
+ * then the runner sends a heartbeat for it at least every few minutes, quiet
+ * or not, so the hub keeps every call from this device cut to the run's
+ * starter. A hub that issues no token (an older one) gets the old behaviour:
+ * the child has the device key.
  *
  * Flags: --once (one cycle, wait for what it started, exit), --check
  * (validate config and connection, exit), --verbose,
@@ -88,6 +98,8 @@ const IDLE_POLL_MS = Number(process.env.ATLAS_RUNNER_IDLE_MS) || 30_000;
 // With one: just a heartbeat, so Atlas keeps showing this device's agents as ready (it shows them for 3 minutes).
 const HEARTBEAT_MS = 150_000;
 const TAIL_MS = Number(process.env.ATLAS_RUNNER_TAIL_MS) || 15000;
+// A run that prints nothing still gets a heartbeat this often, so the hub keeps counting it (it stops after 30 minutes of silence).
+const RUN_BEAT_MS = Number(process.env.ATLAS_RUNNER_BEAT_MS) || 4 * 60_000;
 const KILL_GRACE_MS = 10_000;
 const TAIL_BYTES = 3000;
 const RING_BYTES = 32768;
@@ -152,7 +164,7 @@ const ATLAS_TOOLS = [
 ];
 
 /** The command line for a built-in agent. The Atlas MCP server is handed to
- *  the CLI for this run only; its key reaches it through the environment. */
+ *  the CLI for this run only; the run's token reaches it through the environment. */
 const PRESETS = {
   claude: (bin) => [
     bin, '-p', '{prompt}',
@@ -167,7 +179,7 @@ const PRESETS = {
     '-c', 'mcp_servers.atlas.enabled=true',
     '-c', `mcp_servers.atlas.command=${JSON.stringify(process.execPath)}`,
     '-c', `mcp_servers.atlas.args=${JSON.stringify([MCP_PATH])}`,
-    '-c', 'mcp_servers.atlas.env_vars=["ATLAS_AGENT","ATLAS_URL","ATLAS_KEY","ATLAS_RUN_ID"]',
+    '-c', 'mcp_servers.atlas.env_vars=["ATLAS_AGENT","ATLAS_URL","ATLAS_KEY","ATLAS_RUN_ID","ATLAS_RUN_TOKEN"]',
     '-c', `mcp_servers.atlas.enabled_tools=${JSON.stringify(ATLAS_TOOLS)}`,
     ...ATLAS_TOOLS.flatMap((t) => ['-c', `mcp_servers.atlas.tools.${t}.approval_mode="approve"`]),
     '{prompt}',
@@ -409,8 +421,11 @@ async function report(runId, args) {
   }
 }
 
-/** Start a claimed run. `started` is called once it is in `active` (or refused). */
-async function launch(run, started = () => {}) {
+/** Start a claimed run. `started` is called once it is in `active` (or refused). `claim` is what
+ *  run_claim returned: the run's own token for the child and the release secret for the last report,
+ *  both missing from a hub that does not issue them. */
+async function launch(run, started = () => {}, claim = {}) {
+  const finalReport = (args) => report(run.id, { ...args, ...(claim.release ? { release: claim.release } : {}) });
   // A named agent (Scout) runs as one of this device's agents (claude-code@macbook).
   const agent = MINE[run.via || run.agent];
   let cwd, p;
@@ -420,17 +435,22 @@ async function launch(run, started = () => {}) {
   } catch (e) {
     started();
     say(`run ${run.id} refused: ${e.message}`);
-    return report(run.id, { status: 'failed', tail: `[atlas-runner] ${e.message}` });
+    return finalReport({ status: 'failed', tail: `[atlas-runner] ${e.message}` });
   }
-  const env = { ...process.env, ATLAS_AGENT: run.agent, ATLAS_URL: cfg.url, ATLAS_KEY: cfg.key, ATLAS_RUN_ID: run.id };
+  const env = { ...process.env, ATLAS_AGENT: run.agent, ATLAS_URL: cfg.url, ATLAS_RUN_ID: run.id };
+  // The run's own token, not the device key; only a hub that issues none gets the key.
+  if (claim.token) {
+    env.ATLAS_RUN_TOKEN = claim.token;
+    delete env.ATLAS_KEY;
+  } else env.ATLAS_KEY = cfg.key;
   let child;
   try {
     child = spawn(p.file, p.args, { cwd, env, shell: false, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true, ...(p.opts || {}) });
   } catch (e) {
     started();
-    return report(run.id, { status: 'failed', tail: `[atlas-runner] could not start ${p.file}: ${e.message}` });
+    return finalReport({ status: 'failed', tail: `[atlas-runner] could not start ${p.file}: ${e.message}` });
   }
-  const entry = { run, child, ring: '', lastTail: '', killed: null, done: false, started: Date.now() };
+  const entry = { run, child, ring: '', lastTail: '', killed: null, done: false, started: Date.now(), lastSent: Date.now() };
   active.set(run.id, entry);
   started();
   say(`▸ ${run.agent} started run ${run.id} in ${cwd}`);
@@ -445,13 +465,15 @@ async function launch(run, started = () => {}) {
   if (p.stdin !== null) child.stdin.end(p.stdin, 'utf8');
   else child.stdin.end();
 
+  // New output goes up as it comes; with none, a bare heartbeat says the run is still going.
   entry.tailTimer = setInterval(() => {
     const tail = tailOf(entry.ring);
-    if (tail && tail !== entry.lastTail) {
-      entry.lastTail = tail;
-      api('run_update', { id: run.id, tail }).catch((e) => log(`tail: ${e.message}`));
-    }
-  }, TAIL_MS);
+    const fresh = tail && tail !== entry.lastTail;
+    if (!fresh && Date.now() - entry.lastSent < RUN_BEAT_MS) return;
+    if (fresh) entry.lastTail = tail;
+    entry.lastSent = Date.now();
+    api('run_update', fresh ? { id: run.id, tail } : { id: run.id }).catch((e) => log(`${fresh ? 'tail' : 'heartbeat'}: ${e.message}`));
+  }, Math.min(TAIL_MS, RUN_BEAT_MS));
   entry.timeout = setTimeout(() => terminate(entry, 'timeout'), cfg.timeoutMinutes * 60_000);
 
   const end = (code, signal, err) => {
@@ -471,7 +493,7 @@ async function launch(run, started = () => {}) {
     else if (typeof code === 'number') [status, exit, out] = [code === 0 ? 'done' : 'failed', code, tail];
     else [status, out] = ['failed', note(`killed by ${signal}`)];
     say(`■ ${run.agent} run ${run.id}: ${status}${exit !== undefined ? ` (exit ${exit})` : ''} after ${Math.round((Date.now() - entry.started) / 1000)}s`);
-    return report(run.id, { status, exit, tail: out });
+    return finalReport({ status, exit, tail: out });
   };
   child.on('error', (e) => end(null, null, e));
   child.on('close', (code, signal) => end(code, signal));
@@ -506,13 +528,14 @@ async function cycle() {
     if (stopping || applying || pendingKit?.pressed || active.size + starting >= cfg.maxConcurrent) break;
     if (active.has(run.id) || !MINE[run.via || run.agent]) continue;
     starting++;
-    let won = false;
+    let claim = {};
     try {
-      won = (await api('run_claim', { id: run.id, device: cfg.device, runner: RUNNER_ID })).won;
+      // hold: the hub returns the run's token and a release secret (an older hub ignores it and returns neither).
+      claim = await api('run_claim', { id: run.id, device: cfg.device, runner: RUNNER_ID, hold: true });
     } finally {
-      if (!won) starting--;
+      if (!claim.won) starting--;
     }
-    if (won) void launch(run, () => starting--);
+    if (claim.won) void launch(run, () => starting--, claim);
   }
 }
 

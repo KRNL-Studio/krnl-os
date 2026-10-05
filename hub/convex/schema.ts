@@ -305,7 +305,10 @@ export default defineSchema({
     device: v.optional(v.string()),
     claimedBy: v.optional(v.string()), // the runner instance that won it
     startedAt: v.optional(v.number()),
-    heartbeatAt: v.optional(v.number()), // the runner's last update; a running run silent for 30 minutes stops narrowing its agent
+    heartbeatAt: v.optional(v.number()), // the runner's last word about it (claim, output or heartbeat); silent for 30 minutes, it stops counting
+    tokenHash: v.optional(v.string()), // sha-256 of the run's own token, handed to its process instead of the device key
+    releaseHash: v.optional(v.string()), // sha-256 of the secret only the runner holds: its last report lets go of the run
+    releasedAt: v.optional(v.number()), // when the runner let go of it (its process has ended); until then it narrows its device
     endedAt: v.optional(v.number()),
     exit: v.optional(v.number()),
     tail: v.optional(v.string()),
@@ -316,6 +319,9 @@ export default defineSchema({
     .index('by_workspaceId_and_status_and_device', ['workspaceId', 'status', 'device'])
     .index('by_agentId_and_status', ['agentId', 'status'])
     .index('by_deviceKeyId_and_starterId', ['deviceKeyId', 'starterId'])
+    // The runs a device's runner still holds and has heard from lately (lib/access.ts heldRuns).
+    .index('by_deviceKeyId_and_releasedAt_and_heartbeatAt', ['deviceKeyId', 'releasedAt', 'heartbeatAt'])
+    .index('by_tokenHash', ['tokenHash'])
     .index('by_issueId', ['issueId']),
 
   /* Keys for agents outside the browser: the MCP server and the runner on a

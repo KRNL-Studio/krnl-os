@@ -62,7 +62,7 @@ function OwnerLimits({ device, people }: { device: Device; people: Member[] }) {
       </label>
       <fieldset className="space-y-2">
         <legend className="mb-2 text-xs font-medium">Allow people</legend>
-        <p className="mb-2 text-xs text-muted-foreground">For now, a run someone starts here can still reach restricted folders your agents can see. Keep restricted work away from devices you open to others until runs get their own access.</p>
+        <p className="mb-2 text-xs text-muted-foreground">A run someone starts here reaches in Atlas only what they can see, and while it is going, every agent on this device, your own sessions too, is held to that, with your history closed. But the run works as your account on this machine, so it can read whatever that account can on disk: your files, other tools' logins, other runs going at the same time. Allow only people you would trust with that account.</p>
         {people.length === 0 && <p className="text-xs text-muted-foreground">Invite people to this workspace to allow them here.</p>}
         {people.map(({ member: person }) => {
           const checked = allowed.includes(person._id);

@@ -22,8 +22,9 @@ const json = (body: unknown, status = 200) =>
 
 /**
  * The agent API: POST /api/agent
- *   Authorization: Bearer <key from Settings → Agents>
+ *   Authorization: Bearer <key from Settings → Agents, or a run's own token>
  *   { "agent": "claude-code@macbook", "action": "checkin", "args": { ... } }
+ * A run's token speaks only as its run's agent, so "agent" may be left out with one.
  * Answers { result } or { error: { code, message } }.
  */
 http.route({
@@ -40,21 +41,23 @@ http.route({
       return json({ error: { code: 'bad_request', message: 'Body must be JSON' } }, 400);
     }
     const b = (body ?? {}) as { agent?: unknown; action?: unknown; args?: unknown };
-    if (typeof b.agent !== 'string' || typeof b.action !== 'string') {
+    // A run's own token is its agent, so it may leave the name out; a device key must give one.
+    if ((b.agent !== undefined && typeof b.agent !== 'string') || typeof b.action !== 'string') {
       return json({ error: { code: 'bad_request', message: 'Send { agent, action, args }' } }, 400);
     }
+    const agent = typeof b.agent === 'string' ? b.agent : '';
     const tokenHash = await sha256(token);
     try {
       if (b.action === 'doc_write') {
         const a = (b.args ?? {}) as { markdown?: unknown; mode?: unknown };
         if (typeof a.markdown !== 'string') return json({ error: { code: 'bad_request', message: 'markdown is required' } }, 400);
-        const { docId, created } = await ctx.runMutation(internal.agentApi.prepareDocWrite, { tokenHash, agent: b.agent, args: b.args ?? {} });
+        const { docId, created } = await ctx.runMutation(internal.agentApi.prepareDocWrite, { tokenHash, agent, args: b.args ?? {} });
         if (!created) {
           await ctx.runAction(internal.docsNode.writeMarkdown, { docId, markdown: a.markdown, mode: a.mode === 'append' ? 'append' : 'replace' });
         }
         return json({ result: { id: docId, created } });
       }
-      const call = { tokenHash, agent: b.agent, action: b.action, args: b.args ?? {} };
+      const call = { tokenHash, agent, action: b.action, args: b.args ?? {} };
       if (READ_ACTIONS.has(b.action)) {
         // Reads run as a query (no writes). Throttled per key, so a runaway poll loop cannot eat the plan.
         const { ok, retryAfter } = await limiter.limit(ctx, 'agentRead', { key: tokenHash });
