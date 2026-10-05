@@ -2,7 +2,8 @@ import type { MutationCtx } from '../_generated/server';
 import type { Doc, Id } from '../_generated/dataModel';
 import { atLeast, foldersOf, letsIn, permsFor } from './access';
 import { plain } from './mentions';
-import { defaultChannel, summon } from '../runs';
+import { summon } from '../runs';
+import { channelWithin } from '../folders';
 import { notify } from './notify';
 
 /** An agent was mentioned or given an issue. Put it to work:
@@ -63,7 +64,8 @@ export async function onAgentAddressed(
   if (!prompt) return;
   const result = await summon(ctx, a.by, { agentId: a.agent._id, prompt, projectId, issueId: a.issueId, channelId: a.channel?._id });
   if (typeof result !== 'string') {
-    const channelId = a.channel?._id ?? await defaultChannel(ctx, a.by.workspaceId, projectId);
+    // Never wider than the issue it is about (see folders.ts, channelWithin).
+    const channelId = a.channel?._id ?? (await channelWithin(ctx, a.by.workspaceId, projectId, [issue?.folderId]));
     // A trusted system reply needs no posting grant on the target agent. The
     // person's original message has already passed the channel's access check.
     const messageId = channelId ? await ctx.db.insert('messages', {

@@ -4,7 +4,7 @@ import { internal } from './_generated/api';
 import type { MutationCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import schema, { runStatus } from './schema';
-import { access, assertCan, atLeast, fail, letsIn, memberOf, permsAt, permsFor, requireMember } from './lib/access';
+import { access as reach, assertCan, atLeast, fail, letsIn, memberOf, permsAt, permsFor, requireMember } from './lib/access';
 import { reportChannel } from './folders';
 import { notify } from './lib/notify';
 import { post } from './messages';
@@ -42,11 +42,11 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
   if (!agent || agent.kind !== 'agent' || agent.removed || agent.workspaceId !== by.workspaceId) fail('not_found', 'No such agent');
   if (agent._id === by._id) fail('bad_request', 'An agent cannot summon itself');
   const issue = a.issueId ? await ctx.db.get('issues', a.issueId) : null;
-  if (a.issueId && (!issue || issue.workspaceId !== by.workspaceId || !(await access(ctx, by).open(issue.folderId)))) fail('not_found', 'No such issue');
+  if (a.issueId && (!issue || issue.workspaceId !== by.workspaceId || !(await reach(ctx, by).open(issue.folderId)))) fail('not_found', 'No such issue');
   // The agent must be let into the issue's (and the channel's) folder too, or the run would hand it what it cannot see.
   const asked = a.channelId ? await ctx.db.get('channels', a.channelId) : null;
-  if (a.channelId && (!asked || asked.workspaceId !== by.workspaceId || !(await access(ctx, by).open(asked.folderId)))) fail('not_found', 'No such channel');
-  const folders = await access(ctx, by).folders();
+  if (a.channelId && (!asked || asked.workspaceId !== by.workspaceId || !(await reach(ctx, by).open(asked.folderId)))) fail('not_found', 'No such channel');
+  const folders = await reach(ctx, by).folders();
   if (!letsIn(folders, issue?.folderId, agent) || !letsIn(folders, asked?.folderId, agent)) fail('forbidden', `${agent.name} is not in the folder this is in`);
   const projectId = a.projectId ?? issue?.projectId;
   await assertCan(ctx, by, projectId, 'agents', 'edit');
@@ -157,7 +157,7 @@ export const list = query({
       }
     }
     const out = [];
-    const ac = access(ctx, me);
+    const ac = reach(ctx, me);
     const hidden = await ac.hidesAny();
     for (const run of rows) {
       if (run.workspaceId !== workspaceId) continue;

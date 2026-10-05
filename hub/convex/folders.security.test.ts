@@ -17,7 +17,7 @@ async function world() {
   await priya.mutation(api.rooms.enter, { code: display });
   const sam = await signIn(t, 'Sam');
   await sam.mutation(api.rooms.enter, { code: display });
-  const { key } = await owner.mutation(api.keys.create, { workspaceId: ws, label: 'MacBook' });
+  const { id: keyId, key } = await owner.mutation(api.keys.create, { workspaceId: ws, label: 'MacBook' });
   const tokenHash = await sha256(key);
   const as = (agent: string) => ({
     call: (action: string, args: Record<string, unknown> = {}, run?: string) =>
@@ -32,6 +32,8 @@ async function world() {
   const members = await owner.query(api.members.list, { workspaceId: ws });
   const id = (name: string) => members.find((m) => m.member.name === name)!.member._id;
   const ids = { priya: id('Priya'), sam: id('Sam'), scout: id('scout@mac'), codex: id('codex@mac') };
+  // Priya and Sam may start runs on Rohit's device.
+  await owner.mutation(api.runLimits.update, { keyId, settings: { allowed: [ids.priya, ids.sam], dailyLimit: 20, overrides: [] } });
 
   const adminF = await owner.mutation(api.folders.create, { projectId: res, name: 'Admin' });
   await owner.mutation(api.folders.setAccess, { folderId: adminF, members: [ids.priya, ids.scout] });
@@ -73,7 +75,7 @@ test('an agent outside a folder is kept out by every route', async () => {
   const msg = await priya.mutation(api.messages.send, { channelId: payroll, body: `<@${ids.codex}> salary bands are in` });
   await priya.mutation(api.issues.update, { issueId: issue.id, assigneeId: ids.codex });
   // A run on RES-1 for the agent that is inside.
-  const runId = await priya.mutation(api.runs.start, { agentId: ids.scout, prompt: 'Review the salaries', issueId: issue.id });
+  const runId = await priya.action(api.runs.start, { agentId: ids.scout, prompt: 'Review the salaries', issueId: issue.id });
 
   await expect(codex.read('thread', { id: msg })).rejects.toThrow('No such thread');
   const checkin = await codex.call('checkin', { full: true });
@@ -92,20 +94,20 @@ test('an agent outside a folder is kept out by every route', async () => {
   expect((await sam.query(api.runs.list, { workspaceId: ws })).map((r) => r.run._id)).not.toContain(runId);
   expect((await priya.query(api.runs.list, { workspaceId: ws })).map((r) => r.run._id)).toContain(runId);
   // Nor may anyone start an agent on it that the folder keeps out.
-  await expect(priya.mutation(api.runs.start, { agentId: ids.codex, prompt: 'go', issueId: issue.id })).rejects.toThrow(/codex@mac is not in the folder/);
+  await expect(priya.action(api.runs.start, { agentId: ids.codex, prompt: 'go', issueId: issue.id })).rejects.toThrow(/codex@mac is not in the folder/);
   void t;
 });
 
 test('run results land only where the issue could be seen', async () => {
   const { priya, sam, scout, ids, payroll, issue, hrIssue, general, said, ws } = await world();
   // RES-1 is in Admin, which has #payroll: the result goes there, never to #general.
-  const run1 = await priya.mutation(api.runs.start, { agentId: ids.scout, prompt: 'Sum the bands', issueId: issue.id });
+  const run1 = await priya.action(api.runs.start, { agentId: ids.scout, prompt: 'Sum the bands', issueId: issue.id });
   await finishRun(scout, run1, 'band totals: 4.2m');
   expect(await said(priya, payroll)).toContain('band totals: 4.2m');
   expect(await said(sam, general)).not.toContain('band totals');
 
   // RES-2 is in HR, which has no channel: only Priya, who started it, hears.
-  const run2 = await priya.mutation(api.runs.start, { agentId: ids.scout, prompt: 'Look into it', issueId: hrIssue.id });
+  const run2 = await priya.action(api.runs.start, { agentId: ids.scout, prompt: 'Look into it', issueId: hrIssue.id });
   await finishRun(scout, run2, 'the grievance is about pay');
   expect(await said(sam, general)).not.toContain('grievance');
   expect(await said(priya, general)).not.toContain('grievance');
@@ -137,7 +139,7 @@ test('someone outside a folder cannot reach it through an agent that is inside',
   expect(await scout.read('folders')).toEqual([]);
 
   // A run Priya starts lets that run (named in the call) reach what she can.
-  const priyaRun = await priya.mutation(api.runs.start, { agentId: ids.scout, prompt: 'Check the bands' });
+  const priyaRun = await priya.action(api.runs.start, { agentId: ids.scout, prompt: 'Check the bands' });
   expect((await scout.read('doc_read', { id: doc }, priyaRun)).title).toBe('Salaries');
   await expect(scout.read('doc_read', { id: doc })).rejects.toThrow(/No doc/);
 
@@ -147,7 +149,7 @@ test('someone outside a folder cannot reach it through an agent that is inside',
   expect((await scout.read('doc_read', { id: doc })).title).toBe('Salaries');
 
   // The same through runs.start.
-  const direct = await sam.mutation(api.runs.start, { agentId: ids.scout, prompt: 'read the Salaries doc' });
+  const direct = await sam.action(api.runs.start, { agentId: ids.scout, prompt: 'read the Salaries doc' });
   await expect(scout.read('doc_read', { id: doc }, direct)).rejects.toThrow(/No doc/);
   await expect(scout.read('docs', { project: 'ResumeGuru' })).resolves.toEqual([]);
   void priya;

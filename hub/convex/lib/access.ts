@@ -76,7 +76,8 @@ export function isAdmin(m: Doc<'members'>) {
 
 /* ------------------------------------------------------------------ agents in a run
    A run carries the access of whoever started it, not only the agent's. While an agent has
-   runs queued or running, it reaches only what it and every one of their starters can; a call
+   runs queued or running, it reaches only what it and every one of their starters (who asked,
+   and the person behind an agent that asked) can; a call
    that names its run (atlas-mcp.mjs sends ATLAS_RUN_ID) is held to that run's starter alone.
    It is read from the runs table, so an agent cannot shed it by leaving the run out of a call.
    An agent with no run (a long-lived session) keeps its own access. */
@@ -106,7 +107,8 @@ export function startersOf(ctx: Ctx, m: Doc<'members'>): Promise<(Doc<'members'>
         runs = [...(await q('queued')).filter((r) => r.expiresAt > now), ...(await q('running'))];
       }
       const starters = [];
-      for (const id of new Set(runs.map((r) => r.requestedBy))) {
+      // Whoever asked, and the person behind them when an agent asked (runs.starterId).
+      for (const id of new Set(runs.flatMap((r) => (r.starterId ? [r.requestedBy, r.starterId] : [r.requestedBy])))) {
         if (id === m._id) continue;
         const s = await ctx.db.get('members', id);
         starters.push(s && s.workspaceId === m.workspaceId && !s.removed ? s : null);
