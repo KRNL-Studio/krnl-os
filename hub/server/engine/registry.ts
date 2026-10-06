@@ -21,7 +21,7 @@ export type TableInfo = {
   documentType: any;
 };
 
-const APP_NUMBERS: Record<string, number> = {
+export const APP_NUMBERS: Record<string, number> = {
   agentStatus: 10001, agentTokens: 10002, boards: 10003, channels: 10004, docs: 10005, grants: 10006,
   issueActivity: 10007, issues: 10008, members: 10009, messages: 10010, notifications: 10011,
   projects: 10012, roomCodes: 10013, runs: 10014, secrets: 10015, users: 10016, workspaces: 10017,
@@ -29,6 +29,10 @@ const APP_NUMBERS: Record<string, number> = {
   authRateLimits: 10023, authRefreshTokens: 10024, authSessions: 10025, authVerificationCodes: 10026,
   authVerifiers: 10027, historyMessages: 10028, historySessions: 10029, historyItems: 10030,
   historyNodes: 10031,
+  // Pinned at the numbers they were given from NEXT_APP_NUMBER while unpinned (by sorted name), so
+  // their existing ids keep decoding to them. Pin every new table here: an unpinned one shifts the
+  // numbers of any other unpinned table that sorts after it (registry.test.ts checks this).
+  folders: 10100, runRefusals: 10101, agentSessions: 10102,
 };
 // Tables added to the app's schema after the move get numbers from here up.
 const NEXT_APP_NUMBER = 10100;
