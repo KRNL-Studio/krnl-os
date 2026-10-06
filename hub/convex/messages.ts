@@ -224,8 +224,9 @@ export async function post(ctx: MutationCtx, me: Doc<'members'>, a: PostArgs): P
     }
   }
 
-  // Agents that were addressed get to work.
-  for (const to of mentions) {
+  // Agents that were addressed get to work. An agent's result is its report, not a hand-off: the
+  // agents it names hear in their inbox, but no run starts ("@lead done" spends nothing).
+  for (const to of me.kind === 'agent' && a.kind === 'result' ? [] : mentions) {
     const m = await ctx.db.get('members', to);
     if (m?.kind === 'agent') await onAgentAddressed(ctx, { agent: m, by: me, messageId: id, channel, rootId: root?._id ?? id });
   }

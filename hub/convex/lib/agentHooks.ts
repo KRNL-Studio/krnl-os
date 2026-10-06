@@ -22,9 +22,9 @@ export async function onAgentAddressed(
     issueId?: Id<'issues'>;
   },
 ) {
+  // An agent mentioning itself never starts a run. Another agent's mention does, as a hand-off,
+  // and summon refuses a chain that has handed off too often (runs.ts, chainFor).
   if (a.by._id === a.agent._id) return;
-  // Agents talking to agents would loop; a person has to be in the chain.
-  if (a.by.kind === 'agent') return;
   const issue = a.issueId ? await ctx.db.get('issues', a.issueId) : null;
   const projectId = a.channel?.projectId ?? issue?.projectId;
   if (!atLeast((await permsFor(ctx, a.by, projectId)).agents, 'edit')) return;
@@ -46,7 +46,7 @@ export async function onAgentAddressed(
     .query('runs')
     .withIndex('by_agentId_and_status', (q) => q.eq('agentId', a.agent._id).eq('status', 'running'))
     .take(50);
-  if ([...live, ...running].some((r) => (a.issueId && r.issueId === a.issueId) || (a.rootId && r.channelId === a.channel?._id && r.prompt.includes(a.rootId)))) return;
+  if ([...live, ...running].some((r) => (a.issueId && r.issueId === a.issueId) || (a.rootId && (r.threadId === a.rootId || (r.channelId === a.channel?._id && r.prompt.includes(a.rootId)))))) return;
 
   let prompt = '';
   if (a.messageId) {
@@ -62,7 +62,7 @@ export async function onAgentAddressed(
     prompt = `${a.by.name} assigned you ${project.key}-${issue.number}: ${issue.title}\n\n${issue.description ?? ''}`.trim();
   }
   if (!prompt) return;
-  const result = await summon(ctx, a.by, { agentId: a.agent._id, prompt, projectId, issueId: a.issueId, channelId: a.channel?._id });
+  const result = await summon(ctx, a.by, { agentId: a.agent._id, prompt, projectId, issueId: a.issueId, channelId: a.channel?._id, threadId: a.rootId });
   if (typeof result !== 'string') {
     // Never wider than the issue it is about (see folders.ts, channelWithin).
     const channelId = a.channel?._id ?? (await channelWithin(ctx, a.by.workspaceId, projectId, [issue?.folderId]));

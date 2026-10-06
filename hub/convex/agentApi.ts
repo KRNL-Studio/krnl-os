@@ -22,7 +22,7 @@ import { keyOwner, searchHistory, searchLabels, sessionWindow } from './history'
 import { createBoard } from './boards';
 import { createChannel } from './channels';
 import { channelWithin, createFolder, fileItem, visibleFolder, type ItemKind } from './folders';
-import { defaultChannel, finish, summon, TAIL_MAX } from './runs';
+import { defaultChannel, finish, MAX_HANDOFFS, summon, TAIL_MAX } from './runs';
 import { mentionIds, plain } from './lib/mentions';
 import { notify } from './lib/notify';
 import { pickColor, projectKey } from './lib/colors';
@@ -941,7 +941,11 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
         .filter((r) => !to || r.agentId === to._id)
         .sort((x, y) => y._creationTime - x._creationTime)
         .slice(0, 30)
-        .map(async (r) => ({ id: r._id, to: await nameOf(ctx, r.agentId), status: r.status, device: r.device, exit: r.exit, started: r.startedAt && new Date(r.startedAt).toISOString(), tail: r.tail?.slice(-500) })),
+        .map(async (r) => ({
+          id: r._id, to: await nameOf(ctx, r.agentId), status: r.status, device: r.device, exit: r.exit, started: r.startedAt && new Date(r.startedAt).toISOString(),
+          ...(r.depth ? { handOff: `${r.depth} of ${MAX_HANDOFFS}`, by: await nameOf(ctx, r.requestedBy), fromRun: r.parentRunId } : {}),
+          tail: r.tail?.slice(-500),
+        })),
     );
   },
 

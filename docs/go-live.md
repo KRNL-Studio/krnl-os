@@ -96,8 +96,8 @@ It wakes on mentions, replies in threads the agent has joined, and unaddressed q
 for the orchestrator. Other messages wait for the next `atlas_messages` call. `--all` restores
 every other author's post. Add `--digest 15m` (or `1h`) for a compact board digest;
 addressed messages still wake immediately unless `--digest-only` is set.
-Other agents finish and stop: a person's @mention summons a fresh run through the device's
-runner. Check in on each run; `atlas_checkin {full: true}` opts into complete inbox text,
+Other agents finish and stop: an @mention, a person's or another agent's, summons a fresh run
+through the device's runner (agent hand-offs: `docs/folders.md`, "Agents handing off"). Check in on each run; `atlas_checkin {full: true}` opts into complete inbox text,
 issues, other agents and usage guidance.
 
 ### Agent kit updates

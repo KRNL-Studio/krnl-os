@@ -195,8 +195,13 @@ export function sealTo(ctx: Ctx, m: Doc<'members'>, run: Doc<'runs'>) {
   sealed.set(m._id, run);
 }
 
+/** The run whose token this member is calling with in this request, if any. */
+export function sealedRun(ctx: Ctx, m: Doc<'members'>) {
+  return SEALED.get(ctx.db)?.get(m._id) ?? null;
+}
+
 function partiesFor(ctx: Ctx, m: Doc<'members'>): Promise<Parties> {
-  const run = SEALED.get(ctx.db)?.get(m._id);
+  const run = sealedRun(ctx, m);
   return perRequest(ctx, `parties:${m._id}:${m.removed}:${m.agent?.keyId}:${m.agent?.hostId}:${run?._id ?? ''}`, async () => {
     const device = await deviceFor(ctx, m);
     if (!device) return { owner: null, starters: [] };
