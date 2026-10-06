@@ -163,6 +163,19 @@ const TOOLS = [
     arrows: { type: 'array', items: { type: 'object' } },
     link: { type: 'array', items: { type: 'object' } },
   }, ['id', 'cards']),
+  T('atlas_board_image', 'Put a picture (a screenshot, a diagram) on a board as a new card with an optional caption. Give a local file path (PNG, JPEG, GIF or WebP, 4 MB at most). `after` draws an arrow from an existing card id (from atlas_board_read or an earlier call) to the new card; `link` joins any cards, and "new" means this card. Returns the new card id.', {
+    id: { type: 'string', description: 'Board id or name.' },
+    project: { type: 'string' },
+    path: { type: 'string', description: 'Local path to the image file.' },
+    title: { type: 'string' },
+    headline: { type: 'string' },
+    text: { type: 'string' },
+    bullets: { type: 'array', items: { type: 'string' } },
+    fill: { type: 'string', enum: ['white', 'paper', 'butter', 'sky', 'sage', 'blush', 'ink'] },
+    width: { type: 'number', description: 'Card width in pixels, 240 to 760 (default 380).' },
+    after: { type: 'string', description: 'Card id to draw an arrow from, to the new card.' },
+    link: { type: 'array', items: { type: 'object' } },
+  }, ['id', 'path']),
   T('atlas_search_history', 'Search the owner\'s own past Claude Code and Codex conversations (private to them; not the workspace). Returns matching passages, session summaries, and decisions or open work, each with a session id and seq; open one with atlas_history_session.', {
     query: { type: 'string', description: 'Words to find.' },
     project: { type: 'string', description: 'Limit to a project folder name, e.g. "atlas".' },
@@ -194,8 +207,26 @@ async function call(name, args) {
   const tool = visible().find((t) => t.name === name);
   if (!tool) throw new Error(`Unknown tool: ${name}`);
   const { agent, ...rest } = args || {};
-  const result = await api(tool.action, rest, (agent || DEFAULT_AGENT).trim());
+  const who = (agent || DEFAULT_AGENT).trim();
+  if (tool.action === 'board_image') return JSON.stringify(await boardImage(rest, who), null, 2);
+  const result = await api(tool.action, rest, who);
   return typeof result === 'string' ? result : JSON.stringify(result, null, 2);
+}
+
+const IMAGE_TYPES = { '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp' };
+
+/** Upload a local image to a signed link for the board, then place it as a card. */
+async function boardImage({ path: file, ...rest }, agent) {
+  if (typeof file !== 'string' || !file) throw new Error('path is required');
+  const type = IMAGE_TYPES[path.extname(file).toLowerCase()];
+  if (!type) throw new Error('Use a .png, .jpg, .gif or .webp file');
+  const bytes = fs.readFileSync(file);
+  if (bytes.length > 4 * 1024 * 1024) throw new Error('Images are limited to 4 MB; resize or crop it first');
+  const { url } = await api('board_upload_url', { id: rest.id, project: rest.project }, agent);
+  const res = await fetch(url, { method: 'POST', headers: { 'content-type': type }, body: bytes, signal: AbortSignal.timeout(60_000) });
+  const up = await res.json().catch(() => ({}));
+  if (!res.ok || !up.storageId) throw new Error(up.error || `Upload failed (HTTP ${res.status})`);
+  return api('board_image', { ...rest, storageId: up.storageId }, agent);
 }
 
 // ------------------------------------------------------------ transport

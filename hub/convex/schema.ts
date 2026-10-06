@@ -273,7 +273,9 @@ export default defineSchema({
     boardId: v.id('boards'),
     name: v.string(), // content hash + extension, as the engine names it
     storageId: v.id('_storage'),
-  }).index('by_boardId_and_name', ['boardId', 'name']),
+  })
+    .index('by_boardId_and_name', ['boardId', 'name'])
+    .index('by_storageId', ['storageId']),
 
   // What each agent is doing right now. High churn, so it lives apart from members.
   agentStatus: defineTable({

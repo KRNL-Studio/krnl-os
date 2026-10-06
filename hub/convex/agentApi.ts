@@ -357,7 +357,17 @@ type CardSpec = {
   quote?: string;
   code?: string;
   fill?: string;
+  /** A board media name (from board_image) to show at the top of the card. */
+  image?: string;
+  /** Card width in pixels, 240 to 760 (default 380). */
+  width?: number;
 };
+
+/** Board media is named by its content hash, like images pasted in the canvas. */
+const MEDIA_NAME = /^[a-f0-9]{16,64}\.(png|jpe?g|gif|webp)$/;
+const IMAGE_EXT: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' };
+const MAX_IMAGE = 4 * 1024 * 1024;
+const UPLOAD_MAX_AGE = 60 * 60_000;
 
 /** A card as the canvas engine stores it, with no position: the canvas lays
  *  out cards that arrive without one, the same way Tidy would. */
@@ -365,6 +375,10 @@ function cardFrom(spec: CardSpec) {
   const components: Record<string, unknown>[] = [];
   const k = (kind: string, rest: Record<string, unknown>) => components.push({ id: rid('k'), kind, ...rest });
   const str = (x: unknown, max = 5000) => (typeof x === 'string' ? x.slice(0, max) : undefined);
+  if (spec.image !== undefined) {
+    if (typeof spec.image !== 'string' || !MEDIA_NAME.test(spec.image)) fail('bad_request', 'image must be a board media name from atlas_board_image');
+    k('image', { media: spec.image });
+  }
   if (str(spec.title)) k('title', { text: str(spec.title, 300) });
   if (str(spec.headline)) k('headline', { text: str(spec.headline, 300) });
   if (str(spec.text)) k('text', { text: str(spec.text) });
@@ -375,16 +389,45 @@ function cardFrom(spec: CardSpec) {
   }
   if (str(spec.quote)) k('quote', { text: str(spec.quote) });
   if (str(spec.code)) k('code', { text: str(spec.code, 20000) });
-  if (!components.length) fail('bad_request', 'A card needs at least one of title, headline, text, bullets, checklist, quote or code');
+  if (!components.length) fail('bad_request', 'A card needs at least one of image, title, headline, text, bullets, checklist, quote or code');
   const fill = spec.fill && FILL.has(spec.fill) ? spec.fill : 'white';
+  const width = typeof spec.width === 'number' && Number.isFinite(spec.width) ? Math.round(Math.min(760, Math.max(240, spec.width))) : 380;
   return {
     id: rid('c'),
-    width: { mode: 'fixed', value: 380 },
+    width: { mode: 'fixed', value: width },
     height: { mode: 'hug' },
     chrome: { background: true, border: true, fill },
     components,
     children: [],
   };
+}
+
+/** Every card id on a board: the saved snapshot plus cards added by ops since. */
+async function cardIdsOn(ctx: Ctx, b: Doc<'boards'>) {
+  const ids = new Set<string>();
+  try {
+    for (const c of (JSON.parse(b.board) as { cards?: { id: string }[] }).cards ?? []) ids.add(c.id);
+  } catch { /* treat as empty */ }
+  const later = await ctx.db.query('boardOps').withIndex('by_boardId', (q) => q.eq('boardId', b._id).gt('_creationTime', b.snapshotAt)).take(2000);
+  for (const o of later) {
+    try {
+      const op = JSON.parse(o.op) as { type?: string; card?: { id?: string }; cardId?: string };
+      if (op.type === 'createCard' && op.card?.id) ids.add(op.card.id);
+      if (op.type === 'deleteCard' && op.cardId) ids.delete(op.cardId);
+    } catch { /* skip */ }
+  }
+  return ids;
+}
+
+/** Images named on cards must already be this board's media (uploaded with board_image). */
+async function assertBoardMedia(ctx: Ctx, boardId: Id<'boards'>, specs: CardSpec[]) {
+  for (const sp of specs) {
+    if (sp.image === undefined) continue;
+    const name = String(sp.image);
+    if (!MEDIA_NAME.test(name)) fail('bad_request', 'image must be a board media name from atlas_board_image');
+    const row = await ctx.db.query('boardMedia').withIndex('by_boardId_and_name', (q) => q.eq('boardId', boardId).eq('name', name)).unique();
+    if (!row) fail('bad_request', `No image "${name}" on this board. Upload it with atlas_board_image first.`);
+  }
 }
 
 /** Cards and arrows from an agent's description. Arrows name cards by `key`
@@ -979,6 +1022,9 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const project = await projectFor(ctx, me, str(a, 'project'), true);
     const folder = await folderFor(access(ctx, me), project, str(a, 'folder', 200));
     await assertCanAt(ctx, me, { projectId: project?._id, folderId: folder?._id }, 'boards', 'edit', 'folder');
+    if (Array.isArray(a.cards) && (a.cards as CardSpec[]).some((sp) => sp?.image !== undefined)) {
+      fail('bad_request', 'A new board has no images yet: create it, then add pictures with atlas_board_image');
+    }
     const { cards, arrows } = buildCards(a);
     const name = need(a, 'name', 120);
     const theme = ['brutalist', 'paper', 'editorial', 'marker'].includes(str(a, 'theme', 20) ?? '') ? str(a, 'theme', 20)! : 'paper';
@@ -990,11 +1036,10 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   /** Add cards (and arrows) to an existing board. Anyone with it open sees them arrive. */
   async board_add(ctx, me, a) {
     const b = await boardFor(ctx, me, a, 'edit');
+    if (Array.isArray(a.cards)) await assertBoardMedia(ctx, b._id, a.cards as CardSpec[]);
     const { cards, arrows } = buildCards(a);
-    // Arrows may also join the new cards to cards already on the board, by card id.
-    let existing: { cards: { id: string }[] } = { cards: [] };
-    try { existing = JSON.parse(b.board); } catch { /* treat as empty */ }
-    const known = new Set([...existing.cards.map((c) => c.id), ...cards.map((c) => c.id)]);
+    // Arrows may also join the new cards to cards already on the board (saved or added since), by card id.
+    const known = new Set([...(await cardIdsOn(ctx, b)), ...cards.map((c) => c.id)]);
     const extra = (Array.isArray(a.link) ? (a.link as { from: string; to: string }[]) : []).slice(0, 200).map((l) => {
       if (!known.has(l.from) || !known.has(l.to)) fail('bad_request', 'link names a card id that is not on the board');
       return { id: rid('a'), from: { cardId: l.from }, to: { cardId: l.to } };
@@ -1008,6 +1053,66 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     }
     await ctx.db.patch('boards', b._id, { updatedAt: Date.now(), updatedBy: me._id });
     return { id: b._id, added: cards.map((c) => c.id), arrows: arrows.length + extra.length };
+  },
+
+  /** A signed link to upload one image (4 MB at most) for a board this agent can edit. */
+  async board_upload_url(ctx, me, a) {
+    const b = await boardFor(ctx, me, a, 'edit');
+    return { id: b._id, url: await ctx.storage.generateUploadUrl() };
+  },
+
+  /** Put an uploaded image on a board as a new card, with an optional caption. `after` draws an
+   *  arrow from an existing card to it; `link` joins any cards on the board, as in board_add. */
+  async board_image(ctx, me, a) {
+    const b = await boardFor(ctx, me, a, 'edit');
+    const storageId = need(a, 'storageId', 100) as Id<'_storage'>;
+    let meta: { _creationTime: number; sha256: string; size: number; contentType?: string } | null = null;
+    try { meta = await ctx.db.system.get('_storage', storageId); } catch { meta = null; }
+    if (!meta) fail('not_found', 'No such upload. Get a link with board_upload_url and upload the image first.');
+    const ext = IMAGE_EXT[meta.contentType ?? ''];
+    if (!ext) {
+      await ctx.storage.delete(storageId);
+      fail('bad_request', 'That is not a PNG, JPEG, GIF or WebP image');
+    }
+    if (meta.size > MAX_IMAGE) {
+      await ctx.storage.delete(storageId);
+      fail('bad_request', 'Images are limited to 4 MB');
+    }
+    // Only a fresh upload can be claimed, so an old storage id cannot be pulled onto another board.
+    if (Date.now() - meta._creationTime > UPLOAD_MAX_AGE) fail('bad_request', 'That upload is too old; upload the image again');
+    const hex = [...atob(meta.sha256)].map((ch) => ch.charCodeAt(0).toString(16).padStart(2, '0')).join('');
+    const name = `${hex.slice(0, 40)}.${ext}`;
+    const existing = await ctx.db.query('boardMedia').withIndex('by_boardId_and_name', (q) => q.eq('boardId', b._id).eq('name', name)).unique();
+    if (existing) {
+      if (existing.storageId !== storageId) await ctx.storage.delete(storageId);
+    } else {
+      const claimed = await ctx.db.query('boardMedia').withIndex('by_storageId', (q) => q.eq('storageId', storageId)).first();
+      if (claimed) fail('bad_request', 'That upload already belongs to another board');
+      await ctx.db.insert('boardMedia', { boardId: b._id, name, storageId });
+    }
+    const spec: CardSpec = { image: name };
+    for (const f of ['title', 'headline', 'text', 'quote', 'fill'] as const) if (typeof a[f] === 'string') spec[f] = a[f] as string;
+    if (Array.isArray(a.bullets)) spec.bullets = (a.bullets as unknown[]).map(String);
+    if (typeof a.width === 'number') spec.width = a.width;
+    const card = cardFrom(spec);
+    const known = new Set([...(await cardIdsOn(ctx, b)), card.id]);
+    const wanted = [
+      ...(typeof a.after === 'string' && a.after ? [{ from: a.after, to: card.id }] : []),
+      ...(Array.isArray(a.link) ? (a.link as { from: string; to: string }[]).slice(0, 50) : []),
+    ];
+    const arrows = wanted.map((l) => {
+      const from = l.from === 'new' ? card.id : l.from;
+      const to = l.to === 'new' ? card.id : l.to;
+      if (!known.has(from) || !known.has(to)) fail('bad_request', 'An arrow names a card id that is not on the board (use "new" for this card)');
+      return { id: rid('a'), from: { cardId: from }, to: { cardId: to } };
+    });
+    const hid = () => 'agent-' + rid('');
+    await ctx.db.insert('boardOps', { boardId: b._id, hid: hid(), by: me._id, label: 'Add image', op: JSON.stringify({ type: 'createCard', parentId: null, card }), inv: JSON.stringify({ type: 'deleteCard', cardId: card.id }) });
+    for (const arrow of arrows) {
+      await ctx.db.insert('boardOps', { boardId: b._id, hid: hid(), by: me._id, label: 'Add arrow', op: JSON.stringify({ type: 'createArrow', arrow }), inv: JSON.stringify({ type: 'deleteArrow', arrowId: arrow.id }) });
+    }
+    await ctx.db.patch('boards', b._id, { updatedAt: Date.now(), updatedBy: me._id });
+    return { id: b._id, card: card.id, media: name, arrows: arrows.length };
   },
 
   /** What is on a board, as text: cards with their words, and the arrows. Includes edits since the last save. */
