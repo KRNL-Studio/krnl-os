@@ -318,6 +318,14 @@ export default defineSchema({
     chainRootId: v.optional(v.id('runs')),
     // For a run an agent started: the device key the agent was on, whose daily cap it counts against.
     requesterKeyId: v.optional(v.id('apiKeys')),
+    // The agent session this run continues (lib/sessions.ts): the conversation and audience it is
+    // filed under, and the CLI session the runner resumes, when one matched at summon.
+    conversation: v.optional(v.string()),
+    audience: v.optional(v.string()),
+    resume: v.optional(v.object({ sessionId: v.string(), cwd: v.string() })),
+    // When the run's own token first changed something in Atlas (agentApi.ts agentFor). The runner
+    // starts a resume that failed again, fresh, only when it has not, so nothing is posted twice.
+    actedAt: v.optional(v.number()),
     status: runStatus,
     device: v.optional(v.string()),
     claimedBy: v.optional(v.string()), // the runner instance that won it
@@ -352,6 +360,23 @@ export default defineSchema({
     .index('by_threadId', ['threadId'])
     .index('by_chainRootId', ['chainRootId'])
     .index('by_requesterKeyId', ['requesterKeyId']),
+
+  /* A conversation an agent keeps across runs: a follow-up @mention in the same thread (or about the
+     same issue) resumes its CLI session on the device, with its memory, instead of starting fresh.
+     Only for exactly the same audience: the same accountable people and the same folder, on the same
+     device with the same owner (lib/sessions.ts). */
+  agentSessions: defineTable({
+    workspaceId: v.id('workspaces'),
+    agentId: v.id('members'),
+    deviceKeyId: v.id('apiKeys'),
+    ownerId: v.id('members'), // the device's owner when the session was last used
+    conversation: v.string(), // "thread:<root message id>" or "issue:<issue id>"
+    audience: v.string(), // the run's accountable people, sorted, and the folder the conversation is in
+    sessionId: v.string(), // the CLI's own session id (claude --session-id, codex's thread id)
+    cwd: v.string(), // where it ran: both CLIs keep sessions per working directory
+    lastRunAt: v.number(),
+    turns: v.number(),
+  }).index('by_agentId_and_conversation_and_audience', ['agentId', 'conversation', 'audience']),
 
   /* Keys for agents outside the browser: the MCP server and the runner on a
      device. A key is not an agent. Whoever holds it checks in under a name

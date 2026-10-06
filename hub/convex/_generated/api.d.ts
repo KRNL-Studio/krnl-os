@@ -31,6 +31,7 @@ import type * as lib_colors from "../lib/colors.js";
 import type * as lib_mentions from "../lib/mentions.js";
 import type * as lib_notify from "../lib/notify.js";
 import type * as lib_runPolicy from "../lib/runPolicy.js";
+import type * as lib_sessions from "../lib/sessions.js";
 import type * as linkPreview from "../linkPreview.js";
 import type * as members from "../members.js";
 import type * as messages from "../messages.js";
@@ -74,6 +75,7 @@ declare const fullApi: ApiFromModules<{
   "lib/mentions": typeof lib_mentions;
   "lib/notify": typeof lib_notify;
   "lib/runPolicy": typeof lib_runPolicy;
+  "lib/sessions": typeof lib_sessions;
   linkPreview: typeof linkPreview;
   members: typeof members;
   messages: typeof messages;

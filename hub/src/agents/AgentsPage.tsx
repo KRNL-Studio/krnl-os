@@ -296,6 +296,7 @@ function RunRow({ r, open, canUse }: { r: Run; open: boolean; canUse: boolean })
               <span className="text-xs text-muted-foreground">
                 {run.device ? <><Terminal className="inline size-3" aria-hidden /> {run.device}</> : (run.status === 'queued' && run.waiting) || 'waiting for its device'} ·{' '}
                 {r.requestedBy} · {formatDistanceToNowStrict(run._creationTime, { addSuffix: true })}
+                {r.resumed && ' · continues its conversation'}
                 {run.exit !== undefined && ` · exit ${run.exit}`}
               </span>
             </div>
@@ -316,7 +317,7 @@ function RunRow({ r, open, canUse }: { r: Run; open: boolean; canUse: boolean })
       )}
       {expanded && (run.tail || mobile) && (
         <div className="border-t">
-          {mobile && <p className="px-3 pt-2 text-xs text-muted-foreground">{run.device ?? ((run.status === 'queued' && run.waiting) || 'Waiting for its device')} · Requested by {r.requestedBy}{run.exit !== undefined && ` · exit ${run.exit}`}</p>}
+          {mobile && <p className="px-3 pt-2 text-xs text-muted-foreground">{run.device ?? ((run.status === 'queued' && run.waiting) || 'Waiting for its device')} · Requested by {r.requestedBy}{r.resumed && ' · continues its conversation'}{run.exit !== undefined && ` · exit ${run.exit}`}</p>}
           {mobile && !!run.depth && <p className="px-3 pt-1 text-xs text-muted-foreground"><Chain r={r} /></p>}
           {run.tail && <pre className="max-h-72 overflow-auto bg-muted/50 p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap">{run.tail}</pre>}
         </div>

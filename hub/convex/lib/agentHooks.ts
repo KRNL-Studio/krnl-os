@@ -49,6 +49,7 @@ export async function onAgentAddressed(
   if ([...live, ...running].some((r) => (a.issueId && r.issueId === a.issueId) || (a.rootId && (r.threadId === a.rootId || (r.channelId === a.channel?._id && r.prompt.includes(a.rootId)))))) return;
 
   let prompt = '';
+  let fresh = false;
   if (a.messageId) {
     const m = await ctx.db.get('messages', a.messageId);
     const names = new Map<string, string>();
@@ -56,13 +57,17 @@ export async function onAgentAddressed(
       const x = await ctx.db.get('members', id);
       if (x) names.set(id, x.name);
     }
-    prompt = `${a.by.name} wrote to you in #${a.channel?.name ?? 'chat'} (thread ${a.rootId}):\n\n${plain(m?.body ?? '', names)}\n\nReply in that thread with atlas_post {reply_to: "${a.rootId}"}.`;
+    // "@agent /new …" starts the agent's conversation in this thread afresh (lib/sessions.ts).
+    const restart = new RegExp(`(<@${a.agent._id}>)\\s*/new\\b`);
+    fresh = restart.test(m?.body ?? '');
+    const body = (m?.body ?? '').replace(restart, '$1');
+    prompt = `${a.by.name} wrote to you in #${a.channel?.name ?? 'chat'} (thread ${a.rootId}):\n\n${plain(body, names)}\n\nReply in that thread with atlas_post {reply_to: "${a.rootId}"}.`;
   } else if (issue) {
     const project = (await ctx.db.get('projects', issue.projectId))!;
     prompt = `${a.by.name} assigned you ${project.key}-${issue.number}: ${issue.title}\n\n${issue.description ?? ''}`.trim();
   }
   if (!prompt) return;
-  const result = await summon(ctx, a.by, { agentId: a.agent._id, prompt, projectId, issueId: a.issueId, channelId: a.channel?._id, threadId: a.rootId });
+  const result = await summon(ctx, a.by, { agentId: a.agent._id, prompt, projectId, issueId: a.issueId, channelId: a.channel?._id, threadId: a.rootId, fresh });
   if (typeof result !== 'string') {
     // Never wider than the issue it is about (see folders.ts, channelWithin).
     const channelId = a.channel?._id ?? (await channelWithin(ctx, a.by.workspaceId, projectId, [issue?.folderId]));
