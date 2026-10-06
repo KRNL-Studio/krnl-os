@@ -68,6 +68,20 @@ export async function deviceAccess(ctx: Ctx, key: Doc<'apiKeys'>, owner: Doc<'me
   return { allowed: permitted && !full, reason, used, usageCapped: rows.length > USAGE_DISPLAY_MAX, limit, remaining: limit === null ? null : permitted ? Math.max(0, limit - rows.length) : 0, resetsAt };
 }
 
+/** Agents on a device may start this many runs in a rolling day unless its owner sets another number. */
+export const AGENT_RUNS_DEFAULT = 30;
+export const AGENT_RUNS_MAX = 1000;
+
+/** The runs agents on a device started in the last 24 hours, against its cap. Every agent on the device
+ *  counts, the owner's own too, whatever thread or issue it is in: a person's run is never counted. */
+export async function agentRunsOn(ctx: Ctx, key: Doc<'apiKeys'>) {
+  const limit = key.runSettings?.agentDailyLimit ?? AGENT_RUNS_DEFAULT;
+  const rows = await ctx.db.query('runs')
+    .withIndex('by_requesterKeyId', (q) => q.eq('requesterKeyId', key._id).gt('_creationTime', Date.now() - DAY))
+    .take(limit);
+  return { used: rows.length, limit };
+}
+
 /** Called before returning a refusal, so the receipt and notification commit
  *  together. Serializable mutations also deduplicate concurrent refusals. */
 export async function notifyRefusal(ctx: MutationCtx, key: Doc<'apiKeys'>, owner: Doc<'members'>, starter: Doc<'members'>, reason: string) {

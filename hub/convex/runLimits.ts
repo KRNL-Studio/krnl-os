@@ -3,7 +3,7 @@ import { mutation, query, type QueryCtx } from './_generated/server';
 import type { Doc } from './_generated/dataModel';
 import { runSettings } from './schema';
 import { assertCan, fail, foreignRun, heardAt, heldRuns, memberOf, requireMember, STALE_RUN_MS } from './lib/access';
-import { accessOut, deviceAccess, deviceFor } from './lib/runPolicy';
+import { accessOut, AGENT_RUNS_DEFAULT, AGENT_RUNS_MAX, agentRunsOn, deviceAccess, deviceFor } from './lib/runPolicy';
 
 /** Device policy only; project agents:edit is still checked when a run starts. */
 export const availability = query({
@@ -66,6 +66,8 @@ export const devices = query({
     usage: v.array(v.object({ memberId: v.id('members'), access: accessOut })),
     // For the owner only: the runs this device is held to that matter to them (lib/access.ts heldRuns).
     held: v.optional(heldOut),
+    // For the owner only: runs this device's agents started in the last 24 hours, against its cap.
+    agentRuns: v.optional(v.object({ used: v.number(), limit: v.number() })),
   })),
   handler: async (ctx, { workspaceId }) => {
     const me = await memberOf(ctx, workspaceId);
@@ -87,8 +89,9 @@ export const devices = query({
       }
       // Never expose the key, its hash, or other people's quotas to a non-owner.
       out.push({ keyId: key._id, label: key.label, ownerId: owner._id, ownerName: owner.name,
-        settings: own ? key.runSettings ?? { allowed: [], dailyLimit: 20, overrides: [] } : undefined,
-        access: await deviceAccess(ctx, key, owner, me), usage, held: own ? await heldOn(ctx, key) : undefined });
+        settings: own ? { ...(key.runSettings ?? { allowed: [], dailyLimit: 20, overrides: [] }), agentDailyLimit: key.runSettings?.agentDailyLimit ?? AGENT_RUNS_DEFAULT } : undefined,
+        access: await deviceAccess(ctx, key, owner, me), usage, held: own ? await heldOn(ctx, key) : undefined,
+        agentRuns: own ? await agentRunsOn(ctx, key) : undefined });
     }
     return out;
   },
@@ -107,6 +110,8 @@ export const update = mutation({
     if (!validLimit(settings.dailyLimit) || settings.overrides.some((o) => o.limit !== null && !validLimit(o.limit))) {
       fail('bad_request', 'Use a non-negative whole-number daily limit, or unlimited for a person');
     }
+    const agentLimit = settings.agentDailyLimit ?? key.runSettings?.agentDailyLimit;
+    if (agentLimit !== undefined && (!validLimit(agentLimit) || agentLimit > AGENT_RUNS_MAX)) fail('bad_request', `Give agents a whole-number daily limit from 0 to ${AGENT_RUNS_MAX}`);
     if (settings.allowed.length > 500 || settings.overrides.length > 500) fail('bad_request', 'Too many people');
     const allowed = [...new Set(settings.allowed)].filter((id) => id !== me._id);
     for (const id of allowed) {
@@ -116,7 +121,8 @@ export const update = mutation({
     if (new Set(settings.overrides.map((o) => o.memberId)).size !== settings.overrides.length || settings.overrides.some((o) => !allowed.includes(o.memberId))) {
       fail('bad_request', 'Set one override per allowed person');
     }
-    await ctx.db.patch('apiKeys', keyId, { runSettings: { ...settings, allowed } });
+    // A client that does not send the agents' limit (an older tab) leaves it as it was.
+    await ctx.db.patch('apiKeys', keyId, { runSettings: { ...settings, allowed, ...(agentLimit === undefined ? {} : { agentDailyLimit: agentLimit }) } });
     return null;
   },
 });

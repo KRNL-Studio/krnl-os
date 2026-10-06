@@ -81,6 +81,7 @@ function OwnerLimits({ device, people }: { device: Device; people: Member[] }) {
   const update = useMutation(api.runLimits.update);
   const [allowed, setAllowed] = useState(device.settings!.allowed);
   const [daily, setDaily] = useState(String(device.settings!.dailyLimit));
+  const [agents, setAgents] = useState(String(device.settings!.agentDailyLimit ?? 30));
   const [overrides, setOverrides] = useState<Record<string, string>>(() => Object.fromEntries(device.settings!.overrides.map((o) => [o.memberId, o.limit === null ? 'unlimited' : String(o.limit)])));
   const [saving, setSaving] = useState(false);
   const toggle = (id: Id<'members'>, yes: boolean) => {
@@ -94,7 +95,7 @@ function OwnerLimits({ device, people }: { device: Device; people: Member[] }) {
       setSaving(true);
       try {
         const currentAllowed = allowed.filter((id) => people.some((p) => p.member._id === id));
-        await update({ keyId: device.keyId, settings: { allowed: currentAllowed, dailyLimit: Number(daily), overrides: currentAllowed.flatMap((memberId) => {
+        await update({ keyId: device.keyId, settings: { allowed: currentAllowed, dailyLimit: Number(daily), agentDailyLimit: Number(agents), overrides: currentAllowed.flatMap((memberId) => {
           const value = overrides[memberId];
           return value === undefined ? [] : [{ memberId, limit: value === 'unlimited' ? null : Number(value) }];
         }) } });
@@ -102,7 +103,7 @@ function OwnerLimits({ device, people }: { device: Device; people: Member[] }) {
       } catch (err) { toast.error(errorText(err)); }
       finally { setSaving(false); }
     }}>
-      <p className="text-xs text-muted-foreground">You always have unlimited runs. Limits count runs started in the last 24 hours, including runs your agents start.</p>
+      <p className="text-xs text-muted-foreground">You always have unlimited runs yourself. Limits count runs started in the last 24 hours, including runs your agents start.</p>
       <p className="text-xs">You · {usageText(device.access)}</p>
       <label className="block space-y-1 text-xs">
         <span>Default daily limit</span>
@@ -132,6 +133,11 @@ function OwnerLimits({ device, people }: { device: Device; people: Member[] }) {
           </div>;
         })}
       </fieldset>
+      <label className="block space-y-1 text-xs">
+        <span>Runs agents on {device.label} may start a day</span>
+        <Input type="number" min={0} max={1000} step={1} required value={agents} onChange={(e) => setAgents(e.target.value)} aria-label={`Daily limit for agents on ${device.label}`} />
+        <span className="block text-muted-foreground">Every run an agent here starts, by a mention, an issue or atlas_summon, counts, your own agents' too, so a run that goes wrong cannot spend your subscription. A person's mention never counts.{device.agentRuns && ` ${device.agentRuns.used} of ${device.agentRuns.limit} used in the last 24 hours.`}</span>
+      </label>
       <Button type="submit" size="sm" disabled={saving}>{saving ? 'Saving…' : 'Save run limits'}</Button>
     </form>
   </details>;

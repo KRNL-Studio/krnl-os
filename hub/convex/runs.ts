@@ -8,7 +8,7 @@ import { access as reach, assertCan, atLeast, fail, foreignRun, heldRun, lets, m
 import { reportChannel } from './folders';
 import { notify } from './lib/notify';
 import { post } from './messages';
-import { deviceAccess, deviceFor, notifyRefusal } from './lib/runPolicy';
+import { agentRunsOn, deviceAccess, deviceFor, notifyRefusal } from './lib/runPolicy';
 
 const DAY = 86_400_000;
 export const TAIL_MAX = 4000;
@@ -17,14 +17,25 @@ export const TAIL_MAX = 4000;
    run, just as a person's does. A person starts a chain at depth 0. An agent calling with a run's
    token hands off from that run, one deeper; an agent on its device key with no run (a long-lived
    session) is an agent all the same, so what it starts is depth 1. A chain may hand off three
-   times; after that a person has to carry it on. A chain can also fan out, so agents may start at
-   most ten runs in one thread (or about one issue) in a rolling day. */
+   times; after that a person has to carry it on. A chain can also fan out, across new threads and
+   issues as well as in one, so three caps count agent-started runs whatever depth allows:
+   - ten in a chain, ever (runs.chainRootId: every run in it names the run it started from);
+   - ten in one thread (or about one issue) in a rolling day;
+   - the requesting device's daily cap for its agents (30 unless its owner sets another), which
+     counts every agent on it, its owner's own too, and long-lived sessions with no thread at all. */
 export const MAX_HANDOFFS = 3;
+export const CHAIN_RUNS_MAX = 10;
 export const THREAD_RUNS_MAX = 10;
-export const HANDED_OFF = `This chain of agents has handed off ${MAX_HANDOFFS} times. A person needs to continue it: mention the next agent yourself.`;
-export const THREAD_FULL = `Agents have started ${THREAD_RUNS_MAX} runs here in the last 24 hours. A person needs to continue it: mention the next agent yourself.`;
+const CONTINUE = 'A person needs to continue it: mention the next agent yourself.';
+export const HANDED_OFF = `This chain of agents has handed off ${MAX_HANDOFFS} times. ${CONTINUE}`;
+export const CHAIN_FULL = `This chain of agents has started ${CHAIN_RUNS_MAX} runs. ${CONTINUE}`;
+export const THREAD_FULL = `Agents have started ${THREAD_RUNS_MAX} runs here in the last 24 hours. ${CONTINUE}`;
+export const deviceFull = (label: string, limit: number) =>
+  `Agents on ${label} have started ${limit} ${limit === 1 ? 'run' : 'runs'} in the last 24 hours, the most its owner allows them. ${CONTINUE}`;
 
-type Chain = { depth: number; threadId?: Id<'messages'>; parentRunId?: Id<'runs'> } | { error: { code: string; message: string } };
+type Chain =
+  | { depth: number; threadId?: Id<'messages'>; parentRunId?: Id<'runs'>; chainRootId?: Id<'runs'>; requesterKeyId?: Id<'apiKeys'> }
+  | { error: { code: string; message: string } };
 
 /** Where a run starts in a chain of agents, or why it may not. */
 async function chainFor(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs): Promise<Chain> {
@@ -34,6 +45,9 @@ async function chainFor(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs): Pr
   // A hand-off made with atlas_summon from a run stays in its parent's thread, so the backstop still counts it.
   const threadId = a.threadId ?? parent?.threadId;
   if (depth > MAX_HANDOFFS) return { error: { code: 'forbidden', message: HANDED_OFF } };
+  const chainRootId = parent ? (parent.chainRootId ?? parent._id) : undefined;
+  const inChain = chainRootId ? ctx.db.query('runs').withIndex('by_chainRootId', (q) => q.eq('chainRootId', chainRootId)) : null;
+  if (inChain && (await inChain.filter((q) => q.gt(q.field('depth'), 0)).take(CHAIN_RUNS_MAX)).length >= CHAIN_RUNS_MAX) return { error: { code: 'rate_limited', message: CHAIN_FULL } };
   const since = Date.now() - DAY;
   const started = threadId
     ? ctx.db.query('runs').withIndex('by_threadId', (q) => q.eq('threadId', threadId).gt('_creationTime', since))
@@ -41,7 +55,13 @@ async function chainFor(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs): Pr
       ? ctx.db.query('runs').withIndex('by_issueId', (q) => q.eq('issueId', a.issueId).gt('_creationTime', since))
       : null;
   if (started && (await started.filter((q) => q.gt(q.field('depth'), 0)).take(THREAD_RUNS_MAX)).length >= THREAD_RUNS_MAX) return { error: { code: 'rate_limited', message: THREAD_FULL } };
-  return { depth, threadId, parentRunId: parent?._id };
+  // An agent with no device is refused below (starterFor), so there is always a key to count against.
+  const device = await deviceFor(ctx, by);
+  if (device) {
+    const cap = await agentRunsOn(ctx, device.key);
+    if (cap.used >= cap.limit) return { error: { code: 'rate_limited', message: deviceFull(device.key.label, cap.limit) } };
+  }
+  return { depth, threadId, parentRunId: parent?._id, chainRootId, requesterKeyId: device?.key._id };
 }
 
 /** The fixed words in front of every summoned prompt: who asked, about what,
@@ -126,9 +146,13 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
     parentRunId: chain.parentRunId,
     depth: chain.depth || undefined,
     threadId: chain.threadId,
+    chainRootId: chain.chainRootId,
+    requesterKeyId: chain.requesterKeyId,
     status: 'queued',
     expiresAt: Date.now() + DAY,
   });
+  // A run that starts a chain is its own root, so what it hands off to counts against it.
+  if (!chain.chainRootId) await ctx.db.patch('runs', runId, { chainRootId: runId });
   return runId;
 }
 

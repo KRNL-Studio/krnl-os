@@ -3,7 +3,7 @@ import { api, internal } from './_generated/api';
 import type { Id } from './_generated/dataModel';
 import { foreignRun } from './lib/access';
 import { sha256 } from './keys';
-import { HANDED_OFF, THREAD_FULL } from './runs';
+import { CHAIN_FULL, deviceFull, HANDED_OFF, THREAD_FULL } from './runs';
 import { setup, signIn } from '../tests/setup';
 
 /* Agents handing work to each other. Rohit owns the workspace and the MacBook, whose runner hosts
@@ -246,4 +246,83 @@ test("a long-lived session's hand-offs are depth 1, by mention or by assigning a
   expect(rows.find((r) => r.run._id === run._id)).toMatchObject({ requestedBy: 'scout@mac', run: { depth: 1 } });
   // So does atlas_runs, for agents.
   expect((await scout.call('runs', { to: 'codex@mac' }))[0]).toMatchObject({ handOff: '1 of 3', by: 'scout@mac' });
+});
+
+test('a chain fanning out over new threads and new issues stops at ten runs', async () => {
+  const w = await world();
+  const { ids, http, owner, res, runsOf, lastRun, claim, notes, runOf } = w;
+  const { run: root, token } = await ask(w, 'fan out everywhere');
+  // lead's run starts scout five times, each in a thread of its own, and gives codex four new issues.
+  for (let i = 0; i < 5; i++) {
+    const posted = await http(token, 'post', { project: 'ResumeGuru', text: `@scout@mac part ${i}` });
+    expect(await lastRun(ids.scout)).toMatchObject({ threadId: posted.result.id, depth: 1, parentRunId: root, chainRootId: root });
+  }
+  for (let i = 0; i < 4; i++) {
+    const issue = await owner.mutation(api.issues.create, { projectId: res, title: `Part ${5 + i}` });
+    await http(token, 'issue_update', { id: issue.id, assignee: 'codex@mac' });
+    expect(await lastRun(ids.codex)).toMatchObject({ issueId: issue.id, depth: 1, chainRootId: root });
+  }
+  // One of scout's runs hands off again, in yet another thread: one deeper, the same chain, the tenth run.
+  const scouts = await claim((await lastRun(ids.scout))!._id);
+  await http(scouts.token, 'post', { project: 'ResumeGuru', text: '@claude-code@mac part 9' });
+  expect(await lastRun(ids.claude)).toMatchObject({ depth: 2, chainRootId: root });
+  expect(await runOf(root)).toMatchObject({ chainRootId: root });
+
+  // The eleventh is refused however it is asked for, with a note where it was asked.
+  const before = [(await runsOf(ids.scout)).length, (await runsOf(ids.codex)).length, (await runsOf(ids.claude)).length];
+  const refused = await http(token, 'post', { project: 'ResumeGuru', text: '@codex@mac one more' });
+  expect(await notes(refused.result.id)).toEqual([`Run not started: ${CHAIN_FULL}`]);
+  expect(await http(scouts.token, 'summon', { to: 'codex@mac', prompt: 'one more' })).toMatchObject({ status: 429, error: { code: 'rate_limited', message: CHAIN_FULL } });
+  const issue = await owner.mutation(api.issues.create, { projectId: res, title: 'One more' });
+  await http(token, 'issue_update', { id: issue.id, assignee: 'claude-code@mac' });
+  expect([(await runsOf(ids.scout)).length, (await runsOf(ids.codex)).length, (await runsOf(ids.claude)).length]).toEqual(before);
+  // A person carries on: their mention starts a chain of its own.
+  const fresh = await owner.mutation(api.messages.send, { channelId: w.general, body: `<@${ids.codex}> carry on` });
+  const next = (await lastRun(ids.codex))!;
+  expect(next).toMatchObject({ threadId: fresh, requestedBy: ids.rohit, chainRootId: next._id });
+});
+
+test("a device's agents start at most its daily cap of runs, the owner's own agents too", async () => {
+  const w = await world();
+  const { ids, as, owner, keyId, runsOf, notes, http, ws, lastRun } = w;
+  // Rohit owns the MacBook, so his runs on it are unlimited; his agents' runs are not.
+  const devices = async () => (await owner.query(api.runLimits.devices, { workspaceId: ws })).find((d) => d.keyId === keyId)!;
+  expect(await devices()).toMatchObject({ settings: { agentDailyLimit: 30 }, agentRuns: { used: 0, limit: 30 } });
+  await owner.mutation(api.runLimits.update, { keyId, settings: { allowed: [ids.sam], dailyLimit: 5, overrides: [], agentDailyLimit: 3 } });
+  const scout = as('scout@mac');
+  // Each post is a thread of its own and each a chain of its own: only the device's cap counts them all.
+  for (let i = 0; i < 3; i++) await scout.call('post', { project: 'ResumeGuru', text: `@codex@mac part ${i}` });
+  expect(await runsOf(ids.codex)).toHaveLength(3);
+  expect((await lastRun(ids.codex))!.requesterKeyId).toBe(keyId);
+  expect(await devices()).toMatchObject({ settings: { agentDailyLimit: 3 }, agentRuns: { used: 3, limit: 3 } });
+  const refused = await as('lead@mac').call('post', { project: 'ResumeGuru', text: '@codex@mac part 3' });
+  expect(await runsOf(ids.codex)).toHaveLength(3);
+  expect(await notes(refused.id)).toEqual([`Run not started: ${deviceFull('MacBook', 3)}`]);
+  // A run's own hand-offs count against it too.
+  const run = await owner.action(api.runs.start, { agentId: ids.lead, prompt: 'go' });
+  const { token } = await w.claim(run);
+  expect(await http(token, 'summon', { to: 'scout@mac', prompt: 'go' })).toMatchObject({ status: 429, error: { message: deviceFull('MacBook', 3) } });
+  // A person is never counted, and another device's agents count against their own device.
+  await owner.mutation(api.messages.send, { channelId: w.general, body: `<@${ids.codex}> from me` });
+  expect(await runsOf(ids.codex)).toHaveLength(4);
+  const sams = await samsDevice(w);
+  await http(sams.token, 'post', { project: 'ResumeGuru', text: '@scout@mac from Sam\'s agent' });
+  expect(await lastRun(ids.scout)).toMatchObject({ starterId: ids.sam, requesterKeyId: sams.id });
+  // Only the owner sets it, to a whole number from 0 to 1000; a save that leaves it out keeps it.
+  await expect(owner.mutation(api.runLimits.update, { keyId, settings: { allowed: [], dailyLimit: 5, overrides: [], agentDailyLimit: 1001 } })).rejects.toThrow(/from 0 to 1000/);
+  await owner.mutation(api.runLimits.update, { keyId, settings: { allowed: [], dailyLimit: 5, overrides: [] } });
+  expect(await devices()).toMatchObject({ settings: { agentDailyLimit: 3 } });
+});
+
+test("a long-lived session's atlas_summon, with no run, thread or issue, counts against its device's cap", async () => {
+  const w = await world();
+  const { ids, as, runsOf } = w;
+  const scout = as('scout@mac');
+  for (let i = 0; i < 30; i++) expect(await scout.call('summon', { to: 'codex@mac', prompt: `part ${i}` })).toHaveProperty('run');
+  const runs = await runsOf(ids.codex);
+  expect(runs).toHaveLength(30);
+  // Every one is depth 1 and a chain of its own, so nothing but the device's cap holds them.
+  expect(runs.every((r: any) => r.depth === 1 && r.chainRootId === r._id && !r.threadId && !r.issueId)).toBe(true);
+  expect(await scout.call('summon', { to: 'codex@mac', prompt: 'part 30' })).toEqual({ error: { code: 'rate_limited', message: deviceFull('MacBook', 30) } });
+  expect(await runsOf(ids.codex)).toHaveLength(30);
 });
