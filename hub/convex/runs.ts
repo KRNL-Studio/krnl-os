@@ -9,6 +9,7 @@ import { reportChannel } from './folders';
 import { notify } from './lib/notify';
 import { post } from './messages';
 import { agentRunsOn, deviceAccess, deviceFor, notifyRefusal } from './lib/runPolicy';
+import { sessionKey, sessionToResume } from './lib/sessions';
 
 const DAY = 86_400_000;
 export const TAIL_MAX = 4000;
@@ -90,6 +91,8 @@ export type SummonArgs = {
   cwd?: string;
   /** The thread a mention came from: its root message. */
   threadId?: Id<'messages'>;
+  /** Start a fresh agent session even if one could be resumed ("@agent /new"). */
+  fresh?: boolean;
 };
 
 /** Queue a run for an agent. A runner on its device picks it up. */
@@ -130,6 +133,11 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
     // Keep the refusal notification even though no run is queued.
     return { error: { code: device.key.runSettings?.allowed.includes(starter._id) ? 'rate_limited' : 'forbidden', message: access.reason! } };
   }
+  // The conversation this run belongs to, for the people behind it, in the folder it is in (lib/sessions.ts).
+  const root = chain.threadId ? await ctx.db.get('messages', chain.threadId) : null;
+  const where = root ? await ctx.db.get('channels', root.channelId) : null;
+  const session = sessionKey({ threadId: chain.threadId, issueId: a.issueId, people: accountable.people.map((p) => p._id), folderId: chain.threadId ? where?.folderId : issue?.folderId });
+  const resume = session && !a.fresh ? await sessionToResume(ctx, agent._id, device, session) : undefined;
   const runId = await ctx.db.insert('runs', {
     workspaceId: by.workspaceId,
     agentId: agent._id,
@@ -148,6 +156,8 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
     threadId: chain.threadId,
     chainRootId: chain.chainRootId,
     requesterKeyId: chain.requesterKeyId,
+    ...(session ? { conversation: session.conversation, audience: session.audience } : {}),
+    resume,
     status: 'queued',
     expiresAt: Date.now() + DAY,
   });
@@ -261,6 +271,7 @@ const runRow = v.object({
   run: schema.doc('runs'),
   agent: v.object({ _id: v.id('members'), name: v.string() }),
   requestedBy: v.string(),
+  resumed: v.boolean(), // it continues the agent's conversation in its thread or issue
 });
 
 /** Recent runs in a workspace, or for one issue. */
@@ -296,8 +307,9 @@ export const list = query({
       const agent = await ctx.db.get('members', run.agentId);
       const by = await ctx.db.get('members', run.requestedBy);
       // The hashes of a run's secrets stay on the server.
-      const { tokenHash: _t, releaseHash: _r, heldOn: _h, ...shown } = run;
-      out.push({ run: shown, agent: { _id: run.agentId, name: agent?.name ?? 'agent' }, requestedBy: by?.name ?? 'someone' });
+      // So do who a run's session is for, and where on the device it lives.
+      const { tokenHash: _t, releaseHash: _r, heldOn: _h, audience: _a, resume, ...shown } = run;
+      out.push({ run: shown, agent: { _id: run.agentId, name: agent?.name ?? 'agent' }, requestedBy: by?.name ?? 'someone', resumed: !!resume });
     }
     return out.sort((a, b) => b.run._creationTime - a.run._creationTime);
   },

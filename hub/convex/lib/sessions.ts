@@ -1,0 +1,55 @@
+import type { MutationCtx } from '../_generated/server';
+import type { Doc, Id } from '../_generated/dataModel';
+import { deviceFor } from './runPolicy';
+
+/* An agent keeps its conversation in a thread, or about an issue: a follow-up resumes the CLI session
+   (claude --resume, codex exec resume) on its device, so it remembers what was said. A session's
+   transcript holds everything said in it, so it is resumed only for exactly the audience it was made
+   for: the same accountable people (whoever started each run, lib/access.ts starterFor) and the same
+   folder, by the same agent on the same device under the same owner. Anything else starts fresh, so
+   a run someone else starts never reads a session that saw another person's requests or a folder
+   they are not in. Sessions are also started fresh after a quiet day or twenty turns, to keep the
+   cost of a long transcript bounded, and when a person writes "@agent /new". */
+
+export const SESSION_IDLE_MS = 86_400_000;
+export const SESSION_TURNS = 20;
+const SESSION_ID = /^[A-Za-z0-9_-]{8,80}$/;
+
+/** What a run's session is filed under: none for a run with no thread or issue. */
+export function sessionKey(a: { threadId?: Id<'messages'>; issueId?: Id<'issues'>; people: Id<'members'>[]; folderId?: Id<'folders'> }) {
+  const conversation = a.threadId ? `thread:${a.threadId}` : a.issueId ? `issue:${a.issueId}` : null;
+  if (!conversation) return null;
+  return { conversation, audience: `${[...new Set(a.people)].sort().join(',')}|${a.folderId ?? ''}` };
+}
+
+function find(ctx: MutationCtx, agentId: Id<'members'>, key: { conversation: string; audience: string }) {
+  return ctx.db
+    .query('agentSessions')
+    .withIndex('by_agentId_and_conversation_and_audience', (q) => q.eq('agentId', agentId).eq('conversation', key.conversation).eq('audience', key.audience))
+    .first();
+}
+
+/** The session a new run continues, if one matches exactly and is still fresh enough. */
+export async function sessionToResume(ctx: MutationCtx, agentId: Id<'members'>, device: { key: Doc<'apiKeys'>; owner: Doc<'members'> }, key: { conversation: string; audience: string }) {
+  const row = await find(ctx, agentId, key);
+  if (!row || row.deviceKeyId !== device.key._id || row.ownerId !== device.owner._id) return undefined;
+  if (Date.now() - row.lastRunAt > SESSION_IDLE_MS || row.turns >= SESSION_TURNS) return undefined;
+  return { sessionId: row.sessionId, cwd: row.cwd };
+}
+
+/** The runner's last report names the session the run used (for a fresh run, the one it made): keep
+ *  it for the next run with the same audience. The same session again is one more turn. */
+export async function keepSession(ctx: MutationCtx, run: Doc<'runs'>, reported: unknown) {
+  const s = reported as { id?: unknown; cwd?: unknown } | null;
+  if (!run.conversation || !run.audience || !run.deviceKeyId || !s || typeof s !== 'object') return;
+  if (typeof s.id !== 'string' || !SESSION_ID.test(s.id) || typeof s.cwd !== 'string' || !s.cwd || s.cwd.length > 500) return;
+  const agent = await ctx.db.get('members', run.agentId);
+  const device = agent && (await deviceFor(ctx, agent));
+  if (!device || device.key._id !== run.deviceKeyId) return;
+  const key = { conversation: run.conversation, audience: run.audience };
+  const row = await find(ctx, run.agentId, key);
+  const now = Date.now();
+  const fields = { deviceKeyId: device.key._id, ownerId: device.owner._id, sessionId: s.id, cwd: s.cwd, lastRunAt: now };
+  if (row) await ctx.db.patch('agentSessions', row._id, { ...fields, turns: row.sessionId === s.id ? row.turns + 1 : 1 });
+  else await ctx.db.insert('agentSessions', { workspaceId: run.workspaceId, agentId: run.agentId, ...key, ...fields, turns: 1 });
+}

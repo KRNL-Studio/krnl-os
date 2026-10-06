@@ -13,6 +13,7 @@ import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { access, assertCanAt, atLeast, fail, folderPath, foldersOf, foreignRun, foreignStarters, heldRun, heldRuns, HISTORY_CLOSED, liveRun, ownerRuns, heardAt, STALE_OWNER_RUN_MS, RUNS_READ, runStarters, sealTo, seesOwn, startersOf, visibleProjectIds, type Access, type Feature, type Place } from './lib/access';
 import { deviceFor } from './lib/runPolicy';
+import { keepSession } from './lib/sessions';
 import { keyFor, newSecret, sha256 } from './keys';
 import { limiter } from './agentLimits';
 import { post, removeMessage } from './messages';
@@ -1080,7 +1081,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
               continue;
             }
             if (r.waiting) await ctx.db.patch('runs', r._id, { waiting: undefined });
-            out.push({ id: r._id, agent: agent.name, via: host.name, prompt: r.prompt, cwd: r.cwd, project: r.projectId ? (await ctx.db.get('projects', r.projectId))?.name : undefined, issue: r.issueId });
+            out.push({ id: r._id, agent: agent.name, via: host.name, prompt: r.prompt, cwd: r.cwd, project: r.projectId ? (await ctx.db.get('projects', r.projectId))?.name : undefined, issue: r.issueId, ...(r.resume ? { resume: r.resume } : {}) });
           }
         }
       }
@@ -1163,6 +1164,8 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       }
       if (releases) await ctx.db.patch('runs', run._id, { releasedAt: now, heldOn: undefined });
       const final = run.status === 'cancelled' ? 'cancelled' : status;
+      // The CLI session the run used, for the next run in its conversation (lib/sessions.ts).
+      await keepSession(ctx, run, a.session);
       await finish(ctx, run, final, typeof a.exit === 'number' ? a.exit : undefined, tail);
       await setStatus(ctx, agent!, { doing: 'idle' });
       return { status: final };
