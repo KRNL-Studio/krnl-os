@@ -321,6 +321,9 @@ export default defineSchema({
     conversation: v.optional(v.string()),
     audience: v.optional(v.string()),
     resume: v.optional(v.object({ sessionId: v.string(), cwd: v.string() })),
+    // When the run's own token first changed something in Atlas (agentApi.ts agentFor). The runner
+    // starts a resume that failed again, fresh, only when it has not, so nothing is posted twice.
+    actedAt: v.optional(v.number()),
     status: runStatus,
     device: v.optional(v.string()),
     claimedBy: v.optional(v.string()), // the runner instance that won it

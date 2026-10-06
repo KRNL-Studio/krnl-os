@@ -74,10 +74,12 @@
  * Conversations: a run the hub hands over with `resume` continues that CLI
  * session (claude --resume, codex exec resume) in the directory it was made
  * in, when the session is still on this device; otherwise, or when the resume
- * fails at once, the run starts fresh, and says so in its output. A fresh
+ * fails at once without the run doing anything in Atlas (the hub says, on
+ * run_update), the run starts fresh, and says so in its output. A fresh
  * Claude Code run is given its session id (--session-id); a fresh Codex run's
  * is read from the session file Codex wrote for exactly this run (its working
- * directory and prompt). The last report names the session, so the hub can
+ * directory and prompt), made since it started, naming a session no older
+ * file names. The last report names the session, so the hub can
  * hand it to the next run in the same conversation with the same audience.
  * Only the claude and codex presets keep sessions. An older hub sends no
  * `resume` and ignores the report's `session`.
@@ -391,10 +393,15 @@ async function resolveCwd(run) {
 
 // ------------------------------------------------------------ agent sessions
 
-// A resumed run that fails this soon after it started is a resume that did not take: it is started again, fresh.
+// A resumed run that fails this soon after it started, having done nothing in Atlas, is a resume that did
+// not take: it is started again, fresh (resumeFailed).
 const RESUME_FAIL_MS = Number(process.env.ATLAS_RUNNER_RESUME_FAIL_MS) || 30_000;
 const SESSION_ID = /^[A-Za-z0-9_-]{8,80}$/;
 const CODEX_FILE = /-([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i;
+// rollout-YYYY-MM-DDThh-mm-ss-<id>.jsonl, in local time, as Codex names them.
+const CODEX_TIME = /^rollout-(\d{4})-(\d\d)-(\d\d)T(\d\d)-(\d\d)-(\d\d)-/;
+// What the CLIs print when the session to resume cannot be found or opened.
+const RESUME_REFUSED = /no conversation found|session[^\n]{0,40}not found|no (?:such )?(?:session|conversation|thread)|could not (?:find|load|resume)[^\n]{0,40}(?:session|conversation|thread|rollout)/i;
 const claudeHome = () => process.env.CLAUDE_CONFIG_DIR || path.join(os.homedir(), '.claude');
 const codexHome = () => process.env.CODEX_HOME || path.join(os.homedir(), '.codex');
 
@@ -437,7 +444,10 @@ async function codexFiles(days) {
   for (const day of days) {
     for (const name of await ls(path.join(root, day))) {
       const m = CODEX_FILE.exec(name);
-      if (m) out.push({ id: m[1], file: path.join(root, day, name) });
+      const t = CODEX_TIME.exec(name);
+      // When the name says it was made (NaN when it says nothing readable).
+      const at = t ? new Date(+t[1], t[2] - 1, +t[3], +t[4], +t[5], +t[6]).getTime() : NaN;
+      if (m) out.push({ id: m[1], file: path.join(root, day, name), at });
     }
   }
   return out;
@@ -472,7 +482,32 @@ async function codexSessionOf(cwd, since, prompt, taken) {
     const m = meta?.payload ?? meta;
     if (m?.id === id && m?.cwd === cwd && text.includes(needle)) hits.add(id);
   }
-  return hits.size === 1 ? [...hits][0] : null;
+  if (hits.size !== 1) return null;
+  const [id] = hits;
+  // A run with a shell could write a file of its own naming a session made before it (someone else's,
+  // private), with this run's directory and prompt, to have that session filed as this run's. So every
+  // file naming the id, the one found too, must have been made since the run started: by the time in
+  // its name and by when the file system says it was created (its birth time; where there is none, its
+  // last change, which a file made earlier and renamed since also has).
+  for (const f of await codexFiles()) {
+    if (f.id !== id) continue;
+    const st = await fs.promises.stat(f.file).catch(() => null);
+    if (!st || !(f.at >= since) || (st.birthtimeMs || st.ctimeMs) < since) return null;
+  }
+  return id;
+}
+
+/** Whether a resumed run that failed at once failed to resume, so it may start again, fresh. The one
+ *  thing a second start must never do is post twice, so the hub decides: run_update says whether the
+ *  run's token has changed anything in Atlas (`acted`). A CLI that could not open the session never
+ *  got as far as a tool call, and a run that did call one is not started again, whatever its exit
+ *  code. A hub from before `acted` says nothing; then only the CLI's own words for a session it cannot
+ *  find count, which a run that did real work does not print. */
+async function resumeFailed(run, entry) {
+  const hub = await api('run_update', { id: run.id }).catch(() => null);
+  if (hub && hub.status !== 'running') return false;
+  if (typeof hub?.acted === 'boolean') return !hub.acted;
+  return RESUME_REFUSED.test(entry.ring);
 }
 
 /** `codex exec … {prompt}` as `codex exec resume … <id> {prompt}`. The sandbox goes as config:
@@ -723,8 +758,9 @@ async function launch(run, started = () => {}, claim = {}, attempt = {}) {
     // Output still in the pipes; something the child left going may hold them open, so not for long.
     if (!err) await Promise.race([closed, sleep(1000)]);
     // A resume that failed at once (the session gone, or the CLI refusing it) is not the run failing:
-    // it starts again, fresh, once nothing of the first try is left. Its process is the run until then.
-    if (session.resumed && !err && !entry.killed && !stopping && code !== 0 && Date.now() - entry.started < RESUME_FAIL_MS && (!(await box.alive()) || (await reap(box)))) {
+    // it starts again, fresh, once nothing of the first try is left, unless it did anything in Atlas
+    // (resumeFailed). Its process is the run until then.
+    if (session.resumed && !err && !entry.killed && !stopping && code !== 0 && Date.now() - entry.started < RESUME_FAIL_MS && (await resumeFailed(run, entry)) && (!(await box.alive()) || (await reap(box)))) {
       const why = `could not resume its conversation (${typeof code === 'number' ? `exit ${code}` : `killed by ${signal}`}); started a fresh one`;
       say(`run ${run.id} ${why}`);
       try {

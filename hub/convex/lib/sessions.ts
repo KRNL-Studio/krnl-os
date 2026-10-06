@@ -15,11 +15,13 @@ export const SESSION_IDLE_MS = 86_400_000;
 export const SESSION_TURNS = 20;
 const SESSION_ID = /^[A-Za-z0-9_-]{8,80}$/;
 
-/** What a run's session is filed under: none for a run with no thread or issue. */
-export function sessionKey(a: { threadId?: Id<'messages'>; issueId?: Id<'issues'>; people: Id<'members'>[]; folderId?: Id<'folders'> }) {
+/** What a run's session is filed under: none for a run with no thread or issue. The audience names
+ *  both folders a run can read from: where it was asked (the thread's channel), and the issue it is
+ *  about, which can be in another folder (an agent in a thread assigning an issue from elsewhere). */
+export function sessionKey(a: { threadId?: Id<'messages'>; issueId?: Id<'issues'>; people: Id<'members'>[]; placeFolderId?: Id<'folders'>; issueFolderId?: Id<'folders'> }) {
   const conversation = a.threadId ? `thread:${a.threadId}` : a.issueId ? `issue:${a.issueId}` : null;
   if (!conversation) return null;
-  return { conversation, audience: `${[...new Set(a.people)].sort().join(',')}|${a.folderId ?? ''}` };
+  return { conversation, audience: `${[...new Set(a.people)].sort().join(',')}|${a.placeFolderId ?? ''}|${a.issueFolderId ?? ''}` };
 }
 
 function find(ctx: MutationCtx, agentId: Id<'members'>, key: { conversation: string; audience: string }) {

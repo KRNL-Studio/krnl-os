@@ -27,9 +27,12 @@ afterEach(async () => {
 
 type Call = { action: string; args: Record<string, any> };
 
-/** A hub with one run for `agent`, carrying `resume` when given. */
-async function fakeHub(agent: string, resume?: { sessionId: string; cwd: string }) {
+/** A hub with one run for `agent`, carrying `resume` when given. `acted` is what it says on run_update
+ *  about the run's token having changed anything; a hub from before that says nothing. Every hub's run
+ *  has an id of its own, so no two tests (in this file or another) share a systemd scope. */
+async function fakeHub(agent: string, resume?: { sessionId: string; cwd: string }, acted?: boolean) {
   const calls: Call[] = [];
+  const id = `sessions-${randomUUID()}`;
   let claimed = false;
   const server = http.createServer((req, res) => {
     let body = '';
@@ -38,24 +41,25 @@ async function fakeHub(agent: string, resume?: { sessionId: string; cwd: string 
       const b = JSON.parse(body || '{}') as { action: string; args?: Record<string, unknown> };
       calls.push({ action: b.action, args: b.args ?? {} });
       let result: unknown = {};
-      if (b.action === 'runner_poll') result = { runs: claimed ? [] : [{ id: 'run1', agent, prompt: PROMPT, ...(resume ? { resume } : {}) }], cancelled: [], update: null };
+      if (b.action === 'runner_poll') result = { runs: claimed ? [] : [{ id, agent, prompt: PROMPT, ...(resume ? { resume } : {}) }], cancelled: [], update: null };
       else if (b.action === 'run_claim') {
         claimed = true;
         result = { won: true, token: 'atlasrun_the-run-token' };
-      } else if (b.action === 'run_update') result = { status: 'running' };
+      } else if (b.action === 'run_update') result = { status: 'running', ...(acted === undefined ? {} : { acted }) };
       res.setHeader('content-type', 'application/json');
       res.end(JSON.stringify({ result }));
     });
   });
   servers.push(server);
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
-  return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, calls };
+  return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, calls, id };
 }
 
 /* The fake CLIs. Each records its arguments and directory. Claude Code writes its session where the
    real one does (~/.claude/projects/<dir>/<id>.jsonl); Codex writes a rollout file with the session's
-   id, directory and prompt (~/.codex/sessions/YYYY/MM/DD/rollout-<time>-<id>.jsonl). With
-   FAKE_RESUME_FAILS set, a resume fails at once, as the real CLIs do for a session they cannot find. */
+   id, directory and prompt (~/.codex/sessions/YYYY/MM/DD/rollout-<local time>-<id>.jsonl). With
+   FAKE_RESUME_FAILS set, a resume fails at once, as the real CLIs do for a session they cannot find;
+   with FAKE_RESUME_WORKS_THEN_FAILS, a resume does some work and then fails, as a run can. */
 const FAKE = `
 const fs = require('fs');
 const path = require('path');
@@ -65,6 +69,11 @@ fs.appendFileSync(process.env.FAKE_LOG, JSON.stringify({ cli, args, cwd: process
 const resuming = cli === 'claude' ? args.includes('--resume') : args.includes('resume');
 if (resuming && process.env.FAKE_RESUME_FAILS) {
   console.error('No conversation found with that session ID');
+  process.exit(1);
+}
+if (resuming && process.env.FAKE_RESUME_WORKS_THEN_FAILS) {
+  console.log('posted the plan to the thread');
+  console.error('error: the build failed');
   process.exit(1);
 }
 const home = process.env.HOME;
@@ -85,7 +94,8 @@ if (cli === 'claude') {
     { type: 'session_meta', payload: { id, cwd: process.cwd(), source: 'exec' } },
     { type: 'response_item', payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: args.at(-1) }] } },
   ];
-  fs.writeFileSync(path.join(dir, 'rollout-' + d.toISOString().slice(0, 19).replace(/:/g, '-') + '-' + id + '.jsonl'), lines.map((l) => JSON.stringify(l)).join('\\n') + '\\n');
+  const time = d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + 'T' + pad(d.getHours()) + '-' + pad(d.getMinutes()) + '-' + pad(d.getSeconds());
+  fs.writeFileSync(path.join(dir, 'rollout-' + time + '-' + id + '.jsonl'), lines.map((l) => JSON.stringify(l)).join('\\n') + '\\n');
   }
 }
 console.log('ok');
@@ -126,12 +136,12 @@ const claudeSession = (d: ReturnType<typeof device>, id: string) => {
   fs.mkdirSync(path.join(d.dir, '.claude', 'projects', 'somewhere'), { recursive: true });
   fs.writeFileSync(path.join(d.dir, '.claude', 'projects', 'somewhere', `${id}.jsonl`), '{}\n');
 };
-/** A Codex session file: `meta` and the prompt it holds. */
-function codexSession(d: ReturnType<typeof device>, id: string, cwd: string, prompt: string) {
-  const day = path.join(d.dir, '.codex', 'sessions', '2026', '01', '02');
+/** A Codex session file: `meta` and the prompt it holds, named as made at `time` (local, as Codex names them). */
+function codexSession(d: ReturnType<typeof device>, id: string, cwd: string, prompt: string, time = '2026-01-02T03-04-05') {
+  const day = path.join(d.dir, '.codex', 'sessions', ...time.slice(0, 10).split('-'));
   fs.mkdirSync(day, { recursive: true });
   const lines = [{ type: 'session_meta', payload: { id, cwd } }, { type: 'response_item', payload: { role: 'user', content: [{ text: prompt }] } }];
-  fs.writeFileSync(path.join(day, `rollout-2026-01-02T03-04-05-${id}.jsonl`), lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
+  fs.writeFileSync(path.join(day, `rollout-${time}-${id}.jsonl`), lines.map((l) => JSON.stringify(l)).join('\n') + '\n');
 }
 
 test('a fresh Claude Code run is given its session id, and reports it', async () => {
@@ -246,4 +256,56 @@ test('a Codex run resumes with exec resume, in its directory, and falls back to 
   expect(retried.code, retried.log).toBe(0);
   expect(retried.runs.slice(1).map((r) => r.args.includes('resume'))).toEqual([true, false]);
   expect(lastReport(again.calls)).toMatchObject({ status: 'done', session: { id: fresh, cwd: d.work } });
+});
+
+test('a resume that fails at once is started fresh when the hub says the run did nothing in Atlas', async () => {
+  const d = device();
+  const id = randomUUID();
+  claudeSession(d, id);
+  // The CLI's words are nothing the runner knows; the hub's answer is enough.
+  const hub = await fakeHub('claude@testbox', { sessionId: id, cwd: d.work }, false);
+  const { code, log, runs } = await runOnce(d, hub.url, { FAKE_RESUME_WORKS_THEN_FAILS: '1' });
+  expect(code, log).toBe(0);
+  expect(runs.map((r) => r.args.includes('--resume'))).toEqual([true, false]);
+  expect(hub.calls.filter((c) => c.action === 'run_update' && c.args.status)).toHaveLength(1);
+  expect(lastReport(hub.calls)).toMatchObject({ status: 'done', exit: 0 });
+});
+
+test('a resumed run that did something in Atlas and failed at once is not started again', async () => {
+  const d = device();
+  const id = randomUUID();
+  claudeSession(d, id);
+  // Even in the CLI's words for a lost session: once the run has posted, a second start would post it twice.
+  for (const [acted, env] of [[true, { FAKE_RESUME_WORKS_THEN_FAILS: '1' }], [true, { FAKE_RESUME_FAILS: '1' }]] as const) {
+    const hub = await fakeHub('claude@testbox', { sessionId: id, cwd: d.work }, acted);
+    fs.rmSync(d.log, { force: true });
+    const { code, log, runs } = await runOnce(d, hub.url, env);
+    expect(code, log).toBe(0);
+    expect(runs).toHaveLength(1);
+    expect(lastReport(hub.calls)).toMatchObject({ status: 'failed', exit: 1, session: { id, cwd: d.work } });
+  }
+  // A hub from before `acted`: only the CLI's own words for a lost session start it again.
+  const old = await fakeHub('claude@testbox', { sessionId: id, cwd: d.work });
+  fs.rmSync(d.log, { force: true });
+  const failed = await runOnce(d, old.url, { FAKE_RESUME_WORKS_THEN_FAILS: '1' });
+  expect(failed.runs).toHaveLength(1);
+  expect(lastReport(old.calls)).toMatchObject({ status: 'failed', exit: 1 });
+  expect(lastReport(old.calls).tail).toContain('posted the plan to the thread');
+});
+
+test("a session file a run planted for an older session is not taken as the run's own", async () => {
+  // Someone's private Codex session, made before the run: in a file named for its day, and in one named
+  // for the future but made before the run started.
+  for (const time of ['2026-01-02T03-04-05', '2099-01-02T03-04-05']) {
+    const d = device();
+    const theirs = randomUUID();
+    codexSession(d, theirs, os.homedir(), 'private work', time);
+    if (time.startsWith('2099')) await new Promise((r) => setTimeout(r, 1500));
+    // The run writes a file of its own naming that session, with its directory and prompt: the only match.
+    const hub = await fakeHub('codex@testbox');
+    const { code, log } = await runOnce(d, hub.url, { FAKE_CODEX_ID: theirs });
+    expect(code, log).toBe(0);
+    expect(lastReport(hub.calls)).toMatchObject({ status: 'done' });
+    expect(lastReport(hub.calls).session).toBeUndefined();
+  }
 });

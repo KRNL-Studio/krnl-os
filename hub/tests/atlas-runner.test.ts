@@ -46,7 +46,7 @@ type Call = { auth: string; agent?: string; action: string; args: Record<string,
 /** A hub that hands out its runs one at a time, each until it is claimed, and answers a claim as a
  *  sealing hub does for someone else's run (or, with `owner`, for the device owner's own: no release
  *  secret; with `old`, as a hub from before sealed runs). */
-async function fakeHub({ old = false, owner = false, id = 'run1', ids = [id] } = {}) {
+async function fakeHub({ old = false, owner = false, id = `runner-${randomUUID()}`, ids = [id] } = {}) {
   const calls: Call[] = [];
   const claimed = new Set<unknown>();
   const server = http.createServer((req, res) => {
@@ -70,7 +70,8 @@ async function fakeHub({ old = false, owner = false, id = 'run1', ids = [id] } =
   });
   servers.push(server);
   await new Promise<void>((r) => server.listen(0, '127.0.0.1', r));
-  return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, calls };
+  // Every run id is unique: two test files running at once must never share a run's systemd scope.
+  return { url: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, calls, id };
 }
 
 /** Run the kit's runner once against `url`, with an agent that records its environment and then
@@ -161,26 +162,26 @@ test('a sealed run gets its token, not the device key; a quiet run gets heartbea
   const hub = await fakeHub();
   const { code, log, env } = await runOnce(hub.url, 1200);
   expect(code, log).toBe(0);
-  expect(env).toEqual({ key: null, token: 'atlasrun_the-run-token', run: 'run1', agent: 'fake@testbox' });
+  expect(env).toEqual({ key: null, token: 'atlasrun_the-run-token', run: hub.id, agent: 'fake@testbox' });
 
   // Everything the runner itself sends goes with the device key.
   expect(hub.calls.every((c) => c.auth === `Bearer ${DEVICE_KEY}`)).toBe(true);
-  expect(hub.calls.find((c) => c.action === 'run_claim')!.args).toMatchObject({ id: 'run1', device: 'testbox', hold: true });
+  expect(hub.calls.find((c) => c.action === 'run_claim')!.args).toMatchObject({ id: hub.id, device: 'testbox', hold: true });
   const updates = hub.calls.filter((c) => c.action === 'run_update');
   // The child printed nothing, so every update but the last is a bare heartbeat, several of them.
   const beats = updates.slice(0, -1);
   expect(beats.length).toBeGreaterThanOrEqual(3);
-  for (const b of beats) expect(b.args).toEqual({ id: 'run1' });
-  expect(updates.at(-1)!.args).toEqual({ id: 'run1', status: 'done', exit: 0, tail: '', release: 'atlasrel_the-release' });
+  for (const b of beats) expect(b.args).toEqual({ id: hub.id });
+  expect(updates.at(-1)!.args).toEqual({ id: hub.id, status: 'done', exit: 0, tail: '', release: 'atlasrel_the-release' });
 });
 
 test('from a hub that issues no token, the child keeps the device key, and the kit works as before', async () => {
   const hub = await fakeHub({ old: true });
   const { code, log, env } = await runOnce(hub.url, 300);
   expect(code, log).toBe(0);
-  expect(env).toMatchObject({ key: DEVICE_KEY, token: null, run: 'run1' });
+  expect(env).toMatchObject({ key: DEVICE_KEY, token: null, run: hub.id });
   const last = hub.calls.filter((c) => c.action === 'run_update').at(-1)!;
-  expect(last.args).toEqual({ id: 'run1', status: 'done', exit: 0, tail: '' });
+  expect(last.args).toEqual({ id: hub.id, status: 'done', exit: 0, tail: '' });
 });
 
 test("the MCP server in a run speaks with the run's token, never the key on disk, and offers no history", async () => {
@@ -188,7 +189,7 @@ test("the MCP server in a run speaks with the run's token, never the key on disk
   const dir = tmp();
   const config = path.join(dir, 'agent.json');
   fs.writeFileSync(config, JSON.stringify({ url: hub.url, key: DEVICE_KEY, agent: 'someone@testbox' }), { mode: 0o600 });
-  const env: NodeJS.ProcessEnv = { ...process.env, ATLAS_CONFIG: config, ATLAS_URL: hub.url, ATLAS_AGENT: 'fake@testbox', ATLAS_RUN_ID: 'run1', ATLAS_RUN_TOKEN: 'atlasrun_the-run-token' };
+  const env: NodeJS.ProcessEnv = { ...process.env, ATLAS_CONFIG: config, ATLAS_URL: hub.url, ATLAS_AGENT: 'fake@testbox', ATLAS_RUN_ID: hub.id, ATLAS_RUN_TOKEN: 'atlasrun_the-run-token' };
   delete env.ATLAS_KEY;
   const p = spawn(process.execPath, [path.join(AGENT, 'atlas-mcp.mjs')], { env, stdio: ['pipe', 'pipe', 'pipe'] });
   let out = '';

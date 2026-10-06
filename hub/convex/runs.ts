@@ -135,8 +135,8 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
   }
   // The conversation this run belongs to, for the people behind it, in the folder it is in (lib/sessions.ts).
   const root = chain.threadId ? await ctx.db.get('messages', chain.threadId) : null;
-  const where = root ? await ctx.db.get('channels', root.channelId) : null;
-  const session = sessionKey({ threadId: chain.threadId, issueId: a.issueId, people: accountable.people.map((p) => p._id), folderId: chain.threadId ? where?.folderId : issue?.folderId });
+  const where = root ? await ctx.db.get('channels', root.channelId) : asked;
+  const session = sessionKey({ threadId: chain.threadId, issueId: a.issueId, people: accountable.people.map((p) => p._id), placeFolderId: where?.folderId, issueFolderId: issue?.folderId });
   const resume = session && !a.fresh ? await sessionToResume(ctx, agent._id, device, session) : undefined;
   const runId = await ctx.db.insert('runs', {
     workspaceId: by.workspaceId,
