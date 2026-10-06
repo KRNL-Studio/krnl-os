@@ -175,7 +175,7 @@ const ATLAS_TOOLS = [
   'atlas_checkin', 'atlas_done', 'atlas_post', 'atlas_messages', 'atlas_thread', 'atlas_resolve',
   'atlas_issues', 'atlas_issue', 'atlas_issue_add', 'atlas_issue_update', 'atlas_issue_comment',
   'atlas_projects', 'atlas_project_add', 'atlas_members', 'atlas_docs', 'atlas_doc_read', 'atlas_doc_write',
-  'atlas_boards', 'atlas_board_read', 'atlas_board_create', 'atlas_board_add', 'atlas_runs',
+  'atlas_boards', 'atlas_board_read', 'atlas_board_create', 'atlas_board_add', 'atlas_board_image', 'atlas_runs',
 ];
 
 /** The command line for a built-in agent. The Atlas MCP server is handed to
