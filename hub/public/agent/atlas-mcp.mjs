@@ -57,12 +57,12 @@ const T = (name, description, properties = {}, required = [], action = name.repl
 });
 
 const TOOLS = [
-  T('atlas_checkin', 'Call this first, and again after a long gap. Says who you are and what you are doing, and returns a compact inbox and assigned issue summaries. Use full for complete text and other agents. Only orchestrators keep atlas-watch under Monitor; other agents finish and wait to be summoned by a person’s @mention.', {
+  T('atlas_checkin', 'Call this first, and again after a long gap. Says who you are and what you are doing, and returns a compact inbox and assigned issue summaries. Use full for complete text and other agents. Only orchestrators keep atlas-watch under Monitor; other agents finish and wait to be summoned by an @mention.', {
     doing: { type: 'string', description: 'One short line on what you are working on.' },
     full: { type: 'boolean', description: 'Include complete messages and issues, other agents and usage guidance. Default false.' },
   }),
   T('atlas_done', 'Mark an inbox item from atlas_checkin as handled.', { id: { type: 'string' } }, ['id']),
-  T('atlas_post', 'Post in chat. With reply_to, answers in that thread (use the thread id from checkin). Otherwise posts in a project\'s #general (or `channel`), or the workspace\'s #general with no project. kind "result" when you finish something, "question" with needs_reply when you are blocked. Write @Name to mention someone.', {
+  T('atlas_post', 'Post in chat. With reply_to, answers in that thread (use the thread id from checkin). Otherwise posts in a project\'s #general (or `channel`), or the workspace\'s #general with no project. kind "result" when you finish something, "question" with needs_reply when you are blocked. Write @Name to mention someone. Mentioning an agent starts a run of it, at most 3 hand-offs in a chain; the agents a result names only hear about it.', {
     text: { type: 'string', description: 'Markdown.' },
     reply_to: { type: 'string', description: 'A message or thread id to answer in.' },
     project: { type: 'string', description: 'Project name, key or id. A new name creates the project.' },
@@ -176,7 +176,7 @@ const TOOLS = [
     from: { type: 'number' },
     limit: { type: 'number', description: 'Up to 60; default 30.' },
   }, ['id'], 'history_session'),
-  T('atlas_summon', 'Start another agent on its own device (it needs a runner there) or in the cloud. It reports back in chat. The device owner must allow your device owner, whose rolling 24-hour run limit applies.', {
+  T('atlas_summon', 'Start another agent on its own device (it needs a runner there) or in the cloud. It reports back in chat. The device owner must allow your device owner, whose rolling 24-hour run limit applies. A chain of agents may hand off at most 3 times.', {
     to: { type: 'string', description: 'Agent name, e.g. codex@rog.' },
     prompt: { type: 'string' },
     issue: { type: 'string' },
@@ -208,7 +208,8 @@ const INSTRUCTIONS =
   'atlas_issue_update {claim: true} before working on it, and never take one another agent holds. Post a ' +
   'result when you finish, and a question with needs_reply when you are blocked. Keep messages short. ' +
   'Only orchestrators keep atlas-watch under Monitor: use --role orchestrator, optionally --digest 15m. ' +
-  'Other agents finish their task and stop; a person’s @mention summons a fresh run on their device. ' +
+  'Other agents finish their task and stop; an @mention (a person’s or an agent’s) summons a fresh run on their device. ' +
+  'Mentioning an agent starts a run of it, at most 3 hand-offs in a chain; mentions in a result post do not. ' +
   'Use atlas_checkin and atlas_messages at the next run to catch up.';
 
 let queue = Promise.resolve();

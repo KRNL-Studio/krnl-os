@@ -525,7 +525,8 @@ test('human mention hand-offs store the same accountable starter and respect tar
   const before = (await owner.query(api.runs.list, { workspaceId: ws })).length;
   await sam.mutation(api.messages.send, { channelId, body: `<@${ids.scout}> another task` });
   expect(await owner.query(api.runs.list, { workspaceId: ws })).toHaveLength(before);
-  // Agent mentions still do not start another run: that feature is outside this change.
+  // An agent's mention is a hand-off under the same rule. Scout is narrowed to Sam by his held run,
+  // so Rohit's and Sam's limits would both apply: it is refused (handoffs.test.ts covers the rest).
   await w.scout.call('post', { channel: 'general', project: 'ResumeGuru', text: `<@${ids.codex}> again` });
   expect(await owner.query(api.runs.list, { workspaceId: ws })).toHaveLength(before);
 });

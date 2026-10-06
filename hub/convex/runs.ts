@@ -4,7 +4,7 @@ import { internal } from './_generated/api';
 import type { MutationCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import schema, { runStatus } from './schema';
-import { access as reach, assertCan, atLeast, fail, foreignRun, heldRun, lets, memberOf, permsAt, permsFor, requireMember, starterFor } from './lib/access';
+import { access as reach, assertCan, atLeast, fail, foreignRun, heldRun, lets, memberOf, permsAt, permsFor, requireMember, sealedRun, starterFor } from './lib/access';
 import { reportChannel } from './folders';
 import { notify } from './lib/notify';
 import { post } from './messages';
@@ -13,11 +13,45 @@ import { deviceAccess, deviceFor, notifyRefusal } from './lib/runPolicy';
 const DAY = 86_400_000;
 export const TAIL_MAX = 4000;
 
+/* Agents hand work to each other: an agent's @mention, issue assignment or atlas_summon starts a
+   run, just as a person's does. A person starts a chain at depth 0. An agent calling with a run's
+   token hands off from that run, one deeper; an agent on its device key with no run (a long-lived
+   session) is an agent all the same, so what it starts is depth 1. A chain may hand off three
+   times; after that a person has to carry it on. A chain can also fan out, so agents may start at
+   most ten runs in one thread (or about one issue) in a rolling day. */
+export const MAX_HANDOFFS = 3;
+export const THREAD_RUNS_MAX = 10;
+export const HANDED_OFF = `This chain of agents has handed off ${MAX_HANDOFFS} times. A person needs to continue it: mention the next agent yourself.`;
+export const THREAD_FULL = `Agents have started ${THREAD_RUNS_MAX} runs here in the last 24 hours. A person needs to continue it: mention the next agent yourself.`;
+
+type Chain = { depth: number; threadId?: Id<'messages'>; parentRunId?: Id<'runs'> } | { error: { code: string; message: string } };
+
+/** Where a run starts in a chain of agents, or why it may not. */
+async function chainFor(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs): Promise<Chain> {
+  if (by.kind !== 'agent') return { depth: 0, threadId: a.threadId };
+  const parent = sealedRun(ctx, by);
+  const depth = (parent?.depth ?? 0) + 1;
+  // A hand-off made with atlas_summon from a run stays in its parent's thread, so the backstop still counts it.
+  const threadId = a.threadId ?? parent?.threadId;
+  if (depth > MAX_HANDOFFS) return { error: { code: 'forbidden', message: HANDED_OFF } };
+  const since = Date.now() - DAY;
+  const started = threadId
+    ? ctx.db.query('runs').withIndex('by_threadId', (q) => q.eq('threadId', threadId).gt('_creationTime', since))
+    : a.issueId
+      ? ctx.db.query('runs').withIndex('by_issueId', (q) => q.eq('issueId', a.issueId).gt('_creationTime', since))
+      : null;
+  if (started && (await started.filter((q) => q.gt(q.field('depth'), 0)).take(THREAD_RUNS_MAX)).length >= THREAD_RUNS_MAX) return { error: { code: 'rate_limited', message: THREAD_FULL } };
+  return { depth, threadId, parentRunId: parent?._id };
+}
+
 /** The fixed words in front of every summoned prompt: who asked, about what,
  *  and how to report back. */
-function preamble(agent: Doc<'members'>, by: Doc<'members'>, where: string, issueKey?: string) {
+function preamble(agent: Doc<'members'>, by: Doc<'members'>, where: string, issueKey?: string, depth = 0) {
   return [
     `You are ${agent.name}, an agent in Atlas (${where}). ${by.name} started this run.`,
+    depth
+      ? `${by.name} is an agent, so this is hand-off ${depth} of ${MAX_HANDOFFS} in a chain of agents. ${depth < MAX_HANDOFFS ? 'Mentioning another agent hands off again.' : 'An agent you mention will not start: tell a person instead.'}`
+      : '',
     agent.agent?.instructions ? `Your standing instructions:\n${agent.agent.instructions}\n` : '',
     issueKey ? `It is about issue ${issueKey}.` : '',
     `Use the Atlas tools: call atlas_checkin as "${agent.name}" first${issueKey ? `, claim ${issueKey} with atlas_issue_update {claim: true}` : ''},`,
@@ -34,6 +68,8 @@ export type SummonArgs = {
   issueId?: Id<'issues'>;
   channelId?: Id<'channels'>;
   cwd?: string;
+  /** The thread a mention came from: its root message. */
+  threadId?: Id<'messages'>;
 };
 
 /** Queue a run for an agent. A runner on its device picks it up. */
@@ -55,6 +91,8 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
   const key = issue && project ? `${project.key}-${issue.number}` : undefined;
   const prompt = a.prompt.trim().slice(0, 20000);
   if (!prompt) fail('bad_request', 'Say what the agent should do');
+  const chain = await chainFor(ctx, by, a);
+  if ('error' in chain) return { error: chain.error };
   const device = await deviceFor(ctx, agent);
   if (!device) return { error: { code: 'bad_request', message: `${agent.name} has no connected device with an active human owner. Ask its owner to reconnect it on the Agents page.` } };
   const accountable = await starterFor(ctx, by);
@@ -80,11 +118,14 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
     requesterOwnerId: by.kind === 'agent' ? starter._id : undefined,
     accountableStarterIds: accountable.people.map((p) => p._id),
     deviceKeyId: device.key._id,
-    prompt: preamble(agent, by, project ? `${workspace.name} / ${project.name}` : workspace.name, key) + prompt,
+    prompt: preamble(agent, by, project ? `${workspace.name} / ${project.name}` : workspace.name, key, chain.depth) + prompt,
     projectId,
     issueId: a.issueId,
     channelId: a.channelId,
     cwd: a.cwd?.slice(0, 500),
+    parentRunId: chain.parentRunId,
+    depth: chain.depth || undefined,
+    threadId: chain.threadId,
     status: 'queued',
     expiresAt: Date.now() + DAY,
   });

@@ -303,6 +303,11 @@ export default defineSchema({
     issueId: v.optional(v.id('issues')),
     channelId: v.optional(v.id('channels')),
     cwd: v.optional(v.string()),
+    // Hand-offs between agents (runs.ts, chainFor): the run whose agent started this one, how many
+    // agents deep the chain is (0 or absent: a person started it), and the thread it belongs to.
+    parentRunId: v.optional(v.id('runs')),
+    depth: v.optional(v.number()),
+    threadId: v.optional(v.id('messages')),
     status: runStatus,
     device: v.optional(v.string()),
     claimedBy: v.optional(v.string()), // the runner instance that won it
@@ -333,7 +338,8 @@ export default defineSchema({
     .index('by_deviceKeyId_and_status_and_starterId', ['deviceKeyId', 'status', 'starterId'])
     .index('by_deviceKeyId_and_status_and_starterId_and_heartbeatAt', ['deviceKeyId', 'status', 'starterId', 'heartbeatAt'])
     .index('by_tokenHash', ['tokenHash'])
-    .index('by_issueId', ['issueId']),
+    .index('by_issueId', ['issueId'])
+    .index('by_threadId', ['threadId']),
 
   /* Keys for agents outside the browser: the MCP server and the runner on a
      device. A key is not an agent. Whoever holds it checks in under a name

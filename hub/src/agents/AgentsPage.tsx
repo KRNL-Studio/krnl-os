@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
-import { useSearchParams } from 'react-router';
+import { Link, useSearchParams } from 'react-router';
 import { formatDistanceToNowStrict } from 'date-fns';
 import { Laptop, MoreHorizontal, Play, Plus, RefreshCw, Square, Terminal } from 'lucide-react';
 import { toast } from 'sonner';
@@ -242,6 +242,22 @@ const RUN_STYLE: Record<string, string> = {
   cancelled: 'bg-muted text-muted-foreground',
 };
 
+// How many times a chain of agents may hand off (convex/runs.ts, MAX_HANDOFFS).
+const MAX_HANDOFFS = 3;
+
+/** For a run another agent started: who handed it off, from which run, and how deep the chain is. */
+function Chain({ r }: { r: Run }) {
+  const { run } = r;
+  if (!run.depth) return null;
+  return (
+    <>
+      Handed off by {r.requestedBy}
+      {run.parentRunId && <> from <Link className="font-medium text-primary hover:underline" to={{ search: `?run=${run.parentRunId}` }}>its run</Link></>}
+      {' '}· hand-off {run.depth} of {MAX_HANDOFFS}
+    </>
+  );
+}
+
 function RunRow({ r, open, canUse }: { r: Run; open: boolean; canUse: boolean }) {
   const cancel = useMutation(api.runs.cancel);
   const mobile = useIsMobile();
@@ -284,6 +300,7 @@ function RunRow({ r, open, canUse }: { r: Run; open: boolean; canUse: boolean })
               </span>
             </div>
             <p className="mt-1 line-clamp-2 text-sm text-muted-foreground">{ask}</p>
+            {!!run.depth && <p className="mt-1 text-xs text-muted-foreground"><Chain r={r} /></p>}
             {run.tail && (
               <button type="button" className="mt-1 text-xs font-medium text-primary hover:underline" onClick={() => setExpanded((e) => !e)} aria-expanded={expanded}>
                 {expanded ? 'Hide output' : 'Show output'}
@@ -300,6 +317,7 @@ function RunRow({ r, open, canUse }: { r: Run; open: boolean; canUse: boolean })
       {expanded && (run.tail || mobile) && (
         <div className="border-t">
           {mobile && <p className="px-3 pt-2 text-xs text-muted-foreground">{run.device ?? ((run.status === 'queued' && run.waiting) || 'Waiting for its device')} · Requested by {r.requestedBy}{run.exit !== undefined && ` · exit ${run.exit}`}</p>}
+          {mobile && !!run.depth && <p className="px-3 pt-1 text-xs text-muted-foreground"><Chain r={r} /></p>}
           {run.tail && <pre className="max-h-72 overflow-auto bg-muted/50 p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap">{run.tail}</pre>}
         </div>
       )}
