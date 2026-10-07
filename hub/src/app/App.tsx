@@ -1,11 +1,11 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
-import { useConvexAuth, useMutation, useQuery } from 'convex/react';
+import { useConvex, useConvexAuth, useMutation, useQuery } from 'convex/react';
 import { Navigate, Route, Routes, useLocation } from 'react-router';
 import { useAuth } from '@workos-inc/authkit-react';
 import { api } from '../../convex/_generated/api';
 import { SignIn } from '@/pages/SignIn';
 import { Loading } from '@/shell/Loading';
-import { prefetchRoute } from '@/lib/prefetch';
+import { prefetchData, prefetchRoute } from '@/lib/prefetch';
 import { hasSession, markSession } from '@/lib/session';
 import { takePendingCode } from '@/lib/pending';
 import { takePendingMcpRequest } from '@/agents/mcpRequest';
@@ -94,7 +94,9 @@ function SignedIn() {
   const ensure = useMutation(api.users.ensure);
   // A returning browser already has its user row: show the app while ensure runs.
   const [ready, setReady] = useState(hasSession);
+  const backend = useConvex();
   useEffect(() => {
+    prefetchData(backend, window.location.pathname);
     markSession(true);
     try {
       sessionStorage.removeItem('atlas.authRetry');

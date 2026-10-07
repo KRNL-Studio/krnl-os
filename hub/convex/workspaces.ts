@@ -133,7 +133,10 @@ export const visit = mutation({
   returns: v.null(),
   handler: async (ctx, { workspaceId }) => {
     const me = await requireMember(ctx, workspaceId);
-    if (me.userId) await ctx.db.patch('users', me.userId, { lastWorkspaceId: workspaceId });
+    // Only a real change writes: every write reloads the queries that read the user,
+    // and this runs on every page load.
+    const user = me.userId ? await ctx.db.get('users', me.userId) : null;
+    if (user && user.lastWorkspaceId !== workspaceId) await ctx.db.patch('users', user._id, { lastWorkspaceId: workspaceId });
     return null;
   },
 });
