@@ -716,9 +716,12 @@ document.addEventListener('load', e => {
     const before = new Map(Atlas.board.cards.map(c => [c.id, c._h]));
     measure();
     if (!Atlas.board.cards.some(c => before.get(c.id) !== c._h)) return;
+    const refit = camera.untouchedSinceFit();
     if (flowOn()) flowLayout(); else reflow();
     positionAll();
     renderArrows();
+    // The board grew; if nobody has moved since the opening Fit, fit the real board.
+    if (refit) camera.fit();
   });
 }, true);
 
@@ -2254,6 +2257,12 @@ const camera = {
     // having done anything.
     this.y = 70 - y0 * this.z + Math.max(0, (availH - hgt * this.z) / 2);
     this.apply();
+    this._fitted = { x: this.x, y: this.y, z: this.z };
+  },
+  /** Still exactly where the last Fit left it: the reader has not moved yet. */
+  untouchedSinceFit() {
+    const f = this._fitted;
+    return !!f && f.x === this.x && f.y === this.y && f.z === this.z;
   },
 };
 

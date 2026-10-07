@@ -104,7 +104,7 @@ function SignedIn() {
       /* ignore */
     }
     warmRoutes();
-  }, []);
+  }, [backend]);
   useEffect(() => {
     if (!isAuthenticated) return;
     const name = [user?.firstName, user?.lastName].filter(Boolean).join(' ') || undefined;

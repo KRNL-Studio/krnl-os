@@ -23,7 +23,12 @@ export function TitleField({
     fit();
     const ro = new ResizeObserver(fit);
     ro.observe(el);
-    return () => ro.disconnect();
+    // A web font arriving changes the wrapping without resizing the element.
+    document.fonts?.addEventListener('loadingdone', fit);
+    return () => {
+      ro.disconnect();
+      document.fonts?.removeEventListener('loadingdone', fit);
+    };
   }, [value]);
 
   return (

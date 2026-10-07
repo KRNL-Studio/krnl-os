@@ -49,6 +49,7 @@ export function prefetchData(client: unknown, path: string) {
   if (doc) {
     prefetch(api.docs.get, { docId: doc });
     prefetch(api.prosemirror.getSnapshot, { id: doc });
+    prefetch(api.prosemirror.latestVersion, { id: doc });
   }
   const board = /\/boards\/([^/?#]+)/.exec(path)?.[1];
   if (board) prefetch(api.boards.load, { boardId: board });

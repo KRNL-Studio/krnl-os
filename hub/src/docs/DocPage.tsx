@@ -52,10 +52,9 @@ function DocumentPage() {
   const backend = useConvex();
   // The editor asks for the page's content only once its code has loaded; ask now, in parallel.
   useEffect(() => {
-    (backend as unknown as { prefetch?: (ref: unknown, args: unknown) => void }).prefetch?.(
-      api.prosemirror.getSnapshot,
-      { id: docId },
-    );
+    const prefetch = (backend as unknown as { prefetch?: (ref: unknown, args: unknown) => void }).prefetch?.bind(backend);
+    prefetch?.(api.prosemirror.getSnapshot, { id: docId });
+    prefetch?.(api.prosemirror.latestVersion, { id: docId });
   }, [backend, docId]);
   const parent = useQuery(api.docs.get, data?.doc.parentId ? { docId: data.doc.parentId } : 'skip');
   const update = useMutation(api.docs.update);
@@ -206,7 +205,7 @@ function DocumentPage() {
           >
             <MoreHorizontal />
           </DropdownMenuTrigger>
-          <DropdownMenuContent align="end">
+          <DropdownMenuContent align="end" className="min-w-52">
             <DropdownMenuGroup>
               <DropdownMenuLabel>Font</DropdownMenuLabel>
               <DropdownMenuRadioGroup
@@ -282,6 +281,7 @@ function DocumentPage() {
           Title
         </label>
         <TitleField
+          key={doc.font ?? 'default'}
           id="doc-title"
           ref={titleRef}
           value={title}
