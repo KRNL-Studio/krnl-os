@@ -21,6 +21,9 @@ export const prefetchFor: Record<string, ((path?: string) => void) | undefined> 
 
 /** Load the page a path will open, ahead of the click. Only the one page, never the lot. */
 export function prefetchRoute(path: string) {
+  // A page or board link (also inside a project) loads its editor or canvas, the slow part.
+  if (/\/docs\/[^/]+/.test(path)) return prefetchDocs();
+  if (/\/boards\/[^/]+/.test(path)) return prefetchBoards();
   const page = path.replace(/^\/w\/[^/]+\/?/, '').split('/')[0];
   if (path === '/' || page === '' || page === 'inbox') void import('@/pages/Inbox');
   else if (page === 'chat') void import('@/chat/ChatPage');

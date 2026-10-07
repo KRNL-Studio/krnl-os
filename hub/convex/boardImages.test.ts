@@ -74,3 +74,28 @@ test('an upload claimed by one board cannot be placed on another', async () => {
   await agent('board_image', { id: first.id, storageId, title: 'Mine' });
   await expect(agent('board_image', { id: second.id, storageId, title: 'Not mine' })).rejects.toThrow(/another board/);
 });
+
+test('an agent reads a board with every unsaved edit, deletion and checklist tick, not only additions', async () => {
+  const { t, owner, agent, read } = await world();
+  const board = await agent('board_create', {
+    name: 'Launch',
+    cards: [{ key: 'a', title: 'Plan', text: 'Old words' }, { key: 'b', checklist: ['Ship', 'Tell people'] }, { key: 'c', title: 'Scrap' }],
+    arrows: [{ from: 'a', to: 'b' }, { from: 'b', to: 'c' }],
+  });
+  const json = await t.run(async (ctx) => JSON.parse((await ctx.db.get('boards', board.id))!.board));
+  const [plan, list, scrap] = json.cards as { id: string; components: { id: string; kind: string }[] }[];
+  const textCmp = plan.components.find((k) => k.kind === 'text')!.id;
+  const listCmp = list.components[0].id;
+  const op = (value: unknown) => ({ hid: Math.random().toString(36), label: 'edit', op: JSON.stringify(value), inv: '{"type":"noop"}' });
+  await owner.mutation(api.boards.appendOps, {
+    boardId: board.id,
+    ops: [
+      op({ type: 'patchComponent', cardId: plan.id, cmpId: textCmp, patch: { text: 'New words' } }),
+      op({ type: 'patchComponent', cardId: list.id, cmpId: listCmp, patch: { done: [true, false] } }),
+      op({ type: 'deleteCard', cardId: scrap.id }),
+    ],
+  });
+  const seen = await read('board_read', { id: board.id });
+  expect(seen.cards.map((c: { text: string }) => c.text)).toEqual(['Plan\nNew words', '[x] Ship\n[ ] Tell people']);
+  expect(seen.arrows).toEqual([`${plan.id} → ${list.id}`]);
+});

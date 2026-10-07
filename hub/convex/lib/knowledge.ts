@@ -108,8 +108,14 @@ function boardInsertion(index: unknown, length: number) {
     : length;
 }
 
-/** Mirrors the canvas's text-bearing operations, so unsaved additions, edits and deletions search correctly. */
+/** The board's text, with the changes made since its last snapshot. */
 export function boardText(snapshot: string, operations: string[]) {
+  return richText(replayBoard(snapshot, operations));
+}
+
+/** Mirrors the canvas's operations on cards, their components and arrows, so
+ *  search and agents see additions, edits and deletions not yet in a snapshot. */
+export function replayBoard(snapshot: string, operations: string[]): BoardNode {
   if (snapshot.length + operations.reduce((size, op) => size + op.length, 0) > 5_000_000) {
     fail('bad_request', 'Board changes are too large to search; save a board snapshot first');
   }
@@ -139,13 +145,34 @@ export function boardText(snapshot: string, operations: string[]) {
         const list = boardList(parent[key]);
         list.splice(boardInsertion(op.index, list.length), 0, boardObject(op.card));
         parent[key] = list;
+        // Undoing a deletion gives back the arrows that went with the card.
+        const arrows = boardList(board.arrows);
+        for (const entry of boardList(op.arrows)) {
+          const restored = boardObject(entry);
+          if (restored.arrow) arrows.splice(boardInsertion(restored.index, arrows.length), 0, boardObject(restored.arrow));
+          else arrows.push(restored);
+        }
+        board.arrows = arrows;
         break;
       }
       case 'deleteCard': {
         const found = findBoardNode(cards, op.cardId);
         if (found) found.list.splice(found.index, 1);
+        const end = (arrow: BoardNode, side: 'from' | 'to') => boardObject(arrow[side]).cardId;
+        board.arrows = boardList(board.arrows).filter(
+          (arrow) => end(boardObject(arrow), 'from') !== op.cardId && end(boardObject(arrow), 'to') !== op.cardId,
+        );
         break;
       }
+      case 'createArrow': {
+        const arrows = boardList(board.arrows);
+        arrows.splice(boardInsertion(op.index ?? arrows.length, arrows.length), 0, boardObject(op.arrow));
+        board.arrows = arrows;
+        break;
+      }
+      case 'deleteArrow':
+        board.arrows = boardList(board.arrows).filter((arrow) => boardObject(arrow).id !== op.arrowId);
+        break;
       case 'addComponent': {
         if (!card) break;
         const parent = op.parentCmpId ? findBoardNode(boardList(card.components), op.parentCmpId)?.node : card;
@@ -186,8 +213,6 @@ export function boardText(snapshot: string, operations: string[]) {
       case 'moveCards':
       case 'moveCard':
       case 'resizeCard':
-      case 'createArrow':
-      case 'deleteArrow':
       case 'setTheme':
       case 'noop':
         break;
@@ -195,7 +220,7 @@ export function boardText(snapshot: string, operations: string[]) {
         fail('bad_request', 'Unsupported board change; save a board snapshot before searching');
     }
   }
-  return richText(board);
+  return board;
 }
 
 export function markdownText(markdown: string) {

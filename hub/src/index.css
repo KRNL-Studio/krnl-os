@@ -5,6 +5,8 @@
 @import "@fontsource-variable/geist-mono";
 @import "@fontsource-variable/bricolage-grotesque";
 @import "@fontsource/instrument-serif/latin-400-italic.css";
+/* Downloaded only when a page set in Serif is shown (font-face loads on use). */
+@import "@fontsource-variable/source-serif-4";
 @source "../node_modules/@blocknote/shadcn";
 
 @custom-variant dark (&:is(.dark *));
@@ -207,7 +209,22 @@
 
 /* The doc editor sits on the page, not in a box. */
 .bn-container .bn-editor { background: transparent; }
-.bn-container [data-content-type='heading'] { font-family: var(--font-display); letter-spacing: -0.02em; }
+/* A page's typeface (Default, Sans or Serif): the title, body and headings follow it. */
+[data-doc-font] { --doc-font: var(--font-sans); --doc-heading-font: var(--font-display); --doc-heading-tracking: -0.02em; }
+[data-doc-font='sans'] { --doc-heading-font: var(--font-sans); --doc-heading-tracking: -0.025em; }
+[data-doc-font='serif'] {
+  --doc-font: 'Source Serif 4 Variable', Charter, Georgia, 'Times New Roman', serif;
+  --doc-heading-font: 'Source Serif 4 Variable', Charter, Georgia, serif;
+  --doc-heading-tracking: -0.01em;
+}
+.bn-container .bn-editor.bn-default-styles,
+.bn-container .bn-editor { font-family: var(--doc-font, var(--font-sans)); }
+.bn-container [data-content-type='heading'] {
+  font-family: var(--doc-heading-font, var(--font-display));
+  letter-spacing: var(--doc-heading-tracking, -0.02em);
+  line-height: 1.2;
+}
+[data-doc-font='serif'] .bn-container .bn-editor { font-size: 17px; }
 .bn-container { --bn-colors-editor-background: transparent; }
 /* BlockNote leaves 54px for its drag handle; on a phone there is none, so give the room to the text. */
 @media (max-width: 639px) { .bn-container .bn-editor { padding-inline: 12px; } }

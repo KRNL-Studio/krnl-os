@@ -277,6 +277,8 @@ export default defineSchema({
     supersededBy: v.optional(v.id('docs')),
     revision: v.optional(v.number()),
     blocks: v.optional(v.any()),
+    // The page's typeface for everyone who reads it; unset is Atlas's default.
+    font: v.optional(v.union(v.literal('sans'), v.literal('serif'))),
   })
     .index('by_workspaceId', ['workspaceId'])
     .index('by_workspaceId_and_title', ['workspaceId', 'title'])

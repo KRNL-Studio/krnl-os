@@ -10,6 +10,10 @@ export const ATTACHMENT_CHUNK_BYTES = 1024 * 1024;
 export const ATTACHMENT_MAX_BYTES = 100 * 1024 * 1024;
 const UPLOAD_TTL_MS = 60 * 60_000;
 export const DOWNLOAD_TTL_MS = 5 * 60_000;
+/* Links expire at the end of a 5-minute window rather than 5 minutes from now, so one
+   reader gets the same URL for a file within the window and the browser can cache it. */
+export const LINK_WINDOW_MS = 5 * 60_000;
+const linkExpiry = () => Math.ceil((Date.now() + DOWNLOAD_TTL_MS) / LINK_WINDOW_MS) * LINK_WINDOW_MS;
 const privateHeaders = { 'cache-control': 'private, no-store', 'referrer-policy': 'no-referrer', 'x-content-type-options': 'nosniff' };
 const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { ...privateHeaders, 'content-type': 'application/json' } });
 const digest = (s: string | Buffer) => createHash('sha256').update(s).digest('hex');
@@ -42,7 +46,7 @@ export function fileStorage(sql: Sql<Record<string, never>>, schema: string, sec
     publicUrl(path, storageId, context) {
       // Hashes in this payload are never usable as an API credential. Only this signed,
       // scoped download endpoint carries them into an internal authorization query.
-      const payload = Buffer.from(JSON.stringify({ v: 1, path, storageId: storageId ?? '', exp: Date.now() + DOWNLOAD_TTL_MS, ...minimalContext(context) })).toString('base64url');
+      const payload = Buffer.from(JSON.stringify({ v: 1, path, storageId: storageId ?? '', exp: linkExpiry(), ...minimalContext(context) })).toString('base64url');
       return `${publicOrigin()}/api/storage/${encodeURIComponent(path)}?storageId=${encodeURIComponent(storageId ?? '')}&token=${payload}.${sign(secret, 'download', payload)}`;
     },
     async remove(path) { await sql.unsafe(`delete from ${schema}.files where id = $1`, [path]); },
@@ -90,7 +94,7 @@ export async function serveFile(sql: Sql<Record<string, never>>, schema: string,
     const pieces = token.split('.');
     if (pieces.length !== 2 || !constantEqual(pieces[1], sign(secret, 'download', pieces[0]))) throw new FileError('Invalid download link', 403);
     const signed = JSON.parse(Buffer.from(pieces[0], 'base64url').toString()) as StorageContext & { v: number; path: string; storageId: string; exp: number };
-    if (signed.v !== 1 || signed.path !== path || signed.storageId !== url.searchParams.get('storageId') || !Number.isSafeInteger(signed.exp) || signed.exp <= Date.now() || signed.exp > Date.now() + DOWNLOAD_TTL_MS) throw new FileError('Download link expired', 403);
+    if (signed.v !== 1 || signed.path !== path || signed.storageId !== url.searchParams.get('storageId') || !Number.isSafeInteger(signed.exp) || signed.exp <= Date.now() || signed.exp > Date.now() + DOWNLOAD_TTL_MS + LINK_WINDOW_MS) throw new FileError('Download link expired', 403);
     const metadata = await runQuery(callerRoot(minimalContext(signed)), { component: '', udfPath: 'filesAccess:authorize' }, { storageId: signed.storageId, ...(signed.credential ? { credential: signed.credential } : {}) });
     if (!metadata) throw new FileError('No access to that file', 403);
     const rows = await sql.unsafe(`select f.size, f.content_type from ${schema}.files f join ${schema}.documents d on d.tbl = '_storage' and d.id = $2 and d.doc->>'path' = f.id where f.id = $1`, [path, signed.storageId]) as unknown as { size: number; content_type: string }[];
@@ -108,7 +112,9 @@ export async function serveFile(sql: Sql<Record<string, never>>, schema: string,
     });
     const inline = /^image\/(png|jpeg|gif|webp)$/.test(file.content_type);
     const name = attachmentName(String(metadata.name)).replace(/["\\]/g, '_').replace(/[^\x20-\x7e]/g, '_');
-    return new Response(body, { headers: { ...privateHeaders, 'content-type': file.content_type, 'content-length': String(file.size), 'content-disposition': `${inline ? 'inline' : 'attachment'}; filename="${name}"; filename*=UTF-8''${encodeURIComponent(metadata.name)}` } });
+    // A stored file never changes; this link may be reused (by this browser only) until it expires.
+    const cacheFor = Math.max(0, Math.floor((signed.exp - Date.now()) / 1000));
+    return new Response(body, { headers: { ...privateHeaders, 'cache-control': `private, max-age=${cacheFor}`, 'content-type': file.content_type, 'content-length': String(file.size), 'content-disposition': `${inline ? 'inline' : 'attachment'}; filename="${name}"; filename*=UTF-8''${encodeURIComponent(metadata.name)}` } });
   } catch (e) { return fileError(e); }
 }
 

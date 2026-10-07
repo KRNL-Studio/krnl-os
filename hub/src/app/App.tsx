@@ -37,6 +37,9 @@ function warmRoutes() {
   void import('@/shell/Shell');
   prefetchRoute(window.location.pathname);
 }
+// A returning browser will sign in: load that code while WorkOS refreshes the session
+// (0.5–1.5 s from India) instead of after it.
+if (typeof window !== 'undefined' && hasSession()) warmRoutes();
 
 /** A refresh token is still stored but sign-in failed: usually a dropped connection. Try once more. */
 function retryDroppedSession() {

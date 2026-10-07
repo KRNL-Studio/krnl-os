@@ -704,6 +704,24 @@ function measure() {
   }
 }
 
+/* An image's height is unknown until it arrives, so a card holding one is first
+   measured (and laid out) as if it were text only. When the picture loads the
+   card grows over whatever was placed beneath it. Measure again once it has
+   loaded, and lay the board out around the real size. */
+let imageRelayout = 0;
+document.addEventListener('load', e => {
+  if (e.target?.tagName !== 'IMG' || !Atlas.board || !e.target.closest?.('#viewport')) return;
+  cancelAnimationFrame(imageRelayout);
+  imageRelayout = requestAnimationFrame(() => {
+    const before = new Map(Atlas.board.cards.map(c => [c.id, c._h]));
+    measure();
+    if (!Atlas.board.cards.some(c => before.get(c.id) !== c._h)) return;
+    if (flowOn()) flowLayout(); else reflow();
+    positionAll();
+    renderArrows();
+  });
+}, true);
+
 /**
  * Growth pushes down, never sideways, and only cards whose horizontal range
  * overlaps the one that grew.
@@ -2203,7 +2221,8 @@ const camera = {
     if (!cs.length) return;
     const side = document.getElementById('side');
     const rail = railInset();
-    const availW = innerWidth - rail - (side.classList.contains('hidden') ? 40 : side.offsetWidth + 60);
+    // The board starts 40px right of the rail; keep 40px clear on the right as well.
+    const availW = innerWidth - rail - (side.classList.contains('hidden') ? 80 : side.offsetWidth + 60);
     const availH = Math.max(innerHeight - (matchMedia('(pointer: coarse)').matches ? 160 : 130), 80);
 
     // At boot the window has not laid out yet and innerWidth reads 0, which made

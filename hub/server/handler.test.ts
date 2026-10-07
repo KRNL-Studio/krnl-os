@@ -116,7 +116,7 @@ test('the actual handler uploads a 5 MB document attachment, refreshes private U
     expect(new URL(file.url).searchParams.get('storageId')).toBe(file.storageId);
     const signed = await handle(new Request(file.url));
     expect(signed.status).toBe(200);
-    expect(signed.headers.get('cache-control')).toBe('private, no-store');
+    expect(signed.headers.get('cache-control')).toMatch(/^private, max-age=\d+$/);
     expect(Buffer.from(await signed.arrayBuffer())).toEqual(bytes);
     const privateMetadata = await signedRpc<{ storageId: string; url: string }>('query', 'filesAccess:read', { storageId: file.storageId });
     expect(privateMetadata.storageId).toBe(file.storageId);

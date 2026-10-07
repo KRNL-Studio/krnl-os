@@ -1,10 +1,9 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
-import { useAction, useMutation, useQuery } from 'convex/react';
+import { useAction, useConvex, useMutation, useQuery } from 'convex/react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router';
 import { formatDistanceToNowStrict } from 'date-fns';
 import { Archive, Copy, Download, MoreHorizontal } from 'lucide-react';
 import { toast } from 'sonner';
-import '@blocknote/core/fonts/inter.css';
 import '@blocknote/shadcn/style.css';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
@@ -17,7 +16,11 @@ import { TitleField } from '@/components/TitleField';
 import {
   DropdownMenu,
   DropdownMenuContent,
+  DropdownMenuGroup,
   DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuRadioGroup,
+  DropdownMenuRadioItem,
   DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
@@ -46,6 +49,14 @@ function DocumentPage() {
   const w = useWorkspace();
   const entry = useProject(projectId);
   const data = useQuery(api.docs.get, { docId: docId as Id<'docs'> });
+  const backend = useConvex();
+  // The editor asks for the page's content only once its code has loaded; ask now, in parallel.
+  useEffect(() => {
+    (backend as unknown as { prefetch?: (ref: unknown, args: unknown) => void }).prefetch?.(
+      api.prosemirror.getSnapshot,
+      { id: docId },
+    );
+  }, [backend, docId]);
   const parent = useQuery(api.docs.get, data?.doc.parentId ? { docId: data.doc.parentId } : 'skip');
   const update = useMutation(api.docs.update);
   const exportPage = useAction(api.knowledge.exportPage);
@@ -196,6 +207,30 @@ function DocumentPage() {
             <MoreHorizontal />
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end">
+            <DropdownMenuGroup>
+              <DropdownMenuLabel>Font</DropdownMenuLabel>
+              <DropdownMenuRadioGroup
+                value={doc.font ?? 'default'}
+                onValueChange={(font) => {
+                  update({ docId: doc._id, font: font as 'default' | 'sans' | 'serif' }).catch((error) =>
+                    toast.error(errorText(error)),
+                  );
+                }}
+              >
+                {(
+                  [
+                    ['default', 'Default', 'var(--font-display)'],
+                    ['sans', 'Sans', 'var(--font-sans)'],
+                    ['serif', 'Serif', "'Source Serif 4 Variable', Georgia, serif"],
+                  ] as const
+                ).map(([value, label, family]) => (
+                  <DropdownMenuRadioItem key={value} value={value} disabled={!canEdit} style={{ fontFamily: family }}>
+                    {label}
+                  </DropdownMenuRadioItem>
+                ))}
+              </DropdownMenuRadioGroup>
+            </DropdownMenuGroup>
+            <DropdownMenuSeparator />
             <DropdownMenuItem disabled={busy} onClick={() => void exportMarkdown(true)}>
               <Copy /> Copy as Markdown
             </DropdownMenuItem>
@@ -231,7 +266,10 @@ function DocumentPage() {
           </DropdownMenuContent>
         </DropdownMenu>
       </PageHeader>
-      <main className="mx-auto w-full min-w-0 max-w-3xl flex-1 px-2 py-6 sm:px-6 sm:py-10">
+      <main
+        data-doc-font={doc.font ?? 'default'}
+        className="mx-auto w-full min-w-0 max-w-3xl flex-1 px-2 py-6 sm:px-6 sm:py-10"
+      >
         {parent && (
           <Link
             to={documentUrl(parent.doc)}
@@ -258,7 +296,7 @@ function DocumentPage() {
               document.querySelector<HTMLElement>('.bn-editor')?.focus();
             }
           }}
-          className="mb-3 w-full bg-transparent px-3 sm:px-[54px] font-display text-[2rem] leading-[1.1] font-bold tracking-[-0.035em] outline-none placeholder:text-muted-foreground/50 sm:text-[2.6rem]"
+          className="mb-3 w-full bg-transparent px-3 font-(family-name:--doc-heading-font) text-[2rem] leading-[1.1] font-bold tracking-[-0.035em] outline-none placeholder:text-muted-foreground/50 sm:px-[54px] sm:text-[2.6rem] [[data-doc-font=serif]_&]:tracking-[-0.015em]"
         />
         <div className="mb-5 flex flex-wrap items-center gap-x-3 gap-y-1 px-3 text-xs text-muted-foreground sm:px-[54px]">
           <span>{templates[doc.docType ?? 'note'].label}</span>
