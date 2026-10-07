@@ -1,0 +1,108 @@
+import { ConvexError } from 'convex/values';
+import type { Id } from '../../convex/_generated/dataModel';
+import { templates, type DocType } from './templates';
+
+/** A stable app route for a document, including workspace-level pages. */
+export function documentUrl(doc: { _id: string; workspaceId: string; projectId?: string }) {
+  return `/w/${doc.workspaceId}${doc.projectId ? `/p/${doc.projectId}` : ''}/docs/${doc._id}`;
+}
+
+export function localDate(value?: number) {
+  if (value === undefined) return '';
+  const date = new Date(value);
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
+}
+
+export function isConflict(error: unknown) {
+  return (
+    error instanceof ConvexError &&
+    typeof error.data === 'object' &&
+    error.data !== null &&
+    'code' in error.data &&
+    error.data.code === 'conflict'
+  );
+}
+
+export function conflictDocId(error: unknown): Id<'docs'> | undefined {
+  if (!isConflict(error) || !(error instanceof ConvexError)) return undefined;
+  const data = error.data as { docId?: unknown };
+  return typeof data.docId === 'string' ? (data.docId as Id<'docs'>) : undefined;
+}
+
+type ImportedDocument = {
+  title: string;
+  markdown?: string;
+  blocks?: Record<string, unknown>[];
+  docType?: DocType;
+  tags?: string[];
+  sourceUrl?: string;
+  reviewDueAt?: number | null;
+};
+
+/** Validate the envelope without converting rich blocks through Markdown. */
+export function parseImportedDocument(text: string, filename: string): ImportedDocument {
+  const fallbackTitle = filename.replace(/\.[^.]+$/, '') || 'Imported document';
+  if (!/\.json$/i.test(filename)) return { title: fallbackTitle, markdown: text };
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error('This file is not valid JSON.');
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed))
+    throw new Error('JSON imports must contain a document object.');
+  const value = parsed as Record<string, unknown>;
+  const doc =
+    value.doc && typeof value.doc === 'object' && !Array.isArray(value.doc)
+      ? (value.doc as Record<string, unknown>)
+      : value;
+  const blocks = value.blocks !== undefined ? value.blocks : doc.blocks;
+  const markdown = value.markdown !== undefined ? value.markdown : doc.markdown;
+  if (
+    blocks !== undefined &&
+    (!Array.isArray(blocks) || blocks.some((block) => !block || typeof block !== 'object' || Array.isArray(block)))
+  ) {
+    throw new Error('Document blocks must be an array of block objects.');
+  }
+  if (markdown !== undefined && typeof markdown !== 'string') throw new Error('Document Markdown must be text.');
+  if (blocks === undefined && markdown === undefined)
+    throw new Error('This JSON file has no Markdown or rich document blocks.');
+  if (doc.title !== undefined && typeof doc.title !== 'string') throw new Error('The document title must be text.');
+  if (doc.tags !== undefined && (!Array.isArray(doc.tags) || doc.tags.some((tag) => typeof tag !== 'string')))
+    throw new Error('Document tags must be an array of text values.');
+  if (
+    doc.docType !== undefined &&
+    (typeof doc.docType !== 'string' || !Object.prototype.hasOwnProperty.call(templates, doc.docType))
+  )
+    throw new Error('Unknown document type.');
+  if (doc.sourceUrl !== undefined && typeof doc.sourceUrl !== 'string') throw new Error('The source URL must be text.');
+  if (
+    doc.reviewDueAt !== undefined &&
+    doc.reviewDueAt !== null &&
+    (typeof doc.reviewDueAt !== 'number' || !Number.isFinite(doc.reviewDueAt))
+  )
+    throw new Error('The review date must be a finite timestamp.');
+  return {
+    title: doc.title?.trim() || fallbackTitle,
+    ...(blocks === undefined && typeof markdown === 'string' ? { markdown } : {}),
+    ...(blocks !== undefined ? { blocks: blocks as Record<string, unknown>[] } : {}),
+    ...(doc.docType ? { docType: doc.docType as DocType } : {}),
+    ...(doc.tags ? { tags: doc.tags as string[] } : {}),
+    ...(doc.sourceUrl ? { sourceUrl: doc.sourceUrl } : {}),
+    ...(doc.reviewDueAt !== undefined ? { reviewDueAt: doc.reviewDueAt } : {}),
+  };
+}
+
+export function readableError(error: unknown, fallback: (error: unknown) => string) {
+  return error instanceof Error && !(error instanceof ConvexError) ? error.message : fallback(error);
+}
+
+export type KnowledgeHit = {
+  type: 'doc' | 'message' | 'issue' | 'board';
+  id: string;
+  title: string;
+  snippet: string;
+  url: string;
+  projectId?: Id<'projects'>;
+};
+export type KnowledgePage<T> = { page: T[]; isDone: boolean; continueCursor: string };

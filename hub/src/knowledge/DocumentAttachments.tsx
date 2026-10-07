@@ -1,0 +1,157 @@
+import { useEffect, useRef, useState } from 'react';
+import { useConvex, useQuery } from 'convex/react';
+import { Paperclip } from 'lucide-react';
+import { toast } from 'sonner';
+import { api } from '../../convex/_generated/api';
+import type { Id } from '../../convex/_generated/dataModel';
+import { Button } from '@/components/ui/button';
+import { errorText } from '@/lib/errors';
+import { readableError } from './document';
+import { uploadDocumentAttachment, useDocumentAttachments } from './attachments';
+
+export function DocumentAttachments({ docId, canEdit }: { docId: Id<'docs'>; canEdit: boolean }) {
+  const files = useQuery(api.filesAccess.list, { docId });
+  const backend = useConvex();
+  const [refreshed, setRefreshed] = useState<{ source: typeof files; value: typeof files }>();
+  const currentFiles = refreshed && refreshed.source === files ? refreshed.value : files;
+  const { getAccessToken } = useDocumentAttachments(docId);
+  const input = useRef<HTMLInputElement>(null);
+  const controller = useRef<AbortController | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState(0);
+  const [notice, setNotice] = useState('');
+  const [filename, setFilename] = useState('');
+  useEffect(() => () => controller.current?.abort(), []);
+  useEffect(() => {
+    let active = true;
+    let sequence = 0;
+    const uploaded = (event: Event) => {
+      if ((event as CustomEvent<{ docId: string }>).detail?.docId !== docId) return;
+      const request = ++sequence;
+      void backend
+        .query(api.filesAccess.list, { docId })
+        .then((value) => {
+          if (active && request === sequence) setRefreshed({ source: files, value });
+        })
+        .catch(() => {
+          if (active) setNotice('File uploaded. Reopen this page to refresh its attachment list.');
+        });
+    };
+    window.addEventListener('atlas:attachment-uploaded', uploaded);
+    return () => {
+      active = false;
+      window.removeEventListener('atlas:attachment-uploaded', uploaded);
+    };
+  }, [backend, docId, files]);
+  return (
+    <details className="mt-3 border-t pt-3">
+      <summary className="cursor-pointer text-sm">
+        Attachments{currentFiles?.length ? ` (${currentFiles.length})` : ''}
+      </summary>
+      <div className="mt-2">
+        {currentFiles === undefined ? (
+          <p className="text-xs text-muted-foreground">Loading attachments…</p>
+        ) : currentFiles.length ? (
+          <ul className="divide-y">
+            {currentFiles.map((file) => (
+              <li key={file.storageId} className="flex min-w-0 flex-wrap items-center gap-2 py-2">
+                <span className="min-w-0 flex-1">
+                  <span className="block break-words text-sm">{file.name}</span>
+                  <span className="text-xs text-muted-foreground">
+                    {file.size < 1024 * 1024
+                      ? `${Math.ceil(file.size / 1024)} KB`
+                      : `${(file.size / (1024 * 1024)).toFixed(1)} MB`}
+                  </span>
+                </span>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={async () => {
+                    const opened = window.open('', '_blank');
+                    if (opened) opened.opener = null;
+                    try {
+                      const current = await backend.query(api.filesAccess.read, { storageId: file.storageId });
+                      if (!current) throw new Error('This file is unavailable.');
+                      if (opened) opened.location.href = current.url;
+                      else {
+                        setNotice(
+                          'Your browser blocked the file window. Allow pop-ups for Atlas and open the file again.',
+                        );
+                      }
+                    } catch (error) {
+                      opened?.close();
+                      setNotice(readableError(error, errorText));
+                    }
+                  }}
+                >
+                  Open file
+                </Button>
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p className="text-xs text-muted-foreground">No attachments yet.</p>
+        )}
+        {canEdit && (
+          <>
+            <div className="mt-3 flex flex-wrap items-center gap-2">
+              <Button size="sm" variant="outline" disabled={busy} onClick={() => input.current?.click()}>
+                <Paperclip />
+                Attach file
+              </Button>
+              {busy && (
+                <Button size="sm" variant="ghost" onClick={() => controller.current?.abort()}>
+                  Cancel upload
+                </Button>
+              )}
+              <span className="text-xs text-muted-foreground">Up to 100 MB per file.</span>
+            </div>
+            <input
+              ref={input}
+              type="file"
+              className="hidden"
+              aria-label="Attach a file to this document"
+              onChange={async (event) => {
+                const selected = event.currentTarget.files?.[0];
+                event.currentTarget.value = '';
+                if (!selected) return;
+                setBusy(true);
+                setProgress(0);
+                setFilename(selected.name);
+                setNotice('');
+                const current = new AbortController();
+                controller.current = current;
+                try {
+                  await uploadDocumentAttachment(docId, selected, getAccessToken, {
+                    signal: current.signal,
+                    onProgress: setProgress,
+                  });
+                  toast.success('File attached');
+                } catch (error) {
+                  if (error instanceof DOMException && error.name === 'AbortError') setNotice('Upload cancelled.');
+                  else setNotice(readableError(error, errorText));
+                } finally {
+                  setBusy(false);
+                  controller.current = null;
+                }
+              }}
+            />
+          </>
+        )}
+        {busy && (
+          <div className="mt-2" role="status">
+            <p className="break-words text-xs">
+              Uploading {filename} ({progress}%)
+            </p>
+            <progress className="mt-1 h-2 w-full" value={progress} max={100} aria-label={`Uploading ${filename}`} />
+          </div>
+        )}
+        {notice && (
+          <p role="alert" className="mt-2 text-sm text-destructive">
+            {notice}
+          </p>
+        )}
+      </div>
+    </details>
+  );
+}

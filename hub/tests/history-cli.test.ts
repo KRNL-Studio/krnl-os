@@ -6,7 +6,7 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 // @ts-expect-error plain JS module served to users
-import { clean, projectOf, exportConversation, importExport, importFile, parseLine, run, zipEntries } from '../public/agent/atlas-history.mjs';
+import { clean, TEXT_MAX, projectOf, exportConversation, importExport, importFile, parseLine, run, zipEntries } from '../public/agent/atlas-history.mjs';
 
 const j = (o: unknown) => JSON.stringify(o);
 const T = (n: number) => `2026-09-0${n}T10:00:00.000Z`;
@@ -140,14 +140,16 @@ test('re-running sends only new lines, and waits for a half-written last line', 
   expect(c.sent).toEqual([]);
 });
 
-test('a pasted blob that is one enormous line is skipped, not loaded', async () => {
+test('an enormous transcript line fails visibly without advancing progress or retaining the blob', async () => {
   const dir = tmp();
   const file = path.join(dir, 'c1.jsonl');
   const big = j({ type: 'user', timestamp: T(1), message: { role: 'user', content: 'x'.repeat(17 * 1024 * 1024) } });
-  fs.writeFileSync(file, big + '\n' + claudeSample.split('\n')[0] + '\n');
-  const { sent, send } = collect();
-  await importFile('claude', file, {}, send);
-  expect(sent[0].messages).toHaveLength(1);
+  try {
+    fs.writeFileSync(file, big + '\n' + claudeSample.split('\n')[0] + '\n');
+    const { sent, send } = collect(); const entry = { offset: 0, seq: 0 };
+    await expect(importFile('claude', file, entry, send)).rejects.toThrow(/Transcript line exceeds/);
+    expect(sent).toEqual([]); expect(entry.offset).toBe(0); expect(entry.seq).toBe(0);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('secrets are replaced; ordinary text, paths and commit ids are left alone', () => {
@@ -171,7 +173,8 @@ test('secrets are replaced; ordinary text, paths and commit ids are left alone',
   const fine = 'Commit 3e012c8a1b2c3d4e5f60718293a4b5c6d7e8f901 touched /home/dev/shop/src/checkout/CouponStep.tsx and the max_tokens limit.';
   expect(clean(fine)).toEqual({ text: fine, redacted: 0 });
   expect(clean('QUJD'.repeat(100)).text).toBe('[blob]');
-  expect(clean('a'.repeat(9000).replace(/(.{40})/g, '$1 ')).text.length).toBeLessThan(8100);
+  const long = 'a'.repeat(9000).replace(/(.{40})/g, '$1 ').trim();
+  expect(clean(long).text).toBe(long);
 });
 
 test('parseLine ignores lines that are not messages without parsing them', () => {
@@ -335,4 +338,38 @@ test('an automated session sends its task at once and only its last answer once 
   const again = collect();
   await importFile('codex', file, entry, again.send, { quiet: true });
   expect(again.sent).toEqual([]);
+});
+
+test('an oversized real message fails before its saved offset advances', async () => {
+  const dir = tmp(), file = path.join(dir, 'too-long.jsonl');
+  try {
+    const text = 'ordinary sentence ☕\n'.repeat(Math.ceil(TEXT_MAX / 20));
+    fs.writeFileSync(file, j({ type: 'user', timestamp: T(1), message: { role: 'user', content: text } }) + '\n');
+    const entry = { offset: 0, seq: 0 };
+    const sent = collect();
+    await expect(importFile('claude', file, entry, sent.send)).rejects.toThrow(/exceeds .*UTF-8/);
+    expect(entry.offset).toBe(0); expect(entry.seq).toBe(0); expect(sent.sent).toEqual([]);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('a failed final automated answer remains pending at EOF and is retried', async () => {
+  const dir = tmp(), file = path.join(dir, 'rollout-final.jsonl');
+  try {
+    fs.writeFileSync(file, '');
+    const entry: any = { offset: 0, seq: 1, st: { id: 'helper', automated: true }, last: { role: 'assistant', at: Date.parse(T(2)), text: 'Recovered final answer' } };
+    await expect(importFile('codex', file, entry, async () => { throw new Error('HTTP 403'); }, { quiet: true })).rejects.toThrow(/403/);
+    expect(entry.last.text).toBe('Recovered final answer'); expect(entry.seq).toBe(1);
+    const sent = collect(); await importFile('codex', file, entry, sent.send, { quiet: true });
+    expect(sent.sent[0]).toMatchObject({ from: 1, messages: [{ text: 'Recovered final answer' }] });
+    expect(entry.last).toBeUndefined(); expect(entry.seq).toBe(2);
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
+});
+
+test('corrupted progress is surfaced rather than silently reimporting every private transcript', async () => {
+  const dir = tmp(), statePath = path.join(dir, 'state.json');
+  try {
+    fs.writeFileSync(statePath, '{broken');
+    await expect(run({ sources: ['claude'], limit: 0, since: 0, full: false, dry: true, concurrency: 1, cfg: { url: 'https://atlas.test', key: 'test' }, statePath, dirs: { claude: dir }, log: () => {} })).rejects.toThrow(/Cannot read history state/);
+    expect(fs.readFileSync(statePath, 'utf8')).toBe('{broken');
+  } finally { fs.rmSync(dir, { recursive: true, force: true }); }
 });

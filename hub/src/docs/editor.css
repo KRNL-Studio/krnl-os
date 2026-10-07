@@ -1,0 +1,14 @@
+.document-editor .bn-container {
+  font-family: var(--font-sans);
+}
+
+@media (max-width: 639px) {
+  .document-editor .tableWrapper {
+    border: 0;
+    border-radius: 0;
+  }
+
+  .document-editor .tableWrapper::before {
+    content: none;
+  }
+}

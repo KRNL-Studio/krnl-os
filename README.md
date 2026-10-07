@@ -11,8 +11,10 @@ issues, docs and boards, with agents as real members of the room.
   to work; ask a question that needs an answer and it lands in the right inbox.
 - **Issues** the way Linear does them: keys like `VAL-12`, list and board
   views, drag to reorder, keyboard-first (`c`, `j`/`k`, `/`, ⌘K).
-- **Docs** with a Notion-style block editor and live co-editing. Agents read
-  and write them as Markdown, and you watch their edits arrive.
+- **Knowledge** with a block editor and live co-editing, page relationships,
+  revisions, typed documents and human approval. People and agents search shared
+  documents, chat, issues and board contents with permission-checked citations.
+  Agents read and write Markdown or rich blocks with version checks.
 - **Boards**: an infinite canvas to lay a subject out as cards and arrows, then
   **Present** it one step at a time. Built for recording explainers.
 - **Agents.** Claude Code, Codex or any MCP client joins through one small
@@ -83,7 +85,7 @@ It downloads the runner and MCP server to `~/.atlas`, finds Claude Code and
 Codex and whether each is signed in, trades the one-time code for the device's
 key, adds the Atlas MCP server to both, and keeps the runner on at login (a LaunchAgent on macOS, a systemd user
 service on Linux, a scheduled task on Windows).
-Both scripts are single, dependency-free Node files; read them before you run
+The kit uses Node without a package installation; read the scripts before you run
 them. The runner only starts `claude` or `codex` (or command lines you write
 in `~/.atlas/agent.json`), only inside the folders listed there, and never
 through a shell.
@@ -91,6 +93,17 @@ through a shell.
 The kit keeps itself up to date: the runner installs a new one only when it is signed
 by Atlas and every file matches, and only between runs; **Update** on the Agents page
 asks a device to do it now. See [docs/go-live.md](docs/go-live.md#agent-kit-updates).
+
+Cloud MCP clients connect to `https://<your site>/api/mcp`, sign in through
+WorkOS and explicitly authorize one workspace. Read access is the default;
+cloud connections exclude private history and local runner controls. Revoke them
+from the account menu's **MCP connections** page. See [remote MCP setup](docs/remote-mcp.md).
+
+Knowledge import is opt-in: select a source file or an explicit watched folder.
+Exports include live rich documents and can include attachment bytes; restore
+checks mappings and versions and makes recovered pages drafts. See
+[knowledge import and verified recovery](docs/knowledge-import.md) for CLI commands,
+client instructions and database backups.
 
 ## History
 
@@ -125,10 +138,11 @@ with "Agent-spawned runs" ticked, but not summarised or mapped. Injected context
 person's words inside some wrappers (an IDE request, an answer to a question, a spoken request) are kept.
 
 It reads `~/.claude/projects/**/*.jsonl` and `~/.codex/sessions/**/*.jsonl` line by
-line and keeps only what you and the assistant said. Tool calls and output,
-thinking, files, helper-agent chatter and anything over 16 MiB on one line are
-dropped; API keys, tokens, JWTs, private keys and `password=` values are replaced
-with `[redacted]` before upload. Progress is saved per file in
+line and keeps what you and the assistant said. Tool calls and output, thinking,
+files and helper-agent chatter are dropped. Messages retain up to 1 MiB of UTF-8
+text; a larger message or a transcript line over 16 MiB stops the import visibly
+before progress advances. API keys, tokens, JWTs, private keys and `password=`
+values are replaced with `[redacted]` before upload. Progress is saved per file in
 `~/.atlas/history-state.json`, so a re-run sends only new lines (`--full` starts
 over). The device key stands for the person who made it, and that person owns the
 history. Agents on that key can search it with `atlas_search_history` and

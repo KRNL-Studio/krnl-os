@@ -1,0 +1,288 @@
+// Adversarial storage checks against disposable, local Postgres only.
+import { createHash, createHmac, randomUUID } from 'node:crypto';
+import postgres from 'postgres';
+import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from 'vitest';
+import type { Id } from '../convex/_generated/dataModel';
+import { ALL_EDIT } from '../convex/lib/access';
+import { attachFile } from '../convex/filesAccess';
+import { configure, newRoot, recordUpload, runAction, runMutation, runQuery, runStorageMutation, type Identity, type StorageContext } from './engine/runtime';
+import { ddl } from './engine/sql';
+import { moduleLoaders } from './modules';
+import { ATTACHMENT_CHUNK_BYTES, ATTACHMENT_MAX_BYTES, DOWNLOAD_TTL_MS, cleanupExpiredUploads, fileStorage, handleAttachment, handleUpload, serveFile } from './files';
+
+const DB = process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres';
+const secret = 'private-files-test-secret';
+const identity = (subject: string): Identity => ({ issuer: 'test', subject, tokenIdentifier: `test|${subject}` });
+const owner = identity('owner'); const viewer = identity('viewer'); const outsider = identity('outsider');
+const hex = (bytes: Uint8Array | string) => createHash('sha256').update(bytes).digest('hex');
+let sql: postgres.Sql<Record<string, never>>; let schema: string;
+let ws: Id<'workspaces'>; let docId: Id<'docs'>; let otherDocId: Id<'docs'>; let foreignDocId: Id<'docs'>; let viewerId: Id<'members'>; let ownerId: Id<'members'>; let projectId: Id<'projects'>; let folderId: Id<'folders'>;
+const pathOf = (url: string) => decodeURIComponent(new URL(url).pathname.split('/').at(-1)!);
+const query = (as: Identity | null, path: string, args: Record<string, unknown>) => runQuery(newRoot(as), { component: '', udfPath: path }, args);
+const edit = (as: Identity, fn: Parameters<typeof runStorageMutation>[1]) => runStorageMutation(newRoot(as), fn);
+
+beforeAll(() => {
+  if (!/127\.0\.0\.1|localhost/.test(DB)) throw new Error('File tests require isolated local Postgres');
+  sql = postgres(DB, { max: 6, onnotice: () => {}, prepare: false });
+  process.env.ATLAS_PUBLIC_URL = 'https://atlas.test';
+});
+beforeEach(async () => {
+  schema = `files_${randomUUID().replaceAll('-', '').slice(0, 20)}`;
+  await sql.unsafe(ddl(schema));
+  const modules = moduleLoaders(); const base = modules[''];
+  modules[''] = path => path === 'filesAccess' ? import('../convex/filesAccess') : base(path);
+  configure({ sql, schema, modules, topicSecret: secret, storage: fileStorage(sql, schema, secret), notify: async () => {} });
+  await edit(owner, async ctx => {
+    const user = await ctx.db.insert('users', { tokenIdentifier: owner.tokenIdentifier, name: 'Owner' });
+    const viewUser = await ctx.db.insert('users', { tokenIdentifier: viewer.tokenIdentifier, name: 'Viewer' });
+    const foreignUser = await ctx.db.insert('users', { tokenIdentifier: outsider.tokenIdentifier, name: 'Outsider' });
+    ws = await ctx.db.insert('workspaces', { name: 'Private', color: 'blue', createdBy: user });
+    const foreignWs = await ctx.db.insert('workspaces', { name: 'Foreign', color: 'red', createdBy: foreignUser });
+    ownerId = await ctx.db.insert('members', { workspaceId: ws, userId: user, kind: 'human', name: 'Owner', role: 'owner' });
+    viewerId = await ctx.db.insert('members', { workspaceId: ws, userId: viewUser, kind: 'human', name: 'Viewer', role: 'member' });
+    const outsiderId = await ctx.db.insert('members', { workspaceId: foreignWs, userId: foreignUser, kind: 'human', name: 'Outsider', role: 'owner' });
+    await ctx.db.insert('grants', { workspaceId: ws, memberId: viewerId, perms: ALL_EDIT });
+    projectId = await ctx.db.insert('projects', { workspaceId: ws, name: 'Project', key: 'P', color: 'blue', status: 'active', nextIssueNumber: 1, order: 0 });
+    folderId = await ctx.db.insert('folders', { workspaceId: ws, projectId, name: 'Private folder', order: 0 });
+    docId = await ctx.db.insert('docs', { workspaceId: ws, projectId, folderId, title: 'Source PDF', markdown: '', createdBy: ownerId, updatedBy: ownerId, updatedAt: Date.now(), archived: false });
+    otherDocId = await ctx.db.insert('docs', { workspaceId: ws, title: 'Other doc', markdown: '', createdBy: ownerId, updatedBy: ownerId, updatedAt: Date.now(), archived: false });
+    foreignDocId = await ctx.db.insert('docs', { workspaceId: foreignWs, title: 'Foreign doc', markdown: '', createdBy: outsiderId, updatedBy: outsiderId, updatedAt: Date.now(), archived: false });
+    return null;
+  });
+});
+afterEach(async () => { await sql.unsafe(`drop schema ${schema} cascade`); });
+afterAll(async () => { await sql.end(); });
+
+function deps() {
+  return {
+    sql, schema, secret,
+    authenticate: async (req: Request): Promise<StorageContext | null> => {
+      const who = req.headers.get('authorization');
+      return who === 'Bearer owner' ? { identity: owner } : who === 'Bearer viewer' ? { identity: viewer } : who === 'Bearer outsider' ? { identity: outsider } : null;
+    },
+  };
+}
+async function request(path: string, as = 'owner', init: RequestInit = {}) {
+  const response = await handleAttachment(new Request(`https://atlas.test${path}`, { ...init, headers: { authorization: `Bearer ${as}`, ...Object.fromEntries(new Headers(init.headers)) } }), deps());
+  if (!response) throw new Error('No matching attachment route');
+  return response;
+}
+async function start(bytes: Uint8Array, a: { docId?: string; sha256?: string; as?: string; name?: string } = {}) {
+  const res = await request('/api/attachments/start', a.as ?? 'owner', { method: 'POST', body: JSON.stringify({ docId: a.docId ?? docId, name: a.name ?? 'private.pdf', contentType: 'application/pdf', size: bytes.length, sha256: a.sha256 ?? hex(bytes) }) });
+  expect(res.status).toBe(200);
+  return await res.json() as { uploadId: string; uploadKey: string; chunkBytes: number };
+}
+type Session = Awaited<ReturnType<typeof start>>;
+const chunk = (session: Session, index: number, bytes: Uint8Array, as = 'owner', key = session.uploadKey) => request(`/api/attachments/${session.uploadId}/chunk/${index}`, as, { method: 'PUT', headers: { 'x-atlas-upload-key': key }, body: bytes as BodyInit });
+const finish = (session: Session, as = 'owner', key = session.uploadKey) => request(`/api/attachments/${session.uploadId}/finish`, as, { method: 'POST', headers: { 'x-atlas-upload-key': key } });
+async function uploaded(bytes = Buffer.from('private binary attachment'), as = 'owner') {
+  const session = await start(bytes, { as });
+  for (let offset = 0, index = 0; offset < bytes.length; offset += session.chunkBytes, index++) expect((await chunk(session, index, bytes.subarray(offset, offset + session.chunkBytes), as)).status).toBe(200);
+  const done = await finish(session, as); expect(done.status).toBe(200);
+  return { session, file: await done.json() as { storageId: Id<'_storage'>; url: string; size: number; name: string; contentType: string } };
+}
+async function download(url: string) { return serveFile(sql, schema, pathOf(url), new Request(url), secret); }
+
+test('private binary round-trip works across small chunks and finalization is idempotent', async () => {
+  const bytes = Buffer.alloc(5 * 1024 * 1024 + 71, 0x3a); bytes[42] = 0xff;
+  const { session, file } = await uploaded(bytes);
+  expect(file).toMatchObject({ name: 'private.pdf', size: bytes.length, contentType: 'application/pdf' });
+  const same = await finish(session); expect(same.status).toBe(200); expect(await same.json()).toMatchObject({ storageId: file.storageId });
+  const response = await download(file.url); expect(response.status).toBe(200);
+  expect(response.headers.get('cache-control')).toBe('private, no-store');
+  expect(response.headers.get('content-disposition')).toContain('attachment');
+  expect(response.headers.get('x-content-type-options')).toBe('nosniff');
+  expect(Buffer.from(await response.arrayBuffer())).toEqual(bytes);
+  const rows = await sql.unsafe(`select count(*)::int as count from ${schema}.file_upload_chunks`);
+  expect(rows[0].count).toBe(0);
+}, 60_000);
+
+test('unsigned URLs, token alteration, expired links and links for another path fail closed', async () => {
+  const { file } = await uploaded(); const url = new URL(file.url);
+  expect((await serveFile(sql, schema, pathOf(file.url))).status).toBe(403);
+  const old = new URL(file.url); old.search = ''; expect((await download(old.toString())).status).toBe(403);
+  url.searchParams.set('storageId', 'some-other-id'); expect((await download(url.toString())).status).toBe(403);
+  url.href = file.url; const [payload] = url.searchParams.get('token')!.split('.');
+  const signed = JSON.parse(Buffer.from(payload, 'base64url').toString()); signed.exp = Date.now() - 1;
+  const expired = Buffer.from(JSON.stringify(signed)).toString('base64url');
+  url.searchParams.set('token', `${expired}.${createHmac('sha256', secret).update(`download:${expired}`).digest('base64url')}`);
+  expect((await download(url.toString())).status).toBe(403);
+  signed.exp = Date.now() + DOWNLOAD_TTL_MS * 2;
+  const future = Buffer.from(JSON.stringify(signed)).toString('base64url');
+  url.searchParams.set('token', `${future}.${createHmac('sha256', secret).update(`download:${future}`).digest('base64url')}`);
+  expect((await download(url.toString())).status).toBe(403);
+  expect((await serveFile(sql, schema, randomUUID(), new Request(file.url), secret)).status).toBe(403);
+});
+
+test('a previously minted URL stops working after folder or workspace access is revoked', async () => {
+  const { file } = await uploaded(undefined, 'viewer');
+  expect((await download(file.url)).status).toBe(200);
+  await edit(owner, async ctx => { await ctx.db.patch('folders', folderId, { restrictedTo: [] }); return null; });
+  expect((await download(file.url)).status).toBe(403);
+  expect(await query(viewer, 'filesAccess:read', { storageId: file.storageId })).toBeNull();
+  await edit(owner, async ctx => { await ctx.db.patch('folders', folderId, { restrictedTo: undefined }); await ctx.db.patch('members', viewerId, { removed: true }); return null; });
+  expect((await download(file.url)).status).toBe(403);
+});
+
+test('attachment bytes cannot cross workspaces or be rebound to another document or board', async () => {
+  const { file } = await uploaded();
+  expect(await query(outsider, 'filesAccess:read', { storageId: file.storageId })).toBeNull();
+  await expect(runMutation(newRoot(outsider), { component: '', udfPath: 'filesAccess:attach' }, { docId: foreignDocId, storageId: file.storageId, name: 'steal.pdf' })).rejects.toThrow(/another attachment/);
+  await expect(runMutation(newRoot(owner), { component: '', udfPath: 'filesAccess:attach' }, { docId: otherDocId, storageId: file.storageId, name: 'steal.pdf' })).rejects.toThrow(/another attachment/);
+  const boardId = await edit(owner, ctx => ctx.db.insert('boards', { workspaceId: ws, name: 'Board', theme: 'paper', board: '{}', snapshotAt: 0, createdBy: ownerId, updatedBy: ownerId, updatedAt: Date.now(), archived: false }));
+  await expect(runMutation(newRoot(owner), { component: '', udfPath: 'boards:addMedia' }, { boardId, storageId: file.storageId, name: 'a'.repeat(40) + '.png' })).rejects.toThrow(/another attachment/);
+  expect((await download(file.url)).status).toBe(200);
+});
+
+test('unfinished upload and expired session have no readable public bytes', async () => {
+  const bytes = Buffer.from('unfinished'); const session = await start(bytes);
+  expect((await finish(session)).status).toBe(409);
+  const files = await sql.unsafe(`select count(*)::int as count from ${schema}.files`); expect(files[0].count).toBe(0);
+  await sql.unsafe(`update ${schema}.file_uploads set expires_at=now()-interval '1 second' where id=$1`, [session.uploadId]);
+  expect((await chunk(session, 0, bytes)).status).toBe(403);
+  // Expired sessions are cleared by the cron and by the next upload start, not by chunk requests.
+  await cleanupExpiredUploads(sql, schema);
+  const sessions = await sql.unsafe(`select count(*)::int as count from ${schema}.file_uploads`); expect(sessions[0].count).toBe(0);
+});
+
+test('chunk requests enforce order, exact size, capability, owner and identical retries', async () => {
+  const bytes = Buffer.alloc(ATTACHMENT_CHUNK_BYTES + 2, 7); const session = await start(bytes);
+  expect((await chunk(session, 1, bytes.subarray(ATTACHMENT_CHUNK_BYTES))).status).toBe(409);
+  expect((await chunk(session, 0, bytes.subarray(0, 8))).status).toBe(400);
+  expect((await chunk(session, 0, bytes.subarray(0, ATTACHMENT_CHUNK_BYTES), 'viewer')).status).toBe(403);
+  expect((await chunk(session, 0, bytes.subarray(0, ATTACHMENT_CHUNK_BYTES), 'owner', 'A'.repeat(43))).status).toBe(403);
+  expect((await chunk(session, 0, bytes.subarray(0, ATTACHMENT_CHUNK_BYTES))).status).toBe(200);
+  expect((await chunk(session, 0, bytes.subarray(0, ATTACHMENT_CHUNK_BYTES))).status).toBe(200);
+  expect((await chunk(session, 0, Buffer.alloc(ATTACHMENT_CHUNK_BYTES, 8))).status).toBe(409);
+  expect((await chunk(session, 1, bytes.subarray(ATTACHMENT_CHUNK_BYTES))).status).toBe(200);
+  expect((await finish(session)).status).toBe(200);
+});
+
+test('body and whole-file limits, checksum and content-type validation reject unsafe uploads', async () => {
+  const session = await start(Buffer.alloc(ATTACHMENT_CHUNK_BYTES + 1));
+  expect((await chunk(session, 0, Buffer.alloc(ATTACHMENT_CHUNK_BYTES + 1))).status).toBe(413);
+  const wrong = await start(Buffer.from('wrong'), { sha256: '0'.repeat(64) });
+  expect((await chunk(wrong, 0, Buffer.from('wrong'))).status).toBe(200);
+  expect((await finish(wrong)).status).toBe(422);
+  const fileRows = await sql.unsafe(`select count(*)::int as count from ${schema}.files`); expect(fileRows[0].count).toBe(0);
+  const huge = await request('/api/attachments/start', 'owner', { method: 'POST', body: JSON.stringify({ docId, name: 'big', contentType: 'application/pdf', size: ATTACHMENT_MAX_BYTES + 1, sha256: '0'.repeat(64) }) }); expect(huge.status).toBe(400);
+  const type = await request('/api/attachments/start', 'owner', { method: 'POST', body: JSON.stringify({ docId, name: 'bad', contentType: 'text/html\r\nx-header: bad', size: 0, sha256: hex('') }) }); expect(type.status).toBe(400);
+});
+
+test('permissions are checked again at finish and unauthenticated upload start is refused', async () => {
+  const bytes = Buffer.from('revoked'); const session = await start(bytes, { as: 'viewer' });
+  expect((await chunk(session, 0, bytes, 'viewer')).status).toBe(200);
+  await edit(owner, async ctx => { await ctx.db.patch('folders', folderId, { restrictedTo: [] }); return null; });
+  expect((await finish(session, 'viewer')).status).toBe(403);
+  const fileRows = await sql.unsafe(`select count(*)::int as count from ${schema}.files`); expect(fileRows[0].count).toBe(0);
+  const unsigned = await handleAttachment(new Request('https://atlas.test/api/attachments/start', { method: 'POST', body: '{}' }), deps()); expect(unsigned?.status).toBe(401);
+  const cross = await request('/api/attachments/start', 'outsider', { method: 'POST', body: JSON.stringify({ docId, name: 'bad', contentType: 'application/pdf', size: 0, sha256: hex('') }) }); expect(cross.status).toBe(403);
+});
+
+test('unattached legacy uploads stay private and attachment names cannot inject headers', async () => {
+  const uploadUrl = await fileStorage(sql, schema, secret).uploadUrl();
+  const result = await handleUpload(sql, schema, secret, new Request(uploadUrl, { method: 'POST', body: 'small' })); expect(result.status).toBe(200);
+  const { storageId } = await result.json() as { storageId: Id<'_storage'> };
+  const raw = await sql.unsafe(`select doc->>'path' as path from ${schema}.documents where id=$1`, [storageId]);
+  const url = fileStorage(sql, schema, secret).publicUrl(String(raw[0].path), storageId, { identity: owner });
+  expect((await download(url)).status).toBe(403);
+  await edit(owner, async ctx => attachFile(ctx, (await ctx.db.get('members', ownerId)), { docId, storageId, name: '../bad\r\n"name.pdf' }));
+  const response = await download(url); expect(response.status).toBe(200); expect(response.headers.get('content-disposition')).not.toMatch(/[\r\n]/);
+  const expired = new URL(uploadUrl); expired.searchParams.set('exp', 'NaN');
+  expect((await handleUpload(sql, schema, secret, new Request(expired, { method: 'POST', body: 'small' }))).status).toBe(403);
+});
+
+test('board media URLs follow current board permissions and idempotent reuse retains original bytes', async () => {
+  const boardId = await edit(owner, ctx => ctx.db.insert('boards', { workspaceId: ws, projectId, folderId, name: 'Board', theme: 'paper', board: '{}', snapshotAt: 0, createdBy: ownerId, updatedBy: ownerId, updatedAt: Date.now(), archived: false }));
+  const url = await fileStorage(sql, schema, secret).uploadUrl();
+  const up = await handleUpload(sql, schema, secret, new Request(url, { method: 'POST', headers: { 'content-type': 'image/png' }, body: new Uint8Array([1,2,3]) }));
+  const { storageId } = await up.json() as { storageId: Id<'_storage'> };
+  const name = 'a'.repeat(40) + '.png';
+  const args = { boardId, storageId, name };
+  const first = await runMutation(newRoot(viewer), { component: '', udfPath: 'boards:addMedia' }, args);
+  await runMutation(newRoot(viewer), { component: '', udfPath: 'boards:addMedia' }, args);
+  expect(Buffer.from(await (await download(first)).arrayBuffer())).toEqual(Buffer.from([1,2,3]));
+  await edit(owner, async ctx => { await ctx.db.patch('folders', folderId, { restrictedTo: [] }); return null; });
+  expect((await download(first)).status).toBe(403);
+});
+
+// Metadata record writes inside finish roll back with association writes.
+test('storage metadata and bytes roll back with a failed attachment association', async () => {
+  await expect(edit(owner, async (_ctx, tx) => {
+    await tx.unsafe(`insert into ${schema}.files(id,content,content_type,size) values('rollback',$1,'application/pdf',1)`, [Buffer.from([1])]);
+    await recordUpload({ path: 'rollback', contentType: 'application/pdf', size: 1, sha256: 'unused' });
+    throw new Error('ACL refused');
+  })).rejects.toThrow('ACL refused');
+  expect((await sql.unsafe(`select count(*)::int as count from ${schema}.files`))[0].count).toBe(0);
+  expect((await sql.unsafe(`select count(*)::int as count from ${schema}.documents where tbl='_storage'`))[0].count).toBe(0);
+});
+
+test('device and run credentials revalidate revoked keys and preserve the current run seal', async () => {
+  const { file } = await uploaded();
+  const tokenHash = hex('device-secret'); const runHash = hex('run-secret');
+  const { keyId, agentId, runId } = await edit(owner, async ctx => {
+    const keyId = await ctx.db.insert('apiKeys', { workspaceId: ws, label: 'Device', tokenHash, hint: 'test', perms: ALL_EDIT, createdBy: ownerId, revoked: false });
+    const agentId = await ctx.db.insert('members', { workspaceId: ws, kind: 'agent', name: 'agent@test', role: 'member', agent: { runtime: 'local', createdBy: ownerId, keyId } });
+    await ctx.db.insert('grants', { workspaceId: ws, memberId: agentId, perms: ALL_EDIT });
+    const runId = await ctx.db.insert('runs', { workspaceId: ws, agentId, requestedBy: viewerId, starterId: viewerId, accountableStarterIds: [viewerId], deviceKeyId: keyId, prompt: 'Read source', status: 'running', heartbeatAt: Date.now(), tokenHash: runHash, releaseHash: hex('release'), heldOn: keyId, foreignHold: true, expiresAt: Date.now() + 60_000 });
+    await ctx.db.patch('folders', folderId, { restrictedTo: [viewerId, agentId] });
+    return { keyId, agentId, runId };
+  });
+  const rows = await sql.unsafe(`select doc->>'path' as path from ${schema}.documents where id=$1`, [file.storageId]);
+  const signFor = (hash: string, agent = 'agent@test') => fileStorage(sql, schema, secret).publicUrl(String(rows[0].path), file.storageId, { identity: null, credential: { tokenHash: hash, agent } });
+  const deviceUrl = signFor(tokenHash); const runUrl = signFor(runHash, '');
+  expect((await download(deviceUrl)).status).toBe(200); expect((await download(runUrl)).status).toBe(200);
+  expect((await download(signFor(runHash, 'other-agent'))).status).toBe(403);
+  await edit(owner, async ctx => { await ctx.db.patch('folders', folderId, { restrictedTo: [agentId] }); return null; });
+  // Agent remains listed, but its current run starter is excluded: neither key nor
+  // run token can shed that narrowing by following an already-issued URL.
+  expect((await download(deviceUrl)).status).toBe(403); expect((await download(runUrl)).status).toBe(403);
+  await edit(owner, async ctx => { await ctx.db.patch('folders', folderId, { restrictedTo: [viewerId, agentId] }); await ctx.db.patch('runs', runId, { status: 'done', endedAt: Date.now(), releasedAt: Date.now() }); return null; });
+  expect((await download(deviceUrl)).status).toBe(200); expect((await download(runUrl)).status).toBe(403);
+  await edit(owner, async ctx => { await ctx.db.patch('apiKeys', keyId, { revoked: true }); return null; });
+  expect((await download(deviceUrl)).status).toBe(403);
+});
+
+test('OAuth download URLs obey human grants and revocation; read-only grants cannot upload', async () => {
+  const { file } = await uploaded(); const tokenHash = hex('oauth-token');
+  const grantId = await edit(owner, async ctx => {
+    const me = await ctx.db.get('members', viewerId);
+    const grantId = await ctx.db.insert('mcpGrants', { clientId: 'test-client', userId: me.userId, memberId: viewerId, workspaceId: ws, scope: 'read', resource: 'https://atlas.test/api/mcp', createdAt: Date.now() });
+    await ctx.db.insert('mcpTokens', { tokenHash, grantId, kind: 'access', expiresAt: Date.now() + 60_000, family: 'test-family' });
+    return grantId;
+  });
+  const context: StorageContext = { identity: null, credential: { tokenHash, agent: '', mcp: true } };
+  const rows = await sql.unsafe(`select doc->>'path' as path from ${schema}.documents where id=$1`, [file.storageId]);
+  const signed = fileStorage(sql, schema, secret).publicUrl(String(rows[0].path), file.storageId, context);
+  expect((await download(signed)).status).toBe(200);
+  const startRequest = () => new Request('https://atlas.test/api/attachments/start', { method: 'POST', headers: { authorization: 'Bearer oauth-token' }, body: JSON.stringify({ docId, name: 'denied', contentType: 'application/pdf', size: 0, sha256: hex('') }) });
+  const oauthDeps = { ...deps(), authenticate: async () => context };
+  expect((await handleAttachment(startRequest(), oauthDeps))?.status).toBe(403);
+  await edit(owner, async ctx => { await ctx.db.patch('mcpGrants', grantId, { scope: 'write' }); return null; });
+  expect((await handleAttachment(startRequest(), oauthDeps))?.status).toBe(200);
+  await edit(owner, async ctx => { await ctx.db.patch('mcpGrants', grantId, { revokedAt: Date.now() }); return null; });
+  expect((await download(signed)).status).toBe(403);
+  expect((await handleAttachment(startRequest(), oauthDeps))?.status).toBe(403);
+});
+
+test('archived attachment bytes stay readable and exportable under their current document ACL', async () => {
+  const { file } = await uploaded(undefined, 'viewer');
+  await runAction(newRoot(owner), { component: '', udfPath: 'docsNode:seed' }, { docId, markdown: 'Archived source' });
+  await edit(owner, async ctx => { await ctx.db.patch('docs', docId, { archived: true }); return null; });
+  const downloadResponse = await download(file.url); expect(downloadResponse.status).toBe(200);
+  expect(Buffer.from(await downloadResponse.arrayBuffer())).toEqual(Buffer.from('private binary attachment'));
+  const metadata = await query(viewer, 'filesAccess:read', { storageId: file.storageId });
+  expect(metadata).toMatchObject({ storageId: file.storageId, name: 'private.pdf' });
+  const attachments = await query(viewer, 'filesAccess:list', { docId });
+  expect(attachments).toMatchObject([{ storageId: file.storageId }]);
+  const archive = await runAction(newRoot(viewer), { component: '', udfPath: 'knowledge:exportPage' }, { docId });
+  expect(archive.doc.archived).toBe(true);
+  expect(archive.attachments).toMatchObject([{ storageId: file.storageId, name: 'private.pdf', size: file.size }]);
+  const upload = await request('/api/attachments/start', 'viewer', { method: 'POST', body: JSON.stringify({ docId, name: 'new', contentType: 'application/pdf', size: 0, sha256: hex('') }) }); expect(upload.status).toBe(404);
+  // Archival is not an authorization grant: later folder exclusion revokes the
+  // old URL and public metadata exactly as it does for an active document.
+  await edit(owner, async ctx => { await ctx.db.patch('folders', folderId, { restrictedTo: [] }); return null; });
+  expect((await download(file.url)).status).toBe(403);
+  expect(await query(viewer, 'filesAccess:read', { storageId: file.storageId })).toBeNull();
+  await expect(runAction(newRoot(viewer), { component: '', udfPath: 'knowledge:exportPage' }, { docId })).rejects.toThrow(/cannot read/);
+});

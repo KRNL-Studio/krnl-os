@@ -21,6 +21,8 @@ export const KIT_FILES = [
   'atlas-feed.mjs',
   'atlas-watch.mjs',
   'atlas-mcp.mjs',
+  'atlas-tools.mjs',
+  'atlas-knowledge.mjs',
   'atlas-history.mjs',
   'atlas-history-label.mjs',
   'atlas-kit.mjs',

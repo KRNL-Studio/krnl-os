@@ -1,7 +1,7 @@
 /** Secret stripping and export normalising, mirroring public/agent/atlas-history.mjs (the CLI).
  *  tests/history-import.test.ts fails if the patterns here drift from that file. */
 
-export const TEXT_MAX = 8000;
+export const TEXT_MAX = 1024 * 1024; // UTF-8 bytes, matching the CLI and server
 
 export const SECRETS: RegExp[] = [
   /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g,
@@ -26,7 +26,7 @@ export function clean(text: string) {
     });
   });
   t = t.replace(BLOB, '[blob]').trim();
-  if (t.length > TEXT_MAX) t = t.slice(0, 6000) + '\n[… cut …]\n' + t.slice(-1500);
+  if (new TextEncoder().encode(t).byteLength > TEXT_MAX) throw new Error('History message exceeds 1 MiB UTF-8; split it before importing');
   return { text: t, redacted: n };
 }
 

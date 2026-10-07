@@ -6,4 +6,6 @@ import { handle } from './_server.mjs';
 const run = (req) => handle(req, { waitUntil });
 export const GET = run;
 export const POST = run;
+export const PUT = run;
+export const DELETE = run;
 export const OPTIONS = () => new Response(null, { status: 204 });

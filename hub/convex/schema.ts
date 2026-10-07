@@ -188,6 +188,7 @@ export default defineSchema({
     lastReplyAt: v.optional(v.number()),
     createdAt: v.optional(v.number()), // when it was really said, for imported history
   })
+    .index('by_workspaceId', ['workspaceId'])
     .index('by_channelId_and_parentId', ['channelId', 'parentId'])
     // Every index ends in _creationTime, so this reads "messages in a channel since t" with a range, not a scan.
     .index('by_channelId', ['channelId'])
@@ -211,6 +212,7 @@ export default defineSchema({
     completedAt: v.optional(v.number()),
     createdAt: v.optional(v.number()), // imported issues keep their original date
   })
+    .index('by_workspaceId', ['workspaceId'])
     .index('by_projectId_and_status_and_rank', ['projectId', 'status', 'rank'])
     .index('by_workspaceId_and_assigneeId', ['workspaceId', 'assigneeId'])
     .index('by_projectId_and_number', ['projectId', 'number'])
@@ -240,9 +242,121 @@ export default defineSchema({
     updatedBy: v.id('members'),
     updatedAt: v.number(),
     archived: v.boolean(),
+    docType: v.optional(
+      v.union(
+        v.literal('note'),
+        v.literal('brief'),
+        v.literal('decision'),
+        v.literal('procedure'),
+        v.literal('reference'),
+      ),
+    ),
+    status: v.optional(
+      v.union(v.literal('draft'), v.literal('in_review'), v.literal('approved'), v.literal('superseded')),
+    ),
+    tags: v.optional(v.array(v.string())),
+    sourceUrl: v.optional(v.string()),
+    sourceId: v.optional(v.string()),
+    sourceHash: v.optional(v.string()),
+    // The import baseline is separate from the current live revision: a repeated
+    // source must never silently bless a person's later edits for replacement.
+    sourceRevision: v.optional(v.number()),
+    sourceBaseVersion: v.optional(v.number()),
+    restoreProvenance: v.optional(
+      v.object({
+        documentId: v.string(),
+        workspaceId: v.optional(v.string()),
+        sourceId: v.optional(v.string()),
+        sourceHash: v.optional(v.string()),
+        restoredAt: v.number(),
+      }),
+    ),
+    reviewedAt: v.optional(v.number()),
+    reviewedBy: v.optional(v.id('members')),
+    reviewDueAt: v.optional(v.number()),
+    supersededBy: v.optional(v.id('docs')),
+    revision: v.optional(v.number()),
+    blocks: v.optional(v.any()),
   })
+    .index('by_workspaceId', ['workspaceId'])
+    .index('by_workspaceId_and_title', ['workspaceId', 'title'])
+    .index('by_workspaceId_and_sourceId', ['workspaceId', 'sourceId'])
     .index('by_workspaceId_and_projectId', ['workspaceId', 'projectId'])
-    .searchIndex('search_markdown', { searchField: 'markdown', filterFields: ['workspaceId'] }),
+    .index('by_parentId', ['parentId'])
+    .searchIndex('search_markdown', { searchField: 'markdown', filterFields: ['workspaceId'] })
+    .searchIndex('search_title', { searchField: 'title', filterFields: ['workspaceId'] }),
+
+  mcpClients: defineTable({
+    clientId: v.string(),
+    name: v.string(),
+    redirectUris: v.array(v.string()),
+    createdAt: v.number(),
+  }).index('by_clientId', ['clientId']),
+  mcpGrants: defineTable({
+    clientId: v.string(),
+    userId: v.id('users'),
+    memberId: v.id('members'),
+    workspaceId: v.id('workspaces'),
+    scope: v.union(v.literal('read'), v.literal('write')),
+    resource: v.string(),
+    createdAt: v.number(),
+    revokedAt: v.optional(v.number()),
+  }).index('by_userId', ['userId']),
+  mcpCodes: defineTable({
+    codeHash: v.string(),
+    grantId: v.id('mcpGrants'),
+    clientId: v.string(),
+    redirectUri: v.string(),
+    resource: v.string(),
+    challenge: v.string(),
+    expiresAt: v.number(),
+    usedAt: v.optional(v.number()),
+  }).index('by_codeHash', ['codeHash']),
+  mcpTokens: defineTable({
+    tokenHash: v.string(),
+    grantId: v.id('mcpGrants'),
+    kind: v.union(v.literal('access'), v.literal('refresh')),
+    expiresAt: v.number(),
+    usedAt: v.optional(v.number()),
+    revokedAt: v.optional(v.number()),
+    family: v.string(),
+  })
+    .index('by_tokenHash', ['tokenHash'])
+    .index('by_family', ['family']),
+
+  docRevisions: defineTable({
+    docId: v.id('docs'),
+    workspaceId: v.id('workspaces'),
+    revision: v.number(),
+    markdown: v.string(),
+    blocks: v.optional(v.any()),
+    createdBy: v.id('members'),
+    createdAt: v.number(),
+    // A person's continuous editing session is kept as one snapshot: its latest state.
+    updatedAt: v.optional(v.number()),
+    reason: v.optional(v.string()),
+  }).index('by_docId_and_revision', ['docId', 'revision']),
+
+  docLinks: defineTable({
+    workspaceId: v.id('workspaces'),
+    fromId: v.id('docs'),
+    toId: v.id('docs'),
+  })
+    .index('by_fromId', ['fromId'])
+    .index('by_toId', ['toId']),
+
+  docMedia: defineTable({
+    workspaceId: v.id('workspaces'),
+    docId: v.id('docs'),
+    storageId: v.id('_storage'),
+    createdBy: v.id('members'),
+    name: v.string(),
+    contentType: v.string(),
+    size: v.number(),
+  })
+    .index('by_docId', ['docId'])
+    .index('by_storageId', ['storageId'])
+    .index('by_workspaceId', ['workspaceId']),
 
   /* A board is a snapshot plus the operations since. Every edit is an op (the
      canvas engine's own: createCard, patchComponent, …), appended here and
@@ -261,7 +375,9 @@ export default defineSchema({
     updatedBy: v.id('members'),
     updatedAt: v.number(),
     archived: v.boolean(),
-  }).index('by_workspaceId_and_projectId', ['workspaceId', 'projectId']),
+  })
+    .index('by_workspaceId', ['workspaceId'])
+    .index('by_workspaceId_and_projectId', ['workspaceId', 'projectId']),
 
   boardOps: defineTable({
     boardId: v.id('boards'),
@@ -354,7 +470,12 @@ export default defineSchema({
     .index('by_heldOn_and_starterId', ['heldOn', 'starterId'])
     .index('by_deviceKeyId_and_status', ['deviceKeyId', 'status'])
     .index('by_deviceKeyId_and_status_and_starterId', ['deviceKeyId', 'status', 'starterId'])
-    .index('by_deviceKeyId_and_status_and_starterId_and_heartbeatAt', ['deviceKeyId', 'status', 'starterId', 'heartbeatAt'])
+    .index('by_deviceKeyId_and_status_and_starterId_and_heartbeatAt', [
+      'deviceKeyId',
+      'status',
+      'starterId',
+      'heartbeatAt',
+    ])
     .index('by_tokenHash', ['tokenHash'])
     .index('by_issueId', ['issueId'])
     .index('by_threadId', ['threadId'])
@@ -475,7 +596,10 @@ export default defineSchema({
     judgedAt: v.optional(v.number()),
     searchText: v.optional(v.string()), // title, summary and labels, for search
   })
-    .searchIndex('search_labels', { searchField: 'searchText', filterFields: ['userId', 'project', 'kind', 'outcome', 'topic'] })
+    .searchIndex('search_labels', {
+      searchField: 'searchText',
+      filterFields: ['userId', 'project', 'kind', 'outcome', 'topic'],
+    })
     .index('by_userId_and_source_and_sourceId', ['userId', 'source', 'sourceId'])
     .index('by_userId_and_endedAt', ['userId', 'endedAt'])
     .index('by_userId_and_parent', ['userId', 'parent'])

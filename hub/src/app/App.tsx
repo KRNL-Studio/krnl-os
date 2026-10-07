@@ -8,6 +8,7 @@ import { Loading } from '@/shell/Loading';
 import { prefetchRoute } from '@/lib/prefetch';
 import { hasSession, markSession } from '@/lib/session';
 import { takePendingCode } from '@/lib/pending';
+import { takePendingMcpRequest } from '@/agents/mcpRequest';
 import { Landing } from '@/pages/Landing';
 import { useVisualViewport } from '@/hooks/use-visual-viewport';
 import { useInputModality } from '@/hooks/use-input-modality';
@@ -23,6 +24,13 @@ const MyIssues = lazy(() => import('@/issues/MyIssues').then((m) => ({ default: 
 const HistoryPage = lazy(() => import('@/history/HistoryPage').then((m) => ({ default: m.HistoryPage })));
 const HistoryMap = lazy(() => import('@/history/MapPage').then((m) => ({ default: m.MapPage })));
 const AgentsPage = lazy(() => import('@/agents/AgentsPage').then((m) => ({ default: m.AgentsPage })));
+const DocsPage = lazy(() => import('@/docs/DocsPage').then((m) => ({ default: m.DocsPage })));
+const BoardsPage = lazy(() => import('@/boards/BoardsPage').then((m) => ({ default: m.BoardsPage })));
+const BoardRoute = lazy(() => import('@/boards/BoardPage').then((m) => ({ default: m.BoardRoute })));
+const DocPage = lazy(() => import('@/docs/DocPage').then((m) => ({ default: m.DocPage })));
+const ConnectMcp = lazy(() => import('@/agents/ConnectMcp').then((m) => ({ default: m.ConnectMcp })));
+const McpConnectionsPage = lazy(() => import('@/agents/ConnectMcp').then((m) => ({ default: m.McpConnectionsPage })));
+const McpSignIn = lazy(() => import('@/agents/ConnectMcp').then((m) => ({ default: m.McpSignIn })));
 
 /** Start the shell and the page this URL opens while the user row is ensured. */
 function warmRoutes() {
@@ -53,6 +61,14 @@ function SignedOut() {
     <Routes>
       <Route path="/" element={<Landing />} />
       <Route path="/join/:code?" element={<SignIn joining />} />
+      <Route
+        path="/connect/mcp"
+        element={
+          <Suspense fallback={<Loading />}>
+            <McpSignIn />
+          </Suspense>
+        }
+      />
       <Route path="*" element={<SignIn />} />
     </Routes>
   );
@@ -94,24 +110,32 @@ function SignedIn() {
   }, [isAuthenticated, ensure, user?.id]); // eslint-disable-line react-hooks/exhaustive-deps
   if (!ready) return <Loading />;
   return (
-    <Suspense fallback={<Loading />}><Routes>
-      <Route path="/" element={<Home />} />
-      <Route path="/signin" element={<Navigate to="/" replace />} />
-      <Route path="/welcome" element={<Welcome />} />
-      <Route path="/join/:code?" element={<Join />} />
-      <Route path="/w/:workspaceId" element={<Shell />}>
-        <Route index element={<Navigate to="inbox" replace />} />
-        <Route path="inbox" element={<Inbox />} />
-        <Route path="chat/:channelId" element={<WorkspaceChat />} />
-        <Route path="my-issues" element={<MyIssues />} />
-        <Route path="agents" element={<AgentsPage />} />
-        <Route path="history/map" element={<HistoryMap />} />
-        <Route path="history/:sessionId?" element={<HistoryPage />} />
-        <Route path="p/:projectId/*" element={<ProjectPage />} />
-        <Route path="settings/:tab?" element={<Settings />} />
-      </Route>
-      <Route path="*" element={<Navigate to="/" replace />} />
-    </Routes></Suspense>
+    <Suspense fallback={<Loading />}>
+      <Routes>
+        <Route path="/" element={<Home />} />
+        <Route path="/signin" element={<Navigate to="/" replace />} />
+        <Route path="/welcome" element={<Welcome />} />
+        <Route path="/join/:code?" element={<Join />} />
+        <Route path="/connect/mcp" element={<ConnectMcp />} />
+        <Route path="/connections" element={<McpConnectionsPage />} />
+        <Route path="/w/:workspaceId" element={<Shell />}>
+          <Route index element={<Navigate to="inbox" replace />} />
+          <Route path="inbox" element={<Inbox />} />
+          <Route path="chat/:channelId" element={<WorkspaceChat />} />
+          <Route path="my-issues" element={<MyIssues />} />
+          <Route path="docs" element={<DocsPage />} />
+          <Route path="docs/:docId" element={<DocPage />} />
+          <Route path="boards" element={<BoardsPage />} />
+          <Route path="boards/:boardId" element={<BoardRoute />} />
+          <Route path="agents" element={<AgentsPage />} />
+          <Route path="history/map" element={<HistoryMap />} />
+          <Route path="history/:sessionId?" element={<HistoryPage />} />
+          <Route path="p/:projectId/*" element={<ProjectPage />} />
+          <Route path="settings/:tab?" element={<Settings />} />
+        </Route>
+        <Route path="*" element={<Navigate to="/" replace />} />
+      </Routes>
+    </Suspense>
   );
 }
 
@@ -119,7 +143,9 @@ function SignedIn() {
 function Home() {
   const me = useQuery(api.users.me);
   const mine = useQuery(api.workspaces.mine);
-  const [pending] = useState(takePendingCode);
+  const [pendingMcp] = useState(takePendingMcpRequest);
+  const [pending] = useState(() => (pendingMcp ? null : takePendingCode()));
+  if (pendingMcp) return <Navigate to={pendingMcp} replace />;
   if (pending) return <Navigate to={`/join/${pending}`} replace />;
   if (me === undefined || mine === undefined) return <Loading />;
   if (!mine.length) return <Navigate to="/welcome" replace />;

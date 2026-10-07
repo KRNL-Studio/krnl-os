@@ -29,10 +29,11 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { spawnSync } from 'node:child_process';
 
-const TEXT_MAX = 8000;
-const LINE_MAX = 16 * 1024 * 1024; // a longer line is a pasted blob or tool dump; skip it
+export const TEXT_MAX = 1024 * 1024; // UTF-8 bytes; oversized messages fail explicitly
+const LINE_MAX = 16 * 1024 * 1024; // bounded memory; larger transcript lines fail visibly
 const FLUSH_MSGS = 200;
 const FLUSH_BYTES = 600_000;
+const UPLOAD_BYTES = 2 * 1024 * 1024;
 
 // ------------------------------------------------------------ cleaning
 
@@ -59,7 +60,7 @@ export function clean(text) {
     });
   });
   t = t.replace(BLOB, '[blob]').trim();
-  if (t.length > TEXT_MAX) t = t.slice(0, 6000) + '\n[… cut …]\n' + t.slice(-1500);
+  if (Buffer.byteLength(t, 'utf8') > TEXT_MAX) throw new Error(`History message exceeds ${TEXT_MAX} UTF-8 bytes; split it before importing. Progress has not advanced.`);
   return { text: t, redacted: n };
 }
 
@@ -238,24 +239,30 @@ export async function importFile(source, file, entry, send, { quiet = false } = 
   };
   let end = entry.offset || 0;
   for await (const { line, end: lineEnd } of lines(file, entry.offset || 0)) {
+    if (!line) throw new Error(`Transcript line exceeds ${LINE_MAX} bytes: ${file}. Inspect or split it before importing. Progress has not advanced past that line.`);
+    const previousEnd = end;
     end = lineEnd;
-    const m = line && parseLine(source, line, st);
+    const m = parseLine(source, line, st);
     if (!m) continue;
     if (st.automated && (entry.seq || 0) + batch.length > 0) {
       // Past the task: remember the latest answer, send it when the session goes quiet.
       if (m.role === 'assistant') entry.last = m;
       continue;
     }
+    const messageBytes = Buffer.byteLength(JSON.stringify(m), 'utf8');
+    if (messageBytes > UPLOAD_BYTES - 4096) throw new Error('A serialized history message exceeds the upload limit; split it before importing. Progress has not advanced.');
+    if (batch.length && bytes + messageBytes > UPLOAD_BYTES - 4096) await flush(previousEnd);
     batch.push(m);
-    bytes += m.text.length + 40;
-    stat.bytes += m.text.length;
+    bytes += messageBytes + 1;
+    stat.bytes += Buffer.byteLength(m.text, 'utf8');
     if (batch.length >= FLUSH_MSGS || bytes >= FLUSH_BYTES) await flush(end);
   }
-  if (st.automated && quiet && entry.last) {
-    batch.push(entry.last);
-    delete entry.last;
-  }
+  const finalAnswer = st.automated && quiet && entry.last;
+  if (finalAnswer) batch.push(finalAnswer);
   await flush(end);
+  // Keep the pending answer on a failed upload. Its transcript offset may already
+  // be at EOF, so deleting it before acknowledgment would lose it permanently.
+  if (finalAnswer) delete entry.last;
   stat.redacted = st.redacted || 0;
   st.redacted = 0;
   return stat;
@@ -326,12 +333,30 @@ export async function importExport(file, send) {
     for (const c of JSON.parse(data.toString('utf8'))) {
       const conv = exportConversation(c);
       if (!conv) continue;
-      for (let i = 0; i < conv.messages.length; i += FLUSH_MSGS) await send({ ...conv, from: i, messages: conv.messages.slice(i, i + FLUSH_MSGS) });
+      for (const batch of historyBatches(conv)) await send(batch);
       total.sessions++;
       total.messages += conv.messages.length;
     }
   }
   return total;
+}
+
+/** Serialized-byte-bounded account-export batches; each message remains whole. */
+export function* historyBatches(session) {
+  for (let index = 0; index < session.messages.length; ) {
+    const batch = { ...session, from: (session.from || 0) + index, messages: [] };
+    let bytes = Buffer.byteLength(JSON.stringify({ sessions: [batch] }), 'utf8');
+    while (index < session.messages.length && batch.messages.length < FLUSH_MSGS) {
+      const message = session.messages[index];
+      const needed = Buffer.byteLength(JSON.stringify(message), 'utf8') + (batch.messages.length ? 1 : 0);
+      if (bytes + needed > UPLOAD_BYTES) {
+        if (!batch.messages.length) throw new Error('A serialized history message exceeds the upload limit; split it before importing');
+        break;
+      }
+      batch.messages.push(message); bytes += needed; index++;
+    }
+    yield batch;
+  }
 }
 
 // ------------------------------------------------------------ which project a folder belongs to
@@ -462,8 +487,9 @@ function* walk(dir) {
   let names;
   try {
     names = fs.readdirSync(dir, { withFileTypes: true });
-  } catch {
-    return;
+  } catch (error) {
+    if (error.code === 'ENOENT') return;
+    throw new Error(`Cannot read history directory ${dir}: ${error.message}`);
   }
   for (const n of names) {
     const p = path.join(dir, n.name);
@@ -514,15 +540,16 @@ export async function run({ sources, limit, since, full, dry, concurrency, cfg, 
   const stateAll = (() => {
     try {
       return JSON.parse(fs.readFileSync(statePath, 'utf8'));
-    } catch {
-      return {};
+    } catch (error) {
+      if (error.code === 'ENOENT') return {};
+      throw new Error(`Cannot read history state ${statePath}: ${error.message}`);
     }
   })();
   const state = (stateAll[cfg.url || 'dry'] ||= {});
   const save = () => {
     if (dry) return;
     fs.mkdirSync(path.dirname(statePath), { recursive: true });
-    fs.writeFileSync(statePath + '.tmp', JSON.stringify(stateAll));
+    fs.writeFileSync(statePath + '.tmp', JSON.stringify(stateAll), { mode: 0o600 });
     fs.renameSync(statePath + '.tmp', statePath);
   };
 
@@ -543,8 +570,9 @@ export async function run({ sources, limit, since, full, dry, concurrency, cfg, 
   const t0 = Date.now();
   let next = 0;
   let sinceSave = 0;
+  let failed;
   const worker = async () => {
-    while (next < files.length) {
+    while (!failed && next < files.length) {
       const { source, file, size, mtime } = files[next++];
       if (full) delete state[file];
       const entry = (state[file] ||= { offset: 0, seq: 0 });
@@ -554,7 +582,9 @@ export async function run({ sources, limit, since, full, dry, concurrency, cfg, 
         const [r] = await post(cfg, [s]);
         if (r.count < s.from + s.messages.length) throw Object.assign(new Error(`the server holds ${r.count} messages of ${s.id} but this batch starts at ${s.from}; run again with --full`), { fatal: true });
       };
-      const stat = await importFile(source, file, dry ? { ...entry } : entry, send, { quiet });
+      let stat;
+      try { stat = await importFile(source, file, dry ? structuredClone(entry) : entry, send, { quiet }); }
+      catch (error) { failed ||= error; throw error; }
       total.files++;
       total.messages += stat.messages;
       total.redacted += stat.redacted;
@@ -564,7 +594,10 @@ export async function run({ sources, limit, since, full, dry, concurrency, cfg, 
     }
   };
   try {
-    await Promise.all(Array.from({ length: concurrency }, worker));
+    // Let in-flight uploads finish before writing the final state on any failure.
+    // Promise.all would reject early while another worker still mutates offsets.
+    await Promise.allSettled(Array.from({ length: concurrency }, worker));
+    if (failed) throw failed;
   } finally {
     save();
   }

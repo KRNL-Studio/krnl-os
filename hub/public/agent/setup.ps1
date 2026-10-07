@@ -24,12 +24,58 @@ if (-not $node) { throw 'Atlas needs Node 18+. Install it from https://nodejs.or
 if ([int](& $node -p 'process.versions.node.split(".")[0]') -lt 18) { throw "Node $(& $node -v) is too old; Atlas needs 18+." }
 
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
-# The same files scripts/kit-sign.mjs lists in kit.json (the .sh ones too, so the kit matches it);
-# then record which kit this is. After that the runner keeps the kit up to date itself.
-foreach ($f in 'atlas-kit-recover.mjs', 'atlas-kit.mjs', 'atlas-live.mjs', 'atlas-runner.mjs', 'atlas-feed.mjs', 'atlas-watch.mjs', 'atlas-mcp.mjs', 'atlas-history.mjs', 'atlas-history-label.mjs', 'install.sh', 'update.sh') {
-  Invoke-WebRequest -UseBasicParsing -Uri "$Web/agent/$f" -OutFile (Join-Path $dir $f)
+# Verify the pinned signature and bootstrap modules before executing downloaded code.
+# atlas-tools.mjs and atlas-knowledge.mjs come from the verified signed manifest.
+$bootstrap = @'
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { createHash, createPublicKey, verify } from 'node:crypto';
+import { pathToFileURL } from 'node:url';
+const PINNED_KEY = 'MCowBQYDK2VwAyEAhgBx5x5sTa+HPYtEc4OwZ+antMMIZt2CVfShOqCRQY8=';
+const [web, dir] = process.argv.slice(2);
+const base = String(web).replace(/\/+$/, '');
+const stage = fs.mkdtempSync(path.join(os.tmpdir(), 'atlas-verified-kit-'));
+async function download(name) {
+  const response = await fetch(base + '/agent/' + name, { redirect: 'error', signal: AbortSignal.timeout(60000), headers: { 'cache-control': 'no-cache' } });
+  if (!response.ok) throw new Error(name + ': HTTP ' + response.status);
+  if (Number(response.headers.get('content-length')) > 2097152) throw new Error(name + ' exceeds 2 MiB');
+  const reader = response.body?.getReader(), chunks = []; let size = 0;
+  if (!reader) throw new Error(name + ' has no body');
+  for (;;) {
+    const { done, value } = await reader.read(); if (done) break;
+    size += value.length;
+    if (size > 2097152) { await reader.cancel(); throw new Error(name + ' exceeds 2 MiB'); }
+    chunks.push(value);
+  }
+  return Buffer.concat(chunks);
 }
-& $node (Join-Path $dir 'atlas-kit.mjs') record $Web
+try {
+  const [bytes, signature] = await Promise.all([download('kit.json'), download('kit.sig')]);
+  const key = createPublicKey({ key: Buffer.from(PINNED_KEY, 'base64'), format: 'der', type: 'spki' });
+  if (!verify(null, bytes, key, Buffer.from(signature.toString().trim(), 'base64'))) throw new Error('kit.json is not signed by Atlas; nothing installed');
+  const manifest = JSON.parse(bytes.toString());
+  for (const name of ['atlas-kit-recover.mjs', 'atlas-kit.mjs']) {
+    const expected = manifest.files?.[name];
+    if (typeof expected !== 'string' || !/^[a-f0-9]{64}$/.test(expected)) throw new Error('Signed kit is missing ' + name);
+    const body = await download(name);
+    if (createHash('sha256').update(body).digest('hex') !== expected) throw new Error(name + ' does not match the signed kit; nothing installed');
+    fs.writeFileSync(path.join(stage, name), body, { mode: 0o600, flag: 'wx' });
+  }
+  // A stdin bootstrap has no executable file. Older signed kit modules test
+  // argv[1] with realpathSync, so suppress their standalone CLI entry point.
+  const entry = process.argv[1]; process.argv[1] = undefined;
+  let kit;
+  try { kit = await import(pathToFileURL(path.join(stage, 'atlas-kit.mjs')).href); }
+  finally { process.argv[1] = entry; }
+  const checked = await kit.checkForUpdate({ url: base }, { dir, publicKey: PINNED_KEY });
+  fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const applied = await kit.applyUpdate({ url: base }, checked.manifest, { dir });
+  console.log('✓ verified kit ' + applied.version);
+} finally { fs.rmSync(stage, { recursive: true, force: true }); }
+'@
+$bootstrap | & $node --input-type=module - $Web $dir
+if ($LASTEXITCODE -ne 0) { throw 'Signed Atlas kit installation failed; no services started' }
 # Live updates need nothing installed: atlas-live.mjs speaks Realtime over Node's own WebSocket.
 Remove-Item -Recurse -Force (Join-Path $dir 'node_modules') -ErrorAction SilentlyContinue
 $runner = Join-Path $dir 'atlas-runner.mjs'

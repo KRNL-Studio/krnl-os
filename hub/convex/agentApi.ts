@@ -85,7 +85,7 @@ const RUN_OVER = 'This run has ended; its token no longer works';
 /** Who is calling: an agent on a device key, by the name it gives, or a run, by its own token. A run's
  *  token speaks only as that run's agent, on the device that claimed it, only while the run is going
  *  and its runner is heard from, and is cut to that run's starters as well (lib/access.ts sealTo). */
-async function callerFor(ctx: QueryCtx, tokenHash: string, name: string): Promise<Caller> {
+export async function callerFor(ctx: QueryCtx, tokenHash: string, name: string): Promise<Caller> {
   const key = await keyFor(ctx, tokenHash);
   if (key) return { ...(await agentOnKey(ctx, key, name)), run: null };
   const run = await ctx.db.query('runs').withIndex('by_tokenHash', (q) => q.eq('tokenHash', tokenHash)).unique();
@@ -100,6 +100,13 @@ async function callerFor(ctx: QueryCtx, tokenHash: string, name: string): Promis
   return { key: device.key, clean: me.name, me, run };
 }
 
+/** Read the verified member without a heartbeat write; run seals remain attached. */
+export async function readAgentMember(ctx: QueryCtx, tokenHash: string, name: string) {
+  const caller = await callerFor(ctx, tokenHash, name);
+  if (!caller.me) fail('unauthorized', 'Check in before reading files');
+  return caller.me;
+}
+
 const RUNNER_ACTIONS = new Set(['runner_poll', 'run_claim', 'run_update']);
 const HISTORY_ACTIONS = new Set(['history_search', 'history_session']);
 
@@ -112,7 +119,7 @@ async function refuse(ctx: QueryCtx, c: Caller, action: string) {
   if ((await foreignStarters(ctx, c.key)).length) fail('forbidden', HISTORY_CLOSED);
 }
 
-async function agentFor(ctx: Ctx, tokenHash: string, name: string) {
+export async function agentFor(ctx: Ctx, tokenHash: string, name: string) {
   const caller = await callerFor(ctx, tokenHash, name);
   const { key, clean, me: existing, run } = caller;
   if (run) {
@@ -169,7 +176,7 @@ async function setStatus(ctx: Ctx, me: Doc<'members'>, patch: { doing?: string; 
 
 // ------------------------------------------------------------ names -> ids
 
-async function projectFor(ctx: Ctx, me: Doc<'members'>, ref: string | undefined, create = false) {
+export async function projectFor(ctx: Ctx, me: Doc<'members'>, ref: string | undefined, create = false) {
   if (!ref) return undefined;
   const id = ctx.db.normalizeId('projects', ref);
   const all = await ctx.db.query('projects').withIndex('by_workspaceId_and_order', (q) => q.eq('workspaceId', me.workspaceId)).take(500);
@@ -240,7 +247,7 @@ async function memberFor(ctx: Ctx, me: Doc<'members'>, ref: string | undefined) 
 }
 
 /** A folder in a project, by id, path ("Marketing / Campaigns") or a name only one folder has. */
-async function folderFor(ac: Access, project: Doc<'projects'> | undefined, ref: string | undefined) {
+export async function folderFor(ac: Access, project: Doc<'projects'> | undefined, ref: string | undefined) {
   if (!ref) return undefined;
   const all = await ac.folders();
   const id = [...all.keys()].find((k) => k === ref);
@@ -574,7 +581,139 @@ async function withhold(ctx: Ctx, run: Doc<'runs'>, agent: Doc<'members'>) {
 
 // ------------------------------------------------------------ the calls
 
+const KNOWLEDGE_DOC_TYPES = ['note', 'brief', 'decision', 'procedure', 'reference'] as const;
+const KNOWLEDGE_STATUSES = ['draft', 'in_review', 'approved', 'superseded'] as const;
+function knowledgeText(a: Args, key: string, max: number, required = false): string | undefined {
+  const value = a[key];
+  if (value === undefined) { if (required) fail('bad_request', `${key} is required`); return undefined; }
+  if (typeof value !== 'string' || value.length > max || (required && !value.trim())) {
+    fail('bad_request', `${key} must be nonempty text of at most ${max} characters`);
+  }
+  return value;
+}
+function knowledgeEnum<T extends string>(a: Args, key: string, values: readonly T[]): T | undefined {
+  const value = a[key];
+  if (value === undefined) return undefined;
+  if (typeof value !== 'string' || !values.includes(value as T)) fail('bad_request', `Invalid ${key}`);
+  return value as T;
+}
+function knowledgePagination(a: Args) {
+  const numItems = a.limit ?? 30;
+  if (typeof numItems !== 'number' || !Number.isInteger(numItems) || numItems < 1 || numItems > 100) {
+    fail('bad_request', 'limit must be an integer from 1 to 100');
+  }
+  if (a.cursor !== undefined && a.cursor !== null && (typeof a.cursor !== 'string' || a.cursor.length > 32_000)) {
+    fail('bad_request', 'Invalid cursor');
+  }
+  return { numItems, cursor: (a.cursor ?? null) as string | null };
+}
+/** Absolute links for clients outside the browser, when the public origin is configured. */
+function knowledgeOrigin(): string | null {
+  if (process.env.ATLAS_PUBLIC_URL === undefined && (process.env.VERCEL || process.env.ATLAS_MCP_DEV_ORIGIN === undefined)) return null;
+  try {
+    return new URL(process.env.ATLAS_PUBLIC_URL ?? process.env.ATLAS_MCP_DEV_ORIGIN!).origin;
+  } catch {
+    return null;
+  }
+}
+function knowledgeRecord(args: unknown): Args {
+  if (args === undefined || args === null) return {};
+  if (typeof args !== 'object' || Array.isArray(args)) fail('bad_request', 'Tool arguments must be an object');
+  return args as Args;
+}
+
 const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise<unknown>> = {
+  async knowledge_search(ctx, me, a) {
+    const { searchFor } = await import('./knowledge');
+    const project = await projectFor(ctx, me, knowledgeText(a, 'project', 200));
+    const result = await searchFor(ctx, me, { workspaceId: me.workspaceId, projectId: project?._id,
+      q: knowledgeText(a, 'query', 500, true)!, type: knowledgeEnum(a, 'type', ['doc', 'message', 'issue', 'board']),
+      paginationOpts: knowledgePagination(a) });
+    const origin = knowledgeOrigin();
+    // One compact entry per hit: its url and revision are the citation.
+    const results = result.page.map((hit) => ({
+      type: hit.type, id: hit.id, title: hit.title, snippet: hit.snippet,
+      url: origin ? new URL(hit.url, origin).href : hit.url,
+      ...(hit.type === 'doc' ? { revision: hit.revision, status: hit.status, docType: hit.docType } : {}),
+      updatedAt: new Date(hit.updatedAt).toISOString(),
+    }));
+    return { results, isDone: result.isDone, nextCursor: result.isDone ? null : result.continueCursor };
+  },
+
+  async knowledge_fetch(ctx, me, a) {
+    const { fetchFor } = await import('./knowledge');
+    const hit = await fetchFor(ctx, me, { id: knowledgeText(a, 'id', 200, true)! });
+    const origin = knowledgeOrigin();
+    const { text, url, updatedAt, ...metadata } = hit;
+    return { ...metadata, id: `${hit.type}:${hit.id}`, text, url: origin ? new URL(url, origin).href : url,
+      updatedAt: new Date(updatedAt).toISOString() };
+  },
+
+  async docs_page(ctx, me, a) {
+    const { pageFor } = await import('./knowledge');
+    const project = await projectFor(ctx, me, knowledgeText(a, 'project', 200));
+    const folder = await folderFor(access(ctx, me), project, knowledgeText(a, 'folder', 200));
+    if (a.archived !== undefined && typeof a.archived !== 'boolean') fail('bad_request', 'archived must be a boolean');
+    const result = await pageFor(ctx, me, { workspaceId: me.workspaceId, projectId: project?._id,
+      paginationOpts: knowledgePagination(a), archived: a.archived as boolean | undefined,
+      docType: knowledgeEnum(a, 'docType', KNOWLEDGE_DOC_TYPES), status: knowledgeEnum(a, 'status', KNOWLEDGE_STATUSES),
+      tag: knowledgeText(a, 'tag', 100), folderId: folder?._id });
+    return { ...result, documents: result.page.map((doc) => ({ ...doc, id: doc._id })), nextCursor: result.isDone ? null : result.continueCursor };
+  },
+
+  async doc_details(ctx, me, a) {
+    const { detailsFor } = await import('./knowledge');
+    const doc = await docFor(ctx, me, a);
+    const result = await detailsFor(ctx, me, { docId: doc._id });
+    if (!result) fail('not_found', 'No such document');
+    // Metadata only: atlas_doc_read returns the content.
+    const { markdown: _markdown, blocks: _blocks, ...metadata } = result.doc;
+    return { ...result, doc: metadata };
+  },
+
+  async doc_metadata(ctx, me, a) {
+    const { updateMetadataFor } = await import('./knowledge');
+    const doc = await docFor(ctx, me, a);
+    if (a.expectedRevision !== undefined && (typeof a.expectedRevision !== 'number' || !Number.isSafeInteger(a.expectedRevision) || a.expectedRevision < 0)) fail('bad_request', 'Invalid expectedRevision');
+    if (a.tags !== undefined && (!Array.isArray(a.tags) || !a.tags.every((tag) => typeof tag === 'string'))) fail('bad_request', 'tags must be an array of text');
+    if (a.reviewDueAt !== undefined && a.reviewDueAt !== null && (typeof a.reviewDueAt !== 'number' || !Number.isFinite(a.reviewDueAt))) fail('bad_request', 'Invalid reviewDueAt');
+    if (a.sourceUrl !== undefined && a.sourceUrl !== null && (typeof a.sourceUrl !== 'string' || a.sourceUrl.length > 4000)) fail('bad_request', 'Invalid sourceUrl');
+    let supersededBy: Id<'docs'> | null | undefined;
+    if (a.supersededBy === null) supersededBy = null;
+    else if (a.supersededBy !== undefined) supersededBy = (await docFor(ctx, me, { id: knowledgeText(a, 'supersededBy', 200, true)!, project: a.project }))._id;
+    await updateMetadataFor(ctx, me, { docId: doc._id, docType: knowledgeEnum(a, 'docType', KNOWLEDGE_DOC_TYPES),
+      expectedRevision: a.expectedRevision as number | undefined,
+      status: knowledgeEnum(a, 'status', KNOWLEDGE_STATUSES), tags: a.tags as string[] | undefined,
+      reviewDueAt: a.reviewDueAt as number | null | undefined, sourceUrl: a.sourceUrl as string | null | undefined, supersededBy });
+    return { ok: true, docId: doc._id };
+  },
+
+  async doc_move(ctx, me, a) {
+    const { moveFor } = await import('./knowledge');
+    const doc = await docFor(ctx, me, a);
+    if (a.parentId === undefined) fail('bad_request', 'parentId is required; use null for a top page');
+    const parentId = a.parentId === null ? null : (await docFor(ctx, me, { id: knowledgeText(a, 'parentId', 200, true)!, project: doc.projectId }))._id;
+    const project = doc.projectId ? (await ctx.db.get('projects', doc.projectId)) ?? undefined : undefined;
+    const folder = await folderFor(access(ctx, me), project, knowledgeText(a, 'folder', 200));
+    await moveFor(ctx, me, { docId: doc._id, parentId, folderId: folder?._id });
+    return { ok: true, docId: doc._id, parentId, folderId: folder?._id };
+  },
+
+  async doc_revisions(ctx, me, a) {
+    const { revisionsFor } = await import('./knowledge');
+    const doc = await docFor(ctx, me, a);
+    if (a.revision !== undefined && (typeof a.revision !== 'number' || !Number.isSafeInteger(a.revision) || a.revision < 1)) fail('bad_request', 'Invalid revision');
+    const result = await revisionsFor(ctx, me, { docId: doc._id, paginationOpts: knowledgePagination(a), revision: a.revision as number | undefined });
+    return { ...result, revisions: result.page, nextCursor: result.isDone ? null : result.continueCursor };
+  },
+
+  async file_read(ctx, me, a) {
+    const { readFileFor } = await import('./filesAccess');
+    const id = ctx.db.normalizeId('_storage' as never, knowledgeText(a, 'storageId', 100, true)!) as Id<'_storage'> | null;
+    if (!id) fail('not_found', 'No such file');
+    return readFileFor(ctx, me, { storageId: id });
+  },
+
   async checkin(ctx, me, a) {
     await setStatus(ctx, me, { doing: str(a, 'doing', 200) ?? 'working' });
     const inbox = await ctx.db
@@ -913,9 +1052,18 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const id = ctx.db.normalizeId('historySessions', need(a, 'id'));
     const w = id ? await sessionWindow(ctx, owner, id, Number(a.from) || 0, Math.min(Number(a.limit) || 30, 60)) : null;
     if (!w) fail('not_found', 'No such history session');
+    let bytes = 0;
+    const thread = [];
+    for (const m of w.messages) {
+      const size = new TextEncoder().encode(m.text).length;
+      if (thread.length && bytes + size > 2 * 1024 * 1024) break;
+      thread.push({ seq: m.seq, role: m.role, at: new Date(m.at).toISOString(), text: m.text });
+      bytes += size;
+    }
+    const nextFrom = thread.length ? thread[thread.length - 1].seq + 1 : w.from;
     return {
       title: w.session.title, project: w.session.project, source: w.session.source, summary: w.session.summary, decisionsAndOpenWork: w.items, messages: w.session.messageCount, from: w.from,
-      thread: w.messages.map((m) => ({ seq: m.seq, role: m.role, at: new Date(m.at).toISOString(), text: m.text.slice(0, 2000) })),
+      thread, nextFrom, isDone: !w.messages.length || (thread.length === w.messages.length && w.messages.length < Math.min(Number(a.limit) || 30, 60)),
     };
   },
 
@@ -1076,6 +1224,8 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   async board_image(ctx, me, a) {
     const b = await boardFor(ctx, me, a, 'edit');
     const storageId = need(a, 'storageId', 100) as Id<'_storage'>;
+    const docClaim = await ctx.db.query('docMedia').withIndex('by_storageId', (q) => q.eq('storageId', storageId)).first();
+    if (docClaim) fail('forbidden', 'That upload belongs to a document');
     let meta: { _creationTime: number; sha256: string; size: number; contentType?: string } | null = null;
     try { meta = await ctx.db.system.get('_storage', storageId); } catch { meta = null; }
     if (!meta) fail('not_found', 'No such upload. Get a link with board_upload_url and upload the image first.');
@@ -1287,23 +1437,48 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   },
 };
 
-async function docFor(ctx: Ctx, me: Doc<'members'>, a: Args) {
+export async function docFor(ctx: Ctx, me: Doc<'members'>, a: Args, options: { creating?: boolean } = {}): Promise<Doc<'docs'>> {
   const ref = need(a, 'id');
   const ac = access(ctx, me);
   const sees = async (x: Doc<'docs'>) => x.workspaceId === me.workspaceId && atLeast((await ac.at(await ac.docPlace(x))).docs, 'view');
   const id = ctx.db.normalizeId('docs', ref);
-  let d = id ? await ctx.db.get('docs', id) : null;
-  if (!d) {
-    const project = await projectFor(ctx, me, str(a, 'project'));
-    const rows = await ctx.db
-      .query('docs')
-      .withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', me.workspaceId).eq('projectId', project?._id))
-      .take(500);
-    d = (await filterAsync(rows, async (x) => !x.archived && x.title.toLowerCase() === ref.toLowerCase() && (await sees(x))))[0] ?? null;
+  const missing = () => fail('not_found', `No doc "${ref}". atlas_docs lists them.`);
+  const unresolved = () => fail('bad_request', 'Cannot resolve this title safely; use a document ID from atlas_docs_page.');
+  if (id) {
+    const doc = await ctx.db.get('docs', id);
+    if (!doc || !(await sees(doc))) return missing();
+    return doc;
   }
-  // One it cannot see is answered exactly as one that does not exist.
-  if (!d || !(await sees(d))) fail('not_found', `No doc "${ref}". atlas_docs lists them.`);
-  return d;
+  const project = await projectFor(ctx, me, str(a, 'project'));
+  const choose = async (rows: Doc<'docs'>[]) => {
+    const matches = rows.filter((doc) => doc.projectId === project?._id);
+    const visible = await filterAsync(matches, async (doc) => !doc.archived && await sees(doc));
+    if (visible.length > 1) unresolved();
+    if (visible.length === 1) return visible[0];
+    // Reads keep inaccessible titles indistinguishable from missing ones. A title
+    // write must not interpret that absence as permission to create a duplicate.
+    if (matches.length) {
+      if (options.creating) unresolved();
+      return missing();
+    }
+    return null;
+  };
+  const exact = await ctx.db
+    .query('docs')
+    .withIndex('by_workspaceId_and_title', (q) => q.eq('workspaceId', me.workspaceId).eq('title', ref))
+    .take(501);
+  if (exact.length > 500) unresolved();
+  const exactMatch = await choose(exact);
+  if (exactMatch) return exactMatch;
+  const rows = await ctx.db
+    .query('docs')
+    .withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', me.workspaceId).eq('projectId', project?._id))
+    .take(501);
+  // Case-insensitive legacy lookup has no normalized-title index. A saturated
+  // scan cannot prove absence or uniqueness, so it must never authorize creation.
+  if (rows.length > 500) unresolved();
+  const legacyMatch = await choose(rows.filter((doc) => doc.title.toLowerCase() === ref.toLowerCase()));
+  return legacyMatch ?? missing();
 }
 
 type CallArgs = { tokenHash: string; agent: string; action: string; args: unknown };
@@ -1328,7 +1503,38 @@ export async function feedMessages(ctx: QueryCtx, me: Doc<'members'>, a: { proje
   return (await ACTIONS.messages(ctx as unknown as Ctx, me, { project: a.project, since: String(a.since), limit: a.limit, max_text: a.maxText })) as Awaited<ReturnType<typeof messageOut>>[];
 }
 
-export const READ_ACTIONS = new Set(['messages', 'thread', 'issues', 'issue', 'projects', 'members', 'docs', 'doc_read', 'history_search', 'history_session', 'runs', 'boards', 'board_read', 'folders']);
+export const READ_ACTIONS = new Set(['messages', 'thread', 'issues', 'issue', 'projects', 'members', 'docs', 'doc_read', 'history_search', 'history_session', 'runs', 'boards', 'board_read', 'folders', 'knowledge_search', 'knowledge_fetch', 'docs_page', 'doc_details', 'doc_revisions', 'file_read']);
+
+// Remote OAuth calls carry the current human's grants. They never create a device/agent,
+// access private history, drive a runner, or obtain human review authority from MCP.
+const REMOTE_READ_ACTIONS = new Set(['knowledge_search', 'knowledge_fetch', 'docs_page', 'docs', 'doc_details', 'doc_revisions', 'file_read', 'projects', 'folders', 'issues', 'issue', 'boards', 'board_read']);
+const REMOTE_WRITE_ACTIONS = new Set(['doc_metadata', 'doc_move']);
+async function remoteMember(ctx: QueryCtx | MutationCtx, tokenHash: string, action: string, args: Args, edit: boolean) {
+  const { principalFor } = await import('./mcpOAuth');
+  const principal = await principalFor(ctx, tokenHash);
+  if (!principal) fail('unauthorized', 'OAuth access token is invalid or expired');
+  if (args.workspaceId !== undefined && args.workspaceId !== principal.workspaceId) fail('forbidden', 'This OAuth token belongs to another workspace');
+  if (!(edit ? REMOTE_WRITE_ACTIONS : REMOTE_READ_ACTIONS).has(action)) fail('forbidden', 'This operation is unavailable through remote MCP');
+  if (edit && principal.scope !== 'write') fail('forbidden', 'OAuth write scope is required');
+  if (action === 'doc_metadata' && args.status === 'approved') fail('forbidden', 'A person must approve knowledge in Atlas');
+  return principal.member;
+}
+export const remoteRead = internalQuery({
+  args: { tokenHash: v.string(), action: v.string(), args: v.any() }, returns: v.any(),
+  handler: async (ctx, a) => {
+    const args = knowledgeRecord(a.args);
+    const me = await remoteMember(ctx, a.tokenHash, a.action, args, false);
+    return ACTIONS[a.action](ctx as unknown as Ctx, me, args);
+  },
+});
+export const remoteCall = internalMutation({
+  args: { tokenHash: v.string(), action: v.string(), args: v.any() }, returns: v.any(),
+  handler: async (ctx, a) => {
+    const args = knowledgeRecord(a.args);
+    const me = await remoteMember(ctx, a.tokenHash, a.action, args, true);
+    return ACTIONS[a.action](ctx, me, args);
+  },
+});
 
 /** The body of `read`: null when the agent has not called before (then `call` creates it). */
 export async function handleRead(ctx: QueryCtx, { tokenHash, agent, action, args }: CallArgs) {
@@ -1368,12 +1574,13 @@ async function prepareDoc(ctx: Ctx, me: Doc<'members'>, a: Args) {
   const ref = str(a, 'id') ?? str(a, 'title', 200);
   if (!ref) fail('bad_request', 'Give a doc id or a title');
   try {
-    const d = await docFor(ctx, me, { ...a, id: ref });
+    const d = await docFor(ctx, me, { ...a, id: ref }, { creating: true });
     const ac = access(ctx, me);
     if (!atLeast((await ac.at(await ac.docPlace(d))).docs, 'edit')) fail('forbidden', 'This agent cannot edit that doc');
     return { docId: d._id, created: false };
   } catch (e) {
     if (!(e instanceof ConvexError) || (e.data as { code?: string }).code !== 'not_found') throw e;
+    if (a.id !== undefined) throw e;
     const project = await projectFor(ctx, me, str(a, 'project'), true);
     const folder = await folderFor(access(ctx, me), project, str(a, 'folder', 200));
     // A new doc is seeded with the Markdown directly; nothing to merge into.

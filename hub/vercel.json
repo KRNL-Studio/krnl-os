@@ -8,6 +8,9 @@
     "api/handler.js": { "maxDuration": 60, "memory": 1024 }
   },
   "rewrites": [
+    { "source": "/.well-known/oauth-authorization-server", "destination": "/api/handler?__path=.well-known/oauth-authorization-server" },
+    { "source": "/.well-known/oauth-protected-resource", "destination": "/api/handler?__path=.well-known/oauth-protected-resource" },
+    { "source": "/.well-known/oauth-protected-resource/api/mcp", "destination": "/api/handler?__path=.well-known/oauth-protected-resource/api/mcp" },
     { "source": "/api/:path*", "destination": "/api/handler?__path=:path*" },
     { "source": "/((?!api/).*)", "destination": "/index.html" }
   ],
@@ -16,6 +19,13 @@
     {
       "source": "/((?!assets/|api/).*)",
       "headers": [{ "key": "Set-Cookie", "value": "__vdpl=; Path=/; Max-Age=0; Secure; SameSite=Lax" }]
+    },
+    {
+      "source": "/(.*)",
+      "headers": [
+        { "key": "Content-Security-Policy", "value": "frame-ancestors 'self'" },
+        { "key": "X-Frame-Options", "value": "SAMEORIGIN" }
+      ]
     }
   ]
 }

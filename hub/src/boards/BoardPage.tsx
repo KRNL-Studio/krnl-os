@@ -1,12 +1,17 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { useAction, useMutation, useQuery } from 'convex/react';
+import { useAction, useConvex, useMutation, useQuery } from 'convex/react';
 import { Link, useNavigate, useParams } from 'react-router';
 import { Archive, MoreHorizontal, Play } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
 import { Empty, PageHeader } from '@/shell/PageHeader';
 import { useProject, useWorkspace } from '@/shell/workspace';
 import { useMentionables } from '@/chat/Composer';
@@ -15,7 +20,15 @@ import { cn } from '@/lib/utils';
 import { useIsMobile } from '@/hooks/use-mobile';
 
 type Entry = { hid: string; label: string; op: unknown; inv: unknown };
-type Msg = { atlas: 1; type: 'call' | 'tell'; id?: number; method?: string; name?: string; params?: Record<string, unknown>; value?: unknown };
+type Msg = {
+  atlas: 1;
+  type: 'call' | 'tell';
+  id?: number;
+  method?: string;
+  name?: string;
+  params?: Record<string, unknown>;
+  value?: unknown;
+};
 
 async function sha256Hex(bytes: Uint8Array) {
   const d = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes as BufferSource));
@@ -40,10 +53,13 @@ function BoardPage() {
   const { projectId, boardId } = useParams();
   const w = useWorkspace();
   const mobile = useIsMobile() || window.matchMedia('(pointer: coarse)').matches;
-  const entry = useProject(projectId)!;
+  const entry = useProject(projectId);
   const id = boardId as Id<'boards'>;
+  const backend = useConvex();
   const load = useQuery(api.boards.load, { boardId: id });
   const media = useQuery(api.boards.media, { boardId: id });
+  const [renewedMedia, setRenewedMedia] = useState<{ source: typeof media; value: typeof media }>();
+  const currentMedia = renewedMedia && renewedMedia.source === media ? renewedMedia.value : media;
   const list = useQuery(api.boards.list, { workspaceId: w.workspace._id, projectId: projectId as Id<'projects'> });
   const people = useMentionables();
   const appendOps = useMutation(api.boards.appendOps);
@@ -68,11 +84,35 @@ function BoardPage() {
   const latestBoard = useRef<string | null>(null);
   const snapTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const sentInitial = useRef(false);
-  const base = `/w/${w.workspace._id}/p/${projectId}/boards`;
+  const base = `/w/${w.workspace._id}${projectId ? `/p/${projectId}` : ''}/boards`;
 
   const push = useCallback((name: string, value: unknown) => {
     frame.current?.contentWindow?.postMessage({ atlas: 1, type: 'push', name, value }, location.origin);
   }, []);
+
+  // Media URLs expire even when the board has no new edits. Reauthorize them
+  // while this board is open, and discard replies from an old subscription.
+  useEffect(() => {
+    let active = true;
+    let request = 0;
+    const renew = async () => {
+      const sequence = ++request;
+      try {
+        const value = await backend.query(api.boards.media, { boardId: id });
+        if (active && sequence === request) setRenewedMedia({ source: media, value });
+      } catch {
+        // Keep the current board usable through transient connection errors.
+      }
+    };
+    const interval = window.setInterval(() => void renew(), 4 * 60 * 1000);
+    const onFocus = () => void renew();
+    window.addEventListener('focus', onFocus);
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+      window.removeEventListener('focus', onFocus);
+    };
+  }, [backend, id, media]);
 
   // Open at the snapshot, then follow the ops after it.
   useEffect(() => {
@@ -93,8 +133,8 @@ function BoardPage() {
     if (ready) push('boards', boardsForLinks);
   }, [ready, boardsForLinks, push]);
   useEffect(() => {
-    if (ready && media) push('media', media);
-  }, [ready, media, push]);
+    if (ready && currentMedia) push('media', currentMedia);
+  }, [ready, currentMedia, push]);
   useEffect(() => {
     if (ready && load) push('readonly', !load.canEdit || mobile);
   }, [ready, load?.canEdit, mobile]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -121,7 +161,14 @@ function BoardPage() {
       seen.current.add(o._id);
       lastSeen.current = Math.max(lastSeen.current, o._creationTime);
       pendingOwn.current.delete(o.hid);
-      fresh.push({ hid: o.hid, label: o.label, op: o.op, inv: o.inv, t: o._creationTime, by: names.get(o.by) ?? 'someone' });
+      fresh.push({
+        hid: o.hid,
+        label: o.label,
+        op: o.op,
+        inv: o.inv,
+        t: o._creationTime,
+        by: names.get(o.by) ?? 'someone',
+      });
     }
     if (fresh.length || !sentInitial.current) {
       push('ops', { entries: fresh, initial: !sentInitial.current });
@@ -144,30 +191,64 @@ function BoardPage() {
         else if (m.name === 'presenting') setPresenting(!!m.value);
         else if (m.name === 'open') navigate(`${base}/${String(m.value)}`);
         else if (m.name === 'shortcut' && m.value && typeof m.value === 'object') {
-          const key = m.value as { key?: string; code?: string; metaKey?: boolean; ctrlKey?: boolean; altKey?: boolean; shiftKey?: boolean };
+          const key = m.value as {
+            key?: string;
+            code?: string;
+            metaKey?: boolean;
+            ctrlKey?: boolean;
+            altKey?: boolean;
+            shiftKey?: boolean;
+          };
           if ((key.metaKey || key.ctrlKey) && typeof key.key === 'string') {
-            window.dispatchEvent(new KeyboardEvent('keydown', {
-              key: key.key, code: key.code, metaKey: !!key.metaKey,
-              ctrlKey: !!key.ctrlKey, altKey: !!key.altKey, shiftKey: !!key.shiftKey,
-              bubbles: true,
-            }));
+            window.dispatchEvent(
+              new KeyboardEvent('keydown', {
+                key: key.key,
+                code: key.code,
+                metaKey: !!key.metaKey,
+                ctrlKey: !!key.ctrlKey,
+                altKey: !!key.altKey,
+                shiftKey: !!key.shiftKey,
+                bubbles: true,
+              }),
+            );
           }
         }
         return;
       }
-      const reply = (value: unknown) => frame.current?.contentWindow?.postMessage({ atlas: 1, type: 'reply', id: m.id, ok: true, value }, location.origin);
-      const fail = (err: unknown) => frame.current?.contentWindow?.postMessage({ atlas: 1, type: 'reply', id: m.id, ok: false, error: errorText(err) }, location.origin);
+      const reply = (value: unknown) =>
+        frame.current?.contentWindow?.postMessage(
+          { atlas: 1, type: 'reply', id: m.id, ok: true, value },
+          location.origin,
+        );
+      const fail = (err: unknown) =>
+        frame.current?.contentWindow?.postMessage(
+          { atlas: 1, type: 'reply', id: m.id, ok: false, error: errorText(err) },
+          location.origin,
+        );
       const p = m.params ?? {};
       try {
         switch (m.method) {
           case 'hello':
-            return reply({ boardId: id, canEdit: !!load?.canEdit && !mobile, media: media ?? {}, boards: boardsForLinks });
+            return reply({
+              boardId: id,
+              canEdit: !!load?.canEdit && !mobile,
+              media: currentMedia ?? {},
+              boards: boardsForLinks,
+            });
           case 'board.read':
             return reply({ board: load?.board, history: '', name: load?.name, path: id });
           case 'ops.append': {
             const entries = (p.entries as Entry[]) ?? [];
             for (const en of entries) pendingOwn.current.add(en.hid);
-            await appendOps({ boardId: id, ops: entries.map((en) => ({ hid: en.hid, label: en.label ?? 'Change', op: JSON.stringify(en.op), inv: JSON.stringify(en.inv) })) });
+            await appendOps({
+              boardId: id,
+              ops: entries.map((en) => ({
+                hid: en.hid,
+                label: en.label ?? 'Change',
+                op: JSON.stringify(en.op),
+                inv: JSON.stringify(en.inv),
+              })),
+            });
             return reply(true);
           }
           case 'board.save':
@@ -180,7 +261,9 @@ function BoardPage() {
             await update({ boardId: id, name: String(p.name) });
             return reply(true);
           case 'media.write': {
-            const ext = String((p.ext as string | undefined) || 'png').toLowerCase().replace('jpeg', 'jpg');
+            const ext = String((p.ext as string | undefined) || 'png')
+              .toLowerCase()
+              .replace('jpeg', 'jpg');
             const bytes = Uint8Array.from(atob(String(p.data)), (c) => c.charCodeAt(0));
             const name = `${(await sha256Hex(bytes)).slice(0, 40)}.${ext}`;
             const type = ext === 'jpg' ? 'image/jpeg' : `image/${ext}`;
@@ -202,7 +285,21 @@ function BoardPage() {
     const listener = (e: MessageEvent) => void onMessage(e);
     addEventListener('message', listener);
     return () => removeEventListener('message', listener);
-  }, [id, load, media, boardsForLinks, appendOps, trySnapshot, update, uploadUrl, addMedia, linkPreview, navigate, base, mobile]);
+  }, [
+    id,
+    load,
+    currentMedia,
+    boardsForLinks,
+    appendOps,
+    trySnapshot,
+    update,
+    uploadUrl,
+    addMedia,
+    linkPreview,
+    navigate,
+    base,
+    mobile,
+  ]);
 
   // Leaving: what was typed is saved before the frame goes.
   useEffect(() => () => push('flush', null), [push]);
@@ -211,7 +308,14 @@ function BoardPage() {
     return (
       <>
         <PageHeader title="Not found" />
-        <Empty title="This board is gone, or you cannot see it" action={<Button variant="outline" render={<Link to={base} />}>Back to boards</Button>} />
+        <Empty
+          title="This board is gone, or you cannot see it"
+          action={
+            <Button variant="outline" render={<Link to={base} />}>
+              Back to boards
+            </Button>
+          }
+        />
       </>
     );
   }
@@ -222,14 +326,21 @@ function BoardPage() {
   };
 
   return (
-    <div data-presenting={presenting || undefined} className={cn('phone-board flex h-(--shell-h) flex-col', presenting && 'fixed inset-0 z-50 h-dvh bg-background')}>
+    <div
+      data-presenting={presenting || undefined}
+      className={cn('phone-board flex h-(--shell-h) flex-col', presenting && 'fixed inset-0 z-50 h-dvh bg-background')}
+    >
       {!presenting && (
         <PageHeader
           back={{ to: base, label: 'Back to boards' }}
           crumbs={
             <Link to={base} className="flex items-center gap-1.5 hover:text-foreground">
-              <span className="size-2.5 rounded-sm" style={{ background: entry.project.color }} aria-hidden />
-              {entry.project.name} · Boards
+              <span
+                className="size-2.5 rounded-sm"
+                style={{ background: entry?.project.color ?? w.workspace.color }}
+                aria-hidden
+              />
+              {entry?.project.name ?? w.workspace.name} · Boards
             </Link>
           }
           title={
@@ -238,7 +349,11 @@ function BoardPage() {
               value={name}
               readOnly={!load?.canEdit || mobile}
               onChange={(e) => setName(e.target.value)}
-              onBlur={() => name.trim() && name !== load?.name && void update({ boardId: id, name }).catch((err) => toast.error(errorText(err)))}
+              onBlur={() =>
+                name.trim() &&
+                name !== load?.name &&
+                void update({ boardId: id, name }).catch((err) => toast.error(errorText(err)))
+              }
               onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
               className="w-full min-w-0 rounded bg-transparent font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
             />
@@ -268,7 +383,11 @@ function BoardPage() {
           )}
         </PageHeader>
       )}
-      {mobile && !presenting && <p className="shrink-0 border-b px-3 py-2 text-xs text-muted-foreground">Swipe to pan · pinch to zoom · tap Present to read each card</p>}
+      {mobile && !presenting && (
+        <p className="shrink-0 border-b px-3 py-2 text-xs text-muted-foreground">
+          Swipe to pan · pinch to zoom · tap Present to read each card
+        </p>
+      )}
       {load === undefined ? (
         <p className="p-6 text-sm text-muted-foreground">Opening…</p>
       ) : (

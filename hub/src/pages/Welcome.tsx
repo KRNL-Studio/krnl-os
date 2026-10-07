@@ -37,7 +37,9 @@ export function Welcome() {
   return (
     <AuthFrame className="max-w-md">
       <div>
-        <h1 className="font-display text-[1.75rem] leading-tight font-bold tracking-[-0.03em]">Welcome{me ? `, ${me.name.split(' ')[0]}` : ''}</h1>
+        <h1 className="font-display text-[1.75rem] leading-tight font-bold tracking-[-0.03em]">
+          Welcome{me ? `, ${me.name.split(' ')[0]}` : ''}
+        </h1>
         <p className="mt-2 text-sm leading-relaxed text-muted-foreground">
           A workspace is your team's room. Projects are rooms inside it. You can invite people and agents to either.
         </p>
@@ -51,7 +53,11 @@ export function Welcome() {
             autoFocus
             aria-invalid={!!error}
           />
-          {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+          {error && (
+            <p role="alert" className="text-sm text-destructive">
+              {error}
+            </p>
+          )}
           <Button type="submit" className="!mt-4 h-9 w-full" disabled={!name.trim() || busy}>
             {busy ? 'Creating…' : 'Create workspace'}
           </Button>
@@ -62,6 +68,12 @@ export function Welcome() {
         <Button variant="outline" className="h-9 w-full" render={<Link to="/join" />}>
           I have a room code
         </Button>
+        <Link
+          to="/connections"
+          className="mt-6 block text-center text-sm text-muted-foreground underline underline-offset-4"
+        >
+          MCP connections
+        </Link>
       </div>
     </AuthFrame>
   );

@@ -1,0 +1,143 @@
+// Every download follows an attachment's current document/board ACL. A storage ID
+// alone never grants access; credential hashes are accepted only by internal calls.
+import { v } from 'convex/values';
+import { internalQuery, mutation, query } from './_generated/server';
+import type { MutationCtx, QueryCtx } from './_generated/server';
+import type { Doc, Id } from './_generated/dataModel';
+import { access, atLeast, fail, memberOf } from './lib/access';
+import { readAgentMember } from './agentApi';
+import { principalFor } from './mcpOAuth';
+
+type Ctx = MutationCtx | QueryCtx;
+export type FileCredential = { tokenHash: string; agent: string; mcp?: boolean };
+const credentialV = v.object({ tokenHash: v.string(), agent: v.string(), mcp: v.optional(v.boolean()) });
+const metadataV = v.object({ storageId: v.id('_storage'), url: v.string(), name: v.string(), size: v.number(), contentType: v.string() });
+
+export async function fileMember(ctx: Ctx, workspaceId: Id<'workspaces'>, credential?: FileCredential, edit = false): Promise<Doc<'members'>> {
+  let me: Doc<'members'> | null;
+  if (credential?.mcp) {
+    const p = await principalFor(ctx, credential.tokenHash);
+    if (!p || (edit && p.scope !== 'write')) fail('forbidden', 'This connection cannot access that file');
+    me = p.member;
+  } else if (credential) {
+    me = await readAgentMember(ctx, credential.tokenHash, credential.agent);
+  } else {
+    me = await memberOf(ctx, workspaceId);
+  }
+  if (!me || me.removed || me.workspaceId !== workspaceId) fail('forbidden', 'No access to that workspace');
+  return me;
+}
+
+export async function uploadTarget(ctx: Ctx, docId: Id<'docs'>, credential?: FileCredential) {
+  const doc = await ctx.db.get('docs', docId);
+  if (!doc || doc.archived) fail('not_found', 'No such document');
+  const me = await fileMember(ctx, doc.workspaceId, credential, true);
+  const ac = access(ctx, me);
+  if (!atLeast((await ac.at(await ac.docPlace(doc))).docs, 'edit')) fail('forbidden', 'No edit access to that document');
+  return { doc, me };
+}
+
+async function attachmentFor(ctx: Ctx, storageId: Id<'_storage'>, member?: Doc<'members'>, credential?: FileCredential) {
+  const docs = await ctx.db.query('docMedia').withIndex('by_storageId', q => q.eq('storageId', storageId)).take(2);
+  const boards = await ctx.db.query('boardMedia').withIndex('by_storageId', q => q.eq('storageId', storageId)).take(2);
+  // Ambiguous historical claims fail closed rather than widening a private file's audience.
+  if (docs.length + boards.length !== 1) return null;
+  if (docs.length) {
+    const a = docs[0]; const doc = await ctx.db.get('docs', a.docId);
+    if (!doc || doc.workspaceId !== a.workspaceId) return null;
+    const me = member ?? await fileMember(ctx, doc.workspaceId, credential);
+    if (me.removed || me.workspaceId !== doc.workspaceId) return null;
+    const ac = access(ctx, me);
+    if (!atLeast((await ac.at(await ac.docPlace(doc))).docs, 'view')) return null;
+    return { name: a.name, workspaceId: doc.workspaceId };
+  }
+  const a = boards[0]; const board = await ctx.db.get('boards', a.boardId);
+  if (!board || board.archived) return null;
+  const me = member ?? await fileMember(ctx, board.workspaceId, credential);
+  if (me.removed || me.workspaceId !== board.workspaceId) return null;
+  if (!atLeast((await access(ctx, me).at(board)).boards, 'view')) return null;
+  return { name: a.name, workspaceId: board.workspaceId };
+}
+
+export async function readFileFor(ctx: Ctx, me: Doc<'members'>, a: { storageId: Id<'_storage'> }) {
+  const attachment = await attachmentFor(ctx, a.storageId, me);
+  if (!attachment) fail('forbidden', 'No access to that file');
+  const meta = await ctx.db.system.get('_storage', a.storageId);
+  const url = meta && await ctx.storage.getUrl(a.storageId);
+  if (!meta || !url) fail('not_found', 'No such file');
+  return { storageId: a.storageId, url, name: attachment.name, size: meta.size, contentType: meta.contentType ?? 'application/octet-stream' };
+}
+
+export async function listForMember(ctx: Ctx, me: Doc<'members'>, docId: Id<'docs'>) {
+  const doc = await ctx.db.get('docs', docId);
+  if (!doc || doc.workspaceId !== me.workspaceId || me.removed) fail('forbidden', 'No access to that document');
+  const ac = access(ctx, me);
+  if (!atLeast((await ac.at(await ac.docPlace(doc))).docs, 'view')) fail('forbidden', 'No access to that document');
+  const rows = await ctx.db.query('docMedia').withIndex('by_docId', q => q.eq('docId', docId)).take(501);
+  if (rows.length > 500) fail('bad_request', 'Document attachment limit exceeded');
+  return Promise.all(rows.map(a => readFileFor(ctx, me, { storageId: a.storageId })));
+}
+
+export function attachmentName(name: string): string {
+  return Array.from(name).map(c => c.charCodeAt(0) < 32 || c.charCodeAt(0) === 127 || '/\\'.includes(c) ? '_' : c).join('').trim().slice(0, 240) || 'attachment';
+}
+
+export async function attachFile(ctx: MutationCtx, me: Doc<'members'>, a: { docId: Id<'docs'>; storageId: Id<'_storage'>; name: string }) {
+  const doc = await ctx.db.get('docs', a.docId);
+  if (!doc || doc.archived || doc.workspaceId !== me.workspaceId || me.removed) fail('forbidden', 'No access to that document');
+  const ac = access(ctx, me);
+  if (!atLeast((await ac.at(await ac.docPlace(doc))).docs, 'edit')) fail('forbidden', 'No edit access to that document');
+  const meta = await ctx.db.system.get('_storage', a.storageId);
+  if (!meta || meta.size > 100 * 1024 * 1024 || Date.now() - meta._creationTime > 60 * 60_000) fail('bad_request', 'No valid recent upload');
+  const claims = await ctx.db.query('docMedia').withIndex('by_storageId', q => q.eq('storageId', a.storageId)).take(2);
+  const boardClaim = await ctx.db.query('boardMedia').withIndex('by_storageId', q => q.eq('storageId', a.storageId)).first();
+  if (boardClaim || claims.length > 1 || (claims[0] && claims[0].docId !== doc._id)) fail('forbidden', 'This file belongs to another attachment');
+  if (claims[0]) return await readFileFor(ctx, me, { storageId: a.storageId });
+  const existing = await ctx.db.query('docMedia').withIndex('by_docId', q => q.eq('docId', doc._id)).take(500);
+  if (existing.length >= 500) fail('bad_request', 'Document has too many attachments');
+  const name = attachmentName(a.name);
+  await ctx.db.insert('docMedia', { docId: doc._id, workspaceId: me.workspaceId, storageId: a.storageId, createdBy: me._id, name, size: meta.size, contentType: meta.contentType ?? 'application/octet-stream' });
+  await ctx.db.patch('docs', doc._id, { updatedAt: Date.now(), updatedBy: me._id });
+  return await readFileFor(ctx, me, { storageId: a.storageId });
+}
+
+export const canUpload = internalQuery({
+  args: { docId: v.id('docs'), credential: v.optional(credentialV) }, returns: v.object({ workspaceId: v.id('workspaces'), memberId: v.id('members') }),
+  handler: async (ctx, a) => { const { doc, me } = await uploadTarget(ctx, a.docId, a.credential); return { workspaceId: doc.workspaceId, memberId: me._id }; },
+});
+
+/** Only the server can carry a signed caller into this read. It does not mint a new URL. */
+export const authorize = internalQuery({
+  args: { storageId: v.id('_storage'), credential: v.optional(credentialV) }, returns: v.union(v.null(), v.object({ name: v.string(), size: v.number(), contentType: v.string() })),
+  handler: async (ctx, a) => {
+    const attachment = await attachmentFor(ctx, a.storageId, undefined, a.credential);
+    if (!attachment) return null;
+    const meta = await ctx.db.system.get('_storage', a.storageId);
+    if (!meta) return null;
+    return { name: attachment.name, size: meta.size, contentType: meta.contentType ?? 'application/octet-stream' };
+  },
+});
+
+export const read = query({
+  args: { storageId: v.id('_storage') }, returns: v.union(v.null(), metadataV),
+  handler: async (ctx, a) => {
+    const attachment = await ctx.db.query('docMedia').withIndex('by_storageId', q => q.eq('storageId', a.storageId)).first();
+    const boardAttachment = !attachment && await ctx.db.query('boardMedia').withIndex('by_storageId', q => q.eq('storageId', a.storageId)).first();
+    const workspaceId = attachment?.workspaceId ?? (boardAttachment && (await ctx.db.get('boards', boardAttachment.boardId))?.workspaceId);
+    if (!workspaceId) return null;
+    const me = await memberOf(ctx, workspaceId);
+    if (!me) return null;
+    const allowed = await attachmentFor(ctx, a.storageId, me);
+    return allowed ? await readFileFor(ctx, me, a) : null;
+  },
+});
+
+export const list = query({
+  args: { docId: v.id('docs') }, returns: v.array(metadataV),
+  handler: async (ctx, a) => { const doc = await ctx.db.get('docs', a.docId); const me = doc && await memberOf(ctx, doc.workspaceId); return me ? await listForMember(ctx, me, a.docId) : []; },
+});
+
+export const attach = mutation({
+  args: { docId: v.id('docs'), storageId: v.id('_storage'), name: v.string() }, returns: metadataV,
+  handler: async (ctx, a) => { const { me } = await uploadTarget(ctx, a.docId); return attachFile(ctx, me, a); },
+});

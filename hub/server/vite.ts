@@ -17,7 +17,7 @@ export function atlasApi(): Plugin {
     apply: 'serve',
     configureServer(server) {
       server.middlewares.use((req: IncomingMessage, res: ServerResponse, next: () => void) => {
-        if (!req.url?.startsWith('/api/')) return next();
+        if (!req.url?.startsWith('/api/') && !req.url?.startsWith('/.well-known/oauth-')) return next();
         void (async () => {
         try {
           const { handle } = (await server.ssrLoadModule('/server/handler.ts')) as typeof import('./handler');

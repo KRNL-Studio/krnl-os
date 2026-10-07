@@ -1,0 +1,142 @@
+import { useCallback } from 'react';
+import { useAuth } from '@workos-inc/authkit-react';
+import { useConvex } from 'convex/react';
+import { api } from '../../convex/_generated/api';
+import type { Id } from '../../convex/_generated/dataModel';
+
+export type DocumentAttachment = {
+  storageId: Id<'_storage'>;
+  url: string;
+  name: string;
+  size: number;
+  contentType: string;
+};
+type TokenReader = () => Promise<string | null>;
+
+function fileId(url: string): Id<'_storage'> | undefined {
+  const canonical = /^atlas:\/\/file\/([a-zA-Z0-9_-]+)$/.exec(url);
+  if (canonical) return canonical[1] as Id<'_storage'>;
+  try {
+    const parsed = new URL(url, location.origin);
+    const id = parsed.searchParams.get('storageId');
+    const apiOrigin = new URL(import.meta.env.VITE_ATLAS_API_URL || location.origin).origin;
+    // Only Atlas's own signed routes are interpreted as private file references.
+    if (
+      (parsed.origin === location.origin || parsed.origin === apiOrigin) &&
+      parsed.pathname.startsWith('/api/storage/') &&
+      id
+    )
+      return id as Id<'_storage'>;
+  } catch {
+    /* External URLs remain normal editor URLs. */
+  }
+  return undefined;
+}
+
+async function request(path: string, init: RequestInit, tokenReader: TokenReader) {
+  const token = await tokenReader();
+  if (!token) throw new Error('Sign in again to upload a file.');
+  const apiBase = (import.meta.env.VITE_ATLAS_API_URL || '').replace(/\/+$/, '');
+  const response = await fetch(`${apiBase}${path}`, {
+    ...init,
+    headers: { ...init.headers, Authorization: `Bearer ${token}` },
+  });
+  if (!response.ok) {
+    let message = `Upload failed (${response.status}).`;
+    try {
+      const body = (await response.json()) as { message?: string; error?: string | { message?: string } };
+      message = body.message ?? (typeof body.error === 'string' ? body.error : body.error?.message) ?? message;
+    } catch {
+      /* Preserve the HTTP status when the response is not JSON. */
+    }
+    throw new Error(message);
+  }
+  return response;
+}
+
+export async function uploadDocumentAttachment(
+  docId: Id<'docs'>,
+  file: File,
+  getAccessToken: TokenReader,
+  options: { signal?: AbortSignal; onProgress?: (value: number) => void } = {},
+): Promise<DocumentAttachment> {
+  if (!file.size) throw new Error('Choose a file with content.');
+  if (file.size > 100 * 1024 * 1024) throw new Error('Files must be 100 MB or smaller.');
+  options.onProgress?.(0);
+  const digest = await crypto.subtle.digest('SHA-256', await file.arrayBuffer());
+  if (options.signal?.aborted) throw new DOMException('Upload cancelled', 'AbortError');
+  const sha256 = Array.from(new Uint8Array(digest), (byte) => byte.toString(16).padStart(2, '0')).join('');
+  const started = await request(
+    '/api/attachments/start',
+    {
+      method: 'POST',
+      signal: options.signal,
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        docId,
+        name: file.name,
+        size: file.size,
+        contentType: file.type || 'application/octet-stream',
+        sha256,
+      }),
+    },
+    getAccessToken,
+  );
+  const session = (await started.json()) as { uploadId: string; uploadKey: string; chunkBytes: number };
+  if (
+    !session.uploadId ||
+    !session.uploadKey ||
+    !Number.isInteger(session.chunkBytes) ||
+    session.chunkBytes < 1 ||
+    session.chunkBytes > 1024 * 1024
+  )
+    throw new Error('The upload service returned an invalid session.');
+  const root = `/api/attachments/${encodeURIComponent(session.uploadId)}`;
+  for (let offset = 0, index = 0; offset < file.size; offset += session.chunkBytes, index++) {
+    const end = Math.min(offset + session.chunkBytes, file.size);
+    await request(
+      `${root}/chunk/${index}`,
+      {
+        method: 'PUT',
+        signal: options.signal,
+        headers: { 'Content-Type': 'application/octet-stream', 'x-atlas-upload-key': session.uploadKey },
+        body: file.slice(offset, end),
+      },
+      getAccessToken,
+    );
+    options.onProgress?.(Math.round((end / file.size) * 95));
+  }
+  const finished = await request(
+    `${root}/finish`,
+    { method: 'POST', signal: options.signal, headers: { 'x-atlas-upload-key': session.uploadKey } },
+    getAccessToken,
+  );
+  const result = (await finished.json()) as DocumentAttachment;
+  if (!result.storageId || !result.url) throw new Error('The upload service returned an invalid file.');
+  options.onProgress?.(100);
+  window.dispatchEvent(new CustomEvent('atlas:attachment-uploaded', { detail: { docId } }));
+  return result;
+}
+
+export function useDocumentAttachments(docId: Id<'docs'>) {
+  const { getAccessToken } = useAuth();
+  const backend = useConvex();
+  const uploadFile = useCallback(
+    async (file: File) => {
+      const attachment = await uploadDocumentAttachment(docId, file, getAccessToken);
+      return `atlas://file/${attachment.storageId}`;
+    },
+    [docId, getAccessToken],
+  );
+  const resolveFileUrl = useCallback(
+    async (url: string) => {
+      const storageId = fileId(url);
+      if (!storageId) return url;
+      const attachment = await backend.query(api.filesAccess.read, { storageId });
+      if (!attachment) throw new Error('This file is unavailable or you no longer have access.');
+      return attachment.url;
+    },
+    [backend],
+  );
+  return { uploadFile, resolveFileUrl, getAccessToken };
+}

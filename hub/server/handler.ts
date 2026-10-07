@@ -8,9 +8,13 @@
 //   GET  /api/jobs         run scheduled functions that are due (cron)
 import { convexToJson, jsonToConvex } from 'convex/values';
 import postgres from 'postgres';
+import { createHash } from 'node:crypto';
 import { identify } from './auth';
 import { configure, depsOf, newRoot, runAction, runDueJobs, runHttp, runMutation, runQuery, writesOf, type Root } from './engine/runtime';
-import { fileStorage, handleUpload, serveFile } from './files';
+import { cleanupExpiredUploads, fileStorage, handleAttachment, handleUpload, serveFile } from './files';
+import { handleMcp, type McpTool } from './mcp';
+import { configuredMcpOrigin, mcpResource } from './mcpConfig';
+import { createTools } from '../public/agent/atlas-tools.mjs';
 import { appModules, moduleLoaders } from './modules';
 
 const SCHEMA = 'atlas';
@@ -72,9 +76,40 @@ async function runCall(root: Root, call: Call) {
 
 export type HandlerOptions = { waitUntil?: (p: Promise<unknown>) => void };
 
+/** The remote MCP catalog: the local kit's tools without its device `agent` name, plus the
+ *  search/fetch pair that ChatGPT's knowledge connectors call. Built once per instance. */
+let remoteCatalog: McpTool[] | null = null;
+function remoteTools(): McpTool[] {
+  return (remoteCatalog ??= [
+    {
+      name: 'search',
+      description: "Search the user's Atlas knowledge base (documents, chat, issues, boards). Returns result ids for fetch.",
+      inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
+      action: 'search',
+      readOnly: true,
+    },
+    {
+      name: 'fetch',
+      description: 'Read the full text of one Atlas search result by its id.',
+      inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
+      action: 'fetch',
+      readOnly: true,
+    },
+    ...createTools().map((tool) => {
+      const properties = { ...(tool.inputSchema.properties as Record<string, unknown>) };
+      delete properties.agent;
+      return { ...tool, inputSchema: { ...tool.inputSchema, properties, required: ((tool.inputSchema.required as string[]) ?? []).filter((key) => key !== 'agent') } };
+    }),
+  ]);
+}
+
 export async function handle(req: Request, opts: HandlerOptions = {}): Promise<Response> {
   const url = new URL(req.url);
-  const path = (url.searchParams.get('__path') ? `/api/${url.searchParams.get('__path')}` : url.pathname).replace(/\/+$/, '');
+  const rewritten = url.searchParams.get('__path');
+  const path = (rewritten ? `${rewritten.startsWith('.well-known/') ? '/' : '/api/'}${rewritten}` : url.pathname).replace(/\/+$/, '');
+  url.pathname = path;
+  url.searchParams.delete('__path');
+  req = new Request(url, req);
   const db = boot();
   const later: Promise<unknown>[] = [];
   const settle = () => {
@@ -83,6 +118,59 @@ export async function handle(req: Request, opts: HandlerOptions = {}): Promise<R
     if (opts.waitUntil) opts.waitUntil(all);
   };
   try {
+    if (path === '/api/mcp' || path.startsWith('/api/mcp/') || path.startsWith('/.well-known/oauth-')) {
+      let origin: string;
+      try { origin = configuredMcpOrigin(); } catch { return json({ error: 'Remote MCP is not configured' }, 503); }
+      const remote = await handleMcp(req, {
+        origin, tools: remoteTools(),
+        authenticate: async (token) => {
+          const tokenHash = createHash('sha256').update(token).digest('hex');
+          const p = await runQuery(newRoot(null), { component: '', udfPath: 'mcpOAuth:authenticate' }, { tokenHash, resource: mcpResource() });
+          return p ? { grantId: p.grantId, memberId: p.memberId, workspaceId: p.workspaceId, scope: p.scope, tokenHash } : null;
+        },
+        oauth: async (operation, args) => {
+          const root = newRoot(null);
+          const result = await runMutation(root, { component: '', udfPath: `mcpOAuth:${operation}` }, { args });
+          later.push(...root.background);
+          return result;
+        },
+        call: async (p, action, args) => {
+          const root = newRoot(null);
+          root.credential = { tokenHash: p.tokenHash, agent: '', mcp: true };
+          try {
+            if (['doc_read', 'doc_write', 'doc_restore', 'knowledge_import', 'knowledge_export'].includes(action)) {
+              return await runAction(root, { component: '', udfPath: 'knowledgeTransport:call' }, { mcpTokenHash: p.tokenHash, action, args });
+            }
+            if (['doc_metadata', 'doc_move'].includes(action)) return await runMutation(root, { component: '', udfPath: 'agentApi:remoteCall' }, { tokenHash: p.tokenHash, action, args });
+            const read = (name: string, a: Record<string, unknown>) => runQuery(root, { component: '', udfPath: 'agentApi:remoteRead' }, { tokenHash: p.tokenHash, action: name, args: a });
+            // ChatGPT's knowledge connectors expect search → {results:[{id,title,url}]} and fetch → one full result.
+            if (action === 'search') {
+              const found = await read('knowledge_search', { query: args.query, limit: 20 });
+              return { results: found.results.map((hit: { type: string; id: string; title: string; url: string; snippet: string }) => ({ id: `${hit.type}:${hit.id}`, title: hit.title, url: hit.url, text: hit.snippet })) };
+            }
+            if (action === 'fetch') {
+              const hit = await read('knowledge_fetch', { id: args.id });
+              const { id, title, text, url, ...metadata } = hit;
+              return { id, title, text, url, metadata };
+            }
+            return await read(action, args);
+          } finally { later.push(...root.background); }
+        },
+      });
+      if (remote) return remote;
+    }
+    const attachment = await handleAttachment(req, {
+      sql: db, schema: SCHEMA, secret: process.env.ATLAS_TOPIC_SECRET!,
+      authenticate: async (request) => {
+        const token = /^Bearer\s+(\S+)$/i.exec(request.headers.get('authorization') ?? '')?.[1];
+        if (!token) return null;
+        if (token.startsWith('atlas')) {
+          return { identity: null, credential: { tokenHash: createHash('sha256').update(token).digest('hex'), agent: request.headers.get('x-atlas-agent') ?? '', ...(token.startsWith('atlas_mcp_') ? { mcp: true } : {}) } };
+        }
+        try { const identity = await identify(request); return identity ? { identity } : null; } catch { return null; }
+      },
+    });
+    if (attachment) return attachment;
     if (path === '/api/rpc' && req.method === 'POST') {
       let identity;
       try {
@@ -104,10 +192,12 @@ export async function handle(req: Request, opts: HandlerOptions = {}): Promise<R
       return json({ results });
     }
     if (path === '/api/storage/upload' && req.method === 'POST') return await handleUpload(db, SCHEMA, process.env.ATLAS_TOPIC_SECRET!, req);
-    if (path.startsWith('/api/storage/') && req.method === 'GET') return await serveFile(db, SCHEMA, decodeURIComponent(path.slice('/api/storage/'.length)));
+    if (path.startsWith('/api/storage/') && req.method === 'GET') return await serveFile(db, SCHEMA, decodeURIComponent(path.slice('/api/storage/'.length)), req, process.env.ATLAS_TOPIC_SECRET ?? '');
     if (path === '/api/jobs') {
       const want = process.env.CRON_SECRET;
       if (!want || req.headers.get('authorization') !== `Bearer ${want}`) return json({ error: 'forbidden' }, 403);
+      // Upload housekeeping never holds back the scheduled functions.
+      await cleanupExpiredUploads(db, SCHEMA).catch((error) => console.error('upload cleanup failed', error));
       return json({ ran: await runDueJobs() });
     }
     if (path === '/api/health') return json({ ok: true });
@@ -119,6 +209,14 @@ export async function handle(req: Request, opts: HandlerOptions = {}): Promise<R
     if (found) {
       const root = newRoot(null);
       const body = req.method === 'GET' || req.method === 'HEAD' ? undefined : await req.text();
+      if (path === '/api/agent') {
+        const token = /^Bearer\s+(\S+)$/i.exec(req.headers.get('authorization') ?? '')?.[1];
+        if (token) {
+          let agent = '';
+          try { const parsed = JSON.parse(body ?? '{}'); if (typeof parsed.agent === 'string') agent = parsed.agent; } catch { /* HTTP route returns the validation error. */ }
+          root.credential = { tokenHash: createHash('sha256').update(token).digest('hex'), agent };
+        }
+      }
       const routed = new Request(new URL(path + url.search.replace(/[?&]__path=[^&]*/, ''), url.origin), { method: req.method, headers: req.headers, body });
       const res = await runHttp(root, found[0]._handler ?? found[0], routed);
       later.push(...root.background);

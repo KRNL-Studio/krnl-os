@@ -118,8 +118,11 @@ function device() {
 async function runOnce(d: ReturnType<typeof device>, url: string, env: Record<string, string> = {}) {
   const config = path.join(d.kit, 'agent.json');
   fs.writeFileSync(config, JSON.stringify({ url, key: DEVICE_KEY, device: 'testbox', agents: { claude: { preset: 'claude' }, codex: { preset: 'codex' } }, dirs: { default: d.work } }), { mode: 0o600 });
+  // The fake CLIs write under the fixture's home. Do not inherit the hosting
+  // agent's custom CLI directories and accidentally inspect its real sessions.
+  const inherited = Object.fromEntries(Object.entries(process.env).filter(([name]) => !['CODEX_HOME', 'CLAUDE_CONFIG_DIR'].includes(name)));
   const p = spawn(process.execPath, [path.join(d.kit, 'atlas-runner.mjs'), '--once', '--config', config], {
-    env: { ...process.env, HOME: d.dir, PATH: `${d.bin}${path.delimiter}${process.env.PATH}`, FAKE_LOG: d.log, ATLAS_RUNNER_TAIL_MS: '40', ATLAS_RUNNER_IDLE_MS: '200', ...env },
+    env: { ...inherited, HOME: d.dir, PATH: `${d.bin}${path.delimiter}${process.env.PATH}`, FAKE_LOG: d.log, ATLAS_RUNNER_TAIL_MS: '40', ATLAS_RUNNER_IDLE_MS: '200', ...env },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
   let log = '';

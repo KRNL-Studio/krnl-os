@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { Link, useSearchParams } from 'react-router';
 import { formatDistanceToNowStrict } from 'date-fns';
@@ -8,7 +8,12 @@ import type { FunctionReturnType } from 'convex/server';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
 import { Badge } from '@/components/ui/badge';
 import { Empty, PageHeader } from '@/shell/PageHeader';
 import { Avatar } from '@/shell/Avatar';
@@ -22,6 +27,8 @@ import { NewAgent } from './NewAgent';
 import { DeviceRunLimits } from './DeviceRunLimits';
 import { useQuotaClock, useRunAvailability } from './useRunAvailability';
 
+const McpConnections = lazy(() => import('./ConnectMcp').then((m) => ({ default: m.McpConnections })));
+
 type Member = FunctionReturnType<typeof api.members.list>[number];
 type Run = FunctionReturnType<typeof api.runs.list>[number];
 
@@ -32,7 +39,15 @@ const UPDATE_WAIT_MS = 10 * 60_000;
 export function agentState(m: Member, now: number) {
   const s = m.status;
   const online = !!s && now - s.lastSeen < ONLINE_MS;
-  return { label: online ? (s.doing || 'online') : s ? `seen ${formatDistanceToNowStrict(s.lastSeen, { addSuffix: true })}` : 'never connected', online, summonable: !!s?.runner };
+  return {
+    label: online
+      ? s.doing || 'online'
+      : s
+        ? `seen ${formatDistanceToNowStrict(s.lastSeen, { addSuffix: true })}`
+        : 'never connected',
+    online,
+    summonable: !!s?.runner,
+  };
 }
 
 export function AgentsPage() {
@@ -57,17 +72,50 @@ export function AgentsPage() {
     <>
       <PageHeader title="Agents">
         {isAdmin(w) && (
-          <Button variant="outline" size="sm" aria-haspopup="dialog" onClick={() => setConnect(true)} aria-label="Connect a device">
+          <Button
+            variant="outline"
+            size="sm"
+            aria-haspopup="dialog"
+            onClick={() => setConnect(true)}
+            aria-label="Connect a device"
+          >
             <Laptop /> <span className="max-md:sr-only">Connect a device</span>
           </Button>
         )}
         {canUse && (
           <>
-            <Button variant="outline" size="sm" aria-haspopup="dialog" onClick={() => setCreating(true)} aria-label="New agent">
+            <Button
+              variant="outline"
+              size="sm"
+              aria-haspopup="dialog"
+              onClick={() => setCreating(true)}
+              aria-label="New agent"
+            >
               <Plus /> <span className="max-md:sr-only">New agent</span>
             </Button>
-            <Button size="sm" aria-label="Start a run" aria-haspopup="dialog" onClick={() => setSummon('pick')} disabled={!agents.some((m) => agentState(m, now).summonable && availability?.find((a) => a.agentId === m.member._id)?.access.allowed)} title={availability?.some((a) => a.access.allowed) ? 'Start a run' : availability?.[0]?.access.reason ?? 'Checking run access'}>
-              <Play /><span data-mobile-hide>Start a run</span><span data-mobile-only className="hidden">Run</span>
+            <Button
+              size="sm"
+              aria-label="Start a run"
+              aria-haspopup="dialog"
+              onClick={() => setSummon('pick')}
+              disabled={
+                !agents.some(
+                  (m) =>
+                    agentState(m, now).summonable &&
+                    availability?.find((a) => a.agentId === m.member._id)?.access.allowed,
+                )
+              }
+              title={
+                availability?.some((a) => a.access.allowed)
+                  ? 'Start a run'
+                  : (availability?.[0]?.access.reason ?? 'Checking run access')
+              }
+            >
+              <Play />
+              <span data-mobile-hide>Start a run</span>
+              <span data-mobile-only className="hidden">
+                Run
+              </span>
             </Button>
           </>
         )}
@@ -79,7 +127,8 @@ export function AgentsPage() {
             <div className="rounded-xl bg-card p-4 text-sm shadow-raised">
               <p className="font-medium">No agents yet</p>
               <p className="mt-1 text-muted-foreground">
-                Connect a device and its Claude Code and Codex join here, running on your own subscription. Then make named agents with standing instructions that run through them.
+                Connect a device and its Claude Code and Codex join here, running on your own subscription. Then make
+                named agents with standing instructions that run through them.
               </p>
             </div>
           ) : (
@@ -92,8 +141,12 @@ export function AgentsPage() {
                     <span className="relative">
                       <Avatar name={m.member.name} agent size={30} />
                       <span
-                        className={cn('absolute -right-0.5 -bottom-0.5 size-2.5 rounded-full ring-2 ring-background', st.online ? 'bg-emerald-500' : 'bg-muted-foreground/40')}
-                        role="img" aria-label={st.online ? 'online' : 'offline'}
+                        className={cn(
+                          'absolute -right-0.5 -bottom-0.5 size-2.5 rounded-full ring-2 ring-background',
+                          st.online ? 'bg-emerald-500' : 'bg-muted-foreground/40',
+                        )}
+                        role="img"
+                        aria-label={st.online ? 'online' : 'offline'}
                       />
                     </span>
                     <span className="min-w-0 flex-1">
@@ -104,11 +157,25 @@ export function AgentsPage() {
                           ? ` · runs as ${agents.find((h) => h.member._id === m.member.agent!.hostId)?.member.name ?? 'a removed agent'}`
                           : m.status?.runner && ' · can be started'}
                       </span>
-                      {st.summonable && access?.reason && <span className="mt-1 block text-xs text-muted-foreground">{access.reason}</span>}
+                      {st.summonable && access?.reason && (
+                        <span className="mt-1 block text-xs text-muted-foreground">{access.reason}</span>
+                      )}
                     </span>
                     {canUse && st.summonable && (
-                      <Button className="phone-agent-run" variant="ghost" size="icon-sm" aria-label={`Start a run with ${m.member.name}`} title={access?.reason ?? 'Start a run'} disabled={!access?.allowed} aria-haspopup="dialog" onClick={() => setSummon(m.member._id)}>
-                        <Play /><span data-mobile-only className="hidden">Run</span>
+                      <Button
+                        className="phone-agent-run"
+                        variant="ghost"
+                        size="icon-sm"
+                        aria-label={`Start a run with ${m.member.name}`}
+                        title={access?.reason ?? 'Start a run'}
+                        disabled={!access?.allowed}
+                        aria-haspopup="dialog"
+                        onClick={() => setSummon(m.member._id)}
+                      >
+                        <Play />
+                        <span data-mobile-only className="hidden">
+                          Run
+                        </span>
                       </Button>
                     )}
                   </li>
@@ -117,7 +184,9 @@ export function AgentsPage() {
             </ul>
           )}
           <p className="mt-3 text-xs text-muted-foreground">
-            Mention an agent in chat or assign it an issue to hand it work. It starts on its device when that device's runner is on. Only orchestrator sessions keep a board watcher running; other agents finish and wait to be summoned.
+            Mention an agent in chat or assign it an issue to hand it work. It starts on its device when that device's
+            runner is on. Only orchestrator sessions keep a board watcher running; other agents finish and wait to be
+            summoned.
           </p>
           {(devices.length > 0 || !!policies?.length) && (
             <>
@@ -125,18 +194,30 @@ export function AgentsPage() {
               <ul className="animate-rise divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised">
                 {devices.map((d) => {
                   const policy = policies?.find((p) => p.keyId === d.keyId);
-                  return <li key={d.keyId}>
-                    <DeviceRow device={d} latest={latestKit} now={now} canUpdate={isAdmin(w) || policy?.ownerId === w.me._id} />
-                    {policy && <DeviceRunLimits device={policy} members={members ?? []} />}
-                  </li>;
+                  return (
+                    <li key={d.keyId}>
+                      <DeviceRow
+                        device={d}
+                        latest={latestKit}
+                        now={now}
+                        canUpdate={isAdmin(w) || policy?.ownerId === w.me._id}
+                      />
+                      {policy && <DeviceRunLimits device={policy} members={members ?? []} />}
+                    </li>
+                  );
                 })}
-                {policies?.filter((p) => !devices.some((d) => d.keyId === p.keyId)).map((policy) => <li key={policy.keyId}>
-                  <p className="px-3 py-2.5 text-sm font-medium">{policy.label}</p>
-                  <DeviceRunLimits device={policy} members={members ?? []} />
-                </li>)}
+                {policies
+                  ?.filter((p) => !devices.some((d) => d.keyId === p.keyId))
+                  .map((policy) => (
+                    <li key={policy.keyId}>
+                      <p className="px-3 py-2.5 text-sm font-medium">{policy.label}</p>
+                      <DeviceRunLimits device={policy} members={members ?? []} />
+                    </li>
+                  ))}
               </ul>
               <p className="mt-3 text-xs text-muted-foreground">
-                Each device's runner keeps its agent kit up to date by itself, between runs. Update asks it to do so now.
+                Each device's runner keeps its agent kit up to date by itself, between runs. Update asks it to do so
+                now.
               </p>
             </>
           )}
@@ -145,19 +226,34 @@ export function AgentsPage() {
         <section className="min-w-0" aria-label="Runs">
           <h2 className="mb-2 text-sm font-semibold">Runs</h2>
           {runs && !runs.length ? (
-            <Empty title="No runs yet">Every time an agent is started, by you, a mention or another agent, it shows up here live.</Empty>
+            <Empty title="No runs yet">
+              Every time an agent is started, by you, a mention or another agent, it shows up here live.
+            </Empty>
           ) : (
             <ul className="space-y-2">
-              {runs?.map((r) => <RunRow key={r.run._id} r={r} open={r.run._id === focusRun} canUse={canUse} />)}
+              {runs?.map((r) => (
+                <RunRow key={r.run._id} r={r} open={r.run._id === focusRun} canUse={canUse} />
+              ))}
             </ul>
           )}
         </section>
+        <div className="border-t pt-6 lg:col-span-2">
+          <Suspense fallback={<p className="text-sm text-muted-foreground">Loading MCP connections…</p>}>
+            <McpConnections workspaceId={w.workspace._id} />
+          </Suspense>
+        </div>
       </div>
-      {summon && (
-        <SummonDialog agentId={summon === 'pick' ? undefined : summon} onClose={() => setSummon(null)} />
-      )}
+      {summon && <SummonDialog agentId={summon === 'pick' ? undefined : summon} onClose={() => setSummon(null)} />}
       {connect && <ConnectDevice onClose={() => setConnect(false)} />}
-      {creating && <NewAgent onClose={() => setCreating(false)} onConnect={() => { setCreating(false); setConnect(true); }} />}
+      {creating && (
+        <NewAgent
+          onClose={() => setCreating(false)}
+          onConnect={() => {
+            setCreating(false);
+            setConnect(true);
+          }}
+        />
+      )}
     </>
   );
 }
@@ -200,7 +296,17 @@ const UPDATE_SH = 'curl -fsSL https://atlas.krnl.studio/agent/update.sh | sh';
 const UPDATE_PS1 = '& ([scriptblock]::Create((irm https://atlas.krnl.studio/agent/setup.ps1))) -Update';
 const Command = ({ text }: { text: string }) => <code className="font-mono break-all text-foreground">{text}</code>;
 
-function DeviceRow({ device, latest, now, canUpdate }: { device: Device; latest: string | null; now: number; canUpdate: boolean }) {
+function DeviceRow({
+  device,
+  latest,
+  now,
+  canUpdate,
+}: {
+  device: Device;
+  latest: string | null;
+  now: number;
+  canUpdate: boolean;
+}) {
   const request = useMutation(api.agents.requestKitUpdate);
   const { status: s } = device;
   const online = now - s.lastSeen < ONLINE_MS;
@@ -219,14 +325,35 @@ function DeviceRow({ device, latest, now, canUpdate }: { device: Device; latest:
           </span>
         ) : (
           <span className="block text-xs text-muted-foreground">
-            Kit too old to update itself: {s.platform === 'win32' ? <>in PowerShell, run <Command text={UPDATE_PS1} /> once</> : <>run <Command text={UPDATE_SH} /> once</>}
+            Kit too old to update itself:{' '}
+            {s.platform === 'win32' ? (
+              <>
+                in PowerShell, run <Command text={UPDATE_PS1} /> once
+              </>
+            ) : (
+              <>
+                run <Command text={UPDATE_SH} /> once
+              </>
+            )}
             {/* Runners this old do not say which platform they are on, so name both. */}
-            {!s.platform && <> (on Windows, in PowerShell: <Command text={UPDATE_PS1} />)</>}
+            {!s.platform && (
+              <>
+                {' '}
+                (on Windows, in PowerShell: <Command text={UPDATE_PS1} />)
+              </>
+            )}
           </span>
         )}
       </span>
       {canUpdate && behind && (online || updating) && (
-        <Button className="phone-agent-run" variant="outline" size="sm" onClick={update} disabled={updating} aria-label={updating ? `Updating ${device.name}` : `Update ${device.name}`}>
+        <Button
+          className="phone-agent-run"
+          variant="outline"
+          size="sm"
+          onClick={update}
+          disabled={updating}
+          aria-label={updating ? `Updating ${device.name}` : `Update ${device.name}`}
+        >
           <RefreshCw className={cn(updating && 'animate-spin')} /> {updating ? 'Updating…' : 'Update'}
         </Button>
       )}
@@ -252,8 +379,16 @@ function Chain({ r }: { r: Run }) {
   return (
     <>
       Handed off by {r.requestedBy}
-      {run.parentRunId && <> from <Link className="font-medium text-primary hover:underline" to={{ search: `?run=${run.parentRunId}` }}>its run</Link></>}
-      {' '}· hand-off {run.depth} of {MAX_HANDOFFS}
+      {run.parentRunId && (
+        <>
+          {' '}
+          from{' '}
+          <Link className="font-medium text-primary hover:underline" to={{ search: `?run=${run.parentRunId}` }}>
+            its run
+          </Link>
+        </>
+      )}{' '}
+      · hand-off {run.depth} of {MAX_HANDOFFS}
     </>
   );
 }
@@ -267,19 +402,35 @@ function RunRow({ r, open, canUse }: { r: Run; open: boolean; canUse: boolean })
   const ask = run.prompt.split('\n\n').slice(1).join('\n\n').trim() || run.prompt;
   const stop = () => void cancel({ runId: run._id }).catch((e) => toast.error(errorText(e)));
   return (
-    <li className={cn('agent-run-row animate-rise overflow-hidden rounded-xl bg-card shadow-raised', open && 'ring-2 ring-primary/40')}>
+    <li
+      className={cn(
+        'agent-run-row animate-rise overflow-hidden rounded-xl bg-card shadow-raised',
+        open && 'ring-2 ring-primary/40',
+      )}
+    >
       {mobile ? (
         <div className="flex items-center gap-2 px-3 py-2">
           <Avatar name={r.agent.name} agent size={26} />
           <div className="min-w-0 flex-1">
             <p className="phone-list-title">{ask}</p>
-            <p className="mt-0.5 truncate text-xs text-muted-foreground"><span className="font-medium text-foreground">{r.agent.name}</span> · {run.status} · {formatDistanceToNowStrict(run._creationTime, { addSuffix: true })}</p>
+            <p className="mt-0.5 truncate text-xs text-muted-foreground">
+              <span className="font-medium text-foreground">{r.agent.name}</span> · {run.status} ·{' '}
+              {formatDistanceToNowStrict(run._creationTime, { addSuffix: true })}
+            </p>
           </div>
           <DropdownMenu>
-            <DropdownMenuTrigger render={<Button variant="ghost" size="icon-sm" aria-label={`Run actions: ${ask}`} />}><MoreHorizontal /></DropdownMenuTrigger>
+            <DropdownMenuTrigger render={<Button variant="ghost" size="icon-sm" aria-label={`Run actions: ${ask}`} />}>
+              <MoreHorizontal />
+            </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
-              <DropdownMenuItem onClick={() => setExpanded((e) => !e)}>{expanded ? 'Hide details' : run.tail ? 'Show output' : 'Show details'}</DropdownMenuItem>
-              {canUse && live && <DropdownMenuItem onClick={stop}><Square /> Stop run</DropdownMenuItem>}
+              <DropdownMenuItem onClick={() => setExpanded((e) => !e)}>
+                {expanded ? 'Hide details' : run.tail ? 'Show output' : 'Show details'}
+              </DropdownMenuItem>
+              {canUse && live && (
+                <DropdownMenuItem onClick={stop}>
+                  <Square /> Stop run
+                </DropdownMenuItem>
+              )}
             </DropdownMenuContent>
           </DropdownMenu>
         </div>
@@ -290,20 +441,37 @@ function RunRow({ r, open, canUse }: { r: Run; open: boolean; canUse: boolean })
             <div className="flex flex-wrap items-center gap-2 text-sm">
               <span className="font-medium">{r.agent.name}</span>
               <Badge className={cn('h-5 border-0 capitalize', RUN_STYLE[run.status])}>
-                {run.status === 'running' && <span className="size-1.5 animate-pulse rounded-full bg-current" aria-hidden />}
+                {run.status === 'running' && (
+                  <span className="size-1.5 animate-pulse rounded-full bg-current" aria-hidden />
+                )}
                 {run.status}
               </Badge>
               <span className="text-xs text-muted-foreground">
-                {run.device ? <><Terminal className="inline size-3" aria-hidden /> {run.device}</> : (run.status === 'queued' && run.waiting) || 'waiting for its device'} ·{' '}
-                {r.requestedBy} · {formatDistanceToNowStrict(run._creationTime, { addSuffix: true })}
+                {run.device ? (
+                  <>
+                    <Terminal className="inline size-3" aria-hidden /> {run.device}
+                  </>
+                ) : (
+                  (run.status === 'queued' && run.waiting) || 'waiting for its device'
+                )}{' '}
+                · {r.requestedBy} · {formatDistanceToNowStrict(run._creationTime, { addSuffix: true })}
                 {r.resumed && ' · continues its conversation'}
                 {run.exit !== undefined && ` · exit ${run.exit}`}
               </span>
             </div>
             <p className="mt-1 line-clamp-2 text-sm text-muted-foreground">{ask}</p>
-            {!!run.depth && <p className="mt-1 text-xs text-muted-foreground"><Chain r={r} /></p>}
+            {!!run.depth && (
+              <p className="mt-1 text-xs text-muted-foreground">
+                <Chain r={r} />
+              </p>
+            )}
             {run.tail && (
-              <button type="button" className="mt-1 text-xs font-medium text-primary hover:underline" onClick={() => setExpanded((e) => !e)} aria-expanded={expanded}>
+              <button
+                type="button"
+                className="mt-1 text-xs font-medium text-primary hover:underline"
+                onClick={() => setExpanded((e) => !e)}
+                aria-expanded={expanded}
+              >
                 {expanded ? 'Hide output' : 'Show output'}
               </button>
             )}
@@ -317,9 +485,24 @@ function RunRow({ r, open, canUse }: { r: Run; open: boolean; canUse: boolean })
       )}
       {expanded && (run.tail || mobile) && (
         <div className="border-t">
-          {mobile && <p className="px-3 pt-2 text-xs text-muted-foreground">{run.device ?? ((run.status === 'queued' && run.waiting) || 'Waiting for its device')} · Requested by {r.requestedBy}{r.resumed && ' · continues its conversation'}{run.exit !== undefined && ` · exit ${run.exit}`}</p>}
-          {mobile && !!run.depth && <p className="px-3 pt-1 text-xs text-muted-foreground"><Chain r={r} /></p>}
-          {run.tail && <pre className="max-h-72 overflow-auto bg-muted/50 p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap">{run.tail}</pre>}
+          {mobile && (
+            <p className="px-3 pt-2 text-xs text-muted-foreground">
+              {run.device ?? ((run.status === 'queued' && run.waiting) || 'Waiting for its device')} · Requested by{' '}
+              {r.requestedBy}
+              {r.resumed && ' · continues its conversation'}
+              {run.exit !== undefined && ` · exit ${run.exit}`}
+            </p>
+          )}
+          {mobile && !!run.depth && (
+            <p className="px-3 pt-1 text-xs text-muted-foreground">
+              <Chain r={r} />
+            </p>
+          )}
+          {run.tail && (
+            <pre className="max-h-72 overflow-auto bg-muted/50 p-3 font-mono text-xs leading-relaxed whitespace-pre-wrap">
+              {run.tail}
+            </pre>
+          )}
         </div>
       )}
     </li>

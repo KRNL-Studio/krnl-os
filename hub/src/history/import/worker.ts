@@ -17,7 +17,8 @@ export type FromWorker =
   | { type: 'error'; message: string };
 
 const BATCH_MESSAGES = 400;
-const BATCH_CHARS = 1_000_000;
+const BATCH_BYTES = 2 * 1024 * 1024; // Serialized UTF-8 JSON, below the API body limit
+const encodedBytes = (value: unknown) => new TextEncoder().encode(JSON.stringify(value)).byteLength;
 
 let cancelled = false;
 let nextId = 1;
@@ -45,13 +46,13 @@ async function scan(file: File, known: Known) {
 async function send(file: File, known: Known) {
   let batch: Session[] = [];
   let msgs = 0;
-  let chars = 0;
+  let bytes = 2; // outer array brackets
   let sentMessages = 0;
   let sentConversations = 0;
   const flush = async () => {
     if (!batch.length) return;
     const sending = batch;
-    batch = []; msgs = 0; chars = 0;
+    batch = []; msgs = 0; bytes = 2;
     // The server answers with how many messages it now holds of each; anything short of what we sent is sent again.
     for (let attempt = 0; attempt < 3 && sending.length; attempt++) {
       const counts = await call(sending);
@@ -62,7 +63,7 @@ async function send(file: File, known: Known) {
         const held = byId.get(s.id) ?? 0;
         const end = s.from + s.messages.length;
         if (held >= end) { sentMessages += s.messages.length; sending.splice(i, 1); continue; }
-        if (held > s.from) { s.messages = s.messages.slice(held - s.from); s.from = held; }
+        if (held > s.from) { sentMessages += held - s.from; s.messages = s.messages.slice(held - s.from); s.from = held; }
       }
     }
     if (sending.length) throw new Error('The server did not accept some messages. Run the import again to resume.');
@@ -73,15 +74,19 @@ async function send(file: File, known: Known) {
     const have = known[key(c)] ?? 0;
     if (have >= c.messages.length) return;
     sentConversations++;
-    // A long conversation goes in slices so no call is too big.
+    // Count actual JSON bytes, including escapes and metadata. A valid large
+    // message can occupy its own batch; an impossible one fails instead of
+    // endlessly flushing an empty batch.
+    let session: Session | undefined;
     for (let i = have; i < c.messages.length; ) {
-      const slice: Conversation['messages'] = [];
-      let n = 0;
-      while (i < c.messages.length && slice.length < BATCH_MESSAGES - msgs && n + c.messages[i].text.length < BATCH_CHARS - chars) { n += c.messages[i].text.length; slice.push(c.messages[i++]); }
-      if (!slice.length) { await flush(); continue; }
-      batch.push({ source: c.source, id: c.id, title: c.title, project: c.project, startedAt: c.startedAt, from: i - slice.length, messages: slice });
-      msgs += slice.length; chars += n;
-      if (msgs >= BATCH_MESSAGES || chars >= BATCH_CHARS) await flush();
+      const nextSession: Session = session ?? { source: c.source, id: c.id, title: c.title, project: c.project, startedAt: c.startedAt, from: i, messages: [] };
+      const needed = encodedBytes(c.messages[i]) + (session ? 1 : encodedBytes(nextSession) + (batch.length ? 1 : 0));
+      if (msgs >= BATCH_MESSAGES || bytes + needed > BATCH_BYTES) {
+        if (!batch.length) throw new Error('A serialized history message exceeds the upload limit; split it before importing');
+        await flush(); session = undefined; continue;
+      }
+      if (!session) { session = nextSession; batch.push(session); }
+      session.messages.push(c.messages[i++]); msgs++; bytes += needed;
     }
   }, (frac) => post({ type: 'progress', frac }));
   await flush();

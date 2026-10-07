@@ -1,0 +1,72 @@
+# Atlas remote MCP and browser page tools
+
+Add `https://YOUR_ATLAS_ORIGIN/api/mcp` as a remote MCP server in a client that supports Streamable HTTP and OAuth with dynamic client registration. Atlas opens its existing WorkOS sign-in and then asks you to choose a workspace and approve access. Read access is the default. A client requesting write access lets you choose read access or read and edit access.
+
+## Connect an assistant
+
+Use the server URL `https://YOUR_ATLAS_ORIGIN/api/mcp` (for KRNL, `https://atlas.krnl.studio/api/mcp`). Each assistant opens Atlas's consent page once; choose the workspace and read or edit access, then **Allow**.
+
+- **claude.ai / Claude Desktop:** Settings → Connectors → Add custom connector → paste the URL → Connect.
+- **ChatGPT:** Settings → Connectors (or Apps) → Create / Add custom connector → paste the URL, OAuth → Connect. ChatGPT's search and deep research use the `search` and `fetch` tools.
+- **Grok:** grok.com/connectors → New Connector → Custom → paste the URL → Connect.
+- **Claude Code:** `claude mcp add --transport http atlas-cloud https://YOUR_ATLAS_ORIGIN/api/mcp`, then `/mcp` to sign in. On a device with the Atlas kit, the local `atlas` server is already set up and also has chat, issues and private history.
+
+At connection time Atlas tells the assistant to search Atlas before answering questions about the user's work, cite what it uses, prefer approved documents, and (with edit access) record durable knowledge back.
+
+Manage your own connections from **Agents → Cloud MCP connections** or **Account menu → MCP connections**, including after workspace access is removed. Revoking a connection invalidates its access and refresh tokens immediately. Older connections remain available through **Load older connections**.
+
+## Access and available tools
+
+Each authorization is bound to one workspace and the consenting human. Every read and final write checks that the human still belongs to that workspace and has access to the relevant project, folder and resource. OAuth scope cannot add permissions the human lacks. A write grant includes reads.
+
+The cloud catalog includes `search` and `fetch` (the pair ChatGPT's knowledge connectors call: `search` returns `{results: [{id, title, url, text}]}` and `fetch` takes one result id and returns its full text); ranked knowledge search and fetch; paginated page discovery; document reading, details, writing, metadata, moving, revision listing and restoration; knowledge import/export; readable file access; and project, folder, issue and board reading. Write tools appear only for write grants. Private agent history, runner controls, summons, chat mutations, issue/board mutations and local-path image uploads are excluded.
+
+Document replacements carry an expected revision or editor version. Conflicts require a fresh read and a reviewed replacement, rather than silently overwriting concurrent work.
+
+## Deployment configuration
+
+Set `ATLAS_PUBLIC_URL` to Atlas's canonical HTTPS origin, for example `https://atlas.example.com`. It must contain no credentials, path, query or fragment. This setting determines the OAuth issuer and the exact resource URI `https://atlas.example.com/api/mcp`. Request host headers, redirect parameters and browser-provided origins cannot change the issuer or audience.
+
+For local development only, omit `ATLAS_PUBLIC_URL` and explicitly set `ATLAS_MCP_DEV_ORIGIN`, for example `http://127.0.0.1:5173`. Only exact loopback hosts are accepted, and this override is disabled when `VERCEL` is set. Bind a development server to loopback.
+
+The frontend's `VITE_ATLAS_API_URL`, when used, should name the same canonical API origin. Atlas's existing WorkOS browser configuration handles sign-in; MCP uses separately issued Atlas tokens.
+
+## HTTP protocol support
+
+The endpoint supports MCP `2026-07-28` and legacy Streamable HTTP revisions `2025-11-25`, `2025-06-18` and `2025-03-26`. Modern requests use per-request `_meta` with protocol version and client capabilities, matching `MCP-Protocol-Version` and `Mcp-Method` headers, plus `Mcp-Name` on tool calls. Responses include `resultType`, and `server/discover` reports supported versions. Header mismatches are rejected before tools execute. See the [current Streamable HTTP binding](https://modelcontextprotocol.io/specification/2026-07-28/basic/transports/streamable-http), [base metadata requirements](https://modelcontextprotocol.io/specification/2026-07-28/basic), and [discovery specification](https://modelcontextprotocol.io/specification/2026-07-28/server/discover).
+
+Legacy clients initialize with their supported revision and send subsequent requests with that protocol header; a missing header defaults to `2025-03-26`. The server returns JSON responses, creates no MCP sessions, and returns `405` for authenticated GET/DELETE requests. It does not implement the deprecated `2024-11-05` HTTP+SSE transport. See [legacy transport requirements](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) and the [current compatibility rules](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning).
+
+All MCP requests require a bearer access token. POST requests send JSON and receive JSON; an `Accept` header that rules out `application/json` receives `406` (one that also lists `text/event-stream`, or none at all, is served). An invalid supplied `Origin` receives `403`. A read token attempting a known write tool receives `403` with an `insufficient_scope` challenge. MCP request bodies are capped at 256 KiB; registration and token bodies at 16 KiB. JSON-RPC batches are unsupported. Legacy notifications receive empty `202` responses and never execute a tool.
+
+## OAuth endpoints and credentials
+
+| Endpoint                                        | Purpose                                                                        |
+| ----------------------------------------------- | ------------------------------------------------------------------------------ |
+| `/.well-known/oauth-protected-resource/api/mcp` | Resource metadata; also available at the root well-known path                  |
+| `/.well-known/oauth-authorization-server`       | Issuer metadata, endpoints, scopes and PKCE capability                         |
+| `/api/mcp/register`                             | JSON dynamic registration for public clients; successful requests return `201` |
+| `/api/mcp/authorize`                            | Opens Atlas sign-in and explicit workspace consent                             |
+| `/api/mcp/token`                                | Form-encoded authorization-code exchange and refresh rotation                  |
+
+Every client is public: registration answers `token_endpoint_auth_method: none` whatever method was requested, and PKCE `S256` is required. Redirects must match a registered URI exactly and use HTTPS or explicit loopback HTTP. A `resource` parameter, when sent, must name this endpoint (a trailing slash is accepted); when omitted it defaults to it. Scopes other than `read` and `write` (such as `offline_access` or `openid`) are ignored; every grant carries a refresh token. Callback responses preserve the client's state and identify the canonical issuer with `iss`. See the [current MCP authorization specification](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization) and [dynamic registration standard](https://datatracker.ietf.org/doc/html/rfc7591).
+
+This implementation uses dynamic registration, a compatibility mechanism in current MCP. Client ID Metadata Documents, confidential-client authentication, arbitrary metadata URL fetching and the implicit grant are unsupported. Clients that require metadata-document registration must also support the advertised dynamic registration fallback.
+
+Authorization codes expire after two minutes and can be exchanged once. Access tokens expire after 15 minutes. Refresh tokens expire after 30 days and rotate on use; replay revokes the entire authorization, including newly issued tokens. Valid authorization-code replay also revokes the authorization. Secrets are stored only as SHA-256 hashes. Token endpoints reject duplicate form parameters and apply database-backed rate limits. No WorkOS/provider token is copied into the MCP client.
+
+## Browser tools
+
+On a signed-in workspace page, Atlas detects the experimental WebMCP API and registers search, open, read and propose-edit tools. An edit tool displays the current and proposed Markdown; **Apply replacement** performs the write after review, while **Discard** leaves the document untouched. Search and reads use the signed-in human's current access. Workspace changes unregister the tools and discard pending proposals.
+
+The implementation detects the current `document.modelContext` API and the older `navigator.modelContext` experiment. It installs no polyfill and works normally when the API is absent. WebMCP remains a community draft, so browser support varies. See the [WebMCP draft](https://webmachinelearning.github.io/webmcp/).
+
+## Local validation
+
+Run from `hub/` against the disposable local Postgres described in `hub/AGENTS.md`:
+
+```sh
+npx vitest run server/mcp.test.ts server/mcpIntegration.test.ts convex/mcpOAuth.test.ts tests/web-mcp.test.ts
+```
+
+The focused suite checks modern/legacy framing, header mismatch, discovery, origin rejection, body limits, cloud-tool filtering, scope, PKCE, resource/callback/client binding, code expiry and reuse, refresh rotation and replay, current membership, cross-user revocation, and browser proposal cleanup. The full HTTP test also checks folder/workspace isolation, live permission changes, edit conflicts, and revocation through the actual handler and engine. It uses synthetic credentials and isolated schemas in a local test database, without exercising a live account.
