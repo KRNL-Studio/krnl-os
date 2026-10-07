@@ -11,7 +11,7 @@ afterEach(() => vi.restoreAllMocks());
 /* Rohit owns the workspace and the MacBook; Priya and Sam may start runs on it. On the MacBook,
    scout@mac is on the Admin folder's list (with Priya) and codex@mac is not. Admin holds the
    Salaries doc and RES-1. Each escape below is reproduced against what used to let it through. */
-async function world() {
+async function world(waitForContent = true) {
   const t = setup();
   const owner = await signIn(t, 'Rohit');
   const ws = await owner.mutation(api.workspaces.create, { name: 'KRNL' });
@@ -65,6 +65,10 @@ async function world() {
   };
   /** Whether scout, on the device key, can read the Salaries doc right now. */
   const scoutReads = async () => (await scout.http('doc_read', { id: doc })).result?.title === 'Salaries';
+  // Rich reads require the live editor snapshot. Complete fixture initialization
+  // before checking ACLs so an unrelated transient content conflict is not read
+  // as a lingering run restriction.
+  if (waitForContent) await t.finishAllScheduledFunctions(() => {});
   return { t, owner, ws, res, priya, sam, keyId, key, http, runner, scout, codex, ids, adminF, doc, issue, claim, runOf, scoutReads };
 }
 
@@ -292,8 +296,9 @@ test('a run in flight at the deploy (claimed with no heartbeat or hold) narrows 
   await sam.mutation(api.runs.cancel, { runId: samRun });
   expect(await scoutReads()).toBe(false);
   await runner.call('run_update', { id: samRun, status: 'cancelled' });
-  expect(await scoutReads()).toBe(true);
+  expect(await runOf(samRun)).toMatchObject({ status: 'cancelled', releasedAt: expect.any(Number), endedAt: expect.any(Number) });
   expect((await runOf(samRun)).heldOn).toBeUndefined();
+  expect(await scoutReads()).toBe(true);
   void owner;
 });
 
@@ -580,4 +585,38 @@ test('runner_poll reads the folders once, however many runs are queued', async (
   });
   expect(out.runs).toHaveLength(8);
   expect(queries.folders).toBe(1);
+});
+
+test('a released legacy run is separate from a pending document initialization conflict', async () => {
+  const { seed } = await import('./docsNode');
+  const action = seed as unknown as { _handler: (ctx: unknown, args: { docId: Id<'docs'>; markdown?: string }) => Promise<null> };
+  const original = action._handler;
+  let allowSeed!: () => void;
+  const paused = new Promise<void>((resolve) => { allowSeed = resolve; });
+  let seedStarted!: () => void;
+  const started = new Promise<void>((resolve) => { seedStarted = resolve; });
+  vi.spyOn(action, '_handler').mockImplementation(async (ctx, args) => {
+    seedStarted();
+    await paused;
+    return original(ctx, args);
+  });
+  const { t, sam, ids, scoutReads, runner, runOf, http, key, doc } = await world(false);
+  try {
+    await started;
+    const runId = await sam.action(api.runs.start, { agentId: ids.codex, prompt: 'legacy with delayed document initialization' });
+    await t.run(async (ctx: any) => ctx.db.patch('runs', runId, { status: 'running', device: 'mac', startedAt: Date.now() - 3_600_000 }));
+    expect(await scoutReads()).toBe(false);
+    await sam.mutation(api.runs.cancel, { runId });
+    await runner.call('run_update', { id: runId, status: 'cancelled' });
+    expect(await runOf(runId)).toMatchObject({ releasedAt: expect.any(Number), endedAt: expect.any(Number) });
+    expect((await runOf(runId)).heldOn).toBeUndefined();
+    const pending = await http(key, 'doc_read', { id: doc }, 'scout@mac');
+    expect(pending).toMatchObject({ error: { code: 'conflict', message: 'Document is being initialized; try again' } });
+    allowSeed();
+    await t.finishAllScheduledFunctions(() => {});
+    expect(await scoutReads()).toBe(true);
+  } finally {
+    allowSeed();
+    await t.finishAllScheduledFunctions(() => {});
+  }
 });

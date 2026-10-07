@@ -3,7 +3,7 @@ import { zipSync, strToU8 } from 'fflate';
 import { api } from '../convex/_generated/api';
 import { setup, signIn } from './setup';
 import { ArrayStream, readExport } from '../src/history/import/stream';
-import { SECRETS, clean } from '../src/history/import/clean';
+import { SECRETS, clean, TEXT_MAX } from '../src/history/import/clean';
 import cli from '../public/agent/atlas-history.mjs?raw';
 
 // A claude.ai export: conversations.json is an array of chats with chat_messages.
@@ -79,6 +79,17 @@ test('the splitter finds each conversation however the bytes arrive', () => {
   expect(s.take().map((t) => JSON.parse(t))).toEqual(JSON.parse(text));
 });
 
+test('JSON escapes for newlines, tabs, backslashes and quotes survive every small chunk boundary', () => {
+  const expected = [{ text: 'First\nSecond\nThird\tline \\ path "quoted" café ☕' }, { text: 'After an escaped newline\nNext' }];
+  const bytes = new TextEncoder().encode(JSON.stringify(expected));
+  for (const width of [1, 2, 3, 7, 64, bytes.length]) {
+    const stream = new ArrayStream();
+    for (let offset = 0; offset < bytes.length; offset += width) stream.push(bytes.slice(offset, offset + width));
+    stream.push(new Uint8Array(), true);
+    expect(stream.take().map(text => JSON.parse(text))).toEqual(expected);
+  }
+});
+
 test('something that is not an export says so', async () => {
   await expect(readExport(zipOf({ 'readme.txt': 'hi' }), () => {})).rejects.toThrow(/conversations\.json/);
 });
@@ -88,6 +99,16 @@ test('the secret patterns match the CLI exactly', () => {
   const theirs = block.split('\n').map((l) => l.trim().replace(/,\s*(\/\/.*)?$/, '')).filter(Boolean);
   expect(SECRETS.map((r) => r.toString())).toEqual(theirs);
   expect(clean('password=hunter2hunter2 and ghp_' + 'a'.repeat(36)).text).toBe('password=[redacted] and [redacted]');
+});
+
+test('browser imports retain long Unicode text and fail rather than truncating an oversized message', async () => {
+  const text = 'An ordinary sentence with café ☕\n'.repeat(1000).trim();
+  expect(clean(text).text).toBe(text);
+  const raw = [{ uuid: 'long', created_at: '2026-03-01T10:00:00Z', chat_messages: [{ sender: 'human', text }] }];
+  const rows = await all(new File([JSON.stringify(raw)], 'conversations.json'));
+  expect(rows[0].messages[0].text).toBe(text);
+  const tooLong = '☕ '.repeat(Math.ceil(TEXT_MAX / 4) + 1);
+  await expect(all(new File([JSON.stringify([{ ...raw[0], chat_messages: [{ sender: 'human', text: tooLong }] }])], 'conversations.json'))).rejects.toThrow(/1 MiB UTF-8/);
 });
 
 test('importing from the browser is idempotent, resumable and private to you', async () => {
@@ -110,9 +131,9 @@ test('the worker uploads in capped batches and a second run sends nothing', asyn
   const log: Record<string, unknown>[] = [];
   const g = globalThis as unknown as { postMessage: (m: Record<string, unknown>) => void; onmessage: (e: { data: unknown }) => Promise<void> };
   g.postMessage = (m) => {
-    log.push(m);
+    log.push(structuredClone(m));
     if (m.type === 'batch') {
-      sent.push(m as never);
+      sent.push(structuredClone(m) as never);
       // What the real ingest does: accept what continues from what it holds, skip what it has.
       const counts = (m as unknown as { sessions: { id: string; from: number; messages: unknown[] }[] }).sessions.map((s) => {
         const have = server.get(s.id) ?? 0;
@@ -142,4 +163,43 @@ test('the worker uploads in capped batches and a second run sends nothing', asyn
   await g.onmessage({ data: { cmd: 'send', file, known: { 'claude.ai:big': 1000, 'claude.ai:small': 1 } } });
   expect(sent.length).toBe(before);
   expect(log.at(-1)).toMatchObject({ type: 'done', sentMessages: 0 });
+});
+
+async function workerSend(texts: string[]) {
+  const g = globalThis as unknown as { postMessage: (m: Record<string, any>) => void; onmessage: (e: { data: unknown }) => Promise<void> };
+  const output: Record<string, any>[] = [];
+  g.postMessage = m => {
+    output.push(structuredClone(m));
+    if (m.type === 'batch') queueMicrotask(() => void g.onmessage({ data: { cmd: 'ack', id: m.id, counts: m.sessions.map((s: { id: string; from: number; messages: unknown[] }) => ({ id: s.id, count: s.from + s.messages.length })) } }));
+  };
+  (globalThis as { self?: unknown }).self ??= globalThis;
+  await import('../src/history/import/worker');
+  const file = new File([JSON.stringify([{ uuid: 'large', created_at: '2026-03-01T10:00:00Z', chat_messages: texts.map(text => ({ sender: 'human', created_at: '2026-03-01T10:00:00Z', text })) }])], 'conversations.json');
+  await g.onmessage({ data: { cmd: 'send', file, known: {} } });
+  return output;
+}
+
+test('a valid message longer than the former batch limit is uploaded whole without an empty-flush loop', async () => {
+  const text = 'word '.repeat(200001).trim();
+  const output = await workerSend([text]);
+  expect(output.at(-1)).toMatchObject({ type: 'done', sentMessages: 1 });
+  const batches = output.filter(m => m.type === 'batch');
+  expect(batches).toHaveLength(1);
+  expect(batches[0].sessions[0].messages[0].text).toBe(text);
+});
+
+test('browser upload limits count actual UTF-8 JSON escapes and keep every message intact', async () => {
+  const texts = ['☕ '.repeat(220000).trim(), '"a\\b"\n'.repeat(100000).trim(), 'word '.repeat(200001).trim()];
+  const output = await workerSend(texts);
+  const batches = output.filter(m => m.type === 'batch');
+  expect(batches.length).toBeGreaterThan(1);
+  for (const batch of batches) expect(new TextEncoder().encode(JSON.stringify(batch.sessions)).byteLength).toBeLessThanOrEqual(2 * 1024 * 1024);
+  expect(batches.flatMap(batch => batch.sessions.flatMap((s: { messages: { text: string }[] }) => s.messages.map(m => m.text)))).toEqual(texts);
+  expect(output.at(-1)).toMatchObject({ type: 'done', sentMessages: 3 });
+});
+
+test('an impossible serialized message is reported without posting a partial or empty batch', async () => {
+  const output = await workerSend(['a\0'.repeat(300000)]);
+  expect(output.at(-1)).toMatchObject({ type: 'error', message: expect.stringMatching(/serialized history message.*upload limit/) });
+  expect(output.some(m => m.type === 'batch')).toBe(false);
 });

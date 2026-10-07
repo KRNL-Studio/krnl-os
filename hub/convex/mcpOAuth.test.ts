@@ -1,0 +1,239 @@
+import { afterEach, expect, test, vi } from 'vitest';
+import { setup, signIn } from '../tests/setup';
+import { api } from './_generated/api';
+import type { Id } from './_generated/dataModel';
+import * as oauth from './mcpOAuth';
+import { sha256 } from './keys';
+
+type TestHarness = Pick<ReturnType<typeof setup>, 'run'>;
+type Tokens = { access_token: string; refresh_token: string; expires_in: number; scope: 'read' | 'write' };
+const RESOURCE = 'https://atlas.test/api/mcp';
+const REDIRECT = 'http://127.0.0.1:45678/callback';
+const VERIFIER = 'a'.repeat(43);
+async function invoke<T = any>(harness: TestHarness, fn: unknown, args: Record<string, unknown>): Promise<T> {
+  // Execute the real registered function inside the disposable Postgres transaction.
+  return harness.run((ctx) =>
+    (fn as { _handler: (ctx: unknown, args: Record<string, unknown>) => Promise<T> })._handler(ctx, args),
+  );
+}
+async function fixture(scope: 'read' | 'write' = 'read') {
+  vi.stubEnv('ATLAS_PUBLIC_URL', 'https://atlas.test');
+  const t = setup();
+  const owner = await signIn(t, 'OAuthOwner');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Private knowledge' });
+  const registered = await invoke<{ client_id: string }>(t, oauth.register, {
+    args: { client_name: 'Local test client', redirect_uris: [REDIRECT] },
+  });
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(VERIFIER)));
+  const challenge = btoa(String.fromCharCode(...digest))
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '');
+  const request = {
+    clientId: registered.client_id,
+    redirectUri: REDIRECT,
+    resource: RESOURCE,
+    challenge,
+    responseType: 'code',
+    challengeMethod: 'S256',
+    requestedScope: scope,
+  };
+  const authorized = await invoke<{ code: string; redirectUri: string }>(owner, oauth.consent, {
+    ...request,
+    workspaceId,
+    scope,
+  });
+  const exchange = (overrides: Record<string, unknown> = {}) =>
+    invoke<Tokens | { error: string }>(t, oauth.exchange, {
+      args: {
+        grant_type: 'authorization_code',
+        client_id: registered.client_id,
+        code: authorized.code,
+        redirect_uri: REDIRECT,
+        resource: RESOURCE,
+        code_verifier: VERIFIER,
+        ...overrides,
+      },
+    });
+  const auth = async (access: string, resource = RESOURCE) =>
+    invoke(t, oauth.authenticate, { tokenHash: await sha256(access), resource });
+  return { t, owner, workspaceId, registered, request, authorized, exchange, auth };
+}
+afterEach(() => vi.unstubAllEnvs());
+
+test('authorization binds canonical resource, PKCE S256, registered callback and requested write scope', async () => {
+  const f = await fixture();
+  expect(await invoke(f.owner, oauth.inspect, f.request)).toMatchObject({
+    name: 'Local test client',
+    resource: RESOURCE,
+    canWrite: false,
+  });
+  for (const change of [
+    { resource: 'https://other.test/api/mcp', origin: 'https://other.test' },
+    { redirectUri: 'http://127.0.0.1:45679/callback' },
+    { challengeMethod: 'plain' },
+    { challenge: 'too-short' },
+  ]) {
+    expect(await invoke(f.owner, oauth.inspect, { ...f.request, ...change })).toBeNull();
+    await expect(
+      invoke(f.owner, oauth.consent, { ...f.request, ...change, workspaceId: f.workspaceId, scope: 'read' }),
+    ).rejects.toThrow();
+  }
+  await expect(
+    invoke(f.owner, oauth.consent, { ...f.request, workspaceId: f.workspaceId, scope: 'write' }),
+  ).rejects.toThrow();
+  await expect(invoke(f.t, oauth.consent, { ...f.request, workspaceId: f.workspaceId, scope: 'read' })).rejects.toThrow(
+    /Sign in/,
+  );
+});
+
+test('wrong verifier, client, callback or audience cannot consume an authorization code', async () => {
+  const f = await fixture();
+  for (const change of [
+    { code_verifier: 'b'.repeat(43) },
+    { client_id: 'other-client' },
+    { redirect_uri: `${REDIRECT}?other=1` },
+    { resource: 'https://other.test/api/mcp', resourceOrigin: 'https://other.test' },
+  ])
+    expect(await f.exchange(change)).toMatchObject({ error: 'invalid_grant' });
+  const tokens = (await f.exchange()) as Tokens;
+  expect(tokens).toMatchObject({ expires_in: 900, scope: 'read' });
+  const principal = await f.auth(tokens.access_token);
+  expect(principal).toMatchObject({ scope: 'read', workspaceId: f.workspaceId });
+  expect(await f.auth(tokens.access_token, 'https://other.test/api/mcp')).toBeNull();
+  expect(await f.auth(tokens.refresh_token)).toBeNull();
+  const rows = await f.t.run(async (ctx) => ({
+    codes: await ctx.db.query('mcpCodes').take(10),
+    tokens: await ctx.db.query('mcpTokens').take(10),
+  }));
+  expect(JSON.stringify(rows)).not.toContain(f.authorized.code);
+  expect(JSON.stringify(rows)).not.toContain(tokens.access_token);
+  expect(JSON.stringify(rows)).not.toContain(tokens.refresh_token);
+});
+
+test('authorization code expires and successful code reuse revokes its authorization', async () => {
+  const f = await fixture();
+  const tokens = (await f.exchange()) as Tokens;
+  expect(await f.auth(tokens.access_token)).not.toBeNull();
+  expect(await f.exchange({ scope: 'write' })).toMatchObject({ error: 'invalid_grant' });
+  expect(await f.auth(tokens.access_token)).toBeNull();
+  const expired = await fixture();
+  await expired.t.run(async (ctx) => {
+    const row = await ctx.db.query('mcpCodes').first();
+    await ctx.db.patch('mcpCodes', row!._id, { expiresAt: Date.now() - 1 });
+  });
+  expect(await expired.exchange()).toMatchObject({ error: 'invalid_grant' });
+});
+
+test('refresh rotation binds client and audience, rejects scope escalation, and replay revokes newer tokens', async () => {
+  const f = await fixture();
+  const first = (await f.exchange()) as Tokens;
+  const refresh = (token: string, overrides: Record<string, unknown> = {}) =>
+    invoke<Tokens | { error: string }>(f.t, oauth.exchange, {
+      args: {
+        grant_type: 'refresh_token',
+        client_id: f.registered.client_id,
+        refresh_token: token,
+        resource: RESOURCE,
+        ...overrides,
+      },
+    });
+  expect(await refresh(first.refresh_token, { client_id: 'other-client' })).toMatchObject({ error: 'invalid_grant' });
+  expect(await refresh(first.refresh_token, { resource: 'https://other.test/api/mcp' })).toMatchObject({
+    error: 'invalid_grant',
+  });
+  expect(await refresh(first.refresh_token, { scope: 'write' })).toMatchObject({ error: 'invalid_scope' });
+  const second = (await refresh(first.refresh_token)) as Tokens;
+  expect(second.access_token).not.toBe(first.access_token);
+  expect(second.refresh_token).not.toBe(first.refresh_token);
+  expect(await f.auth(second.access_token)).not.toBeNull();
+  expect(await refresh(first.refresh_token, { scope: 'write' })).toMatchObject({ error: 'invalid_grant' });
+  expect(await f.auth(second.access_token)).toBeNull();
+  expect(await refresh(second.refresh_token)).toMatchObject({ error: 'invalid_grant' });
+});
+
+test('every request resolves the current human, and revoke is restricted to its consenting user', async () => {
+  const f = await fixture('write');
+  const tokens = (await f.exchange()) as Tokens;
+  const principal = (await f.auth(tokens.access_token)) as { grantId: Id<'mcpGrants'>; memberId: Id<'members'> };
+  const other = await signIn(f.t, 'OAuthOther');
+  await expect(invoke(other, oauth.revoke, { grantId: principal.grantId })).rejects.toThrow(/Not your connection/);
+  await f.t.run((ctx) => ctx.db.patch('members', principal.memberId, { removed: true }));
+  expect(await f.auth(tokens.access_token)).toBeNull();
+  await f.t.run((ctx) => ctx.db.patch('members', principal.memberId, { removed: false }));
+  expect(await f.auth(tokens.access_token)).not.toBeNull();
+  await invoke(f.owner, oauth.revoke, { grantId: principal.grantId });
+  expect(await f.auth(tokens.access_token)).toBeNull();
+  const rows = await invoke<{ page: { id: string; revoked: boolean; workspaceId: string }[] }>(f.owner, oauth.list, {
+    paginationOpts: { numItems: 20, cursor: null },
+  });
+  expect(rows.page).toEqual([
+    expect.objectContaining({ id: principal.grantId, revoked: true, workspaceId: f.workspaceId }),
+  ]);
+  expect(
+    (await invoke<{ page: unknown[] }>(other, oauth.list, { paginationOpts: { numItems: 20, cursor: null } })).page,
+  ).toEqual([]);
+});
+
+test('client registration rejects insecure redirects and unsupported public-client settings', async () => {
+  vi.stubEnv('ATLAS_PUBLIC_URL', 'https://atlas.test');
+  const t = setup();
+  for (const redirect of [
+    'javascript:alert(1)',
+    'http://remote.test/callback',
+    'http://localhost.remote.test/cb',
+    'https://client.test/cb#fragment',
+  ])
+    expect(await invoke(t, oauth.register, { args: { redirect_uris: [redirect] } })).toMatchObject({
+      error: 'invalid_client_metadata',
+    });
+  expect(
+    await invoke(t, oauth.register, {
+      args: { redirect_uris: [REDIRECT], token_endpoint_auth_method: 'client_secret_post' },
+    }),
+  ).toMatchObject({ error: 'invalid_client_metadata' });
+  expect(
+    await invoke(t, oauth.register, { args: { redirect_uris: [REDIRECT], grant_types: ['implicit'] } }),
+  ).toMatchObject({ error: 'invalid_client_metadata' });
+});
+
+test('public connection pagination reaches older grants and accepts pinned page boundaries', async () => {
+  const f = await fixture();
+  const firstGrant = await f.t.run(async (ctx) => {
+    const original = await ctx.db.query('mcpGrants').first();
+    for (let index = 0; index < 105; index++)
+      await ctx.db.insert('mcpGrants', {
+        clientId: original!.clientId,
+        userId: original!.userId,
+        memberId: original!.memberId,
+        workspaceId: original!.workspaceId,
+        scope: 'read',
+        resource: RESOURCE,
+        createdAt: Date.now(),
+      });
+    return original!._id;
+  });
+  let cursor: string | null = null;
+  const seen = new Set<string>();
+  let firstBoundary = '';
+  for (let pageNumber = 0; pageNumber < 10; pageNumber++) {
+    const result: { page: { id: string }[]; isDone: boolean; continueCursor: string } = await f.owner.query(
+      api.mcpOAuth.list,
+      { paginationOpts: { numItems: 20, cursor } },
+    );
+    if (!pageNumber) firstBoundary = result.continueCursor;
+    for (const grant of result.page) {
+      expect(seen.has(grant.id)).toBe(false);
+      seen.add(grant.id);
+    }
+    if (result.isDone) break;
+    cursor = result.continueCursor;
+  }
+  expect(seen.size).toBe(106);
+  expect(seen.has(firstGrant)).toBe(true);
+  const pinned = await f.owner.query(api.mcpOAuth.list, {
+    paginationOpts: { numItems: 20, cursor: null, endCursor: firstBoundary },
+  });
+  expect(pinned.page).toHaveLength(20);
+  await f.owner.mutation(api.mcpOAuth.revoke, { grantId: firstGrant });
+});

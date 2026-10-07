@@ -1,0 +1,236 @@
+// Full HTTP/OAuth/tool dispatch, with synthetic identities and an isolated Postgres schema.
+// The handler is booted once; the real-engine harness then selects its own schema. No shared
+// `atlas` schema is created, reset or used by these tests, and no live auth provider is contacted.
+import { afterEach, expect, test, vi } from 'vitest';
+import { api } from '../convex/_generated/api';
+import { setup, signIn } from '../tests/setup';
+import { handle } from './handler';
+import { MCP_VERSION } from './mcp';
+
+afterEach(() => vi.unstubAllEnvs());
+const ORIGIN = 'https://atlas.test';
+const post = (path: string, body: unknown, headers: Record<string, string> = {}) =>
+  handle(
+    new Request(`${ORIGIN}${path}`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...headers },
+      body: JSON.stringify(body),
+    }),
+  );
+async function rpc(kind: 'query' | 'mutation', path: string, args: unknown) {
+  const response = await post('/api/rpc', { calls: [{ kind, path, args }] }, { authorization: 'Bearer dev' });
+  expect(response.status).toBe(200);
+  const body = await response.json();
+  expect(body.results[0].status).toBe('success');
+  return body.results[0].value;
+}
+async function mcp(access: string, method: string, params: Record<string, unknown> = {}) {
+  return post(
+    '/api/mcp',
+    {
+      jsonrpc: '2.0',
+      id: 1,
+      method,
+      params: {
+        ...params,
+        _meta: {
+          'io.modelcontextprotocol/protocolVersion': MCP_VERSION,
+          'io.modelcontextprotocol/clientCapabilities': {},
+        },
+      },
+    },
+    {
+      'authorization': `Bearer ${access}`,
+      'accept': 'application/json, text/event-stream',
+      'mcp-protocol-version': MCP_VERSION,
+      'mcp-method': method,
+      ...(typeof params.name === 'string' ? { 'mcp-name': params.name } : {}),
+    },
+  );
+}
+async function call(access: string, name: string, args: Record<string, unknown>) {
+  const response = await mcp(access, 'tools/call', { name, arguments: args });
+  expect([200, 403]).toContain(response.status);
+  const body = await response.json();
+  return body.error
+    ? { error: body.error }
+    : body.result.isError
+      ? { denied: true }
+      : JSON.parse(body.result.content[0].text);
+}
+
+test('remote HTTP sign-in consent reaches only the live human workspace/folder grants, guards edits and revokes', async () => {
+  const db = process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres';
+  if (!['127.0.0.1', 'localhost', '[::1]'].includes(new URL(db).hostname))
+    throw new Error('MCP integration tests require a disposable loopback database');
+  vi.stubEnv('ATLAS_DATABASE_URL', db);
+  vi.stubEnv('ATLAS_TOPIC_SECRET', 'mcp-integration-test-only');
+  vi.stubEnv('ATLAS_REALTIME', 'off');
+  vi.stubEnv('ATLAS_PUBLIC_URL', ORIGIN);
+  vi.stubEnv('ATLAS_DEV_AS', 'test|McpGuest');
+  vi.stubEnv('VERCEL', undefined);
+  expect((await handle(new Request(`${ORIGIN}/api/health`))).status).toBe(200);
+
+  const t = setup();
+  const owner = await signIn(t, 'McpOwner');
+  const guest = await signIn(t, 'McpGuest');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Allowed workspace' });
+  const otherWorkspaceId = await owner.mutation(api.workspaces.create, { name: 'Other workspace' });
+  const projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'Shared project' });
+  const { guestId, permissionId, restrictedFolder } = await t.run(async (ctx) => {
+    const user = await ctx.db
+      .query('users')
+      .withIndex('by_tokenIdentifier', (q) => q.eq('tokenIdentifier', 'test|McpGuest'))
+      .unique();
+    const ownerMember = await ctx.db
+      .query('members')
+      .withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', workspaceId).eq('kind', 'human'))
+      .first();
+    const guestId = await ctx.db.insert('members', {
+      workspaceId,
+      kind: 'human',
+      userId: user!._id,
+      name: 'McpGuest',
+      role: 'guest',
+    });
+    const permissionId = await ctx.db.insert('grants', {
+      workspaceId,
+      memberId: guestId,
+      projectId,
+      perms: { chat: 'none', issues: 'view', docs: 'edit', boards: 'view', agents: 'none' },
+    });
+    const restrictedFolder = await ctx.db.insert('folders', {
+      workspaceId,
+      projectId,
+      name: 'Private',
+      order: 1,
+      restrictedTo: [ownerMember!._id],
+    });
+    return { guestId, permissionId, restrictedFolder };
+  });
+  const visibleId = await owner.mutation(api.docs.create, { workspaceId, projectId, title: 'Visible page' });
+  const hiddenId = await owner.mutation(api.docs.create, {
+    workspaceId,
+    projectId,
+    folderId: restrictedFolder,
+    title: 'Hidden page',
+  });
+  const otherId = await owner.mutation(api.docs.create, { workspaceId: otherWorkspaceId, title: 'Other page' });
+  await t.finishAllScheduledFunctions(() => {});
+  await owner.action(api.docs.write, { docId: visibleId, markdown: 'Initial content', mode: 'append' });
+  await owner.action(api.docs.write, { docId: hiddenId, markdown: 'Private content', mode: 'append' });
+  await owner.action(api.docs.write, { docId: otherId, markdown: 'Other content', mode: 'append' });
+  // Re-select the isolated schema after pending seed actions finish.
+  await t.run(async () => null);
+
+  const clientResponse = await post('/api/mcp/register', {
+    client_name: 'Synthetic cloud client',
+    redirect_uris: ['https://client.test/callback'],
+    token_endpoint_auth_method: 'none',
+  });
+  expect(clientResponse.status).toBe(201);
+  const client = await clientResponse.json();
+  const verifier = 'c'.repeat(43);
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)));
+  const challenge = btoa(String.fromCharCode(...digest))
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '');
+  const request = {
+    clientId: client.client_id,
+    redirectUri: 'https://client.test/callback',
+    resource: `${ORIGIN}/api/mcp`,
+    challenge,
+    responseType: 'code',
+    challengeMethod: 'S256',
+    requestedScope: 'write',
+  };
+  expect(await rpc('query', 'mcpOAuth:inspect', request)).toMatchObject({
+    name: 'Synthetic cloud client',
+    canWrite: true,
+    resource: `${ORIGIN}/api/mcp`,
+  });
+  const issue = async (scope: 'read' | 'write') => {
+    const authorization = await rpc('mutation', 'mcpOAuth:consent', { ...request, workspaceId, scope });
+    const response = await handle(
+      new Request(`${ORIGIN}/api/mcp/token`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          client_id: client.client_id,
+          grant_type: 'authorization_code',
+          code: authorization.code,
+          redirect_uri: request.redirectUri,
+          resource: request.resource,
+          code_verifier: verifier,
+        }),
+      }),
+    );
+    expect(response.status).toBe(200);
+    return (await response.json()) as { access_token: string; refresh_token: string };
+  };
+  const read = await issue('read');
+  const write = await issue('write');
+  const listed = await (await mcp(read.access_token, 'tools/list')).json();
+  const names = listed.result.tools.map((tool: { name: string }) => tool.name);
+  expect(names).toContain('atlas_doc_read');
+  for (const name of ['atlas_doc_write', 'atlas_search_history', 'atlas_summon', 'atlas_board_image', 'atlas_post'])
+    expect(names).not.toContain(name);
+  expect(
+    await call(read.access_token, 'atlas_doc_write', { id: visibleId, markdown: 'denied', mode: 'append' }),
+  ).toMatchObject({ error: {} });
+  const live = await call(read.access_token, 'atlas_doc_read', { id: visibleId });
+  expect(live.markdown).toContain('Initial content');
+  expect(await call(read.access_token, 'atlas_doc_read', { id: hiddenId })).toEqual({ denied: true });
+  expect(
+    await call(write.access_token, 'atlas_doc_write', { id: hiddenId, markdown: 'denied', mode: 'append' }),
+  ).toEqual({ denied: true });
+  expect(await call(read.access_token, 'atlas_doc_read', { id: otherId })).toEqual({ denied: true });
+  expect(await call(read.access_token, 'atlas_docs_page', { workspaceId: otherWorkspaceId })).toEqual({ denied: true });
+  const edited = await call(write.access_token, 'atlas_doc_write', {
+    id: visibleId,
+    markdown: 'Approved remote edit',
+    expectedRevision: live.revision,
+    baseVersion: live.baseVersion,
+  });
+  expect(edited.revision).toBeGreaterThan(live.revision);
+  expect(
+    await call(write.access_token, 'atlas_doc_write', {
+      id: visibleId,
+      markdown: 'Stale overwrite',
+      expectedRevision: live.revision,
+      baseVersion: live.baseVersion,
+    }),
+  ).toEqual({ denied: true });
+  expect(await call(write.access_token, 'atlas_doc_metadata', { id: visibleId, status: 'approved' })).toEqual({
+    denied: true,
+  });
+  await t.run((ctx) =>
+    ctx.db.patch('grants', permissionId, {
+      perms: { chat: 'none', issues: 'view', docs: 'view', boards: 'view', agents: 'none' },
+    }),
+  );
+  expect(
+    await call(write.access_token, 'atlas_doc_write', {
+      id: visibleId,
+      markdown: 'After permission removal',
+      mode: 'append',
+    }),
+  ).toEqual({ denied: true });
+  expect((await call(read.access_token, 'atlas_doc_read', { id: visibleId })).markdown).toContain(
+    'Approved remote edit',
+  );
+  const connections = await guest.query(api.mcpOAuth.list, { paginationOpts: { numItems: 20, cursor: null } });
+  const writeGrant = connections.page.find((connection) => connection.scope === 'write')!;
+  await rpc('mutation', 'mcpOAuth:revoke', { grantId: writeGrant.id });
+  expect((await mcp(write.access_token, 'tools/list')).status).toBe(401);
+  await t.run((ctx) => ctx.db.patch('members', guestId, { removed: true }));
+  expect((await mcp(read.access_token, 'tools/list')).status).toBe(401);
+  const agents = await t.run((ctx) =>
+    ctx.db
+      .query('members')
+      .withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', workspaceId).eq('kind', 'agent'))
+      .take(20),
+  );
+  expect(agents).toEqual([]);
+});

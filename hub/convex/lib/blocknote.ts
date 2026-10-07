@@ -6,7 +6,9 @@
  * two directions directly: remark's syntax tree in, plain text out. It covers
  * what a doc is made of — headings, paragraphs, lists (nested, numbered,
  * checklists), quotes, code, dividers, images — plus bold, italic, strike,
- * code and links inline. Anything else degrades to a paragraph of its text.
+ * code and links inline. Rich blocks use a reversible atlas-block JSON fence;
+ * ordinary blocks remain readable Markdown. Stable IDs are carried by the
+ * blocks API, and by fences for rich blocks, rather than cluttering plain text.
  */
 import { unified } from 'unified';
 import remarkParse from 'remark-parse';
@@ -18,9 +20,17 @@ type Text = { type: 'text'; text: string; styles: Styles };
 type Link = { type: 'link'; href: string; content: Text[] };
 type Inline = Text | Link;
 export type Block = {
+  id?: string;
   type: string;
   props?: Record<string, unknown>;
-  content?: Inline[] | string;
+  content?:
+    | Inline[]
+    | string
+    | {
+        type: 'tableContent';
+        headerRows?: number;
+        rows: { cells: (Inline[] | { type: 'tableCell'; content: Inline[]; props: { textAlignment: string } })[] }[];
+      };
   children?: Block[];
 };
 
@@ -50,14 +60,19 @@ function inline(nodes: PhrasingContent[], styles: Styles = {}): Inline[] {
         break;
       case 'link': {
         const content = inline(n.children, styles).flatMap((c) => (c.type === 'text' ? [c] : c.content));
-        out.push({ type: 'link', href: n.url, content: content.length ? content : [{ type: 'text', text: n.url, styles: {} }] });
+        out.push({
+          type: 'link',
+          href: n.url,
+          content: content.length ? content : [{ type: 'text', text: n.url, styles: {} }],
+        });
         break;
       }
       case 'image':
         out.push({ type: 'text', text: n.alt || n.url, styles: { ...styles } });
         break;
       default:
-        if ('value' in n && typeof n.value === 'string') out.push({ type: 'text', text: n.value, styles: { ...styles } });
+        if ('value' in n && typeof n.value === 'string')
+          out.push({ type: 'text', text: n.value, styles: { ...styles } });
         else if ('children' in n) out.push(...inline(n.children as PhrasingContent[], styles));
     }
   }
@@ -71,14 +86,20 @@ function textOf(node: RootContent): string {
 }
 
 function listBlocks(list: List): Block[] {
-  return list.children.map((item: ListItem) => {
-    const type = typeof item.checked === 'boolean' ? 'checkListItem' : list.ordered ? 'numberedListItem' : 'bulletListItem';
+  return list.children.map((item: ListItem, index) => {
+    const type =
+      typeof item.checked === 'boolean' ? 'checkListItem' : list.ordered ? 'numberedListItem' : 'bulletListItem';
     const [first, ...rest] = item.children;
     const content = first && first.type === 'paragraph' ? inline(first.children) : [];
     const children = (first && first.type !== 'paragraph' ? item.children : rest).flatMap(block);
     return {
       type,
-      props: type === 'checkListItem' ? { checked: !!item.checked } : undefined,
+      props:
+        type === 'checkListItem'
+          ? { checked: !!item.checked }
+          : list.ordered && index === 0 && list.start !== null && list.start !== undefined && list.start !== 1
+            ? { start: list.start }
+            : undefined,
       content,
       children,
     };
@@ -88,7 +109,7 @@ function listBlocks(list: List): Block[] {
 function block(node: RootContent): Block[] {
   switch (node.type) {
     case 'heading':
-      return [{ type: 'heading', props: { level: Math.min(3, node.depth) }, content: inline(node.children) }];
+      return [{ type: 'heading', props: { level: node.depth }, content: inline(node.children) }];
     case 'paragraph': {
       const only = node.children.length === 1 ? node.children[0] : null;
       if (only && only.type === 'image') return [{ type: 'image', props: { url: only.url, caption: only.alt ?? '' } }];
@@ -97,16 +118,50 @@ function block(node: RootContent): Block[] {
     case 'list':
       return listBlocks(node);
     case 'code':
+      if (node.lang === 'atlas-block') {
+        let value: Block;
+        try {
+          value = JSON.parse(node.value) as Block;
+        } catch {
+          throw new Error('Invalid atlas-block JSON');
+        }
+        if (!value || Array.isArray(value) || typeof value.type !== 'string') throw new Error('Invalid atlas-block');
+        return [value];
+      }
       return [{ type: 'codeBlock', props: { language: node.lang ?? 'text' }, content: node.value }];
     case 'blockquote':
-      return [{ type: 'quote', content: node.children.flatMap((c) => (c.type === 'paragraph' ? inline(c.children) : [{ type: 'text' as const, text: textOf(c), styles: {} }])) }];
+      return [
+        {
+          type: 'quote',
+          content: node.children.flatMap((c, i) => [
+            ...(i ? [{ type: 'text' as const, text: '\n', styles: {} }] : []),
+            ...(c.type === 'paragraph' ? inline(c.children) : [{ type: 'text' as const, text: textOf(c), styles: {} }]),
+          ]),
+        },
+      ];
     case 'thematicBreak':
       return [{ type: 'divider' }];
     case 'table':
-      return node.children.map((row) => ({
-        type: 'paragraph',
-        content: [{ type: 'text', text: row.children.map((cell) => textOf(cell as RootContent)).join(' | '), styles: {} }],
-      }));
+      return [
+        {
+          type: 'table',
+          content: {
+            type: 'tableContent',
+            headerRows: 1,
+            rows: node.children.map((row) => ({
+              cells: row.children.map((cell, i) =>
+                node.align?.[i]
+                  ? {
+                      type: 'tableCell' as const,
+                      content: inline(cell.children),
+                      props: { textAlignment: node.align[i]! },
+                    }
+                  : inline(cell.children),
+              ),
+            })),
+          },
+        },
+      ];
     default: {
       const text = textOf(node);
       return text ? [{ type: 'paragraph', content: [{ type: 'text', text, styles: {} }] }] : [];
@@ -122,11 +177,33 @@ export function markdownToBlocks(markdown: string): Block[] {
 
 // ------------------------------------------------------------ blocks -> markdown
 
-type AnyInline = { type: string; text?: string; styles?: Record<string, unknown>; href?: string; content?: AnyInline[] };
-type AnyBlock = { type: string; props?: Record<string, unknown>; content?: unknown; children?: AnyBlock[] };
+type AnyInline = {
+  type: string;
+  text?: string;
+  styles?: Record<string, unknown>;
+  href?: string;
+  content?: AnyInline[];
+};
+type AnyBlock = {
+  id?: string;
+  type: string;
+  props?: Record<string, unknown>;
+  content?: unknown;
+  children?: AnyBlock[];
+};
 
 function escape(text: string) {
-  return text.replace(/([\\`*_[\]])/g, '\\$1');
+  return text
+    .replace(/([\\`*_~[\]#!>|])/g, '\\$1')
+    .replace(/(^|\n)(\d+)([.)])(?=\s)/g, '$1$2\\$3')
+    .replace(/(^|\n)([-+])(?=\s)/g, '$1\\$2')
+    .replace(/(^|\n)([=-]{3,})(?=\n|$)/g, '$1\\$2');
+}
+
+function codeInline(text: string) {
+  const fence = '`'.repeat(Math.max(1, ...Array.from(text.matchAll(/`+/g), (m) => m[0].length + 1)));
+  const padding = text.startsWith('`') || text.endsWith('`') || (/^ .+ $/.test(text) && text.trim()) ? ' ' : '';
+  return `${fence}${padding}${text}${padding}${fence}`;
 }
 
 function inlineMd(content: unknown): string {
@@ -134,23 +211,105 @@ function inlineMd(content: unknown): string {
   if (!Array.isArray(content)) return '';
   return (content as AnyInline[])
     .map((c) => {
-      if (c.type === 'link') return `[${inlineMd(c.content ?? [])}](${c.href ?? ''})`;
+      if (c.type === 'link') {
+        const href = c.href ?? '';
+        return `[${inlineMd(c.content ?? [])}](${/[\s()]/.test(href) ? `<${href}>` : href})`;
+      }
       if (c.type !== 'text') return '';
       const s = c.styles ?? {};
-      let t = s.code ? '`' + (c.text ?? '') + '`' : escape(c.text ?? '');
+      let t = s.code ? codeInline(c.text ?? '') : escape(c.text ?? '');
       if (!t.trim()) return t;
+      const leading = s.code ? '' : (t.match(/^\s*/)?.[0] ?? '');
+      const trailing = s.code ? '' : (t.match(/\s*$/)?.[0] ?? '');
+      t = t.slice(leading.length, trailing.length ? -trailing.length : undefined);
       if (s.strike) t = `~~${t}~~`;
       if (s.italic) t = `*${t}*`;
       if (s.bold) t = `**${t}**`;
-      return t;
+      return leading + t + trailing;
     })
     .join('')
     .replace(/\n/g, '  \n');
 }
 
-function blockMd(b: AnyBlock, depth: number, index: number): string {
+function needsFence(b: AnyBlock): boolean {
+  if (
+    ![
+      'paragraph',
+      'heading',
+      'bulletListItem',
+      'numberedListItem',
+      'checkListItem',
+      'quote',
+      'codeBlock',
+      'divider',
+    ].includes(b.type)
+  )
+    return true;
+  const normalProps: Record<string, unknown> = {
+    textColor: 'default',
+    backgroundColor: 'default',
+    textAlignment: 'left',
+    isToggleable: false,
+  };
+  for (const [key, value] of Object.entries(b.props ?? {})) {
+    if (value === undefined || (key in normalProps && normalProps[key] === value)) continue;
+    if (key === 'level' && b.type === 'heading' && Number.isInteger(value) && Number(value) >= 1 && Number(value) <= 6)
+      continue;
+    if (key === 'checked' && b.type === 'checkListItem' && typeof value === 'boolean') continue;
+    if (
+      key === 'language' &&
+      b.type === 'codeBlock' &&
+      typeof value === 'string' &&
+      value !== '' &&
+      value !== 'atlas-block' &&
+      !/[\s`]/.test(value)
+    )
+      continue;
+    // A list start is represented only on the first item. Other list props
+    // cannot be expressed without losing the editor's exact semantics.
+    if (key === 'start' && b.type === 'numberedListItem' && Number.isSafeInteger(value) && Number(value) >= 0) continue;
+    return true;
+  }
+  const ordinaryInline = (content: unknown): boolean =>
+    typeof content === 'string' ||
+    (Array.isArray(content) &&
+      content.every((value: AnyInline) => {
+        if (value.type === 'link')
+          return typeof value.href === 'string' && !/[<>\n]/.test(value.href) && ordinaryInline(value.content);
+        return (
+          value.type === 'text' &&
+          typeof value.text === 'string' &&
+          !(value.styles?.code && value.text.includes('\n')) &&
+          !((value.styles?.bold || value.styles?.italic || value.styles?.strike) && /(^\s|\s$)/.test(value.text)) &&
+          Object.entries(value.styles ?? {}).every(
+            ([key, v]) => ['bold', 'italic', 'strike', 'code'].includes(key) && v === true,
+          )
+        );
+      }));
+  if (b.content !== undefined && !ordinaryInline(b.content)) return true;
+  const kids = b.children ?? [];
+  if (
+    kids.length &&
+    (!['bulletListItem', 'numberedListItem', 'checkListItem'].includes(b.type) ||
+      kids.some((c) => !['bulletListItem', 'numberedListItem', 'checkListItem'].includes(c.type) || needsFence(c)))
+  )
+    return true;
+  return false;
+}
+
+function blockMd(b: AnyBlock, depth: number, ordinal: number, forceFence = false): string {
   const pad = '  '.repeat(depth);
-  const kids = (b.children ?? []).map((c, i) => blockMd(c, depth + 1, i)).filter(Boolean).join('\n');
+  // atlas-block is a lossless JSON fenced extension for rich block kinds,
+  // props, children and stable IDs that standard Markdown cannot represent.
+  if (forceFence || needsFence(b)) {
+    const json = JSON.stringify(b, null, 2);
+    const fence = '`'.repeat(Math.max(3, ...Array.from(json.matchAll(/`+/g), (m) => m[0].length + 1)));
+    return `${pad}${fence}atlas-block\n${json
+      .split('\n')
+      .map((line) => pad + line)
+      .join('\n')}\n${pad}${fence}`;
+  }
+  const kids = renderBlocks(b.children ?? [], depth + 1).trimEnd();
   const withKids = (line: string) => (kids ? `${line}\n${kids}` : line);
   const p = b.props ?? {};
   switch (b.type) {
@@ -160,15 +319,18 @@ function blockMd(b: AnyBlock, depth: number, index: number): string {
     case 'toggleListItem':
       return withKids(`${pad}- ${inlineMd(b.content)}`);
     case 'numberedListItem':
-      return withKids(`${pad}${index + 1}. ${inlineMd(b.content)}`);
+      return withKids(`${pad}${ordinal}. ${inlineMd(b.content)}`);
     case 'checkListItem':
       return withKids(`${pad}- [${p.checked ? 'x' : ' '}] ${inlineMd(b.content)}`);
     case 'quote':
-      return withKids(`${pad}> ${inlineMd(b.content)}`);
+      return withKids(`${pad}> ${inlineMd(b.content).replace(/\n/g, `\n${pad}> `)}`);
     case 'codeBlock': {
-      const text = Array.isArray(b.content) ? (b.content as AnyInline[]).map((c) => c.text ?? '').join('') : String(b.content ?? '');
+      const text = Array.isArray(b.content)
+        ? (b.content as AnyInline[]).map((c) => c.text ?? '').join('')
+        : String(b.content ?? '');
       const lang = p.language && p.language !== 'text' ? String(p.language) : '';
-      return withKids(`${pad}\`\`\`${lang}\n${text}\n${pad}\`\`\``);
+      const fence = '`'.repeat(Math.max(3, ...Array.from(text.matchAll(/`+/g), (m) => m[0].length + 1)));
+      return withKids(`${pad}${fence}${lang}\n${text}\n${pad}${fence}`);
     }
     case 'divider':
       return `${pad}---`;
@@ -179,33 +341,43 @@ function blockMd(b: AnyBlock, depth: number, index: number): string {
       return p.url ? `${pad}![${String(p.caption ?? p.name ?? '')}](${String(p.url)})` : '';
     case 'table': {
       const rows = ((b.content as { rows?: { cells: unknown[] }[] })?.rows ?? []).map(
-        (r) => '| ' + r.cells.map((cell) => inlineMd((cell as { content?: unknown })?.content ?? cell)).join(' | ') + ' |',
+        (r) =>
+          '| ' + r.cells.map((cell) => inlineMd((cell as { content?: unknown })?.content ?? cell)).join(' | ') + ' |',
       );
       if (rows.length) rows.splice(1, 0, '|' + ' --- |'.repeat((rows[0].match(/\|/g)?.length ?? 2) - 1));
       return rows.map((r) => pad + r).join('\n');
     }
     default: {
       // A paragraph that merely starts like markdown syntax must stay a paragraph.
-      const text = inlineMd(b.content).replace(/^(#{1,6}\s|[-+]\s|>|\d+[.)]\s)/, '\\$1');
+      const text = inlineMd(b.content);
       return withKids(pad + text);
     }
   }
 }
 
-export function blocksToMarkdown(blocks: AnyBlock[]): string {
+function renderBlocks(blocks: AnyBlock[], depth: number): string {
   const parts: string[] = [];
   blocks.forEach((b, i) => {
     // Consecutive list items of one kind stay one list; everything else gets a blank line.
     const prev = blocks[i - 1];
-    const list = (t?: string) => t === 'bulletListItem' || t === 'numberedListItem' || t === 'checkListItem' || t === 'toggleListItem';
-    let index = 0;
-    if (b.type === 'numberedListItem') for (let j = i - 1; j >= 0 && blocks[j].type === 'numberedListItem'; j--) index++;
-    const md = blockMd(b, 0, index);
+    const list = (t?: string) =>
+      t === 'bulletListItem' || t === 'numberedListItem' || t === 'checkListItem' || t === 'toggleListItem';
+    let first = i;
+    if (b.type === 'numberedListItem') while (first > 0 && blocks[first - 1].type === 'numberedListItem') first--;
+    const ordinal = Number(blocks[first].props?.start ?? 1) + i - first;
+    // Markdown has only one start value per list; preserve exceptional starts
+    // on a later item with the reversible extension.
+    const exceptionalStart = b.type === 'numberedListItem' && first !== i && b.props?.start !== undefined;
+    const md = blockMd(b, depth, ordinal, exceptionalStart);
     if (!md && b.type === 'paragraph') {
       parts.push('\n');
       return;
     }
     parts.push((i > 0 && !(list(b.type) && prev?.type === b.type) ? '\n' : '') + md + '\n');
   });
-  return parts.join('').replace(/\n{3,}/g, '\n\n').trim() + '\n';
+  return parts.join('');
+}
+
+export function blocksToMarkdown(blocks: AnyBlock[]): string {
+  return renderBlocks(blocks, 0).trim() + '\n';
 }

@@ -52,6 +52,35 @@ export function ddl(schema = 'atlas'): string {
   created_at timestamptz not null default now()
 );`,
     `alter table ${schema}.files enable row level security;`,
+    // Resumable uploads stay private; each HTTP request carries only one small chunk.
+    `create table if not exists ${schema}.file_uploads (
+  id text primary key,
+  key_hash text not null,
+  owner_hash text not null,
+  doc_id text not null,
+  member_id text not null,
+  workspace_id text not null,
+  name text not null,
+  content_type text not null,
+  size integer not null check (size between 0 and 104857600),
+  sha256 text not null,
+  next_index integer not null default 0,
+  received_bytes integer not null default 0,
+  storage_id text,
+  expires_at timestamptz not null,
+  created_at timestamptz not null default now()
+);`,
+    `create index if not exists file_uploads_by_expiry on ${schema}.file_uploads (expires_at);`,
+    `create index if not exists file_uploads_by_owner on ${schema}.file_uploads (owner_hash, expires_at);`,
+    `alter table ${schema}.file_uploads enable row level security;`,
+    `create table if not exists ${schema}.file_upload_chunks (
+  upload_id text not null references ${schema}.file_uploads(id) on delete cascade,
+  chunk_index integer not null check (chunk_index >= 0),
+  content bytea not null check (octet_length(content) between 1 and 1048576),
+  sha256 text not null,
+  primary key (upload_id, chunk_index)
+);`,
+    `alter table ${schema}.file_upload_chunks enable row level security;`,
   ];
   for (const t of allTables()) {
     for (const i of t.indexes) {

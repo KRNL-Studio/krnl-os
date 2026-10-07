@@ -1,5 +1,5 @@
 import { v } from 'convex/values';
-import { internalMutation, mutation, query } from './_generated/server';
+import { action, internalMutation, mutation, query } from './_generated/server';
 import type { MutationCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { internal } from './_generated/api';
@@ -21,7 +21,11 @@ const docMeta = v.object({
 });
 
 function excerpt(md: string) {
-  return md.replace(/[#>*_`[\]()!-]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 160);
+  return md
+    .replace(/[#>*_`[\]()!-]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 160);
 }
 
 /** The docs in a project (or the workspace's own, with no project), newest edit first. */
@@ -85,7 +89,15 @@ export const get = query({
 export async function createDoc(
   ctx: MutationCtx,
   me: Doc<'members'>,
-  a: { projectId?: Id<'projects'>; parentId?: Id<'docs'>; folderId?: Id<'folders'>; title?: string; markdown?: string; icon?: string },
+  a: {
+    projectId?: Id<'projects'>;
+    parentId?: Id<'docs'>;
+    folderId?: Id<'folders'>;
+    title?: string;
+    markdown?: string;
+    icon?: string;
+  },
+  options: { seed?: boolean } = {},
 ) {
   if (a.projectId) {
     const p = await ctx.db.get('projects', a.projectId);
@@ -100,7 +112,19 @@ export async function createDoc(
   }
   if (a.parentId) {
     const parent = await ctx.db.get('docs', a.parentId);
-    if (!parent || parent.workspaceId !== me.workspaceId || parent.projectId !== a.projectId) fail('bad_request', 'That parent page is elsewhere');
+    if (!parent || parent.archived || parent.workspaceId !== me.workspaceId || parent.projectId !== a.projectId)
+      fail('bad_request', 'That parent page is elsewhere or archived');
+    const seen = new Set<string>();
+    let ancestor: Doc<'docs'> | null = parent;
+    for (let depth = 1; ancestor; depth++) {
+      if (depth >= 32 || seen.has(ancestor._id)) fail('bad_request', 'Document nesting limit or ancestor cycle');
+      if (ancestor.archived || ancestor.workspaceId !== me.workspaceId || ancestor.projectId !== a.projectId)
+        fail('bad_request', 'Invalid document ancestor');
+      seen.add(ancestor._id);
+      if (!ancestor.parentId) break;
+      ancestor = await ctx.db.get('docs', ancestor.parentId);
+      if (!ancestor) fail('bad_request', 'Missing document ancestor');
+    }
     folderId = (await ac.docPlace(parent)).folderId;
   }
   await assertCanAt(ctx, me, { projectId: a.projectId, folderId }, 'docs', 'edit', 'page');
@@ -118,7 +142,8 @@ export async function createDoc(
     updatedAt: now,
     archived: false,
   });
-  await ctx.scheduler.runAfter(0, internal.docsNode.seed, { docId: id, markdown: a.markdown });
+  if (options.seed !== false)
+    await ctx.scheduler.runAfter(0, internal.docsNode.seed, { docId: id, markdown: a.markdown });
   return id;
 }
 
@@ -147,12 +172,28 @@ async function editable(ctx: MutationCtx, docId: Id<'docs'>) {
 }
 
 export const update = mutation({
-  args: { docId: v.id('docs'), title: v.optional(v.string()), icon: v.optional(v.union(v.string(), v.null())), archived: v.optional(v.boolean()) },
+  args: {
+    docId: v.id('docs'),
+    title: v.optional(v.string()),
+    icon: v.optional(v.union(v.string(), v.null())),
+    archived: v.optional(v.boolean()),
+  },
   returns: v.null(),
   handler: async (ctx, { docId, title, icon, archived }) => {
-    const { me } = await editable(ctx, docId);
+    const { doc, me } = await editable(ctx, docId);
     const patch: Partial<Doc<'docs'>> = { updatedAt: Date.now(), updatedBy: me._id };
-    if (title !== undefined) patch.title = title.trim().slice(0, 200) || 'Untitled';
+    if (title !== undefined) {
+      patch.title = title.trim().slice(0, 200) || 'Untitled';
+      if (patch.title !== doc.title) {
+        patch.sourceRevision = undefined;
+        patch.sourceBaseVersion = undefined;
+        if (doc.status === 'approved' || doc.status === 'in_review') {
+          patch.status = 'draft';
+          patch.reviewedAt = undefined;
+          patch.reviewedBy = undefined;
+        }
+      }
+    }
     if (icon !== undefined) patch.icon = icon ?? undefined;
     if (archived !== undefined) patch.archived = archived;
     await ctx.db.patch('docs', docId, patch);
@@ -163,9 +204,95 @@ export const update = mutation({
 export const saveMarkdown = internalMutation({
   args: { docId: v.id('docs'), markdown: v.string() },
   returns: v.null(),
-  handler: async (ctx, { docId, markdown }) => {
+  handler: async (ctx, { docId }) => {
     const doc = await ctx.db.get('docs', docId);
-    if (doc && doc.markdown !== markdown) await ctx.db.patch('docs', docId, { markdown: markdown.slice(0, 900_000) });
+    if (doc) {
+      const { liveDocument, recordDocument } = await import('./prosemirror');
+      const { documentMarkdown } = await import('./lib/document');
+      const live = await liveDocument(ctx, docId);
+      if (!doc.revision || doc.markdown !== documentMarkdown(live.doc))
+        await recordDocument(ctx, docId, doc.updatedBy, 'refresh live document', live.doc);
+    }
     return null;
+  },
+});
+
+export const recordInitial = internalMutation({
+  args: { docId: v.id('docs') },
+  returns: v.null(),
+  handler: async (ctx, { docId }) => {
+    const doc = await ctx.db.get('docs', docId);
+    if (doc && !doc.revision) {
+      const { recordDocument } = await import('./prosemirror');
+      await recordDocument(ctx, docId, doc.createdBy, 'created');
+    }
+    return null;
+  },
+});
+export const revisions = query({
+  args: { docId: v.id('docs') },
+  returns: v.array(schema.doc('docRevisions')),
+  handler: async (ctx, { docId }) => {
+    const { documentAccess } = await import('./prosemirror');
+    await documentAccess(ctx, docId);
+    return await ctx.db
+      .query('docRevisions')
+      .withIndex('by_docId_and_revision', (q) => q.eq('docId', docId))
+      .order('desc')
+      .take(100);
+  },
+});
+export const revision = query({
+  args: { docId: v.id('docs'), revision: v.number() },
+  returns: v.union(v.null(), schema.doc('docRevisions')),
+  handler: async (ctx, { docId, revision }) => {
+    const { documentAccess } = await import('./prosemirror');
+    await documentAccess(ctx, docId);
+    return await ctx.db
+      .query('docRevisions')
+      .withIndex('by_docId_and_revision', (q) => q.eq('docId', docId).eq('revision', revision))
+      .unique();
+  },
+});
+const documentResult = v.object({
+  revision: v.number(),
+  baseVersion: v.number(),
+  markdown: v.string(),
+  blocks: v.array(v.any()),
+});
+export const write = action({
+  args: {
+    docId: v.id('docs'),
+    markdown: v.optional(v.string()),
+    blocks: v.optional(v.array(v.any())),
+    mode: v.optional(v.union(v.literal('replace'), v.literal('append'))),
+    expectedRevision: v.optional(v.number()),
+    baseVersion: v.optional(v.number()),
+    reason: v.optional(v.string()),
+  },
+  returns: documentResult,
+  handler: async (ctx, a): Promise<{ revision: number; baseVersion: number; markdown: string; blocks: unknown[] }> => {
+    return await ctx.runAction(internal.docsNode.writeDocument, { ...a, reason: a.reason ?? 'human write' });
+  },
+});
+export const restore = action({
+  args: {
+    docId: v.id('docs'),
+    revision: v.number(),
+    expectedRevision: v.optional(v.number()),
+    baseVersion: v.optional(v.number()),
+  },
+  returns: documentResult,
+  handler: async (ctx, a): Promise<{ revision: number; baseVersion: number; markdown: string; blocks: unknown[] }> => {
+    const { api } = await import('./_generated/api');
+    const snapshot = await ctx.runQuery(api.docs.revision, { docId: a.docId, revision: a.revision });
+    if (!snapshot) fail('not_found', 'No such revision');
+    return await ctx.runAction(internal.docsNode.writeDocument, {
+      docId: a.docId,
+      ...(snapshot.blocks ? { blocks: snapshot.blocks } : { markdown: snapshot.markdown }),
+      expectedRevision: a.expectedRevision,
+      baseVersion: a.baseVersion,
+      reason: `restore revision ${a.revision}`,
+    });
   },
 });

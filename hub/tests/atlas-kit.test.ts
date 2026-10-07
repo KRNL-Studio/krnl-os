@@ -5,7 +5,8 @@ import { afterEach, expect, test, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { createServer } from 'node:http';
 import { generateKeyPairSync, sign } from 'node:crypto';
 // @ts-expect-error plain JS module served to users
 import { applyUpdate, checkForUpdate, exitWhenKitChanges, localKitVersion, recordInstalledKit, recoverKit } from '../public/agent/atlas-kit.mjs';
@@ -237,15 +238,105 @@ test('an explicit recovery age limit leaves the kit untouched until the journal 
 
 test('the runner repairs a half-swapped kit before loading the rest of it', async () => {
   const dir = installed({ real: true });
+  // These are newly introduced dependencies, absent from the previous install.
+  fs.rmSync(path.join(dir, 'atlas-tools.mjs'));
+  fs.rmSync(path.join(dir, 'atlas-knowledge.mjs'));
   const pub = publish('2', { real: true });
-  const { order } = await crashAfter(6, dir, pub);
+  const beforeRunner = Object.keys(pub.manifest.files).filter(name => name !== 'atlas-runner.mjs');
+  const interruptedAfter = beforeRunner.indexOf('atlas-mcp.mjs') + 1;
+  expect(interruptedAfter).toBeGreaterThan(0);
+  const { order } = await crashAfter(interruptedAfter, dir, pub);
   expect(order).toContain('atlas-live.mjs'); // the new atlas-live.mjs is in, the old runner still runs
+  expect(order).toContain('atlas-mcp.mjs');
+  expect(fs.existsSync(path.join(dir, 'atlas-tools.mjs'))).toBe(false);
+  expect(fs.existsSync(path.join(dir, 'atlas-tools.mjs.new'))).toBe(true);
   const r = spawnSync(process.execPath, [path.join(dir, 'atlas-runner.mjs'), '--config', path.join(dir, 'no-such-config.json')], { encoding: 'utf8', env: { ...process.env, HOME: dir } });
   expect(r.stdout).toContain(`finished an interrupted kit update to ${pub.manifest.version}`);
   expect(r.stderr).toContain('no config at'); // and then it carried on as usual
   for (const f of KIT_FILES as string[]) expect(fs.readFileSync(path.join(dir, f), 'utf8')).toContain('// release 2');
   expect(localKitVersion(dir)).toBe(pub.manifest.version);
   expect(fs.existsSync(path.join(dir, 'kit.pending'))).toBe(false);
+});
+
+test('every relative module dependency is covered by the signed kit and every setup downloader', () => {
+  const files = new Set(KIT_FILES as string[]);
+  for (const file of files) {
+    const text = fs.readFileSync(path.join(AGENT, file), 'utf8');
+    for (const match of text.matchAll(/(?:from\s*|import\s*\()\s*['"]\.\/([^'"]+\.mjs)['"]/g)) expect(files.has(match[1]), `${file} imports unsigned dependency ${match[1]}`).toBe(true);
+  }
+  for (const entry of ['setup.sh', 'setup.ps1', 'update.sh']) {
+    const text = fs.readFileSync(path.join(AGENT, entry), 'utf8');
+    expect(text).toContain('atlas-tools.mjs');
+    expect(text).toContain('atlas-knowledge.mjs');
+  }
+});
+
+const bootstrapSource = () => /<<'ATLAS_BOOTSTRAP'\n([\s\S]*?)\nATLAS_BOOTSTRAP/.exec(fs.readFileSync(path.join(AGENT, 'setup.sh'), 'utf8'))![1];
+
+async function manualBootstrap(dir: string, pub: ReturnType<typeof publish>) {
+  const server = createServer((req, res) => {
+    const name = req.url?.replace(/^\/agent\//, '') || '';
+    const body = pub.served[name]; res.writeHead(body ? 200 : 404); res.end(body || 'Not found');
+  });
+  await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('No test server address');
+  const url = `http://127.0.0.1:${address.port}`;
+  const source = bootstrapSource().replace(/const PINNED_KEY = '[^']+'/u, `const PINNED_KEY = '${publicKey}'`);
+  try {
+    return await new Promise<{ code: number | null; stdout: string; stderr: string }>((resolve, reject) => {
+      const child = spawn(process.execPath, ['--input-type=module', '-', url, dir], { stdio: ['pipe', 'pipe', 'pipe'], timeout: 20_000 });
+      let stdout = '', stderr = '';
+      child.stdout.on('data', data => { stdout += data.toString(); }); child.stderr.on('data', data => { stderr += data.toString(); });
+      child.once('error', reject); child.once('close', code => resolve({ code, stdout, stderr })); child.stdin.end(source);
+    });
+  } finally { server.closeAllConnections(); await new Promise<void>(resolve => server.close(() => resolve())); }
+}
+
+test('manual setup and update share the pinned verifier before loading downloaded code', () => {
+  const expected = bootstrapSource();
+  const shell = fs.readFileSync(path.join(AGENT, 'update.sh'), 'utf8');
+  expect(/<<'ATLAS_BOOTSTRAP'\n([\s\S]*?)\nATLAS_BOOTSTRAP/.exec(shell)![1]).toBe(expected);
+  const powershell = fs.readFileSync(path.join(AGENT, 'setup.ps1'), 'utf8');
+  expect(/\$bootstrap = @'\n([\s\S]*?)\n'@/.exec(powershell)![1]).toBe(expected);
+  const pinned = /KIT_PUBLIC_KEY = '([^']+)'/.exec(fs.readFileSync(path.join(AGENT, 'atlas-kit.mjs'), 'utf8'))![1];
+  expect(expected).toContain(`const PINNED_KEY = '${pinned}'`);
+  expect(powershell).toMatch(/if \(\$LASTEXITCODE -ne 0\)/);
+});
+
+test('manual bootstrap installs every signed dependency while preserving paired config', async () => {
+  const dir = installed(), pub = publish('bootstrap', { real: true });
+  const config = fs.readFileSync(path.join(dir, 'agent.json'), 'utf8');
+  const result = await manualBootstrap(dir, pub);
+  expect(result.code, result.stderr).toBe(0);
+  expect(result.stdout).toContain(`verified kit ${pub.manifest.version}`);
+  expect(fs.readFileSync(path.join(dir, 'agent.json'), 'utf8')).toBe(config);
+  for (const file of KIT_FILES as string[]) expect(fs.readFileSync(path.join(dir, file))).toEqual(pub.served[file]);
+  expect(localKitVersion(dir)).toBe(pub.manifest.version);
+});
+
+test('manual bootstrap rejects wrong signatures and tampered bootstrap modules before installation', async () => {
+  const dir = installed(), before = snapshot(dir);
+  const wrong = publish('wrong', { real: true, key: keypair().privateKey });
+  const signature = await manualBootstrap(dir, wrong);
+  expect(signature.code).not.toBe(0); expect(signature.stderr).toContain('not signed by Atlas'); expect(snapshot(dir)).toEqual(before);
+  const tampered = publish('tampered', { real: true });
+  tampered.served['atlas-kit.mjs'] = Buffer.from("throw new Error('UNVERIFIED MODULE EXECUTED');\n");
+  const module = await manualBootstrap(dir, tampered);
+  expect(module.code).not.toBe(0); expect(module.stderr).toContain('does not match the signed kit');
+  expect(module.stderr).not.toContain('UNVERIFIED MODULE EXECUTED'); expect(snapshot(dir)).toEqual(before);
+});
+
+test('manual bootstrap refuses a signed kit missing its verifier or tampered new catalog without replacing the old kit', async () => {
+  const dir = installed(), before = snapshot(dir), missing = publish('missing', { real: true });
+  const manifest = JSON.parse(missing.served['kit.json'].toString()); delete manifest.files['atlas-kit.mjs'];
+  const json = Buffer.from(JSON.stringify(manifest)); missing.served['kit.json'] = json;
+  missing.served['kit.sig'] = Buffer.from(sign(null, json, privateKey).toString('base64'));
+  const absent = await manualBootstrap(dir, missing);
+  expect(absent.code).not.toBe(0); expect(absent.stderr).toContain('Signed kit is missing atlas-kit.mjs'); expect(snapshot(dir)).toEqual(before);
+  const tampered = publish('catalog', { real: true }); tampered.served['atlas-tools.mjs'] = Buffer.from('tampered catalog');
+  const catalog = await manualBootstrap(dir, tampered);
+  expect(catalog.code).not.toBe(0); expect(catalog.stderr).toContain('atlas-tools.mjs does not match kit.json'); expect(snapshot(dir)).toEqual(before);
 });
 
 test('a kit downloaded by hand is recorded only when it matches the signed kit.json', async () => {

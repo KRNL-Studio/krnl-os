@@ -1,15 +1,53 @@
-import { lazy, Suspense } from 'react';
+import { lazy, Suspense, useState } from 'react';
 import { useBlockNoteSync } from '@convex-dev/prosemirror-sync/blocknote';
+import { PagePicker } from '@/knowledge/PagePicker';
+import { useDocumentAttachments } from '@/knowledge/attachments';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 
 const BlockNoteRender = lazy(() => import('./BlockNoteRender').then((m) => ({ default: m.BlockNoteRender })));
 
-export function DocEditor({ docId, editable }: { docId: Id<'docs'>; editable: boolean }) {
-  const sync = useBlockNoteSync(api.prosemirror, docId);
-  if (sync.isLoading) return <p className="px-3 sm:px-[54px] text-sm text-muted-foreground">Opening…</p>;
-  if (!sync.editor) return <p className="px-3 sm:px-[54px] text-sm text-muted-foreground">Preparing the page…</p>;
-  return <Suspense fallback={<p className="px-3 sm:px-[54px] text-sm text-muted-foreground">Opening editor…</p>}>
-    <BlockNoteRender editor={sync.editor} editable={editable} />
-  </Suspense>;
+export function DocEditor({
+  docId,
+  workspaceId,
+  editable,
+}: {
+  docId: Id<'docs'>;
+  workspaceId: Id<'workspaces'>;
+  editable: boolean;
+}) {
+  const [open, setOpen] = useState(false);
+  const { uploadFile, resolveFileUrl } = useDocumentAttachments(docId);
+  const sync = useBlockNoteSync(api.prosemirror, docId, { editorOptions: { uploadFile, resolveFileUrl } });
+  if (sync.isLoading) return <p className="px-3 text-sm text-muted-foreground sm:px-[54px]">Opening editor…</p>;
+  if (!sync.editor) return <p className="px-3 text-sm text-muted-foreground sm:px-[54px]">Preparing the page…</p>;
+  const editor = sync.editor;
+  return (
+    <Suspense fallback={<p className="px-3 text-sm text-muted-foreground sm:px-[54px]">Opening editor…</p>}>
+      {editable && (
+        <>
+          {open && (
+            <div id="document-page-picker" className="mx-3 mb-3 border-y py-3 sm:mx-[54px]">
+              <PagePicker
+                workspaceId={workspaceId}
+                excludeId={docId}
+                label="Find a page to insert"
+                onSelect={(hit) => {
+                  editor.createLink(new URL(hit.url, location.origin).href, hit.title);
+                  editor.focus();
+                  setOpen(false);
+                }}
+              />
+            </div>
+          )}
+        </>
+      )}
+      <BlockNoteRender
+        editor={editor}
+        editable={editable}
+        onInsertLink={() => setOpen((value) => !value)}
+        linkPickerOpen={open}
+      />
+    </Suspense>
+  );
 }

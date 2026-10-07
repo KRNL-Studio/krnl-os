@@ -1,0 +1,909 @@
+import { ConvexError, v, type Infer } from 'convex/values';
+import { action, internalMutation, internalQuery, mutation, query } from './_generated/server';
+import type { ActionCtx, MutationCtx, QueryCtx } from './_generated/server';
+import type { Doc, Id } from './_generated/dataModel';
+import { internal } from './_generated/api';
+import {
+  access,
+  assertCanAt,
+  atLeast,
+  audienceOf,
+  fail,
+  isAdmin,
+  requireMember,
+  sameAudience,
+  type Access,
+} from './lib/access';
+import {
+  boardText,
+  internalDocTargets,
+  markdownText,
+  matchesWords,
+  MAX_DOCUMENT_DEPTH,
+  MAX_LINKS,
+  MAX_RELATIONS,
+  pageSize,
+  reviewDate,
+  richText,
+  SEARCH_SCAN_SIZE,
+  searchWords,
+  snippet,
+  tags,
+} from './lib/knowledge';
+import { createDoc } from './docs';
+
+type Ctx = QueryCtx | MutationCtx;
+const paginationOpts = v.object({
+  numItems: v.number(),
+  cursor: v.union(v.string(), v.null()),
+  endCursor: v.optional(v.union(v.string(), v.null())),
+  id: v.optional(v.number()),
+  maximumRowsRead: v.optional(v.number()),
+  maximumBytesRead: v.optional(v.number()),
+});
+const docType = v.union(
+  v.literal('note'),
+  v.literal('brief'),
+  v.literal('decision'),
+  v.literal('procedure'),
+  v.literal('reference'),
+);
+const status = v.union(v.literal('draft'), v.literal('in_review'), v.literal('approved'), v.literal('superseded'));
+const callerArgs = {
+  tokenHash: v.optional(v.string()),
+  agent: v.optional(v.string()),
+  mcpTokenHash: v.optional(v.string()),
+};
+export type KnowledgeCaller = { tokenHash?: string; agent?: string; mcpTokenHash?: string };
+const metadataArgs = {
+  expectedRevision: v.optional(v.number()),
+  docType: v.optional(docType),
+  status: v.optional(status),
+  tags: v.optional(v.array(v.string())),
+  reviewDueAt: v.optional(v.union(v.number(), v.null())),
+  supersededBy: v.optional(v.union(v.id('docs'), v.null())),
+  sourceUrl: v.optional(v.union(v.string(), v.null())),
+};
+const pageArgs = {
+  workspaceId: v.id('workspaces'),
+  projectId: v.optional(v.id('projects')),
+  paginationOpts,
+  docType: v.optional(docType),
+  status: v.optional(status),
+  tag: v.optional(v.string()),
+  archived: v.optional(v.boolean()),
+  folderId: v.optional(v.union(v.id('folders'), v.null())),
+  folderIds: v.optional(v.array(v.id('folders'))),
+};
+type PageArgs = Infer<ReturnType<typeof pageValidator>>;
+function pageValidator() {
+  return v.object(pageArgs);
+}
+
+async function human(ctx: Ctx, workspaceId: Id<'workspaces'>) {
+  const me = await requireMember(ctx, workspaceId);
+  if (me.kind !== 'human') fail('forbidden', 'Human membership required');
+  return me;
+}
+
+/** Re-resolve the caller in the final transaction, including run narrowing/OAuth revocation. */
+async function memberFor(ctx: Ctx, workspaceId: Id<'workspaces'>, caller: KnowledgeCaller, edit = false) {
+  if (
+    (caller.tokenHash !== undefined || caller.agent !== undefined) &&
+    (!caller.tokenHash || !caller.agent || caller.mcpTokenHash !== undefined)
+  ) {
+    fail('bad_request', 'Use exactly one complete knowledge caller');
+  }
+  if (caller.mcpTokenHash !== undefined && !caller.mcpTokenHash) fail('unauthorized', 'Invalid OAuth token');
+  if (caller.mcpTokenHash) {
+    const { principalFor } = await import('./mcpOAuth');
+    const principal = await principalFor(ctx, caller.mcpTokenHash);
+    if (!principal || principal.workspaceId !== workspaceId || (edit && principal.scope !== 'write')) {
+      fail('forbidden', 'OAuth grant does not allow this knowledge operation');
+    }
+    return principal.member;
+  }
+  if (caller.tokenHash || caller.agent) {
+    if (!caller.tokenHash || !caller.agent) fail('unauthorized', 'Supply the agent and its key together');
+    const { readAgentMember, agentFor } = await import('./agentApi');
+    const me = edit
+      ? (await agentFor(ctx as MutationCtx, caller.tokenHash, caller.agent)).me
+      : await readAgentMember(ctx, caller.tokenHash, caller.agent);
+    if (!me || me.workspaceId !== workspaceId) fail('forbidden', 'You are not in this workspace');
+    return me;
+  }
+  return human(ctx, workspaceId);
+}
+
+async function visible(ctx: Ctx, me: Doc<'members'>, id: Id<'docs'>, ac = access(ctx, me)) {
+  const doc = await ctx.db.get('docs', id);
+  if (!doc || doc.workspaceId !== me.workspaceId) return null;
+  return atLeast((await ac.at(await ac.docPlace(doc))).docs, 'view') ? doc : null;
+}
+
+async function editable(ctx: MutationCtx, me: Doc<'members'>, id: Id<'docs'>) {
+  const ac = access(ctx, me);
+  const doc = await visible(ctx, me, id, ac);
+  if (!doc || doc.archived) fail('not_found', 'No such document');
+  await assertCanAt(ctx, me, await ac.docPlace(doc), 'docs', 'edit', 'document');
+  return doc;
+}
+
+async function docHuman(ctx: Ctx, id: Id<'docs'>) {
+  const doc = await ctx.db.get('docs', id);
+  if (!doc) fail('not_found', 'No such document');
+  return human(ctx, doc.workspaceId);
+}
+
+/** Cursor filters are bound to their endpoint/member, so reusing one cannot skip another query. */
+function decodeCursor<T>(cursor: string | null, scope: string, validate: (value: unknown) => value is T): T | null {
+  if (!cursor) return null;
+  if (cursor.length > 32_000) fail('bad_request', 'Invalid knowledge cursor');
+  try {
+    const parsed = JSON.parse(cursor) as { version?: number; scope?: string; position?: unknown };
+    if (parsed.version !== 1 || parsed.scope !== scope || !validate(parsed.position)) throw new Error();
+    return parsed.position;
+  } catch {
+    fail('bad_request', 'Invalid knowledge cursor');
+  }
+}
+function encodeCursor(scope: string, position: unknown) {
+  return JSON.stringify({ version: 1, scope, position });
+}
+
+export async function pageFor(ctx: Ctx, me: Doc<'members'>, args: PageArgs) {
+  pageSize(args.paginationOpts.numItems);
+  if (args.workspaceId !== me.workspaceId) fail('not_found', 'No such workspace');
+  if (args.folderIds && args.folderIds.length > 2000) fail('bad_request', 'Too many folder filters');
+  const scope = JSON.stringify([
+    'page',
+    me.workspaceId,
+    me._id,
+    args.projectId ?? null,
+    args.docType ?? null,
+    args.status ?? null,
+    args.tag ?? null,
+    !!args.archived,
+    args.folderId ?? null,
+    args.folderId === undefined,
+    [...(args.folderIds ?? [])].sort(),
+  ]);
+  const cursor = decodeCursor(args.paginationOpts.cursor, scope, (p): p is string => typeof p === 'string');
+  const endCursor = decodeCursor(
+    args.paginationOpts.endCursor ?? null,
+    scope,
+    (p): p is string => typeof p === 'string',
+  );
+  const rows = await ctx.db
+    .query('docs')
+    .withIndex('by_workspaceId', (q) => q.eq('workspaceId', me.workspaceId))
+    .order('desc')
+    .paginate({ numItems: args.paginationOpts.numItems, cursor, endCursor });
+  const ac = access(ctx, me);
+  const known = new Map(rows.page.map((doc) => [doc._id, doc]));
+  const names = new Map<string, string>();
+  const page = [];
+  for (const doc of rows.page) {
+    if (args.projectId !== undefined && doc.projectId !== args.projectId) continue;
+    if (
+      !!doc.archived !== !!args.archived ||
+      (args.docType && (doc.docType ?? 'note') !== args.docType) ||
+      (args.status && (doc.status ?? 'draft') !== args.status) ||
+      (args.tag && !doc.tags?.includes(args.tag))
+    )
+      continue;
+    const place = await ac.docPlace(doc, known);
+    if (args.folderId !== undefined && place.folderId !== (args.folderId ?? undefined)) continue;
+    if (args.folderIds && (!place.folderId || !args.folderIds.includes(place.folderId))) continue;
+    if (!atLeast((await ac.at(place)).docs, 'view')) continue;
+    if (!names.has(doc.updatedBy))
+      names.set(doc.updatedBy, (await ctx.db.get('members', doc.updatedBy))?.name ?? 'Someone');
+    const { markdown, blocks: _blocks, ...metadata } = doc;
+    page.push({
+      ...metadata,
+      docType: doc.docType ?? 'note',
+      status: doc.status ?? 'draft',
+      effectiveFolderId: place.folderId,
+      excerpt: markdownText(doc.blocks ? richText(doc.blocks) : markdown).slice(0, 160),
+      updatedByLabel: names.get(doc.updatedBy)!,
+    });
+  }
+  return { page, isDone: rows.isDone, continueCursor: rows.isDone ? '' : encodeCursor(scope, rows.continueCursor) };
+}
+export const page = query({
+  args: pageArgs,
+  returns: v.any(),
+  handler: async (ctx, a) => pageFor(ctx, await human(ctx, a.workspaceId), a),
+});
+
+const searchArgs = {
+  workspaceId: v.id('workspaces'),
+  projectId: v.optional(v.id('projects')),
+  q: v.string(),
+  paginationOpts,
+  type: v.optional(v.union(v.literal('doc'), v.literal('message'), v.literal('issue'), v.literal('board'))),
+};
+type SearchArgs = Infer<ReturnType<typeof searchValidator>>;
+function searchValidator() {
+  return v.object(searchArgs);
+}
+const searchTables = ['docs', 'messages', 'issues', 'boards'] as const;
+const searchTypes = ['doc', 'message', 'issue', 'board'] as const;
+type SearchPosition = { stage: number; cursor: string | null; pending: string[]; done: boolean };
+export type SearchHit = {
+  type: (typeof searchTypes)[number];
+  id: string;
+  title: string;
+  snippet: string;
+  url: string;
+  projectId?: Id<'projects'>;
+  docId?: Id<'docs'>;
+  revision?: number;
+  status?: string;
+  citation: { id: string; url: string; title: string; revision?: number };
+};
+function searchPosition(value: unknown): value is SearchPosition {
+  if (!value || typeof value !== 'object') return false;
+  const p = value as SearchPosition;
+  return (
+    Number.isInteger(p.stage) &&
+    p.stage >= 0 &&
+    p.stage < 4 &&
+    (p.cursor === null || typeof p.cursor === 'string') &&
+    typeof p.done === 'boolean' &&
+    Array.isArray(p.pending) &&
+    p.pending.length <= SEARCH_SCAN_SIZE &&
+    p.pending.every((id) => typeof id === 'string' && id.length <= 100)
+  );
+}
+function resourceUrl(workspaceId: Id<'workspaces'>, projectId: Id<'projects'> | undefined, kind: string, id: string) {
+  return `/w/${workspaceId}/${projectId ? `p/${projectId}/` : ''}${kind}/${id}`;
+}
+
+async function hitFor(
+  ctx: Ctx,
+  ac: Access,
+  stage: number,
+  row: unknown,
+  args: SearchArgs,
+  words: string[],
+): Promise<SearchHit | null> {
+  if (!row || typeof row !== 'object') return null;
+  const type = searchTypes[stage];
+  const data = row as Doc<'docs'> & Doc<'messages'> & Doc<'issues'> & Doc<'boards'>;
+  if (data.workspaceId !== ac.me.workspaceId) return null;
+  let place: { projectId?: Id<'projects'>; folderId?: Id<'folders'> } = data;
+  let feature: 'docs' | 'chat' | 'issues' | 'boards';
+  let channel: Doc<'channels'> | null = null;
+  if (type === 'doc') {
+    if (data.archived) return null;
+    place = await ac.docPlace(data);
+    feature = 'docs';
+  } else if (type === 'message') {
+    channel = await ctx.db.get('channels', data.channelId);
+    if (!channel || channel.workspaceId !== ac.me.workspaceId) return null;
+    place = channel;
+    feature = 'chat';
+  } else if (type === 'issue') feature = 'issues';
+  else {
+    if (data.archived) return null;
+    feature = 'boards';
+  }
+  if (
+    (args.projectId !== undefined && place.projectId !== args.projectId) ||
+    !atLeast((await ac.at(place))[feature], 'view')
+  )
+    return null;
+  let title: string, text: string, url: string;
+  if (type === 'doc') {
+    title = data.title;
+    text = [title, ...(data.tags ?? []), data.blocks ? richText(data.blocks) : markdownText(data.markdown)].join('\n');
+    url = resourceUrl(ac.me.workspaceId, data.projectId, 'docs', data._id);
+  } else if (type === 'message') {
+    title = `#${channel!.name}`;
+    text = [channel!.name, markdownText(data.body)].join('\n');
+    url = resourceUrl(ac.me.workspaceId, channel!.projectId, 'chat', channel!._id) + `?m=${data.parentId ?? data._id}`;
+  } else if (type === 'issue') {
+    title = data.title;
+    text = [title, markdownText(data.description ?? ''), ...(data.labels ?? [])].join('\n');
+    url = resourceUrl(ac.me.workspaceId, data.projectId, 'issues', data._id);
+  } else {
+    title = data.name;
+    const pending = await ctx.db
+      .query('boardOps')
+      .withIndex('by_boardId', (q) => q.eq('boardId', data._id).gt('_creationTime', data.snapshotAt))
+      .take(501);
+    if (pending.length > 500)
+      fail('bad_request', 'Too many pending board changes to search; save a board snapshot first');
+    const contents = boardText(
+      data.board,
+      pending.map((op) => op.op),
+    );
+    text = `${title}\n${contents}`;
+    url = resourceUrl(ac.me.workspaceId, data.projectId, 'boards', data._id);
+  }
+  if (!matchesWords(text, words)) return null;
+  const revision = type === 'doc' ? (data.revision ?? 0) : undefined;
+  return {
+    type,
+    id: data._id,
+    title,
+    snippet: snippet(text, words),
+    projectId: place.projectId,
+    docId: type === 'doc' ? data._id : undefined,
+    revision,
+    status: type === 'doc' ? (data.status ?? 'draft') : undefined,
+    url,
+    citation: { id: data._id, url, title, revision },
+  };
+}
+
+/** One bounded database scan per call; pending visible hits keep pages full without dropping rows. */
+export async function searchFor(ctx: Ctx, me: Doc<'members'>, args: SearchArgs) {
+  const limit = pageSize(args.paginationOpts.numItems);
+  if (args.workspaceId !== me.workspaceId) fail('not_found', 'No such workspace');
+  const words = searchWords(args.q);
+  // Cross-table scan cursors also hold pending permission-filtered hits. Native
+  // usePaginatedQuery's pinned database ranges cannot represent that boundary.
+  if (args.paginationOpts.endCursor)
+    fail('bad_request', 'Knowledge search uses scan cursors; continue with cursor and numItems');
+  const scope = JSON.stringify(['search', me.workspaceId, me._id, args.q, args.projectId ?? null, args.type ?? null]);
+  const position = decodeCursor(args.paginationOpts.cursor, scope, searchPosition) ?? {
+    stage: args.type ? searchTypes.indexOf(args.type) : 0,
+    cursor: null,
+    pending: [],
+    done: false,
+  };
+  if (args.type && searchTypes[position.stage] !== args.type) fail('bad_request', 'Invalid knowledge cursor');
+  const page: SearchHit[] = [];
+  if (!words.length) return { page, isDone: true, continueCursor: '' };
+  const ac = access(ctx, me);
+  const table = searchTables[position.stage];
+  while (position.pending.length && page.length < limit) {
+    const id = ctx.db.normalizeId(table, position.pending.shift()!);
+    if (!id) fail('bad_request', 'Invalid knowledge cursor');
+    const hit = await hitFor(ctx, ac, position.stage, await ctx.db.get(table, id), args, words);
+    if (hit) page.push(hit);
+  }
+  if (page.length < limit && !position.pending.length && !position.done) {
+    const rows = await ctx.db
+      .query(table)
+      .withIndex('by_workspaceId', (q) => q.eq('workspaceId', me.workspaceId))
+      .order('desc')
+      .paginate({ numItems: SEARCH_SCAN_SIZE, cursor: position.cursor });
+    for (const row of rows.page) {
+      const hit = await hitFor(ctx, ac, position.stage, row, args, words);
+      if (!hit) continue;
+      if (page.length < limit) page.push(hit);
+      else position.pending.push(row._id);
+    }
+    position.cursor = rows.isDone ? null : rows.continueCursor;
+    position.done = rows.isDone;
+  }
+  const stageDone = position.done && !position.pending.length;
+  const isDone = stageDone && (!!args.type || position.stage === searchTables.length - 1);
+  if (stageDone && !isDone) {
+    position.stage++;
+    position.cursor = null;
+    position.done = false;
+  }
+  return { page, isDone, continueCursor: isDone ? '' : encodeCursor(scope, position) };
+}
+export const search = query({
+  args: searchArgs,
+  returns: v.any(),
+  handler: async (ctx, a) => searchFor(ctx, await human(ctx, a.workspaceId), a),
+});
+
+type DocReference = Omit<Doc<'docs'>, 'markdown' | 'blocks'>;
+function reference(doc: Doc<'docs'> | null): DocReference | null {
+  if (!doc) return null;
+  const { markdown: _markdown, blocks: _blocks, ...metadata } = doc;
+  return metadata;
+}
+async function relations(ctx: Ctx, me: Doc<'members'>, ids: Id<'docs'>[], ac: Access) {
+  const out: DocReference[] = [];
+  for (const id of new Set(ids)) {
+    const doc = await visible(ctx, me, id, ac);
+    if (doc && !doc.archived) out.push(reference(doc)!);
+  }
+  return out;
+}
+export async function detailsFor(ctx: Ctx, me: Doc<'members'>, args: { docId: Id<'docs'> }) {
+  const ac = access(ctx, me);
+  const doc = await visible(ctx, me, args.docId, ac);
+  if (!doc) return null;
+  const children = await ctx.db
+    .query('docs')
+    .withIndex('by_parentId', (q) => q.eq('parentId', doc._id))
+    .take(MAX_RELATIONS + 1);
+  const forward = await ctx.db
+    .query('docLinks')
+    .withIndex('by_fromId', (q) => q.eq('fromId', doc._id))
+    .take(MAX_RELATIONS + 1);
+  const backward = await ctx.db
+    .query('docLinks')
+    .withIndex('by_toId', (q) => q.eq('toId', doc._id))
+    .take(MAX_RELATIONS + 1);
+  const media = await ctx.db
+    .query('docMedia')
+    .withIndex('by_docId', (q) => q.eq('docId', doc._id))
+    .take(MAX_LINKS + 1);
+  const childrenComplete = children.length <= MAX_RELATIONS;
+  const outgoingComplete = forward.length <= MAX_RELATIONS;
+  const backlinksComplete = backward.length <= MAX_RELATIONS;
+  return {
+    doc,
+    canEdit: atLeast((await ac.at(await ac.docPlace(doc))).docs, 'edit'),
+    parent: reference(doc.parentId ? await visible(ctx, me, doc.parentId, ac) : null),
+    successor: reference(doc.supersededBy ? await visible(ctx, me, doc.supersededBy, ac) : null),
+    children: await relations(
+      ctx,
+      me,
+      children.slice(0, MAX_RELATIONS).map((child) => child._id),
+      ac,
+    ),
+    links: await relations(
+      ctx,
+      me,
+      forward.slice(0, MAX_RELATIONS).map((link) => link.toId),
+      ac,
+    ),
+    backlinks: await relations(
+      ctx,
+      me,
+      backward.slice(0, MAX_RELATIONS).map((link) => link.fromId),
+      ac,
+    ),
+    attachments: media.slice(0, MAX_LINKS).filter((item) => item.workspaceId === me.workspaceId),
+    childrenComplete,
+    outgoingComplete,
+    backlinksComplete,
+    linksComplete: childrenComplete && outgoingComplete && backlinksComplete,
+    attachmentsComplete: media.length <= MAX_LINKS,
+  };
+}
+export const details = query({
+  args: { docId: v.id('docs') },
+  returns: v.any(),
+  handler: async (ctx, a) => detailsFor(ctx, await docHuman(ctx, a.docId), a),
+});
+
+type MetadataArgs = Infer<ReturnType<typeof metadataValidator>>;
+function metadataValidator() {
+  return v.object({ docId: v.id('docs'), ...metadataArgs });
+}
+export async function updateMetadataFor(ctx: MutationCtx, me: Doc<'members'>, args: MetadataArgs) {
+  const doc = await editable(ctx, me, args.docId);
+  if (args.expectedRevision !== undefined) {
+    if (!Number.isSafeInteger(args.expectedRevision) || args.expectedRevision < 0)
+      fail('bad_request', 'Invalid document revision');
+    if (args.expectedRevision !== (doc.revision ?? 0))
+      fail('conflict', 'Document changed; review its current content before updating metadata');
+  }
+  const patch: Partial<Doc<'docs'>> = { updatedAt: Date.now(), updatedBy: me._id };
+  if (args.docType !== undefined) patch.docType = args.docType;
+  if (args.tags !== undefined) patch.tags = tags(args.tags);
+  if (args.reviewDueAt !== undefined) patch.reviewDueAt = reviewDate(args.reviewDueAt);
+  if (args.sourceUrl !== undefined) {
+    if (args.sourceUrl && args.sourceUrl.length > 4000) fail('bad_request', 'Source URL is too long');
+    patch.sourceUrl = args.sourceUrl ?? undefined;
+  }
+  const successorId = args.supersededBy === undefined ? doc.supersededBy : (args.supersededBy ?? undefined);
+  if (successorId && (args.supersededBy !== undefined || args.status === 'superseded')) {
+    const successor = await visible(ctx, me, successorId);
+    if (successorId === doc._id || !successor || successor.archived) fail('bad_request', 'Invalid successor document');
+    const seen = new Set<string>([doc._id]);
+    let node: Doc<'docs'> | null = successor;
+    for (let depth = 0; node; depth++) {
+      if (seen.has(node._id) || depth >= MAX_DOCUMENT_DEPTH) fail('bad_request', 'Successor links cannot form a cycle');
+      seen.add(node._id);
+      if (!node.supersededBy) break;
+      node = await visible(ctx, me, node.supersededBy);
+      if (!node) fail('bad_request', 'Invalid successor document');
+    }
+  }
+  if (args.supersededBy !== undefined) patch.supersededBy = successorId;
+  const old = doc.status ?? 'draft';
+  const next = args.status ?? old;
+  const allowed = {
+    draft: ['draft', 'in_review'],
+    in_review: ['draft', 'in_review', 'approved'],
+    approved: ['approved', 'draft', 'superseded'],
+    superseded: ['superseded', 'draft'],
+  };
+  if (!allowed[old].includes(next)) fail('bad_request', 'Invalid review transition');
+  if (next === 'superseded' && !successorId) fail('bad_request', 'Choose a successor document');
+  if (args.status !== undefined) {
+    if (next === 'approved' && me.kind !== 'human') fail('forbidden', 'A person must approve a document');
+    if (next === 'approved' && old !== 'approved') {
+      if (me.kind !== 'human') fail('forbidden', 'A person must approve a document');
+      patch.reviewedAt = Date.now();
+      patch.reviewedBy = me._id;
+    }
+    if (next === 'draft' || next === 'in_review') {
+      patch.reviewedAt = undefined;
+      patch.reviewedBy = undefined;
+    }
+    patch.status = next;
+  }
+  await ctx.db.patch('docs', doc._id, patch);
+  return null;
+}
+export const updateMetadata = mutation({
+  args: { docId: v.id('docs'), ...metadataArgs },
+  returns: v.null(),
+  handler: async (ctx, a) => updateMetadataFor(ctx, await docHuman(ctx, a.docId), a),
+});
+
+type MoveArgs = { docId: Id<'docs'>; parentId: Id<'docs'> | null; folderId?: Id<'folders'> | null };
+export async function moveFor(ctx: MutationCtx, me: Doc<'members'>, args: MoveArgs) {
+  const doc = await editable(ctx, me, args.docId);
+  const ac = access(ctx, me);
+  const origin = await ac.docPlace(doc);
+  let folderId = args.folderId ?? undefined;
+  let parentDepth = 0;
+  if (args.parentId) {
+    if (args.folderId) fail('bad_request', 'A child inherits its parent folder');
+    const parent = await visible(ctx, me, args.parentId, ac);
+    if (!parent || parent.archived || parent.projectId !== doc.projectId)
+      fail('bad_request', 'Invalid parent document');
+    let node: Doc<'docs'> | null = parent;
+    const seen = new Set<string>([doc._id]);
+    while (node) {
+      if (seen.has(node._id) || ++parentDepth >= MAX_DOCUMENT_DEPTH)
+        fail('bad_request', 'Cannot move a page inside itself or beyond the nesting limit');
+      if (node.workspaceId !== me.workspaceId || node.projectId !== doc.projectId)
+        fail('bad_request', 'Invalid parent document');
+      seen.add(node._id);
+      const parentId: Id<'docs'> | undefined = node.parentId;
+      node = parentId ? await ctx.db.get('docs', parentId) : null;
+      if (parentId && !node) fail('bad_request', 'Invalid parent document');
+    }
+    folderId = (await ac.docPlace(parent)).folderId;
+  }
+  if (folderId) {
+    const folder = await ctx.db.get('folders', folderId);
+    if (!folder || folder.workspaceId !== me.workspaceId || folder.projectId !== doc.projectId)
+      fail('bad_request', 'Invalid folder');
+  }
+  await assertCanAt(ctx, me, { projectId: doc.projectId, folderId }, 'docs', 'edit', 'destination');
+  const folders = await ac.folders();
+  if (!isAdmin(me) && !sameAudience(audienceOf(folders, origin.folderId), audienceOf(folders, folderId))) {
+    fail('forbidden', 'Ask an owner or admin to move a page between different audiences');
+  }
+  // Check the whole subtree before changing its inherited location/depth. The cap is explicit.
+  const queue = [{ id: doc._id, depth: parentDepth }];
+  const seen = new Set<string>();
+  while (queue.length) {
+    const entry = queue.shift()!;
+    if (seen.has(entry.id)) fail('bad_request', 'The document hierarchy contains a cycle');
+    seen.add(entry.id);
+    if (seen.size > 1000) fail('bad_request', 'This subtree is too large to move at once');
+    const children = await ctx.db
+      .query('docs')
+      .withIndex('by_parentId', (q) => q.eq('parentId', entry.id))
+      .take(1001);
+    if (children.length > 1000) fail('bad_request', 'This subtree is too large to move at once');
+    for (const child of children) {
+      if (child.workspaceId !== me.workspaceId || child.projectId !== doc.projectId)
+        fail('bad_request', 'Invalid document hierarchy');
+      if (entry.depth + 1 >= MAX_DOCUMENT_DEPTH) fail('bad_request', 'The subtree would exceed the nesting limit');
+      queue.push({ id: child._id, depth: entry.depth + 1 });
+    }
+  }
+  await ctx.db.patch('docs', doc._id, {
+    parentId: args.parentId ?? undefined,
+    folderId: args.parentId ? undefined : folderId,
+    updatedAt: Date.now(),
+    updatedBy: me._id,
+  });
+  return null;
+}
+export const move = mutation({
+  args: {
+    docId: v.id('docs'),
+    parentId: v.union(v.id('docs'), v.null()),
+    folderId: v.optional(v.union(v.id('folders'), v.null())),
+  },
+  returns: v.null(),
+  handler: async (ctx, a) => moveFor(ctx, await docHuman(ctx, a.docId), a),
+});
+
+export type RevisionEntry = Omit<Doc<'docRevisions'>, 'markdown' | 'blocks'> & {
+  excerpt: string;
+  blockCount: number;
+  createdByLabel: string;
+  markdown?: string;
+  blocks?: Doc<'docRevisions'>['blocks'];
+};
+type RevisionPage = { page: RevisionEntry[]; isDone: boolean; continueCursor: string };
+export async function revisionsFor(
+  ctx: Ctx,
+  me: Doc<'members'>,
+  args: { docId: Id<'docs'>; paginationOpts: Infer<typeof paginationOpts>; revision?: number },
+): Promise<RevisionPage> {
+  pageSize(args.paginationOpts.numItems);
+  if (!(await visible(ctx, me, args.docId))) fail('not_found', 'No such document');
+  const labels = new Map<string, string>();
+  const summary = async (snapshot: Doc<'docRevisions'>): Promise<RevisionEntry> => {
+    if (!labels.has(snapshot.createdBy))
+      labels.set(snapshot.createdBy, (await ctx.db.get('members', snapshot.createdBy))?.name ?? 'Former member');
+    const { markdown, blocks, ...metadata } = snapshot;
+    return {
+      ...metadata,
+      excerpt: markdownText(blocks ? richText(blocks) : markdown).slice(0, 260),
+      blockCount: Array.isArray(blocks) ? blocks.length : 0,
+      createdByLabel: labels.get(snapshot.createdBy)!,
+    };
+  };
+  if (args.revision !== undefined) {
+    if (!Number.isSafeInteger(args.revision) || args.revision < 1) fail('bad_request', 'Invalid revision');
+    const snapshot = await ctx.db
+      .query('docRevisions')
+      .withIndex('by_docId_and_revision', (q) => q.eq('docId', args.docId).eq('revision', args.revision!))
+      .unique();
+    if (!snapshot) fail('not_found', 'No such revision');
+    return { page: [{ ...snapshot, ...(await summary(snapshot)) }], isDone: true, continueCursor: '' };
+  }
+  const rows = await ctx.db
+    .query('docRevisions')
+    .withIndex('by_docId_and_revision', (q) => q.eq('docId', args.docId))
+    .order('desc')
+    .paginate(args.paginationOpts);
+  const page: RevisionEntry[] = [];
+  for (const snapshot of rows.page) page.push(await summary(snapshot));
+  return { ...rows, page };
+}
+export const revisions = query({
+  args: { docId: v.id('docs'), paginationOpts, revision: v.optional(v.number()) },
+  returns: v.any(),
+  handler: async (ctx, a) => revisionsFor(ctx, await docHuman(ctx, a.docId), a),
+});
+
+/** Accepted PM commits replace outgoing links in their own revision transaction. */
+export async function refreshLinksFor(ctx: MutationCtx, docId: Id<'docs'>, markdown: string, blocks?: unknown[]) {
+  const doc = await ctx.db.get('docs', docId);
+  if (!doc) fail('not_found', 'No such document');
+  const targets = internalDocTargets(markdown, blocks);
+  const old = await ctx.db
+    .query('docLinks')
+    .withIndex('by_fromId', (q) => q.eq('fromId', docId))
+    .take(MAX_LINKS + 1);
+  if (old.length > MAX_LINKS) fail('bad_request', 'Too many existing document links to update safely');
+  const wanted = new Set<Id<'docs'>>();
+  for (const target of targets) {
+    const id = ctx.db.normalizeId('docs', target);
+    if (!id) continue;
+    const linked = await ctx.db.get('docs', id);
+    if (!linked || linked.workspaceId !== doc.workspaceId) continue;
+    wanted.add(id);
+  }
+  const kept = new Set<Id<'docs'>>();
+  for (const link of old) {
+    if (wanted.has(link.toId) && !kept.has(link.toId)) kept.add(link.toId);
+    else await ctx.db.delete('docLinks', link._id);
+  }
+  for (const id of wanted)
+    if (!kept.has(id)) await ctx.db.insert('docLinks', { workspaceId: doc.workspaceId, fromId: docId, toId: id });
+}
+
+export const exportMetadata = internalQuery({
+  args: { docId: v.id('docs'), ...callerArgs },
+  returns: v.any(),
+  handler: async (ctx, a) => {
+    const doc = await ctx.db.get('docs', a.docId);
+    if (!doc) fail('not_found', 'No such document');
+    const me = await memberFor(ctx, doc.workspaceId, a);
+    const result = await detailsFor(ctx, me, a);
+    if (!result) fail('not_found', 'No such document');
+    if (!result.attachmentsComplete) fail('bad_request', 'Too many attachments to export safely');
+    // The panel previews 100 relationships. Export retains every allowed outgoing
+    // link up to the document's actual 500-link write limit, with an explicit failure.
+    const forward = await ctx.db
+      .query('docLinks')
+      .withIndex('by_fromId', (q) => q.eq('fromId', doc._id))
+      .take(MAX_LINKS + 1);
+    if (forward.length > MAX_LINKS) fail('bad_request', 'Too many document links to export safely');
+    return {
+      ...result,
+      links: await relations(
+        ctx,
+        me,
+        forward.map((link) => link.toId),
+        access(ctx, me),
+      ),
+      outgoingComplete: true,
+    };
+  },
+});
+
+type ExportResult = {
+  doc: Doc<'docs'>;
+  markdown: string;
+  blocks: unknown[];
+  revision: number;
+  baseVersion: number;
+  links: DocReference[];
+  linksComplete: boolean;
+  attachments: Doc<'docMedia'>[];
+  relationships: {
+    parentId?: Id<'docs'>;
+    parent: DocReference | null;
+    children: DocReference[];
+    successor: DocReference | null;
+    backlinks: DocReference[];
+    childrenComplete: boolean;
+    backlinksComplete: boolean;
+  };
+  attachmentCoverage: { binaryFilesIncluded: false; referencesComplete: true };
+};
+async function exportForCaller(
+  ctx: ActionCtx,
+  args: { docId: Id<'docs'> },
+  caller: KnowledgeCaller,
+): Promise<ExportResult> {
+  const live = await ctx.runAction(internal.docsNode.readDocument, { ...args, ...caller });
+  const metadata = await ctx.runQuery(internal.knowledge.exportMetadata, { ...args, ...caller });
+  return {
+    doc: { ...live.doc, markdown: live.markdown, blocks: live.blocks },
+    markdown: live.markdown,
+    blocks: live.blocks,
+    revision: live.revision,
+    baseVersion: live.baseVersion,
+    links: metadata.links,
+    linksComplete: metadata.outgoingComplete,
+    attachments: metadata.attachments,
+    relationships: {
+      parentId: live.doc.parentId,
+      parent: metadata.parent,
+      children: metadata.children,
+      successor: metadata.successor,
+      backlinks: metadata.backlinks,
+      childrenComplete: metadata.childrenComplete,
+      backlinksComplete: metadata.backlinksComplete,
+    },
+    attachmentCoverage: { binaryFilesIncluded: false, referencesComplete: true },
+  };
+}
+export async function exportPageFor(
+  ctx: ActionCtx,
+  me: Doc<'members'>,
+  args: { docId: Id<'docs'> },
+  caller: KnowledgeCaller = {},
+) {
+  const result = await exportForCaller(ctx, args, caller);
+  if (result.doc.workspaceId !== me.workspaceId) fail('not_found', 'No such document');
+  return result;
+}
+export const exportPage = action({
+  args: { docId: v.id('docs') },
+  returns: v.any(),
+  handler: async (ctx, a): Promise<ExportResult> => exportForCaller(ctx, a, {}),
+});
+
+const importArgs = {
+  workspaceId: v.id('workspaces'),
+  projectId: v.optional(v.id('projects')),
+  folderId: v.optional(v.id('folders')),
+  parentId: v.optional(v.id('docs')),
+  title: v.string(),
+  markdown: v.optional(v.string()),
+  blocks: v.optional(v.array(v.any())),
+  sourceId: v.string(),
+  sourceHash: v.string(),
+  sourceUrl: v.optional(v.string()),
+  docType: v.optional(docType),
+  tags: v.optional(v.array(v.string())),
+  reviewDueAt: v.optional(v.union(v.number(), v.null())),
+  expectedRevision: v.optional(v.number()),
+  baseVersion: v.optional(v.number()),
+};
+export type ImportArgs = Infer<ReturnType<typeof importValidator>>;
+function importValidator() {
+  return v.object(importArgs);
+}
+export type ImportResult = { docId: Id<'docs'>; changed: boolean; revision: number; baseVersion: number };
+function importValid(args: ImportArgs) {
+  if (!args.sourceId.trim() || !args.sourceHash.trim() || args.sourceId.length > 500 || args.sourceHash.length > 500) {
+    fail('bad_request', 'Invalid import source');
+  }
+  if ((args.markdown === undefined) === (args.blocks === undefined))
+    fail('bad_request', 'Provide exactly one of markdown or blocks');
+  if ((args.markdown?.length ?? 0) > 900_000 || (args.blocks && JSON.stringify(args.blocks).length > 900_000)) {
+    fail('bad_request', 'Imported document exceeds 900,000 characters');
+  }
+  if (args.title.length > 200 || !args.title.trim())
+    fail('bad_request', 'Use a nonempty title of at most 200 characters');
+  if (args.sourceUrl && args.sourceUrl.length > 4000) fail('bad_request', 'Source URL is too long');
+  for (const version of [args.expectedRevision, args.baseVersion]) {
+    if (version !== undefined && (!Number.isSafeInteger(version) || version < 0))
+      fail('bad_request', 'Invalid document version');
+  }
+  tags(args.tags);
+  reviewDate(args.reviewDueAt);
+}
+function importConflict(doc: Doc<'docs'>, message: string): never {
+  throw new ConvexError({ code: 'conflict', message, docId: doc._id, revision: doc.revision ?? 0 });
+}
+export const importCommit = internalMutation({
+  args: { ...importArgs, ...callerArgs, content: v.string() },
+  returns: v.object({ docId: v.id('docs'), changed: v.boolean(), revision: v.number(), baseVersion: v.number() }),
+  handler: async (ctx, a): Promise<ImportResult> => {
+    importValid(a);
+    const me = await memberFor(ctx, a.workspaceId, a, true);
+    const { commitPreparedDocument, initializeDocument, liveDocument } = await import('./prosemirror');
+    let doc = await ctx.db
+      .query('docs')
+      .withIndex('by_workspaceId_and_sourceId', (q) => q.eq('workspaceId', me.workspaceId).eq('sourceId', a.sourceId))
+      .unique();
+    let result: { revision: number; baseVersion: number; markdown: string; blocks: unknown[] };
+    if (doc) {
+      // A colliding inaccessible source responds just like a missing document: no title/id/revision leak.
+      doc = await editable(ctx, me, doc._id);
+      if (doc.sourceHash === a.sourceHash) {
+        const liveVersion = (await liveDocument(ctx, doc._id)).version;
+        if (doc.sourceRevision !== doc.revision || doc.sourceBaseVersion !== liveVersion) {
+          importConflict(doc, 'The imported document was edited; read it before replacing the source');
+        }
+        return { docId: doc._id, changed: false, revision: doc.revision ?? 0, baseVersion: liveVersion ?? 0 };
+      }
+      if (a.expectedRevision === undefined && a.baseVersion === undefined) {
+        importConflict(doc, 'The source already exists; read its current revision before replacing it');
+      }
+      result = await commitPreparedDocument(ctx, me, {
+        docId: doc._id,
+        content: a.content,
+        expectedRevision: a.expectedRevision,
+        baseVersion: a.baseVersion,
+        reason: 'Source import',
+      });
+    } else {
+      if (a.expectedRevision !== undefined || a.baseVersion !== undefined)
+        fail('conflict', 'The source no longer exists; import it as a new document');
+      const id = await createDoc(ctx, me, a, { seed: false });
+      doc = (await ctx.db.get('docs', id))!;
+      result = await initializeDocument(ctx, id, me._id, a.content, 'Source import');
+    }
+    await ctx.db.patch('docs', doc._id, {
+      title: a.title.trim(),
+      sourceId: a.sourceId,
+      sourceHash: a.sourceHash,
+      sourceUrl: a.sourceUrl ?? doc.sourceUrl,
+      sourceRevision: result.revision,
+      sourceBaseVersion: result.baseVersion,
+      docType: a.docType ?? doc.docType ?? 'note',
+      tags: tags(a.tags) ?? doc.tags,
+      reviewDueAt: a.reviewDueAt === undefined ? doc.reviewDueAt : reviewDate(a.reviewDueAt),
+      status: 'draft',
+      reviewedAt: undefined,
+      reviewedBy: undefined,
+      supersededBy: undefined,
+      updatedAt: Date.now(),
+      updatedBy: me._id,
+    });
+    return { docId: doc._id, changed: true, revision: result.revision, baseVersion: result.baseVersion };
+  },
+});
+async function importForCaller(ctx: ActionCtx, args: ImportArgs, caller: KnowledgeCaller): Promise<ImportResult> {
+  importValid(args);
+  const prepared = await ctx.runAction(internal.docsNode.prepareDocument, {
+    markdown: args.markdown,
+    blocks: args.blocks,
+  });
+  return ctx.runMutation(internal.knowledge.importCommit, { ...args, ...caller, content: prepared.content });
+}
+export async function importDocumentFor(
+  ctx: ActionCtx,
+  me: Doc<'members'>,
+  args: ImportArgs,
+  caller: KnowledgeCaller = {},
+) {
+  if (me.workspaceId !== args.workspaceId) fail('not_found', 'No such workspace');
+  return importForCaller(ctx, args, caller);
+}
+export const importDocument = action({
+  args: importArgs,
+  returns: v.object({ docId: v.id('docs'), changed: v.boolean(), revision: v.number(), baseVersion: v.number() }),
+  handler: async (ctx, a): Promise<ImportResult> => importForCaller(ctx, a, {}),
+});

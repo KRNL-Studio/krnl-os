@@ -1,0 +1,417 @@
+import { expect, test } from 'vitest';
+import { api, internal } from './_generated/api';
+import type { Id } from './_generated/dataModel';
+import { sha256 } from './keys';
+import { blocksNode, documentBlocks } from './lib/document';
+import { recordUpload } from '../server/engine/runtime';
+import { setup, signIn } from '../tests/setup';
+
+async function world() {
+  const t = setup();
+  const owner = await signIn(t, 'Rohit');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
+  const projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'Knowledge' });
+  const folderId = await owner.mutation(api.folders.create, { projectId, name: 'Recovery' });
+  const { key, id: keyId } = await owner.mutation(api.keys.create, { workspaceId, label: 'Recovery device' });
+  const caller = { tokenHash: await sha256(key), agent: 'recovery@rog' };
+  const restore = (args: Record<string, unknown>) =>
+    t.action(internal.knowledgeRestore.call, { ...args, ...caller } as never);
+  const read = (docId: Id<'docs'>) => owner.action(internal.docsNode.readDocument, { docId });
+  const create = async (title: string) => {
+    const id = await owner.mutation(api.docs.create, { workspaceId, projectId, folderId, title });
+    await t.finishAllScheduledFunctions(() => {});
+    return id;
+  };
+  return { t, owner, workspaceId, projectId, folderId, keyId, caller, restore, read, create };
+}
+const text = (value: string) => [{ type: 'text', text: value, styles: {} }];
+const scope = { project: 'Knowledge', folder: 'Recovery' };
+
+test('copy creates parent-first rich live pages as drafts without restoring review or source authority', async () => {
+  const { restore, read, owner, workspaceId } = await world();
+  const parent = await restore({
+    document: { _id: 'archiveParent', title: 'Parent', markdown: 'Parent text' },
+    mode: 'copy',
+    phase: 'content',
+    ...scope,
+  });
+  const blocks = [
+    {
+      id: 'toggle',
+      type: 'toggleListItem',
+      content: text('Details'),
+      children: [{ id: 'nested', type: 'paragraph', content: text('Nested text') }],
+    },
+    {
+      id: 'table',
+      type: 'table',
+      content: {
+        type: 'tableContent',
+        headerRows: 1,
+        rows: [{ cells: [text('Header'), text('Value')] }, { cells: [text('Item'), text('Two')] }],
+      },
+    },
+    {
+      id: 'media',
+      type: 'audio',
+      props: { url: 'https://example.com/audio', name: 'Recording', caption: 'Audio caption' },
+    },
+  ];
+  const copied = await restore({
+    document: {
+      _id: 'archiveChild',
+      workspaceId: 'oldWorkspace',
+      title: 'Rich child',
+      parentId: parent.documentId,
+      blocks,
+      status: 'approved',
+      reviewedBy: 'oldReviewer',
+      reviewedAt: 1,
+      sourceId: 'wiki:entry',
+      sourceHash: 'oldhash',
+      docType: 'procedure',
+      tags: ['recovery'],
+      reviewDueAt: 123,
+    },
+    mode: 'copy',
+    phase: 'content',
+    ...scope,
+  });
+  const current = await read(copied.documentId);
+  expect(current.doc).toMatchObject({
+    workspaceId,
+    title: 'Rich child',
+    parentId: parent.documentId,
+    status: 'draft',
+    docType: 'procedure',
+    tags: ['recovery'],
+    reviewDueAt: 123,
+  });
+  expect(current.doc.reviewedBy).toBeUndefined();
+  expect(current.doc.reviewedAt).toBeUndefined();
+  expect(current.doc.sourceId).toBeUndefined();
+  expect(current.doc.restoreProvenance).toMatchObject({
+    documentId: 'archiveChild',
+    workspaceId: 'oldWorkspace',
+    sourceId: 'wiki:entry',
+    sourceHash: 'oldhash',
+  });
+  expect(current.blocks).toEqual(documentBlocks(blocksNode(blocks)));
+  expect(current).toMatchObject({ revision: copied.revision, baseVersion: copied.baseVersion });
+  const revisions = await owner.query(api.docs.revisions, { docId: copied.documentId });
+  expect(revisions).toHaveLength(1);
+  expect(revisions[0].blocks).toEqual(current.blocks);
+  await expect(
+    restore({
+      document: { _id: 'orphan', title: 'Orphan', parentId: 'missingParent', markdown: 'Missing parent' },
+      mode: 'copy',
+      phase: 'content',
+      ...scope,
+    }),
+  ).rejects.toThrow(/restore document/);
+});
+
+test('links remap full workspace/project paths, parent and successor while preserving text and rich block IDs', async () => {
+  const { restore, read, workspaceId, projectId, owner } = await world();
+  const parent = await restore({
+    document: { _id: 'oldParent', title: 'Parent', markdown: 'Parent' },
+    mode: 'copy',
+    phase: 'content',
+    ...scope,
+  });
+  const next = await restore({
+    document: { _id: 'oldNext', title: 'Next', markdown: 'Next' },
+    mode: 'copy',
+    phase: 'content',
+    ...scope,
+  });
+  const oldUrl = '/w/oldWorkspace/p/oldProject/docs/oldNext?tab=history#note';
+  const source = {
+    _id: 'oldChild',
+    title: 'Child',
+    parentId: 'oldParent',
+    supersededBy: 'oldNext',
+    links: [{ id: 'oldNext' }],
+    blocks: [
+      {
+        id: 'plain',
+        type: 'paragraph',
+        content: [...text(`Keep literal ${oldUrl}`), { type: 'link', href: oldUrl, content: text('Read next') }],
+      },
+      {
+        id: 'tableLink',
+        type: 'table',
+        content: {
+          type: 'tableContent',
+          rows: [{ cells: [[{ type: 'link', href: 'atlas://doc/oldNext', content: text('Next') }]] }],
+        },
+      },
+    ],
+  };
+  const child = await restore({
+    document: { ...source, parentId: parent.documentId },
+    mode: 'copy',
+    phase: 'content',
+    ...scope,
+  });
+  const idMap = { oldParent: parent.documentId, oldNext: next.documentId, oldChild: child.documentId };
+  await restore({
+    document: source,
+    mode: 'copy',
+    phase: 'links',
+    ...scope,
+    idMap,
+    expectedRevision: child.revision,
+    baseVersion: child.baseVersion,
+  });
+  const current = await read(child.documentId);
+  expect(current.doc).toMatchObject({ parentId: parent.documentId, supersededBy: next.documentId, status: 'draft' });
+  expect(current.blocks).toMatchObject([
+    {
+      id: 'plain',
+      content: [
+        { text: `Keep literal ${oldUrl}` },
+        { type: 'link', href: `/w/${workspaceId}/p/${projectId}/docs/${next.documentId}?tab=history#note` },
+      ],
+    },
+    { id: 'tableLink', content: { rows: [{ cells: [{ content: [{ href: `atlas://doc/${next.documentId}` }] }] }] } },
+  ]);
+  const details = await owner.query(api.knowledge.details, { docId: child.documentId });
+  expect(details?.links.map((link) => link._id)).toContain(next.documentId);
+});
+
+test('missing mappings and stale links guards leave accepted content and hierarchy untouched', async () => {
+  const { restore, read, owner } = await world();
+  const source = {
+    _id: 'oldPage',
+    title: 'Page',
+    blocks: [
+      { id: 'link', type: 'paragraph', content: [{ type: 'link', href: '/docs/oldOther', content: text('Other') }] },
+    ],
+  };
+  const copied = await restore({ document: source, mode: 'copy', phase: 'content', ...scope });
+  const before = await read(copied.documentId);
+  await expect(
+    restore({
+      document: source,
+      mode: 'copy',
+      phase: 'links',
+      idMap: { oldPage: copied.documentId },
+      expectedRevision: copied.revision,
+      ...scope,
+    }),
+  ).rejects.toThrow(/Missing document mapping/);
+  expect(await read(copied.documentId)).toMatchObject({
+    revision: before.revision,
+    baseVersion: before.baseVersion,
+    blocks: before.blocks,
+  });
+  const edited = await owner.action(internal.docsNode.writeDocument, {
+    docId: copied.documentId,
+    markdown: 'Later human edit',
+    expectedRevision: before.revision,
+  });
+  await expect(
+    restore({
+      document: source,
+      mode: 'copy',
+      phase: 'links',
+      idMap: { oldPage: copied.documentId, oldOther: copied.documentId },
+      expectedRevision: copied.revision,
+      baseVersion: copied.baseVersion,
+      ...scope,
+    }),
+  ).rejects.toThrow(/Document changed/);
+  expect(await read(copied.documentId)).toMatchObject({ revision: edited.revision, blocks: edited.blocks });
+});
+
+test('update requires a current guard and selected scope; final commits recheck key revocation', async () => {
+  const { t, owner, restore, create, read, keyId, caller, projectId } = await world();
+  const id = await create('Existing');
+  const before = await read(id);
+  const document = { ...before.doc, blocks: [{ id: 'replacement', type: 'paragraph', content: text('Restored') }] };
+  await expect(restore({ document, mode: 'update', phase: 'content', ...scope })).rejects.toThrow(
+    /requires expectedRevision/,
+  );
+  const otherFolder = await owner.mutation(api.folders.create, { projectId, name: 'Elsewhere' });
+  await expect(
+    restore({
+      document,
+      mode: 'update',
+      phase: 'content',
+      expectedRevision: before.revision,
+      project: scope.project,
+      folder: otherFolder,
+    }),
+  ).rejects.toThrow(/outside the selected/);
+  const prepared = await owner.action(internal.docsNode.prepareDocument, { blocks: document.blocks });
+  await t.mutation(internal.knowledgeRestore.authorize, {
+    ...caller,
+    document,
+    mode: 'update',
+    phase: 'content',
+    expectedRevision: before.revision,
+    ...scope,
+  });
+  await owner.mutation(api.keys.revoke, { keyId });
+  await expect(
+    t.mutation(internal.knowledgeRestore.commit, {
+      ...caller,
+      document,
+      mode: 'update',
+      phase: 'content',
+      expectedRevision: before.revision,
+      ...scope,
+      content: prepared.content,
+    }),
+  ).rejects.toThrow(/key|device|revoked/i);
+  expect(await read(id)).toMatchObject({ revision: before.revision, blocks: before.blocks });
+});
+
+test('guarded updates replace accepted live content and clear approval and import baselines', async () => {
+  const { t, restore, read, create } = await world();
+  const id = await create('Existing');
+  await t.run((ctx) =>
+    ctx.db.patch('docs', id, {
+      status: 'approved',
+      reviewedAt: 1,
+      sourceId: 'wiki:existing',
+      sourceHash: 'sourceHash',
+      sourceRevision: 1,
+      sourceBaseVersion: 1,
+    }),
+  );
+  const before = await read(id);
+  const document = {
+    ...before.doc,
+    title: 'Restored title',
+    blocks: [{ id: 'restored', type: 'paragraph', content: text('Archive version') }],
+  };
+  const written = await restore({
+    document,
+    mode: 'update',
+    phase: 'content',
+    expectedRevision: before.revision,
+    baseVersion: before.baseVersion,
+    ...scope,
+  });
+  const current = await read(id);
+  expect(written.documentId).toBe(id);
+  expect(current).toMatchObject({
+    revision: written.revision,
+    baseVersion: written.baseVersion,
+    markdown: 'Archive version\n',
+  });
+  expect(current.doc).toMatchObject({
+    title: 'Restored title',
+    status: 'draft',
+    sourceId: 'wiki:existing',
+    createdBy: before.doc.createdBy,
+  });
+  expect(current.doc.reviewedAt).toBeUndefined();
+  expect(current.doc.sourceHash).toBeUndefined();
+  expect(current.doc.sourceRevision).toBeUndefined();
+  expect(current.doc.sourceBaseVersion).toBeUndefined();
+  expect(current.doc.restoreProvenance).toMatchObject({
+    documentId: id,
+    sourceId: 'wiki:existing',
+    sourceHash: 'sourceHash',
+  });
+  await expect(
+    restore({
+      document,
+      mode: 'update',
+      phase: 'content',
+      expectedRevision: before.revision,
+      baseVersion: before.baseVersion,
+      ...scope,
+    }),
+  ).rejects.toThrow(/Document changed/);
+  expect((await read(id)).revision).toBe(written.revision);
+});
+
+test('restoration refuses OAuth callers and documents from another current workspace', async () => {
+  const { t, owner, caller, restore, read } = await world();
+  const source = { _id: 'archived', title: 'Page', markdown: 'Content' };
+  await expect(
+    t.action(internal.knowledgeRestore.call, {
+      ...caller,
+      mcpTokenHash: 'oauth',
+      document: source,
+      mode: 'copy',
+      phase: 'content',
+    }),
+  ).rejects.toThrow(/local device/);
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Elsewhere' });
+  const foreign = await owner.mutation(api.docs.create, { workspaceId, title: 'Foreign' });
+  await t.finishAllScheduledFunctions(() => {});
+  const original = await read(foreign);
+  await expect(
+    restore({ document: original.doc, mode: 'update', phase: 'content', expectedRevision: original.revision }),
+  ).rejects.toThrow(/No such restore document/);
+  expect((await read(foreign)).revision).toBe(original.revision);
+});
+
+test('attachment mapping requires exclusive ownership by the current target and a matching object URL', async () => {
+  const { t, restore, read, create, workspaceId, owner } = await world();
+  const oldUrl = 'https://old.example/api/storage/oldBlob?storageId=oldStorage';
+  const source = {
+    _id: 'oldMediaPage',
+    title: 'Media',
+    archived: true,
+    attachments: [{ storageId: 'oldStorage', size: 3, contentType: 'image/png', url: oldUrl }],
+    blocks: [
+      { id: 'image', type: 'image', props: { url: oldUrl, caption: `Literal ${oldUrl}` } },
+      {
+        id: 'download',
+        type: 'paragraph',
+        content: [{ type: 'link', href: 'atlas://file/oldStorage', content: text('Download') }],
+      },
+    ],
+  };
+  const target = await restore({ document: source, mode: 'copy', phase: 'content', ...scope });
+  expect((await read(target.documentId)).doc.archived).toBe(false);
+  const other = await create('Other page');
+  const storageId = await recordUpload({ path: 'restored-image', size: 3, contentType: 'image/png', sha256: 'abc' });
+  const member = (await owner.query(api.members.list, { workspaceId })).find((m) => m.member.name === 'Rohit')!.member
+    ._id;
+  const mediaId = await t.run((ctx) =>
+    ctx.db.insert('docMedia', {
+      workspaceId,
+      docId: other,
+      storageId: storageId as Id<'_storage'>,
+      createdBy: member,
+      name: 'image.png',
+      size: 3,
+      contentType: 'image/png',
+    }),
+  );
+  const validUrl = `http://localhost:5173/api/storage/restored-image?storageId=${storageId}`;
+  const links = {
+    document: source,
+    mode: 'copy',
+    phase: 'links',
+    ...scope,
+    idMap: { oldMediaPage: target.documentId },
+    expectedRevision: target.revision,
+    baseVersion: target.baseVersion,
+  };
+  await expect(restore({ ...links, storageMap: {} })).rejects.toThrow(/Missing attachment mapping/);
+  await expect(restore({ ...links, storageMap: { oldStorage: { storageId, url: validUrl } } })).rejects.toThrow(
+    /does not belong/,
+  );
+  await t.run((ctx) => ctx.db.patch('docMedia', mediaId, { docId: target.documentId }));
+  await expect(
+    restore({ ...links, storageMap: { oldStorage: { storageId, url: 'https://example.com/unrelated' } } }),
+  ).rejects.toThrow(/does not address/);
+  const restored = await restore({ ...links, storageMap: { oldStorage: { storageId, url: validUrl } } });
+  expect((await read(target.documentId)).blocks).toMatchObject([
+    { id: 'image', props: { url: validUrl, caption: `Literal ${oldUrl}` } },
+    { id: 'download', content: [{ href: validUrl }] },
+  ]);
+  expect(restored.revision).toBeGreaterThan(target.revision);
+  expect((await read(target.documentId)).doc.archived).toBe(true);
+  const exported = await owner.action(api.knowledge.exportPage, { docId: target.documentId });
+  expect(exported.doc.archived).toBe(true);
+  expect(exported.attachments).toMatchObject([{ storageId, docId: target.documentId }]);
+});

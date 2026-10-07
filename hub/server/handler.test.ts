@@ -1,6 +1,7 @@
 // The HTTP layer: what /api/rpc lets through, the agent routes, and file storage.
 // Runs against an `atlas` schema in the local test database (never a shared one).
 import postgres from 'postgres';
+import { createHash } from 'node:crypto';
 import { beforeAll, expect, test } from 'vitest';
 import { ddl } from './engine/sql';
 
@@ -58,17 +59,85 @@ test('the agent API routes run unchanged', async () => {
   expect(viaRewrite.status).toBe(401);
 });
 
-test('files upload through a signed URL and are served back', async () => {
+test('legacy files upload through a signed URL and stay private until associated', async () => {
   const { fileStorage } = await import('./files');
   const sql = postgres(DB, { max: 1 });
   const url = await fileStorage(sql, 'atlas', 'handler-test-secret').uploadUrl();
-  await sql.end();
   const path = new URL(url);
   const up = await handle(new Request(`https://atlas.test${path.pathname}${path.search}`, { method: 'POST', headers: { 'content-type': 'image/png' }, body: new Uint8Array([1, 2, 3]) }));
   expect(up.status).toBe(200);
   const { storageId } = (await up.json()) as { storageId: string };
   const { tableNumberOf } = await import('./engine/ids');
   expect(tableNumberOf(storageId)).toBe(540); // the _storage table, numbered as in Convex
+  const rows = await sql.unsafe("select doc->>'path' as path from atlas.documents where id=$1", [storageId]);
+  const rawPath = String(rows[0].path);
+  const unsigned = await handle(new Request(`https://atlas.test/api/storage/${rawPath}`));
+  expect(unsigned.status).toBe(403);
+  expect(unsigned.headers.get('cache-control')).toBe('private, no-store');
+  const signedAnonymous = fileStorage(sql, 'atlas', 'handler-test-secret').publicUrl(rawPath, storageId, { identity: null });
+  expect((await handle(new Request(signedAnonymous))).status).toBe(403);
+  await sql.end();
   const forged = await handle(new Request('https://atlas.test/api/storage/upload?exp=9999999999999&sig=nope', { method: 'POST', body: 'x' }));
   expect(forged.status).toBe(403);
+});
+
+async function signedRpc<T>(kind: 'query' | 'mutation', path: string, args: Record<string, unknown>) {
+  const waiting: Promise<unknown>[] = [];
+  const res = await handle(new Request('https://atlas.test/api/rpc', { method: 'POST', headers: { authorization: 'Bearer dev', 'content-type': 'application/json' }, body: JSON.stringify({ calls: [{ kind, path, args }] }) }), { waitUntil: p => { waiting.push(p); } });
+  expect(res.status).toBe(200);
+  const { results } = await res.json() as { results: { status: string; value: T }[] };
+  expect(results[0].status).toBe('success');
+  await Promise.all(waiting);
+  return results[0].value;
+}
+
+test('the actual handler uploads a 5 MB document attachment, refreshes private URLs and denies unsigned access', async () => {
+  const previous = process.env.ATLAS_DEV_AS;
+  process.env.ATLAS_DEV_AS = 'test|file-handler-owner';
+  try {
+    await signedRpc('mutation', 'users:ensure', { name: 'File handler owner' });
+    const workspaceId = await signedRpc<string>('mutation', 'workspaces:create', { name: 'File handler workspace' });
+    const docId = await signedRpc<string>('mutation', 'docs:create', { workspaceId, title: 'Original source attachment' });
+    const bytes = Buffer.alloc(5 * 1024 * 1024 + 17, 19); bytes[71] = 0xfe;
+    const sha256 = createHash('sha256').update(bytes).digest('hex');
+    const auth = { authorization: 'Bearer dev' };
+    const start = await handle(new Request('https://atlas.test/api/handler?__path=attachments/start', { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify({ docId, name: 'original-source.pdf', contentType: 'application/pdf', size: bytes.length, sha256 }) }));
+    expect(start.status).toBe(200);
+    const session = await start.json() as { uploadId: string; uploadKey: string; chunkBytes: number };
+    expect(session.chunkBytes).toBe(1024 * 1024);
+    for (let index = 0, offset = 0; offset < bytes.length; index++, offset += session.chunkBytes) {
+      const chunk = await handle(new Request(`https://atlas.test/api/handler?__path=attachments/${session.uploadId}/chunk/${index}`, { method: 'PUT', headers: { ...auth, 'x-atlas-upload-key': session.uploadKey }, body: bytes.subarray(offset, offset + session.chunkBytes) }));
+      expect(chunk.status).toBe(200);
+    }
+    const finish = await handle(new Request(`https://atlas.test/api/attachments/${session.uploadId}/finish`, { method: 'POST', headers: { ...auth, 'x-atlas-upload-key': session.uploadKey } }));
+    expect(finish.status).toBe(200);
+    const file = await finish.json() as { storageId: string; url: string; size: number; name: string; contentType: string };
+    expect(file).toMatchObject({ name: 'original-source.pdf', size: bytes.length, contentType: 'application/pdf' });
+    expect(new URL(file.url).searchParams.get('storageId')).toBe(file.storageId);
+    const signed = await handle(new Request(file.url));
+    expect(signed.status).toBe(200);
+    expect(signed.headers.get('cache-control')).toBe('private, no-store');
+    expect(Buffer.from(await signed.arrayBuffer())).toEqual(bytes);
+    const privateMetadata = await signedRpc<{ storageId: string; url: string }>('query', 'filesAccess:read', { storageId: file.storageId });
+    expect(privateMetadata.storageId).toBe(file.storageId);
+    expect((await handle(new Request(privateMetadata.url))).status).toBe(200);
+    const attachments = await signedRpc<{ storageId: string }[]>('query', 'filesAccess:list', { docId });
+    expect(attachments.map(attachment => attachment.storageId)).toEqual([file.storageId]);
+    const unsigned = new URL(file.url); unsigned.search = '';
+    expect((await handle(new Request(unsigned))).status).toBe(403);
+    const anonymousMetadata = await rpc([{ kind: 'query', path: 'filesAccess:read', args: { storageId: file.storageId } }]);
+    expect(await anonymousMetadata.json()).toMatchObject({ results: [{ status: 'success', value: null }] });
+    const hidden = await rpc([{ kind: 'query', path: 'filesAccess:authorize', args: { storageId: file.storageId, credential: { tokenHash: '0'.repeat(64), agent: 'attacker' } } }]);
+    expect(await hidden.json()).toMatchObject({ results: [{ status: 'error', errorMessage: "Could not find public function for 'filesAccess:authorize'" }] });
+  } finally {
+    if (previous === undefined) delete process.env.ATLAS_DEV_AS;
+    else process.env.ATLAS_DEV_AS = previous;
+  }
+}, 60_000);
+
+test('attachment routes reject anonymous and invalid bearer credentials', async () => {
+  const anonymous = await handle(new Request('https://atlas.test/api/attachments/start', { method: 'POST', body: '{}' }));
+  expect(anonymous.status).toBe(401);
+  const invalid = await handle(new Request('https://atlas.test/api/attachments/start', { method: 'POST', headers: { authorization: 'Bearer invalid-token' }, body: '{}' }));
+  expect(invalid.status).toBe(401);
 });

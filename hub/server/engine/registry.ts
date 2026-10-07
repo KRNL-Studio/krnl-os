@@ -22,17 +22,50 @@ export type TableInfo = {
 };
 
 export const APP_NUMBERS: Record<string, number> = {
-  agentStatus: 10001, agentTokens: 10002, boards: 10003, channels: 10004, docs: 10005, grants: 10006,
-  issueActivity: 10007, issues: 10008, members: 10009, messages: 10010, notifications: 10011,
-  projects: 10012, roomCodes: 10013, runs: 10014, secrets: 10015, users: 10016, workspaces: 10017,
-  apiKeys: 10018, boardMedia: 10019, boardOps: 10020, pairings: 10021, authAccounts: 10022,
-  authRateLimits: 10023, authRefreshTokens: 10024, authSessions: 10025, authVerificationCodes: 10026,
-  authVerifiers: 10027, historyMessages: 10028, historySessions: 10029, historyItems: 10030,
+  agentStatus: 10001,
+  agentTokens: 10002,
+  boards: 10003,
+  channels: 10004,
+  docs: 10005,
+  grants: 10006,
+  issueActivity: 10007,
+  issues: 10008,
+  members: 10009,
+  messages: 10010,
+  notifications: 10011,
+  projects: 10012,
+  roomCodes: 10013,
+  runs: 10014,
+  secrets: 10015,
+  users: 10016,
+  workspaces: 10017,
+  apiKeys: 10018,
+  boardMedia: 10019,
+  boardOps: 10020,
+  pairings: 10021,
+  authAccounts: 10022,
+  authRateLimits: 10023,
+  authRefreshTokens: 10024,
+  authSessions: 10025,
+  authVerificationCodes: 10026,
+  authVerifiers: 10027,
+  historyMessages: 10028,
+  historySessions: 10029,
+  historyItems: 10030,
   historyNodes: 10031,
   // Pinned at the numbers they were given from NEXT_APP_NUMBER while unpinned (by sorted name), so
   // their existing ids keep decoding to them. Pin every new table here: an unpinned one shifts the
   // numbers of any other unpinned table that sorts after it (registry.test.ts checks this).
-  folders: 10100, runRefusals: 10101, agentSessions: 10102,
+  folders: 10100,
+  runRefusals: 10101,
+  agentSessions: 10102,
+  docRevisions: 10103,
+  docLinks: 10104,
+  mcpClients: 10105,
+  mcpGrants: 10106,
+  mcpCodes: 10107,
+  mcpTokens: 10108,
+  docMedia: 10109,
 };
 // Tables added to the app's schema after the move get numbers from here up.
 const NEXT_APP_NUMBER = 10100;
@@ -67,7 +100,11 @@ function addSchema(component: string, schema: AnySchema, numberFor: (name: strin
       name,
       number: numberFor(name),
       indexes: e.indexes.map((i: any) => ({ name: i.indexDescriptor, fields: i.fields })),
-      searchIndexes: e.searchIndexes.map((i: any) => ({ name: i.indexDescriptor, searchField: i.searchField, filterFields: i.filterFields })),
+      searchIndexes: e.searchIndexes.map((i: any) => ({
+        name: i.indexDescriptor,
+        searchField: i.searchField,
+        filterFields: i.filterFields,
+      })),
       documentType: schema.schemaValidation === false ? null : e.documentType,
     });
   }
@@ -78,7 +115,11 @@ const sortedAppNames = Object.keys((appSchema as unknown as AnySchema).tables).s
 const appNumber = new Map(sortedAppNames.map((n) => [n, APP_NUMBERS[n] ?? nextApp++]));
 addSchema('', appSchema as unknown as AnySchema, (n) => appNumber.get(n)!);
 addSchema('rateLimiter', rateLimiterSchema as unknown as AnySchema, (n) => COMPONENT_NUMBERS[`rateLimiter/${n}`]);
-addSchema('prosemirrorSync', prosemirrorSchema as unknown as AnySchema, (n) => COMPONENT_NUMBERS[`prosemirrorSync/${n}`]);
+addSchema(
+  'prosemirrorSync',
+  prosemirrorSchema as unknown as AnySchema,
+  (n) => COMPONENT_NUMBERS[`prosemirrorSync/${n}`],
+);
 for (const [name, number] of Object.entries(SYSTEM_NUMBERS)) {
   add({
     key: name,

@@ -30,8 +30,14 @@ type Tx = TransactionSql<Record<string, never>> | Sql<Record<string, never>>;
 
 export type Storage = {
   uploadUrl(): Promise<string>;
-  publicUrl(path: string): string;
+  publicUrl(path: string, storageId?: string, context?: StorageContext): string;
   remove(path: string): Promise<void>;
+};
+
+/** The verified caller follows file links so access can be checked again at download time. */
+export type StorageContext = {
+  identity: Identity | null;
+  credential?: { tokenHash: string; agent: string; mcp?: boolean };
 };
 
 export type EngineConfig = {
@@ -62,6 +68,7 @@ const D = () => `${cfg().schema ?? 'atlas'}.documents`;
 /** Shared by everything one request runs: the identity, what it read, what it wrote. */
 export type Root = {
   identity: Identity | null;
+  credential?: StorageContext['credential'];
   reads: Map<string, Set<string>>;
   writes: Map<string, Set<string>>;
   background: Promise<unknown>[];
@@ -880,7 +887,10 @@ async function asyncSyscall(op: string, json: string): Promise<string> {
       const row = await readRow(e, a.storageId);
       const s = cfg().storage;
       if (!row || row.tbl !== '_storage' || !s) return out(null);
-      return out(s.publicUrl(String((row.doc as any).path)));
+      return out(s.publicUrl(String((row.doc as any).path), a.storageId, {
+        identity: e.root.identity,
+        credential: e.root.credential,
+      }));
     }
     case '1.0/storageGetMetadata': {
       const row = await readRow(e, a.storageId);
@@ -938,10 +948,17 @@ function installGlobal() {
 
 /** Insert a `_storage` row for an uploaded file (used by the upload endpoint). */
 export async function recordUpload(meta: { path: string; size: number; sha256: string; contentType: string | null }): Promise<string> {
+  const active = als.getStore();
+  const db = active?.kind === 'mutation' ? dbOf(active) : cfg().sql;
   const t = tableFor('', '_storage');
   const id = newId(t.number);
-  await cfg().sql.unsafe(`insert into ${D()} (id, tbl, creation_time, doc) values ($1, '_storage', $2, $3::text::jsonb)`, [id, creationTime(), JSON.stringify(meta)]);
+  await db.unsafe(`insert into ${D()} (id, tbl, creation_time, doc) values ($1, '_storage', $2, $3::text::jsonb)`, [id, creationTime(), JSON.stringify(meta)]);
   return id;
+}
+
+/** Commit upload bytes, storage metadata and its ACL association in one mutation. */
+export async function runStorageMutation(root: Root, handler: (ctx: any, tx: Tx) => Promise<any>): Promise<any> {
+  return runInlineMutation(root, (ctx) => handler(ctx, dbOf(current())));
 }
 
 export { makeFunctionReference };

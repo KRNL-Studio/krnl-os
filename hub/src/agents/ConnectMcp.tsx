@@ -1,0 +1,354 @@
+import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { useMutation, usePaginatedQuery, useQuery } from 'convex/react';
+import { useAuth } from '@workos-inc/authkit-react';
+import { Link, useLocation } from 'react-router';
+import { ArrowLeft, ChevronDown, Copy, Loader2 } from 'lucide-react';
+import { toast } from 'sonner';
+import { api } from '../../convex/_generated/api';
+import type { Id } from '../../convex/_generated/dataModel';
+import { Button } from '@/components/ui/button';
+import { Label } from '@/components/ui/label';
+import { Logo } from '@/shell/Logo';
+import { cn } from '@/lib/utils';
+import { errorText } from '@/lib/errors';
+import { mcpCallback, parseMcpAuthorizationRequest, savePendingMcpRequest } from './mcpRequest';
+
+function McpFrame({ children, className }: { children: ReactNode; className?: string }) {
+  return (
+    <main className="min-h-dvh px-5 py-6 sm:px-8">
+      <Link to="/" className="inline-flex items-center gap-2 font-display text-lg font-bold">
+        <Logo className="size-6" />
+        Atlas
+      </Link>
+      <div className={cn('mx-auto w-full max-w-lg py-8 sm:py-12', className)}>{children}</div>
+    </main>
+  );
+}
+
+function InvalidRequest() {
+  return (
+    <McpFrame>
+      <h1 className="font-display text-xl font-bold">This connection request is invalid</h1>
+      <p className="mt-3 text-sm text-muted-foreground">Start the connection again from your MCP client.</p>
+      <Button className="mt-5" variant="outline" render={<Link to="/" />}>
+        Back to Atlas
+      </Button>
+    </McpFrame>
+  );
+}
+
+export function McpSignIn() {
+  const { search } = useLocation();
+  const { signIn } = useAuth();
+  if (!parseMcpAuthorizationRequest(search)) return <InvalidRequest />;
+  return (
+    <McpFrame>
+      <h1 className="font-display text-2xl font-bold">Connect your MCP client</h1>
+      <p className="mt-3 text-sm text-muted-foreground">Sign in to choose a workspace and review access.</p>
+      <Button
+        className="mt-6 w-full"
+        onClick={() => {
+          if (!savePendingMcpRequest(search)) {
+            toast.error(
+              'The browser could not preserve this request. Please allow session storage and restart the connection.',
+            );
+            return;
+          }
+          void signIn();
+        }}
+      >
+        Sign in to review access
+      </Button>
+    </McpFrame>
+  );
+}
+
+/** Existing WorkOS sign-in supplies the human identity; consent is a separate click. */
+export function ConnectMcp() {
+  const { search } = useLocation();
+  const request = useMemo(() => parseMcpAuthorizationRequest(search), [search]);
+  return request ? <ConsentRequest key={search} request={request} requestSearch={search} /> : <InvalidRequest />;
+}
+
+function ConsentRequest({
+  request,
+  requestSearch,
+}: {
+  request: NonNullable<ReturnType<typeof parseMcpAuthorizationRequest>>;
+  requestSearch: string;
+}) {
+  const { state, ...args } = request;
+  const client = useQuery(api.mcpOAuth.inspect, args);
+  const workspaces = useQuery(api.workspaces.mine);
+  const consent = useMutation(api.mcpOAuth.consent);
+  const [workspaceId, setWorkspaceId] = useState('');
+  const [scope, setScope] = useState<'read' | 'write'>('read');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const live = useRef(true);
+  useEffect(() => {
+    live.current = true;
+    return () => {
+      live.current = false;
+    };
+  }, []);
+  const selected = workspaces?.find((workspace) => workspace._id === workspaceId) ?? workspaces?.[0];
+  if (client === null) return <InvalidRequest />;
+  if (!client || !workspaces)
+    return (
+      <McpFrame>
+        <p className="flex items-center gap-2 text-sm" role="status">
+          <Loader2 className="size-4 animate-spin" aria-hidden /> Loading connection request…
+        </p>
+      </McpFrame>
+    );
+  const callback = new URL(client.redirectUri);
+  return (
+    <McpFrame>
+      <h1 className="break-words font-display text-2xl font-bold">Connect {client.name}</h1>
+      <p className="mt-3 text-sm text-muted-foreground">
+        Access is limited to your permissions in the workspace you choose.
+      </p>
+      <div className="mt-5 space-y-2">
+        <Label htmlFor="mcp-workspace">Workspace</Label>
+        <select
+          id="mcp-workspace"
+          className="h-10 w-full rounded-md border bg-background px-3 text-sm"
+          disabled={busy || !workspaces.length}
+          value={selected?._id ?? ''}
+          onChange={(event) => setWorkspaceId(event.target.value)}
+        >
+          {workspaces.map((workspace) => (
+            <option key={workspace._id} value={workspace._id}>
+              {workspace.name}
+            </option>
+          ))}
+        </select>
+        {!workspaces.length && (
+          <p className="text-sm text-muted-foreground">Join or create a workspace before connecting.</p>
+        )}
+      </div>
+      <fieldset className="mt-5 space-y-3" disabled={busy}>
+        <legend className="mb-2 text-sm font-medium">Access</legend>
+        <label className="flex items-start gap-2 text-sm">
+          <input
+            type="radio"
+            name="mcp-scope"
+            value="read"
+            checked={scope === 'read'}
+            onChange={() => setScope('read')}
+            className="mt-1"
+          />
+          <span>
+            Read only
+            <span className="block text-xs text-muted-foreground">
+              Search and read documents, messages, files, projects, issues and boards you can view.
+            </span>
+          </span>
+        </label>
+        {client.canWrite && (
+          <label className="flex items-start gap-2 text-sm">
+            <input
+              type="radio"
+              name="mcp-scope"
+              value="write"
+              checked={scope === 'write'}
+              onChange={() => setScope('write')}
+              className="mt-1"
+            />
+            <span>
+              Read and edit documents
+              <span className="block text-xs text-muted-foreground">
+                Also edit document details, move, import and restore documents where you have edit access.
+              </span>
+            </span>
+          </label>
+        )}
+      </fieldset>
+      <details className="group mt-6 border-t pt-4 text-sm">
+        <summary className="flex cursor-pointer items-center justify-between gap-3 text-muted-foreground">
+          Returns to {callback.host}
+          <ChevronDown className="size-4 shrink-0 transition-transform group-open:rotate-180" aria-hidden />
+        </summary>
+        <p className="mt-2 break-all text-xs text-muted-foreground">{client.redirectUri}</p>
+        {callback.protocol === 'http:' && (
+          <p className="mt-2 text-xs text-muted-foreground">This is an app running on your device.</p>
+        )}
+      </details>
+      <p className="mt-5 text-xs text-muted-foreground">
+        Revoke access at any time from MCP connections in your account menu.
+      </p>
+      {error && (
+        <p className="mt-3 text-sm text-destructive" role="alert">
+          {error}
+        </p>
+      )}
+      <div className="mt-6 flex justify-end gap-2">
+        <Button
+          variant="outline"
+          disabled={busy}
+          onClick={() =>
+            window.location.assign(
+              mcpCallback(client.redirectUri, state, { error: 'access_denied' }, new URL(client.resource).origin),
+            )
+          }
+        >
+          Cancel
+        </Button>
+        <Button
+          disabled={busy || !selected}
+          onClick={async () => {
+            if (!selected || window.location.search !== requestSearch || window.location.pathname !== '/connect/mcp')
+              return;
+            setBusy(true);
+            setError('');
+            try {
+              const response = await consent({ ...args, workspaceId: selected._id, scope });
+              if (
+                !live.current ||
+                window.location.search !== requestSearch ||
+                window.location.pathname !== '/connect/mcp'
+              )
+                return;
+              window.location.assign(
+                mcpCallback(response.redirectUri, state, { code: response.code }, new URL(client.resource).origin),
+              );
+            } catch (failure) {
+              if (live.current) setError(errorText(failure));
+            } finally {
+              if (live.current) setBusy(false);
+            }
+          }}
+        >
+          {busy ? 'Connecting…' : scope === 'write' ? 'Allow edit access' : 'Allow read access'}
+        </Button>
+      </div>
+    </McpFrame>
+  );
+}
+
+export function McpConnectionsPage() {
+  return (
+    <McpFrame>
+      <Link to="/" className="mb-6 inline-flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground">
+        <ArrowLeft className="size-4" aria-hidden /> Back to Atlas
+      </Link>
+      <McpConnections standalone />
+    </McpFrame>
+  );
+}
+
+export function McpConnections({
+  workspaceId,
+  standalone = false,
+}: {
+  workspaceId?: Id<'workspaces'>;
+  standalone?: boolean;
+}) {
+  const { results: connections, status, loadMore } = usePaginatedQuery(api.mcpOAuth.list, {}, { initialNumItems: 20 });
+  const revoke = useMutation(api.mcpOAuth.revoke);
+  const [busy, setBusy] = useState<string | null>(null);
+  const endpoint = `${(import.meta.env.VITE_ATLAS_API_URL || window.location.origin).replace(/\/+$/, '')}/api/mcp`;
+  const shown = connections.filter((connection) => !workspaceId || connection.workspaceId === workspaceId);
+  const Heading = standalone ? 'h1' : 'h2';
+  return (
+    <section aria-labelledby="mcp-connections-title" className="space-y-4">
+      <div>
+        <Heading
+          id="mcp-connections-title"
+          className={standalone ? 'font-display text-2xl font-bold' : 'text-base font-semibold'}
+        >
+          MCP connections
+        </Heading>
+        <p className="mt-1 text-sm text-muted-foreground">
+          Use this server URL in your MCP client, then choose a workspace and review access.
+        </p>
+        <label className="mt-4 block text-xs text-muted-foreground" htmlFor="mcp-server-url">
+          Server URL
+        </label>
+        <div className="mt-1 flex min-w-0 gap-2">
+          <input
+            id="mcp-server-url"
+            readOnly
+            value={endpoint}
+            onFocus={(event) => event.currentTarget.select()}
+            className="h-10 min-w-0 flex-1 rounded-md border bg-background px-3 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+          />
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-10"
+            aria-label="Copy server URL"
+            onClick={async () => {
+              try {
+                await navigator.clipboard.writeText(endpoint);
+                toast.success('Server URL copied');
+              } catch {
+                toast.error('Could not copy. Select the server URL and copy it manually.');
+              }
+            }}
+          >
+            <Copy />
+            <span className="max-sm:sr-only">Copy</span>
+          </Button>
+        </div>
+      </div>
+      {status === 'LoadingFirstPage' ? (
+        <p className="text-sm text-muted-foreground" role="status">
+          Loading connections…
+        </p>
+      ) : !shown.length ? (
+        <p className="text-sm text-muted-foreground">
+          {status === 'Exhausted'
+            ? 'No MCP clients connected yet.'
+            : 'No connections on this page. Load older connections to continue.'}
+        </p>
+      ) : (
+        <ul className="divide-y border-y">
+          {shown.map((connection) => (
+            <li key={connection.id} className="flex items-start justify-between gap-3 py-4">
+              <div className="min-w-0">
+                <p className="break-words text-sm font-medium">{connection.name}</p>
+                <p className="mt-1 break-words text-xs text-muted-foreground">{connection.workspaceName}</p>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  {connection.scope === 'write' ? 'Read and edit documents' : 'Read only'}
+                </p>
+                <p className="mt-1 text-xs text-muted-foreground">
+                  Connected {new Date(connection.createdAt).toLocaleString()}
+                </p>
+              </div>
+              {connection.revoked ? (
+                <span className="py-2 text-xs text-muted-foreground">Revoked</span>
+              ) : (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  aria-label={`Revoke ${connection.name} in ${connection.workspaceName}`}
+                  disabled={connection.revoked || busy !== null}
+                  onClick={async () => {
+                    setBusy(connection.id);
+                    try {
+                      await revoke({ grantId: connection.id });
+                      toast.success('Connection revoked');
+                    } catch (failure) {
+                      toast.error(errorText(failure));
+                    } finally {
+                      setBusy(null);
+                    }
+                  }}
+                >
+                  {busy === connection.id ? 'Revoking…' : 'Revoke'}
+                </Button>
+              )}
+            </li>
+          ))}
+        </ul>
+      )}
+      {(status === 'CanLoadMore' || status === 'LoadingMore') && (
+        <Button variant="outline" size="sm" disabled={status === 'LoadingMore'} onClick={() => loadMore(20)}>
+          {status === 'LoadingMore' ? 'Loading…' : 'Load older connections'}
+        </Button>
+      )}
+    </section>
+  );
+}

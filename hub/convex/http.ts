@@ -17,8 +17,14 @@ const STATUS: Record<string, number> = {
   rate_limited: 429,
 };
 
-const json = (body: unknown, status = 200) =>
-  new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } });
+const json = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
+  new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
+
+const rateLimited = (retryAfter: number | undefined, reads = false) => {
+  const seconds = Math.max(1, Math.ceil((retryAfter ?? 1000) / 1000));
+  const message = `Too many ${reads ? 'reads' : 'calls'}; try again in ${seconds}s${reads ? '. Use the live feed instead of polling.' : ''}`;
+  return json({ error: { code: 'rate_limited', message } }, 429, { 'Retry-After': String(seconds) });
+};
 
 /**
  * The agent API: POST /api/agent
@@ -48,20 +54,16 @@ http.route({
     const agent = typeof b.agent === 'string' ? b.agent : '';
     const tokenHash = await sha256(token);
     try {
-      if (b.action === 'doc_write') {
-        const a = (b.args ?? {}) as { markdown?: unknown; mode?: unknown };
-        if (typeof a.markdown !== 'string') return json({ error: { code: 'bad_request', message: 'markdown is required' } }, 400);
-        const { docId, created } = await ctx.runMutation(internal.agentApi.prepareDocWrite, { tokenHash, agent, args: b.args ?? {} });
-        if (!created) {
-          await ctx.runAction(internal.docsNode.writeMarkdown, { docId, markdown: a.markdown, mode: a.mode === 'append' ? 'append' : 'replace' });
-        }
-        return json({ result: { id: docId, created } });
+      if (['doc_read', 'doc_write', 'doc_restore', 'knowledge_import', 'knowledge_export', 'knowledge_restore'].includes(b.action)) {
+        const { ok, retryAfter } = await limiter.limit(ctx, ['doc_read', 'knowledge_export'].includes(b.action) ? 'agentRead' : 'agentWrite', { key: tokenHash });
+        if (!ok) return rateLimited(retryAfter);
+        return json({ result: await ctx.runAction(internal.knowledgeTransport.call, { tokenHash, agent, action: b.action, args: b.args ?? {} }) });
       }
       const call = { tokenHash, agent, action: b.action, args: b.args ?? {} };
       if (READ_ACTIONS.has(b.action)) {
         // Reads run as a query (no writes). Throttled per key, so a runaway poll loop cannot eat the plan.
         const { ok, retryAfter } = await limiter.limit(ctx, 'agentRead', { key: tokenHash });
-        if (!ok) return json({ error: { code: 'rate_limited', message: `Too many reads; try again in ${Math.ceil((retryAfter ?? 1000) / 1000)}s. Use the live feed instead of polling.` } }, 429);
+        if (!ok) return rateLimited(retryAfter, true);
         const r = await ctx.runQuery(internal.agentApi.read, call);
         if (!r.needsMember) return json({ result: r.result });
       }

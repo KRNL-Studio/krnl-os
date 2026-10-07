@@ -37,3 +37,124 @@ test('text that only looks like syntax stays text', () => {
   expect(md).toBe('\\# not a heading\n');
   expect(markdownToBlocks(md)[0].type).toBe('paragraph');
 });
+
+test('ordinary block IDs keep Markdown readable', () => {
+  expect(
+    blocksToMarkdown([
+      {
+        id: 'heading-id',
+        type: 'heading',
+        props: {
+          level: 4,
+          textColor: 'default',
+          backgroundColor: 'default',
+          textAlignment: 'left',
+          isToggleable: false,
+        },
+        content: [{ type: 'text', text: 'Readable', styles: {} }],
+        children: [],
+      },
+    ]),
+  ).toBe('#### Readable\n');
+});
+
+test('rich block Markdown retains kinds, IDs, media metadata, tables and toggle children', () => {
+  const text = (value: string) => [{ type: 'text', text: value, styles: {} }];
+  const blocks = [
+    {
+      id: 'toggle',
+      type: 'toggleListItem',
+      props: { textColor: 'red' },
+      content: text('Details'),
+      children: [{ id: 'child', type: 'paragraph', content: text('Hidden text') }],
+    },
+    ...['file', 'audio', 'video', 'image'].map((type) => ({
+      id: type,
+      type,
+      props: { url: `https://example.com/${type}`, name: type, caption: 'Caption ``` with ticks' },
+    })),
+    {
+      id: 'table',
+      type: 'table',
+      content: {
+        type: 'tableContent',
+        headerRows: 1,
+        columnWidths: [160, 240],
+        rows: [{ cells: [text('A|B'), text('C')] }, { cells: [text('D'), text('E')] }],
+      },
+    },
+  ];
+  expect(markdownToBlocks(blocksToMarkdown(blocks))).toEqual(blocks);
+});
+
+test('unrepresentable formatting and paragraph children roundtrip using rich fences', () => {
+  const blocks = [
+    {
+      id: 'parent',
+      type: 'paragraph',
+      props: { textAlignment: 'center' },
+      content: [{ type: 'text', text: 'Emphasis', styles: { underline: true } }],
+      children: [{ id: 'child', type: 'paragraph', content: [] }],
+    },
+  ];
+  expect(markdownToBlocks(blocksToMarkdown(blocks))).toEqual(blocks);
+});
+
+test('fenced code preserves embedded fences and repeated blank lines', () => {
+  const content = 'first\n\n\n```\nlast';
+  expect(
+    markdownToBlocks(blocksToMarkdown([{ type: 'codeBlock', props: { language: 'ts' }, content }]))[0],
+  ).toMatchObject({ type: 'codeBlock', props: { language: 'ts' }, content });
+});
+
+test.each(['1. plain text', '- plain text', '---', '# plain text', '~~plain text~~'])(
+  'paragraph syntax remains literal: %s',
+  (text) => {
+    const parsed = markdownToBlocks(
+      blocksToMarkdown([{ type: 'paragraph', content: [{ type: 'text', text, styles: {} }] }]),
+    );
+    expect(parsed[0]).toMatchObject({ type: 'paragraph', content: [{ type: 'text', text, styles: {} }] });
+  },
+);
+
+test('inline code handles embedded ticks and tables retain their header row', () => {
+  const parsed = markdownToBlocks(
+    blocksToMarkdown([{ type: 'paragraph', content: [{ type: 'text', text: '`a`', styles: { code: true } }] }]),
+  );
+  expect(parsed[0].content).toEqual([{ type: 'text', text: '`a`', styles: { code: true } }]);
+  expect(markdownToBlocks('| Header | Value |\n| --- | --- |\n| One | Two |')[0]).toMatchObject({
+    type: 'table',
+    content: { headerRows: 1, rows: [{ cells: expect.any(Array) }, { cells: expect.any(Array) }] },
+  });
+});
+
+test('invalid rich notation is rejected instead of silently becoming text', () => {
+  expect(() => markdownToBlocks('```atlas-block\n{"type":\n```')).toThrow('Invalid atlas-block JSON');
+});
+
+test('ordered list starts, table alignment and formatting whitespace remain reversible', () => {
+  expect(round('41. First\n42. Second\n')).toBe('41. First\n42. Second\n');
+  const table = markdownToBlocks('| Left | Right |\n| :--- | ---: |\n| One | Two |')[0];
+  expect(table.content).toMatchObject({
+    rows: [
+      { cells: [{ props: { textAlignment: 'left' } }, { props: { textAlignment: 'right' } }] },
+      { cells: expect.any(Array) },
+    ],
+  });
+  const blocks = [
+    { id: 'styled', type: 'paragraph', content: [{ type: 'text', text: ' bold ', styles: { bold: true } }] },
+  ];
+  expect(markdownToBlocks(blocksToMarkdown(blocks))).toEqual(blocks);
+});
+
+test('the reserved rich fence language cannot turn a code block into another kind', () => {
+  const blocks = [
+    {
+      id: 'literal-extension',
+      type: 'codeBlock',
+      props: { language: 'atlas-block' },
+      content: '{"type":"file","props":{"url":"https://example.com/a"}}',
+    },
+  ];
+  expect(markdownToBlocks(blocksToMarkdown(blocks))).toEqual(blocks);
+});

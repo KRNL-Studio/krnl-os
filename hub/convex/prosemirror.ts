@@ -1,36 +1,342 @@
 import { ProsemirrorSync } from '@convex-dev/prosemirror-sync';
-import { components, internal } from './_generated/api';
-import type { DataModel } from './_generated/dataModel';
-import type { QueryCtx } from './_generated/server';
+import { Step, Transform } from '@tiptap/pm/transform';
+import type { Node } from '@tiptap/pm/model';
+import { components } from './_generated/api';
+import { internalMutation, mutation } from './_generated/server';
+import type { DataModel, Doc, Id } from './_generated/dataModel';
+import type { MutationCtx, QueryCtx } from './_generated/server';
 import { access as reach, atLeast, fail, memberOf } from './lib/access';
+import { principalFor } from './mcpOAuth';
+import { agentFor, readAgentMember } from './agentApi';
+import { v } from 'convex/values';
+import schema from './schema';
+import { checkDocument, documentSchema, documentBlocks, documentMarkdown, parseDocument } from './lib/document';
 
 export const prosemirrorSync = new ProsemirrorSync<string>(components.prosemirrorSync);
+export const documentCaller = {
+  tokenHash: v.optional(v.string()),
+  agent: v.optional(v.string()),
+  mcpTokenHash: v.optional(v.string()),
+};
 
-async function access(ctx: QueryCtx, id: string) {
+export async function documentAccess(
+  ctx: MutationCtx | QueryCtx,
+  id: string,
+  edit = false,
+  tokenHash?: string,
+  agent?: string,
+  mcpTokenHash?: string,
+  recordAction = false,
+) {
+  if ((tokenHash !== undefined || agent !== undefined) && (!tokenHash || !agent || mcpTokenHash !== undefined))
+    fail('bad_request', 'Use exactly one complete document caller');
+  if (mcpTokenHash !== undefined && !mcpTokenHash) fail('unauthenticated', 'Invalid OAuth token');
   const docId = ctx.db.normalizeId('docs', id);
   const doc = docId ? await ctx.db.get('docs', docId) : null;
-  if (!doc || doc.archived) fail('not_found', 'No such doc');
-  const me = await memberOf(ctx, doc.workspaceId);
-  if (!me) fail('forbidden', 'You are not in this workspace');
+  if (!doc || (edit && doc.archived)) fail('not_found', 'No such doc');
+  const principal = mcpTokenHash ? await principalFor(ctx, mcpTokenHash) : null;
+  if (
+    mcpTokenHash &&
+    (!principal || principal.workspaceId !== doc.workspaceId || (edit && principal.scope !== 'write'))
+  )
+    fail('forbidden', 'OAuth grant does not allow this document operation');
+  const me =
+    principal?.member ??
+    (tokenHash && agent
+      ? recordAction
+        ? (await agentFor(ctx as MutationCtx, tokenHash, agent)).me
+        : await readAgentMember(ctx, tokenHash, agent)
+      : await memberOf(ctx, doc.workspaceId));
+  if (!me || me.removed || me.workspaceId !== doc.workspaceId) fail('forbidden', 'You are not in this workspace');
   const ac = reach(ctx, me);
-  return { doc, me, perms: await ac.at(await ac.docPlace(doc)) };
+  if (!atLeast((await ac.at(await ac.docPlace(doc))).docs, edit ? 'edit' : 'view'))
+    fail('forbidden', `You cannot ${edit ? 'edit' : 'read'} this doc`);
+  return { doc, me };
 }
 
-/* The editor's sync endpoints. Reading needs view access to docs where the doc is
-   (its room, and its folder); every step and snapshot needs edit. */
-export const { getSnapshot, submitSnapshot, latestVersion, getSteps, submitSteps } = prosemirrorSync.syncApi<DataModel>({
+/** Run in one transaction so editor content and revision metadata agree. */
+export async function liveDocument(ctx: Pick<QueryCtx, 'runQuery'>, docId: string) {
+  const snapshot = await ctx.runQuery(components.prosemirrorSync.lib.getSnapshot, { id: docId });
+  if (snapshot.content === null) fail('conflict', 'Document is being initialized; try again');
+  const transform = new Transform(parseDocument(snapshot.content));
+  const latest = await ctx.runQuery(components.prosemirrorSync.lib.latestVersion, { id: docId });
+  if (latest === null || latest < snapshot.version) fail('conflict', 'Document version is inconsistent');
+  let version = snapshot.version;
+  while (version < latest) {
+    const next = await ctx.runQuery(components.prosemirrorSync.lib.getSteps, { id: docId, version });
+    if (!next.steps.length || next.version <= version || next.version > latest)
+      fail('conflict', 'Document steps are incomplete');
+    for (const step of next.steps) transform.step(Step.fromJSON(documentSchema(), JSON.parse(step)));
+    version = next.version;
+  }
+  return { doc: checkDocument(transform.doc), version };
+}
+
+export type DocumentResult = { revision: number; baseVersion: number; markdown: string; blocks: unknown[] };
+export const documentResultValidator = v.object({
+  revision: v.number(),
+  baseVersion: v.number(),
+  markdown: v.string(),
+  blocks: v.array(v.any()),
+});
+function resultFor(doc: Node, revision: number, baseVersion: number): DocumentResult {
+  return { revision, baseVersion, markdown: documentMarkdown(doc), blocks: documentBlocks(doc) };
+}
+
+export async function recordDocument(
+  ctx: MutationCtx,
+  docId: Id<'docs'>,
+  createdBy: Id<'members'>,
+  reason?: string,
+  accepted?: Node,
+) {
+  const row = await ctx.db.get('docs', docId);
+  if (!row) fail('not_found', 'No such doc');
+  const doc = accepted ?? (await liveDocument(ctx, docId)).doc;
+  const markdown = documentMarkdown(doc);
+  const blocks = documentBlocks(doc);
+  const revision = (row.revision ?? 0) + 1;
+  const now = Date.now();
+  await ctx.db.insert('docRevisions', {
+    docId,
+    workspaceId: row.workspaceId,
+    revision,
+    markdown,
+    blocks,
+    createdBy,
+    createdAt: now,
+    reason: reason?.slice(0, 500),
+  });
+  await ctx.db.patch('docs', docId, {
+    revision,
+    markdown,
+    blocks,
+    updatedAt: now,
+    updatedBy: createdBy,
+    status: 'draft',
+    reviewedAt: undefined,
+    reviewedBy: undefined,
+    supersededBy: undefined,
+  });
+  const { refreshLinksFor } = await import('./knowledge');
+  await refreshLinksFor(ctx, docId, markdown, blocks);
+  return revision;
+}
+
+function validVersion(version: number | undefined) {
+  if (version !== undefined && (!Number.isSafeInteger(version) || version < 0))
+    fail('bad_request', 'Invalid document revision or version');
+}
+function expectCurrent(doc: Doc<'docs'>, version: number, expectedRevision?: number, baseVersion?: number) {
+  validVersion(expectedRevision);
+  validVersion(baseVersion);
+  if (
+    (expectedRevision !== undefined && expectedRevision !== (doc.revision ?? 0)) ||
+    (baseVersion !== undefined && baseVersion !== version)
+  )
+    fail('conflict', 'Document changed; read it again before editing');
+}
+function transformSteps(live: Node, steps: string[]) {
+  if (steps.length > 1000 || steps.reduce((size, s) => size + s.length, 0) > 2_000_000)
+    fail('bad_request', 'Too many or too large document steps');
+  const transform = new Transform(live);
+  try {
+    for (const step of steps) transform.step(Step.fromJSON(documentSchema(), JSON.parse(step)));
+    checkDocument(transform.doc);
+  } catch {
+    fail('bad_request', 'Invalid document steps');
+  }
+  return transform.doc;
+}
+
+async function acceptSteps(
+  ctx: MutationCtx,
+  row: Doc<'docs'>,
+  me: Doc<'members'>,
+  live: { doc: Node; version: number },
+  steps: string[],
+  reason?: string,
+  content?: string,
+  clientId: string | number = 'agent',
+): Promise<DocumentResult> {
+  const accepted = transformSteps(live.doc, steps);
+  const serialized = JSON.stringify(accepted.toJSON());
+  if (content !== undefined && serialized !== JSON.stringify(parseDocument(content).toJSON()))
+    fail('bad_request', 'Content does not match submitted steps');
+  if (!steps.length) return resultFor(live.doc, row.revision ?? 0, live.version);
+  const result = await ctx.runMutation(components.prosemirrorSync.lib.submitSteps, {
+    id: row._id,
+    version: live.version,
+    steps,
+    clientId,
+  });
+  if (result.status !== 'synced') fail('conflict', 'Document changed; read it again before editing');
+  const version = live.version + steps.length;
+  await ctx.runMutation(components.prosemirrorSync.lib.submitSnapshot, {
+    id: row._id,
+    version,
+    content: serialized,
+    pruneSnapshots: true,
+  });
+  return resultFor(accepted, await recordDocument(ctx, row._id, me._id, reason ?? 'agent edit', accepted), version);
+}
+
+/** Source imports call this from their final authorized metadata transaction. */
+export async function commitPreparedDocument(
+  ctx: MutationCtx,
+  me: Doc<'members'>,
+  a: { docId: Id<'docs'>; content: string; expectedRevision?: number; baseVersion?: number; reason?: string },
+): Promise<DocumentResult> {
+  if (a.expectedRevision === undefined && a.baseVersion === undefined)
+    fail('bad_request', 'Replacement requires expectedRevision or baseVersion');
+  const row = await ctx.db.get('docs', a.docId);
+  const member = await ctx.db.get('members', me._id);
+  if (!row || row.archived || !member || member.removed || member.workspaceId !== row.workspaceId)
+    fail('not_found', 'No such doc');
+  const ac = reach(ctx, member);
+  if (!atLeast((await ac.at(await ac.docPlace(row))).docs, 'edit')) fail('forbidden', 'You cannot edit this doc');
+  const live = await liveDocument(ctx, row._id);
+  expectCurrent(row, live.version, a.expectedRevision, a.baseVersion);
+  const incoming = parseDocument(a.content);
+  const transform = new Transform(live.doc).replaceWith(
+    1,
+    1 + live.doc.firstChild!.content.size,
+    incoming.firstChild!.content,
+  );
+  return await acceptSteps(
+    ctx,
+    row,
+    member,
+    live,
+    transform.steps.map((step) => JSON.stringify(step.toJSON())),
+    a.reason,
+  );
+}
+
+/** A delayed seed preserves an import or editor state that already exists. */
+export async function initializeDocument(
+  ctx: MutationCtx,
+  docId: Id<'docs'>,
+  createdBy: Id<'members'>,
+  content: string,
+  reason = 'created',
+): Promise<DocumentResult> {
+  const row = await ctx.db.get('docs', docId);
+  if (!row) fail('not_found', 'No such doc');
+  const version = await ctx.runQuery(components.prosemirrorSync.lib.latestVersion, { id: docId });
+  if (version !== null) {
+    const live = await liveDocument(ctx, docId);
+    return resultFor(
+      live.doc,
+      row.revision || (await recordDocument(ctx, docId, createdBy, reason, live.doc)),
+      live.version,
+    );
+  }
+  if ((row.revision ?? 0) !== 0) fail('conflict', 'Document already has content history');
+  const accepted = parseDocument(content);
+  await ctx.runMutation(components.prosemirrorSync.lib.submitSnapshot, {
+    id: docId,
+    version: 1,
+    content: JSON.stringify(accepted.toJSON()),
+  });
+  return resultFor(accepted, await recordDocument(ctx, docId, createdBy, reason, accepted), 1);
+}
+
+const sync = prosemirrorSync.syncApi<DataModel>({
   checkRead: async (ctx, id) => {
-    const { perms } = await access(ctx, id);
-    if (!atLeast(perms.docs, 'view')) fail('forbidden', 'You cannot read this doc');
+    await documentAccess(ctx, id);
   },
   checkWrite: async (ctx, id) => {
-    const { perms } = await access(ctx, id);
-    if (!atLeast(perms.docs, 'edit')) fail('forbidden', 'You cannot edit this doc');
+    await documentAccess(ctx, id, true);
   },
-  onSnapshot: async (ctx, id) => {
-    const { doc, me } = await access(ctx, id);
-    await ctx.db.patch('docs', doc._id, { updatedAt: Date.now(), updatedBy: me._id });
-    // Markdown for search and agents, converted where BlockNote can run.
-    await ctx.scheduler.runAfter(0, internal.docsNode.refreshMarkdown, { docId: doc._id });
+});
+export const { getSnapshot, latestVersion, getSteps } = sync;
+
+// Client snapshots cache accepted steps; they cannot supply a new document state.
+export const submitSnapshot = mutation({
+  args: { id: v.string(), version: v.number(), content: v.string() },
+  returns: v.null(),
+  handler: async (ctx, args) => {
+    await documentAccess(ctx, args.id, true);
+    const live = await liveDocument(ctx, args.id);
+    if (
+      args.version !== live.version ||
+      JSON.stringify(parseDocument(args.content).toJSON()) !== JSON.stringify(live.doc.toJSON())
+    )
+      fail('conflict', 'Snapshot does not match the live document');
+    await ctx.runMutation(components.prosemirrorSync.lib.submitSnapshot, {
+      ...args,
+      content: JSON.stringify(live.doc.toJSON()),
+    });
+    return null;
+  },
+});
+export const submitSteps = mutation({
+  args: { id: v.string(), version: v.number(), clientId: v.union(v.string(), v.number()), steps: v.array(v.string()) },
+  returns: v.union(
+    v.object({ status: v.literal('synced') }),
+    v.object({
+      status: v.literal('needs-rebase'),
+      steps: v.array(v.string()),
+      clientIds: v.array(v.union(v.string(), v.number())),
+    }),
+  ),
+  handler: async (ctx, args) => {
+    const { doc, me } = await documentAccess(ctx, args.id, true);
+    validVersion(args.version);
+    const live = await liveDocument(ctx, args.id);
+    if (args.version < 1 || args.version > live.version) fail('conflict', 'Invalid document step version');
+    if (args.version < live.version) {
+      const changes = await ctx.runQuery(components.prosemirrorSync.lib.getSteps, {
+        id: args.id,
+        version: args.version,
+      });
+      return { status: 'needs-rebase' as const, steps: changes.steps, clientIds: changes.clientIds };
+    }
+    await acceptSteps(ctx, doc, me, live, args.steps, 'human edit', undefined, args.clientId);
+    return { status: 'synced' as const };
+  },
+});
+export const authorizeDocument = internalMutation({
+  args: { docId: v.id('docs'), ...documentCaller, edit: v.optional(v.boolean()) },
+  returns: v.object({
+    doc: schema.doc('docs'),
+    revision: v.number(),
+    baseVersion: v.number(),
+    markdown: v.string(),
+    blocks: v.array(v.any()),
+    content: v.string(),
+  }),
+  handler: async (ctx, a) => {
+    const { doc } = await documentAccess(ctx, a.docId, a.edit, a.tokenHash, a.agent, a.mcpTokenHash);
+    const live = await liveDocument(ctx, a.docId);
+    return { doc, ...resultFor(live.doc, doc.revision ?? 0, live.version), content: JSON.stringify(live.doc.toJSON()) };
+  },
+});
+export const commitDocument = internalMutation({
+  args: {
+    docId: v.id('docs'),
+    ...documentCaller,
+    expectedRevision: v.optional(v.number()),
+    baseVersion: v.number(),
+    steps: v.array(v.string()),
+    content: v.string(),
+    reason: v.optional(v.string()),
+  },
+  returns: documentResultValidator,
+  handler: async (ctx, a): Promise<DocumentResult> => {
+    const { doc, me } = await documentAccess(ctx, a.docId, true, a.tokenHash, a.agent, a.mcpTokenHash, true);
+    const live = await liveDocument(ctx, a.docId);
+    expectCurrent(doc, live.version, a.expectedRevision, a.baseVersion);
+    return await acceptSteps(ctx, doc, me, live, a.steps, a.reason, a.content);
+  },
+});
+export const initialize = internalMutation({
+  args: { docId: v.id('docs'), content: v.string() },
+  returns: v.union(v.null(), documentResultValidator),
+  handler: async (ctx, a) => {
+    const doc = await ctx.db.get('docs', a.docId);
+    if (!doc) return null;
+    return await initializeDocument(ctx, a.docId, doc.createdBy, a.content);
   },
 });

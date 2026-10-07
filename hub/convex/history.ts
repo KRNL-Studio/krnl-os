@@ -15,7 +15,7 @@ import { internal } from './_generated/api';
 import { limiter } from './agentLimits';
 import { keyFor } from './keys';
 
-const TEXT_MAX = 8000;
+const TEXT_MAX = 1024 * 1024;
 const BATCH_MAX = 600;
 const role = v.union(v.literal('user'), v.literal('assistant'));
 
@@ -52,6 +52,11 @@ async function syncNode(ctx: MutationCtx, id: Id<'historySessions'>) {
  *  learns the count and starts again from there). */
 export async function ingest(ctx: MutationCtx, userId: Id<'users'>, sessions: (typeof sessionIn.type)[]) {
   if (sessions.reduce((n, s) => n + s.messages.length, 0) > BATCH_MAX) fail('bad_request', `At most ${BATCH_MAX} messages per call`);
+  for (const session of sessions) {
+    for (const message of session.messages) {
+      if (new TextEncoder().encode(message.text).byteLength > TEXT_MAX) fail('bad_request', 'A history message exceeds 1 MiB; split it before importing');
+    }
+  }
   const out: { id: string; count: number }[] = [];
   for (const s of sessions) {
     let row = await ctx.db
@@ -89,7 +94,7 @@ export async function ingest(ctx: MutationCtx, userId: Id<'users'>, sessions: (t
         seq: row.messageCount + i,
         role: m.role,
         at: m.at,
-        text: m.text.slice(0, TEXT_MAX),
+        text: m.text,
         project: row.project,
         source: row.source,
       });

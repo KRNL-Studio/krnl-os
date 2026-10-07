@@ -19,13 +19,18 @@ export class ArrayStream {
   private scan(s: string) {
     const re = /["\\{}[\]]/g;
     let from = 0;
+    // A backslash at the previous chunk's end escapes exactly the next
+    // character, even when it is an ordinary `n` rather than a quote/slash.
+    if (this.esc && s.length) { re.lastIndex = 1; this.esc = false; }
     let m: RegExpExecArray | null;
     // Inside a string only a quote or a backslash matters; outside, brackets do.
     while ((m = re.exec(s))) {
       const ch = m[0];
       if (this.inStr) {
-        if (this.esc) { this.esc = false; continue; }
-        if (ch === '\\') this.esc = true;
+        if (ch === '\\') {
+          if (m.index + 1 < s.length) re.lastIndex = m.index + 2;
+          else this.esc = true;
+        }
         else if (ch === '"') this.inStr = false;
         continue;
       }
@@ -59,12 +64,8 @@ export async function readExport(file: Blob & { name?: string }, onConversation:
   const pending: Conversation[] = [];
   const take = (as: ArrayStream) => {
     for (const text of as.take()) {
-      try {
-        const c = exportConversation(JSON.parse(text));
-        if (c) pending.push(c);
-      } catch {
-        /* a record we cannot read is skipped, not fatal */
-      }
+      const c = exportConversation(JSON.parse(text));
+      if (c) pending.push(c);
     }
   };
 
@@ -78,14 +79,17 @@ export async function readExport(file: Blob & { name?: string }, onConversation:
       const as = new ArrayStream();
       f.ondata = (err, data, final) => {
         if (err) { error = err; return; }
-        as.push(data, final);
-        take(as);
+        try { as.push(data, final); take(as); } catch (err) { error = err; }
       };
       f.start();
     };
     for (;;) {
       const { done, value } = await reader.read();
-      if (done) { unzip.push(new Uint8Array(0), true); break; }
+      if (done) {
+        unzip.push(new Uint8Array(0), true);
+        if (error) throw error instanceof Error ? error : new Error('That file is not a readable zip');
+        break;
+      }
       read += value.length;
       unzip.push(value, false);
       if (error) throw error instanceof Error ? error : new Error('That file is not a readable zip');

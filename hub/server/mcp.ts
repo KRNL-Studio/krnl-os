@@ -1,0 +1,338 @@
+export { validRedirect } from './mcpConfig';
+
+export type McpPrincipal = {
+  grantId: string;
+  scope: 'read' | 'write';
+  memberId: string;
+  workspaceId: string;
+  tokenHash: string;
+};
+export type McpTool = {
+  name: string;
+  description: string;
+  inputSchema: Record<string, unknown>;
+  action: string;
+  readOnly: boolean;
+};
+export type McpDependencies = {
+  origin: string;
+  tools: readonly McpTool[];
+  authenticate: (token: string) => Promise<McpPrincipal | null>;
+  call: (principal: McpPrincipal, action: string, args: Record<string, unknown>) => Promise<unknown>;
+  oauth: (operation: 'register' | 'exchange', args: Record<string, unknown>) => Promise<unknown>;
+};
+
+export const MCP_VERSION = '2026-07-28';
+export const MCP_VERSIONS = [MCP_VERSION, '2025-11-25', '2025-06-18', '2025-03-26'] as const;
+const SERVER_INFO = { name: 'Atlas knowledge', version: '1.0.0' };
+const READ_ACTIONS = new Set([
+  'knowledge_search',
+  'docs_page',
+  'docs',
+  'doc_read',
+  'doc_details',
+  'doc_revisions',
+  'knowledge_export',
+  'file_read',
+  'projects',
+  'folders',
+  'issues',
+  'issue',
+  'boards',
+  'board_read',
+]);
+const WRITE_ACTIONS = new Set(['doc_write', 'doc_metadata', 'doc_move', 'doc_restore', 'knowledge_import']);
+const object = (value: unknown): value is Record<string, unknown> =>
+  !!value && typeof value === 'object' && !Array.isArray(value);
+const implementation = (value: unknown): value is Record<string, unknown> =>
+  object(value) && typeof value.name === 'string' && typeof value.version === 'string';
+const reply = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
+  new Response(body === null ? null : JSON.stringify(body), {
+    status,
+    headers: {
+      ...(body === null ? {} : { 'content-type': 'application/json' }),
+      'cache-control': 'no-store',
+      'pragma': 'no-cache',
+      'x-content-type-options': 'nosniff',
+      ...headers,
+    },
+  });
+
+class BodyTooLarge extends Error {}
+export async function limitedBody(req: Request, max = 256 * 1024): Promise<string> {
+  if (Number(req.headers.get('content-length')) > max) throw new BodyTooLarge();
+  const reader = req.body?.getReader();
+  if (!reader) return '';
+  const chunks: Uint8Array[] = [];
+  let size = 0;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      size += value.byteLength;
+      if (size > max) throw new BodyTooLarge();
+      chunks.push(value);
+    }
+  } finally {
+    await reader.cancel().catch(() => {});
+  }
+  const all = new Uint8Array(size);
+  let at = 0;
+  for (const chunk of chunks) {
+    all.set(chunk, at);
+    at += chunk.length;
+  }
+  return new TextDecoder('utf-8', { fatal: true }).decode(all);
+}
+
+function accepts(header: string | null, mime: string): boolean {
+  return (header ?? '').split(',').some((part) => {
+    const [type, ...parameters] = part.trim().toLowerCase().split(';');
+    const quality = parameters
+      .find((p) => p.trim().startsWith('q='))
+      ?.trim()
+      .slice(2);
+    return type === mime && (quality === undefined || Number(quality) > 0);
+  });
+}
+
+function decodedHeader(value: string | null): string | null {
+  if (value === null) return null;
+  if (!value.startsWith('=?base64?') || !value.endsWith('?='))
+    return /^[\x20-\x7e]*$/.test(value) && value.trim() === value ? value : null;
+  const encoded = value.slice(9, -2);
+  if (!/^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/.test(encoded)) return null;
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(Uint8Array.from(atob(encoded), (c) => c.charCodeAt(0)));
+  } catch {
+    return null;
+  }
+}
+
+/** The JSON response mode of Streamable HTTP; no protocol sessions or GET stream. */
+export async function handleMcp(req: Request, deps: McpDependencies): Promise<Response | null> {
+  const path = new URL(req.url).pathname;
+  const paths = [
+    '/api/mcp',
+    '/api/mcp/register',
+    '/api/mcp/token',
+    '/api/mcp/authorize',
+    '/.well-known/oauth-authorization-server',
+    '/.well-known/oauth-protected-resource',
+    '/.well-known/oauth-protected-resource/api/mcp',
+  ];
+  if (!paths.includes(path)) return null;
+  const origin = new URL(deps.origin).origin;
+  const resource = `${origin}/api/mcp`;
+  const sentOrigin = req.headers.get('origin');
+  if (sentOrigin !== null && sentOrigin !== origin) return reply({ error: 'invalid_origin' }, 403);
+  if (path.startsWith('/.well-known/')) {
+    if (req.method !== 'GET') return reply({ error: 'method_not_allowed' }, 405, { allow: 'GET' });
+    return reply(
+      path.includes('protected-resource')
+        ? {
+            resource,
+            authorization_servers: [origin],
+            scopes_supported: ['read', 'write'],
+            bearer_methods_supported: ['header'],
+          }
+        : {
+            issuer: origin,
+            authorization_endpoint: `${origin}/api/mcp/authorize`,
+            token_endpoint: `${origin}/api/mcp/token`,
+            registration_endpoint: `${origin}/api/mcp/register`,
+            response_types_supported: ['code'],
+            grant_types_supported: ['authorization_code', 'refresh_token'],
+            token_endpoint_auth_methods_supported: ['none'],
+            code_challenge_methods_supported: ['S256'],
+            scopes_supported: ['read', 'write'],
+            client_id_metadata_document_supported: false,
+            authorization_response_iss_parameter_supported: true,
+          },
+    );
+  }
+  if (path === '/api/mcp/authorize') {
+    if (req.method !== 'GET') return reply({ error: 'method_not_allowed' }, 405, { allow: 'GET' });
+    if (req.url.length > 8192) return reply({ error: 'invalid_request' }, 400);
+    const target = new URL('/connect/mcp', origin);
+    target.search = new URL(req.url).search;
+    return new Response(null, {
+      status: 302,
+      headers: { 'location': target.href, 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' },
+    });
+  }
+  if (path !== '/api/mcp') {
+    if (req.method !== 'POST') return reply({ error: 'method_not_allowed' }, 405, { allow: 'POST' });
+    const register = path.endsWith('register');
+    const contentType = req.headers.get('content-type')?.split(';')[0].trim().toLowerCase();
+    if (contentType !== (register ? 'application/json' : 'application/x-www-form-urlencoded'))
+      return reply({ error: 'invalid_request' }, 415);
+    try {
+      const raw = await limitedBody(req, 16 * 1024);
+      let args: unknown;
+      if (register) args = JSON.parse(raw);
+      else {
+        const form = new URLSearchParams(raw);
+        if (new Set(form.keys()).size !== [...form.keys()].length) return reply({ error: 'invalid_request' }, 400);
+        args = Object.fromEntries(form);
+      }
+      if (!object(args)) return reply({ error: 'invalid_request' }, 400);
+      const value = await deps.oauth(register ? 'register' : 'exchange', args);
+      return reply(
+        value,
+        object(value) && typeof value.error === 'string'
+          ? value.error === 'temporarily_unavailable'
+            ? 429
+            : 400
+          : register
+            ? 201
+            : 200,
+      );
+    } catch (error) {
+      return reply({ error: 'invalid_request' }, error instanceof BodyTooLarge ? 413 : 400);
+    }
+  }
+
+  const bearer = /^Bearer ([^\s]{1,256})$/i.exec(req.headers.get('authorization') ?? '')?.[1];
+  const principal = bearer ? await deps.authenticate(bearer).catch(() => null) : null;
+  if (!principal)
+    return reply({ error: 'unauthorized' }, 401, {
+      'www-authenticate': `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/api/mcp", scope="read"`,
+    });
+  if (req.method !== 'POST') return reply({ error: 'method_not_allowed' }, 405, { allow: 'POST' });
+  if (
+    !accepts(req.headers.get('accept'), 'application/json') ||
+    !accepts(req.headers.get('accept'), 'text/event-stream')
+  )
+    return reply({ error: 'not_acceptable' }, 406);
+  if (req.headers.get('content-type')?.split(';')[0].trim().toLowerCase() !== 'application/json')
+    return reply({ error: 'unsupported_media_type' }, 415);
+  let body: unknown;
+  const malformedId = req.headers.get('mcp-protocol-version') === MCP_VERSION ? {} : { id: null };
+  try {
+    body = JSON.parse(await limitedBody(req));
+  } catch (error) {
+    return reply(
+      {
+        jsonrpc: '2.0',
+        ...malformedId,
+        error: { code: -32700, message: error instanceof BodyTooLarge ? 'Request too large' : 'Invalid JSON' },
+      },
+      error instanceof BodyTooLarge ? 413 : 400,
+    );
+  }
+  if (
+    !object(body) ||
+    body.jsonrpc !== '2.0' ||
+    typeof body.method !== 'string' ||
+    (body.id !== undefined &&
+      typeof body.id !== 'string' &&
+      !(typeof body.id === 'number' && Number.isSafeInteger(body.id))) ||
+    (body.params !== undefined && !object(body.params))
+  )
+    return reply({ jsonrpc: '2.0', ...malformedId, error: { code: -32600, message: 'Invalid request' } }, 400);
+  const id = body.id;
+  const params = object(body.params) ? body.params : {};
+  const meta = object(params._meta) ? params._meta : {};
+  const headerVersion = req.headers.get('mcp-protocol-version');
+  const bodyVersion = meta['io.modelcontextprotocol/protocolVersion'];
+  const modern = bodyVersion !== undefined || headerVersion === MCP_VERSION;
+  const version = modern ? bodyVersion : (headerVersion ?? '2025-03-26');
+  const err = (code: number, message: string, status = 200, data?: unknown) =>
+    reply(
+      {
+        jsonrpc: '2.0',
+        ...(id === undefined ? {} : { id }),
+        error: { code, message, ...(data === undefined ? {} : { data }) },
+      },
+      status,
+    );
+  if (modern) {
+    if (typeof bodyVersion !== 'string' || !object(meta['io.modelcontextprotocol/clientCapabilities']))
+      return err(-32602, 'Required request metadata is missing or invalid', 400);
+    if (
+      meta['io.modelcontextprotocol/clientInfo'] !== undefined &&
+      !implementation(meta['io.modelcontextprotocol/clientInfo'])
+    )
+      return err(-32602, 'Invalid client metadata', 400);
+    const named = ['tools/call', 'resources/read', 'prompts/get'].includes(body.method);
+    const name = body.method === 'resources/read' ? params.uri : params.name;
+    const methodHeader = req.headers.get('mcp-method');
+    if (
+      !headerVersion ||
+      headerVersion !== bodyVersion ||
+      !methodHeader ||
+      !/^[\x21-\x7e]+$/.test(methodHeader) ||
+      methodHeader !== body.method ||
+      (named && (typeof name !== 'string' || decodedHeader(req.headers.get('mcp-name')) !== name))
+    )
+      return err(-32020, 'Required HTTP headers are missing or do not match the request', 400);
+  }
+  if (typeof version !== 'string' || !(MCP_VERSIONS as readonly string[]).includes(version))
+    return err(-32022, 'Unsupported protocol version', 400, { supported: MCP_VERSIONS, requested: version });
+  if (modern && version !== MCP_VERSION)
+    return err(-32602, 'Per-request metadata requires a modern protocol version', 400);
+  const ok = (result: Record<string, unknown>) =>
+    reply({
+      jsonrpc: '2.0',
+      id,
+      result: modern
+        ? { ...result, resultType: 'complete', _meta: { 'io.modelcontextprotocol/serverInfo': SERVER_INFO } }
+        : result,
+    });
+  // A notification never executes a tool or mutation; legacy initialized/cancelled are harmless.
+  if (id === undefined) return modern ? err(-32601, 'Notification is not supported', 400) : reply(null, 202);
+  const tools = deps.tools.filter(
+    (tool) => READ_ACTIONS.has(tool.action) || (principal.scope === 'write' && WRITE_ACTIONS.has(tool.action)),
+  );
+  if (body.method === 'server/discover' && modern)
+    return ok({ supportedVersions: MCP_VERSIONS, capabilities: { tools: {} } });
+  if (body.method === 'initialize' && !modern) {
+    if (
+      typeof params.protocolVersion !== 'string' ||
+      !object(params.capabilities) ||
+      !implementation(params.clientInfo)
+    )
+      return err(-32602, 'Invalid initialization parameters');
+    const supported =
+      (MCP_VERSIONS as readonly string[]).includes(params.protocolVersion) && params.protocolVersion !== MCP_VERSION;
+    return ok({
+      protocolVersion: supported ? params.protocolVersion : '2025-11-25',
+      capabilities: { tools: { listChanged: false } },
+      serverInfo: SERVER_INFO,
+    });
+  }
+  if (body.method === 'ping') return ok({});
+  if (body.method === 'tools/list') {
+    if (params.cursor !== undefined && params.cursor !== '') return err(-32602, 'Invalid tools cursor');
+    return ok({
+      tools: tools.map(({ action, readOnly: _readOnly, ...tool }) => ({
+        ...tool,
+        annotations: {
+          readOnlyHint: READ_ACTIONS.has(action),
+          destructiveHint: WRITE_ACTIONS.has(action),
+          openWorldHint: false,
+        },
+      })),
+    });
+  }
+  if (body.method !== 'tools/call') return err(-32601, 'Method not found', modern ? 404 : 200);
+  if (
+    principal.scope === 'read' &&
+    deps.tools.some((candidate) => candidate.name === params.name && WRITE_ACTIONS.has(candidate.action))
+  ) {
+    return reply({ jsonrpc: '2.0', id, error: { code: -32602, message: 'OAuth write scope is required' } }, 403, {
+      'www-authenticate': `Bearer error="insufficient_scope", scope="write", resource_metadata="${origin}/.well-known/oauth-protected-resource/api/mcp"`,
+    });
+  }
+  const tool = tools.find((candidate) => candidate.name === params.name);
+  if (!tool) return err(-32602, 'Unknown or unavailable tool');
+  const args = params.arguments ?? {};
+  if (!object(args)) return err(-32602, 'Arguments must be an object');
+  try {
+    const value = await deps.call(principal, tool.action, args);
+    return ok({ content: [{ type: 'text', text: JSON.stringify(value ?? null) }] });
+  } catch {
+    return ok({ isError: true, content: [{ type: 'text', text: 'Atlas denied or could not complete this request.' }] });
+  }
+}
