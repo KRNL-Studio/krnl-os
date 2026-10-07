@@ -368,7 +368,7 @@ function BoardPage() {
               <DropdownMenuTrigger render={<Button variant="ghost" size="icon-sm" aria-label="Board actions" />}>
                 <MoreHorizontal />
               </DropdownMenuTrigger>
-              <DropdownMenuContent align="end">
+              <DropdownMenuContent align="end" className="min-w-44">
                 <DropdownMenuItem
                   variant="destructive"
                   onClick={async () => {
