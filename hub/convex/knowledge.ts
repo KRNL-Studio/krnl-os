@@ -258,7 +258,10 @@ type Described = {
   type: SearchType;
   id: string;
   title: string;
+  /** Everything that is matched: title, tags and body. */
   text: string;
+  /** The content alone, which snippets quote. */
+  body: string;
   url: string;
   projectId?: Id<'projects'>;
   docId?: Id<'docs'>;
@@ -303,9 +306,8 @@ async function describe(ctx: Ctx, ac: Access, type: SearchType, row: unknown): P
       type,
       id: data._id,
       title: data.title,
-      text: [data.title, ...(data.tags ?? []), data.blocks ? richText(data.blocks) : markdownText(data.markdown)].join(
-        '\n',
-      ),
+      text: [data.title, ...(data.tags ?? []), docBody(data)].join('\n'),
+      body: withoutTitle(docBody(data), data.title),
       url: resourceUrl(ws, data.projectId, 'docs', data._id),
       projectId: data.projectId,
       docId: data._id,
@@ -320,6 +322,7 @@ async function describe(ctx: Ctx, ac: Access, type: SearchType, row: unknown): P
       id: data._id,
       title: `#${channel!.name}`,
       text: [channel!.name, markdownText(data.body)].join('\n'),
+      body: markdownText(data.body),
       url: resourceUrl(ws, channel!.projectId, 'chat', channel!._id) + `?m=${data.parentId ?? data._id}`,
       projectId: channel!.projectId,
       updatedAt: data._creationTime,
@@ -330,6 +333,7 @@ async function describe(ctx: Ctx, ac: Access, type: SearchType, row: unknown): P
       id: data._id,
       title: data.title,
       text: [data.title, markdownText(data.description ?? ''), ...(data.labels ?? [])].join('\n'),
+      body: [markdownText(data.description ?? ''), ...(data.labels ?? [])].join('\n'),
       url: resourceUrl(ws, data.projectId, 'issues', data._id),
       projectId: data.projectId,
       updatedAt: (data as { updatedAt?: number }).updatedAt ?? data._creationTime,
@@ -339,18 +343,29 @@ async function describe(ctx: Ctx, ac: Access, type: SearchType, row: unknown): P
     .withIndex('by_boardId', (q) => q.eq('boardId', data._id).gt('_creationTime', data.snapshotAt))
     .take(501);
   if (pending.length > 500) return null;
+  const contents = boardText(
+    data.board,
+    pending.map((op) => op.op),
+  );
   return {
     type,
     id: data._id,
     title: data.name,
-    text: `${data.name}\n${boardText(
-      data.board,
-      pending.map((op) => op.op),
-    )}`,
+    text: `${data.name}\n${contents}`,
+    body: withoutTitle(contents, data.name),
     url: resourceUrl(ws, data.projectId, 'boards', data._id),
     projectId: data.projectId,
     updatedAt: data._creationTime,
   };
+}
+
+function docBody(doc: Doc<'docs'>) {
+  return doc.blocks ? richText(doc.blocks) : markdownText(doc.markdown);
+}
+/** Pages often open with their own title as a heading; a snippet should not repeat it. */
+function withoutTitle(body: string, title: string) {
+  const trimmed = body.trimStart();
+  return trimmed.toLowerCase().startsWith(title.toLowerCase()) ? trimmed.slice(title.length) : body;
 }
 
 /** Curated, current knowledge ranks above chat; a title match above a passing mention. */
@@ -446,9 +461,9 @@ export async function searchFor(ctx: Ctx, me: Doc<'members'>, args: SearchArgs) 
   }
   hits.sort((x, y) => y.score - x.score || y.updatedAt - x.updatedAt);
   const ranked = hits.slice(0, MAX_SEARCH_HITS);
-  const page: SearchHit[] = ranked.slice(offset, offset + limit).map(({ text, score: _score, ...hit }) => ({
+  const page: SearchHit[] = ranked.slice(offset, offset + limit).map(({ text, body, score: _score, ...hit }) => ({
     ...hit,
-    snippet: snippet(text, words),
+    snippet: snippet(words.some((word) => matchesWords(body, [word])) ? body : text, words),
     citation: { id: hit.id, url: hit.url, title: hit.title, revision: hit.revision },
   }));
   const isDone = offset + limit >= ranked.length;
@@ -461,9 +476,12 @@ export async function fetchFor(ctx: Ctx, me: Doc<'members'>, args: { id: string 
   const type = searchTypes.find((t) => t === kind);
   const table = type && ({ doc: 'docs', message: 'messages', issue: 'issues', board: 'boards' } as const)[type];
   const id = table && ctx.db.normalizeId(table, raw);
-  const hit = id ? await describe(ctx, access(ctx, me), type!, await ctx.db.get(table!, id as never)) : null;
+  const row = id ? await ctx.db.get(table!, id as never) : null;
+  const hit = row ? await describe(ctx, access(ctx, me), type!, row) : null;
   if (!hit) fail('not_found', 'No such result, or it is not visible to you');
-  return hit;
+  const { body: _body, ...rest } = hit;
+  // A page reads best as its Markdown, which keeps tables, lists and links intact.
+  return type === 'doc' ? { ...rest, text: `# ${hit.title}\n\n${(row as Doc<'docs'>).markdown}` } : rest;
 }
 export const search = query({
   args: searchArgs,

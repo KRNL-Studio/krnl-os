@@ -312,7 +312,7 @@ test('local agent knowledge wrappers return complete cursor aliases and validate
   expect(search.results[0].url).toBe(`http://127.0.0.1:5173/w/${ws}/p/${project}/docs/${doc.docId}`);
   const fetched = (await read('knowledge_fetch', { id: `doc:${doc.docId}` })).result;
   expect(fetched).toMatchObject({ id: `doc:${doc.docId}`, title: 'Agent manual', url: search.results[0].url });
-  expect(fetched.text).toContain('A cobalt manual');
+  expect(fetched.text).toBe('# Agent manual\n\nA cobalt manual\n');
   expect(search.isDone).toBe(true);
   expect(search.nextCursor).toBeNull();
   const library = (await read('docs_page', { project, limit: 1 })).result;
@@ -939,3 +939,14 @@ test('one search ranks approved documents first across documents, issues and cha
 async function updateMetadataViaHuman(owner: Awaited<ReturnType<typeof signIn>>, docId: Id<'docs'>, status: 'in_review' | 'approved') {
   await owner.mutation(api.knowledge.updateMetadata, { docId, status });
 }
+
+test('snippets quote the body rather than repeat a title heading', async () => {
+  const { owner, ws, importDoc } = await world();
+  await importDoc('heading-src', { title: 'Launch plan', markdown: '# Launch plan\n\nWe launch the kestrel pilot in March.' });
+  const hit = (
+    await owner.query(api.knowledge.search, { workspaceId: ws, q: 'launch', paginationOpts: { numItems: 5, cursor: null } })
+  ).page[0] as SearchHit;
+  expect(hit.title).toBe('Launch plan');
+  expect(hit.snippet).toContain('We launch the kestrel pilot');
+  expect(hit.snippet).not.toMatch(/^Launch plan/);
+});
