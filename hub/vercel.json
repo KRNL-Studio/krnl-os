@@ -19,6 +19,13 @@
     {
       "source": "/((?!assets/|api/).*)",
       "headers": [{ "key": "Set-Cookie", "value": "__vdpl=; Path=/; Max-Age=0; Secure; SameSite=Lax" }]
+    },
+    {
+      "source": "/(.*)",
+      "headers": [
+        { "key": "Content-Security-Policy", "value": "frame-ancestors 'self'" },
+        { "key": "X-Frame-Options", "value": "SAMEORIGIN" }
+      ]
     }
   ]
 }

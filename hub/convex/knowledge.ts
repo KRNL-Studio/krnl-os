@@ -25,7 +25,6 @@ import {
   pageSize,
   reviewDate,
   richText,
-  SEARCH_SCAN_SIZE,
   searchWords,
   snippet,
   tags,
@@ -227,11 +226,10 @@ type SearchArgs = Infer<ReturnType<typeof searchValidator>>;
 function searchValidator() {
   return v.object(searchArgs);
 }
-const searchTables = ['docs', 'messages', 'issues', 'boards'] as const;
 const searchTypes = ['doc', 'message', 'issue', 'board'] as const;
-type SearchPosition = { stage: number; cursor: string | null; pending: string[]; done: boolean };
+type SearchType = (typeof searchTypes)[number];
 export type SearchHit = {
-  type: (typeof searchTypes)[number];
+  type: SearchType;
   id: string;
   title: string;
   snippet: string;
@@ -240,36 +238,42 @@ export type SearchHit = {
   docId?: Id<'docs'>;
   revision?: number;
   status?: string;
+  docType?: string;
+  updatedAt: number;
   citation: { id: string; url: string; title: string; revision?: number };
 };
-function searchPosition(value: unknown): value is SearchPosition {
-  if (!value || typeof value !== 'object') return false;
-  const p = value as SearchPosition;
-  return (
-    Number.isInteger(p.stage) &&
-    p.stage >= 0 &&
-    p.stage < 4 &&
-    (p.cursor === null || typeof p.cursor === 'string') &&
-    typeof p.done === 'boolean' &&
-    Array.isArray(p.pending) &&
-    p.pending.length <= SEARCH_SCAN_SIZE &&
-    p.pending.every((id) => typeof id === 'string' && id.length <= 100)
-  );
-}
 function resourceUrl(workspaceId: Id<'workspaces'>, projectId: Id<'projects'> | undefined, kind: string, id: string) {
   return `/w/${workspaceId}/${projectId ? `p/${projectId}/` : ''}${kind}/${id}`;
 }
 
-async function hitFor(
-  ctx: Ctx,
-  ac: Access,
-  stage: number,
-  row: unknown,
-  args: SearchArgs,
-  words: string[],
-): Promise<SearchHit | null> {
+/** Candidate pools per call. Full-text indexes reach older content; recent scans cover
+ *  fields those indexes do not hold (issue descriptions, tags, board cards). */
+const SEARCH_INDEX_TAKE = 256;
+const RECENT_DOCS = 200;
+const RECENT_ISSUES = 300;
+const RECENT_BOARDS = 100;
+const MAX_SEARCH_HITS = 500;
+
+type Described = {
+  type: SearchType;
+  id: string;
+  title: string;
+  text: string;
+  url: string;
+  projectId?: Id<'projects'>;
+  docId?: Id<'docs'>;
+  revision?: number;
+  status?: string;
+  docType?: string;
+  updatedAt: number;
+};
+
+/** Channels read once per search: many hits share a few channels. */
+const channelCache = new WeakMap<Access, Map<string, Promise<Doc<'channels'> | null>>>();
+
+/** A row the member may view, as searchable text. Anything they cannot view is null. */
+async function describe(ctx: Ctx, ac: Access, type: SearchType, row: unknown): Promise<Described | null> {
   if (!row || typeof row !== 'object') return null;
-  const type = searchTypes[stage];
   const data = row as Doc<'docs'> & Doc<'messages'> & Doc<'issues'> & Doc<'boards'>;
   if (data.workspaceId !== ac.me.workspaceId) return null;
   let place: { projectId?: Id<'projects'>; folderId?: Id<'folders'> } = data;
@@ -280,7 +284,10 @@ async function hitFor(
     place = await ac.docPlace(data);
     feature = 'docs';
   } else if (type === 'message') {
-    channel = await ctx.db.get('channels', data.channelId);
+    const cache = channelCache.get(ac) ?? new Map<string, Promise<Doc<'channels'> | null>>();
+    channelCache.set(ac, cache);
+    if (!cache.has(data.channelId)) cache.set(data.channelId, ctx.db.get('channels', data.channelId));
+    channel = await cache.get(data.channelId)!;
     if (!channel || channel.workspaceId !== ac.me.workspaceId) return null;
     place = channel;
     feature = 'chat';
@@ -289,105 +296,174 @@ async function hitFor(
     if (data.archived) return null;
     feature = 'boards';
   }
-  if (
-    (args.projectId !== undefined && place.projectId !== args.projectId) ||
-    !atLeast((await ac.at(place))[feature], 'view')
-  )
-    return null;
-  let title: string, text: string, url: string;
-  if (type === 'doc') {
-    title = data.title;
-    text = [title, ...(data.tags ?? []), data.blocks ? richText(data.blocks) : markdownText(data.markdown)].join('\n');
-    url = resourceUrl(ac.me.workspaceId, data.projectId, 'docs', data._id);
-  } else if (type === 'message') {
-    title = `#${channel!.name}`;
-    text = [channel!.name, markdownText(data.body)].join('\n');
-    url = resourceUrl(ac.me.workspaceId, channel!.projectId, 'chat', channel!._id) + `?m=${data.parentId ?? data._id}`;
-  } else if (type === 'issue') {
-    title = data.title;
-    text = [title, markdownText(data.description ?? ''), ...(data.labels ?? [])].join('\n');
-    url = resourceUrl(ac.me.workspaceId, data.projectId, 'issues', data._id);
-  } else {
-    title = data.name;
-    const pending = await ctx.db
-      .query('boardOps')
-      .withIndex('by_boardId', (q) => q.eq('boardId', data._id).gt('_creationTime', data.snapshotAt))
-      .take(501);
-    if (pending.length > 500)
-      fail('bad_request', 'Too many pending board changes to search; save a board snapshot first');
-    const contents = boardText(
-      data.board,
-      pending.map((op) => op.op),
-    );
-    text = `${title}\n${contents}`;
-    url = resourceUrl(ac.me.workspaceId, data.projectId, 'boards', data._id);
-  }
-  if (!matchesWords(text, words)) return null;
-  const revision = type === 'doc' ? (data.revision ?? 0) : undefined;
+  if (!atLeast((await ac.at(place))[feature], 'view')) return null;
+  const ws = ac.me.workspaceId;
+  if (type === 'doc')
+    return {
+      type,
+      id: data._id,
+      title: data.title,
+      text: [data.title, ...(data.tags ?? []), data.blocks ? richText(data.blocks) : markdownText(data.markdown)].join(
+        '\n',
+      ),
+      url: resourceUrl(ws, data.projectId, 'docs', data._id),
+      projectId: data.projectId,
+      docId: data._id,
+      revision: data.revision ?? 0,
+      status: data.status ?? 'draft',
+      docType: data.docType ?? 'note',
+      updatedAt: data.updatedAt ?? data._creationTime,
+    };
+  if (type === 'message')
+    return {
+      type,
+      id: data._id,
+      title: `#${channel!.name}`,
+      text: [channel!.name, markdownText(data.body)].join('\n'),
+      url: resourceUrl(ws, channel!.projectId, 'chat', channel!._id) + `?m=${data.parentId ?? data._id}`,
+      projectId: channel!.projectId,
+      updatedAt: data._creationTime,
+    };
+  if (type === 'issue')
+    return {
+      type,
+      id: data._id,
+      title: data.title,
+      text: [data.title, markdownText(data.description ?? ''), ...(data.labels ?? [])].join('\n'),
+      url: resourceUrl(ws, data.projectId, 'issues', data._id),
+      projectId: data.projectId,
+      updatedAt: (data as { updatedAt?: number }).updatedAt ?? data._creationTime,
+    };
+  const pending = await ctx.db
+    .query('boardOps')
+    .withIndex('by_boardId', (q) => q.eq('boardId', data._id).gt('_creationTime', data.snapshotAt))
+    .take(501);
+  if (pending.length > 500) return null;
   return {
     type,
     id: data._id,
-    title,
-    snippet: snippet(text, words),
-    projectId: place.projectId,
-    docId: type === 'doc' ? data._id : undefined,
-    revision,
-    status: type === 'doc' ? (data.status ?? 'draft') : undefined,
-    url,
-    citation: { id: data._id, url, title, revision },
+    title: data.name,
+    text: `${data.name}\n${boardText(
+      data.board,
+      pending.map((op) => op.op),
+    )}`,
+    url: resourceUrl(ws, data.projectId, 'boards', data._id),
+    projectId: data.projectId,
+    updatedAt: data._creationTime,
   };
 }
 
-/** One bounded database scan per call; pending visible hits keep pages full without dropping rows. */
+/** Curated, current knowledge ranks above chat; a title match above a passing mention. */
+function score(hit: Described, words: string[], now: number) {
+  let value = { doc: 3, issue: 1, board: 1, message: 0 }[hit.type];
+  if (matchesWords(hit.title, words)) value += 4;
+  else if (words.some((word) => matchesWords(hit.title, [word]))) value += 1;
+  if (hit.status === 'approved') value += 3;
+  else if (hit.status === 'in_review') value += 1;
+  else if (hit.status === 'superseded') value -= 3;
+  return value + Math.max(0, 2 - (now - hit.updatedAt) / (90 * 86400_000));
+}
+
+async function searchCandidates(ctx: Ctx, me: Doc<'members'>, type: SearchType, q: string) {
+  const ws = me.workspaceId;
+  const rows: unknown[] = [];
+  if (type === 'doc') {
+    rows.push(
+      ...(await ctx.db
+        .query('docs')
+        .withSearchIndex('search_title', (s) => s.search('title', q).eq('workspaceId', ws))
+        .take(SEARCH_INDEX_TAKE)),
+      ...(await ctx.db
+        .query('docs')
+        .withSearchIndex('search_markdown', (s) => s.search('markdown', q).eq('workspaceId', ws))
+        .take(SEARCH_INDEX_TAKE)),
+      ...(await ctx.db
+        .query('docs')
+        .withIndex('by_workspaceId', (i) => i.eq('workspaceId', ws))
+        .order('desc')
+        .take(RECENT_DOCS)),
+    );
+  } else if (type === 'message') {
+    rows.push(
+      ...(await ctx.db
+        .query('messages')
+        .withSearchIndex('search_body', (s) => s.search('body', q).eq('workspaceId', ws))
+        .take(SEARCH_INDEX_TAKE)),
+    );
+  } else if (type === 'issue') {
+    rows.push(
+      ...(await ctx.db
+        .query('issues')
+        .withSearchIndex('search_title', (s) => s.search('title', q).eq('workspaceId', ws))
+        .take(SEARCH_INDEX_TAKE)),
+      ...(await ctx.db
+        .query('issues')
+        .withIndex('by_workspaceId', (i) => i.eq('workspaceId', ws))
+        .order('desc')
+        .take(RECENT_ISSUES)),
+    );
+  } else {
+    rows.push(
+      ...(await ctx.db
+        .query('boards')
+        .withIndex('by_workspaceId', (i) => i.eq('workspaceId', ws))
+        .order('desc')
+        .take(RECENT_BOARDS)),
+    );
+  }
+  const seen = new Set<string>();
+  return rows.filter((row) => {
+    const id = (row as { _id: string })._id;
+    if (seen.has(id)) return false;
+    seen.add(id);
+    return true;
+  });
+}
+
+/** One ranked list across every kind the member can view; the cursor is an offset into it. */
 export async function searchFor(ctx: Ctx, me: Doc<'members'>, args: SearchArgs) {
   const limit = pageSize(args.paginationOpts.numItems);
   if (args.workspaceId !== me.workspaceId) fail('not_found', 'No such workspace');
   const words = searchWords(args.q);
-  // Cross-table scan cursors also hold pending permission-filtered hits. Native
-  // usePaginatedQuery's pinned database ranges cannot represent that boundary.
   if (args.paginationOpts.endCursor)
-    fail('bad_request', 'Knowledge search uses scan cursors; continue with cursor and numItems');
+    fail('bad_request', 'Knowledge search uses offset cursors; continue with cursor and numItems');
   const scope = JSON.stringify(['search', me.workspaceId, me._id, args.q, args.projectId ?? null, args.type ?? null]);
-  const position = decodeCursor(args.paginationOpts.cursor, scope, searchPosition) ?? {
-    stage: args.type ? searchTypes.indexOf(args.type) : 0,
-    cursor: null,
-    pending: [],
-    done: false,
-  };
-  if (args.type && searchTypes[position.stage] !== args.type) fail('bad_request', 'Invalid knowledge cursor');
-  const page: SearchHit[] = [];
-  if (!words.length) return { page, isDone: true, continueCursor: '' };
+  const offset =
+    decodeCursor(args.paginationOpts.cursor, scope, (p): p is number => Number.isSafeInteger(p) && Number(p) >= 0) ?? 0;
+  if (!words.length) return { page: [] as SearchHit[], isDone: true, continueCursor: '' };
   const ac = access(ctx, me);
-  const table = searchTables[position.stage];
-  while (position.pending.length && page.length < limit) {
-    const id = ctx.db.normalizeId(table, position.pending.shift()!);
-    if (!id) fail('bad_request', 'Invalid knowledge cursor');
-    const hit = await hitFor(ctx, ac, position.stage, await ctx.db.get(table, id), args, words);
-    if (hit) page.push(hit);
-  }
-  if (page.length < limit && !position.pending.length && !position.done) {
-    const rows = await ctx.db
-      .query(table)
-      .withIndex('by_workspaceId', (q) => q.eq('workspaceId', me.workspaceId))
-      .order('desc')
-      .paginate({ numItems: SEARCH_SCAN_SIZE, cursor: position.cursor });
-    for (const row of rows.page) {
-      const hit = await hitFor(ctx, ac, position.stage, row, args, words);
-      if (!hit) continue;
-      if (page.length < limit) page.push(hit);
-      else position.pending.push(row._id);
+  const now = Date.now();
+  const hits: (Described & { score: number })[] = [];
+  for (const type of args.type ? [args.type] : searchTypes) {
+    for (const row of await searchCandidates(ctx, me, type, args.q)) {
+      if (args.projectId !== undefined && (row as { projectId?: string }).projectId !== args.projectId && type !== 'message')
+        continue;
+      const hit = await describe(ctx, ac, type, row);
+      if (!hit || (args.projectId !== undefined && hit.projectId !== args.projectId) || !matchesWords(hit.text, words))
+        continue;
+      hits.push({ ...hit, score: score(hit, words, now) });
     }
-    position.cursor = rows.isDone ? null : rows.continueCursor;
-    position.done = rows.isDone;
   }
-  const stageDone = position.done && !position.pending.length;
-  const isDone = stageDone && (!!args.type || position.stage === searchTables.length - 1);
-  if (stageDone && !isDone) {
-    position.stage++;
-    position.cursor = null;
-    position.done = false;
-  }
-  return { page, isDone, continueCursor: isDone ? '' : encodeCursor(scope, position) };
+  hits.sort((x, y) => y.score - x.score || y.updatedAt - x.updatedAt);
+  const ranked = hits.slice(0, MAX_SEARCH_HITS);
+  const page: SearchHit[] = ranked.slice(offset, offset + limit).map(({ text, score: _score, ...hit }) => ({
+    ...hit,
+    snippet: snippet(text, words),
+    citation: { id: hit.id, url: hit.url, title: hit.title, revision: hit.revision },
+  }));
+  const isDone = offset + limit >= ranked.length;
+  return { page, isDone, continueCursor: isDone ? '' : encodeCursor(scope, offset + limit) };
+}
+
+/** The full text of one search result, for clients that search then fetch (ChatGPT). */
+export async function fetchFor(ctx: Ctx, me: Doc<'members'>, args: { id: string }) {
+  const [kind, raw] = args.id.includes(':') ? args.id.split(':', 2) : ['doc', args.id];
+  const type = searchTypes.find((t) => t === kind);
+  const table = type && ({ doc: 'docs', message: 'messages', issue: 'issues', board: 'boards' } as const)[type];
+  const id = table && ctx.db.normalizeId(table, raw);
+  const hit = id ? await describe(ctx, access(ctx, me), type!, await ctx.db.get(table!, id as never)) : null;
+  if (!hit) fail('not_found', 'No such result, or it is not visible to you');
+  return hit;
 }
 export const search = query({
   args: searchArgs,

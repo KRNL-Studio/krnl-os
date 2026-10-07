@@ -92,7 +92,8 @@ test('public rich create/read/append/replace/restore preserve blocks and enforce
     error: { code: 'bad_request' },
   });
   const appended = await call('doc_write', { id: created.id, mode: 'append', markdown: 'Appended live content' });
-  expect(appended.result.markdown).toContain('Appended live content');
+  expect(appended.result).not.toHaveProperty('markdown');
+  expect((await call('doc_read', { id: created.id })).result.markdown).toContain('Appended live content');
   expect(
     await call('doc_write', { id: created.id, markdown: 'Stale revision', expectedRevision: created.revision }),
   ).toMatchObject({ status: 409, error: { code: 'conflict' } });
@@ -106,15 +107,14 @@ test('public rich create/read/append/replace/restore preserve blocks and enforce
     baseVersion: appended.result.baseVersion,
   });
   expect(restored.status).toBe(200);
-  expect(restored.result.blocks).toEqual(read.result.blocks);
+  expect((await call('doc_read', { id: created.id, format: 'blocks' })).result.blocks).toEqual(read.result.blocks);
   const replaced = await call('doc_write', {
     id: created.id,
     markdown: 'Guarded replacement',
     expectedRevision: restored.result.revision,
   });
-  expect(replaced.result.markdown).toBe('Guarded replacement\n');
   expect((await call('doc_read', { id: created.id })).result).toMatchObject({
-    markdown: replaced.result.markdown,
+    markdown: 'Guarded replacement\n',
     revision: replaced.result.revision,
     baseVersion: replaced.result.baseVersion,
   });

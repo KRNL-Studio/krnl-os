@@ -231,7 +231,68 @@ function inlineMd(content: unknown): string {
     .replace(/\n/g, '  \n');
 }
 
+const ordinaryInline = (content: unknown): boolean =>
+  typeof content === 'string' ||
+  (Array.isArray(content) &&
+    content.every((value: AnyInline) => {
+      if (value.type === 'link')
+        return typeof value.href === 'string' && !/[<>\n]/.test(value.href) && ordinaryInline(value.content);
+      return (
+        value.type === 'text' &&
+        typeof value.text === 'string' &&
+        !(value.styles?.code && value.text.includes('\n')) &&
+        !((value.styles?.bold || value.styles?.italic || value.styles?.strike) && /(^\s|\s$)/.test(value.text)) &&
+        Object.entries(value.styles ?? {}).every(
+          ([key, v]) => ['bold', 'italic', 'strike', 'code'].includes(key) && v === true,
+        )
+      );
+    }));
+
+type TableCell = { type?: string; content?: unknown; props?: Record<string, unknown> };
+const ALIGN: Record<string, string> = { left: '---', center: ':---:', right: '---:' };
+
+/** A table GFM can carry exactly: one header row, single-line plain cells, per-column alignment. */
+function simpleTable(b: AnyBlock): string[] | null {
+  if (b.type !== 'table' || b.children?.length) return null;
+  if (Object.entries(b.props ?? {}).some(([k, v]) => v !== undefined && !(k === 'textColor' && v === 'default')))
+    return null;
+  const table = b.content as { type?: string; headerRows?: number; headerCols?: number; columnWidths?: unknown[]; rows?: { cells: unknown[] }[] };
+  const rows = table?.rows ?? [];
+  const width = rows[0]?.cells.length ?? 0;
+  if (
+    table?.type !== 'tableContent' ||
+    table.headerRows !== 1 ||
+    table.headerCols ||
+    (table.columnWidths ?? []).some((w) => w !== null && w !== undefined) ||
+    !width ||
+    rows.some((row) => row.cells.length !== width)
+  )
+    return null;
+  const align: (string | undefined)[] = [];
+  for (const row of rows)
+    for (const [i, raw] of row.cells.entries()) {
+      const cell: TableCell = Array.isArray(raw) ? { content: raw } : (raw as TableCell);
+      const p = cell.props ?? {};
+      const a = String(p.textAlignment ?? 'left');
+      if (
+        (cell.type !== undefined && cell.type !== 'tableCell') ||
+        ![undefined, 1].includes(p.colspan as number) ||
+        ![undefined, 1].includes(p.rowspan as number) ||
+        ![undefined, 'default'].includes(p.backgroundColor as string) ||
+        ![undefined, 'default'].includes(p.textColor as string) ||
+        !ALIGN[a] ||
+        (align[i] !== undefined && align[i] !== a) ||
+        !ordinaryInline(cell.content ?? []) ||
+        JSON.stringify(cell.content ?? []).includes('\\n')
+      )
+        return null;
+      align[i] = a;
+    }
+  return align.map((a) => ALIGN[a!]);
+}
+
 function needsFence(b: AnyBlock): boolean {
+  if (b.type === 'table') return !simpleTable(b);
   if (
     ![
       'paragraph',
@@ -270,22 +331,6 @@ function needsFence(b: AnyBlock): boolean {
     if (key === 'start' && b.type === 'numberedListItem' && Number.isSafeInteger(value) && Number(value) >= 0) continue;
     return true;
   }
-  const ordinaryInline = (content: unknown): boolean =>
-    typeof content === 'string' ||
-    (Array.isArray(content) &&
-      content.every((value: AnyInline) => {
-        if (value.type === 'link')
-          return typeof value.href === 'string' && !/[<>\n]/.test(value.href) && ordinaryInline(value.content);
-        return (
-          value.type === 'text' &&
-          typeof value.text === 'string' &&
-          !(value.styles?.code && value.text.includes('\n')) &&
-          !((value.styles?.bold || value.styles?.italic || value.styles?.strike) && /(^\s|\s$)/.test(value.text)) &&
-          Object.entries(value.styles ?? {}).every(
-            ([key, v]) => ['bold', 'italic', 'strike', 'code'].includes(key) && v === true,
-          )
-        );
-      }));
   if (b.content !== undefined && !ordinaryInline(b.content)) return true;
   const kids = b.children ?? [];
   if (
@@ -344,7 +389,8 @@ function blockMd(b: AnyBlock, depth: number, ordinal: number, forceFence = false
         (r) =>
           '| ' + r.cells.map((cell) => inlineMd((cell as { content?: unknown })?.content ?? cell)).join(' | ') + ' |',
       );
-      if (rows.length) rows.splice(1, 0, '|' + ' --- |'.repeat((rows[0].match(/\|/g)?.length ?? 2) - 1));
+      const align = simpleTable(b) ?? rows[0]?.split(' | ').map(() => '---') ?? [];
+      if (rows.length) rows.splice(1, 0, `| ${align.join(' | ')} |`);
       return rows.map((r) => pad + r).join('\n');
     }
     default: {

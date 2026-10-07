@@ -2,13 +2,24 @@
 
 Add `https://YOUR_ATLAS_ORIGIN/api/mcp` as a remote MCP server in a client that supports Streamable HTTP and OAuth with dynamic client registration. Atlas opens its existing WorkOS sign-in and then asks you to choose a workspace and approve access. Read access is the default. A client requesting write access lets you choose read access or read and edit access.
 
+## Connect an assistant
+
+Use the server URL `https://YOUR_ATLAS_ORIGIN/api/mcp` (for KRNL, `https://atlas.krnl.studio/api/mcp`). Each assistant opens Atlas's consent page once; choose the workspace and read or edit access, then **Allow**.
+
+- **claude.ai / Claude Desktop:** Settings → Connectors → Add custom connector → paste the URL → Connect.
+- **ChatGPT:** Settings → Connectors (or Apps) → Create / Add custom connector → paste the URL, OAuth → Connect. ChatGPT's search and deep research use the `search` and `fetch` tools.
+- **Grok:** grok.com/connectors → New Connector → Custom → paste the URL → Connect.
+- **Claude Code:** `claude mcp add --transport http atlas-cloud https://YOUR_ATLAS_ORIGIN/api/mcp`, then `/mcp` to sign in. On a device with the Atlas kit, the local `atlas` server is already set up and also has chat, issues and private history.
+
+At connection time Atlas tells the assistant to search Atlas before answering questions about the user's work, cite what it uses, prefer approved documents, and (with edit access) record durable knowledge back.
+
 Manage your own connections from **Agents → Cloud MCP connections** or **Account menu → MCP connections**, including after workspace access is removed. Revoking a connection invalidates its access and refresh tokens immediately. Older connections remain available through **Load older connections**.
 
 ## Access and available tools
 
 Each authorization is bound to one workspace and the consenting human. Every read and final write checks that the human still belongs to that workspace and has access to the relevant project, folder and resource. OAuth scope cannot add permissions the human lacks. A write grant includes reads.
 
-The cloud catalog includes knowledge search; paginated page discovery; document reading, details, writing, metadata, moving, revision listing and restoration; knowledge import/export; readable file access; and project, folder, issue and board reading. Write tools appear only for write grants. Private agent history, runner controls, summons, chat mutations, issue/board mutations and local-path image uploads are excluded.
+The cloud catalog includes `search` and `fetch` (the pair ChatGPT's knowledge connectors call: `search` returns `{results: [{id, title, url, text}]}` and `fetch` takes one result id and returns its full text); ranked knowledge search and fetch; paginated page discovery; document reading, details, writing, metadata, moving, revision listing and restoration; knowledge import/export; readable file access; and project, folder, issue and board reading. Write tools appear only for write grants. Private agent history, runner controls, summons, chat mutations, issue/board mutations and local-path image uploads are excluded.
 
 Document replacements carry an expected revision or editor version. Conflicts require a fresh read and a reviewed replacement, rather than silently overwriting concurrent work.
 
@@ -26,7 +37,7 @@ The endpoint supports MCP `2026-07-28` and legacy Streamable HTTP revisions `202
 
 Legacy clients initialize with their supported revision and send subsequent requests with that protocol header; a missing header defaults to `2025-03-26`. The server returns JSON responses, creates no MCP sessions, and returns `405` for authenticated GET/DELETE requests. It does not implement the deprecated `2024-11-05` HTTP+SSE transport. See [legacy transport requirements](https://modelcontextprotocol.io/specification/2025-11-25/basic/transports) and the [current compatibility rules](https://modelcontextprotocol.io/specification/2026-07-28/basic/versioning).
 
-All MCP requests require a bearer access token. POST requests must accept both `application/json` and `text/event-stream` and send JSON. An invalid supplied `Origin` receives `403`. A read token attempting a known write tool receives `403` with an `insufficient_scope` challenge. MCP request bodies are capped at 256 KiB; registration and token bodies at 16 KiB. JSON-RPC batches are unsupported. Legacy notifications receive empty `202` responses and never execute a tool.
+All MCP requests require a bearer access token. POST requests send JSON and receive JSON; an `Accept` header that rules out `application/json` receives `406` (one that also lists `text/event-stream`, or none at all, is served). An invalid supplied `Origin` receives `403`. A read token attempting a known write tool receives `403` with an `insufficient_scope` challenge. MCP request bodies are capped at 256 KiB; registration and token bodies at 16 KiB. JSON-RPC batches are unsupported. Legacy notifications receive empty `202` responses and never execute a tool.
 
 ## OAuth endpoints and credentials
 
@@ -38,7 +49,7 @@ All MCP requests require a bearer access token. POST requests must accept both `
 | `/api/mcp/authorize`                            | Opens Atlas sign-in and explicit workspace consent                             |
 | `/api/mcp/token`                                | Form-encoded authorization-code exchange and refresh rotation                  |
 
-Public clients use `token_endpoint_auth_method: none` and PKCE `S256`. Redirects must match a registered URI exactly and use HTTPS or explicit loopback HTTP. Both authorization and token requests must carry the exact resource URI. Callback responses preserve the client's state and identify the canonical issuer with `iss`. See the [current MCP authorization specification](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization) and [dynamic registration standard](https://datatracker.ietf.org/doc/html/rfc7591).
+Every client is public: registration answers `token_endpoint_auth_method: none` whatever method was requested, and PKCE `S256` is required. Redirects must match a registered URI exactly and use HTTPS or explicit loopback HTTP. A `resource` parameter, when sent, must name this endpoint (a trailing slash is accepted); when omitted it defaults to it. Scopes other than `read` and `write` (such as `offline_access` or `openid`) are ignored; every grant carries a refresh token. Callback responses preserve the client's state and identify the canonical issuer with `iss`. See the [current MCP authorization specification](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization) and [dynamic registration standard](https://datatracker.ietf.org/doc/html/rfc7591).
 
 This implementation uses dynamic registration, a compatibility mechanism in current MCP. Client ID Metadata Documents, confidential-client authentication, arbitrary metadata URL fetching and the implicit grant are unsupported. Clients that require metadata-document registration must also support the advertised dynamic registration fallback.
 

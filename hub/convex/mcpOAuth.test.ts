@@ -187,11 +187,12 @@ test('client registration rejects insecure redirects and unsupported public-clie
     expect(await invoke(t, oauth.register, { args: { redirect_uris: [redirect] } })).toMatchObject({
       error: 'invalid_client_metadata',
     });
+  // A client that asks for a secret is registered as the public PKCE client Atlas issues.
   expect(
     await invoke(t, oauth.register, {
       args: { redirect_uris: [REDIRECT], token_endpoint_auth_method: 'client_secret_post' },
     }),
-  ).toMatchObject({ error: 'invalid_client_metadata' });
+  ).toMatchObject({ client_id: expect.stringMatching(/^atlas_client_/), token_endpoint_auth_method: 'none' });
   expect(
     await invoke(t, oauth.register, { args: { redirect_uris: [REDIRECT], grant_types: ['implicit'] } }),
   ).toMatchObject({ error: 'invalid_client_metadata' });
@@ -236,4 +237,39 @@ test('public connection pagination reaches older grants and accepts pinned page 
   });
   expect(pinned.page).toHaveLength(20);
   await f.owner.mutation(api.mcpOAuth.revoke, { grantId: firstGrant });
+});
+
+test('connector defaults are accepted: extra scopes, an omitted resource and a trailing slash', async () => {
+  const f = await fixture();
+  const chatgptLike = { ...f.request, resource: '', requestedScope: 'read write offline_access' };
+  expect(await invoke(f.owner, oauth.inspect, chatgptLike)).toMatchObject({ resource: RESOURCE, canWrite: true });
+  const granted = await invoke<{ code: string }>(f.owner, oauth.consent, {
+    ...chatgptLike,
+    workspaceId: f.workspaceId,
+    scope: 'write',
+  });
+  const tokens = (await invoke<Tokens>(f.t, oauth.exchange, {
+    args: {
+      grant_type: 'authorization_code',
+      client_id: f.registered.client_id,
+      code: granted.code,
+      redirect_uri: REDIRECT,
+      code_verifier: VERIFIER,
+      scope: 'read write offline_access',
+    },
+  })) as Tokens;
+  expect(tokens).toMatchObject({ scope: 'write', refresh_token: expect.any(String) });
+  const refreshed = await invoke<Tokens>(f.t, oauth.exchange, {
+    args: {
+      grant_type: 'refresh_token',
+      client_id: f.registered.client_id,
+      refresh_token: tokens.refresh_token,
+      resource: `${RESOURCE}/`,
+    },
+  });
+  expect(refreshed).toMatchObject({ scope: 'write' });
+  expect(await invoke(f.owner, oauth.inspect, { ...f.request, resource: 'https://other.test/api/mcp' })).toBeNull();
+  expect(await invoke(f.owner, oauth.inspect, { ...f.request, requestedScope: 'openid profile' })).toMatchObject({
+    canWrite: false,
+  });
 });

@@ -21,7 +21,10 @@ export function fieldExpr(path: string): string {
 
 const textExpr = (path: string) =>
   `coalesce(doc${path.split('.').map((p, i, a) => (i === a.length - 1 ? `->>${quoteLit(p)}` : `->${quoteLit(p)}`)).join('')}, '')`;
-export const tsvExpr = (path: string) => `to_tsvector('simple', ${textExpr(path)})`;
+// Only the start of a field is indexed: a long field of distinct tokens (a pasted log, an
+// encoded blob) would otherwise exceed Postgres's 1 MB tsvector limit and fail the write.
+export const SEARCH_INDEX_CHARS = 100_000;
+export const tsvExpr = (path: string) => `to_tsvector('simple', left(${textExpr(path)}, ${SEARCH_INDEX_CHARS}))`;
 
 function indexName(prefix: string, tbl: string, name: string) {
   const plain = `${prefix}_${tbl.replace(/[^a-zA-Z0-9]/g, '_')}_${name}`.toLowerCase();
@@ -88,7 +91,9 @@ export function ddl(schema = 'atlas'): string {
       out.push(`create index if not exists ${indexName('ix', t.key, i.name)} on ${DOCS} (${cols}) where tbl = ${quoteLit(t.key)};`);
     }
     for (const s of t.searchIndexes) {
-      out.push(`create index if not exists ${indexName('sx', t.key, s.name)} on ${DOCS} using gin (${tsvExpr(s.searchField)}) where tbl = ${quoteLit(t.key)};`);
+      // `sx` indexes covered the whole field; `sy` ones match tsvExpr's bounded expression.
+      out.push(`drop index if exists ${schema}.${indexName('sx', t.key, s.name)};`);
+      out.push(`create index if not exists ${indexName('sy', t.key, s.name)} on ${DOCS} using gin (${tsvExpr(s.searchField)}) where tbl = ${quoteLit(t.key)};`);
     }
   }
   return out.join('\n');

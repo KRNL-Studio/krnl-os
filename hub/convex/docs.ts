@@ -1,5 +1,5 @@
 import { v } from 'convex/values';
-import { action, internalMutation, mutation, query } from './_generated/server';
+import { action, mutation, query } from './_generated/server';
 import type { MutationCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { internal } from './_generated/api';
@@ -201,34 +201,6 @@ export const update = mutation({
   },
 });
 
-export const saveMarkdown = internalMutation({
-  args: { docId: v.id('docs'), markdown: v.string() },
-  returns: v.null(),
-  handler: async (ctx, { docId }) => {
-    const doc = await ctx.db.get('docs', docId);
-    if (doc) {
-      const { liveDocument, recordDocument } = await import('./prosemirror');
-      const { documentMarkdown } = await import('./lib/document');
-      const live = await liveDocument(ctx, docId);
-      if (!doc.revision || doc.markdown !== documentMarkdown(live.doc))
-        await recordDocument(ctx, docId, doc.updatedBy, 'refresh live document', live.doc);
-    }
-    return null;
-  },
-});
-
-export const recordInitial = internalMutation({
-  args: { docId: v.id('docs') },
-  returns: v.null(),
-  handler: async (ctx, { docId }) => {
-    const doc = await ctx.db.get('docs', docId);
-    if (doc && !doc.revision) {
-      const { recordDocument } = await import('./prosemirror');
-      await recordDocument(ctx, docId, doc.createdBy, 'created');
-    }
-    return null;
-  },
-});
 export const revisions = query({
   args: { docId: v.id('docs') },
   returns: v.array(schema.doc('docRevisions')),

@@ -306,9 +306,13 @@ test('local agent knowledge wrappers return complete cursor aliases and validate
     t.query(internal.agentApi.read, { tokenHash, agent: 'reader', action, args }) as Promise<{ result: any }>;
   const search = (await read('knowledge_search', { query: 'cobalt', type: 'doc', project, limit: 1 })).result;
   expect(search.results.map((hit: { id: string }) => hit.id)).toEqual([doc.docId]);
-  expect(search.results).toEqual(search.page);
+  // One compact list: each entry's url and revision are its citation.
+  expect(search).not.toHaveProperty('page');
+  expect(search.results[0]).toMatchObject({ type: 'doc', title: 'Agent manual', revision: expect.any(Number), status: 'draft' });
   expect(search.results[0].url).toBe(`http://127.0.0.1:5173/w/${ws}/p/${project}/docs/${doc.docId}`);
-  expect(search.results[0].citation.url).toBe(search.results[0].url);
+  const fetched = (await read('knowledge_fetch', { id: `doc:${doc.docId}` })).result;
+  expect(fetched).toMatchObject({ id: `doc:${doc.docId}`, title: 'Agent manual', url: search.results[0].url });
+  expect(fetched.text).toContain('A cobalt manual');
   expect(search.isDone).toBe(true);
   expect(search.nextCursor).toBeNull();
   const library = (await read('docs_page', { project, limit: 1 })).result;
@@ -382,7 +386,6 @@ test('remote OAuth tools use current human grants, scoped allowlists and no appr
   expect(search.results.map((hit: { id: string }) => hit.id)).toEqual([doc.docId]);
   const relativeUrl = `/w/${ws}/p/${project}/docs/${doc.docId}`;
   expect(search.results[0].url).toBe(`https://atlas.test${relativeUrl}`);
-  expect(search.results[0].citation.url).toBe(search.results[0].url);
   const browserSearch = await owner.query(api.knowledge.search, {
     workspaceId: ws,
     projectId: project,
@@ -463,8 +466,9 @@ test('title lookup resolves exact matches beyond 500 docs and never treats a sat
     expectedRevision: late.revision,
   });
   expect(updated).toMatchObject({ id: late.docId, created: false, revision: late.revision + 1 });
-  expect(updated.markdown).toContain('Guarded replacement');
-  expect((await call('doc_read', { id: late.docId })).id).toBe(late.docId);
+  const reread = await call('doc_read', { id: late.docId });
+  expect(reread.id).toBe(late.docId);
+  expect(reread.markdown).toContain('Guarded replacement');
   for (const title of ['early legacy page', 'beyond scan page', 'Entirely New Page']) {
     await expect(call('doc_write', { title, project, markdown: 'Must not create' })).rejects.toThrow(
       'use a document ID from atlas_docs_page',
@@ -532,7 +536,7 @@ test('title lookup resolves exact matches beyond 500 docs and never treats a sat
   });
   expect(explicit).toMatchObject({ created: true, revision: 1 });
   expect(explicit.id).not.toBe(late.docId);
-  expect(explicit.markdown).toContain('New page in a large library');
+  expect((await call('doc_read', { id: explicit.id })).markdown).toContain('New page in a large library');
   const sameTitle = await call('doc_write', {
     create: true,
     title: 'Beyond Scan Page',
@@ -552,7 +556,7 @@ test('title lookup resolves exact matches beyond 500 docs and never treats a sat
     late: await ctx.db.get('docs', late.docId),
     hidden: await ctx.db.get('docs', hidden.docId),
   }));
-  expect(originals.late).toMatchObject({ markdown: updated.markdown, revision: updated.revision });
+  expect(originals.late).toMatchObject({ markdown: reread.markdown, revision: updated.revision });
   expect(originals.hidden).toMatchObject({ markdown: stored.hidden[0].markdown, revision: hidden.revision });
   for (const forbidden of [{ id: late.docId }, { expectedRevision: 1 }, { baseVersion: 1 }]) {
     await expect(
@@ -869,3 +873,69 @@ test('hierarchy reads use the child index and move prevents cycles, depth overfl
   );
   expect((await owner.query(api.knowledge.details, { docId: parent.docId }))?.parent).toBeNull();
 });
+
+test('one search ranks approved documents first across documents, issues and chat, and fetch reads any hit', async () => {
+  const { t, owner, ws, project, sam, folder, importDoc } = await world();
+  const draft = await importDoc('draft-src', { title: 'Pricing notes', markdown: 'zeppelin pricing draft' });
+  const approved = await importDoc('approved-src', { title: 'Zeppelin pricing', markdown: 'final zeppelin pricing' });
+  await updateMetadataViaHuman(owner, approved.docId, 'in_review');
+  await updateMetadataViaHuman(owner, approved.docId, 'approved');
+  await owner.mutation(api.issues.create, { projectId: project, title: 'Fix zeppelin pricing page' });
+  const hidden = await importDoc('hidden-src', { title: 'Zeppelin secret', markdown: 'zeppelin pricing secret', folderId: folder });
+  const channelId = await t.run(async (ctx) => {
+    const channel = await ctx.db
+      .query('channels')
+      .withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', ws).eq('projectId', project))
+      .first();
+    return channel!._id;
+  });
+  // Older chat than any scan window still comes back through the full-text index.
+  await t.run(async (ctx) => {
+    const author = (await ctx.db.query('members').withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', ws).eq('kind', 'human')).first())!;
+    for (let i = 0; i < 300; i++)
+      await ctx.db.insert('messages', { workspaceId: ws, channelId, authorId: author._id, body: `filler ${i}`, kind: 'note', mentions: [] });
+  });
+  const messageId = await owner.mutation(api.messages.send, { channelId, body: 'We agreed zeppelin pricing stays at five' });
+  const result = await owner.query(api.knowledge.search, {
+    workspaceId: ws,
+    q: 'zeppelin pricing',
+    paginationOpts: { numItems: 10, cursor: null },
+  });
+  expect(result.isDone).toBe(true);
+  const ids = result.page.map((hit: SearchHit) => hit.id);
+  expect(ids[0]).toBe(approved.docId);
+  expect(ids).toContain(draft.docId);
+  expect(ids).toContain(messageId);
+  expect(result.page.map((hit: SearchHit) => hit.type).sort()).toEqual(['doc', 'doc', 'doc', 'issue', 'message']);
+  // Sam is not in the private folder: the hidden page is neither listed nor fetchable.
+  const samIds = (
+    await sam.query(api.knowledge.search, { workspaceId: ws, q: 'zeppelin', paginationOpts: { numItems: 10, cursor: null } })
+  ).page.map((hit: SearchHit) => hit.id);
+  expect(samIds).not.toContain(hidden.docId);
+  expect(samIds).toContain(approved.docId);
+  const paged = await owner.query(api.knowledge.search, {
+    workspaceId: ws,
+    q: 'zeppelin pricing',
+    paginationOpts: { numItems: 2, cursor: null },
+  });
+  const rest = await owner.query(api.knowledge.search, {
+    workspaceId: ws,
+    q: 'zeppelin pricing',
+    paginationOpts: { numItems: 10, cursor: paged.continueCursor },
+  });
+  expect([...paged.page, ...rest.page].map((hit: SearchHit) => hit.id)).toEqual(ids);
+  const { fetchFor } = await import('./knowledge');
+  const fetched = await t.run(async (ctx) => {
+    const me = (await ctx.db.query('members').withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', ws).eq('kind', 'human')).take(10)).find((m) => m.name === 'Sam')!;
+    return {
+      message: await fetchFor(ctx, me, { id: `message:${messageId}` }),
+      hidden: await fetchFor(ctx, me, { id: `doc:${hidden.docId}` }).catch((e: Error) => e.message),
+    };
+  });
+  expect(fetched.message.text).toContain('five');
+  expect(fetched.hidden).toMatch(/not visible/);
+});
+
+async function updateMetadataViaHuman(owner: Awaited<ReturnType<typeof signIn>>, docId: Id<'docs'>, status: 'in_review' | 'approved') {
+  await owner.mutation(api.knowledge.updateMetadata, { docId, status });
+}

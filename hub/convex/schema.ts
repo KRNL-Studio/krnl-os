@@ -283,7 +283,8 @@ export default defineSchema({
     .index('by_workspaceId_and_sourceId', ['workspaceId', 'sourceId'])
     .index('by_workspaceId_and_projectId', ['workspaceId', 'projectId'])
     .index('by_parentId', ['parentId'])
-    .searchIndex('search_markdown', { searchField: 'markdown', filterFields: ['workspaceId'] }),
+    .searchIndex('search_markdown', { searchField: 'markdown', filterFields: ['workspaceId'] })
+    .searchIndex('search_title', { searchField: 'title', filterFields: ['workspaceId'] }),
 
   mcpClients: defineTable({
     clientId: v.string(),
@@ -331,6 +332,8 @@ export default defineSchema({
     blocks: v.optional(v.any()),
     createdBy: v.id('members'),
     createdAt: v.number(),
+    // A person's continuous editing session is kept as one snapshot: its latest state.
+    updatedAt: v.optional(v.number()),
     reason: v.optional(v.string()),
   }).index('by_docId_and_revision', ['docId', 'revision']),
 

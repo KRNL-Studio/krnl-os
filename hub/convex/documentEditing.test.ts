@@ -161,7 +161,12 @@ test('rich blocks keep stable IDs and exact media, table and toggle kinds throug
     markdown: written.markdown,
     expectedRevision: written.revision,
   });
-  expect(markdownCopy.blocks).toEqual(normalized);
+  // A plain table is written as a readable GFM table, so its block ID is the one part a
+  // Markdown round trip renews, as for paragraphs and headings. Kinds and content are exact.
+  expect(written.markdown).toContain('| Header | Value |');
+  expect(
+    (markdownCopy.blocks as { id: string; type: string }[]).map((b) => (b.type === 'table' ? { ...b, id: 'table' } : b)),
+  ).toEqual(normalized);
   const changed = await owner.action(internal.docsNode.writeDocument, {
     docId,
     markdown: 'Replacement',
@@ -452,4 +457,75 @@ test('edits and historical restores reset superseded pages to draft without stal
   expect(restored.blocks).toEqual(initial.blocks);
   expect(restored.revision).toBe(edited.revision + 1);
   await expectDraft();
+});
+
+test('one person typing keeps one revision per editing session while guards still advance', async () => {
+  const { t, owner, docId, read } = await world();
+  const before = await read();
+  const typeText = async (text: string) => {
+    const live = await read();
+    const snapshot = await owner.query(api.prosemirror.getSnapshot, { id: docId });
+    const edit = replacement(snapshot.content!, text);
+    await owner.mutation(api.prosemirror.submitSteps, {
+      id: docId,
+      version: live.baseVersion,
+      clientId: 4242,
+      steps: edit.steps,
+    });
+  };
+  const rows = () => owner.query(api.docs.revisions, { docId });
+  const stored = (await rows()).length;
+  for (const text of ['H', 'He', 'Hel', 'Hell', 'Hello']) await typeText(text);
+  const after = await read();
+  // Every batch advances the revision, so a stale expectedRevision is still refused.
+  expect(after.revision).toBe(before.revision + 5);
+  const history = await rows();
+  expect(history).toHaveLength(stored + 1);
+  expect(history[0]).toMatchObject({ revision: after.revision, markdown: 'Hello\n', reason: 'human edit' });
+  await expect(
+    owner.action(internal.docsNode.writeDocument, {
+      docId,
+      markdown: 'Stale',
+      expectedRevision: before.revision + 1,
+    }),
+  ).rejects.toThrow(/changed/);
+  // An agent edit closes the session; the person's next edit starts a new snapshot.
+  const agent = await owner.action(internal.docsNode.writeDocument, {
+    docId,
+    markdown: 'Agent line',
+    expectedRevision: after.revision,
+  });
+  await typeText('Person again');
+  expect(await rows()).toHaveLength(stored + 3);
+  // After the session window, the same person's edits are a new snapshot too.
+  await t.run(async (ctx) => {
+    const latest = await ctx.db
+      .query('docRevisions')
+      .withIndex('by_docId_and_revision', (q) => q.eq('docId', docId))
+      .order('desc')
+      .first();
+    await ctx.db.patch('docRevisions', latest!._id, { createdAt: Date.now() - 11 * 60_000 });
+  });
+  await typeText('Much later');
+  expect(await rows()).toHaveLength(stored + 4);
+  expect((await read()).revision).toBe(agent.revision + 2);
+});
+
+test('the first tracked edit of a page from before revisions keeps its prior content', async () => {
+  const { t, owner, docId, read } = await world();
+  const legacy = await read();
+  await t.run(async (ctx) => {
+    for (const row of await ctx.db
+      .query('docRevisions')
+      .withIndex('by_docId_and_revision', (q) => q.eq('docId', docId))
+      .take(100))
+      await ctx.db.delete('docRevisions', row._id);
+    await ctx.db.patch('docs', docId, { revision: undefined });
+  });
+  await owner.action(internal.docsNode.writeDocument, { docId, markdown: 'First tracked', expectedRevision: 0 });
+  const history = await owner.query(api.docs.revisions, { docId });
+  expect(history.map((row) => [row.revision, row.markdown])).toEqual([
+    [2, 'First tracked\n'],
+    [1, legacy.markdown],
+  ]);
 });

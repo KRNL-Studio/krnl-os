@@ -299,8 +299,11 @@ async function remap(ctx: MutationCtx, a: RestoreArgs, s: Awaited<ReturnType<typ
       (current && new URL(current).origin !== url.origin)
     )
       fail('bad_request', 'Mapped attachment URL does not address the uploaded file');
-    files.set(old, mapping.url);
-    return mapping.url;
+    // Stored content keeps the stable file reference; download links are short-lived and
+    // carry the uploader's signed context, so they are minted per reader instead.
+    const reference = `atlas://file/${storageId}`;
+    files.set(old, reference);
+    return reference;
   };
   const url = async (value: string) => {
     const linked = docUrl(value);

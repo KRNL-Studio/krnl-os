@@ -1,4 +1,4 @@
-import { validRedirect } from '../../server/mcpConfig';
+import { knownScopes, validRedirect } from '../../server/mcpConfig';
 
 export type McpAuthorizationRequest = {
   clientId: string;
@@ -31,19 +31,19 @@ export function parseMcpAuthorizationRequest(search: string): McpAuthorizationRe
     !/^[A-Za-z0-9_-]{43}$/.test(request.challenge) ||
     request.responseType !== 'code' ||
     request.challengeMethod !== 'S256' ||
-    request.requestedScope.length > 100 ||
-    !request.requestedScope
-      .trim()
-      .split(/ +/)
-      .every((scope) => scope === 'read' || scope === 'write') ||
+    !knownScopes(request.requestedScope) ||
     (request.state?.length ?? 0) > 1024
   )
     return null;
-  try {
-    const resource = new URL(request.resource);
-    if (!validRedirect(request.resource) || resource.pathname !== '/api/mcp' || resource.search) return null;
-  } catch {
-    return null;
+  // The resource is optional (RFC 8707); the server checks it against its own MCP endpoint.
+  if (request.resource) {
+    try {
+      const resource = new URL(request.resource);
+      if (!validRedirect(request.resource) || resource.pathname.replace(/\/+$/, '') !== '/api/mcp' || resource.search)
+        return null;
+    } catch {
+      return null;
+    }
   }
   return request;
 }

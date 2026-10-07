@@ -173,7 +173,9 @@ test('malformed, oversized and unnegotiated media requests execute no tools', as
   const deps = fixture();
   expect((await handleMcp(post([], {}), deps))!.status).toBe(400);
   expect((await handleMcp(post({ jsonrpc: '2.0', id: null, method: 'ping' }), deps))!.status).toBe(400);
-  expect((await handleMcp(post(legacy('ping'), { accept: 'application/json' }), deps))!.status).toBe(406);
+  // Replies are JSON only, so a client that does not also list text/event-stream is served.
+  expect((await handleMcp(post(legacy('ping'), { accept: 'application/json' }), deps))!.status).toBe(200);
+  expect((await handleMcp(post(legacy('ping'), { accept: 'text/html' }), deps))!.status).toBe(406);
   expect(
     (await handleMcp(post(legacy('ping'), { accept: 'application/json;q=0, text/event-stream' }), deps))!.status,
   ).toBe(406);

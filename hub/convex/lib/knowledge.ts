@@ -3,7 +3,6 @@ import { fail } from './access';
 export const MAX_LINKS = 500;
 export const MAX_RELATIONS = 100;
 export const MAX_DOCUMENT_DEPTH = 32;
-export const SEARCH_SCAN_SIZE = 100;
 
 export function pageSize(n: number) {
   if (!Number.isInteger(n) || n < 1 || n > 100) fail('bad_request', 'Page size must be 1–100');

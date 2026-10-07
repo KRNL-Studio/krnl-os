@@ -143,8 +143,9 @@ export async function handleAttachment(req: Request, deps: AttachmentDeps): Prom
     if (!context || (!context.identity && !context.credential)) throw new FileError('Authentication required', 401);
     const trusted = minimalContext(context); const ownerHash = digest(JSON.stringify(trusted));
     const { sql, schema } = deps;
-    await cleanupExpiredUploads(sql, schema);
     if (path === '/api/attachments/start' && req.method === 'POST') {
+      // Chunk and finish requests skip this; the cron also clears expired sessions.
+      await cleanupExpiredUploads(sql, schema);
       const raw = await boundedBody(req, 16 * 1024); let a: Record<string, unknown>;
       try { a = JSON.parse(raw.toString()); } catch { throw new FileError('Invalid upload request', 400); }
       if (!a || Array.isArray(a) || typeof a.docId !== 'string' || typeof a.name !== 'string' || typeof a.contentType !== 'string' || typeof a.sha256 !== 'string' || !Number.isSafeInteger(a.size) || Number(a.size) < 0 || Number(a.size) > ATTACHMENT_MAX_BYTES) throw new FileError('Invalid upload request (100 MB maximum)', 400);

@@ -607,6 +607,15 @@ function knowledgePagination(a: Args) {
   }
   return { numItems, cursor: (a.cursor ?? null) as string | null };
 }
+/** Absolute links for clients outside the browser, when the public origin is configured. */
+function knowledgeOrigin(): string | null {
+  if (process.env.ATLAS_PUBLIC_URL === undefined && (process.env.VERCEL || process.env.ATLAS_MCP_DEV_ORIGIN === undefined)) return null;
+  try {
+    return new URL(process.env.ATLAS_PUBLIC_URL ?? process.env.ATLAS_MCP_DEV_ORIGIN!).origin;
+  } catch {
+    return null;
+  }
+}
 function knowledgeRecord(args: unknown): Args {
   if (args === undefined || args === null) return {};
   if (typeof args !== 'object' || Array.isArray(args)) fail('bad_request', 'Tool arguments must be an object');
@@ -620,14 +629,24 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const result = await searchFor(ctx, me, { workspaceId: me.workspaceId, projectId: project?._id,
       q: knowledgeText(a, 'query', 500, true)!, type: knowledgeEnum(a, 'type', ['doc', 'message', 'issue', 'board']),
       paginationOpts: knowledgePagination(a) });
-    let page = result.page;
-    if (process.env.ATLAS_PUBLIC_URL !== undefined || (!process.env.VERCEL && process.env.ATLAS_MCP_DEV_ORIGIN !== undefined)) {
-      const { configuredMcpOrigin } = await import('../server/mcpConfig');
-      const origin = configuredMcpOrigin();
-      page = page.map((hit) => ({ ...hit, url: new URL(hit.url, origin).href,
-        citation: { ...hit.citation, url: new URL(hit.citation.url, origin).href } }));
-    }
-    return { ...result, page, results: page, nextCursor: result.isDone ? null : result.continueCursor };
+    const origin = knowledgeOrigin();
+    // One compact entry per hit: its url and revision are the citation.
+    const results = result.page.map((hit) => ({
+      type: hit.type, id: hit.id, title: hit.title, snippet: hit.snippet,
+      url: origin ? new URL(hit.url, origin).href : hit.url,
+      ...(hit.type === 'doc' ? { revision: hit.revision, status: hit.status, docType: hit.docType } : {}),
+      updatedAt: new Date(hit.updatedAt).toISOString(),
+    }));
+    return { results, isDone: result.isDone, nextCursor: result.isDone ? null : result.continueCursor };
+  },
+
+  async knowledge_fetch(ctx, me, a) {
+    const { fetchFor } = await import('./knowledge');
+    const hit = await fetchFor(ctx, me, { id: knowledgeText(a, 'id', 200, true)! });
+    const origin = knowledgeOrigin();
+    const { text, url, updatedAt, ...metadata } = hit;
+    return { ...metadata, id: `${hit.type}:${hit.id}`, text, url: origin ? new URL(url, origin).href : url,
+      updatedAt: new Date(updatedAt).toISOString() };
   },
 
   async docs_page(ctx, me, a) {
@@ -647,7 +666,9 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const doc = await docFor(ctx, me, a);
     const result = await detailsFor(ctx, me, { docId: doc._id });
     if (!result) fail('not_found', 'No such document');
-    return result;
+    // Metadata only: atlas_doc_read returns the content.
+    const { markdown: _markdown, blocks: _blocks, ...metadata } = result.doc;
+    return { ...result, doc: metadata };
   },
 
   async doc_metadata(ctx, me, a) {
@@ -1482,11 +1503,11 @@ export async function feedMessages(ctx: QueryCtx, me: Doc<'members'>, a: { proje
   return (await ACTIONS.messages(ctx as unknown as Ctx, me, { project: a.project, since: String(a.since), limit: a.limit, max_text: a.maxText })) as Awaited<ReturnType<typeof messageOut>>[];
 }
 
-export const READ_ACTIONS = new Set(['messages', 'thread', 'issues', 'issue', 'projects', 'members', 'docs', 'doc_read', 'history_search', 'history_session', 'runs', 'boards', 'board_read', 'folders', 'knowledge_search', 'docs_page', 'doc_details', 'doc_revisions', 'file_read']);
+export const READ_ACTIONS = new Set(['messages', 'thread', 'issues', 'issue', 'projects', 'members', 'docs', 'doc_read', 'history_search', 'history_session', 'runs', 'boards', 'board_read', 'folders', 'knowledge_search', 'knowledge_fetch', 'docs_page', 'doc_details', 'doc_revisions', 'file_read']);
 
 // Remote OAuth calls carry the current human's grants. They never create a device/agent,
 // access private history, drive a runner, or obtain human review authority from MCP.
-const REMOTE_READ_ACTIONS = new Set(['knowledge_search', 'docs_page', 'docs', 'doc_details', 'doc_revisions', 'file_read', 'projects', 'folders', 'issues', 'issue', 'boards', 'board_read']);
+const REMOTE_READ_ACTIONS = new Set(['knowledge_search', 'knowledge_fetch', 'docs_page', 'docs', 'doc_details', 'doc_revisions', 'file_read', 'projects', 'folders', 'issues', 'issue', 'boards', 'board_read']);
 const REMOTE_WRITE_ACTIONS = new Set(['doc_metadata', 'doc_move']);
 async function remoteMember(ctx: QueryCtx | MutationCtx, tokenHash: string, action: string, args: Args, edit: boolean) {
   const { principalFor } = await import('./mcpOAuth');

@@ -8,7 +8,7 @@ import { attachFile } from '../convex/filesAccess';
 import { configure, newRoot, recordUpload, runAction, runMutation, runQuery, runStorageMutation, type Identity, type StorageContext } from './engine/runtime';
 import { ddl } from './engine/sql';
 import { moduleLoaders } from './modules';
-import { ATTACHMENT_CHUNK_BYTES, ATTACHMENT_MAX_BYTES, DOWNLOAD_TTL_MS, fileStorage, handleAttachment, handleUpload, serveFile } from './files';
+import { ATTACHMENT_CHUNK_BYTES, ATTACHMENT_MAX_BYTES, DOWNLOAD_TTL_MS, cleanupExpiredUploads, fileStorage, handleAttachment, handleUpload, serveFile } from './files';
 
 const DB = process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres';
 const secret = 'private-files-test-secret';
@@ -140,6 +140,8 @@ test('unfinished upload and expired session have no readable public bytes', asyn
   const files = await sql.unsafe(`select count(*)::int as count from ${schema}.files`); expect(files[0].count).toBe(0);
   await sql.unsafe(`update ${schema}.file_uploads set expires_at=now()-interval '1 second' where id=$1`, [session.uploadId]);
   expect((await chunk(session, 0, bytes)).status).toBe(403);
+  // Expired sessions are cleared by the cron and by the next upload start, not by chunk requests.
+  await cleanupExpiredUploads(sql, schema);
   const sessions = await sql.unsafe(`select count(*)::int as count from ${schema}.file_uploads`); expect(sessions[0].count).toBe(0);
 });
 

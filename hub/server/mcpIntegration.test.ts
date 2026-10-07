@@ -174,6 +174,34 @@ test('remote HTTP sign-in consent reaches only the live human workspace/folder g
   const listed = await (await mcp(read.access_token, 'tools/list')).json();
   const names = listed.result.tools.map((tool: { name: string }) => tool.name);
   expect(names).toContain('atlas_doc_read');
+  expect(names).toEqual(expect.arrayContaining(['search', 'fetch', 'atlas_knowledge_search', 'atlas_knowledge_fetch']));
+  // A 2025-06-18 client (claude.ai, ChatGPT) that accepts only JSON is told how to use Atlas,
+  // then searches and fetches with the connector-standard tools.
+  const legacy = async (method: string, params: Record<string, unknown> = {}) =>
+    (
+      await post(
+        '/api/mcp',
+        { jsonrpc: '2.0', id: 7, method, params },
+        { authorization: `Bearer ${read.access_token}`, accept: 'application/json', 'mcp-protocol-version': '2025-06-18' },
+      )
+    ).json();
+  const init = await legacy('initialize', {
+    protocolVersion: '2025-06-18',
+    capabilities: {},
+    clientInfo: { name: 'connector', version: '1' },
+  });
+  expect(init.result).toMatchObject({ protocolVersion: '2025-06-18', instructions: expect.stringContaining('knowledge base') });
+  const searched = JSON.parse(
+    (await legacy('tools/call', { name: 'search', arguments: { query: 'initial content' } })).result.content[0].text,
+  );
+  expect(searched.results).toEqual([{ id: `doc:${visibleId}`, title: 'Visible page', url: `${ORIGIN}/w/${workspaceId}/p/${projectId}/docs/${visibleId}`, text: expect.any(String) }]);
+  const fetched = JSON.parse(
+    (await legacy('tools/call', { name: 'fetch', arguments: { id: searched.results[0].id } })).result.content[0].text,
+  );
+  expect(fetched).toMatchObject({ id: `doc:${visibleId}`, title: 'Visible page', text: expect.stringContaining('Initial content') });
+  expect(
+    (await legacy('tools/call', { name: 'fetch', arguments: { id: `doc:${hiddenId}` } })).result.isError,
+  ).toBe(true);
   for (const name of ['atlas_doc_write', 'atlas_search_history', 'atlas_summon', 'atlas_board_image', 'atlas_post'])
     expect(names).not.toContain(name);
   expect(

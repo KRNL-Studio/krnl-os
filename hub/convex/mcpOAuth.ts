@@ -6,7 +6,7 @@ import type { QueryCtx, MutationCtx } from './_generated/server';
 import type { Id } from './_generated/dataModel';
 import { requireMember, requireUser, fail } from './lib/access';
 import { newSecret, sha256 } from './keys';
-import { mcpResource, validRedirect } from '../server/mcpConfig';
+import { knownScopes, mcpResource, sameResource, validRedirect } from '../server/mcpConfig';
 
 const scopeV = v.union(v.literal('read'), v.literal('write'));
 const requestArgs = {
@@ -35,10 +35,8 @@ type AuthorizationRequest = {
   challengeMethod: string;
   requestedScope?: string;
 };
-export function requestedScopes(value = 'read'): Set<string> | null {
-  if (value.length > 100) return null;
-  const scopes = value.trim().split(/ +/);
-  return scopes.length && scopes.every((scope) => scope === 'read' || scope === 'write') ? new Set(scopes) : null;
+export function requestedScopes(value?: string): Set<string> | null {
+  return knownScopes(value);
 }
 function sameScope(args: Record<string, unknown>, scope: 'read' | 'write'): boolean {
   if (args.scope === undefined) return true;
@@ -59,7 +57,7 @@ function requestValid(args: AuthorizationRequest, redirects: string[]): boolean 
     /^[A-Za-z0-9_-]{43}$/.test(args.challenge) &&
     redirects.includes(args.redirectUri) &&
     validRedirect(args.redirectUri) &&
-    args.resource === mcpResource() &&
+    sameResource(args.resource, mcpResource()) &&
     requestedScopes(args.requestedScope) !== null
   );
 }
@@ -204,19 +202,18 @@ export const register = internalMutation({
       redirects.length > 10 ||
       !redirects.every(validRedirect) ||
       new Set(redirects).size !== redirects.length ||
-      (args.token_endpoint_auth_method !== undefined && args.token_endpoint_auth_method !== 'none') ||
-      (grants !== undefined &&
-        (!Array.isArray(grants) ||
-          !grants.length ||
-          !grants.every((g) => g === 'authorization_code' || g === 'refresh_token'))) ||
-      (responses !== undefined && (!Array.isArray(responses) || responses.length !== 1 || responses[0] !== 'code'))
+      // Every client is public with PKCE. A requested secret-based method is answered with
+      // "none" (RFC 7591 lets the server choose), which clients then use.
+      (args.token_endpoint_auth_method !== undefined && typeof args.token_endpoint_auth_method !== 'string') ||
+      (grants !== undefined && (!Array.isArray(grants) || !grants.includes('authorization_code'))) ||
+      (responses !== undefined && (!Array.isArray(responses) || !responses.includes('code')))
     )
       return { error: 'invalid_client_metadata' };
     // Display only the client's name and exact callback host; no arbitrary logos/URLs are fetched.
     const rawName = text(args, 'client_name').trim();
-    if (rawName.length > 100 || /[\u0000-\u001f\u007f]/.test(rawName)) return { error: 'invalid_client_metadata' };
+    if (rawName.length > 200 || /[\u0000-\u001f\u007f]/.test(rawName)) return { error: 'invalid_client_metadata' };
     const clientId = newSecret('atlas_client_');
-    const name = rawName || 'MCP client';
+    const name = rawName.slice(0, 120) || 'MCP client';
     await ctx.db.insert('mcpClients', { clientId, name, redirectUris: redirects, createdAt: Date.now() });
     return {
       client_id: clientId,
@@ -237,8 +234,9 @@ export const exchange = internalMutation({
     if (!(await limiter.limit(ctx, 'mcpExchange')).ok) return { error: 'temporarily_unavailable' };
     if (!object(args)) return { error: 'invalid_request' };
     const clientId = text(args, 'client_id');
-    const resource = text(args, 'resource');
-    if (!clientId || !(await clientFor(ctx, clientId)) || resource !== mcpResource()) return { error: 'invalid_grant' };
+    if (!clientId || !(await clientFor(ctx, clientId)) || !sameResource(text(args, 'resource'), mcpResource()))
+      return { error: 'invalid_grant' };
+    const resource = mcpResource();
     let grantId: Id<'mcpGrants'>;
     let family = newSecret('family_');
     if (args.grant_type === 'authorization_code') {

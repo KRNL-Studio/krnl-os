@@ -499,7 +499,7 @@ function RevisionHistory({ doc, canEdit, onRestored }: { doc: Doc<'docs'>; canEd
       {revisions === undefined ? (
         <p className="text-sm text-muted-foreground">Loading history…</p>
       ) : !revisions.page.length ? (
-        <p className="text-sm text-muted-foreground">No revisions on this page.</p>
+        <p className="text-sm text-muted-foreground">No revisions yet. The next edit saves the current version first.</p>
       ) : (
         <ul className="space-y-2">
           {revisions.page.map((revision) => (

@@ -405,9 +405,10 @@ test('attachment mapping requires exclusive ownership by the current target and 
     restore({ ...links, storageMap: { oldStorage: { storageId, url: 'https://example.com/unrelated' } } }),
   ).rejects.toThrow(/does not address/);
   const restored = await restore({ ...links, storageMap: { oldStorage: { storageId, url: validUrl } } });
+  // Restored content keeps the stable file reference, never the uploader's short-lived link.
   expect((await read(target.documentId)).blocks).toMatchObject([
-    { id: 'image', props: { url: validUrl, caption: `Literal ${oldUrl}` } },
-    { id: 'download', content: [{ href: validUrl }] },
+    { id: 'image', props: { url: `atlas://file/${storageId}`, caption: `Literal ${oldUrl}` } },
+    { id: 'download', content: [{ href: `atlas://file/${storageId}` }] },
   ]);
   expect(restored.revision).toBeGreaterThan(target.revision);
   expect((await read(target.documentId)).doc.archived).toBe(true);

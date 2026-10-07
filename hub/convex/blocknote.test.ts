@@ -158,3 +158,18 @@ test('the reserved rich fence language cannot turn a code block into another kin
   ];
   expect(markdownToBlocks(blocksToMarkdown(blocks))).toEqual(blocks);
 });
+
+test('a plain table reads as a Markdown table, and a styled one keeps the lossless fence', async () => {
+  const { blocksNode, documentBlocks, documentMarkdown } = await import('./lib/document');
+  const md = '| Step | Price | Notes |\n| --- | :---: | ---: |\n| Review | Free | No **signup** |\n| Report | ₹149 | a \\| pipe |\n';
+  const once = documentMarkdown(blocksNode(markdownToBlocks(md) as never));
+  expect(once).toBe(md);
+  expect(documentMarkdown(blocksNode(markdownToBlocks(once) as never))).toBe(once);
+  const blocks = documentBlocks(blocksNode(markdownToBlocks(md) as never)) as {
+    content: { rows: { cells: { props: Record<string, unknown> }[] }[] };
+  }[];
+  blocks[0].content.rows[1].cells[0].props.backgroundColor = 'yellow';
+  const styled = documentMarkdown(blocksNode(blocks as never));
+  expect(styled).toContain('```atlas-block');
+  expect(documentBlocks(blocksNode(markdownToBlocks(styled) as never))).toEqual(blocks);
+});

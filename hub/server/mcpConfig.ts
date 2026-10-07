@@ -40,3 +40,18 @@ export function validRedirect(value: unknown): value is string {
 }
 
 export const mcpResource = () => `${configuredMcpOrigin()}/api/mcp`;
+
+/** The Atlas scopes in an OAuth request. Scopes Atlas does not define (offline_access,
+ *  openid, profile…) are ignored rather than refused: clients add them by default, and
+ *  every grant already carries a refresh token. No Atlas scope means read. */
+export function knownScopes(value: string | undefined | null): Set<'read' | 'write'> | null {
+  if (value === undefined || value === null) return new Set(['read']);
+  if (value.length > 1000) return null;
+  const known = value.split(/\s+/).filter((scope): scope is 'read' | 'write' => scope === 'read' || scope === 'write');
+  return new Set(known.length ? known : ['read']);
+}
+
+/** RFC 8707: an omitted resource means this server's MCP endpoint; a trailing slash is the same one. */
+export function sameResource(value: string | undefined | null, resource: string): boolean {
+  return !value || value.replace(/\/+$/, '') === resource;
+}

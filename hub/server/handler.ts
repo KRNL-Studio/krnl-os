@@ -12,7 +12,7 @@ import { createHash } from 'node:crypto';
 import { identify } from './auth';
 import { configure, depsOf, newRoot, runAction, runDueJobs, runHttp, runMutation, runQuery, writesOf, type Root } from './engine/runtime';
 import { cleanupExpiredUploads, fileStorage, handleAttachment, handleUpload, serveFile } from './files';
-import { handleMcp } from './mcp';
+import { handleMcp, type McpTool } from './mcp';
 import { configuredMcpOrigin, mcpResource } from './mcpConfig';
 import { createTools } from '../public/agent/atlas-tools.mjs';
 import { appModules, moduleLoaders } from './modules';
@@ -76,6 +76,33 @@ async function runCall(root: Root, call: Call) {
 
 export type HandlerOptions = { waitUntil?: (p: Promise<unknown>) => void };
 
+/** The remote MCP catalog: the local kit's tools without its device `agent` name, plus the
+ *  search/fetch pair that ChatGPT's knowledge connectors call. Built once per instance. */
+let remoteCatalog: McpTool[] | null = null;
+function remoteTools(): McpTool[] {
+  return (remoteCatalog ??= [
+    {
+      name: 'search',
+      description: "Search the user's Atlas knowledge base (documents, chat, issues, boards). Returns result ids for fetch.",
+      inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
+      action: 'search',
+      readOnly: true,
+    },
+    {
+      name: 'fetch',
+      description: 'Read the full text of one Atlas search result by its id.',
+      inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
+      action: 'fetch',
+      readOnly: true,
+    },
+    ...createTools().map((tool) => {
+      const properties = { ...(tool.inputSchema.properties as Record<string, unknown>) };
+      delete properties.agent;
+      return { ...tool, inputSchema: { ...tool.inputSchema, properties, required: ((tool.inputSchema.required as string[]) ?? []).filter((key) => key !== 'agent') } };
+    }),
+  ]);
+}
+
 export async function handle(req: Request, opts: HandlerOptions = {}): Promise<Response> {
   const url = new URL(req.url);
   const rewritten = url.searchParams.get('__path');
@@ -95,11 +122,7 @@ export async function handle(req: Request, opts: HandlerOptions = {}): Promise<R
       let origin: string;
       try { origin = configuredMcpOrigin(); } catch { return json({ error: 'Remote MCP is not configured' }, 503); }
       const remote = await handleMcp(req, {
-        origin, tools: createTools().map((tool) => {
-          const properties = { ...(tool.inputSchema.properties as Record<string, unknown>) };
-          delete properties.agent;
-          return { ...tool, inputSchema: { ...tool.inputSchema, properties, required: (tool.inputSchema.required as string[] ?? []).filter((key) => key !== 'agent') } };
-        }),
+        origin, tools: remoteTools(),
         authenticate: async (token) => {
           const tokenHash = createHash('sha256').update(token).digest('hex');
           const p = await runQuery(newRoot(null), { component: '', udfPath: 'mcpOAuth:authenticate' }, { tokenHash, resource: mcpResource() });
@@ -119,7 +142,18 @@ export async function handle(req: Request, opts: HandlerOptions = {}): Promise<R
               return await runAction(root, { component: '', udfPath: 'knowledgeTransport:call' }, { mcpTokenHash: p.tokenHash, action, args });
             }
             if (['doc_metadata', 'doc_move'].includes(action)) return await runMutation(root, { component: '', udfPath: 'agentApi:remoteCall' }, { tokenHash: p.tokenHash, action, args });
-            return await runQuery(root, { component: '', udfPath: 'agentApi:remoteRead' }, { tokenHash: p.tokenHash, action, args });
+            const read = (name: string, a: Record<string, unknown>) => runQuery(root, { component: '', udfPath: 'agentApi:remoteRead' }, { tokenHash: p.tokenHash, action: name, args: a });
+            // ChatGPT's knowledge connectors expect search → {results:[{id,title,url}]} and fetch → one full result.
+            if (action === 'search') {
+              const found = await read('knowledge_search', { query: args.query, limit: 20 });
+              return { results: found.results.map((hit: { type: string; id: string; title: string; url: string; snippet: string }) => ({ id: `${hit.type}:${hit.id}`, title: hit.title, url: hit.url, text: hit.snippet })) };
+            }
+            if (action === 'fetch') {
+              const hit = await read('knowledge_fetch', { id: args.id });
+              const { id, title, text, url, ...metadata } = hit;
+              return { id, title, text, url, metadata };
+            }
+            return await read(action, args);
           } finally { later.push(...root.background); }
         },
       });
@@ -162,7 +196,8 @@ export async function handle(req: Request, opts: HandlerOptions = {}): Promise<R
     if (path === '/api/jobs') {
       const want = process.env.CRON_SECRET;
       if (!want || req.headers.get('authorization') !== `Bearer ${want}`) return json({ error: 'forbidden' }, 403);
-      await cleanupExpiredUploads(db, SCHEMA);
+      // Upload housekeeping never holds back the scheduled functions.
+      await cleanupExpiredUploads(db, SCHEMA).catch((error) => console.error('upload cleanup failed', error));
       return json({ ran: await runDueJobs() });
     }
     if (path === '/api/health') return json({ ok: true });

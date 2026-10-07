@@ -255,6 +255,11 @@ export const createWrite = internalMutation({
   },
 });
 
+/** Writes return the new guards, not the document: agents read it again only when needed. */
+function written(id: Id<'docs'>, result: { revision: number; baseVersion: number }, created: boolean) {
+  return { id, documentId: id, created, revision: result.revision, baseVersion: result.baseVersion };
+}
+
 export const call = internalAction({
   args: requestArgs,
   handler: async (ctx, req): Promise<unknown> => {
@@ -294,7 +299,8 @@ export const call = internalAction({
           : input(a);
       if (!c.doc) {
         const prepared = await ctx.runAction(internal.docsNode.prepareDocument, content);
-        return ctx.runMutation(internal.knowledgeTransport.createWrite, { ...req, content: prepared.content });
+        const made = await ctx.runMutation(internal.knowledgeTransport.createWrite, { ...req, content: prepared.content });
+        return written(made.id, made, true);
       }
       const result = await ctx.runAction(internal.docsNode.writeDocument, {
         docId: c.doc._id,
@@ -305,7 +311,7 @@ export const call = internalAction({
         baseVersion: version(a, 'baseVersion'),
         reason: req.action === 'doc_restore' ? `Restore revision ${c.historic!.revision}` : 'Agent document edit',
       });
-      return { ...result, id: c.doc._id, documentId: c.doc._id, created: false };
+      return written(c.doc._id, result, false);
     }
     if (req.action === 'knowledge_import') {
       const sourceId = text(a, 'sourceId'),

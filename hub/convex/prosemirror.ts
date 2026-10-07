@@ -83,30 +83,53 @@ function resultFor(doc: Node, revision: number, baseVersion: number): DocumentRe
   return { revision, baseVersion, markdown: documentMarkdown(doc), blocks: documentBlocks(doc) };
 }
 
+/** Typing in the editor commits a step batch every few keystrokes. One person's edits within
+ *  this window extend their open snapshot instead of storing a full copy per batch. */
+export const EDIT_SESSION_MS = 10 * 60_000;
+
 export async function recordDocument(
   ctx: MutationCtx,
   docId: Id<'docs'>,
   createdBy: Id<'members'>,
   reason?: string,
   accepted?: Node,
+  options: { session?: boolean } = {},
 ) {
   const row = await ctx.db.get('docs', docId);
   if (!row) fail('not_found', 'No such doc');
   const doc = accepted ?? (await liveDocument(ctx, docId)).doc;
   const markdown = documentMarkdown(doc);
   const blocks = documentBlocks(doc);
+  // The revision number still advances on every change, so expectedRevision guards stay exact.
   const revision = (row.revision ?? 0) + 1;
   const now = Date.now();
-  await ctx.db.insert('docRevisions', {
-    docId,
-    workspaceId: row.workspaceId,
-    revision,
-    markdown,
-    blocks,
-    createdBy,
-    createdAt: now,
-    reason: reason?.slice(0, 500),
-  });
+  const latest = options.session
+    ? await ctx.db
+        .query('docRevisions')
+        .withIndex('by_docId_and_revision', (q) => q.eq('docId', docId))
+        .order('desc')
+        .first()
+    : null;
+  if (
+    latest &&
+    latest.revision === (row.revision ?? 0) &&
+    latest.createdBy === createdBy &&
+    latest.reason === reason?.slice(0, 500) &&
+    now - latest.createdAt < EDIT_SESSION_MS
+  ) {
+    await ctx.db.patch('docRevisions', latest._id, { revision, markdown, blocks, updatedAt: now });
+  } else {
+    await ctx.db.insert('docRevisions', {
+      docId,
+      workspaceId: row.workspaceId,
+      revision,
+      markdown,
+      blocks,
+      createdBy,
+      createdAt: now,
+      reason: reason?.slice(0, 500),
+    });
+  }
   await ctx.db.patch('docs', docId, {
     revision,
     markdown,
@@ -178,7 +201,12 @@ async function acceptSteps(
     content: serialized,
     pruneSnapshots: true,
   });
-  return resultFor(accepted, await recordDocument(ctx, row._id, me._id, reason ?? 'agent edit', accepted), version);
+  // A page written before revisions existed keeps its prior content as revision 1.
+  if (!row.revision) await recordDocument(ctx, row._id, row.updatedBy, 'Before tracked edits', live.doc);
+  const revision = await recordDocument(ctx, row._id, me._id, reason ?? 'agent edit', accepted, {
+    session: clientId !== 'agent',
+  });
+  return resultFor(accepted, revision, version);
 }
 
 /** Source imports call this from their final authorized metadata transaction. */

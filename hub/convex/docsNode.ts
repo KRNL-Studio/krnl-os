@@ -82,30 +82,6 @@ export const writeDocument = internalAction({
     }
   },
 });
-export const refreshMarkdown = internalAction({
-  args: { docId: v.id('docs') },
-  returns: v.null(),
-  handler: async (ctx, { docId }) => {
-    await ctx.runMutation(internal.docs.saveMarkdown, { docId, markdown: '' });
-    return null;
-  },
-});
-// Compatibility endpoint, now carrying the caller through to the final commit.
-export const writeMarkdown = internalAction({
-  args: {
-    docId: v.id('docs'),
-    markdown: v.string(),
-    mode: v.union(v.literal('replace'), v.literal('append')),
-    ...documentCaller,
-    expectedRevision: v.optional(v.number()),
-    baseVersion: v.optional(v.number()),
-  },
-  returns: v.null(),
-  handler: async (ctx, a) => {
-    await ctx.runAction(internal.docsNode.writeDocument, a);
-    return null;
-  },
-});
 export const seed = internalAction({
   args: { docId: v.id('docs'), markdown: v.optional(v.string()) },
   returns: v.null(),
