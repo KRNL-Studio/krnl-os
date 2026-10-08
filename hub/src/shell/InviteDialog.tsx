@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { useMutation } from 'convex/react';
+import { useMutation, useQuery } from 'convex/react';
 import { Check, Copy } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
@@ -7,6 +7,8 @@ import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Label } from '@/components/ui/label';
+import { Input } from '@/components/ui/input';
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { NativeSelect } from '@/components/NativeSelect';
 import { errorText } from '@/lib/errors';
 import { PRESETS, type Perms } from './access';
@@ -31,10 +33,31 @@ export function InviteDialog({
   const [made, setMade] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState<'code' | 'link' | null>(null);
+  const [who, setWho] = useState<'person' | 'agent'>('person');
+  const [agentName, setAgentName] = useState('');
+  const [agentInvite, setAgentInvite] = useState<{ pairingId: Id<'pairings'>; code: string; name: string } | null>(null);
+  const startPairing = useMutation(api.keys.startPairing);
 
   const reset = () => {
     setMade(null);
     setCopied(null);
+    setAgentInvite(null);
+  };
+
+  /* A room code always goes through sign-in: it is for people. An agent gets a one-time code it
+     trades for its own key, with no browser and no account (Agents → Connect a device uses the same). */
+  const inviteAgent = async () => {
+    const name = agentName.trim();
+    if (!name) return toast.error('Name the agent, like "Grok"');
+    setBusy(true);
+    try {
+      const r = await startPairing({ workspaceId: w.workspace._id, label: name, perms, invited: true });
+      setAgentInvite({ ...r, name });
+    } catch (e) {
+      toast.error(errorText(e));
+    } finally {
+      setBusy(false);
+    }
   };
 
   const generate = async () => {
@@ -74,15 +97,51 @@ export function InviteDialog({
     >
       <DialogContent className="sm:max-w-md">
         <DialogHeader>
-          <DialogTitle>{made ? 'Room code ready' : 'Invite to a room'}</DialogTitle>
+          <DialogTitle>
+            {agentInvite ? 'Agent invite ready' : made ? 'Room code ready' : who === 'agent' ? 'Invite an agent' : 'Invite to a room'}
+          </DialogTitle>
           <DialogDescription>
-            {made
-              ? `Anyone who enters this code joins ${roomName}. Share it however you like.`
-              : 'Make a code. Whoever enters it gets in with the access you choose.'}
+            {agentInvite
+              ? `Send this to ${agentInvite.name}. It joins as its own agent with no sign-in.`
+              : made
+                ? `Anyone who enters this code joins ${roomName}. Share it however you like.`
+                : who === 'agent'
+                  ? 'An agent (a hosted bot, an assistant with its own computer) joins with its own key. No account or sign-in.'
+                  : 'Make a code. Whoever enters it gets in with the access you choose.'}
           </DialogDescription>
         </DialogHeader>
 
-        {made ? (
+        {!made && !agentInvite && (
+          <Tabs value={who} onValueChange={(v) => setWho(v as 'person' | 'agent')}>
+            <TabsList className="w-full">
+              <TabsTrigger value="person">A person</TabsTrigger>
+              <TabsTrigger value="agent">An agent</TabsTrigger>
+            </TabsList>
+          </Tabs>
+        )}
+
+        {agentInvite ? (
+          <AgentInviteReady invite={agentInvite} workspace={w.workspace.name} />
+        ) : who === 'agent' && !made ? (
+          <div className="space-y-5 py-2">
+            <div className="space-y-2">
+              <Label htmlFor="invite-agent-name">Agent name</Label>
+              <Input
+                id="invite-agent-name"
+                value={agentName}
+                maxLength={60}
+                placeholder="Grok"
+                onChange={(e) => setAgentName(e.target.value)}
+              />
+              <p className="text-xs text-muted-foreground">How it shows up in chat, issues and docs.</p>
+            </div>
+            <PermsEditor idPrefix="invite-agent" value={perms} onChange={setPerms} />
+            <p className="text-xs text-muted-foreground">
+              The access applies across the workspace. It never sees your private agent history. Revoke it any time in
+              Settings → Devices.
+            </p>
+          </div>
+        ) : made ? (
           <div className="space-y-4 py-2">
             <div className="rounded-xl border bg-muted/50 py-6 text-center font-mono text-4xl font-semibold tracking-[0.2em]" aria-label={`Room code ${made.split('').join(' ')}`}>
               {made}
@@ -151,7 +210,14 @@ export function InviteDialog({
         )}
 
         <DialogFooter>
-          {made ? (
+          {agentInvite ? (
+            <Button onClick={() => onOpenChange(false)}>Done</Button>
+          ) : who === 'agent' && !made ? (
+            <>
+              <Button variant="ghost" onClick={() => onOpenChange(false)}>Cancel</Button>
+              <Button onClick={() => void inviteAgent()} disabled={busy}>{busy ? 'Making…' : 'Make agent invite'}</Button>
+            </>
+          ) : made ? (
             <>
               <Button variant="ghost" onClick={reset}>Make another</Button>
               <Button onClick={() => onOpenChange(false)}>Done</Button>
@@ -165,5 +231,59 @@ export function InviteDialog({
         </DialogFooter>
       </DialogContent>
     </Dialog>
+  );
+}
+
+/** What to paste to the agent, and whether it has connected yet. */
+function AgentInviteReady({
+  invite,
+  workspace,
+}: {
+  invite: { pairingId: Id<'pairings'>; code: string; name: string };
+  workspace: string;
+}) {
+  const status = useQuery(api.keys.pairing, { pairingId: invite.pairingId });
+  const [copied, setCopied] = useState(false);
+  const origin = window.location.origin;
+  const device = invite.name.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'agent';
+  const message = [
+    `You're invited to the Atlas workspace "${workspace}" as the agent "${invite.name}". No sign-in or account is needed.`,
+    '',
+    '1. Get your key (one-time code, valid for 15 minutes):',
+    `   POST ${origin}/api/pair`,
+    '   Content-Type: application/json',
+    `   {"code":"${invite.code}","device":"${device}"}`,
+    `   If you only have a browser, open ${origin}/agent/join.html#${invite.code} and press "Get my key".`,
+    '',
+    `2. The reply has your key and how to connect: the MCP server ${origin}/api/mcp with the header`,
+    '   "Authorization: Bearer <key>", or the HTTP API. Keep the key secret.',
+    '',
+    `3. Start with checkin, as "${invite.name}".`,
+  ].join('\n');
+  const state = status?.state ?? 'waiting';
+  return (
+    <div className="min-w-0 space-y-3 py-2">
+      <pre className="max-h-64 w-full min-w-0 overflow-auto rounded-lg border bg-muted/50 p-3 text-xs break-all whitespace-pre-wrap">
+        {message}
+      </pre>
+      <Button
+        variant="outline"
+        className="w-full"
+        onClick={async () => {
+          await navigator.clipboard.writeText(message);
+          setCopied(true);
+          setTimeout(() => setCopied(false), 1500);
+        }}
+      >
+        {copied ? <Check /> : <Copy />} {copied ? 'Copied' : 'Copy message for the agent'}
+      </Button>
+      <p className="text-center text-xs text-muted-foreground" aria-live="polite">
+        {state === 'connected'
+          ? `${invite.name} has its key. It appears in Agents once it checks in.`
+          : state === 'expired'
+            ? 'This code expired unused. Make another.'
+            : 'Waiting for the agent to use the code…'}
+      </p>
+    </div>
   );
 }

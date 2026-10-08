@@ -277,6 +277,8 @@ export default defineSchema({
     supersededBy: v.optional(v.id('docs')),
     revision: v.optional(v.number()),
     blocks: v.optional(v.any()),
+    // The page's typeface for everyone who reads it; unset is Atlas's default.
+    font: v.optional(v.union(v.literal('sans'), v.literal('serif'))),
   })
     .index('by_workspaceId', ['workspaceId'])
     .index('by_workspaceId_and_title', ['workspaceId', 'title'])
@@ -516,6 +518,9 @@ export default defineSchema({
     // Someone pressed Update for this device. Here because the runner's live query already reads
     // its key, so the press reaches it at no extra cost (agentLive.runnerWatch).
     updateRequestedAt: v.optional(v.number()),
+    // An agent invited from outside (a hosted bot), not one of the owner's own devices: it
+    // never reads the owner's private history.
+    invited: v.optional(v.boolean()),
   })
     .index('by_tokenHash', ['tokenHash'])
     .index('by_workspaceId', ['workspaceId']),
@@ -538,6 +543,7 @@ export default defineSchema({
     expiresAt: v.number(),
     createdBy: v.id('members'),
     keyId: v.optional(v.id('apiKeys')), // set once redeemed
+    invited: v.optional(v.boolean()), // an invited agent rather than one of the owner's devices
     device: v.optional(v.string()),
     found: v.optional(v.array(v.object({ name: v.string(), ready: v.boolean(), note: v.optional(v.string()) }))),
   }).index('by_codeHash', ['codeHash']),

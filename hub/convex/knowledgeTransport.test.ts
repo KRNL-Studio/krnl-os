@@ -516,3 +516,25 @@ test('exports include owned attachment metadata and canonicalize only recognized
   }
   expect((await t.run((ctx) => ctx.db.get('apiKeys', keyId)))!.revoked).toBe(false);
 });
+
+test('a heading that repeats the page title is not written twice, and a page keeps its chosen font', async () => {
+  const { call, owner } = await world();
+  const { withoutTitleHeading } = await import('./knowledgeTransport');
+  expect(withoutTitleHeading('# Launch plan\n\nBody', 'Launch plan')).toBe('Body');
+  expect(withoutTitleHeading('# Launch notes\n\nBody', 'Launch plan')).toBe('# Launch notes\n\nBody');
+  const created = await call('doc_write', {
+    create: true,
+    title: 'Launch plan',
+    project: 'Knowledge',
+    markdown: '# Launch plan\n\nWe ship in March.\n\n# Risks\n\nNone yet.',
+  });
+  const page = (await call('doc_read', { id: created.result.id })).result;
+  expect(page.markdown).toBe('We ship in March.\n\n# Risks\n\nNone yet.\n');
+  await call('doc_write', { id: page.id, mode: 'append', markdown: '# Launch plan\n\nAppended section' });
+  expect((await call('doc_read', { id: page.id })).result.markdown).toContain('# Launch plan\n\nAppended section');
+  await owner.mutation(api.docs.update, { docId: page.id, font: 'serif' });
+  const stored = await owner.query(api.docs.get, { docId: page.id });
+  expect(stored?.doc).toMatchObject({ font: 'serif', revision: page.revision + 1 });
+  await owner.mutation(api.docs.update, { docId: page.id, font: 'default' });
+  expect((await owner.query(api.docs.get, { docId: page.id }))?.doc.font).toBeUndefined();
+});

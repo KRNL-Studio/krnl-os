@@ -89,13 +89,30 @@ test('private binary round-trip works across small chunks and finalization is id
   expect(file).toMatchObject({ name: 'private.pdf', size: bytes.length, contentType: 'application/pdf' });
   const same = await finish(session); expect(same.status).toBe(200); expect(await same.json()).toMatchObject({ storageId: file.storageId });
   const response = await download(file.url); expect(response.status).toBe(200);
-  expect(response.headers.get('cache-control')).toBe('private, no-store');
+  // Cacheable by this browser only, and never past the link's own expiry.
+  const maxAge = Number(/^private, max-age=(\d+)$/.exec(response.headers.get('cache-control') ?? '')?.[1]);
+  expect(maxAge).toBeGreaterThan(0);
+  expect(maxAge).toBeLessThanOrEqual(600);
   expect(response.headers.get('content-disposition')).toContain('attachment');
   expect(response.headers.get('x-content-type-options')).toBe('nosniff');
   expect(Buffer.from(await response.arrayBuffer())).toEqual(bytes);
   const rows = await sql.unsafe(`select count(*)::int as count from ${schema}.file_upload_chunks`);
   expect(rows[0].count).toBe(0);
 }, 60_000);
+
+test('one reader gets the same file link within a window, so the browser can reuse it', async () => {
+  const { file } = await uploaded();
+  const again = await download(file.url);
+  expect(again.status).toBe(200);
+  const storage = fileStorage(sql, schema, secret);
+  const path = pathOf(file.url);
+  const context = { identity: null, credential: { tokenHash: 'h', agent: 'a' } };
+  const first = storage.publicUrl(path, file.storageId, context);
+  expect(storage.publicUrl(path, file.storageId, context)).toBe(first);
+  const exp = JSON.parse(Buffer.from(new URL(first).searchParams.get('token')!.split('.')[0], 'base64url').toString()).exp;
+  expect(exp % (5 * 60_000)).toBe(0);
+  expect(exp - Date.now()).toBeGreaterThan(DOWNLOAD_TTL_MS - 1000);
+});
 
 test('unsigned URLs, token alteration, expired links and links for another path fail closed', async () => {
   const { file } = await uploaded(); const url = new URL(file.url);
@@ -107,7 +124,7 @@ test('unsigned URLs, token alteration, expired links and links for another path 
   const expired = Buffer.from(JSON.stringify(signed)).toString('base64url');
   url.searchParams.set('token', `${expired}.${createHmac('sha256', secret).update(`download:${expired}`).digest('base64url')}`);
   expect((await download(url.toString())).status).toBe(403);
-  signed.exp = Date.now() + DOWNLOAD_TTL_MS * 2;
+  signed.exp = Date.now() + DOWNLOAD_TTL_MS * 3;
   const future = Buffer.from(JSON.stringify(signed)).toString('base64url');
   url.searchParams.set('token', `${future}.${createHmac('sha256', secret).update(`download:${future}`).digest('base64url')}`);
   expect((await download(url.toString())).status).toBe(403);

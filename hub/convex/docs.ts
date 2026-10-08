@@ -177,9 +177,10 @@ export const update = mutation({
     title: v.optional(v.string()),
     icon: v.optional(v.union(v.string(), v.null())),
     archived: v.optional(v.boolean()),
+    font: v.optional(v.union(v.literal('default'), v.literal('sans'), v.literal('serif'))),
   },
   returns: v.null(),
-  handler: async (ctx, { docId, title, icon, archived }) => {
+  handler: async (ctx, { docId, title, icon, archived, font }) => {
     const { doc, me } = await editable(ctx, docId);
     const patch: Partial<Doc<'docs'>> = { updatedAt: Date.now(), updatedBy: me._id };
     if (title !== undefined) {
@@ -196,6 +197,8 @@ export const update = mutation({
     }
     if (icon !== undefined) patch.icon = icon ?? undefined;
     if (archived !== undefined) patch.archived = archived;
+    // Presentation only: no revision, and review status stands.
+    if (font !== undefined) patch.font = font === 'default' ? undefined : font;
     await ctx.db.patch('docs', docId, patch);
     return null;
   },

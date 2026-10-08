@@ -55,6 +55,14 @@ function explicitCreation(a: Args) {
   if (!text(a, 'title', 200)?.trim()) fail('bad_request', 'A title is required for a new document');
   return true;
 }
+/** The page title is shown above the content, so a leading "# Title" line would repeat it. */
+export function withoutTitleHeading(markdown: string, title: string | undefined): string {
+  if (!title?.trim()) return markdown;
+  const match = /^\s*#[ \t]+(.+?)[ \t#]*(?:\r?\n|$)/.exec(markdown);
+  return match && match[1].trim().toLowerCase() === title.trim().toLowerCase()
+    ? markdown.slice(match[0].length).replace(/^\s*\n/, '')
+    : markdown;
+}
 function input(a: Args): { markdown?: string; blocks?: unknown[] } {
   const markdown = text(a, 'markdown', 900_000);
   if (a.blocks !== undefined && !Array.isArray(a.blocks)) fail('bad_request', 'blocks must be an array');
@@ -297,6 +305,9 @@ export const call = internalAction({
             ? { blocks: c.historic!.blocks as unknown[] }
             : { markdown: c.historic!.markdown }
           : input(a);
+      // Not for append: there the heading starts a new section, wherever it lands.
+      if (req.action === 'doc_write' && content.markdown !== undefined && (!c.doc || mode === 'replace'))
+        content.markdown = withoutTitleHeading(content.markdown, c.doc?.title ?? text(a, 'title', 200));
       if (!c.doc) {
         const prepared = await ctx.runAction(internal.docsNode.prepareDocument, content);
         const made = await ctx.runMutation(internal.knowledgeTransport.createWrite, { ...req, content: prepared.content });
@@ -329,6 +340,7 @@ export const call = internalAction({
           sourceHash,
           title,
           ...input(a),
+          ...(typeof a.markdown === 'string' ? { markdown: withoutTitleHeading(a.markdown, title) } : {}),
           sourceUrl: text(a, 'sourceUrl', 4000),
           expectedRevision: version(a, 'expectedRevision'),
           baseVersion: version(a, 'baseVersion'),

@@ -1,7 +1,7 @@
 import { v } from 'convex/values';
 import { RateLimiter, MINUTE } from '@convex-dev/rate-limiter';
 import { components } from './_generated/api';
-import { internalMutation, mutation, query } from './_generated/server';
+import { internalMutation, internalQuery, mutation, query } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import { perms as permsV } from './schema';
 import { ALL_EDIT, fail, isAdmin, requireMember } from './lib/access';
@@ -31,9 +31,9 @@ const PAIR_TTL = 15 * MINUTE;
 /** Start connecting a device: a one-time code for the setup command. The
  *  device trades it for a key, so no key is ever copied by hand. */
 export const startPairing = mutation({
-  args: { workspaceId: v.id('workspaces'), label: v.string(), perms: v.optional(permsV) },
+  args: { workspaceId: v.id('workspaces'), label: v.string(), perms: v.optional(permsV), invited: v.optional(v.boolean()) },
   returns: v.object({ pairingId: v.id('pairings'), code: v.string() }),
-  handler: async (ctx, { workspaceId, label, perms }) => {
+  handler: async (ctx, { workspaceId, label, perms, invited }) => {
     const me = await requireMember(ctx, workspaceId);
     if (!isAdmin(me)) fail('forbidden', 'Only an owner or admin can connect devices');
     const name = label.trim().slice(0, 60);
@@ -48,6 +48,7 @@ export const startPairing = mutation({
       codeHash: await sha256(code),
       expiresAt: Date.now() + PAIR_TTL,
       createdBy: me._id,
+      ...(invited ? { invited: true } : {}),
     });
     return { pairingId, code };
   },
@@ -81,14 +82,17 @@ export const redeemPairing = internalMutation({
     device: v.string(),
     found: v.array(v.object({ name: v.string(), ready: v.boolean(), note: v.optional(v.string()) })),
   },
-  returns: v.union(v.object({ ok: v.literal(true), key: v.string(), workspace: v.string() }), v.object({ ok: v.literal(false), error: v.string() })),
+  returns: v.union(
+    v.object({ ok: v.literal(true), key: v.string(), workspace: v.string(), label: v.string(), invited: v.boolean() }),
+    v.object({ ok: v.literal(false), error: v.string() }),
+  ),
   handler: async (ctx, { code, device, found }) => {
     // Returned, not thrown, so the rate-limit count sticks.
     const limit = await limiter.limit(ctx, 'redeemPairing');
     if (!limit.ok) return { ok: false as const, error: 'Too many tries; wait a minute' };
     const codeHash = await sha256(code.trim().toUpperCase());
     const p = await ctx.db.query('pairings').withIndex('by_codeHash', (q) => q.eq('codeHash', codeHash)).unique();
-    if (!p || p.keyId || p.expiresAt < Date.now()) return { ok: false as const, error: 'That code is used or expired. Make a new one in Atlas: Agents → Connect a device.' };
+    if (!p || p.keyId || p.expiresAt < Date.now()) return { ok: false as const, error: 'That code is used or expired. Ask for a new one: in Atlas, Invite people or agents → An agent (or Agents → Connect a device).' };
     const key = newKey();
     const keyId = await ctx.db.insert('apiKeys', {
       workspaceId: p.workspaceId,
@@ -98,6 +102,7 @@ export const redeemPairing = internalMutation({
       perms: p.perms,
       createdBy: p.createdBy,
       revoked: false,
+      ...(p.invited ? { invited: true } : {}),
     });
     await ctx.db.patch('pairings', p._id, { keyId, device: device.slice(0, 60), found: found.slice(0, 10) });
     // Setting a device up again takes over its agents, and the named agents
@@ -111,7 +116,7 @@ export const redeemPairing = internalMutation({
       await ctx.db.patch('members', m._id, { agent: { ...m.agent!, keyId } });
     }
     const workspace = await ctx.db.get('workspaces', p.workspaceId);
-    return { ok: true as const, key, workspace: workspace?.name ?? 'Atlas' };
+    return { ok: true as const, key, workspace: workspace?.name ?? 'Atlas', label: p.label, invited: !!p.invited };
   },
 });
 
@@ -191,3 +196,13 @@ export async function keyFor(ctx: QueryCtx | MutationCtx, tokenHash: string) {
   const k = await ctx.db.query('apiKeys').withIndex('by_tokenHash', (q) => q.eq('tokenHash', tokenHash)).unique();
   return k && !k.revoked ? k : null;
 }
+
+/** A live agent key, for the remote MCP endpoint: the agent it speaks as by default. */
+export const agentKey = internalQuery({
+  args: { tokenHash: v.string() },
+  returns: v.union(v.null(), v.object({ label: v.string() })),
+  handler: async (ctx, { tokenHash }) => {
+    const key = await ctx.db.query('apiKeys').withIndex('by_tokenHash', (q) => q.eq('tokenHash', tokenHash)).unique();
+    return key && !key.revoked ? { label: key.label } : null;
+  },
+});

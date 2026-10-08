@@ -69,10 +69,15 @@ async function checkSite() {
     bundle += js.body;
   }
   // The app boots from its own chunk (the entry only renders the landing page for signed-out visitors).
+  // Read it and the chunks it imports: the bundler decides which shared chunk holds the client.
   for (const m of bundle.matchAll(/boot-[\w-]+\.js/g)) {
     const js = await get(`/assets/${m[0]}`);
     check(js.status === 200 && /javascript/.test(js.type), `/assets/${m[0]} loads as JavaScript`);
     bundle += js.body;
+    for (const dep of new Set([...js.body.matchAll(/(?:from|import)\s*"\.\/([\w-]+\.js)"/g)].map((d) => d[1]))) {
+      const chunk = await get(`/assets/${dep}`);
+      if (chunk.status === 200) bundle += chunk.body;
+    }
     break;
   }
   check(/https:\/\/[a-z0-9-]+\.supabase\.co/.test(bundle), 'the bundle was built with a Realtime address (VITE_SUPABASE_URL)');

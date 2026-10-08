@@ -116,6 +116,7 @@ async function refuse(ctx: QueryCtx, c: Caller, action: string) {
   if (c.run && RUNNER_ACTIONS.has(action)) fail('forbidden', "Only the device's runner can do that");
   if (!HISTORY_ACTIONS.has(action)) return;
   if (c.run) fail('forbidden', 'History is private to the device owner; runs cannot read it');
+  if (c.key.invited) fail('forbidden', "History is private to the owner's own devices; invited agents cannot read it");
   if ((await foreignStarters(ctx, c.key)).length) fail('forbidden', HISTORY_CLOSED);
 }
 
@@ -1278,22 +1279,27 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   /** What is on a board, as text: cards with their words, and the arrows. Includes edits since the last save. */
   async board_read(ctx, me, a) {
     const b = await boardFor(ctx, me, a, 'view');
-    type C = { id: string; components: { kind: string; text?: string; items?: string[] }[] };
-    let board: { cards: C[]; arrows: { from: { cardId: string }; to: { cardId: string } }[] } = { cards: [], arrows: [] };
-    try { board = JSON.parse(b.board); } catch { /* empty */ }
-    const later = await ctx.db.query('boardOps').withIndex('by_boardId', (q) => q.eq('boardId', b._id).gt('_creationTime', b.snapshotAt)).take(500);
-    for (const o of later) {
-      const op = JSON.parse(o.op) as { type: string; card?: C; arrow?: { from: { cardId: string }; to: { cardId: string } } };
-      if (op.type === 'createCard' && op.card) board.cards.push(op.card);
-      if (op.type === 'createArrow' && op.arrow) board.arrows.push(op.arrow);
-    }
-    const words = (c: C) => c.components.map((k) => k.text ?? (k.items ?? []).map((x) => '• ' + x).join('\n')).filter(Boolean).join('\n');
+    type K = { kind: string; text?: string; title?: string; items?: string[]; done?: boolean[]; url?: string };
+    type C = { id: string; components?: K[]; children?: C[] };
+    type A = { from: { cardId: string }; to: { cardId: string } };
+    const later = await ctx.db.query('boardOps').withIndex('by_boardId', (q) => q.eq('boardId', b._id).gt('_creationTime', b.snapshotAt)).take(1001);
+    if (later.length > 1000) fail('bad_request', 'This board has too many unsaved changes to read; open it in Atlas to save it');
+    const { replayBoard } = await import('./lib/knowledge');
+    // Every change since the last save: edits, deletions and moves, not only additions.
+    const board = replayBoard(b.board, later.map((o) => o.op)) as { cards?: C[]; arrows?: A[] };
+    const words = (c: C) => (c.components ?? []).map((k) => {
+      if (k.kind === 'checklist') return (k.items ?? []).map((x, i) => `[${k.done?.[i] ? 'x' : ' '}] ${x}`).join('\n');
+      if (k.items) return k.items.map((x) => '• ' + x).join('\n');
+      return k.text ?? k.title ?? (k.url ? `Link: ${k.url}` : '');
+    }).filter(Boolean).join('\n');
+    const all: C[] = [];
+    const walk = (list: C[] = []) => { for (const c of list) { all.push(c); walk(c.children); } };
+    walk(board.cards);
     return {
       id: b._id,
       name: b.name,
-      cards: board.cards.map((c) => ({ id: c.id, text: words(c) })),
-      arrows: board.arrows.map((x) => `${x.from.cardId} → ${x.to.cardId}`),
-      note: later.length ? `${later.length} change(s) since the last save are included as cards and arrows only.` : undefined,
+      cards: all.map((c) => ({ id: c.id, text: words(c) })),
+      arrows: (board.arrows ?? []).map((x) => `${x.from.cardId} → ${x.to.cardId}`),
     };
   },
 

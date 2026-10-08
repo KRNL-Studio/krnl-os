@@ -422,6 +422,8 @@ kbd {
    full width inside the padding, so the usual concentric subtraction drives it
    to nothing and a rounded card ends up holding a hard-cornered picture. */
 .cmp.image img { display: block; width: 100%; border-radius: var(--r-card); }
+/* Until it loads, hold a typical screenshot's shape so the first layout is close. */
+.cmp.image img:not([width]) { aspect-ratio: auto 16 / 10; }
 
 /* ---------------------------------------------------------------- arrows */
 

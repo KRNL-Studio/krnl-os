@@ -262,3 +262,57 @@ test('remote HTTP sign-in consent reaches only the live human workspace/folder g
   );
   expect(agents).toEqual([]);
 });
+
+test('an invited agent pairs with no sign-in, then works over MCP with its key as its own agent', async () => {
+  const db = process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres';
+  vi.stubEnv('ATLAS_DATABASE_URL', db);
+  vi.stubEnv('ATLAS_TOPIC_SECRET', 'mcp-integration-test-only');
+  vi.stubEnv('ATLAS_REALTIME', 'off');
+  vi.stubEnv('ATLAS_PUBLIC_URL', ORIGIN);
+  vi.stubEnv('VERCEL', undefined);
+  expect((await handle(new Request(`${ORIGIN}/api/health`))).status).toBe(200);
+  const t = setup();
+  const owner = await signIn(t, 'AgentInviteOwner');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Agent invite workspace' });
+  await t.run(async () => null);
+  const { code } = await owner.mutation(api.keys.startPairing, {
+    workspaceId,
+    label: 'Grok',
+    perms: { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'edit', agents: 'view' },
+    invited: true,
+  });
+  // The bot trades the code for its key with one unauthenticated request: no browser, no account.
+  const paired = await post('/api/pair', { code, device: 'grok' });
+  expect(paired.status).toBe(200);
+  const { result } = await paired.json();
+  expect(result).toMatchObject({ agent: 'Grok', mcp: { url: `${ORIGIN}/api/mcp` }, api: { url: `${ORIGIN}/api/agent` } });
+  expect((await post('/api/pair', { code, device: 'grok' })).status).toBe(403);
+
+  const call = async (method: string, params: Record<string, unknown> = {}) =>
+    (
+      await post(
+        '/api/mcp',
+        { jsonrpc: '2.0', id: 1, method, params },
+        { authorization: `Bearer ${result.key}`, accept: 'application/json', 'mcp-protocol-version': '2025-06-18' },
+      )
+    ).json();
+  const init = await call('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'grok', version: '1' } });
+  expect(init.result.instructions).toContain('atlas_checkin');
+  const names = (await call('tools/list')).result.tools.map((tool: { name: string }) => tool.name);
+  expect(names).toEqual(expect.arrayContaining(['atlas_checkin', 'atlas_post', 'atlas_issue_add', 'atlas_doc_write', 'atlas_knowledge_search']));
+  for (const hidden of ['atlas_search_history', 'atlas_history_session', 'atlas_board_image']) expect(names).not.toContain(hidden);
+  const checkin = await call('tools/call', { name: 'atlas_checkin', arguments: { doing: 'Joining' } });
+  expect(checkin.result.isError).toBeUndefined();
+  const members = await owner.query(api.members.list, { workspaceId });
+  expect(members.map((row: { member: { name: string; kind: string } }) => [row.member.name, row.member.kind])).toContainEqual(['Grok', 'agent']);
+  // Its own error messages come through, and the owner's private history stays closed to it.
+  const history = await post(
+    '/api/agent',
+    { agent: 'Grok', action: 'history_search', args: { query: 'anything' } },
+    { authorization: `Bearer ${result.key}` },
+  );
+  expect((await history.json()).error.message).toMatch(/invited agents cannot read it/);
+  const denied = await call('tools/call', { name: 'atlas_issue', arguments: { id: 'NOPE-1' } });
+  expect(denied.result.isError).toBe(true);
+  expect(denied.result.content[0].text).not.toBe('Atlas denied or could not complete this request.');
+});

@@ -117,8 +117,15 @@ function deriveStops(board) {
   }
 
   const byReadingOrder = cards.map(c => c.id).sort(order);
+  /* The arrows are the talk. A loose note sits in the margin the layout keeps
+     to the left of the diagram, so reading order alone opened on it. Loose
+     cards above the whole diagram (a title, an intro) still lead; the rest
+     follow the arrows. */
+  const connected = id => (indeg.get(id) || 0) > 0 || (children.get(id) || []).length > 0;
+  const top = Math.min(...cards.filter(c => connected(c.id)).map(c => c.y));
+  const leads = id => connected(id) || byId.get(id).y + (byId.get(id)._h || 0) <= top;
   while (seen.size < cards.length) {
-    let next = byReadingOrder.find(ready);
+    let next = byReadingOrder.find(id => ready(id) && leads(id)) ?? byReadingOrder.find(ready);
     if (next == null) {
       // A cycle, or an island nothing points into from outside it. Start with
       // whatever is closest to being ready so the walk can never stall.

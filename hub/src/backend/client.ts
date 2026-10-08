@@ -185,6 +185,21 @@ export class ConvexReactClient {
     }
   }
 
+  /** Fetch a query once into the cache, so a component that subscribes soon after renders at
+   *  once. It does not subscribe: nothing refetches it until someone does. */
+  prefetch(ref: any, args: any) {
+    const e = this.entry(nameOf(ref), args ?? {});
+    if (e.loaded || e.inflight) return;
+    void this.fetchEntry(e).then(() =>
+      setTimeout(() => {
+        if (e.watchers <= 0 && !e.inflight) {
+          this.setDeps(e, []);
+          this.entries.delete(e.key);
+        }
+      }, 30_000),
+    );
+  }
+
   /** Subscribe to a query; `onChange` runs whenever its value (or error) changes. */
   subscribe(name: string, args: any, onChange: () => void): () => void {
     const e = this.entry(name, args);

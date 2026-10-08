@@ -76,6 +76,19 @@ async function runCall(root: Root, call: Call) {
 
 export type HandlerOptions = { waitUntil?: (p: Promise<unknown>) => void };
 
+/** For an agent key: the kit's whole catalog, named by the key (or X-Atlas-Agent) instead of an
+ *  `agent` argument. Not the image upload, which reads a local file, nor the owner's history. */
+let agentCatalog: McpTool[] | null = null;
+function agentTools(): McpTool[] {
+  return (agentCatalog ??= createTools()
+    .filter((tool) => tool.action !== 'board_image' && !/history/.test(tool.action))
+    .map((tool) => {
+      const properties = { ...(tool.inputSchema.properties as Record<string, unknown>) };
+      delete properties.agent;
+      return { ...tool, inputSchema: { ...tool.inputSchema, properties, required: ((tool.inputSchema.required as string[]) ?? []).filter((key) => key !== 'agent') } };
+    }));
+}
+
 /** The remote MCP catalog: the local kit's tools without its device `agent` name, plus the
  *  search/fetch pair that ChatGPT's knowledge connectors call. Built once per instance. */
 let remoteCatalog: McpTool[] | null = null;
@@ -122,11 +135,16 @@ export async function handle(req: Request, opts: HandlerOptions = {}): Promise<R
       let origin: string;
       try { origin = configuredMcpOrigin(); } catch { return json({ error: 'Remote MCP is not configured' }, 503); }
       const remote = await handleMcp(req, {
-        origin, tools: remoteTools(),
-        authenticate: async (token) => {
+        origin, tools: remoteTools(), agentTools: agentTools(),
+        authenticate: async (token, request) => {
           const tokenHash = createHash('sha256').update(token).digest('hex');
           const p = await runQuery(newRoot(null), { component: '', udfPath: 'mcpOAuth:authenticate' }, { tokenHash, resource: mcpResource() });
-          return p ? { grantId: p.grantId, memberId: p.memberId, workspaceId: p.workspaceId, scope: p.scope, tokenHash } : null;
+          if (p) return { grantId: p.grantId, memberId: p.memberId, workspaceId: p.workspaceId, scope: p.scope, tokenHash };
+          // Not an OAuth token: an agent key works too, so a bot with no browser can connect.
+          const key = await runQuery(newRoot(null), { component: '', udfPath: 'keys:agentKey' }, { tokenHash });
+          if (!key) return null;
+          const named = (request.headers.get('x-atlas-agent') ?? '').trim().slice(0, 60);
+          return { kind: 'agent' as const, token, agent: named && !/[<>\n]/.test(named) ? named : key.label, scope: 'write' as const };
         },
         oauth: async (operation, args) => {
           const root = newRoot(null);
@@ -135,6 +153,20 @@ export async function handle(req: Request, opts: HandlerOptions = {}): Promise<R
           return result;
         },
         call: async (p, action, args) => {
+          if (p.kind === 'agent') {
+            // The agent API decides everything an agent may do, with its own limits; call it as the agent would.
+            const reply = await handle(
+              new Request(`${origin}/api/agent`, {
+                method: 'POST',
+                headers: { 'authorization': `Bearer ${p.token}`, 'content-type': 'application/json' },
+                body: JSON.stringify({ agent: p.agent, action, args }),
+              }),
+              opts,
+            );
+            const body = (await reply.json().catch(() => ({}))) as { result?: unknown; error?: { message?: string } };
+            if (body.error || !reply.ok) throw new Error(body.error?.message ?? `Atlas answered ${reply.status}`);
+            return body.result;
+          }
           const root = newRoot(null);
           root.credential = { tokenHash: p.tokenHash, agent: '', mcp: true };
           try {

@@ -1,3 +1,5 @@
+import { api } from '../../convex/_generated/api';
+
 /** Start loading a heavy page's code before it is opened (on hover, focus or arrival at its list). */
 let docs = false;
 let boards = false;
@@ -21,6 +23,9 @@ export const prefetchFor: Record<string, ((path?: string) => void) | undefined> 
 
 /** Load the page a path will open, ahead of the click. Only the one page, never the lot. */
 export function prefetchRoute(path: string) {
+  // A page or board link (also inside a project) loads its editor or canvas, the slow part.
+  if (/\/docs\/[^/]+/.test(path)) return prefetchDocs();
+  if (/\/boards\/[^/]+/.test(path)) return prefetchBoards();
   const page = path.replace(/^\/w\/[^/]+\/?/, '').split('/')[0];
   if (path === '/' || page === '' || page === 'inbox') void import('@/pages/Inbox');
   else if (page === 'chat') void import('@/chat/ChatPage');
@@ -28,4 +33,24 @@ export function prefetchRoute(path: string) {
   else if (page === 'agents') void import('@/agents/AgentsPage');
   else if (page === 'settings') void import('@/pages/Settings');
   else if (page === 'p') void import('@/pages/Project');
+}
+
+type Prefetcher = { prefetch?: (ref: unknown, args: unknown) => void };
+
+/** Ask for the data a link opens as one batch, right after sign-in, rather than one
+ *  request per component as each mounts under the one before it. */
+export function prefetchData(client: unknown, path: string) {
+  const prefetch = (client as Prefetcher).prefetch?.bind(client);
+  if (!prefetch) return;
+  const ws = /^\/w\/([^/]+)/.exec(path)?.[1];
+  if (!ws) return;
+  prefetch(api.workspaces.get, { workspaceId: ws });
+  const doc = /\/docs\/([^/?#]+)/.exec(path)?.[1];
+  if (doc) {
+    prefetch(api.docs.get, { docId: doc });
+    prefetch(api.prosemirror.getSnapshot, { id: doc });
+    prefetch(api.prosemirror.latestVersion, { id: doc });
+  }
+  const board = /\/boards\/([^/?#]+)/.exec(path)?.[1];
+  if (board) prefetch(api.boards.load, { boardId: board });
 }

@@ -98,7 +98,7 @@ test('every MCP request is authenticated; invalid origins stop before authentica
   await handleMcp(post(legacy('tools/list')), deps);
   await handleMcp(post(legacy('ping')), deps);
   expect(deps.authenticate).toHaveBeenCalledTimes(2);
-  expect(deps.authenticate).toHaveBeenLastCalledWith('local-test-token');
+  expect(deps.authenticate).toHaveBeenLastCalledWith('local-test-token', expect.any(Request));
   expect(
     (await handleMcp(
       new Request('https://atlas.test/api/mcp', { headers: { authorization: 'Bearer local-test-token' } }),

@@ -176,7 +176,8 @@ function BoardPage() {
     }
     if (!pendingOwn.current.size && latestBoard.current) trySnapshot();
     // A long session: move the window forward so the subscription stays small.
-    if (ops.length > 800 && after !== null) setAfter(lastSeen.current);
+    // Every change refetches the whole window, so keep it short.
+    if (ops.length > 100 && after !== null) setAfter(lastSeen.current);
   }, [ops, ready, people, push, trySnapshot, after]);
 
   // Install before the frame can send hello; a passive effect can miss it.
@@ -367,7 +368,7 @@ function BoardPage() {
               <DropdownMenuTrigger render={<Button variant="ghost" size="icon-sm" aria-label="Board actions" />}>
                 <MoreHorizontal />
               </DropdownMenuTrigger>
-              <DropdownMenuContent align="end">
+              <DropdownMenuContent align="end" className="min-w-44">
                 <DropdownMenuItem
                   variant="destructive"
                   onClick={async () => {
