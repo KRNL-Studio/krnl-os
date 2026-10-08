@@ -83,7 +83,7 @@ try {
   expect(await page.evaluate(() => window.drawn.some((r) => r.text === 'Acme'))).toBe(true);
   expect(await page.evaluate(() => window.drawn.some((r) => r.text === '1 restricted'))).toBe(true);
   expect(await page.evaluate(() => window.drawn.some((r) => r.text.startsWith('Error: Division by zero')))).toBe(true);
-  expect(await page.locator('[role="grid"]').textContent()).not.toContain('private-id');
+  expect(await page.getByRole('treegrid').textContent()).not.toContain('private-id');
   const clickChip = async (row, kind) => {
     const chip = await page.evaluate(({ row, kind }) => window.canvasQA.chips(row).find((c) => c.kind === kind), {
       row,
@@ -105,7 +105,7 @@ try {
   await expect(page.locator('#last-edit')).toContainText('target-3');
   expect(JSON.parse(await page.locator('#last-edit').textContent()).values.rel).not.toContain('target-1');
   await page.getByRole('button', { name: 'Done', exact: true }).click();
-  const grid = page.getByRole('grid', { name: 'Database table' });
+  const grid = page.getByRole('treegrid', { name: 'Database table' });
   await grid.focus();
   await grid.press('Enter');
   await expect(page.getByRole('textbox', { name: 'Search related rows' })).toBeVisible();
@@ -116,6 +116,7 @@ try {
   await grid.press('ArrowUp');
   await grid.press('ArrowUp');
   await expect(page.locator('[data-cell="0:2"]')).toHaveText('Error: Division by zero');
+  await expect(page.locator('[data-cell="0:2"]')).toHaveAttribute('aria-invalid', 'true');
   await grid.press('ArrowDown');
   await grid.press('ArrowDown');
   await grid.press('ArrowLeft');
@@ -134,13 +135,35 @@ try {
   await expect(page.locator('#opened')).toHaveText('source-2');
   await grid.press('ArrowRight');
   await expect(page.locator('[data-cell="2:2"] .db-cell-edit')).toHaveCount(0);
+  // Keep relations/errors accessible when the same canvas renders parent context and nested rows.
+  await page.getByRole('button', { name: 'Enable hierarchy' }).click();
+  const tree = page.getByRole('treegrid');
+  await expect(page.locator('#dbcell-source-1-title').locator('..')).toHaveAttribute('aria-level', '2');
+  await expect(page.locator('#dbcell-source-0-title')).toContainText('parent context');
+  const box = await surface.boundingBox();
+  await page.mouse.click(box.x + 100, box.y + 22);
+  await expect(page.locator('[data-cell="0:0"]')).toContainText('parent context');
+  await tree.focus();
+  await tree.press('ArrowLeft');
+  await expect(page.locator('#dbcell-source-1-title')).toHaveCount(0);
+  await tree.press('ArrowRight');
+  await expect(page.locator('#dbcell-source-1-title').locator('..')).toHaveAttribute('aria-level', '2');
+  await tree.press('ArrowRight');
+  await expect(page.locator('[data-cell="0:1"]')).toContainText('1 restricted');
+  await expect(page.locator('[data-cell="0:1"] a').first()).toHaveAttribute('href', '/rows/target-0');
+  await tree.press('ArrowRight');
+  await expect(page.locator('[data-cell="0:2"]')).toHaveText('Error: Division by zero');
+  await expect(page.locator('[data-cell="0:2"]')).toHaveAttribute('aria-invalid', 'true');
+  expect(await tree.textContent()).not.toContain('private-id');
+  await clickChip(1, 'link');
+  await expect(page.locator('#location')).toHaveText('/rows/target-0');
   await page.screenshot({ path: '/tmp/atlas-relations-canvas.png' });
   await page.setViewportSize({ width: 390, height: 844 });
   await expect(surface).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   expect(errors).toEqual([]);
   console.log(
-    'Canvas integration passed: painted chips/errors, linked-row navigation, paged/searchable edits, keyboard/viewer access, read-only formulas and phone overflow.',
+    'Canvas integration passed: painted chips/errors, linked-row navigation, paged/searchable edits, keyboard/viewer access, read-only formulas, nested collapse/context with relation links/errors and phone overflow.',
   );
 } finally {
   await browser?.close();

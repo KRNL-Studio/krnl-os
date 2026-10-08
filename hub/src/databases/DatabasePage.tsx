@@ -14,6 +14,8 @@ import { errorText } from '@/lib/errors';
 import { ViewControls } from './ViewControls';
 import { PropertyEditor } from './PropertyEditor';
 import { ImportExport } from './ImportExport';
+import { TemplateMenu } from './Templates';
+import { Forms, WatchDatabase } from './Forms';
 import { TableGrid } from './TableGrid';
 import { OtherViews } from './Views';
 import { calendarDays } from '../../shared/databaseViews';
@@ -291,6 +293,7 @@ function DatabaseView({ data, view }: { data: Data; view: Doc<'databaseViews'> }
       sorts: config.sorts,
       groupBy: config.groupBy,
       totals: config.totals,
+      nested: view.type === 'table' || view.type === 'list',
       ...(search ? { search } : {}),
       ...(view.type === 'calendar' && dateProperty
         ? { dateRange: { propertyId: dateProperty.id, start: days[0], end: days[days.length - 1] } }
@@ -355,6 +358,7 @@ function DatabaseView({ data, view }: { data: Data; view: Doc<'databaseViews'> }
           search={search}
           setSearch={setSearch}
         />
+        <WatchDatabase databaseId={databaseId} />
         {data.canEdit && (
           <>
             <PropertyEditor
@@ -362,19 +366,8 @@ function DatabaseView({ data, view }: { data: Data; view: Doc<'databaseViews'> }
               properties={data.database.properties}
               conversion={data.database.conversion}
             />
-            <Button
-              size="sm"
-              onClick={async () => {
-                try {
-                  const result = await add({ databaseId, rows: [{}] });
-                  setLastBatch(result.batchId);
-                } catch (e) {
-                  toast.error(errorText(e));
-                }
-              }}
-            >
-              + Row
-            </Button>
+            <TemplateMenu database={data.database} added={setLastBatch} />
+            <Forms database={data.database} />
             {lastBatch && (
               <Button
                 size="sm"
@@ -427,6 +420,7 @@ function DatabaseView({ data, view }: { data: Data; view: Doc<'databaseViews'> }
             {rows.metadata ? (
               view.type === 'table' ? (
                 <TableGrid
+                  databaseId={databaseId}
                   offset={rows.offset}
                   rows={rows.rows}
                   properties={visible}
@@ -458,6 +452,7 @@ function DatabaseView({ data, view }: { data: Data; view: Doc<'databaseViews'> }
                     editable={data.canEdit && !data.database.conversion}
                     request={request}
                     databaseId={databaseId}
+                    add={(values) => { void add({ databaseId, rows: [values] }).then((r) => setLastBatch(r.batchId), (e) => toast.error(errorText(e))); }}
                     anchor={anchor}
                     setAnchor={setAnchor}
                     change={change}

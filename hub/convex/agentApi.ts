@@ -635,7 +635,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const folder = await folderFor(access(ctx, me), project, knowledgeText(a, 'folder', 200));
     return databaseAction(ctx, me, 'db_create', { ...a, projectId: project?._id, folderId: folder?._id });
   },
-  ...Object.fromEntries(['db_schema', 'db_query', 'db_rows_add', 'db_rows_update', 'db_row_page', 'db_property_add'].map((action) => [action, async (ctx: Ctx, me: Doc<'members'>, a: Args) => {
+  ...Object.fromEntries(['db_templates', 'db_forms', 'db_schema', 'db_query', 'db_rows_add', 'db_rows_update', 'db_row_page', 'db_property_add'].map((action) => [action, async (ctx: Ctx, me: Doc<'members'>, a: Args) => {
     const { databaseAction } = await import('./databaseAgent');
     return databaseAction(ctx, me, action, a);
   }])),
@@ -1524,14 +1524,14 @@ export async function feedMessages(ctx: QueryCtx, me: Doc<'members'>, a: { proje
   return (await ACTIONS.messages(ctx as unknown as Ctx, me, { project: a.project, since: String(a.since), limit: a.limit, max_text: a.maxText })) as Awaited<ReturnType<typeof messageOut>>[];
 }
 
-export const READ_ACTIONS = new Set(['messages', 'thread', 'issues', 'issue', 'projects', 'members', 'docs', 'doc_read', 'history_search', 'history_session', 'runs', 'boards', 'board_read', 'folders', 'knowledge_search', 'knowledge_fetch', 'docs_page', 'doc_details', 'doc_revisions', 'file_read', 'db_list', 'db_schema', 'db_query', 'db_row_page']);
+export const READ_ACTIONS = new Set(['messages', 'thread', 'issues', 'issue', 'projects', 'members', 'docs', 'doc_read', 'history_search', 'history_session', 'runs', 'boards', 'board_read', 'folders', 'knowledge_search', 'knowledge_fetch', 'docs_page', 'doc_details', 'doc_revisions', 'file_read', 'db_list', 'db_templates', 'db_forms', 'db_schema', 'db_query', 'db_row_page']);
 
 // Remote OAuth calls carry the current human's grants. They never create a device/agent,
 // access private history, drive a runner, or obtain human review authority from MCP.
 export function databasePageWrite(action: string, args: unknown) {
   return action === 'db_row_page' && !!args && typeof args === 'object' && ('markdown' in args || 'blocks' in args);
 }
-const REMOTE_READ_ACTIONS = new Set(['knowledge_search', 'knowledge_fetch', 'docs_page', 'docs', 'doc_details', 'doc_revisions', 'file_read', 'projects', 'folders', 'issues', 'issue', 'boards', 'board_read', 'db_list', 'db_schema', 'db_query', 'db_row_page']);
+const REMOTE_READ_ACTIONS = new Set(['knowledge_search', 'knowledge_fetch', 'docs_page', 'docs', 'doc_details', 'doc_revisions', 'file_read', 'projects', 'folders', 'issues', 'issue', 'boards', 'board_read', 'db_list', 'db_templates', 'db_forms', 'db_schema', 'db_query', 'db_row_page']);
 const REMOTE_WRITE_ACTIONS = new Set(['doc_metadata', 'doc_move', 'db_create', 'db_property_add', 'db_rows_add', 'db_rows_update', 'db_row_page']);
 async function remoteMember(ctx: QueryCtx | MutationCtx, tokenHash: string, action: string, args: Args, edit: boolean) {
   const { principalFor } = await import('./mcpOAuth');

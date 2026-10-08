@@ -372,8 +372,19 @@ export class ConvexReactClient {
       [...groups.values()].map(async (pages) => {
         const first = pages[0];
         const { cursor: _cursor, limit: _limit, ...request } = requestOf(first);
-        for (let start = 0; start < rowIds.length; start += 500) {
-          const ids = rowIds.slice(start, start + 500);
+        const dirty = new Set(rowIds);
+        const refresh = new Set(rowIds);
+        if (request.nested) {
+          // A parent's values also determine its loaded descendants' sort keys and context.
+          for (const e of pages) {
+            const value = (e.name === 'databases:open' ? e.value?.initial : e.value) as ViewResult | undefined;
+            for (const row of value?.rows ?? [])
+              if (row.ancestors?.some((id) => dirty.has(id))) refresh.add(row._id);
+          }
+        }
+        const changed = [...refresh];
+        for (let start = 0; start < changed.length; start += 500) {
+          const ids = changed.slice(start, start + 500);
           const result = await this.call('query', 'databases:changedRows', {
             databaseId: first.args.databaseId,
             request,
@@ -403,7 +414,7 @@ export class ConvexReactClient {
                 );
               }),
             ].sort((a, b) => compareKeys(rowKeys(a, request), rowKeys(b, request), request));
-            const patched = {
+            let patched = {
               ...value,
               rows: rows.slice(0, pageRequest.limit ?? 100),
               cursor:
@@ -414,6 +425,23 @@ export class ConvexReactClient {
               groups: delta.groups,
               aggregates: delta.aggregates,
             };
+            if (request.nested) {
+              const matches = value.rows.filter((r) => !r.contextOnly && !ids.includes(r._id));
+              const oldMatches = value.rows.filter((r) => !r.contextOnly);
+              const upperRow = oldMatches[oldMatches.length - 1];
+              const upperKeys = value.cursor && upperRow ? rowKeys(upperRow, request) : null;
+              for (const row of delta.rows) if (!row.contextOnly) {
+                const keys = rowKeys(row, request);
+                if ((!lower || compareKeys(keys, lower, request) > 0) && (!upperKeys || compareKeys(keys, upperKeys, request) <= 0)) matches.push(row);
+              }
+              const unique = [...new Map(matches.map((r) => [r._id, r])).values()].sort((a, b) => compareKeys(rowKeys(a, request), rowKeys(b, request), request));
+              const selected = unique.slice(0, pageRequest.limit ?? 100);
+              const needed = new Set(selected.flatMap((r) => r.ancestors ?? []));
+              const selectedIds = new Set(selected.map((r) => r._id));
+              const available = new Map([...value.rows, ...delta.rows].map((r) => [r._id, r]));
+              const context = [...needed].filter((id) => !selectedIds.has(id)).flatMap((id) => { const row = available.get(id); return row ? [{ ...row, contextOnly: true }] : []; });
+              patched = { ...patched, rows: [...selected, ...context].sort((a, b) => compareKeys(rowKeys(a, request), rowKeys(b, request), request)), cursor: unique.length > (pageRequest.limit ?? 100) && delta.fingerprint ? encodeCursor(delta.fingerprint, rowKeys(selected[selected.length-1], request)) : value.cursor };
+            }
             e.value =
               e.name === 'databases:open'
                 ? { ...e.value, database: { ...e.value.database, ...delta.databaseState }, initial: patched }

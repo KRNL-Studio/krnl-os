@@ -49,14 +49,12 @@ export function useRows(databaseId: Id<'databases'>, request: ViewRequest, initi
   const loadPrevious = useCallback(() => {
     setPages((ps) => (ps[0] > 0 ? [ps[0] - 1, ...ps].slice(0, 10) : ps));
   }, []);
-  const seen = new Set<string>();
-  const rows = shown
-    .flatMap((p) => p?.rows ?? [])
-    .filter((row) => {
-      if (seen.has(row._id)) return false;
-      seen.add(row._id);
-      return true;
-    });
+  const byId = new Map<string, ViewResult['rows'][number]>();
+  for (const row of shown.flatMap((p) => p?.rows ?? [])) {
+    const old = byId.get(row._id);
+    if (!old || old.contextOnly && !row.contextOnly) byId.set(row._id, row);
+  }
+  const rows = [...byId.values()];
   void revision;
   return {
     rows,

@@ -23,7 +23,13 @@ beforeAll(async () => {
 });
 
 const rpc = (calls: unknown[], headers: Record<string, string> = {}) =>
-  handle(new Request('https://atlas.test/api/rpc', { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: JSON.stringify({ calls }) }));
+  handle(
+    new Request('https://atlas.test/api/rpc', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...headers },
+      body: JSON.stringify({ calls }),
+    }),
+  );
 
 test('public functions answer, internal ones are hidden, and calls batch', async () => {
   const res = await rpc([
@@ -32,7 +38,9 @@ test('public functions answer, internal ones are hidden, and calls batch', async
     { kind: 'mutation', path: 'users:me', args: {} },
   ]);
   expect(res.status).toBe(200);
-  const { results } = (await res.json()) as { results: { status: string; value?: unknown; errorMessage?: string; deps?: unknown[] }[] };
+  const { results } = (await res.json()) as {
+    results: { status: string; value?: unknown; errorMessage?: string; deps?: unknown[] }[];
+  };
   expect(results[0]).toMatchObject({ status: 'success', value: null });
   expect(results[0].deps).toBeDefined();
   expect(results[1]).toMatchObject({ status: 'error' });
@@ -55,7 +63,9 @@ test('the agent API routes run unchanged', async () => {
   const res = await handle(new Request('https://atlas.test/api/agent', { method: 'POST', body: '{}' }));
   expect(res.status).toBe(401);
   expect(await res.json()).toMatchObject({ error: { code: 'unauthorized' } });
-  const viaRewrite = await handle(new Request('https://atlas.test/api/handler?__path=agent', { method: 'POST', body: '{}' }));
+  const viaRewrite = await handle(
+    new Request('https://atlas.test/api/handler?__path=agent', { method: 'POST', body: '{}' }),
+  );
   expect(viaRewrite.status).toBe(401);
 });
 
@@ -64,7 +74,13 @@ test('legacy files upload through a signed URL and stay private until associated
   const sql = postgres(DB, { max: 1 });
   const url = await fileStorage(sql, 'atlas', 'handler-test-secret').uploadUrl();
   const path = new URL(url);
-  const up = await handle(new Request(`https://atlas.test${path.pathname}${path.search}`, { method: 'POST', headers: { 'content-type': 'image/png' }, body: new Uint8Array([1, 2, 3]) }));
+  const up = await handle(
+    new Request(`https://atlas.test${path.pathname}${path.search}`, {
+      method: 'POST',
+      headers: { 'content-type': 'image/png' },
+      body: new Uint8Array([1, 2, 3]),
+    }),
+  );
   expect(up.status).toBe(200);
   const { storageId } = (await up.json()) as { storageId: string };
   const { tableNumberOf } = await import('./engine/ids');
@@ -74,18 +90,33 @@ test('legacy files upload through a signed URL and stay private until associated
   const unsigned = await handle(new Request(`https://atlas.test/api/storage/${rawPath}`));
   expect(unsigned.status).toBe(403);
   expect(unsigned.headers.get('cache-control')).toBe('private, no-store');
-  const signedAnonymous = fileStorage(sql, 'atlas', 'handler-test-secret').publicUrl(rawPath, storageId, { identity: null });
+  const signedAnonymous = fileStorage(sql, 'atlas', 'handler-test-secret').publicUrl(rawPath, storageId, {
+    identity: null,
+  });
   expect((await handle(new Request(signedAnonymous))).status).toBe(403);
   await sql.end();
-  const forged = await handle(new Request('https://atlas.test/api/storage/upload?exp=9999999999999&sig=nope', { method: 'POST', body: 'x' }));
+  const forged = await handle(
+    new Request('https://atlas.test/api/storage/upload?exp=9999999999999&sig=nope', { method: 'POST', body: 'x' }),
+  );
   expect(forged.status).toBe(403);
 });
 
 async function signedRpc<T>(kind: 'query' | 'mutation', path: string, args: Record<string, unknown>) {
   const waiting: Promise<unknown>[] = [];
-  const res = await handle(new Request('https://atlas.test/api/rpc', { method: 'POST', headers: { authorization: 'Bearer dev', 'content-type': 'application/json' }, body: JSON.stringify({ calls: [{ kind, path, args }] }) }), { waitUntil: p => { waiting.push(p); } });
+  const res = await handle(
+    new Request('https://atlas.test/api/rpc', {
+      method: 'POST',
+      headers: { 'authorization': 'Bearer dev', 'content-type': 'application/json' },
+      body: JSON.stringify({ calls: [{ kind, path, args }] }),
+    }),
+    {
+      waitUntil: (p) => {
+        waiting.push(p);
+      },
+    },
+  );
   expect(res.status).toBe(200);
-  const { results } = await res.json() as { results: { status: string; value: T }[] };
+  const { results } = (await res.json()) as { results: { status: string; value: T }[] };
   expect(results[0].status).toBe('success');
   await Promise.all(waiting);
   return results[0].value;
@@ -97,38 +128,84 @@ test('the actual handler uploads a 5 MB document attachment, refreshes private U
   try {
     await signedRpc('mutation', 'users:ensure', { name: 'File handler owner' });
     const workspaceId = await signedRpc<string>('mutation', 'workspaces:create', { name: 'File handler workspace' });
-    const docId = await signedRpc<string>('mutation', 'docs:create', { workspaceId, title: 'Original source attachment' });
-    const bytes = Buffer.alloc(5 * 1024 * 1024 + 17, 19); bytes[71] = 0xfe;
+    const docId = await signedRpc<string>('mutation', 'docs:create', {
+      workspaceId,
+      title: 'Original source attachment',
+    });
+    const bytes = Buffer.alloc(5 * 1024 * 1024 + 17, 19);
+    bytes[71] = 0xfe;
     const sha256 = createHash('sha256').update(bytes).digest('hex');
     const auth = { authorization: 'Bearer dev' };
-    const start = await handle(new Request('https://atlas.test/api/handler?__path=attachments/start', { method: 'POST', headers: { ...auth, 'content-type': 'application/json' }, body: JSON.stringify({ docId, name: 'original-source.pdf', contentType: 'application/pdf', size: bytes.length, sha256 }) }));
+    const start = await handle(
+      new Request('https://atlas.test/api/handler?__path=attachments/start', {
+        method: 'POST',
+        headers: { ...auth, 'content-type': 'application/json' },
+        body: JSON.stringify({
+          docId,
+          name: 'original-source.pdf',
+          contentType: 'application/pdf',
+          size: bytes.length,
+          sha256,
+        }),
+      }),
+    );
     expect(start.status).toBe(200);
-    const session = await start.json() as { uploadId: string; uploadKey: string; chunkBytes: number };
+    const session = (await start.json()) as { uploadId: string; uploadKey: string; chunkBytes: number };
     expect(session.chunkBytes).toBe(1024 * 1024);
     for (let index = 0, offset = 0; offset < bytes.length; index++, offset += session.chunkBytes) {
-      const chunk = await handle(new Request(`https://atlas.test/api/handler?__path=attachments/${session.uploadId}/chunk/${index}`, { method: 'PUT', headers: { ...auth, 'x-atlas-upload-key': session.uploadKey }, body: bytes.subarray(offset, offset + session.chunkBytes) }));
+      const chunk = await handle(
+        new Request(`https://atlas.test/api/handler?__path=attachments/${session.uploadId}/chunk/${index}`, {
+          method: 'PUT',
+          headers: { ...auth, 'x-atlas-upload-key': session.uploadKey },
+          body: bytes.subarray(offset, offset + session.chunkBytes),
+        }),
+      );
       expect(chunk.status).toBe(200);
     }
-    const finish = await handle(new Request(`https://atlas.test/api/attachments/${session.uploadId}/finish`, { method: 'POST', headers: { ...auth, 'x-atlas-upload-key': session.uploadKey } }));
+    const finish = await handle(
+      new Request(`https://atlas.test/api/attachments/${session.uploadId}/finish`, {
+        method: 'POST',
+        headers: { ...auth, 'x-atlas-upload-key': session.uploadKey },
+      }),
+    );
     expect(finish.status).toBe(200);
-    const file = await finish.json() as { storageId: string; url: string; size: number; name: string; contentType: string };
+    const file = (await finish.json()) as {
+      storageId: string;
+      url: string;
+      size: number;
+      name: string;
+      contentType: string;
+    };
     expect(file).toMatchObject({ name: 'original-source.pdf', size: bytes.length, contentType: 'application/pdf' });
     expect(new URL(file.url).searchParams.get('storageId')).toBe(file.storageId);
     const signed = await handle(new Request(file.url));
     expect(signed.status).toBe(200);
     expect(signed.headers.get('cache-control')).toMatch(/^private, max-age=\d+$/);
     expect(Buffer.from(await signed.arrayBuffer())).toEqual(bytes);
-    const privateMetadata = await signedRpc<{ storageId: string; url: string }>('query', 'filesAccess:read', { storageId: file.storageId });
+    const privateMetadata = await signedRpc<{ storageId: string; url: string }>('query', 'filesAccess:read', {
+      storageId: file.storageId,
+    });
     expect(privateMetadata.storageId).toBe(file.storageId);
     expect((await handle(new Request(privateMetadata.url))).status).toBe(200);
     const attachments = await signedRpc<{ storageId: string }[]>('query', 'filesAccess:list', { docId });
-    expect(attachments.map(attachment => attachment.storageId)).toEqual([file.storageId]);
-    const unsigned = new URL(file.url); unsigned.search = '';
+    expect(attachments.map((attachment) => attachment.storageId)).toEqual([file.storageId]);
+    const unsigned = new URL(file.url);
+    unsigned.search = '';
     expect((await handle(new Request(unsigned))).status).toBe(403);
-    const anonymousMetadata = await rpc([{ kind: 'query', path: 'filesAccess:read', args: { storageId: file.storageId } }]);
+    const anonymousMetadata = await rpc([
+      { kind: 'query', path: 'filesAccess:read', args: { storageId: file.storageId } },
+    ]);
     expect(await anonymousMetadata.json()).toMatchObject({ results: [{ status: 'success', value: null }] });
-    const hidden = await rpc([{ kind: 'query', path: 'filesAccess:authorize', args: { storageId: file.storageId, credential: { tokenHash: '0'.repeat(64), agent: 'attacker' } } }]);
-    expect(await hidden.json()).toMatchObject({ results: [{ status: 'error', errorMessage: "Could not find public function for 'filesAccess:authorize'" }] });
+    const hidden = await rpc([
+      {
+        kind: 'query',
+        path: 'filesAccess:authorize',
+        args: { storageId: file.storageId, credential: { tokenHash: '0'.repeat(64), agent: 'attacker' } },
+      },
+    ]);
+    expect(await hidden.json()).toMatchObject({
+      results: [{ status: 'error', errorMessage: "Could not find public function for 'filesAccess:authorize'" }],
+    });
   } finally {
     if (previous === undefined) delete process.env.ATLAS_DEV_AS;
     else process.env.ATLAS_DEV_AS = previous;
@@ -136,8 +213,129 @@ test('the actual handler uploads a 5 MB document attachment, refreshes private U
 }, 60_000);
 
 test('attachment routes reject anonymous and invalid bearer credentials', async () => {
-  const anonymous = await handle(new Request('https://atlas.test/api/attachments/start', { method: 'POST', body: '{}' }));
+  const anonymous = await handle(
+    new Request('https://atlas.test/api/attachments/start', { method: 'POST', body: '{}' }),
+  );
   expect(anonymous.status).toBe(401);
-  const invalid = await handle(new Request('https://atlas.test/api/attachments/start', { method: 'POST', headers: { authorization: 'Bearer invalid-token' }, body: '{}' }));
+  const invalid = await handle(
+    new Request('https://atlas.test/api/attachments/start', {
+      method: 'POST',
+      headers: { authorization: 'Bearer invalid-token' },
+      body: '{}',
+    }),
+  );
   expect(invalid.status).toBe(401);
 });
+
+test('public forms stream through the rewritten handler; agent HTTP and MCP share template/form dispatch', async () => {
+  const previous = process.env.ATLAS_DEV_AS;
+  process.env.ATLAS_DEV_AS = 'test|form-handler-owner';
+  try {
+    await signedRpc('mutation', 'users:ensure', { name: 'Form handler owner' });
+    const workspaceId = await signedRpc<string>('mutation', 'workspaces:create', { name: 'Hidden workspace' });
+    const databaseId = await signedRpc<string>('mutation', 'databases:create', {
+      workspaceId,
+      name: 'Hidden database',
+      properties: [
+        { id: 'title', name: 'Name', type: 'title' },
+        { id: 'phone', name: 'Private phone', type: 'phone' },
+      ],
+    });
+    await signedRpc('mutation', 'databaseTemplates:save', {
+      databaseId,
+      name: 'Inbound',
+      values: { title: 'Default title' },
+    });
+    const formId = await signedRpc<string>('mutation', 'databaseForms:save', {
+      databaseId,
+      name: 'Contact',
+      fields: [
+        { propertyId: 'title', label: 'Your name', help: '', required: true },
+        { propertyId: 'phone', label: 'Phone', help: 'Include country code', required: true },
+      ],
+      defaults: {},
+      thankYou: 'Thanks',
+    });
+    await signedRpc('mutation', 'databaseForms:publish', { databaseId, formId, enabled: true });
+    const forms = await signedRpc<{ token: string }[]>('query', 'databaseForms:list', { databaseId });
+    const token = forms[0].token;
+    const url = `https://atlas.test/api/handler?__path=forms/${token}`;
+    expect((await handle(new Request(url))).status).toBe(200);
+    const headers = { 'content-type': 'application/x-www-form-urlencoded', 'x-vercel-forwarded-for': '192.0.2.20' };
+    const invalid = await handle(
+      new Request(url, { method: 'POST', headers, body: 'title=Kept+answer&phone=call+me&_atlas_contact=' }),
+    );
+    expect(invalid.status).toBe(422);
+    expect(await invalid.text()).toContain('value="Kept answer"');
+    const good = await handle(
+      new Request(url, { method: 'POST', headers, body: 'title=Kept+answer&phone=%2B1+202+555+0123&_atlas_contact=' }),
+    );
+    expect(good.status).toBe(200);
+    const thanks = await good.text();
+    let cancelled = false;
+    let pulls = 0;
+    const stream = new ReadableStream<Uint8Array>(
+      {
+        pull(controller) {
+          pulls++;
+          controller.enqueue(new Uint8Array(70_000));
+        },
+        cancel() {
+          cancelled = true;
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    const oversized = await handle(
+      new Request(url, { method: 'POST', headers, body: stream, duplex: 'half' } as RequestInit),
+    );
+    expect(await oversized.text()).toBe(thanks);
+    expect(cancelled).toBe(true);
+    expect(pulls).toBe(1);
+    const honeypot = await handle(
+      new Request(url, { method: 'POST', headers, body: 'title=Bot&phone=bad&_atlas_contact=bot' }),
+    );
+    expect(await honeypot.text()).toBe(thanks);
+    const db = await signedRpc<{ database: { rowCount: number } }>('query', 'databases:get', { databaseId });
+    expect(db.database.rowCount).toBe(1);
+    const key = await signedRpc<{ key: string }>('mutation', 'keys:create', { workspaceId, label: 'Integrated agent' });
+    for (const action of ['db_templates', 'db_forms']) {
+      const http = await handle(
+        new Request('https://atlas.test/api/agent', {
+          method: 'POST',
+          headers: { 'authorization': `Bearer ${key.key}`, 'content-type': 'application/json' },
+          body: JSON.stringify({ agent: 'integration@test', action, args: { database: databaseId } }),
+        }),
+      );
+      expect(http.status).toBe(200);
+      const response = await http.json();
+      expect(JSON.stringify(response)).toContain(action === 'db_templates' ? 'Inbound' : 'Contact');
+      expect(JSON.stringify(response)).not.toContain(token);
+      const mcp = await handle(
+        new Request('https://atlas.test/api/mcp', {
+          method: 'POST',
+          headers: {
+            'authorization': `Bearer ${key.key}`,
+            'x-atlas-agent': 'integration@test',
+            'content-type': 'application/json',
+            'accept': 'application/json, text/event-stream',
+          },
+          body: JSON.stringify({
+            jsonrpc: '2.0',
+            id: 1,
+            method: 'tools/call',
+            params: { name: `atlas_${action}`, arguments: { database: databaseId } },
+          }),
+        }),
+      );
+      expect(mcp.status).toBe(200);
+      const remote = await mcp.json();
+      expect(remote.result.isError).not.toBe(true);
+      expect(JSON.stringify(remote)).toContain(action === 'db_templates' ? 'Inbound' : 'Contact');
+      expect(JSON.stringify(remote)).not.toContain(token);
+    }
+  } finally {
+    if (previous === undefined) delete process.env.ATLAS_DEV_AS;
+    else process.env.ATLAS_DEV_AS = previous;
+  }
+}, 60_000);

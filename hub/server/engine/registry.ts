@@ -67,6 +67,8 @@ export const APP_NUMBERS: Record<string, number> = {
   mcpTokens: 10108,
   docMedia: 10109,
   databaseRelationEdges: 10120,
+  databaseTemplates: 10130,
+  databaseForms: 10131,
   databases: 10110,
   databaseRows: 10111,
   databaseViews: 10112,

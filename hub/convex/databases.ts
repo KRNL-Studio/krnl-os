@@ -201,7 +201,13 @@ function automaticValues(
   }
   return out;
 }
-async function references(ctx: Ctx, me: Doc<'members'>, properties: Property[], values: Values, pageId?: Id<'docs'>) {
+export async function references(
+  ctx: Ctx,
+  me: Doc<'members'>,
+  properties: Property[],
+  values: Values,
+  pageId?: Id<'docs'>,
+) {
   for (const p of properties) {
     if (p.type === 'person' && Array.isArray(values[p.id]))
       for (const id of values[p.id] as string[]) {
@@ -256,6 +262,7 @@ export async function updateFor(
   batchId: string,
   order?: number,
   archived?: boolean,
+  archiveChildren?: boolean,
 ) {
   await databaseFor(ctx, me, database._id, 'edit');
   if (database.conversion) fail('conflict', 'A property is being converted. Try again when it finishes.');
@@ -269,6 +276,9 @@ export async function updateFor(
   await references(ctx, me, database.properties, input, row.pageId);
   if (order !== undefined && !Number.isFinite(order)) fail('bad_request', 'Invalid row order');
   if (order === 0) order = 0;
+  const { hierarchyUpdate } = await import('./databaseSubitems');
+  await hierarchyUpdate(ctx, me, database, row, order, archived, archiveChildren, batchId);
+  const currentDatabase = await databaseFor(ctx, me, database._id, 'edit');
   const now = Date.now();
   const next = automaticValues(database, { ...row, editedAt: now, editedBy: me._id }, { ...row.values, ...input });
   for (const [id, after] of Object.entries(input))
@@ -278,7 +288,7 @@ export async function updateFor(
     await change(ctx, me, database._id, rowId, '__order', row.order, order, batchId);
   if (archived !== undefined && archived !== row.archived) {
     await change(ctx, me, database._id, rowId, '__archived', row.archived, archived, batchId);
-    await ctx.db.patch('databases', database._id, { rowCount: database.rowCount + (archived ? -1 : 1) });
+    await ctx.db.patch('databases', database._id, { rowCount: currentDatabase.rowCount + (archived ? -1 : 1) });
   }
   await ctx.db.patch('databaseRows', rowId, {
     values: next,
@@ -341,6 +351,8 @@ export async function addFor(
   rows: Values[],
   keyProperty?: string,
   batchId: string = crypto.randomUUID(),
+  template?: string,
+  actorId: Id<'members'> = me._id,
 ) {
   const database = await databaseFor(ctx, me, databaseId, 'edit');
   if (database.conversion) fail('conflict', 'A property is being converted. Try again when it finishes.');
@@ -352,6 +364,12 @@ export async function addFor(
     (!key || automatic(key.type) || ['files', 'person', 'multi_select', 'relation'].includes(key.type))
   )
     fail('bad_request', 'Invalid key property');
+  const { templateFor, resolveTemplateValues } = await import('./databaseTemplates');
+  const preset = await templateFor(ctx, me, database, template);
+  const defaults = validateValues(
+    database.properties,
+    await resolveRelations(ctx, me, database.properties, resolveTemplateValues(preset?.values ?? {}, me)),
+  );
   const inputs: Values[] = [];
   for (const input of rows)
     inputs.push(validateValues(database.properties, await resolveRelations(ctx, me, database.properties, input)));
@@ -375,12 +393,14 @@ export async function addFor(
   const changes: Record<string, unknown>[] = [];
   const ids: Id<'databaseRows'>[] = [];
   const now = Date.now();
-  for (const [i, input] of inputs.entries()) {
+  for (const [i, raw] of inputs.entries()) {
+    let input = raw;
     const k = keyProperty ? stableSerialize(input[keyProperty]) : '';
     const existing = keyProperty ? byKey.get(k) : undefined;
     let row: Doc<'databaseRows'>;
     if (existing) row = staged.get(existing._id) ?? existing;
     else {
+      input = { ...defaults, ...input };
       if (database.rowCount + fresh.size >= 50_000) fail('bad_request', 'Database row limit reached');
       input[title.id] ??= 'Untitled';
       validateCell(title, input[title.id]);
@@ -393,8 +413,8 @@ export async function addFor(
         values: {},
         order: sequence * 1024,
         sequence,
-        createdBy: me._id,
-        editedBy: me._id,
+        createdBy: actorId,
+        editedBy: actorId,
         editedAt: now,
         archived: false,
         searchText: '',
@@ -407,14 +427,14 @@ export async function addFor(
         propertyId: '__created',
         before: null,
         after: true,
-        by: me._id,
+        by: actorId,
         at: now,
         batchId,
         undoDatabaseId: databaseId,
       });
     }
     if (!originals.has(row._id)) originals.set(row._id, row.values);
-    await references(ctx, me, database.properties, input, row.pageId);
+    await references(ctx, me, database.properties, input, fresh.has(row._id) ? preset?.pageId : row.pageId);
     for (const [id, after] of Object.entries(input))
       if (stableSerialize(row.values[id] ?? null) !== stableSerialize(after))
         changes.push({
@@ -424,13 +444,13 @@ export async function addFor(
           propertyId: id,
           before: row.values[id] ?? null,
           after,
-          by: me._id,
+          by: actorId,
           at: now,
           batchId,
           undoDatabaseId: databaseId,
         });
-    const full = automaticValues(database, { ...row, editedBy: me._id, editedAt: now }, { ...row.values, ...input });
-    row = { ...row, values: full, editedBy: me._id, editedAt: now, searchText: searchText(database.properties, full) };
+    const full = automaticValues(database, { ...row, editedBy: actorId, editedAt: now }, { ...row.values, ...input });
+    row = { ...row, values: full, editedBy: actorId, editedAt: now, searchText: searchText(database.properties, full) };
     staged.set(row._id, row);
     if (keyProperty) byKey.set(k, row);
     if (row.pageId && input[title.id] !== undefined)
@@ -445,13 +465,29 @@ export async function addFor(
     'databaseRows',
     [...staged.values()].filter((r) => !fresh.has(r._id)),
   );
-  await insertDocuments('databaseChanges', changes);
   for (const row of staged.values())
     await syncRelations(ctx, me, database, row._id, originals.get(row._id) ?? {}, row.values, batchId);
   await ctx.db.patch('databases', databaseId, {
     rowCount: database.rowCount + fresh.size,
     nextSequence: database.nextSequence + fresh.size,
   });
+  if (preset?.pageId) {
+    const { copyTemplatePage, copyFileValues } = await import('./databaseTemplates');
+    for (const id of fresh) {
+      const copied = await copyTemplatePage(ctx, me, databaseId, id, preset.pageId);
+      const row = (await ctx.db.get('databaseRows', id))!;
+      const values = copyFileValues(database.properties, row.values, copied);
+      await ctx.db.patch('databaseRows', id, { values });
+      for (const change of changes)
+        if (change.rowId === id && database.properties.some((p) => p.id === change.propertyId && p.type === 'files'))
+          change.after = copyFileValues(
+            database.properties,
+            { [change.propertyId as string]: change.after } as Values,
+            copied,
+          )[change.propertyId as string];
+    }
+  }
+  await insertDocuments('databaseChanges', changes);
   await refreshComputed(ctx, [...staged.keys()]);
   return { ids, batchId, added: fresh.size, updated: rows.length - fresh.size };
 }
@@ -460,11 +496,20 @@ export const rowsAdd = mutation({
     databaseId: v.id('databases'),
     rows: v.array(v.any()),
     keyProperty: v.optional(v.string()),
+    template: v.optional(v.string()),
     batchId: v.optional(v.string()),
   },
   returns: v.any(),
   handler: async (ctx, a) =>
-    addFor(ctx, (await signed(ctx, a.databaseId, 'edit')).me, a.databaseId, a.rows, a.keyProperty, a.batchId),
+    addFor(
+      ctx,
+      (await signed(ctx, a.databaseId, 'edit')).me,
+      a.databaseId,
+      a.rows,
+      a.keyProperty,
+      a.batchId,
+      a.template,
+    ),
 });
 export const rowsUpdate = mutation({
   args: {
@@ -475,6 +520,7 @@ export const rowsUpdate = mutation({
         values: v.any(),
         order: v.optional(v.number()),
         archived: v.optional(v.boolean()),
+        archiveChildren: v.optional(v.boolean()),
       }),
     ),
     batchId: v.optional(v.string()),
@@ -494,6 +540,7 @@ export const rowsUpdate = mutation({
         batchId,
         edit.order,
         edit.archived,
+        edit.archiveChildren,
       );
     return { batchId };
   },
@@ -742,25 +789,35 @@ export const undo = mutation({
       const row = await ctx.db.get('databaseRows', c.rowId);
       if (!row) continue;
       const current =
-        c.propertyId === '__order'
-          ? row.order
-          : c.propertyId === '__archived'
-            ? row.archived
-            : c.propertyId === '__created'
-              ? true
-              : (row.values[c.propertyId] ?? null);
+        c.propertyId === '__parent'
+          ? (row.parentId ?? null)
+          : c.propertyId === '__order'
+            ? row.order
+            : c.propertyId === '__archived'
+              ? row.archived
+              : c.propertyId === '__created'
+                ? true
+                : (row.values[c.propertyId] ?? null);
       if (JSON.stringify(current) !== JSON.stringify(c.after)) {
         conflicts++;
         continue;
       }
       if (c.propertyId === '__created') {
         if (!row.archived) {
+          const { hierarchyUpdate } = await import('./databaseSubitems');
+          await hierarchyUpdate(ctx, me, database, row, undefined, true, false, a.undoId);
           await ctx.db.patch('databaseRows', row._id, { archived: true });
           const d = (await ctx.db.get('databases', database._id))!;
           await ctx.db.patch('databases', database._id, { rowCount: d.rowCount - 1 });
         }
-      } else if (c.propertyId === '__order') await ctx.db.patch('databaseRows', row._id, { order: c.before });
-      else if (c.propertyId === '__archived') {
+      } else if (c.propertyId === '__parent') {
+        const { setParentFor } = await import('./databaseSubitems');
+        await setParentFor(ctx, me, a.databaseId, row._id, c.before as Id<'databaseRows'> | null, a.undoId);
+      } else if (c.propertyId === '__order') {
+        const { hierarchyUpdate } = await import('./databaseSubitems');
+        await hierarchyUpdate(ctx, me, database, row, c.before as number, undefined, undefined, a.undoId);
+        await ctx.db.patch('databaseRows', row._id, { order: c.before });
+      } else if (c.propertyId === '__archived') {
         await ctx.db.patch('databaseRows', row._id, { archived: c.before });
         const d = (await ctx.db.get('databases', database._id))!;
         await ctx.db.patch('databases', database._id, { rowCount: d.rowCount + (c.before ? -1 : 1) });

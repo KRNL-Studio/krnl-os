@@ -19,7 +19,7 @@ export default defineConfig({
           name: 'app',
           include: ['convex/**/*.test.ts', 'tests/**/*.test.ts', 'server/**/*.test.ts'],
           exclude: [...configDefaults.exclude, '**/*.performance.test.ts'],
-          sequence: { groupOrder: 0 },
+          sequence: { groupOrder: 1 },
         },
       },
       {
@@ -27,9 +27,9 @@ export default defineConfig({
         test: {
           ...backend,
           name: 'database-performance',
-          include: ['convex/databases.performance.test.ts', 'convex/databaseRelations.performance.test.ts'],
+          include: ['convex/databases.performance.test.ts', 'convex/databaseRelations.performance.test.ts', 'convex/databaseSubitems.performance.test.ts'],
           maxWorkers: 1,
-          sequence: { groupOrder: 1 },
+          sequence: { groupOrder: 2 },
         },
       },
     ],

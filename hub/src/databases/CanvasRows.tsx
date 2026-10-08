@@ -4,8 +4,13 @@ import { Link, useNavigate } from 'react-router';
 import { gridLabels, gridRelationChips, gridTextParts } from './gridLabels';
 import { type DatabaseRow, type Property, type Values } from '../../shared/databases';
 import type { Coordinate } from './clipboard';
+import type { Id } from '../../convex/_generated/dataModel';
+import { SubitemToggle, RowMenu } from './Subitems';
 
 type Props = {
+  databaseId?: Id<'databases'>;
+  collapsedItems: ReadonlySet<string>;
+  toggleItem: (id: string) => void;
   scroll: RefObject<HTMLDivElement | null>;
   rows: DatabaseRow[];
   properties: Property[];
@@ -94,17 +99,19 @@ export function CanvasRows(props: Props) {
           context.strokeStyle = border;
           context.lineWidth = 1;
           context.strokeRect(x + 0.5, y + 0.5, width, 44);
+          const alpha = row.contextOnly ? 0.65 : 1;
+          context.globalAlpha = alpha;
           context.fillStyle = foreground;
           if (p.type === 'relation' && !error) {
             const chips = gridRelationChips(row, p, width, (text) => context.measureText(text).width, props.editable);
             for (const chip of chips) {
               if (chip.kind !== 'restricted') {
                 context.fillStyle = '#5277b0';
-                context.globalAlpha = 0.16;
+                context.globalAlpha = 0.16 * alpha;
                 context.beginPath();
                 context.roundRect(x + chip.left, y + 9, chip.width, 26, 4);
                 context.fill();
-                context.globalAlpha = 1;
+                context.globalAlpha = alpha;
               }
               context.fillStyle = chip.kind === 'restricted' ? foreground : '#5277b0';
               context.fillText(chip.text, x + chip.left + 7, y + 22);
@@ -114,17 +121,18 @@ export function CanvasRows(props: Props) {
             if (row.values[p.id] === true) context.fillText('✓', x + 13, y + 22);
           } else {
             const full = labels(row, p);
-            const key = `${i}:${width}:${full}`;
+            const indent = p.type === 'title' ? (row.ancestors?.length ?? 0) * 20 + 24 : 0;
+            const available = Math.max(0, width - (p.type === 'title' ? 66 : 24) - indent);
+            const key = `${i}:${width}:${indent}:${full}`;
             let text = truncated.get(key);
             if (text === undefined) {
               text = full;
-              if (context.measureText(text).width > width - (p.type === 'title' ? 42 : 24)) {
+              if (context.measureText(text).width > available) {
                 let lo = 0,
                   hi = text.length;
                 while (lo < hi) {
                   const middle = Math.ceil((lo + hi) / 2);
-                  if (context.measureText(text.slice(0, middle) + '…').width <= width - (p.type === 'title' ? 42 : 24))
-                    lo = middle;
+                  if (context.measureText(text.slice(0, middle) + '…').width <= available) lo = middle;
                   else hi = middle - 1;
                 }
                 text = text.slice(0, lo) + '…';
@@ -135,11 +143,11 @@ export function CanvasRows(props: Props) {
             const option = !error && p.settings?.options?.find((o) => o.id === row.values[p.id]);
             if (option) {
               context.fillStyle = option.color;
-              context.globalAlpha = 0.16;
+              context.globalAlpha = 0.16 * alpha;
               context.beginPath();
               context.roundRect(x + 6, y + 9, Math.min(width - 12, context.measureText(text).width + 14), 26, 4);
               context.fill();
-              context.globalAlpha = 1;
+              context.globalAlpha = alpha;
               context.fillStyle = foreground;
             }
             const values = row.values[p.id];
@@ -151,11 +159,11 @@ export function CanvasRows(props: Props) {
                 const chip = context.measureText(label).width + 14;
                 if (at + chip > x + width - 4) break;
                 context.fillStyle = option?.color ?? foreground;
-                context.globalAlpha = 0.16;
+                context.globalAlpha = 0.16 * alpha;
                 context.beginPath();
                 context.roundRect(at, y + 9, chip, 26, 4);
                 context.fill();
-                context.globalAlpha = 1;
+                context.globalAlpha = alpha;
                 context.fillStyle = foreground;
                 context.fillText(label, at + 7, y + 22);
                 at += chip + 4;
@@ -184,9 +192,15 @@ export function CanvasRows(props: Props) {
             } else {
               if (error) context.fillStyle = errorColor;
               else if (['url', 'email', 'phone'].includes(p.type)) context.fillStyle = '#5277b0';
-              context.fillText(text, x + 10, y + 22);
+              context.fillText(text, x + 10 + indent, y + 22);
             }
-            if (p.type === 'title') context.fillText('↗', x + width - 26, y + 22);
+            if (p.type === 'title') {
+              context.globalAlpha = 1;
+              if (row.hasChildren)
+                context.fillText(props.collapsedItems.has(row._id) ? '▸' : '▾', x + indent - 12, y + 22);
+              if (props.editable && props.databaseId) context.fillText('⋯', x + width - 50, y + 22);
+              context.fillText('↗', x + width - 26, y + 22);
+            }
           }
           context.restore();
         }
@@ -210,7 +224,22 @@ export function CanvasRows(props: Props) {
       el.removeEventListener('scroll', paint);
       theme.disconnect();
     };
-  }, [scroll, size, rows, properties, widths, starts, frozen, range, labels, offset, members, props.editable]);
+  }, [
+    scroll,
+    size,
+    rows,
+    properties,
+    widths,
+    starts,
+    frozen,
+    range,
+    labels,
+    offset,
+    members,
+    props.collapsedItems,
+    props.databaseId,
+    props.editable,
+  ]);
   const hit = (event: React.PointerEvent | React.MouseEvent): Coordinate | null => {
     const el = scroll.current!;
     const rect = canvas.current!.getBoundingClientRect();
@@ -221,8 +250,74 @@ export function CanvasRows(props: Props) {
     const row = Math.floor((event.clientY - rect.top + el.scrollTop) / 44);
     return column >= 0 && row >= 0 && row < rows.length ? { row, column } : null;
   };
+  const accessibleValue = (row: DatabaseRow, property: Property) => {
+    const relation = row.relations?.[property.id];
+    if (row.computedErrors?.[property.id] || property.type !== 'relation' || !relation) return labels(row, property);
+    return (
+      <>
+        {relation.rows.map((link) => (
+          <Link key={link.id} to={link.href} tabIndex={-1}>
+            {link.title}{' '}
+          </Link>
+        ))}
+        {!!relation.hidden && `${relation.hidden} restricted`}
+      </>
+    );
+  };
   const active = rows[end.row];
   const property = properties[end.column];
+  const activeCell = active && property && (
+    <div
+      key={property.id}
+      role="gridcell"
+      id={`dbcell-${active._id}-${property.id}`}
+      aria-colindex={end.column + 1}
+      aria-selected="true"
+      aria-invalid={!!active.computedErrors?.[property.id]}
+      className="db-grid-cell db-selected"
+      data-cell={`${end.row}:${end.column}`}
+      onPointerDown={(event) => {
+        if ((event.target as HTMLElement).closest('input, textarea, select, button, a, summary')) return;
+        canvas.current?.setPointerCapture(event.pointerId);
+        scroll.current?.focus({ preventScroll: true });
+        props.select({ ...end }, event.shiftKey);
+      }}
+      style={{
+        width: widths[end.column],
+        left: starts[end.column],
+        marginLeft: end.column < frozen ? starts[end.column] : undefined,
+        position: end.column < frozen ? 'sticky' : 'absolute',
+        pointerEvents: 'auto',
+        zIndex: 4,
+      }}
+    >
+      {property.type === 'title' && (
+        <SubitemToggle
+          row={active}
+          collapsed={props.collapsedItems.has(active._id)}
+          toggle={() => props.toggleItem(active._id)}
+        />
+      )}
+      <div className="min-w-0 flex-1" style={{ opacity: active.contextOnly ? 0.65 : 1 }}>
+        <Cell
+          key={`${active._id}:${property.id}`}
+          property={property}
+          value={active.values[property.id]}
+          relations={active.relations?.[property.id]}
+          error={active.computedErrors?.[property.id]}
+          editable={props.editable}
+          members={members}
+          commit={(value) => props.edit(active, { [property.id]: value })}
+          open={() => props.open(active)}
+          upload={props.upload ? (files) => props.upload!(active, property, files) : undefined}
+        />
+      </div>
+      {active.contextOnly && property.type === 'title' && <span className="sr-only"> (parent context)</span>}
+      {property.type === 'title' && props.editable && props.databaseId && (
+        <RowMenu key={active._id} databaseId={props.databaseId} row={active} />
+      )}
+    </div>
+  );
   return (
     <div style={{ height: Math.max(rows.length * 44, size.height), width: totalWidth, position: 'relative' }}>
       <canvas
@@ -239,6 +334,8 @@ export function CanvasRows(props: Props) {
           const p = properties[next.column];
           const rect = canvas.current!.getBoundingClientRect();
           const x = starts[next.column] - (next.column < frozen ? 0 : scroll.current!.scrollLeft);
+          const localX = event.clientX - rect.left - x;
+          const row = rows[next.row];
           if (p.type === 'relation' && !event.shiftKey) {
             const context = canvas.current!.getContext('2d')!;
             const chips = gridRelationChips(
@@ -257,8 +354,22 @@ export function CanvasRows(props: Props) {
                   ?.querySelector<HTMLElement>(`[data-cell="${next.row}:${next.column}"] button[aria-label]`)
                   ?.click(),
               );
-          } else if (p.type === 'title' && event.clientX - rect.left > x + widths[next.column] - 32)
-            props.open(rows[next.row]);
+          } else if (
+            p.type === 'title' &&
+            row.hasChildren &&
+            localX >= 10 + (row.ancestors?.length ?? 0) * 20 &&
+            localX < 34 + (row.ancestors?.length ?? 0) * 20
+          )
+            props.toggleItem(row._id);
+          else if (p.type === 'title' && localX > widths[next.column] - 32) props.open(row);
+          else if (p.type === 'title' && localX > widths[next.column] - 60 && props.editable && props.databaseId)
+            requestAnimationFrame(() => {
+              const actions = scroll.current?.querySelector<HTMLDetailsElement>('[data-row-actions]');
+              if (actions) {
+                actions.open = true;
+                actions.querySelector('button')?.focus();
+              }
+            });
           else if (p.type === 'checkbox' && props.editable && !event.shiftKey)
             props.edit(rows[next.row], { [p.id]: rows[next.row].values[p.id] !== true });
         }}
@@ -280,9 +391,46 @@ export function CanvasRows(props: Props) {
               ?.click();
         }}
       />
-      <div className="sr-only">
-        {props.indexes.map((r) => (
-          <div className="db-grid-row" role="row" aria-rowindex={offset + r + 2} key={rows[r]._id}>
+      {props.indexes.map((r) =>
+        r === end.row && active && property ? (
+          <div
+            key={active._id}
+            role="row"
+            aria-rowindex={offset + r + 2}
+            aria-level={(active.ancestors?.length ?? 0) + 1}
+            aria-expanded={active.hasChildren ? !props.collapsedItems.has(active._id) : undefined}
+            style={{ position: 'absolute', top: r * 44, width: totalWidth, height: 44, pointerEvents: 'none' }}
+          >
+            {[...new Set([...props.visibleColumns, end.column])]
+              .sort((a, b) => a - b)
+              .map((i) =>
+                i === end.column ? (
+                  activeCell
+                ) : (
+                  <span
+                    className="sr-only"
+                    id={`dbcell-${active._id}-${properties[i].id}`}
+                    role="gridcell"
+                    aria-colindex={i + 1}
+                    aria-selected={r >= range.top && r <= range.bottom && i >= range.left && i <= range.right}
+                    aria-invalid={!!active.computedErrors?.[properties[i].id]}
+                    key={properties[i].id}
+                  >
+                    {accessibleValue(active, properties[i])}
+                    {active.contextOnly && i === 0 && <span> (parent context)</span>}
+                  </span>
+                ),
+              )}
+          </div>
+        ) : (
+          <div
+            className="db-grid-row sr-only"
+            role="row"
+            aria-rowindex={offset + r + 2}
+            aria-level={(rows[r].ancestors?.length ?? 0) + 1}
+            aria-expanded={rows[r].hasChildren ? !props.collapsedItems.has(rows[r]._id) : undefined}
+            key={rows[r]._id}
+          >
             {props.visibleColumns.map((i) => (
               <span
                 id={`dbcell-${rows[r]._id}-${properties[i].id}`}
@@ -292,60 +440,12 @@ export function CanvasRows(props: Props) {
                 aria-invalid={!!rows[r].computedErrors?.[properties[i].id]}
                 key={properties[i].id}
               >
-                {!rows[r].computedErrors?.[properties[i].id] &&
-                properties[i].type === 'relation' &&
-                rows[r].relations?.[properties[i].id] ? (
-                  <>
-                    {rows[r].relations[properties[i].id].rows.map((link) => (
-                      <Link key={link.id} to={link.href} tabIndex={-1}>
-                        {link.title}{' '}
-                      </Link>
-                    ))}
-                    {!!rows[r].relations[properties[i].id].hidden &&
-                      `${rows[r].relations[properties[i].id].hidden} restricted`}
-                  </>
-                ) : (
-                  labels(rows[r], properties[i])
-                )}
+                {accessibleValue(rows[r], properties[i])}
+                {rows[r].contextOnly && i === 0 && <span> (parent context)</span>}
               </span>
             ))}
           </div>
-        ))}
-      </div>
-      {active && property && (
-        <div style={{ position: 'absolute', top: end.row * 44, width: totalWidth, height: 44, pointerEvents: 'none' }}>
-          <div
-            className="db-grid-cell db-selected"
-            data-cell={`${end.row}:${end.column}`}
-            onPointerDown={(event) => {
-              if ((event.target as HTMLElement).closest('input, textarea, select, button, a')) return;
-              canvas.current?.setPointerCapture(event.pointerId);
-              scroll.current?.focus({ preventScroll: true });
-              props.select({ ...end }, event.shiftKey);
-            }}
-            style={{
-              width: widths[end.column],
-              left: starts[end.column],
-              marginLeft: end.column < frozen ? starts[end.column] : undefined,
-              position: end.column < frozen ? 'sticky' : 'absolute',
-              pointerEvents: 'auto',
-              zIndex: 4,
-            }}
-          >
-            <Cell
-              key={`${active._id}:${property.id}`}
-              property={property}
-              value={active.values[property.id]}
-              relations={active.relations?.[property.id]}
-              error={active.computedErrors?.[property.id]}
-              editable={props.editable}
-              members={members}
-              commit={(value) => props.edit(active, { [property.id]: value })}
-              open={() => props.open(active)}
-              upload={props.upload ? (files) => props.upload!(active, property, files) : undefined}
-            />
-          </div>
-        </div>
+        ),
       )}
     </div>
   );

@@ -47,7 +47,7 @@ export const list = query({
     const names = new Map<string, Doc<'members'> | null>();
     const out = [];
     for (const d of rows) {
-      if (d.databaseRowId || !!d.archived !== !!archived) continue;
+      if (d.databaseRowId || d.databaseTemplateId || !!d.archived !== !!archived) continue;
       const place = await ac.docPlace(d, byId);
       if (!(await ac.open(place.folderId))) continue;
       const folderId = place.folderId === UNRESOLVED ? undefined : place.folderId;
@@ -182,6 +182,7 @@ export const update = mutation({
   returns: v.null(),
   handler: async (ctx, { docId, title, icon, archived, font }) => {
     const { doc, me } = await editable(ctx, docId);
+    if (doc.databaseTemplateId && (title !== undefined || archived !== undefined)) fail('bad_request', 'Use template settings');
     if (doc.databaseRowId && (title !== undefined || archived !== undefined)) {
       const { databaseFor, updateFor } = await import('./databases');
       const row = await ctx.db.get('databaseRows', doc.databaseRowId);

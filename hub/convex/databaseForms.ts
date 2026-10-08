@@ -1,0 +1,311 @@
+import { v } from 'convex/values';
+import { mutation, query, internalMutation, internalQuery, type QueryCtx, type MutationCtx } from './_generated/server';
+import type { Doc, Id } from './_generated/dataModel';
+import { access, fail, requireMember } from './lib/access';
+import { addFor, databaseFor, ensurePageFor } from './databases';
+import { validateCell, validateValues } from './lib/databaseValues';
+import { parseCell, type Values, type Property } from '../shared/databases';
+import { sha256 } from './keys';
+import { formLimiter } from './databaseFormLimits';
+import { notify } from './lib/notify';
+
+export type FormField = { propertyId: string; label: string; help: string; required: boolean };
+const field = v.object({ propertyId: v.string(), label: v.string(), help: v.string(), required: v.boolean() });
+const publicTypes = [
+  'title',
+  'text',
+  'number',
+  'select',
+  'multi_select',
+  'status',
+  'date',
+  'checkbox',
+  'url',
+  'email',
+  'phone',
+];
+async function signed(ctx: QueryCtx | MutationCtx, databaseId: Id<'databases'>, edit = false) {
+  const database = await ctx.db.get('databases', databaseId);
+  if (!database) fail('not_found', 'No such database');
+  const me = await requireMember(ctx, database.workspaceId);
+  return { me, database: await databaseFor(ctx, me, databaseId, edit ? 'edit' : 'view') };
+}
+export async function listFormsFor(ctx: QueryCtx | MutationCtx, me: Doc<'members'>, databaseId: Id<'databases'>) {
+  await databaseFor(ctx, me, databaseId);
+  return ctx.db
+    .query('databaseForms')
+    .withIndex('by_databaseId', (q) => q.eq('databaseId', databaseId))
+    .take(50);
+}
+export const list = query({
+  args: { databaseId: v.id('databases') },
+  returns: v.any(),
+  handler: async (ctx, a) => listFormsFor(ctx, (await signed(ctx, a.databaseId)).me, a.databaseId),
+});
+export const save = mutation({
+  args: {
+    databaseId: v.id('databases'),
+    formId: v.optional(v.id('databaseForms')),
+    name: v.string(),
+    fields: v.array(field),
+    defaults: v.any(),
+    thankYou: v.string(),
+    redirect: v.optional(v.string()),
+  },
+  returns: v.id('databaseForms'),
+  handler: async (ctx, a) => {
+    const { me, database } = await signed(ctx, a.databaseId, true);
+    if (
+      !a.name.trim() ||
+      a.name.length > 100 ||
+      a.fields.length > 100 ||
+      new Set(a.fields.map((f) => f.propertyId)).size !== a.fields.length ||
+      a.thankYou.length > 2000
+    )
+      fail('bad_request', 'Invalid form');
+    for (const f of a.fields) {
+      const p = database.properties.find((p) => p.id === f.propertyId);
+      if (!p || !publicTypes.includes(p.type) || !f.label.trim() || f.label.length > 200 || f.help.length > 1000)
+        fail('bad_request', 'Invalid form field');
+    }
+    if (a.fields.some((f) => Object.prototype.hasOwnProperty.call(a.defaults ?? {}, f.propertyId)))
+      fail('bad_request', 'Defaults belong to hidden properties');
+    validateValues(database.properties, a.defaults);
+    if (
+      database.properties.some((p) => p.type === 'files' && Array.isArray(a.defaults[p.id]) && a.defaults[p.id].length)
+    )
+      fail('bad_request', 'Forms cannot preset files');
+    if (a.redirect) {
+      try {
+        if (!['http:', 'https:'].includes(new URL(a.redirect).protocol) || a.redirect.length > 2000) throw new Error();
+      } catch {
+        fail('bad_request', 'Use an http or https redirect');
+      }
+    }
+    const patch = {
+      name: a.name.trim(),
+      fields: a.fields,
+      defaults: a.defaults,
+      thankYou: a.thankYou || 'Thank you. Your response has been received.',
+      redirect: a.redirect || undefined,
+    };
+    const forms = await listFormsFor(ctx, me, a.databaseId);
+    if (a.formId) {
+      const form = forms.find((f) => f._id === a.formId) ?? fail('not_found', 'No such form');
+      await ctx.db.patch('databaseForms', form._id, patch);
+      await ctx.db.patch('members', form.actorId, { name: `Form: ${patch.name}` });
+      return form._id;
+    }
+    if (forms.length >= 50) fail('bad_request', 'Use at most 50 forms');
+    const actorId = await ctx.db.insert('members', {
+      workspaceId: me.workspaceId,
+      name: `Form: ${patch.name}`,
+      kind: 'agent',
+      role: 'member',
+    });
+    return ctx.db.insert('databaseForms', {
+      workspaceId: me.workspaceId,
+      databaseId: a.databaseId,
+      ...patch,
+      enabled: false,
+      actorId,
+    });
+  },
+});
+export const publish = mutation({
+  args: {
+    databaseId: v.id('databases'),
+    formId: v.id('databaseForms'),
+    enabled: v.boolean(),
+    regenerate: v.optional(v.boolean()),
+  },
+  returns: v.null(),
+  handler: async (ctx, a) => {
+    const { me } = await signed(ctx, a.databaseId, true);
+    if (me.kind !== 'human') fail('forbidden', 'Only a person can publish a form');
+    const form =
+      (await listFormsFor(ctx, me, a.databaseId)).find((f) => f._id === a.formId) ?? fail('not_found', 'No such form');
+    const token =
+      a.regenerate || !form.token
+        ? crypto.randomUUID().replace(/-/g, '') + crypto.randomUUID().replace(/-/g, '')
+        : form.token;
+    await ctx.db.patch('databaseForms', form._id, {
+      enabled: a.enabled,
+      token,
+      tokenHash: await sha256(token),
+      publishedBy: me._id,
+    });
+    return null;
+  },
+});
+export const remove = mutation({
+  args: { databaseId: v.id('databases'), formId: v.id('databaseForms') },
+  returns: v.null(),
+  handler: async (ctx, a) => {
+    const { me } = await signed(ctx, a.databaseId, true);
+    const form =
+      (await listFormsFor(ctx, me, a.databaseId)).find((f) => f._id === a.formId) ?? fail('not_found', 'No such form');
+    await ctx.db.delete('databaseForms', form._id);
+    await ctx.db.patch('members', form.actorId, { removed: true });
+    return null;
+  },
+});
+export const watch = mutation({
+  args: { databaseId: v.id('databases'), watching: v.boolean() },
+  returns: v.null(),
+  handler: async (ctx, a) => {
+    const { me, database } = await signed(ctx, a.databaseId);
+    const watchers = (database.watchers ?? []).filter((id) => id !== me._id);
+    if (a.watching) watchers.push(me._id);
+    if (watchers.length > 1000) fail('bad_request', 'Watcher limit reached');
+    await ctx.db.patch('databases', a.databaseId, { watchers });
+    return null;
+  },
+});
+async function active(ctx: QueryCtx | MutationCtx, token: string) {
+  if (!/^[a-f0-9]{64}$/.test(token)) return null;
+  const hash = await sha256(token);
+  const form = await ctx.db
+    .query('databaseForms')
+    .withIndex('by_tokenHash', (q) => q.eq('tokenHash', hash))
+    .unique();
+  if (!form || !form.enabled || !form.publishedBy) return null;
+  const database = await ctx.db.get('databases', form.databaseId);
+  const publisher = await ctx.db.get('members', form.publishedBy);
+  if (
+    !database ||
+    database.archived ||
+    !publisher ||
+    publisher.removed ||
+    publisher.workspaceId !== database.workspaceId ||
+    !(await access(ctx, publisher).can(database, 'docs', 'edit'))
+  )
+    return null;
+  if (form.fields.some((f) => !database.properties.some((p) => p.id === f.propertyId && publicTypes.includes(p.type))))
+    return null;
+  try {
+    validateValues(database.properties, form.defaults);
+  } catch {
+    return null;
+  }
+  return { form, database, publisher };
+}
+export const publicForm = internalQuery({
+  args: { token: v.string() },
+  returns: v.any(),
+  handler: async (ctx, a) => {
+    const current = await active(ctx, a.token);
+    if (!current) return null;
+    const { form, database } = current;
+    return {
+      name: form.name,
+      thankYou: form.thankYou,
+      redirect: form.redirect,
+      fields: form.fields.map((f) => {
+        const p: Property = database.properties.find((p) => p.id === f.propertyId)!;
+        return {
+          ...f,
+          type: p.type,
+          options: p.settings?.options?.map((o) => ({ id: o.id, name: o.name })),
+          min: p.settings?.min,
+          max: p.settings?.max,
+        };
+      }),
+    };
+  },
+});
+export const attempt = internalMutation({
+  args: { token: v.string(), ipHash: v.string() },
+  returns: v.boolean(),
+  handler: async (ctx, a) => {
+    const current = await active(ctx, a.token);
+    if (!current) return false;
+    const ip = await formLimiter.limit(ctx, 'formIP', { key: a.ipHash });
+    const form = await formLimiter.limit(ctx, 'formTotal', { key: current.form._id });
+    return ip.ok && form.ok;
+  },
+});
+export const submit = internalMutation({
+  args: { token: v.string(), values: v.any() },
+  returns: v.any(),
+  handler: async (ctx, a) => {
+    const current = await active(ctx, a.token);
+    if (!current) return null;
+    const { form, database, publisher } = current;
+    if (!a.values || typeof a.values !== 'object' || Array.isArray(a.values) || Object.keys(a.values).length > 100)
+      fail('bad_request', 'Invalid submission');
+    const values: Values = {};
+    const errors: Record<string, string> = {};
+    for (const key of Object.keys(a.values))
+      if (!form.fields.some((f) => f.propertyId === key)) fail('bad_request', 'Unknown field');
+    for (const f of form.fields) {
+      const p: Property = database.properties.find((p) => p.id === f.propertyId)!;
+      const raw = Object.prototype.hasOwnProperty.call(a.values, f.propertyId) ? a.values[f.propertyId] : undefined;
+      const empty =
+        raw === undefined ||
+        raw === null ||
+        raw === '' ||
+        (typeof raw === 'string' && !raw.trim()) ||
+        (Array.isArray(raw) && raw.length === 0);
+      if (empty && f.required) errors[p.id] = 'Please answer this question.';
+      if (empty) continue;
+      try {
+        values[p.id] = validateCell(p, typeof raw === 'string' ? parseCell(raw, p) : raw);
+      } catch {
+        errors[p.id] =
+          (
+            {
+              number: 'Enter a number within the allowed range.',
+              phone: 'Enter a valid phone number.',
+              email: 'Enter a valid email address.',
+              url: 'Enter a full http or https link.',
+              date: 'Enter a valid date.',
+              select: 'Choose an available option.',
+              status: 'Choose an available option.',
+              multi_select: 'Choose available options.',
+            } as Record<string, string>
+          )[p.type] ?? 'Please check this answer.';
+      }
+    }
+    if (Object.keys(errors).length) return { errors };
+    validateValues(database.properties, { ...values, ...form.defaults });
+    const result = await addFor(
+      ctx,
+      publisher,
+      database._id,
+      [{ ...values, ...form.defaults }],
+      undefined,
+      undefined,
+      undefined,
+      form.actorId,
+    );
+    const pageId = await ensurePageFor(ctx, publisher, database._id, result.ids[0]);
+    await ctx.db.patch('docs', pageId, { createdBy: form.actorId, updatedBy: form.actorId });
+    for (const id of database.watchers ?? []) {
+      const watcher = await ctx.db.get('members', id);
+      if (
+        watcher &&
+        !watcher.removed &&
+        watcher.workspaceId === database.workspaceId &&
+        (await access(ctx, watcher).can(database, 'docs', 'view'))
+      )
+        await notify(ctx, id, {
+          workspaceId: database.workspaceId,
+          kind: 'comment',
+          actorId: form.actorId,
+          title: `New response to ${form.name}`,
+          docId: pageId,
+        });
+    }
+    return null;
+  },
+});
+
+export const watching = query({
+  args: { databaseId: v.id('databases') },
+  returns: v.boolean(),
+  handler: async (ctx, a) => {
+    const { me, database } = await signed(ctx, a.databaseId);
+    return (database.watchers ?? []).includes(me._id);
+  },
+});

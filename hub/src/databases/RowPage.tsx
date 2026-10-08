@@ -14,6 +14,7 @@ import { RevisionHistory } from '@/knowledge/DocumentDetails';
 import { uploadDocumentAttachment } from '@/knowledge/attachments';
 import { errorText } from '@/lib/errors';
 import { Cell } from './Cell';
+import { RowMenu } from './Subitems';
 import { displayValue, type CellValue, type DatabaseRow, type Values } from '../../shared/databases';
 
 const Editor = lazy(() => import('@/docs/DocEditor').then((m) => ({ default: m.DocEditor })));
@@ -150,21 +151,8 @@ export function RowContent({
           <Button size="sm" variant="ghost" onClick={() => setRevisions(!revisions)}>
             {revisions ? 'Hide revisions' : 'Page revisions'}
           </Button>
-          {data.canEdit && (
-            <Button
-              size="sm"
-              variant="ghost"
-              onClick={async () => {
-                try {
-                  await update({ databaseId, edits: [{ rowId, values: {}, archived: true }] });
-                } catch (e) {
-                  toast.error(errorText(e));
-                }
-              }}
-            >
-              Archive row
-            </Button>
-          )}
+          {data.canEdit && <RowMenu databaseId={databaseId} row={row} />}
+
         </div>
         {history && <CellHistory data={data} rowId={rowId} />}
         {revisions && page && (

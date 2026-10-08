@@ -42,8 +42,27 @@ test('agent HTTP and catalog expose typed databases, compact paging and guarded 
     createTools()
       .filter((tool) => tool.name.startsWith('atlas_db_'))
       .map((tool) => tool.name),
-  ).toHaveLength(8);
+  ).toHaveLength(10);
   expect(createTools().find((tool) => tool.name === 'atlas_db_row_page')!.readOnly).toBe(false);
+  const templateId = await owner.mutation(api.databaseTemplates.save, {
+    databaseId: database,
+    name: 'Agent lead',
+    values: { notes: 'From template', amount: 30 },
+  });
+  const formId = await owner.mutation(api.databaseForms.save, {
+    databaseId: database,
+    name: 'Website',
+    fields: [{ propertyId: 'title', label: 'Name', help: '', required: true }],
+    defaults: {},
+    thankYou: 'Thanks',
+  });
+  expect((await read('db_templates', { database }))[0]).toMatchObject({
+    id: templateId,
+    name: 'Agent lead',
+    default: false,
+  });
+  expect((await read('db_forms', { database }))[0]).toMatchObject({ id: formId, name: 'Website', public: false });
+  await expect(call('db_form_publish', { database, form: formId, enabled: true })).rejects.toThrow();
   expect((await read('db_list'))[0]).toMatchObject({ id: database, rowCount: 0 });
   const { ids } = await call('db_rows_add', {
     database,
@@ -308,4 +327,25 @@ test('bulk confirmations bind resolved relation ids even if a title later refers
     'Preview this exact update',
   );
   expect((await read('db_query', { database })).rows.every((row: any) => row.values.Company === null)).toBe(true);
+});
+test('agent template creation uses defaults, explicit overrides and the same ACL; remote catalog lists templates/forms as reads', async () => {
+  const { owner, database, call, read } = await fixture();
+  const templateId = await owner.mutation(api.databaseTemplates.save, {
+    databaseId: database,
+    name: 'Inbound',
+    values: { status: 'new', amount: 20 },
+  });
+  await owner.mutation(api.databaseTemplates.configure, { databaseId: database, defaultId: templateId });
+  const { ids } = await call('db_rows_add', {
+    database,
+    template: 'Inbound',
+    rows: [{ Name: 'Agent lead', Amount: 40 }],
+  });
+  expect((await read('db_query', { database })).rows[0]).toMatchObject({
+    id: ids[0],
+    values: { Name: 'Agent lead', Amount: 40, Status: 'New' },
+  });
+  await expect(call('db_rows_add', { database, template: 'Missing', rows: [{}] })).rejects.toThrow();
+  for (const name of ['atlas_db_templates', 'atlas_db_forms'])
+    expect(createTools().find((t) => t.name === name)!.readOnly).toBe(true);
 });

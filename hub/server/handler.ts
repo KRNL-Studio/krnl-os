@@ -244,6 +244,12 @@ export async function handle(req: Request, opts: HandlerOptions = {}): Promise<R
     const found = router.lookup(path, req.method);
     if (found) {
       const root = newRoot(null);
+      if (path.startsWith('/api/forms/')) {
+        // The form action caps the request stream before parsing it.
+        const res = await runHttp(root, found[0]._handler ?? found[0], req);
+        later.push(...root.background);
+        return res;
+      }
       const body = req.method === 'GET' || req.method === 'HEAD' ? undefined : await req.text();
       if (path === '/api/agent') {
         const token = /^Bearer\s+(\S+)$/i.exec(req.headers.get('authorization') ?? '')?.[1];

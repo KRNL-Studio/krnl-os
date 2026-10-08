@@ -92,3 +92,13 @@ npx vitest run server/mcp.test.ts server/mcpIntegration.test.ts convex/mcpOAuth.
 ```
 
 The focused suite checks modern/legacy framing, header mismatch, discovery, origin rejection, body limits, cloud-tool filtering, scope, PKCE, resource/callback/client binding, code expiry and reuse, refresh rotation and replay, current membership, cross-user revocation, and browser proposal cleanup. The full HTTP test also checks folder/workspace isolation, live permission changes, edit conflicts, and revocation through the actual handler and engine. It uses synthetic credentials and isolated schemas in a local test database, without exercising a live account.
+
+Database row creation accepts `template: "Template name"` on `atlas_db_rows_add`.
+Omitting it applies the database default; `template: ""` creates a blank row.
+Supplied property values override template presets. `atlas_db_templates` lists
+available names/defaults/body page IDs, and `atlas_db_forms` lists forms and their
+questions. Both are read tools and enforce the database's current Docs access.
+Agents have no tool to publish a form; a person with edit access must turn its
+public link on in Atlas. Public forms live at `/api/forms/<link-token>`, start off,
+use rate limits and a honeypot, and stop accepting the old token when disabled or
+regenerated.

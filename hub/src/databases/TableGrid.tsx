@@ -3,6 +3,10 @@ import { useVirtualizer } from '@tanstack/react-virtual';
 import { getCoreRowModel, useReactTable } from '@tanstack/react-table';
 import { toast } from 'sonner';
 import { CanvasRows } from './CanvasRows';
+import { nestedRows } from '../../shared/databaseHierarchy';
+import { useMutation } from 'convex/react';
+import { api } from '../../convex/_generated/api';
+import type { Id } from '../../convex/_generated/dataModel';
 import { bounds, copyRange, pasteRange, type Coordinate } from './clipboard';
 import {
   displayValue,
@@ -15,6 +19,7 @@ import {
 } from '../../shared/databases';
 
 type Props = {
+  databaseId?: Id<'databases'>;
   rows: DatabaseRow[];
   offset: number;
   properties: Property[];
@@ -32,6 +37,7 @@ type Props = {
   upload?: (row: DatabaseRow, property: Property, files: File[]) => void;
 };
 export function TableGrid({
+  databaseId,
   rows: inputRows,
   offset,
   properties,
@@ -48,6 +54,15 @@ export function TableGrid({
   configure,
   upload,
 }: Props) {
+  const [collapsedItems, setCollapsedItems] = useState<Set<string>>(new Set());
+  const setParent = useMutation(api.databaseSubitems.setParent);
+  const toggleItem = (id: string) =>
+    setCollapsedItems((old) => {
+      const next = new Set(old);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
   const scroll = useRef<HTMLDivElement>(null);
   const [anchor, setAnchor] = useState<Coordinate>({ row: 0, column: 0 });
   const [end, setEnd] = useState<Coordinate>(anchor);
@@ -61,9 +76,11 @@ export function TableGrid({
   const rows = useMemo(
     () =>
       config.groupBy
-        ? inputRows.filter((r) => !collapsed.has(JSON.stringify(r.values[config.groupBy!] ?? null)))
-        : inputRows,
-    [inputRows, config.groupBy, collapsed],
+        ? nestedRows(inputRows, collapsedItems).filter(
+            (r) => r.contextOnly || !collapsed.has(JSON.stringify(r.values[config.groupBy!] ?? null)),
+          )
+        : nestedRows(inputRows, collapsedItems),
+    [inputRows, config.groupBy, collapsed, collapsedItems],
   );
   const columns = useMemo(
     () =>
@@ -153,9 +170,9 @@ export function TableGrid({
       <div
         ref={scroll}
         className="db-grid"
-        role="grid"
+        role="treegrid"
         aria-label="Database table"
-        aria-rowcount={metadata.total + 1}
+        aria-rowcount={inputRows.some((r) => r.contextOnly) ? -1 : metadata.total + 1}
         aria-colcount={properties.length}
         aria-activedescendant={
           rows[end.row] && rowItems.some((v) => v.index === end.row)
@@ -165,6 +182,44 @@ export function TableGrid({
         tabIndex={0}
         onKeyDown={(event) => {
           if (event.target !== event.currentTarget) return;
+          const current = rows[end.row];
+          if (properties[end.column]?.type === 'title' && current) {
+            if (event.key === 'ArrowLeft' && current.hasChildren && !collapsedItems.has(current._id)) {
+              event.preventDefault();
+              toggleItem(current._id);
+              return;
+            }
+            if (event.key === 'ArrowRight' && current.hasChildren && collapsedItems.has(current._id)) {
+              event.preventDefault();
+              toggleItem(current._id);
+              return;
+            }
+            if ((event.key === 'F10' && event.shiftKey) || event.key === 'ContextMenu') {
+              event.preventDefault();
+              scroll.current?.querySelector<HTMLDetailsElement>('[data-row-actions]')?.setAttribute('open', '');
+              scroll.current?.querySelector<HTMLElement>('[data-row-actions] button')?.focus();
+              return;
+            }
+          }
+          if (
+            event.key === 'Tab' &&
+            !event.shiftKey &&
+            editable &&
+            databaseId &&
+            properties[end.column]?.type === 'title' &&
+            rows[end.row] &&
+            !rows[end.row].parentId &&
+            Date.now() - rows[end.row]._creationTime < 60000 &&
+            rows[end.row - 1]
+          ) {
+            event.preventDefault();
+            void setParent({
+              databaseId,
+              rowId: rows[end.row]._id as Id<'databaseRows'>,
+              parentId: rows[end.row - 1]._id as Id<'databaseRows'>,
+            }).catch((e) => toast.error((e as Error).message));
+            return;
+          }
           const next = { ...end };
           if (event.key === 'ArrowDown') next.row++;
           else if (event.key === 'ArrowUp') next.row--;
@@ -192,7 +247,7 @@ export function TableGrid({
             else
               scroll.current
                 ?.querySelector<HTMLElement>(
-                  `[data-cell="${end.row}:${end.column}"] .db-cell-edit, [data-cell="${end.row}:${end.column}"] button[aria-label], [data-cell="${end.row}:${end.column}"] input[type="checkbox"]`,
+                  `[data-cell="${end.row}:${end.column}"] .db-cell-edit, [data-cell="${end.row}:${end.column}"] button[aria-label^="Edit "], [data-cell="${end.row}:${end.column}"] input[type="checkbox"]`,
                 )
                 ?.click();
             return;
@@ -275,6 +330,7 @@ export function TableGrid({
           ))}
         </div>
         <CanvasRows
+          databaseId={databaseId}
           scroll={scroll}
           rows={rows}
           properties={properties}
@@ -290,6 +346,8 @@ export function TableGrid({
           edit={edit}
           open={open}
           upload={upload}
+          collapsedItems={collapsedItems}
+          toggleItem={toggleItem}
           select={(next, extend) => {
             if (!extend) setAnchor(next);
             setEnd(next);

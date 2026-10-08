@@ -102,6 +102,7 @@ export type ViewRequest = ViewConfig & {
   cursor?: string | null;
   limit?: number;
   rowIds?: string[];
+  nested?: boolean;
   dateRange?: { propertyId: string; start: string; end: string };
 };
 export type DatabaseRow = {
@@ -117,6 +118,12 @@ export type DatabaseRow = {
   archived: boolean;
   sequence: number;
   pageId?: string;
+  parentId?: string;
+  ancestors?: string[];
+  hierarchyOrder?: number[];
+  contextOnly?: boolean;
+  hasChildren?: boolean;
+  nestedKeys?: CellValue[];
   searchText: string;
   computedErrors?: Record<string, string>;
   relations?: Record<
@@ -178,6 +185,7 @@ export function parseCell(text: string, property: Property): CellValue {
 }
 
 export function rowKeys(row: DatabaseRow, request: ViewRequest): CellValue[] {
+  if (request.nested && row.nestedKeys) return row.nestedKeys;
   const sorts = request.sorts ?? [];
   const values = sorts.length
     ? sorts.map((s) => {
@@ -185,7 +193,9 @@ export function rowKeys(row: DatabaseRow, request: ViewRequest): CellValue[] {
         return v && typeof v === 'object' && !Array.isArray(v) ? v.start : (v ?? null);
       })
     : [row.order];
-  return [...values, row._id];
+  return request.nested
+    ? [...(sorts.length ? values : []), (row.hierarchyOrder ?? [row.order]) as unknown as CellValue, row._id]
+    : [...values, row._id];
 }
 function compareCell(a: CellValue, b: CellValue): number {
   if (Array.isArray(a) && Array.isArray(b)) {
@@ -218,6 +228,17 @@ export function compareKeys(a: CellValue[], b: CellValue[], request: ViewRequest
   for (let i = 0; i < a.length; i++) {
     if (a[i] === b[i]) continue;
     if (a[i] == null || b[i] == null) return a[i] == null ? -1 : 1;
+    // PostgreSQL numeric[] paths use lexicographic order; ordinary JSONB cell
+    // arrays use length first. Keep a parent immediately before its descendants.
+    if (request.nested && i === a.length - 2 && Array.isArray(a[i]) && Array.isArray(b[i])) {
+      const left = a[i] as unknown as number[];
+      const right = b[i] as unknown as number[];
+      for (let j = 0; j < Math.min(left.length, right.length); j++) {
+        if (left[j] !== right[j]) return left[j] - right[j];
+      }
+      if (left.length !== right.length) return left.length - right.length;
+      continue;
+    }
     const c = compareCell(a[i], b[i]);
     if (c) return request.sorts?.[i]?.direction === 'desc' ? -c : c;
   }

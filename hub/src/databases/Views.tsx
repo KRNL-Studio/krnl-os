@@ -23,6 +23,8 @@ import { useVirtualizer } from '@tanstack/react-virtual';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Cell } from './Cell';
+import { nestedRows } from '../../shared/databaseHierarchy';
+import { SubitemToggle, RowMenu } from './Subitems';
 import { useRows } from './useRows';
 import { Button } from '@/components/ui/button';
 import { boardMove, calendarDays, onDay, reschedule } from '../../shared/databaseViews';
@@ -39,6 +41,7 @@ import {
 } from '../../shared/databases';
 
 type Props = {
+  add?: (values: Values) => void;
   hiddenGroups?: Set<string>;
   upload?: (row: DatabaseRow, property: Property, files: File[]) => void;
   type: ViewType;
@@ -105,7 +108,9 @@ function VirtualCards(props: Props) {
   const scroll = useRef<HTMLDivElement>(null);
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const group = props.allProperties.find((p) => p.id === props.config.groupBy);
-  const rows = props.rows.filter((r) => !collapsed.has(JSON.stringify(r.values[group?.id ?? ''] ?? null)));
+  const [collapsedItems, setCollapsedItems] = useState<Set<string>>(new Set());
+  const shown = props.type === 'list' ? nestedRows(props.rows, collapsedItems) : props.rows;
+  const rows = shown.filter((r) => r.contextOnly || !collapsed.has(JSON.stringify(r.values[group?.id ?? ''] ?? null)));
   const gallery = props.type === 'gallery';
   const sizes = { small: 180, medium: 260, large: 360 };
   const size = sizes[props.config.settings?.cardSize ?? 'medium'];
@@ -151,6 +156,7 @@ function VirtualCards(props: Props) {
             );
           })}
       </div>
+      {props.editable && props.add && <Button size="sm" variant="ghost" onClick={() => props.add!({})}>+ New</Button>}
       <div ref={scroll} className="db-card-scroll">
         {gallery ? (
           <div style={{ height: virtual.getTotalSize(), position: 'relative' }}>
@@ -187,8 +193,10 @@ function VirtualCards(props: Props) {
                 <div
                   key={row._id}
                   className="absolute left-0 right-0 flex items-center gap-4 border-b px-3"
-                  style={{ top: v.start, height: v.size }}
+                  style={{ top: v.start, height: v.size, opacity: row.contextOnly ? 0.5 : 1 }}
                 >
+                  <SubitemToggle row={row} collapsed={collapsedItems.has(row._id)} toggle={() => setCollapsedItems((old) => { const next = new Set(old); if (next.has(row._id)) next.delete(row._id); else next.add(row._id); return next; })} />
+                  {props.editable && <RowMenu databaseId={props.databaseId} row={row} />}
                   <button
                     className="font-medium text-sm min-w-20 flex-1 text-left truncate"
                     onClick={() => props.open(row)}
@@ -305,6 +313,12 @@ function BoardColumn({
       >
         {collapsed ? '▸' : '▾'} {label} <span className="text-muted-foreground">{count}</span>
       </button>
+      {props.editable && props.add && <Button size="sm" variant="ghost" onClick={() => {
+        const group = props.allProperties.find((p) => p.id === props.config.groupBy);
+        const swimlane = props.allProperties.find((p) => p.id === props.config.settings?.swimlane);
+        const preset = (p: Property, v: CellValue) => p.type === 'person' ? typeof v === 'string' ? [v] : [] : v;
+        props.add!({ ...(group ? { [group.id]: preset(group, value) } : {}), ...(swimlane ? { [swimlane.id]: preset(swimlane, lane) } : {}) });
+      }}>+ New</Button>}
       {!collapsed && (
         <div ref={scroll} className="h-[min(60dvh,600px)] overflow-y-auto">
           <SortableContext items={rows.map((r) => r._id)} strategy={verticalListSortingStrategy}>
@@ -462,6 +476,10 @@ function CalendarDay({ day, props, rows }: { day: string; props: Props; rows: Da
       <div className="text-xs text-muted-foreground mb-2">
         {new Date(`${day}T00:00:00Z`).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', timeZone: 'UTC' })}
       </div>
+      {props.editable && props.add && <button className="text-xs text-muted-foreground" aria-label={`New row on ${day}`} onClick={() => {
+        const property = props.allProperties.find((p) => p.id === props.config.settings?.dateProperty) ?? props.allProperties.find((p) => p.type === 'date');
+        if (property) props.add!({ [property.id]: { start: day } });
+      }}>+ New</button>}
       {rows.map((r) => (
         <CalendarCard key={r._id} row={r} props={props} day={day} />
       ))}

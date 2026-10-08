@@ -24,16 +24,23 @@ test('computed sorts, relation filters and cursor keys keep property IDs and all
     groupBy: id,
     totals: { score: 'sum' },
   };
-  const first = compileDatabaseView('database-id', properties, request, 'test.documents');
   const cursorValue = "Label's cursor value";
-  const cursor = Buffer.from(
-    JSON.stringify({ fingerprint: first.fingerprint, keys: [cursorValue, 5, 'row-id'] }),
-  ).toString('base64url');
-  const next = compileDatabaseView('database-id', properties, { ...request, cursor }, 'test.documents');
-  expect(next.text).not.toContain(id);
-  expect(next.text).not.toContain(value);
-  expect(next.text).not.toContain(cursorValue);
-  expect(next.values).toContain(id);
-  expect(next.values).toContain(JSON.stringify([value]));
-  expect(next.values).toContain(cursorValue);
+  for (const nested of [false, true]) {
+    const config = { ...request, nested };
+    const first = compileDatabaseView('database-id', properties, config, 'test.documents');
+    const cursor = Buffer.from(
+      JSON.stringify({
+        fingerprint: first.fingerprint,
+        keys: [cursorValue, 5, ...(nested ? [[2, 10]] : []), 'row-id'],
+      }),
+    ).toString('base64url');
+    const next = compileDatabaseView('database-id', properties, { ...config, cursor }, 'test.documents');
+    expect(next.text).not.toContain(id);
+    expect(next.text).not.toContain(value);
+    expect(next.text).not.toContain(cursorValue);
+    expect(next.values).toContain(id);
+    expect(next.values).toContain(JSON.stringify([value]));
+    expect(next.values).toContain(cursorValue);
+    if (nested) expect(next.values).toContainEqual([2, 10]);
+  }
 });

@@ -197,6 +197,14 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
     ['db_rows_add', 'db_rows_update', 'db_property_add'].includes(action) ||
     (action === 'db_row_page' && (a.markdown !== undefined || a.blocks !== undefined));
   const { database, members } = await context(ctx, me, a, write);
+  if (action === 'db_templates') {
+    const { listTemplatesFor } = await import('./databaseTemplates');
+    return (await listTemplatesFor(ctx, me, database._id)).map((t) => ({ id: t._id, name: t.name, default: database.defaultTemplateId === t._id, pageId: t.pageId }));
+  }
+  if (action === 'db_forms') {
+    const { listFormsFor } = await import('./databaseForms');
+    return (await listFormsFor(ctx, me, database._id)).map((f) => ({ id: f._id, name: f.name, public: f.enabled, questions: f.fields.map((field) => ({ property: database.properties.find((p) => p.id === field.propertyId)?.name, label: field.label, required: field.required })) }));
+  }
   if (action === 'db_schema')
     return { id: database._id, name: database.name, properties: database.properties, rowCount: database.rowCount };
   if (action === 'db_query') {
@@ -248,6 +256,7 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
       a.rows.map((r) => valuesFor(database.properties, r, members)),
       a.key_property === undefined ? undefined : propertyFor(database.properties, a.key_property).id,
       a.batch_id === undefined ? undefined : text(a.batch_id, 'Batch ID'),
+      a.template === undefined ? undefined : text(a.template, 'Template'),
     );
   }
   if (action === 'db_property_add') {

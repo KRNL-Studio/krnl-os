@@ -90,6 +90,21 @@ function App() {
   return (
     <main className="p-4">
       <button onClick={() => setEditable((value) => !value)}>Toggle editing</button>
+      <button
+        onClick={() =>
+          setRows((rows) =>
+            rows.map((row, i) =>
+              i === 0
+                ? { ...row, contextOnly: true, hasChildren: true }
+                : i === 1
+                  ? { ...row, parentId: rows[0]._id, ancestors: [rows[0]._id] }
+                  : row,
+            ),
+          )
+        }
+      >
+        Enable hierarchy
+      </button>
       <output id="mode">{editable ? 'Editor' : 'Viewer'}</output>
       <output id="location">{location.pathname}</output>
       <output id="opened">{opened}</output>

@@ -227,9 +227,32 @@ export async function databaseView(databaseId: string, properties: Property[], r
   result.rows = result.rows.slice(0, query.limit);
   const keys = result.rows[result.rows.length - 1]?.__keys;
   result.cursor = more ? Buffer.from(JSON.stringify({ fingerprint: query.fingerprint, keys })).toString('base64url') : null;
-  for (const row of result.rows) delete row.__keys;
+  for (const row of result.rows) { if (request.nested) row.nestedKeys = row.__keys as never; delete row.__keys; }
+  if (request.nested && result.rows.length) {
+    const ids = [...new Set(result.rows.flatMap((r) => r.ancestors ?? []))];
+    const selected = new Set(result.rows.map((r) => r._id));
+    const context = ids.filter((id) => !selected.has(id));
+    if (context.length) {
+      const parents = await dbOf(e).unsafe(`select id as "_id", creation_time as "_creationTime", doc from ${D()} where tbl = 'databaseRows' and doc->>'databaseId' = $1 and doc->'archived' = 'false'::jsonb and id = any($2::text[])`, [databaseId, context]);
+      result.rows.push(...parents.map((r) => ({ ...r.doc, _id: r._id, _creationTime: r._creationTime, contextOnly: true })) as ViewResult['rows']);
+    }
+    for (const row of result.rows.filter((r) => r.contextOnly)) {
+      const source = result.rows.find((r) => !r.contextOnly && r.ancestors?.includes(row._id));
+      if (source?.nestedKeys) row.nestedKeys = [...source.nestedKeys.slice(0, -2), (row.hierarchyOrder ?? [row.order]) as never, row._id];
+    }
+    const parents = await dbOf(e).unsafe(`select distinct doc->>'parentId' as id from ${D()} where tbl = 'databaseRows' and doc->>'databaseId' = $1 and doc->'archived' = 'false'::jsonb and doc->>'parentId' = any($2::text[])`, [databaseId, result.rows.map((r) => r._id)]);
+    const hasChildren = new Set(parents.map((r) => r.id));
+    for (const row of result.rows) row.hasChildren = hasChildren.has(row._id);
+  }
   result.fingerprint = query.fingerprint;
   return result;
+}
+
+/** Scoped descendants, after the caller has checked the database's edit ACL. */
+export async function databaseDescendants(databaseId: string, rowId: string) {
+  const e = current();
+  const rows = await dbOf(e).unsafe(`select id, creation_time, doc from ${D()} where tbl = 'databaseRows' and doc->>'databaseId' = $1 and doc->'ancestors' @> $2::text::jsonb limit 50001`, [databaseId, JSON.stringify([rowId])]);
+  return rows.map((r) => ({ ...r.doc, _id: r.id, _creationTime: Number(r.creation_time) })) as ViewResult['rows'];
 }
 
 export function topicFor(scope: string): string {
@@ -1087,6 +1110,18 @@ export async function recordUpload(meta: { path: string; size: number; sha256: s
   const id = newId(t.number);
   await db.unsafe(`insert into ${D()} (id, tbl, creation_time, doc) values ($1, '_storage', $2, $3::text::jsonb)`, [id, creationTime(), JSON.stringify(meta)]);
   return id;
+}
+
+/** Copy a private attachment after the app has authorized its owning document. */
+export async function copyStoredFile(storageId: string): Promise<string> {
+  const e = current();
+  const row = await readRow(e, storageId);
+  if (!row || row.tbl !== '_storage') throw new Error('No such template attachment');
+  const meta = row.doc as { path: string; size: number; sha256: string; contentType: string | null };
+  const path = randomUUID();
+  const copied = await dbOf(e).unsafe(`insert into ${cfg().schema ?? 'atlas'}.files(id, content, content_type, size) select $2, content, content_type, size from ${cfg().schema ?? 'atlas'}.files where id = $1 returning id`, [meta.path, path]);
+  if (!copied.length) throw new Error('No such template attachment');
+  return recordUpload({ ...meta, path });
 }
 
 /** Commit upload bytes, storage metadata and its ACL association in one mutation. */
