@@ -137,8 +137,8 @@ export function InviteDialog({
             </div>
             <PermsEditor idPrefix="invite-agent" value={perms} onChange={setPerms} />
             <p className="text-xs text-muted-foreground">
-              The access applies across the workspace. It never sees your private agent history. Revoke it any time from
-              Agents.
+              The access applies across the workspace. It never sees your private agent history. Revoke it any time in
+              Settings → Devices.
             </p>
           </div>
         ) : made ? (
