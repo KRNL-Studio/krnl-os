@@ -11,6 +11,14 @@ import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '
 import { Cell } from './Cell';
 import { errorText } from '@/lib/errors';
 import { uploadDocumentAttachment } from '@/knowledge/attachments';
+import { ChevronDown } from 'lucide-react';
+import {
+  DropdownMenu,
+  DropdownMenuTrigger,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+} from '@/components/ui/dropdown-menu';
 
 const Editor = lazy(() => import('@/docs/DocEditor').then((m) => ({ default: m.DocEditor })));
 export function TemplateMenu({ database, added }: { database: Doc<'databases'>; added: (batch: string) => void }) {
@@ -40,25 +48,22 @@ export function TemplateMenu({ database, added }: { database: Doc<'databases'>; 
       <Button size="sm" onClick={() => void create()}>
         New
       </Button>
-      <details className="relative text-sm">
-        <summary className="cursor-pointer rounded border px-2 py-1" aria-label="Choose a template">
-          ▾
-        </summary>
-        <div className="absolute right-0 z-20 min-w-52 rounded border bg-background p-2 shadow-lg space-y-1">
-          <button className="block w-full text-left p-2" onClick={() => void create('')}>
-            Blank row
-          </button>
+      <DropdownMenu>
+        <DropdownMenuTrigger render={<Button size="icon-sm" variant="outline" />} aria-label="Choose a template">
+          <ChevronDown />
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end" className="min-w-56">
+          <DropdownMenuItem onClick={() => void create('')}>Blank row</DropdownMenuItem>
           {templates?.map((t) => (
-            <button className="block w-full text-left p-2" key={t._id} onClick={() => void create(t.name)}>
+            <DropdownMenuItem key={t._id} onClick={() => void create(t.name)}>
               {t.name}
               {database.defaultTemplateId === t._id ? ' · Default' : ''}
-            </button>
+            </DropdownMenuItem>
           ))}
-          <button className="block w-full text-left p-2 border-t" onClick={() => setManaging(true)}>
-            Manage templates
-          </button>
-        </div>
-      </details>
+          <DropdownMenuSeparator />
+          <DropdownMenuItem onClick={() => setManaging(true)}>Manage templates</DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>
       <Sheet open={managing} onOpenChange={setManaging}>
         <SheetContent className="w-full! max-w-2xl! overflow-y-auto">
           <SheetHeader>

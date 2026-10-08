@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import { useQuery } from 'convex/react';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
@@ -19,6 +19,7 @@ export function FormulaEditor({
   const formula = property.settings?.formula ?? { expression: '', resultType: 'text' as const };
   const [debounced, setDebounced] = useState(formula.expression);
   const editor = useRef<HTMLTextAreaElement>(null);
+  const errorId = useId();
   useEffect(() => {
     const timer = setTimeout(() => setDebounced(formula.expression), 250);
     return () => clearTimeout(timer);
@@ -60,6 +61,8 @@ export function FormulaEditor({
           ref={editor}
           className="block w-full min-h-28 rounded border p-2 font-mono text-sm"
           aria-label="Formula expression"
+          aria-invalid={!!preview?.error}
+          aria-describedby={preview?.error ? errorId : undefined}
           maxLength={formulaLimits.length}
           value={formula.expression}
           onChange={(e) => change({ ...formula, expression: e.target.value })}
@@ -82,7 +85,11 @@ export function FormulaEditor({
       </div>
       <div aria-live="polite" className="text-sm">
         <p className="font-medium">Preview</p>
-        {preview?.error && <p className="text-destructive">{preview.error}</p>}
+        {preview?.error && (
+          <p id={errorId} className="text-destructive">
+            {preview.error}
+          </p>
+        )}
         {preview?.rows.map(
           (row: { id: string; title: string; value: Parameters<typeof displayValue>[0]; error?: string }) => (
             <p key={row.id}>

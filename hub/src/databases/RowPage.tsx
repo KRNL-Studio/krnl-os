@@ -88,6 +88,44 @@ export function RowContent({
   const edit = (values: Values) => {
     void update({ databaseId, edits: [{ rowId, values }] }).catch((e) => toast.error(errorText(e)));
   };
+  const propertyRow = (p: typeof title) => (
+    <div key={p.id} className="flex items-center gap-3 min-h-11">
+      <span className="w-28 shrink-0 text-sm text-muted-foreground" title={p.name}>
+        {p.name}
+      </span>
+      <div className="db-property-value flex-1 min-w-0 relative p-2 rounded">
+        <Cell
+          property={p}
+          value={row.values[p.id]}
+          relations={row.relations?.[p.id]}
+          error={row.computedErrors?.[p.id]}
+          editable={data.canEdit && !database.conversion}
+          members={names}
+          commit={(value) => edit({ [p.id]: value })}
+          open={
+            p.type === 'files'
+              ? () => document.getElementById(`attachments-${rowId}`)?.scrollIntoView({ behavior: 'smooth' })
+              : undefined
+          }
+          upload={
+            pageId
+              ? (files) => {
+                  void (async () => {
+                    const uploaded = await Promise.all(
+                      files.map((file) => uploadDocumentAttachment(pageId, file, getAccessToken)),
+                    );
+                    const value = row.values[p.id];
+                    edit({
+                      [p.id]: [...(Array.isArray(value) ? value : []), ...uploaded.map((a) => a.storageId)],
+                    });
+                  })().catch((e) => toast.error(errorText(e)));
+                }
+              : undefined
+          }
+        />
+      </div>
+    </div>
+  );
   return (
     <div className="min-w-0">
       <PageHeader
@@ -100,44 +138,44 @@ export function RowContent({
           </Button>
         )}
       </PageHeader>
-      <div className="px-5 py-4 space-y-4">
+      <div className="db-row-body mx-auto w-full max-w-5xl px-5 py-4 space-y-4">
+        <textarea
+          aria-label="Row name"
+          rows={1}
+          title={displayValue(row.values[title.id])}
+          key={displayValue(row.values[title.id])}
+          defaultValue={displayValue(row.values[title.id])}
+          placeholder="Untitled"
+          readOnly={!data.canEdit || !!database.conversion}
+          className="db-row-title w-full min-w-0 bg-transparent font-semibold tracking-tight outline-none"
+          onKeyDown={(event) => {
+            if (event.key === 'Enter') {
+              event.preventDefault();
+              event.currentTarget.blur();
+            }
+            if (event.key === 'Escape') {
+              event.currentTarget.value = displayValue(row.values[title.id]);
+              event.currentTarget.blur();
+            }
+          }}
+          onBlur={(event) => {
+            if (event.target.value !== row.values[title.id]) edit({ [title.id]: event.target.value });
+          }}
+        />
         <div className="space-y-2">
-          {database.properties.map((p) => (
-            <div key={p.id} className="flex items-center gap-3 min-h-9">
-              <span className="w-28 shrink-0 text-sm text-muted-foreground">{p.name}</span>
-              <div className="flex-1 min-w-0 relative db-selected p-1 rounded">
-                <Cell
-                  property={p}
-                  value={row.values[p.id]}
-                  relations={row.relations?.[p.id]}
-                  error={row.computedErrors?.[p.id]}
-                  editable={data.canEdit && !database.conversion}
-                  members={names}
-                  commit={(value) => edit({ [p.id]: value })}
-                  open={
-                    p.type === 'files'
-                      ? () => document.getElementById(`attachments-${rowId}`)?.scrollIntoView({ behavior: 'smooth' })
-                      : undefined
-                  }
-                  upload={
-                    pageId
-                      ? (files) => {
-                          void (async () => {
-                            const uploaded = await Promise.all(
-                              files.map((file) => uploadDocumentAttachment(pageId, file, getAccessToken)),
-                            );
-                            const value = row.values[p.id];
-                            edit({
-                              [p.id]: [...(Array.isArray(value) ? value : []), ...uploaded.map((a) => a.storageId)],
-                            });
-                          })().catch((e) => toast.error(errorText(e)));
-                        }
-                      : undefined
-                  }
-                />
-              </div>
-            </div>
-          ))}
+          {database.properties
+            .filter(
+              (p) =>
+                p.type !== 'title' &&
+                !['created_time', 'created_by', 'edited_time', 'edited_by', 'unique_id'].includes(p.type),
+            )
+            .map(propertyRow)}
+          <details className="db-system-properties">
+            <summary className="cursor-pointer py-2 text-sm text-muted-foreground">Show more</summary>
+            {database.properties
+              .filter((p) => ['created_time', 'created_by', 'edited_time', 'edited_by', 'unique_id'].includes(p.type))
+              .map(propertyRow)}
+          </details>
         </div>
         {notice && (
           <p role="alert" className="text-sm text-destructive">
@@ -152,26 +190,27 @@ export function RowContent({
             {revisions ? 'Hide revisions' : 'Page revisions'}
           </Button>
           {data.canEdit && <RowMenu databaseId={databaseId} row={row} />}
-
         </div>
         {history && <CellHistory data={data} rowId={rowId} />}
         {revisions && page && (
           <RevisionHistory doc={page.doc} canEdit={data.canEdit} onRestored={() => setGeneration((g) => g + 1)} />
         )}
       </div>
-      {pageId ? (
-        <Suspense fallback={<p className="p-5 text-sm text-muted-foreground">Opening editor…</p>}>
-          <Editor
-            key={`${pageId}:${generation}`}
-            docId={pageId}
-            workspaceId={database.workspaceId}
-            editable={data.canEdit}
-          />
-        </Suspense>
-      ) : (
-        <p className="p-5 text-sm text-muted-foreground">Preparing notes…</p>
-      )}
-      <div className="p-5" id={`attachments-${rowId}`}>
+      <div className="db-row-notes mx-auto w-full max-w-5xl">
+        {pageId ? (
+          <Suspense fallback={<p className="p-5 text-sm text-muted-foreground">Opening editor…</p>}>
+            <Editor
+              key={`${pageId}:${generation}`}
+              docId={pageId}
+              workspaceId={database.workspaceId}
+              editable={data.canEdit}
+            />
+          </Suspense>
+        ) : (
+          <p className="p-5 text-sm text-muted-foreground">Preparing notes…</p>
+        )}
+      </div>
+      <div className="mx-auto w-full max-w-5xl p-5" id={`attachments-${rowId}`}>
         {pageId && <DocumentAttachments docId={pageId} canEdit={data.canEdit} />}
         <Comments data={data} rowId={rowId} />
       </div>

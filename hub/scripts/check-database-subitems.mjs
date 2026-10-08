@@ -112,35 +112,40 @@ try {
   await expect(grid).toHaveAttribute('aria-activedescendant', /-row1-title$/);
   await expect(page.getByRole('button', { name: 'Collapse sub-items' })).toHaveAttribute('aria-expanded', 'true');
   await grid.press('Shift+F10');
-  await expect(page.getByRole('button', { name: 'Add sub-item', exact: true })).toBeFocused();
-  await page.getByRole('button', { name: 'Move to top level' }).click();
+  await expect(page.getByRole('menuitem', { name: 'Add sub-item', exact: true })).toBeFocused();
+  await page.getByRole('menuitem', { name: 'Move to top level' }).click();
+  await page.waitForFunction(() => window.subitemsQC.calls.length > 0);
   expect(await page.evaluate(() => window.subitemsQC.calls.at(-1))).toEqual({
     path: 'databaseSubitems:setParent',
     args: { databaseId: 'database', rowId: 'row1', parentId: null },
   });
-  await page.getByRole('button', { name: 'Add sub-item', exact: true }).click();
+  await page.getByLabel('Row actions', { exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Add sub-item', exact: true }).click();
   expect(await page.evaluate(() => window.subitemsQC.calls.at(-1))).toEqual({
     path: 'databaseSubitems:add',
     args: { databaseId: 'database', rowId: 'row1' },
   });
-  await page.getByRole('button', { name: 'Archive…', exact: true }).click();
-  await page.getByRole('button', { name: 'Keep sub-items', exact: true }).click();
+  await page.getByLabel('Row actions', { exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Archive…', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Keep sub-items', exact: true }).click();
   expect(await page.evaluate(() => window.subitemsQC.calls.at(-1).args.edits[0])).toEqual({
     rowId: 'row1',
     values: {},
     archived: true,
     archiveChildren: false,
   });
-  await page.getByRole('button', { name: 'Archive…', exact: true }).click();
-  await page.getByRole('button', { name: 'Archive with sub-items', exact: true }).click();
+  await page.getByLabel('Row actions', { exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Archive…', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Archive with sub-items', exact: true }).click();
   expect(await page.evaluate(() => window.subitemsQC.calls.at(-1).args.edits[0].archiveChildren)).toBe(true);
-  await page.getByRole('button', { name: 'Add sub-item', exact: true }).press('Escape');
+  await grid.press('Shift+F10');
+  await page.getByRole('menuitem', { name: 'Add sub-item', exact: true }).press('Escape');
   await expect(page.getByLabel('Row actions', { exact: true })).toBeFocused();
-  await expect(page.locator('[data-row-actions]')).not.toHaveAttribute('open', '');
+  await expect(page.locator('[data-row-actions]')).toHaveAttribute('aria-expanded', 'false');
   // Menu glyph on an inactive canvas row opens the same keyboard-accessible menu.
   await click(3, 250);
-  await expect(page.getByRole('button', { name: 'Add sub-item', exact: true })).toBeFocused();
-  await page.getByRole('button', { name: 'Add sub-item', exact: true }).press('Escape');
+  await expect(page.getByRole('menuitem', { name: 'Add sub-item', exact: true })).toBeFocused();
+  await page.getByRole('menuitem', { name: 'Add sub-item', exact: true }).press('Escape');
   await grid.focus();
   await grid.press('Tab');
   expect(await page.evaluate(() => window.subitemsQC.calls.at(-1))).toEqual({

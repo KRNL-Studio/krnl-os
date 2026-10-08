@@ -1,8 +1,10 @@
+import { presentValue } from './presentation';
 import { RelationCell } from './RelationCell';
 import type { DatabaseRow } from '../../shared/databases';
 import { memo, useState } from 'react';
 import { formatDistanceToNow } from 'date-fns';
 import { Markdown } from '@/chat/Markdown';
+import { Popover, PopoverTrigger, PopoverContent } from '@/components/ui/popover';
 import { automatic, displayValue, parseCell, type CellValue, type Property } from '../../shared/databases';
 
 type Member = { id: string; name: string };
@@ -30,11 +32,13 @@ export const Cell = memo(function Cell({
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
   const [includeTime, setIncludeTime] = useState(false);
+  const [dateDraft, setDateDraft] = useState<Extract<CellValue, { start: string }> | null>(null);
   const names = Object.fromEntries(members.map((m) => [m.id, m.name]));
   const begin = () => {
     if (!editable || automatic(property.type)) return;
     setDraft(displayValue(value, property));
     setIncludeTime(!!(value && typeof value === 'object' && !Array.isArray(value) && value.start.includes('T')));
+    setDateDraft(value && typeof value === 'object' && !Array.isArray(value) ? value : null);
     setEditing(true);
   };
   const save = () => {
@@ -54,6 +58,89 @@ export const Cell = memo(function Cell({
     );
   if (property.type === 'relation')
     return <RelationCell property={property} value={value} relations={relations} editable={editable} commit={commit} />;
+  if (property.type === 'date' && editable) {
+    const date = editing ? dateDraft : value && typeof value === 'object' && !Array.isArray(value) ? value : null;
+    const saveDate = (patch: Partial<Extract<CellValue, { start: string }>>) => {
+      const next = { ...dateDraft, ...patch };
+      if (next.start) {
+        const complete = { ...next, start: next.start };
+        setDateDraft(complete);
+        commit(complete);
+      }
+    };
+    const text =
+      property.settings?.relative && date
+        ? formatDistanceToNow(new Date(date.start), { addSuffix: true })
+        : presentValue(value, property);
+    return (
+      <Popover
+        open={editing}
+        onOpenChange={(open) => {
+          if (open) begin();
+          else setEditing(false);
+        }}
+      >
+        <PopoverTrigger className="db-cell-value text-left" aria-label={`Edit ${property.name}`} title={text}>
+          <span className={`min-w-0 flex-1 truncate ${text ? '' : 'text-muted-foreground'}`}>{text || 'Empty'}</span>
+          <span className="db-cell-edit" aria-hidden>
+            ✎
+          </span>
+        </PopoverTrigger>
+        <PopoverContent
+          className="db-date-editor"
+          align="start"
+          onKeyDown={(event) => {
+            event.stopPropagation();
+            if (event.key === 'Escape') {
+              event.preventDefault();
+              setEditing(false);
+            }
+          }}
+        >
+          <label className="flex gap-2 items-center">
+            <input type="checkbox" checked={includeTime} onChange={(e) => setIncludeTime(e.target.checked)} />
+            Include time
+          </label>
+          <label>
+            Start
+            <input
+              autoFocus
+              type={includeTime ? 'datetime-local' : 'date'}
+              key={`start:${includeTime}`}
+              defaultValue={includeTime ? date?.start.replace(/Z$/, '') : date?.start.slice(0, 10)}
+              onBlur={(e) => {
+                if (e.target.value) saveDate({ start: e.target.value });
+              }}
+            />
+          </label>
+          <label>
+            End
+            <input
+              type={includeTime ? 'datetime-local' : 'date'}
+              key={`end:${includeTime}`}
+              defaultValue={includeTime ? date?.end?.replace(/Z$/, '') : date?.end?.slice(0, 10)}
+              onBlur={(e) => {
+                saveDate({ end: e.target.value || undefined });
+              }}
+            />
+          </label>
+          <label>
+            Time zone
+            <input
+              defaultValue={date?.timeZone ?? ''}
+              placeholder="Asia/Kolkata"
+              onBlur={(e) => {
+                saveDate({ timeZone: e.target.value || undefined });
+              }}
+            />
+          </label>
+          <button className="rounded border px-3 py-2" onClick={() => setEditing(false)}>
+            Done
+          </button>
+        </PopoverContent>
+      </Popover>
+    );
+  }
   if (editing) {
     const common = {
       'autoFocus': true,
@@ -97,51 +184,6 @@ export const Cell = memo(function Cell({
         </select>
       );
     }
-    if (property.type === 'date') {
-      const date = value && typeof value === 'object' && !Array.isArray(value) ? value : null;
-      return (
-        <div className="db-date-editor" onKeyDown={(e) => e.stopPropagation()}>
-          <label className="flex gap-2">
-            <input type="checkbox" checked={includeTime} onChange={(e) => setIncludeTime(e.target.checked)} />
-            Include time
-          </label>
-          <label>
-            Start
-            <input
-              autoFocus
-              type={includeTime ? 'datetime-local' : 'date'}
-              key={`start:${includeTime}`}
-              defaultValue={includeTime ? date?.start.replace(/Z$/, '') : date?.start.slice(0, 10)}
-              onBlur={(e) => {
-                if (e.target.value) commit({ ...date, start: e.target.value });
-              }}
-            />
-          </label>
-          <label>
-            End
-            <input
-              type={includeTime ? 'datetime-local' : 'date'}
-              key={`end:${includeTime}`}
-              defaultValue={includeTime ? date?.end?.replace(/Z$/, '') : date?.end?.slice(0, 10)}
-              onBlur={(e) => {
-                if (date?.start) commit({ ...date, start: date.start, end: e.target.value || undefined });
-              }}
-            />
-          </label>
-          <label>
-            Time zone
-            <input
-              defaultValue={date?.timeZone ?? ''}
-              placeholder="Asia/Kolkata"
-              onBlur={(e) => {
-                if (date?.start) commit({ ...date, start: date.start, timeZone: e.target.value || undefined });
-              }}
-            />
-          </label>
-          <button onClick={() => setEditing(false)}>Done</button>
-        </div>
-      );
-    }
     return (
       <input
         {...common}
@@ -163,13 +205,15 @@ export const Cell = memo(function Cell({
   }
   if (property.type === 'checkbox')
     return (
-      <input
-        type="checkbox"
-        aria-label={property.name}
-        checked={value === true}
-        disabled={!editable}
-        onChange={(e) => commit(e.target.checked)}
-      />
+      <label className="inline-flex min-w-11 items-center">
+        <input
+          type="checkbox"
+          aria-label={property.name}
+          checked={value === true}
+          disabled={!editable}
+          onChange={(e) => commit(e.target.checked)}
+        />
+      </label>
     );
   if (property.type === 'files')
     return (
@@ -197,7 +241,11 @@ export const Cell = memo(function Cell({
     );
   if (['select', 'status', 'multi_select'].includes(property.type))
     return (
-      <button className="flex max-w-full gap-1 overflow-hidden" onClick={begin} aria-label={`Edit ${property.name}`}>
+      <button
+        className="flex items-center max-w-full gap-1 overflow-hidden"
+        onClick={begin}
+        aria-label={`Edit ${property.name}`}
+      >
         {(Array.isArray(value) ? value : typeof value === 'string' ? [value] : []).map((id) => {
           const o = property.settings?.options?.find((o) => o.id === id);
           return (
@@ -208,7 +256,7 @@ export const Cell = memo(function Cell({
                 backgroundColor: o?.color.startsWith('#')
                   ? `${o.color}25`
                   : `color-mix(in srgb, ${o?.color ?? 'gray'} 18%, transparent)`,
-                color: o?.color,
+                color: 'var(--foreground)',
               }}
             >
               {o?.name ?? id}
@@ -218,13 +266,11 @@ export const Cell = memo(function Cell({
         {value == null && <span className="text-muted-foreground">—</span>}
       </button>
     );
-  let text = displayValue(value, property);
+  let text = presentValue(value, property);
   if (['person', 'created_by', 'edited_by'].includes(property.type))
     text = (Array.isArray(value) ? value : typeof value === 'string' ? [value] : [])
       .map((id) => names[id] ?? 'Member')
       .join(', ');
-  if (['created_time', 'edited_time'].includes(property.type) && typeof value === 'number')
-    text = new Date(value).toLocaleString();
   if (
     property.type === 'date' &&
     property.settings?.relative &&
@@ -244,7 +290,18 @@ export const Cell = memo(function Cell({
             : undefined
       : undefined;
   return (
-    <div className="db-cell-value" onDoubleClick={begin}>
+    <div
+      className="db-cell-value"
+      title={text}
+      onDoubleClick={begin}
+      onClick={(event) => {
+        if (
+          event.currentTarget.closest('.db-property-value') &&
+          !(event.target as HTMLElement).closest('a, button, input')
+        )
+          begin();
+      }}
+    >
       {property.type === 'title' ? (
         <button onClick={open} className="truncate font-medium text-left">
           {text || 'Untitled'}
@@ -261,7 +318,7 @@ export const Cell = memo(function Cell({
           {text}
         </a>
       ) : (
-        <span className="truncate">{text}</span>
+        <span className={`truncate ${text ? '' : 'text-muted-foreground'}`}>{text || 'Empty'}</span>
       )}
       {editable && !automatic(property.type) && (
         <button className="db-cell-edit" onClick={begin} aria-label={`Edit ${property.name}`}>

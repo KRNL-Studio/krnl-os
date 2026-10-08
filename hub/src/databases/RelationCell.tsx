@@ -31,7 +31,7 @@ export function RelationCell({
   return (
     <div className="relative flex w-full min-w-0 items-center gap-1">
       {relations?.rows.slice(0, 3).map((row) => (
-        <Link className="db-option min-w-0 truncate" key={row.id} to={row.href}>
+        <Link className="db-option min-w-0 truncate" title={row.title} key={row.id} to={row.href}>
           {row.title}
         </Link>
       ))}
@@ -49,7 +49,7 @@ export function RelationCell({
             {!!relations?.rows.length && (
               <div className="mb-2 flex max-h-40 flex-wrap gap-1 overflow-auto">
                 {relations.rows.map((row) => (
-                  <Link className="db-option max-w-full truncate" key={row.id} to={row.href}>
+                  <Link className="db-option max-w-full truncate" title={row.title} key={row.id} to={row.href}>
                     {row.title}
                   </Link>
                 ))}
@@ -59,6 +59,8 @@ export function RelationCell({
               <>
                 <input
                   autoFocus
+                  className="db-cell-input"
+                  placeholder="Search rows"
                   aria-label="Search related rows"
                   value={search}
                   onChange={(e) => {
@@ -68,7 +70,7 @@ export function RelationCell({
                 />
                 <div className="max-h-60 overflow-auto">
                   {page?.rows.map((row: { id: string; title: string }) => (
-                    <label className="flex gap-2 p-1" key={row.id}>
+                    <label className="flex gap-2 items-center rounded px-2 py-1 hover:bg-muted" key={row.id}>
                       <input
                         type="checkbox"
                         checked={links.includes(row.id)}

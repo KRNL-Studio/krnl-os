@@ -1,4 +1,12 @@
-import { useState } from 'react';
+import { useState, useRef, type ReactNode } from 'react';
+import { ListFilter, ArrowDownWideNarrow, Search, MoreHorizontal, Settings2 } from 'lucide-react';
+import {
+  DropdownMenu,
+  DropdownMenuTrigger,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+} from '@/components/ui/dropdown-menu';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
@@ -33,7 +41,7 @@ function FilterEditor({
   if (filter.op === 'and' || filter.op === 'or')
     return (
       <div className="rounded-md border p-3 space-y-2">
-        <div className="flex gap-2 items-center">
+        <div className="flex flex-wrap gap-2 items-center">
           <select
             aria-label="Filter group"
             value={filter.op}
@@ -87,7 +95,7 @@ function FilterEditor({
   const leaf = filter as Exclude<Filter, { filters: Filter[] }>;
   const property = properties.find((p) => p.id === leaf.propertyId) ?? properties[0];
   return (
-    <div className="flex flex-wrap items-center gap-2">
+    <div className="db-filter-condition flex flex-wrap items-center gap-2">
       <select
         aria-label="Filter property"
         value={property.id}
@@ -208,8 +216,12 @@ export function ViewControls({
   editable,
   search,
   setSearch,
+  type = 'table',
+  actions,
   description = 'Shared with everyone who can see this database.',
 }: {
+  type?: import('../../shared/databases').ViewType;
+  actions?: ReactNode;
   description?: string;
   properties: Property[];
   members: { id: string; name: string }[];
@@ -219,27 +231,80 @@ export function ViewControls({
   search: string;
   setSearch: (search: string) => void;
 }) {
-  const [panel, setPanel] = useState(false);
+  const [panel, setPanel] = useState<string | null>(null);
+  const [searching, setSearching] = useState(false);
+  const searchButton = useRef<HTMLButtonElement>(null);
   const visible = config.visibleProperties ?? properties.map((p) => p.id);
   return (
     <>
-      <Input
-        aria-label="Search this database"
-        placeholder="Search this database"
-        className="max-w-xs min-w-32"
-        value={search}
-        onChange={(e) => setSearch(e.target.value)}
-      />
-      <Button variant="outline" size="sm" onClick={() => setPanel(true)}>
-        View options
+      {searching && (
+        <Input
+          autoFocus
+          aria-label="Search this database"
+          placeholder="Search…"
+          className="db-search"
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          onKeyDown={(e) => {
+            if (e.key === 'Escape') {
+              setSearch('');
+              setSearching(false);
+              searchButton.current?.focus();
+            }
+          }}
+        />
+      )}
+      <Button variant="ghost" size="sm" aria-label="Filter" title="Filter" onClick={() => setPanel('Filter')}>
+        <ListFilter />
+        <span className="hidden sm:inline">Filter</span>
       </Button>
-      <Sheet open={panel} onOpenChange={setPanel}>
+      <Button variant="ghost" size="sm" aria-label="Sort" title="Sort" onClick={() => setPanel('Sort')}>
+        <ArrowDownWideNarrow />
+        <span className="hidden sm:inline">Sort</span>
+      </Button>
+      <Button
+        variant="ghost"
+        size="icon-sm"
+        ref={searchButton}
+        aria-label="Search"
+        title="Search"
+        aria-expanded={searching}
+        onClick={() => setSearching(!searching)}
+      >
+        <Search />
+      </Button>
+      <DropdownMenu>
+        <DropdownMenuTrigger
+          render={<Button variant="ghost" size="icon-sm" />}
+          aria-label="Database actions"
+          title="Database actions"
+        >
+          <MoreHorizontal />
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end" className="min-w-56">
+          <DropdownMenuItem onClick={() => setPanel('View settings')}>
+            <Settings2 />
+            View settings
+          </DropdownMenuItem>
+          <DropdownMenuSeparator />
+          {actions}
+        </DropdownMenuContent>
+      </DropdownMenu>
+      <Sheet
+        open={!!panel}
+        onOpenChange={(open) => {
+          if (!open) setPanel(null);
+        }}
+      >
         <SheetContent className="w-full! max-w-xl! overflow-y-auto">
           <SheetHeader>
-            <SheetTitle>View options</SheetTitle>
+            <SheetTitle>{panel}</SheetTitle>
             <SheetDescription>{description}</SheetDescription>
           </SheetHeader>
           <div className="space-y-6 p-5 db-controls">
+            {panel === 'View settings' && (
+              <LayoutSettings type={type} properties={properties} config={config} change={change} editable={editable} />
+            )}
             <fieldset disabled={!editable} className="space-y-3">
               <legend className="mb-2 font-medium">Filters</legend>
               <FilterEditor
@@ -386,5 +451,118 @@ export function ViewControls({
         </SheetContent>
       </Sheet>
     </>
+  );
+}
+
+function LayoutSettings({
+  type,
+  properties,
+  config,
+  change,
+  editable,
+}: {
+  type: import('../../shared/databases').ViewType;
+  properties: Property[];
+  config: ViewConfig;
+  change: (config: ViewConfig) => void;
+  editable: boolean;
+}) {
+  const settings = config.settings ?? {};
+  const select = (
+    key: keyof NonNullable<ViewConfig['settings']>,
+    label: string,
+    choices: { id: string; name: string }[],
+    fallback = '',
+  ) => (
+    <label className="flex items-center justify-between gap-3 text-sm">
+      {label}
+      <select
+        aria-label={label}
+        value={String(settings[key] ?? fallback)}
+        onChange={(e) => change({ ...config, settings: { ...settings, [key]: e.target.value || undefined } })}
+      >
+        <option value="">{key === 'swimlane' ? 'None' : key === 'endDateProperty' ? 'Date range' : 'Automatic'}</option>
+        {choices.map((choice) => (
+          <option key={choice.id} value={choice.id}>
+            {choice.name}
+          </option>
+        ))}
+      </select>
+    </label>
+  );
+  const dates = properties.filter((p) => p.type === 'date');
+  return (
+    <fieldset disabled={!editable} className="space-y-3">
+      <legend className="font-medium mb-3">Layout · {type[0].toUpperCase() + type.slice(1)}</legend>
+      {type === 'board' && (
+        <>
+          {select(
+            'swimlane',
+            'Swimlanes',
+            properties.filter((p) => ['select', 'status', 'person'].includes(p.type) && p.id !== config.groupBy),
+          )}
+          <label className="flex items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              checked={(settings as typeof settings & { showEmptyGroups?: boolean }).showEmptyGroups ?? false}
+              onChange={(e) => {
+                const next = { ...settings, showEmptyGroups: e.target.checked };
+                change({ ...config, settings: next });
+              }}
+            />
+            Show empty unassigned group
+          </label>
+        </>
+      )}
+      {type === 'gallery' && (
+        <>
+          {select(
+            'coverProperty',
+            'Cover',
+            properties.filter((p) => p.type === 'files'),
+          )}
+          {select(
+            'cardSize',
+            'Card size',
+            ['small', 'medium', 'large'].map((id) => ({ id, name: id[0].toUpperCase() + id.slice(1) })),
+            'medium',
+          )}
+        </>
+      )}
+      {['calendar', 'timeline'].includes(type) && select('dateProperty', 'Date property', dates)}
+      {type === 'calendar' &&
+        select(
+          'calendarMode',
+          'Calendar mode',
+          [
+            { id: 'month', name: 'Month' },
+            { id: 'week', name: 'Week' },
+          ],
+          'month',
+        )}
+      {type === 'timeline' && (
+        <>
+          {select(
+            'timelineZoom',
+            'Timeline zoom',
+            ['day', 'week', 'month', 'quarter'].map((id) => ({ id, name: id[0].toUpperCase() + id.slice(1) })),
+            'day',
+          )}
+          {select(
+            'endDateProperty',
+            'End date',
+            dates.filter((p) => p.id !== (settings.dateProperty ?? dates[0]?.id)),
+          )}
+          <label className="flex items-center gap-2 text-sm">
+            <input
+              type="checkbox"
+              checked={settings.timelineTable !== false}
+              onChange={(e) => change({ ...config, settings: { ...settings, timelineTable: e.target.checked } })}
+            />
+            Show properties
+          </label>
+        </>
+      )}
+    </fieldset>
   );
 }

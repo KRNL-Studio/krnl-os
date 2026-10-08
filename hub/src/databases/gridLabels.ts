@@ -1,4 +1,5 @@
-import { displayValue, type DatabaseRow, type Property } from '../../shared/databases';
+import { presentValue } from './presentation';
+import { type DatabaseRow, type Property } from '../../shared/databases';
 import { formatDistanceToNow } from 'date-fns';
 export function gridLabels(members: { id: string; name: string }[]) {
   const names = new Map(members.map((m) => [m.id, m.name]));
@@ -26,13 +27,11 @@ export function gridLabels(members: { id: string; name: string }[]) {
         ? (Array.isArray(value) ? value : typeof value === 'string' ? [value] : [])
             .map((id) => names.get(id) ?? 'Member')
             .join(', ')
-        : ['created_time', 'edited_time'].includes(p.type) && typeof value === 'number'
-          ? new Date(value).toLocaleString()
-          : p.type === 'files'
-            ? Array.isArray(value) && value.length
-              ? `${value.length} file${value.length === 1 ? '' : 's'}`
-              : 'Attach files'
-            : displayValue(value, p);
+        : p.type === 'files'
+          ? Array.isArray(value) && value.length
+            ? `${value.length} file${value.length === 1 ? '' : 's'}`
+            : 'Attach files'
+          : presentValue(value, p);
       cells.set(
         p,
         p.type === 'text'

@@ -7,18 +7,39 @@ import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
 import { errorText } from '@/lib/errors';
-import { propertyTypes, rollupOperations, type Property } from '../../shared/databases';
+import { propertyTypes, rollupOperations, resultType, type Property } from '../../shared/databases';
+
+function colorInputValue(color: string) {
+  const canvas = document.createElement('canvas');
+  canvas.width = canvas.height = 1;
+  const context = canvas.getContext('2d')!;
+  context.fillStyle = '#3b82f6';
+  context.fillStyle = color;
+  context.fillRect(0, 0, 1, 1);
+  return `#${[...context.getImageData(0, 0, 1, 1).data]
+    .slice(0, 3)
+    .map((value) => value.toString(16).padStart(2, '0'))
+    .join('')}`;
+}
 
 export function PropertyEditor({
   databaseId,
   properties,
   conversion,
+  open: controlledOpen,
+  onOpenChange,
+  returnFocus,
 }: {
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  returnFocus?: () => HTMLElement | null;
   databaseId: Id<'databases'>;
   properties: Property[];
   conversion?: { target: Property; batchId: string; cursor: string | null };
 }) {
-  const [open, setOpen] = useState(false);
+  const [localOpen, setLocalOpen] = useState(false);
+  const open = controlledOpen ?? localOpen;
+  const setOpen = onOpenChange ?? setLocalOpen;
   const [draft, setDraft] = useState<Property | null>(null);
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState(0);
@@ -61,11 +82,13 @@ export function PropertyEditor({
   };
   return (
     <>
-      <Button size="sm" variant="outline" onClick={() => setOpen(true)}>
-        Properties
-      </Button>
+      {controlledOpen === undefined && (
+        <Button size="sm" variant="outline" onClick={() => setOpen(true)}>
+          Properties
+        </Button>
+      )}
       <Sheet open={open} onOpenChange={setOpen}>
-        <SheetContent className="w-full! max-w-lg! overflow-y-auto">
+        <SheetContent finalFocus={returnFocus} className="w-full! max-w-lg! overflow-y-auto">
           <SheetHeader>
             <SheetTitle>Properties</SheetTitle>
             <SheetDescription>Names can change. Row values keep their history.</SheetDescription>
@@ -232,7 +255,7 @@ export function PropertyEditor({
                     )}
                   </div>
                 )}
-                {draft.type === 'number' && (
+                {resultType(draft) === 'number' && (
                   <>
                     <label className="flex gap-2">
                       Format
@@ -315,7 +338,7 @@ export function PropertyEditor({
                           <input
                             aria-label={`Colour for ${option.name}`}
                             type="color"
-                            value={option.color.startsWith('#') ? option.color : '#3b82f6'}
+                            value={colorInputValue(option.color)}
                             onChange={(e) => patch({ color: e.target.value })}
                           />
                           {draft.type === 'status' && (

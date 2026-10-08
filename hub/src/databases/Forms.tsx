@@ -5,6 +5,7 @@ import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
 import type { FormField } from '../../convex/databaseForms';
 import { automatic, type Values } from '../../shared/databases';
+import { DropdownMenuItem } from '@/components/ui/dropdown-menu';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
@@ -24,18 +25,32 @@ const publicTypes = [
   'email',
   'phone',
 ];
-export function Forms({ database }: { database: Doc<'databases'> }) {
-  const [open, setOpen] = useState(false);
+export function Forms({
+  database,
+  open: controlledOpen,
+  onOpenChange,
+  returnFocus,
+}: {
+  database: Doc<'databases'>;
+  open?: boolean;
+  onOpenChange?: (open: boolean) => void;
+  returnFocus?: () => HTMLElement | null;
+}) {
+  const [localOpen, setLocalOpen] = useState(false);
+  const open = controlledOpen ?? localOpen;
+  const setOpen = onOpenChange ?? setLocalOpen;
   const [selected, setSelected] = useState<Id<'databaseForms'> | 'new'>('new');
   const forms = useQuery(api.databaseForms.list, open ? { databaseId: database._id } : 'skip');
   const form = forms?.find((f) => f._id === selected);
   return (
     <>
-      <Button size="sm" variant="outline" onClick={() => setOpen(true)}>
-        Forms
-      </Button>
+      {controlledOpen === undefined && (
+        <Button size="sm" variant="outline" onClick={() => setOpen(true)}>
+          Forms
+        </Button>
+      )}
       <Sheet open={open} onOpenChange={setOpen}>
-        <SheetContent className="w-full! max-w-2xl! overflow-y-auto">
+        <SheetContent finalFocus={returnFocus} className="w-full! max-w-2xl! overflow-y-auto">
           <SheetHeader>
             <SheetTitle>Forms</SheetTitle>
             <SheetDescription>Collect responses as rows. Public links start off.</SheetDescription>
@@ -175,7 +190,7 @@ function FormBuilder({
           .map((p) => (
             <div className="flex gap-3 items-center" key={p.id}>
               <span className="text-sm w-28 shrink-0">{p.name}</span>
-              <div className="db-selected flex-1 p-1">
+              <div className="db-property-value min-w-0 flex-1 p-2 rounded">
                 <Cell
                   property={p}
                   value={defaults[p.id]}
@@ -282,11 +297,12 @@ function FormBuilder({
   );
 }
 
-export function WatchDatabase({ databaseId }: { databaseId: Id<'databases'> }) {
+export function WatchDatabase({ databaseId, menu = false }: { databaseId: Id<'databases'>; menu?: boolean }) {
   const watching = useQuery(api.databaseForms.watching, { databaseId });
   const watch = useMutation(api.databaseForms.watch);
   return (
     <Button
+      render={menu ? <DropdownMenuItem /> : undefined}
       size="sm"
       variant="ghost"
       onClick={() => void watch({ databaseId, watching: !watching }).catch((e) => toast.error(errorText(e)))}

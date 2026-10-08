@@ -1,3 +1,4 @@
+import { ChevronLeft, ChevronRight } from 'lucide-react';
 import { memo, useCallback, useEffect, useMemo, useRef, useState, type PointerEvent, type KeyboardEvent } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import type { ViewProps } from './Views';
@@ -315,78 +316,30 @@ export function Timeline(props: ViewProps) {
         >
           Today
         </Button>
-        <Button size="sm" variant="ghost" onClick={() => props.setAnchor(shiftDay(props.anchor, -365))}>
-          Previous year
+        <Button
+          size="icon-sm"
+          variant="ghost"
+          aria-label="Previous dates"
+          onClick={() =>
+            props.setAnchor(
+              shiftDay(props.anchor, -Math.max(1, Math.floor((scroll.current?.clientWidth ?? 700) / scale))),
+            )
+          }
+        >
+          <ChevronLeft />
         </Button>
-        <Button size="sm" variant="ghost" onClick={() => props.setAnchor(shiftDay(props.anchor, 365))}>
-          Next year
+        <Button
+          size="icon-sm"
+          variant="ghost"
+          aria-label="Next dates"
+          onClick={() =>
+            props.setAnchor(
+              shiftDay(props.anchor, Math.max(1, Math.floor((scroll.current?.clientWidth ?? 700) / scale))),
+            )
+          }
+        >
+          <ChevronRight />
         </Button>
-        <label>
-          Zoom{' '}
-          <select
-            aria-label="Timeline zoom"
-            value={zoom}
-            onChange={(e) =>
-              props.change({ ...props.config, settings: { ...settings, timelineZoom: e.target.value as typeof zoom } })
-            }
-          >
-            {Object.keys(scales).map((value) => (
-              <option key={value} value={value}>
-                {value}
-              </option>
-            ))}
-          </select>
-        </label>
-        <label>
-          Start date{' '}
-          <select
-            aria-label="Timeline start date"
-            value={property.id}
-            onChange={(e) =>
-              props.change({
-                ...props.config,
-                settings: { ...settings, dateProperty: e.target.value, endDateProperty: undefined },
-              })
-            }
-          >
-            {props.allProperties
-              .filter((p) => p.type === 'date')
-              .map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-          </select>
-        </label>
-        <label>
-          End date{' '}
-          <select
-            aria-label="Timeline end date"
-            value={endProperty?.id ?? ''}
-            onChange={(e) =>
-              props.change({ ...props.config, settings: { ...settings, endDateProperty: e.target.value || undefined } })
-            }
-          >
-            <option value="">Date range</option>
-            {props.allProperties
-              .filter((p) => p.type === 'date' && p.id !== property.id)
-              .map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-          </select>
-        </label>
-        <label>
-          <input
-            type="checkbox"
-            checked={showTable}
-            onChange={(e) =>
-              props.change({ ...props.config, settings: { ...settings, timelineTable: e.target.checked } })
-            }
-          />{' '}
-          Show properties
-        </label>
       </div>
       <div className="db-timeline-layout">
         <div
@@ -523,6 +476,13 @@ export function Timeline(props: ViewProps) {
                       disabled={!props.editable}
                       aria-label={`Change end of ${name(row)}`}
                     />
+                    <button
+                      className="db-timeline-phone"
+                      aria-label={`Open ${name(row)}`}
+                      onClick={() => props.open(row)}
+                    >
+                      {name(row)}
+                    </button>
                   </div>
                 </div>
               );

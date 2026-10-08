@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { useConvex, useMutation, useQuery } from 'convex/react';
 import { useParams } from 'react-router';
 import { toast } from 'sonner';
@@ -10,6 +10,8 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { PageHeader } from '@/shell/PageHeader';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
+import { Lock, Plus } from 'lucide-react';
+import { DropdownMenuItem, DropdownMenuSeparator } from '@/components/ui/dropdown-menu';
 import { errorText } from '@/lib/errors';
 import { ViewSkeleton } from './ViewSkeleton';
 import { ViewControls } from './ViewControls';
@@ -54,6 +56,7 @@ function Database({ databaseId }: { databaseId: Id<'databases'> }) {
   const [newView, setNewView] = useState(false);
   const [viewName, setViewName] = useState('');
   const [viewActions, setViewActions] = useState(false);
+  const controls = useRef<HTMLDivElement>(null);
   const deleteView = useMutation(api.databases.deleteView);
   const [visibility, setVisibility] = useState<'shared' | 'personal'>('shared');
   const [viewType, setViewType] = useState<ViewType>('table');
@@ -94,81 +97,79 @@ function Database({ databaseId }: { databaseId: Id<'databases'> }) {
       />
       <div className="min-w-0 px-4 py-5 sm:px-6">
         {database.description && <p className="mb-4 text-sm text-muted-foreground">{database.description}</p>}
-        {(['shared', 'personal'] as const).map((group) => {
-          const groupViews = views.filter((v) => (v.visibility ?? 'shared') === group);
-          if (!groupViews.length && group === 'personal') return null;
-          return (
-            <div
-              key={group}
-              className="db-view-tabs"
-              role="tablist"
-              aria-label={group === 'shared' ? 'Shared views' : 'My views'}
+        <div ref={controls} className="db-database-toolbar">
+          <div className="db-view-tabs" role="tablist" aria-label="Database views">
+            {views.map((v, index) => (
+              <button
+                key={v._id}
+                role="tab"
+                aria-selected={view?._id === v._id}
+                tabIndex={view?._id === v._id ? 0 : -1}
+                className={`shrink-0 px-3 py-2 text-sm border-b-2 ${view?._id === v._id ? 'border-primary text-primary' : 'border-transparent text-muted-foreground'}`}
+                onClick={() => setViewId(v._id)}
+                onKeyDown={(event) => {
+                  const next =
+                    event.key === 'Home'
+                      ? 0
+                      : event.key === 'End'
+                        ? views.length - 1
+                        : event.key === 'ArrowRight'
+                          ? (index + 1) % views.length
+                          : event.key === 'ArrowLeft'
+                            ? (index + views.length - 1) % views.length
+                            : -1;
+                  if (next >= 0) {
+                    event.preventDefault();
+                    setViewId(views[next]._id);
+                    event.currentTarget.parentElement
+                      ?.querySelectorAll<HTMLButtonElement>('[role="tab"]')
+                      .item(next)
+                      ?.focus();
+                  }
+                }}
+              >
+                {v.visibility === 'personal' && <Lock className="inline size-3 mr-1" aria-label="Personal view" />}
+                {v.name}
+              </button>
+            ))}
+            <Button
+              size="icon-sm"
+              variant="ghost"
+              aria-label="Add view"
+              title="Add view"
+              onClick={() => {
+                setVisibility(canEdit ? 'shared' : 'personal');
+                setViewName('');
+                setNewView(true);
+              }}
             >
-              <span className="db-view-group">{group === 'shared' ? 'Shared' : 'My views'}</span>
-              {groupViews.map((v, index) => (
-                <button
-                  key={v._id}
-                  role="tab"
-                  aria-selected={view?._id === v._id}
-                  tabIndex={view?._id === v._id ? 0 : -1}
-                  className={`shrink-0 px-3 py-2 text-sm border-b-2 ${view?._id === v._id ? 'border-primary text-primary' : 'border-transparent text-muted-foreground'}`}
-                  onClick={() => setViewId(v._id)}
-                  onKeyDown={(event) => {
-                    const next =
-                      event.key === 'Home'
-                        ? 0
-                        : event.key === 'End'
-                          ? groupViews.length - 1
-                          : event.key === 'ArrowRight'
-                            ? (index + 1) % groupViews.length
-                            : event.key === 'ArrowLeft'
-                              ? (index + groupViews.length - 1) % groupViews.length
-                              : -1;
-                    if (next >= 0) {
-                      event.preventDefault();
-                      setViewId(groupViews[next]._id);
-                      event.currentTarget.parentElement
-                        ?.querySelectorAll<HTMLButtonElement>('[role="tab"]')
-                        .item(next)
-                        ?.focus();
+              <Plus />
+            </Button>
+          </div>
+          {view && (
+            <DatabaseView
+              key={view._id}
+              data={data}
+              view={view}
+              onViewActions={
+                canEdit || view.visibility === 'personal'
+                  ? () => {
+                      setViewName(view.name);
+                      setVisibility(view.visibility ?? 'shared');
+                      setViewActions(true);
                     }
-                  }}
-                >
-                  {v.name}
-                </button>
-              ))}
-            </div>
-          );
-        })}
-        <Button
-          size="sm"
-          variant="ghost"
-          className="mb-3"
-          onClick={() => {
-            setVisibility(canEdit ? 'shared' : 'personal');
-            setViewName('');
-            setNewView(true);
-          }}
-        >
-          + View
-        </Button>
-        {view && (canEdit || view.visibility === 'personal') && (
-          <Button
-            className="mb-3"
-            size="sm"
-            variant="ghost"
-            onClick={() => {
-              setViewName(view.name);
-              setViewActions(true);
-            }}
-          >
-            View actions
-          </Button>
-        )}
-        {view && <DatabaseView key={view._id} data={data} view={view} />}
+                  : undefined
+              }
+            />
+          )}
+        </div>
       </div>
       <Sheet open={viewActions} onOpenChange={setViewActions}>
-        <SheetContent>
+        <SheetContent
+          finalFocus={() =>
+            controls.current?.querySelector<HTMLButtonElement>('[aria-label="Database actions"]') ?? null
+          }
+        >
           <SheetHeader>
             <SheetTitle>View actions</SheetTitle>
             <SheetDescription>
@@ -212,33 +213,49 @@ function Database({ databaseId }: { databaseId: Id<'databases'> }) {
             >
               Delete view
             </Button>
-            {canEdit && view.visibility === 'personal' && (
-              <Button
-                variant="outline"
-                onClick={async () => {
-                  try {
-                    const id = await saveView({
-                      databaseId,
-                      name: view.name,
-                      type: view.type,
-                      config: view.config,
-                      visibility: 'shared',
-                    });
-                    setViewId(id);
-                    setViewActions(false);
-                  } catch (e) {
-                    toast.error(errorText(e));
-                  }
-                }}
-              >
-                Duplicate as shared view
-              </Button>
+            {(canEdit || view.visibility === 'personal') && (
+              <>
+                <label className="flex items-center gap-2 text-sm db-controls">
+                  Duplicate as
+                  <select
+                    aria-label="Duplicate view visibility"
+                    value={visibility}
+                    onChange={(event) => setVisibility(event.target.value as typeof visibility)}
+                  >
+                    {canEdit && <option value="shared">Shared</option>}
+                    <option value="personal">Personal</option>
+                  </select>
+                </label>
+                <Button
+                  variant="outline"
+                  onClick={async () => {
+                    try {
+                      const id = await saveView({
+                        databaseId,
+                        name: view.name,
+                        type: view.type,
+                        config: view.config,
+                        visibility,
+                      });
+                      setViewId(id);
+                      setViewActions(false);
+                    } catch (e) {
+                      toast.error(errorText(e));
+                    }
+                  }}
+                >
+                  Duplicate view
+                </Button>
+              </>
             )}
           </div>
         </SheetContent>
       </Sheet>
       <Sheet open={newView} onOpenChange={setNewView}>
-        <SheetContent>
+        <SheetContent
+          finalFocus={() => controls.current?.querySelector<HTMLButtonElement>('[aria-label="Add view"]') ?? null}
+          className="overflow-y-auto"
+        >
           <SheetHeader>
             <SheetTitle>New view</SheetTitle>
             <SheetDescription>
@@ -265,19 +282,27 @@ function Database({ databaseId }: { databaseId: Id<'databases'> }) {
                 <option value="personal">Personal</option>
               </select>
             </label>
-            <select aria-label="View type" value={viewType} onChange={(e) => setViewType(e.target.value as ViewType)}>
-              {(['table', 'board', 'list', 'gallery', 'calendar', 'timeline'] as const).map((v) => (
-                <option key={v} value={v}>
-                  {v}
-                </option>
-              ))}
-            </select>
+            <label className="block space-y-2">
+              Layout
+              <select
+                className="block w-full"
+                aria-label="View type"
+                value={viewType}
+                onChange={(e) => setViewType(e.target.value as ViewType)}
+              >
+                {(['table', 'board', 'list', 'gallery', 'calendar', 'timeline'] as const).map((v) => (
+                  <option key={v} value={v}>
+                    {v[0].toUpperCase() + v.slice(1)}
+                  </option>
+                ))}
+              </select>
+            </label>
             <Button
               onClick={async () => {
                 try {
                   const id = await saveView({
                     databaseId,
-                    name: viewName || viewType,
+                    name: viewName || viewType[0].toUpperCase() + viewType.slice(1),
                     type: viewType,
                     visibility,
                     config:
@@ -311,7 +336,9 @@ export function DatabaseView({
   embedded = false,
   settingsEditable,
   initialSource,
+  onViewActions,
 }: {
+  onViewActions?: () => void;
   data: DatabaseData;
   view: Doc<'databaseViews'>;
   onConfig?: (config: ViewConfig) => void;
@@ -334,6 +361,10 @@ export function DatabaseView({
   });
   const config: ViewConfig = draft?.base === draftBase ? draft.value : view.config;
   const [search, setSearch] = useState('');
+  const toolbar = useRef<HTMLDivElement>(null);
+  const returnFocus = () =>
+    toolbar.current?.querySelector<HTMLButtonElement>('[aria-label="Database actions"]') ?? null;
+  const [action, setAction] = useState<'properties' | 'forms' | 'import' | 'export' | null>(null);
   const [anchor, setAnchor] = useState(() => new Date().toISOString().slice(0, 10));
   const [selected, setSelected] = useState<DatabaseRow | null>(null);
   const [lastBatch, setLastBatch] = useState<string>();
@@ -494,8 +525,83 @@ export function DatabaseView({
   };
   return (
     <>
-      <div className="mb-4 flex flex-wrap items-center gap-2">
+      <div ref={toolbar} className={`db-view-toolbar ${embedded ? 'db-embed-controls' : ''}`}>
         <ViewControls
+          type={view.type}
+          actions={
+            <>
+              {data.canEdit && !embedded && (
+                <>
+                  <DropdownMenuItem onClick={() => setAction('properties')}>Properties</DropdownMenuItem>
+                  <DropdownMenuItem onClick={() => setAction('forms')}>Forms</DropdownMenuItem>
+                </>
+              )}
+              {sessionOnly && draft && (
+                <Button
+                  render={<DropdownMenuItem />}
+                  size="sm"
+                  variant="outline"
+                  onClick={async () => {
+                    try {
+                      await save({
+                        databaseId,
+                        name: `${view.name} (personal)`,
+                        type: view.type,
+                        config,
+                        visibility: 'personal',
+                      });
+                      toast.success('Personal view saved.');
+                    } catch (e) {
+                      toast.error(errorText(e));
+                    }
+                  }}
+                >
+                  Save as personal view
+                </Button>
+              )}
+              {lastBatch && (
+                <Button
+                  render={<DropdownMenuItem />}
+                  size="sm"
+                  variant="ghost"
+                  onClick={async () => {
+                    try {
+                      let cursor: string | undefined;
+                      const undoId = crypto.randomUUID();
+                      let conflicts = 0;
+                      do {
+                        const result = await undo({ databaseId, batchId: lastBatch, undoId, cursor });
+                        cursor = result.cursor ?? undefined;
+                        conflicts += result.conflicts;
+                      } while (cursor);
+                      setLastBatch(undefined);
+                      toast.success(conflicts ? `Undone. ${conflicts} later changes kept.` : 'Batch undone');
+                    } catch (e) {
+                      toast.error(errorText(e));
+                    }
+                  }}
+                >
+                  Undo batch
+                </Button>
+              )}
+              <WatchDatabase databaseId={databaseId} menu />
+              {!embedded && (
+                <>
+                  <DropdownMenuSeparator />
+                  {data.canEdit && !data.database.conversion && (
+                    <DropdownMenuItem onClick={() => setAction('import')}>Import CSV</DropdownMenuItem>
+                  )}
+                  <DropdownMenuItem onClick={() => setAction('export')}>Export</DropdownMenuItem>
+                </>
+              )}
+              {onViewActions && (
+                <>
+                  <DropdownMenuSeparator />
+                  <DropdownMenuItem onClick={onViewActions}>Manage view</DropdownMenuItem>
+                </>
+              )}
+            </>
+          }
           properties={data.database.properties}
           members={members}
           config={config}
@@ -513,68 +619,36 @@ export function DatabaseView({
           search={search}
           setSearch={setSearch}
         />
-        <WatchDatabase databaseId={databaseId} />
-        {sessionOnly && draft && (
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={async () => {
-              try {
-                await save({
-                  databaseId,
-                  name: `${view.name} (personal)`,
-                  type: view.type,
-                  config,
-                  visibility: 'personal',
-                });
-                toast.success('Personal view saved. Find it under My views.');
-              } catch (e) {
-                toast.error(errorText(e));
-              }
-            }}
-          >
-            Save as personal view
-          </Button>
-        )}
         {data.canEdit && !embedded && (
           <>
             <PropertyEditor
               databaseId={databaseId}
               properties={data.database.properties}
               conversion={data.database.conversion}
+              returnFocus={returnFocus}
+              open={action === 'properties'}
+              onOpenChange={(open) => {
+                if (!open) setAction(null);
+              }}
             />
             <TemplateMenu database={data.database} added={setLastBatch} />
-            <Forms database={data.database} />
-            {lastBatch && (
-              <Button
-                size="sm"
-                variant="ghost"
-                onClick={async () => {
-                  try {
-                    let cursor: string | undefined;
-                    const undoId = crypto.randomUUID();
-                    let conflicts = 0;
-                    do {
-                      const result = await undo({ databaseId, batchId: lastBatch, undoId, cursor });
-                      cursor = result.cursor ?? undefined;
-                      conflicts += result.conflicts;
-                    } while (cursor);
-                    setLastBatch(undefined);
-                    toast.success(conflicts ? `Undone. ${conflicts} later changes kept.` : 'Batch undone');
-                  } catch (e) {
-                    toast.error(errorText(e));
-                  }
-                }}
-              >
-                Undo batch
-              </Button>
-            )}
+            <Forms
+              database={data.database}
+              returnFocus={returnFocus}
+              open={action === 'forms'}
+              onOpenChange={(open) => {
+                if (!open) setAction(null);
+              }}
+            />
           </>
         )}
       </div>
       {!embedded && (
-        <div className="mb-3">
+        <div>
           <ImportExport
+            returnFocus={returnFocus}
+            mode={action === 'import' || action === 'export' ? action : null}
+            onClose={() => setAction(null)}
             database={data.database}
             request={request}
             visible={visible}
@@ -605,9 +679,14 @@ export function DatabaseView({
                 </Button>
               )}
               {rows.metadata && rows.metadata.total === 0 && view.type === 'table' && (
-                <p className="px-3 py-4 text-sm text-muted-foreground">
-                  No matching rows. Change the filters or add a row.
-                </p>
+                <div className="px-3 py-5 space-y-1 text-sm">
+                  <p className="font-medium">{data.database.rowCount === 0 ? 'No rows yet' : 'No matching rows'}</p>
+                  <p className="text-muted-foreground">
+                    {data.database.rowCount === 0
+                      ? 'Add a row or import a CSV to get started.'
+                      : 'Try another search or change the filters.'}
+                  </p>
+                </div>
               )}
               {rows.metadata ? (
                 view.type === 'table' ? (
@@ -682,7 +761,7 @@ export function DatabaseView({
           if (!open) setSelected(null);
         }}
       >
-        <SheetContent className="w-full! max-w-2xl! overflow-y-auto">
+        <SheetContent className="db-row-peek w-full! max-w-2xl! overflow-y-auto">
           <SheetHeader className="sr-only">
             <SheetTitle>Row page</SheetTitle>
             <SheetDescription>Properties, notes and comments.</SheetDescription>

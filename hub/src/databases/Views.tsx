@@ -74,7 +74,9 @@ function Fields({ row, props }: { row: DatabaseRow; props: ViewProps }) {
         .filter((p) => p.type !== 'title')
         .map((p) => (
           <div key={p.id} className="flex gap-2 items-center text-xs min-w-0">
-            <span className="text-muted-foreground truncate w-20 shrink-0">{p.name}</span>
+            <span className="text-muted-foreground truncate w-20 shrink-0" title={p.name}>
+              {p.name}
+            </span>
             <Cell
               property={p}
               value={row.values[p.id]}
@@ -105,11 +107,7 @@ function Cover({ row, property }: { row: DatabaseRow; property?: Property }) {
     : first && /^https?:\/\//.test(first)
       ? first
       : undefined;
-  return src ? (
-    <img src={src} alt="" loading="lazy" className="w-full h-36 object-cover rounded-t-lg" />
-  ) : (
-    <div className="h-20 bg-muted rounded-t-lg" />
-  );
+  return src ? <img src={src} alt="" loading="lazy" className="w-full h-36 object-cover rounded-t-lg" /> : null;
 }
 function VirtualCards(props: ViewProps) {
   const scroll = useRef<HTMLDivElement>(null);
@@ -135,7 +133,7 @@ function VirtualCards(props: ViewProps) {
   const virtual = useVirtualizer({
     count: Math.ceil(rows.length / columns),
     getScrollElement: () => scroll.current,
-    estimateSize: () => (gallery ? 210 + props.properties.length * 28 : 64),
+    estimateSize: () => (gallery ? 130 + props.properties.length * 28 : width < 640 ? 104 : 64),
     overscan: 5,
   });
   // Cards remain bounded by the live page cache; list rows are virtualized individually.
@@ -203,7 +201,9 @@ function VirtualCards(props: ViewProps) {
               return (
                 <div
                   key={row._id}
-                  className="absolute left-0 right-0 flex items-center gap-4 border-b px-3"
+                  ref={virtual.measureElement}
+                  data-index={v.index}
+                  className="db-list-row absolute left-0 right-0 flex items-center gap-4 border-b px-3"
                   style={{ top: v.start, height: v.size, opacity: row.contextOnly ? 0.5 : 1 }}
                 >
                   <SubitemToggle
@@ -221,11 +221,12 @@ function VirtualCards(props: ViewProps) {
                   {props.editable && <RowMenu databaseId={props.databaseId} row={row} />}
                   <button
                     className="font-medium text-sm min-w-20 flex-1 text-left truncate"
+                    title={title(row, props)}
                     onClick={() => props.open(row)}
                   >
                     {title(row, props)}
                   </button>
-                  <div className="flex items-center gap-4 max-w-[65%] overflow-x-auto">
+                  <div className="db-list-properties flex items-center gap-4 max-w-[65%] overflow-x-auto">
                     {props.properties
                       .filter((p) => p.type !== 'title')
                       .map((p) => (
@@ -386,12 +387,20 @@ function Board(props: ViewProps) {
   );
   const options = group?.type === 'person' ? props.members : (group?.settings?.options ?? []);
   const columns: { value: CellValue; name: string; count: number }[] = [
-    { value: null, name: 'Empty', count: 0 },
     ...options.map((o) => ({ value: o.id, name: o.name, count: 0 })),
+    {
+      value: null,
+      name: group?.type === 'person' ? 'Unassigned' : `No ${group?.name.toLowerCase() ?? 'value'}`,
+      count: 0,
+    },
   ];
   const key = (v: CellValue | undefined) => (Array.isArray(v) ? (v[0] ?? null) : (v ?? null));
   for (const c of columns)
     c.count = props.metadata.groups.filter((g) => key(g.value) === c.value).reduce((n, g) => n + g.count, 0);
+  if (!(props.config.settings as { showEmptyGroups?: boolean } | undefined)?.showEmptyGroups) {
+    const empty = columns.findIndex((column) => column.value === null && !column.count);
+    if (empty >= 0) columns.splice(empty, 1);
+  }
   const lanes: CellValue[] = swimlane
     ? [
         ...new Map(
@@ -497,7 +506,7 @@ function CalendarCard({ row, props, day }: { row: DatabaseRow; props: ViewProps;
       >
         ⠿
       </button>
-      <button className="text-left truncate flex-1" onClick={() => props.open(row)}>
+      <button className="text-left truncate flex-1" title={title(row, props)} onClick={() => props.open(row)}>
         {title(row, props)}
       </button>
     </div>
@@ -506,7 +515,11 @@ function CalendarCard({ row, props, day }: { row: DatabaseRow; props: ViewProps;
 function CalendarDay({ day, props, rows }: { day: string; props: ViewProps; rows: DatabaseRow[] }) {
   const { setNodeRef, isOver } = useDroppable({ id: day });
   return (
-    <div ref={setNodeRef} className={`min-h-28 min-w-0 border p-2 space-y-1 ${isOver ? 'bg-primary/10' : ''}`}>
+    <div
+      ref={setNodeRef}
+      data-has-rows={rows.length > 0}
+      className={`db-calendar-day min-h-28 min-w-0 border p-2 space-y-1 ${isOver ? 'bg-primary/10' : ''}`}
+    >
       <div className="text-xs text-muted-foreground mb-2">
         {new Date(`${day}T00:00:00Z`).toLocaleDateString('en-IN', { day: 'numeric', month: 'short', timeZone: 'UTC' })}
       </div>
@@ -597,8 +610,8 @@ function Calendar(props: ViewProps) {
         }}
       >
         <div className="flex flex-col lg:flex-row gap-3">
-          <div className="flex-1 overflow-x-auto">
-            <div className="grid grid-cols-7 min-w-[700px]">
+          <div className="db-calendar-scroll min-w-0 flex-1 overflow-x-auto" tabIndex={0} aria-label="Calendar dates">
+            <div className="db-calendar-grid grid grid-cols-7 min-w-[700px]">
               {['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'].map((d) => (
                 <div key={d} className="text-xs text-muted-foreground p-2">
                   {d}
@@ -643,27 +656,6 @@ function Calendar(props: ViewProps) {
 export function OtherViews(props: ViewProps) {
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const group = props.allProperties.find((p) => p.id === props.config.groupBy);
-  const settings = props.config.settings ?? {};
-  const select = (key: 'swimlane' | 'coverProperty' | 'dateProperty', label: string, properties: Property[]) => (
-    <label className="flex items-center gap-2 text-xs">
-      {label}
-      <select
-        aria-label={label}
-        disabled={!props.editable}
-        value={settings[key] ?? ''}
-        onChange={(e) =>
-          props.change({ ...props.config, settings: { ...settings, [key]: e.target.value || undefined } })
-        }
-      >
-        <option value="">{key === 'swimlane' ? 'None' : 'Automatic'}</option>
-        {properties.map((p) => (
-          <option key={p.id} value={p.id}>
-            {p.name}
-          </option>
-        ))}
-      </select>
-    </label>
-  );
   return (
     <div className="db-controls">
       {props.type === 'calendar' && group && (
@@ -690,60 +682,6 @@ export function OtherViews(props: ViewProps) {
           })}
         </div>
       )}
-      <div className="flex flex-wrap gap-4 mb-3">
-        {props.type === 'board' &&
-          select(
-            'swimlane',
-            'Swimlanes',
-            props.allProperties.filter(
-              (p) => ['select', 'status', 'person'].includes(p.type) && p.id !== props.config.groupBy,
-            ),
-          )}
-        {props.type === 'gallery' && (
-          <>
-            {select(
-              'coverProperty',
-              'Cover',
-              props.allProperties.filter((p) => p.type === 'files'),
-            )}
-            <label className="flex gap-2 text-xs items-center">
-              Card size
-              <select
-                aria-label="Card size"
-                disabled={!props.editable}
-                value={settings.cardSize ?? 'medium'}
-                onChange={(e) =>
-                  props.change({ ...props.config, settings: { ...settings, cardSize: e.target.value as 'medium' } })
-                }
-              >
-                {['small', 'medium', 'large'].map((s) => (
-                  <option key={s}>{s}</option>
-                ))}
-              </select>
-            </label>
-          </>
-        )}
-        {props.type === 'calendar' && (
-          <>
-            {select(
-              'dateProperty',
-              'Date property',
-              props.allProperties.filter((p) => p.type === 'date'),
-            )}
-            <select
-              aria-label="Calendar mode"
-              disabled={!props.editable}
-              value={settings.calendarMode ?? 'month'}
-              onChange={(e) =>
-                props.change({ ...props.config, settings: { ...settings, calendarMode: e.target.value as 'month' } })
-              }
-            >
-              <option value="month">Month</option>
-              <option value="week">Week</option>
-            </select>
-          </>
-        )}
-      </div>
       {props.type === 'board' ? (
         <Board {...props} />
       ) : props.type === 'timeline' ? (

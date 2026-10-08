@@ -19,7 +19,13 @@ export function ImportExport({
   editable,
   imported,
   members,
+  mode,
+  onClose,
+  returnFocus,
 }: {
+  mode?: 'import' | 'export' | null;
+  onClose?: () => void;
+  returnFocus?: () => HTMLElement | null;
   database: Doc<'databases'>;
   request: ViewRequest;
   visible: Property[];
@@ -32,7 +38,12 @@ export function ImportExport({
   const backend = useConvex();
   const add = useMutation(api.databases.rowsAdd);
   const schema = useMutation(api.databases.properties);
-  const [open, setOpen] = useState(false);
+  const [localOpen, setLocalOpen] = useState(false);
+  const open = mode === undefined ? localOpen : mode === 'import';
+  const setOpen = (next: boolean) => {
+    if (mode === undefined) setLocalOpen(next);
+    else if (!next) onClose?.();
+  };
   const [parsed, setParsed] = useState<Parsed>();
   const [mapping, setMapping] = useState<(Property | null)[]>([]);
   const [keyProperty, setKeyProperty] = useState('');
@@ -230,42 +241,59 @@ export function ImportExport({
   };
   return (
     <>
-      <div className="flex gap-1 flex-wrap">
-        {editable && (
-          <Button size="sm" variant="outline" onClick={() => setOpen(true)}>
-            Import CSV
-          </Button>
-        )}
-        <Button size="sm" variant="ghost" disabled={!!exporting} onClick={() => void exportCsv()}>
-          Export CSV
+      {mode === undefined && editable && (
+        <Button size="sm" variant="outline" onClick={() => setOpen(true)}>
+          Import CSV
         </Button>
-        <Button size="sm" variant="ghost" disabled={!!exporting || (includeRelated && !relatedDatabases)} onClick={() => void exportJson()}>
-          Export JSON
-        </Button>
-        {database.properties.some((p) => p.type === 'relation') && (
-          <label className="text-xs self-center flex gap-1">
-            <input type="checkbox" checked={includeRelated} onChange={(e) => setIncludeRelated(e.target.checked)} />
-            Include related databases
-          </label>
-        )}
-        {exporting && (
-          <span className="text-xs text-muted-foreground self-center" role="status">
-            Exporting {exporting}…
-          </span>
-        )}
-      </div>
+      )}
+      <Sheet
+        open={mode === 'export'}
+        onOpenChange={(open) => {
+          if (!open) onClose?.();
+        }}
+      >
+        <SheetContent finalFocus={returnFocus} className="overflow-y-auto">
+          <SheetHeader>
+            <SheetTitle>Export</SheetTitle>
+            <SheetDescription>Download this view or the full database.</SheetDescription>
+          </SheetHeader>
+          <div className="p-5 space-y-4 db-controls">
+            <Button variant="outline" disabled={!!exporting} onClick={() => void exportCsv()}>
+              Export CSV
+            </Button>
+            <p className="text-sm text-muted-foreground">Visible properties and matching rows.</p>
+            <Button
+              variant="outline"
+              disabled={!!exporting || (includeRelated && !relatedDatabases)}
+              onClick={() => void exportJson()}
+            >
+              Export JSON
+            </Button>
+            <p className="text-sm text-muted-foreground">All rows, views and page content.</p>
+            {database.properties.some((p) => p.type === 'relation') && (
+              <label className="text-sm flex gap-2 items-center">
+                <input type="checkbox" checked={includeRelated} onChange={(e) => setIncludeRelated(e.target.checked)} />
+                Include related databases
+              </label>
+            )}
+            {exporting && (
+              <p className="text-sm text-muted-foreground" role="status">
+                Exporting {exporting}…
+              </p>
+            )}
+          </div>
+        </SheetContent>
+      </Sheet>
       <Sheet
         open={open}
         onOpenChange={(next) => {
           if (!busy) setOpen(next);
         }}
       >
-        <SheetContent className="w-full! max-w-3xl! overflow-y-auto">
+        <SheetContent finalFocus={returnFocus} className="w-full! max-w-3xl! overflow-y-auto">
           <SheetHeader>
             <SheetTitle>Import CSV</SheetTitle>
-            <SheetDescription>
-              Confirm columns, then import in batches. Choose a key to update matching rows.
-            </SheetDescription>
+            <SheetDescription>Match columns and choose a key to update existing rows.</SheetDescription>
           </SheetHeader>
           <div className="p-5 space-y-4 db-controls">
             <label

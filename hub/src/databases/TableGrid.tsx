@@ -1,3 +1,4 @@
+import { presentValue } from './presentation';
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { getCoreRowModel, useReactTable } from '@tanstack/react-table';
@@ -197,8 +198,10 @@ export function TableGrid({
             }
             if ((event.key === 'F10' && event.shiftKey) || event.key === 'ContextMenu') {
               event.preventDefault();
-              scroll.current?.querySelector<HTMLDetailsElement>('[data-row-actions]')?.setAttribute('open', '');
-              scroll.current?.querySelector<HTMLElement>('[data-row-actions] button')?.focus();
+              scroll.current?.querySelector<HTMLButtonElement>('[data-row-actions]')?.click();
+              requestAnimationFrame(() =>
+                document.querySelector<HTMLElement>('[data-slot="dropdown-menu-content"] [role="menuitem"]')?.focus(),
+              );
               return;
             }
           }
@@ -359,7 +362,7 @@ export function TableGrid({
           {visibleColumns.map((i) => (
             <div className="db-grid-cell" role="gridcell" key={properties[i].id} style={styles(i)}>
               {config.totals?.[properties[i].id]
-                ? `${config.totals[properties[i].id]}: ${metadata.aggregates[properties[i].id]?.toLocaleString('en-IN') ?? '—'}`
+                ? `${config.totals[properties[i].id]}: ${metadata.aggregates[properties[i].id] == null ? '—' : config.totals[properties[i].id] === 'count' ? metadata.aggregates[properties[i].id]!.toLocaleString('en-IN') : presentValue(metadata.aggregates[properties[i].id], properties[i])}`
                 : i === 0
                   ? `${metadata.total.toLocaleString('en-IN')} rows`
                   : ''}

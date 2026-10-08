@@ -1,3 +1,12 @@
+import { MoreHorizontal } from 'lucide-react';
+import { Button } from '@/components/ui/button';
+import {
+  DropdownMenu,
+  DropdownMenuTrigger,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+} from '@/components/ui/dropdown-menu';
 import { useState } from 'react';
 import { useMutation } from 'convex/react';
 import { toast } from 'sonner';
@@ -16,7 +25,10 @@ export function SubitemToggle({
   toggle: () => void;
 }) {
   return (
-    <span className="inline-flex items-center shrink-0" style={{ paddingLeft: (row.ancestors?.length ?? 0) * 20 }}>
+    <span
+      className="db-subitem-toggle inline-flex items-center shrink-0"
+      style={{ paddingLeft: (row.ancestors?.length ?? 0) * 20 }}
+    >
       {row.hasChildren ? (
         <button
           className="w-6 h-7 text-xs"
@@ -40,54 +52,56 @@ export function RowMenu({ databaseId, row }: { databaseId: Id<'databases'>; row:
   const parent = useMutation(api.databaseSubitems.setParent);
   const archive = useMutation(api.databases.rowsUpdate);
   const [choice, setChoice] = useState(false);
+  const [open, setOpen] = useState(false);
   const run = async (fn: () => Promise<unknown>) => {
     try {
       await fn();
       setChoice(false);
+      setOpen(false);
     } catch (e) {
       toast.error(errorText(e));
     }
   };
   return (
-    <details
-      data-row-actions
-      className="relative shrink-0 text-xs"
-      onKeyDown={(e) => {
-        if (e.key === 'Escape') {
-          e.currentTarget.open = false;
-          e.currentTarget.querySelector('summary')?.focus();
-        }
+    <DropdownMenu
+      open={open}
+      onOpenChange={(next) => {
+        setOpen(next);
+        if (!next) setChoice(false);
       }}
     >
-      <summary className="cursor-pointer px-2 py-1" aria-label="Row actions">
-        ⋯
-      </summary>
-      <div className="absolute right-0 z-30 min-w-44 rounded border bg-background shadow-lg p-2 space-y-1">
-        <button
-          className="block w-full text-left p-2"
+      <DropdownMenuTrigger
+        data-row-actions
+        render={<Button size="icon-sm" variant="ghost" />}
+        aria-label="Row actions"
+        title="Row actions"
+      >
+        <MoreHorizontal />
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="end" className="min-w-48">
+        <DropdownMenuItem
           disabled={(row.ancestors?.length ?? 0) >= 4}
           onClick={() => void run(() => add({ databaseId, rowId: row._id as Id<'databaseRows'> }))}
         >
           Add sub-item
-        </button>
+        </DropdownMenuItem>
         {row.parentId && (
-          <button
-            className="block w-full text-left p-2"
+          <DropdownMenuItem
             onClick={() => void run(() => parent({ databaseId, rowId: row._id as Id<'databaseRows'>, parentId: null }))}
           >
             Move to top level
-          </button>
+          </DropdownMenuItem>
         )}
-        <button className="block w-full text-left p-2" onClick={() => setChoice(true)}>
+        <DropdownMenuItem closeOnClick={false} onClick={() => setChoice(true)}>
           Archive…
-        </button>
+        </DropdownMenuItem>
         {choice && (
-          <div className="border-t pt-2 space-y-1">
-            <p>Archive sub-items too?</p>
+          <>
+            <DropdownMenuSeparator />
+            <p className="px-2 py-1 text-xs text-muted-foreground">Archive sub-items too?</p>
             {[true, false].map((all) => (
-              <button
+              <DropdownMenuItem
                 key={String(all)}
-                className="block w-full text-left p-2"
                 onClick={() =>
                   void run(() =>
                     archive({
@@ -100,11 +114,11 @@ export function RowMenu({ databaseId, row }: { databaseId: Id<'databases'>; row:
                 }
               >
                 {all ? 'Archive with sub-items' : 'Keep sub-items'}
-              </button>
+              </DropdownMenuItem>
             ))}
-          </div>
+          </>
         )}
-      </div>
-    </details>
+      </DropdownMenuContent>
+    </DropdownMenu>
   );
 }

@@ -299,7 +299,8 @@ try {
   report.checks.push({
     phonePageOverflow: await page.evaluate(() => document.documentElement.scrollWidth > innerWidth),
   });
-  await page.getByRole('button', { name: 'View options', exact: true }).click();
+  await page.getByRole('button', { name: 'Database actions', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'View settings', exact: true }).click();
   await page.getByRole('dialog').waitFor();
   await page.waitForTimeout(250);
   await page.screenshot({ path: `${output}/options-phone.png` });
@@ -354,7 +355,8 @@ try {
   if (!accessibleTables.distinctCellIds || !accessibleTables.activeCellsBelongToGrid)
     throw new Error('Embedded canvas accessibility references crossed tables');
   report.checks.push(accessibleTables);
-  await page.locator('.db-linked-view').first().getByRole('button', { name: 'View options', exact: true }).click();
+  await page.locator('.db-linked-view').first().getByRole('button', { name: 'Database actions', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'View settings', exact: true }).click();
   await page.getByRole('checkbox', { name: 'Amount', exact: true }).uncheck();
   await page.keyboard.press('Escape');
   await page.getByRole('dialog').waitFor({ state: 'hidden' });
@@ -389,14 +391,17 @@ try {
   await page.screenshot({ path: `${output}/personal-phone.png` });
   await page.evaluate(() => window.benchmark.show('viewer'));
   await tableReady();
-  await page.getByRole('button', { name: 'View options', exact: true }).click();
+  await page.getByRole('button', { name: 'Database actions', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'View settings', exact: true }).click();
   await page.getByRole('button', { name: 'Add sort', exact: true }).click();
   await page.getByLabel('Sort 1 property', { exact: true }).selectOption('amount');
   await page.getByLabel('Sort 1 direction', { exact: true }).selectOption('desc');
   await page.keyboard.press('Escape');
   await page.getByRole('dialog').waitFor({ state: 'hidden' });
   await page.waitForFunction(() => document.querySelector('[data-cell="0:0"]')?.textContent?.includes('Lead 09999'));
-  await page.getByRole('button', { name: 'Save as personal view', exact: true }).waitFor();
+  await page.getByRole('button', { name: 'Database actions', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'Save as personal view', exact: true }).waitFor();
+  await page.keyboard.press('Escape');
   await page.evaluate(() => window.benchmark.show('table'));
   await tableReady();
   await page.evaluate(() => window.benchmark.show('viewer'));
@@ -514,7 +519,8 @@ try {
   await firstCombined.locator(`[role="gridcell"][id$="-${combinedRows.ids[1]}-title"]`).waitFor({ state: 'detached' });
   await page.keyboard.press('ArrowRight');
   await firstCombined.locator(`[role="gridcell"][id$="-${combinedRows.ids[1]}-title"]`).waitFor();
-  await firstCombined.getByRole('button', { name: 'View options', exact: true }).click();
+  await firstCombined.getByRole('button', { name: 'Database actions', exact: true }).click();
+  await page.getByRole('menuitem', { name: 'View settings', exact: true }).click();
   await page.getByLabel('Sort 1 property', { exact: true }).selectOption('count');
   await page.keyboard.press('Escape');
   await page.getByRole('dialog').waitFor({ state: 'hidden' });
