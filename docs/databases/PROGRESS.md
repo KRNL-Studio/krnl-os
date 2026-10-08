@@ -36,6 +36,15 @@ Worktree: `atlas-databases`. Local tests use Postgres on `127.0.0.1:54329`. No p
 - Commit pending: `feat(databases): add board list gallery and calendar views`. Linked-worktree metadata remains read-only. Snapshot saved for the eventual milestone commit.
 - Default: person boards group by the first assigned member; dragging assigns the destination member. Phase 1 has no multi-group card duplication requirement. Browser drag/scroll measurements follow in milestone 7.
 
+## Milestone 4 — Rows as pages
+
+- Rows open from every view in a side sheet or full screen, with live, optimistic typed properties above the existing synced Docs editor. The body is initialized lazily and once even when two people open it together.
+- Added private attachments, row comments with separate Docs comment/edit permission checks, paged cell history with batch undo, and the existing document revision/restore UI.
+- Row pages inherit the database's current project/folder ACL. They cannot be moved out of the database; Docs title/archive changes update the canonical row and history. Undo restores page archival/title metadata along with row values and automatic edited fields.
+- Tests cover viewers versus commenters/editors, own-comment removal, outsiders and cross-database IDs, private-folder page/editor/comment access, concurrent initialization, title synchronization, and archive undo.
+- Validation: full tests pass (47 files, 404 passed, 5 existing environment skips); lint passes (0 errors, baseline 37 warnings); build passes.
+- Commit pending: `feat(databases): add row pages comments attachments and history`. Git metadata remains read-only; milestone snapshot saved.
+
 ## Questions
 
 - **Resolved validation interruption (milestone 2):** local `atlas-test-pg` entered recovery mode while the UI was being built. The targeted backend tests failed to connect at 21:28 IST. Docker logs show active recovery/fsync progress; recovery finished at 21:33:54 IST without a restart. Targeted tests now pass. Added per-test disposal of the harness’s own schemas to avoid further fixture accumulation.

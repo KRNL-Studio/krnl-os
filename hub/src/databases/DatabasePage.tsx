@@ -1,6 +1,6 @@
-import { useMemo, useState } from 'react';
+import { lazy, Suspense, useMemo, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
-import { Link, useParams } from 'react-router';
+import { useParams } from 'react-router';
 import { toast } from 'sonner';
 import { useAuth } from '@workos-inc/authkit-react';
 import { uploadDocumentAttachment } from '@/knowledge/attachments';
@@ -16,10 +16,8 @@ import { PropertyEditor } from './PropertyEditor';
 import { TableGrid } from './TableGrid';
 import { OtherViews } from './Views';
 import { calendarDays } from '../../shared/databaseViews';
-import { Cell } from './Cell';
 import { useRows } from './useRows';
 import {
-  displayValue,
   stableSerialize,
   type DatabaseRow,
   type Values,
@@ -29,6 +27,8 @@ import {
   type ViewType,
 } from '../../shared/databases';
 import './databases.css';
+
+const RowContent = lazy(() => import('./RowPage').then((m) => ({ default: m.RowContent })));
 
 type Data = {
   database: Doc<'databases'>;
@@ -114,7 +114,7 @@ function Database({ databaseId }: { databaseId: Id<'databases'> }) {
             View actions
           </Button>
         )}
-        {view && <DatabaseView key={view._id} data={data} view={view} base={base} />}
+        {view && <DatabaseView key={view._id} data={data} view={view} />}
       </div>
       <Sheet open={viewActions} onOpenChange={setViewActions}>
         <SheetContent>
@@ -211,7 +211,7 @@ function Database({ databaseId }: { databaseId: Id<'databases'> }) {
     </div>
   );
 }
-function DatabaseView({ data, view, base }: { data: Data; view: Doc<'databaseViews'>; base: string }) {
+function DatabaseView({ data, view }: { data: Data; view: Doc<'databaseViews'> }) {
   const [draft, setDraft] = useState<{ base: string; value: ViewConfig }>();
   const config: ViewConfig = draft?.base === JSON.stringify(view.config) ? draft.value : view.config;
   const [search, setSearch] = useState('');
@@ -441,32 +441,14 @@ function DatabaseView({ data, view, base }: { data: Data; view: Doc<'databaseVie
         }}
       >
         <SheetContent className="w-full! max-w-2xl! overflow-y-auto">
-          <SheetHeader>
-            <SheetTitle>
-              {displayValue(selected?.values[data.database.properties.find((p) => p.type === 'title')!.id]) ||
-                'Untitled'}
-            </SheetTitle>
-            <SheetDescription>Row properties</SheetDescription>
+          <SheetHeader className="sr-only">
+            <SheetTitle>Row page</SheetTitle>
+            <SheetDescription>Properties, notes and comments.</SheetDescription>
           </SheetHeader>
           {selected && (
-            <div className="p-5 space-y-4">
-              {data.database.properties.map((p) => (
-                <div key={p.id} className="flex items-center gap-3">
-                  <span className="w-32 shrink-0 text-sm text-muted-foreground">{p.name}</span>
-                  <Cell
-                    property={p}
-                    value={selected.values[p.id]}
-                    editable={data.canEdit}
-                    members={members}
-                    commit={(v) => edit(selected, { [p.id]: v })}
-                    upload={(files) => upload(selected, p, files)}
-                  />
-                </div>
-              ))}
-              <Link to={`${base}/databases/${databaseId}/rows/${selected._id}`} className="text-sm text-primary">
-                Open full page
-              </Link>
-            </div>
+            <Suspense fallback={<p className="p-5 text-sm text-muted-foreground">Opening row…</p>}>
+              <RowContent key={selected._id} data={data} rowId={selected._id as Id<'databaseRows'>} side />
+            </Suspense>
           )}
         </SheetContent>
       </Sheet>
