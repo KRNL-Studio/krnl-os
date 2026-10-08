@@ -363,6 +363,7 @@ export const commit = internalMutation({
         expectedRevision: a.expectedRevision,
         baseVersion: a.baseVersion,
         reason: 'Archive link restore',
+        kind: 'restore',
       });
       await moveFor(ctx, s.me, {
         docId: s.target!._id,
@@ -404,8 +405,9 @@ export const commit = internalMutation({
           expectedRevision: a.expectedRevision,
           baseVersion: a.baseVersion,
           reason: 'Archive content restore',
+          kind: 'restore',
         })
-      : await initializeDocument(ctx, id, s.me._id, a.content, 'Archive content restore');
+      : await initializeDocument(ctx, id, s.me._id, a.content, 'Archive content restore', 'restore');
     await ctx.db.patch('docs', id, {
       title: s.d.title.trim(),
       icon: s.d.icon,

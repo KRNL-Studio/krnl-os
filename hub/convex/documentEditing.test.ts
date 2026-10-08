@@ -5,6 +5,16 @@ import { blocksNode, documentBlocks, parseDocument } from './lib/document';
 import { sha256 } from './keys';
 import { createDoc } from './docs';
 import { setup, signIn } from '../tests/setup';
+import { EDIT_SESSION_MS } from './lib/revisions';
+import type { Id } from './_generated/dataModel';
+
+async function closeSession(t: ReturnType<typeof setup>, docId: Id<'docs'>) {
+  await t.run(async (ctx) => {
+    const latest = await ctx.db.query('docRevisions')
+      .withIndex('by_docId_and_revision', (q) => q.eq('docId', docId)).order('desc').first();
+    await ctx.db.patch('docRevisions', latest!._id, { createdAt: Date.now() - EDIT_SESSION_MS });
+  });
+}
 
 async function world() {
   const t = setup();
@@ -19,6 +29,8 @@ async function world() {
     markdown: 'Starting text',
     expectedRevision: first.revision,
   });
+  // Later restore tests need this baseline in a closed session.
+  await closeSession(t, docId);
   return { t, owner, workspaceId, docId, read };
 }
 
@@ -123,7 +135,7 @@ test('the final commit rechecks device revocation and rolls back content and rev
 });
 
 test('rich blocks keep stable IDs and exact media, table and toggle kinds through write/read/restore', async () => {
-  const { owner, docId, read } = await world();
+  const { t, owner, docId, read } = await world();
   const before = await read();
   const text = (value: string) => [{ type: 'text', text: value, styles: {} }];
   const blocks = [
@@ -156,6 +168,7 @@ test('rich blocks keep stable IDs and exact media, table and toggle kinds throug
   });
   expect(written.blocks).toEqual(normalized);
   expect((await read()).blocks).toEqual(normalized);
+  await closeSession(t, docId);
   const markdownCopy = await owner.action(internal.docsNode.writeDocument, {
     docId,
     markdown: written.markdown,
@@ -441,21 +454,24 @@ test('edits and historical restores reset superseded pages to draft without stal
     expect(doc.supersededBy).toBeUndefined();
   };
   await supersede();
+  const beforeEdit = await read();
   const edited = await owner.action(api.docs.write, {
     docId,
     markdown: 'New draft content',
-    expectedRevision: initial.revision,
+    expectedRevision: beforeEdit.revision,
   });
   await expectDraft();
   await supersede();
+  const beforeRestore = await read();
   const restored = await owner.action(api.docs.restore, {
     docId,
     revision: initial.revision,
-    expectedRevision: edited.revision,
+    expectedRevision: beforeRestore.revision,
   });
   expect(restored.markdown).toBe(initial.markdown);
   expect(restored.blocks).toEqual(initial.blocks);
-  expect(restored.revision).toBe(edited.revision + 1);
+  expect(edited.revision).toBe(beforeEdit.revision + 1);
+  expect(restored.revision).toBe(beforeRestore.revision + 1);
   await expectDraft();
 });
 
@@ -489,14 +505,14 @@ test('one person typing keeps one revision per editing session while guards stil
       expectedRevision: before.revision + 1,
     }),
   ).rejects.toThrow(/changed/);
-  // An agent edit closes the session; the person's next edit starts a new snapshot.
+  // The write API has the same human caller, so it shares the editor's session.
   const agent = await owner.action(internal.docsNode.writeDocument, {
     docId,
     markdown: 'Agent line',
     expectedRevision: after.revision,
   });
   await typeText('Person again');
-  expect(await rows()).toHaveLength(stored + 3);
+  expect(await rows()).toHaveLength(stored + 1);
   // After the session window, the same person's edits are a new snapshot too.
   await t.run(async (ctx) => {
     const latest = await ctx.db
@@ -507,7 +523,7 @@ test('one person typing keeps one revision per editing session while guards stil
     await ctx.db.patch('docRevisions', latest!._id, { createdAt: Date.now() - 11 * 60_000 });
   });
   await typeText('Much later');
-  expect(await rows()).toHaveLength(stored + 4);
+  expect(await rows()).toHaveLength(stored + 2);
   expect((await read()).revision).toBe(agent.revision + 2);
 });
 

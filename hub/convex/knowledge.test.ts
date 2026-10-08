@@ -781,7 +781,7 @@ test('review transitions need a human editor, retain history, and accepted edits
   await owner.action(internal.docsNode.writeDocument, {
     docId: doc.docId,
     markdown: 'Edited approved content',
-    expectedRevision: doc.revision,
+    expectedRevision: approved!.doc.revision,
   });
   const draft = await owner.query(api.knowledge.details, { docId: doc.docId });
   expect(draft?.doc.status).toBe('draft');
@@ -802,7 +802,7 @@ test('review transitions need a human editor, retain history, and accepted edits
   expect(
     (await owner.query(api.knowledge.revisions, { docId: doc.docId, paginationOpts: { numItems: 20, cursor: null } }))
       .page,
-  ).toHaveLength(2);
+  ).toHaveLength(5);
 });
 
 test('successor metadata rejects cycles and a superseded page cannot lose its successor', async () => {

@@ -12,6 +12,7 @@ import { createDoc } from './docs';
 import { initializeDocument } from './prosemirror';
 import { blocksNode, documentMarkdown } from './lib/document';
 import { exportPageFor, importDocumentFor, pageFor, type KnowledgeCaller } from './knowledge';
+import { revisionContent } from './lib/revisions';
 
 const callerArgs = {
   tokenHash: v.optional(v.string()),
@@ -303,14 +304,17 @@ export const call = internalAction({
         req.action === 'doc_restore'
           ? c.historic!.blocks
             ? { blocks: c.historic!.blocks as unknown[] }
-            : { markdown: c.historic!.markdown }
+            : { markdown: revisionContent(c.historic!).markdown }
           : input(a);
       // Not for append: there the heading starts a new section, wherever it lands.
       if (req.action === 'doc_write' && content.markdown !== undefined && (!c.doc || mode === 'replace'))
         content.markdown = withoutTitleHeading(content.markdown, c.doc?.title ?? text(a, 'title', 200));
       if (!c.doc) {
         const prepared = await ctx.runAction(internal.docsNode.prepareDocument, content);
-        const made = await ctx.runMutation(internal.knowledgeTransport.createWrite, { ...req, content: prepared.content });
+        const made = await ctx.runMutation(internal.knowledgeTransport.createWrite, {
+          ...req,
+          content: prepared.content,
+        });
         return written(made.id, made, true);
       }
       const result = await ctx.runAction(internal.docsNode.writeDocument, {
@@ -321,6 +325,7 @@ export const call = internalAction({
         expectedRevision: version(a, 'expectedRevision'),
         baseVersion: version(a, 'baseVersion'),
         reason: req.action === 'doc_restore' ? `Restore revision ${c.historic!.revision}` : 'Agent document edit',
+        ...(req.action === 'doc_restore' ? { kind: 'restore' as const, restoredFrom: c.historic!.revision } : {}),
       });
       return written(c.doc._id, result, false);
     }
