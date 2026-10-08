@@ -1,0 +1,421 @@
+import { Transform } from '@tiptap/pm/transform';
+import { internalMutation } from './_generated/server';
+import { v } from 'convex/values';
+import type { MutationCtx, QueryCtx } from './_generated/server';
+import type { Doc, Id } from './_generated/dataModel';
+import { internal } from './_generated/api';
+import { access, fail } from './lib/access';
+import { sha256 } from './keys';
+import { validateValues } from './lib/databaseValues';
+import { addFor, createFor, databaseFor, ensurePageFor, propertiesFor, queryFor, updateFor } from './databases';
+import { databaseRowsFor } from '../server/engine/runtime';
+import {
+  automatic,
+  parseCell,
+  stableSerialize,
+  type CellValue,
+  type Filter,
+  type Property,
+  type Values,
+  type ViewRequest,
+} from '../shared/databases';
+import { blocksNode, documentBlocks, documentMarkdown } from './lib/document';
+import { markdownToBlocks } from './lib/blocknote';
+import { commitPreparedDocument, liveDocument } from './prosemirror';
+
+type Ctx = QueryCtx | MutationCtx;
+type Args = Record<string, unknown>;
+const text = (value: unknown, label: string) =>
+  typeof value === 'string' && value.length <= 200 ? value : fail('bad_request', `${label} must be text`);
+const object = (value: unknown): Record<string, unknown> =>
+  value && typeof value === 'object' && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : fail('bad_request', 'Expected an object');
+function propertyFor(properties: Property[], ref: unknown) {
+  const name = text(ref, 'Property');
+  return (
+    properties.find((p) => p.id === name || p.name.toLowerCase() === name.toLowerCase()) ??
+    fail('bad_request', `No property ${name}`)
+  );
+}
+async function context(ctx: Ctx, me: Doc<'members'>, a: Args, edit = false) {
+  const id = ctx.db.normalizeId('databases', text(a.database, 'Database'));
+  if (!id) fail('not_found', 'No such database');
+  const database = await databaseFor(ctx, me, id, edit ? 'edit' : 'view');
+  const members = await ctx.db
+    .query('members')
+    .withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', me.workspaceId))
+    .take(1000);
+  return { database, members };
+}
+function valueFor(property: Property, value: unknown, members: Doc<'members'>[]): CellValue {
+  const member = (v: string) =>
+    members.find((m) => !m.removed && (m._id === v || m.name.toLowerCase() === v.toLowerCase()))?._id ?? v;
+  const option = (v: string) =>
+    property.settings?.options?.find((o) => o.id === v || o.name.toLowerCase() === v.toLowerCase())?.id ?? v;
+  if (value === null) return null;
+  if (['created_time', 'edited_time'].includes(property.type) && typeof value === 'string') return Date.parse(value);
+  if (['created_by', 'edited_by'].includes(property.type) && typeof value === 'string') return member(value);
+  const parsed = typeof value === 'string' ? parseCell(value, property) : (value as CellValue);
+  if (property.type === 'person' && Array.isArray(parsed)) return parsed.map(member);
+  if (['select', 'status'].includes(property.type) && typeof parsed === 'string') return option(parsed);
+  if (property.type === 'multi_select' && Array.isArray(parsed)) return parsed.map(option);
+  return parsed;
+}
+function valuesFor(properties: Property[], input: unknown, members: Doc<'members'>[]): Values {
+  const values: Values = {};
+  for (const [name, value] of Object.entries(object(input))) {
+    const property = propertyFor(properties, name);
+    if (automatic(property.type)) fail('bad_request', 'Automatic properties cannot be written');
+    values[property.id] = valueFor(property, value, members);
+  }
+  return validateValues(properties, values);
+}
+function filterFor(properties: Property[], raw: unknown, members: Doc<'members'>[], depth = 0): Filter {
+  if (depth > 8) fail('bad_request', 'Too many filter groups');
+  const filter = object(raw);
+  if (filter.op === 'and' || filter.op === 'or') {
+    if (!Array.isArray(filter.filters) || filter.filters.length > 100) fail('bad_request', 'Invalid filter group');
+    return { op: filter.op, filters: filter.filters.map((f) => filterFor(properties, f, members, depth + 1)) };
+  }
+  const property = propertyFor(properties, filter.property ?? filter.propertyId);
+  const op = text(filter.op, 'Filter condition') as Exclude<Filter, { filters: Filter[] }>['op'];
+  let value = ['empty', 'not_empty'].includes(op) ? undefined : valueFor(property, filter.value, members);
+  if (op.includes('contains') && Array.isArray(value)) value = value[0] ?? '';
+  return { propertyId: property.id, op, ...(value !== undefined ? { value } : {}) };
+}
+function requestFor(properties: Property[], a: Args, members: Doc<'members'>[]): ViewRequest {
+  const sorts =
+    a.sorts === undefined
+      ? undefined
+      : (Array.isArray(a.sorts) && a.sorts.length <= 10 ? a.sorts : fail('bad_request', 'Use at most ten sorts')).map(
+          (s) => {
+            const sort = object(s);
+            return {
+              propertyId: propertyFor(properties, sort.property ?? sort.propertyId).id,
+              direction: text(sort.direction, 'Sort direction') as 'asc' | 'desc',
+            };
+          },
+        );
+  const totals =
+    a.totals === undefined
+      ? undefined
+      : Object.fromEntries(
+          Object.entries(object(a.totals)).map(([name, op]) => [propertyFor(properties, name).id, op]),
+        );
+  return {
+    filters: a.filters === undefined ? undefined : filterFor(properties, a.filters, members),
+    sorts,
+    totals: totals as ViewRequest['totals'],
+    groupBy: a.group_by === undefined ? undefined : propertyFor(properties, a.group_by).id,
+    search: a.search === undefined ? undefined : text(a.search, 'Search'),
+    cursor:
+      a.cursor === undefined
+        ? undefined
+        : typeof a.cursor === 'string' && a.cursor.length <= 2_000_000
+          ? a.cursor
+          : fail('bad_request', 'Invalid cursor'),
+    limit: a.limit === undefined ? 100 : Number(a.limit),
+  };
+}
+function propertyInput(raw: unknown): Property {
+  const p = object(raw);
+  const settings = p.settings === undefined ? undefined : object(p.settings);
+  const options = settings?.options;
+  return {
+    id: p.id === undefined ? `p_${crypto.randomUUID().replace(/-/g, '')}` : text(p.id, 'Property ID'),
+    name: text(p.name, 'Property name'),
+    type: text(p.type, 'Property type') as Property['type'],
+    ...(settings
+      ? {
+          settings: {
+            ...settings,
+            ...(Array.isArray(options)
+              ? {
+                  options: options.map((o, i) =>
+                    typeof o === 'string'
+                      ? { id: `o${i}`, name: o, color: '#3b82f6', ...(p.type === 'status' ? { group: 'todo' } : {}) }
+                      : o,
+                  ),
+                }
+              : {}),
+          } as Property['settings'],
+        }
+      : {}),
+  };
+}
+function rowSnapshot(row: Doc<'databaseRows'>) {
+  return sha256(
+    stableSerialize({
+      values: row.values,
+      order: row.order,
+      editedAt: row.editedAt,
+      archived: row.archived,
+      pageId: row.pageId,
+    }),
+  );
+}
+
+export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, action: string, a: Args): Promise<unknown> {
+  if (action === 'db_list') {
+    const ac = access(ctx, me);
+    const rows = a.projectId
+      ? await ctx.db
+          .query('databases')
+          .withIndex('by_workspaceId_and_projectId', (q) =>
+            q.eq('workspaceId', me.workspaceId).eq('projectId', a.projectId as Id<'projects'>),
+          )
+          .take(1000)
+      : await ctx.db
+          .query('databases')
+          .withIndex('by_workspaceId', (q) => q.eq('workspaceId', me.workspaceId))
+          .take(1000);
+    const out = [];
+    for (const d of rows)
+      if (!d.archived && (await ac.can(d, 'docs', 'view')))
+        out.push({ id: d._id, name: d.name, rowCount: d.rowCount, projectId: d.projectId, folderId: d.folderId });
+    return out;
+  }
+  if (action === 'db_create') {
+    const properties =
+      a.properties === undefined
+        ? undefined
+        : Array.isArray(a.properties)
+          ? a.properties.map(propertyInput)
+          : fail('bad_request', 'Properties must be a list');
+    return {
+      id: await createFor(ctx, me, {
+        name: text(a.name, 'Name'),
+        projectId: a.projectId as Id<'projects'> | undefined,
+        folderId: a.folderId as Id<'folders'> | undefined,
+        properties,
+      }),
+    };
+  }
+  const write =
+    ['db_rows_add', 'db_rows_update', 'db_property_add'].includes(action) ||
+    (action === 'db_row_page' && (a.markdown !== undefined || a.blocks !== undefined));
+  const { database, members } = await context(ctx, me, a, write);
+  if (action === 'db_schema')
+    return { id: database._id, name: database.name, properties: database.properties, rowCount: database.rowCount };
+  if (action === 'db_query') {
+    const result = await queryFor(ctx, me, database._id, requestFor(database.properties, a, members));
+    return {
+      ...result,
+      aggregates: Object.fromEntries(
+        Object.entries(result.aggregates).map(([id, value]) => [
+          database.properties.find((p) => p.id === id)!.name,
+          value,
+        ]),
+      ),
+      rows: result.rows.map((row) => ({
+        id: row._id,
+        values: Object.fromEntries(
+          database.properties.map((p: Property) => [
+            p.name,
+            ['select', 'status'].includes(p.type)
+              ? (p.settings?.options?.find((o) => o.id === row.values[p.id])?.name ?? row.values[p.id] ?? null)
+              : p.type === 'multi_select' && Array.isArray(row.values[p.id])
+                ? (row.values[p.id] as string[]).map((id) => p.settings?.options?.find((o) => o.id === id)?.name ?? id)
+                : (row.values[p.id] ?? null),
+          ]),
+        ),
+        pageId: row.pageId,
+        editedAt: row.editedAt,
+      })),
+    };
+  }
+  if (action === 'db_rows_add') {
+    if (!Array.isArray(a.rows) || a.rows.length > 500) fail('bad_request', 'Add up to 500 rows');
+    return addFor(
+      ctx,
+      me,
+      database._id,
+      a.rows.map((r) => valuesFor(database.properties, r, members)),
+      a.key_property === undefined ? undefined : propertyFor(database.properties, a.key_property).id,
+      a.batch_id === undefined ? undefined : text(a.batch_id, 'Batch ID'),
+    );
+  }
+  if (action === 'db_property_add') {
+    const property = propertyInput(a.property);
+    await propertiesFor(ctx, me, database._id, [...database.properties, property]);
+    return property;
+  }
+  if (action === 'db_row_page') {
+    const rowId = ctx.db.normalizeId('databaseRows', text(a.row, 'Row'));
+    const row = rowId ? await ctx.db.get('databaseRows', rowId) : null;
+    if (!row || row.archived || row.databaseId !== database._id) fail('not_found', 'No such row');
+    if (!write) {
+      if (!row.pageId) return { pageId: null, revision: 0, baseVersion: 0, markdown: '', blocks: [] };
+      const doc = (await ctx.db.get('docs', row.pageId))!;
+      if (!doc || doc.databaseRowId !== row._id) fail('not_found', 'No such row page');
+      const live = await liveDocument(ctx, row.pageId);
+      return {
+        pageId: row.pageId,
+        revision: doc.revision ?? 0,
+        baseVersion: live.version,
+        markdown: documentMarkdown(live.doc),
+        blocks: documentBlocks(live.doc),
+      };
+    }
+    if (a.mode !== undefined && a.mode !== 'append' && a.mode !== 'replace')
+      fail('bad_request', 'Use append or replace');
+    if ((a.markdown === undefined) === (a.blocks === undefined)) fail('bad_request', 'Provide markdown or blocks');
+    if (a.markdown !== undefined && (typeof a.markdown !== 'string' || a.markdown.length > 900_000))
+      fail('bad_request', 'Invalid page body');
+    if (a.blocks !== undefined && !Array.isArray(a.blocks)) fail('bad_request', 'Blocks must be a list');
+    if (a.mode !== 'append' && a.expectedRevision === undefined && a.baseVersion === undefined)
+      fail('bad_request', 'Read the page first and supply expectedRevision or baseVersion');
+    const pageId = await ensurePageFor(ctx, me, database._id, row._id);
+    const doc = (await ctx.db.get('docs', pageId))!;
+    const live = await liveDocument(ctx, pageId);
+    const incoming = blocksNode((a.blocks as unknown[] | undefined) ?? markdownToBlocks(a.markdown as string));
+    const transform = new Transform(live.doc);
+    const end = 1 + live.doc.firstChild!.content.size;
+    if (a.mode === 'append') transform.insert(end, incoming.firstChild!.content);
+    else transform.replaceWith(1, end, incoming.firstChild!.content);
+    const revision = a.expectedRevision === undefined ? undefined : Number(a.expectedRevision);
+    const version = a.baseVersion === undefined ? undefined : Number(a.baseVersion);
+    const result = await commitPreparedDocument(ctx, me, {
+      docId: pageId,
+      content: JSON.stringify(transform.doc.toJSON()),
+      expectedRevision: !row.pageId && revision === 0 ? doc.revision : (revision ?? doc.revision),
+      baseVersion: !row.pageId && version === 0 ? live.version : version,
+      reason: 'database agent edit',
+    });
+    return { pageId, ...result };
+  }
+  if (action !== 'db_rows_update') fail('bad_request', 'Unknown database action');
+  const perRow =
+    a.edits === undefined
+      ? undefined
+      : (Array.isArray(a.edits) && a.edits.length <= 500 ? a.edits : fail('bad_request', 'Edit up to 500 rows')).map(
+          (e) => {
+            const edit = object(e);
+            const id = ctx.db.normalizeId('databaseRows', text(edit.id, 'Row ID'));
+            if (!id) fail('bad_request', 'Invalid row ID');
+            return { id, values: valuesFor(database.properties, edit.values, members) };
+          },
+        );
+  const common = perRow ? undefined : valuesFor(database.properties, a.values, members);
+  const ids =
+    perRow?.map((e) => e.id) ??
+    (a.row_ids === undefined
+      ? undefined
+      : (Array.isArray(a.row_ids) && a.row_ids.length <= 500
+          ? a.row_ids
+          : fail('bad_request', 'Use up to 500 row IDs')
+        ).map(
+          (raw) => ctx.db.normalizeId('databaseRows', text(raw, 'Row ID')) ?? fail('bad_request', 'Invalid row ID'),
+        ));
+  if (ids && new Set(ids).size !== ids.length) fail('bad_request', 'Use each row once');
+  if (!ids && a.filters === undefined) fail('bad_request', 'Choose row_ids, edits, or filters');
+  const request = ids ? undefined : { ...requestFor(database.properties, a, members), limit: 500 };
+  const signature = await sha256(
+    stableSerialize({
+      databaseId: database._id,
+      properties: database.properties,
+      ids,
+      request,
+      common,
+      perRow,
+      batchId: a.batch_id,
+    }),
+  );
+  if (a.confirmation !== undefined) {
+    const id = ctx.db.normalizeId('databaseConfirmations', text(a.confirmation, 'Confirmation'));
+    const approval = id ? await ctx.db.get('databaseConfirmations', id) : null;
+    if (
+      !approval ||
+      approval.by !== me._id ||
+      approval.databaseId !== database._id ||
+      approval.signature !== signature ||
+      approval.expiresAt < Date.now()
+    )
+      fail('conflict', 'Preview this exact update again');
+    const current = (await databaseRowsFor(database._id, database.properties, {
+      rowIds: approval.targets.map((r) => r.rowId),
+    })) as Doc<'databaseRows'>[];
+    const snapshots = new Map(
+      await Promise.all(current.map(async (row) => [row._id, await rowSnapshot(row)] as const)),
+    );
+    if (
+      current.length !== approval.targets.length ||
+      approval.targets.some((t) => snapshots.get(t.rowId) !== t.snapshot)
+    )
+      fail('conflict', 'Rows changed after the preview; preview again');
+    for (const row of current)
+      await updateFor(
+        ctx,
+        me,
+        database,
+        row._id,
+        perRow?.find((e) => e.id === row._id)?.values ?? common!,
+        approval.batchId,
+      );
+    await ctx.db.delete('databaseConfirmations', approval._id);
+    return {
+      updated: current.length,
+      batchId: approval.batchId,
+      cursor: approval.cursor,
+      totalMatched: approval.totalMatched,
+    };
+  }
+  const page = ids
+    ? {
+        rows: (await databaseRowsFor(database._id, database.properties, { rowIds: ids })) as Doc<'databaseRows'>[],
+        cursor: null,
+        total: ids.length,
+      }
+    : await queryFor(ctx, me, database._id, request!);
+  if (ids && page.rows.length !== ids.length) fail('not_found', 'A row is unavailable in this database');
+  const batchId = a.batch_id === undefined ? crypto.randomUUID() : text(a.batch_id, 'Batch ID');
+  if (a.dry_run === true || page.rows.length > 50) {
+    const expiresAt = Date.now() + 15 * 60_000;
+    const confirmation = await ctx.db.insert('databaseConfirmations', {
+      workspaceId: me.workspaceId,
+      databaseId: database._id,
+      by: me._id,
+      signature,
+      targets: await Promise.all(
+        page.rows.map(async (row) => ({
+          rowId: row._id as Id<'databaseRows'>,
+          snapshot: await rowSnapshot(row as Doc<'databaseRows'>),
+        })),
+      ),
+      totalMatched: page.total,
+      cursor: page.cursor,
+      batchId,
+      expiresAt,
+    });
+    await ctx.scheduler.runAfter(15 * 60_000, internal.databaseAgent.expire, { confirmation });
+    return {
+      dryRun: true,
+      count: page.rows.length,
+      totalMatched: page.total,
+      cursor: page.cursor,
+      confirmation,
+      expiresAt,
+    };
+  }
+  for (const row of page.rows)
+    await updateFor(
+      ctx,
+      me,
+      database,
+      row._id as Id<'databaseRows'>,
+      perRow?.find((e) => e.id === row._id)?.values ?? common!,
+      batchId,
+    );
+  return { updated: page.rows.length, totalMatched: page.total, cursor: page.cursor, batchId };
+}
+
+export const expire = internalMutation({
+  args: { confirmation: v.id('databaseConfirmations') },
+  returns: v.null(),
+  handler: async (ctx, a) => {
+    const row = await ctx.db.get('databaseConfirmations', a.confirmation);
+    if (row && row.expiresAt <= Date.now()) await ctx.db.delete('databaseConfirmations', a.confirmation);
+    return null;
+  },
+});

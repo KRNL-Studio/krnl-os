@@ -51,8 +51,9 @@ const READ_ACTIONS = new Set([
   'issue',
   'boards',
   'board_read',
+  'db_list', 'db_schema', 'db_query', 'db_row_page',
 ]);
-const WRITE_ACTIONS = new Set(['doc_write', 'doc_metadata', 'doc_move', 'doc_restore', 'knowledge_import']);
+const WRITE_ACTIONS = new Set(['doc_write', 'doc_metadata', 'doc_move', 'doc_restore', 'knowledge_import', 'db_create', 'db_property_add', 'db_rows_add', 'db_rows_update', 'db_row_page']);
 const object = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === 'object' && !Array.isArray(value);
 const implementation = (value: unknown): value is Record<string, unknown> =>
@@ -350,7 +351,7 @@ export async function handleMcp(req: Request, deps: McpDependencies): Promise<Re
       tools: tools.map(({ action, readOnly, ...tool }) => ({
         ...tool,
         annotations: {
-          readOnlyHint: agent ? readOnly : READ_ACTIONS.has(action),
+          readOnlyHint: agent ? readOnly : READ_ACTIONS.has(action) && !WRITE_ACTIONS.has(action),
           destructiveHint: agent ? false : WRITE_ACTIONS.has(action),
           openWorldHint: false,
         },
@@ -361,7 +362,7 @@ export async function handleMcp(req: Request, deps: McpDependencies): Promise<Re
   if (
     !agent &&
     principal.scope === 'read' &&
-    deps.tools.some((candidate) => candidate.name === params.name && WRITE_ACTIONS.has(candidate.action))
+    deps.tools.some((candidate) => candidate.name === params.name && WRITE_ACTIONS.has(candidate.action) && (candidate.action !== 'db_row_page' || object(params.arguments) && (params.arguments.markdown !== undefined || params.arguments.blocks !== undefined)))
   ) {
     return reply({ jsonrpc: '2.0', id, error: { code: -32602, message: 'OAuth write scope is required' } }, 403, {
       'www-authenticate': `Bearer error="insufficient_scope", scope="write", resource_metadata="${origin}/.well-known/oauth-protected-resource/api/mcp"`,

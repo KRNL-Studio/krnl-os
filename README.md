@@ -105,6 +105,12 @@ checks mappings and versions and makes recovered pages drafts. See
 [knowledge import and verified recovery](docs/knowledge-import.md) for CLI commands,
 client instructions and database backups.
 
+## Databases in Knowledge
+
+Create a database from **Knowledge → New → Database**, or drop a CSV into its import dialog. Typed properties, shared table/board/list/gallery/calendar views, filters, sorts, groups and totals use the same Docs permissions as the containing project/folder. Rows open as pages with the synced Docs editor, comments, attachments, cell history and batch undo. Copy/paste ranges from Sheets, upsert imports by a key column, export the current view as CSV or archive the database as JSON.
+
+Agents use the eight `atlas_db_*` tools through the device kit, `/api/agent` or remote MCP. Queries return compact pages using property names; bulk updates over 50 rows require a reviewed dry-run confirmation. Row titles, text and page bodies appear in Knowledge search. See [database tool examples and confirmation rules](docs/remote-mcp.md#database-tools), the [Phase 1 contract](docs/databases/spec.md) and [implementation progress](docs/databases/PROGRESS.md).
+
 ## History
 
 **History** (in the sidebar) is your own Claude Code and Codex conversations, searchable

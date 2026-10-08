@@ -1,0 +1,199 @@
+import { afterEach, expect, test, vi } from 'vitest';
+import { api, internal } from './_generated/api';
+import { sha256 } from './keys';
+import { setup, signIn } from '../tests/setup';
+import { createTools } from '../public/agent/atlas-tools.mjs';
+import type { Property } from '../shared/databases';
+
+const properties: Property[] = [
+  { id: 'title', name: 'Name', type: 'title' },
+  { id: 'amount', name: 'Amount', type: 'number' },
+  { id: 'notes', name: 'Notes', type: 'text' },
+  {
+    id: 'status',
+    name: 'Status',
+    type: 'select',
+    settings: {
+      options: [
+        { id: 'new', name: 'New', color: 'blue' },
+        { id: 'done', name: 'Done', color: 'green' },
+      ],
+    },
+  },
+];
+afterEach(() => vi.unstubAllEnvs());
+async function fixture() {
+  const t = setup();
+  const owner = await signIn(t, 'Owner');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
+  const { key } = await owner.mutation(api.keys.create, { workspaceId, label: 'Test device' });
+  const tokenHash = await sha256(key);
+  const call = (action: string, args: Record<string, unknown> = {}, agent = 'codex@test') =>
+    t.mutation(internal.agentApi.call, { tokenHash, agent, action, args }) as Promise<any>;
+  await call('checkin');
+  const database = (await call('db_create', { name: 'Leads', properties })).id;
+  const read = async (action: string, args: Record<string, unknown> = {}) =>
+    (await t.query(internal.agentApi.read, { tokenHash, agent: 'codex@test', action, args })).result as any;
+  return { t, owner, workspaceId, database, call, read };
+}
+test('agent HTTP and catalog expose typed databases, compact paging and guarded live rich row pages', async () => {
+  const { t, owner, database, call, read } = await fixture();
+  expect(
+    createTools()
+      .filter((tool) => tool.name.startsWith('atlas_db_'))
+      .map((tool) => tool.name),
+  ).toHaveLength(8);
+  expect(createTools().find((tool) => tool.name === 'atlas_db_row_page')!.readOnly).toBe(false);
+  expect((await read('db_list'))[0]).toMatchObject({ id: database, rowCount: 0 });
+  const { ids } = await call('db_rows_add', {
+    database,
+    rows: [
+      { Name: 'Acme', Amount: '25', Status: 'New', Notes: 'quoted' },
+      { Name: 'Bee', Amount: 100, Status: 'Done' },
+    ],
+  });
+  const request = { database, sorts: [{ property: 'Amount', direction: 'asc' }], totals: { Amount: 'sum' }, limit: 1 };
+  const first = await read('db_query', request);
+  expect(first.rows[0]).toMatchObject({ id: ids[0], values: { Name: 'Acme', Amount: 25, Status: 'New' } });
+  expect(first.aggregates.Amount).toBe(125);
+  expect((await read('db_query', { ...request, cursor: first.cursor })).rows[0].values.Name).toBe('Bee');
+  expect(
+    (await read('db_query', { database, filters: { property: 'Status', op: 'equals', value: 'New' } })).total,
+  ).toBe(1);
+  await expect(call('db_rows_add', { database, rows: [{ Amount: 'bad' }] })).rejects.toThrow();
+  const page = await read('db_row_page', { database, row: ids[0] });
+  expect(page).toMatchObject({ pageId: null, revision: 0 });
+  await expect(read('db_row_page', { database, row: ids[0], markdown: 'read cannot write' })).rejects.toThrow(
+    /not a read/,
+  );
+  await expect(call('db_row_page', { database, row: ids[0], markdown: 'unguarded' })).rejects.toThrow(/Read the page/);
+  const result = await call('db_row_page', {
+    database,
+    row: ids[0],
+    markdown: '## Call\n\nAn exact quote.',
+    expectedRevision: 0,
+  });
+  expect(result.revision).toBeGreaterThan(0);
+  const live = await read('db_row_page', { database, row: ids[0] });
+  expect(live.markdown).toContain('An exact quote.');
+  expect(live.blocks[0].type).toBe('heading');
+  await expect(
+    call('db_row_page', { database, row: ids[0], markdown: 'stale', expectedRevision: 0 }),
+  ).rejects.toThrow();
+  await call('db_row_page', {
+    database,
+    row: ids[0],
+    blocks: [{ id: 'rich', type: 'paragraph', content: [{ type: 'text', text: 'Bold note', styles: { bold: true } }] }],
+    mode: 'append',
+  });
+  expect(JSON.stringify((await read('db_row_page', { database, row: ids[0] })).blocks)).toContain('"bold":true');
+  const added = await call('db_property_add', { database, property: { name: 'Email', type: 'email' } });
+  expect((await read('db_schema', { database })).properties.some((p: Property) => p.id === added.id)).toBe(true);
+  const key = await owner.mutation(api.keys.create, {
+    workspaceId: (await t.run((ctx) => ctx.db.get('databases', database)))!.workspaceId,
+    label: 'HTTP fixture',
+  });
+  const reply = await t.fetch('/api/agent', {
+    method: 'POST',
+    headers: { 'authorization': `Bearer ${key.key}`, 'content-type': 'application/json' },
+    body: JSON.stringify({
+      agent: 'http@test',
+      action: 'db_row_page',
+      args: { database, row: ids[1], markdown: 'HTTP append', mode: 'append' },
+    }),
+  });
+  expect(reply.status).toBe(200);
+  expect((await read('db_row_page', { database, row: ids[1] })).markdown).toContain('HTTP append');
+});
+test('bulk previews bind exact values, schema, caller and row state, expire, consume once and undo as one batch', async () => {
+  const { t, owner, database, call, read } = await fixture();
+  const { ids } = await call('db_rows_add', {
+    database,
+    rows: Array.from({ length: 60 }, (_, i) => ({ Name: `Lead ${i}`, Amount: i })),
+  });
+  const update = { database, filters: { property: 'Amount', op: 'gte', value: 0 }, values: { Status: 'Done' } };
+  const preview = await call('db_rows_update', update);
+  expect(preview).toMatchObject({ dryRun: true, count: 60, totalMatched: 60 });
+  expect(
+    (await read('db_query', { database, filters: { property: 'Status', op: 'equals', value: 'Done' } })).total,
+  ).toBe(0);
+  await expect(
+    call('db_rows_update', { ...update, confirmation: preview.confirmation, values: { Amount: 500 } }),
+  ).rejects.toThrow(/exact update/);
+  await call('checkin', {}, 'other@test');
+  await expect(call('db_rows_update', { ...update, confirmation: preview.confirmation }, 'other@test')).rejects.toThrow(
+    /exact update/,
+  );
+  await owner.mutation(api.databases.rowsUpdate, {
+    databaseId: database,
+    edits: [{ rowId: ids[0], values: { notes: 'Later edit' } }],
+  });
+  await expect(call('db_rows_update', { ...update, confirmation: preview.confirmation })).rejects.toThrow(
+    /Rows changed/,
+  );
+  const fresh = await call('db_rows_update', update);
+  const applied = await call('db_rows_update', { ...update, confirmation: fresh.confirmation });
+  expect(applied.updated).toBe(60);
+  await expect(call('db_rows_update', { ...update, confirmation: fresh.confirmation })).rejects.toThrow();
+  expect(
+    (await owner.mutation(api.databases.undo, { databaseId: database, batchId: applied.batchId, undoId: 'agent-undo' }))
+      .restored,
+  ).toBe(60);
+  const expiring = await call('db_rows_update', update);
+  await t.run((ctx) => ctx.db.patch('databaseConfirmations', expiring.confirmation, { expiresAt: 0 }));
+  await expect(call('db_rows_update', { ...update, confirmation: expiring.confirmation })).rejects.toThrow();
+  const other = (await call('db_create', { name: 'Other', properties })).id;
+  await expect(
+    call('db_rows_update', { database: other, row_ids: [ids[0]], values: { Name: 'Stolen' } }),
+  ).rejects.toThrow(/unavailable/);
+  const current = await call('db_rows_update', update);
+  await call('db_property_add', { database, property: { name: 'Phone', type: 'phone' } });
+  await expect(call('db_rows_update', { ...update, confirmation: current.confirmation })).rejects.toThrow(
+    /exact update/,
+  );
+});
+test('row title, text and page body search use canonical row routes and current private-folder access', async () => {
+  const { owner, workspaceId, database, call } = await fixture();
+  const projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'Sales' });
+  const privateFolder = await owner.mutation(api.folders.create, { projectId, name: 'Private' });
+  const privateDb = await owner.mutation(api.databases.create, {
+    workspaceId,
+    projectId,
+    folderId: privateFolder,
+    name: 'Private leads',
+    properties,
+  });
+  const { ids: hidden } = await owner.mutation(api.databases.rowsAdd, {
+    databaseId: privateDb,
+    rows: [{ title: 'Cobalt secret', notes: 'quoted invoice' }],
+  });
+  const { ids } = await call('db_rows_add', { database, rows: [{ Name: 'Cobalt public', Notes: 'quoted invoice' }] });
+  await call('db_row_page', { database, row: ids[0], markdown: 'Riverboat quote in the page body', mode: 'append' });
+  const search = (q: string, project?: string) =>
+    owner.query(api.knowledge.search, {
+      workspaceId,
+      q,
+      projectId: project as never,
+      type: 'row',
+      paginationOpts: { numItems: 30, cursor: null },
+    });
+  expect((await search('cobalt quot')).page.map((h: any) => h.id).sort()).toEqual([...ids, ...hidden].sort());
+  const hit = (await search('river')).page[0];
+  expect(hit).toMatchObject({ type: 'row', id: ids[0] });
+  expect(hit.url).toBe(`/w/${workspaceId}/databases/${database}/rows/${ids[0]}`);
+  expect((await owner.query(api.search.all, { workspaceId, q: 'river' })).find((h) => h.kind === 'row')!.url).toBe(
+    hit.url,
+  );
+  expect((await search('cobalt', projectId)).page.map((h: any) => h.id)).toEqual(hidden);
+  const all = await call('knowledge_search', { query: 'river' });
+  expect(all.results.filter((h: any) => h.id === ids[0])).toHaveLength(1);
+  expect((await call('knowledge_fetch', { id: `row:${ids[0]}` })).text).toContain('Riverboat quote');
+  const agent = (await owner.query(api.members.list, { workspaceId })).find(
+    (m) => m.member.name === 'codex@test',
+  )!.member;
+  await owner.mutation(api.folders.setAccess, { folderId: privateFolder, members: [] });
+  await expect(call('db_schema', { database: privateDb })).rejects.toThrow();
+  expect((await call('knowledge_search', { query: 'cobalt' })).results.map((h: any) => h.id)).toEqual(ids);
+  await owner.mutation(api.members.remove, { memberId: agent._id });
+  await expect(call('db_query', { database })).rejects.toThrow();
+});

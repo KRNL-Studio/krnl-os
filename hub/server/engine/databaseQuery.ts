@@ -97,7 +97,7 @@ export function compileDatabaseView(
           : `(${path(s.propertyId)} #>> '{}')::${type}`;
     return { e, direction: s.direction, type };
   });
-  if (!sorts.length) sorts.push({ e: `(doc->>'order')::double precision`, direction: 'asc', type: 'double precision' });
+  if (!sorts.length) sorts.push({ e: 'manual_order', direction: 'asc', type: 'double precision' });
   sorts.push({ e: 'id collate "C"', direction: 'asc', type: 'text' });
   const fingerprint = createHash('sha256')
     .update(
@@ -156,13 +156,14 @@ export function compileDatabaseView(
     return `${p.add(id)}::text, ${aggregate}`;
   });
   const group = request.groupBy ? path(request.groupBy) : null;
+  const pageOrder = sorts.map((s, i) => `${s.type === 'jsonb' ? `page.keys->${i}` : `(page.keys->>${i})::${s.type}`}${s.type === 'text' ? ' collate "C"' : ''} ${s.direction} nulls first`).join(', ');
   const text = `with filtered as materialized (
-    select id, creation_time, doc, doc->'values' as cell_values from ${documents} where ${where.join(' and ')}
+    select id, doc->'values' as cell_values, (doc->>'order')::double precision as manual_order from ${documents} where ${where.join(' and ')}
   ), page as (
-    select id, creation_time, doc, jsonb_build_array(${sorts.map((s) => s.e).join(', ')}) as keys
+    select id, jsonb_build_array(${sorts.map((s) => s.e).join(', ')}) as keys
     from filtered where ${after} order by ${sorts.map((s) => `${s.e} ${s.direction} nulls first`).join(', ')} limit ${p.add(limit + 1)}
   ) select
-    coalesce((select jsonb_agg(jsonb_build_object('_id', id, '_creationTime', creation_time) || doc || jsonb_build_object('__keys', keys)) from page), '[]'::jsonb) as rows,
+    coalesce((select jsonb_agg(jsonb_build_object('_id', d.id, '_creationTime', d.creation_time) || d.doc || jsonb_build_object('__keys', page.keys) order by ${pageOrder}) from page join ${documents} d on d.tbl = 'databaseRows' and d.id = page.id), '[]'::jsonb) as rows,
     (select count(*)::int from filtered) as total,
     ${group ? `(select coalesce(jsonb_agg(jsonb_build_object('value', value, 'count', n)), '[]'::jsonb) from (select ${group} as value, count(*)::int as n from filtered group by 1) g)` : `'[]'::jsonb`} as groups,
     ${totals.length ? `(select jsonb_build_object(${totals.join(', ')}) from filtered)` : `'{}'::jsonb`} as aggregates`;

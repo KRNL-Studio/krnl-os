@@ -68,6 +68,11 @@ export const runSettings = v.object({
 });
 
 export default defineSchema({
+  databaseConfirmations: defineTable({
+    workspaceId: v.id('workspaces'), databaseId: v.id('databases'), by: v.id('members'), signature: v.string(),
+    targets: v.array(v.object({ rowId: v.id('databaseRows'), snapshot: v.string() })),
+    totalMatched: v.number(), cursor: v.union(v.string(), v.null()), batchId: v.string(), expiresAt: v.number(),
+  }),
   databaseComments: defineTable({
     workspaceId: v.id('workspaces'), databaseId: v.id('databases'), rowId: v.id('databaseRows'),
     body: v.string(), by: v.id('members'),
@@ -92,7 +97,7 @@ export default defineSchema({
         target: databaseProperty,
       }),
     ),
-  }).index('by_workspaceId_and_projectId', ['workspaceId', 'projectId']),
+  }).index('by_workspaceId_and_projectId', ['workspaceId', 'projectId']).index('by_workspaceId', ['workspaceId']),
   databaseRows: defineTable({
     workspaceId: v.id('workspaces'),
     databaseId: v.id('databases'),

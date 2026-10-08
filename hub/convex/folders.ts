@@ -332,7 +332,7 @@ export const contents = query({
     }
     if (p.docs !== 'none') {
       const rows = await ctx.db.query('docs').withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', project.workspaceId).eq('projectId', projectId)).take(1000);
-      for (const d of rows) if (!d.archived && !d.parentId && inOpen(d.folderId)) out.push({ kind: 'doc', id: d._id, folderId: d.folderId, title: d.title, icon: d.icon });
+      for (const d of rows) if (!d.databaseRowId && !d.archived && !d.parentId && inOpen(d.folderId)) out.push({ kind: 'doc', id: d._id, folderId: d.folderId, title: d.title, icon: d.icon });
     }
     if (p.boards !== 'none') {
       const rows = await ctx.db.query('boards').withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', project.workspaceId).eq('projectId', projectId)).take(500);

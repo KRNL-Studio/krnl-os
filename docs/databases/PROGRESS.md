@@ -23,7 +23,7 @@ Worktree: `atlas-databases`. Local tests use Postgres on `127.0.0.1:54329`. No p
 - Optimistic cell edits and changed-row notifications patch open views without a view refetch. Tests verify external edits update filter membership and authoritative totals, including removal from a view.
 - Added lazy row-page storage as the attachment foundation, with idempotent concurrent creation and current database ACL inheritance. The document editor/comments UI follows in milestone 4.
 - Validation: full `npm test` passed (45 files, 398 passed, 5 existing environment skips); the additional lazy-page test passed with all 9 database correctness tests. `npm run lint` passes (0 errors, baseline 37 warnings). `npm run build` passes.
-- Commit pending: `feat(databases): add virtualized table and row-level live editing`. A fresh staging attempt still receives the read-only linked-worktree metadata error. Milestone snapshots are retained in `/tmp/atlas-databases-milestones` for later commits.
+- Commit: `9ab3881` — `Databases: milestone 2 virtualized table and row-level live editing` (host checkpoint).
 - Known gaps: other view renderers follow in milestone 3; row bodies/comments/history UI in milestone 4; import/export and browser budgets in milestones 5–7.
 
 ## Milestone 3 — Board, list, gallery, calendar
@@ -33,7 +33,7 @@ Worktree: `atlas-databases`. Local tests use Postgres on `127.0.0.1:54329`. No p
 - Added month/week calendars, navigation, range events, a paged undated tray, and drag rescheduling that preserves duration, local time, offset and time zone. Calendar queries include ranges overlapping the visible dates rather than loading the database in the browser.
 - SQL sorts now extract typed numeric/boolean/text keys, preserving parameterized filters and cursor guards. This resolves a full-suite p95 regression of 101.8 ms; the isolated and subsequent full-suite 100 ms assertions both pass.
 - Validation: full tests pass (46 files, 403 passed, 5 existing environment skips); drag/range helper tests pass; lint passes with 0 errors and baseline 37 warnings; build passes.
-- Commit pending: `feat(databases): add board list gallery and calendar views`. Linked-worktree metadata remains read-only. Snapshot saved for the eventual milestone commit.
+- Commit: `129036f` — `Databases: milestone 3 board, list, gallery and calendar views` (host checkpoint).
 - Default: person boards group by the first assigned member; dragging assigns the destination member. Phase 1 has no multi-group card duplication requirement. Browser drag/scroll measurements follow in milestone 7.
 
 ## Milestone 4 — Rows as pages
@@ -43,7 +43,7 @@ Worktree: `atlas-databases`. Local tests use Postgres on `127.0.0.1:54329`. No p
 - Row pages inherit the database's current project/folder ACL. They cannot be moved out of the database; Docs title/archive changes update the canonical row and history. Undo restores page archival/title metadata along with row values and automatic edited fields.
 - Tests cover viewers versus commenters/editors, own-comment removal, outsiders and cross-database IDs, private-folder page/editor/comment access, concurrent initialization, title synchronization, and archive undo.
 - Validation: full tests pass (47 files, 404 passed, 5 existing environment skips); lint passes (0 errors, baseline 37 warnings); build passes.
-- Commit pending: `feat(databases): add row pages comments attachments and history`. Git metadata remains read-only; milestone snapshot saved.
+- Commit: `0a2d543` — `Databases: milestone 4 rows as pages` (host checkpoint).
 
 ## Milestone 5 — CSV import/export and paste-to-add
 
@@ -53,8 +53,19 @@ Worktree: `atlas-databases`. Local tests use Postgres on `127.0.0.1:54329`. No p
 - Paste fills existing rows beyond the currently loaded page before adding rows at the end, uses bounded temporary pages, resolves member names, and skips collapsed groups. Tab wraps between rows; Enter works for option and checkbox editors.
 - Live imports now retain usable keyset cursors after the first 100 rows, and edits to another database do not refetch the open view. Schema changes retire old page windows without querying incompatible cursors.
 - Validation: full tests pass (49 files, 410 passed, 5 existing environment skips); CSV, upsert/rollback, rich archive, live import/paging and clipboard tests pass; lint passes (0 errors, baseline 37 warnings); build passes.
-- Commit pending: `feat(databases): add CSV import export and paged range paste`. Git metadata remains read-only; snapshot saved. The 10,000-row end-to-end import timing is measured in milestone 7.
+- Commit: `984a0e1` — `Databases: milestone 5 CSV import and export, paste to add rows` (host checkpoint). The 10,000-row end-to-end import timing is measured in milestone 7.
 - Default: batch undo changes row values/archival; column definitions added during import remain available.
+
+## Milestone 6 — Agents and search
+
+- Added all eight `atlas_db_*` tools to the shared device/remote catalog, agent API, agent-key HTTP route, and OAuth MCP read/write dispatch. Query values use property names and option labels; creation and property changes use the same typed validation and Docs ACL as the UI.
+- Bulk updates select at most 500 rows per call. Above 50 rows they return a preview with selected/total counts and an expiring, single-use confirmation bound to the caller, schema, exact IDs/values and row-state hashes. Changed rows or changed requests require another preview. A shared batch ID keeps multi-page sweeps undoable together.
+- Row page reads return live Markdown and exact rich blocks; replacements require a prior revision/version, append uses live content, and OAuth read tokens cannot write through the dual-purpose tool.
+- Added canonical row results to Knowledge and command search, including titles, text properties and page bodies. Results respect the database's current folder/project access, deduplicate page/row matches, and link to the full row page. Lazy row documents stay out of the ordinary document library.
+- Updated README and remote MCP documentation with tools, typed filters, paging, guarded body edits and confirmation examples.
+- Validation: full tests pass (50 files, 413 passed, 5 existing environment skips). Targeted agent and remote HTTP/OAuth tests pass, including stale/forged/expired/reused previews, cross-database IDs, exact rich blocks, private folders and revoked access. Lint passes with 0 errors and baseline 37 warnings; build passes.
+- Performance: the initial full run reached 108.8 ms p95. The query now materializes only values/manual order and joins full documents after selecting the page, avoiding large document spooling. Explicit final aggregate ordering preserves keyset order; the subsequent full-suite 100 ms assertion passes.
+- Commit pending: `feat(databases): add agent tools bulk confirmations and knowledge search`. Git staging still cannot create the linked-worktree index lock; snapshot saved for the milestone checkpoint.
 
 ## Questions
 

@@ -183,6 +183,7 @@ export async function pageFor(ctx: Ctx, me: Doc<'members'>, args: PageArgs) {
   const names = new Map<string, string>();
   const page = [];
   for (const doc of rows.page) {
+    if (doc.databaseRowId) continue;
     if (args.projectId !== undefined && doc.projectId !== args.projectId) continue;
     if (
       !!doc.archived !== !!args.archived ||
@@ -220,13 +221,13 @@ const searchArgs = {
   projectId: v.optional(v.id('projects')),
   q: v.string(),
   paginationOpts,
-  type: v.optional(v.union(v.literal('doc'), v.literal('message'), v.literal('issue'), v.literal('board'))),
+  type: v.optional(v.union(v.literal('doc'), v.literal('message'), v.literal('issue'), v.literal('board'), v.literal('row'))),
 };
 type SearchArgs = Infer<ReturnType<typeof searchValidator>>;
 function searchValidator() {
   return v.object(searchArgs);
 }
-const searchTypes = ['doc', 'message', 'issue', 'board'] as const;
+const searchTypes = ['doc', 'message', 'issue', 'board', 'row'] as const;
 type SearchType = (typeof searchTypes)[number];
 export type SearchHit = {
   type: SearchType;
@@ -274,11 +275,33 @@ type Described = {
 /** Channels read once per search: many hits share a few channels. */
 const channelCache = new WeakMap<Access, Map<string, Promise<Doc<'channels'> | null>>>();
 
+const databaseCache = new WeakMap<Access, Map<string, Promise<Doc<'databases'> | null>>>();
+async function describeRow(ctx: Ctx, ac: Access, candidate: Doc<'databaseRows'> | Doc<'docs'>): Promise<Described | null> {
+  if (!('databaseId' in candidate) && !candidate.databaseRowId) return null;
+  const row = 'databaseRowId' in candidate ? await ctx.db.get('databaseRows', candidate.databaseRowId!) : candidate as Doc<'databaseRows'>;
+  if (!row || row.archived || row.workspaceId !== ac.me.workspaceId) return null;
+  const cache = databaseCache.get(ac) ?? new Map<string, Promise<Doc<'databases'> | null>>();
+  databaseCache.set(ac, cache);
+  if (!cache.has(row.databaseId)) cache.set(row.databaseId, ctx.db.get('databases', row.databaseId));
+  const database = await cache.get(row.databaseId)!;
+  if (!database || database.archived || database.workspaceId !== ac.me.workspaceId || !atLeast((await ac.at(database)).docs, 'view')) return null;
+  const titleProperty = database.properties.find((p) => p.type === 'title')!;
+  const title = String(row.values[titleProperty.id] ?? 'Untitled');
+  const page = row.pageId ? await ctx.db.get('docs', row.pageId) : null;
+  const doc = page && !page.archived && page.workspaceId === row.workspaceId && page.databaseRowId === row._id ? page : null;
+  const body = doc ? docBody(doc) : '';
+  return { type: 'row', id: row._id, title, text: `${row.searchText}\n${body}`, body: [withoutTitle(row.searchText, title), body].join('\n'),
+    url: resourceUrl(row.workspaceId, database.projectId, `databases/${database._id}/rows`, row._id), projectId: database.projectId,
+    docId: doc?._id, revision: doc?.revision, updatedAt: Math.max(row.editedAt, doc?.updatedAt ?? 0) };
+}
+
 /** A row the member may view, as searchable text. Anything they cannot view is null. */
 async function describe(ctx: Ctx, ac: Access, type: SearchType, row: unknown): Promise<Described | null> {
   if (!row || typeof row !== 'object') return null;
   const data = row as Doc<'docs'> & Doc<'messages'> & Doc<'issues'> & Doc<'boards'>;
   if (data.workspaceId !== ac.me.workspaceId) return null;
+  if (type === 'row') return describeRow(ctx, ac, row as Doc<'databaseRows'> | Doc<'docs'>);
+  if (type === 'doc' && data.databaseRowId) return null;
   let place: { projectId?: Id<'projects'>; folderId?: Id<'folders'> } = data;
   let feature: 'docs' | 'chat' | 'issues' | 'boards';
   let channel: Doc<'channels'> | null = null;
@@ -370,7 +393,7 @@ function withoutTitle(body: string, title: string) {
 
 /** Curated, current knowledge ranks above chat; a title match above a passing mention. */
 function score(hit: Described, words: string[], now: number) {
-  let value = { doc: 3, issue: 1, board: 1, message: 0 }[hit.type];
+  let value = { doc: 3, row: 2, issue: 1, board: 1, message: 0 }[hit.type];
   if (matchesWords(hit.title, words)) value += 4;
   else if (words.some((word) => matchesWords(hit.title, [word]))) value += 1;
   if (hit.status === 'approved') value += 3;
@@ -382,7 +405,10 @@ function score(hit: Described, words: string[], now: number) {
 async function searchCandidates(ctx: Ctx, me: Doc<'members'>, type: SearchType, q: string) {
   const ws = me.workspaceId;
   const rows: unknown[] = [];
-  if (type === 'doc') {
+  if (type === 'row') {
+    rows.push(...await ctx.db.query('databaseRows').withSearchIndex('search_text', (s) => s.search('searchText', q).eq('workspaceId', ws)).take(SEARCH_INDEX_TAKE),
+      ...await ctx.db.query('docs').withSearchIndex('search_markdown', (s) => s.search('markdown', q).eq('workspaceId', ws)).take(SEARCH_INDEX_TAKE));
+  } else if (type === 'doc') {
     rows.push(
       ...(await ctx.db
         .query('docs')
@@ -451,12 +477,13 @@ export async function searchFor(ctx: Ctx, me: Doc<'members'>, args: SearchArgs) 
   const hits: (Described & { score: number })[] = [];
   for (const type of args.type ? [args.type] : searchTypes) {
     for (const row of await searchCandidates(ctx, me, type, args.q)) {
-      if (args.projectId !== undefined && (row as { projectId?: string }).projectId !== args.projectId && type !== 'message')
+      if (args.projectId !== undefined && (row as { projectId?: string }).projectId !== args.projectId && type !== 'message' && type !== 'row')
         continue;
       const hit = await describe(ctx, ac, type, row);
       if (!hit || (args.projectId !== undefined && hit.projectId !== args.projectId) || !matchesWords(hit.text, words))
         continue;
-      hits.push({ ...hit, score: score(hit, words, now) });
+      const previous = hits.findIndex((h) => h.type === hit.type && h.id === hit.id);
+      if (previous < 0) hits.push({ ...hit, score: score(hit, words, now) });
     }
   }
   hits.sort((x, y) => y.score - x.score || y.updatedAt - x.updatedAt);
@@ -474,7 +501,7 @@ export async function searchFor(ctx: Ctx, me: Doc<'members'>, args: SearchArgs) 
 export async function fetchFor(ctx: Ctx, me: Doc<'members'>, args: { id: string }) {
   const [kind, raw] = args.id.includes(':') ? args.id.split(':', 2) : ['doc', args.id];
   const type = searchTypes.find((t) => t === kind);
-  const table = type && ({ doc: 'docs', message: 'messages', issue: 'issues', board: 'boards' } as const)[type];
+  const table = type && ({ doc: 'docs', message: 'messages', issue: 'issues', board: 'boards', row: 'databaseRows' } as const)[type];
   const id = table && ctx.db.normalizeId(table, raw);
   const row = id ? await ctx.db.get(table!, id as never) : null;
   const hit = row ? await describe(ctx, access(ctx, me), type!, row) : null;

@@ -15,6 +15,7 @@ import type * as agentLive from "../agentLive.js";
 import type * as agents from "../agents.js";
 import type * as boards from "../boards.js";
 import type * as channels from "../channels.js";
+import type * as databaseAgent from "../databaseAgent.js";
 import type * as databaseExport from "../databaseExport.js";
 import type * as databasePages from "../databasePages.js";
 import type * as databases from "../databases.js";
@@ -71,6 +72,7 @@ declare const fullApi: ApiFromModules<{
   agents: typeof agents;
   boards: typeof boards;
   channels: typeof channels;
+  databaseAgent: typeof databaseAgent;
   databaseExport: typeof databaseExport;
   databasePages: typeof databasePages;
   databases: typeof databases;
