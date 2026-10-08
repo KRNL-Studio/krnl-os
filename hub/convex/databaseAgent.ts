@@ -8,6 +8,7 @@ import { access, fail } from './lib/access';
 import { sha256 } from './keys';
 import { validateValues } from './lib/databaseValues';
 import { addFor, createFor, databaseFor, ensurePageFor, propertiesFor, queryFor, updateFor } from './databases';
+import { resolveRelations } from './lib/databaseRelations';
 import { databaseRowsFor } from '../server/engine/runtime';
 import {
   automatic,
@@ -199,7 +200,8 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
   if (action === 'db_schema')
     return { id: database._id, name: database.name, properties: database.properties, rowCount: database.rowCount };
   if (action === 'db_query') {
-    const result = await queryFor(ctx, me, database._id, requestFor(database.properties, a, members));
+    const request = requestFor(database.properties, a, members);
+    const result = await queryFor(ctx, me, database._id, request);
     return {
       ...result,
       aggregates: Object.fromEntries(
@@ -218,6 +220,18 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
               : p.type === 'multi_select' && Array.isArray(row.values[p.id])
                 ? (row.values[p.id] as string[]).map((id) => p.settings?.options?.find((o) => o.id === id)?.name ?? id)
                 : (row.values[p.id] ?? null),
+          ]),
+        ),
+        relations: Object.fromEntries(
+          Object.entries(row.relations ?? {}).map(([id, value]) => [
+            database.properties.find((p) => p.id === id)!.name,
+            value,
+          ]),
+        ),
+        errors: Object.fromEntries(
+          Object.entries(row.computedErrors ?? {}).map(([id, value]) => [
+            database.properties.find((p) => p.id === id)!.name,
+            value,
           ]),
         ),
         pageId: row.pageId,
@@ -239,7 +253,7 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
   if (action === 'db_property_add') {
     const property = propertyInput(a.property);
     await propertiesFor(ctx, me, database._id, [...database.properties, property]);
-    return property;
+    return (await ctx.db.get('databases', database._id))!.properties.find((p) => p.id === property.id)!;
   }
   if (action === 'db_row_page') {
     const rowId = ctx.db.normalizeId('databaseRows', text(a.row, 'Row'));
@@ -297,7 +311,11 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
             return { id, values: valuesFor(database.properties, edit.values, members) };
           },
         );
-  const common = perRow ? undefined : valuesFor(database.properties, a.values, members);
+  if (perRow)
+    for (const edit of perRow) edit.values = await resolveRelations(ctx, me, database.properties, edit.values);
+  const common = perRow
+    ? undefined
+    : await resolveRelations(ctx, me, database.properties, valuesFor(database.properties, a.values, members));
   const ids =
     perRow?.map((e) => e.id) ??
     (a.row_ids === undefined

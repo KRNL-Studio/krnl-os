@@ -68,14 +68,31 @@ export const runSettings = v.object({
 });
 
 export default defineSchema({
+  databaseRelationEdges: defineTable({
+    sourceId: v.id('databaseRows'),
+    propertyId: v.string(),
+    targetId: v.id('databaseRows'),
+    databaseId: v.id('databases'),
+  })
+    .index('by_sourceId_and_propertyId', ['sourceId', 'propertyId'])
+    .index('by_targetId', ['targetId']),
   databaseConfirmations: defineTable({
-    workspaceId: v.id('workspaces'), databaseId: v.id('databases'), by: v.id('members'), signature: v.string(),
+    workspaceId: v.id('workspaces'),
+    databaseId: v.id('databases'),
+    by: v.id('members'),
+    signature: v.string(),
     targets: v.array(v.object({ rowId: v.id('databaseRows'), snapshot: v.string() })),
-    totalMatched: v.number(), cursor: v.union(v.string(), v.null()), batchId: v.string(), expiresAt: v.number(),
+    totalMatched: v.number(),
+    cursor: v.union(v.string(), v.null()),
+    batchId: v.string(),
+    expiresAt: v.number(),
   }),
   databaseComments: defineTable({
-    workspaceId: v.id('workspaces'), databaseId: v.id('databases'), rowId: v.id('databaseRows'),
-    body: v.string(), by: v.id('members'),
+    workspaceId: v.id('workspaces'),
+    databaseId: v.id('databases'),
+    rowId: v.id('databaseRows'),
+    body: v.string(),
+    by: v.id('members'),
   }).index('by_rowId', ['rowId']),
   databases: defineTable({
     workspaceId: v.id('workspaces'),
@@ -87,6 +104,8 @@ export default defineSchema({
     properties: v.array(databaseProperty),
     rowCount: v.number(),
     nextSequence: v.number(),
+    storedComputed: v.optional(v.array(v.string())),
+    computedRelations: v.optional(v.array(v.string())),
     createdBy: v.id('members'),
     archived: v.boolean(),
     conversion: v.optional(
@@ -97,7 +116,9 @@ export default defineSchema({
         target: databaseProperty,
       }),
     ),
-  }).index('by_workspaceId_and_projectId', ['workspaceId', 'projectId']).index('by_workspaceId', ['workspaceId']),
+  })
+    .index('by_workspaceId_and_projectId', ['workspaceId', 'projectId'])
+    .index('by_workspaceId', ['workspaceId']),
   databaseRows: defineTable({
     workspaceId: v.id('workspaces'),
     databaseId: v.id('databases'),
@@ -110,6 +131,7 @@ export default defineSchema({
     sequence: v.number(),
     pageId: v.optional(v.id('docs')),
     searchText: v.string(),
+    computedErrors: v.optional(v.any()),
     pendingConversion: v.optional(
       v.object({ propertyId: v.string(), batchId: v.string(), value: v.any(), searchText: v.string() }),
     ),
@@ -140,11 +162,14 @@ export default defineSchema({
     by: v.id('members'),
     at: v.number(),
     batchId: v.string(),
+    undoDatabaseId: v.optional(v.id('databases')),
+    derived: v.optional(v.boolean()),
     undoneBy: v.optional(v.string()),
     pending: v.optional(v.boolean()),
   })
     .index('by_rowId', ['rowId'])
-    .index('by_databaseId_and_batchId', ['databaseId', 'batchId']),
+    .index('by_databaseId_and_batchId', ['databaseId', 'batchId'])
+    .index('by_undoDatabaseId_and_batchId', ['undoDatabaseId', 'batchId']),
   users: defineTable({
     // Optional so rows made while sign-in ran on Convex Auth still validate;
     // those rows have none and are never matched to a WorkOS session.

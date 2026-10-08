@@ -182,7 +182,12 @@ export function TableGrid({
           else if (event.key === 'End') next.column = properties.length - 1;
           else if (event.key === 'Enter' && rows[end.row]) {
             event.preventDefault();
-            if (!editable || automatic(properties[end.column].type) || event.ctrlKey || event.metaKey)
+            if (properties[end.column].type === 'relation' && !event.ctrlKey && !event.metaKey) {
+              const cell = scroll.current?.querySelector<HTMLElement>(`[data-cell="${end.row}:${end.column}"]`);
+              const picker = cell?.querySelector<HTMLElement>('button[aria-label]');
+              if (picker) picker.click();
+              else cell?.querySelector<HTMLElement>('a')?.focus();
+            } else if (!editable || automatic(properties[end.column].type) || event.ctrlKey || event.metaKey)
               open(rows[end.row]);
             else
               scroll.current

@@ -1,12 +1,13 @@
+import { FormulaEditor } from './FormulaEditor';
 import { useState } from 'react';
-import { useMutation } from 'convex/react';
+import { useMutation, useQuery } from 'convex/react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
 import { errorText } from '@/lib/errors';
-import { propertyTypes, type Property } from '../../shared/databases';
+import { propertyTypes, rollupOperations, type Property } from '../../shared/databases';
 
 export function PropertyEditor({
   databaseId,
@@ -21,6 +22,7 @@ export function PropertyEditor({
   const [draft, setDraft] = useState<Property | null>(null);
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState(0);
+  const targets = useQuery(api.databaseRelations.targets, { databaseId });
   const update = useMutation(api.databases.properties);
   const convert = useMutation(api.databases.convertProperty);
   const save = async () => {
@@ -122,6 +124,114 @@ export function PropertyEditor({
                       ))}
                   </select>
                 </label>
+                {draft.type === 'relation' && (
+                  <label>
+                    Database
+                    <select
+                      aria-label="Relation database"
+                      value={settings.relation?.databaseId ?? ''}
+                      onChange={(e) => setSettings({ relation: { databaseId: e.target.value, twoWay: true } })}
+                    >
+                      <option value="">Choose database</option>
+                      {targets?.map((t: { id: string; name: string }) => (
+                        <option key={t.id} value={t.id}>
+                          {t.name}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                )}
+                {draft.type === 'formula' && (
+                  <FormulaEditor
+                    databaseId={databaseId}
+                    property={draft}
+                    properties={properties}
+                    change={(formula) => setSettings({ formula })}
+                  />
+                )}
+                {draft.type === 'rollup' && (
+                  <div className="space-y-2">
+                    <label>
+                      Relation
+                      <select
+                        aria-label="Rollup relation"
+                        value={settings.rollup?.relationId ?? ''}
+                        onChange={(e) =>
+                          setSettings({
+                            rollup: { relationId: e.target.value, operation: settings.rollup?.operation ?? 'count' },
+                          })
+                        }
+                      >
+                        <option value="">Choose relation</option>
+                        {properties
+                          .filter((p) => p.type === 'relation')
+                          .map((p) => (
+                            <option key={p.id} value={p.id}>
+                              {p.name}
+                            </option>
+                          ))}
+                      </select>
+                    </label>
+                    <label>
+                      Calculate
+                      <select
+                        aria-label="Rollup operation"
+                        value={settings.rollup?.operation ?? 'count'}
+                        onChange={(e) =>
+                          setSettings({
+                            rollup: {
+                              relationId: settings.rollup?.relationId ?? '',
+                              propertyId: settings.rollup?.propertyId,
+                              operation: e.target.value as NonNullable<Property['settings']>['rollup'] extends {
+                                operation: infer O;
+                              }
+                                ? O
+                                : never,
+                            },
+                          })
+                        }
+                      >
+                        {rollupOperations.map((op) => (
+                          <option key={op} value={op}>
+                            {op.replace(/_/g, ' ')}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    {settings.rollup?.operation !== 'count' && (
+                      <label>
+                        Property
+                        <select
+                          aria-label="Related property"
+                          value={settings.rollup?.propertyId ?? ''}
+                          onChange={(e) =>
+                            setSettings({
+                              rollup: {
+                                relationId: settings.rollup?.relationId ?? '',
+                                operation: settings.rollup?.operation ?? 'count',
+                                propertyId: e.target.value,
+                              },
+                            })
+                          }
+                        >
+                          <option value="">Choose property</option>
+                          {targets
+                            ?.find(
+                              (t: { id: string }) =>
+                                t.id ===
+                                properties.find((p) => p.id === settings.rollup?.relationId)?.settings?.relation
+                                  ?.databaseId,
+                            )
+                            ?.properties.map((p: Property) => (
+                              <option key={p.id} value={p.id}>
+                                {p.name}
+                              </option>
+                            ))}
+                        </select>
+                      </label>
+                    )}
+                  </div>
+                )}
                 {draft.type === 'number' && (
                   <>
                     <label className="flex gap-2">

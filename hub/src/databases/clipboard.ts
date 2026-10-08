@@ -39,7 +39,12 @@ export function copyRange(
               )
                 .map((id) => members.find((m) => m.id === id)?.name ?? id)
                 .join(', ')
-            : displayValue(rows[r]?.values[p.id], p),
+            : p.type === 'relation'
+              ? [
+                  ...(rows[r]?.relations?.[p.id]?.rows.map((row) => row.title) ?? []),
+                  ...(rows[r]?.relations?.[p.id]?.hidden ? [`${rows[r]!.relations![p.id].hidden} restricted`] : []),
+                ].join(', ')
+              : displayValue(rows[r]?.values[p.id], p),
         ),
     );
   return Papa.unparse(cells, { delimiter: '\t', newline: '\n', escapeFormulae: true });

@@ -1,0 +1,148 @@
+// Isolated canvas interaction checks. All browser requests are intercepted; no server or credentials.
+import { build } from 'vite';
+import react from '@vitejs/plugin-react';
+import tailwindcss from '@tailwindcss/vite';
+import { chromium, expect } from '@playwright/test';
+import { readFile, mkdtemp, rm } from 'node:fs/promises';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const hub = path.resolve(fileURLToPath(new URL('..', import.meta.url)));
+const temp = await mkdtemp('/tmp/atlas-relations-canvas-');
+let browser;
+try {
+  await build({
+    configFile: false,
+    root: hub,
+    plugins: [react(), tailwindcss()],
+    resolve: {
+      alias: [
+        { find: '@', replacement: path.join(hub, 'src') },
+        { find: /^convex\/react$/, replacement: path.join(hub, 'src/backend/react.tsx') },
+      ],
+    },
+    build: {
+      outDir: temp,
+      emptyOutDir: true,
+      rollupOptions: { input: path.join(hub, 'tests/database-browser/canvas.html') },
+    },
+    logLevel: 'warn',
+  });
+  browser = await chromium.launch({ headless: true });
+  const page = await browser.newPage({ viewport: { width: 1100, height: 800 } });
+  const errors = [];
+  const queries = [];
+  page.on('pageerror', (error) => errors.push(String(error)));
+  await page.addInitScript(() => {
+    window.drawn = [];
+    const original = CanvasRenderingContext2D.prototype.fillText;
+    CanvasRenderingContext2D.prototype.fillText = function (text, ...args) {
+      window.drawn.push({ text, color: this.fillStyle });
+      return original.call(this, text, ...args);
+    };
+  });
+  await page.route('**/*', async (route) => {
+    const url = new URL(route.request().url());
+    if (url.pathname === '/api/rpc') {
+      const { calls } = route.request().postDataJSON();
+      const results = calls.map((call) => {
+        if (call.path !== 'databaseRelations:pick') throw new Error(`Unexpected query ${call.path}`);
+        queries.push(call.args);
+        const names = ['Acme', 'Bee', 'Cobalt', 'Delta', 'Echo'];
+        const rows = names
+          .map((title, i) => ({ id: `target-${i}`, title }))
+          .filter((r) => r.title.toLowerCase().includes(call.args.search.toLowerCase()));
+        return {
+          status: 'success',
+          value: {
+            rows: call.args.cursor ? rows.slice(4) : rows.slice(0, 4),
+            cursor: !call.args.cursor && rows.length > 4 ? 'next' : null,
+          },
+        };
+      });
+      return route.fulfill({ json: { results } });
+    }
+    const asset = url.pathname.startsWith('/assets/')
+      ? path.join(temp, url.pathname)
+      : path.join(temp, 'tests/database-browser/canvas.html');
+    return route.fulfill({
+      body: await readFile(asset),
+      contentType: asset.endsWith('.js')
+        ? 'text/javascript'
+        : asset.endsWith('.css')
+          ? 'text/css'
+          : asset.endsWith('.woff2')
+            ? 'font/woff2'
+            : 'text/html',
+    });
+  });
+  await page.goto('http://atlas.test/canvas');
+  const surface = page.locator('.db-grid-canvas[data-first-row]');
+  await expect(surface).toBeVisible();
+  await expect(page.getByRole('gridcell', { name: 'Error: Division by zero' })).toHaveAttribute('aria-invalid', 'true');
+  expect(await page.evaluate(() => window.drawn.some((r) => r.text === 'Acme'))).toBe(true);
+  expect(await page.evaluate(() => window.drawn.some((r) => r.text === '1 restricted'))).toBe(true);
+  expect(await page.evaluate(() => window.drawn.some((r) => r.text.startsWith('Error: Division by zero')))).toBe(true);
+  expect(await page.locator('[role="grid"]').textContent()).not.toContain('private-id');
+  const clickChip = async (row, kind) => {
+    const chip = await page.evaluate(({ row, kind }) => window.canvasQA.chips(row).find((c) => c.kind === kind), {
+      row,
+      kind,
+    });
+    expect(chip).toBeTruthy();
+    const box = await surface.boundingBox();
+    await page.mouse.click(box.x + 240 + chip.left + chip.width / 2, box.y + row * 44 + 22);
+  };
+  await clickChip(1, 'link');
+  await expect(page.locator('#location')).toHaveText('/rows/target-0');
+  await clickChip(2, 'more');
+  await expect(page.getByRole('textbox', { name: 'Search related rows' })).toBeVisible();
+  await page.getByRole('button', { name: 'Next rows', exact: true }).click();
+  await expect(page.getByRole('checkbox', { name: 'Echo' })).toBeVisible();
+  await page.getByRole('textbox', { name: 'Search related rows' }).fill('Bee');
+  await page.getByRole('checkbox', { name: 'Bee' }).uncheck();
+  await expect(page.locator('#last-edit')).toContainText('source-2');
+  await expect(page.locator('#last-edit')).toContainText('target-3');
+  expect(JSON.parse(await page.locator('#last-edit').textContent()).values.rel).not.toContain('target-1');
+  await page.getByRole('button', { name: 'Done', exact: true }).click();
+  const grid = page.getByRole('grid', { name: 'Database table' });
+  await grid.focus();
+  await grid.press('Enter');
+  await expect(page.getByRole('textbox', { name: 'Search related rows' })).toBeVisible();
+  await page.getByRole('button', { name: 'Done', exact: true }).click();
+  await grid.focus();
+  await grid.press('ArrowRight');
+  await expect(page.locator('[data-cell="2:2"] .db-cell-edit')).toHaveCount(0);
+  await grid.press('ArrowUp');
+  await grid.press('ArrowUp');
+  await expect(page.locator('[data-cell="0:2"]')).toHaveText('Error: Division by zero');
+  await grid.press('ArrowDown');
+  await grid.press('ArrowDown');
+  await grid.press('ArrowLeft');
+  await page.getByRole('button', { name: 'Toggle editing' }).click();
+  const queryCount = queries.length;
+  await grid.focus();
+  await grid.press('Enter');
+  await expect(page.getByRole('link', { name: 'Delta', exact: true }).last()).toBeVisible();
+  expect(queries.length).toBe(queryCount);
+  await page.getByRole('link', { name: 'Delta', exact: true }).last().focus();
+  await page.keyboard.press('Enter');
+  await expect(page.locator('#location')).toHaveText('/rows/target-3');
+  await page.keyboard.press('Escape');
+  await grid.focus();
+  await grid.press('Control+Enter');
+  await expect(page.locator('#opened')).toHaveText('source-2');
+  await grid.press('ArrowRight');
+  await expect(page.locator('[data-cell="2:2"] .db-cell-edit')).toHaveCount(0);
+  await page.screenshot({ path: '/tmp/atlas-relations-canvas.png' });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await expect(surface).toBeVisible();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  expect(errors).toEqual([]);
+  console.log(
+    'Canvas integration passed: painted chips/errors, linked-row navigation, paged/searchable edits, keyboard/viewer access, read-only formulas and phone overflow.',
+  );
+} finally {
+  await browser?.close();
+  await rm(temp, { recursive: true, force: true });
+}

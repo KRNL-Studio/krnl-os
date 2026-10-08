@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { Params, tsQuery, databaseSearchExpr } from './sql';
 import { validateConfig } from '../../convex/lib/databaseValues';
 import { fail } from '../../convex/lib/access';
-import { stableSerialize, type Filter, type Property, type ViewRequest } from '../../shared/databases';
+import { stableSerialize, resultType, type Filter, type Property, type ViewRequest } from '../../shared/databases';
 
 export function compileDatabaseView(
   databaseId: string,
@@ -11,15 +11,10 @@ export function compileDatabaseView(
   documents: string,
 ) {
   validateConfig(properties, request);
+  properties = properties.map((p) => ({ ...p, type: resultType(p) }));
   const p = new Params();
   let filtered = false;
-  const needed = [
-    ...new Set([
-      ...(request.sorts ?? []).map((s) => s.propertyId),
-      ...(request.groupBy ? [request.groupBy] : []),
-      ...Object.keys(request.totals ?? {}),
-    ]),
-  ];
+  const needed = [...new Set([...(request.groupBy ? [request.groupBy] : []), ...Object.keys(request.totals ?? {})])];
   const path = (id: string) =>
     filtered ? `value_${needed.indexOf(id)}` : `(doc #> array['values', ${p.add(id)}::text])`;
   const expression = (id: string) => {
@@ -41,7 +36,7 @@ export function compileDatabaseView(
     if (leaf.op === 'not_empty') return `not ${empty(e)}`;
     if (leaf.op === 'contains' || leaf.op === 'not_contains') {
       const prop = properties.find((v) => v.id === leaf.propertyId)!;
-      const expr = ['multi_select', 'person', 'files'].includes(prop.type)
+      const expr = ['multi_select', 'person', 'files', 'relation'].includes(prop.type)
         ? `coalesce(${e} @> ${p.add(JSON.stringify([leaf.value]))}::text::jsonb, false)`
         : `coalesce(position(lower(${p.add(leaf.value)}::text) in lower(${e} #>> '{}')) > 0, false)`;
       return leaf.op === 'contains' ? expr : `not (${expr})`;
@@ -88,14 +83,13 @@ export function compileDatabaseView(
     where.push(
       `${databaseSearchExpr()} @@ (to_tsquery('simple', ${p.add(search)}) && ${p.add(`'~database:${databaseId.replace(/'/g, "''")}'`)}::tsquery)`,
     );
-  filtered = true;
   const sorts = (request.sorts ?? []).map((s) => {
     const property = properties.find((prop) => prop.id === s.propertyId)!;
     const type = ['number', 'created_time', 'edited_time'].includes(property.type)
       ? 'double precision'
       : property.type === 'checkbox'
         ? 'boolean'
-        : ['person', 'multi_select', 'files'].includes(property.type)
+        : ['person', 'multi_select', 'files', 'relation'].includes(property.type)
           ? 'jsonb'
           : 'text';
     const e =
@@ -108,8 +102,16 @@ export function compileDatabaseView(
           : `(${path(s.propertyId)} #>> '{}')::${type}`;
     return { e, direction: s.direction, type };
   });
-  if (!sorts.length) sorts.push({ e: 'manual_order', direction: 'asc', type: 'double precision' });
+  if (!sorts.length) sorts.push({ e: "(doc->>'order')::double precision", direction: 'asc', type: 'double precision' });
   sorts.push({ e: 'id collate "C"', direction: 'asc', type: 'text' });
+  const sortColumns = sorts.map((s, i) => ({
+    raw: s.e,
+    alias: `sort_${i}`,
+  }));
+  sorts.forEach((s, i) => {
+    s.e = sortColumns[i].alias;
+  });
+  filtered = true;
   const fingerprint = createHash('sha256')
     .update(
       stableSerialize({
@@ -168,19 +170,14 @@ export function compileDatabaseView(
   });
   const group = request.groupBy ? path(request.groupBy) : null;
   const projected = needed.map((id, i) => `(doc #> array['values', ${p.add(id)}::text]) as value_${i}`);
-  const pageOrder = sorts
-    .map(
-      (s, i) =>
-        `${s.type === 'jsonb' ? `page.keys->${i}` : `(page.keys->>${i})::${s.type}`}${s.type === 'text' ? ' collate "C"' : ''} ${s.direction} nulls first`,
-    )
-    .join(', ');
+  const pageOrder = sorts.map((s, i) => `page.sort_${i} ${s.direction} nulls first`).join(', ');
   const text = `with filtered as materialized (
-    select ${['id', ...projected, "(doc->>'order')::double precision as manual_order"].join(', ')} from ${documents} where ${where.join(' and ')}
-  ), page as (
-    select id, jsonb_build_array(${sorts.map((s) => s.e).join(', ')}) as keys
+    select ${['id', ...projected, ...sortColumns.map((s) => `${s.raw} as ${s.alias}`)].join(', ')} from ${documents} where ${where.join(' and ')}
+  ), page as materialized (
+    select id, ${sorts.map((s) => s.e).join(', ')}
     from filtered where ${after} order by ${sorts.map((s) => `${s.e} ${s.direction} nulls first`).join(', ')} limit ${p.add(limit + 1)}
   ) select
-    coalesce((select jsonb_agg(jsonb_build_object('_id', d.id, '_creationTime', d.creation_time) || d.doc || jsonb_build_object('__keys', page.keys) order by ${pageOrder}) from page join ${documents} d on d.tbl = 'databaseRows' and d.id = page.id), '[]'::jsonb) as rows,
+    coalesce((select jsonb_agg(jsonb_build_object('_id', d.id, '_creationTime', d.creation_time) || d.doc || jsonb_build_object('__keys', jsonb_build_array(${sorts.map((s) => `page.${s.e}`).join(', ')})) order by ${pageOrder}) from page join ${documents} d on d.tbl = 'databaseRows' and d.id = page.id), '[]'::jsonb) as rows,
     (select count(*)::int from filtered) as total,
     ${group ? `(select coalesce(jsonb_agg(jsonb_build_object('value', value, 'count', n)), '[]'::jsonb) from (select ${group} as value, count(*)::int as n from filtered group by 1) g)` : `'[]'::jsonb`} as groups,
     ${totals.length ? `(select jsonb_build_object(${totals.join(', ')}) from filtered)` : `'{}'::jsonb`} as aggregates`;

@@ -1,3 +1,5 @@
+import { RelationCell } from './RelationCell';
+import type { DatabaseRow } from '../../shared/databases';
 import { memo, useState } from 'react';
 import { formatDistanceToNow } from 'date-fns';
 import { Markdown } from '@/chat/Markdown';
@@ -6,6 +8,8 @@ import { automatic, displayValue, parseCell, type CellValue, type Property } fro
 type Member = { id: string; name: string };
 export const Cell = memo(function Cell({
   property,
+  relations,
+  error,
   value,
   editable,
   members,
@@ -14,6 +18,8 @@ export const Cell = memo(function Cell({
   upload,
 }: {
   property: Property;
+  error?: string;
+  relations?: NonNullable<DatabaseRow['relations']>[string];
   value?: CellValue;
   editable: boolean;
   members: Member[];
@@ -40,6 +46,14 @@ export const Cell = memo(function Cell({
       /* Keep the editor open so the value can be corrected. */
     }
   };
+  if (error)
+    return (
+      <span className="truncate text-destructive" title={error}>
+        Error: {error}
+      </span>
+    );
+  if (property.type === 'relation')
+    return <RelationCell property={property} value={value} relations={relations} editable={editable} commit={commit} />;
   if (editing) {
     const common = {
       'autoFocus': true,

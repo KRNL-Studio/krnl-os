@@ -108,6 +108,8 @@ export function RowContent({
                 <Cell
                   property={p}
                   value={row.values[p.id]}
+                  relations={row.relations?.[p.id]}
+                  error={row.computedErrors?.[p.id]}
                   editable={data.canEdit && !database.conversion}
                   members={names}
                   commit={(value) => edit({ [p.id]: value })}
