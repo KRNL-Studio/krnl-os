@@ -22,6 +22,7 @@ import { CSS } from '@dnd-kit/utilities';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
+import { Timeline } from './Timeline';
 import { Cell } from './Cell';
 import { useRows } from './useRows';
 import { Button } from '@/components/ui/button';
@@ -38,7 +39,13 @@ import {
   type ViewType,
 } from '../../shared/databases';
 
-type Props = {
+export type ViewProps = {
+  offset?: number;
+  loading?: boolean;
+  hasMore?: boolean;
+  loadMore?: () => void;
+  loadPrevious?: () => void;
+
   hiddenGroups?: Set<string>;
   upload?: (row: DatabaseRow, property: Property, files: File[]) => void;
   type: ViewType;
@@ -57,7 +64,7 @@ type Props = {
   edit: (row: DatabaseRow, values: Values, order?: number) => void;
   open: (row: DatabaseRow) => void;
 };
-function Fields({ row, props }: { row: DatabaseRow; props: Props }) {
+function Fields({ row, props }: { row: DatabaseRow; props: ViewProps }) {
   return (
     <div className="space-y-1">
       {props.properties
@@ -79,7 +86,7 @@ function Fields({ row, props }: { row: DatabaseRow; props: Props }) {
     </div>
   );
 }
-function title(row: DatabaseRow, props: Props) {
+function title(row: DatabaseRow, props: ViewProps) {
   return displayValue(row.values[props.allProperties.find((p) => p.type === 'title')!.id]) || 'Untitled';
 }
 function Cover({ row, property }: { row: DatabaseRow; property?: Property }) {
@@ -99,7 +106,7 @@ function Cover({ row, property }: { row: DatabaseRow; property?: Property }) {
     <div className="h-20 bg-muted rounded-t-lg" />
   );
 }
-function VirtualCards(props: Props) {
+function VirtualCards(props: ViewProps) {
   const scroll = useRef<HTMLDivElement>(null);
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const group = props.allProperties.find((p) => p.id === props.config.groupBy);
@@ -226,7 +233,7 @@ function BoardCard({
   lane,
 }: {
   row: DatabaseRow;
-  props: Props;
+  props: ViewProps;
   column: CellValue;
   lane: CellValue;
 }) {
@@ -271,7 +278,7 @@ function BoardColumn({
   label,
   count,
 }: {
-  props: Props;
+  props: ViewProps;
   value: CellValue;
   lane: CellValue;
   rows: DatabaseRow[];
@@ -323,7 +330,7 @@ function BoardColumn({
     </section>
   );
 }
-function Board(props: Props) {
+function Board(props: ViewProps) {
   const group = props.allProperties.find((p) => p.id === props.config.groupBy);
   const swimlane = props.allProperties.find((p) => p.id === props.config.settings?.swimlane);
   const [active, setActive] = useState<DatabaseRow>();
@@ -424,7 +431,7 @@ function Board(props: Props) {
     </DndContext>
   );
 }
-function CalendarCard({ row, props, day }: { row: DatabaseRow; props: Props; day: string }) {
+function CalendarCard({ row, props, day }: { row: DatabaseRow; props: ViewProps; day: string }) {
   const { setNodeRef, transform, isDragging, attributes, listeners } = useDraggable({
     id: `${row._id}:${day}`,
     data: { rowId: row._id },
@@ -451,7 +458,7 @@ function CalendarCard({ row, props, day }: { row: DatabaseRow; props: Props; day
     </div>
   );
 }
-function CalendarDay({ day, props, rows }: { day: string; props: Props; rows: DatabaseRow[] }) {
+function CalendarDay({ day, props, rows }: { day: string; props: ViewProps; rows: DatabaseRow[] }) {
   const { setNodeRef, isOver } = useDroppable({ id: day });
   return (
     <div ref={setNodeRef} className={`min-h-28 min-w-0 border p-2 space-y-1 ${isOver ? 'bg-primary/10' : ''}`}>
@@ -464,7 +471,7 @@ function CalendarDay({ day, props, rows }: { day: string; props: Props; rows: Da
     </div>
   );
 }
-function Calendar(props: Props) {
+function Calendar(props: ViewProps) {
   const property =
     props.allProperties.find((p) => p.id === props.config.settings?.dateProperty) ??
     props.allProperties.find((p) => p.type === 'date');
@@ -574,7 +581,7 @@ function Calendar(props: Props) {
     </>
   );
 }
-export function OtherViews(props: Props) {
+export function OtherViews(props: ViewProps) {
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const group = props.allProperties.find((p) => p.id === props.config.groupBy);
   const settings = props.config.settings ?? {};
@@ -680,6 +687,8 @@ export function OtherViews(props: Props) {
       </div>
       {props.type === 'board' ? (
         <Board {...props} />
+      ) : props.type === 'timeline' ? (
+        <Timeline {...props} />
       ) : props.type === 'calendar' ? (
         <Calendar
           {...props}

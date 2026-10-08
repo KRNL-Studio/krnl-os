@@ -329,8 +329,9 @@ export class ConvexReactClient {
       )
         continue;
       if (
-        ['databases:view', 'databases:open'].includes(e.name) &&
+        ['databases:view', 'databases:open', 'databaseLinked:open'].includes(e.name) &&
         (e.loaded || e.inflight) &&
+        (e.name !== 'databaseLinked:open' || e.value?.status === 'ready') &&
         rowIds.size &&
         !writes.some((w) => w.tables?.includes('databaseSchema'))
       ) {
@@ -388,7 +389,7 @@ export class ConvexReactClient {
             const delta = jsonToConvex(result.value) as ViewResult & {
               databaseState?: { rowCount: number; conversion?: unknown };
             };
-            const value = (e.name === 'databases:open' ? e.value.initial : e.value) as ViewResult;
+            const value = (e.name !== 'databases:view' ? e.value.initial : e.value) as ViewResult;
             const pageRequest = requestOf(e);
             const lower = pageRequest.cursor ? cursorKeys(pageRequest.cursor) : null;
             const upper =
@@ -415,7 +416,7 @@ export class ConvexReactClient {
               aggregates: delta.aggregates,
             };
             e.value =
-              e.name === 'databases:open'
+              e.name !== 'databases:view'
                 ? { ...e.value, database: { ...e.value.database, ...delta.databaseState }, initial: patched }
                 : patched;
             e.error = null;

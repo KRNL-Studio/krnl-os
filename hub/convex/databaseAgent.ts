@@ -7,7 +7,7 @@ import { internal } from './_generated/api';
 import { access, fail } from './lib/access';
 import { sha256 } from './keys';
 import { validateValues } from './lib/databaseValues';
-import { addFor, createFor, databaseFor, ensurePageFor, propertiesFor, queryFor, updateFor } from './databases';
+import { addFor, createFor, databaseFor, ensurePageFor, propertiesFor, queryFor, updateFor, visibleView } from './databases';
 import { databaseRowsFor } from '../server/engine/runtime';
 import {
   automatic,
@@ -196,8 +196,10 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
     ['db_rows_add', 'db_rows_update', 'db_property_add'].includes(action) ||
     (action === 'db_row_page' && (a.markdown !== undefined || a.blocks !== undefined));
   const { database, members } = await context(ctx, me, a, write);
-  if (action === 'db_schema')
-    return { id: database._id, name: database.name, properties: database.properties, rowCount: database.rowCount };
+  if (action === 'db_schema') {
+    const views = await ctx.db.query('databaseViews').withIndex('by_databaseId', (q) => q.eq('databaseId', database._id)).take(50);
+    return { id: database._id, name: database.name, properties: database.properties, rowCount: database.rowCount, views: views.filter((view) => visibleView(view, me)).map((view) => ({ id: view._id, name: view.name, type: view.type, config: view.config, visibility: view.visibility ?? 'shared' })) };
+  }
   if (action === 'db_query') {
     const result = await queryFor(ctx, me, database._id, requestFor(database.properties, a, members));
     return {

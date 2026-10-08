@@ -1,7 +1,7 @@
 import { v } from 'convex/values';
 import { query } from './_generated/server';
 import { requireMember, fail } from './lib/access';
-import { databaseFor } from './databases';
+import { databaseFor, visibleView } from './databases';
 import { liveDocument } from './prosemirror';
 import { documentBlocks, documentMarkdown } from './lib/document';
 
@@ -60,7 +60,7 @@ export const archivePage = query({
       : undefined;
     return {
       database: !a.cursor ? database : undefined,
-      views,
+      views: views?.filter((view) => visibleView(view, me)),
       rows,
       cursor: page.isDone ? null : page.continueCursor,
     };

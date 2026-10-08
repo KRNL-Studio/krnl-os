@@ -228,3 +228,31 @@ test('live imports preserve paging without refetching views or waking a differen
   expect(next.rows).toHaveLength(1); expect(next.rows[0].values.title).toBe('Lead 100');
   off(); await client.close();
 });
+
+test('linked initial pages and their primed row subscriptions receive row patches without opening the embed again', async () => {
+  const { t, owner, workspaceId, client, requests } = await world();
+  const databaseId = await owner.mutation(api.databases.create, { workspaceId, name: 'Linked live' });
+  const { ids } = await owner.mutation(api.databases.rowsAdd, { databaseId, rows: [{ title: 'Before' }] });
+  const viewId = (await owner.query(api.databases.get, { databaseId })).views[0]._id;
+  const docId = await owner.mutation(api.docs.create, { workspaceId, title: 'Dashboard' });
+  await t.finishAllScheduledFunctions(() => {});
+  const sourceArgs = { docId, databaseId, viewId, config: {} };
+  const sourceName = nameOf(api.databaseLinked.open);
+  const offSource = client.subscribe(sourceName, sourceArgs, () => {});
+  const source = () => client.current(sourceName, sourceArgs).value;
+  await expect.poll(() => source()?.status).toBe('ready');
+  const args = { databaseId, request: { ...source().request, cursor: null, limit: 100 } };
+  client.prime(api.databases.view, args, source().initial, { ref: api.databaseLinked.open, args: sourceArgs });
+  const name = nameOf(api.databases.view);
+  const offRows = client.subscribe(name, args, () => {});
+  const rows = () => client.current(name, args).value;
+  const before = requests.filter((p) => p === sourceName).length;
+  t.notices.length = 0;
+  await owner.mutation(api.databases.rowsUpdate, { databaseId, edits: [{ rowId: ids[0], values: { title: 'After' } }] });
+  for (const notice of t.notices) broadcasts.get(notice.topic)?.({ payload: { tables: notice.tables } });
+  await expect.poll(() => rows()?.rows[0]?.values.title).toBe('After');
+  expect(source().initial.rows[0].values.title).toBe('After');
+  expect(requests.filter((p) => p === sourceName)).toHaveLength(before);
+  expect(requests.filter((p) => p === name)).toHaveLength(0);
+  offRows(); offSource(); await client.close();
+});

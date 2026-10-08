@@ -167,9 +167,231 @@ select.db-cell-input[multiple] {
   .db-column-header {
     min-height: 44px;
   }
+  .db-grid-header {
+    height: 44px;
+  }
 }
 .db-card-scroll {
   max-height: calc(100dvh - 300px);
   min-height: 240px;
   overflow: auto;
+}
+
+.db-timeline-toolbar {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  align-items: center;
+  margin-bottom: 12px;
+  font-size: 12px;
+}
+.db-timeline-toolbar label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.db-timeline-layout {
+  display: flex;
+  min-width: 0;
+  gap: 12px;
+}
+.db-timeline-scroll {
+  overflow: auto;
+  flex: 1;
+  min-width: 0;
+  height: min(65dvh, 640px);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  overscroll-behavior: contain;
+}
+.db-timeline-header {
+  height: 40px;
+  position: sticky;
+  top: 0;
+  z-index: 6;
+  background: var(--muted);
+  border-bottom: 1px solid var(--border);
+}
+.db-timeline-table {
+  position: sticky;
+  left: 0;
+  z-index: 4;
+  background: var(--background);
+  overflow-x: auto;
+  scrollbar-width: none;
+  height: 100%;
+  border-right: 1px solid var(--border);
+}
+.db-timeline-property {
+  padding: 8px;
+  border-right: 1px solid var(--border);
+  flex-shrink: 0;
+  overflow: hidden;
+  font-size: 12px;
+}
+.db-timeline-tick {
+  position: absolute;
+  top: 10px;
+  white-space: nowrap;
+  font-size: 11px;
+  color: var(--muted-foreground);
+}
+.db-timeline-row {
+  position: absolute;
+  width: 100%;
+  border-bottom: 1px solid var(--border);
+}
+.db-timeline-lane {
+  position: absolute;
+  width: 100%;
+  background: var(--muted);
+  font-size: 12px;
+}
+.db-timeline-lane button {
+  position: sticky;
+  left: 0;
+  padding: 10px;
+}
+.db-timeline-bar {
+  position: absolute;
+  top: 7px;
+  height: 30px;
+  display: flex;
+  background: var(--primary);
+  color: var(--primary-foreground);
+  border-radius: 5px;
+  min-width: 20px;
+  font-size: 12px;
+  overflow: hidden;
+}
+.db-timeline-move {
+  flex: 1;
+  text-align: left;
+  padding: 0 4px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  cursor: grab;
+  touch-action: none;
+}
+.db-timeline-edge {
+  width: 9px;
+  flex-shrink: 0;
+  cursor: ew-resize;
+  touch-action: none;
+  background: color-mix(in srgb, currentColor 15%, transparent);
+}
+.db-timeline-open {
+  width: 24px;
+  flex-shrink: 0;
+}
+.db-timeline-today {
+  position: absolute;
+  top: 40px;
+  bottom: 0;
+  border-left: 2px solid var(--destructive);
+  pointer-events: none;
+  z-index: 3;
+}
+.db-timeline-tray {
+  width: 190px;
+  max-height: min(65dvh, 640px);
+  overflow-y: auto;
+  flex-shrink: 0;
+  font-size: 12px;
+}
+.db-timeline-tray h3 {
+  font-weight: 500;
+  margin-bottom: 10px;
+}
+.db-timeline-tray > div {
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  margin-bottom: 6px;
+  padding: 8px;
+}
+.db-timeline button:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+.db-linked-view {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 16px;
+  width: 100%;
+  min-width: 0;
+  margin: 8px 0;
+}
+.db-linked-view > a {
+  display: inline-block;
+  margin-bottom: 12px;
+}
+.db-linked-placeholder,
+.db-linked-picker {
+  padding: 20px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  width: 100%;
+  font-size: 13px;
+}
+.db-linked-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+.db-linked-picker input {
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+}
+.db-linked-view .db-grid,
+.db-linked-view .db-card-scroll {
+  max-height: 360px;
+}
+.db-linked-view .db-timeline-scroll {
+  height: 360px;
+}
+.db-view-tabs {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  overflow-x: auto;
+  border-bottom: 1px solid var(--border);
+  margin-bottom: 12px;
+}
+.db-view-group {
+  color: var(--muted-foreground);
+  font-size: 11px;
+  flex-shrink: 0;
+  padding-right: 8px;
+}
+.db-view-skeleton {
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 12px;
+  min-height: 260px;
+}
+.db-skeleton-row {
+  display: flex;
+  align-items: center;
+  gap: 16px;
+  height: 42px;
+  border-bottom: 1px solid var(--border);
+}
+.db-skeleton-row span {
+  background: var(--muted);
+  border-radius: 4px;
+  height: 18px;
+  flex: 1;
+}
+.db-view-skeleton-timeline .db-skeleton-row span:first-child {
+  flex: 0 0 160px;
+}
+.db-view-skeleton-timeline .db-skeleton-row span:nth-child(2) {
+  background: color-mix(in srgb, var(--primary) 12%, var(--muted));
+}
+@media (prefers-reduced-motion: reduce) {
+  .db-view-skeleton .animate-pulse {
+    animation: none;
+  }
 }

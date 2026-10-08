@@ -1,0 +1,160 @@
+import { v } from 'convex/values';
+import { query, internalMutation, type MutationCtx } from './_generated/server';
+import type { Doc } from './_generated/dataModel';
+import { access, atLeast, memberOf, fail } from './lib/access';
+import { documentAccess, documentCaller } from './prosemirror';
+import { visibleView } from './databases';
+import { databaseView } from '../server/engine/runtime';
+import { cleanConfig, validateConfig } from './lib/databaseValues';
+import { blocksToMarkdown, type Block } from './lib/blocknote';
+import { requestForView } from '../shared/databaseViewRequest';
+import type { ViewConfig } from '../shared/databases';
+
+export const picker = query({
+  args: { workspaceId: v.id('workspaces') },
+  returns: v.any(),
+  handler: async (ctx, { workspaceId }): Promise<{ database: Doc<'databases'>; views: Doc<'databaseViews'>[] }[]> => {
+    const me = await memberOf(ctx, workspaceId);
+    if (!me) return [];
+    const ac = access(ctx, me);
+    const databases = await ctx.db
+      .query('databases')
+      .withIndex('by_workspaceId', (q) => q.eq('workspaceId', workspaceId))
+      .take(1000);
+    const results = [];
+    for (const database of databases) {
+      if (database.archived || !(await ac.can(database, 'docs', 'view'))) continue;
+      const views = await ctx.db
+        .query('databaseViews')
+        .withIndex('by_databaseId', (q) => q.eq('databaseId', database._id))
+        .take(50);
+      results.push({ database, views: views.filter((view) => visibleView(view, me)) });
+    }
+    return results;
+  },
+});
+export const open = query({
+  args: { docId: v.id('docs'), databaseId: v.id('databases'), viewId: v.id('databaseViews'), config: v.any() },
+  returns: v.any(),
+  handler: async (ctx, a): Promise<any> => {
+    const { me, doc } = await documentAccess(ctx, a.docId);
+    const database = await ctx.db.get('databases', a.databaseId);
+    if (
+      !database ||
+      database.archived ||
+      database.workspaceId !== doc.workspaceId ||
+      !(await access(ctx, me).can(database, 'docs', 'view'))
+    )
+      return { status: 'no_access' };
+    const view = await ctx.db.get('databaseViews', a.viewId);
+    if (!view || view.databaseId !== database._id) return { status: 'missing_view' };
+    if (!visibleView(view, me)) return { status: 'no_access' };
+    let config: ViewConfig;
+    try {
+      config = cleanConfig(database.properties, a.config as ViewConfig);
+      validateConfig(database.properties, config);
+    } catch {
+      return { status: 'invalid_config' };
+    }
+    const request = requestForView(database.properties, view.type, config, new Date().toISOString().slice(0, 10));
+    const initial = await databaseView(database._id, database.properties, request);
+    const perms = await access(ctx, me).at(database);
+    return {
+      status: 'ready',
+      database,
+      views: [{ ...view, config }],
+      request,
+      initial,
+      canEdit: atLeast(perms.docs, 'edit'),
+      canComment: atLeast(perms.docs, 'comment'),
+    };
+  },
+});
+
+export async function checkLinkedBlocks(
+  ctx: MutationCtx,
+  me: Doc<'members'>,
+  blocks: unknown[],
+  previous: unknown[] = [],
+) {
+  const refs = (items: unknown[]): Block[] =>
+    items.flatMap((item) => {
+      const block = item as Block;
+      return [...(block.type === 'databaseView' ? [block] : []), ...refs(block.children ?? [])];
+    });
+  const old = refs(previous);
+  for (const block of refs(blocks)) {
+    const props = block.props ?? {};
+    // Someone who lost source access can still retain the reference while editing the doc.
+    if (
+      old.some(
+        (b) =>
+          b.id === block.id &&
+          b.props?.databaseId === props.databaseId &&
+          b.props?.viewId === props.viewId &&
+          b.props?.config === props.config,
+      )
+    )
+      continue;
+    const id = ctx.db.normalizeId('databases', String(props.databaseId));
+    const database = id ? await ctx.db.get('databases', id) : null;
+    if (
+      !database ||
+      database.archived ||
+      database.workspaceId !== me.workspaceId ||
+      !(await access(ctx, me).can(database, 'docs', 'view'))
+    )
+      fail('forbidden', 'You cannot link this database');
+    const viewId = ctx.db.normalizeId('databaseViews', String(props.viewId));
+    const view = viewId ? await ctx.db.get('databaseViews', viewId) : null;
+    if (!view || view.databaseId !== database._id || !visibleView(view, me)) fail('not_found', 'No such view');
+    let config: ViewConfig;
+    try {
+      config = JSON.parse(String(props.config ?? '{}'));
+    } catch {
+      fail('bad_request', 'Invalid linked view settings');
+    }
+    validateConfig(database.properties, config);
+  }
+}
+
+export const describe = internalMutation({
+  args: { docId: v.id('docs'), ...documentCaller, blocks: v.array(v.any()) },
+  returns: v.any(),
+  handler: async (ctx, a): Promise<{ blocks: Block[]; markdown: string }> => {
+    const { me } = await documentAccess(ctx, a.docId, false, a.tokenHash, a.agent, a.mcpTokenHash);
+    const map = async (items: Block[]): Promise<Block[]> => {
+      const results: Block[] = [];
+      for (const block of items) {
+        if (block.type !== 'databaseView') {
+          results.push({ ...block, ...(block.children ? { children: await map(block.children) } : {}) });
+          continue;
+        }
+        const props = block.props ?? {};
+        const id = ctx.db.normalizeId('databases', String(props.databaseId));
+        const database = id ? await ctx.db.get('databases', id) : null;
+        const allowed =
+          database &&
+          !database.archived &&
+          database.workspaceId === me.workspaceId &&
+          (await access(ctx, me).can(database, 'docs', 'view'));
+        const viewId = ctx.db.normalizeId('databaseViews', String(props.viewId));
+        const view = allowed && viewId ? await ctx.db.get('databaseViews', viewId) : null;
+        results.push({
+          ...block,
+          props: {
+            ...props,
+            databaseName: allowed ? database.name : 'No access',
+            viewName: view && visibleView(view, me) && view.databaseId === database?._id ? view.name : '',
+            url: allowed
+              ? `/w/${database.workspaceId}${database.projectId ? `/p/${database.projectId}` : ''}/databases/${database._id}`
+              : '',
+          },
+        });
+      }
+      return results;
+    };
+    const blocks = await map(a.blocks);
+    return { blocks, markdown: blocksToMarkdown(blocks) };
+  },
+});

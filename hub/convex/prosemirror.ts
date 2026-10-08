@@ -183,6 +183,8 @@ async function acceptSteps(
   clientId: string | number = 'agent',
 ): Promise<DocumentResult> {
   const accepted = transformSteps(live.doc, steps);
+  const { checkLinkedBlocks } = await import('./databaseLinked');
+  await checkLinkedBlocks(ctx, me, documentBlocks(accepted), documentBlocks(live.doc));
   const serialized = JSON.stringify(accepted.toJSON());
   if (content !== undefined && serialized !== JSON.stringify(parseDocument(content).toJSON()))
     fail('bad_request', 'Content does not match submitted steps');
@@ -262,6 +264,10 @@ export async function initializeDocument(
   }
   if ((row.revision ?? 0) !== 0) fail('conflict', 'Document already has content history');
   const accepted = parseDocument(content);
+  const { checkLinkedBlocks } = await import('./databaseLinked');
+  const creator = await ctx.db.get('members', createdBy);
+  if (!creator) fail('not_found', 'No such member');
+  await checkLinkedBlocks(ctx, creator, documentBlocks(accepted));
   await ctx.runMutation(components.prosemirrorSync.lib.submitSnapshot, {
     id: docId,
     version: 1,

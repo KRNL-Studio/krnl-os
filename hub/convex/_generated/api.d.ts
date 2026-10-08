@@ -17,6 +17,7 @@ import type * as boards from "../boards.js";
 import type * as channels from "../channels.js";
 import type * as databaseAgent from "../databaseAgent.js";
 import type * as databaseExport from "../databaseExport.js";
+import type * as databaseLinked from "../databaseLinked.js";
 import type * as databasePages from "../databasePages.js";
 import type * as databases from "../databases.js";
 import type * as docs from "../docs.js";
@@ -74,6 +75,7 @@ declare const fullApi: ApiFromModules<{
   channels: typeof channels;
   databaseAgent: typeof databaseAgent;
   databaseExport: typeof databaseExport;
+  databaseLinked: typeof databaseLinked;
   databasePages: typeof databasePages;
   databases: typeof databases;
   docs: typeof docs;

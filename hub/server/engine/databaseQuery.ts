@@ -73,14 +73,17 @@ export function compileDatabaseView(
     const range = request.dateRange;
     if (
       !properties.some((prop) => prop.id === range.propertyId && prop.type === 'date') ||
+      (range.endPropertyId !== undefined &&
+        !properties.some((prop) => prop.id === range.endPropertyId && prop.type === 'date')) ||
       !/^\d{4}-\d{2}-\d{2}$/.test(range.start) ||
       !/^\d{4}-\d{2}-\d{2}$/.test(range.end) ||
       range.start > range.end
     )
       fail('bad_request', 'Invalid calendar range');
     const value = path(range.propertyId);
+    const end = range.endPropertyId ? `${path(range.endPropertyId)}->>'start'` : `${value}->>'end'`;
     where.push(
-      `left(${value}->>'start', 10) <= ${p.add(range.end)}::text and left(coalesce(${value}->>'end', ${value}->>'start'), 10) >= ${p.add(range.start)}::text`,
+      `left(${value}->>'start', 10) <= ${p.add(range.end)}::text and left(coalesce(${end}, ${value}->>'start'), 10) >= ${p.add(range.start)}::text`,
     );
   }
   const search = request.search && tsQuery(request.search);
@@ -169,18 +172,16 @@ export function compileDatabaseView(
   const group = request.groupBy ? path(request.groupBy) : null;
   const projected = needed.map((id, i) => `(doc #> array['values', ${p.add(id)}::text]) as value_${i}`);
   const pageOrder = sorts
-    .map(
-      (s, i) =>
-        `${s.type === 'jsonb' ? `page.keys->${i}` : `(page.keys->>${i})::${s.type}`}${s.type === 'text' ? ' collate "C"' : ''} ${s.direction} nulls first`,
-    )
+    .map((s, i) => `page.sort_${i}${s.type === 'text' ? ' collate "C"' : ''} ${s.direction} nulls first`)
     .join(', ');
+  const pageKeys = `jsonb_build_array(${sorts.map((_, i) => `page.sort_${i}`).join(', ')})`;
   const text = `with filtered as materialized (
     select ${['id', ...projected, "(doc->>'order')::double precision as manual_order"].join(', ')} from ${documents} where ${where.join(' and ')}
   ), page as (
-    select id, jsonb_build_array(${sorts.map((s) => s.e).join(', ')}) as keys
+    select id, ${sorts.map((s, i) => `${s.e} as sort_${i}`).join(', ')}
     from filtered where ${after} order by ${sorts.map((s) => `${s.e} ${s.direction} nulls first`).join(', ')} limit ${p.add(limit + 1)}
   ) select
-    coalesce((select jsonb_agg(jsonb_build_object('_id', d.id, '_creationTime', d.creation_time) || d.doc || jsonb_build_object('__keys', page.keys) order by ${pageOrder}) from page join ${documents} d on d.tbl = 'databaseRows' and d.id = page.id), '[]'::jsonb) as rows,
+    coalesce((select jsonb_agg(jsonb_build_object('_id', d.id, '_creationTime', d.creation_time) || d.doc || jsonb_build_object('__keys', ${pageKeys}) order by ${pageOrder}) from page join ${documents} d on d.tbl = 'databaseRows' and d.id = page.id), '[]'::jsonb) as rows,
     (select count(*)::int from filtered) as total,
     ${group ? `(select coalesce(jsonb_agg(jsonb_build_object('value', value, 'count', n)), '[]'::jsonb) from (select ${group} as value, count(*)::int as n from filtered group by 1) g)` : `'[]'::jsonb`} as groups,
     ${totals.length ? `(select jsonb_build_object(${totals.join(', ')}) from filtered)` : `'{}'::jsonb`} as aggregates`;

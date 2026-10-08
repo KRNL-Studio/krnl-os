@@ -1,4 +1,4 @@
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { getCoreRowModel, useReactTable } from '@tanstack/react-table';
 import { toast } from 'sonner';
@@ -49,6 +49,7 @@ export function TableGrid({
   upload,
 }: Props) {
   const scroll = useRef<HTMLDivElement>(null);
+  const cellPrefix = `dbcell-${useId()}`;
   const [anchor, setAnchor] = useState<Coordinate>({ row: 0, column: 0 });
   const [end, setEnd] = useState<Coordinate>(anchor);
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
@@ -159,7 +160,7 @@ export function TableGrid({
         aria-colcount={properties.length}
         aria-activedescendant={
           rows[end.row] && rowItems.some((v) => v.index === end.row)
-            ? `dbcell-${rows[end.row]._id}-${properties[end.column]?.id}`
+            ? `${cellPrefix}-${rows[end.row]._id}-${properties[end.column]?.id}`
             : undefined
         }
         tabIndex={0}
@@ -270,6 +271,7 @@ export function TableGrid({
           ))}
         </div>
         <CanvasRows
+          cellPrefix={cellPrefix}
           scroll={scroll}
           rows={rows}
           properties={properties}

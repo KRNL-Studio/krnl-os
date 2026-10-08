@@ -51,7 +51,7 @@ export const filterOps = [
 export type Filter =
   { propertyId: string; op: (typeof filterOps)[number]; value?: CellValue } | { op: 'and' | 'or'; filters: Filter[] };
 export type Sort = { propertyId: string; direction: 'asc' | 'desc' };
-export type ViewType = 'table' | 'board' | 'list' | 'gallery' | 'calendar';
+export type ViewType = 'table' | 'board' | 'list' | 'gallery' | 'calendar' | 'timeline';
 export type ViewConfig = {
   filters?: Filter;
   sorts?: Sort[];
@@ -66,6 +66,9 @@ export type ViewConfig = {
     coverProperty?: string;
     cardSize?: 'small' | 'medium' | 'large';
     calendarMode?: 'month' | 'week';
+    endDateProperty?: string;
+    timelineZoom?: 'day' | 'week' | 'month' | 'quarter';
+    timelineTable?: boolean;
   };
 };
 export type ViewRequest = ViewConfig & {
@@ -73,7 +76,7 @@ export type ViewRequest = ViewConfig & {
   cursor?: string | null;
   limit?: number;
   rowIds?: string[];
-  dateRange?: { propertyId: string; start: string; end: string };
+  dateRange?: { propertyId: string; endPropertyId?: string; start: string; end: string };
 };
 export type DatabaseRow = {
   _id: string;

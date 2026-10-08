@@ -1,6 +1,6 @@
-import { useLayoutEffect, useRef, useState, type ComponentProps } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import { BlockNoteView } from '@blocknote/shadcn';
-import { SuggestionMenuController } from '@blocknote/react';
+import { getDefaultReactSlashMenuItems, SuggestionMenuController } from '@blocknote/react';
 import { addRowAfter, addColumnAfter, deleteRow, deleteColumn } from '@tiptap/pm/tables';
 import { Link2, Plus, Redo2, Undo2 } from 'lucide-react';
 import { useTheme } from '@/lib/theme';
@@ -12,9 +12,11 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
+import { filterSuggestionItems } from '@blocknote/core';
+import type { DocumentEditor } from './databaseBlock';
 import './editor.css';
 
-type Editor = ComponentProps<typeof BlockNoteView>['editor'];
+type Editor = DocumentEditor;
 
 export function BlockNoteRender({
   editor,
@@ -254,6 +256,14 @@ export function BlockNoteRender({
       >
         <SuggestionMenuController
           triggerCharacter="/"
+          getItems={async (query) => filterSuggestionItems([
+            ...getDefaultReactSlashMenuItems(instance),
+            { title: 'Database view', subtext: 'Embed a live database view', group: 'Knowledge', aliases: ['database', 'timeline', 'linked view'], onItemClick: () => {
+              const current = instance.getTextCursorPosition().block;
+              const [block] = instance.insertBlocks([{ type: 'databaseView' }], current, 'after');
+              instance.setTextCursorPosition(block, 'start');
+            } },
+          ], query)}
           floatingUIOptions={
             mobile
               ? {

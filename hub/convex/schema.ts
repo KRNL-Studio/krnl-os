@@ -126,9 +126,12 @@ export default defineSchema({
       v.literal('list'),
       v.literal('gallery'),
       v.literal('calendar'),
+      v.literal('timeline'),
     ),
     config: v.any(),
     order: v.number(),
+    visibility: v.optional(v.union(v.literal('shared'), v.literal('personal'))),
+    createdBy: v.optional(v.id('members')),
   }).index('by_databaseId', ['databaseId']),
   databaseChanges: defineTable({
     workspaceId: v.id('workspaces'),

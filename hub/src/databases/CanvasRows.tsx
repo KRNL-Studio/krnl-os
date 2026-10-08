@@ -5,6 +5,7 @@ import { type DatabaseRow, type Property, type Values } from '../../shared/datab
 import type { Coordinate } from './clipboard';
 
 type Props = {
+  cellPrefix: string;
   scroll: RefObject<HTMLDivElement | null>;
   rows: DatabaseRow[];
   properties: Property[];
@@ -25,14 +26,18 @@ type Props = {
 export function CanvasRows(props: Props) {
   const { scroll, rows, properties, widths, frozen, range, end, offset, members } = props;
   const canvas = useRef<HTMLCanvasElement>(null);
-  const [size, setSize] = useState({ width: 0, height: 0 });
+  const [size, setSize] = useState({ width: 0, height: 0, header: 38 });
   const starts = useMemo(() => widths.map((_, i) => widths.slice(0, i).reduce((a, b) => a + b, 0)), [widths]);
   const totalWidth = widths.reduce((a, b) => a + b, 0);
   const labels = useMemo(() => gridLabels(members), [members]);
   useEffect(() => {
     const el = scroll.current;
     if (!el) return;
-    const resize = () => setSize({ width: el.clientWidth, height: Math.max(44, el.clientHeight - 82) });
+    const resize = () => {
+      const header = el.querySelector<HTMLElement>('.db-grid-header')?.clientHeight ?? 38;
+      const footer = el.querySelector<HTMLElement>('.db-grid-totals')?.clientHeight ?? 44;
+      setSize({ width: el.clientWidth, height: Math.max(44, el.clientHeight - header - footer), header });
+    };
     const observer = new ResizeObserver(resize);
     observer.observe(el);
     return () => observer.disconnect();
@@ -210,7 +215,14 @@ export function CanvasRows(props: Props) {
         ref={canvas}
         className="db-grid-canvas"
         aria-hidden="true"
-        style={{ width: size.width, height: size.height, position: 'sticky', top: 38, left: 0, display: 'block' }}
+        style={{
+          width: size.width,
+          height: size.height,
+          position: 'sticky',
+          top: size.header,
+          left: 0,
+          display: 'block',
+        }}
         onPointerDown={(event) => {
           const next = hit(event);
           if (!next) return;
@@ -248,7 +260,7 @@ export function CanvasRows(props: Props) {
           <div className="db-grid-row" role="row" aria-rowindex={offset + r + 2} key={rows[r]._id}>
             {props.visibleColumns.map((i) => (
               <span
-                id={`dbcell-${rows[r]._id}-${properties[i].id}`}
+                id={`${props.cellPrefix}-${rows[r]._id}-${properties[i].id}`}
                 role="gridcell"
                 aria-colindex={i + 1}
                 aria-selected={r >= range.top && r <= range.bottom && i >= range.left && i <= range.right}
