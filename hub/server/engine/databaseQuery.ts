@@ -16,7 +16,8 @@ export function compileDatabaseView(
   const path = (id: string) => `${filtered ? 'cell_values' : "doc->'values'"}->${p.add(id)}::text`;
   const expression = (id: string) => {
     const prop = properties.find((v) => v.id === id)!;
-    return prop.type === 'date' ? `(${path(id)})->'start'` : path(id);
+    const value = `nullif(${path(id)}, 'null'::jsonb)`;
+    return prop.type === 'date' ? `(${value})->'start'` : value;
   };
   const empty = (e: string) => `(${e} is null or ${e} = 'null'::jsonb or ${e} = '""'::jsonb or ${e} = '[]'::jsonb)`;
   const predicate = (f: Filter): string => {

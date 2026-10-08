@@ -41,11 +41,11 @@ export function useRows(databaseId: Id<'databases'>, request: ViewRequest, initi
   const first = shown[0];
   const last = shown[shown.length - 1];
   const loading = shown.some((p) => !p);
-  const hasMore = !!hasMore;
-  const loadMore = useCallback(() => {
+  const hasMore = !!last?.cursor;
+  const loadMore = () => {
     if (loading || !hasMore) return;
     setPages((ps) => [...ps, ps[ps.length - 1] + 1].slice(-10));
-  }, [loading, hasMore]);
+  };
   const loadPrevious = useCallback(() => {
     setPages((ps) => (ps[0] > 0 ? [ps[0] - 1, ...ps].slice(0, 10) : ps));
   }, []);
@@ -58,5 +58,5 @@ export function useRows(databaseId: Id<'databases'>, request: ViewRequest, initi
       return true;
     });
   void revision;
-  return { rows, metadata: first, loading, hasMore: !!hasMore, loadMore, loadPrevious, offset: pages[0] * 100 };
+  return { rows, metadata: first, loading, hasMore, loadMore, loadPrevious, offset: pages[0] * 100 };
 }

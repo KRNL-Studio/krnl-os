@@ -47,7 +47,7 @@ export const list = query({
     const names = new Map<string, Doc<'members'> | null>();
     const out = [];
     for (const d of rows) {
-      if (!!d.archived !== !!archived) continue;
+      if (d.databaseRowId || !!d.archived !== !!archived) continue;
       const place = await ac.docPlace(d, byId);
       if (!(await ac.open(place.folderId))) continue;
       const folderId = place.folderId === UNRESOLVED ? undefined : place.folderId;

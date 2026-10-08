@@ -2,6 +2,8 @@ import { useMemo, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { Link, useParams } from 'react-router';
 import { toast } from 'sonner';
+import { useAuth } from '@workos-inc/authkit-react';
+import { uploadDocumentAttachment } from '@/knowledge/attachments';
 import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
@@ -43,6 +45,8 @@ function Database({ databaseId }: { databaseId: Id<'databases'> }) {
   const [viewId, setViewId] = useState<string>();
   const [newView, setNewView] = useState(false);
   const [viewName, setViewName] = useState('');
+  const [viewActions, setViewActions] = useState(false);
+  const deleteView = useMutation(api.databases.deleteView);
   const [viewType, setViewType] = useState<ViewType>('table');
   const saveView = useMutation(api.databases.saveView);
   const rename = useMutation(api.databases.update);
@@ -95,8 +99,65 @@ function Database({ databaseId }: { databaseId: Id<'databases'> }) {
             </button>
           )}
         </div>
+        {canEdit && view && (
+          <Button
+            className="mb-3"
+            size="sm"
+            variant="ghost"
+            onClick={() => {
+              setViewName(view.name);
+              setViewActions(true);
+            }}
+          >
+            View actions
+          </Button>
+        )}
         {view && <DatabaseView key={view._id} data={data} view={view} base={base} />}
       </div>
+      <Sheet open={viewActions} onOpenChange={setViewActions}>
+        <SheetContent>
+          <SheetHeader>
+            <SheetTitle>View actions</SheetTitle>
+            <SheetDescription>Change this shared view.</SheetDescription>
+          </SheetHeader>
+          <div className="p-5 space-y-4">
+            <Input aria-label="Rename view" value={viewName} onChange={(e) => setViewName(e.target.value)} />
+            <Button
+              onClick={async () => {
+                try {
+                  await saveView({
+                    databaseId,
+                    viewId: view._id,
+                    name: viewName,
+                    type: view.type,
+                    config: view.config,
+                  });
+                  setViewActions(false);
+                } catch (e) {
+                  toast.error(errorText(e));
+                }
+              }}
+            >
+              Save name
+            </Button>
+            <Button
+              variant="outline"
+              disabled={views.length < 2}
+              onClick={async () => {
+                try {
+                  await deleteView({ databaseId, viewId: view._id });
+                  setViewId(undefined);
+                  setViewActions(false);
+                } catch (e) {
+                  toast.error(errorText(e));
+                }
+              }}
+            >
+              Delete view
+            </Button>
+          </div>
+        </SheetContent>
+      </Sheet>
       <Sheet open={newView} onOpenChange={setNewView}>
         <SheetContent>
           <SheetHeader>
@@ -139,10 +200,12 @@ function Database({ databaseId }: { databaseId: Id<'databases'> }) {
 }
 function DatabaseView({ data, view, base }: { data: Data; view: Doc<'databaseViews'>; base: string }) {
   const [draft, setDraft] = useState<{ base: string; value: ViewConfig }>();
-  const config = draft?.base === JSON.stringify(view.config) ? draft.value : view.config;
+  const config: ViewConfig = draft?.base === JSON.stringify(view.config) ? draft.value : view.config;
   const [search, setSearch] = useState('');
   const [selected, setSelected] = useState<DatabaseRow | null>(null);
   const [lastBatch, setLastBatch] = useState<string>();
+  const { getAccessToken } = useAuth();
+  const ensurePage = useMutation(api.databases.ensurePage);
   const save = useMutation(api.databases.saveView);
   const add = useMutation(api.databases.rowsAdd);
   const undo = useMutation(api.databases.undo);
@@ -152,7 +215,7 @@ function DatabaseView({ data, view, base }: { data: Data; view: Doc<'databaseVie
   const update = useMutation(api.databases.rowsUpdate).withOptimisticUpdate((store, args) => {
     for (const query of store.getAllQueries(api.databases.view)) {
       if (query.args.databaseId !== args.databaseId || !query.value) continue;
-      const page = query.value as ViewResult;
+      const page = query.value;
       store.setQuery(api.databases.view, query.args, {
         ...page,
         rows: page.rows.map((r) => {
@@ -181,6 +244,17 @@ function DatabaseView({ data, view, base }: { data: Data; view: Doc<'databaseVie
       (r) => setLastBatch(r.batchId),
       (e) => toast.error(errorText(e)),
     );
+  };
+  const upload = (row: DatabaseRow, property: import('../../shared/databases').Property, files: File[]) => {
+    void (async () => {
+      const pageId = await ensurePage({ databaseId, rowId: row._id as Id<'databaseRows'> });
+      const attachments = await Promise.all(
+        files.map((file) => uploadDocumentAttachment(pageId, file, getAccessToken)),
+      );
+      const value = row.values[property.id];
+      const ids = Array.isArray(value) ? value : [];
+      edit(row, { [property.id]: [...ids, ...attachments.map((a) => a.storageId)] });
+    })().catch((e) => toast.error(errorText(e)));
   };
   const request = useMemo(
     () => ({
@@ -221,6 +295,7 @@ function DatabaseView({ data, view, base }: { data: Data; view: Doc<'databaseVie
       <div className="mb-4 flex flex-wrap items-center gap-2">
         <ViewControls
           properties={data.database.properties}
+          members={members}
           config={config}
           change={change}
           editable={data.canEdit}
@@ -229,7 +304,11 @@ function DatabaseView({ data, view, base }: { data: Data; view: Doc<'databaseVie
         />
         {data.canEdit && (
           <>
-            <PropertyEditor databaseId={databaseId} properties={data.database.properties} />
+            <PropertyEditor
+              databaseId={databaseId}
+              properties={data.database.properties}
+              conversion={data.database.conversion}
+            />
             <Button
               size="sm"
               onClick={async () => {
@@ -289,7 +368,7 @@ function DatabaseView({ data, view, base }: { data: Data; view: Doc<'databaseVie
                 properties={visible}
                 config={config}
                 metadata={rows.metadata}
-                editable={data.canEdit}
+                editable={data.canEdit && !data.database.conversion}
                 members={members}
                 loading={rows.loading}
                 hasMore={rows.hasMore}
@@ -298,6 +377,7 @@ function DatabaseView({ data, view, base }: { data: Data; view: Doc<'databaseVie
                 paste={(start, values) => void paste(rows.rows, start, values)}
                 open={setSelected}
                 configure={change}
+                upload={upload}
               />
             ) : (
               <p className="text-sm text-muted-foreground">Loading rows…</p>
@@ -330,6 +410,7 @@ function DatabaseView({ data, view, base }: { data: Data; view: Doc<'databaseVie
                     editable={data.canEdit}
                     members={members}
                     commit={(v) => edit(selected, { [p.id]: v })}
+                    upload={(files) => upload(selected, p, files)}
                   />
                 </div>
               ))}

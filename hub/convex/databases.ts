@@ -4,17 +4,25 @@ import type { Doc, Id } from './_generated/dataModel';
 import { access, assertCanAt, atLeast, fail, memberOf, requireMember, type Level } from './lib/access';
 import { visibleFolder } from './folders';
 import { databaseProperty } from './schema';
-import { validateCell, validateConfig, validateProperties, validateValues, searchText } from './lib/databaseValues';
+import {
+  validateCell,
+  validateConfig,
+  validateProperties,
+  validateValues,
+  searchText,
+  cleanConfig,
+} from './lib/databaseValues';
 import {
   automatic,
   parseCell,
   displayValue,
+  stableSerialize,
   type Property,
   type Values,
   type ViewConfig,
   type ViewRequest,
 } from '../shared/databases';
-import { databaseView } from '../server/engine/runtime';
+import { databaseView, finishPropertyConversion, insertDocuments, replaceDocuments } from '../server/engine/runtime';
 
 type Ctx = QueryCtx | MutationCtx;
 export async function databaseFor(ctx: Ctx, me: Doc<'members'>, id: Id<'databases'>, need: Level = 'view') {
@@ -207,16 +215,14 @@ export async function updateFor(
   archived?: boolean,
 ) {
   await databaseFor(ctx, me, database._id, 'edit');
+  if (database.conversion) fail('conflict', 'A property is being converted. Try again when it finishes.');
   const row = await ctx.db.get('databaseRows', rowId);
   if (!row || row.databaseId !== database._id || (row.archived && archived !== false)) fail('not_found', 'No such row');
   const input = validateValues(database.properties, values);
   await references(ctx, me, database.properties, input, row.pageId);
   if (order !== undefined && !Number.isFinite(order)) fail('bad_request', 'Invalid row order');
-  const next = automaticValues(
-    database,
-    { ...row, editedAt: Date.now(), editedBy: me._id },
-    { ...row.values, ...input },
-  );
+  const now = Date.now();
+  const next = automaticValues(database, { ...row, editedAt: now, editedBy: me._id }, { ...row.values, ...input });
   for (const [id, after] of Object.entries(input))
     if (JSON.stringify(row.values[id] ?? null) !== JSON.stringify(after))
       await change(ctx, me, database._id, rowId, id, row.values[id], after, batchId);
@@ -229,13 +235,54 @@ export async function updateFor(
   await ctx.db.patch('databaseRows', rowId, {
     values: next,
     editedBy: me._id,
-    editedAt: Date.now(),
+    editedAt: now,
     searchText: searchText(database.properties, next),
     ...(order !== undefined ? { order } : {}),
     ...(archived !== undefined ? { archived } : {}),
   });
+  if (row.pageId) {
+    const title = database.properties.find((p) => p.type === 'title')!;
+    await ctx.db.patch('docs', row.pageId, {
+      ...(input[title.id] !== undefined ? { title: String(next[title.id]) } : {}),
+      ...(archived !== undefined ? { archived } : {}),
+    });
+  }
   return rowId;
 }
+export async function ensurePageFor(
+  ctx: MutationCtx,
+  me: Doc<'members'>,
+  databaseId: Id<'databases'>,
+  rowId: Id<'databaseRows'>,
+) {
+  const database = await databaseFor(ctx, me, databaseId);
+  const row = await ctx.db.get('databaseRows', rowId);
+  if (!row || row.archived || row.databaseId !== databaseId) fail('not_found', 'No such row');
+  if (row.pageId) return row.pageId;
+  const title = database.properties.find((p) => p.type === 'title')!;
+  const pageId = await ctx.db.insert('docs', {
+    workspaceId: me.workspaceId,
+    projectId: database.projectId,
+    folderId: database.folderId,
+    databaseRowId: rowId,
+    title: displayValue(row.values[title.id]) || 'Untitled',
+    markdown: '',
+    createdBy: me._id,
+    updatedBy: me._id,
+    updatedAt: Date.now(),
+    archived: false,
+  });
+  await ctx.db.patch('databaseRows', rowId, { pageId });
+  const { blocksNode } = await import('./lib/document');
+  const { initializeDocument } = await import('./prosemirror');
+  await initializeDocument(ctx, pageId, me._id, JSON.stringify(blocksNode([]).toJSON()));
+  return pageId;
+}
+export const ensurePage = mutation({
+  args: { databaseId: v.id('databases'), rowId: v.id('databaseRows') },
+  returns: v.id('docs'),
+  handler: async (ctx, a) => ensurePageFor(ctx, (await signed(ctx, a.databaseId)).me, a.databaseId, a.rowId),
+});
 export async function addFor(
   ctx: MutationCtx,
   me: Doc<'members'>,
@@ -245,6 +292,7 @@ export async function addFor(
   batchId: string = crypto.randomUUID(),
 ) {
   let database = await databaseFor(ctx, me, databaseId, 'edit');
+  if (database.conversion) fail('conflict', 'A property is being converted. Try again when it finishes.');
   if (!Array.isArray(rows) || rows.length < 1 || rows.length > 500) fail('bad_request', 'Add 1–500 rows at a time');
   const key = keyProperty && database.properties.find((p) => p.id === keyProperty);
   if (keyProperty && (!key || automatic(key.type) || ['files', 'person', 'multi_select'].includes(key.type)))
@@ -395,6 +443,10 @@ export async function propertiesFor(
     database.properties.some((p) => p.type === 'title' && !properties.some((n) => n.id === p.id && n.type === 'title'))
   )
     fail('bad_request', 'Keep the title property');
+  if (database.conversion) fail('conflict', 'A property is being converted');
+  if (database.properties.some((p) => properties.some((n) => n.id === p.id && n.type !== p.type)))
+    fail('bad_request', 'Convert existing properties through the conversion path');
+  await syncViews(ctx, databaseId, properties);
   await ctx.db.patch('databases', databaseId, { properties });
   return null;
 }
@@ -404,6 +456,14 @@ export const properties = mutation({
   handler: async (ctx, a) =>
     propertiesFor(ctx, (await signed(ctx, a.databaseId, 'edit')).me, a.databaseId, a.properties),
 });
+async function syncViews(ctx: MutationCtx, databaseId: Id<'databases'>, properties: Property[]) {
+  const views = await ctx.db
+    .query('databaseViews')
+    .withIndex('by_databaseId', (q) => q.eq('databaseId', databaseId))
+    .take(50);
+  for (const view of views)
+    await ctx.db.patch('databaseViews', view._id, { config: cleanConfig(properties, view.config) });
+}
 export const convertProperty = mutation({
   args: {
     databaseId: v.id('databases'),
@@ -416,12 +476,23 @@ export const convertProperty = mutation({
     const { me, database } = await signed(ctx, a.databaseId, 'edit');
     const old = database.properties.find((p) => p.id === a.property.id);
     if (!old || old.type === 'title') fail('bad_request', 'Cannot convert this property');
-    validateProperties(database.properties.map((p) => (p.id === old.id ? a.property : p)));
+    const nextProperties = database.properties.map((p) => (p.id === old.id ? a.property : p));
+    validateProperties(nextProperties);
+    if (
+      database.conversion &&
+      (database.conversion.batchId !== a.batchId ||
+        database.conversion.cursor !== (a.cursor ?? null) ||
+        stableSerialize(database.conversion.target) !== stableSerialize(a.property))
+    )
+      fail('conflict', 'Another conversion is in progress');
+    if (!database.conversion && a.cursor) fail('conflict', 'Conversion has not started');
     const page = await ctx.db
       .query('databaseRows')
       .withIndex('by_databaseId', (q) => q.eq('databaseId', a.databaseId))
       .paginate({ numItems: 100, cursor: a.cursor ?? null });
     let cleared = 0;
+    const changes: Record<string, unknown>[] = [];
+    const rows: Record<string, unknown>[] = [];
     for (const row of page.page) {
       const before = row.values[old.id] ?? null;
       let after: unknown = null;
@@ -434,21 +505,38 @@ export const convertProperty = mutation({
           cleared++;
         }
       }
-      await change(ctx, me, database._id, row._id, old.id, before, after, a.batchId);
       const values = { ...row.values, [old.id]: after };
-      await ctx.db.patch('databaseRows', row._id, {
-        values,
-        searchText: searchText(
-          database.properties.map((p) => (p.id === old.id ? a.property : p)),
-          values,
-        ),
-        editedBy: me._id,
-        editedAt: Date.now(),
+      rows.push({
+        ...row,
+        pendingConversion: {
+          propertyId: old.id,
+          batchId: a.batchId,
+          value: after,
+          searchText: searchText(nextProperties, values),
+        },
+      });
+      changes.push({
+        workspaceId: me.workspaceId,
+        databaseId: database._id,
+        rowId: row._id,
+        propertyId: old.id,
+        before,
+        after,
+        by: me._id,
+        at: Date.now(),
+        batchId: a.batchId,
+        pending: true,
       });
     }
-    if (page.isDone)
+    await replaceDocuments('databaseRows', rows);
+    await insertDocuments('databaseChanges', changes);
+    if (page.isDone) {
+      await finishPropertyConversion(database._id, a.batchId, old.id, me._id, nextProperties);
+      await syncViews(ctx, database._id, nextProperties);
+      await ctx.db.patch('databases', database._id, { properties: nextProperties, conversion: undefined });
+    } else
       await ctx.db.patch('databases', database._id, {
-        properties: database.properties.map((p) => (p.id === old.id ? a.property : p)),
+        conversion: { propertyId: old.id, target: a.property, batchId: a.batchId, cursor: page.continueCursor },
       });
     return { cursor: page.isDone ? null : page.continueCursor, cleared };
   },
@@ -463,6 +551,7 @@ export const history = query({
     const page = await ctx.db
       .query('databaseChanges')
       .withIndex('by_rowId', (q) => q.eq('rowId', a.rowId))
+      .filter((q) => q.neq(q.field('pending'), true))
       .order('desc')
       .paginate({ numItems: 100, cursor: a.cursor ?? null });
     return {
@@ -486,7 +575,19 @@ export const undo = mutation({
     let restored = 0;
     let conflicts = 0;
     for (const c of page.page) {
-      if (c.undoneBy) continue;
+      if (c.undoneBy || c.pending) continue;
+      if (!c.propertyId.startsWith('__')) {
+        const property = database.properties.find((p) => p.id === c.propertyId);
+        try {
+          if (!property) throw new Error();
+          validateCell(property, c.before);
+        } catch {
+          if (c.before !== null || property?.type === 'title') {
+            conflicts++;
+            continue;
+          }
+        }
+      }
       const creation = await ctx.db
         .query('databaseChanges')
         .withIndex('by_rowId', (q) => q.eq('rowId', c.rowId))
@@ -549,14 +650,15 @@ export const changedRows = query({
   args: { databaseId: v.id('databases'), rowIds: v.array(v.id('databaseRows')), request: v.any() },
   returns: v.any(),
   handler: async (ctx, a) => {
-    const { me } = await signed(ctx, a.databaseId);
+    const { me, database } = await signed(ctx, a.databaseId);
     if (a.rowIds.length > 500) fail('bad_request', 'Too many changed rows');
-    return queryFor(ctx, me, a.databaseId, {
+    const result = await queryFor(ctx, me, a.databaseId, {
       ...a.request,
       cursor: null,
       rowIds: a.rowIds,
       limit: Math.max(1, a.rowIds.length),
     });
+    return { ...result, databaseState: { rowCount: database.rowCount, conversion: database.conversion } };
   },
 });
 export const update = mutation({

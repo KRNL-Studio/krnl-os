@@ -132,7 +132,7 @@ function validDate(s?: string) {
     typeof s === 'string' &&
     /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})?)?$/.test(s) &&
     Number.isFinite(Date.parse(s)) &&
-    new Date(s).toISOString().slice(0, 10) === s.slice(0, 10)
+    new Date(`${s.slice(0, 10)}T00:00:00Z`).toISOString().slice(0, 10) === s.slice(0, 10)
   );
 }
 
@@ -220,4 +220,36 @@ export function validateConfig(properties: Property[], config: ViewConfig) {
   }
   for (const id of [config.settings?.swimlane, config.settings?.dateProperty, config.settings?.coverProperty])
     if (id) property(id);
+}
+
+export function cleanConfig(properties: Property[], config: ViewConfig): ViewConfig {
+  const ids = new Set(properties.map((p) => p.id));
+  const filter = (f: Filter): Filter | undefined => {
+    if (f.op === 'and' || f.op === 'or')
+      return { ...f, filters: f.filters.map(filter).filter((v): v is Filter => !!v) };
+    try {
+      validateConfig(properties, { filters: f });
+      return f;
+    } catch {
+      return undefined;
+    }
+  };
+  const settings = { ...config.settings };
+  for (const k of ['swimlane', 'dateProperty', 'coverProperty'] as const)
+    if (settings[k] && !ids.has(settings[k]!)) delete settings[k];
+  return {
+    ...config,
+    filters: config.filters ? filter(config.filters) : undefined,
+    sorts: config.sorts?.filter((s) => ids.has(s.propertyId)),
+    groupBy: config.groupBy && ids.has(config.groupBy) ? config.groupBy : undefined,
+    visibleProperties: config.visibleProperties?.filter((id) => ids.has(id)),
+    widths: Object.fromEntries(Object.entries(config.widths ?? {}).filter(([id]) => ids.has(id))),
+    totals: Object.fromEntries(
+      Object.entries(config.totals ?? {}).filter(
+        ([id, op]) => ids.has(id) && (op === 'count' || properties.find((p) => p.id === id)?.type === 'number'),
+      ),
+    ),
+    settings,
+    frozen: config.frozen === undefined ? undefined : Math.min(config.frozen, properties.length),
+  };
 }

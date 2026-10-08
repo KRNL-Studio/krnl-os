@@ -23,10 +23,12 @@ export const Cell = memo(function Cell({
 }) {
   const [editing, setEditing] = useState(false);
   const [draft, setDraft] = useState('');
+  const [includeTime, setIncludeTime] = useState(false);
   const names = Object.fromEntries(members.map((m) => [m.id, m.name]));
   const begin = () => {
     if (!editable || automatic(property.type)) return;
     setDraft(displayValue(value, property));
+    setIncludeTime(!!(value && typeof value === 'object' && !Array.isArray(value) && value.start.includes('T')));
     setEditing(true);
   };
   const save = () => {
@@ -85,12 +87,17 @@ export const Cell = memo(function Cell({
       const date = value && typeof value === 'object' && !Array.isArray(value) ? value : null;
       return (
         <div className="db-date-editor" onKeyDown={(e) => e.stopPropagation()}>
+          <label className="flex gap-2">
+            <input type="checkbox" checked={includeTime} onChange={(e) => setIncludeTime(e.target.checked)} />
+            Include time
+          </label>
           <label>
             Start
             <input
               autoFocus
-              type="datetime-local"
-              defaultValue={date?.start.replace(/Z$/, '')}
+              type={includeTime ? 'datetime-local' : 'date'}
+              key={`start:${includeTime}`}
+              defaultValue={includeTime ? date?.start.replace(/Z$/, '') : date?.start.slice(0, 10)}
               onBlur={(e) => {
                 if (e.target.value) commit({ ...date, start: e.target.value });
               }}
@@ -99,8 +106,9 @@ export const Cell = memo(function Cell({
           <label>
             End
             <input
-              type="datetime-local"
-              defaultValue={date?.end?.replace(/Z$/, '')}
+              type={includeTime ? 'datetime-local' : 'date'}
+              key={`end:${includeTime}`}
+              defaultValue={includeTime ? date?.end?.replace(/Z$/, '') : date?.end?.slice(0, 10)}
               onBlur={(e) => {
                 if (date?.start) commit({ ...date, start: date.start, end: e.target.value || undefined });
               }}
@@ -181,7 +189,7 @@ export const Cell = memo(function Cell({
           return (
             <span
               className="db-option"
-              key={String(id)}
+              key={id}
               style={{
                 backgroundColor: o?.color.startsWith('#')
                   ? `${o.color}25`
@@ -189,7 +197,7 @@ export const Cell = memo(function Cell({
                 color: o?.color,
               }}
             >
-              {o?.name ?? String(id)}
+              {o?.name ?? id}
             </span>
           );
         })}

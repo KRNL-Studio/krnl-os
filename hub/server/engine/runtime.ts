@@ -246,6 +246,71 @@ async function defaultNotify(tx: Tx, topic: string, tables: string[]) {
   await tx.unsafe(`select atlas_private.announce($1::text::jsonb, $2)`, [JSON.stringify({ tables }), topic]);
 }
 
+/** Bounded engine batches, used after app ACL checks and schema/value validation. */
+export async function insertDocuments(table: string, documents: Record<string, any>[]) {
+  const e = current();
+  const tx = needTx(e);
+  const t = tableFor(e.component, table);
+  if (documents.length > 50_000) throw new Error('Batch is too large');
+  const rows = documents.map((document) => {
+    const fields = systemFree(document);
+    check(t, fields);
+    const id = typeof document._id === 'string' ? document._id : newId(t.number);
+    tableOfId(e, id, table);
+    return { id, tbl: t.key, creation_time: creationTime(), doc: convexToJson(fields) };
+  });
+  for (let start = 0; start < rows.length; start += 2000)
+    await tx.unsafe(
+      `insert into ${D()} select * from jsonb_to_recordset($1::text::jsonb) as x(id text, tbl text, creation_time double precision, doc jsonb)`,
+      [JSON.stringify(rows.slice(start, start + 2000))],
+    );
+  for (let i = 0; i < rows.length; i++) await noteWrite(e, t, { ...documents[i], _id: rows[i].id });
+  return rows.map((r) => r.id);
+}
+export async function replaceDocuments(table: string, documents: Record<string, any>[]) {
+  const e = current();
+  const tx = needTx(e);
+  const t = tableFor(e.component, table);
+  if (documents.length > 500) throw new Error('Batch is too large');
+  const rows = documents.map((document) => {
+    tableOfId(e, document._id, table);
+    const fields = systemFree(document);
+    check(t, fields);
+    return { id: document._id as string, doc: convexToJson(fields) };
+  });
+  await tx.unsafe(
+    `update ${D()} d set doc = x.doc from jsonb_to_recordset($1::text::jsonb) as x(id text, doc jsonb) where d.id = x.id and d.tbl = $2`,
+    [JSON.stringify(rows), t.key],
+  );
+  for (const document of documents) await noteWrite(e, t, document);
+}
+export async function finishPropertyConversion(
+  databaseId: string,
+  batchId: string,
+  propertyId: string,
+  memberId: string,
+  properties: Property[],
+) {
+  const e = current();
+  const tx = needTx(e);
+  const now = Date.now();
+  const automatic = Object.fromEntries(
+    properties
+      .filter((p) => ['edited_time', 'edited_by'].includes(p.type))
+      .map((p) => [p.id, p.type === 'edited_time' ? now : memberId]),
+  );
+  const rows = await tx.unsafe(
+    `update ${D()} set doc = jsonb_set(jsonb_set(jsonb_set(jsonb_set(doc - 'pendingConversion', '{values}', (doc->'values') || jsonb_build_object($3::text, doc->'pendingConversion'->'value') || $6::text::jsonb, true), '{searchText}', doc->'pendingConversion'->'searchText'), '{editedBy}', to_jsonb($4::text)), '{editedAt}', to_jsonb($5::double precision)) where tbl = 'databaseRows' and doc->>'databaseId' = $1 and doc->'pendingConversion'->>'batchId' = $2 returning id, creation_time, doc`,
+    [databaseId, batchId, propertyId, memberId, now, JSON.stringify(automatic)],
+  );
+  for (const row of rows) await noteWrite(e, tableFor('', 'databaseRows'), { ...row.doc, _id: row.id });
+  await tx.unsafe(
+    `update ${D()} set doc = doc - 'pending' where tbl = 'databaseChanges' and doc->>'databaseId' = $1 and doc->>'batchId' = $2`,
+    [databaseId, batchId],
+  );
+  addTo(e.writes, `id:${databaseId}`, 'databaseChanges');
+}
+
 /* ---------------------------------------------------------------- documents */
 
 const toDoc = (r: Row): Record<string, any> => ({ ...(jsonToConvex(r.doc as never) as Record<string, Value>), _id: r.id, _creationTime: Number(r.creation_time) });

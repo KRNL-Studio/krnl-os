@@ -63,7 +63,10 @@ test('typed rows, nested filters, numeric sorts, groups, aggregates, search and 
   expect(first.total).toBe(3);
   expect(first.aggregates.amount).toBe(32);
   expect(first.groups).toHaveLength(2);
-  const second = await owner.query(api.databases.view, { databaseId, request: { ...request, cursor: first.cursor } });
+  const second = await owner.query(api.databases.view, {
+    databaseId,
+    request: { ...request, cursor: first.cursor ?? undefined },
+  });
   expect(second.rows.map((r: any) => r.values.amount)).toEqual([2]);
   expect(second.cursor).toBeNull();
   expect(
@@ -226,4 +229,76 @@ test('missing values page consistently in both directions and concurrent cell ed
   const row = await owner.query(api.databases.row, { databaseId, rowId: ids[1] });
   expect(row!.values.amount).toBe(4);
   expect(row!.values.text).toBe('Concurrent');
+});
+
+test('conversion stages values, blocks conflicting edits, keeps history, and cleans removed view properties', async () => {
+  const { owner, databaseId } = await fixture();
+  const converted = { id: 'text', name: 'Notes', type: 'number' as const };
+  const { ids } = await owner.mutation(api.databases.rowsAdd, {
+    databaseId,
+    rows: Array.from({ length: 101 }, (_, i) => ({ title: `Lead ${i}`, text: i === 100 ? 'Cannot convert' : `${i}` })),
+  });
+  const first = await owner.mutation(api.databases.convertProperty, {
+    databaseId,
+    property: converted,
+    batchId: 'convert-1',
+  });
+  expect(first.cursor).toBeTruthy();
+  expect((await owner.query(api.databases.row, { databaseId, rowId: ids[0] }))!.values.text).toBe('0');
+  await expect(
+    owner.mutation(api.databases.rowsUpdate, { databaseId, edits: [{ rowId: ids[0], values: { text: 'No' } }] }),
+  ).rejects.toThrow('converted');
+  const final = await owner.mutation(api.databases.convertProperty, {
+    databaseId,
+    property: converted,
+    batchId: 'convert-1',
+    cursor: first.cursor ?? undefined,
+  });
+  expect(final.cursor).toBeNull();
+  expect(final.cleared).toBe(1);
+  expect((await owner.query(api.databases.row, { databaseId, rowId: ids[0] }))!.values.text).toBe(0);
+  expect(
+    (await owner.query(api.databases.history, { databaseId, rowId: ids[100] })).page.some(
+      (c: any) => c.before === 'Cannot convert' && c.after === null,
+    ),
+  ).toBe(true);
+  const viewId = await owner.mutation(api.databases.saveView, {
+    databaseId,
+    name: 'Numbers',
+    type: 'table',
+    config: { filters: { propertyId: 'text', op: 'gt', value: 10 }, totals: { text: 'sum' } },
+  });
+  await owner.mutation(api.databases.properties, { databaseId, properties: properties.filter((p) => p.id !== 'text') });
+  const data = await owner.query(api.databases.open, { databaseId });
+  expect(data.views.find((v: any) => v._id === viewId)!.config.totals).toEqual({});
+});
+test('opening cursor can continue through the regular view query', async () => {
+  const { owner, databaseId } = await fixture();
+  await owner.mutation(api.databases.rowsAdd, {
+    databaseId,
+    rows: Array.from({ length: 101 }, (_, i) => ({ title: `Lead ${i}` })),
+  });
+  const open = await owner.query(api.databases.open, { databaseId });
+  expect(open.initial.rows).toHaveLength(100);
+  const next = await owner.query(api.databases.view, {
+    databaseId,
+    request: { ...open.request, cursor: open.initial.cursor },
+  });
+  expect(next.rows).toHaveLength(1);
+});
+
+test('row attachment pages are lazy, idempotent, scoped, and follow row archival', async () => {
+  const { t, owner, databaseId } = await fixture();
+  const stranger = await signIn(t, 'Stranger');
+  const { ids } = await owner.mutation(api.databases.rowsAdd, { databaseId, rows: [{ title: 'Acme' }] });
+  expect((await owner.query(api.databases.row, { databaseId, rowId: ids[0] }))!.pageId).toBeUndefined();
+  await expect(stranger.mutation(api.databases.ensurePage, { databaseId, rowId: ids[0] })).rejects.toThrow();
+  const [a, b] = await Promise.all([1, 2].map(() => owner.mutation(api.databases.ensurePage, { databaseId, rowId: ids[0] })));
+  expect(a).toBe(b);
+  expect(await stranger.query(api.docs.get, { docId: a })).toBeNull();
+  expect((await owner.query(api.docs.get, { docId: a }))!.doc.title).toBe('Acme');
+  await owner.mutation(api.databases.rowsUpdate, { databaseId, edits: [{ rowId: ids[0], values: { title: 'Acme Ltd' } }] });
+  expect((await owner.query(api.docs.get, { docId: a }))!.doc.title).toBe('Acme Ltd');
+  await owner.mutation(api.databases.rowsUpdate, { databaseId, edits: [{ rowId: ids[0], values: {}, archived: true }] });
+  await expect(owner.query(api.prosemirror.getSnapshot, { id: a })).rejects.toThrow('row page');
 });

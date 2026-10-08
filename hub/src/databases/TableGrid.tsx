@@ -52,6 +52,7 @@ export function TableGrid({
   const [anchor, setAnchor] = useState<Coordinate>({ row: 0, column: 0 });
   const [end, setEnd] = useState<Coordinate>(anchor);
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
+  const [resizeWidths, setResizeWidths] = useState<Record<string, number>>({});
   const previousOffset = useRef(offset);
   useLayoutEffect(() => {
     if (scroll.current) scroll.current.scrollTop -= (offset - previousOffset.current) * 44;
@@ -69,9 +70,9 @@ export function TableGrid({
       properties.map((p) => ({
         id: p.id,
         accessorFn: (r: DatabaseRow) => r.values[p.id],
-        size: config.widths?.[p.id] ?? (p.type === 'title' ? 240 : 180),
+        size: resizeWidths[p.id] ?? config.widths?.[p.id] ?? (p.type === 'title' ? 240 : 180),
       })),
-    [properties, config.widths],
+    [properties, config.widths, resizeWidths],
   );
   // Atlas does not enable React Compiler; TanStack manages its own table state.
   // eslint-disable-next-line react-hooks/incompatible-library
@@ -223,8 +224,7 @@ export function TableGrid({
                     const width = columns[i].size;
                     const move = (e: PointerEvent) => {
                       const next = Math.max(60, Math.min(1000, width + e.clientX - x));
-                      const element = scroll.current?.querySelector<HTMLElement>(`[data-header="${properties[i].id}"]`);
-                      if (element) element.style.width = `${next}px`;
+                      setResizeWidths((current) => ({ ...current, [properties[i].id]: next }));
                     };
                     const up = (e: PointerEvent) => {
                       document.removeEventListener('pointermove', move);

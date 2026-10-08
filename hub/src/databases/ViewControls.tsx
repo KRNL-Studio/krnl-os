@@ -2,17 +2,27 @@ import { useState } from 'react';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
-import { automatic, filterOps, parseCell, type Filter, type Property, type ViewConfig } from '../../shared/databases';
+import {
+  automatic,
+  displayValue,
+  filterOps,
+  parseCell,
+  type Filter,
+  type Property,
+  type ViewConfig,
+} from '../../shared/databases';
 
 function FilterEditor({
   filter,
   properties,
+  members,
   change,
   remove,
   depth = 0,
 }: {
   filter: Filter;
   properties: Property[];
+  members: { id: string; name: string }[];
   change: (filter: Filter) => void;
   remove?: () => void;
   depth?: number;
@@ -40,6 +50,7 @@ function FilterEditor({
             key={i}
             filter={f}
             properties={properties}
+            members={members}
             depth={depth + 1}
             change={(next) => change({ ...filter, filters: filter.filters.map((f, j) => (j === i ? next : f)) })}
             remove={() => change({ ...filter, filters: filter.filters.filter((_, j) => j !== i) })}
@@ -114,28 +125,69 @@ function FilterEditor({
             </option>
           ))}
       </select>
-      {!['empty', 'not_empty'].includes(leaf.op) && (
-        <input
-          className="min-w-24 flex-1 rounded border bg-background px-2 py-1"
-          aria-label="Filter value"
-          defaultValue={typeof leaf.value === 'object' ? JSON.stringify(leaf.value) : String(leaf.value ?? '')}
-          key={`${property.id}:${leaf.op}`}
-          onBlur={(e) => {
-            try {
-              const value = ['contains', 'not_contains'].includes(leaf.op)
-                ? e.target.value
-                : automatic(property.type)
-                  ? ['created_time', 'edited_time'].includes(property.type)
-                    ? Number(e.target.value)
-                    : e.target.value
-                  : parseCell(e.target.value, property);
-              change({ ...leaf, value });
-            } catch {
-              /* Invalid input stays visible for correction. */
+      {!['empty', 'not_empty'].includes(leaf.op) &&
+        (['select', 'status', 'multi_select', 'person', 'created_by', 'edited_by'].includes(property.type) ? (
+          <select
+            aria-label="Filter value"
+            value={typeof leaf.value === 'string' ? leaf.value : Array.isArray(leaf.value) ? (leaf.value[0] ?? '') : ''}
+            onChange={(e) =>
+              change({
+                ...leaf,
+                value:
+                  ['person', 'multi_select'].includes(property.type) && !leaf.op.includes('contains')
+                    ? [e.target.value]
+                    : e.target.value,
+              })
             }
-          }}
-        />
-      )}
+          >
+            <option value="">Choose value</option>
+            {(['person', 'created_by', 'edited_by'].includes(property.type)
+              ? members
+              : (property.settings?.options ?? [])
+            ).map((o) => (
+              <option key={o.id} value={o.id}>
+                {o.name}
+              </option>
+            ))}
+          </select>
+        ) : property.type === 'checkbox' ? (
+          <select
+            aria-label="Filter value"
+            value={leaf.value === true ? 'yes' : 'no'}
+            onChange={(e) => change({ ...leaf, value: e.target.value === 'yes' })}
+          >
+            <option value="yes">Yes</option>
+            <option value="no">No</option>
+          </select>
+        ) : (
+          <input
+            className="min-w-24 flex-1 rounded border bg-background px-2 py-1"
+            aria-label="Filter value"
+            type={['date', 'created_time', 'edited_time'].includes(property.type) ? 'date' : 'text'}
+            defaultValue={
+              property.type === 'date' && leaf.value && typeof leaf.value === 'object' && !Array.isArray(leaf.value)
+                ? leaf.value.start.slice(0, 10)
+                : ['created_time', 'edited_time'].includes(property.type) && typeof leaf.value === 'number'
+                  ? new Date(leaf.value).toISOString().slice(0, 10)
+                  : displayValue(leaf.value, property)
+            }
+            key={`${property.id}:${leaf.op}`}
+            onBlur={(e) => {
+              try {
+                const value = leaf.op.includes('contains')
+                  ? e.target.value
+                  : automatic(property.type)
+                    ? ['created_time', 'edited_time'].includes(property.type)
+                      ? new Date(e.target.value).getTime()
+                      : e.target.value
+                    : parseCell(e.target.value, property);
+                change({ ...leaf, value });
+              } catch {
+                /* Leave invalid input for correction. */
+              }
+            }}
+          />
+        ))}
       <button aria-label="Remove condition" onClick={remove}>
         ×
       </button>
@@ -144,6 +196,7 @@ function FilterEditor({
 }
 export function ViewControls({
   properties,
+  members,
   config,
   change,
   editable,
@@ -151,6 +204,7 @@ export function ViewControls({
   setSearch,
 }: {
   properties: Property[];
+  members: { id: string; name: string }[];
   config: ViewConfig;
   change: (config: ViewConfig) => void;
   editable: boolean;
@@ -183,6 +237,7 @@ export function ViewControls({
               <FilterEditor
                 filter={config.filters ?? { op: 'and', filters: [] }}
                 properties={properties}
+                members={members}
                 change={(filters) => change({ ...config, filters })}
               />
             </fieldset>

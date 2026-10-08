@@ -10,14 +10,25 @@ Worktree: `atlas-databases`. Local tests use Postgres on `127.0.0.1:54329`. No p
 - Every read and write uses the existing Docs ACL, including project and private folder restrictions. Tests cover outsiders, cross-database row IDs, unsafe inputs, paging with missing values, rollback, and concurrent edits to different cells.
 - Batch undo pages through history, records its own batch, skips later conflicting cell edits, and protects created rows that have subsequent changes.
 - Correctness and performance tests are separate ordered Vitest projects. The performance project runs last to avoid timing concurrent test-schema migrations and writes.
-- Commit pending: `feat(databases): add typed storage and permission-checked view engine`. Git staging was denied because the linked worktree metadata is read-only.
+- Commit: `2604a03` — `Databases: milestone 1 engine and data (milestone 2 table view in progress)` (session checkpoint also includes the table work in progress).
 - Validation: 44 test files green, 394 tests passed and 5 existing environment skips; lint passes with 0 errors and the baseline 37 warnings; build passes.
 - Measurement: 10,000 rows × 25 properties, 5,000 filtered matches, two sorts, three groups, sum, 100-row first page. Final standalone Postgres execution p95: 70.7 ms (20 samples); full-suite performance assertion also passes. Unisolated concurrent-suite measurements reached 140.2 ms, which led to the ordered performance project.
 - Known gaps: table and other view UIs, row pages, import/export, agent tools, and browser performance measurements belong to milestones 2–7.
 
+## Milestone 2 — Table view
+
+- Added the Knowledge library database entry and creation flow, project/workspace routes, shared view tabs, rename/delete, and early code/data loading. The opening query includes schema, shared views, and the first 100 rows.
+- Added a TanStack grid with row and column virtualization, a bounded cache of ten 100-row pages, inline typed editors, keyboard navigation, range selection, TSV copy/paste, column resize/reorder/hide/freeze, grouping/collapse, and global column totals. Text supports links and mentions; files use the existing private attachment store.
+- Added nested filter, sort, group, visible-property and totals controls; property names/settings/options/colours can be edited. Type conversion stages values, keeps the active schema consistent until completion, records incompatible values in history, blocks conflicting writes, and can resume after interruption.
+- Optimistic cell edits and changed-row notifications patch open views without a view refetch. Tests verify external edits update filter membership and authoritative totals, including removal from a view.
+- Added lazy row-page storage as the attachment foundation, with idempotent concurrent creation and current database ACL inheritance. The document editor/comments UI follows in milestone 4.
+- Validation: full `npm test` passed (45 files, 398 passed, 5 existing environment skips); the additional lazy-page test passed with all 9 database correctness tests. `npm run lint` passes (0 errors, baseline 37 warnings). `npm run build` passes.
+- Commit pending: `feat(databases): add virtualized table and row-level live editing`. A fresh staging attempt still receives the read-only linked-worktree metadata error. Milestone snapshots are retained in `/tmp/atlas-databases-milestones` for later commits.
+- Known gaps: other view renderers follow in milestone 3; row bodies/comments/history UI in milestone 4; import/export and browser budgets in milestones 5–7.
+
 ## Questions
 
-- **Validation blocker (milestone 2):** local `atlas-test-pg` entered recovery mode while the UI was being built. The targeted backend tests failed to connect at 21:28 IST. Docker logs show active recovery/fsync progress; leaving recovery running. Added per-test disposal of the harness’s own schemas to avoid further fixture accumulation.
+- **Resolved validation interruption (milestone 2):** local `atlas-test-pg` entered recovery mode while the UI was being built. The targeted backend tests failed to connect at 21:28 IST. Docker logs show active recovery/fsync progress; recovery finished at 21:33:54 IST without a restart. Targeted tests now pass. Added per-test disposal of the harness’s own schemas to avoid further fixture accumulation.
 
 - **Commit blocker:** `git add` cannot create `/home/rohit/Coding/atlas/.git/worktrees/atlas-databases/index.lock` (`Read-only file system`). This conflicts with the session’s listed writable root for `atlas/.git`. Implementation can continue, but committing each milestone requires writable linked-worktree Git metadata. Asked for the session permission to be corrected; no permission-bypass workaround is being used.
 

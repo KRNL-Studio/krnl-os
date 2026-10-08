@@ -8,7 +8,15 @@ import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '
 import { errorText } from '@/lib/errors';
 import { propertyTypes, type Property } from '../../shared/databases';
 
-export function PropertyEditor({ databaseId, properties }: { databaseId: Id<'databases'>; properties: Property[] }) {
+export function PropertyEditor({
+  databaseId,
+  properties,
+  conversion,
+}: {
+  databaseId: Id<'databases'>;
+  properties: Property[];
+  conversion?: { target: Property; batchId: string; cursor: string | null };
+}) {
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState<Property | null>(null);
   const [busy, setBusy] = useState(false);
@@ -16,17 +24,18 @@ export function PropertyEditor({ databaseId, properties }: { databaseId: Id<'dat
   const update = useMutation(api.databases.properties);
   const convert = useMutation(api.databases.convertProperty);
   const save = async () => {
-    if (!draft) return;
+    const target = conversion?.target ?? draft;
+    if (!target) return;
     setBusy(true);
     setProgress(0);
     try {
-      const old = properties.find((p) => p.id === draft.id);
-      if (old && old.type !== draft.type) {
-        let cursor: string | undefined;
+      const old = properties.find((p) => p.id === target.id);
+      if (old && old.type !== target.type) {
+        let cursor: string | undefined = conversion?.cursor ?? undefined;
         let cleared = 0;
-        const batchId = crypto.randomUUID();
+        const batchId = conversion?.batchId ?? crypto.randomUUID();
         do {
-          const page = await convert({ databaseId, property: draft, cursor, batchId });
+          const page = await convert({ databaseId, property: target, cursor, batchId });
           cursor = page.cursor ?? undefined;
           cleared += page.cleared;
           setProgress((p) => p + 100);
@@ -35,7 +44,7 @@ export function PropertyEditor({ databaseId, properties }: { databaseId: Id<'dat
       } else
         await update({
           databaseId,
-          properties: old ? properties.map((p) => (p.id === draft.id ? draft : p)) : [...properties, draft],
+          properties: old ? properties.map((p) => (p.id === target.id ? target : p)) : [...properties, target],
         });
       setDraft(null);
     } catch (e) {
@@ -60,6 +69,14 @@ export function PropertyEditor({ databaseId, properties }: { databaseId: Id<'dat
             <SheetDescription>Names can change. Row values keep their history.</SheetDescription>
           </SheetHeader>
           <div className="p-5 space-y-4 db-controls">
+            {conversion && (
+              <div className="rounded border p-3 space-y-2">
+                <p>Conversion paused. Resume to finish changing {conversion.target.name}.</p>
+                <Button disabled={busy} onClick={() => void save()}>
+                  Resume conversion
+                </Button>
+              </div>
+            )}
             <div className="flex flex-wrap gap-2">
               {properties.map((p) => (
                 <Button key={p.id} variant="outline" size="sm" onClick={() => setDraft(structuredClone(p))}>
@@ -68,7 +85,7 @@ export function PropertyEditor({ databaseId, properties }: { databaseId: Id<'dat
               ))}
               <Button
                 size="sm"
-                disabled={properties.length >= 100}
+                disabled={!!conversion || properties.length >= 100}
                 onClick={() =>
                   setDraft({ id: `p_${crypto.randomUUID().replace(/-/g, '')}`, name: 'New property', type: 'text' })
                 }
@@ -77,7 +94,7 @@ export function PropertyEditor({ databaseId, properties }: { databaseId: Id<'dat
               </Button>
             </div>
             {draft && (
-              <fieldset disabled={busy} className="space-y-4">
+              <fieldset disabled={busy || !!conversion} className="space-y-4">
                 <label className="block">
                   Name
                   <input

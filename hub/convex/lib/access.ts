@@ -470,6 +470,20 @@ export function access(ctx: Ctx, m: Doc<'members'>) {
         if (!parent) return { projectId: doc.projectId, folderId: UNRESOLVED };
         top = parent;
       }
+      if (top.databaseRowId) {
+        const row = await ctx.db.get('databaseRows', top.databaseRowId);
+        const database = row ? await ctx.db.get('databases', row.databaseId) : null;
+        if (
+          !row ||
+          row.archived ||
+          row.pageId !== top._id ||
+          !database ||
+          database.archived ||
+          database.workspaceId !== doc.workspaceId
+        )
+          fail('not_found', 'No such row page');
+        return { projectId: database.projectId, folderId: database.folderId };
+      }
       return { projectId: doc.projectId, folderId: top.folderId };
     },
     /** Whether an inbox item still points at something this member can see. */
