@@ -9,9 +9,10 @@ export type McpPrincipal =
       workspaceId: string;
       tokenHash: string;
     }
-  /** An agent key (Agents → Connect a device, or an agent invite): it speaks as its own agent
-   *  through the agent API, with the key's permissions, and needs no browser sign-in. */
-  | { kind: 'agent'; token: string; agent: string; scope: 'write' };
+  /** An agent: an agent key (Agents → Connect a device, or an agent invite), or an OAuth connection
+   *  someone approved as an agent. It speaks as its own member through the agent API, with its key's
+   *  permissions. tokenHash is the key's. */
+  | { kind: 'agent'; tokenHash: string; agent: string; scope: 'write' };
 export type McpTool = {
   name: string;
   description: string;
@@ -314,6 +315,7 @@ export async function handleMcp(req: Request, deps: McpDependencies): Promise<Re
   // A notification never executes a tool or mutation; legacy initialized/cancelled are harmless.
   if (id === undefined) return modern ? err(-32601, 'Notification is not supported', 400) : reply(null, 202);
   const agent = principal.kind === 'agent';
+  const instructions = agent ? `You are ${principal.agent} in Atlas. ${AGENT_INSTRUCTIONS}` : MCP_INSTRUCTIONS;
   const tools = agent
     ? (deps.agentTools ?? [])
     : deps.tools.filter(
@@ -323,7 +325,7 @@ export async function handleMcp(req: Request, deps: McpDependencies): Promise<Re
     return ok({
       supportedVersions: MCP_VERSIONS,
       capabilities: { tools: {} },
-      instructions: agent ? AGENT_INSTRUCTIONS : MCP_INSTRUCTIONS,
+      instructions,
     });
   if (body.method === 'initialize' && !modern) {
     if (
@@ -338,7 +340,7 @@ export async function handleMcp(req: Request, deps: McpDependencies): Promise<Re
       protocolVersion: supported ? params.protocolVersion : '2025-11-25',
       capabilities: { tools: { listChanged: false } },
       serverInfo: SERVER_INFO,
-      instructions: agent ? AGENT_INSTRUCTIONS : MCP_INSTRUCTIONS,
+      instructions,
     });
   }
   if (body.method === 'ping') return ok({});

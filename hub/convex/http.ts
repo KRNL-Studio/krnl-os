@@ -3,8 +3,6 @@ import { ConvexError } from 'convex/values';
 import { httpAction } from './_generated/server';
 import { internal } from './_generated/api';
 import { sha256 } from './keys';
-import { READ_ACTIONS } from './agentApi';
-import { limiter } from './agentLimits';
 
 const http = httpRouter();
 
@@ -19,12 +17,6 @@ const STATUS: Record<string, number> = {
 
 const json = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
-
-const rateLimited = (retryAfter: number | undefined, reads = false) => {
-  const seconds = Math.max(1, Math.ceil((retryAfter ?? 1000) / 1000));
-  const message = `Too many ${reads ? 'reads' : 'calls'}; try again in ${seconds}s${reads ? '. Use the live feed instead of polling.' : ''}`;
-  return json({ error: { code: 'rate_limited', message } }, 429, { 'Retry-After': String(seconds) });
-};
 
 /**
  * The agent API: POST /api/agent
@@ -54,30 +46,10 @@ http.route({
     const agent = typeof b.agent === 'string' ? b.agent : '';
     const tokenHash = await sha256(token);
     try {
-      if (['doc_read', 'doc_write', 'doc_restore', 'knowledge_import', 'knowledge_export', 'knowledge_restore'].includes(b.action)) {
-        const { ok, retryAfter } = await limiter.limit(ctx, ['doc_read', 'knowledge_export'].includes(b.action) ? 'agentRead' : 'agentWrite', { key: tokenHash });
-        if (!ok) return rateLimited(retryAfter);
-        return json({ result: await ctx.runAction(internal.knowledgeTransport.call, { tokenHash, agent, action: b.action, args: b.args ?? {} }) });
-      }
-      const call = { tokenHash, agent, action: b.action, args: b.args ?? {} };
-      if (READ_ACTIONS.has(b.action)) {
-        // Reads run as a query (no writes). Throttled per key, so a runaway poll loop cannot eat the plan.
-        const { ok, retryAfter } = await limiter.limit(ctx, 'agentRead', { key: tokenHash });
-        if (!ok) return rateLimited(retryAfter, true);
-        const r = await ctx.runQuery(internal.agentApi.read, call);
-        if (!r.needsMember) return json({ result: r.result });
-      }
-      const result = await ctx.runMutation(internal.agentApi.call, call);
-      if (b.action === 'summon' && result && typeof result === 'object' && 'error' in result) {
-        const refusal = result as { error: { code: string; message: string } };
-        return json(refusal, STATUS[refusal.error.code] ?? 400);
-      }
-      return json({ result });
+      const r = await ctx.runAction(internal.agentDispatch.dispatch, { tokenHash, agent, action: b.action, args: b.args ?? {} });
+      if ('error' in r) return json({ error: r.error }, r.status, r.retryAfter ? { 'Retry-After': String(r.retryAfter) } : {});
+      return json({ result: r.result });
     } catch (e) {
-      if (e instanceof ConvexError) {
-        const d = e.data as { code?: string; message?: string };
-        return json({ error: { code: d.code ?? 'error', message: d.message ?? 'Failed' } }, STATUS[d.code ?? ''] ?? 400);
-      }
       console.error(e);
       return json({ error: { code: 'server_error', message: 'Something went wrong on the server' } }, 500);
     }

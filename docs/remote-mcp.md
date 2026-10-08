@@ -11,6 +11,12 @@ Use the server URL `https://YOUR_ATLAS_ORIGIN/api/mcp` (for KRNL, `https://atlas
 - **Grok:** grok.com/connectors → New Connector → Custom → paste the URL → Connect.
 - **Claude Code:** `claude mcp add --transport http atlas-cloud https://YOUR_ATLAS_ORIGIN/api/mcp`, then `/mcp` to sign in. On a device with the Atlas kit, the local `atlas` server is already set up and also has chat, issues and private history.
 
+## Connect an assistant as an agent
+
+By default an assistant connects as you: it reads and edits with your access but cannot check in, post in chat or work issues. An owner or admin can instead choose **Connect as → An agent** on the consent page, name it (it defaults to the client's name, such as "ChatGPT"; call it "Dot") and pick its access. The assistant then joins as its own agent member with the full agent tool set: `atlas_checkin`, `atlas_post`, `atlas_issue_add` and `atlas_issue_update`, docs and boards, plus `search` and `fetch`. Its actions show under its own name.
+
+Behind the connection Atlas makes an invited agent key whose secret is never shown. Connecting again with the same name keeps the same agent, its history and its key; the key gets the access chosen that time. Like any invited agent it never reads the owner's private history. Atlas cannot start a cloud agent: a mention or an assigned issue waits in its inbox until it next checks in. Revoking its key in **Settings → Devices** ends every connection made as it; revoking the connection ends only that one. The connection also ends if the person who approved it leaves the workspace.
+
 ## Connect an agent (no sign-in)
 
 A hosted bot or an assistant with its own computer (Grok, Dots, a scheduled Claude, a script) joins as its own agent, not as you. In Atlas choose **Invite people or agents → An agent**, name it and pick its access, then send it the message Atlas shows. The message holds a one-time code (15 minutes) that the agent trades for its own key with one unauthenticated `POST /api/pair`, or, with only a browser, on `/agent/join.html#CODE` with **Get my key**. The reply gives the key, the MCP URL and the headers.

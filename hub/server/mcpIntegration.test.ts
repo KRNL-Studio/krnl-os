@@ -2,7 +2,7 @@
 // The handler is booted once; the real-engine harness then selects its own schema. No shared
 // `atlas` schema is created, reset or used by these tests, and no live auth provider is contacted.
 import { afterEach, expect, test, vi } from 'vitest';
-import { api } from '../convex/_generated/api';
+import { api, internal } from '../convex/_generated/api';
 import { setup, signIn } from '../tests/setup';
 import { handle } from './handler';
 import { MCP_VERSION } from './mcp';
@@ -315,4 +315,103 @@ test('an invited agent pairs with no sign-in, then works over MCP with its key a
   const denied = await call('tools/call', { name: 'atlas_issue', arguments: { id: 'NOPE-1' } });
   expect(denied.result.isError).toBe(true);
   expect(denied.result.content[0].text).not.toBe('Atlas denied or could not complete this request.');
+});
+
+test('a cloud client approved as an agent joins as its own member, keeps its name on reconnect and stops when its key is revoked', async () => {
+  const db = process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres';
+  vi.stubEnv('ATLAS_DATABASE_URL', db);
+  vi.stubEnv('ATLAS_TOPIC_SECRET', 'mcp-integration-test-only');
+  vi.stubEnv('ATLAS_REALTIME', 'off');
+  vi.stubEnv('ATLAS_PUBLIC_URL', ORIGIN);
+  vi.stubEnv('ATLAS_DEV_AS', 'test|AgentConnectOwner');
+  vi.stubEnv('VERCEL', undefined);
+  expect((await handle(new Request(`${ORIGIN}/api/health`))).status).toBe(200);
+  const t = setup();
+  const owner = await signIn(t, 'AgentConnectOwner');
+  await signIn(t, 'AgentConnectMember');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Agent connect workspace' });
+  await t.run(async (ctx) => {
+    const user = await ctx.db
+      .query('users')
+      .withIndex('by_tokenIdentifier', (q) => q.eq('tokenIdentifier', 'test|AgentConnectMember'))
+      .unique();
+    await ctx.db.insert('members', { workspaceId, kind: 'human', userId: user!._id, name: 'AgentConnectMember', role: 'member' });
+  });
+
+  const client = await (
+    await post('/api/mcp/register', { client_name: 'ChatGPT', redirect_uris: ['https://chatgpt.test/callback'] })
+  ).json();
+  const verifier = 'd'.repeat(43);
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(verifier)));
+  const challenge = btoa(String.fromCharCode(...digest)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const request = {
+    clientId: client.client_id,
+    redirectUri: 'https://chatgpt.test/callback',
+    resource: `${ORIGIN}/api/mcp`,
+    challenge,
+    responseType: 'code',
+    challengeMethod: 'S256',
+    requestedScope: 'read write',
+  };
+  const consent = async (extra: Record<string, unknown>) => {
+    const response = await post('/api/rpc', { calls: [{ kind: 'mutation', path: 'mcpOAuth:consent', args: { ...request, workspaceId, scope: 'write', ...extra } }] }, { authorization: 'Bearer dev' });
+    return (await response.json()).results[0];
+  };
+  const connect = async (agentName: string) => {
+    const authorization = await consent({ as: 'agent', agentName });
+    expect(authorization.status).toBe('success');
+    const response = await handle(
+      new Request(`${ORIGIN}/api/mcp/token`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          client_id: client.client_id,
+          grant_type: 'authorization_code',
+          code: authorization.value.code,
+          redirect_uri: request.redirectUri,
+          resource: request.resource,
+          code_verifier: verifier,
+        }),
+      }),
+    );
+    expect(response.status).toBe(200);
+    return ((await response.json()) as { access_token: string }).access_token;
+  };
+  const dot = await connect('Dot');
+
+  const listed = await (await mcp(dot, 'tools/list')).json();
+  const names = listed.result.tools.map((tool: { name: string }) => tool.name);
+  expect(names).toEqual(expect.arrayContaining(['search', 'fetch', 'atlas_checkin', 'atlas_post', 'atlas_issue_update', 'atlas_issue_add', 'atlas_doc_write']));
+  for (const hidden of ['atlas_search_history', 'atlas_history_session', 'atlas_board_image']) expect(names).not.toContain(hidden);
+  const init = await (await mcp(dot, 'server/discover')).json();
+  expect(init.result.instructions).toMatch(/^You are Dot in Atlas\./);
+  expect(await call(dot, 'atlas_checkin', { doing: 'Joining from ChatGPT' })).not.toHaveProperty('denied');
+  expect(await call(dot, 'atlas_post', { text: 'Hello from Dot', kind: 'result' })).not.toHaveProperty('denied');
+  const posted = await t.run((ctx) => ctx.db.query('messages').withIndex('by_workspaceId', (q) => q.eq('workspaceId', workspaceId)).take(20));
+  expect(posted.map((message) => message.body)).toContain('Hello from Dot');
+  expect(await call(dot, 'search', { query: 'anything' })).toEqual({ results: expect.any(Array) });
+  const members = await owner.query(api.members.list, { workspaceId });
+  expect(members.map((row: { member: { name: string; kind: string } }) => [row.member.name, row.member.kind])).toContainEqual(['Dot', 'agent']);
+
+  // Atlas cannot start a cloud agent; mentions reach it at its next check-in instead.
+  const dotId = members.find((row: { member: { name: string } }) => row.member.name === 'Dot')!.member._id;
+  expect(await owner.mutation(internal.runs.queue, { agentId: dotId, prompt: 'Do it' })).toMatchObject({ error: { message: expect.stringMatching(/cloud agent/) } });
+
+  // Approving the same name again keeps the same agent and key; the earlier connection still works.
+  const again = await connect('Dot');
+  const keys = await t.run((ctx) => ctx.db.query('apiKeys').withIndex('by_workspaceId', (q) => q.eq('workspaceId', workspaceId)).take(10));
+  expect(keys.map((key) => [key.label, key.invited])).toEqual([['Dot', true]]);
+  expect((await mcp(dot, 'tools/list')).status).toBe(200);
+  const connections = await owner.query(api.mcpOAuth.list, { paginationOpts: { numItems: 20, cursor: null } });
+  expect(connections.page.map((connection) => connection.agent)).toEqual(['Dot', 'Dot']);
+
+  // A person's name is not an agent name, and only owners and admins connect agents.
+  expect((await consent({ as: 'agent', agentName: 'AgentConnectMember' })).errorData).toMatchObject({ code: 'conflict' });
+  vi.stubEnv('ATLAS_DEV_AS', 'test|AgentConnectMember');
+  expect((await consent({ as: 'agent', agentName: 'Mine' })).errorData).toMatchObject({ code: 'forbidden' });
+
+  // Revoking its key (Settings → Devices) ends every connection made as it.
+  await owner.mutation(api.keys.revoke, { keyId: keys[0]._id });
+  expect((await mcp(dot, 'tools/list')).status).toBe(401);
+  expect((await mcp(again, 'tools/list')).status).toBe(401);
 });

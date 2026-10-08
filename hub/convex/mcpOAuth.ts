@@ -3,8 +3,9 @@ import { RateLimiter, MINUTE } from '@convex-dev/rate-limiter';
 import { components } from './_generated/api';
 import { mutation, query, internalMutation, internalQuery } from './_generated/server';
 import type { QueryCtx, MutationCtx } from './_generated/server';
-import type { Id } from './_generated/dataModel';
-import { requireMember, requireUser, fail } from './lib/access';
+import type { Doc, Id } from './_generated/dataModel';
+import { perms as permsV } from './schema';
+import { ALL_EDIT, isAdmin, requireMember, requireUser, fail } from './lib/access';
 import { newSecret, sha256 } from './keys';
 import { knownScopes, mcpResource, sameResource, validRedirect } from '../server/mcpConfig';
 
@@ -82,8 +83,51 @@ export const inspect = query({
   },
 });
 
+/** The invited key a connection approved as an agent speaks with. Approving the same name again (a
+ *  reconnect) keeps the same agent and its history; the key gets the access chosen this time. */
+async function agentKeyFor(ctx: MutationCtx, me: Doc<'members'>, raw: string, perms: Doc<'apiKeys'>['perms']) {
+  const name = raw.trim().slice(0, 60);
+  if (!name || /[<>\n]/.test(name)) fail('bad_request', 'Name the agent');
+  const existing = await ctx.db
+    .query('members')
+    .withIndex('by_workspaceId_and_name', (q) => q.eq('workspaceId', me.workspaceId).eq('name', name))
+    .first();
+  if (existing?.kind === 'human') fail('conflict', `"${name}" is a person here; pick another name`);
+  if (existing?.removed) fail('forbidden', `${name} was removed from this workspace; pick another name`);
+  if (existing) {
+    const key = existing.agent?.keyId ? await ctx.db.get('apiKeys', existing.agent.keyId) : null;
+    if (!key?.invited) fail('conflict', `${name} is an agent on one of your devices; pick another name`);
+    if (!key.revoked) {
+      await ctx.db.patch('apiKeys', key._id, { perms });
+      return { keyId: key._id, name };
+    }
+  }
+  // The key's secret is never shown or kept: only this connection's tokens reach it.
+  const secret = newSecret('atlas_');
+  const keyId = await ctx.db.insert('apiKeys', {
+    workspaceId: me.workspaceId,
+    label: name,
+    tokenHash: await sha256(secret),
+    hint: secret.slice(-4),
+    perms,
+    createdBy: me._id,
+    revoked: false,
+    invited: true,
+  });
+  if (existing) await ctx.db.patch('members', existing._id, { agent: { ...existing.agent!, keyId } });
+  return { keyId, name };
+}
+
 export const consent = mutation({
-  args: { ...requestArgs, workspaceId: v.id('workspaces'), scope: scopeV },
+  args: {
+    ...requestArgs,
+    workspaceId: v.id('workspaces'),
+    scope: scopeV,
+    // 'agent': the client joins as its own agent member (check in, chat, issues), not as the person.
+    as: v.optional(v.union(v.literal('me'), v.literal('agent'))),
+    agentName: v.optional(v.string()),
+    agentPerms: v.optional(permsV),
+  },
   returns: v.object({ code: v.string(), redirectUri: v.string() }),
   handler: async (ctx, args) => {
     const user = await requireUser(ctx);
@@ -97,6 +141,12 @@ export const consent = mutation({
       (args.scope === 'write' && !requestedScopes(args.requestedScope)!.has('write'))
     )
       fail('bad_request', 'Invalid OAuth request');
+    let agent: { keyId: Id<'apiKeys'>; name: string } | null = null;
+    if (args.as === 'agent') {
+      if (!isAdmin(member)) fail('forbidden', 'Only an owner or admin can connect an agent');
+      if (args.scope !== 'write') fail('bad_request', 'An agent connection needs edit access');
+      agent = await agentKeyFor(ctx, member, args.agentName ?? client.name, args.agentPerms ?? ALL_EDIT);
+    }
     const resource = mcpResource();
     const grantId = await ctx.db.insert('mcpGrants', {
       clientId: client.clientId,
@@ -106,6 +156,7 @@ export const consent = mutation({
       scope: args.scope,
       resource,
       createdAt: Date.now(),
+      ...(agent ? { agentKeyId: agent.keyId, agentName: agent.name } : {}),
     });
     const code = newSecret('atlas_code_');
     await ctx.db.insert('mcpCodes', {
@@ -121,8 +172,7 @@ export const consent = mutation({
   },
 });
 
-/** Checked in each read and final write transaction. This is always the consenting human. */
-export async function principalFor(ctx: QueryCtx | MutationCtx, tokenHash: string) {
+async function liveGrant(ctx: QueryCtx | MutationCtx, tokenHash: string) {
   const token = await ctx.db
     .query('mcpTokens')
     .withIndex('by_tokenHash', (q) => q.eq('tokenHash', tokenHash))
@@ -130,8 +180,17 @@ export async function principalFor(ctx: QueryCtx | MutationCtx, tokenHash: strin
   if (!token || token.kind !== 'access' || token.revokedAt !== undefined || token.expiresAt <= Date.now()) return null;
   const grant = await ctx.db.get('mcpGrants', token.grantId);
   if (!grant || grant.revokedAt !== undefined || grant.resource !== mcpResource()) return null;
+  // The consenting person stays a member, or the connection (theirs or their agent's) ends.
   const member = await currentGrantMember(ctx, grant);
-  if (!member) return null;
+  return member ? { grant, member } : null;
+}
+
+/** Checked in each read and final write transaction. This is always the consenting human; a
+ *  connection approved as an agent never acts as them. */
+export async function principalFor(ctx: QueryCtx | MutationCtx, tokenHash: string) {
+  const live = await liveGrant(ctx, tokenHash);
+  if (!live || live.grant.agentKeyId) return null;
+  const { grant, member } = live;
   return {
     grantId: grant._id,
     scope: grant.scope,
@@ -170,10 +229,25 @@ export const authenticate = internalQuery({
       workspaceId: v.id('workspaces'),
       memberId: v.id('members'),
       tokenHash: v.string(),
+      // Approved as an agent: speak as it, by its key's hash.
+      agent: v.optional(v.object({ name: v.string(), tokenHash: v.string() })),
     }),
   ),
   handler: async (ctx, args) => {
     if (args.resource !== mcpResource()) return null;
+    const live = await liveGrant(ctx, args.tokenHash);
+    if (live?.grant.agentKeyId) {
+      const key = await ctx.db.get('apiKeys', live.grant.agentKeyId);
+      if (!key || key.revoked || key.workspaceId !== live.grant.workspaceId) return null;
+      return {
+        grantId: live.grant._id,
+        scope: live.grant.scope,
+        workspaceId: live.grant.workspaceId,
+        memberId: live.member._id,
+        tokenHash: args.tokenHash,
+        agent: { name: live.grant.agentName ?? key.label, tokenHash: key.tokenHash },
+      };
+    }
     const principal = await principalFor(ctx, args.tokenHash);
     return principal
       ? {
@@ -347,6 +421,7 @@ export const list = query({
         workspaceId: v.id('workspaces'),
         workspaceName: v.string(),
         scope: scopeV,
+        agent: v.optional(v.string()),
         revoked: v.boolean(),
         createdAt: v.number(),
       }),
@@ -374,6 +449,7 @@ export const list = query({
           workspaceId: grant.workspaceId,
           workspaceName: (await ctx.db.get('workspaces', grant.workspaceId))?.name ?? 'Removed workspace',
           scope: grant.scope,
+          ...(grant.agentName ? { agent: grant.agentName } : {}),
           revoked: grant.revokedAt !== undefined,
           createdAt: grant.createdAt,
         })),
