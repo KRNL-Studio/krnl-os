@@ -1,6 +1,6 @@
 # Atlas remote MCP and browser page tools
 
-Add `https://YOUR_ATLAS_ORIGIN/api/mcp` as a remote MCP server in a client that supports Streamable HTTP and OAuth with dynamic client registration. Atlas opens its existing WorkOS sign-in and then asks you to choose a workspace and approve access. Read access is the default. A client requesting write access lets you choose read access or read and edit access.
+Add `https://YOUR_ATLAS_ORIGIN/api/mcp` as a remote MCP server in a client that supports Streamable HTTP and OAuth with dynamic client registration. Atlas opens its existing WorkOS sign-in and then asks you to choose a workspace and approve access. Atlas asks clients to request both read and write; the consent page then lets you choose read only (preselected) or read and edit. A client that requests only read is offered read only.
 
 ## Connect an assistant
 

@@ -84,6 +84,8 @@ test('discovery uses the canonical issuer and protected resource metadata', asyn
   const denied = await handleMcp(post(legacy('tools/list')), fixture({ authenticate: vi.fn(async () => null) }));
   expect(denied!.status).toBe(401);
   expect(denied!.headers.get('www-authenticate')).toContain('/.well-known/oauth-protected-resource/api/mcp');
+  // Clients ask for what this names, so both scopes are offered; consent preselects read only.
+  expect(denied!.headers.get('www-authenticate')).toContain('scope="read write"');
 });
 
 test('every MCP request is authenticated; invalid origins stop before authentication or execution', async () => {
