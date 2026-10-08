@@ -537,10 +537,7 @@ export function DatabaseView({
                 </>
               )}
               {sessionOnly && draft && (
-                <Button
-                  render={<DropdownMenuItem />}
-                  size="sm"
-                  variant="outline"
+                <DropdownMenuItem
                   onClick={async () => {
                     try {
                       await save({
@@ -557,13 +554,10 @@ export function DatabaseView({
                   }}
                 >
                   Save as personal view
-                </Button>
+                </DropdownMenuItem>
               )}
               {lastBatch && (
-                <Button
-                  render={<DropdownMenuItem />}
-                  size="sm"
-                  variant="ghost"
+                <DropdownMenuItem
                   onClick={async () => {
                     try {
                       let cursor: string | undefined;
@@ -582,7 +576,7 @@ export function DatabaseView({
                   }}
                 >
                   Undo batch
-                </Button>
+                </DropdownMenuItem>
               )}
               <WatchDatabase databaseId={databaseId} menu />
               {!embedded && (

@@ -254,11 +254,13 @@ try {
       // All query caches above are new for each iteration.
       await tab('Table');
       const searchStart = rpcLog.length;
+      // Search opens from the toolbar's icon; opening it is not part of the measured search.
+      await page.locator('.db-view-toolbar').getByRole('button', { name: 'Search', exact: true }).click();
       await painted(
         'search',
         async () => {
           const fetched = response('databases:view');
-          await page.getByLabel('Search this database').fill('Lead');
+          await page.getByLabel('Search this database', { exact: true }).fill('Lead');
           await fetched;
           await ready();
         },
@@ -424,7 +426,8 @@ try {
       const databaseId = await page.evaluate(() => window.benchmark.createImport());
       await page.evaluate(() => window.benchmark.frame());
       await ready(true);
-      await page.getByRole('button', { name: 'Import CSV', exact: true }).click();
+      await page.getByRole('button', { name: 'Database actions', exact: true }).click();
+      await page.getByRole('menuitem', { name: 'Import CSV', exact: true }).click();
       const started = performance.now();
       const logStart = rpcLog.length;
       await page
@@ -442,12 +445,19 @@ try {
         .find((c) => c.path === 'databases:rowsAdd' && c.args.databaseId === databaseId)?.args.batchId;
       if (!batchId) throw new Error('Import did not retain its batch ID');
       await page.getByRole('button', { name: 'Close', exact: true }).click();
+      await page.getByRole('button', { name: 'Database actions', exact: true }).click();
+      const item = page.getByRole('menuitem', { name: 'Undo batch', exact: true });
+      await item.waitFor();
       const undoStart = rpcLog.length;
       await measure('csv_import_undo', async () => {
-        const button = page.getByRole('button', { name: 'Undo batch', exact: true });
-        await button.click();
+        // Undo batch lives in the ⋯ menu, which closes on click; the toast marks completion.
+        await item.click();
         try {
-          await button.waitFor({ state: 'hidden', timeout: 60000 });
+          await page
+            .locator('[data-sonner-toast]')
+            .filter({ hasText: /Batch undone|Undone\./ })
+            .first()
+            .waitFor({ timeout: 60000 });
         } catch (error) {
           console.log(
             'Undo diagnostics:',

@@ -300,14 +300,13 @@ function FormBuilder({
 export function WatchDatabase({ databaseId, menu = false }: { databaseId: Id<'databases'>; menu?: boolean }) {
   const watching = useQuery(api.databaseForms.watching, { databaseId });
   const watch = useMutation(api.databaseForms.watch);
-  return (
-    <Button
-      render={menu ? <DropdownMenuItem /> : undefined}
-      size="sm"
-      variant="ghost"
-      onClick={() => void watch({ databaseId, watching: !watching }).catch((e) => toast.error(errorText(e)))}
-    >
-      {watching ? 'Watching responses ✓' : 'Watch responses'}
+  const toggle = () => void watch({ databaseId, watching: !watching }).catch((e) => toast.error(errorText(e)));
+  const label = watching ? 'Watching responses ✓' : 'Watch responses';
+  return menu ? (
+    <DropdownMenuItem onClick={toggle}>{label}</DropdownMenuItem>
+  ) : (
+    <Button size="sm" variant="ghost" onClick={toggle}>
+      {label}
     </Button>
   );
 }
