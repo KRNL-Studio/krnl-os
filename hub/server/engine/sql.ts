@@ -42,14 +42,11 @@ export function ddl(schema = 'atlas'): string {
     // Only when missing: a role that owns the schema need not be allowed to create schemas.
     `do $$ begin if not exists (select 1 from pg_namespace where nspname = '${schema}') then create schema ${schema}; end if; end $$;`,
     `create table if not exists ${DOCS} (
-  id text collate "C" primary key,
+  id text primary key,
   tbl text not null,
   creation_time double precision not null,
   doc jsonb not null
 );`,
-    // IDs contain only the fixed ASCII alphabet; locale collation adds work to
-    // bulk history inserts without changing their intended byte order.
-    `do $$ begin if exists (select 1 from pg_attribute where attrelid = '${DOCS}'::regclass and attname = 'id' and attcollation <> '"C"'::regcollation) then alter table ${DOCS} alter column id type text collate "C"; end if; end $$;`,
     `create index if not exists documents_by_creation_time on ${DOCS} (tbl, creation_time, id);`,
     `create index if not exists database_rows_values on ${DOCS} using gin ((doc->'values') jsonb_path_ops) where tbl = 'databaseRows';`,
     `create index if not exists database_rows_ancestors on ${DOCS} using gin ((doc->'ancestors') jsonb_path_ops) where tbl = 'databaseRows';`,

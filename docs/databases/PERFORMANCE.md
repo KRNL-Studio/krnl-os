@@ -62,4 +62,4 @@ These are ROG loopback measurements with a synthetic identity and the real engin
 
 The original DOM grid missed the scroll target, so Phase 1 now uses a canvas body with typed DOM editors, accessible virtual rows, TanStack paging/navigation, and the existing resize/reorder/freeze headers. Query materialization retains only the fields used by sorting/grouping/totals, and a database-scoped GIN index supports title/text search. Bulk writes use validated transactional Postgres COPY; ID encoding remains compatible with existing Convex IDs.
 
-DDL includes the new database indexes and an idempotent upgrade of document ID collation to byte order. That upgrade rebuilds affected indexes on an existing schema and should be included in the eventual migration's operational planning. No production migration was run here.
+DDL adds the database indexes only. An earlier draft also switched `atlas.documents.id` to byte collation; it was dropped because a local insert benchmark showed no measurable gain and it would rebuild production indexes under an exclusive lock. The view query applies `collate "C"` itself.
