@@ -1,7 +1,7 @@
 import { expect, test } from 'vitest';
 import { api } from '../../convex/_generated/api';
 import { setup, signIn } from '../../tests/setup';
-import { insertDocuments } from './runtime';
+import { insertDocuments, topicFor } from './runtime';
 
 test('bulk encoding preserves special Convex values and rejects invalid nested values and timestamps', async () => {
   const t = setup();
@@ -46,4 +46,55 @@ test('bulk encoding preserves special Convex values and rejects invalid nested v
       ),
     ),
   ).rejects.toThrow('Invalid creation time');
+});
+
+test('shared history batches validate every varying cell and preserve workspace and row notices', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Batch encoding');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Batch encoding' });
+  const databaseId = await owner.mutation(api.databases.create, { workspaceId, name: 'Batch encoding' });
+  const { ids } = await owner.mutation(api.databases.rowsAdd, {
+    databaseId,
+    rows: [{ title: 'One' }, { title: 'Two' }],
+  });
+  const by = (await owner.query(api.members.list, { workspaceId }))[0].member._id;
+  const changes = Array.from({ length: 500 }, (_, i) => ({
+    workspaceId,
+    databaseId,
+    rowId: ids[i % 2],
+    propertyId: 'title',
+    before: null,
+    after: `Quoted tab\tnewline\n${i}`,
+    by,
+    at: 1,
+    batchId: 'shared',
+    undoDatabaseId: databaseId,
+  }));
+  t.notices.length = 0;
+  const stored = await t.run(async (ctx) => {
+    const added = await insertDocuments('databaseChanges', changes);
+    return Promise.all([
+      ctx.db.get('databaseChanges', added[0] as any),
+      ctx.db.get('databaseChanges', added[499] as any),
+    ]);
+  });
+  expect(stored[0]).toMatchObject(changes[0]);
+  expect(stored[1]).toMatchObject(changes[499]);
+  for (const scope of [`ws:${workspaceId}`, `id:${databaseId}`, ...ids.map((id) => `id:${id}`)])
+    expect(
+      t.notices.some((notice) => notice.topic === topicFor(scope) && notice.tables.includes('databaseChanges')),
+    ).toBe(true);
+  const invalid = [...changes];
+  invalid[499] = { ...changes[499], by: ids[0] as any };
+  await expect(t.run(() => insertDocuments('databaseChanges', invalid))).rejects.toThrow();
+  const invalidCell = changes.map((change, i) => ({ ...change, after: i === 499 ? { $invalid: true } : change.after }));
+  await expect(t.run(() => insertDocuments('databaseChanges', invalidCell))).rejects.toThrow();
+  expect(
+    await t.run((ctx) =>
+      ctx.db
+        .query('databaseChanges')
+        .withIndex('by_databaseId_and_batchId', (q) => q.eq('databaseId', databaseId).eq('batchId', 'shared'))
+        .collect(),
+    ),
+  ).toHaveLength(500);
 });

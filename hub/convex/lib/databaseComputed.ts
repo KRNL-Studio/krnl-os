@@ -370,6 +370,14 @@ export async function storeComputed(ctx: MutationCtx, database: Doc<'databases'>
   }
 }
 
+/** New rows without relations cannot have incoming edges. Materialize only
+ *  their own SQL formula keys; existing/upserted targets still traverse dependents. */
+export async function refreshInsertedComputed(ctx: MutationCtx, database: Doc<'databases'>, rows: DatabaseRow[]) {
+  if (!database.storedComputed?.length) return;
+  for (let offset = 0; offset < rows.length; offset += 100)
+    await storeRows(ctx, database, rows.slice(offset, offset + 100));
+}
+
 export async function refreshComputed(ctx: MutationCtx, rowIds: Id<'databaseRows'>[]) {
   await announceRelationSources(rowIds);
   const byDatabase = new Map<string, DatabaseRow[]>();

@@ -41,7 +41,9 @@ try {
   const { fixture: createFixture } = await import(pathToFileURL(`${temp}/backend.mjs`));
   console.log('Seeding 10,000 rows × 25 properties through real 500-row mutations…');
   const seedStarted = performance.now();
-  fixture = await createFixture();
+  fixture = await createFixture(process.argv.includes('--profile'));
+  const searchPlan = await fixture.explainSearch();
+  console.log('Search EXPLAIN:', JSON.stringify(searchPlan));
   console.log(`Seed writes: ${(performance.now() - seedStarted).toFixed(0)} ms`);
   console.log(`Seeded ${fixture.rows} rows × ${fixture.properties} properties in isolated ${fixture.schema}`);
   if (process.argv.includes('--seed-only') || process.argv.includes('--seed-check')) {
@@ -129,6 +131,10 @@ try {
           await fixture.clearImport(JSON.parse(body).databaseId);
           return reply({ ok: true });
         }
+        if (url.pathname === '/benchmark/verify-undo') {
+          const { databaseId, batchId, undoId } = JSON.parse(body);
+          return reply(await fixture.verifyImportUndo(databaseId, batchId, undoId));
+        }
         if (url.pathname === '/api/rpc' || url.pathname === '/benchmark/external') {
           const { calls } = JSON.parse(body);
           const results = [];
@@ -137,7 +143,10 @@ try {
             const started = performance.now();
             const log = { path: c.path, kind: c.kind, args: c.args };
             rpcLog.push(log);
-            results.push(await fixture.call(c.kind, c.path, c.args));
+            const result = await fixture.call(c.kind, c.path, c.args);
+            results.push(result);
+            if (c.path === 'databases:undo') log.undo = result.value;
+            if (result.phases) log.phases = result.phases;
             log.ms = performance.now() - started;
           }
           if (url.pathname === '/benchmark/external')
@@ -244,6 +253,7 @@ try {
         await painted(name, () => tab(view), 'click');
       // All query caches above are new for each iteration.
       await tab('Table');
+      const searchStart = rpcLog.length;
       await painted(
         'search',
         async () => {
@@ -253,6 +263,10 @@ try {
           await ready();
         },
         'input',
+      );
+      console.log(
+        'Search RPC:',
+        JSON.stringify(rpcLog.slice(searchStart).map(({ path, ms, phases }) => ({ path, ms, phases }))),
       );
       await measure('agent_query_500', async () => {
         const result = await fetch(`${origin}/benchmark/agent`).then((r) => r.json());
@@ -401,7 +415,7 @@ try {
       );
       await page.evaluate(() => window.benchmark.frame());
     }
-    // Actual CSV UI: parsing, mapping preview, batched transport, per-cell history,
+    // Actual CSV UI: parsing, mapping preview, batched transport, creation history,
     // optimistic/live patches and a visible progress update between batches.
     console.log('Board frame p95:', [...dragFrames].sort((a, b) => a - b)[Math.ceil(dragFrames.length * 0.95) - 1]);
     const imports = [];
@@ -422,16 +436,56 @@ try {
         timeout: 60000,
       });
       imports.push(performance.now() - started);
+      console.log(`CSV import ${i + 1}/${samples}: ${imports.at(-1).toFixed(0)} ms`);
+      const batchId = rpcLog
+        .slice(logStart)
+        .find((c) => c.path === 'databases:rowsAdd' && c.args.databaseId === databaseId)?.args.batchId;
+      if (!batchId) throw new Error('Import did not retain its batch ID');
+      await page.getByRole('button', { name: 'Close', exact: true }).click();
+      const undoStart = rpcLog.length;
+      await measure('csv_import_undo', async () => {
+        const button = page.getByRole('button', { name: 'Undo batch', exact: true });
+        await button.click();
+        try {
+          await button.waitFor({ state: 'hidden', timeout: 60000 });
+        } catch (error) {
+          console.log(
+            'Undo diagnostics:',
+            JSON.stringify({
+              calls: rpcLog.slice(undoStart).map(({ path, ms, phases, undo }) => ({ path, ms, phases, undo })),
+              toasts: await page.locator('[data-sonner-toast]').allTextContents(),
+            }),
+          );
+          await page.screenshot({ path: '/tmp/atlas-database-qa/undo-failure.png' });
+          throw error;
+        }
+        await page.evaluate(() => window.benchmark.frame());
+      });
+      const undoCalls = rpcLog.slice(undoStart).filter((c) => c.path === 'databases:undo');
+      const restored = undoCalls.reduce((n, c) => n + (c.undo?.restored ?? 0), 0);
+      const conflicts = undoCalls.reduce((n, c) => n + (c.undo?.conflicts ?? 0), 0);
+      if (restored !== 10000 || conflicts || undoCalls.at(-1)?.undo?.cursor) throw new Error('Import undo failed');
+      const verified = await fetch(`${origin}/benchmark/verify-undo`, {
+        method: 'POST',
+        body: JSON.stringify({ databaseId, batchId, undoId: undoCalls[0].args.undoId }),
+      }).then((r) => r.json());
+      if (verified.rowCount !== 0) throw new Error('Import undo verification failed');
+      console.log(
+        'Import undo:',
+        JSON.stringify({ restored, conflicts, calls: undoCalls.length, ms: timings.csv_import_undo.at(-1), verified }),
+      );
       await fresh();
       await fetch(`${origin}/benchmark/clear`, { method: 'POST', body: JSON.stringify({ databaseId }) });
-      console.log(`CSV import ${i + 1}/${samples}: ${imports.at(-1).toFixed(0)} ms`);
       console.log(
         'Import RPC:',
         JSON.stringify(
           Object.fromEntries(
             [...new Set(rpcLog.slice(logStart).map((c) => c.path))].map((name) => {
               const calls = rpcLog.slice(logStart).filter((c) => c.path === name);
-              return [name, { calls: calls.length, ms: Math.round(calls.reduce((sum, c) => sum + c.ms, 0)) }];
+              const phases = {};
+              for (const c of calls)
+                for (const [phase, ms] of Object.entries(c.phases ?? {})) phases[phase] = (phases[phase] ?? 0) + ms;
+              return [name, { calls: calls.length, ms: Math.round(calls.reduce((sum, c) => sum + c.ms, 0)), phases }];
             }),
           ),
         ),
@@ -501,6 +555,7 @@ try {
       external_edit: 1000,
       agent_query_500: 500,
       csv_import: 15000,
+      csv_import_undo: 15000,
       server_filtered_sorted_grouped: 100,
     };
     const metrics = Object.fromEntries(
@@ -530,6 +585,8 @@ try {
       rows: 10000,
       properties: 25,
       metrics,
+      rawTimings: timings,
+      searchPlan,
       table_scroll: {
         ...scroll,
         deltas: undefined,

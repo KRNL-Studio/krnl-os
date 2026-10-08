@@ -11,7 +11,7 @@ import { seedDatabase, benchmarkProperties, benchmarkValues, importProperties } 
 import { displayValue } from '../../shared/databases';
 import Papa from 'papaparse';
 
-export async function fixture() {
+export async function fixture(profile = false) {
   const url = process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres';
   if (!['127.0.0.1', 'localhost', '[::1]'].includes(new URL(url).hostname))
     throw new Error('Benchmarks require loopback test Postgres');
@@ -39,11 +39,17 @@ export async function fixture() {
   const path = (udfPath: string) => ({ component: '', udfPath });
   const call = async (kind: string, udfPath: string, args: any) => {
     const root = newRoot(identity);
+    const phases: Record<string, number> = {};
+    if (profile)
+      root.profile = (phase, ms) => {
+        phases[phase] = (phases[phase] ?? 0) + ms;
+      };
     const value =
       kind === 'query' ? await runQuery(root, path(udfPath), args) : await runMutation(root, path(udfPath), args);
     await Promise.allSettled(root.background);
     return {
       status: 'success',
+      ...(profile ? { phases } : {}),
       value: convexToJson(value),
       ...(kind === 'query' ? { deps: depsOf(root) } : { writes: writesOf(root) }),
     };
@@ -110,6 +116,19 @@ export async function fixture() {
         const result = await sql.unsafe(`explain (analyze, format json) ${compiled.text}`, compiled.values as never[]);
         return result[0]['QUERY PLAN'][0]['Execution Time'] as number;
       },
+      explainSearch: async () => {
+        const compiled = compileDatabaseView(
+          seeded.databaseId,
+          benchmarkProperties,
+          { search: 'Lead', nested: true },
+          `${schema}.documents`,
+        );
+        const result = await sql.unsafe(
+          `explain (analyze, buffers, format json) ${compiled.text}`,
+          compiled.values as never[],
+        );
+        return result[0]['QUERY PLAN'][0];
+      },
       agentQuery: () =>
         agent('db_query', {
           database: seeded.databaseId,
@@ -124,6 +143,22 @@ export async function fixture() {
         await sql`delete from ${sql(schema)}.documents where doc->>'databaseId' = ${databaseId}`;
         await sql`delete from ${sql(schema)}.documents where tbl = 'databases' and id = ${databaseId}`;
         await sql.unsafe(`vacuum (analyze) ${schema}.documents`);
+      },
+      verifyImportUndo: async (databaseId: string, batchId: string, undoId: string) => {
+        const database = (await call('query', 'databases:get', { databaseId })).value as any;
+        const counts =
+          await sql`select count(*) filter (where doc->'archived' = 'false'::jsonb)::int as active, count(*)::int as total from ${sql(schema)}.documents where tbl = 'databaseRows' and doc->>'databaseId' = ${databaseId}`;
+        const history =
+          await sql`select count(*)::int as total, count(*) filter (where doc->>'kind' = 'created' and doc->>'undoneBy' = ${undoId})::int as undone from ${sql(schema)}.documents where tbl = 'databaseChanges' and doc->>'databaseId' = ${databaseId} and doc->>'batchId' = ${batchId}`;
+        if (
+          database.database.rowCount !== 0 ||
+          counts[0].active !== 0 ||
+          counts[0].total !== 10000 ||
+          history[0].total !== 10000 ||
+          history[0].undone !== 10000
+        )
+          throw new Error('10k import undo lost rows, history, counts or conflict correctness');
+        return { rows: counts[0], history: history[0], rowCount: database.database.rowCount };
       },
       close: async (keep = false) => {
         try {

@@ -73,6 +73,9 @@ test('public forms start off, expose only questions, create attributed rows with
       (c) => c.author === 'Form: Contact us',
     ),
   ).toBe(true);
+  expect((await owner.query(api.databases.history, { databaseId, rowId: row._id as never })).page).toMatchObject([
+    { kind: 'created', propertyId: '__created' },
+  ]);
   expect((await owner.query(api.inbox.list, { workspaceId: row.workspaceId as never }))[0].n.title).toBe(
     'New response to Contact us',
   );

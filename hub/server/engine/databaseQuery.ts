@@ -64,9 +64,13 @@ export function compileDatabaseView(
         : leaf.value;
     return `${e} ${ops[leaf.op]} ${p.add(value === null ? null : JSON.stringify(value))}::text::jsonb`;
   };
+  const search = request.search && tsQuery(request.search);
+  // The scoped vector already enforces database membership. A redundant scalar
+  // scope predicate can make the planner scan the order index and rebuild every
+  // matching row's vector instead of using the existing scoped GIN index.
   const where = [
     `tbl = 'databaseRows'`,
-    `doc->>'databaseId' = ${p.add(databaseId)}`,
+    ...(!search ? [`doc->>'databaseId' = ${p.add(databaseId)}`] : []),
     `doc->'archived' = 'false'::jsonb`,
   ];
   if (request.filters) where.push(predicate(request.filters));
@@ -87,7 +91,6 @@ export function compileDatabaseView(
       `left(${value}->>'start', 10) <= ${p.add(range.end)}::text and left(coalesce(${end}, ${value}->>'start'), 10) >= ${p.add(range.start)}::text`,
     );
   }
-  const search = request.search && tsQuery(request.search);
   if (search)
     where.push(
       `${databaseSearchExpr()} @@ (to_tsquery('simple', ${p.add(search)}) && ${p.add(`'~database:${databaseId.replace(/'/g, "''")}'`)}::tsquery)`,
@@ -115,7 +118,7 @@ export function compileDatabaseView(
   });
   if (request.nested)
     sorts.push({
-      e: "translate(coalesce(doc->'hierarchyOrder', jsonb_build_array((doc->>'order')::double precision))::text, '[]', '{}')::double precision[]",
+      e: "case when doc->'hierarchyOrder' is null then array[(doc->>'order')::double precision] else translate((doc->'hierarchyOrder')::text, '[]', '{}')::double precision[] end",
       direction: 'asc',
       type: 'double precision[]',
     });
@@ -194,9 +197,10 @@ export function compileDatabaseView(
     .map((s, i) => `page.sort_${i}${s.type === 'text' ? ' collate "C"' : ''} ${s.direction} nulls first`)
     .join(', ');
   // Spool only metadata and native typed keys. Build cursor JSON and join row bodies after the limit.
-  const source = request.nested
-    ? `(select child.tbl, child.id, child.doc, coalesce(root.doc, child.doc) as root_doc from ${documents} child left join ${documents} root on root.tbl = 'databaseRows' and root.id = child.doc->'ancestors'->>0 where child.tbl = 'databaseRows') nested`
-    : documents;
+  const source =
+    request.nested && request.sorts?.length
+      ? `(select child.tbl, child.id, child.doc, coalesce(root.doc, child.doc) as root_doc from ${documents} child left join ${documents} root on root.tbl = 'databaseRows' and root.id = child.doc->'ancestors'->>0 where child.tbl = 'databaseRows') nested`
+      : documents;
   const text = `with filtered as materialized (
     select ${['id', ...projected, ...sortColumns.map((s) => `${s.raw} as ${s.alias}`)].join(', ')} from ${source} where ${where.join(' and ')}
   ), page as materialized (

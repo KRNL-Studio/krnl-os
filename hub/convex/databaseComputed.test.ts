@@ -349,3 +349,93 @@ test('computed values are removed after the final SQL view reference and convers
   });
   expect((await owner.query(api.databases.row, { databaseId, rowId }))!.values.text).toBe(6);
 });
+
+test('batched inserts materialize formulas and key upserts refresh foreign rollups through plain targets', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Batch computed');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Batch computed' });
+  const target = await owner.mutation(api.databases.create, {
+    workspaceId,
+    name: 'Plain targets',
+    properties: [
+      { id: 'title', name: 'Name', type: 'title' },
+      { id: 'amount', name: 'Amount', type: 'number' },
+    ],
+  });
+  const added = await owner.mutation(api.databases.rowsAdd, {
+    databaseId: target,
+    rows: [{ title: 'Existing', amount: 2 }],
+  });
+  const source = await owner.mutation(api.databases.create, {
+    workspaceId,
+    name: 'Rollups',
+    properties: [
+      { id: 'title', name: 'Name', type: 'title' },
+      { id: 'rel', name: 'Targets', type: 'relation', settings: { relation: { databaseId: target, twoWay: false } } },
+      {
+        id: 'total',
+        name: 'Total',
+        type: 'rollup',
+        settings: { rollup: { relationId: 'rel', propertyId: 'amount', operation: 'sum' } },
+      },
+    ],
+  });
+  const linked = await owner.mutation(api.databases.rowsAdd, {
+    databaseId: source,
+    rows: [{ title: 'Linked', rel: added.ids }],
+  });
+  await owner.mutation(api.databases.saveView, {
+    databaseId: source,
+    name: 'Totals',
+    type: 'table',
+    config: { sorts: [{ propertyId: 'total', direction: 'desc' }] },
+  });
+  const upsert = await owner.mutation(api.databases.rowsAdd, {
+    databaseId: target,
+    keyProperty: 'title',
+    rows: [
+      { title: 'Existing', amount: 7 },
+      { title: 'Fresh', amount: 3 },
+    ],
+  });
+  expect(upsert.added).toBe(1);
+  expect(upsert.updated).toBe(1);
+  expect(await t.run(async (ctx) => (await ctx.db.get('databaseRows', linked.ids[0]))!.values.total)).toBe(7);
+  await owner.mutation(api.databases.undo, { databaseId: target, batchId: upsert.batchId, undoId: 'undo-key-upsert' });
+  expect(await t.run(async (ctx) => (await ctx.db.get('databaseRows', linked.ids[0]))!.values.total)).toBe(2);
+
+  const formulas = await owner.mutation(api.databases.create, {
+    workspaceId,
+    name: 'Local formulas',
+    properties: [
+      { id: 'title', name: 'Name', type: 'title' },
+      { id: 'amount', name: 'Amount', type: 'number' },
+      {
+        id: 'double',
+        name: 'Double',
+        type: 'formula',
+        settings: { formula: { expression: 'prop("Amount") * 2', resultType: 'number' } },
+      },
+    ],
+  });
+  await owner.mutation(api.databases.saveView, {
+    databaseId: formulas,
+    name: 'Doubles',
+    type: 'table',
+    config: { sorts: [{ propertyId: 'double', direction: 'desc' }] },
+  });
+  const imported = await owner.mutation(api.databases.rowsAdd, {
+    databaseId: formulas,
+    rows: Array.from({ length: 500 }, (_, i) => ({ title: `Formula ${i}`, amount: i })),
+  });
+  expect(await t.run(async (ctx) => (await ctx.db.get('databaseRows', imported.ids[499]))!.values.double)).toBe(998);
+  const page = await owner.query(api.databases.view, {
+    databaseId: formulas,
+    request: {
+      filters: { propertyId: 'double', op: 'gte', value: 996 },
+      sorts: [{ propertyId: 'double', direction: 'desc' }],
+    },
+  });
+  expect(page.total).toBe(2);
+  expect(page.rows.map((r: any) => r.values.double)).toEqual([998, 996]);
+});
