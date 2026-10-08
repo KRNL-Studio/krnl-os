@@ -167,7 +167,7 @@ async function scopesOf(e: Exec, t: TableInfo, doc: Record<string, any>): Promis
 
 async function noteDocRead(e: Exec, t: TableInfo, doc: Record<string, any>) {
   if (silent(t)) return;
-  if (t.key === 'databaseRows') return addTo(e.root.reads, `id:${doc._id}`, t.key);
+  if (t.key === 'databaseRows' || t.key === 'databases') return addTo(e.root.reads, `id:${doc._id}`, t.key);
   const scopes = await scopesOf(e, t, doc);
   addTo(e.root.reads, scopes[0] ?? 'global', t.key);
 }
@@ -206,6 +206,7 @@ async function noteWrite(e: Exec, t: TableInfo, ...docs: (Record<string, any> | 
   if (t.key === 'databases' && docs.length > 1 && ['properties', 'name', 'description', 'archived', 'projectId', 'folderId'].some((key) => JSON.stringify(docs[0]?.[key]) !== JSON.stringify(docs[1]?.[key]))) addTo(e.writes, `id:${docs[1]?._id}`, 'databaseSchema');
   for (const d of docs) {
     if (!d) continue;
+    if (t.key === 'databases') addTo(e.writes, `id:${d._id}`, t.key);
     if (t.key === 'databaseRows') { addTo(e.writes, `id:${d.databaseId}`, `databaseRow:${d._id}`); addTo(e.writes, `id:${d._id}`, 'databaseRows'); }
     for (const s of await scopesOf(e, t, d)) addTo(e.writes, s, t.key);
     // Every row a read could be pinned to through this document (see pinnable).
@@ -225,6 +226,7 @@ export async function databaseView(databaseId: string, properties: Property[], r
   const keys = result.rows[result.rows.length - 1]?.__keys;
   result.cursor = more ? Buffer.from(JSON.stringify({ fingerprint: query.fingerprint, keys })).toString('base64url') : null;
   for (const row of result.rows) delete row.__keys;
+  result.fingerprint = query.fingerprint;
   return result;
 }
 
@@ -246,6 +248,22 @@ async function defaultNotify(tx: Tx, topic: string, tables: string[]) {
   await tx.unsafe(`select atlas_private.announce($1::text::jsonb, $2)`, [JSON.stringify({ tables }), topic]);
 }
 
+/** Scoped batch lookup after the app has checked the database ACL and validated keys. */
+export async function databaseRowsFor(databaseId: string, properties: Property[], selector: { rowIds?: string[]; keyProperty?: string; keyValues?: unknown[] }) {
+  const e = current();
+  const values: any[] = [databaseId];
+  let selection: string;
+  if (selector.rowIds && selector.rowIds.length <= 500) { values.push(selector.rowIds); selection = 'id = any($2::text[])'; }
+  else if (selector.keyProperty && properties.some((p) => p.id === selector.keyProperty) && selector.keyValues && selector.keyValues.length <= 500) {
+    values.push(selector.keyProperty, JSON.stringify(selector.keyValues));
+    selection = `(doc->'values'->$2::text) = any(select value from jsonb_array_elements($3::text::jsonb))`;
+  } else throw new Error('Invalid row lookup');
+  addTo(e.root.reads, `id:${databaseId}`, 'databaseRows');
+  const rows = await dbOf(e).unsafe(`select id, creation_time, doc from ${D()} where tbl = 'databaseRows' and doc->>'databaseId' = $1 and doc->'archived' = 'false'::jsonb and ${selection} limit 1001`, values);
+  if (rows.length > 1000) throw new Error('Key matches too many rows');
+  return rows.map((r) => ({ ...r.doc, _id: r.id, _creationTime: Number(r.creation_time) }));
+}
+
 /** Bounded engine batches, used after app ACL checks and schema/value validation. */
 export async function insertDocuments(table: string, documents: Record<string, any>[]) {
   const e = current();
@@ -257,7 +275,7 @@ export async function insertDocuments(table: string, documents: Record<string, a
     check(t, fields);
     const id = typeof document._id === 'string' ? document._id : newId(t.number);
     tableOfId(e, id, table);
-    return { id, tbl: t.key, creation_time: creationTime(), doc: convexToJson(fields) };
+    return { id, tbl: t.key, creation_time: typeof document._creationTime === 'number' ? document._creationTime : creationTime(), doc: convexToJson(fields) };
   });
   for (let start = 0; start < rows.length; start += 2000)
     await tx.unsafe(

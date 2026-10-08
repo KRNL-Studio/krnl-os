@@ -22,7 +22,15 @@ import {
   type ViewConfig,
   type ViewRequest,
 } from '../shared/databases';
-import { databaseView, finishPropertyConversion, insertDocuments, replaceDocuments } from '../server/engine/runtime';
+import {
+  databaseRowsFor,
+  databaseView,
+  finishPropertyConversion,
+  insertDocuments,
+  replaceDocuments,
+} from '../server/engine/runtime';
+
+import { newId } from '../server/engine/ids';
 
 type Ctx = QueryCtx | MutationCtx;
 export async function databaseFor(ctx: Ctx, me: Doc<'members'>, id: Id<'databases'>, need: Level = 'view') {
@@ -291,64 +299,106 @@ export async function addFor(
   keyProperty?: string,
   batchId: string = crypto.randomUUID(),
 ) {
-  let database = await databaseFor(ctx, me, databaseId, 'edit');
+  const database = await databaseFor(ctx, me, databaseId, 'edit');
   if (database.conversion) fail('conflict', 'A property is being converted. Try again when it finishes.');
-  if (!Array.isArray(rows) || rows.length < 1 || rows.length > 500) fail('bad_request', 'Add 1–500 rows at a time');
-  const key = keyProperty && database.properties.find((p) => p.id === keyProperty);
+  if (!Array.isArray(rows) || rows.length < 1 || rows.length > 500 || batchId.length > 200)
+    fail('bad_request', 'Add 1–500 rows');
+  const key = database.properties.find((p) => p.id === keyProperty);
   if (keyProperty && (!key || automatic(key.type) || ['files', 'person', 'multi_select'].includes(key.type)))
     fail('bad_request', 'Invalid key property');
-  let added = 0;
-  const ids: Id<'databaseRows'>[] = [];
-  for (const input of rows) {
-    const values = validateValues(database.properties, input);
-    await references(ctx, me, database.properties, values);
-    if (keyProperty && values[keyProperty] == null) fail('bad_request', 'Every row needs a key');
-    const matches = keyProperty
-      ? await databaseView(databaseId, database.properties, {
-          filters: { propertyId: keyProperty, op: 'equals', value: values[keyProperty] },
-          limit: 2,
-        })
-      : null;
-    if (matches && matches.total > 1) fail('conflict', 'Key matches several rows');
-    if (matches?.rows[0]) {
-      ids.push(await updateFor(ctx, me, database, matches.rows[0]._id as Id<'databaseRows'>, values, batchId));
-      continue;
-    }
-    if (database.rowCount + added >= 50_000) fail('bad_request', 'Database row limit reached');
-    const title = database.properties.find((p) => p.type === 'title')!;
-    values[title.id] ??= 'Untitled';
-    validateCell(title, values[title.id]);
-    const now = Date.now();
-    const sequence = database.nextSequence + added;
-    const full = automaticValues(
-      database,
-      { createdBy: me._id, editedBy: me._id, editedAt: now, _creationTime: now, sequence },
-      values,
-    );
-    const rowId = await ctx.db.insert('databaseRows', {
-      workspaceId: me.workspaceId,
-      databaseId,
-      values: full,
-      order: sequence * 1024,
-      createdBy: me._id,
-      editedBy: me._id,
-      editedAt: now,
-      sequence,
-      archived: false,
-      searchText: searchText(database.properties, full),
-    });
-    await change(ctx, me, databaseId, rowId, '__created', null, true, batchId);
-    for (const [id, after] of Object.entries(values))
-      await change(ctx, me, databaseId, rowId, id, null, after, batchId);
-    ids.push(rowId);
-    added++;
+  const inputs = rows.map((input) => validateValues(database.properties, input));
+  if (keyProperty && inputs.some((input) => input[keyProperty] == null)) fail('bad_request', 'Every row needs a key');
+  const found = keyProperty
+    ? ((await databaseRowsFor(databaseId, database.properties, {
+        keyProperty,
+        keyValues: inputs.map((v) => v[keyProperty]),
+      })) as Doc<'databaseRows'>[])
+    : [];
+  const byKey = new Map<string, Doc<'databaseRows'>>();
+  for (const row of found) {
+    const k = stableSerialize(row.values[keyProperty!]);
+    if (byKey.has(k)) fail('conflict', 'Key matches several rows');
+    byKey.set(k, row);
   }
-  database = (await ctx.db.get('databases', databaseId))!;
+  const title = database.properties.find((p) => p.type === 'title')!;
+  const staged = new Map<Id<'databaseRows'>, Doc<'databaseRows'>>();
+  const fresh = new Set<Id<'databaseRows'>>();
+  const changes: Record<string, unknown>[] = [];
+  const ids: Id<'databaseRows'>[] = [];
+  const now = Date.now();
+  for (const [i, input] of inputs.entries()) {
+    const k = keyProperty ? stableSerialize(input[keyProperty]) : '';
+    const existing = keyProperty ? byKey.get(k) : undefined;
+    let row: Doc<'databaseRows'>;
+    if (existing) row = staged.get(existing._id) ?? existing;
+    else {
+      if (database.rowCount + fresh.size >= 50_000) fail('bad_request', 'Database row limit reached');
+      input[title.id] ??= 'Untitled';
+      validateCell(title, input[title.id]);
+      const sequence = database.nextSequence + fresh.size;
+      row = {
+        _id: newId(10111) as Id<'databaseRows'>,
+        _creationTime: now + i / 1000,
+        workspaceId: me.workspaceId,
+        databaseId,
+        values: {},
+        order: sequence * 1024,
+        sequence,
+        createdBy: me._id,
+        editedBy: me._id,
+        editedAt: now,
+        archived: false,
+        searchText: '',
+      };
+      fresh.add(row._id);
+      changes.push({
+        workspaceId: me.workspaceId,
+        databaseId,
+        rowId: row._id,
+        propertyId: '__created',
+        before: null,
+        after: true,
+        by: me._id,
+        at: now,
+        batchId,
+      });
+    }
+    await references(ctx, me, database.properties, input, row.pageId);
+    for (const [id, after] of Object.entries(input))
+      if (stableSerialize(row.values[id] ?? null) !== stableSerialize(after))
+        changes.push({
+          workspaceId: me.workspaceId,
+          databaseId,
+          rowId: row._id,
+          propertyId: id,
+          before: row.values[id] ?? null,
+          after,
+          by: me._id,
+          at: now,
+          batchId,
+        });
+    const full = automaticValues(database, { ...row, editedBy: me._id, editedAt: now }, { ...row.values, ...input });
+    row = { ...row, values: full, editedBy: me._id, editedAt: now, searchText: searchText(database.properties, full) };
+    staged.set(row._id, row);
+    if (keyProperty) byKey.set(k, row);
+    if (row.pageId && input[title.id] !== undefined)
+      await ctx.db.patch('docs', row.pageId, { title: displayValue(full[title.id]) });
+    ids.push(row._id);
+  }
+  await insertDocuments(
+    'databaseRows',
+    [...staged.values()].filter((r) => fresh.has(r._id)),
+  );
+  await replaceDocuments(
+    'databaseRows',
+    [...staged.values()].filter((r) => !fresh.has(r._id)),
+  );
+  await insertDocuments('databaseChanges', changes);
   await ctx.db.patch('databases', databaseId, {
-    rowCount: database.rowCount + added,
-    nextSequence: database.nextSequence + added,
+    rowCount: database.rowCount + fresh.size,
+    nextSequence: database.nextSequence + fresh.size,
   });
-  return { ids, batchId, added, updated: rows.length - added };
+  return { ids, batchId, added: fresh.size, updated: rows.length - fresh.size };
 }
 export const rowsAdd = mutation({
   args: {

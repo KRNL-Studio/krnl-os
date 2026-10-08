@@ -16,23 +16,59 @@ export function bounds(a: Coordinate, b: Coordinate) {
     right: Math.max(a.column, b.column),
   };
 }
-export function copyRange(rows: (DatabaseRow | undefined)[], properties: Property[], a: Coordinate, b: Coordinate) {
+export function copyRange(
+  rows: (DatabaseRow | undefined)[],
+  properties: Property[],
+  a: Coordinate,
+  b: Coordinate,
+  members: { id: string; name: string }[] = [],
+) {
   const selection = bounds(a, b);
   const cells: string[][] = [];
   for (let r = selection.top; r <= selection.bottom; r++)
     cells.push(
-      properties.slice(selection.left, selection.right + 1).map((p) => displayValue(rows[r]?.values[p.id], p)),
+      properties
+        .slice(selection.left, selection.right + 1)
+        .map((p) =>
+          ['person', 'created_by', 'edited_by'].includes(p.type)
+            ? (Array.isArray(rows[r]?.values[p.id])
+                ? (rows[r]!.values[p.id] as string[])
+                : typeof rows[r]?.values[p.id] === 'string'
+                  ? [rows[r]!.values[p.id] as string]
+                  : []
+              )
+                .map((id) => members.find((m) => m.id === id)?.name ?? id)
+                .join(', ')
+            : displayValue(rows[r]?.values[p.id], p),
+        ),
     );
   return Papa.unparse(cells, { delimiter: '\t', newline: '\n', escapeFormulae: true });
 }
-export function pasteRange(text: string, properties: Property[], column: number): Values[] {
+export function pasteRange(
+  text: string,
+  properties: Property[],
+  column: number,
+  members: { id: string; name: string }[] = [],
+): Values[] {
   const parsed = Papa.parse<string[]>(text, { delimiter: '\t', skipEmptyLines: 'greedy' });
   if (parsed.errors.length) throw new Error('Could not read the pasted range');
   return parsed.data.map((row) =>
     Object.fromEntries(
       row.flatMap((text, i) => {
         const p = properties[column + i];
-        return p && !automatic(p.type) ? [[p.id, parseCell(text, p)]] : [];
+        if (!p || automatic(p.type)) return [];
+        const value = parseCell(text, p);
+        return [
+          [
+            p.id,
+            p.type === 'person' && Array.isArray(value)
+              ? value.map(
+                  (name) =>
+                    members.find((m) => m.id === name || m.name.toLowerCase() === name.toLowerCase())?.id ?? name,
+                )
+              : value,
+          ],
+        ];
       }),
     ),
   );

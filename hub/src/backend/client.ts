@@ -5,7 +5,14 @@
 // Realtime topics and tables it read; the client listens on those topics and re-runs
 // the query only when a write lands on one of its tables. A mutation's answer lists
 // the topics it wrote, so the writer's own queries refresh without waiting.
-import { compareKeys, cursorKeys, rowKeys, type ViewRequest, type ViewResult } from '../../shared/databases';
+import {
+  compareKeys,
+  cursorKeys,
+  encodeCursor,
+  rowKeys,
+  type ViewRequest,
+  type ViewResult,
+} from '../../shared/databases';
 import { REALTIME_SUBSCRIBE_STATES, RealtimeClient, type RealtimeChannel } from '@supabase/realtime-js';
 import { getFunctionName } from 'convex/server';
 import { ConvexError, convexToJson, jsonToConvex, type Value } from 'convex/values';
@@ -330,6 +337,15 @@ export class ConvexReactClient {
         databaseEntries.push(e);
         continue;
       }
+      // Metadata refresh resets the page window after a schema change. Old cursors
+      // may have a different type, so retire them without fetching against the new schema.
+      if (
+        e.name === 'databases:view' &&
+        writes.some((w) => w.tables?.includes('databaseSchema') && e.deps.some((d) => d.topic === w.topic))
+      ) {
+        e.stale = true;
+        continue;
+      }
       // Navigation keeps queries cached briefly. Writes must invalidate those
       // too, so subscribing again fetches the current value.
       e.stale = true;
@@ -390,6 +406,10 @@ export class ConvexReactClient {
             const patched = {
               ...value,
               rows: rows.slice(0, pageRequest.limit ?? 100),
+              cursor:
+                rows.length > (pageRequest.limit ?? 100) && delta.fingerprint
+                  ? encodeCursor(delta.fingerprint, rowKeys(rows[(pageRequest.limit ?? 100) - 1], request))
+                  : value.cursor,
               total: delta.total,
               groups: delta.groups,
               aggregates: delta.aggregates,

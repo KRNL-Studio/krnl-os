@@ -10,3 +10,11 @@ test('quoted Sheets ranges preserve tabs/newlines, numbers, selection direction 
   expect(pasteRange(text, properties, 0)).toEqual(values);
   expect(() => pasteRange('Bad\tno number', properties, 0)).toThrow('number');
 });
+
+test('person values copy names and pasted names resolve to workspace member IDs', () => {
+  const properties: Property[] = [{ id: 'person', name: 'Owner', type: 'person' }];
+  const members = [{ id: 'member-1', name: 'Rohit' }];
+  const row = { values: { person: ['member-1'] } } as DatabaseRow;
+  expect(copyRange([row], properties, { row: 0, column: 0 }, { row: 0, column: 0 }, members)).toBe('Rohit');
+  expect(pasteRange('Rohit', properties, 0, members)).toEqual([{ person: ['member-1'] }]);
+});

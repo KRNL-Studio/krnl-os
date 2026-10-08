@@ -45,6 +45,17 @@ Worktree: `atlas-databases`. Local tests use Postgres on `127.0.0.1:54329`. No p
 - Validation: full tests pass (47 files, 404 passed, 5 existing environment skips); lint passes (0 errors, baseline 37 warnings); build passes.
 - Commit pending: `feat(databases): add row pages comments attachments and history`. Git metadata remains read-only; milestone snapshot saved.
 
+## Milestone 5 — CSV import/export and paste-to-add
+
+- Added CSV file/drop import with type inference, editable mapping/new columns, sample preview, key-column upsert, 500-row batches, progress, and retry from the last completed batch. Imports share one undo batch; completed batches are retained if a later batch fails.
+- Batched row and history inserts and scoped key lookups replace per-cell insert loops. Repeated keys within a batch merge into one row; invalid batches roll back atomically. Existing row pages retain their canonical titles on upsert.
+- Added CSV export of the current view/visible columns (including member names and spreadsheet formula escaping), and a paged JSON archive containing schema, views, active/archived rows, exact rich page bodies, comments, and private attachment records. Nested records continue through separate bounded pages when needed.
+- Paste fills existing rows beyond the currently loaded page before adding rows at the end, uses bounded temporary pages, resolves member names, and skips collapsed groups. Tab wraps between rows; Enter works for option and checkbox editors.
+- Live imports now retain usable keyset cursors after the first 100 rows, and edits to another database do not refetch the open view. Schema changes retire old page windows without querying incompatible cursors.
+- Validation: full tests pass (49 files, 410 passed, 5 existing environment skips); CSV, upsert/rollback, rich archive, live import/paging and clipboard tests pass; lint passes (0 errors, baseline 37 warnings); build passes.
+- Commit pending: `feat(databases): add CSV import export and paged range paste`. Git metadata remains read-only; snapshot saved. The 10,000-row end-to-end import timing is measured in milestone 7.
+- Default: batch undo changes row values/archival; column definitions added during import remain available.
+
 ## Questions
 
 - **Resolved validation interruption (milestone 2):** local `atlas-test-pg` entered recovery mode while the UI was being built. The targeted backend tests failed to connect at 21:28 IST. Docker logs show active recovery/fsync progress; recovery finished at 21:33:54 IST without a restart. Targeted tests now pass. Added per-test disposal of the harness’s own schemas to avoid further fixture accumulation.

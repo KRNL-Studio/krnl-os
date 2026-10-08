@@ -26,7 +26,7 @@ type Props = {
   hasMore: boolean;
   loadMore: () => void;
   edit: (row: DatabaseRow, values: Values) => void;
-  paste: (start: number, values: Values[]) => void;
+  paste: (rows: DatabaseRow[], start: number, values: Values[], excludedGroups: Set<string>) => void;
   open: (row: DatabaseRow) => void;
   configure: (config: ViewConfig) => void;
   upload?: (row: DatabaseRow, property: Property, files: File[]) => void;
@@ -161,13 +161,26 @@ export function TableGrid({
           if (event.key === 'ArrowDown') next.row++;
           else if (event.key === 'ArrowUp') next.row--;
           else if (event.key === 'ArrowLeft') next.column--;
-          else if (event.key === 'ArrowRight' || event.key === 'Tab')
+          else if (event.key === 'ArrowRight' || event.key === 'Tab') {
             next.column += event.shiftKey && event.key === 'Tab' ? -1 : 1;
-          else if (event.key === 'Home') next.column = 0;
+            if (event.key === 'Tab' && next.column >= properties.length) {
+              next.column = 0;
+              next.row++;
+            } else if (event.key === 'Tab' && next.column < 0) {
+              next.column = properties.length - 1;
+              next.row--;
+            }
+          } else if (event.key === 'Home') next.column = 0;
           else if (event.key === 'End') next.column = properties.length - 1;
           else if (event.key === 'Enter' && rows[end.row]) {
             event.preventDefault();
-            scroll.current?.querySelector<HTMLElement>(`[data-cell="${end.row}:${end.column}"] .db-cell-edit`)?.click();
+            if (!editable || event.ctrlKey || event.metaKey) open(rows[end.row]);
+            else
+              scroll.current
+                ?.querySelector<HTMLElement>(
+                  `[data-cell="${end.row}:${end.column}"] .db-cell-edit, [data-cell="${end.row}:${end.column}"] button[aria-label], [data-cell="${end.row}:${end.column}"] input[type="checkbox"]`,
+                )
+                ?.click();
             return;
           } else return;
           event.preventDefault();
@@ -176,7 +189,7 @@ export function TableGrid({
         onCopy={(event) => {
           if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) return;
           event.preventDefault();
-          event.clipboardData.setData('text/plain', copyRange(rows, properties, anchor, end));
+          event.clipboardData.setData('text/plain', copyRange(rows, properties, anchor, end, members));
         }}
         onPaste={(event) => {
           if (!editable || event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement)
@@ -184,8 +197,10 @@ export function TableGrid({
           event.preventDefault();
           try {
             paste(
-              inputRows.findIndex((r) => r._id === rows[range.top]?._id),
-              pasteRange(event.clipboardData.getData('text/plain'), properties, range.left),
+              rows,
+              range.top,
+              pasteRange(event.clipboardData.getData('text/plain'), properties, range.left, members),
+              collapsed,
             );
           } catch (e) {
             toast.error((e as Error).message);

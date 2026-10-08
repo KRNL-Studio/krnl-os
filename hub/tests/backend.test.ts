@@ -211,3 +211,20 @@ test('database edits patch only the announced row, including filter membership a
   expect(requests.filter((p) => p === name)).toHaveLength(queriesBefore);
   off(); await client.close();
 });
+
+test('live imports preserve paging without refetching views or waking a different database', async () => {
+  const { owner, workspaceId, client, requests } = await world();
+  const a = await owner.mutation(api.databases.create, { workspaceId, name: 'A' });
+  const b = await owner.mutation(api.databases.create, { workspaceId, name: 'B' });
+  const args = { databaseId: a, request: {} }; const name = nameOf(api.databases.view);
+  const off = client.subscribe(name, args, () => {}); const current = () => client.current(name, args).value;
+  await expect.poll(() => current()?.rows.length).toBe(0);
+  const before = requests.filter((p) => p === name).length;
+  await client.mutation(api.databases.rowsAdd, { databaseId: b, rows: [{ title: 'Unrelated' }] });
+  expect(requests.filter((p) => p === name)).toHaveLength(before);
+  await client.mutation(api.databases.rowsAdd, { databaseId: a, rows: Array.from({ length: 101 }, (_, i) => ({ title: `Lead ${i}` })) });
+  expect(current().rows).toHaveLength(100); expect(current().cursor).toBeTruthy();
+  const next = await client.query(api.databases.view, { databaseId: a, request: { cursor: current().cursor } });
+  expect(next.rows).toHaveLength(1); expect(next.rows[0].values.title).toBe('Lead 100');
+  off(); await client.close();
+});

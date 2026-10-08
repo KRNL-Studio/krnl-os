@@ -91,6 +91,7 @@ export type DatabaseRow = {
   searchText: string;
 };
 export type ViewResult = {
+  fingerprint?: string;
   rows: DatabaseRow[];
   cursor: string | null;
   total: number;
@@ -121,11 +122,16 @@ export function displayValue(value: CellValue | undefined, property?: Property):
 export function parseCell(text: string, property: Property): CellValue {
   if (!text.trim()) return property.type === 'title' ? 'Untitled' : null;
   if (property.type === 'number') {
-    const value = Number(text.replace(/[₹$,%\s]/g, ''));
+    const cleaned = text.replace(/[₹$,%\s]/g, '');
+    if (!cleaned) throw new Error(`${property.name} needs a number`);
+    const value = Number(cleaned);
     if (!Number.isFinite(value)) throw new Error(`${property.name} needs a number`);
     return text.includes('%') ? value / 100 : value;
   }
-  if (property.type === 'checkbox') return /^(true|yes|1|checked)$/i.test(text);
+  if (property.type === 'checkbox') {
+    if (!/^(true|false|yes|no|1|0|checked|unchecked)$/i.test(text)) throw new Error(`${property.name} needs Yes or No`);
+    return /^(true|yes|1|checked)$/i.test(text);
+  }
   if (property.type === 'date') {
     const [start, end] = text.split(/\s*→\s*/);
     return { start, ...(end ? { end } : {}) };
@@ -146,16 +152,48 @@ export function rowKeys(row: DatabaseRow, request: ViewRequest): CellValue[] {
     : [row.order];
   return [...values, row._id];
 }
+function compareCell(a: CellValue, b: CellValue): number {
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length !== b.length) return a.length - b.length;
+    for (let i = 0; i < a.length; i++) {
+      const c = compareCell(a[i], b[i]);
+      if (c) return c;
+    }
+    return 0;
+  }
+  if (typeof a === 'string' && typeof b === 'string') {
+    let i = 0;
+    let j = 0;
+    while (i < a.length && j < b.length) {
+      const left = a.codePointAt(i)!;
+      const right = b.codePointAt(j)!;
+      if (left !== right) return left - right;
+      i += left > 65535 ? 2 : 1;
+      j += right > 65535 ? 2 : 1;
+    }
+    return a.length - b.length;
+  }
+  if (typeof a === 'number' && typeof b === 'number') return a - b;
+  if (typeof a === 'boolean' && typeof b === 'boolean') return Number(a) - Number(b);
+  const left = stableSerialize(a);
+  const right = stableSerialize(b);
+  return left < right ? -1 : left > right ? 1 : 0;
+}
 export function compareKeys(a: CellValue[], b: CellValue[], request: ViewRequest): number {
   for (let i = 0; i < a.length; i++) {
     if (a[i] === b[i]) continue;
     if (a[i] == null || b[i] == null) return a[i] == null ? -1 : 1;
-    const left = typeof a[i] === 'object' ? JSON.stringify(a[i]) : a[i]!;
-    const right = typeof b[i] === 'object' ? JSON.stringify(b[i]) : b[i]!;
-    const c = left < right ? -1 : left > right ? 1 : 0;
+    const c = compareCell(a[i], b[i]);
     if (c) return request.sorts?.[i]?.direction === 'desc' ? -c : c;
   }
   return 0;
+}
+export function encodeCursor(fingerprint: string, keys: CellValue[]): string {
+  const bytes = new TextEncoder().encode(JSON.stringify({ fingerprint, keys }));
+  return btoa(Array.from(bytes, (byte) => String.fromCharCode(byte)).join(''))
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '');
 }
 export function cursorKeys(cursor: string): CellValue[] {
   const bytes = Uint8Array.from(atob(cursor.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));

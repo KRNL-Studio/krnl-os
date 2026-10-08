@@ -1,5 +1,5 @@
 import { lazy, Suspense, useMemo, useState } from 'react';
-import { useMutation, useQuery } from 'convex/react';
+import { useConvex, useMutation, useQuery } from 'convex/react';
 import { useParams } from 'react-router';
 import { toast } from 'sonner';
 import { useAuth } from '@workos-inc/authkit-react';
@@ -13,6 +13,7 @@ import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '
 import { errorText } from '@/lib/errors';
 import { ViewControls } from './ViewControls';
 import { PropertyEditor } from './PropertyEditor';
+import { ImportExport } from './ImportExport';
 import { TableGrid } from './TableGrid';
 import { OtherViews } from './Views';
 import { calendarDays } from '../../shared/databaseViews';
@@ -222,6 +223,7 @@ function DatabaseView({ data, view }: { data: Data; view: Doc<'databaseViews'> }
   const ensurePage = useMutation(api.databases.ensurePage);
   const save = useMutation(api.databases.saveView);
   const add = useMutation(api.databases.rowsAdd);
+  const backend = useConvex();
   const undo = useMutation(api.databases.undo);
   const databaseId = data.database._id;
   const membersData = useQuery(api.members.list, { workspaceId: data.database.workspaceId });
@@ -294,16 +296,37 @@ function DatabaseView({ data, view }: { data: Data; view: Doc<'databaseViews'> }
   const visible = (config.visibleProperties ?? data.database.properties.map((p) => p.id))
     .map((id) => data.database.properties.find((p) => p.id === id))
     .filter((p) => !!p);
-  const paste = async (rows: DatabaseRow[], start: number, values: Values[]) => {
+  const paste = async (
+    rows: DatabaseRow[],
+    start: number,
+    values: Values[],
+    nextCursor: string | null,
+    excludedGroups: Set<string>,
+  ) => {
     const batchId = crypto.randomUUID();
+    const targets = rows.slice(start);
+    const seen = new Set(rows.map((r) => r._id));
     try {
       for (let i = 0; i < values.length; i += 500) {
         const chunk = values.slice(i, i + 500);
-        const edits = chunk.flatMap((value, j) =>
-          rows[start + i + j] ? [{ rowId: rows[start + i + j]._id as Id<'databaseRows'>, values: value }] : [],
-        );
+        const available = targets;
+        while (available.length < chunk.length && nextCursor) {
+          const page: ViewResult = await backend.query(api.databases.view, {
+            databaseId,
+            request: { ...request, cursor: nextCursor, limit: 500 },
+          });
+          nextCursor = page.cursor;
+          available.push(
+            ...page.rows.filter(
+              (r) => !seen.has(r._id) && !excludedGroups.has(JSON.stringify(r.values[config.groupBy ?? ''] ?? null)),
+            ),
+          );
+          for (const row of page.rows) seen.add(row._id);
+        }
+        const selected = available.splice(0, chunk.length);
+        const edits = selected.map((row, j) => ({ rowId: row._id as Id<'databaseRows'>, values: chunk[j] }));
         if (edits.length) await update({ databaseId, edits, batchId });
-        const fresh = chunk.filter((_, j) => !rows[start + i + j]);
+        const fresh = chunk.slice(selected.length);
         if (fresh.length) await add({ databaseId, rows: fresh, batchId });
       }
       setLastBatch(batchId);
@@ -370,6 +393,16 @@ function DatabaseView({ data, view }: { data: Data; view: Doc<'databaseViews'> }
           </>
         )}
       </div>
+      <div className="mb-3">
+        <ImportExport
+          database={data.database}
+          request={request}
+          visible={visible}
+          editable={data.canEdit && !data.database.conversion}
+          imported={setLastBatch}
+          members={members}
+        />
+      </div>
       <Rows
         key={JSON.stringify({ request, properties: data.database.properties })}
         databaseId={databaseId}
@@ -396,7 +429,9 @@ function DatabaseView({ data, view }: { data: Data; view: Doc<'databaseViews'> }
                   hasMore={rows.hasMore}
                   loadMore={rows.loadMore}
                   edit={edit}
-                  paste={(start, values) => void paste(rows.rows, start, values)}
+                  paste={(targets, start, values, excluded) =>
+                    void paste(targets, start, values, rows.nextCursor, excluded)
+                  }
                   open={setSelected}
                   configure={change}
                   upload={upload}

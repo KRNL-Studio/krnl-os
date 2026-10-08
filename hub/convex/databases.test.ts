@@ -335,3 +335,38 @@ test('calendar paging includes date ranges that overlap the viewport and rejects
     }),
   ).rejects.toThrow();
 });
+
+test('batched imports roll back invalid rows, merge repeated keys and retain per-cell undo history', async () => {
+  const { owner, databaseId } = await fixture();
+  await expect(
+    owner.mutation(api.databases.rowsAdd, {
+      databaseId,
+      rows: Array.from({ length: 500 }, (_, i) => ({ title: `Lead ${i}`, amount: i === 499 ? -1 : i })),
+    }),
+  ).rejects.toThrow();
+  expect((await owner.query(api.databases.get, { databaseId })).database.rowCount).toBe(0);
+  const imported = await owner.mutation(api.databases.rowsAdd, {
+    databaseId,
+    keyProperty: 'title',
+    rows: [
+      { title: 'Acme', amount: 1 },
+      { title: 'Acme', amount: 2 },
+      { title: 'Bee', amount: 3 },
+    ],
+  });
+  expect(imported.added).toBe(2);
+  expect(imported.updated).toBe(1);
+  expect(imported.ids[0]).toBe(imported.ids[1]);
+  expect((await owner.query(api.databases.row, { databaseId, rowId: imported.ids[0] }))!.values.amount).toBe(2);
+  const repeated = await owner.mutation(api.databases.rowsAdd, {
+    databaseId,
+    keyProperty: 'title',
+    rows: [
+      { title: 'Acme', amount: 5 },
+      { title: 'Bee', amount: 6 },
+    ],
+  });
+  expect(repeated.added).toBe(0);
+  await owner.mutation(api.databases.undo, { databaseId, batchId: repeated.batchId, undoId: 'undo-import' });
+  expect((await owner.query(api.databases.row, { databaseId, rowId: imported.ids[0] }))!.values.amount).toBe(2);
+});

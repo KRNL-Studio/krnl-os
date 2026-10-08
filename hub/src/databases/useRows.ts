@@ -58,5 +58,14 @@ export function useRows(databaseId: Id<'databases'>, request: ViewRequest, initi
       return true;
     });
   void revision;
-  return { rows, metadata: first, loading, hasMore, loadMore, loadPrevious, offset: pages[0] * 100 };
+  return {
+    rows,
+    metadata: first,
+    loading,
+    hasMore,
+    nextCursor: last?.cursor ?? null,
+    loadMore,
+    loadPrevious,
+    offset: pages[0] * 100,
+  };
 }
