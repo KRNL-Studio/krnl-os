@@ -3,8 +3,11 @@ import { ConvexError } from 'convex/values';
 import { httpAction } from './_generated/server';
 import { internal } from './_generated/api';
 import { sha256 } from './keys';
+import { page as formPage } from './databaseFormHttp';
 
 const http = httpRouter();
+http.route({ pathPrefix: '/api/forms/', method: 'GET', handler: formPage });
+http.route({ pathPrefix: '/api/forms/', method: 'POST', handler: formPage });
 
 const STATUS: Record<string, number> = {
   bad_request: 400,
@@ -31,7 +34,8 @@ http.route({
   handler: httpAction(async (ctx, req) => {
     const auth = req.headers.get('authorization') ?? '';
     const token = /^Bearer\s+(\S+)$/i.exec(auth)?.[1];
-    if (!token) return json({ error: { code: 'unauthorized', message: 'Send the key as "Authorization: Bearer <key>"' } }, 401);
+    if (!token)
+      return json({ error: { code: 'unauthorized', message: 'Send the key as "Authorization: Bearer <key>"' } }, 401);
     let body: unknown;
     try {
       body = await req.json();
@@ -46,8 +50,14 @@ http.route({
     const agent = typeof b.agent === 'string' ? b.agent : '';
     const tokenHash = await sha256(token);
     try {
-      const r = await ctx.runAction(internal.agentDispatch.dispatch, { tokenHash, agent, action: b.action, args: b.args ?? {} });
-      if ('error' in r) return json({ error: r.error }, r.status, r.retryAfter ? { 'Retry-After': String(r.retryAfter) } : {});
+      const r = await ctx.runAction(internal.agentDispatch.dispatch, {
+        tokenHash,
+        agent,
+        action: b.action,
+        args: b.args ?? {},
+      });
+      if ('error' in r)
+        return json({ error: r.error }, r.status, r.retryAfter ? { 'Retry-After': String(r.retryAfter) } : {});
       return json({ result: r.result });
     } catch (e) {
       console.error(e);
@@ -66,30 +76,63 @@ http.route({
   method: 'POST',
   handler: httpAction(async (ctx, req) => {
     const token = /^Bearer\s+(\S+)$/i.exec(req.headers.get('authorization') ?? '')?.[1];
-    if (!token) return json({ error: { code: 'unauthorized', message: 'Send the key as "Authorization: Bearer <key>"' } }, 401);
-    let body: { op?: string; sessions?: unknown; limit?: number; idleMs?: number; written?: unknown; judged?: unknown; states?: unknown; reproject?: unknown; retopic?: unknown };
+    if (!token)
+      return json({ error: { code: 'unauthorized', message: 'Send the key as "Authorization: Bearer <key>"' } }, 401);
+    let body: {
+      op?: string;
+      sessions?: unknown;
+      limit?: number;
+      idleMs?: number;
+      written?: unknown;
+      judged?: unknown;
+      states?: unknown;
+      reproject?: unknown;
+      retopic?: unknown;
+    };
     try {
       body = ((await req.json()) ?? {}) as typeof body;
     } catch {
       return json({ error: { code: 'bad_request', message: 'Body must be JSON' } }, 400);
     }
     const op = body.op ?? 'ingest';
-    if (op === 'ingest' && !Array.isArray(body.sessions)) return json({ error: { code: 'bad_request', message: 'Send { sessions: [...] }' } }, 400);
+    if (op === 'ingest' && !Array.isArray(body.sessions))
+      return json({ error: { code: 'bad_request', message: 'Send { sessions: [...] }' } }, 400);
     try {
       const tokenHash = await sha256(token);
       // Labels: the CLI reads what needs writing or judging and sends the results back (atlas-history-label.mjs).
       const result =
         op === 'ingest'
           ? await ctx.runMutation(internal.history.ingestWithKey, { tokenHash, sessions: body.sessions as never })
-          : await ctx.runMutation(internal.history.labelOp, { tokenHash, op, limit: body.limit, idleMs: body.idleMs, written: body.written as never, judged: body.judged as never, states: body.states as never, reproject: body.reproject as never, retopic: body.retopic as never });
+          : await ctx.runMutation(internal.history.labelOp, {
+              tokenHash,
+              op,
+              limit: body.limit,
+              idleMs: body.idleMs,
+              written: body.written as never,
+              judged: body.judged as never,
+              states: body.states as never,
+              reproject: body.reproject as never,
+              retopic: body.retopic as never,
+            });
       return json({ result });
     } catch (e) {
       if (e instanceof ConvexError) {
         const d = e.data as { code?: string; message?: string };
-        return json({ error: { code: d.code ?? 'error', message: d.message ?? 'Failed' } }, STATUS[d.code ?? ''] ?? 400);
+        return json(
+          { error: { code: d.code ?? 'error', message: d.message ?? 'Failed' } },
+          STATUS[d.code ?? ''] ?? 400,
+        );
       }
       // A malformed batch fails validation before it reaches the mutation body.
-      return json({ error: { code: 'bad_request', message: e instanceof Error ? e.message.split('\n')[0].slice(0, 300) : 'Bad batch' } }, 400);
+      return json(
+        {
+          error: {
+            code: 'bad_request',
+            message: e instanceof Error ? e.message.split('\n')[0].slice(0, 300) : 'Bad batch',
+          },
+        },
+        400,
+      );
     }
   }),
 });
@@ -112,9 +155,20 @@ http.route({
       return json({ error: { code: 'bad_request', message: 'Send { code, device }' } }, 400);
     }
     const found = (Array.isArray(b.found) ? b.found : [])
-      .filter((f): f is { name: string; ready: boolean; note?: string } => typeof f?.name === 'string' && typeof f?.ready === 'boolean')
-      .map((f) => ({ name: f.name.slice(0, 40), ready: f.ready, ...(typeof f.note === 'string' ? { note: f.note.slice(0, 200) } : {}) }));
-    const r = await ctx.runMutation(internal.keys.redeemPairing, { code: b.code.slice(0, 40), device: b.device, found });
+      .filter(
+        (f): f is { name: string; ready: boolean; note?: string } =>
+          typeof f?.name === 'string' && typeof f?.ready === 'boolean',
+      )
+      .map((f) => ({
+        name: f.name.slice(0, 40),
+        ready: f.ready,
+        ...(typeof f.note === 'string' ? { note: f.note.slice(0, 200) } : {}),
+      }));
+    const r = await ctx.runMutation(internal.keys.redeemPairing, {
+      code: b.code.slice(0, 40),
+      device: b.device,
+      found,
+    });
     if (!r.ok) return json({ error: { code: 'forbidden', message: r.error } }, 403);
     // Everything an agent needs to start, so a hosted bot can connect from this one reply.
     const origin = new URL(req.url).origin;
@@ -123,8 +177,11 @@ http.route({
         key: r.key,
         workspace: r.workspace,
         agent: r.label,
-        mcp: { url: `${origin}/api/mcp`, headers: { Authorization: `Bearer ${r.key}`, 'X-Atlas-Agent': r.label } },
-        api: { url: `${origin}/api/agent`, body: { agent: r.label, action: 'checkin', args: { doing: 'Joined Atlas' } } },
+        mcp: { url: `${origin}/api/mcp`, headers: { 'Authorization': `Bearer ${r.key}`, 'X-Atlas-Agent': r.label } },
+        api: {
+          url: `${origin}/api/agent`,
+          body: { agent: r.label, action: 'checkin', args: { doing: 'Joined Atlas' } },
+        },
         next: `Keep the key secret. Connect over MCP with the url and headers above, or POST the api body to the api url with "Authorization: Bearer <key>". Start with checkin, as "${r.label}".`,
       },
     });

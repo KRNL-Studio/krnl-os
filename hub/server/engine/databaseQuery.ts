@@ -13,15 +13,15 @@ export function compileDatabaseView(
   validateConfig(properties, request);
   const p = new Params();
   let filtered = false;
-  const needed = [
-    ...new Set([
-      ...(request.sorts ?? []).map((s) => s.propertyId),
-      ...(request.groupBy ? [request.groupBy] : []),
-      ...Object.keys(request.totals ?? {}),
-    ]),
+  let sorting = false;
+  const metadataIds = [
+    ...new Set([...(request.groupBy ? [request.groupBy] : []), ...Object.keys(request.totals ?? {})]),
   ];
+  const metadataColumns = new Map(metadataIds.map((id, i) => [id, `cell_${i}`]));
   const path = (id: string) =>
-    filtered ? `value_${needed.indexOf(id)}` : `(doc #> array['values', ${p.add(id)}::text])`;
+    filtered && !sorting
+      ? metadataColumns.get(id)!
+      : `(${filtered && sorting && request.nested ? 'root_doc' : 'doc'} #> array['values', ${p.add(id)}::text])`;
   const expression = (id: string) => {
     const prop = properties.find((v) => v.id === id)!;
     const value = `nullif(${path(id)}, 'null'::jsonb)`;
@@ -89,6 +89,7 @@ export function compileDatabaseView(
       `${databaseSearchExpr()} @@ (to_tsquery('simple', ${p.add(search)}) && ${p.add(`'~database:${databaseId.replace(/'/g, "''")}'`)}::tsquery)`,
     );
   filtered = true;
+  sorting = true;
   const sorts = (request.sorts ?? []).map((s) => {
     const property = properties.find((prop) => prop.id === s.propertyId)!;
     const type = ['number', 'created_time', 'edited_time'].includes(property.type)
@@ -108,6 +109,17 @@ export function compileDatabaseView(
           : `(${path(s.propertyId)} #>> '{}')::${type}`;
     return { e, direction: s.direction, type };
   });
+  const sortColumns = sorts.map((sort, i) => {
+    const expression = sort.e;
+    sort.e = `sort_${i}`;
+    return `${expression} as sort_${i}`;
+  });
+  if (request.nested)
+    sorts.push({
+      e: "translate(tree_order::text, '[]', '{}')::double precision[]",
+      direction: 'asc',
+      type: 'double precision[]',
+    });
   if (!sorts.length) sorts.push({ e: 'manual_order', direction: 'asc', type: 'double precision' });
   sorts.push({ e: 'id collate "C"', direction: 'asc', type: 'text' });
   const fingerprint = createHash('sha256')
@@ -118,6 +130,7 @@ export function compileDatabaseView(
         sorts: request.sorts,
         search: request.search,
         dateRange: request.dateRange,
+        nested: request.nested,
       }),
     )
     .digest('hex')
@@ -158,6 +171,7 @@ export function compileDatabaseView(
   }
   const limit = request.limit ?? 100;
   if (!Number.isInteger(limit) || limit < 1 || limit > 500) fail('bad_request', 'Page size must be 1–500');
+  sorting = false;
   const totals = Object.entries(request.totals ?? {}).map(([id, op]) => {
     const e = path(id);
     const aggregate =
@@ -167,15 +181,17 @@ export function compileDatabaseView(
     return `${p.add(id)}::text, ${aggregate}`;
   });
   const group = request.groupBy ? path(request.groupBy) : null;
-  const projected = needed.map((id, i) => `(doc #> array['values', ${p.add(id)}::text]) as value_${i}`);
   const pageOrder = sorts
     .map(
       (s, i) =>
-        `${s.type === 'jsonb' ? `page.keys->${i}` : `(page.keys->>${i})::${s.type}`}${s.type === 'text' ? ' collate "C"' : ''} ${s.direction} nulls first`,
+        `${s.type === 'jsonb' ? `page.keys->${i}` : s.type === 'double precision[]' ? `translate((page.keys->${i})::text, '[]', '{}')::double precision[]` : `(page.keys->>${i})::${s.type}`}${s.type === 'text' ? ' collate "C"' : ''} ${s.direction} nulls first`,
     )
     .join(', ');
+  // Only scalar sort keys and metadata cells enter the spool; row bodies join after paging.
+  const cells = metadataIds.map((id) => `(doc #> array['values', ${p.add(id)}::text]) as ${metadataColumns.get(id)}`);
+  const projection = [...cells, ...sortColumns].map((s) => `, ${s}`).join('');
   const text = `with filtered as materialized (
-    select ${['id', ...projected, "(doc->>'order')::double precision as manual_order"].join(', ')} from ${documents} where ${where.join(' and ')}
+    select id, (doc->>'order')::double precision as manual_order${projection}${request.nested ? `, coalesce(doc->'hierarchyOrder', jsonb_build_array((doc->>'order')::double precision)) as tree_order` : ''} from ${request.nested ? `(select child.tbl, child.id, child.doc, child.creation_time, coalesce(root.doc, child.doc) as root_doc from ${documents} child left join ${documents} root on root.tbl = 'databaseRows' and root.id = child.doc->'ancestors'->>0 where child.tbl = 'databaseRows') nested` : documents} where ${where.join(' and ')}
   ), page as (
     select id, jsonb_build_array(${sorts.map((s) => s.e).join(', ')}) as keys
     from filtered where ${after} order by ${sorts.map((s) => `${s.e} ${s.direction} nulls first`).join(', ')} limit ${p.add(limit + 1)}

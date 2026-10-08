@@ -1,0 +1,242 @@
+import { v } from 'convex/values';
+import { mutation, query, type MutationCtx, type QueryCtx } from './_generated/server';
+import type { Doc, Id } from './_generated/dataModel';
+import { databaseFor, ensurePageFor, references } from './databases';
+import { fail, requireMember } from './lib/access';
+import { validateValues } from './lib/databaseValues';
+import { liveDocument, initializeDocument } from './prosemirror';
+import { blocksNode } from './lib/document';
+import type { Property, Values } from '../shared/databases';
+import { copyStoredFile } from '../server/engine/runtime';
+
+type Ctx = QueryCtx | MutationCtx;
+export function resolveTemplateValues(values: Values, me: Doc<'members'>, now = Date.now()): Values {
+  const today = new Date(now).toISOString().slice(0, 10);
+  const replace = (value: unknown): unknown => {
+    if (value === '@me') return me.name;
+    if (typeof value === 'string')
+      return value
+        .replace(/@today/g, today)
+        .replace(/@now/g, new Date(now).toISOString())
+        .replace(/@me/g, me.name);
+    if (Array.isArray(value)) return value.map((v) => (v === '@me' ? me._id : replace(v)));
+    if (value && typeof value === 'object')
+      return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, replace(v)]));
+    return value;
+  };
+  return replace(values) as Values;
+}
+export async function listTemplatesFor(ctx: Ctx, me: Doc<'members'>, databaseId: Id<'databases'>) {
+  await databaseFor(ctx, me, databaseId);
+  const rows = await ctx.db
+    .query('databaseTemplates')
+    .withIndex('by_databaseId', (q) => q.eq('databaseId', databaseId))
+    .take(100);
+  return rows.sort((a, b) => a.order - b.order);
+}
+export async function templateFor(ctx: Ctx, me: Doc<'members'>, database: Doc<'databases'>, name?: string) {
+  if (name === '') return null;
+  if (name !== undefined) {
+    const rows = await listTemplatesFor(ctx, me, database._id);
+    return rows.find((t) => t.name === name) ?? fail('not_found', 'No such template');
+  }
+  const template = database.defaultTemplateId
+    ? await ctx.db.get('databaseTemplates', database.defaultTemplateId)
+    : null;
+  return template?.databaseId === database._id ? template : null;
+}
+async function copyBody(ctx: MutationCtx, me: Doc<'members'>, source: Id<'docs'>, target: Id<'docs'>) {
+  let content = JSON.stringify((await liveDocument(ctx, source)).doc.toJSON());
+  const copied = new Map<string, string>();
+  const files = await ctx.db
+    .query('docMedia')
+    .withIndex('by_docId', (q) => q.eq('docId', source))
+    .take(501);
+  if (files.length > 500) fail('bad_request', 'Too many template attachments');
+  for (const file of files) {
+    const storageId = (await copyStoredFile(file.storageId)) as Id<'_storage'>;
+    await ctx.db.insert('docMedia', {
+      docId: target,
+      workspaceId: me.workspaceId,
+      storageId,
+      createdBy: me._id,
+      name: file.name,
+      size: file.size,
+      contentType: file.contentType,
+    });
+    copied.set(file.storageId, storageId);
+    content = content.split(`atlas://file/${file.storageId}`).join(`atlas://file/${storageId}`);
+  }
+  return { content, copied };
+}
+export function copyFileValues(properties: Property[], values: Values, copied: Map<string, string>): Values {
+  const out = { ...values };
+  for (const p of properties)
+    if (p.type === 'files' && Array.isArray(out[p.id]))
+      out[p.id] = (out[p.id] as string[]).map((id) => copied.get(id) ?? id);
+  return out;
+}
+export async function copyTemplatePage(
+  ctx: MutationCtx,
+  me: Doc<'members'>,
+  databaseId: Id<'databases'>,
+  rowId: Id<'databaseRows'>,
+  source: Id<'docs'>,
+) {
+  const pageId = await ensurePageFor(ctx, me, databaseId, rowId);
+  const { commitPreparedDocument } = await import('./prosemirror');
+  const current = await liveDocument(ctx, pageId);
+  const doc = (await ctx.db.get('docs', pageId))!;
+  const body = await copyBody(ctx, me, source, pageId);
+  await commitPreparedDocument(ctx, me, {
+    docId: pageId,
+    content: body.content,
+    baseVersion: current.version,
+    expectedRevision: doc.revision,
+    reason: 'database template',
+  });
+  return body.copied;
+}
+async function signed(ctx: Ctx, databaseId: Id<'databases'>, edit = false) {
+  const database = await ctx.db.get('databases', databaseId);
+  if (!database) fail('not_found', 'No such database');
+  const me = await requireMember(ctx, database.workspaceId);
+  return { me, database: await databaseFor(ctx, me, databaseId, edit ? 'edit' : 'view') };
+}
+export const list = query({
+  args: { databaseId: v.id('databases') },
+  returns: v.any(),
+  handler: async (ctx, a) => listTemplatesFor(ctx, (await signed(ctx, a.databaseId)).me, a.databaseId),
+});
+export const save = mutation({
+  args: {
+    databaseId: v.id('databases'),
+    templateId: v.optional(v.id('databaseTemplates')),
+    name: v.string(),
+    values: v.any(),
+  },
+  returns: v.id('databaseTemplates'),
+  handler: async (ctx, a) => {
+    const { me, database } = await signed(ctx, a.databaseId, true);
+    const rows = await listTemplatesFor(ctx, me, a.databaseId);
+    const name = a.name.trim();
+    if (!name || name.length > 100 || rows.some((r) => r._id !== a.templateId && r.name === name))
+      fail('bad_request', 'Use a unique template name');
+    const values = validateValues(database.properties, resolveTemplateValues(a.values, me));
+    const existing = a.templateId
+      ? (rows.find((r) => r._id === a.templateId) ?? fail('not_found', 'No such template'))
+      : undefined;
+    await references(ctx, me, database.properties, values, existing?.pageId);
+    if (a.templateId) {
+      const template = existing!;
+      await ctx.db.patch('databaseTemplates', template._id, { name, values: a.values });
+      if (template.pageId) await ctx.db.patch('docs', template.pageId, { title: name });
+      return template._id;
+    }
+    if (rows.length >= 100) fail('bad_request', 'Use at most 100 templates');
+    const templateId = await ctx.db.insert('databaseTemplates', {
+      workspaceId: me.workspaceId,
+      databaseId: a.databaseId,
+      name,
+      values: a.values,
+      order: rows.length,
+    });
+    const pageId = await ctx.db.insert('docs', {
+      workspaceId: me.workspaceId,
+      projectId: database.projectId,
+      folderId: database.folderId,
+      databaseTemplateId: templateId,
+      title: name,
+      markdown: '',
+      createdBy: me._id,
+      updatedBy: me._id,
+      updatedAt: Date.now(),
+      archived: false,
+    });
+    await ctx.db.patch('databaseTemplates', templateId, { pageId });
+    await initializeDocument(ctx, pageId, me._id, JSON.stringify(blocksNode([]).toJSON()));
+    return templateId;
+  },
+});
+export const configure = mutation({
+  args: {
+    databaseId: v.id('databases'),
+    order: v.optional(v.array(v.id('databaseTemplates'))),
+    defaultId: v.optional(v.union(v.id('databaseTemplates'), v.null())),
+  },
+  returns: v.null(),
+  handler: async (ctx, a) => {
+    const { me } = await signed(ctx, a.databaseId, true);
+    const rows = await listTemplatesFor(ctx, me, a.databaseId);
+    if (a.defaultId !== undefined) {
+      if (a.defaultId && !rows.some((r) => r._id === a.defaultId)) fail('not_found', 'No such template');
+      await ctx.db.patch('databases', a.databaseId, { defaultTemplateId: a.defaultId ?? undefined });
+    }
+    if (a.order) {
+      if (
+        a.order.length !== rows.length ||
+        new Set(a.order).size !== rows.length ||
+        a.order.some((id) => !rows.some((r) => r._id === id))
+      )
+        fail('bad_request', 'Order every template once');
+      for (const [order, id] of a.order.entries()) await ctx.db.patch('databaseTemplates', id, { order });
+    }
+    return null;
+  },
+});
+export const duplicate = mutation({
+  args: { databaseId: v.id('databases'), templateId: v.id('databaseTemplates') },
+  returns: v.id('databaseTemplates'),
+  handler: async (ctx, a) => {
+    const { me, database } = await signed(ctx, a.databaseId, true);
+    const rows = await listTemplatesFor(ctx, me, a.databaseId);
+    const source = rows.find((r) => r._id === a.templateId) ?? fail('not_found', 'No such template');
+    if (rows.length >= 100) fail('bad_request', 'Use at most 100 templates');
+    let name = `${source.name.slice(0, 85)} copy`;
+    for (let i = 2; rows.some((r) => r.name === name); i++) name = `${source.name.slice(0, 85)} copy ${i}`;
+    const id = await ctx.db.insert('databaseTemplates', {
+      workspaceId: me.workspaceId,
+      databaseId: a.databaseId,
+      name,
+      values: source.values,
+      order: rows.length,
+    });
+    if (source.pageId) {
+      const doc = (await ctx.db.get('docs', source.pageId))!;
+      const pageId = await ctx.db.insert('docs', {
+        workspaceId: me.workspaceId,
+        projectId: doc.projectId,
+        folderId: doc.folderId,
+        databaseTemplateId: id,
+        title: name,
+        markdown: '',
+        createdBy: me._id,
+        updatedBy: me._id,
+        updatedAt: Date.now(),
+        archived: false,
+      });
+      await ctx.db.patch('databaseTemplates', id, { pageId });
+      const body = await copyBody(ctx, me, source.pageId, pageId);
+      await initializeDocument(ctx, pageId, me._id, body.content);
+      await ctx.db.patch('databaseTemplates', id, {
+        values: copyFileValues(database.properties, source.values, body.copied),
+      });
+    }
+    return id;
+  },
+});
+export const remove = mutation({
+  args: { databaseId: v.id('databases'), templateId: v.id('databaseTemplates') },
+  returns: v.null(),
+  handler: async (ctx, a) => {
+    const { me, database } = await signed(ctx, a.databaseId, true);
+    const template =
+      (await listTemplatesFor(ctx, me, a.databaseId)).find((r) => r._id === a.templateId) ??
+      fail('not_found', 'No such template');
+    if (database.defaultTemplateId === template._id)
+      await ctx.db.patch('databases', a.databaseId, { defaultTemplateId: undefined });
+    if (template.pageId) await ctx.db.patch('docs', template.pageId, { archived: true });
+    await ctx.db.delete('databaseTemplates', template._id);
+    return null;
+  },
+});

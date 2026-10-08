@@ -214,3 +214,10 @@ legacy/            the first Atlas: a native macOS app over local files
 Tests: `cd hub && npm test` (they need a local Postgres; see `hub/AGENTS.md`). CI also runs `npm run lint`, builds the site and
 runs `node scripts/smoke.mjs` against it. To launch your own copy, follow
 [docs/go-live.md](docs/go-live.md).
+
+Phase 2 database templates, nested sub-items and public lead forms are available
+in the database toolbar and row menus. Templates use the row page's editor;
+`@today`, `@now` and `@me` resolve at creation. Forms start with their public link
+off and require a person with Docs edit access to publish. Watch responses to get
+new submissions in your inbox. Agents can list templates/forms and pass a template
+name to `atlas_db_rows_add`; they cannot publish forms.

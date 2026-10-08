@@ -183,7 +183,7 @@ export async function pageFor(ctx: Ctx, me: Doc<'members'>, args: PageArgs) {
   const names = new Map<string, string>();
   const page = [];
   for (const doc of rows.page) {
-    if (doc.databaseRowId) continue;
+    if (doc.databaseRowId || doc.databaseTemplateId) continue;
     if (args.projectId !== undefined && doc.projectId !== args.projectId) continue;
     if (
       !!doc.archived !== !!args.archived ||
@@ -301,7 +301,7 @@ async function describe(ctx: Ctx, ac: Access, type: SearchType, row: unknown): P
   const data = row as Doc<'docs'> & Doc<'messages'> & Doc<'issues'> & Doc<'boards'>;
   if (data.workspaceId !== ac.me.workspaceId) return null;
   if (type === 'row') return describeRow(ctx, ac, row as Doc<'databaseRows'> | Doc<'docs'>);
-  if (type === 'doc' && data.databaseRowId) return null;
+  if (type === 'doc' && (data.databaseRowId || data.databaseTemplateId)) return null;
   let place: { projectId?: Id<'projects'>; folderId?: Id<'folders'> } = data;
   let feature: 'docs' | 'chat' | 'issues' | 'boards';
   let channel: Doc<'channels'> | null = null;
@@ -660,7 +660,7 @@ export const updateMetadata = mutation({
 type MoveArgs = { docId: Id<'docs'>; parentId: Id<'docs'> | null; folderId?: Id<'folders'> | null };
 export async function moveFor(ctx: MutationCtx, me: Doc<'members'>, args: MoveArgs) {
   const doc = await editable(ctx, me, args.docId);
-  if (doc.databaseRowId) fail('bad_request', 'A row page stays in its database');
+  if (doc.databaseRowId || doc.databaseTemplateId) fail('bad_request', 'A database page stays in its database');
   const ac = access(ctx, me);
   const origin = await ac.docPlace(doc);
   let folderId = args.folderId ?? undefined;

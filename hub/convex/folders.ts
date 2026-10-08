@@ -260,7 +260,7 @@ export async function fileItem(ctx: MutationCtx, me: Doc<'members'>, kind: ItemK
   const item = await itemOf(ctx, kind, id);
   if (!item || item.workspaceId !== me.workspaceId) fail('not_found', `No such ${kind}`);
   if (!item.projectId) fail('bad_request', 'Only things in a project go in its folders');
-  if (kind === 'doc' && (item as Doc<'docs'>).databaseRowId) fail('bad_request', 'A row page stays in its database');
+  if (kind === 'doc' && ((item as Doc<'docs'>).databaseRowId || (item as Doc<'docs'>).databaseTemplateId)) fail('bad_request', 'A row page stays in its database');
   if (kind === 'doc' && (item as Doc<'docs'>).parentId) fail('bad_request', 'A page goes wherever its parent page is; move the top page');
   if (kind === 'channel' && (item as Doc<'channels'>).name === 'general') fail('bad_request', 'Every project keeps its general channel at the top');
   const ac = access(ctx, me);
@@ -332,7 +332,7 @@ export const contents = query({
     }
     if (p.docs !== 'none') {
       const rows = await ctx.db.query('docs').withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', project.workspaceId).eq('projectId', projectId)).take(1000);
-      for (const d of rows) if (!d.databaseRowId && !d.archived && !d.parentId && inOpen(d.folderId)) out.push({ kind: 'doc', id: d._id, folderId: d.folderId, title: d.title, icon: d.icon });
+      for (const d of rows) if (!d.databaseRowId && !d.databaseTemplateId && !d.archived && !d.parentId && inOpen(d.folderId)) out.push({ kind: 'doc', id: d._id, folderId: d.folderId, title: d.title, icon: d.icon });
     }
     if (p.boards !== 'none') {
       const rows = await ctx.db.query('boards').withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', project.workspaceId).eq('projectId', projectId)).take(500);

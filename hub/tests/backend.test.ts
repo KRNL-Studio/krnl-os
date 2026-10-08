@@ -228,3 +228,43 @@ test('live imports preserve paging without refetching views or waking a differen
   expect(next.rows).toHaveLength(1); expect(next.rows[0].values.title).toBe('Lead 100');
   off(); await client.close();
 });
+
+test('nested live pages retain parent context beyond the match limit and remove orphan context without refetching', async () => {
+  const { owner, workspaceId, client, requests } = await world();
+  const databaseId = await owner.mutation(api.databases.create, { workspaceId, name: 'Nested live' });
+  const { ids } = await owner.mutation(api.databases.rowsAdd, { databaseId, rows: [{ title: 'Parent' }, { title: 'Matching child' }] });
+  await owner.mutation(api.databaseSubitems.setParent, { databaseId, rowId: ids[1], parentId: ids[0] });
+  const args = { databaseId, request: { nested: true, search: 'Matching', limit: 1 } };
+  const name = nameOf(api.databases.view); const off = client.subscribe(name, args, () => {});
+  const current = () => client.current(name, args).value;
+  await expect.poll(() => current()?.rows.length).toBe(2);
+  const before = requests.filter((p) => p === name).length;
+  await client.mutation(api.databases.rowsUpdate, { databaseId, edits: [{ rowId: ids[1], values: { title: 'Matching edited' } }] });
+  expect(current().rows).toHaveLength(2);
+  expect(current().rows.find((r: any) => r._id === ids[0]).contextOnly).toBe(true);
+  await client.mutation(api.databases.rowsUpdate, { databaseId, edits: [{ rowId: ids[0], values: { title: 'Updated parent' } }] });
+  expect(current().rows.find((r: any) => r._id === ids[0]).values.title).toBe('Updated parent');
+  expect(current().rows.find((r: any) => r._id === ids[1]).values.title).toBe('Matching edited');
+  await client.mutation(api.databases.rowsUpdate, { databaseId, edits: [{ rowId: ids[1], values: { title: 'No match' } }] });
+  expect(current().rows).toHaveLength(0); expect(current().total).toBe(0);
+  expect(requests.filter((p) => p === name)).toHaveLength(before);
+  off(); await client.close();
+});
+
+test('nested live parent expansion controls refresh when children are added or detached', async () => {
+  const { owner, workspaceId, client, requests } = await world();
+  const databaseId = await owner.mutation(api.databases.create, { workspaceId, name: 'Parent indicators' });
+  const { ids } = await owner.mutation(api.databases.rowsAdd, { databaseId, rows: [{ title: 'Parent' }] });
+  const args = { databaseId, request: { nested: true, search: 'Parent' } };
+  const name = nameOf(api.databases.view); const off = client.subscribe(name, args, () => {});
+  const current = () => client.current(name, args).value;
+  await expect.poll(() => current()?.rows.length).toBe(1);
+  expect(current().rows[0].hasChildren).toBe(false);
+  const before = requests.filter((p) => p === name).length;
+  const child = await client.mutation(api.databaseSubitems.add, { databaseId, rowId: ids[0] });
+  expect(current().rows[0].hasChildren).toBe(true);
+  await client.mutation(api.databaseSubitems.setParent, { databaseId, rowId: child.ids[0], parentId: null });
+  expect(current().rows[0].hasChildren).toBe(false);
+  expect(requests.filter((p) => p === name)).toHaveLength(before);
+  off(); await client.close();
+});

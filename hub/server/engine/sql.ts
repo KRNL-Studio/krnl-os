@@ -52,6 +52,7 @@ export function ddl(schema = 'atlas'): string {
     `do $$ begin if exists (select 1 from pg_attribute where attrelid = '${DOCS}'::regclass and attname = 'id' and attcollation <> '"C"'::regcollation) then alter table ${DOCS} alter column id type text collate "C"; end if; end $$;`,
     `create index if not exists documents_by_creation_time on ${DOCS} (tbl, creation_time, id);`,
     `create index if not exists database_rows_values on ${DOCS} using gin ((doc->'values') jsonb_path_ops) where tbl = 'databaseRows';`,
+    `create index if not exists database_rows_ancestors on ${DOCS} using gin ((doc->'ancestors') jsonb_path_ops) where tbl = 'databaseRows';`,
     `create index if not exists database_rows_order on ${DOCS} ((doc->>'databaseId'), ((doc->>'order')::double precision), id) where tbl = 'databaseRows';`,
     `create index if not exists database_rows_search_scope on ${DOCS} using gin (${databaseSearchExpr()}) where tbl = 'databaseRows';`,
     `alter table ${DOCS} enable row level security;`,

@@ -68,6 +68,17 @@ export const runSettings = v.object({
 });
 
 export default defineSchema({
+  databaseForms: defineTable({
+    workspaceId: v.id('workspaces'), databaseId: v.id('databases'), name: v.string(),
+    fields: v.array(v.object({ propertyId: v.string(), label: v.string(), help: v.string(), required: v.boolean() })),
+    defaults: v.any(), thankYou: v.string(), redirect: v.optional(v.string()),
+    enabled: v.boolean(), tokenHash: v.optional(v.string()), token: v.optional(v.string()),
+    publishedBy: v.optional(v.id('members')), actorId: v.id('members'),
+  }).index('by_databaseId', ['databaseId']).index('by_tokenHash', ['tokenHash']),
+  databaseTemplates: defineTable({
+    workspaceId: v.id('workspaces'), databaseId: v.id('databases'),
+    name: v.string(), values: v.any(), pageId: v.optional(v.id('docs')), order: v.number(),
+  }).index('by_databaseId', ['databaseId']),
   databaseConfirmations: defineTable({
     workspaceId: v.id('workspaces'), databaseId: v.id('databases'), by: v.id('members'), signature: v.string(),
     targets: v.array(v.object({ rowId: v.id('databaseRows'), snapshot: v.string() })),
@@ -87,6 +98,8 @@ export default defineSchema({
     properties: v.array(databaseProperty),
     rowCount: v.number(),
     nextSequence: v.number(),
+    defaultTemplateId: v.optional(v.id('databaseTemplates')),
+    watchers: v.optional(v.array(v.id('members'))),
     createdBy: v.id('members'),
     archived: v.boolean(),
     conversion: v.optional(
@@ -109,12 +122,16 @@ export default defineSchema({
     archived: v.boolean(),
     sequence: v.number(),
     pageId: v.optional(v.id('docs')),
+    parentId: v.optional(v.id('databaseRows')),
+    ancestors: v.optional(v.array(v.id('databaseRows'))),
+    hierarchyOrder: v.optional(v.array(v.number())),
     searchText: v.string(),
     pendingConversion: v.optional(
       v.object({ propertyId: v.string(), batchId: v.string(), value: v.any(), searchText: v.string() }),
     ),
   })
     .index('by_databaseId', ['databaseId'])
+    .index('by_databaseId_and_parentId', ['databaseId', 'parentId'])
     .searchIndex('search_text', { searchField: 'searchText', filterFields: ['workspaceId', 'databaseId'] }),
   databaseViews: defineTable({
     databaseId: v.id('databases'),
@@ -314,6 +331,7 @@ export default defineSchema({
 
   docs: defineTable({
     databaseRowId: v.optional(v.id('databaseRows')),
+    databaseTemplateId: v.optional(v.id('databaseTemplates')),
     workspaceId: v.id('workspaces'),
     projectId: v.optional(v.id('projects')),
     parentId: v.optional(v.id('docs')),
