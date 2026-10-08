@@ -257,8 +257,16 @@ export function validateConfig(properties: Property[], config: ViewConfig) {
     if (!['count', 'sum', 'average', 'min', 'max'].includes(op) || (op !== 'count' && resultType(p) !== 'number'))
       fail('bad_request', 'Invalid total');
   }
-  for (const id of [config.settings?.swimlane, config.settings?.dateProperty, config.settings?.coverProperty])
+  for (const id of [config.settings?.swimlane, config.settings?.dateProperty, config.settings?.endDateProperty, config.settings?.coverProperty])
     if (id) property(id);
+  for (const id of [config.settings?.dateProperty, config.settings?.endDateProperty])
+    if (id && property(id).type !== 'date') fail('bad_request', 'Choose a date property');
+  if (config.settings?.dateProperty && config.settings.dateProperty === config.settings.endDateProperty)
+    fail('bad_request', 'Choose different start and end properties');
+  if (config.settings?.timelineZoom && !['day', 'week', 'month', 'quarter'].includes(config.settings.timelineZoom))
+    fail('bad_request', 'Invalid timeline zoom');
+  if (config.settings?.timelineTable !== undefined && typeof config.settings.timelineTable !== 'boolean')
+    fail('bad_request', 'Invalid timeline table');
 }
 
 export function cleanConfig(properties: Property[], config: ViewConfig): ViewConfig {
@@ -274,8 +282,8 @@ export function cleanConfig(properties: Property[], config: ViewConfig): ViewCon
     }
   };
   const settings = { ...config.settings };
-  for (const k of ['swimlane', 'dateProperty', 'coverProperty'] as const)
-    if (settings[k] && !ids.has(settings[k]!)) delete settings[k];
+  for (const k of ['swimlane', 'dateProperty', 'endDateProperty', 'coverProperty'] as const)
+    if (settings[k] && (!ids.has(settings[k]!) || (['dateProperty', 'endDateProperty'].includes(k) && properties.find((p) => p.id === settings[k])?.type !== 'date'))) delete settings[k];
   return {
     ...config,
     filters: config.filters ? filter(config.filters) : undefined,

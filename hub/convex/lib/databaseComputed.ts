@@ -387,7 +387,13 @@ export async function refreshComputed(ctx: MutationCtx, rowIds: Id<'databaseRows
   }
 }
 
-export async function assertComputedVisible(ctx: Ctx, me: Doc<'members'>, database: Doc<'databases'>, ids: string[]) {
+export async function assertComputedVisible(
+  ctx: Ctx,
+  me: Doc<'members'>,
+  database: Doc<'databases'>,
+  ids: string[],
+  requireStored = true,
+) {
   if (!ids.length) return;
   const visited = new Set<string>();
   async function visit(db: Doc<'databases'>, property: Property): Promise<void> {
@@ -430,8 +436,36 @@ export async function assertComputedVisible(ctx: Ctx, me: Doc<'members'>, databa
     const property = database.properties.find((p) => p.id === id);
     if (property) await visit(database, property);
   }
-  if (ids.some((id) => !database.storedComputed?.includes(id)))
+  if (requireStored && ids.some((id) => !database.storedComputed?.includes(id)))
     fail('bad_request', 'Save a view with this computed filter or sort first');
+}
+
+// Local/session settings need SQL keys without becoming shared view settings. Leases
+// are bounded by the property count, refreshed on use and pruned when views change.
+export async function prepareLocalComputed(
+  ctx: MutationCtx,
+  me: Doc<'members'>,
+  database: Doc<'databases'>,
+  request: ViewRequest,
+) {
+  const ids = computedReferences(database.properties, request);
+  await assertComputedVisible(ctx, me, database, ids, false);
+  if (!ids.length) return;
+  const now = Date.now();
+  const expiresAt = now + 24 * 60 * 60 * 1000;
+  const leases = new Map(
+    (database.computedLeases ?? [])
+      .filter(
+        (lease) =>
+          lease.expiresAt > now && database.properties.some((p) => p.id === lease.propertyId && computed(p.type)),
+      )
+      .map((lease) => [lease.propertyId, lease.expiresAt]),
+  );
+  ids.forEach((id) => leases.set(id, expiresAt));
+  await ctx.db.patch('databases', database._id, {
+    computedLeases: [...leases].map(([propertyId, expiresAt]) => ({ propertyId, expiresAt })),
+  });
+  await storeComputed(ctx, database, ids);
 }
 
 export async function refreshDatabaseComputed(ctx: MutationCtx, databaseId: Id<'databases'>) {
@@ -457,7 +491,18 @@ export async function syncStoredComputed(ctx: MutationCtx, databaseId: Id<'datab
     .query('databaseViews')
     .withIndex('by_databaseId', (q) => q.eq('databaseId', databaseId))
     .take(50);
-  const ids = [...new Set(views.flatMap((view) => computedReferences(database.properties, view.config)))];
+  const leases = (database.computedLeases ?? []).filter(
+    (lease) =>
+      lease.expiresAt > Date.now() && database.properties.some((p) => p.id === lease.propertyId && computed(p.type)),
+  );
+  const ids = [
+    ...new Set([
+      ...views.flatMap((view) => computedReferences(database.properties, view.config)),
+      ...leases.map((lease) => lease.propertyId),
+    ]),
+  ];
+  if (leases.length !== (database.computedLeases?.length ?? 0))
+    await ctx.db.patch('databases', databaseId, { computedLeases: leases });
   await storeComputed(ctx, database, ids);
   const removed = (database.storedComputed ?? []).filter((id) => !ids.includes(id));
   if (removed.length) {

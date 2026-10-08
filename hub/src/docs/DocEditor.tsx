@@ -1,4 +1,5 @@
 import { lazy, Suspense, useState } from 'react';
+import { atlasDocumentSchema, DatabaseBlockContext, type DocumentEditor } from './databaseBlock';
 import { useBlockNoteSync } from '@convex-dev/prosemirror-sync/blocknote';
 import { PagePicker } from '@/knowledge/PagePicker';
 import { useDocumentAttachments } from '@/knowledge/attachments';
@@ -18,11 +19,12 @@ export function DocEditor({
 }) {
   const [open, setOpen] = useState(false);
   const { uploadFile, resolveFileUrl } = useDocumentAttachments(docId);
-  const sync = useBlockNoteSync(api.prosemirror, docId, { editorOptions: { uploadFile, resolveFileUrl } });
+  const sync = useBlockNoteSync<DocumentEditor>(api.prosemirror, docId, { editorOptions: { uploadFile, resolveFileUrl, schema: atlasDocumentSchema } });
   if (sync.isLoading) return <p className="px-3 text-sm text-muted-foreground sm:px-[54px]">Opening editor…</p>;
   if (!sync.editor) return <p className="px-3 text-sm text-muted-foreground sm:px-[54px]">Preparing the page…</p>;
   const editor = sync.editor;
   return (
+    <DatabaseBlockContext.Provider value={{ docId, workspaceId, editable }}>
     <Suspense fallback={<p className="px-3 text-sm text-muted-foreground sm:px-[54px]">Opening editor…</p>}>
       {editable && (
         <>
@@ -49,5 +51,6 @@ export function DocEditor({
         linkPickerOpen={open}
       />
     </Suspense>
+    </DatabaseBlockContext.Provider>
   );
 }

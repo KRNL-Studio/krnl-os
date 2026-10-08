@@ -4,8 +4,10 @@ import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import type { ViewRequest, ViewResult } from '../../shared/databases';
 
+export type RowSource = { ref: any; args: any };
+
 /** At most ten live pages. Cursor checkpoints cost a few bytes; retired rows leave the cache. */
-export function useRows(databaseId: Id<'databases'>, request: ViewRequest, initial?: ViewResult) {
+export function useRows(databaseId: Id<'databases'>, request: ViewRequest, initial?: ViewResult, source?: RowSource) {
   const client = useConvex();
   const [pages, setPages] = useState([0]);
   const [revision, setRevision] = useState(0);
@@ -20,7 +22,7 @@ export function useRows(databaseId: Id<'databases'>, request: ViewRequest, initi
   );
   useEffect(() => {
     if (initial && args[0]?.index === 0)
-      client.prime(api.databases.view, args[0].args, initial, { ref: api.databases.open, args: { databaseId } });
+      client.prime(api.databases.view, args[0].args, initial, source ?? { ref: api.databases.open, args: { databaseId } });
     const stops = args.map(({ index, args }) => {
       const watch = client.watchQuery(api.databases.view, args);
       const changed = () => {
@@ -33,7 +35,7 @@ export function useRows(databaseId: Id<'databases'>, request: ViewRequest, initi
       return stop;
     });
     return () => stops.forEach((stop) => stop());
-  }, [client, args, cursors, initial, databaseId]);
+  }, [client, args, cursors, initial, databaseId, source]);
   const shown = args.map(
     ({ args }) => client.watchQuery(api.databases.view, args).localQueryResult() as ViewResult | undefined,
   );

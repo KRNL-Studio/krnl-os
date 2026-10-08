@@ -23,6 +23,7 @@ function FilterEditor({
   depth = 0,
 }: {
   filter: Filter;
+  description?: string;
   properties: Property[];
   members: { id: string; name: string }[];
   change: (filter: Filter) => void;
@@ -207,7 +208,9 @@ export function ViewControls({
   editable,
   search,
   setSearch,
+  description = 'Shared with everyone who can see this database.',
 }: {
+  description?: string;
   properties: Property[];
   members: { id: string; name: string }[];
   config: ViewConfig;
@@ -234,7 +237,7 @@ export function ViewControls({
         <SheetContent className="w-full! max-w-xl! overflow-y-auto">
           <SheetHeader>
             <SheetTitle>View options</SheetTitle>
-            <SheetDescription>Shared with everyone who can see this database.</SheetDescription>
+            <SheetDescription>{description}</SheetDescription>
           </SheetHeader>
           <div className="space-y-6 p-5 db-controls">
             <fieldset disabled={!editable} className="space-y-3">

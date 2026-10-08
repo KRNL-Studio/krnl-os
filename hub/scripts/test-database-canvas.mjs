@@ -138,16 +138,22 @@ try {
   // Keep relations/errors accessible when the same canvas renders parent context and nested rows.
   await page.getByRole('button', { name: 'Enable hierarchy' }).click();
   const tree = page.getByRole('treegrid');
-  await expect(page.locator('#dbcell-source-1-title').locator('..')).toHaveAttribute('aria-level', '2');
-  await expect(page.locator('#dbcell-source-0-title')).toContainText('parent context');
+  await expect(page.locator('[role="gridcell"][id$="-source-1-title"]').locator('..')).toHaveAttribute(
+    'aria-level',
+    '2',
+  );
+  await expect(page.locator('[role="gridcell"][id$="-source-0-title"]')).toContainText('parent context');
   const box = await surface.boundingBox();
   await page.mouse.click(box.x + 100, box.y + 22);
   await expect(page.locator('[data-cell="0:0"]')).toContainText('parent context');
   await tree.focus();
   await tree.press('ArrowLeft');
-  await expect(page.locator('#dbcell-source-1-title')).toHaveCount(0);
+  await expect(page.locator('[role="gridcell"][id$="-source-1-title"]')).toHaveCount(0);
   await tree.press('ArrowRight');
-  await expect(page.locator('#dbcell-source-1-title').locator('..')).toHaveAttribute('aria-level', '2');
+  await expect(page.locator('[role="gridcell"][id$="-source-1-title"]').locator('..')).toHaveAttribute(
+    'aria-level',
+    '2',
+  );
   await tree.press('ArrowRight');
   await expect(page.locator('[data-cell="0:1"]')).toContainText('1 restricted');
   await expect(page.locator('[data-cell="0:1"] a').first()).toHaveAttribute('href', '/rows/target-0');

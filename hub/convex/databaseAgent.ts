@@ -7,7 +7,16 @@ import { internal } from './_generated/api';
 import { access, fail } from './lib/access';
 import { sha256 } from './keys';
 import { validateValues } from './lib/databaseValues';
-import { addFor, createFor, databaseFor, ensurePageFor, propertiesFor, queryFor, updateFor } from './databases';
+import {
+  addFor,
+  createFor,
+  databaseFor,
+  ensurePageFor,
+  propertiesFor,
+  queryFor,
+  updateFor,
+  visibleView,
+} from './databases';
 import { resolveRelations } from './lib/databaseRelations';
 import { databaseRowsFor } from '../server/engine/runtime';
 import {
@@ -199,14 +208,47 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
   const { database, members } = await context(ctx, me, a, write);
   if (action === 'db_templates') {
     const { listTemplatesFor } = await import('./databaseTemplates');
-    return (await listTemplatesFor(ctx, me, database._id)).map((t) => ({ id: t._id, name: t.name, default: database.defaultTemplateId === t._id, pageId: t.pageId }));
+    return (await listTemplatesFor(ctx, me, database._id)).map((t) => ({
+      id: t._id,
+      name: t.name,
+      default: database.defaultTemplateId === t._id,
+      pageId: t.pageId,
+    }));
   }
   if (action === 'db_forms') {
     const { listFormsFor } = await import('./databaseForms');
-    return (await listFormsFor(ctx, me, database._id)).map((f) => ({ id: f._id, name: f.name, public: f.enabled, questions: f.fields.map((field) => ({ property: database.properties.find((p) => p.id === field.propertyId)?.name, label: field.label, required: field.required })) }));
+    return (await listFormsFor(ctx, me, database._id)).map((f) => ({
+      id: f._id,
+      name: f.name,
+      public: f.enabled,
+      questions: f.fields.map((field) => ({
+        property: database.properties.find((p) => p.id === field.propertyId)?.name,
+        label: field.label,
+        required: field.required,
+      })),
+    }));
   }
-  if (action === 'db_schema')
-    return { id: database._id, name: database.name, properties: database.properties, rowCount: database.rowCount };
+  if (action === 'db_schema') {
+    const views = await ctx.db
+      .query('databaseViews')
+      .withIndex('by_databaseId', (q) => q.eq('databaseId', database._id))
+      .take(50);
+    return {
+      id: database._id,
+      name: database.name,
+      properties: database.properties,
+      rowCount: database.rowCount,
+      views: views
+        .filter((view) => visibleView(view, me))
+        .map((view) => ({
+          id: view._id,
+          name: view.name,
+          type: view.type,
+          config: view.config,
+          visibility: view.visibility ?? 'shared',
+        })),
+    };
+  }
   if (action === 'db_query') {
     const request = requestFor(database.properties, a, members);
     const result = await queryFor(ctx, me, database._id, request);

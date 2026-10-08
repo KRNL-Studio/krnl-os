@@ -102,3 +102,5 @@ Agents have no tool to publish a form; a person with edit access must turn its
 public link on in Atlas. Public forms live at `/api/forms/<link-token>`, start off,
 use rate limits and a honeypot, and stop accepting the old token when disabled or
 regenerated.
+
+Linked database views in documents use a `databaseView` rich block with `props.databaseId`, `props.viewId` and `props.config` (a JSON string of independent view settings). `atlas_doc_write` accepts these blocks; linking requires access to the source database and view. Exact blocks or the reversible `atlas-database-view` Markdown fence preserve the reference through reads, writes and exports. Reads resolve the database/view name and app link using the caller's current access; denied references show “No access”, without source rows. Embedded filters/sorts/visible properties never change the source view.

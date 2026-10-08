@@ -80,10 +80,10 @@ try {
       .locator('[role="gridcell"]')
       .evaluateAll((cells) => cells.map((c) => Number(c.getAttribute('aria-colindex')))),
   ).toEqual([1, 2, 3, 4, 5, 6, 7]);
-  await expect(page.locator('#dbcell-row1-title')).toHaveText('Child A');
-  await expect(page.locator('#dbcell-row1-title').locator('..')).toHaveAttribute('aria-level', '2');
-  await expect(page.locator('#dbcell-row2-title').locator('..')).toHaveAttribute('aria-level', '3');
-  await expect(page.locator('#dbcell-row0-title')).toContainText('parent context');
+  await expect(page.locator('[role="gridcell"][id$="-row1-title"]')).toHaveText('Child A');
+  await expect(page.locator('[role="gridcell"][id$="-row1-title"]').locator('..')).toHaveAttribute('aria-level', '2');
+  await expect(page.locator('[role="gridcell"][id$="-row2-title"]').locator('..')).toHaveAttribute('aria-level', '3');
+  await expect(page.locator('[role="gridcell"][id$="-row0-title"]')).toContainText('parent context');
   expect(
     await page.evaluate(() => window.painted.some((p) => p.text === 'Parent A' && p.alpha === 0.65 && p.x === 34)),
   ).toBe(true);
@@ -93,10 +93,10 @@ try {
   expect(await page.evaluate(() => window.painted.some((p) => p.text === 'Grandchild A' && p.x === 74))).toBe(true);
   await grid.focus();
   await grid.press('ArrowLeft');
-  await expect(page.locator('#dbcell-row1-title')).toHaveCount(0);
+  await expect(page.locator('[role="gridcell"][id$="-row1-title"]')).toHaveCount(0);
   await expect(page.getByRole('button', { name: 'Expand sub-items' })).toBeVisible();
   await grid.press('ArrowRight');
-  await expect(page.locator('#dbcell-row1-title')).toHaveCount(1);
+  await expect(page.locator('[role="gridcell"][id$="-row1-title"]')).toHaveCount(1);
   // Enter still starts the title editor, with collapse and row controls present.
   await grid.press('Enter');
   await expect(page.getByRole('textbox', { name: 'Name', exact: true })).toBeFocused();
@@ -105,11 +105,11 @@ try {
   await grid.press('ArrowDown');
   // Inactive rows are canvas pixels. Pointer hit testing expands/collapses them.
   await click(0, 22);
-  await expect(page.locator('#dbcell-row1-title')).toHaveCount(0);
+  await expect(page.locator('[role="gridcell"][id$="-row1-title"]')).toHaveCount(0);
   await page.getByRole('button', { name: 'Expand sub-items' }).click();
   await ready();
   await click(1, 100);
-  await expect(grid).toHaveAttribute('aria-activedescendant', 'dbcell-row1-title');
+  await expect(grid).toHaveAttribute('aria-activedescendant', /-row1-title$/);
   await expect(page.getByRole('button', { name: 'Collapse sub-items' })).toHaveAttribute('aria-expanded', 'true');
   await grid.press('Shift+F10');
   await expect(page.getByRole('button', { name: 'Add sub-item', exact: true })).toBeFocused();
@@ -184,14 +184,14 @@ try {
   });
   await ready();
   await click(1, 100);
-  await expect(grid).toHaveAttribute('aria-activedescendant', 'dbcell-row1-title');
+  await expect(grid).toHaveAttribute('aria-activedescendant', /-row1-title$/);
   await reset(0);
   await grid.evaluate((el) => {
     el.scrollLeft = 160;
   });
   await ready();
   await click(1, 90);
-  await expect(grid).toHaveAttribute('aria-activedescendant', 'dbcell-row1-title');
+  await expect(grid).toHaveAttribute('aria-activedescendant', /-row1-title$/);
   await reset();
   await grid.evaluate((el) => {
     el.scrollTop = 9000;

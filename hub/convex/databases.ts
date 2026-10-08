@@ -51,10 +51,14 @@ import {
   validateComputed,
   refreshDatabaseComputed,
   syncStoredComputed,
+  prepareLocalComputed,
 } from './lib/databaseComputed';
 import { newId } from '../server/engine/ids';
+import { requestForView } from '../shared/databaseViewRequest';
 
 type Ctx = QueryCtx | MutationCtx;
+export const visibleView = (view: Doc<'databaseViews'>, me: Doc<'members'>) =>
+  view.visibility !== 'personal' || view.createdBy === me._id;
 export async function databaseFor(ctx: Ctx, me: Doc<'members'>, id: Id<'databases'>, need: Level = 'view') {
   const database = await ctx.db.get('databases', id);
   if (!database || database.archived || me.removed || database.workspaceId !== me.workspaceId)
@@ -149,7 +153,8 @@ export const get = query({
       .take(50);
     return {
       database,
-      views: views.sort((a, b) => a.order - b.order),
+      memberId: me._id,
+      views: views.filter((view) => visibleView(view, me)).sort((a, b) => a.order - b.order),
       canEdit: atLeast(perms.docs, 'edit'),
       canComment: atLeast(perms.docs, 'comment'),
     };
@@ -170,6 +175,17 @@ export const view = query({
   args: { databaseId: v.id('databases'), request: v.any() },
   returns: v.any(),
   handler: async (ctx, a) => queryFor(ctx, (await signed(ctx, a.databaseId)).me, a.databaseId, a.request),
+});
+export const prepareView = mutation({
+  args: { databaseId: v.id('databases'), request: v.any() },
+  returns: v.null(),
+  handler: async (ctx, a) => {
+    const { me, database } = await signed(ctx, a.databaseId);
+    validateConfig(database.properties, a.request);
+    if (a.request.filters) await resolveRelationFilters(ctx, me, database.properties, a.request.filters);
+    await prepareLocalComputed(ctx, me, database, a.request);
+    return null;
+  },
 });
 export const row = query({
   args: { databaseId: v.id('databases'), rowId: v.id('databaseRows') },
@@ -556,33 +572,52 @@ export const saveView = mutation({
       v.literal('list'),
       v.literal('gallery'),
       v.literal('calendar'),
+      v.literal('timeline'),
     ),
     config: v.any(),
+    visibility: v.optional(v.union(v.literal('shared'), v.literal('personal'))),
   },
   returns: v.id('databaseViews'),
   handler: async (ctx, a) => {
-    const { me, database } = await signed(ctx, a.databaseId, 'edit');
+    const { me, database } = await signed(ctx, a.databaseId);
     validateConfig(database.properties, a.config as ViewConfig);
     if (a.config.filters)
       a.config = { ...a.config, filters: await resolveRelationFilters(ctx, me, database.properties, a.config.filters) };
-    await storeComputed(ctx, database, computedReferences(database.properties, a.config));
     const views = await ctx.db
       .query('databaseViews')
       .withIndex('by_databaseId', (q) => q.eq('databaseId', a.databaseId))
       .take(50);
     if (a.viewId) {
-      if (!views.some((v) => v._id === a.viewId)) fail('not_found', 'No such view');
-      await ctx.db.patch('databaseViews', a.viewId, { name: a.name.slice(0, 100), type: a.type, config: a.config });
+      const existing = views.find((view) => view._id === a.viewId && visibleView(view, me));
+      if (!existing) fail('not_found', 'No such view');
+      const visibility = a.visibility ?? existing.visibility ?? 'shared';
+      if (existing.visibility !== 'personal' || visibility !== 'personal')
+        await assertCanAt(ctx, me, database, 'docs', 'edit', 'shared view');
+      await assertComputedVisible(ctx, me, database, computedReferences(database.properties, a.config), false);
+      await storeComputed(ctx, database, computedReferences(database.properties, a.config));
+      await ctx.db.patch('databaseViews', a.viewId, {
+        name: a.name.slice(0, 100),
+        type: a.type,
+        config: a.config,
+        visibility,
+        createdBy: existing.createdBy ?? me._id,
+      });
       await syncStoredComputed(ctx, a.databaseId);
       return a.viewId;
     }
+    const visibility = a.visibility ?? 'shared';
+    if (visibility === 'shared') await assertCanAt(ctx, me, database, 'docs', 'edit', 'shared view');
     if (views.length >= 50) fail('bad_request', 'Use at most 50 views');
+    await assertComputedVisible(ctx, me, database, computedReferences(database.properties, a.config), false);
+    await storeComputed(ctx, database, computedReferences(database.properties, a.config));
     return ctx.db.insert('databaseViews', {
       databaseId: a.databaseId,
       workspaceId: database.workspaceId,
       name: a.name.slice(0, 100) || a.type,
       type: a.type,
       config: a.config,
+      visibility,
+      createdBy: me._id,
       order: views.length,
     });
   },
@@ -895,12 +930,18 @@ export const deleteView = mutation({
   args: { databaseId: v.id('databases'), viewId: v.id('databaseViews') },
   returns: v.null(),
   handler: async (ctx, a) => {
-    await signed(ctx, a.databaseId, 'edit');
+    const { me, database } = await signed(ctx, a.databaseId);
     const views = await ctx.db
       .query('databaseViews')
       .withIndex('by_databaseId', (q) => q.eq('databaseId', a.databaseId))
       .take(50);
-    if (views.length < 2 || !views.some((v) => v._id === a.viewId)) fail('bad_request', 'Keep at least one view');
+    const view = views.find((v) => v._id === a.viewId && visibleView(v, me));
+    if (!view) fail('not_found', 'No such view');
+    if (view.visibility !== 'personal') {
+      await assertCanAt(ctx, me, database, 'docs', 'edit', 'shared view');
+      if (views.filter((v) => v.visibility !== 'personal').length < 2)
+        fail('bad_request', 'Keep at least one shared view');
+    }
     await ctx.db.delete('databaseViews', a.viewId);
     await syncStoredComputed(ctx, a.databaseId);
     return null;
@@ -912,17 +953,24 @@ export const open = query({
   returns: v.any(),
   handler: async (ctx, a) => {
     const { me, database } = await signed(ctx, a.databaseId);
-    const views = await ctx.db
+    const allViews = await ctx.db
       .query('databaseViews')
       .withIndex('by_databaseId', (q) => q.eq('databaseId', a.databaseId))
       .take(50);
+    const views = allViews.filter((view) => visibleView(view, me));
     views.sort((a, b) => a.order - b.order);
     const config = (views[0]?.config ?? {}) as ViewConfig;
-    const request = { filters: config.filters, sorts: config.sorts, groupBy: config.groupBy, totals: config.totals };
+    const request = requestForView(
+      database.properties,
+      views[0]?.type ?? 'table',
+      config,
+      new Date().toISOString().slice(0, 10),
+    );
     const initial = await queryFor(ctx, me, a.databaseId, request);
     const perms = await access(ctx, me).at(database);
     return {
       database,
+      memberId: me._id,
       views,
       request,
       initial,

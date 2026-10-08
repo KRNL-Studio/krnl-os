@@ -74,14 +74,17 @@ export function compileDatabaseView(
     const range = request.dateRange;
     if (
       !properties.some((prop) => prop.id === range.propertyId && prop.type === 'date') ||
+      (range.endPropertyId !== undefined &&
+        !properties.some((prop) => prop.id === range.endPropertyId && prop.type === 'date')) ||
       !/^\d{4}-\d{2}-\d{2}$/.test(range.start) ||
       !/^\d{4}-\d{2}-\d{2}$/.test(range.end) ||
       range.start > range.end
     )
       fail('bad_request', 'Invalid calendar range');
     const value = path(range.propertyId);
+    const end = range.endPropertyId ? `${path(range.endPropertyId)}->>'start'` : `${value}->>'end'`;
     where.push(
-      `left(${value}->>'start', 10) <= ${p.add(range.end)}::text and left(coalesce(${value}->>'end', ${value}->>'start'), 10) >= ${p.add(range.start)}::text`,
+      `left(${value}->>'start', 10) <= ${p.add(range.end)}::text and left(coalesce(${end}, ${value}->>'start'), 10) >= ${p.add(range.start)}::text`,
     );
   }
   const search = request.search && tsQuery(request.search);
@@ -187,7 +190,9 @@ export function compileDatabaseView(
   const projected = metadataIds.map(
     (id) => `(doc #> array['values', ${p.add(id)}::text]) as ${metadataColumns.get(id)}`,
   );
-  const pageOrder = sorts.map((s, i) => `page.sort_${i} ${s.direction} nulls first`).join(', ');
+  const pageOrder = sorts
+    .map((s, i) => `page.sort_${i}${s.type === 'text' ? ' collate "C"' : ''} ${s.direction} nulls first`)
+    .join(', ');
   // Spool only metadata and native typed keys. Build cursor JSON and join row bodies after the limit.
   const source = request.nested
     ? `(select child.tbl, child.id, child.doc, coalesce(root.doc, child.doc) as root_doc from ${documents} child left join ${documents} root on root.tbl = 'databaseRows' and root.id = child.doc->'ancestors'->>0 where child.tbl = 'databaseRows') nested`

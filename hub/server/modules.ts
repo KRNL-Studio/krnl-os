@@ -16,6 +16,7 @@ export const appModules: Record<string, Loader> = {
   databaseFormLimits: () => import('../convex/databaseFormLimits'),
   databaseForms: () => import('../convex/databaseForms'),
   databaseFormulas: () => import('../convex/databaseFormulas'),
+  databaseLinked: () => import('../convex/databaseLinked'),
   databasePages: () => import('../convex/databasePages'),
   databaseRelations: () => import('../convex/databaseRelations'),
   databaseSubitems: () => import('../convex/databaseSubitems'),

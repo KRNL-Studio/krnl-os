@@ -20,6 +20,7 @@ test('nested keyset pages combine typed computed root sorts, relation filters an
       { id: 'title', name: 'Name', type: 'title' },
       { id: 'amount', name: 'Amount', type: 'number' },
       { id: 'when', name: 'When', type: 'date' },
+      { id: 'end', name: 'End', type: 'date' },
       { id: 'rel', name: 'Inputs', type: 'relation', settings: { relation: { databaseId: target } } },
       {
         id: 'score',
@@ -51,12 +52,24 @@ test('nested keyset pages combine typed computed root sorts, relation filters an
   const { ids } = await owner.mutation(api.databases.rowsAdd, {
     databaseId,
     rows: [
-      { title: 'éclair', amount: 2, when: { start: '2026-10-02' }, rel: inputs.ids },
-      { title: 'Zebra', amount: 10, when: { start: '2026-10-10' }, rel: [inputs.ids[0]] },
+      {
+        title: 'éclair',
+        amount: 2,
+        when: { start: '2026-10-02', end: '2026-10-31' },
+        end: { start: '2026-11-05' },
+        rel: inputs.ids,
+      },
+      { title: 'Zebra', amount: 10, when: { start: '2026-10-10' }, end: { start: '2026-11-02' }, rel: [inputs.ids[0]] },
       { title: 'Alpha', amount: 10, when: { start: '2026-10-01' }, rel: inputs.ids },
       { title: 'Missing', rel: [inputs.ids[0]] },
       { title: 'Child high', amount: 999, when: { start: '2026-12-01' }, rel: [inputs.ids[0]] },
-      { title: 'Child low', amount: -1, when: { start: '2026-01-01' }, rel: inputs.ids },
+      {
+        title: 'Child low',
+        amount: -1,
+        when: { start: '2026-01-01', end: '2026-10-05' },
+        end: { start: '2026-11-01' },
+        rel: inputs.ids,
+      },
     ],
   });
   await owner.mutation(api.databases.rowsUpdate, {
@@ -104,6 +117,42 @@ test('nested keyset pages combine typed computed root sorts, relation filters an
         expect(actual.length).toBeLessThanOrEqual(6);
       } while (cursor);
       expect(actual).toEqual(expected);
+      // Calendar ranges and timeline two-date ranges must paginate in the same root/hierarchy order.
+      for (const dateRange of [
+        { propertyId: 'when', start: '2026-10-01', end: '2026-10-31' },
+        { propertyId: 'when', endPropertyId: 'end', start: '2026-11-01', end: '2026-11-30' },
+      ]) {
+        const ranged: ViewRequest = {
+          ...request,
+          dateRange,
+          filters: { op: 'and', filters: [request.filters!, { propertyId: 'score', op: 'gte', value: -2 }] },
+        };
+        const matches = rows.filter((row) => {
+          const start = row.values.when as { start: string; end?: string } | undefined;
+          const end = dateRange.endPropertyId ? (row.values.end as { start: string } | undefined)?.start : start?.end;
+          return (
+            !!start &&
+            start.start <= dateRange.end &&
+            (end ?? start.start) >= dateRange.start &&
+            Number(row.values.score) >= -2
+          );
+        });
+        const expected = matches.sort((a, b) => compareKeys(rootKeys(a), rootKeys(b), ranged)).map((row) => row._id);
+        const actual: string[] = [];
+        let cursor: string | null = null;
+        do {
+          const page: ViewResult = await owner.query(api.databases.view, {
+            databaseId,
+            request: { ...ranged, cursor },
+          });
+          expect(page.total).toBe(matches.length);
+          expect(page.aggregates.score).toBe(matches.reduce((sum, row) => sum + Number(row.values.score), 0));
+          actual.push(...page.rows.filter((row) => !row.contextOnly).map((row) => row._id));
+          cursor = page.cursor;
+          expect(actual.length).toBeLessThanOrEqual(matches.length);
+        } while (cursor);
+        expect(actual).toEqual(expected);
+      }
     }
   }
 });

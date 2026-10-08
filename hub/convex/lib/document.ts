@@ -1,10 +1,12 @@
 import { BlockNoteEditor, blockToNode, nodeToBlock } from '@blocknote/core';
 import type { Node, Schema } from '@tiptap/pm/model';
 import { blocksToMarkdown } from './blocknote';
+import { serverDocumentSchema } from '../../shared/databaseBlock';
 import { fail } from './access';
 let schema: Schema | null = null;
-let editor: ReturnType<typeof BlockNoteEditor.create> | null = null;
-export const documentSchema = () => (schema ??= (editor ??= BlockNoteEditor.create()).pmSchema as unknown as Schema);
+let editor: BlockNoteEditor<any, any, any> | null = null;
+const makeEditor = () => BlockNoteEditor.create({ schema: serverDocumentSchema });
+export const documentSchema = () => (schema ??= (editor ??= makeEditor()).pmSchema as unknown as Schema);
 
 const object = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === 'object' && !Array.isArray(value);

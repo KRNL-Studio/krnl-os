@@ -25,7 +25,7 @@ import { indexFields, tableByNumber, tableFor, type TableInfo } from './registry
 import { after, compare, orderBy, Params, tsQuery, tsvExpr, upTo, type Order, type Row } from './sql';
 import { validate } from './validate';
 import { compileDatabaseView } from './databaseQuery';
-import type { DatabaseRow, Property, ViewRequest, ViewResult } from '../../shared/databases';
+import { compareKeys, rowKeys, type DatabaseRow, type Property, type ViewRequest, type ViewResult } from '../../shared/databases';
 
 export type Identity = { tokenIdentifier: string; subject: string; issuer: string; [k: string]: unknown };
 type Module = Record<string, any>;
@@ -240,6 +240,9 @@ export async function databaseView(databaseId: string, properties: Property[], r
       const source = result.rows.find((r) => !r.contextOnly && r.ancestors?.includes(row._id));
       if (source?.nestedKeys) row.nestedKeys = [...source.nestedKeys.slice(0, -2), (row.hierarchyOrder ?? [row.order]) as never, row._id];
     }
+    // The cursor still belongs to the limited matching rows. Insert ancestor-only
+    // context in that same root/path order before exposing the page to clients.
+    if (context.length) result.rows.sort((a, b) => compareKeys(rowKeys(a, request), rowKeys(b, request), request));
     const parents = await dbOf(e).unsafe(`select distinct doc->>'parentId' as id from ${D()} where tbl = 'databaseRows' and doc->>'databaseId' = $1 and doc->'archived' = 'false'::jsonb and doc->>'parentId' = any($2::text[])`, [databaseId, result.rows.map((r) => r._id)]);
     const hasChildren = new Set(parents.map((r) => r.id));
     for (const row of result.rows) row.hasChildren = hasChildren.has(row._id);

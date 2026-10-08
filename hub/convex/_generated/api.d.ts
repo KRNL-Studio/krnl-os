@@ -21,6 +21,7 @@ import type * as databaseFormHttp from "../databaseFormHttp.js";
 import type * as databaseFormLimits from "../databaseFormLimits.js";
 import type * as databaseForms from "../databaseForms.js";
 import type * as databaseFormulas from "../databaseFormulas.js";
+import type * as databaseLinked from "../databaseLinked.js";
 import type * as databasePages from "../databasePages.js";
 import type * as databaseRelations from "../databaseRelations.js";
 import type * as databaseSubitems from "../databaseSubitems.js";
@@ -87,6 +88,7 @@ declare const fullApi: ApiFromModules<{
   databaseFormLimits: typeof databaseFormLimits;
   databaseForms: typeof databaseForms;
   databaseFormulas: typeof databaseFormulas;
+  databaseLinked: typeof databaseLinked;
   databasePages: typeof databasePages;
   databaseRelations: typeof databaseRelations;
   databaseSubitems: typeof databaseSubitems;
