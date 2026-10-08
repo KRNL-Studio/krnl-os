@@ -116,6 +116,7 @@ async function refuse(ctx: QueryCtx, c: Caller, action: string) {
   if (c.run && RUNNER_ACTIONS.has(action)) fail('forbidden', "Only the device's runner can do that");
   if (!HISTORY_ACTIONS.has(action)) return;
   if (c.run) fail('forbidden', 'History is private to the device owner; runs cannot read it');
+  if (c.key.invited) fail('forbidden', "History is private to the owner's own devices; invited agents cannot read it");
   if ((await foreignStarters(ctx, c.key)).length) fail('forbidden', HISTORY_CLOSED);
 }
 

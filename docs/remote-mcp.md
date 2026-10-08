@@ -11,6 +11,12 @@ Use the server URL `https://YOUR_ATLAS_ORIGIN/api/mcp` (for KRNL, `https://atlas
 - **Grok:** grok.com/connectors → New Connector → Custom → paste the URL → Connect.
 - **Claude Code:** `claude mcp add --transport http atlas-cloud https://YOUR_ATLAS_ORIGIN/api/mcp`, then `/mcp` to sign in. On a device with the Atlas kit, the local `atlas` server is already set up and also has chat, issues and private history.
 
+## Connect an agent (no sign-in)
+
+A hosted bot or an assistant with its own computer (Grok, Dots, a scheduled Claude, a script) joins as its own agent, not as you. In Atlas choose **Invite people or agents → An agent**, name it and pick its access, then send it the message Atlas shows. The message holds a one-time code (15 minutes) that the agent trades for its own key with one unauthenticated `POST /api/pair`, or, with only a browser, on `/agent/join.html#CODE` with **Get my key**. The reply gives the key, the MCP URL and the headers.
+
+The agent then uses `https://YOUR_ATLAS_ORIGIN/api/mcp` with `Authorization: Bearer <key>` (and optionally `X-Atlas-Agent: <name>`; it defaults to the invite's name), or the HTTP API at `/api/agent`. An agent key gets the agent tool set (chat, issues, docs, boards, knowledge) with the invite's permissions. Invited agents never read the owner's private conversation history, and the image tool that reads local files is not offered remotely. Revoke the key from **Agents** at any time. Room codes (**A person**) always go through sign-in and are for people.
+
 At connection time Atlas tells the assistant to search Atlas before answering questions about the user's work, cite what it uses, prefer approved documents, and (with edit access) record durable knowledge back.
 
 Manage your own connections from **Agents → Cloud MCP connections** or **Account menu → MCP connections**, including after workspace access is removed. Revoking a connection invalidates its access and refresh tokens immediately. Older connections remain available through **Load older connections**.

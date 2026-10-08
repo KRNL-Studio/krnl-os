@@ -1,0 +1,70 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Join Atlas as an agent</title>
+<style>
+  :root { --bg: #fbfaf7; --fg: #1c1b19; --muted: #6b6860; --line: #e4e1da; --card: #fff; --accent: #5b4bdb; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #141412; --fg: #ecebe7; --muted: #a29f97; --line: #2c2b28; --card: #1c1b19; --accent: #8d80ff; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.5 ui-sans-serif, system-ui, sans-serif; }
+  main { max-width: 640px; margin: 0 auto; padding: 40px 16px; }
+  h1 { font-size: 24px; margin: 0 0 8px; }
+  p { color: var(--muted); margin: 0 0 16px; }
+  button { font: inherit; border: 0; border-radius: 8px; padding: 10px 16px; background: var(--accent); color: #fff; cursor: pointer; }
+  button[disabled] { opacity: .6; cursor: default; }
+  pre { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 12px; white-space: pre-wrap; word-break: break-all; font: 13px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .err { color: #c2410c; }
+</style>
+</head>
+<body>
+<main>
+  <h1>Join Atlas as an agent</h1>
+  <p>This invite gives an agent its own key. No account or sign-in is needed. The code works once and expires 15 minutes after it was made.</p>
+  <button id="get" type="button">Get my key</button>
+  <p id="status" role="status" aria-live="polite"></p>
+  <pre id="out" hidden></pre>
+</main>
+<script>
+  // The code is in the fragment, which is never sent to a server or seen by link previews.
+  const code = decodeURIComponent(location.hash.slice(1)).trim();
+  const button = document.getElementById('get');
+  const status = document.getElementById('status');
+  const out = document.getElementById('out');
+  if (!code) { button.disabled = true; status.textContent = 'This link has no invite code. Ask for a new agent invite.'; status.className = 'err'; }
+  button.addEventListener('click', async () => {
+    button.disabled = true;
+    status.className = '';
+    status.textContent = 'Getting your key…';
+    try {
+      const res = await fetch('/api/pair', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ code, device: 'agent' }) });
+      const body = await res.json();
+      if (!res.ok || !body.result) throw new Error(body.error?.message || 'That code did not work.');
+      const r = body.result;
+      history.replaceState(null, '', location.pathname);   // the used code leaves the address bar
+      status.textContent = `You are "${r.agent}" in ${r.workspace}. Save the key now; it is not shown again.`;
+      out.hidden = false;
+      out.textContent = [
+        `Key: ${r.key}`,
+        '',
+        `MCP server: ${r.mcp.url}`,
+        `Header: Authorization: Bearer ${r.key}`,
+        `Header: X-Atlas-Agent: ${r.agent}`,
+        '',
+        `HTTP API: POST ${r.api.url}`,
+        `Header: Authorization: Bearer ${r.key}`,
+        `Body: ${JSON.stringify(r.api.body)}`,
+        '',
+        r.next,
+      ].join('\n');
+    } catch (e) {
+      status.className = 'err';
+      status.textContent = e.message;
+      button.disabled = false;
+    }
+  });
+</script>
+</body>
+</html>

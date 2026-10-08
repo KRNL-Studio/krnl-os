@@ -143,7 +143,19 @@ http.route({
       .filter((f): f is { name: string; ready: boolean; note?: string } => typeof f?.name === 'string' && typeof f?.ready === 'boolean')
       .map((f) => ({ name: f.name.slice(0, 40), ready: f.ready, ...(typeof f.note === 'string' ? { note: f.note.slice(0, 200) } : {}) }));
     const r = await ctx.runMutation(internal.keys.redeemPairing, { code: b.code.slice(0, 40), device: b.device, found });
-    return r.ok ? json({ result: { key: r.key, workspace: r.workspace } }) : json({ error: { code: 'forbidden', message: r.error } }, 403);
+    if (!r.ok) return json({ error: { code: 'forbidden', message: r.error } }, 403);
+    // Everything an agent needs to start, so a hosted bot can connect from this one reply.
+    const origin = new URL(req.url).origin;
+    return json({
+      result: {
+        key: r.key,
+        workspace: r.workspace,
+        agent: r.label,
+        mcp: { url: `${origin}/api/mcp`, headers: { Authorization: `Bearer ${r.key}`, 'X-Atlas-Agent': r.label } },
+        api: { url: `${origin}/api/agent`, body: { agent: r.label, action: 'checkin', args: { doing: 'Joined Atlas' } } },
+        next: `Keep the key secret. Connect over MCP with the url and headers above, or POST the api body to the api url with "Authorization: Bearer <key>". Start with checkin, as "${r.label}".`,
+      },
+    });
   }),
 });
 
