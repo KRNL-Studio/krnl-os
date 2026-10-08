@@ -1,0 +1,65 @@
+import { v, ConvexError } from 'convex/values';
+import { internalAction } from './_generated/server';
+import { internal } from './_generated/api';
+import { READ_ACTIONS } from './agentApi';
+import { limiter } from './agentLimits';
+
+export const AGENT_STATUS: Record<string, number> = {
+  bad_request: 400,
+  unauthorized: 401,
+  forbidden: 403,
+  not_found: 404,
+  conflict: 409,
+  rate_limited: 429,
+};
+
+const RICH = ['doc_read', 'doc_write', 'doc_restore', 'knowledge_import', 'knowledge_export', 'knowledge_restore'];
+
+type Reply =
+  | { result: unknown }
+  | { error: { code: string; message: string }; status: number; retryAfter?: number };
+
+const limited = (retryAfter: number | undefined, reads: boolean): Reply => {
+  const seconds = Math.max(1, Math.ceil((retryAfter ?? 1000) / 1000));
+  const message = `Too many ${reads ? 'reads' : 'calls'}; try again in ${seconds}s${reads ? '. Use the live feed instead of polling.' : ''}`;
+  return { error: { code: 'rate_limited', message }, status: 429, retryAfter: seconds };
+};
+
+/**
+ * One agent call, by the hash of its credential (a device or invited key, a run's token, or the
+ * key behind a cloud agent's OAuth grant). POST /api/agent and the remote MCP endpoint both come
+ * through here, so every agent gets the same rules and the same per-key limits.
+ */
+export const dispatch = internalAction({
+  args: { tokenHash: v.string(), agent: v.string(), action: v.string(), args: v.any() },
+  returns: v.any(),
+  handler: async (ctx, { tokenHash, agent, action, args }): Promise<Reply> => {
+    try {
+      if (RICH.includes(action)) {
+        const { ok, retryAfter } = await limiter.limit(ctx, ['doc_read', 'knowledge_export'].includes(action) ? 'agentRead' : 'agentWrite', { key: tokenHash });
+        if (!ok) return limited(retryAfter, false);
+        return { result: await ctx.runAction(internal.knowledgeTransport.call, { tokenHash, agent, action, args: args ?? {} }) };
+      }
+      const call = { tokenHash, agent, action, args: args ?? {} };
+      if (READ_ACTIONS.has(action)) {
+        // Reads run as a query (no writes). Throttled per key, so a runaway poll loop cannot eat the plan.
+        const { ok, retryAfter } = await limiter.limit(ctx, 'agentRead', { key: tokenHash });
+        if (!ok) return limited(retryAfter, true);
+        const r = await ctx.runQuery(internal.agentApi.read, call);
+        if (!r.needsMember) return { result: r.result };
+      }
+      const result = await ctx.runMutation(internal.agentApi.call, call);
+      if (action === 'summon' && result && typeof result === 'object' && 'error' in result) {
+        const refusal = result as { error: { code: string; message: string } };
+        return { error: refusal.error, status: AGENT_STATUS[refusal.error.code] ?? 400 };
+      }
+      return { result };
+    } catch (e) {
+      if (e instanceof ConvexError) {
+        const d = e.data as { code?: string; message?: string };
+        return { error: { code: d.code ?? 'error', message: d.message ?? 'Failed' }, status: AGENT_STATUS[d.code ?? ''] ?? 400 };
+      }
+      throw e;
+    }
+  },
+});

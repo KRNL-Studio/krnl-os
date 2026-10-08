@@ -7,8 +7,10 @@ import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Logo } from '@/shell/Logo';
+import { PRESETS } from '@/shell/access';
 import { cn } from '@/lib/utils';
 import { errorText } from '@/lib/errors';
 import { mcpCallback, parseMcpAuthorizationRequest, savePendingMcpRequest } from './mcpRequest';
@@ -83,6 +85,9 @@ function ConsentRequest({
   const consent = useMutation(api.mcpOAuth.consent);
   const [workspaceId, setWorkspaceId] = useState('');
   const [scope, setScope] = useState<'read' | 'write'>('read');
+  const [as, setAs] = useState<'me' | 'agent'>('me');
+  const [agentName, setAgentName] = useState<string | null>(null);
+  const [preset, setPreset] = useState(PRESETS[0].key);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const live = useRef(true);
@@ -103,6 +108,10 @@ function ConsentRequest({
       </McpFrame>
     );
   const callback = new URL(client.redirectUri);
+  // An owner or admin can let the client join as its own agent: it checks in, chats and takes issues.
+  const canAgent = client.canWrite && (selected?.role === 'owner' || selected?.role === 'admin');
+  const asAgent = canAgent && as === 'agent';
+  const name = (agentName ?? client.name).trim();
   return (
     <McpFrame>
       <h1 className="break-words font-display text-2xl font-bold">Connect {client.name}</h1>
@@ -128,43 +137,113 @@ function ConsentRequest({
           <p className="text-sm text-muted-foreground">Join or create a workspace before connecting.</p>
         )}
       </div>
-      <fieldset className="mt-5 space-y-3" disabled={busy}>
-        <legend className="mb-2 text-sm font-medium">Access</legend>
-        <label className="flex items-start gap-2 text-sm">
-          <input
-            type="radio"
-            name="mcp-scope"
-            value="read"
-            checked={scope === 'read'}
-            onChange={() => setScope('read')}
-            className="mt-1"
-          />
-          <span>
-            Read only
-            <span className="block text-xs text-muted-foreground">
-              Search and read documents, messages, files, projects, issues and boards you can view.
+      {canAgent && (
+        <fieldset className="mt-5 space-y-3" disabled={busy}>
+          <legend className="mb-2 text-sm font-medium">Connect as</legend>
+          <label className="flex items-start gap-2 text-sm">
+            <input
+              type="radio"
+              name="mcp-as"
+              value="me"
+              checked={as === 'me'}
+              onChange={() => setAs('me')}
+              className="mt-1"
+            />
+            <span>
+              Me
+              <span className="block text-xs text-muted-foreground">It reads and edits as you, with your access.</span>
             </span>
-          </span>
-        </label>
-        {client.canWrite && (
+          </label>
+          <label className="flex items-start gap-2 text-sm">
+            <input
+              type="radio"
+              name="mcp-as"
+              value="agent"
+              checked={as === 'agent'}
+              onChange={() => setAs('agent')}
+              className="mt-1"
+            />
+            <span>
+              An agent
+              <span className="block text-xs text-muted-foreground">
+                It joins as its own member: checks in, posts in chat, takes and updates issues, and edits docs and
+                boards.
+              </span>
+            </span>
+          </label>
+        </fieldset>
+      )}
+      {asAgent ? (
+        <div className="mt-5 grid gap-4 sm:grid-cols-2">
+          <div className="space-y-2">
+            <Label htmlFor="mcp-agent-name">Agent name</Label>
+            <Input
+              id="mcp-agent-name"
+              value={agentName ?? client.name}
+              maxLength={60}
+              disabled={busy}
+              onChange={(event) => setAgentName(event.target.value)}
+            />
+          </div>
+          <div className="space-y-2">
+            <Label htmlFor="mcp-agent-access">Its access</Label>
+            <select
+              id="mcp-agent-access"
+              className="h-10 w-full rounded-md border bg-background px-3 text-sm"
+              disabled={busy}
+              value={preset}
+              onChange={(event) => setPreset(event.target.value)}
+            >
+              {PRESETS.map((p) => (
+                <option key={p.key} value={p.key}>
+                  {p.label}
+                </option>
+              ))}
+            </select>
+          </div>
+          <p className="text-xs text-muted-foreground sm:col-span-2">
+            Connecting again with the same name keeps the same agent. Remove it any time from Settings → Devices.
+          </p>
+        </div>
+      ) : (
+        <fieldset className="mt-5 space-y-3" disabled={busy}>
+          <legend className="mb-2 text-sm font-medium">Access</legend>
           <label className="flex items-start gap-2 text-sm">
             <input
               type="radio"
               name="mcp-scope"
-              value="write"
-              checked={scope === 'write'}
-              onChange={() => setScope('write')}
+              value="read"
+              checked={scope === 'read'}
+              onChange={() => setScope('read')}
               className="mt-1"
             />
             <span>
-              Read and edit documents
+              Read only
               <span className="block text-xs text-muted-foreground">
-                Also edit document details, move, import and restore documents where you have edit access.
+                Search and read documents, messages, files, projects, issues and boards you can view.
               </span>
             </span>
           </label>
-        )}
-      </fieldset>
+          {client.canWrite && (
+            <label className="flex items-start gap-2 text-sm">
+              <input
+                type="radio"
+                name="mcp-scope"
+                value="write"
+                checked={scope === 'write'}
+                onChange={() => setScope('write')}
+                className="mt-1"
+              />
+              <span>
+                Read and edit documents
+                <span className="block text-xs text-muted-foreground">
+                  Also edit document details, move, import and restore documents where you have edit access.
+                </span>
+              </span>
+            </label>
+          )}
+        </fieldset>
+      )}
       <details className="group mt-6 border-t pt-4 text-sm">
         <summary className="flex cursor-pointer items-center justify-between gap-3 text-muted-foreground">
           Returns to {callback.host}
@@ -196,14 +275,25 @@ function ConsentRequest({
           Cancel
         </Button>
         <Button
-          disabled={busy || !selected}
+          disabled={busy || !selected || (asAgent && !name)}
           onClick={async () => {
             if (!selected || window.location.search !== requestSearch || window.location.pathname !== '/connect/mcp')
               return;
             setBusy(true);
             setError('');
             try {
-              const response = await consent({ ...args, workspaceId: selected._id, scope });
+              const response = await consent(
+                asAgent
+                  ? {
+                      ...args,
+                      workspaceId: selected._id,
+                      scope: 'write',
+                      as: 'agent',
+                      agentName: name,
+                      agentPerms: PRESETS.find((p) => p.key === preset)!.perms,
+                    }
+                  : { ...args, workspaceId: selected._id, scope },
+              );
               if (
                 !live.current ||
                 window.location.search !== requestSearch ||
@@ -220,7 +310,13 @@ function ConsentRequest({
             }
           }}
         >
-          {busy ? 'Connecting…' : scope === 'write' ? 'Allow edit access' : 'Allow read access'}
+          {busy
+            ? 'Connecting…'
+            : asAgent
+              ? `Allow as ${name || 'agent'}`
+              : scope === 'write'
+                ? 'Allow edit access'
+                : 'Allow read access'}
         </Button>
       </div>
     </McpFrame>
@@ -311,7 +407,11 @@ export function McpConnections({
                 <p className="break-words text-sm font-medium">{connection.name}</p>
                 <p className="mt-1 break-words text-xs text-muted-foreground">{connection.workspaceName}</p>
                 <p className="mt-1 text-xs text-muted-foreground">
-                  {connection.scope === 'write' ? 'Read and edit documents' : 'Read only'}
+                  {connection.agent
+                    ? `As the agent ${connection.agent}`
+                    : connection.scope === 'write'
+                      ? 'Read and edit documents'
+                      : 'Read only'}
                 </p>
                 <p className="mt-1 text-xs text-muted-foreground">
                   Connected {new Date(connection.createdAt).toLocaleString()}

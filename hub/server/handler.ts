@@ -76,44 +76,56 @@ async function runCall(root: Root, call: Call) {
 
 export type HandlerOptions = { waitUntil?: (p: Promise<unknown>) => void };
 
-/** For an agent key: the kit's whole catalog, named by the key (or X-Atlas-Agent) instead of an
- *  `agent` argument. Not the image upload, which reads a local file, nor the owner's history. */
+const withoutAgentArg = (tool: McpTool): McpTool => {
+  const properties = { ...(tool.inputSchema.properties as Record<string, unknown>) };
+  delete properties.agent;
+  return { ...tool, inputSchema: { ...tool.inputSchema, properties, required: ((tool.inputSchema.required as string[]) ?? []).filter((key) => key !== 'agent') } };
+};
+
+/** The search/fetch pair that ChatGPT's knowledge connectors and deep research call. */
+const KNOWLEDGE_PAIR: McpTool[] = [
+  {
+    name: 'search',
+    description: "Search the user's Atlas knowledge base (documents, chat, issues, boards). Returns result ids for fetch.",
+    inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
+    action: 'search',
+    readOnly: true,
+  },
+  {
+    name: 'fetch',
+    description: 'Read the full text of one Atlas search result by its id.',
+    inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
+    action: 'fetch',
+    readOnly: true,
+  },
+];
+
+/** For an agent: search/fetch and the kit's whole catalog, named by the key or the connection instead
+ *  of an `agent` argument. Not the image upload, which reads a local file, nor the owner's history. */
 let agentCatalog: McpTool[] | null = null;
 function agentTools(): McpTool[] {
-  return (agentCatalog ??= createTools()
-    .filter((tool) => tool.action !== 'board_image' && !/history/.test(tool.action))
-    .map((tool) => {
-      const properties = { ...(tool.inputSchema.properties as Record<string, unknown>) };
-      delete properties.agent;
-      return { ...tool, inputSchema: { ...tool.inputSchema, properties, required: ((tool.inputSchema.required as string[]) ?? []).filter((key) => key !== 'agent') } };
-    }));
+  return (agentCatalog ??= [
+    ...KNOWLEDGE_PAIR,
+    ...createTools().filter((tool) => tool.action !== 'board_image' && !/history/.test(tool.action)).map(withoutAgentArg),
+  ]);
 }
 
-/** The remote MCP catalog: the local kit's tools without its device `agent` name, plus the
- *  search/fetch pair that ChatGPT's knowledge connectors call. Built once per instance. */
+/** The remote MCP catalog for a person's connection: search/fetch and the local kit's tools without
+ *  its device `agent` name. Built once per instance. */
 let remoteCatalog: McpTool[] | null = null;
 function remoteTools(): McpTool[] {
-  return (remoteCatalog ??= [
-    {
-      name: 'search',
-      description: "Search the user's Atlas knowledge base (documents, chat, issues, boards). Returns result ids for fetch.",
-      inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
-      action: 'search',
-      readOnly: true,
-    },
-    {
-      name: 'fetch',
-      description: 'Read the full text of one Atlas search result by its id.',
-      inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
-      action: 'fetch',
-      readOnly: true,
-    },
-    ...createTools().map((tool) => {
-      const properties = { ...(tool.inputSchema.properties as Record<string, unknown>) };
-      delete properties.agent;
-      return { ...tool, inputSchema: { ...tool.inputSchema, properties, required: ((tool.inputSchema.required as string[]) ?? []).filter((key) => key !== 'agent') } };
-    }),
-  ]);
+  return (remoteCatalog ??= [...KNOWLEDGE_PAIR, ...createTools().map(withoutAgentArg)]);
+}
+
+/** ChatGPT's knowledge connectors expect search → {results:[{id,title,url}]} and fetch → one full result. */
+async function knowledgePair(action: 'search' | 'fetch', args: Record<string, unknown>, read: (name: string, a: Record<string, unknown>) => Promise<any>) {
+  if (action === 'search') {
+    const found = await read('knowledge_search', { query: args.query, limit: 20 });
+    return { results: found.results.map((hit: { type: string; id: string; title: string; url: string; snippet: string }) => ({ id: `${hit.type}:${hit.id}`, title: hit.title, url: hit.url, text: hit.snippet })) };
+  }
+  const hit = await read('knowledge_fetch', { id: args.id });
+  const { id, title, text, url, ...metadata } = hit;
+  return { id, title, text, url, metadata };
 }
 
 export async function handle(req: Request, opts: HandlerOptions = {}): Promise<Response> {
@@ -139,12 +151,14 @@ export async function handle(req: Request, opts: HandlerOptions = {}): Promise<R
         authenticate: async (token, request) => {
           const tokenHash = createHash('sha256').update(token).digest('hex');
           const p = await runQuery(newRoot(null), { component: '', udfPath: 'mcpOAuth:authenticate' }, { tokenHash, resource: mcpResource() });
+          // A connection approved as an agent speaks as that agent, with the key made for it.
+          if (p?.agent) return { kind: 'agent' as const, tokenHash: p.agent.tokenHash, agent: p.agent.name, scope: 'write' as const };
           if (p) return { grantId: p.grantId, memberId: p.memberId, workspaceId: p.workspaceId, scope: p.scope, tokenHash };
           // Not an OAuth token: an agent key works too, so a bot with no browser can connect.
           const key = await runQuery(newRoot(null), { component: '', udfPath: 'keys:agentKey' }, { tokenHash });
           if (!key) return null;
           const named = (request.headers.get('x-atlas-agent') ?? '').trim().slice(0, 60);
-          return { kind: 'agent' as const, token, agent: named && !/[<>\n]/.test(named) ? named : key.label, scope: 'write' as const };
+          return { kind: 'agent' as const, tokenHash, agent: named && !/[<>\n]/.test(named) ? named : key.label, scope: 'write' as const };
         },
         oauth: async (operation, args) => {
           const root = newRoot(null);
@@ -154,18 +168,17 @@ export async function handle(req: Request, opts: HandlerOptions = {}): Promise<R
         },
         call: async (p, action, args) => {
           if (p.kind === 'agent') {
-            // The agent API decides everything an agent may do, with its own limits; call it as the agent would.
-            const reply = await handle(
-              new Request(`${origin}/api/agent`, {
-                method: 'POST',
-                headers: { 'authorization': `Bearer ${p.token}`, 'content-type': 'application/json' },
-                body: JSON.stringify({ agent: p.agent, action, args }),
-              }),
-              opts,
-            );
-            const body = (await reply.json().catch(() => ({}))) as { result?: unknown; error?: { message?: string } };
-            if (body.error || !reply.ok) throw new Error(body.error?.message ?? `Atlas answered ${reply.status}`);
-            return body.result;
+            // The agent API decides everything an agent may do, with its own limits.
+            const dispatch = async (name: string, a: Record<string, unknown>) => {
+              const root = newRoot(null);
+              root.credential = { tokenHash: p.tokenHash, agent: p.agent };
+              try {
+                const reply = await runAction(root, { component: '', udfPath: 'agentDispatch:dispatch' }, { tokenHash: p.tokenHash, agent: p.agent, action: name, args: a });
+                if ('error' in reply) throw new Error(reply.error.message);
+                return reply.result;
+              } finally { later.push(...root.background); }
+            };
+            return action === 'search' || action === 'fetch' ? await knowledgePair(action, args, dispatch) : await dispatch(action, args);
           }
           const root = newRoot(null);
           root.credential = { tokenHash: p.tokenHash, agent: '', mcp: true };
@@ -175,16 +188,7 @@ export async function handle(req: Request, opts: HandlerOptions = {}): Promise<R
             }
             if (['doc_metadata', 'doc_move'].includes(action)) return await runMutation(root, { component: '', udfPath: 'agentApi:remoteCall' }, { tokenHash: p.tokenHash, action, args });
             const read = (name: string, a: Record<string, unknown>) => runQuery(root, { component: '', udfPath: 'agentApi:remoteRead' }, { tokenHash: p.tokenHash, action: name, args: a });
-            // ChatGPT's knowledge connectors expect search → {results:[{id,title,url}]} and fetch → one full result.
-            if (action === 'search') {
-              const found = await read('knowledge_search', { query: args.query, limit: 20 });
-              return { results: found.results.map((hit: { type: string; id: string; title: string; url: string; snippet: string }) => ({ id: `${hit.type}:${hit.id}`, title: hit.title, url: hit.url, text: hit.snippet })) };
-            }
-            if (action === 'fetch') {
-              const hit = await read('knowledge_fetch', { id: args.id });
-              const { id, title, text, url, ...metadata } = hit;
-              return { id, title, text, url, metadata };
-            }
+            if (action === 'search' || action === 'fetch') return await knowledgePair(action, args, read);
             return await read(action, args);
           } finally { later.push(...root.background); }
         },

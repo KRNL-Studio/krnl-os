@@ -303,6 +303,9 @@ export default defineSchema({
     resource: v.string(),
     createdAt: v.number(),
     revokedAt: v.optional(v.number()),
+    // Approved as an agent: the connection speaks as this agent, with an invited key made for it.
+    agentKeyId: v.optional(v.id('apiKeys')),
+    agentName: v.optional(v.string()),
   }).index('by_userId', ['userId']),
   mcpCodes: defineTable({
     codeHash: v.string(),

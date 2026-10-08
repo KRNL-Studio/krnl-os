@@ -118,6 +118,11 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
   if ('error' in chain) return { error: chain.error };
   const device = await deviceFor(ctx, agent);
   if (!device) return { error: { code: 'bad_request', message: `${agent.name} has no connected device with an active human owner. Ask its owner to reconnect it on the Agents page.` } };
+  if (device.key.invited) {
+    // A hosted agent (an agent invite or a cloud connection) runs where it lives, not on a runner here.
+    const status = await ctx.db.query('agentStatus').withIndex('by_memberId', (q) => q.eq('memberId', agent.agent?.hostId ?? agent._id)).unique();
+    if (!status?.runner) return { error: { code: 'bad_request', message: `${agent.name} is a cloud agent, so Atlas cannot start it. Mention it or assign it an issue; it sees that in its inbox when it next checks in.` } };
+  }
   const accountable = await starterFor(ctx, by);
   if (!accountable) return { error: { code: 'forbidden', message: `Cannot resolve everyone behind ${by.name} to an active human device owner. Try again when its held runs are released.` } };
   // Quotas belong to the requesting device owner. More people are safe to carry only when they

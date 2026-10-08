@@ -4,6 +4,7 @@ type Loader = () => Promise<Record<string, unknown>>;
 
 export const appModules: Record<string, Loader> = {
   agentApi: () => import('../convex/agentApi'),
+  agentDispatch: () => import('../convex/agentDispatch'),
   agentLimits: () => import('../convex/agentLimits'),
   agentLive: () => import('../convex/agentLive'),
   agents: () => import('../convex/agents'),

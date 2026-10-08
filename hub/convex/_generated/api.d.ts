@@ -9,6 +9,7 @@
  */
 
 import type * as agentApi from "../agentApi.js";
+import type * as agentDispatch from "../agentDispatch.js";
 import type * as agentLimits from "../agentLimits.js";
 import type * as agentLive from "../agentLive.js";
 import type * as agents from "../agents.js";
@@ -60,6 +61,7 @@ import type {
 
 declare const fullApi: ApiFromModules<{
   agentApi: typeof agentApi;
+  agentDispatch: typeof agentDispatch;
   agentLimits: typeof agentLimits;
   agentLive: typeof agentLive;
   agents: typeof agents;
