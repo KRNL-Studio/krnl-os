@@ -24,12 +24,14 @@ import {
   type ViewRequest,
 } from '../shared/databases';
 import {
+  databaseProfiler,
   databaseRowsFor,
   databaseView,
   finishPropertyConversion,
   insertDocuments,
   replaceDocuments,
   clearDatabaseComputed,
+  archiveCreatedRows,
 } from '../server/engine/runtime';
 
 import {
@@ -44,6 +46,7 @@ import {
 import {
   computeRows,
   refreshComputed,
+  refreshInsertedComputed,
   storeComputed,
   computedReferences,
   computedRelations,
@@ -370,6 +373,7 @@ export async function addFor(
   template?: string,
   actorId: Id<'members'> = me._id,
 ) {
+  const mark = databaseProfiler('add');
   const database = await databaseFor(ctx, me, databaseId, 'edit');
   if (database.conversion) fail('conflict', 'A property is being converted. Try again when it finishes.');
   if (!Array.isArray(rows) || rows.length < 1 || rows.length > 500 || batchId.length > 200)
@@ -389,6 +393,7 @@ export async function addFor(
   const inputs: Values[] = [];
   for (const input of rows)
     inputs.push(validateValues(database.properties, await resolveRelations(ctx, me, database.properties, input)));
+  mark('validate');
   const originals = new Map<string, Values>();
   if (keyProperty && inputs.some((input) => input[keyProperty] == null)) fail('bad_request', 'Every row needs a key');
   const found = keyProperty
@@ -441,6 +446,7 @@ export async function addFor(
         databaseId,
         rowId: row._id,
         propertyId: '__created',
+        kind: 'created',
         before: null,
         after: true,
         by: actorId,
@@ -452,7 +458,7 @@ export async function addFor(
     if (!originals.has(row._id)) originals.set(row._id, row.values);
     await references(ctx, me, database.properties, input, fresh.has(row._id) ? preset?.pageId : row.pageId);
     for (const [id, after] of Object.entries(input))
-      if (stableSerialize(row.values[id] ?? null) !== stableSerialize(after))
+      if (!fresh.has(row._id) && stableSerialize(row.values[id] ?? null) !== stableSerialize(after))
         changes.push({
           workspaceId: me.workspaceId,
           databaseId,
@@ -473,6 +479,7 @@ export async function addFor(
       await ctx.db.patch('docs', row.pageId, { title: displayValue(full[title.id]) });
     ids.push(row._id);
   }
+  mark('stage');
   await insertDocuments(
     'databaseRows',
     [...staged.values()].filter((r) => fresh.has(r._id)),
@@ -481,6 +488,7 @@ export async function addFor(
     'databaseRows',
     [...staged.values()].filter((r) => !fresh.has(r._id)),
   );
+  mark('rows');
   for (const row of staged.values())
     await syncRelations(ctx, me, database, row._id, originals.get(row._id) ?? {}, row.values, batchId);
   await ctx.db.patch('databases', databaseId, {
@@ -494,17 +502,21 @@ export async function addFor(
       const row = (await ctx.db.get('databaseRows', id))!;
       const values = copyFileValues(database.properties, row.values, copied);
       await ctx.db.patch('databaseRows', id, { values });
-      for (const change of changes)
-        if (change.rowId === id && database.properties.some((p) => p.id === change.propertyId && p.type === 'files'))
-          change.after = copyFileValues(
-            database.properties,
-            { [change.propertyId as string]: change.after } as Values,
-            copied,
-          )[change.propertyId as string];
     }
   }
+  mark('relations_templates');
   await insertDocuments('databaseChanges', changes);
-  await refreshComputed(ctx, [...staged.keys()]);
+  mark('history');
+  if (!preset?.pageId && !database.properties.some((p) => p.type === 'relation')) {
+    await refreshInsertedComputed(
+      ctx,
+      database,
+      [...staged.values()].filter((row) => fresh.has(row._id)),
+    );
+    const existing = [...staged.keys()].filter((id) => !fresh.has(id));
+    if (existing.length) await refreshComputed(ctx, existing);
+  } else await refreshComputed(ctx, [...staged.keys()]);
+  mark('computed');
   return { ids, batchId, added: fresh.size, updated: rows.length - fresh.size };
 }
 export const rowsAdd = mutation({
@@ -774,6 +786,13 @@ export const undo = mutation({
   returns: v.any(),
   handler: async (ctx, a) => {
     const { me, database } = await signed(ctx, a.databaseId, 'edit');
+    let restored = 0;
+    if (!a.cursor && !database.properties.some((p) => p.type === 'relation')) {
+      const creations = await archiveCreatedRows(database._id, a.batchId, a.undoId, me._id, database.properties);
+      restored = creations.restored;
+      if (restored) await ctx.db.patch('databases', database._id, { rowCount: database.rowCount - restored });
+      if (creations.complete) return { cursor: null, restored, conflicts: 0 };
+    }
     const currentBatch = await ctx.db
       .query('databaseChanges')
       .withIndex('by_undoDatabaseId_and_batchId', (q) => q.eq('undoDatabaseId', a.databaseId).eq('batchId', a.batchId))
@@ -787,7 +806,6 @@ export const undo = mutation({
           q.eq('databaseId', a.databaseId).eq('batchId', a.batchId),
         );
     const page = await selected.order('desc').paginate({ numItems: 500, cursor: a.cursor ?? null });
-    let restored = 0;
     let conflicts = 0;
     for (const c of page.page) {
       if (c.undoneBy || c.pending || c.derived) continue;

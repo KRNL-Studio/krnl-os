@@ -193,8 +193,8 @@ test('template attachments are privately copied and survive template removal', a
           databaseId,
           rowId: row._id as Id<'databaseRows'>,
         })
-      ).page.find((c: { propertyId: string }) => c.propertyId === 'files')!.after,
-    ).toEqual([attachment!.storageId]);
+      ).page,
+    ).toMatchObject([{ propertyId: '__created', kind: 'created' }]);
     expect(await t.run(async (ctx) => documentMarkdown((await liveDocument(ctx, pageId)).doc))).toContain(
       attachment!.storageId,
     );

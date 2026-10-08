@@ -249,9 +249,11 @@ function CellHistory({ data, rowId }: { data: RowData; rowId: Id<'databaseRows'>
                         ? 'Order'
                         : 'Removed property')}
               </p>
-              <p className="break-words">
-                {displayValue(c.before, property) || 'Empty'} → {displayValue(c.after, property) || 'Empty'}
-              </p>
+              {c.propertyId !== '__created' && (
+                <p className="break-words">
+                  {displayValue(c.before, property) || 'Empty'} → {displayValue(c.after, property) || 'Empty'}
+                </p>
+              )}
               <p className="text-muted-foreground">
                 {c.author} · {new Date(c.at).toLocaleString()}
               </p>

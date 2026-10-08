@@ -191,6 +191,7 @@ export default defineSchema({
     databaseId: v.id('databases'),
     rowId: v.id('databaseRows'),
     propertyId: v.string(),
+    kind: v.optional(v.literal('created')),
     before: v.any(),
     after: v.any(),
     by: v.id('members'),

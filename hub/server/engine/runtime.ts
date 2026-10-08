@@ -80,6 +80,8 @@ export type Root = {
   /** A write conflict seen inside a syscall. Convex's wrapper rethrows syscall errors as plain
    *  Errors, dropping Postgres's code, so the retry loop looks here. */
   conflict: unknown;
+  /** Opt-in diagnostics for local fixtures; never included in client notices. */
+  profile?: (phase: string, ms: number) => void;
 };
 
 /* A transaction's lifetime, shared by everything running inside it. When a function fails,
@@ -112,6 +114,18 @@ const current = () => {
 
 export function newRoot(identity: Identity | null): Root {
   return { identity, reads: new Map(), writes: new Map(), background: [], scopeCache: new Map(), conflict: null };
+}
+
+/** Consecutive phase timings only when the request opts into diagnostics. */
+export function databaseProfiler(prefix: string): (phase: string) => void {
+  const profile = current().root.profile;
+  if (!profile) return () => {};
+  let prior = performance.now();
+  return (phase: string) => {
+    const now = performance.now();
+    profile(`${prefix}.${phase}`, now - prior);
+    prior = now;
+  };
 }
 
 function exec(root: Root, kind: Exec['kind'], component: string, tx: Tx | null, gate: Gate = { open: true, parent: null }): Exec {
@@ -220,9 +234,11 @@ async function noteWrite(e: Exec, t: TableInfo, ...docs: (Record<string, any> | 
 export async function databaseView(databaseId: string, properties: Property[], request: ViewRequest): Promise<ViewResult> {
   const e = current();
   if (e.component) throw new Error('Database views belong to the app');
+  const mark = databaseProfiler('view');
   const query = compileDatabaseView(databaseId, properties, request, D());
   addTo(e.root.reads, `id:${databaseId}`, 'databaseRows');
   const result = (await dbOf(e).unsafe(query.text, query.values as never[]))[0] as unknown as Omit<ViewResult, 'rows'> & { rows: (ViewResult['rows'][number] & { __keys?: unknown[] })[] };
+  mark('sql');
   const more = result.rows.length > query.limit;
   result.rows = result.rows.slice(0, query.limit);
   const keys = result.rows[result.rows.length - 1]?.__keys;
@@ -243,10 +259,11 @@ export async function databaseView(databaseId: string, properties: Property[], r
     // The cursor still belongs to the limited matching rows. Insert ancestor-only
     // context in that same root/path order before exposing the page to clients.
     if (context.length) result.rows.sort((a, b) => compareKeys(rowKeys(a, request), rowKeys(b, request), request));
-    const parents = await dbOf(e).unsafe(`select distinct doc->>'parentId' as id from ${D()} where tbl = 'databaseRows' and doc->>'databaseId' = $1 and doc->'archived' = 'false'::jsonb and doc->>'parentId' = any($2::text[])`, [databaseId, result.rows.map((r) => r._id)]);
+    const parents = await dbOf(e).unsafe(`select distinct doc->>'parentId' as id from ${D()} where tbl = 'databaseRows' and doc->'databaseId' = to_jsonb($1::text) and doc->'archived' = 'false'::jsonb and doc->'parentId' = any(array(select to_jsonb(id) from unnest($2::text[]) id))`, [databaseId, result.rows.map((r) => r._id)]);
     const hasChildren = new Set(parents.map((r) => r.id));
     for (const row of result.rows) row.hasChildren = hasChildren.has(row._id);
   }
+  mark('context');
   result.fingerprint = query.fingerprint;
   return result;
 }
@@ -298,16 +315,36 @@ export async function insertDocuments(table: string, documents: Record<string, a
   const tx = needTx(e);
   const t = tableFor(e.component, table);
   if (documents.length > 50_000) throw new Error('Batch is too large');
+  const mark = databaseProfiler(`insert.${table}`);
+  const common: Record<string, any> = {};
+  let validator = t.documentType;
+  if (t.key === 'databaseChanges' && documents.length >= 500) {
+    const first = systemFree(documents[0]);
+    check(t, first);
+    for (const [key, value] of Object.entries(first))
+      if (value !== undefined && documents.every((document) => Object.is(document[key], value))) common[key] = value;
+    validator = { ...t.documentType, value: Object.fromEntries(Object.entries(t.documentType.value).filter(([key]) => !(key in common))) };
+  }
   const rows = documents.map((document) => {
     const fields = systemFree(document);
-    check(t, fields);
-    const id = typeof document._id === 'string' ? document._id : newId(t.number);
-    tableOfId(e, id, table);
+    for (const key of Object.keys(common)) delete fields[key];
+    if (validator) validate(validator, fields, t.key);
+    const supplied = typeof document._id === 'string';
+    const id: string = supplied ? document._id : newId(t.number);
+    if (supplied) tableOfId(e, id, table);
     const time = typeof document._creationTime === 'number' ? document._creationTime : creationTime();
     if (!Number.isFinite(time)) throw new Error('Invalid creation time');
     return { id, tbl: t.key, creation_time: time, doc: documentJson(t, fields) };
   });
-  if (rows.length >= 500) {
+  mark('encode');
+  if (Object.keys(common).length) {
+    // Parse shared batch metadata once. Every cell remains a full, independently
+    // indexed history document in the same serializable transaction.
+    await tx.unsafe(
+      `insert into ${D()} select id, $2, creation_time, $3::text::jsonb || doc from jsonb_to_recordset($1::text::jsonb) as x(id text, creation_time double precision, doc jsonb)`,
+      [JSON.stringify(rows.map(({ id, creation_time, doc }) => ({ id, creation_time, doc }))), t.key, JSON.stringify(documentJson(t, common))],
+    );
+  } else if (rows.length >= 500) {
     const escape = (value: string) => value.replace(/\\/g, '\\\\').replace(/\t/g, '\\t').replace(/\n/g, '\\n').replace(/\r/g, '\\r');
     const chunks = function* () {
       for (let start = 0; start < rows.length; start += 2000)
@@ -323,13 +360,27 @@ export async function insertDocuments(table: string, documents: Record<string, a
       [JSON.stringify(rows)],
     );
   }
-  for (let i = 0; i < rows.length; i++) await noteWrite(e, t, { ...documents[i], _id: rows[i].id });
+  mark('write');
+  if (t.key === 'databaseChanges' && documents.length) {
+    addTo(e.writes, 'global', t.key);
+    const seen = new Set<string>();
+    for (const document of documents) {
+      addTo(e.writes, `ws:${document.workspaceId}`, t.key);
+      for (const [key, value] of Object.entries(document))
+        if (key !== '_id' && typeof value === 'string' && !seen.has(value)) {
+          seen.add(value);
+          if (pinnable(value)) addTo(e.writes, `id:${value}`, t.key);
+        }
+    }
+  } else for (let i = 0; i < rows.length; i++) await noteWrite(e, t, { ...documents[i], _id: rows[i].id });
+  mark('notices');
   return rows.map((r) => r.id);
 }
 export async function replaceDocuments(table: string, documents: Record<string, any>[]) {
   const e = current();
   const tx = needTx(e);
   const t = tableFor(e.component, table);
+  if (!documents.length) return;
   if (documents.length > 500) throw new Error('Batch is too large');
   const rows = documents.map((document) => {
     tableOfId(e, document._id, table);
@@ -342,6 +393,53 @@ export async function replaceDocuments(table: string, documents: Record<string, 
     [JSON.stringify(rows), t.key],
   );
   for (const document of documents) await noteWrite(e, t, document);
+}
+
+/** Archive ordinary creations in one statement after the app's database ACL
+ * check. Rows needing hierarchy, page or relation side effects use normal undo.
+ * A later write protects the entire created row, as in the legacy undo path. */
+export async function archiveCreatedRows(databaseId: string, batchId: string, undoId: string, memberId: string, properties: Property[]) {
+  const e = current();
+  const tx = needTx(e);
+  const mark = databaseProfiler('undoCreated');
+  const now = Date.now();
+  const automatic = Object.fromEntries(properties.filter((p) => ['edited_time', 'edited_by'].includes(p.type)).map((p) => [p.id, p.type === 'edited_time' ? now : memberId]));
+  // Scope estimates can be stale immediately after import. Fence the ID lookup
+  // before scope/parent checks, so it cannot become a repeated database scan.
+  const rows = await tx.unsafe(
+    `with eligible as materialized (
+      select c.id as change_id, r.id as row_id
+      from ${D()} c join lateral (select id, creation_time, doc from ${D()} where id = c.doc->>'rowId' and tbl = 'databaseRows' limit 1) r on true
+      where c.tbl = 'databaseChanges' and c.doc->'undoDatabaseId' = to_jsonb($1::text) and c.doc->'batchId' = to_jsonb($2::text)
+        and r.doc->'databaseId' = to_jsonb($1::text)
+        and c.doc->>'kind' = 'created' and c.doc->>'propertyId' = '__created' and c.doc->'undoneBy' is null
+        and coalesce(c.doc->'pending', 'false'::jsonb) = 'false'::jsonb and coalesce(c.doc->'derived', 'false'::jsonb) = 'false'::jsonb
+        and r.doc->'archived' = 'false'::jsonb and r.doc->'pageId' is null and r.doc->'parentId' is null
+        and not exists (select 1 from ${D()} child where child.tbl = 'databaseRows' and child.doc->'databaseId' = to_jsonb($1::text) and child.doc->'parentId' = to_jsonb(r.id))
+        and not exists (select 1 from ${D()} edge where edge.tbl = 'databaseRelationEdges' and edge.doc->'targetId' = to_jsonb(r.id))
+        and not exists (select 1 from ${D()} later where later.tbl = 'databaseChanges' and later.doc->'rowId' = c.doc->'rowId' and later.creation_time > c.creation_time and later.doc->'batchId' <> to_jsonb($2::text) and later.doc->'batchId' <> to_jsonb($3::text))
+    ), marked as (
+      update ${D()} c set doc = c.doc || jsonb_build_object('undoneBy', $3::text) from eligible e where c.id = e.change_id returning c.id
+    )
+    update ${D()} r set doc = r.doc || jsonb_build_object('archived', true, 'editedAt', $4::double precision, 'editedBy', $5::text, 'values', (r.doc->'values') || $6::text::jsonb)
+    from eligible e where r.id = e.row_id returning r.id, r.creation_time, r.doc`,
+    [databaseId, batchId, undoId, now, memberId, JSON.stringify(automatic)],
+  );
+  mark('archive');
+  const rowTable = tableFor('', 'databaseRows');
+  for (const row of rows) await noteWrite(e, rowTable, { ...row.doc, _id: row.id });
+  await insertDocuments('databaseChanges', rows.map((row) => ({
+    workspaceId: row.doc.workspaceId, databaseId, rowId: row.id, propertyId: '__archived',
+    before: false, after: true, by: memberId, at: now, batchId: undoId, undoDatabaseId: databaseId,
+  })));
+  addTo(e.root.reads, `id:${databaseId}`, 'databaseChanges');
+  mark('history');
+  const remaining = rows.length ? await tx.unsafe(
+    `select 1 from ${D()} where tbl = 'databaseChanges' and coalesce(doc->'undoDatabaseId', doc->'databaseId') = to_jsonb($1::text) and doc->'batchId' = to_jsonb($2::text) and doc->'undoneBy' is null and coalesce(doc->'pending', 'false'::jsonb) = 'false'::jsonb and coalesce(doc->'derived', 'false'::jsonb) = 'false'::jsonb limit 1`,
+    [databaseId, batchId],
+  ) : [true];
+  mark('remaining');
+  return { restored: rows.length, complete: !remaining.length };
 }
 export async function finishPropertyConversion(
   databaseId: string,

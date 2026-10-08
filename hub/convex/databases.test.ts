@@ -397,7 +397,7 @@ test('batched imports roll back invalid rows, merge repeated keys and retain per
   expect((await owner.query(api.databases.row, { databaseId, rowId: imported.ids[0] }))!.values.amount).toBe(2);
 });
 
-test('large history COPY preserves escaped text and rolls back with its enclosing mutation', async () => {
+test('bulk creations record one event and later cell history preserves escaped text and atomic rollback', async () => {
   const { t, owner, workspaceId, databaseId } = await fixture();
   const { addFor } = await import('./databases');
   const me = (await owner.query(api.members.list, { workspaceId }))[0].member;
@@ -419,6 +419,162 @@ test('large history COPY preserves escaped text and rolls back with its enclosin
     rows: Array.from({ length: 500 }, (_, i) => ({ title: `Lead ${i}`, text, amount: i })),
   });
   const history = await owner.query(api.databases.history, { databaseId, rowId: added.ids[0] });
-  expect(history.page.find((entry) => entry.propertyId === 'text')).toMatchObject({ after: text });
+  expect(history.page).toHaveLength(1);
+  expect(history.page[0]).toMatchObject({ propertyId: '__created', kind: 'created', batchId: added.batchId });
   expect((await owner.query(api.databases.row, { databaseId, rowId: added.ids[0] }))!.values.text).toBe(text);
+  await owner.mutation(api.databases.rowsUpdate, {
+    databaseId,
+    edits: [{ rowId: added.ids[0], values: { text: 'Changed' } }],
+  });
+  expect((await owner.query(api.databases.history, { databaseId, rowId: added.ids[0] })).page[0]).toMatchObject({
+    propertyId: 'text',
+    before: text,
+    after: 'Changed',
+  });
+});
+
+test('mixed import undo batches creations, restores only changed upsert cells and protects later writes', async () => {
+  const { t, owner, databaseId } = await fixture();
+  const existing = await owner.mutation(api.databases.rowsAdd, {
+    databaseId,
+    rows: [{ title: 'Existing', amount: 1, text: 'Same' }],
+  });
+  const imported = await owner.mutation(api.databases.rowsAdd, {
+    databaseId,
+    keyProperty: 'title',
+    rows: [
+      { title: 'Existing', amount: 2, text: 'Same' },
+      { title: 'Fresh', amount: 3 },
+      { title: 'Fresh', amount: 4 },
+      { title: 'Keep later', amount: 5 },
+    ],
+  });
+  expect(
+    (await owner.query(api.databases.history, { databaseId, rowId: existing.ids[0] })).page.filter(
+      (c) => c.batchId === imported.batchId,
+    ),
+  ).toMatchObject([{ propertyId: 'amount', before: 1, after: 2 }]);
+  expect((await owner.query(api.databases.history, { databaseId, rowId: imported.ids[1] })).page).toHaveLength(1);
+  await owner.mutation(api.databases.rowsUpdate, {
+    databaseId,
+    edits: [{ rowId: imported.ids[3], values: { text: 'Later write' } }],
+  });
+  const result = await owner.mutation(api.databases.undo, {
+    databaseId,
+    batchId: imported.batchId,
+    undoId: 'mixed undo',
+  });
+  expect(result).toMatchObject({ restored: 2, conflicts: 1, cursor: null });
+  expect((await owner.query(api.databases.get, { databaseId })).database.rowCount).toBe(2);
+  expect((await owner.query(api.databases.row, { databaseId, rowId: existing.ids[0] }))!.values.amount).toBe(1);
+  expect(await t.run((ctx) => ctx.db.get('databaseRows', imported.ids[1]))).toMatchObject({
+    archived: true,
+    values: { amount: 4 },
+  });
+  expect(await t.run((ctx) => ctx.db.get('databaseRows', imported.ids[3]))).toMatchObject({
+    archived: false,
+    values: { text: 'Later write' },
+  });
+  const repeated = await owner.mutation(api.databases.undo, {
+    databaseId,
+    batchId: imported.batchId,
+    undoId: 'mixed undo again',
+  });
+  expect(repeated.restored).toBe(0);
+  expect((await owner.query(api.databases.get, { databaseId })).database.rowCount).toBe(2);
+});
+
+test('creation undo handles more than one history page and still reads legacy per-cell creations', async () => {
+  const { t, owner, databaseId } = await fixture();
+  const batchId = 'large creation batch';
+  for (let offset = 0; offset < 1000; offset += 500)
+    await owner.mutation(api.databases.rowsAdd, {
+      databaseId,
+      batchId,
+      rows: Array.from({ length: 500 }, (_, i) => ({ title: `Row ${offset + i}`, amount: i })),
+    });
+  const result = await owner.mutation(api.databases.undo, { databaseId, batchId, undoId: 'large undo' });
+  expect(result).toEqual({ cursor: null, restored: 1000, conflicts: 0 });
+  expect((await owner.query(api.databases.get, { databaseId })).database.rowCount).toBe(0);
+  expect((await owner.query(api.databases.view, { databaseId, request: {} })).total).toBe(0);
+  const legacy = await owner.mutation(api.databases.rowsAdd, { databaseId, rows: [{ title: 'Legacy', amount: 7 }] });
+  await t.run(async (ctx) => {
+    const creation = await ctx.db
+      .query('databaseChanges')
+      .withIndex('by_rowId', (q) => q.eq('rowId', legacy.ids[0]))
+      .first();
+    await ctx.db.patch('databaseChanges', creation!._id, { kind: undefined, undoDatabaseId: undefined });
+    const { _id, _creationTime, ...fields } = creation!;
+    void _id;
+    void _creationTime;
+    await ctx.db.insert('databaseChanges', {
+      ...fields,
+      kind: undefined,
+      undoDatabaseId: undefined,
+      propertyId: 'amount',
+      before: null,
+      after: 7,
+    });
+  });
+  const history = await owner.query(api.databases.history, { databaseId, rowId: legacy.ids[0] });
+  expect(history.page).toHaveLength(2);
+  expect(history.page.some((c) => c.propertyId === 'amount' && c.after === 7)).toBe(true);
+  await owner.mutation(api.databases.undo, { databaseId, batchId: legacy.batchId, undoId: 'legacy undo' });
+  expect((await owner.query(api.databases.get, { databaseId })).database.rowCount).toBe(0);
+});
+
+test('creation undo keeps page, hierarchy and incoming relation side effects', async () => {
+  const { t, owner, workspaceId, databaseId } = await fixture();
+  const added = await owner.mutation(api.databases.rowsAdd, {
+    databaseId,
+    rows: [{ title: 'Page' }, { title: 'Parent' }, { title: 'Child' }, { title: 'Target' }],
+  });
+  const pageId = await owner.mutation(api.databases.ensurePage, { databaseId, rowId: added.ids[0] });
+  const me = (await owner.query(api.members.list, { workspaceId }))[0].member;
+  const { setParentFor } = await import('./databaseSubitems');
+  await t.run((ctx) => setParentFor(ctx, me, databaseId, added.ids[2], added.ids[1], added.batchId));
+  const linkedId = await owner.mutation(api.databases.create, {
+    workspaceId,
+    name: 'Links',
+    properties: [
+      { id: 'title', name: 'Name', type: 'title' },
+      { id: 'target', name: 'Target', type: 'relation', settings: { relation: { databaseId, twoWay: false } } },
+      {
+        id: 'count',
+        name: 'Count',
+        type: 'rollup',
+        settings: { rollup: { relationId: 'target', operation: 'count' } },
+      },
+    ],
+  });
+  const source = await owner.mutation(api.databases.rowsAdd, {
+    databaseId: linkedId,
+    rows: [{ title: 'Source', target: [added.ids[3]] }],
+  });
+  await owner.mutation(api.databases.saveView, {
+    databaseId: linkedId,
+    name: 'Count',
+    type: 'table',
+    config: { sorts: [{ propertyId: 'count', direction: 'asc' }] },
+  });
+  const result = await owner.mutation(api.databases.undo, {
+    databaseId,
+    batchId: added.batchId,
+    undoId: 'complex creation undo',
+  });
+  expect(result.conflicts).toBe(0);
+  expect((await owner.query(api.databases.get, { databaseId })).database.rowCount).toBe(0);
+  expect(await t.run((ctx) => ctx.db.get('docs', pageId))).toMatchObject({ archived: true });
+  expect((await owner.query(api.databases.row, { databaseId: linkedId, rowId: source.ids[0] }))!.values).toMatchObject({
+    target: [],
+    count: 0,
+  });
+  expect(
+    (
+      await owner.query(api.databases.view, {
+        databaseId: linkedId,
+        request: { filters: { propertyId: 'count', op: 'equals', value: 0 } },
+      })
+    ).total,
+  ).toBe(1);
 });
