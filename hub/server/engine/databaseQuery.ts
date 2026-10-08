@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto';
-import { Params, tsQuery, tsvExpr } from './sql';
+import { Params, tsQuery, databaseSearchExpr } from './sql';
 import { validateConfig } from '../../convex/lib/databaseValues';
 import { fail } from '../../convex/lib/access';
 import { stableSerialize, type Filter, type Property, type ViewRequest } from '../../shared/databases';
@@ -13,7 +13,15 @@ export function compileDatabaseView(
   validateConfig(properties, request);
   const p = new Params();
   let filtered = false;
-  const path = (id: string) => `${filtered ? 'cell_values' : "doc->'values'"}->${p.add(id)}::text`;
+  const needed = [
+    ...new Set([
+      ...(request.sorts ?? []).map((s) => s.propertyId),
+      ...(request.groupBy ? [request.groupBy] : []),
+      ...Object.keys(request.totals ?? {}),
+    ]),
+  ];
+  const path = (id: string) =>
+    filtered ? `value_${needed.indexOf(id)}` : `(doc #> array['values', ${p.add(id)}::text])`;
   const expression = (id: string) => {
     const prop = properties.find((v) => v.id === id)!;
     const value = `nullif(${path(id)}, 'null'::jsonb)`;
@@ -76,7 +84,10 @@ export function compileDatabaseView(
     );
   }
   const search = request.search && tsQuery(request.search);
-  if (search) where.push(`${tsvExpr('searchText')} @@ to_tsquery('simple', ${p.add(search)})`);
+  if (search)
+    where.push(
+      `${databaseSearchExpr()} @@ (to_tsquery('simple', ${p.add(search)}) && ${p.add(`'~database:${databaseId.replace(/'/g, "''")}'`)}::tsquery)`,
+    );
   filtered = true;
   const sorts = (request.sorts ?? []).map((s) => {
     const property = properties.find((prop) => prop.id === s.propertyId)!;
@@ -156,9 +167,15 @@ export function compileDatabaseView(
     return `${p.add(id)}::text, ${aggregate}`;
   });
   const group = request.groupBy ? path(request.groupBy) : null;
-  const pageOrder = sorts.map((s, i) => `${s.type === 'jsonb' ? `page.keys->${i}` : `(page.keys->>${i})::${s.type}`}${s.type === 'text' ? ' collate "C"' : ''} ${s.direction} nulls first`).join(', ');
+  const projected = needed.map((id, i) => `(doc #> array['values', ${p.add(id)}::text]) as value_${i}`);
+  const pageOrder = sorts
+    .map(
+      (s, i) =>
+        `${s.type === 'jsonb' ? `page.keys->${i}` : `(page.keys->>${i})::${s.type}`}${s.type === 'text' ? ' collate "C"' : ''} ${s.direction} nulls first`,
+    )
+    .join(', ');
   const text = `with filtered as materialized (
-    select id, doc->'values' as cell_values, (doc->>'order')::double precision as manual_order from ${documents} where ${where.join(' and ')}
+    select ${['id', ...projected, "(doc->>'order')::double precision as manual_order"].join(', ')} from ${documents} where ${where.join(' and ')}
   ), page as (
     select id, jsonb_build_array(${sorts.map((s) => s.e).join(', ')}) as keys
     from filtered where ${after} order by ${sorts.map((s) => `${s.e} ${s.direction} nulls first`).join(', ')} limit ${p.add(limit + 1)}

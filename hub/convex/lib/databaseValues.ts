@@ -76,6 +76,7 @@ export function validateCell(p: Property, value: unknown): CellValue {
       (p.settings?.max != null && value > p.settings.max)
     )
       fail('bad_request', `${p.name} needs a number within its bounds`);
+    return value === 0 ? 0 : value;
   } else if (p.type === 'checkbox') {
     if (typeof value !== 'boolean') fail('bad_request', `${p.name} needs yes or no`);
   } else if (p.type === 'date') {

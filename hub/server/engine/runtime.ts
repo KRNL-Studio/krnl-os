@@ -13,6 +13,8 @@
 //   as a channel, or global) and table, and
 //   every committed write is announced on the matching Realtime topics, so a
 //   client re-runs a query only when something it read may have changed.
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHmac, randomUUID } from 'node:crypto';
 import { actionGeneric, getFunctionAddress, httpActionGeneric, makeFunctionReference, mutationGeneric, queryGeneric } from 'convex/server';
@@ -275,13 +277,26 @@ export async function insertDocuments(table: string, documents: Record<string, a
     check(t, fields);
     const id = typeof document._id === 'string' ? document._id : newId(t.number);
     tableOfId(e, id, table);
-    return { id, tbl: t.key, creation_time: typeof document._creationTime === 'number' ? document._creationTime : creationTime(), doc: convexToJson(fields) };
+    const time = typeof document._creationTime === 'number' ? document._creationTime : creationTime();
+    if (!Number.isFinite(time)) throw new Error('Invalid creation time');
+    return { id, tbl: t.key, creation_time: time, doc: documentJson(t, fields) };
   });
-  for (let start = 0; start < rows.length; start += 2000)
+  if (rows.length >= 500) {
+    const escape = (value: string) => value.replace(/\\/g, '\\\\').replace(/\t/g, '\\t').replace(/\n/g, '\\n').replace(/\r/g, '\\r');
+    const chunks = function* () {
+      for (let start = 0; start < rows.length; start += 2000)
+        yield rows.slice(start, start + 2000).map((r) => `${escape(r.id)}\t${escape(r.tbl)}\t${r.creation_time}\t${escape(JSON.stringify(r.doc))}\n`).join('');
+    };
+    // COPY keeps the same indexes, validation and serializable transaction while
+    // avoiding an intermediate JSONB recordset for import rows and cell history.
+    const stream = await tx.unsafe(`copy ${D()} (id, tbl, creation_time, doc) from stdin`).writable();
+    await pipeline(Readable.from(chunks()), stream);
+  } else if (rows.length) {
     await tx.unsafe(
       `insert into ${D()} select * from jsonb_to_recordset($1::text::jsonb) as x(id text, tbl text, creation_time double precision, doc jsonb)`,
-      [JSON.stringify(rows.slice(start, start + 2000))],
+      [JSON.stringify(rows)],
     );
+  }
   for (let i = 0; i < rows.length; i++) await noteWrite(e, t, { ...documents[i], _id: rows[i].id });
   return rows.map((r) => r.id);
 }
@@ -342,6 +357,21 @@ function systemFree(value: Record<string, any>) {
 
 function check(t: TableInfo, fields: Record<string, any>) {
   if (t.documentType) validate(t.documentType, fields, t.key);
+}
+
+// Registered object fields have already been validated. JSONB orders their keys,
+// so sorting and cloning every flat history record adds no storage semantics.
+// Nested and special Convex values still go through the SDK's exact encoding.
+function documentJson(t: TableInfo, fields: Record<string, any>) {
+  if (t.documentType?.type !== 'object') return convexToJson(fields);
+  const out: Record<string, any> = {};
+  for (const [key, value] of Object.entries(fields)) {
+    if (value === undefined) continue;
+    out[key] = value === null || ['string', 'boolean'].includes(typeof value) ||
+      (typeof value === 'number' && Number.isFinite(value) && !Object.is(value, -0))
+      ? value : convexToJson(value);
+  }
+  return out;
 }
 
 let lastCreation = 0;

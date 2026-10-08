@@ -1,0 +1,124 @@
+{
+  "measuredAt": "2026-10-08T18:32:11.467Z",
+  "environment": {
+    "os": "7.0.0-34-generic",
+    "cpu": "Intel(R) Core(TM) i7-7700HQ CPU @ 2.80GHz",
+    "logicalCpus": 8,
+    "browser": "153.0.8010.12",
+    "viewport": "1366×900",
+    "loopback": true,
+    "auth": "synthetic identity",
+    "realtime": "real engine notices via loopback SSE, normal changedRows client"
+  },
+  "rows": 10000,
+  "properties": 25,
+  "metrics": {
+    "cold_open": {
+      "samples": 20,
+      "p95_ms": 314.6,
+      "max_ms": 374,
+      "budget_ms": 1500,
+      "passed": true
+    },
+    "warm_open": {
+      "samples": 20,
+      "p95_ms": 137.8,
+      "max_ms": 152.9,
+      "budget_ms": 400,
+      "passed": true
+    },
+    "filter": {
+      "samples": 20,
+      "p95_ms": 123.7,
+      "max_ms": 207.6,
+      "budget_ms": 300,
+      "passed": true
+    },
+    "sort": {
+      "samples": 20,
+      "p95_ms": 137.3,
+      "max_ms": 153.2,
+      "budget_ms": 300,
+      "passed": true
+    },
+    "group": {
+      "samples": 20,
+      "p95_ms": 130,
+      "max_ms": 196.4,
+      "budget_ms": 300,
+      "passed": true
+    },
+    "search": {
+      "samples": 20,
+      "p95_ms": 349,
+      "max_ms": 421.2,
+      "budget_ms": 300,
+      "passed": false
+    },
+    "agent_query_500": {
+      "samples": 20,
+      "p95_ms": 189.42,
+      "max_ms": 424.11,
+      "budget_ms": 500,
+      "passed": true
+    },
+    "server_filtered_sorted_grouped": {
+      "samples": 20,
+      "p95_ms": 63.22,
+      "max_ms": 79.91,
+      "budget_ms": 100,
+      "passed": true
+    },
+    "cell_optimistic": {
+      "samples": 20,
+      "p95_ms": 12.8,
+      "max_ms": 14.1,
+      "budget_ms": 50,
+      "passed": true
+    },
+    "cell_saved": {
+      "samples": 20,
+      "p95_ms": 45.3,
+      "max_ms": 52.5,
+      "budget_ms": 300,
+      "passed": true
+    },
+    "external_edit": {
+      "samples": 20,
+      "p95_ms": 92.11,
+      "max_ms": 96.77,
+      "budget_ms": 1000,
+      "passed": true
+    },
+    "csv_import": {
+      "samples": 20,
+      "p95_ms": 20045.25,
+      "max_ms": 20348.07,
+      "budget_ms": 15000,
+      "passed": false
+    }
+  },
+  "table_scroll": {
+    "blanks": 0,
+    "frames": 3842,
+    "maxCache": 1000,
+    "maxCells": 189,
+    "lastRow": 10000,
+    "p95_frame_ms": 16.8,
+    "fps": 59.5,
+    "passed": true
+  },
+  "board_drag": {
+    "cards": 1000,
+    "frames": 1658,
+    "p95_frame_ms": 16.8,
+    "fps": 59.5,
+    "passed": true
+  },
+  "phoneOverflow": false,
+  "limitations": [
+    "Local ROG loopback results; production from India on a mid-range laptop is not measured.",
+    "Synthetic sign-in omits WorkOS. Cold load measures the database page, not the full authenticated shell.",
+    "Supabase network delivery is replaced by loopback SSE; row-level patching and changedRows are real."
+  ]
+}

@@ -229,6 +229,7 @@ export async function updateFor(
   const input = validateValues(database.properties, values);
   await references(ctx, me, database.properties, input, row.pageId);
   if (order !== undefined && !Number.isFinite(order)) fail('bad_request', 'Invalid row order');
+  if (order === 0) order = 0;
   const now = Date.now();
   const next = automaticValues(database, { ...row, editedAt: now, editedBy: me._id }, { ...row.values, ...input });
   for (const [id, after] of Object.entries(input))

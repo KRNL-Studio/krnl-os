@@ -2,11 +2,11 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { getCoreRowModel, useReactTable } from '@tanstack/react-table';
 import { toast } from 'sonner';
-import { Cell } from './Cell';
+import { CanvasRows } from './CanvasRows';
 import { bounds, copyRange, pasteRange, type Coordinate } from './clipboard';
 import {
   displayValue,
-  type CellValue,
+  automatic,
   type DatabaseRow,
   type Property,
   type Values,
@@ -83,7 +83,8 @@ export function TableGrid({
     count: rowModel.length,
     getScrollElement: () => scroll.current,
     estimateSize: () => 44,
-    overscan: 12,
+    overscan: 2,
+    useFlushSync: false,
   });
   const virtualColumns = useVirtualizer({
     horizontal: true,
@@ -91,8 +92,10 @@ export function TableGrid({
     getScrollElement: () => scroll.current,
     estimateSize: (i) => columns[i].size,
     overscan: 2,
+    useFlushSync: false,
   });
-  const range = bounds(anchor, end);
+  const range = useMemo(() => bounds(anchor, end), [anchor, end]);
+  const gridWidths = useMemo(() => columns.map((c) => c.size), [columns]);
   const rowItems = virtualRows.getVirtualItems();
   const last = rowItems[rowItems.length - 1]?.index ?? 0;
   useEffect(() => {
@@ -154,6 +157,11 @@ export function TableGrid({
         aria-label="Database table"
         aria-rowcount={metadata.total + 1}
         aria-colcount={properties.length}
+        aria-activedescendant={
+          rows[end.row] && rowItems.some((v) => v.index === end.row)
+            ? `dbcell-${rows[end.row]._id}-${properties[end.column]?.id}`
+            : undefined
+        }
         tabIndex={0}
         onKeyDown={(event) => {
           if (event.target !== event.currentTarget) return;
@@ -174,7 +182,8 @@ export function TableGrid({
           else if (event.key === 'End') next.column = properties.length - 1;
           else if (event.key === 'Enter' && rows[end.row]) {
             event.preventDefault();
-            if (!editable || event.ctrlKey || event.metaKey) open(rows[end.row]);
+            if (!editable || automatic(properties[end.column].type) || event.ctrlKey || event.metaKey)
+              open(rows[end.row]);
             else
               scroll.current
                 ?.querySelector<HTMLElement>(
@@ -260,57 +269,27 @@ export function TableGrid({
             </div>
           ))}
         </div>
-        <div style={{ height: virtualRows.getTotalSize(), width: virtualColumns.getTotalSize(), position: 'relative' }}>
-          {rowItems.map((v) => {
-            const row = rows[v.index];
-            const groupKey = JSON.stringify(row.values[config.groupBy ?? ''] ?? null);
-            const hidden = group && collapsed.has(groupKey);
-            return (
-              <div
-                className="db-grid-row"
-                role="row"
-                aria-rowindex={offset + v.index + 2}
-                key={row._id}
-                style={{ position: 'absolute', top: v.start, width: '100%', height: v.size, opacity: hidden ? 0.3 : 1 }}
-              >
-                {visibleColumns.map((i) => (
-                  <div
-                    className={`db-grid-cell ${v.index >= range.top && v.index <= range.bottom && i >= range.left && i <= range.right ? 'db-selected' : ''}`}
-                    role="gridcell"
-                    aria-colindex={i + 1}
-                    aria-selected={
-                      v.index >= range.top && v.index <= range.bottom && i >= range.left && i <= range.right
-                    }
-                    key={properties[i].id}
-                    data-cell={`${v.index}:${i}`}
-                    style={styles(i)}
-                    onPointerDown={(event) => {
-                      if (!(event.target instanceof HTMLInputElement) && !(event.target instanceof HTMLSelectElement)) {
-                        scroll.current?.focus({ preventScroll: true });
-                        const next = { row: v.index, column: i };
-                        if (!event.shiftKey) setAnchor(next);
-                        setEnd(next);
-                      }
-                    }}
-                    onPointerEnter={(event) => {
-                      if (event.buttons === 1) setEnd({ row: v.index, column: i });
-                    }}
-                  >
-                    <Cell
-                      property={properties[i]}
-                      value={row.values[properties[i].id]}
-                      editable={editable && !hidden}
-                      members={members}
-                      commit={(value: CellValue) => edit(row, { [properties[i].id]: value })}
-                      open={() => open(row)}
-                      upload={upload ? (files) => upload(row, properties[i], files) : undefined}
-                    />
-                  </div>
-                ))}
-              </div>
-            );
-          })}
-        </div>
+        <CanvasRows
+          scroll={scroll}
+          rows={rows}
+          properties={properties}
+          widths={gridWidths}
+          frozen={frozen}
+          offset={offset}
+          indexes={rowItems.map((v) => v.index)}
+          visibleColumns={visibleColumns}
+          end={end}
+          range={range}
+          members={members}
+          editable={editable}
+          edit={edit}
+          open={open}
+          upload={upload}
+          select={(next, extend) => {
+            if (!extend) setAnchor(next);
+            setEnd(next);
+          }}
+        />
         <div className="db-grid-totals" role="row" style={{ width: virtualColumns.getTotalSize() }}>
           {visibleColumns.map((i) => (
             <div className="db-grid-cell" role="gridcell" key={properties[i].id} style={styles(i)}>

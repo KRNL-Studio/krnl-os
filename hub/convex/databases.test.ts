@@ -72,6 +72,9 @@ test('typed rows, nested filters, numeric sorts, groups, aggregates, search and 
   expect(
     (await owner.query(api.databases.view, { databaseId, request: { search: 'quot' } })).rows[0].values.unique,
   ).toBe('LEAD-1');
+  expect(
+    (await owner.query(api.databases.view, { databaseId, request: { search: databaseId.slice(0, 6) } })).total,
+  ).toBe(0);
   await expect(
     owner.mutation(api.databases.rowsAdd, { databaseId, rows: [{ title: 'Bad', amount: -1 }] }),
   ).rejects.toThrow();
@@ -94,6 +97,29 @@ test('outsiders, restricted folders, and cross-database row IDs fail closed', as
     owner.mutation(api.databases.rowsUpdate, { databaseId, edits: [{ rowId: ids[0], values: { title: 'Stolen' } }] }),
   ).rejects.toThrow();
   expect(await owner.query(api.databases.row, { databaseId, rowId: ids[0] })).toBeNull();
+});
+test('negative zero remains a numeric value in SQL filters, sorts, totals and manual order', async () => {
+  const { owner, databaseId } = await fixture();
+  const { ids } = await owner.mutation(api.databases.rowsAdd, {
+    databaseId,
+    rows: [
+      { title: 'Zero', amount: -0 },
+      { title: 'One', amount: 1 },
+    ],
+  });
+  await owner.mutation(api.databases.rowsUpdate, { databaseId, edits: [{ rowId: ids[0], values: {}, order: -0 }] });
+  const page = await owner.query(api.databases.view, {
+    databaseId,
+    request: {
+      filters: { propertyId: 'amount', op: 'equals', value: -0 },
+      sorts: [{ propertyId: 'amount', direction: 'asc' }],
+      totals: { amount: 'sum' },
+    },
+  });
+  expect(page.total).toBe(1);
+  expect(page.aggregates.amount).toBe(0);
+  expect(Object.is(page.rows[0].values.amount, -0)).toBe(false);
+  expect((await owner.query(api.databases.view, { databaseId, request: {} })).rows[0].order).toBe(0);
 });
 test('cell history, atomic rollback, key upsert, and batch undo preserve later writes', async () => {
   const { owner, databaseId } = await fixture();
@@ -369,4 +395,30 @@ test('batched imports roll back invalid rows, merge repeated keys and retain per
   expect(repeated.added).toBe(0);
   await owner.mutation(api.databases.undo, { databaseId, batchId: repeated.batchId, undoId: 'undo-import' });
   expect((await owner.query(api.databases.row, { databaseId, rowId: imported.ids[0] }))!.values.amount).toBe(2);
+});
+
+test('large history COPY preserves escaped text and rolls back with its enclosing mutation', async () => {
+  const { t, owner, workspaceId, databaseId } = await fixture();
+  const { addFor } = await import('./databases');
+  const me = (await owner.query(api.members.list, { workspaceId }))[0].member;
+  const text = 'A tab\tand newline\nwith \\ and "quotes" ₹';
+  await expect(
+    t.run(async (ctx) => {
+      await addFor(
+        ctx,
+        me,
+        databaseId,
+        Array.from({ length: 500 }, (_, i) => ({ title: `Lead ${i}`, text, amount: i })),
+      );
+      throw new Error('Rollback after COPY');
+    }),
+  ).rejects.toThrow('Rollback after COPY');
+  expect((await owner.query(api.databases.view, { databaseId, request: {} })).total).toBe(0);
+  const added = await owner.mutation(api.databases.rowsAdd, {
+    databaseId,
+    rows: Array.from({ length: 500 }, (_, i) => ({ title: `Lead ${i}`, text, amount: i })),
+  });
+  const history = await owner.query(api.databases.history, { databaseId, rowId: added.ids[0] });
+  expect(history.page.find((entry) => entry.propertyId === 'text')).toMatchObject({ after: text });
+  expect((await owner.query(api.databases.row, { databaseId, rowId: added.ids[0] }))!.values.text).toBe(text);
 });

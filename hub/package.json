@@ -16,7 +16,9 @@
     "test:mobile": "playwright test --config playwright.mobile.config.mjs",
     "db:migrate": "tsx scripts/migrate-db.ts",
     "db:import": "tsx scripts/import-convex.ts",
-    "codegen": "node scripts/codegen.mjs"
+    "codegen": "node scripts/codegen.mjs",
+    "test:databases:performance": "node scripts/database-benchmark.mjs",
+    "db:seed:databases": "node scripts/seed-databases.mjs"
   },
   "dependencies": {
     "@base-ui/react": "^1.8.0",
