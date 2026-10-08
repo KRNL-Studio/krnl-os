@@ -50,6 +50,8 @@ export const writeDocument = internalAction({
     expectedRevision: v.optional(v.number()),
     baseVersion: v.optional(v.number()),
     reason: v.optional(v.string()),
+    kind: v.optional(v.literal('restore')),
+    restoredFrom: v.optional(v.number()),
   },
   returns: documentResultValidator,
   handler: async (ctx, a): Promise<DocumentResult> => {
@@ -75,6 +77,8 @@ export const writeDocument = internalAction({
           steps: tr.steps.map((s) => JSON.stringify(s.toJSON())),
           content: JSON.stringify(tr.doc.toJSON()),
           reason: a.reason,
+          kind: a.kind,
+          restoredFrom: a.restoredFrom,
         });
       } catch (error) {
         if (!canRetry || attempt >= 2 || (error as { data?: { code?: string } })?.data?.code !== 'conflict')

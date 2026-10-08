@@ -30,6 +30,7 @@ import {
   tags,
 } from './lib/knowledge';
 import { createDoc } from './docs';
+import { revisionContent } from './lib/revisions';
 
 type Ctx = QueryCtx | MutationCtx;
 const paginationOpts = v.object({
@@ -477,7 +478,12 @@ export async function searchFor(ctx: Ctx, me: Doc<'members'>, args: SearchArgs) 
   const hits: (Described & { score: number })[] = [];
   for (const type of args.type ? [args.type] : searchTypes) {
     for (const row of await searchCandidates(ctx, me, type, args.q)) {
-      if (args.projectId !== undefined && (row as { projectId?: string }).projectId !== args.projectId && type !== 'message' && type !== 'row')
+      if (
+        args.projectId !== undefined &&
+        (row as { projectId?: string }).projectId !== args.projectId &&
+        type !== 'message' &&
+        type !== 'row'
+      )
         continue;
       const hit = await describe(ctx, ac, type, row);
       if (!hit || (args.projectId !== undefined && hit.projectId !== args.projectId) || !matchesWords(hit.text, words))
@@ -648,6 +654,10 @@ export async function updateMetadataFor(ctx: MutationCtx, me: Doc<'members'>, ar
     }
     patch.status = next;
   }
+  if (next !== old) {
+    const { recordDocument } = await import('./prosemirror');
+    await recordDocument(ctx, doc._id, me._id, `Status: ${old} → ${next}`, undefined, { kind: 'status' });
+  }
   await ctx.db.patch('docs', doc._id, patch);
   return null;
 }
@@ -754,7 +764,7 @@ export async function revisionsFor(
     const { markdown, blocks, ...metadata } = snapshot;
     return {
       ...metadata,
-      excerpt: markdownText(blocks ? richText(blocks) : markdown).slice(0, 260),
+      excerpt: markdownText(blocks ? richText(blocks) : (markdown ?? '')).slice(0, 260),
       blockCount: Array.isArray(blocks) ? blocks.length : 0,
       createdByLabel: labels.get(snapshot.createdBy)!,
     };
@@ -766,7 +776,7 @@ export async function revisionsFor(
       .withIndex('by_docId_and_revision', (q) => q.eq('docId', args.docId).eq('revision', args.revision!))
       .unique();
     if (!snapshot) fail('not_found', 'No such revision');
-    return { page: [{ ...snapshot, ...(await summary(snapshot)) }], isDone: true, continueCursor: '' };
+    return { page: [{ ...revisionContent(snapshot), ...(await summary(snapshot)) }], isDone: true, continueCursor: '' };
   }
   const rows = await ctx.db
     .query('docRevisions')
