@@ -260,6 +260,7 @@ export async function fileItem(ctx: MutationCtx, me: Doc<'members'>, kind: ItemK
   const item = await itemOf(ctx, kind, id);
   if (!item || item.workspaceId !== me.workspaceId) fail('not_found', `No such ${kind}`);
   if (!item.projectId) fail('bad_request', 'Only things in a project go in its folders');
+  if (kind === 'doc' && (item as Doc<'docs'>).databaseRowId) fail('bad_request', 'A row page stays in its database');
   if (kind === 'doc' && (item as Doc<'docs'>).parentId) fail('bad_request', 'A page goes wherever its parent page is; move the top page');
   if (kind === 'channel' && (item as Doc<'channels'>).name === 'general') fail('bad_request', 'Every project keeps its general channel at the top');
   const ac = access(ctx, me);

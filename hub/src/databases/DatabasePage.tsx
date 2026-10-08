@@ -14,6 +14,8 @@ import { errorText } from '@/lib/errors';
 import { ViewControls } from './ViewControls';
 import { PropertyEditor } from './PropertyEditor';
 import { TableGrid } from './TableGrid';
+import { OtherViews } from './Views';
+import { calendarDays } from '../../shared/databaseViews';
 import { Cell } from './Cell';
 import { useRows } from './useRows';
 import {
@@ -181,7 +183,18 @@ function Database({ databaseId }: { databaseId: Id<'databases'> }) {
             <Button
               onClick={async () => {
                 try {
-                  const id = await saveView({ databaseId, name: viewName || viewType, type: viewType, config: {} });
+                  const id = await saveView({
+                    databaseId,
+                    name: viewName || viewType,
+                    type: viewType,
+                    config:
+                      viewType === 'board'
+                        ? {
+                            groupBy: database.properties.find((p) => ['status', 'select', 'person'].includes(p.type))
+                              ?.id,
+                          }
+                        : {},
+                  });
                   setViewId(id);
                   setNewView(false);
                   setViewName('');
@@ -202,6 +215,7 @@ function DatabaseView({ data, view, base }: { data: Data; view: Doc<'databaseVie
   const [draft, setDraft] = useState<{ base: string; value: ViewConfig }>();
   const config: ViewConfig = draft?.base === JSON.stringify(view.config) ? draft.value : view.config;
   const [search, setSearch] = useState('');
+  const [anchor, setAnchor] = useState(() => new Date().toISOString().slice(0, 10));
   const [selected, setSelected] = useState<DatabaseRow | null>(null);
   const [lastBatch, setLastBatch] = useState<string>();
   const { getAccessToken } = useAuth();
@@ -238,9 +252,9 @@ function DatabaseView({ data, view, base }: { data: Data; view: Doc<'databaseVie
       toast.error(errorText(e));
     });
   };
-  const edit = (row: DatabaseRow, values: Values) => {
+  const edit = (row: DatabaseRow, values: Values, order?: number) => {
     if (selected?._id === row._id) setSelected({ ...row, values: { ...row.values, ...values } });
-    void update({ databaseId, edits: [{ rowId: row._id as Id<'databaseRows'>, values }] }).then(
+    void update({ databaseId, edits: [{ rowId: row._id as Id<'databaseRows'>, values, order }] }).then(
       (r) => setLastBatch(r.batchId),
       (e) => toast.error(errorText(e)),
     );
@@ -256,15 +270,22 @@ function DatabaseView({ data, view, base }: { data: Data; view: Doc<'databaseVie
       edit(row, { [property.id]: [...ids, ...attachments.map((a) => a.storageId)] });
     })().catch((e) => toast.error(errorText(e)));
   };
-  const request = useMemo(
+  const days = calendarDays(anchor, config.settings?.calendarMode ?? 'month');
+  const dateProperty =
+    data.database.properties.find((p) => p.id === config.settings?.dateProperty) ??
+    data.database.properties.find((p) => p.type === 'date');
+  const request: ViewRequest = useMemo(
     () => ({
       filters: config.filters,
       sorts: config.sorts,
       groupBy: config.groupBy,
       totals: config.totals,
       ...(search ? { search } : {}),
+      ...(view.type === 'calendar' && dateProperty
+        ? { dateRange: { propertyId: dateProperty.id, start: days[0], end: days[days.length - 1] } }
+        : {}),
     }),
-    [config.filters, config.sorts, config.groupBy, config.totals, search],
+    [config.filters, config.sorts, config.groupBy, config.totals, search, view.type, dateProperty, days],
   );
   const initial =
     view._id === data.views[0]._id && !search && stableSerialize(request) === stableSerialize(data.request)
@@ -350,7 +371,7 @@ function DatabaseView({ data, view, base }: { data: Data; view: Doc<'databaseVie
         )}
       </div>
       <Rows
-        key={JSON.stringify(request)}
+        key={JSON.stringify({ request, properties: data.database.properties })}
         databaseId={databaseId}
         request={request}
         initial={initial}
@@ -362,23 +383,51 @@ function DatabaseView({ data, view, base }: { data: Data; view: Doc<'databaseVie
               </Button>
             )}
             {rows.metadata ? (
-              <TableGrid
-                offset={rows.offset}
-                rows={rows.rows}
-                properties={visible}
-                config={config}
-                metadata={rows.metadata}
-                editable={data.canEdit && !data.database.conversion}
-                members={members}
-                loading={rows.loading}
-                hasMore={rows.hasMore}
-                loadMore={rows.loadMore}
-                edit={edit}
-                paste={(start, values) => void paste(rows.rows, start, values)}
-                open={setSelected}
-                configure={change}
-                upload={upload}
-              />
+              view.type === 'table' ? (
+                <TableGrid
+                  offset={rows.offset}
+                  rows={rows.rows}
+                  properties={visible}
+                  config={config}
+                  metadata={rows.metadata}
+                  editable={data.canEdit && !data.database.conversion}
+                  members={members}
+                  loading={rows.loading}
+                  hasMore={rows.hasMore}
+                  loadMore={rows.loadMore}
+                  edit={edit}
+                  paste={(start, values) => void paste(rows.rows, start, values)}
+                  open={setSelected}
+                  configure={change}
+                  upload={upload}
+                />
+              ) : (
+                <>
+                  <OtherViews
+                    type={view.type}
+                    rows={rows.rows}
+                    properties={visible}
+                    allProperties={data.database.properties}
+                    config={config}
+                    metadata={rows.metadata}
+                    members={members}
+                    editable={data.canEdit && !data.database.conversion}
+                    request={request}
+                    databaseId={databaseId}
+                    anchor={anchor}
+                    setAnchor={setAnchor}
+                    change={change}
+                    edit={edit}
+                    open={setSelected}
+                    upload={upload}
+                  />
+                  {rows.hasMore && (
+                    <Button size="sm" variant="ghost" disabled={rows.loading} onClick={rows.loadMore}>
+                      {rows.loading ? 'Loading…' : 'Load more rows'}
+                    </Button>
+                  )}
+                </>
+              )
             ) : (
               <p className="text-sm text-muted-foreground">Loading rows…</p>
             )}

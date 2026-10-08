@@ -638,6 +638,13 @@ export const undo = mutation({
           editedAt: Date.now(),
         });
       }
+      const restoredRow = (await ctx.db.get('databaseRows', row._id))!;
+      const restoredValues = automaticValues(database, { ...restoredRow, editedBy: me._id, editedAt: Date.now() }, restoredRow.values);
+      await ctx.db.patch('databaseRows', row._id, { values: restoredValues, editedBy: me._id, editedAt: restoredValues[database.properties.find((p) => p.type === 'edited_time')?.id ?? ''] as number ?? Date.now() });
+      if (row.pageId) {
+        const title = database.properties.find((p) => p.type === 'title')!;
+        await ctx.db.patch('docs', row.pageId, { title: displayValue(restoredValues[title.id]), archived: restoredRow.archived });
+      }
       await change(ctx, me, database._id, row._id, c.propertyId, c.after, c.before, a.undoId);
       await ctx.db.patch('databaseChanges', c._id, { undoneBy: a.undoId });
       restored++;

@@ -633,6 +633,7 @@ export const updateMetadata = mutation({
 type MoveArgs = { docId: Id<'docs'>; parentId: Id<'docs'> | null; folderId?: Id<'folders'> | null };
 export async function moveFor(ctx: MutationCtx, me: Doc<'members'>, args: MoveArgs) {
   const doc = await editable(ctx, me, args.docId);
+  if (doc.databaseRowId) fail('bad_request', 'A row page stays in its database');
   const ac = access(ctx, me);
   const origin = await ac.docPlace(doc);
   let folderId = args.folderId ?? undefined;

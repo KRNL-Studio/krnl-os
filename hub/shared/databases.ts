@@ -68,7 +68,13 @@ export type ViewConfig = {
     calendarMode?: 'month' | 'week';
   };
 };
-export type ViewRequest = ViewConfig & { search?: string; cursor?: string | null; limit?: number; rowIds?: string[] };
+export type ViewRequest = ViewConfig & {
+  search?: string;
+  cursor?: string | null;
+  limit?: number;
+  rowIds?: string[];
+  dateRange?: { propertyId: string; start: string; end: string };
+};
 export type DatabaseRow = {
   _id: string;
   _creationTime: number;

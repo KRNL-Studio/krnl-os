@@ -163,3 +163,4 @@ select.db-cell-input[multiple] {
     min-height: 44px;
   }
 }
+.db-card-scroll { max-height: calc(100dvh - 300px); min-height: 240px; overflow: auto; }

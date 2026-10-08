@@ -61,14 +61,54 @@ export function compileDatabaseView(
     `doc->'archived' = 'false'::jsonb`,
   ];
   if (request.filters) where.push(predicate(request.filters));
+  if (request.dateRange) {
+    const range = request.dateRange;
+    if (
+      !properties.some((prop) => prop.id === range.propertyId && prop.type === 'date') ||
+      !/^\d{4}-\d{2}-\d{2}$/.test(range.start) ||
+      !/^\d{4}-\d{2}-\d{2}$/.test(range.end) ||
+      range.start > range.end
+    )
+      fail('bad_request', 'Invalid calendar range');
+    const value = path(range.propertyId);
+    where.push(
+      `left(${value}->>'start', 10) <= ${p.add(range.end)}::text and left(coalesce(${value}->>'end', ${value}->>'start'), 10) >= ${p.add(range.start)}::text`,
+    );
+  }
   const search = request.search && tsQuery(request.search);
   if (search) where.push(`${tsvExpr('searchText')} @@ to_tsquery('simple', ${p.add(search)})`);
   filtered = true;
-  const sorts = (request.sorts ?? []).map((s) => ({ e: expression(s.propertyId), direction: s.direction }));
-  if (!sorts.length) sorts.push({ e: `to_jsonb((doc->>'order')::double precision)`, direction: 'asc' });
-  sorts.push({ e: 'to_jsonb(id)', direction: 'asc' });
+  const sorts = (request.sorts ?? []).map((s) => {
+    const property = properties.find((prop) => prop.id === s.propertyId)!;
+    const type = ['number', 'created_time', 'edited_time'].includes(property.type)
+      ? 'double precision'
+      : property.type === 'checkbox'
+        ? 'boolean'
+        : ['person', 'multi_select', 'files'].includes(property.type)
+          ? 'jsonb'
+          : 'text';
+    const e =
+      type === 'jsonb'
+        ? expression(s.propertyId)
+        : type === 'text'
+          ? property.type === 'date'
+            ? `(${path(s.propertyId)}->>'start') collate "C"`
+            : `(${path(s.propertyId)} #>> '{}') collate "C"`
+          : `(${path(s.propertyId)} #>> '{}')::${type}`;
+    return { e, direction: s.direction, type };
+  });
+  if (!sorts.length) sorts.push({ e: `(doc->>'order')::double precision`, direction: 'asc', type: 'double precision' });
+  sorts.push({ e: 'id collate "C"', direction: 'asc', type: 'text' });
   const fingerprint = createHash('sha256')
-    .update(stableSerialize({ databaseId, filters: request.filters, sorts: request.sorts, search: request.search }))
+    .update(
+      stableSerialize({
+        databaseId,
+        filters: request.filters,
+        sorts: request.sorts,
+        search: request.search,
+        dateRange: request.dateRange,
+      }),
+    )
     .digest('hex')
     .slice(0, 20);
   let after = 'true';
@@ -79,7 +119,11 @@ export function compileDatabaseView(
         keys: unknown[];
       };
       if (cursor.fingerprint !== fingerprint || cursor.keys.length !== sorts.length) throw new Error();
-      const keys = cursor.keys.map((v) => `${p.add(v === null ? null : JSON.stringify(v))}::text::jsonb`);
+      const keys = cursor.keys.map((v, i) =>
+        sorts[i].type === 'jsonb'
+          ? `${p.add(v === null ? null : JSON.stringify(v))}::text::jsonb`
+          : `${p.add(v)}::${sorts[i].type}${sorts[i].type === 'text' ? ' collate "C"' : ''}`,
+      );
       after = `(${sorts
         .map((s, i) => {
           const equal = sorts.slice(0, i).map((prev, j) => `${prev.e} is not distinct from ${keys[j]}`);

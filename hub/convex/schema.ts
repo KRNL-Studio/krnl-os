@@ -68,6 +68,10 @@ export const runSettings = v.object({
 });
 
 export default defineSchema({
+  databaseComments: defineTable({
+    workspaceId: v.id('workspaces'), databaseId: v.id('databases'), rowId: v.id('databaseRows'),
+    body: v.string(), by: v.id('members'),
+  }).index('by_rowId', ['rowId']),
   databases: defineTable({
     workspaceId: v.id('workspaces'),
     projectId: v.optional(v.id('projects')),

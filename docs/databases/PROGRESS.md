@@ -26,6 +26,16 @@ Worktree: `atlas-databases`. Local tests use Postgres on `127.0.0.1:54329`. No p
 - Commit pending: `feat(databases): add virtualized table and row-level live editing`. A fresh staging attempt still receives the read-only linked-worktree metadata error. Milestone snapshots are retained in `/tmp/atlas-databases-milestones` for later commits.
 - Known gaps: other view renderers follow in milestone 3; row bodies/comments/history UI in milestone 4; import/export and browser budgets in milestones 5–7.
 
+## Milestone 3 — Board, list, gallery, calendar
+
+- Added virtualized board columns/cards, pointer and keyboard drag, manual ordering, collapsible columns and selectable swimlanes. Shared sorts govern card order when enabled; clear sorts to reorder manually.
+- Added compact virtualized lists, virtualized responsive galleries with three card sizes and private file/page-image covers, chosen properties, group collapse, search, filters, and totals.
+- Added month/week calendars, navigation, range events, a paged undated tray, and drag rescheduling that preserves duration, local time, offset and time zone. Calendar queries include ranges overlapping the visible dates rather than loading the database in the browser.
+- SQL sorts now extract typed numeric/boolean/text keys, preserving parameterized filters and cursor guards. This resolves a full-suite p95 regression of 101.8 ms; the isolated and subsequent full-suite 100 ms assertions both pass.
+- Validation: full tests pass (46 files, 403 passed, 5 existing environment skips); drag/range helper tests pass; lint passes with 0 errors and baseline 37 warnings; build passes.
+- Commit pending: `feat(databases): add board list gallery and calendar views`. Linked-worktree metadata remains read-only. Snapshot saved for the eventual milestone commit.
+- Default: person boards group by the first assigned member; dragging assigns the destination member. Phase 1 has no multi-group card duplication requirement. Browser drag/scroll measurements follow in milestone 7.
+
 ## Questions
 
 - **Resolved validation interruption (milestone 2):** local `atlas-test-pg` entered recovery mode while the UI was being built. The targeted backend tests failed to connect at 21:28 IST. Docker logs show active recovery/fsync progress; recovery finished at 21:33:54 IST without a restart. Targeted tests now pass. Added per-test disposal of the harness’s own schemas to avoid further fixture accumulation.

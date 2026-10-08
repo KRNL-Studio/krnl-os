@@ -293,12 +293,45 @@ test('row attachment pages are lazy, idempotent, scoped, and follow row archival
   const { ids } = await owner.mutation(api.databases.rowsAdd, { databaseId, rows: [{ title: 'Acme' }] });
   expect((await owner.query(api.databases.row, { databaseId, rowId: ids[0] }))!.pageId).toBeUndefined();
   await expect(stranger.mutation(api.databases.ensurePage, { databaseId, rowId: ids[0] })).rejects.toThrow();
-  const [a, b] = await Promise.all([1, 2].map(() => owner.mutation(api.databases.ensurePage, { databaseId, rowId: ids[0] })));
+  const [a, b] = await Promise.all(
+    [1, 2].map(() => owner.mutation(api.databases.ensurePage, { databaseId, rowId: ids[0] })),
+  );
   expect(a).toBe(b);
   expect(await stranger.query(api.docs.get, { docId: a })).toBeNull();
   expect((await owner.query(api.docs.get, { docId: a }))!.doc.title).toBe('Acme');
-  await owner.mutation(api.databases.rowsUpdate, { databaseId, edits: [{ rowId: ids[0], values: { title: 'Acme Ltd' } }] });
+  await owner.mutation(api.databases.rowsUpdate, {
+    databaseId,
+    edits: [{ rowId: ids[0], values: { title: 'Acme Ltd' } }],
+  });
   expect((await owner.query(api.docs.get, { docId: a }))!.doc.title).toBe('Acme Ltd');
-  await owner.mutation(api.databases.rowsUpdate, { databaseId, edits: [{ rowId: ids[0], values: {}, archived: true }] });
+  await owner.mutation(api.databases.rowsUpdate, {
+    databaseId,
+    edits: [{ rowId: ids[0], values: {}, archived: true }],
+  });
   await expect(owner.query(api.prosemirror.getSnapshot, { id: a })).rejects.toThrow('row page');
+});
+
+test('calendar paging includes date ranges that overlap the viewport and rejects unsafe property paths', async () => {
+  const { owner, databaseId } = await fixture();
+  await owner.mutation(api.databases.properties, {
+    databaseId,
+    properties: [...properties, { id: 'date', name: 'Date', type: 'date' }],
+  });
+  await owner.mutation(api.databases.rowsAdd, {
+    databaseId,
+    rows: [
+      { title: 'Overlap', date: { start: '2026-09-29', end: '2026-10-02' } },
+      { title: 'Outside', date: { start: '2026-10-10' } },
+      { title: 'Undated' },
+    ],
+  });
+  const request = { dateRange: { propertyId: 'date', start: '2026-10-01', end: '2026-10-07' } };
+  const page = await owner.query(api.databases.view, { databaseId, request });
+  expect(page.rows.map((r: any) => r.values.title)).toEqual(['Overlap']);
+  await expect(
+    owner.query(api.databases.view, {
+      databaseId,
+      request: { dateRange: { ...request.dateRange, propertyId: "date'); delete from documents;--" } },
+    }),
+  ).rejects.toThrow();
 });

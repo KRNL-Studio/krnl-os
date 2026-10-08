@@ -118,7 +118,7 @@ export function DocumentDetails({
         >
           {history ? 'Hide history' : 'Revision history'}
         </Button>
-        {canEdit && (
+        {canEdit && !doc.databaseRowId && (
           <Button
             size="sm"
             variant="ghost"
@@ -467,7 +467,7 @@ function MetadataForm({
   );
 }
 
-function RevisionHistory({ doc, canEdit, onRestored }: { doc: Doc<'docs'>; canEdit: boolean; onRestored: () => void }) {
+export function RevisionHistory({ doc, canEdit, onRestored }: { doc: Doc<'docs'>; canEdit: boolean; onRestored: () => void }) {
   const [cursor, setCursor] = useState<string | null>(null);
   const [previous, setPrevious] = useState<(string | null)[]>([]);
   const revisions = useQuery(api.knowledge.revisions, { docId: doc._id, paginationOpts: { numItems: 20, cursor } });

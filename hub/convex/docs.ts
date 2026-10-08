@@ -182,6 +182,16 @@ export const update = mutation({
   returns: v.null(),
   handler: async (ctx, { docId, title, icon, archived, font }) => {
     const { doc, me } = await editable(ctx, docId);
+    if (doc.databaseRowId && (title !== undefined || archived !== undefined)) {
+      const { databaseFor, updateFor } = await import('./databases');
+      const row = await ctx.db.get('databaseRows', doc.databaseRowId);
+      if (!row) fail('not_found', 'No such row');
+      const database = await databaseFor(ctx, me, row.databaseId, 'edit');
+      const property = database.properties.find((p) => p.type === 'title')!;
+      await updateFor(ctx, me, database, row._id, title !== undefined ? { [property.id]: title.trim().slice(0, 2000) || 'Untitled' } : {}, crypto.randomUUID(), undefined, archived);
+      title = undefined;
+      archived = undefined;
+    }
     const patch: Partial<Doc<'docs'>> = { updatedAt: Date.now(), updatedBy: me._id };
     if (title !== undefined) {
       patch.title = title.trim().slice(0, 200) || 'Untitled';
