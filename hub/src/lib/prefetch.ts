@@ -24,6 +24,7 @@ export const prefetchFor: Record<string, ((path?: string) => void) | undefined> 
 /** Load the page a path will open, ahead of the click. Only the one page, never the lot. */
 export function prefetchRoute(path: string) {
   // A page or board link (also inside a project) loads its editor or canvas, the slow part.
+  if (/\/databases\/[^/]+/.test(path)) { void import('@/databases/DatabasePage'); return; }
   if (/\/docs\/[^/]+/.test(path)) return prefetchDocs();
   if (/\/boards\/[^/]+/.test(path)) return prefetchBoards();
   const page = path.replace(/^\/w\/[^/]+\/?/, '').split('/')[0];
@@ -45,6 +46,8 @@ export function prefetchData(client: unknown, path: string) {
   const ws = /^\/w\/([^/]+)/.exec(path)?.[1];
   if (!ws) return;
   prefetch(api.workspaces.get, { workspaceId: ws });
+  const database = /\/databases\/([^/?#]+)/.exec(path)?.[1];
+  if (database) prefetch(api.databases.open, { databaseId: database });
   const doc = /\/docs\/([^/?#]+)/.exec(path)?.[1];
   if (doc) {
     prefetch(api.docs.get, { docId: doc });

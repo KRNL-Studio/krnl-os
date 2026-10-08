@@ -22,6 +22,8 @@ import { newId, tableNumberOf } from './ids';
 import { indexFields, tableByNumber, tableFor, type TableInfo } from './registry';
 import { after, compare, orderBy, Params, tsQuery, tsvExpr, upTo, type Order, type Row } from './sql';
 import { validate } from './validate';
+import { compileDatabaseView } from './databaseQuery';
+import type { Property, ViewRequest, ViewResult } from '../../shared/databases';
 
 export type Identity = { tokenIdentifier: string; subject: string; issuer: string; [k: string]: unknown };
 type Module = Record<string, any>;
@@ -165,6 +167,7 @@ async function scopesOf(e: Exec, t: TableInfo, doc: Record<string, any>): Promis
 
 async function noteDocRead(e: Exec, t: TableInfo, doc: Record<string, any>) {
   if (silent(t)) return;
+  if (t.key === 'databaseRows') return addTo(e.root.reads, `id:${doc._id}`, t.key);
   const scopes = await scopesOf(e, t, doc);
   addTo(e.root.reads, scopes[0] ?? 'global', t.key);
 }
@@ -200,12 +203,29 @@ async function noteRangeRead(e: Exec, t: TableInfo, eqs: Map<string, Value | und
 async function noteWrite(e: Exec, t: TableInfo, ...docs: (Record<string, any> | null)[]) {
   if (silent(t)) return;
   addTo(e.writes, 'global', t.key);
+  if (t.key === 'databases' && docs.length > 1 && ['properties', 'name', 'description', 'archived', 'projectId', 'folderId'].some((key) => JSON.stringify(docs[0]?.[key]) !== JSON.stringify(docs[1]?.[key]))) addTo(e.writes, `id:${docs[1]?._id}`, 'databaseSchema');
   for (const d of docs) {
     if (!d) continue;
+    if (t.key === 'databaseRows') { addTo(e.writes, `id:${d.databaseId}`, `databaseRow:${d._id}`); addTo(e.writes, `id:${d._id}`, 'databaseRows'); }
     for (const s of await scopesOf(e, t, d)) addTo(e.writes, s, t.key);
     // Every row a read could be pinned to through this document (see pinnable).
     for (const [k, v] of Object.entries(d)) if (k !== '_id' && pinnable(v)) addTo(e.writes, `id:${v}`, t.key);
   }
+}
+
+/** Called only after the database's Docs ACL has been checked by the app function. */
+export async function databaseView(databaseId: string, properties: Property[], request: ViewRequest): Promise<ViewResult> {
+  const e = current();
+  if (e.component) throw new Error('Database views belong to the app');
+  const query = compileDatabaseView(databaseId, properties, request, D());
+  addTo(e.root.reads, `id:${databaseId}`, 'databaseRows');
+  const result = (await dbOf(e).unsafe(query.text, query.values as never[]))[0] as unknown as Omit<ViewResult, 'rows'> & { rows: (ViewResult['rows'][number] & { __keys?: unknown[] })[] };
+  const more = result.rows.length > query.limit;
+  result.rows = result.rows.slice(0, query.limit);
+  const keys = result.rows[result.rows.length - 1]?.__keys;
+  result.cursor = more ? Buffer.from(JSON.stringify({ fingerprint: query.fingerprint, keys })).toString('base64url') : null;
+  for (const row of result.rows) delete row.__keys;
+  return result;
 }
 
 export function topicFor(scope: string): string {

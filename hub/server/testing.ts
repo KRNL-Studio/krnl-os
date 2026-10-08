@@ -7,7 +7,18 @@ import { randomUUID } from 'node:crypto';
 import type { TestConvex } from 'convex-test';
 import type schema from '../convex/schema';
 import postgres from 'postgres';
-import { configure, newRoot, pathOf, runAction, runHttp, runInlineMutation, runMutation, runQuery, type Identity, type Root } from './engine/runtime';
+import {
+  configure,
+  newRoot,
+  pathOf,
+  runAction,
+  runHttp,
+  runInlineMutation,
+  runMutation,
+  runQuery,
+  type Identity,
+  type Root,
+} from './engine/runtime';
 import { ddl } from './engine/sql';
 import { appModules, moduleLoaders } from './modules';
 
@@ -17,7 +28,7 @@ const pending = new Set<Promise<unknown>>();
 
 export type Notice = { topic: string; tables: string[] };
 
-export type Harness = TestConvex<typeof schema> & { notices: Notice[]; schema: string };
+export type Harness = TestConvex<typeof schema> & { notices: Notice[]; schema: string; dispose: () => Promise<void> };
 
 export function pgTest(): Harness {
   const db = (sql ??= postgres(URL_, { max: 6, onnotice: () => {}, prepare: false }));
@@ -51,8 +62,18 @@ export function pgTest(): Harness {
   const harness = (identity: Identity | null): any => ({
     notices,
     schema,
+    dispose: async () => {
+      await ready;
+      while (pending.size) await Promise.allSettled([...pending]);
+      await db.unsafe(`drop schema if exists ${schema} cascade`);
+    },
     withIdentity: (id: Partial<Identity> & { subject?: string }) =>
-      harness({ issuer: 'test', subject: id.subject ?? 'someone', ...id, tokenIdentifier: id.tokenIdentifier ?? `${id.issuer ?? 'test'}|${id.subject ?? 'someone'}` }),
+      harness({
+        issuer: 'test',
+        subject: id.subject ?? 'someone',
+        ...id,
+        tokenIdentifier: id.tokenIdentifier ?? `${id.issuer ?? 'test'}|${id.subject ?? 'someone'}`,
+      }),
     query: async (ref: any, args: Record<string, any> = {}) => {
       await activate();
       const root = newRoot(identity);
@@ -79,7 +100,9 @@ export function pgTest(): Harness {
       const found = router.lookup(path.split('?')[0], init?.method ?? 'GET');
       if (!found) return new Response('Not found', { status: 404 });
       const root = newRoot(identity);
-      return track(root, () => runHttp(root, found[0]._handler ?? found[0], new Request(`https://atlas.test${path}`, init)));
+      return track(root, () =>
+        runHttp(root, found[0]._handler ?? found[0], new Request(`https://atlas.test${path}`, init)),
+      );
     },
     finishInProgressScheduledFunctions: async () => {
       while (pending.size) await Promise.allSettled([...pending]);

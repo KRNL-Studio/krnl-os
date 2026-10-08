@@ -45,6 +45,8 @@ export function ddl(schema = 'atlas'): string {
   doc jsonb not null
 );`,
     `create index if not exists documents_by_creation_time on ${DOCS} (tbl, creation_time, id);`,
+    `create index if not exists database_rows_values on ${DOCS} using gin ((doc->'values') jsonb_path_ops) where tbl = 'databaseRows';`,
+    `create index if not exists database_rows_order on ${DOCS} ((doc->>'databaseId'), ((doc->>'order')::double precision), id) where tbl = 'databaseRows';`,
     `alter table ${DOCS} enable row level security;`,
     // File storage: the bytes of ctx.storage uploads (see server/files.ts).
     `create table if not exists ${schema}.files (

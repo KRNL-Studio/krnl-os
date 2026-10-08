@@ -1,12 +1,37 @@
-import { defineConfig } from 'vitest/config';
+import { configDefaults, defineConfig } from 'vitest/config';
+
+const backend = {
+  // Transform the component's extensionless ESM imports as the server bundle does.
+  server: { deps: { inline: ['@convex-dev/prosemirror-sync'] } },
+  environment: 'node' as const,
+  testTimeout: 30_000,
+};
 
 export default defineConfig({
   test: {
-    // The component publishes extensionless ESM imports. Transform them like
-    // the production server bundle instead of handing them directly to Node.
-    server: { deps: { inline: ['@convex-dev/prosemirror-sync'] } },
-    environment: 'node',
-    include: ['convex/**/*.test.ts', 'tests/**/*.test.ts', 'server/**/*.test.ts'],
-    testTimeout: 30_000,
+    ...backend,
+    // Measure latency after the other suites finish their DDL and concurrent writes.
+    projects: [
+      {
+        extends: false,
+        test: {
+          ...backend,
+          name: 'app',
+          include: ['convex/**/*.test.ts', 'tests/**/*.test.ts', 'server/**/*.test.ts'],
+          exclude: [...configDefaults.exclude, '**/*.performance.test.ts'],
+          sequence: { groupOrder: 0 },
+        },
+      },
+      {
+        extends: false,
+        test: {
+          ...backend,
+          name: 'database-performance',
+          include: ['convex/databases.performance.test.ts'],
+          maxWorkers: 1,
+          sequence: { groupOrder: 1 },
+        },
+      },
+    ],
   },
 });

@@ -1,0 +1,172 @@
+export const propertyTypes = [
+  'title',
+  'text',
+  'number',
+  'select',
+  'multi_select',
+  'status',
+  'date',
+  'person',
+  'checkbox',
+  'url',
+  'email',
+  'phone',
+  'files',
+  'created_time',
+  'created_by',
+  'edited_time',
+  'edited_by',
+  'unique_id',
+] as const;
+export type PropertyType = (typeof propertyTypes)[number];
+export type Property = {
+  id: string;
+  name: string;
+  type: PropertyType;
+  settings?: {
+    format?: 'plain' | 'comma' | 'currency' | 'percent';
+    currency?: '₹' | '$';
+    min?: number;
+    max?: number;
+    prefix?: string;
+    relative?: boolean;
+    options?: { id: string; name: string; color: string; group?: 'todo' | 'in_progress' | 'done' }[];
+  };
+};
+export type CellValue =
+  null | string | number | boolean | string[] | { start: string; end?: string; timeZone?: string };
+export type Values = Record<string, CellValue>;
+export const filterOps = [
+  'equals',
+  'not_equals',
+  'contains',
+  'not_contains',
+  'gt',
+  'gte',
+  'lt',
+  'lte',
+  'empty',
+  'not_empty',
+] as const;
+export type Filter =
+  { propertyId: string; op: (typeof filterOps)[number]; value?: CellValue } | { op: 'and' | 'or'; filters: Filter[] };
+export type Sort = { propertyId: string; direction: 'asc' | 'desc' };
+export type ViewType = 'table' | 'board' | 'list' | 'gallery' | 'calendar';
+export type ViewConfig = {
+  filters?: Filter;
+  sorts?: Sort[];
+  groupBy?: string;
+  visibleProperties?: string[];
+  widths?: Record<string, number>;
+  frozen?: number;
+  totals?: Record<string, 'sum' | 'average' | 'min' | 'max' | 'count'>;
+  settings?: {
+    swimlane?: string;
+    dateProperty?: string;
+    coverProperty?: string;
+    cardSize?: 'small' | 'medium' | 'large';
+    calendarMode?: 'month' | 'week';
+  };
+};
+export type ViewRequest = ViewConfig & { search?: string; cursor?: string | null; limit?: number; rowIds?: string[] };
+export type DatabaseRow = {
+  _id: string;
+  _creationTime: number;
+  databaseId: string;
+  workspaceId: string;
+  values: Values;
+  order: number;
+  createdBy: string;
+  editedBy: string;
+  editedAt: number;
+  archived: boolean;
+  sequence: number;
+  pageId?: string;
+  searchText: string;
+};
+export type ViewResult = {
+  rows: DatabaseRow[];
+  cursor: string | null;
+  total: number;
+  groups: { value: CellValue; count: number }[];
+  aggregates: Record<string, number | null>;
+};
+export const automatic = (type: PropertyType) =>
+  ['created_time', 'created_by', 'edited_time', 'edited_by', 'unique_id'].includes(type);
+
+export function displayValue(value: CellValue | undefined, property?: Property): string {
+  if (value == null) return '';
+  if (Array.isArray(value))
+    return value.map((v) => property?.settings?.options?.find((o) => o.id === v)?.name ?? v).join(', ');
+  if (typeof value === 'object') return `${value.start}${value.end ? ` → ${value.end}` : ''}`;
+  if (property?.type === 'number' && typeof value === 'number') {
+    const format = property.settings?.format;
+    if (format === 'percent') return `${value * 100}%`;
+    if (format === 'currency')
+      return new Intl.NumberFormat(property.settings?.currency === '$' ? 'en-US' : 'en-IN', {
+        style: 'currency',
+        currency: property.settings?.currency === '$' ? 'USD' : 'INR',
+      }).format(value);
+    if (format === 'comma') return new Intl.NumberFormat('en-IN').format(value);
+  }
+  return property?.settings?.options?.find((o) => o.id === value)?.name ?? String(value);
+}
+
+export function parseCell(text: string, property: Property): CellValue {
+  if (!text.trim()) return property.type === 'title' ? 'Untitled' : null;
+  if (property.type === 'number') {
+    const value = Number(text.replace(/[₹$,%\s]/g, ''));
+    if (!Number.isFinite(value)) throw new Error(`${property.name} needs a number`);
+    return text.includes('%') ? value / 100 : value;
+  }
+  if (property.type === 'checkbox') return /^(true|yes|1|checked)$/i.test(text);
+  if (property.type === 'date') {
+    const [start, end] = text.split(/\s*→\s*/);
+    return { start, ...(end ? { end } : {}) };
+  }
+  const option = (name: string) =>
+    property.settings?.options?.find((o) => o.name === name.trim() || o.id === name.trim())?.id ?? name.trim();
+  if (['multi_select', 'person', 'files'].includes(property.type)) return text.split(',').map(option);
+  return ['select', 'status'].includes(property.type) ? option(text) : text;
+}
+
+export function rowKeys(row: DatabaseRow, request: ViewRequest): CellValue[] {
+  const sorts = request.sorts ?? [];
+  const values = sorts.length
+    ? sorts.map((s) => {
+        const v = row.values[s.propertyId];
+        return v && typeof v === 'object' && !Array.isArray(v) ? v.start : (v ?? null);
+      })
+    : [row.order];
+  return [...values, row._id];
+}
+export function compareKeys(a: CellValue[], b: CellValue[], request: ViewRequest): number {
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] === b[i]) continue;
+    if (a[i] == null || b[i] == null) return a[i] == null ? -1 : 1;
+    const left = typeof a[i] === 'object' ? JSON.stringify(a[i]) : a[i]!;
+    const right = typeof b[i] === 'object' ? JSON.stringify(b[i]) : b[i]!;
+    const c = left < right ? -1 : left > right ? 1 : 0;
+    if (c) return request.sorts?.[i]?.direction === 'desc' ? -c : c;
+  }
+  return 0;
+}
+export function cursorKeys(cursor: string): CellValue[] {
+  const bytes = Uint8Array.from(atob(cursor.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+  return (JSON.parse(new TextDecoder().decode(bytes)) as { keys: CellValue[] }).keys;
+}
+
+export function stableSerialize(value: unknown): string {
+  const normalize = (v: unknown): unknown =>
+    Array.isArray(v)
+      ? v.map(normalize)
+      : v && typeof v === 'object'
+        ? Object.fromEntries(
+            Object.keys(v)
+              .sort()
+              .filter((k) => (v as Record<string, unknown>)[k] !== undefined)
+              .map((k) => [k, normalize((v as Record<string, unknown>)[k])]),
+          )
+        : v;
+  return JSON.stringify(normalize(value));
+}

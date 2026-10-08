@@ -1,0 +1,125 @@
+import { createHash } from 'node:crypto';
+import { Params, tsQuery, tsvExpr } from './sql';
+import { validateConfig } from '../../convex/lib/databaseValues';
+import { fail } from '../../convex/lib/access';
+import { stableSerialize, type Filter, type Property, type ViewRequest } from '../../shared/databases';
+
+export function compileDatabaseView(
+  databaseId: string,
+  properties: Property[],
+  request: ViewRequest,
+  documents: string,
+) {
+  validateConfig(properties, request);
+  const p = new Params();
+  let filtered = false;
+  const path = (id: string) => `${filtered ? 'cell_values' : "doc->'values'"}->${p.add(id)}::text`;
+  const expression = (id: string) => {
+    const prop = properties.find((v) => v.id === id)!;
+    return prop.type === 'date' ? `(${path(id)})->'start'` : path(id);
+  };
+  const empty = (e: string) => `(${e} is null or ${e} = 'null'::jsonb or ${e} = '""'::jsonb or ${e} = '[]'::jsonb)`;
+  const predicate = (f: Filter): string => {
+    if (f.op === 'and' || f.op === 'or')
+      return f.filters.length
+        ? `(${f.filters.map(predicate).join(f.op === 'and' ? ' and ' : ' or ')})`
+        : f.op === 'and'
+          ? 'true'
+          : 'false';
+    const leaf = f as Exclude<Filter, { filters: Filter[] }>;
+    const e = expression(leaf.propertyId);
+    if (leaf.op === 'empty') return empty(e);
+    if (leaf.op === 'not_empty') return `not ${empty(e)}`;
+    if (leaf.op === 'contains' || leaf.op === 'not_contains') {
+      const prop = properties.find((v) => v.id === leaf.propertyId)!;
+      const expr = ['multi_select', 'person', 'files'].includes(prop.type)
+        ? `coalesce(${e} @> ${p.add(JSON.stringify([leaf.value]))}::text::jsonb, false)`
+        : `coalesce(position(lower(${p.add(leaf.value)}::text) in lower(${e} #>> '{}')) > 0, false)`;
+      return leaf.op === 'contains' ? expr : `not (${expr})`;
+    }
+    const ops = {
+      equals: 'is not distinct from',
+      not_equals: 'is distinct from',
+      gt: '>',
+      gte: '>=',
+      lt: '<',
+      lte: '<=',
+    };
+    const value =
+      properties.find((v) => v.id === leaf.propertyId)?.type === 'date' &&
+      leaf.value &&
+      typeof leaf.value === 'object' &&
+      !Array.isArray(leaf.value)
+        ? leaf.value.start
+        : leaf.value;
+    return `${e} ${ops[leaf.op]} ${p.add(value === null ? null : JSON.stringify(value))}::text::jsonb`;
+  };
+  const where = [
+    `tbl = 'databaseRows'`,
+    `doc->>'databaseId' = ${p.add(databaseId)}`,
+    `doc->'archived' = 'false'::jsonb`,
+  ];
+  if (request.filters) where.push(predicate(request.filters));
+  const search = request.search && tsQuery(request.search);
+  if (search) where.push(`${tsvExpr('searchText')} @@ to_tsquery('simple', ${p.add(search)})`);
+  filtered = true;
+  const sorts = (request.sorts ?? []).map((s) => ({ e: expression(s.propertyId), direction: s.direction }));
+  if (!sorts.length) sorts.push({ e: `to_jsonb((doc->>'order')::double precision)`, direction: 'asc' });
+  sorts.push({ e: 'to_jsonb(id)', direction: 'asc' });
+  const fingerprint = createHash('sha256')
+    .update(stableSerialize({ databaseId, filters: request.filters, sorts: request.sorts, search: request.search }))
+    .digest('hex')
+    .slice(0, 20);
+  let after = 'true';
+  if (request.cursor) {
+    try {
+      const cursor = JSON.parse(Buffer.from(request.cursor, 'base64url').toString()) as {
+        fingerprint: string;
+        keys: unknown[];
+      };
+      if (cursor.fingerprint !== fingerprint || cursor.keys.length !== sorts.length) throw new Error();
+      const keys = cursor.keys.map((v) => `${p.add(v === null ? null : JSON.stringify(v))}::text::jsonb`);
+      after = `(${sorts
+        .map((s, i) => {
+          const equal = sorts.slice(0, i).map((prev, j) => `${prev.e} is not distinct from ${keys[j]}`);
+          const comparison =
+            cursor.keys[i] === null ? `${s.e} is not null` : `(${s.e} ${s.direction === 'asc' ? '>' : '<'} ${keys[i]})`;
+          return `(${[...equal, comparison].join(' and ')})`;
+        })
+        .join(' or ')})`;
+    } catch {
+      fail('bad_request', 'Invalid view cursor');
+    }
+  }
+  if (request.rowIds) {
+    if (
+      !Array.isArray(request.rowIds) ||
+      request.rowIds.length > 500 ||
+      request.rowIds.some((id) => typeof id !== 'string' || !/^[a-z0-9]{31,37}$/.test(id))
+    )
+      fail('bad_request', 'Invalid changed rows');
+    after = `id = any(${p.add(request.rowIds)}::text[])`;
+  }
+  const limit = request.limit ?? 100;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 500) fail('bad_request', 'Page size must be 1–500');
+  const totals = Object.entries(request.totals ?? {}).map(([id, op]) => {
+    const e = path(id);
+    const aggregate =
+      op === 'count'
+        ? `count(*) filter (where not ${empty(e)})`
+        : `${op === 'average' ? 'avg' : op}((${e} #>> '{}')::double precision)`;
+    return `${p.add(id)}::text, ${aggregate}`;
+  });
+  const group = request.groupBy ? path(request.groupBy) : null;
+  const text = `with filtered as materialized (
+    select id, creation_time, doc, doc->'values' as cell_values from ${documents} where ${where.join(' and ')}
+  ), page as (
+    select id, creation_time, doc, jsonb_build_array(${sorts.map((s) => s.e).join(', ')}) as keys
+    from filtered where ${after} order by ${sorts.map((s) => `${s.e} ${s.direction} nulls first`).join(', ')} limit ${p.add(limit + 1)}
+  ) select
+    coalesce((select jsonb_agg(jsonb_build_object('_id', id, '_creationTime', creation_time) || doc || jsonb_build_object('__keys', keys)) from page), '[]'::jsonb) as rows,
+    (select count(*)::int from filtered) as total,
+    ${group ? `(select coalesce(jsonb_agg(jsonb_build_object('value', value, 'count', n)), '[]'::jsonb) from (select ${group} as value, count(*)::int as n from filtered group by 1) g)` : `'[]'::jsonb`} as groups,
+    ${totals.length ? `(select jsonb_build_object(${totals.join(', ')}) from filtered)` : `'{}'::jsonb`} as aggregates`;
+  return { text, values: p.values, limit, fingerprint };
+}

@@ -1,0 +1,229 @@
+import { expect, test } from 'vitest';
+import { api } from './_generated/api';
+import { setup, signIn } from '../tests/setup';
+import { compileDatabaseView } from '../server/engine/databaseQuery';
+import { validateCell, validateProperties } from './lib/databaseValues';
+import { propertyTypes, automatic, type Property, type ViewResult } from '../shared/databases';
+
+const properties: Property[] = [
+  { id: 'title', name: 'Name', type: 'title' },
+  { id: 'amount', name: 'Amount', type: 'number', settings: { min: 0 } },
+  {
+    id: 'status',
+    name: 'Status',
+    type: 'status',
+    settings: {
+      options: [
+        { id: 'new', name: 'New', color: 'blue', group: 'todo' },
+        { id: 'done', name: 'Done', color: 'green', group: 'done' },
+      ],
+    },
+  },
+  { id: 'text', name: 'Notes', type: 'text' },
+  { id: 'unique', name: 'ID', type: 'unique_id', settings: { prefix: 'LEAD-' } },
+];
+async function fixture() {
+  const t = setup();
+  const owner = await signIn(t, 'Owner');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
+  const databaseId = await owner.mutation(api.databases.create, { workspaceId, name: 'Leads', properties });
+  return { t, owner, workspaceId, databaseId };
+}
+test('typed rows, nested filters, numeric sorts, groups, aggregates, search and keysets', async () => {
+  const { owner, databaseId } = await fixture();
+  await owner.mutation(api.databases.rowsAdd, {
+    databaseId,
+    rows: [
+      { title: 'Acme', amount: 2, status: 'new', text: 'quoted' },
+      { title: 'Bee', amount: 10, status: 'done' },
+      { title: 'Cat', amount: 20, status: 'new' },
+    ],
+  });
+  const request = {
+    filters: {
+      op: 'or',
+      filters: [
+        { propertyId: 'status', op: 'equals', value: 'new' },
+        {
+          op: 'and',
+          filters: [
+            { propertyId: 'amount', op: 'gte', value: 10 },
+            { propertyId: 'amount', op: 'lt', value: 20 },
+          ],
+        },
+      ],
+    },
+    sorts: [{ propertyId: 'amount', direction: 'desc' }],
+    groupBy: 'status',
+    totals: { amount: 'sum' },
+    limit: 2,
+  };
+  const first = (await owner.query(api.databases.view, { databaseId, request })) as ViewResult;
+  expect(first.rows.map((r) => r.values.amount)).toEqual([20, 10]);
+  expect(first.total).toBe(3);
+  expect(first.aggregates.amount).toBe(32);
+  expect(first.groups).toHaveLength(2);
+  const second = await owner.query(api.databases.view, { databaseId, request: { ...request, cursor: first.cursor } });
+  expect(second.rows.map((r: any) => r.values.amount)).toEqual([2]);
+  expect(second.cursor).toBeNull();
+  expect(
+    (await owner.query(api.databases.view, { databaseId, request: { search: 'quot' } })).rows[0].values.unique,
+  ).toBe('LEAD-1');
+  await expect(
+    owner.mutation(api.databases.rowsAdd, { databaseId, rows: [{ title: 'Bad', amount: -1 }] }),
+  ).rejects.toThrow();
+  await expect(
+    owner.mutation(api.databases.rowsAdd, { databaseId, rows: [{ title: 'Bad', unique: 'FORGED' }] }),
+  ).rejects.toThrow();
+});
+test('outsiders, restricted folders, and cross-database row IDs fail closed', async () => {
+  const { t, owner, workspaceId, databaseId } = await fixture();
+  const stranger = await signIn(t, 'Stranger');
+  for (const ref of [api.databases.get, api.databases.view])
+    await expect(
+      stranger.query(ref, { databaseId, ...(ref === api.databases.view ? { request: {} } : {}) }),
+    ).rejects.toThrow();
+  expect(await stranger.query(api.databases.list, { workspaceId })).toEqual([]);
+  await expect(stranger.mutation(api.databases.rowsAdd, { databaseId, rows: [{ title: 'No' }] })).rejects.toThrow();
+  const other = await owner.mutation(api.databases.create, { workspaceId, name: 'Other' });
+  const { ids } = await owner.mutation(api.databases.rowsAdd, { databaseId: other, rows: [{ title: 'Other' }] });
+  await expect(
+    owner.mutation(api.databases.rowsUpdate, { databaseId, edits: [{ rowId: ids[0], values: { title: 'Stolen' } }] }),
+  ).rejects.toThrow();
+  expect(await owner.query(api.databases.row, { databaseId, rowId: ids[0] })).toBeNull();
+});
+test('cell history, atomic rollback, key upsert, and batch undo preserve later writes', async () => {
+  const { owner, databaseId } = await fixture();
+  const { ids } = await owner.mutation(api.databases.rowsAdd, { databaseId, rows: [{ title: 'Acme', amount: 2 }] });
+  const upsert = await owner.mutation(api.databases.rowsAdd, {
+    databaseId,
+    rows: [{ title: 'Acme', amount: 5 }],
+    keyProperty: 'title',
+  });
+  expect(upsert.added).toBe(0);
+  const update = await owner.mutation(api.databases.rowsUpdate, {
+    databaseId,
+    edits: [{ rowId: ids[0], values: { amount: 7, text: 'Agent quote' } }],
+  });
+  await owner.mutation(api.databases.rowsUpdate, { databaseId, edits: [{ rowId: ids[0], values: { amount: 9 } }] });
+  const undone = await owner.mutation(api.databases.undo, { databaseId, batchId: update.batchId, undoId: 'undo-1' });
+  expect(undone.conflicts).toBe(1);
+  expect(undone.restored).toBe(1);
+  const row = await owner.query(api.databases.row, { databaseId, rowId: ids[0] });
+  expect(row!.values.amount).toBe(9);
+  expect(row!.values.text).toBeNull();
+  await expect(
+    owner.mutation(api.databases.rowsUpdate, {
+      databaseId,
+      edits: [
+        { rowId: ids[0], values: { amount: 100 } },
+        { rowId: ids[0], values: { status: 'invalid' } },
+      ],
+    }),
+  ).rejects.toThrow();
+  expect((await owner.query(api.databases.row, { databaseId, rowId: ids[0] }))!.values.amount).toBe(9);
+  expect(
+    (await owner.query(api.databases.history, { databaseId, rowId: ids[0] })).page.some(
+      (c: any) => c.propertyId === 'amount' && c.before === 5 && c.after === 7,
+    ),
+  ).toBe(true);
+});
+test('all Phase 1 types validate and untrusted SQL inputs remain parameters', () => {
+  expect(propertyTypes).toHaveLength(18);
+  const values: Record<string, unknown> = {
+    title: 'Name',
+    text: 'A [link](https://example.com)',
+    number: 10,
+    select: 'yes',
+    multi_select: ['yes'],
+    status: 'yes',
+    date: { start: '2026-10-08', end: '2026-10-09', timeZone: 'Asia/Kolkata' },
+    person: ['member'],
+    checkbox: true,
+    url: 'https://example.com',
+    email: 'a@b.com',
+    phone: '+91 1234567890',
+    files: ['storage'],
+  };
+  for (const type of propertyTypes.filter((t) => !automatic(t)))
+    expect(() =>
+      validateCell(
+        { id: type, name: type, type, settings: { options: [{ id: 'yes', name: 'Yes', color: 'blue' }] } },
+        values[type],
+      ),
+    ).not.toThrow();
+  expect(() =>
+    validateProperties([{ id: "x');drop table atlas.documents;--", name: 'Title', type: 'title' }]),
+  ).toThrow();
+  const attack = "'); drop table atlas.documents; --";
+  const sql = compileDatabaseView(
+    'db',
+    properties,
+    { filters: { propertyId: 'title', op: 'contains', value: attack } },
+    'atlas.documents',
+  );
+  expect(sql.text).not.toContain(attack);
+  expect(sql.values).toContain(attack);
+  expect(() =>
+    compileDatabaseView(
+      'db',
+      properties,
+      { filters: { propertyId: attack, op: 'equals', value: 'x' } },
+      'atlas.documents',
+    ),
+  ).toThrow();
+});
+
+test('project folder restrictions apply to every database path', async () => {
+  const { t, owner, workspaceId } = await fixture();
+  const projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'Private' });
+  const { display } = await owner.mutation(api.rooms.createCode, { workspaceId });
+  const guest = await signIn(t, 'Guest');
+  await guest.mutation(api.rooms.enter, { code: display });
+  const folderId = await owner.mutation(api.folders.create, { projectId, name: 'Restricted' });
+  await owner.mutation(api.folders.setAccess, { folderId, members: [] });
+  const databaseId = await owner.mutation(api.databases.create, {
+    workspaceId,
+    projectId,
+    folderId,
+    name: 'Private leads',
+  });
+  expect(await guest.query(api.databases.list, { workspaceId, projectId })).toEqual([]);
+  await expect(guest.query(api.databases.view, { databaseId, request: {} })).rejects.toThrow();
+  await expect(
+    guest.mutation(api.databases.saveView, { databaseId, name: 'Leak', type: 'table', config: {} }),
+  ).rejects.toThrow();
+  await expect(
+    guest.mutation(api.databases.create, { workspaceId, projectId, folderId, name: 'Cannot create' }),
+  ).rejects.toThrow();
+});
+test('missing values page consistently in both directions and concurrent cell edits merge', async () => {
+  const { owner, databaseId } = await fixture();
+  const { ids } = await owner.mutation(api.databases.rowsAdd, {
+    databaseId,
+    rows: [{ title: 'Missing' }, { title: 'Low', amount: 2 }, { title: 'High', amount: 9 }],
+  });
+  for (const direction of ['asc', 'desc']) {
+    let cursor: string | null = null;
+    const amounts: unknown[] = [];
+    do {
+      const page: ViewResult = await owner.query(api.databases.view, {
+        databaseId,
+        request: { sorts: [{ propertyId: 'amount', direction }], limit: 1, cursor },
+      });
+      amounts.push(page.rows[0].values.amount ?? null);
+      cursor = page.cursor;
+    } while (cursor);
+    expect(amounts).toEqual(direction === 'asc' ? [null, 2, 9] : [null, 9, 2]);
+  }
+  await Promise.all([
+    owner.mutation(api.databases.rowsUpdate, { databaseId, edits: [{ rowId: ids[1], values: { amount: 4 } }] }),
+    owner.mutation(api.databases.rowsUpdate, {
+      databaseId,
+      edits: [{ rowId: ids[1], values: { text: 'Concurrent' } }],
+    }),
+  ]);
+  const row = await owner.query(api.databases.row, { databaseId, rowId: ids[1] });
+  expect(row!.values.amount).toBe(4);
+  expect(row!.values.text).toBe('Concurrent');
+});

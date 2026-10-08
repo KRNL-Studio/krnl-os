@@ -1,0 +1,265 @@
+import { useState } from 'react';
+import { useMutation } from 'convex/react';
+import { toast } from 'sonner';
+import { api } from '../../convex/_generated/api';
+import type { Id } from '../../convex/_generated/dataModel';
+import { Button } from '@/components/ui/button';
+import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
+import { errorText } from '@/lib/errors';
+import { propertyTypes, type Property } from '../../shared/databases';
+
+export function PropertyEditor({ databaseId, properties }: { databaseId: Id<'databases'>; properties: Property[] }) {
+  const [open, setOpen] = useState(false);
+  const [draft, setDraft] = useState<Property | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [progress, setProgress] = useState(0);
+  const update = useMutation(api.databases.properties);
+  const convert = useMutation(api.databases.convertProperty);
+  const save = async () => {
+    if (!draft) return;
+    setBusy(true);
+    setProgress(0);
+    try {
+      const old = properties.find((p) => p.id === draft.id);
+      if (old && old.type !== draft.type) {
+        let cursor: string | undefined;
+        let cleared = 0;
+        const batchId = crypto.randomUUID();
+        do {
+          const page = await convert({ databaseId, property: draft, cursor, batchId });
+          cursor = page.cursor ?? undefined;
+          cleared += page.cleared;
+          setProgress((p) => p + 100);
+        } while (cursor);
+        toast.success(cleared ? `Property changed. ${cleared} values kept in history.` : 'Property changed');
+      } else
+        await update({
+          databaseId,
+          properties: old ? properties.map((p) => (p.id === draft.id ? draft : p)) : [...properties, draft],
+        });
+      setDraft(null);
+    } catch (e) {
+      toast.error(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+  const settings = draft?.settings ?? {};
+  const setSettings = (value: Partial<NonNullable<Property['settings']>>) => {
+    if (draft) setDraft({ ...draft, settings: { ...settings, ...value } });
+  };
+  return (
+    <>
+      <Button size="sm" variant="outline" onClick={() => setOpen(true)}>
+        Properties
+      </Button>
+      <Sheet open={open} onOpenChange={setOpen}>
+        <SheetContent className="w-full! max-w-lg! overflow-y-auto">
+          <SheetHeader>
+            <SheetTitle>Properties</SheetTitle>
+            <SheetDescription>Names can change. Row values keep their history.</SheetDescription>
+          </SheetHeader>
+          <div className="p-5 space-y-4 db-controls">
+            <div className="flex flex-wrap gap-2">
+              {properties.map((p) => (
+                <Button key={p.id} variant="outline" size="sm" onClick={() => setDraft(structuredClone(p))}>
+                  {p.name}
+                </Button>
+              ))}
+              <Button
+                size="sm"
+                disabled={properties.length >= 100}
+                onClick={() =>
+                  setDraft({ id: `p_${crypto.randomUUID().replace(/-/g, '')}`, name: 'New property', type: 'text' })
+                }
+              >
+                Add property
+              </Button>
+            </div>
+            {draft && (
+              <fieldset disabled={busy} className="space-y-4">
+                <label className="block">
+                  Name
+                  <input
+                    className="mt-1 block w-full rounded border p-2"
+                    aria-label="Property name"
+                    value={draft.name}
+                    onChange={(e) => setDraft({ ...draft, name: e.target.value })}
+                  />
+                </label>
+                <label className="block">
+                  Type
+                  <select
+                    className="mt-1 block w-full"
+                    aria-label="Property type"
+                    disabled={draft.type === 'title'}
+                    value={draft.type}
+                    onChange={(e) => setDraft({ ...draft, type: e.target.value as Property['type'] })}
+                  >
+                    {propertyTypes
+                      .filter((t) => t !== 'title' || draft.type === 'title')
+                      .map((type) => (
+                        <option key={type} value={type}>
+                          {type.replace(/_/g, ' ')}
+                        </option>
+                      ))}
+                  </select>
+                </label>
+                {draft.type === 'number' && (
+                  <>
+                    <label className="flex gap-2">
+                      Format
+                      <select
+                        aria-label="Number format"
+                        value={settings.format ?? 'plain'}
+                        onChange={(e) => setSettings({ format: e.target.value as 'plain' })}
+                      >
+                        {['plain', 'comma', 'currency', 'percent'].map((v) => (
+                          <option key={v} value={v}>
+                            {v}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    {settings.format === 'currency' && (
+                      <label className="flex gap-2">
+                        Currency
+                        <select
+                          aria-label="Currency"
+                          value={settings.currency ?? '₹'}
+                          onChange={(e) => setSettings({ currency: e.target.value as '₹' | '$' })}
+                        >
+                          <option>₹</option>
+                          <option>$</option>
+                        </select>
+                      </label>
+                    )}
+                    <div className="flex gap-3">
+                      {(['min', 'max'] as const).map((bound) => (
+                        <label key={bound}>
+                          {bound}
+                          <input
+                            type="number"
+                            className="block w-full rounded border p-1"
+                            aria-label={`Number ${bound}`}
+                            value={settings[bound] ?? ''}
+                            onChange={(e) =>
+                              setSettings({ [bound]: e.target.value === '' ? undefined : Number(e.target.value) })
+                            }
+                          />
+                        </label>
+                      ))}
+                    </div>
+                  </>
+                )}
+                {draft.type === 'unique_id' && (
+                  <label>
+                    Prefix
+                    <input
+                      aria-label="ID prefix"
+                      value={settings.prefix ?? ''}
+                      onChange={(e) => setSettings({ prefix: e.target.value })}
+                    />
+                  </label>
+                )}
+                {draft.type === 'date' && (
+                  <label className="flex gap-2">
+                    <input
+                      type="checkbox"
+                      checked={!!settings.relative}
+                      onChange={(e) => setSettings({ relative: e.target.checked })}
+                    />
+                    Relative display
+                  </label>
+                )}
+                {['select', 'multi_select', 'status'].includes(draft.type) && (
+                  <div className="space-y-2">
+                    {(settings.options ?? []).map((option, i) => {
+                      const patch = (value: Partial<typeof option>) =>
+                        setSettings({ options: settings.options?.map((o, j) => (j === i ? { ...o, ...value } : o)) });
+                      return (
+                        <div className="flex gap-2 items-center" key={option.id}>
+                          <input
+                            aria-label="Option name"
+                            className="min-w-0 flex-1 rounded border p-1"
+                            value={option.name}
+                            onChange={(e) => patch({ name: e.target.value })}
+                          />
+                          <input
+                            aria-label={`Colour for ${option.name}`}
+                            type="color"
+                            value={option.color.startsWith('#') ? option.color : '#3b82f6'}
+                            onChange={(e) => patch({ color: e.target.value })}
+                          />
+                          {draft.type === 'status' && (
+                            <select
+                              aria-label={`Group for ${option.name}`}
+                              value={option.group ?? 'todo'}
+                              onChange={(e) => patch({ group: e.target.value as 'todo' })}
+                            >
+                              <option value="todo">To do</option>
+                              <option value="in_progress">In progress</option>
+                              <option value="done">Done</option>
+                            </select>
+                          )}
+                          <button
+                            aria-label={`Remove ${option.name}`}
+                            onClick={() => setSettings({ options: settings.options?.filter((_, j) => j !== i) })}
+                          >
+                            ×
+                          </button>
+                        </div>
+                      );
+                    })}
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={() =>
+                        setSettings({
+                          options: [
+                            ...(settings.options ?? []),
+                            {
+                              id: `o_${crypto.randomUUID().replace(/-/g, '')}`,
+                              name: 'New option',
+                              color: '#3b82f6',
+                              ...(draft.type === 'status' ? { group: 'todo' as const } : {}),
+                            },
+                          ],
+                        })
+                      }
+                    >
+                      Add option
+                    </Button>
+                  </div>
+                )}
+                <Button onClick={() => void save()} disabled={!draft.name.trim()}>
+                  Save property
+                </Button>
+                {properties.some((p) => p.id === draft.id) && draft.type !== 'title' && (
+                  <Button
+                    variant="ghost"
+                    onClick={async () => {
+                      try {
+                        await update({ databaseId, properties: properties.filter((p) => p.id !== draft.id) });
+                        setDraft(null);
+                      } catch (e) {
+                        toast.error(errorText(e));
+                      }
+                    }}
+                  >
+                    Remove property
+                  </Button>
+                )}
+              </fieldset>
+            )}
+            {busy && (
+              <p role="status" className="text-sm text-muted-foreground">
+                Converting values… {progress.toLocaleString('en-IN')} rows checked
+              </p>
+            )}
+          </div>
+        </SheetContent>
+      </Sheet>
+    </>
+  );
+}

@@ -66,6 +66,10 @@ export const APP_NUMBERS: Record<string, number> = {
   mcpCodes: 10107,
   mcpTokens: 10108,
   docMedia: 10109,
+  databases: 10110,
+  databaseRows: 10111,
+  databaseViews: 10112,
+  databaseChanges: 10113,
 };
 // Tables added to the app's schema after the move get numbers from here up.
 const NEXT_APP_NUMBER = 10100;

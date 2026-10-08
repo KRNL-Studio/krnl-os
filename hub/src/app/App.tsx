@@ -24,6 +24,7 @@ const MyIssues = lazy(() => import('@/issues/MyIssues').then((m) => ({ default: 
 const HistoryPage = lazy(() => import('@/history/HistoryPage').then((m) => ({ default: m.HistoryPage })));
 const HistoryMap = lazy(() => import('@/history/MapPage').then((m) => ({ default: m.MapPage })));
 const AgentsPage = lazy(() => import('@/agents/AgentsPage').then((m) => ({ default: m.AgentsPage })));
+const DatabasePage = lazy(() => import('@/databases/DatabasePage').then((m) => ({ default: m.DatabasePage })));
 const DocsPage = lazy(() => import('@/docs/DocsPage').then((m) => ({ default: m.DocsPage })));
 const BoardsPage = lazy(() => import('@/boards/BoardsPage').then((m) => ({ default: m.BoardsPage })));
 const BoardRoute = lazy(() => import('@/boards/BoardPage').then((m) => ({ default: m.BoardRoute })));
@@ -129,6 +130,7 @@ function SignedIn() {
           <Route path="chat/:channelId" element={<WorkspaceChat />} />
           <Route path="my-issues" element={<MyIssues />} />
           <Route path="docs" element={<DocsPage />} />
+          <Route path="databases/:databaseId" element={<DatabasePage />} />
           <Route path="docs/:docId" element={<DocPage />} />
           <Route path="boards" element={<BoardsPage />} />
           <Route path="boards/:boardId" element={<BoardRoute />} />

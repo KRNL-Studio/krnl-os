@@ -1,0 +1,615 @@
+import { v } from 'convex/values';
+import { mutation, query, type MutationCtx, type QueryCtx } from './_generated/server';
+import type { Doc, Id } from './_generated/dataModel';
+import { access, assertCanAt, atLeast, fail, memberOf, requireMember, type Level } from './lib/access';
+import { visibleFolder } from './folders';
+import { databaseProperty } from './schema';
+import { validateCell, validateConfig, validateProperties, validateValues, searchText } from './lib/databaseValues';
+import {
+  automatic,
+  parseCell,
+  displayValue,
+  type Property,
+  type Values,
+  type ViewConfig,
+  type ViewRequest,
+} from '../shared/databases';
+import { databaseView } from '../server/engine/runtime';
+
+type Ctx = QueryCtx | MutationCtx;
+export async function databaseFor(ctx: Ctx, me: Doc<'members'>, id: Id<'databases'>, need: Level = 'view') {
+  const database = await ctx.db.get('databases', id);
+  if (!database || database.archived || me.removed || database.workspaceId !== me.workspaceId)
+    fail('not_found', 'No such database');
+  await assertCanAt(ctx, me, database, 'docs', need, 'database');
+  return database;
+}
+async function signed(ctx: Ctx, id: Id<'databases'>, need: Level = 'view') {
+  const database = await ctx.db.get('databases', id);
+  if (!database) fail('not_found', 'No such database');
+  const me = await requireMember(ctx, database.workspaceId);
+  return { me, database: await databaseFor(ctx, me, id, need) };
+}
+export async function listFor(ctx: Ctx, me: Doc<'members'>, projectId?: Id<'projects'>) {
+  const ac = access(ctx, me);
+  const rows = await ctx.db
+    .query('databases')
+    .withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', me.workspaceId).eq('projectId', projectId))
+    .take(1000);
+  const out = [];
+  for (const database of rows) if (!database.archived && (await ac.can(database, 'docs', 'view'))) out.push(database);
+  return out;
+}
+export const list = query({
+  args: { workspaceId: v.id('workspaces'), projectId: v.optional(v.id('projects')) },
+  returns: v.any(),
+  handler: async (ctx, a) => {
+    const me = await memberOf(ctx, a.workspaceId);
+    return me ? listFor(ctx, me, a.projectId) : [];
+  },
+});
+export async function createFor(
+  ctx: MutationCtx,
+  me: Doc<'members'>,
+  a: { name: string; projectId?: Id<'projects'>; folderId?: Id<'folders'>; properties?: Property[] },
+) {
+  if (a.projectId) {
+    const project = await ctx.db.get('projects', a.projectId);
+    if (!project || project.workspaceId !== me.workspaceId) fail('bad_request', 'No such project');
+  }
+  if (a.folderId) {
+    if (!a.projectId) fail('bad_request', 'Folders belong to projects');
+    await visibleFolder(access(ctx, me), a.folderId, a.projectId);
+  }
+  await assertCanAt(ctx, me, a, 'docs', 'edit', 'database');
+  const properties = a.properties ?? [{ id: 'title', name: 'Name', type: 'title' }];
+  validateProperties(properties);
+  const databaseId = await ctx.db.insert('databases', {
+    workspaceId: me.workspaceId,
+    projectId: a.projectId,
+    folderId: a.folderId,
+    name: a.name.trim().slice(0, 200) || 'Untitled database',
+    description: '',
+    properties,
+    rowCount: 0,
+    nextSequence: 1,
+    createdBy: me._id,
+    archived: false,
+  });
+  await ctx.db.insert('databaseViews', {
+    databaseId,
+    workspaceId: me.workspaceId,
+    name: 'Table',
+    type: 'table',
+    config: {},
+    order: 0,
+  });
+  return databaseId;
+}
+export const create = mutation({
+  args: {
+    workspaceId: v.id('workspaces'),
+    projectId: v.optional(v.id('projects')),
+    folderId: v.optional(v.id('folders')),
+    name: v.string(),
+    properties: v.optional(v.array(databaseProperty)),
+  },
+  returns: v.id('databases'),
+  handler: async (ctx, a) => createFor(ctx, await requireMember(ctx, a.workspaceId), a),
+});
+export const get = query({
+  args: { databaseId: v.id('databases') },
+  returns: v.any(),
+  handler: async (ctx, a) => {
+    const { me, database } = await signed(ctx, a.databaseId);
+    const perms = await access(ctx, me).at(database);
+    const views = await ctx.db
+      .query('databaseViews')
+      .withIndex('by_databaseId', (q) => q.eq('databaseId', a.databaseId))
+      .take(50);
+    return {
+      database,
+      views: views.sort((a, b) => a.order - b.order),
+      canEdit: atLeast(perms.docs, 'edit'),
+      canComment: atLeast(perms.docs, 'comment'),
+    };
+  },
+});
+export async function queryFor(ctx: Ctx, me: Doc<'members'>, databaseId: Id<'databases'>, request: ViewRequest) {
+  const database = await databaseFor(ctx, me, databaseId);
+  return databaseView(databaseId, database.properties, request);
+}
+export const view = query({
+  args: { databaseId: v.id('databases'), request: v.any() },
+  returns: v.any(),
+  handler: async (ctx, a) => queryFor(ctx, (await signed(ctx, a.databaseId)).me, a.databaseId, a.request),
+});
+export const row = query({
+  args: { databaseId: v.id('databases'), rowId: v.id('databaseRows') },
+  returns: v.any(),
+  handler: async (ctx, a) => {
+    await signed(ctx, a.databaseId);
+    const row = await ctx.db.get('databaseRows', a.rowId);
+    return row?.databaseId === a.databaseId && !row.archived ? row : null;
+  },
+});
+
+function automaticValues(
+  database: Doc<'databases'>,
+  row: { createdBy: string; editedBy: string; editedAt: number; _creationTime: number; sequence: number },
+  values: Values,
+) {
+  const out = { ...values };
+  for (const p of database.properties) {
+    const value = {
+      created_time: row._creationTime,
+      created_by: row.createdBy,
+      edited_time: row.editedAt,
+      edited_by: row.editedBy,
+      unique_id: `${p.settings?.prefix ?? ''}${row.sequence}`,
+    }[p.type as 'created_time'];
+    if (automatic(p.type)) out[p.id] = value;
+  }
+  return out;
+}
+async function references(ctx: Ctx, me: Doc<'members'>, properties: Property[], values: Values, pageId?: Id<'docs'>) {
+  for (const p of properties) {
+    if (p.type === 'person' && Array.isArray(values[p.id]))
+      for (const id of values[p.id] as string[]) {
+        const memberId = ctx.db.normalizeId('members', id);
+        const m = memberId && (await ctx.db.get('members', memberId));
+        if (!m || m.removed || m.workspaceId !== me.workspaceId)
+          fail('bad_request', 'Person is outside this workspace');
+      }
+    if (p.type === 'files' && Array.isArray(values[p.id]))
+      for (const id of values[p.id] as string[]) {
+        const storageId = ctx.db.system.normalizeId('_storage', id);
+        const attachment =
+          storageId &&
+          (await ctx.db
+            .query('docMedia')
+            .withIndex('by_storageId', (q) => q.eq('storageId', storageId))
+            .unique());
+        if (!attachment || attachment.docId !== pageId) fail('bad_request', 'Attach files to this row page first');
+      }
+  }
+}
+async function change(
+  ctx: MutationCtx,
+  me: Doc<'members'>,
+  databaseId: Id<'databases'>,
+  rowId: Id<'databaseRows'>,
+  propertyId: string,
+  before: unknown,
+  after: unknown,
+  batchId: string,
+) {
+  await ctx.db.insert('databaseChanges', {
+    workspaceId: me.workspaceId,
+    databaseId,
+    rowId,
+    propertyId,
+    before: before ?? null,
+    after: after ?? null,
+    by: me._id,
+    at: Date.now(),
+    batchId,
+  });
+}
+export async function updateFor(
+  ctx: MutationCtx,
+  me: Doc<'members'>,
+  database: Doc<'databases'>,
+  rowId: Id<'databaseRows'>,
+  values: Values,
+  batchId: string,
+  order?: number,
+  archived?: boolean,
+) {
+  await databaseFor(ctx, me, database._id, 'edit');
+  const row = await ctx.db.get('databaseRows', rowId);
+  if (!row || row.databaseId !== database._id || (row.archived && archived !== false)) fail('not_found', 'No such row');
+  const input = validateValues(database.properties, values);
+  await references(ctx, me, database.properties, input, row.pageId);
+  if (order !== undefined && !Number.isFinite(order)) fail('bad_request', 'Invalid row order');
+  const next = automaticValues(
+    database,
+    { ...row, editedAt: Date.now(), editedBy: me._id },
+    { ...row.values, ...input },
+  );
+  for (const [id, after] of Object.entries(input))
+    if (JSON.stringify(row.values[id] ?? null) !== JSON.stringify(after))
+      await change(ctx, me, database._id, rowId, id, row.values[id], after, batchId);
+  if (order !== undefined && order !== row.order)
+    await change(ctx, me, database._id, rowId, '__order', row.order, order, batchId);
+  if (archived !== undefined && archived !== row.archived) {
+    await change(ctx, me, database._id, rowId, '__archived', row.archived, archived, batchId);
+    await ctx.db.patch('databases', database._id, { rowCount: database.rowCount + (archived ? -1 : 1) });
+  }
+  await ctx.db.patch('databaseRows', rowId, {
+    values: next,
+    editedBy: me._id,
+    editedAt: Date.now(),
+    searchText: searchText(database.properties, next),
+    ...(order !== undefined ? { order } : {}),
+    ...(archived !== undefined ? { archived } : {}),
+  });
+  return rowId;
+}
+export async function addFor(
+  ctx: MutationCtx,
+  me: Doc<'members'>,
+  databaseId: Id<'databases'>,
+  rows: Values[],
+  keyProperty?: string,
+  batchId: string = crypto.randomUUID(),
+) {
+  let database = await databaseFor(ctx, me, databaseId, 'edit');
+  if (!Array.isArray(rows) || rows.length < 1 || rows.length > 500) fail('bad_request', 'Add 1–500 rows at a time');
+  const key = keyProperty && database.properties.find((p) => p.id === keyProperty);
+  if (keyProperty && (!key || automatic(key.type) || ['files', 'person', 'multi_select'].includes(key.type)))
+    fail('bad_request', 'Invalid key property');
+  let added = 0;
+  const ids: Id<'databaseRows'>[] = [];
+  for (const input of rows) {
+    const values = validateValues(database.properties, input);
+    await references(ctx, me, database.properties, values);
+    if (keyProperty && values[keyProperty] == null) fail('bad_request', 'Every row needs a key');
+    const matches = keyProperty
+      ? await databaseView(databaseId, database.properties, {
+          filters: { propertyId: keyProperty, op: 'equals', value: values[keyProperty] },
+          limit: 2,
+        })
+      : null;
+    if (matches && matches.total > 1) fail('conflict', 'Key matches several rows');
+    if (matches?.rows[0]) {
+      ids.push(await updateFor(ctx, me, database, matches.rows[0]._id as Id<'databaseRows'>, values, batchId));
+      continue;
+    }
+    if (database.rowCount + added >= 50_000) fail('bad_request', 'Database row limit reached');
+    const title = database.properties.find((p) => p.type === 'title')!;
+    values[title.id] ??= 'Untitled';
+    validateCell(title, values[title.id]);
+    const now = Date.now();
+    const sequence = database.nextSequence + added;
+    const full = automaticValues(
+      database,
+      { createdBy: me._id, editedBy: me._id, editedAt: now, _creationTime: now, sequence },
+      values,
+    );
+    const rowId = await ctx.db.insert('databaseRows', {
+      workspaceId: me.workspaceId,
+      databaseId,
+      values: full,
+      order: sequence * 1024,
+      createdBy: me._id,
+      editedBy: me._id,
+      editedAt: now,
+      sequence,
+      archived: false,
+      searchText: searchText(database.properties, full),
+    });
+    await change(ctx, me, databaseId, rowId, '__created', null, true, batchId);
+    for (const [id, after] of Object.entries(values))
+      await change(ctx, me, databaseId, rowId, id, null, after, batchId);
+    ids.push(rowId);
+    added++;
+  }
+  database = (await ctx.db.get('databases', databaseId))!;
+  await ctx.db.patch('databases', databaseId, {
+    rowCount: database.rowCount + added,
+    nextSequence: database.nextSequence + added,
+  });
+  return { ids, batchId, added, updated: rows.length - added };
+}
+export const rowsAdd = mutation({
+  args: {
+    databaseId: v.id('databases'),
+    rows: v.array(v.any()),
+    keyProperty: v.optional(v.string()),
+    batchId: v.optional(v.string()),
+  },
+  returns: v.any(),
+  handler: async (ctx, a) =>
+    addFor(ctx, (await signed(ctx, a.databaseId, 'edit')).me, a.databaseId, a.rows, a.keyProperty, a.batchId),
+});
+export const rowsUpdate = mutation({
+  args: {
+    databaseId: v.id('databases'),
+    edits: v.array(
+      v.object({
+        rowId: v.id('databaseRows'),
+        values: v.any(),
+        order: v.optional(v.number()),
+        archived: v.optional(v.boolean()),
+      }),
+    ),
+    batchId: v.optional(v.string()),
+  },
+  returns: v.any(),
+  handler: async (ctx, a) => {
+    const { me } = await signed(ctx, a.databaseId, 'edit');
+    if (a.edits.length > 500) fail('bad_request', 'Update at most 500 rows');
+    const batchId = a.batchId ?? crypto.randomUUID();
+    for (const edit of a.edits)
+      await updateFor(
+        ctx,
+        me,
+        await databaseFor(ctx, me, a.databaseId, 'edit'),
+        edit.rowId,
+        edit.values,
+        batchId,
+        edit.order,
+        edit.archived,
+      );
+    return { batchId };
+  },
+});
+export const saveView = mutation({
+  args: {
+    databaseId: v.id('databases'),
+    viewId: v.optional(v.id('databaseViews')),
+    name: v.string(),
+    type: v.union(
+      v.literal('table'),
+      v.literal('board'),
+      v.literal('list'),
+      v.literal('gallery'),
+      v.literal('calendar'),
+    ),
+    config: v.any(),
+  },
+  returns: v.id('databaseViews'),
+  handler: async (ctx, a) => {
+    const { database } = await signed(ctx, a.databaseId, 'edit');
+    validateConfig(database.properties, a.config as ViewConfig);
+    const views = await ctx.db
+      .query('databaseViews')
+      .withIndex('by_databaseId', (q) => q.eq('databaseId', a.databaseId))
+      .take(50);
+    if (a.viewId) {
+      if (!views.some((v) => v._id === a.viewId)) fail('not_found', 'No such view');
+      await ctx.db.patch('databaseViews', a.viewId, { name: a.name.slice(0, 100), type: a.type, config: a.config });
+      return a.viewId;
+    }
+    if (views.length >= 50) fail('bad_request', 'Use at most 50 views');
+    return ctx.db.insert('databaseViews', {
+      databaseId: a.databaseId,
+      workspaceId: database.workspaceId,
+      name: a.name.slice(0, 100) || a.type,
+      type: a.type,
+      config: a.config,
+      order: views.length,
+    });
+  },
+});
+export async function propertiesFor(
+  ctx: MutationCtx,
+  me: Doc<'members'>,
+  databaseId: Id<'databases'>,
+  properties: Property[],
+) {
+  const database = await databaseFor(ctx, me, databaseId, 'edit');
+  validateProperties(properties);
+  if (
+    database.properties.some((p) => p.type === 'title' && !properties.some((n) => n.id === p.id && n.type === 'title'))
+  )
+    fail('bad_request', 'Keep the title property');
+  await ctx.db.patch('databases', databaseId, { properties });
+  return null;
+}
+export const properties = mutation({
+  args: { databaseId: v.id('databases'), properties: v.array(databaseProperty) },
+  returns: v.null(),
+  handler: async (ctx, a) =>
+    propertiesFor(ctx, (await signed(ctx, a.databaseId, 'edit')).me, a.databaseId, a.properties),
+});
+export const convertProperty = mutation({
+  args: {
+    databaseId: v.id('databases'),
+    property: databaseProperty,
+    cursor: v.optional(v.string()),
+    batchId: v.string(),
+  },
+  returns: v.any(),
+  handler: async (ctx, a) => {
+    const { me, database } = await signed(ctx, a.databaseId, 'edit');
+    const old = database.properties.find((p) => p.id === a.property.id);
+    if (!old || old.type === 'title') fail('bad_request', 'Cannot convert this property');
+    validateProperties(database.properties.map((p) => (p.id === old.id ? a.property : p)));
+    const page = await ctx.db
+      .query('databaseRows')
+      .withIndex('by_databaseId', (q) => q.eq('databaseId', a.databaseId))
+      .paginate({ numItems: 100, cursor: a.cursor ?? null });
+    let cleared = 0;
+    for (const row of page.page) {
+      const before = row.values[old.id] ?? null;
+      let after: unknown = null;
+      if (automatic(a.property.type))
+        after = automaticValues({ ...database, properties: [a.property] }, row, {})[old.id];
+      else if (before !== null) {
+        try {
+          after = validateCell(a.property, parseCell(displayValue(before, old), a.property));
+        } catch {
+          cleared++;
+        }
+      }
+      await change(ctx, me, database._id, row._id, old.id, before, after, a.batchId);
+      const values = { ...row.values, [old.id]: after };
+      await ctx.db.patch('databaseRows', row._id, {
+        values,
+        searchText: searchText(
+          database.properties.map((p) => (p.id === old.id ? a.property : p)),
+          values,
+        ),
+        editedBy: me._id,
+        editedAt: Date.now(),
+      });
+    }
+    if (page.isDone)
+      await ctx.db.patch('databases', database._id, {
+        properties: database.properties.map((p) => (p.id === old.id ? a.property : p)),
+      });
+    return { cursor: page.isDone ? null : page.continueCursor, cleared };
+  },
+});
+export const history = query({
+  args: { databaseId: v.id('databases'), rowId: v.id('databaseRows'), cursor: v.optional(v.string()) },
+  returns: v.any(),
+  handler: async (ctx, a) => {
+    await signed(ctx, a.databaseId);
+    const row = await ctx.db.get('databaseRows', a.rowId);
+    if (!row || row.databaseId !== a.databaseId) fail('not_found', 'No such row');
+    const page = await ctx.db
+      .query('databaseChanges')
+      .withIndex('by_rowId', (q) => q.eq('rowId', a.rowId))
+      .order('desc')
+      .paginate({ numItems: 100, cursor: a.cursor ?? null });
+    return {
+      ...page,
+      page: await Promise.all(
+        page.page.map(async (c) => ({ ...c, author: (await ctx.db.get('members', c.by))?.name ?? 'Someone' })),
+      ),
+    };
+  },
+});
+export const undo = mutation({
+  args: { databaseId: v.id('databases'), batchId: v.string(), cursor: v.optional(v.string()), undoId: v.string() },
+  returns: v.any(),
+  handler: async (ctx, a) => {
+    const { me, database } = await signed(ctx, a.databaseId, 'edit');
+    const page = await ctx.db
+      .query('databaseChanges')
+      .withIndex('by_databaseId_and_batchId', (q) => q.eq('databaseId', a.databaseId).eq('batchId', a.batchId))
+      .order('desc')
+      .paginate({ numItems: 500, cursor: a.cursor ?? null });
+    let restored = 0;
+    let conflicts = 0;
+    for (const c of page.page) {
+      if (c.undoneBy) continue;
+      const creation = await ctx.db
+        .query('databaseChanges')
+        .withIndex('by_rowId', (q) => q.eq('rowId', c.rowId))
+        .filter((q) => q.and(q.eq(q.field('batchId'), a.batchId), q.eq(q.field('propertyId'), '__created')))
+        .first();
+      if (creation) {
+        const later = await ctx.db
+          .query('databaseChanges')
+          .withIndex('by_rowId', (q) => q.eq('rowId', c.rowId).gt('_creationTime', creation._creationTime))
+          .filter((q) => q.and(q.neq(q.field('batchId'), a.batchId), q.neq(q.field('batchId'), a.undoId)))
+          .first();
+        if (later) {
+          conflicts++;
+          continue;
+        }
+      }
+      const row = await ctx.db.get('databaseRows', c.rowId);
+      if (!row) continue;
+      const current =
+        c.propertyId === '__order'
+          ? row.order
+          : c.propertyId === '__archived'
+            ? row.archived
+            : c.propertyId === '__created'
+              ? true
+              : (row.values[c.propertyId] ?? null);
+      if (JSON.stringify(current) !== JSON.stringify(c.after)) {
+        conflicts++;
+        continue;
+      }
+      if (c.propertyId === '__created') {
+        if (!row.archived) {
+          await ctx.db.patch('databaseRows', row._id, { archived: true });
+          const d = (await ctx.db.get('databases', database._id))!;
+          await ctx.db.patch('databases', database._id, { rowCount: d.rowCount - 1 });
+        }
+      } else if (c.propertyId === '__order') await ctx.db.patch('databaseRows', row._id, { order: c.before });
+      else if (c.propertyId === '__archived') {
+        await ctx.db.patch('databaseRows', row._id, { archived: c.before });
+        const d = (await ctx.db.get('databases', database._id))!;
+        await ctx.db.patch('databases', database._id, { rowCount: d.rowCount + (c.before ? -1 : 1) });
+      } else {
+        const values = { ...row.values, [c.propertyId]: c.before };
+        await ctx.db.patch('databaseRows', row._id, {
+          values,
+          searchText: searchText(database.properties, values),
+          editedBy: me._id,
+          editedAt: Date.now(),
+        });
+      }
+      await change(ctx, me, database._id, row._id, c.propertyId, c.after, c.before, a.undoId);
+      await ctx.db.patch('databaseChanges', c._id, { undoneBy: a.undoId });
+      restored++;
+    }
+    return { cursor: page.isDone ? null : page.continueCursor, restored, conflicts };
+  },
+});
+
+export const changedRows = query({
+  args: { databaseId: v.id('databases'), rowIds: v.array(v.id('databaseRows')), request: v.any() },
+  returns: v.any(),
+  handler: async (ctx, a) => {
+    const { me } = await signed(ctx, a.databaseId);
+    if (a.rowIds.length > 500) fail('bad_request', 'Too many changed rows');
+    return queryFor(ctx, me, a.databaseId, {
+      ...a.request,
+      cursor: null,
+      rowIds: a.rowIds,
+      limit: Math.max(1, a.rowIds.length),
+    });
+  },
+});
+export const update = mutation({
+  args: {
+    databaseId: v.id('databases'),
+    name: v.optional(v.string()),
+    icon: v.optional(v.string()),
+    description: v.optional(v.string()),
+  },
+  returns: v.null(),
+  handler: async (ctx, a) => {
+    await signed(ctx, a.databaseId, 'edit');
+    const { databaseId, ...fields } = a;
+    await ctx.db.patch('databases', databaseId, fields);
+    return null;
+  },
+});
+export const deleteView = mutation({
+  args: { databaseId: v.id('databases'), viewId: v.id('databaseViews') },
+  returns: v.null(),
+  handler: async (ctx, a) => {
+    await signed(ctx, a.databaseId, 'edit');
+    const views = await ctx.db
+      .query('databaseViews')
+      .withIndex('by_databaseId', (q) => q.eq('databaseId', a.databaseId))
+      .take(50);
+    if (views.length < 2 || !views.some((v) => v._id === a.viewId)) fail('bad_request', 'Keep at least one view');
+    await ctx.db.delete('databaseViews', a.viewId);
+    return null;
+  },
+});
+
+export const open = query({
+  args: { databaseId: v.id('databases') },
+  returns: v.any(),
+  handler: async (ctx, a) => {
+    const { me, database } = await signed(ctx, a.databaseId);
+    const views = await ctx.db
+      .query('databaseViews')
+      .withIndex('by_databaseId', (q) => q.eq('databaseId', a.databaseId))
+      .take(50);
+    views.sort((a, b) => a.order - b.order);
+    const config = (views[0]?.config ?? {}) as ViewConfig;
+    const request = { filters: config.filters, sorts: config.sorts, groupBy: config.groupBy, totals: config.totals };
+    const initial = await databaseView(a.databaseId, database.properties, request);
+    const perms = await access(ctx, me).at(database);
+    return {
+      database,
+      views,
+      request,
+      initial,
+      canEdit: atLeast(perms.docs, 'edit'),
+      canComment: atLeast(perms.docs, 'comment'),
+    };
+  },
+});

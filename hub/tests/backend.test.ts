@@ -189,3 +189,25 @@ test.each(['active', 'inactive'] as const)('other deletes and archives update %s
     (v) => expect(v.some((m: any) => m.member._id === memberId)).toBe(false));
   await client.close();
 });
+
+test('database edits patch only the announced row, including filter membership and totals', async () => {
+  const { t, owner, workspaceId, client, requests } = await world();
+  const databaseId = await owner.mutation(api.databases.create, { workspaceId, name: 'Leads', properties: [{ id: 'title', name: 'Name', type: 'title' }, { id: 'amount', name: 'Amount', type: 'number' }] });
+  const { ids } = await owner.mutation(api.databases.rowsAdd, { databaseId, rows: [{ title: 'Acme', amount: 2 }, { title: 'Bee', amount: 7 }] });
+  const args = { databaseId, request: { filters: { propertyId: 'amount', op: 'gte', value: 5 }, sorts: [{ propertyId: 'amount', direction: 'desc' }], totals: { amount: 'sum' } } };
+  const name = nameOf(api.databases.view); const off = client.subscribe(name, args, () => {});
+  const current = () => client.current(name, args).value;
+  await expect.poll(() => current()?.rows.length).toBe(1);
+  const queriesBefore = requests.filter((p) => p === name).length;
+  t.notices.length = 0;
+  await owner.mutation(api.databases.rowsUpdate, { databaseId, edits: [{ rowId: ids[0], values: { amount: 10 } }] });
+  for (const notice of t.notices) broadcasts.get(notice.topic)?.({ payload: { tables: notice.tables } });
+  await expect.poll(() => current()?.rows[0]?.values.amount).toBe(10);
+  expect(current().rows).toHaveLength(2); expect(current().aggregates.amount).toBe(17);
+  expect(requests.filter((p) => p === name)).toHaveLength(queriesBefore);
+  expect(requests).toContain('databases:changedRows');
+  await client.mutation(api.databases.rowsUpdate, { databaseId, edits: [{ rowId: ids[1], values: { amount: 1 } }] });
+  expect(current().rows).toHaveLength(1); expect(current().total).toBe(1); expect(current().aggregates.amount).toBe(10);
+  expect(requests.filter((p) => p === name)).toHaveLength(queriesBefore);
+  off(); await client.close();
+});
