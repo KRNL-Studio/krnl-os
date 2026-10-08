@@ -92,7 +92,7 @@ export const redeemPairing = internalMutation({
     if (!limit.ok) return { ok: false as const, error: 'Too many tries; wait a minute' };
     const codeHash = await sha256(code.trim().toUpperCase());
     const p = await ctx.db.query('pairings').withIndex('by_codeHash', (q) => q.eq('codeHash', codeHash)).unique();
-    if (!p || p.keyId || p.expiresAt < Date.now()) return { ok: false as const, error: 'That code is used or expired. Make a new one in Atlas: Agents → Connect a device.' };
+    if (!p || p.keyId || p.expiresAt < Date.now()) return { ok: false as const, error: 'That code is used or expired. Ask for a new one: in Atlas, Invite people or agents → An agent (or Agents → Connect a device).' };
     const key = newKey();
     const keyId = await ctx.db.insert('apiKeys', {
       workspaceId: p.workspaceId,

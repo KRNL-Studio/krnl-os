@@ -98,7 +98,7 @@ export function InviteDialog({
       <DialogContent className="sm:max-w-md">
         <DialogHeader>
           <DialogTitle>
-            {agentInvite ? 'Agent invite ready' : made ? 'Room code ready' : 'Invite to a room'}
+            {agentInvite ? 'Agent invite ready' : made ? 'Room code ready' : who === 'agent' ? 'Invite an agent' : 'Invite to a room'}
           </DialogTitle>
           <DialogDescription>
             {agentInvite
@@ -262,8 +262,10 @@ function AgentInviteReady({
   ].join('\n');
   const state = status?.state ?? 'waiting';
   return (
-    <div className="space-y-3 py-2">
-      <pre className="max-h-64 overflow-auto rounded-lg border bg-muted/50 p-3 text-xs whitespace-pre-wrap">{message}</pre>
+    <div className="min-w-0 space-y-3 py-2">
+      <pre className="max-h-64 w-full min-w-0 overflow-auto rounded-lg border bg-muted/50 p-3 text-xs break-all whitespace-pre-wrap">
+        {message}
+      </pre>
       <Button
         variant="outline"
         className="w-full"
