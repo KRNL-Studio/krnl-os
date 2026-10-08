@@ -25,7 +25,7 @@ import { indexFields, tableByNumber, tableFor, type TableInfo } from './registry
 import { after, compare, orderBy, Params, tsQuery, tsvExpr, upTo, type Order, type Row } from './sql';
 import { validate } from './validate';
 import { compileDatabaseView } from './databaseQuery';
-import type { Property, ViewRequest, ViewResult } from '../../shared/databases';
+import type { DatabaseRow, Property, ViewRequest, ViewResult } from '../../shared/databases';
 
 export type Identity = { tokenIdentifier: string; subject: string; issuer: string; [k: string]: unknown };
 type Module = Record<string, any>;
@@ -205,7 +205,7 @@ async function noteRangeRead(e: Exec, t: TableInfo, eqs: Map<string, Value | und
 async function noteWrite(e: Exec, t: TableInfo, ...docs: (Record<string, any> | null)[]) {
   if (silent(t)) return;
   addTo(e.writes, 'global', t.key);
-  if (t.key === 'databases' && docs.length > 1 && ['properties', 'name', 'description', 'archived', 'projectId', 'folderId'].some((key) => JSON.stringify(docs[0]?.[key]) !== JSON.stringify(docs[1]?.[key]))) addTo(e.writes, `id:${docs[1]?._id}`, 'databaseSchema');
+  if (t.key === 'databases' && docs.length > 1 && ['properties', 'name', 'description', 'archived', 'projectId', 'folderId', 'storedComputed'].some((key) => JSON.stringify(docs[0]?.[key]) !== JSON.stringify(docs[1]?.[key]))) addTo(e.writes, `id:${docs[1]?._id}`, 'databaseSchema');
   for (const d of docs) {
     if (!d) continue;
     if (t.key === 'databases') addTo(e.writes, `id:${d._id}`, t.key);
@@ -1095,3 +1095,47 @@ export async function runStorageMutation(root: Root, handler: (ctx: any, tx: Tx)
 }
 
 export { makeFunctionReference };
+
+/** Bounded reverse-dependency lookup for computed refreshes after an authorized write. */
+export async function databaseDependents(rowIds: string[]) {
+  const e = current();
+  if (!rowIds.length || rowIds.length > 500) throw new Error('Invalid refresh rows');
+  const rows = await dbOf(e).unsafe(`with recursive affected(id) as (
+    select unnest($1::text[])
+    union select edge.doc->>'sourceId' from affected a
+      join ${D()} edge on edge.tbl = 'databaseRelationEdges' and edge.doc->>'targetId' = a.id
+      join ${D()} source on source.tbl = 'databaseRows' and source.id = edge.doc->>'sourceId'
+      join ${D()} database on database.tbl = 'databases' and database.id = source.doc->>'databaseId'
+      where database.doc->'computedRelations' @> jsonb_build_array(edge.doc->>'propertyId')
+  ) select d.id, d.creation_time, d.doc from affected a join ${D()} d on d.tbl = 'databaseRows' and d.id = a.id limit 50001`, [rowIds]);
+  if (rows.length > 50000) throw new Error('Computed refresh limit reached');
+  return rows.map(r => ({ ...r.doc, _id: r.id, _creationTime: Number(r.creation_time) })) as DatabaseRow[];
+}
+
+/** Refresh a visible computed cell without persisting page-only computed values. */
+export async function announceDatabaseRows(rows: DatabaseRow[]) {
+  const e = current();
+  needTx(e);
+  const table = tableFor(e.component, 'databaseRows');
+  for (const row of rows) await noteWrite(e, table, row);
+}
+
+/** Relation labels depend on target rows even when no computed property uses them. */
+export async function announceRelationSources(rowIds: string[]) {
+  const e = current();
+  needTx(e);
+  if (rowIds.length > 500) throw new Error('Invalid relation refresh');
+  const sources = await dbOf(e).unsafe(`select distinct source.id, source.doc->>'databaseId' as database_id, source.doc->>'workspaceId' as workspace_id
+    from ${D()} edge join ${D()} source on source.tbl = 'databaseRows' and source.id = edge.doc->>'sourceId'
+    where edge.tbl = 'databaseRelationEdges' and edge.doc->>'targetId' = any($1::text[])`, [rowIds]);
+  const table = tableFor(e.component, 'databaseRows');
+  for (const source of sources) await noteWrite(e, table, { _id: source.id, databaseId: source.database_id, workspaceId: source.workspace_id });
+}
+
+/** Drop derived cells when no saved SQL view needs them. */
+export async function clearDatabaseComputed(databaseId: string, propertyIds: string[]) {
+  const e = current();
+  const tx = needTx(e);
+  if (!propertyIds.length || propertyIds.length > 100) return;
+  await tx.unsafe(`update ${D()} set doc = jsonb_set(jsonb_set(doc, '{values}', (doc->'values') - $2::text[]), '{computedErrors}', coalesce(doc->'computedErrors', '{}'::jsonb) - $2::text[]) where tbl = 'databaseRows' and doc->>'databaseId' = $1`, [databaseId, propertyIds]);
+}

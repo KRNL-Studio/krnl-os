@@ -1,6 +1,7 @@
 import { v } from 'convex/values';
 import { query } from './_generated/server';
 import { requireMember, fail } from './lib/access';
+import { computed } from '../shared/databases';
 import { databaseFor } from './databases';
 import { liveDocument } from './prosemirror';
 import { documentBlocks, documentMarkdown } from './lib/document';
@@ -36,6 +37,12 @@ export const archivePage = query({
         .take(1001);
       rows.push({
         ...row,
+        values: Object.fromEntries(
+          Object.entries(row.values).filter(
+            ([id]) => !database.properties.some((p) => p.id === id && computed(p.type)),
+          ),
+        ),
+        computedErrors: undefined,
         page:
           live && doc
             ? {

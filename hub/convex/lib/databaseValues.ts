@@ -1,5 +1,8 @@
 import {
   automatic,
+  computed,
+  resultType,
+  rollupOperations,
   filterOps,
   propertyTypes,
   type CellValue,
@@ -8,6 +11,7 @@ import {
   type Values,
   type ViewConfig,
 } from '../../shared/databases';
+import { parseFormula, formulaDependencies } from '../../shared/databaseFormula';
 import { fail } from './access';
 
 const key = /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/;
@@ -33,6 +37,30 @@ export function validateProperties(properties: Property[]) {
     ids.add(p.id);
     names.add(p.name.toLowerCase());
     const s = p.settings;
+    if (p.type === 'formula') {
+      if (!s?.formula || !['number', 'text', 'date', 'checkbox'].includes(s.formula.resultType))
+        fail('bad_request', 'Choose a formula result type');
+      try {
+        const dependencies = formulaDependencies(parseFormula(s.formula.expression));
+        if (
+          dependencies.properties.some(
+            (name) => !properties.some((q) => q.name === name || q.id === s.formula?.bindings?.[name]),
+          )
+        )
+          fail('bad_request', 'Formula refers to an unknown property');
+      } catch (e) {
+        fail('bad_request', e instanceof Error ? e.message : 'Invalid formula');
+      }
+    }
+    if (
+      p.type === 'rollup' &&
+      (!s?.rollup ||
+        !rollupOperations.includes(s.rollup.operation) ||
+        !properties.some((q) => q.id === s.rollup?.relationId && q.type === 'relation'))
+    )
+      fail('bad_request', 'Choose a relation and rollup operation');
+    if (p.type === 'relation' && (!s?.relation || typeof s.relation.databaseId !== 'string'))
+      fail('bad_request', 'Choose a relation database');
     if (s?.format && !['plain', 'comma', 'currency', 'percent'].includes(s.format))
       fail('bad_request', 'Invalid number format');
     if (s?.currency && !['₹', '$'].includes(s.currency)) fail('bad_request', 'Invalid currency');
@@ -64,6 +92,7 @@ export function validateProperties(properties: Property[]) {
 }
 
 export function validateCell(p: Property, value: unknown): CellValue {
+  if (computed(p.type)) return validateCell({ ...p, type: resultType(p) }, value);
   if (value === null) {
     if (p.type === 'title') fail('bad_request', 'Title is required');
     return null;
@@ -97,7 +126,7 @@ export function validateCell(p: Property, value: unknown): CellValue {
         fail('bad_request', 'Invalid time zone');
       }
     }
-  } else if (['multi_select', 'person', 'files'].includes(p.type)) {
+  } else if (['multi_select', 'person', 'files', 'relation'].includes(p.type)) {
     if (
       !Array.isArray(value) ||
       value.length > 200 ||
@@ -175,13 +204,22 @@ export function validateConfig(properties: Property[], config: ViewConfig) {
         if (leaf.value === undefined) fail('bad_request', 'Missing filter value');
         if (['contains', 'not_contains'].includes(leaf.op)) {
           if (
-            !['title', 'text', 'url', 'email', 'phone', 'unique_id', 'multi_select', 'person', 'files'].includes(
-              p.type,
-            ) ||
+            ![
+              'title',
+              'text',
+              'url',
+              'email',
+              'phone',
+              'unique_id',
+              'multi_select',
+              'person',
+              'files',
+              'relation',
+            ].includes(p.type) ||
             typeof leaf.value !== 'string'
           )
             fail('bad_request', 'Invalid contains filter');
-        } else if (automatic(p.type)) {
+        } else if (automatic(p.type) && !computed(p.type)) {
           if (
             ['created_time', 'edited_time'].includes(p.type)
               ? typeof leaf.value !== 'number'
@@ -216,7 +254,7 @@ export function validateConfig(properties: Property[], config: ViewConfig) {
     fail('bad_request', 'Invalid frozen columns');
   for (const [id, op] of Object.entries(config.totals ?? {})) {
     const p = property(id);
-    if (!['count', 'sum', 'average', 'min', 'max'].includes(op) || (op !== 'count' && p.type !== 'number'))
+    if (!['count', 'sum', 'average', 'min', 'max'].includes(op) || (op !== 'count' && resultType(p) !== 'number'))
       fail('bad_request', 'Invalid total');
   }
   for (const id of [config.settings?.swimlane, config.settings?.dateProperty, config.settings?.coverProperty])
@@ -247,7 +285,7 @@ export function cleanConfig(properties: Property[], config: ViewConfig): ViewCon
     widths: Object.fromEntries(Object.entries(config.widths ?? {}).filter(([id]) => ids.has(id))),
     totals: Object.fromEntries(
       Object.entries(config.totals ?? {}).filter(
-        ([id, op]) => ids.has(id) && (op === 'count' || properties.find((p) => p.id === id)?.type === 'number'),
+        ([id, op]) => ids.has(id) && (op === 'count' || resultType(properties.find((p) => p.id === id)!) === 'number'),
       ),
     ),
     settings,

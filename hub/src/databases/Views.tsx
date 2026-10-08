@@ -68,6 +68,8 @@ function Fields({ row, props }: { row: DatabaseRow; props: Props }) {
             <Cell
               property={p}
               value={row.values[p.id]}
+              relations={row.relations?.[p.id]}
+                  error={row.computedErrors?.[p.id]}
               editable={props.editable}
               members={props.members}
               commit={(value) => props.edit(row, { [p.id]: value })}
@@ -201,6 +203,8 @@ function VirtualCards(props: Props) {
                           <Cell
                             property={p}
                             value={row.values[p.id]}
+                            relations={row.relations?.[p.id]}
+                  error={row.computedErrors?.[p.id]}
                             editable={props.editable}
                             members={props.members}
                             commit={(value) => props.edit(row, { [p.id]: value })}

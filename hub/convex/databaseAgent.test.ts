@@ -34,7 +34,7 @@ async function fixture() {
   const database = (await call('db_create', { name: 'Leads', properties })).id;
   const read = async (action: string, args: Record<string, unknown> = {}) =>
     (await t.query(internal.agentApi.read, { tokenHash, agent: 'codex@test', action, args })).result as any;
-  return { t, owner, workspaceId, database, call, read };
+  return { t, owner, workspaceId, database, call, read, tokenHash };
 }
 test('agent HTTP and catalog expose typed databases, compact paging and guarded live rich row pages', async () => {
   const { t, owner, database, call, read } = await fixture();
@@ -196,4 +196,116 @@ test('row title, text and page body search use canonical row routes and current 
   expect((await call('knowledge_search', { query: 'cobalt' })).results.map((h: any) => h.id)).toEqual(ids);
   await owner.mutation(api.members.remove, { memberId: agent._id });
   await expect(call('db_query', { database })).rejects.toThrow();
+});
+
+test('agents and CSV maps resolve relation titles, return computed values and preserve archive links', async () => {
+  const { t, owner, database, call, read, tokenHash } = await fixture();
+  const dispatch = async (action: string, args: Record<string, unknown>) => {
+    const reply = await t.action(internal.agentDispatch.dispatch, { tokenHash, agent: 'codex@test', action, args });
+    if ('error' in reply) throw new Error(reply.error.message);
+    return reply.result as any;
+  };
+  const target = (
+    await call('db_create', {
+      name: 'Invoices',
+      properties: [
+        { id: 'title', name: 'Name', type: 'title' },
+        { id: 'amount', name: 'Amount', type: 'number' },
+      ],
+    })
+  ).id;
+  const invoices = await call('db_rows_add', {
+    database: target,
+    rows: [
+      { Name: 'Invoice A', Amount: 4 },
+      { Name: 'Invoice B', Amount: 6 },
+    ],
+  });
+  const relation = await call('db_property_add', {
+    database,
+    property: { id: 'rel', name: 'Invoices', type: 'relation', settings: { relation: { databaseId: target } } },
+  });
+  expect(relation.settings.relation.pairedPropertyId).toBeTruthy();
+  await call('db_property_add', {
+    database,
+    property: {
+      id: 'total',
+      name: 'Total',
+      type: 'rollup',
+      settings: { rollup: { relationId: 'rel', propertyId: 'amount', operation: 'sum' } },
+    },
+  });
+  await call('db_property_add', {
+    database,
+    property: {
+      id: 'score',
+      name: 'Score',
+      type: 'formula',
+      settings: { formula: { expression: 'prop("Total") * 2', resultType: 'number' } },
+    },
+  });
+  const { csvValues } = await import('../shared/databaseCsv');
+  const csv = csvValues(['CSV lead', 'Invoice A, Invoice B'], [{ id: 'title', name: 'Name', type: 'title' }, relation]);
+  const imported = await owner.mutation(api.databases.rowsAdd, { databaseId: database, rows: [csv] });
+  const result = await read('db_query', {
+    database,
+    filters: { property: 'Invoices', op: 'contains', value: 'Invoice A' },
+  });
+  expect(result.rows[0].values).toMatchObject({ Invoices: invoices.ids, Total: 10, Score: 20 });
+  expect(result.rows[0].relations.Invoices.rows.map((r: any) => r.title)).toEqual(['Invoice A', 'Invoice B']);
+  expect((await dispatch('db_query', { database })).rows[0].values).toMatchObject({ Total: 10, Score: 20 });
+  expect(
+    (await dispatch('db_rows_update', { database, row_ids: imported.ids, values: { Invoices: ['Invoice B'] } }))
+      .updated,
+  ).toBe(1);
+  expect((await read('db_query', { database })).rows[0].values.Total).toBe(6);
+  expect(
+    (
+      await dispatch('db_row_page', {
+        database,
+        row: imported.ids[0],
+        markdown: 'Shared dispatch append',
+        mode: 'append',
+      })
+    ).pageId,
+  ).toBeTruthy();
+  expect((await dispatch('db_row_page', { database, row: imported.ids[0] })).markdown).toContain(
+    'Shared dispatch append',
+  );
+  const sourceArchive = await owner.query(api.databaseExport.archivePage, { databaseId: database });
+  const targetArchive = await owner.query(api.databaseExport.archivePage, { databaseId: target });
+  expect(sourceArchive.rows[0].values.rel).toEqual([invoices.ids[1]]);
+  expect(
+    targetArchive.rows.find((r: any) => r._id === invoices.ids[1])!.values[relation.settings.relation.pairedPropertyId],
+  ).toEqual(imported.ids);
+  expect(sourceArchive.database!.properties.find((p: Property) => p.id === 'rel')!.settings!.relation!.databaseId).toBe(
+    targetArchive.database!._id,
+  );
+  await expect(call('db_rows_add', { database, rows: [{ Name: 'Bad', Total: 99 }] })).rejects.toThrow();
+});
+
+test('bulk confirmations bind resolved relation ids even if a title later refers to a different row', async () => {
+  const { owner, database, call, read } = await fixture();
+  const target = (await call('db_create', { name: 'Companies' })).id;
+  const original = await call('db_rows_add', { database: target, rows: [{ Name: 'Acme' }] });
+  await call('db_property_add', {
+    database,
+    property: { id: 'company', name: 'Company', type: 'relation', settings: { relation: { databaseId: target } } },
+  });
+  const sources = await call('db_rows_add', {
+    database,
+    rows: Array.from({ length: 60 }, (_, i) => ({ Name: `Lead ${i}` })),
+  });
+  const request = { database, row_ids: sources.ids, values: { Company: ['Acme'] } };
+  const preview = await call('db_rows_update', request);
+  expect(preview.count).toBe(60);
+  await owner.mutation(api.databases.rowsUpdate, {
+    databaseId: target,
+    edits: [{ rowId: original.ids[0], values: { title: 'Renamed' } }],
+  });
+  await call('db_rows_add', { database: target, rows: [{ Name: 'Acme' }] });
+  await expect(call('db_rows_update', { ...request, confirmation: preview.confirmation })).rejects.toThrow(
+    'Preview this exact update',
+  );
+  expect((await read('db_query', { database })).rows.every((row: any) => row.values.Company === null)).toBe(true);
 });

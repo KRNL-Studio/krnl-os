@@ -4,6 +4,8 @@ import { Input } from '@/components/ui/input';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
 import {
   automatic,
+  computed,
+  resultType,
   displayValue,
   filterOps,
   parseCell,
@@ -163,9 +165,12 @@ function FilterEditor({
           <input
             className="min-w-24 flex-1 rounded border bg-background px-2 py-1"
             aria-label="Filter value"
-            type={['date', 'created_time', 'edited_time'].includes(property.type) ? 'date' : 'text'}
+            type={['date', 'created_time', 'edited_time'].includes(resultType(property)) ? 'date' : 'text'}
             defaultValue={
-              property.type === 'date' && leaf.value && typeof leaf.value === 'object' && !Array.isArray(leaf.value)
+              resultType(property) === 'date' &&
+              leaf.value &&
+              typeof leaf.value === 'object' &&
+              !Array.isArray(leaf.value)
                 ? leaf.value.start.slice(0, 10)
                 : ['created_time', 'edited_time'].includes(property.type) && typeof leaf.value === 'number'
                   ? new Date(leaf.value).toISOString().slice(0, 10)
@@ -176,7 +181,7 @@ function FilterEditor({
               try {
                 const value = leaf.op.includes('contains')
                   ? e.target.value
-                  : automatic(property.type)
+                  : automatic(property.type) && !computed(property.type)
                     ? ['created_time', 'edited_time'].includes(property.type)
                       ? new Date(e.target.value).getTime()
                       : e.target.value
@@ -350,7 +355,7 @@ export function ViewControls({
                     >
                       <option value="">No total</option>
                       <option value="count">Count</option>
-                      {p.type === 'number' &&
+                      {resultType(p) === 'number' &&
                         ['sum', 'average', 'min', 'max'].map((v) => (
                           <option key={v} value={v}>
                             {v}

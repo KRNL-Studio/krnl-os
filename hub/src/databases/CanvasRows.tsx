@@ -1,6 +1,7 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { Cell } from './Cell';
-import { gridLabels, gridTextParts } from './gridLabels';
+import { Link, useNavigate } from 'react-router';
+import { gridLabels, gridRelationChips, gridTextParts } from './gridLabels';
 import { type DatabaseRow, type Property, type Values } from '../../shared/databases';
 import type { Coordinate } from './clipboard';
 
@@ -29,6 +30,7 @@ export function CanvasRows(props: Props) {
   const starts = useMemo(() => widths.map((_, i) => widths.slice(0, i).reduce((a, b) => a + b, 0)), [widths]);
   const totalWidth = widths.reduce((a, b) => a + b, 0);
   const labels = useMemo(() => gridLabels(members), [members]);
+  const navigate = useNavigate();
   useEffect(() => {
     const el = scroll.current;
     if (!el) return;
@@ -53,6 +55,7 @@ export function CanvasRows(props: Props) {
       const css = getComputedStyle(surface);
       const background = css.backgroundColor;
       const foreground = css.color;
+      const errorColor = getComputedStyle(el).getPropertyValue('--destructive').trim() || '#c44';
       const border = getComputedStyle(el).borderTopColor;
       context.setTransform(ratio, 0, 0, ratio, 0, 0);
       context.clearRect(0, 0, size.width, size.height);
@@ -72,6 +75,7 @@ export function CanvasRows(props: Props) {
           const row = rows[r];
           const y = r * 44 - el.scrollTop;
           const selected = r >= range.top && r <= range.bottom && i >= range.left && i <= range.right;
+          const error = row.computedErrors?.[p.id];
           context.save();
           context.beginPath();
           context.rect(
@@ -91,7 +95,21 @@ export function CanvasRows(props: Props) {
           context.lineWidth = 1;
           context.strokeRect(x + 0.5, y + 0.5, width, 44);
           context.fillStyle = foreground;
-          if (p.type === 'checkbox') {
+          if (p.type === 'relation' && !error) {
+            const chips = gridRelationChips(row, p, width, (text) => context.measureText(text).width, props.editable);
+            for (const chip of chips) {
+              if (chip.kind !== 'restricted') {
+                context.fillStyle = '#5277b0';
+                context.globalAlpha = 0.16;
+                context.beginPath();
+                context.roundRect(x + chip.left, y + 9, chip.width, 26, 4);
+                context.fill();
+                context.globalAlpha = 1;
+              }
+              context.fillStyle = chip.kind === 'restricted' ? foreground : '#5277b0';
+              context.fillText(chip.text, x + chip.left + 7, y + 22);
+            }
+          } else if (p.type === 'checkbox' && !error) {
             context.strokeRect(x + 12, y + 15, 14, 14);
             if (row.values[p.id] === true) context.fillText('✓', x + 13, y + 22);
           } else {
@@ -114,7 +132,7 @@ export function CanvasRows(props: Props) {
               if (truncated.size > 4000) truncated.clear();
               truncated.set(key, text);
             }
-            const option = p.settings?.options?.find((o) => o.id === row.values[p.id]);
+            const option = !error && p.settings?.options?.find((o) => o.id === row.values[p.id]);
             if (option) {
               context.fillStyle = option.color;
               context.globalAlpha = 0.16;
@@ -125,7 +143,7 @@ export function CanvasRows(props: Props) {
               context.fillStyle = foreground;
             }
             const values = row.values[p.id];
-            if (p.type === 'multi_select' && Array.isArray(values)) {
+            if (!error && p.type === 'multi_select' && Array.isArray(values)) {
               let at = x + 6;
               for (const id of values) {
                 const option = p.settings?.options?.find((o) => o.id === id);
@@ -142,7 +160,7 @@ export function CanvasRows(props: Props) {
                 context.fillText(label, at + 7, y + 22);
                 at += chip + 4;
               }
-            } else if (p.type === 'text' && typeof values === 'string' && /[*_`[<]/.test(values)) {
+            } else if (!error && p.type === 'text' && typeof values === 'string' && /[*_`[<]/.test(values)) {
               let parts = rich.get(values);
               if (!parts) {
                 parts = gridTextParts(values, members);
@@ -164,7 +182,8 @@ export function CanvasRows(props: Props) {
               }
               context.font = `13px ${css.fontFamily}`;
             } else {
-              if (['url', 'email', 'phone'].includes(p.type)) context.fillStyle = '#5277b0';
+              if (error) context.fillStyle = errorColor;
+              else if (['url', 'email', 'phone'].includes(p.type)) context.fillStyle = '#5277b0';
               context.fillText(text, x + 10, y + 22);
             }
             if (p.type === 'title') context.fillText('↗', x + width - 26, y + 22);
@@ -191,7 +210,7 @@ export function CanvasRows(props: Props) {
       el.removeEventListener('scroll', paint);
       theme.disconnect();
     };
-  }, [scroll, size, rows, properties, widths, starts, frozen, range, labels, offset, members]);
+  }, [scroll, size, rows, properties, widths, starts, frozen, range, labels, offset, members, props.editable]);
   const hit = (event: React.PointerEvent | React.MouseEvent): Coordinate | null => {
     const el = scroll.current!;
     const rect = canvas.current!.getBoundingClientRect();
@@ -220,7 +239,25 @@ export function CanvasRows(props: Props) {
           const p = properties[next.column];
           const rect = canvas.current!.getBoundingClientRect();
           const x = starts[next.column] - (next.column < frozen ? 0 : scroll.current!.scrollLeft);
-          if (p.type === 'title' && event.clientX - rect.left > x + widths[next.column] - 32)
+          if (p.type === 'relation' && !event.shiftKey) {
+            const context = canvas.current!.getContext('2d')!;
+            const chips = gridRelationChips(
+              rows[next.row],
+              p,
+              widths[next.column],
+              (text) => context.measureText(text).width,
+              props.editable,
+            );
+            const at = event.clientX - rect.left - x;
+            const chip = chips.find((chip) => at >= chip.left && at < chip.left + chip.width);
+            if (chip?.href) navigate(chip.href);
+            else if (chip && ['edit', 'more'].includes(chip.kind))
+              requestAnimationFrame(() =>
+                scroll.current
+                  ?.querySelector<HTMLElement>(`[data-cell="${next.row}:${next.column}"] button[aria-label]`)
+                  ?.click(),
+              );
+          } else if (p.type === 'title' && event.clientX - rect.left > x + widths[next.column] - 32)
             props.open(rows[next.row]);
           else if (p.type === 'checkbox' && props.editable && !event.shiftKey)
             props.edit(rows[next.row], { [p.id]: rows[next.row].values[p.id] !== true });
@@ -252,9 +289,24 @@ export function CanvasRows(props: Props) {
                 role="gridcell"
                 aria-colindex={i + 1}
                 aria-selected={r >= range.top && r <= range.bottom && i >= range.left && i <= range.right}
+                aria-invalid={!!rows[r].computedErrors?.[properties[i].id]}
                 key={properties[i].id}
               >
-                {labels(rows[r], properties[i])}
+                {!rows[r].computedErrors?.[properties[i].id] &&
+                properties[i].type === 'relation' &&
+                rows[r].relations?.[properties[i].id] ? (
+                  <>
+                    {rows[r].relations[properties[i].id].rows.map((link) => (
+                      <Link key={link.id} to={link.href} tabIndex={-1}>
+                        {link.title}{' '}
+                      </Link>
+                    ))}
+                    {!!rows[r].relations[properties[i].id].hidden &&
+                      `${rows[r].relations[properties[i].id].hidden} restricted`}
+                  </>
+                ) : (
+                  labels(rows[r], properties[i])
+                )}
               </span>
             ))}
           </div>
@@ -284,6 +336,8 @@ export function CanvasRows(props: Props) {
               key={`${active._id}:${property.id}`}
               property={property}
               value={active.values[property.id]}
+              relations={active.relations?.[property.id]}
+              error={active.computedErrors?.[property.id]}
               editable={props.editable}
               members={members}
               commit={(value) => props.edit(active, { [property.id]: value })}

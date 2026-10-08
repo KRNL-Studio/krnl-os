@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { useConvex, useMutation } from 'convex/react';
+import { useConvex, useMutation, useQuery } from 'convex/react';
 import Papa from 'papaparse';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
@@ -27,6 +27,8 @@ export function ImportExport({
   imported: (batchId: string) => void;
   members: { id: string; name: string }[];
 }) {
+  const relatedDatabases = useQuery(api.databaseRelations.targets, { databaseId: database._id });
+  const [includeRelated, setIncludeRelated] = useState(true);
   const backend = useConvex();
   const add = useMutation(api.databases.rowsAdd);
   const schema = useMutation(api.databases.properties);
@@ -127,7 +129,12 @@ export function ImportExport({
                   )
                     .map((id) => members.find((m) => m.id === id)?.name ?? id)
                     .join(', ')
-                : displayValue(row.values[p.id], p),
+                : p.type === 'relation'
+                  ? [
+                      ...(row.relations?.[p.id]?.rows.map((r: { title: string }) => r.title) ?? []),
+                      ...(row.relations?.[p.id]?.hidden ? [`${row.relations[p.id].hidden} restricted`] : []),
+                    ].join(', ')
+                  : displayValue(row.values[p.id], p),
             ),
           );
         cursor = page.cursor;
@@ -146,49 +153,70 @@ export function ImportExport({
   const exportJson = async () => {
     setExporting('JSON');
     try {
-      const rows: unknown[] = [];
-      let cursor: string | undefined;
-      let meta: unknown;
-      let views: unknown;
-      do {
-        const page = await backend.query(api.databaseExport.archivePage, { databaseId: database._id, cursor });
-        if (!cursor) {
-          meta = page.database;
-          views = page.views;
-        }
-        for (const row of page.rows) {
-          let commentItems: unknown[] = row.comments;
-          let attachmentItems: unknown[] = row.page?.attachments ?? [];
-          for (const resource of ['comments', 'attachments'] as const) {
-            if (resource === 'comments' ? row.commentsComplete : row.page?.attachmentsComplete !== false) continue;
-            const items: unknown[] = [];
-            let detailCursor: string | undefined;
-            do {
-              const details = await backend.query(api.databaseExport.archiveDetails, {
-                databaseId: database._id,
-                rowId: row._id,
-                resource,
-                cursor: detailCursor,
-              });
-              items.push(...details.page);
-              detailCursor = details.isDone ? undefined : details.continueCursor;
-            } while (detailCursor);
-            if (resource === 'comments') commentItems = items;
-            else attachmentItems = items;
+      const selected = [database._id];
+      if (includeRelated)
+        for (let i = 0; i < selected.length; i++) {
+          const db = relatedDatabases?.find((d: { id: string }) => d.id === selected[i]);
+          for (const property of db?.properties ?? []) {
+            const id = property.settings?.relation?.databaseId;
+            if (
+              id &&
+              relatedDatabases?.some((d: { id: string }) => d.id === id) &&
+              !selected.includes(id as typeof database._id)
+            )
+              selected.push(id as typeof database._id);
           }
-          rows.push({
-            ...row,
-            comments: commentItems,
-            commentsComplete: true,
-            page: row.page ? { ...row.page, attachments: attachmentItems, attachmentsComplete: true } : null,
-          });
+          if (selected.length > 50) throw new Error('Export at most 50 related databases together.');
         }
-        cursor = page.cursor ?? undefined;
-      } while (cursor);
+      const archives: unknown[] = [];
+      for (const exportDatabaseId of selected) {
+        const rows: unknown[] = [];
+        let cursor: string | undefined;
+        let meta: unknown;
+        let views: unknown;
+        do {
+          const page = await backend.query(api.databaseExport.archivePage, { databaseId: exportDatabaseId, cursor });
+          if (!cursor) {
+            meta = page.database;
+            views = page.views;
+          }
+          for (const row of page.rows) {
+            let commentItems: unknown[] = row.comments;
+            let attachmentItems: unknown[] = row.page?.attachments ?? [];
+            for (const resource of ['comments', 'attachments'] as const) {
+              if (resource === 'comments' ? row.commentsComplete : row.page?.attachmentsComplete !== false) continue;
+              const items: unknown[] = [];
+              let detailCursor: string | undefined;
+              do {
+                const details = await backend.query(api.databaseExport.archiveDetails, {
+                  databaseId: exportDatabaseId,
+                  rowId: row._id,
+                  resource,
+                  cursor: detailCursor,
+                });
+                items.push(...details.page);
+                detailCursor = details.isDone ? undefined : details.continueCursor;
+              } while (detailCursor);
+              if (resource === 'comments') commentItems = items;
+              else attachmentItems = items;
+            }
+            rows.push({
+              ...row,
+              comments: commentItems,
+              commentsComplete: true,
+              page: row.page ? { ...row.page, attachments: attachmentItems, attachmentsComplete: true } : null,
+            });
+          }
+          cursor = page.cursor ?? undefined;
+        } while (cursor);
+        archives.push({ database: meta, views, rows });
+      }
       downloadFile(
         database.name,
         JSON.stringify(
-          { format: 'atlas-database', version: 1, exportedAt: new Date().toISOString(), database: meta, views, rows },
+          archives.length === 1
+            ? { format: 'atlas-database', version: 1, exportedAt: new Date().toISOString(), ...(archives[0] as object) }
+            : { format: 'atlas-databases', version: 2, exportedAt: new Date().toISOString(), databases: archives },
           null,
           2,
         ),
@@ -211,9 +239,15 @@ export function ImportExport({
         <Button size="sm" variant="ghost" disabled={!!exporting} onClick={() => void exportCsv()}>
           Export CSV
         </Button>
-        <Button size="sm" variant="ghost" disabled={!!exporting} onClick={() => void exportJson()}>
+        <Button size="sm" variant="ghost" disabled={!!exporting || (includeRelated && !relatedDatabases)} onClick={() => void exportJson()}>
           Export JSON
         </Button>
+        {database.properties.some((p) => p.type === 'relation') && (
+          <label className="text-xs self-center flex gap-1">
+            <input type="checkbox" checked={includeRelated} onChange={(e) => setIncludeRelated(e.target.checked)} />
+            Include related databases
+          </label>
+        )}
         {exporting && (
           <span className="text-xs text-muted-foreground self-center" role="status">
             Exporting {exporting}…

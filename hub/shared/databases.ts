@@ -17,13 +17,42 @@ export const propertyTypes = [
   'edited_time',
   'edited_by',
   'unique_id',
+  'relation',
+  'rollup',
+  'formula',
 ] as const;
 export type PropertyType = (typeof propertyTypes)[number];
+export const rollupOperations = [
+  'count',
+  'count_values',
+  'sum',
+  'average',
+  'min',
+  'max',
+  'earliest',
+  'latest',
+  'percent_checked',
+] as const;
+export const computed = (type: PropertyType) => ['rollup', 'formula'].includes(type);
+export function resultType(property: Property): PropertyType {
+  if (property.type === 'formula') return property.settings?.formula?.resultType ?? 'text';
+  if (property.type === 'rollup')
+    return ['earliest', 'latest'].includes(property.settings?.rollup?.operation ?? '') ? 'date' : 'number';
+  return property.type;
+}
 export type Property = {
   id: string;
   name: string;
   type: PropertyType;
   settings?: {
+    formula?: {
+      expression: string;
+      resultType: 'number' | 'text' | 'date' | 'checkbox';
+      bindings?: Record<string, string>;
+      relatedBindings?: Record<string, string>;
+    };
+    rollup?: { relationId: string; propertyId?: string; operation: (typeof rollupOperations)[number] };
+    relation?: { databaseId: string; pairedPropertyId?: string; twoWay?: boolean };
     format?: 'plain' | 'comma' | 'currency' | 'percent';
     currency?: '₹' | '$';
     min?: number;
@@ -89,6 +118,11 @@ export type DatabaseRow = {
   sequence: number;
   pageId?: string;
   searchText: string;
+  computedErrors?: Record<string, string>;
+  relations?: Record<
+    string,
+    { rows: { id: string; title: string; href: string }[]; hidden: number; available?: boolean }
+  >;
 };
 export type ViewResult = {
   fingerprint?: string;
@@ -99,7 +133,7 @@ export type ViewResult = {
   aggregates: Record<string, number | null>;
 };
 export const automatic = (type: PropertyType) =>
-  ['created_time', 'created_by', 'edited_time', 'edited_by', 'unique_id'].includes(type);
+  ['created_time', 'created_by', 'edited_time', 'edited_by', 'unique_id', 'rollup', 'formula'].includes(type);
 
 export function displayValue(value: CellValue | undefined, property?: Property): string {
   if (value == null) return '';
@@ -120,6 +154,7 @@ export function displayValue(value: CellValue | undefined, property?: Property):
 }
 
 export function parseCell(text: string, property: Property): CellValue {
+  if (computed(property.type)) return parseCell(text, { ...property, type: resultType(property) });
   if (!text.trim()) return property.type === 'title' ? 'Untitled' : null;
   if (property.type === 'number') {
     const cleaned = text.replace(/[₹$,%\s]/g, '');
@@ -138,7 +173,7 @@ export function parseCell(text: string, property: Property): CellValue {
   }
   const option = (name: string) =>
     property.settings?.options?.find((o) => o.name === name.trim() || o.id === name.trim())?.id ?? name.trim();
-  if (['multi_select', 'person', 'files'].includes(property.type)) return text.split(',').map(option);
+  if (['multi_select', 'person', 'files', 'relation'].includes(property.type)) return text.split(',').map(option);
   return ['select', 'status'].includes(property.type) ? option(text) : text;
 }
 
@@ -213,4 +248,16 @@ export function stableSerialize(value: unknown): string {
           )
         : v;
   return JSON.stringify(normalize(value));
+}
+
+export function computedViewProperties(properties: Property[], request: ViewRequest) {
+  const ids = new Set((request.sorts ?? []).map((s) => s.propertyId));
+  function filter(f: Filter) {
+    if ('filters' in f) f.filters.forEach(filter);
+    else ids.add(f.propertyId);
+  }
+  if (request.filters) filter(request.filters);
+  if (request.groupBy) ids.add(request.groupBy);
+  Object.keys(request.totals ?? {}).forEach((id) => ids.add(id));
+  return properties.filter((p) => computed(p.type) && ids.has(p.id)).map((p) => p.id);
 }

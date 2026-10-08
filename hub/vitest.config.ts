@@ -27,7 +27,7 @@ export default defineConfig({
         test: {
           ...backend,
           name: 'database-performance',
-          include: ['convex/databases.performance.test.ts'],
+          include: ['convex/databases.performance.test.ts', 'convex/databaseRelations.performance.test.ts'],
           maxWorkers: 1,
           sequence: { groupOrder: 1 },
         },

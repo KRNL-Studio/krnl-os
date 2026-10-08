@@ -22,6 +22,7 @@ import {
   stableSerialize,
   type DatabaseRow,
   type Values,
+  computedViewProperties,
   type ViewConfig,
   type ViewRequest,
   type ViewResult,
@@ -248,6 +249,14 @@ function DatabaseView({ data, view }: { data: Data; view: Doc<'databaseViews'> }
     }
   });
   const change = (next: ViewConfig) => {
+    if (
+      computedViewProperties(data.database.properties, next).some((id) => !data.database.storedComputed?.includes(id))
+    ) {
+      void save({ databaseId, viewId: view._id, name: view.name, type: view.type, config: next }).catch((e) =>
+        toast.error(errorText(e)),
+      );
+      return;
+    }
     setDraft({ base: JSON.stringify(view.config), value: next });
     void save({ databaseId, viewId: view._id, name: view.name, type: view.type, config: next }).catch((e) => {
       setDraft(undefined);
