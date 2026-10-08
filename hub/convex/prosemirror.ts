@@ -1,7 +1,7 @@
 import { ProsemirrorSync } from '@convex-dev/prosemirror-sync';
 import { Step, Transform } from '@tiptap/pm/transform';
 import type { Node } from '@tiptap/pm/model';
-import { components } from './_generated/api';
+import { components, internal } from './_generated/api';
 import { internalMutation, mutation } from './_generated/server';
 import type { DataModel, Doc, Id } from './_generated/dataModel';
 import type { MutationCtx, QueryCtx } from './_generated/server';
@@ -11,6 +11,8 @@ import { agentFor, readAgentMember } from './agentApi';
 import { v } from 'convex/values';
 import schema from './schema';
 import { checkDocument, documentSchema, documentBlocks, documentMarkdown, parseDocument } from './lib/document';
+import { EDIT_SESSION_MS, RECENT_HISTORY_MS, type RevisionKind } from './lib/revisions';
+export { EDIT_SESSION_MS } from './lib/revisions';
 
 export const prosemirrorSync = new ProsemirrorSync<string>(components.prosemirrorSync);
 export const documentCaller = {
@@ -83,17 +85,13 @@ function resultFor(doc: Node, revision: number, baseVersion: number): DocumentRe
   return { revision, baseVersion, markdown: documentMarkdown(doc), blocks: documentBlocks(doc) };
 }
 
-/** Typing in the editor commits a step batch every few keystrokes. One person's edits within
- *  this window extend their open snapshot instead of storing a full copy per batch. */
-export const EDIT_SESSION_MS = 10 * 60_000;
-
 export async function recordDocument(
   ctx: MutationCtx,
   docId: Id<'docs'>,
   createdBy: Id<'members'>,
   reason?: string,
   accepted?: Node,
-  options: { session?: boolean } = {},
+  options: { kind?: RevisionKind; restoredFrom?: number } = {},
 ) {
   const row = await ctx.db.get('docs', docId);
   if (!row) fail('not_found', 'No such doc');
@@ -103,32 +101,62 @@ export async function recordDocument(
   // The revision number still advances on every change, so expectedRevision guards stay exact.
   const revision = (row.revision ?? 0) + 1;
   const now = Date.now();
-  const latest = options.session
-    ? await ctx.db
-        .query('docRevisions')
-        .withIndex('by_docId_and_revision', (q) => q.eq('docId', docId))
-        .order('desc')
-        .first()
-    : null;
+  const kind = options.kind ?? 'created';
+  if (options.restoredFrom !== undefined) {
+    const source = await ctx.db
+      .query('docRevisions')
+      .withIndex('by_docId_and_revision', (q) => q.eq('docId', docId).eq('revision', options.restoredFrom!))
+      .unique();
+    if (!source) fail('not_found', 'No such revision');
+    await ctx.db.patch('docRevisions', source._id, { protected: true });
+  }
+  const latest =
+    kind === 'edit' && (row.status ?? 'draft') === 'draft'
+      ? await ctx.db
+          .query('docRevisions')
+          .withIndex('by_docId_and_revision', (q) => q.eq('docId', docId))
+          .order('desc')
+          .first()
+      : null;
   if (
     latest &&
     latest.revision === (row.revision ?? 0) &&
     latest.createdBy === createdBy &&
-    latest.reason === reason?.slice(0, 500) &&
+    latest.kind === 'edit' &&
+    !latest.protected &&
+    now >= latest.createdAt &&
     now - latest.createdAt < EDIT_SESSION_MS
   ) {
-    await ctx.db.patch('docRevisions', latest._id, { revision, markdown, blocks, updatedAt: now });
+    await ctx.db.patch('docRevisions', latest._id, {
+      revision,
+      blocks,
+      markdown: undefined,
+      updatedAt: now,
+      reason: reason?.slice(0, 500),
+    });
   } else {
     await ctx.db.insert('docRevisions', {
       docId,
       workspaceId: row.workspaceId,
       revision,
-      markdown,
       blocks,
+      kind,
+      restoredFrom: options.restoredFrom,
       createdBy,
       createdAt: now,
       reason: reason?.slice(0, 500),
     });
+    // One bounded job chain per hour; each transaction handles at most 50 rows.
+    // A failed background run is retried on a later session rollover.
+    if (kind === 'edit' && now - (row.revisionMaintenanceAt ?? 0) >= 3_600_000) {
+      await ctx.db.patch('docs', docId, { revisionMaintenanceAt: now });
+      const cutoff = now - RECENT_HISTORY_MS;
+      const old = await ctx.db
+        .query('docRevisions')
+        .withIndex('by_docId_and_createdAt', (q) => q.eq('docId', docId).lt('createdAt', cutoff))
+        .first();
+      if (old) await ctx.scheduler.runAfter(0, internal.revisionMaintenance.compact, { docId, cutoff });
+    }
   }
   await ctx.db.patch('docs', docId, {
     revision,
@@ -136,13 +164,19 @@ export async function recordDocument(
     blocks,
     updatedAt: now,
     updatedBy: createdBy,
-    status: 'draft',
-    reviewedAt: undefined,
-    reviewedBy: undefined,
-    supersededBy: undefined,
+    ...(kind === 'status'
+      ? {}
+      : {
+          status: 'draft' as const,
+          reviewedAt: undefined,
+          reviewedBy: undefined,
+          supersededBy: undefined,
+        }),
   });
-  const { refreshLinksFor } = await import('./knowledge');
-  await refreshLinksFor(ctx, docId, markdown, blocks);
+  if (kind !== 'status') {
+    const { refreshLinksFor } = await import('./knowledge');
+    await refreshLinksFor(ctx, docId, markdown, blocks);
+  }
   return revision;
 }
 
@@ -181,6 +215,7 @@ async function acceptSteps(
   reason?: string,
   content?: string,
   clientId: string | number = 'agent',
+  options: { kind?: 'restore'; restoredFrom?: number } = {},
 ): Promise<DocumentResult> {
   const accepted = transformSteps(live.doc, steps);
   const serialized = JSON.stringify(accepted.toJSON());
@@ -204,7 +239,8 @@ async function acceptSteps(
   // A page written before revisions existed keeps its prior content as revision 1.
   if (!row.revision) await recordDocument(ctx, row._id, row.updatedBy, 'Before tracked edits', live.doc);
   const revision = await recordDocument(ctx, row._id, me._id, reason ?? 'agent edit', accepted, {
-    session: clientId !== 'agent',
+    kind: options.kind ?? 'edit',
+    restoredFrom: options.restoredFrom,
   });
   return resultFor(accepted, revision, version);
 }
@@ -213,7 +249,14 @@ async function acceptSteps(
 export async function commitPreparedDocument(
   ctx: MutationCtx,
   me: Doc<'members'>,
-  a: { docId: Id<'docs'>; content: string; expectedRevision?: number; baseVersion?: number; reason?: string },
+  a: {
+    docId: Id<'docs'>;
+    content: string;
+    expectedRevision?: number;
+    baseVersion?: number;
+    reason?: string;
+    kind?: 'restore';
+  },
 ): Promise<DocumentResult> {
   if (a.expectedRevision === undefined && a.baseVersion === undefined)
     fail('bad_request', 'Replacement requires expectedRevision or baseVersion');
@@ -238,6 +281,9 @@ export async function commitPreparedDocument(
     live,
     transform.steps.map((step) => JSON.stringify(step.toJSON())),
     a.reason,
+    undefined,
+    'agent',
+    { kind: a.kind },
   );
 }
 
@@ -248,6 +294,7 @@ export async function initializeDocument(
   createdBy: Id<'members'>,
   content: string,
   reason = 'created',
+  kind: 'created' | 'restore' = 'created',
 ): Promise<DocumentResult> {
   const row = await ctx.db.get('docs', docId);
   if (!row) fail('not_found', 'No such doc');
@@ -256,7 +303,7 @@ export async function initializeDocument(
     const live = await liveDocument(ctx, docId);
     return resultFor(
       live.doc,
-      row.revision || (await recordDocument(ctx, docId, createdBy, reason, live.doc)),
+      row.revision || (await recordDocument(ctx, docId, createdBy, reason, live.doc, { kind })),
       live.version,
     );
   }
@@ -267,7 +314,7 @@ export async function initializeDocument(
     version: 1,
     content: JSON.stringify(accepted.toJSON()),
   });
-  return resultFor(accepted, await recordDocument(ctx, docId, createdBy, reason, accepted), 1);
+  return resultFor(accepted, await recordDocument(ctx, docId, createdBy, reason, accepted, { kind }), 1);
 }
 
 const sync = prosemirrorSync.syncApi<DataModel>({
@@ -350,13 +397,18 @@ export const commitDocument = internalMutation({
     steps: v.array(v.string()),
     content: v.string(),
     reason: v.optional(v.string()),
+    kind: v.optional(v.literal('restore')),
+    restoredFrom: v.optional(v.number()),
   },
   returns: documentResultValidator,
   handler: async (ctx, a): Promise<DocumentResult> => {
     const { doc, me } = await documentAccess(ctx, a.docId, true, a.tokenHash, a.agent, a.mcpTokenHash, true);
     const live = await liveDocument(ctx, a.docId);
     expectCurrent(doc, live.version, a.expectedRevision, a.baseVersion);
-    return await acceptSteps(ctx, doc, me, live, a.steps, a.reason, a.content);
+    return await acceptSteps(ctx, doc, me, live, a.steps, a.reason, a.content, 'agent', {
+      kind: a.kind,
+      restoredFrom: a.restoredFrom,
+    });
   },
 });
 export const initialize = internalMutation({

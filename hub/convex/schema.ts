@@ -276,6 +276,7 @@ export default defineSchema({
     reviewDueAt: v.optional(v.number()),
     supersededBy: v.optional(v.id('docs')),
     revision: v.optional(v.number()),
+    revisionMaintenanceAt: v.optional(v.number()),
     blocks: v.optional(v.any()),
     // The page's typeface for everyone who reads it; unset is Atlas's default.
     font: v.optional(v.union(v.literal('sans'), v.literal('serif'))),
@@ -333,14 +334,21 @@ export default defineSchema({
     docId: v.id('docs'),
     workspaceId: v.id('workspaces'),
     revision: v.number(),
-    markdown: v.string(),
+    // New rows keep exact blocks; Markdown is derived on reads. Legacy rows
+    // may contain Markdown alone or both representations.
+    markdown: v.optional(v.string()),
     blocks: v.optional(v.any()),
     createdBy: v.id('members'),
     createdAt: v.number(),
-    // A person's continuous editing session is kept as one snapshot: its latest state.
+    kind: v.optional(v.union(v.literal('created'), v.literal('edit'), v.literal('restore'), v.literal('status'))),
+    restoredFrom: v.optional(v.number()),
+    protected: v.optional(v.boolean()),
+    // A continuous editing session is kept as one snapshot: its latest state.
     updatedAt: v.optional(v.number()),
     reason: v.optional(v.string()),
-  }).index('by_docId_and_revision', ['docId', 'revision']),
+  })
+    .index('by_docId_and_revision', ['docId', 'revision'])
+    .index('by_docId_and_createdAt', ['docId', 'createdAt']),
 
   docLinks: defineTable({
     workspaceId: v.id('workspaces'),

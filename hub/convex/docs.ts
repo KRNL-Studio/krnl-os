@@ -6,6 +6,10 @@ import { internal } from './_generated/api';
 import schema from './schema';
 import { access, assertCanAt, atLeast, fail, memberOf, requireMember, UNRESOLVED } from './lib/access';
 import { visibleFolder } from './folders';
+import { revisionContent } from './lib/revisions';
+
+// Storage may omit derived Markdown; the public revision API still guarantees it.
+const revisionSnapshot = v.object({ ...schema.doc('docRevisions').fields, markdown: v.string() });
 
 const docMeta = v.object({
   _id: v.id('docs'),
@@ -206,27 +210,29 @@ export const update = mutation({
 
 export const revisions = query({
   args: { docId: v.id('docs') },
-  returns: v.array(schema.doc('docRevisions')),
+  returns: v.array(revisionSnapshot),
   handler: async (ctx, { docId }) => {
     const { documentAccess } = await import('./prosemirror');
     await documentAccess(ctx, docId);
-    return await ctx.db
+    const rows = await ctx.db
       .query('docRevisions')
       .withIndex('by_docId_and_revision', (q) => q.eq('docId', docId))
       .order('desc')
       .take(100);
+    return rows.map(revisionContent);
   },
 });
 export const revision = query({
   args: { docId: v.id('docs'), revision: v.number() },
-  returns: v.union(v.null(), schema.doc('docRevisions')),
+  returns: v.union(v.null(), revisionSnapshot),
   handler: async (ctx, { docId, revision }) => {
     const { documentAccess } = await import('./prosemirror');
     await documentAccess(ctx, docId);
-    return await ctx.db
+    const snapshot = await ctx.db
       .query('docRevisions')
       .withIndex('by_docId_and_revision', (q) => q.eq('docId', docId).eq('revision', revision))
       .unique();
+    return snapshot ? revisionContent(snapshot) : null;
   },
 });
 const documentResult = v.object({
@@ -268,6 +274,8 @@ export const restore = action({
       expectedRevision: a.expectedRevision,
       baseVersion: a.baseVersion,
       reason: `restore revision ${a.revision}`,
+      kind: 'restore',
+      restoredFrom: a.revision,
     });
   },
 });
