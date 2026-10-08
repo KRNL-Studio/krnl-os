@@ -230,7 +230,9 @@ export async function handleMcp(req: Request, deps: McpDependencies): Promise<Re
   const principal = bearer ? await deps.authenticate(bearer, req).catch(() => null) : null;
   if (!principal)
     return reply({ error: 'unauthorized' }, 401, {
-      'www-authenticate': `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/api/mcp", scope="read"`,
+      // Clients request what the challenge names, and the consent page only offers edit access
+      // when it was requested. Ask for both; the person still picks, with read only preselected.
+      'www-authenticate': `Bearer resource_metadata="${origin}/.well-known/oauth-protected-resource/api/mcp", scope="read write"`,
     });
   if (req.method !== 'POST') return reply({ error: 'method_not_allowed' }, 405, { allow: 'POST' });
   if (!acceptsJson(req.headers.get('accept'))) return reply({ error: 'not_acceptable' }, 406);
