@@ -77,6 +77,20 @@ This implementation uses dynamic registration, a compatibility mechanism in curr
 
 Authorization codes expire after two minutes and can be exchanged once. Access tokens expire after 15 minutes. Refresh tokens expire after 30 days and rotate on use; replay revokes the entire authorization, including newly issued tokens. Valid authorization-code replay also revokes the authorization. Secrets are stored only as SHA-256 hashes. Token endpoints reject duplicate form parameters and apply database-backed rate limits. No WorkOS/provider token is copied into the MCP client.
 
+## Google Sheets database import
+
+`atlas_db_import_sheet` (agent API action `db_import_sheet`) imports a public Google Sheet into an editable database. Supply `database` and `sheet_link`; optional `tab` is a tab name or numeric gid, and `key_property` makes repeated imports update matching rows. Headers match existing property names without case sensitivity. Unknown columns are listed in `unknownColumns` and skipped; `create_properties: true` adds them with CSV type inference. Automatic/computed properties cannot be imported. OAuth connections need **write** scope, including previews.
+
+Each call processes up to 500 source rows. A page with more than 50 changed rows returns `dryRun`, `count`, `totalMatched`, `confirmation` and `expiresAt` without changing schema or rows. `dry_run: true` requests a preview for smaller pages too. Review it, then resend the same arguments with `confirmation` (omit `dry_run`, or set it false) within 15 minutes. Confirmations are single-use and bind the caller, sheet content, schema, batch and target state. Keep the original `batch_id` argument unchanged when confirming; after a page applies, use its returned `cursor` and `batchId` as `batch_id` for the next page. The cursor detects source changes between pages. Completed pages stay available for retry or batch undo.
+
+```json
+{"database":"<database ID>","sheet_link":"https://docs.google.com/spreadsheets/d/<sheet ID>/edit#gid=0","key_property":"Email","create_properties":false,"batch_id":"sheet-import-2026-10-09"}
+```
+
+There is no Google login or live sync. Share the sheet as **Anyone with the link → Viewer**, or publish it, and use its normal `https://docs.google.com/spreadsheets/d/<id>/…` link. Published `/d/e/…` aliases and shortened links are unsupported; use the normal sheet link or download a CSV. The server constructs the CSV export URL, allows only HTTPS redirects to `docs.google.com` and subdomains of `googleusercontent.com`, times out after 20 seconds, and reads at most 20 MB. Fetches share a persistent per-member budget of 20 requests per minute across UI and agent transports. Private, deleted, oversized and timed-out sheets report clear errors. Tab discovery uses the public HTML view; if Google omits its metadata, the UI explains the fallback to the linked/first tab. An agent can choose another tab by gid even without metadata.
+
+The explicit live smoke check is `cd hub && npm run test:databases:sheets-live`. It reads Google's public sample; normal tests mock all Google requests.
+
 ## Browser tools
 
 On a signed-in workspace page, Atlas detects the experimental WebMCP API and registers search, open, read and propose-edit tools. An edit tool displays the current and proposed Markdown; **Apply replacement** performs the write after review, while **Discard** leaves the document untouched. Search and reads use the signed-in human's current access. Workspace changes unregister the tools and discard pending proposals.

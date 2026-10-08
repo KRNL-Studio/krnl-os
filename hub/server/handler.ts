@@ -186,6 +186,7 @@ export async function handle(req: Request, opts: HandlerOptions = {}): Promise<R
             if (['doc_read', 'doc_write', 'doc_restore', 'knowledge_import', 'knowledge_export'].includes(action)) {
               return await runAction(root, { component: '', udfPath: 'knowledgeTransport:call' }, { mcpTokenHash: p.tokenHash, action, args });
             }
+            if (action === 'db_import_sheet') return await runAction(root, { component: '', udfPath: 'databaseSheets:call' }, { mcpTokenHash: p.tokenHash, args });
             if (['doc_metadata', 'doc_move', 'db_create', 'db_property_add', 'db_rows_add', 'db_rows_update'].includes(action) || (action === 'db_row_page' && (args.markdown !== undefined || args.blocks !== undefined))) return await runMutation(root, { component: '', udfPath: 'agentApi:remoteCall' }, { tokenHash: p.tokenHash, action, args });
             const read = (name: string, a: Record<string, unknown>) => runQuery(root, { component: '', udfPath: 'agentApi:remoteRead' }, { tokenHash: p.tokenHash, action: name, args: a });
             if (action === 'search' || action === 'fetch') return await knowledgePair(action, args, read);

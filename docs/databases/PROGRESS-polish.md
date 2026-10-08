@@ -4,7 +4,7 @@ Lane: `sol-atlas-polish@rog`. Worktree: `atlas-db-polish`, branch: `sol/db-polis
 Test database: `postgres://postgres:postgres@127.0.0.1:54333/postgres`.
 Artifacts: `/mnt/rog-data/Media/atlas-polish/`.
 
-Status: 25 UI issues fixed. Every retained screenshot has been opened individually with `view_image`; final round-08 has 136 captures, 268 passing checks, zero browser errors and no remaining issue worth fixing. Final lint and locked production build passed with exit 0. Final full suite is running in the agreed quiet window after the performance lane's diagnostic STOP.
+Status: COMPLETE. 25 UI issues fixed. Every retained screenshot has been opened individually with `view_image`; final round-08 has 136 captures, 268 passing checks, zero browser errors and no remaining issue worth fixing. Final lint and locked production build passed with exit 0. Final full suite completed: 69 files and 472 tests passed, with five baseline systemd skips. Wrapper exit 143 is documented below. Claude committed the implementation as `c490ab5` (`Polish database views for desktop and phone`); this final progress update remains unstaged for Claude.
 
 ## Finished steps and desired commits
 
@@ -16,6 +16,8 @@ Status: 25 UI issues fixed. Every retained screenshot has been opened individual
 
 3. Added behavioural regression checks for focus return, keyboard menus, title editing, date range preservation, personal view management, actual checkbox saving, phone sizing, frozen-column clipping and canvas sub-item hit areas. Updated existing sub-item checks for the shared row menu and fixed portaled pointer handling. Currency/date presentation has focused unit tests. Benchmark edits only adapt toolbar/menu selectors; timing budgets and sample counts are unchanged.
    Desired commit: `fix(databases): finish property touch targets and verify date range saves`.
+
+4. Completed eight capture/review rounds, final regression assertions, lint, full suite and locked build. Final screenshots, logs and review manifests are on the HDD. All resources are cleaned up and the final STOP is posted. The three desired messages above describe the finished steps; Claude consolidated the implementation into `c490ab5`. No Git metadata was written by this lane.
 
 ## Numbered issues and fixes
 
@@ -76,15 +78,15 @@ The strict checks cover viewport/menu bounds, 44px phone controls, list/calendar
 
 ## Validation
 
-- Full suite GREEN before the last UI fixes: 69 files / 472 passed / 5 baseline systemd skips, 302.64s. Includes all three existing SQL timing assertions. Command: `ATLAS_TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:54333/postgres npm test -- --maxWorkers=2`. Log: `full-suite.log`. Final rerun is running (`full-suite-final.log`); its wrapper returned 143, but a fresh active fixture query confirmed the test child continues on :54333. Awaiting the actual Vitest summary; no polish browser/build runs overlap the suite.
+- Final full suite GREEN: 69 files / 472 passed / 5 baseline systemd skips, 196.47s (`full-suite-final.log`). All three existing SQL timing assertions are included. Command: `ATLAS_TEST_DATABASE_URL=postgres://postgres:postgres@127.0.0.1:54333/postgres npm test -- --maxWorkers=2`. The wrapper returned 143; the child continued, printed the complete passing Vitest summary and disconnected from :54333. The wrapper is not claimed as exit 0. No retry and no polish browser/build overlap. Earlier full suite also passed in 302.64s (`full-suite.log`). Systemd skips report the sandbox's unavailable user scope bus. Claude plans a further full suite on the integrated branch.
 - Final lint GREEN: `npm run lint`, 0 errors / unchanged 37 baseline warnings, exit 0 (`lint-round08.log`). Earlier `lint-final.log` and `lint-verified.log` also passed. `lint-complete.log` had the same findings but wrapper exit 143; the final clean run supersedes it.
 - Sub-item browser check GREEN: `node scripts/check-database-subitems.mjs`, exit 0 (`subitems-ui-final.log`). Tree actions, keyboard/focus, TSV, reparenting, frozen hits, bounded virtual DOM and read-only passed. Four axe audits at 390/1280, light/dark: zero violations, zero page overflow, no browser errors. Artifacts: `subitems-ui/`. Final canvas hit-area addition is covered by round-08.
 - Final production build GREEN: `flock /tmp/rog-bigbuild.lock npm run build`, exit 0 (`build-final.log`). TypeScript, client assets and server bundle passed; existing large-chunk advisory only. Lock released.
-- `git diff --check` clean after latest changes. Files remain unstaged; no Git metadata writes, push, deploy, production migration or vault access.
+- `git diff --check` clean after latest changes. Only this final progress update remains unstaged after Claude's implementation commit. This lane made no Git metadata writes, push, deploy, production migration or vault access.
 
 ## Coordination and integration
 
-Posted START/STOP around every heavy job, and held new work through performance/Sheets quiet windows. All active lanes agreed to the final two-worker suite slot, which started after perf's diagnostic STOP. Only documentation and existing image reads overlap that suite. No Chrome tabs or dev/preview servers were opened. Offline headless browsers close in their scripts; no build lock is held.
+Posted START/STOP around every heavy job, and held new work through performance/Sheets quiet windows. All active lanes agreed to the final two-worker suite slot, which started after perf's diagnostic STOP. Only documentation and existing image reads overlapped that suite. Final suite STOP released the machine to perf. Verified :54333 has no other connections and no tour schemas; all tour bundles are removed and `rog agents --json` reports no agents/servers. No Chrome tabs or dev/preview servers were opened, and no build lock is held.
 
 Sheets merge note: its `ImportExport` keeps existing props and owns the CSV / Google Sheets dropdown; Knowledge New opens `?import=sheet`. Place that dropdown in this lane's actions-menu slot during integration. Do not import missing Sheets modules into this branch. Benchmark selectors must follow the merged menu while budgets/sample counts remain unchanged.
 

@@ -14,4 +14,6 @@ export const limiter = new RateLimiter(components.rateLimiter, {
   runnerPoll: { kind: 'token bucket', rate: 4, period: MINUTE, capacity: 4 },
   // History uploads from a device's watcher.
   historyIngest: { kind: 'token bucket', rate: 30, period: MINUTE, capacity: 30 },
+  // Shared by browser, device and OAuth Sheets imports, keyed by member rather than transport.
+  sheetFetch: { kind: 'token bucket', rate: 20, period: MINUTE, capacity: 20 },
 });

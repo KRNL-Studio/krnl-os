@@ -11,6 +11,7 @@ export const AGENT_STATUS: Record<string, number> = {
   not_found: 404,
   conflict: 409,
   rate_limited: 429,
+  timeout: 504,
 };
 
 const RICH = ['doc_read', 'doc_write', 'doc_restore', 'knowledge_import', 'knowledge_export', 'knowledge_restore'];
@@ -35,6 +36,11 @@ export const dispatch = internalAction({
   returns: v.any(),
   handler: async (ctx, { tokenHash, agent, action, args }): Promise<Reply> => {
     try {
+      if (action === 'db_import_sheet') {
+        const { ok, retryAfter } = await limiter.limit(ctx, 'agentWrite', { key: tokenHash });
+        if (!ok) return limited(retryAfter, false);
+        return { result: await ctx.runAction(internal.databaseSheets.call, { tokenHash, agent, args: args ?? {} }) };
+      }
       if (RICH.includes(action)) {
         const { ok, retryAfter } = await limiter.limit(ctx, ['doc_read', 'knowledge_export'].includes(action) ? 'agentRead' : 'agentWrite', { key: tokenHash });
         if (!ok) return limited(retryAfter, false);

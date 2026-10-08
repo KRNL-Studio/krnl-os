@@ -118,7 +118,7 @@ All three sources land as normal databases. Re-importing updates matching rows i
 | --- | --- | --- |
 | CSV | Drop a file; Atlas guesses each column's type (number, date, select, email); you confirm or change the mapping; rows import in batches with progress; a key column turns repeats into updates | 1 |
 | Paste from Sheets | Paste a copied range into a table view; it fills cells and adds rows | 1 |
-| Google Sheets, one-time | Paste a Sheet link; Atlas reads it through your Google connection and imports like a CSV | 2 |
+| Google Sheets, one-time | Paste a public Sheet link (Anyone with the link → Viewer); Atlas fetches its CSV export, lets you select a tab and imports through the CSV mapping flow. No Google credentials required | 2 |
 | Google Sheets, live sync | A database stays in step with a Sheet both ways, every few minutes | 3 |
 | Notion | Connect with a Notion integration token; pick databases; properties map to the matching types, relations are rebuilt between imported databases, and row pages bring their content | 2 |
 | Export | CSV of any view; full JSON archive of a database with row pages | 1 |
@@ -133,6 +133,7 @@ Agents get databases through the same tools on every connection (device kit, inv
 | atlas_db_schema | A database's properties, types and options |
 | atlas_db_query | Rows matching filters and sorts, compact, paged; property names instead of ids |
 | atlas_db_rows_add | Up to 500 rows at once; optional key property turns repeats into updates |
+| atlas_db_import_sheet | Import a public Sheet tab in 500-row pages; map headers, upsert by key, and confirm above 50 changed rows |
 | atlas_db_rows_update | Change values on rows by id or by filter, with a dry-run count first above 50 rows |
 | atlas_db_row_page | Read or write a row's page body, as docs do |
 | atlas_db_create, atlas_db_property_add | Make a database or add a property |

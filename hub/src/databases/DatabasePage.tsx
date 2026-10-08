@@ -364,7 +364,7 @@ export function DatabaseView({
   const toolbar = useRef<HTMLDivElement>(null);
   const returnFocus = () =>
     toolbar.current?.querySelector<HTMLButtonElement>('[aria-label="Database actions"]') ?? null;
-  const [action, setAction] = useState<'properties' | 'forms' | 'import' | 'export' | null>(null);
+  const [action, setAction] = useState<'properties' | 'forms' | 'import' | 'sheet' | 'export' | null>(null);
   const [anchor, setAnchor] = useState(() => new Date().toISOString().slice(0, 10));
   const [selected, setSelected] = useState<DatabaseRow | null>(null);
   const [lastBatch, setLastBatch] = useState<string>();
@@ -589,7 +589,10 @@ export function DatabaseView({
                 <>
                   <DropdownMenuSeparator />
                   {data.canEdit && !data.database.conversion && (
-                    <DropdownMenuItem onClick={() => setAction('import')}>Import CSV</DropdownMenuItem>
+                    <>
+                      <DropdownMenuItem onClick={() => setAction('import')}>Import CSV</DropdownMenuItem>
+                      <DropdownMenuItem onClick={() => setAction('sheet')}>Import from Google Sheets</DropdownMenuItem>
+                    </>
                   )}
                   <DropdownMenuItem onClick={() => setAction('export')}>Export</DropdownMenuItem>
                 </>
@@ -647,7 +650,7 @@ export function DatabaseView({
         <div>
           <ImportExport
             returnFocus={returnFocus}
-            mode={action === 'import' || action === 'export' ? action : null}
+            mode={action === 'import' || action === 'sheet' || action === 'export' ? action : null}
             onClose={() => setAction(null)}
             database={data.database}
             request={request}
