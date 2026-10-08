@@ -53,7 +53,7 @@ const READ_ACTIONS = new Set([
   'board_read',
   'db_list', 'db_templates', 'db_forms', 'db_schema', 'db_query', 'db_row_page',
 ]);
-const WRITE_ACTIONS = new Set(['doc_write', 'doc_metadata', 'doc_move', 'doc_restore', 'knowledge_import', 'db_create', 'db_property_add', 'db_rows_add', 'db_rows_update', 'db_row_page']);
+const WRITE_ACTIONS = new Set(['doc_write', 'doc_metadata', 'doc_move', 'doc_restore', 'knowledge_import', 'db_create', 'db_property_add', 'db_rows_add', 'db_rows_update', 'db_row_page', 'db_import_sheet']);
 const object = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === 'object' && !Array.isArray(value);
 const implementation = (value: unknown): value is Record<string, unknown> =>
@@ -353,7 +353,7 @@ export async function handleMcp(req: Request, deps: McpDependencies): Promise<Re
         annotations: {
           readOnlyHint: agent ? readOnly : READ_ACTIONS.has(action) && !WRITE_ACTIONS.has(action),
           destructiveHint: agent ? false : WRITE_ACTIONS.has(action),
-          openWorldHint: false,
+          openWorldHint: action === 'db_import_sheet',
         },
       })),
     });

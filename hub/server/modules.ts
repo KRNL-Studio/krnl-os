@@ -19,6 +19,7 @@ export const appModules: Record<string, Loader> = {
   databaseLinked: () => import('../convex/databaseLinked'),
   databasePages: () => import('../convex/databasePages'),
   databaseRelations: () => import('../convex/databaseRelations'),
+  databaseSheets: () => import('../convex/databaseSheets'),
   databaseSubitems: () => import('../convex/databaseSubitems'),
   databaseTemplates: () => import('../convex/databaseTemplates'),
   databases: () => import('../convex/databases'),

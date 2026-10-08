@@ -24,6 +24,7 @@ import type * as databaseFormulas from "../databaseFormulas.js";
 import type * as databaseLinked from "../databaseLinked.js";
 import type * as databasePages from "../databasePages.js";
 import type * as databaseRelations from "../databaseRelations.js";
+import type * as databaseSheets from "../databaseSheets.js";
 import type * as databaseSubitems from "../databaseSubitems.js";
 import type * as databaseTemplates from "../databaseTemplates.js";
 import type * as databases from "../databases.js";
@@ -91,6 +92,7 @@ declare const fullApi: ApiFromModules<{
   databaseLinked: typeof databaseLinked;
   databasePages: typeof databasePages;
   databaseRelations: typeof databaseRelations;
+  databaseSheets: typeof databaseSheets;
   databaseSubitems: typeof databaseSubitems;
   databaseTemplates: typeof databaseTemplates;
   databases: typeof databases;

@@ -1,5 +1,6 @@
 import { useState } from 'react';
-import { useConvex, useMutation, useQuery } from 'convex/react';
+import { useAction, useConvex, useMutation, useQuery } from 'convex/react';
+import { useSearchParams } from 'react-router';
 import Papa from 'papaparse';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
@@ -10,6 +11,13 @@ import { downloadFile } from '@/knowledge/templates';
 import { errorText } from '@/lib/errors';
 import { automatic, displayValue, type Property, type Values, type ViewRequest } from '../../shared/databases';
 import { csvOptions, csvValues, inferredProperty, readCsv } from '../../shared/databaseCsv';
+import { importMapping } from '../../shared/databaseImport';
+import {
+  DropdownMenu,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuTrigger,
+} from '@/components/ui/dropdown-menu';
 
 type Parsed = ReturnType<typeof readCsv>;
 export function ImportExport({
@@ -32,7 +40,15 @@ export function ImportExport({
   const backend = useConvex();
   const add = useMutation(api.databases.rowsAdd);
   const schema = useMutation(api.databases.properties);
-  const [open, setOpen] = useState(false);
+  const [params, setParams] = useSearchParams();
+  const [open, setOpen] = useState(() => editable && params.get('import') === 'sheet');
+  const [source, setSource] = useState<'csv' | 'sheet'>(() => (params.get('import') === 'sheet' ? 'sheet' : 'csv'));
+  const loadSheet = useAction(api.databaseSheets.load);
+  const [sheetLink, setSheetLink] = useState('');
+  const [tabs, setTabs] = useState<{ gid: string; name: string }[]>([]);
+  const [tab, setTab] = useState('');
+  const [sheetNote, setSheetNote] = useState('');
+  const [fetching, setFetching] = useState(false);
   const [parsed, setParsed] = useState<Parsed>();
   const [mapping, setMapping] = useState<(Property | null)[]>([]);
   const [keyProperty, setKeyProperty] = useState('');
@@ -41,35 +57,46 @@ export function ImportExport({
   const [batch, setBatch] = useState<string>();
   const [notice, setNotice] = useState('');
   const [exporting, setExporting] = useState<string>();
-  const load = async (file: File) => {
+  const prepare = (text: string) => {
+    const csv = readCsv(text);
+    const mapped = importMapping(csv, database.properties, () => `p_${crypto.randomUUID().replace(/-/g, '')}`);
+    setParsed(csv);
+    setMapping(mapped);
+    setKeyProperty('');
+  };
+  const reset = () => {
     setNotice('');
     setParsed(undefined);
     setCount(0);
     setBatch(undefined);
+  };
+  const load = async (file: File) => {
+    reset();
     try {
       if (file.size > 100 * 1024 * 1024) throw new Error('CSV files must be 100 MB or smaller.');
-      const csv = readCsv(await file.text());
-      const title = database.properties.find((p) => p.type === 'title')!;
-      const titleColumn = csv.headers.findIndex((h) => h.toLowerCase() === title.name.toLowerCase());
-      const mapped = csv.headers.map((name, i) => {
-        if (i === (titleColumn < 0 ? 0 : titleColumn)) return title;
-        const existing = database.properties.find(
-          (p) => p.name.toLowerCase() === name.toLowerCase() && !automatic(p.type),
-        );
-        return (
-          existing ??
-          inferredProperty(
-            name,
-            csv.records.map((r) => r[i] ?? ''),
-            `p_${crypto.randomUUID().replace(/-/g, '')}`,
-          )
-        );
-      });
-      setParsed(csv);
-      setMapping(mapped);
-      setKeyProperty('');
+      prepare(await file.text());
     } catch (error) {
       setNotice(errorText(error));
+    }
+  };
+  const fetchSheet = async (tabsOnly: boolean) => {
+    reset();
+    setFetching(true);
+    try {
+      if (tabsOnly) {
+        const result = await loadSheet({ databaseId: database._id, link: sheetLink, tabsOnly: true });
+        setTabs(result.tabs ?? []);
+        setTab(result.gid);
+        setSheetNote(result.note ?? '');
+      } else {
+        const result = await loadSheet({ databaseId: database._id, link: sheetLink, tab: tab || undefined });
+        if (result.csv === undefined) throw new Error('Google returned no CSV. Try again.');
+        prepare(result.csv);
+      }
+    } catch (error) {
+      setNotice(errorText(error));
+    } finally {
+      setFetching(false);
     }
   };
   const valuesFor = (record: string[]) => {
@@ -232,14 +259,33 @@ export function ImportExport({
     <>
       <div className="flex gap-1 flex-wrap">
         {editable && (
-          <Button size="sm" variant="outline" onClick={() => setOpen(true)}>
-            Import CSV
-          </Button>
+          <DropdownMenu>
+            <DropdownMenuTrigger render={<Button size="sm" variant="outline" />}>Import</DropdownMenuTrigger>
+            <DropdownMenuContent>
+              {(['csv', 'sheet'] as const).map((kind) => (
+                <DropdownMenuItem
+                  key={kind}
+                  onClick={() => {
+                    reset();
+                    setSource(kind);
+                    setOpen(true);
+                  }}
+                >
+                  {kind === 'csv' ? 'Import CSV' : 'Import from Google Sheets'}
+                </DropdownMenuItem>
+              ))}
+            </DropdownMenuContent>
+          </DropdownMenu>
         )}
         <Button size="sm" variant="ghost" disabled={!!exporting} onClick={() => void exportCsv()}>
           Export CSV
         </Button>
-        <Button size="sm" variant="ghost" disabled={!!exporting || (includeRelated && !relatedDatabases)} onClick={() => void exportJson()}>
+        <Button
+          size="sm"
+          variant="ghost"
+          disabled={!!exporting || (includeRelated && !relatedDatabases)}
+          onClick={() => void exportJson()}
+        >
           Export JSON
         </Button>
         {database.properties.some((p) => p.type === 'relation') && (
@@ -257,37 +303,98 @@ export function ImportExport({
       <Sheet
         open={open}
         onOpenChange={(next) => {
-          if (!busy) setOpen(next);
+          if (!busy && !fetching) {
+            setOpen(next);
+            if (!next && params.get('import') === 'sheet') {
+              const remaining = new URLSearchParams(params);
+              remaining.delete('import');
+              setParams(remaining, { replace: true });
+            }
+          }
         }}
       >
         <SheetContent className="w-full! max-w-3xl! overflow-y-auto">
           <SheetHeader>
-            <SheetTitle>Import CSV</SheetTitle>
+            <SheetTitle>{source === 'sheet' ? 'Import from Google Sheets' : 'Import CSV'}</SheetTitle>
             <SheetDescription>
               Confirm columns, then import in batches. Choose a key to update matching rows.
             </SheetDescription>
           </SheetHeader>
           <div className="p-5 space-y-4 db-controls">
-            <label
-              className="block border-2 border-dashed rounded-lg p-5 text-sm"
-              onDragOver={(e) => e.preventDefault()}
-              onDrop={(e) => {
-                e.preventDefault();
-                if (!busy && e.dataTransfer.files[0]) void load(e.dataTransfer.files[0]);
-              }}
-            >
-              Choose or drop a CSV file
-              <input
-                disabled={busy}
-                type="file"
-                accept=".csv,text/csv"
-                aria-label="CSV file"
-                className="block mt-2 max-w-full"
-                onChange={(e) => {
-                  if (e.target.files?.[0]) void load(e.target.files[0]);
+            {source === 'sheet' ? (
+              <fieldset disabled={busy || fetching || count > 0} className="space-y-3">
+                <label className="block text-sm">
+                  Google Sheets link
+                  <input
+                    aria-label="Google Sheets link"
+                    type="url"
+                    className="block mt-2 w-full rounded border p-2"
+                    value={sheetLink}
+                    placeholder="https://docs.google.com/spreadsheets/d/…"
+                    onChange={(e) => {
+                      setSheetLink(e.target.value);
+                      setTabs([]);
+                      setTab('');
+                      setSheetNote('');
+                      reset();
+                    }}
+                  />
+                </label>
+                <p className="text-xs text-muted-foreground">Share the sheet with Anyone with the link → Viewer.</p>
+                <Button disabled={!sheetLink.trim()} onClick={() => void fetchSheet(true)}>
+                  {fetching ? 'Loading…' : 'Find tabs'}
+                </Button>
+                {tabs.length > 0 && (
+                  <>
+                    <label className="flex items-center gap-2 text-sm">
+                      Tab
+                      <select
+                        aria-label="Sheet tab"
+                        value={tab}
+                        onChange={(e) => {
+                          setTab(e.target.value);
+                          reset();
+                        }}
+                      >
+                        {!tabs.some((t) => t.gid === tab) && <option value={tab}>Linked tab</option>}
+                        {tabs.map((t) => (
+                          <option key={t.gid} value={t.gid}>
+                            {t.name}
+                          </option>
+                        ))}
+                      </select>
+                    </label>
+                    {sheetNote && (
+                      <p className="text-xs text-muted-foreground" role="status">
+                        {sheetNote}
+                      </p>
+                    )}
+                    <Button onClick={() => void fetchSheet(false)}>Load tab</Button>
+                  </>
+                )}
+              </fieldset>
+            ) : (
+              <label
+                className="block border-2 border-dashed rounded-lg p-5 text-sm"
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  if (!busy && e.dataTransfer.files[0]) void load(e.dataTransfer.files[0]);
                 }}
-              />
-            </label>
+              >
+                Choose or drop a CSV file
+                <input
+                  disabled={busy}
+                  type="file"
+                  accept=".csv,text/csv"
+                  aria-label="CSV file"
+                  className="block mt-2 max-w-full"
+                  onChange={(e) => {
+                    if (e.target.files?.[0]) void load(e.target.files[0]);
+                  }}
+                />
+              </label>
+            )}
             {parsed && (
               <>
                 <p className="text-sm text-muted-foreground">

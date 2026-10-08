@@ -74,6 +74,14 @@ function DocsLibrary({ projectId }: { projectId?: string }) {
       setCreating(false);
     }
   };
+  const newDatabase = async (fromSheet = false) => {
+    setCreating(true);
+    try {
+      const id = await createDatabase({ workspaceId: w.workspace._id, projectId: projectId as Id<'projects'> | undefined, folderId: selectedFolder, name: 'Untitled database' });
+      navigate(`/w/${w.workspace._id}${projectId ? `/p/${projectId}` : ''}/databases/${id}${fromSheet ? '?import=sheet' : ''}`);
+    } catch (e) { toast.error(errorText(e)); }
+    finally { setCreating(false); }
+  };
 
   return (
     <>
@@ -104,7 +112,8 @@ function DocsLibrary({ projectId }: { projectId?: string }) {
                 <ChevronDown />
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="min-w-44">
-                <DropdownMenuItem onClick={async () => { setCreating(true); try { const id = await createDatabase({ workspaceId: w.workspace._id, projectId: projectId as Id<'projects'> | undefined, folderId: selectedFolder, name: 'Untitled database' }); navigate(`/w/${w.workspace._id}${projectId ? `/p/${projectId}` : ''}/databases/${id}`); } catch (e) { toast.error(errorText(e)); } finally { setCreating(false); } }}>Database</DropdownMenuItem>
+                <DropdownMenuItem onClick={() => void newDatabase()}>Database</DropdownMenuItem>
+                <DropdownMenuItem onClick={() => void newDatabase(true)}>New database from a Google Sheet</DropdownMenuItem>
                 {Object.entries(templates).map(([value, item]) => (
                   <DropdownMenuItem key={value} onClick={() => void newDoc(value as DocType)}>
                     {item.label}

@@ -18,6 +18,8 @@
     "db:import": "tsx scripts/import-convex.ts",
     "codegen": "node scripts/codegen.mjs",
     "test:databases:performance": "node scripts/database-benchmark.mjs",
+    "test:databases:sheets-live": "tsx scripts/check-google-sheet.ts",
+    "test:databases:sheets-ui": "node scripts/check-google-sheet-ui.mjs",
     "db:seed:databases": "node scripts/seed-databases.mjs"
   },
   "dependencies": {
