@@ -2,7 +2,7 @@ import { lazy, Suspense, useEffect, useState } from 'react';
 import { useQuery } from 'convex/react';
 import { Link, Navigate, Route, Routes, useParams } from 'react-router';
 import { formatDistanceToNowStrict } from 'date-fns';
-import { ArrowRight, CircleDot, FileText, Folder as FolderIcon, FolderPlus, Hash, MessageSquare, UserPlus, Users, Waypoints } from 'lucide-react';
+import { ArrowRight, Bot, ChevronDown, CircleDot, FileText, Folder as FolderIcon, FolderPlus, Hash, MessageSquare, UserPlus, Users, Waypoints } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
 import type { FunctionReturnType } from 'convex/server';
@@ -112,7 +112,8 @@ const ROLE_LABELS = { owner: 'Owner', admin: 'Admin', member: 'Member', guest: '
 type Person = FunctionReturnType<typeof api.members.ofProject>[number] & { live: boolean };
 
 /** Who can reach this project, each marked live or not: you always are, other people while
- *  they have Atlas open, agents while their device keeps checking in. Live first. */
+ *  they have Atlas open, agents while their device keeps checking in. Live first, people
+ *  before agents, then the most recently seen. */
 function usePeople(projectId: Id<'projects'>): Person[] | undefined {
   const w = useWorkspace();
   const rows = useQuery(api.members.ofProject, { projectId });
@@ -127,7 +128,13 @@ function usePeople(projectId: Id<'projects'>): Person[] | undefined {
       ...r,
       live: r.kind === 'agent' ? !!r.lastSeen && now - r.lastSeen < AGENT_LIVE_MS : r.id === w.me._id || !!online?.has(r.id),
     }))
-    .sort((a, b) => Number(b.live) - Number(a.live) || (a.kind === b.kind ? 0 : a.kind === 'human' ? -1 : 1) || a.name.localeCompare(b.name));
+    .sort(
+      (a, b) =>
+        Number(b.live) - Number(a.live) ||
+        (a.kind === b.kind ? 0 : a.kind === 'human' ? -1 : 1) ||
+        (b.lastSeen ?? 0) - (a.lastSeen ?? 0) ||
+        a.name.localeCompare(b.name),
+    );
 }
 
 /** The faces of who is live in the project, for its header. */
@@ -136,7 +143,7 @@ function LiveNow({ people }: { people: Person[] }) {
   if (!live.length) return null;
   const shown = live.slice(0, 5);
   return (
-    <a href="#people" className="mr-1 hidden items-center gap-2 sm:flex" aria-label={`${live.length} online: ${live.map((p) => p.name).join(', ')}`} title={live.map((p) => p.name).join(', ')}>
+    <a href="#project-people" className="mr-1 hidden items-center gap-2 sm:flex" aria-label={`${live.length} online: ${live.map((p) => p.name).join(', ')}`} title={live.map((p) => p.name).join(', ')}>
       <span className="flex">
         {shown.map((p) => (
           <span key={p.id} className="-ml-1.5 rounded-full ring-2 ring-background first:ml-0">
@@ -149,69 +156,159 @@ function LiveNow({ people }: { people: Person[] }) {
   );
 }
 
+/** Who can reach the project: people, then agents, each a section that folds away. Agents
+ *  start folded (a workspace collects many) and, opened, show the live ones first. */
 function PeopleRoom({ people }: { people: Person[] }) {
   const w = useWorkspace();
-  const here = people.filter((p) => p.live).length;
-  const admin = isAdmin(w);
+  const humans = people.filter((p) => p.kind === 'human');
+  const agents = people.filter((p) => p.kind === 'agent');
+  const manage = isAdmin(w) ? (
+    <Button variant="ghost" size="sm" render={<Link to={`/w/${w.workspace._id}/settings/members`} />}>
+      <span className="hidden sm:inline">Manage access</span>
+      <span className="sm:hidden">Access</span>
+    </Button>
+  ) : undefined;
   return (
-    <section id="people" className="project-people mt-3 flex min-w-0 scroll-mt-16 flex-col rounded-2xl bg-card shadow-raised" aria-label="People">
-      <div className="flex h-12 shrink-0 items-center gap-2.5 px-4">
-        <span className="flex size-7 items-center justify-center rounded-lg bg-primary/10 text-primary">
-          <Users className="size-4" aria-hidden />
-        </span>
-        <span className="font-medium tracking-tight">People</span>
-        <span className="min-w-0 truncate text-sm text-muted-foreground">
-          <span className="hidden sm:inline">{people.length} with access · {here} online</span>
-          <span className="sm:hidden">{here} of {people.length} online</span>
-        </span>
-        {admin && (
-          <Button className="ml-auto" variant="ghost" size="sm" render={<Link to={`/w/${w.workspace._id}/settings/members`} />}>
-            <span className="hidden sm:inline">Manage access</span>
-            <span className="sm:hidden">Access</span>
-          </Button>
-        )}
+    <div id="project-people" className="mt-3 grid scroll-mt-16 gap-3">
+      <PeopleSection id="people" icon={Users} label="People" rows={humans} liveWord="online" defaultOpen action={manage} />
+      {agents.length > 0 && <PeopleSection id="agents" icon={Bot} label="Agents" rows={agents} liveWord="live" defaultOpen={false} />}
+    </div>
+  );
+}
+
+function remembered(key: string, fallback: boolean) {
+  try {
+    const v = localStorage.getItem(key);
+    return v === null ? fallback : v === '1';
+  } catch {
+    return fallback;
+  }
+}
+
+function PeopleSection({
+  id,
+  icon: Icon,
+  label,
+  rows,
+  liveWord,
+  defaultOpen,
+  action,
+}: {
+  id: string;
+  icon: typeof Users;
+  label: string;
+  rows: Person[];
+  liveWord: string;
+  defaultOpen: boolean;
+  action?: React.ReactNode;
+}) {
+  const key = `atlas.overview.${id}.open`;
+  const [open, setOpen] = useState(() => remembered(key, defaultOpen));
+  const [all, setAll] = useState(false);
+  const live = rows.filter((p) => p.live);
+  // Long lists show who is live and fold the rest behind "Show N offline".
+  const folded = rows.length > 8 && !all;
+  const shown = folded ? live : rows;
+  const toggle = () => {
+    setOpen(!open);
+    try {
+      localStorage.setItem(key, open ? '0' : '1');
+    } catch {
+      /* remembering is a nicety */
+    }
+  };
+  const listId = `project-${id}-list`;
+  return (
+    <section className={`project-${id} flex min-w-0 flex-col rounded-2xl bg-card shadow-raised`} aria-label={label}>
+      <div className="flex h-12 shrink-0 items-center gap-1 pr-3">
+        <button
+          type="button"
+          onClick={toggle}
+          aria-expanded={open}
+          aria-controls={listId}
+          className="flex h-full min-w-0 flex-1 items-center gap-2.5 rounded-2xl pl-4 text-left transition-colors hover:bg-muted/40"
+        >
+          <span className="flex size-7 shrink-0 items-center justify-center rounded-lg bg-primary/10 text-primary">
+            <Icon className="size-4" aria-hidden />
+          </span>
+          <span className="font-medium tracking-tight">{label}</span>
+          <span className="min-w-0 truncate text-sm text-muted-foreground">
+            <span className="hidden sm:inline">
+              {live.length} {liveWord} · {rows.length} with access
+            </span>
+            <span className="sm:hidden">
+              {live.length} of {rows.length} {liveWord}
+            </span>
+          </span>
+          {!open && live.length > 0 && (
+            <span className="hidden shrink-0 sm:flex" aria-hidden>
+              {live.slice(0, 6).map((p) => (
+                <span key={p.id} className="-ml-1.5 rounded-full ring-2 ring-card first:ml-1">
+                  <Avatar name={p.name} url={p.avatarUrl} agent={p.kind === 'agent'} size={20} />
+                </span>
+              ))}
+            </span>
+          )}
+          <ChevronDown className={cn('ml-auto size-4 shrink-0 text-muted-foreground transition-transform', !open && '-rotate-90')} aria-hidden />
+        </button>
+        {action}
       </div>
-      <ul className="grid gap-x-2 px-2 pb-2 sm:grid-cols-2">
-        {people.map((p) => {
-          const status = p.live
-            ? p.kind === 'agent' && p.doing
-              ? p.doing
-              : 'Online now'
-            : p.kind === 'agent'
-              ? p.lastSeen
-                ? `Seen ${formatDistanceToNowStrict(p.lastSeen, { addSuffix: true })}`
-                : 'Never connected'
-              : 'Offline';
-          const reach = p.via === 'admin' ? ROLE_LABELS[p.role] : p.via === 'project' ? 'This project only' : 'Whole workspace';
-          const preset = p.perms && p.via !== 'admin' ? (PRESETS.find((x) => x.key === presetOf(p.perms!))?.label ?? 'Custom access') : undefined;
-          return (
-            <li key={p.id} className="flex min-w-0 items-center gap-2.5 rounded-lg px-2 py-2">
-              <span className="relative shrink-0">
-                <Avatar name={p.name} url={p.avatarUrl} agent={p.kind === 'agent'} size={30} />
-                <span
-                  className={cn('absolute -right-0.5 -bottom-0.5 size-2.5 rounded-full ring-2 ring-card', p.live ? 'bg-emerald-500' : 'bg-muted-foreground/35')}
-                  aria-hidden
-                />
-              </span>
-              <div className="min-w-0 flex-1">
-                <p className="truncate text-sm font-medium">
-                  {p.name}
-                  {p.id === w.me._id && <span className="font-normal text-muted-foreground"> (you)</span>}
-                </p>
-                <p className={cn('truncate text-xs', p.live ? 'text-emerald-600 dark:text-emerald-400' : 'text-muted-foreground')}>
-                  <span className="sr-only">{p.live ? 'Online. ' : 'Not online. '}</span>
-                  {status}
-                </p>
-              </div>
-              <span className="shrink-0 text-right text-xs text-muted-foreground">
-                {reach}
-                {preset && <span className="block">{preset}</span>}
-              </span>
-            </li>
-          );
-        })}
-      </ul>
+      {open && (
+        <div id={listId} className="px-2 pb-2">
+          {shown.length > 0 ? (
+            <ul className="grid gap-x-2 sm:grid-cols-2">
+              {shown.map((p) => (
+                <PersonRow key={p.id} p={p} />
+              ))}
+            </ul>
+          ) : (
+            <p className="px-2 py-3 text-sm text-muted-foreground">None {liveWord} right now.</p>
+          )}
+          {rows.length > 8 && rows.length > live.length && (
+            <button type="button" onClick={() => setAll(!all)} className="mx-2 mt-1 mb-1 text-sm font-medium text-primary hover:underline">
+              {all ? 'Show only ' + liveWord : `Show ${rows.length - live.length} offline`}
+            </button>
+          )}
+        </div>
+      )}
     </section>
+  );
+}
+
+function PersonRow({ p }: { p: Person }) {
+  const w = useWorkspace();
+  const status = p.live
+    ? p.kind === 'agent' && p.doing
+      ? p.doing
+      : 'Online now'
+    : p.kind === 'agent'
+      ? p.lastSeen
+        ? `Seen ${formatDistanceToNowStrict(p.lastSeen, { addSuffix: true })}`
+        : 'Never connected'
+      : 'Offline';
+  const reach = p.via === 'admin' ? ROLE_LABELS[p.role] : p.via === 'project' ? 'This project only' : 'Whole workspace';
+  const preset = p.perms && p.via !== 'admin' ? (PRESETS.find((x) => x.key === presetOf(p.perms!))?.label ?? 'Custom access') : undefined;
+  return (
+    <li className="flex min-w-0 items-center gap-2.5 rounded-lg px-2 py-2">
+      <span className="relative shrink-0">
+        <Avatar name={p.name} url={p.avatarUrl} agent={p.kind === 'agent'} size={30} />
+        <span className={cn('absolute -right-0.5 -bottom-0.5 size-2.5 rounded-full ring-2 ring-card', p.live ? 'bg-emerald-500' : 'bg-muted-foreground/35')} aria-hidden />
+      </span>
+      <div className="min-w-0 flex-1">
+        <p className="truncate text-sm font-medium">
+          {p.name}
+          {p.id === w.me._id && <span className="font-normal text-muted-foreground"> (you)</span>}
+        </p>
+        <p className={cn('truncate text-xs', p.live ? 'text-emerald-600 dark:text-emerald-400' : 'text-muted-foreground')}>
+          <span className="sr-only">{p.live ? 'Online. ' : 'Not online. '}</span>
+          {status}
+        </p>
+      </div>
+      <span className="shrink-0 text-right text-xs text-muted-foreground">
+        {reach}
+        {preset && <span className="block">{preset}</span>}
+      </span>
+    </li>
   );
 }
 
