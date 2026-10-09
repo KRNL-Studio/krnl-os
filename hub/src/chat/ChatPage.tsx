@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react';
 import { useMutation } from 'convex/react';
 import { NavLink, Navigate, useNavigate, useParams } from 'react-router';
-import usePresence from '@convex-dev/presence/react';
+import { useOnline } from '@/shell/presence';
 import { Check, ChevronDown, Hash, Plus } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
@@ -22,18 +22,16 @@ import { dragProps, matchesFolder, useFileItem, useFolders } from '@/folders/mod
 
 /** Who is here right now: one presence room per workspace. */
 export function Online() {
-  const w = useWorkspace();
   const people = useMentionables();
-  const state = usePresence(api.presence, w.workspace._id, w.me._id);
-  const online = (state ?? []).filter((s) => s.online);
+  const online = [...(useOnline() ?? [])];
   if (!online.length) return null;
   const shown = online.slice(0, 5);
   return (
-    <div role="group" className="hidden items-center sm:flex" aria-label={`${online.length} online`} title={online.map((s) => people.find((p) => p.id === s.userId)?.name).filter(Boolean).join(', ')}>
-      {shown.map((s) => {
-        const p = people.find((x) => x.id === s.userId);
+    <div role="group" className="hidden items-center sm:flex" aria-label={`${online.length} online`} title={online.map((id) => people.find((p) => p.id === id)?.name).filter(Boolean).join(', ')}>
+      {shown.map((id) => {
+        const p = people.find((x) => x.id === id);
         return (
-          <span key={s.userId} className="-ml-1.5 rounded-full ring-2 ring-background first:ml-0">
+          <span key={id} className="-ml-1.5 rounded-full ring-2 ring-background first:ml-0">
             <Avatar name={p?.name ?? '?'} url={p?.avatarUrl} agent={p?.kind === 'agent'} size={22} />
           </span>
         );
