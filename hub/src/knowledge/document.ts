@@ -98,7 +98,7 @@ export function readableError(error: unknown, fallback: (error: unknown) => stri
 }
 
 export type KnowledgeHit = {
-  type: 'doc' | 'message' | 'issue' | 'board';
+  type: 'doc' | 'message' | 'issue' | 'board' | 'row';
   id: string;
   title: string;
   snippet: string;

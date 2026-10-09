@@ -3,7 +3,7 @@ import { useQuery } from 'convex/react';
 import { useNavigate } from 'react-router';
 import { api } from '../../convex/_generated/api';
 import { useTheme } from '@/lib/theme';
-import { Bot, CircleDot, FileText, Folder, Hash, Inbox, KeyRound, MessageSquare, Moon, Plus, Settings, Sun, UserPlus, Waypoints } from 'lucide-react';
+import { Bot, CircleDot, FileText, Folder, Hash, Inbox, KeyRound, MessageSquare, Moon, Plus, Settings, Sun, Table2, UserPlus, Waypoints } from 'lucide-react';
 import {
   Command,
   CommandDialog,
@@ -44,9 +44,9 @@ export function CommandMenu({
   const found = useQuery(api.search.all, debounced.trim().length >= 2 ? { workspaceId: w.workspace._id, q: debounced } : 'skip');
   const hits = found ?? [];
   const searching = q.trim().length >= 2 && (debounced !== q || found === undefined);
-  const ICON = { issue: CircleDot, doc: FileText, board: Waypoints, message: MessageSquare, folder: Folder } as const;
+  const ICON = { issue: CircleDot, doc: FileText, board: Waypoints, message: MessageSquare, folder: Folder, row: Table2 } as const;
   const hrefOf = (h: (typeof hits)[number]) =>
-    h.kind === 'issue'
+    h.url ? h.url : h.kind === 'issue'
       ? `${base}/p/${h.projectId}/issues/${h.id}`
       : h.kind === 'doc'
         ? `${base}/p/${h.projectId}/docs/${h.id}`
@@ -64,7 +64,7 @@ export function CommandMenu({
   return (
     <CommandDialog open={open} onOpenChange={onOpenChange} title="Search and commands" description="Jump anywhere or run a command">
       <Command>
-        <CommandInput placeholder="Search issues, docs, chat, boards and commands…" value={q} onValueChange={setQ} />
+        <CommandInput placeholder="Search issues, knowledge, chat, boards and commands…" value={q} onValueChange={setQ} />
         <CommandList>
           <CommandEmpty>{searching ? 'Searching…' : 'Nothing matches.'}</CommandEmpty>
           {hits.length > 0 && (

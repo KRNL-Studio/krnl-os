@@ -21,7 +21,7 @@ Behind the connection Atlas makes an invited agent key whose secret is never sho
 
 A hosted bot or an assistant with its own computer (Grok, Dots, a scheduled Claude, a script) joins as its own agent, not as you. In Atlas choose **Invite people or agents → An agent**, name it and pick its access, then send it the message Atlas shows. The message holds a one-time code (15 minutes) that the agent trades for its own key with one unauthenticated `POST /api/pair`, or, with only a browser, on `/agent/join.html#CODE` with **Get my key**. The reply gives the key, the MCP URL and the headers.
 
-The agent then uses `https://YOUR_ATLAS_ORIGIN/api/mcp` with `Authorization: Bearer <key>` (and optionally `X-Atlas-Agent: <name>`; it defaults to the invite's name), or the HTTP API at `/api/agent`. An agent key gets the agent tool set (chat, issues, docs, boards, knowledge) with the invite's permissions. Invited agents never read the owner's private conversation history, and the image tool that reads local files is not offered remotely. Revoke the key at any time in **Settings → Devices**. Room codes (**A person**) always go through sign-in and are for people.
+The agent then uses `https://YOUR_ATLAS_ORIGIN/api/mcp` with `Authorization: Bearer <key>` (and optionally `X-Atlas-Agent: <name>`; it defaults to the invite's name), or the HTTP API at `/api/agent`. An agent key gets the agent tool set (chat, issues, docs, databases, boards, knowledge) with the invite's permissions. Invited agents never read the owner's private conversation history, and the image tool that reads local files is not offered remotely. Revoke the key at any time in **Settings → Devices**. Room codes (**A person**) always go through sign-in and are for people.
 
 At connection time Atlas tells the assistant to search Atlas before answering questions about the user's work, cite what it uses, prefer approved documents, and (with edit access) record durable knowledge back.
 
@@ -31,9 +31,19 @@ Manage your own connections from **Agents → Cloud MCP connections** or **Accou
 
 Each authorization is bound to one workspace and the consenting human. Every read and final write checks that the human still belongs to that workspace and has access to the relevant project, folder and resource. OAuth scope cannot add permissions the human lacks. A write grant includes reads.
 
-The cloud catalog includes `search` and `fetch` (the pair ChatGPT's knowledge connectors call: `search` returns `{results: [{id, title, url, text}]}` and `fetch` takes one result id and returns its full text); ranked knowledge search and fetch; paginated page discovery; document reading, details, writing, metadata, moving, revision listing and restoration; knowledge import/export; readable file access; and project, folder, issue and board reading. Write tools appear only for write grants. Private agent history, runner controls, summons, chat mutations, issue/board mutations and local-path image uploads are excluded.
+The cloud catalog includes `search` and `fetch` (the pair ChatGPT's knowledge connectors call: `search` returns `{results: [{id, title, url, text}]}` and `fetch` takes one result id and returns its full text); ranked knowledge search and fetch; paginated page discovery; document reading, details, writing, metadata, moving, revision listing and restoration; knowledge import/export; readable file access; database reading and editing; and project, folder, issue and board reading. Write tools appear only for write grants. Private agent history, runner controls, summons, chat mutations, issue/board mutations and local-path image uploads are excluded.
 
 Document replacements carry an expected revision or editor version. Conflicts require a fresh read and a reviewed replacement, rather than silently overwriting concurrent work.
+
+## Database tools
+
+`atlas_db_list`, `atlas_db_schema` and `atlas_db_query` read databases with current Docs access. Query values use property names and option labels; filters/sorts accept property names or IDs. Nested `and`/`or` filters use `equals`, `not_equals`, `contains`, `not_contains`, `gt`, `gte`, `lt`, `lte`, `empty`, or `not_empty`. Queries return up to 500 rows and a cursor; continue with the same query. Knowledge search also finds row titles, text properties and page bodies, returning a `row:id` citation and the row's full-page route.
+
+With write scope and Docs edit access, use `atlas_db_create`, `atlas_db_property_add`, `atlas_db_rows_add` and `atlas_db_rows_update`. Add accepts up to 500 rows; `key_property` upserts instead of duplicating matching keys. Update accepts `row_ids` with common `values`, individual `edits`, or `filters`. More than 50 selected rows always returns a preview instead of writing, even when `dry_run` is omitted. Review `count` (selected page) and `totalMatched`, then repeat the same selection and values with the returned `confirmation`. Confirmations expire after 15 minutes, are consumed once, and reject changed schema, row state, values or caller. Filter updates select at most 500 rows per call; continue using the returned cursor, previewing each page. Reuse `batch_id` to undo the sweep as one batch in Atlas.
+
+`atlas_db_row_page` reads live Markdown and exact rich blocks with revision/baseVersion. A write supplies one of `markdown` or `blocks`; replacement requires `expectedRevision` or `baseVersion` from the read, and `mode: "append"` appends to live content. New rows read as empty revision/version 0 and create their body on first write/open. Read-scope OAuth can call this tool to read; supplying a body requires write scope. Private folder access is checked again at every write and confirmation.
+
+For example, query a pipeline with `{ "database": "<id>", "filters": { "property": "Status", "op": "equals", "value": "New" }, "sorts": [{ "property": "Amount", "direction": "desc" }], "limit": 100 }`. Preview a sweep with `{ "database": "<id>", "filters": { "property": "Status", "op": "equals", "value": "New" }, "values": { "Status": "Follow-up" }, "dry_run": true }`.
 
 ## Deployment configuration
 
@@ -67,6 +77,20 @@ This implementation uses dynamic registration, a compatibility mechanism in curr
 
 Authorization codes expire after two minutes and can be exchanged once. Access tokens expire after 15 minutes. Refresh tokens expire after 30 days and rotate on use; replay revokes the entire authorization, including newly issued tokens. Valid authorization-code replay also revokes the authorization. Secrets are stored only as SHA-256 hashes. Token endpoints reject duplicate form parameters and apply database-backed rate limits. No WorkOS/provider token is copied into the MCP client.
 
+## Google Sheets database import
+
+`atlas_db_import_sheet` (agent API action `db_import_sheet`) imports a public Google Sheet into an editable database. Supply `database` and `sheet_link`; optional `tab` is a tab name or numeric gid, and `key_property` makes repeated imports update matching rows. Headers match existing property names without case sensitivity. Unknown columns are listed in `unknownColumns` and skipped; `create_properties: true` adds them with CSV type inference. Automatic/computed properties cannot be imported. OAuth connections need **write** scope, including previews.
+
+Each call processes up to 500 source rows. A page with more than 50 changed rows returns `dryRun`, `count`, `totalMatched`, `confirmation` and `expiresAt` without changing schema or rows. `dry_run: true` requests a preview for smaller pages too. Review it, then resend the same arguments with `confirmation` (omit `dry_run`, or set it false) within 15 minutes. Confirmations are single-use and bind the caller, sheet content, schema, batch and target state. Keep the original `batch_id` argument unchanged when confirming; after a page applies, use its returned `cursor` and `batchId` as `batch_id` for the next page. The cursor detects source changes between pages. Completed pages stay available for retry or batch undo.
+
+```json
+{"database":"<database ID>","sheet_link":"https://docs.google.com/spreadsheets/d/<sheet ID>/edit#gid=0","key_property":"Email","create_properties":false,"batch_id":"sheet-import-2026-10-09"}
+```
+
+There is no Google login or live sync. Share the sheet as **Anyone with the link → Viewer**, or publish it, and use its normal `https://docs.google.com/spreadsheets/d/<id>/…` link. Published `/d/e/…` aliases and shortened links are unsupported; use the normal sheet link or download a CSV. The server constructs the CSV export URL, allows only HTTPS redirects to `docs.google.com` and subdomains of `googleusercontent.com`, times out after 20 seconds, and reads at most 20 MB. Fetches share a persistent per-member budget of 20 requests per minute across UI and agent transports. Private, deleted, oversized and timed-out sheets report clear errors. Tab discovery uses the public HTML view; if Google omits its metadata, the UI explains the fallback to the linked/first tab. An agent can choose another tab by gid even without metadata.
+
+The explicit live smoke check is `cd hub && npm run test:databases:sheets-live`. It reads Google's public sample; normal tests mock all Google requests.
+
 ## Browser tools
 
 On a signed-in workspace page, Atlas detects the experimental WebMCP API and registers search, open, read and propose-edit tools. An edit tool displays the current and proposed Markdown; **Apply replacement** performs the write after review, while **Discard** leaves the document untouched. Search and reads use the signed-in human's current access. Workspace changes unregister the tools and discard pending proposals.
@@ -82,3 +106,15 @@ npx vitest run server/mcp.test.ts server/mcpIntegration.test.ts convex/mcpOAuth.
 ```
 
 The focused suite checks modern/legacy framing, header mismatch, discovery, origin rejection, body limits, cloud-tool filtering, scope, PKCE, resource/callback/client binding, code expiry and reuse, refresh rotation and replay, current membership, cross-user revocation, and browser proposal cleanup. The full HTTP test also checks folder/workspace isolation, live permission changes, edit conflicts, and revocation through the actual handler and engine. It uses synthetic credentials and isolated schemas in a local test database, without exercising a live account.
+
+Database row creation accepts `template: "Template name"` on `atlas_db_rows_add`.
+Omitting it applies the database default; `template: ""` creates a blank row.
+Supplied property values override template presets. `atlas_db_templates` lists
+available names/defaults/body page IDs, and `atlas_db_forms` lists forms and their
+questions. Both are read tools and enforce the database's current Docs access.
+Agents have no tool to publish a form; a person with edit access must turn its
+public link on in Atlas. Public forms live at `/api/forms/<link-token>`, start off,
+use rate limits and a honeypot, and stop accepting the old token when disabled or
+regenerated.
+
+Linked database views in documents use a `databaseView` rich block with `props.databaseId`, `props.viewId` and `props.config` (a JSON string of independent view settings). `atlas_doc_write` accepts these blocks; linking requires access to the source database and view. Exact blocks or the reversible `atlas-database-view` Markdown fence preserve the reference through reads, writes and exports. Reads resolve the database/view name and app link using the caller's current access; denied references show “No access”, without source rows. Embedded filters/sorts/visible properties never change the source view.

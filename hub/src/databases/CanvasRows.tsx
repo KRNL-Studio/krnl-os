@@ -1,0 +1,494 @@
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import { Cell } from './Cell';
+import { Link, useNavigate } from 'react-router';
+import { gridLabels, gridRelationChips, gridTextParts } from './gridLabels';
+import { type DatabaseRow, type Property, type Values } from '../../shared/databases';
+import type { Coordinate } from './clipboard';
+import type { Id } from '../../convex/_generated/dataModel';
+import { SubitemToggle, RowMenu } from './Subitems';
+
+type Props = {
+  databaseId?: Id<'databases'>;
+  collapsedItems: ReadonlySet<string>;
+  toggleItem: (id: string) => void;
+  cellPrefix: string;
+  scroll: RefObject<HTMLDivElement | null>;
+  rows: DatabaseRow[];
+  properties: Property[];
+  widths: number[];
+  frozen: number;
+  offset: number;
+  indexes: number[];
+  visibleColumns: number[];
+  end: Coordinate;
+  range: { top: number; bottom: number; left: number; right: number };
+  members: { id: string; name: string }[];
+  editable: boolean;
+  edit: (row: DatabaseRow, values: Values) => void;
+  open: (row: DatabaseRow) => void;
+  select: (next: Coordinate, extend: boolean) => void;
+  upload?: (row: DatabaseRow, property: Property, files: File[]) => void;
+};
+export function CanvasRows(props: Props) {
+  const { scroll, rows, properties, widths, frozen, range, end, offset, members } = props;
+  const canvas = useRef<HTMLCanvasElement>(null);
+  const activeElement = useRef<HTMLDivElement>(null);
+  const hovered = useRef<Coordinate | null>(null);
+  const repaint = useRef<(() => void) | null>(null);
+  const [size, setSize] = useState({ width: 0, height: 0, header: 38 });
+  const starts = useMemo(() => widths.map((_, i) => widths.slice(0, i).reduce((a, b) => a + b, 0)), [widths]);
+  const totalWidth = widths.reduce((a, b) => a + b, 0);
+  const labels = useMemo(() => gridLabels(members), [members]);
+  const navigate = useNavigate();
+  useEffect(() => {
+    const el = scroll.current;
+    if (!el) return;
+    const resize = () => {
+      const header = el.querySelector<HTMLElement>('.db-grid-header')?.clientHeight ?? 38;
+      const footer = el.querySelector<HTMLElement>('.db-grid-totals')?.clientHeight ?? 44;
+      setSize({ width: el.clientWidth, height: Math.max(44, el.clientHeight - header - footer), header });
+    };
+    const observer = new ResizeObserver(resize);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [scroll]);
+  useLayoutEffect(() => {
+    const el = scroll.current;
+    const surface = canvas.current;
+    if (!el || !surface) return;
+    const context = surface.getContext('2d')!;
+    const ratio = window.devicePixelRatio || 1;
+    surface.width = Math.round(size.width * ratio);
+    surface.height = Math.round(size.height * ratio);
+    const truncated = new Map<string, string>();
+    const rich = new Map<string, ReturnType<typeof gridTextParts>>();
+    let disposed = false;
+    const paint = () => {
+      if (!size.width) return;
+      const css = getComputedStyle(surface);
+      const gridCss = getComputedStyle(el);
+      const background = css.backgroundColor;
+      const foreground = css.color;
+      const primary = gridCss.getPropertyValue('--primary').trim();
+      const errorColor = gridCss.getPropertyValue('--destructive').trim() || '#c44';
+      const border = gridCss.borderTopColor;
+      const treeWidth = parseFloat(gridCss.getPropertyValue('--db-tree-control-width')) || 24;
+      context.setTransform(ratio, 0, 0, ratio, 0, 0);
+      context.clearRect(0, 0, size.width, size.height);
+      context.fillStyle = background;
+      context.fillRect(0, 0, size.width, size.height);
+      context.font = `13px ${css.fontFamily}`;
+      context.textBaseline = 'middle';
+      const first = Math.max(0, Math.floor(el.scrollTop / 44));
+      const last = Math.min(rows.length, Math.ceil((el.scrollTop + size.height) / 44));
+      const pinned = widths.slice(0, frozen).reduce((a, b) => a + b, 0);
+      // The interactive cell sits above the canvas; clip it at the same frozen edge.
+      if (activeElement.current)
+        activeElement.current.style.clipPath =
+          end.column < frozen ? '' : `inset(0 0 0 ${Math.max(0, pinned - starts[end.column] + el.scrollLeft)}px)`;
+      const draw = (i: number, fixed: boolean) => {
+        const x = starts[i] - (fixed ? 0 : el.scrollLeft);
+        const width = widths[i];
+        if (x + width <= (fixed ? 0 : pinned) || x >= size.width) return;
+        const p = properties[i];
+        for (let r = first; r < last; r++) {
+          const row = rows[r];
+          const y = r * 44 - el.scrollTop;
+          const selected = r >= range.top && r <= range.bottom && i >= range.left && i <= range.right;
+          const error = row.computedErrors?.[p.id];
+          context.save();
+          context.beginPath();
+          context.rect(
+            Math.max(x, fixed ? 0 : pinned),
+            y,
+            Math.max(0, x + width - Math.max(x, fixed ? 0 : pinned)),
+            44,
+          );
+          context.clip();
+          context.fillStyle = background;
+          context.fillRect(x, y, width, 44);
+          if (selected) {
+            context.fillStyle = `color-mix(in srgb, ${primary} 9%, ${background})`;
+            context.fillRect(x, y, width, 44);
+          }
+          context.strokeStyle = border;
+          context.lineWidth = 1;
+          context.strokeRect(x + 0.5, y + 0.5, width, 44);
+          const alpha = row.contextOnly ? 0.65 : 1;
+          context.globalAlpha = alpha;
+          context.fillStyle = foreground;
+          if (p.type === 'relation' && !error) {
+            const chips = gridRelationChips(row, p, width, (text) => context.measureText(text).width, props.editable);
+            for (const chip of chips) {
+              if (chip.kind === 'edit' && r !== end.row && r !== hovered.current?.row) continue;
+              if (chip.kind !== 'restricted') {
+                context.fillStyle = primary;
+                context.globalAlpha = 0.16 * alpha;
+                context.beginPath();
+                context.roundRect(x + chip.left, y + 9, chip.width, 26, 4);
+                context.fill();
+                context.globalAlpha = alpha;
+              }
+              context.fillStyle = chip.kind === 'restricted' ? foreground : primary;
+              context.fillText(chip.text, x + chip.left + 7, y + 22);
+            }
+          } else if (p.type === 'checkbox' && !error) {
+            context.strokeRect(x + 12, y + 15, 14, 14);
+            if (row.values[p.id] === true) context.fillText('✓', x + 13, y + 22);
+          } else {
+            const full = labels(row, p);
+            const indent = p.type === 'title' ? (row.ancestors?.length ?? 0) * 20 + treeWidth : 0;
+            const available = Math.max(0, width - (p.type === 'title' ? 66 : 24) - indent);
+            const key = `${i}:${width}:${indent}:${full}`;
+            let text = truncated.get(key);
+            if (text === undefined) {
+              text = full;
+              if (context.measureText(text).width > available) {
+                let lo = 0,
+                  hi = text.length;
+                while (lo < hi) {
+                  const middle = Math.ceil((lo + hi) / 2);
+                  if (context.measureText(text.slice(0, middle) + '…').width <= available) lo = middle;
+                  else hi = middle - 1;
+                }
+                text = text.slice(0, lo) + '…';
+              }
+              if (truncated.size > 4000) truncated.clear();
+              truncated.set(key, text);
+            }
+            const option = !error && p.settings?.options?.find((o) => o.id === row.values[p.id]);
+            if (option) {
+              context.fillStyle = option.color;
+              context.globalAlpha = 0.16 * alpha;
+              context.beginPath();
+              context.roundRect(x + 6, y + 9, Math.min(width - 12, context.measureText(text).width + 14), 26, 4);
+              context.fill();
+              context.globalAlpha = alpha;
+              context.fillStyle = foreground;
+            }
+            const values = row.values[p.id];
+            if (!error && p.type === 'multi_select' && Array.isArray(values)) {
+              let at = x + 6;
+              for (const id of values) {
+                const option = p.settings?.options?.find((o) => o.id === id);
+                const label = option?.name ?? id;
+                const chip = context.measureText(label).width + 14;
+                if (at + chip > x + width - 4) break;
+                context.fillStyle = option?.color ?? foreground;
+                context.globalAlpha = 0.16 * alpha;
+                context.beginPath();
+                context.roundRect(at, y + 9, chip, 26, 4);
+                context.fill();
+                context.globalAlpha = alpha;
+                context.fillStyle = foreground;
+                context.fillText(label, at + 7, y + 22);
+                at += chip + 4;
+              }
+            } else if (!error && p.type === 'text' && typeof values === 'string' && /[*_`[<]/.test(values)) {
+              let parts = rich.get(values);
+              if (!parts) {
+                parts = gridTextParts(values, members);
+                if (rich.size > 4000) rich.clear();
+                rich.set(values, parts);
+              }
+              let at = x + 10;
+              for (const part of parts) {
+                context.font = `${part.style === 'bold' ? '600 ' : part.style === 'italic' ? 'italic ' : ''}13px ${part.style === 'code' ? 'monospace' : css.fontFamily}`;
+                context.fillStyle = ['link', 'mention'].includes(part.style) ? primary : foreground;
+                const remaining = x + width - 12 - at;
+                if (remaining <= 0) break;
+                let value = part.text;
+                while (value && context.measureText(value).width > remaining) value = value.slice(0, -1);
+                if (value !== part.text) value = value.slice(0, -1) + '…';
+                context.fillText(value, at, y + 22);
+                at += context.measureText(value).width;
+                if (value !== part.text) break;
+              }
+              context.font = `13px ${css.fontFamily}`;
+            } else {
+              if (error) context.fillStyle = errorColor;
+              else if (['url', 'email', 'phone'].includes(p.type)) context.fillStyle = primary;
+              context.fillText(text, x + 10 + indent, y + 22);
+            }
+            if (p.type === 'title') {
+              context.globalAlpha = 1;
+              if (row.hasChildren)
+                context.fillText(props.collapsedItems.has(row._id) ? '▸' : '▾', x + 7 + indent - treeWidth / 2, y + 22);
+              if (r === end.row || r === hovered.current?.row) {
+                if (props.editable && props.databaseId) context.fillText('⋯', x + width - 50, y + 22);
+                context.fillText('↗', x + width - 26, y + 22);
+              }
+            }
+          }
+          context.restore();
+        }
+      };
+      for (let i = frozen; i < properties.length; i++) draw(i, false);
+      for (let i = 0; i < Math.min(frozen, properties.length); i++) draw(i, true);
+      surface.dataset.firstRow = String(offset + first);
+      surface.dataset.lastRow = String(offset + last);
+      surface.dataset.visibleRows = String(last - first);
+      surface.dataset.paintTop = String(el.scrollTop);
+    };
+    repaint.current = paint;
+    paint();
+    el.addEventListener('scroll', paint, { passive: true });
+    const theme = new MutationObserver(paint);
+    theme.observe(document.documentElement, { attributes: true, attributeFilter: ['class'] });
+    void document.fonts.ready.then(() => {
+      if (!disposed) paint();
+    });
+    return () => {
+      disposed = true;
+      el.removeEventListener('scroll', paint);
+      theme.disconnect();
+    };
+  }, [
+    scroll,
+    size,
+    rows,
+    properties,
+    widths,
+    starts,
+    frozen,
+    range,
+    end.column,
+    end.row,
+    labels,
+    offset,
+    members,
+    props.collapsedItems,
+    props.databaseId,
+    props.editable,
+  ]);
+  const hit = (event: React.PointerEvent | React.MouseEvent): Coordinate | null => {
+    const el = scroll.current!;
+    const rect = canvas.current!.getBoundingClientRect();
+    const x = event.clientX - rect.left;
+    const pinned = widths.slice(0, frozen).reduce((a, b) => a + b, 0);
+    const logicalX = x < pinned ? x : x + el.scrollLeft;
+    const column = starts.findIndex((start, i) => logicalX >= start && logicalX < start + widths[i]);
+    const row = Math.floor((event.clientY - rect.top + el.scrollTop) / 44);
+    return column >= 0 && row >= 0 && row < rows.length ? { row, column } : null;
+  };
+  const accessibleValue = (row: DatabaseRow, property: Property) => {
+    const relation = row.relations?.[property.id];
+    if (row.computedErrors?.[property.id] || property.type !== 'relation' || !relation) return labels(row, property);
+    return (
+      <>
+        {relation.rows.map((link) => (
+          <Link key={link.id} to={link.href} tabIndex={-1}>
+            {link.title}{' '}
+          </Link>
+        ))}
+        {!!relation.hidden && `${relation.hidden} restricted`}
+      </>
+    );
+  };
+  const active = rows[end.row];
+  const property = properties[end.column];
+  const activeCell = active && property && (
+    <div
+      ref={activeElement}
+      key={property.id}
+      role="gridcell"
+      id={`${props.cellPrefix}-${active._id}-${property.id}`}
+      aria-colindex={end.column + 1}
+      aria-selected="true"
+      aria-invalid={!!active.computedErrors?.[property.id]}
+      className="db-grid-cell db-selected"
+      data-cell={`${end.row}:${end.column}`}
+      onPointerDown={(event) => {
+        if (!event.currentTarget.contains(event.target as Node)) return;
+        if ((event.target as HTMLElement).closest('input, textarea, select, button, a, summary')) return;
+        canvas.current?.setPointerCapture(event.pointerId);
+        scroll.current?.focus({ preventScroll: true });
+        props.select({ ...end }, event.shiftKey);
+      }}
+      style={{
+        width: widths[end.column],
+        left: starts[end.column],
+        marginLeft: end.column < frozen ? starts[end.column] : undefined,
+        position: end.column < frozen ? 'sticky' : 'absolute',
+        pointerEvents: 'auto',
+        zIndex: 4,
+      }}
+    >
+      {property.type === 'title' && (
+        <SubitemToggle
+          row={active}
+          collapsed={props.collapsedItems.has(active._id)}
+          toggle={() => props.toggleItem(active._id)}
+        />
+      )}
+      <div className="min-w-0 flex-1" style={{ opacity: active.contextOnly ? 0.65 : 1 }}>
+        <Cell
+          key={`${active._id}:${property.id}`}
+          property={property}
+          value={active.values[property.id]}
+          relations={active.relations?.[property.id]}
+          error={active.computedErrors?.[property.id]}
+          editable={props.editable}
+          members={members}
+          commit={(value) => props.edit(active, { [property.id]: value })}
+          open={() => props.open(active)}
+          upload={props.upload ? (files) => props.upload!(active, property, files) : undefined}
+        />
+      </div>
+      {active.contextOnly && property.type === 'title' && <span className="sr-only"> (parent context)</span>}
+      {property.type === 'title' && props.editable && props.databaseId && (
+        <RowMenu key={active._id} databaseId={props.databaseId} row={active} />
+      )}
+    </div>
+  );
+  return (
+    <div style={{ height: Math.max(rows.length * 44, size.height), width: totalWidth, position: 'relative' }}>
+      <canvas
+        ref={canvas}
+        className="db-grid-canvas"
+        aria-hidden="true"
+        style={{
+          width: size.width,
+          height: size.height,
+          position: 'sticky',
+          top: size.header,
+          left: 0,
+          display: 'block',
+        }}
+        onPointerDown={(event) => {
+          const next = hit(event);
+          if (!next) return;
+          event.currentTarget.setPointerCapture(event.pointerId);
+          scroll.current?.focus({ preventScroll: true });
+          props.select(next, event.shiftKey);
+          const p = properties[next.column];
+          const rect = canvas.current!.getBoundingClientRect();
+          const x = starts[next.column] - (next.column < frozen ? 0 : scroll.current!.scrollLeft);
+          const localX = event.clientX - rect.left - x;
+          const row = rows[next.row];
+          const treeWidth =
+            parseFloat(getComputedStyle(scroll.current!).getPropertyValue('--db-tree-control-width')) || 24;
+          if (p.type === 'relation' && !event.shiftKey) {
+            const context = canvas.current!.getContext('2d')!;
+            const chips = gridRelationChips(
+              rows[next.row],
+              p,
+              widths[next.column],
+              (text) => context.measureText(text).width,
+              props.editable,
+            );
+            const at = event.clientX - rect.left - x;
+            const chip = chips.find((chip) => at >= chip.left && at < chip.left + chip.width);
+            if (chip?.href) navigate(chip.href);
+            else if (chip && ['edit', 'more'].includes(chip.kind))
+              requestAnimationFrame(() =>
+                scroll.current
+                  ?.querySelector<HTMLElement>(`[data-cell="${next.row}:${next.column}"] button[aria-label]`)
+                  ?.click(),
+              );
+          } else if (
+            p.type === 'title' &&
+            row.hasChildren &&
+            localX >= 10 + (row.ancestors?.length ?? 0) * 20 &&
+            localX < 10 + treeWidth + (row.ancestors?.length ?? 0) * 20
+          )
+            props.toggleItem(row._id);
+          else if (p.type === 'title' && localX > widths[next.column] - 32) props.open(row);
+          else if (p.type === 'title' && localX > widths[next.column] - 60 && props.editable && props.databaseId)
+            requestAnimationFrame(() => {
+              scroll.current?.querySelector<HTMLButtonElement>('[data-row-actions]')?.click();
+              requestAnimationFrame(() =>
+                document.querySelector<HTMLElement>('[data-slot="dropdown-menu-content"] [role="menuitem"]')?.focus(),
+              );
+            });
+          else if (p.type === 'checkbox' && props.editable && !event.shiftKey)
+            props.edit(rows[next.row], { [p.id]: rows[next.row].values[p.id] !== true });
+        }}
+        onPointerMove={(event) => {
+          const nextHover = hit(event);
+          event.currentTarget.title = nextHover ? labels(rows[nextHover.row], properties[nextHover.column]) : '';
+          if (hovered.current?.row !== nextHover?.row) {
+            hovered.current = nextHover;
+            repaint.current?.();
+          }
+          if (event.buttons === 1) {
+            const next = hit(event);
+            if (next) props.select(next, true);
+          }
+        }}
+        onPointerLeave={(event) => {
+          event.currentTarget.title = '';
+          hovered.current = null;
+          repaint.current?.();
+        }}
+        onDoubleClick={(event) => {
+          const next = hit(event);
+          if (!next) return;
+          if (properties[next.column].type === 'title') props.open(rows[next.row]);
+          else
+            scroll.current
+              ?.querySelector<HTMLElement>(
+                `[data-cell="${next.row}:${next.column}"] .db-cell-edit, [data-cell="${next.row}:${next.column}"] button[aria-label]`,
+              )
+              ?.click();
+        }}
+      />
+      {props.indexes.map((r) =>
+        r === end.row && active && property ? (
+          <div
+            key={active._id}
+            role="row"
+            aria-rowindex={offset + r + 2}
+            aria-level={(active.ancestors?.length ?? 0) + 1}
+            aria-expanded={active.hasChildren ? !props.collapsedItems.has(active._id) : undefined}
+            style={{ position: 'absolute', top: r * 44, width: totalWidth, height: 44, pointerEvents: 'none' }}
+          >
+            {[...new Set([...props.visibleColumns, end.column])]
+              .sort((a, b) => a - b)
+              .map((i) =>
+                i === end.column ? (
+                  activeCell
+                ) : (
+                  <span
+                    className="sr-only"
+                    id={`${props.cellPrefix}-${active._id}-${properties[i].id}`}
+                    role="gridcell"
+                    aria-colindex={i + 1}
+                    aria-selected={r >= range.top && r <= range.bottom && i >= range.left && i <= range.right}
+                    aria-invalid={!!active.computedErrors?.[properties[i].id]}
+                    key={properties[i].id}
+                  >
+                    {accessibleValue(active, properties[i])}
+                    {active.contextOnly && i === 0 && <span> (parent context)</span>}
+                  </span>
+                ),
+              )}
+          </div>
+        ) : (
+          <div
+            className="db-grid-row sr-only"
+            role="row"
+            aria-rowindex={offset + r + 2}
+            aria-level={(rows[r].ancestors?.length ?? 0) + 1}
+            aria-expanded={rows[r].hasChildren ? !props.collapsedItems.has(rows[r]._id) : undefined}
+            key={rows[r]._id}
+          >
+            {props.visibleColumns.map((i) => (
+              <span
+                id={`${props.cellPrefix}-${rows[r]._id}-${properties[i].id}`}
+                role="gridcell"
+                aria-colindex={i + 1}
+                aria-selected={r >= range.top && r <= range.bottom && i >= range.left && i <= range.right}
+                aria-invalid={!!rows[r].computedErrors?.[properties[i].id]}
+                key={properties[i].id}
+              >
+                {accessibleValue(rows[r], properties[i])}
+                {rows[r].contextOnly && i === 0 && <span> (parent context)</span>}
+              </span>
+            ))}
+          </div>
+        ),
+      )}
+    </div>
+  );
+}

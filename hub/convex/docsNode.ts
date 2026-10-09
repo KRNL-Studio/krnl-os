@@ -37,7 +37,8 @@ export const readDocument = internalAction({
       a,
     );
     const { content: _content, ...result } = raw;
-    return result;
+    const reference = await ctx.runMutation(internal.databaseLinked.describe, { ...a, blocks: result.blocks });
+    return { ...result, ...reference, doc: { ...result.doc, ...reference } };
   },
 });
 export const writeDocument = internalAction({

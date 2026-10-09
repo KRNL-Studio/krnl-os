@@ -624,11 +624,26 @@ function knowledgeRecord(args: unknown): Args {
 }
 
 const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise<unknown>> = {
+  async db_list(ctx, me, a) {
+    const { databaseAction } = await import('./databaseAgent');
+    const project = await projectFor(ctx, me, knowledgeText(a, 'project', 200));
+    return databaseAction(ctx, me, 'db_list', { ...a, projectId: project?._id });
+  },
+  async db_create(ctx, me, a) {
+    const { databaseAction } = await import('./databaseAgent');
+    const project = await projectFor(ctx, me, knowledgeText(a, 'project', 200));
+    const folder = await folderFor(access(ctx, me), project, knowledgeText(a, 'folder', 200));
+    return databaseAction(ctx, me, 'db_create', { ...a, projectId: project?._id, folderId: folder?._id });
+  },
+  ...Object.fromEntries(['db_templates', 'db_forms', 'db_schema', 'db_query', 'db_rows_add', 'db_rows_update', 'db_row_page', 'db_property_add'].map((action) => [action, async (ctx: Ctx, me: Doc<'members'>, a: Args) => {
+    const { databaseAction } = await import('./databaseAgent');
+    return databaseAction(ctx, me, action, a);
+  }])),
   async knowledge_search(ctx, me, a) {
     const { searchFor } = await import('./knowledge');
     const project = await projectFor(ctx, me, knowledgeText(a, 'project', 200));
     const result = await searchFor(ctx, me, { workspaceId: me.workspaceId, projectId: project?._id,
-      q: knowledgeText(a, 'query', 500, true)!, type: knowledgeEnum(a, 'type', ['doc', 'message', 'issue', 'board']),
+      q: knowledgeText(a, 'query', 500, true)!, type: knowledgeEnum(a, 'type', ['doc', 'message', 'issue', 'board', 'row']),
       paginationOpts: knowledgePagination(a) });
     const origin = knowledgeOrigin();
     // One compact entry per hit: its url and revision are the citation.
@@ -1509,17 +1524,21 @@ export async function feedMessages(ctx: QueryCtx, me: Doc<'members'>, a: { proje
   return (await ACTIONS.messages(ctx as unknown as Ctx, me, { project: a.project, since: String(a.since), limit: a.limit, max_text: a.maxText })) as Awaited<ReturnType<typeof messageOut>>[];
 }
 
-export const READ_ACTIONS = new Set(['messages', 'thread', 'issues', 'issue', 'projects', 'members', 'docs', 'doc_read', 'history_search', 'history_session', 'runs', 'boards', 'board_read', 'folders', 'knowledge_search', 'knowledge_fetch', 'docs_page', 'doc_details', 'doc_revisions', 'file_read']);
+export const READ_ACTIONS = new Set(['messages', 'thread', 'issues', 'issue', 'projects', 'members', 'docs', 'doc_read', 'history_search', 'history_session', 'runs', 'boards', 'board_read', 'folders', 'knowledge_search', 'knowledge_fetch', 'docs_page', 'doc_details', 'doc_revisions', 'file_read', 'db_list', 'db_templates', 'db_forms', 'db_schema', 'db_query', 'db_row_page']);
 
 // Remote OAuth calls carry the current human's grants. They never create a device/agent,
 // access private history, drive a runner, or obtain human review authority from MCP.
-const REMOTE_READ_ACTIONS = new Set(['knowledge_search', 'knowledge_fetch', 'docs_page', 'docs', 'doc_details', 'doc_revisions', 'file_read', 'projects', 'folders', 'issues', 'issue', 'boards', 'board_read']);
-const REMOTE_WRITE_ACTIONS = new Set(['doc_metadata', 'doc_move']);
-async function remoteMember(ctx: QueryCtx | MutationCtx, tokenHash: string, action: string, args: Args, edit: boolean) {
+export function databasePageWrite(action: string, args: unknown) {
+  return action === 'db_row_page' && !!args && typeof args === 'object' && ('markdown' in args || 'blocks' in args);
+}
+const REMOTE_READ_ACTIONS = new Set(['knowledge_search', 'knowledge_fetch', 'docs_page', 'docs', 'doc_details', 'doc_revisions', 'file_read', 'projects', 'folders', 'issues', 'issue', 'boards', 'board_read', 'db_list', 'db_templates', 'db_forms', 'db_schema', 'db_query', 'db_row_page']);
+const REMOTE_WRITE_ACTIONS = new Set(['doc_metadata', 'doc_move', 'db_create', 'db_property_add', 'db_rows_add', 'db_rows_update', 'db_row_page', 'db_import_sheet']);
+export async function remoteMember(ctx: QueryCtx | MutationCtx, tokenHash: string, action: string, args: Args, edit: boolean) {
   const { principalFor } = await import('./mcpOAuth');
   const principal = await principalFor(ctx, tokenHash);
   if (!principal) fail('unauthorized', 'OAuth access token is invalid or expired');
   if (args.workspaceId !== undefined && args.workspaceId !== principal.workspaceId) fail('forbidden', 'This OAuth token belongs to another workspace');
+  if (!edit && databasePageWrite(action, args)) fail('forbidden', 'Page writes require the write path');
   if (!(edit ? REMOTE_WRITE_ACTIONS : REMOTE_READ_ACTIONS).has(action)) fail('forbidden', 'This operation is unavailable through remote MCP');
   if (edit && principal.scope !== 'write') fail('forbidden', 'OAuth write scope is required');
   if (action === 'doc_metadata' && args.status === 'approved') fail('forbidden', 'A person must approve knowledge in Atlas');
@@ -1544,7 +1563,7 @@ export const remoteCall = internalMutation({
 
 /** The body of `read`: null when the agent has not called before (then `call` creates it). */
 export async function handleRead(ctx: QueryCtx, { tokenHash, agent, action, args }: CallArgs) {
-  if (!READ_ACTIONS.has(action)) fail('bad_request', `"${action}" is not a read`);
+  if (!READ_ACTIONS.has(action) || databasePageWrite(action, args)) fail('bad_request', `"${action}" is not a read`);
   const caller = await callerFor(ctx, tokenHash, agent);
   const { me } = caller;
   if (!me) return { needsMember: true as const };

@@ -1,0 +1,302 @@
+import {
+  automatic,
+  computed,
+  resultType,
+  rollupOperations,
+  filterOps,
+  propertyTypes,
+  type CellValue,
+  type Filter,
+  type Property,
+  type Values,
+  type ViewConfig,
+} from '../../shared/databases';
+import { parseFormula, formulaDependencies } from '../../shared/databaseFormula';
+import { fail } from './access';
+
+const key = /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/;
+export function validateProperties(properties: Property[]) {
+  if (
+    !Array.isArray(properties) ||
+    properties.length > 100 ||
+    properties.filter((p) => p.type === 'title').length !== 1
+  )
+    fail('bad_request', 'Use one title property and at most 100 properties');
+  const ids = new Set<string>();
+  const names = new Set<string>();
+  for (const p of properties) {
+    if (
+      !key.test(p.id) ||
+      ids.has(p.id) ||
+      !p.name.trim() ||
+      p.name.length > 100 ||
+      names.has(p.name.toLowerCase()) ||
+      !propertyTypes.includes(p.type)
+    )
+      fail('bad_request', 'Invalid or duplicate property');
+    ids.add(p.id);
+    names.add(p.name.toLowerCase());
+    const s = p.settings;
+    if (p.type === 'formula') {
+      if (!s?.formula || !['number', 'text', 'date', 'checkbox'].includes(s.formula.resultType))
+        fail('bad_request', 'Choose a formula result type');
+      try {
+        const dependencies = formulaDependencies(parseFormula(s.formula.expression));
+        if (
+          dependencies.properties.some(
+            (name) => !properties.some((q) => q.name === name || q.id === s.formula?.bindings?.[name]),
+          )
+        )
+          fail('bad_request', 'Formula refers to an unknown property');
+      } catch (e) {
+        fail('bad_request', e instanceof Error ? e.message : 'Invalid formula');
+      }
+    }
+    if (
+      p.type === 'rollup' &&
+      (!s?.rollup ||
+        !rollupOperations.includes(s.rollup.operation) ||
+        !properties.some((q) => q.id === s.rollup?.relationId && q.type === 'relation'))
+    )
+      fail('bad_request', 'Choose a relation and rollup operation');
+    if (p.type === 'relation' && (!s?.relation || typeof s.relation.databaseId !== 'string'))
+      fail('bad_request', 'Choose a relation database');
+    if (s?.format && !['plain', 'comma', 'currency', 'percent'].includes(s.format))
+      fail('bad_request', 'Invalid number format');
+    if (s?.currency && !['₹', '$'].includes(s.currency)) fail('bad_request', 'Invalid currency');
+    if (
+      (s?.min != null && !Number.isFinite(s.min)) ||
+      (s?.max != null && !Number.isFinite(s.max)) ||
+      (s?.min != null && s.max != null && s.min > s.max)
+    )
+      fail('bad_request', 'Invalid number bounds');
+    if (s?.prefix && s.prefix.length > 30) fail('bad_request', 'ID prefix is too long');
+    if (s?.options) {
+      if (
+        !Array.isArray(s.options) ||
+        s.options.length > 200 ||
+        new Set(s.options.map((o) => o.id)).size !== s.options.length
+      )
+        fail('bad_request', 'Invalid options');
+      for (const o of s.options)
+        if (
+          !key.test(o.id) ||
+          !o.name.trim() ||
+          o.name.length > 100 ||
+          !/^(#[0-9a-fA-F]{6}|gray|red|orange|yellow|green|blue|purple|pink)$/.test(o.color) ||
+          (o.group && !['todo', 'in_progress', 'done'].includes(o.group))
+        )
+          fail('bad_request', 'Invalid option');
+    }
+  }
+}
+
+export function validateCell(p: Property, value: unknown): CellValue {
+  if (computed(p.type)) return validateCell({ ...p, type: resultType(p) }, value);
+  if (value === null) {
+    if (p.type === 'title') fail('bad_request', 'Title is required');
+    return null;
+  }
+  if (p.type === 'number') {
+    if (
+      typeof value !== 'number' ||
+      !Number.isFinite(value) ||
+      (p.settings?.min != null && value < p.settings.min) ||
+      (p.settings?.max != null && value > p.settings.max)
+    )
+      fail('bad_request', `${p.name} needs a number within its bounds`);
+    return value === 0 ? 0 : value;
+  } else if (p.type === 'checkbox') {
+    if (typeof value !== 'boolean') fail('bad_request', `${p.name} needs yes or no`);
+  } else if (p.type === 'date') {
+    const d = value as { start?: string; end?: string; timeZone?: string };
+    if (
+      !d ||
+      typeof d !== 'object' ||
+      Array.isArray(d) ||
+      Object.keys(d).some((k) => !['start', 'end', 'timeZone'].includes(k)) ||
+      !validDate(d.start) ||
+      (d.end !== undefined && (!validDate(d.end) || Date.parse(d.end) < Date.parse(d.start!)))
+    )
+      fail('bad_request', `${p.name} needs a valid date or range`);
+    if (d.timeZone) {
+      try {
+        new Intl.DateTimeFormat('en', { timeZone: d.timeZone });
+      } catch {
+        fail('bad_request', 'Invalid time zone');
+      }
+    }
+  } else if (['multi_select', 'person', 'files', 'relation'].includes(p.type)) {
+    if (
+      !Array.isArray(value) ||
+      value.length > 200 ||
+      value.some((v) => typeof v !== 'string' || v.length > 200) ||
+      new Set(value).size !== value.length
+    )
+      fail('bad_request', `${p.name} needs a list`);
+    if (p.type === 'multi_select' && value.some((v) => !p.settings?.options?.some((o) => o.id === v)))
+      fail('bad_request', 'Unknown option');
+  } else {
+    if (
+      typeof value !== 'string' ||
+      value.length > (p.type === 'text' ? 100_000 : 2000) ||
+      (p.type === 'title' && !value.trim())
+    )
+      fail('bad_request', `${p.name} needs text`);
+    if (['select', 'status'].includes(p.type) && !p.settings?.options?.some((o) => o.id === value))
+      fail('bad_request', 'Unknown option');
+    if (p.type === 'email' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)) fail('bad_request', 'Invalid email');
+    if (p.type === 'phone' && !/^\+?[0-9() .-]{5,30}$/.test(value)) fail('bad_request', 'Invalid phone');
+    if (p.type === 'url') {
+      try {
+        if (!['https:', 'http:'].includes(new URL(value).protocol)) throw new Error();
+      } catch {
+        fail('bad_request', 'Use an http or https URL');
+      }
+    }
+  }
+  return value as CellValue;
+}
+function validDate(s?: string) {
+  return (
+    typeof s === 'string' &&
+    /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})?)?$/.test(s) &&
+    Number.isFinite(Date.parse(s)) &&
+    new Date(`${s.slice(0, 10)}T00:00:00Z`).toISOString().slice(0, 10) === s.slice(0, 10)
+  );
+}
+
+export function validateValues(properties: Property[], values: Values) {
+  if (!values || typeof values !== 'object' || Array.isArray(values)) fail('bad_request', 'Invalid values');
+  const out: Values = {};
+  for (const [id, value] of Object.entries(values)) {
+    const p = properties.find((p) => p.id === id);
+    if (!p || automatic(p.type)) fail('bad_request', 'Unknown or automatic property');
+    out[id] = validateCell(p, value);
+  }
+  return out;
+}
+export function searchText(properties: Property[], values: Values) {
+  return properties
+    .filter((p) => ['title', 'text', 'email', 'url', 'phone'].includes(p.type))
+    .map((p) => values[p.id] ?? '')
+    .join(' ')
+    .slice(0, 100_000);
+}
+
+export function validateConfig(properties: Property[], config: ViewConfig) {
+  const property = (id: string) => {
+    const p = properties.find((p) => p.id === id);
+    if (!p) fail('bad_request', 'Unknown view property');
+    return p;
+  };
+  let nodes = 0;
+  function filter(f: Filter, depth = 0) {
+    if (++nodes > 100 || depth > 8 || !f || typeof f !== 'object') fail('bad_request', 'Filter is too complex');
+    if (f.op === 'and' || f.op === 'or') {
+      if (!Array.isArray(f.filters)) fail('bad_request', 'Invalid filter group');
+      f.filters.forEach((x) => filter(x, depth + 1));
+    } else {
+      const leaf = f as Exclude<Filter, { filters: Filter[] }>;
+      const p = property(leaf.propertyId);
+      if (!filterOps.includes(leaf.op)) fail('bad_request', 'Unknown filter operator');
+      if (!['empty', 'not_empty'].includes(leaf.op)) {
+        if (leaf.value === undefined) fail('bad_request', 'Missing filter value');
+        if (['contains', 'not_contains'].includes(leaf.op)) {
+          if (
+            ![
+              'title',
+              'text',
+              'url',
+              'email',
+              'phone',
+              'unique_id',
+              'multi_select',
+              'person',
+              'files',
+              'relation',
+            ].includes(p.type) ||
+            typeof leaf.value !== 'string'
+          )
+            fail('bad_request', 'Invalid contains filter');
+        } else if (automatic(p.type) && !computed(p.type)) {
+          if (
+            ['created_time', 'edited_time'].includes(p.type)
+              ? typeof leaf.value !== 'number'
+              : typeof leaf.value !== 'string'
+          )
+            fail('bad_request', 'Invalid automatic filter');
+        } else validateCell(p, leaf.value);
+      }
+    }
+  }
+  if (config.filters) filter(config.filters);
+  if (config.sorts && (!Array.isArray(config.sorts) || config.sorts.length > 10))
+    fail('bad_request', 'Use at most 10 sorts');
+  for (const s of config.sorts ?? []) {
+    property(s.propertyId);
+    if (!['asc', 'desc'].includes(s.direction)) fail('bad_request', 'Invalid sort');
+  }
+  if (config.groupBy) property(config.groupBy);
+  if (config.visibleProperties) {
+    if (new Set(config.visibleProperties).size !== config.visibleProperties.length)
+      fail('bad_request', 'Duplicate visible property');
+    config.visibleProperties.forEach(property);
+  }
+  for (const [id, width] of Object.entries(config.widths ?? {})) {
+    property(id);
+    if (!Number.isFinite(width) || width < 60 || width > 1000) fail('bad_request', 'Invalid column width');
+  }
+  if (
+    config.frozen != null &&
+    (!Number.isInteger(config.frozen) || config.frozen < 0 || config.frozen > properties.length)
+  )
+    fail('bad_request', 'Invalid frozen columns');
+  for (const [id, op] of Object.entries(config.totals ?? {})) {
+    const p = property(id);
+    if (!['count', 'sum', 'average', 'min', 'max'].includes(op) || (op !== 'count' && resultType(p) !== 'number'))
+      fail('bad_request', 'Invalid total');
+  }
+  for (const id of [config.settings?.swimlane, config.settings?.dateProperty, config.settings?.endDateProperty, config.settings?.coverProperty])
+    if (id) property(id);
+  for (const id of [config.settings?.dateProperty, config.settings?.endDateProperty])
+    if (id && property(id).type !== 'date') fail('bad_request', 'Choose a date property');
+  if (config.settings?.dateProperty && config.settings.dateProperty === config.settings.endDateProperty)
+    fail('bad_request', 'Choose different start and end properties');
+  if (config.settings?.timelineZoom && !['day', 'week', 'month', 'quarter'].includes(config.settings.timelineZoom))
+    fail('bad_request', 'Invalid timeline zoom');
+  if (config.settings?.timelineTable !== undefined && typeof config.settings.timelineTable !== 'boolean')
+    fail('bad_request', 'Invalid timeline table');
+}
+
+export function cleanConfig(properties: Property[], config: ViewConfig): ViewConfig {
+  const ids = new Set(properties.map((p) => p.id));
+  const filter = (f: Filter): Filter | undefined => {
+    if (f.op === 'and' || f.op === 'or')
+      return { ...f, filters: f.filters.map(filter).filter((v): v is Filter => !!v) };
+    try {
+      validateConfig(properties, { filters: f });
+      return f;
+    } catch {
+      return undefined;
+    }
+  };
+  const settings = { ...config.settings };
+  for (const k of ['swimlane', 'dateProperty', 'endDateProperty', 'coverProperty'] as const)
+    if (settings[k] && (!ids.has(settings[k]!) || (['dateProperty', 'endDateProperty'].includes(k) && properties.find((p) => p.id === settings[k])?.type !== 'date'))) delete settings[k];
+  return {
+    ...config,
+    filters: config.filters ? filter(config.filters) : undefined,
+    sorts: config.sorts?.filter((s) => ids.has(s.propertyId)),
+    groupBy: config.groupBy && ids.has(config.groupBy) ? config.groupBy : undefined,
+    visibleProperties: config.visibleProperties?.filter((id) => ids.has(id)),
+    widths: Object.fromEntries(Object.entries(config.widths ?? {}).filter(([id]) => ids.has(id))),
+    totals: Object.fromEntries(
+      Object.entries(config.totals ?? {}).filter(
+        ([id, op]) => ids.has(id) && (op === 'count' || resultType(properties.find((p) => p.id === id)!) === 'number'),
+      ),
+    ),
+    settings,
+    frozen: config.frozen === undefined ? undefined : Math.min(config.frozen, properties.length),
+  };
+}

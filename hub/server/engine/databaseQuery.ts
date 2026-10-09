@@ -1,0 +1,217 @@
+import { createHash } from 'node:crypto';
+import { Params, tsQuery, databaseSearchExpr } from './sql';
+import { validateConfig } from '../../convex/lib/databaseValues';
+import { fail } from '../../convex/lib/access';
+import { stableSerialize, resultType, type Filter, type Property, type ViewRequest } from '../../shared/databases';
+
+export function compileDatabaseView(
+  databaseId: string,
+  properties: Property[],
+  request: ViewRequest,
+  documents: string,
+) {
+  validateConfig(properties, request);
+  properties = properties.map((p) => ({ ...p, type: resultType(p) }));
+  const p = new Params();
+  let filtered = false;
+  let sorting = false;
+  const metadataIds = [
+    ...new Set([...(request.groupBy ? [request.groupBy] : []), ...Object.keys(request.totals ?? {})]),
+  ];
+  const metadataColumns = new Map(metadataIds.map((id, i) => [id, `cell_${i}`]));
+  const path = (id: string) =>
+    filtered && !sorting
+      ? metadataColumns.get(id)!
+      : `(${filtered && sorting && request.nested ? 'root_doc' : 'doc'} #> array['values', ${p.add(id)}::text])`;
+  const expression = (id: string) => {
+    const prop = properties.find((v) => v.id === id)!;
+    const value = `nullif(${path(id)}, 'null'::jsonb)`;
+    return prop.type === 'date' ? `(${value})->'start'` : value;
+  };
+  const empty = (e: string) => `(${e} is null or ${e} = 'null'::jsonb or ${e} = '""'::jsonb or ${e} = '[]'::jsonb)`;
+  const predicate = (f: Filter): string => {
+    if (f.op === 'and' || f.op === 'or')
+      return f.filters.length
+        ? `(${f.filters.map(predicate).join(f.op === 'and' ? ' and ' : ' or ')})`
+        : f.op === 'and'
+          ? 'true'
+          : 'false';
+    const leaf = f as Exclude<Filter, { filters: Filter[] }>;
+    const e = expression(leaf.propertyId);
+    if (leaf.op === 'empty') return empty(e);
+    if (leaf.op === 'not_empty') return `not ${empty(e)}`;
+    if (leaf.op === 'contains' || leaf.op === 'not_contains') {
+      const prop = properties.find((v) => v.id === leaf.propertyId)!;
+      const expr = ['multi_select', 'person', 'files', 'relation'].includes(prop.type)
+        ? `coalesce(${e} @> ${p.add(JSON.stringify([leaf.value]))}::text::jsonb, false)`
+        : `coalesce(position(lower(${p.add(leaf.value)}::text) in lower(${e} #>> '{}')) > 0, false)`;
+      return leaf.op === 'contains' ? expr : `not (${expr})`;
+    }
+    const ops = {
+      equals: 'is not distinct from',
+      not_equals: 'is distinct from',
+      gt: '>',
+      gte: '>=',
+      lt: '<',
+      lte: '<=',
+    };
+    const value =
+      properties.find((v) => v.id === leaf.propertyId)?.type === 'date' &&
+      leaf.value &&
+      typeof leaf.value === 'object' &&
+      !Array.isArray(leaf.value)
+        ? leaf.value.start
+        : leaf.value;
+    return `${e} ${ops[leaf.op]} ${p.add(value === null ? null : JSON.stringify(value))}::text::jsonb`;
+  };
+  const search = request.search && tsQuery(request.search);
+  // The scoped vector already enforces database membership. A redundant scalar
+  // scope predicate can make the planner scan the order index and rebuild every
+  // matching row's vector instead of using the existing scoped GIN index.
+  const where = [
+    `tbl = 'databaseRows'`,
+    ...(!search ? [`doc->>'databaseId' = ${p.add(databaseId)}`] : []),
+    `doc->'archived' = 'false'::jsonb`,
+  ];
+  if (request.filters) where.push(predicate(request.filters));
+  if (request.dateRange) {
+    const range = request.dateRange;
+    if (
+      !properties.some((prop) => prop.id === range.propertyId && prop.type === 'date') ||
+      (range.endPropertyId !== undefined &&
+        !properties.some((prop) => prop.id === range.endPropertyId && prop.type === 'date')) ||
+      !/^\d{4}-\d{2}-\d{2}$/.test(range.start) ||
+      !/^\d{4}-\d{2}-\d{2}$/.test(range.end) ||
+      range.start > range.end
+    )
+      fail('bad_request', 'Invalid calendar range');
+    const value = path(range.propertyId);
+    const end = range.endPropertyId ? `${path(range.endPropertyId)}->>'start'` : `${value}->>'end'`;
+    where.push(
+      `left(${value}->>'start', 10) <= ${p.add(range.end)}::text and left(coalesce(${end}, ${value}->>'start'), 10) >= ${p.add(range.start)}::text`,
+    );
+  }
+  if (search)
+    where.push(
+      `${databaseSearchExpr()} @@ (to_tsquery('simple', ${p.add(search)}) && ${p.add(`'~database:${databaseId.replace(/'/g, "''")}'`)}::tsquery)`,
+    );
+  filtered = true;
+  sorting = true;
+  const sorts = (request.sorts ?? []).map((s) => {
+    const property = properties.find((prop) => prop.id === s.propertyId)!;
+    const type = ['number', 'created_time', 'edited_time'].includes(property.type)
+      ? 'double precision'
+      : property.type === 'checkbox'
+        ? 'boolean'
+        : ['person', 'multi_select', 'files', 'relation'].includes(property.type)
+          ? 'jsonb'
+          : 'text';
+    const e =
+      type === 'jsonb'
+        ? expression(s.propertyId)
+        : type === 'text'
+          ? property.type === 'date'
+            ? `(${path(s.propertyId)}->>'start') collate "C"`
+            : `(${path(s.propertyId)} #>> '{}') collate "C"`
+          : `(${path(s.propertyId)} #>> '{}')::${type}`;
+    return { e, direction: s.direction, type };
+  });
+  if (request.nested)
+    sorts.push({
+      e: "case when doc->'hierarchyOrder' is null then array[(doc->>'order')::double precision] else translate((doc->'hierarchyOrder')::text, '[]', '{}')::double precision[] end",
+      direction: 'asc',
+      type: 'double precision[]',
+    });
+  if (!sorts.length) sorts.push({ e: "(doc->>'order')::double precision", direction: 'asc', type: 'double precision' });
+  sorts.push({ e: 'id collate "C"', direction: 'asc', type: 'text' });
+  const sortColumns = sorts.map((s, i) => ({
+    raw: s.e,
+    alias: `sort_${i}`,
+  }));
+  sorts.forEach((s, i) => {
+    s.e = sortColumns[i].alias;
+  });
+  const fingerprint = createHash('sha256')
+    .update(
+      stableSerialize({
+        databaseId,
+        filters: request.filters,
+        sorts: request.sorts,
+        search: request.search,
+        dateRange: request.dateRange,
+        nested: request.nested,
+      }),
+    )
+    .digest('hex')
+    .slice(0, 20);
+  let after = 'true';
+  if (request.cursor) {
+    try {
+      const cursor = JSON.parse(Buffer.from(request.cursor, 'base64url').toString()) as {
+        fingerprint: string;
+        keys: unknown[];
+      };
+      if (cursor.fingerprint !== fingerprint || cursor.keys.length !== sorts.length) throw new Error();
+      const keys = cursor.keys.map((v, i) =>
+        sorts[i].type === 'jsonb'
+          ? `${p.add(v === null ? null : JSON.stringify(v))}::text::jsonb`
+          : `${p.add(v)}::${sorts[i].type}${sorts[i].type === 'text' ? ' collate "C"' : ''}`,
+      );
+      after = `(${sorts
+        .map((s, i) => {
+          const equal = sorts.slice(0, i).map((prev, j) => `${prev.e} is not distinct from ${keys[j]}`);
+          const comparison =
+            cursor.keys[i] === null ? `${s.e} is not null` : `(${s.e} ${s.direction === 'asc' ? '>' : '<'} ${keys[i]})`;
+          return `(${[...equal, comparison].join(' and ')})`;
+        })
+        .join(' or ')})`;
+    } catch {
+      fail('bad_request', 'Invalid view cursor');
+    }
+  }
+  if (request.rowIds) {
+    if (
+      !Array.isArray(request.rowIds) ||
+      request.rowIds.length > 500 ||
+      request.rowIds.some((id) => typeof id !== 'string' || !/^[a-z0-9]{31,37}$/.test(id))
+    )
+      fail('bad_request', 'Invalid changed rows');
+    after = `id = any(${p.add(request.rowIds)}::text[])`;
+  }
+  const limit = request.limit ?? 100;
+  if (!Number.isInteger(limit) || limit < 1 || limit > 500) fail('bad_request', 'Page size must be 1–500');
+  sorting = false;
+  const totals = Object.entries(request.totals ?? {}).map(([id, op]) => {
+    const e = path(id);
+    const aggregate =
+      op === 'count'
+        ? `count(*) filter (where not ${empty(e)})`
+        : `${op === 'average' ? 'avg' : op}((${e} #>> '{}')::double precision)`;
+    return `${p.add(id)}::text, ${aggregate}`;
+  });
+  const group = request.groupBy ? path(request.groupBy) : null;
+  const projected = metadataIds.map(
+    (id) => `(doc #> array['values', ${p.add(id)}::text]) as ${metadataColumns.get(id)}`,
+  );
+  const pageOrder = sorts
+    .map((s, i) => `page.sort_${i}${s.type === 'text' ? ' collate "C"' : ''} ${s.direction} nulls first`)
+    .join(', ');
+  // Spool only metadata and native typed keys. Build cursor JSON and join row bodies after the limit.
+  const source =
+    request.nested && request.sorts?.length
+      ? `(select child.tbl, child.id, child.doc, coalesce(root.doc, child.doc) as root_doc from ${documents} child left join ${documents} root on root.tbl = 'databaseRows' and root.id = child.doc->'ancestors'->>0 where child.tbl = 'databaseRows') nested`
+      : documents;
+  const text = `with filtered as materialized (
+    select ${['id', ...projected, ...sortColumns.map((s) => `${s.raw} as ${s.alias}`)].join(', ')} from ${source} where ${where.join(' and ')}
+  ), page as materialized (
+    select selected.*, jsonb_build_array(${sorts.map((s) => `selected.${s.e}`).join(', ')}) as keys from (
+    select id, ${sorts.map((s) => s.e).join(', ')}
+    from filtered where ${after} order by ${sorts.map((s) => `${s.e} ${s.direction} nulls first`).join(', ')} limit ${p.add(limit + 1)}
+    ) selected
+  ) select
+    coalesce((select jsonb_agg(jsonb_build_object('_id', d.id, '_creationTime', d.creation_time) || d.doc || jsonb_build_object('__keys', page.keys) order by ${pageOrder}) from page join ${documents} d on d.tbl = 'databaseRows' and d.id = page.id), '[]'::jsonb) as rows,
+    (select count(*)::int from filtered) as total,
+    ${group ? `(select coalesce(jsonb_agg(jsonb_build_object('value', value, 'count', n)), '[]'::jsonb) from (select ${group} as value, count(*)::int as n from filtered group by 1) g)` : `'[]'::jsonb`} as groups,
+    ${totals.length ? `(select jsonb_build_object(${totals.join(', ')}) from filtered)` : `'{}'::jsonb`} as aggregates`;
+  return { text, values: p.values, limit, fingerprint };
+}

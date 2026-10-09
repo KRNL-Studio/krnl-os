@@ -21,6 +21,8 @@ import { FolderPage } from '@/folders/FolderPage';
 import { FolderLock, FolderNameDialog } from '@/folders/FolderUI';
 import { useCanOrganise, useFolders } from '@/folders/model';
 
+const RowPage = lazy(() => import('@/databases/RowPage').then((m) => ({ default: m.RowPage })));
+const DatabasePage = lazy(() => import('@/databases/DatabasePage').then((m) => ({ default: m.DatabasePage })));
 const DocPage = lazy(() => import('@/docs/DocPage').then((m) => ({ default: m.DocPage })));
 const BoardRoute = lazy(() => import('@/boards/BoardPage').then((m) => ({ default: m.BoardRoute })));
 
@@ -36,6 +38,8 @@ export function ProjectPage() {
       <Route path="issues" element={<IssuesPage />} />
       <Route path="issues/:issueId" element={<IssueDetail />} />
       <Route path="docs" element={<DocsPage />} />
+      <Route path="databases/:databaseId/rows/:rowId" element={<Suspense fallback={<PageHeader title="Opening row…" />}><RowPage /></Suspense>} />
+      <Route path="databases/:databaseId" element={<Suspense fallback={<PageHeader title="Opening database…" />}><DatabasePage /></Suspense>} />
       <Route path="docs/:docId" element={<Suspense fallback={<PageHeader title="Opening doc…" />}><DocPage /></Suspense>} />
       <Route path="boards" element={<BoardsPage />} />
       <Route path="f/:folderId" element={<FolderPage />} />

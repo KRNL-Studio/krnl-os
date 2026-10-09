@@ -20,36 +20,55 @@ function varint(n: number): number[] {
 }
 
 function toBase32(bytes: Uint8Array): string {
-  let n = 0n;
-  for (const b of bytes) n = (n << 8n) | BigInt(b);
-  let s = '';
-  for (let i = 0; i < Math.ceil((bytes.length * 8) / 5); i++) {
-    s = ALPHABET[Number(n & 31n)] + s;
-    n >>= 5n;
+  let buffer = 0;
+  let bits = Math.ceil((bytes.length * 8) / 5) * 5 - bytes.length * 8;
+  let out = '';
+  for (const byte of bytes) {
+    buffer = (buffer << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      bits -= 5;
+      out += ALPHABET[(buffer >>> bits) & 31];
+    }
+    buffer &= (1 << bits) - 1;
   }
-  return s;
+  return out;
 }
+
+// Bulk history repeats the same workspace, database, row and actor IDs. Decoding
+// is pure; a bounded cache keeps those checks cheap without retaining documents.
+const numbers = new Map<string, number>();
 
 /** The table number an ID was made for, or null if it is not an ID. */
 export function tableNumberOf(id: string): number | null {
   if (typeof id !== 'string' || id.length < 31 || id.length > 37) return null;
-  let n = 0n;
-  for (const c of id) {
-    const v = LOOKUP.get(c);
-    if (v === undefined) return null;
-    n = (n << 5n) | BigInt(v);
-  }
+  const cached = numbers.get(id);
+  if (cached !== undefined) return cached;
   const byteLen = Math.floor((id.length * 5) / 8);
   const bytes: number[] = [];
-  for (let i = 0; i < byteLen; i++) {
-    bytes.unshift(Number(n & 255n));
-    n >>= 8n;
+  let buffer = 0;
+  let bits = -(id.length * 5 - byteLen * 8);
+  for (const c of id) {
+    const digit = LOOKUP.get(c);
+    if (digit === undefined) return null;
+    buffer = (buffer << 5) | digit;
+    bits += 5;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes.push((buffer >>> bits) & 255);
+      buffer &= (1 << bits) - 1;
+    }
   }
   let value = 0;
   let shift = 0;
   for (let i = 0; i < 5 && i < bytes.length; i++) {
     value |= (bytes[i] & 0x7f) << shift;
-    if (!(bytes[i] & 0x80)) return byteLen - (i + 1) === 18 ? value : null;
+    if (!(bytes[i] & 0x80)) {
+      if (byteLen - (i + 1) !== 18) return null;
+      if (numbers.size >= 8192) numbers.clear();
+      numbers.set(id, value);
+      return value;
+    }
     shift += 7;
   }
   return null;

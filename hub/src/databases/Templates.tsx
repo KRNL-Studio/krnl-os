@@ -1,0 +1,237 @@
+import { lazy, Suspense, useState } from 'react';
+import { useMutation, useQuery } from 'convex/react';
+import { toast } from 'sonner';
+import { useAuth } from '@workos-inc/authkit-react';
+import { api } from '../../convex/_generated/api';
+import type { Doc, Id } from '../../convex/_generated/dataModel';
+import { automatic, type Values } from '../../shared/databases';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
+import { Cell } from './Cell';
+import { errorText } from '@/lib/errors';
+import { uploadDocumentAttachment } from '@/knowledge/attachments';
+import { ChevronDown } from 'lucide-react';
+import {
+  DropdownMenu,
+  DropdownMenuTrigger,
+  DropdownMenuContent,
+  DropdownMenuItem,
+  DropdownMenuSeparator,
+} from '@/components/ui/dropdown-menu';
+
+const Editor = lazy(() => import('@/docs/DocEditor').then((m) => ({ default: m.DocEditor })));
+export function TemplateMenu({ database, added }: { database: Doc<'databases'>; added: (batch: string) => void }) {
+  const templates = useQuery(api.databaseTemplates.list, { databaseId: database._id });
+  const add = useMutation(api.databases.rowsAdd);
+  const save = useMutation(api.databaseTemplates.save);
+  const configure = useMutation(api.databaseTemplates.configure);
+  const duplicate = useMutation(api.databaseTemplates.duplicate);
+  const remove = useMutation(api.databaseTemplates.remove);
+  const [managing, setManaging] = useState(false);
+  const [selected, setSelected] = useState<Id<'databaseTemplates'>>();
+  const active = templates?.find((t) => t._id === selected);
+  const run = async (fn: () => Promise<unknown>) => {
+    try {
+      await fn();
+    } catch (e) {
+      toast.error(errorText(e));
+    }
+  };
+  const create = (template?: string) =>
+    run(async () => {
+      const r = await add({ databaseId: database._id, rows: [{}], template });
+      added(r.batchId);
+    });
+  return (
+    <>
+      <Button size="sm" onClick={() => void create()}>
+        New
+      </Button>
+      <DropdownMenu>
+        <DropdownMenuTrigger render={<Button size="icon-sm" variant="outline" />} aria-label="Choose a template">
+          <ChevronDown />
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="end" className="min-w-56">
+          <DropdownMenuItem onClick={() => void create('')}>Blank row</DropdownMenuItem>
+          {templates?.map((t) => (
+            <DropdownMenuItem key={t._id} onClick={() => void create(t.name)}>
+              {t.name}
+              {database.defaultTemplateId === t._id ? ' · Default' : ''}
+            </DropdownMenuItem>
+          ))}
+          <DropdownMenuSeparator />
+          <DropdownMenuItem onClick={() => setManaging(true)}>Manage templates</DropdownMenuItem>
+        </DropdownMenuContent>
+      </DropdownMenu>
+      <Sheet open={managing} onOpenChange={setManaging}>
+        <SheetContent className="w-full! max-w-2xl! overflow-y-auto">
+          <SheetHeader>
+            <SheetTitle>Templates</SheetTitle>
+            <SheetDescription>Preset properties and notes for new rows.</SheetDescription>
+          </SheetHeader>
+          <div className="p-5 space-y-3">
+            <Button
+              size="sm"
+              onClick={() =>
+                void run(async () => {
+                  let name = 'New template';
+                  for (let i = 2; templates?.some((t) => t.name === name); i++) name = `New template ${i}`;
+                  setSelected(await save({ databaseId: database._id, name, values: {} }));
+                })
+              }
+            >
+              + Template
+            </Button>
+            {templates?.map((t, i) => (
+              <div key={t._id} className="flex flex-wrap items-center gap-2 border-b pb-2">
+                <button className="text-left flex-1 text-sm" onClick={() => setSelected(t._id)}>
+                  {t.name}
+                </button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() =>
+                    void run(() =>
+                      configure({
+                        databaseId: database._id,
+                        defaultId: database.defaultTemplateId === t._id ? null : t._id,
+                      }),
+                    )
+                  }
+                >
+                  {database.defaultTemplateId === t._id ? 'Default ✓' : 'Set default'}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={i === 0}
+                  onClick={() =>
+                    void run(() => {
+                      const order = templates.map((t) => t._id);
+                      [order[i - 1], order[i]] = [order[i], order[i - 1]];
+                      return configure({ databaseId: database._id, order });
+                    })
+                  }
+                >
+                  Move up
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() =>
+                    void run(async () => setSelected(await duplicate({ databaseId: database._id, templateId: t._id })))
+                  }
+                >
+                  Duplicate
+                </Button>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  onClick={() => void run(() => remove({ databaseId: database._id, templateId: t._id }))}
+                >
+                  Delete
+                </Button>
+              </div>
+            ))}
+          </div>
+          {active && <TemplateContent key={active._id} database={database} template={active} />}
+        </SheetContent>
+      </Sheet>
+    </>
+  );
+}
+function TemplateContent({ database, template }: { database: Doc<'databases'>; template: Doc<'databaseTemplates'> }) {
+  const [name, setName] = useState(template.name);
+  const [values, setValues] = useState<Values>(template.values);
+  const save = useMutation(api.databaseTemplates.save);
+  const { getAccessToken } = useAuth();
+  const members = useQuery(api.members.list, { workspaceId: database.workspaceId });
+  return (
+    <div className="space-y-4 pb-6">
+      <div className="px-5 space-y-3">
+        <Input aria-label="Template name" value={name} onChange={(e) => setName(e.target.value)} />
+        <p className="text-xs text-muted-foreground">
+          Text can include @today or @now. Date and person presets can follow the creator.
+        </p>
+        {database.properties
+          .filter((p) => !automatic(p.type))
+          .map((p) => (
+            <div key={p.id} className="flex flex-wrap items-center gap-3 min-h-9">
+              <span className="w-28 shrink-0 text-sm text-muted-foreground">{p.name}</span>
+              <div className="flex-1 min-w-0 db-selected p-1">
+                <Cell
+                  property={p}
+                  value={values[p.id]}
+                  editable
+                  members={(members ?? []).map((m) => ({ id: m.member._id, name: m.member.name }))}
+                  commit={(v) => setValues({ ...values, [p.id]: v })}
+                  upload={
+                    template.pageId
+                      ? (files) => {
+                          void Promise.all(
+                            files.map((file) => uploadDocumentAttachment(template.pageId!, file, getAccessToken)),
+                          ).then(
+                            (uploaded) =>
+                              setValues((current) => ({
+                                ...current,
+                                [p.id]: [
+                                  ...(Array.isArray(current[p.id]) ? (current[p.id] as string[]) : []),
+                                  ...uploaded.map((a) => a.storageId),
+                                ],
+                              })),
+                            (e) => toast.error(errorText(e)),
+                          );
+                        }
+                      : undefined
+                  }
+                />
+              </div>
+              {['date', 'person'].includes(p.type) && (
+                <select
+                  aria-label={`Dynamic ${p.name}`}
+                  className="text-xs rounded border bg-background"
+                  value=""
+                  onChange={(e) => {
+                    if (e.target.value)
+                      setValues({ ...values, [p.id]: p.type === 'date' ? { start: e.target.value } : ['@me'] });
+                  }}
+                >
+                  <option value="">Preset…</option>
+                  {p.type === 'date' ? (
+                    <>
+                      <option value="@today">Today</option>
+                      <option value="@now">Now</option>
+                    </>
+                  ) : (
+                    <option value="@me">Me</option>
+                  )}
+                </select>
+              )}
+              {p.type === 'files' && Array.isArray(values[p.id]) && (
+                <Button size="sm" variant="ghost" onClick={() => setValues({ ...values, [p.id]: [] })}>
+                  Clear preset
+                </Button>
+              )}
+            </div>
+          ))}
+        <Button
+          size="sm"
+          onClick={() =>
+            void save({ databaseId: database._id, templateId: template._id, name, values }).then(
+              () => toast.success('Template saved'),
+              (e) => toast.error(errorText(e)),
+            )
+          }
+        >
+          Save properties
+        </Button>
+      </div>
+      {template.pageId && (
+        <Suspense fallback={<p className="p-5 text-sm">Opening notes…</p>}>
+          <Editor docId={template.pageId} workspaceId={database.workspaceId} editable />
+        </Suspense>
+      )}
+    </div>
+  );
+}

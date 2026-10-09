@@ -247,3 +247,24 @@
   [data-slot="dialog-content"] [data-slot="dialog-footer"] { flex-wrap: wrap; }
   .bn-suggestion-menu [role="option"] { min-height: 44px; }
 }
+
+/* Database timelines and document embeds keep scrolling inside their view. */
+@media (max-width: 640px) {
+  .db-timeline-layout { flex-direction: column; }
+  .db-timeline-scroll { flex: none; height: min(55dvh, 420px); width: 100%; }
+  .db-timeline-tray { width: 100%; max-height: 180px; }
+  .db-timeline-toolbar { align-items: stretch; gap: 8px; }
+  .db-timeline-toolbar label { flex: 1 1 145px; justify-content: space-between; }
+  .db-timeline-toolbar button, .db-timeline-toolbar select { min-height: 44px; }
+  .db-timeline-bar { height: 36px; top: 4px; }
+  .db-timeline-edge { width: 14px; }
+  .db-timeline-open { width: 32px; }
+  .db-linked-view { padding: 10px; }
+  .db-linked-placeholder, .db-linked-picker { padding: 12px; }
+  .db-linked-view .db-timeline-scroll { height: 300px; }
+  .db-linked-view .db-grid { min-height: 220px; }
+  .db-linked-picker input, .db-linked-picker select { min-height: 44px; }
+  .db-view-tabs button { min-height: 44px; }
+  .db-controls fieldset > div > div { flex-wrap: wrap; }
+  .db-controls input { min-width: 0; }
+}

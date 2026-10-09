@@ -1,7 +1,7 @@
 import { v, ConvexError } from 'convex/values';
 import { internalAction } from './_generated/server';
 import { internal } from './_generated/api';
-import { READ_ACTIONS } from './agentApi';
+import { READ_ACTIONS, databasePageWrite } from './agentApi';
 import { limiter } from './agentLimits';
 
 export const AGENT_STATUS: Record<string, number> = {
@@ -11,6 +11,7 @@ export const AGENT_STATUS: Record<string, number> = {
   not_found: 404,
   conflict: 409,
   rate_limited: 429,
+  timeout: 504,
 };
 
 const RICH = ['doc_read', 'doc_write', 'doc_restore', 'knowledge_import', 'knowledge_export', 'knowledge_restore'];
@@ -35,13 +36,18 @@ export const dispatch = internalAction({
   returns: v.any(),
   handler: async (ctx, { tokenHash, agent, action, args }): Promise<Reply> => {
     try {
+      if (action === 'db_import_sheet') {
+        const { ok, retryAfter } = await limiter.limit(ctx, 'agentWrite', { key: tokenHash });
+        if (!ok) return limited(retryAfter, false);
+        return { result: await ctx.runAction(internal.databaseSheets.call, { tokenHash, agent, args: args ?? {} }) };
+      }
       if (RICH.includes(action)) {
         const { ok, retryAfter } = await limiter.limit(ctx, ['doc_read', 'knowledge_export'].includes(action) ? 'agentRead' : 'agentWrite', { key: tokenHash });
         if (!ok) return limited(retryAfter, false);
         return { result: await ctx.runAction(internal.knowledgeTransport.call, { tokenHash, agent, action, args: args ?? {} }) };
       }
       const call = { tokenHash, agent, action, args: args ?? {} };
-      if (READ_ACTIONS.has(action)) {
+      if (READ_ACTIONS.has(action) && !databasePageWrite(action, args)) {
         // Reads run as a query (no writes). Throttled per key, so a runaway poll loop cannot eat the plan.
         const { ok, retryAfter } = await limiter.limit(ctx, 'agentRead', { key: tokenHash });
         if (!ok) return limited(retryAfter, true);

@@ -10,6 +10,7 @@
  * ordinary blocks remain readable Markdown. Stable IDs are carried by the
  * blocks API, and by fences for rich blocks, rather than cluttering plain text.
  */
+import { stableSerialize } from '../../shared/databases';
 import { unified } from 'unified';
 import remarkParse from 'remark-parse';
 import remarkGfm from 'remark-gfm';
@@ -118,6 +119,12 @@ function block(node: RootContent): Block[] {
     case 'list':
       return listBlocks(node);
     case 'code':
+      if (node.lang === 'atlas-database-view') {
+        const lines = node.value.split('\n');
+        const value = JSON.parse(lines.slice(2).join('\n')) as Block;
+        if (value.type !== 'databaseView') throw new Error('Invalid database view reference');
+        return [value];
+      }
       if (node.lang === 'atlas-block') {
         let value: Block;
         try {
@@ -344,10 +351,18 @@ function needsFence(b: AnyBlock): boolean {
 
 function blockMd(b: AnyBlock, depth: number, ordinal: number, forceFence = false): string {
   const pad = '  '.repeat(depth);
+  if (b.type === 'databaseView') {
+    const p = b.props ?? {};
+    const json = JSON.stringify(JSON.parse(stableSerialize(b)), null, 2);
+    const fence = '`'.repeat(Math.max(3, ...Array.from(json.matchAll(/`+/g), (m) => m[0].length + 1)));
+    const name = String(p.databaseName || p.databaseId || 'Database').replace(/[\r\n]/g, ' ');
+    const view = String(p.viewName || p.viewId || 'View').replace(/[\r\n]/g, ' ');
+    return `${pad}${fence}atlas-database-view\n${pad}${name} · ${view}\n${pad}${String(p.url ?? '').replace(/[\r\n]/g, '')}\n${json.split('\n').map((line) => pad + line).join('\n')}\n${pad}${fence}`;
+  }
   // atlas-block is a lossless JSON fenced extension for rich block kinds,
   // props, children and stable IDs that standard Markdown cannot represent.
   if (forceFence || needsFence(b)) {
-    const json = JSON.stringify(b, null, 2);
+    const json = JSON.stringify(JSON.parse(stableSerialize(b)), null, 2);
     const fence = '`'.repeat(Math.max(3, ...Array.from(json.matchAll(/`+/g), (m) => m[0].length + 1)));
     return `${pad}${fence}atlas-block\n${json
       .split('\n')

@@ -1,0 +1,287 @@
+export const propertyTypes = [
+  'title',
+  'text',
+  'number',
+  'select',
+  'multi_select',
+  'status',
+  'date',
+  'person',
+  'checkbox',
+  'url',
+  'email',
+  'phone',
+  'files',
+  'created_time',
+  'created_by',
+  'edited_time',
+  'edited_by',
+  'unique_id',
+  'relation',
+  'rollup',
+  'formula',
+] as const;
+export type PropertyType = (typeof propertyTypes)[number];
+export const rollupOperations = [
+  'count',
+  'count_values',
+  'sum',
+  'average',
+  'min',
+  'max',
+  'earliest',
+  'latest',
+  'percent_checked',
+] as const;
+export const computed = (type: PropertyType) => ['rollup', 'formula'].includes(type);
+export function resultType(property: Property): PropertyType {
+  if (property.type === 'formula') return property.settings?.formula?.resultType ?? 'text';
+  if (property.type === 'rollup')
+    return ['earliest', 'latest'].includes(property.settings?.rollup?.operation ?? '') ? 'date' : 'number';
+  return property.type;
+}
+export type Property = {
+  id: string;
+  name: string;
+  type: PropertyType;
+  settings?: {
+    formula?: {
+      expression: string;
+      resultType: 'number' | 'text' | 'date' | 'checkbox';
+      bindings?: Record<string, string>;
+      relatedBindings?: Record<string, string>;
+    };
+    rollup?: { relationId: string; propertyId?: string; operation: (typeof rollupOperations)[number] };
+    relation?: { databaseId: string; pairedPropertyId?: string; twoWay?: boolean };
+    format?: 'plain' | 'comma' | 'currency' | 'percent';
+    currency?: '₹' | '$';
+    min?: number;
+    max?: number;
+    prefix?: string;
+    relative?: boolean;
+    options?: { id: string; name: string; color: string; group?: 'todo' | 'in_progress' | 'done' }[];
+  };
+};
+export type CellValue =
+  null | string | number | boolean | string[] | { start: string; end?: string; timeZone?: string };
+export type Values = Record<string, CellValue>;
+export const filterOps = [
+  'equals',
+  'not_equals',
+  'contains',
+  'not_contains',
+  'gt',
+  'gte',
+  'lt',
+  'lte',
+  'empty',
+  'not_empty',
+] as const;
+export type Filter =
+  { propertyId: string; op: (typeof filterOps)[number]; value?: CellValue } | { op: 'and' | 'or'; filters: Filter[] };
+export type Sort = { propertyId: string; direction: 'asc' | 'desc' };
+export type ViewType = 'table' | 'board' | 'list' | 'gallery' | 'calendar' | 'timeline';
+export type ViewConfig = {
+  filters?: Filter;
+  sorts?: Sort[];
+  groupBy?: string;
+  visibleProperties?: string[];
+  widths?: Record<string, number>;
+  frozen?: number;
+  totals?: Record<string, 'sum' | 'average' | 'min' | 'max' | 'count'>;
+  settings?: {
+    swimlane?: string;
+    dateProperty?: string;
+    coverProperty?: string;
+    cardSize?: 'small' | 'medium' | 'large';
+    calendarMode?: 'month' | 'week';
+    endDateProperty?: string;
+    timelineZoom?: 'day' | 'week' | 'month' | 'quarter';
+    timelineTable?: boolean;
+  };
+};
+export type ViewRequest = ViewConfig & {
+  search?: string;
+  cursor?: string | null;
+  limit?: number;
+  rowIds?: string[];
+  nested?: boolean;
+  dateRange?: { propertyId: string; endPropertyId?: string; start: string; end: string };
+};
+export type DatabaseRow = {
+  _id: string;
+  _creationTime: number;
+  databaseId: string;
+  workspaceId: string;
+  values: Values;
+  order: number;
+  createdBy: string;
+  editedBy: string;
+  editedAt: number;
+  archived: boolean;
+  sequence: number;
+  pageId?: string;
+  parentId?: string;
+  ancestors?: string[];
+  hierarchyOrder?: number[];
+  contextOnly?: boolean;
+  hasChildren?: boolean;
+  nestedKeys?: CellValue[];
+  searchText: string;
+  computedErrors?: Record<string, string>;
+  relations?: Record<
+    string,
+    { rows: { id: string; title: string; href: string }[]; hidden: number; available?: boolean }
+  >;
+};
+export type ViewResult = {
+  fingerprint?: string;
+  rows: DatabaseRow[];
+  cursor: string | null;
+  total: number;
+  groups: { value: CellValue; count: number }[];
+  aggregates: Record<string, number | null>;
+};
+export const automatic = (type: PropertyType) =>
+  ['created_time', 'created_by', 'edited_time', 'edited_by', 'unique_id', 'rollup', 'formula'].includes(type);
+
+export function displayValue(value: CellValue | undefined, property?: Property): string {
+  if (value == null) return '';
+  if (Array.isArray(value))
+    return value.map((v) => property?.settings?.options?.find((o) => o.id === v)?.name ?? v).join(', ');
+  if (typeof value === 'object') return `${value.start}${value.end ? ` → ${value.end}` : ''}`;
+  if (property?.type === 'number' && typeof value === 'number') {
+    const format = property.settings?.format;
+    if (format === 'percent') return `${value * 100}%`;
+    if (format === 'currency')
+      return new Intl.NumberFormat(property.settings?.currency === '$' ? 'en-US' : 'en-IN', {
+        style: 'currency',
+        currency: property.settings?.currency === '$' ? 'USD' : 'INR',
+      }).format(value);
+    if (format === 'comma') return new Intl.NumberFormat('en-IN').format(value);
+  }
+  return property?.settings?.options?.find((o) => o.id === value)?.name ?? String(value);
+}
+
+export function parseCell(text: string, property: Property): CellValue {
+  if (computed(property.type)) return parseCell(text, { ...property, type: resultType(property) });
+  if (!text.trim()) return property.type === 'title' ? 'Untitled' : null;
+  if (property.type === 'number') {
+    const cleaned = text.replace(/[₹$,%\s]/g, '');
+    if (!cleaned) throw new Error(`${property.name} needs a number`);
+    const value = Number(cleaned);
+    if (!Number.isFinite(value)) throw new Error(`${property.name} needs a number`);
+    return text.includes('%') ? value / 100 : value;
+  }
+  if (property.type === 'checkbox') {
+    if (!/^(true|false|yes|no|1|0|checked|unchecked)$/i.test(text)) throw new Error(`${property.name} needs Yes or No`);
+    return /^(true|yes|1|checked)$/i.test(text);
+  }
+  if (property.type === 'date') {
+    const [start, end] = text.split(/\s*→\s*/);
+    return { start, ...(end ? { end } : {}) };
+  }
+  const option = (name: string) =>
+    property.settings?.options?.find((o) => o.name === name.trim() || o.id === name.trim())?.id ?? name.trim();
+  if (['multi_select', 'person', 'files', 'relation'].includes(property.type)) return text.split(',').map(option);
+  return ['select', 'status'].includes(property.type) ? option(text) : text;
+}
+
+export function rowKeys(row: DatabaseRow, request: ViewRequest): CellValue[] {
+  if (request.nested && row.nestedKeys) return row.nestedKeys;
+  const sorts = request.sorts ?? [];
+  const values = sorts.length
+    ? sorts.map((s) => {
+        const v = row.values[s.propertyId];
+        return v && typeof v === 'object' && !Array.isArray(v) ? v.start : (v ?? null);
+      })
+    : [row.order];
+  return request.nested
+    ? [...(sorts.length ? values : []), (row.hierarchyOrder ?? [row.order]) as unknown as CellValue, row._id]
+    : [...values, row._id];
+}
+function compareCell(a: CellValue, b: CellValue): number {
+  if (Array.isArray(a) && Array.isArray(b)) {
+    if (a.length !== b.length) return a.length - b.length;
+    for (let i = 0; i < a.length; i++) {
+      const c = compareCell(a[i], b[i]);
+      if (c) return c;
+    }
+    return 0;
+  }
+  if (typeof a === 'string' && typeof b === 'string') {
+    let i = 0;
+    let j = 0;
+    while (i < a.length && j < b.length) {
+      const left = a.codePointAt(i)!;
+      const right = b.codePointAt(j)!;
+      if (left !== right) return left - right;
+      i += left > 65535 ? 2 : 1;
+      j += right > 65535 ? 2 : 1;
+    }
+    return a.length - b.length;
+  }
+  if (typeof a === 'number' && typeof b === 'number') return a - b;
+  if (typeof a === 'boolean' && typeof b === 'boolean') return Number(a) - Number(b);
+  const left = stableSerialize(a);
+  const right = stableSerialize(b);
+  return left < right ? -1 : left > right ? 1 : 0;
+}
+export function compareKeys(a: CellValue[], b: CellValue[], request: ViewRequest): number {
+  for (let i = 0; i < a.length; i++) {
+    if (a[i] === b[i]) continue;
+    if (a[i] == null || b[i] == null) return a[i] == null ? -1 : 1;
+    // PostgreSQL numeric[] paths use lexicographic order; ordinary JSONB cell
+    // arrays use length first. Keep a parent immediately before its descendants.
+    if (request.nested && i === a.length - 2 && Array.isArray(a[i]) && Array.isArray(b[i])) {
+      const left = a[i] as unknown as number[];
+      const right = b[i] as unknown as number[];
+      for (let j = 0; j < Math.min(left.length, right.length); j++) {
+        if (left[j] !== right[j]) return left[j] - right[j];
+      }
+      if (left.length !== right.length) return left.length - right.length;
+      continue;
+    }
+    const c = compareCell(a[i], b[i]);
+    if (c) return request.sorts?.[i]?.direction === 'desc' ? -c : c;
+  }
+  return 0;
+}
+export function encodeCursor(fingerprint: string, keys: CellValue[]): string {
+  const bytes = new TextEncoder().encode(JSON.stringify({ fingerprint, keys }));
+  return btoa(Array.from(bytes, (byte) => String.fromCharCode(byte)).join(''))
+    .replace(/\+/g, '-')
+    .replace(/\//g, '_')
+    .replace(/=+$/, '');
+}
+export function cursorKeys(cursor: string): CellValue[] {
+  const bytes = Uint8Array.from(atob(cursor.replace(/-/g, '+').replace(/_/g, '/')), (c) => c.charCodeAt(0));
+  return (JSON.parse(new TextDecoder().decode(bytes)) as { keys: CellValue[] }).keys;
+}
+
+export function stableSerialize(value: unknown): string {
+  const normalize = (v: unknown): unknown =>
+    Array.isArray(v)
+      ? v.map(normalize)
+      : v && typeof v === 'object'
+        ? Object.fromEntries(
+            Object.keys(v)
+              .sort()
+              .filter((k) => (v as Record<string, unknown>)[k] !== undefined)
+              .map((k) => [k, normalize((v as Record<string, unknown>)[k])]),
+          )
+        : v;
+  return JSON.stringify(normalize(value));
+}
+
+export function computedViewProperties(properties: Property[], request: ViewRequest) {
+  const ids = new Set((request.sorts ?? []).map((s) => s.propertyId));
+  function filter(f: Filter) {
+    if ('filters' in f) f.filters.forEach(filter);
+    else ids.add(f.propertyId);
+  }
+  if (request.filters) filter(request.filters);
+  if (request.groupBy) ids.add(request.groupBy);
+  Object.keys(request.totals ?? {}).forEach((id) => ids.add(id));
+  return properties.filter((p) => computed(p.type) && ids.has(p.id)).map((p) => p.id);
+}

@@ -13,6 +13,8 @@
 //   as a channel, or global) and table, and
 //   every committed write is announced on the matching Realtime topics, so a
 //   client re-runs a query only when something it read may have changed.
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHmac, randomUUID } from 'node:crypto';
 import { actionGeneric, getFunctionAddress, httpActionGeneric, makeFunctionReference, mutationGeneric, queryGeneric } from 'convex/server';
@@ -22,6 +24,8 @@ import { newId, tableNumberOf } from './ids';
 import { indexFields, tableByNumber, tableFor, type TableInfo } from './registry';
 import { after, compare, orderBy, Params, tsQuery, tsvExpr, upTo, type Order, type Row } from './sql';
 import { validate } from './validate';
+import { compileDatabaseView } from './databaseQuery';
+import { compareKeys, rowKeys, type DatabaseRow, type Property, type ViewRequest, type ViewResult } from '../../shared/databases';
 
 export type Identity = { tokenIdentifier: string; subject: string; issuer: string; [k: string]: unknown };
 type Module = Record<string, any>;
@@ -76,6 +80,8 @@ export type Root = {
   /** A write conflict seen inside a syscall. Convex's wrapper rethrows syscall errors as plain
    *  Errors, dropping Postgres's code, so the retry loop looks here. */
   conflict: unknown;
+  /** Opt-in diagnostics for local fixtures; never included in client notices. */
+  profile?: (phase: string, ms: number) => void;
 };
 
 /* A transaction's lifetime, shared by everything running inside it. When a function fails,
@@ -108,6 +114,18 @@ const current = () => {
 
 export function newRoot(identity: Identity | null): Root {
   return { identity, reads: new Map(), writes: new Map(), background: [], scopeCache: new Map(), conflict: null };
+}
+
+/** Consecutive phase timings only when the request opts into diagnostics. */
+export function databaseProfiler(prefix: string): (phase: string) => void {
+  const profile = current().root.profile;
+  if (!profile) return () => {};
+  let prior = performance.now();
+  return (phase: string) => {
+    const now = performance.now();
+    profile(`${prefix}.${phase}`, now - prior);
+    prior = now;
+  };
 }
 
 function exec(root: Root, kind: Exec['kind'], component: string, tx: Tx | null, gate: Gate = { open: true, parent: null }): Exec {
@@ -165,6 +183,7 @@ async function scopesOf(e: Exec, t: TableInfo, doc: Record<string, any>): Promis
 
 async function noteDocRead(e: Exec, t: TableInfo, doc: Record<string, any>) {
   if (silent(t)) return;
+  if (t.key === 'databaseRows' || t.key === 'databases') return addTo(e.root.reads, `id:${doc._id}`, t.key);
   const scopes = await scopesOf(e, t, doc);
   addTo(e.root.reads, scopes[0] ?? 'global', t.key);
 }
@@ -200,12 +219,60 @@ async function noteRangeRead(e: Exec, t: TableInfo, eqs: Map<string, Value | und
 async function noteWrite(e: Exec, t: TableInfo, ...docs: (Record<string, any> | null)[]) {
   if (silent(t)) return;
   addTo(e.writes, 'global', t.key);
+  if (t.key === 'databases' && docs.length > 1 && ['properties', 'name', 'description', 'archived', 'projectId', 'folderId', 'storedComputed'].some((key) => JSON.stringify(docs[0]?.[key]) !== JSON.stringify(docs[1]?.[key]))) addTo(e.writes, `id:${docs[1]?._id}`, 'databaseSchema');
   for (const d of docs) {
     if (!d) continue;
+    if (t.key === 'databases') addTo(e.writes, `id:${d._id}`, t.key);
+    if (t.key === 'databaseRows') { addTo(e.writes, `id:${d.databaseId}`, `databaseRow:${d._id}`); addTo(e.writes, `id:${d._id}`, 'databaseRows'); }
     for (const s of await scopesOf(e, t, d)) addTo(e.writes, s, t.key);
     // Every row a read could be pinned to through this document (see pinnable).
     for (const [k, v] of Object.entries(d)) if (k !== '_id' && pinnable(v)) addTo(e.writes, `id:${v}`, t.key);
   }
+}
+
+/** Called only after the database's Docs ACL has been checked by the app function. */
+export async function databaseView(databaseId: string, properties: Property[], request: ViewRequest): Promise<ViewResult> {
+  const e = current();
+  if (e.component) throw new Error('Database views belong to the app');
+  const mark = databaseProfiler('view');
+  const query = compileDatabaseView(databaseId, properties, request, D());
+  addTo(e.root.reads, `id:${databaseId}`, 'databaseRows');
+  const result = (await dbOf(e).unsafe(query.text, query.values as never[]))[0] as unknown as Omit<ViewResult, 'rows'> & { rows: (ViewResult['rows'][number] & { __keys?: unknown[] })[] };
+  mark('sql');
+  const more = result.rows.length > query.limit;
+  result.rows = result.rows.slice(0, query.limit);
+  const keys = result.rows[result.rows.length - 1]?.__keys;
+  result.cursor = more ? Buffer.from(JSON.stringify({ fingerprint: query.fingerprint, keys })).toString('base64url') : null;
+  for (const row of result.rows) { if (request.nested) row.nestedKeys = row.__keys as never; delete row.__keys; }
+  if (request.nested && result.rows.length) {
+    const ids = [...new Set(result.rows.flatMap((r) => r.ancestors ?? []))];
+    const selected = new Set(result.rows.map((r) => r._id));
+    const context = ids.filter((id) => !selected.has(id));
+    if (context.length) {
+      const parents = await dbOf(e).unsafe(`select id as "_id", creation_time as "_creationTime", doc from ${D()} where tbl = 'databaseRows' and doc->>'databaseId' = $1 and doc->'archived' = 'false'::jsonb and id = any($2::text[])`, [databaseId, context]);
+      result.rows.push(...parents.map((r) => ({ ...r.doc, _id: r._id, _creationTime: r._creationTime, contextOnly: true })) as ViewResult['rows']);
+    }
+    for (const row of result.rows.filter((r) => r.contextOnly)) {
+      const source = result.rows.find((r) => !r.contextOnly && r.ancestors?.includes(row._id));
+      if (source?.nestedKeys) row.nestedKeys = [...source.nestedKeys.slice(0, -2), (row.hierarchyOrder ?? [row.order]) as never, row._id];
+    }
+    // The cursor still belongs to the limited matching rows. Insert ancestor-only
+    // context in that same root/path order before exposing the page to clients.
+    if (context.length) result.rows.sort((a, b) => compareKeys(rowKeys(a, request), rowKeys(b, request), request));
+    const parents = await dbOf(e).unsafe(`select distinct doc->>'parentId' as id from ${D()} where tbl = 'databaseRows' and doc->'databaseId' = to_jsonb($1::text) and doc->'archived' = 'false'::jsonb and doc->'parentId' = any(array(select to_jsonb(id) from unnest($2::text[]) id))`, [databaseId, result.rows.map((r) => r._id)]);
+    const hasChildren = new Set(parents.map((r) => r.id));
+    for (const row of result.rows) row.hasChildren = hasChildren.has(row._id);
+  }
+  mark('context');
+  result.fingerprint = query.fingerprint;
+  return result;
+}
+
+/** Scoped descendants, after the caller has checked the database's edit ACL. */
+export async function databaseDescendants(databaseId: string, rowId: string) {
+  const e = current();
+  const rows = await dbOf(e).unsafe(`select id, creation_time, doc from ${D()} where tbl = 'databaseRows' and doc->>'databaseId' = $1 and doc->'ancestors' @> $2::text::jsonb limit 50001`, [databaseId, JSON.stringify([rowId])]);
+  return rows.map((r) => ({ ...r.doc, _id: r.id, _creationTime: Number(r.creation_time) })) as ViewResult['rows'];
 }
 
 export function topicFor(scope: string): string {
@@ -226,6 +293,181 @@ async function defaultNotify(tx: Tx, topic: string, tables: string[]) {
   await tx.unsafe(`select atlas_private.announce($1::text::jsonb, $2)`, [JSON.stringify({ tables }), topic]);
 }
 
+/** Scoped batch lookup after the app has checked the database ACL and validated keys. */
+export async function databaseRowsFor(databaseId: string, properties: Property[], selector: { rowIds?: string[]; keyProperty?: string; keyValues?: unknown[] }) {
+  const e = current();
+  const values: any[] = [databaseId];
+  let selection: string;
+  if (selector.rowIds && selector.rowIds.length <= 500) { values.push(selector.rowIds); selection = 'id = any($2::text[])'; }
+  else if (selector.keyProperty && properties.some((p) => p.id === selector.keyProperty) && selector.keyValues && selector.keyValues.length <= 500) {
+    values.push(selector.keyProperty, JSON.stringify(selector.keyValues));
+    selection = `(doc->'values'->$2::text) = any(select value from jsonb_array_elements($3::text::jsonb))`;
+  } else throw new Error('Invalid row lookup');
+  addTo(e.root.reads, `id:${databaseId}`, 'databaseRows');
+  const rows = await dbOf(e).unsafe(`select id, creation_time, doc from ${D()} where tbl = 'databaseRows' and doc->>'databaseId' = $1 and doc->'archived' = 'false'::jsonb and ${selection} limit 1001`, values);
+  if (rows.length > 1000) throw new Error('Key matches too many rows');
+  return rows.map((r) => ({ ...r.doc, _id: r.id, _creationTime: Number(r.creation_time) }));
+}
+
+/** Bounded engine batches, used after app ACL checks and schema/value validation. */
+export async function insertDocuments(table: string, documents: Record<string, any>[]) {
+  const e = current();
+  const tx = needTx(e);
+  const t = tableFor(e.component, table);
+  if (documents.length > 50_000) throw new Error('Batch is too large');
+  const mark = databaseProfiler(`insert.${table}`);
+  const common: Record<string, any> = {};
+  let validator = t.documentType;
+  if (t.key === 'databaseChanges' && documents.length >= 500) {
+    const first = systemFree(documents[0]);
+    check(t, first);
+    for (const [key, value] of Object.entries(first))
+      if (value !== undefined && documents.every((document) => Object.is(document[key], value))) common[key] = value;
+    validator = { ...t.documentType, value: Object.fromEntries(Object.entries(t.documentType.value).filter(([key]) => !(key in common))) };
+  }
+  const rows = documents.map((document) => {
+    const fields = systemFree(document);
+    for (const key of Object.keys(common)) delete fields[key];
+    if (validator) validate(validator, fields, t.key);
+    const supplied = typeof document._id === 'string';
+    const id: string = supplied ? document._id : newId(t.number);
+    if (supplied) tableOfId(e, id, table);
+    const time = typeof document._creationTime === 'number' ? document._creationTime : creationTime();
+    if (!Number.isFinite(time)) throw new Error('Invalid creation time');
+    return { id, tbl: t.key, creation_time: time, doc: documentJson(t, fields) };
+  });
+  mark('encode');
+  if (Object.keys(common).length) {
+    // Parse shared batch metadata once. Every cell remains a full, independently
+    // indexed history document in the same serializable transaction.
+    await tx.unsafe(
+      `insert into ${D()} select id, $2, creation_time, $3::text::jsonb || doc from jsonb_to_recordset($1::text::jsonb) as x(id text, creation_time double precision, doc jsonb)`,
+      [JSON.stringify(rows.map(({ id, creation_time, doc }) => ({ id, creation_time, doc }))), t.key, JSON.stringify(documentJson(t, common))],
+    );
+  } else if (rows.length >= 500) {
+    const escape = (value: string) => value.replace(/\\/g, '\\\\').replace(/\t/g, '\\t').replace(/\n/g, '\\n').replace(/\r/g, '\\r');
+    const chunks = function* () {
+      for (let start = 0; start < rows.length; start += 2000)
+        yield rows.slice(start, start + 2000).map((r) => `${escape(r.id)}\t${escape(r.tbl)}\t${r.creation_time}\t${escape(JSON.stringify(r.doc))}\n`).join('');
+    };
+    // COPY keeps the same indexes, validation and serializable transaction while
+    // avoiding an intermediate JSONB recordset for import rows and cell history.
+    const stream = await tx.unsafe(`copy ${D()} (id, tbl, creation_time, doc) from stdin`).writable();
+    await pipeline(Readable.from(chunks()), stream);
+  } else if (rows.length) {
+    await tx.unsafe(
+      `insert into ${D()} select * from jsonb_to_recordset($1::text::jsonb) as x(id text, tbl text, creation_time double precision, doc jsonb)`,
+      [JSON.stringify(rows)],
+    );
+  }
+  mark('write');
+  if (t.key === 'databaseChanges' && documents.length) {
+    addTo(e.writes, 'global', t.key);
+    const seen = new Set<string>();
+    for (const document of documents) {
+      addTo(e.writes, `ws:${document.workspaceId}`, t.key);
+      for (const [key, value] of Object.entries(document))
+        if (key !== '_id' && typeof value === 'string' && !seen.has(value)) {
+          seen.add(value);
+          if (pinnable(value)) addTo(e.writes, `id:${value}`, t.key);
+        }
+    }
+  } else for (let i = 0; i < rows.length; i++) await noteWrite(e, t, { ...documents[i], _id: rows[i].id });
+  mark('notices');
+  return rows.map((r) => r.id);
+}
+export async function replaceDocuments(table: string, documents: Record<string, any>[]) {
+  const e = current();
+  const tx = needTx(e);
+  const t = tableFor(e.component, table);
+  if (!documents.length) return;
+  if (documents.length > 500) throw new Error('Batch is too large');
+  const rows = documents.map((document) => {
+    tableOfId(e, document._id, table);
+    const fields = systemFree(document);
+    check(t, fields);
+    return { id: document._id as string, doc: convexToJson(fields) };
+  });
+  await tx.unsafe(
+    `update ${D()} d set doc = x.doc from jsonb_to_recordset($1::text::jsonb) as x(id text, doc jsonb) where d.id = x.id and d.tbl = $2`,
+    [JSON.stringify(rows), t.key],
+  );
+  for (const document of documents) await noteWrite(e, t, document);
+}
+
+/** Archive ordinary creations in one statement after the app's database ACL
+ * check. Rows needing hierarchy, page or relation side effects use normal undo.
+ * A later write protects the entire created row, as in the legacy undo path. */
+export async function archiveCreatedRows(databaseId: string, batchId: string, undoId: string, memberId: string, properties: Property[]) {
+  const e = current();
+  const tx = needTx(e);
+  const mark = databaseProfiler('undoCreated');
+  const now = Date.now();
+  const automatic = Object.fromEntries(properties.filter((p) => ['edited_time', 'edited_by'].includes(p.type)).map((p) => [p.id, p.type === 'edited_time' ? now : memberId]));
+  // Scope estimates can be stale immediately after import. Fence the ID lookup
+  // before scope/parent checks, so it cannot become a repeated database scan.
+  const rows = await tx.unsafe(
+    `with eligible as materialized (
+      select c.id as change_id, r.id as row_id
+      from ${D()} c join lateral (select id, creation_time, doc from ${D()} where id = c.doc->>'rowId' and tbl = 'databaseRows' limit 1) r on true
+      where c.tbl = 'databaseChanges' and c.doc->'undoDatabaseId' = to_jsonb($1::text) and c.doc->'batchId' = to_jsonb($2::text)
+        and r.doc->'databaseId' = to_jsonb($1::text)
+        and c.doc->>'kind' = 'created' and c.doc->>'propertyId' = '__created' and c.doc->'undoneBy' is null
+        and coalesce(c.doc->'pending', 'false'::jsonb) = 'false'::jsonb and coalesce(c.doc->'derived', 'false'::jsonb) = 'false'::jsonb
+        and r.doc->'archived' = 'false'::jsonb and r.doc->'pageId' is null and r.doc->'parentId' is null
+        and not exists (select 1 from ${D()} child where child.tbl = 'databaseRows' and child.doc->'databaseId' = to_jsonb($1::text) and child.doc->'parentId' = to_jsonb(r.id))
+        and not exists (select 1 from ${D()} edge where edge.tbl = 'databaseRelationEdges' and edge.doc->'targetId' = to_jsonb(r.id))
+        and not exists (select 1 from ${D()} later where later.tbl = 'databaseChanges' and later.doc->'rowId' = c.doc->'rowId' and later.creation_time > c.creation_time and later.doc->'batchId' <> to_jsonb($2::text) and later.doc->'batchId' <> to_jsonb($3::text))
+    ), marked as (
+      update ${D()} c set doc = c.doc || jsonb_build_object('undoneBy', $3::text) from eligible e where c.id = e.change_id returning c.id
+    )
+    update ${D()} r set doc = r.doc || jsonb_build_object('archived', true, 'editedAt', $4::double precision, 'editedBy', $5::text, 'values', (r.doc->'values') || $6::text::jsonb)
+    from eligible e where r.id = e.row_id returning r.id, r.creation_time, r.doc`,
+    [databaseId, batchId, undoId, now, memberId, JSON.stringify(automatic)],
+  );
+  mark('archive');
+  const rowTable = tableFor('', 'databaseRows');
+  for (const row of rows) await noteWrite(e, rowTable, { ...row.doc, _id: row.id });
+  await insertDocuments('databaseChanges', rows.map((row) => ({
+    workspaceId: row.doc.workspaceId, databaseId, rowId: row.id, propertyId: '__archived',
+    before: false, after: true, by: memberId, at: now, batchId: undoId, undoDatabaseId: databaseId,
+  })));
+  addTo(e.root.reads, `id:${databaseId}`, 'databaseChanges');
+  mark('history');
+  const remaining = rows.length ? await tx.unsafe(
+    `select 1 from ${D()} where tbl = 'databaseChanges' and coalesce(doc->'undoDatabaseId', doc->'databaseId') = to_jsonb($1::text) and doc->'batchId' = to_jsonb($2::text) and doc->'undoneBy' is null and coalesce(doc->'pending', 'false'::jsonb) = 'false'::jsonb and coalesce(doc->'derived', 'false'::jsonb) = 'false'::jsonb limit 1`,
+    [databaseId, batchId],
+  ) : [true];
+  mark('remaining');
+  return { restored: rows.length, complete: !remaining.length };
+}
+export async function finishPropertyConversion(
+  databaseId: string,
+  batchId: string,
+  propertyId: string,
+  memberId: string,
+  properties: Property[],
+) {
+  const e = current();
+  const tx = needTx(e);
+  const now = Date.now();
+  const automatic = Object.fromEntries(
+    properties
+      .filter((p) => ['edited_time', 'edited_by'].includes(p.type))
+      .map((p) => [p.id, p.type === 'edited_time' ? now : memberId]),
+  );
+  const rows = await tx.unsafe(
+    `update ${D()} set doc = jsonb_set(jsonb_set(jsonb_set(jsonb_set(doc - 'pendingConversion', '{values}', (doc->'values') || jsonb_build_object($3::text, doc->'pendingConversion'->'value') || $6::text::jsonb, true), '{searchText}', doc->'pendingConversion'->'searchText'), '{editedBy}', to_jsonb($4::text)), '{editedAt}', to_jsonb($5::double precision)) where tbl = 'databaseRows' and doc->>'databaseId' = $1 and doc->'pendingConversion'->>'batchId' = $2 returning id, creation_time, doc`,
+    [databaseId, batchId, propertyId, memberId, now, JSON.stringify(automatic)],
+  );
+  for (const row of rows) await noteWrite(e, tableFor('', 'databaseRows'), { ...row.doc, _id: row.id });
+  await tx.unsafe(
+    `update ${D()} set doc = doc - 'pending' where tbl = 'databaseChanges' and doc->>'databaseId' = $1 and doc->>'batchId' = $2`,
+    [databaseId, batchId],
+  );
+  addTo(e.writes, `id:${databaseId}`, 'databaseChanges');
+}
+
 /* ---------------------------------------------------------------- documents */
 
 const toDoc = (r: Row): Record<string, any> => ({ ...(jsonToConvex(r.doc as never) as Record<string, Value>), _id: r.id, _creationTime: Number(r.creation_time) });
@@ -239,6 +481,21 @@ function systemFree(value: Record<string, any>) {
 
 function check(t: TableInfo, fields: Record<string, any>) {
   if (t.documentType) validate(t.documentType, fields, t.key);
+}
+
+// Registered object fields have already been validated. JSONB orders their keys,
+// so sorting and cloning every flat history record adds no storage semantics.
+// Nested and special Convex values still go through the SDK's exact encoding.
+function documentJson(t: TableInfo, fields: Record<string, any>) {
+  if (t.documentType?.type !== 'object') return convexToJson(fields);
+  const out: Record<string, any> = {};
+  for (const [key, value] of Object.entries(fields)) {
+    if (value === undefined) continue;
+    out[key] = value === null || ['string', 'boolean'].includes(typeof value) ||
+      (typeof value === 'number' && Number.isFinite(value) && !Object.is(value, -0))
+      ? value : convexToJson(value);
+  }
+  return out;
 }
 
 let lastCreation = 0;
@@ -956,9 +1213,65 @@ export async function recordUpload(meta: { path: string; size: number; sha256: s
   return id;
 }
 
+/** Copy a private attachment after the app has authorized its owning document. */
+export async function copyStoredFile(storageId: string): Promise<string> {
+  const e = current();
+  const row = await readRow(e, storageId);
+  if (!row || row.tbl !== '_storage') throw new Error('No such template attachment');
+  const meta = row.doc as { path: string; size: number; sha256: string; contentType: string | null };
+  const path = randomUUID();
+  const copied = await dbOf(e).unsafe(`insert into ${cfg().schema ?? 'atlas'}.files(id, content, content_type, size) select $2, content, content_type, size from ${cfg().schema ?? 'atlas'}.files where id = $1 returning id`, [meta.path, path]);
+  if (!copied.length) throw new Error('No such template attachment');
+  return recordUpload({ ...meta, path });
+}
+
 /** Commit upload bytes, storage metadata and its ACL association in one mutation. */
 export async function runStorageMutation(root: Root, handler: (ctx: any, tx: Tx) => Promise<any>): Promise<any> {
   return runInlineMutation(root, (ctx) => handler(ctx, dbOf(current())));
 }
 
 export { makeFunctionReference };
+
+/** Bounded reverse-dependency lookup for computed refreshes after an authorized write. */
+export async function databaseDependents(rowIds: string[]) {
+  const e = current();
+  if (!rowIds.length || rowIds.length > 500) throw new Error('Invalid refresh rows');
+  const rows = await dbOf(e).unsafe(`with recursive affected(id) as (
+    select unnest($1::text[])
+    union select edge.doc->>'sourceId' from affected a
+      join ${D()} edge on edge.tbl = 'databaseRelationEdges' and edge.doc->>'targetId' = a.id
+      join ${D()} source on source.tbl = 'databaseRows' and source.id = edge.doc->>'sourceId'
+      join ${D()} database on database.tbl = 'databases' and database.id = source.doc->>'databaseId'
+      where database.doc->'computedRelations' @> jsonb_build_array(edge.doc->>'propertyId')
+  ) select d.id, d.creation_time, d.doc from affected a join ${D()} d on d.tbl = 'databaseRows' and d.id = a.id limit 50001`, [rowIds]);
+  if (rows.length > 50000) throw new Error('Computed refresh limit reached');
+  return rows.map(r => ({ ...r.doc, _id: r.id, _creationTime: Number(r.creation_time) })) as DatabaseRow[];
+}
+
+/** Refresh a visible computed cell without persisting page-only computed values. */
+export async function announceDatabaseRows(rows: DatabaseRow[]) {
+  const e = current();
+  needTx(e);
+  const table = tableFor(e.component, 'databaseRows');
+  for (const row of rows) await noteWrite(e, table, row);
+}
+
+/** Relation labels depend on target rows even when no computed property uses them. */
+export async function announceRelationSources(rowIds: string[]) {
+  const e = current();
+  needTx(e);
+  if (rowIds.length > 500) throw new Error('Invalid relation refresh');
+  const sources = await dbOf(e).unsafe(`select distinct source.id, source.doc->>'databaseId' as database_id, source.doc->>'workspaceId' as workspace_id
+    from ${D()} edge join ${D()} source on source.tbl = 'databaseRows' and source.id = edge.doc->>'sourceId'
+    where edge.tbl = 'databaseRelationEdges' and edge.doc->>'targetId' = any($1::text[])`, [rowIds]);
+  const table = tableFor(e.component, 'databaseRows');
+  for (const source of sources) await noteWrite(e, table, { _id: source.id, databaseId: source.database_id, workspaceId: source.workspace_id });
+}
+
+/** Drop derived cells when no saved SQL view needs them. */
+export async function clearDatabaseComputed(databaseId: string, propertyIds: string[]) {
+  const e = current();
+  const tx = needTx(e);
+  if (!propertyIds.length || propertyIds.length > 100) return;
+  await tx.unsafe(`update ${D()} set doc = jsonb_set(jsonb_set(doc, '{values}', (doc->'values') - $2::text[]), '{computedErrors}', coalesce(doc->'computedErrors', '{}'::jsonb) - $2::text[]) where tbl = 'databaseRows' and doc->>'databaseId' = $1`, [databaseId, propertyIds]);
+}

@@ -7,9 +7,9 @@ export const templates = {
 } as const;
 export type DocType = keyof typeof templates;
 export const statuses = ['draft', 'in_review', 'approved', 'superseded'] as const;
-export function downloadFile(title: string, content: string, extension: 'md' | 'json') {
+export function downloadFile(title: string, content: string, extension: 'md' | 'json' | 'csv') {
   const url = URL.createObjectURL(
-    new Blob([content], { type: extension === 'md' ? 'text/markdown' : 'application/json' }),
+    new Blob([content], { type: extension === 'md' ? 'text/markdown' : extension === 'csv' ? 'text/csv;charset=utf-8' : 'application/json' }),
   );
   const anchor = document.createElement('a');
   anchor.href = url;

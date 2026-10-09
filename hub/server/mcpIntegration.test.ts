@@ -7,7 +7,7 @@ import { setup, signIn } from '../tests/setup';
 import { handle } from './handler';
 import { MCP_VERSION } from './mcp';
 
-afterEach(() => vi.unstubAllEnvs());
+afterEach(() => { vi.unstubAllEnvs(); vi.unstubAllGlobals(); });
 const ORIGIN = 'https://atlas.test';
 const post = (path: string, body: unknown, headers: Record<string, string> = {}) =>
   handle(
@@ -116,6 +116,9 @@ test('remote HTTP sign-in consent reaches only the live human workspace/folder g
     title: 'Hidden page',
   });
   const otherId = await owner.mutation(api.docs.create, { workspaceId: otherWorkspaceId, title: 'Other page' });
+  const database = await owner.mutation(api.databases.create, { workspaceId, projectId, name: 'Shared leads' });
+  const hiddenDatabase = await owner.mutation(api.databases.create, { workspaceId, projectId, folderId: restrictedFolder, name: 'Private leads' });
+  const { ids: rowIds } = await owner.mutation(api.databases.rowsAdd, { databaseId: database, rows: [{ title: 'Cobalt lead' }] });
   await t.finishAllScheduledFunctions(() => {});
   await owner.action(api.docs.write, { docId: visibleId, markdown: 'Initial content', mode: 'append' });
   await owner.action(api.docs.write, { docId: hiddenId, markdown: 'Private content', mode: 'append' });
@@ -174,6 +177,9 @@ test('remote HTTP sign-in consent reaches only the live human workspace/folder g
   const listed = await (await mcp(read.access_token, 'tools/list')).json();
   const names = listed.result.tools.map((tool: { name: string }) => tool.name);
   expect(names).toContain('atlas_doc_read');
+  expect(names).not.toContain('atlas_db_import_sheet');
+  const writable = (await (await mcp(write.access_token, 'tools/list')).json()).result.tools;
+  expect(writable.find((tool: { name: string }) => tool.name === 'atlas_db_import_sheet').annotations).toMatchObject({ readOnlyHint: false, openWorldHint: true });
   expect(names).toEqual(expect.arrayContaining(['search', 'fetch', 'atlas_knowledge_search', 'atlas_knowledge_fetch']));
   // A 2025-06-18 client (claude.ai, ChatGPT) that accepts only JSON is told how to use Atlas,
   // then searches and fetches with the connector-standard tools.
@@ -233,6 +239,27 @@ test('remote HTTP sign-in consent reaches only the live human workspace/folder g
   expect(await call(write.access_token, 'atlas_doc_metadata', { id: visibleId, status: 'approved' })).toEqual({
     denied: true,
   });
+  expect((await call(read.access_token, 'atlas_db_list', {})).map((d: { id: string }) => d.id)).toEqual([database]);
+  expect(await call(read.access_token, 'atlas_db_schema', { database: hiddenDatabase })).toEqual({ denied: true });
+  expect((await call(read.access_token, 'atlas_db_query', { database })).rows[0].values.Name).toBe('Cobalt lead');
+  expect(await call(read.access_token, 'atlas_db_row_page', { database, row: rowIds[0] })).toMatchObject({ pageId: null });
+  expect(await call(read.access_token, 'atlas_db_row_page', { database, row: rowIds[0], markdown: 'Read token write', mode: 'append' })).toHaveProperty('error');
+  expect(await call(read.access_token, 'atlas_db_rows_add', { database, rows: [{ Name: 'Read cannot add' }] })).toHaveProperty('error');
+  expect(await call(write.access_token, 'atlas_db_row_page', { database, row: rowIds[0], markdown: 'Remote quote', expectedRevision: 0 })).toHaveProperty('revision');
+  expect((await call(read.access_token, 'atlas_db_row_page', { database, row: rowIds[0] })).markdown).toContain('Remote quote');
+  expect(await call(write.access_token, 'atlas_db_rows_update', { database, row_ids: rowIds, values: { Name: 'Updated lead' } })).toMatchObject({ updated: 1 });
+  const agentDb = await call(write.access_token, 'atlas_db_create', { project: 'Shared project', name: 'Created remotely' });
+  expect(agentDb).toHaveProperty('id');
+  expect(await call(write.access_token, 'atlas_db_property_add', { database: agentDb.id, property: { name: 'Amount', type: 'number' } })).toMatchObject({ name: 'Amount' });
+  expect(await call(write.access_token, 'atlas_db_rows_add', { database: agentDb.id, rows: [{ Name: 'New lead', Amount: 20 }] })).toMatchObject({ added: 1 });
+  const sheetFetch = vi.fn().mockImplementation(() => Promise.resolve(new Response('Name\nSheet lead', { headers: { 'content-type': 'text/csv' } })));
+  vi.stubGlobal('fetch', sheetFetch);
+  const sheetArgs = { database, sheet_link: 'https://docs.google.com/spreadsheets/d/test_sheet/edit#gid=0', key_property: 'Name' };
+  expect(await call(read.access_token, 'atlas_db_import_sheet', sheetArgs)).toHaveProperty('error');
+  expect(await call(write.access_token, 'atlas_db_import_sheet', { ...sheetArgs, database: hiddenDatabase })).toEqual({ denied: true });
+  expect(sheetFetch).not.toHaveBeenCalled();
+  expect(await call(write.access_token, 'atlas_db_import_sheet', sheetArgs)).toMatchObject({ added: 1, updated: 0 });
+  expect(await call(write.access_token, 'atlas_db_import_sheet', sheetArgs)).toMatchObject({ count: 0, added: 0 });
   await t.run((ctx) =>
     ctx.db.patch('grants', permissionId, {
       perms: { chat: 'none', issues: 'view', docs: 'view', boards: 'view', agents: 'none' },
@@ -248,6 +275,10 @@ test('remote HTTP sign-in consent reaches only the live human workspace/folder g
   expect((await call(read.access_token, 'atlas_doc_read', { id: visibleId })).markdown).toContain(
     'Approved remote edit',
   );
+  expect(await call(write.access_token, 'atlas_db_rows_update', { database, row_ids: rowIds, values: { Name: 'After access removal' } })).toEqual({ denied: true });
+  expect(await call(write.access_token, 'atlas_db_row_page', { database, row: rowIds[0], markdown: 'Denied', mode: 'append' })).toEqual({ denied: true });
+  expect(await call(write.access_token, 'atlas_db_import_sheet', sheetArgs)).toEqual({ denied: true });
+  expect(sheetFetch).toHaveBeenCalledTimes(2);
   const connections = await guest.query(api.mcpOAuth.list, { paginationOpts: { numItems: 20, cursor: null } });
   const writeGrant = connections.page.find((connection) => connection.scope === 'write')!;
   await rpc('mutation', 'mcpOAuth:revoke', { grantId: writeGrant.id });

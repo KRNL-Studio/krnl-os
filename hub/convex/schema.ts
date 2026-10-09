@@ -1,5 +1,13 @@
 import { defineSchema, defineTable } from 'convex/server';
 import { v } from 'convex/values';
+import { propertyTypes } from '../shared/databases';
+
+export const databaseProperty = v.object({
+  id: v.string(),
+  name: v.string(),
+  type: v.union(...propertyTypes.map((t) => v.literal(t))),
+  settings: v.optional(v.any()),
+});
 
 /*
  * Atlas is rooms inside rooms. A workspace is the outer room (a team: "KRNL");
@@ -60,6 +68,143 @@ export const runSettings = v.object({
 });
 
 export default defineSchema({
+  databaseRelationEdges: defineTable({
+    sourceId: v.id('databaseRows'),
+    propertyId: v.string(),
+    targetId: v.id('databaseRows'),
+    databaseId: v.id('databases'),
+  })
+    .index('by_sourceId_and_propertyId', ['sourceId', 'propertyId'])
+    .index('by_targetId', ['targetId']),
+  databaseForms: defineTable({
+    workspaceId: v.id('workspaces'),
+    databaseId: v.id('databases'),
+    name: v.string(),
+    fields: v.array(v.object({ propertyId: v.string(), label: v.string(), help: v.string(), required: v.boolean() })),
+    defaults: v.any(),
+    thankYou: v.string(),
+    redirect: v.optional(v.string()),
+    enabled: v.boolean(),
+    tokenHash: v.optional(v.string()),
+    token: v.optional(v.string()),
+    publishedBy: v.optional(v.id('members')),
+    actorId: v.id('members'),
+  })
+    .index('by_databaseId', ['databaseId'])
+    .index('by_tokenHash', ['tokenHash']),
+  databaseTemplates: defineTable({
+    workspaceId: v.id('workspaces'),
+    databaseId: v.id('databases'),
+    name: v.string(),
+    values: v.any(),
+    pageId: v.optional(v.id('docs')),
+    order: v.number(),
+  }).index('by_databaseId', ['databaseId']),
+  databaseConfirmations: defineTable({
+    workspaceId: v.id('workspaces'),
+    databaseId: v.id('databases'),
+    by: v.id('members'),
+    signature: v.string(),
+    targets: v.array(v.object({ rowId: v.id('databaseRows'), snapshot: v.string() })),
+    totalMatched: v.number(),
+    cursor: v.union(v.string(), v.null()),
+    batchId: v.string(),
+    expiresAt: v.number(),
+  }),
+  databaseComments: defineTable({
+    workspaceId: v.id('workspaces'),
+    databaseId: v.id('databases'),
+    rowId: v.id('databaseRows'),
+    body: v.string(),
+    by: v.id('members'),
+  }).index('by_rowId', ['rowId']),
+  databases: defineTable({
+    workspaceId: v.id('workspaces'),
+    projectId: v.optional(v.id('projects')),
+    folderId: v.optional(v.id('folders')),
+    name: v.string(),
+    icon: v.optional(v.string()),
+    description: v.string(),
+    properties: v.array(databaseProperty),
+    rowCount: v.number(),
+    nextSequence: v.number(),
+    storedComputed: v.optional(v.array(v.string())),
+    computedLeases: v.optional(v.array(v.object({ propertyId: v.string(), expiresAt: v.number() }))),
+    computedRelations: v.optional(v.array(v.string())),
+    defaultTemplateId: v.optional(v.id('databaseTemplates')),
+    watchers: v.optional(v.array(v.id('members'))),
+    createdBy: v.id('members'),
+    archived: v.boolean(),
+    conversion: v.optional(
+      v.object({
+        propertyId: v.string(),
+        batchId: v.string(),
+        cursor: v.union(v.string(), v.null()),
+        target: databaseProperty,
+      }),
+    ),
+  })
+    .index('by_workspaceId_and_projectId', ['workspaceId', 'projectId'])
+    .index('by_workspaceId', ['workspaceId']),
+  databaseRows: defineTable({
+    workspaceId: v.id('workspaces'),
+    databaseId: v.id('databases'),
+    values: v.any(),
+    order: v.number(),
+    createdBy: v.id('members'),
+    editedBy: v.id('members'),
+    editedAt: v.number(),
+    archived: v.boolean(),
+    sequence: v.number(),
+    pageId: v.optional(v.id('docs')),
+    parentId: v.optional(v.id('databaseRows')),
+    ancestors: v.optional(v.array(v.id('databaseRows'))),
+    hierarchyOrder: v.optional(v.array(v.number())),
+    searchText: v.string(),
+    computedErrors: v.optional(v.any()),
+    pendingConversion: v.optional(
+      v.object({ propertyId: v.string(), batchId: v.string(), value: v.any(), searchText: v.string() }),
+    ),
+  })
+    .index('by_databaseId', ['databaseId'])
+    .index('by_databaseId_and_parentId', ['databaseId', 'parentId'])
+    .searchIndex('search_text', { searchField: 'searchText', filterFields: ['workspaceId', 'databaseId'] }),
+  databaseViews: defineTable({
+    databaseId: v.id('databases'),
+    workspaceId: v.id('workspaces'),
+    name: v.string(),
+    type: v.union(
+      v.literal('table'),
+      v.literal('board'),
+      v.literal('list'),
+      v.literal('gallery'),
+      v.literal('calendar'),
+      v.literal('timeline'),
+    ),
+    config: v.any(),
+    order: v.number(),
+    visibility: v.optional(v.union(v.literal('shared'), v.literal('personal'))),
+    createdBy: v.optional(v.id('members')),
+  }).index('by_databaseId', ['databaseId']),
+  databaseChanges: defineTable({
+    workspaceId: v.id('workspaces'),
+    databaseId: v.id('databases'),
+    rowId: v.id('databaseRows'),
+    propertyId: v.string(),
+    kind: v.optional(v.literal('created')),
+    before: v.any(),
+    after: v.any(),
+    by: v.id('members'),
+    at: v.number(),
+    batchId: v.string(),
+    undoDatabaseId: v.optional(v.id('databases')),
+    derived: v.optional(v.boolean()),
+    undoneBy: v.optional(v.string()),
+    pending: v.optional(v.boolean()),
+  })
+    .index('by_rowId', ['rowId'])
+    .index('by_databaseId_and_batchId', ['databaseId', 'batchId'])
+    .index('by_undoDatabaseId_and_batchId', ['undoDatabaseId', 'batchId']),
   users: defineTable({
     // Optional so rows made while sign-in ran on Convex Auth still validate;
     // those rows have none and are never matched to a WorkOS session.
@@ -228,6 +373,8 @@ export default defineSchema({
   }).index('by_issueId', ['issueId']),
 
   docs: defineTable({
+    databaseRowId: v.optional(v.id('databaseRows')),
+    databaseTemplateId: v.optional(v.id('databaseTemplates')),
     workspaceId: v.id('workspaces'),
     projectId: v.optional(v.id('projects')),
     parentId: v.optional(v.id('docs')),

@@ -51,7 +51,7 @@ export const list = query({
     const names = new Map<string, Doc<'members'> | null>();
     const out = [];
     for (const d of rows) {
-      if (!!d.archived !== !!archived) continue;
+      if (d.databaseRowId || d.databaseTemplateId || !!d.archived !== !!archived) continue;
       const place = await ac.docPlace(d, byId);
       if (!(await ac.open(place.folderId))) continue;
       const folderId = place.folderId === UNRESOLVED ? undefined : place.folderId;
@@ -186,6 +186,17 @@ export const update = mutation({
   returns: v.null(),
   handler: async (ctx, { docId, title, icon, archived, font }) => {
     const { doc, me } = await editable(ctx, docId);
+    if (doc.databaseTemplateId && (title !== undefined || archived !== undefined)) fail('bad_request', 'Use template settings');
+    if (doc.databaseRowId && (title !== undefined || archived !== undefined)) {
+      const { databaseFor, updateFor } = await import('./databases');
+      const row = await ctx.db.get('databaseRows', doc.databaseRowId);
+      if (!row) fail('not_found', 'No such row');
+      const database = await databaseFor(ctx, me, row.databaseId, 'edit');
+      const property = database.properties.find((p) => p.type === 'title')!;
+      await updateFor(ctx, me, database, row._id, title !== undefined ? { [property.id]: title.trim().slice(0, 2000) || 'Untitled' } : {}, crypto.randomUUID(), undefined, archived);
+      title = undefined;
+      archived = undefined;
+    }
     const patch: Partial<Doc<'docs'>> = { updatedAt: Date.now(), updatedBy: me._id };
     if (title !== undefined) {
       patch.title = title.trim().slice(0, 200) || 'Untitled';

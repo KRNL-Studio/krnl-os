@@ -5,12 +5,22 @@
 // Realtime topics and tables it read; the client listens on those topics and re-runs
 // the query only when a write lands on one of its tables. A mutation's answer lists
 // the topics it wrote, so the writer's own queries refresh without waiting.
+import {
+  compareKeys,
+  cursorKeys,
+  encodeCursor,
+  rowKeys,
+  type ViewRequest,
+  type ViewResult,
+} from '../../shared/databases';
 import { REALTIME_SUBSCRIBE_STATES, RealtimeClient, type RealtimeChannel } from '@supabase/realtime-js';
 import { getFunctionName } from 'convex/server';
 import { ConvexError, convexToJson, jsonToConvex, type Value } from 'convex/values';
 
 type Dep = { topic: string; tables: string[] };
-type Result = { status: 'success'; value: any; deps?: Dep[]; writes?: Dep[] } | { status: 'error'; errorMessage: string; errorData?: any; code?: string };
+type Result =
+  | { status: 'success'; value: any; deps?: Dep[]; writes?: Dep[] }
+  | { status: 'error'; errorMessage: string; errorData?: any; code?: string };
 type Kind = 'query' | 'mutation' | 'action';
 type TokenFetcher = (args: { forceRefreshToken: boolean }) => Promise<string | null | undefined>;
 
@@ -54,6 +64,7 @@ export class ConvexReactClient {
   private flushing = false;
   private fetchToken: TokenFetcher | null = null;
   private onAuthChange: ((isAuthenticated: boolean) => void) | null = null;
+  private databasePatches: Promise<void> = Promise.resolve();
   private topics = new Map<string, { channel: RealtimeChannel; count: number }>();
   private hiddenAt = 0;
   readonly realtime: RealtimeClient | null;
@@ -63,7 +74,10 @@ export class ConvexReactClient {
     this.base = (opts.apiBase ?? address ?? '').replace(/\/+$/, '');
     const url = opts.realtimeUrl ?? import.meta.env.VITE_SUPABASE_URL;
     const key = opts.realtimeKey ?? import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY;
-    this.realtime = url && key ? new RealtimeClient(`${String(url).replace(/^http/, 'ws')}/realtime/v1`, { params: { apikey: key } }) : null;
+    this.realtime =
+      url && key
+        ? new RealtimeClient(`${String(url).replace(/^http/, 'ws')}/realtime/v1`, { params: { apikey: key } })
+        : null;
     if (typeof document !== 'undefined') {
       // A tab that slept may have missed changes: refresh what it shows when it wakes.
       document.addEventListener('visibilitychange', () => {
@@ -118,12 +132,18 @@ export class ConvexReactClient {
       setTimeout(() => void this.flush(), 0);
     }
     if (!batch.length) return;
-    const body = JSON.stringify({ calls: batch.map((p) => ({ kind: p.kind, path: p.name, args: convexToJson((p.args ?? {}) as Value) })) });
+    const body = JSON.stringify({
+      calls: batch.map((p) => ({ kind: p.kind, path: p.name, args: convexToJson((p.args ?? {}) as Value) })),
+    });
     let results: Result[] | null = null;
     for (let attempt = 0; attempt < 4 && !results; attempt++) {
       try {
         const token = await this.token(attempt > 0);
-        const res = await fetch(`${this.base}/api/rpc`, { method: 'POST', headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) }, body });
+        const res = await fetch(`${this.base}/api/rpc`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
+          body,
+        });
         if (res.status === 401 && attempt < 1) continue;
         if (res.status === 401) {
           results = batch.map(() => ({ status: 'error', errorMessage: 'Unauthenticated', code: 'unauthenticated' }));
@@ -132,7 +152,8 @@ export class ConvexReactClient {
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         results = ((await res.json()) as { results: Result[] }).results;
       } catch (e) {
-        if (attempt === 3) results = batch.map(() => ({ status: 'error', errorMessage: (e as Error).message || 'Network error' }));
+        if (attempt === 3)
+          results = batch.map(() => ({ status: 'error', errorMessage: (e as Error).message || 'Network error' }));
         else await new Promise((r) => setTimeout(r, 300 * 2 ** attempt));
       }
     }
@@ -201,6 +222,16 @@ export class ConvexReactClient {
   }
 
   /** Subscribe to a query; `onChange` runs whenever its value (or error) changes. */
+  prime(ref: any, args: any, value: any, source: { ref: any; args: any }) {
+    const e = this.entry(nameOf(ref), args);
+    if (e.loaded) return;
+    const from = this.entries.get(keyOf(nameOf(source.ref), source.args));
+    e.value = value;
+    e.loaded = true;
+    e.stale = false;
+    if (from) this.setDeps(e, from.deps);
+  }
+
   subscribe(name: string, args: any, onChange: () => void): () => void {
     const e = this.entry(name, args);
     e.listeners.add(onChange);
@@ -211,12 +242,15 @@ export class ConvexReactClient {
       e.watchers--;
       if (e.watchers <= 0) {
         // Keep the value briefly, so navigating back is instant, then let it go.
-        setTimeout(() => {
-          if (e.watchers <= 0 && !e.inflight) {
-            this.setDeps(e, []);
-            this.entries.delete(e.key);
-          }
-        }, 30_000);
+        setTimeout(
+          () => {
+            if (e.watchers <= 0 && !e.inflight) {
+              this.setDeps(e, []);
+              this.entries.delete(e.key);
+            }
+          },
+          e.name === 'databases:view' ? 0 : 30_000,
+        );
       }
     };
   }
@@ -225,7 +259,8 @@ export class ConvexReactClient {
   current(name: string, args: any): { value: any; error: Error | null; loaded: boolean } {
     const key = keyOf(name, args);
     for (let i = this.overlays.length - 1; i >= 0; i--) {
-      if (this.overlays[i].values.has(key)) return { value: this.overlays[i].values.get(key), error: null, loaded: true };
+      if (this.overlays[i].values.has(key))
+        return { value: this.overlays[i].values.get(key), error: null, loaded: true };
     }
     const e = this.entries.get(key);
     return e ? { value: e.value, error: e.error, loaded: e.loaded } : { value: undefined, error: null, loaded: false };
@@ -250,7 +285,9 @@ export class ConvexReactClient {
     if (!this.realtime) return;
     let subscribedOnce = false;
     const channel = this.realtime.channel(topic, { config: { broadcast: { self: false }, private: false } });
-    channel.on('broadcast', { event: 'changed' }, (msg) => this.changed(topic, (msg.payload?.tables as string[]) ?? []));
+    channel.on('broadcast', { event: 'changed' }, (msg) =>
+      this.changed(topic, (msg.payload?.tables as string[]) ?? []),
+    );
     channel.subscribe((status) => {
       if (status === REALTIME_SUBSCRIBE_STATES.SUBSCRIBED) {
         // After a reconnect, anything may have changed while we were away.
@@ -280,14 +317,143 @@ export class ConvexReactClient {
 
   private invalidate(writes: { topic: string; tables: string[] | null }[]): Promise<void>[] {
     const out: Promise<void>[] = [];
+    const databaseEntries: Entry[] = [];
+    const rowIds = new Set(
+      writes.flatMap((w) => (w.tables ?? []).filter((t) => t.startsWith('databaseRow:')).map((t) => t.slice(12))),
+    );
     for (const e of this.entries.values()) {
-      if (!writes.some(({ topic, tables }) => e.deps.some((d) => d.topic === topic && (tables === null || d.tables.some((t) => tables.includes(t)))))) continue;
+      if (
+        !writes.some(({ topic, tables }) =>
+          e.deps.some((d) => d.topic === topic && (tables === null || d.tables.some((t) => tables.includes(t)))),
+        )
+      )
+        continue;
+      if (
+        ['databases:view', 'databases:open', 'databaseLinked:open'].includes(e.name) &&
+        (e.loaded || e.inflight) &&
+        (e.name !== 'databaseLinked:open' || (e.value?.status === 'ready' && e.value.initial)) &&
+        rowIds.size &&
+        !writes.some((w) => w.tables?.includes('databaseSchema'))
+      ) {
+        databaseEntries.push(e);
+        continue;
+      }
+      // Metadata refresh resets the page window after a schema change. Old cursors
+      // may have a different type, so retire them without fetching against the new schema.
+      if (
+        e.name === 'databases:view' &&
+        writes.some((w) => w.tables?.includes('databaseSchema') && e.deps.some((d) => d.topic === w.topic))
+      ) {
+        e.stale = true;
+        continue;
+      }
       // Navigation keeps queries cached briefly. Writes must invalidate those
       // too, so subscribing again fetches the current value.
       e.stale = true;
       if (e.watchers > 0 || e.inflight) out.push(this.fetchEntry(e));
     }
+    if (databaseEntries.length) {
+      const patch = this.databasePatches.then(() => this.patchDatabaseEntries(databaseEntries, [...rowIds]));
+      this.databasePatches = patch.catch(() => {});
+      out.push(patch);
+    }
     return out;
+  }
+
+  private async patchDatabaseEntries(entries: Entry[], rowIds: string[]) {
+    await Promise.all(entries.flatMap((e) => (e.inflight ? [e.inflight] : [])));
+    const requestOf = (e: Entry): ViewRequest => (e.args.request ?? e.value.request) as ViewRequest;
+    const groups = new Map<string, Entry[]>();
+    for (const e of entries) {
+      const { cursor: _cursor, limit: _limit, ...request } = requestOf(e);
+      const key = keyOf('databases:changedRows', { databaseId: e.args.databaseId, request });
+      groups.set(key, [...(groups.get(key) ?? []), e]);
+    }
+    await Promise.all(
+      [...groups.values()].map(async (pages) => {
+        const first = pages[0];
+        const { cursor: _cursor, limit: _limit, ...request } = requestOf(first);
+        const dirty = new Set(rowIds);
+        const refresh = new Set(rowIds);
+        if (request.nested) {
+          // A parent's values also determine its loaded descendants' sort keys and context.
+          for (const e of pages) {
+            const value = (e.name !== 'databases:view' ? e.value?.initial : e.value) as ViewResult | undefined;
+            for (const row of value?.rows ?? [])
+              if (row.ancestors?.some((id) => dirty.has(id))) refresh.add(row._id);
+          }
+        }
+        const changed = [...refresh];
+        for (let start = 0; start < changed.length; start += 500) {
+          const ids = changed.slice(start, start + 500);
+          const result = await this.call('query', 'databases:changedRows', {
+            databaseId: first.args.databaseId,
+            request,
+            rowIds: ids,
+          });
+          for (const e of pages) {
+            if (result.status === 'error') {
+              e.error = toError(result);
+              this.emit(e);
+              continue;
+            }
+            const delta = jsonToConvex(result.value) as ViewResult & {
+              databaseState?: { rowCount: number; conversion?: unknown };
+            };
+            const value = (e.name !== 'databases:view' ? e.value.initial : e.value) as ViewResult;
+            const pageRequest = requestOf(e);
+            const lower = pageRequest.cursor ? cursorKeys(pageRequest.cursor) : null;
+            const upper =
+              value.cursor && value.rows.length ? rowKeys(value.rows[value.rows.length - 1], request) : null;
+            const rows = [
+              ...value.rows.filter((r) => !ids.includes(r._id)),
+              ...delta.rows.filter((r) => {
+                const keys = rowKeys(r, request);
+                return (
+                  (!lower || compareKeys(keys, lower, request) > 0) &&
+                  (!upper || compareKeys(keys, upper, request) <= 0)
+                );
+              }),
+            ].sort((a, b) => compareKeys(rowKeys(a, request), rowKeys(b, request), request));
+            let patched = {
+              ...value,
+              rows: rows.slice(0, pageRequest.limit ?? 100),
+              cursor:
+                rows.length > (pageRequest.limit ?? 100) && delta.fingerprint
+                  ? encodeCursor(delta.fingerprint, rowKeys(rows[(pageRequest.limit ?? 100) - 1], request))
+                  : value.cursor,
+              total: delta.total,
+              groups: delta.groups,
+              aggregates: delta.aggregates,
+            };
+            if (request.nested) {
+              const matches = value.rows.filter((r) => !r.contextOnly && !ids.includes(r._id));
+              const oldMatches = value.rows.filter((r) => !r.contextOnly);
+              const upperRow = oldMatches[oldMatches.length - 1];
+              const upperKeys = value.cursor && upperRow ? rowKeys(upperRow, request) : null;
+              for (const row of delta.rows) if (!row.contextOnly) {
+                const keys = rowKeys(row, request);
+                if ((!lower || compareKeys(keys, lower, request) > 0) && (!upperKeys || compareKeys(keys, upperKeys, request) <= 0)) matches.push(row);
+              }
+              const unique = [...new Map(matches.map((r) => [r._id, r])).values()].sort((a, b) => compareKeys(rowKeys(a, request), rowKeys(b, request), request));
+              const selected = unique.slice(0, pageRequest.limit ?? 100);
+              const needed = new Set(selected.flatMap((r) => r.ancestors ?? []));
+              const selectedIds = new Set(selected.map((r) => r._id));
+              const available = new Map([...value.rows, ...delta.rows].map((r) => [r._id, r]));
+              const context = [...needed].filter((id) => !selectedIds.has(id)).flatMap((id) => { const row = available.get(id); return row ? [{ ...row, contextOnly: true }] : []; });
+              patched = { ...patched, rows: [...selected, ...context].sort((a, b) => compareKeys(rowKeys(a, request), rowKeys(b, request), request)), cursor: unique.length > (pageRequest.limit ?? 100) && delta.fingerprint ? encodeCursor(delta.fingerprint, rowKeys(selected[selected.length-1], request)) : value.cursor };
+            }
+            e.value =
+              e.name !== 'databases:view'
+                ? { ...e.value, database: { ...e.value.database, ...delta.databaseState }, initial: patched }
+                : patched;
+            e.error = null;
+            e.stale = false;
+            this.emit(e);
+          }
+        }
+      }),
+    );
   }
 
   /* ------------------------------------------------------------ the Convex client API */
@@ -298,7 +464,11 @@ export class ConvexReactClient {
     return jsonToConvex(r.value);
   }
 
-  async mutation(ref: any, args?: any, opts?: { optimisticUpdate?: (store: LocalStore, args: any) => void }): Promise<any> {
+  async mutation(
+    ref: any,
+    args?: any,
+    opts?: { optimisticUpdate?: (store: LocalStore, args: any) => void },
+  ): Promise<any> {
     const name = nameOf(ref);
     let overlay: { id: number; values: Map<string, any> } | null = null;
     if (opts?.optimisticUpdate) {
@@ -364,7 +534,9 @@ export class ConvexReactClient {
       },
       getAllQueries: (ref: any) => {
         const name = nameOf(ref);
-        return [...this.entries.values()].filter((e) => e.name === name).map((e) => ({ args: e.args, value: this.current(name, e.args).value }));
+        return [...this.entries.values()]
+          .filter((e) => e.name === name)
+          .map((e) => ({ args: e.args, value: this.current(name, e.args).value }));
       },
     };
   }

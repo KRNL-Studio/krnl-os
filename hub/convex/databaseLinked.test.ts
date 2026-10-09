@@ -1,0 +1,112 @@
+import { expect, test } from 'vitest';
+import { api, internal } from './_generated/api';
+import { sha256 } from './keys';
+import { setup, signIn } from '../tests/setup';
+import { blocksNode, documentBlocks, documentMarkdown } from './lib/document';
+import { markdownToBlocks } from './lib/blocknote';
+
+test('linked blocks survive rich/Markdown agent writes and exports without changing source settings', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Linked');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Linked' });
+  const databaseId = await owner.mutation(api.databases.create, { workspaceId, name: 'Pipeline' });
+  await owner.mutation(api.databases.rowsAdd, { databaseId, rows: [{ title: 'Acme' }, { title: 'Bee' }] });
+  const source = (await owner.query(api.databases.get, { databaseId })).views[0];
+  const docId = await owner.mutation(api.docs.create, { workspaceId, title: 'Dashboard' });
+  await t.finishAllScheduledFunctions(() => {});
+  const config = { filters: { propertyId: 'title', op: 'equals', value: 'Acme' }, visibleProperties: ['title'] };
+  const blocks = [
+    { id: 'linked', type: 'databaseView', props: { databaseId, viewId: source._id, config: JSON.stringify(config) } },
+  ];
+  const first = await owner.action(internal.docsNode.readDocument, { docId });
+  await owner.action(internal.docsNode.writeDocument, { docId, blocks, expectedRevision: first.revision });
+  const { key } = await owner.mutation(api.keys.create, { workspaceId, label: 'Linked test' });
+  const tokenHash = await sha256(key);
+  const agent = 'linked-agent';
+  await t.mutation(internal.agentApi.call, { tokenHash, agent, action: 'checkin', args: {} });
+  const http = async (action: string, args: unknown) => {
+    const response = await t.fetch('/api/agent', {
+      method: 'POST',
+      headers: { 'authorization': `Bearer ${key}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ agent, action, args }),
+    });
+    expect(response.status).toBe(200);
+    return (await response.json()).result;
+  };
+  const current = await http('doc_read', { id: docId });
+  const exact = await http('doc_read', { id: docId, format: 'blocks' });
+  expect(exact.blocks[0]).toMatchObject({ type: 'databaseView', props: { databaseId, viewId: source._id } });
+  expect(current.markdown).toContain('Pipeline · Table');
+  expect(current.markdown).toContain(`/databases/${databaseId}`);
+  const node = blocksNode(markdownToBlocks(current.markdown));
+  expect(documentMarkdown(node)).toBe(current.markdown);
+  await http('doc_write', {
+    id: docId,
+    markdown: current.markdown,
+    expectedRevision: current.revision,
+  });
+  const exported = await owner.action(api.knowledge.exportPage, { docId });
+  expect(exported.blocks[0]).toMatchObject({
+    type: 'databaseView',
+    props: { databaseId, viewId: source._id, config: JSON.stringify(config) },
+  });
+  expect(documentBlocks(node)).toEqual(exported.blocks);
+  const linked = await owner.query(api.databaseLinked.open, { docId, databaseId, viewId: source._id, config });
+  expect(linked.status).toBe('ready');
+  expect(linked.initial!.rows.map((r: any) => r.values.title)).toEqual(['Acme']);
+  expect((await owner.query(api.databases.get, { databaseId })).views[0].config).toEqual({});
+});
+
+test('linked reads and picker enforce source ACL and doc access, including revoked folders', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Owner');
+  const viewer = await signIn(t, 'Viewer');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Linked' });
+  await t.run(async (ctx) => {
+    const user = await ctx.db
+      .query('users')
+      .withIndex('by_tokenIdentifier', (q) => q.eq('tokenIdentifier', 'test|Viewer'))
+      .unique();
+    const memberId = await ctx.db.insert('members', {
+      workspaceId,
+      userId: user!._id,
+      name: 'Viewer',
+      kind: 'human',
+      role: 'member',
+    });
+    await ctx.db.insert('grants', {
+      workspaceId,
+      memberId,
+      perms: { docs: 'view', chat: 'none', issues: 'none', boards: 'none', agents: 'none' },
+    });
+  });
+  const projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'Project' });
+  const folderId = await owner.mutation(api.folders.create, { projectId, name: 'Secret' });
+  const databaseId = await owner.mutation(api.databases.create, {
+    workspaceId,
+    projectId,
+    folderId,
+    name: 'Secret pipeline',
+  });
+  await owner.mutation(api.databases.rowsAdd, { databaseId, rows: [{ title: 'Secret lead' }] });
+  const viewId = (await owner.query(api.databases.get, { databaseId })).views[0]._id;
+  const docId = await owner.mutation(api.docs.create, { workspaceId, title: 'Shared doc' });
+  await t.finishAllScheduledFunctions(() => {});
+  const first = await owner.action(internal.docsNode.readDocument, { docId });
+  await owner.action(internal.docsNode.writeDocument, {
+    docId,
+    expectedRevision: first.revision,
+    blocks: [{ type: 'databaseView', props: { databaseId, viewId, config: '{}' } }],
+  });
+  await owner.mutation(api.folders.setAccess, { folderId, members: [] });
+  expect(await viewer.query(api.databaseLinked.open, { docId, databaseId, viewId, config: {} })).toEqual({
+    status: 'no_access',
+  });
+  expect(await viewer.query(api.databaseLinked.picker, { workspaceId })).toEqual([]);
+  const read = await viewer.action(internal.docsNode.readDocument, { docId });
+  expect(read.markdown).toContain('No access');
+  expect(read.markdown).not.toContain('Secret pipeline');
+  expect(read.markdown).not.toContain('Secret lead');
+  const outside = await signIn(t, 'Outside');
+  await expect(outside.query(api.databaseLinked.open, { docId, databaseId, viewId, config: {} })).rejects.toThrow();
+});

@@ -86,7 +86,7 @@ const withoutAgentArg = (tool: McpTool): McpTool => {
 const KNOWLEDGE_PAIR: McpTool[] = [
   {
     name: 'search',
-    description: "Search the user's Atlas knowledge base (documents, chat, issues, boards). Returns result ids for fetch.",
+    description: "Search the user's Atlas knowledge base (documents, database rows, chat, issues, boards). Returns result ids for fetch.",
     inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
     action: 'search',
     readOnly: true,
@@ -186,7 +186,8 @@ export async function handle(req: Request, opts: HandlerOptions = {}): Promise<R
             if (['doc_read', 'doc_write', 'doc_restore', 'knowledge_import', 'knowledge_export'].includes(action)) {
               return await runAction(root, { component: '', udfPath: 'knowledgeTransport:call' }, { mcpTokenHash: p.tokenHash, action, args });
             }
-            if (['doc_metadata', 'doc_move'].includes(action)) return await runMutation(root, { component: '', udfPath: 'agentApi:remoteCall' }, { tokenHash: p.tokenHash, action, args });
+            if (action === 'db_import_sheet') return await runAction(root, { component: '', udfPath: 'databaseSheets:call' }, { mcpTokenHash: p.tokenHash, args });
+            if (['doc_metadata', 'doc_move', 'db_create', 'db_property_add', 'db_rows_add', 'db_rows_update'].includes(action) || (action === 'db_row_page' && (args.markdown !== undefined || args.blocks !== undefined))) return await runMutation(root, { component: '', udfPath: 'agentApi:remoteCall' }, { tokenHash: p.tokenHash, action, args });
             const read = (name: string, a: Record<string, unknown>) => runQuery(root, { component: '', udfPath: 'agentApi:remoteRead' }, { tokenHash: p.tokenHash, action: name, args: a });
             if (action === 'search' || action === 'fetch') return await knowledgePair(action, args, read);
             return await read(action, args);
@@ -244,6 +245,12 @@ export async function handle(req: Request, opts: HandlerOptions = {}): Promise<R
     const found = router.lookup(path, req.method);
     if (found) {
       const root = newRoot(null);
+      if (path.startsWith('/api/forms/')) {
+        // The form action caps the request stream before parsing it.
+        const res = await runHttp(root, found[0]._handler ?? found[0], req);
+        later.push(...root.background);
+        return res;
+      }
       const body = req.method === 'GET' || req.method === 'HEAD' ? undefined : await req.text();
       if (path === '/api/agent') {
         const token = /^Bearer\s+(\S+)$/i.exec(req.headers.get('authorization') ?? '')?.[1];

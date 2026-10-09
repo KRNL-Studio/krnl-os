@@ -25,6 +25,9 @@ const textExpr = (path: string) =>
 // encoded blob) would otherwise exceed Postgres's 1 MB tsvector limit and fail the write.
 export const SEARCH_INDEX_CHARS = 100_000;
 export const tsvExpr = (path: string) => `to_tsvector('simple', left(${textExpr(path)}, ${SEARCH_INDEX_CHARS}))`;
+// The scope lexeme starts with punctuation that tsQuery never emits, so it
+// cannot make an ordinary title/text search match the database ID itself.
+export const databaseSearchExpr = () => `(${tsvExpr('searchText')} || array_to_tsvector(array['~database:' || coalesce(doc->>'databaseId', '')]))`;
 
 function indexName(prefix: string, tbl: string, name: string) {
   const plain = `${prefix}_${tbl.replace(/[^a-zA-Z0-9]/g, '_')}_${name}`.toLowerCase();
@@ -45,6 +48,10 @@ export function ddl(schema = 'atlas'): string {
   doc jsonb not null
 );`,
     `create index if not exists documents_by_creation_time on ${DOCS} (tbl, creation_time, id);`,
+    `create index if not exists database_rows_values on ${DOCS} using gin ((doc->'values') jsonb_path_ops) where tbl = 'databaseRows';`,
+    `create index if not exists database_rows_ancestors on ${DOCS} using gin ((doc->'ancestors') jsonb_path_ops) where tbl = 'databaseRows';`,
+    `create index if not exists database_rows_order on ${DOCS} ((doc->>'databaseId'), ((doc->>'order')::double precision), id) where tbl = 'databaseRows';`,
+    `create index if not exists database_rows_search_scope on ${DOCS} using gin (${databaseSearchExpr()}) where tbl = 'databaseRows';`,
     `alter table ${DOCS} enable row level security;`,
     // File storage: the bytes of ctx.storage uploads (see server/files.ts).
     `create table if not exists ${schema}.files (

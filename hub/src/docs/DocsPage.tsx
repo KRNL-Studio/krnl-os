@@ -1,5 +1,5 @@
 import { useDeferredValue, useEffect, useState } from 'react';
-import { useAction, useQuery } from 'convex/react';
+import { useAction, useConvex, useMutation, useQuery } from 'convex/react';
 import { prefetchDocs } from '@/lib/prefetch';
 import { Link, useNavigate, useParams } from 'react-router';
 import { formatDistanceToNowStrict } from 'date-fns';
@@ -45,6 +45,9 @@ function DocsLibrary({ projectId }: { projectId?: string }) {
   const [archived, setArchived] = useState(false);
   const [folder, setFolder] = useState('all');
   const [creating, setCreating] = useState(false);
+  const backend = useConvex();
+  const databases = useQuery(api.databases.list, { workspaceId: w.workspace._id, projectId: projectId as Id<'projects'> | undefined });
+  const createDatabase = useMutation(api.databases.create);
   const importDocument = useAction(api.knowledge.importDocument);
   const navigate = useNavigate();
   const tree = useFolders(projectId);
@@ -70,6 +73,14 @@ function DocsLibrary({ projectId }: { projectId?: string }) {
     } finally {
       setCreating(false);
     }
+  };
+  const newDatabase = async (fromSheet = false) => {
+    setCreating(true);
+    try {
+      const id = await createDatabase({ workspaceId: w.workspace._id, projectId: projectId as Id<'projects'> | undefined, folderId: selectedFolder, name: 'Untitled database' });
+      navigate(`/w/${w.workspace._id}${projectId ? `/p/${projectId}` : ''}/databases/${id}${fromSheet ? '?import=sheet' : ''}`);
+    } catch (e) { toast.error(errorText(e)); }
+    finally { setCreating(false); }
   };
 
   return (
@@ -101,6 +112,8 @@ function DocsLibrary({ projectId }: { projectId?: string }) {
                 <ChevronDown />
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end" className="min-w-44">
+                <DropdownMenuItem onClick={() => void newDatabase()}>Database</DropdownMenuItem>
+                <DropdownMenuItem onClick={() => void newDatabase(true)}>New database from a Google Sheet</DropdownMenuItem>
                 {Object.entries(templates).map(([value, item]) => (
                   <DropdownMenuItem key={value} onClick={() => void newDoc(value as DocType)}>
                     {item.label}
@@ -140,6 +153,7 @@ function DocsLibrary({ projectId }: { projectId?: string }) {
           <SearchResults key={`${w.workspace._id}:${q}`} workspaceId={w.workspace._id} q={q} />
         ) : (
           <>
+            {!archived && !typeFilter && !statusFilter && databases?.filter((d) => folder === 'all' || (folder === 'none' ? !d.folderId : d.folderId === selectedFolder)).map((d) => <Link key={d._id} to={`/w/${d.workspaceId}${d.projectId ? `/p/${d.projectId}` : ''}/databases/${d._id}`} onMouseEnter={() => { void import('@/databases/DatabasePage'); backend.prefetch(api.databases.open, { databaseId: d._id }); }} onFocus={() => backend.prefetch(api.databases.open, { databaseId: d._id })} className="flex items-center gap-3 border-b px-2 py-3 hover:bg-muted/50"><span className="text-lg" aria-hidden>{d.icon ?? '▦'}</span><span className="min-w-0 flex-1"><span className="block truncate font-medium">{d.name}</span><span className="text-xs text-muted-foreground">Database · {d.rowCount.toLocaleString('en-IN')} rows</span></span></Link>)}
             {filtersOpen && (
               <div id="document-filters" className="mb-4 flex flex-wrap items-center gap-3 border-b pb-4">
                 <label className="flex items-center gap-2 text-xs text-muted-foreground">
