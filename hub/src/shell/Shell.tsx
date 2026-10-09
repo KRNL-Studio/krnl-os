@@ -27,6 +27,7 @@ import {
 } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
+import { PresenceProvider } from './presence';
 import {
   Sidebar,
   SidebarContent,
@@ -122,27 +123,29 @@ function ShellFrame({ data }: { data: WorkspaceData }) {
   );
   return (
     <ShellActions.Provider value={actions}>
-      <TooltipProvider>
-        <SidebarProvider>
-          <AppSidebar data={data} />
-          <SidebarInset className="min-w-0">
-            <Suspense fallback={<PageLoading />}>
-              <Outlet />
-            </Suspense>
-          </SidebarInset>
-        </SidebarProvider>
-      </TooltipProvider>
-      <CommandMenu
-        open={paletteOpen}
-        onOpenChange={setPaletteOpen}
-        onNewProject={() => setNewProject(true)}
-        onInvite={() => setInvite(true)}
-      />
-      <NewProjectDialog open={newProject} onOpenChange={setNewProject} />
-      <InviteDialog open={invite} onOpenChange={setInvite} />
-      <Suspense fallback={null}>
-        <KnowledgeWebMcp key={data.workspace._id} />
-      </Suspense>
+      <PresenceProvider>
+        <TooltipProvider>
+          <SidebarProvider>
+            <AppSidebar data={data} />
+            <SidebarInset className="min-w-0">
+              <Suspense fallback={<PageLoading />}>
+                <Outlet />
+              </Suspense>
+            </SidebarInset>
+          </SidebarProvider>
+        </TooltipProvider>
+        <CommandMenu
+          open={paletteOpen}
+          onOpenChange={setPaletteOpen}
+          onNewProject={() => setNewProject(true)}
+          onInvite={() => setInvite(true)}
+        />
+        <NewProjectDialog open={newProject} onOpenChange={setNewProject} />
+        <InviteDialog open={invite} onOpenChange={setInvite} />
+        <Suspense fallback={null}>
+          <KnowledgeWebMcp key={data.workspace._id} />
+        </Suspense>
+      </PresenceProvider>
     </ShellActions.Provider>
   );
 }

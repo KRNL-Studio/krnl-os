@@ -1,7 +1,7 @@
 import { v } from 'convex/values';
 import { mutation, query } from './_generated/server';
 import schema, { perms as permsV, role as roleV } from './schema';
-import { fail, isAdmin, memberOf, requireMember } from './lib/access';
+import { FEATURES, fail, isAdmin, memberOf, permsFor, requireMember, visibleProjectIds } from './lib/access';
 import type { Id } from './_generated/dataModel';
 
 const memberOut = v.object({
@@ -70,6 +70,79 @@ export const mentionable = query({
         if (m.removed) continue;
         const user = m.userId ? await ctx.db.get('users', m.userId) : null;
         out.push({ id: m._id, name: m.name, kind, avatarUrl: user?.avatarUrl });
+      }
+    }
+    return out;
+  },
+});
+
+/** Everyone who can reach a project, for its People panel: the members whose
+ *  effective access there is more than nothing. Anyone who can see the project
+ *  sees who else is in it; what each of them may do is for admins only, as in `list`. */
+export const ofProject = query({
+  args: { projectId: v.id('projects') },
+  returns: v.array(
+    v.object({
+      id: v.id('members'),
+      name: v.string(),
+      kind: v.union(v.literal('human'), v.literal('agent')),
+      role: roleV,
+      avatarUrl: v.optional(v.string()),
+      // How they got in: an admin role, a workspace-wide grant, or a grant for this project only.
+      via: v.union(v.literal('admin'), v.literal('workspace'), v.literal('project')),
+      perms: v.optional(permsV),
+      // Agents only: what the agent (or the device agent it runs as) last said it was doing.
+      doing: v.optional(v.string()),
+      lastSeen: v.optional(v.number()),
+    }),
+  ),
+  handler: async (ctx, { projectId }) => {
+    const project = await ctx.db.get('projects', projectId);
+    if (!project) return [];
+    const me = await memberOf(ctx, project.workspaceId);
+    if (!me) return [];
+    const mine = await visibleProjectIds(ctx, me);
+    if (mine !== 'all' && !mine.has(projectId)) return [];
+    const admin = isAdmin(me);
+    const out = [];
+    for (const kind of ['human', 'agent'] as const) {
+      const rows = await ctx.db
+        .query('members')
+        .withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', project.workspaceId).eq('kind', kind))
+        .take(500);
+      for (const m of rows) {
+        if (m.removed) continue;
+        const perms = await permsFor(ctx, m, projectId);
+        if (FEATURES.every((f) => perms[f] === 'none')) continue;
+        const scoped = await ctx.db
+          .query('grants')
+          .withIndex('by_memberId_and_projectId', (q) => q.eq('memberId', m._id).eq('projectId', projectId))
+          .unique();
+        const wide = await ctx.db
+          .query('grants')
+          .withIndex('by_memberId_and_projectId', (q) => q.eq('memberId', m._id).eq('projectId', undefined))
+          .unique();
+        const wideOpen = !!wide && FEATURES.some((f) => wide.perms[f] !== 'none');
+        const via = isAdmin(m) ? 'admin' : scoped && !wideOpen ? 'project' : 'workspace';
+        const user = m.userId ? await ctx.db.get('users', m.userId) : null;
+        let status = null;
+        if (kind === 'agent') {
+          for (const id of [m._id, m.agent?.hostId]) {
+            if (!id || status) continue;
+            status = await ctx.db.query('agentStatus').withIndex('by_memberId', (q) => q.eq('memberId', id)).unique();
+          }
+        }
+        out.push({
+          id: m._id,
+          name: m.name,
+          kind,
+          role: m.role,
+          avatarUrl: user?.avatarUrl,
+          via: via as 'admin' | 'workspace' | 'project',
+          perms: admin ? perms : undefined,
+          doing: status?.doing,
+          lastSeen: status?.lastSeen,
+        });
       }
     }
     return out;
