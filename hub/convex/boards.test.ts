@@ -33,3 +33,35 @@ test('outsiders cannot read or change boards', async () => {
   expect(await stranger.query(api.boards.ops, { boardId, after: 0 })).toEqual([]);
   await expect(stranger.mutation(api.boards.appendOps, { boardId, ops: [] })).rejects.toThrow();
 });
+
+test('archived boards do not push active boards out of the library (BOARD-8)', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Rohit');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
+  const seed = await owner.mutation(api.boards.create, { workspaceId, name: 'Seed' });
+  const createdBy = (await t.run((ctx) => ctx.db.get('boards', seed)))!.createdBy;
+  // More archived boards than the list reads at once; they used to fill its window.
+  await t.run(async (ctx) => {
+    for (let i = 0; i < 500; i++) {
+      await ctx.db.insert('boards', { workspaceId, name: `Old ${i}`, theme: 'paper', board: '{}', snapshotAt: 0, createdBy, updatedBy: createdBy, updatedAt: Date.now(), archived: true });
+    }
+  });
+  await owner.mutation(api.boards.create, { workspaceId, name: 'Active' });
+  const names = ((await owner.query(api.boards.list, { workspaceId }))?.boards ?? []).map((b) => b.name);
+  expect(names).toEqual(expect.arrayContaining(['Seed', 'Active']));
+  expect(names).toHaveLength(2);
+});
+
+test('a malformed operation is refused with its batch, so no viewer gets a broken replay (BOARD-6)', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Rohit');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
+  const boardId = await owner.mutation(api.boards.create, { workspaceId, name: 'Plan' });
+  const good = { hid: 'good', label: 'Add card', op: '{"type":"createCard"}', inv: '{"type":"deleteCard"}' };
+  await expect(owner.mutation(api.boards.appendOps, { boardId, ops: [good, { hid: 'bad', label: 'x', op: '{', inv: '{"type":"noop"}' }] })).rejects.toThrow(/valid JSON/);
+  await expect(owner.mutation(api.boards.appendOps, { boardId, ops: [{ hid: 'bad2', label: 'x', op: '{"type":"explode"}', inv: '{"type":"noop"}' }] })).rejects.toThrow(/board operation/);
+  await expect(owner.mutation(api.boards.appendOps, { boardId, ops: [{ hid: 'bad3', label: 'x', op: '{"type":"noop"}', inv: '[]' }] })).rejects.toThrow(/board operation/);
+  expect(await owner.query(api.boards.ops, { boardId, after: 0 })).toEqual([]);
+  await owner.mutation(api.boards.appendOps, { boardId, ops: [good] });
+  expect(await owner.query(api.boards.ops, { boardId, after: 0 })).toHaveLength(1);
+});
