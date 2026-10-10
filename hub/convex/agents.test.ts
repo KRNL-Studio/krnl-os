@@ -71,3 +71,16 @@ test("an agent never gets more than its device key allows", async () => {
   await owner.mutation(api.projects.create, { workspaceId, name: 'Site' });
   await expect(as('claude-code@macbook', 'issue_add', { title: 'Nope', project: 'Site' })).rejects.toThrow(/edit access to issues/);
 });
+
+test('an invited device never takes over an existing agent identity (SEC-2)', async () => {
+  const { t, owner, workspaceId, as } = await paired();
+  await as('codex@macbook', 'checkin', { doing: 'mine' });
+  // An invitation names a device that already hosts agents. Its key must not be rebound to them.
+  const { code } = await owner.mutation(api.keys.startPairing, { workspaceId, label: 'Invitee', invited: true });
+  const r = await t.mutation(internal.keys.redeemPairing, { code, device: 'macbook', found: [] });
+  if (!r.ok) throw new Error(r.error);
+  const invitee = await sha256(r.key);
+  await expect(t.mutation(internal.agentApi.call, { tokenHash: invitee, agent: 'codex@macbook', action: 'checkin', args: {} })).rejects.toThrow(/belongs to another key/);
+  // The original device keeps its agents.
+  await expect(as('codex@macbook', 'checkin', { doing: 'still mine' })).resolves.toBeTruthy();
+});

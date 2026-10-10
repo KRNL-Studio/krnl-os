@@ -106,14 +106,17 @@ export const redeemPairing = internalMutation({
     });
     await ctx.db.patch('pairings', p._id, { keyId, device: device.slice(0, 60), found: found.slice(0, 10) });
     // Setting a device up again takes over its agents, and the named agents
-    // that run as them, so history and mentions carry on.
-    const agents = await ctx.db
-      .query('members')
-      .withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', p.workspaceId).eq('kind', 'agent'))
-      .take(500);
-    const hosts = agents.filter((m) => !m.removed && m.agent?.keyId && !m.agent.hostId && m.name.endsWith(`@${device}`));
-    for (const m of [...hosts, ...agents.filter((m) => hosts.some((h) => h._id === m.agent?.hostId))]) {
-      await ctx.db.patch('members', m._id, { agent: { ...m.agent!, keyId } });
+    // that run as them, so history and mentions carry on. An invitation never does: the device name it
+    // reports is not proof of ownership, so an invited key only ever gets identities of its own.
+    if (!p.invited) {
+      const agents = await ctx.db
+        .query('members')
+        .withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', p.workspaceId).eq('kind', 'agent'))
+        .take(500);
+      const hosts = agents.filter((m) => !m.removed && m.agent?.keyId && !m.agent.hostId && m.name.endsWith(`@${device}`));
+      for (const m of [...hosts, ...agents.filter((m) => hosts.some((h) => h._id === m.agent?.hostId))]) {
+        await ctx.db.patch('members', m._id, { agent: { ...m.agent!, keyId } });
+      }
     }
     const workspace = await ctx.db.get('workspaces', p.workspaceId);
     return { ok: true as const, key, workspace: workspace?.name ?? 'Atlas', label: p.label, invited: !!p.invited };
