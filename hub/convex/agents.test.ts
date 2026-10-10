@@ -84,3 +84,49 @@ test('an invited device never takes over an existing agent identity (SEC-2)', as
   // The original device keeps its agents.
   await expect(as('codex@macbook', 'checkin', { doing: 'still mine' })).resolves.toBeTruthy();
 });
+
+/** Rohit's MacBook, where Priya may start runs, and a Desktop he owns that she may not. Scout runs on the MacBook. */
+async function movable() {
+  const { t, owner, workspaceId, as } = await paired();
+  await as('claude-code@macbook', 'runner_poll', { device: 'macbook', agents: ['claude-code@macbook'] });
+  const { display } = await owner.mutation(api.rooms.createCode, { workspaceId });
+  const priya = await signIn(t, 'Priya');
+  await priya.mutation(api.rooms.enter, { code: display });
+  const { code } = await owner.mutation(api.keys.startPairing, { workspaceId, label: 'Desktop' });
+  const r = await t.mutation(internal.keys.redeemPairing, { code, device: 'desktop', found: [] });
+  if (!r.ok) throw new Error(r.error);
+  const desktop = (action: string, args: object = {}) =>
+    sha256(r.key).then((tokenHash) => t.mutation(internal.agentApi.call, { tokenHash, agent: 'claude-code@desktop', action, args }));
+  await desktop('checkin');
+  const members = await owner.query(api.members.list, { workspaceId });
+  const id = (name: string) => members.find((m) => m.member.name === name)!.member._id;
+  const keys = await owner.query(api.keys.list, { workspaceId });
+  const keyOf = (label: string) => keys.find((k) => k.label === label)!._id;
+  const scout = await owner.mutation(api.agents.createAgent, { workspaceId, name: 'Scout', hostId: id('claude-code@macbook') });
+  await owner.mutation(api.runLimits.update, { keyId: keyOf('MacBook'), settings: { allowed: [id('Priya')], dailyLimit: 20, overrides: [] } });
+  return { t, owner, workspaceId, as, priya, desktop, scout, keyOf, desktopHost: id('claude-code@desktop'), priyaId: id('Priya') };
+}
+
+test('a queued run moved to another device starts only under that device policy (AG-3)', async () => {
+  const { t, owner, priya, desktop, scout, keyOf, desktopHost, priyaId } = await movable();
+  const refused = await priya.action(api.runs.start, { agentId: scout, prompt: 'Scout the plan' });
+  const allowed = await priya.action(api.runs.start, { agentId: scout, prompt: 'Scout again' });
+  await owner.mutation(api.agents.updateAgent, { memberId: scout, hostId: desktopHost });
+  // The desktop never allowed Priya: its claim is refused, and the run does not start there.
+  expect(await desktop('run_claim', { id: refused, device: 'desktop', runner: 'r1' })).toMatchObject({ won: false, status: 'failed' });
+  expect(await t.run((ctx) => ctx.db.get('runs', refused))).toMatchObject({ status: 'failed', deviceKeyId: keyOf('MacBook') });
+  // Once the desktop's owner allows her, the same kind of run is handed over under the desktop's own limits.
+  await owner.mutation(api.runLimits.update, { keyId: keyOf('Desktop'), settings: { allowed: [priyaId], dailyLimit: 20, overrides: [] } });
+  expect(await desktop('run_claim', { id: allowed, device: 'desktop', runner: 'r1', hold: true })).toMatchObject({ won: true });
+  expect(await t.run((ctx) => ctx.db.get('runs', allowed))).toMatchObject({ status: 'running', deviceKeyId: keyOf('Desktop') });
+});
+
+test('an agent cannot move devices while a run it has is still held on the old one (AG-9)', async () => {
+  const { owner, as, scout, desktopHost } = await movable();
+  const runId = await owner.action(api.runs.start, { agentId: scout, prompt: 'Scout the plan' });
+  expect(await as('claude-code@macbook', 'run_claim', { id: runId, device: 'macbook', runner: 'r1' })).toMatchObject({ won: true });
+  await expect(owner.mutation(api.agents.updateAgent, { memberId: scout, hostId: desktopHost })).rejects.toThrow(/still running/);
+  // Once the run has ended and been let go of, it can move.
+  await as('claude-code@macbook', 'run_update', { id: runId, status: 'done' });
+  await expect(owner.mutation(api.agents.updateAgent, { memberId: scout, hostId: desktopHost })).resolves.toBeNull();
+});

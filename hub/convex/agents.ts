@@ -2,7 +2,7 @@ import { v } from 'convex/values';
 import { mutation } from './_generated/server';
 import type { MutationCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
-import { assertCan, fail, isAdmin, requireMember } from './lib/access';
+import { assertCan, fail, heldRun, isAdmin, requireMember } from './lib/access';
 
 /** The device agent a named agent runs as: one that checked in with a key and
  *  is not itself a named agent. */
@@ -54,6 +54,15 @@ export const updateAgent = mutation({
     const me = await requireMember(ctx, agent.workspaceId);
     await assertCan(ctx, me, undefined, 'agents', 'edit');
     const host = hostId ? await hostFor(ctx, agent.workspaceId, hostId) : null;
+    if (host && host.agent.keyId !== agent.agent.keyId) {
+      // A run still held on the old device (its process, its token, its device hold) cannot follow the agent
+      // to another device. Moving waits until it has ended and been let go of.
+      const busy = [
+        ...(await ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', memberId).eq('status', 'running')).take(50)),
+        ...(await ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', memberId).eq('status', 'cancelled')).take(50)),
+      ];
+      if (busy.some(heldRun)) fail('conflict', `${agent.name} is still running on its device. Let its run end before moving it.`);
+    }
     await ctx.db.patch('members', memberId, {
       agent: {
         ...agent.agent,

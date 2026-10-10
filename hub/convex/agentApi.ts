@@ -12,7 +12,7 @@ import { internalMutation, internalQuery } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { access, assertCanAt, atLeast, fail, folderPath, foldersOf, foreignRun, foreignStarters, heldRun, heldRuns, HISTORY_CLOSED, liveRun, ownerRuns, heardAt, STALE_OWNER_RUN_MS, RUNS_READ, runStarters, sealTo, seesOwn, startersOf, visibleProjectIds, type Access, type Feature, type Place } from './lib/access';
-import { deviceFor } from './lib/runPolicy';
+import { deviceFor, refuseMovedRun } from './lib/runPolicy';
 import { keepSession } from './lib/sessions';
 import { keyFor, newSecret, sha256 } from './keys';
 import { limiter } from './agentLimits';
@@ -1353,6 +1353,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
               await withhold(ctx, r, agent);
               continue;
             }
+            if (await refuseMovedRun(ctx, key, r)) continue;
             if (!sealed && foreignRun(r, key)) {
               await waitFor(ctx, r, OLD_KIT);
               continue;
@@ -1398,6 +1399,8 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       return { won: false, status: 'failed' };
     }
     const key = (await ctx.db.get('apiKeys', me.agent!.keyId!))!;
+    // A run moved here from another device is started only under this device's own policy.
+    if (await refuseMovedRun(ctx, key, run)) return { won: false, status: 'failed' };
     if (a.hold !== true && foreignRun(run, key)) {
       await waitFor(ctx, run, OLD_KIT);
       return { won: false, status: 'queued' };
