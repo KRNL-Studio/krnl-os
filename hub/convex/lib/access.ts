@@ -470,11 +470,13 @@ export function access(ctx: Ctx, m: Doc<'members'>) {
         if (!parent) return { projectId: doc.projectId, folderId: UNRESOLVED };
         top = parent;
       }
+      // A page under a removed or archived database page cannot be placed: it is restricted, as an
+      // unresolved top page is, so lists skip it and only an owner or admin can reach it to repair it.
       if (top.databaseTemplateId) {
         const template = await ctx.db.get('databaseTemplates', top.databaseTemplateId);
         const database = template ? await ctx.db.get('databases', template.databaseId) : null;
         if (!template || template.pageId !== top._id || !database || database.archived || database.workspaceId !== doc.workspaceId)
-          fail('not_found', 'No such template page');
+          return { projectId: doc.projectId, folderId: UNRESOLVED };
         return { projectId: database.projectId, folderId: database.folderId };
       }
       if (top.databaseRowId) {
@@ -488,7 +490,7 @@ export function access(ctx: Ctx, m: Doc<'members'>) {
           database.archived ||
           database.workspaceId !== doc.workspaceId
         )
-          fail('not_found', 'No such row page');
+          return { projectId: doc.projectId, folderId: UNRESOLVED };
         return { projectId: database.projectId, folderId: database.folderId };
       }
       return { projectId: doc.projectId, folderId: top.folderId };

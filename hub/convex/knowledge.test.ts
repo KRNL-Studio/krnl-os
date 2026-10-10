@@ -1047,3 +1047,38 @@ test('a details save from a form loaded before another save is refused, and chan
   expect(doc.status).toBe('draft');
   expect(doc.metadataVersion).toBe(1);
 });
+
+test('a page cannot be filed under a database page, and a page left under a removed template does not break lists', async () => {
+  const { t, owner, priya, ws, member } = await world();
+  const databaseId = await owner.mutation(api.databases.create, {
+    workspaceId: ws,
+    name: 'Leads',
+    properties: [{ id: 'title', name: 'Name', type: 'title' }],
+  });
+  await owner.mutation(api.databaseTemplates.save, { databaseId, name: 'Inbound', values: { title: 'New lead' } });
+  const [template] = await owner.query(api.databaseTemplates.list, { databaseId });
+  await expect(owner.mutation(api.docs.create, { workspaceId: ws, parentId: template.pageId! })).rejects.toThrow(
+    'cannot have child pages',
+  );
+  // A child left under the template page by older code, before creation refused it.
+  const child = await t.run(async (ctx) => {
+    const me = member('Rohit')._id;
+    return ctx.db.insert('docs', {
+      workspaceId: ws,
+      parentId: template.pageId,
+      title: 'Left behind',
+      markdown: 'Ordinary child',
+      createdBy: me,
+      updatedBy: me,
+      updatedAt: Date.now(),
+      archived: false,
+    });
+  });
+  await owner.mutation(api.databaseTemplates.remove, { databaseId, templateId: template._id });
+  const pageArgs = { workspaceId: ws, paginationOpts: { numItems: 100, cursor: null } };
+  const forMember = await priya.query(api.knowledge.page, pageArgs);
+  expect(forMember.page.map((doc: { _id: string }) => doc._id)).not.toContain(child);
+  expect(
+    (await owner.query(api.knowledge.search, { workspaceId: ws, workspace: true, q: 'left', paginationOpts: { numItems: 10, cursor: null } })).isDone,
+  ).toBe(true);
+});

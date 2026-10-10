@@ -7,6 +7,7 @@ import schema from './schema';
 import { access, assertCanAt, atLeast, fail, memberOf, requireMember, UNRESOLVED } from './lib/access';
 import { visibleFolder } from './folders';
 import { revisionContent } from './lib/revisions';
+import { withoutDerivedLinkProps } from './lib/document';
 
 // Storage may omit derived Markdown; the public revision API still guarantees it.
 const revisionSnapshot = v.object({ ...schema.doc('docRevisions').fields, markdown: v.string() });
@@ -86,7 +87,9 @@ export const get = query({
     const ac = access(ctx, me);
     const p = await ac.at(await ac.docPlace(doc));
     if (!atLeast(p.docs, 'view')) return null;
-    return { doc, canEdit: atLeast(p.docs, 'edit'), canComment: atLeast(p.docs, 'comment') };
+    // Linked database names are per reader and never stored, but a page written before that may hold them.
+    const stored = doc.blocks ? { ...doc, blocks: withoutDerivedLinkProps(doc.blocks as unknown[]) } : doc;
+    return { doc: stored, canEdit: atLeast(p.docs, 'edit'), canComment: atLeast(p.docs, 'comment') };
   },
 });
 
@@ -118,6 +121,8 @@ export async function createDoc(
     const parent = await ctx.db.get('docs', a.parentId);
     if (!parent || parent.archived || parent.workspaceId !== me.workspaceId || parent.projectId !== a.projectId)
       fail('bad_request', 'That parent page is elsewhere or archived');
+    // A database row or template page holds its own content; its child pages would outlive it.
+    if (parent.databaseRowId || parent.databaseTemplateId) fail('bad_request', 'A database page cannot have child pages');
     const seen = new Set<string>();
     let ancestor: Doc<'docs'> | null = parent;
     for (let depth = 1; ancestor; depth++) {

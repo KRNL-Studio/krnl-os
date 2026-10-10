@@ -757,6 +757,7 @@ export async function moveFor(ctx: MutationCtx, me: Doc<'members'>, args: MoveAr
     const parent = await visible(ctx, me, args.parentId, ac);
     if (!parent || parent.archived || parent.projectId !== doc.projectId)
       fail('bad_request', 'Invalid parent document');
+    if (parent.databaseRowId || parent.databaseTemplateId) fail('bad_request', 'A database page cannot have child pages');
     let node: Doc<'docs'> | null = parent;
     const seen = new Set<string>([doc._id]);
     while (node) {
