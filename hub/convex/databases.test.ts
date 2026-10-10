@@ -602,3 +602,32 @@ test('an undone later edit does not block undoing the earlier one', async () => 
   expect(undone).toMatchObject({ conflicts: 0, restored: 1 });
   expect((await owner.query(api.databases.row, { databaseId, rowId: ids[0] }))!.values.amount).toBe(0);
 });
+test('undoing a row import leaves rows that gained a comment, a page edit or nothing else alone', async () => {
+  const { owner, databaseId } = await fixture();
+  const commented = await owner.mutation(api.databases.rowsAdd, { databaseId, rows: [{ title: 'Commented' }] });
+  await owner.mutation(api.databasePages.comment, { databaseId, rowId: commented.ids[0], body: 'Follow up' });
+  const undoneComment = await owner.mutation(api.databases.undo, {
+    databaseId,
+    batchId: commented.batchId,
+    undoId: 'undo-commented',
+  });
+  expect(undoneComment).toMatchObject({ conflicts: 1, restored: 0 });
+  const edited = await owner.mutation(api.databases.rowsAdd, { databaseId, rows: [{ title: 'Edited page' }] });
+  const pageId = await owner.mutation(api.databases.ensurePage, { databaseId, rowId: edited.ids[0] });
+  const { revision } = (await owner.query(api.docs.get, { docId: pageId }))!.doc as { revision: number };
+  await owner.action(api.docs.write, { docId: pageId, markdown: 'Written after import', expectedRevision: revision });
+  const undoneEdit = await owner.mutation(api.databases.undo, {
+    databaseId,
+    batchId: edited.batchId,
+    undoId: 'undo-edited',
+  });
+  expect(undoneEdit).toMatchObject({ conflicts: 1, restored: 0 });
+  const plain = await owner.mutation(api.databases.rowsAdd, { databaseId, rows: [{ title: 'Plain page' }] });
+  await owner.mutation(api.databases.ensurePage, { databaseId, rowId: plain.ids[0] });
+  const undonePlain = await owner.mutation(api.databases.undo, {
+    databaseId,
+    batchId: plain.batchId,
+    undoId: 'undo-plain',
+  });
+  expect(undonePlain).toMatchObject({ conflicts: 0, restored: 1 });
+});

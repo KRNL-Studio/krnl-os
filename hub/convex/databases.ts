@@ -248,6 +248,32 @@ export async function references(
       }
   }
 }
+/**
+ * Work done on a row after it was created: a comment, a file on its page, or a page edit. The page's
+ * creation and template content are not work. Creation undo must leave such rows alone.
+ */
+export async function hasLaterRowWork(ctx: MutationCtx, row: Doc<'databaseRows'>) {
+  const comment = await ctx.db
+    .query('databaseComments')
+    .withIndex('by_rowId', (q) => q.eq('rowId', row._id))
+    .first();
+  if (comment) return true;
+  if (!row.pageId) return false;
+  const pageId = row.pageId;
+  const file = await ctx.db
+    .query('docMedia')
+    .withIndex('by_docId', (q) => q.eq('docId', pageId))
+    .first();
+  if (file) return true;
+  const edit = await ctx.db
+    .query('docRevisions')
+    .withIndex('by_docId_and_revision', (q) => q.eq('docId', pageId))
+    .filter((q) =>
+      q.and(q.neq(q.field('reason'), 'created'), q.neq(q.field('reason'), 'database template')),
+    )
+    .first();
+  return !!edit;
+}
 async function change(
   ctx: MutationCtx,
   me: Doc<'members'>,
@@ -864,6 +890,10 @@ export const undo = mutation({
       }
       const row = await ctx.db.get('databaseRows', c.rowId);
       if (!row) continue;
+      if (c.propertyId === '__created' && !row.archived && (await hasLaterRowWork(ctx, row))) {
+        conflicts++;
+        continue;
+      }
       const current =
         c.propertyId === '__parent'
           ? (row.parentId ?? null)
