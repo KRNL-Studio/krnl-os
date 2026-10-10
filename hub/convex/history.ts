@@ -57,7 +57,7 @@ export async function ingest(ctx: MutationCtx, userId: Id<'users'>, sessions: (t
       if (new TextEncoder().encode(message.text).byteLength > TEXT_MAX) fail('bad_request', 'A history message exceeds 1 MiB; split it before importing');
     }
   }
-  const out: { id: string; count: number }[] = [];
+  const out: { id: string; count: number; changed?: boolean }[] = [];
   for (const s of sessions) {
     let row = await ctx.db
       .query('historySessions')
@@ -84,6 +84,20 @@ export async function ingest(ctx: MutationCtx, userId: Id<'users'>, sessions: (t
     if (s.from > row.messageCount) {
       out.push({ id: s.id, count: row.messageCount });
       continue;
+    }
+    // The incoming messages the server already holds must be the same messages. A branch that was
+    // regenerated or switched since the last import is left as it is and reported; it is never
+    // appended onto a different earlier branch, and it does not stop the rest of the batch.
+    const shared = Math.min(row.messageCount, s.from + s.messages.length) - s.from;
+    if (shared > 0) {
+      const held = await ctx.db
+        .query('historyMessages')
+        .withIndex('by_sessionId_and_seq', (q) => q.eq('sessionId', row._id).gte('seq', s.from))
+        .take(shared);
+      if (held.some((m, i) => m.role !== s.messages[i].role || m.text !== s.messages[i].text)) {
+        out.push({ id: s.id, count: row.messageCount, changed: true });
+        continue;
+      }
     }
     const fresh = s.messages.slice(row.messageCount - s.from);
     let endedAt = row.endedAt;
@@ -117,7 +131,7 @@ export async function keyOwner(ctx: QueryCtx, key: Doc<'apiKeys'>): Promise<Id<'
 
 export const ingestWithKey = internalMutation({
   args: { tokenHash: v.string(), sessions: v.array(sessionIn) },
-  returns: v.array(v.object({ id: v.string(), count: v.number() })),
+  returns: v.array(v.object({ id: v.string(), count: v.number(), changed: v.optional(v.boolean()) })),
   handler: async (ctx, { tokenHash, sessions }) => {
     const key = await keyFor(ctx, tokenHash);
     if (!key) fail('unauthorized', 'That key is not valid');

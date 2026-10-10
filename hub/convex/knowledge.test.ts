@@ -1085,7 +1085,7 @@ test('a page cannot be filed under a database page, and a page left under a remo
 });
 
 test('restricted matches cannot starve a readable older match out of search', async () => {
-  const { t, owner, ws, project, folder, member, sam } = await world();
+  const { t, ws, project, folder, member, sam } = await world();
   const readable = await t.run(async (ctx) => {
     const me = member('Rohit')._id;
     const make = (folderId: Id<'folders'> | undefined, title: string, updatedAt: number) =>

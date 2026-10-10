@@ -11,7 +11,7 @@ import { cn } from '@/lib/utils';
 import type { FromWorker, Known, ToWorker } from './worker';
 
 type Preview = Extract<FromWorker, { type: 'preview' }>;
-type Step = { s: 'pick' } | { s: 'scanning'; frac: number } | { s: 'preview'; p: Preview } | { s: 'sending'; p: Preview; frac: number; sent: number } | { s: 'done'; messages: number; conversations: number } | { s: 'error'; message: string };
+type Step = { s: 'pick' } | { s: 'scanning'; frac: number } | { s: 'preview'; p: Preview } | { s: 'sending'; p: Preview; frac: number; sent: number } | { s: 'done'; messages: number; conversations: number; diverged: string[] } | { s: 'error'; message: string };
 
 const n = (x: number) => x.toLocaleString();
 const SOURCE = { 'claude.ai': 'claude.ai', chatgpt: 'ChatGPT' } as Record<string, string>;
@@ -55,7 +55,7 @@ export function ImportDialog({ open, onOpenChange, base }: { open: boolean; onOp
           stop();
         }
       } else if (m.type === 'sent') setStep((s) => (s.s === 'sending' ? { ...s, sent: m.messages } : s));
-      else if (m.type === 'done') { setStep({ s: 'done', messages: m.sentMessages, conversations: m.sentConversations }); stop(); }
+      else if (m.type === 'done') { setStep({ s: 'done', messages: m.sentMessages, conversations: m.sentConversations, diverged: m.diverged }); stop(); }
       else if (m.type === 'error') { setStep({ s: 'error', message: m.message }); stop(); }
     };
     w.onerror = () => { setStep({ s: 'error', message: 'Reading the file failed.' }); stop(); };
@@ -147,6 +147,11 @@ export function ImportDialog({ open, onOpenChange, base }: { open: boolean; onOp
             <CheckCircle2 className="size-8 text-room-docs" aria-hidden />
             <p className="text-sm font-medium">Imported {n(step.messages)} messages from {n(step.conversations)} conversations.</p>
             <p className="text-xs text-muted-foreground">Run the label command on your computer to sort them into topics on the map.</p>
+            {step.diverged.length > 0 && (
+              <p role="alert" className="max-w-md text-xs text-destructive">
+                {n(step.diverged.length)} {step.diverged.length === 1 ? 'conversation' : 'conversations'} changed since {step.diverged.length === 1 ? 'it was' : 'they were'} imported, so {step.diverged.length === 1 ? 'its' : 'their'} imported copy was left as it was: {step.diverged.slice(0, 5).join('; ')}
+              </p>
+            )}
           </div>
         )}
 
