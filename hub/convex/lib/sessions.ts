@@ -55,3 +55,25 @@ export async function keepSession(ctx: MutationCtx, run: Doc<'runs'>, reported: 
   if (row) await ctx.db.patch('agentSessions', row._id, { ...fields, turns: row.sessionId === s.id ? row.turns + 1 : 1 });
   else await ctx.db.insert('agentSessions', { workspaceId: run.workspaceId, agentId: run.agentId, ...key, ...fields, turns: 1 });
 }
+
+/** Whether a queued run's resume still fits when it is handed to a device: the audience it was filed under is
+ *  unchanged (the same people, and the same folders for its thread and issue), and its session is still fresh,
+ *  on this key, under this owner. A run that no longer fits starts fresh. */
+export async function resumeStillFits(ctx: MutationCtx, run: Doc<'runs'>, key: Doc<'apiKeys'>) {
+  if (!run.resume) return true;
+  if (!run.conversation || !run.audience) return false;
+  const issue = run.issueId ? await ctx.db.get('issues', run.issueId) : null;
+  const root = run.threadId ? await ctx.db.get('messages', run.threadId) : null;
+  const where = root ? await ctx.db.get('channels', root.channelId) : run.channelId ? await ctx.db.get('channels', run.channelId) : null;
+  const now = sessionKey({ threadId: run.threadId, issueId: run.issueId, people: run.accountableStarterIds ?? [], placeFolderId: where?.folderId, issueFolderId: issue?.folderId });
+  if (!now || now.conversation !== run.conversation || now.audience !== run.audience) return false;
+  const row = await find(ctx, run.agentId, now);
+  return (
+    !!row &&
+    row.deviceKeyId === key._id &&
+    row.ownerId === key.createdBy &&
+    row.sessionId === run.resume.sessionId &&
+    Date.now() - row.lastRunAt <= SESSION_IDLE_MS &&
+    row.turns < SESSION_TURNS
+  );
+}

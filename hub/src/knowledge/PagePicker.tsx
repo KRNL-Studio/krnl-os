@@ -75,7 +75,7 @@ function PagePickerResults({
   const [previous, setPrevious] = useState<(string | null)[]>([]);
   const page = useQuery(api.knowledge.search, {
     workspaceId,
-    ...(sameProject && projectId ? { projectId } : {}),
+    ...(sameProject && projectId ? { projectId } : { workspace: true }),
     type: 'doc',
     q,
     paginationOpts: { numItems: 30, cursor },

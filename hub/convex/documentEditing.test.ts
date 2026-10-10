@@ -1,4 +1,4 @@
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 import { Transform } from '@tiptap/pm/transform';
 import { api, internal } from './_generated/api';
 import { blocksNode, documentBlocks, parseDocument } from './lib/document';
@@ -321,7 +321,7 @@ test('creation validates the full document ancestry and allows exactly 32 levels
   );
 });
 
-test('title edits invalidate approval and the imported source baseline', async () => {
+test('a title edit keeps approval but ends the imported source baseline', async () => {
   const { owner, docId } = await world();
   await owner.run(async (ctx) => {
     const doc = (await ctx.db.get('docs', docId))!;
@@ -337,9 +337,10 @@ test('title edits invalidate approval and the imported source baseline', async (
   });
   await owner.mutation(api.docs.update, { docId, title: 'Renamed by a human' });
   const result = (await owner.query(api.docs.get, { docId }))!.doc;
-  expect(result.status).toBe('draft');
-  expect(result.reviewedAt).toBeUndefined();
-  expect(result.reviewedBy).toBeUndefined();
+  expect(result.title).toBe('Renamed by a human');
+  expect(result.status).toBe('approved');
+  expect(result.reviewedAt).toBeDefined();
+  expect(result.reviewedBy).toBeDefined();
   expect(result.sourceRevision).toBeUndefined();
   expect(result.sourceBaseVersion).toBeUndefined();
 });
@@ -473,6 +474,25 @@ test('edits and historical restores reset superseded pages to draft without stal
   expect(edited.revision).toBe(beforeEdit.revision + 1);
   expect(restored.revision).toBe(beforeRestore.revision + 1);
   await expectDraft();
+});
+
+test('steps past the retention window are dropped once a newer edit lands; the page still reads and steps behind the window do not', async () => {
+  const { owner, docId, read } = await world();
+  for (const markdown of ['Edit one', 'Edit two']) {
+    const current = await read();
+    await owner.action(internal.docsNode.writeDocument, { docId, markdown, expectedRevision: current.revision });
+  }
+  await expect(owner.query(api.prosemirror.getSteps, { id: docId, version: 1 })).resolves.toMatchObject({ steps: expect.any(Array) });
+  vi.useFakeTimers({ toFake: ['Date'] });
+  try {
+    vi.setSystemTime(Date.now() + 15 * 24 * 3600_000);
+    const current = await read();
+    await owner.action(internal.docsNode.writeDocument, { docId, markdown: 'Much later', expectedRevision: current.revision });
+  } finally {
+    vi.useRealTimers();
+  }
+  await expect(owner.query(api.prosemirror.getSteps, { id: docId, version: 1 })).rejects.toThrow(/Missing steps/);
+  expect((await read()).markdown).toContain('Much later');
 });
 
 test('one person typing keeps one revision per editing session while guards still advance', async () => {

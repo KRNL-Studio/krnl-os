@@ -5,6 +5,7 @@ import {
   rollupOperations,
   filterOps,
   propertyTypes,
+  validDate,
   type CellValue,
   type Filter,
   type Property,
@@ -157,14 +158,6 @@ export function validateCell(p: Property, value: unknown): CellValue {
   }
   return value as CellValue;
 }
-function validDate(s?: string) {
-  return (
-    typeof s === 'string' &&
-    /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})?)?$/.test(s) &&
-    Number.isFinite(Date.parse(s)) &&
-    new Date(`${s.slice(0, 10)}T00:00:00Z`).toISOString().slice(0, 10) === s.slice(0, 10)
-  );
-}
 
 export function validateValues(properties: Property[], values: Values) {
   if (!values || typeof values !== 'object' || Array.isArray(values)) fail('bad_request', 'Invalid values');
@@ -203,6 +196,7 @@ export function validateConfig(properties: Property[], config: ViewConfig) {
       if (!['empty', 'not_empty'].includes(leaf.op)) {
         if (leaf.value === undefined) fail('bad_request', 'Missing filter value');
         if (['contains', 'not_contains'].includes(leaf.op)) {
+          // Formulas and rollups filter by their result type, so a text formula can use contains.
           if (
             ![
               'title',
@@ -215,7 +209,7 @@ export function validateConfig(properties: Property[], config: ViewConfig) {
               'person',
               'files',
               'relation',
-            ].includes(p.type) ||
+            ].includes(resultType(p)) ||
             typeof leaf.value !== 'string'
           )
             fail('bad_request', 'Invalid contains filter');

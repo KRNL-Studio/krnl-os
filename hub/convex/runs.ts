@@ -4,7 +4,7 @@ import { internal } from './_generated/api';
 import type { MutationCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import schema, { runStatus } from './schema';
-import { access as reach, assertCan, atLeast, fail, foreignRun, heldRun, lets, memberOf, permsAt, permsFor, requireMember, sealedRun, starterFor } from './lib/access';
+import { access as reach, assertCan, atLeast, fail, foreignRun, heldRun, lets, memberOf, permsAt, requireMember, sealedRun, starterFor } from './lib/access';
 import { reportChannel } from './folders';
 import { notify } from './lib/notify';
 import { post } from './messages';
@@ -209,11 +209,14 @@ export const cancel = mutation({
     const run = await ctx.db.get('runs', runId);
     if (!run) fail('not_found', 'No such run');
     const me = await requireMember(ctx, run.workspaceId);
+    const key = run.deviceKeyId ? await ctx.db.get('apiKeys', run.deviceKeyId) : null;
+    // A run about something in a folder I cannot open is not there for me, whatever my project access. The
+    // device's owner keeps the recovery authority it has in `release`.
+    if (key?.createdBy !== me._id && !(await reach(ctx, me).runFoldersOpen(run))) fail('not_found', 'No such run');
     await assertCan(ctx, me, run.projectId, 'agents', 'edit');
     if (run.status !== 'queued' && run.status !== 'running') return null;
     // The runner sees `cancelled`, stops the process, and adds the tail. A run claimed before runs were
     // marked as held (in flight at a deploy) is marked now, so it keeps its device held once it is not running.
-    const key = run.deviceKeyId ? await ctx.db.get('apiKeys', run.deviceKeyId) : null;
     const mark = run.status === 'running' && !run.heldOn && key && foreignRun(run, key) && heldRun(run) ? { heldOn: key._id, foreignHold: true } : {};
     await ctx.db.patch('runs', runId, { status: 'cancelled', endedAt: run.status === 'queued' ? Date.now() : undefined, ...mark });
     return null;
@@ -302,13 +305,10 @@ export const list = query({
     }
     const out = [];
     const ac = reach(ctx, me);
-    const hidden = await ac.hidesAny();
     for (const run of rows) {
       if (run.workspaceId !== workspaceId) continue;
-      if (!atLeast((await permsFor(ctx, me, run.projectId)).agents, 'view')) continue;
-      // A run about something in a folder I cannot see carries its words in the prompt.
-      if (hidden && run.issueId && !(await ac.open((await ctx.db.get('issues', run.issueId))?.folderId))) continue;
-      if (hidden && run.channelId && !(await ac.open((await ctx.db.get('channels', run.channelId))?.folderId))) continue;
+      // Agents access to its project, and a run about something in a folder I cannot see carries its words (lib/access.ts runVisible).
+      if (!(await ac.runVisible(run))) continue;
       const agent = await ctx.db.get('members', run.agentId);
       const by = await ctx.db.get('members', run.requestedBy);
       // The hashes of a run's secrets stay on the server.
@@ -330,12 +330,14 @@ export async function finish(ctx: MutationCtx, run: Doc<'runs'>, status: Doc<'ru
   const outcome = status === 'done' ? 'finished' : status === 'cancelled' ? 'was stopped' : 'failed';
   const last = (tail ?? run.tail ?? '').trim().split('\n').slice(-15).join('\n');
   // Only somewhere no wider than the run's issue and channel; with nowhere that narrow, only its starter hears.
-  const channelId = status === 'cancelled' ? undefined : await reportChannel(ctx, run);
+  // A run whose issue was deleted has nowhere to report about it: it still ends and is released.
+  const issueGone = !!run.issueId && !(await ctx.db.get('issues', run.issueId));
+  const channelId = status === 'cancelled' || issueGone ? undefined : await reportChannel(ctx, run);
   const channel = channelId ? await ctx.db.get('channels', channelId) : null;
   let reported = status === 'cancelled';
   if (channel && atLeast((await permsAt(ctx, agent, channel)).chat, 'comment')) {
     reported = true;
-    const spoke = await agentSpokeSince(ctx, channel._id, agent._id, run.startedAt ?? run._creationTime);
+    const spoke = await agentSpokeSince(ctx, channel._id, run);
     if (!spoke) {
       await post(ctx, agent, {
         channelId: channel._id,
@@ -366,13 +368,24 @@ export async function defaultChannel(ctx: MutationCtx, workspaceId: Id<'workspac
   return (rows.find((c) => c.name === 'general') ?? rows[0])?._id;
 }
 
-async function agentSpokeSince(ctx: MutationCtx, channelId: Id<'channels'>, agentId: Id<'members'>, since: number) {
+/** Whether this run's agent posted in the channel while this run was going. A post made with this run's token
+ *  is this run's own. Older posts carry no run: they count only in the run's own thread, when it has one. */
+async function agentSpokeSince(ctx: MutationCtx, channelId: Id<'channels'>, run: Doc<'runs'>) {
+  const since = run.startedAt ?? run._creationTime;
   const recent = await ctx.db
     .query('messages')
     .withIndex('by_channelId_and_parentId', (q) => q.eq('channelId', channelId))
     .order('desc')
     .take(100);
-  return recent.some((m) => m.authorId === agentId && m._creationTime >= since && (m.kind === 'result' || m.kind === 'question' || m.kind === 'note'));
+  const ownScope = (m: Doc<'messages'>) =>
+    m.runId ? m.runId === run._id : !run.threadId || m._id === run.threadId || m.parentId === run.threadId;
+  return recent.some(
+    (m) =>
+      m.authorId === run.agentId &&
+      m._creationTime >= since &&
+      (m.kind === 'result' || m.kind === 'question' || m.kind === 'note') &&
+      ownScope(m),
+  );
 }
 
 export { runStatus };

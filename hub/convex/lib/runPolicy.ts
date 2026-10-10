@@ -82,6 +82,35 @@ export async function agentRunsOn(ctx: Ctx, key: Doc<'apiKeys'>) {
   return { used: rows.length, limit };
 }
 
+/** A queued run whose agent now runs on another device (the agent was moved, or the device was set up
+ *  again) starts there only under that device's own policy, for everyone behind the run. Otherwise it
+ *  fails here, saying why, and its starters hear it. A run still on the device it was queued for is not
+ *  checked again: its starters were checked when it was queued, and its own place in the count would
+ *  refuse it. Returns whether the run was refused. */
+export async function refuseMovedRun(ctx: MutationCtx, key: Doc<'apiKeys'>, run: Doc<'runs'>) {
+  if (run.deviceKeyId === key._id) return false;
+  const owner = await ctx.db.get('members', key.createdBy);
+  if (!owner || owner.kind !== 'human' || owner.removed || owner.workspaceId !== key.workspaceId) {
+    await ctx.db.patch('runs', run._id, { status: 'failed', endedAt: Date.now(), tail: `${key.label} has no active owner, so it cannot start this run.` });
+    return true;
+  }
+  for (const id of run.accountableStarterIds ?? [run.starterId ?? run.requestedBy]) {
+    if (id === owner._id) continue;
+    const person = await ctx.db.get('members', id);
+    if (!person || person.removed || person.workspaceId !== key.workspaceId) {
+      await ctx.db.patch('runs', run._id, { status: 'failed', endedAt: Date.now(), tail: `Someone behind this run is no longer in the workspace, so ${key.label} cannot start it.` });
+      return true;
+    }
+    const access = await deviceAccess(ctx, key, owner, person);
+    if (!access.allowed) {
+      await ctx.db.patch('runs', run._id, { status: 'failed', endedAt: Date.now(), tail: access.reason! });
+      await notifyRefusal(ctx, key, owner, person, access.reason!);
+      return true;
+    }
+  }
+  return false;
+}
+
 /** Called before returning a refusal, so the receipt and notification commit
  *  together. Serializable mutations also deduplicate concurrent refusals. */
 export async function notifyRefusal(ctx: MutationCtx, key: Doc<'apiKeys'>, owner: Doc<'members'>, starter: Doc<'members'>, reason: string) {

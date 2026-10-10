@@ -12,15 +12,16 @@ import { internalMutation, internalQuery } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { access, assertCanAt, atLeast, fail, folderPath, foldersOf, foreignRun, foreignStarters, heldRun, heldRuns, HISTORY_CLOSED, liveRun, ownerRuns, heardAt, STALE_OWNER_RUN_MS, RUNS_READ, runStarters, sealTo, seesOwn, startersOf, visibleProjectIds, type Access, type Feature, type Place } from './lib/access';
-import { deviceFor } from './lib/runPolicy';
-import { keepSession } from './lib/sessions';
+import { deviceFor, refuseMovedRun } from './lib/runPolicy';
+import { keepSession, resumeStillFits } from './lib/sessions';
 import { keyFor, newSecret, sha256 } from './keys';
 import { limiter } from './agentLimits';
-import { post, removeMessage } from './messages';
+import { assertCanWrite, post, removeMessage } from './messages';
 import { commentOn, createIssue, updateIssue } from './issues';
 import { createDoc } from './docs';
 import { keyOwner, searchHistory, searchLabels, sessionWindow } from './history';
 import { createBoard } from './boards';
+import { mintUploadUrl } from '../server/engine/runtime';
 import { createChannel } from './channels';
 import { channelWithin, createFolder, fileItem, visibleFolder, type ItemKind } from './folders';
 import { defaultChannel, finish, MAX_HANDOFFS, summon, TAIL_MAX } from './runs';
@@ -106,6 +107,9 @@ export async function readAgentMember(ctx: QueryCtx, tokenHash: string, name: st
   if (!caller.me) fail('unauthorized', 'Check in before reading files');
   return caller.me;
 }
+
+/** Where handleCall passes the run whose token made the call, under a key no client argument can set. */
+const VERIFIED_RUN = '__verifiedRun';
 
 const RUNNER_ACTIONS = new Set(['runner_poll', 'run_claim', 'run_update']);
 const HISTORY_ACTIONS = new Set(['history_search', 'history_session']);
@@ -575,6 +579,13 @@ async function waitFor(ctx: Ctx, run: Doc<'runs'>, why: string) {
   if (run.waiting !== why) await ctx.db.patch('runs', run._id, { waiting: why });
 }
 
+const EXPIRED = 'Not started: it waited in the queue past its time.';
+
+/** A queued run that waited past its expiry: it ends here, unstarted, and can no longer be claimed. */
+async function expireRun(ctx: Ctx, run: Doc<'runs'>) {
+  await ctx.db.patch('runs', run._id, { status: 'failed', endedAt: Date.now(), tail: EXPIRED });
+}
+
 async function withhold(ctx: Ctx, run: Doc<'runs'>, agent: Doc<'members'>) {
   await ctx.db.patch('runs', run._id, { status: 'failed', endedAt: Date.now(), tail: WITHHELD });
   await notify(ctx, run.requestedBy, { workspaceId: run.workspaceId, kind: 'run', actorId: agent._id, title: `${agent.name} did not start`, preview: WITHHELD, runId: run._id });
@@ -642,13 +653,15 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   async knowledge_search(ctx, me, a) {
     const { searchFor } = await import('./knowledge');
     const project = await projectFor(ctx, me, knowledgeText(a, 'project', 200));
-    const result = await searchFor(ctx, me, { workspaceId: me.workspaceId, projectId: project?._id,
+    // Without a project, an agent searches the whole workspace, as an explicit choice.
+    const result = await searchFor(ctx, me, { workspaceId: me.workspaceId, projectId: project?._id, workspace: project ? undefined : true,
       q: knowledgeText(a, 'query', 500, true)!, type: knowledgeEnum(a, 'type', ['doc', 'message', 'issue', 'board', 'row']),
       paginationOpts: knowledgePagination(a) });
     const origin = knowledgeOrigin();
     // One compact entry per hit: its url and revision are the citation.
     const results = result.page.map((hit) => ({
       type: hit.type, id: hit.id, title: hit.title, snippet: hit.snippet,
+      projectId: hit.projectId, folderId: hit.folderId,
       url: origin ? new URL(hit.url, origin).href : hit.url,
       ...(hit.type === 'doc' ? { revision: hit.revision, status: hit.status, docType: hit.docType } : {}),
       updatedAt: new Date(hit.updatedAt).toISOString(),
@@ -772,7 +785,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
         : {}),
       waiting,
       yourIssues: await Promise.all(
-        (await filterAsync(assigned, async (i) => i.status !== 'done' && i.status !== 'canceled' && (await ac.open(i.folderId)))).map((i) => (full ? issueOut(ctx, i, ac) : issueSummary(i))),
+        (await filterAsync(assigned, async (i) => i.status !== 'done' && i.status !== 'canceled' && (await ac.can(i, 'issues', 'view')))).map((i) => (full ? issueOut(ctx, i, ac) : issueSummary(i))),
       ),
       ...(full ? {
         otherAgents: others,
@@ -830,7 +843,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     }
     const kindIn = str(a, 'kind', 20);
     const kind = kindIn === 'result' || kindIn === 'question' || kindIn === 'status' ? kindIn : 'note';
-    const id = await post(ctx, me, { channelId, body, parentId, kind, needsReply: a.needs_reply === true || kind === 'question', issueId: issue?._id });
+    const id = await post(ctx, me, { channelId, body, parentId, kind, needsReply: a.needs_reply === true || kind === 'question', issueId: issue?._id, runId: a[VERIFIED_RUN] as Id<'runs'> | undefined });
     return { id, thread: parentId ?? id };
   },
 
@@ -862,7 +875,9 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     out.sort((x, y) => x._creationTime - y._creationTime);
     const look = lookups(ctx);
     const max = Number(a.max_text) > 0 ? Math.min(20000, Number(a.max_text)) : undefined;
-    return Promise.all(out.slice(-limit).map((m) => messageOut(ctx, m, look, max)));
+    // Catching up reads the earliest messages after `since`, so the next read can start from the last one
+    // returned without skipping any; the latest few are read when there is no `since`.
+    return Promise.all((since ? out.slice(0, limit) : out.slice(-limit)).map((m) => messageOut(ctx, m, look, max)));
   },
 
   async thread(ctx, me, a) {
@@ -883,6 +898,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const m = id ? await ctx.db.get('messages', id) : null;
     if (!m || m.workspaceId !== me.workspaceId) fail('not_found', 'No such message');
     if (m.authorId !== me._id) fail('forbidden', 'An agent can only delete its own messages');
+    await assertCanWrite(ctx, me, m);
     await removeMessage(ctx, m);
     return { ok: true };
   },
@@ -904,27 +920,37 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const statusIn = str(a, 'status', 20);
     const status = statusIn ? (STATUS_ALIASES[statusIn] ?? statusIn) : undefined;
     const open = a.open !== false;
-    let rows: Doc<'issues'>[] = [];
+    const ac = access(ctx, me);
+    const folder = await folderFor(ac, project, str(a, 'folder', 200));
+    const LIMIT = 200;
+    const wanted = (i: Doc<'issues'>) =>
+      (status ? i.status === status : !open || (i.status !== 'done' && i.status !== 'canceled')) && (!folder || i.folderId === folder._id);
+    // Only what this agent may view counts towards the limit, so hidden issues never crowd out visible ones.
+    const found: Doc<'issues'>[] = [];
+    const scan = async (rows: Doc<'issues'>[]) => {
+      for (const i of rows) {
+        if (found.length >= LIMIT) return;
+        if (wanted(i) && (await ac.can(i, 'issues', 'view'))) found.push(i);
+      }
+    };
     if (assignee) {
-      rows = await ctx.db.query('issues').withIndex('by_workspaceId_and_assigneeId', (q) => q.eq('workspaceId', me.workspaceId).eq('assigneeId', assignee._id)).take(500);
-      if (project) rows = rows.filter((i) => i.projectId === project._id);
+      const rows = await ctx.db.query('issues').withIndex('by_workspaceId_and_assigneeId', (q) => q.eq('workspaceId', me.workspaceId).eq('assigneeId', assignee._id)).take(500);
+      await scan(project ? rows.filter((i) => i.projectId === project._id) : rows);
     } else {
       const projects = project ? [project] : await ctx.db.query('projects').withIndex('by_workspaceId_and_order', (q) => q.eq('workspaceId', me.workspaceId)).take(200);
       for (const p of projects) {
+        // A project whose issues this agent cannot view is not read at all.
+        if (!atLeast((await ac.perms(p._id)).issues, 'view')) continue;
         for (const s of STATUS) {
+          if (found.length >= LIMIT) break;
           if (status ? s !== status : open && (s === 'done' || s === 'canceled')) continue;
-          rows.push(...(await ctx.db.query('issues').withIndex('by_projectId_and_status_and_rank', (q) => q.eq('projectId', p._id).eq('status', s)).take(200)));
+          await scan(await ctx.db.query('issues').withIndex('by_projectId_and_status_and_rank', (q) => q.eq('projectId', p._id).eq('status', s)).take(200));
         }
+        if (found.length >= LIMIT) break;
       }
     }
-    if (status) rows = rows.filter((i) => i.status === status);
-    else if (open) rows = rows.filter((i) => i.status !== 'done' && i.status !== 'canceled');
-    const ac = access(ctx, me);
-    const folder = await folderFor(ac, project, str(a, 'folder', 200));
-    if (folder) rows = rows.filter((i) => i.folderId === folder._id);
     const out = [];
-    for (const i of rows.slice(0, 200)) {
-      if (!(await ac.can(i, 'issues', 'view'))) continue;
+    for (const i of found) {
       const o = await issueOut(ctx, i, ac);
       out.push({ ...o, description: undefined });
     }
@@ -1038,7 +1064,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const out = [];
     for (const d of rows) {
       if (d.archived) continue;
-      const { folderId } = await ac.docPlace(d, byId);
+      const { folderId } = await ac.listPlace(d, byId);
       if (!(await ac.open(folderId)) || (want && folderId !== want._id)) continue;
       out.push({ id: d._id, title: d.title, ...(folderId ? { folder: folderPath(folders, folderId) } : {}), updated: new Date(d.updatedAt).toISOString(), words: d.markdown.split(/\s+/).filter(Boolean).length });
     }
@@ -1079,7 +1105,8 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const nextFrom = thread.length ? thread[thread.length - 1].seq + 1 : w.from;
     return {
       title: w.session.title, project: w.session.project, source: w.session.source, summary: w.session.summary, decisionsAndOpenWork: w.items, messages: w.session.messageCount, from: w.from,
-      thread, nextFrom, isDone: !w.messages.length || (thread.length === w.messages.length && w.messages.length < Math.min(Number(a.limit) || 30, 60)),
+      // A window can come back short because of its byte budget; it is the end only when nothing follows it.
+      thread, nextFrom, isDone: !w.messages.length || nextFrom >= w.session.messageCount,
     };
   },
 
@@ -1098,14 +1125,15 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const rows: Doc<'runs'>[] = [];
     for (const s of ['queued', 'running', 'done', 'failed', 'cancelled'] as const) {
       if (statusIn && statusIn !== s) continue;
-      rows.push(...(await ctx.db.query('runs').withIndex('by_workspaceId_and_status', (q) => q.eq('workspaceId', me.workspaceId).eq('status', s)).order('desc').take(20)));
+      // Asking for one agent reads that agent's runs, so other agents' newer runs cannot push them out of the limit.
+      const newest = to
+        ? ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', to._id).eq('status', s))
+        : ctx.db.query('runs').withIndex('by_workspaceId_and_status', (q) => q.eq('workspaceId', me.workspaceId).eq('status', s));
+      rows.push(...(await newest.order('desc').take(20)));
     }
-    // A run about something in a folder this agent cannot see carries its words.
+    // Only runs this agent may see: agents access to their project, and what they are about open to it (lib/access.ts runVisible).
     const ac = access(ctx, me);
-    const hidden = async (r: Doc<'runs'>) =>
-      (r.issueId && !(await ac.open((await ctx.db.get('issues', r.issueId))?.folderId))) ||
-      (r.channelId && !(await ac.open((await ctx.db.get('channels', r.channelId))?.folderId)));
-    const seen = (await ac.hidesAny()) ? await filterAsync(rows, async (r) => !(await hidden(r))) : rows;
+    const seen = await filterAsync(rows, (r) => ac.runVisible(r));
     return Promise.all(
       seen
         .filter((r) => !to || r.agentId === to._id)
@@ -1158,7 +1186,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       const rows = await ctx.db.query('channels').withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', me.workspaceId).eq('projectId', project?._id)).take(100);
       id = (ctx.db.normalizeId('channels', ref) ?? rows.find((c) => c.name === ref.replace(/^#/, ''))?._id) ?? fail('not_found', `No channel "${ref}"`);
     }
-    const item = (await ctx.db.get(({ issue: 'issues', doc: 'docs', board: 'boards', channel: 'channels' } as const)[kind], id as never)) as { projectId?: Id<'projects'> } | null;
+    const item = (await ctx.db.get(({ issue: 'issues', doc: 'docs', board: 'boards', channel: 'channels', database: 'databases' } as const)[kind], id as never)) as { projectId?: Id<'projects'> } | null;
     const home = item?.projectId ? (await ctx.db.get('projects', item.projectId)) ?? undefined : undefined;
     const ac = access(ctx, me);
     const folder = await folderFor(ac, home, str(a, 'folder', 200));
@@ -1232,7 +1260,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   /** A signed link to upload one image (4 MB at most) for a board this agent can edit. */
   async board_upload_url(ctx, me, a) {
     const b = await boardFor(ctx, me, a, 'edit');
-    return { id: b._id, url: await ctx.storage.generateUploadUrl() };
+    return { id: b._id, url: await mintUploadUrl({ target: b._id, owner: me._id }) };
   },
 
   /** Put an uploaded image on a board as a new card, with an optional caption. `after` draws an
@@ -1242,27 +1270,35 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const storageId = need(a, 'storageId', 100) as Id<'_storage'>;
     const docClaim = await ctx.db.query('docMedia').withIndex('by_storageId', (q) => q.eq('storageId', storageId)).first();
     if (docClaim) fail('forbidden', 'That upload belongs to a document');
+    // Ownership first: an upload already on a board is never deleted or re-pointed by
+    // another board, whichever branch below would have removed it.
+    const claimed = await ctx.db.query('boardMedia').withIndex('by_storageId', (q) => q.eq('storageId', storageId)).first();
+    if (claimed && claimed.boardId !== b._id) fail('bad_request', 'That upload already belongs to another board');
     let meta: { _creationTime: number; sha256: string; size: number; contentType?: string } | null = null;
     try { meta = await ctx.db.system.get('_storage', storageId); } catch { meta = null; }
     if (!meta) fail('not_found', 'No such upload. Get a link with board_upload_url and upload the image first.');
+    // Only an unclaimed upload may be deleted here.
+    const discard = async () => { if (!claimed) await ctx.storage.delete(storageId); };
     const ext = IMAGE_EXT[meta.contentType ?? ''];
     if (!ext) {
-      await ctx.storage.delete(storageId);
+      await discard();
       fail('bad_request', 'That is not a PNG, JPEG, GIF or WebP image');
     }
     if (meta.size > MAX_IMAGE) {
-      await ctx.storage.delete(storageId);
+      await discard();
       fail('bad_request', 'Images are limited to 4 MB');
     }
     // Only a fresh upload can be claimed, so an old storage id cannot be pulled onto another board.
     if (Date.now() - meta._creationTime > UPLOAD_MAX_AGE) fail('bad_request', 'That upload is too old; upload the image again');
+    const grant = (meta as { grant?: { target: string; owner: string } }).grant;
+    if (!grant || grant.target !== b._id || grant.owner !== me._id) fail('forbidden', 'That upload was not made for this board');
     const hex = [...atob(meta.sha256)].map((ch) => ch.charCodeAt(0).toString(16).padStart(2, '0')).join('');
     const name = `${hex.slice(0, 40)}.${ext}`;
     const existing = await ctx.db.query('boardMedia').withIndex('by_boardId_and_name', (q) => q.eq('boardId', b._id).eq('name', name)).unique();
     if (existing) {
-      if (existing.storageId !== storageId) await ctx.storage.delete(storageId);
+      // This board already has the picture under this name; the new copy is a duplicate.
+      if (existing.storageId !== storageId) await discard();
     } else {
-      const claimed = await ctx.db.query('boardMedia').withIndex('by_storageId', (q) => q.eq('storageId', storageId)).first();
       if (claimed) fail('bad_request', 'That upload already belongs to another board');
       await ctx.db.insert('boardMedia', { boardId: b._id, name, storageId });
     }
@@ -1344,42 +1380,45 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
         const busy = await ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', agent._id).eq('status', 'running')).take(10);
         const s = await ctx.db.query('agentStatus').withIndex('by_memberId', (q) => q.eq('memberId', agent._id)).unique();
         await setStatus(ctx, agent, { device, runner: true, doing: busy.length ? s?.doing ?? 'running' : 'idle', kit, platform });
-        const queued = await ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', agent._id).eq('status', 'queued')).take(20);
+        // Expired queued runs are retired a batch at a time, and never offered: the read skips them, so they
+        // cannot fill the window that a fresh run has to fit in.
+        const now = Date.now();
+        for (const r of await ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', agent._id).eq('status', 'queued')).filter((q) => q.lte(q.field('expiresAt'), now)).take(20)) {
+          await expireRun(ctx, r);
+        }
+        const queued = await ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', agent._id).eq('status', 'queued')).filter((q) => q.gt(q.field('expiresAt'), now)).take(20);
         for (const r of queued) {
-          if (r.expiresAt > Date.now()) {
-            // Read once per poll (and only when something is queued), however many runs are checked.
-            const folders = await foldersOf(ctx, me.workspaceId);
-            if (!(await stillVisible(ctx, r, agent, folders))) {
-              await withhold(ctx, r, agent);
-              continue;
-            }
-            if (!sealed && foreignRun(r, key)) {
-              await waitFor(ctx, r, OLD_KIT);
-              continue;
-            }
-            if (!(await fitsDevice(ctx, key, folders, r))) {
-              await waitFor(ctx, r, SHARED);
-              continue;
-            }
-            if (r.waiting) await ctx.db.patch('runs', r._id, { waiting: undefined });
-            out.push({ id: r._id, agent: agent.name, via: host.name, prompt: r.prompt, cwd: r.cwd, project: r.projectId ? (await ctx.db.get('projects', r.projectId))?.name : undefined, issue: r.issueId, ...(r.resume ? { resume: r.resume } : {}) });
+          // Read once per poll (and only when something is queued), however many runs are checked.
+          const folders = await foldersOf(ctx, me.workspaceId);
+          if (!(await stillVisible(ctx, r, agent, folders))) {
+            await withhold(ctx, r, agent);
+            continue;
           }
+          if (await refuseMovedRun(ctx, key, r)) continue;
+          if (!sealed && foreignRun(r, key)) {
+            await waitFor(ctx, r, OLD_KIT);
+            continue;
+          }
+          if (!(await fitsDevice(ctx, key, folders, r))) {
+            await waitFor(ctx, r, SHARED);
+            continue;
+          }
+          // A session that no longer fits what the run is about (or has gone stale) is dropped: the run starts fresh.
+          const resume = (await resumeStillFits(ctx, r, key)) ? r.resume : undefined;
+          if (r.resume && !resume) await ctx.db.patch('runs', r._id, { resume: undefined });
+          if (r.waiting) await ctx.db.patch('runs', r._id, { waiting: undefined });
+          out.push({ id: r._id, agent: agent.name, via: host.name, prompt: r.prompt, cwd: r.cwd, project: r.projectId ? (await ctx.db.get('projects', r.projectId))?.name : undefined, issue: r.issueId, ...(resume ? { resume } : {}) });
         }
       }
     }
-    // Runs this device marked running that someone has since cancelled: only this device's are read.
+    // Runs this device is running that someone has since cancelled and that have not ended. Only this
+    // key's runs are read, and finished ones are filtered out before the limit, so they cannot hide these.
     const cancelled = await ctx.db
       .query('runs')
-      .withIndex('by_workspaceId_and_status_and_device', (q) => q.eq('workspaceId', me.workspaceId).eq('status', 'cancelled').eq('device', device))
-      .order('desc')
+      .withIndex('by_deviceKeyId_and_status', (q) => q.eq('deviceKeyId', key._id).eq('status', 'cancelled'))
+      .filter((q) => q.eq(q.field('endedAt'), undefined))
       .take(50);
-    const ownedCancelled = [];
-    for (const r of cancelled) {
-      if (r.endedAt) continue;
-      const agent = await ctx.db.get('members', r.agentId);
-      if (agent?.agent?.keyId === key._id) ownedCancelled.push(r._id);
-    }
-    return { runs: out, cancelled: ownedCancelled, update: key.updateRequestedAt ?? null };
+    return { runs: out, cancelled: cancelled.map((r) => r._id), update: key.updateRequestedAt ?? null };
   },
 
   /** Claim a queued run. A transaction: exactly one runner wins. Someone else's run is claimed only
@@ -1392,12 +1431,24 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const agent = await ctx.db.get('members', run.agentId);
     if (agent?.agent?.keyId !== me.agent?.keyId) fail('not_found', 'No such run');
     if (run.status !== 'queued') return { won: false, status: run.status };
+    // Checked here as well as in the poll and the watcher: a run whose time is up never starts.
+    if (run.expiresAt <= Date.now()) {
+      await expireRun(ctx, run);
+      return { won: false, status: 'failed' };
+    }
     const folders = await foldersOf(ctx, run.workspaceId);
     if (!(await stillVisible(ctx, run, agent!, folders))) {
       await withhold(ctx, run, agent!);
       return { won: false, status: 'failed' };
     }
     const key = (await ctx.db.get('apiKeys', me.agent!.keyId!))!;
+    // A run moved here from another device is started only under this device's own policy.
+    if (await refuseMovedRun(ctx, key, run)) return { won: false, status: 'failed' };
+    // A session that no longer fits is dropped, and the run is offered again to start fresh.
+    if (!(await resumeStillFits(ctx, run, key))) {
+      await ctx.db.patch('runs', run._id, { resume: undefined });
+      return { won: false, status: 'queued' };
+    }
     if (a.hold !== true && foreignRun(run, key)) {
       await waitFor(ctx, run, OLD_KIT);
       return { won: false, status: 'queued' };
@@ -1513,7 +1564,9 @@ export async function handleCall(ctx: Ctx, { tokenHash, agent, action, args }: C
   const { caller, me } = await agentFor(ctx, tokenHash, agent);
   await refuse(ctx, caller, action);
   if (action !== 'runner_poll' && action !== 'checkin') await setStatus(ctx, me, {});
-  return await fn(ctx, me, (args ?? {}) as Args);
+  // The run a run's own token speaks for, set from the verified token (never from the arguments): what it
+  // posts is recorded against that run.
+  return await fn(ctx, me, { ...((args ?? {}) as Args), [VERIFIED_RUN]: caller.run?._id });
 }
 
 /** Actions that only read. They run as a query: no writes, no write conflicts, and nothing

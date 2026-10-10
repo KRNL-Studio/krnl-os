@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { useMutation, useQuery } from 'convex/react';
+import { useMutation, usePaginatedQuery, useQuery } from 'convex/react';
 import { useUpdateIssue } from './optimistic';
 import { Link, useNavigate, useParams } from 'react-router';
 import { format, formatDistanceToNowStrict } from 'date-fns';
@@ -27,11 +27,19 @@ import { atLeast } from '@/shell/workspace';
 import { FolderPicker } from '@/folders/FolderUI';
 import { useFileItem, useFolders } from '@/folders/model';
 
+/** Keyed by issue, so one issue's drafts and editor state never carry over to another. */
 export function IssueDetail() {
+  const { issueId } = useParams();
+  return <IssueDetailView key={issueId} />;
+}
+
+function IssueDetailView() {
   const { projectId, issueId } = useParams();
   const w = useWorkspace();
   const entry = useProject(projectId)!;
   const data = useQuery(api.issues.get, { issueId: issueId as Id<'issues'> });
+  // Newest first, a page at a time; the page on screen is the latest activity.
+  const activity = usePaginatedQuery(api.issues.activity, { issueId: issueId as Id<'issues'> }, { initialNumItems: 50 });
   const runAvailability = useRunAvailability();
   const update = useUpdateIssue();
   const comment = useMutation(api.issues.comment);
@@ -124,7 +132,7 @@ export function IssueDetail() {
             </dd>
           </dl>
           <p className="mt-6 text-xs text-muted-foreground">
-            Updated {formatDistanceToNowStrict(Math.max(issue._creationTime, ...data.activity.map((a) => a.entry._creationTime)), { addSuffix: true })}
+            Updated {formatDistanceToNowStrict(Math.max(issue._creationTime, ...activity.results.map((a) => a.entry._creationTime)), { addSuffix: true })}
             {issue.completedAt && <> · done {format(issue.completedAt, 'd MMM')}</>}
           </p>
   </>);
@@ -208,7 +216,12 @@ export function IssueDetail() {
                   <Avatar name={data.creator?.name ?? '?'} url={data.creator?.avatarUrl} agent={data.creator?.kind === 'agent'} size={18} />
                   <span><b className="font-medium text-foreground">{data.creator?.name}</b> created the issue · {formatDistanceToNowStrict(issue.createdAt ?? issue._creationTime, { addSuffix: true })}</span>
                 </li>
-                {data.activity.map(({ entry, author, names }) =>
+                {activity.status === 'CanLoadMore' && (
+                  <li>
+                    <Button variant="ghost" size="sm" onClick={() => activity.loadMore(50)}>Load earlier activity</Button>
+                  </li>
+                )}
+                {[...activity.results].reverse().map(({ entry, author, names }) =>
                   entry.kind === 'change' ? (
                     <li key={entry._id} className="flex items-center gap-2 text-base text-muted-foreground">
                       <Avatar name={author?.name ?? '?'} url={author?.avatarUrl} agent={author?.kind === 'agent'} size={18} />

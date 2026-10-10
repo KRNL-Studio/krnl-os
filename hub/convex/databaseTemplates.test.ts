@@ -248,3 +248,41 @@ test('viewers cannot write templates or their bodies; current private folders go
   expect(await viewer.query(api.docs.get, { docId: template.pageId! })).toBeNull();
   await expect(viewer.query(api.prosemirror.getSnapshot, { id: template.pageId! })).rejects.toThrow();
 });
+test('schema changes drop presets the new schema rejects, so rows still create and import', async () => {
+  const { owner, databaseId } = await fixture();
+  await owner.mutation(api.databaseTemplates.save, {
+    databaseId,
+    name: 'Inbound',
+    values: { text: 'Kept note', date: { start: '2026-11-02' }, title: 'Preset' },
+  });
+  const templateId = (await owner.query(api.databaseTemplates.list, { databaseId }))[0]._id;
+  await owner.mutation(api.databaseTemplates.configure, { databaseId, defaultId: templateId });
+  await owner.mutation(api.databases.convertProperty, {
+    databaseId,
+    property: { id: 'text', name: 'Notes', type: 'number' },
+    batchId: 'convert-notes',
+  });
+  const database = (await owner.query(api.databases.get, { databaseId })).database;
+  await owner.mutation(api.databases.properties, {
+    databaseId,
+    properties: database.properties.filter((p: { id: string }) => p.id !== 'date'),
+  });
+  const { ids } = await owner.mutation(api.databases.rowsAdd, {
+    databaseId,
+    rows: [{ title: 'Imported' }, { title: 'Second' }],
+  });
+  expect(ids).toHaveLength(2);
+  const templates = await owner.query(api.databaseTemplates.list, { databaseId });
+  expect(templates[0].values).toEqual({ title: 'Preset' });
+});
+test('email addresses that contain a token are literal text, while standalone tokens still expand', () => {
+  const me = { name: 'Rohit', _id: 'member-1' } as never;
+  const now = Date.UTC(2026, 9, 10, 9, 0, 0);
+  expect(resolveTemplateValues({ email: 'sales@meta.com', other: 'rohit@me.com' }, me, now)).toEqual({
+    email: 'sales@meta.com',
+    other: 'rohit@me.com',
+  });
+  expect(resolveTemplateValues({ text: 'Owner @me, due @today' }, me, now)).toEqual({
+    text: 'Owner Rohit, due 2026-10-10',
+  });
+});

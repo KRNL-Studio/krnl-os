@@ -123,3 +123,32 @@ test('entering a code you already hold does not use it up', async () => {
   // The guest took the one use; a second try is refused as spent.
   expect(await guest.mutation(api.rooms.enter, { code: once.display })).toMatchObject({ ok: false });
 });
+
+test('removing a member clears all their grants, so rejoining gets only the new code’s access (SEC-7)', async () => {
+  const { t, owner, ws, vale } = await world();
+  const { display } = await owner.mutation(api.rooms.createCode, { workspaceId: ws });
+  const priya = await signIn(t, 'Priya');
+  await priya.mutation(api.rooms.enter, { code: display });
+  const members = await owner.query(api.members.list, { workspaceId: ws });
+  const priyaId = members.find((m) => m.member.name === 'Priya')!.member._id;
+
+  // 201 project grants: more than one removal batch.
+  await t.run(async (ctx: any) => {
+    for (let i = 0; i < 201; i++) {
+      const projectId = await ctx.db.insert('projects', { workspaceId: ws, name: `Extra ${i}`, key: `X${i}`, color: '#000000', status: 'active', nextIssueNumber: 1, order: 100 + i });
+      await ctx.db.insert('grants', { workspaceId: ws, memberId: priyaId, projectId, perms: { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'edit', agents: 'edit' } });
+    }
+  });
+  const grantsOf = (memberId: any) => t.run(async (ctx: any) => ctx.db.query('grants').withIndex('by_memberId_and_projectId', (q: any) => q.eq('memberId', memberId)).take(500));
+
+  await owner.mutation(api.members.remove, { memberId: priyaId });
+  expect(await grantsOf(priyaId)).toHaveLength(0);
+
+  // Back in with a view-only code for Vale: that is all she has.
+  const view = { chat: 'view', issues: 'view', docs: 'view', boards: 'view', agents: 'none' } as const;
+  const { display: valeCode } = await owner.mutation(api.rooms.createCode, { workspaceId: ws, projectId: vale, perms: view });
+  expect(await priya.mutation(api.rooms.enter, { code: valeCode })).toMatchObject({ ok: true });
+  const after = await grantsOf(priyaId);
+  expect(after).toHaveLength(1);
+  expect(after[0]).toMatchObject({ projectId: vale, perms: view });
+});

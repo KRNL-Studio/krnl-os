@@ -35,12 +35,18 @@ export function Inbox() {
   const items = useQuery(api.inbox.list, { workspaceId: w.workspace._id, done: tab === 'done' });
   const markAll = useMutation(api.inbox.markAllRead);
   const unread = items?.filter((i) => !i.n.readAt).length ?? 0;
+  // The badge counts every unread item, not only the ones listed here.
+  const badge = useQuery(api.inbox.unreadCount, { workspaceId: w.workspace._id });
+  // Each call marks a bounded batch; keep going until none are left.
+  const markEverything = async () => {
+    for (let more = true, rounds = 0; more && rounds < 100; rounds++) more = await markAll({ workspaceId: w.workspace._id });
+  };
 
   return (
     <>
       <PageHeader title="Inbox">
-        {tab === 'open' && unread > 0 && (
-          <Button variant="ghost" size="sm" onClick={() => void markAll({ workspaceId: w.workspace._id })}>
+        {tab === 'open' && (unread > 0 || (badge ?? 0) > 0) && (
+          <Button variant="ghost" size="sm" onClick={() => void markEverything()}>
             Mark all read
           </Button>
         )}
@@ -135,8 +141,9 @@ function Row({ item }: { item: Item }) {
     if (n.issueId && projectId) navigate(`${base}/p/${projectId}/issues/${n.issueId}`);
     else if (n.docId && projectId) navigate(`${base}/p/${projectId}/docs/${n.docId}`);
     else if (n.channelId) {
-      const thread = n.messageId ? `?m=${n.messageId}` : '';
-      navigate(projectId ? `${base}/p/${projectId}/chat${thread}` : `${base}/chat/${n.channelId}${thread}`);
+      // The thread opens at its root, so a reply's notice shows the whole thread, not the reply alone.
+      const thread = item.threadId ? `?m=${item.threadId}` : '';
+      navigate(projectId ? `${base}/p/${projectId}/chat/${n.channelId}${thread}` : `${base}/chat/${n.channelId}${thread}`);
     } else if (n.runId) navigate(`${base}/agents?run=${n.runId}`);
     else if (n.kind === 'run') navigate(`${base}/agents`);
   };

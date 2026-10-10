@@ -319,7 +319,8 @@ function pack(source, id, title, startedAt, msgs) {
     const { text } = clean(m.text);
     if (text) messages.push({ role: m.role, at: m.at > 0 ? m.at : startedAt || Date.now(), text });
   }
-  st.title = title?.trim() || titleOf(messages.find((m) => m.role === 'user')?.text || messages[0]?.text || '');
+  // The title is sent like a message, so it is cleaned the same way.
+  st.title = clean(title?.trim() ?? '').text || titleOf(messages.find((m) => m.role === 'user')?.text || messages[0]?.text || '');
   return id && messages.length ? { source, id: String(id), title: st.title, project: source, startedAt: startedAt > 0 ? startedAt : messages[0].at, from: 0, messages } : null;
 }
 
@@ -580,6 +581,8 @@ export async function run({ sources, limit, since, full, dry, concurrency, cfg, 
       if (!dry && entry.offset >= size && !full && !(entry.last && quiet)) continue;
       const send = dry ? async () => {} : async (s) => {
         const [r] = await post(cfg, [s]);
+        // Changed since it was imported (its earlier messages differ): the server keeps its copy as it was.
+        if (r.changed) return void log(`${s.title || s.id} changed since it was imported; its imported copy was left as it was`);
         if (r.count < s.from + s.messages.length) throw Object.assign(new Error(`the server holds ${r.count} messages of ${s.id} but this batch starts at ${s.from}; run again with --full`), { fatal: true });
       };
       let stat;

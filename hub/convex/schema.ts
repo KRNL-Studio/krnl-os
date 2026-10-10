@@ -145,6 +145,7 @@ export default defineSchema({
     ),
   })
     .index('by_workspaceId_and_projectId', ['workspaceId', 'projectId'])
+    .index('by_folderId', ['folderId'])
     .index('by_workspaceId', ['workspaceId']),
   databaseRows: defineTable({
     workspaceId: v.id('workspaces'),
@@ -200,6 +201,8 @@ export default defineSchema({
     undoDatabaseId: v.optional(v.id('databases')),
     derived: v.optional(v.boolean()),
     undoneBy: v.optional(v.string()),
+    // Set on the record an undo writes, so later undos do not count it as a later edit.
+    undo: v.optional(v.boolean()),
     pending: v.optional(v.boolean()),
   })
     .index('by_rowId', ['rowId'])
@@ -314,7 +317,9 @@ export default defineSchema({
     name: v.string(),
     topic: v.optional(v.string()),
     lastMessageAt: v.optional(v.number()),
-  }).index('by_workspaceId_and_projectId', ['workspaceId', 'projectId']),
+  })
+    .index('by_workspaceId_and_projectId', ['workspaceId', 'projectId'])
+    .index('by_folderId', ['folderId']),
 
   messages: defineTable({
     workspaceId: v.id('workspaces'),
@@ -331,6 +336,7 @@ export default defineSchema({
     editedAt: v.optional(v.number()),
     replyCount: v.optional(v.number()),
     lastReplyAt: v.optional(v.number()),
+    voices: v.optional(v.array(v.id('members'))), // on a thread's root: everyone who has spoken in it (lib/threads.ts)
     createdAt: v.optional(v.number()), // when it was really said, for imported history
   })
     .index('by_workspaceId', ['workspaceId'])
@@ -423,6 +429,8 @@ export default defineSchema({
     reviewDueAt: v.optional(v.number()),
     supersededBy: v.optional(v.id('docs')),
     revision: v.optional(v.number()),
+    // Advances on every saved change to the details (type, tags, review, source, successor, status).
+    metadataVersion: v.optional(v.number()),
     revisionMaintenanceAt: v.optional(v.number()),
     blocks: v.optional(v.any()),
     // The page's typeface for everyone who reads it; unset is Atlas's default.
@@ -432,6 +440,7 @@ export default defineSchema({
     .index('by_workspaceId_and_title', ['workspaceId', 'title'])
     .index('by_workspaceId_and_sourceId', ['workspaceId', 'sourceId'])
     .index('by_workspaceId_and_projectId', ['workspaceId', 'projectId'])
+    .index('by_folderId', ['folderId'])
     .index('by_parentId', ['parentId'])
     .searchIndex('search_markdown', { searchField: 'markdown', filterFields: ['workspaceId'] })
     .searchIndex('search_title', { searchField: 'title', filterFields: ['workspaceId'] }),
@@ -537,7 +546,9 @@ export default defineSchema({
     archived: v.boolean(),
   })
     .index('by_workspaceId', ['workspaceId'])
-    .index('by_workspaceId_and_projectId', ['workspaceId', 'projectId']),
+    .index('by_workspaceId_and_projectId', ['workspaceId', 'projectId'])
+    .index('by_workspaceId_and_projectId_and_archived', ['workspaceId', 'projectId', 'archived'])
+    .index('by_folderId', ['folderId']),
 
   boardOps: defineTable({
     boardId: v.id('boards'),
@@ -546,7 +557,9 @@ export default defineSchema({
     label: v.string(),
     op: v.string(), // JSON
     inv: v.string(), // JSON, the inverse, for undo
-  }).index('by_boardId', ['boardId']),
+  })
+    .index('by_boardId', ['boardId'])
+    .index('by_boardId_and_hid', ['boardId', 'hid']), // a resent op is recognised, not applied twice
 
   boardMedia: defineTable({
     boardId: v.id('boards'),

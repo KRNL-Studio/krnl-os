@@ -270,6 +270,8 @@ async function pair(site, code) {
     dirs: old.dirs && Object.keys(old.dirs).length ? old.dirs : { default: '~' },
     maxConcurrent: old.maxConcurrent ?? 1,
     timeoutMinutes: old.timeoutMinutes ?? 60,
+    // The owner's opt-out survives re-pairing: an absent setting would otherwise load as on.
+    ...(typeof old.autoUpdate === 'boolean' ? { autoUpdate: old.autoUpdate } : {}),
   };
   fs.mkdirSync(path.dirname(CONFIG_PATH), { recursive: true, mode: 0o700 });
   fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2) + '\n', { mode: 0o600 });
@@ -745,7 +747,13 @@ async function launch(run, started = () => {}, claim = {}, attempt = {}) {
     if (!fresh && Date.now() - entry.lastSent < RUN_BEAT_MS) return;
     if (fresh) entry.lastTail = tail;
     entry.lastSent = Date.now();
-    api('run_update', fresh ? { id: run.id, tail } : { id: run.id }).catch((e) => log(`${fresh ? 'tail' : 'heartbeat'}: ${e.message}`));
+    api('run_update', fresh ? { id: run.id, tail } : { id: run.id })
+      // Atlas answers a heartbeat with the run's status: a stopped run's process is stopped too, even when
+      // the cycle's list of cancellations missed it.
+      .then((reply) => {
+        if (reply?.status === 'cancelled') terminate(entry, 'cancelled');
+      })
+      .catch((e) => log(`${fresh ? 'tail' : 'heartbeat'}: ${e.message}`));
   }, Math.min(TAIL_MS, RUN_BEAT_MS));
   entry.timeout = setTimeout(() => terminate(entry, 'timeout'), cfg.timeoutMinutes * 60_000);
 

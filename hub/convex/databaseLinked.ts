@@ -90,6 +90,9 @@ export async function checkLinkedBlocks(
   const old = refs(previous);
   for (const block of refs(blocks)) {
     const props = block.props ?? {};
+    // The unconfigured placeholder (no database, no view, no settings) is a valid, empty block:
+    // rejecting it would block every save of the page (DOC-7). Partial references are still checked.
+    if (!props.databaseId && !props.viewId && (props.config ?? '{}') === '{}') continue;
     // Someone who lost source access can still retain the reference while editing the doc.
     if (
       old.some(
@@ -128,7 +131,7 @@ export const describe = internalMutation({
   args: { docId: v.id('docs'), ...documentCaller, blocks: v.array(v.any()) },
   returns: v.any(),
   handler: async (ctx, a): Promise<{ blocks: Block[]; markdown: string }> => {
-    const { me } = await documentAccess(ctx, a.docId, false, a.tokenHash, a.agent, a.mcpTokenHash);
+    const { me } = await documentAccess(ctx, a.docId, false, a.tokenHash, a.agent, a.mcpTokenHash, false, a.grantTokenHash);
     const map = async (items: Block[]): Promise<Block[]> => {
       const results: Block[] = [];
       for (const block of items) {

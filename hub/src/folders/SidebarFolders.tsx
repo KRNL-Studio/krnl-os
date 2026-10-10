@@ -1,7 +1,7 @@
 import { useEffect, useState } from 'react';
 import { useQuery } from 'convex/react';
 import { NavLink, useLocation, useNavigate } from 'react-router';
-import { ChevronRight, CircleDot, FileText, Folder as FolderIcon, FolderOpen, FolderPlus, Hash, Waypoints } from 'lucide-react';
+import { ChevronRight, CircleDot, FileText, Database, Folder as FolderIcon, FolderOpen, FolderPlus, Hash, Waypoints } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { SidebarMenuSubButton, SidebarMenuSubItem } from '@/components/ui/sidebar';
@@ -12,9 +12,9 @@ import { dragProps, useCanOrganise, useDropInto, useFolders, type Folder, type F
 
 type Filed = { kind: ItemKind; id: string; folderId: Id<'folders'>; title: string; key?: string; icon?: string };
 
-const ICON = { channel: Hash, issue: CircleDot, doc: FileText, board: Waypoints } as const;
-const TONE = { channel: 'text-room-chat!', issue: 'text-room-issues!', doc: 'text-room-docs!', board: 'text-room-boards!' } as const;
-const ROUTE = { channel: 'chat', issue: 'issues', doc: 'docs', board: 'boards' } as const;
+const ICON = { channel: Hash, issue: CircleDot, doc: FileText, board: Waypoints, database: Database } as const;
+const TONE = { channel: 'text-room-chat!', issue: 'text-room-issues!', doc: 'text-room-docs!', board: 'text-room-boards!', database: 'text-room-docs!' } as const;
+const ROUTE = { channel: 'chat', issue: 'issues', doc: 'docs', board: 'boards', database: 'databases' } as const;
 
 /** A project's folders in the sidebar: a tree, with what is filed in each. */
 export function SidebarFolders({ projectId, root }: { projectId: Id<'projects'>; root: string }) {

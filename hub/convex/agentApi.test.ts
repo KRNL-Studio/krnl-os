@@ -191,3 +191,98 @@ test('check-in defaults to a compact personal inbox and issue summaries, with fu
   expect(full.otherAgents).toContainEqual(expect.objectContaining({ agent: 'claude@test', doing: 'Testing' }));
   expect(full.howTo).toContain('atlas_done');
 });
+
+test('check-in stops showing assigned issues and mentions once the agent cannot view them (SEC-3)', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Rohit');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
+  const projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'Vale' });
+  const { key } = await owner.mutation(api.keys.create, { workspaceId, label: 'Test device' });
+  const tokenHash = await sha256(key);
+  const call = (agent: string, action: string, args: object = {}) => t.mutation(internal.agentApi.call, { tokenHash, agent, action, args }) as Promise<any>;
+  await call('codex@test', 'checkin');
+  const members = await owner.query(api.members.list, { workspaceId });
+  const agentId = members.find((m) => m.member.name === 'codex@test')!.member._id;
+  const w = await owner.query(api.workspaces.get, { workspaceId });
+  const channelId = w!.channels.find((c) => c.projectId === projectId)!._id;
+  await owner.mutation(api.issues.create, { projectId, title: 'Fix login', assigneeId: agentId });
+  await owner.mutation(api.messages.send, { channelId, body: `<@${agentId}> look at the login secret` });
+
+  const before = await call('codex@test', 'checkin', { full: true });
+  expect(before.yourIssues).toHaveLength(1);
+  expect(before.waiting.map((n: any) => n.kind).sort()).toEqual(['assigned', 'mention']);
+
+  await owner.mutation(api.members.setAccess, { memberId: agentId, perms: { chat: 'none', issues: 'none', docs: 'none', boards: 'none', agents: 'none' } });
+  const after = await call('codex@test', 'checkin', { full: true });
+  expect(after.yourIssues).toEqual([]);
+  expect(after.waiting).toEqual([]);
+});
+
+test('the agent run listing shows only runs in projects where the agent has agents access (AG-1, SEC-4)', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Rohit');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
+  const vale = await owner.mutation(api.projects.create, { workspaceId, name: 'Vale' });
+  const zeta = await owner.mutation(api.projects.create, { workspaceId, name: 'Zeta' });
+  const { key } = await owner.mutation(api.keys.create, { workspaceId, label: 'Test device' });
+  const tokenHash = await sha256(key);
+  const call = (agent: string, action: string, args: object = {}) => t.mutation(internal.agentApi.call, { tokenHash, agent, action, args }) as Promise<any>;
+  await call('codex@test', 'checkin');
+  const members = await owner.query(api.members.list, { workspaceId });
+  const agentId = members.find((m) => m.member.name === 'codex@test')!.member._id;
+  const valeRun = await owner.action(api.runs.start, { agentId, prompt: 'Vale plan', projectId: vale });
+  const zetaRun = await owner.action(api.runs.start, { agentId, prompt: 'Zeta plan', projectId: zeta });
+  expect((await call('codex@test', 'runs')).map((r: any) => r.id).sort()).toEqual([valeRun, zetaRun].sort());
+
+  // Agents access switched off everywhere: nothing is listed, whatever the key allows.
+  await owner.mutation(api.members.setAccess, { memberId: agentId, perms: { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'edit', agents: 'none' } });
+  expect(await call('codex@test', 'runs')).toEqual([]);
+
+  // Only Vale open to it: Zeta's run, prompt and output stay hidden.
+  await owner.mutation(api.members.setAccess, { memberId: agentId, perms: { chat: 'none', issues: 'none', docs: 'none', boards: 'none', agents: 'none' } });
+  await owner.mutation(api.members.setAccess, { memberId: agentId, projectId: vale, perms: { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'edit', agents: 'edit' } });
+  expect((await call('codex@test', 'runs')).map((r: any) => r.id)).toEqual([valeRun]);
+});
+
+test('the agent issue list is not crowded out by issues in projects it cannot see (SEC-13)', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Rohit');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
+  const hidden = await owner.mutation(api.projects.create, { workspaceId, name: 'Aardvark' });
+  const open = await owner.mutation(api.projects.create, { workspaceId, name: 'Beacon' });
+  const { key } = await owner.mutation(api.keys.create, { workspaceId, label: 'Test device' });
+  const tokenHash = await sha256(key);
+  const call = (agent: string, action: string, args: object = {}) => t.mutation(internal.agentApi.call, { tokenHash, agent, action, args }) as Promise<any>;
+  await call('codex@test', 'checkin');
+  const members = await owner.query(api.members.list, { workspaceId });
+  const agentId = members.find((m) => m.member.name === 'codex@test')!.member._id;
+  const ownerId = members.find((m) => m.member.role === 'owner')!.member._id;
+  // 200 open issues in the earlier project, which the agent cannot see at all: more than one listing could return.
+  await t.run(async (ctx: any) => {
+    for (let i = 1; i <= 200; i++) {
+      await ctx.db.insert('issues', { workspaceId, projectId: hidden, number: i, title: `Hidden ${i}`, status: 'todo', priority: 0, creatorId: ownerId, labels: [], rank: i * 1024 });
+    }
+  });
+  await owner.mutation(api.issues.create, { projectId: open, title: 'Visible one' });
+  await owner.mutation(api.members.setAccess, { memberId: agentId, perms: { chat: 'none', issues: 'none', docs: 'none', boards: 'none', agents: 'none' } });
+  await owner.mutation(api.members.setAccess, { memberId: agentId, projectId: open, perms: { chat: 'view', issues: 'view', docs: 'view', boards: 'view', agents: 'none' } });
+  expect((await call('codex@test', 'issues')).map((i: any) => i.title)).toEqual(['Visible one']);
+});
+
+test('an agent cannot delete its own message once it can no longer comment where it is (SEC-5)', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Rohit');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
+  const { key } = await owner.mutation(api.keys.create, { workspaceId, label: 'Test device' });
+  const tokenHash = await sha256(key);
+  const call = (agent: string, action: string, args: object = {}) => t.mutation(internal.agentApi.call, { tokenHash, agent, action, args }) as Promise<any>;
+  const posted = (await call('codex@test', 'post', { text: 'said while allowed' })) as { id: string };
+  const members = await owner.query(api.members.list, { workspaceId });
+  const agentId = members.find((m) => m.member.name === 'codex@test')!.member._id;
+  await owner.mutation(api.members.setAccess, { memberId: agentId, perms: { chat: 'view', issues: 'view', docs: 'view', boards: 'view', agents: 'none' } });
+  await expect(call('codex@test', 'delete_message', { id: posted.id })).rejects.toThrow(/comment access to chat/);
+  const w = await owner.query(api.workspaces.get, { workspaceId });
+  const general = w!.channels.find((c) => !c.projectId)!._id;
+  const left = await owner.query(api.messages.list, { channelId: general, paginationOpts: { numItems: 20, cursor: null } });
+  expect(left.page.map((m) => m.message.body)).toEqual(['said while allowed']);
+});

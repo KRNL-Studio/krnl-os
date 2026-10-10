@@ -78,6 +78,9 @@ export function rollupValue(property: Property, values: CellValue[], count: numb
   throw new Error('Unknown rollup operation');
 }
 
+// Bounds on preloading related rows for one computed page: relation hops and rows fetched in total.
+const PRELOAD_HOPS = 3;
+const PRELOAD_ROWS = 20_000;
 class Computation {
   databases = new Map<string, Doc<'databases'> | null>();
   rows = new Map<string, DatabaseRow>();
@@ -105,23 +108,39 @@ class Computation {
     }
     return this.databases.get(id)!;
   }
+  /**
+   * Loads the rows that formulas and rollups can reach through relations, one hop at a time: each hop
+   * fetches every linked row of the previous hop in batches of 500. Traversal stops after PRELOAD_HOPS
+   * or PRELOAD_ROWS; a row beyond either limit is still read on demand by `related`.
+   */
   async preload(database: Doc<'databases'>, rows: DatabaseRow[]) {
     this.databases.set(database._id, database);
     rows.forEach((r) => this.rows.set(r._id, r));
-    for (const p of database.properties.filter((p) => p.type === 'relation')) {
-      try {
-        const target = await this.database(p.settings!.relation!.databaseId);
-        if (!target) continue;
-        const ids = [...new Set(rows.flatMap((r) => list(r.values[p.id])))].filter((id) => !this.rows.has(id));
-        for (let offset = 0; offset < ids.length; offset += 500) {
-          const linked = await databaseRowsFor(target._id, target.properties, {
-            rowIds: ids.slice(offset, offset + 500),
-          });
-          linked.forEach((r) => this.rows.set(r._id, r as DatabaseRow));
+    let frontier = [{ database, rows }];
+    let loaded = 0;
+    for (let hop = 0; hop < PRELOAD_HOPS && frontier.length && loaded < PRELOAD_ROWS; hop++) {
+      const next: { database: Doc<'databases'>; rows: DatabaseRow[] }[] = [];
+      for (const level of frontier)
+        for (const p of level.database.properties.filter((p) => p.type === 'relation')) {
+          try {
+            const target = await this.database(p.settings!.relation!.databaseId);
+            if (!target) continue;
+            const ids = [...new Set(level.rows.flatMap((r) => list(r.values[p.id])))].filter((id) => !this.rows.has(id));
+            const linkedRows: DatabaseRow[] = [];
+            for (let offset = 0; offset < ids.length && loaded < PRELOAD_ROWS; offset += 500) {
+              const linked = (await databaseRowsFor(target._id, target.properties, {
+                rowIds: ids.slice(offset, offset + 500),
+              })) as DatabaseRow[];
+              for (const r of linked) this.rows.set(r._id, r);
+              linkedRows.push(...linked);
+              loaded += linked.length;
+            }
+            if (linkedRows.length) next.push({ database: target, rows: linkedRows });
+          } catch {
+            /* The error is reported only by a property that uses this relation. */
+          }
         }
-      } catch {
-        /* The error is reported only by a property that uses this relation. */
-      }
+      frontier = next;
     }
   }
   labels(database: Doc<'databases'>, row: DatabaseRow) {

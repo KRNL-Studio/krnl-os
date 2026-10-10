@@ -1,25 +1,34 @@
 // The HTTP layer: what /api/rpc lets through, the agent routes, and file storage.
-// Runs against an `atlas` schema in the local test database (never a shared one).
+// Runs against its own schema in the local test database, named per run, so parallel runs (and the
+// other suites) never see it reset under them.
 import postgres from 'postgres';
 import { createHash } from 'node:crypto';
-import { beforeAll, expect, test } from 'vitest';
+import { afterAll, beforeAll, expect, test } from 'vitest';
 import { ddl } from './engine/sql';
 
 const DB = process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres';
+const SCHEMA = `atlas_handler_${process.pid}_${Math.random().toString(36).slice(2, 8)}`;
 let handle: typeof import('./handler').handle;
 
 beforeAll(async () => {
   if (!/127\.0\.0\.1|localhost/.test(DB)) throw new Error('handler tests only run against a local database');
   const sql = postgres(DB, { max: 1, onnotice: () => {} });
-  await sql.unsafe('drop schema if exists atlas cascade');
-  await sql.unsafe(ddl('atlas'));
+  await sql.unsafe(ddl(SCHEMA));
   await sql.end();
   process.env.ATLAS_DATABASE_URL = DB;
+  process.env.ATLAS_SCHEMA = SCHEMA;
   process.env.ATLAS_TOPIC_SECRET = 'handler-test-secret';
   process.env.ATLAS_REALTIME = 'off';
   process.env.ATLAS_PUBLIC_URL = 'https://atlas.test';
   process.env.WORKOS_CLIENT_ID = 'client_test';
   handle = (await import('./handler')).handle;
+});
+
+afterAll(async () => {
+  delete process.env.ATLAS_SCHEMA;
+  const sql = postgres(DB, { max: 1, onnotice: () => {} });
+  await sql.unsafe(`drop schema if exists ${SCHEMA} cascade`);
+  await sql.end();
 });
 
 const rpc = (calls: unknown[], headers: Record<string, string> = {}) =>
@@ -72,7 +81,7 @@ test('the agent API routes run unchanged', async () => {
 test('legacy files upload through a signed URL and stay private until associated', async () => {
   const { fileStorage } = await import('./files');
   const sql = postgres(DB, { max: 1 });
-  const url = await fileStorage(sql, 'atlas', 'handler-test-secret').uploadUrl();
+  const url = await fileStorage(sql, SCHEMA, 'handler-test-secret').uploadUrl();
   const path = new URL(url);
   const up = await handle(
     new Request(`https://atlas.test${path.pathname}${path.search}`, {
@@ -85,12 +94,12 @@ test('legacy files upload through a signed URL and stay private until associated
   const { storageId } = (await up.json()) as { storageId: string };
   const { tableNumberOf } = await import('./engine/ids');
   expect(tableNumberOf(storageId)).toBe(540); // the _storage table, numbered as in Convex
-  const rows = await sql.unsafe("select doc->>'path' as path from atlas.documents where id=$1", [storageId]);
+  const rows = await sql.unsafe(`select doc->>'path' as path from ${SCHEMA}.documents where id=$1`, [storageId]);
   const rawPath = String(rows[0].path);
   const unsigned = await handle(new Request(`https://atlas.test/api/storage/${rawPath}`));
   expect(unsigned.status).toBe(403);
   expect(unsigned.headers.get('cache-control')).toBe('private, no-store');
-  const signedAnonymous = fileStorage(sql, 'atlas', 'handler-test-secret').publicUrl(rawPath, storageId, {
+  const signedAnonymous = fileStorage(sql, SCHEMA, 'handler-test-secret').publicUrl(rawPath, storageId, {
     identity: null,
   });
   expect((await handle(new Request(signedAnonymous))).status).toBe(403);
@@ -217,7 +226,9 @@ test('the actual handler uploads a 5 MB document attachment, refreshes private U
     if (previous === undefined) delete process.env.ATLAS_DEV_AS;
     else process.env.ATLAS_DEV_AS = previous;
   }
-}, 60_000);
+  // Five megabytes in chunks takes ~25 s on an idle machine and over a minute on a busy one. Timing out
+  // early is worse than slow: the test keeps running and its `finally` resets ATLAS_DEV_AS under the next one.
+}, 180_000);
 
 test('attachment routes reject anonymous and invalid bearer credentials', async () => {
   const anonymous = await handle(
@@ -285,7 +296,7 @@ test('public forms stream through the rewritten handler; agent HTTP and MCP shar
       {
         pull(controller) {
           pulls++;
-          controller.enqueue(new Uint8Array(70_000));
+          controller.enqueue(new Uint8Array(300_000));
         },
         cancel() {
           cancelled = true;
@@ -296,7 +307,8 @@ test('public forms stream through the rewritten handler; agent HTTP and MCP shar
     const oversized = await handle(
       new Request(url, { method: 'POST', headers, body: stream, duplex: 'half' } as RequestInit),
     );
-    expect(await oversized.text()).toBe(thanks);
+    expect(oversized.status).toBe(413);
+    expect(await oversized.text()).toContain('too long to submit');
     expect(cancelled).toBe(true);
     expect(pulls).toBe(1);
     const honeypot = await handle(

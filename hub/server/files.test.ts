@@ -211,7 +211,8 @@ test('unattached legacy uploads stay private and attachment names cannot inject 
 
 test('board media URLs follow current board permissions and idempotent reuse retains original bytes', async () => {
   const boardId = await edit(owner, ctx => ctx.db.insert('boards', { workspaceId: ws, projectId, folderId, name: 'Board', theme: 'paper', board: '{}', snapshotAt: 0, createdBy: ownerId, updatedBy: ownerId, updatedAt: Date.now(), archived: false }));
-  const url = await fileStorage(sql, schema, secret).uploadUrl();
+  // The link the board's editor is given: bound to this board and to that editor, for one upload.
+  const url = await fileStorage(sql, schema, secret).uploadUrl({ target: boardId, owner: viewerId });
   const up = await handleUpload(sql, schema, secret, new Request(url, { method: 'POST', headers: { 'content-type': 'image/png' }, body: new Uint8Array([1,2,3]) }));
   const { storageId } = await up.json() as { storageId: Id<'_storage'> };
   const name = 'a'.repeat(40) + '.png';
@@ -221,6 +222,25 @@ test('board media URLs follow current board permissions and idempotent reuse ret
   expect(Buffer.from(await (await download(first)).arrayBuffer())).toEqual(Buffer.from([1,2,3]));
   await edit(owner, async ctx => { await ctx.db.patch('folders', folderId, { restrictedTo: [] }); return null; });
   expect((await download(first)).status).toBe(403);
+});
+
+test('a board upload link works once, and only for the board and member it was minted for (SEC-10)', async () => {
+  const boardId = await edit(owner, ctx => ctx.db.insert('boards', { workspaceId: ws, projectId, folderId, name: 'Link board', theme: 'paper', board: '{}', snapshotAt: 0, createdBy: ownerId, updatedBy: ownerId, updatedAt: Date.now(), archived: false }));
+  const otherId = await edit(owner, ctx => ctx.db.insert('boards', { workspaceId: ws, projectId, folderId, name: 'Other board', theme: 'paper', board: '{}', snapshotAt: 0, createdBy: ownerId, updatedBy: ownerId, updatedAt: Date.now(), archived: false }));
+  const post = (u: string) => handleUpload(sql, schema, secret, new Request(u, { method: 'POST', headers: { 'content-type': 'image/png' }, body: new Uint8Array([9]) }));
+  const link = await fileStorage(sql, schema, secret).uploadUrl({ target: boardId, owner: viewerId });
+
+  // Retargeting the link to another board invalidates its signature.
+  const retargeted = new URL(link); retargeted.searchParams.set('target', String(otherId));
+  expect((await post(retargeted.toString())).status).toBe(403);
+  // A link cannot be re-minted by swapping the owner either.
+  const reowned = new URL(link); reowned.searchParams.set('owner', String(ownerId));
+  expect((await post(reowned.toString())).status).toBe(403);
+
+  expect((await post(link)).status).toBe(200);
+  const again = await post(link);
+  expect(again.status).toBe(403);
+  expect(await again.json()).toEqual({ error: 'This upload link has already been used' });
 });
 
 // Metadata record writes inside finish roll back with association writes.

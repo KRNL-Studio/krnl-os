@@ -1,0 +1,143 @@
+// The browser client's transport on the real engine: a lost response must not run a write
+// twice, a dropped connection must not throw into the page, writes keep their order, and a
+// subscription that comes up late still picks up what it missed. Only HTTP and Realtime are replaced.
+import { afterEach, expect, test, vi } from 'vitest';
+import { convexToJson, jsonToConvex } from 'convex/values';
+import { api } from '../convex/_generated/api';
+import { ConvexReactClient, nameOf } from '../src/backend/client';
+import { depsOf, newRoot, pathOf, runMutation, runQuery, writesOf } from '../server/engine/runtime';
+import { setup, signIn } from './setup';
+
+// Each channel's status listener, so a test decides when a subscription becomes live.
+const statusOf = vi.hoisted(() => new Map<string, (status: string) => void>());
+vi.mock('@supabase/realtime-js', () => ({
+  REALTIME_SUBSCRIBE_STATES: { SUBSCRIBED: 'SUBSCRIBED' },
+  RealtimeClient: class {
+    channel(topic: string) {
+      return {
+        on() {
+          return this;
+        },
+        subscribe(callback: (status: string) => void) {
+          statusOf.set(topic, callback);
+        },
+      };
+    }
+    removeChannel() {}
+    disconnect() {}
+  },
+}));
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  statusOf.clear();
+});
+
+async function world() {
+  const t = setup();
+  const owner = await signIn(t, 'Rohit');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
+  const projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'ROG Coordination' });
+  const identity = { tokenIdentifier: 'test|Rohit', subject: 'Rohit', issuer: 'test' };
+  const requests: string[] = [];
+  // The server, as /api/rpc runs it: every call in its own root.
+  const serve = async (_url: unknown, init: any) => {
+    const { calls } = JSON.parse(init.body as string);
+    const results = [];
+    for (const call of calls) {
+      requests.push(call.path);
+      const root = newRoot(identity);
+      const args = jsonToConvex(call.args) as Record<string, any>;
+      const value = await (call.kind === 'query' ? runQuery : runMutation)(root, pathOf(call.path), args);
+      results.push({ status: 'success', value: convexToJson(value), deps: depsOf(root), writes: writesOf(root) });
+    }
+    return Response.json({ results });
+  };
+  vi.spyOn(globalThis, 'fetch').mockImplementation(serve as any);
+  const client = new ConvexReactClient('', { realtimeUrl: 'https://realtime.test', realtimeKey: 'test' });
+  return { t, owner, workspaceId, projectId, client, requests, serve };
+}
+
+test('a write whose response is lost is not sent again', async () => {
+  const { workspaceId, client, requests, serve } = await world();
+  const name = nameOf(api.channels.create);
+  vi.mocked(fetch).mockImplementation(async (url, init) => {
+    await serve(url, init); // the server commits the write...
+    throw new TypeError('Failed to fetch'); // ...and the response never arrives
+  });
+  await expect(client.mutation(api.channels.create, { workspaceId, name: 'Once' })).rejects.toThrow(/may or may not/);
+  expect(requests.filter((p) => p === name)).toHaveLength(1);
+  await client.close();
+});
+
+test('a query that loses one response is sent again', async () => {
+  const { projectId, client, serve } = await world();
+  let failures = 1;
+  vi.mocked(fetch).mockImplementation(async (url, init) => {
+    if (failures-- > 0) throw new TypeError('Failed to fetch');
+    return serve(url, init);
+  });
+  await expect(client.query(api.issues.list, { projectId })).resolves.toMatchObject({ rows: [] });
+  await client.close();
+});
+
+test('a dropped connection shows no error and the query loads again when it returns', async () => {
+  const { projectId, client, serve } = await world();
+  const query = nameOf(api.issues.list);
+  const args = { projectId };
+  let down = true;
+  let attempts = 0;
+  vi.mocked(fetch).mockImplementation(async (url, init) => {
+    attempts++;
+    if (down) throw new TypeError('Failed to fetch');
+    return serve(url, init);
+  });
+  const off = client.subscribe(query, args, () => {});
+  await expect.poll(() => attempts, { timeout: 10_000 }).toBeGreaterThanOrEqual(4);
+  // Nothing is thrown into the UI: the query is simply not loaded yet.
+  expect(client.current(query, args).error).toBeNull();
+  expect(client.current(query, args).loaded).toBe(false);
+  down = false;
+  await expect.poll(() => client.current(query, args).loaded, { timeout: 10_000 }).toBe(true);
+  off();
+  await client.close();
+});
+
+test('writes reach the server one at a time, in the order they were made', async () => {
+  const { owner, projectId, client, serve } = await world();
+  const { id: issueId } = await owner.mutation(api.issues.create, { projectId, title: 'Priority' });
+  const gate = Promise.withResolvers<void>();
+  const order: string[] = [];
+  vi.mocked(fetch).mockImplementation(async (url, init) => {
+    const title = JSON.parse(init!.body as string).calls[0].args.title;
+    order.push(`start ${title}`);
+    const response = await serve(url, init);
+    if (title === 'first') await gate.promise; // the earlier write's response is slow
+    order.push(`end ${title}`);
+    return response;
+  });
+  const first = client.mutation(api.issues.update, { issueId, title: 'first' });
+  const second = client.mutation(api.issues.update, { issueId, title: 'second' });
+  await new Promise((r) => setTimeout(r, 200));
+  expect(order).toEqual(['start first']);
+  gate.resolve();
+  await Promise.all([first, second]);
+  expect(order).toEqual(['start first', 'end first', 'start second', 'end second']);
+  await client.close();
+});
+
+test('a write made before a subscription is live still reaches an open query', async () => {
+  const { t, owner, projectId, client } = await world();
+  const query = nameOf(api.issues.list);
+  const args = { projectId };
+  const off = client.subscribe(query, args, () => {});
+  await expect.poll(() => client.current(query, args).loaded, { timeout: 10_000 }).toBe(true);
+  expect(client.current(query, args).value.rows).toEqual([]);
+  // The topic is joined but not yet live: a write now is never broadcast to this client.
+  t.notices.length = 0;
+  await owner.mutation(api.issues.create, { projectId, title: 'Missed broadcast' });
+  for (const onStatus of statusOf.values()) onStatus('SUBSCRIBED');
+  await expect.poll(() => client.current(query, args).value.rows.length, { timeout: 10_000 }).toBe(1);
+  off();
+  await client.close();
+});

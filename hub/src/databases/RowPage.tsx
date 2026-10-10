@@ -1,12 +1,15 @@
-import { lazy, Suspense, useEffect, useState } from 'react';
-import { useMutation, useQuery } from 'convex/react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { useConvex, useMutation, useQuery } from 'convex/react';
 import { Link, useParams } from 'react-router';
 import { toast } from 'sonner';
 import { useAuth } from '@workos-inc/authkit-react';
+import { ChevronDown, ChevronUp, ExternalLink, History, ChevronRight } from 'lucide-react';
 import '@blocknote/shadcn/style.css';
+import './record.css';
 import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
+import { Breadcrumb } from '@/components/ui/breadcrumb';
 import { PageHeader } from '@/shell/PageHeader';
 import { homeCrumb } from '@/shell/crumbs';
 import { useWorkspace } from '@/shell/workspace';
@@ -17,24 +20,72 @@ import { uploadDocumentAttachment } from '@/knowledge/attachments';
 import { errorText } from '@/lib/errors';
 import { Cell } from './Cell';
 import { RowMenu } from './Subitems';
-import { displayValue, type CellValue, type DatabaseRow, type Values } from '../../shared/databases';
+import { isEmptyValue, isHeaderPill, recordGroup, recordGroupLabel, type RecordGroup } from './presentation';
+import { requestForView } from '../../shared/databaseViewRequest';
+import {
+  displayValue,
+  type CellValue,
+  type DatabaseRow,
+  type Property,
+  type ViewConfig,
+  type Values,
+} from '../../shared/databases';
 
 const Editor = lazy(() => import('@/docs/DocEditor').then((m) => ({ default: m.DocEditor })));
-export type RowData = { database: Doc<'databases'>; canEdit: boolean; canComment: boolean };
+export type RowData = {
+  database: Doc<'databases'>;
+  views?: Doc<'databaseViews'>[];
+  canEdit: boolean;
+  canComment: boolean;
+};
 export function RowPage() {
   const { databaseId, rowId } = useParams();
   const data = useQuery(api.databases.get, { databaseId: databaseId as Id<'databases'> }) as RowData | undefined;
   if (!data) return <PageHeader title="Opening row…" />;
   return <RowContent key={rowId} data={data} rowId={rowId as Id<'databaseRows'>} />;
 }
+
+/* Prev and next follow the database's first view (its filters and sorts). The ids are fetched once
+ * per minute, page by page, and the list is cached, so stepping through rows costs no extra queries. */
+const orderCache = new Map<string, { at: number; ids: string[] }>();
+async function rowOrder(client: ReturnType<typeof useConvex>, data: RowData): Promise<string[]> {
+  const config = (data.views?.[0]?.config ?? {}) as ViewConfig;
+  const request = requestForView(
+    data.database.properties,
+    'table',
+    { filters: config.filters, sorts: config.sorts },
+    new Date().toISOString().slice(0, 10),
+  );
+  const key = JSON.stringify([data.database._id, request]);
+  const hit = orderCache.get(key);
+  if (hit && Date.now() - hit.at < 60_000) return hit.ids;
+  const ids: string[] = [];
+  let cursor: string | null = null;
+  for (let page = 0; page < 25; page++) {
+    const result: { rows: DatabaseRow[]; cursor: string | null } = await client.query(api.databases.view, {
+      databaseId: data.database._id,
+      request: { ...request, limit: 100, cursor },
+    });
+    ids.push(...result.rows.map((row) => row._id));
+    if (!result.cursor) break;
+    cursor = result.cursor;
+  }
+  orderCache.set(key, { at: Date.now(), ids });
+  return ids;
+}
+
 export function RowContent({
   data,
   rowId,
   side = false,
+  onOpenRow,
 }: {
   data: RowData;
   rowId: Id<'databaseRows'>;
+  /** Shown in the side peek: a compact layout with "Open full page". */
   side?: boolean;
+  /** The peek passes this to step to another row without leaving the table. Without it, steps open the full page. */
+  onOpenRow?: (rowId: Id<'databaseRows'>) => void;
 }) {
   const { database } = data;
   const databaseId = database._id;
@@ -43,11 +94,11 @@ export function RowContent({
   const { getAccessToken } = useAuth();
   const [opened, setOpened] = useState<Id<'docs'>>();
   const [notice, setNotice] = useState('');
-  const [history, setHistory] = useState(false);
   const [revisions, setRevisions] = useState(false);
   const [generation, setGeneration] = useState(0);
   const pageId = (row?.pageId as Id<'docs'> | undefined) ?? opened;
   const page = useQuery(api.docs.get, pageId ? { docId: pageId } : 'skip');
+  const client = useConvex();
   const update = useMutation(api.databases.rowsUpdate).withOptimisticUpdate((store, args) => {
     const cached = store.getQuery(api.databases.row, { databaseId, rowId });
     if (cached)
@@ -73,11 +124,49 @@ export function RowContent({
       active = false;
     };
   }, [ensure, databaseId, rowId, rowExists, pageId]);
+  const [order, setOrder] = useState<string[] | null>(null);
+  const viewKey = JSON.stringify(data.views?.[0]?.config ?? {});
+  useEffect(() => {
+    let active = true;
+    rowOrder(client, data).then(
+      (ids) => active && setOrder(ids),
+      () => active && setOrder(null),
+    );
+    return () => {
+      active = false;
+    };
+    // The order depends on the database and its first view, not on the row being shown.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [client, databaseId, viewKey]);
   const members = useQuery(api.members.list, { workspaceId: database.workspaceId });
-  const names = (members ?? []).map((m) => ({ id: m.member._id, name: m.member.name }));
+  const names = useMemo(() => (members ?? []).map((m) => ({ id: m.member._id, name: m.member.name })), [members]);
   const w = useWorkspace();
   const place = `/w/${database.workspaceId}${database.projectId ? `/p/${database.projectId}` : ''}`;
   const base = `${place}/databases/${databaseId}`;
+  // Edits to this row run one at a time, so an older change can't land after a newer one (DB-4).
+  // The first edit still applies at once; only a second edit made while one is pending waits for it.
+  const pending = useRef(0);
+  const queue = useRef<Promise<unknown>>(Promise.resolve());
+  const latest = useRef<DatabaseRow | null | undefined>(row);
+  useEffect(() => {
+    latest.current = row;
+  }, [row]);
+  const run = (build: () => Values | null) => {
+    const send = async () => {
+      const values = build();
+      if (!values) return;
+      await update({ databaseId, edits: [{ rowId, values }] });
+    };
+    const job = pending.current === 0 ? send() : queue.current.then(send);
+    pending.current += 1;
+    const settled = job
+      .catch((e) => toast.error(errorText(e)))
+      .finally(() => {
+        pending.current -= 1;
+      });
+    queue.current = settled;
+    return settled;
+  };
   if (row === undefined) return <p className="p-5 text-base text-muted-foreground">Opening row…</p>;
   if (!row)
     return (
@@ -89,248 +178,427 @@ export function RowContent({
       </div>
     );
   const title = database.properties.find((p) => p.type === 'title')!;
-  const edit = (values: Values) => {
-    void update({ databaseId, edits: [{ rowId, values }] }).catch((e) => toast.error(errorText(e)));
+  const titleText = displayValue(row.values[title.id]);
+  const editable = data.canEdit && !database.conversion;
+  const commitValue = (propertyId: string) => (value: CellValue) => {
+    void run(() => ({ [propertyId]: value }));
   };
-  const propertyRow = (p: typeof title) => (
-    <div key={p.id} className="flex items-center gap-3 min-h-11">
-      <span className="w-28 shrink-0 text-base text-muted-foreground" title={p.name}>
-        {p.name}
+  const uploadFiles = (property: Property) => (files: File[]) => {
+    if (!pageId) return;
+    void (async () => {
+      const uploaded = await Promise.all(files.map((file) => uploadDocumentAttachment(pageId, file, getAccessToken)));
+      // Read the value when the upload finishes, so two uploads both survive (DB-5).
+      await run(() => {
+        const current = latest.current?.values[property.id];
+        return {
+          [property.id]: [...(Array.isArray(current) ? current : []), ...uploaded.map((a) => a.storageId)],
+        };
+      });
+    })().catch((e) => toast.error(errorText(e)));
+  };
+  const cell = (p: Property) => (
+    <Cell
+      key={p.id}
+      wrap
+      property={p}
+      value={row.values[p.id]}
+      relations={row.relations?.[p.id]}
+      error={row.computedErrors?.[p.id]}
+      editable={editable}
+      members={names}
+      commit={commitValue(p.id)}
+      open={
+        p.type === 'files'
+          ? () => document.getElementById(`attachments-${rowId}`)?.scrollIntoView({ behavior: 'smooth' })
+          : undefined
+      }
+      upload={p.type === 'files' && pageId ? uploadFiles(p) : undefined}
+    />
+  );
+  const index = order ? order.indexOf(rowId) : -1;
+  const prev = index > 0 ? order![index - 1] : undefined;
+  const next = order && index >= 0 && index < order.length - 1 ? order[index + 1] : undefined;
+  const stepLink = (id: string | undefined, label: string, icon: React.ReactNode) =>
+    id ? (
+      onOpenRow ? (
+        <Button
+          size="icon-sm"
+          variant="ghost"
+          aria-label={label}
+          title={label}
+          onClick={() => onOpenRow(id as Id<'databaseRows'>)}
+        >
+          {icon}
+        </Button>
+      ) : (
+        <Button
+          size="icon-sm"
+          variant="ghost"
+          aria-label={label}
+          title={label}
+          render={<Link to={`${base}/rows/${id}`} />}
+        >
+          {icon}
+        </Button>
+      )
+    ) : (
+      <Button size="icon-sm" variant="ghost" aria-label={label} title={label} disabled>
+        {icon}
+      </Button>
+    );
+  const stepper = order && index >= 0 && (
+    <div className="flex shrink-0 items-center gap-0.5" aria-label="Row navigation">
+      <span className="mr-1 font-mono text-xs text-muted-foreground tabular-nums max-sm:hidden">
+        {index + 1} / {order.length}
       </span>
-      <div className="db-property-value flex-1 min-w-0 relative p-2 rounded">
-        <Cell
-          property={p}
-          value={row.values[p.id]}
-          relations={row.relations?.[p.id]}
-          error={row.computedErrors?.[p.id]}
-          editable={data.canEdit && !database.conversion}
-          members={names}
-          commit={(value) => edit({ [p.id]: value })}
-          open={
-            p.type === 'files'
-              ? () => document.getElementById(`attachments-${rowId}`)?.scrollIntoView({ behavior: 'smooth' })
-              : undefined
-          }
-          upload={
-            pageId
-              ? (files) => {
-                  void (async () => {
-                    const uploaded = await Promise.all(
-                      files.map((file) => uploadDocumentAttachment(pageId, file, getAccessToken)),
-                    );
-                    const value = row.values[p.id];
-                    edit({
-                      [p.id]: [...(Array.isArray(value) ? value : []), ...uploaded.map((a) => a.storageId)],
-                    });
-                  })().catch((e) => toast.error(errorText(e)));
-                }
-              : undefined
-          }
-        />
-      </div>
+      {stepLink(prev, 'Previous row', <ChevronUp />)}
+      {stepLink(next, 'Next row', <ChevronDown />)}
     </div>
   );
-  return (
-    <div className="min-w-0">
-      <PageHeader
-        title={displayValue(row.values[title.id]) || 'Untitled'}
-        trail={
-          side
-            ? undefined
-            : [
-                homeCrumb(w, database.projectId),
-                { label: 'Knowledge', to: `${place}/docs` },
-                { label: database.name, to: base },
-                { label: displayValue(row.values[title.id]) || 'Untitled' },
-              ]
-        }
-      >
-        {side && (
+  const pills = database.properties.filter(isHeaderPill).slice(0, 3);
+  const rail = (
+    <PropertyRail
+      properties={database.properties.filter((p) => p.type !== 'title' && !isHeaderPill(p))}
+      row={row}
+      cell={cell}
+      compact={side}
+    />
+  );
+  if (side)
+    return (
+      <div className="record-peek min-w-0">
+        <header className="flex items-center gap-2 border-b border-border/70 px-4 py-2.5">
+          <nav aria-label="Breadcrumb" className="min-w-0 flex-1">
+            <Breadcrumb items={[homeCrumb(w, database.projectId), { label: database.name, to: base }]} />
+          </nav>
+          {stepper}
           <Button size="sm" variant="ghost" render={<Link to={`${base}/rows/${rowId}`} />}>
+            <ExternalLink />
             Open full page
           </Button>
-        )}
+        </header>
+        <div className="space-y-5 px-5 pt-5 pb-8">
+          <h2 className="record-title text-2xl">{titleText || 'Untitled'}</h2>
+          {pills.length > 0 && <div className="record-pills">{pills.map((p) => cell(p))}</div>}
+          {rail}
+          <CommentBox data={data} rowId={rowId} compact />
+        </div>
+      </div>
+    );
+  const titleLink = `${base}/rows/${rowId}`;
+  return (
+    <div className="record-page min-w-0">
+      <PageHeader
+        headless
+        trail={[
+          homeCrumb(w, database.projectId),
+          { label: database.name, to: base },
+          { label: titleText || 'Untitled', to: titleLink },
+        ]}
+      >
+        {stepper}
+        {data.canEdit && <RowMenu databaseId={databaseId} row={row} />}
       </PageHeader>
-      <div className="db-row-body mx-auto w-full max-w-5xl px-5 py-4 space-y-4">
-        <textarea
-          aria-label="Row name"
-          rows={1}
-          title={displayValue(row.values[title.id])}
-          key={displayValue(row.values[title.id])}
-          defaultValue={displayValue(row.values[title.id])}
-          placeholder="Untitled"
-          readOnly={!data.canEdit || !!database.conversion}
-          className="db-row-title w-full min-w-0 bg-transparent font-semibold tracking-tight outline-none"
-          onKeyDown={(event) => {
-            if (event.key === 'Enter') {
-              event.preventDefault();
-              event.currentTarget.blur();
-            }
-            if (event.key === 'Escape') {
-              event.currentTarget.value = displayValue(row.values[title.id]);
-              event.currentTarget.blur();
-            }
-          }}
-          onBlur={(event) => {
-            if (event.target.value !== row.values[title.id]) edit({ [title.id]: event.target.value });
-          }}
-        />
-        <div className="space-y-2">
-          {database.properties
-            .filter(
-              (p) =>
-                p.type !== 'title' &&
-                !['created_time', 'created_by', 'edited_time', 'edited_by', 'unique_id'].includes(p.type),
-            )
-            .map(propertyRow)}
-          <details className="db-system-properties">
-            <summary className="cursor-pointer py-2 text-base text-muted-foreground">Show more</summary>
-            {database.properties
-              .filter((p) => ['created_time', 'created_by', 'edited_time', 'edited_by', 'unique_id'].includes(p.type))
-              .map(propertyRow)}
-          </details>
-        </div>
-        {notice && (
-          <p role="alert" className="text-base text-destructive">
-            {notice}
-          </p>
-        )}
-        <div className="flex flex-wrap gap-2">
-          <Button size="sm" variant="ghost" onClick={() => setHistory(!history)}>
-            {history ? 'Hide cell history' : 'Cell history'}
-          </Button>
-          <Button size="sm" variant="ghost" onClick={() => setRevisions(!revisions)}>
-            {revisions ? 'Hide revisions' : 'Page revisions'}
-          </Button>
-          {data.canEdit && <RowMenu databaseId={databaseId} row={row} />}
-        </div>
-        {history && <CellHistory data={data} rowId={rowId} />}
-        {revisions && page && (
-          <RevisionHistory doc={page.doc} canEdit={data.canEdit} onRestored={() => setGeneration((g) => g + 1)} />
-        )}
-      </div>
-      <div className="db-row-notes mx-auto w-full max-w-5xl">
-        {pageId ? (
-          <Suspense fallback={<p className="p-5 text-base text-muted-foreground">Opening editor…</p>}>
-            <Editor
-              key={`${pageId}:${generation}`}
-              docId={pageId}
-              workspaceId={database.workspaceId}
-              editable={data.canEdit}
-            />
-          </Suspense>
-        ) : (
-          <p className="p-5 text-base text-muted-foreground">Preparing notes…</p>
-        )}
-      </div>
-      <div className="mx-auto w-full max-w-5xl p-5" id={`attachments-${rowId}`}>
-        {pageId && <DocumentAttachments docId={pageId} canEdit={data.canEdit} />}
-        <Comments data={data} rowId={rowId} />
+      {notice && (
+        <p role="alert" className="mx-auto max-w-6xl px-5 pt-3 text-base text-destructive">
+          {notice}
+        </p>
+      )}
+      <div className="record-layout mx-auto w-full max-w-6xl">
+        <main className="record-main min-w-0 space-y-8">
+          <RecordTitle
+            key={rowId}
+            value={titleText}
+            readOnly={!editable}
+            onSave={(text) => {
+              if (text !== titleText) void run(() => ({ [title.id]: text }));
+            }}
+          />
+          {pills.length > 0 && <div className="record-pills">{pills.map((p) => cell(p))}</div>}
+          {pageId ? (
+            <Suspense fallback={<p className="text-base text-muted-foreground">Opening editor…</p>}>
+              <section aria-label="Page body" className="record-body">
+                <Editor
+                  key={`${pageId}:${generation}`}
+                  docId={pageId}
+                  workspaceId={database.workspaceId}
+                  editable={data.canEdit}
+                />
+              </section>
+            </Suspense>
+          ) : (
+            <p className="text-base text-muted-foreground">Preparing notes…</p>
+          )}
+          {pageId && (
+            <div id={`attachments-${rowId}`}>
+              <DocumentAttachments docId={pageId} canEdit={data.canEdit} />
+            </div>
+          )}
+          <Activity data={data} rowId={rowId} />
+          <CommentBox data={data} rowId={rowId} />
+          {pageId && (
+            <div className="flex flex-wrap items-center gap-2 border-t border-border/70 pt-4">
+              <Button size="sm" variant="ghost" onClick={() => setRevisions(!revisions)}>
+                <History />
+                {revisions ? 'Hide page revisions' : 'Page revisions'}
+              </Button>
+            </div>
+          )}
+          {revisions && page && (
+            <RevisionHistory doc={page.doc} canEdit={data.canEdit} onRestored={() => setGeneration((g) => g + 1)} />
+          )}
+        </main>
+        <aside aria-label="Record properties" className="record-rail min-w-0">
+          {rail}
+        </aside>
       </div>
     </div>
   );
 }
-function CellHistory({ data, rowId }: { data: RowData; rowId: Id<'databaseRows'> }) {
+
+/** The title is shown once, in the body. A focused draft is never replaced by a live update (DB-12). */
+function RecordTitle({
+  value,
+  readOnly,
+  onSave,
+}: {
+  value: string;
+  readOnly: boolean;
+  onSave: (text: string) => void;
+}) {
+  const field = useRef<HTMLTextAreaElement>(null);
+  const focused = useRef(false);
+  useEffect(() => {
+    if (field.current && !focused.current) field.current.value = value;
+  }, [value]);
+  return (
+    <textarea
+      ref={field}
+      aria-label="Row name"
+      rows={1}
+      defaultValue={value}
+      placeholder="Untitled"
+      readOnly={readOnly}
+      className="record-title w-full min-w-0 resize-none bg-transparent outline-none"
+      onFocus={() => {
+        focused.current = true;
+      }}
+      onKeyDown={(event) => {
+        if (event.key === 'Enter') {
+          event.preventDefault();
+          event.currentTarget.blur();
+        }
+        if (event.key === 'Escape') {
+          event.currentTarget.value = value;
+          event.currentTarget.blur();
+        }
+      }}
+      onBlur={(event) => {
+        focused.current = false;
+        const text = event.target.value.trim() || 'Untitled';
+        if (text !== value && !readOnly) onSave(text);
+      }}
+    />
+  );
+}
+
+const groupOrder: RecordGroup[] = ['dates', 'people', 'details'];
+
+/** Properties grouped by type. Empty ones fold away; automatic and formula properties sit in Advanced. */
+function PropertyRail({
+  properties,
+  row,
+  cell,
+  compact,
+}: {
+  properties: Property[];
+  row: DatabaseRow;
+  cell: (p: Property) => React.ReactNode;
+  compact: boolean;
+}) {
+  const [showEmpty, setShowEmpty] = useState(false);
+  const [advanced, setAdvanced] = useState(false);
+  const shown = (p: Property) => !isEmptyValue(row.values[p.id]) || p.settings?.hideWhenEmpty === false;
+  const advancedProps = properties.filter((p) => recordGroup(p) === 'advanced');
+  const empties = properties.filter((p) => recordGroup(p) !== 'advanced' && !shown(p));
+  return (
+    <div className={compact ? 'space-y-4' : 'space-y-6'}>
+      {groupOrder.map((group) => {
+        const items = properties.filter((p) => recordGroup(p) === group);
+        const visible = items.filter(shown);
+        if (!visible.length && !(showEmpty && items.length)) return null;
+        return (
+          <section key={group} aria-labelledby={`rail-${group}`} className="record-group">
+            <h2 id={`rail-${group}`} className="record-group-title">
+              {recordGroupLabel[group]}
+            </h2>
+            <dl className="record-props">
+              {(showEmpty ? items : visible).map((p) => (
+                <div key={p.id} className="record-prop" data-empty={!shown(p) || undefined}>
+                  <dt className="record-prop-label" title={p.name}>
+                    {p.name}
+                  </dt>
+                  <dd className="record-prop-value">{cell(p)}</dd>
+                </div>
+              ))}
+            </dl>
+          </section>
+        );
+      })}
+      {!!empties.length && (
+        <button
+          type="button"
+          className="record-fold"
+          aria-expanded={showEmpty}
+          onClick={() => setShowEmpty(!showEmpty)}
+        >
+          <ChevronRight className={showEmpty ? 'rotate-90' : ''} aria-hidden />
+          {showEmpty ? 'Hide empty fields' : `Show ${empties.length} empty field${empties.length === 1 ? '' : 's'}`}
+        </button>
+      )}
+      {!!advancedProps.length && (
+        <section aria-label="Advanced" className="record-group">
+          <button type="button" className="record-fold" aria-expanded={advanced} onClick={() => setAdvanced(!advanced)}>
+            <ChevronRight className={advanced ? 'rotate-90' : ''} aria-hidden />
+            Advanced
+            <span className="ml-auto font-mono text-xs text-muted-foreground">
+              {advancedProps.length} formulas and IDs
+            </span>
+          </button>
+          {advanced && (
+            <dl className="record-props">
+              {advancedProps.map((p) => (
+                <div key={p.id} className="record-prop">
+                  <dt className="record-prop-label" title={p.name}>
+                    {p.name}
+                  </dt>
+                  <dd className="record-prop-value">{cell(p)}</dd>
+                </div>
+              ))}
+            </dl>
+          )}
+        </section>
+      )}
+    </div>
+  );
+}
+
+function Activity({ data, rowId }: { data: RowData; rowId: Id<'databaseRows'> }) {
   const [cursor, setCursor] = useState<string>();
   const [previous, setPrevious] = useState<(string | undefined)[]>([]);
   const records = useQuery(api.databases.history, { databaseId: data.database._id, rowId, cursor });
   const undo = useMutation(api.databases.undo);
   return (
-    <section className="border rounded-lg p-3 space-y-3" aria-label="Cell history">
-      <h3 className="font-medium text-base">Cell history</h3>
-      {records?.page.map(
-        (c: {
-          _id: string;
-          propertyId: string;
-          before: CellValue;
-          after: CellValue;
-          author: string;
-          at: number;
-          batchId: string;
-          undoneBy?: string;
-        }) => {
-          const property = data.database.properties.find((p) => p.id === c.propertyId);
-          return (
-            <div className="text-xs border-b pb-2" key={c._id}>
-              <p className="font-medium">
-                {property?.name ??
-                  (c.propertyId === '__created'
-                    ? 'Row created'
-                    : c.propertyId === '__archived'
-                      ? 'Archived'
-                      : c.propertyId === '__order'
-                        ? 'Order'
-                        : 'Removed property')}
-              </p>
-              {c.propertyId !== '__created' && (
-                <p className="break-words">
-                  {displayValue(c.before, property) || 'Empty'} → {displayValue(c.after, property) || 'Empty'}
-                </p>
-              )}
-              <p className="text-muted-foreground">
-                {c.author} · {new Date(c.at).toLocaleString()}
-              </p>
-              {data.canEdit && !c.undoneBy && (
-                <button
-                  className="text-primary mt-1"
-                  onClick={async () => {
-                    try {
-                      const undoId = crypto.randomUUID();
-                      let next: string | undefined;
-                      let conflicts = 0;
-                      do {
-                        const r = await undo({
-                          databaseId: data.database._id,
-                          batchId: c.batchId,
-                          cursor: next,
-                          undoId,
-                        });
-                        next = r.cursor ?? undefined;
-                        conflicts += r.conflicts;
-                      } while (next);
-                      toast.success(conflicts ? `Undone. ${conflicts} later changes kept.` : 'Batch undone');
-                    } catch (e) {
-                      toast.error(errorText(e));
-                    }
-                  }}
-                >
-                  Undo this batch
-                </button>
-              )}
-            </div>
-          );
-        },
+    <section className="space-y-3" aria-labelledby="record-activity">
+      <h2 id="record-activity" className="record-section-title">
+        Activity
+      </h2>
+      <ol className="space-y-3">
+        {records?.page.map(
+          (c: {
+            _id: string;
+            propertyId: string;
+            before: CellValue;
+            after: CellValue;
+            author: string;
+            at: number;
+            batchId: string;
+            undoneBy?: string;
+          }) => {
+            const property = data.database.properties.find((p) => p.id === c.propertyId);
+            const label =
+              property?.name ??
+              (c.propertyId === '__created'
+                ? 'Row created'
+                : c.propertyId === '__archived'
+                  ? 'Archived'
+                  : c.propertyId === '__order'
+                    ? 'Order'
+                    : 'Removed property');
+            return (
+              <li key={c._id} className="record-activity-item">
+                <span className="record-activity-dot" aria-hidden />
+                <div className="min-w-0 flex-1 space-y-0.5">
+                  <p className="text-sm">
+                    <span className="font-medium">{label}</span>
+                    {c.propertyId !== '__created' && (
+                      <span className="text-ink-600">
+                        {' '}
+                        · {displayValue(c.before, property) || 'Empty'} → {displayValue(c.after, property) || 'Empty'}
+                      </span>
+                    )}
+                  </p>
+                  <p className="text-xs text-muted-foreground">
+                    {c.author} · {new Date(c.at).toLocaleString()}
+                  </p>
+                  {data.canEdit && !c.undoneBy && (
+                    <button
+                      type="button"
+                      className="text-xs font-medium text-primary"
+                      onClick={async () => {
+                        try {
+                          const undoId = crypto.randomUUID();
+                          let next: string | undefined;
+                          let conflicts = 0;
+                          do {
+                            const r = await undo({
+                              databaseId: data.database._id,
+                              batchId: c.batchId,
+                              cursor: next,
+                              undoId,
+                            });
+                            next = r.cursor ?? undefined;
+                            conflicts += r.conflicts;
+                          } while (next);
+                          toast.success(conflicts ? `Undone. ${conflicts} later changes kept.` : 'Batch undone');
+                        } catch (e) {
+                          toast.error(errorText(e));
+                        }
+                      }}
+                    >
+                      Undo this batch
+                    </button>
+                  )}
+                </div>
+              </li>
+            );
+          },
+        )}
+      </ol>
+      {records && records.page.length === 0 && <p className="text-sm text-muted-foreground">No changes yet.</p>}
+      {(previous.length > 0 || (records && !records.isDone)) && (
+        <div className="flex gap-2">
+          {previous.length > 0 && (
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => {
+                setCursor(previous[previous.length - 1]);
+                setPrevious(previous.slice(0, -1));
+              }}
+            >
+              Newer changes
+            </Button>
+          )}
+          {records && !records.isDone && (
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => {
+                setPrevious([...previous, cursor]);
+                setCursor(records.continueCursor);
+              }}
+            >
+              Earlier changes
+            </Button>
+          )}
+        </div>
       )}
-      <div className="flex gap-2">
-        {previous.length > 0 && (
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => {
-              setCursor(previous[previous.length - 1]);
-              setPrevious(previous.slice(0, -1));
-            }}
-          >
-            Newer changes
-          </Button>
-        )}
-        {records && !records.isDone && (
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => {
-              setPrevious([...previous, cursor]);
-              setCursor(records.continueCursor);
-            }}
-          >
-            Earlier changes
-          </Button>
-        )}
-      </div>
     </section>
   );
 }
-function Comments({ data, rowId }: { data: RowData; rowId: Id<'databaseRows'> }) {
+
+function CommentBox({ data, rowId, compact = false }: { data: RowData; rowId: Id<'databaseRows'>; compact?: boolean }) {
   const [body, setBody] = useState('');
   const [cursor, setCursor] = useState<string>();
   const [previous, setPrevious] = useState<(string | undefined)[]>([]);
@@ -339,19 +607,32 @@ function Comments({ data, rowId }: { data: RowData; rowId: Id<'databaseRows'> })
   const add = useMutation(api.databasePages.comment);
   const remove = useMutation(api.databasePages.removeComment);
   const [busy, setBusy] = useState(false);
+  const shown = compact ? comments?.page.slice(0, 2) : comments?.page;
   return (
-    <section className="mt-6 space-y-3" aria-label="Row comments">
-      <h3 className="font-medium text-base">Comments</h3>
+    <section
+      className="space-y-4"
+      aria-labelledby={compact ? undefined : 'record-comments'}
+      aria-label={compact ? 'Comments' : undefined}
+    >
+      {!compact && (
+        <h2 id="record-comments" className="record-section-title">
+          Comments
+        </h2>
+      )}
       {data.canComment && (
         <form
-          className="space-y-2"
+          className="record-composer"
           onSubmit={async (e) => {
             e.preventDefault();
+            const submitted = body;
             setBusy(true);
             try {
-              await add({ ...args, body });
-              setBody('');
+              await add({ ...args, body: submitted });
+              // Keep text typed while the request was in flight (DB-15).
+              setBody((current) => (current === submitted ? '' : current));
               setCursor(undefined);
+              // Posting resets to the newest page, so the older-page history goes too (DB-25).
+              setPrevious([]);
             } catch (error) {
               toast.error(errorText(error));
             } finally {
@@ -359,20 +640,29 @@ function Comments({ data, rowId }: { data: RowData; rowId: Id<'databaseRows'> })
             }
           }}
         >
+          <label className="sr-only" htmlFor={`comment-${rowId}`}>
+            {compact ? 'Comment on this row' : 'Write a comment'}
+          </label>
           <textarea
-            aria-label="Write a comment"
-            placeholder="Write a comment…"
-            className="w-full rounded border bg-background p-2 text-base"
+            id={`comment-${rowId}`}
+            placeholder={compact ? 'Write a comment' : 'Add a comment'}
+            rows={compact ? 1 : 2}
+            className="record-textarea"
             maxLength={10000}
             value={body}
             onChange={(e) => setBody(e.target.value)}
           />
-          <Button type="submit" size="sm" disabled={busy || !body.trim()}>
-            Comment
-          </Button>
+          <div className="flex justify-end">
+            <Button type="submit" size="sm" disabled={busy || !body.trim()}>
+              Comment
+            </Button>
+          </div>
         </form>
       )}
-      {comments?.page.map(
+      {!compact && comments && comments.page.length === 0 && (
+        <p className="text-sm text-muted-foreground">No comments yet.</p>
+      )}
+      {shown?.map(
         (c: {
           _id: Id<'databaseComments'>;
           body: string;
@@ -380,48 +670,61 @@ function Comments({ data, rowId }: { data: RowData; rowId: Id<'databaseRows'> })
           _creationTime: number;
           canRemove: boolean;
         }) => (
-          <article className="border-t pt-3 text-base" key={c._id}>
-            <p className="text-xs text-muted-foreground mb-1">
-              {c.author} · {new Date(c._creationTime).toLocaleString()}
-            </p>
-            <Markdown body={c.body} />
-            {c.canRemove && (
-              <button
-                className="text-xs text-muted-foreground mt-2"
-                onClick={() => void remove({ commentId: c._id }).catch((e) => toast.error(errorText(e)))}
-              >
-                Remove comment
-              </button>
-            )}
+          <article className="record-comment" key={c._id}>
+            <span className="record-avatar" aria-hidden>
+              {c.author.slice(0, 2).toUpperCase()}
+            </span>
+            <div className="min-w-0 flex-1">
+              <p className="text-sm font-medium">
+                {c.author}
+                <span className="ml-2 text-xs font-normal text-muted-foreground">
+                  {new Date(c._creationTime).toLocaleString()}
+                </span>
+              </p>
+              <div className="text-[15px] leading-6">
+                <Markdown body={c.body} />
+              </div>
+              {c.canRemove && (
+                <button
+                  type="button"
+                  className="mt-1 text-xs text-muted-foreground hover:text-destructive"
+                  onClick={() => void remove({ commentId: c._id }).catch((e) => toast.error(errorText(e)))}
+                >
+                  Remove comment
+                </button>
+              )}
+            </div>
           </article>
         ),
       )}
-      <div className="flex gap-2">
-        {previous.length > 0 && (
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => {
-              setCursor(previous[previous.length - 1]);
-              setPrevious(previous.slice(0, -1));
-            }}
-          >
-            Newer comments
-          </Button>
-        )}
-        {comments && !comments.isDone && (
-          <Button
-            size="sm"
-            variant="ghost"
-            onClick={() => {
-              setPrevious([...previous, cursor]);
-              setCursor(comments.continueCursor);
-            }}
-          >
-            Earlier comments
-          </Button>
-        )}
-      </div>
+      {!compact && (
+        <div className="flex gap-2">
+          {previous.length > 0 && (
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => {
+                setCursor(previous[previous.length - 1]);
+                setPrevious(previous.slice(0, -1));
+              }}
+            >
+              Newer comments
+            </Button>
+          )}
+          {comments && !comments.isDone && (
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => {
+                setPrevious([...previous, cursor]);
+                setCursor(comments.continueCursor);
+              }}
+            >
+              Earlier comments
+            </Button>
+          )}
+        </div>
+      )}
     </section>
   );
 }

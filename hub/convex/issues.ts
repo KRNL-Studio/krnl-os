@@ -1,4 +1,5 @@
 import { v } from 'convex/values';
+import { paginationOptsValidator, paginationResultValidator } from 'convex/server';
 import { mutation, query } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
@@ -48,53 +49,75 @@ async function readableProject(ctx: QueryCtx, projectId: Id<'projects'>) {
   return atLeast(perms.issues, 'view') ? { project, me, perms, ac } : null;
 }
 
+/**
+ * Walks an index in order and keeps the rows `keep` accepts, up to `limit`. Rows that are refused
+ * (closed, or in a folder this member cannot open) do not count towards the limit, so they cannot
+ * push visible rows out. `truncated` says whether more visible rows came after the last one kept.
+ */
+async function collectVisible<T>(rows: AsyncIterable<T>, limit: number, keep: (row: T) => Promise<boolean>) {
+  const out: T[] = [];
+  for await (const row of rows) {
+    if (!(await keep(row))) continue;
+    if (out.length === limit) return { rows: out, truncated: true };
+    out.push(row);
+  }
+  return { rows: out, truncated: false };
+}
+
+const CLOSED: readonly Status[] = ['done', 'canceled'];
+
 /** Every issue in a project that I can see, by status and rank. */
 export const list = query({
   args: { projectId: v.id('projects') },
-  returns: v.union(v.null(), v.object({ rows: v.array(row), canEdit: v.boolean(), canComment: v.boolean() })),
+  returns: v.union(
+    v.null(),
+    v.object({ rows: v.array(row), canEdit: v.boolean(), canComment: v.boolean(), truncated: v.boolean() }),
+  ),
   handler: async (ctx, { projectId }) => {
     const r = await readableProject(ctx, projectId);
     if (!r) return null;
     const rows = [];
+    let truncated = false;
     const people = new Map<string, Awaited<ReturnType<typeof personOf>>>();
     for (const status of STATUSES) {
-      const issues = await ctx.db
-        .query('issues')
-        .withIndex('by_projectId_and_status_and_rank', (q) => q.eq('projectId', projectId).eq('status', status))
-        .take(status === 'done' || status === 'canceled' ? 200 : 1000);
-      for (const issue of issues) {
-        if (!(await r.ac.open(issue.folderId))) continue;
+      const found = await collectVisible(
+        ctx.db.query('issues').withIndex('by_projectId_and_status_and_rank', (q) => q.eq('projectId', projectId).eq('status', status)),
+        CLOSED.includes(status) ? 200 : 1000,
+        (issue) => r.ac.open(issue.folderId),
+      );
+      truncated ||= found.truncated;
+      for (const issue of found.rows) {
         const a = issue.assigneeId;
         if (a && !people.has(a)) people.set(a, await personOf(ctx, a));
         rows.push({ issue, assignee: a ? people.get(a) : undefined, key: `${r.project.key}-${issue.number}` });
       }
     }
-    return { rows, canEdit: atLeast(r.perms.issues, 'edit'), canComment: atLeast(r.perms.issues, 'comment') };
+    return { rows, canEdit: atLeast(r.perms.issues, 'edit'), canComment: atLeast(r.perms.issues, 'comment'), truncated };
   },
 });
 
-/** Open issues assigned to me, across every project I can see. */
+/** Open issues assigned to me, across every project I can see (500 at most). */
 export const mine = query({
   args: { workspaceId: v.id('workspaces') },
   returns: v.array(v.object({ issue: schema.doc('issues'), key: v.string(), project: v.object({ _id: v.id('projects'), name: v.string(), color: v.string() }) })),
   handler: async (ctx, { workspaceId }) => {
     const me = await memberOf(ctx, workspaceId);
     if (!me) return [];
-    const issues = await ctx.db
-      .query('issues')
-      .withIndex('by_workspaceId_and_assigneeId', (q) => q.eq('workspaceId', workspaceId).eq('assigneeId', me._id))
-      .take(500);
-    const out = [];
     const ac = access(ctx, me);
     const projects = new Map<string, Doc<'projects'> | null>();
-    for (const issue of issues) {
-      if (issue.status === 'done' || issue.status === 'canceled') continue;
-      if (!projects.has(issue.projectId)) projects.set(issue.projectId, await ctx.db.get('projects', issue.projectId));
-      const p = projects.get(issue.projectId);
-      if (!p || !(await ac.can(issue, 'issues', 'view'))) continue;
-      out.push({ issue, key: `${p.key}-${issue.number}`, project: { _id: p._id, name: p.name, color: p.color } });
-    }
-    return out;
+    const found = await collectVisible(
+      ctx.db.query('issues').withIndex('by_workspaceId_and_assigneeId', (q) => q.eq('workspaceId', workspaceId).eq('assigneeId', me._id)),
+      500,
+      async (issue) => {
+        if (CLOSED.includes(issue.status)) return false;
+        if (!projects.has(issue.projectId)) projects.set(issue.projectId, await ctx.db.get('projects', issue.projectId));
+        return !!projects.get(issue.projectId) && (await ac.can(issue, 'issues', 'view'));
+      },
+    );
+    return found.rows.map((issue) => {
+      const p = projects.get(issue.projectId)!;
+      return { issue, key: `${p.key}-${issue.number}`, project: { _id: p._id, name: p.name, color: p.color } };
+    });
   },
 });
 
@@ -107,7 +130,6 @@ export const get = query({
       key: v.string(),
       assignee: v.optional(person),
       creator: v.optional(person),
-      activity: v.array(v.object({ entry: schema.doc('issueActivity'), author: v.optional(person), names: v.record(v.string(), v.string()) })),
       canEdit: v.boolean(),
       canComment: v.boolean(),
     }),
@@ -117,26 +139,62 @@ export const get = query({
     if (!issue) return null;
     const r = await readableProject(ctx, issue.projectId);
     if (!r || !(await r.ac.open(issue.folderId))) return null;
-    const rows = await ctx.db.query('issueActivity').withIndex('by_issueId', (q) => q.eq('issueId', issueId)).take(500);
-    const activity = [];
-    for (const entry of rows) {
-      const names: Record<string, string> = {};
-      for (const id of mentionIds(entry.body)) {
-        const mid = ctx.db.normalizeId('members', id);
-        const m = mid ? await ctx.db.get('members', mid) : null;
-        if (m) names[id] = m.name;
-      }
-      activity.push({ entry, author: await personOf(ctx, entry.authorId), names });
-    }
     return {
       issue,
       key: `${r.project.key}-${issue.number}`,
       assignee: await personOf(ctx, issue.assigneeId),
       creator: await personOf(ctx, issue.creatorId),
-      activity,
       canEdit: atLeast(r.perms.issues, 'edit'),
       canComment: atLeast(r.perms.issues, 'comment'),
     };
+  },
+});
+
+const activityItem = v.object({ entry: schema.doc('issueActivity'), author: v.optional(person), names: v.record(v.string(), v.string()) });
+
+/** Activity by author and by mention, each read once per request however many entries they appear in. */
+function lookups(ctx: QueryCtx) {
+  const people = new Map<string, ReturnType<typeof personOf>>();
+  const names = new Map<string, Promise<string | null>>();
+  return {
+    person(id: Id<'members'>) {
+      if (!people.has(id)) people.set(id, personOf(ctx, id));
+      return people.get(id)!;
+    },
+    name(id: string) {
+      if (!names.has(id)) {
+        const mid = ctx.db.normalizeId('members', id);
+        names.set(id, mid ? ctx.db.get('members', mid).then((m) => m?.name ?? null) : Promise.resolve(null));
+      }
+      return names.get(id)!;
+    },
+  };
+}
+
+/** An issue's activity, newest first, a page at a time. The first page is what is current. */
+export const activity = query({
+  args: { issueId: v.id('issues'), paginationOpts: paginationOptsValidator },
+  returns: paginationResultValidator(activityItem),
+  handler: async (ctx, { issueId, paginationOpts }) => {
+    const issue = await ctx.db.get('issues', issueId);
+    const r = issue ? await readableProject(ctx, issue.projectId) : null;
+    if (!issue || !r || !(await r.ac.open(issue.folderId))) return { page: [], isDone: true, continueCursor: '' };
+    const res = await ctx.db
+      .query('issueActivity')
+      .withIndex('by_issueId', (q) => q.eq('issueId', issueId))
+      .order('desc')
+      .paginate(paginationOpts);
+    const cache = lookups(ctx);
+    const page = [];
+    for (const entry of res.page) {
+      const names: Record<string, string> = {};
+      for (const id of mentionIds(entry.body)) {
+        const name = await cache.name(id);
+        if (name) names[id] = name;
+      }
+      page.push({ entry, author: await cache.person(entry.authorId), names });
+    }
+    return { ...res, page };
   },
 });
 
@@ -234,7 +292,9 @@ export const create = mutation({
   },
 });
 
+/** 0 (none) to 4 (low). NaN and infinities have no place in that range, so they are refused, not clamped. */
 function clampPriority(p: number) {
+  if (!Number.isFinite(p)) fail('bad_request', 'Priority must be a number from 0 to 4');
   return Math.max(0, Math.min(4, Math.round(p)));
 }
 function validDate(d: string | undefined) {
@@ -342,6 +402,32 @@ export const update = mutation({
   },
 });
 
+const COLUMN_MAX = 5000;
+
+/** A card a drop is placed beside must still be in the column dropped into. Someone may have moved it meanwhile. */
+async function beside(ctx: QueryCtx, issue: Doc<'issues'>, id: Id<'issues'>, status: Status) {
+  if (id === issue._id) fail('bad_request', 'A card cannot be placed beside itself');
+  const card = await ctx.db.get('issues', id);
+  if (!card || card.projectId !== issue.projectId || card.status !== status)
+    fail('conflict', 'That card has moved. Refresh the board and try again');
+  return card;
+}
+
+/** Renumbers a column, in its order with `issue` put just below `above`, so there is room again between cards. */
+async function reorder(ctx: MutationCtx, issue: Doc<'issues'>, status: Status, above: Doc<'issues'>) {
+  const order = (
+    await ctx.db
+      .query('issues')
+      .withIndex('by_projectId_and_status_and_rank', (q) => q.eq('projectId', issue.projectId).eq('status', status))
+      .take(COLUMN_MAX)
+  ).filter((c) => c._id !== issue._id);
+  order.splice(order.findIndex((c) => c._id === above._id) + 1, 0, issue);
+  for (const [i, c] of order.entries()) {
+    const rank = (i + 1) * 1024;
+    if (c.rank !== rank || c._id === issue._id) await ctx.db.patch('issues', c._id, { rank });
+  }
+}
+
 /** Drag on the board: into a column, between two cards. */
 export const move = mutation({
   args: {
@@ -355,16 +441,17 @@ export const move = mutation({
     const issue = await ctx.db.get('issues', issueId);
     if (!issue) fail('not_found', 'No such issue');
     const me = await requireMember(ctx, issue.workspaceId);
+    await assertCanAt(ctx, me, issue, 'issues', 'edit', 'issue');
+    const above = before ? await beside(ctx, issue, before, status) : null;
+    const below = after ? await beside(ctx, issue, after, status) : null;
     if (status !== issue.status) await updateIssue(ctx, me, issueId, { status });
-    else await assertCanAt(ctx, me, issue, 'issues', 'edit', 'issue');
-    const above = before ? await ctx.db.get('issues', before) : null;
-    const below = after ? await ctx.db.get('issues', after) : null;
-    let rank: number;
-    if (above && below) rank = (above.rank + below.rank) / 2;
-    else if (above) rank = above.rank + 1024;
-    else if (below) rank = below.rank - 1024;
-    else return null;
-    await ctx.db.patch('issues', issueId, { rank });
+    if (above && below) {
+      const rank = (above.rank + below.rank) / 2;
+      // Halving runs out of floating-point room after about 40 drops into one gap. Then the column is renumbered.
+      if (above.rank < rank && rank < below.rank) await ctx.db.patch('issues', issueId, { rank });
+      else await reorder(ctx, issue, status, above);
+    } else if (above) await ctx.db.patch('issues', issueId, { rank: above.rank + 1024 });
+    else if (below) await ctx.db.patch('issues', issueId, { rank: below.rank - 1024 });
     return null;
   },
 });
@@ -421,10 +508,15 @@ export const remove = mutation({
     const issue = await ctx.db.get('issues', issueId);
     if (!issue) fail('not_found', 'No such issue');
     const me = await requireMember(ctx, issue.workspaceId);
-    if (!(await access(ctx, me).open(issue.folderId))) fail('not_found', 'No such issue');
+    // Deleting is editing: the issue's current project access and folder decide it, before the creator/admin rule.
+    await assertCanAt(ctx, me, issue, 'issues', 'edit', 'issue');
     if (issue.creatorId !== me._id && !isAdmin(me)) fail('forbidden', 'Only whoever filed it, or an admin, can delete an issue');
-    const activity = await ctx.db.query('issueActivity').withIndex('by_issueId', (q) => q.eq('issueId', issueId)).take(1000);
-    for (const a of activity) await ctx.db.delete('issueActivity', a._id);
+    // All of it goes, in batches, so no comment or change is left pointing at a deleted issue.
+    for (;;) {
+      const batch = await ctx.db.query('issueActivity').withIndex('by_issueId', (q) => q.eq('issueId', issueId)).take(500);
+      if (!batch.length) break;
+      for (const a of batch) await ctx.db.delete('issueActivity', a._id);
+    }
     await ctx.db.delete('issues', issueId);
     return null;
   },

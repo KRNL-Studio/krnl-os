@@ -46,18 +46,16 @@ export function CommandMenu({
   const hits = found ?? [];
   const searching = q.trim().length >= 2 && (debounced !== q || found === undefined);
   const ICON = { issue: CircleDot, doc: FileText, board: Waypoints, message: MessageSquare, folder: Folder, row: Table2 } as const;
-  const hrefOf = (h: (typeof hits)[number]) =>
-    h.url ? h.url : h.kind === 'issue'
-      ? `${base}/p/${h.projectId}/issues/${h.id}`
-      : h.kind === 'doc'
-        ? `${base}/p/${h.projectId}/docs/${h.id}`
-        : h.kind === 'board'
-          ? `${base}/p/${h.projectId}/boards/${h.id}`
-          : h.kind === 'folder'
-            ? `${base}/p/${h.projectId}/f/${h.id}`
-          : h.projectId
-            ? `${base}/p/${h.projectId}/chat/${h.channelId}?m=${h.threadId}`
-            : `${base}/chat/${h.channelId}?m=${h.threadId}`;
+  const hrefOf = (h: (typeof hits)[number]) => {
+    if (h.url) return h.url;
+    // A workspace-level doc, board or message has no project: its routes sit directly under the workspace.
+    const scope = h.projectId ? `${base}/p/${h.projectId}` : base;
+    if (h.kind === 'issue') return `${scope}/issues/${h.id}`;
+    if (h.kind === 'doc') return `${scope}/docs/${h.id}`;
+    if (h.kind === 'board') return `${scope}/boards/${h.id}`;
+    if (h.kind === 'folder') return `${scope}/f/${h.id}`;
+    return `${scope}/chat/${h.channelId}?m=${h.threadId}`;
+  };
   const run = (fn: () => unknown) => () => {
     onOpenChange(false);
     fn();

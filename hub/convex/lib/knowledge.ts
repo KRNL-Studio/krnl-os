@@ -53,21 +53,40 @@ export function richText(value: unknown): string {
     'body',
     'boardName',
   ]);
+  // Adjacent inline runs (bold, links, plain) form one word, so they are joined as they are read;
+  // blocks, table cells, list items and separate strings each start a new line.
+  let run = '';
+  const flush = () => {
+    if (run) out.push(run);
+    run = '';
+  };
+  const inlineNode = (node: object) => {
+    const type = (node as { type?: unknown }).type;
+    return type === undefined || type === 'text' || type === 'link';
+  };
   const visit = (node: unknown, depth: number, text = false) => {
     if (depth > 100) fail('bad_request', 'Content nesting is too deep to search');
     if (typeof node === 'string') {
-      if (text) out.push(node);
+      if (text) run += node;
       return;
     }
     if (Array.isArray(node)) {
-      for (const child of node) visit(child, depth + 1, text);
+      for (const child of node) {
+        if (typeof child === 'string' || Array.isArray(child) || (child && typeof child === 'object' && !inlineNode(child))) flush();
+        visit(child, depth + 1, text);
+      }
+      flush();
       return;
     }
     if (node && typeof node === 'object') {
+      const inline = inlineNode(node);
+      if (!inline) flush();
       for (const [key, child] of Object.entries(node)) visit(child, depth + 1, keys.has(key));
+      if (!inline) flush();
     }
   };
   visit(value, 0, true);
+  flush();
   return out.join('\n');
 }
 

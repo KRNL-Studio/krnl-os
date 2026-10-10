@@ -37,10 +37,37 @@ export type Block = {
 
 // ------------------------------------------------------------ markdown -> blocks
 
+/** Reference definitions (`[label]: url`) of the Markdown being read, by identifier. Set for one read. */
+let definitions = new Map<string, string>();
+function collectDefinitions(node: { type: string; identifier?: string; url?: string; children?: unknown[] }) {
+  if (node.type === 'definition' && node.identifier !== undefined && node.url !== undefined) {
+    definitions.set(node.identifier, node.url);
+  }
+  for (const child of node.children ?? []) collectDefinitions(child as typeof node);
+}
+
 function inline(nodes: PhrasingContent[], styles: Styles = {}): Inline[] {
   const out: Inline[] = [];
   for (const n of nodes) {
     switch (n.type) {
+      case 'linkReference': {
+        // A reference link resolves to its definition; with none, it is plain text, as in CommonMark.
+        const href = definitions.get(n.identifier);
+        if (href === undefined) {
+          out.push(...inline(n.children, styles));
+          break;
+        }
+        const content = inline(n.children, styles).flatMap((c) => (c.type === 'text' ? [c] : c.content));
+        out.push({
+          type: 'link',
+          href,
+          content: content.length ? content : [{ type: 'text', text: href, styles: {} }],
+        });
+        break;
+      }
+      case 'imageReference':
+        out.push({ type: 'text', text: n.alt || definitions.get(n.identifier) || '', styles: { ...styles } });
+        break;
       case 'text':
         out.push({ type: 'text', text: n.value, styles: { ...styles } });
         break;
@@ -114,6 +141,8 @@ function block(node: RootContent): Block[] {
     case 'paragraph': {
       const only = node.children.length === 1 ? node.children[0] : null;
       if (only && only.type === 'image') return [{ type: 'image', props: { url: only.url, caption: only.alt ?? '' } }];
+      if (only && only.type === 'imageReference' && definitions.has(only.identifier))
+        return [{ type: 'image', props: { url: definitions.get(only.identifier)!, caption: only.alt ?? '' } }];
       return [{ type: 'paragraph', content: inline(node.children) }];
     }
     case 'list':
@@ -178,8 +207,14 @@ function block(node: RootContent): Block[] {
 
 export function markdownToBlocks(markdown: string): Block[] {
   const tree = unified().use(remarkParse).use(remarkGfm).parse(markdown) as Root;
-  const blocks = tree.children.flatMap(block);
-  return blocks.length ? blocks : [{ type: 'paragraph', content: [] }];
+  definitions = new Map();
+  try {
+    collectDefinitions(tree);
+    const blocks = tree.children.flatMap(block);
+    return blocks.length ? blocks : [{ type: 'paragraph', content: [] }];
+  } finally {
+    definitions = new Map();
+  }
 }
 
 // ------------------------------------------------------------ blocks -> markdown
@@ -349,8 +384,10 @@ function needsFence(b: AnyBlock): boolean {
   return false;
 }
 
-function blockMd(b: AnyBlock, depth: number, ordinal: number, forceFence = false): string {
-  const pad = '  '.repeat(depth);
+/** `indent` is the text a block's own lines start with. Children of a list item sit under its
+ *  marker: two spaces for `- `, but the full width of `12. ` for a numbered item. */
+function blockMd(b: AnyBlock, indent: string, ordinal: number, forceFence = false): string {
+  const pad = indent;
   if (b.type === 'databaseView') {
     const p = b.props ?? {};
     const json = JSON.stringify(JSON.parse(stableSerialize(b)), null, 2);
@@ -369,7 +406,8 @@ function blockMd(b: AnyBlock, depth: number, ordinal: number, forceFence = false
       .map((line) => pad + line)
       .join('\n')}\n${pad}${fence}`;
   }
-  const kids = renderBlocks(b.children ?? [], depth + 1).trimEnd();
+  const childIndent = b.type === 'numberedListItem' ? indent + ' '.repeat(String(ordinal).length + 2) : indent + '  ';
+  const kids = renderBlocks(b.children ?? [], childIndent).trimEnd();
   const withKids = (line: string) => (kids ? `${line}\n${kids}` : line);
   const p = b.props ?? {};
   switch (b.type) {
@@ -416,7 +454,7 @@ function blockMd(b: AnyBlock, depth: number, ordinal: number, forceFence = false
   }
 }
 
-function renderBlocks(blocks: AnyBlock[], depth: number): string {
+function renderBlocks(blocks: AnyBlock[], indent: string): string {
   const parts: string[] = [];
   blocks.forEach((b, i) => {
     // Consecutive list items of one kind stay one list; everything else gets a blank line.
@@ -429,7 +467,7 @@ function renderBlocks(blocks: AnyBlock[], depth: number): string {
     // Markdown has only one start value per list; preserve exceptional starts
     // on a later item with the reversible extension.
     const exceptionalStart = b.type === 'numberedListItem' && first !== i && b.props?.start !== undefined;
-    const md = blockMd(b, depth, ordinal, exceptionalStart);
+    const md = blockMd(b, indent, ordinal, exceptionalStart);
     if (!md && b.type === 'paragraph') {
       parts.push('\n');
       return;
@@ -440,5 +478,5 @@ function renderBlocks(blocks: AnyBlock[], depth: number): string {
 }
 
 export function blocksToMarkdown(blocks: AnyBlock[]): string {
-  return renderBlocks(blocks, 0).trim() + '\n';
+  return renderBlocks(blocks, '').trim() + '\n';
 }

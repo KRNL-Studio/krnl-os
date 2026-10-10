@@ -188,6 +188,8 @@ export function DocumentSettings({
   const metadata = useMutation(api.knowledge.updateMetadata);
   const [fields, setFields] = useState(() => settingsOf(doc));
   const [baseline, setBaseline] = useState(() => JSON.stringify(settingsOf(doc)));
+  // The details version this form was loaded at; a save from an older one is refused by the server.
+  const [metadataVersion, setMetadataVersion] = useState(doc.metadataVersion ?? 0);
   const [choosingSuccessor, setChoosingSuccessor] = useState(false);
   const [successorTitle, setSuccessorTitle] = useState('');
   const [busy, setBusy] = useState(false);
@@ -195,9 +197,11 @@ export function DocumentSettings({
   const serverKey = JSON.stringify(settingsOf(doc));
   const formKey = JSON.stringify(fields);
   const dirty = formKey !== baseline;
-  if (baseline !== serverKey && (!dirty || formKey === serverKey)) {
+  const currentVersion = doc.metadataVersion ?? 0;
+  if ((baseline !== serverKey || metadataVersion !== currentVersion) && (!dirty || formKey === serverKey)) {
     setFields(settingsOf(doc));
     setBaseline(serverKey);
+    setMetadataVersion(currentVersion);
   }
   const set = <K extends keyof typeof fields>(key: K, value: (typeof fields)[K]) =>
     setFields((current) => ({ ...current, [key]: value }));
@@ -211,8 +215,9 @@ export function DocumentSettings({
         setNotice('');
         const source = fields.source.trim();
         try {
-          await metadata({
+          const saved = await metadata({
             docId: doc._id,
+            expectedMetadataVersion: metadataVersion,
             sourceUrl: source || null,
             reviewDueAt:
               fields.review === localDate(doc.reviewDueAt)
@@ -224,12 +229,20 @@ export function DocumentSettings({
               ? { supersededBy: fields.successor ? (fields.successor as Id<'docs'>) : null }
               : {}),
           });
+          setMetadataVersion(saved.metadataVersion);
           setFields({ ...fields, source });
           toast.success('Settings saved');
         } catch (error) {
-          setNotice(
-            isConflict(error) ? 'This changed while you were editing. Review it, then save again.' : errorText(error),
-          );
+          if (isConflict(error)) {
+            // Someone else saved these settings since this form loaded: show their values rather than
+            // submitting this form's stale ones again.
+            setFields(settingsOf(doc));
+            setBaseline(JSON.stringify(settingsOf(doc)));
+            setMetadataVersion(doc.metadataVersion ?? 0);
+            setNotice(
+              'These settings changed while you were editing them. Your unsaved changes were not saved; review the current settings and make your change again.',
+            );
+          } else setNotice(errorText(error));
           toast.error(errorText(error));
         } finally {
           setBusy(false);
@@ -330,6 +343,7 @@ export function DocumentSettings({
               onClick={() => {
                 setFields(settingsOf(doc));
                 setBaseline(serverKey);
+                setMetadataVersion(currentVersion);
               }}
             >
               Load latest settings

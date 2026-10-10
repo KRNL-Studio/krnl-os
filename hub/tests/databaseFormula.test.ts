@@ -25,5 +25,5 @@ test('formulas cannot access globals or execute code and all resource limits are
   expect(() => parseFormula('('.repeat(40) + '1' + ')'.repeat(40))).toThrow('deeply');
   expect(() => parseFormula(Array.from({ length: 300 }, () => '1').join('+'))).toThrow();
   await expect(evaluateFormula(parseFormula('1 + 2'), { ...context, steps: 1 })).rejects.toThrow('limit');
-  for (const source of ['1 / 0', 'sqrt(-1)', 'pow(10, 1000)', '1 + true', 'round(1, 100)', 'date("bad")', 'now(1)', 'contains(1, 2)', 'prop()', 'replace("x", "", "y")']) await expect(run(source), source).rejects.toThrow();
+  for (const source of ['1 / 0', 'sqrt(-1)', 'pow(10, 1000)', '1 + true', 'round(1, 100)', 'date("bad")', 'date("2026-02-30")', 'now(1)', 'contains(1, 2)', 'prop()', 'replace("x", "", "y")']) await expect(run(source), source).rejects.toThrow();
 });

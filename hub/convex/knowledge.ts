@@ -12,6 +12,7 @@ import {
   isAdmin,
   requireMember,
   sameAudience,
+  UNRESOLVED,
   type Access,
 } from './lib/access';
 import {
@@ -57,6 +58,9 @@ const callerArgs = {
 export type KnowledgeCaller = { tokenHash?: string; agent?: string; mcpTokenHash?: string };
 const metadataArgs = {
   expectedRevision: v.optional(v.number()),
+  // The details version the caller last read. Metadata saves do not advance the content revision,
+  // so this is what stops a stale form from overwriting another editor's details.
+  expectedMetadataVersion: v.optional(v.number()),
   docType: v.optional(docType),
   status: v.optional(status),
   tags: v.optional(v.array(v.string())),
@@ -151,6 +155,18 @@ function encodeCursor(scope: string, position: unknown) {
   return JSON.stringify({ version: 1, scope, position });
 }
 
+/** A keyset position in the creation-time walk: every row newer than `creationTime`, and the first
+ *  `skip` rows created at exactly `creationTime`, have been read. */
+type WalkPosition = { creationTime: number; skip: number };
+function isWalkPosition(p: unknown): p is WalkPosition {
+  if (!p || typeof p !== 'object') return false;
+  const { creationTime, skip } = p as WalkPosition;
+  return Number.isFinite(creationTime) && Number.isSafeInteger(skip) && skip >= 0;
+}
+/** Rows read per call at most: a library page costs bounded work even when filters match little. */
+const PAGE_ROWS_READ = 1000;
+const PAGE_BATCH = 64;
+
 export async function pageFor(ctx: Ctx, me: Doc<'members'>, args: PageArgs) {
   pageSize(args.paginationOpts.numItems);
   if (args.workspaceId !== me.workspaceId) fail('not_found', 'No such workspace');
@@ -168,48 +184,90 @@ export async function pageFor(ctx: Ctx, me: Doc<'members'>, args: PageArgs) {
     args.folderId === undefined,
     [...(args.folderIds ?? [])].sort(),
   ]);
-  const cursor = decodeCursor(args.paginationOpts.cursor, scope, (p): p is string => typeof p === 'string');
-  const endCursor = decodeCursor(
-    args.paginationOpts.endCursor ?? null,
-    scope,
-    (p): p is string => typeof p === 'string',
-  );
-  const rows = await ctx.db
-    .query('docs')
-    .withIndex('by_workspaceId', (q) => q.eq('workspaceId', me.workspaceId))
-    .order('desc')
-    .paginate({ numItems: args.paginationOpts.numItems, cursor, endCursor });
+  const cursor = decodeCursor(args.paginationOpts.cursor, scope, isWalkPosition);
   const ac = access(ctx, me);
-  const known = new Map(rows.page.map((doc) => [doc._id, doc]));
   const names = new Map<string, string>();
   const page = [];
-  for (const doc of rows.page) {
-    if (doc.databaseRowId || doc.databaseTemplateId) continue;
-    if (args.projectId !== undefined && doc.projectId !== args.projectId) continue;
+  // Filters run while walking the index, so every page is filled with matching documents before
+  // its cursor advances. Project scope is an index range rather than a post-filter.
+  const pos: WalkPosition = cursor ?? { creationTime: Number.POSITIVE_INFINITY, skip: 0 };
+  const matchingPlace = async (doc: Doc<'docs'>, known: Map<string, Doc<'docs'>>) => {
+    if (doc.databaseRowId || doc.databaseTemplateId) return null;
+    if (args.projectId !== undefined && doc.projectId !== args.projectId) return null;
     if (
       !!doc.archived !== !!args.archived ||
       (args.docType && (doc.docType ?? 'note') !== args.docType) ||
       (args.status && (doc.status ?? 'draft') !== args.status) ||
       (args.tag && !doc.tags?.includes(args.tag))
     )
-      continue;
-    const place = await ac.docPlace(doc, known);
-    if (args.folderId !== undefined && place.folderId !== (args.folderId ?? undefined)) continue;
-    if (args.folderIds && (!place.folderId || !args.folderIds.includes(place.folderId))) continue;
-    if (!atLeast((await ac.at(place)).docs, 'view')) continue;
-    if (!names.has(doc.updatedBy))
-      names.set(doc.updatedBy, (await ctx.db.get('members', doc.updatedBy))?.name ?? 'Someone');
-    const { markdown, blocks: _blocks, ...metadata } = doc;
-    page.push({
-      ...metadata,
-      docType: doc.docType ?? 'note',
-      status: doc.status ?? 'draft',
-      effectiveFolderId: place.folderId,
-      excerpt: markdownText(doc.blocks ? richText(doc.blocks) : markdown).slice(0, 160),
-      updatedByLabel: names.get(doc.updatedBy)!,
-    });
+      return null;
+    const place = await ac.listPlace(doc, known);
+    if (args.folderId !== undefined && place.folderId !== (args.folderId ?? undefined)) return null;
+    if (args.folderIds && (!place.folderId || !args.folderIds.includes(place.folderId))) return null;
+    if (!atLeast((await ac.at(place)).docs, 'view')) return null;
+    return place;
+  };
+  let read = 0;
+  let isDone = false;
+  walk: while (page.length < args.paginationOpts.numItems) {
+    const batchSize = pos.skip + PAGE_BATCH;
+    const bound = Number.isFinite(pos.creationTime) ? pos.creationTime : Number.MAX_SAFE_INTEGER;
+    const rows =
+      args.projectId !== undefined
+        ? await ctx.db
+            .query('docs')
+            .withIndex('by_workspaceId_and_projectId', (q) =>
+              q.eq('workspaceId', me.workspaceId).eq('projectId', args.projectId!).lte('_creationTime', bound),
+            )
+            .order('desc')
+            .take(batchSize)
+        : await ctx.db
+            .query('docs')
+            .withIndex('by_workspaceId', (q) => q.eq('workspaceId', me.workspaceId).lte('_creationTime', bound))
+            .order('desc')
+            .take(batchSize);
+    const known = new Map(rows.map((doc) => [doc._id, doc]));
+    // Rows already read at the cursor's creation time come first; skip exactly those.
+    let toSkip = pos.skip;
+    const skipAt = pos.creationTime;
+    for (const doc of rows) {
+      if (toSkip > 0 && doc._creationTime === skipAt) {
+        toSkip--;
+        continue;
+      }
+      read++;
+      if (doc._creationTime === pos.creationTime) pos.skip++;
+      else {
+        pos.creationTime = doc._creationTime;
+        pos.skip = 1;
+      }
+      const place = await matchingPlace(doc, known);
+      if (place) {
+        if (!names.has(doc.updatedBy))
+          names.set(doc.updatedBy, (await ctx.db.get('members', doc.updatedBy))?.name ?? 'Someone');
+        const { markdown, blocks: _blocks, ...metadata } = doc;
+        page.push({
+          ...metadata,
+          docType: doc.docType ?? 'note',
+          status: doc.status ?? 'draft',
+          effectiveFolderId: place.folderId,
+          excerpt: markdownText(doc.blocks ? richText(doc.blocks) : markdown).slice(0, 160),
+          updatedByLabel: names.get(doc.updatedBy)!,
+        });
+        if (page.length >= args.paginationOpts.numItems) break walk;
+      }
+      if (read >= PAGE_ROWS_READ) break walk;
+    }
+    if (rows.length < batchSize) {
+      isDone = true;
+      break;
+    }
   }
-  return { page, isDone: rows.isDone, continueCursor: rows.isDone ? '' : encodeCursor(scope, rows.continueCursor) };
+  return {
+    page,
+    isDone,
+    continueCursor: isDone ? '' : encodeCursor(scope, { creationTime: pos.creationTime, skip: pos.skip }),
+  };
 }
 export const page = query({
   args: pageArgs,
@@ -219,7 +277,9 @@ export const page = query({
 
 const searchArgs = {
   workspaceId: v.id('workspaces'),
+  // Search is scoped to one project. Searching every project of the workspace is explicit: `workspace: true`.
   projectId: v.optional(v.id('projects')),
+  workspace: v.optional(v.boolean()),
   q: v.string(),
   paginationOpts,
   type: v.optional(v.union(v.literal('doc'), v.literal('message'), v.literal('issue'), v.literal('board'), v.literal('row'))),
@@ -237,6 +297,7 @@ export type SearchHit = {
   snippet: string;
   url: string;
   projectId?: Id<'projects'>;
+  folderId?: Id<'folders'>;
   docId?: Id<'docs'>;
   revision?: number;
   status?: string;
@@ -251,6 +312,8 @@ function resourceUrl(workspaceId: Id<'workspaces'>, projectId: Id<'projects'> | 
 /** Candidate pools per call. Full-text indexes reach older content; recent scans cover
  *  fields those indexes do not hold (issue descriptions, tags, board cards). */
 const SEARCH_INDEX_TAKE = 256;
+/** The engine returns at most 1024 ranked rows; a kind whose pools fill up gets one wider pass. */
+const SEARCH_WIDE_TAKE = 1024;
 const RECENT_DOCS = 200;
 const RECENT_ISSUES = 300;
 const RECENT_BOARDS = 100;
@@ -266,6 +329,7 @@ type Described = {
   body: string;
   url: string;
   projectId?: Id<'projects'>;
+  folderId?: Id<'folders'>;
   docId?: Id<'docs'>;
   revision?: number;
   status?: string;
@@ -293,7 +357,7 @@ async function describeRow(ctx: Ctx, ac: Access, candidate: Doc<'databaseRows'> 
   const body = doc ? docBody(doc) : '';
   return { type: 'row', id: row._id, title, text: `${row.searchText}\n${body}`, body: [withoutTitle(row.searchText, title), body].join('\n'),
     url: resourceUrl(row.workspaceId, database.projectId, `databases/${database._id}/rows`, row._id), projectId: database.projectId,
-    docId: doc?._id, revision: doc?.revision, updatedAt: Math.max(row.editedAt, doc?.updatedAt ?? 0) };
+    folderId: database.folderId, docId: doc?._id, revision: doc?.revision, updatedAt: Math.max(row.editedAt, doc?.updatedAt ?? 0) };
 }
 
 /** A row the member may view, as searchable text. Anything they cannot view is null. */
@@ -308,7 +372,7 @@ async function describe(ctx: Ctx, ac: Access, type: SearchType, row: unknown): P
   let channel: Doc<'channels'> | null = null;
   if (type === 'doc') {
     if (data.archived) return null;
-    place = await ac.docPlace(data);
+    place = await ac.listPlace(data);
     feature = 'docs';
   } else if (type === 'message') {
     const cache = channelCache.get(ac) ?? new Map<string, Promise<Doc<'channels'> | null>>();
@@ -334,6 +398,7 @@ async function describe(ctx: Ctx, ac: Access, type: SearchType, row: unknown): P
       body: withoutTitle(docBody(data), data.title),
       url: resourceUrl(ws, data.projectId, 'docs', data._id),
       projectId: data.projectId,
+      folderId: place.folderId === UNRESOLVED ? undefined : place.folderId,
       docId: data._id,
       revision: data.revision ?? 0,
       status: data.status ?? 'draft',
@@ -349,6 +414,7 @@ async function describe(ctx: Ctx, ac: Access, type: SearchType, row: unknown): P
       body: markdownText(data.body),
       url: resourceUrl(ws, channel!.projectId, 'chat', channel!._id) + `?m=${data.parentId ?? data._id}`,
       projectId: channel!.projectId,
+      folderId: channel!.folderId,
       updatedAt: data._creationTime,
     };
   if (type === 'issue')
@@ -360,6 +426,7 @@ async function describe(ctx: Ctx, ac: Access, type: SearchType, row: unknown): P
       body: [markdownText(data.description ?? ''), ...(data.labels ?? [])].join('\n'),
       url: resourceUrl(ws, data.projectId, 'issues', data._id),
       projectId: data.projectId,
+      folderId: data.folderId,
       updatedAt: (data as { updatedAt?: number }).updatedAt ?? data._creationTime,
     };
   const pending = await ctx.db
@@ -379,6 +446,7 @@ async function describe(ctx: Ctx, ac: Access, type: SearchType, row: unknown): P
     body: withoutTitle(contents, data.name),
     url: resourceUrl(ws, data.projectId, 'boards', data._id),
     projectId: data.projectId,
+    folderId: data.folderId,
     updatedAt: data._creationTime,
   };
 }
@@ -403,69 +471,107 @@ function score(hit: Described, words: string[], now: number) {
   return value + Math.max(0, 2 - (now - hit.updatedAt) / (90 * 86400_000));
 }
 
-async function searchCandidates(ctx: Ctx, me: Doc<'members'>, type: SearchType, q: string) {
+/** The pools for one kind. `wide` reads the widest pools the engine returns, for a second pass.
+ *  `full` says a pool came back at its limit, so older matches may sit beyond it. */
+async function searchCandidates(ctx: Ctx, me: Doc<'members'>, type: SearchType, q: string, wide = false) {
   const ws = me.workspaceId;
   const rows: unknown[] = [];
+  let full = false;
+  const size = (base: number) => (wide ? SEARCH_WIDE_TAKE : base);
+  const got = (found: unknown[], base: number) => {
+    if (found.length >= size(base)) full = true;
+    rows.push(...found);
+  };
   if (type === 'row') {
-    rows.push(...await ctx.db.query('databaseRows').withSearchIndex('search_text', (s) => s.search('searchText', q).eq('workspaceId', ws)).take(SEARCH_INDEX_TAKE),
-      ...await ctx.db.query('docs').withSearchIndex('search_markdown', (s) => s.search('markdown', q).eq('workspaceId', ws)).take(SEARCH_INDEX_TAKE));
-  } else if (type === 'doc') {
-    rows.push(
-      ...(await ctx.db
-        .query('docs')
-        .withSearchIndex('search_title', (s) => s.search('title', q).eq('workspaceId', ws))
-        .take(SEARCH_INDEX_TAKE)),
-      ...(await ctx.db
+    got(
+      await ctx.db
+        .query('databaseRows')
+        .withSearchIndex('search_text', (s) => s.search('searchText', q).eq('workspaceId', ws))
+        .take(size(SEARCH_INDEX_TAKE)),
+      SEARCH_INDEX_TAKE,
+    );
+    got(
+      await ctx.db
         .query('docs')
         .withSearchIndex('search_markdown', (s) => s.search('markdown', q).eq('workspaceId', ws))
-        .take(SEARCH_INDEX_TAKE)),
-      ...(await ctx.db
+        .take(size(SEARCH_INDEX_TAKE)),
+      SEARCH_INDEX_TAKE,
+    );
+  } else if (type === 'doc') {
+    got(
+      await ctx.db
+        .query('docs')
+        .withSearchIndex('search_title', (s) => s.search('title', q).eq('workspaceId', ws))
+        .take(size(SEARCH_INDEX_TAKE)),
+      SEARCH_INDEX_TAKE,
+    );
+    got(
+      await ctx.db
+        .query('docs')
+        .withSearchIndex('search_markdown', (s) => s.search('markdown', q).eq('workspaceId', ws))
+        .take(size(SEARCH_INDEX_TAKE)),
+      SEARCH_INDEX_TAKE,
+    );
+    got(
+      await ctx.db
         .query('docs')
         .withIndex('by_workspaceId', (i) => i.eq('workspaceId', ws))
         .order('desc')
-        .take(RECENT_DOCS)),
+        .take(size(RECENT_DOCS)),
+      RECENT_DOCS,
     );
   } else if (type === 'message') {
-    rows.push(
-      ...(await ctx.db
+    got(
+      await ctx.db
         .query('messages')
         .withSearchIndex('search_body', (s) => s.search('body', q).eq('workspaceId', ws))
-        .take(SEARCH_INDEX_TAKE)),
+        .take(size(SEARCH_INDEX_TAKE)),
+      SEARCH_INDEX_TAKE,
     );
   } else if (type === 'issue') {
-    rows.push(
-      ...(await ctx.db
+    got(
+      await ctx.db
         .query('issues')
         .withSearchIndex('search_title', (s) => s.search('title', q).eq('workspaceId', ws))
-        .take(SEARCH_INDEX_TAKE)),
-      ...(await ctx.db
+        .take(size(SEARCH_INDEX_TAKE)),
+      SEARCH_INDEX_TAKE,
+    );
+    got(
+      await ctx.db
         .query('issues')
         .withIndex('by_workspaceId', (i) => i.eq('workspaceId', ws))
         .order('desc')
-        .take(RECENT_ISSUES)),
+        .take(size(RECENT_ISSUES)),
+      RECENT_ISSUES,
     );
   } else {
-    rows.push(
-      ...(await ctx.db
+    got(
+      await ctx.db
         .query('boards')
         .withIndex('by_workspaceId', (i) => i.eq('workspaceId', ws))
         .order('desc')
-        .take(RECENT_BOARDS)),
+        .take(size(RECENT_BOARDS)),
+      RECENT_BOARDS,
     );
   }
   const seen = new Set<string>();
-  return rows.filter((row) => {
+  const unique = rows.filter((row) => {
     const id = (row as { _id: string })._id;
     if (seen.has(id)) return false;
     seen.add(id);
     return true;
   });
+  return { rows: unique, full };
 }
 
 /** One ranked list across every kind the member can view; the cursor is an offset into it. */
 export async function searchFor(ctx: Ctx, me: Doc<'members'>, args: SearchArgs) {
   const limit = pageSize(args.paginationOpts.numItems);
   if (args.workspaceId !== me.workspaceId) fail('not_found', 'No such workspace');
+  if (args.projectId === undefined && args.workspace !== true)
+    fail('bad_request', 'Search a project, or pass workspace: true to search the whole workspace');
+  if (args.projectId !== undefined && args.workspace === true)
+    fail('bad_request', 'Search one project or the whole workspace, not both');
   const words = searchWords(args.q);
   if (args.paginationOpts.endCursor)
     fail('bad_request', 'Knowledge search uses offset cursors; continue with cursor and numItems');
@@ -476,20 +582,32 @@ export async function searchFor(ctx: Ctx, me: Doc<'members'>, args: SearchArgs) 
   const ac = access(ctx, me);
   const now = Date.now();
   const hits: (Described & { score: number })[] = [];
+  // Restricted matches can fill a pool, hiding readable older ones. When a kind's pools are full
+  // and the page is still short, that kind is read again with the widest pools.
+  const need = offset + limit;
   for (const type of args.type ? [args.type] : searchTypes) {
-    for (const row of await searchCandidates(ctx, me, type, args.q)) {
-      if (
-        args.projectId !== undefined &&
-        (row as { projectId?: string }).projectId !== args.projectId &&
-        type !== 'message' &&
-        type !== 'row'
-      )
-        continue;
-      const hit = await describe(ctx, ac, type, row);
-      if (!hit || (args.projectId !== undefined && hit.projectId !== args.projectId) || !matchesWords(hit.text, words))
-        continue;
-      const previous = hits.findIndex((h) => h.type === hit.type && h.id === hit.id);
-      if (previous < 0) hits.push({ ...hit, score: score(hit, words, now) });
+    const examined = new Set<string>();
+    for (let wide = false; ; wide = true) {
+      const { rows, full } = await searchCandidates(ctx, me, type, args.q, wide);
+      for (const row of rows) {
+        const id = (row as { _id: string })._id;
+        if (examined.has(id)) continue;
+        examined.add(id);
+        if (
+          args.projectId !== undefined &&
+          (row as { projectId?: string }).projectId !== args.projectId &&
+          type !== 'message' &&
+          type !== 'row'
+        )
+          continue;
+        const hit = await describe(ctx, ac, type, row);
+        if (!hit || (args.projectId !== undefined && hit.projectId !== args.projectId) || !matchesWords(hit.text, words))
+          continue;
+        // A row can arrive through its own pool and through its page's pool: one hit.
+        if (hits.some((h) => h.type === hit.type && h.id === hit.id)) continue;
+        hits.push({ ...hit, score: score(hit, words, now) });
+      }
+      if (!full || wide || hits.length >= need) break;
     }
   }
   hits.sort((x, y) => y.score - x.score || y.updatedAt - x.updatedAt);
@@ -608,7 +726,14 @@ export async function updateMetadataFor(ctx: MutationCtx, me: Doc<'members'>, ar
     if (args.expectedRevision !== (doc.revision ?? 0))
       fail('conflict', 'Document changed; review its current content before updating metadata');
   }
-  const patch: Partial<Doc<'docs'>> = { updatedAt: Date.now(), updatedBy: me._id };
+  if (args.expectedMetadataVersion !== undefined) {
+    if (!Number.isSafeInteger(args.expectedMetadataVersion) || args.expectedMetadataVersion < 0)
+      fail('bad_request', 'Invalid metadata version');
+    if (args.expectedMetadataVersion !== (doc.metadataVersion ?? 0))
+      fail('conflict', 'These details changed since you opened them; review the current details before saving');
+  }
+  const metadataVersion = (doc.metadataVersion ?? 0) + 1;
+  const patch: Partial<Doc<'docs'>> = { updatedAt: Date.now(), updatedBy: me._id, metadataVersion };
   if (args.docType !== undefined) patch.docType = args.docType;
   if (args.tags !== undefined) patch.tags = tags(args.tags);
   if (args.reviewDueAt !== undefined) patch.reviewDueAt = reviewDate(args.reviewDueAt);
@@ -659,11 +784,11 @@ export async function updateMetadataFor(ctx: MutationCtx, me: Doc<'members'>, ar
     await recordDocument(ctx, doc._id, me._id, `Status: ${old} → ${next}`, undefined, { kind: 'status' });
   }
   await ctx.db.patch('docs', doc._id, patch);
-  return null;
+  return { metadataVersion };
 }
 export const updateMetadata = mutation({
   args: { docId: v.id('docs'), ...metadataArgs },
-  returns: v.null(),
+  returns: v.object({ metadataVersion: v.number() }),
   handler: async (ctx, a) => updateMetadataFor(ctx, await docHuman(ctx, a.docId), a),
 });
 
@@ -680,6 +805,7 @@ export async function moveFor(ctx: MutationCtx, me: Doc<'members'>, args: MoveAr
     const parent = await visible(ctx, me, args.parentId, ac);
     if (!parent || parent.archived || parent.projectId !== doc.projectId)
       fail('bad_request', 'Invalid parent document');
+    if (parent.databaseRowId || parent.databaseTemplateId) fail('bad_request', 'A database page cannot have child pages');
     let node: Doc<'docs'> | null = parent;
     const seen = new Set<string>([doc._id]);
     while (node) {
@@ -973,14 +1099,16 @@ export const importCommit = internalMutation({
     if (doc) {
       // A colliding inaccessible source responds just like a missing document: no title/id/revision leak.
       doc = await editable(ctx, me, doc._id);
+      const explicit = a.expectedRevision !== undefined || a.baseVersion !== undefined;
       if (doc.sourceHash === a.sourceHash) {
+        // Unchanged only when the page still sits at the source's own baseline; a human edit
+        // falls through to the guarded replacement path, which checks the caller's fresh versions.
         const liveVersion = (await liveDocument(ctx, doc._id)).version;
-        if (doc.sourceRevision !== doc.revision || doc.sourceBaseVersion !== liveVersion) {
-          importConflict(doc, 'The imported document was edited; read it before replacing the source');
+        if (doc.sourceRevision === doc.revision && doc.sourceBaseVersion === liveVersion) {
+          return { docId: doc._id, changed: false, revision: doc.revision ?? 0, baseVersion: liveVersion ?? 0 };
         }
-        return { docId: doc._id, changed: false, revision: doc.revision ?? 0, baseVersion: liveVersion ?? 0 };
-      }
-      if (a.expectedRevision === undefined && a.baseVersion === undefined) {
+        if (!explicit) importConflict(doc, 'The imported document was edited; read it before replacing the source');
+      } else if (!explicit) {
         importConflict(doc, 'The source already exists; read its current revision before replacing it');
       }
       result = await commitPreparedDocument(ctx, me, {

@@ -8,6 +8,8 @@ import type { MutationCtx, QueryCtx } from './_generated/server';
 import { access as reach, atLeast, fail, memberOf } from './lib/access';
 import { principalFor } from './mcpOAuth';
 import { agentFor, readAgentMember } from './agentApi';
+import { agentGrantLive } from './mcpOAuth';
+import { REVOKED_CONNECTION } from './lib/access';
 import { v } from 'convex/values';
 import schema from './schema';
 import { checkDocument, documentSchema, documentBlocks, documentMarkdown, parseDocument } from './lib/document';
@@ -19,6 +21,8 @@ export const documentCaller = {
   tokenHash: v.optional(v.string()),
   agent: v.optional(v.string()),
   mcpTokenHash: v.optional(v.string()),
+  // An agent acting through an OAuth connection: checked at every access, including the final write.
+  grantTokenHash: v.optional(v.string()),
 };
 
 export async function documentAccess(
@@ -29,10 +33,12 @@ export async function documentAccess(
   agent?: string,
   mcpTokenHash?: string,
   recordAction = false,
+  grantTokenHash?: string,
 ) {
   if ((tokenHash !== undefined || agent !== undefined) && (!tokenHash || !agent || mcpTokenHash !== undefined))
     fail('bad_request', 'Use exactly one complete document caller');
   if (mcpTokenHash !== undefined && !mcpTokenHash) fail('unauthenticated', 'Invalid OAuth token');
+  if (grantTokenHash !== undefined && (!tokenHash || !(await agentGrantLive(ctx, grantTokenHash, tokenHash)))) fail('forbidden', REVOKED_CONNECTION);
   const docId = ctx.db.normalizeId('docs', id);
   const doc = docId ? await ctx.db.get('docs', docId) : null;
   if (!doc || (edit && doc.archived)) fail('not_found', 'No such doc');
@@ -206,6 +212,9 @@ function transformSteps(live: Node, steps: string[]) {
   return transform.doc;
 }
 
+/** Accepted steps are kept this long after the snapshot that includes them. */
+const STEP_RETENTION_MS = 14 * 24 * 3600_000;
+
 async function acceptSteps(
   ctx: MutationCtx,
   row: Doc<'docs'>,
@@ -237,6 +246,13 @@ async function acceptSteps(
     version,
     content: serialized,
     pruneSnapshots: true,
+  });
+  // The snapshot above holds the result of every older step, so steps past the retention window go.
+  // A collaborator still open from before that window must reload to read the current page.
+  await ctx.runMutation(components.prosemirrorSync.lib.deleteSteps, {
+    id: row._id,
+    afterVersion: 0,
+    beforeTs: Date.now() - STEP_RETENTION_MS,
   });
   // A page written before revisions existed keeps its prior content as revision 1.
   if (!row.revision) await recordDocument(ctx, row._id, row.updatedBy, 'Before tracked edits', live.doc);
@@ -389,7 +405,7 @@ export const authorizeDocument = internalMutation({
     content: v.string(),
   }),
   handler: async (ctx, a) => {
-    const { doc } = await documentAccess(ctx, a.docId, a.edit, a.tokenHash, a.agent, a.mcpTokenHash);
+    const { doc } = await documentAccess(ctx, a.docId, a.edit, a.tokenHash, a.agent, a.mcpTokenHash, false, a.grantTokenHash);
     const live = await liveDocument(ctx, a.docId);
     return { doc, ...resultFor(live.doc, doc.revision ?? 0, live.version), content: JSON.stringify(live.doc.toJSON()) };
   },
@@ -408,7 +424,7 @@ export const commitDocument = internalMutation({
   },
   returns: documentResultValidator,
   handler: async (ctx, a): Promise<DocumentResult> => {
-    const { doc, me } = await documentAccess(ctx, a.docId, true, a.tokenHash, a.agent, a.mcpTokenHash, true);
+    const { doc, me } = await documentAccess(ctx, a.docId, true, a.tokenHash, a.agent, a.mcpTokenHash, true, a.grantTokenHash);
     const live = await liveDocument(ctx, a.docId);
     expectCurrent(doc, live.version, a.expectedRevision, a.baseVersion);
     return await acceptSteps(ctx, doc, me, live, a.steps, a.reason, a.content, 'agent', {

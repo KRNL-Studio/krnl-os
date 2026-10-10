@@ -83,7 +83,8 @@ export function DocProperties({
   const save = async (patch: Partial<Parameters<typeof metadata>[0]>, message?: string) => {
     setBusy(true);
     try {
-      await metadata({ docId: doc._id, ...patch });
+      // The details version this row was rendered from: a save that raced another editor's is refused.
+      await metadata({ docId: doc._id, expectedMetadataVersion: doc.metadataVersion ?? 0, ...patch });
       if (message) toast.success(message);
     } catch (error) {
       toast.error(errorText(error));
