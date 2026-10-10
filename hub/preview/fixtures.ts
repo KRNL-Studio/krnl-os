@@ -1,3 +1,4 @@
+import { knowledgeAnswers, knowledgeFolders } from './knowledge';
 /* Sample data for the design preview: one workspace with a few people, two
    agents and two projects, enough to fill every screen. */
 
@@ -189,7 +190,7 @@ const threads = new Map<string, Any>();
 const answers: Record<string, (a: Any) => Any> = {
   'users:me': () => ({ _id: 'u1', _creationTime: NOW - 90 * day, name: 'Rohit Goyal', email: 'rohit@krnl.studio', lastWorkspaceId: 'ws1' }),
   'workspaces:mine': () => [{ _id: 'ws1', name: 'KRNL', color: '#4f46e5', role: 'owner' }, { _id: 'ws2', name: 'Staffio', color: '#0e7490', role: 'member' }],
-  'workspaces:get': () => ({ workspace, me, perms: ALL, projects: projects.map((project) => ({ project, perms: ALL })), channels, folders: [] }),
+  'workspaces:get': () => ({ workspace, me, perms: ALL, projects: projects.map((project) => ({ project, perms: ALL })), channels, folders: knowledgeFolders(NOW) }),
   'members:list': () => members,
   'members:mentionable': () => people.map((p) => ({ id: p._id, name: p.name, kind: p.kind })),
   'inbox:list': (a) => (a.done ? [] : inbox),
@@ -280,6 +281,8 @@ HP.forEach(([project, n], pi) => {
     for (let j = 0; j < k; j++) historyItems.push({ id: `${id}_i${j}`, session: id, type: hRand() > 0.45 ? 'decision' : 'open', seq: j * 3 + 1, text: `${WORDS[Math.floor(hRand() * WORDS.length)]} ${THINGS[Math.floor(hRand() * THINGS.length)]} before the next release`, state: hRand() > 0.85 ? 'resolved' : undefined, flagged: hRand() > 0.93 });
   }
 });
+
+Object.assign(answers, knowledgeAnswers({ NOW }));
 
 export function answer(name: string, args: Any) {
   const f = answers[name];
