@@ -312,6 +312,8 @@ function resourceUrl(workspaceId: Id<'workspaces'>, projectId: Id<'projects'> | 
 /** Candidate pools per call. Full-text indexes reach older content; recent scans cover
  *  fields those indexes do not hold (issue descriptions, tags, board cards). */
 const SEARCH_INDEX_TAKE = 256;
+/** The engine returns at most 1024 ranked rows; a kind whose pools fill up gets one wider pass. */
+const SEARCH_WIDE_TAKE = 1024;
 const RECENT_DOCS = 200;
 const RECENT_ISSUES = 300;
 const RECENT_BOARDS = 100;
@@ -469,63 +471,97 @@ function score(hit: Described, words: string[], now: number) {
   return value + Math.max(0, 2 - (now - hit.updatedAt) / (90 * 86400_000));
 }
 
-async function searchCandidates(ctx: Ctx, me: Doc<'members'>, type: SearchType, q: string) {
+/** The pools for one kind. `wide` reads the widest pools the engine returns, for a second pass.
+ *  `full` says a pool came back at its limit, so older matches may sit beyond it. */
+async function searchCandidates(ctx: Ctx, me: Doc<'members'>, type: SearchType, q: string, wide = false) {
   const ws = me.workspaceId;
   const rows: unknown[] = [];
+  let full = false;
+  const size = (base: number) => (wide ? SEARCH_WIDE_TAKE : base);
+  const got = (found: unknown[], base: number) => {
+    if (found.length >= size(base)) full = true;
+    rows.push(...found);
+  };
   if (type === 'row') {
-    rows.push(...await ctx.db.query('databaseRows').withSearchIndex('search_text', (s) => s.search('searchText', q).eq('workspaceId', ws)).take(SEARCH_INDEX_TAKE),
-      ...await ctx.db.query('docs').withSearchIndex('search_markdown', (s) => s.search('markdown', q).eq('workspaceId', ws)).take(SEARCH_INDEX_TAKE));
-  } else if (type === 'doc') {
-    rows.push(
-      ...(await ctx.db
-        .query('docs')
-        .withSearchIndex('search_title', (s) => s.search('title', q).eq('workspaceId', ws))
-        .take(SEARCH_INDEX_TAKE)),
-      ...(await ctx.db
+    got(
+      await ctx.db
+        .query('databaseRows')
+        .withSearchIndex('search_text', (s) => s.search('searchText', q).eq('workspaceId', ws))
+        .take(size(SEARCH_INDEX_TAKE)),
+      SEARCH_INDEX_TAKE,
+    );
+    got(
+      await ctx.db
         .query('docs')
         .withSearchIndex('search_markdown', (s) => s.search('markdown', q).eq('workspaceId', ws))
-        .take(SEARCH_INDEX_TAKE)),
-      ...(await ctx.db
+        .take(size(SEARCH_INDEX_TAKE)),
+      SEARCH_INDEX_TAKE,
+    );
+  } else if (type === 'doc') {
+    got(
+      await ctx.db
+        .query('docs')
+        .withSearchIndex('search_title', (s) => s.search('title', q).eq('workspaceId', ws))
+        .take(size(SEARCH_INDEX_TAKE)),
+      SEARCH_INDEX_TAKE,
+    );
+    got(
+      await ctx.db
+        .query('docs')
+        .withSearchIndex('search_markdown', (s) => s.search('markdown', q).eq('workspaceId', ws))
+        .take(size(SEARCH_INDEX_TAKE)),
+      SEARCH_INDEX_TAKE,
+    );
+    got(
+      await ctx.db
         .query('docs')
         .withIndex('by_workspaceId', (i) => i.eq('workspaceId', ws))
         .order('desc')
-        .take(RECENT_DOCS)),
+        .take(size(RECENT_DOCS)),
+      RECENT_DOCS,
     );
   } else if (type === 'message') {
-    rows.push(
-      ...(await ctx.db
+    got(
+      await ctx.db
         .query('messages')
         .withSearchIndex('search_body', (s) => s.search('body', q).eq('workspaceId', ws))
-        .take(SEARCH_INDEX_TAKE)),
+        .take(size(SEARCH_INDEX_TAKE)),
+      SEARCH_INDEX_TAKE,
     );
   } else if (type === 'issue') {
-    rows.push(
-      ...(await ctx.db
+    got(
+      await ctx.db
         .query('issues')
         .withSearchIndex('search_title', (s) => s.search('title', q).eq('workspaceId', ws))
-        .take(SEARCH_INDEX_TAKE)),
-      ...(await ctx.db
+        .take(size(SEARCH_INDEX_TAKE)),
+      SEARCH_INDEX_TAKE,
+    );
+    got(
+      await ctx.db
         .query('issues')
         .withIndex('by_workspaceId', (i) => i.eq('workspaceId', ws))
         .order('desc')
-        .take(RECENT_ISSUES)),
+        .take(size(RECENT_ISSUES)),
+      RECENT_ISSUES,
     );
   } else {
-    rows.push(
-      ...(await ctx.db
+    got(
+      await ctx.db
         .query('boards')
         .withIndex('by_workspaceId', (i) => i.eq('workspaceId', ws))
         .order('desc')
-        .take(RECENT_BOARDS)),
+        .take(size(RECENT_BOARDS)),
+      RECENT_BOARDS,
     );
   }
   const seen = new Set<string>();
-  return rows.filter((row) => {
+  const unique = rows.filter((row) => {
     const id = (row as { _id: string })._id;
     if (seen.has(id)) return false;
     seen.add(id);
     return true;
   });
+  return { rows: unique, full };
 }
 
 /** One ranked list across every kind the member can view; the cursor is an offset into it. */
@@ -546,20 +582,32 @@ export async function searchFor(ctx: Ctx, me: Doc<'members'>, args: SearchArgs) 
   const ac = access(ctx, me);
   const now = Date.now();
   const hits: (Described & { score: number })[] = [];
+  // Restricted matches can fill a pool, hiding readable older ones. When a kind's pools are full
+  // and the page is still short, that kind is read again with the widest pools.
+  const need = offset + limit;
   for (const type of args.type ? [args.type] : searchTypes) {
-    for (const row of await searchCandidates(ctx, me, type, args.q)) {
-      if (
-        args.projectId !== undefined &&
-        (row as { projectId?: string }).projectId !== args.projectId &&
-        type !== 'message' &&
-        type !== 'row'
-      )
-        continue;
-      const hit = await describe(ctx, ac, type, row);
-      if (!hit || (args.projectId !== undefined && hit.projectId !== args.projectId) || !matchesWords(hit.text, words))
-        continue;
-      const previous = hits.findIndex((h) => h.type === hit.type && h.id === hit.id);
-      if (previous < 0) hits.push({ ...hit, score: score(hit, words, now) });
+    const examined = new Set<string>();
+    for (let wide = false; ; wide = true) {
+      const { rows, full } = await searchCandidates(ctx, me, type, args.q, wide);
+      for (const row of rows) {
+        const id = (row as { _id: string })._id;
+        if (examined.has(id)) continue;
+        examined.add(id);
+        if (
+          args.projectId !== undefined &&
+          (row as { projectId?: string }).projectId !== args.projectId &&
+          type !== 'message' &&
+          type !== 'row'
+        )
+          continue;
+        const hit = await describe(ctx, ac, type, row);
+        if (!hit || (args.projectId !== undefined && hit.projectId !== args.projectId) || !matchesWords(hit.text, words))
+          continue;
+        // A row can arrive through its own pool and through its page's pool: one hit.
+        if (hits.some((h) => h.type === hit.type && h.id === hit.id)) continue;
+        hits.push({ ...hit, score: score(hit, words, now) });
+      }
+      if (!full || wide || hits.length >= need) break;
     }
   }
   hits.sort((x, y) => y.score - x.score || y.updatedAt - x.updatedAt);
@@ -1051,14 +1099,16 @@ export const importCommit = internalMutation({
     if (doc) {
       // A colliding inaccessible source responds just like a missing document: no title/id/revision leak.
       doc = await editable(ctx, me, doc._id);
+      const explicit = a.expectedRevision !== undefined || a.baseVersion !== undefined;
       if (doc.sourceHash === a.sourceHash) {
+        // Unchanged only when the page still sits at the source's own baseline; a human edit
+        // falls through to the guarded replacement path, which checks the caller's fresh versions.
         const liveVersion = (await liveDocument(ctx, doc._id)).version;
-        if (doc.sourceRevision !== doc.revision || doc.sourceBaseVersion !== liveVersion) {
-          importConflict(doc, 'The imported document was edited; read it before replacing the source');
+        if (doc.sourceRevision === doc.revision && doc.sourceBaseVersion === liveVersion) {
+          return { docId: doc._id, changed: false, revision: doc.revision ?? 0, baseVersion: liveVersion ?? 0 };
         }
-        return { docId: doc._id, changed: false, revision: doc.revision ?? 0, baseVersion: liveVersion ?? 0 };
-      }
-      if (a.expectedRevision === undefined && a.baseVersion === undefined) {
+        if (!explicit) importConflict(doc, 'The imported document was edited; read it before replacing the source');
+      } else if (!explicit) {
         importConflict(doc, 'The source already exists; read its current revision before replacing it');
       }
       result = await commitPreparedDocument(ctx, me, {

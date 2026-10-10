@@ -1084,6 +1084,56 @@ test('a page cannot be filed under a database page, and a page left under a remo
   ).toBe(true);
 });
 
+test('restricted matches cannot starve a readable older match out of search', async () => {
+  const { t, owner, ws, project, folder, member, sam } = await world();
+  const readable = await t.run(async (ctx) => {
+    const me = member('Rohit')._id;
+    const make = (folderId: Id<'folders'> | undefined, title: string, updatedAt: number) =>
+      ctx.db.insert('docs', {
+        workspaceId: ws,
+        projectId: project,
+        ...(folderId ? { folderId } : {}),
+        title,
+        markdown: 'Quartzline notes',
+        createdBy: me,
+        updatedBy: me,
+        updatedAt,
+        archived: false,
+        status: 'draft',
+      });
+    const id = await make(undefined, 'Readable', 1);
+    // Newer than the readable page and in a folder Sam cannot read: they fill the first candidate pool.
+    for (let i = 0; i < 300; i++) await make(folder, `Restricted ${i}`, 2 + i);
+    return id;
+  });
+  const hits = await allSearch(sam, { workspaceId: ws, projectId: project, q: 'quartzline' });
+  // Only the readable page: none of the 300 restricted pages is shown to Sam.
+  expect(hits.map((hit) => hit.id)).toEqual([readable]);
+});
+
+test('an identical reimport replaces an edited page once it carries the current revision and baseline', async () => {
+  const { owner, importDoc } = await world();
+  const first = await importDoc('same-file');
+  const human = await owner.action(internal.docsNode.writeDocument, {
+    docId: first.docId,
+    markdown: 'Human addition',
+    mode: 'append',
+    expectedRevision: first.revision,
+  });
+  await expect(importDoc('same-file')).rejects.toThrow(/was edited/);
+  const replaced = await importDoc('same-file', {
+    expectedRevision: human.revision,
+    baseVersion: human.baseVersion,
+  });
+  expect(replaced.changed).toBe(true);
+  expect(replaced.revision).toBeGreaterThan(human.revision);
+  const exported = await owner.action(api.knowledge.exportPage, { docId: first.docId });
+  expect(exported.markdown).toContain('Initial content');
+  expect(exported.markdown).not.toContain('Human addition');
+  const again = await importDoc('same-file');
+  expect(again.changed).toBe(false);
+});
+
 test('formatting inside a word does not split it: its runs read as one word, and blocks stay apart', () => {
   const text = richText([
     { id: 'a', type: 'paragraph', content: [{ type: 'text', text: 'download', styles: {} }] },
