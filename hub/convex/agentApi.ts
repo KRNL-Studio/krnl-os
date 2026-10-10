@@ -12,8 +12,8 @@ import { internalMutation, internalQuery } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { access, assertCanAt, atLeast, fail, folderPath, foldersOf, foreignRun, foreignStarters, heldRun, heldRuns, HISTORY_CLOSED, liveRun, ownerRuns, heardAt, STALE_OWNER_RUN_MS, RUNS_READ, runStarters, sealTo, seesOwn, startersOf, visibleProjectIds, type Access, type Feature, type Place } from './lib/access';
-import { deviceFor } from './lib/runPolicy';
-import { keepSession } from './lib/sessions';
+import { deviceFor, refuseMovedRun } from './lib/runPolicy';
+import { keepSession, resumeStillFits } from './lib/sessions';
 import { keyFor, newSecret, sha256 } from './keys';
 import { limiter } from './agentLimits';
 import { assertCanWrite, post, removeMessage } from './messages';
@@ -107,6 +107,9 @@ export async function readAgentMember(ctx: QueryCtx, tokenHash: string, name: st
   if (!caller.me) fail('unauthorized', 'Check in before reading files');
   return caller.me;
 }
+
+/** Where handleCall passes the run whose token made the call, under a key no client argument can set. */
+const VERIFIED_RUN = '__verifiedRun';
 
 const RUNNER_ACTIONS = new Set(['runner_poll', 'run_claim', 'run_update']);
 const HISTORY_ACTIONS = new Set(['history_search', 'history_session']);
@@ -576,6 +579,13 @@ async function waitFor(ctx: Ctx, run: Doc<'runs'>, why: string) {
   if (run.waiting !== why) await ctx.db.patch('runs', run._id, { waiting: why });
 }
 
+const EXPIRED = 'Not started: it waited in the queue past its time.';
+
+/** A queued run that waited past its expiry: it ends here, unstarted, and can no longer be claimed. */
+async function expireRun(ctx: Ctx, run: Doc<'runs'>) {
+  await ctx.db.patch('runs', run._id, { status: 'failed', endedAt: Date.now(), tail: EXPIRED });
+}
+
 async function withhold(ctx: Ctx, run: Doc<'runs'>, agent: Doc<'members'>) {
   await ctx.db.patch('runs', run._id, { status: 'failed', endedAt: Date.now(), tail: WITHHELD });
   await notify(ctx, run.requestedBy, { workspaceId: run.workspaceId, kind: 'run', actorId: agent._id, title: `${agent.name} did not start`, preview: WITHHELD, runId: run._id });
@@ -831,7 +841,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     }
     const kindIn = str(a, 'kind', 20);
     const kind = kindIn === 'result' || kindIn === 'question' || kindIn === 'status' ? kindIn : 'note';
-    const id = await post(ctx, me, { channelId, body, parentId, kind, needsReply: a.needs_reply === true || kind === 'question', issueId: issue?._id });
+    const id = await post(ctx, me, { channelId, body, parentId, kind, needsReply: a.needs_reply === true || kind === 'question', issueId: issue?._id, runId: a[VERIFIED_RUN] as Id<'runs'> | undefined });
     return { id, thread: parentId ?? id };
   },
 
@@ -863,7 +873,9 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     out.sort((x, y) => x._creationTime - y._creationTime);
     const look = lookups(ctx);
     const max = Number(a.max_text) > 0 ? Math.min(20000, Number(a.max_text)) : undefined;
-    return Promise.all(out.slice(-limit).map((m) => messageOut(ctx, m, look, max)));
+    // Catching up reads the earliest messages after `since`, so the next read can start from the last one
+    // returned without skipping any; the latest few are read when there is no `since`.
+    return Promise.all((since ? out.slice(0, limit) : out.slice(-limit)).map((m) => messageOut(ctx, m, look, max)));
   },
 
   async thread(ctx, me, a) {
@@ -1110,7 +1122,11 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const rows: Doc<'runs'>[] = [];
     for (const s of ['queued', 'running', 'done', 'failed', 'cancelled'] as const) {
       if (statusIn && statusIn !== s) continue;
-      rows.push(...(await ctx.db.query('runs').withIndex('by_workspaceId_and_status', (q) => q.eq('workspaceId', me.workspaceId).eq('status', s)).order('desc').take(20)));
+      // Asking for one agent reads that agent's runs, so other agents' newer runs cannot push them out of the limit.
+      const newest = to
+        ? ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', to._id).eq('status', s))
+        : ctx.db.query('runs').withIndex('by_workspaceId_and_status', (q) => q.eq('workspaceId', me.workspaceId).eq('status', s));
+      rows.push(...(await newest.order('desc').take(20)));
     }
     // Only runs this agent may see: agents access to their project, and what they are about open to it (lib/access.ts runVisible).
     const ac = access(ctx, me);
@@ -1361,42 +1377,45 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
         const busy = await ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', agent._id).eq('status', 'running')).take(10);
         const s = await ctx.db.query('agentStatus').withIndex('by_memberId', (q) => q.eq('memberId', agent._id)).unique();
         await setStatus(ctx, agent, { device, runner: true, doing: busy.length ? s?.doing ?? 'running' : 'idle', kit, platform });
-        const queued = await ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', agent._id).eq('status', 'queued')).take(20);
+        // Expired queued runs are retired a batch at a time, and never offered: the read skips them, so they
+        // cannot fill the window that a fresh run has to fit in.
+        const now = Date.now();
+        for (const r of await ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', agent._id).eq('status', 'queued')).filter((q) => q.lte(q.field('expiresAt'), now)).take(20)) {
+          await expireRun(ctx, r);
+        }
+        const queued = await ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', agent._id).eq('status', 'queued')).filter((q) => q.gt(q.field('expiresAt'), now)).take(20);
         for (const r of queued) {
-          if (r.expiresAt > Date.now()) {
-            // Read once per poll (and only when something is queued), however many runs are checked.
-            const folders = await foldersOf(ctx, me.workspaceId);
-            if (!(await stillVisible(ctx, r, agent, folders))) {
-              await withhold(ctx, r, agent);
-              continue;
-            }
-            if (!sealed && foreignRun(r, key)) {
-              await waitFor(ctx, r, OLD_KIT);
-              continue;
-            }
-            if (!(await fitsDevice(ctx, key, folders, r))) {
-              await waitFor(ctx, r, SHARED);
-              continue;
-            }
-            if (r.waiting) await ctx.db.patch('runs', r._id, { waiting: undefined });
-            out.push({ id: r._id, agent: agent.name, via: host.name, prompt: r.prompt, cwd: r.cwd, project: r.projectId ? (await ctx.db.get('projects', r.projectId))?.name : undefined, issue: r.issueId, ...(r.resume ? { resume: r.resume } : {}) });
+          // Read once per poll (and only when something is queued), however many runs are checked.
+          const folders = await foldersOf(ctx, me.workspaceId);
+          if (!(await stillVisible(ctx, r, agent, folders))) {
+            await withhold(ctx, r, agent);
+            continue;
           }
+          if (await refuseMovedRun(ctx, key, r)) continue;
+          if (!sealed && foreignRun(r, key)) {
+            await waitFor(ctx, r, OLD_KIT);
+            continue;
+          }
+          if (!(await fitsDevice(ctx, key, folders, r))) {
+            await waitFor(ctx, r, SHARED);
+            continue;
+          }
+          // A session that no longer fits what the run is about (or has gone stale) is dropped: the run starts fresh.
+          const resume = (await resumeStillFits(ctx, r, key)) ? r.resume : undefined;
+          if (r.resume && !resume) await ctx.db.patch('runs', r._id, { resume: undefined });
+          if (r.waiting) await ctx.db.patch('runs', r._id, { waiting: undefined });
+          out.push({ id: r._id, agent: agent.name, via: host.name, prompt: r.prompt, cwd: r.cwd, project: r.projectId ? (await ctx.db.get('projects', r.projectId))?.name : undefined, issue: r.issueId, ...(resume ? { resume } : {}) });
         }
       }
     }
-    // Runs this device marked running that someone has since cancelled: only this device's are read.
+    // Runs this device is running that someone has since cancelled and that have not ended. Only this
+    // key's runs are read, and finished ones are filtered out before the limit, so they cannot hide these.
     const cancelled = await ctx.db
       .query('runs')
-      .withIndex('by_workspaceId_and_status_and_device', (q) => q.eq('workspaceId', me.workspaceId).eq('status', 'cancelled').eq('device', device))
-      .order('desc')
+      .withIndex('by_deviceKeyId_and_status', (q) => q.eq('deviceKeyId', key._id).eq('status', 'cancelled'))
+      .filter((q) => q.eq(q.field('endedAt'), undefined))
       .take(50);
-    const ownedCancelled = [];
-    for (const r of cancelled) {
-      if (r.endedAt) continue;
-      const agent = await ctx.db.get('members', r.agentId);
-      if (agent?.agent?.keyId === key._id) ownedCancelled.push(r._id);
-    }
-    return { runs: out, cancelled: ownedCancelled, update: key.updateRequestedAt ?? null };
+    return { runs: out, cancelled: cancelled.map((r) => r._id), update: key.updateRequestedAt ?? null };
   },
 
   /** Claim a queued run. A transaction: exactly one runner wins. Someone else's run is claimed only
@@ -1409,12 +1428,24 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const agent = await ctx.db.get('members', run.agentId);
     if (agent?.agent?.keyId !== me.agent?.keyId) fail('not_found', 'No such run');
     if (run.status !== 'queued') return { won: false, status: run.status };
+    // Checked here as well as in the poll and the watcher: a run whose time is up never starts.
+    if (run.expiresAt <= Date.now()) {
+      await expireRun(ctx, run);
+      return { won: false, status: 'failed' };
+    }
     const folders = await foldersOf(ctx, run.workspaceId);
     if (!(await stillVisible(ctx, run, agent!, folders))) {
       await withhold(ctx, run, agent!);
       return { won: false, status: 'failed' };
     }
     const key = (await ctx.db.get('apiKeys', me.agent!.keyId!))!;
+    // A run moved here from another device is started only under this device's own policy.
+    if (await refuseMovedRun(ctx, key, run)) return { won: false, status: 'failed' };
+    // A session that no longer fits is dropped, and the run is offered again to start fresh.
+    if (!(await resumeStillFits(ctx, run, key))) {
+      await ctx.db.patch('runs', run._id, { resume: undefined });
+      return { won: false, status: 'queued' };
+    }
     if (a.hold !== true && foreignRun(run, key)) {
       await waitFor(ctx, run, OLD_KIT);
       return { won: false, status: 'queued' };
@@ -1530,7 +1561,9 @@ export async function handleCall(ctx: Ctx, { tokenHash, agent, action, args }: C
   const { caller, me } = await agentFor(ctx, tokenHash, agent);
   await refuse(ctx, caller, action);
   if (action !== 'runner_poll' && action !== 'checkin') await setStatus(ctx, me, {});
-  return await fn(ctx, me, (args ?? {}) as Args);
+  // The run a run's own token speaks for, set from the verified token (never from the arguments): what it
+  // posts is recorded against that run.
+  return await fn(ctx, me, { ...((args ?? {}) as Args), [VERIFIED_RUN]: caller.run?._id });
 }
 
 /** Actions that only read. They run as a query: no writes, no write conflicts, and nothing

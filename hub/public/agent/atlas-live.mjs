@@ -111,6 +111,10 @@ export async function live(cfg, log = () => {}) {
       let running = false;
       let again = false;
       let stopped = false;
+      // A query that fails leaves the watch with no topics to hear, so it is asked again with backoff.
+      // Until it succeeds once more, nothing else would wake it.
+      let failures = 0;
+      let retry = null;
       const w = {
         hears: (topic, tables) => deps.some((d) => d.topic === topic && d.tables.some((t) => tables.includes(t))),
         refresh: async () => {
@@ -121,12 +125,23 @@ export async function live(cfg, log = () => {}) {
             again = false;
             try {
               const r = await rpc(cfg, name, args);
+              failures = 0;
+              clearTimeout(retry);
+              retry = null;
               track(r.deps ?? [], +1);
               track(deps, -1);
               deps = r.deps ?? [];
               if (!stopped) onUpdate(r.value);
             } catch (e) {
               onError(e);
+              if (!stopped && !retry) {
+                failures += 1;
+                const wait = Math.min(60_000, 1000 * 2 ** Math.min(failures, 6));
+                retry = setTimeout(() => {
+                  retry = null;
+                  void w.refresh();
+                }, wait);
+              }
             }
           } while (again && !stopped);
           running = false;
@@ -136,6 +151,8 @@ export async function live(cfg, log = () => {}) {
       void w.refresh();
       return () => {
         stopped = true;
+        clearTimeout(retry);
+        retry = null;
         watches.delete(w);
         track(deps, -1);
       };

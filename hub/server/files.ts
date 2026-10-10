@@ -30,7 +30,7 @@ function minimalContext(context?: StorageContext): StorageContext {
   const identity = context?.identity;
   return {
     identity: identity ? { issuer: identity.issuer, subject: identity.subject, tokenIdentifier: identity.tokenIdentifier } : null,
-    ...(context?.credential ? { credential: { tokenHash: context.credential.tokenHash, agent: context.credential.agent, ...(context.credential.mcp ? { mcp: true } : {}) } } : {}),
+    ...(context?.credential ? { credential: { tokenHash: context.credential.tokenHash, agent: context.credential.agent, ...(context.credential.mcp ? { mcp: true } : {}), ...(context.credential.grant ? { grant: context.credential.grant } : {}) } } : {}),
   };
 }
 function callerRoot(context: StorageContext) {

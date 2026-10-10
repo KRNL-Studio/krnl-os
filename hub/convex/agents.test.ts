@@ -1,7 +1,10 @@
-import { expect, test } from 'vitest';
+import { afterEach, expect, test, vi } from 'vitest';
 import { api, internal } from './_generated/api';
+import type { Id } from './_generated/dataModel';
 import { sha256 } from './keys';
 import { setup, signIn } from '../tests/setup';
+
+afterEach(() => vi.restoreAllMocks());
 
 async function paired() {
   const t = setup();
@@ -70,4 +73,190 @@ test("an agent never gets more than its device key allows", async () => {
   await owner.mutation(api.members.setAccess, { memberId: host, perms: { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'edit', agents: 'edit' } });
   await owner.mutation(api.projects.create, { workspaceId, name: 'Site' });
   await expect(as('claude-code@macbook', 'issue_add', { title: 'Nope', project: 'Site' })).rejects.toThrow(/edit access to issues/);
+});
+
+test('a run whose issue was deleted still ends and is released (AG-10)', async () => {
+  const { t, owner, workspaceId, as } = await paired();
+  await as('claude-code@macbook', 'checkin', {});
+  const host = (await owner.query(api.members.list, { workspaceId })).find((m) => m.member.name === 'claude-code@macbook')!.member._id;
+  const projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'Site' });
+  const { id: issueId } = await owner.mutation(api.issues.create, { projectId, title: 'Gone soon' });
+  const runId = await owner.action(api.runs.start, { agentId: host, prompt: 'Work on it', issueId, projectId });
+  expect(await as('claude-code@macbook', 'run_claim', { id: runId, device: 'macbook', runner: 'r1' })).toMatchObject({ won: true });
+  await owner.mutation(api.issues.remove, { issueId });
+  await expect(as('claude-code@macbook', 'run_update', { id: runId, status: 'done', exit: 0 })).resolves.toMatchObject({ status: 'done' });
+  expect(await t.run((ctx) => ctx.db.get('runs', runId))).toMatchObject({ status: 'done', releasedAt: expect.any(Number) });
+});
+
+test('catching up on the feed never skips messages across channels (AG-12)', async () => {
+  const { t, owner, workspaceId, as } = await paired();
+  await as('claude-code@macbook', 'checkin', {});
+  const projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'Site' });
+  const a = (await t.run((ctx) => ctx.db.query('channels').withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', workspaceId).eq('projectId', undefined)).first()))!._id;
+  const b = (await t.run((ctx) => ctx.db.query('channels').withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', workspaceId).eq('projectId', projectId)).first()))!._id;
+  for (let i = 1; i <= 60; i++) await owner.mutation(api.messages.send, { channelId: a, body: `A${i}` });
+  await owner.mutation(api.messages.send, { channelId: b, body: 'B1' });
+  // Catch up from before everything, 50 at a time: every message comes back, in order, once.
+  const seen: string[] = [];
+  let since = 1;
+  for (let round = 0; round < 3; round++) {
+    const batch = (await as('claude-code@macbook', 'messages', { since: String(since), limit: 50 })) as { text: string; at: string }[];
+    if (!batch.length) break;
+    seen.push(...batch.map((m) => m.text));
+    since = new Date(batch[batch.length - 1].at).getTime();
+  }
+  expect(seen).toEqual([...Array.from({ length: 60 }, (_, i) => `A${i + 1}`), 'B1']);
+});
+
+test('a run that posted nothing is reported even when another run of its agent spoke meanwhile (AG-15)', async () => {
+  const { t, owner, workspaceId, as } = await paired();
+  await as('claude-code@macbook', 'checkin', {});
+  const host = (await owner.query(api.members.list, { workspaceId })).find((m) => m.member.name === 'claude-code@macbook')!.member._id;
+  const scout = await owner.mutation(api.agents.createAgent, { workspaceId, name: 'Scout', hostId: host });
+  const quiet = await owner.action(api.runs.start, { agentId: scout, prompt: 'Quiet run' });
+  const claimed = (await as('claude-code@macbook', 'run_claim', { id: quiet, device: 'macbook', runner: 'r1' })) as { token: string };
+  const busy = await owner.action(api.runs.start, { agentId: scout, prompt: 'Chatty run' });
+  const busyToken = ((await as('claude-code@macbook', 'run_claim', { id: busy, device: 'macbook', runner: 'r2' })) as { token: string }).token;
+  // The other run, with its own token, posts in the same channel while the quiet one is still going.
+  await t.mutation(internal.agentApi.call, { tokenHash: await sha256(busyToken), agent: 'Scout', action: 'post', args: { text: 'Mine', kind: 'result' } });
+  await as('claude-code@macbook', 'run_update', { id: quiet, status: 'done', exit: 0 });
+  const general = (await t.run((ctx) => ctx.db.query('channels').withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', workspaceId).eq('projectId', undefined)).first()))!._id;
+  const reports = await t.run((ctx) => ctx.db.query('messages').withIndex('by_channelId', (q) => q.eq('channelId', general)).take(50));
+  expect(reports.find((m) => m.runId === quiet && m.body.includes('posted nothing'))).toBeTruthy();
+  expect(claimed.token).toBeTruthy();
+});
+
+test('a queued follow-up starts fresh once its session has gone quiet (AG-6)', async () => {
+  const { owner, workspaceId, as } = await paired();
+  await as('claude-code@macbook', 'checkin', {});
+  const host = (await owner.query(api.members.list, { workspaceId })).find((m) => m.member.name === 'claude-code@macbook')!.member._id;
+  const projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'Site' });
+  const { id: issueId } = await owner.mutation(api.issues.create, { projectId, title: 'Long task' });
+  const t0 = Date.now();
+  const first = await owner.action(api.runs.start, { agentId: host, prompt: 'Start', issueId, projectId });
+  await as('claude-code@macbook', 'run_claim', { id: first, device: 'macbook', runner: 'r1' });
+  await as('claude-code@macbook', 'run_update', { id: first, status: 'done', exit: 0, session: { id: 'sess-000001', cwd: '/work' } });
+  // Queued 23 hours after the session's last run: it may resume then.
+  const spy = vi.spyOn(Date, 'now').mockReturnValue(t0 + 23 * 3600_000);
+  const second = await owner.action(api.runs.start, { agentId: host, prompt: 'Follow up', issueId, projectId });
+  expect(await owner.query(api.runs.list, { workspaceId, issueId })).toEqual(expect.arrayContaining([expect.objectContaining({ resumed: true })]));
+  // Two hours later the session is more than a day old, and the run (queued a day from then) is still valid.
+  spy.mockReturnValue(t0 + 25 * 3600_000);
+  expect(await as('claude-code@macbook', 'run_claim', { id: second, device: 'macbook', runner: 'r1' })).toMatchObject({ won: false, status: 'queued' });
+  const poll = (await as('claude-code@macbook', 'runner_poll', { device: 'macbook', agents: ['claude-code@macbook'] })) as { runs: { id: string; resume?: unknown }[] };
+  expect(poll.runs).toEqual([expect.objectContaining({ id: second })]);
+  expect(poll.runs[0].resume).toBeUndefined();
+  expect(await as('claude-code@macbook', 'run_claim', { id: second, device: 'macbook', runner: 'r1' })).toMatchObject({ won: true });
+});
+
+test('asking for one agent finds its finished run past other agents newer runs (AG-19)', async () => {
+  const { owner, workspaceId, as } = await paired();
+  await as('claude-code@macbook', 'checkin', {});
+  const host = (await owner.query(api.members.list, { workspaceId })).find((m) => m.member.name === 'claude-code@macbook')!.member._id;
+  const scout = await owner.mutation(api.agents.createAgent, { workspaceId, name: 'Scout', hostId: host });
+  const finish = async (agentId: any, prompt: string) => {
+    const id = await owner.action(api.runs.start, { agentId, prompt });
+    await as('claude-code@macbook', 'run_claim', { id, device: 'macbook', runner: 'r1' });
+    await as('claude-code@macbook', 'run_update', { id, status: 'done', exit: 0 });
+    return id;
+  };
+  const scoutRun = await finish(scout, 'Scout works');
+  for (let i = 0; i < 20; i++) await finish(host, `Other ${i}`);
+  const found = (await as('claude-code@macbook', 'runs', { to: 'Scout', status: 'done' })) as { id: string }[];
+  expect(found.map((r) => r.id)).toEqual([scoutRun]);
+});
+
+test('expired queued runs neither block newer work nor can be claimed (SEC-14, AG-7)', async () => {
+  const { t, owner, workspaceId, as } = await paired();
+  await as('claude-code@macbook', 'checkin', {});
+  const host = (await owner.query(api.members.list, { workspaceId })).find((m) => m.member.name === 'claude-code@macbook')!.member._id;
+  const start = Date.now();
+  const spy = vi.spyOn(Date, 'now').mockReturnValue(start);
+  const stale: Id<'runs'>[] = [];
+  for (let i = 0; i < 20; i++) stale.push(await owner.action(api.runs.start, { agentId: host, prompt: `Old ${i}` }));
+  // The device is offline for more than a day: all twenty expire, and a fresh run is queued.
+  spy.mockReturnValue(start + 25 * 60 * 60_000);
+  const fresh = await owner.action(api.runs.start, { agentId: host, prompt: 'Fresh' });
+  const poll = (await as('claude-code@macbook', 'runner_poll', { device: 'macbook', agents: ['claude-code@macbook'] })) as { runs: { id: string }[] };
+  expect(poll.runs.map((r) => r.id)).toEqual([fresh]);
+  // A claim by saved id does not start an expired run.
+  expect(await as('claude-code@macbook', 'run_claim', { id: stale[0], device: 'macbook', runner: 'r1' })).toMatchObject({ won: false, status: 'failed' });
+  expect(await t.run((ctx) => ctx.db.get('runs', stale[0]))).toMatchObject({ status: 'failed' });
+  expect(await as('claude-code@macbook', 'run_claim', { id: fresh, device: 'macbook', runner: 'r1' })).toMatchObject({ won: true });
+});
+
+test('a cancellation still reaches the runner after many newer cancelled runs have ended (AG-11)', async () => {
+  const { owner, workspaceId, as } = await paired();
+  await as('claude-code@macbook', 'checkin', {});
+  const host = (await owner.query(api.members.list, { workspaceId })).find((m) => m.member.name === 'claude-code@macbook')!.member._id;
+  const active = await owner.action(api.runs.start, { agentId: host, prompt: 'Long job' });
+  expect(await as('claude-code@macbook', 'run_claim', { id: active, device: 'macbook', runner: 'r1' })).toMatchObject({ won: true });
+  for (let i = 0; i < 55; i++) {
+    const id = await owner.action(api.runs.start, { agentId: host, prompt: `Quick ${i}` });
+    await as('claude-code@macbook', 'run_claim', { id, device: 'macbook', runner: 'r1' });
+    await owner.mutation(api.runs.cancel, { runId: id });
+    await as('claude-code@macbook', 'run_update', { id, status: 'cancelled' });
+  }
+  await owner.mutation(api.runs.cancel, { runId: active });
+  const poll = (await as('claude-code@macbook', 'runner_poll', { device: 'macbook', agents: ['claude-code@macbook'] })) as { cancelled: string[] };
+  expect(poll.cancelled).toEqual([active]);
+}, 120_000);
+
+test('an invited device never takes over an existing agent identity (SEC-2)', async () => {
+  const { t, owner, workspaceId, as } = await paired();
+  await as('codex@macbook', 'checkin', { doing: 'mine' });
+  // An invitation names a device that already hosts agents. Its key must not be rebound to them.
+  const { code } = await owner.mutation(api.keys.startPairing, { workspaceId, label: 'Invitee', invited: true });
+  const r = await t.mutation(internal.keys.redeemPairing, { code, device: 'macbook', found: [] });
+  if (!r.ok) throw new Error(r.error);
+  const invitee = await sha256(r.key);
+  await expect(t.mutation(internal.agentApi.call, { tokenHash: invitee, agent: 'codex@macbook', action: 'checkin', args: {} })).rejects.toThrow(/belongs to another key/);
+  // The original device keeps its agents.
+  await expect(as('codex@macbook', 'checkin', { doing: 'still mine' })).resolves.toBeTruthy();
+});
+
+/** Rohit's MacBook, where Priya may start runs, and a Desktop he owns that she may not. Scout runs on the MacBook. */
+async function movable() {
+  const { t, owner, workspaceId, as } = await paired();
+  await as('claude-code@macbook', 'runner_poll', { device: 'macbook', agents: ['claude-code@macbook'] });
+  const { display } = await owner.mutation(api.rooms.createCode, { workspaceId });
+  const priya = await signIn(t, 'Priya');
+  await priya.mutation(api.rooms.enter, { code: display });
+  const { code } = await owner.mutation(api.keys.startPairing, { workspaceId, label: 'Desktop' });
+  const r = await t.mutation(internal.keys.redeemPairing, { code, device: 'desktop', found: [] });
+  if (!r.ok) throw new Error(r.error);
+  const desktop = (action: string, args: object = {}) =>
+    sha256(r.key).then((tokenHash) => t.mutation(internal.agentApi.call, { tokenHash, agent: 'claude-code@desktop', action, args }));
+  await desktop('checkin');
+  const members = await owner.query(api.members.list, { workspaceId });
+  const id = (name: string) => members.find((m) => m.member.name === name)!.member._id;
+  const keys = await owner.query(api.keys.list, { workspaceId });
+  const keyOf = (label: string) => keys.find((k) => k.label === label)!._id;
+  const scout = await owner.mutation(api.agents.createAgent, { workspaceId, name: 'Scout', hostId: id('claude-code@macbook') });
+  await owner.mutation(api.runLimits.update, { keyId: keyOf('MacBook'), settings: { allowed: [id('Priya')], dailyLimit: 20, overrides: [] } });
+  return { t, owner, workspaceId, as, priya, desktop, scout, keyOf, desktopHost: id('claude-code@desktop'), priyaId: id('Priya') };
+}
+
+test('a queued run moved to another device starts only under that device policy (AG-3)', async () => {
+  const { t, owner, priya, desktop, scout, keyOf, desktopHost, priyaId } = await movable();
+  const refused = await priya.action(api.runs.start, { agentId: scout, prompt: 'Scout the plan' });
+  const allowed = await priya.action(api.runs.start, { agentId: scout, prompt: 'Scout again' });
+  await owner.mutation(api.agents.updateAgent, { memberId: scout, hostId: desktopHost });
+  // The desktop never allowed Priya: its claim is refused, and the run does not start there.
+  expect(await desktop('run_claim', { id: refused, device: 'desktop', runner: 'r1' })).toMatchObject({ won: false, status: 'failed' });
+  expect(await t.run((ctx) => ctx.db.get('runs', refused))).toMatchObject({ status: 'failed', deviceKeyId: keyOf('MacBook') });
+  // Once the desktop's owner allows her, the same kind of run is handed over under the desktop's own limits.
+  await owner.mutation(api.runLimits.update, { keyId: keyOf('Desktop'), settings: { allowed: [priyaId], dailyLimit: 20, overrides: [] } });
+  expect(await desktop('run_claim', { id: allowed, device: 'desktop', runner: 'r1', hold: true })).toMatchObject({ won: true });
+  expect(await t.run((ctx) => ctx.db.get('runs', allowed))).toMatchObject({ status: 'running', deviceKeyId: keyOf('Desktop') });
+});
+
+test('an agent cannot move devices while a run it has is still held on the old one (AG-9)', async () => {
+  const { owner, as, scout, desktopHost } = await movable();
+  const runId = await owner.action(api.runs.start, { agentId: scout, prompt: 'Scout the plan' });
+  expect(await as('claude-code@macbook', 'run_claim', { id: runId, device: 'macbook', runner: 'r1' })).toMatchObject({ won: true });
+  await expect(owner.mutation(api.agents.updateAgent, { memberId: scout, hostId: desktopHost })).rejects.toThrow(/still running/);
+  // Once the run has ended and been let go of, it can move.
+  await as('claude-code@macbook', 'run_update', { id: runId, status: 'done' });
+  await expect(owner.mutation(api.agents.updateAgent, { memberId: scout, hostId: desktopHost })).resolves.toBeNull();
 });

@@ -57,7 +57,7 @@ export const writeDocument = internalAction({
   handler: async (ctx, a): Promise<DocumentResult> => {
     if (a.mode !== 'append' && a.expectedRevision === undefined && a.baseVersion === undefined)
       fail('bad_request', 'Replacement requires expectedRevision or baseVersion');
-    const auth = { docId: a.docId, tokenHash: a.tokenHash, agent: a.agent, mcpTokenHash: a.mcpTokenHash };
+    const auth = { docId: a.docId, tokenHash: a.tokenHash, agent: a.agent, mcpTokenHash: a.mcpTokenHash, grantTokenHash: a.grantTokenHash };
     await ctx.runMutation(internal.prosemirror.authorizeDocument, { ...auth, edit: true });
     const prepared = await ctx.runAction(internal.docsNode.prepareDocument, { markdown: a.markdown, blocks: a.blocks });
     const incoming = parseDocument(prepared.content).firstChild!;

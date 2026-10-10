@@ -30,6 +30,9 @@ export function SummonDialog({
   const w = useWorkspace();
   const members = useQuery(api.members.list, { workspaceId: w.workspace._id });
   const start = useAction(api.runs.start);
+  // Locked from the first press until the request settles: a second press (or a retry) must not queue a second run.
+  const sending = useRef(false);
+  const [queuing, setQueuing] = useState(false);
   const availability = useRunAvailability();
   const now = useQuotaClock() * 60_000;
   const startable = useMemo(
@@ -87,15 +90,21 @@ export function SummonDialog({
         <DialogFooter>
           <Button variant="ghost" onClick={onClose}>Cancel</Button>
           <Button
-            disabled={!chosen || !prompt.trim() || !access?.allowed}
+            disabled={!chosen || !prompt.trim() || !access?.allowed || queuing}
             title={access?.reason}
             onClick={async () => {
+              if (sending.current) return;
+              sending.current = true;
+              setQueuing(true);
               try {
                 await start({ agentId: chosen as Id<'members'>, prompt, issueId, projectId: (project || undefined) as Id<'projects'> | undefined });
                 toast.success('Run queued');
                 onClose();
               } catch (e) {
                 toast.error(errorText(e));
+              } finally {
+                sending.current = false;
+                setQueuing(false);
               }
             }}
           >

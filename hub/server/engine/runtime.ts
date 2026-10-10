@@ -44,7 +44,7 @@ export type Storage = {
 /** The verified caller follows file links so access can be checked again at download time. */
 export type StorageContext = {
   identity: Identity | null;
-  credential?: { tokenHash: string; agent: string; mcp?: boolean };
+  credential?: { tokenHash: string; agent: string; mcp?: boolean; grant?: string };
 };
 
 export type EngineConfig = {

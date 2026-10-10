@@ -155,7 +155,7 @@ export async function handle(req: Request, opts: HandlerOptions = {}): Promise<R
           const tokenHash = createHash('sha256').update(token).digest('hex');
           const p = await runQuery(newRoot(null), { component: '', udfPath: 'mcpOAuth:authenticate' }, { tokenHash, resource: mcpResource() });
           // A connection approved as an agent speaks as that agent, with the key made for it.
-          if (p?.agent) return { kind: 'agent' as const, tokenHash: p.agent.tokenHash, agent: p.agent.name, scope: 'write' as const };
+          if (p?.agent) return { kind: 'agent' as const, tokenHash: p.agent.tokenHash, agent: p.agent.name, scope: 'write' as const, grantTokenHash: tokenHash };
           if (p) return { grantId: p.grantId, memberId: p.memberId, workspaceId: p.workspaceId, scope: p.scope, tokenHash };
           // Not an OAuth token: an agent key works too, so a bot with no browser can connect.
           const key = await runQuery(newRoot(null), { component: '', udfPath: 'keys:agentKey' }, { tokenHash });
@@ -174,9 +174,9 @@ export async function handle(req: Request, opts: HandlerOptions = {}): Promise<R
             // The agent API decides everything an agent may do, with its own limits.
             const dispatch = async (name: string, a: Record<string, unknown>) => {
               const root = newRoot(null);
-              root.credential = { tokenHash: p.tokenHash, agent: p.agent };
+              root.credential = { tokenHash: p.tokenHash, agent: p.agent, ...(p.grantTokenHash ? { grant: p.grantTokenHash } : {}) };
               try {
-                const reply = await runAction(root, { component: '', udfPath: 'agentDispatch:dispatch' }, { tokenHash: p.tokenHash, agent: p.agent, action: name, args: a });
+                const reply = await runAction(root, { component: '', udfPath: 'agentDispatch:dispatch' }, { tokenHash: p.tokenHash, agent: p.agent, action: name, args: a, ...(p.grantTokenHash ? { grantTokenHash: p.grantTokenHash } : {}) });
                 if ('error' in reply) throw new Error(reply.error.message);
                 return reply.result;
               } finally { later.push(...root.background); }
