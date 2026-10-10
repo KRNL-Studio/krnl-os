@@ -4,6 +4,7 @@ import type { Id } from './_generated/dataModel';
 import { setup, signIn } from '../tests/setup';
 import { ALL_EDIT } from './lib/access';
 import { updateMetadataFor, type SearchHit } from './knowledge';
+import { richText } from './lib/knowledge';
 import { sha256 } from './keys';
 
 afterEach(() => vi.unstubAllEnvs());
@@ -1081,4 +1082,13 @@ test('a page cannot be filed under a database page, and a page left under a remo
   expect(
     (await owner.query(api.knowledge.search, { workspaceId: ws, workspace: true, q: 'left', paginationOpts: { numItems: 10, cursor: null } })).isDone,
   ).toBe(true);
+});
+
+test('formatting inside a word does not split it: its runs read as one word, and blocks stay apart', () => {
+  const text = richText([
+    { id: 'a', type: 'paragraph', content: [{ type: 'text', text: 'download', styles: {} }] },
+    { id: 'b', type: 'paragraph', content: [{ type: 'text', text: 'down', styles: { bold: true } }, { type: 'text', text: 'load', styles: {} }] },
+    { id: 'c', type: 'table', content: { type: 'tableContent', rows: [{ cells: [[{ type: 'text', text: 'Up', styles: {} }], [{ type: 'text', text: 'load', styles: {} }]] }] } },
+  ]);
+  expect(text.split('\n')).toEqual(['download', 'download', 'Up', 'load']);
 });

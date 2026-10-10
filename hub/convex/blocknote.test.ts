@@ -173,3 +173,38 @@ test('a plain table reads as a Markdown table, and a styled one keeps the lossle
   expect(styled).toContain('```atlas-block');
   expect(documentBlocks(blocksNode(markdownToBlocks(styled) as never))).toEqual(blocks);
 });
+
+test('reference-style images and links resolve against their definitions', () => {
+  const blocks = markdownToBlocks(
+    '![Plan][img]\n\nSee [Atlas][a] for more.\n\n[img]: https://example.com/plan.png\n[a]: https://atlas.example/start',
+  );
+  expect(blocks[0]).toEqual({ type: 'image', props: { url: 'https://example.com/plan.png', caption: 'Plan' } });
+  expect(blocks[1]).toMatchObject({
+    type: 'paragraph',
+    content: [
+      { type: 'text', text: 'See ' },
+      { type: 'link', href: 'https://atlas.example/start', content: [{ type: 'text', text: 'Atlas' }] },
+      { type: 'text', text: ' for more.' },
+    ],
+  });
+  // A reference with no definition is literal text, as CommonMark has it.
+  expect(JSON.stringify(markdownToBlocks('[Missing][nope]'))).toContain('Missing');
+});
+
+test('nested numbered lists export under their markers and read back with the same nesting', () => {
+  const source = '1. Parent\n   1. Nested\n      - Deep\n2. Second\n';
+  const once = markdownToBlocks(source);
+  const exported = blocksToMarkdown(once as never);
+  expect(exported).toContain('   1. Nested');
+  expect(exported).toContain('      - Deep');
+  expect(markdownToBlocks(exported)).toEqual(once);
+  expect(once).toHaveLength(2);
+  expect(once[0].children?.[0]?.children?.[0]).toMatchObject({ type: 'bulletListItem' });
+});
+
+test('a numbered item past nine keeps its children under the wider marker', () => {
+  const source = '9. Nine\n10. Ten\n    - Under ten\n';
+  const once = markdownToBlocks(source);
+  const exported = blocksToMarkdown(once as never);
+  expect(markdownToBlocks(exported)).toEqual(once);
+});
