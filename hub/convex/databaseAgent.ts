@@ -438,6 +438,10 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
       }
     : await queryFor(ctx, me, database._id, request!);
   if (ids && page.rows.length !== ids.length) fail('not_found', 'A row is unavailable in this database');
+  // Later pages are found by sort position. An update that moves rows along the sort would make the
+  // next page revisit or skip rows, so a multi-page selection cannot change its own sort property.
+  if (request && page.cursor !== null && Object.keys(common ?? {}).some((id) => request.sorts?.some((s) => s.propertyId === id)))
+    fail('bad_request', 'This update changes the sort of more rows than one page holds. Sort by another property or update fewer rows.');
   const batchId = a.batch_id === undefined ? crypto.randomUUID() : text(a.batch_id, 'Batch ID');
   if (a.dry_run === true || page.rows.length > 50) {
     const expiresAt = Date.now() + 15 * 60_000;
