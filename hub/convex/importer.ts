@@ -4,6 +4,7 @@ import type { MutationCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { fail } from './lib/access';
 import { pickColor, projectKey } from './lib/colors';
+import { noteReply } from './lib/threads';
 import { defaultChannel } from './runs';
 
 /*
@@ -167,7 +168,7 @@ export const workspaceLog = internalMutation({
       });
       if (parentId) {
         const root = (await ctx.db.get('messages', parentId))!;
-        await ctx.db.patch('messages', parentId, { replyCount: (root.replyCount ?? 0) + 1, lastReplyAt: m.created });
+        await noteReply(ctx, root, { authorId: author._id, at: m.created });
       }
       idFor.set(m.id, id);
       messages++;

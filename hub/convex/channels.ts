@@ -1,7 +1,8 @@
 import { v } from 'convex/values';
-import { mutation } from './_generated/server';
+import { internalMutation, mutation } from './_generated/server';
 import type { MutationCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
+import { internal } from './_generated/api';
 import { access, assertCanAt, fail, isAdmin, requireMember } from './lib/access';
 import { visibleFolder } from './folders';
 
@@ -68,7 +69,18 @@ export const update = mutation({
   },
 });
 
-/** Delete a channel and everything said in it. Admins only; general stays. */
+/** Messages deleted per transaction: a channel can hold far more than one transaction may write. */
+const CLEAR_BATCH = 500;
+
+/** Delete the next batch of a channel's messages. True when the channel has none left. */
+async function clearBatch(ctx: MutationCtx, channelId: Id<'channels'>) {
+  const batch = await ctx.db.query('messages').withIndex('by_channelId_and_parentId', (q) => q.eq('channelId', channelId)).take(CLEAR_BATCH);
+  for (const m of batch) await ctx.db.delete('messages', m._id);
+  return batch.length < CLEAR_BATCH;
+}
+
+/** Delete a channel and everything said in it. Admins only; general stays. A large channel is
+ *  emptied in batches, each committed as it goes, and the channel goes once it is empty. */
 export const remove = mutation({
   args: { channelId: v.id('channels') },
   returns: v.null(),
@@ -79,10 +91,20 @@ export const remove = mutation({
     if (!isAdmin(me)) fail('forbidden', 'Only an owner or admin can delete channels');
     await assertCanAt(ctx, me, c, 'chat', 'view', 'channel');
     if (c.name === 'general') fail('bad_request', 'Every room keeps its general channel');
-    const batch = await ctx.db.query('messages').withIndex('by_channelId_and_parentId', (q) => q.eq('channelId', channelId)).take(500);
-    for (const m of batch) await ctx.db.delete('messages', m._id);
-    if (batch.length === 500) fail('bad_request', 'This channel is large; delete it again to finish');
-    await ctx.db.delete('channels', channelId);
+    if (await clearBatch(ctx, channelId)) await ctx.db.delete('channels', channelId);
+    else await ctx.scheduler.runAfter(0, internal.channels.finishRemoval, { channelId });
+    return null;
+  },
+});
+
+/** Keeps emptying a channel that `remove` started, batch by batch, then deletes the channel. */
+export const finishRemoval = internalMutation({
+  args: { channelId: v.id('channels') },
+  returns: v.null(),
+  handler: async (ctx, { channelId }) => {
+    if (!(await ctx.db.get('channels', channelId))) return null;
+    if (await clearBatch(ctx, channelId)) await ctx.db.delete('channels', channelId);
+    else await ctx.scheduler.runAfter(0, internal.channels.finishRemoval, { channelId });
     return null;
   },
 });
