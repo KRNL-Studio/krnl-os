@@ -62,6 +62,15 @@ test('a claude.ai export zip becomes the messages the CLI would send, with secre
   expect(rows[1].title).toBe('question 1'); // untitled: the first thing said
 });
 
+test('an export cut short is refused, not imported without its last conversation', async () => {
+  const whole = claudeExport(2);
+  const cut = whole.slice(0, whole.length - 40); // ends inside the second conversation
+  await expect(all(new File([cut], 'conversations.json'))).rejects.toThrow(/incomplete/);
+  await expect(all(zipOf({ 'conversations.json': cut }))).rejects.toThrow(/incomplete/);
+  await expect(all(new File([whole + ' junk'], 'conversations.json'))).rejects.toThrow(/content after it/);
+  expect(await all(new File([whole], 'conversations.json'))).toHaveLength(2);
+});
+
 test('a conversation title is redacted like its messages, and the redaction is counted', async () => {
   const titled = JSON.stringify([{ ...JSON.parse(gptExport())[0], title: 'API_KEY=SecretTitle123 launch plan' }]);
   const [row] = await all(new File([titled], 'conversations.json'));
