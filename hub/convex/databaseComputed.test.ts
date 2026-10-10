@@ -464,3 +464,61 @@ test('a text-result formula supports contains filters, as its result type does',
   expect(page.total).toBe(1);
   expect(page.rows[0].values.greeting).toBe('hello');
 });
+test('a rollup of a rollup across two relation hops returns the same totals as direct reads', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Hops');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Hops' });
+  const parts = await owner.mutation(api.databases.create, { workspaceId, name: 'Parts' });
+  await owner.mutation(api.databases.properties, {
+    databaseId: parts,
+    properties: [
+      { id: 'title', name: 'Name', type: 'title' },
+      { id: 'amount', name: 'Amount', type: 'number' },
+    ],
+  });
+  await owner.mutation(api.databases.rowsAdd, {
+    databaseId: parts,
+    rows: [{ title: 'P1', amount: 1 }, { title: 'P2', amount: 2 }, { title: 'P3', amount: 3 }],
+  });
+  const orders = await owner.mutation(api.databases.create, { workspaceId, name: 'Orders' });
+  await owner.mutation(api.databases.properties, {
+    databaseId: orders,
+    properties: [
+      { id: 'title', name: 'Name', type: 'title' },
+      { id: 'parts', name: 'Parts', type: 'relation', settings: { relation: { databaseId: parts } } },
+      {
+        id: 'partsTotal',
+        name: 'Parts total',
+        type: 'rollup',
+        settings: { rollup: { relationId: 'parts', propertyId: 'amount', operation: 'sum' } },
+      },
+    ],
+  });
+  await owner.mutation(api.databases.rowsAdd, {
+    databaseId: orders,
+    rows: [
+      { title: 'O1', parts: ['P1', 'P2'] },
+      { title: 'O2', parts: ['P2', 'P3'] },
+    ],
+  });
+  const customers = await owner.mutation(api.databases.create, { workspaceId, name: 'Customers' });
+  await owner.mutation(api.databases.properties, {
+    databaseId: customers,
+    properties: [
+      { id: 'title', name: 'Name', type: 'title' },
+      { id: 'orders', name: 'Orders', type: 'relation', settings: { relation: { databaseId: orders } } },
+      {
+        id: 'total',
+        name: 'Total',
+        type: 'rollup',
+        settings: { rollup: { relationId: 'orders', propertyId: 'partsTotal', operation: 'sum' } },
+      },
+    ],
+  });
+  const customer = await owner.mutation(api.databases.rowsAdd, {
+    databaseId: customers,
+    rows: [{ title: 'Acme', orders: ['O1', 'O2'] }],
+  });
+  const row = await owner.query(api.databases.row, { databaseId: customers, rowId: customer.ids[0] });
+  expect(row!.values.total).toBe(8);
+});
