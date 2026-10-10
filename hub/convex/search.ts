@@ -52,7 +52,7 @@ export const all = query({
       ...(await ctx.db.query('docs').withSearchIndex('search_markdown', (s) => s.search('markdown', text).eq('workspaceId', workspaceId)).take(10)),
     ];
     for (const d of docs) {
-      if (seen.has(d._id) || d.databaseRowId || d.archived || !atLeast((await perms(await ac.docPlace(d))).docs, 'view')) continue;
+      if (seen.has(d._id) || d.databaseRowId || d.archived || !atLeast((await perms(await ac.listPlace(d))).docs, 'view')) continue;
       seen.add(d._id);
       out.push({ kind: 'doc', id: d._id, title: d.title, sub: d.projectId ? (await project(d.projectId)).name : 'Doc', projectId: d.projectId });
     }

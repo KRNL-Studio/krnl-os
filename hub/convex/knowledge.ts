@@ -201,7 +201,7 @@ export async function pageFor(ctx: Ctx, me: Doc<'members'>, args: PageArgs) {
       (args.tag && !doc.tags?.includes(args.tag))
     )
       return null;
-    const place = await ac.docPlace(doc, known);
+    const place = await ac.listPlace(doc, known);
     if (args.folderId !== undefined && place.folderId !== (args.folderId ?? undefined)) return null;
     if (args.folderIds && (!place.folderId || !args.folderIds.includes(place.folderId))) return null;
     if (!atLeast((await ac.at(place)).docs, 'view')) return null;
@@ -372,7 +372,7 @@ async function describe(ctx: Ctx, ac: Access, type: SearchType, row: unknown): P
   let channel: Doc<'channels'> | null = null;
   if (type === 'doc') {
     if (data.archived) return null;
-    place = await ac.docPlace(data);
+    place = await ac.listPlace(data);
     feature = 'docs';
   } else if (type === 'message') {
     const cache = channelCache.get(ac) ?? new Map<string, Promise<Doc<'channels'> | null>>();

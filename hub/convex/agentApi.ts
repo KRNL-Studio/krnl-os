@@ -1040,7 +1040,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const out = [];
     for (const d of rows) {
       if (d.archived) continue;
-      const { folderId } = await ac.docPlace(d, byId);
+      const { folderId } = await ac.listPlace(d, byId);
       if (!(await ac.open(folderId)) || (want && folderId !== want._id)) continue;
       out.push({ id: d._id, title: d.title, ...(folderId ? { folder: folderPath(folders, folderId) } : {}), updated: new Date(d.updatedAt).toISOString(), words: d.markdown.split(/\s+/).filter(Boolean).length });
     }

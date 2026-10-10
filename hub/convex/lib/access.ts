@@ -470,13 +470,11 @@ export function access(ctx: Ctx, m: Doc<'members'>) {
         if (!parent) return { projectId: doc.projectId, folderId: UNRESOLVED };
         top = parent;
       }
-      // A page under a removed or archived database page cannot be placed: it is restricted, as an
-      // unresolved top page is, so lists skip it and only an owner or admin can reach it to repair it.
       if (top.databaseTemplateId) {
         const template = await ctx.db.get('databaseTemplates', top.databaseTemplateId);
         const database = template ? await ctx.db.get('databases', template.databaseId) : null;
         if (!template || template.pageId !== top._id || !database || database.archived || database.workspaceId !== doc.workspaceId)
-          return { projectId: doc.projectId, folderId: UNRESOLVED };
+          fail('not_found', 'No such template page');
         return { projectId: database.projectId, folderId: database.folderId };
       }
       if (top.databaseRowId) {
@@ -490,10 +488,19 @@ export function access(ctx: Ctx, m: Doc<'members'>) {
           database.archived ||
           database.workspaceId !== doc.workspaceId
         )
-          return { projectId: doc.projectId, folderId: UNRESOLVED };
+          fail('not_found', 'No such row page');
         return { projectId: database.projectId, folderId: database.folderId };
       }
       return { projectId: doc.projectId, folderId: top.folderId };
+    },
+    /** docPlace for a list: a page that cannot be placed (its database page is gone) is restricted,
+     *  so the list skips it, while a direct read still fails with not_found. */
+    listPlace: async (doc: Doc<'docs'>, known?: Map<string, Doc<'docs'>>): Promise<Place> => {
+      try {
+        return await a.docPlace(doc, known);
+      } catch {
+        return { projectId: doc.projectId, folderId: UNRESOLVED };
+      }
     },
     /** Whether an inbox item still points at something this member can see. */
     seesNotice: async (n: Doc<'notifications'>) => {

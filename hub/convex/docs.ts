@@ -55,7 +55,7 @@ export const list = query({
     const out = [];
     for (const d of rows) {
       if (d.databaseRowId || d.databaseTemplateId || !!d.archived !== !!archived) continue;
-      const place = await ac.docPlace(d, byId);
+      const place = await ac.listPlace(d, byId);
       if (!(await ac.open(place.folderId))) continue;
       const folderId = place.folderId === UNRESOLVED ? undefined : place.folderId;
       if (!names.has(d.updatedBy)) names.set(d.updatedBy, await ctx.db.get('members', d.updatedBy));
