@@ -1,5 +1,192 @@
+/*
+ * The page body. One reading measure (the page column, 720px), prose at 17/26, and every
+ * colour from the tokens in index.css, so links, code, quotes and tables follow light and dark.
+ * The page title is the largest type on the page; in-body headings step down from it.
+ */
+.document-editor {
+  --doc-measure: 720px;
+  --doc-text: var(--ink-800);
+  --doc-muted: var(--ink-600);
+  --doc-rule: var(--border);
+}
+
 .document-editor .bn-container {
+  font-family: var(--doc-font, var(--font-sans));
+  color: var(--doc-text);
+}
+
+/* Prose: 17/26. BlockNote's own paragraph padding stays; the rhythm comes from the blocks. */
+.document-editor .bn-editor {
+  font-size: var(--text-lg);
+  line-height: 1.625rem;
+  color: var(--doc-text);
+}
+.document-editor .bn-block-content {
+  line-height: inherit;
+}
+.document-editor [data-content-type='paragraph'] > .bn-inline-content,
+.document-editor [data-content-type='bulletListItem'] > .bn-inline-content,
+.document-editor [data-content-type='numberedListItem'] > .bn-inline-content,
+.document-editor [data-content-type='checkListItem'] > .bn-inline-content {
+  font-size: inherit;
+}
+
+/* Headings sit below the page title: H1 28px, H2 22px, H3 18px. */
+.document-editor .bn-container [data-content-type='heading'] {
+  font-family: var(--doc-heading-font, var(--font-display));
+  letter-spacing: var(--doc-heading-tracking, -0.02em);
+  line-height: 1.2;
+  color: var(--foreground);
+}
+.document-editor [data-content-type='heading'][data-level='1'] {
+  --level: 1.65em;
+  font-weight: 700;
+  padding-top: 1.75rem;
+  padding-bottom: 0.25rem;
+}
+.document-editor [data-content-type='heading'][data-level='2'] {
+  --level: 1.3em;
+  font-weight: 650;
+  padding-top: 1.5rem;
+  padding-bottom: 0.125rem;
+}
+.document-editor [data-content-type='heading'][data-level='3'] {
+  --level: 1.05em;
+  font-weight: 600;
   font-family: var(--font-sans);
+  letter-spacing: -0.01em;
+  padding-top: 1rem;
+}
+.document-editor [data-content-type='heading'][data-level='4'],
+.document-editor [data-content-type='heading'][data-level='5'],
+.document-editor [data-content-type='heading'][data-level='6'] {
+  --level: 1em;
+  font-weight: 600;
+  font-family: var(--font-sans);
+  letter-spacing: 0;
+  padding-top: 0.75rem;
+}
+
+/* Links are the accent, underlined in a soft tint, never the browser blue. */
+.document-editor .bn-container a,
+.document-editor .bn-editor a {
+  color: var(--primary);
+  text-decoration: underline;
+  text-decoration-color: color-mix(in oklch, var(--primary) 38%, transparent);
+  text-decoration-thickness: 1px;
+  text-underline-offset: 0.2em;
+  border-radius: 2px;
+}
+.document-editor .bn-container a:hover,
+.document-editor .bn-editor a:hover {
+  color: var(--accent-ink);
+  text-decoration-color: currentColor;
+}
+.document-editor .bn-container a:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}
+
+/* Inline code. */
+.document-editor .bn-container code {
+  font-family: var(--font-mono);
+  font-size: 0.875em;
+  background: var(--muted);
+  border-radius: 4px;
+  padding: 0.1em 0.35em;
+}
+
+/* Code blocks: a quiet tinted panel with the mono face, not BlockNote's dark slab. */
+.document-editor .bn-block-content[data-content-type='codeBlock'] {
+  background: var(--ink-50);
+  color: var(--ink-800);
+  border-radius: 10px;
+  box-shadow: inset 0 0 0 1px var(--doc-rule);
+  margin-block: 0.25rem;
+}
+.document-editor .bn-block-content[data-content-type='codeBlock'] > pre {
+  font-family: var(--font-mono);
+  font-size: 0.8125rem;
+  line-height: 1.25rem;
+  padding: 14px 16px;
+}
+.document-editor .bn-block-content[data-content-type='codeBlock'] > div > select {
+  color: var(--ink-600);
+}
+
+/* Callouts (BlockNote's quote block) are tinted notes, not a grey rule beside the text. */
+.document-editor [data-content-type='quote'] blockquote {
+  color: var(--accent-foreground);
+  background: var(--accent);
+  border-left: 0;
+  border-radius: 10px;
+  box-shadow: inset 0 0 0 1px color-mix(in oklch, var(--primary) 16%, transparent);
+  margin: 0.25rem 0;
+  padding: 0.875rem 1rem;
+  font-size: 0.9375rem;
+  line-height: 1.375rem;
+}
+
+/* Dividers. */
+.document-editor [data-content-type='divider'] hr {
+  border-color: var(--doc-rule);
+}
+
+/* Lists: a little more air between items, and markers in the muted ink. */
+.document-editor .bn-block-content[data-content-type='bulletListItem'],
+.document-editor .bn-block-content[data-content-type='numberedListItem'] {
+  padding-block: 0.125rem;
+}
+
+/* Tables: hairline grid, a tinted header row, and tokens for every edge. */
+.document-editor [data-content-type='table'] table {
+  border-collapse: separate;
+  border-spacing: 0;
+  font-size: 0.9375rem;
+  line-height: 1.375rem;
+}
+.document-editor [data-content-type='table'] td,
+.document-editor [data-content-type='table'] th {
+  border: 1px solid var(--doc-rule);
+  background: var(--background);
+  color: var(--doc-text);
+  padding: 0.5rem 0.75rem;
+  text-align: start;
+  vertical-align: top;
+  /* A column is never narrower than this, so words wrap between words and never inside one. */
+  min-width: 8.5rem;
+  overflow-wrap: normal;
+  word-break: normal;
+}
+.document-editor [data-content-type='table'] th {
+  background: var(--muted);
+  color: var(--doc-muted);
+  font-family: var(--font-sans);
+  font-size: 0.8125rem;
+  font-weight: 500;
+}
+/* A wide table scrolls sideways in its own box, so the page itself never does. */
+.document-editor [data-content-type='table'] .tableWrapper {
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
+  border-radius: 10px;
+}
+.document-editor [data-content-type='table'] table {
+  width: max-content;
+  min-width: 100%;
+}
+
+/* A block's drag handle and placeholder use the muted ink. */
+.document-editor .bn-container [data-placeholder]::before,
+.document-editor .bn-container .bn-inline-content[data-placeholder]::before {
+  color: var(--ink-400);
+}
+
+/* Scrolled-to headings clear the sticky page header. */
+.document-editor [data-id] {
+  scroll-margin-top: 4.5rem;
 }
 
 @media (max-width: 639px) {
@@ -10,5 +197,15 @@
 
   .document-editor .tableWrapper::before {
     content: none;
+  }
+
+  /* More table to the right: the edge fades out to say so (BlockNoteRender sets data-more). */
+  .document-editor [data-content-type='table'] .tableWrapper[data-more='true'] {
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 2.5rem), transparent);
+    mask-image: linear-gradient(to right, #000 calc(100% - 2.5rem), transparent);
+  }
+
+  .document-editor [data-content-type='heading'][data-level='1'] {
+    --level: 1.5em;
   }
 }

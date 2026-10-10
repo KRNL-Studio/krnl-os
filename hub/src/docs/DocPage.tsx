@@ -1,16 +1,26 @@
-import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { useAction, useConvex, useMutation, useQuery } from 'convex/react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router';
+import {
+  Archive,
+  Copy,
+  Download,
+  History,
+  ListTree,
+  MoreHorizontal,
+  PanelRight,
+  Pencil,
+  Send,
+  Settings2,
+} from 'lucide-react';
 import { formatDistanceToNowStrict } from 'date-fns';
-import { Archive, Copy, Download, MoreHorizontal } from 'lucide-react';
 import { toast } from 'sonner';
 import '@blocknote/shadcn/style.css';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { DocumentDetails } from '@/knowledge/DocumentDetails';
 import { downloadFile } from '@/knowledge/templates';
-import { templates } from '@/knowledge/templates';
-import { documentUrl } from '@/knowledge/document';
+
 import { Button } from '@/components/ui/button';
 import { TitleField } from '@/components/TitleField';
 import {
@@ -27,8 +37,10 @@ import {
 import { Empty, PageHeader } from '@/shell/PageHeader';
 import { homeCrumb } from '@/shell/crumbs';
 import { useProject, useWorkspace } from '@/shell/workspace';
+import { useIsMobile } from '@/hooks/use-mobile';
 import { errorText } from '@/lib/errors';
-import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription, SheetTrigger } from '@/components/ui/sheet';
+import type { Crumb } from '@/components/ui/breadcrumb';
+import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
 import {
   Dialog,
   DialogContent,
@@ -37,8 +49,29 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
+import { DocProperties } from './DocProperties';
+import { normalizeTitle, serverTitleChange } from './saveState';
+import { DocContextRail, DocToc, type RailTab } from './DocContextRail';
+import type { DocEditorHandle, OutlineItem } from './DocEditor';
 
 const Editor = lazy(() => import('./DocEditor').then((m) => ({ default: m.DocEditor })));
+
+const PANEL_KEY = 'atlas.docPanel';
+/** The page panel's last state on this device. Storage can be blocked, so every access is guarded. */
+function readPanel() {
+  try {
+    return globalThis.localStorage?.getItem(PANEL_KEY) === 'open';
+  } catch {
+    return false;
+  }
+}
+function writePanel(open: boolean) {
+  try {
+    globalThis.localStorage?.setItem(PANEL_KEY, open ? 'open' : 'closed');
+  } catch {
+    /* Private windows and blocked storage: the panel just starts closed next time. */
+  }
+}
 
 export function DocPage() {
   const { docId } = useParams();
@@ -53,27 +86,72 @@ function DocumentPage() {
   const backend = useConvex();
   // The editor asks for the page's content only once its code has loaded; ask now, in parallel.
   useEffect(() => {
-    const prefetch = (backend as unknown as { prefetch?: (ref: unknown, args: unknown) => void }).prefetch?.bind(backend);
+    const prefetch = (backend as unknown as { prefetch?: (ref: unknown, args: unknown) => void }).prefetch?.bind(
+      backend,
+    );
     prefetch?.(api.prosemirror.getSnapshot, { id: docId });
     prefetch?.(api.prosemirror.latestVersion, { id: docId });
   }, [backend, docId]);
   const parent = useQuery(api.docs.get, data?.doc.parentId ? { docId: data.doc.parentId } : 'skip');
+  const grandparent = useQuery(api.docs.get, parent?.doc.parentId ? { docId: parent.doc.parentId } : 'skip');
+  const members = useQuery(api.members.list, { workspaceId: w.workspace._id });
   const update = useMutation(api.docs.update);
+  const metadata = useMutation(api.knowledge.updateMetadata);
   const exportPage = useAction(api.knowledge.exportPage);
+  const mobile = useIsMobile();
   const [busy, setBusy] = useState(false);
-  const [detailsOpen, setDetailsOpen] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
   const [jsonOpen, setJsonOpen] = useState(false);
+  const [archiveOpen, setArchiveOpen] = useState(false);
+  const [archiveError, setArchiveError] = useState('');
   const [editorGeneration, setEditorGeneration] = useState(0);
+  const [outline, setOutline] = useState<OutlineItem[]>([]);
+  const [panelOpen, setPanelOpen] = useState(readPanel);
+  const [sheetOpen, setSheetOpen] = useState(false);
+  const [railTab, setRailTab] = useState<RailTab>('outline');
+  const editorHandle = useRef<DocEditorHandle | null>(null);
+  const setHandle = useCallback((handle: DocEditorHandle | null) => {
+    editorHandle.current = handle;
+  }, []);
   const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
   const isNew = useRef(!!params.get('new')); // read once: the flag is dropped from the URL below
-  const [title, setTitle] = useState('');
-  const titleRef = useRef<HTMLTextAreaElement>(null);
   const back = `/w/${w.workspace._id}${projectId ? `/p/${projectId}` : ''}/docs`;
 
+  // The title. What the field shows is the local draft; `known` is the last title the server
+  // gave us. A change from elsewhere replaces the draft only while the draft is clean.
+  const [title, setTitle] = useState('');
+  const titleValue = useRef('');
+  const known = useRef<string | undefined>(undefined);
+  const [remoteTitle, setRemoteTitle] = useState<string | null>(null);
+  const titleRef = useRef<HTMLTextAreaElement>(null);
+  const setTitleText = (value: string) => {
+    titleValue.current = value;
+    setTitle(value);
+  };
+  const serverTitle = data?.doc.title;
   useEffect(() => {
-    if (data) setTitle(data.doc.title === 'Untitled' && isNew.current ? '' : data.doc.title);
-  }, [data?.doc._id, data?.doc.title]); // eslint-disable-line react-hooks/exhaustive-deps
+    if (serverTitle === undefined) return;
+    const previous = known.current;
+    known.current = serverTitle;
+    if (previous === undefined) {
+      setTitleText(serverTitle === 'Untitled' && isNew.current ? '' : serverTitle);
+      return;
+    }
+    switch (serverTitleChange(titleValue.current, previous, serverTitle)) {
+      case 'same':
+        return;
+      case 'echo':
+        setRemoteTitle(null);
+        return;
+      case 'take':
+        setTitleText(serverTitle);
+        setRemoteTitle(null);
+        return;
+      case 'offer':
+        setRemoteTitle(serverTitle);
+    }
+  }, [serverTitle]);
 
   // A new doc opens with the caret in its title, once the doc has loaded.
   const loaded = !!data;
@@ -146,8 +224,9 @@ function DocumentPage() {
     );
   }
   const saveTitle = () => {
-    const t = title.trim() || 'Untitled';
-    if (t !== doc.title) void update({ docId: doc._id, title: t }).catch((e) => toast.error(errorText(e)));
+    const next = normalizeTitle(titleValue.current);
+    if (known.current !== undefined && next !== known.current)
+      void update({ docId: doc._id, title: next }).catch((e) => toast.error(errorText(e)));
   };
   const exportMarkdown = async (copy: boolean) => {
     setBusy(true);
@@ -163,29 +242,113 @@ function DocumentPage() {
       setBusy(false);
     }
   };
+  // Archiving waits for the editor to acknowledge every local edit, so none is lost with the page.
+  const archive = async () => {
+    setBusy(true);
+    setArchiveError('');
+    try {
+      await editorHandle.current?.flush();
+      await update({ docId: doc._id, archived: true });
+      toast.success('Page archived');
+      navigate(back);
+    } catch (error) {
+      setArchiveError(errorText(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+  // Review is requested by moving a draft to in review. The details version stops a stale save.
+  const requestReview = async () => {
+    setBusy(true);
+    try {
+      await metadata({
+        docId: doc._id,
+        status: 'in_review',
+        expectedRevision: doc.revision ?? 0,
+        expectedMetadataVersion: doc.metadataVersion ?? 0,
+      });
+      toast.success('Review requested');
+    } catch (error) {
+      toast.error(errorText(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+  // The phone's bottom bar opens the page panel on a given tab.
+  const openRail = (tab: RailTab) => {
+    setRailTab(tab);
+    setSheetOpen(true);
+  };
+  const togglePanel = () => {
+    if (mobile) {
+      setSheetOpen((open) => !open);
+      return;
+    }
+    const next = !panelOpen;
+    setPanelOpen(next);
+    writePanel(next);
+  };
+  const jump = (blockId: string) => editorHandle.current?.jump(blockId);
+  const restored = () => setEditorGeneration((generation) => generation + 1);
+
+  // Project › Knowledge › Folder › Parent › Page. A nested page's folder is its top page's.
+  const folderId = doc.folderId ?? parent?.doc.folderId ?? grandparent?.doc.folderId;
+  const folder = folderId ? w.folders.find((f) => f._id === folderId) : undefined;
+  const ownerName = members?.find((m) => m.member._id === doc.createdBy)?.member.name;
+  const editorName = members?.find((m) => m.member._id === doc.updatedBy)?.member.name;
+  // The title is the heading below the crumb, so the trail stops at the folder. On a phone the
+  // trail shows only the folder, with a back arrow to Knowledge.
+  const trail: Crumb[] = [
+    homeCrumb(w, entry?.project._id),
+    { label: 'Knowledge', to: back },
+    ...(folder ? [{ label: folder.name, to: back }] : []),
+  ];
+  const panel = (
+    <DocContextRail
+      doc={doc}
+      canEdit={canEdit}
+      outline={outline}
+      tab={railTab}
+      onTabChange={setRailTab}
+      onJump={jump}
+      onRestored={restored}
+      onClose={mobile ? () => setSheetOpen(false) : togglePanel}
+    />
+  );
+  const requestable = canEdit && (doc.status ?? 'draft') === 'draft';
 
   return (
     <div className="flex min-h-full flex-col">
-      <PageHeader headless trail={[homeCrumb(w, entry?.project._id), { label: 'Knowledge', to: back }]}>
-        <span className="hidden text-xs text-muted-foreground sm:inline">
+      <PageHeader headless trail={trail}>
+        <span className="hidden min-w-0 truncate text-xs text-muted-foreground md:inline">
           Edited {formatDistanceToNowStrict(doc.updatedAt, { addSuffix: true })}
+          {editorName ? ` by ${editorName}` : ''}
         </span>
-        <Sheet open={detailsOpen} onOpenChange={setDetailsOpen}>
-          <SheetTrigger render={<Button size="sm" variant="ghost" className="max-sm:h-11" />}>Details</SheetTrigger>
-          <SheetContent className="w-full! max-w-md! gap-0 overflow-y-auto max-sm:[&_[data-slot=sheet-close]]:size-11">
-            <SheetHeader className="border-b px-5 py-4 pr-12">
-              <SheetTitle>Document details</SheetTitle>
-              <SheetDescription className="truncate">{doc.title}</SheetDescription>
-            </SheetHeader>
-            <div className="px-5 py-5">
-              <DocumentDetails
-                doc={doc}
-                canEdit={canEdit}
-                onRestored={() => setEditorGeneration((generation) => generation + 1)}
-              />
-            </div>
-          </SheetContent>
-        </Sheet>
+        {requestable && (
+          <Button size="sm" className="hidden sm:inline-flex" disabled={busy} onClick={() => void requestReview()}>
+            <Send />
+            Request review
+          </Button>
+        )}
+        <Button
+          variant="ghost"
+          size="sm"
+          aria-pressed={mobile ? sheetOpen : panelOpen}
+          onClick={togglePanel}
+          className="max-sm:h-11"
+        >
+          <PanelRight />
+          <span className="max-sm:sr-only">Panel</span>
+        </Button>
+        <Button
+          variant="ghost"
+          size="icon-sm"
+          aria-label="Page settings"
+          onClick={() => setSettingsOpen(true)}
+          className="max-sm:size-11"
+        >
+          <Settings2 />
+        </Button>
         <DropdownMenu>
           <DropdownMenuTrigger
             render={<Button variant="ghost" size="icon-sm" aria-label="Doc actions" className="max-sm:size-11" />}
@@ -217,6 +380,14 @@ function DocumentPage() {
               </DropdownMenuRadioGroup>
             </DropdownMenuGroup>
             <DropdownMenuSeparator />
+            {requestable && (
+              <>
+                <DropdownMenuItem className="sm:hidden" disabled={busy} onClick={() => void requestReview()}>
+                  <Send /> Request review
+                </DropdownMenuItem>
+                <DropdownMenuSeparator />
+              </>
+            )}
             <DropdownMenuItem disabled={busy} onClick={() => void exportMarkdown(true)}>
               <Copy /> Copy as Markdown
             </DropdownMenuItem>
@@ -232,80 +403,169 @@ function DocumentPage() {
                 <DropdownMenuItem
                   variant="destructive"
                   disabled={busy}
-                  onClick={async () => {
-                    setBusy(true);
-                    try {
-                      await update({ docId: doc._id, archived: true });
-                      toast.success('Doc archived');
-                      navigate(back);
-                    } catch (error) {
-                      toast.error(errorText(error));
-                    } finally {
-                      setBusy(false);
-                    }
+                  onClick={() => {
+                    setArchiveError('');
+                    setArchiveOpen(true);
                   }}
                 >
-                  <Archive /> Archive
+                  <Archive /> Archive page
                 </DropdownMenuItem>
               </>
             )}
           </DropdownMenuContent>
         </DropdownMenu>
       </PageHeader>
-      <main
-        data-doc-font={doc.font ?? 'default'}
-        className="mx-auto w-full min-w-0 max-w-3xl flex-1 px-2 py-6 sm:px-6 sm:py-10"
-      >
-        {parent && (
-          <Link
-            to={documentUrl(parent.doc)}
-            className="mb-3 hidden break-words px-[54px] text-xs text-muted-foreground hover:text-foreground sm:block"
+      <div className="flex min-w-0 flex-1 items-start">
+        <main data-doc-font={doc.font ?? 'default'} className="min-w-0 flex-1 pt-6 pb-24 sm:pt-12">
+          <article className="mx-auto w-full max-w-[828px] min-w-0">
+            <label htmlFor="doc-title" className="sr-only">
+              Title
+            </label>
+            <TitleField
+              key={doc.font ?? 'default'}
+              id="doc-title"
+              ref={titleRef}
+              value={title}
+              readOnly={!canEdit}
+              placeholder="Untitled"
+              onChange={(e) => setTitleText(e.target.value)}
+              onBlur={saveTitle}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter') {
+                  e.preventDefault();
+                  saveTitle();
+                  document.querySelector<HTMLElement>('.bn-editor')?.focus();
+                }
+              }}
+              className="w-full bg-transparent px-3 font-(family-name:--doc-heading-font) max-sm:text-[2.25rem]! leading-[1.08] font-bold tracking-[-0.03em] outline-none placeholder:text-muted-foreground/50 sm:px-[54px] sm:text-[2.375rem] [[data-doc-font=serif]_&]:tracking-[-0.015em]"
+            />
+            {remoteTitle !== null && (
+              <div
+                role="status"
+                className="mx-3 mt-2 flex flex-wrap items-center gap-2 rounded-lg bg-muted px-3 py-2 text-sm sm:mx-[54px]"
+              >
+                <span className="min-w-0 flex-1 break-words">
+                  The title was changed to “{remoteTitle}” by someone else.
+                </span>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => {
+                    setTitleText(remoteTitle);
+                    setRemoteTitle(null);
+                  }}
+                >
+                  Use new title
+                </Button>
+                <Button size="sm" variant="ghost" onClick={() => setRemoteTitle(null)}>
+                  Keep mine
+                </Button>
+              </div>
+            )}
+            <div className="mt-4 px-3 sm:px-[54px]">
+              <DocProperties
+                doc={doc}
+                canEdit={canEdit}
+                ownerName={ownerName}
+                onSettings={() => setSettingsOpen(true)}
+              />
+            </div>
+            <div className="mt-6">
+              <Suspense fallback={<p className="px-3 text-base text-muted-foreground sm:px-[54px]">Opening…</p>}>
+                <Editor
+                  key={`${doc._id}:${editorGeneration}`}
+                  docId={doc._id}
+                  workspaceId={doc.workspaceId}
+                  projectId={doc.projectId ?? null}
+                  editable={canEdit}
+                  onReady={setHandle}
+                  onOutline={setOutline}
+                />
+              </Suspense>
+            </div>
+          </article>
+        </main>
+        {!panelOpen && <DocToc items={outline} onJump={jump} />}
+        {!mobile && panelOpen && (
+          <aside
+            aria-label="Page panel"
+            className="sticky top-12 flex h-[calc(100dvh-3rem)] w-[340px] shrink-0 flex-col border-l bg-background"
           >
-            {parent.doc.title}
-          </Link>
+            {panel}
+          </aside>
         )}
-        <label htmlFor="doc-title" className="sr-only">
-          Title
-        </label>
-        <TitleField
-          key={doc.font ?? 'default'}
-          id="doc-title"
-          ref={titleRef}
-          value={title}
-          readOnly={!canEdit}
-          placeholder="Untitled"
-          onChange={(e) => setTitle(e.target.value)}
-          onBlur={saveTitle}
-          onKeyDown={(e) => {
-            if (e.key === 'Enter') {
-              e.preventDefault();
-              saveTitle();
-              document.querySelector<HTMLElement>('.bn-editor')?.focus();
-            }
-          }}
-          className="mb-3 w-full bg-transparent px-3 font-(family-name:--doc-heading-font) text-[2rem] leading-[1.1] font-bold tracking-[-0.035em] outline-none placeholder:text-muted-foreground/50 sm:px-[54px] sm:text-[2.6rem] [[data-doc-font=serif]_&]:tracking-[-0.015em]"
-        />
-        <div className="mb-5 flex flex-wrap items-center gap-x-3 gap-y-1 px-3 text-xs text-muted-foreground sm:px-[54px]">
-          <span>{templates[doc.docType ?? 'note'].label}</span>
-          <button
-            type="button"
-            className="rounded px-1 py-0.5 capitalize hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring"
-            onClick={() => setDetailsOpen(true)}
-            aria-label={`Review status: ${(doc.status ?? 'draft').replace(/_/g, ' ')}. Open document details`}
-          >
-            {(doc.status ?? 'draft').replace(/_/g, ' ')}
-          </button>
-          {doc.reviewDueAt !== undefined && <span>Review {new Date(doc.reviewDueAt).toLocaleDateString()}</span>}
-        </div>
-        <Suspense fallback={<p className="px-3 sm:px-[54px] text-base text-muted-foreground">Opening…</p>}>
-          <Editor
-            key={`${doc._id}:${editorGeneration}`}
-            docId={doc._id}
-            workspaceId={doc.workspaceId}
-            editable={canEdit}
-          />
-        </Suspense>
-      </main>
+      </div>
+      {mobile && (
+        <nav
+          aria-label="Page tools"
+          className="fixed inset-x-0 bottom-0 z-30 flex items-center justify-around gap-1 border-t bg-background/95 px-2 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] backdrop-blur sm:hidden"
+        >
+          <Button variant="ghost" className="h-11 flex-col gap-0.5 px-3 text-xs" onClick={() => openRail('outline')}>
+            <ListTree />
+            Contents
+          </Button>
+          <Button variant="ghost" className="h-11 flex-col gap-0.5 px-3 text-xs" onClick={() => openRail('revisions')}>
+            <History />
+            Revisions
+          </Button>
+          {canEdit && (
+            <Button className="h-11 rounded-full px-5" onClick={() => editorHandle.current?.focus()}>
+              <Pencil />
+              Edit
+            </Button>
+          )}
+        </nav>
+      )}
+      {mobile && (
+        <Sheet open={sheetOpen} onOpenChange={setSheetOpen}>
+          <SheetContent side="bottom" className="h-[85dvh] gap-0 p-0">
+            <SheetHeader className="sr-only">
+              <SheetTitle>Page panel</SheetTitle>
+              <SheetDescription>Outline, backlinks, activity and revisions</SheetDescription>
+            </SheetHeader>
+            <div className="min-h-0 flex-1">{panel}</div>
+          </SheetContent>
+        </Sheet>
+      )}
+      <Sheet open={settingsOpen} onOpenChange={setSettingsOpen}>
+        <SheetContent className="w-full! max-w-md! gap-0 overflow-y-auto max-sm:[&_[data-slot=sheet-close]]:size-11">
+          <SheetHeader className="border-b px-5 py-4 pr-12">
+            <SheetTitle>Page settings</SheetTitle>
+            <SheetDescription className="truncate">{doc.title}</SheetDescription>
+          </SheetHeader>
+          <div className="px-5 py-5">
+            <DocumentDetails doc={doc} canEdit={canEdit} />
+          </div>
+        </SheetContent>
+      </Sheet>
+      <Dialog
+        open={archiveOpen}
+        onOpenChange={(open) => {
+          if (!busy) setArchiveOpen(open);
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Archive “{normalizeTitle(doc.title)}”?</DialogTitle>
+            <DialogDescription>
+              It leaves the list, and nobody can edit it until it is restored. Its history is kept.
+            </DialogDescription>
+          </DialogHeader>
+          {archiveError && (
+            <p role="alert" className="text-sm text-destructive">
+              {archiveError}
+            </p>
+          )}
+          <DialogFooter>
+            <Button variant="outline" disabled={busy} onClick={() => setArchiveOpen(false)}>
+              Cancel
+            </Button>
+            <Button variant="destructive" disabled={busy} onClick={() => void archive()}>
+              {busy ? 'Archiving…' : 'Archive page'}
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
       <Dialog
         open={jsonOpen}
         onOpenChange={(open) => {
@@ -320,7 +580,7 @@ function DocumentPage() {
             </DialogDescription>
           </DialogHeader>
           <p className="text-base text-muted-foreground">
-            Attachment links are included. Download the files separately from Details.
+            Attachment links are included. Download the files separately from the page settings.
           </p>
           <DialogFooter>
             <Button variant="outline" disabled={busy} onClick={() => setJsonOpen(false)}>

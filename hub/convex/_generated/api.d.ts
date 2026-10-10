@@ -56,6 +56,7 @@ import type * as lib_notify from "../lib/notify.js";
 import type * as lib_revisions from "../lib/revisions.js";
 import type * as lib_runPolicy from "../lib/runPolicy.js";
 import type * as lib_sessions from "../lib/sessions.js";
+import type * as lib_threads from "../lib/threads.js";
 import type * as linkPreview from "../linkPreview.js";
 import type * as mcpOAuth from "../mcpOAuth.js";
 import type * as members from "../members.js";
@@ -126,6 +127,7 @@ declare const fullApi: ApiFromModules<{
   "lib/revisions": typeof lib_revisions;
   "lib/runPolicy": typeof lib_runPolicy;
   "lib/sessions": typeof lib_sessions;
+  "lib/threads": typeof lib_threads;
   linkPreview: typeof linkPreview;
   mcpOAuth: typeof mcpOAuth;
   members: typeof members;
