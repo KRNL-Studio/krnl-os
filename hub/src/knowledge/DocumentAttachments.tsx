@@ -44,19 +44,19 @@ export function DocumentAttachments({ docId, canEdit }: { docId: Id<'docs'>; can
     };
   }, [backend, docId, files]);
   return (
-    <details className="mt-3 border-t pt-3">
-      <summary className="cursor-pointer text-base">
-        Attachments{currentFiles?.length ? ` (${currentFiles.length})` : ''}
-      </summary>
-      <div className="mt-2">
+    <section aria-label="Attachments" className="min-w-0">
+      <h3 className="mb-2 text-sm font-medium">Attachments{currentFiles?.length ? ` (${currentFiles.length})` : ''}</h3>
+      <div>
         {currentFiles === undefined ? (
           <p className="text-xs text-muted-foreground">Loading attachments…</p>
+        ) : currentFiles === null ? (
+          <p className="text-xs text-muted-foreground">Attachments are unavailable.</p>
         ) : currentFiles.length ? (
-          <ul className="divide-y">
+          <ul className="divide-y rounded-lg border">
             {currentFiles.map((file) => (
-              <li key={file.storageId} className="flex min-w-0 flex-wrap items-center gap-2 py-2">
+              <li key={file.storageId} className="flex min-w-0 flex-wrap items-center gap-2 px-3 py-2.5">
                 <span className="min-w-0 flex-1">
-                  <span className="block break-words text-base">{file.name}</span>
+                  <span className="block text-sm break-words">{file.name}</span>
                   <span className="text-xs text-muted-foreground">
                     {file.size < 1024 * 1024
                       ? `${Math.ceil(file.size / 1024)} KB`
@@ -152,6 +152,6 @@ export function DocumentAttachments({ docId, canEdit }: { docId: Id<'docs'>; can
           </p>
         )}
       </div>
-    </details>
+    </section>
   );
 }
