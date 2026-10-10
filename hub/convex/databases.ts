@@ -681,6 +681,8 @@ export async function propertiesFor(
   properties = await prepareRelations(ctx, me, database, properties);
   await validateComputed(ctx, me, { ...database, properties });
   await syncViews(ctx, databaseId, properties);
+  const { prunePresets } = await import('./databaseTemplates');
+  await prunePresets(ctx, me, databaseId, properties);
   await ctx.db.patch('databases', databaseId, { properties, computedRelations: computedRelations(properties) });
   await syncStoredComputed(ctx, databaseId);
   await refreshDatabaseComputed(ctx, databaseId);
@@ -773,6 +775,8 @@ export const convertProperty = mutation({
     if (page.isDone) {
       await finishPropertyConversion(database._id, a.batchId, old.id, me._id, nextProperties);
       await syncViews(ctx, database._id, nextProperties);
+      const { prunePresets } = await import('./databaseTemplates');
+      await prunePresets(ctx, me, database._id, nextProperties);
       await ctx.db.patch('databases', database._id, {
         properties: nextProperties,
         computedRelations: computedRelations(nextProperties),

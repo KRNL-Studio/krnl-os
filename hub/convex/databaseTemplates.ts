@@ -6,25 +6,72 @@ import { fail, requireMember } from './lib/access';
 import { validateValues } from './lib/databaseValues';
 import { liveDocument, initializeDocument } from './prosemirror';
 import { blocksNode } from './lib/document';
-import type { Property, Values } from '../shared/databases';
+import { automatic, type Property, type Values } from '../shared/databases';
 import { copyStoredFile } from '../server/engine/runtime';
 
 type Ctx = QueryCtx | MutationCtx;
+// A token is a whole word: it starts the text or follows a space, so sales@meta.com is an address, not a token.
+const TOKEN = /(^|\s)@(today|now|me)(?=$|[\s,;:!?)])/g;
 export function resolveTemplateValues(values: Values, me: Doc<'members'>, now = Date.now()): Values {
   const today = new Date(now).toISOString().slice(0, 10);
   const replace = (value: unknown): unknown => {
     if (value === '@me') return me.name;
     if (typeof value === 'string')
-      return value
-        .replace(/@today/g, today)
-        .replace(/@now/g, new Date(now).toISOString())
-        .replace(/@me/g, me.name);
+      return value.replace(TOKEN, (_, lead: string, token: string) => {
+        if (token === 'me') return `${lead}${me.name}`;
+        return `${lead}${token === 'today' ? today : new Date(now).toISOString()}`;
+      });
     if (Array.isArray(value)) return value.map((v) => (v === '@me' ? me._id : replace(v)));
     if (value && typeof value === 'object')
       return Object.fromEntries(Object.entries(value).map(([k, v]) => [k, replace(v)]));
     return value;
   };
   return replace(values) as Values;
+}
+/**
+ * Keeps the preset values that the schema still accepts. Deleted properties, changed types and removed
+ * options drop out, so a template or form default cannot block every row it is used for.
+ * `expand` runs before validation, as it does when a row is created from a template.
+ */
+export function validPresets(properties: Property[], values: Values, expand: (values: Values) => Values): Values {
+  const out: Values = {};
+  for (const [id, value] of Object.entries(values ?? {})) {
+    const property = properties.find((p) => p.id === id);
+    if (!property || automatic(property.type)) continue;
+    // Relations and files are resolved and checked against the row when it is written.
+    if (['relation', 'files'].includes(property.type)) {
+      out[id] = value;
+      continue;
+    }
+    try {
+      validateValues([property], expand({ [id]: value }));
+      out[id] = value;
+    } catch {
+      /* The schema no longer accepts this preset value. */
+    }
+  }
+  return out;
+}
+/** Runs after a schema change, in the same transaction, for the database's templates and public form defaults. */
+export async function prunePresets(ctx: MutationCtx, me: Doc<'members'>, databaseId: Id<'databases'>, properties: Property[]) {
+  const templates = await ctx.db
+    .query('databaseTemplates')
+    .withIndex('by_databaseId', (q) => q.eq('databaseId', databaseId))
+    .take(100);
+  for (const template of templates) {
+    const values = validPresets(properties, template.values, (v) => resolveTemplateValues(v, me));
+    if (JSON.stringify(values) !== JSON.stringify(template.values))
+      await ctx.db.patch('databaseTemplates', template._id, { values });
+  }
+  const forms = await ctx.db
+    .query('databaseForms')
+    .withIndex('by_databaseId', (q) => q.eq('databaseId', databaseId))
+    .take(50);
+  for (const form of forms) {
+    const defaults = validPresets(properties, form.defaults, (v) => v);
+    if (JSON.stringify(defaults) !== JSON.stringify(form.defaults))
+      await ctx.db.patch('databaseForms', form._id, { defaults });
+  }
 }
 export async function listTemplatesFor(ctx: Ctx, me: Doc<'members'>, databaseId: Id<'databases'>) {
   await databaseFor(ctx, me, databaseId);
