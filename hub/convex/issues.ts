@@ -48,53 +48,75 @@ async function readableProject(ctx: QueryCtx, projectId: Id<'projects'>) {
   return atLeast(perms.issues, 'view') ? { project, me, perms, ac } : null;
 }
 
+/**
+ * Walks an index in order and keeps the rows `keep` accepts, up to `limit`. Rows that are refused
+ * (closed, or in a folder this member cannot open) do not count towards the limit, so they cannot
+ * push visible rows out. `truncated` says whether more visible rows came after the last one kept.
+ */
+async function collectVisible<T>(rows: AsyncIterable<T>, limit: number, keep: (row: T) => Promise<boolean>) {
+  const out: T[] = [];
+  for await (const row of rows) {
+    if (!(await keep(row))) continue;
+    if (out.length === limit) return { rows: out, truncated: true };
+    out.push(row);
+  }
+  return { rows: out, truncated: false };
+}
+
+const CLOSED: readonly Status[] = ['done', 'canceled'];
+
 /** Every issue in a project that I can see, by status and rank. */
 export const list = query({
   args: { projectId: v.id('projects') },
-  returns: v.union(v.null(), v.object({ rows: v.array(row), canEdit: v.boolean(), canComment: v.boolean() })),
+  returns: v.union(
+    v.null(),
+    v.object({ rows: v.array(row), canEdit: v.boolean(), canComment: v.boolean(), truncated: v.boolean() }),
+  ),
   handler: async (ctx, { projectId }) => {
     const r = await readableProject(ctx, projectId);
     if (!r) return null;
     const rows = [];
+    let truncated = false;
     const people = new Map<string, Awaited<ReturnType<typeof personOf>>>();
     for (const status of STATUSES) {
-      const issues = await ctx.db
-        .query('issues')
-        .withIndex('by_projectId_and_status_and_rank', (q) => q.eq('projectId', projectId).eq('status', status))
-        .take(status === 'done' || status === 'canceled' ? 200 : 1000);
-      for (const issue of issues) {
-        if (!(await r.ac.open(issue.folderId))) continue;
+      const found = await collectVisible(
+        ctx.db.query('issues').withIndex('by_projectId_and_status_and_rank', (q) => q.eq('projectId', projectId).eq('status', status)),
+        CLOSED.includes(status) ? 200 : 1000,
+        (issue) => r.ac.open(issue.folderId),
+      );
+      truncated ||= found.truncated;
+      for (const issue of found.rows) {
         const a = issue.assigneeId;
         if (a && !people.has(a)) people.set(a, await personOf(ctx, a));
         rows.push({ issue, assignee: a ? people.get(a) : undefined, key: `${r.project.key}-${issue.number}` });
       }
     }
-    return { rows, canEdit: atLeast(r.perms.issues, 'edit'), canComment: atLeast(r.perms.issues, 'comment') };
+    return { rows, canEdit: atLeast(r.perms.issues, 'edit'), canComment: atLeast(r.perms.issues, 'comment'), truncated };
   },
 });
 
-/** Open issues assigned to me, across every project I can see. */
+/** Open issues assigned to me, across every project I can see (500 at most). */
 export const mine = query({
   args: { workspaceId: v.id('workspaces') },
   returns: v.array(v.object({ issue: schema.doc('issues'), key: v.string(), project: v.object({ _id: v.id('projects'), name: v.string(), color: v.string() }) })),
   handler: async (ctx, { workspaceId }) => {
     const me = await memberOf(ctx, workspaceId);
     if (!me) return [];
-    const issues = await ctx.db
-      .query('issues')
-      .withIndex('by_workspaceId_and_assigneeId', (q) => q.eq('workspaceId', workspaceId).eq('assigneeId', me._id))
-      .take(500);
-    const out = [];
     const ac = access(ctx, me);
     const projects = new Map<string, Doc<'projects'> | null>();
-    for (const issue of issues) {
-      if (issue.status === 'done' || issue.status === 'canceled') continue;
-      if (!projects.has(issue.projectId)) projects.set(issue.projectId, await ctx.db.get('projects', issue.projectId));
-      const p = projects.get(issue.projectId);
-      if (!p || !(await ac.can(issue, 'issues', 'view'))) continue;
-      out.push({ issue, key: `${p.key}-${issue.number}`, project: { _id: p._id, name: p.name, color: p.color } });
-    }
-    return out;
+    const found = await collectVisible(
+      ctx.db.query('issues').withIndex('by_workspaceId_and_assigneeId', (q) => q.eq('workspaceId', workspaceId).eq('assigneeId', me._id)),
+      500,
+      async (issue) => {
+        if (CLOSED.includes(issue.status)) return false;
+        if (!projects.has(issue.projectId)) projects.set(issue.projectId, await ctx.db.get('projects', issue.projectId));
+        return !!projects.get(issue.projectId) && (await ac.can(issue, 'issues', 'view'));
+      },
+    );
+    return found.rows.map((issue) => {
+      const p = projects.get(issue.projectId)!;
+      return { issue, key: `${p.key}-${issue.number}`, project: { _id: p._id, name: p.name, color: p.color } };
+    });
   },
 });
 

@@ -88,3 +88,30 @@ test('a priority that is not a finite number is refused and nothing is stored', 
   expect((await owner.query(api.issues.get, { issueId: kept.id }))!.issue.priority).toBe(2);
   expect((await owner.query(api.issues.list, { projectId: vale }))!.rows.map((r) => r.issue.title)).toEqual(['Keep']);
 });
+
+test('closed issues do not hide open ones from My issues', async () => {
+  const { t, owner, ws, vale, priya, priyaId } = await world();
+  await t.run(async (ctx) => {
+    for (let n = 0; n < 500; n++)
+      await ctx.db.insert('issues', { workspaceId: ws, projectId: vale, number: 100 + n, title: `Closed ${n}`, status: 'done', priority: 0, creatorId: priyaId, assigneeId: priyaId, labels: [], rank: n + 1, completedAt: 1 });
+  });
+  await owner.mutation(api.issues.create, { projectId: vale, title: 'Still open', assigneeId: priyaId });
+  expect((await priya.query(api.issues.mine, { workspaceId: ws })).map((m) => m.issue.title)).toEqual(['Still open']);
+});
+
+test('issues a member cannot see do not use up the project list', async () => {
+  const { t, owner, ws, vale, priya, priyaId } = await world();
+  const ops = await owner.mutation(api.folders.create, { projectId: vale, name: 'Admin' });
+  await owner.mutation(api.folders.setAccess, { folderId: ops, members: [] });
+  await t.run(async (ctx) => {
+    for (let n = 0; n < 1000; n++)
+      await ctx.db.insert('issues', { workspaceId: ws, projectId: vale, folderId: ops, number: 200 + n, title: `Secret ${n}`, status: 'todo', priority: 0, creatorId: priyaId, labels: [], rank: n + 1 });
+    for (let n = 0; n < 200; n++)
+      await ctx.db.insert('issues', { workspaceId: ws, projectId: vale, folderId: ops, number: 1300 + n, title: `Secret done ${n}`, status: 'done', priority: 0, creatorId: priyaId, labels: [], rank: n + 1, completedAt: 1 });
+  });
+  await priya.mutation(api.issues.create, { projectId: vale, title: 'Visible' });
+  await priya.mutation(api.issues.create, { projectId: vale, title: 'Visible and done', status: 'done' });
+  const list = await priya.query(api.issues.list, { projectId: vale });
+  expect(list!.rows.map((r) => r.issue.title)).toEqual(['Visible', 'Visible and done']);
+});
+
