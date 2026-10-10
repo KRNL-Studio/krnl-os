@@ -16,6 +16,30 @@ import os from 'node:os';
 import path from 'node:path';
 import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
+import { StringDecoder } from 'node:string_decoder';
+
+const PIECE = 1024 * 1024;
+/** Each complete line of the file between two byte offsets, read a piece at a time. `carry` is text
+ *  already read before `start` that ends a line; the unfinished last line is returned for the next read. */
+export function eachLine(file, start, end, onLine, carry = '') {
+  if (end <= start) return carry;
+  const fd = fs.openSync(file, 'r');
+  const decoder = new StringDecoder('utf8');
+  try {
+    for (let pos = start; pos < end; ) {
+      const len = Math.min(PIECE, end - pos);
+      const buf = Buffer.alloc(len);
+      fs.readSync(fd, buf, 0, len, pos);
+      pos += len;
+      const lines = (carry + decoder.write(buf)).split('\n');
+      carry = lines.pop() ?? '';
+      for (const line of lines) onLine(line);
+    }
+  } finally {
+    fs.closeSync(fd);
+  }
+  return carry;
+}
 
 /** Decide without changing the caller's thread set, including when seeding from old rows. */
 export function watchDecision(m, { agent, threads = new Set(), role, all = false }) {
@@ -88,20 +112,14 @@ export function watch(argv = process.argv.slice(2)) {
   fs.mkdirSync(FEED, { recursive: true });
   if (!fs.existsSync(file)) fs.writeFileSync(file, '');
   let offset = fs.statSync(file).size;
-  let carry = '';
-  // Remember participation before starting at the end; never print the old messages.
-  const fd = fs.openSync(file, 'r');
-  const old = Buffer.alloc(offset);
-  fs.readSync(fd, old, 0, old.length, 0);
-  fs.closeSync(fd);
-  const history = old.toString('utf8').split('\n');
-  carry = history.pop() ?? '';
-  for (const line of history) {
+  // Remember participation before starting at the end; never print the old messages. The file is read in
+  // pieces, so a feed that has run for months is never held whole in memory.
+  let carry = eachLine(file, 0, offset, (line) => {
     try {
       const m = JSON.parse(line);
       if (watchDecision(m, options).join) threads.add(m.thread);
     } catch {}
-  }
+  });
   let batch = { lines: [], more: 0 };
   let nextDigest = Date.now() + digest;
 
@@ -118,20 +136,13 @@ export function watch(argv = process.argv.slice(2)) {
       carry = '';
     }
     if (size > offset) {
-      const fd = fs.openSync(file, 'r');
-      const buf = Buffer.alloc(size - offset);
-      fs.readSync(fd, buf, 0, buf.length, offset);
-      fs.closeSync(fd);
-      offset = size;
-      const lines = (carry + buf.toString('utf8')).split('\n');
-      carry = lines.pop() ?? '';
-      for (const line of lines) {
-        if (!line.trim()) continue;
+      const handle = (line) => {
+        if (!line.trim()) return;
         let m;
         try {
           m = JSON.parse(line);
         } catch {
-          continue;
+          return;
         }
         const decision = watchDecision(m, options);
         if (decision.join) threads.add(m.thread);
@@ -139,7 +150,9 @@ export function watch(argv = process.argv.slice(2)) {
         if (now) console.log(`[atlas ${project}] ${messageLine(m)}`);
         // The digest skips the agent's own posts and anything that already woke it.
         else if (digest && m.by !== agent) batch = batchDigest(batch, m);
-      }
+      };
+      carry = eachLine(file, offset, size, handle, carry);
+      offset = size;
     }
     if (digest && Date.now() >= nextDigest) {
       const block = formatDigest(batch, project);
