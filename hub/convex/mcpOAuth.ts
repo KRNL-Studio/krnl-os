@@ -83,6 +83,17 @@ export const inspect = query({
   },
 });
 
+/** The agent's workspace-wide grant is the one its connection manages: approving the agent again sets it to
+ *  the access chosen this time. Project grants (separately configured overrides) are left alone. */
+async function setConnectionGrant(ctx: MutationCtx, member: Doc<'members'>, perms: Doc<'apiKeys'>['perms']) {
+  const row = await ctx.db
+    .query('grants')
+    .withIndex('by_memberId_and_projectId', (q) => q.eq('memberId', member._id).eq('projectId', undefined))
+    .first();
+  if (row) await ctx.db.patch('grants', row._id, { perms });
+  else await ctx.db.insert('grants', { workspaceId: member.workspaceId, memberId: member._id, perms });
+}
+
 /** The invited key a connection approved as an agent speaks with. Approving the same name again (a
  *  reconnect) keeps the same agent and its history; the key gets the access chosen this time. */
 async function agentKeyFor(ctx: MutationCtx, me: Doc<'members'>, raw: string, perms: Doc<'apiKeys'>['perms']) {
@@ -99,6 +110,7 @@ async function agentKeyFor(ctx: MutationCtx, me: Doc<'members'>, raw: string, pe
     if (!key?.invited) fail('conflict', `${name} is an agent on one of your devices; pick another name`);
     if (!key.revoked) {
       await ctx.db.patch('apiKeys', key._id, { perms });
+      await setConnectionGrant(ctx, existing, perms);
       return { keyId: key._id, name };
     }
   }
@@ -114,7 +126,10 @@ async function agentKeyFor(ctx: MutationCtx, me: Doc<'members'>, raw: string, pe
     revoked: false,
     invited: true,
   });
-  if (existing) await ctx.db.patch('members', existing._id, { agent: { ...existing.agent!, keyId } });
+  if (existing) {
+    await ctx.db.patch('members', existing._id, { agent: { ...existing.agent!, keyId } });
+    await setConnectionGrant(ctx, existing, perms);
+  }
   return { keyId, name };
 }
 
@@ -200,6 +215,23 @@ export async function principalFor(ctx: QueryCtx | MutationCtx, tokenHash: strin
     resource: grant.resource,
   };
 }
+
+/** Whether the OAuth connection behind an agent's credential is still live: its grant is unrevoked, its
+ *  consenting person still stands, and the key it speaks with is the one it was approved with. An agent
+ *  credential that came from such a connection is checked here as well as at each dispatch, so a revoke
+ *  stops file links and document writes already on their way. */
+export async function agentGrantLive(ctx: QueryCtx | MutationCtx, grantTokenHash: string, keyTokenHash: string) {
+  const live = await liveGrant(ctx, grantTokenHash);
+  if (!live?.grant.agentKeyId) return false;
+  const key = await ctx.db.get('apiKeys', live.grant.agentKeyId);
+  return !!key && !key.revoked && key.tokenHash === keyTokenHash && key.workspaceId === live.grant.workspaceId;
+}
+
+export const agentGrant = internalQuery({
+  args: { grantTokenHash: v.string(), keyTokenHash: v.string() },
+  returns: v.boolean(),
+  handler: (ctx, a) => agentGrantLive(ctx, a.grantTokenHash, a.keyTokenHash),
+});
 
 async function currentGrantMember(
   ctx: QueryCtx | MutationCtx,

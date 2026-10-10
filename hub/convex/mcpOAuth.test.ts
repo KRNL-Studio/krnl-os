@@ -1,9 +1,11 @@
 import { afterEach, expect, test, vi } from 'vitest';
 import { setup, signIn } from '../tests/setup';
-import { api } from './_generated/api';
+import { api, internal } from './_generated/api';
 import type { Id } from './_generated/dataModel';
 import * as oauth from './mcpOAuth';
+import { agentGrantLive } from './mcpOAuth';
 import { sha256 } from './keys';
+import { ALL_EDIT } from './lib/access';
 
 type TestHarness = Pick<ReturnType<typeof setup>, 'run'>;
 type Tokens = { access_token: string; refresh_token: string; expires_in: number; scope: 'read' | 'write' };
@@ -272,4 +274,60 @@ test('connector defaults are accepted: extra scopes, an omitted resource and a t
   expect(await invoke(f.owner, oauth.inspect, { ...f.request, requestedScope: 'openid profile' })).toMatchObject({
     canWrite: false,
   });
+});
+
+test('an agent connection that is revoked stops its calls, including ones already on their way (AG-5)', async () => {
+  const f = await fixture('write');
+  const approved = await invoke<{ code: string }>(f.owner, oauth.consent, {
+    ...f.request,
+    workspaceId: f.workspaceId,
+    scope: 'write',
+    as: 'agent',
+    agentName: 'Scout',
+  });
+  const tokens = await invoke<Tokens>(f.t, oauth.exchange, {
+    args: {
+      grant_type: 'authorization_code',
+      client_id: f.registered.client_id,
+      code: approved.code,
+      redirect_uri: REDIRECT,
+      resource: RESOURCE,
+      code_verifier: VERIFIER,
+    },
+  });
+  const principal = (await f.auth(tokens.access_token)) as { grantId: Id<'mcpGrants'>; agent: { tokenHash: string } };
+  expect(principal.agent).toBeTruthy();
+  // What the HTTP layer hands the agent dispatcher: the agent key, plus the connection it came through.
+  const grantTokenHash = await sha256(tokens.access_token);
+  const dispatch = (action: string, args: Record<string, unknown> = {}) =>
+    f.t.action(internal.agentDispatch.dispatch, { tokenHash: principal.agent.tokenHash, agent: 'Scout', action, args, grantTokenHash });
+  expect(await dispatch('checkin', { doing: 'before' })).toMatchObject({ result: expect.anything() });
+  expect(await f.t.run((ctx) => agentGrantLive(ctx, grantTokenHash, principal.agent.tokenHash))).toBe(true);
+
+  await invoke(f.owner, oauth.revoke, { grantId: principal.grantId });
+  // The key still exists and is not revoked, but the connection that approved it is gone.
+  expect(await f.t.run((ctx) => agentGrantLive(ctx, grantTokenHash, principal.agent.tokenHash))).toBe(false);
+  expect(await dispatch('checkin', { doing: 'after' })).toMatchObject({ error: { code: 'forbidden' } });
+});
+
+test('approving an agent again with more access replaces its connection grant (AG-14)', async () => {
+  const f = await fixture('write');
+  const view = { chat: 'view', issues: 'view', docs: 'view', boards: 'view', agents: 'view' } as const;
+  const approve = (agentPerms: typeof view | typeof ALL_EDIT) =>
+    invoke<{ code: string }>(f.owner, oauth.consent, { ...f.request, workspaceId: f.workspaceId, scope: 'write', as: 'agent', agentName: 'Scout', agentPerms });
+  const connect = async (code: string) => {
+    const tokens = await invoke<Tokens>(f.t, oauth.exchange, {
+      args: { grant_type: 'authorization_code', client_id: f.registered.client_id, code, redirect_uri: REDIRECT, resource: RESOURCE, code_verifier: VERIFIER },
+    });
+    return (await f.auth(tokens.access_token)) as { agent: { tokenHash: string } };
+  };
+  const first = await connect((await approve(view)).code);
+  await f.t.action(internal.agentDispatch.dispatch, { tokenHash: first.agent.tokenHash, agent: 'Scout', action: 'checkin', args: {} });
+  const grantOf = async () => {
+    const member = await f.t.run((ctx) => ctx.db.query('members').withIndex('by_workspaceId_and_name', (q) => q.eq('workspaceId', f.workspaceId).eq('name', 'Scout')).unique());
+    return f.t.run((ctx) => ctx.db.query('grants').withIndex('by_memberId_and_projectId', (q) => q.eq('memberId', member!._id).eq('projectId', undefined)).unique());
+  };
+  expect((await grantOf())?.perms).toEqual(view);
+  await connect((await approve(ALL_EDIT)).code);
+  expect((await grantOf())?.perms).toEqual(ALL_EDIT);
 });

@@ -2,7 +2,8 @@ import { v } from 'convex/values';
 import { action, internalAction, internalMutation, type MutationCtx } from './_generated/server';
 import { internal } from './_generated/api';
 import type { Doc } from './_generated/dataModel';
-import { fail, requireMember } from './lib/access';
+import { fail, REVOKED_CONNECTION, requireMember } from './lib/access';
+import { agentGrantLive } from './mcpOAuth';
 import { agentFor, remoteMember } from './agentApi';
 import { limiter } from './agentLimits';
 import { addFor, databaseFor, propertiesFor } from './databases';
@@ -19,8 +20,9 @@ const callerArgs = {
   tokenHash: v.optional(v.string()),
   agent: v.optional(v.string()),
   mcpTokenHash: v.optional(v.string()),
+  grantTokenHash: v.optional(v.string()),
 };
-type Caller = { database: string; tokenHash?: string; agent?: string; mcpTokenHash?: string };
+type Caller = { database: string; tokenHash?: string; agent?: string; mcpTokenHash?: string; grantTokenHash?: string };
 type Args = Record<string, unknown>;
 function string(value: unknown, label: string, max = 200) {
   if (typeof value !== 'string' || !value.length || value.length > max) fail('bad_request', `Invalid ${label}`);
@@ -28,6 +30,7 @@ function string(value: unknown, label: string, max = 200) {
 }
 async function context(ctx: MutationCtx, req: Caller) {
   if (req.mcpTokenHash && (req.tokenHash || req.agent)) fail('forbidden', 'Use one caller credential');
+  if (req.grantTokenHash !== undefined && (!req.tokenHash || !(await agentGrantLive(ctx, req.grantTokenHash, req.tokenHash)))) fail('forbidden', REVOKED_CONNECTION);
   const id = ctx.db.normalizeId('databases', req.database);
   const found = id ? await ctx.db.get('databases', id) : null;
   if (!found) fail('not_found', 'No such database');
@@ -88,6 +91,7 @@ export const call = internalAction({
     tokenHash: v.optional(v.string()),
     agent: v.optional(v.string()),
     mcpTokenHash: v.optional(v.string()),
+    grantTokenHash: v.optional(v.string()),
     args: v.any(),
   },
   returns: v.any(),
@@ -100,6 +104,7 @@ export const call = internalAction({
       tokenHash: req.tokenHash,
       agent: req.agent,
       mcpTokenHash: req.mcpTokenHash,
+      ...(req.grantTokenHash !== undefined ? { grantTokenHash: req.grantTokenHash } : {}),
       database: string(a.database, 'database'),
     };
     const link = string(a.sheet_link, 'sheet link', 2000);

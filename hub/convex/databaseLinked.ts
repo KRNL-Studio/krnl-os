@@ -128,7 +128,7 @@ export const describe = internalMutation({
   args: { docId: v.id('docs'), ...documentCaller, blocks: v.array(v.any()) },
   returns: v.any(),
   handler: async (ctx, a): Promise<{ blocks: Block[]; markdown: string }> => {
-    const { me } = await documentAccess(ctx, a.docId, false, a.tokenHash, a.agent, a.mcpTokenHash);
+    const { me } = await documentAccess(ctx, a.docId, false, a.tokenHash, a.agent, a.mcpTokenHash, false, a.grantTokenHash);
     const map = async (items: Block[]): Promise<Block[]> => {
       const results: Block[] = [];
       for (const block of items) {

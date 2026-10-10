@@ -8,6 +8,8 @@ import type { MutationCtx, QueryCtx } from './_generated/server';
 import { access as reach, atLeast, fail, memberOf } from './lib/access';
 import { principalFor } from './mcpOAuth';
 import { agentFor, readAgentMember } from './agentApi';
+import { agentGrantLive } from './mcpOAuth';
+import { REVOKED_CONNECTION } from './lib/access';
 import { v } from 'convex/values';
 import schema from './schema';
 import { checkDocument, documentSchema, documentBlocks, documentMarkdown, parseDocument } from './lib/document';
@@ -19,6 +21,8 @@ export const documentCaller = {
   tokenHash: v.optional(v.string()),
   agent: v.optional(v.string()),
   mcpTokenHash: v.optional(v.string()),
+  // An agent acting through an OAuth connection: checked at every access, including the final write.
+  grantTokenHash: v.optional(v.string()),
 };
 
 export async function documentAccess(
@@ -29,10 +33,12 @@ export async function documentAccess(
   agent?: string,
   mcpTokenHash?: string,
   recordAction = false,
+  grantTokenHash?: string,
 ) {
   if ((tokenHash !== undefined || agent !== undefined) && (!tokenHash || !agent || mcpTokenHash !== undefined))
     fail('bad_request', 'Use exactly one complete document caller');
   if (mcpTokenHash !== undefined && !mcpTokenHash) fail('unauthenticated', 'Invalid OAuth token');
+  if (grantTokenHash !== undefined && (!tokenHash || !(await agentGrantLive(ctx, grantTokenHash, tokenHash)))) fail('forbidden', REVOKED_CONNECTION);
   const docId = ctx.db.normalizeId('docs', id);
   const doc = docId ? await ctx.db.get('docs', docId) : null;
   if (!doc || (edit && doc.archived)) fail('not_found', 'No such doc');
@@ -389,7 +395,7 @@ export const authorizeDocument = internalMutation({
     content: v.string(),
   }),
   handler: async (ctx, a) => {
-    const { doc } = await documentAccess(ctx, a.docId, a.edit, a.tokenHash, a.agent, a.mcpTokenHash);
+    const { doc } = await documentAccess(ctx, a.docId, a.edit, a.tokenHash, a.agent, a.mcpTokenHash, false, a.grantTokenHash);
     const live = await liveDocument(ctx, a.docId);
     return { doc, ...resultFor(live.doc, doc.revision ?? 0, live.version), content: JSON.stringify(live.doc.toJSON()) };
   },
@@ -408,7 +414,7 @@ export const commitDocument = internalMutation({
   },
   returns: documentResultValidator,
   handler: async (ctx, a): Promise<DocumentResult> => {
-    const { doc, me } = await documentAccess(ctx, a.docId, true, a.tokenHash, a.agent, a.mcpTokenHash, true);
+    const { doc, me } = await documentAccess(ctx, a.docId, true, a.tokenHash, a.agent, a.mcpTokenHash, true, a.grantTokenHash);
     const live = await liveDocument(ctx, a.docId);
     expectCurrent(doc, live.version, a.expectedRevision, a.baseVersion);
     return await acceptSteps(ctx, doc, me, live, a.steps, a.reason, a.content, 'agent', {

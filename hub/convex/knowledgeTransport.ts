@@ -6,8 +6,8 @@ import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { internal } from './_generated/api';
 import { agentFor, callerFor, docFor, projectFor, folderFor } from './agentApi';
-import { access, assertCanAt, fail } from './lib/access';
-import { principalFor } from './mcpOAuth';
+import { access, assertCanAt, fail, REVOKED_CONNECTION } from './lib/access';
+import { agentGrantLive, principalFor } from './mcpOAuth';
 import { createDoc } from './docs';
 import { initializeDocument } from './prosemirror';
 import { blocksNode, documentMarkdown } from './lib/document';
@@ -19,8 +19,8 @@ const callerArgs = {
   agent: v.optional(v.string()),
   mcpTokenHash: v.optional(v.string()),
 };
-const requestArgs = { ...callerArgs, action: v.string(), args: v.any() };
-type RequestArgs = KnowledgeCaller & { action: string; args: unknown };
+const requestArgs = { ...callerArgs, grantTokenHash: v.optional(v.string()), action: v.string(), args: v.any() };
+type RequestArgs = KnowledgeCaller & { action: string; args: unknown; grantTokenHash?: string };
 type Args = Record<string, unknown>;
 export const RICH_ACTIONS = new Set([
   'doc_read',
@@ -131,6 +131,7 @@ async function member(ctx: QueryCtx | MutationCtx, req: RequestArgs, recordActio
     return p.member;
   }
   if (!req.tokenHash) fail('unauthorized', 'A device key is required');
+  if (req.grantTokenHash !== undefined && !(await agentGrantLive(ctx, req.grantTokenHash, req.tokenHash))) fail('forbidden', REVOKED_CONNECTION);
   return recordAction
     ? (await agentFor(ctx as MutationCtx, req.tokenHash, req.agent ?? '')).me
     : (await callerFor(ctx, req.tokenHash, req.agent ?? '')).me;
@@ -320,6 +321,7 @@ export const call = internalAction({
       const result = await ctx.runAction(internal.docsNode.writeDocument, {
         docId: c.doc._id,
         ...auth,
+        ...(req.grantTokenHash !== undefined ? { grantTokenHash: req.grantTokenHash } : {}),
         ...content,
         mode: req.action === 'doc_restore' ? 'replace' : (mode as 'replace' | 'append'),
         expectedRevision: version(a, 'expectedRevision'),

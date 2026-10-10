@@ -18,6 +18,9 @@ export const NONE: Perms = { chat: 'none', issues: 'none', docs: 'none', boards:
 /** What a code made for a client or freelancer grants unless its creator says otherwise. */
 export const GUEST_DEFAULT: Perms = { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'edit', agents: 'view' };
 
+/** Said when an agent's OAuth connection was revoked while it was acting (mcpOAuth.agentGrantLive). */
+export const REVOKED_CONNECTION = 'This connection was revoked or changed; reconnect the agent';
+
 export function fail(code: string, message: string): never {
   throw new ConvexError({ code, message });
 }
