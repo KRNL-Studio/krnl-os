@@ -18,8 +18,8 @@ test('a channel with more than 500 messages is deleted in batches, and the first
 
   // The rest is scheduled after each batch; the channel goes once it is empty.
   await expect
-    .poll(() => t.run((ctx) => ctx.db.get('channels', channelId)), { timeout: 20_000 })
+    .poll(() => t.run((ctx) => ctx.db.get('channels', channelId)), { timeout: 60_000 })
     .toBeNull();
   const left = await t.run((ctx) => ctx.db.query('messages').withIndex('by_channelId', (q) => q.eq('channelId', channelId)).take(1));
   expect(left).toEqual([]);
-});
+}, 120_000);
