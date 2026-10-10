@@ -905,27 +905,37 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const statusIn = str(a, 'status', 20);
     const status = statusIn ? (STATUS_ALIASES[statusIn] ?? statusIn) : undefined;
     const open = a.open !== false;
-    let rows: Doc<'issues'>[] = [];
+    const ac = access(ctx, me);
+    const folder = await folderFor(ac, project, str(a, 'folder', 200));
+    const LIMIT = 200;
+    const wanted = (i: Doc<'issues'>) =>
+      (status ? i.status === status : !open || (i.status !== 'done' && i.status !== 'canceled')) && (!folder || i.folderId === folder._id);
+    // Only what this agent may view counts towards the limit, so hidden issues never crowd out visible ones.
+    const found: Doc<'issues'>[] = [];
+    const scan = async (rows: Doc<'issues'>[]) => {
+      for (const i of rows) {
+        if (found.length >= LIMIT) return;
+        if (wanted(i) && (await ac.can(i, 'issues', 'view'))) found.push(i);
+      }
+    };
     if (assignee) {
-      rows = await ctx.db.query('issues').withIndex('by_workspaceId_and_assigneeId', (q) => q.eq('workspaceId', me.workspaceId).eq('assigneeId', assignee._id)).take(500);
-      if (project) rows = rows.filter((i) => i.projectId === project._id);
+      const rows = await ctx.db.query('issues').withIndex('by_workspaceId_and_assigneeId', (q) => q.eq('workspaceId', me.workspaceId).eq('assigneeId', assignee._id)).take(500);
+      await scan(project ? rows.filter((i) => i.projectId === project._id) : rows);
     } else {
       const projects = project ? [project] : await ctx.db.query('projects').withIndex('by_workspaceId_and_order', (q) => q.eq('workspaceId', me.workspaceId)).take(200);
       for (const p of projects) {
+        // A project whose issues this agent cannot view is not read at all.
+        if (!atLeast((await ac.perms(p._id)).issues, 'view')) continue;
         for (const s of STATUS) {
+          if (found.length >= LIMIT) break;
           if (status ? s !== status : open && (s === 'done' || s === 'canceled')) continue;
-          rows.push(...(await ctx.db.query('issues').withIndex('by_projectId_and_status_and_rank', (q) => q.eq('projectId', p._id).eq('status', s)).take(200)));
+          await scan(await ctx.db.query('issues').withIndex('by_projectId_and_status_and_rank', (q) => q.eq('projectId', p._id).eq('status', s)).take(200));
         }
+        if (found.length >= LIMIT) break;
       }
     }
-    if (status) rows = rows.filter((i) => i.status === status);
-    else if (open) rows = rows.filter((i) => i.status !== 'done' && i.status !== 'canceled');
-    const ac = access(ctx, me);
-    const folder = await folderFor(ac, project, str(a, 'folder', 200));
-    if (folder) rows = rows.filter((i) => i.folderId === folder._id);
     const out = [];
-    for (const i of rows.slice(0, 200)) {
-      if (!(await ac.can(i, 'issues', 'view'))) continue;
+    for (const i of found) {
       const o = await issueOut(ctx, i, ac);
       out.push({ ...o, description: undefined });
     }

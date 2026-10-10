@@ -244,6 +244,31 @@ test('the agent run listing shows only runs in projects where the agent has agen
   expect((await call('codex@test', 'runs')).map((r: any) => r.id)).toEqual([valeRun]);
 });
 
+test('the agent issue list is not crowded out by issues in projects it cannot see (SEC-13)', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Rohit');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
+  const hidden = await owner.mutation(api.projects.create, { workspaceId, name: 'Aardvark' });
+  const open = await owner.mutation(api.projects.create, { workspaceId, name: 'Beacon' });
+  const { key } = await owner.mutation(api.keys.create, { workspaceId, label: 'Test device' });
+  const tokenHash = await sha256(key);
+  const call = (agent: string, action: string, args: object = {}) => t.mutation(internal.agentApi.call, { tokenHash, agent, action, args }) as Promise<any>;
+  await call('codex@test', 'checkin');
+  const members = await owner.query(api.members.list, { workspaceId });
+  const agentId = members.find((m) => m.member.name === 'codex@test')!.member._id;
+  const ownerId = members.find((m) => m.member.role === 'owner')!.member._id;
+  // 200 open issues in the earlier project, which the agent cannot see at all: more than one listing could return.
+  await t.run(async (ctx: any) => {
+    for (let i = 1; i <= 200; i++) {
+      await ctx.db.insert('issues', { workspaceId, projectId: hidden, number: i, title: `Hidden ${i}`, status: 'todo', priority: 0, creatorId: ownerId, labels: [], rank: i * 1024 });
+    }
+  });
+  await owner.mutation(api.issues.create, { projectId: open, title: 'Visible one' });
+  await owner.mutation(api.members.setAccess, { memberId: agentId, perms: { chat: 'none', issues: 'none', docs: 'none', boards: 'none', agents: 'none' } });
+  await owner.mutation(api.members.setAccess, { memberId: agentId, projectId: open, perms: { chat: 'view', issues: 'view', docs: 'view', boards: 'view', agents: 'none' } });
+  expect((await call('codex@test', 'issues')).map((i: any) => i.title)).toEqual(['Visible one']);
+});
+
 test('an agent cannot delete its own message once it can no longer comment where it is (SEC-5)', async () => {
   const t = setup();
   const owner = await signIn(t, 'Rohit');
