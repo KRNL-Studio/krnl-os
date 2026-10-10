@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
 import { useQuery } from 'convex/react';
 import { useMoveIssue, useUpdateIssue } from './optimistic';
 import { Link, useNavigate, useParams } from 'react-router';
@@ -46,6 +46,8 @@ export function IssuesPage() {
   const tree = useFolders(projectId);
   const [creating, setCreating] = useState<Status | null>(null);
   const [cursor, setCursor] = useState(0);
+  // Folded groups hide their rows, so the keyboard only moves through (and opens) rows on screen.
+  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({ done: true, canceled: true });
   const search = useRef<HTMLInputElement>(null);
   const navigate = useNavigate();
   const base = `/w/${w.workspace._id}/p/${projectId}/issues`;
@@ -62,6 +64,8 @@ export function IssuesPage() {
     });
   }, [data, q, who, folder, tree, w.me._id]);
 
+  const shown = useMemo(() => rows.filter((r) => !collapsed[r.issue.status]), [rows, collapsed]);
+
   useEffect(() => {
     try { localStorage.setItem(VIEW_KEY, view); } catch { /* ignore */ }
   }, [view]);
@@ -72,13 +76,13 @@ export function IssuesPage() {
       if (t.closest('input, textarea, [contenteditable], [role="dialog"], [role="menu"]') || e.metaKey || e.ctrlKey || e.altKey) return;
       if (e.key === 'c' && data?.canEdit) { e.preventDefault(); setCreating('todo'); }
       else if (e.key === '/') { e.preventDefault(); search.current?.focus(); }
-      else if (view === 'list' && (e.key === 'j' || e.key === 'ArrowDown')) { e.preventDefault(); setCursor((c) => Math.min(rows.length - 1, c + 1)); }
+      else if (view === 'list' && (e.key === 'j' || e.key === 'ArrowDown')) { e.preventDefault(); setCursor((c) => Math.min(shown.length - 1, c + 1)); }
       else if (view === 'list' && (e.key === 'k' || e.key === 'ArrowUp')) { e.preventDefault(); setCursor((c) => Math.max(0, c - 1)); }
-      else if (view === 'list' && e.key === 'Enter' && rows[cursor]) { e.preventDefault(); navigate(`${base}/${rows[cursor].issue._id}`); }
+      else if (view === 'list' && e.key === 'Enter' && shown[cursor]) { e.preventDefault(); navigate(`${base}/${shown[cursor].issue._id}`); }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [data?.canEdit, view, rows, cursor, navigate, base]);
+  }, [data?.canEdit, view, shown, cursor, navigate, base]);
 
   const open = rows.filter((r) => r.issue.status !== 'done' && r.issue.status !== 'canceled').length;
 
@@ -110,6 +114,7 @@ export function IssuesPage() {
         />
         <FolderFilter tree={tree} value={folder} onChange={setFolder} />
         <span className="text-base text-muted-foreground">{open} open</span>
+        {data?.truncated && <span className="text-xs text-muted-foreground">Some columns are cut short. Filter to see the rest.</span>}
         {mobile && <NativeSelect className="phone-issue-view" aria-label="Issue view" value={view} onChange={(v) => setView(v as View)} options={[{ value: 'list', label: 'List' }, { value: 'board', label: 'Board' }]} />}
         <div data-mobile-hide className="ml-auto flex rounded-lg bg-muted p-0.5" role="group" aria-label="View">
           <Button variant="ghost" size="xs" className={cn(view === 'list' && 'bg-background text-foreground shadow-raised hover:bg-background dark:bg-white/10')} aria-pressed={view === 'list'} onClick={() => setView('list')}>
@@ -133,7 +138,7 @@ export function IssuesPage() {
           Issues are the work: give each one an owner, a person or an agent.
         </Empty>
       ) : view === 'list' ? (
-        <ListView rows={rows} canEdit={data.canEdit} base={base} cursor={cursor} setCursor={setCursor} onAdd={setCreating} tree={tree} />
+        <ListView rows={rows} canEdit={data.canEdit} base={base} cursor={cursor} setCursor={setCursor} collapsed={collapsed} setCollapsed={setCollapsed} onAdd={setCreating} tree={tree} />
       ) : (
         <BoardView rows={rows} canEdit={data.canEdit} base={base} onAdd={setCreating} tree={tree} />
       )}
@@ -160,6 +165,8 @@ function ListView({
   base,
   cursor,
   setCursor,
+  collapsed,
+  setCollapsed,
   onAdd,
   tree,
 }: {
@@ -168,10 +175,11 @@ function ListView({
   base: string;
   cursor: number;
   setCursor: (i: number) => void;
+  collapsed: Record<string, boolean>;
+  setCollapsed: Dispatch<SetStateAction<Record<string, boolean>>>;
   onAdd: (s: Status) => void;
   tree: FolderTree;
 }) {
-  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({ done: true, canceled: true });
   const act = useIssueActions();
   const navigate = useNavigate();
   const mobile = useIsMobile();
