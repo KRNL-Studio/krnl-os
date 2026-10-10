@@ -27,7 +27,13 @@ import { atLeast } from '@/shell/workspace';
 import { FolderPicker } from '@/folders/FolderUI';
 import { useFileItem, useFolders } from '@/folders/model';
 
+/** Keyed by issue, so one issue's drafts and editor state never carry over to another. */
 export function IssueDetail() {
+  const { issueId } = useParams();
+  return <IssueDetailView key={issueId} />;
+}
+
+function IssueDetailView() {
   const { projectId, issueId } = useParams();
   const w = useWorkspace();
   const entry = useProject(projectId)!;
