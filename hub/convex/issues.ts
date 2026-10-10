@@ -421,7 +421,8 @@ export const remove = mutation({
     const issue = await ctx.db.get('issues', issueId);
     if (!issue) fail('not_found', 'No such issue');
     const me = await requireMember(ctx, issue.workspaceId);
-    if (!(await access(ctx, me).open(issue.folderId))) fail('not_found', 'No such issue');
+    // Deleting is editing: the issue's current project access and folder decide it, before the creator/admin rule.
+    await assertCanAt(ctx, me, issue, 'issues', 'edit', 'issue');
     if (issue.creatorId !== me._id && !isAdmin(me)) fail('forbidden', 'Only whoever filed it, or an admin, can delete an issue');
     const activity = await ctx.db.query('issueActivity').withIndex('by_issueId', (q) => q.eq('issueId', issueId)).take(1000);
     for (const a of activity) await ctx.db.delete('issueActivity', a._id);

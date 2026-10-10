@@ -259,12 +259,21 @@ async function own(ctx: MutationCtx, id: Id<'messages'>) {
   return { m, me, channel };
 }
 
+/** Whether this member may still change a message: they must be able to comment in its channel, where
+ *  the channel is filed now. Viewing is not enough. The app and the agent API both check it here. */
+export async function assertCanWrite(ctx: MutationCtx, me: Doc<'members'>, m: Doc<'messages'>) {
+  const channel = await ctx.db.get('channels', m.channelId);
+  if (!channel) fail('not_found', 'That message is gone');
+  await assertCanAt(ctx, me, channel, 'chat', 'comment', 'message');
+}
+
 export const edit = mutation({
   args: { id: v.id('messages'), body: v.string() },
   returns: v.null(),
   handler: async (ctx, { id, body }) => {
     const { m, me } = await own(ctx, id);
     if (m.authorId !== me._id) fail('forbidden', 'You can only edit your own messages');
+    await assertCanWrite(ctx, me, m);
     const clean = body.trim();
     if (!clean) fail('bad_request', 'A message cannot be empty; delete it instead');
     const mentions: Id<'members'>[] = [];
@@ -284,6 +293,7 @@ export const remove = mutation({
   handler: async (ctx, { id }) => {
     const { m, me } = await own(ctx, id);
     if (m.authorId !== me._id && !isAdmin(me)) fail('forbidden', 'You can only delete your own messages');
+    await assertCanWrite(ctx, me, m);
     await removeMessage(ctx, m);
     return null;
   },

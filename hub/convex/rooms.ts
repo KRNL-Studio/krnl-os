@@ -3,7 +3,7 @@ import { RateLimiter, MINUTE } from '@convex-dev/rate-limiter';
 import { components } from './_generated/api';
 import { mutation, query } from './_generated/server';
 import { perms as permsV, role as roleV } from './schema';
-import { ALL_EDIT, fail, isAdmin, requireMember, requireUser, type Perms } from './lib/access';
+import { ALL_EDIT, clearGrants, fail, isAdmin, requireMember, requireUser, type Perms } from './lib/access';
 
 const limiter = new RateLimiter(components.rateLimiter, {
   // Codes are short enough to type, so guessing them must be slow.
@@ -170,8 +170,12 @@ export const enter = mutation({
       memberId = await ctx.db.insert('members', { workspaceId: c.workspaceId, kind: 'human', userId: user._id, name: user.name, role: c.role });
     } else {
       memberId = existing._id;
-      // Someone let back in comes back with what this code grants, not what they had.
-      if (existing.removed) await ctx.db.patch('members', memberId, { removed: false, role: c.role });
+      // Someone let back in comes back with what this code grants, not what they had: any grant left from before
+      // their removal goes first, so only this code's access is in force.
+      if (existing.removed) {
+        await clearGrants(ctx, memberId);
+        await ctx.db.patch('members', memberId, { removed: false, role: c.role });
+      }
     }
     // Owners and admins already reach everything; a member re-entering a code they already used
     // gains nothing. Neither should burn one of the code's uses.

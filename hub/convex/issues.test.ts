@@ -60,5 +60,21 @@ test('comments notify assignee and creator; view-only cannot comment or edit', a
   expect(seen).toMatchObject({ canEdit: false, canComment: false });
   await expect(client.mutation(api.issues.comment, { issueId: i.id, body: 'x' })).rejects.toThrow(/comment access to issues/);
   await expect(client.mutation(api.issues.update, { issueId: i.id, title: 'x' })).rejects.toThrow(/edit access to issues/);
-  await expect(client.mutation(api.issues.remove, { issueId: i.id })).rejects.toThrow(/filed it/);
+  await expect(client.mutation(api.issues.remove, { issueId: i.id })).rejects.toThrow(/edit access to issues/);
+});
+
+test('a creator whose issue access is revoked cannot delete the issue (ISSUE-1)', async () => {
+  const { owner, ws, vale, priya } = await world();
+  const mine = await priya.mutation(api.issues.create, { projectId: vale, title: 'Unfiled' });
+  const view = { chat: 'view', issues: 'view', docs: 'view', boards: 'view', agents: 'none' } as const;
+  const members = await owner.query(api.members.list, { workspaceId: ws });
+  const priyaId = members.find((m) => m.member.name === 'Priya')!.member._id;
+  await owner.mutation(api.members.setAccess, { memberId: priyaId, perms: view });
+  await expect(priya.mutation(api.issues.remove, { issueId: mine.id })).rejects.toThrow(/edit access to issues/);
+  expect(await owner.query(api.issues.get, { issueId: mine.id })).not.toBeNull();
+  // The creator still can, once it can edit again.
+  await owner.mutation(api.members.setAccess, { memberId: priyaId, perms: null });
+  await owner.mutation(api.members.setAccess, { memberId: priyaId, projectId: vale, perms: { ...view, issues: 'edit' } });
+  await priya.mutation(api.issues.remove, { issueId: mine.id });
+  expect(await owner.query(api.issues.get, { issueId: mine.id })).toBeNull();
 });
