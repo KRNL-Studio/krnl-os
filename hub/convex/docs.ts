@@ -43,9 +43,11 @@ export const list = query({
     const ac = access(ctx, me);
     const perms = await ac.perms(projectId);
     if (!atLeast(perms.docs, 'view')) return null;
+    // The newest 1000 pages in the project: a page is listed as soon as it is made, however many older rows exist.
     const rows = await ctx.db
       .query('docs')
       .withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', workspaceId).eq('projectId', projectId))
+      .order('desc')
       .take(1000);
     // A child page is filed wherever its top page is; one whose top page cannot be found counts as restricted.
     const byId = new Map<string, Doc<'docs'>>(rows.map((d) => [d._id, d]));

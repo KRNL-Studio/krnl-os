@@ -145,6 +145,7 @@ export default defineSchema({
     ),
   })
     .index('by_workspaceId_and_projectId', ['workspaceId', 'projectId'])
+    .index('by_folderId', ['folderId'])
     .index('by_workspaceId', ['workspaceId']),
   databaseRows: defineTable({
     workspaceId: v.id('workspaces'),
@@ -314,7 +315,9 @@ export default defineSchema({
     name: v.string(),
     topic: v.optional(v.string()),
     lastMessageAt: v.optional(v.number()),
-  }).index('by_workspaceId_and_projectId', ['workspaceId', 'projectId']),
+  })
+    .index('by_workspaceId_and_projectId', ['workspaceId', 'projectId'])
+    .index('by_folderId', ['folderId']),
 
   messages: defineTable({
     workspaceId: v.id('workspaces'),
@@ -434,6 +437,7 @@ export default defineSchema({
     .index('by_workspaceId_and_title', ['workspaceId', 'title'])
     .index('by_workspaceId_and_sourceId', ['workspaceId', 'sourceId'])
     .index('by_workspaceId_and_projectId', ['workspaceId', 'projectId'])
+    .index('by_folderId', ['folderId'])
     .index('by_parentId', ['parentId'])
     .searchIndex('search_markdown', { searchField: 'markdown', filterFields: ['workspaceId'] })
     .searchIndex('search_title', { searchField: 'title', filterFields: ['workspaceId'] }),
@@ -539,7 +543,8 @@ export default defineSchema({
     archived: v.boolean(),
   })
     .index('by_workspaceId', ['workspaceId'])
-    .index('by_workspaceId_and_projectId', ['workspaceId', 'projectId']),
+    .index('by_workspaceId_and_projectId', ['workspaceId', 'projectId'])
+    .index('by_folderId', ['folderId']),
 
   boardOps: defineTable({
     boardId: v.id('boards'),

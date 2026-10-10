@@ -1160,7 +1160,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       const rows = await ctx.db.query('channels').withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', me.workspaceId).eq('projectId', project?._id)).take(100);
       id = (ctx.db.normalizeId('channels', ref) ?? rows.find((c) => c.name === ref.replace(/^#/, ''))?._id) ?? fail('not_found', `No channel "${ref}"`);
     }
-    const item = (await ctx.db.get(({ issue: 'issues', doc: 'docs', board: 'boards', channel: 'channels' } as const)[kind], id as never)) as { projectId?: Id<'projects'> } | null;
+    const item = (await ctx.db.get(({ issue: 'issues', doc: 'docs', board: 'boards', channel: 'channels', database: 'databases' } as const)[kind], id as never)) as { projectId?: Id<'projects'> } | null;
     const home = item?.projectId ? (await ctx.db.get('projects', item.projectId)) ?? undefined : undefined;
     const ac = access(ctx, me);
     const folder = await folderFor(ac, home, str(a, 'folder', 200));
