@@ -1,4 +1,4 @@
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
 import { Transform } from '@tiptap/pm/transform';
 import { api, internal } from './_generated/api';
 import { blocksNode, documentBlocks, parseDocument } from './lib/document';
@@ -474,6 +474,25 @@ test('edits and historical restores reset superseded pages to draft without stal
   expect(edited.revision).toBe(beforeEdit.revision + 1);
   expect(restored.revision).toBe(beforeRestore.revision + 1);
   await expectDraft();
+});
+
+test('steps past the retention window are dropped once a newer edit lands; the page still reads and steps behind the window do not', async () => {
+  const { owner, docId, read } = await world();
+  for (const markdown of ['Edit one', 'Edit two']) {
+    const current = await read();
+    await owner.action(internal.docsNode.writeDocument, { docId, markdown, expectedRevision: current.revision });
+  }
+  await expect(owner.query(api.prosemirror.getSteps, { id: docId, version: 1 })).resolves.toMatchObject({ steps: expect.any(Array) });
+  vi.useFakeTimers({ toFake: ['Date'] });
+  try {
+    vi.setSystemTime(Date.now() + 15 * 24 * 3600_000);
+    const current = await read();
+    await owner.action(internal.docsNode.writeDocument, { docId, markdown: 'Much later', expectedRevision: current.revision });
+  } finally {
+    vi.useRealTimers();
+  }
+  await expect(owner.query(api.prosemirror.getSteps, { id: docId, version: 1 })).rejects.toThrow(/Missing steps/);
+  expect((await read()).markdown).toContain('Much later');
 });
 
 test('one person typing keeps one revision per editing session while guards still advance', async () => {
