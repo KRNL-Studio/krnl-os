@@ -1033,3 +1033,17 @@ test('search is scoped to the project unless the whole workspace is asked for; h
     }),
   ).rejects.toThrow('not both');
 });
+
+test('a details save from a form loaded before another save is refused, and changes nothing', async () => {
+  const { owner, importDoc } = await world();
+  const { docId } = await importDoc('details-version', { title: 'Details' });
+  const first = await owner.mutation(api.knowledge.updateMetadata, { docId, expectedMetadataVersion: 0, tags: ['a'] });
+  expect(first.metadataVersion).toBe(1);
+  await expect(
+    owner.mutation(api.knowledge.updateMetadata, { docId, expectedMetadataVersion: 0, tags: ['stale'], status: 'in_review' }),
+  ).rejects.toThrow('These details changed');
+  const doc = (await owner.query(api.docs.get, { docId }))!.doc;
+  expect(doc.tags).toEqual(['a']);
+  expect(doc.status).toBe('draft');
+  expect(doc.metadataVersion).toBe(1);
+});

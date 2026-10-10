@@ -58,6 +58,9 @@ const callerArgs = {
 export type KnowledgeCaller = { tokenHash?: string; agent?: string; mcpTokenHash?: string };
 const metadataArgs = {
   expectedRevision: v.optional(v.number()),
+  // The details version the caller last read. Metadata saves do not advance the content revision,
+  // so this is what stops a stale form from overwriting another editor's details.
+  expectedMetadataVersion: v.optional(v.number()),
   docType: v.optional(docType),
   status: v.optional(status),
   tags: v.optional(v.array(v.string())),
@@ -675,7 +678,14 @@ export async function updateMetadataFor(ctx: MutationCtx, me: Doc<'members'>, ar
     if (args.expectedRevision !== (doc.revision ?? 0))
       fail('conflict', 'Document changed; review its current content before updating metadata');
   }
-  const patch: Partial<Doc<'docs'>> = { updatedAt: Date.now(), updatedBy: me._id };
+  if (args.expectedMetadataVersion !== undefined) {
+    if (!Number.isSafeInteger(args.expectedMetadataVersion) || args.expectedMetadataVersion < 0)
+      fail('bad_request', 'Invalid metadata version');
+    if (args.expectedMetadataVersion !== (doc.metadataVersion ?? 0))
+      fail('conflict', 'These details changed since you opened them; review the current details before saving');
+  }
+  const metadataVersion = (doc.metadataVersion ?? 0) + 1;
+  const patch: Partial<Doc<'docs'>> = { updatedAt: Date.now(), updatedBy: me._id, metadataVersion };
   if (args.docType !== undefined) patch.docType = args.docType;
   if (args.tags !== undefined) patch.tags = tags(args.tags);
   if (args.reviewDueAt !== undefined) patch.reviewDueAt = reviewDate(args.reviewDueAt);
@@ -726,11 +736,11 @@ export async function updateMetadataFor(ctx: MutationCtx, me: Doc<'members'>, ar
     await recordDocument(ctx, doc._id, me._id, `Status: ${old} → ${next}`, undefined, { kind: 'status' });
   }
   await ctx.db.patch('docs', doc._id, patch);
-  return null;
+  return { metadataVersion };
 }
 export const updateMetadata = mutation({
   args: { docId: v.id('docs'), ...metadataArgs },
-  returns: v.null(),
+  returns: v.object({ metadataVersion: v.number() }),
   handler: async (ctx, a) => updateMetadataFor(ctx, await docHuman(ctx, a.docId), a),
 });
 

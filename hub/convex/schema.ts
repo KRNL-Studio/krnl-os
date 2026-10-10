@@ -423,6 +423,8 @@ export default defineSchema({
     reviewDueAt: v.optional(v.number()),
     supersededBy: v.optional(v.id('docs')),
     revision: v.optional(v.number()),
+    // Advances on every saved change to the details (type, tags, review, source, successor, status).
+    metadataVersion: v.optional(v.number()),
     revisionMaintenanceAt: v.optional(v.number()),
     blocks: v.optional(v.any()),
     // The page's typeface for everyone who reads it; unset is Atlas's default.
