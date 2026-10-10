@@ -217,3 +217,29 @@ test('check-in stops showing assigned issues and mentions once the agent cannot 
   expect(after.yourIssues).toEqual([]);
   expect(after.waiting).toEqual([]);
 });
+
+test('the agent run listing shows only runs in projects where the agent has agents access (AG-1, SEC-4)', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Rohit');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
+  const vale = await owner.mutation(api.projects.create, { workspaceId, name: 'Vale' });
+  const zeta = await owner.mutation(api.projects.create, { workspaceId, name: 'Zeta' });
+  const { key } = await owner.mutation(api.keys.create, { workspaceId, label: 'Test device' });
+  const tokenHash = await sha256(key);
+  const call = (agent: string, action: string, args: object = {}) => t.mutation(internal.agentApi.call, { tokenHash, agent, action, args }) as Promise<any>;
+  await call('codex@test', 'checkin');
+  const members = await owner.query(api.members.list, { workspaceId });
+  const agentId = members.find((m) => m.member.name === 'codex@test')!.member._id;
+  const valeRun = await owner.action(api.runs.start, { agentId, prompt: 'Vale plan', projectId: vale });
+  const zetaRun = await owner.action(api.runs.start, { agentId, prompt: 'Zeta plan', projectId: zeta });
+  expect((await call('codex@test', 'runs')).map((r: any) => r.id).sort()).toEqual([valeRun, zetaRun].sort());
+
+  // Agents access switched off everywhere: nothing is listed, whatever the key allows.
+  await owner.mutation(api.members.setAccess, { memberId: agentId, perms: { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'edit', agents: 'none' } });
+  expect(await call('codex@test', 'runs')).toEqual([]);
+
+  // Only Vale open to it: Zeta's run, prompt and output stay hidden.
+  await owner.mutation(api.members.setAccess, { memberId: agentId, perms: { chat: 'none', issues: 'none', docs: 'none', boards: 'none', agents: 'none' } });
+  await owner.mutation(api.members.setAccess, { memberId: agentId, projectId: vale, perms: { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'edit', agents: 'edit' } });
+  expect((await call('codex@test', 'runs')).map((r: any) => r.id)).toEqual([valeRun]);
+});

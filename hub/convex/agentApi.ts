@@ -1100,12 +1100,9 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       if (statusIn && statusIn !== s) continue;
       rows.push(...(await ctx.db.query('runs').withIndex('by_workspaceId_and_status', (q) => q.eq('workspaceId', me.workspaceId).eq('status', s)).order('desc').take(20)));
     }
-    // A run about something in a folder this agent cannot see carries its words.
+    // Only runs this agent may see: agents access to their project, and what they are about open to it (lib/access.ts runVisible).
     const ac = access(ctx, me);
-    const hidden = async (r: Doc<'runs'>) =>
-      (r.issueId && !(await ac.open((await ctx.db.get('issues', r.issueId))?.folderId))) ||
-      (r.channelId && !(await ac.open((await ctx.db.get('channels', r.channelId))?.folderId)));
-    const seen = (await ac.hidesAny()) ? await filterAsync(rows, async (r) => !(await hidden(r))) : rows;
+    const seen = await filterAsync(rows, (r) => ac.runVisible(r));
     return Promise.all(
       seen
         .filter((r) => !to || r.agentId === to._id)

@@ -494,8 +494,10 @@ export function access(ctx: Ctx, m: Doc<'members'>) {
       return { projectId: doc.projectId, folderId: top.folderId };
     },
     /** Whether a run's source is still there and in a folder this member can open. A run whose issue or
-     *  channel has been deleted fails closed: its words are not shown to anyone who is not an owner. */
+     *  channel has been deleted fails closed for anyone a folder could shut out: owners and admins are never
+     *  shut out of a folder, so they keep seeing (and stopping) such runs. */
     runFoldersOpen: async (run: Doc<'runs'>) => {
+      if ((await a.closed()).all) return true;
       if (run.issueId) {
         const i = await ctx.db.get('issues', run.issueId);
         if (!i || !(await a.open(i.folderId))) return false;
