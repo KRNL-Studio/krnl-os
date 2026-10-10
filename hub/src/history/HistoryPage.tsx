@@ -11,6 +11,7 @@ import { Input } from '@/components/ui/input';
 import { Skeleton } from '@/components/ui/skeleton';
 import { NativeSelect } from '@/components/NativeSelect';
 import { Empty, PageHeader } from '@/shell/PageHeader';
+import { useWorkspace } from '@/shell/workspace';
 import { cn } from '@/lib/utils';
 import { useIsMobile } from '@/hooks/use-mobile';
 
@@ -50,7 +51,7 @@ function Marked({ text, q }: { text: string; q: string }) {
 export function Labels({ s }: { s: { kind?: string; outcome?: string; topic?: string; flagged?: boolean } }) {
   return (
     <>
-      {s.topic && <Badge variant="secondary">{s.topic}</Badge>}
+      {s.topic && <Badge>{s.topic}</Badge>}
       {s.kind && <Badge variant="outline">{s.kind}</Badge>}
       {s.outcome && <Badge variant="outline">{s.outcome}</Badge>}
       {s.flagged && <CircleAlert className="size-3.5 text-room-boards" aria-label="Some labels are low confidence" />}
@@ -62,6 +63,7 @@ const row = 'history-list-row block w-full rounded-md px-2 py-2.5 text-left hove
 const all = { value: '', label: '' };
 
 function Browse({ base }: { base: string }) {
+  const w = useWorkspace();
   const mobile = useIsMobile();
   const [text, setText] = useState('');
   const [f, setF] = useState({ project: '', kind: '', outcome: '', topic: '' });
@@ -80,7 +82,7 @@ function Browse({ base }: { base: string }) {
 
   return (
     <>
-      <PageHeader title="History">
+      <PageHeader trail={[{ label: w.workspace.name, to: `/w/${w.workspace._id}/inbox` }, { label: 'History' }]}>
         <Button variant="ghost" size="sm" aria-haspopup="dialog" onClick={() => setImporting(true)}><Upload /> <span className="hidden sm:inline">Import from claude.ai / ChatGPT</span><span className="sm:hidden">Import</span></Button>
         <Button variant="ghost" size="sm" aria-label="History map" render={<Link to={`${base}/map`} />}><Network /> Map</Button>
       </PageHeader>
@@ -105,20 +107,20 @@ function Browse({ base }: { base: string }) {
             {q.length >= 2 ? (
               <div className="mt-4" aria-label="Results">
                 {found === undefined && [0, 1, 2].map((i) => <Skeleton key={i} className="my-3 h-14" />)}
-                {found && !found.messages.length && !found.sessions.length && !found.items.length && <p className="py-8 text-center text-sm text-muted-foreground">Nothing matches “{q}”.</p>}
+                {found && !found.messages.length && !found.sessions.length && !found.items.length && <p className="py-8 text-center text-base text-muted-foreground">Nothing matches “{q}”.</p>}
                 {!!found?.sessions.length && <Section title="Sessions">{found.sessions.map((s) => (
                   <li key={s.sessionId}>
                     <button type="button" onClick={() => navigate(`${base}/${s.sessionId}`)} className={row}>
-                      <span className="flex flex-wrap items-center gap-1.5 text-xs"><span className="truncate text-sm font-medium">{s.title}</span><Badge variant="outline">{s.project}</Badge><Labels s={s} /></span>
-                      {s.summary && <span className="mt-1 line-clamp-2 block text-sm text-muted-foreground"><Marked text={s.summary} q={q} /></span>}
+                      <span className="flex flex-wrap items-center gap-1.5 text-xs"><span className="truncate text-base font-medium">{s.title}</span><Badge variant="outline">{s.project}</Badge><Labels s={s} /></span>
+                      {s.summary && <span className="mt-1 line-clamp-2 block text-base text-muted-foreground"><Marked text={s.summary} q={q} /></span>}
                     </button>
                   </li>
                 ))}</Section>}
                 {!!found?.items.length && <Section title="Decisions and open work">{found.items.map((i) => (
                   <li key={i.id}>
                     <button type="button" onClick={() => navigate(`${base}/${i.sessionId}?seq=${i.seq}`)} className={row}>
-                      <span className="flex items-center gap-1.5 text-xs text-muted-foreground"><Badge variant={i.type === 'decision' ? 'secondary' : 'outline'}>{i.type === 'decision' ? 'decision' : 'open'}{i.state ? ` · ${i.state}` : ''}</Badge><span className="truncate">{i.title}</span>{i.flagged && <CircleAlert className="size-3.5 text-room-boards" aria-label="Low confidence" />}</span>
-                      <span className={cn('mt-1 block text-sm', i.state && 'text-muted-foreground line-through')}><Marked text={i.text} q={q} /></span>
+                      <span className="flex items-center gap-1.5 text-xs text-muted-foreground"><Badge tone={i.type === 'decision' ? 'accent' : 'neutral'} variant={i.type === 'decision' ? 'soft' : 'outline'}>{i.type === 'decision' ? 'decision' : 'open'}{i.state ? ` · ${i.state}` : ''}</Badge><span className="truncate">{i.title}</span>{i.flagged && <CircleAlert className="size-3.5 text-room-boards" aria-label="Low confidence" />}</span>
+                      <span className={cn('mt-1 block text-base', i.state && 'text-muted-foreground line-through')}><Marked text={i.text} q={q} /></span>
                     </button>
                   </li>
                 ))}</Section>}
@@ -128,10 +130,10 @@ function Browse({ base }: { base: string }) {
                       <span className="flex items-center gap-2 text-xs text-muted-foreground">
                         <span className="truncate font-medium text-foreground">{h.title}</span>
                         <Badge variant="outline">{h.project}</Badge>
-                        {h.automated && <Badge variant="secondary">agent run</Badge>}
+                        {h.automated && <Badge>agent run</Badge>}
                         <span className="shrink-0">{h.role === 'user' ? 'you' : 'assistant'} · {format(h.at, 'd MMM yyyy')}</span>
                       </span>
-                      <span className="mt-1 line-clamp-3 text-sm text-muted-foreground"><Marked text={h.text} q={q} /></span>
+                      <span className="mt-1 line-clamp-3 text-base text-muted-foreground"><Marked text={h.text} q={q} /></span>
                     </button>
                   </li>
                 ))}</Section>}
@@ -143,10 +145,10 @@ function Browse({ base }: { base: string }) {
                   <li key={s._id}>
                     <Link to={`${base}/${s._id}`} className={cn(row, 'flex items-center gap-3')}>
                       <span className="min-w-0 flex-1">
-                        <span className="history-list-title block truncate text-sm font-medium">{s.heading ?? s.title}</span>
+                        <span className="history-list-title block truncate text-base font-medium">{s.heading ?? s.title}</span>
                         <span className="block truncate text-xs text-muted-foreground">{s.summary ?? `${s.messageCount} messages`} · {formatDistanceToNowStrict(s.endedAt, { addSuffix: true })}</span>
                       </span>
-                      <span className="hidden shrink-0 items-center gap-1.5 sm:flex">{s.automated && <Badge variant="secondary">agent run</Badge>}<Labels s={s} /><Badge variant="outline">{s.project}</Badge></span>
+                      <span className="hidden shrink-0 items-center gap-1.5 sm:flex">{s.automated && <Badge>agent run</Badge>}<Labels s={s} /><Badge variant="outline">{s.project}</Badge></span>
                     </Link>
                   </li>
                 ))}
@@ -167,13 +169,14 @@ function Browse({ base }: { base: string }) {
 function Section({ title, children }: { title: string; children: React.ReactNode }) {
   return (
     <section className="mb-4">
-      <h2 className="px-2 text-[11px] font-medium tracking-wide text-muted-foreground uppercase">{title}</h2>
+      <h2 className="px-2 text-2xs font-medium tracking-wide text-muted-foreground uppercase">{title}</h2>
       <ul className="divide-y divide-border/60">{children}</ul>
     </section>
   );
 }
 
 function Session({ id, base }: { id: Id<'historySessions'>; base: string }) {
+  const w = useWorkspace();
   const [params] = useSearchParams();
   const hit = params.has('seq') ? Number(params.get('seq')) : undefined;
   const [from, setFrom] = useState(Math.max(0, (hit ?? 0) - 15));
@@ -198,7 +201,13 @@ function Session({ id, base }: { id: Id<'historySessions'>; base: string }) {
   };
   return (
     <>
-      <PageHeader back={{ to: base, label: 'Back to history' }} title={data?.session.heading ?? data?.session.title ?? 'Session'}>
+      <PageHeader
+        trail={[
+          { label: w.workspace.name, to: `/w/${w.workspace._id}/inbox` },
+          { label: 'History', to: base },
+          { label: data?.session.heading ?? data?.session.title ?? 'Session' },
+        ]}
+      >
         <Button variant="ghost" size="sm" className="max-md:hidden" aria-label="Back to history" render={<Link to={base} />}><ArrowLeft /> Back</Button>
       </PageHeader>
       <div className="mx-auto w-full max-w-3xl px-4 py-5">
@@ -210,20 +219,20 @@ function Session({ id, base }: { id: Id<'historySessions'>; base: string }) {
               {data.session.project} · {data.session.source}{data.session.branch ? ` · ${data.session.branch}` : ''} · {format(data.session.startedAt, 'd MMM yyyy, HH:mm')} · {total} messages
             </p>
             <div className="mb-3 flex flex-wrap items-center gap-1.5">
-              {data.session.automated && <Badge variant="secondary">agent run</Badge>}
+              {data.session.automated && <Badge>agent run</Badge>}
               {data.parent && <Link to={`${base}/${data.parent.id}`} className="text-xs underline underline-offset-2">spawned by {data.parent.title}</Link>}
               <Labels s={data.session} />
             </div>
             {!!data.children.length && (
               <p className="mb-3 text-xs text-muted-foreground">Agent runs it started: {data.children.map((c, i) => <span key={c.id}>{i > 0 && ', '}<Link to={`${base}/${c.id}`} className="underline underline-offset-2">{c.title.slice(0, 40)}</Link></span>)}</p>
             )}
-            {data.session.summary && <p className="mb-4 text-sm leading-relaxed">{data.session.summary}</p>}
+            {data.session.summary && <p className="mb-4 text-base leading-relaxed">{data.session.summary}</p>}
             {!!data.items.length && (
               <ul className="mb-5 space-y-1 rounded-lg border bg-muted/30 p-2.5" aria-label="Decisions and open work">
                 {data.items.map((i, k) => (
                   <li key={k}>
-                    <button type="button" onClick={() => jump(i.seq)} className="flex w-full items-start gap-2 rounded px-1.5 py-1 text-left text-sm hover:bg-muted/70">
-                      <Badge variant={i.type === 'decision' ? 'secondary' : 'outline'} className="mt-0.5 shrink-0">{i.type === 'decision' ? 'decision' : 'open'}{i.state ? ` · ${i.state}` : ''}</Badge>
+                    <button type="button" onClick={() => jump(i.seq)} className="flex w-full items-start gap-2 rounded px-1.5 py-1 text-left text-base hover:bg-muted/70">
+                      <Badge tone={i.type === 'decision' ? 'accent' : 'neutral'} variant={i.type === 'decision' ? 'soft' : 'outline'} className="mt-0.5 shrink-0">{i.type === 'decision' ? 'decision' : 'open'}{i.state ? ` · ${i.state}` : ''}</Badge>
                       <span className={cn(i.state && 'text-muted-foreground line-through')}>{i.text}</span>
                       {i.flagged && <CircleAlert className="mt-0.5 size-3.5 shrink-0 text-room-boards" aria-label="Low confidence" />}
                     </button>
@@ -235,8 +244,8 @@ function Session({ id, base }: { id: Id<'historySessions'>; base: string }) {
             <ol className="space-y-3">
               {rows.map((m) => (
                 <li key={m.seq} id={`m-${m.seq}`} className={cn('scroll-mt-20 rounded-lg border px-3 py-2.5', m.role === 'user' ? 'bg-muted/40' : 'bg-card', m.seq === target && 'border-room-boards ring-2 ring-room-boards/40')}>
-                  <p className="mb-1 text-[11px] font-medium tracking-wide text-muted-foreground uppercase">{m.role === 'user' ? 'You' : 'Assistant'} · {format(m.at, 'd MMM, HH:mm')}</p>
-                  <p className="text-sm leading-relaxed break-words whitespace-pre-wrap">{m.text}</p>
+                  <p className="mb-1 text-2xs font-medium tracking-wide text-muted-foreground uppercase">{m.role === 'user' ? 'You' : 'Assistant'} · {format(m.at, 'd MMM, HH:mm')}</p>
+                  <p className="text-base leading-relaxed break-words whitespace-pre-wrap">{m.text}</p>
                 </li>
               ))}
             </ol>

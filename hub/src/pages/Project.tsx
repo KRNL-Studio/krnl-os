@@ -1,21 +1,23 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
 import { useQuery } from 'convex/react';
-import { Link, Navigate, Route, Routes, useParams } from 'react-router';
+import { Link, Route, Routes, useParams } from 'react-router';
 import { formatDistanceToNowStrict } from 'date-fns';
-import { ArrowRight, Bot, ChevronDown, CircleDot, FileText, Folder as FolderIcon, FolderPlus, Hash, MessageSquare, UserPlus, Users, Waypoints } from 'lucide-react';
+import { ArrowRight, Bot, ChevronDown, FileText, Folder as FolderIcon, FolderPlus, Table2, UserPlus, Users } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
-import type { Doc, Id } from '../../convex/_generated/dataModel';
+import type { Id } from '../../convex/_generated/dataModel';
 import type { FunctionReturnType } from 'convex/server';
 import { Button } from '@/components/ui/button';
 import { cn } from '@/lib/utils';
 import { Avatar } from '@/shell/Avatar';
-import { BoardThumbnail, BoardsPage } from '@/boards/BoardsPage';
-import { STATUS, StatusIcon, type Status } from '@/issues/meta';
+import { BoardsPage } from '@/boards/BoardsPage';
+import { StatusPill, type Status } from '@/issues/meta';
 import { ProjectChat } from '@/chat/ChatPage';
 import { IssuesPage } from '@/issues/IssuesPage';
 import { IssueDetail } from '@/issues/IssueDetail';
 import { DocsPage } from '@/docs/DocsPage';
 import { Empty, PageHeader } from '@/shell/PageHeader';
+import { homeCrumb } from '@/shell/crumbs';
+import { ProjectMark } from '@/shell/ProjectMark';
 import { InviteDialog } from '@/shell/InviteDialog';
 import { useOnline } from '@/shell/presence';
 import { PRESETS, presetOf } from '@/shell/access';
@@ -31,9 +33,8 @@ const BoardRoute = lazy(() => import('@/boards/BoardPage').then((m) => ({ defaul
 
 export function ProjectPage() {
   const { projectId } = useParams();
-  const w = useWorkspace();
   const entry = useProject(projectId);
-  if (!entry) return <Navigate to={`/w/${w.workspace._id}/inbox`} replace />;
+  if (!entry) return <ProjectNotFound />;
   return (
     <Routes>
       <Route index element={<Overview />} />
@@ -52,17 +53,28 @@ export function ProjectPage() {
   );
 }
 
-function ProjectCrumb() {
-  const { projectId } = useParams();
-  const entry = useProject(projectId)!;
+/** A project id that is not here, or not yours: say so, rather than landing somewhere else. */
+function ProjectNotFound() {
+  const w = useWorkspace();
+  const inbox = `/w/${w.workspace._id}/inbox`;
   return (
-    <span className="flex items-center gap-1.5">
-      <span className="size-2.5 rounded-sm" style={{ background: entry.project.color }} aria-hidden />
-      {entry.project.name}
-    </span>
+    <>
+      <PageHeader trail={[{ label: w.workspace.name, to: inbox }, { label: 'Project not found' }]} />
+      <Empty
+        title="This project is not here"
+        action={
+          <Button variant="outline" size="sm" render={<Link to={inbox} />}>
+            Go to inbox
+          </Button>
+        }
+      >
+        It may have been removed, or you do not have access to it. Pick another project from the sidebar.
+      </Empty>
+    </>
   );
 }
 
+/** Project home: what needs a look, in the order of the Nav v1 sheet. */
 function Overview() {
   const { projectId } = useParams();
   const w = useWorkspace();
@@ -70,10 +82,9 @@ function Overview() {
   const [invite, setInvite] = useState(false);
   const people = usePeople(project._id);
   const base = `/w/${w.workspace._id}/p/${project._id}`;
-  const channels = w.channels.filter((c) => c.projectId === project._id);
   return (
     <>
-      <PageHeader title={project.name}>
+      <PageHeader trail={[{ label: w.workspace.name, to: `/w/${w.workspace._id}/inbox` }, { label: <ProjectMark name={project.name} color={project.color} /> }]}>
         {people && <LiveNow people={people} />}
         {isAdmin(w) && (
           <Button variant="outline" size="sm" aria-haspopup="dialog" onClick={() => setInvite(true)}>
@@ -81,27 +92,197 @@ function Overview() {
           </Button>
         )}
       </PageHeader>
-      <div className="animate-rise mx-auto w-full max-w-5xl px-4 py-8 sm:px-6 sm:py-10">
-        <div className="flex items-center gap-4">
-          <span className="flex size-14 shrink-0 items-center justify-center rounded-2xl font-display text-2xl font-bold text-white shadow-[inset_0_1px_0_rgb(255_255_255/0.25),0_6px_18px_-6px_rgb(0_0_0/0.35)]" style={{ background: `linear-gradient(155deg, color-mix(in oklch, ${project.color}, white 20%), ${project.color})` }} aria-hidden>
+      <div className="animate-rise mx-auto w-full max-w-6xl px-4 py-6 sm:px-6 sm:py-8">
+        <div className="flex items-center gap-3.5">
+          <span className="flex size-11 shrink-0 items-center justify-center rounded-xl font-display text-xl font-bold text-white shadow-[inset_0_1px_0_rgb(255_255_255/0.25),0_4px_12px_-6px_rgb(0_0_0/0.35)]" style={{ background: `linear-gradient(155deg, color-mix(in oklch, ${project.color}, white 20%), ${project.color})` }} aria-hidden>
             {project.name[0]}
           </span>
           <div className="min-w-0">
-            <h2 className="truncate font-display text-[2rem] leading-tight font-bold tracking-[-0.035em]">{project.name}</h2>
-            <p className="mt-0.5 text-sm text-muted-foreground">{project.description || `Issues are ${project.key}-1, ${project.key}-2 and so on.`}</p>
+            <p className="text-md">{project.description || `Outreach, content and research for ${project.name}.`}</p>
+            <p className="mt-0.5 text-xs text-muted-foreground">
+              Issues are <span className="font-mono">{project.key}-1</span>, <span className="font-mono">{project.key}-2</span> and so on.
+            </p>
           </div>
         </div>
-        <FoldersRoom projectId={project._id} base={base} />
-        <div className="project-rooms mt-8 grid gap-3 lg:grid-cols-2">
-          {perms.issues !== 'none' && <IssuesRoom projectId={project._id} to={`${base}/issues`} />}
-          {perms.chat !== 'none' && <ChatRoom channels={channels} to={`${base}/chat`} />}
-          {perms.docs !== 'none' && <DocsRoom projectId={project._id} to={`${base}/docs`} />}
-          {perms.boards !== 'none' && <BoardsRoom projectId={project._id} to={`${base}/boards`} />}
+        <div className="mt-6 grid gap-6 lg:grid-cols-[minmax(0,1fr)_320px]">
+          <div className="flex min-w-0 flex-col gap-6">
+            {perms.docs !== 'none' && <RecentPages projectId={project._id} to={`${base}/docs`} base={base} />}
+            {perms.docs !== 'none' && <DatabasesCard projectId={project._id} base={base} />}
+            {perms.docs !== 'none' && <ActivityCard projectId={project._id} />}
+            <FoldersRoom projectId={project._id} base={base} />
+          </div>
+          <div className="flex min-w-0 flex-col gap-6">
+            {perms.issues !== 'none' && <OpenIssues projectId={project._id} to={`${base}/issues`} base={base} />}
+            {people && <PeopleRoom people={people} />}
+          </div>
         </div>
-        {people && <PeopleRoom people={people} />}
       </div>
       <InviteDialog open={invite} onOpenChange={setInvite} projectId={project._id} />
     </>
+  );
+}
+
+const ROW = 'project-row flex min-w-0 items-center gap-2.5 rounded-lg px-2 py-2 text-sm transition-colors hover:bg-muted/60';
+
+function Quiet({ children, to, cta }: { children: React.ReactNode; to?: string; cta?: string }) {
+  return (
+    <div className="px-2 py-5 text-center text-sm text-muted-foreground">
+      <p>{children}</p>
+      {to && cta && (
+        <Link to={to} className="mt-2 inline-flex items-center gap-1 font-medium text-primary hover:underline">
+          {cta} <ArrowRight className="size-3.5" aria-hidden />
+        </Link>
+      )}
+    </div>
+  );
+}
+
+/** One section of the project home: a title with its count and where it goes, then its rows. */
+function HomeCard({
+  title,
+  count,
+  to,
+  cta = 'All',
+  children,
+}: {
+  title: string;
+  count?: number;
+  to?: string;
+  cta?: string;
+  children: React.ReactNode;
+}) {
+  return (
+    <section aria-label={title} className="flex min-w-0 flex-col rounded-xl bg-card shadow-raised">
+      <header className="flex h-10 shrink-0 items-center gap-2 px-4">
+        <h2 className="text-sm font-semibold tracking-tight">{title}</h2>
+        {count !== undefined && <span className="font-mono text-xs text-muted-foreground tabular-nums">{count}</span>}
+        {to && (
+          <Link to={to} className="ml-auto inline-flex items-center gap-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground">
+            {cta} <ArrowRight className="size-3.5" aria-hidden />
+          </Link>
+        )}
+      </header>
+      <div className="flex min-w-0 flex-col px-2 pb-2">{children}</div>
+    </section>
+  );
+}
+
+function RecentPages({ projectId, to, base }: { projectId: Id<'projects'>; to: string; base: string }) {
+  const w = useWorkspace();
+  const data = useQuery(api.docs.list, { workspaceId: w.workspace._id, projectId });
+  const docs = [...(data?.docs ?? [])].sort((a, b) => b.updatedAt - a.updatedAt);
+  return (
+    <HomeCard title="Recent pages" count={data ? docs.length : undefined} to={to} cta="All knowledge">
+      {data === undefined ? (
+        <Quiet>Loading…</Quiet>
+      ) : !docs.length ? (
+        <Quiet to={to} cta="Write the first doc">No pages yet. Specs, briefs and notes live here.</Quiet>
+      ) : (
+        <ul>
+          {docs.slice(0, 4).map((d) => (
+            <li key={d._id}>
+              <Link to={`${base}/docs/${d._id}`} className={ROW}>
+                {d.icon ? <span className="w-4 shrink-0 text-center text-md leading-none" aria-hidden>{d.icon}</span> : <FileText className="size-4 shrink-0 text-room-docs" aria-hidden />}
+                <span className="min-w-0 flex-1 truncate">{d.title}</span>
+                <span className="hidden shrink-0 text-xs text-muted-foreground sm:inline">{d.updatedBy.name.split(' ')[0]}</span>
+                <span className="shrink-0 text-xs text-muted-foreground">{formatDistanceToNowStrict(d.updatedAt, { addSuffix: true })}</span>
+              </Link>
+            </li>
+          ))}
+        </ul>
+      )}
+    </HomeCard>
+  );
+}
+
+/** The project's databases with their row counts. Opening one goes to its table. */
+function DatabasesCard({ projectId, base }: { projectId: Id<'projects'>; base: string }) {
+  const w = useWorkspace();
+  const data = useQuery(api.databases.list, { workspaceId: w.workspace._id, projectId }) as
+    | { _id: Id<'databases'>; name: string; rowCount: number }[]
+    | undefined;
+  const dbs = data ?? [];
+  return (
+    <HomeCard title="Databases" count={data ? dbs.length : undefined} to={`${base}/docs`} cta="All knowledge">
+      {data === undefined ? (
+        <Quiet>Loading…</Quiet>
+      ) : !dbs.length ? (
+        <Quiet>No databases yet. Make one from Knowledge.</Quiet>
+      ) : (
+        <ul>
+          {dbs.slice(0, 6).map((d) => (
+            <li key={d._id}>
+              <Link to={`${base}/databases/${d._id}`} className={ROW}>
+                <Table2 className="size-4 shrink-0 text-room-docs" aria-hidden />
+                <span className="min-w-0 flex-1 truncate">{d.name}</span>
+                <span className="shrink-0 font-mono text-xs text-muted-foreground tabular-nums">{d.rowCount} rows</span>
+              </Link>
+            </li>
+          ))}
+        </ul>
+      )}
+    </HomeCard>
+  );
+}
+
+/** The latest edits to the project's pages: who changed what, and when. */
+function ActivityCard({ projectId }: { projectId: Id<'projects'> }) {
+  const w = useWorkspace();
+  const data = useQuery(api.docs.list, { workspaceId: w.workspace._id, projectId });
+  const edits = [...(data?.docs ?? [])].sort((a, b) => b.updatedAt - a.updatedAt).slice(0, 5);
+  return (
+    <HomeCard title="Activity">
+      {data === undefined ? (
+        <Quiet>Loading…</Quiet>
+      ) : !edits.length ? (
+        <Quiet>Nothing edited yet.</Quiet>
+      ) : (
+        <ul>
+          {edits.map((d) => (
+            <li key={d._id} className="flex min-w-0 items-baseline gap-2 rounded-lg px-2 py-1.5 text-sm">
+              <span className="min-w-0 flex-1 truncate">
+                <span className="font-medium">{d.updatedBy.name}</span> <span className="text-muted-foreground">edited</span> {d.title}
+              </span>
+              <span className="shrink-0 text-xs text-muted-foreground">{formatDistanceToNowStrict(d.updatedAt, { addSuffix: true })}</span>
+            </li>
+          ))}
+        </ul>
+      )}
+    </HomeCard>
+  );
+}
+
+/** The open issues, most advanced first, each with its status. */
+function OpenIssues({ projectId, to, base }: { projectId: Id<'projects'>; to: string; base: string }) {
+  const data = useQuery(api.issues.list, { projectId });
+  const rows = data?.rows ?? [];
+  const open = rows.filter((r) => r.issue.status !== 'done' && r.issue.status !== 'canceled');
+  const order: Status[] = ['in_progress', 'in_review', 'todo', 'backlog'];
+  const top = [...open].sort((a, b) => order.indexOf(a.issue.status) - order.indexOf(b.issue.status)).slice(0, 5);
+  return (
+    <HomeCard title="Open issues" count={data ? open.length : undefined} to={to} cta="All issues">
+      {data === undefined ? (
+        <Quiet>Loading…</Quiet>
+      ) : !open.length ? (
+        <Quiet to={to} cta="Create an issue">Nothing open. New issues land here.</Quiet>
+      ) : (
+        <ul>
+          {top.map((r) => (
+            <li key={r.issue._id}>
+              <Link to={`${base}/issues/${r.issue._id}`} className={cn(ROW, 'items-start py-2')}>
+                <span className="min-w-0 flex-1">
+                  <span className="project-issue-title block truncate">{r.issue.title}</span>
+                  <span className="mt-1 flex items-center gap-2">
+                    <span className="font-mono text-xs text-muted-foreground">{r.key}</span>
+                    <StatusPill status={r.issue.status} />
+                  </span>
+                </span>
+              </Link>
+            </li>
+          ))}
+        </ul>
+      )}
+    </HomeCard>
   );
 }
 
@@ -232,7 +413,7 @@ function PeopleSection({
             <Icon className="size-4" aria-hidden />
           </span>
           <span className="font-medium tracking-tight">{label}</span>
-          <span className="min-w-0 truncate text-sm text-muted-foreground">
+          <span className="min-w-0 truncate text-base text-muted-foreground">
             <span className="hidden sm:inline">
               {live.length} {liveWord} · {rows.length} with access
             </span>
@@ -262,10 +443,10 @@ function PeopleSection({
               ))}
             </ul>
           ) : (
-            <p className="px-2 py-3 text-sm text-muted-foreground">None {liveWord} right now.</p>
+            <p className="px-2 py-3 text-base text-muted-foreground">None {liveWord} right now.</p>
           )}
           {rows.length > 8 && rows.length > live.length && (
-            <button type="button" onClick={() => setAll(!all)} className="mx-2 mt-1 mb-1 text-sm font-medium text-primary hover:underline">
+            <button type="button" onClick={() => setAll(!all)} className="mx-2 mt-1 mb-1 text-base font-medium text-primary hover:underline">
               {all ? 'Show only ' + liveWord : `Show ${rows.length - live.length} offline`}
             </button>
           )}
@@ -295,7 +476,7 @@ function PersonRow({ p }: { p: Person }) {
         <span className={cn('absolute -right-0.5 -bottom-0.5 size-2.5 rounded-full ring-2 ring-card', p.live ? 'bg-emerald-500' : 'bg-muted-foreground/35')} aria-hidden />
       </span>
       <div className="min-w-0 flex-1">
-        <p className="truncate text-sm font-medium">
+        <p className="truncate text-base font-medium">
           {p.name}
           {p.id === w.me._id && <span className="font-normal text-muted-foreground"> (you)</span>}
         </p>
@@ -309,173 +490,6 @@ function PersonRow({ p }: { p: Person }) {
         {preset && <span className="block">{preset}</span>}
       </span>
     </li>
-  );
-}
-
-const TONE = {
-  chat: 'bg-room-chat/12 text-room-chat',
-  issues: 'bg-room-issues/12 text-room-issues',
-  docs: 'bg-room-docs/12 text-room-docs',
-  boards: 'bg-room-boards/15 text-room-boards',
-};
-
-/** One room of the project on its overview: a header that opens it, and what is going on inside. */
-function Room({ to, icon: Icon, tone, label, meta, children }: { to: string; icon: typeof Hash; tone: keyof typeof TONE; label: string; meta?: string; children: React.ReactNode }) {
-  return (
-    <section className="flex min-w-0 flex-col rounded-2xl bg-card shadow-raised" aria-label={label}>
-      <Link to={to} className="group flex h-12 shrink-0 items-center gap-2.5 rounded-t-2xl px-4 transition-colors hover:bg-muted/40">
-        <span className={cn('flex size-7 items-center justify-center rounded-lg', TONE[tone])}>
-          <Icon className="size-4" aria-hidden />
-        </span>
-        <span className="font-medium tracking-tight">{label}</span>
-        {meta && <span className="text-sm text-muted-foreground">{meta}</span>}
-        <ArrowRight className="ml-auto size-4 text-muted-foreground opacity-50 transition-[transform,opacity] group-hover:translate-x-0.5 group-hover:opacity-100" aria-hidden />
-      </Link>
-      <div className="flex min-w-0 flex-1 flex-col px-2 pb-2">{children}</div>
-    </section>
-  );
-}
-
-function Quiet({ children, to, cta }: { children: React.ReactNode; to?: string; cta?: string }) {
-  return (
-    <div className="px-2 py-6 text-center text-sm text-muted-foreground">
-      <p>{children}</p>
-      {to && cta && (
-        <Link to={to} className="mt-2 inline-flex items-center gap-1 font-medium text-primary hover:underline">
-          {cta} <ArrowRight className="size-3.5" aria-hidden />
-        </Link>
-      )}
-    </div>
-  );
-}
-
-const Row = 'project-row flex min-w-0 items-center gap-2.5 rounded-lg px-2 py-2 text-sm transition-colors hover:bg-muted/60';
-
-function IssuesRoom({ projectId, to }: { projectId: Id<'projects'>; to: string }) {
-  const data = useQuery(api.issues.list, { projectId });
-  const rows = data?.rows ?? [];
-  const count = (s: Status) => rows.filter((r) => r.issue.status === s).length;
-  const open = rows.filter((r) => r.issue.status !== 'done' && r.issue.status !== 'canceled');
-  const order: Status[] = ['in_progress', 'in_review', 'todo', 'backlog'];
-  const top = [...open].sort((a, b) => order.indexOf(a.issue.status) - order.indexOf(b.issue.status)).slice(0, 4);
-  return (
-    <Room to={to} icon={CircleDot} tone="issues" label="Issues" meta={data ? `${open.length} open` : undefined}>
-      {data === undefined ? (
-        <Quiet>Loading…</Quiet>
-      ) : !open.length ? (
-        <Quiet to={to} cta="Create an issue">Nothing open. New issues land here.</Quiet>
-      ) : (
-        <>
-          <div className="grid grid-cols-3 gap-1.5 px-1 pb-1">
-            {(['in_progress', 'in_review', 'todo'] as const).map((s) => (
-              <div key={s} className="project-status rounded-xl bg-muted/60 px-3 py-2">
-                <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-                  <StatusIcon status={s} className="size-3.5" /> <span className="truncate">{STATUS[s].label}</span>
-                </div>
-                <div className="mt-0.5 font-display text-xl font-bold tabular-nums">{count(s)}</div>
-              </div>
-            ))}
-          </div>
-          <ul>
-            {top.map((r) => (
-              <li key={r.issue._id}>
-                <Link to={`${to}/${r.issue._id}`} className={Row}>
-                  <StatusIcon status={r.issue.status} />
-                  <span className="w-14 shrink-0 font-mono text-xs text-muted-foreground">{r.key}</span>
-                  <span className="project-issue-title min-w-0 flex-1 truncate">{r.issue.title}</span>
-                  {r.assignee && <Avatar name={r.assignee.name} url={r.assignee.avatarUrl} agent={r.assignee.kind === 'agent'} size={20} />}
-                </Link>
-              </li>
-            ))}
-          </ul>
-        </>
-      )}
-    </Room>
-  );
-}
-
-function ChatRoom({ channels, to }: { channels: Doc<'channels'>[]; to: string }) {
-  const sorted = [...channels].sort((a, b) => (b.lastMessageAt ?? 0) - (a.lastMessageAt ?? 0));
-  return (
-    <Room to={to} icon={Hash} tone="chat" label="Chat" meta={`${channels.length} channel${channels.length === 1 ? '' : 's'}`}>
-      {!sorted.length ? (
-        <Quiet>No channels yet.</Quiet>
-      ) : (
-        <>
-        <ul>
-          {sorted.slice(0, 5).map((c) => (
-            <li key={c._id}>
-              <Link to={`${to}/${c._id}`} className={cn(Row, 'items-start')}>
-                <Hash className="mt-0.5 size-4 shrink-0 text-room-chat" aria-hidden />
-                <span className="min-w-0 flex-1">
-                  <span className="block truncate font-medium">{c.name}</span>
-                  {c.topic && <span className="block truncate text-muted-foreground">{c.topic}</span>}
-                </span>
-                {c.lastMessageAt && <span className="shrink-0 text-xs text-muted-foreground">{formatDistanceToNowStrict(c.lastMessageAt, { addSuffix: true })}</span>}
-              </Link>
-            </li>
-          ))}
-        </ul>
-        <Link to={`${to}/${sorted[0]._id}`} className="mx-1 mt-auto flex h-10 items-center gap-2 rounded-xl px-3 text-sm text-muted-foreground shadow-[inset_0_0_0_1px_var(--border)] transition-colors hover:bg-muted/40 hover:text-foreground">
-          <MessageSquare className="size-4" aria-hidden /> Write in #{sorted[0].name}
-        </Link>
-        </>
-      )}
-    </Room>
-  );
-}
-
-function DocsRoom({ projectId, to }: { projectId: Id<'projects'>; to: string }) {
-  const w = useWorkspace();
-  const data = useQuery(api.docs.list, { workspaceId: w.workspace._id, projectId });
-  const docs = data?.docs ?? [];
-  return (
-    <Room to={to} icon={FileText} tone="docs" label="Docs" meta={data ? `${docs.length}` : undefined}>
-      {data === undefined ? (
-        <Quiet>Loading…</Quiet>
-      ) : !docs.length ? (
-        <Quiet to={to} cta="Write the first doc">No docs yet. Specs, briefs and notes live here.</Quiet>
-      ) : (
-        <ul>
-          {docs.slice(0, 4).map((d) => (
-            <li key={d._id}>
-              <Link to={`${to}/${d._id}`} className={Row}>
-                {d.icon ? <span className="w-4 shrink-0 text-center text-[15px] leading-none" aria-hidden>{d.icon}</span> : <FileText className="size-4 shrink-0 text-room-docs" aria-hidden />}
-                <span className="min-w-0 flex-1 truncate">{d.title}</span>
-                <span className="hidden shrink-0 text-xs text-muted-foreground sm:inline">{d.updatedBy.name.split(' ')[0]} · {formatDistanceToNowStrict(d.updatedAt, { addSuffix: true })}</span>
-              </Link>
-            </li>
-          ))}
-        </ul>
-      )}
-    </Room>
-  );
-}
-
-function BoardsRoom({ projectId, to }: { projectId: Id<'projects'>; to: string }) {
-  const w = useWorkspace();
-  const data = useQuery(api.boards.list, { workspaceId: w.workspace._id, projectId });
-  const boards = data?.boards ?? [];
-  return (
-    <Room to={to} icon={Waypoints} tone="boards" label="Boards" meta={data ? `${boards.length}` : undefined}>
-      {data === undefined ? (
-        <Quiet>Loading…</Quiet>
-      ) : !boards.length ? (
-        <Quiet to={to} cta="Draw the first board">No boards yet. Lay a subject out on a canvas.</Quiet>
-      ) : (
-        <ul className="grid grid-cols-2 gap-1.5 px-1 sm:grid-cols-3">
-          {boards.slice(0, 3).map((b, i) => (
-            <li key={b._id} className={cn(i === 2 && 'hidden sm:block')}>
-              <Link to={`${to}/${b._id}`} className="block rounded-xl p-1.5 transition-colors hover:bg-muted/60">
-                <BoardThumbnail cards={b.preview} className="mb-2 h-20" />
-                <span className="block truncate px-0.5 text-sm font-medium">{b.name}</span>
-                <span className="block px-0.5 text-xs text-muted-foreground">{b.cards} card{b.cards === 1 ? '' : 's'}</span>
-              </Link>
-            </li>
-          ))}
-        </ul>
-      )}
-    </Room>
   );
 }
 
@@ -500,9 +514,9 @@ function FoldersRoom({ projectId, base }: { projectId: Id<'projects'>; base: str
     return parts.join(' · ') || 'Empty';
   };
   return (
-    <section className="project-folders mt-8" aria-label="Folders">
+    <section className="project-folders" aria-label="Folders">
       <div className="mb-2 flex items-center gap-2 px-1">
-        <h3 className="text-sm font-medium">Folders</h3>
+        <h3 className="text-base font-medium">Folders</h3>
         {canOrganise && (
           <Button variant="ghost" size="xs" className="ml-auto text-muted-foreground" aria-haspopup="dialog" onClick={() => setAdding(true)}>
             <FolderPlus /> New folder
@@ -510,7 +524,7 @@ function FoldersRoom({ projectId, base }: { projectId: Id<'projects'>; base: str
         )}
       </div>
       {!top.length ? (
-        <p className="px-1 text-sm text-muted-foreground">Group this project's channels, issues, docs and boards, say Marketing or Admin. Folders can nest, and an admin can restrict one to chosen people.</p>
+        <p className="px-1 text-base text-muted-foreground">Group this project's channels, issues, docs and boards, say Marketing or Admin. Folders can nest, and an admin can restrict one to chosen people.</p>
       ) : (
         <ul className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
           {top.map((f) => (
@@ -518,7 +532,7 @@ function FoldersRoom({ projectId, base }: { projectId: Id<'projects'>; base: str
               <Link to={`${base}/f/${f._id}`} className="project-folder flex min-h-14 items-center gap-3 rounded-xl border border-border/70 bg-card px-3 py-2.5 transition-colors hover:bg-muted/50">
                 <FolderIcon className="size-5 shrink-0 text-muted-foreground" aria-hidden />
                 <span className="min-w-0 flex-1">
-                  <span className="flex items-center gap-1.5 text-sm font-medium"><span className="truncate">{f.name}</span>{f.restrictedTo && <FolderLock own />}</span>
+                  <span className="flex items-center gap-1.5 text-base font-medium"><span className="truncate">{f.name}</span>{f.restrictedTo && <FolderLock own />}</span>
                   <span className="block truncate text-xs text-muted-foreground">{contents === undefined ? '…' : summary(f._id)}</span>
                 </span>
               </Link>
@@ -532,9 +546,11 @@ function FoldersRoom({ projectId, base }: { projectId: Id<'projects'>; base: str
 }
 
 function Coming() {
+  const { projectId } = useParams();
+  const w = useWorkspace();
   return (
     <>
-      <PageHeader title="Coming next" crumbs={<ProjectCrumb />} />
+      <PageHeader trail={[homeCrumb(w, projectId), { label: 'Coming next' }]} />
       <Empty title="Being built">This part of the project lands in the next step.</Empty>
     </>
   );

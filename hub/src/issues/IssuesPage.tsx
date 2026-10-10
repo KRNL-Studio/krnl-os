@@ -13,8 +13,9 @@ import { Badge } from '@/components/ui/badge';
 import { Kbd } from '@/components/ui/kbd';
 import { NativeSelect } from '@/components/NativeSelect';
 import { Empty, PageHeader } from '@/shell/PageHeader';
+import { homeCrumb } from '@/shell/crumbs';
 import { Avatar } from '@/shell/Avatar';
-import { useProject, useWorkspace } from '@/shell/workspace';
+import { useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
 import { cn } from '@/lib/utils';
 import { useIsMobile } from '@/hooks/use-mobile';
@@ -37,7 +38,6 @@ export function IssuesPage() {
   const { projectId } = useParams();
   const mobile = useIsMobile();
   const w = useWorkspace();
-  const entry = useProject(projectId)!;
   const data = useQuery(api.issues.list, { projectId: projectId as Id<'projects'> });
   const [view, setView] = useState<View>(savedView);
   const [q, setQ] = useState('');
@@ -84,10 +84,7 @@ export function IssuesPage() {
 
   return (
     <div className="flex h-(--shell-h) flex-col">
-      <PageHeader
-        crumbs={<span className="flex items-center gap-1.5"><span className="size-2.5 rounded-sm" style={{ background: entry.project.color }} aria-hidden />{entry.project.name}</span>}
-        title="Issues"
-      >
+      <PageHeader trail={[homeCrumb(w, projectId), { label: 'Issues' }]}>
         {data?.canEdit && (
           <Button size="sm" aria-haspopup="dialog" onClick={() => setCreating('todo')}>
             <Plus /> <span className="max-md:sr-only">New issue</span> <Kbd className="ml-1 hidden sm:inline-flex">C</Kbd>
@@ -112,7 +109,7 @@ export function IssuesPage() {
           ]}
         />
         <FolderFilter tree={tree} value={folder} onChange={setFolder} />
-        <span className="text-sm text-muted-foreground">{open} open</span>
+        <span className="text-base text-muted-foreground">{open} open</span>
         {mobile && <NativeSelect className="phone-issue-view" aria-label="Issue view" value={view} onChange={(v) => setView(v as View)} options={[{ value: 'list', label: 'List' }, { value: 'board', label: 'Board' }]} />}
         <div data-mobile-hide className="ml-auto flex rounded-lg bg-muted p-0.5" role="group" aria-label="View">
           <Button variant="ghost" size="xs" className={cn(view === 'list' && 'bg-background text-foreground shadow-raised hover:bg-background dark:bg-white/10')} aria-pressed={view === 'list'} onClick={() => setView('list')}>
@@ -125,7 +122,7 @@ export function IssuesPage() {
       </div>
 
       {data === undefined ? (
-        <p className="p-6 text-sm text-muted-foreground">Loading…</p>
+        <p className="p-6 text-base text-muted-foreground">Loading…</p>
       ) : data === null ? (
         <Empty title="You cannot see issues here" />
       ) : !data.rows.length ? (
@@ -197,7 +194,7 @@ function ListView({
               <div className="issue-group-header sticky top-0 z-[1] flex h-9 items-center gap-2 border-b border-border/60 bg-muted/70 px-4 backdrop-blur-md">
                 <button
                   type="button"
-                  className="flex items-center gap-2 text-[13px] font-medium"
+                  className="flex items-center gap-2 text-sm font-medium"
                   aria-expanded={!isCollapsed}
                   onClick={() => setCollapsed((c) => ({ ...c, [s]: !c[s] }))}
                 >
@@ -222,7 +219,7 @@ function ListView({
                     <span className="phone-list-title">{r.issue.title}</span>
                     <span className="phone-issue-meta">
                       <PriorityIcon priority={r.issue.priority} />
-                      <span className="font-mono text-[11.5px] tabular-nums">{r.key}</span>
+                      <span className="font-mono text-xs tabular-nums">{r.key}</span>
                       <StatusIcon status={r.issue.status} />
                       <FolderChip tree={tree} folderId={r.issue.folderId} className="max-w-36" />
                       {r.assignee && <span className="ml-auto"><Avatar name={r.assignee.name} url={r.assignee.avatarUrl} agent={r.assignee.kind === 'agent'} size={18} /></span>}
@@ -235,11 +232,11 @@ function ListView({
                     role="group"
                     aria-label={`${r.key}: ${r.issue.title}`}
                     {...dragProps({ kind: 'issue', id: r.issue._id, projectId: r.issue.projectId }, canEdit)}
-                    className={cn('issue-row group flex h-10 items-center gap-2.5 border-b border-border/50 px-4 text-[13px] transition-colors hover:bg-muted/45', selected && 'bg-accent')}
+                    className={cn('issue-row group flex h-10 items-center gap-2.5 border-b border-border/50 px-4 text-sm transition-colors hover:bg-muted/45', selected && 'bg-accent')}
                     onMouseEnter={() => setCursor(i)}
                   >
                     <PriorityPicker compact value={r.issue.priority} disabled={!canEdit} onChange={(priority) => void act(r.issue._id, { priority })} />
-                    <span className="issue-key w-12 shrink-0 font-mono sm:w-16 text-[11.5px] text-muted-foreground tabular-nums">{r.key}</span>
+                    <span className="issue-key w-12 shrink-0 font-mono sm:w-16 text-xs text-muted-foreground tabular-nums">{r.key}</span>
                     <StatusPicker compact value={r.issue.status} disabled={!canEdit} onChange={(status) => void act(r.issue._id, { status })} />
                     <button type="button" className="issue-title min-w-0 flex-1 truncate text-left" onClick={() => navigate(`${base}/${r.issue._id}`)}>
                       <span className="block min-w-0 truncate">{r.issue.title}</span>
@@ -300,7 +297,7 @@ function BoardView({ rows, canEdit, base, onAdd, tree }: { rows: Row[]; canEdit:
               drop(s, over?.status === s ? over.index : column.length);
             }}
           >
-            <header className="flex items-center gap-2 px-3 py-2 text-sm font-medium">
+            <header className="flex items-center gap-2 px-3 py-2 text-base font-medium">
               <StatusIcon status={s} /> {STATUS[s].label}
               <span className="font-normal text-muted-foreground">{column.length}</span>
               {canEdit && (
@@ -342,12 +339,12 @@ function BoardView({ rows, canEdit, base, onAdd, tree }: { rows: Row[]; canEdit:
                   className={cn('rounded-lg bg-card p-3 shadow-raised transition-shadow', dragging === r.issue._id && 'opacity-40', canEdit && 'cursor-grab active:cursor-grabbing')}
                 >
                   <div className="flex items-center gap-2 text-xs text-muted-foreground">
-                    <span className="font-mono text-[11px] tabular-nums">{r.key}</span>
+                    <span className="font-mono text-2xs tabular-nums">{r.key}</span>
                     <span className="ml-auto">
                       {r.assignee && <Avatar name={r.assignee.name} url={r.assignee.avatarUrl} agent={r.assignee.kind === 'agent'} size={18} />}
                     </span>
                   </div>
-                  <button type="button" onClick={() => navigate(`${base}/${r.issue._id}`)} className="mt-1.5 block w-full text-left text-[13px] leading-snug font-medium">
+                  <button type="button" onClick={() => navigate(`${base}/${r.issue._id}`)} className="mt-1.5 block w-full text-left text-sm leading-snug font-medium">
                     {r.issue.title}
                   </button>
                   <div className="mt-2 flex flex-wrap items-center gap-1.5">

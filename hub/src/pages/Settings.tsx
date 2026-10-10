@@ -51,7 +51,7 @@ export function Settings() {
   }, [tab]);
   return (
     <>
-      <PageHeader title="Settings" />
+      <PageHeader trail={[{ label: w.workspace.name, to: `/w/${w.workspace._id}/inbox` }, { label: 'Settings' }]} />
       <div className="mx-auto flex w-full max-w-5xl flex-col gap-6 px-4 py-6 md:flex-row">
         <nav aria-label="Settings sections" className="-mx-4 flex shrink-0 gap-1 overflow-x-auto scroll-px-4 px-4 [scrollbar-width:none] md:mx-0 md:w-48 md:flex-col md:overflow-visible md:px-0">
           {TABS.filter((t) => !t.admin || isAdmin(w)).map((t) => (
@@ -61,7 +61,7 @@ export function Settings() {
               to={t.key === 'general' ? base : `${base}/${t.key}`}
               end
               className={({ isActive }) =>
-                cn('shrink-0 rounded-md px-3 py-1.5 text-sm whitespace-nowrap hover:bg-muted', (isActive || (t.key === 'general' && tab === 'general')) && 'bg-muted font-medium')
+                cn('shrink-0 rounded-md px-3 py-1.5 text-base whitespace-nowrap hover:bg-muted', (isActive || (t.key === 'general' && tab === 'general')) && 'bg-muted font-medium')
               }
             >
               {t.label}
@@ -82,8 +82,8 @@ export function Settings() {
 function Section({ title, children, desc }: { title: string; desc?: string; children: React.ReactNode }) {
   return (
     <div className="mb-10">
-      <h2 className="text-base font-semibold">{title}</h2>
-      {desc && <p className="mt-1 text-sm text-muted-foreground">{desc}</p>}
+      <h2 className="text-md font-semibold">{title}</h2>
+      {desc && <p className="mt-1 text-base text-muted-foreground">{desc}</p>}
       <div className="mt-4">{children}</div>
     </div>
   );
@@ -140,7 +140,7 @@ function Members() {
         <MemberList rows={humans} onEdit={admin ? setEditing : undefined} />
       </Section>
       <Section title="Agents" desc="Agents are members too: they can be mentioned, assigned issues and given access like anyone else.">
-        {agents.length ? <MemberList rows={agents} onEdit={admin ? setEditing : undefined} /> : <p className="text-sm text-muted-foreground">No agents yet.</p>}
+        {agents.length ? <MemberList rows={agents} onEdit={admin ? setEditing : undefined} /> : <p className="text-base text-muted-foreground">No agents yet.</p>}
       </Section>
       {editing && <AccessDialog row={editing} onClose={() => setEditing(null)} />}
     </>
@@ -155,13 +155,13 @@ function MemberList({ rows, onEdit }: { rows: Row[]; onEdit?: (r: Row) => void }
         <li key={r.member._id} className="member-list-row flex items-center gap-3 px-3 py-2.5">
           <Avatar name={r.member.name} url={r.avatarUrl} agent={r.member.kind === 'agent'} size={30} />
           <div className="min-w-0 flex-1">
-            <p className="member-list-title truncate text-sm font-medium">
+            <p className="member-list-title truncate text-base font-medium">
               {r.member.name}
               {r.member._id === w.me._id && <span className="text-muted-foreground"> (you)</span>}
             </p>
             <p className="truncate text-xs text-muted-foreground"><span className="member-role-inline hidden capitalize">{r.member.role} · </span>{r.email ?? summarize(r, w)}</p>
           </div>
-          <Badge variant="secondary" className="member-list-role capitalize">{r.member.role}</Badge>
+          <Badge className="member-list-role capitalize">{r.member.role}</Badge>
           {onEdit && !(r.member._id === w.me._id && (r.member.role === 'owner' || r.member.role === 'admin')) && (
             <Button variant="ghost" size="sm" aria-haspopup="dialog" onClick={() => onEdit(r)} aria-label={`Edit access for ${r.member.name}`}>
               Access
@@ -222,7 +222,7 @@ function AccessDialog({ row, onClose }: { row: Row; onClose: () => void }) {
         </DialogHeader>
         <div className="space-y-6 py-2">
           {isAgent && deviceKey && (
-            <p className="rounded-md bg-muted px-3 py-2 text-sm text-muted-foreground">
+            <p className="rounded-md bg-muted px-3 py-2 text-base text-muted-foreground">
               Never more than its device, {deviceKey.label}, allows: {describePerms(deviceKey.perms)}.
             </p>
           )}
@@ -253,7 +253,7 @@ function AccessDialog({ row, onClose }: { row: Row; onClose: () => void }) {
             </div>
           </div>
           {elevated ? (
-            <p className="rounded-md bg-muted px-3 py-2 text-sm text-muted-foreground">Owners and admins can do everything, in every room.</p>
+            <p className="rounded-md bg-muted px-3 py-2 text-base text-muted-foreground">Owners and admins can do everything, in every room.</p>
           ) : (
             <div className="space-y-4 rounded-xl bg-card p-4 shadow-raised">
               <div className="flex items-center justify-between gap-3">
@@ -283,7 +283,7 @@ function AccessDialog({ row, onClose }: { row: Row; onClose: () => void }) {
                 </>
               ) : (
                 <div className="flex items-center justify-between gap-3">
-                  <p className="text-sm text-muted-foreground">No access to this room.</p>
+                  <p className="text-base text-muted-foreground">No access to this room.</p>
                   <Button size="sm" variant="outline" onClick={() => setPerms(PRESETS[1].perms)}>Give access</Button>
                 </div>
               )}
@@ -322,8 +322,8 @@ function Codes() {
           const dead = c.revoked || (c.expiresAt !== undefined && c.expiresAt < now) || (c.maxUses !== undefined && c.uses >= c.maxUses);
           return (
             <li key={c._id} className={cn('flex flex-wrap items-center gap-3 px-3 py-2.5', dead && 'opacity-60')}>
-              <code className="font-mono text-sm font-semibold tracking-widest">{c.display}</code>
-              <span className="min-w-0 flex-1 text-sm">
+              <code className="font-mono text-base font-semibold tracking-widest">{c.display}</code>
+              <span className="min-w-0 flex-1 text-base">
                 {c.projectName ?? 'Whole workspace'}
                 <span className="text-muted-foreground"> · {describePerms(c.perms)} · used {c.uses}{c.maxUses ? `/${c.maxUses}` : ''}</span>
                 <span className="block text-xs text-muted-foreground">
@@ -338,7 +338,7 @@ function Codes() {
             </li>
           );
         })}
-        {codes && !codes.length && <li className="px-3 py-6 text-center text-sm text-muted-foreground">No codes yet.</li>}
+        {codes && !codes.length && <li className="px-3 py-6 text-center text-base text-muted-foreground">No codes yet.</li>}
       </ul>
       <InviteDialog open={invite} onOpenChange={setInvite} />
     </Section>
@@ -362,7 +362,7 @@ function AgentKeys() {
           {keys?.map((k) => (
             <li key={k._id} className={cn('device-list-row flex flex-wrap items-center gap-3 px-3 py-2.5', k.revoked && 'opacity-60')}>
               <span className="min-w-0 flex-1">
-                <span className="block text-sm font-medium">{k.label} <span className="font-mono text-xs text-muted-foreground">…{k.hint}</span></span>
+                <span className="block text-base font-medium">{k.label} <span className="font-mono text-xs text-muted-foreground">…{k.hint}</span></span>
                 <span className="block text-xs text-muted-foreground">
                   {k.revoked ? 'Revoked' : k.lastUsedAt ? `Used ${formatDistanceToNowStrict(k.lastUsedAt, { addSuffix: true })}` : 'Never used'}
                   {k.agents.length ? ` · ${k.agents.join(', ')}` : ''}
@@ -375,7 +375,7 @@ function AgentKeys() {
               )}
             </li>
           ))}
-          {keys && !keys.length && <li className="px-3 py-6 text-center text-sm text-muted-foreground">No device keys. Agents → Connect a device makes one.</li>}
+          {keys && !keys.length && <li className="px-3 py-6 text-center text-base text-muted-foreground">No device keys. Agents → Connect a device makes one.</li>}
         </ul>
       </Section>
     </>

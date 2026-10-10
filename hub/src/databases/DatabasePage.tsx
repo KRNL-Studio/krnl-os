@@ -9,6 +9,8 @@ import type { Doc, Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { PageHeader } from '@/shell/PageHeader';
+import { homeCrumb } from '@/shell/crumbs';
+import { useWorkspace } from '@/shell/workspace';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
 import { Lock, Plus } from 'lucide-react';
 import { DropdownMenuItem, DropdownMenuSeparator } from '@/components/ui/dropdown-menu';
@@ -62,6 +64,7 @@ function Database({ databaseId }: { databaseId: Id<'databases'> }) {
   const [viewType, setViewType] = useState<ViewType>('table');
   const saveView = useMutation(api.databases.saveView);
   const rename = useMutation(api.databases.update);
+  const w = useWorkspace();
   if (!data)
     return (
       <>
@@ -77,8 +80,11 @@ function Database({ databaseId }: { databaseId: Id<'databases'> }) {
   return (
     <div className="flex min-w-0 flex-col">
       <PageHeader
-        back={{ to: `${base}/docs`, label: 'Knowledge' }}
-        title={
+        trail={[
+          homeCrumb(w, database.projectId),
+          { label: 'Knowledge', to: `${base}/docs` },
+          {
+            label: (
           <span className="flex gap-2 items-center">
             <span aria-hidden>{database.icon ?? '▦'}</span>
             <input
@@ -93,10 +99,12 @@ function Database({ databaseId }: { databaseId: Id<'databases'> }) {
               }}
             />
           </span>
-        }
+            ),
+          },
+        ]}
       />
       <div className="min-w-0 px-4 py-5 sm:px-6">
-        {database.description && <p className="mb-4 text-sm text-muted-foreground">{database.description}</p>}
+        {database.description && <p className="mb-4 text-base text-muted-foreground">{database.description}</p>}
         <div ref={controls} className="db-database-toolbar">
           <div className="db-view-tabs" role="tablist" aria-label="Database views">
             {views.map((v, index) => (
@@ -105,7 +113,7 @@ function Database({ databaseId }: { databaseId: Id<'databases'> }) {
                 role="tab"
                 aria-selected={view?._id === v._id}
                 tabIndex={view?._id === v._id ? 0 : -1}
-                className={`shrink-0 px-3 py-2 text-sm border-b-2 ${view?._id === v._id ? 'border-primary text-primary' : 'border-transparent text-muted-foreground'}`}
+                className={`shrink-0 px-3 py-2 text-base border-b-2 ${view?._id === v._id ? 'border-primary text-primary' : 'border-transparent text-muted-foreground'}`}
                 onClick={() => setViewId(v._id)}
                 onKeyDown={(event) => {
                   const next =
@@ -215,7 +223,7 @@ function Database({ databaseId }: { databaseId: Id<'databases'> }) {
             </Button>
             {(canEdit || view.visibility === 'personal') && (
               <>
-                <label className="flex items-center gap-2 text-sm db-controls">
+                <label className="flex items-center gap-2 text-base db-controls">
                   Duplicate as
                   <select
                     aria-label="Duplicate view visibility"
@@ -271,7 +279,7 @@ function Database({ databaseId }: { databaseId: Id<'databases'> }) {
               value={viewName}
               onChange={(e) => setViewName(e.target.value)}
             />
-            <label className="flex gap-2 items-center text-sm">
+            <label className="flex gap-2 items-center text-base">
               Visibility{' '}
               <select
                 aria-label="View visibility"
@@ -676,7 +684,7 @@ export function DatabaseView({
                 </Button>
               )}
               {rows.metadata && rows.metadata.total === 0 && view.type === 'table' && (
-                <div className="px-3 py-5 space-y-1 text-sm">
+                <div className="px-3 py-5 space-y-1 text-base">
                   <p className="font-medium">{data.database.rowCount === 0 ? 'No rows yet' : 'No matching rows'}</p>
                   <p className="text-muted-foreground">
                     {data.database.rowCount === 0
@@ -764,7 +772,7 @@ export function DatabaseView({
             <SheetDescription>Properties, notes and comments.</SheetDescription>
           </SheetHeader>
           {selected && (
-            <Suspense fallback={<p className="p-5 text-sm text-muted-foreground">Opening row…</p>}>
+            <Suspense fallback={<p className="p-5 text-base text-muted-foreground">Opening row…</p>}>
               <RowContent key={selected._id} data={data} rowId={selected._id as Id<'databaseRows'>} side />
             </Suspense>
           )}

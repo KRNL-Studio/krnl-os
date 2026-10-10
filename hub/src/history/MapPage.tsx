@@ -9,6 +9,7 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { NativeSelect } from '@/components/NativeSelect';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { Empty, PageHeader } from '@/shell/PageHeader';
+import { useWorkspace } from '@/shell/workspace';
 import { MapCanvas, type MapHandle } from './map/MapCanvas';
 import { SessionPanel, Panel } from './map/SessionPanel';
 import { buildTree, search, type Filters, type ItemRow, type SessionRow } from './map/layout';
@@ -19,6 +20,7 @@ const sel = (label: string, xs: string[] = []) => [{ value: '', label }, ...xs.m
 /** Everything you have said to an agent, as a map you can zoom: projects, their topics, sessions, and what they decided. */
 export function MapPage() {
   const { workspaceId } = useParams();
+  const w = useWorkspace();
   const base = `/w/${workspaceId}/history`;
   const navigate = useNavigate();
   const mobile = useIsMobile();
@@ -42,11 +44,17 @@ export function MapPage() {
 
   return (
     <>
-      <PageHeader back={{ to: base, label: 'Back to history search' }} title="History map">
+      <PageHeader
+        trail={[
+          { label: w.workspace.name, to: `/w/${w.workspace._id}/inbox` },
+          { label: 'History', to: base },
+          { label: 'History map' },
+        ]}
+      >
         <Button variant="ghost" size="sm" className="max-md:hidden" aria-label="Back to history search" render={<Link to={base} />}><ArrowLeft /> Search</Button>
       </PageHeader>
       <div className="flex min-h-0 flex-1 flex-col">
-        <div className="flex flex-wrap items-center gap-2 border-b px-3 py-2 text-sm sm:px-4">
+        <div className="flex flex-wrap items-center gap-2 border-b px-3 py-2 text-base sm:px-4">
           <div className="relative min-w-40 flex-1 sm:max-w-xs">
             <Search className="pointer-events-none absolute top-2.5 left-2.5 size-3.5 text-muted-foreground" aria-hidden />
             <Input value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && found?.hit.size) handle.current?.show([...found.hit]); if (e.key === 'Escape') setQ(''); }} placeholder="Find on the map" aria-label="Find on the map" className="h-8 pl-7" />
@@ -81,7 +89,7 @@ export function MapPage() {
                 <Button variant="ghost" size="icon" aria-label="Zoom out" onClick={() => handle.current?.zoom(1 / 1.5)}><Minus /></Button>
                 <Button variant="ghost" size="icon" className="phone-fit-map" aria-label="Fit everything" onClick={() => { select(null); setFocusId(null); handle.current?.fit(); }}><Maximize2 /><span data-mobile-only className="hidden">Fit</span></Button>
               </div>
-              <ul className="pointer-events-none absolute bottom-3.5 left-1/2 z-10 hidden -translate-x-1/2 items-center gap-3 rounded-full border bg-card/80 px-3 py-1 text-[11px] text-muted-foreground backdrop-blur lg:flex" aria-label="Legend" style={{ marginLeft: -inset.right / 2 }}>
+              <ul className="pointer-events-none absolute bottom-3.5 left-1/2 z-10 hidden -translate-x-1/2 items-center gap-3 rounded-full border bg-card/80 px-3 py-1 text-2xs text-muted-foreground backdrop-blur lg:flex" aria-label="Legend" style={{ marginLeft: -inset.right / 2 }}>
                 <li className="flex items-center gap-1.5"><i className="size-2.5 rounded-full bg-foreground/70" /> project, topic, session</li>
                 <li className="flex items-center gap-1.5"><i className="size-2 rotate-45 bg-room-boards" /> decision</li>
                 <li className="flex items-center gap-1.5"><i className="size-2.5 rounded-full border-2 border-room-inbox" /> open work</li>
