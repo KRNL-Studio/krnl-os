@@ -21,7 +21,7 @@ export function Flaps() {
   return (
     <div ref={ref} className="flex justify-center gap-1 sm:gap-2" role="img" aria-label={`Room code ${CODE}`}>
       {CODE.split('').map((ch, i) => {
-        if (ch === '-') return <span key={i} className="w-2 self-center text-center font-mono text-2xl text-[var(--ink-40)] sm:w-5 sm:text-4xl">-</span>;
+        if (ch === '-') return <span key={i} className="w-2 self-center text-center font-mono text-xl text-[var(--ink-40)] sm:w-5 sm:text-2xl">-</span>;
         const lands = 8 + i * 3;
         const done = tick >= lands;
         const shown = done ? ch : seen ? ABC[(tick * 7 + i * 13) % ABC.length] : ' ';

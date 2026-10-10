@@ -160,7 +160,7 @@ export const Composer = forwardRef<
               onPointerDown={(e) => { e.preventDefault(); pick(c); }}
               tabIndex={0}
               onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(c); } }}
-              className={cn('flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-sm', i === active && 'bg-muted')}
+              className={cn('flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-base', i === active && 'bg-muted')}
             >
               <Avatar name={c.name} url={c.avatarUrl} agent={c.kind === 'agent'} size={20} />
               <span className="min-w-0 flex-1"><span className="block truncate">{c.name}</span>
@@ -182,7 +182,7 @@ export const Composer = forwardRef<
         aria-label={placeholder}
         aria-autocomplete="list"
         aria-controls={query ? listId : undefined}
-        className={cn('block max-h-60 w-full resize-none bg-transparent px-3 pt-2.5 pb-1 text-sm outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed', !onCancel && 'max-md:min-h-11 max-md:min-w-0 max-md:flex-1 max-md:px-2 max-md:py-[11px] max-md:leading-[22px]')}
+        className={cn('block max-h-60 w-full resize-none bg-transparent px-3 pt-2.5 pb-1 text-base outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed', !onCancel && 'max-md:min-h-11 max-md:min-w-0 max-md:flex-1 max-md:px-2 max-md:py-[11px] max-md:leading-[22px]')}
       />
       <div className={cn('flex items-center gap-1 px-2 pb-1.5', !onCancel && 'max-md:contents')}>
         {allowQuestion && (

@@ -97,16 +97,16 @@ export function NewIssueDialog({
           </DialogHeader>
           <div className="my-4 space-y-3">
             <Label htmlFor="issue-title" className="sr-only">Title</Label>
-            <Input id="issue-title" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Issue title" className="h-10 text-base" />
+            <Input id="issue-title" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="Issue title" className="h-10 text-md" />
             <Label htmlFor="issue-desc" className="sr-only">Description</Label>
             <Textarea id="issue-desc" value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Add a description… (Markdown works)" rows={5} />
             <div className="flex flex-wrap items-center gap-1 rounded-md border p-1">
               <StatusPicker value={status} onChange={setStatus} />
               <PriorityPicker value={priority} onChange={setPriority} />
               <AssigneePicker value={who ? { _id: who.id, name: who.name, kind: who.kind, avatarUrl: who.avatarUrl } : undefined} onChange={setAssignee} />
-              <label className="inline-flex h-7 items-center gap-1.5 rounded-md px-1.5 text-sm hover:bg-muted">
+              <label className="inline-flex h-7 items-center gap-1.5 rounded-md px-1.5 text-base hover:bg-muted">
                 <span className="text-muted-foreground">Due</span>
-                <input type="date" value={due} onChange={(e) => setDue(e.target.value)} className="bg-transparent text-sm outline-none" aria-label="Due date" />
+                <input type="date" value={due} onChange={(e) => setDue(e.target.value)} className="bg-transparent text-base outline-none" aria-label="Due date" />
               </label>
               <FolderPicker projectId={projectId} value={folderId ?? undefined} onChange={setFolderId} className="max-w-56" />
             </div>
@@ -115,7 +115,7 @@ export function NewIssueDialog({
             )}
           </div>
           <DialogFooter className="items-center sm:justify-between">
-            <label className="flex items-center gap-2 text-sm text-muted-foreground">
+            <label className="flex items-center gap-2 text-base text-muted-foreground">
               <input type="checkbox" checked={more} onChange={(e) => setMore(e.target.checked)} /> Create more
             </label>
             <div className="flex gap-2">

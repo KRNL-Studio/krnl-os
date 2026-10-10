@@ -60,11 +60,11 @@ function DatabaseBlock({ block, editor }: ReactCustomBlockRenderProps<typeof dat
     data ?? (previous?.source === source && previous.config !== block.props.config ? previous.data : undefined);
   if (!context) return <p>Database view</p>;
   if (!block.props.databaseId) {
-    if (!context.editable) return <p className="p-4 text-sm text-muted-foreground">Choose a database view.</p>;
+    if (!context.editable) return <p className="p-4 text-base text-muted-foreground">Choose a database view.</p>;
     const database = picker?.find((item) => item.database._id === databaseId);
     return (
       <div className="db-linked-picker db-controls" contentEditable={false}>
-        <p className="font-medium text-sm">Database view</p>
+        <p className="font-medium text-base">Database view</p>
         <input
           aria-label="Find a database"
           placeholder="Find a database"
@@ -128,7 +128,7 @@ function DatabaseBlock({ block, editor }: ReactCustomBlockRenderProps<typeof dat
   const url = `/w/${shown.database.workspaceId}${shown.database.projectId ? `/p/${shown.database.projectId}` : ''}/databases/${shown.database._id}`;
   return (
     <div contentEditable={false} className="db-linked-view">
-      <a href={url} className="text-sm font-medium">
+      <a href={url} className="text-base font-medium">
         {shown.database.name} · {view.name}
       </a>
       <DatabaseView

@@ -403,7 +403,7 @@ export function PropertyEditor({
               </fieldset>
             )}
             {busy && (
-              <p role="status" className="text-sm text-muted-foreground">
+              <p role="status" className="text-base text-muted-foreground">
                 Converting values… {progress.toLocaleString('en-IN')} rows checked
               </p>
             )}

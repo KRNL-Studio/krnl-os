@@ -18,7 +18,7 @@ export class ErrorBoundary extends Component<{ children: ReactNode }, { error: R
           <div className="flex flex-col items-start gap-3">
             <p className="font-medium">{reloading ? 'Atlas was updated. Reloading…' : 'Atlas was updated.'}</p>
             {!reloading && (
-              <button type="button" className="rounded-md border px-3 py-1.5 text-sm" onClick={() => window.location.reload()}>
+              <button type="button" className="rounded-md border px-3 py-1.5 text-base" onClick={() => window.location.reload()}>
                 Reload the page
               </button>
             )}
@@ -52,7 +52,7 @@ export class ErrorBoundary extends Component<{ children: ReactNode }, { error: R
                 https://dashboard.workos.com
               </a>
             </p>
-            <p className="pl-8 text-sm font-mono">Raw error: {errorText}</p>
+            <p className="pl-8 text-base font-mono">Raw error: {errorText}</p>
           </>
         ),
       };

@@ -36,7 +36,7 @@ export function SessionPanel({ id, base, onClose, onOpen }: { id: string; base: 
     <div className="flex h-full min-h-0 flex-col">
       <div data-sheet-handle className="flex items-start gap-2 border-b px-4 py-3">
         <div className="min-w-0 flex-1">
-          {data === undefined ? <Skeleton className="h-5 w-3/4" /> : <h2 className="font-display text-base leading-snug font-bold tracking-[-0.02em]">{s?.heading ?? s?.title ?? 'Not found'}</h2>}
+          {data === undefined ? <Skeleton className="h-5 w-3/4" /> : <h2 className="font-display text-md leading-snug font-bold tracking-[-0.02em]">{s?.heading ?? s?.title ?? 'Not found'}</h2>}
           {s && (
             <p className="mt-1 text-xs text-muted-foreground">
               {s.project} · {s.source}{s.branch ? ` · ${s.branch}` : ''} · {format(s.endedAt, 'd MMM yyyy')} · {s.messageCount} messages
@@ -57,17 +57,17 @@ export function SessionPanel({ id, base, onClose, onOpen }: { id: string; base: 
                 {s.flagged && <p className="flex items-center gap-1.5 pt-1 text-xs text-muted-foreground"><CircleAlert className="size-3.5 text-room-boards" aria-hidden /> Some labels are low confidence.</p>}
               </div>
             )}
-            {s.summary ? <p className="text-sm leading-relaxed">{s.summary}</p> : <p className="text-sm text-muted-foreground">{s.messageCount < 2 ? 'Too short to summarise.' : 'Not summarised yet. Run the label command on your computer.'}</p>}
+            {s.summary ? <p className="text-base leading-relaxed">{s.summary}</p> : <p className="text-base text-muted-foreground">{s.messageCount < 2 ? 'Too short to summarise.' : 'Not summarised yet. Run the label command on your computer.'}</p>}
             {!!data.items.length && (
               <section aria-label="Decisions and open work">
-                <h3 className="mb-1.5 text-[11px] font-medium tracking-wide text-muted-foreground uppercase">Decisions and open work</h3>
+                <h3 className="mb-1.5 text-2xs font-medium tracking-wide text-muted-foreground uppercase">Decisions and open work</h3>
                 <ul className="space-y-1">
                   {data.items.map((i, k) => (
                     <li key={k}>
-                      <button type="button" onClick={() => onOpen(`${base}/${id}?seq=${i.seq}`)} className="group flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left text-sm transition-colors hover:bg-muted/70 focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none">
+                      <button type="button" onClick={() => onOpen(`${base}/${id}?seq=${i.seq}`)} className="group flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left text-base transition-colors hover:bg-muted/70 focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none">
                         <span aria-hidden className={cn('mt-1.5 size-2.5 shrink-0', i.type === 'decision' ? 'rotate-45 bg-room-boards' : 'rounded-full border-2 border-room-inbox')} />
                         <span className="min-w-0 flex-1">
-                          <span className="block text-[11px] text-muted-foreground">{i.type === 'decision' ? 'Decision' : 'Open'}{i.state ? ` · ${i.state}` : ''}</span>
+                          <span className="block text-2xs text-muted-foreground">{i.type === 'decision' ? 'Decision' : 'Open'}{i.state ? ` · ${i.state}` : ''}</span>
                           <span className={cn('block', i.state && 'text-muted-foreground line-through')}>{i.text}</span>
                         </span>
                         {i.flagged && <CircleAlert className="mt-1 size-3.5 shrink-0 text-room-boards" aria-label="Low confidence" />}

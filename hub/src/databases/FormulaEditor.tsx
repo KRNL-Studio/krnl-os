@@ -59,7 +59,7 @@ export function FormulaEditor({
         Expression
         <textarea
           ref={editor}
-          className="block w-full min-h-28 rounded border p-2 font-mono text-sm"
+          className="block w-full min-h-28 rounded border p-2 font-mono text-base"
           aria-label="Formula expression"
           aria-invalid={!!preview?.error}
           aria-describedby={preview?.error ? errorId : undefined}
@@ -83,7 +83,7 @@ export function FormulaEditor({
             </button>
           ))}
       </div>
-      <div aria-live="polite" className="text-sm">
+      <div aria-live="polite" className="text-base">
         <p className="font-medium">Preview</p>
         {preview?.error && (
           <p id={errorId} className="text-destructive">

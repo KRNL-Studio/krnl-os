@@ -474,7 +474,7 @@ function LayoutSettings({
     choices: { id: string; name: string }[],
     fallback = '',
   ) => (
-    <label className="flex items-center justify-between gap-3 text-sm">
+    <label className="flex items-center justify-between gap-3 text-base">
       {label}
       <select
         aria-label={label}
@@ -501,7 +501,7 @@ function LayoutSettings({
             'Swimlanes',
             properties.filter((p) => ['select', 'status', 'person'].includes(p.type) && p.id !== config.groupBy),
           )}
-          <label className="flex items-center gap-2 text-sm">
+          <label className="flex items-center gap-2 text-base">
             <input
               type="checkbox"
               checked={(settings as typeof settings & { showEmptyGroups?: boolean }).showEmptyGroups ?? false}
@@ -553,7 +553,7 @@ function LayoutSettings({
             'End date',
             dates.filter((p) => p.id !== (settings.dateProperty ?? dates[0]?.id)),
           )}
-          <label className="flex items-center gap-2 text-sm">
+          <label className="flex items-center gap-2 text-base">
             <input
               type="checkbox"
               checked={settings.timelineTable !== false}

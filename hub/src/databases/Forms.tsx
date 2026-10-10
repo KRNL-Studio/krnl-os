@@ -115,7 +115,7 @@ function FormBuilder({
     <div className="space-y-5">
       <Input aria-label="Form name" value={name} onChange={(e) => setName(e.target.value)} />
       <fieldset className="space-y-2">
-        <legend className="font-medium text-sm mb-2">Questions</legend>
+        <legend className="font-medium text-base mb-2">Questions</legend>
         {fields.map((f, i) => (
           <div key={f.propertyId} className="border rounded p-3 space-y-2">
             <Input
@@ -129,7 +129,7 @@ function FormBuilder({
               value={f.help}
               onChange={(e) => setFields(fields.map((x, j) => (j === i ? { ...x, help: e.target.value } : x)))}
             />
-            <label className="text-sm flex gap-2">
+            <label className="text-base flex gap-2">
               <input
                 type="checkbox"
                 checked={f.required}
@@ -184,12 +184,12 @@ function FormBuilder({
         </select>
       </fieldset>
       <fieldset className="space-y-3">
-        <legend className="text-sm font-medium mb-2">Hidden defaults</legend>
+        <legend className="text-base font-medium mb-2">Hidden defaults</legend>
         {database.properties
           .filter((p) => !automatic(p.type) && p.type !== 'files' && !fields.some((f) => f.propertyId === p.id))
           .map((p) => (
             <div className="flex gap-3 items-center" key={p.id}>
-              <span className="text-sm w-28 shrink-0">{p.name}</span>
+              <span className="text-base w-28 shrink-0">{p.name}</span>
               <div className="db-property-value min-w-0 flex-1 p-2 rounded">
                 <Cell
                   property={p}
@@ -207,7 +207,7 @@ function FormBuilder({
             </div>
           ))}
       </fieldset>
-      <label className="block text-sm space-y-2">
+      <label className="block text-base space-y-2">
         Thank-you message
         <textarea
           className="block w-full rounded border p-2 bg-background"
@@ -245,7 +245,7 @@ function FormBuilder({
       </Button>
       {form && (
         <div className="border-t pt-4 space-y-3">
-          <p className="text-sm">Public link: {form.enabled ? 'On' : 'Off'}</p>
+          <p className="text-base">Public link: {form.enabled ? 'On' : 'Off'}</p>
           <div className="flex flex-wrap gap-2">
             <Button
               disabled={busy}

@@ -85,7 +85,7 @@ export function TemplateMenu({ database, added }: { database: Doc<'databases'>; 
             </Button>
             {templates?.map((t, i) => (
               <div key={t._id} className="flex flex-wrap items-center gap-2 border-b pb-2">
-                <button className="text-left flex-1 text-sm" onClick={() => setSelected(t._id)}>
+                <button className="text-left flex-1 text-base" onClick={() => setSelected(t._id)}>
                   {t.name}
                 </button>
                 <Button
@@ -158,7 +158,7 @@ function TemplateContent({ database, template }: { database: Doc<'databases'>; t
           .filter((p) => !automatic(p.type))
           .map((p) => (
             <div key={p.id} className="flex flex-wrap items-center gap-3 min-h-9">
-              <span className="w-28 shrink-0 text-sm text-muted-foreground">{p.name}</span>
+              <span className="w-28 shrink-0 text-base text-muted-foreground">{p.name}</span>
               <div className="flex-1 min-w-0 db-selected p-1">
                 <Cell
                   property={p}
@@ -228,7 +228,7 @@ function TemplateContent({ database, template }: { database: Doc<'databases'>; t
         </Button>
       </div>
       {template.pageId && (
-        <Suspense fallback={<p className="p-5 text-sm">Opening notes…</p>}>
+        <Suspense fallback={<p className="p-5 text-base">Opening notes…</p>}>
           <Editor docId={template.pageId} workspaceId={database.workspaceId} editable />
         </Suspense>
       )}

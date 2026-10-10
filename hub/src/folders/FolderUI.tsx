@@ -110,7 +110,7 @@ export function FolderPicker({
     <DropdownMenu>
       <DropdownMenuTrigger
         disabled={disabled}
-        className={cn('inline-flex h-7 min-w-0 items-center gap-1.5 rounded-md px-1.5 text-sm hover:bg-muted disabled:pointer-events-none aria-expanded:bg-muted', className)}
+        className={cn('inline-flex h-7 min-w-0 items-center gap-1.5 rounded-md px-1.5 text-base hover:bg-muted disabled:pointer-events-none aria-expanded:bg-muted', className)}
         aria-label={`Folder: ${label}. Move to a folder`}
         title={compact ? `Move to a folder (${label})` : undefined}
       >
@@ -203,9 +203,9 @@ export function FolderAccessDialog({ folderId, onClose }: { folderId: Id<'folder
           <DialogDescription>Everything inside it follows, folders included. Owners and admins always can.</DialogDescription>
         </DialogHeader>
         {data === undefined ? (
-          <p className="text-sm text-muted-foreground">Loading…</p>
+          <p className="text-base text-muted-foreground">Loading…</p>
         ) : data === null ? (
-          <p className="text-sm text-muted-foreground">Only an owner or admin can change this.</p>
+          <p className="text-base text-muted-foreground">Only an owner or admin can change this.</p>
         ) : (
           <>
             <div role="radiogroup" aria-label="Access" className="grid gap-1">

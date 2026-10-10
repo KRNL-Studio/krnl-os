@@ -108,8 +108,8 @@ export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
               <span className="flex size-11 items-center justify-center rounded-2xl bg-room-chat/12 text-room-chat" aria-hidden>
                 <Hash className="size-5" />
               </span>
-              <p className="mt-3 font-display text-2xl font-bold tracking-[-0.03em] text-foreground">#{info?.channel.name}</p>
-              <p className="mt-1 text-sm">{info?.channel.topic ? `${info.channel.topic}. ` : ''}This is the start of the channel.</p>
+              <p className="mt-3 font-display text-xl font-bold tracking-[-0.03em] text-foreground">#{info?.channel.name}</p>
+              <p className="mt-1 text-base">{info?.channel.topic ? `${info.channel.topic}. ` : ''}This is the start of the channel.</p>
             </div>
           ) : null}
         </div>
@@ -139,7 +139,7 @@ export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
               <Hash className="size-5" />
             </span>
             <p className="mt-3 font-display text-lg font-bold tracking-[-0.02em]">#{info?.channel.name} is quiet</p>
-            <p className="mt-1 text-sm text-muted-foreground">Say hello, or @mention an agent to hand it something.</p>
+            <p className="mt-1 text-base text-muted-foreground">Say hello, or @mention an agent to hand it something.</p>
           </div>
         )}
         </div>
@@ -173,7 +173,7 @@ export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
               <SheetHeader className="shrink-0 gap-0 border-b p-0">
                 <div className="flex h-[52px] items-center gap-0.5 px-1">
                   <Button variant="ghost" size="icon" className="size-11 rounded-full" data-sheet-dismiss aria-label="Back to channel" onClick={() => openThread(null)}><ArrowLeft /></Button>
-                  <SheetTitle className="text-base font-semibold tracking-tight">Thread</SheetTitle>
+                  <SheetTitle className="text-md font-semibold tracking-tight">Thread</SheetTitle>
                 </div>
               </SheetHeader>
               <Thread rootId={threadId} canPost={canPost} />
@@ -182,7 +182,7 @@ export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
         ) : (
           <aside className="flex w-[380px] shrink-0 flex-col border-l" aria-label="Thread">
             <div className="flex h-11 items-center justify-between border-b px-3">
-              <h2 className="text-sm font-medium">Thread</h2>
+              <h2 className="text-base font-medium">Thread</h2>
               <Button variant="ghost" size="icon-sm" aria-label="Close thread" onClick={() => openThread(null)}>
                 <X />
               </Button>
@@ -211,8 +211,8 @@ function Thread({ rootId, canPost }: { rootId: Id<'messages'>; canPost: boolean 
   const [editing, setEditing] = useState<Id<'messages'> | null>(null);
   const feedRef = useRef<HTMLDivElement>(null);
   const onFeedScroll = useFeedScroll(feedRef, t?.replies.slice(-1)[0]?.message._id, t?.replies.length ?? 0, editing !== null);
-  if (t === undefined) return <p className="p-4 text-sm text-muted-foreground">Loading…</p>;
-  if (t === null) return <p className="p-4 text-sm text-muted-foreground">This thread is gone.</p>;
+  if (t === undefined) return <p className="p-4 text-base text-muted-foreground">Loading…</p>;
+  if (t === null) return <p className="p-4 text-base text-muted-foreground">This thread is gone.</p>;
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       <div ref={feedRef} onScroll={onFeedScroll} className="feed-scroll min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain py-2 max-md:px-2"><div>
@@ -260,13 +260,13 @@ function MessageTags({ m, className }: { m: Item['message']; className?: string 
   return (
     <div className={cn('message-tags flex items-center gap-1.5', className)}>
       {m.kind === 'result' && (
-        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-px text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-px text-2xs font-medium text-emerald-700 dark:text-emerald-400">
           <CheckCircle2 className="size-3" aria-hidden /> Result
         </span>
       )}
-      {m.kind === 'status' && <span className="rounded-full bg-muted px-2 py-px text-[11px] font-medium text-muted-foreground">Status</span>}
+      {m.kind === 'status' && <span className="rounded-full bg-muted px-2 py-px text-2xs font-medium text-muted-foreground">Status</span>}
       {m.needsReply && (
-        <span className={cn('inline-flex items-center gap-1 rounded-full px-2 py-px text-[11px] font-medium', m.resolved ? 'bg-muted text-muted-foreground' : 'bg-amber-500/12 text-amber-800 dark:text-amber-300')}>
+        <span className={cn('inline-flex items-center gap-1 rounded-full px-2 py-px text-2xs font-medium', m.resolved ? 'bg-muted text-muted-foreground' : 'bg-amber-500/12 text-amber-800 dark:text-amber-300')}>
           {m.resolved ? <CheckCircle2 className="size-3" aria-hidden /> : <CircleHelp className="size-3" aria-hidden />} {m.resolved ? 'Answered' : 'Needs a reply'}
         </span>
       )}
@@ -357,7 +357,7 @@ function Message({
     >
       <div className="w-8 shrink-0 pt-0.5">
         {grouped ? (
-          <time className="hidden text-[10px] leading-6 text-muted-foreground group-hover:block" dateTime={new Date(at(m)).toISOString()}>
+          <time className="hidden text-2xs leading-6 text-muted-foreground group-hover:block" dateTime={new Date(at(m)).toISOString()}>
             {time}
           </time>
         ) : (
@@ -367,8 +367,8 @@ function Message({
       <div className="min-w-0 flex-1">
         {!grouped && (
           <div className="message-heading flex min-w-0 items-center gap-x-2">
-            <b className="min-w-0 truncate text-[13.5px] font-semibold tracking-tight max-md:text-sm">{author.name}</b>
-            {author.kind === 'agent' && <span className="shrink-0 rounded-[5px] bg-primary/10 px-1.5 py-px text-[10.5px] font-medium text-primary dark:text-accent-foreground">agent</span>}
+            <b className="min-w-0 truncate text-sm font-semibold tracking-tight max-md:text-base">{author.name}</b>
+            {author.kind === 'agent' && <span className="shrink-0 rounded-[5px] bg-primary/10 px-1.5 py-px text-2xs font-medium text-primary dark:text-accent-foreground">agent</span>}
             <time className="shrink-0 text-xs text-muted-foreground tabular-nums" dateTime={new Date(at(m)).toISOString()} title={format(at(m), 'PPpp')}>
               {time}
             </time>
@@ -394,7 +394,7 @@ function Message({
             />
           </div>
         ) : (
-          <Markdown body={m.body} names={names} className="text-sm text-foreground/90" />
+          <Markdown body={m.body} names={names} className="text-base text-foreground/90" />
         )}
         {m.editedAt && !editing && <span className="text-xs text-muted-foreground">(edited)</span>}
         {!inThread && !!m.replyCount && (

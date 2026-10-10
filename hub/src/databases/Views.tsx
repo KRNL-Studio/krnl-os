@@ -220,7 +220,7 @@ function VirtualCards(props: ViewProps) {
                   />
                   {props.editable && <RowMenu databaseId={props.databaseId} row={row} />}
                   <button
-                    className="font-medium text-sm min-w-20 flex-1 text-left truncate"
+                    className="font-medium text-base min-w-20 flex-1 text-left truncate"
                     title={title(row, props)}
                     onClick={() => props.open(row)}
                   >
@@ -290,7 +290,7 @@ function BoardCard({
         >
           ⠿
         </button>
-        <button className="font-medium text-sm text-left" onClick={() => props.open(row)}>
+        <button className="font-medium text-base text-left" onClick={() => props.open(row)}>
           {title(row, props)}
         </button>
       </div>
@@ -330,7 +330,7 @@ function BoardColumn({
       className={`w-72 shrink-0 rounded-lg bg-muted/50 p-2 ${drop.isOver ? 'ring-2 ring-primary' : ''}`}
     >
       <button
-        className="w-full text-left text-sm font-medium px-2 py-2"
+        className="w-full text-left text-base font-medium px-2 py-2"
         aria-expanded={!collapsed}
         onClick={() => setCollapsed(!collapsed)}
       >
@@ -419,7 +419,7 @@ function Board(props: ViewProps) {
   });
   if (!group || !['select', 'status', 'person'].includes(group.type))
     return (
-      <p className="text-sm text-muted-foreground p-6">
+      <p className="text-base text-muted-foreground p-6">
         Choose a select, status or person property in Group by to make board columns.
       </p>
     );
@@ -453,7 +453,7 @@ function Board(props: ViewProps) {
       <div ref={scroll} className="overflow-x-auto">
         {lanes.map((lane) => (
           <div key={JSON.stringify(lane)} className="mb-5">
-            {swimlane && <h3 className="text-sm font-medium mb-2">{displayValue(lane, swimlane) || 'Empty'}</h3>}
+            {swimlane && <h3 className="text-base font-medium mb-2">{displayValue(lane, swimlane) || 'Empty'}</h3>}
             <div style={{ width: virtual.getTotalSize(), height: 'min(66dvh,660px)', position: 'relative' }}>
               {virtual.getVirtualItems().map((v) => {
                 const c = columns[v.index];
@@ -479,7 +479,7 @@ function Board(props: ViewProps) {
       </div>
       <DragOverlay>
         {active && (
-          <div className="rounded-lg border bg-background p-4 shadow-lg text-sm w-64">{title(active, props)}</div>
+          <div className="rounded-lg border bg-background p-4 shadow-lg text-base w-64">{title(active, props)}</div>
         )}
       </DragOverlay>
     </DndContext>
@@ -568,7 +568,7 @@ function Calendar(props: ViewProps) {
   const days = calendarDays(props.anchor, mode);
   const [active, setActive] = useState<DatabaseRow>();
   if (!property)
-    return <p className="text-sm text-muted-foreground p-6">Add a date property to place rows on a calendar.</p>;
+    return <p className="text-base text-muted-foreground p-6">Add a date property to place rows on a calendar.</p>;
   const move = (amount: number) => {
     const date = new Date(`${props.anchor}T00:00:00Z`);
     if (mode === 'month') {
@@ -584,7 +584,7 @@ function Calendar(props: ViewProps) {
         <Button size="sm" variant="outline" onClick={() => move(-1)}>
           Previous
         </Button>
-        <span className="text-sm font-medium">
+        <span className="text-base font-medium">
           {new Date(`${props.anchor}T00:00:00Z`).toLocaleDateString('en-IN', {
             month: 'long',
             year: 'numeric',
@@ -628,7 +628,7 @@ function Calendar(props: ViewProps) {
             </div>
           </div>
           <aside className="w-full lg:w-60 shrink-0 border rounded-lg p-3 space-y-2">
-            <h3 className="text-sm font-medium">Undated · {undated?.total ?? 0}</h3>
+            <h3 className="text-base font-medium">Undated · {undated?.total ?? 0}</h3>
             {undated?.rows
               .filter((row) => !props.hiddenGroups?.has(JSON.stringify(row.values[props.config.groupBy ?? ''] ?? null)))
               .map((row) => (
@@ -647,7 +647,7 @@ function Calendar(props: ViewProps) {
           </aside>
         </div>
         <DragOverlay>
-          {active && <div className="rounded border p-3 bg-background shadow-lg text-sm">{title(active, props)}</div>}
+          {active && <div className="rounded border p-3 bg-background shadow-lg text-base">{title(active, props)}</div>}
         </DragOverlay>
       </DndContext>
     </>

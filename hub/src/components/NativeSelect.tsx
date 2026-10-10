@@ -19,7 +19,7 @@ export function NativeSelect({
       <select
         value={value}
         onChange={(e) => onChange(e.target.value)}
-        className="h-8 w-full appearance-none rounded-md border border-input bg-background py-1 pr-8 pl-2.5 text-sm outline-none focus-visible:ring-3 focus-visible:ring-ring/50 disabled:opacity-50"
+        className="h-8 w-full appearance-none rounded-md border border-input bg-background py-1 pr-8 pl-2.5 text-base outline-none focus-visible:ring-3 focus-visible:ring-ring/50 disabled:opacity-50"
         {...rest}
       >
         {options.map((o) => (

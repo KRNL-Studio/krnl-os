@@ -24,7 +24,7 @@ export function MyIssues() {
           <ul className="animate-rise divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised">
             {sorted.map((r) => (
               <li key={r.issue._id}>
-                <Link to={`/w/${w.workspace._id}/p/${r.project._id}/issues/${r.issue._id}`} className="my-issue-row flex h-11 items-center gap-2 px-3 text-sm hover:bg-muted/50">
+                <Link to={`/w/${w.workspace._id}/p/${r.project._id}/issues/${r.issue._id}`} className="my-issue-row flex h-11 items-center gap-2 px-3 text-base hover:bg-muted/50">
                   <PriorityIcon className="my-issue-priority" priority={r.issue.priority} />
                   <StatusIcon className="my-issue-status" status={r.issue.status} />
                   <span className="my-issue-key w-16 shrink-0 text-xs text-muted-foreground tabular-nums">{r.key}</span>
