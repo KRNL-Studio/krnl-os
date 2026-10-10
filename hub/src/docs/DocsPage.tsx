@@ -140,7 +140,7 @@ function DocsLibrary({ projectId }: { projectId?: string }) {
           )}
         </div>
         {q ? (
-          <SearchResults key={`${w.workspace._id}:${q}`} workspaceId={w.workspace._id} q={q} />
+          <SearchResults key={`${w.workspace._id}:${projectId ?? ''}:${q}`} workspaceId={w.workspace._id} projectId={projectId as Id<'projects'> | undefined} q={q} />
         ) : (
           <>
             {!archived && !typeFilter && !statusFilter && databases?.filter((d) => folder === 'all' || (folder === 'none' ? !d.folderId : d.folderId === selectedFolder)).map((d) => <Link key={d._id} to={`/w/${d.workspaceId}${d.projectId ? `/p/${d.projectId}` : ''}/databases/${d._id}`} onMouseEnter={() => { void import('@/databases/DatabasePage'); backend.prefetch(api.databases.open, { databaseId: d._id }); }} onFocus={() => backend.prefetch(api.databases.open, { databaseId: d._id })} className="flex items-center gap-3 border-b px-2 py-3 hover:bg-muted/50"><span className="text-lg" aria-hidden>{d.icon ?? '▦'}</span><span className="min-w-0 flex-1"><span className="block truncate font-medium">{d.name}</span><span className="text-xs text-muted-foreground">Database · {d.rowCount.toLocaleString('en-IN')} rows</span></span></Link>)}
@@ -241,10 +241,10 @@ function Pagination({
   );
 }
 
-function SearchResults({ workspaceId, q }: { workspaceId: Id<'workspaces'>; q: string }) {
+function SearchResults({ workspaceId, projectId, q }: { workspaceId: Id<'workspaces'>; projectId?: Id<'projects'>; q: string }) {
   const [cursor, setCursor] = useState<string | null>(null);
   const [previous, setPrevious] = useState<(string | null)[]>([]);
-  const page = useQuery(api.knowledge.search, { workspaceId, q, paginationOpts: { numItems: 40, cursor } }) as
+  const page = useQuery(api.knowledge.search, { workspaceId, q, ...(projectId ? { projectId } : { workspace: true }), paginationOpts: { numItems: 40, cursor } }) as
     KnowledgePage<KnowledgeHit> | undefined;
   return (
     <>

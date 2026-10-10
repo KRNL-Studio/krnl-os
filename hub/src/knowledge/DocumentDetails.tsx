@@ -234,6 +234,8 @@ function MetadataForm({
   const metadata = useMutation(api.knowledge.updateMetadata);
   const [fields, setFields] = useState(() => fieldsOf(doc));
   const [baseline, setBaseline] = useState(() => JSON.stringify(fieldsOf(doc)));
+  // The details version this form was loaded at; a save from an older one is refused by the server.
+  const [metadataVersion, setMetadataVersion] = useState(doc.metadataVersion ?? 0);
   const [choosingSuccessor, setChoosingSuccessor] = useState(false);
   const [successorTitle, setSuccessorTitle] = useState('');
   const [transitionRevision, setTransitionRevision] = useState<number>();
@@ -242,9 +244,11 @@ function MetadataForm({
   const serverKey = JSON.stringify(fieldsOf(doc));
   const formKey = JSON.stringify(fields);
   const dirty = formKey !== baseline;
-  if (baseline !== serverKey && (!dirty || formKey === serverKey)) {
+  const currentVersion = doc.metadataVersion ?? 0;
+  if ((baseline !== serverKey || metadataVersion !== currentVersion) && (!dirty || formKey === serverKey)) {
     setFields(fieldsOf(doc));
     setBaseline(serverKey);
+    setMetadataVersion(currentVersion);
   }
   const permitted = transitions[doc.status ?? 'draft'];
   const set = <K extends keyof typeof fields>(key: K, value: (typeof fields)[K]) =>
@@ -278,8 +282,9 @@ function MetadataForm({
           source: fields.source.trim(),
         };
         try {
-          await metadata({
+          const saved = await metadata({
             docId: doc._id,
+            expectedMetadataVersion: metadataVersion,
             docType: normalized.docType,
             ...(normalized.status !== (doc.status ?? 'draft')
               ? { status: normalized.status, expectedRevision: transitionRevision ?? doc.revision ?? 0 }
@@ -294,14 +299,19 @@ function MetadataForm({
                   : null,
             supersededBy: normalized.successor ? (normalized.successor as Id<'docs'>) : null,
           });
+          setMetadataVersion(saved.metadataVersion);
           setFields(normalized);
           toast.success('Details saved');
         } catch (error) {
           if (isConflict(error)) {
-            set('status', doc.status ?? 'draft');
+            // Someone else saved these details (or the content) since this form loaded: show their values
+            // rather than submitting this form's stale ones again.
+            setFields(fieldsOf(doc));
+            setBaseline(JSON.stringify(fieldsOf(doc)));
+            setMetadataVersion(doc.metadataVersion ?? 0);
             setTransitionRevision(undefined);
             setNotice(
-              'The content changed after you selected this status. Review the current document and select the status again.',
+              'These details changed while you were editing them. Your unsaved changes were not saved; review the current details and make your change again.',
             );
           } else setNotice(errorText(error));
           toast.error(errorText(error));

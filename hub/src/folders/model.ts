@@ -7,7 +7,7 @@ import { useCan, useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
 
 export type Folder = Doc<'folders'>;
-export type ItemKind = 'channel' | 'issue' | 'doc' | 'board';
+export type ItemKind = 'channel' | 'issue' | 'doc' | 'board' | 'database';
 
 /** A project's folders (those I can see), as a tree. */
 export function useFolders(projectId: string | undefined) {

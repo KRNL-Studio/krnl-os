@@ -496,6 +496,15 @@ export function access(ctx: Ctx, m: Doc<'members'>) {
       }
       return { projectId: doc.projectId, folderId: top.folderId };
     },
+    /** docPlace for a list: a page that cannot be placed (its database page is gone) is restricted,
+     *  so the list skips it, while a direct read still fails with not_found. */
+    listPlace: async (doc: Doc<'docs'>, known?: Map<string, Doc<'docs'>>): Promise<Place> => {
+      try {
+        return await a.docPlace(doc, known);
+      } catch {
+        return { projectId: doc.projectId, folderId: UNRESOLVED };
+      }
+    },
     /** Whether a run's source is still there and in a folder this member can open. A run whose issue or
      *  channel has been deleted fails closed for anyone a folder could shut out: owners and admins are never
      *  shut out of a folder, so they keep seeing (and stopping) such runs. */

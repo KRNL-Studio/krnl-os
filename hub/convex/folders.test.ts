@@ -285,3 +285,51 @@ test('restricting a folder, or filing into one, wakes the live views that showed
   expect((await sam.query(api.issues.list, { projectId: res }))!.rows).toEqual([]);
   expect(await wakes(api.workspaces.get, { workspaceId: ws }, () => owner.mutation(api.folders.setAccess, { folderId: folder, members: null }))).toBe(true);
 });
+
+test('a database filed in a folder is listed there, and moves up with the folder when it is deleted', async () => {
+  const { ws, res, priya } = await world();
+  const folder = await priya.mutation(api.folders.create, { projectId: res, name: 'Pipeline' });
+  const database = await priya.mutation(api.databases.create, { workspaceId: ws, projectId: res, folderId: folder, name: 'Leads' });
+  const databasesIn = async () =>
+    (await priya.query(api.folders.contents, { projectId: res }))!.filter((item) => item.kind === 'database');
+  expect(await databasesIn()).toEqual([expect.objectContaining({ id: database, folderId: folder, title: 'Leads' })]);
+  expect(await priya.mutation(api.folders.remove, { folderId: folder })).toEqual({ moved: 1 });
+  expect(await databasesIn()).toEqual([]);
+});
+
+test('a workspace cannot take a folder past the folder read cap, where it would be invisible', async () => {
+  const { t, ws, res, priya } = await world();
+  await t.run(async (ctx) => {
+    for (let i = 0; i < 2000; i++) await ctx.db.insert('folders', { workspaceId: ws, projectId: res, name: `Folder ${i}`, order: i + 1 });
+  });
+  await expect(priya.mutation(api.folders.create, { projectId: res, name: 'One too many' })).rejects.toThrow('too many folders');
+});
+
+test('a folder is read by its own id: unrelated project pages and channels neither hide nor block it', async () => {
+  const { t, ws, res, priya, priyaId } = await world();
+  const folder = await priya.mutation(api.folders.create, { projectId: res, name: 'Empty' });
+  await t.run(async (ctx) => {
+    for (let i = 0; i < 1010; i++) {
+      await ctx.db.insert('docs', {
+        workspaceId: ws,
+        projectId: res,
+        title: `Older page ${i}`,
+        markdown: 'Older',
+        createdBy: priyaId,
+        updatedBy: priyaId,
+        updatedAt: Date.now(),
+        archived: false,
+      });
+      await ctx.db.insert('channels', { workspaceId: ws, projectId: res, name: `older-${i}` });
+    }
+  });
+  // Deleting the empty folder is not blocked by the project's other content.
+  expect(await priya.mutation(api.folders.remove, { folderId: folder })).toEqual({ moved: 0 });
+  // A page filed now, after 1010 older pages, shows in the project's list and in its folder.
+  const folder2 = await priya.mutation(api.folders.create, { projectId: res, name: 'Fresh' });
+  const page = await priya.mutation(api.docs.create, { workspaceId: ws, projectId: res, folderId: folder2, title: 'Newest' });
+  const listed = await priya.query(api.docs.list, { workspaceId: ws, projectId: res });
+  expect(listed!.docs.map((d: { _id: string }) => d._id)).toContain(page);
+  const contents = await priya.query(api.folders.contents, { projectId: res });
+  expect(contents).toEqual(expect.arrayContaining([expect.objectContaining({ kind: 'doc', id: page, folderId: folder2 })]));
+});

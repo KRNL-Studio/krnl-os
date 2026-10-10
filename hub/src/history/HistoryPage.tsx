@@ -197,7 +197,8 @@ function Session({ id, base }: { id: Id<'historySessions'>; base: string }) {
   const rows = useMemo(() => data?.messages ?? [], [data]);
   const jump = (seq: number) => {
     setTarget(seq);
-    if (seq < from || seq >= from + PAGE) setFrom(Math.max(0, seq - 15));
+    // Windows can be shorter than PAGE (byte-bounded), so the test uses the window the server returned.
+    if (!data || seq < data.from || seq >= data.next) setFrom(Math.max(0, seq - 15));
   };
   return (
     <>
@@ -240,7 +241,7 @@ function Session({ id, base }: { id: Id<'historySessions'>; base: string }) {
                 ))}
               </ul>
             )}
-            {from > 0 && <Button variant="outline" size="sm" className="mb-3 w-full" onClick={() => setFrom(Math.max(0, from - PAGE))}><ChevronUp /> Earlier</Button>}
+            {from > 0 && <Button variant="outline" size="sm" className="mb-3 w-full" onClick={() => setFrom(data.prev)}><ChevronUp /> Earlier</Button>}
             <ol className="space-y-3">
               {rows.map((m) => (
                 <li key={m.seq} id={`m-${m.seq}`} className={cn('scroll-mt-20 rounded-lg border px-3 py-2.5', m.role === 'user' ? 'bg-muted/40' : 'bg-card', m.seq === target && 'border-room-boards ring-2 ring-room-boards/40')}>
@@ -249,7 +250,7 @@ function Session({ id, base }: { id: Id<'historySessions'>; base: string }) {
                 </li>
               ))}
             </ol>
-            {from + PAGE < total && <Button variant="outline" size="sm" className="mt-3 w-full" onClick={() => setFrom(from + PAGE)}><ChevronDown /> Later</Button>}
+            {data.next < total && <Button variant="outline" size="sm" className="mt-3 w-full" onClick={() => setFrom(data.next)}><ChevronDown /> Later</Button>}
           </>
         )}
       </div>

@@ -22,6 +22,7 @@ import {
   access,
   audienceChanges,
   audienceOf,
+  FOLDER_LIMIT,
   fail,
   foldersOf,
   isAdmin,
@@ -35,9 +36,12 @@ import {
 } from './lib/access';
 import { deviceFor } from './lib/runPolicy';
 
-export const itemKind = v.union(v.literal('channel'), v.literal('issue'), v.literal('doc'), v.literal('board'));
-export type ItemKind = 'channel' | 'issue' | 'doc' | 'board';
-export const FEATURE_OF: Record<ItemKind, Feature> = { channel: 'chat', issue: 'issues', doc: 'docs', board: 'boards' };
+export const itemKind = v.union(v.literal('channel'), v.literal('issue'), v.literal('doc'), v.literal('board'), v.literal('database'));
+export type ItemKind = 'channel' | 'issue' | 'doc' | 'board' | 'database';
+/** A database is governed like its pages: by the docs feature. */
+export const FEATURE_OF: Record<ItemKind, Feature> = { channel: 'chat', issue: 'issues', doc: 'docs', board: 'boards', database: 'docs' };
+/** Most things filed in one folder that a single folder read or delete will handle. */
+const FOLDER_CONTENTS = 500;
 
 const MAX_DEPTH = 20;
 const ASK_AN_ADMIN = 'That would change who can see it, which only an owner or admin can do. Ask an admin.';
@@ -78,6 +82,8 @@ export async function createFolder(ctx: MutationCtx, me: Doc<'members'>, a: { pr
   if (!canOrganise(await ac.perms(project._id))) fail('forbidden', 'You need edit access in this project to add folders');
   if (a.parentId) await visibleFolder(ac, a.parentId, project._id);
   const all = await ac.folders();
+  // Every folder in the workspace is read for access checks, so a new one past the read cap would be invisible.
+  if (all.size >= FOLDER_LIMIT || all.truncated) fail('bad_request', 'This workspace has too many folders to add another');
   if (depthOf(all, a.parentId) >= MAX_DEPTH) fail('bad_request', 'Folders go twenty deep at most');
   const last = siblings(all, project._id, a.parentId).slice(-1)[0];
   return await ctx.db.insert('folders', {
@@ -199,18 +205,21 @@ export const remove = mutation({
       await ctx.db.patch('folders', c._id, { parentId: up, order: order++ });
       moved++;
     }
-    const issues = await ctx.db.query('issues').withIndex('by_folderId', (q) => q.eq('folderId', f._id)).take(2000);
-    const channels = await ctx.db.query('channels').withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', f.workspaceId).eq('projectId', f.projectId)).take(1000);
-    const docs = await ctx.db.query('docs').withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', f.workspaceId).eq('projectId', f.projectId)).take(2000);
-    const boards = await ctx.db.query('boards').withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', f.workspaceId).eq('projectId', f.projectId)).take(1000);
-    if (issues.length === 2000 || docs.length === 2000 || channels.length === 1000 || boards.length === 1000) {
+    // What is filed in this folder, read by its own folder id: the rest of the project is irrelevant.
+    const issues = await ctx.db.query('issues').withIndex('by_folderId', (q) => q.eq('folderId', f._id)).take(FOLDER_CONTENTS + 1);
+    const channels = await ctx.db.query('channels').withIndex('by_folderId', (q) => q.eq('folderId', f._id)).take(FOLDER_CONTENTS + 1);
+    const docs = await ctx.db.query('docs').withIndex('by_folderId', (q) => q.eq('folderId', f._id)).take(FOLDER_CONTENTS + 1);
+    const boards = await ctx.db.query('boards').withIndex('by_folderId', (q) => q.eq('folderId', f._id)).take(FOLDER_CONTENTS + 1);
+    const databases = await ctx.db.query('databases').withIndex('by_folderId', (q) => q.eq('folderId', f._id)).take(FOLDER_CONTENTS + 1);
+    if ([issues, channels, docs, boards, databases].some((rows) => rows.length > FOLDER_CONTENTS)) {
       fail('bad_request', 'This folder holds too much to delete at once; move some of it out first');
     }
     for (const i of issues) await ctx.db.patch('issues', i._id, { folderId: up });
-    for (const c of channels) if (c.folderId === f._id) await ctx.db.patch('channels', c._id, { folderId: up });
-    for (const d of docs) if (d.folderId === f._id) await ctx.db.patch('docs', d._id, { folderId: up });
-    for (const b of boards) if (b.folderId === f._id) await ctx.db.patch('boards', b._id, { folderId: up });
-    moved += issues.length + [...channels, ...docs, ...boards].filter((x) => x.folderId === f._id).length;
+    for (const c of channels) await ctx.db.patch('channels', c._id, { folderId: up });
+    for (const d of docs) await ctx.db.patch('docs', d._id, { folderId: up });
+    for (const b of boards) await ctx.db.patch('boards', b._id, { folderId: up });
+    for (const d of databases) await ctx.db.patch('databases', d._id, { folderId: up });
+    moved += issues.length + channels.length + docs.length + boards.length + databases.length;
     await ctx.db.delete('folders', f._id);
     return { moved };
   },
@@ -250,9 +259,9 @@ export async function reportChannel(ctx: QueryCtx, run: Doc<'runs'>) {
 }
 
 async function itemOf(ctx: QueryCtx, kind: ItemKind, id: string) {
-  const table = ({ channel: 'channels', issue: 'issues', doc: 'docs', board: 'boards' } as const)[kind];
+  const table = ({ channel: 'channels', issue: 'issues', doc: 'docs', board: 'boards', database: 'databases' } as const)[kind];
   const nid = ctx.db.normalizeId(table, id);
-  return nid ? ((await ctx.db.get(table, nid as never)) as Doc<'channels'> | Doc<'issues'> | Doc<'docs'> | Doc<'boards'> | null) : null;
+  return nid ? ((await ctx.db.get(table, nid as never)) as Doc<'channels'> | Doc<'issues'> | Doc<'docs'> | Doc<'boards'> | Doc<'databases'> | null) : null;
 }
 
 /** File a channel, issue, doc or board in a folder of its project, or with none take it out. */
@@ -262,6 +271,7 @@ export async function fileItem(ctx: MutationCtx, me: Doc<'members'>, kind: ItemK
   if (!item.projectId) fail('bad_request', 'Only things in a project go in its folders');
   if (kind === 'doc' && ((item as Doc<'docs'>).databaseRowId || (item as Doc<'docs'>).databaseTemplateId)) fail('bad_request', 'A row page stays in its database');
   if (kind === 'doc' && (item as Doc<'docs'>).parentId) fail('bad_request', 'A page goes wherever its parent page is; move the top page');
+  if (kind === 'database' && (item as Doc<'databases'>).archived) fail('not_found', 'No such database');
   if (kind === 'channel' && (item as Doc<'channels'>).name === 'general') fail('bad_request', 'Every project keeps its general channel at the top');
   const ac = access(ctx, me);
   const feature = FEATURE_OF[kind];
@@ -277,6 +287,7 @@ export async function fileItem(ctx: MutationCtx, me: Doc<'members'>, kind: ItemK
   if (kind === 'channel') await ctx.db.patch('channels', item._id as Id<'channels'>, { folderId });
   else if (kind === 'issue') await ctx.db.patch('issues', item._id as Id<'issues'>, { folderId });
   else if (kind === 'doc') await ctx.db.patch('docs', item._id as Id<'docs'>, { folderId });
+  else if (kind === 'database') await ctx.db.patch('databases', item._id as Id<'databases'>, { folderId });
   else await ctx.db.patch('boards', item._id as Id<'boards'>, { folderId });
 }
 
@@ -316,27 +327,28 @@ export const contents = query({
     const folders = [...(await ac.folders()).values()].filter((f) => f.projectId === projectId);
     const open = new Set<Id<'folders'>>();
     for (const f of folders) if (await ac.open(f._id)) open.add(f._id);
+    // Each open folder is read by its own id, so nothing elsewhere in the project can crowd it out.
     const out: (typeof filed.type)[] = [];
-    const inOpen = (id: Id<'folders'> | undefined): id is Id<'folders'> => !!id && open.has(id);
-    if (p.chat !== 'none') {
-      const rows = await ctx.db.query('channels').withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', project.workspaceId).eq('projectId', projectId)).take(500);
-      for (const c of rows) if (inOpen(c.folderId)) out.push({ kind: 'channel', id: c._id, folderId: c.folderId, title: c.name });
-    }
-    if (p.issues !== 'none') {
-      for (const folderId of open) {
-        const rows = await ctx.db.query('issues').withIndex('by_folderId', (q) => q.eq('folderId', folderId)).take(200);
-        for (const i of rows) {
-          out.push({ kind: 'issue', id: i._id, folderId, title: i.title, key: `${project.key}-${i.number}`, status: i.status });
-        }
+    for (const folderId of open) {
+      if (p.chat !== 'none') {
+        const rows = await ctx.db.query('channels').withIndex('by_folderId', (q) => q.eq('folderId', folderId)).take(FOLDER_CONTENTS);
+        for (const c of rows) out.push({ kind: 'channel', id: c._id, folderId, title: c.name });
       }
-    }
-    if (p.docs !== 'none') {
-      const rows = await ctx.db.query('docs').withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', project.workspaceId).eq('projectId', projectId)).take(1000);
-      for (const d of rows) if (!d.databaseRowId && !d.databaseTemplateId && !d.archived && !d.parentId && inOpen(d.folderId)) out.push({ kind: 'doc', id: d._id, folderId: d.folderId, title: d.title, icon: d.icon });
-    }
-    if (p.boards !== 'none') {
-      const rows = await ctx.db.query('boards').withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', project.workspaceId).eq('projectId', projectId)).take(500);
-      for (const b of rows) if (!b.archived && inOpen(b.folderId)) out.push({ kind: 'board', id: b._id, folderId: b.folderId, title: b.name });
+      if (p.issues !== 'none') {
+        const rows = await ctx.db.query('issues').withIndex('by_folderId', (q) => q.eq('folderId', folderId)).take(FOLDER_CONTENTS);
+        for (const i of rows) out.push({ kind: 'issue', id: i._id, folderId, title: i.title, key: `${project.key}-${i.number}`, status: i.status });
+      }
+      if (p.docs !== 'none') {
+        // A top page is filed here; its child pages go wherever it is.
+        const rows = await ctx.db.query('docs').withIndex('by_folderId', (q) => q.eq('folderId', folderId)).take(FOLDER_CONTENTS);
+        for (const d of rows) if (!d.databaseRowId && !d.databaseTemplateId && !d.archived && !d.parentId) out.push({ kind: 'doc', id: d._id, folderId, title: d.title, icon: d.icon });
+        const databases = await ctx.db.query('databases').withIndex('by_folderId', (q) => q.eq('folderId', folderId)).take(FOLDER_CONTENTS);
+        for (const d of databases) if (!d.archived) out.push({ kind: 'database', id: d._id, folderId, title: d.name, icon: d.icon });
+      }
+      if (p.boards !== 'none') {
+        const rows = await ctx.db.query('boards').withIndex('by_folderId', (q) => q.eq('folderId', folderId)).take(FOLDER_CONTENTS);
+        for (const b of rows) if (!b.archived) out.push({ kind: 'board', id: b._id, folderId, title: b.name });
+      }
     }
     return out;
   },

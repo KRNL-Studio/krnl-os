@@ -145,6 +145,7 @@ export default defineSchema({
     ),
   })
     .index('by_workspaceId_and_projectId', ['workspaceId', 'projectId'])
+    .index('by_folderId', ['folderId'])
     .index('by_workspaceId', ['workspaceId']),
   databaseRows: defineTable({
     workspaceId: v.id('workspaces'),
@@ -316,7 +317,9 @@ export default defineSchema({
     name: v.string(),
     topic: v.optional(v.string()),
     lastMessageAt: v.optional(v.number()),
-  }).index('by_workspaceId_and_projectId', ['workspaceId', 'projectId']),
+  })
+    .index('by_workspaceId_and_projectId', ['workspaceId', 'projectId'])
+    .index('by_folderId', ['folderId']),
 
   messages: defineTable({
     workspaceId: v.id('workspaces'),
@@ -426,6 +429,8 @@ export default defineSchema({
     reviewDueAt: v.optional(v.number()),
     supersededBy: v.optional(v.id('docs')),
     revision: v.optional(v.number()),
+    // Advances on every saved change to the details (type, tags, review, source, successor, status).
+    metadataVersion: v.optional(v.number()),
     revisionMaintenanceAt: v.optional(v.number()),
     blocks: v.optional(v.any()),
     // The page's typeface for everyone who reads it; unset is Atlas's default.
@@ -435,6 +440,7 @@ export default defineSchema({
     .index('by_workspaceId_and_title', ['workspaceId', 'title'])
     .index('by_workspaceId_and_sourceId', ['workspaceId', 'sourceId'])
     .index('by_workspaceId_and_projectId', ['workspaceId', 'projectId'])
+    .index('by_folderId', ['folderId'])
     .index('by_parentId', ['parentId'])
     .searchIndex('search_markdown', { searchField: 'markdown', filterFields: ['workspaceId'] })
     .searchIndex('search_title', { searchField: 'title', filterFields: ['workspaceId'] }),
@@ -541,7 +547,8 @@ export default defineSchema({
   })
     .index('by_workspaceId', ['workspaceId'])
     .index('by_workspaceId_and_projectId', ['workspaceId', 'projectId'])
-    .index('by_workspaceId_and_projectId_and_archived', ['workspaceId', 'projectId', 'archived']),
+    .index('by_workspaceId_and_projectId_and_archived', ['workspaceId', 'projectId', 'archived'])
+    .index('by_folderId', ['folderId']),
 
   boardOps: defineTable({
     boardId: v.id('boards'),
