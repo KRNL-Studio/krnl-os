@@ -537,7 +537,8 @@ export default defineSchema({
     archived: v.boolean(),
   })
     .index('by_workspaceId', ['workspaceId'])
-    .index('by_workspaceId_and_projectId', ['workspaceId', 'projectId']),
+    .index('by_workspaceId_and_projectId', ['workspaceId', 'projectId'])
+    .index('by_workspaceId_and_projectId_and_archived', ['workspaceId', 'projectId', 'archived']),
 
   boardOps: defineTable({
     boardId: v.id('boards'),
@@ -546,7 +547,9 @@ export default defineSchema({
     label: v.string(),
     op: v.string(), // JSON
     inv: v.string(), // JSON, the inverse, for undo
-  }).index('by_boardId', ['boardId']),
+  })
+    .index('by_boardId', ['boardId'])
+    .index('by_boardId_and_hid', ['boardId', 'hid']), // a resent op is recognised, not applied twice
 
   boardMedia: defineTable({
     boardId: v.id('boards'),

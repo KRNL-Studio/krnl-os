@@ -1,0 +1,169 @@
+/**
+ * Board operations on their way to the server.
+ *
+ * The canvas runs in a frame that the page can take down at any moment (navigating
+ * away, closing the tab). Anything it has not had confirmed is handed here, to a queue
+ * that belongs to the page's module, not the component: it keeps sending after the
+ * board is gone. The queue is mirrored to localStorage, so a page unload does not lose
+ * it either. The server ignores an op it has already stored (by its id), so resending
+ * after a lost reply is safe.
+ */
+
+export type QueuedOp = { hid: string; label: string; op: string; inv: string };
+
+/** The write for one batch. Resolves when the server has stored it. */
+export type SendBatch = (boardId: string, ops: QueuedOp[]) => Promise<unknown>;
+
+export type OutboxStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
+
+const BATCH = 100; // the server accepts 200 per call; leave headroom
+const RETRY_MIN_MS = 1_000;
+const RETRY_MAX_MS = 60_000;
+
+export const outboxKey = (boardId: string) => `atlas.canvas.outbox.${boardId}`;
+
+/** Shape a value the canvas handed over: its op and inverse are objects there, strings on the wire. */
+export function toQueued(entry: { hid?: unknown; label?: unknown; op?: unknown; inv?: unknown }): QueuedOp | null {
+  if (typeof entry.hid !== 'string' || !entry.hid) return null;
+  const text = (v: unknown) => (typeof v === 'string' ? v : JSON.stringify(v ?? null));
+  return {
+    hid: entry.hid,
+    label: typeof entry.label === 'string' ? entry.label : 'Change',
+    op: text(entry.op),
+    inv: text(entry.inv),
+  };
+}
+
+export class BoardOutbox {
+  private queue: QueuedOp[] = [];
+  private known = new Set<string>();
+  private running = false;
+  private timer: ReturnType<typeof setTimeout> | null = null;
+  private delay = RETRY_MIN_MS;
+  lastError: string | null = null;
+  private listeners = new Set<() => void>();
+
+  constructor(
+    readonly boardId: string,
+    private send: SendBatch,
+    private storage: OutboxStorage | null = null,
+  ) {
+    this.restore();
+    if (this.queue.length) void this.drain();
+  }
+
+  /** Ops not yet stored on the server. */
+  get pending(): number {
+    return this.queue.length;
+  }
+
+  subscribe(fn: () => void): () => void {
+    this.listeners.add(fn);
+    return () => {
+      this.listeners.delete(fn);
+    };
+  }
+
+  private notify() {
+    for (const fn of this.listeners) fn();
+  }
+
+  /** Add ops and start sending. An op already queued is not queued twice. */
+  add(entries: QueuedOp[]): void {
+    let added = 0;
+    for (const e of entries) {
+      if (this.known.has(e.hid)) continue;
+      this.known.add(e.hid);
+      this.queue.push(e);
+      added++;
+    }
+    if (added) this.persist();
+    this.notify();
+    void this.drain();
+  }
+
+  /** Try again now, as if the connection had just come back. */
+  retry(): void {
+    if (this.timer) clearTimeout(this.timer);
+    this.timer = null;
+    this.delay = RETRY_MIN_MS;
+    void this.drain();
+  }
+
+  /** Stored ops left behind by a page that was unloaded before they were sent. */
+  private restore(): void {
+    if (!this.storage) return;
+    try {
+      const raw = this.storage.getItem(outboxKey(this.boardId));
+      if (!raw) return;
+      const list = JSON.parse(raw) as unknown;
+      if (!Array.isArray(list)) return;
+      for (const item of list) {
+        const e = toQueued(item as Record<string, unknown>);
+        if (e && !this.known.has(e.hid)) {
+          this.known.add(e.hid);
+          this.queue.push(e);
+        }
+      }
+    } catch {
+      // Unreadable storage is not a reason to stop the page working.
+    }
+  }
+
+  private persist(): void {
+    if (!this.storage) return;
+    try {
+      if (this.queue.length) this.storage.setItem(outboxKey(this.boardId), JSON.stringify(this.queue));
+      else this.storage.removeItem(outboxKey(this.boardId));
+    } catch {
+      // Full storage: the queue still lives in memory for this page.
+    }
+  }
+
+  private async drain(): Promise<void> {
+    if (this.running || !this.queue.length) return;
+    this.running = true;
+    try {
+      while (this.queue.length) {
+        const batch = this.queue.slice(0, BATCH);
+        try {
+          await this.send(this.boardId, batch);
+        } catch (err) {
+          this.lastError = err instanceof Error ? err.message : String(err);
+          this.schedule();
+          return;
+        }
+        this.queue.splice(0, batch.length);
+        for (const e of batch) this.known.delete(e.hid);
+        this.lastError = null;
+        this.delay = RETRY_MIN_MS;
+        this.persist();
+        this.notify();
+      }
+    } finally {
+      this.running = false;
+      this.notify();
+    }
+  }
+
+  private schedule(): void {
+    if (this.timer) return;
+    this.timer = setTimeout(() => {
+      this.timer = null;
+      void this.drain();
+    }, this.delay);
+    this.delay = Math.min(RETRY_MAX_MS, this.delay * 2);
+  }
+}
+
+const boxes = new Map<string, BoardOutbox>();
+
+/** The one queue for a board in this page. Created on first use, kept until the page ends. */
+export function outboxFor(boardId: string, send: SendBatch, storage: OutboxStorage | null): BoardOutbox {
+  let box = boxes.get(boardId);
+  if (!box) {
+    box = new BoardOutbox(boardId, send, storage);
+    boxes.set(boardId, box);
+  }
+  return box;
+}

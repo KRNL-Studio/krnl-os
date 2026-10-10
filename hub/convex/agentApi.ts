@@ -21,6 +21,7 @@ import { commentOn, createIssue, updateIssue } from './issues';
 import { createDoc } from './docs';
 import { keyOwner, searchHistory, searchLabels, sessionWindow } from './history';
 import { createBoard } from './boards';
+import { mintUploadUrl } from '../server/engine/runtime';
 import { createChannel } from './channels';
 import { channelWithin, createFolder, fileItem, visibleFolder, type ItemKind } from './folders';
 import { defaultChannel, finish, MAX_HANDOFFS, summon, TAIL_MAX } from './runs';
@@ -1240,7 +1241,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   /** A signed link to upload one image (4 MB at most) for a board this agent can edit. */
   async board_upload_url(ctx, me, a) {
     const b = await boardFor(ctx, me, a, 'edit');
-    return { id: b._id, url: await ctx.storage.generateUploadUrl() };
+    return { id: b._id, url: await mintUploadUrl({ target: b._id, owner: me._id }) };
   },
 
   /** Put an uploaded image on a board as a new card, with an optional caption. `after` draws an
@@ -1250,27 +1251,35 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const storageId = need(a, 'storageId', 100) as Id<'_storage'>;
     const docClaim = await ctx.db.query('docMedia').withIndex('by_storageId', (q) => q.eq('storageId', storageId)).first();
     if (docClaim) fail('forbidden', 'That upload belongs to a document');
+    // Ownership first: an upload already on a board is never deleted or re-pointed by
+    // another board, whichever branch below would have removed it.
+    const claimed = await ctx.db.query('boardMedia').withIndex('by_storageId', (q) => q.eq('storageId', storageId)).first();
+    if (claimed && claimed.boardId !== b._id) fail('bad_request', 'That upload already belongs to another board');
     let meta: { _creationTime: number; sha256: string; size: number; contentType?: string } | null = null;
     try { meta = await ctx.db.system.get('_storage', storageId); } catch { meta = null; }
     if (!meta) fail('not_found', 'No such upload. Get a link with board_upload_url and upload the image first.');
+    // Only an unclaimed upload may be deleted here.
+    const discard = async () => { if (!claimed) await ctx.storage.delete(storageId); };
     const ext = IMAGE_EXT[meta.contentType ?? ''];
     if (!ext) {
-      await ctx.storage.delete(storageId);
+      await discard();
       fail('bad_request', 'That is not a PNG, JPEG, GIF or WebP image');
     }
     if (meta.size > MAX_IMAGE) {
-      await ctx.storage.delete(storageId);
+      await discard();
       fail('bad_request', 'Images are limited to 4 MB');
     }
     // Only a fresh upload can be claimed, so an old storage id cannot be pulled onto another board.
     if (Date.now() - meta._creationTime > UPLOAD_MAX_AGE) fail('bad_request', 'That upload is too old; upload the image again');
+    const grant = (meta as { grant?: { target: string; owner: string } }).grant;
+    if (!grant || grant.target !== b._id || grant.owner !== me._id) fail('forbidden', 'That upload was not made for this board');
     const hex = [...atob(meta.sha256)].map((ch) => ch.charCodeAt(0).toString(16).padStart(2, '0')).join('');
     const name = `${hex.slice(0, 40)}.${ext}`;
     const existing = await ctx.db.query('boardMedia').withIndex('by_boardId_and_name', (q) => q.eq('boardId', b._id).eq('name', name)).unique();
     if (existing) {
-      if (existing.storageId !== storageId) await ctx.storage.delete(storageId);
+      // This board already has the picture under this name; the new copy is a duplicate.
+      if (existing.storageId !== storageId) await discard();
     } else {
-      const claimed = await ctx.db.query('boardMedia').withIndex('by_storageId', (q) => q.eq('storageId', storageId)).first();
       if (claimed) fail('bad_request', 'That upload already belongs to another board');
       await ctx.db.insert('boardMedia', { boardId: b._id, name, storageId });
     }
