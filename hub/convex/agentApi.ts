@@ -13,7 +13,7 @@ import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { access, assertCanAt, atLeast, fail, folderPath, foldersOf, foreignRun, foreignStarters, heldRun, heldRuns, HISTORY_CLOSED, liveRun, ownerRuns, heardAt, STALE_OWNER_RUN_MS, RUNS_READ, runStarters, sealTo, seesOwn, startersOf, visibleProjectIds, type Access, type Feature, type Place } from './lib/access';
 import { deviceFor, refuseMovedRun } from './lib/runPolicy';
-import { keepSession } from './lib/sessions';
+import { keepSession, resumeStillFits } from './lib/sessions';
 import { keyFor, newSecret, sha256 } from './keys';
 import { limiter } from './agentLimits';
 import { post, removeMessage } from './messages';
@@ -1383,8 +1383,11 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
             await waitFor(ctx, r, SHARED);
             continue;
           }
+          // A session that no longer fits what the run is about (or has gone stale) is dropped: the run starts fresh.
+          const resume = (await resumeStillFits(ctx, r, key)) ? r.resume : undefined;
+          if (r.resume && !resume) await ctx.db.patch('runs', r._id, { resume: undefined });
           if (r.waiting) await ctx.db.patch('runs', r._id, { waiting: undefined });
-          out.push({ id: r._id, agent: agent.name, via: host.name, prompt: r.prompt, cwd: r.cwd, project: r.projectId ? (await ctx.db.get('projects', r.projectId))?.name : undefined, issue: r.issueId, ...(r.resume ? { resume: r.resume } : {}) });
+          out.push({ id: r._id, agent: agent.name, via: host.name, prompt: r.prompt, cwd: r.cwd, project: r.projectId ? (await ctx.db.get('projects', r.projectId))?.name : undefined, issue: r.issueId, ...(resume ? { resume } : {}) });
         }
       }
     }
@@ -1421,6 +1424,11 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const key = (await ctx.db.get('apiKeys', me.agent!.keyId!))!;
     // A run moved here from another device is started only under this device's own policy.
     if (await refuseMovedRun(ctx, key, run)) return { won: false, status: 'failed' };
+    // A session that no longer fits is dropped, and the run is offered again to start fresh.
+    if (!(await resumeStillFits(ctx, run, key))) {
+      await ctx.db.patch('runs', run._id, { resume: undefined });
+      return { won: false, status: 'queued' };
+    }
     if (a.hold !== true && foreignRun(run, key)) {
       await waitFor(ctx, run, OLD_KIT);
       return { won: false, status: 'queued' };

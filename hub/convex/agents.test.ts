@@ -125,6 +125,29 @@ test('a run that posted nothing is reported even when another run of its agent s
   expect(claimed.token).toBeTruthy();
 });
 
+test('a queued follow-up starts fresh once its session has gone quiet (AG-6)', async () => {
+  const { owner, workspaceId, as } = await paired();
+  await as('claude-code@macbook', 'checkin', {});
+  const host = (await owner.query(api.members.list, { workspaceId })).find((m) => m.member.name === 'claude-code@macbook')!.member._id;
+  const projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'Site' });
+  const { id: issueId } = await owner.mutation(api.issues.create, { projectId, title: 'Long task' });
+  const t0 = Date.now();
+  const first = await owner.action(api.runs.start, { agentId: host, prompt: 'Start', issueId, projectId });
+  await as('claude-code@macbook', 'run_claim', { id: first, device: 'macbook', runner: 'r1' });
+  await as('claude-code@macbook', 'run_update', { id: first, status: 'done', exit: 0, session: { id: 'sess-000001', cwd: '/work' } });
+  // Queued 23 hours after the session's last run: it may resume then.
+  const spy = vi.spyOn(Date, 'now').mockReturnValue(t0 + 23 * 3600_000);
+  const second = await owner.action(api.runs.start, { agentId: host, prompt: 'Follow up', issueId, projectId });
+  expect(await owner.query(api.runs.list, { workspaceId, issueId })).toEqual(expect.arrayContaining([expect.objectContaining({ resumed: true })]));
+  // Two hours later the session is more than a day old, and the run (queued a day from then) is still valid.
+  spy.mockReturnValue(t0 + 25 * 3600_000);
+  expect(await as('claude-code@macbook', 'run_claim', { id: second, device: 'macbook', runner: 'r1' })).toMatchObject({ won: false, status: 'queued' });
+  const poll = (await as('claude-code@macbook', 'runner_poll', { device: 'macbook', agents: ['claude-code@macbook'] })) as { runs: { id: string; resume?: unknown }[] };
+  expect(poll.runs).toEqual([expect.objectContaining({ id: second })]);
+  expect(poll.runs[0].resume).toBeUndefined();
+  expect(await as('claude-code@macbook', 'run_claim', { id: second, device: 'macbook', runner: 'r1' })).toMatchObject({ won: true });
+});
+
 test('asking for one agent finds its finished run past other agents newer runs (AG-19)', async () => {
   const { owner, workspaceId, as } = await paired();
   await as('claude-code@macbook', 'checkin', {});
