@@ -41,6 +41,21 @@ test('deleting a two-way relation also cleans the other database views that used
   expect(opened.database.properties.some((p: { id: string }) => p.id === paired)).toBe(false);
   expect(opened.views[0].config.sorts ?? []).toEqual([]);
 });
+test('relation equality filters accept titles and match the same rows as their row IDs', async () => {
+  const { owner, a, targets } = await fixture();
+  await owner.mutation(api.databases.rowsAdd, { databaseId: a, rows: [{ title: 'Lead', company: ['Acme'] }] });
+  await owner.mutation(api.databases.rowsAdd, { databaseId: a, rows: [{ title: 'Unassigned' }] });
+  const titles = async (op: 'equals' | 'not_equals', value: unknown) =>
+    (
+      await owner.query(api.databases.view, {
+        databaseId: a,
+        request: { filters: { propertyId: 'company', op, value } },
+      })
+    ).rows.map((r: { values: { title: string } }) => r.values.title);
+  expect(await titles('equals', ['Acme'])).toEqual(['Lead']);
+  expect(await titles('equals', [targets[0]])).toEqual(['Lead']);
+  expect(await titles('not_equals', ['Acme'])).toEqual(['Unassigned']);
+});
 test('reciprocal relations resolve titles, update either side, filter, archive and undo', async () => {
   const { owner, a, b, targets, paired } = await fixture();
   const source = await owner.mutation(api.databases.rowsAdd, {

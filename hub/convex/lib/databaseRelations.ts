@@ -332,12 +332,15 @@ export async function resolveRelationFilters(
     return { ...filter, filters };
   }
   const property = properties.find((p) => p.id === filter.propertyId);
-  if (
-    property?.type !== 'relation' ||
-    !['contains', 'not_contains'].includes(filter.op) ||
-    typeof filter.value !== 'string'
-  )
-    return filter;
-  const values = await resolveRelations(ctx, me, [property], { [property.id]: [filter.value] });
-  return { ...filter, value: (values[property.id] as string[])[0] };
+  if (property?.type !== 'relation') return filter;
+  // Titles resolve to row IDs with the same permission and ambiguity checks as relation writes.
+  if (['contains', 'not_contains'].includes(filter.op) && typeof filter.value === 'string') {
+    const values = await resolveRelations(ctx, me, [property], { [property.id]: [filter.value] });
+    return { ...filter, value: (values[property.id] as string[])[0] };
+  }
+  if (['equals', 'not_equals'].includes(filter.op) && Array.isArray(filter.value)) {
+    const values = await resolveRelations(ctx, me, [property], { [property.id]: filter.value });
+    return { ...filter, value: values[property.id] as string[] };
+  }
+  return filter;
 }
