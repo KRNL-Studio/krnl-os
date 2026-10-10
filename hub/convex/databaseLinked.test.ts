@@ -110,3 +110,29 @@ test('linked reads and picker enforce source ACL and doc access, including revok
   const outside = await signIn(t, 'Outside');
   await expect(outside.query(api.databaseLinked.open, { docId, databaseId, viewId, config: {} })).rejects.toThrow();
 });
+
+test('an unconfigured database block is an accepted placeholder, while a half-configured reference is refused', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Placeholder');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Placeholder' });
+  const databaseId = await owner.mutation(api.databases.create, { workspaceId, name: 'Pipeline' });
+  const docId = await owner.mutation(api.docs.create, { workspaceId, title: 'Notes' });
+  await t.finishAllScheduledFunctions(() => {});
+  const first = await owner.action(internal.docsNode.readDocument, { docId });
+  const empty = { id: 'empty', type: 'databaseView', props: { databaseId: '', viewId: '', config: '{}' } };
+  // The slash menu inserts this placeholder; text typed after it must still save (DOC-7).
+  await owner.action(internal.docsNode.writeDocument, {
+    docId,
+    expectedRevision: first.revision,
+    blocks: [empty, ...markdownToBlocks('Still saving')],
+  });
+  const saved = await owner.action(internal.docsNode.readDocument, { docId });
+  expect(saved.markdown).toContain('Still saving');
+  await expect(
+    owner.action(internal.docsNode.writeDocument, {
+      docId,
+      expectedRevision: saved.revision,
+      blocks: [{ id: 'partial', type: 'databaseView', props: { databaseId, viewId: '', config: '{}' } }],
+    }),
+  ).rejects.toThrow('No such view');
+});
