@@ -301,7 +301,7 @@ function DocumentPage() {
         </Button>
         <DropdownMenu>
           <DropdownMenuTrigger
-            render={<Button variant="ghost" size="icon-sm" aria-label="Page actions" className="max-sm:size-11" />}
+            render={<Button variant="ghost" size="icon-sm" aria-label="Doc actions" className="max-sm:size-11" />}
           >
             <MoreHorizontal />
           </DropdownMenuTrigger>
