@@ -18,13 +18,18 @@ export const Authenticated = ({ children }: { children: ReactNode }) => (signedI
 export const Unauthenticated = ({ children }: { children: ReactNode }) => (signedIn ? null : <>{children}</>);
 export const AuthLoading = (_: { children: ReactNode }) => null;
 
- 
 type Any = any;
 
 let revision = 0;
 const listeners = new Set<() => void>();
-window.addEventListener('atlas-preview-update', () => { revision++; listeners.forEach((fn) => fn()); });
-const subscribe = (fn: () => void) => { listeners.add(fn); return () => listeners.delete(fn); };
+window.addEventListener('atlas-preview-update', () => {
+  revision++;
+  listeners.forEach((fn) => fn());
+});
+const subscribe = (fn: () => void) => {
+  listeners.add(fn);
+  return () => listeners.delete(fn);
+};
 const snapshot = () => revision;
 
 export function useQuery(ref: Any, args?: Any): Any {
@@ -35,7 +40,7 @@ export function useQuery(ref: Any, args?: Any): Any {
 
 export function usePaginatedQuery(ref: Any, args: Any): Any {
   useSyncExternalStore(subscribe, snapshot);
-  const results = args === 'skip' ? [] : (answer(getFunctionName(ref), args))?.page ?? [];
+  const results = args === 'skip' ? [] : (answer(getFunctionName(ref), args)?.page ?? []);
   return { results, status: 'Exhausted', isLoading: false, loadMore: () => {} };
 }
 
@@ -47,5 +52,14 @@ export function useMutation(ref: Any): Any {
     return fn;
   }, [name]);
 }
-export const useConvex = () => ({ query: async (ref: Any, args: Any) => answer(getFunctionName(ref), args) });
+// One client for the whole page, as the real client is: a new object per render would re-run effects.
+const previewClient = {
+  query: async (ref: Any, args: Any) => answer(getFunctionName(ref), args),
+  prime: () => {},
+  watchQuery: (ref: Any, args: Any) => ({
+    localQueryResult: () => answer(getFunctionName(ref), args),
+    onUpdate: () => () => {},
+  }),
+};
+export const useConvex = () => previewClient;
 export const useAction = useMutation;
