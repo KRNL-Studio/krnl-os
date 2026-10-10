@@ -35,7 +35,8 @@ test('changes are recorded, done notifies the creator, and moves reorder', async
   const got = await owner.query(api.issues.get, { issueId: x.id });
   expect(got!.issue.labels).toEqual(['launch', 'web']);
   expect(got!.issue.completedAt).toBeTypeOf('number');
-  expect(got!.activity.map((a) => a.entry.body)).toEqual(['moved it from Todo to Done', 'set labels to launch, web']);
+  const feed = await owner.query(api.issues.activity, { issueId: x.id, paginationOpts: { numItems: 10, cursor: null } });
+  expect(feed.page.map((a) => a.entry.body)).toEqual(['set labels to launch, web', 'moved it from Todo to Done']);
   expect((await owner.query(api.inbox.list, { workspaceId: ws }))[0].n.preview).toBe('Priya marked it done');
 
   // Drag Three to the top of Todo.
@@ -77,4 +78,101 @@ test('a creator whose issue access is revoked cannot delete the issue (ISSUE-1)'
   await owner.mutation(api.members.setAccess, { memberId: priyaId, projectId: vale, perms: { ...view, issues: 'edit' } });
   await priya.mutation(api.issues.remove, { issueId: mine.id });
   expect(await owner.query(api.issues.get, { issueId: mine.id })).toBeNull();
+});
+
+test('a priority that is not a finite number is refused and nothing is stored', async () => {
+  const { owner, vale } = await world();
+  const kept = await owner.mutation(api.issues.create, { projectId: vale, title: 'Keep', priority: 2 });
+  await expect(owner.mutation(api.issues.create, { projectId: vale, title: 'Bad', priority: NaN })).rejects.toThrow(/priority/i);
+  await expect(owner.mutation(api.issues.update, { issueId: kept.id, priority: NaN })).rejects.toThrow(/priority/i);
+  await expect(owner.mutation(api.issues.update, { issueId: kept.id, priority: Infinity })).rejects.toThrow(/priority/i);
+  expect((await owner.query(api.issues.get, { issueId: kept.id }))!.issue.priority).toBe(2);
+  expect((await owner.query(api.issues.list, { projectId: vale }))!.rows.map((r) => r.issue.title)).toEqual(['Keep']);
+});
+
+test('closed issues do not hide open ones from My issues', async () => {
+  const { t, owner, ws, vale, priya, priyaId } = await world();
+  await t.run(async (ctx) => {
+    for (let n = 0; n < 500; n++)
+      await ctx.db.insert('issues', { workspaceId: ws, projectId: vale, number: 100 + n, title: `Closed ${n}`, status: 'done', priority: 0, creatorId: priyaId, assigneeId: priyaId, labels: [], rank: n + 1, completedAt: 1 });
+  });
+  await owner.mutation(api.issues.create, { projectId: vale, title: 'Still open', assigneeId: priyaId });
+  expect((await priya.query(api.issues.mine, { workspaceId: ws })).map((m) => m.issue.title)).toEqual(['Still open']);
+});
+
+test('issues a member cannot see do not use up the project list', async () => {
+  const { t, owner, ws, vale, priya, priyaId } = await world();
+  const ops = await owner.mutation(api.folders.create, { projectId: vale, name: 'Admin' });
+  await owner.mutation(api.folders.setAccess, { folderId: ops, members: [] });
+  await t.run(async (ctx) => {
+    for (let n = 0; n < 1000; n++)
+      await ctx.db.insert('issues', { workspaceId: ws, projectId: vale, folderId: ops, number: 200 + n, title: `Secret ${n}`, status: 'todo', priority: 0, creatorId: priyaId, labels: [], rank: n + 1 });
+    for (let n = 0; n < 200; n++)
+      await ctx.db.insert('issues', { workspaceId: ws, projectId: vale, folderId: ops, number: 1300 + n, title: `Secret done ${n}`, status: 'done', priority: 0, creatorId: priyaId, labels: [], rank: n + 1, completedAt: 1 });
+  });
+  await priya.mutation(api.issues.create, { projectId: vale, title: 'Visible' });
+  await priya.mutation(api.issues.create, { projectId: vale, title: 'Visible and done', status: 'done' });
+  const list = await priya.query(api.issues.list, { projectId: vale });
+  expect(list!.rows.map((r) => r.issue.title)).toEqual(['Visible', 'Visible and done']);
+});
+
+test('repeated drops into the same gap keep the column in order', async () => {
+  const { owner, vale } = await world();
+  const top = await owner.mutation(api.issues.create, { projectId: vale, title: 'Top' });
+  const x = await owner.mutation(api.issues.create, { projectId: vale, title: 'X' });
+  const y = await owner.mutation(api.issues.create, { projectId: vale, title: 'Y' });
+  // Column: Top, X, Y. Each drop puts a card right under Top, between Top and the card now below it.
+  await owner.mutation(api.issues.move, { issueId: x.id, status: 'todo', before: top.id, after: y.id });
+  for (let n = 0; n < 60; n++) {
+    const [card, below] = n % 2 ? [x, y] : [y, x];
+    await owner.mutation(api.issues.move, { issueId: card.id, status: 'todo', before: top.id, after: below.id });
+  }
+  const rows = (await owner.query(api.issues.list, { projectId: vale }))!.rows.filter((r) => r.issue.status === 'todo');
+  expect(rows.map((r) => r.issue.title).slice(0, 1)).toEqual(['Top']);
+  expect(rows).toHaveLength(3);
+  const ranks = rows.map((r) => r.issue.rank);
+  expect(ranks).toEqual([...ranks].sort((a, b) => a - b));
+  expect(new Set(ranks).size).toBe(3);
+});
+
+test('a drop anchored on a card that is no longer in that column, or in another project, is refused', async () => {
+  const { owner, ws, vale } = await world();
+  await owner.mutation(api.issues.create, { projectId: vale, title: 'A' });
+  const b = await owner.mutation(api.issues.create, { projectId: vale, title: 'B' });
+  const m = await owner.mutation(api.issues.create, { projectId: vale, title: 'M' });
+  const other = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Other' });
+  const foreign = await owner.mutation(api.issues.create, { projectId: other, title: 'Foreign' });
+  await owner.mutation(api.issues.update, { issueId: b.id, status: 'done' });
+  await expect(owner.mutation(api.issues.move, { issueId: m.id, status: 'todo', before: b.id })).rejects.toThrow(/moved/);
+  await expect(owner.mutation(api.issues.move, { issueId: m.id, status: 'todo', after: foreign.id })).rejects.toThrow(/moved/);
+  await expect(owner.mutation(api.issues.move, { issueId: m.id, status: 'todo', before: m.id })).rejects.toThrow(/itself/);
+  const todo = (await owner.query(api.issues.list, { projectId: vale }))!.rows.filter((r) => r.issue.status === 'todo');
+  expect(todo.map((r) => r.issue.title)).toEqual(['A', 'M']);
+});
+
+test('issue activity shows the newest entries, and older ones load a page at a time', async () => {
+  const { t, owner, vale, priya, priyaId } = await world();
+  const i = await owner.mutation(api.issues.create, { projectId: vale, title: 'Busy' });
+  await t.run(async (ctx) => {
+    for (let n = 0; n < 510; n++) await ctx.db.insert('issueActivity', { issueId: i.id, authorId: priyaId, kind: 'comment', body: `Old ${n}` });
+  });
+  await priya.mutation(api.issues.comment, { issueId: i.id, body: 'Newest' });
+  const first = await owner.query(api.issues.activity, { issueId: i.id, paginationOpts: { numItems: 50, cursor: null } });
+  expect(first.page[0].entry.body).toBe('Newest');
+  expect(first.page[0].author?.name).toBe('Priya');
+  expect(first.isDone).toBe(false);
+  const rest = await owner.query(api.issues.activity, { issueId: i.id, paginationOpts: { numItems: 600, cursor: first.continueCursor } });
+  expect(rest.isDone).toBe(true);
+  expect(rest.page).toHaveLength(461);
+  expect(rest.page.at(-1)!.entry.body).toBe('Old 0');
+});
+test('deleting a busy issue removes all of its activity', async () => {
+  const { t, owner, vale, priyaId } = await world();
+  const i = await owner.mutation(api.issues.create, { projectId: vale, title: 'Busy' });
+  await t.run(async (ctx) => {
+    for (let n = 0; n < 600; n++) await ctx.db.insert('issueActivity', { issueId: i.id, authorId: priyaId, kind: 'comment', body: `Note ${n}` });
+  });
+  await owner.mutation(api.issues.remove, { issueId: i.id });
+  const left = await t.run((ctx) => ctx.db.query('issueActivity').withIndex('by_issueId', (q) => q.eq('issueId', i.id)).take(5));
+  expect(left).toEqual([]);
 });

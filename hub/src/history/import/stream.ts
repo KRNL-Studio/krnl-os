@@ -10,6 +10,7 @@ export class ArrayStream {
   private esc = false;
   private buf: string[] = [];
   private started = false;
+  private closed = false;
   out: string[] = [];
 
   push(bytes: Uint8Array, final = false) {
@@ -40,9 +41,20 @@ export class ArrayStream {
       else if (ch === '}') {
         this.depth--;
         if (this.depth === 1) { this.buf.push(s.slice(from, re.lastIndex)); this.out.push(this.buf.join('')); this.buf = []; from = re.lastIndex; }
-      } else if (ch === ']') this.depth--;
+      } else if (ch === ']') {
+        this.depth--;
+        if (this.depth === 0) {
+          this.closed = true;
+          if (/\S/.test(s.slice(re.lastIndex))) throw new Error(NOT_AN_EXPORT);
+        }
+      }
     }
     if (this.depth > 1) this.buf.push(s.slice(from));
+  }
+
+  /** Called at the end of the input. A cut-off export is refused, not read as complete. */
+  finish() {
+    if (!this.closed || this.inStr || this.depth !== 0) throw new Error(INCOMPLETE);
   }
 
   take() {
@@ -53,6 +65,8 @@ export class ArrayStream {
 }
 
 const WANT = /(^|\/)conversations(-\d+)?\.json$/;
+const INCOMPLETE = 'This export is incomplete: its conversation list was cut short. Export it again and import that file.';
+const NOT_AN_EXPORT = 'That file is not a conversation export: its conversation list has content after it.';
 
 /** Every conversation in an export, one at a time. `file` is a .zip (read as a stream, entries inflated on the fly)
  *  or a conversations.json. `onProgress` gets the fraction of the file read so far. */
@@ -79,7 +93,13 @@ export async function readExport(file: Blob & { name?: string }, onConversation:
       const as = new ArrayStream();
       f.ondata = (err, data, final) => {
         if (err) { error = err; return; }
-        try { as.push(data, final); take(as); } catch (err) { error = err; }
+        try {
+          as.push(data, final);
+          take(as);
+          if (final) as.finish();
+        } catch (err) {
+          error = err;
+        }
       };
       f.start();
     };
@@ -102,7 +122,7 @@ export async function readExport(file: Blob & { name?: string }, onConversation:
     const as = new ArrayStream();
     for (;;) {
       const { done, value } = await reader.read();
-      if (done) { as.push(new Uint8Array(0), true); take(as); break; }
+      if (done) { as.push(new Uint8Array(0), true); take(as); as.finish(); break; }
       read += value.length;
       as.push(value);
       take(as);

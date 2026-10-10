@@ -9,7 +9,7 @@ import {
 import { Avatar } from '@/shell/Avatar';
 import { useMentionables } from '@/chat/Composer';
 import { cn } from '@/lib/utils';
-import { PRIORITIES, PriorityIcon, STATUS, STATUSES, StatusIcon, type Status } from './meta';
+import { PRIORITIES, PriorityIcon, STATUS, STATUSES, StatusIcon, priorityOf, type Status } from './meta';
 
 const trigger = 'inline-flex h-7 items-center gap-1.5 rounded-md px-1.5 text-base hover:bg-muted disabled:pointer-events-none aria-expanded:bg-muted';
 
@@ -33,17 +33,18 @@ export function StatusPicker({ value, onChange, disabled, compact }: { value: St
 }
 
 export function PriorityPicker({ value, onChange, disabled, compact }: { value: number; onChange: (p: number) => void; disabled?: boolean; compact?: boolean }) {
+  const level = priorityOf(value);
   return (
     <DropdownMenu>
-      <DropdownMenuTrigger disabled={disabled} className={trigger} aria-label={`Priority: ${PRIORITIES[value].label}. Change priority`}>
-        <PriorityIcon priority={value} />
-        {!compact && <span>{PRIORITIES[value].label}</span>}
+      <DropdownMenuTrigger disabled={disabled} className={trigger} aria-label={`Priority: ${PRIORITIES[level].label}. Change priority`}>
+        <PriorityIcon priority={level} />
+        {!compact && <span>{PRIORITIES[level].label}</span>}
       </DropdownMenuTrigger>
       <DropdownMenuContent align="start" className="w-44">
         {PRIORITIES.map((p) => (
           <DropdownMenuItem key={p.value} onClick={() => onChange(p.value)}>
             <PriorityIcon priority={p.value} /> {p.label}
-            {p.value === value && <Check className="ml-auto" />}
+            {p.value === level && <Check className="ml-auto" />}
           </DropdownMenuItem>
         ))}
       </DropdownMenuContent>

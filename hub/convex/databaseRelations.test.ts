@@ -23,6 +23,39 @@ async function fixture(self = false) {
   const paired = db.properties.find((p: any) => p.id === 'company')!.settings!.relation.pairedPropertyId;
   return { t, owner, workspaceId, a, b, targets: targets.ids, paired };
 }
+test('deleting a two-way relation also cleans the other database views that used its reciprocal property', async () => {
+  const { owner, a, b, paired } = await fixture();
+  const first = (await owner.query(api.databases.get, { databaseId: b })).views[0];
+  await owner.mutation(api.databases.saveView, {
+    databaseId: b,
+    viewId: first._id,
+    name: 'Table',
+    type: 'table',
+    config: { sorts: [{ propertyId: paired, direction: 'asc' }] },
+  });
+  await owner.mutation(api.databases.properties, {
+    databaseId: a,
+    properties: [{ id: 'title', name: 'Name', type: 'title' }],
+  });
+  const opened = await owner.query(api.databases.open, { databaseId: b });
+  expect(opened.database.properties.some((p: { id: string }) => p.id === paired)).toBe(false);
+  expect(opened.views[0].config.sorts ?? []).toEqual([]);
+});
+test('relation equality filters accept titles and match the same rows as their row IDs', async () => {
+  const { owner, a, targets } = await fixture();
+  await owner.mutation(api.databases.rowsAdd, { databaseId: a, rows: [{ title: 'Lead', company: ['Acme'] }] });
+  await owner.mutation(api.databases.rowsAdd, { databaseId: a, rows: [{ title: 'Unassigned' }] });
+  const titles = async (op: 'equals' | 'not_equals', value: unknown) =>
+    (
+      await owner.query(api.databases.view, {
+        databaseId: a,
+        request: { filters: { propertyId: 'company', op, value } },
+      })
+    ).rows.map((r) => String(r.values.title));
+  expect(await titles('equals', ['Acme'])).toEqual(['Lead']);
+  expect(await titles('equals', [targets[0]])).toEqual(['Lead']);
+  expect(await titles('not_equals', ['Acme'])).toEqual(['Unassigned']);
+});
 test('reciprocal relations resolve titles, update either side, filter, archive and undo', async () => {
   const { owner, a, b, targets, paired } = await fixture();
   const source = await owner.mutation(api.databases.rowsAdd, {

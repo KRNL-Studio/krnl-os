@@ -52,13 +52,13 @@ export const all = query({
       ...(await ctx.db.query('docs').withSearchIndex('search_markdown', (s) => s.search('markdown', text).eq('workspaceId', workspaceId)).take(10)),
     ];
     for (const d of docs) {
-      if (seen.has(d._id) || d.databaseRowId || d.archived || !atLeast((await perms(await ac.docPlace(d))).docs, 'view')) continue;
+      if (seen.has(d._id) || d.databaseRowId || d.archived || !atLeast((await perms(await ac.listPlace(d))).docs, 'view')) continue;
       seen.add(d._id);
       out.push({ kind: 'doc', id: d._id, title: d.title, sub: d.projectId ? (await project(d.projectId)).name : 'Doc', projectId: d.projectId });
     }
 
     const { searchFor } = await import('./knowledge');
-    const rows = await searchFor(ctx, me, { workspaceId, q: text, type: 'row', paginationOpts: { numItems: 10, cursor: null } });
+    const rows = await searchFor(ctx, me, { workspaceId, workspace: true, q: text, type: 'row', paginationOpts: { numItems: 10, cursor: null } });
     for (const row of rows.page) out.push({ kind: 'row', id: row.id, title: row.title, sub: row.projectId ? (await project(row.projectId)).name : 'Database row', projectId: row.projectId, url: row.url });
 
     const boards = await ctx.db.query('boards').withIndex('by_workspaceId_and_projectId', (q2) => q2.eq('workspaceId', workspaceId)).take(500);

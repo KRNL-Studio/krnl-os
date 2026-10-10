@@ -62,6 +62,23 @@ test('a claude.ai export zip becomes the messages the CLI would send, with secre
   expect(rows[1].title).toBe('question 1'); // untitled: the first thing said
 });
 
+test('an export cut short is refused, not imported without its last conversation', async () => {
+  const whole = claudeExport(2);
+  const cut = whole.slice(0, whole.length - 40); // ends inside the second conversation
+  await expect(all(new File([cut], 'conversations.json'))).rejects.toThrow(/incomplete/);
+  await expect(all(zipOf({ 'conversations.json': cut }))).rejects.toThrow(/incomplete/);
+  await expect(all(new File([whole + ' junk'], 'conversations.json'))).rejects.toThrow(/content after it/);
+  expect(await all(new File([whole], 'conversations.json'))).toHaveLength(2);
+});
+
+test('a conversation title is redacted like its messages, and the redaction is counted', async () => {
+  const titled = JSON.stringify([{ ...JSON.parse(gptExport())[0], title: 'API_KEY=SecretTitle123 launch plan' }]);
+  const [row] = await all(new File([titled], 'conversations.json'));
+  expect(row.title).toBe('API_KEY=[redacted] launch plan');
+  expect(row.title).not.toContain('SecretTitle123');
+  expect(row.redacted).toBe(1);
+});
+
 test('a ChatGPT export follows the kept branch, in a sharded zip, and a bare conversations.json works too', async () => {
   const rows = await all(zipOf({ 'export/conversations-000.json': gptExport(), 'export/conversations-001.json': claudeExport(1) }));
   expect(rows.map((r) => r.source)).toEqual(['chatgpt', 'claude.ai']);
@@ -158,11 +175,46 @@ test('the worker uploads in capped batches and a second run sends nothing', asyn
   expect(sent.every((b) => b.sessions.reduce((n, s) => n + s.messages.length, 0) <= 400)).toBe(true);
   expect(sent.length).toBeGreaterThanOrEqual(3);
   expect([...server]).toEqual(expect.arrayContaining([['big', 1000], ['small', 1]]));
-  // Run again knowing what the server holds: nothing goes.
+  // Run again knowing what the server holds: no new messages go, only the last message each copy
+  // holds, which the server checks so a changed branch is reported instead of skipped.
   const before = sent.length;
   await g.onmessage({ data: { cmd: 'send', file, known: { 'claude.ai:big': 1000, 'claude.ai:small': 1 } } });
-  expect(sent.length).toBe(before);
-  expect(log.at(-1)).toMatchObject({ type: 'done', sentMessages: 0 });
+  const again = sent.slice(before).flatMap((b) => b.sessions);
+  expect(again.map((s) => [s.id, s.from, s.messages.length]).sort()).toEqual([
+    ['big', 999, 1],
+    ['small', 0, 1],
+  ]);
+  expect(log.at(-1)).toMatchObject({ type: 'done', sentMessages: 0, sentConversations: 0, diverged: [] });
+});
+
+test('a conversation changed since its import is named in the report and not uploaded again', async () => {
+  const sent: { sessions: { id: string; from: number; messages: { text: string }[] }[] }[] = [];
+  const server = new Map<string, { text: string }[]>();
+  const log: Record<string, any>[] = [];
+  const g = globalThis as unknown as { postMessage: (m: Record<string, unknown>) => void; onmessage: (e: { data: unknown }) => Promise<void> };
+  g.postMessage = (m) => {
+    log.push(structuredClone(m) as Record<string, any>);
+    if (m.type === 'batch') {
+      sent.push(structuredClone(m) as never);
+      // What the real ingest does for a checked batch: refuse a session whose overlap differs.
+      const counts = (m as unknown as { sessions: { id: string; from: number; messages: { text: string }[] }[] }).sessions.map((s) => {
+        const held = server.get(s.id) ?? [];
+        const shared = held.slice(s.from, s.from + s.messages.length);
+        if (shared.some((h, i) => h.text !== s.messages[i]?.text)) return { id: s.id, count: held.length, changed: true };
+        if (s.from <= held.length) server.set(s.id, [...held.slice(0, s.from), ...s.messages]);
+        return { id: s.id, count: server.get(s.id)?.length ?? 0 };
+      });
+      queueMicrotask(() => void g.onmessage({ data: { cmd: 'ack', id: m.id, counts } }));
+    }
+  };
+  (globalThis as { self?: unknown }).self ??= globalThis;
+  const first = zipOf({ 'conversations.json': JSON.stringify([{ uuid: 'c', name: 'Plan', created_at: '2026-03-01T10:00:00Z', chat_messages: [{ sender: 'human', created_at: '2026-03-01T10:00:00Z', content: [{ type: 'text', text: 'one' }] }, { sender: 'assistant', created_at: '2026-03-01T10:00:01Z', content: [{ type: 'text', text: 'two' }] }] }]) });
+  const regenerated = zipOf({ 'conversations.json': JSON.stringify([{ uuid: 'c', name: 'Plan', created_at: '2026-03-01T10:00:00Z', chat_messages: [{ sender: 'human', created_at: '2026-03-01T10:00:00Z', content: [{ type: 'text', text: 'one' }] }, { sender: 'assistant', created_at: '2026-03-01T10:00:01Z', content: [{ type: 'text', text: 'a different two' }] }] }]) });
+  await g.onmessage({ data: { cmd: 'send', file: first, known: {} } });
+  const before = sent.length;
+  await g.onmessage({ data: { cmd: 'send', file: regenerated, known: { 'claude.ai:c': 2 } } });
+  expect(log.at(-1)).toMatchObject({ type: 'done', sentMessages: 0, sentConversations: 0, diverged: ['Plan'] });
+  expect(sent.slice(before).flatMap((b) => b.sessions)).toHaveLength(1);
 });
 
 async function workerSend(texts: string[]) {

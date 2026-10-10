@@ -59,6 +59,8 @@ export type Property = {
     max?: number;
     prefix?: string;
     relative?: boolean;
+    /** Record pages fold an empty property into "Show N empty fields". Absent means yes. */
+    hideWhenEmpty?: boolean;
     options?: { id: string; name: string; color: string; group?: 'todo' | 'in_progress' | 'done' }[];
   };
 };
@@ -163,6 +165,15 @@ export function displayValue(value: CellValue | undefined, property?: Property):
   return property?.settings?.options?.find((o) => o.id === value)?.name ?? String(value);
 }
 
+/** An ISO date or datetime that names a real calendar day (2026-02-30 is rejected, not rolled over). */
+export function validDate(s?: string) {
+  return (
+    typeof s === 'string' &&
+    /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})?)?$/.test(s) &&
+    Number.isFinite(Date.parse(s)) &&
+    new Date(`${s.slice(0, 10)}T00:00:00Z`).toISOString().slice(0, 10) === s.slice(0, 10)
+  );
+}
 export function parseCell(text: string, property: Property): CellValue {
   if (computed(property.type)) return parseCell(text, { ...property, type: resultType(property) });
   if (!text.trim()) return property.type === 'title' ? 'Untitled' : null;

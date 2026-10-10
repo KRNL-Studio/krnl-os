@@ -17,7 +17,8 @@ import { useWorkspace, isAdmin } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
 import { cn } from '@/lib/utils';
 import { Markdown } from './Markdown';
-import { Composer, decodeMentions, type ComposerHandle } from './Composer';
+import { Composer, type ComposerHandle } from './Composer';
+import { decodeMentions } from './mentionText';
 import { useFeedScroll } from './use-feed-scroll';
 
 type Item = FunctionReturnType<typeof api.messages.list>['page'][number];
@@ -45,8 +46,10 @@ function useSend() {
       names: {},
     };
     if (a.parentId) {
-      const t = store.getQuery(api.messages.thread, { rootId: a.parentId });
-      if (t) store.setQuery(api.messages.thread, { rootId: a.parentId }, { ...t, replies: [...t.replies, temp] });
+      for (const q of store.getAllQueries(api.messages.thread)) {
+        if (q.args.rootId !== a.parentId || !q.value) continue;
+        store.setQuery(api.messages.thread, q.args, { ...q.value, replies: [...q.value.replies, temp] });
+      }
       return;
     }
     // Only the newest page needs it: that is where a new message lands.
@@ -177,7 +180,7 @@ export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
                   <SheetTitle className="text-md font-semibold tracking-tight">Thread</SheetTitle>
                 </div>
               </SheetHeader>
-              <Thread rootId={threadId} canPost={canPost} />
+              <Thread key={threadId} rootId={threadId} canPost={canPost} />
             </SheetContent>
           </Sheet>
         ) : (
@@ -188,7 +191,7 @@ export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
                 <X />
               </Button>
             </div>
-            <Thread rootId={threadId} canPost={canPost} />
+            <Thread key={threadId} rootId={threadId} canPost={canPost} />
           </aside>
         ))}
     </div>
@@ -206,22 +209,32 @@ function DayDivider({ t }: { t: number }) {
   );
 }
 
+/** How many replies a thread shows at first, and how many more each "load earlier" adds. */
+const REPLY_PAGE = 200;
+
 function Thread({ rootId, canPost }: { rootId: Id<'messages'>; canPost: boolean }) {
-  const t = useQuery(api.messages.thread, { rootId });
+  const [shown, setShown] = useState(REPLY_PAGE);
+  const t = useQuery(api.messages.thread, { rootId, limit: shown });
   const send = useSend();
   const [editing, setEditing] = useState<Id<'messages'> | null>(null);
   const feedRef = useRef<HTMLDivElement>(null);
   const onFeedScroll = useFeedScroll(feedRef, t?.replies.slice(-1)[0]?.message._id, t?.replies.length ?? 0, editing !== null);
   if (t === undefined) return <p className="p-4 text-base text-muted-foreground">Loading…</p>;
   if (t === null) return <p className="p-4 text-base text-muted-foreground">This thread is gone.</p>;
+  const total = t.root.message.replyCount ?? t.replies.length;
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       <div ref={feedRef} onScroll={onFeedScroll} className="feed-scroll min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain py-2 max-md:px-2"><div>
         <Message item={t.root} grouped={false} inThread canWrite={canPost} editing={editing === t.root.message._id} onEdit={() => setEditing(t.root.message._id)} onDoneEditing={() => setEditing(null)} />
         <div className="mx-4 my-2 flex items-center gap-2 text-xs text-muted-foreground">
-          {t.replies.length} {t.replies.length === 1 ? 'reply' : 'replies'}
+          {total} {total === 1 ? 'reply' : 'replies'}
           <span className="h-px flex-1 bg-border" />
         </div>
+        {t.hasEarlier && (
+          <div className="mx-4 mb-2 flex justify-center">
+            <Button variant="ghost" size="sm" onClick={() => setShown((n) => n + REPLY_PAGE)}>Load earlier replies</Button>
+          </div>
+        )}
         {t.replies.map((r, i) => (
           <Message
             key={r.message._id}
@@ -354,8 +367,9 @@ function Message({
 
   return (
     <article
+      tabIndex={0}
       className={cn(
-        'chat-message group relative flex min-w-0 gap-3 rounded-lg px-2.5 transition-colors hover:bg-muted/45',
+        'chat-message group relative flex min-w-0 gap-3 rounded-lg px-2.5 transition-colors hover:bg-muted/45 focus-visible:outline-2 focus-visible:outline-ring',
         grouped ? 'is-grouped py-0.5' : 'mt-2.5 py-1.5',
         active && 'bg-primary/[0.06]',
       )}
@@ -394,7 +408,13 @@ function Message({
               initial={decodeMentions(m.body, names)}
               onCancel={onDoneEditing}
               onSend={async (body) => {
-                await act(edit({ id: m._id, body }));
+                // Close only once the edit has landed; on failure the editor stays open with the text.
+                try {
+                  await edit({ id: m._id, body });
+                } catch (e) {
+                  toast.error(errorText(e));
+                  throw e;
+                }
                 onDoneEditing();
               }}
             />

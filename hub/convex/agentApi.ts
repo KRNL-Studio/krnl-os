@@ -653,13 +653,15 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   async knowledge_search(ctx, me, a) {
     const { searchFor } = await import('./knowledge');
     const project = await projectFor(ctx, me, knowledgeText(a, 'project', 200));
-    const result = await searchFor(ctx, me, { workspaceId: me.workspaceId, projectId: project?._id,
+    // Without a project, an agent searches the whole workspace, as an explicit choice.
+    const result = await searchFor(ctx, me, { workspaceId: me.workspaceId, projectId: project?._id, workspace: project ? undefined : true,
       q: knowledgeText(a, 'query', 500, true)!, type: knowledgeEnum(a, 'type', ['doc', 'message', 'issue', 'board', 'row']),
       paginationOpts: knowledgePagination(a) });
     const origin = knowledgeOrigin();
     // One compact entry per hit: its url and revision are the citation.
     const results = result.page.map((hit) => ({
       type: hit.type, id: hit.id, title: hit.title, snippet: hit.snippet,
+      projectId: hit.projectId, folderId: hit.folderId,
       url: origin ? new URL(hit.url, origin).href : hit.url,
       ...(hit.type === 'doc' ? { revision: hit.revision, status: hit.status, docType: hit.docType } : {}),
       updatedAt: new Date(hit.updatedAt).toISOString(),
@@ -1062,7 +1064,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const out = [];
     for (const d of rows) {
       if (d.archived) continue;
-      const { folderId } = await ac.docPlace(d, byId);
+      const { folderId } = await ac.listPlace(d, byId);
       if (!(await ac.open(folderId)) || (want && folderId !== want._id)) continue;
       out.push({ id: d._id, title: d.title, ...(folderId ? { folder: folderPath(folders, folderId) } : {}), updated: new Date(d.updatedAt).toISOString(), words: d.markdown.split(/\s+/).filter(Boolean).length });
     }
@@ -1103,7 +1105,8 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const nextFrom = thread.length ? thread[thread.length - 1].seq + 1 : w.from;
     return {
       title: w.session.title, project: w.session.project, source: w.session.source, summary: w.session.summary, decisionsAndOpenWork: w.items, messages: w.session.messageCount, from: w.from,
-      thread, nextFrom, isDone: !w.messages.length || (thread.length === w.messages.length && w.messages.length < Math.min(Number(a.limit) || 30, 60)),
+      // A window can come back short because of its byte budget; it is the end only when nothing follows it.
+      thread, nextFrom, isDone: !w.messages.length || nextFrom >= w.session.messageCount,
     };
   },
 
@@ -1183,7 +1186,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       const rows = await ctx.db.query('channels').withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', me.workspaceId).eq('projectId', project?._id)).take(100);
       id = (ctx.db.normalizeId('channels', ref) ?? rows.find((c) => c.name === ref.replace(/^#/, ''))?._id) ?? fail('not_found', `No channel "${ref}"`);
     }
-    const item = (await ctx.db.get(({ issue: 'issues', doc: 'docs', board: 'boards', channel: 'channels' } as const)[kind], id as never)) as { projectId?: Id<'projects'> } | null;
+    const item = (await ctx.db.get(({ issue: 'issues', doc: 'docs', board: 'boards', channel: 'channels', database: 'databases' } as const)[kind], id as never)) as { projectId?: Id<'projects'> } | null;
     const home = item?.projectId ? (await ctx.db.get('projects', item.projectId)) ?? undefined : undefined;
     const ac = access(ctx, me);
     const folder = await folderFor(ac, home, str(a, 'folder', 200));

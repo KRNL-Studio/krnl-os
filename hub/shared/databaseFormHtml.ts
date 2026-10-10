@@ -13,7 +13,11 @@ export type PublicForm = {
     options?: { id: string; name: string }[];
   }[];
 };
-export type FormFeedback = { answers: Record<string, unknown>; errors: Record<string, string> };
+/** Largest encoded submission the public form accepts, in bytes. */
+export const FORM_BODY_LIMIT = 256 * 1024;
+/** Longest text answer the form accepts. At nine encoded bytes per character a full answer still fits FORM_BODY_LIMIT. */
+export const FORM_TEXT_LIMIT = 20_000;
+export type FormFeedback = { answers: Record<string, unknown>; errors: Record<string, string>; notice?: string };
 const escape = (value: string) =>
   value.replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]!);
 const own = (record: Record<string, unknown> | undefined, key: string) =>
@@ -34,7 +38,7 @@ export function formHtml(form: PublicForm | null, token: string, submitted = fal
     ? '<p>This form is no longer available.</p>'
     : submitted
       ? `<p role="status">${escape(form.thankYou)}</p>`
-      : `${feedback ? '<p role="alert" class="error">Please check the marked answers and try again.</p>' : ''}<form method="post" action="/api/forms/${escape(token)}">
+      : `${feedback ? `<p role="alert" class="error">${escape(feedback.notice ?? 'Please check the marked answers and try again.')}</p>` : ''}<form method="post" action="/api/forms/${escape(token)}">
     ${form.fields
       .map((f, i) => {
         const id = `f${i}`;
@@ -69,7 +73,7 @@ export function formHtml(form: PublicForm | null, token: string, submitted = fal
               )[f.type] ?? 'text');
         const input =
           f.type === 'text'
-            ? `<textarea ${attrs} maxlength="100000" rows="4">${escape(value)}</textarea>`
+            ? `<textarea ${attrs} maxlength="${FORM_TEXT_LIMIT}" rows="4">${escape(value)}</textarea>`
             : ['select', 'status', 'multi_select'].includes(f.type)
               ? `<select ${attrs}${f.type === 'multi_select' ? ' multiple' : ''}>${f.type === 'multi_select' ? '' : '<option value="">Choose…</option>'}${stale}${options}</select>`
               : `<input ${attrs} type="${type}"${

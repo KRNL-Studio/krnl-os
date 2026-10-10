@@ -4,6 +4,7 @@ import type { Doc, Id } from './_generated/dataModel';
 import { fail, requireMember } from './lib/access';
 import { addFor, databaseFor, updateFor } from './databases';
 import { databaseDescendants } from '../server/engine/runtime';
+import { refreshComputed } from './lib/databaseComputed';
 
 async function recordParent(
   ctx: MutationCtx,
@@ -69,6 +70,9 @@ export async function setParentFor(
     });
   // Their derived expansion indicators change even when neither parent's cells do.
   for (const id of new Set([row.parentId, parentId])) if (id) await ctx.db.patch('databaseRows', id, {});
+  // Edited time and edited by changed, so stored formulas and rollups that read them must follow.
+  // Edited time and edited by changed, so stored formulas and rollups that read them must follow.
+  await refreshComputed(ctx, [rowId]);
 }
 export async function hierarchyUpdate(
   ctx: MutationCtx,

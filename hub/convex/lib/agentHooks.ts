@@ -5,6 +5,7 @@ import { plain } from './mentions';
 import { summon } from '../runs';
 import { channelWithin } from '../folders';
 import { notify } from './notify';
+import { noteReply } from './threads';
 
 /** An agent was mentioned or given an issue. Put it to work:
  *  - if its device runs a runner (for a named agent, the device of the agent
@@ -80,7 +81,7 @@ export async function onAgentAddressed(
     }) : undefined;
     if (a.rootId && messageId) {
       const root = await ctx.db.get('messages', a.rootId);
-      if (root) await ctx.db.patch('messages', root._id, { replyCount: (root.replyCount ?? 0) + 1, lastReplyAt: Date.now() });
+      if (root) await noteReply(ctx, root, { authorId: a.agent._id, at: Date.now() });
     }
     await notify(ctx, a.by._id, { workspaceId: a.by.workspaceId, kind: 'run', actorId: a.agent._id,
       title: `${a.agent.name} could not start`, preview: result.error.message, channelId, messageId, issueId: a.issueId });

@@ -37,17 +37,24 @@ export function StatusIcon({ status, className }: { status: Status; className?: 
   return <s.icon className={cn('size-4 shrink-0', s.className, className)} aria-label={s.label} role="img" />;
 }
 
+/** A stored priority as a known level. Anything else (written before the server refused bad values) shows as none. */
+export function priorityOf(priority: number): number {
+  return Number.isInteger(priority) && priority >= 0 && priority < PRIORITIES.length ? priority : 0;
+}
+
 export function PriorityIcon({ priority, className }: { priority: number; className?: string }) {
-  const p = PRIORITIES[priority] ?? PRIORITIES[0];
+  const p = PRIORITIES[priorityOf(priority)];
   return <p.icon className={cn('size-4 shrink-0', p.className, className)} aria-label={p.label} role="img" />;
 }
 
+/** A calendar day as YYYY-MM-DD in the viewer's own zone (toISOString would give the UTC day). */
+const localDay = (d: Date) => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+
 /** "Today", "Tomorrow", "Mon 22 Sep" and overdue in red. */
 export function DueLabel({ date, done }: { date: string; done?: boolean }) {
-  const today = new Date();
-  const iso = (d: Date) => d.toISOString().slice(0, 10);
-  const t = iso(today);
-  const tomorrow = iso(new Date(today.getTime() + 86400000));
+  const now = new Date();
+  const t = localDay(now);
+  const tomorrow = localDay(new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1));
   const overdue = !done && date < t;
   const d = new Date(date + 'T00:00:00');
   const label = date === t ? 'Today' : date === tomorrow ? 'Tomorrow' : d.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' });

@@ -296,7 +296,7 @@ test('public forms stream through the rewritten handler; agent HTTP and MCP shar
       {
         pull(controller) {
           pulls++;
-          controller.enqueue(new Uint8Array(70_000));
+          controller.enqueue(new Uint8Array(300_000));
         },
         cancel() {
           cancelled = true;
@@ -307,7 +307,8 @@ test('public forms stream through the rewritten handler; agent HTTP and MCP shar
     const oversized = await handle(
       new Request(url, { method: 'POST', headers, body: stream, duplex: 'half' } as RequestInit),
     );
-    expect(await oversized.text()).toBe(thanks);
+    expect(oversized.status).toBe(413);
+    expect(await oversized.text()).toContain('too long to submit');
     expect(cancelled).toBe(true);
     expect(pulls).toBe(1);
     const honeypot = await handle(

@@ -1,6 +1,6 @@
 import { v } from 'convex/values';
 import { mutation, query } from './_generated/server';
-import type { MutationCtx } from './_generated/server';
+import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import schema from './schema';
 import { access, fail, memberOf, requireMember } from './lib/access';
@@ -9,7 +9,21 @@ const item = v.object({
   n: schema.doc('notifications'),
   actor: v.optional(v.object({ name: v.string(), kind: v.union(v.literal('human'), v.literal('agent')) })),
   projectId: v.optional(v.id('projects')),
+  // The thread to open for a message: its root, even when the message is a reply.
+  threadId: v.optional(v.id('messages')),
 });
+
+/** How many rows one call to unreadCount or markAllRead works through. */
+const PAGE = 500;
+
+/** Open notifications nobody has read yet, newest first. */
+function unread(ctx: QueryCtx | MutationCtx, recipientId: Id<'members'>) {
+  return ctx.db
+    .query('notifications')
+    .withIndex('by_recipientId_and_doneAt', (q) => q.eq('recipientId', recipientId).eq('doneAt', undefined))
+    .order('desc')
+    .filter((q) => q.eq(q.field('readAt'), undefined));
+}
 
 /** What needs me: open items first, newest first. Nothing about what is now in a folder I cannot see. */
 export const list = query({
@@ -38,25 +52,29 @@ export const list = query({
       if (n.issueId) projectId = (await ctx.db.get('issues', n.issueId))?.projectId;
       else if (n.channelId) projectId = (await ctx.db.get('channels', n.channelId))?.projectId;
       else if (n.docId) projectId = (await ctx.db.get('docs', n.docId))?.projectId;
-      out.push({ n, actor: actor ? { name: actor.name, kind: actor.kind } : undefined, projectId });
+      let threadId: Id<'messages'> | undefined;
+      if (n.messageId) {
+        const message = await ctx.db.get('messages', n.messageId);
+        threadId = message ? (message.parentId ?? message._id) : undefined;
+      }
+      out.push({ n, actor: actor ? { name: actor.name, kind: actor.kind } : undefined, projectId, threadId });
     }
     return out;
   },
 });
 
+/** The unread count the badge shows. It looks only at unread items, so a long run of read ones
+ *  cannot hide a new one. */
 export const unreadCount = query({
   args: { workspaceId: v.id('workspaces') },
   returns: v.number(),
   handler: async (ctx, { workspaceId }) => {
     const me = await memberOf(ctx, workspaceId);
     if (!me) return 0;
-    const rows = await ctx.db
-      .query('notifications')
-      .withIndex('by_recipientId_and_doneAt', (q) => q.eq('recipientId', me._id).eq('doneAt', undefined))
-      .take(100);
+    const page = await unread(ctx, me._id).paginate({ numItems: PAGE, cursor: null });
     const ac = access(ctx, me);
     let count = 0;
-    for (const n of rows) if (!n.readAt && (await ac.seesNotice(n))) count++;
+    for (const n of page.page) if (await ac.seesNotice(n)) count++;
     return count;
   },
 });
@@ -89,17 +107,16 @@ export const setDone = mutation({
   },
 });
 
+/** Mark up to 500 unread open items read. Returns true when more remain: the unread ones are
+ *  found directly, so each call makes progress however many read items sit above them. */
 export const markAllRead = mutation({
   args: { workspaceId: v.id('workspaces') },
-  returns: v.null(),
+  returns: v.boolean(),
   handler: async (ctx, { workspaceId }) => {
     const me = await requireMember(ctx, workspaceId);
-    const rows = await ctx.db
-      .query('notifications')
-      .withIndex('by_recipientId_and_doneAt', (q) => q.eq('recipientId', me._id).eq('doneAt', undefined))
-      .take(500);
+    const page = await unread(ctx, me._id).paginate({ numItems: PAGE, cursor: null });
     const now = Date.now();
-    for (const n of rows) if (!n.readAt) await ctx.db.patch('notifications', n._id, { readAt: now });
-    return null;
+    for (const n of page.page) await ctx.db.patch('notifications', n._id, { readAt: now });
+    return !page.isDone;
   },
 });

@@ -7,6 +7,7 @@ import schema from './schema';
 import { access, assertCanAt, atLeast, fail, memberOf, requireMember, UNRESOLVED } from './lib/access';
 import { visibleFolder } from './folders';
 import { revisionContent } from './lib/revisions';
+import { withoutDerivedLinkProps } from './lib/document';
 
 // Storage may omit derived Markdown; the public revision API still guarantees it.
 const revisionSnapshot = v.object({ ...schema.doc('docRevisions').fields, markdown: v.string() });
@@ -42,9 +43,11 @@ export const list = query({
     const ac = access(ctx, me);
     const perms = await ac.perms(projectId);
     if (!atLeast(perms.docs, 'view')) return null;
+    // The newest 1000 pages in the project: a page is listed as soon as it is made, however many older rows exist.
     const rows = await ctx.db
       .query('docs')
       .withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', workspaceId).eq('projectId', projectId))
+      .order('desc')
       .take(1000);
     // A child page is filed wherever its top page is; one whose top page cannot be found counts as restricted.
     const byId = new Map<string, Doc<'docs'>>(rows.map((d) => [d._id, d]));
@@ -52,7 +55,7 @@ export const list = query({
     const out = [];
     for (const d of rows) {
       if (d.databaseRowId || d.databaseTemplateId || !!d.archived !== !!archived) continue;
-      const place = await ac.docPlace(d, byId);
+      const place = await ac.listPlace(d, byId);
       if (!(await ac.open(place.folderId))) continue;
       const folderId = place.folderId === UNRESOLVED ? undefined : place.folderId;
       if (!names.has(d.updatedBy)) names.set(d.updatedBy, await ctx.db.get('members', d.updatedBy));
@@ -86,7 +89,9 @@ export const get = query({
     const ac = access(ctx, me);
     const p = await ac.at(await ac.docPlace(doc));
     if (!atLeast(p.docs, 'view')) return null;
-    return { doc, canEdit: atLeast(p.docs, 'edit'), canComment: atLeast(p.docs, 'comment') };
+    // Linked database names are per reader and never stored, but a page written before that may hold them.
+    const stored = doc.blocks ? { ...doc, blocks: withoutDerivedLinkProps(doc.blocks as unknown[]) } : doc;
+    return { doc: stored, canEdit: atLeast(p.docs, 'edit'), canComment: atLeast(p.docs, 'comment') };
   },
 });
 
@@ -118,6 +123,8 @@ export async function createDoc(
     const parent = await ctx.db.get('docs', a.parentId);
     if (!parent || parent.archived || parent.workspaceId !== me.workspaceId || parent.projectId !== a.projectId)
       fail('bad_request', 'That parent page is elsewhere or archived');
+    // A database row or template page holds its own content; its child pages would outlive it.
+    if (parent.databaseRowId || parent.databaseTemplateId) fail('bad_request', 'A database page cannot have child pages');
     const seen = new Set<string>();
     let ancestor: Doc<'docs'> | null = parent;
     for (let depth = 1; ancestor; depth++) {
@@ -200,14 +207,11 @@ export const update = mutation({
     const patch: Partial<Doc<'docs'>> = { updatedAt: Date.now(), updatedBy: me._id };
     if (title !== undefined) {
       patch.title = title.trim().slice(0, 200) || 'Untitled';
+      // A rename is not an edit of the reviewed content: approval stands. The import baseline still
+      // ends, so a source can no longer replace a page whose title a person has changed.
       if (patch.title !== doc.title) {
         patch.sourceRevision = undefined;
         patch.sourceBaseVersion = undefined;
-        if (doc.status === 'approved' || doc.status === 'in_review') {
-          patch.status = 'draft';
-          patch.reviewedAt = undefined;
-          patch.reviewedBy = undefined;
-        }
       }
     }
     if (icon !== undefined) patch.icon = icon ?? undefined;

@@ -69,6 +69,9 @@ function pack(source: string, id: string | number | undefined, title: string | u
     redacted += c.redacted;
     if (c.text) messages.push({ role: m.role, at: m.at > 0 ? m.at : startedAt || Date.now(), text: c.text });
   }
-  const name = title?.trim() || titleOf(messages.find((m) => m.role === 'user')?.text || messages[0]?.text || '') || 'Untitled';
+  // A title is sent and shown like a message, so it is cleaned the same way and its redactions count too.
+  const titled = clean(title?.trim() ?? '');
+  redacted += titled.redacted;
+  const name = titled.text || titleOf(messages.find((m) => m.role === 'user')?.text || messages[0]?.text || '') || 'Untitled';
   return id && messages.length ? { source, id: String(id), title: name, project: source, startedAt: startedAt > 0 ? startedAt : messages[0].at, from: 0, messages, redacted } : null;
 }

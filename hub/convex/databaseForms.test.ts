@@ -80,21 +80,27 @@ test('public forms start off, expose only questions, create attributed rows with
     'New response to Contact us',
   );
 });
-test('honeypot, oversized, malformed and unknown fields silently drop with the same response', async () => {
+test('the honeypot is the only silent success; malformed, oversized and unknown submissions are visible errors', async () => {
   const { publish, post, count } = await fixture();
   const token = await publish();
-  const expected = await (await post(token, { title: 'Valid', email: 'ok@example.com' })).text();
-  for (const input of [
-    { title: 'Bot', email: 'ok@example.com', _atlas_contact: 'bot' },
-    { title: 'No', email: 'bad', _atlas_contact: 'bot' },
-    { title: 'Unknown', email: 'ok@example.com', status: 'new' },
-    [],
-    null,
-    '{bad',
-    'x'.repeat(70_000),
-  ])
-    expect(await (await post(token, input)).text()).toBe(expected);
-  expect(await count()).toBe(1);
+  const thanks = await (await post(token, { title: 'Bot', email: 'ok@example.com', _atlas_contact: 'bot' })).text();
+  expect(thanks).toContain('We will be in touch.');
+  expect(await (await post(token, { title: 'No', email: 'bad', _atlas_contact: 'bot' })).text()).toBe(thanks);
+  for (const [input, status, notice] of [
+    [[], 400, 'could not read your submission'],
+    [null, 400, 'could not read your submission'],
+    ['{bad', 400, 'could not read your submission'],
+    ['x'.repeat(70_000), 400, 'could not read your submission'],
+    [{ title: 'Big', email: 'ok@example.com', notes: 'x'.repeat(300_000) }, 413, 'too long to submit'],
+    [{ title: 'Unknown', email: 'ok@example.com', status: 'new' }, 503, 'could not save your response'],
+  ] as const) {
+    const reply = await post(token, input);
+    expect(reply.status).toBe(status);
+    const html = await reply.text();
+    expect(html.toLowerCase()).toContain(notice);
+    expect(html).not.toContain('We will be in touch.');
+  }
+  expect(await count()).toBe(0);
 });
 test('visible validation errors preserve answers, link errors, hide database details and allow correction', async () => {
   const { t, owner, databaseId, formId, publish, post, count } = await fixture();
@@ -210,10 +216,11 @@ test('visible validation errors preserve answers, link errors, hide database det
     checkbox: true,
     notes: answers.notes,
   });
-  // The limit check takes precedence over otherwise recoverable field errors.
+  // The limit check takes precedence over otherwise recoverable field errors, and says so.
   for (let i = 0; i < 10; i++) await post(token, { email: 'bad' }, '192.0.2.3');
-  const limited = await post(token, { email: 'bad' }, '192.0.2.3');
-  expect(limited.status).toBe(303);
+  const limited = await post(token, { email: 'bad', title: 'Kept on limit' }, '192.0.2.3');
+  expect(limited.status).toBe(429);
+  expect(await limited.text()).toContain('Kept on limit');
   expect(await count()).toBe(1);
   expect((await t.fetch(`/api/forms/${token}`)).status).toBe(200);
 });
@@ -249,16 +256,49 @@ test('an option removed after loading the form is retained with current choices 
   ).toBe(200);
   expect(await count()).toBe(1);
 });
-test('persistent per-IP and per-form limits silently drop excess submissions', async () => {
+test('persistent per-IP and per-form limits refuse excess submissions visibly and keep the answers', async () => {
   const { t, publish, post, count } = await fixture();
   const token = await publish();
   vi.spyOn(Date, 'now').mockReturnValue(Date.now());
-  for (let i = 0; i < 11; i++)
+  for (let i = 0; i < 10; i++)
     expect((await post(token, { title: `Lead ${i}`, email: 'ok@example.com' })).status).toBe(200);
+  const refused = await post(token, { title: 'Lead 10', email: 'ok@example.com' });
+  expect(refused.status).toBe(429);
+  const html = await refused.text();
+  expect(html).toContain('Too many submissions');
+  expect(html).toContain('value="Lead 10"');
   expect(await count()).toBe(10);
   for (let i = 0; i < 89; i++)
-    expect(await t.mutation(internal.databaseForms.attempt, { token, ipHash: await sha256(`ip-${i}`) })).toBe(true);
-  expect(await t.mutation(internal.databaseForms.attempt, { token, ipHash: await sha256('another-ip') })).toBe(false);
+    expect(await t.mutation(internal.databaseForms.attempt, { token, ipHash: await sha256(`ip-${i}`) })).toBe('ok');
+  expect(await t.mutation(internal.databaseForms.attempt, { token, ipHash: await sha256('another-ip') })).toBe(
+    'limited',
+  );
+});
+test('a form disabled while a submission is in flight saves nothing and says so', async () => {
+  const { t, owner, databaseId, formId, publish, post, count } = await fixture();
+  const token = await publish();
+  await owner.mutation(api.databaseForms.publish, { databaseId, formId, enabled: false });
+  expect(await t.mutation(internal.databaseForms.attempt, { token, ipHash: await sha256('late') })).toBe('unavailable');
+  await expect(
+    t.mutation(internal.databaseForms.submit, { token, values: { title: 'Late', email: 'ok@example.com' } }),
+  ).rejects.toThrow();
+  expect((await post(token, { title: 'Late', email: 'ok@example.com' })).status).toBe(404);
+  expect(await count()).toBe(0);
+});
+test('a full database shows a retryable error with the answers kept, never the thank-you page', async () => {
+  const { t, databaseId, publish, post, count } = await fixture();
+  const token = await publish();
+  await t.run((ctx) => ctx.db.patch('databases', databaseId, { rowCount: 50_000 }));
+  const failed = await post(token, { title: 'Kept for retry', email: 'ok@example.com' });
+  expect(failed.status).toBe(503);
+  const html = await failed.text();
+  expect(html).toContain('We could not save your response');
+  expect(html).toContain('value="Kept for retry"');
+  expect(html).not.toContain('We will be in touch.');
+  expect(await count()).toBe(50_000);
+  await t.run((ctx) => ctx.db.patch('databases', databaseId, { rowCount: 0 }));
+  expect((await post(token, { title: 'Kept for retry', email: 'ok@example.com' })).status).toBe(200);
+  expect(await count()).toBe(1);
 });
 test('disabled, regenerated and deleted links stop immediately; redirects are validated', async () => {
   const { t, owner, databaseId, formId, form, publish, post, count } = await fixture();

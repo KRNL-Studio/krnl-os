@@ -40,6 +40,26 @@ test('importing is idempotent and resumable by position', async () => {
   expect(list.page[0]).toMatchObject({ project: 'billing', messageCount: 3, title: 'Fix the invoice export' });
 });
 
+test('a branch that changed since its import is reported and left alone, and does not stop its batch', async () => {
+  const { send, rohit } = await world();
+  await send([session()]);
+  // Same length, a regenerated answer: refused, not skipped as already held and not mixed in.
+  const regenerated = session({ messages: [msg('user', 'The invoice export drops the tax line'), msg('assistant', 'A different answer.')] });
+  expect(await send([regenerated, session({ id: 's2', messages: [msg('user', 'Unrelated')] })])).toEqual([
+    { id: 's1', count: 2, changed: true },
+    { id: 's2', count: 1 },
+  ]);
+  // A longer branch that diverges early is refused too: its suffix is not appended onto the old prefix.
+  const longer = session({ messages: [msg('user', 'Something else'), msg('assistant', 'x'), msg('user', 'y')] });
+  expect(await send([longer])).toEqual([{ id: 's1', count: 2, changed: true }]);
+  // The original branch still extends normally.
+  expect(await send([session({ messages: [msg('user', 'The invoice export drops the tax line'), msg('assistant', 'The rounding happens before the tax is added, so it vanishes.'), msg('user', 'Ship it')] })])).toEqual([
+    { id: 's1', count: 3 },
+  ]);
+  const list = await rohit.query(api.history.list, { paginationOpts: { numItems: 10, cursor: null } });
+  expect(list.page.find((row) => row.sourceId === 's1')).toMatchObject({ messageCount: 3 });
+});
+
 test('search finds the passage and the session opens at it', async () => {
   const { send, rohit } = await world();
   await send([session(), session({ id: 's2', title: 'Other', cwd: '/home/dev/site', messages: [msg('user', 'make the footer blue')] })]);
@@ -99,6 +119,44 @@ test('an export names its own project, and the same id from another source is a 
   await send([session({ source: 'chatgpt', id: 'g1', project: 'chatgpt', cwd: undefined, title: 'Trip ideas' }), session({ source: 'claude.ai', id: 'g1', project: 'claude.ai', cwd: undefined })]);
   const projects = await rohit.query(api.history.projects, {});
   expect(projects.map((p) => p.name).sort()).toEqual(['chatgpt', 'claude.ai']);
+});
+
+test('a window of large messages is bounded in bytes, and paging by its cursors reaches every message', async () => {
+  const { send, rohit } = await world();
+  const big = 'x'.repeat(300_000);
+  await send([session({ messages: Array.from({ length: 10 }, (_, i) => msg(i % 2 ? 'assistant' : 'user', `${i}:${big}`)) })]);
+  const sessionId = (await rohit.query(api.history.list, { paginationOpts: { numItems: 5, cursor: null } })).page[0]._id;
+  const seen: number[] = [];
+  let from = 0;
+  for (let i = 0; i < 20; i++) {
+    const w = (await rohit.query(api.history.messages, { sessionId, from, limit: 60 }))!;
+    expect(w.messages.length).toBeGreaterThan(0);
+    expect(w.messages.reduce((n, m) => n + m.text.length, 0)).toBeLessThanOrEqual(1024 * 1024);
+    seen.push(...w.messages.map((m) => m.seq));
+    if (w.next >= w.session.messageCount) break;
+    from = w.next;
+  }
+  expect(seen).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  // Earlier from the middle of the session starts where the window before it begins.
+  const middle = (await rohit.query(api.history.messages, { sessionId, from: 6, limit: 60 }))!;
+  expect(middle.messages[0].seq).toBe(6);
+  expect(middle.prev).toBe(3);
+  expect((await rohit.query(api.history.messages, { sessionId, from: middle.prev, limit: 60 }))!.next).toBe(6);
+});
+
+test('the map gets the decisions and open work of every session it draws, across projects', async () => {
+  const { t, send, tokenHash, rohit } = await world();
+  await send([
+    session({ messages: [msg('user', 'Billing export drops tax'), msg('assistant', 'Rounding first.')] }),
+    session({ id: 's2', title: 'Atlas search', cwd: '/home/dev/atlas', messages: [msg('user', 'Search misses titles'), msg('assistant', 'Writing the test.')] }),
+  ]);
+  await op(t, tokenHash, 'written', { written: [
+    { source: 'claude', id: 's1', count: 2, summary: 'Billing rounding.', topic: 'Invoice', items: [{ type: 'decision', seq: 0, text: 'Round after tax' }] },
+    { source: 'claude', id: 's2', count: 2, summary: 'Search titles.', topic: 'Search', items: [{ type: 'open', seq: 1, text: 'Write the title test' }] },
+  ] });
+  const items = await rohit.query(api.historyWeb.mapItemsAll, {});
+  expect(items.map((i) => i.text).sort()).toEqual(['Round after tax', 'Write the title test']);
+  expect(items.find((i) => i.text === 'Write the title test')).toMatchObject({ type: 'open' });
 });
 
 test('clearing removes everything of yours and nothing of anyone else', async () => {

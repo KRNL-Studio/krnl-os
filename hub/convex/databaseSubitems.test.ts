@@ -294,3 +294,65 @@ test('undoing a parent creation keeps children created later visible', async () 
   expect(page.rows[0].parentId).toBeUndefined();
   expect(page.total).toBe(1);
 });
+test('reparenting refreshes stored formulas that read edited time', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Reparent');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Reparent' });
+  const databaseId = await owner.mutation(api.databases.create, {
+    workspaceId,
+    name: 'Tasks',
+    properties: [
+      { id: 'title', name: 'Name', type: 'title' },
+      { id: 'edited', name: 'Edited', type: 'edited_time' },
+      {
+        id: 'stamp',
+        name: 'Stamp',
+        type: 'formula',
+        settings: { formula: { expression: 'prop("Edited") / 1000', resultType: 'number' } },
+      },
+    ],
+  });
+  const { ids } = await owner.mutation(api.databases.rowsAdd, {
+    databaseId,
+    rows: [{ title: 'Parent' }, { title: 'Child' }],
+  });
+  const viewId = (await owner.query(api.databases.get, { databaseId })).views[0]._id;
+  await owner.mutation(api.databases.saveView, {
+    databaseId,
+    viewId,
+    name: 'Table',
+    type: 'table',
+    config: { sorts: [{ propertyId: 'stamp', direction: 'asc' }] },
+  });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  await owner.mutation(api.databaseSubitems.setParent, { databaseId, rowId: ids[1], parentId: ids[0] });
+  const row = await owner.query(api.databases.row, { databaseId, rowId: ids[1] });
+  expect(row!.values.stamp).toBe(Number(row!.values.edited) / 1000);
+  const filtered = await owner.query(api.databases.view, {
+    databaseId,
+    request: { filters: { propertyId: 'stamp', op: 'equals', value: row!.values.stamp } },
+  });
+  expect(filtered.rows.map((r: { _id: string }) => r._id)).toEqual([ids[1]]);
+});
+test('a flat view returns only the matching rows, not ancestors kept for context', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Flat');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Flat' });
+  const databaseId = await owner.mutation(api.databases.create, {
+    workspaceId,
+    name: 'Work',
+    properties: [{ id: 'title', name: 'Name', type: 'title' }],
+  });
+  const { ids } = await owner.mutation(api.databases.rowsAdd, {
+    databaseId,
+    rows: [{ title: 'Project' }, { title: 'Child one' }, { title: 'Child two' }],
+  });
+  await owner.mutation(api.databaseSubitems.setParent, { databaseId, rowId: ids[1], parentId: ids[0] });
+  await owner.mutation(api.databaseSubitems.setParent, { databaseId, rowId: ids[2], parentId: ids[0] });
+  const filters = { propertyId: 'title', op: 'contains', value: 'Child' } as const;
+  const nested = await owner.query(api.databases.view, { databaseId, request: { filters, nested: true } });
+  expect(nested.rows.some((r: { contextOnly?: boolean }) => r.contextOnly)).toBe(true);
+  const flat = await owner.query(api.databases.view, { databaseId, request: { filters, nested: false } });
+  expect(flat.rows.map((r: { _id: string }) => r._id)).toEqual([ids[1], ids[2]]);
+  expect(flat.rows.some((r: { contextOnly?: boolean }) => r.contextOnly)).toBe(false);
+});

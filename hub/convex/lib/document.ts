@@ -174,10 +174,25 @@ export function checkDocument(doc: Node) {
   return doc;
 }
 
+/** A linked database's name, view name and URL are looked up for each reader (databaseLinked.describe),
+ *  so they are never stored in a page. Stored values are blanked; the defaults are empty too. */
+export function withoutDerivedLinkProps(blocks: unknown[]): unknown[] {
+  return blocks.map((item) => {
+    if (!item || typeof item !== 'object') return item;
+    const block = item as { type?: unknown; props?: Record<string, unknown>; children?: unknown[] };
+    const out: Record<string, unknown> = { ...block };
+    if (block.type === 'databaseView' && block.props) {
+      out.props = { ...block.props, databaseName: '', viewName: '', url: '' };
+    }
+    if (Array.isArray(block.children)) out.children = withoutDerivedLinkProps(block.children);
+    return out;
+  });
+}
+
 export function blocksNode(blocks: unknown[]): Node {
   validateBlocks(blocks);
   const s = documentSchema();
-  const values = blocks.length ? blocks : [{ type: 'paragraph', content: [] }];
+  const values = blocks.length ? withoutDerivedLinkProps(blocks) : [{ type: 'paragraph', content: [] }];
   try {
     return checkDocument(
       s.node('doc', null, [
@@ -209,7 +224,7 @@ export function documentBlocks(doc: Node): unknown[] {
   doc.firstChild?.forEach((n) => blocks.push(nodeToBlock(n as never, doc as never)));
   // BlockNote represents unset column widths as undefined array entries;
   // transport/storage uses null for these, and omits undefined object fields.
-  return JSON.parse(JSON.stringify(blocks)) as unknown[];
+  return withoutDerivedLinkProps(JSON.parse(JSON.stringify(blocks))) as unknown[];
 }
 export function documentMarkdown(doc: Node) {
   return blocksToMarkdown(documentBlocks(doc) as Parameters<typeof blocksToMarkdown>[0]);

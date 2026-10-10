@@ -1,7 +1,7 @@
 import { useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { Link, useNavigate, useParams } from 'react-router';
-import { CircleDot, FileText, Folder as FolderIcon, FolderPlus, Hash, Plus, Waypoints } from 'lucide-react';
+import { CircleDot, Database, FileText, Folder as FolderIcon, FolderPlus, Hash, Plus, Waypoints } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
@@ -22,8 +22,9 @@ const KINDS: { kind: ItemKind; label: string; icon: typeof Hash; tone: string; r
   { kind: 'issue', label: 'Issues', icon: CircleDot, tone: 'text-room-issues', route: 'issues' },
   { kind: 'doc', label: 'Docs', icon: FileText, tone: 'text-room-docs', route: 'docs' },
   { kind: 'board', label: 'Boards', icon: Waypoints, tone: 'text-room-boards', route: 'boards' },
+  { kind: 'database', label: 'Databases', icon: Database, tone: 'text-room-docs', route: 'databases' },
 ];
-const FEATURE = { channel: 'chat', issue: 'issues', doc: 'docs', board: 'boards' } as const;
+const FEATURE = { channel: 'chat', issue: 'issues', doc: 'docs', board: 'boards', database: 'docs' } as const;
 
 /** One folder: the folders inside it, then its channels, issues, docs and boards. */
 export function FolderPage() {

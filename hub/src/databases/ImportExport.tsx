@@ -157,7 +157,8 @@ export function ImportExport({
       do {
         const page = await backend.query(api.databases.view, {
           databaseId: database._id,
-          request: { ...request, cursor, limit: 500 },
+          // Flat: nested pages repeat the ancestors they keep for context, which are not matching rows.
+          request: { ...request, nested: false, cursor, limit: 500 },
         });
         for (const row of page.rows.filter(
           (r: { _id: string; contextOnly?: boolean }) => !r.contextOnly && !exported.has(r._id),

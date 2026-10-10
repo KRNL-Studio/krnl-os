@@ -248,6 +248,32 @@ export async function references(
       }
   }
 }
+/**
+ * Work done on a row after it was created: a comment, a file on its page, or a page edit. The page's
+ * creation and template content are not work. Creation undo must leave such rows alone.
+ */
+export async function hasLaterRowWork(ctx: MutationCtx, row: Doc<'databaseRows'>) {
+  const comment = await ctx.db
+    .query('databaseComments')
+    .withIndex('by_rowId', (q) => q.eq('rowId', row._id))
+    .first();
+  if (comment) return true;
+  if (!row.pageId) return false;
+  const pageId = row.pageId;
+  const file = await ctx.db
+    .query('docMedia')
+    .withIndex('by_docId', (q) => q.eq('docId', pageId))
+    .first();
+  if (file) return true;
+  const edit = await ctx.db
+    .query('docRevisions')
+    .withIndex('by_docId_and_revision', (q) => q.eq('docId', pageId))
+    .filter((q) =>
+      q.and(q.neq(q.field('reason'), 'created'), q.neq(q.field('reason'), 'database template')),
+    )
+    .first();
+  return !!edit;
+}
 async function change(
   ctx: MutationCtx,
   me: Doc<'members'>,
@@ -258,6 +284,7 @@ async function change(
   after: unknown,
   batchId: string,
   undoDatabaseId: Id<'databases'> = databaseId,
+  undo = false,
 ) {
   await ctx.db.insert('databaseChanges', {
     workspaceId: me.workspaceId,
@@ -270,6 +297,7 @@ async function change(
     at: Date.now(),
     batchId,
     undoDatabaseId,
+    ...(undo ? { undo: true } : {}),
   });
 }
 export async function updateFor(
@@ -653,6 +681,8 @@ export async function propertiesFor(
   properties = await prepareRelations(ctx, me, database, properties);
   await validateComputed(ctx, me, { ...database, properties });
   await syncViews(ctx, databaseId, properties);
+  const { prunePresets } = await import('./databaseTemplates');
+  await prunePresets(ctx, me, databaseId, properties);
   await ctx.db.patch('databases', databaseId, { properties, computedRelations: computedRelations(properties) });
   await syncStoredComputed(ctx, databaseId);
   await refreshDatabaseComputed(ctx, databaseId);
@@ -716,6 +746,22 @@ export const convertProperty = mutation({
         } catch {
           cleared++;
         }
+        // A converted person or file must pass the checks an ordinary write makes, or it is cleared.
+        if (after !== null)
+          try {
+            await references(
+              ctx,
+              me,
+              [a.property],
+              { [a.property.id]: after } as Values,
+              row.pageId as Id<'docs'> | undefined,
+            );
+          } catch (error) {
+            // Only a validation failure clears a value; any other fault must not drop data silently.
+            if (!(error && typeof error === 'object' && Symbol.for('ConvexError') in error)) throw error;
+            after = null;
+            cleared++;
+          }
       }
       const values = { ...row.values, [old.id]: after };
       rows.push({
@@ -745,6 +791,8 @@ export const convertProperty = mutation({
     if (page.isDone) {
       await finishPropertyConversion(database._id, a.batchId, old.id, me._id, nextProperties);
       await syncViews(ctx, database._id, nextProperties);
+      const { prunePresets } = await import('./databaseTemplates');
+      await prunePresets(ctx, me, database._id, nextProperties);
       await ctx.db.patch('databases', database._id, {
         properties: nextProperties,
         computedRelations: computedRelations(nextProperties),
@@ -822,6 +870,27 @@ export const undo = mutation({
             continue;
           }
         }
+        // A later edit to this cell that still stands makes the value a different edit, even when it
+        // has returned to the value this undo expects (0 -> 1 -> 2 -> 1). Undone and undo records do not count.
+        const laterEdit = await ctx.db
+          .query('databaseChanges')
+          .withIndex('by_rowId', (q) => q.eq('rowId', c.rowId).gt('_creationTime', c._creationTime))
+          .filter((q) =>
+            q.and(
+              q.eq(q.field('propertyId'), c.propertyId),
+              q.neq(q.field('batchId'), a.batchId),
+              q.neq(q.field('batchId'), a.undoId),
+              q.neq(q.field('undo'), true),
+              q.neq(q.field('pending'), true),
+              q.neq(q.field('derived'), true),
+              q.eq(q.field('undoneBy'), undefined),
+            ),
+          )
+          .first();
+        if (laterEdit) {
+          conflicts++;
+          continue;
+        }
       }
       const creation = await ctx.db
         .query('databaseChanges')
@@ -841,6 +910,10 @@ export const undo = mutation({
       }
       const row = await ctx.db.get('databaseRows', c.rowId);
       if (!row) continue;
+      if (c.propertyId === '__created' && !row.archived && (await hasLaterRowWork(ctx, row))) {
+        conflicts++;
+        continue;
+      }
       const current =
         c.propertyId === '__parent'
           ? (row.parentId ?? null)
@@ -905,7 +978,7 @@ export const undo = mutation({
           archived: restoredRow.archived,
         });
       }
-      await change(ctx, me, c.databaseId, row._id, c.propertyId, c.after, c.before, a.undoId, database._id);
+      await change(ctx, me, c.databaseId, row._id, c.propertyId, c.after, c.before, a.undoId, database._id, true);
       await ctx.db.patch('databaseChanges', c._id, { undoneBy: a.undoId });
       await refreshComputed(ctx, [row._id]);
       restored++;

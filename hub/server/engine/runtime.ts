@@ -462,6 +462,7 @@ export async function archiveCreatedRows(databaseId: string, batchId: string, un
         and r.doc->'archived' = 'false'::jsonb and r.doc->'pageId' is null and r.doc->'parentId' is null
         and not exists (select 1 from ${D()} child where child.tbl = 'databaseRows' and child.doc->'databaseId' = to_jsonb($1::text) and child.doc->'parentId' = to_jsonb(r.id))
         and not exists (select 1 from ${D()} edge where edge.tbl = 'databaseRelationEdges' and edge.doc->'targetId' = to_jsonb(r.id))
+        and not exists (select 1 from ${D()} note where note.tbl = 'databaseComments' and note.doc->'rowId' = to_jsonb(r.id))
         and not exists (select 1 from ${D()} later where later.tbl = 'databaseChanges' and later.doc->'rowId' = c.doc->'rowId' and later.creation_time > c.creation_time and later.doc->'batchId' <> to_jsonb($2::text) and later.doc->'batchId' <> to_jsonb($3::text))
     ), marked as (
       update ${D()} c set doc = c.doc || jsonb_build_object('undoneBy', $3::text) from eligible e where c.id = e.change_id returning c.id
