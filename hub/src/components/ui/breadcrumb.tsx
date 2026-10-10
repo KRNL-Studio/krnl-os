@@ -28,19 +28,32 @@ export function Breadcrumb({ items, className, headless }: { items: Crumb[]; cla
               key={i}
               className={cn(
                 'flex min-w-0 items-center gap-1',
-                current ? 'flex-1' : 'shrink-0',
+                // The last crumb takes the room and truncates, headless or not.
+                i === last ? 'flex-1' : 'shrink-0',
                 i < last - 1 && 'max-sm:hidden',
               )}
             >
-              {i > 0 && <ChevronRight className={cn('size-3.5 shrink-0 text-ink-400', parent && 'max-sm:hidden')} aria-hidden />}
+              {i > 0 && (
+                <ChevronRight className={cn('size-3.5 shrink-0 text-ink-400', parent && 'max-sm:hidden')} aria-hidden />
+              )}
               {current ? (
-                <h1 aria-current="page" className="min-w-0 truncate text-sm font-semibold tracking-tight text-foreground max-sm:text-md">
+                <h1
+                  aria-current="page"
+                  className="min-w-0 truncate text-sm font-semibold tracking-tight text-foreground max-sm:text-md"
+                >
                   {c.label}
                 </h1>
               ) : c.to ? (
-                <Link to={c.to} className="flex min-w-0 items-center gap-1 truncate text-muted-foreground transition-colors hover:text-foreground">
+                <Link
+                  to={c.to}
+                  className="flex min-w-0 items-center gap-1 truncate text-muted-foreground transition-colors hover:text-foreground"
+                >
                   {parent && <ArrowLeft className="hidden size-4 shrink-0 max-sm:block" aria-hidden />}
-                  <span className={cn('truncate', parent && 'max-sm:text-base max-sm:font-medium max-sm:text-foreground')}>{c.label}</span>
+                  <span
+                    className={cn('truncate', parent && 'max-sm:text-base max-sm:font-medium max-sm:text-foreground')}
+                  >
+                    {c.label}
+                  </span>
                 </Link>
               ) : (
                 <span className="truncate text-muted-foreground">{c.label}</span>

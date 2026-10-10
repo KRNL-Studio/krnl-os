@@ -1,8 +1,10 @@
-import { useLayoutEffect, useRef, useState } from 'react';
+import { useContext, useLayoutEffect, useRef, useState } from 'react';
+import { useConvex } from 'convex/react';
+import { toast } from 'sonner';
 import { BlockNoteView } from '@blocknote/shadcn';
 import { getDefaultReactSlashMenuItems, SuggestionMenuController } from '@blocknote/react';
 import { addRowAfter, addColumnAfter, deleteRow, deleteColumn } from '@tiptap/pm/tables';
-import { Link2, Plus, Redo2, Undo2 } from 'lucide-react';
+import { Database, LayoutGrid, Link2, Plus, Redo2, Undo2 } from 'lucide-react';
 import { useTheme } from '@/lib/theme';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { Button } from '@/components/ui/button';
@@ -13,19 +15,103 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { filterSuggestionItems } from '@blocknote/core';
-import type { DocumentEditor } from './databaseBlock';
+import { errorText } from '@/lib/errors';
+import type { Id } from '../../convex/_generated/dataModel';
+import {
+  createInlineDatabase,
+  DatabaseBlockContext,
+  insertDatabaseBlock,
+  type DocumentEditor,
+} from './databaseBlock';
 import './editor.css';
 
 type Editor = DocumentEditor;
 
+const SLASH_GROUPS = ['Text', 'Headings', 'Lists', 'Media', 'Database', 'Board', 'Callout', 'Code'] as const;
+type SlashGroup = (typeof SLASH_GROUPS)[number];
+/** BlockNote's own slash items, by key: the group each one sits in, and any wording changes. */
+const SLASH_DEFAULTS: Record<string, { group: SlashGroup; title?: string; subtext?: string; aliases?: string[] }> = {
+  // Item titles must not equal a group name: the menu keys group labels and items by these strings.
+  paragraph: { group: 'Text', title: 'Paragraph', subtext: 'Plain text' },
+  divider: { group: 'Text', title: 'Divider', subtext: 'A line between sections' },
+  heading: { group: 'Headings', title: 'Heading 1', subtext: 'Large section heading' },
+  heading_2: { group: 'Headings', title: 'Heading 2', subtext: 'Medium section heading' },
+  heading_3: { group: 'Headings', title: 'Heading 3', subtext: 'Small section heading' },
+  bullet_list: { group: 'Lists', title: 'Bulleted list' },
+  numbered_list: { group: 'Lists', title: 'Numbered list' },
+  check_list: { group: 'Lists', title: 'To-do list' },
+  toggle_list: { group: 'Lists', title: 'Toggle list', subtext: 'Content that folds away' },
+  image: { group: 'Media', title: 'Image' },
+  video: { group: 'Media', title: 'Video' },
+  audio: { group: 'Media', title: 'Audio' },
+  file: { group: 'Media', title: 'File' },
+  table: { group: 'Database', title: 'Table', subtext: 'Rows and columns in this page' },
+  quote: {
+    group: 'Callout',
+    title: 'Highlighted note',
+    subtext: 'Set a note apart from the text',
+    aliases: ['note', 'info', 'quote', 'highlight'],
+  },
+  code_block: { group: 'Code', title: 'Code block', subtext: 'Code with syntax highlighting' },
+};
+
+/** The slash menu: BlockNote's blocks grouped for a page, plus the database entries. */
+function documentSlashItems(editor: DocumentEditor, createDatabase: () => void) {
+  const defaults = getDefaultReactSlashMenuItems(editor).flatMap((item) => {
+    const meta = SLASH_DEFAULTS[(item as { key?: string }).key ?? ''];
+    if (!meta) return [];
+    return [
+      {
+        ...item,
+        group: meta.group,
+        title: meta.title ?? item.title,
+        subtext: meta.subtext ?? item.subtext,
+        aliases: [...(item.aliases ?? []), ...(meta.aliases ?? [])],
+      },
+    ];
+  });
+  const custom = [
+    {
+      key: 'database_inline',
+      title: 'Database (inline)',
+      subtext: 'A new database, shown in this page',
+      group: 'Database' as SlashGroup,
+      aliases: ['database', 'inline', 'collection', 'table'],
+      icon: <Database size={18} />,
+      onItemClick: createDatabase,
+    },
+    {
+      key: 'database_linked',
+      title: 'Linked view of database',
+      subtext: 'A live view of a database that stays in sync',
+      group: 'Database' as SlashGroup,
+      aliases: ['linked', 'view', 'embed'],
+      icon: <Link2 size={18} />,
+      onItemClick: () => insertDatabaseBlock(editor),
+    },
+    {
+      key: 'board_linked',
+      title: 'Board view of database',
+      subtext: 'A live board of a database, by status',
+      group: 'Board' as SlashGroup,
+      aliases: ['board', 'kanban', 'linked'],
+      icon: <LayoutGrid size={18} />,
+      onItemClick: () => insertDatabaseBlock(editor),
+    },
+  ];
+  return [...defaults, ...custom].sort((a, b) => SLASH_GROUPS.indexOf(a.group) - SLASH_GROUPS.indexOf(b.group));
+}
+
 export function BlockNoteRender({
   editor,
   editable,
+  projectId,
   onInsertLink,
   linkPickerOpen,
 }: {
   editor: unknown;
   editable: boolean;
+  projectId: Id<'projects'> | null;
   onInsertLink: () => void;
   linkPickerOpen: boolean;
 }) {
@@ -34,7 +120,20 @@ export function BlockNoteRender({
   const container = useRef<HTMLDivElement>(null);
   const focusEditorAfterMenu = useRef(false);
   const [inTable, setInTable] = useState(false);
+  // The tools above the body show while the page is being edited, not all the time.
+  const [focused, setFocused] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
   const instance = editor as Editor;
+  const convex = useConvex();
+  const context = useContext(DatabaseBlockContext);
+  const createDatabase = () => {
+    if (!context) return;
+    createInlineDatabase(convex, { workspaceId: context.workspaceId, projectId }).then(
+      (props) => insertDatabaseBlock(instance, props),
+      (error: unknown) => toast.error(errorText(error)),
+    );
+  };
+  const showTools = editable && (focused || menuOpen || linkPickerOpen);
   useLayoutEffect(() => {
     const el = container.current;
     const dom = instance.domElement;
@@ -131,9 +230,12 @@ export function BlockNoteRender({
         table.setAttribute('role', 'region');
         table.setAttribute('aria-label', 'Document table. Scroll horizontally to see all columns');
       }
+      cueTables(instance.domElement ?? el);
     };
     label();
     const timer = setTimeout(label, 0);
+    const resize = () => cueTables(instance.domElement ?? el);
+    window.addEventListener('resize', resize);
     const observer = new MutationObserver(label);
     // The slash menu is portalled outside the editor container.
     observer.observe(document.body, {
@@ -145,6 +247,7 @@ export function BlockNoteRender({
     return () => {
       clearTimeout(timer);
       observer.disconnect();
+      window.removeEventListener('resize', resize);
     };
   }, [instance]);
 
@@ -155,13 +258,22 @@ export function BlockNoteRender({
     instance.focus();
   };
   return (
-    <div ref={container} className="document-editor min-w-0">
-      {editable && (
+    <div
+      ref={container}
+      className="document-editor min-w-0"
+      onFocus={() => setFocused(true)}
+      onBlur={(event) => {
+        const next = event.relatedTarget;
+        if (!(next instanceof Node) || !event.currentTarget.contains(next)) setFocused(false);
+      }}
+    >
+      {showTools && (
         <div className="mb-2 flex items-center gap-1 px-3 sm:px-[54px]" role="toolbar" aria-label="Document tools">
           {mobile && (
             <>
               <DropdownMenu
                 onOpenChange={(open) => {
+                  setMenuOpen(open);
                   if (open) {
                     focusEditorAfterMenu.current = false;
                     setInTable(instance.getTextCursorPosition().block.type === 'table');
@@ -256,14 +368,7 @@ export function BlockNoteRender({
       >
         <SuggestionMenuController
           triggerCharacter="/"
-          getItems={async (query) => filterSuggestionItems([
-            ...getDefaultReactSlashMenuItems(instance),
-            { title: 'Database view', subtext: 'Embed a live database view', group: 'Knowledge', aliases: ['database', 'timeline', 'linked view'], onItemClick: () => {
-              const current = instance.getTextCursorPosition().block;
-              const [block] = instance.insertBlocks([{ type: 'databaseView' }], current, 'after');
-              instance.setTextCursorPosition(block, 'start');
-            } },
-          ], query)}
+          getItems={async (query) => filterSuggestionItems(documentSlashItems(instance, createDatabase), query)}
           floatingUIOptions={
             mobile
               ? {
@@ -281,4 +386,23 @@ export function BlockNoteRender({
       </BlockNoteView>
     </div>
   );
+}
+
+/**
+ * A wide table scrolls sideways inside its own box. While there is more to the right, the
+ * edge fades (see editor.css), so a reader can tell the table goes on.
+ */
+function cueTables(root: ParentNode) {
+  for (const table of root.querySelectorAll<HTMLElement>('.tableWrapper')) {
+    if (!table.dataset.cue) {
+      table.dataset.cue = 'on';
+      table.addEventListener('scroll', () => markOverflow(table), { passive: true });
+    }
+    markOverflow(table);
+  }
+}
+function markOverflow(table: HTMLElement) {
+  const more = table.scrollWidth - table.clientWidth - table.scrollLeft > 4;
+  const value = more ? 'true' : 'false';
+  if (table.dataset.more !== value) table.dataset.more = value;
 }
