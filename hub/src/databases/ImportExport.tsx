@@ -150,6 +150,9 @@ export function ImportExport({
     setExporting('CSV');
     try {
       const rows: string[][] = [];
+      // Ancestors that only give context to a matching child are not part of the export, and a row
+      // repeated across pages is written once.
+      const exported = new Set<string>();
       let cursor: string | null = null;
       do {
         const page = await backend.query(api.databases.view, {
@@ -157,7 +160,10 @@ export function ImportExport({
           // Flat: nested pages repeat the ancestors they keep for context, which are not matching rows.
           request: { ...request, nested: false, cursor, limit: 500 },
         });
-        for (const row of page.rows)
+        for (const row of page.rows.filter(
+          (r: { _id: string; contextOnly?: boolean }) => !r.contextOnly && !exported.has(r._id),
+        )) {
+          exported.add(row._id);
           rows.push(
             visible.map((p) =>
               ['person', 'created_by', 'edited_by'].includes(p.type)
@@ -177,6 +183,7 @@ export function ImportExport({
                   : displayValue(row.values[p.id], p),
             ),
           );
+        }
         cursor = page.cursor;
       } while (cursor);
       downloadFile(
@@ -416,7 +423,10 @@ export function ImportExport({
                     const property = mapping[i];
                     const isNew = property && !database.properties.some((p) => p.id === property.id);
                     return (
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-base items-center border-b pb-2" key={i}>
+                      <div
+                        className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-base items-center border-b pb-2"
+                        key={i}
+                      >
                         <span className="truncate" title={name}>
                           {name}
                           <small className="block text-muted-foreground truncate">{parsed.records[0]?.[i]}</small>

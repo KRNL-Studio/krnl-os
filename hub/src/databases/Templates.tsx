@@ -1,4 +1,4 @@
-import { lazy, Suspense, useState } from 'react';
+import { lazy, Suspense, useRef, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { toast } from 'sonner';
 import { useAuth } from '@workos-inc/authkit-react';
@@ -9,6 +9,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
 import { Cell } from './Cell';
+import { ConfirmDialog } from './Confirm';
 import { errorText } from '@/lib/errors';
 import { uploadDocumentAttachment } from '@/knowledge/attachments';
 import { ChevronDown } from 'lucide-react';
@@ -38,14 +39,25 @@ export function TemplateMenu({ database, added }: { database: Doc<'databases'>; 
       toast.error(errorText(e));
     }
   };
-  const create = (template?: string) =>
-    run(async () => {
+  // One row per press: a second press while the first is pending is ignored, and nothing retries it.
+  const [creating, setCreating] = useState(false);
+  const inFlight = useRef(false);
+  const create = (template?: string) => {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setCreating(true);
+    void run(async () => {
       const r = await add({ databaseId: database._id, rows: [{}], template });
       added(r.batchId);
+    }).finally(() => {
+      inFlight.current = false;
+      setCreating(false);
     });
+  };
+  const [doomed, setDoomed] = useState<Doc<'databaseTemplates'> | null>(null);
   return (
     <>
-      <Button size="sm" onClick={() => void create()}>
+      <Button size="sm" disabled={creating} onClick={() => create()}>
         New
       </Button>
       <DropdownMenu>
@@ -53,9 +65,9 @@ export function TemplateMenu({ database, added }: { database: Doc<'databases'>; 
           <ChevronDown />
         </DropdownMenuTrigger>
         <DropdownMenuContent align="end" className="min-w-56">
-          <DropdownMenuItem onClick={() => void create('')}>Blank row</DropdownMenuItem>
+          <DropdownMenuItem onClick={() => create('')}>Blank row</DropdownMenuItem>
           {templates?.map((t) => (
-            <DropdownMenuItem key={t._id} onClick={() => void create(t.name)}>
+            <DropdownMenuItem key={t._id} onClick={() => create(t.name)}>
               {t.name}
               {database.defaultTemplateId === t._id ? ' · Default' : ''}
             </DropdownMenuItem>
@@ -125,11 +137,7 @@ export function TemplateMenu({ database, added }: { database: Doc<'databases'>; 
                 >
                   Duplicate
                 </Button>
-                <Button
-                  size="sm"
-                  variant="ghost"
-                  onClick={() => void run(() => remove({ databaseId: database._id, templateId: t._id }))}
-                >
+                <Button size="sm" variant="ghost" onClick={() => setDoomed(t)}>
                   Delete
                 </Button>
               </div>
@@ -138,6 +146,15 @@ export function TemplateMenu({ database, added }: { database: Doc<'databases'>; 
           {active && <TemplateContent key={active._id} database={database} template={active} />}
         </SheetContent>
       </Sheet>
+      <ConfirmDialog
+        open={!!doomed}
+        onOpenChange={(open) => !open && setDoomed(null)}
+        title={`Delete “${doomed?.name ?? 'template'}”?`}
+        description="The template is removed. Rows already created from it are not changed."
+        confirmLabel="Delete template"
+        destructive
+        onConfirm={() => run(() => remove({ databaseId: database._id, templateId: doomed!._id }))}
+      />
     </>
   );
 }

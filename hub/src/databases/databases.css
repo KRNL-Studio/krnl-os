@@ -428,45 +428,6 @@ select.db-cell-input[multiple] {
   }
 }
 
-.db-database-toolbar {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: 12px;
-}
-.db-database-toolbar > * {
-  grid-column: 1 / -1;
-  min-width: 0;
-}
-.db-database-toolbar > .db-view-tabs {
-  grid-column: 1;
-  margin: 0;
-}
-.db-database-toolbar > .db-view-toolbar {
-  grid-column: 2;
-}
-.db-database-toolbar > div:empty {
-  display: none;
-}
-.db-view-toolbar {
-  position: relative;
-  display: flex;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 4px;
-  min-width: 0;
-}
-.db-view-toolbar > button {
-  flex-shrink: 0;
-}
-.db-search {
-  position: absolute;
-  right: 0;
-  top: calc(100% + 8px);
-  z-index: 20;
-  width: min(320px, calc(100vw - 32px));
-  background: var(--background);
-  box-shadow: 0 4px 16px #0002;
-}
 .db-embed-controls {
   opacity: 0;
   transition: opacity 120ms;
@@ -538,21 +499,6 @@ select.db-cell-input[multiple] {
   }
   .db-grid .db-subitem-toggle > span {
     width: 44px;
-  }
-  .db-database-toolbar {
-    grid-template-columns: minmax(0, 1fr);
-    gap: 8px;
-  }
-  .db-database-toolbar > .db-view-tabs,
-  .db-database-toolbar > .db-view-toolbar {
-    grid-column: 1;
-  }
-  .db-view-toolbar {
-    flex-wrap: nowrap;
-    height: 44px;
-  }
-  .db-view-toolbar > button {
-    min-height: 44px;
   }
   .db-embed-controls {
     opacity: 1;

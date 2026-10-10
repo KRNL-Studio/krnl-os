@@ -3,11 +3,14 @@ import {
   automatic,
   displayValue,
   parseCell,
+  type CellValue,
   type DatabaseRow,
   type Property,
   type Values,
 } from '../../shared/databases';
-export type Coordinate = { row: number; column: number };
+
+export type Coordinate = { row: number; column: number; id?: string };
+
 export function bounds(a: Coordinate, b: Coordinate) {
   return {
     top: Math.min(a.row, b.row),
@@ -16,48 +19,133 @@ export function bounds(a: Coordinate, b: Coordinate) {
     right: Math.max(a.column, b.column),
   };
 }
+
+/**
+ * A copied cell keeps its typed value, so pasting inside Atlas never has to re-read labels.
+ * Option and relation labels travel with it, so a paste into another database still resolves.
+ */
+type CopiedCell = { type: Property['type']; value: CellValue | undefined; labels: string[]; relationDatabase?: string };
+type Copied = { text: string; rows: CopiedCell[][] };
+
+/** The last range copied in this tab. Pasting the same text back uses the typed cells. */
+let lastCopy: Copied | null = null;
+
+const memberLabel = (value: unknown, members: { id: string; name: string }[]) =>
+  members.find((m) => m.id === value)?.name ?? String(value);
+
+function copiedCell(
+  row: DatabaseRow | undefined,
+  p: Property,
+  members: { id: string; name: string }[],
+  databaseId?: string,
+): CopiedCell {
+  const value = row?.values[p.id];
+  if (['person', 'created_by', 'edited_by'].includes(p.type)) {
+    const ids = Array.isArray(value) ? value : typeof value === 'string' ? [value] : [];
+    return { type: p.type, value: ids, labels: ids.map((id) => memberLabel(id, members)) };
+  }
+  if (p.type === 'relation') {
+    const links = row?.relations?.[p.id]?.rows ?? [];
+    return {
+      type: p.type,
+      value: links.map((link) => link.id),
+      labels: links.map((link) => link.title),
+      relationDatabase: p.settings?.relation?.databaseId ?? databaseId,
+    };
+  }
+  if (['select', 'status', 'multi_select'].includes(p.type)) {
+    const ids = Array.isArray(value) ? value : typeof value === 'string' ? [value] : [];
+    const options = p.settings?.options ?? [];
+    return {
+      type: p.type,
+      value: p.type === 'multi_select' ? ids : (value ?? null),
+      labels: ids.map((id) => options.find((o) => o.id === id)?.name ?? id),
+    };
+  }
+  return { type: p.type, value: value ?? null, labels: [] };
+}
+
+/** Text for other apps: names for people, relations and options; commas stay inside each name. */
+function plainText(cell: CopiedCell, p: Property): string {
+  return cell.labels.length ? cell.labels.join(', ') : displayValue(cell.value, p);
+}
+
+/** Spreadsheets run text that starts like a formula; prefix those cells, but leave negative numbers alone. */
+function spreadsheetSafe(text: string) {
+  return /^[=+\-@\t\r]/.test(text) && !Number.isFinite(Number(text)) ? `'${text}` : text;
+}
+
 export function copyRange(
   rows: (DatabaseRow | undefined)[],
   properties: Property[],
   a: Coordinate,
   b: Coordinate,
   members: { id: string; name: string }[] = [],
+  databaseId?: string,
 ) {
   const selection = bounds(a, b);
-  const cells: string[][] = [];
+  const columns = properties.slice(selection.left, selection.right + 1);
+  const copied: CopiedCell[][] = [];
   for (let r = selection.top; r <= selection.bottom; r++)
-    cells.push(
-      properties
-        .slice(selection.left, selection.right + 1)
-        .map((p) =>
-          ['person', 'created_by', 'edited_by'].includes(p.type)
-            ? (Array.isArray(rows[r]?.values[p.id])
-                ? (rows[r]!.values[p.id] as string[])
-                : typeof rows[r]?.values[p.id] === 'string'
-                  ? [rows[r]!.values[p.id] as string]
-                  : []
-              )
-                .map((id) => members.find((m) => m.id === id)?.name ?? id)
-                .join(', ')
-            : p.type === 'relation'
-              ? [
-                  ...(rows[r]?.relations?.[p.id]?.rows.map((row) => row.title) ?? []),
-                  ...(rows[r]?.relations?.[p.id]?.hidden ? [`${rows[r]!.relations![p.id].hidden} restricted`] : []),
-                ].join(', ')
-              : displayValue(rows[r]?.values[p.id], p),
-        ),
-    );
-  return Papa.unparse(cells, { delimiter: '\t', newline: '\n', escapeFormulae: true });
+    copied.push(columns.map((p) => copiedCell(rows[r], p, members, databaseId)));
+  const text = Papa.unparse(
+    copied.map((cells) => cells.map((cell, i) => spreadsheetSafe(plainText(cell, columns[i])))),
+    { delimiter: '\t', newline: '\n', quotes: false },
+  );
+  lastCopy = { text, rows: copied };
+  return text;
 }
+
+/** Option ids are per property: keep them only when the target has the same options, else match by name. */
+function fromCopy(cell: CopiedCell, target: Property, databaseId?: string): CellValue {
+  if (cell.type !== target.type) {
+    if (target.type === 'relation' && cell.labels.length) return cell.labels;
+    return parseCell(plainText(cell, target), target);
+  }
+  if (['select', 'status', 'multi_select'].includes(target.type)) {
+    const options = target.settings?.options ?? [];
+    const ids = (Array.isArray(cell.value) ? cell.value : cell.value == null ? [] : [cell.value]) as string[];
+    const resolved = ids.map((id, i) => {
+      if (options.some((o) => o.id === id)) return id;
+      const name = cell.labels[i]?.toLowerCase();
+      return options.find((o) => o.name.toLowerCase() === name)?.id ?? id;
+    });
+    return target.type === 'multi_select' ? resolved : (resolved[0] ?? null);
+  }
+  if (target.type === 'relation') {
+    const sameDatabase =
+      !!cell.relationDatabase && cell.relationDatabase === (target.settings?.relation?.databaseId ?? databaseId);
+    return sameDatabase || !cell.labels.length ? ((cell.value as string[] | null) ?? null) : cell.labels;
+  }
+  return cell.value ?? null;
+}
+
+/** Splits pasted text into rows of values. Blank lines and blank cells are kept, so later rows keep their position. */
 export function pasteRange(
   text: string,
   properties: Property[],
   column: number,
   members: { id: string; name: string }[] = [],
+  databaseId?: string,
 ): Values[] {
-  const parsed = Papa.parse<string[]>(text, { delimiter: '\t', skipEmptyLines: 'greedy' });
+  const typed = lastCopy && lastCopy.text === text ? lastCopy.rows : null;
+  if (typed) {
+    return typed.map((cells) =>
+      Object.fromEntries(
+        cells.flatMap((cell, i) => {
+          const p = properties[column + i];
+          if (!p || automatic(p.type)) return [];
+          return [[p.id, fromCopy(cell, p, databaseId)]];
+        }),
+      ),
+    );
+  }
+  const parsed = Papa.parse<string[]>(text.replace(/\r\n?/g, '\n'), { delimiter: '\t', skipEmptyLines: false });
   if (parsed.errors.length) throw new Error('Could not read the pasted range');
-  return parsed.data.map((row) =>
+  // A clipboard that ends with a newline has one empty trailing row; it is a terminator, not data.
+  const last = parsed.data[parsed.data.length - 1];
+  const lines = parsed.data.length > 1 && last?.length === 1 && last[0] === '' ? parsed.data.slice(0, -1) : parsed.data;
+  return lines.map((row) =>
     Object.fromEntries(
       row.flatMap((text, i) => {
         const p = properties[column + i];
