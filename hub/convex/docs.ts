@@ -200,14 +200,11 @@ export const update = mutation({
     const patch: Partial<Doc<'docs'>> = { updatedAt: Date.now(), updatedBy: me._id };
     if (title !== undefined) {
       patch.title = title.trim().slice(0, 200) || 'Untitled';
+      // A rename is not an edit of the reviewed content: approval stands. The import baseline still
+      // ends, so a source can no longer replace a page whose title a person has changed.
       if (patch.title !== doc.title) {
         patch.sourceRevision = undefined;
         patch.sourceBaseVersion = undefined;
-        if (doc.status === 'approved' || doc.status === 'in_review') {
-          patch.status = 'draft';
-          patch.reviewedAt = undefined;
-          patch.reviewedBy = undefined;
-        }
       }
     }
     if (icon !== undefined) patch.icon = icon ?? undefined;

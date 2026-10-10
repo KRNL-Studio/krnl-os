@@ -321,7 +321,7 @@ test('creation validates the full document ancestry and allows exactly 32 levels
   );
 });
 
-test('title edits invalidate approval and the imported source baseline', async () => {
+test('a title edit keeps approval but ends the imported source baseline', async () => {
   const { owner, docId } = await world();
   await owner.run(async (ctx) => {
     const doc = (await ctx.db.get('docs', docId))!;
@@ -337,9 +337,10 @@ test('title edits invalidate approval and the imported source baseline', async (
   });
   await owner.mutation(api.docs.update, { docId, title: 'Renamed by a human' });
   const result = (await owner.query(api.docs.get, { docId }))!.doc;
-  expect(result.status).toBe('draft');
-  expect(result.reviewedAt).toBeUndefined();
-  expect(result.reviewedBy).toBeUndefined();
+  expect(result.title).toBe('Renamed by a human');
+  expect(result.status).toBe('approved');
+  expect(result.reviewedAt).toBeDefined();
+  expect(result.reviewedBy).toBeDefined();
   expect(result.sourceRevision).toBeUndefined();
   expect(result.sourceBaseVersion).toBeUndefined();
 });
