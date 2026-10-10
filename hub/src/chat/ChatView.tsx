@@ -17,7 +17,8 @@ import { useWorkspace, isAdmin } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
 import { cn } from '@/lib/utils';
 import { Markdown } from './Markdown';
-import { Composer, decodeMentions, type ComposerHandle } from './Composer';
+import { Composer, type ComposerHandle } from './Composer';
+import { decodeMentions } from './mentionText';
 import { useFeedScroll } from './use-feed-scroll';
 
 type Item = FunctionReturnType<typeof api.messages.list>['page'][number];
@@ -45,8 +46,10 @@ function useSend() {
       names: {},
     };
     if (a.parentId) {
-      const t = store.getQuery(api.messages.thread, { rootId: a.parentId });
-      if (t) store.setQuery(api.messages.thread, { rootId: a.parentId }, { ...t, replies: [...t.replies, temp] });
+      for (const q of store.getAllQueries(api.messages.thread)) {
+        if (q.args.rootId !== a.parentId || !q.value) continue;
+        store.setQuery(api.messages.thread, q.args, { ...q.value, replies: [...q.value.replies, temp] });
+      }
       return;
     }
     // Only the newest page needs it: that is where a new message lands.
@@ -108,8 +111,8 @@ export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
               <span className="flex size-11 items-center justify-center rounded-2xl bg-room-chat/12 text-room-chat" aria-hidden>
                 <Hash className="size-5" />
               </span>
-              <p className="mt-3 font-display text-2xl font-bold tracking-[-0.03em] text-foreground">#{info?.channel.name}</p>
-              <p className="mt-1 text-sm">{info?.channel.topic ? `${info.channel.topic}. ` : ''}This is the start of the channel.</p>
+              <p className="mt-3 font-display text-xl font-bold tracking-[-0.03em] text-foreground">#{info?.channel.name}</p>
+              <p className="mt-1 text-base">{info?.channel.topic ? `${info.channel.topic}. ` : ''}This is the start of the channel.</p>
             </div>
           ) : null}
         </div>
@@ -124,6 +127,7 @@ export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
                 <Message
                   item={r}
                   grouped={grouped && !newDay}
+                  canWrite={canPost}
                   editing={editing === r.message._id}
                   onEdit={() => setEditing(r.message._id)}
                   onDoneEditing={() => setEditing(null)}
@@ -139,7 +143,7 @@ export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
               <Hash className="size-5" />
             </span>
             <p className="mt-3 font-display text-lg font-bold tracking-[-0.02em]">#{info?.channel.name} is quiet</p>
-            <p className="mt-1 text-sm text-muted-foreground">Say hello, or @mention an agent to hand it something.</p>
+            <p className="mt-1 text-base text-muted-foreground">Say hello, or @mention an agent to hand it something.</p>
           </div>
         )}
         </div>
@@ -149,7 +153,7 @@ export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
           ref={composer}
           placeholder={`Message #${info?.channel.name ?? ''}`}
           disabled={!canPost}
-          onArrowUpEmpty={() => mineLast && setEditing(mineLast.message._id)}
+          onArrowUpEmpty={() => canPost && mineLast && setEditing(mineLast.message._id)}
           onSend={async (body, { needsReply }) => {
             try {
               await send({ channelId, body, needsReply });
@@ -173,21 +177,21 @@ export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
               <SheetHeader className="shrink-0 gap-0 border-b p-0">
                 <div className="flex h-[52px] items-center gap-0.5 px-1">
                   <Button variant="ghost" size="icon" className="size-11 rounded-full" data-sheet-dismiss aria-label="Back to channel" onClick={() => openThread(null)}><ArrowLeft /></Button>
-                  <SheetTitle className="text-base font-semibold tracking-tight">Thread</SheetTitle>
+                  <SheetTitle className="text-md font-semibold tracking-tight">Thread</SheetTitle>
                 </div>
               </SheetHeader>
-              <Thread rootId={threadId} canPost={canPost} />
+              <Thread key={threadId} rootId={threadId} canPost={canPost} />
             </SheetContent>
           </Sheet>
         ) : (
           <aside className="flex w-[380px] shrink-0 flex-col border-l" aria-label="Thread">
             <div className="flex h-11 items-center justify-between border-b px-3">
-              <h2 className="text-sm font-medium">Thread</h2>
+              <h2 className="text-base font-medium">Thread</h2>
               <Button variant="ghost" size="icon-sm" aria-label="Close thread" onClick={() => openThread(null)}>
                 <X />
               </Button>
             </div>
-            <Thread rootId={threadId} canPost={canPost} />
+            <Thread key={threadId} rootId={threadId} canPost={canPost} />
           </aside>
         ))}
     </div>
@@ -205,27 +209,38 @@ function DayDivider({ t }: { t: number }) {
   );
 }
 
+/** How many replies a thread shows at first, and how many more each "load earlier" adds. */
+const REPLY_PAGE = 200;
+
 function Thread({ rootId, canPost }: { rootId: Id<'messages'>; canPost: boolean }) {
-  const t = useQuery(api.messages.thread, { rootId });
+  const [shown, setShown] = useState(REPLY_PAGE);
+  const t = useQuery(api.messages.thread, { rootId, limit: shown });
   const send = useSend();
   const [editing, setEditing] = useState<Id<'messages'> | null>(null);
   const feedRef = useRef<HTMLDivElement>(null);
   const onFeedScroll = useFeedScroll(feedRef, t?.replies.slice(-1)[0]?.message._id, t?.replies.length ?? 0, editing !== null);
-  if (t === undefined) return <p className="p-4 text-sm text-muted-foreground">Loading…</p>;
-  if (t === null) return <p className="p-4 text-sm text-muted-foreground">This thread is gone.</p>;
+  if (t === undefined) return <p className="p-4 text-base text-muted-foreground">Loading…</p>;
+  if (t === null) return <p className="p-4 text-base text-muted-foreground">This thread is gone.</p>;
+  const total = t.root.message.replyCount ?? t.replies.length;
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       <div ref={feedRef} onScroll={onFeedScroll} className="feed-scroll min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain py-2 max-md:px-2"><div>
-        <Message item={t.root} grouped={false} inThread editing={editing === t.root.message._id} onEdit={() => setEditing(t.root.message._id)} onDoneEditing={() => setEditing(null)} />
+        <Message item={t.root} grouped={false} inThread canWrite={canPost} editing={editing === t.root.message._id} onEdit={() => setEditing(t.root.message._id)} onDoneEditing={() => setEditing(null)} />
         <div className="mx-4 my-2 flex items-center gap-2 text-xs text-muted-foreground">
-          {t.replies.length} {t.replies.length === 1 ? 'reply' : 'replies'}
+          {total} {total === 1 ? 'reply' : 'replies'}
           <span className="h-px flex-1 bg-border" />
         </div>
+        {t.hasEarlier && (
+          <div className="mx-4 mb-2 flex justify-center">
+            <Button variant="ghost" size="sm" onClick={() => setShown((n) => n + REPLY_PAGE)}>Load earlier replies</Button>
+          </div>
+        )}
         {t.replies.map((r, i) => (
           <Message
             key={r.message._id}
             item={r}
             inThread
+            canWrite={canPost}
             grouped={i > 0 && t.replies[i - 1].message.authorId === r.message.authorId}
             editing={editing === r.message._id}
             onEdit={() => setEditing(r.message._id)}
@@ -260,13 +275,13 @@ function MessageTags({ m, className }: { m: Item['message']; className?: string 
   return (
     <div className={cn('message-tags flex items-center gap-1.5', className)}>
       {m.kind === 'result' && (
-        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-px text-[11px] font-medium text-emerald-700 dark:text-emerald-400">
+        <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/12 px-2 py-px text-2xs font-medium text-emerald-700 dark:text-emerald-400">
           <CheckCircle2 className="size-3" aria-hidden /> Result
         </span>
       )}
-      {m.kind === 'status' && <span className="rounded-full bg-muted px-2 py-px text-[11px] font-medium text-muted-foreground">Status</span>}
+      {m.kind === 'status' && <span className="rounded-full bg-muted px-2 py-px text-2xs font-medium text-muted-foreground">Status</span>}
       {m.needsReply && (
-        <span className={cn('inline-flex items-center gap-1 rounded-full px-2 py-px text-[11px] font-medium', m.resolved ? 'bg-muted text-muted-foreground' : 'bg-amber-500/12 text-amber-800 dark:text-amber-300')}>
+        <span className={cn('inline-flex items-center gap-1 rounded-full px-2 py-px text-2xs font-medium', m.resolved ? 'bg-muted text-muted-foreground' : 'bg-amber-500/12 text-amber-800 dark:text-amber-300')}>
           {m.resolved ? <CheckCircle2 className="size-3" aria-hidden /> : <CircleHelp className="size-3" aria-hidden />} {m.resolved ? 'Answered' : 'Needs a reply'}
         </span>
       )}
@@ -278,6 +293,7 @@ function Message({
   item,
   grouped,
   inThread = false,
+  canWrite,
   editing,
   onEdit,
   onDoneEditing,
@@ -287,6 +303,8 @@ function Message({
   item: Item;
   grouped: boolean;
   inThread?: boolean;
+  /** The member can comment here: only then may they edit, delete or resolve (the server checks the same). */
+  canWrite: boolean;
   editing: boolean;
   onEdit: () => void;
   onDoneEditing: () => void;
@@ -299,7 +317,8 @@ function Message({
   const remove = useMutation(api.messages.remove);
   const resolve = useMutation(api.messages.resolve);
   const mine = m.authorId === w.me._id;
-  const canDelete = mine || isAdmin(w);
+  const canEdit = canWrite && mine;
+  const canDelete = canWrite && (mine || isAdmin(w));
   const time = format(at(m), 'HH:mm');
   const act = (p: Promise<unknown>) => p.catch((e) => toast.error(errorText(e)));
   const editor = useRef<HTMLDivElement>(null);
@@ -339,8 +358,8 @@ function Message({
       <DropdownMenuTrigger render={<Button className={cn('size-11 shrink-0 rounded-full text-muted-foreground md:hidden', className)} variant="ghost" size="icon" aria-label="More actions" />}><MoreHorizontal /></DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="min-w-52">
         {!inThread && onThread && <DropdownMenuItem onClick={onThread}><MessageSquareReply />Reply in thread</DropdownMenuItem>}
-        {m.needsReply && <DropdownMenuItem onClick={() => void act(resolve({ id: m._id, resolved: !m.resolved }))}><CheckCircle2 />{m.resolved ? 'Reopen question' : 'Mark answered'}</DropdownMenuItem>}
-        {mine && <DropdownMenuItem onClick={onEdit}><Pencil />Edit</DropdownMenuItem>}
+        {m.needsReply && canWrite && <DropdownMenuItem onClick={() => void act(resolve({ id: m._id, resolved: !m.resolved }))}><CheckCircle2 />{m.resolved ? 'Reopen question' : 'Mark answered'}</DropdownMenuItem>}
+        {canEdit && <DropdownMenuItem onClick={onEdit}><Pencil />Edit</DropdownMenuItem>}
         {canDelete && <DropdownMenuItem variant="destructive" onClick={() => void act(remove({ id: m._id }))}><Trash2 />Delete</DropdownMenuItem>}
       </DropdownMenuContent>
     </DropdownMenu>
@@ -348,8 +367,9 @@ function Message({
 
   return (
     <article
+      tabIndex={0}
       className={cn(
-        'chat-message group relative flex min-w-0 gap-3 rounded-lg px-2.5 transition-colors hover:bg-muted/45',
+        'chat-message group relative flex min-w-0 gap-3 rounded-lg px-2.5 transition-colors hover:bg-muted/45 focus-visible:outline-2 focus-visible:outline-ring',
         grouped ? 'is-grouped py-0.5' : 'mt-2.5 py-1.5',
         active && 'bg-primary/[0.06]',
       )}
@@ -357,7 +377,7 @@ function Message({
     >
       <div className="w-8 shrink-0 pt-0.5">
         {grouped ? (
-          <time className="hidden text-[10px] leading-6 text-muted-foreground group-hover:block" dateTime={new Date(at(m)).toISOString()}>
+          <time className="hidden text-2xs leading-6 text-muted-foreground group-hover:block" dateTime={new Date(at(m)).toISOString()}>
             {time}
           </time>
         ) : (
@@ -367,8 +387,8 @@ function Message({
       <div className="min-w-0 flex-1">
         {!grouped && (
           <div className="message-heading flex min-w-0 items-center gap-x-2">
-            <b className="min-w-0 truncate text-[13.5px] font-semibold tracking-tight max-md:text-sm">{author.name}</b>
-            {author.kind === 'agent' && <span className="shrink-0 rounded-[5px] bg-primary/10 px-1.5 py-px text-[10.5px] font-medium text-primary dark:text-accent-foreground">agent</span>}
+            <b className="min-w-0 truncate text-sm font-semibold tracking-tight max-md:text-base">{author.name}</b>
+            {author.kind === 'agent' && <span className="shrink-0 rounded-[5px] bg-primary/10 px-1.5 py-px text-2xs font-medium text-primary dark:text-accent-foreground">agent</span>}
             <time className="shrink-0 text-xs text-muted-foreground tabular-nums" dateTime={new Date(at(m)).toISOString()} title={format(at(m), 'PPpp')}>
               {time}
             </time>
@@ -388,13 +408,19 @@ function Message({
               initial={decodeMentions(m.body, names)}
               onCancel={onDoneEditing}
               onSend={async (body) => {
-                await act(edit({ id: m._id, body }));
+                // Close only once the edit has landed; on failure the editor stays open with the text.
+                try {
+                  await edit({ id: m._id, body });
+                } catch (e) {
+                  toast.error(errorText(e));
+                  throw e;
+                }
                 onDoneEditing();
               }}
             />
           </div>
         ) : (
-          <Markdown body={m.body} names={names} className="text-sm text-foreground/90" />
+          <Markdown body={m.body} names={names} className="text-base text-foreground/90" />
         )}
         {m.editedAt && !editing && <span className="text-xs text-muted-foreground">(edited)</span>}
         {!inThread && !!m.replyCount && (
@@ -417,7 +443,7 @@ function Message({
               <MessageSquareReply />
             </Button>
           )}
-          {m.needsReply && (
+          {m.needsReply && canWrite && (
             <Button
               variant="ghost"
               size="icon-sm"
@@ -428,13 +454,13 @@ function Message({
               <CheckCircle2 />
             </Button>
           )}
-          {(mine || canDelete) && (
+          {(canEdit || canDelete) && (
             <DropdownMenu>
               <DropdownMenuTrigger render={<Button variant="ghost" size="icon-sm" aria-label="More actions" />}>
                 <MoreHorizontal />
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end">
-                {mine && (
+                {canEdit && (
                   <DropdownMenuItem onClick={onEdit}>
                     <Pencil /> Edit
                   </DropdownMenuItem>

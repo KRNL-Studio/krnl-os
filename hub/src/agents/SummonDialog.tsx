@@ -30,6 +30,9 @@ export function SummonDialog({
   const w = useWorkspace();
   const members = useQuery(api.members.list, { workspaceId: w.workspace._id });
   const start = useAction(api.runs.start);
+  // Locked from the first press until the request settles: a second press (or a retry) must not queue a second run.
+  const sending = useRef(false);
+  const [queuing, setQueuing] = useState(false);
   const availability = useRunAvailability();
   const now = useQuotaClock() * 60_000;
   const startable = useMemo(
@@ -51,7 +54,7 @@ export function SummonDialog({
           <DialogDescription>The agent starts on its device, works, and reports back in chat. You can stop it from the Agents page.</DialogDescription>
         </DialogHeader>
         {members && !startable.length ? (
-          <p className="py-4 text-sm text-muted-foreground">No agent can be started right now. Connect a device and turn its runner on (Agents → Connect a device).</p>
+          <p className="py-4 text-base text-muted-foreground">No agent can be started right now. Connect a device and turn its runner on (Agents → Connect a device).</p>
         ) : (
           <div className="space-y-4 py-2">
             <div className="grid grid-cols-2 gap-3">
@@ -77,7 +80,7 @@ export function SummonDialog({
                 />
               </div>
             </div>
-            {access?.reason && <p role="status" className="text-sm text-muted-foreground">{access.reason}</p>}
+            {access?.reason && <p role="status" className="text-base text-muted-foreground">{access.reason}</p>}
             <div className="space-y-2">
               <Label htmlFor="run-prompt">What should it do?</Label>
               <Textarea ref={promptInput} id="run-prompt" rows={6} value={prompt} onChange={(e) => setPrompt(e.target.value)} placeholder="e.g. Read the Vale launch brief and draft the landing page copy as a doc." />
@@ -87,15 +90,21 @@ export function SummonDialog({
         <DialogFooter>
           <Button variant="ghost" onClick={onClose}>Cancel</Button>
           <Button
-            disabled={!chosen || !prompt.trim() || !access?.allowed}
+            disabled={!chosen || !prompt.trim() || !access?.allowed || queuing}
             title={access?.reason}
             onClick={async () => {
+              if (sending.current) return;
+              sending.current = true;
+              setQueuing(true);
               try {
                 await start({ agentId: chosen as Id<'members'>, prompt, issueId, projectId: (project || undefined) as Id<'projects'> | undefined });
                 toast.success('Run queued');
                 onClose();
               } catch (e) {
                 toast.error(errorText(e));
+              } finally {
+                sending.current = false;
+                setQueuing(false);
               }
             }}
           >

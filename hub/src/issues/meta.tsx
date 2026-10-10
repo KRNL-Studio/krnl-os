@@ -1,16 +1,17 @@
 import { Circle, CircleCheck, CircleDashed, CircleDot, CircleSlash, CircleEllipsis, SignalHigh, SignalLow, SignalMedium, AlertOctagon, Minus } from 'lucide-react';
 import { cn } from '@/lib/utils';
+import { Badge, type BadgeTone } from '@/components/ui/badge';
 
 export const STATUSES = ['backlog', 'todo', 'in_progress', 'in_review', 'done', 'canceled'] as const;
 export type Status = (typeof STATUSES)[number];
 
-export const STATUS: Record<Status, { label: string; icon: typeof Circle; className: string }> = {
-  backlog: { label: 'Backlog', icon: CircleDashed, className: 'text-muted-foreground' },
-  todo: { label: 'Todo', icon: Circle, className: 'text-foreground/70' },
-  in_progress: { label: 'In progress', icon: CircleDot, className: 'text-amber-600 dark:text-amber-400' },
-  in_review: { label: 'In review', icon: CircleEllipsis, className: 'text-sky-600 dark:text-sky-400' },
-  done: { label: 'Done', icon: CircleCheck, className: 'text-emerald-600 dark:text-emerald-400' },
-  canceled: { label: 'Canceled', icon: CircleSlash, className: 'text-muted-foreground' },
+export const STATUS: Record<Status, { label: string; icon: typeof Circle; className: string; tone: BadgeTone }> = {
+  backlog: { label: 'Backlog', icon: CircleDashed, className: 'text-status-backlog-fg', tone: 'backlog' },
+  todo: { label: 'Todo', icon: Circle, className: 'text-status-todo-fg', tone: 'todo' },
+  in_progress: { label: 'In progress', icon: CircleDot, className: 'text-status-progress-fg', tone: 'progress' },
+  in_review: { label: 'In review', icon: CircleEllipsis, className: 'text-status-review-fg', tone: 'review' },
+  done: { label: 'Done', icon: CircleCheck, className: 'text-status-done-fg', tone: 'done' },
+  canceled: { label: 'Canceled', icon: CircleSlash, className: 'text-status-backlog-fg', tone: 'backlog' },
 };
 
 export const PRIORITIES = [
@@ -20,6 +21,16 @@ export const PRIORITIES = [
   { value: 3, label: 'Medium', icon: SignalMedium, className: 'text-foreground' },
   { value: 4, label: 'Low', icon: SignalLow, className: 'text-foreground' },
 ];
+
+/** A status as a pill: the same shape and palette wherever a status is shown. */
+export function StatusPill({ status, className }: { status: Status; className?: string }) {
+  const s = STATUS[status];
+  return (
+    <Badge tone={s.tone} className={className}>
+      {s.label}
+    </Badge>
+  );
+}
 
 export function StatusIcon({ status, className }: { status: Status; className?: string }) {
   const s = STATUS[status];

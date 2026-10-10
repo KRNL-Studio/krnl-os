@@ -14,6 +14,8 @@ export default defineConfig((env) => {
     { find: /^convex\/react$/, replacement: p('convex-react.tsx') },
     { find: /^@workos-inc\/authkit-react$/, replacement: p('authkit.tsx') },
     { find: /^@convex-dev\/presence\/react$/, replacement: p('presence.ts') },
+    // The shell's own presence hook calls the real client, so it needs the same stand-in.
+    { find: /^@\/backend\/presence$/, replacement: p('presence.ts') },
     { find: /^@convex-dev\/prosemirror-sync\/blocknote$/, replacement: p('prosemirror-sync.ts') },
   ];
   const rest = ((b.resolve?.alias ?? []) as Alias[]).filter((a) => !mocks.some((m) => String(m.find) === String(a.find)));

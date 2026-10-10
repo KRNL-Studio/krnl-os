@@ -52,7 +52,8 @@ export async function loadPreview(page, url) {
   page.on('requestfailed',failed);
   try {
    await page.goto(url);
-   await page.locator('h1, [role="dialog"]').first().waitFor({timeout:15000});
+   // A document page has no h1 (its title is the headless trail's input), so accept its editor too.
+   await page.locator('h1, [role="dialog"]').or(page.getByRole('textbox', { name: 'Document content' })).first().waitFor({timeout:15000});
    return;
   } catch(error) {
    if(!networkChanged || attempt) throw error;

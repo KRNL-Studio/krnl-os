@@ -40,7 +40,7 @@ export function Welcome() {
         <h1 className="font-display text-[1.75rem] leading-tight font-bold tracking-[-0.03em]">
           Welcome{me ? `, ${me.name.split(' ')[0]}` : ''}
         </h1>
-        <p className="mt-2 text-sm leading-relaxed text-muted-foreground">
+        <p className="mt-2 text-base leading-relaxed text-muted-foreground">
           A workspace is your team's room. Projects are rooms inside it. You can invite people and agents to either.
         </p>
         <form onSubmit={submit} className="mt-7 space-y-2.5">
@@ -54,7 +54,7 @@ export function Welcome() {
             aria-invalid={!!error}
           />
           {error && (
-            <p role="alert" className="text-sm text-destructive">
+            <p role="alert" className="text-base text-destructive">
               {error}
             </p>
           )}
@@ -70,7 +70,7 @@ export function Welcome() {
         </Button>
         <Link
           to="/connections"
-          className="mt-6 block text-center text-sm text-muted-foreground underline underline-offset-4"
+          className="mt-6 block text-center text-base text-muted-foreground underline underline-offset-4"
         >
           MCP connections
         </Link>

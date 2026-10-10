@@ -4,6 +4,7 @@ import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { access, assertCanAt, atLeast, fail, memberOf, permsAt, requireMember } from './lib/access';
 import { visibleFolder } from './folders';
+import { mintUploadUrl } from '../server/engine/runtime';
 
 const MAX_OP = 200_000; // one op's JSON; a pasted image is a hash, not bytes
 const MAX_BOARD = 900_000;
@@ -57,10 +58,11 @@ export const list = query({
     const ac = access(ctx, me);
     const perms = await ac.perms(projectId);
     if (!atLeast(perms.boards, 'view')) return null;
-    const rows = await ctx.db.query('boards').withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', workspaceId).eq('projectId', projectId)).take(500);
+    // Active boards only, selected by the index before the limit: archived boards must not use up the 500.
+    const rows = await ctx.db.query('boards').withIndex('by_workspaceId_and_projectId_and_archived', (q) => q.eq('workspaceId', workspaceId).eq('projectId', projectId).eq('archived', false)).take(500);
     const out = [];
     for (const b of rows) {
-      if (b.archived || !(await ac.open(b.folderId))) continue;
+      if (!(await ac.open(b.folderId))) continue;
       const who = await ctx.db.get('members', b.updatedBy);
       let cards = 0;
       let key = '';
@@ -122,7 +124,7 @@ export async function createBoard(
 }
 
 export const create = mutation({
-  args: { workspaceId: v.id('workspaces'), projectId: v.optional(v.id('projects')), folderId: v.optional(v.id('folders')), name: v.optional(v.string()) },
+  args: { workspaceId: v.id('workspaces'), projectId: v.optional(v.id('projects')), folderId: v.optional(v.id('folders')), name: v.optional(v.string()), board: v.optional(v.string()) },
   returns: v.id('boards'),
   handler: async (ctx, { workspaceId, ...a }) => {
     const me = await requireMember(ctx, workspaceId);
@@ -168,15 +170,40 @@ export const ops = query({
   },
 });
 
+/** Every operation type the canvas engine applies (its OPS table). Anything else would be
+ *  stored, then fail to replay for every viewer, so it is refused at the door. */
+const BOARD_OP_TYPES = new Set([
+  'setChrome', 'moveCards', 'moveCard', 'resizeCard', 'addComponent', 'removeComponent', 'placeComponent',
+  'moveComponent', 'patchComponent', 'createCard', 'deleteCard', 'createArrow', 'deleteArrow', 'setTheme',
+  'setBoard', 'noop',
+]);
+
+function checkOpJson(text: string) {
+  let parsed: unknown;
+  try { parsed = JSON.parse(text); } catch { fail('bad_request', 'That change is not valid JSON'); }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed) || !BOARD_OP_TYPES.has((parsed as { type?: unknown }).type as string)) {
+    fail('bad_request', 'That change is not a board operation');
+  }
+}
+
 export const appendOps = mutation({
   args: { boardId: v.id('boards'), ops: v.array(v.object({ hid: v.string(), label: v.string(), op: v.string(), inv: v.string() })) },
   returns: v.null(),
   handler: async (ctx, { boardId, ops }) => {
     const { me } = await editable(ctx, boardId);
     if (ops.length > 200) fail('bad_request', 'Too many ops at once');
+    // Checked before anything is written, so one bad entry rejects the whole batch.
     for (const o of ops) {
       if (o.op.length + o.inv.length > MAX_OP) fail('bad_request', 'That change is too large');
-      await ctx.db.insert('boardOps', { boardId, hid: o.hid.slice(0, 80), by: me._id, label: o.label.slice(0, 80), op: o.op, inv: o.inv });
+      checkOpJson(o.op);
+      checkOpJson(o.inv);
+    }
+    for (const o of ops) {
+      // A resend (a retry after a lost reply, or an outbox drained twice) must not apply an op twice.
+      const hid = o.hid.slice(0, 80);
+      const sent = await ctx.db.query('boardOps').withIndex('by_boardId_and_hid', (q) => q.eq('boardId', boardId).eq('hid', hid)).first();
+      if (sent) continue;
+      await ctx.db.insert('boardOps', { boardId, hid, by: me._id, label: o.label.slice(0, 80), op: o.op, inv: o.inv });
     }
     await ctx.db.patch('boards', boardId, { updatedAt: Date.now(), updatedBy: me._id });
     return null;
@@ -217,12 +244,13 @@ export const update = mutation({
 
 // ------------------------------------------------------------ media
 
+/** A one-use link to upload an image to this board. It is useless for any other board or member. */
 export const uploadUrl = mutation({
   args: { boardId: v.id('boards') },
   returns: v.string(),
   handler: async (ctx, { boardId }) => {
-    await editable(ctx, boardId);
-    return await ctx.storage.generateUploadUrl();
+    const { me } = await editable(ctx, boardId);
+    return await mintUploadUrl({ target: boardId, owner: me._id });
   },
 });
 
@@ -230,7 +258,7 @@ export const addMedia = mutation({
   args: { boardId: v.id('boards'), name: v.string(), storageId: v.id('_storage') },
   returns: v.union(v.string(), v.null()),
   handler: async (ctx, { boardId, name, storageId }) => {
-    await editable(ctx, boardId);
+    const { me } = await editable(ctx, boardId);
     const docClaim = await ctx.db.query('docMedia').withIndex('by_storageId', q => q.eq('storageId', storageId)).first();
     const boardClaim = await ctx.db.query('boardMedia').withIndex('by_storageId', q => q.eq('storageId', storageId)).first();
     if (docClaim || (boardClaim && (boardClaim.boardId !== boardId || boardClaim.name !== name))) fail('forbidden', 'This file belongs to another attachment');
@@ -240,6 +268,8 @@ export const addMedia = mutation({
       await ctx.storage.delete(storageId);
       fail('bad_request', 'That is not an image');
     }
+    const grant = (meta as { grant?: { target: string; owner: string } }).grant;
+    if (!grant || grant.target !== boardId || grant.owner !== me._id) fail('forbidden', 'This upload was not made for this board');
     const existing = await ctx.db.query('boardMedia').withIndex('by_boardId_and_name', (q) => q.eq('boardId', boardId).eq('name', name)).unique();
     if (existing && existing.storageId !== storageId) await ctx.storage.delete(storageId);
     else if (!existing && !boardClaim) await ctx.db.insert('boardMedia', { boardId, name, storageId });

@@ -25,6 +25,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Empty, PageHeader } from '@/shell/PageHeader';
+import { homeCrumb } from '@/shell/crumbs';
 import { useProject, useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription, SheetTrigger } from '@/components/ui/sheet';
@@ -165,21 +166,7 @@ function DocumentPage() {
 
   return (
     <div className="flex min-h-full flex-col">
-      <PageHeader
-        back={{ to: back, label: 'Back to docs' }}
-        crumbs={
-          <Link to={back} className="flex items-center gap-1.5 hover:text-foreground">
-            {entry && <span className="size-2.5 rounded-sm" style={{ background: entry.project.color }} aria-hidden />}
-            {entry?.project.name ?? w.workspace.name}
-          </Link>
-        }
-        title={
-          <>
-            <span className="hidden sm:inline">{doc.title}</span>
-            <span className="sm:hidden">Knowledge</span>
-          </>
-        }
-      >
+      <PageHeader headless trail={[homeCrumb(w, entry?.project._id), { label: 'Knowledge', to: back }]}>
         <span className="hidden text-xs text-muted-foreground sm:inline">
           Edited {formatDistanceToNowStrict(doc.updatedAt, { addSuffix: true })}
         </span>
@@ -310,7 +297,7 @@ function DocumentPage() {
           </button>
           {doc.reviewDueAt !== undefined && <span>Review {new Date(doc.reviewDueAt).toLocaleDateString()}</span>}
         </div>
-        <Suspense fallback={<p className="px-3 sm:px-[54px] text-sm text-muted-foreground">Opening…</p>}>
+        <Suspense fallback={<p className="px-3 sm:px-[54px] text-base text-muted-foreground">Opening…</p>}>
           <Editor
             key={`${doc._id}:${editorGeneration}`}
             docId={doc._id}
@@ -332,7 +319,7 @@ function DocumentPage() {
               Keep the document’s formatting, page links and details for import into Atlas.
             </DialogDescription>
           </DialogHeader>
-          <p className="text-sm text-muted-foreground">
+          <p className="text-base text-muted-foreground">
             Attachment links are included. Download the files separately from Details.
           </p>
           <DialogFooter>

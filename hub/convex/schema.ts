@@ -334,6 +334,7 @@ export default defineSchema({
     editedAt: v.optional(v.number()),
     replyCount: v.optional(v.number()),
     lastReplyAt: v.optional(v.number()),
+    voices: v.optional(v.array(v.id('members'))), // on a thread's root: everyone who has spoken in it (lib/threads.ts)
     createdAt: v.optional(v.number()), // when it was really said, for imported history
   })
     .index('by_workspaceId', ['workspaceId'])
@@ -544,6 +545,7 @@ export default defineSchema({
   })
     .index('by_workspaceId', ['workspaceId'])
     .index('by_workspaceId_and_projectId', ['workspaceId', 'projectId'])
+    .index('by_workspaceId_and_projectId_and_archived', ['workspaceId', 'projectId', 'archived'])
     .index('by_folderId', ['folderId']),
 
   boardOps: defineTable({
@@ -553,7 +555,9 @@ export default defineSchema({
     label: v.string(),
     op: v.string(), // JSON
     inv: v.string(), // JSON, the inverse, for undo
-  }).index('by_boardId', ['boardId']),
+  })
+    .index('by_boardId', ['boardId'])
+    .index('by_boardId_and_hid', ['boardId', 'hid']), // a resent op is recognised, not applied twice
 
   boardMedia: defineTable({
     boardId: v.id('boards'),

@@ -14,6 +14,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { TitleField } from '@/components/TitleField';
 import { Badge } from '@/components/ui/badge';
 import { Empty, PageHeader } from '@/shell/PageHeader';
+import { homeCrumb } from '@/shell/crumbs';
 import { Avatar } from '@/shell/Avatar';
 import { isAdmin, useProject, useWorkspace } from '@/shell/workspace';
 import { Markdown } from '@/chat/Markdown';
@@ -73,7 +74,7 @@ export function IssueDetail() {
   const canDelete = issue.creatorId === w.me._id || isAdmin(w);
 
   const properties = (<>
-          <dl className="grid grid-cols-[88px_1fr] items-center gap-y-2 text-sm">
+          <dl className="grid grid-cols-[88px_1fr] items-center gap-y-2 text-base">
             <dt className="text-muted-foreground">Status</dt>
             <dd><StatusPicker value={issue.status} disabled={!canEdit} onChange={(status) => void set({ status })} /></dd>
             <dt className="text-muted-foreground">Priority</dt>
@@ -93,7 +94,7 @@ export function IssueDetail() {
                 value={issue.dueDate ?? ''}
                 disabled={!canEdit}
                 onChange={(e) => void set({ dueDate: e.target.value || null })}
-                className="h-7 min-w-0 max-w-48 rounded-md border border-input bg-background px-2.5 text-sm hover:bg-muted"
+                className="h-7 min-w-0 max-w-48 rounded-md border border-input bg-background px-2.5 text-base hover:bg-muted"
                 aria-label="Due date"
               />
             </dd>
@@ -130,16 +131,7 @@ export function IssueDetail() {
 
   return (
     <div className="flex h-(--shell-h) flex-col">
-      <PageHeader
-        back={{ to: back, label: 'Back to issues' }}
-        crumbs={
-          <Link to={back} className="flex items-center gap-1.5 hover:text-foreground">
-            <span className="size-2.5 rounded-sm" style={{ background: entry.project.color }} aria-hidden />
-            {entry.project.name} · Issues
-          </Link>
-        }
-        title={data.key}
-      >
+      <PageHeader trail={[homeCrumb(w, entry.project._id), { label: 'Issues', to: back }, { label: data.key }]}>
         <Button data-mobile-only className="md:hidden" variant="ghost" size="sm" aria-label="Issue properties" aria-haspopup="dialog" onClick={() => setPropertiesOpen(true)}><SlidersHorizontal /> Details</Button>
         {atLeast(entry.perms.agents, 'edit') && (
           <Button variant="outline" size="sm" aria-label="Hand to an agent" aria-haspopup="dialog" onClick={() => setRunning(true)} disabled={!runAvailability?.some((a) => a.access.allowed)} title={runAvailability?.some((a) => a.access.allowed) ? 'Hand to an agent' : runAvailability?.[0]?.access.reason ?? 'Checking run access'}>
@@ -195,7 +187,7 @@ export function IssueDetail() {
                 </div>
               ) : issue.description ? (
                 <div className="group relative">
-                  <Markdown body={issue.description} className="text-[15px]" />
+                  <Markdown body={issue.description} className="text-md" />
                   {canEdit && (
                     <Button variant="ghost" size="xs" className="mt-2" onClick={() => { setDesc(issue.description ?? ''); setEditingDesc(true); }}>
                       <Pencil /> Edit description
@@ -203,36 +195,36 @@ export function IssueDetail() {
                   )}
                 </div>
               ) : canEdit ? (
-                <button type="button" onClick={() => { setDesc(''); setEditingDesc(true); }} className="text-sm text-muted-foreground hover:text-foreground">
+                <button type="button" onClick={() => { setDesc(''); setEditingDesc(true); }} className="text-base text-muted-foreground hover:text-foreground">
                   Add a description…
                 </button>
               ) : null}
             </div>
 
             <section className="mt-10" aria-label="Activity">
-              <h2 className="mb-3 text-sm font-semibold">Activity</h2>
+              <h2 className="mb-3 text-base font-semibold">Activity</h2>
               <ol className="space-y-3">
-                <li className="flex items-center gap-2 text-sm text-muted-foreground">
+                <li className="flex items-center gap-2 text-base text-muted-foreground">
                   <Avatar name={data.creator?.name ?? '?'} url={data.creator?.avatarUrl} agent={data.creator?.kind === 'agent'} size={18} />
                   <span><b className="font-medium text-foreground">{data.creator?.name}</b> created the issue · {formatDistanceToNowStrict(issue.createdAt ?? issue._creationTime, { addSuffix: true })}</span>
                 </li>
                 {data.activity.map(({ entry, author, names }) =>
                   entry.kind === 'change' ? (
-                    <li key={entry._id} className="flex items-center gap-2 text-sm text-muted-foreground">
+                    <li key={entry._id} className="flex items-center gap-2 text-base text-muted-foreground">
                       <Avatar name={author?.name ?? '?'} url={author?.avatarUrl} agent={author?.kind === 'agent'} size={18} />
                       <span><b className="font-medium text-foreground">{author?.name}</b> {entry.body} · {formatDistanceToNowStrict(entry._creationTime, { addSuffix: true })}</span>
                     </li>
                   ) : (
                     <li key={entry._id} className="rounded-xl bg-card p-3 shadow-raised">
-                      <div className="issue-activity-heading mb-1 flex items-center gap-2 text-sm">
+                      <div className="issue-activity-heading mb-1 flex items-center gap-2 text-base">
                         <Avatar name={author?.name ?? '?'} url={author?.avatarUrl} agent={author?.kind === 'agent'} size={20} />
                         <b className="font-medium">{author?.name}</b>
-                        {author?.kind === 'agent' && <Badge variant="secondary" className="h-4 px-1 text-[10px]">agent</Badge>}
+                        {author?.kind === 'agent' && <Badge className="h-4 px-1 text-2xs">agent</Badge>}
                         <time className="text-xs text-muted-foreground" title={format(entry._creationTime, 'PPpp')}>
                           {formatDistanceToNowStrict(entry._creationTime, { addSuffix: true })}
                         </time>
                       </div>
-                      <Markdown body={entry.body} names={names} className="text-sm" />
+                      <Markdown body={entry.body} names={names} className="text-base" />
                     </li>
                   ),
                 )}

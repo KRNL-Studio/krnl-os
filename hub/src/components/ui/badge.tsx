@@ -1,51 +1,114 @@
-import { mergeProps } from "@base-ui/react/merge-props"
-import { useRender } from "@base-ui/react/use-render"
-import { cva, type VariantProps } from "class-variance-authority"
-import { cn } from "@/lib/utils"
+import { cva, type VariantProps } from 'class-variance-authority';
+import { cn } from '@/lib/utils';
+
+/**
+ * The one pill for status and labels. `tone` picks the hue; `variant` picks the shape:
+ * `soft` is a tinted pill with a dot (status), `outline` a neutral bordered tag (step, kind, label).
+ * Status tones use the status palette; teal, orange and pink are for database select options only.
+ */
+export const BADGE_TONES = [
+  'neutral',
+  'accent',
+  'info',
+  'backlog',
+  'todo',
+  'progress',
+  'review',
+  'done',
+  'blocked',
+  'teal',
+  'orange',
+  'pink',
+] as const;
+export type BadgeTone = (typeof BADGE_TONES)[number];
 
 const badgeVariants = cva(
-  "group/badge inline-flex h-5 w-fit shrink-0 items-center justify-center gap-1 overflow-hidden rounded-4xl border border-transparent px-2 py-0.5 text-xs font-medium whitespace-nowrap transition-all focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 has-data-[icon=inline-end]:pr-1.5 has-data-[icon=inline-start]:pl-1.5 aria-invalid:border-destructive aria-invalid:ring-destructive/20 dark:aria-invalid:ring-destructive/40 [&>svg]:pointer-events-none [&>svg]:size-3!",
+  'inline-flex h-5 w-fit shrink-0 items-center gap-1.5 rounded-full px-2 text-xs leading-4 font-medium whitespace-nowrap select-none [&>svg]:size-3! [&>svg]:shrink-0',
   {
     variants: {
+      tone: {
+        neutral: '',
+        accent: '',
+        info: '',
+        backlog: '',
+        todo: '',
+        progress: '',
+        review: '',
+        done: '',
+        blocked: '',
+        teal: '',
+        orange: '',
+        pink: '',
+      },
       variant: {
-        default: "bg-primary text-primary-foreground [a]:hover:bg-primary/80",
-        secondary:
-          "bg-secondary text-secondary-foreground [a]:hover:bg-secondary/80",
-        destructive:
-          "bg-destructive/10 text-destructive focus-visible:ring-destructive/20 dark:bg-destructive/20 dark:focus-visible:ring-destructive/40 [a]:hover:bg-destructive/20",
-        outline:
-          "border-border text-foreground [a]:hover:bg-muted [a]:hover:text-muted-foreground",
-        ghost:
-          "hover:bg-muted hover:text-muted-foreground dark:hover:bg-muted/50",
-        link: "text-primary underline-offset-4 hover:underline",
+        soft: '',
+        outline: 'rounded-sm border bg-transparent px-1.5 font-normal',
       },
     },
+    compoundVariants: [
+      { variant: 'soft', tone: 'neutral', className: 'bg-ink-100 text-ink-700' },
+      { variant: 'soft', tone: 'accent', className: 'bg-accent text-accent-foreground' },
+      { variant: 'soft', tone: 'info', className: 'bg-info-bg text-info-fg' },
+      { variant: 'soft', tone: 'backlog', className: 'bg-status-backlog-bg text-status-backlog-fg' },
+      { variant: 'soft', tone: 'todo', className: 'bg-status-todo-bg text-status-todo-fg' },
+      { variant: 'soft', tone: 'progress', className: 'bg-status-progress-bg text-status-progress-fg' },
+      { variant: 'soft', tone: 'review', className: 'bg-status-review-bg text-status-review-fg' },
+      { variant: 'soft', tone: 'done', className: 'bg-status-done-bg text-status-done-fg' },
+      { variant: 'soft', tone: 'blocked', className: 'bg-status-blocked-bg text-status-blocked-fg' },
+      { variant: 'soft', tone: 'teal', className: 'bg-hue-teal-bg text-hue-teal-fg' },
+      { variant: 'soft', tone: 'orange', className: 'bg-hue-orange-bg text-hue-orange-fg' },
+      { variant: 'soft', tone: 'pink', className: 'bg-hue-pink-bg text-hue-pink-fg' },
+      { variant: 'outline', tone: 'neutral', className: 'border-ink-300 text-ink-700' },
+      { variant: 'outline', tone: 'accent', className: 'border-accent-500/30 text-accent-500' },
+      { variant: 'outline', tone: 'info', className: 'border-info-fg/30 text-info-fg' },
+      { variant: 'outline', tone: 'backlog', className: 'border-status-backlog-fg/30 text-status-backlog-fg' },
+      { variant: 'outline', tone: 'todo', className: 'border-status-todo-fg/30 text-status-todo-fg' },
+      { variant: 'outline', tone: 'progress', className: 'border-status-progress-fg/30 text-status-progress-fg' },
+      { variant: 'outline', tone: 'review', className: 'border-status-review-fg/30 text-status-review-fg' },
+      { variant: 'outline', tone: 'done', className: 'border-status-done-fg/30 text-status-done-fg' },
+      { variant: 'outline', tone: 'blocked', className: 'border-status-blocked-fg/30 text-status-blocked-fg' },
+      { variant: 'outline', tone: 'teal', className: 'border-hue-teal-fg/30 text-hue-teal-fg' },
+      { variant: 'outline', tone: 'orange', className: 'border-hue-orange-fg/30 text-hue-orange-fg' },
+      { variant: 'outline', tone: 'pink', className: 'border-hue-pink-fg/30 text-hue-pink-fg' },
+    ],
     defaultVariants: {
-      variant: "default",
+      tone: 'neutral',
+      variant: 'soft',
     },
-  }
-)
+  },
+);
+
+/** The dot that leads a soft pill; it takes the pill's text colour. */
+const dotTone: Partial<Record<BadgeTone, string>> = {
+  neutral: 'bg-ink-500',
+  accent: 'bg-accent-500',
+  info: 'bg-info-fg',
+  backlog: 'bg-status-backlog-fg',
+  todo: 'bg-status-todo-fg',
+  progress: 'bg-status-progress-fg',
+  review: 'bg-status-review-fg',
+  done: 'bg-status-done-fg',
+  blocked: 'bg-status-blocked-fg',
+  teal: 'bg-hue-teal-fg',
+  orange: 'bg-hue-orange-fg',
+  pink: 'bg-hue-pink-fg',
+};
 
 function Badge({
   className,
-  variant = "default",
-  render,
+  tone = 'neutral',
+  variant = 'soft',
+  dot,
+  children,
   ...props
-}: useRender.ComponentProps<"span"> & VariantProps<typeof badgeVariants>) {
-  return useRender({
-    defaultTagName: "span",
-    props: mergeProps<"span">(
-      {
-        className: cn(badgeVariants({ variant }), className),
-      },
-      props
-    ),
-    render,
-    state: {
-      slot: "badge",
-      variant,
-    },
-  })
+}: React.ComponentProps<'span'> & VariantProps<typeof badgeVariants> & { dot?: boolean }) {
+  const showDot = dot ?? (variant === 'soft' && tone !== 'neutral' && tone !== 'accent');
+  return (
+    <span data-slot="badge" data-tone={tone} data-variant={variant} className={cn(badgeVariants({ tone, variant }), className)} {...props}>
+      {showDot && <span className={cn('size-1.5 shrink-0 rounded-full', dotTone[tone ?? 'neutral'])} aria-hidden />}
+      {children}
+    </span>
+  );
 }
 
-export { Badge, badgeVariants }
+export { Badge, badgeVariants };

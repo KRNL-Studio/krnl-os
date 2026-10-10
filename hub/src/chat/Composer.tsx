@@ -1,4 +1,4 @@
-import { forwardRef, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
+import { forwardRef, useEffect, useId, useImperativeHandle, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from 'convex/react';
 import { ArrowUp, Check, CircleHelp } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
@@ -7,6 +7,7 @@ import { Avatar } from '@/shell/Avatar';
 import { useWorkspace } from '@/shell/workspace';
 import { cn } from '@/lib/utils';
 import { useRunAvailability } from '@/agents/useRunAvailability';
+import { encodeMentions, shiftMentions, type Mention } from './mentionText';
 
 export type ComposerHandle = { focus: () => void; setText: (s: string) => void };
 
@@ -19,25 +20,8 @@ export function useMentionables(): Candidate[] {
   return useMemo(() => rows ?? [], [rows]);
 }
 
-/** Turn the @Name text people typed back into `<@id>` tokens for the names they picked. */
-export function encodeMentions(text: string, picked: Map<string, string>) {
-  let out = text;
-  // Longest names first, so "@Rohit Goyal" wins over "@Rohit".
-  for (const [name, id] of [...picked].sort((a, b) => b[0].length - a[0].length)) {
-    out = out.split('@' + name).join(`<@${id}>`);
-  }
-  return out;
-}
-
-export function decodeMentions(body: string, names: Record<string, string>) {
-  const picked = new Map<string, string>();
-  const text = body.replace(/<@([a-z0-9]{10,64})>/g, (_, id: string) => {
-    const n = names[id] ?? 'someone';
-    picked.set(n, id);
-    return '@' + n;
-  });
-  return { text, picked };
-}
+/** A send that failed while the box already holds another draft: kept aside, not merged into it. */
+type Unsent = { text: string; question: boolean; mentions: Mention[] };
 
 export const Composer = forwardRef<
   ComposerHandle,
@@ -47,7 +31,7 @@ export const Composer = forwardRef<
     disabled?: boolean;
     onArrowUpEmpty?: () => void;
     allowQuestion?: boolean;
-    initial?: { text: string; picked: Map<string, string> };
+    initial?: { text: string; mentions: Mention[] };
     onCancel?: () => void;
     compact?: boolean;
   }
@@ -58,8 +42,14 @@ export const Composer = forwardRef<
   const [question, setQuestion] = useState(false);
   const [query, setQuery] = useState<{ start: number; q: string } | null>(null);
   const [active, setActive] = useState(0);
-  const picked = useRef(new Map<string, string>(initial?.picked ?? []));
+  const [unsent, setUnsent] = useState<Unsent[]>([]);
+  const mentions = useRef<Mention[]>(initial?.mentions ?? []);
   const area = useRef<HTMLTextAreaElement>(null);
+  // The text as last rendered, for a send that fails after the box has been reused.
+  const latest = useRef(text);
+  useEffect(() => {
+    latest.current = text;
+  });
 
   useLayoutEffect(() => {
     const el = area.current;
@@ -75,7 +65,10 @@ export const Composer = forwardRef<
 
   useImperativeHandle(ref, () => ({
     focus: () => area.current?.focus(),
-    setText: (s: string) => setText(s),
+    setText: (s: string) => {
+      mentions.current = [];
+      setText(s);
+    },
   }));
 
   const matches = useMemo(() => {
@@ -86,6 +79,7 @@ export const Composer = forwardRef<
 
   const onChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const value = e.target.value;
+    mentions.current = shiftMentions(mentions.current, text, value);
     setText(value);
     const caret = e.target.selectionStart;
     const before = value.slice(0, caret);
@@ -100,32 +94,39 @@ export const Composer = forwardRef<
     if (!query) return;
     const caret = area.current?.selectionStart ?? text.length;
     const next = text.slice(0, query.start) + '@' + c.name + ' ' + text.slice(caret);
-    picked.current.set(c.name, c.id);
+    const start = query.start;
+    mentions.current = [...shiftMentions(mentions.current, text, next), { id: c.id, name: c.name, start, end: start + c.name.length + 1 }];
     setText(next);
     setQuery(null);
     requestAnimationFrame(() => {
-      const pos = query.start + c.name.length + 2;
+      const pos = start + c.name.length + 2;
       area.current?.focus();
       area.current?.setSelectionRange(pos, pos);
     });
   };
 
   const send = async () => {
-    const body = encodeMentions(text.trim(), picked.current);
+    const body = encodeMentions(text, mentions.current).trim();
     if (!body) return;
     // Clear at once so the next message can be typed; put it back if sending fails.
-    const kept = { text, question, picked: new Map(picked.current) };
+    const sent: Unsent = { text, question, mentions: mentions.current };
     setText('');
     setQuestion(false);
-    picked.current.clear();
+    mentions.current = [];
     if (area.current) area.current.style.height = 'auto';
     try {
-      await onSend(body, { needsReply: question });
+      await onSend(body, { needsReply: sent.question });
     } catch {
-      setText((now) => (now ? now : kept.text));
-      setQuestion(kept.question);
-      kept.picked.forEach((id, name) => picked.current.set(name, id));
+      if (!latest.current.trim()) restore(sent);
+      else setUnsent((list) => [...list, sent]);
     }
+  };
+
+  /** Put a failed send back in the box. */
+  const restore = (s: Unsent) => {
+    setText(s.text);
+    setQuestion(s.question);
+    mentions.current = s.mentions;
   };
 
   const onKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
@@ -160,7 +161,7 @@ export const Composer = forwardRef<
               onPointerDown={(e) => { e.preventDefault(); pick(c); }}
               tabIndex={0}
               onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(c); } }}
-              className={cn('flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-sm', i === active && 'bg-muted')}
+              className={cn('flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-base', i === active && 'bg-muted')}
             >
               <Avatar name={c.name} url={c.avatarUrl} agent={c.kind === 'agent'} size={20} />
               <span className="min-w-0 flex-1"><span className="block truncate">{c.name}</span>
@@ -169,6 +170,31 @@ export const Composer = forwardRef<
               {c.kind === 'agent' && !reason && <span className="ml-auto text-xs text-muted-foreground">agent</span>}
             </li>
           ); })}
+        </ul>
+      )}
+      {unsent.length > 0 && (
+        <ul aria-label="Messages not sent" className="mx-2 mt-2 space-y-1">
+          {unsent.map((s, i) => (
+            <li key={i} className="flex items-center gap-2 rounded-md bg-amber-500/10 px-2 py-1 text-xs">
+              <span className="min-w-0 flex-1 truncate">Not sent: {s.text}</span>
+              <Button
+                type="button"
+                size="xs"
+                variant="ghost"
+                disabled={!!text.trim()}
+                title={text.trim() ? 'Clear the box to restore this message' : undefined}
+                onClick={() => {
+                  restore(s);
+                  setUnsent((list) => list.filter((_, j) => j !== i));
+                }}
+              >
+                Restore
+              </Button>
+              <Button type="button" size="xs" variant="ghost" onClick={() => setUnsent((list) => list.filter((_, j) => j !== i))}>
+                Discard
+              </Button>
+            </li>
+          ))}
         </ul>
       )}
       <textarea
@@ -182,7 +208,7 @@ export const Composer = forwardRef<
         aria-label={placeholder}
         aria-autocomplete="list"
         aria-controls={query ? listId : undefined}
-        className={cn('block max-h-60 w-full resize-none bg-transparent px-3 pt-2.5 pb-1 text-sm outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed', !onCancel && 'max-md:min-h-11 max-md:min-w-0 max-md:flex-1 max-md:px-2 max-md:py-[11px] max-md:leading-[22px]')}
+        className={cn('block max-h-60 w-full resize-none bg-transparent px-3 pt-2.5 pb-1 text-base outline-none placeholder:text-muted-foreground disabled:cursor-not-allowed', !onCancel && 'max-md:min-h-11 max-md:min-w-0 max-md:flex-1 max-md:px-2 max-md:py-[11px] max-md:leading-[22px]')}
       />
       <div className={cn('flex items-center gap-1 px-2 pb-1.5', !onCancel && 'max-md:contents')}>
         {allowQuestion && (

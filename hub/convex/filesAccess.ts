@@ -4,13 +4,14 @@ import { v } from 'convex/values';
 import { internalQuery, mutation, query } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
-import { access, atLeast, fail, memberOf } from './lib/access';
+import { access, atLeast, fail, memberOf, REVOKED_CONNECTION } from './lib/access';
 import { readAgentMember } from './agentApi';
-import { principalFor } from './mcpOAuth';
+import { agentGrantLive, principalFor } from './mcpOAuth';
 
 type Ctx = MutationCtx | QueryCtx;
-export type FileCredential = { tokenHash: string; agent: string; mcp?: boolean };
-const credentialV = v.object({ tokenHash: v.string(), agent: v.string(), mcp: v.optional(v.boolean()) });
+// grant: an agent's OAuth connection, when it came from one. Its key alone is not enough once the connection is revoked.
+export type FileCredential = { tokenHash: string; agent: string; mcp?: boolean; grant?: string };
+const credentialV = v.object({ tokenHash: v.string(), agent: v.string(), mcp: v.optional(v.boolean()), grant: v.optional(v.string()) });
 const metadataV = v.object({ storageId: v.id('_storage'), url: v.string(), name: v.string(), size: v.number(), contentType: v.string() });
 
 export async function fileMember(ctx: Ctx, workspaceId: Id<'workspaces'>, credential?: FileCredential, edit = false): Promise<Doc<'members'>> {
@@ -20,6 +21,7 @@ export async function fileMember(ctx: Ctx, workspaceId: Id<'workspaces'>, creden
     if (!p || (edit && p.scope !== 'write')) fail('forbidden', 'This connection cannot access that file');
     me = p.member;
   } else if (credential) {
+    if (credential.grant !== undefined && !(await agentGrantLive(ctx, credential.grant, credential.tokenHash))) fail('forbidden', REVOKED_CONNECTION);
     me = await readAgentMember(ctx, credential.tokenHash, credential.agent);
   } else {
     me = await memberOf(ctx, workspaceId);

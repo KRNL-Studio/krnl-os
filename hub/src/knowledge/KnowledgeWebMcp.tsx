@@ -144,12 +144,12 @@ function WorkspaceTools({ workspaceId }: { workspaceId: Id<'workspaces'> }) {
                 <TabsTrigger value="proposed">Proposed</TabsTrigger>
               </TabsList>
               <TabsContent value="current" className="min-h-0 overflow-auto">
-                <pre className="whitespace-pre-wrap break-words py-2 font-sans text-sm leading-6">
+                <pre className="whitespace-pre-wrap break-words py-2 font-sans text-base leading-6">
                   {proposal.before}
                 </pre>
               </TabsContent>
               <TabsContent value="proposed" className="min-h-0 overflow-auto">
-                <pre className="whitespace-pre-wrap break-words py-2 font-sans text-sm leading-6">
+                <pre className="whitespace-pre-wrap break-words py-2 font-sans text-base leading-6">
                   {proposal.markdown}
                 </pre>
               </TabsContent>
@@ -157,25 +157,25 @@ function WorkspaceTools({ workspaceId }: { workspaceId: Id<'workspaces'> }) {
           ) : (
             <div className="grid min-h-0 flex-1 gap-4 overflow-auto sm:grid-cols-2">
               <section aria-labelledby="proposal-current">
-                <h3 id="proposal-current" className="mb-2 text-sm font-medium">
+                <h3 id="proposal-current" className="mb-2 text-base font-medium">
                   Current text (revision {proposal.revision})
                 </h3>
-                <pre className="max-h-[50vh] overflow-auto whitespace-pre-wrap break-words border-t pt-3 font-sans text-sm leading-6">
+                <pre className="max-h-[50vh] overflow-auto whitespace-pre-wrap break-words border-t pt-3 font-sans text-base leading-6">
                   {proposal.before}
                 </pre>
               </section>
               <section aria-labelledby="proposal-replacement">
-                <h3 id="proposal-replacement" className="mb-2 text-sm font-medium">
+                <h3 id="proposal-replacement" className="mb-2 text-base font-medium">
                   Proposed replacement
                 </h3>
-                <pre className="max-h-[50vh] overflow-auto whitespace-pre-wrap break-words border-t pt-3 font-sans text-sm leading-6">
+                <pre className="max-h-[50vh] overflow-auto whitespace-pre-wrap break-words border-t pt-3 font-sans text-base leading-6">
                   {proposal.markdown}
                 </pre>
               </section>
             </div>
           ))}
         {error && (
-          <p role="alert" className="text-sm text-destructive">
+          <p role="alert" className="text-base text-destructive">
             {error}
           </p>
         )}

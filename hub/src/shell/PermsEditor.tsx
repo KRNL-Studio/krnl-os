@@ -10,7 +10,7 @@ export function PermsEditor({ value, onChange, idPrefix }: { value: Perms; onCha
   return (
     <div className="space-y-3">
       <div className="flex items-center justify-between gap-3">
-        <label htmlFor={`${idPrefix}-preset`} className="text-sm font-medium">Access</label>
+        <label htmlFor={`${idPrefix}-preset`} className="text-base font-medium">Access</label>
         <NativeSelect
           id={`${idPrefix}-preset`}
           className="w-48"
@@ -23,7 +23,7 @@ export function PermsEditor({ value, onChange, idPrefix }: { value: Perms; onCha
         />
       </div>
       <p className="text-xs text-muted-foreground">{PRESETS.find((p) => p.key === preset)?.hint ?? 'Set per feature below'}</p>
-      <details className="rounded-md border px-3 py-2 text-sm">
+      <details className="rounded-md border px-3 py-2 text-base">
         <summary className="cursor-pointer select-none text-muted-foreground">Per feature</summary>
         <div className="mt-3 grid grid-cols-[1fr_auto] items-center gap-2">
           {(Object.keys(FEATURE_LABELS) as (keyof Perms)[]).map((f) => (

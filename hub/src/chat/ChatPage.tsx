@@ -11,6 +11,7 @@ import { Dialog, DialogContent, DialogFooter, DialogHeader, DialogTitle, DialogD
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { PageHeader } from '@/shell/PageHeader';
+import { homeCrumb } from '@/shell/crumbs';
 import { Avatar } from '@/shell/Avatar';
 import { useCan, useProject, useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
@@ -70,8 +71,11 @@ export function ProjectChat() {
   return (
     <div className="flex h-(--shell-h) flex-col">
       <PageHeader
-        crumbs={<span className="flex items-center gap-1.5"><span className="size-2.5 rounded-sm" style={{ background: entry.project.color }} aria-hidden />{entry.project.name}</span>}
-        title={<ChannelTitle channels={channels} current={channel._id} base={`/w/${w.workspace._id}/p/${projectId}/chat`} projectId={projectId as Id<'projects'>} context={entry.project.name} />}
+        trail={[
+          homeCrumb(w, entry.project._id),
+          { label: 'Chat', to: `/w/${w.workspace._id}/p/${projectId}/chat` },
+          { label: <ChannelTitle channels={channels} current={channel._id} base={`/w/${w.workspace._id}/p/${projectId}/chat`} projectId={projectId as Id<'projects'>} context={entry.project.name} /> },
+        ]}
       >
         <Online />
       </PageHeader>
@@ -118,7 +122,7 @@ function ChannelTitle({ channels, current, base, projectId, context }: { channel
       >
         <span className="flex min-w-0 flex-col leading-tight">
           <span className="flex min-w-0 items-center gap-1"><Hash className="size-4 shrink-0" aria-hidden /><span className="truncate">{channel?.name}</span></span>
-          {context && <span className="truncate pl-5 text-[11px] font-normal text-muted-foreground">{context}</span>}
+          {context && <span className="truncate pl-5 text-2xs font-normal text-muted-foreground">{context}</span>}
         </span>
         <ChevronDown className="size-4 shrink-0 text-muted-foreground" aria-hidden />
       </button>
@@ -137,7 +141,7 @@ function ChannelTitle({ channels, current, base, projectId, context }: { channel
                   to={`${base}/${c._id}`}
                   onClick={() => setOpen(false)}
                   aria-current={c._id === current ? 'page' : undefined}
-                  className={cn('flex min-h-12 items-center gap-3 rounded-xl px-2.5 text-[15px] active:bg-muted', c._id === current && 'bg-muted font-medium')}
+                  className={cn('flex min-h-12 items-center gap-3 rounded-xl px-2.5 text-md active:bg-muted', c._id === current && 'bg-muted font-medium')}
                 >
                   <Hash className="size-[18px] shrink-0 text-room-chat" aria-hidden />
                   <span className="flex min-w-0 flex-1 flex-col leading-tight">
@@ -149,9 +153,9 @@ function ChannelTitle({ channels, current, base, projectId, context }: { channel
               ))}
             </nav>
             {projectId && canFile && channel && channel.name !== 'general' && tree.folders.length > 0 && (
-              <div className="-mx-2 flex min-h-12 items-center gap-3 px-2.5 text-[15px] text-muted-foreground">
+              <div className="-mx-2 flex min-h-12 items-center gap-3 px-2.5 text-md text-muted-foreground">
                 <span className="shrink-0">#{channel.name} is in</span>
-                <FolderPicker projectId={projectId} value={channel.folderId} onChange={(to) => void fileItem('channel', channel._id, to)} className="min-w-0 text-[15px]" />
+                <FolderPicker projectId={projectId} value={channel.folderId} onChange={(to) => void fileItem('channel', channel._id, to)} className="min-w-0 text-md" />
               </div>
             )}
             {canAdd && (
@@ -161,7 +165,7 @@ function ChannelTitle({ channels, current, base, projectId, context }: { channel
                   type="button"
                   aria-haspopup="dialog"
                   onClick={() => { setOpen(false); setAdding(true); }}
-                  className="-mx-2 flex min-h-12 items-center gap-3 rounded-xl px-2.5 text-[15px] text-muted-foreground active:bg-muted"
+                  className="-mx-2 flex min-h-12 items-center gap-3 rounded-xl px-2.5 text-md text-muted-foreground active:bg-muted"
                 >
                   <Plus className="size-[18px] shrink-0" aria-hidden /> New channel
                 </button>
@@ -209,7 +213,7 @@ function ChannelTabs({
             key={c._id}
             {...(projectId ? dragProps({ kind: 'channel', id: c._id, projectId }, canFile && c.name !== 'general') : {})}
             to={`${base}/${c._id}`}
-            className={cn('flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-sm hover:bg-muted', c._id === current ? 'bg-muted font-medium' : 'text-muted-foreground')}
+            className={cn('flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-base hover:bg-muted', c._id === current ? 'bg-muted font-medium' : 'text-muted-foreground')}
             aria-current={c._id === current ? 'page' : undefined}
           >
             <Hash className="size-3.5" aria-hidden />

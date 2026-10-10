@@ -3,6 +3,7 @@ import { internalAction } from './_generated/server';
 import { internal } from './_generated/api';
 import { READ_ACTIONS, databasePageWrite } from './agentApi';
 import { limiter } from './agentLimits';
+import { REVOKED_CONNECTION } from './lib/access';
 
 export const AGENT_STATUS: Record<string, number> = {
   bad_request: 400,
@@ -32,19 +33,23 @@ const limited = (retryAfter: number | undefined, reads: boolean): Reply => {
  * through here, so every agent gets the same rules and the same per-key limits.
  */
 export const dispatch = internalAction({
-  args: { tokenHash: v.string(), agent: v.string(), action: v.string(), args: v.any() },
+  args: { tokenHash: v.string(), agent: v.string(), action: v.string(), args: v.any(), grantTokenHash: v.optional(v.string()) },
   returns: v.any(),
-  handler: async (ctx, { tokenHash, agent, action, args }): Promise<Reply> => {
+  handler: async (ctx, { tokenHash, agent, action, args, grantTokenHash }): Promise<Reply> => {
     try {
+      // An agent acting through an OAuth connection: the connection must still be live for every call.
+      if (grantTokenHash !== undefined && !(await ctx.runQuery(internal.mcpOAuth.agentGrant, { grantTokenHash, keyTokenHash: tokenHash }))) {
+        return { error: { code: 'forbidden', message: REVOKED_CONNECTION }, status: 403 };
+      }
       if (action === 'db_import_sheet') {
         const { ok, retryAfter } = await limiter.limit(ctx, 'agentWrite', { key: tokenHash });
         if (!ok) return limited(retryAfter, false);
-        return { result: await ctx.runAction(internal.databaseSheets.call, { tokenHash, agent, args: args ?? {} }) };
+        return { result: await ctx.runAction(internal.databaseSheets.call, { tokenHash, agent, args: args ?? {}, ...(grantTokenHash !== undefined ? { grantTokenHash } : {}) }) };
       }
       if (RICH.includes(action)) {
         const { ok, retryAfter } = await limiter.limit(ctx, ['doc_read', 'knowledge_export'].includes(action) ? 'agentRead' : 'agentWrite', { key: tokenHash });
         if (!ok) return limited(retryAfter, false);
-        return { result: await ctx.runAction(internal.knowledgeTransport.call, { tokenHash, agent, action, args: args ?? {} }) };
+        return { result: await ctx.runAction(internal.knowledgeTransport.call, { tokenHash, agent, action, args: args ?? {}, ...(grantTokenHash !== undefined ? { grantTokenHash } : {}) }) };
       }
       const call = { tokenHash, agent, action, args: args ?? {} };
       if (READ_ACTIONS.has(action) && !databasePageWrite(action, args)) {

@@ -8,6 +8,8 @@ import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
 import { PageHeader } from '@/shell/PageHeader';
+import { homeCrumb } from '@/shell/crumbs';
+import { useWorkspace } from '@/shell/workspace';
 import { Markdown } from '@/chat/Markdown';
 import { DocumentAttachments } from '@/knowledge/DocumentAttachments';
 import { RevisionHistory } from '@/knowledge/DocumentDetails';
@@ -73,13 +75,15 @@ export function RowContent({
   }, [ensure, databaseId, rowId, rowExists, pageId]);
   const members = useQuery(api.members.list, { workspaceId: database.workspaceId });
   const names = (members ?? []).map((m) => ({ id: m.member._id, name: m.member.name }));
-  const base = `/w/${database.workspaceId}${database.projectId ? `/p/${database.projectId}` : ''}/databases/${databaseId}`;
-  if (row === undefined) return <p className="p-5 text-sm text-muted-foreground">Opening row…</p>;
+  const w = useWorkspace();
+  const place = `/w/${database.workspaceId}${database.projectId ? `/p/${database.projectId}` : ''}`;
+  const base = `${place}/databases/${databaseId}`;
+  if (row === undefined) return <p className="p-5 text-base text-muted-foreground">Opening row…</p>;
   if (!row)
     return (
       <div className="p-5 space-y-3">
         <p>Row unavailable</p>
-        <Link to={base} className="text-primary text-sm">
+        <Link to={base} className="text-primary text-base">
           Back to {database.name}
         </Link>
       </div>
@@ -90,7 +94,7 @@ export function RowContent({
   };
   const propertyRow = (p: typeof title) => (
     <div key={p.id} className="flex items-center gap-3 min-h-11">
-      <span className="w-28 shrink-0 text-sm text-muted-foreground" title={p.name}>
+      <span className="w-28 shrink-0 text-base text-muted-foreground" title={p.name}>
         {p.name}
       </span>
       <div className="db-property-value flex-1 min-w-0 relative p-2 rounded">
@@ -130,7 +134,16 @@ export function RowContent({
     <div className="min-w-0">
       <PageHeader
         title={displayValue(row.values[title.id]) || 'Untitled'}
-        back={side ? undefined : { to: base, label: database.name }}
+        trail={
+          side
+            ? undefined
+            : [
+                homeCrumb(w, database.projectId),
+                { label: 'Knowledge', to: `${place}/docs` },
+                { label: database.name, to: base },
+                { label: displayValue(row.values[title.id]) || 'Untitled' },
+              ]
+        }
       >
         {side && (
           <Button size="sm" variant="ghost" render={<Link to={`${base}/rows/${rowId}`} />}>
@@ -171,14 +184,14 @@ export function RowContent({
             )
             .map(propertyRow)}
           <details className="db-system-properties">
-            <summary className="cursor-pointer py-2 text-sm text-muted-foreground">Show more</summary>
+            <summary className="cursor-pointer py-2 text-base text-muted-foreground">Show more</summary>
             {database.properties
               .filter((p) => ['created_time', 'created_by', 'edited_time', 'edited_by', 'unique_id'].includes(p.type))
               .map(propertyRow)}
           </details>
         </div>
         {notice && (
-          <p role="alert" className="text-sm text-destructive">
+          <p role="alert" className="text-base text-destructive">
             {notice}
           </p>
         )}
@@ -198,7 +211,7 @@ export function RowContent({
       </div>
       <div className="db-row-notes mx-auto w-full max-w-5xl">
         {pageId ? (
-          <Suspense fallback={<p className="p-5 text-sm text-muted-foreground">Opening editor…</p>}>
+          <Suspense fallback={<p className="p-5 text-base text-muted-foreground">Opening editor…</p>}>
             <Editor
               key={`${pageId}:${generation}`}
               docId={pageId}
@@ -207,7 +220,7 @@ export function RowContent({
             />
           </Suspense>
         ) : (
-          <p className="p-5 text-sm text-muted-foreground">Preparing notes…</p>
+          <p className="p-5 text-base text-muted-foreground">Preparing notes…</p>
         )}
       </div>
       <div className="mx-auto w-full max-w-5xl p-5" id={`attachments-${rowId}`}>
@@ -224,7 +237,7 @@ function CellHistory({ data, rowId }: { data: RowData; rowId: Id<'databaseRows'>
   const undo = useMutation(api.databases.undo);
   return (
     <section className="border rounded-lg p-3 space-y-3" aria-label="Cell history">
-      <h3 className="font-medium text-sm">Cell history</h3>
+      <h3 className="font-medium text-base">Cell history</h3>
       {records?.page.map(
         (c: {
           _id: string;
@@ -328,7 +341,7 @@ function Comments({ data, rowId }: { data: RowData; rowId: Id<'databaseRows'> })
   const [busy, setBusy] = useState(false);
   return (
     <section className="mt-6 space-y-3" aria-label="Row comments">
-      <h3 className="font-medium text-sm">Comments</h3>
+      <h3 className="font-medium text-base">Comments</h3>
       {data.canComment && (
         <form
           className="space-y-2"
@@ -349,7 +362,7 @@ function Comments({ data, rowId }: { data: RowData; rowId: Id<'databaseRows'> })
           <textarea
             aria-label="Write a comment"
             placeholder="Write a comment…"
-            className="w-full rounded border bg-background p-2 text-sm"
+            className="w-full rounded border bg-background p-2 text-base"
             maxLength={10000}
             value={body}
             onChange={(e) => setBody(e.target.value)}
@@ -367,7 +380,7 @@ function Comments({ data, rowId }: { data: RowData; rowId: Id<'databaseRows'> })
           _creationTime: number;
           canRemove: boolean;
         }) => (
-          <article className="border-t pt-3 text-sm" key={c._id}>
+          <article className="border-t pt-3 text-base" key={c._id}>
             <p className="text-xs text-muted-foreground mb-1">
               {c.author} · {new Date(c._creationTime).toLocaleString()}
             </p>

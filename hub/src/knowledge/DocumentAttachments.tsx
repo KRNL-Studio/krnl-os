@@ -45,7 +45,7 @@ export function DocumentAttachments({ docId, canEdit }: { docId: Id<'docs'>; can
   }, [backend, docId, files]);
   return (
     <details className="mt-3 border-t pt-3">
-      <summary className="cursor-pointer text-sm">
+      <summary className="cursor-pointer text-base">
         Attachments{currentFiles?.length ? ` (${currentFiles.length})` : ''}
       </summary>
       <div className="mt-2">
@@ -56,7 +56,7 @@ export function DocumentAttachments({ docId, canEdit }: { docId: Id<'docs'>; can
             {currentFiles.map((file) => (
               <li key={file.storageId} className="flex min-w-0 flex-wrap items-center gap-2 py-2">
                 <span className="min-w-0 flex-1">
-                  <span className="block break-words text-sm">{file.name}</span>
+                  <span className="block break-words text-base">{file.name}</span>
                   <span className="text-xs text-muted-foreground">
                     {file.size < 1024 * 1024
                       ? `${Math.ceil(file.size / 1024)} KB`
@@ -147,7 +147,7 @@ export function DocumentAttachments({ docId, canEdit }: { docId: Id<'docs'>; can
           </div>
         )}
         {notice && (
-          <p role="alert" className="mt-2 text-sm text-destructive">
+          <p role="alert" className="mt-2 text-base text-destructive">
             {notice}
           </p>
         )}

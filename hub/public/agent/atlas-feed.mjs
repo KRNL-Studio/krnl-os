@@ -19,6 +19,31 @@ import os from 'node:os';
 import path from 'node:path';
 import { live } from './atlas-live.mjs';
 
+/** The last `count` non-empty lines of a file, read backwards from its end a piece at a time. A feed file
+ *  grows without limit, so it is never read whole at startup. */
+function tailLines(file, count) {
+  const fd = fs.openSync(file, 'r');
+  try {
+    const piece = 64 * 1024;
+    let pos = fs.fstatSync(fd).size;
+    let text = '';
+    let lines = [];
+    while (pos > 0 && lines.length <= count) {
+      const len = Math.min(piece, pos);
+      pos -= len;
+      const buf = Buffer.alloc(len);
+      fs.readSync(fd, buf, 0, len, pos);
+      text = buf.toString('utf8') + text;
+      lines = text.split('\n');
+    }
+    // Unless the read reached the start of the file, its first line may be cut short.
+    if (pos > 0) lines.shift();
+    return lines.filter((l) => l.trim()).slice(-count);
+  } finally {
+    fs.closeSync(fd);
+  }
+}
+
 const kit = await import('./atlas-kit.mjs').catch(() => null);
 if (kit?.selfUpdating()) kit.exitWhenKitChanges(kit.RESTART_CODE);
 
@@ -78,7 +103,7 @@ async function api(action, args) {
 let since = Date.now();
 const seen = new Set();
 try {
-  const tail = fs.readFileSync(file, 'utf8').trimEnd().split('\n').slice(-200).map((l) => JSON.parse(l));
+  const tail = tailLines(file, 200).map((l) => JSON.parse(l));
   for (const m of tail) seen.add(m.id);
   const last = Math.max(...tail.map((m) => Date.parse(m.at) || 0));
   if (last > 0) since = last;

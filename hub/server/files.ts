@@ -3,7 +3,7 @@ import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from
 import type { Sql } from 'postgres';
 import type { Id } from '../convex/_generated/dataModel';
 import { attachmentName, attachFile, uploadTarget } from '../convex/filesAccess';
-import { newRoot, recordUpload, runQuery, runStorageMutation, type Storage, type StorageContext } from './engine/runtime';
+import { newRoot, recordUpload, runQuery, runStorageMutation, type Storage, type StorageContext, type UploadGrant } from './engine/runtime';
 
 const SMALL_MAX_BYTES = 4 * 1024 * 1024;
 export const ATTACHMENT_CHUNK_BYTES = 1024 * 1024;
@@ -30,7 +30,7 @@ function minimalContext(context?: StorageContext): StorageContext {
   const identity = context?.identity;
   return {
     identity: identity ? { issuer: identity.issuer, subject: identity.subject, tokenIdentifier: identity.tokenIdentifier } : null,
-    ...(context?.credential ? { credential: { tokenHash: context.credential.tokenHash, agent: context.credential.agent, ...(context.credential.mcp ? { mcp: true } : {}) } } : {}),
+    ...(context?.credential ? { credential: { tokenHash: context.credential.tokenHash, agent: context.credential.agent, ...(context.credential.mcp ? { mcp: true } : {}), ...(context.credential.grant ? { grant: context.credential.grant } : {}) } } : {}),
   };
 }
 function callerRoot(context: StorageContext) {
@@ -39,9 +39,14 @@ function callerRoot(context: StorageContext) {
 
 export function fileStorage(sql: Sql<Record<string, never>>, schema: string, secret: string): Storage {
   return {
-    async uploadUrl() {
+    async uploadUrl(grant?: UploadGrant) {
       const exp = String(Date.now() + UPLOAD_TTL_MS);
-      return `${publicOrigin()}/api/storage/upload?exp=${exp}&sig=${sign(secret, 'upload', exp)}`;
+      if (!grant) return `${publicOrigin()}/api/storage/upload?exp=${exp}&sig=${sign(secret, 'upload', exp)}`;
+      // Bound to its target and owner, and good for one upload (see handleUpload).
+      const nonce = randomBytes(24).toString('base64url');
+      const sig = sign(secret, 'upload', uploadPayload(exp, nonce, grant));
+      const query = new URLSearchParams({ exp, nonce, target: grant.target, owner: grant.owner, sig });
+      return `${publicOrigin()}/api/storage/upload?${query.toString()}`;
     },
     publicUrl(path, storageId, context) {
       // Hashes in this payload are never usable as an API credential. Only this signed,
@@ -71,16 +76,29 @@ async function boundedBody(req: Request, limit: number): Promise<Buffer> {
   return Buffer.concat(chunks, bytes);
 }
 
+/** What an upload capability's signature covers. A grant covers its nonce, target and owner too. */
+function uploadPayload(exp: string, nonce: string | null, grant: { target: string; owner: string } | null): string {
+  return nonce === null ? exp : [exp, nonce, grant?.target ?? '', grant?.owner ?? ''].join('|');
+}
+
 export async function handleUpload(_sql: Sql<Record<string, never>>, schema: string, secret: string, req: Request): Promise<Response> {
   const url = new URL(req.url); const exp = url.searchParams.get('exp') ?? ''; const sig = url.searchParams.get('sig') ?? '';
-  if (!/^\d+$/.test(exp) || !constantEqual(sig, sign(secret, 'upload', exp)) || Number(exp) <= Date.now() || Number(exp) > Date.now() + UPLOAD_TTL_MS) return json({ error: 'Upload link expired' }, 403);
+  const nonce = url.searchParams.get('nonce');
+  const grant = nonce === null ? null : { target: url.searchParams.get('target') ?? '', owner: url.searchParams.get('owner') ?? '' };
+  const grantOk = grant === null || (/^[A-Za-z0-9_-]{20,64}$/.test(nonce!) && /^[A-Za-z0-9_-]{1,80}$/.test(grant.target) && /^[A-Za-z0-9_-]{1,80}$/.test(grant.owner));
+  if (!/^\d+$/.test(exp) || !grantOk || !constantEqual(sig, sign(secret, 'upload', uploadPayload(exp, nonce, grant))) || Number(exp) <= Date.now() || Number(exp) > Date.now() + UPLOAD_TTL_MS) return json({ error: 'Upload link expired' }, 403);
   try {
     const body = await boundedBody(req, SMALL_MAX_BYTES);
     const id = randomUUID(); const contentType = validContentType(req.headers.get('content-type') ?? 'application/octet-stream');
     const sha256 = createHash('sha256').update(body).digest('base64');
     const storageId = await runStorageMutation(newRoot(null), async (_ctx, tx) => {
+      // Single use: the nonce's marker row can be inserted once. A second upload with the same link finds it.
+      if (grant) {
+        const first = await tx.unsafe(`insert into ${schema}.files (id, content, content_type, size) values ($1, ''::bytea, 'grant', 0) on conflict (id) do nothing returning id`, [`grant:${nonce}`]);
+        if (!first.length) throw new FileError('This upload link has already been used', 403);
+      }
       await tx.unsafe(`insert into ${schema}.files (id, content, content_type, size) values ($1,$2,$3,$4)`, [id, body, contentType, body.length]);
-      return recordUpload({ path: id, size: body.length, sha256, contentType });
+      return recordUpload({ path: id, size: body.length, sha256, contentType, ...(grant ? { grant } : {}) });
     });
     return json({ storageId });
   } catch (e) { return fileError(e); }

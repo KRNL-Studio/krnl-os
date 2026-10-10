@@ -17,22 +17,22 @@ async function world() {
   const read = async (action: string, args: Record<string, unknown> = {}) =>
     ((await t.query(internal.agentApi.read, { tokenHash, agent: 'claude@rog', action, args })) as { result: any }).result;
   await agent('checkin');
-  return { t, owner, agent, read };
+  /** A stored upload, granted to `boardId` as the upload link would grant it: the board's editor. */
+  const upload = async (bytes: string, contentType: string, boardId: string) => {
+    const board = await t.run((ctx) => ctx.db.get('boards', boardId as any));
+    return recordUpload({ path: `test-${Math.random().toString(36).slice(2)}`, size: bytes.length, sha256: createHash('sha256').update(bytes).digest('base64'), contentType, grant: { target: boardId, owner: board!.createdBy } });
+  };
+  return { t, owner, agent, read, upload };
 }
 
-/** A stored upload, as the signed upload endpoint records one. */
-async function upload(bytes: string, contentType: string) {
-  const sha = createHash('sha256').update(bytes).digest('base64');
-  return recordUpload({ path: `test-${Math.random().toString(36).slice(2)}`, size: bytes.length, sha256: sha, contentType });
-}
 
 test('an agent puts a screenshot on a board as a captioned card, joined by an arrow', async () => {
-  const { agent, read } = await world();
+  const { agent, read, upload } = await world();
   const board = await agent('board_create', { name: 'Customer flow', cards: [{ key: 'start', title: 'Landing page' }] });
   const before = await read('board_read', { id: board.id });
   const start = before.cards[0].id;
 
-  const storageId = await upload('fake-png-bytes', 'image/png');
+  const storageId = await upload('fake-png-bytes', 'image/png', board.id);
   const placed = await agent('board_image', { id: board.id, storageId, title: 'Free review result', text: 'Score and fixes', after: start, width: 420 });
   expect(placed.media).toMatch(/^[a-f0-9]{40}\.png$/);
   expect(placed.arrows).toBe(1);
@@ -42,7 +42,7 @@ test('an agent puts a screenshot on a board as a captioned card, joined by an ar
   expect(after.arrows).toContain(`${start} → ${placed.card}`);
 
   // The same picture again reuses the stored media; a later card can link to the image card.
-  const again = await agent('board_image', { id: board.id, storageId: await upload('fake-png-bytes', 'image/png'), title: 'Same screen', after: placed.card });
+  const again = await agent('board_image', { id: board.id, storageId: await upload('fake-png-bytes', 'image/png', board.id), title: 'Same screen', after: placed.card });
   expect(again.media).toBe(placed.media);
 
   // board_add can reuse a board's image and link to cards that so far exist only as ops.
@@ -51,12 +51,12 @@ test('an agent puts a screenshot on a board as a captioned card, joined by an ar
 });
 
 test('board images refuse non-images, unknown media, unknown cards and new boards with images', async () => {
-  const { agent } = await world();
+  const { agent, upload } = await world();
   const board = await agent('board_create', { name: 'Flow', cards: [{ title: 'One' }] });
 
-  await expect(agent('board_image', { id: board.id, storageId: await upload('%PDF-1.7', 'application/pdf') }))
+  await expect(agent('board_image', { id: board.id, storageId: await upload('%PDF-1.7', 'application/pdf', board.id) }))
     .rejects.toThrow(/not a PNG, JPEG, GIF or WebP/);
-  await expect(agent('board_image', { id: board.id, storageId: await upload('img', 'image/jpeg'), after: 'c-missing' }))
+  await expect(agent('board_image', { id: board.id, storageId: await upload('img', 'image/jpeg', board.id), after: 'c-missing' }))
     .rejects.toThrow(/not on the board/);
   await expect(agent('board_add', { id: board.id, cards: [{ image: 'a'.repeat(40) + '.png' }] }))
     .rejects.toThrow(/No image/);
@@ -67,10 +67,10 @@ test('board images refuse non-images, unknown media, unknown cards and new board
 });
 
 test('an upload claimed by one board cannot be placed on another', async () => {
-  const { agent } = await world();
+  const { agent, upload } = await world();
   const first = await agent('board_create', { name: 'First', cards: [{ title: 'A' }] });
   const second = await agent('board_create', { name: 'Second', cards: [{ title: 'B' }] });
-  const storageId = await upload('screen', 'image/webp');
+  const storageId = await upload('screen', 'image/webp', first.id);
   await agent('board_image', { id: first.id, storageId, title: 'Mine' });
   await expect(agent('board_image', { id: second.id, storageId, title: 'Not mine' })).rejects.toThrow(/another board/);
 });
@@ -98,4 +98,33 @@ test('an agent reads a board with every unsaved edit, deletion and checklist tic
   const seen = await read('board_read', { id: board.id });
   expect(seen.cards.map((c: { text: string }) => c.text)).toEqual(['Plan\nNew words', '[x] Ship\n[ ] Tell people']);
   expect(seen.arrows).toEqual([`${plan.id} → ${list.id}`]);
+});
+
+test('a duplicate picture never deletes the copy another board is using (SEC-1 / BOARD-5)', async () => {
+  const { t, agent, upload } = await world();
+  const same = 'identical-screenshot';
+  const a = await agent('board_create', { name: 'Board A', cards: [{ title: 'A' }] });
+  const b = await agent('board_create', { name: 'Board B', cards: [{ title: 'B' }] });
+  // Each board gets its own upload of the same bytes; both are claimed.
+  await agent('board_image', { id: a.id, storageId: await upload(same, 'image/png', a.id), title: 'Copy A' });
+  const bStorage = await upload(same, 'image/png', b.id);
+  const placedB = await agent('board_image', { id: b.id, storageId: bStorage, title: 'Copy B' });
+
+  // Board A already has this picture under the same name. Passing B's upload must not delete it.
+  await expect(agent('board_image', { id: a.id, storageId: bStorage, title: 'Stolen' })).rejects.toThrow(/another board/);
+  const stillThere = await t.run(async (ctx) => ctx.db.system.get('_storage', bStorage as any));
+  expect(stillThere).not.toBeNull();
+  const media = await t.run(async (ctx) => ctx.db.query('boardMedia').withIndex('by_storageId', (q) => q.eq('storageId', bStorage as any)).first());
+  expect(media?.name).toBe(placedB.media);
+});
+
+test('an upload granted to one board, or to another member, cannot be placed on a board (SEC-10)', async () => {
+  const { t, agent, upload } = await world();
+  const board = await agent('board_create', { name: 'Mine', cards: [{ title: 'A' }] });
+  const other = await agent('board_create', { name: 'Other', cards: [{ title: 'B' }] });
+  const ungranted = await recordUpload({ path: 'ungranted', size: 3, sha256: createHash('sha256').update('abc').digest('base64'), contentType: 'image/png' });
+  await expect(agent('board_image', { id: board.id, storageId: ungranted })).rejects.toThrow(/not made for this board/);
+  const forOther = await upload('fresh-bytes', 'image/png', other.id);
+  await expect(agent('board_image', { id: board.id, storageId: forOther })).rejects.toThrow(/not made for this board/);
+  await expect(t.run(async (ctx) => ctx.db.system.get('_storage', forOther as any))).resolves.not.toBeNull();
 });

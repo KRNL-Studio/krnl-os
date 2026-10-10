@@ -1,13 +1,14 @@
 import { useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { Link, useNavigate, useParams } from 'react-router';
-import { ChevronRight, CircleDot, Database, FileText, Folder as FolderIcon, FolderPlus, Hash, Plus, Waypoints } from 'lucide-react';
+import { CircleDot, Database, FileText, Folder as FolderIcon, FolderPlus, Hash, Plus, Waypoints } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
 import { Empty, PageHeader } from '@/shell/PageHeader';
+import { homeCrumb } from '@/shell/crumbs';
 import { useCan, useProject, useWorkspace } from '@/shell/workspace';
 import { StatusIcon, type Status } from '@/issues/meta';
 import { NewIssueDialog } from '@/issues/NewIssue';
@@ -46,16 +47,10 @@ export function FolderPage() {
     boards: useCan('boards', 'edit', projectId),
   };
   const base = `/w/${w.workspace._id}/p/${projectId}`;
-  const crumbs = (
-    <span className="flex items-center gap-1.5">
-      <span className="size-2.5 rounded-sm" style={{ background: entry.project.color }} aria-hidden />
-      {entry.project.name}
-    </span>
-  );
   if (!folder) {
     return (
       <>
-        <PageHeader crumbs={crumbs} title="Folder" />
+        <PageHeader trail={[homeCrumb(w, entry.project._id), { label: 'Folder' }]} />
         <Empty title="This folder is not here">It may have been deleted, or it is a folder you cannot see.</Empty>
       </>
     );
@@ -82,21 +77,19 @@ export function FolderPage() {
   return (
     <>
       <PageHeader
-        crumbs={crumbs}
-        back={{ to: folder.parentId ? `${base}/f/${folder.parentId}` : base, label: 'Back' }}
-        title={
-          <span className="flex min-w-0 items-center gap-1.5">
-            {ancestors.map((a) => (
-              <span key={a._id} className="hidden items-center gap-1.5 text-muted-foreground sm:flex">
-                <Link to={`${base}/f/${a._id}`} className="truncate hover:text-foreground">{a.name}</Link>
-                <ChevronRight className="size-3.5 opacity-50" aria-hidden />
+        trail={[
+          homeCrumb(w, entry.project._id),
+          ...ancestors.map((a) => ({ label: a.name, to: `${base}/f/${a._id}` })),
+          {
+            label: (
+              <span className="flex min-w-0 items-center gap-1.5">
+                <FolderIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+                <span className="truncate">{folder.name}</span>
+                {tree.locked(folder._id) && <FolderLock own={!!folder.restrictedTo} />}
               </span>
-            ))}
-            <FolderIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
-            <span className="truncate">{folder.name}</span>
-            {tree.locked(folder._id) && <FolderLock own={!!folder.restrictedTo} />}
-          </span>
-        }
+            ),
+          },
+        ]}
       >
         {canAdd && (
           <DropdownMenu>
@@ -117,7 +110,7 @@ export function FolderPage() {
 
       <div className="folder-page animate-rise mx-auto w-full max-w-4xl space-y-6 px-3 py-5 sm:px-4">
         {folder.restrictedTo && (
-          <p className="flex items-center gap-2 text-sm text-muted-foreground">
+          <p className="flex items-center gap-2 text-base text-muted-foreground">
             <FolderLock own className="size-3.5" /> Only the people chosen for this folder, and owners and admins, can see it and everything in it.
           </p>
         )}
@@ -127,7 +120,7 @@ export function FolderPage() {
             <ul className="divide-y divide-border/70 overflow-hidden rounded-xl border border-border/70 bg-card">
               {subfolders.map((f) => (
                 <li key={f._id}>
-                  <Link to={`${base}/f/${f._id}`} {...dragProps({ kind: 'folder', id: f._id, projectId: f.projectId }, canOrganise)} className="folder-page-row flex min-h-11 items-center gap-3 px-4 py-2.5 text-sm hover:bg-muted/50">
+                  <Link to={`${base}/f/${f._id}`} {...dragProps({ kind: 'folder', id: f._id, projectId: f.projectId }, canOrganise)} className="folder-page-row flex min-h-11 items-center gap-3 px-4 py-2.5 text-base hover:bg-muted/50">
                     <FolderIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
                     <span className="min-w-0 flex-1 truncate font-medium">{f.name}</span>
                     {f.restrictedTo && <FolderLock own />}
@@ -148,7 +141,7 @@ export function FolderPage() {
               <ul className="divide-y divide-border/70 overflow-hidden rounded-xl border border-border/70 bg-card">
                 {rows.map((i) => (
                   <li key={i.id} className="flex min-h-11 items-center gap-2 pr-2">
-                    <Link to={`${base}/${route}/${i.id}`} {...dragProps({ kind, id: i.id, projectId: projectId! }, editable)} className="folder-page-row flex min-w-0 flex-1 items-center gap-3 self-stretch px-4 py-2.5 text-sm hover:bg-muted/50">
+                    <Link to={`${base}/${route}/${i.id}`} {...dragProps({ kind, id: i.id, projectId: projectId! }, editable)} className="folder-page-row flex min-w-0 flex-1 items-center gap-3 self-stretch px-4 py-2.5 text-base hover:bg-muted/50">
                       {kind === 'issue' && i.status ? <StatusIcon status={i.status as Status} /> : kind === 'doc' && i.icon ? <span className="w-4 shrink-0 text-center leading-none" aria-hidden>{i.icon}</span> : <Icon className={`size-4 shrink-0 ${tone}`} aria-hidden />}
                       {i.key && <span className="w-14 shrink-0 font-mono text-xs text-muted-foreground">{i.key}</span>}
                       <span className="min-w-0 flex-1 truncate">{i.title}</span>

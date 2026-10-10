@@ -43,7 +43,7 @@ export function NewProjectDialog({ open, onOpenChange }: { open: boolean; onOpen
           <div className="my-5 space-y-2">
             <Label htmlFor="project-name">Name</Label>
             <Input id="project-name" value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Website relaunch" />
-            {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+            {error && <p role="alert" className="text-base text-destructive">{error}</p>}
           </div>
           <DialogFooter>
             <Button type="button" variant="ghost" onClick={() => onOpenChange(false)}>Cancel</Button>

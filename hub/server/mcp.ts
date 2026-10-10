@@ -11,8 +11,8 @@ export type McpPrincipal =
     }
   /** An agent: an agent key (Agents → Connect a device, or an agent invite), or an OAuth connection
    *  someone approved as an agent. It speaks as its own member through the agent API, with its key's
-   *  permissions. tokenHash is the key's. */
-  | { kind: 'agent'; tokenHash: string; agent: string; scope: 'write' };
+   *  permissions. tokenHash is the key's; grantTokenHash is the OAuth connection's, when there is one. */
+  | { kind: 'agent'; tokenHash: string; agent: string; scope: 'write'; grantTokenHash?: string };
 export type McpTool = {
   name: string;
   description: string;

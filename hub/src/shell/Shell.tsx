@@ -185,7 +185,7 @@ function AppSidebar({ data }: { data: WorkspaceData }) {
             e.currentTarget.focus({ preventScroll: true });
             openPalette();
           }}
-          className="mt-1 flex h-8 w-full items-center gap-2 rounded-lg bg-background px-2.5 text-[13px] text-muted-foreground shadow-raised transition-colors hover:text-foreground max-md:mt-0 max-md:h-11 max-md:gap-3 max-md:rounded-xl max-md:px-2.5 max-md:text-[15px] dark:bg-white/[0.04]"
+          className="mt-1 flex h-8 w-full items-center gap-2 rounded-lg bg-background px-2.5 text-sm text-muted-foreground shadow-raised transition-colors hover:text-foreground max-md:mt-0 max-md:h-11 max-md:gap-3 max-md:rounded-xl max-md:px-2.5 max-md:text-md dark:bg-white/[0.04]"
         >
           <Search className="size-3.5 max-md:size-[18px]" aria-hidden />
           <span className="flex-1 text-left">Search or jump to…</span>
@@ -242,7 +242,7 @@ function AppSidebar({ data }: { data: WorkspaceData }) {
                   <ProjectItem key={project._id} base={base} project={project} perms={perms} />
                 ))}
               {!data.projects.length && (
-                <p className="px-2 py-1.5 text-sm text-muted-foreground">
+                <p className="px-2 py-1.5 text-base text-muted-foreground">
                   {canCreateProject ? 'No projects yet. Press + to add one.' : 'No projects shared with you yet.'}
                 </p>
               )}
@@ -353,26 +353,27 @@ function ProjectItem({
   const drop = useDropInto(project._id, null);
   return (
     <Collapsible open={open} onOpenChange={setOpen} render={<SidebarMenuItem />}>
-      <CollapsibleTrigger
-        {...drop.props}
-        render={
-          <SidebarMenuButton
-            isActive={pathname === root}
-            className={cn(drop.over && 'bg-primary/10 ring-1 ring-primary/40')}
+      {/* The name opens the project's home; the chevron alone expands its pages. */}
+      <div {...drop.props} className="group/project relative flex items-center">
+        <SidebarMenuButton
+          isActive={pathname === root}
+          className={cn('pr-9', drop.over && 'bg-primary/10 ring-1 ring-primary/40')}
+          render={<NavLink to={root} end onPointerEnter={() => prefetchRoute(root)} onFocus={() => prefetchRoute(root)} />}
+        >
+          <span
+            className="size-2.5 shrink-0 rounded-[3px] shadow-[inset_0_0_0_1px_rgb(0_0_0/0.12)]"
+            style={{ background: project.color }}
+            aria-hidden
           />
-        }
-      >
-        <span
-          className="size-2.5 shrink-0 rounded-[3px] shadow-[inset_0_0_0_1px_rgb(0_0_0/0.12)]"
-          style={{ background: project.color }}
-          aria-hidden
-        />
-        <span className="truncate">{project.name}</span>
-        <ChevronDown
-          className="ml-auto size-3.5! opacity-0 max-md:opacity-50 transition-[transform,opacity] group-hover/menu-button:opacity-60 group-data-[panel-open]/collapsible:rotate-180"
-          aria-hidden
-        />
-      </CollapsibleTrigger>
+          <span className="truncate">{project.name}</span>
+        </SidebarMenuButton>
+        <CollapsibleTrigger
+          aria-label={`${open ? 'Hide' : 'Show'} ${project.name} pages`}
+          className="absolute top-1/2 right-1 flex size-7 -translate-y-1/2 items-center justify-center rounded-md text-muted-foreground transition-colors hover:bg-sidebar-accent hover:text-sidebar-accent-foreground max-md:size-11"
+        >
+          <ChevronDown className="size-3.5 transition-transform group-data-[panel-open]/collapsible:rotate-180" aria-hidden />
+        </CollapsibleTrigger>
+      </div>
       <CollapsibleContent>
         <SidebarMenuSub>
           {tabs
@@ -425,7 +426,7 @@ function WorkspaceSwitcher({ data }: { data: WorkspaceData }) {
         >
           {data.workspace.name.slice(0, 1).toUpperCase()}
         </span>
-        <span className="flex-1 truncate text-sm font-semibold tracking-tight text-sidebar-accent-foreground max-md:flex-none max-md:text-base">
+        <span className="flex-1 truncate text-base font-semibold tracking-tight text-sidebar-accent-foreground max-md:flex-none max-md:text-md">
           {data.workspace.name}
         </span>
         <ChevronDown className="size-4 shrink-0 text-muted-foreground" aria-hidden />
@@ -463,7 +464,7 @@ function UserMenu({ data }: { data: WorkspaceData }) {
       <DropdownMenuTrigger render={<SidebarMenuButton size="lg" aria-label="Your account and settings" />}>
         <Avatar name={data.me.name} url={user?.profilePictureUrl ?? undefined} size={28} />
         <span className="flex min-w-0 flex-1 flex-col text-left leading-tight">
-          <span className="truncate text-sm font-medium">{data.me.name}</span>
+          <span className="truncate text-base font-medium">{data.me.name}</span>
           <span className="truncate text-xs text-muted-foreground capitalize">{data.me.role}</span>
         </span>
       </DropdownMenuTrigger>

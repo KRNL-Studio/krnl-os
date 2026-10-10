@@ -13,13 +13,14 @@ import { documentUrl, type KnowledgeHit, type KnowledgePage } from '@/knowledge/
 import { ImportDocument } from '@/knowledge/ImportDocument';
 import { Button } from '@/components/ui/button';
 import { PageHeader } from '@/shell/PageHeader';
+import { homeCrumb } from '@/shell/crumbs';
 import {
   DropdownMenu,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
-import { useCan, useProject, useWorkspace } from '@/shell/workspace';
+import { useCan, useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
 import { FolderChip, FolderFilter, FolderPicker } from '@/folders/FolderUI';
 import { dragProps, useFileItem, useFolders, type FolderTree } from '@/folders/model';
@@ -35,7 +36,6 @@ export function DocsPage() {
 
 function DocsLibrary({ projectId }: { projectId?: string }) {
   const w = useWorkspace();
-  const entry = useProject(projectId);
   const canEdit = useCan('docs', 'edit', projectId);
   const [search, setSearch] = useState('');
   const q = useDeferredValue(search.trim());
@@ -85,17 +85,7 @@ function DocsLibrary({ projectId }: { projectId?: string }) {
 
   return (
     <>
-      <PageHeader
-        crumbs={
-          entry ? (
-            <span className="flex items-center gap-1.5">
-              <span className="size-2.5 rounded-sm" style={{ background: entry.project.color }} aria-hidden />
-              {entry.project.name}
-            </span>
-          ) : undefined
-        }
-        title="Knowledge"
-      >
+      <PageHeader trail={[homeCrumb(w, projectId), { label: 'Knowledge' }]}>
         {canEdit && (
           <>
             <ImportDocument
@@ -162,7 +152,7 @@ function DocsLibrary({ projectId }: { projectId?: string }) {
                     aria-label="Type"
                     value={typeFilter}
                     onChange={(event) => setTypeFilter(event.target.value as DocType | '')}
-                    className="h-9 rounded-md border bg-background px-2 text-sm text-foreground"
+                    className="h-9 rounded-md border bg-background px-2 text-base text-foreground"
                   >
                     <option value="">All types</option>
                     {Object.entries(templates).map(([value, item]) => (
@@ -178,7 +168,7 @@ function DocsLibrary({ projectId }: { projectId?: string }) {
                     aria-label="Status"
                     value={statusFilter}
                     onChange={(event) => setStatusFilter(event.target.value as Status | '')}
-                    className="h-9 rounded-md border bg-background px-2 text-sm text-foreground"
+                    className="h-9 rounded-md border bg-background px-2 text-base text-foreground"
                   >
                     <option value="">All statuses</option>
                     {statuses.map((value) => (
@@ -217,8 +207,8 @@ function DocsLibrary({ projectId }: { projectId?: string }) {
 function Empty({ title, children, action }: { title: string; children?: React.ReactNode; action?: React.ReactNode }) {
   return (
     <div className="py-12">
-      <h2 className="text-base font-medium">{title}</h2>
-      {children && <p className="mt-2 max-w-sm text-sm text-muted-foreground">{children}</p>}
+      <h2 className="text-md font-medium">{title}</h2>
+      {children && <p className="mt-2 max-w-sm text-base text-muted-foreground">{children}</p>}
       {action && <div className="mt-4">{action}</div>}
     </div>
   );
@@ -260,7 +250,7 @@ function SearchResults({ workspaceId, projectId, q }: { workspaceId: Id<'workspa
     <>
       <div aria-live="polite" aria-busy={!page}>
         {!page ? (
-          <p className="text-sm text-muted-foreground">Searching…</p>
+          <p className="text-base text-muted-foreground">Searching…</p>
         ) : !page.page.length ? (
           <Empty title={page.isDone && !previous.length ? 'No results' : 'No results on this page'}>
             {page.isDone
@@ -279,7 +269,7 @@ function SearchResults({ workspaceId, projectId, q }: { workspaceId: Id<'workspa
                     {hit.type === 'doc' ? 'Document' : hit.type}
                   </span>
                   <span className="block break-words font-medium">{hit.title}</span>
-                  <span className="line-clamp-2 break-words text-sm text-muted-foreground">{hit.snippet}</span>
+                  <span className="line-clamp-2 break-words text-base text-muted-foreground">{hit.snippet}</span>
                 </Link>
               </li>
             ))}
@@ -371,7 +361,7 @@ function LibraryResults({
           <span className="min-w-0 flex-1">
             <span className="doc-library-title block truncate font-medium">{doc.title}</span>
             {(doc.excerpt || doc.markdown) && (
-              <span className="doc-library-excerpt mt-0.5 line-clamp-1 block text-sm text-muted-foreground">
+              <span className="doc-library-excerpt mt-0.5 line-clamp-1 block text-base text-muted-foreground">
                 {doc.excerpt ?? doc.markdown.replace(/[#>*_`]/g, '').slice(0, 160)}
               </span>
             )}
@@ -419,7 +409,7 @@ function LibraryResults({
     <>
       <div aria-live="polite" aria-busy={!page}>
         {!page ? (
-          <p className="text-sm text-muted-foreground">Loading documents…</p>
+          <p className="text-base text-muted-foreground">Loading documents…</p>
         ) : !docs.length ? (
           <Empty
             title={

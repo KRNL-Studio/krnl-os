@@ -371,7 +371,7 @@ export function TableGrid({
         </div>
       </div>
       {hasMore && (
-        <button className="mt-3 text-sm text-muted-foreground" disabled={loading} onClick={loadMore}>
+        <button className="mt-3 text-base text-muted-foreground" disabled={loading} onClick={loadMore}>
           {loading ? 'Loading rows…' : 'Load more rows'}
         </button>
       )}

@@ -10,14 +10,17 @@ import { convexToJson, jsonToConvex } from 'convex/values';
 import postgres from 'postgres';
 import { createHash } from 'node:crypto';
 import { identify } from './auth';
-import { configure, depsOf, newRoot, runAction, runDueJobs, runHttp, runMutation, runQuery, writesOf, type Root } from './engine/runtime';
+import { authorizedDepsOf, configure, newRoot, topicAccess, type TopicAccess, runAction, runDueJobs, runHttp, runMutation, runQuery, writesOf, type Root } from './engine/runtime';
 import { cleanupExpiredUploads, fileStorage, handleAttachment, handleUpload, serveFile } from './files';
 import { handleMcp, type McpTool } from './mcp';
 import { configuredMcpOrigin, mcpResource } from './mcpConfig';
 import { createTools } from '../public/agent/atlas-tools.mjs';
 import { appModules, moduleLoaders } from './modules';
 
-const SCHEMA = 'atlas';
+// `atlas` in every deployment. Tests set ATLAS_SCHEMA so each run boots on its own schema and
+// never resets one another suite is using. It is spliced into SQL, so only a plain name is accepted.
+const SCHEMA = process.env.ATLAS_SCHEMA ?? 'atlas';
+if (!/^[a-z_][a-z0-9_]{0,62}$/.test(SCHEMA)) throw new Error(`Invalid ATLAS_SCHEMA: ${SCHEMA}`);
 let sql: postgres.Sql<Record<string, never>> | null = null;
 
 function boot() {
@@ -68,7 +71,7 @@ async function runCall(root: Root, call: Call) {
   const path = { component: '', udfPath: call.path };
   try {
     const value = call.kind === 'query' ? await runQuery(root, path, args) : call.kind === 'mutation' ? await runMutation(root, path, args) : await runAction(root, path, args);
-    return { status: 'success', value: convexToJson(value as never), deps: call.kind === 'query' ? depsOf(root) : undefined, writes: call.kind === 'query' ? undefined : writesOf(root) };
+    return { status: 'success', value: convexToJson(value as never), deps: call.kind === 'query' ? ([] as { topic: string; tables: string[] }[]) : undefined, writes: call.kind === 'query' ? undefined : writesOf(root) };
   } catch (e) {
     return errorBody(e);
   }
@@ -152,7 +155,7 @@ export async function handle(req: Request, opts: HandlerOptions = {}): Promise<R
           const tokenHash = createHash('sha256').update(token).digest('hex');
           const p = await runQuery(newRoot(null), { component: '', udfPath: 'mcpOAuth:authenticate' }, { tokenHash, resource: mcpResource() });
           // A connection approved as an agent speaks as that agent, with the key made for it.
-          if (p?.agent) return { kind: 'agent' as const, tokenHash: p.agent.tokenHash, agent: p.agent.name, scope: 'write' as const };
+          if (p?.agent) return { kind: 'agent' as const, tokenHash: p.agent.tokenHash, agent: p.agent.name, scope: 'write' as const, grantTokenHash: tokenHash };
           if (p) return { grantId: p.grantId, memberId: p.memberId, workspaceId: p.workspaceId, scope: p.scope, tokenHash };
           // Not an OAuth token: an agent key works too, so a bot with no browser can connect.
           const key = await runQuery(newRoot(null), { component: '', udfPath: 'keys:agentKey' }, { tokenHash });
@@ -171,9 +174,9 @@ export async function handle(req: Request, opts: HandlerOptions = {}): Promise<R
             // The agent API decides everything an agent may do, with its own limits.
             const dispatch = async (name: string, a: Record<string, unknown>) => {
               const root = newRoot(null);
-              root.credential = { tokenHash: p.tokenHash, agent: p.agent };
+              root.credential = { tokenHash: p.tokenHash, agent: p.agent, ...(p.grantTokenHash ? { grant: p.grantTokenHash } : {}) };
               try {
-                const reply = await runAction(root, { component: '', udfPath: 'agentDispatch:dispatch' }, { tokenHash: p.tokenHash, agent: p.agent, action: name, args: a });
+                const reply = await runAction(root, { component: '', udfPath: 'agentDispatch:dispatch' }, { tokenHash: p.tokenHash, agent: p.agent, action: name, args: a, ...(p.grantTokenHash ? { grantTokenHash: p.grantTokenHash } : {}) });
                 if ('error' in reply) throw new Error(reply.error.message);
                 return reply.result;
               } finally { later.push(...root.background); }
@@ -217,14 +220,20 @@ export async function handle(req: Request, opts: HandlerOptions = {}): Promise<R
       }
       const body = (await req.json().catch(() => null)) as { calls?: Call[] } | null;
       const calls = body && Array.isArray(body.calls) ? body.calls.slice(0, 64) : [];
-      const results = await Promise.all(
+      const done = await Promise.all(
         calls.map(async (c) => {
           // Each call has its own root: its own reads, writes and background work.
           const root = newRoot(identity ?? null);
           const r = await runCall(root, c);
           later.push(...root.background);
-          return r;
+          return { root, r };
         }),
+      );
+      // Topics are handed out after every call has run, against the caller's memberships as
+      // they stand now (a call in this batch may have just created one).
+      let access: Promise<TopicAccess> | undefined;
+      const results = await Promise.all(
+        done.map(async ({ root, r }) => ('deps' in r && r.deps ? { ...r, deps: await authorizedDepsOf(root, (access ??= topicAccess(identity ?? null))) } : r)),
       );
       return json({ results });
     }

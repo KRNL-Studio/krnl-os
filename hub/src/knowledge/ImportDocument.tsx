@@ -149,7 +149,7 @@ export function ImportDocument({
             </DialogDescription>
           </DialogHeader>
           {message && (
-            <p role="status" className="text-sm">
+            <p role="status" className="text-base">
               {message}
             </p>
           )}
@@ -157,7 +157,7 @@ export function ImportDocument({
             <div className="min-w-0 rounded border p-3">
               <p className="font-medium break-words">{latest.doc.title}</p>
               <p className="mt-1 text-xs text-muted-foreground">Current revision {latest.revision}</p>
-              <pre className="mt-3 max-h-56 overflow-auto whitespace-pre-wrap break-words font-sans text-sm">
+              <pre className="mt-3 max-h-56 overflow-auto whitespace-pre-wrap break-words font-sans text-base">
                 {latest.markdown || 'No text preview is available for this document.'}
               </pre>
             </div>

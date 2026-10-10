@@ -7,7 +7,7 @@ import { expect, test } from 'vitest';
 import { api, internal } from '../convex/_generated/api';
 import { setup, signIn } from '../tests/setup';
 import { newId, tableNumberOf } from './engine/ids';
-import { depsOf, newRoot, pathOf, runQuery, topicFor } from './engine/runtime';
+import { authorizedDepsOf, depsOf, newRoot, pathOf, runQuery, topicFor } from './engine/runtime';
 import { appModules } from './modules';
 
 const OWNER = { tokenIdentifier: 'test|Rohit', subject: 'Rohit', issuer: 'test' };
@@ -60,6 +60,36 @@ test('a query reports the topics it read; a write announces on them, and only th
   await t.withIdentity(OWNER).mutation(api.messages.send, { channelId: other, body: 'elsewhere' });
   expect(t.notices.some((n) => n.topic === channelTopic && n.tables.includes('messages'))).toBe(false);
   expect(t.notices.find((n) => n.topic === topicFor(`id:${other}`))?.tables).toContain('messages');
+});
+
+test('topics are handed out only to members of the workspace they belong to', async () => {
+  const { t, owner, ws, general } = await world();
+  const docId = await owner.mutation(api.docs.create, { workspaceId: ws, title: 'Private plan' });
+  await signIn(t, 'Outsider');
+  const OUTSIDER = { tokenIdentifier: 'test|Outsider', subject: 'Outsider', issuer: 'test' };
+  const wsTopic = topicFor(`ws:${ws}`);
+  const channelTopic = topicFor(`id:${general}`);
+
+  const asOwner = newRoot(OWNER);
+  await runQuery(asOwner, pathOf(api.docs.get), { docId });
+  await runQuery(asOwner, pathOf(api.messages.list), { channelId: general, paginationOpts: { numItems: 5, cursor: null } });
+  const ownerTopics = (await authorizedDepsOf(asOwner)).map((d) => d.topic);
+  expect(ownerTopics).toContain(wsTopic);
+  expect(ownerTopics).toContain(channelTopic);
+
+  // The outsider's reads still touch the workspace and the channel, but learn neither topic.
+  const asOutsider = newRoot(OUTSIDER);
+  expect(await runQuery(asOutsider, pathOf(api.docs.get), { docId })).toBeNull();
+  await runQuery(asOutsider, pathOf(api.messages.list), { channelId: general, paginationOpts: { numItems: 5, cursor: null } }).catch(() => null);
+  expect(depsOf(asOutsider).map((d) => d.topic)).toContain(wsTopic);
+  const outsiderTopics = (await authorizedDepsOf(asOutsider)).map((d) => d.topic);
+  expect(outsiderTopics).not.toContain(wsTopic);
+  expect(outsiderTopics).not.toContain(channelTopic);
+
+  // Signed out: nothing.
+  const anonymous = newRoot(null);
+  await runQuery(anonymous, pathOf(api.docs.get), { docId });
+  expect(await authorizedDepsOf(anonymous)).toEqual([]);
 });
 
 test('pages cover every message once, and a pinned page keeps its end as new ones arrive', async () => {

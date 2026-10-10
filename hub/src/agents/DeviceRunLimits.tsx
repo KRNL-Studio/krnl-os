@@ -43,7 +43,7 @@ function HeldRuns({ device }: { device: Device }) {
   if (!held || (!held.unreadable && held.runs.length === 0)) return null;
   const ask = (what: string) => confirm(`Release ${what}?\n\n${RELEASE_WARNING}`);
   return <div className="space-y-2 border-t border-border/70 px-3 py-3 text-xs">
-    <p className="text-sm font-medium">Held to runs</p>
+    <p className="text-base font-medium">Held to runs</p>
     <p className="text-muted-foreground">While someone else's run is held here, every agent on {device.label}, your own sessions too, reaches only what that person can, and your history is closed. A run is let go of once everything it started has ended. If its runner was stopped or killed, it stays until you release it.</p>
     <p className="text-muted-foreground">Only release a run once nothing it started is still going on this device.</p>
     {held.unreadable && <p className="text-destructive">More runs are held here than Atlas reads at once, so this device reaches nothing restricted until they are released.</p>}
@@ -89,7 +89,7 @@ function OwnerLimits({ device, people }: { device: Device; people: Member[] }) {
     if (!yes) setOverrides((prev) => { const next = { ...prev }; delete next[id]; return next; });
   };
   return <details className="border-t border-border/70 px-3 py-3">
-    <summary className="cursor-pointer text-sm font-medium">Who can start runs</summary>
+    <summary className="cursor-pointer text-base font-medium">Who can start runs</summary>
     <form className="mt-3 space-y-3" onSubmit={async (e) => {
       e.preventDefault();
       setSaving(true);
@@ -118,7 +118,7 @@ function OwnerLimits({ device, people }: { device: Device; people: Member[] }) {
           const value = overrides[person._id];
           const usage = device.usage.find((u) => u.memberId === person._id)?.access;
           return <div key={person._id} className="space-y-2 rounded-md border p-2">
-            <label className="flex min-h-8 items-center gap-2 text-sm">
+            <label className="flex min-h-8 items-center gap-2 text-base">
               <Checkbox checked={checked} onCheckedChange={(yes) => toggle(person._id, yes)} />
               <span className="min-w-0 break-words">{person.name}</span>
             </label>

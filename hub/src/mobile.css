@@ -5,7 +5,7 @@
 .prose-chat img, .prose-chat video, .prose-chat iframe { max-width: 100%; }
 .prose-chat pre { max-width: 100%; white-space: pre; overflow-wrap: normal; }
 .scroll-box { min-width: 0; max-width: 100%; overflow-x: auto; overscroll-behavior-x: contain; border-radius: 8px; }
-.scroll-hint { margin-top: 4px; font-size: 12px; color: var(--muted-foreground); }
+.scroll-hint { margin-top: 4px; font-size: var(--text-xs); color: var(--muted-foreground); }
 
 @media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
   /* Actual control boxes leave room between neighbours, unlike inflated pseudo hit areas. */
@@ -52,7 +52,7 @@
     padding: env(safe-area-inset-top) 4px 0;
     gap: 2px;
   }
-  .atlas-header h1 { font-size: 16px; font-weight: 600; min-width: 0; }
+  .atlas-header h1 { font-size: var(--text-md); font-weight: 600; min-width: 0; }
   .atlas-header [data-slot='separator'] { display: none; }
   .atlas-header [data-slot='sidebar-trigger'], .atlas-header [data-header-search], [data-mobile-only] { display: inline-flex; }
   [data-header-actions] { gap: 0; padding-right: 4px; }
@@ -149,7 +149,7 @@
   .message-hover-actions { display: none !important; }
   .message-tags { flex-wrap: wrap; }
   .message-heading { min-height: 24px; }
-  .prose-chat { font-size: 15px; line-height: 1.5; }
+  .prose-chat { font-size: var(--text-md); line-height: 1.5; }
 
   .project-rooms a { min-height: 44px; }
   .project-status { padding-inline: 8px; }
@@ -174,9 +174,9 @@
   /* A single row-sized target lets metadata stay compact without tiny picker buttons. */
   .phone-issue-row { display: flex; min-height: 64px; flex-direction: column; justify-content: center; gap: 2px; padding: 8px 12px; border-bottom: 1px solid var(--border); }
   .phone-issue-row:hover { background: var(--muted); }
-  .phone-issue-meta { display: flex; min-height: 18px; align-items: center; gap: 8px; font-size: 12px; color: var(--muted-foreground); }
+  .phone-issue-meta { display: flex; min-height: 18px; align-items: center; gap: 8px; font-size: var(--text-xs); color: var(--muted-foreground); }
   .phone-list-title, .my-issue-row .issue-title, .inbox-title, .doc-library-title, .board-library-title, .agent-list-title, .history-list-title, .member-list-title, .search-result-title {
-    min-width: 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; white-space: normal; font-size: 14px; font-weight: 500; line-height: 18px;
+    min-width: 0; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; white-space: normal; font-size: var(--text-base); font-weight: 500; line-height: 18px;
   }
   .issue-board { scroll-snap-type: x mandatory; scroll-padding-inline: 12px; overscroll-behavior-x: contain; }
   .issue-board > section { scroll-snap-align: start; width: min(320px, calc(100vw - 48px)); }
@@ -222,7 +222,7 @@
   .bn-container .bn-editor { padding-inline: 12px; }
   .bn-container [data-content-type='heading'] [contenteditable='true'] { font-size: inherit !important; }
   .bn-container .tableWrapper { max-width: 100%; overflow-x: auto; overscroll-behavior-x: contain; border: 1px solid var(--border); border-radius: 8px; }
-  .bn-container .tableWrapper::before { content: 'Swipe to view table →'; display: block; position: sticky; left: 0; padding: 8px; font-size: 12px; color: var(--muted-foreground); }
+  .bn-container .tableWrapper::before { content: 'Swipe to view table →'; display: block; position: sticky; left: 0; padding: 8px; font-size: var(--text-xs); color: var(--muted-foreground); }
   .bn-container table { min-width: 640px; }
   .bn-suggestion-menu, .bn-toolbar { max-width: calc(100vw - 24px) !important; max-height: calc(var(--visual-h, 100dvh) * 0.5); overflow: auto; }
   .bn-toolbar { flex-wrap: wrap; }

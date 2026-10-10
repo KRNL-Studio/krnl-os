@@ -50,6 +50,9 @@ const Store = {
   // ---------------------------------------------------------- the snapshot
   _saveTimer: null,
   _pendingBoard: null,
+  /** Set by the canvas: the op cursor and unconfirmed-op count, read in the same
+   *  moment the board is serialised, so a snapshot and its cursor always agree. */
+  snapshotMeta: () => ({ at: 0, pending: 0 }),
   saveBoard(board) {
     this._pendingBoard = board;
     clearTimeout(this._saveTimer);
@@ -58,31 +61,61 @@ const Store = {
   async flushBoard() {
     clearTimeout(this._saveTimer);
     if (!this._pendingBoard) return;
-    const json = JSON.stringify(this._pendingBoard, (k, v) => (k === '_w' || k === '_h' ? undefined : v));
+    const board = this._pendingBoard;
+    const meta = this.snapshotMeta();
+    const json = JSON.stringify(board, (k, v) => (k === '_w' || k === '_h' ? undefined : v));
     this._pendingBoard = null;
-    await Bridge.call('board.save', { board: json }).catch(() => {});
+    // The page keeps the newest snapshot only; a failed one is not lost while nothing newer exists.
+    await Bridge.call('board.save', { board: json, at: meta.at, pending: meta.pending }).catch(() => {
+      if (!this._pendingBoard) this._pendingBoard = board;
+    });
   },
 
   // ---------------------------------------------------------- the ops
   _histBuf: [],
+  _inflight: new Map(),
   _histTimer: null,
   appendHistory(entry) {
     this._histBuf.push(entry);
     clearTimeout(this._histTimer);
     this._histTimer = setTimeout(() => this.flushHistory(), 120);
   },
+  /* Sent ops stay in _inflight until the page acknowledges them. Ops are acknowledged
+     once the page has them queued, so only a lost reply leaves one here. */
   async flushHistory() {
     clearTimeout(this._histTimer);
-    if (!this._histBuf.length) return;
-    const entries = this._histBuf;
-    this._histBuf = [];
-    await Bridge.call('ops.append', { entries }).catch((e) => {
-      this._histBuf = entries.concat(this._histBuf);
-      Bridge.tell('toast', 'Could not save that change: ' + e.message);
-    });
+    if (!this._histBuf.length) return true;
+    // The server takes at most 200 ops per call; send in chunks of 100.
+    let ok = true;
+    while (this._histBuf.length) {
+      const entries = this._histBuf.splice(0, 100);
+      for (const e of entries) this._inflight.set(e.hid, e);
+      try {
+        await Bridge.call('ops.append', { entries });
+        for (const e of entries) this._inflight.delete(e.hid);
+      } catch (e) {
+        // Still ours: back to the front of the buffer, to go again with the next flush.
+        for (const en of entries) this._inflight.delete(en.hid);
+        this._histBuf = entries.concat(this._histBuf);
+        ok = false;
+        Bridge.tell('toast', 'Could not save that change: ' + (e && e.message));
+        break;
+      }
+    }
+    return ok;
   },
   async flushAll() {
-    await Promise.all([this.flushHistory(), this.flushBoard()]);
+    const [ops] = await Promise.all([this.flushHistory(), this.flushBoard()]);
+    return ops;
+  },
+  /** Every op this canvas has not yet had acknowledged, handed over and cleared. The page
+   *  keeps them in its own queue, so they survive the frame being taken down. */
+  takeUnsent() {
+    const out = [...this._inflight.values(), ...this._histBuf];
+    this._inflight.clear();
+    this._histBuf = [];
+    clearTimeout(this._histTimer);
+    return out;
   },
   parseHistory(text) {
     if (!text) return [];
@@ -123,4 +156,18 @@ const Store = {
     try { localStorage.setItem(this._key('settings'), JSON.stringify(obj)); } catch { /* ignore */ }
   },
 };
+/* A real page unload takes the frame's buffers with it. Whatever has not been handed
+   to the page is written down first; the page sends it on when this board next opens. */
+addEventListener('pagehide', () => {
+  try {
+    if (!Store.path) return;
+    const unsent = Store.takeUnsent();
+    if (!unsent.length) return;
+    const key = Store._key('outbox.' + Store.path);
+    let prior = [];
+    try { prior = JSON.parse(localStorage.getItem(key) || '[]'); } catch { prior = []; }
+    localStorage.setItem(key, JSON.stringify(prior.concat(unsent)));
+  } catch { /* storage full or disabled: nothing more can be done in an unload */ }
+});
+
 window.Store = Store;

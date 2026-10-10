@@ -8,6 +8,7 @@ import { access, assertCanAt, atLeast, fail, isAdmin, memberOf, permsAt, require
 import { mentionIds, plain } from './lib/mentions';
 import { notify } from './lib/notify';
 import { onAgentAddressed } from './lib/agentHooks';
+import { noteReply } from './lib/threads';
 
 const author = v.object({
   _id: v.id('members'),
@@ -81,18 +82,26 @@ export const list = query({
   },
 });
 
-/** A thread: the root and every reply, oldest first. */
+/** Replies shown at first, and added each time "load earlier replies" is pressed. */
+const THREAD_PAGE = 200;
+
+/** A thread: the root and its newest replies, oldest first. `hasEarlier` says older replies exist. */
 export const thread = query({
-  args: { rootId: v.id('messages') },
-  returns: v.union(v.null(), v.object({ root: item, replies: v.array(item) })),
-  handler: async (ctx, { rootId }) => {
+  args: { rootId: v.id('messages'), limit: v.optional(v.number()) },
+  returns: v.union(v.null(), v.object({ root: item, replies: v.array(item), hasEarlier: v.boolean() })),
+  handler: async (ctx, { rootId, limit }) => {
     const root = await ctx.db.get('messages', rootId);
     if (!root || !(await readable(ctx, root.channelId))) return null;
-    const rows = await ctx.db.query('messages').withIndex('by_parentId', (q) => q.eq('parentId', rootId)).take(500);
+    const size = Math.min(Math.max(Math.floor(limit ?? THREAD_PAGE), 1), 2000);
+    const rows = await ctx.db
+      .query('messages')
+      .withIndex('by_parentId', (q) => q.eq('parentId', rootId))
+      .order('desc')
+      .take(size + 1);
     const cache = newCache();
     const replies = [];
-    for (const m of rows) replies.push(await enrich(ctx, m, cache));
-    return { root: await enrich(ctx, root, cache), replies };
+    for (const m of rows.slice(0, size).reverse()) replies.push(await enrich(ctx, m, cache));
+    return { root: await enrich(ctx, root, cache), replies, hasEarlier: rows.length > size };
   },
 });
 
@@ -169,7 +178,8 @@ export async function post(ctx: MutationCtx, me: Doc<'members'>, a: PostArgs): P
   // The channel doc is read by every open workspace and channel view, so touching it on every
   // message would wake them all. A minute of precision is plenty for "last active".
   if (!channel.lastMessageAt || now - channel.lastMessageAt > 60_000) await ctx.db.patch('channels', channel._id, { lastMessageAt: now });
-  if (root) await ctx.db.patch('messages', root._id, { replyCount: (root.replyCount ?? 0) + 1, lastReplyAt: now });
+  // A reply tells the thread's author and whoever else has spoken in it.
+  const voices = root ? await noteReply(ctx, root, { authorId: me._id, at: now }) : [];
 
   const preview = plain(body, names);
   const where = channel.projectId ? (await ctx.db.get('projects', channel.projectId))?.name : '#' + channel.name;
@@ -186,23 +196,17 @@ export async function post(ctx: MutationCtx, me: Doc<'members'>, a: PostArgs): P
       channelId: channel._id,
     });
   }
-  // A reply tells the thread's author and whoever else has spoken in it.
-  if (root) {
-    const voices = new Set<Id<'members'>>([root.authorId]);
-    const earlier = await ctx.db.query('messages').withIndex('by_parentId', (q) => q.eq('parentId', root._id)).take(200);
-    for (const m of earlier) voices.add(m.authorId);
-    for (const to of voices) {
-      if (told.has(to)) continue;
-      await notify(ctx, to, {
-        workspaceId: me.workspaceId,
-        kind: 'reply',
-        actorId: me._id,
-        title: `${me.name} replied in a thread in ${where}`,
-        preview,
-        messageId: id,
-        channelId: channel._id,
-      });
-    }
+  for (const to of voices) {
+    if (told.has(to)) continue;
+    await notify(ctx, to, {
+      workspaceId: me.workspaceId,
+      kind: 'reply',
+      actorId: me._id,
+      title: `${me.name} replied in a thread in ${where}`,
+      preview,
+      messageId: id,
+      channelId: channel._id,
+    });
   }
   // A question that names nobody goes to the workspace's owners.
   if (a.needsReply && !mentions.length && me.kind === 'agent') {
@@ -259,12 +263,21 @@ async function own(ctx: MutationCtx, id: Id<'messages'>) {
   return { m, me, channel };
 }
 
+/** Whether this member may still change a message: they must be able to comment in its channel, where
+ *  the channel is filed now. Viewing is not enough. The app and the agent API both check it here. */
+export async function assertCanWrite(ctx: MutationCtx, me: Doc<'members'>, m: Doc<'messages'>) {
+  const channel = await ctx.db.get('channels', m.channelId);
+  if (!channel) fail('not_found', 'That message is gone');
+  await assertCanAt(ctx, me, channel, 'chat', 'comment', 'message');
+}
+
 export const edit = mutation({
   args: { id: v.id('messages'), body: v.string() },
   returns: v.null(),
   handler: async (ctx, { id, body }) => {
     const { m, me } = await own(ctx, id);
     if (m.authorId !== me._id) fail('forbidden', 'You can only edit your own messages');
+    await assertCanWrite(ctx, me, m);
     const clean = body.trim();
     if (!clean) fail('bad_request', 'A message cannot be empty; delete it instead');
     const mentions: Id<'members'>[] = [];
@@ -284,6 +297,7 @@ export const remove = mutation({
   handler: async (ctx, { id }) => {
     const { m, me } = await own(ctx, id);
     if (m.authorId !== me._id && !isAdmin(me)) fail('forbidden', 'You can only delete your own messages');
+    await assertCanWrite(ctx, me, m);
     await removeMessage(ctx, m);
     return null;
   },

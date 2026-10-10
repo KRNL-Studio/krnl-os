@@ -32,8 +32,11 @@ type Module = Record<string, any>;
 type ModuleLoader = (path: string) => Promise<Module>;
 type Tx = TransactionSql<Record<string, never>> | Sql<Record<string, never>>;
 
+/** Whose upload this is and which board it may be put on. Recorded with the file. */
+export type UploadGrant = { target: string; owner: string };
+
 export type Storage = {
-  uploadUrl(): Promise<string>;
+  uploadUrl(grant?: UploadGrant): Promise<string>;
   publicUrl(path: string, storageId?: string, context?: StorageContext): string;
   remove(path: string): Promise<void>;
 };
@@ -41,7 +44,7 @@ export type Storage = {
 /** The verified caller follows file links so access can be checked again at download time. */
 export type StorageContext = {
   identity: Identity | null;
-  credential?: { tokenHash: string; agent: string; mcp?: boolean };
+  credential?: { tokenHash: string; agent: string; mcp?: boolean; grant?: string };
 };
 
 export type EngineConfig = {
@@ -282,6 +285,48 @@ export function topicFor(scope: string): string {
 /** What a client should listen to, to know when this request's reads change. */
 export function depsOf(root: Root): { topic: string; tables: string[] }[] {
   return [...root.reads].map(([scope, tables]) => ({ topic: topicFor(scope), tables: [...tables] }));
+}
+/** Who may listen on which topics: the caller's user and the workspaces they are a current member of. */
+export type TopicAccess = { userId: string; workspaces: Set<string> } | null;
+
+export async function topicAccess(identity: Identity | null): Promise<TopicAccess> {
+  if (!identity) return null;
+  const sql = cfg().sql;
+  const users = (await sql.unsafe(`select id from ${D()} where tbl = 'users' and doc->'tokenIdentifier' = to_jsonb($1::text) limit 1`, [identity.tokenIdentifier])) as unknown as { id: string }[];
+  const userId = users[0]?.id;
+  if (!userId) return null;
+  const memberships = (await sql.unsafe(
+    `select doc->>'workspaceId' as w from ${D()} where tbl = 'members' and doc->'userId' = to_jsonb($1::text) and coalesce((doc->>'removed')::boolean, false) = false`,
+    [userId],
+  )) as unknown as { w: string }[];
+  return { userId, workspaces: new Set(memberships.map((m) => m.w)) };
+}
+
+/** depsOf, limited to topics the caller may listen on. Reads are noted before the app function
+ *  checks access (a private document's read still names its workspace), so a topic is handed
+ *  out only for the caller's own user, workspaces they are a current member of, and documents
+ *  inside those workspaces. Signed-out callers get none. Pass one topicAccess per request. */
+export async function authorizedDepsOf(root: Root, access?: Promise<TopicAccess>): Promise<{ topic: string; tables: string[] }[]> {
+  if (!root.identity || !root.reads.size) return [];
+  const who = await (access ?? topicAccess(root.identity));
+  if (!who) return [];
+  const pinned = [...root.reads.keys()].filter((s) => s.startsWith('id:')).map((s) => s.slice(3));
+  const homes = new Map<string, string | null>();
+  if (pinned.length) {
+    const rows = (await cfg().sql.unsafe(`select id, doc->>'workspaceId' as w from ${D()} where id = any($1::text[])`, [pinned])) as unknown as { id: string; w: string | null }[];
+    for (const r of rows) homes.set(r.id, r.w);
+  }
+  const allowed = (scope: string) => {
+    if (scope === 'global') return true;
+    if (scope.startsWith('u:')) return scope.slice(2) === who.userId;
+    if (scope.startsWith('ws:')) return who.workspaces.has(scope.slice(3));
+    if (scope.startsWith('id:')) {
+      const w = homes.get(scope.slice(3));
+      return !!w && who.workspaces.has(w);
+    }
+    return false;
+  };
+  return [...root.reads].filter(([scope]) => allowed(scope)).map(([scope, tables]) => ({ topic: topicFor(scope), tables: [...tables] }));
 }
 export function writesOf(root: Root): { topic: string; tables: string[] }[] {
   return [...root.writes].map(([scope, tables]) => ({ topic: topicFor(scope), tables: [...tables] }));
@@ -1203,8 +1248,15 @@ function installGlobal() {
   };
 }
 
+/** A link to upload one file for `grant`: single use, and only for that target. */
+export async function mintUploadUrl(grant: UploadGrant): Promise<string> {
+  const s = cfg().storage;
+  if (!s) throw new Error('File storage is not configured');
+  return s.uploadUrl(grant);
+}
+
 /** Insert a `_storage` row for an uploaded file (used by the upload endpoint). */
-export async function recordUpload(meta: { path: string; size: number; sha256: string; contentType: string | null }): Promise<string> {
+export async function recordUpload(meta: { path: string; size: number; sha256: string; contentType: string | null; grant?: UploadGrant }): Promise<string> {
   const active = als.getStore();
   const db = active?.kind === 'mutation' ? dbOf(active) : cfg().sql;
   const t = tableFor('', '_storage');
