@@ -270,6 +270,8 @@ async function pair(site, code) {
     dirs: old.dirs && Object.keys(old.dirs).length ? old.dirs : { default: '~' },
     maxConcurrent: old.maxConcurrent ?? 1,
     timeoutMinutes: old.timeoutMinutes ?? 60,
+    // The owner's opt-out survives re-pairing: an absent setting would otherwise load as on.
+    ...(typeof old.autoUpdate === 'boolean' ? { autoUpdate: old.autoUpdate } : {}),
   };
   fs.mkdirSync(path.dirname(CONFIG_PATH), { recursive: true, mode: 0o700 });
   fs.writeFileSync(CONFIG_PATH, JSON.stringify(config, null, 2) + '\n', { mode: 0o600 });
