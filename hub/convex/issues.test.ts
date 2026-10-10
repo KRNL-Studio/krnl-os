@@ -149,3 +149,13 @@ test('a drop anchored on a card that is no longer in that column, or in another 
   expect(todo.map((r) => r.issue.title)).toEqual(['A', 'M']);
 });
 
+test('deleting a busy issue removes all of its activity', async () => {
+  const { t, owner, vale, priyaId } = await world();
+  const i = await owner.mutation(api.issues.create, { projectId: vale, title: 'Busy' });
+  await t.run(async (ctx) => {
+    for (let n = 0; n < 600; n++) await ctx.db.insert('issueActivity', { issueId: i.id, authorId: priyaId, kind: 'comment', body: `Note ${n}` });
+  });
+  await owner.mutation(api.issues.remove, { issueId: i.id });
+  const left = await t.run((ctx) => ctx.db.query('issueActivity').withIndex('by_issueId', (q) => q.eq('issueId', i.id)).take(5));
+  expect(left).toEqual([]);
+});

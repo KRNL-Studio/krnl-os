@@ -475,8 +475,12 @@ export const remove = mutation({
     // Deleting is editing: the issue's current project access and folder decide it, before the creator/admin rule.
     await assertCanAt(ctx, me, issue, 'issues', 'edit', 'issue');
     if (issue.creatorId !== me._id && !isAdmin(me)) fail('forbidden', 'Only whoever filed it, or an admin, can delete an issue');
-    const activity = await ctx.db.query('issueActivity').withIndex('by_issueId', (q) => q.eq('issueId', issueId)).take(1000);
-    for (const a of activity) await ctx.db.delete('issueActivity', a._id);
+    // All of it goes, in batches, so no comment or change is left pointing at a deleted issue.
+    for (;;) {
+      const batch = await ctx.db.query('issueActivity').withIndex('by_issueId', (q) => q.eq('issueId', issueId)).take(500);
+      if (!batch.length) break;
+      for (const a of batch) await ctx.db.delete('issueActivity', a._id);
+    }
     await ctx.db.delete('issues', issueId);
     return null;
   },
