@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useQuery } from 'convex/react';
 import { NavLink, useLocation, useNavigate } from 'react-router';
 import { ChevronRight, CircleDot, FileText, Database, Folder as FolderIcon, FolderOpen, FolderPlus, Hash, Waypoints } from 'lucide-react';
@@ -65,9 +65,16 @@ function FolderNode({ folder, tree, items, root }: { folder: Folder; tree: Folde
   const drop = useDropInto(folder.projectId, folder._id);
   const canOrganise = useCanOrganise(folder.projectId);
   const empty = !children.length && !mine.length;
+  // The sidebar scrolls to the folder you are in, so it is never hidden below the fold.
+  const rowRef = useRef<HTMLDivElement>(null);
+  const atFolder = pathname === to;
+  useEffect(() => {
+    if (atFolder) rowRef.current?.scrollIntoView({ block: 'nearest' });
+  }, [atFolder]);
   return (
     <SidebarMenuSubItem>
       <div
+        ref={rowRef}
         {...drop.props}
         {...dragProps({ kind: 'folder', id: folder._id, projectId: folder.projectId }, canOrganise)}
         className={cn(
@@ -111,9 +118,14 @@ function FiledItem({ item, root, projectId }: { item: Filed; root: string; proje
   const { pathname } = useLocation();
   const to = `${root}/${ROUTE[item.kind]}/${item.id}`;
   const Icon = ICON[item.kind];
+  const active = pathname.startsWith(to);
+  const itemRef = useRef<HTMLLIElement>(null);
+  useEffect(() => {
+    if (active) itemRef.current?.scrollIntoView({ block: 'nearest' });
+  }, [active]);
   return (
-    <SidebarMenuSubItem>
-      <SidebarMenuSubButton isActive={pathname.startsWith(to)} render={<NavLink to={to} {...dragProps({ kind: item.kind, id: item.id, projectId })} />}>
+    <SidebarMenuSubItem ref={itemRef}>
+      <SidebarMenuSubButton isActive={active} render={<NavLink to={to} {...dragProps({ kind: item.kind, id: item.id, projectId })} />}>
         {item.kind === 'doc' && item.icon ? <span className="w-3.5 shrink-0 text-center text-xs leading-none" aria-hidden>{item.icon}</span> : <Icon className={TONE[item.kind]} aria-hidden />}
         <span>{item.kind === 'issue' && item.key ? `${item.key} ${item.title}` : item.title}</span>
       </SidebarMenuSubButton>

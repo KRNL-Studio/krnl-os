@@ -297,6 +297,20 @@ test('a database filed in a folder is listed there, and moves up with the folder
   expect(await databasesIn()).toEqual([]);
 });
 
+test('a folder lists its pages with their type, status and update time, and its databases with their row count', async () => {
+  const { ws, res, priya } = await world();
+  const folder = await priya.mutation(api.folders.create, { projectId: res, name: 'Playbooks' });
+  const page = await priya.mutation(api.docs.create, { workspaceId: ws, projectId: res, folderId: folder, title: 'Bounce handling' });
+  await priya.mutation(api.databases.create, { workspaceId: ws, projectId: res, folderId: folder, name: 'Leads' });
+  const inside = (await priya.query(api.folders.contents, { projectId: res }))!.filter((item) => item.folderId === folder);
+  expect(inside).toEqual(
+    expect.arrayContaining([
+      expect.objectContaining({ kind: 'doc', id: page, docType: 'note', status: 'draft', updatedAt: expect.any(Number) }),
+      expect.objectContaining({ kind: 'database', title: 'Leads', rowCount: 0 }),
+    ]),
+  );
+});
+
 test('a workspace cannot take a folder past the folder read cap, where it would be invisible', async () => {
   const { t, ws, res, priya } = await world();
   await t.run(async (ctx) => {

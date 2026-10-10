@@ -7,6 +7,8 @@ import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '@/components/ui/dropdown-menu';
+import { formatDistanceToNowStrict } from 'date-fns';
+import { DocStatusBadge, DocTypeTag } from '@/knowledge/DocBadges';
 import { Empty, PageHeader } from '@/shell/PageHeader';
 import { homeCrumb } from '@/shell/crumbs';
 import { useCan, useProject, useWorkspace } from '@/shell/workspace';
@@ -20,9 +22,7 @@ import { dragProps, useCanOrganise, useFileItem, useFolders, type ItemKind } fro
 const KINDS: { kind: ItemKind; label: string; icon: typeof Hash; tone: string; route: string }[] = [
   { kind: 'channel', label: 'Channels', icon: Hash, tone: 'text-room-chat', route: 'chat' },
   { kind: 'issue', label: 'Issues', icon: CircleDot, tone: 'text-room-issues', route: 'issues' },
-  { kind: 'doc', label: 'Docs', icon: FileText, tone: 'text-room-docs', route: 'docs' },
   { kind: 'board', label: 'Boards', icon: Waypoints, tone: 'text-room-boards', route: 'boards' },
-  { kind: 'database', label: 'Databases', icon: Database, tone: 'text-room-docs', route: 'databases' },
 ];
 const FEATURE = { channel: 'chat', issue: 'issues', doc: 'docs', board: 'boards', database: 'docs' } as const;
 
@@ -38,6 +38,7 @@ export function FolderPage() {
   const fileItem = useFileItem();
   const createDoc = useMutation(api.docs.create);
   const createBoard = useMutation(api.boards.create);
+  const createDatabase = useMutation(api.databases.create);
   const [making, setMaking] = useState<null | 'folder' | 'issue' | 'channel'>(null);
   const canOrganise = useCanOrganise(projectId!);
   const can = {
@@ -50,7 +51,7 @@ export function FolderPage() {
   if (!folder) {
     return (
       <>
-        <PageHeader trail={[homeCrumb(w, entry.project._id), { label: 'Folder' }]} />
+        <PageHeader trail={[homeCrumb(w, entry.project._id), { label: 'Knowledge', to: `/w/${w.workspace._id}/p/${entry.project._id}/docs` }, { label: 'Folder' }]} />
         <Empty title="This folder is not here">It may have been deleted, or it is a folder you cannot see.</Empty>
       </>
     );
@@ -59,14 +60,20 @@ export function FolderPage() {
   for (let f = folder.parentId ? tree.byId.get(folder.parentId) : undefined; f; f = f.parentId ? tree.byId.get(f.parentId) : undefined) ancestors.unshift(f);
   const subfolders = tree.children(folder._id);
   const items = (contents ?? []).filter((i) => i.folderId === folder._id);
+  // Pages (newest first), then databases by name: the folder's knowledge in one list.
+  const pagesAndDatabases = [
+    ...items.filter((i) => i.kind === 'doc').sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0)),
+    ...items.filter((i) => i.kind === 'database').sort((a, b) => a.title.localeCompare(b.title)),
+  ];
   const counts = (id: Id<'folders'>) => {
     const inside = tree.within(id);
     const n = (contents ?? []).filter((i) => inside.has(i.folderId)).length + inside.size - 1;
     return n ? `${n} inside` : 'Empty';
   };
-  const newThing = async (kind: 'doc' | 'board') => {
+  const newThing = async (kind: 'doc' | 'board' | 'database') => {
     try {
       if (kind === 'doc') navigate(`${base}/docs/${await createDoc({ workspaceId: w.workspace._id, projectId: entry.project._id, folderId: folder._id })}?new=1`);
+      else if (kind === 'database') navigate(`${base}/databases/${await createDatabase({ workspaceId: w.workspace._id, projectId: entry.project._id, folderId: folder._id, name: 'Untitled database' })}`);
       else navigate(`${base}/boards/${await createBoard({ workspaceId: w.workspace._id, projectId: entry.project._id, folderId: folder._id })}`);
     } catch (e) {
       toast.error(errorText(e));
@@ -79,6 +86,7 @@ export function FolderPage() {
       <PageHeader
         trail={[
           homeCrumb(w, entry.project._id),
+          { label: 'Knowledge', to: `${base}/docs` },
           ...ancestors.map((a) => ({ label: a.name, to: `${base}/f/${a._id}` })),
           {
             label: (
@@ -100,7 +108,8 @@ export function FolderPage() {
               {canOrganise && <DropdownMenuItem onClick={() => setMaking('folder')}><FolderPlus /> Folder</DropdownMenuItem>}
               {can.chat && <DropdownMenuItem onClick={() => setMaking('channel')}><Hash className="text-room-chat" /> Channel</DropdownMenuItem>}
               {can.issues && <DropdownMenuItem onClick={() => setMaking('issue')}><CircleDot className="text-room-issues" /> Issue</DropdownMenuItem>}
-              {can.docs && <DropdownMenuItem onClick={() => void newThing('doc')}><FileText className="text-room-docs" /> Doc</DropdownMenuItem>}
+              {can.docs && <DropdownMenuItem onClick={() => void newThing('doc')}><FileText className="text-room-docs" /> Page</DropdownMenuItem>}
+              {can.docs && <DropdownMenuItem onClick={() => void newThing('database')}><Database className="text-room-docs" /> Database</DropdownMenuItem>}
               {can.boards && <DropdownMenuItem onClick={() => void newThing('board')}><Waypoints className="text-room-boards" /> Board</DropdownMenuItem>}
             </DropdownMenuContent>
           </DropdownMenu>
@@ -128,6 +137,55 @@ export function FolderPage() {
                   </Link>
                 </li>
               ))}
+            </ul>
+          </section>
+        )}
+        {pagesAndDatabases.length > 0 && (
+          <section aria-label="Pages and databases">
+            <h2 className="mb-2 px-1 text-xs font-medium text-muted-foreground">
+              Pages and databases <span className="font-normal">{pagesAndDatabases.length}</span>
+            </h2>
+            <ul className="divide-y divide-border/70 overflow-hidden rounded-xl border border-border/70 bg-card">
+              {pagesAndDatabases.map((i) => {
+                const isDatabase = i.kind === 'database';
+                return (
+                  <li key={i.kind + i.id} className="flex min-h-11 items-center gap-2 pr-2">
+                    <Link
+                      to={`${base}/${isDatabase ? 'databases' : 'docs'}/${i.id}`}
+                      {...dragProps({ kind: i.kind, id: i.id, projectId: projectId! }, can.docs)}
+                      className="folder-page-row flex min-w-0 flex-1 items-center gap-3 self-stretch px-4 py-2.5 text-base hover:bg-muted/50"
+                    >
+                      {i.icon ? (
+                        <span className="w-4 shrink-0 text-center leading-none" aria-hidden>{i.icon}</span>
+                      ) : isDatabase ? (
+                        <Database className="size-4 shrink-0 text-room-docs" aria-hidden />
+                      ) : (
+                        <FileText className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+                      )}
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate font-medium">{i.title}</span>
+                        <span className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+                          {isDatabase ? (
+                            <>
+                              <span className="rounded-sm border px-1.5 py-px">Database</span>
+                              <span>{(i.rowCount ?? 0).toLocaleString('en-IN')} rows</span>
+                            </>
+                          ) : (
+                            <>
+                              <DocTypeTag docType={i.docType} />
+                              <DocStatusBadge status={i.status} />
+                            </>
+                          )}
+                        </span>
+                      </span>
+                      {!isDatabase && i.updatedAt !== undefined && (
+                        <span className="hidden shrink-0 text-xs text-muted-foreground sm:inline">{formatDistanceToNowStrict(i.updatedAt, { addSuffix: true })}</span>
+                      )}
+                    </Link>
+                    {can.docs && <FolderPicker compact projectId={projectId!} value={folder._id} onChange={(to) => void fileItem(i.kind, i.id, to)} />}
+                  </li>
+                );
+              })}
             </ul>
           </section>
         )}

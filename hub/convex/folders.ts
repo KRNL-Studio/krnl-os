@@ -310,6 +310,10 @@ const filed = v.object({
   key: v.optional(v.string()), // an issue's VAL-12
   status: v.optional(v.string()),
   icon: v.optional(v.string()),
+  // A page's type and update time, and a database's row count, so a folder can list them in full.
+  docType: v.optional(v.string()),
+  updatedAt: v.optional(v.number()),
+  rowCount: v.optional(v.number()),
 });
 
 /** What is filed in a project's folders, that this member can see. Unfiled things are on the project's own pages. */
@@ -341,9 +345,9 @@ export const contents = query({
       if (p.docs !== 'none') {
         // A top page is filed here; its child pages go wherever it is.
         const rows = await ctx.db.query('docs').withIndex('by_folderId', (q) => q.eq('folderId', folderId)).take(FOLDER_CONTENTS);
-        for (const d of rows) if (!d.databaseRowId && !d.databaseTemplateId && !d.archived && !d.parentId) out.push({ kind: 'doc', id: d._id, folderId, title: d.title, icon: d.icon });
+        for (const d of rows) if (!d.databaseRowId && !d.databaseTemplateId && !d.archived && !d.parentId) out.push({ kind: 'doc', id: d._id, folderId, title: d.title, icon: d.icon, status: d.status ?? 'draft', docType: d.docType ?? 'note', updatedAt: d.updatedAt });
         const databases = await ctx.db.query('databases').withIndex('by_folderId', (q) => q.eq('folderId', folderId)).take(FOLDER_CONTENTS);
-        for (const d of databases) if (!d.archived) out.push({ kind: 'database', id: d._id, folderId, title: d.name, icon: d.icon });
+        for (const d of databases) if (!d.archived) out.push({ kind: 'database', id: d._id, folderId, title: d.name, icon: d.icon, rowCount: d.rowCount });
       }
       if (p.boards !== 'none') {
         const rows = await ctx.db.query('boards').withIndex('by_folderId', (q) => q.eq('folderId', folderId)).take(FOLDER_CONTENTS);

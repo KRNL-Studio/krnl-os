@@ -22,7 +22,8 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
-import { NativeSelect } from '@/components/NativeSelect';
+import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { Avatar } from '@/shell/Avatar';
 import { isAdmin, useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
@@ -52,18 +53,24 @@ export function FolderFilter({ tree, value, onChange }: { tree: FolderTree; valu
     if (value !== 'all' && value !== 'none' && !tree.byId.has(value as Id<'folders'>)) onChange('all');
   }, [tree, value, onChange]);
   if (!tree.folders.length) return null;
+  const options = [
+    { value: 'all', label: 'All folders' },
+    { value: 'none', label: 'Not in a folder' },
+    ...tree.flat.map(({ folder, depth }) => ({ value: folder._id, label: `${'\u00A0\u00A0'.repeat(depth)}${folder.name}` })),
+  ];
   return (
-    <NativeSelect
-      className="folder-filter"
-      aria-label="Folder filter"
-      value={value}
-      onChange={onChange}
-      options={[
-        { value: 'all', label: 'All folders' },
-        { value: 'none', label: 'Not in a folder' },
-        ...tree.flat.map(({ folder, depth }) => ({ value: folder._id, label: `${' '.repeat(depth)}${folder.name}` })),
-      ]}
-    />
+    <Select items={options} value={value} onValueChange={(next) => onChange(next ?? 'all')}>
+      <SelectTrigger size="sm" aria-label="Folder filter" className="folder-filter min-w-40">
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent>
+        {options.map((option) => (
+          <SelectItem key={option.value} value={option.value}>
+            {option.label}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
   );
 }
 
@@ -208,7 +215,7 @@ export function FolderAccessDialog({ folderId, onClose }: { folderId: Id<'folder
           <p className="text-base text-muted-foreground">Only an owner or admin can change this.</p>
         ) : (
           <>
-            <div role="radiogroup" aria-label="Access" className="grid gap-1">
+            <RadioGroup value={restricted ? 'some' : 'all'} onValueChange={(next) => setMode(next as 'all' | 'some')} aria-label="Access" className="grid gap-1">
               {(
                 [
                   ['all', data.inherited ? 'Everyone who can see the folder it is in' : 'Everyone who can see the project'],
@@ -216,11 +223,11 @@ export function FolderAccessDialog({ folderId, onClose }: { folderId: Id<'folder
                 ] as const
               ).map(([key, label]) => (
                 <label key={key} className="flex min-h-10 cursor-pointer items-center gap-3 rounded-lg px-2 hover:bg-muted/60">
-                  <input type="radio" name="folder-access" className="size-4 accent-primary" checked={restricted === (key === 'some')} onChange={() => setMode(key)} />
+                  <RadioGroupItem value={key} aria-label={label} />
                   <span className="flex items-center gap-1.5">{key === 'some' && <Lock className="size-3.5 text-muted-foreground" aria-hidden />}{label}</span>
                 </label>
               ))}
-            </div>
+            </RadioGroup>
             {restricted && (
               <ul className="folder-people -mx-1 max-h-72 overflow-y-auto border-t pt-2" aria-label="People">
                 {data.people.map((p) => {
