@@ -45,6 +45,8 @@ class Entry {
   watchers = 0;
   inflight: Promise<void> | null = null;
   again = false;
+  failures = 0;
+  retryTimer: ReturnType<typeof setTimeout> | null = null;
   constructor(
     readonly key: string,
     readonly name: string,
@@ -53,6 +55,12 @@ class Entry {
 }
 
 type Pending = { kind: Kind; name: string; args: any; resolve: (r: Result) => void };
+type Call = { kind: Kind; name: string; args: any };
+
+/** Marks a request that failed in transit, as opposed to an answer from the server. */
+const NETWORK = 'network';
+const UNCERTAIN =
+  'The connection dropped before the server confirmed this change, so it may or may not have been saved. Check before trying again.';
 
 export type ClientOptions = { realtimeUrl?: string; realtimeKey?: string; apiBase?: string };
 
@@ -66,6 +74,7 @@ export class ConvexReactClient {
   private onAuthChange: ((isAuthenticated: boolean) => void) | null = null;
   private databasePatches: Promise<void> = Promise.resolve();
   private topics = new Map<string, { channel: RealtimeChannel; count: number }>();
+  private mutations: Promise<unknown> = Promise.resolve();
   private hiddenAt = 0;
   readonly realtime: RealtimeClient | null;
   private readonly base: string;
@@ -115,13 +124,22 @@ export class ConvexReactClient {
   /* ------------------------------------------------------------ transport */
 
   private call(kind: Kind, name: string, args: any): Promise<Result> {
-    return new Promise((resolve) => {
-      this.queue.push({ kind, name, args, resolve });
-      if (!this.flushing) {
-        this.flushing = true;
-        setTimeout(() => void this.flush(), 0);
-      }
-    });
+    if (kind === 'query') {
+      return new Promise((resolve) => {
+        this.queue.push({ kind, name, args, resolve });
+        if (!this.flushing) {
+          this.flushing = true;
+          setTimeout(() => void this.flush(), 0);
+        }
+      });
+    }
+    const send = () => this.post([{ kind, name, args }], false).then(([r]) => r);
+    if (kind === 'action') return send();
+    // Mutations go out one request at a time, in the order they were made. The server runs the calls
+    // of one request concurrently, so a retried earlier write could otherwise commit after a later one.
+    const sent = this.mutations.then(send);
+    this.mutations = sent.catch(() => {});
+    return sent;
   }
 
   private async flush() {
@@ -132,11 +150,20 @@ export class ConvexReactClient {
       setTimeout(() => void this.flush(), 0);
     }
     if (!batch.length) return;
+    const results = await this.post(batch, true);
+    batch.forEach((p, i) => p.resolve(results[i] ?? { status: 'error', errorMessage: 'No result', code: NETWORK }));
+  }
+
+  /** One request to /api/rpc. Queries only read, so a failed request is sent again. A write is sent
+   *  once: when the connection fails, it may already have run, and sending it again would repeat it.
+   *  A 401 is repeated with a fresh token, since the server rejects an unauthenticated request before
+   *  running anything. */
+  private async post(calls: Call[], resend: boolean): Promise<Result[]> {
     const body = JSON.stringify({
-      calls: batch.map((p) => ({ kind: p.kind, path: p.name, args: convexToJson((p.args ?? {}) as Value) })),
+      calls: calls.map((c) => ({ kind: c.kind, path: c.name, args: convexToJson((c.args ?? {}) as Value) })),
     });
-    let results: Result[] | null = null;
-    for (let attempt = 0; attempt < 4 && !results; attempt++) {
+    const failed = (message: string): Result[] => calls.map(() => ({ status: 'error', errorMessage: message, code: NETWORK }));
+    for (let attempt = 0; ; attempt++) {
       try {
         const token = await this.token(attempt > 0);
         const res = await fetch(`${this.base}/api/rpc`, {
@@ -144,20 +171,18 @@ export class ConvexReactClient {
           headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
           body,
         });
-        if (res.status === 401 && attempt < 1) continue;
         if (res.status === 401) {
-          results = batch.map(() => ({ status: 'error', errorMessage: 'Unauthenticated', code: 'unauthenticated' }));
-          break;
+          if (attempt < 1) continue;
+          return calls.map(() => ({ status: 'error', errorMessage: 'Unauthenticated', code: 'unauthenticated' }));
         }
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        results = ((await res.json()) as { results: Result[] }).results;
+        return ((await res.json()) as { results: Result[] }).results;
       } catch (e) {
-        if (attempt === 3)
-          results = batch.map(() => ({ status: 'error', errorMessage: (e as Error).message || 'Network error' }));
-        else await new Promise((r) => setTimeout(r, 300 * 2 ** attempt));
+        if (!resend) return failed(UNCERTAIN);
+        if (attempt >= 3) return failed((e as Error).message || 'Network error');
+        await new Promise((r) => setTimeout(r, 300 * 2 ** attempt));
       }
     }
-    batch.forEach((p, i) => p.resolve(results![i] ?? { status: 'error', errorMessage: 'No result' }));
   }
 
   /* ------------------------------------------------------------ queries */
@@ -182,12 +207,19 @@ export class ConvexReactClient {
         if (r.status === 'success') {
           e.value = jsonToConvex(r.value);
           e.error = null;
+          e.failures = 0;
           this.setDeps(e, r.deps ?? []);
+          e.loaded = true;
+        } else if (r.code === NETWORK) {
+          // The connection failed, not the query. Keep what was shown and try again soon. Nothing is
+          // thrown into the UI: an error thrown while rendering unmounts the whole app.
+          e.stale = true;
+          this.retryLater(e);
         } else {
           e.error = toError(r);
           e.stale = true;
+          e.loaded = true;
         }
-        e.loaded = true;
       } while (e.again);
       e.inflight = null;
       this.emit(e);
@@ -197,6 +229,16 @@ export class ConvexReactClient {
 
   private emit(e: Entry) {
     for (const l of [...e.listeners]) l();
+  }
+
+  /** After a connection failure, fetch again with growing pauses (1s up to 30s) while anything watches it. */
+  private retryLater(e: Entry) {
+    if (e.retryTimer) return;
+    const delay = Math.min(30_000, 1_000 * 2 ** e.failures++);
+    e.retryTimer = setTimeout(() => {
+      e.retryTimer = null;
+      if (e.watchers > 0 && !e.inflight) void this.fetchEntry(e);
+    }, delay);
   }
 
   private refreshAll() {
@@ -283,17 +325,14 @@ export class ConvexReactClient {
       return;
     }
     if (!this.realtime) return;
-    let subscribedOnce = false;
     const channel = this.realtime.channel(topic, { config: { broadcast: { self: false }, private: false } });
     channel.on('broadcast', { event: 'changed' }, (msg) =>
       this.changed(topic, (msg.payload?.tables as string[]) ?? []),
     );
     channel.subscribe((status) => {
-      if (status === REALTIME_SUBSCRIBE_STATES.SUBSCRIBED) {
-        // After a reconnect, anything may have changed while we were away.
-        if (subscribedOnce) this.changed(topic, null);
-        subscribedOnce = true;
-      }
+      // A write made before this subscription was live was never broadcast to us, and after a reconnect
+      // anything may have changed while we were away. Either way, refresh what depends on the topic.
+      if (status === REALTIME_SUBSCRIBE_STATES.SUBSCRIBED) this.changed(topic, null);
     });
     this.topics.set(topic, { channel, count: 1 });
   }
@@ -393,8 +432,13 @@ export class ConvexReactClient {
           });
           for (const e of pages) {
             if (result.status === 'error') {
-              e.error = toError(result);
-              this.emit(e);
+              if (result.code === NETWORK) {
+                e.stale = true;
+                this.retryLater(e);
+              } else {
+                e.error = toError(result);
+                this.emit(e);
+              }
               continue;
             }
             const delta = jsonToConvex(result.value) as ViewResult & {

@@ -331,6 +331,7 @@ export default defineSchema({
     editedAt: v.optional(v.number()),
     replyCount: v.optional(v.number()),
     lastReplyAt: v.optional(v.number()),
+    voices: v.optional(v.array(v.id('members'))), // on a thread's root: everyone who has spoken in it (lib/threads.ts)
     createdAt: v.optional(v.number()), // when it was really said, for imported history
   })
     .index('by_workspaceId', ['workspaceId'])
