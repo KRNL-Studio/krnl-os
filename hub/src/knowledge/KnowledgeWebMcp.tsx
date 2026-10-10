@@ -62,7 +62,8 @@ function WorkspaceTools({ workspaceId }: { workspaceId: Id<'workspaces'> }) {
       search: (query, cursor) =>
         client.query(api.knowledge.search, {
           workspaceId,
-          query,
+          workspace: true,
+          q: query,
           type: 'doc',
           paginationOpts: { numItems: 20, cursor: cursor ?? null },
         }),
