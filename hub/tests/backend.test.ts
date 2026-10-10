@@ -284,6 +284,8 @@ test('database edits patch only the announced row, including filter membership a
   const off = client.subscribe(name, args, () => {});
   const current = () => client.current(name, args).value;
   await expect.poll(() => current()?.rows.length).toBe(1);
+  // The first load, then the refresh that joining the topic makes. Count only once both have gone out.
+  await expect.poll(() => requests.filter((p) => p === name).length).toBe(2);
   const queriesBefore = requests.filter((p) => p === name).length;
   t.notices.length = 0;
   await owner.mutation(api.databases.rowsUpdate, { databaseId, edits: [{ rowId: ids[0], values: { amount: 10 } }] });
