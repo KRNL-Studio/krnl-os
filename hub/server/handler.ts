@@ -17,7 +17,10 @@ import { configuredMcpOrigin, mcpResource } from './mcpConfig';
 import { createTools } from '../public/agent/atlas-tools.mjs';
 import { appModules, moduleLoaders } from './modules';
 
-const SCHEMA = 'atlas';
+// `atlas` in every deployment. Tests set ATLAS_SCHEMA so each run boots on its own schema and
+// never resets one another suite is using. It is spliced into SQL, so only a plain name is accepted.
+const SCHEMA = process.env.ATLAS_SCHEMA ?? 'atlas';
+if (!/^[a-z_][a-z0-9_]{0,62}$/.test(SCHEMA)) throw new Error(`Invalid ATLAS_SCHEMA: ${SCHEMA}`);
 let sql: postgres.Sql<Record<string, never>> | null = null;
 
 function boot() {
