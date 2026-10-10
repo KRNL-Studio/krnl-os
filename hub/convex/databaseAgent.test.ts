@@ -349,3 +349,24 @@ test('agent template creation uses defaults, explicit overrides and the same ACL
   for (const name of ['atlas_db_templates', 'atlas_db_forms'])
     expect(createTools().find((t) => t.name === name)!.readOnly).toBe(true);
 });
+test('a large filtered update confirms when the rows are unchanged, even with a read-time formula', async () => {
+  const { database, call } = await fixture();
+  await call('db_rows_add', {
+    database,
+    rows: Array.from({ length: 60 }, (_, i) => ({ Name: `Lead ${i}`, Amount: i })),
+  });
+  await call('db_property_add', {
+    database,
+    property: {
+      id: 'double',
+      name: 'Double',
+      type: 'formula',
+      settings: { formula: { expression: 'prop("Amount") * 2', resultType: 'number' } },
+    },
+  });
+  const update = { database, filters: { property: 'Amount', op: 'gte', value: 0 }, values: { Status: 'Done' } };
+  const preview = await call('db_rows_update', update);
+  expect(preview).toMatchObject({ dryRun: true, count: 60 });
+  const applied = await call('db_rows_update', { ...update, confirmation: preview.confirmation });
+  expect(applied.updated).toBe(60);
+});

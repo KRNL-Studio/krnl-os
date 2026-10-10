@@ -441,16 +441,25 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
   const batchId = a.batch_id === undefined ? crypto.randomUUID() : text(a.batch_id, 'Batch ID');
   if (a.dry_run === true || page.rows.length > 50) {
     const expiresAt = Date.now() + 15 * 60_000;
+    // Snapshot the stored rows, as confirmation reads them. Page rows carry computed values that are not stored.
+    const stored = new Map(
+      (
+        (await databaseRowsFor(database._id, database.properties, {
+          rowIds: page.rows.map((row) => row._id),
+        })) as Doc<'databaseRows'>[]
+      ).map((row) => [row._id, row]),
+    );
     const confirmation = await ctx.db.insert('databaseConfirmations', {
       workspaceId: me.workspaceId,
       databaseId: database._id,
       by: me._id,
       signature,
       targets: await Promise.all(
-        page.rows.map(async (row) => ({
-          rowId: row._id as Id<'databaseRows'>,
-          snapshot: await rowSnapshot(row as Doc<'databaseRows'>),
-        })),
+        page.rows.map(async (row) => {
+          const raw = stored.get(row._id as Id<'databaseRows'>);
+          if (!raw) fail('not_found', 'A row is unavailable in this database');
+          return { rowId: row._id as Id<'databaseRows'>, snapshot: await rowSnapshot(raw) };
+        }),
       ),
       totalMatched: page.total,
       cursor: page.cursor,
