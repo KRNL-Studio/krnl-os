@@ -578,3 +578,27 @@ test('creation undo keeps page, hierarchy and incoming relation side effects', a
     ).total,
   ).toBe(1);
 });
+test('undoing an early edit conflicts with a later edit that returned the cell to the same value', async () => {
+  const { owner, databaseId } = await fixture();
+  const { ids } = await owner.mutation(api.databases.rowsAdd, { databaseId, rows: [{ title: 'Cell', amount: 0 }] });
+  const edit = (amount: number) =>
+    owner.mutation(api.databases.rowsUpdate, { databaseId, edits: [{ rowId: ids[0], values: { amount } }] });
+  const first = await edit(1);
+  await edit(2);
+  await edit(1);
+  const undone = await owner.mutation(api.databases.undo, { databaseId, batchId: first.batchId, undoId: 'undo-aba' });
+  expect(undone).toMatchObject({ conflicts: 1, restored: 0 });
+  expect((await owner.query(api.databases.row, { databaseId, rowId: ids[0] }))!.values.amount).toBe(1);
+});
+test('an undone later edit does not block undoing the earlier one', async () => {
+  const { owner, databaseId } = await fixture();
+  const { ids } = await owner.mutation(api.databases.rowsAdd, { databaseId, rows: [{ title: 'Cell', amount: 0 }] });
+  const edit = (amount: number) =>
+    owner.mutation(api.databases.rowsUpdate, { databaseId, edits: [{ rowId: ids[0], values: { amount } }] });
+  const first = await edit(1);
+  const second = await edit(2);
+  await owner.mutation(api.databases.undo, { databaseId, batchId: second.batchId, undoId: 'undo-second' });
+  const undone = await owner.mutation(api.databases.undo, { databaseId, batchId: first.batchId, undoId: 'undo-first' });
+  expect(undone).toMatchObject({ conflicts: 0, restored: 1 });
+  expect((await owner.query(api.databases.row, { databaseId, rowId: ids[0] }))!.values.amount).toBe(0);
+});

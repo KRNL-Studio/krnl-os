@@ -200,6 +200,8 @@ export default defineSchema({
     undoDatabaseId: v.optional(v.id('databases')),
     derived: v.optional(v.boolean()),
     undoneBy: v.optional(v.string()),
+    // Set on the record an undo writes, so later undos do not count it as a later edit.
+    undo: v.optional(v.boolean()),
     pending: v.optional(v.boolean()),
   })
     .index('by_rowId', ['rowId'])

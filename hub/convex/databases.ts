@@ -258,6 +258,7 @@ async function change(
   after: unknown,
   batchId: string,
   undoDatabaseId: Id<'databases'> = databaseId,
+  undo = false,
 ) {
   await ctx.db.insert('databaseChanges', {
     workspaceId: me.workspaceId,
@@ -270,6 +271,7 @@ async function change(
     at: Date.now(),
     batchId,
     undoDatabaseId,
+    ...(undo ? { undo: true } : {}),
   });
 }
 export async function updateFor(
@@ -822,6 +824,27 @@ export const undo = mutation({
             continue;
           }
         }
+        // A later edit to this cell that still stands makes the value a different edit, even when it
+        // has returned to the value this undo expects (0 -> 1 -> 2 -> 1). Undone and undo records do not count.
+        const laterEdit = await ctx.db
+          .query('databaseChanges')
+          .withIndex('by_rowId', (q) => q.eq('rowId', c.rowId).gt('_creationTime', c._creationTime))
+          .filter((q) =>
+            q.and(
+              q.eq(q.field('propertyId'), c.propertyId),
+              q.neq(q.field('batchId'), a.batchId),
+              q.neq(q.field('batchId'), a.undoId),
+              q.neq(q.field('undo'), true),
+              q.neq(q.field('pending'), true),
+              q.neq(q.field('derived'), true),
+              q.eq(q.field('undoneBy'), undefined),
+            ),
+          )
+          .first();
+        if (laterEdit) {
+          conflicts++;
+          continue;
+        }
       }
       const creation = await ctx.db
         .query('databaseChanges')
@@ -905,7 +928,7 @@ export const undo = mutation({
           archived: restoredRow.archived,
         });
       }
-      await change(ctx, me, c.databaseId, row._id, c.propertyId, c.after, c.before, a.undoId, database._id);
+      await change(ctx, me, c.databaseId, row._id, c.propertyId, c.after, c.before, a.undoId, database._id, true);
       await ctx.db.patch('databaseChanges', c._id, { undoneBy: a.undoId });
       await refreshComputed(ctx, [row._id]);
       restored++;
