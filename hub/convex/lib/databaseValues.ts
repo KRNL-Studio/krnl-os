@@ -5,6 +5,7 @@ import {
   rollupOperations,
   filterOps,
   propertyTypes,
+  validDate,
   type CellValue,
   type Filter,
   type Property,
@@ -156,14 +157,6 @@ export function validateCell(p: Property, value: unknown): CellValue {
     }
   }
   return value as CellValue;
-}
-function validDate(s?: string) {
-  return (
-    typeof s === 'string' &&
-    /^\d{4}-\d{2}-\d{2}(T\d{2}:\d{2}(:\d{2}(\.\d+)?)?(Z|[+-]\d{2}:\d{2})?)?$/.test(s) &&
-    Number.isFinite(Date.parse(s)) &&
-    new Date(`${s.slice(0, 10)}T00:00:00Z`).toISOString().slice(0, 10) === s.slice(0, 10)
-  );
 }
 
 export function validateValues(properties: Property[], values: Values) {

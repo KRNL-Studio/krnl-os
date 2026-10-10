@@ -1,4 +1,4 @@
-import type { CellValue } from './databases';
+import { validDate, type CellValue } from './databases';
 
 export const formulaLimits = { length: 4000, depth: 32, nodes: 512, steps: 10000, output: 100000 } as const;
 export const formulaFunctions = [
@@ -214,8 +214,8 @@ const formatted = (v: FormulaValue): string =>
   v === null ? '' : Array.isArray(v) ? v.map(formatted).join(', ') : typeof v === 'object' ? v.start : String(v);
 function date(v: FormulaValue): Date {
   const s = typeof v === 'object' && v && !Array.isArray(v) ? v.start : typeof v === 'string' ? v : '';
-  if (!/^\d{4}-\d{2}-\d{2}(?:T.*)?$/.test(s) || !Number.isFinite(Date.parse(s)))
-    throw new Error('Expected an ISO date');
+  // The same calendar check as date cells, so 2026-02-30 is an error rather than March 2.
+  if (!validDate(s)) throw new Error('Expected an ISO date');
   return new Date(s);
 }
 const unitMs: Record<string, number> = { second: 1000, minute: 60000, hour: 3600000, day: 86400000, week: 604800000 };
