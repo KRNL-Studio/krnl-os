@@ -16,7 +16,7 @@ import { deviceFor } from './lib/runPolicy';
 import { keepSession } from './lib/sessions';
 import { keyFor, newSecret, sha256 } from './keys';
 import { limiter } from './agentLimits';
-import { post, removeMessage } from './messages';
+import { assertCanWrite, post, removeMessage } from './messages';
 import { commentOn, createIssue, updateIssue } from './issues';
 import { createDoc } from './docs';
 import { keyOwner, searchHistory, searchLabels, sessionWindow } from './history';
@@ -883,6 +883,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const m = id ? await ctx.db.get('messages', id) : null;
     if (!m || m.workspaceId !== me.workspaceId) fail('not_found', 'No such message');
     if (m.authorId !== me._id) fail('forbidden', 'An agent can only delete its own messages');
+    await assertCanWrite(ctx, me, m);
     await removeMessage(ctx, m);
     return { ok: true };
   },

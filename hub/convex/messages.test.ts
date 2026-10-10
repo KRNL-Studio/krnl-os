@@ -80,6 +80,19 @@ test('only the author edits; admins can delete; a root with replies keeps its th
   expect(thread!.replies).toHaveLength(1);
 });
 
+test('a view-only member cannot edit or delete messages they wrote before (SEC-6, CHAT-1)', async () => {
+  const { t, owner, ws, general } = await world();
+  const priya = await join(t, owner, ws, 'Priya');
+  const members = await owner.query(api.members.list, { workspaceId: ws });
+  const priyaId = members.find((m) => m.member.name === 'Priya')!.member._id;
+  const root = await priya.who.mutation(api.messages.send, { channelId: general, body: 'written while I could comment' });
+  await owner.mutation(api.members.setAccess, { memberId: priyaId, perms: { chat: 'view', issues: 'view', docs: 'view', boards: 'view', agents: 'none' } });
+  await expect(priya.who.mutation(api.messages.edit, { id: root, body: 'changed' })).rejects.toThrow(/comment access to chat/);
+  await expect(priya.who.mutation(api.messages.remove, { id: root })).rejects.toThrow(/comment access to chat/);
+  const thread = await owner.query(api.messages.thread, { rootId: root });
+  expect(thread!.root.message.body).toBe('written while I could comment');
+});
+
 test('an inbox item goes once its channel or issue feature is no longer open to the member (SEC-3, INBOX-1)', async () => {
   const { t, owner, ws, vale, valeChat } = await world();
   const all = { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'edit', agents: 'none' } as const;

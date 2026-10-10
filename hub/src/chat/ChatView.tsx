@@ -124,6 +124,7 @@ export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
                 <Message
                   item={r}
                   grouped={grouped && !newDay}
+                  canWrite={canPost}
                   editing={editing === r.message._id}
                   onEdit={() => setEditing(r.message._id)}
                   onDoneEditing={() => setEditing(null)}
@@ -149,7 +150,7 @@ export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
           ref={composer}
           placeholder={`Message #${info?.channel.name ?? ''}`}
           disabled={!canPost}
-          onArrowUpEmpty={() => mineLast && setEditing(mineLast.message._id)}
+          onArrowUpEmpty={() => canPost && mineLast && setEditing(mineLast.message._id)}
           onSend={async (body, { needsReply }) => {
             try {
               await send({ channelId, body, needsReply });
@@ -216,7 +217,7 @@ function Thread({ rootId, canPost }: { rootId: Id<'messages'>; canPost: boolean 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       <div ref={feedRef} onScroll={onFeedScroll} className="feed-scroll min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain py-2 max-md:px-2"><div>
-        <Message item={t.root} grouped={false} inThread editing={editing === t.root.message._id} onEdit={() => setEditing(t.root.message._id)} onDoneEditing={() => setEditing(null)} />
+        <Message item={t.root} grouped={false} inThread canWrite={canPost} editing={editing === t.root.message._id} onEdit={() => setEditing(t.root.message._id)} onDoneEditing={() => setEditing(null)} />
         <div className="mx-4 my-2 flex items-center gap-2 text-xs text-muted-foreground">
           {t.replies.length} {t.replies.length === 1 ? 'reply' : 'replies'}
           <span className="h-px flex-1 bg-border" />
@@ -226,6 +227,7 @@ function Thread({ rootId, canPost }: { rootId: Id<'messages'>; canPost: boolean 
             key={r.message._id}
             item={r}
             inThread
+            canWrite={canPost}
             grouped={i > 0 && t.replies[i - 1].message.authorId === r.message.authorId}
             editing={editing === r.message._id}
             onEdit={() => setEditing(r.message._id)}
@@ -278,6 +280,7 @@ function Message({
   item,
   grouped,
   inThread = false,
+  canWrite,
   editing,
   onEdit,
   onDoneEditing,
@@ -287,6 +290,8 @@ function Message({
   item: Item;
   grouped: boolean;
   inThread?: boolean;
+  /** The member can comment here: only then may they edit, delete or resolve (the server checks the same). */
+  canWrite: boolean;
   editing: boolean;
   onEdit: () => void;
   onDoneEditing: () => void;
@@ -299,7 +304,8 @@ function Message({
   const remove = useMutation(api.messages.remove);
   const resolve = useMutation(api.messages.resolve);
   const mine = m.authorId === w.me._id;
-  const canDelete = mine || isAdmin(w);
+  const canEdit = canWrite && mine;
+  const canDelete = canWrite && (mine || isAdmin(w));
   const time = format(at(m), 'HH:mm');
   const act = (p: Promise<unknown>) => p.catch((e) => toast.error(errorText(e)));
   const editor = useRef<HTMLDivElement>(null);
@@ -339,8 +345,8 @@ function Message({
       <DropdownMenuTrigger render={<Button className={cn('size-11 shrink-0 rounded-full text-muted-foreground md:hidden', className)} variant="ghost" size="icon" aria-label="More actions" />}><MoreHorizontal /></DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="min-w-52">
         {!inThread && onThread && <DropdownMenuItem onClick={onThread}><MessageSquareReply />Reply in thread</DropdownMenuItem>}
-        {m.needsReply && <DropdownMenuItem onClick={() => void act(resolve({ id: m._id, resolved: !m.resolved }))}><CheckCircle2 />{m.resolved ? 'Reopen question' : 'Mark answered'}</DropdownMenuItem>}
-        {mine && <DropdownMenuItem onClick={onEdit}><Pencil />Edit</DropdownMenuItem>}
+        {m.needsReply && canWrite && <DropdownMenuItem onClick={() => void act(resolve({ id: m._id, resolved: !m.resolved }))}><CheckCircle2 />{m.resolved ? 'Reopen question' : 'Mark answered'}</DropdownMenuItem>}
+        {canEdit && <DropdownMenuItem onClick={onEdit}><Pencil />Edit</DropdownMenuItem>}
         {canDelete && <DropdownMenuItem variant="destructive" onClick={() => void act(remove({ id: m._id }))}><Trash2 />Delete</DropdownMenuItem>}
       </DropdownMenuContent>
     </DropdownMenu>
@@ -417,7 +423,7 @@ function Message({
               <MessageSquareReply />
             </Button>
           )}
-          {m.needsReply && (
+          {m.needsReply && canWrite && (
             <Button
               variant="ghost"
               size="icon-sm"
@@ -428,13 +434,13 @@ function Message({
               <CheckCircle2 />
             </Button>
           )}
-          {(mine || canDelete) && (
+          {(canEdit || canDelete) && (
             <DropdownMenu>
               <DropdownMenuTrigger render={<Button variant="ghost" size="icon-sm" aria-label="More actions" />}>
                 <MoreHorizontal />
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end">
-                {mine && (
+                {canEdit && (
                   <DropdownMenuItem onClick={onEdit}>
                     <Pencil /> Edit
                   </DropdownMenuItem>

@@ -243,3 +243,21 @@ test('the agent run listing shows only runs in projects where the agent has agen
   await owner.mutation(api.members.setAccess, { memberId: agentId, projectId: vale, perms: { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'edit', agents: 'edit' } });
   expect((await call('codex@test', 'runs')).map((r: any) => r.id)).toEqual([valeRun]);
 });
+
+test('an agent cannot delete its own message once it can no longer comment where it is (SEC-5)', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Rohit');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
+  const { key } = await owner.mutation(api.keys.create, { workspaceId, label: 'Test device' });
+  const tokenHash = await sha256(key);
+  const call = (agent: string, action: string, args: object = {}) => t.mutation(internal.agentApi.call, { tokenHash, agent, action, args }) as Promise<any>;
+  const posted = (await call('codex@test', 'post', { text: 'said while allowed' })) as { id: string };
+  const members = await owner.query(api.members.list, { workspaceId });
+  const agentId = members.find((m) => m.member.name === 'codex@test')!.member._id;
+  await owner.mutation(api.members.setAccess, { memberId: agentId, perms: { chat: 'view', issues: 'view', docs: 'view', boards: 'view', agents: 'none' } });
+  await expect(call('codex@test', 'delete_message', { id: posted.id })).rejects.toThrow(/comment access to chat/);
+  const w = await owner.query(api.workspaces.get, { workspaceId });
+  const general = w!.channels.find((c) => !c.projectId)!._id;
+  const left = await owner.query(api.messages.list, { channelId: general, paginationOpts: { numItems: 20, cursor: null } });
+  expect(left.page.map((m) => m.message.body)).toEqual(['said while allowed']);
+});
