@@ -327,7 +327,7 @@ test('reparenting refreshes stored formulas that read edited time', async () => 
   await new Promise((resolve) => setTimeout(resolve, 5));
   await owner.mutation(api.databaseSubitems.setParent, { databaseId, rowId: ids[1], parentId: ids[0] });
   const row = await owner.query(api.databases.row, { databaseId, rowId: ids[1] });
-  expect(row!.values.stamp).toBe(row!.values.edited / 1000);
+  expect(row!.values.stamp).toBe(Number(row!.values.edited) / 1000);
   const filtered = await owner.query(api.databases.view, {
     databaseId,
     request: { filters: { propertyId: 'stamp', op: 'equals', value: row!.values.stamp } },
