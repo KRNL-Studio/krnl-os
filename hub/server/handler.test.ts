@@ -101,6 +101,13 @@ test('legacy files upload through a signed URL and stay private until associated
   expect(forged.status).toBe(403);
 });
 
+test('a signed-out caller is told no realtime topics', async () => {
+  const res = await rpc([{ kind: 'query', path: 'docs:get', args: { docId: 'k570wff8kaye59qy60zjfwbjsn8fg13m' } }]);
+  expect(res.status).toBe(200);
+  const { results } = (await res.json()) as { results: { status: string; deps?: unknown[] }[] };
+  expect(results[0].deps ?? []).toEqual([]);
+});
+
 async function signedRpc<T>(kind: 'query' | 'mutation', path: string, args: Record<string, unknown>) {
   const waiting: Promise<unknown>[] = [];
   const res = await handle(
