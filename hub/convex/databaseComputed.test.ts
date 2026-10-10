@@ -439,3 +439,28 @@ test('batched inserts materialize formulas and key upserts refresh foreign rollu
   expect(page.total).toBe(2);
   expect(page.rows.map((r: any) => r.values.double)).toEqual([998, 996]);
 });
+test('a text-result formula supports contains filters, as its result type does', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Text');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Text formulas' });
+  const databaseId = await owner.mutation(api.databases.create, {
+    workspaceId,
+    name: 'Notes',
+    properties: [
+      { id: 'title', name: 'Name', type: 'title' },
+      { id: 'greeting', name: 'Greeting', type: 'formula', settings: { formula: { expression: '"hello"', resultType: 'text' } } },
+    ],
+  });
+  await owner.mutation(api.databases.rowsAdd, { databaseId, rows: [{ title: 'One' }] });
+  const filter = { propertyId: 'greeting', op: 'contains', value: 'ell' } as const;
+  await owner.mutation(api.databases.saveView, {
+    databaseId,
+    viewId: (await owner.query(api.databases.get, { databaseId })).views[0]._id,
+    name: 'Table',
+    type: 'table',
+    config: { filters: filter },
+  });
+  const page = await owner.query(api.databases.view, { databaseId, request: { filters: filter } });
+  expect(page.total).toBe(1);
+  expect(page.rows[0].values.greeting).toBe('hello');
+});

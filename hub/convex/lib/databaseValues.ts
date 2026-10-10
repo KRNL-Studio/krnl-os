@@ -196,6 +196,7 @@ export function validateConfig(properties: Property[], config: ViewConfig) {
       if (!['empty', 'not_empty'].includes(leaf.op)) {
         if (leaf.value === undefined) fail('bad_request', 'Missing filter value');
         if (['contains', 'not_contains'].includes(leaf.op)) {
+          // Formulas and rollups filter by their result type, so a text formula can use contains.
           if (
             ![
               'title',
@@ -208,7 +209,7 @@ export function validateConfig(properties: Property[], config: ViewConfig) {
               'person',
               'files',
               'relation',
-            ].includes(p.type) ||
+            ].includes(resultType(p)) ||
             typeof leaf.value !== 'string'
           )
             fail('bad_request', 'Invalid contains filter');
