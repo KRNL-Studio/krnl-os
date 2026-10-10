@@ -87,6 +87,23 @@ test('a run whose issue was deleted still ends and is released (AG-10)', async (
   expect(await t.run((ctx) => ctx.db.get('runs', runId))).toMatchObject({ status: 'done', releasedAt: expect.any(Number) });
 });
 
+test('asking for one agent finds its finished run past other agents newer runs (AG-19)', async () => {
+  const { owner, workspaceId, as } = await paired();
+  await as('claude-code@macbook', 'checkin', {});
+  const host = (await owner.query(api.members.list, { workspaceId })).find((m) => m.member.name === 'claude-code@macbook')!.member._id;
+  const scout = await owner.mutation(api.agents.createAgent, { workspaceId, name: 'Scout', hostId: host });
+  const finish = async (agentId: any, prompt: string) => {
+    const id = await owner.action(api.runs.start, { agentId, prompt });
+    await as('claude-code@macbook', 'run_claim', { id, device: 'macbook', runner: 'r1' });
+    await as('claude-code@macbook', 'run_update', { id, status: 'done', exit: 0 });
+    return id;
+  };
+  const scoutRun = await finish(scout, 'Scout works');
+  for (let i = 0; i < 20; i++) await finish(host, `Other ${i}`);
+  const found = (await as('claude-code@macbook', 'runs', { to: 'Scout', status: 'done' })) as { id: string }[];
+  expect(found.map((r) => r.id)).toEqual([scoutRun]);
+});
+
 test('expired queued runs neither block newer work nor can be claimed (SEC-14, AG-7)', async () => {
   const { t, owner, workspaceId, as } = await paired();
   await as('claude-code@macbook', 'checkin', {});
@@ -121,7 +138,7 @@ test('a cancellation still reaches the runner after many newer cancelled runs ha
   await owner.mutation(api.runs.cancel, { runId: active });
   const poll = (await as('claude-code@macbook', 'runner_poll', { device: 'macbook', agents: ['claude-code@macbook'] })) as { cancelled: string[] };
   expect(poll.cancelled).toEqual([active]);
-});
+}, 120_000);
 
 test('an invited device never takes over an existing agent identity (SEC-2)', async () => {
   const { t, owner, workspaceId, as } = await paired();

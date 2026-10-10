@@ -1105,7 +1105,11 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const rows: Doc<'runs'>[] = [];
     for (const s of ['queued', 'running', 'done', 'failed', 'cancelled'] as const) {
       if (statusIn && statusIn !== s) continue;
-      rows.push(...(await ctx.db.query('runs').withIndex('by_workspaceId_and_status', (q) => q.eq('workspaceId', me.workspaceId).eq('status', s)).order('desc').take(20)));
+      // Asking for one agent reads that agent's runs, so other agents' newer runs cannot push them out of the limit.
+      const newest = to
+        ? ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', to._id).eq('status', s))
+        : ctx.db.query('runs').withIndex('by_workspaceId_and_status', (q) => q.eq('workspaceId', me.workspaceId).eq('status', s));
+      rows.push(...(await newest.order('desc').take(20)));
     }
     // A run about something in a folder this agent cannot see carries its words.
     const ac = access(ctx, me);
