@@ -73,12 +73,15 @@ const isTextKind = k => TEXT_KINDS.has(k);
 function typeOf(k) {
   const role = Themes.role(k.kind);
   const board = (Atlas.board?.type || {})[k.kind] || {};
+  const pick = key => k[key] ?? board[key] ?? role[key];
+  // Checked here, once: these values reach style attributes and class names.
+  const family = pick('family');
   return {
-    family: k.family ?? board.family ?? role.family,
-    size:   k.size   ?? board.size   ?? role.size,
-    weight: k.weight ?? board.weight ?? role.weight,
-    tone:   k.tone   ?? board.tone   ?? role.tone,
-    align:  k.align  ?? board.align  ?? 'left',
+    family: FONT_KEYS.includes(family) ? family : 'serif',
+    size:   Safe.number(pick('size'), 4, 300, 15),
+    weight: Safe.number(pick('weight'), 100, 900, 400),
+    tone:   Safe.token(pick('tone'), 'ink'),
+    align:  Safe.align(k.align ?? board.align),
   };
 }
 
@@ -1295,9 +1298,12 @@ function hashId(id) { let h = 0; for (let i = 0; i < id.length; i++) h = (h * 31
 
 /* Escapes `"` too: templates put esc() output inside attributes (a link's URL,
    a board's name and path), and a pasted or agent-written value is untrusted. */
-const esc = t => String(t ?? '').replace(/[&<>"]/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[m]));
+/* Board content is untrusted in every viewer's session (see safety.js). These two are
+   the same escaping; every interpolation below goes through one of them, or through
+   Safe.url / Safe.image / Safe.token for values with a narrower shape. */
+const esc = Safe.text;
 /** For values going inside a double-quoted HTML attribute. */
-const attrEsc = t => String(t ?? '').replace(/[&<>"]/g, m => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[m]));
+const attrEsc = Safe.attr;
 
 function typeStyle(k) {
   if (!isTextKind(k.kind)) return '';
@@ -1316,11 +1322,11 @@ function typeStyle(k) {
    "click a card, then click again inside it" from the start — but permanently
    editable text meant the very first click skipped the card entirely. */
 function componentHTML(k, selected, selectedId, editable = false) {
-  const cls = ['cmp', k.kind, 'tone-' + typeOf(k).tone, selected ? 'selcmp' : ''].filter(Boolean).join(' ');
+  const cls = ['cmp', Safe.token(k.kind, 'unknown'), 'tone-' + typeOf(k).tone, selected ? 'selcmp' : ''].filter(Boolean).join(' ');
   const attr = `class="${cls}" data-k="${attrEsc(k.id)}" style="${attrEsc(typeStyle(k))}"`;
   const ce = editable ? 'contenteditable' : '';
   const grip = `<span class="grip">
-      <button class="draghandle" data-dragcmp="${k.id}" title="Drag to move">⠿</button>
+      <button class="draghandle" data-dragcmp="${attrEsc(k.id)}" title="Drag to move">⠿</button>
       <button data-act="rm" title="Remove">✕</button></span>`;
 
   switch (k.kind) {
@@ -1333,7 +1339,7 @@ function componentHTML(k, selected, selectedId, editable = false) {
       const done = k.done || [];
       return `<div ${attr}><ul>${k.items.map((it, i) => `
         <li class="${done[i] ? 'ticked' : ''}">
-          <button class="tick" data-tick="${k.id}.${i}"
+          <button class="tick" data-tick="${attrEsc(k.id)}.${i}"
                   role="checkbox" aria-checked="${done[i] ? 'true' : 'false'}"
                   aria-label="${done[i] ? 'Untick' : 'Tick'} ${attrEsc(it)}">${done[i] ? '✓' : ''}</button>
           <span ${ce} data-edit="items.${i}">${esc(it)}</span>
@@ -1343,15 +1349,15 @@ function componentHTML(k, selected, selectedId, editable = false) {
       const src = Store.mediaSrc(k.media);
       return `<div ${attr}>${src
         ? `<img src="${attrEsc(src)}" alt="">`
-        : `<button class="ph" data-pickimage="${k.id}"><span>Click to choose an image</span><em>or paste, or drop one on the canvas</em></button>`}${grip}</div>`;
+        : `<button class="ph" data-pickimage="${attrEsc(k.id)}"><span>Click to choose an image</span><em>or paste, or drop one on the canvas</em></button>`}${grip}</div>`;
     }
     case 'divider':
       return `<div ${attr}>${grip}</div>`;
     case 'link':
-      return `<div ${attr} data-openurl="${esc(k.url || '')}">
-        ${k.image ? `<img class="linkimage" src="${attrEsc(k.image)}" alt="">` : ''}
+      return `<div ${attr} data-openurl="${attrEsc(Safe.url(k.url))}">
+        ${Safe.image(k.image) ? `<img class="linkimage" src="${attrEsc(Safe.image(k.image))}" alt="">` : ''}
         <div class="fav"></div>
-        <div class="linkbody"><b>${esc(k.title)}</b>${k.description ? `<em>${esc(k.description.slice(0, 120))}</em>` : ''}<span>${esc(k.host)}</span></div>
+        <div class="linkbody"><b>${esc(k.title)}</b>${k.description ? `<em>${esc(String(k.description).slice(0, 120))}</em>` : ''}<span>${esc(k.host)}</span></div>
         ${grip}</div>`;
     case 'board': {
       const target = k.boardId ? UI.lib.index.find(b => b.id === k.boardId) : null;
@@ -1370,14 +1376,14 @@ function componentHTML(k, selected, selectedId, editable = false) {
     }
     case 'toggle':
       return `<div ${attr.replace('class="cmp', `class="cmp${k.open ? ' open' : ''}`)}>
-        <div class="thead"><button class="tchev" data-toggle="${k.id}">▶</button><span ${ce} data-edit="text">${esc(k.text)}</span></div>
+        <div class="thead"><button class="tchev" data-toggle="${attrEsc(k.id)}">▶</button><span ${ce} data-edit="text">${esc(k.text)}</span></div>
         <div class="tbody"><div class="tinner">
           ${(k.children || []).map(child => componentHTML(child, selectedId === child.id, selectedId, editable)).join('')
-            || `<button class="tempty" data-fill="${k.id}">Nothing inside yet — click to write</button>`}
+            || `<button class="tempty" data-fill="${attrEsc(k.id)}">Nothing inside yet — click to write</button>`}
         </div></div>${grip}</div>`;
     case 'accordion':
       return `<div ${attr.replace('class="cmp', `class="cmp${k.open ? ' open' : ''}`)}>
-        <div class="head" data-acc="${k.id}"><span class="chev">▶</span><span ${ce} data-edit="text">${esc(k.text)}</span></div>
+        <div class="head" data-acc="${attrEsc(k.id)}"><span class="chev">▶</span><span ${ce} data-edit="text">${esc(k.text)}</span></div>
         <div class="body"><div><p>${esc(k.body)}</p></div></div>${grip}</div>`;
     default: return '';
   }
@@ -1426,7 +1432,7 @@ function cardHTML(c, nested = false) {
       ['n', 'e', 's', 'w'].map(d => `<div class="dot ${d}" data-dot="${d}" title="Drag to connect"></div>`).join('')
     : '';
 
-  return `<div id="${c.id}" class="${cls}" data-c="${c.id}" style="${attrEsc(style)}">
+  return `<div id="${attrEsc(c.id)}" class="${cls}" data-c="${attrEsc(c.id)}" style="${attrEsc(style)}">
     ${c.components.map(k => componentHTML(k, selected && Atlas.sel.cmpId === k.id, selected ? Atlas.sel.cmpId : null, selected)).join('')}
     ${kids}${adder}${handles}
   </div>`;
@@ -2314,7 +2320,7 @@ function boardPanel() {
           <select class="b" data-role-family="${kind}">
             ${FONT_KEYS.map(f => `<option value="${f}" ${r.family === f ? 'selected' : ''}>${esc(FONTS[f].label)}</option>`).join('')}
           </select>
-          <input class="num" data-role-size="${kind}" value="${r.size}" title="Size">
+          <input class="num" data-role-size="${kind}" value="${attrEsc(r.size)}" title="Size">
           <select class="b" data-role-weight="${kind}" title="Weight">
             ${[[400,'Reg'],[560,'Med'],[650,'Semi'],[750,'Bold']].map(([v,n]) =>
               `<option value="${v}" ${r.weight === v ? 'selected' : ''}>${n}</option>`).join('')}
@@ -2442,13 +2448,13 @@ function selectionPanel() {
 
   const type = t ? `
   <div class="sec">
-    <h3>Text · ${KINDS.find(x => x[0] === k.kind)?.[1] ?? k.kind}</h3>
+    <h3>Text · ${esc(KINDS.find(x => x[0] === k.kind)?.[1] ?? k.kind)}</h3>
     <div class="field"><label>Font</label><div class="grow">
       ${fontSelect(t.family, 'data-type-family', !own('family'))}
     </div></div>
     <div class="field"><label>Size</label><div class="grow">
       <button class="b ico" data-type="size:-1">−</button>
-      <input class="num" data-typeval="size" value="${t.size}">
+      <input class="num" data-typeval="size" value="${attrEsc(t.size)}">
       <button class="b ico" data-type="size:+1">+</button>
     </div></div>
     <div class="field"><label>Weight</label><div class="grow"><div class="seg">
@@ -2490,12 +2496,12 @@ function selectionPanel() {
     <h3>Components</h3>
     <div class="clist">
       ${allCmps(c).map(({ cmp: x, depth }, i) => `
-        <div class="crow ${Atlas.sel.cmpId === x.id ? 'on' : ''}" data-pick="${x.id}" style="padding-left:${9 + depth * 14}px">
+        <div class="crow ${Atlas.sel.cmpId === x.id ? 'on' : ''}" data-pick="${attrEsc(x.id)}" style="padding-left:${9 + depth * 14}px">
           <span class="name">${esc(componentLabel(x))}</span>
-          <span class="kind">${x.kind}</span>
-          <button data-cmp="up:${x.id}">↑</button>
-          <button data-cmp="down:${x.id}">↓</button>
-          <button data-cmp="rm:${x.id}">✕</button>
+          <span class="kind">${esc(x.kind)}</span>
+          <button data-cmp="up:${attrEsc(x.id)}">↑</button>
+          <button data-cmp="down:${attrEsc(x.id)}">↓</button>
+          <button data-cmp="rm:${attrEsc(x.id)}">✕</button>
         </div>`).join('') || '<div class="muted">Empty card.</div>'}
     </div>
     <div class="field" style="margin-top:9px"><div class="grow">
