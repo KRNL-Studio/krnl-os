@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, useState } from 'react';
 import { BlockNoteView } from '@blocknote/shadcn';
 import { getDefaultReactSlashMenuItems, SuggestionMenuController } from '@blocknote/react';
 import { addRowAfter, addColumnAfter, deleteRow, deleteColumn } from '@tiptap/pm/tables';
-import { Link2, Plus, Redo2, Undo2 } from 'lucide-react';
+import { Database, LayoutGrid, Link2, Plus, Redo2, Undo2 } from 'lucide-react';
 import { useTheme } from '@/lib/theme';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { Button } from '@/components/ui/button';
@@ -17,6 +17,91 @@ import type { DocumentEditor } from './databaseBlock';
 import './editor.css';
 
 type Editor = DocumentEditor;
+
+const SLASH_GROUPS = ['Text', 'Headings', 'Lists', 'Media', 'Database', 'Board', 'Callout', 'Code'] as const;
+type SlashGroup = (typeof SLASH_GROUPS)[number];
+/** BlockNote's own slash items, by key: the group each one sits in, and any wording changes. */
+const SLASH_DEFAULTS: Record<string, { group: SlashGroup; title?: string; subtext?: string; aliases?: string[] }> = {
+  // Item titles must not equal a group name: the menu keys group labels and items by these strings.
+  paragraph: { group: 'Text', title: 'Paragraph', subtext: 'Plain text' },
+  divider: { group: 'Text', title: 'Divider', subtext: 'A line between sections' },
+  heading: { group: 'Headings', title: 'Heading 1', subtext: 'Large section heading' },
+  heading_2: { group: 'Headings', title: 'Heading 2', subtext: 'Medium section heading' },
+  heading_3: { group: 'Headings', title: 'Heading 3', subtext: 'Small section heading' },
+  bullet_list: { group: 'Lists', title: 'Bulleted list' },
+  numbered_list: { group: 'Lists', title: 'Numbered list' },
+  check_list: { group: 'Lists', title: 'To-do list' },
+  toggle_list: { group: 'Lists', title: 'Toggle list', subtext: 'Content that folds away' },
+  image: { group: 'Media', title: 'Image' },
+  video: { group: 'Media', title: 'Video' },
+  audio: { group: 'Media', title: 'Audio' },
+  file: { group: 'Media', title: 'File' },
+  table: { group: 'Database', title: 'Table', subtext: 'Rows and columns in this page' },
+  quote: {
+    group: 'Callout',
+    title: 'Highlighted note',
+    subtext: 'Set a note apart from the text',
+    aliases: ['note', 'info', 'quote', 'highlight'],
+  },
+  code_block: { group: 'Code', title: 'Code block', subtext: 'Code with syntax highlighting' },
+};
+
+/**
+ * The one place the database entries insert a block. Whether a new database can be created
+ * here is up to databaseBlock; these entries only place the block and let its picker run.
+ */
+function insertDatabaseBlock(editor: DocumentEditor) {
+  const current = editor.getTextCursorPosition().block;
+  const [block] = editor.insertBlocks([{ type: 'databaseView' }], current, 'after');
+  editor.setTextCursorPosition(block, 'start');
+}
+
+/** The slash menu: BlockNote's blocks grouped for a page, plus the database entries. */
+function documentSlashItems(editor: DocumentEditor) {
+  const defaults = getDefaultReactSlashMenuItems(editor).flatMap((item) => {
+    const meta = SLASH_DEFAULTS[(item as { key?: string }).key ?? ''];
+    if (!meta) return [];
+    return [
+      {
+        ...item,
+        group: meta.group,
+        title: meta.title ?? item.title,
+        subtext: meta.subtext ?? item.subtext,
+        aliases: [...(item.aliases ?? []), ...(meta.aliases ?? [])],
+      },
+    ];
+  });
+  const custom = [
+    {
+      key: 'database_inline',
+      title: 'Database – inline',
+      subtext: 'Show a database inside this page',
+      group: 'Database' as SlashGroup,
+      aliases: ['database', 'inline', 'collection'],
+      icon: <Database size={18} />,
+      onItemClick: () => insertDatabaseBlock(editor),
+    },
+    {
+      key: 'database_linked',
+      title: 'Linked view of database',
+      subtext: 'A live view of a database that stays in sync',
+      group: 'Database' as SlashGroup,
+      aliases: ['linked', 'view', 'embed'],
+      icon: <Link2 size={18} />,
+      onItemClick: () => insertDatabaseBlock(editor),
+    },
+    {
+      key: 'board_linked',
+      title: 'Board view of database',
+      subtext: 'A live board of a database, by status',
+      group: 'Board' as SlashGroup,
+      aliases: ['board', 'kanban', 'linked'],
+      icon: <LayoutGrid size={18} />,
+      onItemClick: () => insertDatabaseBlock(editor),
+    },
+  ];
+  return [...defaults, ...custom].sort((a, b) => SLASH_GROUPS.indexOf(a.group) - SLASH_GROUPS.indexOf(b.group));
+}
 
 export function BlockNoteRender({
   editor,
@@ -256,14 +341,7 @@ export function BlockNoteRender({
       >
         <SuggestionMenuController
           triggerCharacter="/"
-          getItems={async (query) => filterSuggestionItems([
-            ...getDefaultReactSlashMenuItems(instance),
-            { title: 'Database view', subtext: 'Embed a live database view', group: 'Knowledge', aliases: ['database', 'timeline', 'linked view'], onItemClick: () => {
-              const current = instance.getTextCursorPosition().block;
-              const [block] = instance.insertBlocks([{ type: 'databaseView' }], current, 'after');
-              instance.setTextCursorPosition(block, 'start');
-            } },
-          ], query)}
+          getItems={async (query) => filterSuggestionItems(documentSlashItems(instance), query)}
           floatingUIOptions={
             mobile
               ? {
