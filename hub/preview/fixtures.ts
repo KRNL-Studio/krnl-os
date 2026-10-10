@@ -1,4 +1,5 @@
 import { databaseAnswers, databaseMemberRows } from './databaseFixtures';
+import { knowledgeAnswers, knowledgeFolders } from './knowledge';
 /* Sample data for the design preview: one workspace with a few people, two
    agents and two projects, enough to fill every screen. */
 
@@ -526,7 +527,7 @@ const answers: Record<string, (a: Any) => Any> = {
     perms: ALL,
     projects: projects.map((project) => ({ project, perms: ALL })),
     channels,
-    folders: [],
+    folders: knowledgeFolders(NOW),
   }),
   'members:list': () => [...members, ...databaseMemberRows],
   'members:mentionable': () => people.map((p) => ({ id: p._id, name: p.name, kind: p.kind })),
@@ -871,6 +872,8 @@ HP.forEach(([project, n], pi) => {
       });
   }
 });
+
+Object.assign(answers, knowledgeAnswers({ NOW }));
 
 export function answer(name: string, args: Any) {
   const f = answers[name];

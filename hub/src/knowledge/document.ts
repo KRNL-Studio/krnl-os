@@ -104,5 +104,6 @@ export type KnowledgeHit = {
   snippet: string;
   url: string;
   projectId?: Id<'projects'>;
+  folderId?: Id<'folders'>;
 };
 export type KnowledgePage<T> = { page: T[]; isDone: boolean; continueCursor: string };
