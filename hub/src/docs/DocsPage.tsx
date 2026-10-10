@@ -1,32 +1,42 @@
-import { useDeferredValue, useEffect, useState } from 'react';
-import { useAction, useConvex, useMutation, useQuery } from 'convex/react';
+import { useDeferredValue, useEffect, useMemo, useState } from 'react';
+import { useAction, useMutation, useQuery } from 'convex/react';
 import { prefetchDocs } from '@/lib/prefetch';
 import { Link, useNavigate, useParams } from 'react-router';
 import { formatDistanceToNowStrict } from 'date-fns';
-import { ChevronDown, FileText, Plus, SlidersHorizontal } from 'lucide-react';
+import { ChevronDown, Database, FileText, Folder as FolderIcon, Plus, Search, SlidersHorizontal } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
 import { Input } from '@/components/ui/input';
+import { Button } from '@/components/ui/button';
+import { Switch } from '@/components/ui/switch';
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select';
 import { statuses, templates, type DocType } from '@/knowledge/templates';
+import { DocStatusBadge, DocTypeTag } from '@/knowledge/DocBadges';
+import { useKnowledgeView, type KnowledgeView } from '@/knowledge/view';
 import { documentUrl, type KnowledgeHit, type KnowledgePage } from '@/knowledge/document';
 import { ImportDocument } from '@/knowledge/ImportDocument';
-import { Button } from '@/components/ui/button';
 import { PageHeader } from '@/shell/PageHeader';
 import { homeCrumb } from '@/shell/crumbs';
 import {
   DropdownMenu,
   DropdownMenuContent,
+  DropdownMenuGroup,
   DropdownMenuItem,
+  DropdownMenuLabel,
+  DropdownMenuSeparator,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
-import { useCan, useWorkspace } from '@/shell/workspace';
+import { useCan, useWorkspace, type WorkspaceData } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
-import { FolderChip, FolderFilter, FolderPicker } from '@/folders/FolderUI';
-import { dragProps, useFileItem, useFolders, type FolderTree } from '@/folders/model';
+import { FolderChip, FolderLock, FolderPicker } from '@/folders/FolderUI';
+import { dragProps, folderTree, useFileItem, useFolders, type FolderTree } from '@/folders/model';
+import { KnowledgeCollections } from './KnowledgeCollections';
 
-type LibraryDocument = Doc<'docs'> & { effectiveFolderId?: Id<'folders'>; excerpt?: string };
+export type LibraryDocument = Doc<'docs'> & { effectiveFolderId?: Id<'folders'>; excerpt?: string };
 type Status = NonNullable<Doc<'docs'>['status']>;
+type DatabaseDoc = Doc<'databases'>;
 
 export function DocsPage() {
   const { projectId } = useParams();
@@ -34,33 +44,40 @@ export function DocsPage() {
   return <DocsLibrary key={`${w.workspace._id}:${projectId ?? ''}`} projectId={projectId} />;
 }
 
+/** Knowledge for one project, or for the whole workspace when there is no project. */
 function DocsLibrary({ projectId }: { projectId?: string }) {
   const w = useWorkspace();
+  const pid = projectId as Id<'projects'> | undefined;
   const canEdit = useCan('docs', 'edit', projectId);
+  const [view, setView] = useKnowledgeView();
   const [search, setSearch] = useState('');
   const q = useDeferredValue(search.trim());
+  // Search covers the current project unless the viewer asks for every project.
+  const [scope, setScope] = useState<'project' | 'all'>(projectId ? 'project' : 'all');
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [typeFilter, setTypeFilter] = useState<DocType | ''>('');
   const [statusFilter, setStatusFilter] = useState<Status | ''>('');
   const [archived, setArchived] = useState(false);
-  const [folder, setFolder] = useState('all');
   const [creating, setCreating] = useState(false);
-  const backend = useConvex();
-  const databases = useQuery(api.databases.list, { workspaceId: w.workspace._id, projectId: projectId as Id<'projects'> | undefined });
+  const databases: DatabaseDoc[] = useQuery(api.databases.list, { workspaceId: w.workspace._id, projectId: pid }) ?? [];
   const createDatabase = useMutation(api.databases.create);
   const importDocument = useAction(api.knowledge.importDocument);
   const navigate = useNavigate();
   const tree = useFolders(projectId);
+  // Search hits can sit in any project, so their folder paths come from every folder the viewer sees.
+  const everyFolder = useMemo(() => folderTree(w.folders), [w.folders]);
+  const base = `/w/${w.workspace._id}${projectId ? `/p/${projectId}` : ''}`;
   useEffect(prefetchDocs, []);
-  const selectedFolder = folder !== 'all' && folder !== 'none' ? (folder as Id<'folders'>) : undefined;
+  const filtering = !!(typeFilter || statusFilter || archived);
+  const scopedProject = scope === 'project' ? pid : undefined;
+
   const newDoc = async (template: DocType = 'note') => {
     setCreating(true);
     try {
       const id = crypto.randomUUID();
       const result = await importDocument({
         workspaceId: w.workspace._id,
-        projectId: projectId as Id<'projects'> | undefined,
-        folderId: selectedFolder,
+        projectId: pid,
         title: 'Untitled',
         markdown: templates[template].markdown,
         docType: template,
@@ -77,54 +94,75 @@ function DocsLibrary({ projectId }: { projectId?: string }) {
   const newDatabase = async (fromSheet = false) => {
     setCreating(true);
     try {
-      const id = await createDatabase({ workspaceId: w.workspace._id, projectId: projectId as Id<'projects'> | undefined, folderId: selectedFolder, name: 'Untitled database' });
-      navigate(`/w/${w.workspace._id}${projectId ? `/p/${projectId}` : ''}/databases/${id}${fromSheet ? '?import=sheet' : ''}`);
-    } catch (e) { toast.error(errorText(e)); }
-    finally { setCreating(false); }
+      const id = await createDatabase({ workspaceId: w.workspace._id, projectId: pid, name: 'Untitled database' });
+      navigate(`${base}/databases/${id}${fromSheet ? '?import=sheet' : ''}`);
+    } catch (e) {
+      toast.error(errorText(e));
+    } finally {
+      setCreating(false);
+    }
   };
+
+  const trail = [homeCrumb(w, projectId), { label: projectId ? 'Knowledge' : 'All knowledge' }];
+  const placeholder = projectId
+    ? `Search ${w.projects.find((p) => p.project._id === projectId)?.project.name ?? 'this project'}`
+    : 'Search all knowledge';
 
   return (
     <>
-      <PageHeader trail={[homeCrumb(w, projectId), { label: 'Knowledge' }]}>
+      <PageHeader trail={trail}>
         {canEdit && (
           <>
-            <ImportDocument
-              workspaceId={w.workspace._id}
-              projectId={projectId as Id<'projects'> | undefined}
-              folderId={selectedFolder}
-              disabled={creating}
-              compact
-            />
+            <ImportDocument workspaceId={w.workspace._id} projectId={pid} disabled={creating} compact />
             <DropdownMenu>
-              <DropdownMenuTrigger render={<Button size="sm" disabled={creating} aria-label="New document" />}>
+              <DropdownMenuTrigger render={<Button size="sm" disabled={creating} aria-label="New" />}>
                 <Plus />
                 <span>{creating ? 'Creating…' : 'New'}</span>
                 <ChevronDown />
               </DropdownMenuTrigger>
-              <DropdownMenuContent align="end" className="min-w-44">
-                <DropdownMenuItem onClick={() => void newDatabase()}>Database</DropdownMenuItem>
-                <DropdownMenuItem onClick={() => void newDatabase(true)}>New database from a Google Sheet</DropdownMenuItem>
-                {Object.entries(templates).map(([value, item]) => (
-                  <DropdownMenuItem key={value} onClick={() => void newDoc(value as DocType)}>
-                    {item.label}
+              <DropdownMenuContent align="end" className="min-w-56">
+                <DropdownMenuGroup>
+                  <DropdownMenuLabel>Document</DropdownMenuLabel>
+                  {Object.entries(templates).map(([value, item]) => (
+                    <DropdownMenuItem key={value} onClick={() => void newDoc(value as DocType)}>
+                      <FileText className="text-room-docs" />
+                      {item.label}
+                    </DropdownMenuItem>
+                  ))}
+                </DropdownMenuGroup>
+                <DropdownMenuSeparator />
+                <DropdownMenuGroup>
+                  <DropdownMenuLabel>Database</DropdownMenuLabel>
+                  <DropdownMenuItem onClick={() => void newDatabase()}>
+                    <Database className="text-room-docs" />
+                    Empty database
                   </DropdownMenuItem>
-                ))}
+                  <DropdownMenuItem onClick={() => void newDatabase(true)}>
+                    <Database className="text-room-docs" />
+                    From a Google Sheet
+                  </DropdownMenuItem>
+                </DropdownMenuGroup>
               </DropdownMenuContent>
             </DropdownMenu>
           </>
         )}
       </PageHeader>
-      <div className="mx-auto w-full max-w-4xl px-4 py-5 sm:px-6">
-        <div className="mb-4 flex flex-wrap items-center gap-2">
-          <Input
-            aria-label="Search workspace knowledge"
-            placeholder="Search workspace knowledge"
-            value={search}
-            onChange={(event) => setSearch(event.target.value)}
-            className="min-w-0 basis-56 flex-1"
-          />
-          {projectId && <FolderFilter tree={tree} value={folder} onChange={setFolder} />}
-          {!q && (
+      <div className="mx-auto w-full max-w-4xl space-y-4 px-4 py-5 sm:px-6">
+        <div className="flex flex-wrap items-center gap-2">
+          <div className="relative min-w-0 flex-1 basis-56">
+            <Search
+              className="pointer-events-none absolute top-1/2 left-2.5 size-4 -translate-y-1/2 text-muted-foreground"
+              aria-hidden
+            />
+            <Input
+              aria-label={placeholder}
+              placeholder={placeholder}
+              value={search}
+              onChange={(event) => setSearch(event.target.value)}
+              className="pl-8"
+            />
+          </div>
+          {!q && view === 'tree' && (
             <Button
               size="sm"
               variant="ghost"
@@ -134,68 +172,78 @@ function DocsLibrary({ projectId }: { projectId?: string }) {
             >
               <SlidersHorizontal />
               Filters
-              {(!!typeFilter || !!statusFilter || archived) &&
-                ` (${Number(!!typeFilter) + Number(!!statusFilter) + Number(archived)})`}
+              {filtering && ` (${Number(!!typeFilter) + Number(!!statusFilter) + Number(archived)})`}
             </Button>
           )}
+          <Tabs value={view} onValueChange={(next) => setView(next as KnowledgeView)}>
+            <TabsList aria-label="Knowledge view" className="h-8">
+              <TabsTrigger value="tree" className="px-3 text-sm">
+                Tree
+              </TabsTrigger>
+              <TabsTrigger value="collections" className="px-3 text-sm">
+                Collections
+              </TabsTrigger>
+            </TabsList>
+          </Tabs>
         </div>
+        {q && projectId && (
+          <ScopeChips
+            scope={scope}
+            onChange={setScope}
+            projectName={w.projects.find((p) => p.project._id === projectId)?.project.name ?? 'This project'}
+          />
+        )}
         {q ? (
-          <SearchResults key={`${w.workspace._id}:${projectId ?? ''}:${q}`} workspaceId={w.workspace._id} projectId={projectId as Id<'projects'> | undefined} q={q} />
+          <SearchResults
+            key={`${w.workspace._id}:${projectId ?? ''}:${scope}:${q}`}
+            workspaceId={w.workspace._id}
+            projectId={scopedProject}
+            q={q}
+            projects={w.projects}
+            folders={everyFolder}
+          />
+        ) : view === 'collections' ? (
+          <KnowledgeCollections
+            key={`${w.workspace._id}:${projectId ?? ''}:collections`}
+            workspaceId={w.workspace._id}
+            projectId={pid}
+            base={base}
+            tree={tree}
+            databases={databases}
+            canEdit={canEdit}
+            projectNameOf={(id) => w.projects.find((p) => p.project._id === id)?.project.name}
+            onOpenType={(type) => {
+              setTypeFilter(type);
+              setView('tree');
+            }}
+          />
         ) : (
           <>
-            {!archived && !typeFilter && !statusFilter && databases?.filter((d) => folder === 'all' || (folder === 'none' ? !d.folderId : d.folderId === selectedFolder)).map((d) => <Link key={d._id} to={`/w/${d.workspaceId}${d.projectId ? `/p/${d.projectId}` : ''}/databases/${d._id}`} onMouseEnter={() => { void import('@/databases/DatabasePage'); backend.prefetch(api.databases.open, { databaseId: d._id }); }} onFocus={() => backend.prefetch(api.databases.open, { databaseId: d._id })} className="flex items-center gap-3 border-b px-2 py-3 hover:bg-muted/50"><span className="text-lg" aria-hidden>{d.icon ?? '▦'}</span><span className="min-w-0 flex-1"><span className="block truncate font-medium">{d.name}</span><span className="text-xs text-muted-foreground">Database · {d.rowCount.toLocaleString('en-IN')} rows</span></span></Link>)}
             {filtersOpen && (
-              <div id="document-filters" className="mb-4 flex flex-wrap items-center gap-3 border-b pb-4">
-                <label className="flex items-center gap-2 text-xs text-muted-foreground">
-                  Type
-                  <select
-                    aria-label="Type"
-                    value={typeFilter}
-                    onChange={(event) => setTypeFilter(event.target.value as DocType | '')}
-                    className="h-9 rounded-md border bg-background px-2 text-base text-foreground"
-                  >
-                    <option value="">All types</option>
-                    {Object.entries(templates).map(([value, item]) => (
-                      <option key={value} value={value}>
-                        {item.label}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label className="flex items-center gap-2 text-xs text-muted-foreground">
-                  Status
-                  <select
-                    aria-label="Status"
-                    value={statusFilter}
-                    onChange={(event) => setStatusFilter(event.target.value as Status | '')}
-                    className="h-9 rounded-md border bg-background px-2 text-base text-foreground"
-                  >
-                    <option value="">All statuses</option>
-                    {statuses.map((value) => (
-                      <option key={value} value={value}>
-                        {value.replace(/_/g, ' ').replace(/^./, (letter) => letter.toUpperCase())}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label className="flex items-center gap-2 text-xs text-muted-foreground">
-                  <input type="checkbox" checked={archived} onChange={(event) => setArchived(event.target.checked)} />
-                  Show archived
-                </label>
-              </div>
+              <FilterPanel
+                typeFilter={typeFilter}
+                onType={setTypeFilter}
+                statusFilter={statusFilter}
+                onStatus={setStatusFilter}
+                archived={archived}
+                onArchived={setArchived}
+              />
             )}
-            <LibraryResults
-              key={`${w.workspace._id}:${projectId ?? ''}:${folder}:${typeFilter}:${statusFilter}:${archived}`}
+            <TreeLibrary
+              key={`${w.workspace._id}:${projectId ?? ''}:${typeFilter}:${statusFilter}:${archived}`}
               workspaceId={w.workspace._id}
-              projectId={projectId as Id<'projects'> | undefined}
+              projectId={pid}
+              base={base}
               tree={tree}
-              folder={folder}
+              everyFolder={everyFolder}
+              projects={w.projects}
+              databases={databases}
               docType={typeFilter || undefined}
               status={statusFilter || undefined}
               archived={archived}
               canEdit={canEdit}
               creating={creating}
-              newDoc={newDoc}
+              onNewDoc={() => newDoc()}
             />
           </>
         )}
@@ -204,12 +252,111 @@ function DocsLibrary({ projectId }: { projectId?: string }) {
   );
 }
 
-function Empty({ title, children, action }: { title: string; children?: React.ReactNode; action?: React.ReactNode }) {
+/** Search scope: the current project, or every project in the workspace. */
+function ScopeChips({
+  scope,
+  onChange,
+  projectName,
+}: {
+  scope: 'project' | 'all';
+  onChange: (scope: 'project' | 'all') => void;
+  projectName: string;
+}) {
+  const chip = (value: 'project' | 'all', label: string) => (
+    <button
+      type="button"
+      aria-pressed={scope === value}
+      onClick={() => onChange(value)}
+      className="inline-flex h-7 items-center rounded-full border px-3 text-sm transition-colors aria-pressed:border-accent-500 aria-pressed:bg-accent-50 aria-pressed:font-medium aria-pressed:text-accent-ink not-aria-pressed:border-border not-aria-pressed:text-muted-foreground not-aria-pressed:hover:text-foreground"
+    >
+      {label}
+    </button>
+  );
   return (
-    <div className="py-12">
-      <h2 className="text-md font-medium">{title}</h2>
-      {children && <p className="mt-2 max-w-sm text-base text-muted-foreground">{children}</p>}
-      {action && <div className="mt-4">{action}</div>}
+    <div
+      className="flex flex-wrap items-center gap-2 text-sm text-muted-foreground"
+      role="group"
+      aria-label="Search scope"
+    >
+      <span>Searching</span>
+      {chip('project', projectName)}
+      {chip('all', 'All projects')}
+    </div>
+  );
+}
+
+function FilterSelect({
+  label,
+  value,
+  onChange,
+  options,
+}: {
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  options: { value: string; label: string }[];
+}) {
+  return (
+    <Select items={options} value={value} onValueChange={(next) => onChange(next ?? '')}>
+      <SelectTrigger size="sm" aria-label={label} className="min-w-36">
+        <SelectValue />
+      </SelectTrigger>
+      <SelectContent>
+        {options.map((option) => (
+          <SelectItem key={option.value} value={option.value}>
+            {option.label}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
+  );
+}
+
+function FilterPanel({
+  typeFilter,
+  onType,
+  statusFilter,
+  onStatus,
+  archived,
+  onArchived,
+}: {
+  typeFilter: DocType | '';
+  onType: (value: DocType | '') => void;
+  statusFilter: Status | '';
+  onStatus: (value: Status | '') => void;
+  archived: boolean;
+  onArchived: (value: boolean) => void;
+}) {
+  return (
+    <div
+      id="document-filters"
+      className="flex flex-wrap items-center gap-3 rounded-lg border border-border/70 bg-card p-3"
+    >
+      <FilterSelect
+        label="Type"
+        value={typeFilter}
+        onChange={(next) => onType(next as DocType | '')}
+        options={[
+          { value: '', label: 'All types' },
+          ...Object.entries(templates).map(([value, item]) => ({ value: value as DocType, label: item.label })),
+        ]}
+      />
+      <FilterSelect
+        label="Status"
+        value={statusFilter}
+        onChange={(next) => onStatus(next as Status | '')}
+        options={[
+          { value: '', label: 'All statuses' },
+          ...statuses.map((value) => ({
+            value,
+            label: value.replace(/_/g, ' ').replace(/^./, (letter) => letter.toUpperCase()),
+          })),
+        ]}
+      />
+      <label className="flex items-center gap-2 text-base text-muted-foreground">
+        <Switch checked={archived} onCheckedChange={onArchived} aria-label="Show archived" />
+        Show archived
+      </label>
     </div>
   );
 }
@@ -241,11 +388,46 @@ function Pagination({
   );
 }
 
-function SearchResults({ workspaceId, projectId, q }: { workspaceId: Id<'workspaces'>; projectId?: Id<'projects'>; q: string }) {
+/** Where a row lives, for rows in a flat list: its project (across the workspace) and its folder path. */
+function PlaceLine({
+  projectName,
+  folders,
+  folderId,
+}: {
+  projectName?: string;
+  folders: FolderTree;
+  folderId?: Id<'folders'>;
+}) {
+  if (!projectName && !folderId) return null;
+  return (
+    <span className="mt-1 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-muted-foreground">
+      {projectName && <span className="truncate font-medium text-ink-700">{projectName}</span>}
+      {folderId && <FolderChip tree={folders} folderId={folderId} className="max-w-full" />}
+    </span>
+  );
+}
+
+function SearchResults({
+  workspaceId,
+  projectId,
+  q,
+  projects,
+  folders,
+}: {
+  workspaceId: Id<'workspaces'>;
+  projectId?: Id<'projects'>;
+  q: string;
+  projects: WorkspaceData['projects'];
+  folders: FolderTree;
+}) {
   const [cursor, setCursor] = useState<string | null>(null);
   const [previous, setPrevious] = useState<(string | null)[]>([]);
-  const page = useQuery(api.knowledge.search, { workspaceId, q, ...(projectId ? { projectId } : { workspace: true }), paginationOpts: { numItems: 40, cursor } }) as
-    KnowledgePage<KnowledgeHit> | undefined;
+  const page = useQuery(api.knowledge.search, {
+    workspaceId,
+    q,
+    ...(projectId ? { projectId } : { workspace: true }),
+    paginationOpts: { numItems: 40, cursor },
+  }) as KnowledgePage<KnowledgeHit> | undefined;
   return (
     <>
       <div aria-live="polite" aria-busy={!page}>
@@ -254,25 +436,29 @@ function SearchResults({ workspaceId, projectId, q }: { workspaceId: Id<'workspa
         ) : !page.page.length ? (
           <Empty title={page.isDone && !previous.length ? 'No results' : 'No results on this page'}>
             {page.isDone
-              ? 'Try another phrase or return to an earlier page.'
-              : 'Continue to the next page to search more workspace content.'}
+              ? projectId
+                ? 'Try another phrase, or search all projects.'
+                : 'Try another phrase.'
+              : 'Continue to the next page to search more.'}
           </Empty>
         ) : (
-          <ul className="divide-y border-y">
-            {page.page.map((hit) => (
-              <li key={`${hit.type}:${hit.id}`}>
-                <Link
-                  to={hit.url}
-                  className="block px-2 py-3 hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring"
-                >
-                  <span className="text-xs capitalize text-muted-foreground">
-                    {hit.type === 'doc' ? 'Document' : hit.type}
-                  </span>
-                  <span className="block break-words font-medium">{hit.title}</span>
-                  <span className="line-clamp-2 break-words text-base text-muted-foreground">{hit.snippet}</span>
-                </Link>
-              </li>
-            ))}
+          <ul className="divide-y divide-border/70 overflow-hidden rounded-xl border border-border/70 bg-card">
+            {page.page.map((hit) => {
+              const project = projects.find((p) => p.project._id === hit.projectId)?.project;
+              return (
+                <li key={`${hit.type}:${hit.id}`}>
+                  <Link
+                    to={hit.url}
+                    className="block px-4 py-3 hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    <span className="text-xs text-muted-foreground">{HIT_LABEL[hit.type] ?? hit.type}</span>
+                    <span className="block break-words font-medium">{hit.title}</span>
+                    <span className="line-clamp-2 break-words text-base text-muted-foreground">{hit.snippet}</span>
+                    <PlaceLine projectName={project?.name} folders={folders} folderId={hit.folderId} />
+                  </Link>
+                </li>
+              );
+            })}
           </ul>
         )}
       </div>
@@ -295,28 +481,160 @@ function SearchResults({ workspaceId, projectId, q }: { workspaceId: Id<'workspa
   );
 }
 
-function LibraryResults({
+const HIT_LABEL: Record<string, string> = {
+  doc: 'Page',
+  row: 'Database row',
+  issue: 'Issue',
+  message: 'Message',
+  board: 'Board',
+};
+
+function Empty({ title, children, action }: { title: string; children?: React.ReactNode; action?: React.ReactNode }) {
+  return (
+    <div className="py-12">
+      <h2 className="text-md font-medium">{title}</h2>
+      {children && <p className="mt-2 max-w-sm text-base text-muted-foreground">{children}</p>}
+      {action && <div className="mt-4">{action}</div>}
+    </div>
+  );
+}
+
+/**
+ * The Tree view. At a project's root (no filter) it lists the project's folders, then the pages
+ * and databases that are in no folder. Filtered, or in the workspace, it is one flat list with
+ * each row's project and folder.
+ */
+function TreeLibrary({
   workspaceId,
   projectId,
+  base,
   tree,
-  folder,
+  everyFolder,
+  projects,
+  databases,
   docType,
   status,
   archived,
   canEdit,
   creating,
-  newDoc,
+  onNewDoc,
 }: {
   workspaceId: Id<'workspaces'>;
   projectId?: Id<'projects'>;
+  base: string;
   tree: FolderTree;
-  folder: string;
+  everyFolder: FolderTree;
+  projects: WorkspaceData['projects'];
+  databases: DatabaseDoc[];
   docType?: DocType;
   status?: Status;
   archived: boolean;
   canEdit: boolean;
   creating: boolean;
-  newDoc: () => Promise<void>;
+  onNewDoc: () => Promise<void>;
+}) {
+  const filtering = !!(docType || status || archived);
+  const root = !!projectId && !filtering;
+  const contents = useQuery(api.folders.contents, root && projectId ? { projectId } : 'skip');
+  const folders = root ? tree.children() : [];
+  const countIn = (id: Id<'folders'>) => {
+    const inside = tree.within(id);
+    const pages = (contents ?? []).filter(
+      (item) => (item.kind === 'doc' || item.kind === 'database') && inside.has(item.folderId),
+    ).length;
+    const below = inside.size - 1;
+    return [
+      pages ? `${pages} ${pages === 1 ? 'item' : 'items'}` : 'Empty',
+      below ? `${below} ${below === 1 ? 'folder' : 'folders'}` : '',
+    ]
+      .filter(Boolean)
+      .join(' · ');
+  };
+  const shownDatabases = filtering ? [] : databases.filter((d) => (root ? !d.folderId : true));
+  const projectNameOf = (id?: string) => projects.find((p) => p.project._id === id)?.project.name;
+
+  return (
+    <div className="space-y-6">
+      {folders.length > 0 && (
+        <section aria-label="Folders">
+          <h2 className="mb-2 px-1 text-xs font-medium text-muted-foreground">Folders</h2>
+          <ul className="divide-y divide-border/70 overflow-hidden rounded-xl border border-border/70 bg-card">
+            {folders.map((folder) => (
+              <li key={folder._id}>
+                <Link
+                  to={`${base}/f/${folder._id}`}
+                  className="flex min-h-12 items-center gap-3 px-4 py-2.5 hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring"
+                >
+                  <FolderIcon className="size-4 shrink-0 text-muted-foreground" aria-hidden />
+                  <span className="flex min-w-0 flex-1 items-center gap-2">
+                    <span className="truncate font-medium">{folder.name}</span>
+                    {folder.restrictedTo && <FolderLock own />}
+                  </span>
+                  <span className="shrink-0 text-xs text-muted-foreground">{countIn(folder._id)}</span>
+                </Link>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+      <section aria-label={root && folders.length ? 'Not in a folder' : 'Pages and databases'}>
+        {root && folders.length > 0 && (
+          <h2 className="mb-2 px-1 text-xs font-medium text-muted-foreground">Not in a folder</h2>
+        )}
+        <DocList
+          workspaceId={workspaceId}
+          projectId={projectId}
+          base={base}
+          everyFolder={everyFolder}
+          projectNameOf={projectNameOf}
+          root={root}
+          hasFolders={folders.length > 0}
+          docType={docType}
+          status={status}
+          archived={archived}
+          canEdit={canEdit}
+          creating={creating}
+          databases={shownDatabases}
+          filtering={filtering}
+          onNewDoc={onNewDoc}
+        />
+      </section>
+    </div>
+  );
+}
+
+function DocList({
+  workspaceId,
+  projectId,
+  base,
+  everyFolder,
+  projectNameOf,
+  root,
+  hasFolders,
+  docType,
+  status,
+  archived,
+  canEdit,
+  creating,
+  databases,
+  filtering,
+  onNewDoc,
+}: {
+  workspaceId: Id<'workspaces'>;
+  projectId?: Id<'projects'>;
+  base: string;
+  everyFolder: FolderTree;
+  projectNameOf: (id?: string) => string | undefined;
+  root: boolean;
+  hasFolders: boolean;
+  docType?: DocType;
+  status?: Status;
+  archived: boolean;
+  canEdit: boolean;
+  creating: boolean;
+  databases: DatabaseDoc[];
+  filtering: boolean;
+  onNewDoc: () => Promise<void>;
 }) {
   const [cursor, setCursor] = useState<string | null>(null);
   const [previous, setPrevious] = useState<(string | null)[]>([]);
@@ -328,11 +646,7 @@ function LibraryResults({
     docType,
     status,
     archived,
-    ...(folder === 'none'
-      ? { folderId: null }
-      : folder !== 'all'
-        ? { folderIds: [...tree.within(folder as Id<'folders'>)] as Id<'folders'>[] }
-        : {}),
+    ...(root ? { folderId: null } : {}),
     paginationOpts: { numItems: 40, cursor },
   }) as KnowledgePage<LibraryDocument> | undefined;
   const docs = page?.page ?? [];
@@ -348,6 +662,7 @@ function LibraryResults({
     const next = new Set(ancestors).add(doc._id);
     const folderId = doc.effectiveFolderId ?? doc.folderId;
     const canFile = canEdit && !!projectId && !doc.parentId;
+    const reviewDue = doc.reviewDueAt !== undefined && doc.reviewDueAt < now && doc.status !== 'approved';
     return (
       <li key={doc._id} className="relative">
         <Link
@@ -365,24 +680,22 @@ function LibraryResults({
                 {doc.excerpt ?? doc.markdown.replace(/[#>*_`]/g, '').slice(0, 160)}
               </span>
             )}
-            <span className="mt-1 flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-              <span>{templates[doc.docType ?? 'note'].label}</span>
-              <span className="capitalize">
-                {doc.archived ? 'Archived' : (doc.status ?? 'draft').replace(/_/g, ' ')}
-              </span>
-              {doc.reviewDueAt !== undefined && doc.reviewDueAt < now && (
-                <span className="text-amber-700 dark:text-amber-400">Review due</span>
+            <span className="mt-1.5 flex flex-wrap items-center gap-1.5">
+              <DocTypeTag docType={doc.docType} />
+              <DocStatusBadge status={doc.status} archived={doc.archived} />
+              {reviewDue && <span className="text-xs text-warning-fg">Review due</span>}
+              {doc.parentId && !ids.has(doc.parentId) && (
+                <span className="text-xs text-muted-foreground">Child page</span>
               )}
-              {doc.parentId && !ids.has(doc.parentId) && <span>Child page</span>}
             </span>
-            {!doc.parentId && folder === 'all' && (
-              <FolderChip tree={tree} folderId={folderId} className="mt-1 max-w-full" />
+            {!root && !doc.parentId && (
+              <PlaceLine projectName={projectNameOf(doc.projectId)} folders={everyFolder} folderId={folderId} />
             )}
             <span className="mt-1 block truncate text-xs text-muted-foreground sm:hidden">
               {formatDistanceToNowStrict(doc.updatedAt, { addSuffix: true })}
             </span>
           </span>
-          <span className="hidden shrink-0 text-xs text-muted-foreground sm:inline">
+          <span className="hidden shrink-0 pt-0.5 text-xs text-muted-foreground sm:inline">
             {formatDistanceToNowStrict(doc.updatedAt, { addSuffix: true })}
           </span>
           {canFile && <span className="w-7 shrink-0" aria-hidden />}
@@ -390,7 +703,7 @@ function LibraryResults({
         {canFile && (
           <FolderPicker
             compact
-            projectId={projectId}
+            projectId={projectId ?? ''}
             value={doc.folderId}
             onChange={(to) => void fileItem('doc', doc._id, to)}
             className="doc-folder-picker absolute top-2.5 right-2"
@@ -405,46 +718,73 @@ function LibraryResults({
     );
   };
   const roots = children.get('') ?? [];
+  const showDatabases = databases.length > 0 && !previous.length;
+  // Nothing unfiled is fine when folders above it say where things are.
+  const nothingHere = !docs.length && !showDatabases && !(root && hasFolders && page?.isDone && !previous.length);
   return (
     <>
       <div aria-live="polite" aria-busy={!page}>
         {!page ? (
-          <p className="text-base text-muted-foreground">Loading documents…</p>
-        ) : !docs.length ? (
+          <p className="text-base text-muted-foreground">Loading…</p>
+        ) : nothingHere ? (
           <Empty
             title={
               !page.isDone || previous.length
-                ? 'No documents on this page'
-                : docType || status || folder !== 'all'
+                ? 'No matches on this page yet'
+                : filtering
                   ? 'No documents match these filters'
                   : archived
                     ? 'No archived documents'
                     : 'No documents yet'
             }
             action={
-              canEdit &&
-              !archived &&
-              !docType &&
-              !status &&
-              folder === 'all' &&
-              page.isDone &&
-              !previous.length && (
-                <Button disabled={creating} onClick={() => void newDoc()}>
+              canEdit && !archived && !filtering && page.isDone && !previous.length ? (
+                <Button disabled={creating} onClick={() => void onNewDoc()}>
                   <Plus />
                   New document
                 </Button>
-              )
+              ) : undefined
             }
           >
             {!page.isDone
-              ? 'Continue to the next page to check more documents.'
-              : 'Create a document or import a Markdown or JSON file.'}
+              ? 'Continue to the next page to check more.'
+              : root
+                ? 'Create a page or database here, or drag one onto a folder.'
+                : 'Create a document or import a Markdown or JSON file.'}
           </Empty>
-        ) : (
-          <ul className="divide-y divide-border/70 border-y">
+        ) : docs.length || showDatabases ? (
+          <ul className="divide-y divide-border/70 overflow-hidden rounded-xl border border-border/70 bg-card">
+            {showDatabases &&
+              databases.map((d) => (
+                <li key={d._id}>
+                  <Link
+                    to={`${base}/databases/${d._id}`}
+                    onFocus={() => void import('@/databases/DatabasePage')}
+                    className="flex items-start gap-3 px-2 py-3 hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring"
+                  >
+                    <span className="mt-0.5 flex w-6 shrink-0 justify-center text-lg leading-none" aria-hidden>
+                      {d.icon ?? <Database className="size-5 text-room-docs" />}
+                    </span>
+                    <span className="min-w-0 flex-1">
+                      <span className="block truncate font-medium">{d.name}</span>
+                      <span className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-muted-foreground">
+                        <span className="rounded-sm border px-1.5 py-px">Database</span>
+                        <span>{d.rowCount.toLocaleString('en-IN')} rows</span>
+                      </span>
+                      {!root && (
+                        <PlaceLine
+                          projectName={projectNameOf(d.projectId)}
+                          folders={everyFolder}
+                          folderId={d.folderId}
+                        />
+                      )}
+                    </span>
+                  </Link>
+                </li>
+              ))}
             {(roots.length ? roots : docs).map((doc) => renderDoc(doc))}
           </ul>
-        )}
+        ) : null}
       </div>
       <Pagination
         page={page}
