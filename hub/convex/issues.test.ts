@@ -35,7 +35,8 @@ test('changes are recorded, done notifies the creator, and moves reorder', async
   const got = await owner.query(api.issues.get, { issueId: x.id });
   expect(got!.issue.labels).toEqual(['launch', 'web']);
   expect(got!.issue.completedAt).toBeTypeOf('number');
-  expect(got!.activity.map((a) => a.entry.body)).toEqual(['moved it from Todo to Done', 'set labels to launch, web']);
+  const feed = await owner.query(api.issues.activity, { issueId: x.id, paginationOpts: { numItems: 10, cursor: null } });
+  expect(feed.page.map((a) => a.entry.body)).toEqual(['set labels to launch, web', 'moved it from Todo to Done']);
   expect((await owner.query(api.inbox.list, { workspaceId: ws }))[0].n.preview).toBe('Priya marked it done');
 
   // Drag Three to the top of Todo.
@@ -149,6 +150,22 @@ test('a drop anchored on a card that is no longer in that column, or in another 
   expect(todo.map((r) => r.issue.title)).toEqual(['A', 'M']);
 });
 
+test('issue activity shows the newest entries, and older ones load a page at a time', async () => {
+  const { t, owner, vale, priya, priyaId } = await world();
+  const i = await owner.mutation(api.issues.create, { projectId: vale, title: 'Busy' });
+  await t.run(async (ctx) => {
+    for (let n = 0; n < 510; n++) await ctx.db.insert('issueActivity', { issueId: i.id, authorId: priyaId, kind: 'comment', body: `Old ${n}` });
+  });
+  await priya.mutation(api.issues.comment, { issueId: i.id, body: 'Newest' });
+  const first = await owner.query(api.issues.activity, { issueId: i.id, paginationOpts: { numItems: 50, cursor: null } });
+  expect(first.page[0].entry.body).toBe('Newest');
+  expect(first.page[0].author?.name).toBe('Priya');
+  expect(first.isDone).toBe(false);
+  const rest = await owner.query(api.issues.activity, { issueId: i.id, paginationOpts: { numItems: 600, cursor: first.continueCursor } });
+  expect(rest.isDone).toBe(true);
+  expect(rest.page).toHaveLength(461);
+  expect(rest.page.at(-1)!.entry.body).toBe('Old 0');
+});
 test('deleting a busy issue removes all of its activity', async () => {
   const { t, owner, vale, priyaId } = await world();
   const i = await owner.mutation(api.issues.create, { projectId: vale, title: 'Busy' });

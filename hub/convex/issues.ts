@@ -1,4 +1,5 @@
 import { v } from 'convex/values';
+import { paginationOptsValidator, paginationResultValidator } from 'convex/server';
 import { mutation, query } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
@@ -129,7 +130,6 @@ export const get = query({
       key: v.string(),
       assignee: v.optional(person),
       creator: v.optional(person),
-      activity: v.array(v.object({ entry: schema.doc('issueActivity'), author: v.optional(person), names: v.record(v.string(), v.string()) })),
       canEdit: v.boolean(),
       canComment: v.boolean(),
     }),
@@ -139,26 +139,62 @@ export const get = query({
     if (!issue) return null;
     const r = await readableProject(ctx, issue.projectId);
     if (!r || !(await r.ac.open(issue.folderId))) return null;
-    const rows = await ctx.db.query('issueActivity').withIndex('by_issueId', (q) => q.eq('issueId', issueId)).take(500);
-    const activity = [];
-    for (const entry of rows) {
-      const names: Record<string, string> = {};
-      for (const id of mentionIds(entry.body)) {
-        const mid = ctx.db.normalizeId('members', id);
-        const m = mid ? await ctx.db.get('members', mid) : null;
-        if (m) names[id] = m.name;
-      }
-      activity.push({ entry, author: await personOf(ctx, entry.authorId), names });
-    }
     return {
       issue,
       key: `${r.project.key}-${issue.number}`,
       assignee: await personOf(ctx, issue.assigneeId),
       creator: await personOf(ctx, issue.creatorId),
-      activity,
       canEdit: atLeast(r.perms.issues, 'edit'),
       canComment: atLeast(r.perms.issues, 'comment'),
     };
+  },
+});
+
+const activityItem = v.object({ entry: schema.doc('issueActivity'), author: v.optional(person), names: v.record(v.string(), v.string()) });
+
+/** Activity by author and by mention, each read once per request however many entries they appear in. */
+function lookups(ctx: QueryCtx) {
+  const people = new Map<string, ReturnType<typeof personOf>>();
+  const names = new Map<string, Promise<string | null>>();
+  return {
+    person(id: Id<'members'>) {
+      if (!people.has(id)) people.set(id, personOf(ctx, id));
+      return people.get(id)!;
+    },
+    name(id: string) {
+      if (!names.has(id)) {
+        const mid = ctx.db.normalizeId('members', id);
+        names.set(id, mid ? ctx.db.get('members', mid).then((m) => m?.name ?? null) : Promise.resolve(null));
+      }
+      return names.get(id)!;
+    },
+  };
+}
+
+/** An issue's activity, newest first, a page at a time. The first page is what is current. */
+export const activity = query({
+  args: { issueId: v.id('issues'), paginationOpts: paginationOptsValidator },
+  returns: paginationResultValidator(activityItem),
+  handler: async (ctx, { issueId, paginationOpts }) => {
+    const issue = await ctx.db.get('issues', issueId);
+    const r = issue ? await readableProject(ctx, issue.projectId) : null;
+    if (!issue || !r || !(await r.ac.open(issue.folderId))) return { page: [], isDone: true, continueCursor: '' };
+    const res = await ctx.db
+      .query('issueActivity')
+      .withIndex('by_issueId', (q) => q.eq('issueId', issueId))
+      .order('desc')
+      .paginate(paginationOpts);
+    const cache = lookups(ctx);
+    const page = [];
+    for (const entry of res.page) {
+      const names: Record<string, string> = {};
+      for (const id of mentionIds(entry.body)) {
+        const name = await cache.name(id);
+        if (name) names[id] = name;
+      }
+      page.push({ entry, author: await cache.person(entry.authorId), names });
+    }
+    return { ...res, page };
   },
 });
 
