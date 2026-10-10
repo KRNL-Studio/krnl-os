@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from 'react';
 import { useQuery } from 'convex/react';
+import { AlertCircle } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { formulaFunctions, formulaLimits } from '../../shared/databaseFormula';
@@ -41,11 +42,13 @@ export function FormulaEditor({
     change({ ...formula, expression: formula.expression.slice(0, from) + text + formula.expression.slice(end) });
     input?.focus();
   };
+  const partial = formula.expression.match(/prop\(["']?([^"']*)$/)?.[1] ?? '';
   return (
-    <div className="space-y-3">
-      <label>
-        Result
+    <div className="space-y-4">
+      <label className="block space-y-1.5">
+        <span className="text-sm font-medium">Result</span>
         <select
+          className="db-cell-input w-full max-md:min-h-11"
           aria-label="Formula result type"
           value={formula.resultType}
           onChange={(e) => change({ ...formula, resultType: e.target.value as typeof formula.resultType })}
@@ -55,11 +58,15 @@ export function FormulaEditor({
           ))}
         </select>
       </label>
-      <label className="block">
-        Expression
+      <div className="space-y-1.5">
+        <label htmlFor={`${errorId}-expr`} className="text-sm font-medium">
+          Expression
+        </label>
         <textarea
+          id={`${errorId}-expr`}
           ref={editor}
-          className="block w-full min-h-28 rounded border p-2 font-mono text-base"
+          spellCheck={false}
+          className={`db-formula-input block w-full min-h-28 rounded-lg border bg-background p-2.5 font-mono text-[13px] leading-5 outline-none focus-visible:ring-3 focus-visible:ring-ring/50 ${preview?.error ? 'border-destructive' : 'border-input'}`}
           aria-label="Formula expression"
           aria-invalid={!!preview?.error}
           aria-describedby={preview?.error ? errorId : undefined}
@@ -67,52 +74,57 @@ export function FormulaEditor({
           value={formula.expression}
           onChange={(e) => change({ ...formula, expression: e.target.value })}
         />
-      </label>
-      <div aria-label="Property autocomplete" className="flex flex-wrap gap-1">
+        {preview?.error && (
+          <p id={errorId} role="alert" className="flex items-start gap-1.5 text-sm text-destructive">
+            <AlertCircle className="mt-0.5 size-3.5 shrink-0" aria-hidden />
+            <span className="min-w-0 break-words">{preview.error}</span>
+          </p>
+        )}
+      </div>
+      <div aria-label="Property autocomplete" className="flex flex-wrap gap-1.5">
         {properties
-          .filter(
-            (p) =>
-              p.id !== property.id &&
-              p.name
-                .toLowerCase()
-                .includes((formula.expression.match(/prop\(["']?([^"']*)$/)?.[1] ?? '').toLowerCase()),
-          )
+          .filter((p) => p.id !== property.id && p.name.toLowerCase().includes(partial.toLowerCase()))
           .map((p) => (
-            <button className="rounded border px-2 text-xs" key={p.id} onClick={() => insert(p.name)}>
+            <button
+              type="button"
+              className="inline-flex min-h-7 items-center rounded-md border px-2 text-xs text-ink-700 hover:bg-muted max-md:min-h-11 max-md:px-3 max-md:text-sm"
+              key={p.id}
+              onClick={() => insert(p.name)}
+            >
               {p.name}
             </button>
           ))}
       </div>
-      <div aria-live="polite" className="text-base">
-        <p className="font-medium">Preview</p>
-        {preview?.error && (
-          <p id={errorId} className="text-destructive">
-            {preview.error}
-          </p>
-        )}
+      <div aria-live="polite" className="space-y-1.5 rounded-lg bg-ink-50 p-3">
+        <p className="text-xs font-medium text-muted-foreground">Preview</p>
+        {preview?.rows.length === 0 && <p className="text-sm text-muted-foreground">No rows yet.</p>}
         {preview?.rows.map(
           (row: { id: string; title: string; value: Parameters<typeof displayValue>[0]; error?: string }) => (
-            <p key={row.id}>
-              {row.title}:{' '}
-              <span className={row.error ? 'text-destructive' : ''}>
+            <p key={row.id} className="flex min-w-0 items-baseline gap-2 text-sm">
+              <span className="min-w-0 truncate text-ink-600">{row.title}</span>
+              <span className={`ml-auto shrink-0 font-mono text-[13px] ${row.error ? 'text-destructive' : ''}`}>
                 {row.error ?? (displayValue(row.value) || 'Empty')}
               </span>
             </p>
           ),
         )}
       </div>
-      <details>
-        <summary>Functions and syntax</summary>
-        <p className="text-xs my-2">
+      <details className="group rounded-lg border p-3">
+        <summary className="cursor-pointer text-sm font-medium text-ink-700">Functions and syntax</summary>
+        <p className="my-2 text-xs text-muted-foreground">
           Math: + − * / % ^. Comparisons: == != &gt; &gt;= &lt; &lt;=. Logic: and, or, not. Use parentheses to group
           expressions.
         </p>
-        {formulaFunctions.map(([name, syntax, description]) => (
-          <div className="my-2 text-xs" key={name}>
-            <code>{syntax}</code>
-            <p className="text-muted-foreground">{description}</p>
-          </div>
-        ))}
+        <dl className="space-y-2">
+          {formulaFunctions.map(([name, syntax, description]) => (
+            <div key={name}>
+              <dt>
+                <code className="font-mono text-xs text-ink-800">{syntax}</code>
+              </dt>
+              <dd className="text-xs text-muted-foreground">{description}</dd>
+            </div>
+          ))}
+        </dl>
       </details>
     </div>
   );

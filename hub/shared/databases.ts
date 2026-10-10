@@ -59,6 +59,8 @@ export type Property = {
     max?: number;
     prefix?: string;
     relative?: boolean;
+    /** Record pages fold an empty property into "Show N empty fields". Absent means yes. */
+    hideWhenEmpty?: boolean;
     options?: { id: string; name: string; color: string; group?: 'todo' | 'in_progress' | 'done' }[];
   };
 };
