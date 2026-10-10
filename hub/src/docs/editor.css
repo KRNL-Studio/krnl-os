@@ -147,20 +147,35 @@
 }
 .document-editor [data-content-type='table'] td,
 .document-editor [data-content-type='table'] th {
-  border-color: var(--doc-rule);
+  border: 1px solid var(--doc-rule);
+  background: var(--background);
+  color: var(--doc-text);
   padding: 0.5rem 0.75rem;
   text-align: start;
   vertical-align: top;
+  /* A column is never narrower than this, so words wrap between words and never inside one. */
+  min-width: 8.5rem;
+  overflow-wrap: normal;
+  word-break: normal;
 }
 .document-editor [data-content-type='table'] th {
-  background: var(--ink-50);
+  background: var(--muted);
   color: var(--doc-muted);
   font-family: var(--font-sans);
   font-size: 0.8125rem;
   font-weight: 500;
 }
+/* A wide table scrolls sideways in its own box, so the page itself never does. */
 .document-editor [data-content-type='table'] .tableWrapper {
+  overflow-x: auto;
+  overflow-y: hidden;
+  overscroll-behavior-x: contain;
+  scrollbar-width: thin;
   border-radius: 10px;
+}
+.document-editor [data-content-type='table'] table {
+  width: max-content;
+  min-width: 100%;
 }
 
 /* A block's drag handle and placeholder use the muted ink. */
@@ -182,6 +197,12 @@
 
   .document-editor .tableWrapper::before {
     content: none;
+  }
+
+  /* More table to the right: the edge fades out to say so (BlockNoteRender sets data-more). */
+  .document-editor [data-content-type='table'] .tableWrapper[data-more='true'] {
+    -webkit-mask-image: linear-gradient(to right, #000 calc(100% - 2.5rem), transparent);
+    mask-image: linear-gradient(to right, #000 calc(100% - 2.5rem), transparent);
   }
 
   .document-editor [data-content-type='heading'][data-level='1'] {

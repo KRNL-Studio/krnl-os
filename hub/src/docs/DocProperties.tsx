@@ -1,7 +1,7 @@
 import { useState } from 'react';
-import { useMutation } from 'convex/react';
+import { useMutation, useQuery } from 'convex/react';
 import { formatDistanceToNowStrict } from 'date-fns';
-import { ChevronDown } from 'lucide-react';
+import { ChevronDown, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Doc } from '../../convex/_generated/dataModel';
@@ -27,6 +27,15 @@ const transitions: Record<Status, readonly Status[]> = {
   in_review: ['draft', 'in_review', 'approved'],
   approved: ['approved', 'draft', 'superseded'],
   superseded: ['superseded', 'draft'],
+};
+
+/** What each page type is for, shown beside its name in the Type menu. */
+const TYPE_HINT: Record<DocType, string> = {
+  note: 'Working notes and quick text',
+  brief: 'The objective, audience and scope of some work',
+  decision: 'A decision, the options weighed and what follows',
+  procedure: 'Steps to follow, with a way to check the result',
+  reference: 'Facts to look up: an overview, the details and sources',
 };
 
 const STATUS_LABEL: Record<Status, string> = {
@@ -107,7 +116,7 @@ export function DocProperties({
     <div
       role="group"
       aria-label="Page properties"
-      className="flex items-center gap-x-5 gap-y-2 overflow-x-auto border-y py-2.5 text-sm no-scrollbar max-sm:gap-x-4 sm:flex-wrap"
+      className="flex flex-wrap items-center gap-2 py-2.5 text-sm sm:gap-x-5 sm:gap-y-2 sm:border-y"
     >
       <Field label="Type">
         {canEdit ? (
@@ -116,7 +125,7 @@ export function DocProperties({
               {templates[docType].label}
               <ChevronDown className="size-3.5 text-muted-foreground" aria-hidden />
             </DropdownMenuTrigger>
-            <DropdownMenuContent align="start" className="min-w-40">
+            <DropdownMenuContent align="start" className="w-80">
               <DropdownMenuRadioGroup
                 value={docType}
                 onValueChange={(value) => {
@@ -124,8 +133,11 @@ export function DocProperties({
                 }}
               >
                 {(Object.keys(templates) as DocType[]).map((key) => (
-                  <DropdownMenuRadioItem key={key} value={key}>
-                    {templates[key].label}
+                  <DropdownMenuRadioItem key={key} value={key} className="items-start">
+                    <span className="grid min-w-0 gap-0.5">
+                      <span>{templates[key].label}</span>
+                      <span className="text-xs font-normal text-muted-foreground">{TYPE_HINT[key]}</span>
+                    </span>
                   </DropdownMenuRadioItem>
                 ))}
               </DropdownMenuRadioGroup>
@@ -198,13 +210,29 @@ export function DocProperties({
 
 function Field({ label, children }: { label: string; children: React.ReactNode }) {
   return (
-    <div className="flex min-w-0 shrink-0 items-center gap-2">
+    <div className="flex min-w-0 max-w-full items-center gap-2 max-sm:rounded-full max-sm:border max-sm:bg-muted/40 max-sm:px-3 max-sm:py-1.5 sm:shrink-0">
       <span className="text-xs text-muted-foreground">{label}</span>
       {children}
     </div>
   );
 }
 
+/** The tags a draft lists, in order and without repeats. */
+function tagsIn(text: string) {
+  return [
+    ...new Set(
+      text
+        .split(',')
+        .map((tag) => tag.trim())
+        .filter(Boolean),
+    ),
+  ];
+}
+
+/**
+ * Tags as chips. Removing one or typing a new one changes the draft; Enter or leaving saves it.
+ * Suggestions are the tags already used on the workspace's pages, so a tag keeps one spelling.
+ */
 function TagsEditor({
   doc,
   canEdit,
@@ -219,15 +247,18 @@ function TagsEditor({
   const tags = doc.tags ?? [];
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState('');
+  // The workspace's tags come from its pages; read only while the editor is open.
+  const pages = useQuery(
+    api.knowledge.page,
+    open && canEdit ? { workspaceId: doc.workspaceId, paginationOpts: { numItems: 100, cursor: null } } : 'skip',
+  );
+  const chosen = tagsIn(draft);
+  const typed = (draft.split(',').pop() ?? '').trim().toLowerCase();
+  const known = [...new Set<string>((pages?.page ?? []).flatMap((page: { tags?: string[] }) => page.tags ?? []))].filter(
+    (tag) => !chosen.includes(tag) && tag.toLowerCase().includes(typed),
+  );
   const commit = async () => {
-    const next = [
-      ...new Set(
-        draft
-          .split(',')
-          .map((tag) => tag.trim())
-          .filter(Boolean),
-      ),
-    ];
+    const next = tagsIn(draft);
     setOpen(false);
     if (next.join('\u0000') !== tags.join('\u0000')) await onSave(next);
   };
@@ -259,26 +290,61 @@ function TagsEditor({
       >
         {list}
       </PopoverTrigger>
-      <PopoverContent align="start" className="w-72 gap-2 p-3">
-        <label className="grid gap-1.5 text-sm font-medium">
-          Tags
-          <Input
-            autoFocus
-            value={draft}
-            placeholder="Comma-separated tags"
-            aria-describedby="doc-tags-hint"
-            onChange={(event) => setDraft(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter') {
-                event.preventDefault();
-                void commit();
-              }
-            }}
-            className="font-normal"
-          />
-        </label>
+      <PopoverContent align="start" className="w-80 gap-3 p-3">
+        <p className="text-sm font-medium">Tags</p>
+        {chosen.length > 0 && (
+          <ul className="flex flex-wrap gap-1.5" aria-label="Chosen tags">
+            {chosen.map((tag) => (
+              <li key={tag}>
+                <Badge variant="outline" tone="neutral" className="gap-1 pr-1">
+                  {tag}
+                  <button
+                    type="button"
+                    aria-label={`Remove ${tag}`}
+                    className="grid size-4 place-items-center rounded-sm hover:bg-muted"
+                    onClick={() => setDraft(chosen.filter((item) => item !== tag).join(', '))}
+                  >
+                    <X className="size-3" aria-hidden />
+                  </button>
+                </Badge>
+              </li>
+            ))}
+          </ul>
+        )}
+        <Input
+          autoFocus
+          value={draft}
+          placeholder="Add a tag"
+          aria-describedby="doc-tags-hint"
+          onChange={(event) => setDraft(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter') {
+              event.preventDefault();
+              void commit();
+            }
+          }}
+          className="font-normal"
+        />
+        {known.length > 0 && (
+          <div className="grid gap-1.5">
+            <p className="text-xs text-muted-foreground">In this workspace</p>
+            <ul className="flex flex-wrap gap-1.5" aria-label="Suggested tags">
+              {known.slice(0, 10).map((tag) => (
+                <li key={tag}>
+                  <button
+                    type="button"
+                    className="rounded-full border px-2.5 py-0.5 text-xs text-ink-700 hover:bg-muted"
+                    onClick={() => setDraft([...chosen, tag].join(', '))}
+                  >
+                    {tag}
+                  </button>
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
         <p id="doc-tags-hint" className="text-xs text-muted-foreground">
-          Separate tags with commas. Press Enter to save.
+          Separate tags with commas. Press Enter or leave the field to save.
         </p>
       </PopoverContent>
     </Popover>

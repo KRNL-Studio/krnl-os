@@ -1,14 +1,26 @@
 import { lazy, Suspense, useCallback, useEffect, useRef, useState } from 'react';
 import { useAction, useConvex, useMutation, useQuery } from 'convex/react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router';
-import { Archive, Copy, Download, MoreHorizontal, PanelRight, Settings2 } from 'lucide-react';
+import {
+  Archive,
+  Copy,
+  Download,
+  History,
+  ListTree,
+  MoreHorizontal,
+  PanelRight,
+  Pencil,
+  Send,
+  Settings2,
+} from 'lucide-react';
+import { formatDistanceToNowStrict } from 'date-fns';
 import { toast } from 'sonner';
 import '@blocknote/shadcn/style.css';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { DocumentDetails } from '@/knowledge/DocumentDetails';
 import { downloadFile } from '@/knowledge/templates';
-import { documentUrl } from '@/knowledge/document';
+
 import { Button } from '@/components/ui/button';
 import { TitleField } from '@/components/TitleField';
 import {
@@ -39,7 +51,7 @@ import {
 } from '@/components/ui/dialog';
 import { DocProperties } from './DocProperties';
 import { normalizeTitle, serverTitleChange } from './saveState';
-import { DocContextRail, DocToc } from './DocContextRail';
+import { DocContextRail, DocToc, type RailTab } from './DocContextRail';
 import type { DocEditorHandle, OutlineItem } from './DocEditor';
 
 const Editor = lazy(() => import('./DocEditor').then((m) => ({ default: m.DocEditor })));
@@ -84,6 +96,7 @@ function DocumentPage() {
   const grandparent = useQuery(api.docs.get, parent?.doc.parentId ? { docId: parent.doc.parentId } : 'skip');
   const members = useQuery(api.members.list, { workspaceId: w.workspace._id });
   const update = useMutation(api.docs.update);
+  const metadata = useMutation(api.knowledge.updateMetadata);
   const exportPage = useAction(api.knowledge.exportPage);
   const mobile = useIsMobile();
   const [busy, setBusy] = useState(false);
@@ -95,6 +108,7 @@ function DocumentPage() {
   const [outline, setOutline] = useState<OutlineItem[]>([]);
   const [panelOpen, setPanelOpen] = useState(readPanel);
   const [sheetOpen, setSheetOpen] = useState(false);
+  const [railTab, setRailTab] = useState<RailTab>('outline');
   const editorHandle = useRef<DocEditorHandle | null>(null);
   const setHandle = useCallback((handle: DocEditorHandle | null) => {
     editorHandle.current = handle;
@@ -243,6 +257,28 @@ function DocumentPage() {
       setBusy(false);
     }
   };
+  // Review is requested by moving a draft to in review. The details version stops a stale save.
+  const requestReview = async () => {
+    setBusy(true);
+    try {
+      await metadata({
+        docId: doc._id,
+        status: 'in_review',
+        expectedRevision: doc.revision ?? 0,
+        expectedMetadataVersion: doc.metadataVersion ?? 0,
+      });
+      toast.success('Review requested');
+    } catch (error) {
+      toast.error(errorText(error));
+    } finally {
+      setBusy(false);
+    }
+  };
+  // The phone's bottom bar opens the page panel on a given tab.
+  const openRail = (tab: RailTab) => {
+    setRailTab(tab);
+    setSheetOpen(true);
+  };
   const togglePanel = () => {
     if (mobile) {
       setSheetOpen((open) => !open);
@@ -259,27 +295,41 @@ function DocumentPage() {
   const folderId = doc.folderId ?? parent?.doc.folderId ?? grandparent?.doc.folderId;
   const folder = folderId ? w.folders.find((f) => f._id === folderId) : undefined;
   const ownerName = members?.find((m) => m.member._id === doc.createdBy)?.member.name;
+  const editorName = members?.find((m) => m.member._id === doc.updatedBy)?.member.name;
+  // The title is the heading below the crumb, so the trail stops at the folder. On a phone the
+  // trail shows only the folder, with a back arrow to Knowledge.
   const trail: Crumb[] = [
     homeCrumb(w, entry?.project._id),
     { label: 'Knowledge', to: back },
     ...(folder ? [{ label: folder.name, to: back }] : []),
-    ...(parent ? [{ label: parent.doc.title || 'Untitled', to: documentUrl(parent.doc) }] : []),
-    { label: normalizeTitle(title), to: documentUrl(doc) },
   ];
   const panel = (
     <DocContextRail
       doc={doc}
       canEdit={canEdit}
       outline={outline}
+      tab={railTab}
+      onTabChange={setRailTab}
       onJump={jump}
       onRestored={restored}
-      onClose={togglePanel}
+      onClose={mobile ? () => setSheetOpen(false) : togglePanel}
     />
   );
+  const requestable = canEdit && (doc.status ?? 'draft') === 'draft';
 
   return (
     <div className="flex min-h-full flex-col">
       <PageHeader headless trail={trail}>
+        <span className="hidden min-w-0 truncate text-xs text-muted-foreground md:inline">
+          Edited {formatDistanceToNowStrict(doc.updatedAt, { addSuffix: true })}
+          {editorName ? ` by ${editorName}` : ''}
+        </span>
+        {requestable && (
+          <Button size="sm" className="hidden sm:inline-flex" disabled={busy} onClick={() => void requestReview()}>
+            <Send />
+            Request review
+          </Button>
+        )}
         <Button
           variant="ghost"
           size="sm"
@@ -330,6 +380,14 @@ function DocumentPage() {
               </DropdownMenuRadioGroup>
             </DropdownMenuGroup>
             <DropdownMenuSeparator />
+            {requestable && (
+              <>
+                <DropdownMenuItem className="sm:hidden" disabled={busy} onClick={() => void requestReview()}>
+                  <Send /> Request review
+                </DropdownMenuItem>
+                <DropdownMenuSeparator />
+              </>
+            )}
             <DropdownMenuItem disabled={busy} onClick={() => void exportMarkdown(true)}>
               <Copy /> Copy as Markdown
             </DropdownMenuItem>
@@ -379,7 +437,7 @@ function DocumentPage() {
                   document.querySelector<HTMLElement>('.bn-editor')?.focus();
                 }
               }}
-              className="w-full bg-transparent px-3 font-(family-name:--doc-heading-font) text-[2rem] leading-[1.1] font-bold tracking-[-0.03em] outline-none placeholder:text-muted-foreground/50 sm:px-[54px] sm:text-[2.375rem] [[data-doc-font=serif]_&]:tracking-[-0.015em]"
+              className="w-full bg-transparent px-3 font-(family-name:--doc-heading-font) max-sm:text-[2.25rem]! leading-[1.08] font-bold tracking-[-0.03em] outline-none placeholder:text-muted-foreground/50 sm:px-[54px] sm:text-[2.375rem] [[data-doc-font=serif]_&]:tracking-[-0.015em]"
             />
             {remoteTitle !== null && (
               <div
@@ -418,6 +476,7 @@ function DocumentPage() {
                   key={`${doc._id}:${editorGeneration}`}
                   docId={doc._id}
                   workspaceId={doc.workspaceId}
+                  projectId={doc.projectId ?? null}
                   editable={canEdit}
                   onReady={setHandle}
                   onOutline={setOutline}
@@ -430,12 +489,33 @@ function DocumentPage() {
         {!mobile && panelOpen && (
           <aside
             aria-label="Page panel"
-            className="sticky top-12 flex h-[calc(100dvh-3rem)] w-[320px] shrink-0 flex-col border-l bg-background"
+            className="sticky top-12 flex h-[calc(100dvh-3rem)] w-[340px] shrink-0 flex-col border-l bg-background"
           >
             {panel}
           </aside>
         )}
       </div>
+      {mobile && (
+        <nav
+          aria-label="Page tools"
+          className="fixed inset-x-0 bottom-0 z-30 flex items-center justify-around gap-1 border-t bg-background/95 px-2 pt-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] backdrop-blur sm:hidden"
+        >
+          <Button variant="ghost" className="h-11 flex-col gap-0.5 px-3 text-xs" onClick={() => openRail('outline')}>
+            <ListTree />
+            Contents
+          </Button>
+          <Button variant="ghost" className="h-11 flex-col gap-0.5 px-3 text-xs" onClick={() => openRail('revisions')}>
+            <History />
+            Revisions
+          </Button>
+          {canEdit && (
+            <Button className="h-11 rounded-full px-5" onClick={() => editorHandle.current?.focus()}>
+              <Pencil />
+              Edit
+            </Button>
+          )}
+        </nav>
+      )}
       {mobile && (
         <Sheet open={sheetOpen} onOpenChange={setSheetOpen}>
           <SheetContent side="bottom" className="h-[85dvh] gap-0 p-0">

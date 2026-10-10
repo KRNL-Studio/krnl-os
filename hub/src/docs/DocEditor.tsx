@@ -17,6 +17,8 @@ export type DocEditorHandle = {
   flush: () => Promise<void>;
   /** Scrolls a heading block into view. */
   jump: (blockId: string) => void;
+  /** Puts the caret in the page body. */
+  focus: () => void;
 };
 export type OutlineItem = { id: string; level: number; text: string };
 
@@ -25,12 +27,14 @@ const DATA_LOSS = 'could not be flushed';
 export function DocEditor({
   docId,
   workspaceId,
+  projectId,
   editable,
   onReady,
   onOutline,
 }: {
   docId: Id<'docs'>;
   workspaceId: Id<'workspaces'>;
+  projectId?: Id<'projects'> | null;
   editable: boolean;
   onReady?: (handle: DocEditorHandle | null) => void;
   onOutline?: (items: OutlineItem[]) => void;
@@ -49,7 +53,11 @@ export function DocEditor({
   const editor = sync.editor;
   useEffect(() => {
     if (!editor || !onReady) return;
-    onReady({ flush: () => settled(editor), jump: (blockId) => scrollToBlock(editor, blockId) });
+    onReady({
+      flush: () => settled(editor),
+      jump: (blockId) => scrollToBlock(editor, blockId),
+      focus: () => editor.focus(),
+    });
     return () => onReady(null);
   }, [editor, onReady]);
   useEffect(() => {
@@ -87,6 +95,7 @@ export function DocEditor({
         <BlockNoteRender
           editor={sync.editor}
           editable={editable}
+          projectId={projectId ?? null}
           onInsertLink={() => setOpen((value) => !value)}
           linkPickerOpen={open}
         />

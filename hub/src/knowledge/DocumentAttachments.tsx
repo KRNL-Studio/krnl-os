@@ -92,7 +92,7 @@ export function DocumentAttachments({ docId, canEdit }: { docId: Id<'docs'>; can
         ) : (
           <p className="text-xs text-muted-foreground">No attachments yet.</p>
         )}
-        {canEdit && (
+        {canEdit && currentFiles !== null && (
           <>
             <div className="mt-3 flex flex-wrap items-center gap-2">
               <Button size="sm" variant="outline" disabled={busy} onClick={() => input.current?.click()}>

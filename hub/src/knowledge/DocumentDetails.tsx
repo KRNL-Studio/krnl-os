@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { useAction, useMutation, useQuery } from 'convex/react';
+import { CalendarDays, ChevronLeft, ChevronRight } from 'lucide-react';
 import { Link } from 'react-router';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
@@ -14,6 +15,7 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import { errorText } from '@/lib/errors';
 import { documentUrl, isConflict, localDate } from './document';
 import { PagePicker } from './PagePicker';
@@ -250,17 +252,17 @@ export function DocumentSettings({
       }}
     >
       <div className="grid min-w-0 gap-4 sm:grid-cols-2">
-        <label className="grid min-w-0 gap-1.5 text-sm font-medium">
-          Review due
-          <Input
-            disabled={busy}
-            type="date"
-            readOnly={!canEdit}
+        <div className="grid min-w-0 gap-1.5 text-sm font-medium">
+          <span id="doc-review-due-label">Review due</span>
+          <DatePicker
+            id="doc-review-due"
+            label="Review due"
             value={fields.review}
-            onChange={(event) => set('review', event.target.value)}
-            className="font-normal"
+            disabled={busy}
+            readOnly={!canEdit}
+            onChange={(value) => set('review', value)}
           />
-        </label>
+        </div>
         {doc.reviewedAt !== undefined && (
           <p className="self-end pb-2 text-xs text-muted-foreground">
             Reviewed {new Date(doc.reviewedAt).toLocaleDateString()}
@@ -360,6 +362,148 @@ export function DocumentSettings({
         </p>
       )}
     </form>
+  );
+}
+
+const pad = (n: number) => String(n).padStart(2, '0');
+/** A calendar day as YYYY-MM-DD in the viewer's own zone. */
+const dayValue = (d: Date) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const parseDay = (value: string) => {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(value)) return null;
+  const [y, m, d] = value.split('-').map(Number);
+  return new Date(y, m - 1, d);
+};
+
+/**
+ * A day picker: a month grid in a popover, on the app's own buttons and tokens. Read-only it is
+ * just the date as text. The value is YYYY-MM-DD, or '' for no date.
+ */
+export function DatePicker({
+  id,
+  label,
+  value,
+  onChange,
+  disabled = false,
+  readOnly = false,
+}: {
+  id: string;
+  label: string;
+  value: string;
+  onChange: (value: string) => void;
+  disabled?: boolean;
+  readOnly?: boolean;
+}) {
+  const selected = parseDay(value);
+  const shown = selected
+    ? selected.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' })
+    : 'Set a date';
+  const [open, setOpen] = useState(false);
+  const [month, setMonth] = useState(() => {
+    const base = selected ?? new Date();
+    return new Date(base.getFullYear(), base.getMonth(), 1);
+  });
+  if (readOnly) return <span className="text-sm font-normal">{selected ? shown : 'No date'}</span>;
+  const year = month.getFullYear();
+  const monthIndex = month.getMonth();
+  const lead = (new Date(year, monthIndex, 1).getDay() + 6) % 7;
+  const count = new Date(year, monthIndex + 1, 0).getDate();
+  const days: (Date | null)[] = [
+    ...Array.from({ length: lead }, () => null),
+    ...Array.from({ length: count }, (_, i) => new Date(year, monthIndex, i + 1)),
+  ];
+  const today = dayValue(new Date());
+  const pick = (next: string) => {
+    onChange(next);
+    setOpen(false);
+  };
+  return (
+    <Popover
+      open={open}
+      onOpenChange={(next) => {
+        if (next) {
+          const base = selected ?? new Date();
+          setMonth(new Date(base.getFullYear(), base.getMonth(), 1));
+        }
+        setOpen(next);
+      }}
+    >
+      <PopoverTrigger
+        render={
+          <Button
+            id={id}
+            type="button"
+            variant="outline"
+            size="sm"
+            disabled={disabled}
+            className="justify-start font-normal"
+          />
+        }
+      >
+        <CalendarDays aria-hidden />
+        <span id={`${id}-label`} className="sr-only">
+          {label}
+        </span>
+        <span>{shown}</span>
+      </PopoverTrigger>
+      <PopoverContent align="start" className="w-72 gap-3 p-3">
+        <div className="flex items-center justify-between gap-2">
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            aria-label="Previous month"
+            onClick={() => setMonth(new Date(year, monthIndex - 1, 1))}
+            className="max-sm:size-11"
+          >
+            <ChevronLeft />
+          </Button>
+          <p className="text-sm font-medium" aria-live="polite">
+            {month.toLocaleDateString(undefined, { month: 'long', year: 'numeric' })}
+          </p>
+          <Button
+            variant="ghost"
+            size="icon-sm"
+            aria-label="Next month"
+            onClick={() => setMonth(new Date(year, monthIndex + 1, 1))}
+            className="max-sm:size-11"
+          >
+            <ChevronRight />
+          </Button>
+        </div>
+        <div className="grid grid-cols-7 gap-y-1 text-center">
+          {['Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa', 'Su'].map((name) => (
+            <span key={name} aria-hidden className="pb-1 text-xs text-muted-foreground">
+              {name}
+            </span>
+          ))}
+          {days.map((day, index) => {
+            if (!day) return <span key={`blank-${index}`} aria-hidden />;
+            const key = dayValue(day);
+            const chosen = key === value;
+            return (
+              <button
+                key={key}
+                type="button"
+                aria-label={day.toLocaleDateString(undefined, { weekday: 'long', day: 'numeric', month: 'long', year: 'numeric' })}
+                aria-pressed={chosen}
+                data-today={key === today || undefined}
+                onClick={() => pick(key)}
+                className="mx-auto grid size-9 place-items-center rounded-md text-sm tabular-nums text-foreground hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none aria-pressed:bg-primary aria-pressed:text-primary-foreground data-today:font-semibold data-today:ring-1 data-today:ring-ink-300 max-sm:size-11"
+              >
+                {day.getDate()}
+              </button>
+            );
+          })}
+        </div>
+        <div className="flex items-center justify-between">
+          <Button variant="ghost" size="sm" disabled={!value} onClick={() => pick('')}>
+            Clear
+          </Button>
+          <Button variant="outline" size="sm" onClick={() => pick(today)}>
+            Today
+          </Button>
+        </div>
+      </PopoverContent>
+    </Popover>
   );
 }
 

@@ -1,4 +1,3 @@
-import { useState } from 'react';
 import { useQuery } from 'convex/react';
 import { formatDistanceToNowStrict } from 'date-fns';
 import { X } from 'lucide-react';
@@ -52,6 +51,8 @@ export function DocContextRail({
   doc,
   canEdit,
   outline,
+  tab,
+  onTabChange,
   onJump,
   onRestored,
   onClose,
@@ -59,33 +60,37 @@ export function DocContextRail({
   doc: Doc<'docs'>;
   canEdit: boolean;
   outline: OutlineItem[];
+  tab: RailTab;
+  onTabChange: (tab: RailTab) => void;
   onJump: (id: string) => void;
   onRestored: () => void;
   onClose?: () => void;
 }) {
-  const [tab, setTab] = useState<RailTab>('outline');
   const details = useQuery(api.knowledge.details, { docId: doc._id }) as DocDetails | null | undefined;
   const backlinks = details?.backlinks.length ?? 0;
+  // Counted up to the first page: a count is only worth showing when it is cheap to know.
+  const saved = useQuery(api.knowledge.revisions, { docId: doc._id, paginationOpts: { numItems: 20, cursor: null } });
+  const revisionCount = saved && saved.page.length ? (saved.isDone ? `${saved.page.length}` : '20+') : '';
   return (
     <Tabs
       value={tab}
-      onValueChange={(value) => setTab(value as RailTab)}
+      onValueChange={(value) => onTabChange(value as RailTab)}
       className="flex h-full min-h-0 flex-col gap-0"
     >
-      <div className="flex items-center gap-2 border-b px-3 py-2">
-        <TabsList className="h-8 w-full justify-start bg-transparent p-0" aria-label="Page panel">
+      <div className="flex items-center gap-1 border-b px-2 py-2">
+        <TabsList className="h-8 min-w-0 flex-1 justify-start bg-transparent p-0" aria-label="Page panel">
           {(
             [
               ['outline', 'Outline'],
               ['backlinks', backlinks ? `Backlinks ${backlinks}` : 'Backlinks'],
               ['activity', 'Activity'],
-              ['revisions', 'Revisions'],
+              ['revisions', revisionCount ? `Revisions ${revisionCount}` : 'Revisions'],
             ] as const
           ).map(([value, label]) => (
             <TabsTrigger
               key={value}
               value={value}
-              className="h-7 flex-none rounded-md px-2 text-sm font-medium text-muted-foreground data-active:bg-muted data-active:text-foreground dark:data-active:bg-muted"
+              className="h-7 flex-none rounded-md px-1.5 text-sm font-medium text-muted-foreground data-active:bg-muted data-active:text-foreground dark:data-active:bg-muted"
             >
               {label}
             </TabsTrigger>
