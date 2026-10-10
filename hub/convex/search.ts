@@ -58,7 +58,7 @@ export const all = query({
     }
 
     const { searchFor } = await import('./knowledge');
-    const rows = await searchFor(ctx, me, { workspaceId, q: text, type: 'row', paginationOpts: { numItems: 10, cursor: null } });
+    const rows = await searchFor(ctx, me, { workspaceId, workspace: true, q: text, type: 'row', paginationOpts: { numItems: 10, cursor: null } });
     for (const row of rows.page) out.push({ kind: 'row', id: row.id, title: row.title, sub: row.projectId ? (await project(row.projectId)).name : 'Database row', projectId: row.projectId, url: row.url });
 
     const boards = await ctx.db.query('boards').withIndex('by_workspaceId_and_projectId', (q2) => q2.eq('workspaceId', workspaceId)).take(500);

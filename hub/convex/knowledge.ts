@@ -12,6 +12,7 @@ import {
   isAdmin,
   requireMember,
   sameAudience,
+  UNRESOLVED,
   type Access,
 } from './lib/access';
 import {
@@ -151,6 +152,18 @@ function encodeCursor(scope: string, position: unknown) {
   return JSON.stringify({ version: 1, scope, position });
 }
 
+/** A keyset position in the creation-time walk: every row newer than `creationTime`, and the first
+ *  `skip` rows created at exactly `creationTime`, have been read. */
+type WalkPosition = { creationTime: number; skip: number };
+function isWalkPosition(p: unknown): p is WalkPosition {
+  if (!p || typeof p !== 'object') return false;
+  const { creationTime, skip } = p as WalkPosition;
+  return Number.isFinite(creationTime) && Number.isSafeInteger(skip) && skip >= 0;
+}
+/** Rows read per call at most: a library page costs bounded work even when filters match little. */
+const PAGE_ROWS_READ = 1000;
+const PAGE_BATCH = 64;
+
 export async function pageFor(ctx: Ctx, me: Doc<'members'>, args: PageArgs) {
   pageSize(args.paginationOpts.numItems);
   if (args.workspaceId !== me.workspaceId) fail('not_found', 'No such workspace');
@@ -168,48 +181,90 @@ export async function pageFor(ctx: Ctx, me: Doc<'members'>, args: PageArgs) {
     args.folderId === undefined,
     [...(args.folderIds ?? [])].sort(),
   ]);
-  const cursor = decodeCursor(args.paginationOpts.cursor, scope, (p): p is string => typeof p === 'string');
-  const endCursor = decodeCursor(
-    args.paginationOpts.endCursor ?? null,
-    scope,
-    (p): p is string => typeof p === 'string',
-  );
-  const rows = await ctx.db
-    .query('docs')
-    .withIndex('by_workspaceId', (q) => q.eq('workspaceId', me.workspaceId))
-    .order('desc')
-    .paginate({ numItems: args.paginationOpts.numItems, cursor, endCursor });
+  const cursor = decodeCursor(args.paginationOpts.cursor, scope, isWalkPosition);
   const ac = access(ctx, me);
-  const known = new Map(rows.page.map((doc) => [doc._id, doc]));
   const names = new Map<string, string>();
   const page = [];
-  for (const doc of rows.page) {
-    if (doc.databaseRowId || doc.databaseTemplateId) continue;
-    if (args.projectId !== undefined && doc.projectId !== args.projectId) continue;
+  // Filters run while walking the index, so every page is filled with matching documents before
+  // its cursor advances. Project scope is an index range rather than a post-filter.
+  const pos: WalkPosition = cursor ?? { creationTime: Number.POSITIVE_INFINITY, skip: 0 };
+  const matchingPlace = async (doc: Doc<'docs'>, known: Map<string, Doc<'docs'>>) => {
+    if (doc.databaseRowId || doc.databaseTemplateId) return null;
+    if (args.projectId !== undefined && doc.projectId !== args.projectId) return null;
     if (
       !!doc.archived !== !!args.archived ||
       (args.docType && (doc.docType ?? 'note') !== args.docType) ||
       (args.status && (doc.status ?? 'draft') !== args.status) ||
       (args.tag && !doc.tags?.includes(args.tag))
     )
-      continue;
+      return null;
     const place = await ac.docPlace(doc, known);
-    if (args.folderId !== undefined && place.folderId !== (args.folderId ?? undefined)) continue;
-    if (args.folderIds && (!place.folderId || !args.folderIds.includes(place.folderId))) continue;
-    if (!atLeast((await ac.at(place)).docs, 'view')) continue;
-    if (!names.has(doc.updatedBy))
-      names.set(doc.updatedBy, (await ctx.db.get('members', doc.updatedBy))?.name ?? 'Someone');
-    const { markdown, blocks: _blocks, ...metadata } = doc;
-    page.push({
-      ...metadata,
-      docType: doc.docType ?? 'note',
-      status: doc.status ?? 'draft',
-      effectiveFolderId: place.folderId,
-      excerpt: markdownText(doc.blocks ? richText(doc.blocks) : markdown).slice(0, 160),
-      updatedByLabel: names.get(doc.updatedBy)!,
-    });
+    if (args.folderId !== undefined && place.folderId !== (args.folderId ?? undefined)) return null;
+    if (args.folderIds && (!place.folderId || !args.folderIds.includes(place.folderId))) return null;
+    if (!atLeast((await ac.at(place)).docs, 'view')) return null;
+    return place;
+  };
+  let read = 0;
+  let isDone = false;
+  walk: while (page.length < args.paginationOpts.numItems) {
+    const batchSize = pos.skip + PAGE_BATCH;
+    const bound = Number.isFinite(pos.creationTime) ? pos.creationTime : Number.MAX_SAFE_INTEGER;
+    const rows =
+      args.projectId !== undefined
+        ? await ctx.db
+            .query('docs')
+            .withIndex('by_workspaceId_and_projectId', (q) =>
+              q.eq('workspaceId', me.workspaceId).eq('projectId', args.projectId!).lte('_creationTime', bound),
+            )
+            .order('desc')
+            .take(batchSize)
+        : await ctx.db
+            .query('docs')
+            .withIndex('by_workspaceId', (q) => q.eq('workspaceId', me.workspaceId).lte('_creationTime', bound))
+            .order('desc')
+            .take(batchSize);
+    const known = new Map(rows.map((doc) => [doc._id, doc]));
+    // Rows already read at the cursor's creation time come first; skip exactly those.
+    let toSkip = pos.skip;
+    const skipAt = pos.creationTime;
+    for (const doc of rows) {
+      if (toSkip > 0 && doc._creationTime === skipAt) {
+        toSkip--;
+        continue;
+      }
+      read++;
+      if (doc._creationTime === pos.creationTime) pos.skip++;
+      else {
+        pos.creationTime = doc._creationTime;
+        pos.skip = 1;
+      }
+      const place = await matchingPlace(doc, known);
+      if (place) {
+        if (!names.has(doc.updatedBy))
+          names.set(doc.updatedBy, (await ctx.db.get('members', doc.updatedBy))?.name ?? 'Someone');
+        const { markdown, blocks: _blocks, ...metadata } = doc;
+        page.push({
+          ...metadata,
+          docType: doc.docType ?? 'note',
+          status: doc.status ?? 'draft',
+          effectiveFolderId: place.folderId,
+          excerpt: markdownText(doc.blocks ? richText(doc.blocks) : markdown).slice(0, 160),
+          updatedByLabel: names.get(doc.updatedBy)!,
+        });
+        if (page.length >= args.paginationOpts.numItems) break walk;
+      }
+      if (read >= PAGE_ROWS_READ) break walk;
+    }
+    if (rows.length < batchSize) {
+      isDone = true;
+      break;
+    }
   }
-  return { page, isDone: rows.isDone, continueCursor: rows.isDone ? '' : encodeCursor(scope, rows.continueCursor) };
+  return {
+    page,
+    isDone,
+    continueCursor: isDone ? '' : encodeCursor(scope, { creationTime: pos.creationTime, skip: pos.skip }),
+  };
 }
 export const page = query({
   args: pageArgs,
@@ -219,7 +274,9 @@ export const page = query({
 
 const searchArgs = {
   workspaceId: v.id('workspaces'),
+  // Search is scoped to one project. Searching every project of the workspace is explicit: `workspace: true`.
   projectId: v.optional(v.id('projects')),
+  workspace: v.optional(v.boolean()),
   q: v.string(),
   paginationOpts,
   type: v.optional(v.union(v.literal('doc'), v.literal('message'), v.literal('issue'), v.literal('board'), v.literal('row'))),
@@ -237,6 +294,7 @@ export type SearchHit = {
   snippet: string;
   url: string;
   projectId?: Id<'projects'>;
+  folderId?: Id<'folders'>;
   docId?: Id<'docs'>;
   revision?: number;
   status?: string;
@@ -266,6 +324,7 @@ type Described = {
   body: string;
   url: string;
   projectId?: Id<'projects'>;
+  folderId?: Id<'folders'>;
   docId?: Id<'docs'>;
   revision?: number;
   status?: string;
@@ -293,7 +352,7 @@ async function describeRow(ctx: Ctx, ac: Access, candidate: Doc<'databaseRows'> 
   const body = doc ? docBody(doc) : '';
   return { type: 'row', id: row._id, title, text: `${row.searchText}\n${body}`, body: [withoutTitle(row.searchText, title), body].join('\n'),
     url: resourceUrl(row.workspaceId, database.projectId, `databases/${database._id}/rows`, row._id), projectId: database.projectId,
-    docId: doc?._id, revision: doc?.revision, updatedAt: Math.max(row.editedAt, doc?.updatedAt ?? 0) };
+    folderId: database.folderId, docId: doc?._id, revision: doc?.revision, updatedAt: Math.max(row.editedAt, doc?.updatedAt ?? 0) };
 }
 
 /** A row the member may view, as searchable text. Anything they cannot view is null. */
@@ -334,6 +393,7 @@ async function describe(ctx: Ctx, ac: Access, type: SearchType, row: unknown): P
       body: withoutTitle(docBody(data), data.title),
       url: resourceUrl(ws, data.projectId, 'docs', data._id),
       projectId: data.projectId,
+      folderId: place.folderId === UNRESOLVED ? undefined : place.folderId,
       docId: data._id,
       revision: data.revision ?? 0,
       status: data.status ?? 'draft',
@@ -349,6 +409,7 @@ async function describe(ctx: Ctx, ac: Access, type: SearchType, row: unknown): P
       body: markdownText(data.body),
       url: resourceUrl(ws, channel!.projectId, 'chat', channel!._id) + `?m=${data.parentId ?? data._id}`,
       projectId: channel!.projectId,
+      folderId: channel!.folderId,
       updatedAt: data._creationTime,
     };
   if (type === 'issue')
@@ -360,6 +421,7 @@ async function describe(ctx: Ctx, ac: Access, type: SearchType, row: unknown): P
       body: [markdownText(data.description ?? ''), ...(data.labels ?? [])].join('\n'),
       url: resourceUrl(ws, data.projectId, 'issues', data._id),
       projectId: data.projectId,
+      folderId: data.folderId,
       updatedAt: (data as { updatedAt?: number }).updatedAt ?? data._creationTime,
     };
   const pending = await ctx.db
@@ -379,6 +441,7 @@ async function describe(ctx: Ctx, ac: Access, type: SearchType, row: unknown): P
     body: withoutTitle(contents, data.name),
     url: resourceUrl(ws, data.projectId, 'boards', data._id),
     projectId: data.projectId,
+    folderId: data.folderId,
     updatedAt: data._creationTime,
   };
 }
@@ -466,6 +529,10 @@ async function searchCandidates(ctx: Ctx, me: Doc<'members'>, type: SearchType, 
 export async function searchFor(ctx: Ctx, me: Doc<'members'>, args: SearchArgs) {
   const limit = pageSize(args.paginationOpts.numItems);
   if (args.workspaceId !== me.workspaceId) fail('not_found', 'No such workspace');
+  if (args.projectId === undefined && args.workspace !== true)
+    fail('bad_request', 'Search a project, or pass workspace: true to search the whole workspace');
+  if (args.projectId !== undefined && args.workspace === true)
+    fail('bad_request', 'Search one project or the whole workspace, not both');
   const words = searchWords(args.q);
   if (args.paginationOpts.endCursor)
     fail('bad_request', 'Knowledge search uses offset cursors; continue with cursor and numItems');

@@ -642,13 +642,15 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   async knowledge_search(ctx, me, a) {
     const { searchFor } = await import('./knowledge');
     const project = await projectFor(ctx, me, knowledgeText(a, 'project', 200));
-    const result = await searchFor(ctx, me, { workspaceId: me.workspaceId, projectId: project?._id,
+    // Without a project, an agent searches the whole workspace, as an explicit choice.
+    const result = await searchFor(ctx, me, { workspaceId: me.workspaceId, projectId: project?._id, workspace: project ? undefined : true,
       q: knowledgeText(a, 'query', 500, true)!, type: knowledgeEnum(a, 'type', ['doc', 'message', 'issue', 'board', 'row']),
       paginationOpts: knowledgePagination(a) });
     const origin = knowledgeOrigin();
     // One compact entry per hit: its url and revision are the citation.
     const results = result.page.map((hit) => ({
       type: hit.type, id: hit.id, title: hit.title, snippet: hit.snippet,
+      projectId: hit.projectId, folderId: hit.folderId,
       url: origin ? new URL(hit.url, origin).href : hit.url,
       ...(hit.type === 'doc' ? { revision: hit.revision, status: hit.status, docType: hit.docType } : {}),
       updatedAt: new Date(hit.updatedAt).toISOString(),

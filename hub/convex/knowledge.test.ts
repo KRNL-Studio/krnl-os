@@ -42,7 +42,7 @@ async function allSearch(who: Awaited<ReturnType<typeof signIn>>, args: Record<s
   for (let i = 0; i < 1000; i++) {
     const result: { page: SearchHit[]; isDone: boolean; continueCursor: string } = await who.query(
       api.knowledge.search,
-      { ...args, paginationOpts: { numItems: 7, cursor } } as never,
+      { ...(args.projectId ? {} : { workspace: true }), ...args, paginationOpts: { numItems: 7, cursor } } as never,
     );
     expect(result.page.length).toBeLessThanOrEqual(7);
     hits.push(...result.page);
@@ -83,25 +83,26 @@ test('search traverses the full corpus without duplicate or discarded matches, w
   expect(await allSearch(owner, { workspaceId: ws, q: 'iverboat', type: 'doc' })).toEqual([]);
   const first = await owner.query(api.knowledge.search, {
     workspaceId: ws,
+    workspace: true,
     q: 'river',
     paginationOpts: { numItems: 1, cursor: null },
   });
   await expect(
     owner.query(api.knowledge.search, {
-      workspaceId: ws,
+      workspaceId: ws, workspace: true,
       q: 'forecast',
       paginationOpts: { numItems: 1, cursor: first.continueCursor },
     }),
   ).rejects.toThrow('Invalid knowledge cursor');
   await expect(
     sam.query(api.knowledge.search, {
-      workspaceId: ws,
+      workspaceId: ws, workspace: true,
       q: 'river',
       paginationOpts: { numItems: 1, cursor: first.continueCursor },
     }),
   ).rejects.toThrow('Invalid knowledge cursor');
   await expect(
-    owner.query(api.knowledge.search, { workspaceId: ws, q: 'river', paginationOpts: { numItems: 101, cursor: null } }),
+    owner.query(api.knowledge.search, { workspaceId: ws, workspace: true, q: 'river', paginationOpts: { numItems: 101, cursor: null } }),
   ).rejects.toThrow('Page size');
 });
 
@@ -897,7 +898,7 @@ test('one search ranks approved documents first across documents, issues and cha
   });
   const messageId = await owner.mutation(api.messages.send, { channelId, body: 'We agreed zeppelin pricing stays at five' });
   const result = await owner.query(api.knowledge.search, {
-    workspaceId: ws,
+    workspaceId: ws, workspace: true,
     q: 'zeppelin pricing',
     paginationOpts: { numItems: 10, cursor: null },
   });
@@ -909,17 +910,17 @@ test('one search ranks approved documents first across documents, issues and cha
   expect(result.page.map((hit: SearchHit) => hit.type).sort()).toEqual(['doc', 'doc', 'doc', 'issue', 'message']);
   // Sam is not in the private folder: the hidden page is neither listed nor fetchable.
   const samIds = (
-    await sam.query(api.knowledge.search, { workspaceId: ws, q: 'zeppelin', paginationOpts: { numItems: 10, cursor: null } })
+    await sam.query(api.knowledge.search, { workspaceId: ws, workspace: true, q: 'zeppelin', paginationOpts: { numItems: 10, cursor: null } })
   ).page.map((hit: SearchHit) => hit.id);
   expect(samIds).not.toContain(hidden.docId);
   expect(samIds).toContain(approved.docId);
   const paged = await owner.query(api.knowledge.search, {
-    workspaceId: ws,
+    workspaceId: ws, workspace: true,
     q: 'zeppelin pricing',
     paginationOpts: { numItems: 2, cursor: null },
   });
   const rest = await owner.query(api.knowledge.search, {
-    workspaceId: ws,
+    workspaceId: ws, workspace: true,
     q: 'zeppelin pricing',
     paginationOpts: { numItems: 10, cursor: paged.continueCursor },
   });
@@ -944,9 +945,91 @@ test('snippets quote the body rather than repeat a title heading', async () => {
   const { owner, ws, importDoc } = await world();
   await importDoc('heading-src', { title: 'Launch plan', markdown: '# Launch plan\n\nWe launch the kestrel pilot in March.' });
   const hit = (
-    await owner.query(api.knowledge.search, { workspaceId: ws, q: 'launch', paginationOpts: { numItems: 5, cursor: null } })
+    await owner.query(api.knowledge.search, { workspaceId: ws, workspace: true, q: 'launch', paginationOpts: { numItems: 5, cursor: null } })
   ).page[0] as SearchHit;
   expect(hit.title).toBe('Launch plan');
   expect(hit.snippet).toContain('We launch the kestrel pilot');
   expect(hit.snippet).not.toMatch(/^Launch plan/);
+});
+
+test('library pages are filled with matching documents, not a fixed slice that filters thin out', async () => {
+  const { t, owner, ws, project, member } = await world();
+  const elsewhere = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Elsewhere' });
+  const approved = await t.run(async (ctx) => {
+    const me = member('Rohit')._id;
+    const make = (projectId: Id<'projects'>, status: 'draft' | 'approved', i: number) =>
+      ctx.db.insert('docs', {
+        workspaceId: ws,
+        projectId,
+        title: `Library ${status} ${i}`,
+        markdown: 'Library body',
+        createdBy: me,
+        updatedBy: me,
+        updatedAt: Date.now(),
+        archived: false,
+        status,
+      });
+    const mine: Id<'docs'>[] = [];
+    for (let i = 0; i < 7; i++) mine.push(await make(project, 'approved', i));
+    // Newer than every approved page, and in another project: the old walk returned these as empty pages.
+    for (let i = 0; i < 150; i++) await make(elsewhere, 'draft', i);
+    return mine;
+  });
+  const walk = async (args: Record<string, unknown>) => {
+    const ids: string[] = [];
+    let cursor: string | null = null;
+    for (let i = 0; i < 200; i++) {
+      const result: { page: { _id: string }[]; isDone: boolean; continueCursor: string } = await owner.query(
+        api.knowledge.page,
+        { workspaceId: ws, ...args, paginationOpts: { numItems: 2, cursor } } as never,
+      );
+      expect(result.page.length === 0 && !result.isDone).toBe(false);
+      ids.push(...result.page.map((doc) => doc._id));
+      if (result.isDone) return ids;
+      cursor = result.continueCursor;
+    }
+    throw new Error('Library walk did not finish');
+  };
+  expect((await walk({ projectId: project, status: 'approved', archived: false })).sort()).toEqual([...approved].sort());
+  const everything = await walk({ projectId: project, archived: false });
+  expect(everything.sort()).toEqual([...approved].sort());
+  const drafts = await walk({ projectId: elsewhere, status: 'draft', archived: false });
+  expect(drafts).toHaveLength(150);
+  expect(new Set(drafts).size).toBe(150);
+});
+
+test('search is scoped to the project unless the whole workspace is asked for; hits name their project and folder', async () => {
+  const { owner, ws, project, folder, importDoc } = await world();
+  const elsewhere = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Elsewhere' });
+  const here = await importDoc('scope-here', { title: 'Zinc here', markdown: 'zinc note', folderId: folder });
+  const there = await importDoc('scope-there', { title: 'Zinc there', markdown: 'zinc note', projectId: elsewhere });
+  const scoped = await owner.query(api.knowledge.search, {
+    workspaceId: ws,
+    projectId: project,
+    q: 'zinc',
+    type: 'doc',
+    paginationOpts: { numItems: 10, cursor: null },
+  });
+  expect(scoped.page.map((hit: SearchHit) => hit.id)).toEqual([here.docId]);
+  expect(scoped.page[0]).toMatchObject({ projectId: project, folderId: folder });
+  const workspaceWide = await owner.query(api.knowledge.search, {
+    workspaceId: ws,
+    workspace: true,
+    q: 'zinc',
+    type: 'doc',
+    paginationOpts: { numItems: 10, cursor: null },
+  });
+  expect(workspaceWide.page.map((hit: SearchHit) => hit.id).sort()).toEqual([here.docId, there.docId].sort());
+  await expect(
+    owner.query(api.knowledge.search, { workspaceId: ws, q: 'zinc', paginationOpts: { numItems: 10, cursor: null } }),
+  ).rejects.toThrow('Search a project');
+  await expect(
+    owner.query(api.knowledge.search, {
+      workspaceId: ws,
+      projectId: project,
+      workspace: true,
+      q: 'zinc',
+      paginationOpts: { numItems: 10, cursor: null },
+    }),
+  ).rejects.toThrow('not both');
 });

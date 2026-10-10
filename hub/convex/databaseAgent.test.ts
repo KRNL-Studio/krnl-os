@@ -192,7 +192,7 @@ test('row title, text and page body search use canonical row routes and current 
     owner.query(api.knowledge.search, {
       workspaceId,
       q,
-      projectId: project as never,
+      ...(project ? { projectId: project as never } : { workspace: true }),
       type: 'row',
       paginationOpts: { numItems: 30, cursor: null },
     });
