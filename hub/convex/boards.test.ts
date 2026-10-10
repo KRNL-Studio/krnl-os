@@ -65,3 +65,24 @@ test('a malformed operation is refused with its batch, so no viewer gets a broke
   await owner.mutation(api.boards.appendOps, { boardId, ops: [good] });
   expect(await owner.query(api.boards.ops, { boardId, after: 0 })).toHaveLength(1);
 });
+
+test('a resent operation is stored once, so a retried write cannot apply twice (BOARD-7)', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Rohit');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
+  const boardId = await owner.mutation(api.boards.create, { workspaceId, name: 'Plan' });
+  const add = { hid: 'same', label: 'Add card', op: '{"type":"createCard"}', inv: '{"type":"deleteCard"}' };
+  await owner.mutation(api.boards.appendOps, { boardId, ops: [add] });
+  await owner.mutation(api.boards.appendOps, { boardId, ops: [add, { ...add, hid: 'next' }] });
+  const hids = (await owner.query(api.boards.ops, { boardId, after: 0 })).map((o) => o.hid);
+  expect(hids).toEqual(['same', 'next']);
+});
+
+test('a board can be created with its starting document', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Rohit');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
+  const doc = JSON.stringify({ id: 'b1', name: 'Fresh', theme: 'paper', cards: [{ id: 'c1', x: 0, y: 0 }] });
+  const boardId = await owner.mutation(api.boards.create, { workspaceId, name: 'Fresh', board: doc });
+  expect((await owner.query(api.boards.load, { boardId }))?.board).toBe(doc);
+});

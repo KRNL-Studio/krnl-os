@@ -21,6 +21,7 @@ import { commentOn, createIssue, updateIssue } from './issues';
 import { createDoc } from './docs';
 import { keyOwner, searchHistory, searchLabels, sessionWindow } from './history';
 import { createBoard } from './boards';
+import { mintUploadUrl } from '../server/engine/runtime';
 import { createChannel } from './channels';
 import { channelWithin, createFolder, fileItem, visibleFolder, type ItemKind } from './folders';
 import { defaultChannel, finish, MAX_HANDOFFS, summon, TAIL_MAX } from './runs';
@@ -1232,7 +1233,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   /** A signed link to upload one image (4 MB at most) for a board this agent can edit. */
   async board_upload_url(ctx, me, a) {
     const b = await boardFor(ctx, me, a, 'edit');
-    return { id: b._id, url: await ctx.storage.generateUploadUrl() };
+    return { id: b._id, url: await mintUploadUrl({ target: b._id, owner: me._id }) };
   },
 
   /** Put an uploaded image on a board as a new card, with an optional caption. `after` draws an
@@ -1262,6 +1263,8 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     }
     // Only a fresh upload can be claimed, so an old storage id cannot be pulled onto another board.
     if (Date.now() - meta._creationTime > UPLOAD_MAX_AGE) fail('bad_request', 'That upload is too old; upload the image again');
+    const grant = (meta as { grant?: { target: string; owner: string } }).grant;
+    if (!grant || grant.target !== b._id || grant.owner !== me._id) fail('forbidden', 'That upload was not made for this board');
     const hex = [...atob(meta.sha256)].map((ch) => ch.charCodeAt(0).toString(16).padStart(2, '0')).join('');
     const name = `${hex.slice(0, 40)}.${ext}`;
     const existing = await ctx.db.query('boardMedia').withIndex('by_boardId_and_name', (q) => q.eq('boardId', b._id).eq('name', name)).unique();

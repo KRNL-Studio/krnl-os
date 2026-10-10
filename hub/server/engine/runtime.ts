@@ -32,8 +32,11 @@ type Module = Record<string, any>;
 type ModuleLoader = (path: string) => Promise<Module>;
 type Tx = TransactionSql<Record<string, never>> | Sql<Record<string, never>>;
 
+/** Whose upload this is and which board it may be put on. Recorded with the file. */
+export type UploadGrant = { target: string; owner: string };
+
 export type Storage = {
-  uploadUrl(): Promise<string>;
+  uploadUrl(grant?: UploadGrant): Promise<string>;
   publicUrl(path: string, storageId?: string, context?: StorageContext): string;
   remove(path: string): Promise<void>;
 };
@@ -1203,8 +1206,15 @@ function installGlobal() {
   };
 }
 
+/** A link to upload one file for `grant`: single use, and only for that target. */
+export async function mintUploadUrl(grant: UploadGrant): Promise<string> {
+  const s = cfg().storage;
+  if (!s) throw new Error('File storage is not configured');
+  return s.uploadUrl(grant);
+}
+
 /** Insert a `_storage` row for an uploaded file (used by the upload endpoint). */
-export async function recordUpload(meta: { path: string; size: number; sha256: string; contentType: string | null }): Promise<string> {
+export async function recordUpload(meta: { path: string; size: number; sha256: string; contentType: string | null; grant?: UploadGrant }): Promise<string> {
   const active = als.getStore();
   const db = active?.kind === 'mutation' ? dbOf(active) : cfg().sql;
   const t = tableFor('', '_storage');

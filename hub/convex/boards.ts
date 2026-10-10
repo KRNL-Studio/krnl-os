@@ -4,6 +4,7 @@ import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { access, assertCanAt, atLeast, fail, memberOf, permsAt, requireMember } from './lib/access';
 import { visibleFolder } from './folders';
+import { mintUploadUrl } from '../server/engine/runtime';
 
 const MAX_OP = 200_000; // one op's JSON; a pasted image is a hash, not bytes
 const MAX_BOARD = 900_000;
@@ -123,7 +124,7 @@ export async function createBoard(
 }
 
 export const create = mutation({
-  args: { workspaceId: v.id('workspaces'), projectId: v.optional(v.id('projects')), folderId: v.optional(v.id('folders')), name: v.optional(v.string()) },
+  args: { workspaceId: v.id('workspaces'), projectId: v.optional(v.id('projects')), folderId: v.optional(v.id('folders')), name: v.optional(v.string()), board: v.optional(v.string()) },
   returns: v.id('boards'),
   handler: async (ctx, { workspaceId, ...a }) => {
     const me = await requireMember(ctx, workspaceId);
@@ -198,7 +199,11 @@ export const appendOps = mutation({
       checkOpJson(o.inv);
     }
     for (const o of ops) {
-      await ctx.db.insert('boardOps', { boardId, hid: o.hid.slice(0, 80), by: me._id, label: o.label.slice(0, 80), op: o.op, inv: o.inv });
+      // A resend (a retry after a lost reply, or an outbox drained twice) must not apply an op twice.
+      const hid = o.hid.slice(0, 80);
+      const sent = await ctx.db.query('boardOps').withIndex('by_boardId_and_hid', (q) => q.eq('boardId', boardId).eq('hid', hid)).first();
+      if (sent) continue;
+      await ctx.db.insert('boardOps', { boardId, hid, by: me._id, label: o.label.slice(0, 80), op: o.op, inv: o.inv });
     }
     await ctx.db.patch('boards', boardId, { updatedAt: Date.now(), updatedBy: me._id });
     return null;
@@ -239,12 +244,13 @@ export const update = mutation({
 
 // ------------------------------------------------------------ media
 
+/** A one-use link to upload an image to this board. It is useless for any other board or member. */
 export const uploadUrl = mutation({
   args: { boardId: v.id('boards') },
   returns: v.string(),
   handler: async (ctx, { boardId }) => {
-    await editable(ctx, boardId);
-    return await ctx.storage.generateUploadUrl();
+    const { me } = await editable(ctx, boardId);
+    return await mintUploadUrl({ target: boardId, owner: me._id });
   },
 });
 
@@ -252,7 +258,7 @@ export const addMedia = mutation({
   args: { boardId: v.id('boards'), name: v.string(), storageId: v.id('_storage') },
   returns: v.union(v.string(), v.null()),
   handler: async (ctx, { boardId, name, storageId }) => {
-    await editable(ctx, boardId);
+    const { me } = await editable(ctx, boardId);
     const docClaim = await ctx.db.query('docMedia').withIndex('by_storageId', q => q.eq('storageId', storageId)).first();
     const boardClaim = await ctx.db.query('boardMedia').withIndex('by_storageId', q => q.eq('storageId', storageId)).first();
     if (docClaim || (boardClaim && (boardClaim.boardId !== boardId || boardClaim.name !== name))) fail('forbidden', 'This file belongs to another attachment');
@@ -262,6 +268,8 @@ export const addMedia = mutation({
       await ctx.storage.delete(storageId);
       fail('bad_request', 'That is not an image');
     }
+    const grant = (meta as { grant?: { target: string; owner: string } }).grant;
+    if (!grant || grant.target !== boardId || grant.owner !== me._id) fail('forbidden', 'This upload was not made for this board');
     const existing = await ctx.db.query('boardMedia').withIndex('by_boardId_and_name', (q) => q.eq('boardId', boardId).eq('name', name)).unique();
     if (existing && existing.storageId !== storageId) await ctx.storage.delete(storageId);
     else if (!existing && !boardClaim) await ctx.db.insert('boardMedia', { boardId, name, storageId });

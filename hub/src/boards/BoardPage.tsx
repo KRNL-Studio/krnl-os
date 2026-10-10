@@ -18,8 +18,8 @@ import { useMentionables } from '@/chat/Composer';
 import { errorText } from '@/lib/errors';
 import { cn } from '@/lib/utils';
 import { useIsMobile } from '@/hooks/use-mobile';
+import { outboxFor, toQueued, type QueuedOp } from '@/boards/outbox';
 
-type Entry = { hid: string; label: string; op: unknown; inv: unknown };
 type Msg = {
   atlas: 1;
   type: 'call' | 'tell';
@@ -29,6 +29,21 @@ type Msg = {
   params?: Record<string, unknown>;
   value?: unknown;
 };
+
+type Snapshot = { board: string; at: number; pending: number };
+type CanvasWindow = Window & {
+  Atlas?: { settleRun?: () => void };
+  Store?: { takeUnsent?: () => unknown[] };
+};
+
+/** Browser storage for the queue, or nothing when storage is blocked. */
+function queueStorage(): Storage | null {
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
 
 async function sha256Hex(bytes: Uint8Array) {
   const d = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes as BufferSource));
@@ -62,7 +77,6 @@ function BoardPage() {
   const currentMedia = renewedMedia && renewedMedia.source === media ? renewedMedia.value : media;
   const list = useQuery(api.boards.list, { workspaceId: w.workspace._id, projectId: projectId as Id<'projects'> });
   const people = useMentionables();
-  const appendOps = useMutation(api.boards.appendOps);
   const saveSnapshot = useMutation(api.boards.saveSnapshot);
   const update = useMutation(api.boards.update);
   const uploadUrl = useMutation(api.boards.uploadUrl);
@@ -78,10 +92,22 @@ function BoardPage() {
   const [name, setName] = useState('');
 
   // Bookkeeping for the snapshot rule.
-  const seen = useRef(new Set<string>());
+  // Ops already handed to the canvas, by id, with their creation time. Entries at or
+  // before the window's start are dropped as the window moves forward.
+  const seen = useRef(new Map<string, number>());
   const pendingOwn = useRef(new Set<string>());
   const lastSeen = useRef(0);
-  const latestBoard = useRef<string | null>(null);
+  const latestBoard = useRef<Snapshot | null>(null);
+  const frameWindow = useRef<CanvasWindow | null>(null);
+  // Our ops that the server has not yet stored go through this queue. It belongs to
+  // the page, not the canvas, so it keeps sending after the board is left.
+  const sendOps = useCallback(
+    (boardId: string, ops: QueuedOp[]) =>
+      backend.mutation(api.boards.appendOps, { boardId: boardId as Id<'boards'>, ops }),
+    [backend],
+  );
+  const box = useMemo(() => outboxFor(String(id), sendOps, queueStorage()), [id, sendOps]);
+  const [unsaved, setUnsaved] = useState(() => box.pending);
   const snapTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const sentInitial = useRef(false);
   const base = `/w/${w.workspace._id}${projectId ? `/p/${projectId}` : ''}/boards`;
@@ -139,14 +165,25 @@ function BoardPage() {
     if (ready && load) push('readonly', !load.canEdit || mobile);
   }, [ready, load?.canEdit, mobile]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Waiting-to-save count, and retry when the connection returns.
+  useEffect(() => box.subscribe(() => setUnsaved(box.pending)), [box]);
+  useEffect(() => {
+    const online = () => box.retry();
+    window.addEventListener('online', online);
+    return () => window.removeEventListener('online', online);
+  }, [box]);
+
+  /* A snapshot is saved only when the canvas it came from had nothing of its own
+     unconfirmed, and it is saved with the cursor the canvas gave for that moment.
+     The cursor is not this page's latest op: that op may not be in the snapshot yet. */
   const trySnapshot = useCallback(() => {
     if (snapTimer.current) clearTimeout(snapTimer.current);
     snapTimer.current = setTimeout(() => {
-      const board = latestBoard.current;
-      if (!board || pendingOwn.current.size || !load?.canEdit) return;
+      const snap = latestBoard.current;
+      if (!snap || pendingOwn.current.size || snap.pending || !load?.canEdit) return;
       latestBoard.current = null;
-      void saveSnapshot({ boardId: id, board, at: lastSeen.current }).catch(() => {
-        latestBoard.current = board;
+      void saveSnapshot({ boardId: id, board: snap.board, at: snap.at }).catch(() => {
+        latestBoard.current = snap;
       });
     }, 1500);
   }, [id, load?.canEdit, saveSnapshot]);
@@ -158,7 +195,7 @@ function BoardPage() {
     const fresh = [];
     for (const o of ops) {
       if (seen.current.has(o._id)) continue;
-      seen.current.add(o._id);
+      seen.current.set(o._id, o._creationTime);
       lastSeen.current = Math.max(lastSeen.current, o._creationTime);
       pendingOwn.current.delete(o.hid);
       fresh.push({
@@ -177,7 +214,12 @@ function BoardPage() {
     if (!pendingOwn.current.size && latestBoard.current) trySnapshot();
     // A long session: move the window forward so the subscription stays small.
     // Every change refetches the whole window, so keep it short.
-    if (ops.length > 100 && after !== null) setAfter(lastSeen.current);
+    if (ops.length > 100 && after !== null) {
+      // Ops at or before the new start are never returned again: forget them too.
+      const start = lastSeen.current;
+      for (const [opId, t] of seen.current) if (t <= start) seen.current.delete(opId);
+      setAfter(start);
+    }
   }, [ops, ready, people, push, trySnapshot, after]);
 
   // Install before the frame can send hello; a passive effect can miss it.
@@ -191,6 +233,7 @@ function BoardPage() {
         else if (m.name === 'ready') setReady(true);
         else if (m.name === 'presenting') setPresenting(!!m.value);
         else if (m.name === 'open') navigate(`${base}/${String(m.value)}`);
+        else if (m.name === 'navigate' && m.value === 'boards') navigate(base);
         else if (m.name === 'shortcut' && m.value && typeof m.value === 'object') {
           const key = m.value as {
             key?: string;
@@ -237,25 +280,33 @@ function BoardPage() {
               boards: boardsForLinks,
             });
           case 'board.read':
-            return reply({ board: load?.board, history: '', name: load?.name, path: id });
+            return reply({ board: load?.board, history: '', name: load?.name, path: id, snapshotAt: load?.snapshotAt ?? 0 });
           case 'ops.append': {
-            const entries = (p.entries as Entry[]) ?? [];
-            for (const en of entries) pendingOwn.current.add(en.hid);
-            await appendOps({
-              boardId: id,
-              ops: entries.map((en) => ({
-                hid: en.hid,
-                label: en.label ?? 'Change',
-                op: JSON.stringify(en.op),
-                inv: JSON.stringify(en.inv),
-              })),
-            });
+            // Queued, not awaited: the queue sends them and keeps trying until they are stored.
+            const queued = ((p.entries as unknown[]) ?? [])
+              .map((en) => toQueued(en as Record<string, unknown>))
+              .filter((en): en is QueuedOp => en !== null);
+            for (const q of queued) pendingOwn.current.add(q.hid);
+            box.add(queued);
             return reply(true);
           }
           case 'board.save':
-            latestBoard.current = String(p.board);
+            latestBoard.current = {
+              board: String(p.board),
+              at: Number(p.at) || 0,
+              pending: Number(p.pending) || 0,
+            };
             trySnapshot();
             return reply(true);
+          case 'board.create': {
+            const made = await backend.mutation(api.boards.create, {
+              workspaceId: w.workspace._id,
+              projectId: projectId as Id<'projects'> | undefined,
+              name: typeof p.name === 'string' && p.name ? p.name : undefined,
+              board: String(p.board),
+            });
+            return reply({ path: made });
+          }
           case 'boards.list':
             return reply(boardsForLinks);
           case 'board.rename':
@@ -291,7 +342,10 @@ function BoardPage() {
     load,
     currentMedia,
     boardsForLinks,
-    appendOps,
+    box,
+    backend,
+    w.workspace._id,
+    projectId,
     trySnapshot,
     update,
     uploadUrl,
@@ -302,8 +356,24 @@ function BoardPage() {
     mobile,
   ]);
 
-  // Leaving: what was typed is saved before the frame goes.
-  useEffect(() => () => push('flush', null), [push]);
+  /* Leaving: the canvas is still mounted while this cleanup runs, so take what it has
+     not handed over yet. Its page is about to go, but the queue keeps sending. */
+  useLayoutEffect(
+    () => () => {
+      const canvas = frameWindow.current;
+      try {
+        canvas?.Atlas?.settleRun?.();
+      } catch {
+        // A canvas that has already failed has nothing more to hand over.
+      }
+      const unsent = (canvas?.Store?.takeUnsent?.() ?? []).map((e) => toQueued(e as Record<string, unknown>));
+      const queued = unsent.filter((e): e is QueuedOp => e !== null);
+      for (const q of queued) pendingOwn.current.add(q.hid);
+      if (queued.length) box.add(queued);
+      frameWindow.current = null;
+    },
+    [box],
+  );
 
   if (load === null) {
     return (
@@ -384,6 +454,14 @@ function BoardPage() {
           )}
         </PageHeader>
       )}
+      {unsaved > 0 && !presenting && (
+        <p role="status" className="flex shrink-0 items-center gap-3 border-b px-3 py-2 text-xs text-muted-foreground">
+          {unsaved} {unsaved === 1 ? 'change is' : 'changes are'} not saved yet. They will be sent as soon as the connection allows.
+          <Button size="sm" variant="outline" onClick={() => box.retry()}>
+            Retry now
+          </Button>
+        </p>
+      )}
       {mobile && !presenting && (
         <p className="shrink-0 border-b px-3 py-2 text-xs text-muted-foreground">
           Swipe to pan · pinch to zoom · tap Present to read each card
@@ -398,7 +476,10 @@ function BoardPage() {
           title={`Board: ${load.name}`}
           src="/canvas/index.html"
           className="min-h-0 w-full flex-1 border-0"
-          onLoad={() => frame.current?.focus()}
+          onLoad={() => {
+            frameWindow.current = frame.current?.contentWindow ?? null;
+            frame.current?.focus();
+          }}
         />
       )}
     </div>

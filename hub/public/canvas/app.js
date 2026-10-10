@@ -203,6 +203,12 @@ const Atlas = {
   log: [],            // {label, inverse, time, by} — newest last
   redoStack: [],
   historyLoaded: 0,   // how many lines of history.jsonl externalChange has looked at
+  /* The newest op folded into `board`: the creation time of the last op this canvas
+     has applied, from the snapshot onward. A saved snapshot carries it, so a reload
+     replays exactly the ops after it. */
+  cursor: 0,
+  run: null,          // the open run of coalesced edits, see armRun()
+  runTimer: null,
   /* Our own entries, by id, until externalChange sees them on disk. Counting them
      instead broke when an agent's line landed while ours sat in Store's 350ms
      buffer: the agent's op was skipped, and ours was later replayed a second time. */
@@ -252,22 +258,31 @@ const Atlas = {
     if (window.READONLY) { flash('View only: you cannot change this board'); return null; }
     const inverse = OPS[op.type](this, op);
     if (record) {
-      // Holding an arrow key should be one undo step, not forty.
+      // Holding an arrow key, or typing, is one undo step, and one durable operation
+      // carrying the latest state. The run is written when it ends (settleRun).
       const last = this.log[this.log.length - 1];
-      if (coalesce && last && last.coalesce === coalesce && Date.now() - last.time < 1200) {
+      if (coalesce && last && last.coalesce === coalesce && Date.now() - last.time < 1200 && this.run?.entry === last) {
         last.time = Date.now();
+        this.run.op = op;
+        this.armRun();
         pendingReflow = pendingReflow || reflow;
         if (!quiet) this.emit();
         save();
         return inverse;
       }
+      this.settleRun();
       const entry = { label: label || LABELS[op.type] || op.type, inverse, time: Date.now(), by, coalesce };
       this.log.push(entry);
       // History lives in the file. Memory only needs enough to undo comfortably.
       if (this.log.length > 300) this.log.splice(0, this.log.length - 300);
       this.redoStack.length = 0;
-      // The durable record. Every operation, forever, append-only.
-      this.appendOwn({ t: entry.time, by, label: entry.label, op, inv: inverse });
+      if (coalesce) {
+        this.run = { entry, op, inverse, by, label: entry.label };
+        this.armRun();
+      } else {
+        // The durable record. Every operation, forever, append-only.
+        this.appendOwn({ t: entry.time, by, label: entry.label, op, inv: inverse });
+      }
     }
     pendingReflow = pendingReflow || reflow;
     if (!quiet) this.emit();
@@ -275,7 +290,37 @@ const Atlas = {
     return inverse;
   },
 
+  /* A run of coalesced edits (typing a word, holding an arrow key) is one undo step.
+     Its durable operation is the last state written, with the inverse of the first:
+     replaying it gives the final text, and undoing it gives back what was there
+     before the run. Writing each keystroke instead would be a write per letter. */
+  armRun() {
+    clearTimeout(this.runTimer);
+    this.runTimer = setTimeout(() => this.settleRun(), 1200);
+  },
+
+  /** Write the open run's durable operation, if there is one. */
+  settleRun() {
+    clearTimeout(this.runTimer);
+    const r = this.run;
+    if (!r) return;
+    this.run = null;
+    this.appendOwn({ t: r.entry.time, by: r.by, label: r.label, op: r.op, inv: r.inverse });
+  },
+
+  /** Local expansion of toggles and accordions, for viewers who cannot persist an edit.
+   *  Not part of the board: it is only what this viewer is looking at. */
+  viewOpen: new Map(),
+
+  /** Pending work this canvas still owes the server: an open run, and ops buffered
+   *  or in flight. The page reads this as a count, so the snapshot is never taken
+   *  while one of our changes is not yet confirmed. */
+  unconfirmed() {
+    return this.ownHist.size + (this.run ? 1 : 0);
+  },
+
   undo() {
+    this.settleRun();
     const e = this.log.pop();
     if (!e) return false;
     /* Half-typed text belongs to the state being undone. Left noted, it was
@@ -293,6 +338,7 @@ const Atlas = {
   },
 
   redo() {
+    this.settleRun();
     const e = this.redoStack.pop();
     if (!e) return false;
     pending = null;                       // as undo, for the same reason
@@ -312,7 +358,7 @@ const Atlas = {
   },
 
   /** Called by the shell before quitting, and before switching boards. */
-  flush() { return Store.flushAll(); },
+  flush() { this.settleRun(); return Store.flushAll(); },
 
   /** An agent asked for a particular board. */
   async openPath(target) {
@@ -326,15 +372,25 @@ const Atlas = {
    *  the page around the canvas. Our own come back too and are skipped by id. */
   receive(entries) {
     const fresh = [];
+    let echoed = 0, unreadable = 0;
     const sel = this.sel;
     for (const e of entries) {
-      if (e && e.hid && this.ownHist.delete(e.hid)) continue; // ours, already applied
-      if (!e || !e.op || !OPS[e.op.type]) { Store.log('skipped op: ' + JSON.stringify(e && e.op && e.op.type)); continue; }
+      if (!e) continue;
+      // Every entry, ours included, is now folded into the board: the cursor says so.
+      if (typeof e.t === 'number' && e.t > this.cursor) this.cursor = e.t;
+      if (e.hid && this.ownHist.delete(e.hid)) { echoed++; continue; } // ours, already applied
+      // One malformed entry is skipped and counted. The rest of the batch still applies.
+      if (!e.op || !OPS[e.op.type]) { unreadable++; Store.log('skipped op: ' + JSON.stringify(e.op && e.op.type)); continue; }
       safeIds(e.op); safeIds(e.inv);
-      try { OPS[e.op.type](this, e.op); } catch (err) { Store.log('op failed: ' + err.message); continue; }
+      try { OPS[e.op.type](this, e.op); } catch (err) { unreadable++; Store.log('op failed: ' + err.message); continue; }
       this.log.push({ label: e.label || 'Change', inverse: e.inv, time: e.t, by: e.by || 'someone' });
       fresh.push(e);
     }
+    // Remote changes are not a history for this viewer to keep forever.
+    if (this.log.length > 300) this.log.splice(0, this.log.length - 300);
+    // The snapshot must describe the board as it now stands, with the cursor it stands at.
+    if (!window.READONLY && (fresh.length || echoed)) save();
+    if (unreadable) flash(`${unreadable} change${unreadable === 1 ? '' : 's'} could not be read and ${unreadable === 1 ? 'was' : 'were'} skipped`);
     if (!fresh.length) return;
     // Someone else's edit never takes your selection (createCard selects what it makes).
     this.sel = sel && (!sel.cardId || this.card(sel.cardId)) ? sel : { cardId: null, cmpId: null };
@@ -592,6 +648,7 @@ let openSeq = 0;
 
 async function openBoard(path) {
   const mine = ++openSeq;
+  Atlas.settleRun();
   await Store.flushAll();
   let r;
   try {
@@ -617,6 +674,8 @@ async function openBoard(path) {
   Store.path = r.path;
   Store.name = r.name;
   Atlas.board = board;
+  Atlas.cursor = r.snapshotAt || 0;
+  Atlas.viewOpen.clear();
   // Routes are geometry belonging to the board that has just left. Kept, they
   // are a set of stale answers under the new board's arrow ids.
   forgetRoutes();
@@ -651,6 +710,7 @@ async function openBoard(path) {
 let typeOnOpen = null;
 
 async function newBoard(parent) {
+  Atlas.settleRun();
   await Store.flushAll();
   const board = starterBoard();
   const r = await Store.createBoard(parent ?? null, board.name, board);
@@ -686,7 +746,7 @@ UI.register('board', {
   unmount() {
     // Same promise as switching boards: what you typed is on disk before the
     // board leaves the screen.
-    Store.flushAll();
+    Atlas.flush();
     if (Present.on) Present.stop();
   },
 });
@@ -1375,14 +1435,14 @@ function componentHTML(k, selected, selectedId, editable = false) {
         : '<div class="ph widgetph">HTML widget — no file yet</div>'}${grip}</div>`;
     }
     case 'toggle':
-      return `<div ${attr.replace('class="cmp', `class="cmp${k.open ? ' open' : ''}`)}>
+      return `<div ${attr.replace('class="cmp', `class="cmp${openState(k) ? ' open' : ''}`)}>
         <div class="thead"><button class="tchev" data-toggle="${attrEsc(k.id)}">▶</button><span ${ce} data-edit="text">${esc(k.text)}</span></div>
         <div class="tbody"><div class="tinner">
           ${(k.children || []).map(child => componentHTML(child, selectedId === child.id, selectedId, editable)).join('')
             || `<button class="tempty" data-fill="${attrEsc(k.id)}">Nothing inside yet — click to write</button>`}
         </div></div>${grip}</div>`;
     case 'accordion':
-      return `<div ${attr.replace('class="cmp', `class="cmp${k.open ? ' open' : ''}`)}>
+      return `<div ${attr.replace('class="cmp', `class="cmp${openState(k) ? ' open' : ''}`)}>
         <div class="head" data-acc="${attrEsc(k.id)}"><span class="chev">▶</span><span ${ce} data-edit="text">${esc(k.text)}</span></div>
         <div class="body"><div><p>${esc(k.body)}</p></div></div>${grip}</div>`;
     default: return '';
@@ -3183,6 +3243,32 @@ let spaceHeld = false;
 
 const cardElOf = e => e.target.closest('[data-c]');
 
+/** Whether a toggle or accordion shows its contents. A viewer's own choice (made
+ *  when they cannot change the board) wins over the saved state. */
+function openState(k) {
+  return Atlas.viewOpen.has(k.id) ? Atlas.viewOpen.get(k.id) : !!k.open;
+}
+
+/* Expanding is how you read a board, so it is never an edit for a viewer who cannot
+   change it. Such a viewer expands it for themselves; an editor's choice is saved. */
+function toggleOpen(cardId, k, label) {
+  const next = !openState(k);
+  if (window.READONLY) { Atlas.viewOpen.set(k.id, next); Atlas.emit(); return; }
+  Atlas.viewOpen.delete(k.id);
+  Atlas.apply({ type: 'patchComponent', cardId, cmpId: k.id, patch: { open: next } }, { label });
+}
+
+/** A tap that landed on a toggle or accordion header opens it. */
+function openTapped(el) {
+  const tog = el?.closest?.('[data-toggle]');
+  const acc = el?.closest?.('[data-acc]');
+  const cardEl = el?.closest?.('[data-c]');
+  if (!cardEl || !(tog || acc)) return;
+  if (acc && el.hasAttribute('contenteditable')) return;
+  const k = Atlas.component(cardEl.dataset.c, (tog || acc).dataset[tog ? 'toggle' : 'acc']);
+  if (k) toggleOpen(cardEl.dataset.c, k, tog ? 'Toggle' : 'Toggle accordion');
+}
+
 function wire() {
   const stage = document.getElementById('stage');
   let mode = null, sx = 0, sy = 0, start = null, target = null;
@@ -3206,7 +3292,12 @@ function wire() {
       distance: Math.hypot(a.x - b.x, a.y - b.y) };
     mode = 'touch';
   };
+  /* A tap is one finger that lifts without moving. A phone pans and pinches, so a
+     touch never edits a card, but it can still open a toggle: the tap is recognised
+     here, because the touch branch below returns before the mouse logic runs. */
+  const taps = new Map();
   stage.addEventListener('pointercancel', e => {
+    taps.delete(e.pointerId);
     if (fingers.delete(e.pointerId)) beginGesture();
   });
 
@@ -3214,6 +3305,9 @@ function wire() {
     if (!onBoard()) return;
     if (e.pointerType === 'touch' && matchMedia('(pointer: coarse)').matches) {
       e.preventDefault();
+      // A second finger means a gesture, not a tap.
+      if (fingers.size) taps.clear();
+      else taps.set(e.pointerId, { x: e.clientX, y: e.clientY, target: e.target });
       fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
       stage.setPointerCapture(e.pointerId);
       beginGesture();
@@ -3280,15 +3374,13 @@ function wire() {
     const tog = e.target.closest('[data-toggle]');
     if (tog && cardEl) {
       const k = Atlas.component(cardEl.dataset.c, tog.dataset.toggle);
-      if (k) Atlas.apply({ type: 'patchComponent', cardId: cardEl.dataset.c, cmpId: k.id,
-                           patch: { open: !k.open } }, { label: 'Toggle' });
+      if (k) toggleOpen(cardEl.dataset.c, k, 'Toggle');
       return;
     }
     const acc = e.target.closest('[data-acc]');
     if (acc && cardEl && !e.target.hasAttribute('contenteditable')) {
       const k = Atlas.component(cardEl.dataset.c, acc.dataset.acc);
-      if (k) Atlas.apply({ type: 'patchComponent', cardId: cardEl.dataset.c, cmpId: k.id,
-                           patch: { open: !k.open } }, { label: 'Toggle accordion' });
+      if (k) toggleOpen(cardEl.dataset.c, k, 'Toggle accordion');
       return;
     }
 
@@ -3410,6 +3502,8 @@ function wire() {
   stage.addEventListener('pointermove', e => {
     if (fingers.has(e.pointerId) && gesture) {
       e.preventDefault();
+      const tap = taps.get(e.pointerId);
+      if (tap && Math.hypot(e.clientX - tap.x, e.clientY - tap.y) > 10) taps.delete(e.pointerId);
       fingers.set(e.pointerId, { x: e.clientX, y: e.clientY });
       const [a, b = a] = [...fingers.values()];
       const mx = (a.x + b.x) / 2, my = (a.y + b.y) / 2;
@@ -3476,7 +3570,13 @@ function wire() {
   });
 
   stage.addEventListener('pointerup', e => {
-    if (fingers.delete(e.pointerId)) { beginGesture(); return; }
+    const tap = taps.get(e.pointerId);
+    taps.delete(e.pointerId);
+    if (fingers.delete(e.pointerId)) {
+      if (tap && fingers.size === 0) openTapped(tap.target);
+      beginGesture();
+      return;
+    }
     stage.classList.remove('panning');
     document.body.classList.remove('dragging');
     pushAxis = new Map();
@@ -4070,7 +4170,12 @@ async function boot() {
   document.querySelectorAll('#tools [data-tool]').forEach((b) => { b.onclick = () => MENU.add(b.dataset.tool); });
 
   Bridge.on('ops', ({ entries, initial }) => {
-    const list = entries.map((e) => ({ ...e, op: JSON.parse(e.op), inv: JSON.parse(e.inv) }));
+    // Each entry is read on its own: one damaged entry must not cost its neighbours.
+    const list = [];
+    for (const e of entries) {
+      try { list.push({ ...e, op: JSON.parse(e.op), inv: JSON.parse(e.inv) }); }
+      catch { list.push({ ...e, op: null, inv: null }); }   // receive() counts and skips it
+    }
     list.initial = !!initial;
     Atlas.receive(list);
   });
@@ -4078,7 +4183,9 @@ async function boot() {
   Bridge.on('command', (cmd) => { if (MENU[cmd]) MENU[cmd](); });
   Bridge.on('readonly', setReadonly);
   Bridge.on('boards', (list) => { UI.lib.index = list; });
-  Bridge.on('flush', () => Store.flushAll());
+  Bridge.on('flush', () => Atlas.flush());
+  // What the page needs to store a snapshot with the right cursor, read at the moment the snapshot is taken.
+  Store.snapshotMeta = () => ({ at: Atlas.cursor, pending: Atlas.unconfirmed() });
 
   const hello = await Bridge.call('hello');
   Object.assign(Store.media, hello.media || {});
