@@ -30,7 +30,7 @@ import { useRows } from './useRows';
 import { Button } from '@/components/ui/button';
 import { Badge, type BadgeTone } from '@/components/ui/badge';
 import { useIsMobile } from '@/hooks/use-mobile';
-import { optionTone } from './optionTone';
+import { optionHex, optionTone } from './optionTone';
 import { boardMove, calendarDays, onDay, reschedule } from '../../shared/databaseViews';
 import {
   displayValue,
@@ -70,14 +70,14 @@ export type ViewProps = {
   edit: (row: DatabaseRow, values: Values, order?: number) => void;
   open: (row: DatabaseRow) => void;
 };
-function Fields({ row, props }: { row: DatabaseRow; props: ViewProps }) {
+function Fields({ row, props, only }: { row: DatabaseRow; props: ViewProps; only?: Property[] }) {
   return (
     <div className="space-y-1">
-      {props.properties
+      {(only ?? props.properties)
         .filter((p) => p.type !== 'title')
         .map((p) => (
           <div key={p.id} className="flex gap-2 items-center text-xs min-w-0">
-            <span className="text-muted-foreground truncate w-20 shrink-0" title={p.name}>
+            <span className="text-muted-foreground w-20 shrink-0 break-words" title={p.name}>
               {p.name}
             </span>
             <Cell
@@ -112,6 +112,44 @@ function Cover({ row, property }: { row: DatabaseRow; property?: Property }) {
       : undefined;
   return src ? <img src={src} alt="" loading="lazy" className="w-full h-36 object-cover rounded-t-lg" /> : null;
 }
+/** A gallery card: cover, a band in the status colour, the title, four key properties and the owner. */
+function GalleryCard({ row, props }: { row: DatabaseRow; props: ViewProps }) {
+  const status = props.allProperties.find((p) => p.type === 'status');
+  const owner = props.allProperties.find((p) => p.type === 'person');
+  const cover = props.allProperties.find((p) => p.id === props.config.settings?.coverProperty);
+  const statusValue = status ? row.values[status.id] : undefined;
+  const color = status
+    ? optionHex(status.settings?.options?.find((o) => o.id === statusValue)?.color)
+    : '#8a8496';
+  const keyProperties = props.properties.filter((p) => p.type !== 'title' && p !== owner).slice(0, 4);
+  const ownerValue = owner ? row.values[owner.id] : undefined;
+  const ownerId = Array.isArray(ownerValue) ? ownerValue[0] : ownerValue;
+  const ownerName = typeof ownerId === 'string' ? (props.members.find((m) => m.id === ownerId)?.name ?? 'Member') : '';
+  return (
+    <article className="flex min-w-0 flex-col overflow-hidden rounded-lg border">
+      {cover && <Cover row={row} property={cover} />}
+      <div className="h-1.5 shrink-0" style={{ background: color }} aria-hidden />
+      <div className="flex-1 space-y-3 p-3">
+        <button className="text-left font-medium" onClick={() => props.open(row)}>
+          {title(row, props)}
+        </button>
+        <Fields row={row} props={props} only={keyProperties} />
+      </div>
+      {owner && (
+        <footer className="flex items-center gap-2 border-t px-3 py-2 text-xs text-muted-foreground">
+          <span
+            aria-hidden
+            className="grid size-5 place-items-center rounded-full bg-muted text-[10px] font-medium text-foreground"
+          >
+            {ownerName ? ownerName.slice(0, 1).toUpperCase() : '–'}
+          </span>
+          <span className="truncate">{ownerName || 'No owner'}</span>
+        </footer>
+      )}
+    </article>
+  );
+}
+
 function VirtualCards(props: ViewProps) {
   const scroll = useRef<HTMLDivElement>(null);
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
@@ -181,18 +219,7 @@ function VirtualCards(props: ViewProps) {
                 style={{ top: v.start, gridTemplateColumns: `repeat(${columns}, minmax(0, 1fr))` }}
               >
                 {rows.slice(v.index * columns, (v.index + 1) * columns).map((row) => (
-                  <article className="rounded-lg border overflow-hidden" key={row._id}>
-                    <Cover
-                      row={row}
-                      property={props.allProperties.find((p) => p.id === props.config.settings?.coverProperty)}
-                    />
-                    <div className="p-3 space-y-3">
-                      <button className="font-medium text-left" onClick={() => props.open(row)}>
-                        {title(row, props)}
-                      </button>
-                      <Fields row={row} props={props} />
-                    </div>
-                  </article>
+                  <GalleryCard key={row._id} row={row} props={props} />
                 ))}
               </div>
             ))}
@@ -343,28 +370,12 @@ function BoardColumn({
           <span aria-hidden className="text-muted-foreground">
             {collapsed ? '▸' : '▾'}
           </span>
-          <Badge tone={tone}>{label}</Badge>
+          <Badge tone={tone} className="max-w-none whitespace-normal">
+            {label}
+          </Badge>
           <span className="text-muted-foreground tabular-nums">{count}</span>
         </span>
       </button>
-      {props.editable && props.add && (
-        <Button
-          size="sm"
-          variant="ghost"
-          onClick={() => {
-            const group = props.allProperties.find((p) => p.id === props.config.groupBy);
-            const swimlane = props.allProperties.find((p) => p.id === props.config.settings?.swimlane);
-            const preset = (p: Property, v: CellValue) =>
-              p.type === 'person' ? (typeof v === 'string' ? [v] : []) : v;
-            props.add!({
-              ...(group ? { [group.id]: preset(group, value) } : {}),
-              ...(swimlane ? { [swimlane.id]: preset(swimlane, lane) } : {}),
-            });
-          }}
-        >
-          + New
-        </Button>
-      )}
       {!collapsed && (
         <div ref={scroll} className="h-[min(60dvh,600px)] overflow-y-auto">
           <SortableContext items={rows.map((r) => r._id)} strategy={verticalListSortingStrategy}>
@@ -383,6 +394,24 @@ function BoardColumn({
             </div>
           </SortableContext>
         </div>
+      )}
+      {props.editable && props.add && (
+        <Button
+          size="sm"
+          variant="ghost"
+          onClick={() => {
+            const group = props.allProperties.find((p) => p.id === props.config.groupBy);
+            const swimlane = props.allProperties.find((p) => p.id === props.config.settings?.swimlane);
+            const preset = (p: Property, v: CellValue) =>
+              p.type === 'person' ? (typeof v === 'string' ? [v] : []) : v;
+            props.add!({
+              ...(group ? { [group.id]: preset(group, value) } : {}),
+              ...(swimlane ? { [swimlane.id]: preset(swimlane, lane) } : {}),
+            });
+          }}
+        >
+          + New
+        </Button>
       )}
     </section>
   );
@@ -475,25 +504,28 @@ function Board(props: ViewProps) {
       onDragEnd={move}
     >
       {mobile && columns.length > 1 && (
-        <label className="mb-3 flex items-center gap-2 text-sm">
-          Stage
-          <select
-            aria-label="Stage"
-            value={stage}
-            onChange={(e) => {
-              const index = Number(e.target.value);
-              setStage(index);
-              scroll.current?.scrollTo({ left: index * columnWidth, behavior: 'smooth' });
-            }}
-          >
-            {columns.map((c, i) => (
-              <option key={`${i}`} value={i}>
-                {c.name === 'Removed option' ? 'Removed option' : displayValue(c.value, group) || c.name} (
-                {props.metadata.groups.filter((g) => key(g.value) === c.value).reduce((n, g) => n + g.count, 0)})
-              </option>
-            ))}
-          </select>
-        </label>
+        <div role="tablist" aria-label="Stage" className="db-stage-tabs">
+          {columns.map((c, i) => {
+            const count = props.metadata.groups.filter((g) => key(g.value) === c.value).reduce((n, g) => n + g.count, 0);
+            return (
+              <button
+                key={`${i}`}
+                type="button"
+                role="tab"
+                aria-selected={stage === i}
+                onClick={() => {
+                  setStage(i);
+                  scroll.current?.scrollTo({ left: i * columnWidth, behavior: 'smooth' });
+                }}
+              >
+                <span className="truncate">
+                  {c.name === 'Removed option' ? 'Removed option' : displayValue(c.value, group) || c.name}
+                </span>
+                <span className="tabular-nums text-muted-foreground">{count}</span>
+              </button>
+            );
+          })}
+        </div>
       )}
       <div
         ref={scroll}
@@ -572,8 +604,11 @@ function CalendarCard({ row, props, day }: { row: DatabaseRow; props: ViewProps;
     </div>
   );
 }
+const DAY_CARDS = 3;
 function CalendarDay({ day, props, rows }: { day: string; props: ViewProps; rows: DatabaseRow[] }) {
   const { setNodeRef, isOver } = useDroppable({ id: day });
+  const [expanded, setExpanded] = useState(false);
+  const shown = expanded ? rows : rows.slice(0, DAY_CARDS);
   return (
     <div
       ref={setNodeRef}
@@ -597,10 +632,42 @@ function CalendarDay({ day, props, rows }: { day: string; props: ViewProps; rows
           + New
         </button>
       )}
-      {rows.map((r) => (
+      {shown.map((r) => (
         <CalendarCard key={r._id} row={r} props={props} day={day} />
       ))}
+      {rows.length > DAY_CARDS && (
+        <button
+          type="button"
+          className="text-xs text-muted-foreground underline-offset-2 hover:underline"
+          aria-expanded={expanded}
+          onClick={() => setExpanded(!expanded)}
+        >
+          {expanded ? 'Show less' : `+${rows.length - DAY_CARDS} more`}
+        </button>
+      )}
     </div>
+  );
+}
+
+/** Counts of the loaded rows by status, so the calendar says what each colour means. */
+function CalendarLegend({ props }: { props: ViewProps }) {
+  const status = props.allProperties.find((p) => p.type === 'status') ?? props.allProperties.find((p) => p.type === 'select');
+  if (!status) return null;
+  const options = status.settings?.options ?? [];
+  const counts = new Map<string, number>();
+  for (const row of props.rows) {
+    const value = row.values[status.id];
+    if (typeof value === 'string') counts.set(value, (counts.get(value) ?? 0) + 1);
+  }
+  return (
+    <ul className="db-calendar-legend" aria-label="Status legend">
+      {options.map((option) => (
+        <li key={option.id}>
+          <Badge tone={optionTone(option.color)}>{option.name}</Badge>
+          <span className="tabular-nums text-muted-foreground">{counts.get(option.id) ?? 0}</span>
+        </li>
+      ))}
+    </ul>
   );
 }
 function Calendar(props: ViewProps) {
@@ -641,6 +708,20 @@ function Calendar(props: ViewProps) {
   return (
     <>
       <div className="flex flex-wrap items-center gap-2 mb-3">
+        <div role="group" aria-label="Calendar mode" className="db-segmented">
+          {(['month', 'week'] as const).map((value) => (
+            <button
+              key={value}
+              type="button"
+              aria-pressed={mode === value}
+              onClick={() =>
+                props.change({ ...props.config, settings: { ...props.config.settings, calendarMode: value } })
+              }
+            >
+              {value === 'month' ? 'Month' : 'Week'}
+            </button>
+          ))}
+        </div>
         <Button size="sm" variant="outline" onClick={() => move(-1)}>
           Previous
         </Button>
@@ -657,6 +738,7 @@ function Calendar(props: ViewProps) {
         <Button size="sm" variant="ghost" onClick={() => props.setAnchor(new Date().toISOString().slice(0, 10))}>
           Today
         </Button>
+        <CalendarLegend props={props} />
       </div>
       <DndContext
         sensors={sensors}

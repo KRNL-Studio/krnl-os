@@ -88,3 +88,24 @@ export function valueFromText(text: string, property: Property, op: Leaf['op']):
     return undefined;
   }
 }
+
+/** Every condition in the filter, with the path of group indexes that leads to it. */
+export type LeafRef = { path: number[]; leaf: Leaf };
+export function leafRefs(filter: Filter | undefined, path: number[] = []): LeafRef[] {
+  if (!filter) return [];
+  if ('filters' in filter) return filter.filters.flatMap((f, i) => leafRefs(f, [...path, i]));
+  return [{ path, leaf: filter }];
+}
+
+export function removeAt(set: FilterSet, [index, ...rest]: number[]): FilterSet {
+  if (rest.length === 0) return { ...set, filters: set.filters.filter((_, j) => j !== index) };
+  return {
+    ...set,
+    filters: set.filters.map((f, j) => (j === index && 'filters' in f ? removeAt(f, rest) : f)),
+  };
+}
+
+export function asSet(filter: Filter | undefined): FilterSet {
+  if (filter && 'filters' in filter) return filter;
+  return { op: 'and', filters: filter ? [filter] : [] };
+}

@@ -12,6 +12,7 @@ import { Badge } from '@/components/ui/badge';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { bounds, copyRange, pasteRange, type Coordinate } from './clipboard';
 import { optionTone } from './optionTone';
+import { gridLabels } from './gridLabels';
 import { presentValue } from './presentation';
 import {
   automatic,
@@ -191,21 +192,15 @@ export function TableGrid({
       observer.disconnect();
     };
   }, [columns.length, mobile]);
-  const count = (
-    <span className="tabular-nums">
-      {metadata.total.toLocaleString('en-IN')} {metadata.total === 1 ? 'row' : 'rows'}
-      {hasMore && <span className="text-muted-foreground"> · {inputRows.length.toLocaleString('en-IN')} loaded</span>}
-    </span>
-  );
   const footer = (
-    <div className="db-table-footer">
-      {count}
-      {hasMore && (
-        <Button variant="ghost" size="sm" disabled={loading} onClick={loadMore}>
-          {loading ? 'Loading…' : 'Load more'}
-        </Button>
-      )}
-    </div>
+    <RowsFooter
+      first={offset + 1}
+      shown={inputRows.length}
+      total={metadata.total}
+      hasMore={hasMore}
+      loading={loading}
+      loadMore={loadMore}
+    />
   );
   if (mobile) {
     return (
@@ -214,6 +209,8 @@ export function TableGrid({
         <CardList
           rows={rows}
           properties={properties}
+          members={members}
+          offset={offset}
           open={open}
           hasMore={hasMore}
           loadMore={loadMore}
@@ -481,10 +478,46 @@ function GroupChips({
   );
 }
 
-/** Phone table: each row becomes a card with its title and the first few visible properties. */
+/** The footer under every view's rows: what is showing, and Load more. */
+export function RowsFooter({
+  first,
+  shown,
+  total,
+  hasMore,
+  loading,
+  loadMore,
+}: {
+  first: number;
+  shown: number;
+  total: number;
+  hasMore: boolean;
+  loading: boolean;
+  loadMore: () => void;
+}) {
+  const n = (value: number) => value.toLocaleString('en-IN');
+  return (
+    <div className="db-table-footer">
+      <span className="tabular-nums">
+        {shown > 0 ? `Showing ${n(first)}–${n(first + shown - 1)} of ${n(total)}` : `${n(total)} ${total === 1 ? 'row' : 'rows'}`}
+      </span>
+      {hasMore && (
+        <Button variant="ghost" size="sm" disabled={loading} onClick={loadMore}>
+          {loading ? 'Loading…' : 'Load more'}
+        </Button>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Phone table: each row becomes a card. The status pill comes first, then the title, then up to three
+ * more fields. Person values show names, as they do in the table.
+ */
 function CardList({
   rows,
   properties,
+  members,
+  offset,
   open,
   hasMore,
   loadMore,
@@ -493,6 +526,8 @@ function CardList({
 }: {
   rows: DatabaseRow[];
   properties: Property[];
+  members: { id: string; name: string }[];
+  offset: number;
   open: (row: DatabaseRow) => void;
   hasMore: boolean;
   loadMore: () => void;
@@ -500,64 +535,69 @@ function CardList({
   count: number;
 }) {
   const title = properties.find((p) => p.type === 'title');
-  const details = properties.filter((p) => p !== title).slice(0, 4);
+  const status = properties.find((p) => p.type === 'status') ?? properties.find((p) => p.type === 'select');
+  const details = properties.filter((p) => p !== title && p !== status).slice(0, 3);
+  const label = useMemo(() => gridLabels(members), [members]);
   return (
     <div className="db-card-list">
       <ul className="space-y-2" aria-label="Database rows">
-        {rows.map((row) => (
-          <li key={row._id} style={{ paddingLeft: (row.ancestors?.length ?? 0) * 12 }}>
-            <button type="button" className="db-card" onClick={() => open(row)}>
-              <span className="db-card-title">
-                {title ? displayValue(row.values[title.id]) || 'Untitled' : 'Untitled'}
-              </span>
-              {details.length > 0 && (
-                <dl className="db-card-fields">
-                  {details.map((p) => {
-                    const value = row.values[p.id];
-                    if (value == null || value === '' || (Array.isArray(value) && !value.length)) return null;
-                    const pills = ['select', 'status'].includes(p.type) || p.type === 'multi_select';
-                    return (
-                      <div key={p.id} className="db-card-field">
-                        <dt>{p.name}</dt>
-                        <dd>
-                          {pills && typeof value === 'string' ? (
-                            <Badge tone={optionTone(p.settings?.options?.find((o) => o.id === value)?.color)}>
-                              {displayValue(value, p)}
-                            </Badge>
-                          ) : pills && Array.isArray(value) ? (
-                            value.map((id) => (
-                              <Badge
-                                key={id}
-                                variant="outline"
-                                tone={optionTone(p.settings?.options?.find((o) => o.id === id)?.color)}
-                                className="mr-1"
-                              >
-                                {displayValue(id, p)}
-                              </Badge>
-                            ))
-                          ) : (
-                            <span className="truncate">{presentValue(value, p)}</span>
-                          )}
-                        </dd>
-                      </div>
-                    );
-                  })}
-                </dl>
-              )}
-            </button>
-          </li>
-        ))}
+        {rows.map((row) => {
+          const statusValue = status ? row.values[status.id] : undefined;
+          return (
+            <li key={row._id} style={{ paddingLeft: (row.ancestors?.length ?? 0) * 12 }}>
+              <button type="button" className="db-card" onClick={() => open(row)}>
+                {status && typeof statusValue === 'string' && statusValue !== '' && (
+                  <Badge tone={optionTone(status.settings?.options?.find((o) => o.id === statusValue)?.color)}>
+                    {displayValue(statusValue, status)}
+                  </Badge>
+                )}
+                <span className="db-card-title">
+                  {title ? displayValue(row.values[title.id]) || 'Untitled' : 'Untitled'}
+                </span>
+                {details.length > 0 && (
+                  <dl className="db-card-fields">
+                    {details.map((p) => {
+                      const text = label(row, p);
+                      if (!text) return null;
+                      const pills = p.type === 'select' || p.type === 'multi_select';
+                      const value = row.values[p.id];
+                      return (
+                        <div key={p.id} className="db-card-field">
+                          <dt>{p.name}</dt>
+                          <dd>
+                            {pills && (Array.isArray(value) || typeof value === 'string') ? (
+                              (Array.isArray(value) ? value : [value]).map((id) => (
+                                <Badge
+                                  key={id}
+                                  variant="outline"
+                                  tone={optionTone(p.settings?.options?.find((o) => o.id === id)?.color)}
+                                  className="mr-1"
+                                >
+                                  {displayValue(id, p)}
+                                </Badge>
+                              ))
+                            ) : (
+                              <span className="truncate">{text}</span>
+                            )}
+                          </dd>
+                        </div>
+                      );
+                    })}
+                  </dl>
+                )}
+              </button>
+            </li>
+          );
+        })}
       </ul>
-      <div className="db-table-footer">
-        <span className="tabular-nums">
-          {count.toLocaleString('en-IN')} {count === 1 ? 'row' : 'rows'}
-        </span>
-        {hasMore && (
-          <Button variant="ghost" size="sm" disabled={loading} onClick={loadMore}>
-            {loading ? 'Loading…' : 'Load more'}
-          </Button>
-        )}
-      </div>
+      <RowsFooter
+        first={offset + 1}
+        shown={rows.length}
+        total={count}
+        hasMore={hasMore}
+        loading={loading}
+        loadMore={loadMore}
+      />
     </div>
   );
 }

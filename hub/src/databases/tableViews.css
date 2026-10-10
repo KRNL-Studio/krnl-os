@@ -28,15 +28,6 @@
   font-weight: 600;
   border-bottom-color: var(--foreground);
 }
-.db-view-toolbar {
-  flex-wrap: wrap;
-  justify-content: flex-start;
-  row-gap: 4px;
-}
-.db-view-toolbar > button,
-.db-view-toolbar > span {
-  flex-shrink: 0;
-}
 .db-count-badge {
   display: inline-flex;
   min-width: 1.25rem;
@@ -90,16 +81,23 @@
   color: var(--foreground);
   font-size: 0.8125rem;
 }
-.db-condition {
+.db-rule {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
   padding: 6px;
-  border-radius: 8px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--background);
 }
-.db-condition[data-invalid] {
+.db-rule[data-invalid] {
   box-shadow: inset 0 0 0 1px var(--destructive);
+}
+.db-rule-input {
+  height: 32px;
+  min-width: 8rem;
+  flex: 1 1 8rem;
 }
 .db-filter-group {
   display: grid;
@@ -240,12 +238,6 @@
 }
 
 @media (max-width: 639px) {
-  .db-view-toolbar {
-    flex-wrap: nowrap;
-    overflow-x: auto;
-    width: 100%;
-    padding-bottom: 2px;
-  }
   .db-view-tabs {
     scrollbar-width: none;
   }
@@ -254,10 +246,6 @@
     display: inline-flex;
     align-items: center;
   }
-  .db-view-toolbar > button,
-  .db-view-toolbar > span {
-    min-height: 40px;
-  }
   .db-draft-banner {
     position: sticky;
     top: 48px;
@@ -265,5 +253,394 @@
   }
   .db-grid-frame-more::after {
     width: 24px;
+  }
+}
+
+/* Toolbar: the view's tools on the left, search and the New control on the right. On a phone the
+   tools scroll sideways with a fade on the right edge, and search takes a full row. */
+.db-view-toolbar {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+.db-toolbar-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+.db-toolbar-tools {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+.db-toolbar-end {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  min-width: 0;
+}
+.db-tool {
+  gap: 6px;
+  color: var(--foreground);
+}
+.db-tool-active {
+  color: var(--accent-500);
+}
+.db-tool-summary {
+  max-width: 12rem;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted-foreground);
+  font-weight: 400;
+}
+.db-choice {
+  max-width: 100%;
+  justify-content: space-between;
+  gap: 6px;
+  font-weight: 400;
+}
+.db-choice svg {
+  width: 14px;
+  height: 14px;
+  flex-shrink: 0;
+  color: var(--muted-foreground);
+}
+.db-search-field {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+.db-search-field > svg {
+  position: absolute;
+  left: 9px;
+  width: 14px;
+  height: 14px;
+  color: var(--muted-foreground);
+  pointer-events: none;
+}
+.db-search-field input {
+  width: 12rem;
+  height: 32px;
+  padding-left: 30px;
+}
+.db-panel-stack {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+.db-panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+}
+.db-panel-head > span {
+  color: var(--muted-foreground);
+}
+.db-panel-head > [role='combobox'],
+.db-panel-head > .db-choice {
+  margin-left: auto;
+}
+.db-panel-body {
+  display: grid;
+  gap: 10px;
+  min-width: 0;
+  padding: 12px 16px;
+  border: 0;
+  margin: 0;
+}
+.db-panel-label {
+  font-size: 0.75rem;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted-foreground);
+}
+.db-panel-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 16px;
+  border-top: 1px solid var(--border);
+}
+.db-sort-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.db-sort-row > .db-choice {
+  flex: 1 1 10rem;
+}
+.db-segmented {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 8px;
+  background: var(--muted);
+}
+.db-segmented button {
+  padding: 4px 10px;
+  border-radius: 6px;
+  font-size: 0.8125rem;
+  color: var(--muted-foreground);
+  white-space: nowrap;
+}
+.db-segmented button[aria-pressed='true'] {
+  background: var(--background);
+  color: var(--foreground);
+  box-shadow: 0 1px 2px #0002;
+}
+.db-filter-chips {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.db-filter-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  max-width: 100%;
+  padding: 2px 4px 2px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--accent-50);
+  font-size: 0.8125rem;
+}
+.db-filter-chip > span {
+  min-width: 0;
+}
+.db-filter-chip button {
+  display: inline-grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border-radius: 999px;
+  color: var(--muted-foreground);
+  flex-shrink: 0;
+}
+.db-filter-chip button:hover {
+  background: var(--muted);
+  color: var(--foreground);
+}
+.db-filter-chip button svg {
+  width: 12px;
+  height: 12px;
+}
+/* A filter or sort panel on a phone rises from the bottom at its own height. src/mobile.css makes
+   every other sheet full height, so this rule is more specific than that one. */
+.db-sheet-panel[data-slot='sheet-content'] {
+  top: auto !important;
+  bottom: 0 !important;
+  height: auto !important;
+  max-height: 88svh;
+  overflow-y: auto;
+  border-radius: 16px 16px 0 0;
+  padding: 0 0 env(safe-area-inset-bottom);
+  gap: 0;
+}
+@media (max-width: 639px) {
+  .db-toolbar-row {
+    flex-wrap: nowrap;
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .db-toolbar-tools {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+    padding-bottom: 2px;
+    padding-right: 28px;
+    mask-image: linear-gradient(90deg, #000 calc(100% - 28px), transparent);
+  }
+  .db-toolbar-tools > * {
+    flex-shrink: 0;
+    min-height: 40px;
+  }
+  .db-toolbar-end {
+    margin-left: 0;
+    width: 100%;
+  }
+  .db-search-field {
+    flex: 1;
+  }
+  .db-search-field input {
+    width: 100%;
+  }
+  .db-tool-summary {
+    display: none;
+  }
+}
+
+/* Database title block: icon tile, the name once, an optional description and a stats line. */
+.db-title-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  min-width: 0;
+}
+.db-title-icon {
+  display: inline-grid;
+  place-items: center;
+  flex-shrink: 0;
+  width: 48px;
+  height: 48px;
+  border-radius: 12px;
+  background: var(--accent-50);
+  font-size: 1.375rem;
+}
+.db-title {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  font-size: clamp(1.5rem, 3vw, 2rem);
+  font-weight: 700;
+  letter-spacing: -0.01em;
+  line-height: 1.15;
+  color: var(--foreground);
+  outline: none;
+}
+.db-title:focus-visible {
+  box-shadow: 0 0 0 2px var(--accent-500);
+  border-radius: 6px;
+}
+.db-description {
+  margin-top: 6px;
+  max-width: 62ch;
+  font-size: 0.9375rem;
+  line-height: 1.5;
+  color: var(--muted-foreground);
+}
+.db-stats {
+  margin-top: 6px;
+  font-size: 0.8125rem;
+  color: var(--muted-foreground);
+}
+.db-database-toolbar {
+  margin-top: 20px;
+}
+.db-view-tile[aria-pressed='true'] {
+  border-color: var(--accent-500);
+  background: var(--accent-50);
+  box-shadow: inset 0 0 0 1px var(--accent-500);
+}
+
+/* Timeline: rows without a date sit in an Undated lane with their name and status. Short bars keep
+   their label outside, to the right, so it is never cut off. */
+.db-timeline-undated {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 0 12px;
+  font-size: 0.875rem;
+  border-bottom: 1px solid var(--border);
+}
+.db-timeline-undated-name {
+  flex: 0 1 260px;
+  min-width: 0;
+  overflow: hidden;
+  text-align: left;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 500;
+}
+.db-timeline-undated-status {
+  font-size: 0.8125rem;
+  color: var(--muted-foreground);
+}
+.db-timeline-undated-note {
+  margin-left: auto;
+  font-size: 0.75rem;
+  color: var(--muted-foreground);
+}
+.db-timeline-bar-outside {
+  overflow: visible;
+}
+.db-timeline-outside-label {
+  position: absolute;
+  top: 0;
+  left: calc(100% + 6px);
+  line-height: 30px;
+  white-space: nowrap;
+  font-size: 12px;
+  color: var(--foreground);
+}
+
+/* Calendar: the status legend with counts, and the day cards that are cut off at three. */
+.db-calendar-legend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-left: auto;
+  font-size: 0.8125rem;
+}
+.db-calendar-legend li {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+/* Board on a phone: stage tabs with counts, scrolled sideways. */
+.db-stage-tabs {
+  display: flex;
+  gap: 4px;
+  margin-bottom: 12px;
+  padding: 4px;
+  border-radius: 10px;
+  background: var(--muted);
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.db-stage-tabs > button {
+  display: inline-flex;
+  flex: 1 0 auto;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 36px;
+  padding: 0 10px;
+  border-radius: 7px;
+  font-size: 0.8125rem;
+  white-space: nowrap;
+  color: var(--muted-foreground);
+}
+.db-stage-tabs > button[aria-selected='true'] {
+  background: var(--background);
+  color: var(--foreground);
+  font-weight: 600;
+  box-shadow: 0 1px 2px #0002;
+}
+.db-stage-tabs > button > .truncate {
+  max-width: 9rem;
+}
+
+/* Phone: the view's primary action floats above the content, bottom right, like the mockup. */
+@media (max-width: 639px) {
+  .db-phone-bar {
+    position: fixed;
+    right: 16px;
+    bottom: calc(16px + env(safe-area-inset-bottom, 0px));
+    z-index: 20;
+  }
+  .db-phone-bar > button {
+    min-height: 48px;
+    padding: 0 18px;
+    border-radius: 999px;
+    box-shadow: 0 8px 24px #0004;
   }
 }

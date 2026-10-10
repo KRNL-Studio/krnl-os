@@ -11,6 +11,7 @@ import { Input } from '@/components/ui/input';
 import { PageHeader } from '@/shell/PageHeader';
 import { homeCrumb } from '@/shell/crumbs';
 import { useWorkspace } from '@/shell/workspace';
+import { useIsMobile } from '@/hooks/use-mobile';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import {
@@ -115,8 +116,8 @@ function Database({ databaseId }: { databaseId: Id<'databases'> }) {
   const controls = useRef<HTMLDivElement>(null);
   const deleteView = useMutation(api.databases.deleteView);
   const [visibility, setVisibility] = useState<'shared' | 'personal'>('shared');
+  const [newType, setNewType] = useState<ViewType | 'form'>('table');
   const saveView = useMutation(api.databases.saveView);
-  const rename = useMutation(api.databases.update);
   const w = useWorkspace();
   if (!data)
     return (
@@ -149,36 +150,22 @@ function Database({ databaseId }: { databaseId: Id<'databases'> }) {
   };
   return (
     <div className="flex min-w-0 flex-col">
-      <PageHeader
-        trail={[
-          homeCrumb(w, database.projectId),
-          { label: 'Knowledge', to: `${base}/docs` },
-          {
-            label: (
-              <span className="flex min-w-0 items-center gap-2">
-                <span aria-hidden>{database.icon ?? '▦'}</span>
-                <input
-                  aria-label="Database name"
-                  key={database.name}
-                  defaultValue={database.name}
-                  readOnly={!canEdit}
-                  className="w-full min-w-0 bg-transparent outline-none"
-                  onBlur={(e) => {
-                    if (e.target.value.trim() && e.target.value !== database.name)
-                      void rename({ databaseId, name: e.target.value }).catch((e) => toast.error(errorText(e)));
-                  }}
-                />
-              </span>
-            ),
-          },
-        ]}
-      />
-      <div className="min-w-0 px-4 py-5 sm:px-6">
-        <p className="mb-4 text-sm text-muted-foreground">
-          <span className="tabular-nums">{database.rowCount.toLocaleString('en-IN')}</span>{' '}
-          {database.rowCount === 1 ? 'row' : 'rows'}
-          {database.description ? ` · ${database.description}` : ''}
-        </p>
+      <PageHeader trail={[homeCrumb(w, database.projectId), { label: 'Knowledge', to: `${base}/docs` }]} />
+      <div className="min-w-0 px-4 pt-6 sm:px-6">
+        <div className="db-title-row">
+          <span className="db-title-icon" aria-hidden>
+            {database.icon ?? '▦'}
+          </span>
+          <div className="min-w-0 flex-1">
+            <DatabaseName databaseId={databaseId} name={database.name} readOnly={!canEdit} />
+            {database.description && <p className="db-description">{database.description}</p>}
+            <p className="db-stats tabular-nums">
+              {database.rowCount.toLocaleString('en-IN')} {database.rowCount === 1 ? 'row' : 'rows'}
+              {' · '}
+              {database.properties.length} {database.properties.length === 1 ? 'property' : 'properties'}
+            </p>
+          </div>
+        </div>
         <div ref={controls} className="db-database-toolbar">
           <div className="db-view-tabs" role="tablist" aria-label="Database views">
             {views.map((v, index) => (
@@ -214,63 +201,98 @@ function Database({ databaseId }: { databaseId: Id<'databases'> }) {
                 {v.name}
               </button>
             ))}
-            <Popover open={addingView} onOpenChange={setAddingView}>
-              <PopoverTrigger
-                render={
-                  <Button
-                    size="icon-sm"
-                    variant="ghost"
-                    aria-label="Add view"
-                    title="Add view"
-                    onClick={() => setVisibility(canEdit ? 'shared' : 'personal')}
-                  />
+            <Popover
+              open={addingView}
+              onOpenChange={(open) => {
+                setAddingView(open);
+                if (open) {
+                  setNewType('table');
+                  setViewName('');
+                  setVisibility(canEdit ? 'shared' : 'personal');
                 }
-              >
+              }}
+            >
+              <PopoverTrigger render={<Button size="icon-sm" variant="ghost" aria-label="Add view" title="Add view" />}>
                 <Plus />
               </PopoverTrigger>
-              <PopoverContent align="start" className="db-panel w-[min(26rem,calc(100vw-2rem))] p-4">
-                <p className="text-sm font-medium">Add a view</p>
-                <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3">
-                  {viewTypes.map((tile) => (
-                    <button
-                      key={tile.type}
-                      type="button"
-                      className="db-view-tile"
-                      onClick={() => {
-                        if (tile.type === 'form') {
-                          setAddingView(false);
-                          setAction('forms');
-                          return;
-                        }
-                        void createView(tile.type, viewName).catch((e) => toast.error(errorText(e)));
-                      }}
-                    >
-                      <span className="db-view-tile-icon" aria-hidden>
-                        {tile.icon}
-                      </span>
-                      <span className="text-sm font-medium">{tile.label}</span>
-                      <span className="text-xs text-muted-foreground">{tile.hint}</span>
-                    </button>
-                  ))}
+              <PopoverContent align="start" className="db-panel w-[min(28rem,calc(100vw-2rem))] p-0">
+                <div className="db-panel-head">
+                  <p className="font-medium">New view</p>
                 </div>
-                <div className="mt-4 grid gap-3">
-                  <Input
-                    aria-label="View name"
-                    placeholder="Name (optional)"
-                    value={viewName}
-                    onChange={(e) => setViewName(e.target.value)}
-                  />
-                  <label className="flex items-center justify-between gap-2 text-sm">
-                    Visibility
-                    <select
-                      aria-label="View visibility"
-                      value={visibility}
-                      onChange={(e) => setVisibility(e.target.value as typeof visibility)}
-                    >
-                      {canEdit && <option value="shared">Shared with everyone</option>}
-                      <option value="personal">Only me</option>
-                    </select>
+                <div className="db-panel-body">
+                  <label className="grid gap-1.5">
+                    <span className="db-panel-label">Name</span>
+                    <Input
+                      aria-label="View name"
+                      placeholder={viewTypes.find((t) => t.type === newType)?.label ?? 'View'}
+                      value={viewName}
+                      onChange={(e) => setViewName(e.target.value)}
+                    />
                   </label>
+                  <div className="grid gap-1.5">
+                    <span className="db-panel-label">Who sees it</span>
+                    {canEdit ? (
+                      <div role="group" aria-label="Visibility" className="db-segmented">
+                        <button
+                          type="button"
+                          aria-pressed={visibility === 'shared'}
+                          onClick={() => setVisibility('shared')}
+                        >
+                          Shared
+                        </button>
+                        <button
+                          type="button"
+                          aria-pressed={visibility === 'personal'}
+                          onClick={() => setVisibility('personal')}
+                        >
+                          Personal
+                        </button>
+                      </div>
+                    ) : null}
+                    <p className="text-xs text-muted-foreground">
+                      {visibility === 'shared' && canEdit
+                        ? 'Everyone who can see this database sees this view.'
+                        : 'Only you see this view.'}
+                    </p>
+                  </div>
+                  <div className="grid gap-1.5">
+                    <span className="db-panel-label">Layout</span>
+                    <div className="grid grid-cols-2 gap-2 sm:grid-cols-3">
+                      {viewTypes.map((tile) => (
+                        <button
+                          key={tile.type}
+                          type="button"
+                          aria-pressed={newType === tile.type}
+                          className="db-view-tile"
+                          onClick={() => setNewType(tile.type)}
+                        >
+                          <span className="db-view-tile-icon" aria-hidden>
+                            {tile.icon}
+                          </span>
+                          <span className="text-sm font-medium">{tile.label}</span>
+                          <span className="text-xs text-muted-foreground">{tile.hint}</span>
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+                <div className="db-panel-foot">
+                  <Button variant="ghost" size="sm" onClick={() => setAddingView(false)}>
+                    Cancel
+                  </Button>
+                  <Button
+                    size="sm"
+                    onClick={() => {
+                      if (newType === 'form') {
+                        setAddingView(false);
+                        setAction('forms');
+                        return;
+                      }
+                      void createView(newType, viewName).catch((e) => toast.error(errorText(e)));
+                    }}
+                  >
+                    Create
+                  </Button>
                 </div>
               </PopoverContent>
             </Popover>
@@ -396,6 +418,51 @@ function Database({ databaseId }: { databaseId: Id<'databases'> }) {
   );
 }
 
+/** The database name. A live update from another session does not replace a name the user is typing. */
+function DatabaseName({ databaseId, name, readOnly }: { databaseId: Id<'databases'>; name: string; readOnly: boolean }) {
+  const rename = useMutation(api.databases.update);
+  const [draft, setDraft] = useState(name);
+  const editing = useRef(false);
+  useEffect(() => {
+    if (!editing.current) setDraft(name);
+  }, [name]);
+  return (
+    <input
+      aria-label="Database name"
+      className="db-title"
+      value={draft}
+      readOnly={readOnly}
+      onFocus={() => {
+        editing.current = true;
+      }}
+      onChange={(e) => setDraft(e.target.value)}
+      onKeyDown={(e) => {
+        if (e.key === 'Enter') e.currentTarget.blur();
+      }}
+      onBlur={() => {
+        editing.current = false;
+        const next = draft.trim();
+        if (!next || next === name) {
+          setDraft(name);
+          return;
+        }
+        rename({ databaseId, name: next }).catch((e) => {
+          setDraft(name);
+          toast.error(errorText(e));
+        });
+      }}
+    />
+  );
+}
+
+/** Reports the number of matching rows to the toolbar, which sits outside the rows. */
+function MatchCount({ total, onCount }: { total?: number; onCount: (count: number | undefined) => void }) {
+  useEffect(() => {
+    onCount(total);
+  }, [total, onCount]);
+  return null;
+}
+
 export function DatabaseView({
   data,
   view,
@@ -437,7 +504,10 @@ export function DatabaseView({
   const action = controlledAction !== undefined ? controlledAction : localAction;
   const setAction = setControlledAction ?? setLocalAction;
   const [anchor, setAnchor] = useState(() => new Date().toISOString().slice(0, 10));
-  const [selected, setSelected] = useState<DatabaseRow | null>(null);
+  // The side peek keeps the row's id, so its prev/next can step to another row in place.
+  const [peekId, setPeekId] = useState<Id<'databaseRows'> | null>(null);
+  const [matched, setMatched] = useState<number>();
+  const rowQueue = useRef(new Map<string, Promise<{ batchId: string }>>());
   const [lastBatch, setLastBatch] = useState<string>();
   const [confirmSave, setConfirmSave] = useState(false);
   const { getAccessToken } = useAuth();
@@ -505,9 +575,18 @@ export function DatabaseView({
         .catch((e) => toast.error(errorText(e)));
     } else apply();
   };
+  // Edits to one row are sent one after another, so an older edit cannot commit after a newer one (DB-4).
+  // Edits to other rows, and the first edit to a row, are sent at once.
   const edit = (row: DatabaseRow, values: Values, order?: number) => {
-    if (selected?._id === row._id) setSelected({ ...row, values: { ...row.values, ...values } });
-    void update({ databaseId, edits: [{ rowId: row._id as Id<'databaseRows'>, values, order }] }).then(
+    const send = () => update({ databaseId, edits: [{ rowId: row._id as Id<'databaseRows'>, values, order }] });
+    const previous = rowQueue.current.get(row._id);
+    const run = previous ? previous.then(send, send) : send();
+    rowQueue.current.set(row._id, run);
+    const clear = () => {
+      if (rowQueue.current.get(row._id) === run) rowQueue.current.delete(row._id);
+    };
+    run.then(clear, clear);
+    void run.then(
       (r) => setLastBatch(r.batchId),
       (e) => toast.error(errorText(e)),
     );
@@ -599,6 +678,7 @@ export function DatabaseView({
   };
   const filtersOn = !!config.filters || !!search;
   const newRow = useNewRow(databaseId, add, setLastBatch);
+  const phone = useIsMobile();
   const draftRemoves = draft ? removedBySave(draft) : [];
   return (
     <>
@@ -717,6 +797,8 @@ export function DatabaseView({
           }
           search={search}
           setSearch={setSearch}
+          matched={matched}
+          totalRows={data.database.rowCount}
           trailing={
             data.canEdit && !embedded ? <TemplateMenu database={data.database} added={setLastBatch} /> : undefined
           }
@@ -788,6 +870,7 @@ export function DatabaseView({
           source={initialSource}
           render={(rows) => (
             <>
+              <MatchCount total={rows.metadata?.total} onCount={setMatched} />
               {rows.offset > 0 && (
                 <Button size="sm" variant="ghost" onClick={rows.loadPrevious}>
                   Earlier rows
@@ -823,7 +906,7 @@ export function DatabaseView({
                     paste={(targets, start, values, hidden) =>
                       void paste(targets, start, values, rows.nextCursor, hidden)
                     }
-                    open={setSelected}
+                    open={(row) => setPeekId(row._id as Id<'databaseRows'>)}
                     configure={change}
                     upload={upload}
                   />
@@ -855,7 +938,7 @@ export function DatabaseView({
                       setAnchor={setAnchor}
                       change={change}
                       edit={edit}
-                      open={setSelected}
+                      open={(row) => setPeekId(row._id as Id<'databaseRows'>)}
                       upload={upload}
                     />
                     {rows.hasMore && (
@@ -875,10 +958,18 @@ export function DatabaseView({
           )}
         />
       )}
+      {phone && data.canEdit && !embedded && !data.database.conversion && (
+        <div className="db-phone-bar">
+          <Button onClick={() => void newRow.create()} disabled={newRow.pending}>
+            <Plus />
+            New row
+          </Button>
+        </div>
+      )}
       <Sheet
-        open={!!selected}
+        open={!!peekId}
         onOpenChange={(open) => {
-          if (!open) setSelected(null);
+          if (!open) setPeekId(null);
         }}
       >
         <SheetContent className="db-row-peek w-full! max-w-2xl! overflow-y-auto">
@@ -886,9 +977,9 @@ export function DatabaseView({
             <SheetTitle>Row page</SheetTitle>
             <SheetDescription>Properties, notes and comments.</SheetDescription>
           </SheetHeader>
-          {selected && (
+          {peekId && (
             <Suspense fallback={<p className="p-5 text-base text-muted-foreground">Opening row…</p>}>
-              <RowContent key={selected._id} data={data} rowId={selected._id as Id<'databaseRows'>} side />
+              <RowContent key={peekId} data={data} rowId={peekId} side onOpenRow={setPeekId} />
             </Suspense>
           )}
         </SheetContent>

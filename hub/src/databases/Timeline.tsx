@@ -89,12 +89,17 @@ const PropertyPane = memo(function PropertyPane({
 });
 
 const scales = { day: 64, week: 20, month: 6, quarter: 2 };
+/** Key of the lane that lists rows without a date. */
+const UNDATED = '__undated';
+/** A single-day bar is never narrower than this, so it can be grabbed. */
+const MIN_BAR = 96;
 export function Timeline(props: ViewProps) {
   const settings = props.config.settings ?? {};
   const property =
     props.allProperties.find((p) => p.id === settings.dateProperty && p.type === 'date') ??
     props.allProperties.find((p) => p.type === 'date');
   const endProperty = props.allProperties.find((p) => p.id === settings.endDateProperty && p.type === 'date');
+  const status = props.allProperties.find((p) => p.type === 'status');
   const scroll = useRef<HTMLDivElement>(null);
   const [leftDay, setLeftDay] = useState(0);
   const [viewportWidth, setViewportWidth] = useState(900);
@@ -166,18 +171,31 @@ export function Timeline(props: ViewProps) {
   const [trayPage, setTrayPage] = useState(0);
   const shownTrayPage = Math.max(0, Math.min(trayPage, Math.ceil(tray.rows.length / 100) - 1));
   const entries = useMemo(() => {
-    if (!group) return props.rows.map((row) => ({ row, key: row._id }));
-    const lanes = new Map<string, DatabaseRow[]>();
-    for (const row of props.rows) {
-      const key = JSON.stringify(row.values[group.id] ?? null);
-      if (!lanes.has(key)) lanes.set(key, []);
-      lanes.get(key)!.push(row);
-    }
-    return [...lanes].flatMap(([key, rows]) => [
-      { key, label: displayValue(rows[0].values[group.id], group) || 'Empty' },
-      ...(collapsed.has(key) ? [] : rows.map((row) => ({ row, key: row._id }))),
-    ]);
-  }, [props.rows, group, collapsed]);
+    const dated = props.rows.filter((row) => timelineDates(row.values, property?.id ?? '', endProperty?.id));
+    const undated = props.rows.filter((row) => !timelineDates(row.values, property?.id ?? '', endProperty?.id));
+    const body = !group
+      ? dated.map((row) => ({ row, key: row._id }))
+      : (() => {
+          const lanes = new Map<string, DatabaseRow[]>();
+          for (const row of dated) {
+            const key = JSON.stringify(row.values[group.id] ?? null);
+            if (!lanes.has(key)) lanes.set(key, []);
+            lanes.get(key)!.push(row);
+          }
+          return [...lanes].flatMap(([key, rows]) => [
+            { key, label: displayValue(rows[0].values[group.id], group) || 'Empty' },
+            ...(collapsed.has(key) ? [] : rows.map((row) => ({ row, key: row._id }))),
+          ]);
+        })();
+    // Rows without a date are listed together at the end, with their name and status.
+    const tail = undated.length
+      ? [
+          { key: UNDATED, label: `Undated · ${undated.length}` },
+          ...(collapsed.has(UNDATED) ? [] : undated.map((row) => ({ row, key: row._id }))),
+        ]
+      : [];
+    return [...body, ...tail];
+  }, [props.rows, group, collapsed, property?.id, endProperty?.id]);
   const offset = group ? 0 : (props.offset ?? 0);
   // Virtual owns its measurements; Atlas does not use React Compiler.
   // eslint-disable-next-line react-hooks/incompatible-library
@@ -432,9 +450,29 @@ export function Timeline(props: ViewProps) {
               const row = entry.row;
               const values = preview?.id === row._id ? { ...row.values, ...preview.values } : row.values;
               const dates = timelineDates(values, property.id, endProperty?.id);
-              if (!dates) return null;
+              if (!dates)
+                return (
+                  <div
+                    key={row._id}
+                    data-index={item.index}
+                    ref={virtual.measureElement}
+                    className="db-timeline-row db-timeline-undated"
+                    style={{ height: item.size }}
+                  >
+                    <button type="button" className="db-timeline-undated-name" onClick={() => props.open(row)}>
+                      {name(row)}
+                    </button>
+                    {status && values[status.id] != null && (
+                      <span className="db-timeline-undated-status">{displayValue(values[status.id], status)}</span>
+                    )}
+                    <span className="db-timeline-undated-note">No date set</span>
+                  </div>
+                );
               const left = Math.max(0, dayNumber(dates.start) - dayNumber(start));
               const right = Math.min(totalDays, dayNumber(dates.end) - dayNumber(start) + 1);
+              const width = Math.max(MIN_BAR, (right - left) * scale);
+              const label = name(row);
+              const outside = width < Math.min(220, 32 + label.length * 7);
               return (
                 <div
                   key={row._id}
@@ -445,9 +483,9 @@ export function Timeline(props: ViewProps) {
                 >
                   {showTable && propertyPane(row._id, row, values)}
                   <div
-                    className="db-timeline-bar"
-                    style={{ left: tableWidth + left * scale, width: Math.max(20, (right - left) * scale) }}
-                    title={`${name(row)} · ${dates.start} → ${dates.end}`}
+                    className={`db-timeline-bar ${outside ? 'db-timeline-bar-outside' : ''}`}
+                    style={{ left: tableWidth + left * scale, width }}
+                    title={`${label} · ${dates.start} → ${dates.end}`}
                   >
                     <button
                       {...control(row, 'start')}
@@ -458,11 +496,16 @@ export function Timeline(props: ViewProps) {
                     <button
                       {...control(row, 'move')}
                       className="db-timeline-move"
-                      aria-label={`Move ${name(row)}`}
+                      aria-label={`Move ${label}`}
                       onDoubleClick={() => props.open(row)}
                     >
-                      {name(row)}
+                      {outside ? '' : label}
                     </button>
+                    {outside && (
+                      <span className="db-timeline-outside-label" aria-hidden>
+                        {label}
+                      </span>
+                    )}
                     <button
                       onClick={() => props.open(row)}
                       aria-label={`Open ${name(row)}`}

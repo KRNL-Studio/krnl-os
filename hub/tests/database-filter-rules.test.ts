@@ -1,5 +1,12 @@
 import { describe, expect, test } from 'vitest';
-import { completeCondition, sanitizeFilter, valueFromText } from '../src/databases/filterRules';
+import {
+  asSet,
+  completeCondition,
+  leafRefs,
+  removeAt,
+  sanitizeFilter,
+  valueFromText,
+} from '../src/databases/filterRules';
 import { optionTone } from '../src/databases/optionTone';
 import type { Filter, Property } from '../shared/databases';
 
@@ -59,5 +66,37 @@ describe('option colours', () => {
     expect(optionTone('#eab308')).toBe('progress');
     expect(optionTone('blue')).toBe('neutral');
     expect(optionTone(undefined)).toBe('neutral');
+  });
+});
+
+describe('filter chips', () => {
+  const nested: Filter = {
+    op: 'and',
+    filters: [
+      { propertyId: 'status', op: 'equals', value: 'todo' },
+      {
+        op: 'or',
+        filters: [
+          { propertyId: 'due', op: 'gte', value: { start: '2026-10-01' } },
+          { propertyId: 'status', op: 'not_empty' },
+        ],
+      },
+    ],
+  };
+
+  test('each condition is listed with the path to it', () => {
+    expect(leafRefs(nested).map((r) => r.path)).toEqual([[0], [1, 0], [1, 1]]);
+  });
+
+  test('removing a nested condition keeps its siblings and group', () => {
+    const next = removeAt(asSet(nested), [1, 0]);
+    expect(next.filters[1]).toEqual({ op: 'or', filters: [{ propertyId: 'status', op: 'not_empty' }] });
+    expect(next.filters[0]).toEqual(nested.filters[0]);
+  });
+
+  test('a single condition is wrapped so it can be listed and removed', () => {
+    const leaf: Filter = { propertyId: 'status', op: 'equals', value: 'todo' };
+    expect(asSet(leaf)).toEqual({ op: 'and', filters: [leaf] });
+    expect(asSet(undefined)).toEqual({ op: 'and', filters: [] });
   });
 });

@@ -100,6 +100,15 @@ export const databaseMembers = [
   { id: 'm3', name: 'Anirudh Dash' },
 ];
 
+/** The same people as members:list rows, for the members the database rows point at. */
+export const databaseMemberRows = databaseMembers.map((m) => ({
+  member: { _id: m.id, name: m.name, kind: 'human' },
+  email: undefined,
+  status: undefined,
+  grants: [],
+}));
+
+
 const views: Any[] = [
   { _id: 'v_all', databaseId: DB, name: 'All tasks', type: 'table', config: {}, visibility: 'shared', order: 1 },
   {
@@ -119,6 +128,24 @@ const views: Any[] = [
     config: { settings: { dateProperty: 'due' } },
     visibility: 'shared',
     order: 3,
+  },
+  {
+    _id: 'v_time',
+    databaseId: DB,
+    name: 'Timeline',
+    type: 'timeline',
+    config: { settings: { dateProperty: 'due', timelineZoom: 'week' } },
+    visibility: 'shared',
+    order: 4,
+  },
+  {
+    _id: 'v_gallery',
+    databaseId: DB,
+    name: 'Gallery',
+    type: 'gallery',
+    config: { settings: { cardSize: 'medium' } },
+    visibility: 'shared',
+    order: 5,
   },
 ];
 

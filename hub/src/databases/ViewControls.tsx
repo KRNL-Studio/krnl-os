@@ -1,17 +1,18 @@
-import { useRef, useState, type ReactNode } from 'react';
+import { useState, type ReactNode } from 'react';
 import {
-  ListFilter,
   ArrowDownWideNarrow,
+  Check,
+  ChevronDown,
+  ChevronUp,
   Columns3,
   Eye,
   EyeOff,
-  ChevronDown,
-  ChevronUp,
   Group,
+  ListFilter,
+  MoreHorizontal,
   Plus,
   Search,
   Settings2,
-  MoreHorizontal,
   X,
 } from 'lucide-react';
 import {
@@ -29,20 +30,128 @@ import {
   textFor,
   textTypes,
   valueFromText,
+  asSet,
+  leafRefs,
+  removeAt,
   type FilterSet,
   type Leaf,
 } from './filterRules';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
+import { useIsMobile } from '@/hooks/use-mobile';
 import {
-  filterOps,
   resultType,
+  type CellValue,
   type Filter,
   type Property,
+  type Sort,
   type ViewConfig,
   type ViewType,
 } from '../../shared/databases';
+
+type Member = { id: string; name: string };
+type Choice = { value: string; label: string };
+
+/** A small menu that looks like a select: the current value on the button, the options in a menu. */
+function ChoiceMenu({
+  label,
+  value,
+  choices,
+  onChange,
+  placeholder = 'Choose',
+  disabled,
+  className = '',
+}: {
+  label: string;
+  value: string;
+  choices: Choice[];
+  onChange: (value: string) => void;
+  placeholder?: string;
+  disabled?: boolean;
+  className?: string;
+}) {
+  const current = choices.find((c) => c.value === value);
+  return (
+    <DropdownMenu>
+      <DropdownMenuTrigger
+        render={<Button variant="outline" size="sm" className={`db-choice ${className}`} disabled={disabled} />}
+        aria-label={label}
+        title={label}
+      >
+        <span className={`min-w-0 truncate ${current ? '' : 'text-muted-foreground'}`}>
+          {current ? current.label : placeholder}
+        </span>
+        <ChevronDown aria-hidden />
+      </DropdownMenuTrigger>
+      <DropdownMenuContent align="start" className="max-h-72 min-w-44 overflow-y-auto">
+        {choices.map((c) => (
+          <DropdownMenuItem key={c.value} onClick={() => onChange(c.value)}>
+            <span className="min-w-0 flex-1 truncate">{c.label}</span>
+            {c.value === value && <Check aria-hidden />}
+          </DropdownMenuItem>
+        ))}
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+/** Sentence wording for a condition: "Status is Sent", "Sent at is on or after". */
+function labelFor(op: Leaf['op'], kind: string): string {
+  const dates = kind === 'date' || kind === 'time';
+  switch (op) {
+    case 'equals':
+      return 'is';
+    case 'not_equals':
+      return 'is not';
+    case 'contains':
+      return 'contains';
+    case 'not_contains':
+      return 'does not contain';
+    case 'gt':
+      return dates ? 'is after' : kind === 'number' ? 'is greater than' : 'is after';
+    case 'gte':
+      return dates ? 'is on or after' : 'is at least';
+    case 'lt':
+      return dates ? 'is before' : 'is less than';
+    case 'lte':
+      return dates ? 'is on or before' : 'is at most';
+    case 'empty':
+      return 'is empty';
+    case 'not_empty':
+      return 'is not empty';
+  }
+}
+
+function operatorChoices(property: Property): Choice[] {
+  const kind = kindOf(property);
+  const ops: Leaf['op'][] =
+    kind === 'number' || kind === 'date' || kind === 'time'
+      ? ['equals', 'not_equals', 'gt', 'gte', 'lt', 'lte', 'empty', 'not_empty']
+      : textTypes.includes(property.type) && kind === 'text'
+        ? ['equals', 'not_equals', 'contains', 'not_contains', 'empty', 'not_empty']
+        : ['equals', 'not_equals', 'empty', 'not_empty'];
+  return ops.map((op) => ({ value: op, label: labelFor(op, kind) }));
+}
+
+/** The value of a condition as the user reads it: option names, member names, dates, Yes or No. */
+function valueText(value: CellValue | undefined, property: Property, members: Member[]): string {
+  if (value === undefined || value === null || value === '') return '';
+  if (typeof value === 'boolean') return value ? 'Yes' : 'No';
+  if (typeof value === 'object' && !Array.isArray(value)) return value.start.slice(0, 10);
+  const ids = Array.isArray(value) ? value : [String(value)];
+  return ids
+    .map(
+      (id) =>
+        members.find((m) => m.id === id)?.name ?? property.settings?.options?.find((o) => o.id === id)?.name ?? id,
+    )
+    .join(', ');
+}
+
+function choiceValue(value: CellValue | undefined): string {
+  if (Array.isArray(value)) return typeof value[0] === 'string' ? value[0] : '';
+  return typeof value === 'string' ? value : '';
+}
 
 function ConditionRow({
   filter,
@@ -53,14 +162,14 @@ function ConditionRow({
 }: {
   filter: Leaf;
   properties: Property[];
-  members: { id: string; name: string }[];
+  members: Member[];
   change: (filter: Leaf) => void;
   remove: () => void;
 }) {
   const property = properties.find((p) => p.id === filter.propertyId) ?? properties[0];
   const kind = kindOf(property);
   const committed = JSON.stringify(filter);
-  // Local draft: an in-progress condition is shown here and only reaches the view when it is complete.
+  // Local draft: an in-progress rule is shown here and only reaches the view when it is complete.
   const [draft, setDraft] = useState<Leaf>(filter);
   const [text, setText] = useState(() => textFor(filter.value, property));
   const [synced, setSynced] = useState(committed);
@@ -78,100 +187,77 @@ function ConditionRow({
       change(next);
     }
   };
-  const operators = filterOps.filter(
-    (op) => !['contains', 'not_contains'].includes(op) || textTypes.includes(property.type),
-  );
-  const values = draft.value;
+  const options = ['person', 'created_by', 'edited_by'].includes(property.type)
+    ? members
+    : (property.settings?.options ?? []);
   return (
-    <div className="db-condition" data-invalid={invalid || undefined}>
-      <select
-        aria-label="Filter property"
+    <div className="db-rule" data-invalid={invalid || undefined}>
+      <ChoiceMenu
+        label="Rule property"
         value={property.id}
-        onChange={(e) => commit({ propertyId: e.target.value, op: 'not_empty' })}
-      >
-        {properties.map((p) => (
-          <option key={p.id} value={p.id}>
-            {p.name}
-          </option>
-        ))}
-      </select>
-      <select
-        aria-label="Filter condition"
+        choices={properties.map((p) => ({ value: p.id, label: p.name }))}
+        onChange={(id) => commit({ propertyId: id, op: 'not_empty' })}
+      />
+      <ChoiceMenu
+        label="Rule condition"
         value={draft.op}
-        onChange={(e) => {
-          const op = e.target.value as Leaf['op'];
+        choices={operatorChoices(property)}
+        onChange={(v) => {
+          const op = v as Leaf['op'];
           const next = {
             ...draft,
             op,
-            value: needsValue(op) ? (draft.op === op ? draft.value : undefined) : undefined,
+            value: needsValue(op) ? (needsValue(draft.op) ? draft.value : undefined) : undefined,
           };
           setText(needsValue(op) ? textFor(next.value, property) : '');
           commit(next);
         }}
-      >
-        {operators.map((op) => (
-          <option key={op} value={op}>
-            {op.replace(/_/g, ' ')}
-          </option>
-        ))}
-      </select>
+      />
       {needsValue(draft.op) &&
         (kind === 'choice' ? (
-          <select
-            aria-label="Filter value"
-            value={typeof values === 'string' ? values : Array.isArray(values) ? (values[0] ?? '') : ''}
-            onChange={(e) =>
+          <ChoiceMenu
+            label="Rule value"
+            value={choiceValue(draft.value)}
+            placeholder="Choose a value"
+            choices={options.map((o) => ({ value: o.id, label: o.name }))}
+            onChange={(id) =>
               commit({
                 ...draft,
-                value:
-                  ['person', 'multi_select'].includes(property.type) && !draft.op.includes('contains')
-                    ? [e.target.value]
-                    : e.target.value,
+                value: ['person', 'multi_select'].includes(property.type) && !draft.op.includes('contains') ? [id] : id,
               })
             }
-          >
-            <option value="">Choose a value</option>
-            {(['person', 'created_by', 'edited_by'].includes(property.type)
-              ? members
-              : (property.settings?.options ?? [])
-            ).map((o) => (
-              <option key={o.id} value={o.id}>
-                {o.name}
-              </option>
-            ))}
-          </select>
+          />
         ) : kind === 'bool' ? (
-          <select
-            aria-label="Filter value"
-            value={values === false ? 'no' : 'yes'}
-            onChange={(e) => commit({ ...draft, value: e.target.value === 'yes' })}
-          >
-            <option value="yes">Yes</option>
-            <option value="no">No</option>
-          </select>
+          <ChoiceMenu
+            label="Rule value"
+            value={draft.value === false ? 'no' : 'yes'}
+            choices={[
+              { value: 'yes', label: 'Yes' },
+              { value: 'no', label: 'No' },
+            ]}
+            onChange={(v) => commit({ ...draft, value: v === 'yes' })}
+          />
         ) : (
           <Input
-            className="h-8 min-w-28 flex-1"
-            aria-label="Filter value"
+            className="db-rule-input"
+            aria-label="Rule value"
             aria-invalid={invalid || undefined}
             type={kind === 'date' || kind === 'time' ? 'date' : kind === 'number' ? 'number' : 'text'}
-            placeholder={kind === 'number' ? 'Number' : kind === 'text' ? 'Value' : undefined}
+            placeholder={kind === 'number' ? 'Number' : kind === 'text' ? 'Type a value' : undefined}
             value={text}
-            onChange={(e) => setText(e.target.value)}
-            onBlur={() => {
-              const value = valueFromText(text, property, draft.op);
+            onChange={(e) => {
+              // Values apply as they are typed, once they are complete. Nothing waits for blur.
+              setText(e.target.value);
+              const value = valueFromText(e.target.value, property, draft.op);
               if (value === undefined) {
-                setInvalid(text.trim() !== '');
+                setInvalid(e.target.value.trim() !== '');
                 return;
               }
               commit({ ...draft, value });
             }}
-            onKeyDown={(e) => {
-              if (e.key === 'Enter') e.currentTarget.blur();
-            }}
           />
         ))}
-      <Button variant="ghost" size="icon-sm" aria-label="Remove condition" onClick={remove}>
+      <Button variant="ghost" size="icon-sm" aria-label="Remove rule" onClick={remove}>
         <X />
       </Button>
     </div>
@@ -188,29 +274,32 @@ function FilterGroup({
 }: {
   filter: FilterSet;
   properties: Property[];
-  members: { id: string; name: string }[];
+  members: Member[];
   change: (filter: FilterSet) => void;
   remove?: () => void;
   depth?: number;
 }) {
   return (
     <div className={`db-filter-group ${depth ? 'db-filter-group-nested' : ''}`}>
-      <div className="flex items-center gap-2 text-sm">
-        <select
-          aria-label={depth ? 'Group match' : 'Match'}
-          value={filter.op}
-          onChange={(e) => change({ ...filter, op: e.target.value as 'and' | 'or' })}
-        >
-          <option value="and">All of these</option>
-          <option value="or">Any of these</option>
-        </select>
-        {remove && (
-          <Button variant="ghost" size="sm" className="ml-auto" aria-label="Remove group" onClick={remove}>
-            <X />
-            Remove group
-          </Button>
-        )}
-      </div>
+      {depth > 0 && (
+        <div className="flex items-center gap-2 text-sm">
+          <ChoiceMenu
+            label="Group match"
+            value={filter.op}
+            choices={[
+              { value: 'and', label: 'All of these' },
+              { value: 'or', label: 'Any of these' },
+            ]}
+            onChange={(v) => change({ ...filter, op: v as 'and' | 'or' })}
+          />
+          {remove && (
+            <Button variant="ghost" size="sm" className="ml-auto" aria-label="Remove group" onClick={remove}>
+              <X />
+              Remove group
+            </Button>
+          )}
+        </div>
+      )}
       {filter.filters.map((f, i) =>
         'filters' in f ? (
           <FilterGroup
@@ -237,6 +326,7 @@ function FilterGroup({
         <Button
           size="sm"
           variant="ghost"
+          disabled={!properties.length}
           onClick={() =>
             change({
               ...filter,
@@ -245,7 +335,7 @@ function FilterGroup({
           }
         >
           <Plus />
-          Add condition
+          Add rule
         </Button>
         {depth < 3 && (
           <Button
@@ -262,32 +352,210 @@ function FilterGroup({
   );
 }
 
-/** A toolbar button that opens a panel next to it. Shows a count when the panel has settings in use. */
+/** The filter panel: rules read as sentences, a live match count, and Clear all inside the panel. */
+function FilterPanel({
+  properties,
+  members,
+  config,
+  change,
+  editable,
+  matched,
+  totalRows,
+}: {
+  properties: Property[];
+  members: Member[];
+  config: ViewConfig;
+  change: (config: ViewConfig) => void;
+  editable: boolean;
+  matched?: number;
+  totalRows?: number;
+}) {
+  const root = asSet(config.filters);
+  const count = countConditions(config.filters);
+  const apply = (next: FilterSet) => change({ ...config, filters: next.filters.length ? next : undefined });
+  return (
+    <div className="db-panel-stack">
+      <div className="db-panel-head">
+        <p className="font-medium">Filter</p>
+        <span className="text-sm text-muted-foreground">Show rows where</span>
+        <ChoiceMenu
+          label="Combine rules"
+          value={root.op}
+          choices={[
+            { value: 'and', label: 'All of these rules' },
+            { value: 'or', label: 'Any of these rules' },
+          ]}
+          onChange={(v) => change({ ...config, filters: { ...root, op: v as 'and' | 'or' } })}
+          disabled={!editable}
+        />
+      </div>
+      <fieldset disabled={!editable} className="db-panel-body">
+        {count === 0 && <p className="text-sm text-muted-foreground">No rules yet. Every row is shown.</p>}
+        <FilterGroup filter={root} properties={properties} members={members} change={apply} />
+      </fieldset>
+      <div className="db-panel-foot">
+        <span className="tabular-nums">
+          {matched !== undefined && totalRows !== undefined && count > 0 ? (
+            <>
+              <strong>{matched.toLocaleString('en-IN')}</strong> of {totalRows.toLocaleString('en-IN')} rows match
+            </>
+          ) : (
+            `${(totalRows ?? 0).toLocaleString('en-IN')} rows`
+          )}
+        </span>
+        {count > 0 && editable && (
+          <Button variant="ghost" size="sm" onClick={() => change({ ...config, filters: undefined })}>
+            Clear all
+          </Button>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function sortLabels(property: Property | undefined): { asc: string; desc: string } {
+  const kind = property ? kindOf(property) : 'text';
+  if (kind === 'date' || kind === 'time') return { asc: 'Oldest first', desc: 'Newest first' };
+  if (kind === 'number') return { asc: 'Low to high', desc: 'High to low' };
+  if (kind === 'text') return { asc: 'A to Z', desc: 'Z to A' };
+  return { asc: 'Ascending', desc: 'Descending' };
+}
+
+function SortPanel({
+  properties,
+  config,
+  change,
+  editable,
+}: {
+  properties: Property[];
+  config: ViewConfig;
+  change: (config: ViewConfig) => void;
+  editable: boolean;
+}) {
+  const sorts = config.sorts ?? [];
+  const setSorts = (next: Sort[]) => change({ ...config, sorts: next });
+  return (
+    <div className="db-panel-stack">
+      <div className="db-panel-head">
+        <p className="font-medium">Sort</p>
+        <span className="text-sm text-muted-foreground">Up to 10 levels</span>
+      </div>
+      <fieldset disabled={!editable} className="db-panel-body">
+        <p className="db-panel-label">Order by</p>
+        {sorts.length === 0 && <p className="text-sm text-muted-foreground">Rows keep their order.</p>}
+        {sorts.map((sort, i) => {
+          const labels = sortLabels(properties.find((p) => p.id === sort.propertyId));
+          const dates = labels.desc === 'Newest first';
+          const options: { value: 'asc' | 'desc'; label: string }[] = dates
+            ? [
+                { value: 'desc', label: labels.desc },
+                { value: 'asc', label: labels.asc },
+              ]
+            : [
+                { value: 'asc', label: labels.asc },
+                { value: 'desc', label: labels.desc },
+              ];
+          const setSort = (patch: Partial<Sort>) =>
+            setSorts(sorts.map((s, j) => (j === i ? { ...s, ...patch } : s)));
+          return (
+            <div className="db-sort-row" key={i}>
+              <ChoiceMenu
+                label={`Sort ${i + 1} property`}
+                value={sort.propertyId}
+                choices={properties.map((p) => ({ value: p.id, label: p.name }))}
+                onChange={(id) => setSort({ propertyId: id })}
+              />
+              <div role="group" aria-label={`Sort ${i + 1} direction`} className="db-segmented">
+                {options.map((option) => (
+                  <button
+                    key={option.value}
+                    type="button"
+                    aria-pressed={sort.direction === option.value}
+                    onClick={() => setSort({ direction: option.value })}
+                  >
+                    {option.label}
+                  </button>
+                ))}
+              </div>
+              <Button
+                variant="ghost"
+                size="icon-sm"
+                aria-label={`Remove sort ${i + 1}`}
+                onClick={() => setSorts(sorts.filter((_, j) => j !== i))}
+              >
+                <X />
+              </Button>
+            </div>
+          );
+        })}
+        {sorts.length < 10 && properties.length > 0 && (
+          <Button
+            variant="ghost"
+            size="sm"
+            onClick={() => setSorts([...sorts, { propertyId: properties[0].id, direction: 'asc' }])}
+          >
+            <Plus />
+            Add sort
+          </Button>
+        )}
+      </fieldset>
+    </div>
+  );
+}
+
+/** A toolbar button that opens a panel: a popover on a laptop, a bottom sheet on a phone. */
 function PanelButton({
   label,
   icon,
+  summary,
   count = 0,
+  wide = false,
   children,
-  align = 'start',
 }: {
   label: string;
   icon: ReactNode;
+  summary?: string;
   count?: number;
+  wide?: boolean;
   children: ReactNode;
-  align?: 'start' | 'end';
 }) {
+  const mobile = useIsMobile();
+  const [open, setOpen] = useState(false);
+  const contents = (
+    <>
+      {icon}
+      <span>{label}</span>
+      {summary && <span className="db-tool-summary">{summary}</span>}
+      {count > 0 && <span className="db-count-badge tabular-nums">{count}</span>}
+    </>
+  );
+  const className = `db-tool ${count ? 'db-tool-active' : ''}`;
+  if (mobile)
+    return (
+      <>
+        <Button variant="outline" size="sm" aria-label={label} className={className} onClick={() => setOpen(true)}>
+          {contents}
+        </Button>
+        <Sheet open={open} onOpenChange={setOpen}>
+          <SheetContent side="bottom" className="db-sheet-panel p-0">
+            <SheetHeader className="sr-only">
+              <SheetTitle>{label}</SheetTitle>
+              <SheetDescription>{label} for this view</SheetDescription>
+            </SheetHeader>
+            {children}
+          </SheetContent>
+        </Sheet>
+      </>
+    );
   return (
-    <Popover>
-      <PopoverTrigger
-        render={
-          <Button variant="ghost" size="sm" aria-label={label} className={count ? 'text-accent-500' : undefined} />
-        }
-      >
-        {icon}
-        <span className="hidden sm:inline">{label}</span>
-        {count > 0 && <span className="db-count-badge tabular-nums">{count}</span>}
+    <Popover open={open} onOpenChange={setOpen}>
+      <PopoverTrigger render={<Button variant="outline" size="sm" aria-label={label} className={className} />}>
+        {contents}
       </PopoverTrigger>
-      <PopoverContent align={align} className="db-panel w-[min(28rem,calc(100vw-2rem))] p-0">
+      <PopoverContent
+        align="start"
+        className={`db-panel p-0 ${wide ? 'w-[min(34rem,calc(100vw-2rem))]' : 'w-[min(26rem,calc(100vw-2rem))]'}`}
+      >
         {children}
       </PopoverContent>
     </Popover>
@@ -305,6 +573,8 @@ export function ViewControls({
   type = 'table',
   actions,
   trailing,
+  matched,
+  totalRows,
   description = 'Shared with everyone who can see this database.',
 }: {
   type?: ViewType;
@@ -312,182 +582,140 @@ export function ViewControls({
   trailing?: ReactNode;
   description?: string;
   properties: Property[];
-  members: { id: string; name: string }[];
+  members: Member[];
   config: ViewConfig;
   change: (config: ViewConfig) => void;
   editable: boolean;
   search: string;
   setSearch: (search: string) => void;
+  /** Rows that match the current filter and the database's total, for the live count. */
+  matched?: number;
+  totalRows?: number;
 }) {
   const [panel, setPanel] = useState<string | null>(null);
-  const [searching, setSearching] = useState(!!search);
-  const searchButton = useRef<HTMLButtonElement>(null);
   const visible = config.visibleProperties ?? properties.map((p) => p.id);
   const filterCount = countConditions(config.filters);
+  const refs = leafRefs(config.filters);
   const group = properties.find((p) => p.id === config.groupBy);
-  const filter = config.filters ?? { op: 'and', filters: [] };
+  const firstSort = config.sorts?.[0];
+  const firstSortProperty = properties.find((p) => p.id === firstSort?.propertyId);
+  const removeChip = (path: number[]) => {
+    if (!path.length) return change({ ...config, filters: undefined });
+    const next = removeAt(asSet(config.filters), path);
+    change({ ...config, filters: next.filters.length ? next : undefined });
+  };
   return (
     <>
-      {searching && (
-        <Input
-          autoFocus
-          aria-label="Search this database"
-          placeholder="Search…"
-          className="db-search"
-          value={search}
-          onChange={(e) => setSearch(e.target.value)}
-          onKeyDown={(e) => {
-            if (e.key === 'Escape') {
-              setSearch('');
-              setSearching(false);
-              searchButton.current?.focus();
-            }
-          }}
-        />
-      )}
-      <PanelButton label="Filter" icon={<ListFilter />} count={filterCount}>
-        <div className="space-y-3 p-3">
-          <p className="text-sm font-medium">Filter</p>
-          {filterCount === 0 && <p className="text-sm text-muted-foreground">No filters. Every row is shown.</p>}
-          <fieldset disabled={!editable}>
-            <FilterGroup
-              filter={filter as FilterSet}
+      <div className="db-toolbar-row">
+        <div className="db-toolbar-tools" role="toolbar" aria-label="View tools">
+          <PanelButton label="Filter" icon={<ListFilter />} count={filterCount} wide>
+            <FilterPanel
               properties={properties}
               members={members}
-              change={(next) => change({ ...config, filters: next.filters.length ? next : undefined })}
+              config={config}
+              change={change}
+              editable={editable}
+              matched={matched}
+              totalRows={totalRows}
             />
-          </fieldset>
-          {filterCount > 0 && (
+          </PanelButton>
+          <PanelButton
+            label="Sort"
+            icon={<ArrowDownWideNarrow />}
+            count={config.sorts?.length ?? 0}
+            summary={firstSortProperty ? `${firstSortProperty.name}, ${sortLabels(firstSortProperty)[firstSort?.direction === 'desc' ? 'desc' : 'asc']}` : undefined}
+          >
+            <SortPanel properties={properties} config={config} change={change} editable={editable} />
+          </PanelButton>
+          <PanelButton label="Group" icon={<Group />} count={group ? 1 : 0} summary={group?.name}>
+            <div className="db-panel-stack">
+              <div className="db-panel-head">
+                <p className="font-medium">Group by</p>
+              </div>
+              <fieldset disabled={!editable} className="db-panel-body">
+                <ChoiceMenu
+                  label="Group by"
+                  value={config.groupBy ?? ''}
+                  placeholder="None"
+                  choices={[{ value: '', label: 'None' }, ...properties.map((p) => ({ value: p.id, label: p.name }))]}
+                  onChange={(id) => change({ ...config, groupBy: id || undefined })}
+                />
+                <p className="text-xs text-muted-foreground">Groups show as sections in the table.</p>
+              </fieldset>
+            </div>
+          </PanelButton>
+          <PanelButton label="Properties" icon={<Columns3 />}>
+            <PropertiesPanel
+              properties={properties}
+              config={config}
+              change={change}
+              editable={editable}
+              visible={visible}
+            />
+          </PanelButton>
+          <DropdownMenu>
+            <DropdownMenuTrigger
+              render={<Button variant="outline" size="icon-sm" />}
+              aria-label="Database actions"
+              title="Database actions"
+            >
+              <MoreHorizontal />
+            </DropdownMenuTrigger>
+            <DropdownMenuContent align="end" className="min-w-56">
+              <DropdownMenuItem onClick={() => setPanel('View settings')}>
+                <Settings2 />
+                View settings
+              </DropdownMenuItem>
+              <DropdownMenuSeparator />
+              {actions}
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </div>
+        <div className="db-toolbar-end">
+          <label className="db-search-field">
+            <Search aria-hidden />
+            <span className="sr-only">Search rows</span>
+            <Input
+              type="search"
+              placeholder="Search"
+              aria-label="Search rows"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+            />
+          </label>
+          {trailing}
+        </div>
+      </div>
+      {refs.length > 0 && (
+        <div className="db-filter-chips" aria-label="Active filters">
+          {refs.map((ref, i) => {
+            const property = properties.find((p) => p.id === ref.leaf.propertyId);
+            const text = property ? valueText(ref.leaf.value, property, members) : '';
+            return (
+              <span className="db-filter-chip" key={`${ref.path.join('.')}-${i}`}>
+                <span className="min-w-0 truncate">
+                  {property?.name ?? 'Removed property'} {property ? labelFor(ref.leaf.op, kindOf(property)) : ''}
+                  {needsValue(ref.leaf.op) && text ? ` ${text}` : ''}
+                </span>
+                {editable && (
+                  <button
+                    type="button"
+                    aria-label={`Remove filter ${property?.name ?? ''}`}
+                    onClick={() => removeChip(ref.path)}
+                  >
+                    <X aria-hidden />
+                  </button>
+                )}
+              </span>
+            );
+          })}
+          {editable && (
             <Button variant="ghost" size="sm" onClick={() => change({ ...config, filters: undefined })}>
-              Clear filters
+              Clear all
             </Button>
           )}
         </div>
-      </PanelButton>
-      <PanelButton label="Sort" icon={<ArrowDownWideNarrow />} count={config.sorts?.length ?? 0}>
-        <div className="space-y-3 p-3">
-          <p className="text-sm font-medium">Sort</p>
-          {(config.sorts ?? []).length === 0 && <p className="text-sm text-muted-foreground">Rows keep their order.</p>}
-          <fieldset disabled={!editable} className="space-y-2">
-            {(config.sorts ?? []).map((sort, i) => (
-              <div className="flex items-center gap-2" key={i}>
-                <select
-                  aria-label={`Sort ${i + 1} property`}
-                  value={sort.propertyId}
-                  onChange={(e) =>
-                    change({
-                      ...config,
-                      sorts: config.sorts?.map((s, j) => (j === i ? { ...s, propertyId: e.target.value } : s)),
-                    })
-                  }
-                >
-                  {properties.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.name}
-                    </option>
-                  ))}
-                </select>
-                <select
-                  aria-label={`Sort ${i + 1} direction`}
-                  value={sort.direction}
-                  onChange={(e) =>
-                    change({
-                      ...config,
-                      sorts: config.sorts?.map((s, j) =>
-                        j === i ? { ...s, direction: e.target.value as 'asc' | 'desc' } : s,
-                      ),
-                    })
-                  }
-                >
-                  <option value="asc">Ascending</option>
-                  <option value="desc">Descending</option>
-                </select>
-                <Button
-                  variant="ghost"
-                  size="icon-sm"
-                  aria-label="Remove sort"
-                  onClick={() => change({ ...config, sorts: config.sorts?.filter((_, j) => j !== i) })}
-                >
-                  <X />
-                </Button>
-              </div>
-            ))}
-            {(config.sorts?.length ?? 0) < 10 && (
-              <Button
-                variant="ghost"
-                size="sm"
-                onClick={() =>
-                  change({
-                    ...config,
-                    sorts: [...(config.sorts ?? []), { propertyId: properties[0].id, direction: 'asc' }],
-                  })
-                }
-              >
-                <Plus />
-                Add sort
-              </Button>
-            )}
-          </fieldset>
-        </div>
-      </PanelButton>
-      <PanelButton label="Group" icon={<Group />} count={group ? 1 : 0}>
-        <div className="space-y-3 p-3">
-          <p className="text-sm font-medium">Group by</p>
-          <fieldset disabled={!editable}>
-            <select
-              aria-label="Group by"
-              className="w-full"
-              value={config.groupBy ?? ''}
-              onChange={(e) => change({ ...config, groupBy: e.target.value || undefined })}
-            >
-              <option value="">None</option>
-              {properties.map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </select>
-          </fieldset>
-        </div>
-      </PanelButton>
-      <PanelButton label="Properties" icon={<Columns3 />} count={0}>
-        <PropertiesPanel
-          properties={properties}
-          config={config}
-          change={change}
-          editable={editable}
-          visible={visible}
-        />
-      </PanelButton>
-      <Button
-        variant="ghost"
-        size="icon-sm"
-        ref={searchButton}
-        aria-label="Search"
-        title="Search"
-        aria-expanded={searching}
-        onClick={() => setSearching(!searching)}
-      >
-        <Search />
-      </Button>
-      <DropdownMenu>
-        <DropdownMenuTrigger
-          render={<Button variant="ghost" size="icon-sm" />}
-          aria-label="Database actions"
-          title="Database actions"
-        >
-          <MoreHorizontal />
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align="end" className="min-w-56">
-          <DropdownMenuItem onClick={() => setPanel('View settings')}>
-            <Settings2 />
-            View settings
-          </DropdownMenuItem>
-          <DropdownMenuSeparator />
-          {actions}
-        </DropdownMenuContent>
-      </DropdownMenu>
-      {trailing}
+      )}
       <Sheet
         open={!!panel}
         onOpenChange={(open) => {

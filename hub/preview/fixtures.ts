@@ -1,4 +1,4 @@
-import { databaseAnswers } from './databaseFixtures';
+import { databaseAnswers, databaseMemberRows } from './databaseFixtures';
 /* Sample data for the design preview: one workspace with a few people, two
    agents and two projects, enough to fill every screen. */
 
@@ -528,7 +528,7 @@ const answers: Record<string, (a: Any) => Any> = {
     channels,
     folders: [],
   }),
-  'members:list': () => members,
+  'members:list': () => [...members, ...databaseMemberRows],
   'members:mentionable': () => people.map((p) => ({ id: p._id, name: p.name, kind: p.kind })),
   'inbox:list': (a) => (a.done ? [] : inbox),
   'inbox:unreadCount': () => inbox.filter((i) => !i.n.readAt).length,
