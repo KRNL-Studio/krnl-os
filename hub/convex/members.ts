@@ -1,7 +1,7 @@
 import { v } from 'convex/values';
 import { mutation, query } from './_generated/server';
 import schema, { perms as permsV, role as roleV } from './schema';
-import { FEATURES, fail, isAdmin, memberOf, permsFor, requireMember, visibleProjectIds } from './lib/access';
+import { clearGrants, FEATURES, fail, isAdmin, memberOf, permsFor, requireMember, visibleProjectIds } from './lib/access';
 import type { Id } from './_generated/dataModel';
 
 const memberOut = v.object({
@@ -204,8 +204,7 @@ export const remove = mutation({
     }
     // Authorship stays attached to the member row, so it is marked, not deleted.
     await ctx.db.patch('members', memberId, { removed: true });
-    const grants = await ctx.db.query('grants').withIndex('by_memberId_and_projectId', (q) => q.eq('memberId', memberId)).take(200);
-    for (const g of grants) await ctx.db.delete('grants', g._id);
+    await clearGrants(ctx, memberId);
     return null;
   },
 });

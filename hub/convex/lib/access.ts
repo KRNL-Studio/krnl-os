@@ -555,3 +555,12 @@ export async function assertCanAt(ctx: Ctx, m: Doc<'members'>, place: Place, fea
   const p = await ac.perms(place.projectId);
   if (!atLeast(p[feature], need)) fail('forbidden', `You need ${need} access to ${feature} here`);
 }
+
+/** Delete every grant a member holds, a batch at a time, so no access outlives the membership it came with. */
+export async function clearGrants(ctx: MutationCtx, memberId: Id<'members'>) {
+  for (;;) {
+    const rows = await ctx.db.query('grants').withIndex('by_memberId_and_projectId', (q) => q.eq('memberId', memberId)).take(200);
+    if (!rows.length) return;
+    for (const g of rows) await ctx.db.delete('grants', g._id);
+  }
+}
