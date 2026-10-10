@@ -1,8 +1,8 @@
 import type { MutationCtx, QueryCtx } from '../_generated/server';
 import type { Doc, Id } from '../_generated/dataModel';
 import { access, fail } from './access';
-import { refreshComputed } from './databaseComputed';
-import { validateProperties } from './databaseValues';
+import { computedRelations, refreshComputed, syncStoredComputed, validateComputed } from './databaseComputed';
+import { cleanConfig, validateProperties } from './databaseValues';
 import { databaseRowsFor } from '../../server/engine/runtime';
 import type { DatabaseRow, Property, Values } from '../../shared/databases';
 
@@ -296,11 +296,28 @@ export async function removeRelations(
     const target = targetId && (await ctx.db.get('databases', targetId));
     if (paired && target) {
       if (target._id === database._id) properties = properties.filter((p) => p.id !== paired);
-      else
-        await ctx.db.patch('databases', target._id, { properties: target.properties.filter((p) => p.id !== paired) });
+      else await removePairedProperty(ctx, me, target, paired);
     }
   }
   return properties;
+}
+
+/**
+ * Removes the reciprocal property from the other database in the same transaction as the deletion.
+ * Its views lose the property, as they do when the owner deletes a property directly. A formula or
+ * rollup that still reads it rejects the whole deletion, so no database is left unable to open.
+ */
+async function removePairedProperty(ctx: MutationCtx, me: Doc<'members'>, target: Doc<'databases'>, paired: string) {
+  const properties = target.properties.filter((p) => p.id !== paired);
+  await validateComputed(ctx, me, { ...target, properties });
+  const views = await ctx.db
+    .query('databaseViews')
+    .withIndex('by_databaseId', (q) => q.eq('databaseId', target._id))
+    .take(50);
+  for (const view of views)
+    await ctx.db.patch('databaseViews', view._id, { config: cleanConfig(properties, view.config) });
+  await ctx.db.patch('databases', target._id, { properties, computedRelations: computedRelations(properties) });
+  await syncStoredComputed(ctx, target._id);
 }
 
 export async function resolveRelationFilters(
@@ -315,12 +332,15 @@ export async function resolveRelationFilters(
     return { ...filter, filters };
   }
   const property = properties.find((p) => p.id === filter.propertyId);
-  if (
-    property?.type !== 'relation' ||
-    !['contains', 'not_contains'].includes(filter.op) ||
-    typeof filter.value !== 'string'
-  )
-    return filter;
-  const values = await resolveRelations(ctx, me, [property], { [property.id]: [filter.value] });
-  return { ...filter, value: (values[property.id] as string[])[0] };
+  if (property?.type !== 'relation') return filter;
+  // Titles resolve to row IDs with the same permission and ambiguity checks as relation writes.
+  if (['contains', 'not_contains'].includes(filter.op) && typeof filter.value === 'string') {
+    const values = await resolveRelations(ctx, me, [property], { [property.id]: [filter.value] });
+    return { ...filter, value: (values[property.id] as string[])[0] };
+  }
+  if (['equals', 'not_equals'].includes(filter.op) && Array.isArray(filter.value)) {
+    const values = await resolveRelations(ctx, me, [property], { [property.id]: filter.value });
+    return { ...filter, value: values[property.id] as string[] };
+  }
+  return filter;
 }

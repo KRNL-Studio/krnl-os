@@ -578,3 +578,74 @@ test('creation undo keeps page, hierarchy and incoming relation side effects', a
     ).total,
   ).toBe(1);
 });
+test('undoing an early edit conflicts with a later edit that returned the cell to the same value', async () => {
+  const { owner, databaseId } = await fixture();
+  const { ids } = await owner.mutation(api.databases.rowsAdd, { databaseId, rows: [{ title: 'Cell', amount: 0 }] });
+  const edit = (amount: number) =>
+    owner.mutation(api.databases.rowsUpdate, { databaseId, edits: [{ rowId: ids[0], values: { amount } }] });
+  const first = await edit(1);
+  await edit(2);
+  await edit(1);
+  const undone = await owner.mutation(api.databases.undo, { databaseId, batchId: first.batchId, undoId: 'undo-aba' });
+  expect(undone).toMatchObject({ conflicts: 1, restored: 0 });
+  expect((await owner.query(api.databases.row, { databaseId, rowId: ids[0] }))!.values.amount).toBe(1);
+});
+test('an undone later edit does not block undoing the earlier one', async () => {
+  const { owner, databaseId } = await fixture();
+  const { ids } = await owner.mutation(api.databases.rowsAdd, { databaseId, rows: [{ title: 'Cell', amount: 0 }] });
+  const edit = (amount: number) =>
+    owner.mutation(api.databases.rowsUpdate, { databaseId, edits: [{ rowId: ids[0], values: { amount } }] });
+  const first = await edit(1);
+  const second = await edit(2);
+  await owner.mutation(api.databases.undo, { databaseId, batchId: second.batchId, undoId: 'undo-second' });
+  const undone = await owner.mutation(api.databases.undo, { databaseId, batchId: first.batchId, undoId: 'undo-first' });
+  expect(undone).toMatchObject({ conflicts: 0, restored: 1 });
+  expect((await owner.query(api.databases.row, { databaseId, rowId: ids[0] }))!.values.amount).toBe(0);
+});
+test('undoing a row import leaves rows that gained a comment, a page edit or nothing else alone', async () => {
+  const { owner, databaseId } = await fixture();
+  const commented = await owner.mutation(api.databases.rowsAdd, { databaseId, rows: [{ title: 'Commented' }] });
+  await owner.mutation(api.databasePages.comment, { databaseId, rowId: commented.ids[0], body: 'Follow up' });
+  const undoneComment = await owner.mutation(api.databases.undo, {
+    databaseId,
+    batchId: commented.batchId,
+    undoId: 'undo-commented',
+  });
+  expect(undoneComment).toMatchObject({ conflicts: 1, restored: 0 });
+  const edited = await owner.mutation(api.databases.rowsAdd, { databaseId, rows: [{ title: 'Edited page' }] });
+  const pageId = await owner.mutation(api.databases.ensurePage, { databaseId, rowId: edited.ids[0] });
+  const { revision } = (await owner.query(api.docs.get, { docId: pageId }))!.doc as { revision: number };
+  await owner.action(api.docs.write, { docId: pageId, markdown: 'Written after import', expectedRevision: revision });
+  const undoneEdit = await owner.mutation(api.databases.undo, {
+    databaseId,
+    batchId: edited.batchId,
+    undoId: 'undo-edited',
+  });
+  expect(undoneEdit).toMatchObject({ conflicts: 1, restored: 0 });
+  const plain = await owner.mutation(api.databases.rowsAdd, { databaseId, rows: [{ title: 'Plain page' }] });
+  await owner.mutation(api.databases.ensurePage, { databaseId, rowId: plain.ids[0] });
+  const undonePlain = await owner.mutation(api.databases.undo, {
+    databaseId,
+    batchId: plain.batchId,
+    undoId: 'undo-plain',
+  });
+  expect(undonePlain).toMatchObject({ conflicts: 0, restored: 1 });
+});
+test('converting text to a person clears values that are not workspace members', async () => {
+  const { owner, databaseId } = await fixture();
+  await owner.mutation(api.databases.properties, {
+    databaseId,
+    properties: [...properties, { id: 'owner', name: 'Owner', type: 'text' }],
+  });
+  const { ids } = await owner.mutation(api.databases.rowsAdd, {
+    databaseId,
+    rows: [{ title: 'Assigned', owner: 'not-a-member' }],
+  });
+  const converted = await owner.mutation(api.databases.convertProperty, {
+    databaseId,
+    property: { id: 'owner', name: 'Owner', type: 'person' },
+    batchId: 'convert-owner',
+  });
+  expect(converted).toMatchObject({ cursor: null, cleared: 1 });
+  expect((await owner.query(api.databases.row, { databaseId, rowId: ids[0] }))!.values.owner).toBeNull();
+});

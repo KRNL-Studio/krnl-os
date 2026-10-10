@@ -349,3 +349,37 @@ test('agent template creation uses defaults, explicit overrides and the same ACL
   for (const name of ['atlas_db_templates', 'atlas_db_forms'])
     expect(createTools().find((t) => t.name === name)!.readOnly).toBe(true);
 });
+test('a large filtered update confirms when the rows are unchanged, even with a read-time formula', async () => {
+  const { database, call } = await fixture();
+  await call('db_rows_add', {
+    database,
+    rows: Array.from({ length: 60 }, (_, i) => ({ Name: `Lead ${i}`, Amount: i })),
+  });
+  await call('db_property_add', {
+    database,
+    property: {
+      id: 'double',
+      name: 'Double',
+      type: 'formula',
+      settings: { formula: { expression: 'prop("Amount") * 2', resultType: 'number' } },
+    },
+  });
+  const update = { database, filters: { property: 'Amount', op: 'gte', value: 0 }, values: { Status: 'Done' } };
+  const preview = await call('db_rows_update', update);
+  expect(preview).toMatchObject({ dryRun: true, count: 60 });
+  const applied = await call('db_rows_update', { ...update, confirmation: preview.confirmation });
+  expect(applied.updated).toBe(60);
+});
+test('a filtered bulk update over several pages cannot change its own sort property', async () => {
+  const { database, call } = await fixture();
+  await call('db_rows_add', {
+    database,
+    rows: Array.from({ length: 500 }, (_, i) => ({ Name: `Lead ${i + 1}`, Amount: i + 1 })),
+  });
+  await call('db_rows_add', { database, rows: [{ Name: 'Lead 501', Amount: 501 }] });
+  const sorted = { database, filters: { property: 'Amount', op: 'gte', value: 0 }, sorts: [{ property: 'Amount', direction: 'asc' }] };
+  await expect(call('db_rows_update', { ...sorted, values: { Amount: 1000 } })).rejects.toThrow(/sort of more rows/);
+  const byStatus = await call('db_rows_update', { ...sorted, values: { Status: 'Done' } });
+  expect(byStatus.totalMatched).toBe(501);
+  expect(byStatus.cursor).not.toBeNull();
+});

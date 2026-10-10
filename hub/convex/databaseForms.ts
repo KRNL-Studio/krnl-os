@@ -216,21 +216,22 @@ export const publicForm = internalQuery({
 });
 export const attempt = internalMutation({
   args: { token: v.string(), ipHash: v.string() },
-  returns: v.boolean(),
+  returns: v.union(v.literal('ok'), v.literal('limited'), v.literal('unavailable')),
   handler: async (ctx, a) => {
     const current = await active(ctx, a.token);
-    if (!current) return false;
+    if (!current) return 'unavailable' as const;
     const ip = await formLimiter.limit(ctx, 'formIP', { key: a.ipHash });
     const form = await formLimiter.limit(ctx, 'formTotal', { key: current.form._id });
-    return ip.ok && form.ok;
+    return ip.ok && form.ok ? ('ok' as const) : ('limited' as const);
   },
 });
 export const submit = internalMutation({
   args: { token: v.string(), values: v.any() },
   returns: v.any(),
   handler: async (ctx, a) => {
+    // A form disabled or unpublished since the page loaded must not report a saved response.
     const current = await active(ctx, a.token);
-    if (!current) return null;
+    if (!current) fail('not_found', 'This form is no longer available');
     const { form, database, publisher } = current;
     if (!a.values || typeof a.values !== 'object' || Array.isArray(a.values) || Object.keys(a.values).length > 100)
       fail('bad_request', 'Invalid submission');
