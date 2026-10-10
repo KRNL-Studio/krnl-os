@@ -45,23 +45,27 @@ export const runnerWatch = query({
 });
 
 /** What runnerWatch returns, exported so tests can measure it. */
-export async function runnerWork(ctx: QueryCtx, key: Doc<'apiKeys'>, me: Doc<'members'>, device: string) {
+export async function runnerWork(ctx: QueryCtx, key: Doc<'apiKeys'>, me: Doc<'members'>, _device: string) {
     const agents = (await ctx.db.query('members').withIndex('by_agentKeyId', (q) => q.eq('agent.keyId', key._id)).take(200)).filter((m) => !m.removed && m.workspaceId === me.workspaceId);
+    // Expired runs are not offered: they can no longer start (agentApi run_claim), and they must not fill the window.
+    const now = Date.now();
     const queued = [];
     for (const agent of agents) {
-      for (const r of await ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', agent._id).eq('status', 'queued')).take(20)) {
-        queued.push({ id: r._id, expiresAt: r.expiresAt });
-      }
+      const rows = await ctx.db
+        .query('runs')
+        .withIndex('by_agentId_and_status', (q) => q.eq('agentId', agent._id).eq('status', 'queued'))
+        .filter((q) => q.gt(q.field('expiresAt'), now))
+        .take(20);
+      for (const r of rows) queued.push({ id: r._id, expiresAt: r.expiresAt });
     }
+    // This key's cancelled runs that have not ended, filtered before the limit (see runner_poll).
     const cancelled = (
       await ctx.db
         .query('runs')
-        .withIndex('by_workspaceId_and_status_and_device', (q) => q.eq('workspaceId', me.workspaceId).eq('status', 'cancelled').eq('device', device.slice(0, 60)))
-        .order('desc')
+        .withIndex('by_deviceKeyId_and_status', (q) => q.eq('deviceKeyId', key._id).eq('status', 'cancelled'))
+        .filter((q) => q.eq(q.field('endedAt'), undefined))
         .take(50)
-    )
-      .filter((r) => !r.endedAt)
-      .map((r) => r._id);
+    ).map((r) => r._id);
     // An Update press is on the key, which liveAgent has read already: no extra read, and nothing
     // that changes on every heartbeat, so an idle device's subscription stays quiet.
     return { queued, cancelled, update: key.updateRequestedAt ?? null };

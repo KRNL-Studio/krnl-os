@@ -1,7 +1,9 @@
-import { expect, test } from 'vitest';
+import { afterEach, expect, test, vi } from 'vitest';
 import { api, internal } from './_generated/api';
 import { sha256 } from './keys';
 import { setup, signIn } from '../tests/setup';
+
+afterEach(() => vi.restoreAllMocks());
 
 async function paired() {
   const t = setup();
@@ -83,6 +85,25 @@ test('a run whose issue was deleted still ends and is released (AG-10)', async (
   await owner.mutation(api.issues.remove, { issueId });
   await expect(as('claude-code@macbook', 'run_update', { id: runId, status: 'done', exit: 0 })).resolves.toMatchObject({ status: 'done' });
   expect(await t.run((ctx) => ctx.db.get('runs', runId))).toMatchObject({ status: 'done', releasedAt: expect.any(Number) });
+});
+
+test('expired queued runs neither block newer work nor can be claimed (SEC-14, AG-7)', async () => {
+  const { t, owner, workspaceId, as } = await paired();
+  await as('claude-code@macbook', 'checkin', {});
+  const host = (await owner.query(api.members.list, { workspaceId })).find((m) => m.member.name === 'claude-code@macbook')!.member._id;
+  const start = Date.now();
+  const spy = vi.spyOn(Date, 'now').mockReturnValue(start);
+  const stale: string[] = [];
+  for (let i = 0; i < 20; i++) stale.push(await owner.action(api.runs.start, { agentId: host, prompt: `Old ${i}` }));
+  // The device is offline for more than a day: all twenty expire, and a fresh run is queued.
+  spy.mockReturnValue(start + 25 * 60 * 60_000);
+  const fresh = await owner.action(api.runs.start, { agentId: host, prompt: 'Fresh' });
+  const poll = (await as('claude-code@macbook', 'runner_poll', { device: 'macbook', agents: ['claude-code@macbook'] })) as { runs: { id: string }[] };
+  expect(poll.runs.map((r) => r.id)).toEqual([fresh]);
+  // A claim by saved id does not start an expired run.
+  expect(await as('claude-code@macbook', 'run_claim', { id: stale[0], device: 'macbook', runner: 'r1' })).toMatchObject({ won: false, status: 'failed' });
+  expect(await t.run((ctx) => ctx.db.get('runs', stale[0]))).toMatchObject({ status: 'failed' });
+  expect(await as('claude-code@macbook', 'run_claim', { id: fresh, device: 'macbook', runner: 'r1' })).toMatchObject({ won: true });
 });
 
 test('a cancellation still reaches the runner after many newer cancelled runs have ended (AG-11)', async () => {

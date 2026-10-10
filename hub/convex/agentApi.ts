@@ -575,6 +575,13 @@ async function waitFor(ctx: Ctx, run: Doc<'runs'>, why: string) {
   if (run.waiting !== why) await ctx.db.patch('runs', run._id, { waiting: why });
 }
 
+const EXPIRED = 'Not started: it waited in the queue past its time.';
+
+/** A queued run that waited past its expiry: it ends here, unstarted, and can no longer be claimed. */
+async function expireRun(ctx: Ctx, run: Doc<'runs'>) {
+  await ctx.db.patch('runs', run._id, { status: 'failed', endedAt: Date.now(), tail: EXPIRED });
+}
+
 async function withhold(ctx: Ctx, run: Doc<'runs'>, agent: Doc<'members'>) {
   await ctx.db.patch('runs', run._id, { status: 'failed', endedAt: Date.now(), tail: WITHHELD });
   await notify(ctx, run.requestedBy, { workspaceId: run.workspaceId, kind: 'run', actorId: agent._id, title: `${agent.name} did not start`, preview: WITHHELD, runId: run._id });
@@ -1344,27 +1351,31 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
         const busy = await ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', agent._id).eq('status', 'running')).take(10);
         const s = await ctx.db.query('agentStatus').withIndex('by_memberId', (q) => q.eq('memberId', agent._id)).unique();
         await setStatus(ctx, agent, { device, runner: true, doing: busy.length ? s?.doing ?? 'running' : 'idle', kit, platform });
-        const queued = await ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', agent._id).eq('status', 'queued')).take(20);
+        // Expired queued runs are retired a batch at a time, and never offered: the read skips them, so they
+        // cannot fill the window that a fresh run has to fit in.
+        const now = Date.now();
+        for (const r of await ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', agent._id).eq('status', 'queued')).filter((q) => q.lte(q.field('expiresAt'), now)).take(20)) {
+          await expireRun(ctx, r);
+        }
+        const queued = await ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', agent._id).eq('status', 'queued')).filter((q) => q.gt(q.field('expiresAt'), now)).take(20);
         for (const r of queued) {
-          if (r.expiresAt > Date.now()) {
-            // Read once per poll (and only when something is queued), however many runs are checked.
-            const folders = await foldersOf(ctx, me.workspaceId);
-            if (!(await stillVisible(ctx, r, agent, folders))) {
-              await withhold(ctx, r, agent);
-              continue;
-            }
-            if (await refuseMovedRun(ctx, key, r)) continue;
-            if (!sealed && foreignRun(r, key)) {
-              await waitFor(ctx, r, OLD_KIT);
-              continue;
-            }
-            if (!(await fitsDevice(ctx, key, folders, r))) {
-              await waitFor(ctx, r, SHARED);
-              continue;
-            }
-            if (r.waiting) await ctx.db.patch('runs', r._id, { waiting: undefined });
-            out.push({ id: r._id, agent: agent.name, via: host.name, prompt: r.prompt, cwd: r.cwd, project: r.projectId ? (await ctx.db.get('projects', r.projectId))?.name : undefined, issue: r.issueId, ...(r.resume ? { resume: r.resume } : {}) });
+          // Read once per poll (and only when something is queued), however many runs are checked.
+          const folders = await foldersOf(ctx, me.workspaceId);
+          if (!(await stillVisible(ctx, r, agent, folders))) {
+            await withhold(ctx, r, agent);
+            continue;
           }
+          if (await refuseMovedRun(ctx, key, r)) continue;
+          if (!sealed && foreignRun(r, key)) {
+            await waitFor(ctx, r, OLD_KIT);
+            continue;
+          }
+          if (!(await fitsDevice(ctx, key, folders, r))) {
+            await waitFor(ctx, r, SHARED);
+            continue;
+          }
+          if (r.waiting) await ctx.db.patch('runs', r._id, { waiting: undefined });
+          out.push({ id: r._id, agent: agent.name, via: host.name, prompt: r.prompt, cwd: r.cwd, project: r.projectId ? (await ctx.db.get('projects', r.projectId))?.name : undefined, issue: r.issueId, ...(r.resume ? { resume: r.resume } : {}) });
         }
       }
     }
@@ -1388,6 +1399,11 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const agent = await ctx.db.get('members', run.agentId);
     if (agent?.agent?.keyId !== me.agent?.keyId) fail('not_found', 'No such run');
     if (run.status !== 'queued') return { won: false, status: run.status };
+    // Checked here as well as in the poll and the watcher: a run whose time is up never starts.
+    if (run.expiresAt <= Date.now()) {
+      await expireRun(ctx, run);
+      return { won: false, status: 'failed' };
+    }
     const folders = await foldersOf(ctx, run.workspaceId);
     if (!(await stillVisible(ctx, run, agent!, folders))) {
       await withhold(ctx, run, agent!);
