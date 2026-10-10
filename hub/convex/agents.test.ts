@@ -107,6 +107,24 @@ test('catching up on the feed never skips messages across channels (AG-12)', asy
   expect(seen).toEqual([...Array.from({ length: 60 }, (_, i) => `A${i + 1}`), 'B1']);
 });
 
+test('a run that posted nothing is reported even when another run of its agent spoke meanwhile (AG-15)', async () => {
+  const { t, owner, workspaceId, as } = await paired();
+  await as('claude-code@macbook', 'checkin', {});
+  const host = (await owner.query(api.members.list, { workspaceId })).find((m) => m.member.name === 'claude-code@macbook')!.member._id;
+  const scout = await owner.mutation(api.agents.createAgent, { workspaceId, name: 'Scout', hostId: host });
+  const quiet = await owner.action(api.runs.start, { agentId: scout, prompt: 'Quiet run' });
+  const claimed = (await as('claude-code@macbook', 'run_claim', { id: quiet, device: 'macbook', runner: 'r1' })) as { token: string };
+  const busy = await owner.action(api.runs.start, { agentId: scout, prompt: 'Chatty run' });
+  const busyToken = ((await as('claude-code@macbook', 'run_claim', { id: busy, device: 'macbook', runner: 'r2' })) as { token: string }).token;
+  // The other run, with its own token, posts in the same channel while the quiet one is still going.
+  await t.mutation(internal.agentApi.call, { tokenHash: await sha256(busyToken), agent: 'Scout', action: 'post', args: { text: 'Mine', kind: 'result' } });
+  await as('claude-code@macbook', 'run_update', { id: quiet, status: 'done', exit: 0 });
+  const general = (await t.run((ctx) => ctx.db.query('channels').withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', workspaceId).eq('projectId', undefined)).first()))!._id;
+  const reports = await t.run((ctx) => ctx.db.query('messages').withIndex('by_channelId', (q) => q.eq('channelId', general)).take(50));
+  expect(reports.find((m) => m.runId === quiet && m.body.includes('posted nothing'))).toBeTruthy();
+  expect(claimed.token).toBeTruthy();
+});
+
 test('asking for one agent finds its finished run past other agents newer runs (AG-19)', async () => {
   const { owner, workspaceId, as } = await paired();
   await as('claude-code@macbook', 'checkin', {});

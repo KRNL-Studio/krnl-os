@@ -337,7 +337,7 @@ export async function finish(ctx: MutationCtx, run: Doc<'runs'>, status: Doc<'ru
   let reported = status === 'cancelled';
   if (channel && atLeast((await permsAt(ctx, agent, channel)).chat, 'comment')) {
     reported = true;
-    const spoke = await agentSpokeSince(ctx, channel._id, agent._id, run.startedAt ?? run._creationTime);
+    const spoke = await agentSpokeSince(ctx, channel._id, run);
     if (!spoke) {
       await post(ctx, agent, {
         channelId: channel._id,
@@ -368,13 +368,24 @@ export async function defaultChannel(ctx: MutationCtx, workspaceId: Id<'workspac
   return (rows.find((c) => c.name === 'general') ?? rows[0])?._id;
 }
 
-async function agentSpokeSince(ctx: MutationCtx, channelId: Id<'channels'>, agentId: Id<'members'>, since: number) {
+/** Whether this run's agent posted in the channel while this run was going. A post made with this run's token
+ *  is this run's own. Older posts carry no run: they count only in the run's own thread, when it has one. */
+async function agentSpokeSince(ctx: MutationCtx, channelId: Id<'channels'>, run: Doc<'runs'>) {
+  const since = run.startedAt ?? run._creationTime;
   const recent = await ctx.db
     .query('messages')
     .withIndex('by_channelId_and_parentId', (q) => q.eq('channelId', channelId))
     .order('desc')
     .take(100);
-  return recent.some((m) => m.authorId === agentId && m._creationTime >= since && (m.kind === 'result' || m.kind === 'question' || m.kind === 'note'));
+  const ownScope = (m: Doc<'messages'>) =>
+    m.runId ? m.runId === run._id : !run.threadId || m._id === run.threadId || m.parentId === run.threadId;
+  return recent.some(
+    (m) =>
+      m.authorId === run.agentId &&
+      m._creationTime >= since &&
+      (m.kind === 'result' || m.kind === 'question' || m.kind === 'note') &&
+      ownScope(m),
+  );
 }
 
 export { runStatus };

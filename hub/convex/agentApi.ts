@@ -107,6 +107,9 @@ export async function readAgentMember(ctx: QueryCtx, tokenHash: string, name: st
   return caller.me;
 }
 
+/** Where handleCall passes the run whose token made the call, under a key no client argument can set. */
+const VERIFIED_RUN = '__verifiedRun';
+
 const RUNNER_ACTIONS = new Set(['runner_poll', 'run_claim', 'run_update']);
 const HISTORY_ACTIONS = new Set(['history_search', 'history_session']);
 
@@ -837,7 +840,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     }
     const kindIn = str(a, 'kind', 20);
     const kind = kindIn === 'result' || kindIn === 'question' || kindIn === 'status' ? kindIn : 'note';
-    const id = await post(ctx, me, { channelId, body, parentId, kind, needsReply: a.needs_reply === true || kind === 'question', issueId: issue?._id });
+    const id = await post(ctx, me, { channelId, body, parentId, kind, needsReply: a.needs_reply === true || kind === 'question', issueId: issue?._id, runId: a[VERIFIED_RUN] as Id<'runs'> | undefined });
     return { id, thread: parentId ?? id };
   },
 
@@ -1533,7 +1536,9 @@ export async function handleCall(ctx: Ctx, { tokenHash, agent, action, args }: C
   const { caller, me } = await agentFor(ctx, tokenHash, agent);
   await refuse(ctx, caller, action);
   if (action !== 'runner_poll' && action !== 'checkin') await setStatus(ctx, me, {});
-  return await fn(ctx, me, (args ?? {}) as Args);
+  // The run a run's own token speaks for, set from the verified token (never from the arguments): what it
+  // posts is recorded against that run.
+  return await fn(ctx, me, { ...((args ?? {}) as Args), [VERIFIED_RUN]: caller.run?._id });
 }
 
 /** Actions that only read. They run as a query: no writes, no write conflicts, and nothing
