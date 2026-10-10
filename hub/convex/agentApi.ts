@@ -869,7 +869,9 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     out.sort((x, y) => x._creationTime - y._creationTime);
     const look = lookups(ctx);
     const max = Number(a.max_text) > 0 ? Math.min(20000, Number(a.max_text)) : undefined;
-    return Promise.all(out.slice(-limit).map((m) => messageOut(ctx, m, look, max)));
+    // Catching up reads the earliest messages after `since`, so the next read can start from the last one
+    // returned without skipping any; the latest few are read when there is no `since`.
+    return Promise.all((since ? out.slice(0, limit) : out.slice(-limit)).map((m) => messageOut(ctx, m, look, max)));
   },
 
   async thread(ctx, me, a) {

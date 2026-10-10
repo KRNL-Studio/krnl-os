@@ -87,6 +87,26 @@ test('a run whose issue was deleted still ends and is released (AG-10)', async (
   expect(await t.run((ctx) => ctx.db.get('runs', runId))).toMatchObject({ status: 'done', releasedAt: expect.any(Number) });
 });
 
+test('catching up on the feed never skips messages across channels (AG-12)', async () => {
+  const { t, owner, workspaceId, as } = await paired();
+  await as('claude-code@macbook', 'checkin', {});
+  const projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'Site' });
+  const a = (await t.run((ctx) => ctx.db.query('channels').withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', workspaceId).eq('projectId', undefined)).first()))!._id;
+  const b = (await t.run((ctx) => ctx.db.query('channels').withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', workspaceId).eq('projectId', projectId)).first()))!._id;
+  for (let i = 1; i <= 60; i++) await owner.mutation(api.messages.send, { channelId: a, body: `A${i}` });
+  await owner.mutation(api.messages.send, { channelId: b, body: 'B1' });
+  // Catch up from before everything, 50 at a time: every message comes back, in order, once.
+  const seen: string[] = [];
+  let since = 1;
+  for (let round = 0; round < 3; round++) {
+    const batch = (await as('claude-code@macbook', 'messages', { since: String(since), limit: 50 })) as { text: string; at: string }[];
+    if (!batch.length) break;
+    seen.push(...batch.map((m) => m.text));
+    since = new Date(batch[batch.length - 1].at).getTime();
+  }
+  expect(seen).toEqual([...Array.from({ length: 60 }, (_, i) => `A${i + 1}`), 'B1']);
+});
+
 test('asking for one agent finds its finished run past other agents newer runs (AG-19)', async () => {
   const { owner, workspaceId, as } = await paired();
   await as('claude-code@macbook', 'checkin', {});
