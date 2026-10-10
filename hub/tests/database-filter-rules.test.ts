@@ -1,0 +1,63 @@
+import { describe, expect, test } from 'vitest';
+import { completeCondition, sanitizeFilter, valueFromText } from '../src/databases/filterRules';
+import { optionTone } from '../src/databases/optionTone';
+import type { Filter, Property } from '../shared/databases';
+
+const status: Property = {
+  id: 'status',
+  name: 'Status',
+  type: 'status',
+  settings: { options: [{ id: 'todo', name: 'To do', color: '#8a8496' }] },
+};
+const due: Property = { id: 'due', name: 'Due', type: 'date' };
+const count: Property = { id: 'count', name: 'Count', type: 'number' };
+const title: Property = { id: 'title', name: 'Name', type: 'title' };
+const properties = [status, due, count, title];
+
+describe('filter conditions', () => {
+  test('a condition with no value is incomplete until its value is typed', () => {
+    expect(completeCondition({ propertyId: 'status', op: 'equals', value: '' }, status)).toBe(false);
+    expect(completeCondition({ propertyId: 'status', op: 'equals', value: 'todo' }, status)).toBe(true);
+    expect(completeCondition({ propertyId: 'due', op: 'equals', value: '' }, due)).toBe(false);
+    expect(completeCondition({ propertyId: 'due', op: 'equals', value: { start: '2026-10-10' } }, due)).toBe(true);
+    expect(completeCondition({ propertyId: 'count', op: 'gt', value: Number.NaN }, count)).toBe(false);
+    expect(completeCondition({ propertyId: 'title', op: 'not_empty' }, title)).toBe(true);
+  });
+
+  test('sanitizing drops incomplete conditions from a saved view and keeps the valid ones', () => {
+    const saved: Filter = {
+      op: 'and',
+      filters: [
+        { propertyId: 'due', op: 'equals', value: '' },
+        { op: 'or', filters: [{ propertyId: 'status', op: 'equals', value: '' }] },
+        { propertyId: 'status', op: 'equals', value: 'todo' },
+      ],
+    };
+    expect(sanitizeFilter(saved, properties)).toEqual({
+      op: 'and',
+      filters: [{ propertyId: 'status', op: 'equals', value: 'todo' }],
+    });
+    expect(
+      sanitizeFilter({ op: 'and', filters: [{ propertyId: 'due', op: 'equals', value: '' }] }, properties),
+    ).toBeUndefined();
+  });
+
+  test('typed text becomes a value only when it is valid for the property', () => {
+    expect(valueFromText('2026-10-10', due, 'equals')).toEqual({ start: '2026-10-10' });
+    expect(valueFromText('10/10', due, 'equals')).toBeUndefined();
+    expect(valueFromText('12', count, 'gt')).toBe(12);
+    expect(valueFromText('', count, 'gt')).toBeUndefined();
+    expect(valueFromText('  ', title, 'contains')).toBeUndefined();
+  });
+});
+
+describe('option colours', () => {
+  test('a hex colour maps to the nearest Badge tone, and anything else is neutral', () => {
+    expect(optionTone('#3b82f6')).toBe('info');
+    expect(optionTone('#ef4444')).toBe('blocked');
+    expect(optionTone('#22c55e')).toBe('done');
+    expect(optionTone('#eab308')).toBe('progress');
+    expect(optionTone('blue')).toBe('neutral');
+    expect(optionTone(undefined)).toBe('neutral');
+  });
+});

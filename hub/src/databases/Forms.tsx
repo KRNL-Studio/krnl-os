@@ -10,6 +10,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
 import { Cell } from './Cell';
+import { ConfirmDialog } from './Confirm';
 import { errorText } from '@/lib/errors';
 
 const publicTypes = [
@@ -100,6 +101,7 @@ function FormBuilder({
   const save = useMutation(api.databaseForms.save);
   const publish = useMutation(api.databaseForms.publish);
   const remove = useMutation(api.databaseForms.remove);
+  const [confirm, setConfirm] = useState<'regenerate' | 'delete' | null>(null);
   const members = useQuery(api.members.list, { workspaceId: database.workspaceId });
   const run = async (fn: () => Promise<unknown>) => {
     setBusy(true);
@@ -257,29 +259,10 @@ function FormBuilder({
             >
               {form.enabled ? 'Turn link off' : 'Turn public link on'}
             </Button>
-            <Button
-              disabled={busy}
-              size="sm"
-              variant="ghost"
-              onClick={() =>
-                void run(() =>
-                  publish({ databaseId: database._id, formId: form._id, enabled: form.enabled, regenerate: true }),
-                )
-              }
-            >
+            <Button disabled={busy} size="sm" variant="ghost" onClick={() => setConfirm('regenerate')}>
               Regenerate link
             </Button>
-            <Button
-              disabled={busy}
-              size="sm"
-              variant="ghost"
-              onClick={() =>
-                void run(async () => {
-                  await remove({ databaseId: database._id, formId: form._id });
-                  saved('new');
-                })
-              }
-            >
+            <Button disabled={busy} size="sm" variant="ghost" onClick={() => setConfirm('delete')}>
               Delete form
             </Button>
           </div>
@@ -293,6 +276,31 @@ function FormBuilder({
           )}
         </div>
       )}
+      <ConfirmDialog
+        open={confirm === 'regenerate'}
+        onOpenChange={(open) => !open && setConfirm(null)}
+        title="Regenerate the public link?"
+        description="The current link stops working right away. Anyone who has it will need the new one."
+        confirmLabel="Regenerate link"
+        destructive
+        onConfirm={() =>
+          run(() => publish({ databaseId: database._id, formId: form!._id, enabled: form!.enabled, regenerate: true }))
+        }
+      />
+      <ConfirmDialog
+        open={confirm === 'delete'}
+        onOpenChange={(open) => !open && setConfirm(null)}
+        title="Delete this form?"
+        description="The public link stops working and the form's responses are no longer collected here. Rows already added stay in the database."
+        confirmLabel="Delete form"
+        destructive
+        onConfirm={() =>
+          run(async () => {
+            await remove({ databaseId: database._id, formId: form!._id });
+            saved('new');
+          })
+        }
+      />
     </div>
   );
 }

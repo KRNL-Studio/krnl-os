@@ -28,6 +28,9 @@ import { nestedRows } from '../../shared/databaseHierarchy';
 import { SubitemToggle, RowMenu } from './Subitems';
 import { useRows } from './useRows';
 import { Button } from '@/components/ui/button';
+import { Badge, type BadgeTone } from '@/components/ui/badge';
+import { useIsMobile } from '@/hooks/use-mobile';
+import { optionTone } from './optionTone';
 import { boardMove, calendarDays, onDay, reschedule } from '../../shared/databaseViews';
 import {
   displayValue,
@@ -304,6 +307,7 @@ function BoardColumn({
   lane,
   rows,
   label,
+  tone,
   count,
 }: {
   props: ViewProps;
@@ -311,6 +315,7 @@ function BoardColumn({
   lane: CellValue;
   rows: DatabaseRow[];
   label: string;
+  tone: BadgeTone;
   count: number;
 }) {
   const [collapsed, setCollapsed] = useState(false);
@@ -327,14 +332,20 @@ function BoardColumn({
   return (
     <section
       ref={drop.setNodeRef}
-      className={`w-72 shrink-0 rounded-lg bg-muted/50 p-2 ${drop.isOver ? 'ring-2 ring-primary' : ''}`}
+      className={`db-board-column w-72 shrink-0 rounded-lg bg-muted/50 p-2 ${drop.isOver ? 'ring-2 ring-primary' : ''}`}
     >
       <button
         className="w-full text-left text-base font-medium px-2 py-2"
         aria-expanded={!collapsed}
         onClick={() => setCollapsed(!collapsed)}
       >
-        {collapsed ? '▸' : '▾'} {label} <span className="text-muted-foreground">{count}</span>
+        <span className="flex items-center gap-2">
+          <span aria-hidden className="text-muted-foreground">
+            {collapsed ? '▸' : '▾'}
+          </span>
+          <Badge tone={tone}>{label}</Badge>
+          <span className="text-muted-foreground tabular-nums">{count}</span>
+        </span>
       </button>
       {props.editable && props.add && (
         <Button
@@ -386,15 +397,24 @@ function Board(props: ViewProps) {
     useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates }),
   );
   const options = group?.type === 'person' ? props.members : (group?.settings?.options ?? []);
+  const key = (v: CellValue | undefined) => (Array.isArray(v) ? (v[0] ?? null) : (v ?? null));
+  // A row keeps the id of an option that was later removed. Its column still shows, so the row is never lost.
+  const known = new Set<CellValue>(options.map((o) => o.id));
+  const removed = [
+    ...new Set<CellValue>([
+      ...props.metadata.groups.map((g) => key(g.value)),
+      ...props.rows.map((r) => key(r.values[group?.id ?? ''])),
+    ]),
+  ].filter((v) => v != null && !known.has(v));
   const columns: { value: CellValue; name: string; count: number }[] = [
     ...options.map((o) => ({ value: o.id, name: o.name, count: 0 })),
+    ...removed.map((value) => ({ value, name: 'Removed option', count: 0 })),
     {
       value: null,
       name: group?.type === 'person' ? 'Unassigned' : `No ${group?.name.toLowerCase() ?? 'value'}`,
       count: 0,
     },
   ];
-  const key = (v: CellValue | undefined) => (Array.isArray(v) ? (v[0] ?? null) : (v ?? null));
   for (const c of columns)
     c.count = props.metadata.groups.filter((g) => key(g.value) === c.value).reduce((n, g) => n + g.count, 0);
   if (!(props.config.settings as { showEmptyGroups?: boolean } | undefined)?.showEmptyGroups) {
@@ -408,13 +428,17 @@ function Board(props: ViewProps) {
         ).values(),
       ]
     : [null];
+  const mobile = useIsMobile();
+  // On a phone one column fills most of the width and the stage picker jumps between columns.
+  const columnWidth = mobile ? Math.min(340, Math.round(window.innerWidth * 0.86)) : 300;
+  const [stage, setStage] = useState(0);
   // Atlas does not enable React Compiler; Virtual maintains its own measurements.
   // eslint-disable-next-line react-hooks/incompatible-library
   const virtual = useVirtualizer({
     horizontal: true,
     count: columns.length,
     getScrollElement: () => scroll.current,
-    estimateSize: () => 300,
+    estimateSize: () => columnWidth,
     overscan: 2,
   });
   if (!group || !['select', 'status', 'person'].includes(group.type))
@@ -450,7 +474,34 @@ function Board(props: ViewProps) {
       onDragCancel={() => setActive(undefined)}
       onDragEnd={move}
     >
-      <div ref={scroll} className="overflow-x-auto">
+      {mobile && columns.length > 1 && (
+        <label className="mb-3 flex items-center gap-2 text-sm">
+          Stage
+          <select
+            aria-label="Stage"
+            value={stage}
+            onChange={(e) => {
+              const index = Number(e.target.value);
+              setStage(index);
+              scroll.current?.scrollTo({ left: index * columnWidth, behavior: 'smooth' });
+            }}
+          >
+            {columns.map((c, i) => (
+              <option key={`${i}`} value={i}>
+                {c.name === 'Removed option' ? 'Removed option' : displayValue(c.value, group) || c.name} (
+                {props.metadata.groups.filter((g) => key(g.value) === c.value).reduce((n, g) => n + g.count, 0)})
+              </option>
+            ))}
+          </select>
+        </label>
+      )}
+      <div
+        ref={scroll}
+        className={`overflow-x-auto ${mobile ? 'db-board-swipe' : ''}`}
+        onScroll={(e) => {
+          if (mobile) setStage(Math.min(columns.length - 1, Math.round(e.currentTarget.scrollLeft / columnWidth)));
+        }}
+      >
         {lanes.map((lane) => (
           <div key={JSON.stringify(lane)} className="mb-5">
             {swimlane && <h3 className="text-base font-medium mb-2">{displayValue(lane, swimlane) || 'Empty'}</h3>}
@@ -461,13 +512,22 @@ function Board(props: ViewProps) {
                   (r) => key(r.values[group.id]) === c.value && (!swimlane || key(r.values[swimlane.id]) === lane),
                 );
                 return (
-                  <div key={JSON.stringify(c.value)} style={{ position: 'absolute', left: v.start }}>
+                  <div
+                    key={JSON.stringify(c.value)}
+                    className="db-board-column-wrap"
+                    style={{ position: 'absolute', left: v.start, width: columnWidth - 16 }}
+                  >
                     <BoardColumn
                       props={props}
                       rows={rows}
                       value={c.value}
                       lane={lane}
                       label={c.name}
+                      tone={
+                        group.type === 'person' || c.name === 'Removed option' || c.value == null
+                          ? 'neutral'
+                          : optionTone(group?.settings?.options?.find((o) => o.id === c.value)?.color)
+                      }
                       count={swimlane ? rows.length : c.count}
                     />
                   </div>

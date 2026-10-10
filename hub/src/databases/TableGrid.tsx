@@ -1,4 +1,3 @@
-import { presentValue } from './presentation';
 import { useEffect, useId, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import { getCoreRowModel, useReactTable } from '@tanstack/react-table';
@@ -8,16 +7,26 @@ import { nestedRows } from '../../shared/databaseHierarchy';
 import { useMutation } from 'convex/react';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
+import { Button } from '@/components/ui/button';
+import { Badge } from '@/components/ui/badge';
+import { useIsMobile } from '@/hooks/use-mobile';
 import { bounds, copyRange, pasteRange, type Coordinate } from './clipboard';
+import { optionTone } from './optionTone';
+import { presentValue } from './presentation';
 import {
-  displayValue,
   automatic,
+  displayValue,
   type DatabaseRow,
   type Property,
   type Values,
   type ViewConfig,
   type ViewResult,
 } from '../../shared/databases';
+
+const ROW_HEIGHT = 44;
+
+/** Rows hidden by a collapsed group or subtree; paste must not write into them. */
+export type HiddenRows = { groups: Set<string>; items: Set<string> };
 
 type Props = {
   databaseId?: Id<'databases'>;
@@ -32,11 +41,19 @@ type Props = {
   hasMore: boolean;
   loadMore: () => void;
   edit: (row: DatabaseRow, values: Values) => void;
-  paste: (rows: DatabaseRow[], start: number, values: Values[], excludedGroups: Set<string>) => void;
+  paste: (rows: DatabaseRow[], start: number, values: Values[], hidden: HiddenRows) => void;
   open: (row: DatabaseRow) => void;
   configure: (config: ViewConfig) => void;
   upload?: (row: DatabaseRow, property: Property, files: File[]) => void;
 };
+
+/** Selection is stored by row id, so an insert or reorder elsewhere moves it with its record. */
+function resolveCoordinate(c: Coordinate, rows: DatabaseRow[]): Coordinate {
+  const index = c.id ? rows.findIndex((r) => r._id === c.id) : -1;
+  const row = index >= 0 ? index : Math.max(0, Math.min(c.row, rows.length - 1));
+  return { row, column: c.column, id: rows[row]?._id };
+}
+
 export function TableGrid({
   databaseId,
   rows: inputRows,
@@ -55,6 +72,7 @@ export function TableGrid({
   configure,
   upload,
 }: Props) {
+  const mobile = useIsMobile();
   const [collapsedItems, setCollapsedItems] = useState<Set<string>>(new Set());
   const setParent = useMutation(api.databaseSubitems.setParent);
   const toggleItem = (id: string) =>
@@ -66,13 +84,13 @@ export function TableGrid({
     });
   const scroll = useRef<HTMLDivElement>(null);
   const cellPrefix = `dbcell-${useId()}`;
-  const [anchor, setAnchor] = useState<Coordinate>({ row: 0, column: 0 });
-  const [end, setEnd] = useState<Coordinate>(anchor);
+  const [anchorState, setAnchor] = useState<Coordinate>({ row: 0, column: 0 });
+  const [endState, setEnd] = useState<Coordinate>(anchorState);
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [resizeWidths, setResizeWidths] = useState<Record<string, number>>({});
   const previousOffset = useRef(offset);
   useLayoutEffect(() => {
-    if (scroll.current) scroll.current.scrollTop -= (offset - previousOffset.current) * 44;
+    if (scroll.current) scroll.current.scrollTop -= (offset - previousOffset.current) * ROW_HEIGHT;
     previousOffset.current = offset;
   }, [offset]);
   const rows = useMemo(
@@ -84,12 +102,14 @@ export function TableGrid({
         : nestedRows(inputRows, collapsedItems),
     [inputRows, config.groupBy, collapsed, collapsedItems],
   );
+  const anchor = useMemo(() => resolveCoordinate(anchorState, rows), [anchorState, rows]);
+  const end = useMemo(() => resolveCoordinate(endState, rows), [endState, rows]);
   const columns = useMemo(
     () =>
       properties.map((p) => ({
         id: p.id,
         accessorFn: (r: DatabaseRow) => r.values[p.id],
-        size: resizeWidths[p.id] ?? config.widths?.[p.id] ?? (p.type === 'title' ? 240 : 180),
+        size: resizeWidths[p.id] ?? config.widths?.[p.id] ?? (p.type === 'title' ? 320 : 180),
       })),
     [properties, config.widths, resizeWidths],
   );
@@ -101,7 +121,7 @@ export function TableGrid({
   const virtualRows = useVirtualizer({
     count: rowModel.length,
     getScrollElement: () => scroll.current,
-    estimateSize: () => 44,
+    estimateSize: () => ROW_HEIGHT,
     overscan: 2,
     useFlushSync: false,
   });
@@ -109,16 +129,25 @@ export function TableGrid({
     horizontal: true,
     count: allColumns.length,
     getScrollElement: () => scroll.current,
-    estimateSize: (i) => columns[i].size,
+    estimateSize: (i) => columns[i]?.size ?? 180,
     overscan: 2,
     useFlushSync: false,
   });
-  const range = useMemo(() => bounds(anchor, end), [anchor, end]);
   const gridWidths = useMemo(() => columns.map((c) => c.size), [columns]);
+  // Column sizes change while the grid is open (resize, saved widths); drop the cached measurements.
+  useLayoutEffect(() => {
+    virtualColumns.measure();
+  }, [gridWidths, virtualColumns]);
+  const range = useMemo(() => bounds(anchor, end), [anchor, end]);
   const rowItems = virtualRows.getVirtualItems();
   const last = rowItems[rowItems.length - 1]?.index ?? 0;
+  // Load the next page only when the visible rows overflow the viewport and the user is near the end.
+  // A collapsed group that hides every loaded row must not keep pulling pages.
   useEffect(() => {
-    if (hasMore && !loading && last >= rows.length - 40) loadMore();
+    const element = scroll.current;
+    if (!hasMore || loading || !element) return;
+    const overflows = rows.length * ROW_HEIGHT > element.clientHeight;
+    if (overflows && last >= rows.length - 40) loadMore();
   }, [hasMore, loading, last, rows.length, loadMore]);
   const frozen = config.frozen ?? 1;
   const visibleColumns = [
@@ -128,253 +157,407 @@ export function TableGrid({
     ]),
   ].sort((a, b) => a - b);
   const startOf = (index: number) => columns.slice(0, index).reduce((sum, c) => sum + c.size, 0);
+  const select = (next: Coordinate, extend = false) => {
+    const withId = { ...next, id: rows[next.row]?._id };
+    if (!extend) setAnchor(withId);
+    setEnd(withId);
+  };
   const focus = (next: Coordinate, extend = false) => {
     next.row = Math.max(0, Math.min(rows.length - 1, next.row));
     next.column = Math.max(0, Math.min(properties.length - 1, next.column));
-    if (!extend) setAnchor(next);
-    setEnd(next);
+    select(next, extend);
     virtualRows.scrollToIndex(next.row);
     virtualColumns.scrollToIndex(next.column);
   };
   const group = config.groupBy && properties.find((p) => p.id === config.groupBy);
+  const hidden: HiddenRows = { groups: collapsed, items: collapsedItems };
   const styles = (index: number) => ({
     width: columns[index].size,
     left: startOf(index),
     ...(index < frozen ? { position: 'sticky' as const, zIndex: 3 } : { position: 'absolute' as const }),
   });
-  return (
-    <div>
-      {group && (
-        <div className="mb-2 flex flex-wrap gap-2">
-          {metadata.groups.map((g) => {
-            const key = JSON.stringify(g.value);
-            return (
-              <button
-                key={key}
-                className="rounded border px-2 py-1 text-xs"
-                aria-expanded={!collapsed.has(key)}
-                onClick={() =>
-                  setCollapsed((current) => {
-                    const next = new Set(current);
-                    if (next.has(key)) next.delete(key);
-                    else next.add(key);
-                    return next;
-                  })
-                }
-              >
-                {collapsed.has(key) ? '▸' : '▾'} {displayValue(g.value, group) || 'Empty'}{' '}
-                <span className="text-muted-foreground">{g.count}</span>
-              </button>
-            );
-          })}
-        </div>
+  // Horizontal overflow gets a fade on the right edge; it disappears at the end of the scroll.
+  const [moreRight, setMoreRight] = useState(false);
+  useEffect(() => {
+    const element = scroll.current;
+    if (!element) return;
+    const update = () => setMoreRight(element.scrollLeft + element.clientWidth < element.scrollWidth - 4);
+    update();
+    element.addEventListener('scroll', update, { passive: true });
+    const observer = new ResizeObserver(update);
+    observer.observe(element);
+    return () => {
+      element.removeEventListener('scroll', update);
+      observer.disconnect();
+    };
+  }, [columns.length, mobile]);
+  const count = (
+    <span className="tabular-nums">
+      {metadata.total.toLocaleString('en-IN')} {metadata.total === 1 ? 'row' : 'rows'}
+      {hasMore && <span className="text-muted-foreground"> · {inputRows.length.toLocaleString('en-IN')} loaded</span>}
+    </span>
+  );
+  const footer = (
+    <div className="db-table-footer">
+      {count}
+      {hasMore && (
+        <Button variant="ghost" size="sm" disabled={loading} onClick={loadMore}>
+          {loading ? 'Loading…' : 'Load more'}
+        </Button>
       )}
-      <div
-        ref={scroll}
-        className="db-grid"
-        role="treegrid"
-        aria-label="Database table"
-        aria-rowcount={inputRows.some((r) => r.contextOnly) ? -1 : metadata.total + 1}
-        aria-colcount={properties.length}
-        aria-activedescendant={
-          rows[end.row] && rowItems.some((v) => v.index === end.row)
-            ? `${cellPrefix}-${rows[end.row]._id}-${properties[end.column]?.id}`
-            : undefined
-        }
-        tabIndex={0}
-        onKeyDown={(event) => {
-          if (event.target !== event.currentTarget) return;
-          const current = rows[end.row];
-          if (properties[end.column]?.type === 'title' && current) {
-            if (event.key === 'ArrowLeft' && current.hasChildren && !collapsedItems.has(current._id)) {
-              event.preventDefault();
-              toggleItem(current._id);
-              return;
-            }
-            if (event.key === 'ArrowRight' && current.hasChildren && collapsedItems.has(current._id)) {
-              event.preventDefault();
-              toggleItem(current._id);
-              return;
-            }
-            if ((event.key === 'F10' && event.shiftKey) || event.key === 'ContextMenu') {
-              event.preventDefault();
-              scroll.current?.querySelector<HTMLButtonElement>('[data-row-actions]')?.click();
-              requestAnimationFrame(() =>
-                document.querySelector<HTMLElement>('[data-slot="dropdown-menu-content"] [role="menuitem"]')?.focus(),
-              );
-              return;
-            }
-          }
-          if (
-            event.key === 'Tab' &&
-            !event.shiftKey &&
-            editable &&
-            databaseId &&
-            properties[end.column]?.type === 'title' &&
-            rows[end.row] &&
-            !rows[end.row].parentId &&
-            Date.now() - rows[end.row]._creationTime < 60000 &&
-            rows[end.row - 1]
-          ) {
-            event.preventDefault();
-            void setParent({
-              databaseId,
-              rowId: rows[end.row]._id as Id<'databaseRows'>,
-              parentId: rows[end.row - 1]._id as Id<'databaseRows'>,
-            }).catch((e) => toast.error((e as Error).message));
-            return;
-          }
-          const next = { ...end };
-          if (event.key === 'ArrowDown') next.row++;
-          else if (event.key === 'ArrowUp') next.row--;
-          else if (event.key === 'ArrowLeft') next.column--;
-          else if (event.key === 'ArrowRight' || event.key === 'Tab') {
-            next.column += event.shiftKey && event.key === 'Tab' ? -1 : 1;
-            if (event.key === 'Tab' && next.column >= properties.length) {
-              next.column = 0;
-              next.row++;
-            } else if (event.key === 'Tab' && next.column < 0) {
-              next.column = properties.length - 1;
-              next.row--;
-            }
-          } else if (event.key === 'Home') next.column = 0;
-          else if (event.key === 'End') next.column = properties.length - 1;
-          else if (event.key === 'Enter' && rows[end.row]) {
-            event.preventDefault();
-            if (properties[end.column].type === 'relation' && !event.ctrlKey && !event.metaKey) {
-              const cell = scroll.current?.querySelector<HTMLElement>(`[data-cell="${end.row}:${end.column}"]`);
-              const picker = cell?.querySelector<HTMLElement>('button[aria-label]');
-              if (picker) picker.click();
-              else cell?.querySelector<HTMLElement>('a')?.focus();
-            } else if (!editable || automatic(properties[end.column].type) || event.ctrlKey || event.metaKey)
-              open(rows[end.row]);
-            else
-              scroll.current
-                ?.querySelector<HTMLElement>(
-                  `[data-cell="${end.row}:${end.column}"] .db-cell-edit, [data-cell="${end.row}:${end.column}"] button[aria-label^="Edit "], [data-cell="${end.row}:${end.column}"] input[type="checkbox"]`,
-                )
-                ?.click();
-            return;
-          } else return;
-          event.preventDefault();
-          focus(next, event.shiftKey && event.key !== 'Tab');
-        }}
-        onCopy={(event) => {
-          if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) return;
-          event.preventDefault();
-          event.clipboardData.setData('text/plain', copyRange(rows, properties, anchor, end, members));
-        }}
-        onPaste={(event) => {
-          if (!editable || event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement)
-            return;
-          event.preventDefault();
-          try {
-            paste(
-              rows,
-              range.top,
-              pasteRange(event.clipboardData.getData('text/plain'), properties, range.left, members),
-              collapsed,
-            );
-          } catch (e) {
-            toast.error((e as Error).message);
-          }
-        }}
-      >
-        <div className="db-grid-header" role="row" style={{ width: virtualColumns.getTotalSize() }}>
-          {visibleColumns.map((i) => (
-            <div
-              role="columnheader"
-              data-header={properties[i].id}
-              className="db-column-header"
-              key={properties[i].id}
-              style={styles(i)}
-              draggable={editable}
-              onDragStart={(e) => e.dataTransfer.setData('text/atlas-property', properties[i].id)}
-              onDragOver={(e) => e.preventDefault()}
-              onDrop={(e) => {
-                e.preventDefault();
-                const id = e.dataTransfer.getData('text/atlas-property');
-                const ids = properties.map((p) => p.id).filter((p) => p !== id);
-                if (properties.some((p) => p.id === id)) {
-                  ids.splice(i, 0, id);
-                  configure({ ...config, visibleProperties: ids });
-                }
-              }}
-            >
-              <span className="truncate">{properties[i].name}</span>
-              {editable && (
-                <button
-                  className="db-resize"
-                  aria-label={`Resize ${properties[i].name}`}
-                  onPointerDown={(e) => {
-                    e.preventDefault();
-                    const x = e.clientX;
-                    const width = columns[i].size;
-                    const move = (e: PointerEvent) => {
-                      const next = Math.max(60, Math.min(1000, width + e.clientX - x));
-                      setResizeWidths((current) => ({ ...current, [properties[i].id]: next }));
-                    };
-                    const up = (e: PointerEvent) => {
-                      document.removeEventListener('pointermove', move);
-                      document.removeEventListener('pointerup', up);
-                      configure({
-                        ...config,
-                        widths: {
-                          ...config.widths,
-                          [properties[i].id]: Math.max(60, Math.min(1000, width + e.clientX - x)),
-                        },
-                      });
-                    };
-                    document.addEventListener('pointermove', move);
-                    document.addEventListener('pointerup', up, { once: true });
-                  }}
-                />
-              )}
-            </div>
-          ))}
-        </div>
-        <CanvasRows
-          databaseId={databaseId}
-          cellPrefix={cellPrefix}
-          scroll={scroll}
+    </div>
+  );
+  if (mobile) {
+    return (
+      <div>
+        {group && <GroupChips metadata={metadata} group={group} collapsed={collapsed} setCollapsed={setCollapsed} />}
+        <CardList
           rows={rows}
           properties={properties}
-          widths={gridWidths}
-          frozen={frozen}
-          offset={offset}
-          indexes={rowItems.map((v) => v.index)}
-          visibleColumns={visibleColumns}
-          end={end}
-          range={range}
-          members={members}
-          editable={editable}
-          edit={edit}
           open={open}
-          upload={upload}
-          collapsedItems={collapsedItems}
-          toggleItem={toggleItem}
-          select={(next, extend) => {
-            if (!extend) setAnchor(next);
-            setEnd(next);
-          }}
+          hasMore={hasMore}
+          loadMore={loadMore}
+          loading={loading}
+          count={metadata.total}
         />
-        <div className="db-grid-totals" role="row" style={{ width: virtualColumns.getTotalSize() }}>
-          {visibleColumns.map((i) => (
-            <div className="db-grid-cell" role="gridcell" key={properties[i].id} style={styles(i)}>
-              {config.totals?.[properties[i].id]
-                ? `${config.totals[properties[i].id]}: ${metadata.aggregates[properties[i].id] == null ? '—' : config.totals[properties[i].id] === 'count' ? metadata.aggregates[properties[i].id]!.toLocaleString('en-IN') : presentValue(metadata.aggregates[properties[i].id], properties[i])}`
-                : i === 0
-                  ? `${metadata.total.toLocaleString('en-IN')} rows`
-                  : ''}
+      </div>
+    );
+  }
+  return (
+    <div className="db-table">
+      {group && <GroupChips metadata={metadata} group={group} collapsed={collapsed} setCollapsed={setCollapsed} />}
+      <div
+        className={`db-grid-frame ${moreRight ? 'db-grid-frame-more' : ''}`}
+        data-more-right={moreRight || undefined}
+      >
+        <div
+          ref={scroll}
+          className="db-grid"
+          role="treegrid"
+          aria-label="Database table"
+          aria-rowcount={inputRows.some((r) => r.contextOnly) ? -1 : metadata.total + 1}
+          aria-colcount={properties.length}
+          aria-activedescendant={
+            rows[end.row] && rowItems.some((v) => v.index === end.row) && properties[end.column]
+              ? `${cellPrefix}-${rows[end.row]._id}-${properties[end.column].id}`
+              : undefined
+          }
+          tabIndex={0}
+          onKeyDown={(event) => {
+            if (event.target !== event.currentTarget) return;
+            const current = rows[end.row];
+            // With every property hidden there is no active cell; nothing below may index into properties.
+            if (!current || !properties[end.column]) return;
+            if (properties[end.column].type === 'title') {
+              if (event.key === 'ArrowLeft' && current.hasChildren && !collapsedItems.has(current._id)) {
+                event.preventDefault();
+                toggleItem(current._id);
+                return;
+              }
+              if (event.key === 'ArrowRight' && current.hasChildren && collapsedItems.has(current._id)) {
+                event.preventDefault();
+                toggleItem(current._id);
+                return;
+              }
+              if ((event.key === 'F10' && event.shiftKey) || event.key === 'ContextMenu') {
+                event.preventDefault();
+                scroll.current?.querySelector<HTMLButtonElement>('[data-row-actions]')?.click();
+                requestAnimationFrame(() =>
+                  document.querySelector<HTMLElement>('[data-slot="dropdown-menu-content"] [role="menuitem"]')?.focus(),
+                );
+                return;
+              }
+            }
+            if (
+              event.key === 'Tab' &&
+              !event.shiftKey &&
+              editable &&
+              databaseId &&
+              properties[end.column].type === 'title' &&
+              !current.parentId &&
+              Date.now() - current._creationTime < 60000 &&
+              rows[end.row - 1]
+            ) {
+              event.preventDefault();
+              void setParent({
+                databaseId,
+                rowId: current._id as Id<'databaseRows'>,
+                parentId: rows[end.row - 1]._id as Id<'databaseRows'>,
+              }).catch((e) => toast.error((e as Error).message));
+              return;
+            }
+            const next = { ...end };
+            if (event.key === 'ArrowDown') next.row++;
+            else if (event.key === 'ArrowUp') next.row--;
+            else if (event.key === 'ArrowLeft') next.column--;
+            else if (event.key === 'ArrowRight') next.column++;
+            else if (event.key === 'Tab') {
+              next.column += event.shiftKey ? -1 : 1;
+              if (next.column >= properties.length) {
+                next.column = 0;
+                next.row++;
+              } else if (next.column < 0) {
+                next.column = properties.length - 1;
+                next.row--;
+              }
+              // At either edge of the table, let focus leave the grid instead of trapping it.
+              if (next.row < 0 || next.row >= rows.length) return;
+            } else if (event.key === 'Home') next.column = 0;
+            else if (event.key === 'End') next.column = properties.length - 1;
+            else if (event.key === 'Enter') {
+              event.preventDefault();
+              if (properties[end.column].type === 'relation' && !event.ctrlKey && !event.metaKey) {
+                const cell = scroll.current?.querySelector<HTMLElement>(`[data-cell="${end.row}:${end.column}"]`);
+                const picker = cell?.querySelector<HTMLElement>('button[aria-label]');
+                if (picker) picker.click();
+                else cell?.querySelector<HTMLElement>('a')?.focus();
+              } else if (!editable || automatic(properties[end.column].type) || event.ctrlKey || event.metaKey)
+                open(current);
+              else
+                scroll.current
+                  ?.querySelector<HTMLElement>(
+                    `[data-cell="${end.row}:${end.column}"] .db-cell-edit, [data-cell="${end.row}:${end.column}"] button[aria-label^="Edit "], [data-cell="${end.row}:${end.column}"] input[type="checkbox"]`,
+                  )
+                  ?.click();
+              return;
+            } else return;
+            event.preventDefault();
+            focus(next, event.shiftKey && event.key !== 'Tab');
+          }}
+          onCopy={(event) => {
+            if (event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement) return;
+            event.preventDefault();
+            event.clipboardData.setData('text/plain', copyRange(rows, properties, anchor, end, members, databaseId));
+          }}
+          onPaste={(event) => {
+            if (!editable || event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement)
+              return;
+            event.preventDefault();
+            try {
+              paste(
+                rows,
+                range.top,
+                pasteRange(event.clipboardData.getData('text/plain'), properties, range.left, members, databaseId),
+                hidden,
+              );
+            } catch (e) {
+              toast.error((e as Error).message);
+            }
+          }}
+        >
+          <div className="db-grid-header" role="row" style={{ width: virtualColumns.getTotalSize() }}>
+            {visibleColumns.map((i) => (
+              <div
+                role="columnheader"
+                data-header={properties[i].id}
+                className="db-column-header"
+                key={properties[i].id}
+                style={styles(i)}
+                draggable={editable}
+                onDragStart={(e) => e.dataTransfer.setData('text/atlas-property', properties[i].id)}
+                onDragOver={(e) => e.preventDefault()}
+                onDrop={(e) => {
+                  e.preventDefault();
+                  const id = e.dataTransfer.getData('text/atlas-property');
+                  const ids = properties.map((p) => p.id).filter((p) => p !== id);
+                  if (properties.some((p) => p.id === id)) {
+                    ids.splice(i, 0, id);
+                    configure({ ...config, visibleProperties: ids });
+                  }
+                }}
+              >
+                <span className="truncate">{properties[i].name}</span>
+                {editable && (
+                  <button
+                    className="db-resize"
+                    aria-label={`Resize ${properties[i].name}`}
+                    onPointerDown={(e) => {
+                      e.preventDefault();
+                      const x = e.clientX;
+                      const width = columns[i].size;
+                      const clamp = (value: number) => Math.max(60, Math.min(1000, value));
+                      const move = (e: PointerEvent) => {
+                        const next = clamp(width + e.clientX - x);
+                        setResizeWidths((current) => ({ ...current, [properties[i].id]: next }));
+                      };
+                      const up = (e: PointerEvent) => {
+                        document.removeEventListener('pointermove', move);
+                        configure({
+                          ...config,
+                          widths: { ...config.widths, [properties[i].id]: clamp(width + e.clientX - x) },
+                        });
+                      };
+                      document.addEventListener('pointermove', move);
+                      document.addEventListener('pointerup', up, { once: true });
+                    }}
+                  />
+                )}
+              </div>
+            ))}
+          </div>
+          <CanvasRows
+            databaseId={databaseId}
+            cellPrefix={cellPrefix}
+            scroll={scroll}
+            rows={rows}
+            properties={properties}
+            widths={gridWidths}
+            frozen={frozen}
+            offset={offset}
+            indexes={rowItems.map((v) => v.index)}
+            visibleColumns={visibleColumns}
+            end={end}
+            range={range}
+            members={members}
+            editable={editable}
+            edit={edit}
+            open={open}
+            upload={upload}
+            collapsedItems={collapsedItems}
+            toggleItem={toggleItem}
+            select={select}
+          />
+          {config.totals && Object.keys(config.totals).length > 0 && (
+            <div className="db-grid-totals" role="row" style={{ width: virtualColumns.getTotalSize() }}>
+              {visibleColumns.map((i) => (
+                <div className="db-grid-cell" role="gridcell" key={properties[i].id} style={styles(i)}>
+                  {config.totals?.[properties[i].id]
+                    ? `${config.totals[properties[i].id]}: ${metadata.aggregates[properties[i].id] == null ? '—' : config.totals[properties[i].id] === 'count' ? metadata.aggregates[properties[i].id]!.toLocaleString('en-IN') : presentValue(metadata.aggregates[properties[i].id], properties[i])}`
+                    : ''}
+                </div>
+              ))}
             </div>
-          ))}
+          )}
         </div>
       </div>
-      {hasMore && (
-        <button className="mt-3 text-base text-muted-foreground" disabled={loading} onClick={loadMore}>
-          {loading ? 'Loading rows…' : 'Load more rows'}
-        </button>
-      )}
+      {footer}
+    </div>
+  );
+}
+
+function GroupChips({
+  metadata,
+  group,
+  collapsed,
+  setCollapsed,
+}: {
+  metadata: ViewResult;
+  group: Property;
+  collapsed: Set<string>;
+  setCollapsed: (update: (current: Set<string>) => Set<string>) => void;
+}) {
+  return (
+    <div className="db-group-chips" role="group" aria-label={`Groups by ${group.name}`}>
+      {metadata.groups.map((g) => {
+        const key = JSON.stringify(g.value);
+        const tone =
+          group.type === 'select' || group.type === 'status'
+            ? optionTone(group.settings?.options?.find((o) => o.id === g.value)?.color)
+            : 'neutral';
+        return (
+          <button
+            key={key}
+            type="button"
+            className="db-group-chip"
+            aria-expanded={!collapsed.has(key)}
+            onClick={() =>
+              setCollapsed((current) => {
+                const next = new Set(current);
+                if (next.has(key)) next.delete(key);
+                else next.add(key);
+                return next;
+              })
+            }
+          >
+            <span aria-hidden>{collapsed.has(key) ? '▸' : '▾'}</span>
+            <Badge tone={tone} variant="outline" dot={false} className="max-w-48 truncate">
+              {displayValue(g.value, group) || 'Empty'}
+            </Badge>
+            <span className="text-muted-foreground tabular-nums">{g.count}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+/** Phone table: each row becomes a card with its title and the first few visible properties. */
+function CardList({
+  rows,
+  properties,
+  open,
+  hasMore,
+  loadMore,
+  loading,
+  count,
+}: {
+  rows: DatabaseRow[];
+  properties: Property[];
+  open: (row: DatabaseRow) => void;
+  hasMore: boolean;
+  loadMore: () => void;
+  loading: boolean;
+  count: number;
+}) {
+  const title = properties.find((p) => p.type === 'title');
+  const details = properties.filter((p) => p !== title).slice(0, 4);
+  return (
+    <div className="db-card-list">
+      <ul className="space-y-2" aria-label="Database rows">
+        {rows.map((row) => (
+          <li key={row._id} style={{ paddingLeft: (row.ancestors?.length ?? 0) * 12 }}>
+            <button type="button" className="db-card" onClick={() => open(row)}>
+              <span className="db-card-title">
+                {title ? displayValue(row.values[title.id]) || 'Untitled' : 'Untitled'}
+              </span>
+              {details.length > 0 && (
+                <dl className="db-card-fields">
+                  {details.map((p) => {
+                    const value = row.values[p.id];
+                    if (value == null || value === '' || (Array.isArray(value) && !value.length)) return null;
+                    const pills = ['select', 'status'].includes(p.type) || p.type === 'multi_select';
+                    return (
+                      <div key={p.id} className="db-card-field">
+                        <dt>{p.name}</dt>
+                        <dd>
+                          {pills && typeof value === 'string' ? (
+                            <Badge tone={optionTone(p.settings?.options?.find((o) => o.id === value)?.color)}>
+                              {displayValue(value, p)}
+                            </Badge>
+                          ) : pills && Array.isArray(value) ? (
+                            value.map((id) => (
+                              <Badge
+                                key={id}
+                                variant="outline"
+                                tone={optionTone(p.settings?.options?.find((o) => o.id === id)?.color)}
+                                className="mr-1"
+                              >
+                                {displayValue(id, p)}
+                              </Badge>
+                            ))
+                          ) : (
+                            <span className="truncate">{presentValue(value, p)}</span>
+                          )}
+                        </dd>
+                      </div>
+                    );
+                  })}
+                </dl>
+              )}
+            </button>
+          </li>
+        ))}
+      </ul>
+      <div className="db-table-footer">
+        <span className="tabular-nums">
+          {count.toLocaleString('en-IN')} {count === 1 ? 'row' : 'rows'}
+        </span>
+        {hasMore && (
+          <Button variant="ghost" size="sm" disabled={loading} onClick={loadMore}>
+            {loading ? 'Loading…' : 'Load more'}
+          </Button>
+        )}
+      </div>
     </div>
   );
 }

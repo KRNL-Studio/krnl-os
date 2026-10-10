@@ -2,6 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState, type RefObject }
 import { Cell } from './Cell';
 import { Link, useNavigate } from 'react-router';
 import { gridLabels, gridRelationChips, gridTextParts } from './gridLabels';
+import { optionHex } from './optionTone';
 import { type DatabaseRow, type Property, type Values } from '../../shared/databases';
 import type { Coordinate } from './clipboard';
 import type { Id } from '../../convex/_generated/dataModel';
@@ -29,6 +30,61 @@ type Props = {
   select: (next: Coordinate, extend: boolean) => void;
   upload?: (row: DatabaseRow, property: Property, files: File[]) => void;
 };
+/** Longest prefix of `text` that fits `max` pixels, with an ellipsis. Binary search: each step measures once. */
+function fitText(context: CanvasRenderingContext2D, text: string, max: number) {
+  if (context.measureText(text).width <= max) return text;
+  let lo = 0;
+  let hi = text.length;
+  while (lo < hi) {
+    const middle = Math.ceil((lo + hi) / 2);
+    if (context.measureText(text.slice(0, middle) + '…').width <= max) lo = middle;
+    else hi = middle - 1;
+  }
+  return text.slice(0, lo) + '…';
+}
+
+/**
+ * A select or status option as a pill. Status options lead with a dot; multi-select tags are outlined.
+ * The colour is the option's own; the label keeps the text colour so it reads in both themes.
+ */
+function drawPill(
+  context: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  label: string,
+  color: string,
+  foreground: string,
+  { dot = false, outline = false, alpha = 1, max }: { dot?: boolean; outline?: boolean; alpha?: number; max: number },
+) {
+  const lead = dot ? 12 : 0;
+  const shown = fitText(context, label, Math.max(0, max - 14 - lead));
+  const width = Math.min(max, context.measureText(shown).width + 14 + lead);
+  context.save();
+  context.beginPath();
+  context.roundRect(x, y, width, 26, 13);
+  if (outline) {
+    context.globalAlpha = alpha * 0.55;
+    context.strokeStyle = color;
+    context.lineWidth = 1;
+    context.stroke();
+  } else {
+    context.globalAlpha = alpha * 0.16;
+    context.fillStyle = color;
+    context.fill();
+  }
+  context.globalAlpha = alpha;
+  if (dot) {
+    context.beginPath();
+    context.arc(x + 10, y + 13, 3, 0, Math.PI * 2);
+    context.fillStyle = color;
+    context.fill();
+  }
+  context.fillStyle = foreground;
+  context.fillText(shown, x + 7 + lead, y + 13);
+  context.restore();
+  return width;
+}
+
 export function CanvasRows(props: Props) {
   const { scroll, rows, properties, widths, frozen, range, end, offset, members } = props;
   const canvas = useRef<HTMLCanvasElement>(null);
@@ -107,6 +163,10 @@ export function CanvasRows(props: Props) {
           context.clip();
           context.fillStyle = background;
           context.fillRect(x, y, width, 44);
+          if (r === hovered.current?.row && r !== end.row) {
+            context.fillStyle = `color-mix(in srgb, ${foreground} 4%, ${background})`;
+            context.fillRect(x, y, width, 44);
+          }
           if (selected) {
             context.fillStyle = `color-mix(in srgb, ${primary} 9%, ${background})`;
             context.fillRect(x, y, width, 44);
@@ -156,33 +216,30 @@ export function CanvasRows(props: Props) {
               if (truncated.size > 4000) truncated.clear();
               truncated.set(key, text);
             }
-            const option = !error && p.settings?.options?.find((o) => o.id === row.values[p.id]);
-            if (option) {
-              context.fillStyle = option.color;
-              context.globalAlpha = 0.16 * alpha;
-              context.beginPath();
-              context.roundRect(x + 6, y + 9, Math.min(width - 12, context.measureText(text).width + 14), 26, 4);
-              context.fill();
-              context.globalAlpha = alpha;
-              context.fillStyle = foreground;
-            }
+            const option =
+              !error &&
+              (p.type === 'select' || p.type === 'status') &&
+              p.settings?.options?.find((o) => o.id === row.values[p.id]);
             const values = row.values[p.id];
-            if (!error && p.type === 'multi_select' && Array.isArray(values)) {
-              let at = x + 6;
+            if (option) {
+              drawPill(context, x + 8, y + 9, option.name, optionHex(option.color), foreground, {
+                dot: p.type === 'status',
+                alpha,
+                max: width - 16,
+              });
+            } else if (!error && p.type === 'multi_select' && Array.isArray(values)) {
+              let at = x + 8;
               for (const id of values) {
                 const option = p.settings?.options?.find((o) => o.id === id);
                 const label = option?.name ?? id;
                 const chip = context.measureText(label).width + 14;
-                if (at + chip > x + width - 4) break;
-                context.fillStyle = option?.color ?? foreground;
-                context.globalAlpha = 0.16 * alpha;
-                context.beginPath();
-                context.roundRect(at, y + 9, chip, 26, 4);
-                context.fill();
-                context.globalAlpha = alpha;
-                context.fillStyle = foreground;
-                context.fillText(label, at + 7, y + 22);
-                at += chip + 4;
+                if (at + chip > x + width - 6) break;
+                at +=
+                  drawPill(context, at, y + 9, label, optionHex(option?.color), foreground, {
+                    outline: true,
+                    alpha,
+                    max: x + width - 6 - at,
+                  }) + 4;
               }
             } else if (!error && p.type === 'text' && typeof values === 'string' && /[*_`[<]/.test(values)) {
               let parts = rich.get(values);
@@ -197,9 +254,7 @@ export function CanvasRows(props: Props) {
                 context.fillStyle = ['link', 'mention'].includes(part.style) ? primary : foreground;
                 const remaining = x + width - 12 - at;
                 if (remaining <= 0) break;
-                let value = part.text;
-                while (value && context.measureText(value).width > remaining) value = value.slice(0, -1);
-                if (value !== part.text) value = value.slice(0, -1) + '…';
+                const value = fitText(context, part.text, remaining);
                 context.fillText(value, at, y + 22);
                 at += context.measureText(value).width;
                 if (value !== part.text) break;

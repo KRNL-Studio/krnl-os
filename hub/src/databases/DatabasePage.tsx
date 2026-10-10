@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useConvex, useMutation, useQuery } from 'convex/react';
 import { useParams } from 'react-router';
 import { toast } from 'sonner';
@@ -12,17 +12,31 @@ import { PageHeader } from '@/shell/PageHeader';
 import { homeCrumb } from '@/shell/crumbs';
 import { useWorkspace } from '@/shell/workspace';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
-import { Lock, Plus } from 'lucide-react';
+import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
+import {
+  CalendarDays,
+  FormInput,
+  GanttChart,
+  Kanban,
+  Lock,
+  LayoutGrid,
+  LayoutList,
+  Plus,
+  Table2,
+  Trash2,
+} from 'lucide-react';
 import { DropdownMenuItem, DropdownMenuSeparator } from '@/components/ui/dropdown-menu';
 import { errorText } from '@/lib/errors';
 import { ViewSkeleton } from './ViewSkeleton';
 import { ViewControls } from './ViewControls';
+import { sanitizeFilter } from './filterRules';
 import { PropertyEditor } from './PropertyEditor';
 import { ImportExport } from './ImportExport';
 import { TemplateMenu } from './Templates';
 import { Forms, WatchDatabase } from './Forms';
-import { TableGrid } from './TableGrid';
+import { TableGrid, type HiddenRows } from './TableGrid';
 import { OtherViews } from './Views';
+import { ConfirmDialog } from './Confirm';
 import { requestForView } from '../../shared/databaseViewRequest';
 import { useRows, type RowSource } from './useRows';
 import {
@@ -36,6 +50,7 @@ import {
   type ViewType,
 } from '../../shared/databases';
 import './databases.css';
+import './tableViews.css';
 
 const RowContent = lazy(() => import('./RowPage').then((m) => ({ default: m.RowContent })));
 
@@ -48,20 +63,58 @@ export type DatabaseData = {
   initial?: ViewResult;
   request: ViewRequest;
 };
+
+type FormAction = 'properties' | 'forms' | 'import' | 'sheet' | 'export' | null;
+
+/** Personal changes to a shared view live here, per viewer, until they are saved for everyone. */
+const draftKey = (memberId: string | undefined, databaseId: string, viewId: string) =>
+  `atlas:view-draft:${memberId ?? 'anon'}:${databaseId}:${viewId}`;
+
+function readDraft(key: string): ViewConfig | undefined {
+  try {
+    const raw = localStorage.getItem(key);
+    const parsed = raw ? (JSON.parse(raw) as { value?: ViewConfig }) : undefined;
+    return parsed?.value && typeof parsed.value === 'object' ? parsed.value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function writeDraft(key: string, value: ViewConfig | undefined) {
+  try {
+    if (value) localStorage.setItem(key, JSON.stringify({ value }));
+    else localStorage.removeItem(key);
+  } catch {
+    /* Private windows can refuse storage; the draft still works for this page view. */
+  }
+}
+
 export function DatabasePage() {
   const { databaseId } = useParams();
   return <Database key={databaseId} databaseId={databaseId as Id<'databases'>} />;
 }
+
+const viewTypes: { type: ViewType | 'form'; label: string; hint: string; icon: ReactNode }[] = [
+  { type: 'table', label: 'Table', hint: 'Rows and properties', icon: <Table2 /> },
+  { type: 'board', label: 'Board', hint: 'Cards in columns', icon: <Kanban /> },
+  { type: 'list', label: 'List', hint: 'Compact rows', icon: <LayoutList /> },
+  { type: 'gallery', label: 'Gallery', hint: 'Cards with covers', icon: <LayoutGrid /> },
+  { type: 'calendar', label: 'Calendar', hint: 'Items by date', icon: <CalendarDays /> },
+  { type: 'timeline', label: 'Timeline', hint: 'Date ranges', icon: <GanttChart /> },
+  { type: 'form', label: 'Form', hint: 'Public intake form', icon: <FormInput /> },
+];
+
 function Database({ databaseId }: { databaseId: Id<'databases'> }) {
   const data = useQuery(api.databases.open, { databaseId }) as DatabaseData | undefined;
   const [viewId, setViewId] = useState<string>();
-  const [newView, setNewView] = useState(false);
+  const [addingView, setAddingView] = useState(false);
   const [viewName, setViewName] = useState('');
   const [viewActions, setViewActions] = useState(false);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [action, setAction] = useState<FormAction>(null);
   const controls = useRef<HTMLDivElement>(null);
   const deleteView = useMutation(api.databases.deleteView);
   const [visibility, setVisibility] = useState<'shared' | 'personal'>('shared');
-  const [viewType, setViewType] = useState<ViewType>('table');
   const saveView = useMutation(api.databases.saveView);
   const rename = useMutation(api.databases.update);
   const w = useWorkspace();
@@ -77,6 +130,23 @@ function Database({ databaseId }: { databaseId: Id<'databases'> }) {
   const { database, views, canEdit } = data;
   const view = views.find((v) => v._id === viewId) ?? views[0];
   const base = `/w/${database.workspaceId}${database.projectId ? `/p/${database.projectId}` : ''}`;
+  const createView = async (type: ViewType, name: string) => {
+    const id = await saveView({
+      databaseId,
+      name: name || type[0].toUpperCase() + type.slice(1),
+      type,
+      visibility,
+      config:
+        type === 'board'
+          ? {
+              groupBy: database.properties.find((p) => ['status', 'select', 'person'].includes(p.type))?.id,
+            }
+          : {},
+    });
+    setViewId(id);
+    setViewName('');
+    setAddingView(false);
+  };
   return (
     <div className="flex min-w-0 flex-col">
       <PageHeader
@@ -85,26 +155,30 @@ function Database({ databaseId }: { databaseId: Id<'databases'> }) {
           { label: 'Knowledge', to: `${base}/docs` },
           {
             label: (
-          <span className="flex gap-2 items-center">
-            <span aria-hidden>{database.icon ?? '▦'}</span>
-            <input
-              aria-label="Database name"
-              key={database.name}
-              defaultValue={database.name}
-              readOnly={!canEdit}
-              className="w-full min-w-0 bg-transparent outline-none"
-              onBlur={(e) => {
-                if (e.target.value.trim() && e.target.value !== database.name)
-                  void rename({ databaseId, name: e.target.value }).catch((e) => toast.error(errorText(e)));
-              }}
-            />
-          </span>
+              <span className="flex min-w-0 items-center gap-2">
+                <span aria-hidden>{database.icon ?? '▦'}</span>
+                <input
+                  aria-label="Database name"
+                  key={database.name}
+                  defaultValue={database.name}
+                  readOnly={!canEdit}
+                  className="w-full min-w-0 bg-transparent outline-none"
+                  onBlur={(e) => {
+                    if (e.target.value.trim() && e.target.value !== database.name)
+                      void rename({ databaseId, name: e.target.value }).catch((e) => toast.error(errorText(e)));
+                  }}
+                />
+              </span>
             ),
           },
         ]}
       />
       <div className="min-w-0 px-4 py-5 sm:px-6">
-        {database.description && <p className="mb-4 text-base text-muted-foreground">{database.description}</p>}
+        <p className="mb-4 text-sm text-muted-foreground">
+          <span className="tabular-nums">{database.rowCount.toLocaleString('en-IN')}</span>{' '}
+          {database.rowCount === 1 ? 'row' : 'rows'}
+          {database.description ? ` · ${database.description}` : ''}
+        </p>
         <div ref={controls} className="db-database-toolbar">
           <div className="db-view-tabs" role="tablist" aria-label="Database views">
             {views.map((v, index) => (
@@ -113,7 +187,7 @@ function Database({ databaseId }: { databaseId: Id<'databases'> }) {
                 role="tab"
                 aria-selected={view?._id === v._id}
                 tabIndex={view?._id === v._id ? 0 : -1}
-                className={`shrink-0 px-3 py-2 text-base border-b-2 ${view?._id === v._id ? 'border-primary text-primary' : 'border-transparent text-muted-foreground'}`}
+                className={`db-view-tab ${view?._id === v._id ? 'db-view-tab-active' : ''}`}
                 onClick={() => setViewId(v._id)}
                 onKeyDown={(event) => {
                   const next =
@@ -140,25 +214,74 @@ function Database({ databaseId }: { databaseId: Id<'databases'> }) {
                 {v.name}
               </button>
             ))}
-            <Button
-              size="icon-sm"
-              variant="ghost"
-              aria-label="Add view"
-              title="Add view"
-              onClick={() => {
-                setVisibility(canEdit ? 'shared' : 'personal');
-                setViewName('');
-                setNewView(true);
-              }}
-            >
-              <Plus />
-            </Button>
+            <Popover open={addingView} onOpenChange={setAddingView}>
+              <PopoverTrigger
+                render={
+                  <Button
+                    size="icon-sm"
+                    variant="ghost"
+                    aria-label="Add view"
+                    title="Add view"
+                    onClick={() => setVisibility(canEdit ? 'shared' : 'personal')}
+                  />
+                }
+              >
+                <Plus />
+              </PopoverTrigger>
+              <PopoverContent align="start" className="db-panel w-[min(26rem,calc(100vw-2rem))] p-4">
+                <p className="text-sm font-medium">Add a view</p>
+                <div className="mt-3 grid grid-cols-2 gap-2 sm:grid-cols-3">
+                  {viewTypes.map((tile) => (
+                    <button
+                      key={tile.type}
+                      type="button"
+                      className="db-view-tile"
+                      onClick={() => {
+                        if (tile.type === 'form') {
+                          setAddingView(false);
+                          setAction('forms');
+                          return;
+                        }
+                        void createView(tile.type, viewName).catch((e) => toast.error(errorText(e)));
+                      }}
+                    >
+                      <span className="db-view-tile-icon" aria-hidden>
+                        {tile.icon}
+                      </span>
+                      <span className="text-sm font-medium">{tile.label}</span>
+                      <span className="text-xs text-muted-foreground">{tile.hint}</span>
+                    </button>
+                  ))}
+                </div>
+                <div className="mt-4 grid gap-3">
+                  <Input
+                    aria-label="View name"
+                    placeholder="Name (optional)"
+                    value={viewName}
+                    onChange={(e) => setViewName(e.target.value)}
+                  />
+                  <label className="flex items-center justify-between gap-2 text-sm">
+                    Visibility
+                    <select
+                      aria-label="View visibility"
+                      value={visibility}
+                      onChange={(e) => setVisibility(e.target.value as typeof visibility)}
+                    >
+                      {canEdit && <option value="shared">Shared with everyone</option>}
+                      <option value="personal">Only me</option>
+                    </select>
+                  </label>
+                </div>
+              </PopoverContent>
+            </Popover>
           </div>
           {view && (
             <DatabaseView
               key={view._id}
               data={data}
               view={view}
+              action={action}
+              setAction={setAction}
               onViewActions={
                 canEdit || view.visibility === 'personal'
                   ? () => {
@@ -179,7 +302,7 @@ function Database({ databaseId }: { databaseId: Id<'databases'> }) {
           }
         >
           <SheetHeader>
-            <SheetTitle>View actions</SheetTitle>
+            <SheetTitle>Manage view</SheetTitle>
             <SheetDescription>
               {view?.visibility === 'personal'
                 ? 'Only you can see this view.'
@@ -209,16 +332,9 @@ function Database({ databaseId }: { databaseId: Id<'databases'> }) {
             <Button
               variant="outline"
               disabled={view.visibility !== 'personal' && views.filter((v) => v.visibility !== 'personal').length < 2}
-              onClick={async () => {
-                try {
-                  await deleteView({ databaseId, viewId: view._id });
-                  setViewId(undefined);
-                  setViewActions(false);
-                } catch (e) {
-                  toast.error(errorText(e));
-                }
-              }}
+              onClick={() => setConfirmDelete(true)}
             >
+              <Trash2 />
               Delete view
             </Button>
             {(canEdit || view.visibility === 'personal') && (
@@ -259,84 +375,27 @@ function Database({ databaseId }: { databaseId: Id<'databases'> }) {
           </div>
         </SheetContent>
       </Sheet>
-      <Sheet open={newView} onOpenChange={setNewView}>
-        <SheetContent
-          finalFocus={() => controls.current?.querySelector<HTMLButtonElement>('[aria-label="Add view"]') ?? null}
-          className="overflow-y-auto"
-        >
-          <SheetHeader>
-            <SheetTitle>New view</SheetTitle>
-            <SheetDescription>
-              {visibility === 'personal'
-                ? 'Only you can see this view.'
-                : 'Shared with everyone who can see this database.'}
-            </SheetDescription>
-          </SheetHeader>
-          <div className="p-5 space-y-4 db-controls">
-            <Input
-              aria-label="View name"
-              placeholder="View name"
-              value={viewName}
-              onChange={(e) => setViewName(e.target.value)}
-            />
-            <label className="flex gap-2 items-center text-base">
-              Visibility{' '}
-              <select
-                aria-label="View visibility"
-                value={visibility}
-                onChange={(e) => setVisibility(e.target.value as typeof visibility)}
-              >
-                {canEdit && <option value="shared">Shared</option>}
-                <option value="personal">Personal</option>
-              </select>
-            </label>
-            <label className="block space-y-2">
-              Layout
-              <select
-                className="block w-full"
-                aria-label="View type"
-                value={viewType}
-                onChange={(e) => setViewType(e.target.value as ViewType)}
-              >
-                {(['table', 'board', 'list', 'gallery', 'calendar', 'timeline'] as const).map((v) => (
-                  <option key={v} value={v}>
-                    {v[0].toUpperCase() + v.slice(1)}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <Button
-              onClick={async () => {
-                try {
-                  const id = await saveView({
-                    databaseId,
-                    name: viewName || viewType[0].toUpperCase() + viewType.slice(1),
-                    type: viewType,
-                    visibility,
-                    config:
-                      viewType === 'board'
-                        ? {
-                            groupBy: database.properties.find((p) => ['status', 'select', 'person'].includes(p.type))
-                              ?.id,
-                          }
-                        : {},
-                  });
-                  setViewId(id);
-                  setNewView(false);
-                  setViewName('');
-                } catch (e) {
-                  toast.error(errorText(e));
-                }
-              }}
-            >
-              Create view
-            </Button>
-          </div>
-        </SheetContent>
-      </Sheet>
+      <ConfirmDialog
+        open={confirmDelete}
+        onOpenChange={setConfirmDelete}
+        title={`Delete “${view?.name ?? 'view'}”?`}
+        description={
+          view?.visibility === 'personal'
+            ? 'This personal view is deleted for you. Rows are not affected.'
+            : 'This view is removed for everyone who can see this database. Rows are not affected.'
+        }
+        confirmLabel="Delete view"
+        destructive
+        onConfirm={async () => {
+          await deleteView({ databaseId, viewId: view._id });
+          setViewId(undefined);
+          setViewActions(false);
+        }}
+      />
     </div>
   );
 }
+
 export function DatabaseView({
   data,
   view,
@@ -345,6 +404,8 @@ export function DatabaseView({
   settingsEditable,
   initialSource,
   onViewActions,
+  action: controlledAction,
+  setAction: setControlledAction,
 }: {
   onViewActions?: () => void;
   data: DatabaseData;
@@ -353,29 +414,32 @@ export function DatabaseView({
   embedded?: boolean;
   settingsEditable?: boolean;
   initialSource?: RowSource;
+  action?: FormAction;
+  setAction?: (action: FormAction) => void;
 }) {
-  const sessionKey = `atlas:view:${data.memberId ?? ''}:${data.database._id}:${view._id}`;
-  const sessionOnly = !onConfig && !data.canEdit && view.visibility !== 'personal';
-  const draftBase = sessionOnly ? JSON.stringify(data.database.properties) : JSON.stringify(view.config);
-  const [draft, setDraft] = useState<{ base: string; value: ViewConfig } | undefined>(() => {
-    if (!sessionOnly) return undefined;
-    try {
-      const value = sessionStorage.getItem(sessionKey);
-      const saved = value ? (JSON.parse(value) as { base: string; value: ViewConfig }) : undefined;
-      return saved?.base === draftBase ? saved : undefined;
-    } catch {
-      return undefined;
-    }
-  });
-  const config: ViewConfig = draft?.base === draftBase ? draft.value : view.config;
+  // Three kinds of view. Embedded blocks keep their settings in the document. A personal view saves
+  // at once. A shared view is personal until the viewer saves it for everyone.
+  const mode = onConfig ? 'embedded' : view.visibility === 'personal' ? 'personal' : 'shared';
+  const sessionOnly = mode === 'shared' && !data.canEdit;
+  const storeKey = draftKey(data.memberId, data.database._id, view._id);
+  const [draft, setDraft] = useState<ViewConfig | undefined>(() =>
+    mode === 'shared' ? readDraft(storeKey) : undefined,
+  );
+  useEffect(() => {
+    if (mode === 'shared') writeDraft(storeKey, draft);
+  }, [mode, storeKey, draft]);
+  const config: ViewConfig = (mode === 'shared' && draft) || view.config;
   const [search, setSearch] = useState('');
   const toolbar = useRef<HTMLDivElement>(null);
   const returnFocus = () =>
     toolbar.current?.querySelector<HTMLButtonElement>('[aria-label="Database actions"]') ?? null;
-  const [action, setAction] = useState<'properties' | 'forms' | 'import' | 'sheet' | 'export' | null>(null);
+  const [localAction, setLocalAction] = useState<FormAction>(null);
+  const action = controlledAction !== undefined ? controlledAction : localAction;
+  const setAction = setControlledAction ?? setLocalAction;
   const [anchor, setAnchor] = useState(() => new Date().toISOString().slice(0, 10));
   const [selected, setSelected] = useState<DatabaseRow | null>(null);
   const [lastBatch, setLastBatch] = useState<string>();
+  const [confirmSave, setConfirmSave] = useState(false);
   const { getAccessToken } = useAuth();
   const ensurePage = useMutation(api.databases.ensurePage);
   const save = useMutation(api.databases.saveView);
@@ -405,39 +469,39 @@ export function DatabaseView({
       });
     }
   });
+  const saved = view.config;
+  const allIds = data.database.properties.map((p) => p.id);
+  const removedBySave = (next: ViewConfig) =>
+    (saved.visibleProperties ?? allIds).filter((id: string) => !(next.visibleProperties ?? allIds).includes(id));
+  // Saving makes the draft the shared view. The draft is cleared only if it is still the same draft
+  // that was saved, so a change made while the save was in flight is kept.
+  const saveForEveryone = async () => {
+    if (!draft) return;
+    const sent = draft;
+    await save({ databaseId, viewId: view._id, name: view.name, type: view.type, config: sent });
+    setDraft((current) => (current === sent ? undefined : current));
+  };
   const change = (next: ViewConfig) => {
     const apply = () => {
-      setDraft({ base: draftBase, value: next });
-      if (onConfig) {
-        onConfig(next);
+      if (mode === 'embedded') {
+        onConfig?.(next);
         return;
       }
-      if (sessionOnly) {
-        try {
-          sessionStorage.setItem(sessionKey, JSON.stringify({ base: draftBase, value: next }));
-        } catch {
-          /* The in-memory draft still works. */
-        }
+      if (mode === 'personal') {
+        void save({ databaseId, viewId: view._id, name: view.name, type: view.type, config: next }).catch((e) =>
+          toast.error(errorText(e)),
+        );
         return;
       }
-      void save({ databaseId, viewId: view._id, name: view.name, type: view.type, config: next }).catch((e) => {
-        setDraft(undefined);
-        toast.error(errorText(e));
-      });
+      setDraft(next);
     };
     const missing = computedViewProperties(data.database.properties, next).some(
       (id) => !data.database.storedComputed?.includes(id),
     );
-    if (missing) {
-      // Prepare local SQL keys before querying; never save a block/session configuration on its source view.
-      const ready =
-        onConfig || sessionOnly
-          ? prepare({ databaseId, request: next })
-          : save({ databaseId, viewId: view._id, name: view.name, type: view.type, config: next });
-      void ready
-        .then(() => {
-          if (onConfig || sessionOnly) apply();
-        })
+    // A personal view's save prepares its own computed columns. Other views prepare first, then apply.
+    if (missing && mode !== 'personal') {
+      void prepare({ databaseId, request: next })
+        .then(apply)
         .catch((e) => toast.error(errorText(e)));
     } else apply();
   };
@@ -448,6 +512,8 @@ export function DatabaseView({
       (e) => toast.error(errorText(e)),
     );
   };
+  // Uploads append to the property's current value on the server; this keeps concurrent uploads from
+  // overwriting each other's additions (the list is read when the upload finishes, not when it starts).
   const upload = (row: DatabaseRow, property: import('../../shared/databases').Property, files: File[]) => {
     void (async () => {
       const pageId = await ensurePage({ databaseId, rowId: row._id as Id<'databaseRows'> });
@@ -459,9 +525,10 @@ export function DatabaseView({
       edit(row, { [property.id]: [...ids, ...attachments.map((a) => a.storageId)] });
     })().catch((e) => toast.error(errorText(e)));
   };
+  const sanitized = sanitizeFilter(config.filters, data.database.properties);
   const request = useMemo(
-    () => requestForView(data.database.properties, view.type, config, anchor, search),
-    [data.database.properties, view.type, config, anchor, search],
+    () => requestForView(data.database.properties, view.type, { ...config, filters: sanitized }, anchor, search),
+    [data.database.properties, view.type, config, sanitized, anchor, search],
   );
   const missingComputed = computedViewProperties(data.database.properties, request)
     .filter((id) => !data.database.storedComputed?.includes(id))
@@ -473,9 +540,7 @@ export function DatabaseView({
     let cancelled = false;
     void prepare({ databaseId, request }).then(
       () => {
-        if (!cancelled) {
-          setPreparationError('');
-        }
+        if (!cancelled) setPreparationError('');
       },
       (e) => {
         if (!cancelled) setPreparationError(errorText(e));
@@ -490,7 +555,7 @@ export function DatabaseView({
     view._id === data.views[0]._id && !search && stableSerialize(request) === stableSerialize(data.request)
       ? data.initial
       : undefined;
-  const visible = (config.visibleProperties ?? data.database.properties.map((p) => p.id))
+  const visible = (config.visibleProperties ?? allIds)
     .map((id) => data.database.properties.find((p) => p.id === id))
     .filter((p) => !!p);
   const paste = async (
@@ -498,11 +563,16 @@ export function DatabaseView({
     start: number,
     values: Values[],
     nextCursor: string | null,
-    excludedGroups: Set<string>,
+    hidden: HiddenRows,
   ) => {
     const batchId = crypto.randomUUID();
-    const targets = rows.slice(start);
     const seen = new Set(rows.map((r) => r._id));
+    // A hidden row is one inside a collapsed group or subtree. Context-only ancestors are never written.
+    const writable = (row: DatabaseRow) =>
+      !row.contextOnly &&
+      !hidden.groups.has(JSON.stringify(row.values[config.groupBy ?? ''] ?? null)) &&
+      !(row.ancestors ?? []).some((id) => hidden.items.has(id));
+    const targets = rows.slice(start).filter(writable);
     try {
       for (let i = 0; i < values.length; i += 500) {
         const chunk = values.slice(i, i + 500);
@@ -513,17 +583,13 @@ export function DatabaseView({
             request: { ...request, cursor: nextCursor, limit: 500 },
           });
           nextCursor = page.cursor;
-          available.push(
-            ...page.rows.filter(
-              (r) => !seen.has(r._id) && !excludedGroups.has(JSON.stringify(r.values[config.groupBy ?? ''] ?? null)),
-            ),
-          );
+          available.push(...page.rows.filter((r) => !seen.has(r._id) && writable(r)));
           for (const row of page.rows) seen.add(row._id);
         }
-        const selected = available.splice(0, chunk.length);
-        const edits = selected.map((row, j) => ({ rowId: row._id as Id<'databaseRows'>, values: chunk[j] }));
+        const selectedRows = available.splice(0, chunk.length);
+        const edits = selectedRows.map((row, j) => ({ rowId: row._id as Id<'databaseRows'>, values: chunk[j] }));
         if (edits.length) await update({ databaseId, edits, batchId });
-        const fresh = chunk.slice(selected.length);
+        const fresh = chunk.slice(selectedRows.length);
         if (fresh.length) await add({ databaseId, rows: fresh, batchId });
       }
       setLastBatch(batchId);
@@ -531,8 +597,56 @@ export function DatabaseView({
       toast.error(errorText(e));
     }
   };
+  const filtersOn = !!config.filters || !!search;
+  const newRow = useNewRow(databaseId, add, setLastBatch);
+  const draftRemoves = draft ? removedBySave(draft) : [];
   return (
     <>
+      {mode === 'shared' && draft && (
+        <div className="db-draft-banner" role="status">
+          <span className="min-w-0 flex-1">
+            {sessionOnly
+              ? 'Changes apply only to you on this page.'
+              : 'Changes apply only to you until you save them for everyone.'}
+          </span>
+          <Button size="sm" variant="ghost" onClick={() => setDraft(undefined)}>
+            Reset
+          </Button>
+          {sessionOnly ? (
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={async () => {
+                try {
+                  await save({
+                    databaseId,
+                    name: `${view.name} (personal)`,
+                    type: view.type,
+                    config: draft,
+                    visibility: 'personal',
+                  });
+                  setDraft(undefined);
+                  toast.success('Personal view saved.');
+                } catch (e) {
+                  toast.error(errorText(e));
+                }
+              }}
+            >
+              Save as personal view
+            </Button>
+          ) : (
+            <Button
+              size="sm"
+              onClick={() => {
+                if (draftRemoves.length) setConfirmSave(true);
+                else void saveForEveryone().catch((e) => toast.error(errorText(e)));
+              }}
+            >
+              Save for everyone
+            </Button>
+          )}
+        </div>
+      )}
       <div ref={toolbar} className={`db-view-toolbar ${embedded ? 'db-embed-controls' : ''}`}>
         <ViewControls
           type={view.type}
@@ -543,26 +657,6 @@ export function DatabaseView({
                   <DropdownMenuItem onClick={() => setAction('properties')}>Properties</DropdownMenuItem>
                   <DropdownMenuItem onClick={() => setAction('forms')}>Forms</DropdownMenuItem>
                 </>
-              )}
-              {sessionOnly && draft && (
-                <DropdownMenuItem
-                  onClick={async () => {
-                    try {
-                      await save({
-                        databaseId,
-                        name: `${view.name} (personal)`,
-                        type: view.type,
-                        config,
-                        visibility: 'personal',
-                      });
-                      toast.success('Personal view saved.');
-                    } catch (e) {
-                      toast.error(errorText(e));
-                    }
-                  }}
-                >
-                  Save as personal view
-                </DropdownMenuItem>
               )}
               {lastBatch && (
                 <DropdownMenuItem
@@ -583,7 +677,7 @@ export function DatabaseView({
                     }
                   }}
                 >
-                  Undo batch
+                  Undo last change
                 </DropdownMenuItem>
               )}
               <WatchDatabase databaseId={databaseId} menu />
@@ -615,14 +709,17 @@ export function DatabaseView({
           description={
             embedded
               ? 'Settings belong to this document block.'
-              : sessionOnly
-                ? 'Changes apply only to you for this session.'
+              : mode === 'shared'
+                ? 'Changes apply only to you until you save them for everyone.'
                 : view.visibility === 'personal'
                   ? 'Only you can see this view.'
                   : 'Shared with everyone who can see this database.'
           }
           search={search}
           setSearch={setSearch}
+          trailing={
+            data.canEdit && !embedded ? <TemplateMenu database={data.database} added={setLastBatch} /> : undefined
+          }
         />
         {data.canEdit && !embedded && (
           <>
@@ -636,7 +733,6 @@ export function DatabaseView({
                 if (!open) setAction(null);
               }}
             />
-            <TemplateMenu database={data.database} added={setLastBatch} />
             <Forms
               database={data.database}
               returnFocus={returnFocus}
@@ -663,6 +759,20 @@ export function DatabaseView({
           />
         </div>
       )}
+      <ConfirmDialog
+        open={confirmSave}
+        onOpenChange={setConfirmSave}
+        title="Hide properties for everyone?"
+        description={
+          <>
+            {draftRemoves.length} {draftRemoves.length === 1 ? 'property' : 'properties'} will be hidden in this view
+            for everyone who can see it. The values stay in the database and you can show them again.
+          </>
+        }
+        confirmLabel="Save for everyone"
+        destructive
+        onConfirm={saveForEveryone}
+      />
       {!computedReady ? (
         preparationError ? (
           <p role="alert">{preparationError}</p>
@@ -683,17 +793,19 @@ export function DatabaseView({
                   Earlier rows
                 </Button>
               )}
-              {rows.metadata && rows.metadata.total === 0 && view.type === 'table' && (
-                <div className="px-3 py-5 space-y-1 text-base">
-                  <p className="font-medium">{data.database.rowCount === 0 ? 'No rows yet' : 'No matching rows'}</p>
-                  <p className="text-muted-foreground">
-                    {data.database.rowCount === 0
-                      ? 'Add a row or import a CSV to get started.'
-                      : 'Try another search or change the filters.'}
-                  </p>
-                </div>
-              )}
-              {rows.metadata ? (
+              {rows.metadata && rows.metadata.total === 0 ? (
+                <EmptyView
+                  noRows={data.database.rowCount === 0}
+                  canEdit={data.canEdit && !data.database.conversion}
+                  onNew={() => void newRow.create()}
+                  onImport={() => setAction('import')}
+                  onClear={() => {
+                    change({ ...config, filters: undefined });
+                    setSearch('');
+                  }}
+                  filtered={filtersOn}
+                />
+              ) : rows.metadata ? (
                 view.type === 'table' ? (
                   <TableGrid
                     databaseId={databaseId}
@@ -708,8 +820,8 @@ export function DatabaseView({
                     hasMore={rows.hasMore}
                     loadMore={rows.loadMore}
                     edit={edit}
-                    paste={(targets, start, values, excluded) =>
-                      void paste(targets, start, values, rows.nextCursor, excluded)
+                    paste={(targets, start, values, hidden) =>
+                      void paste(targets, start, values, rows.nextCursor, hidden)
                     }
                     open={setSelected}
                     configure={change}
@@ -747,9 +859,12 @@ export function DatabaseView({
                       upload={upload}
                     />
                     {rows.hasMore && (
-                      <Button size="sm" variant="ghost" disabled={rows.loading} onClick={rows.loadMore}>
-                        {rows.loading ? 'Loading…' : 'Load more rows'}
-                      </Button>
+                      <div className="db-table-footer">
+                        <span className="tabular-nums">{rows.metadata.total.toLocaleString('en-IN')} items</span>
+                        <Button size="sm" variant="ghost" disabled={rows.loading} onClick={rows.loadMore}>
+                          {rows.loading ? 'Loading…' : 'Load more'}
+                        </Button>
+                      </div>
                     )}
                   </>
                 )
@@ -781,6 +896,80 @@ export function DatabaseView({
     </>
   );
 }
+
+/** A "New" action that cannot create two rows: a second press while one is pending does nothing. */
+function useNewRow(
+  databaseId: Id<'databases'>,
+  add: (args: { databaseId: Id<'databases'>; rows: Values[] }) => Promise<{ batchId: string }>,
+  setLastBatch: (batch: string) => void,
+) {
+  const [pending, setPending] = useState(false);
+  const inFlight = useRef(false);
+  return {
+    pending,
+    create: async () => {
+      if (inFlight.current) return;
+      inFlight.current = true;
+      setPending(true);
+      try {
+        const result = await add({ databaseId, rows: [{}] });
+        setLastBatch(result.batchId);
+      } catch (e) {
+        toast.error(errorText(e));
+      } finally {
+        inFlight.current = false;
+        setPending(false);
+      }
+    },
+  };
+}
+
+function EmptyView({
+  noRows,
+  canEdit,
+  filtered,
+  onNew,
+  onImport,
+  onClear,
+}: {
+  noRows: boolean;
+  canEdit: boolean;
+  filtered: boolean;
+  onNew: () => void;
+  onImport: () => void;
+  onClear: () => void;
+}) {
+  if (!noRows && filtered)
+    return (
+      <div className="db-empty" role="status">
+        <p className="font-medium">No rows match these filters</p>
+        <p className="text-muted-foreground">Try another search, or clear the filters to see every row.</p>
+        <Button size="sm" variant="outline" onClick={onClear}>
+          Clear filters and search
+        </Button>
+      </div>
+    );
+  return (
+    <div className="db-empty" role="status">
+      <p className="font-medium">{noRows ? 'No rows yet' : 'No rows to show'}</p>
+      <p className="text-muted-foreground">
+        {noRows ? 'Add a row, or paste from a spreadsheet, or import a CSV.' : 'This view has no rows right now.'}
+      </p>
+      {canEdit && noRows && (
+        <div className="flex flex-wrap justify-center gap-2">
+          <Button size="sm" onClick={onNew}>
+            <Plus />
+            New row
+          </Button>
+          <Button size="sm" variant="outline" onClick={onImport}>
+            Import CSV
+          </Button>
+        </div>
+      )}
+    </div>
+  );
+}
+
 function Rows({
   databaseId,
   request,

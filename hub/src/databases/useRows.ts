@@ -22,12 +22,29 @@ export function useRows(databaseId: Id<'databases'>, request: ViewRequest, initi
   );
   useEffect(() => {
     if (initial && args[0]?.index === 0)
-      client.prime(api.databases.view, args[0].args, initial, source ?? { ref: api.databases.open, args: { databaseId } });
+      client.prime(
+        api.databases.view,
+        args[0].args,
+        initial,
+        source ?? { ref: api.databases.open, args: { databaseId } },
+      );
     const stops = args.map(({ index, args }) => {
       const watch = client.watchQuery(api.databases.view, args);
       const changed = () => {
         const page = watch.localQueryResult() as ViewResult | undefined;
-        if (page?.cursor) cursors.set(index + 1, page.cursor);
+        const next = page?.cursor ?? null;
+        // A live insert or move can shift a record across this page's boundary. The following page
+        // must start from the new cursor, or that record is skipped, so re-key it. A boundary that
+        // no longer exists retires the later pages instead of restarting them from the top.
+        if (page && (cursors.get(index + 1) ?? null) !== next) {
+          if (next) cursors.set(index + 1, next);
+          else cursors.delete(index + 1);
+          setPages((ps) => {
+            if (next) return ps.includes(index + 1) ? [...ps] : ps;
+            const kept = ps.filter((p) => p <= index);
+            return kept.length === ps.length ? ps : kept;
+          });
+        }
         setRevision((v) => v + 1);
       };
       const stop = watch.onUpdate(changed);
@@ -54,7 +71,7 @@ export function useRows(databaseId: Id<'databases'>, request: ViewRequest, initi
   const byId = new Map<string, ViewResult['rows'][number]>();
   for (const row of shown.flatMap((p) => p?.rows ?? [])) {
     const old = byId.get(row._id);
-    if (!old || old.contextOnly && !row.contextOnly) byId.set(row._id, row);
+    if (!old || (old.contextOnly && !row.contextOnly)) byId.set(row._id, row);
   }
   const rows = [...byId.values()];
   void revision;
