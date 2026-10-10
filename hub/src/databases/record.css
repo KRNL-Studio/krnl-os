@@ -1,0 +1,438 @@
+/* The record (row) page, its side peek, option pickers and the inline database block.
+ * Table styles live in databases.css; rules here are scoped to the record page, the peek and
+ * the document block, or are small shared pieces (checkbox, option picker rows). */
+
+.record-page,
+.record-peek,
+.db-linked-view {
+  font-family: var(--font-sans, 'Geist', system-ui, sans-serif);
+}
+
+/* The header's last crumb is a link on the record page (headless), so let it take the free width. */
+.record-page > header [aria-label='Breadcrumb'] li:last-child {
+  flex: 1 1 0;
+  min-width: 0;
+}
+.record-page > header [data-header-actions] {
+  flex: none;
+}
+
+/* Title: the display face, shown once, in the body. */
+.record-title {
+  display: block;
+  height: auto;
+  min-height: 0;
+  margin: 0;
+  padding: 0;
+  font-family: var(--font-display, 'Bricolage Grotesque', 'Geist', system-ui, sans-serif);
+  font-size: 32px;
+  line-height: 38px;
+  font-weight: 700;
+  letter-spacing: -0.03em;
+  color: var(--ink-900, #17141f);
+  field-sizing: content;
+  overflow-wrap: anywhere;
+}
+.record-title::placeholder {
+  color: var(--ink-400, #aaa5b5);
+}
+.record-peek .record-title {
+  font-size: 26px;
+  line-height: 32px;
+}
+@media (max-width: 767px) {
+  .record-title {
+    font-size: 28px;
+    line-height: 34px;
+  }
+}
+
+.record-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 300px;
+  gap: 40px;
+  padding: 28px 24px 56px;
+}
+@media (max-width: 1023px) {
+  .record-layout {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 32px;
+    padding: 20px 16px 48px;
+  }
+}
+.record-rail {
+  align-self: start;
+  position: sticky;
+  top: 56px;
+}
+@media (max-width: 1023px) {
+  .record-rail {
+    position: static;
+    border-top: 1px solid rgb(23 20 31 / 0.08);
+    padding-top: 20px;
+  }
+}
+
+.record-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.record-section-title {
+  font-size: 15px;
+  line-height: 22px;
+  font-weight: 600;
+  color: var(--ink-800, #2a2634);
+}
+
+.record-group-title {
+  margin: 0 0 6px;
+  font-size: 12px;
+  line-height: 16px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--ink-600, #6e6878);
+}
+.record-group + .record-group {
+  margin-top: 18px;
+  padding-top: 18px;
+  border-top: 1px solid rgb(23 20 31 / 0.08);
+}
+
+.record-props {
+  display: grid;
+  margin: 0;
+}
+.record-prop {
+  display: grid;
+  grid-template-columns: 104px minmax(0, 1fr);
+  gap: 12px;
+  padding: 6px 0;
+  align-items: start;
+}
+.record-prop-label {
+  padding-top: 3px;
+  font-size: 13px;
+  line-height: 18px;
+  color: var(--ink-600, #6e6878);
+  overflow-wrap: anywhere;
+}
+.record-prop-value {
+  min-width: 0;
+  font-size: 13px;
+  line-height: 20px;
+  color: var(--ink-800, #2a2634);
+}
+.record-prop-value > div {
+  min-height: 24px;
+  align-items: flex-start;
+}
+@media (max-width: 767px) {
+  .record-prop {
+    grid-template-columns: 96px minmax(0, 1fr);
+  }
+}
+
+.record-fold {
+  display: flex;
+  width: 100%;
+  align-items: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 0 8px;
+  margin-top: 6px;
+  border-radius: 8px;
+  font-size: 13px;
+  font-weight: 500;
+  line-height: 18px;
+  color: var(--ink-700, #433d4f);
+  text-align: left;
+}
+.record-fold:hover {
+  background: var(--ink-100, #efebe3);
+}
+.record-fold svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  transition: transform 150ms ease;
+}
+@media (max-width: 767px) {
+  .record-fold {
+    min-height: 44px;
+  }
+}
+
+.record-activity-item {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+}
+.record-activity-dot {
+  width: 8px;
+  height: 8px;
+  margin-top: 7px;
+  flex: none;
+  border-radius: 999px;
+  background: var(--ink-300, #cdc9d6);
+  box-shadow: 0 0 0 3px rgb(23 20 31 / 0.04);
+}
+
+.record-composer {
+  display: grid;
+  gap: 8px;
+  padding: 10px 12px 8px;
+  border: 1px solid rgb(23 20 31 / 0.13);
+  border-radius: 10px;
+  background: #fff;
+}
+.record-composer:focus-within {
+  border-color: var(--accent-500, #5b4bff);
+  box-shadow: 0 0 0 3px rgb(91 75 255 / 0.12);
+}
+.record-textarea {
+  width: 100%;
+  min-height: 24px;
+  resize: vertical;
+  border: 0;
+  background: transparent;
+  font-size: 14px;
+  line-height: 22px;
+  outline: none;
+}
+
+.record-comment {
+  display: flex;
+  gap: 10px;
+  align-items: flex-start;
+}
+.record-avatar {
+  display: grid;
+  width: 26px;
+  height: 26px;
+  flex: none;
+  place-items: center;
+  border-radius: 999px;
+  background: var(--ink-100, #efebe3);
+  color: var(--ink-700, #433d4f);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+/* The pencil is always reachable, but quiet until the value is hovered (always visible on touch). */
+.record-page .db-cell-edit,
+.record-peek .db-cell-edit,
+.db-linked-view .db-cell-edit {
+  display: inline-grid;
+  width: 24px;
+  height: 24px;
+  place-items: center;
+  border-radius: 6px;
+  color: var(--ink-500, #8a8496);
+  opacity: 0.35;
+  transition: opacity 120ms ease;
+}
+.record-page .db-cell-edit svg,
+.record-peek .db-cell-edit svg,
+.db-linked-view .db-cell-edit svg {
+  width: 13px;
+  height: 13px;
+}
+.record-page :hover > .db-cell-edit,
+.record-page .db-cell-edit:focus-visible,
+.record-peek :hover > .db-cell-edit,
+.record-peek .db-cell-edit:focus-visible,
+.db-linked-view :hover > .db-cell-edit,
+.db-linked-view .db-cell-edit:focus-visible {
+  opacity: 1;
+}
+.record-page .db-cell-edit:hover,
+.record-peek .db-cell-edit:hover {
+  background: var(--ink-100, #efebe3);
+  color: var(--ink-800, #2a2634);
+}
+@media (hover: none) {
+  .record-page .db-cell-edit,
+  .record-peek .db-cell-edit,
+  .db-linked-view .db-cell-edit {
+    opacity: 0.7;
+  }
+}
+
+/* Checkboxes: the accent colour, a 16px box. Used by cells across the database and the record page. */
+.db-check {
+  width: 16px;
+  height: 16px;
+  accent-color: var(--accent-500, #5b4bff);
+  cursor: pointer;
+}
+.db-check:disabled {
+  cursor: default;
+  opacity: 0.6;
+}
+
+/* Option picker (select, status, multi-select, person). Rows are 32px, 44px on touch. */
+.db-option-row {
+  display: flex;
+  width: 100%;
+  min-height: 32px;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  text-align: left;
+  font-size: 13px;
+  line-height: 18px;
+}
+.db-option-row:hover,
+.db-option-row:focus-visible {
+  background: var(--ink-100, #efebe3);
+  outline: none;
+}
+.db-option-row[aria-selected='true'],
+.db-option-row[aria-checked='true'] {
+  font-weight: 500;
+}
+.db-option-row > svg {
+  width: 14px;
+  height: 14px;
+  color: var(--ink-700, #433d4f);
+}
+@media (max-width: 767px) {
+  .db-option-row {
+    min-height: 44px;
+  }
+}
+
+/* Inline database block inside a document. */
+.db-linked-view {
+  margin: 4px 0 12px;
+  border: 1px solid rgb(23 20 31 / 0.08);
+  border-radius: 12px;
+  background: #fff;
+  overflow: hidden;
+}
+.db-linked-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  padding: 10px 12px 0;
+}
+.db-linked-title {
+  display: inline-flex;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink-900, #17141f);
+}
+.db-linked-title > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.db-linked-title svg {
+  width: 13px;
+  height: 13px;
+  flex: none;
+  color: var(--ink-500, #8a8496);
+}
+.db-linked-tabs {
+  display: flex;
+  min-width: 0;
+  flex: 1 1 auto;
+  align-items: center;
+  gap: 2px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+.db-linked-tab {
+  display: inline-flex;
+  min-height: 28px;
+  flex: none;
+  align-items: center;
+  gap: 6px;
+  padding: 0 8px;
+  border-radius: 6px;
+  font-size: 13px;
+  color: var(--ink-600, #6e6878);
+}
+.db-linked-tab[aria-selected='true'] {
+  background: var(--ink-100, #efebe3);
+  color: var(--ink-900, #17141f);
+  font-weight: 500;
+}
+.db-linked-tab:hover {
+  color: var(--ink-900, #17141f);
+}
+.db-linked-actions {
+  display: flex;
+  margin-left: auto;
+  align-items: center;
+  gap: 4px;
+}
+.db-linked-note {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  margin: 8px 12px 0;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--ink-50, #f7f4ee);
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--ink-700, #433d4f);
+}
+.db-linked-note button {
+  font-weight: 500;
+  color: var(--accent-500, #5b4bff);
+}
+.db-linked-picker {
+  display: grid;
+  gap: 12px;
+  padding: 14px;
+}
+.db-linked-picker-choices {
+  display: grid;
+  gap: 8px;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+@media (max-width: 639px) {
+  .db-linked-picker-choices {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+.db-linked-choice {
+  display: grid;
+  gap: 2px;
+  padding: 10px 12px;
+  border: 1px solid rgb(23 20 31 / 0.13);
+  border-radius: 10px;
+  text-align: left;
+  background: #fff;
+}
+.db-linked-choice:hover {
+  background: var(--ink-50, #f7f4ee);
+}
+.db-linked-choice strong {
+  font-size: 14px;
+  font-weight: 600;
+}
+.db-linked-choice span {
+  font-size: 12px;
+  line-height: 16px;
+  color: var(--ink-600, #6e6878);
+}
+.db-linked-placeholder {
+  margin: 4px 0 12px;
+  padding: 12px 14px;
+  border: 1px dashed rgb(23 20 31 / 0.13);
+  border-radius: 12px;
+  font-size: 13px;
+  color: var(--ink-600, #6e6878);
+}
