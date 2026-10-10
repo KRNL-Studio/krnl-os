@@ -10,7 +10,7 @@ import { convexToJson, jsonToConvex } from 'convex/values';
 import postgres from 'postgres';
 import { createHash } from 'node:crypto';
 import { identify } from './auth';
-import { configure, depsOf, newRoot, runAction, runDueJobs, runHttp, runMutation, runQuery, writesOf, type Root } from './engine/runtime';
+import { authorizedDepsOf, configure, newRoot, topicAccess, type TopicAccess, runAction, runDueJobs, runHttp, runMutation, runQuery, writesOf, type Root } from './engine/runtime';
 import { cleanupExpiredUploads, fileStorage, handleAttachment, handleUpload, serveFile } from './files';
 import { handleMcp, type McpTool } from './mcp';
 import { configuredMcpOrigin, mcpResource } from './mcpConfig';
@@ -68,7 +68,7 @@ async function runCall(root: Root, call: Call) {
   const path = { component: '', udfPath: call.path };
   try {
     const value = call.kind === 'query' ? await runQuery(root, path, args) : call.kind === 'mutation' ? await runMutation(root, path, args) : await runAction(root, path, args);
-    return { status: 'success', value: convexToJson(value as never), deps: call.kind === 'query' ? depsOf(root) : undefined, writes: call.kind === 'query' ? undefined : writesOf(root) };
+    return { status: 'success', value: convexToJson(value as never), deps: call.kind === 'query' ? ([] as { topic: string; tables: string[] }[]) : undefined, writes: call.kind === 'query' ? undefined : writesOf(root) };
   } catch (e) {
     return errorBody(e);
   }
@@ -217,14 +217,20 @@ export async function handle(req: Request, opts: HandlerOptions = {}): Promise<R
       }
       const body = (await req.json().catch(() => null)) as { calls?: Call[] } | null;
       const calls = body && Array.isArray(body.calls) ? body.calls.slice(0, 64) : [];
-      const results = await Promise.all(
+      const done = await Promise.all(
         calls.map(async (c) => {
           // Each call has its own root: its own reads, writes and background work.
           const root = newRoot(identity ?? null);
           const r = await runCall(root, c);
           later.push(...root.background);
-          return r;
+          return { root, r };
         }),
+      );
+      // Topics are handed out after every call has run, against the caller's memberships as
+      // they stand now (a call in this batch may have just created one).
+      let access: Promise<TopicAccess> | undefined;
+      const results = await Promise.all(
+        done.map(async ({ root, r }) => ('deps' in r && r.deps ? { ...r, deps: await authorizedDepsOf(root, (access ??= topicAccess(identity ?? null))) } : r)),
       );
       return json({ results });
     }
