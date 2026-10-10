@@ -191,3 +191,29 @@ test('check-in defaults to a compact personal inbox and issue summaries, with fu
   expect(full.otherAgents).toContainEqual(expect.objectContaining({ agent: 'claude@test', doing: 'Testing' }));
   expect(full.howTo).toContain('atlas_done');
 });
+
+test('check-in stops showing assigned issues and mentions once the agent cannot view them (SEC-3)', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Rohit');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
+  const projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'Vale' });
+  const { key } = await owner.mutation(api.keys.create, { workspaceId, label: 'Test device' });
+  const tokenHash = await sha256(key);
+  const call = (agent: string, action: string, args: object = {}) => t.mutation(internal.agentApi.call, { tokenHash, agent, action, args }) as Promise<any>;
+  await call('codex@test', 'checkin');
+  const members = await owner.query(api.members.list, { workspaceId });
+  const agentId = members.find((m) => m.member.name === 'codex@test')!.member._id;
+  const w = await owner.query(api.workspaces.get, { workspaceId });
+  const channelId = w!.channels.find((c) => c.projectId === projectId)!._id;
+  await owner.mutation(api.issues.create, { projectId, title: 'Fix login', assigneeId: agentId });
+  await owner.mutation(api.messages.send, { channelId, body: `<@${agentId}> look at the login secret` });
+
+  const before = await call('codex@test', 'checkin', { full: true });
+  expect(before.yourIssues).toHaveLength(1);
+  expect(before.waiting.map((n: any) => n.kind).sort()).toEqual(['assigned', 'mention']);
+
+  await owner.mutation(api.members.setAccess, { memberId: agentId, perms: { chat: 'none', issues: 'none', docs: 'none', boards: 'none', agents: 'none' } });
+  const after = await call('codex@test', 'checkin', { full: true });
+  expect(after.yourIssues).toEqual([]);
+  expect(after.waiting).toEqual([]);
+});

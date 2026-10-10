@@ -493,21 +493,47 @@ export function access(ctx: Ctx, m: Doc<'members'>) {
       }
       return { projectId: doc.projectId, folderId: top.folderId };
     },
-    /** Whether an inbox item still points at something this member can see. */
+    /** Whether a run's source is still there and in a folder this member can open. A run whose issue or
+     *  channel has been deleted fails closed: its words are not shown to anyone who is not an owner. */
+    runFoldersOpen: async (run: Doc<'runs'>) => {
+      if (run.issueId) {
+        const i = await ctx.db.get('issues', run.issueId);
+        if (!i || !(await a.open(i.folderId))) return false;
+      }
+      if (run.channelId) {
+        const c = await ctx.db.get('channels', run.channelId);
+        if (!c || !(await a.open(c.folderId))) return false;
+      }
+      return true;
+    },
+    /** Whether this member may see a run: agents access to its project, and its sources open to them. The
+     *  browser and the agent API both ask this, so they cannot disagree. */
+    runVisible: async (run: Doc<'runs'>) => (await a.can({ projectId: run.projectId }, 'agents', 'view')) && (await a.runFoldersOpen(run)),
+    /** Whether an inbox item still points at something this member can see now: each thing it names, in its
+     *  own feature and folder. A thing that cannot be found fails closed. */
     seesNotice: async (n: Doc<'notifications'>) => {
-      if (!(await a.hidesAny())) return true;
       if (n.issueId) {
         const i = await ctx.db.get('issues', n.issueId);
-        if (i && !(await a.open(i.folderId))) return false;
+        if (!i || !(await a.can({ projectId: i.projectId, folderId: i.folderId }, 'issues', 'view'))) return false;
       }
-      const channelId = n.channelId ?? (n.messageId ? (await ctx.db.get('messages', n.messageId))?.channelId : undefined);
+      let channelId = n.channelId;
+      if (!channelId && n.messageId) {
+        const m = await ctx.db.get('messages', n.messageId);
+        if (!m) return false;
+        channelId = m.channelId;
+      }
       if (channelId) {
         const c = await ctx.db.get('channels', channelId);
-        if (c && !(await a.open(c.folderId))) return false;
+        if (!c || !(await a.can({ projectId: c.projectId, folderId: c.folderId }, 'chat', 'view'))) return false;
       }
       if (n.docId) {
         const d = await ctx.db.get('docs', n.docId);
-        if (d && !(await a.open((await a.docPlace(d)).folderId))) return false;
+        const place = d ? await a.docPlace(d).catch(() => null) : null;
+        if (!place || !(await a.can(place, 'docs', 'view'))) return false;
+      }
+      if (n.runId) {
+        const r = await ctx.db.get('runs', n.runId);
+        if (!r || !(await a.runVisible(r))) return false;
       }
       return true;
     },

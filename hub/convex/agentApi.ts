@@ -772,7 +772,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
         : {}),
       waiting,
       yourIssues: await Promise.all(
-        (await filterAsync(assigned, async (i) => i.status !== 'done' && i.status !== 'canceled' && (await ac.open(i.folderId)))).map((i) => (full ? issueOut(ctx, i, ac) : issueSummary(i))),
+        (await filterAsync(assigned, async (i) => i.status !== 'done' && i.status !== 'canceled' && (await ac.can(i, 'issues', 'view')))).map((i) => (full ? issueOut(ctx, i, ac) : issueSummary(i))),
       ),
       ...(full ? {
         otherAgents: others,

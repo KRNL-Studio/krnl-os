@@ -79,3 +79,24 @@ test('only the author edits; admins can delete; a root with replies keeps its th
   expect(thread!.root.message.body).toMatch(/deleted/);
   expect(thread!.replies).toHaveLength(1);
 });
+
+test('an inbox item goes once its channel or issue feature is no longer open to the member (SEC-3, INBOX-1)', async () => {
+  const { t, owner, ws, vale, valeChat } = await world();
+  const all = { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'edit', agents: 'none' } as const;
+  const guest = await join(t, owner, ws, 'Client', { projectId: vale, perms: all });
+  const members = await owner.query(api.members.list, { workspaceId: ws });
+  const clientId = members.find((m) => m.member.name === 'Client')!.member._id;
+  await owner.mutation(api.messages.send, { channelId: valeChat, body: `<@${clientId}> the launch note is private` });
+  await owner.mutation(api.issues.create, { projectId: vale, title: 'Pricing', assigneeId: clientId });
+  expect((await guest.who.query(api.inbox.list, { workspaceId: ws })).map((i) => i.n.kind).sort()).toEqual(['assigned', 'mention']);
+
+  // Chat turned off: the mention goes, the issue assignment stays.
+  await owner.mutation(api.members.setAccess, { memberId: clientId, projectId: vale, perms: { ...all, chat: 'none' } });
+  expect((await guest.who.query(api.inbox.list, { workspaceId: ws })).map((i) => i.n.kind)).toEqual(['assigned']);
+  expect(await guest.who.query(api.inbox.unreadCount, { workspaceId: ws })).toBe(1);
+
+  // Project access gone: nothing about it, and its unread count drops to zero.
+  await owner.mutation(api.members.setAccess, { memberId: clientId, projectId: vale, perms: null });
+  expect(await guest.who.query(api.inbox.list, { workspaceId: ws })).toEqual([]);
+  expect(await guest.who.query(api.inbox.unreadCount, { workspaceId: ws })).toBe(0);
+});
