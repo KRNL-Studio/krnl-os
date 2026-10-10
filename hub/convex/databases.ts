@@ -746,6 +746,16 @@ export const convertProperty = mutation({
         } catch {
           cleared++;
         }
+        // A converted person or file must pass the checks an ordinary write makes, or it is cleared.
+        if (after !== null)
+          try {
+            await references(ctx, me, [a.property], { [a.property.id]: after } as Values, row.pageId);
+          } catch (error) {
+            // Only a validation failure clears a value; any other fault must not drop data silently.
+            if (!(error && typeof error === 'object' && Symbol.for('ConvexError') in error)) throw error;
+            after = null;
+            cleared++;
+          }
       }
       const values = { ...row.values, [old.id]: after };
       rows.push({

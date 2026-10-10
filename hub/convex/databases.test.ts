@@ -631,3 +631,21 @@ test('undoing a row import leaves rows that gained a comment, a page edit or not
   });
   expect(undonePlain).toMatchObject({ conflicts: 0, restored: 1 });
 });
+test('converting text to a person clears values that are not workspace members', async () => {
+  const { owner, databaseId } = await fixture();
+  await owner.mutation(api.databases.properties, {
+    databaseId,
+    properties: [...properties, { id: 'owner', name: 'Owner', type: 'text' }],
+  });
+  const { ids } = await owner.mutation(api.databases.rowsAdd, {
+    databaseId,
+    rows: [{ title: 'Assigned', owner: 'not-a-member' }],
+  });
+  const converted = await owner.mutation(api.databases.convertProperty, {
+    databaseId,
+    property: { id: 'owner', name: 'Owner', type: 'person' },
+    batchId: 'convert-owner',
+  });
+  expect(converted).toMatchObject({ cursor: null, cleared: 1 });
+  expect((await owner.query(api.databases.row, { databaseId, rowId: ids[0] }))!.values.owner).toBeNull();
+});
