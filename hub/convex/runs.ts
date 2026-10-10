@@ -330,7 +330,9 @@ export async function finish(ctx: MutationCtx, run: Doc<'runs'>, status: Doc<'ru
   const outcome = status === 'done' ? 'finished' : status === 'cancelled' ? 'was stopped' : 'failed';
   const last = (tail ?? run.tail ?? '').trim().split('\n').slice(-15).join('\n');
   // Only somewhere no wider than the run's issue and channel; with nowhere that narrow, only its starter hears.
-  const channelId = status === 'cancelled' ? undefined : await reportChannel(ctx, run);
+  // A run whose issue was deleted has nowhere to report about it: it still ends and is released.
+  const issueGone = !!run.issueId && !(await ctx.db.get('issues', run.issueId));
+  const channelId = status === 'cancelled' || issueGone ? undefined : await reportChannel(ctx, run);
   const channel = channelId ? await ctx.db.get('channels', channelId) : null;
   let reported = status === 'cancelled';
   if (channel && atLeast((await permsAt(ctx, agent, channel)).chat, 'comment')) {

@@ -72,6 +72,19 @@ test("an agent never gets more than its device key allows", async () => {
   await expect(as('claude-code@macbook', 'issue_add', { title: 'Nope', project: 'Site' })).rejects.toThrow(/edit access to issues/);
 });
 
+test('a run whose issue was deleted still ends and is released (AG-10)', async () => {
+  const { t, owner, workspaceId, as } = await paired();
+  await as('claude-code@macbook', 'checkin', {});
+  const host = (await owner.query(api.members.list, { workspaceId })).find((m) => m.member.name === 'claude-code@macbook')!.member._id;
+  const projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'Site' });
+  const { id: issueId } = await owner.mutation(api.issues.create, { projectId, title: 'Gone soon' });
+  const runId = await owner.action(api.runs.start, { agentId: host, prompt: 'Work on it', issueId, projectId });
+  expect(await as('claude-code@macbook', 'run_claim', { id: runId, device: 'macbook', runner: 'r1' })).toMatchObject({ won: true });
+  await owner.mutation(api.issues.remove, { issueId });
+  await expect(as('claude-code@macbook', 'run_update', { id: runId, status: 'done', exit: 0 })).resolves.toMatchObject({ status: 'done' });
+  expect(await t.run((ctx) => ctx.db.get('runs', runId))).toMatchObject({ status: 'done', releasedAt: expect.any(Number) });
+});
+
 test('an invited device never takes over an existing agent identity (SEC-2)', async () => {
   const { t, owner, workspaceId, as } = await paired();
   await as('codex@macbook', 'checkin', { doing: 'mine' });
