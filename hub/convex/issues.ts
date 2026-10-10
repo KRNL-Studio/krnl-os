@@ -366,6 +366,32 @@ export const update = mutation({
   },
 });
 
+const COLUMN_MAX = 5000;
+
+/** A card a drop is placed beside must still be in the column dropped into. Someone may have moved it meanwhile. */
+async function beside(ctx: QueryCtx, issue: Doc<'issues'>, id: Id<'issues'>, status: Status) {
+  if (id === issue._id) fail('bad_request', 'A card cannot be placed beside itself');
+  const card = await ctx.db.get('issues', id);
+  if (!card || card.projectId !== issue.projectId || card.status !== status)
+    fail('conflict', 'That card has moved. Refresh the board and try again');
+  return card;
+}
+
+/** Renumbers a column, in its order with `issue` put just below `above`, so there is room again between cards. */
+async function reorder(ctx: MutationCtx, issue: Doc<'issues'>, status: Status, above: Doc<'issues'>) {
+  const order = (
+    await ctx.db
+      .query('issues')
+      .withIndex('by_projectId_and_status_and_rank', (q) => q.eq('projectId', issue.projectId).eq('status', status))
+      .take(COLUMN_MAX)
+  ).filter((c) => c._id !== issue._id);
+  order.splice(order.findIndex((c) => c._id === above._id) + 1, 0, issue);
+  for (const [i, c] of order.entries()) {
+    const rank = (i + 1) * 1024;
+    if (c.rank !== rank || c._id === issue._id) await ctx.db.patch('issues', c._id, { rank });
+  }
+}
+
 /** Drag on the board: into a column, between two cards. */
 export const move = mutation({
   args: {
@@ -379,16 +405,17 @@ export const move = mutation({
     const issue = await ctx.db.get('issues', issueId);
     if (!issue) fail('not_found', 'No such issue');
     const me = await requireMember(ctx, issue.workspaceId);
+    await assertCanAt(ctx, me, issue, 'issues', 'edit', 'issue');
+    const above = before ? await beside(ctx, issue, before, status) : null;
+    const below = after ? await beside(ctx, issue, after, status) : null;
     if (status !== issue.status) await updateIssue(ctx, me, issueId, { status });
-    else await assertCanAt(ctx, me, issue, 'issues', 'edit', 'issue');
-    const above = before ? await ctx.db.get('issues', before) : null;
-    const below = after ? await ctx.db.get('issues', after) : null;
-    let rank: number;
-    if (above && below) rank = (above.rank + below.rank) / 2;
-    else if (above) rank = above.rank + 1024;
-    else if (below) rank = below.rank - 1024;
-    else return null;
-    await ctx.db.patch('issues', issueId, { rank });
+    if (above && below) {
+      const rank = (above.rank + below.rank) / 2;
+      // Halving runs out of floating-point room after about 40 drops into one gap. Then the column is renumbered.
+      if (above.rank < rank && rank < below.rank) await ctx.db.patch('issues', issueId, { rank });
+      else await reorder(ctx, issue, status, above);
+    } else if (above) await ctx.db.patch('issues', issueId, { rank: above.rank + 1024 });
+    else if (below) await ctx.db.patch('issues', issueId, { rank: below.rank - 1024 });
     return null;
   },
 });

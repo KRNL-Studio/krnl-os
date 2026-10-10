@@ -115,3 +115,37 @@ test('issues a member cannot see do not use up the project list', async () => {
   expect(list!.rows.map((r) => r.issue.title)).toEqual(['Visible', 'Visible and done']);
 });
 
+test('repeated drops into the same gap keep the column in order', async () => {
+  const { owner, vale } = await world();
+  const top = await owner.mutation(api.issues.create, { projectId: vale, title: 'Top' });
+  const x = await owner.mutation(api.issues.create, { projectId: vale, title: 'X' });
+  const y = await owner.mutation(api.issues.create, { projectId: vale, title: 'Y' });
+  // Column: Top, X, Y. Each drop puts a card right under Top, between Top and the card now below it.
+  await owner.mutation(api.issues.move, { issueId: x.id, status: 'todo', before: top.id, after: y.id });
+  for (let n = 0; n < 60; n++) {
+    const [card, below] = n % 2 ? [x, y] : [y, x];
+    await owner.mutation(api.issues.move, { issueId: card.id, status: 'todo', before: top.id, after: below.id });
+  }
+  const rows = (await owner.query(api.issues.list, { projectId: vale }))!.rows.filter((r) => r.issue.status === 'todo');
+  expect(rows.map((r) => r.issue.title).slice(0, 1)).toEqual(['Top']);
+  expect(rows).toHaveLength(3);
+  const ranks = rows.map((r) => r.issue.rank);
+  expect(ranks).toEqual([...ranks].sort((a, b) => a - b));
+  expect(new Set(ranks).size).toBe(3);
+});
+
+test('a drop anchored on a card that is no longer in that column, or in another project, is refused', async () => {
+  const { owner, ws, vale } = await world();
+  await owner.mutation(api.issues.create, { projectId: vale, title: 'A' });
+  const b = await owner.mutation(api.issues.create, { projectId: vale, title: 'B' });
+  const m = await owner.mutation(api.issues.create, { projectId: vale, title: 'M' });
+  const other = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Other' });
+  const foreign = await owner.mutation(api.issues.create, { projectId: other, title: 'Foreign' });
+  await owner.mutation(api.issues.update, { issueId: b.id, status: 'done' });
+  await expect(owner.mutation(api.issues.move, { issueId: m.id, status: 'todo', before: b.id })).rejects.toThrow(/moved/);
+  await expect(owner.mutation(api.issues.move, { issueId: m.id, status: 'todo', after: foreign.id })).rejects.toThrow(/moved/);
+  await expect(owner.mutation(api.issues.move, { issueId: m.id, status: 'todo', before: m.id })).rejects.toThrow(/itself/);
+  const todo = (await owner.query(api.issues.list, { projectId: vale }))!.rows.filter((r) => r.issue.status === 'todo');
+  expect(todo.map((r) => r.issue.title)).toEqual(['A', 'M']);
+});
+
