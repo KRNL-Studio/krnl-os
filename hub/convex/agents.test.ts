@@ -85,6 +85,23 @@ test('a run whose issue was deleted still ends and is released (AG-10)', async (
   expect(await t.run((ctx) => ctx.db.get('runs', runId))).toMatchObject({ status: 'done', releasedAt: expect.any(Number) });
 });
 
+test('a cancellation still reaches the runner after many newer cancelled runs have ended (AG-11)', async () => {
+  const { owner, workspaceId, as } = await paired();
+  await as('claude-code@macbook', 'checkin', {});
+  const host = (await owner.query(api.members.list, { workspaceId })).find((m) => m.member.name === 'claude-code@macbook')!.member._id;
+  const active = await owner.action(api.runs.start, { agentId: host, prompt: 'Long job' });
+  expect(await as('claude-code@macbook', 'run_claim', { id: active, device: 'macbook', runner: 'r1' })).toMatchObject({ won: true });
+  for (let i = 0; i < 55; i++) {
+    const id = await owner.action(api.runs.start, { agentId: host, prompt: `Quick ${i}` });
+    await as('claude-code@macbook', 'run_claim', { id, device: 'macbook', runner: 'r1' });
+    await owner.mutation(api.runs.cancel, { runId: id });
+    await as('claude-code@macbook', 'run_update', { id, status: 'cancelled' });
+  }
+  await owner.mutation(api.runs.cancel, { runId: active });
+  const poll = (await as('claude-code@macbook', 'runner_poll', { device: 'macbook', agents: ['claude-code@macbook'] })) as { cancelled: string[] };
+  expect(poll.cancelled).toEqual([active]);
+});
+
 test('an invited device never takes over an existing agent identity (SEC-2)', async () => {
   const { t, owner, workspaceId, as } = await paired();
   await as('codex@macbook', 'checkin', { doing: 'mine' });

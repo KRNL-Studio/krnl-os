@@ -1368,19 +1368,14 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
         }
       }
     }
-    // Runs this device marked running that someone has since cancelled: only this device's are read.
+    // Runs this device is running that someone has since cancelled and that have not ended. Only this
+    // key's runs are read, and finished ones are filtered out before the limit, so they cannot hide these.
     const cancelled = await ctx.db
       .query('runs')
-      .withIndex('by_workspaceId_and_status_and_device', (q) => q.eq('workspaceId', me.workspaceId).eq('status', 'cancelled').eq('device', device))
-      .order('desc')
+      .withIndex('by_deviceKeyId_and_status', (q) => q.eq('deviceKeyId', key._id).eq('status', 'cancelled'))
+      .filter((q) => q.eq(q.field('endedAt'), undefined))
       .take(50);
-    const ownedCancelled = [];
-    for (const r of cancelled) {
-      if (r.endedAt) continue;
-      const agent = await ctx.db.get('members', r.agentId);
-      if (agent?.agent?.keyId === key._id) ownedCancelled.push(r._id);
-    }
-    return { runs: out, cancelled: ownedCancelled, update: key.updateRequestedAt ?? null };
+    return { runs: out, cancelled: cancelled.map((r) => r._id), update: key.updateRequestedAt ?? null };
   },
 
   /** Claim a queued run. A transaction: exactly one runner wins. Someone else's run is claimed only

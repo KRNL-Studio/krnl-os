@@ -745,7 +745,13 @@ async function launch(run, started = () => {}, claim = {}, attempt = {}) {
     if (!fresh && Date.now() - entry.lastSent < RUN_BEAT_MS) return;
     if (fresh) entry.lastTail = tail;
     entry.lastSent = Date.now();
-    api('run_update', fresh ? { id: run.id, tail } : { id: run.id }).catch((e) => log(`${fresh ? 'tail' : 'heartbeat'}: ${e.message}`));
+    api('run_update', fresh ? { id: run.id, tail } : { id: run.id })
+      // Atlas answers a heartbeat with the run's status: a stopped run's process is stopped too, even when
+      // the cycle's list of cancellations missed it.
+      .then((reply) => {
+        if (reply?.status === 'cancelled') terminate(entry, 'cancelled');
+      })
+      .catch((e) => log(`${fresh ? 'tail' : 'heartbeat'}: ${e.message}`));
   }, Math.min(TAIL_MS, RUN_BEAT_MS));
   entry.timeout = setTimeout(() => terminate(entry, 'timeout'), cfg.timeoutMinutes * 60_000);
 
