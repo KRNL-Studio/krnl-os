@@ -69,6 +69,12 @@ export class ErrorBoundary extends Component<{ children: ReactNode }, { error: R
         <div className={this.state.chunk ? 'flex min-h-dvh items-center justify-center p-8' : 'bg-red-500/20 border border-red-500/50 p-8 flex flex-col gap-4 container mx-auto'}>
           {!this.state.chunk && <h1 className="text-xl font-bold">Caught an error while rendering:</h1>}
           {this.state.error}
+          {!this.state.chunk && (
+            // Without a way back, one render error would need a hard reload to clear.
+            <button type="button" className="self-start rounded-md border px-3 py-1.5 text-sm" onClick={() => this.setState({ error: null })}>
+              Try again
+            </button>
+          )}
         </div>
       );
     }
