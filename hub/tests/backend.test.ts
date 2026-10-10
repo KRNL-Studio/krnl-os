@@ -311,6 +311,7 @@ test('live imports preserve paging without refetching views or waking a differen
   const off = client.subscribe(name, args, () => {});
   const current = () => client.current(name, args).value;
   await expect.poll(() => current()?.rows.length).toBe(0);
+  await client.query(api.users.me, {}); // let the refresh that a new subscription makes go out first
   const before = requests.filter((p) => p === name).length;
   await client.mutation(api.databases.rowsAdd, { databaseId: b, rows: [{ title: 'Unrelated' }] });
   expect(requests.filter((p) => p === name)).toHaveLength(before);
@@ -374,6 +375,8 @@ test('nested live parent expansion controls refresh when children are added or d
   const current = () => client.current(name, args).value;
   await expect.poll(() => current()?.rows.length).toBe(1);
   expect(current().rows[0].hasChildren).toBe(false);
+  // The first load, then the refresh that joining the topic makes. Count only once both have gone out.
+  await expect.poll(() => requests.filter((p) => p === name).length).toBe(2);
   const before = requests.filter((p) => p === name).length;
   const child = await client.mutation(api.databaseSubitems.add, { databaseId, rowId: ids[0] });
   expect(current().rows[0].hasChildren).toBe(true);
@@ -396,6 +399,8 @@ test('linked initial pages and their primed row subscriptions receive row patche
   const offSource = client.subscribe(sourceName, sourceArgs, () => {});
   const source = () => client.current(sourceName, sourceArgs).value;
   await expect.poll(() => source()?.status).toBe('ready');
+  // The embed's load, then the refresh that joining its topic makes.
+  await expect.poll(() => requests.filter((p) => p === sourceName).length).toBe(2);
   const args = { databaseId, request: { ...source().request, cursor: null, limit: 100 } };
   client.prime(api.databases.view, args, source().initial, { ref: api.databaseLinked.open, args: sourceArgs });
   const name = nameOf(api.databases.view);
