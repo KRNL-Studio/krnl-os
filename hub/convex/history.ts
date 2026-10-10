@@ -400,15 +400,53 @@ export async function searchLabels(ctx: QueryCtx, userId: Id<'users'>, a: Facets
   };
 }
 
-/** A run of messages from one session, if it is the user's. */
+/** Text bytes a window may hold in each direction. A single message is always included, so a
+ *  window never comes back empty while messages remain; the cursors say where the next one starts. */
+const WINDOW_BYTES = 1024 * 1024;
+const WINDOW_READ = 8;
+
+/** Messages of a session in seq order, forward from `start` (up to `end`) or backward from `start`
+ *  (down to `floor`), stopping once the byte budget is spent. Reads are small batches, so memory is bounded. */
+async function windowRows(ctx: QueryCtx, sessionId: Id<'historySessions'>, bounds: { from: number; to: number }, backward: boolean) {
+  const rows: Doc<'historyMessages'>[] = [];
+  let bytes = 0;
+  let edge = backward ? bounds.to : bounds.from;
+  let full = false;
+  while (!full && (backward ? edge > bounds.from : edge < bounds.to)) {
+    const lo = backward ? bounds.from : edge;
+    const hi = backward ? edge : bounds.to;
+    const batch = await ctx.db
+      .query('historyMessages')
+      .withIndex('by_sessionId_and_seq', (q) => q.eq('sessionId', sessionId).gte('seq', lo).lt('seq', hi))
+      .order(backward ? 'desc' : 'asc')
+      .take(WINDOW_READ);
+    if (!batch.length) break;
+    for (const m of batch) {
+      const size = new TextEncoder().encode(m.text).byteLength;
+      if (rows.length && bytes + size > WINDOW_BYTES) {
+        full = true;
+        break;
+      }
+      rows.push(m);
+      bytes += size;
+      edge = backward ? m.seq : m.seq + 1;
+    }
+  }
+  return rows;
+}
+
+/** A run of messages from one session, if it is the user's. `next` and `prev` are the sequence
+ *  numbers where the following and the preceding window start, so a client pages by what came back. */
 export async function sessionWindow(ctx: QueryCtx, userId: Id<'users'>, sessionId: Id<'historySessions'>, from: number, limit: number) {
   const s = await ctx.db.get('historySessions', sessionId);
   if (!s || s.userId !== userId) return null;
   const start = Math.max(0, from);
-  const rows = await ctx.db
-    .query('historyMessages')
-    .withIndex('by_sessionId_and_seq', (q) => q.eq('sessionId', sessionId).gte('seq', start).lt('seq', start + Math.min(Math.max(limit, 1), 200)))
-    .collect();
+  const size = Math.min(Math.max(limit, 1), 200);
+  const forward = await windowRows(ctx, sessionId, { from: start, to: start + size }, false);
+  const next = forward.length ? forward[forward.length - 1].seq + 1 : start;
+  const earlier = start > 0 ? await windowRows(ctx, sessionId, { from: Math.max(0, start - size), to: start }, true) : [];
+  const prev = earlier.length ? earlier[earlier.length - 1].seq : start;
+  const rows = forward;
   const items = await ctx.db.query('historyItems').withIndex('by_sessionId', (q) => q.eq('sessionId', sessionId)).take(20);
   const parent = s.parent ? await sessionBy(ctx, userId, s.source, s.parent) : null;
   const children = await ctx.db.query('historySessions').withIndex('by_userId_and_parent', (q) => q.eq('userId', userId).eq('parent', s.sourceId)).take(30);
@@ -417,6 +455,8 @@ export async function sessionWindow(ctx: QueryCtx, userId: Id<'users'>, sessionI
     parent: parent ? { id: parent._id, title: nameOf(parent) } : null,
     children: children.filter((c) => c.source === s.source).map((c) => ({ id: c._id, title: nameOf(c), messages: c.messageCount })),
     from: start,
+    next,
+    prev,
     messages: rows.map((m) => ({ seq: m.seq, role: m.role, at: m.at, text: m.text })),
     items: items.map((i) => ({ type: i.type, seq: i.seq, text: i.text, state: i.state, flagged: i.flagged })),
   };

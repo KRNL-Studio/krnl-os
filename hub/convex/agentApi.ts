@@ -1081,7 +1081,8 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const nextFrom = thread.length ? thread[thread.length - 1].seq + 1 : w.from;
     return {
       title: w.session.title, project: w.session.project, source: w.session.source, summary: w.session.summary, decisionsAndOpenWork: w.items, messages: w.session.messageCount, from: w.from,
-      thread, nextFrom, isDone: !w.messages.length || (thread.length === w.messages.length && w.messages.length < Math.min(Number(a.limit) || 30, 60)),
+      // A window can come back short because of its byte budget; it is the end only when nothing follows it.
+      thread, nextFrom, isDone: !w.messages.length || nextFrom >= w.session.messageCount,
     };
   },
 

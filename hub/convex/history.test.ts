@@ -121,6 +121,29 @@ test('an export names its own project, and the same id from another source is a 
   expect(projects.map((p) => p.name).sort()).toEqual(['chatgpt', 'claude.ai']);
 });
 
+test('a window of large messages is bounded in bytes, and paging by its cursors reaches every message', async () => {
+  const { send, rohit } = await world();
+  const big = 'x'.repeat(300_000);
+  await send([session({ messages: Array.from({ length: 10 }, (_, i) => msg(i % 2 ? 'assistant' : 'user', `${i}:${big}`)) })]);
+  const sessionId = (await rohit.query(api.history.list, { paginationOpts: { numItems: 5, cursor: null } })).page[0]._id;
+  const seen: number[] = [];
+  let from = 0;
+  for (let i = 0; i < 20; i++) {
+    const w = (await rohit.query(api.history.messages, { sessionId, from, limit: 60 }))!;
+    expect(w.messages.length).toBeGreaterThan(0);
+    expect(w.messages.reduce((n, m) => n + m.text.length, 0)).toBeLessThanOrEqual(1024 * 1024);
+    seen.push(...w.messages.map((m) => m.seq));
+    if (w.next >= w.session.messageCount) break;
+    from = w.next;
+  }
+  expect(seen).toEqual([0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  // Earlier from the middle of the session starts where the window before it begins.
+  const middle = (await rohit.query(api.history.messages, { sessionId, from: 6, limit: 60 }))!;
+  expect(middle.messages[0].seq).toBe(6);
+  expect(middle.prev).toBe(3);
+  expect((await rohit.query(api.history.messages, { sessionId, from: middle.prev, limit: 60 }))!.next).toBe(6);
+});
+
 test('the map gets the decisions and open work of every session it draws, across projects', async () => {
   const { t, send, tokenHash, rohit } = await world();
   await send([
