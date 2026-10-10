@@ -1,5 +1,6 @@
 import { afterEach, expect, test, vi } from 'vitest';
 import { api, internal } from './_generated/api';
+import type { Id } from './_generated/dataModel';
 import { sha256 } from './keys';
 import { setup, signIn } from '../tests/setup';
 
@@ -171,7 +172,7 @@ test('expired queued runs neither block newer work nor can be claimed (SEC-14, A
   const host = (await owner.query(api.members.list, { workspaceId })).find((m) => m.member.name === 'claude-code@macbook')!.member._id;
   const start = Date.now();
   const spy = vi.spyOn(Date, 'now').mockReturnValue(start);
-  const stale: string[] = [];
+  const stale: Id<'runs'>[] = [];
   for (let i = 0; i < 20; i++) stale.push(await owner.action(api.runs.start, { agentId: host, prompt: `Old ${i}` }));
   // The device is offline for more than a day: all twenty expire, and a fresh run is queued.
   spy.mockReturnValue(start + 25 * 60 * 60_000);
