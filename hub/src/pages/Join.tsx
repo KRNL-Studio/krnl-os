@@ -77,17 +77,17 @@ export function Join({ embedded = false }: { embedded?: boolean }) {
         >
           <InputOTPGroup>
             {[0, 1, 2, 3].map((i) => (
-              <InputOTPSlot key={i} index={i} className="size-12 font-mono text-xl uppercase sm:size-14 sm:text-2xl" />
+              <InputOTPSlot key={i} index={i} className="size-12 font-mono text-xl uppercase sm:size-14 sm:text-xl" />
             ))}
           </InputOTPGroup>
           <InputOTPSeparator />
           <InputOTPGroup>
             {[4, 5, 6, 7].map((i) => (
-              <InputOTPSlot key={i} index={i} className="size-12 font-mono text-xl uppercase sm:size-14 sm:text-2xl" />
+              <InputOTPSlot key={i} index={i} className="size-12 font-mono text-xl uppercase sm:size-14 sm:text-xl" />
             ))}
           </InputOTPGroup>
         </InputOTP>
-        <p id="room-code-error" role="alert" className="min-h-5 text-sm text-destructive">
+        <p id="room-code-error" role="alert" className="min-h-5 text-base text-destructive">
           {error}
         </p>
         <Button type="submit" size="lg" className="w-full max-w-xs" disabled={code.length !== 8 || busy}>
@@ -95,7 +95,7 @@ export function Join({ embedded = false }: { embedded?: boolean }) {
         </Button>
       </form>
       {!embedded && (
-        <p className="mt-8 text-sm text-muted-foreground">
+        <p className="mt-8 text-base text-muted-foreground">
           No code? <Link className="text-primary underline-offset-4 hover:underline" to="/welcome">Start your own workspace</Link>
         </p>
       )}

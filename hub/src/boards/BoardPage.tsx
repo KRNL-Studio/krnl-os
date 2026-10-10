@@ -13,7 +13,8 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Empty, PageHeader } from '@/shell/PageHeader';
-import { useProject, useWorkspace } from '@/shell/workspace';
+import { homeCrumb } from '@/shell/crumbs';
+import { useWorkspace } from '@/shell/workspace';
 import { useMentionables } from '@/chat/Composer';
 import { errorText } from '@/lib/errors';
 import { cn } from '@/lib/utils';
@@ -53,7 +54,6 @@ function BoardPage() {
   const { projectId, boardId } = useParams();
   const w = useWorkspace();
   const mobile = useIsMobile() || window.matchMedia('(pointer: coarse)').matches;
-  const entry = useProject(projectId);
   const id = boardId as Id<'boards'>;
   const backend = useConvex();
   const load = useQuery(api.boards.load, { boardId: id });
@@ -333,18 +333,11 @@ function BoardPage() {
     >
       {!presenting && (
         <PageHeader
-          back={{ to: base, label: 'Back to boards' }}
-          crumbs={
-            <Link to={base} className="flex items-center gap-1.5 hover:text-foreground">
-              <span
-                className="size-2.5 rounded-sm"
-                style={{ background: entry?.project.color ?? w.workspace.color }}
-                aria-hidden
-              />
-              {entry?.project.name ?? w.workspace.name} · Boards
-            </Link>
-          }
-          title={
+          trail={[
+            homeCrumb(w, projectId),
+            { label: 'Boards', to: base },
+            {
+              label: (
             <input
               aria-label="Board name"
               value={name}
@@ -358,7 +351,9 @@ function BoardPage() {
               onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
               className="w-full min-w-0 rounded bg-transparent font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
             />
-          }
+              ),
+            },
+          ]}
         >
           <Button size="sm" onClick={() => command('present')} disabled={!ready}>
             <Play /> Present
@@ -390,7 +385,7 @@ function BoardPage() {
         </p>
       )}
       {load === undefined ? (
-        <p className="p-6 text-sm text-muted-foreground">Opening…</p>
+        <p className="p-6 text-base text-muted-foreground">Opening…</p>
       ) : (
         <iframe
           key={id}

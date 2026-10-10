@@ -71,7 +71,7 @@ function FolderNode({ folder, tree, items, root }: { folder: Folder; tree: Folde
         {...drop.props}
         {...dragProps({ kind: 'folder', id: folder._id, projectId: folder.projectId }, canOrganise)}
         className={cn(
-          'folder-row group/folder flex h-7 min-w-0 items-center rounded-md text-[13px] text-sidebar-foreground hover:bg-sidebar-accent max-md:h-11 max-md:text-[15px]',
+          'folder-row group/folder flex h-7 min-w-0 items-center rounded-md text-sm text-sidebar-foreground hover:bg-sidebar-accent max-md:h-11 max-md:text-md',
           pathname === to && 'bg-sidebar-accent font-medium text-sidebar-accent-foreground',
           drop.over && 'bg-primary/10 ring-1 ring-primary/40',
         )}

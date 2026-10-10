@@ -87,7 +87,7 @@ function PagePickerResults({
   return (
     <div className="mt-2" aria-live="polite" aria-busy={page === undefined}>
       {page === undefined ? (
-        <p className="text-sm text-muted-foreground">Searching…</p>
+        <p className="text-base text-muted-foreground">Searching…</p>
       ) : hits.length ? (
         <ul className="max-h-60 overflow-auto rounded border">
           {hits.map((hit) => (
@@ -110,7 +110,7 @@ function PagePickerResults({
           ))}
         </ul>
       ) : (
-        <p className="text-sm text-muted-foreground">
+        <p className="text-base text-muted-foreground">
           {page.isDone ? 'No matching pages on this page.' : 'No results on this page. Continue searching below.'}
         </p>
       )}

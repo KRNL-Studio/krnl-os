@@ -18,17 +18,89 @@
   --font-heading: var(--font-sans);
   --font-display: 'Bricolage Grotesque Variable', 'Geist Variable', ui-sans-serif, system-ui, sans-serif;
   --font-serif: 'Instrument Serif', Georgia, 'Times New Roman', serif;
-  /* One colour per room, used for icons, tints and project dots. */
+  --font-sans: 'Geist Variable', ui-sans-serif, system-ui, sans-serif;
+  --font-mono: 'Geist Mono Variable', ui-monospace, 'SF Mono', Menlo, monospace;
+
+  /* Type scale: eight steps, each with its line height. Use these names, never text-[Npx]. */
+  --text-2xs: 0.6875rem; --text-2xs--line-height: 1rem;      /* 11: kbd, counts, metadata */
+  --text-xs: 0.75rem; --text-xs--line-height: 1rem;          /* 12: captions, timestamps, badges */
+  --text-sm: 0.8125rem; --text-sm--line-height: 1.125rem;    /* 13: dense rows, page titles, toolbars */
+  --text-base: 0.875rem; --text-base--line-height: 1.25rem;  /* 14: sidebar, forms, body UI */
+  --text-md: 0.9375rem; --text-md--line-height: 1.375rem;    /* 15: phone body, chat prose */
+  --text-lg: 1.0625rem; --text-lg--line-height: 1.625rem;    /* 17: doc prose, phone titles */
+  --text-xl: 1.375rem; --text-xl--line-height: 1.75rem;      /* 22: section heads */
+  --text-2xl: 2rem; --text-2xl--line-height: 2.375rem;       /* 32: project and doc display */
+  --tracking-display: -0.03em;
+
+  /* Neutrals: a warm ink ramp. Dark mode inverts it in .dark. */
+  --color-paper: var(--paper);
+  --color-ink-900: var(--ink-900);
+  --color-ink-800: var(--ink-800);
+  --color-ink-700: var(--ink-700);
+  --color-ink-600: var(--ink-600);
+  --color-ink-500: var(--ink-500);
+  --color-ink-400: var(--ink-400);
+  --color-ink-300: var(--ink-300);
+  --color-ink-200: var(--ink-200);
+  --color-ink-100: var(--ink-100);
+  --color-ink-50: var(--ink-50);
+
+  /* One accent. */
+  --color-accent-50: var(--accent-50);
+  --color-accent-100: var(--accent-100);
+  --color-accent-500: var(--accent-500);
+  --color-accent-600: var(--accent-600);
+  --color-accent-ink: var(--accent-ink);
+
+  /* Semantic pairs: text colour and tinted fill. */
+  --color-success-fg: var(--success-fg);
+  --color-success-bg: var(--success-bg);
+  --color-warning-fg: var(--warning-fg);
+  --color-warning-bg: var(--warning-bg);
+  --color-danger-fg: var(--danger-fg);
+  --color-danger-bg: var(--danger-bg);
+  --color-info-fg: var(--info-fg);
+  --color-info-bg: var(--info-bg);
+
+  /* Status pills: one shape, these hues. */
+  --color-status-backlog-fg: var(--status-backlog-fg);
+  --color-status-backlog-bg: var(--status-backlog-bg);
+  --color-status-todo-fg: var(--status-todo-fg);
+  --color-status-todo-bg: var(--status-todo-bg);
+  --color-status-progress-fg: var(--status-progress-fg);
+  --color-status-progress-bg: var(--status-progress-bg);
+  --color-status-review-fg: var(--status-review-fg);
+  --color-status-review-bg: var(--status-review-bg);
+  --color-status-done-fg: var(--status-done-fg);
+  --color-status-done-bg: var(--status-done-bg);
+  --color-status-blocked-fg: var(--status-blocked-fg);
+  --color-status-blocked-bg: var(--status-blocked-bg);
+  --color-status-info-fg: var(--status-info-fg);
+  --color-status-info-bg: var(--status-info-bg);
+
+  /* Extra hues for database select options. Never status. */
+  --color-hue-teal-fg: var(--hue-teal-fg);
+  --color-hue-teal-bg: var(--hue-teal-bg);
+  --color-hue-orange-fg: var(--hue-orange-fg);
+  --color-hue-orange-bg: var(--hue-orange-bg);
+  --color-hue-pink-fg: var(--hue-pink-fg);
+  --color-hue-pink-bg: var(--hue-pink-bg);
+
+  /* Area tints: navigation icons and project dots only. */
+  --color-area-chat: var(--area-chat);
+  --color-area-issues: var(--area-issues);
+  --color-area-knowledge: var(--area-knowledge);
+  --color-area-boards: var(--area-boards);
+  --color-area-agents: var(--area-agents);
+  --color-area-inbox: var(--area-inbox);
+  /* The original room names keep working. */
   --color-room-chat: var(--room-chat);
   --color-room-issues: var(--room-issues);
   --color-room-docs: var(--room-docs);
   --color-room-boards: var(--room-boards);
   --color-room-agents: var(--room-agents);
   --color-room-inbox: var(--room-inbox);
-  --font-sans: 'Geist Variable', ui-sans-serif, system-ui, sans-serif;
-  --font-mono: 'Geist Mono Variable', ui-monospace, 'SF Mono', Menlo, monospace;
-  --shadow-panel: var(--elev-panel);
-  --shadow-raised: var(--elev-raised);
+
   --color-sidebar-ring: var(--sidebar-ring);
   --color-sidebar-border: var(--sidebar-border);
   --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
@@ -60,81 +132,206 @@
   --color-card: var(--card);
   --color-foreground: var(--foreground);
   --color-background: var(--background);
-  --radius-sm: calc(var(--radius) * 0.6);
-  --radius-md: calc(var(--radius) * 0.8);
-  --radius-lg: var(--radius);
-  --radius-xl: calc(var(--radius) * 1.4);
-  --radius-2xl: calc(var(--radius) * 1.8);
-  --radius-3xl: calc(var(--radius) * 2.2);
-  --radius-4xl: calc(var(--radius) * 2.6);
+
+  /* Radii: four steps on a 10 px base (xs, sm, md, lg), plus xl for large panels. */
+  --radius-xs: 4px;
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 10px;
+  --radius-xl: 14px;
+  --radius-2xl: 14px;
+  --radius-3xl: 14px;
+  --radius-4xl: 14px;
+
+  --shadow-panel: var(--elev-2);
+  --shadow-raised: var(--elev-1);
 }
 
 :root {
-  /* Atlas light: warm paper, ink, one iris accent and a colour per room.
-     The sidebar is the paper; content sits on a lifted white panel. */
-  --background: #fffefc;
-  --foreground: #17141f;
-  --card: #ffffff;
-  --card-foreground: #17141f;
-  --popover: #ffffff;
-  --popover-foreground: #17141f;
-  --primary: #5b4bff;
+  /* Atlas light: warm paper, warm ink, one iris accent. The sidebar is the paper; content sits on a lifted panel. */
+  --ink-900: #17141f;
+  --ink-800: #2a2634;
+  --ink-700: #433d4f;
+  --ink-600: #6e6878;
+  --ink-500: #8a8496;
+  --ink-400: #aaa5b5;
+  --ink-300: #cdc9d6;
+  --ink-200: #e4e0ea;
+  --ink-100: #efebe3;
+  --ink-50: #f7f4ee;
+  --paper: #fffefc;
+  --white: #ffffff;
+
+  --accent-50: #efebff;
+  --accent-100: #e0d9ff;
+  --accent-500: #5b4bff;
+  --accent-600: #4c3de8;
+  --accent-ink: #2b2270;
+
+  --success-fg: #0f7a57;
+  --success-bg: #dff5ec;
+  --warning-fg: #8a5a00;
+  --warning-bg: #fff1c7;
+  --danger-fg: #c81e3a;
+  --danger-bg: #ffe4e9;
+  --info-fg: #1f5fbf;
+  --info-bg: #e2edff;
+
+  --status-backlog-fg: var(--ink-600);
+  --status-backlog-bg: var(--ink-100);
+  --status-todo-fg: var(--ink-800);
+  --status-todo-bg: var(--ink-200);
+  --status-progress-fg: var(--warning-fg);
+  --status-progress-bg: var(--warning-bg);
+  --status-review-fg: #5b3fd6;
+  --status-review-bg: #ece7ff;
+  --status-done-fg: var(--success-fg);
+  --status-done-bg: var(--success-bg);
+  --status-blocked-fg: var(--danger-fg);
+  --status-blocked-bg: var(--danger-bg);
+  --status-info-fg: var(--info-fg);
+  --status-info-bg: var(--info-bg);
+
+  --hue-teal-fg: #0b7285;
+  --hue-teal-bg: #d9f3f6;
+  --hue-orange-fg: #b4500f;
+  --hue-orange-bg: #ffe8d6;
+  --hue-pink-fg: #b02a63;
+  --hue-pink-bg: #fde4ef;
+
+  --area-chat: #2e8bff;
+  --area-issues: #e0557a;
+  --area-knowledge: #1aa37f;
+  --area-boards: #d89a00;
+  --area-agents: #0f9d8f;
+  --area-inbox: #ff8a4c;
+  --room-chat: var(--area-chat);
+  --room-issues: var(--area-issues);
+  --room-docs: var(--area-knowledge);
+  --room-boards: var(--area-boards);
+  --room-agents: var(--area-agents);
+  --room-inbox: var(--area-inbox);
+
+  --background: var(--paper);
+  --foreground: var(--ink-900);
+  --card: var(--white);
+  --card-foreground: var(--ink-900);
+  --popover: var(--white);
+  --popover-foreground: var(--ink-900);
+  --primary: var(--accent-500);
   --primary-foreground: #ffffff;
   --secondary: #f3f0ea;
   --secondary-foreground: #241f2e;
   --muted: #f4f1eb;
-  --muted-foreground: #6e6878;
-  --accent: #efebff;
-  --accent-foreground: #2b2270;
-  --destructive: #e5354f;
+  --muted-foreground: var(--ink-600);
+  --accent: var(--accent-50);
+  --accent-foreground: var(--accent-ink);
+  --destructive: var(--danger-fg);
   --border: rgb(23 20 31 / 0.09);
   --input: rgb(23 20 31 / 0.13);
-  --ring: #7b6dff;
+  --ring: var(--accent-500);
   --chart-1: #5b4bff;
   --chart-2: #2e8bff;
   --chart-3: #12b886;
   --chart-4: #ffc02e;
   --chart-5: #ff4f7b;
-  --radius: 0.7rem;
-  --sidebar: #f7f4ee;
+  --radius: 0.625rem;
+  --sidebar: var(--ink-50);
   --sidebar-foreground: #4a4453;
-  --sidebar-primary: #5b4bff;
+  --sidebar-primary: var(--accent-500);
   --sidebar-primary-foreground: #ffffff;
-  --sidebar-accent: #ffffff;
-  --sidebar-accent-foreground: #17141f;
+  --sidebar-accent: var(--white);
+  --sidebar-accent-foreground: var(--ink-900);
   --sidebar-border: rgb(23 20 31 / 0.08);
-  --sidebar-ring: #7b6dff;
-  --room-chat: #2e8bff;
-  --room-issues: #ff4f7b;
-  --room-docs: #12b886;
-  --room-boards: #f0a800;
-  --room-agents: #8b6bff;
-  --room-inbox: #ff8a4c;
-  --elev-panel: 0 0 0 1px rgb(23 20 31 / 0.07), 0 1px 2px rgb(23 20 31 / 0.04), 0 8px 24px -12px rgb(23 20 31 / 0.12);
-  --elev-raised: 0 0 0 1px rgb(23 20 31 / 0.07), 0 1px 2px rgb(23 20 31 / 0.05), 0 6px 16px -8px rgb(23 20 31 / 0.12);
+  --sidebar-ring: var(--accent-500);
+
+  /* Two elevations: raised (lists, cards, menus) and panel (the content card). */
+  --elev-1: 0 0 0 1px rgb(23 20 31 / 0.07), 0 1px 2px rgb(23 20 31 / 0.05), 0 6px 16px -8px rgb(23 20 31 / 0.12);
+  --elev-2: 0 0 0 1px rgb(23 20 31 / 0.07), 0 1px 2px rgb(23 20 31 / 0.04), 0 8px 24px -12px rgb(23 20 31 / 0.12);
+  --elev-raised: var(--elev-1);
+  --elev-panel: var(--elev-2);
+  /* One focus ring, used by every control through the base outline below. */
+  --focus-ring: 0 0 0 2px var(--paper), 0 0 0 4px rgb(91 75 255 / 0.5);
   --glow: rgb(91 75 255 / 0.16);
 }
 
 .dark {
-  /* Atlas dark: warm ink rather than grey, the same accents a little lifted. */
-  --background: #1a1720;
-  --foreground: #f2eff7;
-  --card: #1f1c26;
-  --card-foreground: #f2eff7;
+  /* Atlas dark: warm ink rather than grey, with the same hues a little lifted. */
+  --ink-900: #f2eff7;
+  --ink-800: #ece8f4;
+  --ink-700: #d3cee0;
+  --ink-600: #a39db0;
+  --ink-500: #8a8496;
+  --ink-400: #6e6878;
+  --ink-300: #433d4f;
+  --ink-200: #2c2739;
+  --ink-100: #26222e;
+  --ink-50: #1f1c26;
+  --paper: #1a1720;
+  --white: #1f1c26;
+
+  --accent-50: #2c2745;
+  --accent-100: #3a3360;
+  --accent-500: #7b6dff;
+  --accent-600: #8f84ff;
+  --accent-ink: #e4e0ff;
+
+  --success-fg: #5fd4a8;
+  --success-bg: #12392c;
+  --warning-fg: #f3c25a;
+  --warning-bg: #3d300f;
+  --danger-fg: #ff7a8f;
+  --danger-bg: #3f1620;
+  --info-fg: #7fb2ff;
+  --info-bg: #142a4d;
+
+  --status-backlog-fg: #a39db0;
+  --status-backlog-bg: #26222e;
+  --status-todo-fg: #d3cee0;
+  --status-todo-bg: #2c2739;
+  --status-progress-fg: var(--warning-fg);
+  --status-progress-bg: var(--warning-bg);
+  --status-review-fg: #b4a8ff;
+  --status-review-bg: #2a2350;
+  --status-done-fg: var(--success-fg);
+  --status-done-bg: var(--success-bg);
+  --status-blocked-fg: var(--danger-fg);
+  --status-blocked-bg: var(--danger-bg);
+  --status-info-fg: var(--info-fg);
+  --status-info-bg: var(--info-bg);
+
+  --hue-teal-fg: #6fd3e0;
+  --hue-teal-bg: #0f3138;
+  --hue-orange-fg: #ffb27a;
+  --hue-orange-bg: #3d2412;
+  --hue-pink-fg: #ff8fbf;
+  --hue-pink-bg: #3d1729;
+
+  --area-chat: #5aa6ff;
+  --area-issues: #ff7a9a;
+  --area-knowledge: #3fd2a0;
+  --area-boards: #ffcf5a;
+  --area-agents: #4fd1c0;
+  --area-inbox: #ffa574;
+
+  --background: var(--paper);
+  --foreground: var(--ink-900);
+  --card: var(--white);
+  --card-foreground: var(--ink-900);
   --popover: #231f2b;
-  --popover-foreground: #f2eff7;
-  --primary: #7b6dff;
+  --popover-foreground: var(--ink-900);
+  --primary: var(--accent-500);
   --primary-foreground: #ffffff;
   --secondary: #2a2633;
   --secondary-foreground: #ece8f4;
   --muted: #26222e;
-  --muted-foreground: #a39db0;
-  --accent: #2c2745;
-  --accent-foreground: #e4e0ff;
-  --destructive: #ff5a73;
+  --muted-foreground: var(--ink-600);
+  --accent: var(--accent-50);
+  --accent-foreground: var(--accent-ink);
+  --destructive: var(--danger-fg);
   --border: rgb(255 255 255 / 0.08);
   --input: rgb(255 255 255 / 0.12);
-  --ring: #8f84ff;
+  --ring: var(--accent-600);
   --chart-1: #8f84ff;
   --chart-2: #5aa6ff;
   --chart-3: #3fd2a0;
@@ -142,20 +339,18 @@
   --chart-5: #ff7a9a;
   --sidebar: #121016;
   --sidebar-foreground: #bfb9ca;
-  --sidebar-primary: #7b6dff;
+  --sidebar-primary: var(--accent-500);
   --sidebar-primary-foreground: #ffffff;
   --sidebar-accent: rgb(255 255 255 / 0.07);
   --sidebar-accent-foreground: #f7f5fb;
   --sidebar-border: rgb(255 255 255 / 0.07);
-  --sidebar-ring: #8f84ff;
-  --room-chat: #5aa6ff;
-  --room-issues: #ff7a9a;
-  --room-docs: #3fd2a0;
-  --room-boards: #ffcf5a;
-  --room-agents: #a792ff;
-  --room-inbox: #ffa574;
-  --elev-panel: 0 0 0 1px rgb(255 255 255 / 0.07), 0 1px 0 0 rgb(255 255 255 / 0.04) inset, 0 8px 24px -8px rgb(0 0 0 / 0.5);
-  --elev-raised: 0 1px 0 0 rgb(255 255 255 / 0.05) inset, 0 0 0 1px rgb(255 255 255 / 0.08), 0 8px 24px -8px rgb(0 0 0 / 0.6);
+  --sidebar-ring: var(--accent-600);
+
+  --elev-1: 0 1px 0 0 rgb(255 255 255 / 0.05) inset, 0 0 0 1px rgb(255 255 255 / 0.08), 0 8px 24px -8px rgb(0 0 0 / 0.6);
+  --elev-2: 0 0 0 1px rgb(255 255 255 / 0.07), 0 1px 0 0 rgb(255 255 255 / 0.04) inset, 0 8px 24px -8px rgb(0 0 0 / 0.5);
+  --elev-raised: var(--elev-1);
+  --elev-panel: var(--elev-2);
+  --focus-ring: 0 0 0 2px var(--paper), 0 0 0 4px rgb(123 109 255 / 0.6);
   --glow: rgb(123 109 255 / 0.22);
 }
 
@@ -224,7 +419,7 @@
   letter-spacing: var(--doc-heading-tracking, -0.02em);
   line-height: 1.2;
 }
-[data-doc-font='serif'] .bn-container .bn-editor { font-size: 17px; }
+[data-doc-font='serif'] .bn-container .bn-editor { font-size: var(--text-lg); }
 .bn-container { --bn-colors-editor-background: transparent; }
 /* BlockNote leaves 54px for its drag handle; on a phone there is none, so give the room to the text. */
 @media (max-width: 639px) { .bn-container .bn-editor { padding-inline: 12px; } }

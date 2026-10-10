@@ -1,20 +1,42 @@
-import { ArrowLeft, ChevronRight, Search } from 'lucide-react';
-import { Link } from 'react-router';
+import { Search } from 'lucide-react';
 import { SidebarTrigger } from '@/components/ui/sidebar';
 import { Button } from '@/components/ui/button';
+import { Breadcrumb, type Crumb } from '@/components/ui/breadcrumb';
 import { useShellActions } from './workspace';
 import { Separator } from '@/components/ui/separator';
 
-/** The strip at the top of every page: where you are, and what you can do here. */
-export function PageHeader({ title, children, crumbs, back }: { title: React.ReactNode; crumbs?: React.ReactNode; children?: React.ReactNode; back?: { to: string; label: string } }) {
+export type { Crumb };
+
+/**
+ * The strip at the top of every page. `trail` is where you are (`Project › Section › Item`),
+ * and its last crumb is the page's heading, so the title is shown once. A page with no trail
+ * shows `title` alone. On a phone the trail collapses to a back arrow and the parent's name.
+ */
+export function PageHeader({
+  trail,
+  title,
+  headless,
+  children,
+}: {
+  trail?: Crumb[];
+  title?: React.ReactNode;
+  /** The heading is in the page body: the header shows the crumbs only. */
+  headless?: boolean;
+  children?: React.ReactNode;
+}) {
   const { openPalette } = useShellActions();
+  const items: Crumb[] = trail?.length ? trail : [{ label: title }];
+  const top = items.length === 1;
   return (
     <header className="atlas-header sticky top-0 z-10 flex h-12 shrink-0 items-center gap-2 border-b border-border/70 bg-background/85 px-3 backdrop-blur-xl backdrop-saturate-150 md:px-4">
-      {back ? <Button data-mobile-only className="md:hidden" variant="ghost" size="icon-sm" aria-label={back.label} render={<Link to={back.to} />}><ArrowLeft /></Button> : <SidebarTrigger className="md:hidden" aria-label="Open navigation" />}
-      <Separator orientation="vertical" className="mr-1 h-4! self-center md:hidden" />
-      <div className="flex min-w-0 flex-1 items-center gap-1.5 text-sm">
-        {crumbs && <span className="hidden shrink-0 items-center gap-1.5 text-muted-foreground sm:flex">{crumbs}<ChevronRight className="size-3.5 opacity-50" aria-hidden /></span>}
-        <h1 className="min-w-0 truncate text-[13px] font-medium tracking-tight">{title}</h1>
+      {top && (
+        <>
+          <SidebarTrigger className="md:hidden" aria-label="Open navigation" />
+          <Separator orientation="vertical" className="mr-1 h-4! self-center md:hidden" />
+        </>
+      )}
+      <div className="flex min-w-0 flex-1 items-center">
+        <Breadcrumb items={items} headless={headless} />
       </div>
       <div data-header-actions className="flex shrink-0 items-center gap-1.5">
         {children}

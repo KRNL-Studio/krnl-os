@@ -47,10 +47,10 @@ export function Inbox() {
       </PageHeader>
       <div className="mx-auto w-full max-w-3xl px-3 py-4">
         <div className="animate-rise px-1 pt-3 pb-5 sm:pt-5">
-          <h2 className="font-display text-[1.75rem] leading-tight font-bold tracking-[-0.03em]">
+          <p className="text-md font-medium">
             {greeting()}, <span className="font-serif font-normal tracking-normal italic">{w.me.name.split(' ')[0]}</span>
-          </h2>
-          <p className="mt-1 text-sm text-muted-foreground">
+          </p>
+          <p className="mt-1 text-base text-muted-foreground">
             {items === undefined ? '\u00a0' : unread ? `${unread} unread ${unread === 1 ? 'item is' : 'items are'} waiting for you.` : 'You are all caught up.'}
           </p>
         </div>
@@ -86,12 +86,12 @@ function GetStarted() {
   return (
     <section className="animate-rise mt-6 rounded-2xl bg-card p-2 shadow-raised" aria-label="Get started">
       <h3 className="px-3 pt-2 pb-1 font-display text-lg font-bold tracking-[-0.02em]">Get started</h3>
-      <p className="px-3 pb-2 text-sm text-muted-foreground">A project holds a team's issues, docs, boards and chat. Start with one.</p>
+      <p className="px-3 pb-2 text-base text-muted-foreground">A project holds a team's issues, docs, boards and chat. Start with one.</p>
       {w.me.role !== 'guest' && (
         <button type="button" className={step} onClick={newProject}>
           <span className={icon}><FolderPlus className="size-4" aria-hidden /></span>
           <span className="min-w-0 flex-1">
-            <span className="block text-sm font-medium">Make your first project</span>
+            <span className="block text-base font-medium">Make your first project</span>
             <span className="block text-xs text-muted-foreground">Then add an issue, a doc and a board to it</span>
           </span>
           <ArrowRight className="size-4 text-muted-foreground opacity-50 transition-opacity group-hover:opacity-100" aria-hidden />
@@ -101,7 +101,7 @@ function GetStarted() {
         <button type="button" className={step} onClick={invite}>
           <span className={icon}><UserPlus className="size-4" aria-hidden /></span>
           <span className="min-w-0 flex-1">
-            <span className="block text-sm font-medium">Invite someone</span>
+            <span className="block text-base font-medium">Invite someone</span>
             <span className="block text-xs text-muted-foreground">Make a room code for a teammate or an agent</span>
           </span>
           <ArrowRight className="size-4 text-muted-foreground opacity-50 transition-opacity group-hover:opacity-100" aria-hidden />
@@ -111,7 +111,7 @@ function GetStarted() {
         <Link to={`/w/${w.workspace._id}/chat/${general._id}`} className={step}>
           <span className={icon}><Hash className="size-4" aria-hidden /></span>
           <span className="min-w-0 flex-1">
-            <span className="block text-sm font-medium">Say hello in #{general.name}</span>
+            <span className="block text-base font-medium">Say hello in #{general.name}</span>
             <span className="block text-xs text-muted-foreground">Everyone in the workspace is here</span>
           </span>
           <ArrowRight className="size-4 text-muted-foreground opacity-50 transition-opacity group-hover:opacity-100" aria-hidden />
@@ -145,7 +145,7 @@ function Row({ item }: { item: Item }) {
     <li className={cn('inbox-row group flex items-start gap-3 px-4 py-3.5 transition-colors hover:bg-muted/40', !n.readAt && 'bg-primary/[0.035]')}>
       {actor ? <Avatar name={actor.name} agent={actor.kind === 'agent'} size={28} /> : <k.icon className="size-7 p-1 text-muted-foreground" aria-hidden />}
       <button type="button" onClick={open} className="min-w-0 flex-1 text-left">
-        <span className="flex items-center gap-2 text-sm">
+        <span className="flex items-center gap-2 text-base">
           {!n.readAt && <span className="size-2 shrink-0 rounded-full bg-primary" aria-label="Unread" />}
           <span className="inbox-title truncate font-medium">{n.title}</span>
         </span>
@@ -154,7 +154,7 @@ function Row({ item }: { item: Item }) {
           {actor ? `${actor.name} · ` : ''}
           {k.label} · {formatDistanceToNowStrict(n._creationTime, { addSuffix: true })}
         </span>
-        {n.preview && <span className="inbox-preview mt-1 line-clamp-2 block text-sm text-muted-foreground">{n.preview}</span>}
+        {n.preview && <span className="inbox-preview mt-1 line-clamp-2 block text-base text-muted-foreground">{n.preview}</span>}
       </button>
       <DropdownMenu>
         <DropdownMenuTrigger render={<Button data-mobile-only className="hidden" variant="ghost" size="icon-sm" aria-label={`Actions for ${n.title}`} />}><MoreHorizontal /></DropdownMenuTrigger>

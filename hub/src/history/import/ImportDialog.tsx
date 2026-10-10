@@ -95,7 +95,7 @@ export function ImportDialog({ open, onOpenChange, base }: { open: boolean; onOp
               className={cn('flex cursor-pointer flex-col items-center gap-2 rounded-xl border-2 border-dashed px-4 py-8 text-center transition-colors hover:bg-muted/40 keyboard-focus-within:ring-3 keyboard-focus-within:ring-ring/50', over && 'border-primary bg-primary/5')}
             >
               <FileArchive className="size-7 text-muted-foreground" aria-hidden />
-              <span className="text-sm font-medium">Choose the export .zip, or drop it here</span>
+              <span className="text-base font-medium">Choose the export .zip, or drop it here</span>
               <span className="text-xs text-muted-foreground">or its conversations.json</span>
               <input type="file" accept=".zip,.json,application/zip,application/json" className="sr-only" onChange={(e) => void choose(e.target.files?.[0])} />
             </label>
@@ -108,14 +108,14 @@ export function ImportDialog({ open, onOpenChange, base }: { open: boolean; onOp
 
         {step.s === 'scanning' && (
           <div className="space-y-2 py-4" role="status">
-            <p className="flex items-center gap-2 text-sm"><LoaderCircle className="size-4 animate-spin" aria-hidden /> Reading {name}…</p>
+            <p className="flex items-center gap-2 text-base"><LoaderCircle className="size-4 animate-spin" aria-hidden /> Reading {name}…</p>
             <Bar frac={step.frac} />
           </div>
         )}
 
         {step.s === 'preview' && (
           <div className="space-y-3">
-            <dl className="grid grid-cols-2 gap-2 text-sm">
+            <dl className="grid grid-cols-2 gap-2 text-base">
               <Stat label="Conversations" value={n(step.p.conversations)} note={step.p.conversations > step.p.freshConversations ? `${n(step.p.freshConversations)} new or longer` : undefined} />
               <Stat label="Messages" value={n(step.p.messages)} note={step.p.fresh < step.p.messages ? `${n(step.p.fresh)} to send` : undefined} />
             </dl>
@@ -130,13 +130,13 @@ export function ImportDialog({ open, onOpenChange, base }: { open: boolean; onOp
               </ul>
             )}
             <p className="flex items-start gap-2 text-xs text-muted-foreground"><ShieldCheck className="mt-0.5 size-3.5 shrink-0 text-room-docs" aria-hidden /> {step.p.redacted ? `${n(step.p.redacted)} secrets (keys, tokens, passwords) were replaced with [redacted] before anything is sent.` : 'No keys, tokens or passwords were found. Anything that looks like one is replaced before it is sent.'}</p>
-            {step.p.fresh === 0 && <p className="text-sm font-medium">Everything in this file is already imported.</p>}
+            {step.p.fresh === 0 && <p className="text-base font-medium">Everything in this file is already imported.</p>}
           </div>
         )}
 
         {step.s === 'sending' && (
           <div className="space-y-2 py-4" role="status">
-            <p className="flex items-center gap-2 text-sm"><LoaderCircle className="size-4 animate-spin" aria-hidden /> Importing… {n(step.sent)} of {n(step.p.fresh)} messages</p>
+            <p className="flex items-center gap-2 text-base"><LoaderCircle className="size-4 animate-spin" aria-hidden /> Importing… {n(step.sent)} of {n(step.p.fresh)} messages</p>
             <Bar frac={Math.max(step.frac, step.p.fresh ? step.sent / step.p.fresh : 0)} />
             <p className="text-xs text-muted-foreground">You can close this tab and run the import again later: it carries on where it stopped.</p>
           </div>
@@ -145,13 +145,13 @@ export function ImportDialog({ open, onOpenChange, base }: { open: boolean; onOp
         {step.s === 'done' && (
           <div className="flex flex-col items-center gap-2 py-6 text-center" role="status">
             <CheckCircle2 className="size-8 text-room-docs" aria-hidden />
-            <p className="text-sm font-medium">Imported {n(step.messages)} messages from {n(step.conversations)} conversations.</p>
+            <p className="text-base font-medium">Imported {n(step.messages)} messages from {n(step.conversations)} conversations.</p>
             <p className="text-xs text-muted-foreground">Run the label command on your computer to sort them into topics on the map.</p>
           </div>
         )}
 
         {step.s === 'error' && (
-          <p role="alert" className="rounded-lg bg-destructive/10 px-3 py-2 text-sm text-destructive">{step.message}</p>
+          <p role="alert" className="rounded-lg bg-destructive/10 px-3 py-2 text-base text-destructive">{step.message}</p>
         )}
 
         <DialogFooter>
@@ -180,7 +180,7 @@ function Stat({ label, value, note }: { label: string; value: string; note?: str
   return (
     <div className="rounded-xl bg-muted/50 px-3 py-2">
       <dt className="text-xs text-muted-foreground">{label}</dt>
-      <dd className="font-display text-2xl font-bold tracking-[-0.03em] tabular-nums">{value}</dd>
+      <dd className="font-display text-xl font-bold tracking-[-0.03em] tabular-nums">{value}</dd>
       {note && <dd className="text-xs text-muted-foreground">{note}</dd>}
     </div>
   );

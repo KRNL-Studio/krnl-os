@@ -289,7 +289,7 @@ export function ImportExport({
             <Button variant="outline" disabled={!!exporting} onClick={() => void exportCsv()}>
               Export CSV
             </Button>
-            <p className="text-sm text-muted-foreground">Visible properties and matching rows.</p>
+            <p className="text-base text-muted-foreground">Visible properties and matching rows.</p>
             <Button
               variant="outline"
               disabled={!!exporting || (includeRelated && !relatedDatabases)}
@@ -297,15 +297,15 @@ export function ImportExport({
             >
               Export JSON
             </Button>
-            <p className="text-sm text-muted-foreground">All rows, views and page content.</p>
+            <p className="text-base text-muted-foreground">All rows, views and page content.</p>
             {database.properties.some((p) => p.type === 'relation') && (
-              <label className="text-sm flex gap-2 items-center">
+              <label className="text-base flex gap-2 items-center">
                 <input type="checkbox" checked={includeRelated} onChange={(e) => setIncludeRelated(e.target.checked)} />
                 Include related databases
               </label>
             )}
             {exporting && (
-              <p className="text-sm text-muted-foreground" role="status">
+              <p className="text-base text-muted-foreground" role="status">
                 Exporting {exporting}…
               </p>
             )}
@@ -333,7 +333,7 @@ export function ImportExport({
           <div className="p-5 space-y-4 db-controls">
             {source === 'sheet' ? (
               <fieldset disabled={busy || fetching || count > 0} className="space-y-3">
-                <label className="block text-sm">
+                <label className="block text-base">
                   Google Sheets link
                   <input
                     aria-label="Google Sheets link"
@@ -356,7 +356,7 @@ export function ImportExport({
                 </Button>
                 {tabs.length > 0 && (
                   <>
-                    <label className="flex items-center gap-2 text-sm">
+                    <label className="flex items-center gap-2 text-base">
                       Tab
                       <select
                         aria-label="Sheet tab"
@@ -385,7 +385,7 @@ export function ImportExport({
               </fieldset>
             ) : (
               <label
-                className="block border-2 border-dashed rounded-lg p-5 text-sm"
+                className="block border-2 border-dashed rounded-lg p-5 text-base"
                 onDragOver={(e) => e.preventDefault()}
                 onDrop={(e) => {
                   e.preventDefault();
@@ -407,7 +407,7 @@ export function ImportExport({
             )}
             {parsed && (
               <>
-                <p className="text-sm text-muted-foreground">
+                <p className="text-base text-muted-foreground">
                   {parsed.records.length.toLocaleString('en-IN')} rows · {parsed.headers.length} columns
                 </p>
                 <fieldset disabled={busy || count > 0} className="space-y-3">
@@ -415,7 +415,7 @@ export function ImportExport({
                     const property = mapping[i];
                     const isNew = property && !database.properties.some((p) => p.id === property.id);
                     return (
-                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-sm items-center border-b pb-2" key={i}>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-base items-center border-b pb-2" key={i}>
                         <span className="truncate" title={name}>
                           {name}
                           <small className="block text-muted-foreground truncate">{parsed.records[0]?.[i]}</small>
@@ -499,7 +499,7 @@ export function ImportExport({
                       </div>
                     );
                   })}
-                  <label className="flex gap-2 items-center text-sm">
+                  <label className="flex gap-2 items-center text-base">
                     Key column
                     <select
                       aria-label="Import key column"
@@ -555,7 +555,7 @@ export function ImportExport({
               </>
             )}
             {notice && (
-              <p className="text-sm text-destructive" role="alert">
+              <p className="text-base text-destructive" role="alert">
                 {notice}
                 {count > 0 ? ' Completed batches are kept. Undo the batch from the database to start over.' : ''}
               </p>

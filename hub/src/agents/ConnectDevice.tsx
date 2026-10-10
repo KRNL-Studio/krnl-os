@@ -95,13 +95,13 @@ export function ConnectDevice({ onClose }: { onClose: () => void }) {
             </div>
             <Copyable text={command} label="setup command" />
             {!status || status.state === 'waiting' ? (
-              <p className="flex items-center gap-2 text-sm text-muted-foreground" role="status">
+              <p className="flex items-center gap-2 text-base text-muted-foreground" role="status">
                 <Loader2 className="size-4 animate-spin" aria-hidden /> Waiting for the device… the code works once, for 15 minutes.
               </p>
             ) : status.state === 'expired' ? (
-              <p className="text-sm text-destructive" role="status">This code expired. Close this and connect again.</p>
+              <p className="text-base text-destructive" role="status">This code expired. Close this and connect again.</p>
             ) : (
-              <ul className="space-y-1.5 text-sm" role="status" aria-label="What the device found">
+              <ul className="space-y-1.5 text-base" role="status" aria-label="What the device found">
                 {status.found.map((f) => (
                   <li key={f.name} className="flex items-center gap-2">
                     {f.ready ? <Check className="size-4 text-emerald-600" aria-hidden /> : <CircleAlert className="size-4 text-amber-600" aria-hidden />}

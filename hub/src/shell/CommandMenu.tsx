@@ -3,7 +3,7 @@ import { useQuery } from 'convex/react';
 import { useNavigate } from 'react-router';
 import { api } from '../../convex/_generated/api';
 import { useTheme } from '@/lib/theme';
-import { Bot, CircleDot, FileText, Folder, Hash, Inbox, KeyRound, MessageSquare, Moon, Plus, Settings, Sun, Table2, UserPlus, Waypoints } from 'lucide-react';
+import { Bot, CircleDot, FileText, Folder, Hash, History, Inbox, KeyRound, MessageSquare, Moon, Plus, Settings, Sun, Table2, UserPlus, Waypoints } from 'lucide-react';
 import {
   Command,
   CommandDialog,
@@ -32,6 +32,7 @@ export function CommandMenu({
   const navigate = useNavigate();
   const { resolvedTheme, setTheme } = useTheme();
   const base = `/w/${w.workspace._id}`;
+  const general = w.channels.find((c) => !c.projectId);
   const [q, setQ] = useState('');
   const [debounced, setDebounced] = useState('');
   useEffect(() => {
@@ -84,6 +85,11 @@ export function CommandMenu({
           <CommandGroup heading="Go to">
             <CommandItem onSelect={run(() => navigate(`${base}/inbox`))}><Inbox /> Inbox</CommandItem>
             <CommandItem onSelect={run(() => navigate(`${base}/my-issues`))}><CircleDot /> My issues</CommandItem>
+            {general && (
+              <CommandItem value="general chat" onSelect={run(() => navigate(`${base}/chat/${general._id}`))}><Hash /> #general</CommandItem>
+            )}
+            <CommandItem value="knowledge docs" onSelect={run(() => navigate(`${base}/docs`))}><FileText /> Knowledge</CommandItem>
+            <CommandItem value="history" onSelect={run(() => navigate(`${base}/history`))}><History /> History</CommandItem>
             <CommandItem onSelect={run(() => navigate(`${base}/agents`))}><Bot /> Agents</CommandItem>
             <CommandItem onSelect={run(() => navigate(`${base}/settings`))}><Settings /> Settings</CommandItem>
           </CommandGroup>
@@ -92,7 +98,7 @@ export function CommandMenu({
               {w.projects.map(({ project }) => (
                 <div key={project._id}>
                   <CommandItem value={`${project.name} overview`} onSelect={run(() => navigate(`${base}/p/${project._id}`))}>
-                    <span className="size-3 rounded-sm" style={{ background: project.color }} aria-hidden /> {project.name}
+                    <span className="size-3 rounded-sm" style={{ background: project.color }} aria-hidden /> {project.name} · Overview
                   </CommandItem>
                   <CommandItem value={`${project.name} chat`} onSelect={run(() => navigate(`${base}/p/${project._id}/chat`))}>
                     <Hash /> {project.name} · Chat
@@ -101,7 +107,7 @@ export function CommandMenu({
                     <CircleDot /> {project.name} · Issues
                   </CommandItem>
                   <CommandItem value={`${project.name} docs`} onSelect={run(() => navigate(`${base}/p/${project._id}/docs`))}>
-                    <FileText /> {project.name} · Docs
+                    <FileText /> {project.name} · Knowledge
                   </CommandItem>
                   <CommandItem value={`${project.name} boards`} onSelect={run(() => navigate(`${base}/p/${project._id}/boards`))}>
                     <Waypoints /> {project.name} · Boards

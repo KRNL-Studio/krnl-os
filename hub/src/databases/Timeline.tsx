@@ -301,7 +301,7 @@ export function Timeline(props: ViewProps) {
     onKeyDown: (e: KeyboardEvent<HTMLButtonElement>) => keyboard(e, row, mode),
   });
   if (!property)
-    return <p className="p-6 text-sm text-muted-foreground">Add a date property to place rows on a timeline.</p>;
+    return <p className="p-6 text-base text-muted-foreground">Add a date property to place rows on a timeline.</p>;
   return (
     <div className="db-timeline">
       <div className="db-timeline-toolbar db-controls">
@@ -541,7 +541,7 @@ export function Timeline(props: ViewProps) {
         </aside>
       </div>
       {!props.rows.length && !props.loading && (
-        <p className="p-4 text-sm text-muted-foreground">
+        <p className="p-4 text-base text-muted-foreground">
           No dated rows in this period. Drag a row from No date or choose another year.
         </p>
       )}

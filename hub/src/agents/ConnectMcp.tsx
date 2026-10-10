@@ -31,7 +31,7 @@ function InvalidRequest() {
   return (
     <McpFrame>
       <h1 className="font-display text-xl font-bold">This connection request is invalid</h1>
-      <p className="mt-3 text-sm text-muted-foreground">Start the connection again from your MCP client.</p>
+      <p className="mt-3 text-base text-muted-foreground">Start the connection again from your MCP client.</p>
       <Button className="mt-5" variant="outline" render={<Link to="/" />}>
         Back to Atlas
       </Button>
@@ -45,8 +45,8 @@ export function McpSignIn() {
   if (!parseMcpAuthorizationRequest(search)) return <InvalidRequest />;
   return (
     <McpFrame>
-      <h1 className="font-display text-2xl font-bold">Connect your MCP client</h1>
-      <p className="mt-3 text-sm text-muted-foreground">Sign in to choose a workspace and review access.</p>
+      <h1 className="font-display text-xl font-bold">Connect your MCP client</h1>
+      <p className="mt-3 text-base text-muted-foreground">Sign in to choose a workspace and review access.</p>
       <Button
         className="mt-6 w-full"
         onClick={() => {
@@ -102,7 +102,7 @@ function ConsentRequest({
   if (!client || !workspaces)
     return (
       <McpFrame>
-        <p className="flex items-center gap-2 text-sm" role="status">
+        <p className="flex items-center gap-2 text-base" role="status">
           <Loader2 className="size-4 animate-spin" aria-hidden /> Loading connection request…
         </p>
       </McpFrame>
@@ -114,15 +114,15 @@ function ConsentRequest({
   const name = (agentName ?? client.name).trim();
   return (
     <McpFrame>
-      <h1 className="break-words font-display text-2xl font-bold">Connect {client.name}</h1>
-      <p className="mt-3 text-sm text-muted-foreground">
+      <h1 className="break-words font-display text-xl font-bold">Connect {client.name}</h1>
+      <p className="mt-3 text-base text-muted-foreground">
         Access is limited to your permissions in the workspace you choose.
       </p>
       <div className="mt-5 space-y-2">
         <Label htmlFor="mcp-workspace">Workspace</Label>
         <select
           id="mcp-workspace"
-          className="h-10 w-full rounded-md border bg-background px-3 text-sm"
+          className="h-10 w-full rounded-md border bg-background px-3 text-base"
           disabled={busy || !workspaces.length}
           value={selected?._id ?? ''}
           onChange={(event) => setWorkspaceId(event.target.value)}
@@ -134,13 +134,13 @@ function ConsentRequest({
           ))}
         </select>
         {!workspaces.length && (
-          <p className="text-sm text-muted-foreground">Join or create a workspace before connecting.</p>
+          <p className="text-base text-muted-foreground">Join or create a workspace before connecting.</p>
         )}
       </div>
       {canAgent && (
         <fieldset className="mt-5 space-y-3" disabled={busy}>
-          <legend className="mb-2 text-sm font-medium">Connect as</legend>
-          <label className="flex items-start gap-2 text-sm">
+          <legend className="mb-2 text-base font-medium">Connect as</legend>
+          <label className="flex items-start gap-2 text-base">
             <input
               type="radio"
               name="mcp-as"
@@ -154,7 +154,7 @@ function ConsentRequest({
               <span className="block text-xs text-muted-foreground">It reads and edits as you, with your access.</span>
             </span>
           </label>
-          <label className="flex items-start gap-2 text-sm">
+          <label className="flex items-start gap-2 text-base">
             <input
               type="radio"
               name="mcp-as"
@@ -189,7 +189,7 @@ function ConsentRequest({
             <Label htmlFor="mcp-agent-access">Its access</Label>
             <select
               id="mcp-agent-access"
-              className="h-10 w-full rounded-md border bg-background px-3 text-sm"
+              className="h-10 w-full rounded-md border bg-background px-3 text-base"
               disabled={busy}
               value={preset}
               onChange={(event) => setPreset(event.target.value)}
@@ -207,8 +207,8 @@ function ConsentRequest({
         </div>
       ) : (
         <fieldset className="mt-5 space-y-3" disabled={busy}>
-          <legend className="mb-2 text-sm font-medium">Access</legend>
-          <label className="flex items-start gap-2 text-sm">
+          <legend className="mb-2 text-base font-medium">Access</legend>
+          <label className="flex items-start gap-2 text-base">
             <input
               type="radio"
               name="mcp-scope"
@@ -225,7 +225,7 @@ function ConsentRequest({
             </span>
           </label>
           {client.canWrite && (
-            <label className="flex items-start gap-2 text-sm">
+            <label className="flex items-start gap-2 text-base">
               <input
                 type="radio"
                 name="mcp-scope"
@@ -244,7 +244,7 @@ function ConsentRequest({
           )}
         </fieldset>
       )}
-      <details className="group mt-6 border-t pt-4 text-sm">
+      <details className="group mt-6 border-t pt-4 text-base">
         <summary className="flex cursor-pointer items-center justify-between gap-3 text-muted-foreground">
           Returns to {callback.host}
           <ChevronDown className="size-4 shrink-0 transition-transform group-open:rotate-180" aria-hidden />
@@ -258,7 +258,7 @@ function ConsentRequest({
         Revoke access at any time from MCP connections in your account menu.
       </p>
       {error && (
-        <p className="mt-3 text-sm text-destructive" role="alert">
+        <p className="mt-3 text-base text-destructive" role="alert">
           {error}
         </p>
       )}
@@ -326,7 +326,7 @@ function ConsentRequest({
 export function McpConnectionsPage() {
   return (
     <McpFrame>
-      <Link to="/" className="mb-6 inline-flex items-center gap-2 text-sm text-muted-foreground hover:text-foreground">
+      <Link to="/" className="mb-6 inline-flex items-center gap-2 text-base text-muted-foreground hover:text-foreground">
         <ArrowLeft className="size-4" aria-hidden /> Back to Atlas
       </Link>
       <McpConnections standalone />
@@ -352,11 +352,11 @@ export function McpConnections({
       <div>
         <Heading
           id="mcp-connections-title"
-          className={standalone ? 'font-display text-2xl font-bold' : 'text-base font-semibold'}
+          className={standalone ? 'font-display text-xl font-bold' : 'text-md font-semibold'}
         >
           MCP connections
         </Heading>
-        <p className="mt-1 text-sm text-muted-foreground">
+        <p className="mt-1 text-base text-muted-foreground">
           Use this server URL in your MCP client, then choose a workspace and review access.
         </p>
         <label className="mt-4 block text-xs text-muted-foreground" htmlFor="mcp-server-url">
@@ -368,7 +368,7 @@ export function McpConnections({
             readOnly
             value={endpoint}
             onFocus={(event) => event.currentTarget.select()}
-            className="h-10 min-w-0 flex-1 rounded-md border bg-background px-3 text-sm outline-none focus-visible:ring-2 focus-visible:ring-ring"
+            className="h-10 min-w-0 flex-1 rounded-md border bg-background px-3 text-base outline-none focus-visible:ring-2 focus-visible:ring-ring"
           />
           <Button
             variant="outline"
@@ -390,11 +390,11 @@ export function McpConnections({
         </div>
       </div>
       {status === 'LoadingFirstPage' ? (
-        <p className="text-sm text-muted-foreground" role="status">
+        <p className="text-base text-muted-foreground" role="status">
           Loading connections…
         </p>
       ) : !shown.length ? (
-        <p className="text-sm text-muted-foreground">
+        <p className="text-base text-muted-foreground">
           {status === 'Exhausted'
             ? 'No MCP clients connected yet.'
             : 'No connections on this page. Load older connections to continue.'}
@@ -404,7 +404,7 @@ export function McpConnections({
           {shown.map((connection) => (
             <li key={connection.id} className="flex items-start justify-between gap-3 py-4">
               <div className="min-w-0">
-                <p className="break-words text-sm font-medium">{connection.name}</p>
+                <p className="break-words text-base font-medium">{connection.name}</p>
                 <p className="mt-1 break-words text-xs text-muted-foreground">{connection.workspaceName}</p>
                 <p className="mt-1 text-xs text-muted-foreground">
                   {connection.agent

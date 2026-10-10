@@ -18,7 +18,7 @@ export function SignIn({ joining = false }: { joining?: boolean }) {
       <h1 className="mt-6 font-display text-[1.75rem] leading-tight font-bold tracking-[-0.03em]">
         {joining ? 'Sign in to enter the room' : 'Sign in to Atlas'}
       </h1>
-      <p className="mt-2 text-sm text-balance text-muted-foreground">
+      <p className="mt-2 text-base text-balance text-muted-foreground">
         {joining
           ? 'Someone invited you. Sign in and you go straight in.'
           : 'Chat, issues, docs and boards for you, your team and your agents, in one place.'}

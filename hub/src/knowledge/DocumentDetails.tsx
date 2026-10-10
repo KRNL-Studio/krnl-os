@@ -88,7 +88,7 @@ export function DocumentDetails({
   return (
     <section aria-label="Document information" className="min-w-0">
       {details?.parent && (
-        <p className="mb-3 break-words text-sm text-muted-foreground">
+        <p className="mb-3 break-words text-base text-muted-foreground">
           Parent:{' '}
           <Link className="underline" to={documentUrl(details.parent)}>
             {details.parent.title}
@@ -100,7 +100,7 @@ export function DocumentDetails({
           <MetadataForm key={doc._id} doc={doc} canEdit={canEdit} successor={details?.successor} />
         </div>
         {doc.sourceUrl && /^https?:\/\//i.test(doc.sourceUrl) && (
-          <a href={doc.sourceUrl} target="_blank" rel="noreferrer" className="mt-3 block break-words text-sm underline">
+          <a href={doc.sourceUrl} target="_blank" rel="noreferrer" className="mt-3 block break-words text-base underline">
             Original source
           </a>
         )}
@@ -141,7 +141,7 @@ export function DocumentDetails({
         )}
       </div>
       {notice && (
-        <p role="alert" className="mt-2 text-sm text-destructive">
+        <p role="alert" className="mt-2 text-base text-destructive">
           {notice}
         </p>
       )}
@@ -173,11 +173,11 @@ export function DocumentDetails({
         </div>
       )}
       <details className="mt-5 border-t pt-4">
-        <summary className="cursor-pointer text-sm">Links and child pages</summary>
+        <summary className="cursor-pointer text-base">Links and child pages</summary>
         {details === undefined ? (
-          <p className="mt-2 text-sm text-muted-foreground">Loading links and child pages…</p>
+          <p className="mt-2 text-base text-muted-foreground">Loading links and child pages…</p>
         ) : details === null ? (
-          <p className="mt-2 text-sm text-muted-foreground">Links and child pages are unavailable.</p>
+          <p className="mt-2 text-base text-muted-foreground">Links and child pages are unavailable.</p>
         ) : (
           <div className="mt-3 space-y-4">
             {links.map((group) => (
@@ -188,7 +188,7 @@ export function DocumentDetails({
                     <Link
                       key={item._id}
                       to={documentUrl(item)}
-                      className="block break-words rounded px-2 py-1 text-sm hover:bg-muted"
+                      className="block break-words rounded px-2 py-1 text-base hover:bg-muted"
                     >
                       {item.title}
                     </Link>
@@ -317,7 +317,7 @@ function MetadataForm({
           disabled={!canEdit || busy}
           value={fields.docType}
           onChange={(event) => set('docType', event.target.value as typeof fields.docType)}
-          className="h-9 min-w-0 rounded-md border bg-background px-2 text-sm"
+          className="h-9 min-w-0 rounded-md border bg-background px-2 text-base"
         >
           {Object.entries(templates).map(([key, template]) => (
             <option key={key} value={key}>
@@ -337,7 +337,7 @@ function MetadataForm({
             setTransitionRevision(doc.revision ?? 0);
             if (event.target.value === 'superseded' && !fields.successor) setChoosingSuccessor(true);
           }}
-          className="h-9 min-w-0 rounded-md border bg-background px-2 text-sm"
+          className="h-9 min-w-0 rounded-md border bg-background px-2 text-base"
         >
           {statuses.map((status) => (
             <option key={status} value={status} disabled={!permitted.includes(status)}>
@@ -386,7 +386,7 @@ function MetadataForm({
         <div className="min-w-0 sm:col-span-2">
           <p className="text-xs">Successor page</p>
           {fields.successor ? (
-            <p className="mt-1 break-words text-sm">
+            <p className="mt-1 break-words text-base">
               {successor?._id === fields.successor ? (
                 <Link className="underline" to={documentUrl(successor)}>
                   {successor.title}
@@ -396,7 +396,7 @@ function MetadataForm({
               )}
             </p>
           ) : (
-            <p className="mt-1 text-sm text-muted-foreground">Choose the current page that replaces this document.</p>
+            <p className="mt-1 text-base text-muted-foreground">Choose the current page that replaces this document.</p>
           )}
           {canEdit && (
             <div className="mt-2 flex gap-2">
@@ -459,7 +459,7 @@ function MetadataForm({
         </div>
       )}
       {notice && (
-        <p role="alert" className="text-sm text-destructive sm:col-span-2">
+        <p role="alert" className="text-base text-destructive sm:col-span-2">
           {notice}
         </p>
       )}
@@ -495,17 +495,17 @@ export function RevisionHistory({ doc, canEdit, onRestored }: { doc: Doc<'docs'>
   };
   return (
     <div aria-label="Revision history">
-      <h3 className="mb-2 text-sm font-medium">Revision history</h3>
+      <h3 className="mb-2 text-base font-medium">Revision history</h3>
       {revisions === undefined ? (
-        <p className="text-sm text-muted-foreground">Loading history…</p>
+        <p className="text-base text-muted-foreground">Loading history…</p>
       ) : !revisions.page.length ? (
-        <p className="text-sm text-muted-foreground">No revisions yet. The next edit saves the current version first.</p>
+        <p className="text-base text-muted-foreground">No revisions yet. The next edit saves the current version first.</p>
       ) : (
         <ul className="space-y-2">
           {revisions.page.map((revision) => (
             <li key={revision._id}>
               <details className="border-t py-2">
-                <summary className="cursor-pointer break-words text-sm">
+                <summary className="cursor-pointer break-words text-base">
                   <span>Revision {revision.revision}</span>{' '}
                   <span className="mt-1 block text-xs text-muted-foreground">
                     {new Date(revision.createdAt).toLocaleString()}
@@ -599,11 +599,11 @@ export function RevisionHistory({ doc, canEdit, onRestored }: { doc: Doc<'docs'>
             </DialogDescription>
           </DialogHeader>
           {snapshot === undefined ? (
-            <p role="status" className="text-sm">
+            <p role="status" className="text-base">
               Reading the saved revision…
             </p>
           ) : snapshot === null ? (
-            <p role="alert" className="text-sm text-destructive">
+            <p role="alert" className="text-base text-destructive">
               This revision is unavailable.
             </p>
           ) : (
@@ -612,18 +612,18 @@ export function RevisionHistory({ doc, canEdit, onRestored }: { doc: Doc<'docs'>
                 Saved revision {snapshot.revision}
                 {Array.isArray(snapshot.blocks) ? ` (${snapshot.blocks.length} content blocks)` : ''}
               </p>
-              <pre className="mt-2 max-h-60 overflow-auto whitespace-pre-wrap break-words font-sans text-sm">
+              <pre className="mt-2 max-h-60 overflow-auto whitespace-pre-wrap break-words font-sans text-base">
                 {snapshot.markdown || 'No Markdown text in this revision.'}
               </pre>
             </div>
           )}
           {notice && (
-            <p role="alert" className="text-sm text-destructive">
+            <p role="alert" className="text-base text-destructive">
               {notice}
             </p>
           )}
           {busy && !latest && (
-            <p role="status" className="text-sm">
+            <p role="status" className="text-base">
               Reading the latest document…
             </p>
           )}
@@ -632,7 +632,7 @@ export function RevisionHistory({ doc, canEdit, onRestored }: { doc: Doc<'docs'>
               <p className="text-xs text-muted-foreground">
                 Current revision {latest.revision}, which will be replaced
               </p>
-              <pre className="mt-2 max-h-44 overflow-auto whitespace-pre-wrap break-words font-sans text-sm">
+              <pre className="mt-2 max-h-44 overflow-auto whitespace-pre-wrap break-words font-sans text-base">
                 {latest.markdown || 'No Markdown text in the current document.'}
               </pre>
             </div>

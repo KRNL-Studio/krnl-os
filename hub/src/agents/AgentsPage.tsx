@@ -14,7 +14,7 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
-import { Badge } from '@/components/ui/badge';
+import { Badge, type BadgeTone } from '@/components/ui/badge';
 import { Empty, PageHeader } from '@/shell/PageHeader';
 import { Avatar } from '@/shell/Avatar';
 import { atLeast, isAdmin, useWorkspace } from '@/shell/workspace';
@@ -122,9 +122,9 @@ export function AgentsPage() {
       </PageHeader>
       <div className="mx-auto grid w-full max-w-6xl grid-cols-1 gap-6 px-3 py-4 lg:grid-cols-[320px_1fr]">
         <section className="min-w-0" aria-label="Agents">
-          <h2 className="mb-2 text-sm font-semibold">Agents</h2>
+          <h2 className="mb-2 text-base font-semibold">Agents</h2>
           {members && !agents.length ? (
-            <div className="rounded-xl bg-card p-4 text-sm shadow-raised">
+            <div className="rounded-xl bg-card p-4 text-base shadow-raised">
               <p className="font-medium">No agents yet</p>
               <p className="mt-1 text-muted-foreground">
                 Connect a device and its Claude Code and Codex join here, running on your own subscription. Then make
@@ -150,7 +150,7 @@ export function AgentsPage() {
                       />
                     </span>
                     <span className="min-w-0 flex-1">
-                      <span className="agent-list-title block truncate text-sm font-medium">{m.member.name}</span>
+                      <span className="agent-list-title block truncate text-base font-medium">{m.member.name}</span>
                       <span className="block truncate text-xs text-muted-foreground">
                         {st.label}
                         {m.member.agent?.hostId
@@ -190,7 +190,7 @@ export function AgentsPage() {
           </p>
           {(devices.length > 0 || !!policies?.length) && (
             <>
-              <h2 className="mt-6 mb-2 text-sm font-semibold">Devices</h2>
+              <h2 className="mt-6 mb-2 text-base font-semibold">Devices</h2>
               <ul className="animate-rise divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised">
                 {devices.map((d) => {
                   const policy = policies?.find((p) => p.keyId === d.keyId);
@@ -210,7 +210,7 @@ export function AgentsPage() {
                   ?.filter((p) => !devices.some((d) => d.keyId === p.keyId))
                   .map((policy) => (
                     <li key={policy.keyId}>
-                      <p className="px-3 py-2.5 text-sm font-medium">{policy.label}</p>
+                      <p className="px-3 py-2.5 text-base font-medium">{policy.label}</p>
                       <DeviceRunLimits device={policy} members={members ?? []} />
                     </li>
                   ))}
@@ -224,7 +224,7 @@ export function AgentsPage() {
         </section>
 
         <section className="min-w-0" aria-label="Runs">
-          <h2 className="mb-2 text-sm font-semibold">Runs</h2>
+          <h2 className="mb-2 text-base font-semibold">Runs</h2>
           {runs && !runs.length ? (
             <Empty title="No runs yet">
               Every time an agent is started, by you, a mention or another agent, it shows up here live.
@@ -238,7 +238,7 @@ export function AgentsPage() {
           )}
         </section>
         <div className="border-t pt-6 lg:col-span-2">
-          <Suspense fallback={<p className="text-sm text-muted-foreground">Loading MCP connections…</p>}>
+          <Suspense fallback={<p className="text-base text-muted-foreground">Loading MCP connections…</p>}>
             <McpConnections workspaceId={w.workspace._id} />
           </Suspense>
         </div>
@@ -316,7 +316,7 @@ function DeviceRow({
   return (
     <div className="agent-list-row flex items-center gap-3 px-3 py-2.5">
       <span className="min-w-0 flex-1">
-        <span className="agent-list-title block truncate text-sm font-medium">{device.name}</span>
+        <span className="agent-list-title block truncate text-base font-medium">{device.name}</span>
         {s.kit ? (
           <span className="block text-xs text-muted-foreground">
             Kit <span className="font-mono">{s.kit}</span>
@@ -361,12 +361,12 @@ function DeviceRow({
   );
 }
 
-const RUN_STYLE: Record<string, string> = {
-  queued: 'bg-muted text-muted-foreground',
-  running: 'bg-amber-500/15 text-amber-800 dark:text-amber-300',
-  done: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-400',
-  failed: 'bg-red-500/15 text-red-700 dark:text-red-400',
-  cancelled: 'bg-muted text-muted-foreground',
+const RUN_TONE: Record<string, BadgeTone> = {
+  queued: 'neutral',
+  running: 'progress',
+  done: 'done',
+  failed: 'blocked',
+  cancelled: 'backlog',
 };
 
 // How many times a chain of agents may hand off (convex/runs.ts, MAX_HANDOFFS).
@@ -438,9 +438,9 @@ function RunRow({ r, open, canUse }: { r: Run; open: boolean; canUse: boolean })
         <div className="flex items-start gap-3 p-3">
           <Avatar name={r.agent.name} agent size={26} />
           <div className="min-w-0 flex-1">
-            <div className="flex flex-wrap items-center gap-2 text-sm">
+            <div className="flex flex-wrap items-center gap-2 text-base">
               <span className="font-medium">{r.agent.name}</span>
-              <Badge className={cn('h-5 border-0 capitalize', RUN_STYLE[run.status])}>
+              <Badge tone={RUN_TONE[run.status] ?? 'neutral'} dot={run.status === 'running' ? false : undefined} className="capitalize">
                 {run.status === 'running' && (
                   <span className="size-1.5 animate-pulse rounded-full bg-current" aria-hidden />
                 )}
@@ -459,7 +459,7 @@ function RunRow({ r, open, canUse }: { r: Run; open: boolean; canUse: boolean })
                 {run.exit !== undefined && ` · exit ${run.exit}`}
               </span>
             </div>
-            <p className="mt-1 line-clamp-2 text-sm text-muted-foreground">{ask}</p>
+            <p className="mt-1 line-clamp-2 text-base text-muted-foreground">{ask}</p>
             {!!run.depth && (
               <p className="mt-1 text-xs text-muted-foreground">
                 <Chain r={r} />

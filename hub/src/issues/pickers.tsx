@@ -11,7 +11,7 @@ import { useMentionables } from '@/chat/Composer';
 import { cn } from '@/lib/utils';
 import { PRIORITIES, PriorityIcon, STATUS, STATUSES, StatusIcon, type Status } from './meta';
 
-const trigger = 'inline-flex h-7 items-center gap-1.5 rounded-md px-1.5 text-sm hover:bg-muted disabled:pointer-events-none aria-expanded:bg-muted';
+const trigger = 'inline-flex h-7 items-center gap-1.5 rounded-md px-1.5 text-base hover:bg-muted disabled:pointer-events-none aria-expanded:bg-muted';
 
 export function StatusPicker({ value, onChange, disabled, compact }: { value: Status; onChange: (s: Status) => void; disabled?: boolean; compact?: boolean }) {
   return (

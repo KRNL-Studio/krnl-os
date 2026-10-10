@@ -143,7 +143,7 @@ export function InviteDialog({
           </div>
         ) : made ? (
           <div className="space-y-4 py-2">
-            <div className="rounded-xl border bg-muted/50 py-6 text-center font-mono text-4xl font-semibold tracking-[0.2em]" aria-label={`Room code ${made.split('').join(' ')}`}>
+            <div className="rounded-xl border bg-muted/50 py-6 text-center font-mono text-2xl font-semibold tracking-[0.2em]" aria-label={`Room code ${made.split('').join(' ')}`}>
               {made}
             </div>
             <div className="grid grid-cols-2 gap-2">

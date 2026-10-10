@@ -107,10 +107,10 @@ export function Transform() {
     <div ref={wrap} className="relative">
       <div className="mb-5 flex flex-wrap items-center justify-center gap-x-4 gap-y-2">
         <div className="inline-flex rounded-full bg-white p-1 shadow-[0_0_0_1px_var(--ink-06),0_4px_14px_-6px_rgb(23_20_31/0.2)]" role="tablist" aria-label="Before and after Atlas">
-          <button type="button" role="tab" aria-selected={!tidy} onClick={() => choose(false)} className={cn('h-9 rounded-full px-4 text-sm font-medium transition-colors', !tidy ? 'bg-[var(--ink)] text-white' : 'text-[var(--ink-60)] hover:text-[var(--ink)]')}>
+          <button type="button" role="tab" aria-selected={!tidy} onClick={() => choose(false)} className={cn('h-9 rounded-full px-4 text-base font-medium transition-colors', !tidy ? 'bg-[var(--ink)] text-white' : 'text-[var(--ink-60)] hover:text-[var(--ink)]')}>
             Before
           </button>
-          <button type="button" role="tab" aria-selected={tidy} onClick={() => choose(true)} className={cn('flex h-9 items-center gap-1.5 rounded-full px-4 text-sm font-medium transition-colors', tidy ? 'bg-[var(--ink)] text-white' : 'text-[var(--ink-60)] hover:text-[var(--ink)]')}>
+          <button type="button" role="tab" aria-selected={tidy} onClick={() => choose(true)} className={cn('flex h-9 items-center gap-1.5 rounded-full px-4 text-base font-medium transition-colors', tidy ? 'bg-[var(--ink)] text-white' : 'text-[var(--ink-60)] hover:text-[var(--ink)]')}>
             <Sparkles className="size-3.5" aria-hidden /> With Atlas
           </button>
         </div>
