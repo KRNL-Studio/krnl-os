@@ -78,3 +78,13 @@ test('a creator whose issue access is revoked cannot delete the issue (ISSUE-1)'
   await priya.mutation(api.issues.remove, { issueId: mine.id });
   expect(await owner.query(api.issues.get, { issueId: mine.id })).toBeNull();
 });
+
+test('a priority that is not a finite number is refused and nothing is stored', async () => {
+  const { owner, vale } = await world();
+  const kept = await owner.mutation(api.issues.create, { projectId: vale, title: 'Keep', priority: 2 });
+  await expect(owner.mutation(api.issues.create, { projectId: vale, title: 'Bad', priority: NaN })).rejects.toThrow(/priority/i);
+  await expect(owner.mutation(api.issues.update, { issueId: kept.id, priority: NaN })).rejects.toThrow(/priority/i);
+  await expect(owner.mutation(api.issues.update, { issueId: kept.id, priority: Infinity })).rejects.toThrow(/priority/i);
+  expect((await owner.query(api.issues.get, { issueId: kept.id }))!.issue.priority).toBe(2);
+  expect((await owner.query(api.issues.list, { projectId: vale }))!.rows.map((r) => r.issue.title)).toEqual(['Keep']);
+});

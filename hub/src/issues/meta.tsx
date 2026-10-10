@@ -37,8 +37,13 @@ export function StatusIcon({ status, className }: { status: Status; className?: 
   return <s.icon className={cn('size-4 shrink-0', s.className, className)} aria-label={s.label} role="img" />;
 }
 
+/** A stored priority as a known level. Anything else (written before the server refused bad values) shows as none. */
+export function priorityOf(priority: number): number {
+  return Number.isInteger(priority) && priority >= 0 && priority < PRIORITIES.length ? priority : 0;
+}
+
 export function PriorityIcon({ priority, className }: { priority: number; className?: string }) {
-  const p = PRIORITIES[priority] ?? PRIORITIES[0];
+  const p = PRIORITIES[priorityOf(priority)];
   return <p.icon className={cn('size-4 shrink-0', p.className, className)} aria-label={p.label} role="img" />;
 }
 

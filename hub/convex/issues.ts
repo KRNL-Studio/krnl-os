@@ -234,7 +234,9 @@ export const create = mutation({
   },
 });
 
+/** 0 (none) to 4 (low). NaN and infinities have no place in that range, so they are refused, not clamped. */
 function clampPriority(p: number) {
+  if (!Number.isFinite(p)) fail('bad_request', 'Priority must be a number from 0 to 4');
   return Math.max(0, Math.min(4, Math.round(p)));
 }
 function validDate(d: string | undefined) {

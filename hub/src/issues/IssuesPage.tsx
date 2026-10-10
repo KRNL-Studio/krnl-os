@@ -19,7 +19,7 @@ import { useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
 import { cn } from '@/lib/utils';
 import { useIsMobile } from '@/hooks/use-mobile';
-import { DueLabel, PRIORITIES, PriorityIcon, STATUS, STATUSES, StatusIcon, type Status } from './meta';
+import { DueLabel, PRIORITIES, PriorityIcon, STATUS, STATUSES, StatusIcon, priorityOf, type Status } from './meta';
 import { AssigneePicker, PriorityPicker, StatusPicker } from './pickers';
 import { NewIssueDialog } from './NewIssue';
 import { FolderChip, FolderFilter } from '@/folders/FolderUI';
@@ -348,10 +348,10 @@ function BoardView({ rows, canEdit, base, onAdd, tree }: { rows: Row[]; canEdit:
                     {r.issue.title}
                   </button>
                   <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                    {r.issue.priority > 0 && (
+                    {priorityOf(r.issue.priority) > 0 && (
                       <span className="inline-flex items-center gap-1 text-xs text-muted-foreground">
-                        {(() => { const P = PRIORITIES[r.issue.priority]; return <P.icon className={cn('size-3.5', P.className)} aria-hidden />; })()}
-                        {PRIORITIES[r.issue.priority].label}
+                        {(() => { const P = PRIORITIES[priorityOf(r.issue.priority)]; return <P.icon className={cn('size-3.5', P.className)} aria-hidden />; })()}
+                        {PRIORITIES[priorityOf(r.issue.priority)].label}
                       </span>
                     )}
                     {r.issue.dueDate && <DueLabel date={r.issue.dueDate} done={r.issue.status === 'done'} />}
