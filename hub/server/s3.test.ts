@@ -71,3 +71,16 @@ test('a client with the wrong secret is refused, and its error does not echo the
   expect(error).toBeInstanceOf(S3Error);
   expect(String(error)).not.toContain('not-the-secret');
 });
+
+// R2 gzips text types for a client that accepts it, and then sends no content-length (found moving live files).
+test('reads and heads ask for the stored bytes, not a compressed rendering', async () => {
+  const asked: (string | null)[] = [];
+  const spy: typeof fetch = async (_url, init) => {
+    asked.push(new Headers(init?.headers).get('accept-encoding'));
+    return new Response(null, { status: 200, headers: { 'content-length': '3' } });
+  };
+  const c = new S3Client({ endpoint: fake.endpoint, bucket: 's3-test', ...fake.credentials }, spy);
+  await c.head('a.html');
+  await c.get('a.html');
+  expect(asked).toEqual(['identity', 'identity']);
+});

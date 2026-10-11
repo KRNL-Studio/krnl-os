@@ -15,6 +15,9 @@ export class S3Error extends Error {
 const hex = (data: string | Uint8Array) => createHash('sha256').update(data).digest('hex');
 const hmac = (key: string | Buffer, data: string) => createHmac('sha256', key).update(data).digest();
 export const EMPTY_SHA256 = hex('');
+/* fetch asks for gzip by default, and R2 then compresses text types on the fly: the response loses its
+   content-length (HEAD reports no size) and a Range would count compressed bytes. Atlas wants the bytes as stored. */
+const IDENTITY = { 'accept-encoding': 'identity' };
 
 /** RFC 3986 encoding, as SigV4 requires: every byte outside the unreserved set is escaped. */
 export function uriEncode(value: string): string {
@@ -120,14 +123,15 @@ export class S3Client {
   /** The raw response, so the caller can stream the body. Status 200 or 206 for a found object. */
   get(key: string, range?: { start: number; end: number }): Promise<Response> {
     return this.send('GET', key, {
-      headers: range ? { range: `bytes=${range.start}-${range.end}` } : {},
+      // fetch adds `accept-encoding: identity` to a Range request itself; a second copy would break the signature.
+      headers: range ? { range: `bytes=${range.start}-${range.end}` } : IDENTITY,
       payloadHash: EMPTY_SHA256,
       timeoutMs: 60_000,
     });
   }
 
   async head(key: string): Promise<S3Object | null> {
-    const res = await this.send('HEAD', key, { payloadHash: EMPTY_SHA256, timeoutMs: 30_000 });
+    const res = await this.send('HEAD', key, { headers: IDENTITY, payloadHash: EMPTY_SHA256, timeoutMs: 30_000 });
     await res.body?.cancel();
     if (res.status === 404) return null;
     if (!res.ok) throw new S3Error(res.status, `R2 HEAD failed (${res.status})`);
