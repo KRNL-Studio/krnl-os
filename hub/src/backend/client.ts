@@ -83,9 +83,15 @@ export class ConvexReactClient {
     this.base = (opts.apiBase ?? address ?? '').replace(/\/+$/, '');
     const url = opts.realtimeUrl ?? import.meta.env.VITE_SUPABASE_URL;
     const key = opts.realtimeKey ?? import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY;
+    // Channels are private: Realtime lets this client listen only on topics its pass covers
+    // (/api/realtime-token). The client asks for the pass on connect and every heartbeat;
+    // passPromise answers from the one it holds until shortly before it expires.
     this.realtime =
       url && key
-        ? new RealtimeClient(`${String(url).replace(/^http/, 'ws')}/realtime/v1`, { params: { apikey: key } })
+        ? new RealtimeClient(`${String(url).replace(/^http/, 'ws')}/realtime/v1`, {
+            params: { apikey: key },
+            accessToken: () => this.realtimePass(),
+          })
         : null;
     if (typeof document !== 'undefined') {
       // A tab that slept may have missed changes: refresh what it shows when it wakes.
@@ -101,6 +107,8 @@ export class ConvexReactClient {
 
   setAuth(fetchToken: TokenFetcher, onChange?: (isAuthenticated: boolean) => void) {
     this.fetchToken = fetchToken;
+    this.pass = null;
+    void this.realtime?.setAuth();
     this.onAuthChange = onChange ?? null;
     this.refreshAll();
     void this.token(false).then((t) => this.onAuthChange?.(!!t));
@@ -108,6 +116,7 @@ export class ConvexReactClient {
 
   clearAuth() {
     this.fetchToken = null;
+    this.pass = null;
     this.onAuthChange?.(false);
     this.refreshAll();
   }
@@ -119,6 +128,32 @@ export class ConvexReactClient {
     } catch {
       return null;
     }
+  }
+
+  /** A pass for Realtime: kept until a minute before it expires, then fetched again, so
+   *  someone removed from a workspace stops hearing it within the pass's lifetime. */
+  private pass: { token: string; expiresAt: number; workspaces: Set<string> } | null = null;
+  private passPromise: Promise<string | null> | null = null;
+
+  private realtimePass(force = false): Promise<string | null> {
+    if (!force && this.pass && this.pass.expiresAt - Date.now() > 60_000) return Promise.resolve(this.pass.token);
+    this.passPromise ??= (async () => {
+      try {
+        const token = await this.token(false);
+        if (!token) return (this.pass = null);
+        const res = await fetch(`${this.base}/api/realtime-token`, { method: 'POST', headers: { authorization: `Bearer ${token}` } });
+        const pass = res.ok ? ((await res.json()) as { pass: { token: string; expiresAt: number } | null }).pass : null;
+        if (!pass) return (this.pass = null);
+        const claims = JSON.parse(atob(pass.token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))) as { atlas_workspaces?: Record<string, true> };
+        this.pass = { ...pass, workspaces: new Set(Object.keys(claims.atlas_workspaces ?? {})) };
+        return pass.token;
+      } catch {
+        return this.pass?.token ?? null;
+      } finally {
+        this.passPromise = null;
+      }
+    })();
+    return this.passPromise.then((t) => t ?? null);
   }
 
   /* ------------------------------------------------------------ transport */
@@ -325,7 +360,11 @@ export class ConvexReactClient {
       return;
     }
     if (!this.realtime) return;
-    const channel = this.realtime.channel(topic, { config: { broadcast: { self: false }, private: false } });
+    // A topic in a workspace the pass does not name yet (one just joined or created) needs a
+    // fresh pass before Realtime will accept the subscription.
+    const home = /^atlas-w([^-]+)-/.exec(topic)?.[1];
+    if (home && this.pass && !this.pass.workspaces.has(home)) void this.realtimePass(true).then(() => this.realtime?.setAuth());
+    const channel = this.realtime.channel(topic, { config: { broadcast: { self: false }, private: true } });
     channel.on('broadcast', { event: 'changed' }, (msg) =>
       this.changed(topic, (msg.payload?.tables as string[]) ?? []),
     );

@@ -33,7 +33,7 @@ async function device() {
     await watch(); // points the engine at this test's database
     const root = newRoot(null);
     await runQuery(root, pathOf(api.agentLive.runnerWatch), { token: key, agent: 'claude-code@rog', device: 'rog' });
-    return new Set(depsOf(root).flatMap((d) => d.tables));
+    return new Set((await depsOf(root)).flatMap((d) => d.tables));
   };
   return { t, owner, workspaceId, keyId, poll, watch, watchTables, statusOf, join };
 }

@@ -10,7 +10,8 @@ import { convexToJson, jsonToConvex } from 'convex/values';
 import postgres from 'postgres';
 import { createHash } from 'node:crypto';
 import { identify } from './auth';
-import { authorizedDepsOf, configure, newRoot, topicAccess, type TopicAccess, runAction, runDueJobs, runHttp, runMutation, runQuery, writesOf, type Root } from './engine/runtime';
+import { realtimePass } from './realtime';
+import { agentTopicAccess, authorizedDepsOf, configure, newRoot, topicAccess, type TopicAccess, runAction, runDueJobs, runHttp, runMutation, runQuery, writesOf, type Root } from './engine/runtime';
 import { cleanupExpiredUploads, fileStorage, handleAttachment, handleUpload, serveFile } from './files';
 import { handleMcp, type McpTool } from './mcp';
 import { configuredMcpOrigin, mcpResource } from './mcpConfig';
@@ -71,7 +72,7 @@ async function runCall(root: Root, call: Call) {
   const path = { component: '', udfPath: call.path };
   try {
     const value = call.kind === 'query' ? await runQuery(root, path, args) : call.kind === 'mutation' ? await runMutation(root, path, args) : await runAction(root, path, args);
-    return { status: 'success', value: convexToJson(value as never), deps: call.kind === 'query' ? ([] as { topic: string; tables: string[] }[]) : undefined, writes: call.kind === 'query' ? undefined : writesOf(root) };
+    return { status: 'success', value: convexToJson(value as never), deps: call.kind === 'query' ? ([] as { topic: string; tables: string[] }[]) : undefined, writes: call.kind === 'query' ? undefined : await writesOf(root) };
   } catch (e) {
     return errorBody(e);
   }
@@ -230,10 +231,16 @@ export async function handle(req: Request, opts: HandlerOptions = {}): Promise<R
         }),
       );
       // Topics are handed out after every call has run, against the caller's memberships as
-      // they stand now (a call in this batch may have just created one).
+      // they stand now (a call in this batch may have just created one). The agent kit's live
+      // queries sign in with the device key in their arguments instead (agentLive.ts).
       let access: Promise<TopicAccess> | undefined;
+      const accessFor = (c: Call) => {
+        const key = (c?.args as { token?: unknown } | undefined)?.token;
+        if (!identity && typeof c?.path === 'string' && c.path.startsWith('agentLive:') && typeof key === 'string') return agentTopicAccess(key);
+        return (access ??= topicAccess(identity ?? null));
+      };
       const results = await Promise.all(
-        done.map(async ({ root, r }) => ('deps' in r && r.deps ? { ...r, deps: await authorizedDepsOf(root, (access ??= topicAccess(identity ?? null))) } : r)),
+        done.map(async ({ root, r }, i) => ('deps' in r && r.deps ? { ...r, deps: await authorizedDepsOf(root, accessFor(calls[i])) } : r)),
       );
       return json({ results });
     }
@@ -247,6 +254,22 @@ export async function handle(req: Request, opts: HandlerOptions = {}): Promise<R
       return json({ ran: await runDueJobs() });
     }
     if (path === '/api/health') return json({ ok: true });
+    // A pass to listen on Realtime (server/realtime.ts): for the signed-in person, or for the agent
+    // kit's device key. It names the workspaces the caller is a member of now.
+    if (path === '/api/realtime-token' && req.method === 'POST') {
+      const bearer = /^Bearer\s+(\S+)$/i.exec(req.headers.get('authorization') ?? '')?.[1];
+      let who: TopicAccess = null;
+      if (bearer?.startsWith('atlas')) who = await agentTopicAccess(bearer);
+      else {
+        try {
+          who = await topicAccess((await identify(req)) ?? null);
+        } catch {
+          who = null;
+        }
+      }
+      if (!who) return json({ error: 'unauthenticated' }, 401);
+      return json({ pass: realtimePass(who) });
+    }
     // Public: where the agent kit (atlas-live.mjs) listens for changes.
     if (path === '/api/config') return json({ realtime: { url: process.env.SUPABASE_URL ?? null, key: process.env.SUPABASE_PUBLISHABLE_KEY ?? null } });
     // The HTTP routes Convex served (agent API, history, pairing), unchanged.

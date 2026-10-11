@@ -23,6 +23,9 @@ vi.mock('@supabase/realtime-js', () => ({
         },
       };
     }
+    setAuth() {
+      return Promise.resolve();
+    }
     removeChannel() {}
     disconnect() {}
   },
@@ -49,7 +52,7 @@ async function world() {
       const root = newRoot(identity);
       const args = jsonToConvex(call.args) as Record<string, any>;
       const value = await (call.kind === 'query' ? runQuery : runMutation)(root, pathOf(call.path), args);
-      results.push({ status: 'success', value: convexToJson(value), deps: depsOf(root), writes: writesOf(root) });
+      results.push({ status: 'success', value: convexToJson(value), deps: await depsOf(root), writes: await writesOf(root) });
     }
     return Response.json({ results });
   };
