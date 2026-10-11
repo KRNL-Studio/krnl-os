@@ -649,3 +649,110 @@ test('converting text to a person clears values that are not workspace members',
   expect(converted).toMatchObject({ cursor: null, cleared: 1 });
   expect((await owner.query(api.databases.row, { databaseId, rowId: ids[0] }))!.values.owner).toBeNull();
 });
+
+test('removing an option clears it from rows and stored formulas, and keeps a multi-select’s other options', async () => {
+  const { owner, databaseId } = await fixture();
+  const withTags: Property[] = [
+    ...properties,
+    {
+      id: 'tags',
+      name: 'Tags',
+      type: 'multi_select',
+      settings: { options: [{ id: 'design', name: 'Design', color: 'blue' }, { id: 'ops', name: 'Ops', color: 'green' }] },
+    },
+    { id: 'label', name: 'Label', type: 'formula', settings: { formula: { expression: 'format(prop("Status")) + "!"', resultType: 'text' } } },
+  ];
+  await owner.mutation(api.databases.properties, { databaseId, properties: withTags });
+  await owner.mutation(api.databases.rowsAdd, {
+    databaseId,
+    rows: [
+      { title: 'A', status: 'new', tags: ['design', 'ops'] },
+      { title: 'B', status: 'done', tags: ['ops'] },
+      { title: 'C', status: 'new', tags: [] },
+    ],
+  });
+  await owner.mutation(api.databases.saveView, {
+    databaseId,
+    name: 'By label',
+    type: 'table',
+    config: { sorts: [{ propertyId: 'label', direction: 'asc' }] },
+  });
+  expect(await owner.query(api.databases.optionUsage, { databaseId, propertyId: 'status' })).toEqual({ new: 2, done: 1 });
+  expect(await owner.query(api.databases.optionUsage, { databaseId, propertyId: 'tags' })).toEqual({ design: 1, ops: 2 });
+
+  const trimmed = withTags.map((p) =>
+    p.id === 'status' || p.id === 'tags'
+      ? { ...p, settings: { options: p.settings!.options!.filter((o) => o.id !== (p.id === 'status' ? 'new' : 'design')) } }
+      : p,
+  );
+  await owner.mutation(api.databases.properties, { databaseId, properties: trimmed });
+  const rows = (
+    await owner.query(api.databases.view, { databaseId, request: { sorts: [{ propertyId: 'title', direction: 'asc' }] } })
+  ).rows;
+  expect(rows.map((row) => [row.values.status, row.values.tags])).toEqual([
+    [null, ['ops']],
+    ['done', ['ops']],
+    [null, []],
+  ]);
+  // The stored formula is recomputed from the cleared cell, so it no longer shows the removed name.
+  expect(rows.map((row) => row.values.label)).toEqual(['!', 'Done!', '!']);
+  expect(await owner.query(api.databases.optionUsage, { databaseId, propertyId: 'status' })).toEqual({ done: 1 });
+  expect(await owner.query(api.databases.optionUsage, { databaseId, propertyId: 'tags' })).toEqual({ ops: 2 });
+});
+
+test('removing an option that many rows use clears every row, across pages', async () => {
+  const { owner, databaseId } = await fixture();
+  await owner.mutation(api.databases.rowsAdd, {
+    databaseId,
+    rows: Array.from({ length: 250 }, (_, i) => ({ title: `Row ${i}`, status: 'new' })),
+  });
+  const trimmed = properties.map((p) =>
+    p.id === 'status' ? { ...p, settings: { options: p.settings!.options!.filter((o) => o.id !== 'new') } } : p,
+  );
+  await owner.mutation(api.databases.properties, { databaseId, properties: trimmed });
+  expect(await owner.query(api.databases.optionUsage, { databaseId, propertyId: 'status' })).toEqual({});
+  const page = await owner.query(api.databases.view, { databaseId, request: { limit: 500 } });
+  expect(page.total).toBe(250);
+  expect(page.rows.every((row) => row.values.status === null)).toBe(true);
+});
+
+test('automatic properties added after rows exist fill those rows, and a prefix change rewrites Unique ID', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Owner');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
+  const databaseId = await owner.mutation(api.databases.create, {
+    workspaceId,
+    name: 'Automatic',
+    properties: [{ id: 'title', name: 'Name', type: 'title' }],
+  });
+  await owner.mutation(api.databases.rowsAdd, { databaseId, rows: [{ title: 'First' }, { title: 'Second' }] });
+  const automatic = (prefix: string): Property[] => [
+    { id: 'title', name: 'Name', type: 'title' },
+    { id: 'made', name: 'Created', type: 'created_time' },
+    { id: 'by', name: 'Created by', type: 'created_by' },
+    { id: 'edited', name: 'Edited', type: 'edited_time' },
+    { id: 'editor', name: 'Edited by', type: 'edited_by' },
+    { id: 'uid', name: 'ID', type: 'unique_id', settings: { prefix } },
+  ];
+  await owner.mutation(api.databases.properties, { databaseId, properties: automatic('TASK-') });
+  const { memberId } = (await owner.query(api.databases.get, { databaseId })) as { memberId: string };
+  const sorted = [{ propertyId: 'uid', direction: 'asc' as const }];
+  const rows = (await owner.query(api.databases.view, { databaseId, request: { sorts: sorted } })).rows;
+  expect(rows.map((row) => row.values.uid)).toEqual(['TASK-1', 'TASK-2']);
+  for (const row of rows) {
+    expect(row.values.made).toBe(row._creationTime);
+    expect(row.values.by).toBe(memberId);
+    expect(row.values.edited).toBe(row.editedAt);
+    expect(row.values.editor).toBe(memberId);
+  }
+  // Filters and sorts on the new values see them, not blanks.
+  const found = await owner.query(api.databases.view, {
+    databaseId,
+    request: { filters: { propertyId: 'uid', op: 'equals', value: 'TASK-2' } },
+  });
+  expect(found.rows.map((row) => row.values.title)).toEqual(['Second']);
+
+  await owner.mutation(api.databases.properties, { databaseId, properties: automatic('JOB-') });
+  const renamed = await owner.query(api.databases.view, { databaseId, request: { sorts: sorted } });
+  expect(renamed.rows.map((row) => row.values.uid)).toEqual(['JOB-1', 'JOB-2']);
+});

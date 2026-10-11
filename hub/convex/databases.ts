@@ -32,6 +32,7 @@ import {
   replaceDocuments,
   clearDatabaseComputed,
   archiveCreatedRows,
+  databaseOptionUsage,
 } from '../server/engine/runtime';
 
 import {
@@ -662,6 +663,81 @@ export const saveView = mutation({
     });
   },
 });
+const choiceTypes = ['select', 'status', 'multi_select'];
+/** The option ids that a schema change removes, by property. */
+function removedOptions(before: Property[], after: Property[]) {
+  const removed = new Map<string, Set<string>>();
+  for (const p of after) {
+    const old = before.find((q) => q.id === p.id);
+    if (!old || old.type !== p.type || !choiceTypes.includes(p.type)) continue;
+    const kept = new Set((p.settings?.options ?? []).map((o) => o.id));
+    const gone = (old.settings?.options ?? []).map((o) => o.id).filter((id) => !kept.has(id));
+    if (gone.length) removed.set(p.id, new Set(gone));
+  }
+  return removed;
+}
+/** Automatic properties that existing rows do not carry yet: new ones, and Unique ID after its prefix changed. */
+function automaticToFill(before: Property[], after: Property[]) {
+  return new Set(
+    after
+      .filter((p) => automatic(p.type) && !computed(p.type))
+      .filter((p) => {
+        const old = before.find((q) => q.id === p.id);
+        return !old || (p.type === 'unique_id' && (old.settings?.prefix ?? '') !== (p.settings?.prefix ?? ''));
+      })
+      .map((p) => p.id),
+  );
+}
+/**
+ * Brings every row in line with a schema change inside this mutation, a page of 100 rows at a time, as
+ * stored formulas are refreshed. Removed option ids leave their cells, and a multi-select keeps its other
+ * options. Automatic values that are new, or whose Unique ID prefix changed, come from row metadata.
+ * Rows that already match are not written.
+ */
+async function migrateRows(
+  ctx: MutationCtx,
+  database: Doc<'databases'>,
+  removed: Map<string, Set<string>>,
+  filled: Set<string>,
+) {
+  let after = -1;
+  while (true) {
+    const rows = await ctx.db
+      .query('databaseRows')
+      .withIndex('by_databaseId', (q) => q.eq('databaseId', database._id).gt('_creationTime', after))
+      .take(100);
+    if (!rows.length) break;
+    const changed: Doc<'databaseRows'>[] = [];
+    for (const row of rows) {
+      const values: Values = { ...row.values };
+      for (const [id, gone] of removed) {
+        const cell = values[id];
+        if (Array.isArray(cell)) values[id] = cell.filter((option) => !gone.has(option));
+        else if (typeof cell === 'string' && gone.has(cell)) values[id] = null;
+      }
+      if (filled.size) {
+        const fresh = automaticValues(database, row, values);
+        for (const id of filled) values[id] = fresh[id];
+      }
+      if (stableSerialize(values) !== stableSerialize(row.values))
+        changed.push({ ...row, values, searchText: searchText(database.properties, values) });
+    }
+    if (changed.length) await replaceDocuments('databaseRows', changed);
+    after = rows[rows.length - 1]._creationTime;
+  }
+}
+/** How many rows hold each option of a select, status or multi-select property, for the property editor. */
+export const optionUsage = query({
+  args: { databaseId: v.id('databases'), propertyId: v.string() },
+  returns: v.any(),
+  handler: async (ctx, a) => {
+    const { database } = await signed(ctx, a.databaseId, 'edit');
+    const property = database.properties.find((p) => p.id === a.propertyId);
+    if (!property || !choiceTypes.includes(property.type))
+      fail('bad_request', 'Choose a select, status or multi-select property');
+    return databaseOptionUsage(a.databaseId, a.propertyId, property!.type === 'multi_select');
+  },
+});
 export async function propertiesFor(
   ctx: MutationCtx,
   me: Doc<'members'>,
@@ -683,7 +759,10 @@ export async function propertiesFor(
   await syncViews(ctx, databaseId, properties);
   const { prunePresets } = await import('./databaseTemplates');
   await prunePresets(ctx, me, databaseId, properties);
+  const removed = removedOptions(database.properties, properties);
+  const filled = automaticToFill(database.properties, properties);
   await ctx.db.patch('databases', databaseId, { properties, computedRelations: computedRelations(properties) });
+  if (removed.size || filled.size) await migrateRows(ctx, { ...database, properties }, removed, filled);
   await syncStoredComputed(ctx, databaseId);
   await refreshDatabaseComputed(ctx, databaseId);
   return null;

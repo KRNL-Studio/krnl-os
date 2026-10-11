@@ -354,6 +354,16 @@ export async function databaseRowsFor(databaseId: string, properties: Property[]
   return rows.map((r) => ({ ...r.doc, _id: r.id, _creationTime: Number(r.creation_time) }));
 }
 
+/** How many rows hold each option id of one select, status or multi-select property. One aggregate, scoped to the database. */
+export async function databaseOptionUsage(databaseId: string, propertyId: string, multiple: boolean): Promise<Record<string, number>> {
+  const e = current();
+  addTo(e.root.reads, `id:${databaseId}`, 'databaseRows');
+  const rows = multiple
+    ? await dbOf(e).unsafe(`select option.value as id, count(*)::int as n from ${D()} d cross join lateral jsonb_array_elements_text(case when jsonb_typeof(d.doc #> array['values', $2::text]) = 'array' then d.doc #> array['values', $2::text] else '[]'::jsonb end) option(value) where d.tbl = 'databaseRows' and d.doc->>'databaseId' = $1 group by option.value`, [databaseId, propertyId])
+    : await dbOf(e).unsafe(`select d.doc #>> array['values', $2::text] as id, count(*)::int as n from ${D()} d where d.tbl = 'databaseRows' and d.doc->>'databaseId' = $1 and jsonb_typeof(d.doc #> array['values', $2::text]) = 'string' group by 1`, [databaseId, propertyId]);
+  return Object.fromEntries(rows.map((r) => [r.id, Number(r.n)]));
+}
+
 /** Bounded engine batches, used after app ACL checks and schema/value validation. */
 export async function insertDocuments(table: string, documents: Record<string, any>[]) {
   const e = current();
