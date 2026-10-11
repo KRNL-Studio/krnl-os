@@ -65,8 +65,12 @@ export function StatusBadge({ status }: { status: Status }) {
   );
 }
 
+/**
+ * On a phone each property is a 32px chip (Field) and its control fills the chip. The control's
+ * ::before extends the touch area to 44px tall without making the chip taller.
+ */
 const triggerClass =
-  'inline-flex h-7 min-w-0 items-center gap-1 rounded-md px-1.5 -mx-1.5 text-sm text-foreground transition-colors hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:pointer-events-none disabled:opacity-60 max-sm:h-10 max-sm:px-2.5';
+  "inline-flex h-7 min-w-0 items-center gap-1 rounded-md px-1.5 -mx-1.5 text-sm text-foreground transition-colors hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none disabled:pointer-events-none disabled:opacity-60 max-sm:relative max-sm:h-full max-sm:-mx-0 max-sm:px-0 max-sm:hover:bg-transparent max-sm:before:absolute max-sm:before:-inset-y-1.5 max-sm:before:-inset-x-1 max-sm:before:content-['']";
 
 /**
  * Type, status, owner, tags and updated time, in one quiet row under the title. Type, status
@@ -210,7 +214,7 @@ export function DocProperties({
 
 function Field({ label, children }: { label: string; children: React.ReactNode }) {
   return (
-    <div className="flex min-w-0 max-w-full items-center gap-2 max-sm:rounded-full max-sm:border max-sm:bg-muted/40 max-sm:px-3 max-sm:py-1.5 sm:shrink-0">
+    <div className="flex min-w-0 max-w-full items-center gap-2 max-sm:h-8 max-sm:gap-1.5 max-sm:rounded-full max-sm:border max-sm:bg-muted/40 max-sm:px-2.5 sm:shrink-0">
       <span className="text-xs text-muted-foreground">{label}</span>
       {children}
     </div>
@@ -265,11 +269,20 @@ function TagsEditor({
   const list = (
     <span className="flex min-w-0 flex-wrap items-center gap-1">
       {tags.length ? (
-        tags.map((tag) => (
-          <Badge key={tag} variant="outline" tone="neutral" className="max-w-40 truncate">
-            {tag}
-          </Badge>
-        ))
+        <>
+          {tags.map((tag, index) => (
+            <Badge
+              key={tag}
+              variant="outline"
+              tone="neutral"
+              className={`max-w-40 truncate ${index > 0 ? 'max-sm:hidden' : ''}`}
+            >
+              {tag}
+            </Badge>
+          ))}
+          {/* A phone shows the first tag and a count; the chip stays one line tall. */}
+          {tags.length > 1 && <span className="text-xs text-muted-foreground sm:hidden">+{tags.length - 1}</span>}
+        </>
       ) : (
         <span className="text-muted-foreground">{canEdit ? 'Add tags' : 'None'}</span>
       )}
@@ -286,7 +299,9 @@ function TagsEditor({
       }}
     >
       <PopoverTrigger
-        render={<button type="button" className={`${triggerClass} max-w-[16rem] min-w-0`} disabled={busy} />}
+        render={
+          <button type="button" className={`${triggerClass} max-w-[16rem] min-w-0 max-sm:max-w-full`} disabled={busy} />
+        }
       >
         {list}
       </PopoverTrigger>
