@@ -635,3 +635,66 @@ test('formulas compare select and status values by label or option id, and outpu
   await owner.mutation(api.databases.properties, { databaseId, properties: database.properties });
   expect(await stored()).toBe(1440);
 });
+
+test('a formula reads a related select by label or option id', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Related');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Related labels' });
+  const contacts = await owner.mutation(api.databases.create, {
+    workspaceId,
+    name: 'Contacts',
+    properties: [
+      { id: 'title', name: 'Name', type: 'title' },
+      {
+        id: 'stage',
+        name: 'Stage',
+        type: 'select',
+        settings: { options: [{ id: 'o0', name: 'Lead', color: 'gray' }, { id: 'o1', name: 'Customer', color: 'gray' }] },
+      },
+    ],
+  });
+  const people = await owner.mutation(api.databases.rowsAdd, {
+    databaseId: contacts,
+    rows: [
+      { title: 'Ana', stage: 'o1' },
+      { title: 'Ben', stage: 'o0' },
+    ],
+  });
+  const deals = await owner.mutation(api.databases.create, {
+    workspaceId,
+    name: 'Deals',
+    properties: [
+      { id: 'title', name: 'Name', type: 'title' },
+      { id: 'contact', name: 'Contact', type: 'relation', settings: { relation: { databaseId: contacts } } },
+      {
+        id: 'isCustomer',
+        name: 'Is customer',
+        type: 'formula',
+        settings: { formula: { expression: 'contains(prop("Contact").prop("Stage"), "Customer")', resultType: 'checkbox' } },
+      },
+      {
+        id: 'isCustomerById',
+        name: 'Is customer by id',
+        type: 'formula',
+        settings: { formula: { expression: 'contains(prop("Contact").prop("Stage"), "o1")', resultType: 'checkbox' } },
+      },
+      {
+        id: 'stageText',
+        name: 'Stage text',
+        type: 'formula',
+        settings: { formula: { expression: 'concat("Stage: ", format(prop("Contact").prop("Stage")))', resultType: 'text' } },
+      },
+    ],
+  });
+  const added = await owner.mutation(api.databases.rowsAdd, {
+    databaseId: deals,
+    rows: [
+      { title: 'Deal 1', contact: [people.ids[0]] },
+      { title: 'Deal 2', contact: [people.ids[1]] },
+    ],
+  });
+  const first = await owner.query(api.databases.row, { databaseId: deals, rowId: added.ids[0] });
+  const second = await owner.query(api.databases.row, { databaseId: deals, rowId: added.ids[1] });
+  expect(first!.values).toMatchObject({ isCustomer: true, isCustomerById: true, stageText: 'Stage: Customer' });
+  expect(second!.values).toMatchObject({ isCustomer: false, isCustomerById: false, stageText: 'Stage: Lead' });
+});
