@@ -181,6 +181,31 @@ async function setStatus(ctx: Ctx, me: Doc<'members'>, patch: { doing?: string; 
 
 // ------------------------------------------------------------ names -> ids
 
+/** The projects an issue listing may read, in workspace order. Projects the member cannot see are left out
+ *  before any paging, so they never use up a window; a member with a workspace-wide grant pages through all of them. */
+async function* issueProjects(ctx: Ctx, me: Doc<'members'>, project?: Doc<'projects'>): AsyncGenerator<Doc<'projects'>> {
+  if (project) {
+    yield project;
+    return;
+  }
+  const visible = await visibleProjectIds(ctx, me);
+  if (visible === 'all') {
+    let cursor: string | null = null;
+    for (;;) {
+      const page = await ctx.db
+        .query('projects')
+        .withIndex('by_workspaceId_and_order', (q) => q.eq('workspaceId', me.workspaceId))
+        .paginate({ numItems: 50, cursor });
+      yield* page.page;
+      if (page.isDone) return;
+      cursor = page.continueCursor;
+    }
+  }
+  const rows = await Promise.all([...visible].map((id) => ctx.db.get('projects', id)));
+  const mine = rows.filter((p): p is Doc<'projects'> => !!p && p.workspaceId === me.workspaceId);
+  yield* mine.sort((x, y) => x.order - y.order);
+}
+
 export async function projectFor(ctx: Ctx, me: Doc<'members'>, ref: string | undefined, create = false) {
   if (!ref) return undefined;
   const id = ctx.db.normalizeId('projects', ref);
@@ -923,11 +948,16 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const ac = access(ctx, me);
     const folder = await folderFor(ac, project, str(a, 'folder', 200));
     const LIMIT = 200;
+    // Work is bounded however many projects there are: at most this many issue documents are read.
+    const READ_LIMIT = 1000;
     const wanted = (i: Doc<'issues'>) =>
       (status ? i.status === status : !open || (i.status !== 'done' && i.status !== 'canceled')) && (!folder || i.folderId === folder._id);
     // Only what this agent may view counts towards the limit, so hidden issues never crowd out visible ones.
     const found: Doc<'issues'>[] = [];
+    let read = 0;
+    const full = () => found.length >= LIMIT || read >= READ_LIMIT;
     const scan = async (rows: Doc<'issues'>[]) => {
+      read += rows.length;
       for (const i of rows) {
         if (found.length >= LIMIT) return;
         if (wanted(i) && (await ac.can(i, 'issues', 'view'))) found.push(i);
@@ -937,16 +967,15 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       const rows = await ctx.db.query('issues').withIndex('by_workspaceId_and_assigneeId', (q) => q.eq('workspaceId', me.workspaceId).eq('assigneeId', assignee._id)).take(500);
       await scan(project ? rows.filter((i) => i.projectId === project._id) : rows);
     } else {
-      const projects = project ? [project] : await ctx.db.query('projects').withIndex('by_workspaceId_and_order', (q) => q.eq('workspaceId', me.workspaceId)).take(200);
-      for (const p of projects) {
+      for await (const p of issueProjects(ctx, me, project)) {
+        if (full()) break;
         // A project whose issues this agent cannot view is not read at all.
         if (!atLeast((await ac.perms(p._id)).issues, 'view')) continue;
         for (const s of STATUS) {
-          if (found.length >= LIMIT) break;
+          if (full()) break;
           if (status ? s !== status : open && (s === 'done' || s === 'canceled')) continue;
           await scan(await ctx.db.query('issues').withIndex('by_projectId_and_status_and_rank', (q) => q.eq('projectId', p._id).eq('status', s)).take(200));
         }
-        if (found.length >= LIMIT) break;
       }
     }
     const out = [];
