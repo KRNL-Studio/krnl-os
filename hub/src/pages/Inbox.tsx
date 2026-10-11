@@ -12,6 +12,7 @@ import { Empty, PageHeader } from '@/shell/PageHeader';
 import { Avatar } from '@/shell/Avatar';
 import { isAdmin, useShellActions, useWorkspace } from '@/shell/workspace';
 import { cn } from '@/lib/utils';
+import { toastError } from '@/lib/errors';
 
 type Item = FunctionReturnType<typeof api.inbox.list>[number];
 
@@ -34,12 +35,25 @@ export function Inbox() {
   const [tab, setTab] = useState<'open' | 'done'>('open');
   const items = useQuery(api.inbox.list, { workspaceId: w.workspace._id, done: tab === 'done' });
   const markAll = useMutation(api.inbox.markAllRead);
+  const markAllDone = useMutation(api.inbox.markAllDone);
+  const [clearing, setClearing] = useState(false);
   const unread = items?.filter((i) => !i.n.readAt).length ?? 0;
   // The badge counts every unread item, not only the ones listed here.
   const badge = useQuery(api.inbox.unreadCount, { workspaceId: w.workspace._id });
   // Each call marks a bounded batch; keep going until none are left.
   const markEverything = async () => {
     for (let more = true, rounds = 0; more && rounds < 100; rounds++) more = await markAll({ workspaceId: w.workspace._id });
+  };
+  // Same as marking one item done: no confirmation, and the Done tab holds the items to move back.
+  const doneEverything = async () => {
+    setClearing(true);
+    try {
+      for (let more = true, rounds = 0; more && rounds < 100; rounds++) more = await markAllDone({ workspaceId: w.workspace._id });
+    } catch (e) {
+      toastError(e);
+    } finally {
+      setClearing(false);
+    }
   };
 
   return (
@@ -60,12 +74,19 @@ export function Inbox() {
             {items === undefined ? '\u00a0' : unread ? `${unread} unread ${unread === 1 ? 'item is' : 'items are'} waiting for you.` : 'You are all caught up.'}
           </p>
         </div>
-        <Tabs value={tab} onValueChange={(v) => setTab(v as 'open' | 'done')}>
-          <TabsList>
-            <TabsTrigger value="open">Open</TabsTrigger>
-            <TabsTrigger value="done">Done</TabsTrigger>
-          </TabsList>
-        </Tabs>
+        <div className="flex items-center justify-between gap-2">
+          <Tabs value={tab} onValueChange={(v) => setTab(v as 'open' | 'done')}>
+            <TabsList>
+              <TabsTrigger value="open">Open</TabsTrigger>
+              <TabsTrigger value="done">Done</TabsTrigger>
+            </TabsList>
+          </Tabs>
+          {tab === 'open' && !!items?.length && (
+            <Button variant="ghost" size="sm" className="shrink-0 whitespace-nowrap text-muted-foreground" disabled={clearing} onClick={() => void doneEverything()}>
+              Mark all done
+            </Button>
+          )}
+        </div>
         <ul className="animate-rise mt-3 divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised" aria-label={tab === 'open' ? 'Open inbox items' : 'Done inbox items'}>
           {items?.map((i) => <Row key={i.n._id} item={i} />)}
         </ul>
