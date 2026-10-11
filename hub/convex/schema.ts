@@ -622,6 +622,8 @@ export default defineSchema({
     heartbeatAt: v.optional(v.number()), // the runner's last word about it (claim, output or heartbeat); silent for 30 minutes, its token stops working
     tokenHash: v.optional(v.string()), // sha-256 of the run's own token, handed to its process instead of the device key
     releaseHash: v.optional(v.string()), // sha-256 of the secret only the runner holds: its last report lets go of the run
+    claimNonceHash: v.optional(v.string()), // sha-256 of the nonce the runner sent with its claim: the same nonce, sent again, gets the same win back (agentApi.ts run_claim)
+    unstarted: v.optional(v.boolean()), // claimed, and the runner has not reported on it yet; released to queued (or ended, if cancelled) once STALE_RUN_MS passes with none (agentApi.ts releaseUnstarted)
     releasedAt: v.optional(v.number()), // when it was let go of (by its runner once all it started is gone, or by the device owner); until then it narrows its device
     heldOn: v.optional(v.id('apiKeys')), // foreign runs only: the device it holds, from its claim until it is let go of (lib/access.ts heldRuns)
     foreignHold: v.optional(v.boolean()), // stored at claim: indexes every new foreign hold, even if its quota starter owns the target
