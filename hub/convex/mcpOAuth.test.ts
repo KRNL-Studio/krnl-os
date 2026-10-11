@@ -61,7 +61,15 @@ async function fixture(scope: 'read' | 'write' = 'read') {
     invoke(t, oauth.authenticate, { tokenHash: await sha256(access), resource });
   return { t, owner, workspaceId, registered, request, authorized, exchange, auth };
 }
-afterEach(() => vi.unstubAllEnvs());
+afterEach(() => {
+  vi.unstubAllEnvs();
+  vi.useRealTimers();
+});
+/** Freezes the clock. The limiter refills by elapsed time, and these tests count exact attempts. */
+const frozenClock = () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date('2030-01-01T00:00:00Z'));
+};
 
 test('authorization binds canonical resource, PKCE S256, registered callback and requested write scope', async () => {
   const f = await fixture();
@@ -331,3 +339,77 @@ test('approving an agent again with more access replaces its connection grant (A
   await connect((await approve(ALL_EDIT)).code);
   expect((await grantOf())?.perms).toEqual(ALL_EDIT);
 });
+
+// SEC-12: unauthenticated attempts are charged to the caller's address, so one address cannot use up
+// the allowance of another. A global ceiling still applies to all of them together.
+const stray = () => ({
+  grant_type: 'refresh_token',
+  client_id: 'not-a-client',
+  refresh_token: `atlas_refresh_${'a'.repeat(43)}`,
+  resource: RESOURCE,
+});
+
+test('a flood of bad exchanges from one address does not block another address', async () => {
+  frozenClock();
+  const f = await fixture();
+  const attacker = f.t.withClient('198.51.100.9');
+  const honest = f.t.withClient('203.0.113.20');
+  for (let i = 0; i < 120; i++) expect(await invoke(attacker, oauth.exchange, { args: stray() })).toMatchObject({ error: 'invalid_grant' });
+  expect(await invoke(attacker, oauth.exchange, { args: stray() })).toMatchObject({ error: 'temporarily_unavailable' });
+  // The same bad request from another address is still judged on its merits, and the real code works.
+  expect(await invoke(honest, oauth.exchange, { args: stray() })).toMatchObject({ error: 'invalid_grant' });
+  const tokens = await invoke<Tokens>(honest, oauth.exchange, {
+    args: {
+      grant_type: 'authorization_code',
+      client_id: f.registered.client_id,
+      code: f.authorized.code,
+      redirect_uri: REDIRECT,
+      resource: RESOURCE,
+      code_verifier: VERIFIER,
+    },
+  });
+  expect(tokens).toMatchObject({ scope: 'read' });
+});
+
+test('a flood of registrations from one address does not block another address', async () => {
+  frozenClock();
+  const f = await fixture();
+  const body = { client_name: 'Flood', redirect_uris: [REDIRECT] };
+  for (let i = 0; i < 30; i++)
+    expect(await invoke(f.t.withClient('198.51.100.9'), oauth.register, { args: body })).toHaveProperty('client_id');
+  expect(await invoke(f.t.withClient('198.51.100.9'), oauth.register, { args: body })).toMatchObject({
+    error: 'temporarily_unavailable',
+  });
+  expect(await invoke(f.t.withClient('203.0.113.20'), oauth.register, { args: body })).toHaveProperty('client_id');
+});
+
+test('the global ceiling applies across addresses, and counts every caller', async () => {
+  frozenClock();
+  const f = await fixture(); // its registration (no address) is one of the 300 in the global bucket
+  const body = { client_name: 'Spread', redirect_uris: [REDIRECT] };
+  for (let i = 0; i < 299; i++)
+    expect(await invoke(f.t.withClient(`10.0.${Math.floor(i / 250)}.${i % 250}`), oauth.register, { args: body })).toHaveProperty(
+      'client_id',
+    );
+  expect(await invoke(f.t.withClient('10.9.9.9'), oauth.register, { args: body })).toMatchObject({
+    error: 'temporarily_unavailable',
+  });
+}, 60_000);
+
+test('a validated exchange is also limited per grant, so changing address does not dodge it', async () => {
+  frozenClock();
+  const f = await fixture();
+  let refresh = ((await f.exchange()) as Tokens).refresh_token; // the code exchange is charged to the grant too
+  for (let used = 2; used <= 120; used++) {
+    const next = await invoke<Tokens>(f.t.withClient(`192.0.2.${used % 250}`), oauth.exchange, {
+      args: { grant_type: 'refresh_token', client_id: f.registered.client_id, refresh_token: refresh, resource: RESOURCE },
+    });
+    expect(next).toHaveProperty('refresh_token');
+    refresh = (next as Tokens).refresh_token;
+  }
+  expect(
+    await invoke(f.t.withClient('192.0.2.200'), oauth.exchange, {
+      args: { grant_type: 'refresh_token', client_id: f.registered.client_id, refresh_token: refresh, resource: RESOURCE },
+    }),
+  ).toMatchObject({ error: 'temporarily_unavailable' });
+}, 60_000);

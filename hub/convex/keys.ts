@@ -21,8 +21,18 @@ export function newSecret(prefix: string) {
 
 const newKey = () => newSecret('atlas_');
 
+/** Rate-limit key for the caller's network address (ctx.client, set by the transport). The address is
+ *  hashed before it reaches the limiter's table; a caller with no known address shares one bucket. */
+export async function callerKey(ctx: object): Promise<string> {
+  const ip = (ctx as { client?: { ip?: string | null } }).client?.ip;
+  return ip ? `ip:${await sha256(`atlas-client-ip:${ip}`)}` : 'ip:unknown';
+}
+
+// Unauthenticated attempts are charged to the caller's address, so one client cannot use up the
+// allowance of everyone else. The `…All` buckets are a generous ceiling over every caller together.
 const limiter = new RateLimiter(components.rateLimiter, {
   redeemPairing: { kind: 'token bucket', rate: 20, period: MINUTE, capacity: 20 },
+  redeemPairingAll: { kind: 'token bucket', rate: 200, period: MINUTE, capacity: 200 },
 });
 
 const PAIR_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
@@ -88,8 +98,9 @@ export const redeemPairing = internalMutation({
   ),
   handler: async (ctx, { code, device, found }) => {
     // Returned, not thrown, so the rate-limit count sticks.
-    const limit = await limiter.limit(ctx, 'redeemPairing');
-    if (!limit.ok) return { ok: false as const, error: 'Too many tries; wait a minute' };
+    const attempt = await limiter.limit(ctx, 'redeemPairing', { key: await callerKey(ctx) });
+    if (!attempt.ok || !(await limiter.limit(ctx, 'redeemPairingAll')).ok)
+      return { ok: false as const, error: 'Too many tries; wait a minute' };
     const codeHash = await sha256(code.trim().toUpperCase());
     const p = await ctx.db.query('pairings').withIndex('by_codeHash', (q) => q.eq('codeHash', codeHash)).unique();
     if (!p || p.keyId || p.expiresAt < Date.now()) return { ok: false as const, error: 'That code is used or expired. Ask for a new one: in Atlas, Invite people or agents → An agent (or Agents → Connect a device).' };

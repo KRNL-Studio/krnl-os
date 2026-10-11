@@ -6,7 +6,7 @@ import type { QueryCtx, MutationCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { perms as permsV } from './schema';
 import { ALL_EDIT, isAdmin, requireMember, requireUser, fail } from './lib/access';
-import { newSecret, sha256 } from './keys';
+import { callerKey, newSecret, sha256 } from './keys';
 import { knownScopes, mcpResource, sameResource, validRedirect } from '../server/mcpConfig';
 
 const scopeV = v.union(v.literal('read'), v.literal('write'));
@@ -23,9 +23,15 @@ const text = (args: Record<string, unknown>, key: string) =>
   typeof args[key] === 'string' ? (args[key] as string) : '';
 const object = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === 'object' && !Array.isArray(value);
+// Unauthenticated attempts (registration, and code or refresh exchanges that are not yet validated) are
+// charged to the caller's address; the `…All` buckets are a generous ceiling over every caller together.
+// A validated exchange is also charged to its grant, so a busy connection is limited on its own.
 const limiter = new RateLimiter(components.rateLimiter, {
   mcpRegister: { kind: 'token bucket', rate: 30, period: MINUTE, capacity: 30 },
+  mcpRegisterAll: { kind: 'token bucket', rate: 300, period: MINUTE, capacity: 300 },
   mcpExchange: { kind: 'token bucket', rate: 120, period: MINUTE, capacity: 120 },
+  mcpExchangeAll: { kind: 'token bucket', rate: 1200, period: MINUTE, capacity: 1200 },
+  mcpGrantExchange: { kind: 'token bucket', rate: 120, period: MINUTE, capacity: 120 },
 });
 
 type AuthorizationRequest = {
@@ -297,7 +303,9 @@ export const register = internalMutation({
   args: { args: v.any() },
   returns: v.any(),
   handler: async (ctx, { args }) => {
-    if (!(await limiter.limit(ctx, 'mcpRegister')).ok) return { error: 'temporarily_unavailable' };
+    const key = await callerKey(ctx);
+    if (!(await limiter.limit(ctx, 'mcpRegister', { key })).ok || !(await limiter.limit(ctx, 'mcpRegisterAll')).ok)
+      return { error: 'temporarily_unavailable' };
     if (!object(args)) return { error: 'invalid_client_metadata' };
     const redirects = args.redirect_uris;
     const grants = args.grant_types;
@@ -337,7 +345,9 @@ export const exchange = internalMutation({
   args: { args: v.any() },
   returns: v.any(),
   handler: async (ctx, { args }) => {
-    if (!(await limiter.limit(ctx, 'mcpExchange')).ok) return { error: 'temporarily_unavailable' };
+    const key = await callerKey(ctx);
+    if (!(await limiter.limit(ctx, 'mcpExchange', { key })).ok || !(await limiter.limit(ctx, 'mcpExchangeAll')).ok)
+      return { error: 'temporarily_unavailable' };
     if (!object(args)) return { error: 'invalid_request' };
     const clientId = text(args, 'client_id');
     if (!clientId || !(await clientFor(ctx, clientId)) || !sameResource(text(args, 'resource'), mcpResource()))
@@ -377,6 +387,8 @@ export const exchange = internalMutation({
         return { error: 'invalid_grant' };
       }
       if (!sameScope(args, grant.scope)) return { error: 'invalid_scope' };
+      // Checked before the code is spent, so a rate-limited exchange can be retried with the same code.
+      if (!(await limiter.limit(ctx, 'mcpGrantExchange', { key: grant._id })).ok) return { error: 'temporarily_unavailable' };
       await ctx.db.patch('mcpCodes', authorization._id, { usedAt: Date.now() });
       grantId = authorization.grantId;
     } else if (args.grant_type === 'refresh_token') {
@@ -398,6 +410,7 @@ export const exchange = internalMutation({
         return { error: 'invalid_grant' };
       }
       if (!sameScope(args, grant.scope)) return { error: 'invalid_scope' };
+      if (!(await limiter.limit(ctx, 'mcpGrantExchange', { key: grant._id })).ok) return { error: 'temporarily_unavailable' };
       await ctx.db.patch('mcpTokens', token._id, { usedAt: Date.now() });
       grantId = token.grantId;
       family = token.family;
