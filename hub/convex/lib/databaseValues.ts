@@ -1,6 +1,7 @@
 import {
   automatic,
   computed,
+  instantMs,
   resultType,
   rollupOperations,
   dayFilterOps,
@@ -119,7 +120,7 @@ export function validateCell(p: Property, value: unknown): CellValue {
       Array.isArray(d) ||
       Object.keys(d).some((k) => !['start', 'end', 'timeZone'].includes(k)) ||
       !validDate(d.start) ||
-      (d.end !== undefined && (!validDate(d.end) || Date.parse(d.end) < Date.parse(d.start!)))
+      (d.end !== undefined && (!validDate(d.end) || instantMs(d.end) < instantMs(d.start!)))
     )
       fail('bad_request', `${p.name} needs a valid date or range`);
     if (d.timeZone) {

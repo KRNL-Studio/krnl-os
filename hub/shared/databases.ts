@@ -162,9 +162,37 @@ export type ViewResult = {
   rows: DatabaseRow[];
   cursor: string | null;
   total: number;
+  /** At most groupLimit groups, largest first. groupsTotal counts every group. */
   groups: { value: CellValue; count: number }[];
+  groupsTotal: number;
+  groupsTruncated: boolean;
   aggregates: Record<string, number | null>;
 };
+/** Group metadata is capped at this many groups per view response. */
+export const groupLimit = 200;
+/** Text in a group key, and each text in a list key, is cut to this many characters (code points). */
+export const groupTextLimit = 200;
+/**
+ * The key a row's value groups by. Text longer than groupTextLimit groups by its first characters, and the
+ * server's group metadata uses the same cut, so a page's rows and its group chips always agree.
+ */
+export function groupKey(value: CellValue | undefined): CellValue {
+  const cut = (text: string) => [...text].slice(0, groupTextLimit).join('');
+  if (typeof value === 'string') return cut(value);
+  if (Array.isArray(value)) return value.map(cut);
+  return value ?? null;
+}
+/** The identity a group chip and its rows share, for collapsing and hiding groups. */
+export const groupId = (value: CellValue | undefined) => JSON.stringify(groupKey(value));
+/** A group's label: option names, "Unknown option" for an option id the property no longer has, or the value. */
+export function groupLabel(value: CellValue | undefined, property?: Property): string {
+  if (property && ['select', 'status', 'multi_select'].includes(property.type) && value != null) {
+    const options = property.settings?.options ?? [];
+    const ids: CellValue[] = Array.isArray(value) ? value : [value];
+    return ids.map((id) => options.find((o) => o.id === id)?.name ?? 'Unknown option').join(', ');
+  }
+  return displayValue(value, property);
+}
 /** The viewer's calendar day as YYYY-MM-DD, sent as the request's `today` for the relative date conditions. */
 export function localDay(now = new Date()) {
   const pad = (n: number) => String(n).padStart(2, '0');
@@ -224,13 +252,23 @@ export function parseCell(text: string, property: Property): CellValue {
   return ['select', 'status'].includes(property.type) ? option(text) : text;
 }
 
+/**
+ * The epoch milliseconds a date value starts at, so dates compare by instant. A date (2026-10-10) is the
+ * start of that day in UTC, and a datetime without an offset is read as UTC too. The SQL sort key in
+ * server/engine/databaseQuery.ts computes the same number.
+ */
+export function instantMs(value: string): number {
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return Date.parse(`${value}T00:00:00Z`);
+  return Date.parse(/(Z|[+-]\d{2}:\d{2})$/.test(value) ? value : `${value}Z`);
+}
+
 export function rowKeys(row: DatabaseRow, request: ViewRequest): CellValue[] {
   if (request.nested && row.nestedKeys) return row.nestedKeys;
   const sorts = request.sorts ?? [];
   const values = sorts.length
     ? sorts.map((s) => {
         const v = row.values[s.propertyId];
-        return v && typeof v === 'object' && !Array.isArray(v) ? v.start : (v ?? null);
+        return v && typeof v === 'object' && !Array.isArray(v) ? instantMs(v.start) : (v ?? null);
       })
     : [row.order];
   return request.nested

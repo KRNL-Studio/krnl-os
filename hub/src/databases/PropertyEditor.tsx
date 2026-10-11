@@ -1,6 +1,6 @@
 import { FormulaEditor } from './FormulaEditor';
 import { useEffect, useState, type ComponentType, type DragEvent } from 'react';
-import { useMutation, useQuery } from 'convex/react';
+import { useConvex, useMutation, useQuery } from 'convex/react';
 import { toast } from 'sonner';
 import {
   ArrowLeft,
@@ -47,6 +47,7 @@ import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { errorText } from '@/lib/errors';
+import { ConfirmDialog } from './Confirm';
 import { cn } from '@/lib/utils';
 import { nextOptionColour, OPTION_COLOURS, optionSwatch } from './presentation';
 import { propertyTypes, rollupOperations, resultType, type Property, type PropertyType } from '../../shared/databases';
@@ -109,6 +110,8 @@ export function PropertyEditor({
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState(0);
   const [confirming, setConfirming] = useState(false);
+  const [removal, setRemoval] = useState<{ id: string; name: string; count: number } | null>(null);
+  const convex = useConvex();
   const [query, setQuery] = useState('');
   const targets = useQuery(api.databaseRelations.targets, { databaseId });
   const update = useMutation(api.databases.properties);
@@ -149,6 +152,20 @@ export function PropertyEditor({
       toast.error(errorText(e));
     } finally {
       setBusy(false);
+    }
+  };
+  // An option that rows use asks first. The removal takes effect with the property save, which clears it from those rows.
+  const removeOption = async (option: { id: string; name: string }) => {
+    try {
+      const saved = draft && properties.some((p) => p.id === draft.id);
+      const usage = saved
+        ? ((await convex.query(api.databases.optionUsage, { databaseId, propertyId: draft.id })) as Record<string, number>)
+        : {};
+      const count = usage[option.id] ?? 0;
+      if (count) setRemoval({ id: option.id, name: option.name, count });
+      else setOptions(options.filter((o) => o.id !== option.id));
+    } catch (e) {
+      toast.error(errorText(e));
     }
   };
   const remove = async () => {
@@ -644,7 +661,7 @@ export function PropertyEditor({
                               type="button"
                               aria-label={`Remove option ${option.name}`}
                               className="grid size-7 shrink-0 place-items-center rounded-md text-ink-600 hover:bg-muted hover:text-destructive max-md:size-11"
-                              onClick={() => setOptions(options.filter((_, j) => j !== i))}
+                              onClick={() => void removeOption(option)}
                             >
                               <X className="size-4" aria-hidden />
                             </button>
@@ -713,6 +730,17 @@ export function PropertyEditor({
           </div>
         </SheetContent>
       </Sheet>
+      <ConfirmDialog
+        open={!!removal}
+        onOpenChange={(next) => !next && setRemoval(null)}
+        title={`Remove “${removal?.name ?? ''}”?`}
+        description={`${removal?.count.toLocaleString('en-IN') ?? 0} ${removal?.count === 1 ? 'row uses' : 'rows use'} “${removal?.name ?? ''}”. ${removal?.count === 1 ? 'That row loses' : 'Those rows lose'} this value when you save the property.`}
+        confirmLabel="Remove option"
+        destructive
+        onConfirm={() => {
+          if (removal) setOptions(options.filter((o) => o.id !== removal.id));
+        }}
+      />
       <Dialog open={confirming} onOpenChange={setConfirming}>
         <DialogContent className="sm:max-w-sm">
           <DialogHeader>

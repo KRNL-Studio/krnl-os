@@ -71,6 +71,11 @@
  * the old behaviour: the child has the device key. On Windows, only the child
  * is tracked.
  *
+ * Claims are retried safely: each claim carries a nonce, kept in claims.json beside the config until
+ * the claim is answered. If the answer is lost (no response, a dropped connection, a server error),
+ * the claim is sent again with the same nonce and the hub returns the same win with a fresh token and
+ * release secret; the child launches once. A hub from before nonces ignores the nonce and answers as before.
+ *
  * Conversations: a run the hub hands over with `resume` continues that CLI
  * session (claude --resume, codex exec resume) in the directory it was made
  * in, when the session is still on this device; otherwise, or when the resume
@@ -857,12 +862,63 @@ async function cycle() {
     starting++;
     let claim = {};
     try {
-      // hold: the hub returns the run's token and a release secret (an older hub ignores it and returns neither).
-      claim = await api('run_claim', { id: run.id, device: cfg.device, runner: RUNNER_ID, hold: true });
+      claim = await claimRun(run.id);
     } finally {
       if (!claim.won) starting--;
     }
     if (claim.won) void launch(run, () => starting--, claim);
+  }
+}
+
+// ------------------------------------------------------------ claims
+
+// A claim's answer can be lost after the hub has won the run for us. So each claim is sent with a nonce that is
+// written to CLAIMS_PATH first, and when the answer is lost the same nonce is sent again: the hub returns the same
+// win with a fresh token, and the child launches once, from the answer that arrives. Only one claim is in flight
+// at a time, so the file holds at most one. A runner that dies in between leaves the run to the hub's sweep
+// (releaseUnstarted in convex/agentApi.ts): nothing had started, so nothing is lost by that.
+const CLAIMS_PATH = path.join(path.dirname(CONFIG_PATH), 'claims.json');
+const CLAIM_TRIES = 4;
+const CLAIM_RETRY_MS = Number(process.env.ATLAS_RUNNER_RETRY_MS) || 1000;
+
+function rememberClaim(id, nonce) {
+  const tmp = `${CLAIMS_PATH}.tmp`;
+  const fd = fs.openSync(tmp, 'w', 0o600);
+  try {
+    fs.writeSync(fd, JSON.stringify({ id, nonce, at: Date.now() }));
+    fs.fsyncSync(fd);
+  } finally {
+    fs.closeSync(fd);
+  }
+  fs.renameSync(tmp, CLAIMS_PATH);
+}
+const forgetClaim = () => fs.rmSync(CLAIMS_PATH, { force: true });
+
+// A claim left by a runner that stopped before its answer came back: that run is for the hub's sweep to release.
+if (fs.existsSync(CLAIMS_PATH)) {
+  say('a claim was left unanswered when the runner last stopped; the hub releases the run if it never started');
+  forgetClaim();
+}
+
+/** Claim a run. An answer that never came (no response, a dropped connection, a server error) is asked again with
+ *  the same nonce, up to CLAIM_TRIES times. A refusal (other 4xx) is final, and throws. */
+async function claimRun(id) {
+  const nonce = randomUUID();
+  rememberClaim(id, nonce);
+  try {
+    for (let tries = 1; ; tries++) {
+      try {
+        // hold: the hub returns the run's token and a release secret (an older hub ignores it and returns neither).
+        return await api('run_claim', { id, device: cfg.device, runner: RUNNER_ID, hold: true, nonce });
+      } catch (e) {
+        const refused = e.status && e.status < 500 && e.status !== 429;
+        if (refused || tries >= CLAIM_TRIES) throw e;
+        log(`claim of ${id} not answered (${e.message}); asking again`);
+        await sleep(CLAIM_RETRY_MS * tries);
+      }
+    }
+  } finally {
+    forgetClaim();
   }
 }
 

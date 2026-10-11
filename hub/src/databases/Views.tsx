@@ -34,6 +34,8 @@ import { optionHex, optionTone } from './optionTone';
 import { boardMove, calendarDays, onDay, reschedule } from '../../shared/databaseViews';
 import {
   displayValue,
+  groupId,
+  groupLabel,
   type CellValue,
   type DatabaseRow,
   type Property,
@@ -156,7 +158,7 @@ function VirtualCards(props: ViewProps) {
   const group = props.allProperties.find((p) => p.id === props.config.groupBy);
   const [collapsedItems, setCollapsedItems] = useState<Set<string>>(new Set());
   const shown = props.type === 'list' ? nestedRows(props.rows, collapsedItems) : props.rows;
-  const rows = shown.filter((r) => r.contextOnly || !collapsed.has(JSON.stringify(r.values[group?.id ?? ''] ?? null)));
+  const rows = shown.filter((r) => r.contextOnly || !collapsed.has(groupId(r.values[group?.id ?? ''])));
   const gallery = props.type === 'gallery';
   const sizes = { small: 180, medium: 260, large: 360 };
   const size = sizes[props.config.settings?.cardSize ?? 'medium'];
@@ -183,7 +185,7 @@ function VirtualCards(props: ViewProps) {
       <div className="mb-2 flex flex-wrap gap-2">
         {group &&
           props.metadata.groups.map((g) => {
-            const key = JSON.stringify(g.value);
+            const key = groupId(g.value);
             return (
               <button
                 key={key}
@@ -197,10 +199,15 @@ function VirtualCards(props: ViewProps) {
                   })
                 }
               >
-                {collapsed.has(key) ? '▸' : '▾'} {displayValue(g.value, group) || 'Empty'} · {g.count}
+                {collapsed.has(key) ? '▸' : '▾'} {groupLabel(g.value, group) || 'Empty'} · {g.count}
               </button>
             );
           })}
+        {props.metadata.groupsTruncated && (
+          <span className="text-xs text-muted-foreground">
+            +{(props.metadata.groupsTotal - props.metadata.groups.length).toLocaleString('en-IN')} more groups
+          </span>
+        )}
       </div>
       {props.editable && props.add && (
         <Button size="sm" variant="ghost" onClick={() => props.add!({})}>
@@ -437,7 +444,7 @@ function Board(props: ViewProps) {
   ].filter((v) => v != null && !known.has(v));
   const columns: { value: CellValue; name: string; count: number }[] = [
     ...options.map((o) => ({ value: o.id, name: o.name, count: 0 })),
-    ...removed.map((value) => ({ value, name: 'Removed option', count: 0 })),
+    ...removed.map((value) => ({ value, name: 'Unknown option', count: 0 })),
     {
       value: null,
       name: group?.type === 'person' ? 'Unassigned' : `No ${group?.name.toLowerCase() ?? 'value'}`,
@@ -503,6 +510,11 @@ function Board(props: ViewProps) {
       onDragCancel={() => setActive(undefined)}
       onDragEnd={move}
     >
+      {props.metadata.groupsTruncated && (
+        <p className="px-1 pb-2 text-xs text-muted-foreground">
+          +{(props.metadata.groupsTotal - props.metadata.groups.length).toLocaleString('en-IN')} more groups
+        </p>
+      )}
       {mobile && columns.length > 1 && (
         <div role="tablist" aria-label="Stage" className="db-stage-tabs">
           {columns.map((c, i) => {
@@ -519,7 +531,7 @@ function Board(props: ViewProps) {
                 }}
               >
                 <span className="truncate">
-                  {c.name === 'Removed option' ? 'Removed option' : displayValue(c.value, group) || c.name}
+                  {c.name === 'Unknown option' ? 'Unknown option' : displayValue(c.value, group) || c.name}
                 </span>
                 <span className="tabular-nums text-muted-foreground">{count}</span>
               </button>
@@ -772,7 +784,7 @@ function Calendar(props: ViewProps) {
           <aside className="w-full lg:w-60 shrink-0 border rounded-lg p-3 space-y-2">
             <h3 className="text-base font-medium">Undated · {undated?.total ?? 0}</h3>
             {undated?.rows
-              .filter((row) => !props.hiddenGroups?.has(JSON.stringify(row.values[props.config.groupBy ?? ''] ?? null)))
+              .filter((row) => !props.hiddenGroups?.has(groupId(row.values[props.config.groupBy ?? ''])))
               .map((row) => (
                 <CalendarCard key={row._id} row={row} props={props} day="undated" />
               ))}
@@ -803,7 +815,7 @@ export function OtherViews(props: ViewProps) {
       {props.type === 'calendar' && group && (
         <div className="flex flex-wrap gap-2 mb-3">
           {props.metadata.groups.map((g) => {
-            const key = JSON.stringify(g.value);
+            const key = groupId(g.value);
             return (
               <button
                 key={key}
@@ -818,10 +830,15 @@ export function OtherViews(props: ViewProps) {
                   })
                 }
               >
-                {collapsed.has(key) ? '▸' : '▾'} {displayValue(g.value, group) || 'Empty'} · {g.count}
+                {collapsed.has(key) ? '▸' : '▾'} {groupLabel(g.value, group) || 'Empty'} · {g.count}
               </button>
             );
           })}
+          {props.metadata.groupsTruncated && (
+          <span className="text-xs text-muted-foreground">
+            +{(props.metadata.groupsTotal - props.metadata.groups.length).toLocaleString('en-IN')} more groups
+          </span>
+        )}
         </div>
       )}
       {props.type === 'board' ? (
@@ -832,7 +849,7 @@ export function OtherViews(props: ViewProps) {
         <Calendar
           {...props}
           hiddenGroups={collapsed}
-          rows={props.rows.filter((r) => !collapsed.has(JSON.stringify(r.values[group?.id ?? ''] ?? null)))}
+          rows={props.rows.filter((r) => !collapsed.has(groupId(r.values[group?.id ?? ''])))}
         />
       ) : (
         <VirtualCards {...props} />

@@ -336,12 +336,13 @@ test.each(['running', 'cancelled'] as const)('50 stuck owner %s runs never narro
   expect(await scoutReads()).toBe(true);
 });
 
-test('the owner-run sweep uses heartbeat time and never releases quiet foreign runs', async () => {
+test('the owner-run sweep uses heartbeat time and never releases quiet foreign runs the runner was heard from', async () => {
   const { t, ws, ids, keyId, runner, runOf, owner, claim } = await world();
   const fresh = await owner.action(api.runs.start, { agentId: ids.codex, prompt: 'quiet work' });
   await claim(fresh);
   const old = await t.run(async (ctx: any) => {
-    await ctx.db.patch('runs', fresh, { startedAt: 1, heartbeatAt: Date.now() - 5 * 60 * 60_000 });
+    // The runner reported on it once (so it is not a never-started claim), then went quiet five hours ago.
+    await ctx.db.patch('runs', fresh, { startedAt: 1, heartbeatAt: Date.now() - 5 * 60 * 60_000, unstarted: undefined });
     const foreign = await ctx.db.insert('runs', { workspaceId: ws, agentId: ids.scout, requestedBy: ids.sam, starterId: ids.sam, deviceKeyId: keyId, heldOn: keyId, releaseHash: 'held', status: 'cancelled', prompt: 'x', heartbeatAt: 1, expiresAt: 3 });
     for (let i = 0; i < 50; i++) {
       await ctx.db.insert('runs', { workspaceId: ws, agentId: ids.scout, requestedBy: ids.rohit, starterId: ids.rohit, deviceKeyId: keyId, status: 'cancelled', prompt: 'ended', heartbeatAt: 1, endedAt: 2, expiresAt: 3 });
