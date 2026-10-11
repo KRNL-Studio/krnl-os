@@ -28,7 +28,13 @@ const pending = new Set<Promise<unknown>>();
 
 export type Notice = { topic: string; tables: string[] };
 
-export type Harness = TestConvex<typeof schema> & { notices: Notice[]; schema: string; dispose: () => Promise<void> };
+export type Harness = TestConvex<typeof schema> & {
+  notices: Notice[];
+  schema: string;
+  dispose: () => Promise<void>;
+  /** The same harness as seen from one network address (ctx.client.ip), for per-client limits. */
+  withClient: (ip: string | null) => Harness;
+};
 
 export function pgTest(): Harness {
   const db = (sql ??= postgres(URL_, { max: 6, onnotice: () => {}, prepare: false }));
@@ -59,7 +65,7 @@ export function pgTest(): Harness {
       }
     }
   };
-  const harness = (identity: Identity | null): any => ({
+  const harness = (identity: Identity | null, client?: { ip: string | null }): any => ({
     notices,
     schema,
     dispose: async () => {
@@ -68,30 +74,35 @@ export function pgTest(): Harness {
       await db.unsafe(`drop schema if exists ${schema} cascade`);
     },
     withIdentity: (id: Partial<Identity> & { subject?: string }) =>
-      harness({
-        issuer: 'test',
-        subject: id.subject ?? 'someone',
-        ...id,
-        tokenIdentifier: id.tokenIdentifier ?? `${id.issuer ?? 'test'}|${id.subject ?? 'someone'}`,
-      }),
+      harness(
+        {
+          issuer: 'test',
+          subject: id.subject ?? 'someone',
+          ...id,
+          tokenIdentifier: id.tokenIdentifier ?? `${id.issuer ?? 'test'}|${id.subject ?? 'someone'}`,
+        },
+        client,
+      ),
+    /** The same harness as seen from one network address (ctx.client.ip), for per-client limits. */
+    withClient: (ip: string | null) => harness(identity, { ip }),
     query: async (ref: any, args: Record<string, any> = {}) => {
       await activate();
-      const root = newRoot(identity);
+      const root = newRoot(identity, client);
       return track(root, () => runQuery(root, pathOf(ref), args));
     },
     mutation: async (ref: any, args: Record<string, any> = {}) => {
       await activate();
-      const root = newRoot(identity);
+      const root = newRoot(identity, client);
       return track(root, () => runMutation(root, pathOf(ref), args));
     },
     action: async (ref: any, args: Record<string, any> = {}) => {
       await activate();
-      const root = newRoot(identity);
+      const root = newRoot(identity, client);
       return track(root, () => runAction(root, pathOf(ref), args));
     },
     run: async (fn: (ctx: any) => any) => {
       await activate();
-      const root = newRoot(identity);
+      const root = newRoot(identity, client);
       return track(root, () => runInlineMutation(root, fn));
     },
     fetch: async (path: string, init?: RequestInit) => {
@@ -99,7 +110,7 @@ export function pgTest(): Harness {
       const router = ((await appModules.http()) as any).default;
       const found = router.lookup(path.split('?')[0], init?.method ?? 'GET');
       if (!found) return new Response('Not found', { status: 404 });
-      const root = newRoot(identity);
+      const root = newRoot(identity, client);
       return track(root, () =>
         runHttp(root, found[0]._handler ?? found[0], new Request(`https://atlas.test${path}`, init)),
       );

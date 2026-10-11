@@ -76,6 +76,8 @@ const D = () => `${cfg().schema ?? 'atlas'}.documents`;
 export type Root = {
   identity: Identity | null;
   credential?: StorageContext['credential'];
+  /** The caller's network address, as the transport determined it. */
+  client?: { ip: string | null };
   reads: Map<string, Set<string>>;
   writes: Map<string, Set<string>>;
   background: Promise<unknown>[];
@@ -117,8 +119,8 @@ const current = () => {
   return e;
 };
 
-export function newRoot(identity: Identity | null): Root {
-  return { identity, reads: new Map(), writes: new Map(), background: [], scopeCache: new Map(), topicHomes: new Map(), conflict: null };
+export function newRoot(identity: Identity | null, client?: { ip: string | null }): Root {
+  return { identity, ...(client ? { client } : {}), reads: new Map(), writes: new Map(), background: [], scopeCache: new Map(), topicHomes: new Map(), conflict: null };
 }
 
 /** Consecutive phase timings only when the request opts into diagnostics. */
@@ -895,6 +897,13 @@ const authFor = (e: Exec) => ({
   getUserIdentity: async () => (e.component ? null : e.root.identity),
 });
 
+/** What a function's ctx gets from the request: `auth`, and `client`, the caller's network address
+ *  (`client.ip`, null when unknown) for per-client limits. Set by the transport, see server/clientAddress.ts. */
+const requestContext = (e: Exec) => ({
+  auth: authFor(e),
+  client: { ip: e.root.client?.ip ?? null },
+});
+
 function checkArgs(validator: any, args: any, path: FunctionPath) {
   if (validator.type === 'any') return;
   try {
@@ -939,7 +948,7 @@ export async function runQuery(root: Root, path: FunctionPath, args: Record<stri
   checkArgs(r.args, args, path);
   const go = async (tx: Tx, gate: Gate) => {
     const e = exec(root, 'query', path.component, tx, gate);
-    const q = queryGeneric({ handler: (ctx: any, a: any) => r.handler({ ...ctx, auth: authFor(e) }, a) });
+    const q = queryGeneric({ handler: (ctx: any, a: any) => r.handler({ ...ctx, ...requestContext(e) }, a) });
     const raw = await als.run(e, () => (q as any).invokeQuery(JSON.stringify(convexToJson([args])))).catch((err: unknown) => {
       throw restoreError(err) as Error;
     });
@@ -972,7 +981,7 @@ export async function runInlineMutation(root: Root, handler: (ctx: any) => any):
 
 async function mutate(root: Root, component: string, handler: (ctx: any, args: any) => any, args: Record<string, any>, parent?: Exec): Promise<any> {
   const invoke = async (e: Exec) => {
-    const m = mutationGeneric({ handler: (ctx: any, a: any) => handler({ ...ctx, auth: authFor(e) }, a) });
+    const m = mutationGeneric({ handler: (ctx: any, a: any) => handler({ ...ctx, ...requestContext(e) }, a) });
     const raw = await als.run(e, () => (m as any).invokeMutation(JSON.stringify(convexToJson([args])))).catch((err: unknown) => {
       throw restoreError(err) as Error;
     });
@@ -1039,7 +1048,7 @@ export async function runAction(root: Root, path: FunctionPath, args: Record<str
   const r = await resolve(path, 'action');
   checkArgs(r.args, args, path);
   const e = exec(root, 'action', path.component, null);
-  const a = actionGeneric({ handler: (ctx: any, x: any) => r.handler({ ...ctx, auth: authFor(e) }, x) });
+  const a = actionGeneric({ handler: (ctx: any, x: any) => r.handler({ ...ctx, ...requestContext(e) }, x) });
   const raw = await als.run(e, () => (a as any).invokeAction(randomUUID(), JSON.stringify(convexToJson([args])))).catch((err: unknown) => {
       throw restoreError(err) as Error;
     });
@@ -1059,7 +1068,7 @@ async function runAny(root: Root, path: FunctionPath, args: Record<string, any>)
 /** Run an HTTP action (a route's handler from convex/http.ts) for a request. */
 export async function runHttp(root: Root, handler: (ctx: any, req: Request) => Promise<Response>, req: Request): Promise<Response> {
   const e = exec(root, 'http', '', null);
-  const h = httpActionGeneric((ctx: any, request: Request) => handler({ ...ctx, auth: authFor(e) }, request));
+  const h = httpActionGeneric((ctx: any, request: Request) => handler({ ...ctx, ...requestContext(e) }, request));
   return await als.run(e, () => (h as any).invokeHttpAction(req));
 }
 
