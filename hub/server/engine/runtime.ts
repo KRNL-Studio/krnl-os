@@ -16,7 +16,7 @@
 import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { AsyncLocalStorage } from 'node:async_hooks';
-import { createHmac, randomUUID } from 'node:crypto';
+import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { actionGeneric, getFunctionAddress, httpActionGeneric, makeFunctionReference, mutationGeneric, queryGeneric } from 'convex/server';
 import { compareValues, ConvexError, convexToJson, jsonToConvex, type Value } from 'convex/values';
 import type { Sql, TransactionSql } from 'postgres';
@@ -82,6 +82,8 @@ export type Root = {
   writes: Map<string, Set<string>>;
   background: Promise<unknown>[];
   scopeCache: Map<string, string | null>;
+  /** Each scope's topic home (homesOf), looked up once per request. */
+  topicHomes: Map<string, TopicHome | null>;
   /** A write conflict seen inside a syscall. Convex's wrapper rethrows syscall errors as plain
    *  Errors, dropping Postgres's code, so the retry loop looks here. */
   conflict: unknown;
@@ -118,7 +120,7 @@ const current = () => {
 };
 
 export function newRoot(identity: Identity | null, client?: { ip: string | null }): Root {
-  return { identity, ...(client ? { client } : {}), reads: new Map(), writes: new Map(), background: [], scopeCache: new Map(), conflict: null };
+  return { identity, ...(client ? { client } : {}), reads: new Map(), writes: new Map(), background: [], scopeCache: new Map(), topicHomes: new Map(), conflict: null };
 }
 
 /** Consecutive phase timings only when the request opts into diagnostics. */
@@ -280,16 +282,61 @@ export async function databaseDescendants(databaseId: string, rowId: string) {
   return rows.map((r) => ({ ...r.doc, _id: r.id, _creationTime: Number(r.creation_time) })) as ViewResult['rows'];
 }
 
-export function topicFor(scope: string): string {
-  return 'atlas-' + createHmac('sha256', cfg().topicSecret).update(scope).digest('base64url').slice(0, 22);
+/** A topic's home: who may listen on it. `g` is everyone signed in, `u<id>` one user, `w<id>` the
+ *  members of one workspace, and `p<id>` its presence room, the one kind members may also send on. Realtime's policy (supabase/atlas-provision.sql) reads it from the
+ *  topic name and checks it against the listener's pass (realtimePass in server/realtime.ts). */
+export type TopicHome = 'g' | `u${string}` | `w${string}` | `p${string}`;
+
+/** A scope's topic: its home, then an HMAC of the scope, so that a topic in a workspace one may
+ *  listen to still cannot be guessed. `id:` scopes live in the workspace of the document named. */
+export function topicFor(scope: string, home: TopicHome): string {
+  return `atlas-${home}-` + createHmac('sha256', cfg().topicSecret).update(scope).digest('base64url').slice(0, 22);
+}
+
+/** The home of every scope, looking up the workspace behind each `id:` scope in one query.
+ *  A scope whose document names no workspace has no home: nothing may listen on it, so it is
+ *  neither handed out nor announced. */
+export async function homesOf(scopes: Iterable<string>, db: Sql | Tx = cfg().sql, cache?: Map<string, TopicHome | null>): Promise<Map<string, TopicHome | null>> {
+  const out = new Map<string, TopicHome | null>();
+  const pinned: string[] = [];
+  for (const scope of scopes) {
+    if (out.has(scope)) continue;
+    if (cache?.has(scope)) out.set(scope, cache.get(scope)!);
+    else if (scope === 'global') out.set(scope, 'g');
+    else if (scope.startsWith('u:')) out.set(scope, `u${scope.slice(2)}`);
+    else if (scope.startsWith('ws:')) out.set(scope, `w${scope.slice(3)}`);
+    else if (scope.startsWith('id:')) pinned.push(scope.slice(3));
+    else out.set(scope, null);
+  }
+  if (pinned.length) {
+    const rows = (await db.unsafe(`select id, doc->>'workspaceId' as w from ${D()} where id = any($1::text[])`, [pinned])) as unknown as { id: string; w: string | null }[];
+    const found = new Map(rows.map((r) => [r.id, r.w]));
+    for (const id of pinned) {
+      const w = found.get(id);
+      out.set(`id:${id}`, w ? `w${w}` : null);
+    }
+  }
+  for (const [scope, home] of out) cache?.set(scope, home);
+  return out;
+}
+
+async function topicsOf(scoped: Map<string, Set<string>>, db?: Sql | Tx, cache?: Map<string, TopicHome | null>) {
+  const homes = await homesOf(scoped.keys(), db, cache);
+  const out: { topic: string; tables: string[]; home: TopicHome }[] = [];
+  for (const [scope, tables] of scoped) {
+    const home = homes.get(scope);
+    if (home) out.push({ topic: topicFor(scope, home), tables: [...tables], home });
+  }
+  return out;
 }
 
 /** What a client should listen to, to know when this request's reads change. */
-export function depsOf(root: Root): { topic: string; tables: string[] }[] {
-  return [...root.reads].map(([scope, tables]) => ({ topic: topicFor(scope), tables: [...tables] }));
+export async function depsOf(root: Root): Promise<{ topic: string; tables: string[] }[]> {
+  return (await topicsOf(root.reads, undefined, root.topicHomes)).map(({ topic, tables }) => ({ topic, tables }));
 }
-/** Who may listen on which topics: the caller's user and the workspaces they are a current member of. */
-export type TopicAccess = { userId: string; workspaces: Set<string> } | null;
+/** Who may listen on which topics: the caller's user (none for an agent key) and the workspaces
+ *  they are a current member of. */
+export type TopicAccess = { userId: string | null; workspaces: Set<string> } | null;
 
 export async function topicAccess(identity: Identity | null): Promise<TopicAccess> {
   if (!identity) return null;
@@ -304,40 +351,46 @@ export async function topicAccess(identity: Identity | null): Promise<TopicAcces
   return { userId, workspaces: new Set(memberships.map((m) => m.w)) };
 }
 
+/** The access of a live agent key (a device's key, as the agent kit sends it): the workspace
+ *  it belongs to, while the key is not revoked. */
+export async function agentTopicAccess(token: string): Promise<TopicAccess> {
+  if (!token) return null;
+  const hash = createHash('sha256').update(token).digest('hex');
+  const rows = (await cfg().sql.unsafe(
+    `select doc->>'workspaceId' as w from ${D()} where tbl = 'apiKeys' and doc->'tokenHash' = to_jsonb($1::text) and coalesce((doc->>'revoked')::boolean, false) = false limit 1`,
+    [hash],
+  )) as unknown as { w: string | null }[];
+  return rows[0]?.w ? { userId: null, workspaces: new Set([rows[0].w]) } : null;
+}
+
+/** May someone with this access listen on a topic with this home? The same rule as the Realtime
+ *  policy, so a topic is handed out only where the listener's pass will be accepted. */
+export function mayListen(access: NonNullable<TopicAccess>, home: TopicHome): boolean {
+  if (home === 'g') return true;
+  if (home.startsWith('u')) return !!access.userId && home.slice(1) === access.userId;
+  return access.workspaces.has(home.slice(1)); // w and p
+}
+
 /** depsOf, limited to topics the caller may listen on. Reads are noted before the app function
  *  checks access (a private document's read still names its workspace), so a topic is handed
  *  out only for the caller's own user, workspaces they are a current member of, and documents
- *  inside those workspaces. Signed-out callers get none. Pass one topicAccess per request. */
+ *  inside those workspaces. Callers with no access get none. Pass one access per request. */
 export async function authorizedDepsOf(root: Root, access?: Promise<TopicAccess>): Promise<{ topic: string; tables: string[] }[]> {
-  if (!root.identity || !root.reads.size) return [];
+  if (!root.reads.size) return [];
   const who = await (access ?? topicAccess(root.identity));
   if (!who) return [];
-  const pinned = [...root.reads.keys()].filter((s) => s.startsWith('id:')).map((s) => s.slice(3));
-  const homes = new Map<string, string | null>();
-  if (pinned.length) {
-    const rows = (await cfg().sql.unsafe(`select id, doc->>'workspaceId' as w from ${D()} where id = any($1::text[])`, [pinned])) as unknown as { id: string; w: string | null }[];
-    for (const r of rows) homes.set(r.id, r.w);
-  }
-  const allowed = (scope: string) => {
-    if (scope === 'global') return true;
-    if (scope.startsWith('u:')) return scope.slice(2) === who.userId;
-    if (scope.startsWith('ws:')) return who.workspaces.has(scope.slice(3));
-    if (scope.startsWith('id:')) {
-      const w = homes.get(scope.slice(3));
-      return !!w && who.workspaces.has(w);
-    }
-    return false;
-  };
-  return [...root.reads].filter(([scope]) => allowed(scope)).map(([scope, tables]) => ({ topic: topicFor(scope), tables: [...tables] }));
+  return (await topicsOf(root.reads, undefined, root.topicHomes)).filter((d) => mayListen(who, d.home)).map(({ topic, tables }) => ({ topic, tables }));
 }
-export function writesOf(root: Root): { topic: string; tables: string[] }[] {
-  return [...root.writes].map(([scope, tables]) => ({ topic: topicFor(scope), tables: [...tables] }));
+/** What this request wrote, as topics: the writer's own client refreshes what it shows from these. */
+export async function writesOf(root: Root): Promise<{ topic: string; tables: string[] }[]> {
+  return (await topicsOf(root.writes, undefined, root.topicHomes)).map(({ topic, tables }) => ({ topic, tables }));
 }
 
-// atlas_private.announce wraps realtime.send: Atlas's role may not write realtime.messages
+// atlas_private.announce_private wraps realtime.send: Atlas's role may not write realtime.messages
 // itself (see supabase/atlas-provision.sql).
 async function defaultNotify(tx: Tx, topic: string, tables: string[]) {
-  await tx.unsafe(`select atlas_private.announce($1::text::jsonb, $2)`, [JSON.stringify({ tables }), topic]);
+  // Private: only listeners whose pass covers the topic's home receive it.
+  await tx.unsafe(`select atlas_private.announce_private($1::text::jsonb, $2)`, [JSON.stringify({ tables }), topic]);
 }
 
 /** Scoped batch lookup after the app has checked the database ACL and validated keys. */
@@ -951,7 +1004,7 @@ async function mutate(root: Root, component: string, handler: (ctx: any, args: a
           throw err as Error;
         });
         const notify = cfg().notify ?? defaultNotify;
-        for (const [scope, tables] of e.writes) await notify(tx as Tx, topicFor(scope), [...tables]);
+        for (const { topic, tables } of await topicsOf(e.writes, tx as Tx, root.topicHomes)) await notify(tx as Tx, topic, tables);
         return v;
       }).finally(() => {
         gate.open = false;

@@ -65,7 +65,7 @@ export async function fixture(options: { empty?: boolean; profile?: boolean } = 
       status: 'success',
       ...(profile ? { phases } : {}),
       value: convexToJson(value),
-      ...(kind === 'query' ? { deps: depsOf(root) } : { writes: writesOf(root) }),
+      ...(kind === 'query' ? { deps: await depsOf(root) } : { writes: await writesOf(root) }),
     };
   };
   try {

@@ -274,7 +274,7 @@ test('restricting a folder, or filing into one, wakes the live views that showed
   const wakes = async (ref: Parameters<typeof pathOf>[0], args: Record<string, unknown>, write: () => Promise<unknown>) => {
     const root = newRoot(SAM);
     await runQuery(root, pathOf(ref), args);
-    const deps = depsOf(root);
+    const deps = await depsOf(root);
     t.notices.length = 0;
     await write();
     return t.notices.some((n) => deps.some((d) => d.topic === n.topic && d.tables.some((x) => n.tables.includes(x))));
