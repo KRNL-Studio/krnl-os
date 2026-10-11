@@ -239,7 +239,7 @@ new key has to arrive inside a kit signed by the old one:
 ## If something breaks
 
 - **Function errors**: Vercel → atlas → Logs (or `vercel logs atlas.krnl.studio`).
-- **Live updates stop** but saving works: check that `select atlas_private.announce('{"tables":[]}'::jsonb, 'probe')`
+- **Live updates stop** but saving works: check that `select atlas_private.announce_private('{"tables":[]}'::jsonb, 'probe')`
   raises no warning as `atlas_app` (`npm run db:migrate` prints this check).
 - **Restore from the Convex export** into an empty schema:
   `ATLAS_DATABASE_URL=... npx tsx scripts/import-convex.ts <unzipped export> --skip-history`.
