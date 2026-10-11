@@ -3,8 +3,10 @@ import {
   computed,
   resultType,
   rollupOperations,
+  dayFilterOps,
   filterOps,
   propertyTypes,
+  valuelessFilterOps,
   validDate,
   type CellValue,
   type Filter,
@@ -177,7 +179,14 @@ export function searchText(properties: Property[], values: Values) {
     .slice(0, 100_000);
 }
 
-export function validateConfig(properties: Property[], config: ViewConfig) {
+/** The option-valued types that "is any of" and "is none of" can test. */
+const choiceFilterTypes = ['select', 'status', 'multi_select', 'person', 'created_by', 'edited_by'];
+/** The date-valued result types the relative day conditions can test: dates and the automatic times. */
+const dayFilterTypes = ['date', 'created_time', 'edited_time'];
+const maxFilterList = 100;
+const maxFilterDays = 3650;
+
+export function validateConfig(properties: Property[], config: ViewConfig & { today?: unknown }) {
   const property = (id: string) => {
     const p = properties.find((p) => p.id === id);
     if (!p) fail('bad_request', 'Unknown view property');
@@ -193,7 +202,24 @@ export function validateConfig(properties: Property[], config: ViewConfig) {
       const leaf = f as Exclude<Filter, { filters: Filter[] }>;
       const p = property(leaf.propertyId);
       if (!filterOps.includes(leaf.op)) fail('bad_request', 'Unknown filter operator');
-      if (!['empty', 'not_empty'].includes(leaf.op)) {
+      if (leaf.op === 'any_of' || leaf.op === 'none_of') {
+        const list = leaf.value;
+        if (
+          !choiceFilterTypes.includes(resultType(p)) ||
+          !Array.isArray(list) ||
+          list.length < 1 ||
+          list.length > maxFilterList ||
+          !list.every((id) => typeof id === 'string' && id !== '')
+        )
+          fail('bad_request', 'Invalid choice filter');
+      } else if (dayFilterOps.includes(leaf.op)) {
+        if (!dayFilterTypes.includes(resultType(p))) fail('bad_request', 'Invalid date filter');
+        if (
+          !valuelessFilterOps.includes(leaf.op) &&
+          (!Number.isInteger(leaf.value) || (leaf.value as number) < 1 || (leaf.value as number) > maxFilterDays)
+        )
+          fail('bad_request', 'Invalid date filter');
+      } else if (!valuelessFilterOps.includes(leaf.op)) {
         if (leaf.value === undefined) fail('bad_request', 'Missing filter value');
         if (['contains', 'not_contains'].includes(leaf.op)) {
           // Formulas and rollups filter by their result type, so a text formula can use contains.
@@ -225,6 +251,8 @@ export function validateConfig(properties: Property[], config: ViewConfig) {
     }
   }
   if (config.filters) filter(config.filters);
+  if (config.today !== undefined && (typeof config.today !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(config.today) || !validDate(config.today)))
+    fail('bad_request', 'Invalid day');
   if (config.sorts && (!Array.isArray(config.sorts) || config.sorts.length > 10))
     fail('bad_request', 'Use at most 10 sorts');
   for (const s of config.sorts ?? []) {

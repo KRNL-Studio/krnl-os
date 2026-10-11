@@ -1,4 +1,12 @@
-import { parseCell, resultType, type CellValue, type Filter, type Property } from '../../shared/databases';
+import {
+  dayFilterOps,
+  parseCell,
+  resultType,
+  valuelessFilterOps,
+  type CellValue,
+  type Filter,
+  type Property,
+} from '../../shared/databases';
 
 export type Leaf = Exclude<Filter, { filters: Filter[] }>;
 export type FilterSet = Extract<Filter, { filters: Filter[] }>;
@@ -19,12 +27,19 @@ export function kindOf(property: Property): Kind {
   return 'text';
 }
 
-export const needsValue = (op: Leaf['op']) => !['empty', 'not_empty'].includes(op);
+export const needsValue = (op: Leaf['op']) => !valuelessFilterOps.includes(op);
+
+/** The most days a relative condition can count, either way. */
+export const maxFilterDays = 3650;
 
 /** A condition applies only once its value is complete. Incomplete conditions stay in the editor. */
 export function completeCondition(leaf: Leaf, property: Property | undefined) {
   if (!property || !needsValue(leaf.op)) return !!property;
   const value = leaf.value;
+  if (leaf.op === 'any_of' || leaf.op === 'none_of')
+    return Array.isArray(value) && value.length > 0 && value.every((v) => typeof v === 'string' && v !== '');
+  if (dayFilterOps.includes(leaf.op))
+    return typeof value === 'number' && Number.isInteger(value) && value >= 1 && value <= maxFilterDays;
   switch (kindOf(property)) {
     case 'bool':
       return typeof value === 'boolean';
@@ -55,8 +70,10 @@ export function sanitizeFilter(filter: Filter | undefined, properties: Property[
   return property && completeCondition(filter, property) ? filter : undefined;
 }
 
-export function textFor(value: CellValue | undefined, property: Property | undefined): string {
+export function textFor(value: CellValue | undefined, property: Property | undefined, op?: Leaf['op']): string {
   if (!property) return '';
+  // A relative condition counts days, so its number is shown as typed, not as a date.
+  if (op === 'within_past' || op === 'within_next') return typeof value === 'number' ? String(value) : '';
   const kind = kindOf(property);
   if (kind === 'date' && value && typeof value === 'object' && !Array.isArray(value)) return value.start.slice(0, 10);
   if (kind === 'time' && typeof value === 'number') return new Date(value).toISOString().slice(0, 10);

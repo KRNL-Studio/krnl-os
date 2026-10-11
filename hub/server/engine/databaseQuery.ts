@@ -2,7 +2,21 @@ import { createHash } from 'node:crypto';
 import { Params, tsQuery, databaseSearchExpr } from './sql';
 import { validateConfig } from '../../convex/lib/databaseValues';
 import { fail } from '../../convex/lib/access';
-import { stableSerialize, resultType, type Filter, type Property, type ViewRequest } from '../../shared/databases';
+import {
+  stableSerialize,
+  resultType,
+  dayFilterOps,
+  type Filter,
+  type Property,
+  type ViewRequest,
+} from '../../shared/databases';
+
+/** The calendar day `days` after (or before, when negative) a YYYY-MM-DD day. */
+function addDays(day: string, days: number) {
+  const date = new Date(`${day}T00:00:00Z`);
+  date.setUTCDate(date.getUTCDate() + days);
+  return date.toISOString().slice(0, 10);
+}
 
 export function compileDatabaseView(
   databaseId: string,
@@ -12,6 +26,7 @@ export function compileDatabaseView(
 ) {
   validateConfig(properties, request);
   properties = properties.map((p) => ({ ...p, type: resultType(p) }));
+  const today = request.today ?? new Date().toISOString().slice(0, 10);
   const p = new Params();
   let filtered = false;
   let sorting = false;
@@ -40,6 +55,40 @@ export function compileDatabaseView(
     const e = expression(leaf.propertyId);
     if (leaf.op === 'empty') return empty(e);
     if (leaf.op === 'not_empty') return `not ${empty(e)}`;
+    const prop = properties.find((v) => v.id === leaf.propertyId)!;
+    if (leaf.op === 'any_of' || leaf.op === 'none_of') {
+      // Arrays (multi-select, people, files, relations) hold the id; a single option is compared as text.
+      const hits = (leaf.value as string[]).map((id) =>
+        ['multi_select', 'person', 'files', 'relation'].includes(prop.type)
+          ? `coalesce(${e} @> ${p.add(JSON.stringify([id]))}::text::jsonb, false)`
+          : `coalesce((${e} #>> '{}') = ${p.add(id)}::text, false)`,
+      );
+      const any = `(${hits.join(' or ')})`;
+      return leaf.op === 'any_of' ? any : `not ${any}`;
+    }
+    if (dayFilterOps.includes(leaf.op)) {
+      // Days compare as YYYY-MM-DD text, so the bounds are plain strings computed here.
+      const text = `(${e} #>> '{}')`;
+      const day =
+        prop.type === 'date'
+          ? `left(${text}, 10)`
+          : `to_char(to_timestamp(${text}::double precision / 1000) at time zone 'UTC', 'YYYY-MM-DD')`;
+      const between = (low: string, high: string) =>
+        `coalesce(${day} >= ${p.add(low)}::text and ${day} <= ${p.add(high)}::text, false)`;
+      const days = Number(leaf.value);
+      switch (leaf.op) {
+        case 'within_past':
+          return between(addDays(today, -days), today);
+        case 'within_next':
+          return between(today, addDays(today, days));
+        case 'before_today':
+          return `coalesce(${day} < ${p.add(today)}::text, false)`;
+        case 'after_today':
+          return `coalesce(${day} > ${p.add(today)}::text, false)`;
+        default:
+          return between(today, today);
+      }
+    }
     if (leaf.op === 'contains' || leaf.op === 'not_contains') {
       const prop = properties.find((v) => v.id === leaf.propertyId)!;
       const expr = ['multi_select', 'person', 'files', 'relation'].includes(prop.type)
@@ -47,7 +96,7 @@ export function compileDatabaseView(
         : `coalesce(position(lower(${p.add(leaf.value)}::text) in lower(${e} #>> '{}')) > 0, false)`;
       return leaf.op === 'contains' ? expr : `not (${expr})`;
     }
-    const ops = {
+    const ops: Record<string, string> = {
       equals: 'is not distinct from',
       not_equals: 'is distinct from',
       gt: '>',

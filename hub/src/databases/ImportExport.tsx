@@ -9,7 +9,14 @@ import { Button } from '@/components/ui/button';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
 import { downloadFile } from '@/knowledge/templates';
 import { errorText } from '@/lib/errors';
-import { automatic, displayValue, type Property, type Values, type ViewRequest } from '../../shared/databases';
+import {
+  automatic,
+  displayValue,
+  localDay,
+  type Property,
+  type Values,
+  type ViewRequest,
+} from '../../shared/databases';
 import { csvOptions, csvValues, inferredProperty, readCsv } from '../../shared/databaseCsv';
 import { importMapping } from '../../shared/databaseImport';
 
@@ -158,7 +165,7 @@ export function ImportExport({
         const page = await backend.query(api.databases.view, {
           databaseId: database._id,
           // Flat: nested pages repeat the ancestors they keep for context, which are not matching rows.
-          request: { ...request, nested: false, cursor, limit: 500 },
+          request: { ...request, today: localDay(), nested: false, cursor, limit: 500 },
         });
         for (const row of page.rows.filter(
           (r: { _id: string; contextOnly?: boolean }) => !r.contextOnly && !exported.has(r._id),

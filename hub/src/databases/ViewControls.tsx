@@ -1,4 +1,5 @@
 import { useState, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import {
   ArrowDownWideNarrow,
   Check,
@@ -19,13 +20,16 @@ import {
   DropdownMenu,
   DropdownMenuTrigger,
   DropdownMenuContent,
+  DropdownMenuCheckboxItem,
   DropdownMenuItem,
   DropdownMenuSeparator,
 } from '@/components/ui/dropdown-menu';
+import { Badge } from '@/components/ui/badge';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
 import {
   completeCondition,
   kindOf,
+  maxFilterDays,
   needsValue,
   textFor,
   textTypes,
@@ -120,18 +124,68 @@ function labelFor(op: Leaf['op'], kind: string): string {
       return 'is empty';
     case 'not_empty':
       return 'is not empty';
+    case 'any_of':
+      return 'is any of';
+    case 'none_of':
+      return 'is none of';
+    case 'within_past':
+      return 'is within past';
+    case 'within_next':
+      return 'is within next';
+    case 'before_today':
+      return 'is before today';
+    case 'after_today':
+      return 'is after today';
+    case 'is_today':
+      return 'is today';
   }
 }
 
 function operatorChoices(property: Property): Choice[] {
   const kind = kindOf(property);
   const ops: Leaf['op'][] =
-    kind === 'number' || kind === 'date' || kind === 'time'
+    kind === 'number'
       ? ['equals', 'not_equals', 'gt', 'gte', 'lt', 'lte', 'empty', 'not_empty']
-      : textTypes.includes(property.type) && kind === 'text'
-        ? ['equals', 'not_equals', 'contains', 'not_contains', 'empty', 'not_empty']
-        : ['equals', 'not_equals', 'empty', 'not_empty'];
+      : kind === 'date' || kind === 'time'
+        ? [
+            'equals',
+            'not_equals',
+            'gt',
+            'gte',
+            'lt',
+            'lte',
+            'within_past',
+            'within_next',
+            'before_today',
+            'after_today',
+            'is_today',
+            'empty',
+            'not_empty',
+          ]
+        : textTypes.includes(property.type) && kind === 'text'
+          ? ['equals', 'not_equals', 'contains', 'not_contains', 'empty', 'not_empty']
+          : kind === 'choice'
+            ? ['equals', 'not_equals', 'any_of', 'none_of', 'empty', 'not_empty']
+            : ['equals', 'not_equals', 'empty', 'not_empty'];
   return ops.map((op) => ({ value: op, label: labelFor(op, kind) }));
+}
+
+/** The value a condition keeps when its operator changes: lists for "any of", a number for "within", one option otherwise. */
+function valueForOp(op: Leaf['op'], draft: Leaf, property: Property): CellValue | undefined {
+  if (!needsValue(op)) return undefined;
+  const current = draft.value;
+  if (op === 'any_of' || op === 'none_of')
+    return Array.isArray(current) ? current : typeof current === 'string' && current ? [current] : undefined;
+  if (op === 'within_past' || op === 'within_next') return typeof current === 'number' ? current : 7;
+  if (Array.isArray(current) && !['person', 'multi_select'].includes(property.type)) return current[0];
+  return needsValue(draft.op) ? current : undefined;
+}
+
+/** The condition's value as the filter bar reads it: "7 days" for a relative condition. */
+function valueFor(leaf: Leaf, property: Property, members: Member[]): string {
+  if (leaf.op === 'within_past' || leaf.op === 'within_next')
+    return typeof leaf.value === 'number' ? `${leaf.value} days` : '';
+  return valueText(leaf.value, property, members);
 }
 
 /** The value of a condition as the user reads it: option names, member names, dates, Yes or No. */
@@ -153,6 +207,71 @@ function choiceValue(value: CellValue | undefined): string {
   return typeof value === 'string' ? value : '';
 }
 
+/**
+ * "is any of" and "is none of": tick several options. The chosen ones show as chips, each with a remove button.
+ */
+function MultiChoiceMenu({
+  label,
+  value,
+  choices,
+  onChange,
+}: {
+  label: string;
+  value: string[];
+  choices: Choice[];
+  onChange: (value: string[]) => void;
+}) {
+  const named = (id: string) => choices.find((c) => c.value === id)?.label ?? id;
+  return (
+    <div className="flex min-w-40 grow basis-0 flex-wrap items-center gap-1.5">
+      <DropdownMenu>
+        <DropdownMenuTrigger
+          render={<Button variant="outline" size="sm" className="db-choice" />}
+          aria-label={label}
+          title={label}
+        >
+          <span className={`min-w-0 truncate ${value.length ? '' : 'text-muted-foreground'}`}>
+            {value.length ? 'Change values' : 'Choose values'}
+          </span>
+          <ChevronDown aria-hidden />
+        </DropdownMenuTrigger>
+        <DropdownMenuContent align="start" className="max-h-72 min-w-44 overflow-y-auto">
+          {choices.map((c) => (
+            <DropdownMenuCheckboxItem
+              key={c.value}
+              checked={value.includes(c.value)}
+              onCheckedChange={(checked) =>
+                onChange(checked ? [...value, c.value] : value.filter((id) => id !== c.value))
+              }
+            >
+              {c.label}
+            </DropdownMenuCheckboxItem>
+          ))}
+        </DropdownMenuContent>
+      </DropdownMenu>
+      {value.length > 0 && (
+        <ul className="flex min-w-0 flex-wrap items-center gap-1" aria-label="Chosen values">
+          {value.map((id) => (
+            <li key={id}>
+              <Badge variant="outline" tone="neutral" className="gap-1 pr-1">
+                {named(id)}
+                <button
+                  type="button"
+                  aria-label={`Remove ${named(id)}`}
+                  className="grid size-4 place-items-center rounded-sm hover:bg-muted"
+                  onClick={() => onChange(value.filter((other) => other !== id))}
+                >
+                  <X className="size-3" aria-hidden />
+                </button>
+              </Badge>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 function ConditionRow({
   filter,
   properties,
@@ -171,13 +290,13 @@ function ConditionRow({
   const committed = JSON.stringify(filter);
   // Local draft: an in-progress rule is shown here and only reaches the view when it is complete.
   const [draft, setDraft] = useState<Leaf>(filter);
-  const [text, setText] = useState(() => textFor(filter.value, property));
+  const [text, setText] = useState(() => textFor(filter.value, property, filter.op));
   const [synced, setSynced] = useState(committed);
   const [invalid, setInvalid] = useState(false);
   if (synced !== committed) {
     setSynced(committed);
     setDraft(filter);
-    setText(textFor(filter.value, property));
+    setText(textFor(filter.value, property, filter.op));
     setInvalid(false);
   }
   const commit = (next: Leaf) => {
@@ -204,17 +323,41 @@ function ConditionRow({
         choices={operatorChoices(property)}
         onChange={(v) => {
           const op = v as Leaf['op'];
-          const next = {
-            ...draft,
-            op,
-            value: needsValue(op) ? (needsValue(draft.op) ? draft.value : undefined) : undefined,
-          };
-          setText(needsValue(op) ? textFor(next.value, property) : '');
+          const next = { ...draft, op, value: valueForOp(op, draft, property) };
+          setText(needsValue(op) ? textFor(next.value, property, op) : '');
+          setInvalid(false);
           commit(next);
         }}
       />
       {needsValue(draft.op) &&
-        (kind === 'choice' ? (
+        (draft.op === 'any_of' || draft.op === 'none_of' ? (
+          <MultiChoiceMenu
+            label="Rule values"
+            value={Array.isArray(draft.value) ? draft.value.filter((id): id is string => typeof id === 'string') : []}
+            choices={options.map((o) => ({ value: o.id, label: o.name }))}
+            onChange={(ids) => commit({ ...draft, value: ids })}
+          />
+        ) : draft.op === 'within_past' || draft.op === 'within_next' ? (
+          <div className="flex items-center gap-2 text-sm">
+            <Input
+              className="db-rule-input w-24"
+              aria-label="Number of days"
+              aria-invalid={invalid || undefined}
+              type="number"
+              inputMode="numeric"
+              min={1}
+              max={maxFilterDays}
+              value={text}
+              onChange={(e) => {
+                setText(e.target.value);
+                const days = Number(e.target.value);
+                if (Number.isInteger(days) && days >= 1 && days <= maxFilterDays) commit({ ...draft, value: days });
+                else setInvalid(e.target.value.trim() !== '');
+              }}
+            />
+            <span className="text-muted-foreground">days</span>
+          </div>
+        ) : kind === 'choice' ? (
           <ChoiceMenu
             label="Rule value"
             value={choiceValue(draft.value)}
@@ -510,10 +653,13 @@ function PanelButton({
   summary,
   count = 0,
   wide = false,
+  variant = 'toolbar',
   children,
 }: {
   label: string;
   icon: ReactNode;
+  /** `dock` is the phone's bottom bar, where the button takes an equal share of the width. */
+  variant?: 'toolbar' | 'dock';
   summary?: string;
   count?: number;
   wide?: boolean;
@@ -529,7 +675,7 @@ function PanelButton({
       {count > 0 && <span className="db-count-badge tabular-nums">{count}</span>}
     </>
   );
-  const className = `db-tool ${count ? 'db-tool-active' : ''}`;
+  const className = variant === 'dock' ? 'db-dock-tool' : `db-tool ${count ? 'db-tool-active' : ''}`;
   if (mobile)
     return (
       <>
@@ -576,10 +722,16 @@ export function ViewControls({
   matched,
   totalRows,
   description = 'Shared with everyone who can see this database.',
+  dock,
 }: {
   type?: ViewType;
   actions?: ReactNode;
   trailing?: ReactNode;
+  /**
+   * On a phone, the bottom bar: Filter and Sort move there, and this node (New row) sits beside them.
+   * Without it, the toolbar keeps every tool.
+   */
+  dock?: ReactNode;
   description?: string;
   properties: Property[];
   members: Member[];
@@ -593,6 +745,7 @@ export function ViewControls({
   totalRows?: number;
 }) {
   const [panel, setPanel] = useState<string | null>(null);
+  const mobile = useIsMobile();
   const visible = config.visibleProperties ?? properties.map((p) => p.id);
   const filterCount = countConditions(config.filters);
   const refs = leafRefs(config.filters);
@@ -604,29 +757,43 @@ export function ViewControls({
     const next = removeAt(asSet(config.filters), path);
     change({ ...config, filters: next.filters.length ? next : undefined });
   };
+  const docked = mobile && dock !== undefined;
+  const variant = docked ? 'dock' : 'toolbar';
+  // Filter and Sort are one element each, rendered in the toolbar or, on a phone, in the bottom bar.
+  const filterTool = (
+    <PanelButton label="Filter" variant={variant} icon={<ListFilter />} count={filterCount} wide>
+      <FilterPanel
+        properties={properties}
+        members={members}
+        config={config}
+        change={change}
+        editable={editable}
+        matched={matched}
+        totalRows={totalRows}
+      />
+    </PanelButton>
+  );
+  const sortTool = (
+    <PanelButton
+      label="Sort"
+      variant={variant}
+      icon={<ArrowDownWideNarrow />}
+      count={config.sorts?.length ?? 0}
+      summary={
+        firstSortProperty
+          ? `${firstSortProperty.name}, ${sortLabels(firstSortProperty)[firstSort?.direction === 'desc' ? 'desc' : 'asc']}`
+          : undefined
+      }
+    >
+      <SortPanel properties={properties} config={config} change={change} editable={editable} />
+    </PanelButton>
+  );
   return (
     <>
       <div className="db-toolbar-row">
         <div className="db-toolbar-tools" role="toolbar" aria-label="View tools">
-          <PanelButton label="Filter" icon={<ListFilter />} count={filterCount} wide>
-            <FilterPanel
-              properties={properties}
-              members={members}
-              config={config}
-              change={change}
-              editable={editable}
-              matched={matched}
-              totalRows={totalRows}
-            />
-          </PanelButton>
-          <PanelButton
-            label="Sort"
-            icon={<ArrowDownWideNarrow />}
-            count={config.sorts?.length ?? 0}
-            summary={firstSortProperty ? `${firstSortProperty.name}, ${sortLabels(firstSortProperty)[firstSort?.direction === 'desc' ? 'desc' : 'asc']}` : undefined}
-          >
-            <SortPanel properties={properties} config={config} change={change} editable={editable} />
-          </PanelButton>
+          {!docked && filterTool}
+          {!docked && sortTool}
           <PanelButton label="Group" icon={<Group />} count={group ? 1 : 0} summary={group?.name}>
             <div className="db-panel-stack">
               <div className="db-panel-head">
@@ -686,11 +853,20 @@ export function ViewControls({
           {trailing}
         </div>
       </div>
+      {docked &&
+        createPortal(
+          <nav className="db-phone-dock" aria-label="View actions">
+            {filterTool}
+            {sortTool}
+            {dock}
+          </nav>,
+          document.body,
+        )}
       {refs.length > 0 && (
         <div className="db-filter-chips" aria-label="Active filters">
           {refs.map((ref, i) => {
             const property = properties.find((p) => p.id === ref.leaf.propertyId);
-            const text = property ? valueText(ref.leaf.value, property, members) : '';
+            const text = property ? valueFor(ref.leaf, property, members) : '';
             return (
               <span className="db-filter-chip" key={`${ref.path.join('.')}-${i}`}>
                 <span className="min-w-0 truncate">

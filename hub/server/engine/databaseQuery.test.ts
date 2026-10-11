@@ -44,3 +44,41 @@ test('computed sorts, relation filters and cursor keys keep property IDs and all
     if (nested) expect(next.values).toContainEqual([2, 10]);
   }
 });
+
+test('choice and relative day conditions are parameters, and their day bounds come from the request day', () => {
+  const properties: Property[] = [
+    { id: 'due', name: 'Due', type: 'date' },
+    { id: 'tags', name: 'Tags', type: 'multi_select', settings: { options: [] } },
+    { id: 'status', name: 'Status', type: 'status', settings: { options: [] } },
+  ];
+  const within = compileDatabaseView(
+    'database-id',
+    properties,
+    { filters: { propertyId: 'due', op: 'within_past', value: 7 }, today: '2026-10-11' },
+    'test.documents',
+  );
+  expect(within.values).toEqual(expect.arrayContaining(['2026-10-04', '2026-10-11']));
+  const ahead = compileDatabaseView(
+    'database-id',
+    properties,
+    { filters: { propertyId: 'due', op: 'within_next', value: 3 }, today: '2026-12-31' },
+    'test.documents',
+  );
+  expect(ahead.values).toEqual(expect.arrayContaining(['2026-12-31', '2027-01-03']));
+  const none = compileDatabaseView(
+    'database-id',
+    properties,
+    { filters: { propertyId: 'tags', op: 'none_of', value: ['tag-id'] } },
+    'test.documents',
+  );
+  expect(none.text).toContain('not (');
+  expect(none.values).toContain(JSON.stringify(['tag-id']));
+  const any = compileDatabaseView(
+    'database-id',
+    properties,
+    { filters: { propertyId: 'status', op: 'any_of', value: ['status-id', 'other-id'] } },
+    'test.documents',
+  );
+  expect(any.values).toEqual(expect.arrayContaining(['status-id', 'other-id']));
+  expect(any.text).not.toContain('status-id');
+});

@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { useConvex } from 'convex/react';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
-import type { ViewRequest, ViewResult } from '../../shared/databases';
+import { localDay, type ViewRequest, type ViewResult } from '../../shared/databases';
 
 export type RowSource = { ref: any; args: any };
 
@@ -16,7 +16,10 @@ export function useRows(databaseId: Id<'databases'>, request: ViewRequest, initi
     () =>
       pages.map((index) => ({
         index,
-        args: { databaseId, request: { ...request, cursor: cursors.get(index) ?? null, limit: 100 } },
+        args: {
+          databaseId,
+          request: { ...request, today: request.today ?? localDay(), cursor: cursors.get(index) ?? null, limit: 100 },
+        },
       })),
     [databaseId, request, pages, cursors],
   );
