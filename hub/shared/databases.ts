@@ -78,7 +78,26 @@ export const filterOps = [
   'lte',
   'empty',
   'not_empty',
+  // Choice properties: the row's value is (or is none of) a list of option ids. Saved as an array.
+  'any_of',
+  'none_of',
+  // Date and created/edited time properties, relative to the viewer's `today`. within_* take a number of days.
+  'within_past',
+  'within_next',
+  'before_today',
+  'after_today',
+  'is_today',
 ] as const;
+/** Conditions that test a day relative to the request's `today` (YYYY-MM-DD in the viewer's time zone). */
+export const dayFilterOps: readonly string[] = [
+  'within_past',
+  'within_next',
+  'before_today',
+  'after_today',
+  'is_today',
+];
+/** Conditions that take no value. Every other condition needs one before it applies. */
+export const valuelessFilterOps: readonly string[] = ['empty', 'not_empty', 'before_today', 'after_today', 'is_today'];
 export type Filter =
   { propertyId: string; op: (typeof filterOps)[number]; value?: CellValue } | { op: 'and' | 'or'; filters: Filter[] };
 export type Sort = { propertyId: string; direction: 'asc' | 'desc' };
@@ -103,6 +122,8 @@ export type ViewConfig = {
   };
 };
 export type ViewRequest = ViewConfig & {
+  /** The viewer's calendar day, for the relative date conditions. The server uses its own UTC day when absent. */
+  today?: string;
   search?: string;
   cursor?: string | null;
   limit?: number;
@@ -144,6 +165,11 @@ export type ViewResult = {
   groups: { value: CellValue; count: number }[];
   aggregates: Record<string, number | null>;
 };
+/** The viewer's calendar day as YYYY-MM-DD, sent as the request's `today` for the relative date conditions. */
+export function localDay(now = new Date()) {
+  const pad = (n: number) => String(n).padStart(2, '0');
+  return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
+}
 export const automatic = (type: PropertyType) =>
   ['created_time', 'created_by', 'edited_time', 'edited_by', 'unique_id', 'rollup', 'formula'].includes(type);
 
