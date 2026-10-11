@@ -810,7 +810,7 @@ test('concurrent file uploads to one row both survive, and a file from another r
     const attach = async (name: string, docId: Id<'docs'>) => {
       await sql`insert into ${sql(t.schema)}.files(id, content, content_type, size) values (${name}, ${Buffer.from('img')}, 'image/png', 3)`;
       return t.run(async (ctx) => {
-        const storageId = (await recordUpload({ path: name, size: 3, sha256: 'test', contentType: 'image/png' })) as Id<'_storage'>;
+        const storageId = (await recordUpload({ path: name, store: 'postgres', key: name, workspaceId, owner: 'unused-owner', size: 3, sha256: 'test', contentType: 'image/png' })) as Id<'_storage'>;
         await ctx.db.insert('docMedia', {
           workspaceId,
           docId,
