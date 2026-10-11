@@ -3,7 +3,7 @@ import { api, internal } from './_generated/api';
 import type { Id } from './_generated/dataModel';
 import { setup, signIn } from '../tests/setup';
 import { ALL_EDIT } from './lib/access';
-import { updateMetadataFor, type SearchHit } from './knowledge';
+import { searchFor, updateMetadataFor, type SearchHit } from './knowledge';
 import { richText } from './lib/knowledge';
 import { sha256 } from './keys';
 
@@ -1110,6 +1110,75 @@ test('restricted matches cannot starve a readable older match out of search', as
   // Only the readable page: none of the 300 restricted pages is shown to Sam.
   expect(hits.map((hit) => hit.id)).toEqual([readable]);
 });
+
+/** Counts what a search reads: the rows its candidate pools return, and each document loaded by id. */
+function countingReads(ctx: any, tally: { rows: number; gets: string[] }) {
+  const query = (builder: any): any =>
+    new Proxy(builder, {
+      get(target, prop) {
+        const value = Reflect.get(target, prop, target);
+        if (typeof value !== 'function') return value;
+        return (...args: unknown[]) => {
+          const out = value.apply(target, args);
+          if (prop === 'take') return out.then((rows: unknown[]) => ((tally.rows += rows.length), rows));
+          return out && typeof out.then === 'function' ? out : query(out);
+        };
+      },
+    });
+  const db = new Proxy(ctx.db, {
+    get(target, prop) {
+      const value = Reflect.get(target, prop, target);
+      if (prop === 'get')
+        return (table: string, id: string) => {
+          tally.gets.push(table);
+          return value.call(target, table, id);
+        };
+      if (prop === 'query') return (...args: unknown[]) => query(value.apply(target, args));
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+  return new Proxy(ctx, { get: (target, prop) => (prop === 'db' ? db : Reflect.get(target, prop, target)) });
+}
+
+test('search loads full documents only for its page, and stops at the candidate pools (DOC-11)', async () => {
+  const { t, ws, project } = await world();
+  // 300 matching pages, each about 20 KB: a page of five should not load them all in full.
+  const body = 'quartzline '.repeat(2000);
+  await t.run(async (ctx) => {
+    const me = await ctx.db.query('members').withIndex('by_workspaceId_and_name', (q) => q.eq('workspaceId', ws).eq('name', 'Rohit')).unique();
+    for (let i = 0; i < 300; i++)
+      await ctx.db.insert('docs', {
+        workspaceId: ws,
+        projectId: project,
+        title: `Large ${i}`,
+        markdown: `${body}${i}`,
+        createdBy: me!._id,
+        updatedBy: me!._id,
+        updatedAt: 1_000 + i,
+        archived: false,
+        status: 'draft',
+      });
+  });
+  const read = await t.run(async (ctx) => {
+    const me = await ctx.db.query('members').withIndex('by_workspaceId_and_name', (q) => q.eq('workspaceId', ws).eq('name', 'Rohit')).unique();
+    const tally = { rows: 0, gets: [] as string[] };
+    const page = await searchFor(countingReads(ctx, tally), me!, {
+      workspaceId: ws,
+      workspace: true,
+      q: 'quartzline',
+      type: 'doc',
+      paginationOpts: { numItems: 5, cursor: null },
+    } as never);
+    return { page, tally };
+  });
+  expect(read.page.page).toHaveLength(5);
+  expect(read.page.isDone).toBe(false);
+  // Full documents are read for the five hits on the page, and for nothing else.
+  expect(read.tally.gets.filter((table) => table === 'docs')).toHaveLength(5);
+  // The pools hold at most the markdown matches (256) and the newest documents (200), read once, with no wide pass
+  // because the page is already full.
+  expect(read.tally.rows).toBeLessThanOrEqual(256 + 200);
+}, 60_000);
 
 test('an identical reimport replaces an edited page once it carries the current revision and baseline', async () => {
   const { owner, importDoc } = await world();

@@ -471,26 +471,37 @@ function score(hit: Described, words: string[], now: number) {
   return value + Math.max(0, 2 - (now - hit.updatedAt) / (90 * 86400_000));
 }
 
-/** The pools for one kind. `wide` reads the widest pools the engine returns, for a second pass.
- *  `full` says a pool came back at its limit, so older matches may sit beyond it. */
-async function searchCandidates(ctx: Ctx, me: Doc<'members'>, type: SearchType, q: string, wide = false) {
+type SearchTable = 'docs' | 'messages' | 'issues' | 'boards' | 'databaseRows';
+
+/** The pools for one kind, each handed to `visit` as it is read, so one pool at a time is held in memory.
+ *  `wide` reads the widest pools the engine returns, for a second pass. Returns whether a pool came back at
+ *  its limit, so older matches may sit beyond it. */
+async function searchCandidates(
+  ctx: Ctx,
+  me: Doc<'members'>,
+  type: SearchType,
+  q: string,
+  wide: boolean,
+  visit: (table: SearchTable, rows: { _id: string }[]) => Promise<void>,
+): Promise<boolean> {
   const ws = me.workspaceId;
-  const rows: unknown[] = [];
   let full = false;
   const size = (base: number) => (wide ? SEARCH_WIDE_TAKE : base);
-  const got = (found: unknown[], base: number) => {
-    if (found.length >= size(base)) full = true;
-    rows.push(...found);
+  const pool = async (table: SearchTable, rows: { _id: string }[], base: number) => {
+    if (rows.length >= size(base)) full = true;
+    await visit(table, rows);
   };
   if (type === 'row') {
-    got(
+    await pool(
+      'databaseRows',
       await ctx.db
         .query('databaseRows')
         .withSearchIndex('search_text', (s) => s.search('searchText', q).eq('workspaceId', ws))
         .take(size(SEARCH_INDEX_TAKE)),
       SEARCH_INDEX_TAKE,
     );
-    got(
+    await pool(
+      'docs',
       await ctx.db
         .query('docs')
         .withSearchIndex('search_markdown', (s) => s.search('markdown', q).eq('workspaceId', ws))
@@ -498,21 +509,24 @@ async function searchCandidates(ctx: Ctx, me: Doc<'members'>, type: SearchType, 
       SEARCH_INDEX_TAKE,
     );
   } else if (type === 'doc') {
-    got(
+    await pool(
+      'docs',
       await ctx.db
         .query('docs')
         .withSearchIndex('search_title', (s) => s.search('title', q).eq('workspaceId', ws))
         .take(size(SEARCH_INDEX_TAKE)),
       SEARCH_INDEX_TAKE,
     );
-    got(
+    await pool(
+      'docs',
       await ctx.db
         .query('docs')
         .withSearchIndex('search_markdown', (s) => s.search('markdown', q).eq('workspaceId', ws))
         .take(size(SEARCH_INDEX_TAKE)),
       SEARCH_INDEX_TAKE,
     );
-    got(
+    await pool(
+      'docs',
       await ctx.db
         .query('docs')
         .withIndex('by_workspaceId', (i) => i.eq('workspaceId', ws))
@@ -521,7 +535,8 @@ async function searchCandidates(ctx: Ctx, me: Doc<'members'>, type: SearchType, 
       RECENT_DOCS,
     );
   } else if (type === 'message') {
-    got(
+    await pool(
+      'messages',
       await ctx.db
         .query('messages')
         .withSearchIndex('search_body', (s) => s.search('body', q).eq('workspaceId', ws))
@@ -529,14 +544,16 @@ async function searchCandidates(ctx: Ctx, me: Doc<'members'>, type: SearchType, 
       SEARCH_INDEX_TAKE,
     );
   } else if (type === 'issue') {
-    got(
+    await pool(
+      'issues',
       await ctx.db
         .query('issues')
         .withSearchIndex('search_title', (s) => s.search('title', q).eq('workspaceId', ws))
         .take(size(SEARCH_INDEX_TAKE)),
       SEARCH_INDEX_TAKE,
     );
-    got(
+    await pool(
+      'issues',
       await ctx.db
         .query('issues')
         .withIndex('by_workspaceId', (i) => i.eq('workspaceId', ws))
@@ -545,7 +562,8 @@ async function searchCandidates(ctx: Ctx, me: Doc<'members'>, type: SearchType, 
       RECENT_ISSUES,
     );
   } else {
-    got(
+    await pool(
+      'boards',
       await ctx.db
         .query('boards')
         .withIndex('by_workspaceId', (i) => i.eq('workspaceId', ws))
@@ -554,15 +572,12 @@ async function searchCandidates(ctx: Ctx, me: Doc<'members'>, type: SearchType, 
       RECENT_BOARDS,
     );
   }
-  const seen = new Set<string>();
-  const unique = rows.filter((row) => {
-    const id = (row as { _id: string })._id;
-    if (seen.has(id)) return false;
-    seen.add(id);
-    return true;
-  });
-  return { rows: unique, full };
+  return full;
 }
+
+/** A candidate that matched and can be shown. Only what ranking and paging need is kept: the document is
+ *  read again for the hits on the page, so a long list of matches holds no document text. */
+type Ranked = { type: SearchType; table: SearchTable; rowId: string; score: number; updatedAt: number };
 
 /** One ranked list across every kind the member can view; the cursor is an offset into it. */
 export async function searchFor(ctx: Ctx, me: Doc<'members'>, args: SearchArgs) {
@@ -581,42 +596,53 @@ export async function searchFor(ctx: Ctx, me: Doc<'members'>, args: SearchArgs) 
   if (!words.length) return { page: [] as SearchHit[], isDone: true, continueCursor: '' };
   const ac = access(ctx, me);
   const now = Date.now();
-  const hits: (Described & { score: number })[] = [];
+  const hits: Ranked[] = [];
   // Restricted matches can fill a pool, hiding readable older ones. When a kind's pools are full
   // and the page is still short, that kind is read again with the widest pools.
   const need = offset + limit;
   for (const type of args.type ? [args.type] : searchTypes) {
+    // A candidate is described once, however many pools and passes return it; a hit is kept once.
     const examined = new Set<string>();
+    const kept = new Set<string>();
     for (let wide = false; ; wide = true) {
-      const { rows, full } = await searchCandidates(ctx, me, type, args.q, wide);
-      for (const row of rows) {
-        const id = (row as { _id: string })._id;
-        if (examined.has(id)) continue;
-        examined.add(id);
-        if (
-          args.projectId !== undefined &&
-          (row as { projectId?: string }).projectId !== args.projectId &&
-          type !== 'message' &&
-          type !== 'row'
-        )
-          continue;
-        const hit = await describe(ctx, ac, type, row);
-        if (!hit || (args.projectId !== undefined && hit.projectId !== args.projectId) || !matchesWords(hit.text, words))
-          continue;
-        // A row can arrive through its own pool and through its page's pool: one hit.
-        if (hits.some((h) => h.type === hit.type && h.id === hit.id)) continue;
-        hits.push({ ...hit, score: score(hit, words, now) });
-      }
+      const full = await searchCandidates(ctx, me, type, args.q, wide, async (table, rows) => {
+        for (const row of rows) {
+          if (examined.has(row._id)) continue;
+          examined.add(row._id);
+          if (
+            args.projectId !== undefined &&
+            (row as { projectId?: string }).projectId !== args.projectId &&
+            type !== 'message' &&
+            type !== 'row'
+          )
+            continue;
+          const hit = await describe(ctx, ac, type, row);
+          if (!hit || (args.projectId !== undefined && hit.projectId !== args.projectId) || !matchesWords(hit.text, words))
+            continue;
+          // A row can arrive through its own pool and through its page's pool: one hit.
+          if (kept.has(hit.id)) continue;
+          kept.add(hit.id);
+          hits.push({ type, table, rowId: row._id, score: score(hit, words, now), updatedAt: hit.updatedAt });
+        }
+      });
       if (!full || wide || hits.length >= need) break;
     }
   }
   hits.sort((x, y) => y.score - x.score || y.updatedAt - x.updatedAt);
   const ranked = hits.slice(0, MAX_SEARCH_HITS);
-  const page: SearchHit[] = ranked.slice(offset, offset + limit).map(({ text, body, score: _score, ...hit }) => ({
-    ...hit,
-    snippet: snippet(words.some((word) => matchesWords(body, [word])) ? body : text, words),
-    citation: { id: hit.id, url: hit.url, title: hit.title, revision: hit.revision },
-  }));
+  // Only the page is read in full: each of its hits is loaded and described again, in ranking order.
+  const page: SearchHit[] = [];
+  for (const r of ranked.slice(offset, offset + limit)) {
+    const row = await ctx.db.get(r.table, r.rowId as never);
+    const hit = row ? await describe(ctx, ac, r.type, row) : null;
+    if (!hit) continue;
+    const { body, text, ...shown } = hit;
+    page.push({
+      ...shown,
+      snippet: snippet(words.some((word) => matchesWords(body, [word])) ? body : text, words),
+      citation: { id: shown.id, url: shown.url, title: shown.title, revision: shown.revision },
+    });
+  }
   const isDone = offset + limit >= ranked.length;
   return { page, isDone, continueCursor: isDone ? '' : encodeCursor(scope, offset + limit) };
 }
