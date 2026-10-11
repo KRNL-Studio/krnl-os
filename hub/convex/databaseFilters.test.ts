@@ -129,3 +129,74 @@ test('invalid choice and relative conditions are refused', async () => {
   await expect(owner.query(api.databases.view, { databaseId, request: { today: '11/10/2026' } })).rejects.toThrow();
   await expect(owner.query(api.databases.view, { databaseId, request: { today: '2026-99-99' } })).rejects.toThrow('Invalid day');
 });
+
+test('explicit datetimes compare by instant, and dates and floating times follow UTC', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Owner');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
+  const databaseId = await owner.mutation(api.databases.create, {
+    workspaceId,
+    name: 'Instants',
+    properties: [
+      { id: 'title', name: 'Name', type: 'title' },
+      { id: 'when', name: 'When', type: 'date' },
+    ],
+  });
+  await owner.mutation(api.databases.rowsAdd, {
+    databaseId,
+    rows: [
+      // 03:30Z. As text this sorts after 04:00Z, which is the bug.
+      { title: 'Offset', when: { start: '2026-10-10T09:00:00+05:30' } },
+      { title: 'Zulu', when: { start: '2026-10-10T04:00:00Z' } },
+      // 04:00Z, the same instant as Zulu written with another offset.
+      { title: 'Same', when: { start: '2026-10-10T10:00:00+06:00' } },
+      // A date is the start of that day in UTC.
+      { title: 'Day', when: { start: '2026-10-10' } },
+      // A floating datetime is UTC.
+      { title: 'Floating', when: { start: '2026-10-10T02:00' } },
+    ],
+  });
+  const view = (request: ViewRequest) =>
+    owner.query(api.databases.view, { databaseId, request: { today: TODAY, ...request } }) as Promise<ViewResult>;
+  const titles = async (request: ViewRequest) => (await view(request)).rows.map((row) => row.values.title as string);
+  const asc = [{ propertyId: 'when', direction: 'asc' as const }];
+
+  const sorted = await titles({ sorts: asc });
+  expect(sorted.slice(0, 3)).toEqual(['Day', 'Floating', 'Offset']);
+  expect(sorted.slice(3).sort()).toEqual(['Same', 'Zulu']);
+  expect((await titles({ sorts: [{ propertyId: 'when', direction: 'desc' }] })).slice(2)).toEqual([
+    'Offset',
+    'Floating',
+    'Day',
+  ]);
+
+  const filtered = (filters: Filter) => titles({ sorts: asc, filters }).then((rows) => rows.sort());
+  expect(await filtered({ propertyId: 'when', op: 'gt', value: { start: '2026-10-10T03:45:00Z' } })).toEqual([
+    'Same',
+    'Zulu',
+  ]);
+  expect(await filtered({ propertyId: 'when', op: 'equals', value: { start: '2026-10-10T04:00:00Z' } })).toEqual([
+    'Same',
+    'Zulu',
+  ]);
+  expect(await filtered({ propertyId: 'when', op: 'lt', value: { start: '2026-10-10T02:30:00Z' } })).toEqual([
+    'Day',
+    'Floating',
+  ]);
+  expect(await filtered({ propertyId: 'when', op: 'equals', value: { start: '2026-10-10' } })).toEqual(['Day']);
+  expect(await filtered({ propertyId: 'when', op: 'equals', value: { start: '2026-10-10T02:00:00Z' } })).toEqual([
+    'Floating',
+  ]);
+
+  // Keyset pages over the instant order visit every row exactly once.
+  const seen: string[] = [];
+  let cursor: string | null = null;
+  do {
+    const page = await view({ sorts: asc, limit: 2, cursor });
+    seen.push(...page.rows.map((row) => row.values.title as string));
+    cursor = page.cursor;
+  } while (cursor);
+  expect(seen.slice(0, 3)).toEqual(['Day', 'Floating', 'Offset']);
+  expect(new Set(seen).size).toBe(5);
+  expect(seen).toHaveLength(5);
+});

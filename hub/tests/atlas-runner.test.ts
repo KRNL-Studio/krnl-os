@@ -45,23 +45,38 @@ type Call = { auth: string; agent?: string; action: string; args: Record<string,
 
 /** A hub that hands out its runs one at a time, each until it is claimed, and answers a claim as a
  *  sealing hub does for someone else's run (or, with `owner`, for the device owner's own: no release
- *  secret; with `old`, as a hub from before sealed runs). */
-async function fakeHub({ old = false, owner = false, id = `runner-${randomUUID()}`, ids = [id] } = {}) {
+ *  secret; with `old`, as a hub from before sealed runs). A claim with a nonce wins once: the same nonce
+ *  asked again wins again, another nonce does not. `dropClaims` claims are won and then their answer is
+ *  lost, as when the connection drops after the hub has committed. `onClaim` sees each claim as it arrives. */
+async function fakeHub({ old = false, owner = false, id = `runner-${randomUUID()}`, ids = [id], dropClaims = 0, onClaim = (_c: Call) => {} } = {}) {
   const calls: Call[] = [];
   const claimed = new Set<unknown>();
+  const winner = new Map<unknown, unknown>();
   const server = http.createServer((req, res) => {
     let body = '';
     req.on('data', (c) => (body += c));
     req.on('end', () => {
       const b = JSON.parse(body || '{}') as { agent?: string; action: string; args?: Record<string, unknown> };
-      calls.push({ auth: req.headers.authorization ?? '', agent: b.agent, action: b.action, args: b.args ?? {}, at: Date.now() });
+      const call = { auth: req.headers.authorization ?? '', agent: b.agent, action: b.action, args: b.args ?? {}, at: Date.now() };
+      calls.push(call);
       let result: unknown = {};
       if (b.action === 'runner_poll') {
         const next = ids.find((i) => !claimed.has(i));
         result = { runs: next ? [{ id: next, agent: 'fake@testbox', prompt: 'hello' }] : [], cancelled: [], update: null };
       } else if (b.action === 'run_claim') {
-        claimed.add(b.args?.id);
-        result = old ? { won: true } : owner ? { won: true, token: 'atlasrun_the-run-token' } : { won: true, token: 'atlasrun_the-run-token', release: 'atlasrel_the-release' };
+        onClaim(call);
+        const nonce = b.args?.nonce;
+        const won = !claimed.has(b.args?.id) || (nonce !== undefined && winner.get(b.args?.id) === nonce);
+        if (won) {
+          claimed.add(b.args?.id);
+          winner.set(b.args?.id, nonce);
+        }
+        if (dropClaims > 0 && won) {
+          dropClaims--;
+          req.socket.destroy(); // the claim is committed; its answer never arrives
+          return;
+        }
+        result = !won ? { won: false, status: 'running' } : old ? { won: true } : owner ? { won: true, token: 'atlasrun_the-run-token' } : { won: true, token: 'atlasrun_the-run-token', release: 'atlasrel_the-release' };
       }
       else if (b.action === 'run_update') result = { status: 'running' };
       res.setHeader('content-type', 'application/json');
@@ -173,6 +188,33 @@ test('a sealed run gets its token, not the device key; a quiet run gets heartbea
   expect(beats.length).toBeGreaterThanOrEqual(3);
   for (const b of beats) expect(b.args).toEqual({ id: hub.id });
   expect(updates.at(-1)!.args).toEqual({ id: hub.id, status: 'done', exit: 0, tail: '', release: 'atlasrel_the-release' });
+});
+
+test("a claim whose answer is lost is asked again with the same nonce, and the child starts once", async () => {
+  // The nonce is on disk before the claim goes out, and the same one is sent again when the answer is lost.
+  let nonceOnDisk: string | undefined;
+  let r: ReturnType<typeof startRunner> | undefined;
+  const hub = await fakeHub({
+    dropClaims: 1,
+    onClaim: () => {
+      if (!nonceOnDisk && r) nonceOnDisk = JSON.parse(fs.readFileSync(path.join(r.dir, 'claims.json'), 'utf8')).nonce;
+    },
+  });
+  r = startRunner(hub.url, (dir) => `import fs from 'node:fs';
+fs.appendFileSync(${JSON.stringify(path.join(dir, 'starts.log'))}, process.env.ATLAS_RUN_ID + '\\n');
+setTimeout(() => process.exit(0), 300);
+`, { ATLAS_RUNNER_RETRY_MS: '20' });
+  const code = await r.closed;
+  expect(code, r.log).toBe(0);
+
+  const claims = hub.calls.filter((c) => c.action === 'run_claim');
+  expect(claims).toHaveLength(2);
+  expect(claims[0].args.nonce).toEqual(expect.any(String));
+  expect(claims[1].args).toMatchObject({ id: hub.id, hold: true, nonce: claims[0].args.nonce });
+  expect(nonceOnDisk).toBe(claims[0].args.nonce);
+  // The child started exactly once, and the claim file is gone once the claim was answered.
+  expect(fs.readFileSync(path.join(r.dir, 'starts.log'), 'utf8').trim().split('\n')).toEqual([hub.id]);
+  expect(fs.existsSync(path.join(r.dir, 'claims.json'))).toBe(false);
 });
 
 test('from a hub that issues no token, the child keeps the device key, and the kit works as before', async () => {

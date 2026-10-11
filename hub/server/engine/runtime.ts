@@ -25,7 +25,7 @@ import { indexFields, tableByNumber, tableFor, type TableInfo } from './registry
 import { after, compare, orderBy, Params, tsQuery, tsvExpr, upTo, type Order, type Row } from './sql';
 import { validate } from './validate';
 import { compileDatabaseView } from './databaseQuery';
-import { compareKeys, rowKeys, type DatabaseRow, type Property, type ViewRequest, type ViewResult } from '../../shared/databases';
+import { compareKeys, groupLimit, rowKeys, type DatabaseRow, type Property, type ViewRequest, type ViewResult } from '../../shared/databases';
 
 export type Identity = { tokenIdentifier: string; subject: string; issuer: string; [k: string]: unknown };
 type Module = Record<string, any>;
@@ -248,6 +248,8 @@ export async function databaseView(databaseId: string, properties: Property[], r
   mark('sql');
   const more = result.rows.length > query.limit;
   result.rows = result.rows.slice(0, query.limit);
+  result.groupsTruncated = Number(result.groupsTotal) > groupLimit;
+  result.groupsTotal = Number(result.groupsTotal);
   const keys = result.rows[result.rows.length - 1]?.__keys;
   result.cursor = more ? Buffer.from(JSON.stringify({ fingerprint: query.fingerprint, keys })).toString('base64url') : null;
   for (const row of result.rows) { if (request.nested) row.nestedKeys = row.__keys as never; delete row.__keys; }
@@ -407,6 +409,16 @@ export async function databaseRowsFor(databaseId: string, properties: Property[]
   const rows = await dbOf(e).unsafe(`select id, creation_time, doc from ${D()} where tbl = 'databaseRows' and doc->>'databaseId' = $1 and doc->'archived' = 'false'::jsonb and ${selection} limit 1001`, values);
   if (rows.length > 1000) throw new Error('Key matches too many rows');
   return rows.map((r) => ({ ...r.doc, _id: r.id, _creationTime: Number(r.creation_time) }));
+}
+
+/** How many rows hold each option id of one select, status or multi-select property. One aggregate, scoped to the database. */
+export async function databaseOptionUsage(databaseId: string, propertyId: string, multiple: boolean): Promise<Record<string, number>> {
+  const e = current();
+  addTo(e.root.reads, `id:${databaseId}`, 'databaseRows');
+  const rows = multiple
+    ? await dbOf(e).unsafe(`select option.value as id, count(*)::int as n from ${D()} d cross join lateral jsonb_array_elements_text(case when jsonb_typeof(d.doc #> array['values', $2::text]) = 'array' then d.doc #> array['values', $2::text] else '[]'::jsonb end) option(value) where d.tbl = 'databaseRows' and d.doc->>'databaseId' = $1 group by option.value`, [databaseId, propertyId])
+    : await dbOf(e).unsafe(`select d.doc #>> array['values', $2::text] as id, count(*)::int as n from ${D()} d where d.tbl = 'databaseRows' and d.doc->>'databaseId' = $1 and jsonb_typeof(d.doc #> array['values', $2::text]) = 'string' group by 1`, [databaseId, propertyId]);
+  return Object.fromEntries(rows.map((r) => [r.id, Number(r.n)]));
 }
 
 /** Bounded engine batches, used after app ACL checks and schema/value validation. */

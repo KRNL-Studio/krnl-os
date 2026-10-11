@@ -41,6 +41,7 @@ import { ConfirmDialog } from './Confirm';
 import { requestForView } from '../../shared/databaseViewRequest';
 import { useRows, type RowSource } from './useRows';
 import {
+  groupId,
   localDay,
   stableSerialize,
   type DatabaseRow,
@@ -514,6 +515,7 @@ export function DatabaseView({
   const [confirmSave, setConfirmSave] = useState(false);
   const { getAccessToken } = useAuth();
   const ensurePage = useMutation(api.databases.ensurePage);
+  const appendFiles = useMutation(api.databases.appendFiles);
   const save = useMutation(api.databases.saveView);
   const prepare = useMutation(api.databases.prepareView);
   const add = useMutation(api.databases.rowsAdd);
@@ -593,17 +595,20 @@ export function DatabaseView({
       (e) => toast.error(errorText(e)),
     );
   };
-  // Uploads append to the property's current value on the server; this keeps concurrent uploads from
-  // overwriting each other's additions (the list is read when the upload finishes, not when it starts).
+  // The server appends to the property's current list, so uploads that finish together keep each other (DB-5).
   const upload = (row: DatabaseRow, property: import('../../shared/databases').Property, files: File[]) => {
     void (async () => {
       const pageId = await ensurePage({ databaseId, rowId: row._id as Id<'databaseRows'> });
       const attachments = await Promise.all(
         files.map((file) => uploadDocumentAttachment(pageId, file, getAccessToken)),
       );
-      const value = row.values[property.id];
-      const ids = Array.isArray(value) ? value : [];
-      edit(row, { [property.id]: [...ids, ...attachments.map((a) => a.storageId)] });
+      const saved = await appendFiles({
+        databaseId,
+        rowId: row._id as Id<'databaseRows'>,
+        propertyId: property.id,
+        storageIds: attachments.map((a) => a.storageId),
+      });
+      setLastBatch(saved.batchId);
     })().catch((e) => toast.error(errorText(e)));
   };
   const sanitized = sanitizeFilter(config.filters, data.database.properties);
@@ -651,7 +656,7 @@ export function DatabaseView({
     // A hidden row is one inside a collapsed group or subtree. Context-only ancestors are never written.
     const writable = (row: DatabaseRow) =>
       !row.contextOnly &&
-      !hidden.groups.has(JSON.stringify(row.values[config.groupBy ?? ''] ?? null)) &&
+      !hidden.groups.has(groupId(row.values[config.groupBy ?? ''])) &&
       !(row.ancestors ?? []).some((id) => hidden.items.has(id));
     const targets = rows.slice(start).filter(writable);
     try {
