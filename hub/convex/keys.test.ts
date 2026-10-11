@@ -28,7 +28,9 @@ test('a flood of bad pairing codes from one address does not block another addre
     ok: false,
     error: 'Too many tries; wait a minute',
   });
-  expect(await t.withClient('203.0.113.20').mutation(internal.keys.redeemPairing, { code, device: 'macbook', found: [] })).toMatchObject({
+  expect(
+    await t.withClient('203.0.113.20').mutation(internal.keys.redeemPairing, { code, device: 'macbook', found: [] }),
+  ).toMatchObject({
     ok: true,
     label: 'MacBook',
   });
@@ -40,7 +42,9 @@ test('pairing is also held to a global ceiling across addresses', async () => {
   const guess = { code: 'ZZZZZZZZZZZZZZ', device: 'attacker', found: [] };
   // 200 attempts in all, each from its own address, use up the global bucket.
   for (let i = 0; i < 200; i++)
-    expect(await t.withClient(`10.1.${Math.floor(i / 250)}.${i % 250}`).mutation(internal.keys.redeemPairing, guess)).toMatchObject({
+    expect(
+      await t.withClient(`10.1.${Math.floor(i / 250)}.${i % 250}`).mutation(internal.keys.redeemPairing, guess),
+    ).toMatchObject({
       ok: false,
       error: expect.stringContaining('expired'),
     });
