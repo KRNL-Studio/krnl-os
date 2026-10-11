@@ -1,5 +1,6 @@
 import { expect, test } from 'vitest';
-import { parseFormula, evaluateFormula, formulaResult, formulaDependencies, formulaLimits, type FormulaValue } from '../shared/databaseFormula';
+import { parseFormula, evaluateFormula, formulaInput, formulaResult, formulaDependencies, formulaLimits, type FormulaValue } from '../shared/databaseFormula';
+import type { Property } from '../shared/databases';
 const context = { prop: (name: string): FormulaValue => ({ Amount: 12, Name: 'Acme', Paid: true, Date: { start: '2026-10-09' } } as Record<string, FormulaValue>)[name] ?? null, related: async () => [2, null, 4], now: Date.parse('2026-10-09T12:00:00Z') };
 const run = (source: string) => evaluateFormula(parseFormula(source), context);
 
@@ -26,4 +27,70 @@ test('formulas cannot access globals or execute code and all resource limits are
   expect(() => parseFormula(Array.from({ length: 300 }, () => '1').join('+'))).toThrow();
   await expect(evaluateFormula(parseFormula('1 + 2'), { ...context, steps: 1 })).rejects.toThrow('limit');
   for (const source of ['1 / 0', 'sqrt(-1)', 'pow(10, 1000)', '1 + true', 'round(1, 100)', 'date("bad")', 'date("2026-02-30")', 'now(1)', 'contains(1, 2)', 'prop()', 'replace("x", "", "y")']) await expect(run(source), source).rejects.toThrow();
+});
+
+const option = (id: string, name: string) => ({ id, name, color: 'gray' });
+const statusProperty = { id: 'status', name: 'Status', type: 'status', settings: { options: [option('o0', 'Scheduled'), option('o1', 'Sent'), option('o6', 'Cancelled (not sent)')] } } as Property;
+const tagsProperty = { id: 'tags', name: 'Tags', type: 'multi_select', settings: { options: [option('t1', 'Urgent'), option('t2', 'Follow up')] } } as Property;
+const evaluate = (source: string, cells: Record<string, FormulaValue>) =>
+  evaluateFormula(parseFormula(source), { prop: (name: string): FormulaValue => cells[name] ?? null, related: async () => [], now: Date.parse('2026-10-09T12:00:00Z') });
+
+test('select and status values match by option id or by label, case-sensitively', async () => {
+  const scheduled = { Status: formulaInput(statusProperty, 'o0') };
+  const cancelled = { Status: formulaInput(statusProperty, 'o6') };
+  for (const source of ['prop("Status") == "o0"', 'prop("Status") == "Scheduled"', 'prop("Status") != "Sent"']) expect(await evaluate(source, scheduled), source).toBe(true);
+  expect(await evaluate('prop("Status") == "scheduled"', scheduled)).toBe(false);
+  expect(await evaluate('prop("Status") != "Cancelled (not sent)"', cancelled)).toBe(false);
+  expect(await evaluate('prop("Status") != "o6"', cancelled)).toBe(false);
+  expect(await evaluate('prop("Status") == "Sent"', cancelled)).toBe(false);
+  expect(await evaluate('prop("Status") == null', { Status: formulaInput(statusProperty, undefined) })).toBe(true);
+  // A stored id that no option matches (the option was deleted) stays plain text.
+  expect(await evaluate('prop("Status") == "o9"', { Status: formulaInput(statusProperty, 'o9') })).toBe(true);
+});
+
+test('multi-select contains and equality accept option ids and labels', async () => {
+  const cells = { Tags: formulaInput(tagsProperty, ['t1', 't2']) };
+  expect(await evaluate('contains(prop("Tags"), "Urgent")', cells)).toBe(true);
+  expect(await evaluate('contains(prop("Tags"), "t2")', cells)).toBe(true);
+  expect(await evaluate('contains(prop("Tags"), "urgent")', cells)).toBe(false);
+  expect(await evaluate('contains(prop("Tags"), "Missing")', cells)).toBe(false);
+  expect(await evaluate('contains(prop("Tags"), "Follow up")', { Tags: formulaInput(tagsProperty, ['t1']) })).toBe(false);
+  expect(await evaluate('length(prop("Tags"))', cells)).toBe(2);
+});
+
+test('when a label is another option id, the id wins', async () => {
+  const ambiguous = { id: 'direction', name: 'Direction', type: 'select', settings: { options: [option('o0', 'o1'), option('o1', 'Inbound')] } } as Property;
+  const labelOnly = { Direction: formulaInput(ambiguous, 'o0') };
+  const idOnly = { Direction: formulaInput(ambiguous, 'o1') };
+  expect(await evaluate('prop("Direction") == "o1"', labelOnly)).toBe(false);
+  expect(await evaluate('prop("Direction") == "o1"', idOnly)).toBe(true);
+  expect(await evaluate('prop("Direction") == "Inbound"', idOnly)).toBe(true);
+  expect(await evaluate('prop("Direction") == "o0"', labelOnly)).toBe(true);
+});
+
+test('text output and text operators use the option label', async () => {
+  const cells = { Status: formulaInput(statusProperty, 'o1'), Tags: formulaInput(tagsProperty, ['t1', 't2']) };
+  expect(await evaluate('format(prop("Status"))', cells)).toBe('Sent');
+  expect(await evaluate('concat("Status: ", prop("Status"))', cells)).toBe('Status: Sent');
+  expect(await evaluate('prop("Status") + "!"', cells)).toBe('Sent!');
+  expect(await evaluate('format(prop("Tags"))', cells)).toBe('Urgent, Follow up');
+  expect(await evaluate('upper(prop("Status"))', cells)).toBe('SENT');
+  expect(await evaluate('length(prop("Status"))', cells)).toBe(4);
+  const selected = await evaluate('prop("Status")', cells);
+  expect(formulaResult(selected, 'text')).toBe('Sent');
+  expect(() => formulaResult(selected, 'number')).toThrow('number');
+});
+
+test('options order by stored id, and dates still compare as dates', async () => {
+  const cells = { Status: formulaInput(statusProperty, 'o0') };
+  expect(await evaluate('prop("Status") < "o1"', cells)).toBe(true);
+  expect(await evaluate('prop("Status") >= "o1"', cells)).toBe(false);
+  expect(await evaluate('dateBetween(prop("Due"), date("2026-01-01T00:00:00Z"), "minutes")', { Due: { start: '2026-01-02T00:00:00Z' } })).toBe(1440);
+});
+
+test('formulaInput leaves non-option values untouched', () => {
+  const plain = { id: 'n', name: 'N', type: 'number' } as Property;
+  expect(formulaInput(plain, 4)).toBe(4);
+  expect(formulaInput(plain, undefined)).toBeNull();
+  expect(formulaInput(statusProperty, null)).toBeNull();
 });
