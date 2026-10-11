@@ -15,6 +15,7 @@ import { agentTopicAccess, authorizedDepsOf, configure, newRoot, topicAccess, ty
 import { cleanupExpiredUploads, fileStorage, handleAttachment, handleUpload, serveFile, sweepFiles } from './files';
 import { blobsFromEnv, type Blobs } from './blobs';
 import { handleMcp, type McpTool } from './mcp';
+import { clientAddress } from './clientAddress';
 import { configuredMcpOrigin, mcpResource } from './mcpConfig';
 import { createTools } from '../public/agent/atlas-tools.mjs';
 import { appModules, moduleLoaders } from './modules';
@@ -82,7 +83,11 @@ async function runCall(root: Root, call: Call) {
   }
 }
 
-export type HandlerOptions = { waitUntil?: (p: Promise<unknown>) => void };
+export type HandlerOptions = {
+  waitUntil?: (p: Promise<unknown>) => void;
+  /** The socket's address, where the server reports one (npm run dev). Vercel uses its forwarded header. */
+  remoteAddress?: string | null;
+};
 
 const withoutAgentArg = (tool: McpTool): McpTool => {
   const properties = { ...(tool.inputSchema.properties as Record<string, unknown>) };
@@ -145,6 +150,8 @@ export async function handle(req: Request, opts: HandlerOptions = {}): Promise<R
   req = new Request(url, req);
   const db = boot();
   const files = blobs!;
+  // Per-client limits (pairing, OAuth) are keyed by this, never by the global bucket alone.
+  const client = { ip: clientAddress(req, opts.remoteAddress) };
   const later: Promise<unknown>[] = [];
   const settle = () => {
     if (!later.length) return;
@@ -170,7 +177,7 @@ export async function handle(req: Request, opts: HandlerOptions = {}): Promise<R
           return { kind: 'agent' as const, tokenHash, agent: named && !/[<>\n]/.test(named) ? named : key.label, scope: 'write' as const };
         },
         oauth: async (operation, args) => {
-          const root = newRoot(null);
+          const root = newRoot(null, client);
           const result = await runMutation(root, { component: '', udfPath: `mcpOAuth:${operation}` }, { args });
           later.push(...root.background);
           return result;
@@ -282,7 +289,7 @@ export async function handle(req: Request, opts: HandlerOptions = {}): Promise<R
     const router = ((await appModules.http()) as any).default;
     const found = router.lookup(path, req.method);
     if (found) {
-      const root = newRoot(null);
+      const root = newRoot(null, client);
       if (path.startsWith('/api/forms/')) {
         // The form action caps the request stream before parsing it.
         const res = await runHttp(root, found[0]._handler ?? found[0], req);

@@ -269,6 +269,34 @@ test('the agent issue list is not crowded out by issues in projects it cannot se
   expect((await call('codex@test', 'issues')).map((i: any) => i.title)).toEqual(['Visible one']);
 });
 
+test('the agent issue list reaches a visible project behind more than 200 hidden ones (SEC-13)', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Rohit');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
+  const { key } = await owner.mutation(api.keys.create, { workspaceId, label: 'Test device' });
+  const tokenHash = await sha256(key);
+  const call = (agent: string, action: string, args: object = {}) => t.mutation(internal.agentApi.call, { tokenHash, agent, action, args }) as Promise<any>;
+  await call('codex@test', 'checkin');
+  const members = await owner.query(api.members.list, { workspaceId });
+  const agentId = members.find((m) => m.member.name === 'codex@test')!.member._id;
+  const ownerId = members.find((m) => m.member.role === 'owner')!.member._id;
+  // 200 projects the agent cannot see come first in the workspace's order, then one it can.
+  const hidden = await t.run(async (ctx: any) => {
+    const ids = [];
+    for (let i = 1; i <= 200; i++) {
+      ids.push(await ctx.db.insert('projects', { workspaceId, name: `Hidden ${i}`, key: `H${i}`, color: '#777777', status: 'active', nextIssueNumber: 2, order: i }));
+    }
+    await ctx.db.insert('issues', { workspaceId, projectId: ids[0], number: 1, title: 'Hidden one', status: 'todo', priority: 0, creatorId: ownerId, labels: [], rank: 1024 });
+    return ids;
+  });
+  expect(hidden).toHaveLength(200);
+  const open = await owner.mutation(api.projects.create, { workspaceId, name: 'Beacon' });
+  await owner.mutation(api.issues.create, { projectId: open, title: 'Visible one' });
+  await owner.mutation(api.members.setAccess, { memberId: agentId, perms: { chat: 'none', issues: 'none', docs: 'none', boards: 'none', agents: 'none' } });
+  await owner.mutation(api.members.setAccess, { memberId: agentId, projectId: open, perms: { chat: 'view', issues: 'view', docs: 'view', boards: 'view', agents: 'none' } });
+  expect((await call('codex@test', 'issues')).map((i: any) => i.title)).toEqual(['Visible one']);
+});
+
 test('an agent cannot delete its own message once it can no longer comment where it is (SEC-5)', async () => {
   const t = setup();
   const owner = await signIn(t, 'Rohit');

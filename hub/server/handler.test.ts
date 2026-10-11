@@ -359,6 +359,39 @@ test('public forms stream through the rewritten handler; agent HTTP and MCP shar
   }
 }, 60_000);
 
+// SEC-12, end to end: a pairing flood is charged to the address the transport reports, so another
+// address is not locked out; on Vercel the forwarded address is the one that counts.
+const pair = (address: string | null, headers: Record<string, string> = {}) =>
+  handle(
+    new Request('https://atlas.test/api/pair', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', ...headers },
+      body: JSON.stringify({ code: 'ZZZZZZZZZZZZZZ', device: 'attacker' }),
+    }),
+    { remoteAddress: address },
+  );
+const message = async (res: Response) => ((await res.json()) as { error: { message: string } }).error.message;
+
+test('pairing attempts are limited per address, so a flood from one address leaves others alone', async () => {
+  for (let i = 0; i < 20; i++) expect((await pair('198.51.100.9')).status).toBe(403);
+  expect(await message(await pair('198.51.100.9'))).toBe('Too many tries; wait a minute');
+  expect(await message(await pair('203.0.113.20'))).toMatch(/expired/);
+});
+
+test('on Vercel the forwarded address keys the limit, not the platform socket', async () => {
+  const previous = process.env.VERCEL;
+  process.env.VERCEL = '1';
+  try {
+    const forwarded = (address: string) => pair('10.0.0.1', { 'x-vercel-forwarded-for': address });
+    for (let i = 0; i < 20; i++) expect((await forwarded('198.51.100.30')).status).toBe(403);
+    expect(await message(await forwarded('198.51.100.30'))).toBe('Too many tries; wait a minute');
+    expect(await message(await forwarded('198.51.100.31'))).toMatch(/expired/);
+  } finally {
+    if (previous === undefined) delete process.env.VERCEL;
+    else process.env.VERCEL = previous;
+  }
+});
+
 test('Realtime passes name only the caller’s workspaces, for people and for agent keys', async () => {
   const previous = { as: process.env.ATLAS_DEV_AS, secret: process.env.ATLAS_REALTIME_JWT_SECRET };
   process.env.ATLAS_DEV_AS = 'test|realtime-pass-owner';

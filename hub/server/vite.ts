@@ -22,7 +22,7 @@ export function atlasApi(): Plugin {
         try {
           const { handle } = (await server.ssrLoadModule('/server/handler.ts')) as typeof import('./handler');
           const later: Promise<unknown>[] = [];
-          const response = await handle(await toRequest(req), { waitUntil: (p) => later.push(p) });
+          const response = await handle(await toRequest(req), { waitUntil: (p) => later.push(p), remoteAddress: req.socket.remoteAddress });
           res.statusCode = response.status;
           response.headers.forEach((v, k) => res.setHeader(k, v));
           res.end(Buffer.from(await response.arrayBuffer()));
