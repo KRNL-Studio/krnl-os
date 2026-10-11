@@ -1,4 +1,4 @@
-import { validDate, type CellValue } from './databases';
+import { validDate, type CellValue, type Property } from './databases';
 
 export const formulaLimits = { length: 4000, depth: 32, nodes: 512, steps: 10000, output: 100000 } as const;
 export const formulaFunctions = [
@@ -44,8 +44,19 @@ export const formulaFunctions = [
   ],
   ['now', 'now()', 'Current UTC date/time. Stored values use the most recent input refresh time.'],
 ] as const;
+/**
+ * A select or status choice as a formula sees it: `option` is its stored id, `label` its name, and
+ * `options` the property's option list (ids only), which decides how a string names this choice.
+ */
+export type FormulaOption = { option: string; label: string; options: readonly { id: string }[] };
 export type FormulaValue =
-  null | string | number | boolean | { start: string; end?: string; timeZone?: string } | FormulaValue[];
+  | null
+  | string
+  | number
+  | boolean
+  | { start: string; end?: string; timeZone?: string }
+  | FormulaValue[]
+  | FormulaOption;
 type Node =
   | { kind: 'literal'; value: FormulaValue }
   | { kind: 'call'; name: string; args: Node[] }
@@ -198,11 +209,52 @@ export function parseFormula(source: string): Node {
   return root;
 }
 
+const isOption = (v: FormulaValue | undefined): v is FormulaOption =>
+  typeof v === 'object' && v !== null && !Array.isArray(v) && 'option' in v;
+
+/**
+ * What a formula reads for a property. A select or status cell stores an option id, and the formula
+ * sees the option, so comparisons accept its id or its label, and text output shows its label.
+ * Multi-select cells become lists of options. An id that matches no option stays plain text.
+ */
+export function formulaInput(
+  property: Pick<Property, 'type' | 'settings'>,
+  value: CellValue | undefined,
+): FormulaValue {
+  const options = property.settings?.options ?? [];
+  const choice = (id: string): FormulaValue => {
+    const match = options.find((o) => o.id === id);
+    return match ? { option: match.id, label: match.name, options } : id;
+  };
+  if (value === undefined) return null;
+  if (['select', 'status'].includes(property.type) && typeof value === 'string') return choice(value);
+  if (property.type === 'multi_select' && Array.isArray(value)) return value.map((id) => choice(id));
+  return value;
+}
+
+/**
+ * A string names an option by its id, or by its label. Labels are case-sensitive, as in Notion.
+ * Ambiguity: when a label is also another option's id, the id wins. For example, an option labelled "o1"
+ * beside an option whose id is "o1": the string "o1" selects the option whose id is "o1", never the one
+ * labelled "o1". Formulas written against ids depend on this, so the id always takes precedence.
+ */
+function namesOption(choice: FormulaOption, s: string): boolean {
+  return s === choice.option || (s === choice.label && !choice.options.some((o) => o.id === s));
+}
+/** Equality for formula values: options compare by id, or with a string by id or label. */
+function sameValue(a: FormulaValue, b: FormulaValue): boolean {
+  if (isOption(a) && isOption(b)) return a.option === b.option;
+  if (isOption(a)) return typeof b === 'string' && namesOption(a, b);
+  if (isOption(b)) return typeof a === 'string' && namesOption(b, a);
+  if (Array.isArray(a) && Array.isArray(b)) return a.length === b.length && a.every((v, i) => sameValue(v, b[i]));
+  return JSON.stringify(a) === JSON.stringify(b);
+}
 const number = (v: FormulaValue): number => {
   if (typeof v !== 'number' || !Number.isFinite(v)) throw new Error('Expected a number');
   return v;
 };
 const text = (v: FormulaValue): string => {
+  if (isOption(v)) return v.label;
   if (typeof v !== 'string') throw new Error('Expected text');
   return v;
 };
@@ -211,9 +263,17 @@ const bool = (v: FormulaValue): boolean => {
   return v;
 };
 const formatted = (v: FormulaValue): string =>
-  v === null ? '' : Array.isArray(v) ? v.map(formatted).join(', ') : typeof v === 'object' ? v.start : String(v);
+  v === null
+    ? ''
+    : isOption(v)
+      ? v.label
+      : Array.isArray(v)
+        ? v.map(formatted).join(', ')
+        : typeof v === 'object'
+          ? v.start
+          : String(v);
 function date(v: FormulaValue): Date {
-  const s = typeof v === 'object' && v && !Array.isArray(v) ? v.start : typeof v === 'string' ? v : '';
+  const s = typeof v === 'object' && v && !Array.isArray(v) && !isOption(v) ? v.start : typeof v === 'string' ? v : '';
   // The same calendar check as date cells, so 2026-02-30 is an error rather than March 2.
   if (!validDate(s)) throw new Error('Expected an ISO date');
   return new Date(s);
@@ -254,12 +314,13 @@ export async function evaluateFormula(root: Node, context: FormulaContext): Prom
       if (['or', '||'].includes(node.op)) return bool(a) || bool(await run(node.right, depth + 1));
       const b = await run(node.right, depth + 1);
       if (['=', '==', '!='].includes(node.op)) {
-        const equal = JSON.stringify(a) === JSON.stringify(b);
+        const equal = sameValue(a, b);
         return node.op === '!=' ? !equal : equal;
       }
       if (['>', '>=', '<', '<='].includes(node.op)) {
+        // Options order by stored id, as they always have.
         const comparable = (v: FormulaValue) =>
-          typeof v === 'object' && v && !Array.isArray(v) ? date(v).getTime() : v;
+          isOption(v) ? v.option : typeof v === 'object' && v && !Array.isArray(v) ? date(v).getTime() : v;
         const left = comparable(a);
         const right = comparable(b);
         if (!['string', 'number'].includes(typeof left) || typeof left !== typeof right)
@@ -272,7 +333,9 @@ export async function evaluateFormula(root: Node, context: FormulaContext): Prom
               ? left! < right!
               : left! <= right!;
       }
-      if (node.op === '+' && typeof a === 'string' && typeof b === 'string') return safe(a + b);
+      // Text joins use labels for options, so "Status: " + prop("Status") reads as the label.
+      const isText = (v: FormulaValue) => typeof v === 'string' || isOption(v);
+      if (node.op === '+' && isText(a) && isText(b)) return safe(text(a) + text(b));
       const x = number(a);
       const y = number(b);
       return safe(
@@ -323,12 +386,16 @@ export async function evaluateFormula(root: Node, context: FormulaContext): Prom
     if (name === 'not') return !bool(a);
     if (name === 'empty') return a === null || a === '' || (Array.isArray(a) && a.length === 0);
     if (name === 'length') {
+      if (isOption(a)) return a.label.length;
       if (typeof a !== 'string' && !Array.isArray(a)) throw new Error('length needs text or a list');
       return a.length;
     }
     if (name === 'contains') {
       arity(name, args, 2);
-      return Array.isArray(a) ? a.some((v) => JSON.stringify(v) === JSON.stringify(b)) : text(a).includes(text(b));
+      if (Array.isArray(a)) return a.some((v) => sameValue(v, b));
+      // An option searches its label. Its id still counts, so a formula written against ids keeps its result.
+      if (isOption(a)) return a.label.includes(text(b)) || a.option.includes(text(b));
+      return text(a).includes(text(b));
     }
     if (name === 'format') return safe(formatted(a));
     if (name === 'concat') {

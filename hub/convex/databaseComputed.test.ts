@@ -522,3 +522,116 @@ test('a rollup of a rollup across two relation hops returns the same totals as d
   const row = await owner.query(api.databases.row, { databaseId: customers, rowId: customer.ids[0] });
   expect(row!.values.total).toBe(8);
 });
+
+test('formulas compare select and status values by label or option id, and output labels', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Labels');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Labels' });
+  const option = (id: string, name: string) => ({ id, name, color: 'gray' });
+  const formula = (
+    id: string,
+    name: string,
+    expression: string,
+    resultType: 'number' | 'text' | 'checkbox' = 'number',
+  ) => ({
+    id,
+    name,
+    type: 'formula' as const,
+    settings: { formula: { expression, resultType } },
+  });
+  // The two formulas as they are written in Notion, plus the same logic written against option ids.
+  const dueMinutes = `if(prop("Status") == "Scheduled" and not(empty(prop("Due at"))), dateBetween(prop("Due at"), date("2026-01-01T00:00:00Z"), "minutes"), null)`;
+  const sentMinutes = `if(prop("Direction") == "Outbound" and not(empty(prop("Sent at"))) and prop("Status") != "Scheduled" and prop("Status") != "Cancelled (not sent)", dateBetween(prop("Sent at"), date("2026-01-01T00:00:00Z"), "minutes"), null)`;
+  const databaseId = await owner.mutation(api.databases.create, {
+    workspaceId,
+    name: 'Email Touches',
+    properties: [
+      { id: 'title', name: 'Name', type: 'title' },
+      {
+        id: 'status',
+        name: 'Status',
+        type: 'status',
+        settings: { options: [option('o0', 'Scheduled'), option('o1', 'Sent'), option('o6', 'Cancelled (not sent)')] },
+      },
+      {
+        id: 'direction',
+        name: 'Direction',
+        type: 'select',
+        settings: { options: [option('o0', 'Outbound'), option('o1', 'Inbound')] },
+      },
+      {
+        id: 'tags',
+        name: 'Tags',
+        type: 'multi_select',
+        settings: { options: [option('t1', 'Urgent'), option('t2', 'Follow up')] },
+      },
+      { id: 'due', name: 'Due at', type: 'date' },
+      { id: 'sent', name: 'Sent at', type: 'date' },
+      formula('dueByName', 'Due minutes', dueMinutes),
+      formula('sentByName', 'Sent minutes', sentMinutes),
+      formula('dueById', 'Due by id', dueMinutes.replace('"Scheduled"', '"o0"')),
+      formula('notCancelled', 'Not cancelled', 'prop("Status") != "Cancelled (not sent)"', 'checkbox'),
+      formula('urgent', 'Urgent', 'if(contains(prop("Tags"), "Urgent"), 1, 0)'),
+      formula('followById', 'Follow up by id', 'if(contains(prop("Tags"), "t2"), 1, 0)'),
+      formula('statusText', 'Status text', 'concat(prop("Status"), "!")', 'text'),
+      formula('statusFormat', 'Status format', 'format(prop("Status")) + " / " + format(prop("Direction"))', 'text'),
+      formula('inboundById', 'Inbound by id', 'if(prop("Direction") == "o1", 1, 0)'),
+      formula('beforeSent', 'Status id before o1', 'if(prop("Status") < "o1", 1, 0)'),
+    ],
+  });
+  const added = await owner.mutation(api.databases.rowsAdd, {
+    databaseId,
+    rows: [
+      { title: 'Scheduled', status: 'o0', direction: 'o0', due: { start: '2026-01-02T00:00:00Z' }, tags: ['t1'] },
+      { title: 'Sent', status: 'o1', direction: 'o0', sent: { start: '2026-01-03T00:00:00Z' }, tags: ['t1', 't2'] },
+      { title: 'Cancelled', status: 'o6', direction: 'o0', sent: { start: '2026-01-03T00:00:00Z' } },
+      { title: 'Inbound', status: 'o1', direction: 'o1', sent: { start: '2026-01-03T00:00:00Z' } },
+    ],
+  });
+  const page = await owner.query(api.databases.view, { databaseId, request: {} });
+  const byTitle = Object.fromEntries(page.rows.map((row) => [row.values.title, row.values]));
+  expect(byTitle.Scheduled).toMatchObject({
+    dueByName: 1440,
+    dueById: 1440,
+    sentByName: null,
+    urgent: 1,
+    followById: 0,
+  });
+  expect(byTitle.Sent).toMatchObject({
+    dueByName: null,
+    sentByName: 2880,
+    notCancelled: true,
+    urgent: 1,
+    followById: 1,
+    statusText: 'Sent!',
+    statusFormat: 'Sent / Outbound',
+  });
+  expect(byTitle.Cancelled).toMatchObject({
+    sentByName: null,
+    notCancelled: false,
+    statusText: 'Cancelled (not sent)!',
+  });
+  expect(byTitle.Inbound).toMatchObject({ sentByName: null, inboundById: 1 });
+  expect(byTitle.Scheduled.beforeSent).toBe(1);
+  expect(byTitle.Sent.beforeSent).toBe(0);
+  // A saved view that sorts by a formula stores its value on the row. Plant a value a pre-fix build could
+  // have stored, then save the property again (what the property editor's Save sends): the stored value is rewritten.
+  await owner.mutation(api.databases.saveView, {
+    databaseId,
+    viewId: (await owner.query(api.databases.get, { databaseId })).views[0]._id,
+    name: 'Table',
+    type: 'table',
+    config: { sorts: [{ propertyId: 'dueByName', direction: 'asc' }] },
+  });
+  const scheduledId = added.ids[0];
+  const stored = () => t.run(async (ctx) => (await ctx.db.get('databaseRows', scheduledId))!.values.dueByName);
+  expect(await stored()).toBe(1440);
+  await t.run(async (ctx) => {
+    const row = (await ctx.db.get('databaseRows', scheduledId))!;
+    await ctx.db.patch('databaseRows', scheduledId, { values: { ...row.values, dueByName: null } });
+  });
+  expect(await stored()).toBeNull();
+  const { database } = await owner.query(api.databases.get, { databaseId });
+  await owner.mutation(api.databases.properties, { databaseId, properties: database.properties });
+  expect(await stored()).toBe(1440);
+});

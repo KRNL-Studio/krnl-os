@@ -1,4 +1,11 @@
-import { parseFormula, evaluateFormula, formulaResult, formulaDependencies } from '../../shared/databaseFormula';
+import {
+  parseFormula,
+  evaluateFormula,
+  formulaInput,
+  formulaResult,
+  formulaDependencies,
+  type FormulaValue,
+} from '../../shared/databaseFormula';
 import type { Doc, Id } from '../_generated/dataModel';
 import type { MutationCtx, QueryCtx } from '../_generated/server';
 import { access, fail } from './access';
@@ -170,7 +177,7 @@ class Computation {
     relationName: string,
     propertyName: string,
     depth: number,
-  ): Promise<CellValue[]> {
+  ): Promise<FormulaValue[]> {
     const relation = database.properties.find(
       (p) => (p.name === relationName || p.id === relationName) && p.type === 'relation',
     );
@@ -178,7 +185,7 @@ class Computation {
     const target = await this.database(relation.settings!.relation!.databaseId);
     const property = target?.properties.find((p) => p.name === propertyName || p.id === propertyName);
     if (!target || !property) throw new Error('Related property is missing');
-    const values: CellValue[] = [];
+    const values: FormulaValue[] = [];
     for (const id of list(row.values[relation.id])) {
       if (!this.rows.has(id)) {
         const rowId = this.ctx.db.normalizeId('databaseRows', id);
@@ -187,7 +194,7 @@ class Computation {
       }
       const linked = this.rows.get(id);
       if (linked && !linked.archived && linked.databaseId === target._id)
-        values.push(await this.value(target, linked, property, depth + 1));
+        values.push(formulaInput(property, await this.value(target, linked, property, depth + 1)));
     }
     return values;
   }
@@ -210,7 +217,7 @@ class Computation {
             prop: async (name) => {
               const p = database.properties.find((p) => p.name === name || p.id === config.bindings?.[name]);
               if (!p) throw new Error(`Unknown property ${name}`);
-              return this.value(database, row, p, depth + 1);
+              return formulaInput(p, await this.value(database, row, p, depth + 1));
             },
             related: (relation, name) =>
               this.related(
