@@ -363,7 +363,7 @@ function TextCell({
   let body: React.ReactNode;
   if (property.type === 'title')
     body = (
-      <button onClick={open} className={`font-medium text-left ${wrap ? 'break-words' : 'truncate'}`}>
+      <button onClick={open} className={`font-medium text-left ${wrap ? 'break-words' : 'line-clamp-2 break-words'}`}>
         {text || 'Untitled'}
       </button>
     );

@@ -41,6 +41,7 @@ import { ConfirmDialog } from './Confirm';
 import { requestForView } from '../../shared/databaseViewRequest';
 import { useRows, type RowSource } from './useRows';
 import {
+  localDay,
   stableSerialize,
   type DatabaseRow,
   type Values,
@@ -149,12 +150,13 @@ function Database({ databaseId }: { databaseId: Id<'databases'> }) {
     setAddingView(false);
   };
   return (
-    <div className="flex min-w-0 flex-col">
+    // The phone's bottom bar is fixed over the page, so leave room under the last row.
+    <div className="flex min-w-0 flex-col max-md:pb-24">
       <PageHeader trail={[homeCrumb(w, database.projectId), { label: 'Knowledge', to: `${base}/docs` }]} />
       <div className="min-w-0 px-4 pt-6 sm:px-6">
         <div className="db-title-row">
           <span className="db-title-icon" aria-hidden>
-            {database.icon ?? '▦'}
+            {database.icon ?? <Table2 />}
           </span>
           <div className="min-w-0 flex-1">
             <DatabaseName databaseId={databaseId} name={database.name} readOnly={!canEdit} />
@@ -659,7 +661,7 @@ export function DatabaseView({
         while (available.length < chunk.length && nextCursor) {
           const page: ViewResult = await backend.query(api.databases.view, {
             databaseId,
-            request: { ...request, cursor: nextCursor, limit: 500 },
+            request: { ...request, today: localDay(), cursor: nextCursor, limit: 500 },
           });
           nextCursor = page.cursor;
           available.push(...page.rows.filter((r) => !seen.has(r._id) && writable(r)));
@@ -730,6 +732,15 @@ export function DatabaseView({
       <div ref={toolbar} className={`db-view-toolbar ${embedded ? 'db-embed-controls' : ''}`}>
         <ViewControls
           type={view.type}
+          // On a phone the bottom bar holds Filter, Sort and (for editors) New row.
+          dock={
+            embedded || !phone ? undefined : data.canEdit && !data.database.conversion ? (
+              <Button className="db-dock-new" onClick={() => void newRow.create()} disabled={newRow.pending}>
+                <Plus />
+                New row
+              </Button>
+            ) : null
+          }
           actions={
             <>
               {data.canEdit && !embedded && (
@@ -957,14 +968,6 @@ export function DatabaseView({
             </>
           )}
         />
-      )}
-      {phone && data.canEdit && !embedded && !data.database.conversion && (
-        <div className="db-phone-bar">
-          <Button onClick={() => void newRow.create()} disabled={newRow.pending}>
-            <Plus />
-            New row
-          </Button>
-        </div>
       )}
       <Sheet
         open={!!peekId}

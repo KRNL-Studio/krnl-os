@@ -155,7 +155,6 @@ const database = {
   workspaceId: WS,
   projectId: 'p_atlas',
   name: 'Roadmap',
-  icon: '▦',
   description: 'What ships next, who owns it, and when',
   properties,
   rowCount: rows.length,

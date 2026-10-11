@@ -17,7 +17,7 @@ export default defineConfig({
         test: {
           ...backend,
           name: 'app',
-          include: ['convex/**/*.test.ts', 'tests/**/*.test.ts', 'server/**/*.test.ts'],
+          include: ['convex/**/*.test.ts', 'tests/**/*.test.ts', 'server/**/*.test.ts', 'src/databases/**/*.test.ts'],
           exclude: [...configDefaults.exclude, '**/*.performance.test.ts'],
           sequence: { groupOrder: 1 },
         },

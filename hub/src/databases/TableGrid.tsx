@@ -14,6 +14,7 @@ import { bounds, copyRange, pasteRange, type Coordinate } from './clipboard';
 import { optionTone } from './optionTone';
 import { gridLabels } from './gridLabels';
 import { presentValue } from './presentation';
+import { ROW_HEIGHT, TREE_CONTROL_WIDTH, TREE_INDENT, layoutRows, type RowLayout, type TextMeasure } from './rowLayout';
 import {
   automatic,
   displayValue,
@@ -24,7 +25,13 @@ import {
   type ViewResult,
 } from '../../shared/databases';
 
-const ROW_HEIGHT = 44;
+/** Text width in the grid's font. The canvas painter and this measure use the same font, so a title wraps the same way in both. */
+function measureIn(font: string): TextMeasure {
+  const context = document.createElement('canvas').getContext('2d');
+  if (!context) return (text) => text.length * 7;
+  context.font = font;
+  return (text) => context.measureText(text).width;
+}
 
 /** Rows hidden by a collapsed group or subtree; paste must not write into them. */
 export type HiddenRows = { groups: Set<string>; items: Set<string> };
@@ -89,11 +96,18 @@ export function TableGrid({
   const [endState, setEnd] = useState<Coordinate>(anchorState);
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [resizeWidths, setResizeWidths] = useState<Record<string, number>>({});
+  // Titles are measured in the loaded font, so the layout is redone once the fonts arrive.
+  const [fontEpoch, setFontEpoch] = useState(0);
+  useEffect(() => {
+    let live = true;
+    void document.fonts.ready.then(() => {
+      if (live) setFontEpoch((n) => n + 1);
+    });
+    return () => {
+      live = false;
+    };
+  }, []);
   const previousOffset = useRef(offset);
-  useLayoutEffect(() => {
-    if (scroll.current) scroll.current.scrollTop -= (offset - previousOffset.current) * ROW_HEIGHT;
-    previousOffset.current = offset;
-  }, [offset]);
   const rows = useMemo(
     () =>
       config.groupBy
@@ -103,6 +117,7 @@ export function TableGrid({
         : nestedRows(inputRows, collapsedItems),
     [inputRows, config.groupBy, collapsed, collapsedItems],
   );
+  const titleIndex = properties.findIndex((p) => p.type === 'title');
   const anchor = useMemo(() => resolveCoordinate(anchorState, rows), [anchorState, rows]);
   const end = useMemo(() => resolveCoordinate(endState, rows), [endState, rows]);
   const columns = useMemo(
@@ -110,10 +125,40 @@ export function TableGrid({
       properties.map((p) => ({
         id: p.id,
         accessorFn: (r: DatabaseRow) => r.values[p.id],
-        size: resizeWidths[p.id] ?? config.widths?.[p.id] ?? (p.type === 'title' ? 320 : 180),
+        size: resizeWidths[p.id] ?? config.widths?.[p.id] ?? (p.type === 'title' ? 360 : 180),
       })),
     [properties, config.widths, resizeWidths],
   );
+  // Each row's height (a title that wraps to two lines is taller) and the title's lines, from one pass.
+  const titleWidth = titleIndex >= 0 ? (columns[titleIndex]?.size ?? 360) : 0;
+  const layout: RowLayout = useMemo(() => {
+    const titles = titleIndex >= 0 ? gridLabels(members) : undefined;
+    const measure = measureIn(`13px ${getComputedStyle(document.body).fontFamily}`);
+    return layoutRows(
+      rows.map((row) => ({
+        title: titles && titleIndex >= 0 ? titles(row, properties[titleIndex]) : null,
+        indent: (row.ancestors?.length ?? 0) * TREE_INDENT + TREE_CONTROL_WIDTH,
+      })),
+      titleWidth,
+      measure,
+    );
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- fontEpoch re-measures once the web fonts load.
+  }, [rows, members, properties, titleIndex, titleWidth, fontEpoch]);
+  // Rows that left the top of the page (or joined it) move the scroll position by their own heights.
+  const previousHeights = useRef<number[]>([]);
+  useLayoutEffect(() => {
+    const delta = offset - previousOffset.current;
+    previousOffset.current = offset;
+    if (scroll.current && delta !== 0) {
+      const source = delta > 0 ? previousHeights.current : layout.heights;
+      let pixels = 0;
+      for (let i = 0; i < Math.abs(delta); i++) pixels += source[i] ?? ROW_HEIGHT;
+      scroll.current.scrollTop += delta > 0 ? -pixels : pixels;
+    }
+  }, [offset, layout.heights]);
+  useLayoutEffect(() => {
+    previousHeights.current = layout.heights;
+  });
   // Atlas does not enable React Compiler; TanStack manages its own table state.
   // eslint-disable-next-line react-hooks/incompatible-library
   const table = useReactTable({ data: rows, columns, getCoreRowModel: getCoreRowModel() });
@@ -122,7 +167,7 @@ export function TableGrid({
   const virtualRows = useVirtualizer({
     count: rowModel.length,
     getScrollElement: () => scroll.current,
-    estimateSize: () => ROW_HEIGHT,
+    estimateSize: (index) => layout.heights[index] ?? ROW_HEIGHT,
     overscan: 2,
     useFlushSync: false,
   });
@@ -147,9 +192,9 @@ export function TableGrid({
   useEffect(() => {
     const element = scroll.current;
     if (!hasMore || loading || !element) return;
-    const overflows = rows.length * ROW_HEIGHT > element.clientHeight;
+    const overflows = layout.total > element.clientHeight;
     if (overflows && last >= rows.length - 40) loadMore();
-  }, [hasMore, loading, last, rows.length, loadMore]);
+  }, [hasMore, loading, last, rows.length, layout.total, loadMore]);
   const frozen = config.frozen ?? 1;
   const visibleColumns = [
     ...new Set([
@@ -397,6 +442,7 @@ export function TableGrid({
             cellPrefix={cellPrefix}
             scroll={scroll}
             rows={rows}
+            layout={layout}
             properties={properties}
             widths={gridWidths}
             frozen={frozen}
