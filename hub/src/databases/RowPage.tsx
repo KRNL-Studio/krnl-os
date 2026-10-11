@@ -100,6 +100,7 @@ export function RowContent({
   const pageId = (row?.pageId as Id<'docs'> | undefined) ?? opened;
   const page = useQuery(api.docs.get, pageId ? { docId: pageId } : 'skip');
   const client = useConvex();
+  const appendFiles = useMutation(api.databases.appendFiles);
   const update = useMutation(api.databases.rowsUpdate).withOptimisticUpdate((store, args) => {
     const cached = store.getQuery(api.databases.row, { databaseId, rowId });
     if (cached)
@@ -184,16 +185,16 @@ export function RowContent({
   const commitValue = (propertyId: string) => (value: CellValue) => {
     void run(() => ({ [propertyId]: value }));
   };
+  // The server appends to the list, so uploads that finish together keep each other (DB-5).
   const uploadFiles = (property: Property) => (files: File[]) => {
     if (!pageId) return;
     void (async () => {
       const uploaded = await Promise.all(files.map((file) => uploadDocumentAttachment(pageId, file, getAccessToken)));
-      // Read the value when the upload finishes, so two uploads both survive (DB-5).
-      await run(() => {
-        const current = latest.current?.values[property.id];
-        return {
-          [property.id]: [...(Array.isArray(current) ? current : []), ...uploaded.map((a) => a.storageId)],
-        };
+      await appendFiles({
+        databaseId,
+        rowId,
+        propertyId: property.id,
+        storageIds: uploaded.map((a) => a.storageId),
       });
     })().catch((e) => toast.error(errorText(e)));
   };

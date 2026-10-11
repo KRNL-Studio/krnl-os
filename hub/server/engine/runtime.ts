@@ -25,7 +25,7 @@ import { indexFields, tableByNumber, tableFor, type TableInfo } from './registry
 import { after, compare, orderBy, Params, tsQuery, tsvExpr, upTo, type Order, type Row } from './sql';
 import { validate } from './validate';
 import { compileDatabaseView } from './databaseQuery';
-import { compareKeys, rowKeys, type DatabaseRow, type Property, type ViewRequest, type ViewResult } from '../../shared/databases';
+import { compareKeys, groupLimit, rowKeys, type DatabaseRow, type Property, type ViewRequest, type ViewResult } from '../../shared/databases';
 
 export type Identity = { tokenIdentifier: string; subject: string; issuer: string; [k: string]: unknown };
 type Module = Record<string, any>;
@@ -244,6 +244,8 @@ export async function databaseView(databaseId: string, properties: Property[], r
   mark('sql');
   const more = result.rows.length > query.limit;
   result.rows = result.rows.slice(0, query.limit);
+  result.groupsTruncated = Number(result.groupsTotal) > groupLimit;
+  result.groupsTotal = Number(result.groupsTotal);
   const keys = result.rows[result.rows.length - 1]?.__keys;
   result.cursor = more ? Buffer.from(JSON.stringify({ fingerprint: query.fingerprint, keys })).toString('base64url') : null;
   for (const row of result.rows) { if (request.nested) row.nestedKeys = row.__keys as never; delete row.__keys; }

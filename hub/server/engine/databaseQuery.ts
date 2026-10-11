@@ -3,6 +3,8 @@ import { Params, tsQuery, databaseSearchExpr } from './sql';
 import { validateConfig } from '../../convex/lib/databaseValues';
 import { fail } from '../../convex/lib/access';
 import {
+  groupLimit,
+  groupTextLimit,
   instantMs,
   stableSerialize,
   resultType,
@@ -19,6 +21,14 @@ import {
  */
 function instantSql(text: string) {
   return `floor(extract(epoch from case when ${text} ~ '(Z|[+-][0-9]{2}:[0-9]{2})$' then (${text})::timestamptz else (${text})::timestamp at time zone 'UTC' end) * 1000)::double precision`;
+}
+
+/** The group key SQL of a grouped value, as shared groupKey: text, and each text in a list, cut to groupTextLimit. */
+function groupKeySql(e: string) {
+  return `case jsonb_typeof(${e})
+    when 'string' then to_jsonb(left(${e} #>> '{}', ${groupTextLimit}))
+    when 'array' then (select coalesce(jsonb_agg(to_jsonb(left(item.value #>> '{}', ${groupTextLimit})) order by item.position), '[]'::jsonb) from jsonb_array_elements(${e}) with ordinality item(value, position))
+    else ${e} end`;
 }
 
 /** The calendar day `days` after (or before, when negative) a YYYY-MM-DD day. */
@@ -257,6 +267,10 @@ export function compileDatabaseView(
     return `${p.add(id)}::text, ${aggregate}`;
   });
   const group = request.groupBy ? path(request.groupBy) : null;
+  // Group metadata: the largest groupLimit groups, and how many groups there are in all.
+  const groupCte = group
+    ? `, grouped as materialized (select key as value, count(*)::int as n from (select ${groupKeySql(group)} as key from filtered) keyed group by key)`
+    : '';
   const projected = metadataIds.map(
     (id) => `(doc #> array['values', ${p.add(id)}::text]) as ${metadataColumns.get(id)}`,
   );
@@ -275,10 +289,11 @@ export function compileDatabaseView(
     select id, ${sorts.map((s) => s.e).join(', ')}
     from filtered where ${after} order by ${sorts.map((s) => `${s.e} ${s.direction} nulls first`).join(', ')} limit ${p.add(limit + 1)}
     ) selected
-  ) select
+  )${groupCte} select
     coalesce((select jsonb_agg(jsonb_build_object('_id', d.id, '_creationTime', d.creation_time) || d.doc || jsonb_build_object('__keys', page.keys) order by ${pageOrder}) from page join ${documents} d on d.tbl = 'databaseRows' and d.id = page.id), '[]'::jsonb) as rows,
     (select count(*)::int from filtered) as total,
-    ${group ? `(select coalesce(jsonb_agg(jsonb_build_object('value', value, 'count', n)), '[]'::jsonb) from (select ${group} as value, count(*)::int as n from filtered group by 1) g)` : `'[]'::jsonb`} as groups,
+    ${group ? `(select coalesce(jsonb_agg(jsonb_build_object('value', top.value, 'count', top.n) order by top.n desc, top.value), '[]'::jsonb) from (select value, n from grouped order by n desc, value limit ${groupLimit}) top)` : `'[]'::jsonb`} as groups,
+    ${group ? `(select count(*)::int from grouped)` : '0'} as "groupsTotal",
     ${totals.length ? `(select jsonb_build_object(${totals.join(', ')}) from filtered)` : `'{}'::jsonb`} as aggregates`;
   return { text, values: p.values, limit, fingerprint };
 }

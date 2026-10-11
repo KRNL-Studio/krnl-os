@@ -602,6 +602,33 @@ export const rowsUpdate = mutation({
     return { batchId };
   },
 });
+/**
+ * Adds uploaded files to a files property. The current list is read inside this mutation, so uploads
+ * that finish at the same time each keep their own addition, where a client-side list would drop one.
+ */
+export const appendFiles = mutation({
+  args: {
+    databaseId: v.id('databases'),
+    rowId: v.id('databaseRows'),
+    propertyId: v.string(),
+    storageIds: v.array(v.string()),
+    batchId: v.optional(v.string()),
+  },
+  returns: v.any(),
+  handler: async (ctx, a) => {
+    const { me, database } = await signed(ctx, a.databaseId, 'edit');
+    const property = database.properties.find((p) => p.id === a.propertyId);
+    if (!property || property.type !== 'files') fail('bad_request', 'Choose a files property');
+    if (a.storageIds.length < 1 || a.storageIds.length > 200 || a.storageIds.some((id) => !id)) fail('bad_request', 'Add 1–200 files');
+    const row = await ctx.db.get('databaseRows', a.rowId);
+    if (!row || row.databaseId !== a.databaseId || row.archived) fail('not_found', 'No such row');
+    const current = Array.isArray(row.values[a.propertyId]) ? (row.values[a.propertyId] as string[]) : [];
+    const added = a.storageIds.filter((id, i) => !current.includes(id) && a.storageIds.indexOf(id) === i);
+    const batchId = a.batchId ?? crypto.randomUUID();
+    if (added.length) await updateFor(ctx, me, database, a.rowId, { [a.propertyId]: [...current, ...added] }, batchId);
+    return { batchId };
+  },
+});
 export const saveView = mutation({
   args: {
     databaseId: v.id('databases'),

@@ -468,6 +468,8 @@ export class ConvexReactClient {
                   : value.cursor,
               total: delta.total,
               groups: delta.groups,
+              groupsTotal: delta.groupsTotal,
+              groupsTruncated: delta.groupsTruncated,
               aggregates: delta.aggregates,
             };
             if (request.nested) {

@@ -18,6 +18,8 @@ import { ROW_HEIGHT, TREE_CONTROL_WIDTH, TREE_INDENT, layoutRows, type RowLayout
 import {
   automatic,
   displayValue,
+  groupId,
+  groupLabel,
   type DatabaseRow,
   type Property,
   type Values,
@@ -112,7 +114,7 @@ export function TableGrid({
     () =>
       config.groupBy
         ? nestedRows(inputRows, collapsedItems).filter(
-            (r) => r.contextOnly || !collapsed.has(JSON.stringify(r.values[config.groupBy!] ?? null)),
+            (r) => r.contextOnly || !collapsed.has(groupId(r.values[config.groupBy!])),
           )
         : nestedRows(inputRows, collapsedItems),
     [inputRows, config.groupBy, collapsed, collapsedItems],
@@ -492,7 +494,7 @@ function GroupChips({
   return (
     <div className="db-group-chips" role="group" aria-label={`Groups by ${group.name}`}>
       {metadata.groups.map((g) => {
-        const key = JSON.stringify(g.value);
+        const key = groupId(g.value);
         const tone =
           group.type === 'select' || group.type === 'status'
             ? optionTone(group.settings?.options?.find((o) => o.id === g.value)?.color)
@@ -514,12 +516,17 @@ function GroupChips({
           >
             <span aria-hidden>{collapsed.has(key) ? '▸' : '▾'}</span>
             <Badge tone={tone} variant="outline" dot={false} className="max-w-48 truncate">
-              {displayValue(g.value, group) || 'Empty'}
+              {groupLabel(g.value, group) || 'Empty'}
             </Badge>
             <span className="text-muted-foreground tabular-nums">{g.count}</span>
           </button>
         );
       })}
+      {metadata.groupsTruncated && (
+          <span className="text-xs text-muted-foreground">
+            +{(metadata.groupsTotal - metadata.groups.length).toLocaleString('en-IN')} more groups
+          </span>
+        )}
     </div>
   );
 }

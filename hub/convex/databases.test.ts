@@ -2,6 +2,9 @@ import { expect, test } from 'vitest';
 import { api } from './_generated/api';
 import { setup, signIn } from '../tests/setup';
 import { compileDatabaseView } from '../server/engine/databaseQuery';
+import postgres from 'postgres';
+import type { Id } from './_generated/dataModel';
+import { recordUpload } from '../server/engine/runtime';
 import { validateCell, validateProperties } from './lib/databaseValues';
 import { propertyTypes, automatic, type Property, type ViewResult } from '../shared/databases';
 
@@ -716,6 +719,35 @@ test('removing an option that many rows use clears every row, across pages', asy
   expect(page.rows.every((row) => row.values.status === null)).toBe(true);
 });
 
+test('group metadata stops at 200 groups and 200 characters, and small groupings are complete', async () => {
+  const { owner, databaseId } = await fixture();
+  // 210 distinct long values differ inside their first 200 characters, plus one popular value.
+  await owner.mutation(api.databases.rowsAdd, {
+    databaseId,
+    rows: [
+      ...Array.from({ length: 210 }, (_, i) => ({ title: `Long ${i}`, text: `${i}`.padEnd(1000, 'x') })),
+      ...Array.from({ length: 5 }, (_, i) => ({ title: `Popular ${i}`, text: 'popular' })),
+    ],
+  });
+  const page = await owner.query(api.databases.view, {
+    databaseId,
+    request: { groupBy: 'text', limit: 5, sorts: [{ propertyId: 'title', direction: 'asc' }] },
+  });
+  expect(page.groupsTruncated).toBe(true);
+  expect(page.groupsTotal).toBe(211);
+  expect(page.groups).toHaveLength(200);
+  expect(page.groups[0]).toEqual({ value: 'popular', count: 5 });
+  expect(page.groups.every((g) => (g.value as string).length <= 200)).toBe(true);
+  // Rows are still whole, with their full values, and the page keeps its limit.
+  expect(page.rows).toHaveLength(5);
+  expect(page.rows[0].values.text).toBe('0'.padEnd(1000, 'x'));
+  expect(page.total).toBe(215);
+
+  const statuses = await owner.query(api.databases.view, { databaseId, request: { groupBy: 'status' } });
+  expect(statuses.groupsTruncated).toBe(false);
+  expect(statuses.groupsTotal).toBe(statuses.groups.length);
+});
+
 test('automatic properties added after rows exist fill those rows, and a prefix change rewrites Unique ID', async () => {
   const t = setup();
   const owner = await signIn(t, 'Owner');
@@ -755,4 +787,57 @@ test('automatic properties added after rows exist fill those rows, and a prefix 
   await owner.mutation(api.databases.properties, { databaseId, properties: automatic('JOB-') });
   const renamed = await owner.query(api.databases.view, { databaseId, request: { sorts: sorted } });
   expect(renamed.rows.map((row) => row.values.uid)).toEqual(['JOB-1', 'JOB-2']);
+});
+
+test('concurrent file uploads to one row both survive, and a file from another row page is refused', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Owner');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
+  const databaseId = await owner.mutation(api.databases.create, {
+    workspaceId,
+    name: 'Files',
+    properties: [
+      { id: 'title', name: 'Name', type: 'title' },
+      { id: 'docs', name: 'Docs', type: 'files' },
+    ],
+  });
+  const { ids } = await owner.mutation(api.databases.rowsAdd, { databaseId, rows: [{ title: 'Row' }, { title: 'Other' }] });
+  const pageId = await owner.mutation(api.databases.ensurePage, { databaseId, rowId: ids[0] });
+  const otherPage = await owner.mutation(api.databases.ensurePage, { databaseId, rowId: ids[1] });
+  const memberId = (await owner.query(api.members.list, { workspaceId }))[0].member._id;
+  const sql = postgres(process.env.ATLAS_TEST_DATABASE_URL!, { onnotice: () => {} });
+  try {
+    const attach = async (name: string, docId: Id<'docs'>) => {
+      await sql`insert into ${sql(t.schema)}.files(id, content, content_type, size) values (${name}, ${Buffer.from('img')}, 'image/png', 3)`;
+      return t.run(async (ctx) => {
+        const storageId = (await recordUpload({ path: name, size: 3, sha256: 'test', contentType: 'image/png' })) as Id<'_storage'>;
+        await ctx.db.insert('docMedia', {
+          workspaceId,
+          docId,
+          storageId,
+          name,
+          size: 3,
+          contentType: 'image/png',
+          createdBy: memberId,
+        });
+        return storageId as string;
+      });
+    };
+    const first = await attach('append-a', pageId);
+    const second = await attach('append-b', pageId);
+    const elsewhere = await attach('append-c', otherPage);
+    const append = (storageIds: string[]) =>
+      owner.mutation(api.databases.appendFiles, { databaseId, rowId: ids[0], propertyId: 'docs', storageIds });
+    // Two sessions each add a file from a value they read before the other finished.
+    await Promise.all([append([first]), append([second])]);
+    const docs = async () => ((await owner.query(api.databases.row, { databaseId, rowId: ids[0] }))!.values.docs as string[]);
+    expect((await docs()).sort()).toEqual([first, second].sort());
+    // Adding a file that is already there keeps one copy.
+    await append([first]);
+    expect(await docs()).toHaveLength(2);
+    await expect(append([elsewhere])).rejects.toThrow('Attach files to this row page first');
+    expect(await docs()).toHaveLength(2);
+  } finally {
+    await sql.end();
+  }
 });
