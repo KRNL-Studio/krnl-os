@@ -3,6 +3,7 @@ import { Params, tsQuery, databaseSearchExpr } from './sql';
 import { validateConfig } from '../../convex/lib/databaseValues';
 import { fail } from '../../convex/lib/access';
 import {
+  instantMs,
   stableSerialize,
   resultType,
   dayFilterOps,
@@ -10,6 +11,15 @@ import {
   type Property,
   type ViewRequest,
 } from '../../shared/databases';
+
+/**
+ * The epoch milliseconds of a date or datetime text, computed the way shared instantMs does: an offset
+ * is honoured, and a date or floating datetime is UTC. Date sorts and comparisons use this number, so
+ * two spellings of one instant compare equal and the order is chronological.
+ */
+function instantSql(text: string) {
+  return `floor(extract(epoch from case when ${text} ~ '(Z|[+-][0-9]{2}:[0-9]{2})$' then (${text})::timestamptz else (${text})::timestamp at time zone 'UTC' end) * 1000)::double precision`;
+}
 
 /** The calendar day `days` after (or before, when negative) a YYYY-MM-DD day. */
 function addDays(day: string, days: number) {
@@ -104,6 +114,11 @@ export function compileDatabaseView(
       lt: '<',
       lte: '<=',
     };
+    if (prop.type === 'date' && ['equals', 'not_equals', 'gt', 'gte', 'lt', 'lte'].includes(leaf.op)) {
+      const start = leaf.value && typeof leaf.value === 'object' && !Array.isArray(leaf.value) ? leaf.value.start : leaf.value;
+      if (typeof start === 'string')
+        return `${instantSql(`(${e} #>> '{}')`)} ${ops[leaf.op]} ${p.add(instantMs(start))}::double precision`;
+    }
     const value =
       properties.find((v) => v.id === leaf.propertyId)?.type === 'date' &&
       leaf.value &&
@@ -148,7 +163,7 @@ export function compileDatabaseView(
   sorting = true;
   const sorts = (request.sorts ?? []).map((s) => {
     const property = properties.find((prop) => prop.id === s.propertyId)!;
-    const type = ['number', 'created_time', 'edited_time'].includes(property.type)
+    const type = ['number', 'created_time', 'edited_time', 'date'].includes(property.type)
       ? 'double precision'
       : property.type === 'checkbox'
         ? 'boolean'
@@ -156,13 +171,13 @@ export function compileDatabaseView(
           ? 'jsonb'
           : 'text';
     const e =
-      type === 'jsonb'
-        ? expression(s.propertyId)
-        : type === 'text'
-          ? property.type === 'date'
-            ? `(${path(s.propertyId)}->>'start') collate "C"`
-            : `(${path(s.propertyId)} #>> '{}') collate "C"`
-          : `(${path(s.propertyId)} #>> '{}')::${type}`;
+      property.type === 'date'
+        ? instantSql(`(${path(s.propertyId)}->>'start')`)
+        : type === 'jsonb'
+          ? expression(s.propertyId)
+          : type === 'text'
+            ? `(${path(s.propertyId)} #>> '{}') collate "C"`
+            : `(${path(s.propertyId)} #>> '{}')::${type}`;
     return { e, direction: s.direction, type };
   });
   if (request.nested)
@@ -201,11 +216,14 @@ export function compileDatabaseView(
         keys: unknown[];
       };
       if (cursor.fingerprint !== fingerprint || cursor.keys.length !== sorts.length) throw new Error();
-      const keys = cursor.keys.map((v, i) =>
-        sorts[i].type === 'jsonb'
+      const keys = cursor.keys.map((v, i) => {
+        // A cursor from before a sort's key type changed (dates were text) is refused, not sent to SQL.
+        if (v !== null && sorts[i].type === 'double precision' && typeof v !== 'number') throw new Error();
+        if (v !== null && sorts[i].type === 'text' && typeof v !== 'string') throw new Error();
+        return sorts[i].type === 'jsonb'
           ? `${p.add(v === null ? null : JSON.stringify(v))}::text::jsonb`
-          : `${p.add(v)}::${sorts[i].type}${sorts[i].type === 'text' ? ' collate "C"' : ''}`,
-      );
+          : `${p.add(v)}::${sorts[i].type}${sorts[i].type === 'text' ? ' collate "C"' : ''}`;
+      });
       after = `(${sorts
         .map((s, i) => {
           const equal = sorts.slice(0, i).map((prev, j) => `${prev.e} is not distinct from ${keys[j]}`);

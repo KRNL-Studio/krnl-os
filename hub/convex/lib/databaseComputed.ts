@@ -11,6 +11,7 @@ import type { MutationCtx, QueryCtx } from '../_generated/server';
 import { access, fail } from './access';
 import {
   computed,
+  instantMs,
   resultType,
   stableSerialize,
   type CellValue,
@@ -72,7 +73,7 @@ export function rollupValue(property: Property, values: CellValue[], count: numb
           : String(v),
     );
     if (!dates.length) return null;
-    dates.sort((a, b) => Date.parse(a) - Date.parse(b));
+    dates.sort((a, b) => instantMs(a) - instantMs(b));
     return { start: operation === 'earliest' ? dates[0] : dates[dates.length - 1] };
   }
   const numbers = present.filter((v): v is number => typeof v === 'number');

@@ -224,13 +224,23 @@ export function parseCell(text: string, property: Property): CellValue {
   return ['select', 'status'].includes(property.type) ? option(text) : text;
 }
 
+/**
+ * The epoch milliseconds a date value starts at, so dates compare by instant. A date (2026-10-10) is the
+ * start of that day in UTC, and a datetime without an offset is read as UTC too. The SQL sort key in
+ * server/engine/databaseQuery.ts computes the same number.
+ */
+export function instantMs(value: string): number {
+  if (/^\d{4}-\d{2}-\d{2}$/.test(value)) return Date.parse(`${value}T00:00:00Z`);
+  return Date.parse(/(Z|[+-]\d{2}:\d{2})$/.test(value) ? value : `${value}Z`);
+}
+
 export function rowKeys(row: DatabaseRow, request: ViewRequest): CellValue[] {
   if (request.nested && row.nestedKeys) return row.nestedKeys;
   const sorts = request.sorts ?? [];
   const values = sorts.length
     ? sorts.map((s) => {
         const v = row.values[s.propertyId];
-        return v && typeof v === 'object' && !Array.isArray(v) ? v.start : (v ?? null);
+        return v && typeof v === 'object' && !Array.isArray(v) ? instantMs(v.start) : (v ?? null);
       })
     : [row.order];
   return request.nested
