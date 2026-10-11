@@ -12,6 +12,7 @@ deployment was disabled for going over the free plan. This is how it runs now.
 | Live updates | Supabase Realtime in the same project, on private channels: `atlas_private.announce_private` sends the change notices, and the `atlas_listen` / `atlas_presence` policies on `realtime.messages` admit listeners with a pass from `/api/realtime-token` |
 | Sign-in | WorkOS AuthKit, **Production** environment of the team Convex created (now signed in with rohit2401a@gmail.com), client `client_01M37P9W1S4GXW1J31BNCCMJ36`. See [Sign-in](#sign-in) |
 | Secrets | Vault OS → **Atlas**: `ATLAS_DATABASE_URL`, `ATLAS_TOPIC_SECRET`, `CRON_SECRET`, `WORKOS_*`, `GOOGLE_OAUTH_CLIENT_*`, `GITHUB_OAUTH_CLIENT_*`, `ATLAS_KIT_SIGNING_KEY`; the first four are also set on Vercel (the kit signing key never is) |
+| Files | Cloudflare R2 bucket (`R2_BUCKET`), with metadata in Postgres. See [File storage](#file-storage-cloudflare-r2) |
 | The Convex export | `/mnt/rog-data/Media/atlas-migration/` on the ROG (with files: `convex-prod-export-files.zip`) |
 
 Session history was not carried over; it starts fresh. Everything else was imported with its
@@ -59,6 +60,69 @@ before it runs out, so someone removed from a workspace stops hearing it within 
 - The policies and `announce_private` are in `hub/supabase/atlas-provision.sql`. Without
   `ATLAS_REALTIME_JWT_SECRET` the endpoint returns no pass: browsers fall back to refreshing on
   focus, and agents poll.
+
+## File storage (Cloudflare R2)
+
+Uploaded files (chat attachments, board images, document media) live in an R2 bucket, and Postgres
+keeps their metadata. Without the R2 variables the bytes stay in Postgres (`files` table), which is
+what tests and local development use.
+
+Four variables, stored in Vault OS → Atlas and set on Vercel (Production, and Preview if wanted). Set
+all four or none: with only some set, the functions refuse to start and the error names the missing
+ones, rather than quietly falling back to Postgres.
+
+- `R2_BUCKET`: the bucket name.
+- `R2_ACCOUNT_ID`, or `R2_ENDPOINT` (`https://<account id>.r2.cloudflarestorage.com`).
+- `R2_ACCESS_KEY_ID` and `R2_SECRET_ACCESS_KEY`: an R2 API token with Object Read & Write on that
+  bucket only. The region is always `auto`.
+
+What changes once they are set:
+
+- New uploads go to R2. Files already in Postgres are still served from there until migrated.
+- Downloads still pass through Atlas, which checks the signed-in user's access before streaming the
+  object (with `Range` support). The bucket is not public and no presigned links are issued.
+- Upload links are single-use and bound to their target, owner and workspace. Each workspace has a
+  5 GB limit; an upload past it is refused with 413.
+- The sweep runs in the existing five-minute `/api/jobs` cron (`CRON_SECRET`). It removes uploads
+  not attached within 24 hours, and the bytes of files whose metadata was deleted.
+
+Runbook for switching over:
+
+1. Create the bucket and the API token. Store the four values in Vault OS (`vault add Atlas R2_BUCKET`,
+   and so on), then add them to Vercel.
+2. `npm run deploy` from `hub/`, as usual. From here on new uploads go to R2.
+3. Dry run, from `hub/`, with `ATLAS_DATABASE_URL` and the R2 variables loaded as in
+   [Deploy](#deploy):
+
+   ```sh
+   npm run files:migrate-to-r2 -- --dry-run
+   ```
+
+   It prints what it would copy and changes nothing.
+4. Copy:
+
+   ```sh
+   npm run files:migrate-to-r2
+   ```
+
+   Each file is copied, read back, and checked against its recorded size and SHA-256 before it is
+   marked as in R2. The run is idempotent and resumable: finished files are skipped, so an
+   interrupted run can simply be started again. Exit status 1 means some files were skipped; the log
+   names them. Fix the cause and run it again.
+5. Verify: `node scripts/smoke.mjs https://atlas.krnl.studio`, then open an older attachment and an
+   older board image. The copy summary should show no problems.
+6. Only when step 5 is clean, and after a fresh backup of the Supabase database:
+
+   ```sh
+   npm run files:migrate-to-r2 -- --purge-postgres
+   ```
+
+   This deletes a Postgres copy only when the R2 object is present with the same size and SHA-256,
+   which it reads back first. Any mismatch is kept and reported. Purging is the step that frees
+   Postgres space, and Atlas cannot undo it.
+
+Once any file has moved to R2, do not unset the variables to roll back: those files cannot be read
+without them. Fix forward instead. Both the R2 objects and the Postgres copies exist until the purge.
 
 ## Sign-in
 

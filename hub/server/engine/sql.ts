@@ -91,6 +91,26 @@ export function ddl(schema = 'atlas'): string {
   primary key (upload_id, chunk_index)
 );`,
     `alter table ${schema}.file_upload_chunks enable row level security;`,
+    // Upload links are single use: a nonce is claimed once (server/files.ts), and swept after the link expires.
+    `create table if not exists ${schema}.file_upload_nonces (
+  nonce text primary key,
+  created_at timestamptz not null default now()
+);`,
+    `create index if not exists file_upload_nonces_by_time on ${schema}.file_upload_nonces (created_at);`,
+    `alter table ${schema}.file_upload_nonces enable row level security;`,
+    // Bytes written to R2 that metadata may not describe (see server/blobs.ts noteBlob).
+    `create table if not exists ${schema}.file_blobs (
+  object_key text primary key,
+  file_id text not null,
+  action text not null check (action in ('upload', 'delete')),
+  workspace_id text,
+  created_at timestamptz not null default now()
+);`,
+    `create index if not exists file_blobs_by_action_time on ${schema}.file_blobs (action, created_at);`,
+    `alter table ${schema}.file_blobs enable row level security;`,
+    // Storage metadata by path (downloads, migration, sweep) and by workspace (the quota).
+    `create index if not exists storage_by_path on ${DOCS} ((doc->>'path')) where tbl = '_storage';`,
+    `create index if not exists storage_by_workspace on ${DOCS} ((doc->>'workspaceId')) where tbl = '_storage';`,
   ];
   for (const t of allTables()) {
     for (const i of t.indexes) {

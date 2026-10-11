@@ -24,21 +24,26 @@ import { newId, tableNumberOf } from './ids';
 import { indexFields, tableByNumber, tableFor, type TableInfo } from './registry';
 import { after, compare, orderBy, Params, tsQuery, tsvExpr, upTo, type Order, type Row } from './sql';
 import { validate } from './validate';
+import { storedFileOf, type StoredFile, type StoreName } from '../blobs';
 import { compileDatabaseView } from './databaseQuery';
 import { compareKeys, rowKeys, type DatabaseRow, type Property, type ViewRequest, type ViewResult } from '../../shared/databases';
 
 export type Identity = { tokenIdentifier: string; subject: string; issuer: string; [k: string]: unknown };
 type Module = Record<string, any>;
 type ModuleLoader = (path: string) => Promise<Module>;
-type Tx = TransactionSql<Record<string, never>> | Sql<Record<string, never>>;
+export type Tx = TransactionSql<Record<string, never>> | Sql<Record<string, never>>;
 
-/** Whose upload this is and which board it may be put on. Recorded with the file. */
-export type UploadGrant = { target: string; owner: string };
+/** Whose upload this is, which workspace and board it may be put on. Recorded with the file. */
+export type UploadGrant = { target: string; owner: string; workspace: string };
 
+/** The file operations that touch bytes. Implemented in server/files.ts over server/blobs.ts. */
 export type Storage = {
-  uploadUrl(grant?: UploadGrant): Promise<string>;
+  uploadUrl(grant: UploadGrant): Promise<string>;
   publicUrl(path: string, storageId?: string, context?: StorageContext): string;
-  remove(path: string): Promise<void>;
+  /** Inside the caller's transaction: the bytes go when the metadata row does. */
+  remove(db: Tx, file: StoredFile): Promise<void>;
+  /** Inside the caller's transaction: copy the bytes to a new object in `workspaceId`. */
+  copy(db: Tx, file: StoredFile, workspaceId: string): Promise<{ path: string; store: StoreName; key: string }>;
 };
 
 /** The verified caller follows file links so access can be checked again at download time. */
@@ -106,7 +111,6 @@ type Exec = {
   nextStream: number;
   writes: Map<string, Set<string>>;
   jobs: string[];
-  storageRemovals: string[];
   paginated: number;
 };
 
@@ -134,7 +138,7 @@ export function databaseProfiler(prefix: string): (phase: string) => void {
 }
 
 function exec(root: Root, kind: Exec['kind'], component: string, tx: Tx | null, gate: Gate = { open: true, parent: null }): Exec {
-  return { gate, root, kind, component, tx, streams: new Map(), nextStream: 1, writes: new Map(), jobs: [], storageRemovals: [], paginated: 0 };
+  return { gate, root, kind, component, tx, streams: new Map(), nextStream: 1, writes: new Map(), jobs: [], paginated: 0 };
 }
 
 /** The connection to use for this function: its transaction while that is still open. */
@@ -977,7 +981,6 @@ async function mutate(root: Root, component: string, handler: (ctx: any, args: a
       });
       for (const [s, ts] of e.writes) for (const t of ts) addTo(parent.writes, s, t);
       parent.jobs.push(...e.jobs);
-      parent.storageRemovals.push(...e.storageRemovals);
       return v;
     }).finally(() => {
       gate.open = false;
@@ -1004,7 +1007,6 @@ async function mutate(root: Root, component: string, handler: (ctx: any, args: a
       if (done) {
         for (const [s, ts] of done.writes) for (const t of ts) addTo(root.writes, s, t);
         for (const job of done.jobs) root.background.push(runJob(job));
-        for (const p of done.storageRemovals) root.background.push(cfg().storage?.remove(p) ?? Promise.resolve());
       }
       return value;
     } catch (err) {
@@ -1234,11 +1236,9 @@ async function asyncSyscall(op: string, json: string): Promise<string> {
       const p = pathFromAddress(e, a);
       return out(`function://${p.component};${p.udfPath}`);
     }
-    case '1.0/storageGenerateUploadUrl': {
-      const s = cfg().storage;
-      if (!s) throw new Error('File storage is not configured');
-      return out(await s.uploadUrl());
-    }
+    case '1.0/storageGenerateUploadUrl':
+      // An upload link must name its owner, target and workspace (mintUploadUrl). Nothing calls this bare form.
+      throw new Error('Upload links need an owner, a target and a workspace');
     case '1.0/storageGetUrl': {
       const row = await readRow(e, a.storageId);
       const s = cfg().storage;
@@ -1257,14 +1257,14 @@ async function asyncSyscall(op: string, json: string): Promise<string> {
     case '1.0/storageDelete': {
       const row = await readRow(e, a.storageId);
       if (!row || row.tbl !== '_storage') return out({});
-      const path = String((row.doc as any).path);
-      if (e.tx && e.kind === 'mutation') {
-        await dbOf(e).unsafe(`delete from ${D()} where id = $1`, [a.storageId]);
-        e.storageRemovals.push(path);
-      } else {
-        await cfg().sql.unsafe(`delete from ${D()} where id = $1`, [a.storageId]);
-        await cfg().storage?.remove(path);
-      }
+      const file = storedFileOf({ ...(row.doc as Record<string, any>) });
+      const remove = async (db: Tx) => {
+        await db.unsafe(`delete from ${D()} where id = $1`, [a.storageId]);
+        await cfg().storage?.remove(db, file);
+      };
+      // The metadata and the bytes' removal commit together, whether or not a transaction is open.
+      if (e.tx) await remove(dbOf(e));
+      else await cfg().sql.begin((tx) => remove(tx));
       return out({});
     }
     case '1.0/getFunctionMetadata':
@@ -1309,8 +1309,21 @@ export async function mintUploadUrl(grant: UploadGrant): Promise<string> {
   return s.uploadUrl(grant);
 }
 
-/** Insert a `_storage` row for an uploaded file (used by the upload endpoint). */
-export async function recordUpload(meta: { path: string; size: number; sha256: string; contentType: string | null; grant?: UploadGrant }): Promise<string> {
+/** The metadata of one stored file, as `_storage` documents hold it. */
+export type UploadRecord = {
+  path: string;
+  store: StoreName;
+  key: string;
+  workspaceId: string;
+  owner: string;
+  size: number;
+  sha256: string;
+  contentType: string | null;
+  grant?: UploadGrant;
+};
+
+/** Insert a `_storage` row for stored bytes (used by the upload endpoint and copies). */
+export async function recordUpload(meta: UploadRecord): Promise<string> {
   const active = als.getStore();
   const db = active?.kind === 'mutation' ? dbOf(active) : cfg().sql;
   const t = tableFor('', '_storage');
@@ -1319,16 +1332,16 @@ export async function recordUpload(meta: { path: string; size: number; sha256: s
   return id;
 }
 
-/** Copy a private attachment after the app has authorized its owning document. */
-export async function copyStoredFile(storageId: string): Promise<string> {
+/** Copy a stored file's bytes for a new owner in `target`'s workspace (template attachments). */
+export async function copyStoredFile(storageId: string, target: { workspaceId: string; owner: string }): Promise<string> {
   const e = current();
   const row = await readRow(e, storageId);
   if (!row || row.tbl !== '_storage') throw new Error('No such template attachment');
-  const meta = row.doc as { path: string; size: number; sha256: string; contentType: string | null };
-  const path = randomUUID();
-  const copied = await dbOf(e).unsafe(`insert into ${cfg().schema ?? 'atlas'}.files(id, content, content_type, size) select $2, content, content_type, size from ${cfg().schema ?? 'atlas'}.files where id = $1 returning id`, [meta.path, path]);
-  if (!copied.length) throw new Error('No such template attachment');
-  return recordUpload({ ...meta, path });
+  const source = storedFileOf({ ...(row.doc as Record<string, any>) });
+  const s = cfg().storage;
+  if (!s) throw new Error('File storage is not configured');
+  const copied = await s.copy(dbOf(e), source, target.workspaceId);
+  return recordUpload({ ...copied, workspaceId: target.workspaceId, owner: target.owner, size: source.size, sha256: source.sha256, contentType: source.contentType });
 }
 
 /** Commit upload bytes, storage metadata and its ACL association in one mutation. */

@@ -20,6 +20,7 @@ import {
   type Root,
 } from './engine/runtime';
 import { ddl } from './engine/sql';
+import { fileStorage } from './files';
 import { appModules, moduleLoaders } from './modules';
 
 const URL_ = process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres';
@@ -44,6 +45,7 @@ export function pgTest(): Harness {
       modules: moduleLoaders(),
       topicSecret: 'test-secret',
       schema,
+      storage: fileStorage(db, schema, 'test-secret'),
       notify: async (_tx, topic, tables) => {
         notices.push({ topic, tables });
       },

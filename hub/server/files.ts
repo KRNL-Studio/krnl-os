@@ -1,15 +1,19 @@
-// Private file storage and resumable attachment transport on Atlas's own Postgres.
+// Private file storage and resumable attachment transport. Metadata is on `_storage` documents in
+// Postgres; the bytes go to R2 (server/blobs.ts). Every download still runs through the app's
+// authorization: a link is only a signed pointer, and the bytes are streamed by this server.
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
-import type { Sql } from 'postgres';
 import type { Id } from '../convex/_generated/dataModel';
 import { attachmentName, attachFile, uploadTarget } from '../convex/filesAccess';
-import { newRoot, recordUpload, runQuery, runStorageMutation, type Storage, type StorageContext, type UploadGrant } from './engine/runtime';
+import { newRoot, recordUpload, runQuery, runStorageMutation, type Storage, type StorageContext, type Tx, type UploadGrant } from './engine/runtime';
+import { base64OfHex, createBlobs, hexOfBase64, noteBlob, reserveQuota, storedFileOf, type Blobs, type Db, type Source, type StoredFile } from './blobs';
 
 const SMALL_MAX_BYTES = 4 * 1024 * 1024;
 export const ATTACHMENT_CHUNK_BYTES = 1024 * 1024;
 export const ATTACHMENT_MAX_BYTES = 100 * 1024 * 1024;
 const UPLOAD_TTL_MS = 60 * 60_000;
 export const DOWNLOAD_TTL_MS = 5 * 60_000;
+/** Bytes no metadata row claims after this long are swept, as are their objects. */
+export const ORPHAN_AFTER_MS = 24 * 60 * 60_000;
 /* Links expire at the end of a 5-minute window rather than 5 minutes from now, so one
    reader gets the same URL for a file within the window and the browser can cache it. */
 export const LINK_WINDOW_MS = 5 * 60_000;
@@ -37,15 +41,23 @@ function callerRoot(context: StorageContext) {
   const root = newRoot(context.identity); root.credential = context.credential; return root;
 }
 
-export function fileStorage(sql: Sql<Record<string, never>>, schema: string, secret: string): Storage {
+/** Errors the file routes answer with a status: `FileError` here, `ConvexError` codes from the engine and blobs. */
+class FileError extends Error { constructor(message: string, readonly status: number) { super(message); } }
+const CODE_STATUS: Record<string, number> = { not_found: 404, bad_request: 400, quota_exceeded: 413, unavailable: 503 };
+
+/** What an upload capability's signature covers. A grant covers its nonce, target, owner and workspace too. */
+function uploadPayload(exp: string, nonce: string, grant: UploadGrant): string {
+  return [exp, nonce, grant.target, grant.owner, grant.workspace].join('|');
+}
+
+export function fileStorage(sql: Db, schema: string, secret: string, blobs: Blobs = createBlobs(sql, schema, null)): Storage {
   return {
-    async uploadUrl(grant?: UploadGrant) {
+    async uploadUrl(grant: UploadGrant) {
+      // Bound to its target, owner and workspace; claimed once (see handleUpload).
       const exp = String(Date.now() + UPLOAD_TTL_MS);
-      if (!grant) return `${publicOrigin()}/api/storage/upload?exp=${exp}&sig=${sign(secret, 'upload', exp)}`;
-      // Bound to its target and owner, and good for one upload (see handleUpload).
       const nonce = randomBytes(24).toString('base64url');
       const sig = sign(secret, 'upload', uploadPayload(exp, nonce, grant));
-      const query = new URLSearchParams({ exp, nonce, target: grant.target, owner: grant.owner, sig });
+      const query = new URLSearchParams({ exp, nonce, target: grant.target, owner: grant.owner, workspace: grant.workspace, sig });
       return `${publicOrigin()}/api/storage/upload?${query.toString()}`;
     },
     publicUrl(path, storageId, context) {
@@ -54,12 +66,29 @@ export function fileStorage(sql: Sql<Record<string, never>>, schema: string, sec
       const payload = Buffer.from(JSON.stringify({ v: 1, path, storageId: storageId ?? '', exp: linkExpiry(), ...minimalContext(context) })).toString('base64url');
       return `${publicOrigin()}/api/storage/${encodeURIComponent(path)}?storageId=${encodeURIComponent(storageId ?? '')}&token=${payload}.${sign(secret, 'download', payload)}`;
     },
-    async remove(path) { await sql.unsafe(`delete from ${schema}.files where id = $1`, [path]); },
+    async remove(db, file) {
+      await dropBytes(db, schema, file);
+    },
+    async copy(db, file, workspaceId) {
+      await reserveQuota(db, schema, workspaceId, file.size, blobs.quotaBytes);
+      const target = blobs.driver(blobs.write);
+      const fileId = randomUUID(); const key = target.key(fileId, workspaceId);
+      const info = { size: file.size, sha256: hexOfBase64(file.sha256), contentType: file.contentType ?? 'application/octet-stream' };
+      if (target.store === 'r2') await noteBlob(sql, schema, 'upload', key, fileId, workspaceId);
+      if (target.store === file.store) await target.copy(db, file.key, key, info);
+      else await target.put(db, key, await blobs.driver(file.store).open(file.key, file.size, { start: 0, end: file.size - 1 }), info);
+      return { path: fileId, store: target.store, key };
+    },
   };
 }
 export const filesStorage = fileStorage;
 
-class FileError extends Error { constructor(message: string, readonly status: number) { super(message); } }
+/** Remove a file's bytes in the caller's transaction. R2 objects go via a `delete` note the sweep carries out. */
+async function dropBytes(db: Tx, schema: string, file: StoredFile): Promise<void> {
+  if (file.store === 'postgres') await db.unsafe(`delete from ${schema}.files where id = $1`, [file.key]);
+  else await noteBlob(db, schema, 'delete', file.key, file.path, file.workspaceId);
+}
+
 async function boundedBody(req: Request, limit: number): Promise<Buffer> {
   const declared = req.headers.get('content-length');
   if (declared && (!/^\d+$/.test(declared) || Number(declared) > limit)) throw new FileError('Request body too large', 413);
@@ -76,35 +105,56 @@ async function boundedBody(req: Request, limit: number): Promise<Buffer> {
   return Buffer.concat(chunks, bytes);
 }
 
-/** What an upload capability's signature covers. A grant covers its nonce, target and owner too. */
-function uploadPayload(exp: string, nonce: string | null, grant: { target: string; owner: string } | null): string {
-  return nonce === null ? exp : [exp, nonce, grant?.target ?? '', grant?.owner ?? ''].join('|');
+/**
+ * Write a new file's bytes and metadata inside `tx`. The bytes' intent is recorded first (see
+ * noteBlob), so a rollback leaves nothing the sweep cannot find.
+ */
+async function storeNew(tx: Tx, sql: Db, schema: string, blobs: Blobs, f: { workspaceId: string; owner: string; size: number; sha256: string; contentType: string; uploadId?: string; grant?: UploadGrant }, source: Source): Promise<string> {
+  await reserveQuota(tx, schema, f.workspaceId, f.size, blobs.quotaBytes, f.uploadId);
+  const driver = blobs.driver(blobs.write);
+  const fileId = randomUUID(); const key = driver.key(fileId, f.workspaceId);
+  if (driver.store === 'r2') await noteBlob(sql, schema, 'upload', key, fileId, f.workspaceId);
+  await driver.put(tx, key, source, { size: f.size, sha256: f.sha256, contentType: f.contentType });
+  return recordUpload({
+    path: fileId, store: driver.store, key, workspaceId: f.workspaceId, owner: f.owner,
+    size: f.size, sha256: base64OfHex(f.sha256), contentType: f.contentType, ...(f.grant ? { grant: f.grant } : {}),
+  });
 }
 
-export async function handleUpload(_sql: Sql<Record<string, never>>, schema: string, secret: string, req: Request): Promise<Response> {
+export async function handleUpload(sql: Db, schema: string, secret: string, req: Request, blobs: Blobs = createBlobs(sql, schema, null)): Promise<Response> {
   const url = new URL(req.url); const exp = url.searchParams.get('exp') ?? ''; const sig = url.searchParams.get('sig') ?? '';
-  const nonce = url.searchParams.get('nonce');
-  const grant = nonce === null ? null : { target: url.searchParams.get('target') ?? '', owner: url.searchParams.get('owner') ?? '' };
-  const grantOk = grant === null || (/^[A-Za-z0-9_-]{20,64}$/.test(nonce!) && /^[A-Za-z0-9_-]{1,80}$/.test(grant.target) && /^[A-Za-z0-9_-]{1,80}$/.test(grant.owner));
+  const nonce = url.searchParams.get('nonce') ?? '';
+  const grant = { target: url.searchParams.get('target') ?? '', owner: url.searchParams.get('owner') ?? '', workspace: url.searchParams.get('workspace') ?? '' };
+  const grantOk = /^[A-Za-z0-9_-]{20,64}$/.test(nonce) && [grant.target, grant.owner, grant.workspace].every((v) => /^[A-Za-z0-9_-]{1,80}$/.test(v));
   if (!/^\d+$/.test(exp) || !grantOk || !constantEqual(sig, sign(secret, 'upload', uploadPayload(exp, nonce, grant))) || Number(exp) <= Date.now() || Number(exp) > Date.now() + UPLOAD_TTL_MS) return json({ error: 'Upload link expired' }, 403);
   try {
     const body = await boundedBody(req, SMALL_MAX_BYTES);
-    const id = randomUUID(); const contentType = validContentType(req.headers.get('content-type') ?? 'application/octet-stream');
-    const sha256 = createHash('sha256').update(body).digest('base64');
-    const storageId = await runStorageMutation(newRoot(null), async (_ctx, tx) => {
-      // Single use: the nonce's marker row can be inserted once. A second upload with the same link finds it.
-      if (grant) {
-        const first = await tx.unsafe(`insert into ${schema}.files (id, content, content_type, size) values ($1, ''::bytea, 'grant', 0) on conflict (id) do nothing returning id`, [`grant:${nonce}`]);
-        if (!first.length) throw new FileError('This upload link has already been used', 403);
-      }
-      await tx.unsafe(`insert into ${schema}.files (id, content, content_type, size) values ($1,$2,$3,$4)`, [id, body, contentType, body.length]);
-      return recordUpload({ path: id, size: body.length, sha256, contentType, ...(grant ? { grant } : {}) });
-    });
+    const contentType = validContentType(req.headers.get('content-type') ?? 'application/octet-stream');
+    // Single use. The nonce is claimed before any bytes are written and stays claimed, even if the write fails.
+    const claimed = await sql.unsafe(`insert into ${schema}.file_upload_nonces (nonce) values ($1) on conflict do nothing returning nonce`, [nonce]);
+    if (!claimed.length) throw new FileError('This upload link has already been used', 403);
+    const storageId = await runStorageMutation(newRoot(null), (_ctx, tx) => storeNew(tx, sql, schema, blobs, {
+      workspaceId: grant.workspace, owner: grant.owner, size: body.length, sha256: digest(body), contentType, grant,
+    }, body));
     return json({ storageId });
   } catch (e) { return fileError(e); }
 }
 
-export async function serveFile(sql: Sql<Record<string, never>>, schema: string, path: string, req?: Request, secret?: string): Promise<Response> {
+/** Parse one `bytes=` range. Null means serve the whole file; 'unsatisfiable' is a 416. */
+export function byteRange(header: string | null, size: number): { start: number; end: number } | 'unsatisfiable' | null {
+  const m = header ? /^bytes=(\d*)-(\d*)$/.exec(header.trim()) : null;
+  if (!m || (m[1] === '' && m[2] === '')) return null;
+  if (size === 0) return 'unsatisfiable';
+  if (m[1] === '') {
+    const n = Number(m[2]); if (n === 0) return 'unsatisfiable';
+    return { start: Math.max(0, size - n), end: size - 1 };
+  }
+  const start = Number(m[1]); const last = m[2] === '' ? size - 1 : Math.min(Number(m[2]), size - 1);
+  if (start >= size || (m[2] !== '' && Number(m[2]) < start)) return 'unsatisfiable';
+  return { start, end: last };
+}
+
+export async function serveFile(sql: Db, schema: string, path: string, req?: Request, secret?: string, blobs: Blobs = createBlobs(sql, schema, null)): Promise<Response> {
   try {
     if (!req || !secret) throw new FileError('A private download link is required', 403);
     const url = new URL(req.url); const token = url.searchParams.get('token') ?? '';
@@ -115,31 +165,37 @@ export async function serveFile(sql: Sql<Record<string, never>>, schema: string,
     if (signed.v !== 1 || signed.path !== path || signed.storageId !== url.searchParams.get('storageId') || !Number.isSafeInteger(signed.exp) || signed.exp <= Date.now() || signed.exp > Date.now() + DOWNLOAD_TTL_MS + LINK_WINDOW_MS) throw new FileError('Download link expired', 403);
     const metadata = await runQuery(callerRoot(minimalContext(signed)), { component: '', udfPath: 'filesAccess:authorize' }, { storageId: signed.storageId, ...(signed.credential ? { credential: signed.credential } : {}) });
     if (!metadata) throw new FileError('No access to that file', 403);
-    const rows = await sql.unsafe(`select f.size, f.content_type from ${schema}.files f join ${schema}.documents d on d.tbl = '_storage' and d.id = $2 and d.doc->>'path' = f.id where f.id = $1`, [path, signed.storageId]) as unknown as { size: number; content_type: string }[];
+    const rows = await sql.unsafe(`select doc from ${schema}.documents where tbl = '_storage' and id = $1 and doc->>'path' = $2`, [signed.storageId, path]) as unknown as { doc: Record<string, any> }[];
     if (!rows.length) return json({ error: 'Not found' }, 404);
-    const file = rows[0]; let offset = 0;
-    const body = new ReadableStream<Uint8Array>({
-      async pull(controller) {
-        if (offset >= file.size) { controller.close(); return; }
-        try {
-          const chunks = await sql.unsafe(`select substring(content from $2 for $3) as content from ${schema}.files where id = $1`, [path, offset + 1, ATTACHMENT_CHUNK_BYTES]) as unknown as { content: Buffer }[];
-          if (!chunks[0]?.content.length) throw new Error('File removed during download');
-          offset += chunks[0].content.length; controller.enqueue(new Uint8Array(chunks[0].content));
-        } catch (e) { controller.error(e); }
-      },
-    });
-    const inline = /^image\/(png|jpeg|gif|webp)$/.test(file.content_type);
+    const file = storedFileOf(rows[0].doc);
+    const size = file.size;
+    const range = byteRange(req.headers.get('range'), size);
+    if (range === 'unsatisfiable') return new Response(null, { status: 416, headers: { ...privateHeaders, 'content-range': `bytes */${size}` } });
+    const window = range ?? { start: 0, end: size - 1 };
+    const body = await blobs.driver(file.store).open(file.key, size, window);
+    const inline = /^image\/(png|jpeg|gif|webp)$/.test(String(metadata.contentType));
     const name = attachmentName(String(metadata.name)).replace(/["\\]/g, '_').replace(/[^\x20-\x7e]/g, '_');
     // A stored file never changes; this link may be reused (by this browser only) until it expires.
     const cacheFor = Math.max(0, Math.floor((signed.exp - Date.now()) / 1000));
-    return new Response(body, { headers: { ...privateHeaders, 'cache-control': `private, max-age=${cacheFor}`, 'content-type': file.content_type, 'content-length': String(file.size), 'content-disposition': `${inline ? 'inline' : 'attachment'}; filename="${name}"; filename*=UTF-8''${encodeURIComponent(metadata.name)}` } });
+    return new Response(body, {
+      status: range ? 206 : 200,
+      headers: {
+        ...privateHeaders,
+        'cache-control': `private, max-age=${cacheFor}`,
+        'accept-ranges': 'bytes',
+        'content-type': String(metadata.contentType),
+        'content-length': String(window.end - window.start + 1),
+        ...(range ? { 'content-range': `bytes ${window.start}-${window.end}/${size}` } : {}),
+        'content-disposition': `${inline ? 'inline' : 'attachment'}; filename="${name}"; filename*=UTF-8''${encodeURIComponent(String(metadata.name))}`,
+      },
+    });
   } catch (e) { return fileError(e); }
 }
 
 function fileError(e: unknown): Response {
   if (e instanceof FileError) return json({ error: e.message }, e.status);
   const data = (e as { data?: { code?: string; message?: string } })?.data;
-  if (data?.code) return json({ error: data.message ?? 'Attachment request denied', code: data.code }, data.code === 'not_found' ? 404 : data.code === 'bad_request' ? 400 : 403);
+  if (data?.code) return json({ error: data.message ?? 'Attachment request denied', code: data.code }, CODE_STATUS[data.code] ?? 403);
   // Never log requests, bearer tokens or upload capabilities.
   return json({ error: 'Attachment request failed' }, 500);
 }
@@ -150,13 +206,76 @@ function validContentType(value: string): string {
 
 type Upload = { id: string; key_hash: string; owner_hash: string; doc_id: string; member_id: string; workspace_id: string; name: string; content_type: string; size: number; sha256: string; next_index: number; received_bytes: number; storage_id: string | null; expires_at: Date };
 export type AttachmentDeps = {
-  sql: Sql<Record<string, never>>; schema: string; secret: string;
+  sql: Db; schema: string; secret: string;
   /** Verified WorkOS identity or device/run/OAuth credential. Never client-picked IDs. */
   authenticate: (req: Request) => Promise<StorageContext | null>;
+  blobs?: Blobs;
 };
 
-export async function cleanupExpiredUploads(sql: Sql<Record<string, never>>, schema: string): Promise<void> {
+export async function cleanupExpiredUploads(sql: Db, schema: string): Promise<void> {
   await sql.unsafe(`delete from ${schema}.file_uploads where id in (select id from ${schema}.file_uploads where expires_at <= now() order by expires_at limit 100)`);
+}
+
+/** The chunks of an unfinished upload, one at a time, so a whole file never has to sit in memory. */
+async function* chunksOf(tx: Tx, schema: string, uploadId: string, count: number): AsyncGenerator<Uint8Array> {
+  for (let i = 0; i < count; i++) {
+    const rows = await tx.unsafe(`select content from ${schema}.file_upload_chunks where upload_id = $1 and chunk_index = $2`, [uploadId, i]) as unknown as { content: Buffer }[];
+    if (!rows[0]) throw new FileError('Upload is incomplete', 409);
+    yield rows[0].content;
+  }
+}
+
+/**
+ * The sweep: deletes unclaimed metadata older than a day (and its bytes), the bytes of deletions
+ * recorded in `file_blobs`, uploads that never got their metadata, and expired upload links.
+ * Each step handles a small batch, so a run stays well inside the cron's time limit.
+ */
+export async function sweepFiles(sql: Db, schema: string, blobs: Blobs, batch = 50): Promise<{ released: number; objectsRemoved: number; intentsCleared: number }> {
+  const cutoff = Date.now() - ORPHAN_AFTER_MS;
+  const unclaimed = `not exists (select 1 from ${schema}.documents m where m.tbl = 'docMedia' and m.doc->'storageId' = to_jsonb(d.id))
+    and not exists (select 1 from ${schema}.documents m where m.tbl = 'boardMedia' and m.doc->'storageId' = to_jsonb(d.id))`;
+  let released = 0; let objectsRemoved = 0; let intentsCleared = 0;
+
+  // 1. Metadata nothing claims (no attachment, no board image) and older than a day.
+  const stale = await sql.unsafe(`select d.id, d.doc from ${schema}.documents d where d.tbl = '_storage' and d.creation_time < $1 and ${unclaimed} order by d.creation_time limit $2`, [cutoff, batch]) as unknown as { id: string; doc: Record<string, any> }[];
+  for (const row of stale) {
+    try {
+      const done = await sql.begin('isolation level serializable', async (tx) => {
+        // Checked again inside the transaction: an attachment may have claimed it since the scan.
+        const still = await tx.unsafe(`select d.id from ${schema}.documents d where d.id = $1 and d.tbl = '_storage' and ${unclaimed}`, [row.id]);
+        if (!still.length) return false;
+        await tx.unsafe(`delete from ${schema}.documents where id = $1`, [row.id]);
+        await dropBytes(tx, schema, storedFileOf(row.doc));
+        return true;
+      });
+      if (done) released++;
+    } catch (e) { console.error('file sweep: could not release a file', e); }
+  }
+
+  // 2. Object removals committed with their metadata deletion.
+  const deletes = await sql.unsafe(`select object_key, file_id from ${schema}.file_blobs where action = 'delete' order by created_at limit $1`, [batch]) as unknown as { object_key: string; file_id: string }[];
+  for (const d of deletes) {
+    try {
+      await blobs.driver('r2').remove(d.object_key);
+      await sql.unsafe(`delete from ${schema}.file_blobs where object_key = $1`, [d.object_key]);
+      objectsRemoved++;
+    } catch (e) { console.error('file sweep: could not remove an object', e); }
+  }
+
+  // 3. Uploads whose metadata never committed: remove their object, or clear the note if metadata exists.
+  const uploads = await sql.unsafe(`select object_key, file_id from ${schema}.file_blobs where action = 'upload' and created_at < $1 order by created_at limit $2`, [new Date(cutoff), batch]) as unknown as { object_key: string; file_id: string }[];
+  for (const u of uploads) {
+    try {
+      const committed = await sql.unsafe(`select 1 from ${schema}.documents where tbl = '_storage' and doc->>'path' = $1`, [u.file_id]);
+      if (!committed.length) { await blobs.driver('r2').remove(u.object_key); objectsRemoved++; }
+      await sql.unsafe(`delete from ${schema}.file_blobs where object_key = $1`, [u.object_key]);
+      intentsCleared++;
+    } catch (e) { console.error('file sweep: could not clear an upload', e); }
+  }
+
+  // 4. Upload links expire after an hour; their nonces are only needed for that long.
+  await sql.unsafe(`delete from ${schema}.file_upload_nonces where created_at < now() - interval '2 hours'`);
+  return { released, objectsRemoved, intentsCleared };
 }
 
 export async function handleAttachment(req: Request, deps: AttachmentDeps): Promise<Response | null> {
@@ -167,6 +286,7 @@ export async function handleAttachment(req: Request, deps: AttachmentDeps): Prom
     if (!context || (!context.identity && !context.credential)) throw new FileError('Authentication required', 401);
     const trusted = minimalContext(context); const ownerHash = digest(JSON.stringify(trusted));
     const { sql, schema } = deps;
+    const blobs = deps.blobs ?? createBlobs(sql, schema, null);
     if (path === '/api/attachments/start' && req.method === 'POST') {
       // Chunk and finish requests skip this; the cron also clears expired sessions.
       await cleanupExpiredUploads(sql, schema);
@@ -182,6 +302,8 @@ export async function handleAttachment(req: Request, deps: AttachmentDeps): Prom
         await tx.unsafe('select pg_advisory_xact_lock(hashtext($1))', [ownerHash]);
         const count = await tx.unsafe(`select count(*)::int as count from ${schema}.file_uploads where owner_hash=$1 and storage_id is null and expires_at > now()`, [ownerHash]) as unknown as { count: number }[];
         if (count[0].count >= 8) throw new FileError('Too many unfinished uploads', 429);
+        // Reserve the workspace quota now, so a session that cannot fit is refused before any bytes are sent.
+        await reserveQuota(tx, schema, target.workspaceId, Number(a.size), blobs.quotaBytes);
         await tx.unsafe(`insert into ${schema}.file_uploads(id,key_hash,owner_hash,doc_id,member_id,workspace_id,name,content_type,size,sha256,expires_at) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`, [id, digest(key), ownerHash, a.docId as string, target.memberId, target.workspaceId, name, type, a.size as number, hash, new Date(Date.now() + UPLOAD_TTL_MS)]);
       });
       return json({ uploadId: id, uploadKey: key, chunkBytes: ATTACHMENT_CHUNK_BYTES });
@@ -216,17 +338,13 @@ export async function handleAttachment(req: Request, deps: AttachmentDeps): Prom
       }
       if (session.storage_id) return attachFile(ctx, me, { docId: doc._id, storageId: session.storage_id as Id<'_storage'>, name: session.name });
       if (session.received_bytes !== session.size) throw new FileError('Upload is incomplete', 409);
-      // Hash one chunk at a time: the whole-file buffer never enters Node memory.
+      // Verify the digest one chunk at a time before any bytes are written anywhere.
       const hash = createHash('sha256');
-      for (let i = 0; i < session.next_index; i++) {
-        const chunks = await tx.unsafe(`select content from ${schema}.file_upload_chunks where upload_id=$1 and chunk_index=$2`, [id, i]) as unknown as { content: Buffer }[];
-        if (!chunks[0]) throw new FileError('Upload is incomplete', 409);
-        hash.update(chunks[0].content);
-      }
+      for await (const part of chunksOf(tx, schema, id, session.next_index)) hash.update(part);
       const hashHex = hash.digest('hex'); if (!constantEqual(hashHex, session.sha256)) throw new FileError('Upload checksum does not match', 422);
-      const filePath = randomUUID();
-      await tx.unsafe(`insert into ${schema}.files(id,content,content_type,size) select $2, coalesce(string_agg(content, ''::bytea order by chunk_index), ''::bytea), $3, $4 from ${schema}.file_upload_chunks where upload_id=$1`, [id, filePath, session.content_type, session.size]);
-      const storageId = await recordUpload({ path: filePath, size: session.size, contentType: session.content_type, sha256: Buffer.from(hashHex, 'hex').toString('base64') });
+      const storageId = await storeNew(tx, sql, schema, blobs, {
+        workspaceId: session.workspace_id, owner: me._id, size: session.size, sha256: hashHex, contentType: session.content_type, uploadId: id,
+      }, chunksOf(tx, schema, id, session.next_index));
       const attachment = await attachFile(ctx, me, { docId: doc._id, storageId: storageId as Id<'_storage'>, name: session.name });
       await tx.unsafe(`update ${schema}.file_uploads set storage_id=$2 where id=$1`, [id, storageId]);
       await tx.unsafe(`delete from ${schema}.file_upload_chunks where upload_id=$1`, [id]);

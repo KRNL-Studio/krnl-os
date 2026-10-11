@@ -81,7 +81,7 @@ test('the agent API routes run unchanged', async () => {
 test('legacy files upload through a signed URL and stay private until associated', async () => {
   const { fileStorage } = await import('./files');
   const sql = postgres(DB, { max: 1 });
-  const url = await fileStorage(sql, SCHEMA, 'handler-test-secret').uploadUrl();
+  const url = await fileStorage(sql, SCHEMA, 'handler-test-secret').uploadUrl({ target: 'legacy', owner: 'legacy-owner', workspace: 'legacy-workspace' });
   const path = new URL(url);
   const up = await handle(
     new Request(`https://atlas.test${path.pathname}${path.search}`, {
