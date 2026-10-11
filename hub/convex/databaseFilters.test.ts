@@ -127,4 +127,5 @@ test('invalid choice and relative conditions are refused', async () => {
   await expect(refused({ propertyId: 'due', op: 'within_next', value: '7' as unknown as number })).rejects.toThrow();
   await expect(refused({ propertyId: 'due', op: 'within_next', value: 1.5 })).rejects.toThrow();
   await expect(owner.query(api.databases.view, { databaseId, request: { today: '11/10/2026' } })).rejects.toThrow();
+  await expect(owner.query(api.databases.view, { databaseId, request: { today: '2026-99-99' } })).rejects.toThrow('Invalid day');
 });

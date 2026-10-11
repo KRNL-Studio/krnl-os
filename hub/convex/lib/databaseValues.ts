@@ -251,7 +251,7 @@ export function validateConfig(properties: Property[], config: ViewConfig & { to
     }
   }
   if (config.filters) filter(config.filters);
-  if (config.today !== undefined && (typeof config.today !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(config.today)))
+  if (config.today !== undefined && (typeof config.today !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(config.today) || !validDate(config.today)))
     fail('bad_request', 'Invalid day');
   if (config.sorts && (!Array.isArray(config.sorts) || config.sorts.length > 10))
     fail('bad_request', 'Use at most 10 sorts');
