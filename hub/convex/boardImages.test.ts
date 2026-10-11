@@ -20,7 +20,8 @@ async function world() {
   /** A stored upload, granted to `boardId` as the upload link would grant it: the board's editor. */
   const upload = async (bytes: string, contentType: string, boardId: string) => {
     const board = await t.run((ctx) => ctx.db.get('boards', boardId as any));
-    return recordUpload({ path: `test-${Math.random().toString(36).slice(2)}`, size: bytes.length, sha256: createHash('sha256').update(bytes).digest('base64'), contentType, grant: { target: boardId, owner: board!.createdBy } });
+    const path = `test-${Math.random().toString(36).slice(2)}`;
+    return recordUpload({ path, store: 'postgres', key: path, workspaceId: board!.workspaceId, owner: board!.createdBy, size: bytes.length, sha256: createHash('sha256').update(bytes).digest('base64'), contentType, grant: { target: boardId, owner: board!.createdBy, workspace: board!.workspaceId } });
   };
   return { t, owner, agent, read, upload };
 }
@@ -122,7 +123,7 @@ test('an upload granted to one board, or to another member, cannot be placed on 
   const { t, agent, upload } = await world();
   const board = await agent('board_create', { name: 'Mine', cards: [{ title: 'A' }] });
   const other = await agent('board_create', { name: 'Other', cards: [{ title: 'B' }] });
-  const ungranted = await recordUpload({ path: 'ungranted', size: 3, sha256: createHash('sha256').update('abc').digest('base64'), contentType: 'image/png' });
+  const ungranted = await recordUpload({ path: 'ungranted', store: 'postgres', key: 'ungranted', workspaceId: 'unused', owner: 'unused', size: 3, sha256: createHash('sha256').update('abc').digest('base64'), contentType: 'image/png' });
   await expect(agent('board_image', { id: board.id, storageId: ungranted })).rejects.toThrow(/not made for this board/);
   const forOther = await upload('fresh-bytes', 'image/png', other.id);
   await expect(agent('board_image', { id: board.id, storageId: forOther })).rejects.toThrow(/not made for this board/);

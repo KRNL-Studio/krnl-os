@@ -1325,7 +1325,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   /** A signed link to upload one image (4 MB at most) for a board this agent can edit. */
   async board_upload_url(ctx, me, a) {
     const b = await boardFor(ctx, me, a, 'edit');
-    return { id: b._id, url: await mintUploadUrl({ target: b._id, owner: me._id }) };
+    return { id: b._id, url: await mintUploadUrl({ target: b._id, owner: me._id, workspace: me.workspaceId }) };
   },
 
   /** Put an uploaded image on a board as a new card, with an optional caption. `after` draws an

@@ -437,6 +437,10 @@ test('exports include owned attachment metadata and canonicalize only recognized
   const page = await create('Attachment page');
   const storageId = await recordUpload({
     path: 'transport-attachment',
+    store: 'postgres',
+    key: 'transport-attachment',
+    workspaceId,
+    owner: 'unused-owner',
     size: 3,
     contentType: 'image/png',
     sha256: 'abc',

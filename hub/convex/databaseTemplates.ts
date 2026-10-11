@@ -101,7 +101,7 @@ async function copyBody(ctx: MutationCtx, me: Doc<'members'>, source: Id<'docs'>
     .take(501);
   if (files.length > 500) fail('bad_request', 'Too many template attachments');
   for (const file of files) {
-    const storageId = (await copyStoredFile(file.storageId)) as Id<'_storage'>;
+    const storageId = (await copyStoredFile(file.storageId, { workspaceId: me.workspaceId, owner: me._id })) as Id<'_storage'>;
     await ctx.db.insert('docMedia', {
       docId: target,
       workspaceId: me.workspaceId,

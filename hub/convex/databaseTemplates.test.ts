@@ -120,6 +120,10 @@ test('template attachments are privately copied and survive template removal', a
     await t.run(async (ctx) => {
       const storageId = (await recordUpload({
         path: 'template-image',
+        store: 'postgres',
+        key: 'template-image',
+        workspaceId,
+        owner: memberId,
         size: 3,
         sha256: 'test',
         contentType: 'image/png',

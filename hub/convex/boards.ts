@@ -250,7 +250,7 @@ export const uploadUrl = mutation({
   returns: v.string(),
   handler: async (ctx, { boardId }) => {
     const { me } = await editable(ctx, boardId);
-    return await mintUploadUrl({ target: boardId, owner: me._id });
+    return await mintUploadUrl({ target: boardId, owner: me._id, workspace: me.workspaceId });
   },
 });
 
@@ -268,8 +268,8 @@ export const addMedia = mutation({
       await ctx.storage.delete(storageId);
       fail('bad_request', 'That is not an image');
     }
-    const grant = (meta as { grant?: { target: string; owner: string } }).grant;
-    if (!grant || grant.target !== boardId || grant.owner !== me._id) fail('forbidden', 'This upload was not made for this board');
+    const grant = (meta as { grant?: { target: string; owner: string; workspace: string } }).grant;
+    if (!grant || grant.target !== boardId || grant.owner !== me._id || grant.workspace !== me.workspaceId) fail('forbidden', 'This upload was not made for this board');
     const existing = await ctx.db.query('boardMedia').withIndex('by_boardId_and_name', (q) => q.eq('boardId', boardId).eq('name', name)).unique();
     if (existing && existing.storageId !== storageId) await ctx.storage.delete(storageId);
     else if (!existing && !boardClaim) await ctx.db.insert('boardMedia', { boardId, name, storageId });

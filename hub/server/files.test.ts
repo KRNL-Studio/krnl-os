@@ -95,7 +95,8 @@ test('private binary round-trip works across small chunks and finalization is id
   expect(maxAge).toBeLessThanOrEqual(600);
   expect(response.headers.get('content-disposition')).toContain('attachment');
   expect(response.headers.get('x-content-type-options')).toBe('nosniff');
-  expect(Buffer.from(await response.arrayBuffer())).toEqual(bytes);
+  // Buffer.equals: vitest's deep equality walks each byte of a 5 MB buffer and takes tens of seconds.
+  expect(Buffer.from(await response.arrayBuffer()).equals(bytes)).toBe(true);
   const rows = await sql.unsafe(`select count(*)::int as count from ${schema}.file_upload_chunks`);
   expect(rows[0].count).toBe(0);
 }, 60_000);
@@ -197,7 +198,7 @@ test('permissions are checked again at finish and unauthenticated upload start i
 });
 
 test('unattached legacy uploads stay private and attachment names cannot inject headers', async () => {
-  const uploadUrl = await fileStorage(sql, schema, secret).uploadUrl();
+  const uploadUrl = await fileStorage(sql, schema, secret).uploadUrl({ target: 'legacy', owner: String(ownerId), workspace: String(ws) });
   const result = await handleUpload(sql, schema, secret, new Request(uploadUrl, { method: 'POST', body: 'small' })); expect(result.status).toBe(200);
   const { storageId } = await result.json() as { storageId: Id<'_storage'> };
   const raw = await sql.unsafe(`select doc->>'path' as path from ${schema}.documents where id=$1`, [storageId]);
@@ -212,7 +213,7 @@ test('unattached legacy uploads stay private and attachment names cannot inject 
 test('board media URLs follow current board permissions and idempotent reuse retains original bytes', async () => {
   const boardId = await edit(owner, ctx => ctx.db.insert('boards', { workspaceId: ws, projectId, folderId, name: 'Board', theme: 'paper', board: '{}', snapshotAt: 0, createdBy: ownerId, updatedBy: ownerId, updatedAt: Date.now(), archived: false }));
   // The link the board's editor is given: bound to this board and to that editor, for one upload.
-  const url = await fileStorage(sql, schema, secret).uploadUrl({ target: boardId, owner: viewerId });
+  const url = await fileStorage(sql, schema, secret).uploadUrl({ target: boardId, owner: viewerId, workspace: ws });
   const up = await handleUpload(sql, schema, secret, new Request(url, { method: 'POST', headers: { 'content-type': 'image/png' }, body: new Uint8Array([1,2,3]) }));
   const { storageId } = await up.json() as { storageId: Id<'_storage'> };
   const name = 'a'.repeat(40) + '.png';
@@ -228,7 +229,7 @@ test('a board upload link works once, and only for the board and member it was m
   const boardId = await edit(owner, ctx => ctx.db.insert('boards', { workspaceId: ws, projectId, folderId, name: 'Link board', theme: 'paper', board: '{}', snapshotAt: 0, createdBy: ownerId, updatedBy: ownerId, updatedAt: Date.now(), archived: false }));
   const otherId = await edit(owner, ctx => ctx.db.insert('boards', { workspaceId: ws, projectId, folderId, name: 'Other board', theme: 'paper', board: '{}', snapshotAt: 0, createdBy: ownerId, updatedBy: ownerId, updatedAt: Date.now(), archived: false }));
   const post = (u: string) => handleUpload(sql, schema, secret, new Request(u, { method: 'POST', headers: { 'content-type': 'image/png' }, body: new Uint8Array([9]) }));
-  const link = await fileStorage(sql, schema, secret).uploadUrl({ target: boardId, owner: viewerId });
+  const link = await fileStorage(sql, schema, secret).uploadUrl({ target: boardId, owner: viewerId, workspace: ws });
 
   // Retargeting the link to another board invalidates its signature.
   const retargeted = new URL(link); retargeted.searchParams.set('target', String(otherId));
@@ -247,7 +248,7 @@ test('a board upload link works once, and only for the board and member it was m
 test('storage metadata and bytes roll back with a failed attachment association', async () => {
   await expect(edit(owner, async (_ctx, tx) => {
     await tx.unsafe(`insert into ${schema}.files(id,content,content_type,size) values('rollback',$1,'application/pdf',1)`, [Buffer.from([1])]);
-    await recordUpload({ path: 'rollback', contentType: 'application/pdf', size: 1, sha256: 'unused' });
+    await recordUpload({ path: 'rollback', store: 'postgres', key: 'rollback', workspaceId: ws, owner: ownerId, contentType: 'application/pdf', size: 1, sha256: 'unused' });
     throw new Error('ACL refused');
   })).rejects.toThrow('ACL refused');
   expect((await sql.unsafe(`select count(*)::int as count from ${schema}.files`))[0].count).toBe(0);

@@ -12,7 +12,8 @@ import { createHash } from 'node:crypto';
 import { identify } from './auth';
 import { realtimePass } from './realtime';
 import { agentTopicAccess, authorizedDepsOf, configure, newRoot, topicAccess, type TopicAccess, runAction, runDueJobs, runHttp, runMutation, runQuery, writesOf, type Root } from './engine/runtime';
-import { cleanupExpiredUploads, fileStorage, handleAttachment, handleUpload, serveFile } from './files';
+import { cleanupExpiredUploads, fileStorage, handleAttachment, handleUpload, serveFile, sweepFiles } from './files';
+import { blobsFromEnv, type Blobs } from './blobs';
 import { handleMcp, type McpTool } from './mcp';
 import { clientAddress } from './clientAddress';
 import { configuredMcpOrigin, mcpResource } from './mcpConfig';
@@ -24,6 +25,8 @@ import { appModules, moduleLoaders } from './modules';
 const SCHEMA = process.env.ATLAS_SCHEMA ?? 'atlas';
 if (!/^[a-z_][a-z0-9_]{0,62}$/.test(SCHEMA)) throw new Error(`Invalid ATLAS_SCHEMA: ${SCHEMA}`);
 let sql: postgres.Sql<Record<string, never>> | null = null;
+// Where file bytes go: R2 when its variables are set, Postgres otherwise (see server/blobs.ts).
+let blobs: Blobs | null = null;
 
 function boot() {
   if (sql) return sql;
@@ -31,12 +34,13 @@ function boot() {
   const secret = process.env.ATLAS_TOPIC_SECRET;
   if (!url || !secret) throw new Error('ATLAS_DATABASE_URL and ATLAS_TOPIC_SECRET must be set');
   sql = postgres(url, { prepare: false, max: 4, idle_timeout: 20, connect_timeout: 10, onnotice: () => {} });
+  blobs = blobsFromEnv(process.env, sql, SCHEMA);
   configure({
     sql,
     modules: moduleLoaders(),
     topicSecret: secret,
     schema: SCHEMA,
-    storage: fileStorage(sql, SCHEMA, secret),
+    storage: fileStorage(sql, SCHEMA, secret, blobs),
     // A plain local Postgres has no Realtime: changes are simply not announced.
     ...(process.env.ATLAS_REALTIME === 'off' ? { notify: async () => {} } : {}),
   });
@@ -145,6 +149,7 @@ export async function handle(req: Request, opts: HandlerOptions = {}): Promise<R
   url.searchParams.delete('__path');
   req = new Request(url, req);
   const db = boot();
+  const files = blobs!;
   // Per-client limits (pairing, OAuth) are keyed by this, never by the global bucket alone.
   const client = { ip: clientAddress(req, opts.remoteAddress) };
   const later: Promise<unknown>[] = [];
@@ -208,7 +213,7 @@ export async function handle(req: Request, opts: HandlerOptions = {}): Promise<R
       if (remote) return remote;
     }
     const attachment = await handleAttachment(req, {
-      sql: db, schema: SCHEMA, secret: process.env.ATLAS_TOPIC_SECRET!,
+      sql: db, schema: SCHEMA, secret: process.env.ATLAS_TOPIC_SECRET!, blobs: files,
       authenticate: async (request) => {
         const token = /^Bearer\s+(\S+)$/i.exec(request.headers.get('authorization') ?? '')?.[1];
         if (!token) return null;
@@ -251,13 +256,14 @@ export async function handle(req: Request, opts: HandlerOptions = {}): Promise<R
       );
       return json({ results });
     }
-    if (path === '/api/storage/upload' && req.method === 'POST') return await handleUpload(db, SCHEMA, process.env.ATLAS_TOPIC_SECRET!, req);
-    if (path.startsWith('/api/storage/') && req.method === 'GET') return await serveFile(db, SCHEMA, decodeURIComponent(path.slice('/api/storage/'.length)), req, process.env.ATLAS_TOPIC_SECRET ?? '');
+    if (path === '/api/storage/upload' && req.method === 'POST') return await handleUpload(db, SCHEMA, process.env.ATLAS_TOPIC_SECRET!, req, files);
+    if (path.startsWith('/api/storage/') && req.method === 'GET') return await serveFile(db, SCHEMA, decodeURIComponent(path.slice('/api/storage/'.length)), req, process.env.ATLAS_TOPIC_SECRET ?? '', files);
     if (path === '/api/jobs') {
       const want = process.env.CRON_SECRET;
       if (!want || req.headers.get('authorization') !== `Bearer ${want}`) return json({ error: 'forbidden' }, 403);
-      // Upload housekeeping never holds back the scheduled functions.
+      // Upload and file housekeeping never holds back the scheduled functions.
       await cleanupExpiredUploads(db, SCHEMA).catch((error) => console.error('upload cleanup failed', error));
+      await sweepFiles(db, SCHEMA, files).catch((error) => console.error('file sweep failed', error));
       return json({ ran: await runDueJobs() });
     }
     if (path === '/api/health') return json({ ok: true });
