@@ -82,7 +82,7 @@ test('shared history batches validate every varying cell and preserve workspace 
   expect(stored[1]).toMatchObject(changes[499]);
   for (const scope of [`ws:${workspaceId}`, `id:${databaseId}`, ...ids.map((id) => `id:${id}`)])
     expect(
-      t.notices.some((notice) => notice.topic === topicFor(scope) && notice.tables.includes('databaseChanges')),
+      t.notices.some((notice) => notice.topic === topicFor(scope, `w${workspaceId}`) && notice.tables.includes('databaseChanges')),
     ).toBe(true);
   const invalid = [...changes];
   invalid[499] = { ...changes[499], by: ids[0] as any };

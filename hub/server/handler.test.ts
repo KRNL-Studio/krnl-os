@@ -2,7 +2,7 @@
 // Runs against its own schema in the local test database, named per run, so parallel runs (and the
 // other suites) never see it reset under them.
 import postgres from 'postgres';
-import { createHash } from 'node:crypto';
+import { createHash, createHmac } from 'node:crypto';
 import { afterAll, beforeAll, expect, test } from 'vitest';
 import { ddl } from './engine/sql';
 
@@ -358,3 +358,61 @@ test('public forms stream through the rewritten handler; agent HTTP and MCP shar
     else process.env.ATLAS_DEV_AS = previous;
   }
 }, 60_000);
+
+test('Realtime passes name only the caller’s workspaces, for people and for agent keys', async () => {
+  const previous = { as: process.env.ATLAS_DEV_AS, secret: process.env.ATLAS_REALTIME_JWT_SECRET };
+  process.env.ATLAS_DEV_AS = 'test|realtime-pass-owner';
+  process.env.ATLAS_REALTIME_JWT_SECRET = 'realtime-test-secret';
+  const passFor = (authorization?: string) =>
+    handle(new Request('https://atlas.test/api/realtime-token', { method: 'POST', headers: authorization ? { authorization } : {} }));
+  const claimsOf = (token: string) => {
+    const [header, payload, signature] = token.split('.');
+    expect(createHmac('sha256', 'realtime-test-secret').update(`${header}.${payload}`).digest('base64url')).toBe(signature);
+    return JSON.parse(Buffer.from(payload, 'base64url').toString()) as Record<string, any>;
+  };
+  try {
+    expect((await passFor()).status).toBe(401);
+    expect((await passFor('Bearer atlas_not_a_key')).status).toBe(401);
+
+    await signedRpc('mutation', 'users:ensure', { name: 'Realtime owner' });
+    const workspaceId = await signedRpc<string>('mutation', 'workspaces:create', { name: 'Realtime workspace' });
+    const person = (await (await passFor('Bearer dev')).json()) as { pass: { token: string; expiresAt: number } };
+    const claims = claimsOf(person.pass.token);
+    // The anon role: the project's other apps grant `authenticated` more than Atlas should.
+    expect(claims).toMatchObject({ role: 'anon', atlas: '1' });
+    expect(typeof claims.atlas_user).toBe('string');
+    expect(claims.atlas_workspaces).toEqual({ [workspaceId]: true });
+    expect(claims.exp - claims.iat).toBe(600);
+
+    const { key } = await signedRpc<{ key: string }>('mutation', 'keys:create', { workspaceId, label: 'Realtime agent' });
+    const agent = (await (await passFor(`Bearer ${key}`)).json()) as { pass: { token: string } };
+    const agentClaims = claimsOf(agent.pass.token);
+    expect(agentClaims.atlas_user).toBeUndefined();
+    expect(agentClaims.atlas_workspaces).toEqual({ [workspaceId]: true });
+
+    // The agent kit's live queries sign in with the key in their arguments, and are told the
+    // topics in that workspace, so a queued run wakes the runner.
+    const checkin = await handle(
+      new Request('https://atlas.test/api/agent', {
+        method: 'POST',
+        headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ agent: 'realtime@test', action: 'checkin', args: { doing: 'listening' } }),
+      }),
+    );
+    expect(checkin.status).toBe(200);
+    const res = await rpc([{ kind: 'query', path: 'agentLive:runnerWatch', args: { token: key, agent: 'realtime@test', device: 'test' } }]);
+    const { results } = (await res.json()) as { results: { status: string; deps?: { topic: string }[] }[] };
+    expect(results[0].status).toBe('success');
+    expect(results[0].deps?.length).toBeGreaterThan(0);
+    for (const d of results[0].deps ?? []) expect(d.topic).toMatch(new RegExp(`^atlas-(g|w${workspaceId})-`));
+    // The same query without a valid key is told nothing.
+    const stranger = await rpc([{ kind: 'query', path: 'agentLive:runnerWatch', args: { token: 'atlas_wrong', agent: 'realtime@test', device: 'test' } }]);
+    const strangerResults = ((await stranger.json()) as { results: { deps?: unknown[] }[] }).results;
+    expect(strangerResults[0].deps ?? []).toEqual([]);
+  } finally {
+    if (previous.as === undefined) delete process.env.ATLAS_DEV_AS;
+    else process.env.ATLAS_DEV_AS = previous.as;
+    if (previous.secret === undefined) delete process.env.ATLAS_REALTIME_JWT_SECRET;
+    else process.env.ATLAS_REALTIME_JWT_SECRET = previous.secret;
+  }
+});

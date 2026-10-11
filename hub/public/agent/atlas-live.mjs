@@ -47,6 +47,27 @@ export async function live(cfg, log = () => {}) {
     log('this Atlas has no live updates; polling instead');
     return null;
   }
+  // Channels are private: Realtime admits this device only with a pass from Atlas, which names
+  // the key's workspace and lasts ten minutes. It is renewed before it runs out.
+  let pass = null;
+  const freshPass = async () => {
+    if (pass && pass.expiresAt - Date.now() > 120_000) return pass.token;
+    const res = await fetch(`${apiBase(cfg)}/api/realtime-token`, {
+      method: 'POST',
+      headers: { authorization: `Bearer ${cfg.key}` },
+      signal: AbortSignal.timeout(15_000),
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    pass = (await res.json()).pass;
+    if (!pass?.token) throw new Error('no pass');
+    return pass.token;
+  };
+  try {
+    await freshPass();
+  } catch (e) {
+    log(`could not get a live-updates pass (${e.message}); polling instead`);
+    return null;
+  }
 
   const watches = new Set();
   const topics = new Map(); // topic -> number of watches on it
@@ -58,14 +79,33 @@ export async function live(cfg, log = () => {}) {
 
   const send = (msg) => ws?.readyState === 1 && ws.send(JSON.stringify({ ...msg, ref: String(++ref) }));
   const join = (topic) =>
-    send({ topic: `realtime:${topic}`, event: 'phx_join', join_ref: String(ref + 1), payload: { config: { broadcast: { self: false }, presence: { key: '' }, private: false } } });
+    send({
+      topic: `realtime:${topic}`,
+      event: 'phx_join',
+      join_ref: String(ref + 1),
+      payload: { config: { broadcast: { self: false }, presence: { key: '' }, private: true }, access_token: pass?.token },
+    });
+  // A renewed pass goes to every channel, as Supabase's own client does.
+  const renew = async () => {
+    const before = pass?.token;
+    try {
+      const token = await freshPass();
+      if (token !== before) for (const t of topics.keys()) send({ topic: `realtime:${t}`, event: 'access_token', payload: { access_token: token } });
+    } catch {
+      // Keep the current pass; the next heartbeat tries again.
+    }
+  };
 
   function connect() {
     ws = new WebSocket(`${rt.url.replace(/^http/, 'ws')}/realtime/v1/websocket?apikey=${encodeURIComponent(rt.key)}&vsn=1.0.0`);
-    ws.onopen = () => {
+    ws.onopen = async () => {
       backoff = 1000;
+      await renew();
       for (const t of topics.keys()) join(t);
-      heartbeat = setInterval(() => send({ topic: 'phoenix', event: 'heartbeat', payload: {} }), 25_000);
+      heartbeat = setInterval(() => {
+        send({ topic: 'phoenix', event: 'heartbeat', payload: {} });
+        void renew();
+      }, 25_000);
       // Anything may have happened while disconnected.
       for (const w of watches) w.refresh();
     };

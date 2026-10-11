@@ -9,7 +9,7 @@ deployment was disabled for going over the free plan. This is how it runs now.
 | --- | --- |
 | Site and API | Vercel project `atlas` (team `rohit-krnl`), deployed from `hub/` by the CLI; functions in `bom1` (Mumbai) |
 | Database | Supabase project **KRNL OS** (Mumbai, `jrlkifrwgcabqyfnwwvf`), schema `atlas`, role `atlas_app` (owns `atlas`, nothing else) |
-| Live updates | Supabase Realtime in the same project; `atlas_private.announce` sends the change notices |
+| Live updates | Supabase Realtime in the same project, on private channels: `atlas_private.announce_private` sends the change notices, and the `atlas_listen` / `atlas_presence` policies on `realtime.messages` admit listeners with a pass from `/api/realtime-token` |
 | Sign-in | WorkOS AuthKit, **Production** environment of the team Convex created (now signed in with rohit2401a@gmail.com), client `client_01M37P9W1S4GXW1J31BNCCMJ36`. See [Sign-in](#sign-in) |
 | Secrets | Vault OS → **Atlas**: `ATLAS_DATABASE_URL`, `ATLAS_TOPIC_SECRET`, `CRON_SECRET`, `WORKOS_*`, `GOOGLE_OAUTH_CLIENT_*`, `GITHUB_OAUTH_CLIENT_*`, `ATLAS_KIT_SIGNING_KEY`; the first four are also set on Vercel (the kit signing key never is) |
 | The Convex export | `/mnt/rog-data/Media/atlas-migration/` on the ROG (with files: `convex-prod-export-files.zip`) |
@@ -38,9 +38,27 @@ without a fresh signature, and devices would refuse it until the next signed dep
 
 Production and Preview: `ATLAS_DATABASE_URL`, `ATLAS_TOPIC_SECRET`, `CRON_SECRET`,
 `WORKOS_CLIENT_ID`, `VITE_WORKOS_CLIENT_ID`, `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`,
-`VITE_SUPABASE_URL`, `VITE_SUPABASE_PUBLISHABLE_KEY`. Production also has
+`VITE_SUPABASE_URL`, `VITE_SUPABASE_PUBLISHABLE_KEY`, `ATLAS_REALTIME_JWT_SECRET`. Production also has
 `ATLAS_PUBLIC_URL=https://atlas.krnl.studio`. A cron calls `/api/jobs` every five minutes to run any
 scheduled function that is due.
+
+## Live updates (Realtime)
+
+Changes are announced on private channels named `atlas-<home>-<hmac>` (`server/engine/runtime.ts`
+`topicFor`): `g` everyone signed in, `u<user>` one user, `w<workspace>` a workspace's members,
+`p<workspace>` its presence room. Browsers and the agent kit fetch a ten-minute pass from
+`POST /api/realtime-token` (a person's sign-in token, or a device's agent key) and renew it
+before it runs out, so someone removed from a workspace stops hearing it within ten minutes.
+
+- The pass is an HS256 JWT signed with the project's **legacy JWT secret**
+  (`ATLAS_REALTIME_JWT_SECRET`, from Project Settings → JWT Keys → Legacy JWT Secret). The legacy
+  secret is a "previously used" key and is still trusted. **Do not revoke it** without first
+  importing an Atlas signing key and switching `server/realtime.ts` to it: live updates would stop.
+- The pass has the `anon` role, not `authenticated`: other apps in KRNL OS grant `authenticated`
+  access to their tables, and `anon` is what the public key already gives anyone.
+- The policies and `announce_private` are in `hub/supabase/atlas-provision.sql`. Without
+  `ATLAS_REALTIME_JWT_SECRET` the endpoint returns no pass: browsers fall back to refreshing on
+  focus, and agents poll.
 
 ## Sign-in
 

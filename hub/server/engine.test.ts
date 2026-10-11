@@ -41,9 +41,9 @@ test('a query reports the topics it read; a write announces on them, and only th
   await t.withIdentity(OWNER).query(api.users.me, {}); // make sure this harness is the active engine
   const root = newRoot(OWNER);
   await runQuery(root, pathOf(api.messages.list), { channelId: general, paginationOpts: { numItems: 10, cursor: null } });
-  const deps = depsOf(root);
-  const wsTopic = topicFor(`ws:${ws}`);
-  const channelTopic = topicFor(`id:${general}`);
+  const deps = await depsOf(root);
+  const wsTopic = topicFor(`ws:${ws}`, `w${ws}`);
+  const channelTopic = topicFor(`id:${general}`, `w${ws}`);
   // The channel's messages are read on the channel's own topic; its membership on the workspace's.
   expect(deps.find((d) => d.topic === channelTopic)?.tables).toContain('messages');
   expect(deps.find((d) => d.topic === wsTopic)?.tables ?? []).not.toContain('messages');
@@ -51,15 +51,15 @@ test('a query reports the topics it read; a write announces on them, and only th
   await t.withIdentity(OWNER).mutation(api.messages.send, { channelId: general, body: 'hello' });
   expect(t.notices.find((n) => n.topic === channelTopic)?.tables).toContain('messages');
   expect(t.notices.find((n) => n.topic === wsTopic)?.tables).toContain('messages');
-  expect(t.notices.find((n) => n.topic === topicFor('global'))?.tables).toContain('messages');
+  expect(t.notices.find((n) => n.topic === topicFor('global', 'g'))?.tables).toContain('messages');
   // Nothing is announced for another workspace.
-  expect(t.notices.some((n) => n.topic === topicFor('ws:someone-else'))).toBe(false);
+  expect(t.notices.some((n) => n.topic === topicFor('ws:someone-else', 'wsomeone-else'))).toBe(false);
   // A post in another channel leaves this channel's readers alone.
   const other = await t.withIdentity(OWNER).mutation(api.channels.create, { workspaceId: ws, name: 'design' });
   t.notices.length = 0;
   await t.withIdentity(OWNER).mutation(api.messages.send, { channelId: other, body: 'elsewhere' });
   expect(t.notices.some((n) => n.topic === channelTopic && n.tables.includes('messages'))).toBe(false);
-  expect(t.notices.find((n) => n.topic === topicFor(`id:${other}`))?.tables).toContain('messages');
+  expect(t.notices.find((n) => n.topic === topicFor(`id:${other}`, `w${ws}`))?.tables).toContain('messages');
 });
 
 test('topics are handed out only to members of the workspace they belong to', async () => {
@@ -67,8 +67,8 @@ test('topics are handed out only to members of the workspace they belong to', as
   const docId = await owner.mutation(api.docs.create, { workspaceId: ws, title: 'Private plan' });
   await signIn(t, 'Outsider');
   const OUTSIDER = { tokenIdentifier: 'test|Outsider', subject: 'Outsider', issuer: 'test' };
-  const wsTopic = topicFor(`ws:${ws}`);
-  const channelTopic = topicFor(`id:${general}`);
+  const wsTopic = topicFor(`ws:${ws}`, `w${ws}`);
+  const channelTopic = topicFor(`id:${general}`, `w${ws}`);
 
   const asOwner = newRoot(OWNER);
   await runQuery(asOwner, pathOf(api.docs.get), { docId });
@@ -81,7 +81,7 @@ test('topics are handed out only to members of the workspace they belong to', as
   const asOutsider = newRoot(OUTSIDER);
   expect(await runQuery(asOutsider, pathOf(api.docs.get), { docId })).toBeNull();
   await runQuery(asOutsider, pathOf(api.messages.list), { channelId: general, paginationOpts: { numItems: 5, cursor: null } }).catch(() => null);
-  expect(depsOf(asOutsider).map((d) => d.topic)).toContain(wsTopic);
+  expect((await depsOf(asOutsider)).map((d) => d.topic)).toContain(wsTopic);
   const outsiderTopics = (await authorizedDepsOf(asOutsider)).map((d) => d.topic);
   expect(outsiderTopics).not.toContain(wsTopic);
   expect(outsiderTopics).not.toContain(channelTopic);

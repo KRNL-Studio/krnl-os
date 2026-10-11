@@ -33,7 +33,7 @@ export default function usePresence(_api: unknown, roomId: string, userId: strin
     if (!rt || !room?.topic) return;
     const topic = room.topic;
     const mine = ++generation.current;
-    const channel = rt.channel(topic, { config: { broadcast: { self: false }, private: false } });
+    const channel = rt.channel(topic, { config: { broadcast: { self: false }, private: true } });
     const mark = (id: string, tab: string, at: number) =>
       setHeard((h) => {
         if (mine !== generation.current) return h;
