@@ -9,10 +9,10 @@ const sql = postgres(url, { prepare: false, max: 1, onnotice: () => {} });
 await sql.unsafe(ddl('atlas'));
 const [{ n }] = await sql.unsafe(`select count(*)::int as n from pg_indexes where schemaname = 'atlas'`);
 console.log(`atlas schema ready: ${n} indexes`);
-// Change notices go through atlas_private.announce (supabase/atlas-provision.sql).
+// Change notices go through atlas_private.announce_private (supabase/atlas-provision.sql).
 let warned = '';
 const probe = postgres(url, { prepare: false, max: 1, onnotice: (n) => (warned = n.message) });
-await probe.unsafe(`select atlas_private.announce('{"tables":[]}'::jsonb, 'atlas-provision-check')`);
+await probe.unsafe(`select atlas_private.announce_private('{"tables":[]}'::jsonb, 'atlas-provision-check')`);
 await probe.end();
 console.log(warned ? `change notices FAIL: ${warned}` : 'change notices: ok');
 await sql.end();
