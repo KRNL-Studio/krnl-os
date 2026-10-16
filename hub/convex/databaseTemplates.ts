@@ -131,7 +131,8 @@ export async function copyTemplatePage(
   source: Id<'docs'>,
 ) {
   const pageId = await ensurePageFor(ctx, me, databaseId, rowId);
-  const { commitPreparedDocument } = await import('./prosemirror');
+  const { commitPreparedDocument, settleEdits } = await import('./prosemirror');
+  await settleEdits(ctx, pageId);
   const current = await liveDocument(ctx, pageId);
   const doc = (await ctx.db.get('docs', pageId))!;
   const body = await copyBody(ctx, me, source, pageId);

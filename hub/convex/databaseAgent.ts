@@ -32,7 +32,7 @@ import {
 } from '../shared/databases';
 import { blocksNode, documentBlocks, documentMarkdown } from './lib/document';
 import { markdownToBlocks } from './lib/blocknote';
-import { commitPreparedDocument, liveDocument } from './prosemirror';
+import { commitPreparedDocument, liveDocument, settleEdits } from './prosemirror';
 
 type Ctx = QueryCtx | MutationCtx;
 type Args = Record<string, unknown>;
@@ -310,6 +310,8 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
     if (!row || row.archived || row.databaseId !== database._id) fail('not_found', 'No such row');
     if (!write) {
       if (!row.pageId) return { pageId: null, revision: 0, baseVersion: 0, markdown: '', blocks: [] };
+      // Typing on the page is recorded first, so the revision read covers it.
+      await settleEdits(ctx, row.pageId);
       const doc = (await ctx.db.get('docs', row.pageId))!;
       if (!doc || doc.databaseRowId !== row._id) fail('not_found', 'No such row page');
       const live = await liveDocument(ctx, row.pageId);
@@ -330,6 +332,7 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
     if (a.mode !== 'append' && a.expectedRevision === undefined && a.baseVersion === undefined)
       fail('bad_request', 'Read the page first and supply expectedRevision or baseVersion');
     const pageId = await ensurePageFor(ctx, me, database._id, row._id);
+    await settleEdits(ctx, pageId);
     const doc = (await ctx.db.get('docs', pageId))!;
     const live = await liveDocument(ctx, pageId);
     const incoming = blocksNode((a.blocks as unknown[] | undefined) ?? markdownToBlocks(a.markdown as string));

@@ -306,7 +306,8 @@ test('creation validates the full document ancestry and allows exactly 32 levels
   await expect(owner.mutation(api.docs.create, { workspaceId, parentId: chain, title: 'Level 33' })).rejects.toThrow(
     /nesting limit/i,
   );
-  await owner.mutation(api.docs.update, { docId, archived: true });
+  // Archived alone, as before subpages went with their page, so the chain under it stays open.
+  await t.run((ctx) => ctx.db.patch('docs', docId, { archived: true }));
   await expect(
     owner.mutation(api.docs.create, { workspaceId, parentId: docId, title: 'Archived parent' }),
   ).rejects.toThrow(/archived/i);
@@ -438,7 +439,11 @@ test('edits and historical restores reset superseded pages to draft without stal
   const successor = await owner.run((ctx) => createDoc(ctx, me, { title: 'Successor' }, { seed: false }));
   const supersede = async () => {
     await owner.mutation(api.knowledge.updateMetadata, { docId, status: 'in_review' });
-    await owner.mutation(api.knowledge.updateMetadata, { docId, status: 'approved' });
+    await owner.mutation(api.knowledge.updateMetadata, {
+      docId,
+      status: 'approved',
+      expectedRevision: (await owner.query(api.docs.get, { docId }))!.doc.revision,
+    });
     await owner.mutation(api.knowledge.updateMetadata, { docId, status: 'superseded', supersededBy: successor });
     expect((await owner.query(api.docs.get, { docId }))?.doc).toMatchObject({
       status: 'superseded',

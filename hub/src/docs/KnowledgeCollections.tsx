@@ -171,7 +171,7 @@ export function KnowledgeCollections({
                           className="flex min-h-9 items-center gap-2 py-1.5 text-base hover:text-accent-ink"
                         >
                           <span className="min-w-0 flex-1 truncate">{doc.title}</span>
-                          <DocStatusBadge status={doc.status} archived={doc.archived} />
+                          <DocStatusBadge status={doc.status} archived={doc.archived} reviewDueAt={doc.reviewDueAt} />
                         </Link>
                       </li>
                     ))}
@@ -250,7 +250,7 @@ export function KnowledgeCollections({
                       )}
                     </span>
                   </span>
-                  <DocStatusBadge status={doc.status} archived={doc.archived} />
+                  <DocStatusBadge status={doc.status} archived={doc.archived} reviewDueAt={doc.reviewDueAt} />
                   <span className="hidden w-24 shrink-0 text-right text-xs text-muted-foreground sm:block">
                     {formatDistanceToNowStrict(doc.updatedAt, { addSuffix: true })}
                   </span>
@@ -315,7 +315,8 @@ function ReviewRow({
   const approve = async () => {
     setBusy(true);
     try {
-      await updateMetadata({ docId: doc._id, status: 'approved' });
+      // The revision this row was loaded at: content replaced since then is not approved unseen.
+      await updateMetadata({ docId: doc._id, status: 'approved', expectedRevision: doc.revision ?? 0 });
       toast.success(`${doc.title} approved`);
     } catch (e) {
       toast.error(errorText(e));

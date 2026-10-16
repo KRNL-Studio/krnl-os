@@ -17,6 +17,7 @@ import {
 } from '@/components/ui/dropdown-menu';
 import { errorText } from '@/lib/errors';
 import { templates, statuses } from '@/knowledge/templates';
+import { shownStatus } from '../../shared/knowledgeStatus';
 
 type Status = NonNullable<Doc<'docs'>['status']>;
 type DocType = keyof typeof templates;
@@ -53,7 +54,14 @@ const STATUS_TONE: Record<Status, BadgeTone> = {
   superseded: 'info',
 };
 
-export function StatusBadge({ status }: { status: Status }) {
+/** `overdue`: an approval past its review date, which no longer shows as approved. */
+export function StatusBadge({ status, overdue }: { status: Status; overdue?: boolean }) {
+  if (overdue && status === 'approved')
+    return (
+      <Badge tone="blocked" data-status="review_overdue">
+        Review overdue
+      </Badge>
+    );
   return (
     <Badge
       tone={STATUS_TONE[status]}
@@ -105,8 +113,10 @@ export function DocProperties({
       setBusy(false);
     }
   };
+  // Approving again once the review date has passed renews the approval.
+  const lapsed = shownStatus(doc, now) === 'review_overdue';
   const chooseStatus = (next: Status) => {
-    if (next === status) return;
+    if (next === status && !(lapsed && next === 'approved')) return;
     if (next === 'superseded' && !doc.supersededBy) {
       toast('Choose the page that replaces this one first.');
       onSettings('successor');
@@ -155,11 +165,14 @@ export function DocProperties({
         {canEdit ? (
           <DropdownMenu>
             <DropdownMenuTrigger render={<button type="button" className={triggerClass} disabled={busy} />}>
-              <StatusBadge status={status} />
+              <StatusBadge status={status} overdue={lapsed} />
               <ChevronDown className="size-3.5 text-muted-foreground" aria-hidden />
             </DropdownMenuTrigger>
             <DropdownMenuContent align="start" className="min-w-48">
-              <DropdownMenuRadioGroup value={status} onValueChange={(value) => chooseStatus(value as Status)}>
+              <DropdownMenuRadioGroup
+                value={lapsed ? 'review_overdue' : status}
+                onValueChange={(value) => chooseStatus(value as Status)}
+              >
                 {statuses.map((option) => (
                   <DropdownMenuRadioItem key={option} value={option} disabled={!transitions[status].includes(option)}>
                     <StatusBadge status={option} />
@@ -170,7 +183,7 @@ export function DocProperties({
           </DropdownMenu>
         ) : (
           <span>
-            <StatusBadge status={status} />
+            <StatusBadge status={status} overdue={lapsed} />
           </span>
         )}
       </Field>
@@ -258,9 +271,9 @@ function TagsEditor({
   );
   const chosen = tagsIn(draft);
   const typed = (draft.split(',').pop() ?? '').trim().toLowerCase();
-  const known = [...new Set<string>((pages?.page ?? []).flatMap((page: { tags?: string[] }) => page.tags ?? []))].filter(
-    (tag) => !chosen.includes(tag) && tag.toLowerCase().includes(typed),
-  );
+  const known = [
+    ...new Set<string>((pages?.page ?? []).flatMap((page: { tags?: string[] }) => page.tags ?? [])),
+  ].filter((tag) => !chosen.includes(tag) && tag.toLowerCase().includes(typed));
   const commit = async () => {
     const next = tagsIn(draft);
     setOpen(false);

@@ -548,7 +548,8 @@ function DocumentPage() {
           <DialogHeader>
             <DialogTitle>Archive “{normalizeTitle(doc.title)}”?</DialogTitle>
             <DialogDescription>
-              It leaves the list, and nobody can edit it until it is restored. Its history is kept.
+              It leaves the list with its subpages, and nobody can edit them until it is restored. Restoring it brings
+              its subpages back. Its history is kept.
             </DialogDescription>
           </DialogHeader>
           {archiveError && (

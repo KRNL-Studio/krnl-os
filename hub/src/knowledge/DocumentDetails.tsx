@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { lazy, Suspense, useState } from 'react';
 import { useAction, useMutation, useQuery } from 'convex/react';
 import { CalendarDays, ChevronLeft, ChevronRight } from 'lucide-react';
 import { Link } from 'react-router';
@@ -20,6 +20,9 @@ import { errorText } from '@/lib/errors';
 import { documentUrl, isConflict, localDate } from './document';
 import { PagePicker } from './PagePicker';
 import { DocumentAttachments } from './DocumentAttachments';
+import { Markdown } from '@/chat/Markdown';
+
+const RevisionPreview = lazy(() => import('./RevisionPreview').then((m) => ({ default: m.RevisionPreview })));
 
 export type DocDetails = {
   parent: Doc<'docs'> | null;
@@ -680,9 +683,11 @@ export function RevisionHistory({
                 Saved revision {snapshot.revision}
                 {Array.isArray(snapshot.blocks) ? ` (${snapshot.blocks.length} content blocks)` : ''}
               </p>
-              <pre className="mt-2 max-h-60 overflow-auto font-sans text-base whitespace-pre-wrap break-words">
-                {snapshot.markdown || 'No Markdown text in this revision.'}
-              </pre>
+              <div className="mt-2 max-h-[50dvh] overflow-auto">
+                <Suspense fallback={<p className="text-base text-muted-foreground">Rendering the revision…</p>}>
+                  <RevisionPreview docId={doc._id} workspaceId={doc.workspaceId} revision={snapshot} />
+                </Suspense>
+              </div>
             </div>
           )}
           {notice && (
@@ -700,9 +705,13 @@ export function RevisionHistory({
               <p className="text-xs text-muted-foreground">
                 Current revision {latest.revision}, which will be replaced
               </p>
-              <pre className="mt-2 max-h-44 overflow-auto font-sans text-base whitespace-pre-wrap break-words">
-                {latest.markdown || 'No Markdown text in the current document.'}
-              </pre>
+              <div className="mt-2 max-h-44 overflow-auto">
+                {latest.markdown ? (
+                  <Markdown body={latest.markdown} className="text-base" />
+                ) : (
+                  <p className="text-base text-muted-foreground">The current page is empty.</p>
+                )}
+              </div>
             </div>
           )}
           <DialogFooter>

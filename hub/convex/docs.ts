@@ -189,6 +189,37 @@ async function editable(ctx: MutationCtx, docId: Id<'docs'>) {
   return { doc, me };
 }
 
+const MAX_ARCHIVED_SUBPAGES = 1000;
+
+/**
+ * Subpages go with their page. Archiving a page archives every subpage still open under it, marked
+ * as archived with that page; restoring the page restores exactly those. Restoring one of those
+ * subpages on its own brings back the subpages archived along with it. A subpage archived on its
+ * own before stays archived, with its own subpages.
+ */
+async function archiveSubpages(ctx: MutationCtx, root: Doc<'docs'>, archived: boolean) {
+  const queue: Id<'docs'>[] = [root._id];
+  const seen = new Set<string>([root._id]);
+  const changed: Id<'docs'>[] = [];
+  while (queue.length) {
+    const children = await ctx.db
+      .query('docs')
+      .withIndex('by_parentId', (q) => q.eq('parentId', queue.shift()!))
+      .take(MAX_ARCHIVED_SUBPAGES + 1);
+    for (const child of children) {
+      if (seen.has(child._id) || child.workspaceId !== root.workspaceId) continue;
+      seen.add(child._id);
+      const along = child.archivedWith === root._id || (!!root.archivedWith && child.archivedWith === root.archivedWith);
+      if (archived ? child.archived : !along) continue;
+      if (changed.push(child._id) > MAX_ARCHIVED_SUBPAGES)
+        fail('bad_request', `A page with more than ${MAX_ARCHIVED_SUBPAGES} subpages cannot be archived at once`);
+      queue.push(child._id);
+    }
+  }
+  for (const id of changed)
+    await ctx.db.patch('docs', id, archived ? { archived: true, archivedWith: root._id } : { archived: false, archivedWith: undefined });
+}
+
 export const update = mutation({
   args: {
     docId: v.id('docs'),
@@ -223,6 +254,19 @@ export const update = mutation({
     }
     if (icon !== undefined) patch.icon = icon ?? undefined;
     if (archived !== undefined) patch.archived = archived;
+    if (archived !== undefined && archived !== doc.archived) {
+      await archiveSubpages(ctx, doc, archived);
+      if (!archived) {
+        patch.archivedWith = undefined;
+        // A subpage restored while its page stays archived moves to the top, where its page was filed.
+        const parent = doc.parentId ? await ctx.db.get('docs', doc.parentId) : null;
+        if (doc.parentId && (!parent || parent.archived)) {
+          const place = parent ? await access(ctx, me).docPlace(parent) : null;
+          patch.parentId = undefined;
+          patch.folderId = place && place.folderId !== UNRESOLVED ? place.folderId : undefined;
+        }
+      }
+    }
     // Presentation only: no revision, and review status stands.
     if (font !== undefined) patch.font = font === 'default' ? undefined : font;
     await ctx.db.patch('docs', docId, patch);

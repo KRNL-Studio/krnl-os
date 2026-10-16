@@ -37,6 +37,65 @@ export function matchesWords(text: string, words: string[]) {
   return false;
 }
 
+const TOKEN = /[\p{L}\p{N}]+/gu;
+
+/**
+ * How well a text answers the search words, from 0 to about 3. Each word's matches count with
+ * BM25's saturation, so a page about a word beats one that mentions it once, and a long page
+ * needs more mentions than a short one. A whole word counts more than a prefix, and the words
+ * standing together as typed earn a bonus.
+ */
+export function relevance(text: string, words: string[]) {
+  if (!words.length) return 0;
+  const counts = new Map(words.map((word) => [word, 0]));
+  let length = 0;
+  let phrase = words.length > 1 ? 0 : -1;
+  let found = false;
+  for (const match of text.normalize('NFKC').toLowerCase().matchAll(TOKEN)) {
+    const token = match[0];
+    length++;
+    for (const word of words) {
+      if (token === word) counts.set(word, counts.get(word)! + 1);
+      else if (token.startsWith(word)) counts.set(word, counts.get(word)! + 0.5);
+    }
+    // The words in order, next to each other: `phrase` is how many of them have been seen so far.
+    if (phrase >= 0 && !found) {
+      if (token.startsWith(words[phrase])) phrase++;
+      else phrase = token.startsWith(words[0]) ? 1 : 0;
+      if (phrase === words.length) found = true;
+    }
+  }
+  const k1 = 1.2;
+  const b = 0.75;
+  const typical = 300;
+  let total = 0;
+  for (const count of counts.values())
+    total += count ? (count * (k1 + 1)) / (count + k1 * (1 - b + (b * length) / typical)) : 0;
+  return total / words.length + (found ? 0.8 : 0);
+}
+
+/** The engine indexes only the start of a long field: `SEARCH_INDEX_CHARS` in server/engine/sql.ts. */
+export const INDEXED_CHARS = 100_000;
+
+/**
+ * The distinct words of a page past what the engine indexes, so a search can still find its end.
+ * Undefined for a page short enough to be indexed whole. Words keep their first-seen order and stop
+ * at the indexed length; only a page with that many distinct words past the start loses any.
+ */
+export function searchTail(markdown: string): string | undefined {
+  if (markdown.length <= INDEXED_CHARS) return undefined;
+  const seen = new Set<string>();
+  let size = 0;
+  // Start a little before the boundary so a word cut in two there is read whole.
+  for (const match of markdown.slice(INDEXED_CHARS - 200).normalize('NFKC').toLowerCase().matchAll(TOKEN)) {
+    if (seen.has(match[0])) continue;
+    if (size + match[0].length + 1 > INDEXED_CHARS) break;
+    seen.add(match[0]);
+    size += match[0].length + 1;
+  }
+  return [...seen].join(' ');
+}
+
 /** Read user-facing text from rich blocks/board JSON, omitting ids and layout/style fields. */
 export function richText(value: unknown): string {
   const out: string[] = [];

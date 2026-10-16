@@ -139,6 +139,37 @@ export const list = query({
   handler: async (ctx, a) => { const doc = await ctx.db.get('docs', a.docId); const me = doc && await memberOf(ctx, doc.workspaceId); return me ? await listForMember(ctx, me, a.docId) : []; },
 });
 
+/** Whether a page's saved content points at a file: an image, file block or link to it. */
+function contentUses(doc: Doc<'docs'>, storageId: Id<'_storage'>) {
+  const text = doc.markdown + (doc.blocks ? JSON.stringify(doc.blocks) : '');
+  return text.includes(`atlas://file/${storageId}`) || text.includes(`storageId=${storageId}`);
+}
+
+/**
+ * Takes a file off a page and deletes it. A file the page still shows is kept: remove it from the
+ * page first. Older revisions that showed the file can no longer open it.
+ */
+export async function detachFile(ctx: MutationCtx, me: Doc<'members'>, a: { docId: Id<'docs'>; storageId: Id<'_storage'> }) {
+  const doc = await ctx.db.get('docs', a.docId);
+  if (!doc || doc.archived || doc.workspaceId !== me.workspaceId || me.removed) fail('forbidden', 'No access to that document');
+  const ac = access(ctx, me);
+  if (!atLeast((await ac.at(await ac.docPlace(doc))).docs, 'edit')) fail('forbidden', 'No edit access to that document');
+  const claims = await ctx.db.query('docMedia').withIndex('by_storageId', q => q.eq('storageId', a.storageId)).take(2);
+  const claim = claims.find(c => c.docId === doc._id);
+  if (!claim) fail('not_found', 'That file is not attached to this page');
+  if (contentUses(doc, a.storageId)) fail('conflict', 'The page still shows this file. Remove it from the page first.');
+  await ctx.db.delete('docMedia', claim._id);
+  // The claim was the only way to read the file, so its bytes go too.
+  if (claims.length === 1 && (await ctx.db.system.get('_storage', a.storageId))) await ctx.storage.delete(a.storageId);
+  await ctx.db.patch('docs', doc._id, { updatedAt: Date.now(), updatedBy: me._id });
+  return null;
+}
+
+export const detach = mutation({
+  args: { docId: v.id('docs'), storageId: v.id('_storage') }, returns: v.null(),
+  handler: async (ctx, a) => { const { me } = await uploadTarget(ctx, a.docId); return detachFile(ctx, me, a); },
+});
+
 export const attach = mutation({
   args: { docId: v.id('docs'), storageId: v.id('_storage'), name: v.string() }, returns: metadataV,
   handler: async (ctx, a) => { const { me } = await uploadTarget(ctx, a.docId); return attachFile(ctx, me, a); },

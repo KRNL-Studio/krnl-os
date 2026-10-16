@@ -24,6 +24,7 @@ import {
   MAX_LINKS,
   MAX_RELATIONS,
   pageSize,
+  relevance,
   reviewDate,
   richText,
   searchWords,
@@ -32,6 +33,7 @@ import {
 } from './lib/knowledge';
 import { createDoc } from './docs';
 import { revisionContent } from './lib/revisions';
+import { shownStatus } from '../shared/knowledgeStatus';
 
 type Ctx = QueryCtx | MutationCtx;
 const paginationOpts = v.object({
@@ -250,6 +252,7 @@ export async function pageFor(ctx: Ctx, me: Doc<'members'>, args: PageArgs) {
           ...metadata,
           docType: doc.docType ?? 'note',
           status: doc.status ?? 'draft',
+          shownStatus: shownStatus(doc, Date.now()),
           effectiveFolderId: place.folderId,
           excerpt: markdownText(doc.blocks ? richText(doc.blocks) : markdown).slice(0, 160),
           updatedByLabel: names.get(doc.updatedBy)!,
@@ -401,7 +404,8 @@ async function describe(ctx: Ctx, ac: Access, type: SearchType, row: unknown): P
       folderId: place.folderId === UNRESOLVED ? undefined : place.folderId,
       docId: data._id,
       revision: data.revision ?? 0,
-      status: data.status ?? 'draft',
+      // An approval past its review date is not shown as approved, to people or agents.
+      status: shownStatus(data, Date.now()),
       docType: data.docType ?? 'note',
       updatedAt: data.updatedAt ?? data._creationTime,
     };
@@ -460,15 +464,16 @@ function withoutTitle(body: string, title: string) {
   return trimmed.toLowerCase().startsWith(title.toLowerCase()) ? trimmed.slice(title.length) : body;
 }
 
-/** Curated, current knowledge ranks above chat; a title match above a passing mention. */
+/** Curated, current knowledge ranks above chat; a title match above a passing mention; and among
+ *  otherwise equal hits, the one whose text is most about the words. */
 function score(hit: Described, words: string[], now: number) {
   let value = { doc: 3, row: 2, issue: 1, board: 1, message: 0 }[hit.type];
   if (matchesWords(hit.title, words)) value += 4;
   else if (words.some((word) => matchesWords(hit.title, [word]))) value += 1;
   if (hit.status === 'approved') value += 3;
-  else if (hit.status === 'in_review') value += 1;
+  else if (hit.status === 'in_review' || hit.status === 'review_overdue') value += 1;
   else if (hit.status === 'superseded') value -= 3;
-  return value + Math.max(0, 2 - (now - hit.updatedAt) / (90 * 86400_000));
+  return value + relevance(hit.text, words) + Math.max(0, 2 - (now - hit.updatedAt) / (90 * 86400_000));
 }
 
 type SearchTable = 'docs' | 'messages' | 'issues' | 'boards' | 'databaseRows';
@@ -522,6 +527,15 @@ async function searchCandidates(
       await ctx.db
         .query('docs')
         .withSearchIndex('search_markdown', (s) => s.search('markdown', q).eq('workspaceId', ws))
+        .take(size(SEARCH_INDEX_TAKE)),
+      SEARCH_INDEX_TAKE,
+    );
+    // Only pages longer than the engine indexes have a tail, so this pool is small.
+    await pool(
+      'docs',
+      await ctx.db
+        .query('docs')
+        .withSearchIndex('search_tail', (s) => s.search('searchTail', q).eq('workspaceId', ws))
         .take(size(SEARCH_INDEX_TAKE)),
       SEARCH_INDEX_TAKE,
     );
@@ -600,6 +614,10 @@ export async function searchFor(ctx: Ctx, me: Doc<'members'>, args: SearchArgs) 
   // Restricted matches can fill a pool, hiding readable older ones. When a kind's pools are full
   // and the page is still short, that kind is read again with the widest pools.
   const need = offset + limit;
+  // A kind that stopped with a full pool before its wide pass may hold more matches: the next page reads them.
+  let unread = false;
+  // A wide pass that still fills a pool has reached what the engine returns: matches past it cannot be listed.
+  let truncated = false;
   for (const type of args.type ? [args.type] : searchTypes) {
     // A candidate is described once, however many pools and passes return it; a hit is kept once.
     const examined = new Set<string>();
@@ -625,10 +643,13 @@ export async function searchFor(ctx: Ctx, me: Doc<'members'>, args: SearchArgs) 
           hits.push({ type, table, rowId: row._id, score: score(hit, words, now), updatedAt: hit.updatedAt });
         }
       });
+      if (full && wide) truncated = true;
+      if (full && !wide && hits.length >= need) unread = true;
       if (!full || wide || hits.length >= need) break;
     }
   }
   hits.sort((x, y) => y.score - x.score || y.updatedAt - x.updatedAt);
+  if (hits.length > MAX_SEARCH_HITS) truncated = true;
   const ranked = hits.slice(0, MAX_SEARCH_HITS);
   // Only the page is read in full: each of its hits is loaded and described again, in ranking order.
   const page: SearchHit[] = [];
@@ -643,8 +664,8 @@ export async function searchFor(ctx: Ctx, me: Doc<'members'>, args: SearchArgs) 
       citation: { id: shown.id, url: shown.url, title: shown.title, revision: shown.revision },
     });
   }
-  const isDone = offset + limit >= ranked.length;
-  return { page, isDone, continueCursor: isDone ? '' : encodeCursor(scope, offset + limit) };
+  const isDone = offset + limit >= ranked.length && (!unread || ranked.length >= MAX_SEARCH_HITS);
+  return { page, isDone, truncated, continueCursor: isDone ? '' : encodeCursor(scope, offset + limit) };
 }
 
 /** The full text of one search result, for clients that search then fetch (ChatGPT). */
@@ -745,11 +766,17 @@ function metadataValidator() {
   return v.object({ docId: v.id('docs'), ...metadataArgs });
 }
 export async function updateMetadataFor(ctx: MutationCtx, me: Doc<'members'>, args: MetadataArgs) {
+  await editable(ctx, me, args.docId);
+  // Typing not yet recorded is recorded first, so the revision guard covers it. The person who typed
+  // it has seen it: their view from just before still counts as current.
+  const { settleEdits } = await import('./prosemirror');
+  const settled = await settleEdits(ctx, args.docId);
   const doc = await editable(ctx, me, args.docId);
   if (args.expectedRevision !== undefined) {
     if (!Number.isSafeInteger(args.expectedRevision) || args.expectedRevision < 0)
       fail('bad_request', 'Invalid document revision');
-    if (args.expectedRevision !== (doc.revision ?? 0))
+    const ownTyping = settled?.by === me._id && args.expectedRevision === settled.before;
+    if (args.expectedRevision !== (doc.revision ?? 0) && !ownTyping)
       fail('conflict', 'Document changed; review its current content before updating metadata');
   }
   if (args.expectedMetadataVersion !== undefined) {
@@ -794,10 +821,17 @@ export async function updateMetadataFor(ctx: MutationCtx, me: Doc<'members'>, ar
   if (next === 'superseded' && !successorId) fail('bad_request', 'Choose a successor document');
   if (args.status !== undefined) {
     if (next === 'approved' && me.kind !== 'human') fail('forbidden', 'A person must approve a document');
-    if (next === 'approved' && old !== 'approved') {
-      if (me.kind !== 'human') fail('forbidden', 'A person must approve a document');
-      patch.reviewedAt = Date.now();
+    // Approving, or approving again once the review date has passed, vouches for one revision: the one the
+    // person read. Without it, content replaced after they looked would be approved unseen.
+    const now = Date.now();
+    if (next === 'approved' && (old !== 'approved' || shownStatus(doc, now) === 'review_overdue')) {
+      if (args.expectedRevision === undefined)
+        fail('bad_request', 'Approve the revision you reviewed: pass expectedRevision');
+      patch.reviewedAt = now;
       patch.reviewedBy = me._id;
+      // A review date already passed is met by this approval, unless a new one is set with it.
+      if (args.reviewDueAt === undefined && doc.reviewDueAt !== undefined && doc.reviewDueAt <= now)
+        patch.reviewDueAt = undefined;
     }
     if (next === 'draft' || next === 'in_review') {
       patch.reviewedAt = undefined;
@@ -1116,11 +1150,13 @@ export const importCommit = internalMutation({
   handler: async (ctx, a): Promise<ImportResult> => {
     importValid(a);
     const me = await memberFor(ctx, a.workspaceId, a, true);
-    const { commitPreparedDocument, initializeDocument, liveDocument } = await import('./prosemirror');
+    const { commitPreparedDocument, initializeDocument, liveDocument, settleEdits } = await import('./prosemirror');
     let doc = await ctx.db
       .query('docs')
       .withIndex('by_workspaceId_and_sourceId', (q) => q.eq('workspaceId', me.workspaceId).eq('sourceId', a.sourceId))
       .unique();
+    // Typing on the page counts as an edit of the import before the baseline is compared.
+    if (doc && (await settleEdits(ctx, doc._id))) doc = await ctx.db.get('docs', doc._id);
     let result: { revision: number; baseVersion: number; markdown: string; blocks: unknown[] };
     if (doc) {
       // A colliding inaccessible source responds just like a missing document: no title/id/revision leak.
