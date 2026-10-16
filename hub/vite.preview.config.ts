@@ -14,7 +14,7 @@ export default defineConfig((env) => {
   // The sample-data stand-ins replace the real backend's aliases, so they must come first.
   const mocks: Alias[] = [
     { find: /^convex\/react$/, replacement: p('convex-react.tsx') },
-    { find: /^@workos-inc\/authkit-react$/, replacement: p('authkit.tsx') },
+    { find: /^@\/auth$/, replacement: p('authkit.tsx') },
     { find: /^@convex-dev\/presence\/react$/, replacement: p('presence.ts') },
     // The shell's own presence hook calls the real client, so it needs the same stand-in.
     { find: /^@\/backend\/presence$/, replacement: p('presence.ts') },

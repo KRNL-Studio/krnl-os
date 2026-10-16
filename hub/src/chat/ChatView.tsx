@@ -4,7 +4,7 @@ import { useSearchParams } from 'react-router';
 import { format, formatDistanceToNowStrict, isSameDay, isToday, isYesterday } from 'date-fns';
 import { ArrowLeft, CheckCircle2, CircleHelp, Hash, MessageSquareReply, MoreHorizontal, Pencil, Trash2, X } from 'lucide-react';
 import { toast } from 'sonner';
-import { useAuth } from '@workos-inc/authkit-react';
+import { useAuth } from '@/auth';
 import type { FunctionReturnType } from 'convex/server';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';

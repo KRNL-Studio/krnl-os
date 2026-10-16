@@ -10,7 +10,7 @@ deployment was disabled for going over the free plan. This is how it runs now.
 | Site and API | Vercel project `atlas` (team `rohit-krnl`), deployed from `hub/` by the CLI; functions in `bom1` (Mumbai) |
 | Database | Supabase project **KRNL OS** (Mumbai, `jrlkifrwgcabqyfnwwvf`), schema `atlas`, role `atlas_app` (owns `atlas`, nothing else) |
 | Live updates | Supabase Realtime in the same project, on private channels: `atlas_private.announce_private` sends the change notices, and the `atlas_listen` / `atlas_presence` policies on `realtime.messages` admit listeners with a pass from `/api/realtime-token` |
-| Sign-in | WorkOS AuthKit, **Production** environment of the team Convex created (now signed in with rohit2401a@gmail.com), client `client_01M37P9W1S4GXW1J31BNCCMJ36`. See [Sign-in](#sign-in) |
+| Sign-in | Our own page on WorkOS, **Production** environment of the team Convex created (now signed in with rohit2401a@gmail.com), client `client_01M37P9W1S4GXW1J31BNCCMJ36`. See [Sign-in](#sign-in) |
 | Secrets | Vault OS → **Atlas**: `ATLAS_DATABASE_URL`, `ATLAS_TOPIC_SECRET`, `CRON_SECRET`, `WORKOS_*`, `GOOGLE_OAUTH_CLIENT_*`, `GITHUB_OAUTH_CLIENT_*`, `ATLAS_KIT_SIGNING_KEY`; the first four are also set on Vercel (the kit signing key never is) |
 | Files | Cloudflare R2 bucket (`R2_BUCKET`), with metadata in Postgres. See [File storage](#file-storage-cloudflare-r2) |
 | The Convex export | `/mnt/rog-data/Media/atlas-migration/` on the ROG (with files: `convex-prod-export-files.zip`) |
@@ -47,7 +47,7 @@ without a fresh signature, and devices would refuse it until the next signed dep
 ## Vercel environment
 
 Production and Preview: `ATLAS_DATABASE_URL`, `ATLAS_TOPIC_SECRET`, `CRON_SECRET`,
-`WORKOS_CLIENT_ID`, `VITE_WORKOS_CLIENT_ID`, `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`,
+`WORKOS_CLIENT_ID`, `WORKOS_API_KEY`, `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`,
 `VITE_SUPABASE_URL`, `VITE_SUPABASE_PUBLISHABLE_KEY`, `ATLAS_REALTIME_JWT_SECRET`. Production also has
 `ATLAS_PUBLIC_URL=https://os.krnl.studio`, and, once the KRNL OS GitHub App exists, its five
 `GITHUB_APP_*` and `GITHUB_WEBHOOK_SECRET` values ([github.md](github.md); until then GitHub shows as
@@ -145,8 +145,18 @@ environment Convex provisioned, `client_01M3P7ZS712SZF53RQCWRNZYFH`, on 5 Octobe
   (`articulate-ego-510622-g7`, owned by team@krnl.studio), published to production.
 - **GitHub**: OAuth app **Atlas** on rohit3a (client `Ov23liIMlIhTCPhoBCH3`).
 - **Access token**: a JWT template adds `email` and `email_verified`.
-- **Sessions**: 365 days, refreshed every 5 minutes, ended after 2 days idle. There is no
-  custom AuthKit domain, so the browser keeps its refresh token in localStorage (`devMode`).
+- **Sessions**: 365 days, refreshed every 5 minutes, ended after 2 days idle.
+- **Our own sign-in page.** People never see a WorkOS page. `/signin` (`src/pages/SignIn.tsx`)
+  asks for an email code or links to Google or GitHub, and the server does the rest
+  (`server/session.ts`, `/api/auth/*`) with `WORKOS_API_KEY`: key "KRNL OS server (sign-in)",
+  stored in Vault as `KRNL_WORKOS_API_KEY`. The refresh token lives in an HttpOnly cookie,
+  `krnl_session`, on `/api/auth`; the page keeps only the access token, in memory
+  (`src/auth/`). A browser that still has the old AuthKit session in localStorage moves it
+  into the cookie on its first visit (`/api/auth/adopt`), so nobody is signed out by the
+  switch. Google and GitHub come back to `https://os.krnl.studio/api/auth/callback`, which
+  must be listed under WorkOS → Production → Applications → Redirects.
+- **Branding**: WorkOS → Branding has the KRNL OS name, logo and favicon, for the sign-in
+  emails. A custom WorkOS domain (to send from krnl.studio) costs $99 a month and is not set up.
 
 Everyone's first sign-in after the move re-links their existing account by email (see
 `users.ensure`): only when the token says the email is verified, and only for an account

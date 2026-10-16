@@ -10,7 +10,7 @@ export default defineConfig((env) => {
   // As a build, so the base config does not load .env.local: its database and R2 settings may be
   // production's. The server sees only what the verify skill passes it.
   const b = (base as (e: ConfigEnv) => UserConfig)({ ...env, command: 'build' });
-  const signIn: Alias = { find: /^@workos-inc\/authkit-react$/, replacement: path.resolve(import.meta.dirname, 'verify', 'authkit.tsx') };
+  const signIn: Alias = { find: /^@\/auth$/, replacement: path.resolve(import.meta.dirname, 'verify', 'authkit.tsx') };
   // Worktrees often link node_modules to the main checkout's: its fonts must still be served.
   const allow = [import.meta.dirname, fs.realpathSync(path.join(import.meta.dirname, 'node_modules'))];
   return { ...b, resolve: { ...b.resolve, alias: [signIn, ...((b.resolve?.alias ?? []) as Alias[])] }, server: { ...b.server, fs: { allow } } };
