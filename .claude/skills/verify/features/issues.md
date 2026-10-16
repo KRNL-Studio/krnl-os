@@ -1,0 +1,42 @@
+# Issues
+
+Issues are a project's work items: create one from the list, triage it (status, priority,
+assignee) in place, and open it to read or comment.
+
+## Sub-features
+
+- `issue-create` makes an issue from the list, with the `C` shortcut or a status group's button.
+- `issue-triage` changes status, priority and assignee from a row.
+- `issue-filter` narrows the list by text and assignee.
+- `issue-views` switches between List and Board.
+- `issue-open` opens the detail page at `/w/<ws>/p/<project>/issues/<id>`.
+
+## How to get to it (user POV)
+
+- Sidebar: open the project ("Launch"), then "Issues".
+- "My issues" in the sidebar lists the ones assigned to you across projects.
+- Press `C` on the issues page; `J`/`K` move, `Enter` opens, `/` filters.
+
+## Driving it with atlas-verify
+
+Preconditions: `doctor` is healthy; route `issues` from `info`.
+
+- **Open the list.** `page.goto(url(state.routes.issues))`, then `settle()`. A heading "Issues"
+  and a group named `LAU-1: Write the launch checklist`.
+- **Create.** Click `getByRole('button', { name: /New issue/ })` (its name includes the shortcut
+  hint, "New issue C"). Fill `getByPlaceholder('Issue title')` and press Enter. A toast says
+  "LAU-2 created".
+- **Confirm.** `rpc('query', 'issues:list', { projectId: state.ids.projectId })` contains the
+  title, and the list shows a new row.
+- **Triage.** In the row's group, buttons are named `Priority: High. Change priority`,
+  `Status: Todo. Change status` and `Unassigned. Assign someone`.
+- **Filter.** `getByRole('textbox', { name: 'Filter issues' })`; assignee is the combobox
+  `Assignee filter` (Everyone, Assigned to me, Assigned to agents, Unassigned).
+- **Views.** Group `View` holds pressed-state buttons `List` and `Board`.
+- **Proof.** `shot('issues-after')` and the `issues:list` read-back.
+
+## Gotchas
+
+- The create toast is not proof; read the issue back through `issues:list`.
+- Keys come from the project (`LAU-<n>`); the seed uses `LAU-1`, so a first new one is `LAU-2`.
+- Press `C` with focus on the page, not in a textbox.

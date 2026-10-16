@@ -1,0 +1,33 @@
+# Boards
+
+A board is an infinite canvas of cards, arrows and images that can be presented step by step.
+
+## Sub-features
+
+- `board-list` lists a project's or workspace's boards; "New board" creates one.
+- `board-rename` edits the name in the header.
+- `board-canvas` places and moves cards (inside an iframe).
+- `board-present` steps through it ("Present").
+- `board-actions` holds the rest ("Board actions").
+
+## How to get to it (user POV)
+
+- The project's "Boards" in the sidebar, or a board link in the list.
+
+## Driving it with atlas-verify
+
+Preconditions: `doctor` is healthy; routes `boards` and `board`.
+
+- **List.** `page.goto(url(state.routes.boards))`, `settle()`. Heading "Boards", a link starting
+  "Launch map", and a "New board" button.
+- **Rename.** On `state.routes.board`, `getByRole('textbox', { name: 'Board name' })`,
+  `fill('Launch map v2')`, `press('Enter')`.
+- **Confirm.** `rpc('query', 'boards:list', { workspaceId: state.ids.workspaceId, projectId: state.ids.projectId })`
+  has a board with the new name.
+- **Proof.** `shot('board-renamed')` and the read-back.
+
+## Gotchas
+
+- The canvas is an iframe: reach it with `page.frameLocator('iframe')`. Its handles are not
+  mapped yet; snapshot it first (`frameLocator('iframe').locator('body').ariaSnapshot()`).
+- Workspace "Boards" (`/w/<ws>/boards`) lists only workspace boards; the seeded board is in the project.

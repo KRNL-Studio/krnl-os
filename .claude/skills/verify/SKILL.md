@@ -1,0 +1,96 @@
+---
+name: verify
+description: Check an Atlas hub change the way a person would. Starts this checkout's app on a local Postgres, signed in and seeded, drives it in a real browser, and keeps screenshots as proof. Use it after any change to hub/ that a user can see or touch (pages, chat, issues, knowledge, boards, agents, sign-in), before calling the work done or opening a PR.
+---
+
+# Verify Atlas
+
+Tests prove functions. This proves the feature: the real app, its real `/api`, a real browser,
+and the same clicks a person makes. Everything goes through
+`.claude/skills/verify/atlas-verify.mjs` (run from the repo root, or with its full path).
+
+Each checkout (each worktree) gets its own port, Postgres schema and dev user, so two sessions
+never drive each other's instance. Nothing touches production: only a loopback Postgres is
+accepted, and the server never sees `hub/.env.local`, `R2_*`, `WORKOS_*` or `SUPABASE_*`.
+
+## Launch
+
+1. The test Postgres must be up (the same one `npm test` uses):
+   `docker start atlas-test-pg`, or create it as `hub/AGENTS.md` says.
+   `ATLAS_TEST_DATABASE_URL` points elsewhere if you need it to.
+2. `node .claude/skills/verify/atlas-verify.mjs up`
+   - Creates the schema `atlas_verify_<key>`, starts vite with `hub/vite.verify.config.ts`, and
+     waits for the page and `/api/health`.
+   - Seeds a workspace "Verify" with a project "Launch" (key `LAU`): channel `#launch` with one
+     message, issue `LAU-1`, doc "Launch plan" and board "Launch map".
+   - Prints the state: URL, ids and named routes. `info` prints it again later.
+3. `up --preview` instead runs `npm run preview:design`'s sample data with no backend. Use it for
+   pure layout checks; nothing saves there.
+
+Sign-in is a stand-in (`hub/verify/authkit.tsx`) that sends the token `dev`, which the server
+accepts only with `ATLAS_DEV_AS` set and never on Vercel. The user is "Verify Owner".
+
+## Doctor
+
+`node .claude/skills/verify/atlas-verify.mjs doctor` before driving, and again whenever
+something looks wrong. Healthy means: the process is alive, the page and API answer, the API
+signs us in as Verify Owner, and the seeded workspace is there (which proves the port is this
+checkout's instance). Not healthy: read the server log it names, then `down` and `up`.
+
+## Drive
+
+Pick the feature from `features/README.md` and follow its file: it says how a person gets
+there, the handles to use, and the traps. Then either:
+
+- **One page:** `shot <route>` where `<route>` is a named route (`inbox`, `project`, `issues`,
+  `chat`, `knowledge`, `doc`, `boards`, `board`, `agents`, `history`, `settings`) or a path.
+  Add `--phone` (390 wide, touch) or `--dark`, and `--signed-out` for the sign-in pages.
+- **A journey:** write a small script in your scratchpad and `run` it:
+
+  ```js
+  // journey.mjs: send a chat message and prove it was saved
+  export default async ({ page, url, state, settle, shot, rpc }) => {
+    await page.goto(url(state.routes.chat));
+    await settle();
+    const box = page.getByRole('textbox', { name: 'Message #launch' });
+    await box.fill('Venue shortlist is in LAU-2.');
+    await box.press('Enter');
+    await page.getByText('Venue shortlist is in LAU-2.').first().waitFor();
+    await shot('chat-sent');
+    const feed = await rpc('query', 'messages:list', { channelId: state.ids.channelId, paginationOpts: { numItems: 10, cursor: null } });
+    if (!feed.page.some((m) => m.message.body.includes('LAU-2'))) throw new Error('not saved');
+  };
+  ```
+
+  `page` is Playwright's. `settle()` waits for the network and for "Loading…" and
+  "Opening …" to go. `shot(name)` saves a screenshot. `rpc(kind, fn, args)` calls `/api` as
+  Verify Owner. A throw fails the run and saves a failure screenshot.
+- **The API alone:** `rpc query issues:list '{"projectId":"…"}'` for setup or a read-back.
+
+Drive it like a person: use roles and accessible names (`getByRole('button', { name: 'New issue' })`),
+not CSS classes. If a control has no usable name, that is a finding about the app.
+
+A check passes only when a second, independent view agrees: the UI shows it **and** the API
+returns it, or it survives a reload. A toast alone proves nothing.
+
+Check at phone width (`--phone`) too whenever a change touches layout.
+
+## Evidence
+
+Screenshots go to `.verify/evidence/` (or `ATLAS_VERIFY_OUT`), named with a timestamp. `run`
+prints the files it made and any console errors as JSON; console errors are findings unless you
+can say why they are expected. Look at every screenshot you cite (Read the file) before you say
+what it shows. Attach the ones that prove the change to the PR or report.
+
+## Cleanup
+
+`node .claude/skills/verify/atlas-verify.mjs down` stops only the process group this skill
+started and drops the schema. Evidence stays. `down --keep-data` leaves the schema and its data
+in Postgres for a look afterwards. Always `down` before you finish, and before removing a
+worktree.
+
+## When the app changes
+
+The feature map goes stale as the UI moves. When a handle in `features/` no longer matches,
+fix that file in the same PR. `/pstack:maintain-verification-skill` audits the whole skill
+against the code.
