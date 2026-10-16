@@ -631,7 +631,11 @@ const answers: Record<string, (a: Any) => Any> = {
     threads.set(a.rootId, thread);
     return thread;
   },
-  'issues:list': () => ({ rows: issues.map(issueRow), canEdit: true, canComment: true }),
+  'issues:list': () => {
+    const count = (status: string) => issues.filter((i) => i.status === status).length;
+    const column = (status: string) => ({ shown: count(status), total: count(status) });
+    return { rows: issues.map(issueRow), canEdit: true, canComment: true, truncated: false, columns: { done: column('done'), canceled: column('canceled') } };
+  },
   'issues:mine': () =>
     issues
       .slice(0, 5)

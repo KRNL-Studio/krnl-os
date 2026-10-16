@@ -53,6 +53,7 @@ import type * as lib_document from "../lib/document.js";
 import type * as lib_knowledge from "../lib/knowledge.js";
 import type * as lib_mentions from "../lib/mentions.js";
 import type * as lib_notify from "../lib/notify.js";
+import type * as lib_projectKeys from "../lib/projectKeys.js";
 import type * as lib_revisions from "../lib/revisions.js";
 import type * as lib_runPolicy from "../lib/runPolicy.js";
 import type * as lib_scan from "../lib/scan.js";
@@ -125,6 +126,7 @@ declare const fullApi: ApiFromModules<{
   "lib/knowledge": typeof lib_knowledge;
   "lib/mentions": typeof lib_mentions;
   "lib/notify": typeof lib_notify;
+  "lib/projectKeys": typeof lib_projectKeys;
   "lib/revisions": typeof lib_revisions;
   "lib/runPolicy": typeof lib_runPolicy;
   "lib/scan": typeof lib_scan;

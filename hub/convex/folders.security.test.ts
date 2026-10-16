@@ -81,7 +81,8 @@ async function finishRun(agent: { call: (a: string, x?: Record<string, unknown>)
 test('an agent outside a folder is kept out by every route', async () => {
   const { t, priya, sam, scout, codex, ids, payroll, issue, doc, board, ws } = await world();
   const msg = await priya.mutation(api.messages.send, { channelId: payroll, body: `<@${ids.codex}> salary bands are in` });
-  await priya.mutation(api.issues.update, { issueId: issue.id, assigneeId: ids.codex });
+  // Assigned before the folder was closed to it: an issue can no longer be given to someone who cannot see it.
+  await t.run((ctx) => ctx.db.patch('issues', issue.id, { assigneeId: ids.codex }));
   // A run on RES-1 for the agent that is inside.
   const runId = await priya.action(api.runs.start, { agentId: ids.scout, prompt: 'Review the salaries', issueId: issue.id });
 

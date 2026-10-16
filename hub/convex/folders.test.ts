@@ -81,7 +81,10 @@ test('a restricted folder and everything in it is invisible to anyone it does no
   const board = await priya.mutation(api.boards.create, { workspaceId: ws, projectId: res, folderId: ops, name: 'Hiring plan' });
   const samId = (await sam.query(api.workspaces.get, { workspaceId: ws }))!.me._id;
   await priya.mutation(api.messages.send, { channelId: channel, body: `<@${samId}> salary bands are in` });
+  // Assigned to Sam while the folder was open: an issue cannot be given to someone who cannot see it.
+  await owner.mutation(api.folders.setAccess, { folderId: ops, members: null });
   await priya.mutation(api.issues.update, { issueId: issue.id, assigneeId: samId });
+  await owner.mutation(api.folders.setAccess, { folderId: ops, members: [priyaId] });
 
   // Priya and the owner see all of it.
   for (const who of [priya, owner]) {

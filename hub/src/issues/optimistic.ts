@@ -7,6 +7,7 @@ import { STATUSES } from './meta';
 type Patch = Partial<Pick<Doc<'issues'>, 'status' | 'priority' | 'title' | 'labels' | 'rank'>>;
 
 const ORDER: readonly string[] = STATUSES;
+const CLOSED: readonly string[] = ['done', 'canceled'];
 
 /** Show a change to an issue at once, in the list and on its own page; the server's answer replaces it. */
 function applyToIssue(store: OptimisticLocalStore, issueId: Id<'issues'>, patch: Patch) {
@@ -14,8 +15,12 @@ function applyToIssue(store: OptimisticLocalStore, issueId: Id<'issues'>, patch:
     const rows = q.value?.rows;
     if (!rows?.some((r) => r.issue._id === issueId)) continue;
     const next = rows.map((r) => (r.issue._id === issueId ? { ...r, issue: { ...r.issue, ...patch } } : r));
-    // The server hands rows back by status, then rank; keep that order.
-    next.sort((a, b) => ORDER.indexOf(a.issue.status) - ORDER.indexOf(b.issue.status) || a.issue.rank - b.issue.rank);
+    // The server hands rows back by status, then rank, with the latest closed first; keep that order.
+    next.sort(
+      (a, b) =>
+        ORDER.indexOf(a.issue.status) - ORDER.indexOf(b.issue.status) ||
+        (CLOSED.includes(a.issue.status) ? b.issue.rank - a.issue.rank : a.issue.rank - b.issue.rank),
+    );
     store.setQuery(api.issues.list, q.args, { ...q.value!, rows: next });
   }
   const one = store.getQuery(api.issues.get, { issueId });

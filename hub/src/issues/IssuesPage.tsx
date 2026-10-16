@@ -26,6 +26,9 @@ import { FolderChip, FolderFilter } from '@/folders/FolderUI';
 import { DRAG_TYPE, dragProps, matchesFolder, useFolders, type FolderTree } from '@/folders/model';
 
 type Row = NonNullable<FunctionReturnType<typeof api.issues.list>>['rows'][number];
+type Columns = NonNullable<FunctionReturnType<typeof api.issues.list>>['columns'];
+/** Closed issues fetched per column at first, and added each time the reader asks for more. */
+const CLOSED_PAGE = 200;
 type View = 'list' | 'board';
 
 const VIEW_KEY = 'atlas.issues.view';
@@ -38,7 +41,8 @@ export function IssuesPage() {
   const { projectId } = useParams();
   const mobile = useIsMobile();
   const w = useWorkspace();
-  const data = useQuery(api.issues.list, { projectId: projectId as Id<'projects'> });
+  const [closedLimit, setClosedLimit] = useState(CLOSED_PAGE);
+  const data = useQuery(api.issues.list, { projectId: projectId as Id<'projects'>, closedLimit });
   const [view, setView] = useState<View>(savedView);
   const [q, setQ] = useState('');
   const [who, setWho] = useState('all');
@@ -85,6 +89,7 @@ export function IssuesPage() {
   }, [data?.canEdit, view, shown, cursor, navigate, base]);
 
   const open = rows.filter((r) => r.issue.status !== 'done' && r.issue.status !== 'canceled').length;
+  const more = () => setClosedLimit((n) => n + CLOSED_PAGE);
 
   return (
     <div className="flex h-(--shell-h) flex-col">
@@ -114,7 +119,7 @@ export function IssuesPage() {
         />
         <FolderFilter tree={tree} value={folder} onChange={setFolder} />
         <span className="text-base text-muted-foreground">{open} open</span>
-        {data?.truncated && <span className="text-xs text-muted-foreground">Some columns are cut short. Filter to see the rest.</span>}
+        {data?.truncated && <span className="text-xs text-muted-foreground">Open columns show their first 1,000 issues.</span>}
         {mobile && <NativeSelect className="phone-issue-view" aria-label="Issue view" value={view} onChange={(v) => setView(v as View)} options={[{ value: 'list', label: 'List' }, { value: 'board', label: 'Board' }]} />}
         <div data-mobile-hide className="ml-auto flex rounded-lg bg-muted p-0.5" role="group" aria-label="View">
           <Button variant="ghost" size="xs" className={cn(view === 'list' && 'bg-background text-foreground shadow-raised hover:bg-background dark:bg-white/10')} aria-pressed={view === 'list'} onClick={() => setView('list')}>
@@ -138,9 +143,9 @@ export function IssuesPage() {
           Issues are the work: give each one an owner, a person or an agent.
         </Empty>
       ) : view === 'list' ? (
-        <ListView rows={rows} canEdit={data.canEdit} base={base} cursor={cursor} setCursor={setCursor} collapsed={collapsed} setCollapsed={setCollapsed} onAdd={setCreating} tree={tree} />
+        <ListView rows={rows} canEdit={data.canEdit} base={base} cursor={cursor} setCursor={setCursor} collapsed={collapsed} setCollapsed={setCollapsed} onAdd={setCreating} tree={tree} columns={data.columns} onMore={more} />
       ) : (
-        <BoardView rows={rows} canEdit={data.canEdit} base={base} onAdd={setCreating} tree={tree} />
+        <BoardView rows={rows} canEdit={data.canEdit} base={base} onAdd={setCreating} tree={tree} columns={data.columns} onMore={more} />
       )}
 
       <NewIssueDialog
@@ -169,8 +174,12 @@ function ListView({
   setCollapsed,
   onAdd,
   tree,
+  columns,
+  onMore,
 }: {
   rows: Row[];
+  columns: Columns;
+  onMore: () => void;
   canEdit: boolean;
   base: string;
   cursor: number;
@@ -195,7 +204,7 @@ function ListView({
             {mobile ? (
               <div className="phone-issue-group-header sticky top-0 z-[1] flex items-center gap-2 border-b border-border/60 bg-muted/70 px-3 backdrop-blur-md">
                 <StatusIcon status={s} />
-                <h2 className="text-xs font-medium">{STATUS[s].label} <span className="ml-1 font-normal text-muted-foreground">{group.length}</span></h2>
+                <h2 className="text-xs font-medium">{STATUS[s].label} <span className="ml-1 font-normal text-muted-foreground">{countOf(s, group.length, columns)}</span></h2>
                 {(s === 'done' || s === 'canceled') && <Button variant="ghost" size="sm" className="ml-auto" aria-expanded={!isCollapsed} onClick={() => setCollapsed((c) => ({ ...c, [s]: !c[s] }))}>{isCollapsed ? 'Show' : 'Hide'}</Button>}
               </div>
             ) : (
@@ -208,7 +217,7 @@ function ListView({
                 >
                   <ChevronRight className={cn('size-4 transition-transform', !isCollapsed && 'rotate-90')} aria-hidden />
                   <StatusIcon status={s} /> {STATUS[s].label}
-                  <span className="font-normal text-muted-foreground">{group.length}</span>
+                  <span className="font-normal text-muted-foreground">{countOf(s, group.length, columns)}</span>
                 </button>
                 {canEdit && (
                   <Button variant="ghost" size="icon-xs" className="ml-auto" aria-label={`New ${STATUS[s].label} issue`} aria-haspopup="dialog" onClick={() => onAdd(s)}>
@@ -260,6 +269,7 @@ function ListView({
                   </div>
                 );
               })}
+            {!isCollapsed && <ClosedMore status={s} columns={columns} onMore={onMore} className="px-4 py-2" />}
           </section>
         );
       })}
@@ -270,7 +280,7 @@ function ListView({
   );
 }
 
-function BoardView({ rows, canEdit, base, onAdd, tree }: { rows: Row[]; canEdit: boolean; base: string; onAdd: (s: Status) => void; tree: FolderTree }) {
+function BoardView({ rows, canEdit, base, onAdd, tree, columns, onMore }: { rows: Row[]; canEdit: boolean; base: string; onAdd: (s: Status) => void; tree: FolderTree; columns: Columns; onMore: () => void }) {
   const move = useMoveIssue();
   const navigate = useNavigate();
   const [dragging, setDragging] = useState<Id<'issues'> | null>(null);
@@ -279,8 +289,10 @@ function BoardView({ rows, canEdit, base, onAdd, tree }: { rows: Row[]; canEdit:
   const drop = (status: Status, index: number) => {
     if (!dragging) return;
     const column = rows.filter((r) => r.issue.status === status && r.issue._id !== dragging);
-    const before = column[index - 1]?.issue._id;
-    const after = column[index]?.issue._id;
+    // Closed columns list the latest first, highest rank on top, so the card shown above has the higher rank.
+    const latestFirst = status === 'done' || status === 'canceled';
+    const before = (latestFirst ? column[index] : column[index - 1])?.issue._id;
+    const after = (latestFirst ? column[index - 1] : column[index])?.issue._id;
     void move({ issueId: dragging, status, before, after }).catch((e) => toast.error(errorText(e)));
     setDragging(null);
     setOver(null);
@@ -293,7 +305,7 @@ function BoardView({ rows, canEdit, base, onAdd, tree }: { rows: Row[]; canEdit:
         return (
           <section
             key={s}
-            aria-label={`${STATUS[s].label}, ${column.length} issues`}
+            aria-label={`${STATUS[s].label}, ${countOf(s, column.length, columns)} issues`}
             className={cn('flex w-72 shrink-0 flex-col rounded-xl bg-muted/50', over?.status === s && 'ring-2 ring-primary/40')}
             onDragOver={(e) => {
               if (!canEdit || !dragging) return;
@@ -307,7 +319,7 @@ function BoardView({ rows, canEdit, base, onAdd, tree }: { rows: Row[]; canEdit:
           >
             <header className="flex items-center gap-2 px-3 py-2 text-base font-medium">
               <StatusIcon status={s} /> {STATUS[s].label}
-              <span className="font-normal text-muted-foreground">{column.length}</span>
+              <span className="font-normal text-muted-foreground">{countOf(s, column.length, columns)}</span>
               {canEdit && (
                 <Button variant="ghost" size="icon-xs" className="ml-auto phone-add-issue" aria-label={`New ${STATUS[s].label} issue`} aria-haspopup="dialog" onClick={() => onAdd(s)}>
                   <Plus /><span data-mobile-only className="hidden">Add</span>
@@ -371,9 +383,37 @@ function BoardView({ rows, canEdit, base, onAdd, tree }: { rows: Row[]; canEdit:
                 </li>
               ))}
             </ol>
+            <ClosedMore status={s} columns={columns} onMore={onMore} className="px-3 pb-2" />
           </section>
         );
       })}
     </div>
   );
+}
+
+/**
+ * Done and Canceled show their most recently closed issues first. When there are more, it says how
+ * many are shown of how many, and loads the next ones on request. Filters apply to the shown ones.
+ */
+function ClosedMore({ status, columns, onMore, className }: { status: Status; columns: Columns; onMore: () => void; className?: string }) {
+  if (status !== 'done' && status !== 'canceled') return null;
+  const c = columns[status];
+  if (c.shown >= c.total && !c.capped) return null;
+  return (
+    <p className={cn('flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground', className)}>
+      Showing the latest {c.shown.toLocaleString()} of {c.total.toLocaleString()}
+      {c.capped ? '+' : ''}
+      <Button variant="link" size="xs" className="h-auto p-0" onClick={onMore}>
+        Show {Math.min(CLOSED_PAGE, c.total - c.shown || CLOSED_PAGE).toLocaleString()} more
+      </Button>
+    </p>
+  );
+}
+
+/** A column's count. A closed column not loaded in full says how many there are in all. */
+function countOf(status: Status, shown: number, columns: Columns) {
+  if (status !== 'done' && status !== 'canceled') return String(shown);
+  const c = columns[status];
+  if (c.shown >= c.total && !c.capped) return String(shown);
+  return `${shown} of ${c.total.toLocaleString()}${c.capped ? '+' : ''}`;
 }

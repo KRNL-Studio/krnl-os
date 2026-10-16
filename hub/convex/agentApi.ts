@@ -29,6 +29,7 @@ import { mentionIds, plain } from './lib/mentions';
 import { notify } from './lib/notify';
 import { pickColor, projectKey } from './lib/colors';
 import { takeVisible } from './lib/scan';
+import { closestProject, freeKey, projectNamed, workspaceProjects } from './lib/projectKeys';
 
 type Ctx = MutationCtx;
 type Args = Record<string, unknown>;
@@ -210,20 +211,26 @@ async function* issueProjects(ctx: Ctx, me: Doc<'members'>, project?: Doc<'proje
 export async function projectFor(ctx: Ctx, me: Doc<'members'>, ref: string | undefined, create = false) {
   if (!ref) return undefined;
   const id = ctx.db.normalizeId('projects', ref);
-  const all = await ctx.db.query('projects').withIndex('by_workspaceId_and_order', (q) => q.eq('workspaceId', me.workspaceId)).take(500);
-  const p = (id && all.find((x) => x._id === id)) || all.find((x) => x.name.toLowerCase() === ref.toLowerCase() || x.key.toLowerCase() === ref.toLowerCase());
+  const all = await workspaceProjects(ctx, me.workspaceId);
+  const visible = await visibleProjectIds(ctx, me);
+  const seen = visible === 'all' ? all : all.filter((x) => visible.has(x._id));
+  const p = (id && all.find((x) => x._id === id)) || projectNamed(seen, ref);
+  const lower = ref.trim().toLowerCase();
+  if (!p && all.some((x) => x.name.toLowerCase() === lower || x.key.toLowerCase() === lower)) fail('not_found', `No project "${ref}"`);
   if (p) {
-    const visible = await visibleProjectIds(ctx, me);
     if (visible !== 'all' && !visible.has(p._id)) fail('not_found', `No project "${ref}"`);
     return p;
   }
-  if (!create) fail('not_found', `No project "${ref}". atlas_projects lists them.`);
+  if (!create) {
+    const near = closestProject(seen, ref);
+    fail('not_found', `No project "${ref}". ${near ? `Did you mean "${near.name}" (${near.key})? ` : ''}atlas_projects lists them.`);
+  }
   if (me.role === 'guest') fail('forbidden', 'This agent cannot create projects');
   const last = all.reduce((m, x) => Math.max(m, x.order), 0);
   const pid = await ctx.db.insert('projects', {
     workspaceId: me.workspaceId,
     name: ref.trim().slice(0, 80),
-    key: projectKey(ref),
+    key: freeKey(all, projectKey(ref)),
     color: pickColor(ref),
     status: 'active',
     nextIssueNumber: 1,
@@ -248,8 +255,11 @@ async function findIssue(ctx: Ctx, me: Doc<'members'>, ref: string) {
   }
   const m = /^([A-Za-z0-9]+)-(\d+)$/.exec(ref.trim());
   if (m) {
-    const projects = await ctx.db.query('projects').withIndex('by_workspaceId_and_order', (q) => q.eq('workspaceId', me.workspaceId)).take(500);
-    const p = projects.find((x) => x.key.toLowerCase() === m[1].toLowerCase());
+    const projects = await workspaceProjects(ctx, me.workspaceId);
+    const sharing = projects.filter((x) => x.key.toLowerCase() === m[1].toLowerCase());
+    if (sharing.length > 1)
+      fail('conflict', `${m[1].toUpperCase()} is the key of more than one project: ${sharing.map((x) => x.name).join(', ')}. Use the issue's id, or rename a key in project settings.`);
+    const p = sharing[0];
     if (p) {
       const i = await ctx.db.query('issues').withIndex('by_projectId_and_number', (q) => q.eq('projectId', p._id).eq('number', Number(m[2]))).unique();
       if (i) return i;
@@ -330,6 +340,7 @@ async function issueOut(ctx: QueryCtx, i: Doc<'issues'>, ac: Access) {
     project: p?.name,
     ...(i.folderId ? { folder: folderPath(await ac.folders(), i.folderId) } : {}),
     description: i.description,
+    description_revision: i.descriptionRevision ?? 0,
   };
 }
 
@@ -1042,7 +1053,8 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const made = [];
     for (const item of items.slice(0, 50)) {
       const merged = { ...a, ...item };
-      const project = (await projectFor(ctx, me, str(merged, 'project') ?? fail('bad_request', 'project is required'), true))!;
+      // A new project only when asked for: a mistyped name must not become one.
+      const project = (await projectFor(ctx, me, str(merged, 'project') ?? fail('bad_request', 'project is required'), merged.create_project === true))!;
       const folder = await folderFor(access(ctx, me), project, str(merged, 'folder', 200));
       const assignee = await memberFor(ctx, me, str(merged, 'assignee'));
       const statusIn = str(merged, 'status', 20);
@@ -1069,6 +1081,10 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       if (holder && holder._id !== me._id && holder.kind === 'agent' && i.status === 'in_progress') {
         fail('conflict', `${holder.name} already holds this issue`);
       }
+      // A person's issue is theirs until they hand it over, or the agent says plainly that it takes it.
+      if (holder && holder._id !== me._id && holder.kind === 'human' && !holder.removed && a.take_over !== true) {
+        fail('conflict', `This issue is assigned to ${holder.name}. Ask them first, or pass take_over: true to take it from them.`);
+      }
       await updateIssue(ctx, me, i._id, { assigneeId: me._id, status: 'in_progress' });
       await setStatus(ctx, me, { doing: `working on ${(await issueOut(ctx, i, access(ctx, me))).key}` });
     }
@@ -1077,6 +1093,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     await updateIssue(ctx, me, i._id, {
       title: str(a, 'title', 300),
       description: str(a, 'description'),
+      descriptionRevision: typeof a.description_revision === 'number' ? a.description_revision : undefined,
       status: statusIn ? (STATUS_ALIASES[statusIn] ?? statusIn) : undefined,
       priority: typeof a.priority === 'number' ? a.priority : undefined,
       assigneeId: assigneeRef === null ? null : assigneeRef ? (await memberFor(ctx, me, assigneeRef))!._id : undefined,

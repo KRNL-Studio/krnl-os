@@ -50,35 +50,84 @@ async function readableProject(ctx: QueryCtx, projectId: Id<'projects'>) {
   return atLeast(perms.issues, 'view') ? { project, me, perms, ac } : null;
 }
 
-const CLOSED: readonly Status[] = ['done', 'canceled'];
+/**
+ * Walks an index in order and keeps the rows `keep` accepts, up to `limit`. Rows that are refused
+ * (closed, or in a folder this member cannot open) do not count towards the limit, so they cannot
+ * push visible rows out. `truncated` says whether more visible rows came after the last one kept.
+ * With `countTo`, it reads on past the limit to count the visible rows, up to that many (`capped`).
+ */
+async function collectVisible<T>(rows: AsyncIterable<T>, limit: number, keep: (row: T) => Promise<boolean>, countTo?: number) {
+  const out: T[] = [];
+  let total = 0;
+  for await (const row of rows) {
+    if (!(await keep(row))) continue;
+    total++;
+    if (out.length < limit) out.push(row);
+    else if (!countTo || total > countTo) return { rows: out, truncated: true, total: total - 1, capped: !!countTo };
+  }
+  return { rows: out, truncated: total > out.length, total, capped: false };
+}
 
-/** Every issue in a project that I can see, by status and rank. */
+const CLOSED: readonly Status[] = ['done', 'canceled'];
+/** Closed issues shown per column until the reader asks for more. */
+export const CLOSED_PAGE = 200;
+/** Closed issues counted per column; past this the count says "at least". */
+const CLOSED_COUNT_MAX = 5000;
+const OPEN_MAX = 1000;
+const column = v.object({ shown: v.number(), total: v.number(), capped: v.optional(v.boolean()) });
+
+/**
+ * Every issue in a project that I can see, by status and rank. Done and Canceled can grow without
+ * end, so they show the most recently closed first, `closedLimit` of them, with how many there are.
+ */
 export const list = query({
-  args: { projectId: v.id('projects') },
+  args: { projectId: v.id('projects'), closedLimit: v.optional(v.number()) },
   returns: v.union(
     v.null(),
-    v.object({ rows: v.array(row), canEdit: v.boolean(), canComment: v.boolean(), truncated: v.boolean() }),
+    v.object({
+      rows: v.array(row),
+      canEdit: v.boolean(),
+      canComment: v.boolean(),
+      truncated: v.boolean(),
+      columns: v.object({ done: column, canceled: column }),
+    }),
   ),
-  handler: async (ctx, { projectId }) => {
+  handler: async (ctx, { projectId, closedLimit }) => {
     const r = await readableProject(ctx, projectId);
     if (!r) return null;
+    const closedShown = Math.max(1, Math.min(CLOSED_COUNT_MAX, Math.floor(closedLimit ?? CLOSED_PAGE)));
     const rows = [];
     let truncated = false;
+    const columns = { done: { shown: 0, total: 0 }, canceled: { shown: 0, total: 0 } } as Record<
+      'done' | 'canceled',
+      { shown: number; total: number; capped?: boolean }
+    >;
     const people = new Map<string, Awaited<ReturnType<typeof personOf>>>();
     for (const status of STATUSES) {
-      const found = await takeVisible(
-        ctx.db.query('issues').withIndex('by_projectId_and_status_and_rank', (q) => q.eq('projectId', projectId).eq('status', status)),
-        CLOSED.includes(status) ? 200 : 1000,
-        (issue) => r.ac.open(issue.folderId),
+      const closed = status === 'done' || status === 'canceled';
+      const index = ctx.db
+        .query('issues')
+        .withIndex('by_projectId_and_status_and_rank', (q) => q.eq('projectId', projectId).eq('status', status));
+      // A card moved into a column goes to its end, so the highest ranks in a closed column are the latest closed.
+      const found = await collectVisible(closed ? index.order('desc') : index, closed ? closedShown : OPEN_MAX, (issue) =>
+        r.ac.open(issue.folderId),
+        closed ? CLOSED_COUNT_MAX : undefined,
       );
-      truncated ||= found.truncated;
+      if (closed) columns[status] = { shown: found.rows.length, total: found.total, ...(found.capped ? { capped: true } : {}) };
+      else truncated ||= found.truncated;
       for (const issue of found.rows) {
         const a = issue.assigneeId;
         if (a && !people.has(a)) people.set(a, await personOf(ctx, a));
         rows.push({ issue, assignee: a ? people.get(a) : undefined, key: `${r.project.key}-${issue.number}` });
       }
     }
-    return { rows, canEdit: atLeast(r.perms.issues, 'edit'), canComment: atLeast(r.perms.issues, 'comment'), truncated };
+    return {
+      rows,
+      canEdit: atLeast(r.perms.issues, 'edit'),
+      canComment: atLeast(r.perms.issues, 'comment'),
+      truncated,
+      columns,
+    };
   },
 });
 
@@ -193,10 +242,14 @@ async function nextRank(ctx: QueryCtx, projectId: Id<'projects'>, status: Status
   return (last?.rank ?? 0) + 1024;
 }
 
-async function validAssignee(ctx: QueryCtx, workspaceId: Id<'workspaces'>, id: Id<'members'> | undefined) {
+/** Someone an issue can be given to: in the workspace, and able to see the issue where it is filed. */
+async function validAssignee(ctx: QueryCtx, project: Doc<'projects'>, folderId: Id<'folders'> | undefined, id: Id<'members'> | undefined) {
   if (!id) return undefined;
   const m = await ctx.db.get('members', id);
-  if (!m || m.workspaceId !== workspaceId || m.removed) fail('bad_request', 'That person is not in this workspace');
+  if (!m || m.workspaceId !== project.workspaceId || m.removed) fail('bad_request', 'That person is not in this workspace');
+  const theirs = access(ctx, m);
+  if (!atLeast((await theirs.perms(project._id)).issues, 'view') || !(await theirs.open(folderId)))
+    fail('bad_request', `${m.name} cannot see issues in ${project.name}${folderId ? ' in that folder' : ''}. Give them access first.`);
   return m;
 }
 
@@ -232,7 +285,7 @@ export async function createIssue(ctx: MutationCtx, me: Doc<'members'>, a: Creat
   await assertCanAt(ctx, me, { projectId: project._id, folderId: a.folderId }, 'issues', 'edit');
   const title = a.title.trim().slice(0, 300);
   if (!title) fail('bad_request', 'Give the issue a title');
-  const assignee = await validAssignee(ctx, me.workspaceId, a.assigneeId);
+  const assignee = await validAssignee(ctx, project, a.folderId, a.assigneeId);
   const status = a.status ?? 'todo';
   const number = project.nextIssueNumber;
   await ctx.db.patch('projects', project._id, { nextIssueNumber: number + 1 });
@@ -288,13 +341,22 @@ function validDate(d: string | undefined) {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(d)) fail('bad_request', 'Dates are YYYY-MM-DD');
   return d;
 }
+export const LABEL_MAX = 30;
+export const LABELS_MAX = 10;
+/** Labels are kept lower case and once each. One that is too long, or too many, is refused rather than cut. */
 function cleanLabels(labels: string[]) {
-  return [...new Set(labels.map((l) => l.trim().toLowerCase().slice(0, 30)).filter(Boolean))].slice(0, 10);
+  const clean = [...new Set(labels.map((l) => l.trim().toLowerCase()).filter(Boolean))];
+  const long = clean.find((l) => l.length > LABEL_MAX);
+  if (long) fail('bad_request', `Labels can be at most ${LABEL_MAX} characters: "${long}" has ${long.length}`);
+  if (clean.length > LABELS_MAX) fail('bad_request', `An issue can have at most ${LABELS_MAX} labels, not ${clean.length}`);
+  return clean;
 }
 
 export type UpdateIssueArgs = {
   title?: string;
   description?: string;
+  /** The description revision the writer read. A save over a newer description is refused. */
+  descriptionRevision?: number;
   status?: Status;
   priority?: number;
   assigneeId?: Id<'members'> | null;
@@ -319,7 +381,16 @@ export async function updateIssue(ctx: MutationCtx, me: Doc<'members'>, issueId:
       changes.push(`renamed it to “${t}”`);
     }
   }
-  if (a.description !== undefined && a.description !== issue.description) patch.description = a.description.slice(0, 50000);
+  if (a.description !== undefined && a.description.slice(0, 50000) !== (issue.description ?? '')) {
+    const revision = issue.descriptionRevision ?? 0;
+    if (a.descriptionRevision !== undefined && a.descriptionRevision !== revision)
+      fail('conflict', 'The description changed since you opened it. Copy your text, reload, and add it to the new version.');
+    await keepDescription(ctx, issue);
+    patch.description = a.description.slice(0, 50000);
+    patch.descriptionRevision = revision + 1;
+    patch.descriptionBy = me._id;
+    changes.push('edited the description');
+  }
   if (a.status !== undefined && a.status !== issue.status) {
     patch.status = a.status;
     patch.rank = await nextRank(ctx, issue.projectId, a.status);
@@ -332,7 +403,7 @@ export async function updateIssue(ctx: MutationCtx, me: Doc<'members'>, issueId:
   }
   let newAssignee: Doc<'members'> | undefined;
   if (a.assigneeId !== undefined && (a.assigneeId ?? undefined) !== issue.assigneeId) {
-    newAssignee = await validAssignee(ctx, issue.workspaceId, a.assigneeId ?? undefined);
+    newAssignee = await validAssignee(ctx, project, issue.folderId, a.assigneeId ?? undefined);
     patch.assigneeId = newAssignee?._id;
     changes.push(newAssignee ? `assigned it to ${newAssignee.name}` : 'unassigned it');
   }
@@ -367,11 +438,58 @@ export async function updateIssue(ctx: MutationCtx, me: Doc<'members'>, issueId:
   }
 }
 
+const DESCRIPTIONS_KEPT = 50;
+
+/** Keeps the description an edit replaces, and only the latest few of those per issue. */
+async function keepDescription(ctx: MutationCtx, issue: Doc<'issues'>) {
+  if (!issue.description) return;
+  await ctx.db.insert('issueDescriptions', {
+    issueId: issue._id,
+    revision: issue.descriptionRevision ?? 0,
+    description: issue.description,
+    authorId: issue.descriptionBy ?? issue.creatorId,
+  });
+  const kept = await ctx.db
+    .query('issueDescriptions')
+    .withIndex('by_issueId_and_revision', (q) => q.eq('issueId', issue._id))
+    .order('desc')
+    .take(DESCRIPTIONS_KEPT + 5);
+  for (const old of kept.slice(DESCRIPTIONS_KEPT)) await ctx.db.delete('issueDescriptions', old._id);
+}
+
+/** The descriptions an issue had before its current one, newest first. */
+export const descriptionHistory = query({
+  args: { issueId: v.id('issues') },
+  returns: v.array(
+    v.object({ revision: v.number(), description: v.string(), author: v.optional(person), savedAt: v.number() }),
+  ),
+  handler: async (ctx, { issueId }) => {
+    const issue = await ctx.db.get('issues', issueId);
+    const r = issue ? await readableProject(ctx, issue.projectId) : null;
+    if (!issue || !r || !(await r.ac.open(issue.folderId))) return [];
+    const rows = await ctx.db
+      .query('issueDescriptions')
+      .withIndex('by_issueId_and_revision', (q) => q.eq('issueId', issueId))
+      .order('desc')
+      .take(DESCRIPTIONS_KEPT);
+    const cache = lookups(ctx);
+    return await Promise.all(
+      rows.map(async (row) => ({
+        revision: row.revision,
+        description: row.description,
+        author: await cache.person(row.authorId),
+        savedAt: row._creationTime,
+      })),
+    );
+  },
+});
+
 export const update = mutation({
   args: {
     issueId: v.id('issues'),
     title: v.optional(v.string()),
     description: v.optional(v.string()),
+    descriptionRevision: v.optional(v.number()),
     status: v.optional(issueStatus),
     priority: v.optional(v.number()),
     assigneeId: v.optional(v.union(v.id('members'), v.null())),
@@ -399,18 +517,31 @@ async function beside(ctx: QueryCtx, issue: Doc<'issues'>, id: Id<'issues'>, sta
   return card;
 }
 
-/** Renumbers a column, in its order with `issue` put just below `above`, so there is room again between cards. */
-async function reorder(ctx: MutationCtx, issue: Doc<'issues'>, status: Status, above: Doc<'issues'>) {
+/** Renumbers a column, in its order with `issue` put just below `above` (at the top when null), so there is room again between cards. */
+async function reorder(ctx: MutationCtx, issue: Doc<'issues'>, status: Status, above: Doc<'issues'> | null) {
   const order = await ctx.db
     .query('issues')
     .withIndex('by_projectId_and_status_and_rank', (q) => q.eq('projectId', issue.projectId).eq('status', status))
     .filter((q) => q.neq(q.field('_id'), issue._id))
     .take(COLUMN_MAX);
-  order.splice(order.findIndex((c) => c._id === above._id) + 1, 0, issue);
+  order.splice(above ? order.findIndex((c) => c._id === above._id) + 1 : 0, 0, issue);
   for (const [i, c] of order.entries()) {
     const rank = (i + 1) * 1024;
     if (c.rank !== rank || c._id === issue._id) await ctx.db.patch('issues', c._id, { rank });
   }
+}
+
+/** The card right next to `card` in its whole column, filtered or not: the next one down, or up. */
+async function neighbour(ctx: QueryCtx, issue: Doc<'issues'>, card: Doc<'issues'>, down: boolean) {
+  const rows = await ctx.db
+    .query('issues')
+    .withIndex('by_projectId_and_status_and_rank', (q) => {
+      const column = q.eq('projectId', card.projectId).eq('status', card.status);
+      return down ? column.gt('rank', card.rank) : column.lt('rank', card.rank);
+    })
+    .order(down ? 'asc' : 'desc')
+    .take(2);
+  return rows.find((c) => c._id !== issue._id) ?? null;
 }
 
 /** Drag on the board: into a column, between two cards. */
@@ -430,13 +561,19 @@ export const move = mutation({
     const above = before ? await beside(ctx, issue, before, status) : null;
     const below = after ? await beside(ctx, issue, after, status) : null;
     if (status !== issue.status) await updateIssue(ctx, me, issueId, { status });
-    if (above && below) {
-      const rank = (above.rank + below.rank) / 2;
-      // Halving runs out of floating-point room after about 40 drops into one gap. Then the column is renumbered.
-      if (above.rank < rank && rank < below.rank) await ctx.db.patch('issues', issueId, { rank });
-      else await reorder(ctx, issue, status, above);
-    } else if (above) await ctx.db.patch('issues', issueId, { rank: above.rank + 1024 });
-    else if (below) await ctx.db.patch('issues', issueId, { rank: below.rank - 1024 });
+    // A filtered board shows only some cards, so the cards dropped between may have hidden ones
+    // between them. The card goes right after the one above (or right before the one below), between
+    // it and its real neighbour, so it never lands on a hidden card's rank.
+    const [upper, lower] = above
+      ? [above, await neighbour(ctx, issue, above, true)]
+      : below
+        ? [await neighbour(ctx, issue, below, false), below]
+        : [null, null];
+    if (!upper && !lower) return null;
+    const rank = !upper ? lower!.rank - 1024 : !lower ? upper.rank + 1024 : (upper.rank + lower.rank) / 2;
+    // Halving runs out of floating-point room after about 40 drops into one gap. Then the column is renumbered.
+    if ((!upper || upper.rank < rank) && (!lower || rank < lower.rank)) await ctx.db.patch('issues', issueId, { rank });
+    else await reorder(ctx, issue, status, upper);
     return null;
   },
 });
@@ -501,6 +638,14 @@ export const remove = mutation({
       const batch = await ctx.db.query('issueActivity').withIndex('by_issueId', (q) => q.eq('issueId', issueId)).take(500);
       if (!batch.length) break;
       for (const a of batch) await ctx.db.delete('issueActivity', a._id);
+    }
+    for (;;) {
+      const batch = await ctx.db
+        .query('issueDescriptions')
+        .withIndex('by_issueId_and_revision', (q) => q.eq('issueId', issueId))
+        .take(500);
+      if (!batch.length) break;
+      for (const d of batch) await ctx.db.delete('issueDescriptions', d._id);
     }
     await ctx.db.delete('issues', issueId);
     return null;
