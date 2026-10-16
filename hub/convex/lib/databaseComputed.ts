@@ -8,6 +8,7 @@ import {
 } from '../../shared/databaseFormula';
 import type { Doc, Id } from '../_generated/dataModel';
 import type { MutationCtx, QueryCtx } from '../_generated/server';
+import { internal } from '../_generated/api';
 import { access, fail } from './access';
 import {
   computed,
@@ -358,6 +359,29 @@ export async function validateComputed(ctx: Ctx, me: Doc<'members'>, database: D
   }
 }
 
+/** How often stored values of formulas that read now() are computed again, so filters and sorts follow the clock. */
+export const TIME_REFRESH_MS = 15 * 60_000;
+/** Whether a stored value can go stale with time alone: a formula in the database calls now(). */
+export function readsClock(database: Doc<'databases'>) {
+  return (
+    !!database.storedComputed?.length &&
+    database.properties.some((p) => p.type === 'formula' && /\bnow\s*\(/.test(p.settings?.formula?.expression ?? ''))
+  );
+}
+/** Starts the refresh rounds for a database whose stored values read the clock, unless a round is already due. */
+export async function scheduleTimeRefresh(ctx: MutationCtx, database: Doc<'databases'>) {
+  if (!readsClock(database)) return;
+  // A round that is more than one period overdue has stopped, so a new one starts.
+  if (database.timeRefreshAt && database.timeRefreshAt > Date.now() - TIME_REFRESH_MS) return;
+  const at = Date.now() + TIME_REFRESH_MS;
+  await ctx.db.patch('databases', database._id, { timeRefreshAt: at });
+  await ctx.scheduler.runAt(at, internal.databases.refreshTimeFormulas, { databaseId: database._id, at });
+}
+/** Computes one page of rows again and writes the stored values that changed. */
+export async function storeComputedRows(ctx: MutationCtx, database: Doc<'databases'>, rows: DatabaseRow[]) {
+  await storeRows(ctx, database, rows);
+}
+
 async function storeRows(ctx: MutationCtx, database: Doc<'databases'>, rows: DatabaseRow[]) {
   const ids = database.storedComputed ?? [];
   if (!ids.length) return;
@@ -383,9 +407,13 @@ export async function storeComputed(ctx: MutationCtx, database: Doc<'databases'>
   const ids = [...new Set([...(database.storedComputed ?? []), ...requested])].filter((id) =>
     database.properties.some((p) => p.id === id && computed(p.type)),
   );
-  if (!ids.length || ids.every((id) => database.storedComputed?.includes(id))) return;
+  if (!ids.length || ids.every((id) => database.storedComputed?.includes(id))) {
+    await scheduleTimeRefresh(ctx, database);
+    return;
+  }
   await ctx.db.patch('databases', database._id, { storedComputed: ids });
   database = { ...database, storedComputed: ids };
+  await scheduleTimeRefresh(ctx, database);
   let after = -1;
   while (true) {
     const rows = await ctx.db

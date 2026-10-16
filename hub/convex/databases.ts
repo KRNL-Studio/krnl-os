@@ -1,5 +1,6 @@
 import { v } from 'convex/values';
-import { mutation, query, type MutationCtx, type QueryCtx } from './_generated/server';
+import { internalMutation, mutation, query, type MutationCtx, type QueryCtx } from './_generated/server';
+import { internal } from './_generated/api';
 import type { Doc, Id } from './_generated/dataModel';
 import { access, assertCanAt, atLeast, fail, memberOf, requireMember, type Level } from './lib/access';
 import { visibleFolder } from './folders';
@@ -37,6 +38,7 @@ import {
 
 import {
   resolveRelations,
+  presetRelations,
   prepareRelations,
   syncRelations,
   clearIncoming,
@@ -56,6 +58,9 @@ import {
   refreshDatabaseComputed,
   syncStoredComputed,
   prepareLocalComputed,
+  readsClock,
+  scheduleTimeRefresh,
+  storeComputedRows,
 } from './lib/databaseComputed';
 import { newId } from '../server/engine/ids';
 import { requestForView } from '../shared/databaseViewRequest';
@@ -172,10 +177,34 @@ export async function queryFor(ctx: Ctx, me: Doc<'members'>, databaseId: Id<'dat
   if (request.filters)
     request = { ...request, filters: await resolveRelationFilters(ctx, me, database.properties, request.filters) };
   await assertComputedVisible(ctx, me, database, computedReferences(database.properties, request));
+  request = { ...request, labels: await sortLabels(ctx, me, database.properties, request) };
   const result = await databaseView(databaseId, database.properties, request);
   result.rows = await computeRows(ctx, me, database, result.rows);
   result.rows = await relationRows(ctx, me, database, result.rows);
   return result;
+}
+/** The names that choice and person sorts order by: option names, and member names in this workspace. */
+async function sortLabels(ctx: Ctx, me: Doc<'members'>, properties: Property[], request: ViewRequest) {
+  const labels: Record<string, Record<string, string>> = {};
+  let names: Record<string, string> | undefined;
+  for (const sort of request.sorts ?? []) {
+    const property = properties.find((p) => p.id === sort.propertyId);
+    if (!property) continue;
+    if (['select', 'status', 'multi_select'].includes(property.type))
+      labels[property.id] = Object.fromEntries((property.settings?.options ?? []).map((o) => [o.id, o.name]));
+    if (['person', 'created_by', 'edited_by'].includes(property.type)) {
+      names ??= Object.fromEntries(
+        (
+          await ctx.db
+            .query('members')
+            .withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', me.workspaceId))
+            .take(1000)
+        ).map((m) => [m._id, m.name]),
+      );
+      labels[property.id] = names;
+    }
+  }
+  return labels;
 }
 export const view = query({
   args: { databaseId: v.id('databases'), request: v.any() },
@@ -419,7 +448,7 @@ export async function addFor(
   const preset = await templateFor(ctx, me, database, template);
   const defaults = validateValues(
     database.properties,
-    await resolveRelations(ctx, me, database.properties, resolveTemplateValues(preset?.values ?? {}, me)),
+    await presetRelations(ctx, me, database.properties, resolveTemplateValues(preset?.values ?? {}, me)),
   );
   const inputs: Values[] = [];
   for (const input of rows)
@@ -725,6 +754,7 @@ async function migrateRows(
   database: Doc<'databases'>,
   removed: Map<string, Set<string>>,
   filled: Set<string>,
+  deleted: Set<string> = new Set(),
 ) {
   let after = -1;
   while (true) {
@@ -736,6 +766,8 @@ async function migrateRows(
     const changed: Doc<'databaseRows'>[] = [];
     for (const row of rows) {
       const values: Values = { ...row.values };
+      // A deleted property takes its values with it, so they leave search and export too.
+      for (const id of deleted) delete values[id];
       for (const [id, gone] of removed) {
         const cell = values[id];
         if (Array.isArray(cell)) values[id] = cell.filter((option) => !gone.has(option));
@@ -787,11 +819,28 @@ export async function propertiesFor(
   await prunePresets(ctx, me, databaseId, properties);
   const removed = removedOptions(database.properties, properties);
   const filled = automaticToFill(database.properties, properties);
+  const deleted = new Set(database.properties.filter((p) => !properties.some((n) => n.id === p.id)).map((p) => p.id));
   await ctx.db.patch('databases', databaseId, { properties, computedRelations: computedRelations(properties) });
-  if (removed.size || filled.size) await migrateRows(ctx, { ...database, properties }, removed, filled);
+  if (removed.size || filled.size || deleted.size)
+    await migrateRows(ctx, { ...database, properties }, removed, filled, deleted);
   await syncStoredComputed(ctx, databaseId);
-  await refreshDatabaseComputed(ctx, databaseId);
+  // A save that changes nothing (Save on an unchanged formula) is how a person asks for its values again.
+  const resaved = stableSerialize(database.properties) === stableSerialize(properties);
+  if (resaved || computedInputsChanged(database.properties, properties))
+    await refreshDatabaseComputed(ctx, databaseId);
   return null;
+}
+/**
+ * Whether a schema save can change a formula or rollup result, so its rows need computing again. Pinning,
+ * hiding, colours and number formats cannot, and saving them must not walk every row.
+ */
+function computedInputsChanged(before: Property[], after: Property[]) {
+  if (![...before, ...after].some((p) => computed(p.type))) return false;
+  const reads = (p: Property) =>
+    computed(p.type) || p.type === 'relation'
+      ? stableSerialize(p)
+      : stableSerialize({ id: p.id, name: p.name, type: p.type, options: p.settings?.options?.map((o) => [o.id, o.name]) });
+  return stableSerialize(before.map(reads).sort()) !== stableSerialize(after.map(reads).sort());
 }
 export const properties = mutation({
   args: { databaseId: v.id('databases'), properties: v.array(databaseProperty) },
@@ -908,6 +957,80 @@ export const convertProperty = mutation({
         conversion: { propertyId: old.id, target: a.property, batchId: a.batchId, cursor: page.continueCursor },
       });
     return { cursor: page.isDone ? null : page.continueCursor, cleared };
+  },
+});
+/**
+ * Stops a paused or failing conversion. The property keeps its old type and every value, and the database
+ * unlocks at once. The values staged for the conversion are cleared in the background.
+ */
+export const cancelConversion = mutation({
+  args: { databaseId: v.id('databases') },
+  returns: v.null(),
+  handler: async (ctx, a) => {
+    const { database } = await signed(ctx, a.databaseId, 'edit');
+    if (!database.conversion) return null;
+    await ctx.db.patch('databases', database._id, { conversion: undefined });
+    await ctx.scheduler.runAfter(0, internal.databases.discardConversion, {
+      databaseId: database._id,
+      batchId: database.conversion.batchId,
+    });
+    return null;
+  },
+});
+export const discardConversion = internalMutation({
+  args: { databaseId: v.id('databases'), batchId: v.string(), after: v.optional(v.number()) },
+  returns: v.null(),
+  handler: async (ctx, a) => {
+    const changes = await ctx.db
+      .query('databaseChanges')
+      .withIndex('by_databaseId_and_batchId', (q) => q.eq('databaseId', a.databaseId).eq('batchId', a.batchId))
+      .take(200);
+    const staging = changes.filter((change) => change.pending);
+    for (const change of staging) await ctx.db.delete('databaseChanges', change._id);
+    const rows = await ctx.db
+      .query('databaseRows')
+      .withIndex('by_databaseId', (q) => q.eq('databaseId', a.databaseId).gt('_creationTime', a.after ?? -1))
+      .take(200);
+    const staged = rows
+      .filter((row) => row.pendingConversion?.batchId === a.batchId)
+      .map(({ pendingConversion: _staged, ...row }) => row);
+    if (staged.length) await replaceDocuments('databaseRows', staged);
+    if (staging.length === 200 || rows.length === 200)
+      await ctx.scheduler.runAfter(0, internal.databases.discardConversion, {
+        databaseId: a.databaseId,
+        batchId: a.batchId,
+        after: rows.length === 200 ? rows[rows.length - 1]._creationTime : a.after,
+      });
+    return null;
+  },
+});
+/**
+ * One round of refreshing stored formulas that read now(), a page of rows at a time. A round that a newer
+ * one replaced stops, and the last page books the next round while the database still needs it.
+ */
+export const refreshTimeFormulas = internalMutation({
+  args: { databaseId: v.id('databases'), at: v.number(), after: v.optional(v.number()) },
+  returns: v.null(),
+  handler: async (ctx, a) => {
+    const database = await ctx.db.get('databases', a.databaseId);
+    if (!database || database.timeRefreshAt !== a.at) return null;
+    if (database.archived || !readsClock(database)) {
+      await ctx.db.patch('databases', database._id, { timeRefreshAt: undefined });
+      return null;
+    }
+    const rows = await ctx.db
+      .query('databaseRows')
+      .withIndex('by_databaseId', (q) => q.eq('databaseId', database._id).gt('_creationTime', a.after ?? -1))
+      .take(200);
+    await storeComputedRows(ctx, database, rows);
+    if (rows.length === 200)
+      await ctx.scheduler.runAfter(0, internal.databases.refreshTimeFormulas, {
+        databaseId: database._id,
+        at: a.at,
+        after: rows[rows.length - 1]._creationTime,
+      });
+    else await scheduleTimeRefresh(ctx, { ...database, timeRefreshAt: undefined });
+    return null;
   },
 });
 export const history = query({

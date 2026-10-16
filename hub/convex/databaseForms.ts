@@ -5,9 +5,11 @@ import { access, fail, requireMember } from './lib/access';
 import { addFor, databaseFor, ensurePageFor } from './databases';
 import { validateCell, validateValues } from './lib/databaseValues';
 import { parseCell, type Values, type Property } from '../shared/databases';
-import { sha256 } from './keys';
+import { callerKey, sha256 } from './keys';
 import { formLimiter } from './databaseFormLimits';
 import { notify } from './lib/notify';
+import { presetRelations } from './lib/databaseRelations';
+import { validPresets } from './databaseTemplates';
 
 export type FormField = { propertyId: string; label: string; help: string; required: boolean };
 const field = v.object({ propertyId: v.string(), label: v.string(), help: v.string(), required: v.boolean() });
@@ -181,15 +183,14 @@ async function active(ctx: QueryCtx | MutationCtx, token: string) {
     !(await access(ctx, publisher).can(database, 'docs', 'edit'))
   )
     return null;
-  if (form.fields.some((f) => !database.properties.some((p) => p.id === f.propertyId && publicTypes.includes(p.type))))
-    return null;
-  try {
-    validateValues(database.properties, form.defaults);
-  } catch {
-    return null;
-  }
-  return { form, database, publisher };
+  // A question whose property was deleted or changed type is left out, and so is a default the schema no
+  // longer accepts, so one schema change cannot take the whole form down.
+  const fields = form.fields.filter((f) => liveField(database.properties, f));
+  const defaults = validPresets(database.properties, form.defaults, (v) => v);
+  return { form: { ...form, fields, defaults }, database, publisher };
 }
+export const liveField = (properties: Property[], f: FormField) =>
+  properties.some((p) => p.id === f.propertyId && publicTypes.includes(p.type));
 export const publicForm = internalQuery({
   args: { token: v.string() },
   returns: v.any(),
@@ -215,12 +216,14 @@ export const publicForm = internalQuery({
   },
 });
 export const attempt = internalMutation({
-  args: { token: v.string(), ipHash: v.string() },
+  args: { token: v.string() },
   returns: v.union(v.literal('ok'), v.literal('limited'), v.literal('unavailable')),
   handler: async (ctx, a) => {
     const current = await active(ctx, a.token);
     if (!current) return 'unavailable' as const;
-    const ip = await formLimiter.limit(ctx, 'formIP', { key: a.ipHash });
+    // Keyed by the address the transport reports (server/clientAddress.ts). A forwarded header the
+    // caller typed would let one sender rotate through as many buckets as it likes.
+    const ip = await formLimiter.limit(ctx, 'formIP', { key: await callerKey(ctx) });
     const form = await formLimiter.limit(ctx, 'formTotal', { key: current.form._id });
     return ip.ok && form.ok ? ('ok' as const) : ('limited' as const);
   },
@@ -269,12 +272,13 @@ export const submit = internalMutation({
       }
     }
     if (Object.keys(errors).length) return { errors };
-    validateValues(database.properties, { ...values, ...form.defaults });
+    const defaults = await presetRelations(ctx, publisher, database.properties, form.defaults);
+    validateValues(database.properties, { ...values, ...defaults });
     const result = await addFor(
       ctx,
       publisher,
       database._id,
-      [{ ...values, ...form.defaults }],
+      [{ ...values, ...defaults }],
       undefined,
       undefined,
       undefined,

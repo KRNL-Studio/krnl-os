@@ -82,6 +82,20 @@ function valuesFor(properties: Property[], input: unknown, members: Doc<'members
   }
   return validateValues(properties, values);
 }
+function choiceFor(property: Property, entry: unknown, members: Doc<'members'>[]): string {
+  const name = text(entry, 'Filter value').trim();
+  if (['person', 'created_by', 'edited_by'].includes(property.type))
+    return (
+      members.find((m) => !m.removed && (m._id === name || m.name.toLowerCase() === name.toLowerCase()))?._id ??
+      fail('bad_request', `No person ${name}`)
+    );
+  if (['select', 'status', 'multi_select'].includes(property.type))
+    return (
+      property.settings?.options?.find((o) => o.id === name || o.name.toLowerCase() === name.toLowerCase())?.id ??
+      fail('bad_request', `No option ${name} in ${property.name}`)
+    );
+  return name;
+}
 function filterFor(properties: Property[], raw: unknown, members: Doc<'members'>[], depth = 0): Filter {
   if (depth > 8) fail('bad_request', 'Too many filter groups');
   const filter = object(raw);
@@ -91,8 +105,20 @@ function filterFor(properties: Property[], raw: unknown, members: Doc<'members'>
   }
   const property = propertyFor(properties, filter.property ?? filter.propertyId);
   const op = text(filter.op, 'Filter condition') as Exclude<Filter, { filters: Filter[] }>['op'];
+  if (op === 'any_of' || op === 'none_of') {
+    // Each entry is an option or person, named by id or label. An unknown one is refused: it would match
+    // nothing, so none_of would match every row, and an update could reach the whole table.
+    const raw: unknown[] = Array.isArray(filter.value)
+      ? filter.value
+      : typeof filter.value === 'string'
+        ? filter.value.split(',')
+        : fail('bad_request', `${op} needs a list of values`);
+    return { propertyId: property.id, op, value: raw.map((entry) => choiceFor(property, entry, members)) };
+  }
   let value = ['empty', 'not_empty'].includes(op) ? undefined : valueFor(property, filter.value, members);
   if (op.includes('contains') && Array.isArray(value)) value = value[0] ?? '';
+  if (['select', 'status', 'multi_select'].includes(property.type) && typeof value === 'string')
+    value = choiceFor(property, value, members);
   return { propertyId: property.id, op, ...(value !== undefined ? { value } : {}) };
 }
 function requestFor(properties: Property[], a: Args, members: Doc<'members'>[]): ViewRequest {

@@ -74,6 +74,18 @@ export function PropertyEditor({
   const targets = useQuery(api.databaseRelations.targets, { databaseId });
   const update = useMutation(api.databases.properties);
   const convert = useMutation(api.databases.convertProperty);
+  const cancelConversion = useMutation(api.databases.cancelConversion);
+  const cancel = async () => {
+    setBusy(true);
+    try {
+      await cancelConversion({ databaseId });
+      toast.success('Conversion cancelled. No values changed.');
+    } catch (e) {
+      toast.error(errorText(e));
+    } finally {
+      setBusy(false);
+    }
+  };
   const back = () => {
     setDraft(null);
     setView({ step: 'list' });
@@ -246,10 +258,18 @@ export function PropertyEditor({
           <div className="space-y-4 px-4 pb-5 db-controls">
             {conversion && (
               <div className="rounded-lg border p-3 space-y-2">
-                <p className="text-sm">Conversion paused. Resume to finish changing {conversion.target.name}.</p>
-                <Button disabled={busy} onClick={() => void save()}>
-                  Resume conversion
-                </Button>
+                <p className="text-sm">
+                  Conversion paused. Resume to finish changing {conversion.target.name}, or cancel to keep its
+                  current type and values.
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  <Button disabled={busy} onClick={() => void save()}>
+                    Resume conversion
+                  </Button>
+                  <Button variant="outline" disabled={busy} onClick={() => void cancel()}>
+                    Cancel conversion
+                  </Button>
+                </div>
               </div>
             )}
             {view.step === 'list' && (

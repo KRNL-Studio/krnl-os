@@ -130,6 +130,8 @@ export default defineSchema({
     nextSequence: v.number(),
     storedComputed: v.optional(v.array(v.string())),
     computedLeases: v.optional(v.array(v.object({ propertyId: v.string(), expiresAt: v.number() }))),
+    /** When the next refresh of stored formulas that read now() is due. See lib/databaseComputed.ts. */
+    timeRefreshAt: v.optional(v.number()),
     computedRelations: v.optional(v.array(v.string())),
     defaultTemplateId: v.optional(v.id('databaseTemplates')),
     watchers: v.optional(v.array(v.id('members'))),

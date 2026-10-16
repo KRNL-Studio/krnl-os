@@ -45,6 +45,7 @@ import { useRows, type RowSource } from './useRows';
 import {
   groupId,
   localDay,
+  viewerZone,
   stableSerialize,
   type DatabaseRow,
   type Values,
@@ -679,7 +680,7 @@ export function DatabaseView({
         while (available.length < chunk.length && nextCursor) {
           const page: ViewResult = await backend.query(api.databases.view, {
             databaseId,
-            request: { ...request, today: localDay(), cursor: nextCursor, limit: 500 },
+            request: { ...request, today: localDay(), timeZone: viewerZone(), cursor: nextCursor, limit: 500 },
           });
           nextCursor = page.cursor;
           available.push(...page.rows.filter((r) => !seen.has(r._id) && writable(r)));
