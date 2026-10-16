@@ -25,6 +25,7 @@ import { requestForView } from '../../shared/databaseViewRequest';
 import {
   displayValue,
   localDay,
+  viewerZone,
   type CellValue,
   type DatabaseRow,
   type Property,
@@ -65,7 +66,7 @@ async function rowOrder(client: ReturnType<typeof useConvex>, data: RowData): Pr
   for (let page = 0; page < 25; page++) {
     const result: { rows: DatabaseRow[]; cursor: string | null } = await client.query(api.databases.view, {
       databaseId: data.database._id,
-      request: { ...request, today: localDay(), limit: 100, cursor },
+      request: { ...request, today: localDay(), timeZone: viewerZone(), limit: 100, cursor },
     });
     ids.push(...result.rows.map((row) => row._id));
     if (!result.cursor) break;

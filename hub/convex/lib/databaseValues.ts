@@ -184,10 +184,21 @@ export function searchText(properties: Property[], values: Values) {
 const choiceFilterTypes = ['select', 'status', 'multi_select', 'person', 'created_by', 'edited_by'];
 /** The date-valued result types the relative day conditions can test: dates and the automatic times. */
 const dayFilterTypes = ['date', 'created_time', 'edited_time'];
+/** An IANA zone name such as Asia/Kolkata, as the browser reports it. */
+export function validTimeZone(zone: unknown): zone is string {
+  if (typeof zone !== 'string' || zone.length > 64 || !/^[A-Za-z][A-Za-z0-9_+\-]*(\/[A-Za-z0-9_+\-]+)*$/.test(zone))
+    return false;
+  try {
+    new Intl.DateTimeFormat('en-GB', { timeZone: zone });
+    return true;
+  } catch {
+    return false;
+  }
+}
 const maxFilterList = 100;
 const maxFilterDays = 3650;
 
-export function validateConfig(properties: Property[], config: ViewConfig & { today?: unknown }) {
+export function validateConfig(properties: Property[], config: ViewConfig & { today?: unknown; timeZone?: unknown }) {
   const property = (id: string) => {
     const p = properties.find((p) => p.id === id);
     if (!p) fail('bad_request', 'Unknown view property');
@@ -254,6 +265,7 @@ export function validateConfig(properties: Property[], config: ViewConfig & { to
   if (config.filters) filter(config.filters);
   if (config.today !== undefined && (typeof config.today !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(config.today) || !validDate(config.today)))
     fail('bad_request', 'Invalid day');
+  if (config.timeZone !== undefined && !validTimeZone(config.timeZone)) fail('bad_request', 'Invalid time zone');
   if (config.sorts && (!Array.isArray(config.sorts) || config.sorts.length > 10))
     fail('bad_request', 'Use at most 10 sorts');
   for (const s of config.sorts ?? []) {

@@ -183,7 +183,14 @@ test('explicit datetimes compare by instant, and dates and floating times follow
     'Day',
     'Floating',
   ]);
-  expect(await filtered({ propertyId: 'when', op: 'equals', value: { start: '2026-10-10' } })).toEqual(['Day']);
+  // A day matches every value that falls on it (UTC here, as the request names no time zone).
+  expect(await filtered({ propertyId: 'when', op: 'equals', value: { start: '2026-10-10' } })).toEqual([
+    'Day',
+    'Floating',
+    'Offset',
+    'Same',
+    'Zulu',
+  ]);
   expect(await filtered({ propertyId: 'when', op: 'equals', value: { start: '2026-10-10T02:00:00Z' } })).toEqual([
     'Floating',
   ]);

@@ -45,8 +45,16 @@ export function boardMove(
         : after !== undefined
           ? after - 1024
           : 1024;
-  const assign = (p: Property, v: CellValue) =>
-    p.type === 'person' ? (v === null ? [] : Array.isArray(v) ? v : typeof v === 'string' ? [v] : []) : v;
+  // A person board shows a card in the column of its first person. Moving it swaps only that person,
+  // so the other people on the card stay. Unassigned clears them all, as the column says.
+  const assign = (p: Property, v: CellValue) => {
+    if (p.type !== 'person') return v;
+    if (v === null) return [];
+    const people = Array.isArray(row.values[p.id]) ? (row.values[p.id] as string[]) : [];
+    const next = typeof v === 'string' ? v : Array.isArray(v) ? (v[0] ?? null) : null;
+    if (next === null) return [];
+    return [next, ...people.slice(1).filter((id) => id !== next)];
+  };
   return {
     values: {
       [property.id]: assign(property, value),

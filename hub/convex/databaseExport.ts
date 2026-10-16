@@ -38,8 +38,8 @@ export const archivePage = query({
       rows.push({
         ...row,
         values: Object.fromEntries(
-          Object.entries(row.values).filter(
-            ([id]) => !database.properties.some((p) => p.id === id && computed(p.type)),
+          Object.entries(row.values).filter(([id]) =>
+            database.properties.some((p) => p.id === id && !computed(p.type)),
           ),
         ),
         computedErrors: undefined,

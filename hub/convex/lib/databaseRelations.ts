@@ -55,6 +55,32 @@ export async function resolveRelations(
   return out;
 }
 
+/**
+ * Relation presets (template values and form defaults) as they stand now. A linked row that was deleted
+ * or archived, or a database the writer can no longer see, drops out instead of failing the row.
+ */
+export async function presetRelations(ctx: Ctx, me: Doc<'members'>, properties: Property[], input: Values) {
+  const out = { ...input };
+  for (const p of properties.filter((p) => p.type === 'relation' && Array.isArray(input[p.id]))) {
+    try {
+      await targetFor(ctx, me, p);
+      const kept: string[] = [];
+      for (const ref of input[p.id] as unknown[]) {
+        if (typeof ref !== 'string') continue;
+        try {
+          kept.push(...((await resolveRelations(ctx, me, [p], { [p.id]: [ref] }))[p.id] as string[]));
+        } catch {
+          /* The linked row is gone. */
+        }
+      }
+      out[p.id] = [...new Set(kept)];
+    } catch {
+      delete out[p.id];
+    }
+  }
+  return out;
+}
+
 export async function prepareRelations(
   ctx: MutationCtx,
   me: Doc<'members'>,
