@@ -44,10 +44,10 @@ export function createAgentCall(cfg, {
       const data = await response.json().catch(() => ({}));
       // These actions read only. Unknown actions and all writes never retry.
       if (response.status === 429 && RETRYABLE_READS.has(action)) {
-        if (retry >= READ_RETRIES) throw new Error(`Atlas rate limit (${action}) persisted after ${READ_RETRIES} retries; export stopped. Try again later.`);
+        if (retry >= READ_RETRIES) throw new Error(`KRNL OS rate limit (${action}) persisted after ${READ_RETRIES} retries; export stopped. Try again later.`);
         const delay = retryDelay(response.headers.get('retry-after'), retry, now());
-        if (!Number.isFinite(delay) || delay > MAX_RETRY_WAIT) throw new Error(`Atlas rate limit (${action}) asks for a wait longer than 60 seconds; export stopped. Try again later.`);
-        onRetry(`Atlas rate limit (${action}); waiting ${delay / 1000}s before retry ${retry + 1}/${READ_RETRIES}.`);
+        if (!Number.isFinite(delay) || delay > MAX_RETRY_WAIT) throw new Error(`KRNL OS rate limit (${action}) asks for a wait longer than 60 seconds; export stopped. Try again later.`);
+        onRetry(`KRNL OS rate limit (${action}); waiting ${delay / 1000}s before retry ${retry + 1}/${READ_RETRIES}.`);
         await wait(delay);
         continue;
       }

@@ -5,12 +5,14 @@
       "configure": {
         "redirectUris": [
           "http://localhost:5173/callback",
+          "https://os.krnl.studio/callback",
           "https://atlas.krnl.studio/callback",
           "https://atlas-nine-eta.vercel.app/callback"
         ],
-        "appHomepageUrl": "https://atlas.krnl.studio",
+        "appHomepageUrl": "https://os.krnl.studio",
         "corsOrigins": [
           "http://localhost:5173",
+          "https://os.krnl.studio",
           "https://atlas.krnl.studio",
           "https://atlas-nine-eta.vercel.app"
         ]

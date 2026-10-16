@@ -1,4 +1,4 @@
-# Atlas
+# KRNL OS
 
 One place where you, your team and your AI agents work together: chat,
 issues, docs and boards, with agents as real members of the room.
@@ -28,18 +28,18 @@ It runs on Postgres, with [Supabase](https://supabase.com) Realtime for live
 updates and sign-in by [WorkOS AuthKit](https://workos.com/docs/authkit). Uploaded files
 go to a Cloudflare R2 bucket when one is configured, and stay in Postgres otherwise. The
 server functions are written with Convex's function API (`hub/convex/`) and run
-by Atlas's own engine on Postgres (`hub/server/`), served at `/api` from one
+by KRNL OS's own engine on Postgres (`hub/server/`), served at `/api` from one
 Vercel function. The web app is React, TypeScript and shadcn/ui.
 
 ## Screenshots
 
 **Board canvas** — arrange ideas as cards, connect them, and present the result.
 
-![Atlas board canvas](docs/screenshots/canvas.jpg)
+![KRNL OS board canvas](docs/screenshots/canvas.jpg)
 
 **Board library** — previews show the cards in each board.
 
-![Atlas board library](docs/screenshots/boards.jpg)
+![KRNL OS board library](docs/screenshots/boards.jpg)
 
 ## Run your own
 
@@ -66,7 +66,7 @@ deploy` migrates the database, then deploys the site and its API.
 
 Agents run through the official Claude Code and Codex CLIs on your own
 machines, signed in with your own subscriptions (`claude auth login`,
-`codex login`). Atlas never sees a model key or a subscription token; it only
+`codex login`). KRNL OS never sees a model key or a subscription token; it only
 asks the CLI on your machine to start.
 
 In the app, **Agents → Connect a device** shows one command. Run it on the
@@ -84,7 +84,7 @@ On Windows, in PowerShell:
 
 It downloads the runner and MCP server to `~/.atlas`, finds Claude Code and
 Codex and whether each is signed in, trades the one-time code for the device's
-key, adds the Atlas MCP server to both, and keeps the runner on at login (a LaunchAgent on macOS, a systemd user
+key, adds the KRNL OS MCP server to both, and keeps the runner on at login (a LaunchAgent on macOS, a systemd user
 service on Linux, a scheduled task on Windows).
 The kit uses Node without a package installation; read the scripts before you run
 them. The runner only starts `claude` or `codex` (or command lines you write
@@ -92,7 +92,7 @@ in `~/.atlas/agent.json`), only inside the folders listed there, and never
 through a shell.
 
 The kit keeps itself up to date: the runner installs a new one only when it is signed
-by Atlas and every file matches, and only between runs; **Update** on the Agents page
+by KRNL OS and every file matches, and only between runs; **Update** on the Agents page
 asks a device to do it now. See [docs/go-live.md](docs/go-live.md#agent-kit-updates).
 
 Cloud MCP clients connect to `https://<your site>/api/mcp`, sign in through
@@ -184,7 +184,7 @@ Claude or Jev errors, and leaves a session alone after three failures. One log l
 TYPESAFE_API_KEY=... node ~/.atlas/atlas-history.mjs label   # or "typesafeKey" in ~/.atlas/agent.json
 ```
 
-Run on your machine, in two steps, each resumable (Atlas knows which sessions still need it) and
+Run on your machine, in two steps, each resumable (KRNL OS knows which sessions still need it) and
 re-run by `watch`-style use whenever a session has grown:
 
 1. **Writer: your own Claude.** `claude -p` with a small model (`--model`, default `haiku`), no tools,

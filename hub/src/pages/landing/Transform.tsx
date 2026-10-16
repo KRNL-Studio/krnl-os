@@ -6,7 +6,7 @@ import { prefersReducedMotion, useInView } from './motion';
 
 /* The hero's before and after, in one browser window. Before: eleven tabs a
    team keeps open, piled up. After: each of those tabs has become one tile of
-   the Atlas dashboard, so nothing is closed, it just finds its place. It
+   the KRNL OS dashboard, so nothing is closed, it just finds its place. It
    tidies itself once it is on screen, and the toggle flips it either way. */
 
 type Rect = { x: number; y: number; w: number; h: number; r?: number };
@@ -106,12 +106,12 @@ export function Transform() {
   return (
     <div ref={wrap} className="relative">
       <div className="mb-5 flex flex-wrap items-center justify-center gap-x-4 gap-y-2">
-        <div className="inline-flex rounded-full bg-white p-1 shadow-[0_0_0_1px_var(--ink-06),0_4px_14px_-6px_rgb(23_20_31/0.2)]" role="tablist" aria-label="Before and after Atlas">
+        <div className="inline-flex rounded-full bg-white p-1 shadow-[0_0_0_1px_var(--ink-06),0_4px_14px_-6px_rgb(23_20_31/0.2)]" role="tablist" aria-label="Before and after KRNL OS">
           <button type="button" role="tab" aria-selected={!tidy} onClick={() => choose(false)} className={cn('h-9 rounded-full px-4 text-base font-medium transition-colors', !tidy ? 'bg-[var(--ink)] text-white' : 'text-[var(--ink-60)] hover:text-[var(--ink)]')}>
             Before
           </button>
           <button type="button" role="tab" aria-selected={tidy} onClick={() => choose(true)} className={cn('flex h-9 items-center gap-1.5 rounded-full px-4 text-base font-medium transition-colors', tidy ? 'bg-[var(--ink)] text-white' : 'text-[var(--ink-60)] hover:text-[var(--ink)]')}>
-            <Sparkles className="size-3.5" aria-hidden /> With Atlas
+            <Sparkles className="size-3.5" aria-hidden /> With KRNL OS
           </button>
         </div>
         <span className="l-serif text-xl text-[var(--iris)]">{tidy ? 'every tab found its room' : 'watch them find their places'}</span>
@@ -125,7 +125,7 @@ export function Transform() {
             role="img"
             aria-label={
               tidy
-                ? 'The Atlas dashboard: chat, issues, docs, boards, inbox, agents and your team, each in its own tile'
+                ? 'The KRNL OS dashboard: chat, issues, docs, boards, inbox, agents and your team, each in its own tile'
                 : 'Eleven browser tabs piled on top of each other: chat, a tracker, a terminal, docs, mail and more'
             }
           >
@@ -155,7 +155,7 @@ function Chrome({ tidy, narrow }: { tidy: boolean; narrow: boolean }) {
       </span>
       {tidy ? (
         <span key="one" className="demo-pop flex h-8 items-center gap-2 rounded-t-lg bg-white px-3 text-[12px] font-medium shadow-[0_0_0_1px_var(--ink-06)]">
-          <Logo className="size-4" /> Atlas · KRNL
+          <Logo className="size-4" /> KRNL OS
         </span>
       ) : (
         <span key="many" className="flex min-w-0 flex-1 gap-1">
@@ -418,7 +418,7 @@ function Tidy({ k, narrow, on }: { k: Key; narrow: boolean; on: boolean }) {
               <i className="size-1.5 rounded-full" style={{ background: c }} /> {l}
             </div>
           ))}
-          <div className="flex items-center gap-2 px-2 py-1.5 text-[var(--ink-60)]"><i className="size-2.5 rounded-[3px] bg-[var(--lilac)]" /> Atlas</div>
+          <div className="flex items-center gap-2 px-2 py-1.5 text-[var(--ink-60)]"><i className="size-2.5 rounded-[3px] bg-[var(--lilac)]" /> KRNL OS</div>
           <div className="flex items-center gap-2 px-2 py-1.5 text-[var(--ink-60)]"><i className="size-2.5 rounded-[3px] bg-[var(--peach)]" /> Launch site</div>
           <div className="mt-auto flex items-center gap-2 px-1.5 py-1">
             <Av n="Rohit A" c="var(--peach)" size={24} />

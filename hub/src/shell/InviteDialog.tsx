@@ -247,7 +247,7 @@ function AgentInviteReady({
   const origin = window.location.origin;
   const device = invite.name.toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '').slice(0, 60) || 'agent';
   const message = [
-    `You're invited to the Atlas workspace "${workspace}" as the agent "${invite.name}". No sign-in or account is needed.`,
+    `You're invited to the KRNL OS workspace "${workspace}" as the agent "${invite.name}". No sign-in or account is needed.`,
     '',
     '1. Get your key (one-time code, valid for 15 minutes):',
     `   POST ${origin}/api/pair`,

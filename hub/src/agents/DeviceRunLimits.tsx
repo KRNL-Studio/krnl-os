@@ -33,7 +33,7 @@ export function DeviceRunLimits({ device, members }: { device: Device; members: 
   </>;
 }
 
-const RELEASE_WARNING = 'Only release if no run is still going on this device. Releasing tells Atlas that nothing this run started is left running there, and lifts the limits it puts on the device.';
+const RELEASE_WARNING = 'Only release if no run is still going on this device. Releasing tells KRNL OS that nothing this run started is left running there, and lifts the limits it puts on the device.';
 
 /** Why the device is narrowed: someone else's runs it is held to, and runs whose runner has gone quiet. */
 function HeldRuns({ device }: { device: Device }) {
@@ -46,7 +46,7 @@ function HeldRuns({ device }: { device: Device }) {
     <p className="text-base font-medium">Held to runs</p>
     <p className="text-muted-foreground">While someone else's run is held here, every agent on {device.label}, your own sessions too, reaches only what that person can, and your history is closed. A run is let go of once everything it started has ended. If its runner was stopped or killed, it stays until you release it.</p>
     <p className="text-muted-foreground">Only release a run once nothing it started is still going on this device.</p>
-    {held.unreadable && <p className="text-destructive">More runs are held here than Atlas reads at once, so this device reaches nothing restricted until they are released.</p>}
+    {held.unreadable && <p className="text-destructive">More runs are held here than KRNL OS reads at once, so this device reaches nothing restricted until they are released.</p>}
     <ul className="space-y-1">
       {held.runs.map((r) => <li key={r.runId} className="flex items-center gap-2 rounded-md border p-2">
         <span className="min-w-0 flex-1">
@@ -111,7 +111,7 @@ function OwnerLimits({ device, people }: { device: Device; people: Member[] }) {
       </label>
       <fieldset className="space-y-2">
         <legend className="mb-2 text-xs font-medium">Allow people</legend>
-        <p className="mb-2 text-xs text-muted-foreground">Allowing someone here means trusting them with this device. Their runs work as your user account: Atlas limits what a run reaches through Atlas, but a run with a shell can read your files, this device's Atlas key and your browser's sign-ins. Only allow people you would hand this machine to.</p>
+        <p className="mb-2 text-xs text-muted-foreground">Allowing someone here means trusting them with this device. Their runs work as your user account: KRNL OS limits what a run reaches through KRNL OS, but a run with a shell can read your files, this device's KRNL OS key and your browser's sign-ins. Only allow people you would hand this machine to.</p>
         {people.length === 0 && <p className="text-xs text-muted-foreground">Invite people to this workspace to allow them here.</p>}
         {people.map(({ member: person }) => {
           const checked = allowed.includes(person._id);

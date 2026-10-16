@@ -35,8 +35,8 @@ if [ "${1:-}" = uninstall ]; then
 fi
 
 NODE=$(command -v node || true)
-[ -n "$NODE" ] || die "node is not on PATH; Atlas needs Node 18+."
-[ "$("$NODE" -p 'process.versions.node.split(".")[0]')" -ge 18 ] || die "Node $("$NODE" -v) is too old; Atlas needs 18+."
+[ -n "$NODE" ] || die "node is not on PATH; KRNL OS needs Node 18+."
+[ "$("$NODE" -p 'process.versions.node.split(".")[0]')" -ge 18 ] || die "Node $("$NODE" -v) is too old; KRNL OS needs 18+."
 [ -f "$CONFIG" ] || die "Missing $CONFIG. Copy it from Agents → Connect a device."
 chmod 600 "$CONFIG"
 
@@ -44,12 +44,12 @@ if [ "${1:-}" = history ]; then
   shift
   NAME=atlas-history-watch; LABEL=dev.atlas.history; SCRIPT="$DIR/atlas-history.mjs"; ARGS="watch $*"; LOG=atlas-history.log
   [ -f "$SCRIPT" ] || die "Missing $SCRIPT."
-  DESC="Atlas history watcher"
+  DESC="KRNL OS history watcher"
 else
   NAME=atlas-runner; LABEL=dev.atlas.runner; SCRIPT="$DIR/atlas-runner.mjs"; ARGS=; LOG=atlas-runner.log
-  [ -f "$SCRIPT" ] || die "Missing $SCRIPT. Download it from your Atlas: Agents → Connect a device."
+  [ -f "$SCRIPT" ] || die "Missing $SCRIPT. Download it from KRNL OS: Agents → Connect a device."
   "$NODE" "$SCRIPT" --check || die "Fix the config above, then run this again."
-  DESC="Atlas runner"
+  DESC="KRNL OS runner"
 fi
 
 case "$OS" in

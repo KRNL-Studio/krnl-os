@@ -44,7 +44,7 @@ export function knowledgeAnswers({ NOW }: { NOW: number }): Record<string, (a: A
     { _id: 'k12', title: 'Weekly review notes', docType: 'note', status: 'draft', folderId: 'f_drafts', updatedAt: NOW - 12 * day, excerpt: 'What shipped, what slipped, what we will change next week.', updatedByLabel: 'Maya Chen', projectId: 'p_vale' },
     { _id: 'k13', title: 'Migration plan', docType: 'decision', status: 'draft', folderId: 'f_ctx', updatedAt: NOW - 8 * day, excerpt: 'Move the last tables before the launch. Keep the old API for one month.', updatedByLabel: 'Rohit Goyal', projectId: 'p_vale' },
     { _id: 'k14', title: 'Launch plan: FAQ', docType: 'note', status: 'draft', updatedAt: NOW - 2 * hour, excerpt: 'Questions people will ask on launch day.', updatedByLabel: 'Claude Opus', projectId: 'p_vale', parentId: 'k2' },
-    { _id: 'k15', title: 'Start here: shared Atlas knowledge', docType: 'reference', status: 'draft', updatedAt: NOW - 10 * day, excerpt: 'Where things live and how to use them.', updatedByLabel: 'Rohit Goyal' },
+    { _id: 'k15', title: 'Start here: shared KRNL OS knowledge', docType: 'reference', status: 'draft', updatedAt: NOW - 10 * day, excerpt: 'Where things live and how to use them.', updatedByLabel: 'Rohit Goyal' },
     { _id: 'k16', title: 'Outreach database overview', docType: 'note', status: 'draft', updatedAt: NOW - 1 * day, excerpt: 'How the outreach tables fit together.', updatedByLabel: 'sol', projectId: 'p_site' },
   ].map((doc) => ({
     _creationTime: doc.updatedAt - day,

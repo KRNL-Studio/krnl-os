@@ -1,9 +1,9 @@
 ---
 name: verify
-description: Check an Atlas hub change the way a person would. Starts this checkout's app on a local Postgres, signed in and seeded, drives it in a real browser, and keeps screenshots as proof. Use it after any change to hub/ that a user can see or touch (pages, chat, issues, knowledge, boards, agents, sign-in), before calling the work done or opening a PR.
+description: Check a KRNL OS hub change the way a person would. Starts this checkout's app on a local Postgres, signed in and seeded, drives it in a real browser, and keeps screenshots as proof. Use it after any change to hub/ that a user can see or touch (pages, chat, issues, knowledge, boards, agents, sign-in), before calling the work done or opening a PR.
 ---
 
-# Verify Atlas
+# Verify KRNL OS
 
 Tests prove functions. This proves the feature: the real app, its real `/api`, a real browser,
 and the same clicks a person makes. Everything goes through

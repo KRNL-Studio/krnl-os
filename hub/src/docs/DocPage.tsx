@@ -582,7 +582,7 @@ function DocumentPage() {
           <DialogHeader>
             <DialogTitle>Download JSON</DialogTitle>
             <DialogDescription>
-              Keep the document’s formatting, page links and details for import into Atlas.
+              Keep the document’s formatting, page links and details for import into KRNL OS.
             </DialogDescription>
           </DialogHeader>
           <p className="text-base text-muted-foreground">

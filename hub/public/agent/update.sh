@@ -2,7 +2,7 @@
 # Bring this machine's Atlas kit up to date, and move it to Atlas's current address,
 # without connecting the device again:
 #
-#   curl -fsSL https://atlas.krnl.studio/agent/update.sh | sh
+#   curl -fsSL https://os.krnl.studio/agent/update.sh | sh
 #
 # It downloads the current scripts, records the kit's version when they match the signed
 # kit.json (after that the runner keeps the kit up to date itself; see atlas-kit.mjs), points
@@ -10,11 +10,11 @@
 # history watcher if they are installed.
 set -eu
 
-WEB=${1:-https://atlas.krnl.studio}
+WEB=${1:-https://os.krnl.studio}
 DIR="$HOME/.atlas"
 CONFIG="$DIR/agent.json"
-[ -f "$CONFIG" ] || { echo "No $CONFIG here. Connect this device from Atlas → Agents → Connect a device." >&2; exit 1; }
-command -v node >/dev/null 2>&1 || { echo "Atlas needs Node 18+." >&2; exit 1; }
+[ -f "$CONFIG" ] || { echo "No $CONFIG here. Connect this device from KRNL OS → Agents → Connect a device." >&2; exit 1; }
+command -v node >/dev/null 2>&1 || { echo "KRNL OS needs Node 18+." >&2; exit 1; }
 
 # Verify the pinned signature and bootstrap modules before executing downloaded code.
 # atlas-tools.mjs and atlas-knowledge.mjs come from the verified signed manifest.
@@ -45,7 +45,7 @@ async function download(name) {
 try {
   const [bytes, signature] = await Promise.all([download('kit.json'), download('kit.sig')]);
   const key = createPublicKey({ key: Buffer.from(PINNED_KEY, 'base64'), format: 'der', type: 'spki' });
-  if (!verify(null, bytes, key, Buffer.from(signature.toString().trim(), 'base64'))) throw new Error('kit.json is not signed by Atlas; nothing installed');
+  if (!verify(null, bytes, key, Buffer.from(signature.toString().trim(), 'base64'))) throw new Error('kit.json is not signed by KRNL OS; nothing installed');
   const manifest = JSON.parse(bytes.toString());
   for (const name of ['atlas-kit-recover.mjs', 'atlas-kit.mjs']) {
     const expected = manifest.files?.[name];
@@ -94,4 +94,4 @@ case "$(uname -s)" in
 esac
 # Feeds started by atlas-watch restart themselves with the new scripts.
 pkill -f "$DIR/atlas-feed.mjs" 2>/dev/null || true
-echo "Done. Restart open Claude Code and Codex sessions to reload the Atlas tools."
+echo "Done. Restart open Claude Code and Codex sessions to reload the KRNL OS tools."

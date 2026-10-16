@@ -1,6 +1,6 @@
-# Running atlas.krnl.studio
+# Running os.krnl.studio
 
-Atlas moved from Convex to Supabase Postgres on 5 October 2026, after the Convex
+KRNL OS moved from Convex to Supabase Postgres on 5 October 2026, after the Convex
 deployment was disabled for going over the free plan. This is how it runs now.
 
 ## Where everything is
@@ -17,6 +17,15 @@ deployment was disabled for going over the free plan. This is how it runs now.
 
 Session history was not carried over; it starts fresh. Everything else was imported with its
 original IDs (`hub/scripts/import-convex.ts`), so links and device keys kept working.
+
+## Domains
+
+`os.krnl.studio` is the address (Vercel project `atlas`; `www.os.krnl.studio` redirects to it). The
+old `atlas.krnl.studio` stays on the same project so nothing that knows it breaks: pages redirect to
+`os.krnl.studio` (`hub/vercel.json`), while `/api`, `/agent`, `/connect`, `/callback` and
+`/.well-known` are served there directly. Devices paired before the move keep calling it; a
+redirect would drop their `Authorization` header. The KRNL marketing app that used `os.krnl.studio`
+before now lives at `app.krnl.studio` (Vercel project `krnl`).
 
 ## Deploy
 
@@ -40,7 +49,7 @@ without a fresh signature, and devices would refuse it until the next signed dep
 Production and Preview: `ATLAS_DATABASE_URL`, `ATLAS_TOPIC_SECRET`, `CRON_SECRET`,
 `WORKOS_CLIENT_ID`, `VITE_WORKOS_CLIENT_ID`, `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`,
 `VITE_SUPABASE_URL`, `VITE_SUPABASE_PUBLISHABLE_KEY`, `ATLAS_REALTIME_JWT_SECRET`. Production also has
-`ATLAS_PUBLIC_URL=https://atlas.krnl.studio`, and, once the Atlas GitHub App exists, its five
+`ATLAS_PUBLIC_URL=https://os.krnl.studio`, and, once the KRNL OS GitHub App exists, its five
 `GITHUB_APP_*` and `GITHUB_WEBHOOK_SECRET` values ([github.md](github.md); until then GitHub shows as
 not configured). A cron calls `/api/jobs` every five minutes to run any
 scheduled function that is due.
@@ -56,7 +65,7 @@ before it runs out, so someone removed from a workspace stops hearing it within 
 - The pass is an HS256 JWT signed with the project's **legacy JWT secret**
   (`ATLAS_REALTIME_JWT_SECRET`, from Project Settings → JWT Keys → Legacy JWT Secret). The legacy
   secret is a "previously used" key and is still trusted. **Do not revoke it** without first
-  importing an Atlas signing key and switching `server/realtime.ts` to it: live updates would stop.
+  importing a KRNL OS signing key and switching `server/realtime.ts` to it: live updates would stop.
 - The pass has the `anon` role, not `authenticated`: other apps in KRNL OS grant `authenticated`
   access to their tables, and `anon` is what the public key already gives anyone.
 - The policies and `announce_private` are in `hub/supabase/atlas-provision.sql`. Without
@@ -81,7 +90,7 @@ ones, rather than quietly falling back to Postgres.
 What changes once they are set:
 
 - New uploads go to R2. Files already in Postgres are still served from there until migrated.
-- Downloads still pass through Atlas, which checks the signed-in user's access before streaming the
+- Downloads still pass through KRNL OS, which checks the signed-in user's access before streaming the
   object (with `Range` support). The bucket is not public and no presigned links are issued.
 - Upload links are single-use and bound to their target, owner and workspace. Each workspace has a
   5 GB limit; an upload past it is refused with 413.
@@ -111,7 +120,7 @@ Runbook for switching over:
    marked as in R2. The run is idempotent and resumable: finished files are skipped, so an
    interrupted run can simply be started again. Exit status 1 means some files were skipped; the log
    names them. Fix the cause and run it again.
-5. Verify: `node scripts/smoke.mjs https://atlas.krnl.studio`, then open an older attachment and an
+5. Verify: `node scripts/smoke.mjs https://os.krnl.studio`, then open an older attachment and an
    older board image. The copy summary should show no problems.
 6. Only when step 5 is clean, and after a fresh backup of the Supabase database:
 
@@ -121,14 +130,14 @@ Runbook for switching over:
 
    This deletes a Postgres copy only when the R2 object is present with the same size and SHA-256,
    which it reads back first. Any mismatch is kept and reported. Purging is the step that frees
-   Postgres space, and Atlas cannot undo it.
+   Postgres space, and KRNL OS cannot undo it.
 
 Once any file has moved to R2, do not unset the variables to roll back: those files cannot be read
 without them. Fix forward instead. Both the R2 objects and the Postgres copies exist until the purge.
 
 ## Sign-in
 
-Atlas signs in through its own WorkOS **Production** environment (moved from the staging
+KRNL OS signs in through its own WorkOS **Production** environment (moved from the staging
 environment Convex provisioned, `client_01M3P7ZS712SZF53RQCWRNZYFH`, on 5 October 2026).
 
 - **Methods**: Google, GitHub and a one-time email code. No passwords, no SSO.
@@ -152,7 +161,7 @@ Production → Authentication → Providers, then delete the old one at the prov
 ## Check it
 
 ```sh
-node scripts/smoke.mjs https://atlas.krnl.studio
+node scripts/smoke.mjs https://os.krnl.studio
 ```
 
 It checks the app shell, deep links, the board engine, the agent files, `/api/health` and
@@ -164,7 +173,7 @@ type in a doc, and mention an agent to start a run on a connected device.
 A device paired before the move points at the old Convex address. Once, on that machine:
 
 ```sh
-curl -fsSL https://atlas.krnl.studio/agent/update.sh | sh
+curl -fsSL https://os.krnl.studio/agent/update.sh | sh
 ```
 
 It downloads the current kit, repoints `~/.atlas/agent.json` and restarts the runner and
@@ -187,7 +196,7 @@ issues, other agents and usage guidance.
 ### Agent kit updates
 
 After one manual update (`update.sh` above; on Windows, in PowerShell,
-`& ([scriptblock]::Create((irm https://atlas.krnl.studio/agent/setup.ps1))) -Update`), a device keeps
+`& ([scriptblock]::Create((irm https://os.krnl.studio/agent/setup.ps1))) -Update`), a device keeps
 its kit (`~/.atlas`) up to date by itself. The Agents page shows those commands for a device that
 reports no kit version.
 
@@ -240,7 +249,7 @@ new key has to arrive inside a kit signed by the old one:
 
 ## If something breaks
 
-- **Function errors**: Vercel → atlas → Logs (or `vercel logs atlas.krnl.studio`).
+- **Function errors**: Vercel → atlas → Logs (or `vercel logs os.krnl.studio`).
 - **Live updates stop** but saving works: check that `select atlas_private.announce_private('{"tables":[]}'::jsonb, 'probe')`
   raises no warning as `atlas_app` (`npm run db:migrate` prints this check).
 - **Restore from the Convex export** into an empty schema:

@@ -8,20 +8,20 @@
 # To bring a connected machine's kit up to date (and its scheduled task to the current one,
 # which restarts the runner after the kit updates itself), without connecting it again:
 #
-#   & ([scriptblock]::Create((irm https://atlas.krnl.studio/agent/setup.ps1))) -Update
+#   & ([scriptblock]::Create((irm https://os.krnl.studio/agent/setup.ps1))) -Update
 param([string]$Web, [string]$Site, [string]$Code, [switch]$Update)
 $ErrorActionPreference = 'Stop'
 
 $dir = Join-Path $env:USERPROFILE '.atlas'
 if ($Update) {
   $config = Join-Path $dir 'agent.json'
-  if (-not (Test-Path $config)) { throw "No $config here. Connect this device from Atlas -> Agents -> Connect a device." }
+  if (-not (Test-Path $config)) { throw "No $config here. Connect this device from KRNL OS -> Agents -> Connect a device." }
   if (-not $Web) { $Web = (Get-Content -Raw $config | ConvertFrom-Json).url }
-  if (-not $Web) { $Web = 'https://atlas.krnl.studio' }
+  if (-not $Web) { $Web = 'https://os.krnl.studio' }
 } elseif (-not $Web -or -not $Site -or -not $Code) { throw 'usage: setup.ps1 <atlas url> <atlas api url> <code>, or setup.ps1 -Update' }
 $node = (Get-Command node -ErrorAction SilentlyContinue).Source
-if (-not $node) { throw 'Atlas needs Node 18+. Install it from https://nodejs.org and run this again.' }
-if ([int](& $node -p 'process.versions.node.split(".")[0]') -lt 18) { throw "Node $(& $node -v) is too old; Atlas needs 18+." }
+if (-not $node) { throw 'KRNL OS needs Node 18+. Install it from https://nodejs.org and run this again.' }
+if ([int](& $node -p 'process.versions.node.split(".")[0]') -lt 18) { throw "Node $(& $node -v) is too old; KRNL OS needs 18+." }
 
 New-Item -ItemType Directory -Force -Path $dir | Out-Null
 # Verify the pinned signature and bootstrap modules before executing downloaded code.
@@ -53,7 +53,7 @@ async function download(name) {
 try {
   const [bytes, signature] = await Promise.all([download('kit.json'), download('kit.sig')]);
   const key = createPublicKey({ key: Buffer.from(PINNED_KEY, 'base64'), format: 'der', type: 'spki' });
-  if (!verify(null, bytes, key, Buffer.from(signature.toString().trim(), 'base64'))) throw new Error('kit.json is not signed by Atlas; nothing installed');
+  if (!verify(null, bytes, key, Buffer.from(signature.toString().trim(), 'base64'))) throw new Error('kit.json is not signed by KRNL OS; nothing installed');
   const manifest = JSON.parse(bytes.toString());
   for (const name of ['atlas-kit-recover.mjs', 'atlas-kit.mjs']) {
     const expected = manifest.files?.[name];
@@ -75,7 +75,7 @@ try {
 } finally { fs.rmSync(stage, { recursive: true, force: true }); }
 '@
 $bootstrap | & $node --input-type=module - $Web $dir
-if ($LASTEXITCODE -ne 0) { throw 'Signed Atlas kit installation failed; no services started' }
+if ($LASTEXITCODE -ne 0) { throw 'Signed KRNL OS kit installation failed; no services started' }
 # Live updates need nothing installed: atlas-live.mjs speaks Realtime over Node's own WebSocket.
 Remove-Item -Recurse -Force (Join-Path $dir 'node_modules') -ErrorAction SilentlyContinue
 $runner = Join-Path $dir 'atlas-runner.mjs'
@@ -89,12 +89,12 @@ if (-not $Update) {
   if (Get-Command claude -ErrorAction SilentlyContinue) {
     claude mcp remove --scope user atlas *> $null
     claude mcp add --scope user atlas -- $node $mcp | Out-Null
-    Write-Host 'OK Atlas tools added to Claude Code'
+    Write-Host 'OK KRNL OS tools added to Claude Code'
   }
   if (Get-Command codex -ErrorAction SilentlyContinue) {
     codex mcp remove atlas *> $null
     codex mcp add atlas -- $node $mcp | Out-Null
-    Write-Host 'OK Atlas tools added to Codex'
+    Write-Host 'OK KRNL OS tools added to Codex'
   }
 }
 
@@ -119,7 +119,7 @@ Write-Host ''
 if ($Update) {
   Write-Host "Done. The kit keeps itself up to date from now on. Logs: $log"
 } else {
-  Write-Host "Done. Mention an agent in Atlas and it starts here. Logs: $log"
+  Write-Host "Done. Mention an agent in KRNL OS and it starts here. Logs: $log"
   Write-Host "Agents may work anywhere in your user folder; narrow `"dirs`" in $dir\agent.json if you like."
   Write-Host 'To remove: Unregister-ScheduledTask -TaskName AtlasRunner'
 }

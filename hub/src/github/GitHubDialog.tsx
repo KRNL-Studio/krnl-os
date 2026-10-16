@@ -37,7 +37,7 @@ export function GitHubDialog({
           <DialogTitle>GitHub</DialogTitle>
           <DialogDescription>
             Pull requests and commits that name an issue key link to it in {projectName}. Releases fill the changelog.
-            Atlas only reads from GitHub.
+            KRNL OS only reads from GitHub.
           </DialogDescription>
         </DialogHeader>
         {open && <Manage projectId={projectId} />}
@@ -55,7 +55,7 @@ function Manage({ projectId }: { projectId: Id<'projects'> }) {
   if (!data.configured)
     return (
       <p className="py-4 text-sm text-muted-foreground">
-        GitHub is not set up for this Atlas yet. Whoever runs it needs to create the Atlas GitHub App first
+        GitHub is not set up here yet. Whoever runs this workspace needs to create the KRNL OS GitHub App first
         (docs/github.md).
       </p>
     );
@@ -233,7 +233,7 @@ function AddRepo({ projectId }: { projectId: Id<'projects'> }) {
         <p className="text-sm text-muted-foreground">Asking GitHub…</p>
       ) : choices.length === 0 ? (
         <p className="text-sm text-muted-foreground">
-          Every repository Atlas can see is connected. Give it more on GitHub.
+          Every repository KRNL OS can see is connected. Give it more on GitHub.
         </p>
       ) : (
         <ul className="max-h-56 overflow-y-auto rounded-lg border">

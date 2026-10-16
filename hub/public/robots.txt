@@ -2,4 +2,4 @@ User-agent: *
 Allow: /
 Disallow: /w/
 Disallow: /join/
-Sitemap: https://atlas.krnl.studio/sitemap.xml
+Sitemap: https://os.krnl.studio/sitemap.xml

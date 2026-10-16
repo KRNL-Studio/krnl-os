@@ -29,7 +29,7 @@
  * Config: ~/.atlas/agent.json (chmod 600; override with --config). setup.sh
  * writes it with `--pair`:
  * {
- *   "url": "https://atlas.krnl.studio",
+ *   "url": "https://os.krnl.studio",
  *   "key": "<the device key>",
  *   "device": "macbook",
  *   "agents": {
@@ -269,7 +269,7 @@ if (flag('pair')) {
 
 const TEMPLATE = JSON.stringify(
   {
-    url: 'https://atlas.krnl.studio',
+    url: 'https://os.krnl.studio',
     key: '<key from Settings → Agents>',
     device: os.hostname().split('.')[0].toLowerCase().replace(/[^a-z0-9-]/g, ''),
     agents: { 'claude-code': { preset: 'claude' }, codex: { preset: 'codex' } },
@@ -297,7 +297,7 @@ function loadConfig() {
     die(`${CONFIG_PATH} is not valid JSON: ${e.message}`);
   }
   const bad = [];
-  if (!/^https?:\/\//.test(c.url || '')) bad.push('url must be Atlas\'s address (https://atlas.krnl.studio)');
+  if (!/^https?:\/\//.test(c.url || '')) bad.push('url must be the KRNL OS address (https://os.krnl.studio)');
   if (typeof c.key !== 'string' || c.key.length < 20) bad.push('key must be a key from Settings → Agents');
   if (typeof c.device !== 'string' || !/^[A-Za-z0-9_-]+$/.test(c.device || '')) bad.push('device must be a short name with no spaces or "@"');
   const agents = {};
@@ -934,7 +934,7 @@ async function checkKit(why, mode) {
       pendingKit = null;
       return log(`kit ${r.current} is current (${why})`);
     }
-    if (!apply) return say(`kit ${r.latest} is available (this is ${r.current ?? 'an unversioned kit'}); autoUpdate is off, so it waits for Update in Atlas`);
+    if (!apply) return say(`kit ${r.latest} is available (this is ${r.current ?? 'an unversioned kit'}); autoUpdate is off, so it waits for Update in KRNL OS`);
     const busy = active.size + starting + reporting;
     say(`kit ${r.latest} is available (${why}); updating from ${r.current ?? 'an unversioned kit'}${busy ? ` once the running work ends${mode === 'pressed' ? '; new runs wait until then' : ''}` : ''}`);
     pendingKit = { manifest: r.manifest, pressed: mode === 'pressed' || !!pendingKit?.pressed };
@@ -1016,7 +1016,7 @@ function updateRequested(at) {
     /* acted on all the same */
   }
   retries = 0;
-  void checkKit('Update pressed in Atlas', 'pressed');
+  void checkKit('Update pressed in KRNL OS', 'pressed');
 }
 
 function scheduleKitChecks() {

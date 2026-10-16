@@ -3,13 +3,13 @@ import { useLive, useSequence } from './motion';
 /* Connecting a device, as it looks in a terminal: one command, then the
    runner reports what it found. Types itself out while on screen. */
 
-const CMD = 'curl -fsSL https://atlas.krnl.studio/agent/setup.sh | sh -s -- … 7Q4X-M2KD';
+const CMD = 'curl -fsSL https://os.krnl.studio/agent/setup.sh | sh -s -- … 7Q4X-M2KD';
 const OUT = [
   ['ok', 'Connected to KRNL as claude-code@macbook'],
-  ['ok', 'Atlas tools added to Claude Code'],
-  ['ok', 'Atlas tools added to Codex'],
+  ['ok', 'KRNL OS tools added to Claude Code'],
+  ['ok', 'KRNL OS tools added to Codex'],
   ['dim', 'Runner started. It only opens the folders you list.'],
-  ['live', 'Done. Mention an agent in Atlas and it starts here.'],
+  ['live', 'Done. Mention an agent in KRNL OS and it starts here.'],
 ] as const;
 
 export function Terminal() {

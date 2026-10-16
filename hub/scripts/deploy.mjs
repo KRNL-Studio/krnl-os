@@ -32,7 +32,7 @@ else console.warn('ATLAS_DATABASE_URL is not set: skipping the database migratio
 run('npx', ['vercel', 'deploy', '--prod', '--yes']);
 
 // What every device checks before updating itself: kit.json signed with the pinned key, every file matching.
-const SITE = process.env.ATLAS_PUBLIC_URL || 'https://atlas.krnl.studio';
+const SITE = process.env.ATLAS_PUBLIC_URL || 'https://os.krnl.studio';
 if (ROTATE) console.log(`\nRotating: not checking the kit, which is signed with the previous key (node scripts/smoke.mjs ${SITE} --kit)`);
 else {
   console.log(`\n> node scripts/smoke.mjs ${SITE} --kit`);

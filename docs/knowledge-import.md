@@ -1,6 +1,6 @@
 # Opt-in knowledge import and recovery
 
-Atlas imports selected sources into shared documents. Private chat history remains
+KRNL OS imports selected sources into shared documents. Private chat history remains
 owned by the person who paired the device; document access does not grant somebody
 else's history.
 
@@ -35,7 +35,7 @@ Only that folder is scanned. Hidden files, symlinks, and unsupported formats are
 skipped. Root, home, and ancestors of home are refused. A source resolving outside
 the selected folder is refused. Permission errors stop the pass visibly. No
 email, Spaces, private application folder, or arbitrary home-directory ingestion
-starts automatically. Source deletion does not delete its Atlas page.
+starts automatically. Source deletion does not delete its KRNL OS page.
 
 Original bytes determine `sourceHash`; canonical paths determine default
 `sourceId`. State is saved in `~/.atlas/knowledge-import-state.json`, or
@@ -50,14 +50,14 @@ Do not delete state to force an overwrite: resolve the conflicting edit first.
 Corrupt state is reported instead of silently starting over. A different paired
 key starts independent local state, while server conflict checks still apply.
 
-## Make Atlas available to each client
+## Make KRNL OS available to each client
 
 Pair the client and install its current agent kit or MCP connection. Put this in
 project instructions (`AGENTS.md` for Codex, `CLAUDE.md` for Claude Code, or the
 equivalent for another client):
 
 > Before answering questions about previous work, decisions, or procedures,
-> consult Atlas knowledge and my private history using the paired connection.
+> consult KRNL OS knowledge and my private history using the paired connection.
 > Cite the document or session and its revision when relevant. Distinguish draft
 > content from approved guidance. Report denied or incomplete access. When
 > updating a page, read its current revision and editor base version first.
@@ -122,7 +122,7 @@ different points in time. Recovery preserves original contents without redaction
 store archives privately (created mode 0600). Large archives belong on the ROG's
 HDD under `/mnt/rog-data/Media`.
 
-## Back up Atlas's database and prove recovery
+## Back up KRNL OS's database and prove recovery
 
 ```sh
 # Inject ATLAS_DATABASE_URL with Vault OS; do not paste it into a command.
@@ -136,7 +136,7 @@ The dump and fingerprints share one exported Postgres snapshot, so concurrent
 writes cannot make them describe different data. Fingerprints use explicit C
 ordering and canonical UTC, date, numeric, and binary rendering, so provider and
 local server defaults cannot change the comparison. `atlas.documents` includes all
-Atlas records: private history, old revisions, metadata, links, and the rest.
+KRNL OS records: private history, old revisions, metadata, links, and the rest.
 `atlas.files` contains actual binary bytes and is included.
 
 For a recovery proof, set `ATLAS_BACKUP_VERIFY_DATABASE_URL` to a local disposable
@@ -149,10 +149,10 @@ the dump and reports the failure. This is not a live restore tool.
 Use compatible native `pg_dump`/`pg_restore`, or add
 `--client-container atlas-kb-test-pg` to use that local container's clients.
 Credentials are forwarded through environment variables, never arguments.
-`--schema NAME` supports another Atlas test schema. `--allow-test-output` permits
+`--schema NAME` supports another KRNL OS test schema. `--allow-test-output` permits
 `/tmp` only when the source database is local.
 
-This backs up Atlas's schema, not the entire Supabase project. Retain application
+This backs up KRNL OS's schema, not the entire Supabase project. Retain application
 code, `supabase/atlas-provision.sql`, service configuration, required roles and
 privileges, and Vault OS secrets separately. Provision the destination and review
 the restore plan before production recovery. See PostgreSQL's

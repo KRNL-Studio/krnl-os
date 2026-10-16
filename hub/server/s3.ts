@@ -16,7 +16,7 @@ const hex = (data: string | Uint8Array) => createHash('sha256').update(data).dig
 const hmac = (key: string | Buffer, data: string) => createHmac('sha256', key).update(data).digest();
 export const EMPTY_SHA256 = hex('');
 /* fetch asks for gzip by default, and R2 then compresses text types on the fly: the response loses its
-   content-length (HEAD reports no size) and a Range would count compressed bytes. Atlas wants the bytes as stored. */
+   content-length (HEAD reports no size) and a Range would count compressed bytes. KRNL OS wants the bytes as stored. */
 const IDENTITY = { 'accept-encoding': 'identity' };
 
 /** RFC 3986 encoding, as SigV4 requires: every byte outside the unreserved set is escaped. */

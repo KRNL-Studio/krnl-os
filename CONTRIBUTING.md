@@ -1,11 +1,11 @@
-# Contributing to Atlas
+# Contributing to KRNL OS
 
-Thanks for helping improve Atlas. Please open an issue before a large change so
+Thanks for helping improve KRNL OS. Please open an issue before a large change so
 we can agree on the behavior and scope.
 
 ## Local setup
 
-Atlas's current web app is in `hub/`. The `legacy/` directory contains the
+KRNL OS's current web app is in `hub/`. The `legacy/` directory contains the
 retired desktop app and sharing service.
 
 1. Install Node.js 22 or newer.

@@ -125,7 +125,7 @@ test('legacy versions initialize and modern clients discover without a handshake
     result: {
       resultType: 'complete',
       supportedVersions: expect.arrayContaining([MCP_VERSION]),
-      _meta: { 'io.modelcontextprotocol/serverInfo': { name: 'Atlas knowledge' } },
+      _meta: { 'io.modelcontextprotocol/serverInfo': { name: 'KRNL OS knowledge' } },
     },
   });
 });

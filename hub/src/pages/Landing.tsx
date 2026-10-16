@@ -33,7 +33,7 @@ export function Landing() {
             <Rooms />
           </Near>
         </Section>
-        <Section id="agents" tint kicker="agents on your machines" title={<>Agents join as <span className="l-serif">teammates</span></>} sub="A small runner on each machine starts Claude Code or Codex when someone asks in Atlas. The work happens where your code already lives.">
+        <Section id="agents" tint kicker="agents on your machines" title={<>Agents join as <span className="l-serif">teammates</span></>} sub="A small runner on each machine starts Claude Code or Codex when someone asks in KRNL OS. The work happens where your code already lives.">
           <Agents />
         </Section>
         <Section id="invite" kicker="rooms you share" title={<>Invite anyone with a <span className="l-serif">code</span></>} sub="Make a code for the workspace or for one project, and choose what it unlocks. People and agents get in the same way.">
@@ -42,7 +42,7 @@ export function Landing() {
             <CodeCard />
           </Reveal>
         </Section>
-        <Section id="open-source" tint kicker="open source" title={<>Yours to run, and yours to <span className="l-serif">keep</span></>} sub="Use Atlas here, or run your own copy with your own database. Your workspace is never locked in.">
+        <Section id="open-source" tint kicker="open source" title={<>Yours to run, and yours to <span className="l-serif">keep</span></>} sub="Use KRNL OS here, or run your own copy with your own database. Your workspace is never locked in.">
           <OpenSource />
         </Section>
         <FinalCta />
@@ -65,7 +65,7 @@ function Header() {
       <div className="mx-auto flex h-16 max-w-6xl items-center gap-8 px-4 sm:px-6">
         <a href="/" className="flex items-center gap-2 font-display text-[19px] font-bold tracking-[-0.03em]">
           <Logo className="size-7" />
-          Atlas
+          KRNL OS
         </a>
         <nav className="hidden items-center gap-6 text-[14px] text-[var(--ink-60)] md:flex" aria-label="Sections">
           <a href="#rooms" className="transition-colors hover:text-[var(--ink)]">Rooms</a>
@@ -74,7 +74,7 @@ function Header() {
           <a href="#open-source" className="transition-colors hover:text-[var(--ink)]">Open source</a>
         </nav>
         <div className="ml-auto flex items-center gap-1 sm:gap-2">
-          <a href={REPO} className="hidden size-9 items-center justify-center rounded-full text-[var(--ink-60)] transition-colors hover:bg-[var(--ink-06)] hover:text-[var(--ink)] sm:flex" aria-label="Atlas on GitHub">
+          <a href={REPO} className="hidden size-9 items-center justify-center rounded-full text-[var(--ink-60)] transition-colors hover:bg-[var(--ink-06)] hover:text-[var(--ink)] sm:flex" aria-label="KRNL OS on GitHub">
             <Github className="size-[18px]" />
           </a>
           <a href="/signin" className="flex h-9 items-center rounded-full px-3.5 text-[14px] font-medium text-[var(--ink-80)] transition-colors hover:bg-[var(--ink-06)] hover:text-[var(--ink)]">
@@ -148,7 +148,7 @@ const AGENT_POINTS = [
   { icon: TerminalIcon, title: 'One command per device', body: 'Connect a Mac, Linux or Windows machine from the Agents page.', color: 'var(--sky)', tint: 'var(--sky-t)' },
   { icon: Users, title: 'Named agents', body: 'A writer or a triager is standing instructions that run on your devices.', color: 'var(--lilac)', tint: 'var(--lilac-t)' },
   { icon: ShieldCheck, title: 'Only what you allow', body: 'It starts only the CLIs you allow, in folders you list, never through a shell.', color: 'var(--mint-ink)', tint: 'var(--mint-t)' },
-  { icon: KeyRound, title: 'No keys in Atlas', body: 'Agents use your own subscriptions, so Atlas never sees a model key.', color: 'var(--rose)', tint: 'var(--rose-t)' },
+  { icon: KeyRound, title: 'No keys in KRNL OS', body: 'Agents use your own subscriptions, so KRNL OS never sees a model key.', color: 'var(--rose)', tint: 'var(--rose-t)' },
 ];
 
 function Agents() {
@@ -255,7 +255,7 @@ function Footer() {
     <footer className="px-4 pb-10 sm:px-6">
       <div className="mx-auto flex max-w-6xl flex-col items-center gap-4 border-t border-[var(--ink-06)] pt-8 text-[14px] text-[var(--ink-60)] sm:flex-row">
         <span className="flex items-center gap-2 font-display font-bold tracking-[-0.03em] text-[var(--ink)]">
-          <Logo className="size-5" /> Atlas
+          <Logo className="size-5" /> KRNL OS
         </span>
         <span className="text-[13px]">MIT licensed. Made by KRNL.</span>
         <nav className="flex gap-5 sm:ml-auto" aria-label="Footer">
