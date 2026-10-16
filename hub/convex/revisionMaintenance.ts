@@ -24,6 +24,7 @@ export const compact = internalMutation({
         .withIndex('by_docId_and_revision', (q) => q.eq('docId', a.docId))
         .order('desc')
         .paginate({ numItems: 50, cursor: a.cursor ?? null });
+      // eslint-disable-next-line atlas/filter-after-limit -- a cursor walk: compact reschedules itself until every revision is read, so a skipped one hides nothing (until 2027-04-30, needs Rohit's approval)
       for (const row of rows.page) {
         if (!isRestoreRevision(row)) continue;
         const sourceRevision = row.restoredFrom ?? Number(row.reason?.match(/restore revision (\d+)/i)?.[1]);
@@ -58,6 +59,7 @@ export const compact = internalMutation({
     let hour = a.hour;
     let authors = new Set(a.authors ?? []);
     let oldBytes = a.oldBytes ?? 0;
+    // eslint-disable-next-line atlas/filter-after-limit -- a cursor walk: compact reschedules itself until every revision is read, so a skipped one hides nothing (until 2027-04-30, needs Rohit's approval)
     for (const row of rows.page) {
       if (
         row._id === first?._id ||

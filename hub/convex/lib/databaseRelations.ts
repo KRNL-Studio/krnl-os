@@ -198,12 +198,12 @@ export async function clearIncoming(
     if (!page.length) break;
     for (const e of page) {
       const source = await ctx.db.get('databaseRows', e.sourceId);
-      if (!source) {
+      const database = source && (await ctx.db.get('databases', source.databaseId));
+      // Every edge read is removed, here or by syncRelations; one left behind would be read again on every pass.
+      if (!source || !database) {
         await ctx.db.delete('databaseRelationEdges', e._id);
         continue;
       }
-      const database = await ctx.db.get('databases', source.databaseId);
-      if (!database) continue;
       const values = {
         ...source.values,
         [e.propertyId]: ids(source.values[e.propertyId]).filter((id) => id !== rowId),

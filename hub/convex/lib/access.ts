@@ -314,12 +314,16 @@ export async function visibleProjectIds(ctx: Ctx, m: Doc<'members'>): Promise<Se
 
 async function ownProjects(ctx: Ctx, m: Doc<'members'>): Promise<Set<Id<'projects'>> | 'all'> {
   if (isAdmin(m)) return 'all';
-  const rows = await ctx.db
+  const wide = await ctx.db
     .query('grants')
-    .withIndex('by_memberId_and_projectId', (q) => q.eq('memberId', m._id))
+    .withIndex('by_memberId_and_projectId', (q) => q.eq('memberId', m._id).eq('projectId', undefined))
+    .unique();
+  if (wide && FEATURES.some((f) => wide.perms[f] !== 'none')) return 'all';
+  const scoped = await ctx.db
+    .query('grants')
+    .withIndex('by_memberId_and_projectId', (q) => q.eq('memberId', m._id).gt('projectId', undefined))
     .take(500);
-  if (rows.some((g) => g.projectId === undefined && FEATURES.some((f) => g.perms[f] !== 'none'))) return 'all';
-  return new Set(rows.filter((g) => g.projectId).map((g) => g.projectId!));
+  return new Set(scoped.map((g) => g.projectId!));
 }
 
 export async function assertCan(ctx: Ctx, m: Doc<'members'>, projectId: Id<'projects'> | undefined, feature: Feature, need: Level) {

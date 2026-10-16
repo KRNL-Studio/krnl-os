@@ -347,3 +347,15 @@ test('a folder is read by its own id: unrelated project pages and channels neith
   const contents = await priya.query(api.folders.contents, { projectId: res });
   expect(contents).toEqual(expect.arrayContaining([expect.objectContaining({ kind: 'doc', id: page, folderId: folder2 })]));
 });
+
+test('the access dialog offers someone who joined after 500 people outside the project', async () => {
+  const { t, owner, ws, res } = await world();
+  await t.run(async (ctx: any) => {
+    for (let i = 1; i <= 500; i++) await ctx.db.insert('members', { workspaceId: ws, kind: 'human', name: `Elsewhere ${i}`, role: 'guest' });
+  });
+  const { display } = await owner.mutation(api.rooms.createCode, { workspaceId: ws });
+  const late = await signIn(t, 'Late');
+  await late.mutation(api.rooms.enter, { code: display });
+  const folderId = await owner.mutation(api.folders.create, { projectId: res, name: 'Admin' });
+  expect((await owner.query(api.folders.audience, { folderId }))!.people.map((p) => p.name)).toContain('Late');
+});

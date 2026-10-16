@@ -1,6 +1,7 @@
 import { v } from 'convex/values';
 import { mutation, query } from './_generated/server';
 import { currentUser, fail } from './lib/access';
+import { takeVisible } from './lib/scan';
 
 const userDoc = v.object({
   _id: v.id('users'),
@@ -55,8 +56,9 @@ export const ensure = mutation({
     // account. Only an email the signed token itself vouches for counts (never the browser's
     // hint), and only an account last signed in through the environment Atlas moved from.
     if (identity.email && identity.emailVerified === true) {
-      const former = (await ctx.db.query('users').withIndex('by_email', (q) => q.eq('email', identity.email)).take(10)).filter((u) =>
-        u.tokenIdentifier?.startsWith(`${FORMER_ISSUER}|`),
+      // Two are enough to tell that the account is not the only one.
+      const { rows: former } = await takeVisible(ctx.db.query('users').withIndex('by_email', (q) => q.eq('email', identity.email)), 2, (u) =>
+        !!u.tokenIdentifier?.startsWith(`${FORMER_ISSUER}|`),
       );
       if (former.length === 1) {
         await ctx.db.patch('users', former[0]._id, {
