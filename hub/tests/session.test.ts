@@ -70,8 +70,10 @@ test('a right code signs in: the refresh token goes in an HttpOnly cookie, the a
     email: 'asha@example.com',
     code: '123456',
   });
-  const [set] = cookies(res);
+  const [set, hint] = cookies(res);
   expect(set).toMatch(/^krnl_session=refresh\.2; Path=\/api\/auth; Max-Age=\d+; HttpOnly; Secure; SameSite=Lax$/);
+  // "/" reads this before any code loads, so it is readable and site-wide, and holds nothing secret.
+  expect(hint).toMatch(/^krnl_signed_in=1; Path=\/; Max-Age=\d+; Secure; SameSite=Lax$/);
 });
 
 test('a wrong code says so in plain words and sets no cookie', async () => {
@@ -105,7 +107,10 @@ test('the cookie gives a fresh access token and a new refresh token; a refused o
   reply = () => Response.json({ error: 'invalid_grant' }, { status: 400 });
   const ended = await post('token', {}, { cookie: 'krnl_session=refresh.2' });
   expect(await ended.json()).toEqual({ user: null });
-  expect(cookies(ended)[0]).toMatch(/^krnl_session=; .*Max-Age=0/);
+  expect(cookies(ended)).toEqual([
+    expect.stringMatching(/^krnl_session=; .*Max-Age=0/),
+    expect.stringMatching(/^krnl_signed_in=; Path=\/; Max-Age=0/),
+  ]);
 });
 
 test('WorkOS being down keeps the cookie, so nobody is signed out by an outage', async () => {
@@ -145,6 +150,8 @@ test('Google and GitHub go straight to the provider with a one-time state, and o
   expect(back.headers.get('location')).toBe('/w/ws1/inbox');
   expect(calls[0].body).toMatchObject({ grant_type: 'authorization_code', code: 'c1' });
   expect(cookies(back).some((c) => c.startsWith('krnl_session=refresh.2;'))).toBe(true);
+  // Coming back to "/" from Google or GitHub boots the app, not the landing page.
+  expect(cookies(back).some((c) => c.startsWith('krnl_signed_in=1; Path=/;'))).toBe(true);
   expect(cookies(back).some((c) => /^krnl_oauth=;.*Max-Age=0/.test(c))).toBe(true);
   expect((await get('/api/auth/start?provider=myspace')).status).toBe(400);
 });
