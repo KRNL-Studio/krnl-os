@@ -4,7 +4,8 @@
  *
  *   node ~/.atlas/atlas-feed.mjs --project "ROG Coordination"
  *
- * New messages are appended, one JSON object per line, to ~/.atlas/feed/<project>.jsonl.
+ * New messages are appended, one JSON object per line, to ~/.atlas/feed/<project>.jsonl. Past 8 MB
+ * the file is cut: it becomes <project>.1.jsonl and a new one starts (atlas-watch.mjs, rotateFeed).
  * Only orchestrator sessions watch that file (atlas-watch.mjs); other agents wait to be
  * summoned. Sharing a feed saves subscriptions, but each printed line wakes a session.
  * Atlas pushes only when a message is posted. One feed runs per project per device (a pid
@@ -18,9 +19,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { live } from './atlas-live.mjs';
+import { rotatedOf, rotateFeed } from './atlas-watch.mjs';
 
-/** The last `count` non-empty lines of a file, read backwards from its end a piece at a time. A feed file
- *  grows without limit, so it is never read whole at startup. */
+/** The last `count` non-empty lines of a file, read backwards from its end a piece at a time, so a
+ *  feed file is never read whole at startup. */
 function tailLines(file, count) {
   const fd = fs.openSync(file, 'r');
   try {
@@ -103,7 +105,9 @@ async function api(action, args) {
 let since = Date.now();
 const seen = new Set();
 try {
-  const tail = tailLines(file, 200).map((l) => JSON.parse(l));
+  // Just after a cut the file is new and empty, so the cut one is read too.
+  const lines = (f) => (fs.existsSync(f) ? tailLines(f, 200) : []);
+  const tail = [...lines(rotatedOf(file)), ...lines(file)].slice(-200).map((l) => JSON.parse(l));
   for (const m of tail) seen.add(m.id);
   const last = Math.max(...tail.map((m) => Date.parse(m.at) || 0));
   if (last > 0) since = last;
@@ -114,6 +118,7 @@ function append(rows) {
   for (const m of rows.sort((a, b) => a.at.localeCompare(b.at))) {
     if (seen.has(m.id)) continue;
     seen.add(m.id);
+    rotateFeed(file);
     fs.appendFileSync(file, `${JSON.stringify({ ...m, project })}\n`);
     since = Math.max(since, Date.parse(m.at));
     moved = true;

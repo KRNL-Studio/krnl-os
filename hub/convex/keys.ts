@@ -5,6 +5,7 @@ import { internalMutation, internalQuery, mutation, query } from './_generated/s
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import { perms as permsV } from './schema';
 import { ALL_EDIT, fail, isAdmin, requireMember } from './lib/access';
+import { DISCONNECTED, failQueued } from './runs';
 
 export async function sha256(text: string) {
   const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)));
@@ -124,7 +125,13 @@ export const redeemPairing = internalMutation({
         .query('members')
         .withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', p.workspaceId).eq('kind', 'agent'))
         .take(500);
-      const hosts = agents.filter((m) => !m.removed && m.agent?.keyId && !m.agent.hostId && m.name.endsWith(`@${device}`));
+      // Only agents on a key the same person made: two people's machines can share a name.
+      const hosts: typeof agents = [];
+      for (const m of agents) {
+        if (m.removed || !m.agent?.keyId || m.agent.hostId || !m.name.endsWith(`@${device}`)) continue;
+        const old = await ctx.db.get('apiKeys', m.agent.keyId);
+        if (old && old.createdBy === p.createdBy && !old.invited) hosts.push(m);
+      }
       for (const m of [...hosts, ...agents.filter((m) => hosts.some((h) => h._id === m.agent?.hostId))]) {
         await ctx.db.patch('members', m._id, { agent: { ...m.agent!, keyId } });
       }
@@ -201,6 +208,9 @@ export const revoke = mutation({
     const me = await requireMember(ctx, k.workspaceId);
     if (!isAdmin(me)) fail('forbidden', 'Only an owner or admin can revoke keys');
     await ctx.db.patch('apiKeys', keyId, { revoked: true });
+    // Runs waiting for this device will never start: they end now, and whoever asked hears.
+    const waiting = await ctx.db.query('runs').withIndex('by_deviceKeyId_and_status', (q) => q.eq('deviceKeyId', keyId).eq('status', 'queued')).take(200);
+    for (const run of waiting) await failQueued(ctx, run, DISCONNECTED);
     return null;
   },
 });

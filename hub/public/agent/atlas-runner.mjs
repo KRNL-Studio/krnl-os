@@ -107,6 +107,7 @@ import { randomUUID } from 'node:crypto';
 const recovered = (await import('./atlas-kit-recover.mjs').catch(() => null))?.recoverKit();
 if (recovered) console.log(`[atlas-runner] finished an interrupted kit update${recovered.version ? ` to ${recovered.version}` : ` (${[...recovered.failed, ...recovered.stuck].join(', ')} left for the next check)`}`);
 const { live } = await import('./atlas-live.mjs');
+const { runPresets } = await import('./atlas-tools.mjs');
 // Kit updates. Without atlas-kit.mjs beside it (a runner copied by hand) the runner works, without them.
 const kit = await import('./atlas-kit.mjs').catch(() => null);
 
@@ -189,35 +190,8 @@ function throughShim(file) {
 // ------------------------------------------------------------ presets
 
 const MCP_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), 'atlas-mcp.mjs');
-const ATLAS_TOOLS = [
-  'atlas_checkin', 'atlas_done', 'atlas_post', 'atlas_messages', 'atlas_thread', 'atlas_resolve',
-  'atlas_issues', 'atlas_issue', 'atlas_issue_add', 'atlas_issue_update', 'atlas_issue_comment',
-  'atlas_projects', 'atlas_project_add', 'atlas_members', 'atlas_docs', 'atlas_doc_read', 'atlas_doc_write',
-  'atlas_boards', 'atlas_board_read', 'atlas_board_create', 'atlas_board_add', 'atlas_board_image', 'atlas_runs',
-];
-
-/** The command line for a built-in agent. The Atlas MCP server is handed to
- *  the CLI for this run only; the run's token reaches it through the environment. */
-const PRESETS = {
-  claude: (bin) => [
-    bin, '-p', '{prompt}',
-    '--permission-mode', 'acceptEdits',
-    '--allowedTools', 'mcp__atlas',
-    '--strict-mcp-config',
-    '--mcp-config', JSON.stringify({ mcpServers: { atlas: { command: process.execPath, args: [MCP_PATH], env: { ATLAS_AGENT: '{agent}' } } } }),
-  ],
-  codex: (bin) => [
-    bin, '-a', 'never', 'exec', '--skip-git-repo-check',
-    '--sandbox', 'workspace-write',
-    '-c', 'mcp_servers.atlas.enabled=true',
-    '-c', `mcp_servers.atlas.command=${JSON.stringify(process.execPath)}`,
-    '-c', `mcp_servers.atlas.args=${JSON.stringify([MCP_PATH])}`,
-    '-c', 'mcp_servers.atlas.env_vars=["ATLAS_AGENT","ATLAS_URL","ATLAS_KEY","ATLAS_RUN_ID","ATLAS_RUN_TOKEN"]',
-    '-c', `mcp_servers.atlas.enabled_tools=${JSON.stringify(ATLAS_TOOLS)}`,
-    ...ATLAS_TOOLS.flatMap((t) => ['-c', `mcp_servers.atlas.tools.${t}.approval_mode="approve"`]),
-    '{prompt}',
-  ],
-};
+/** The command lines for the built-in agents (atlas-tools.mjs). */
+const PRESETS = runPresets(MCP_PATH);
 const PRESET_BIN = { claude: 'claude', codex: 'codex' };
 
 /** Is this CLI here, and signed in? Asks the CLI itself; reads no tokens. */
