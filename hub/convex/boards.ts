@@ -4,6 +4,7 @@ import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { access, assertCanAt, atLeast, fail, memberOf, permsAt, requireMember } from './lib/access';
 import { visibleFolder } from './folders';
+import { takeVisible } from './lib/scan';
 import { mintUploadUrl } from '../server/engine/runtime';
 
 const MAX_OP = 200_000; // one op's JSON; a pasted image is a hash, not bytes
@@ -58,11 +59,14 @@ export const list = query({
     const ac = access(ctx, me);
     const perms = await ac.perms(projectId);
     if (!atLeast(perms.boards, 'view')) return null;
-    // Active boards only, selected by the index before the limit: archived boards must not use up the 500.
-    const rows = await ctx.db.query('boards').withIndex('by_workspaceId_and_projectId_and_archived', (q) => q.eq('workspaceId', workspaceId).eq('projectId', projectId).eq('archived', false)).take(500);
+    // Active boards only, selected by the index: archived boards, and boards in folders I cannot open, must not use up the 500.
+    const { rows } = await takeVisible(
+      ctx.db.query('boards').withIndex('by_workspaceId_and_projectId_and_archived', (q) => q.eq('workspaceId', workspaceId).eq('projectId', projectId).eq('archived', false)),
+      500,
+      (b) => ac.open(b.folderId),
+    );
     const out = [];
     for (const b of rows) {
-      if (!(await ac.open(b.folderId))) continue;
       const who = await ctx.db.get('members', b.updatedBy);
       let cards = 0;
       let key = '';

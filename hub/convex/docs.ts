@@ -4,7 +4,8 @@ import type { MutationCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { internal } from './_generated/api';
 import schema from './schema';
-import { access, assertCanAt, atLeast, fail, memberOf, requireMember, UNRESOLVED } from './lib/access';
+import { access, assertCanAt, atLeast, fail, memberOf, requireMember, UNRESOLVED, type Place } from './lib/access';
+import { takeVisible } from './lib/scan';
 import { visibleFolder } from './folders';
 import { revisionContent } from './lib/revisions';
 import { withoutDerivedLinkProps } from './lib/document';
@@ -43,21 +44,27 @@ export const list = query({
     const ac = access(ctx, me);
     const perms = await ac.perms(projectId);
     if (!atLeast(perms.docs, 'view')) return null;
-    // The newest 1000 pages in the project: a page is listed as soon as it is made, however many older rows exist.
-    const rows = await ctx.db
+    // The newest 1000 pages in the project I can open: a page is listed as soon as it is made, however many
+    // older ones exist. Row and template pages, the other archive state and closed folders do not use up the 1000.
+    const pages = ctx.db
       .query('docs')
       .withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', workspaceId).eq('projectId', projectId))
       .order('desc')
-      .take(1000);
+      .filter((q) => q.and(q.eq(q.field('databaseRowId'), undefined), q.eq(q.field('databaseTemplateId'), undefined), q.eq(q.field('archived'), !!archived)));
     // A child page is filed wherever its top page is; one whose top page cannot be found counts as restricted.
-    const byId = new Map<string, Doc<'docs'>>(rows.map((d) => [d._id, d]));
+    const byId = new Map<string, Doc<'docs'>>();
+    const placed = new Map<string, Place['folderId']>();
+    const { rows } = await takeVisible(pages, 1000, async (d) => {
+      byId.set(d._id, d);
+      const place = await ac.listPlace(d, byId);
+      placed.set(d._id, place.folderId);
+      return await ac.open(place.folderId);
+    });
     const names = new Map<string, Doc<'members'> | null>();
     const out = [];
     for (const d of rows) {
-      if (d.databaseRowId || d.databaseTemplateId || !!d.archived !== !!archived) continue;
-      const place = await ac.listPlace(d, byId);
-      if (!(await ac.open(place.folderId))) continue;
-      const folderId = place.folderId === UNRESOLVED ? undefined : place.folderId;
+      const place = placed.get(d._id);
+      const folderId = place === UNRESOLVED ? undefined : place;
       if (!names.has(d.updatedBy)) names.set(d.updatedBy, await ctx.db.get('members', d.updatedBy));
       const m = names.get(d.updatedBy);
       out.push({

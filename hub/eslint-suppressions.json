@@ -1,14 +1,4 @@
 {
-  "convex/boards.ts": {
-    "atlas/filter-after-limit": {
-      "count": 1
-    }
-  },
-  "convex/docs.ts": {
-    "atlas/filter-after-limit": {
-      "count": 1
-    }
-  },
   "convex/folders.ts": {
     "atlas/filter-after-limit": {
       "count": 2
@@ -37,16 +27,6 @@
   "convex/revisionMaintenance.ts": {
     "atlas/filter-after-limit": {
       "count": 2
-    }
-  },
-  "convex/runs.ts": {
-    "atlas/filter-after-limit": {
-      "count": 1
-    }
-  },
-  "convex/search.ts": {
-    "atlas/filter-after-limit": {
-      "count": 4
     }
   },
   "convex/users.ts": {
