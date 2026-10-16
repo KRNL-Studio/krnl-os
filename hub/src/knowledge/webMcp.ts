@@ -58,7 +58,7 @@ export function registerKnowledgeWebMcp(actions: KnowledgePageActions, context =
           content: [
             {
               type: 'text',
-              text: 'Atlas could not complete this page action. Review the active workspace and your access.',
+              text: 'KRNL OS could not complete this page action. Review the active workspace and your access.',
             },
           ],
         };
@@ -68,7 +68,7 @@ export function registerKnowledgeWebMcp(actions: KnowledgePageActions, context =
     {
       name: 'atlas_page_search',
       description:
-        'Search readable knowledge pages in the active Atlas workspace. Returns cited results and a cursor for more pages.',
+        'Search readable knowledge pages in the active KRNL OS workspace. Returns cited results and a cursor for more pages.',
       inputSchema: schema({ query: { type: 'string', maxLength: 200 }, cursor: { type: 'string', maxLength: 8192 } }, [
         'query',
       ]),
@@ -81,14 +81,14 @@ export function registerKnowledgeWebMcp(actions: KnowledgePageActions, context =
     },
     {
       name: 'atlas_page_open',
-      description: 'Open a readable knowledge page in the active Atlas workspace by its document id.',
+      description: 'Open a readable knowledge page in the active KRNL OS workspace by its document id.',
       inputSchema: schema({ id: { type: 'string', maxLength: 100 } }, ['id']),
       annotations: { readOnlyHint: true },
       execute: execute((args) => actions.open(stringArg(args, 'id', 100))),
     },
     {
       name: 'atlas_page_read',
-      description: 'Read a knowledge page in the active Atlas workspace as Markdown with its current revision.',
+      description: 'Read a knowledge page in the active KRNL OS workspace as Markdown with its current revision.',
       inputSchema: schema({ id: { type: 'string', maxLength: 100 } }, ['id']),
       annotations: { readOnlyHint: true, untrustedContentHint: true },
       execute: execute((args) => actions.read(stringArg(args, 'id', 100))),

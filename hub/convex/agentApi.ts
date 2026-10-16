@@ -1454,7 +1454,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     type C = { id: string; components?: K[]; children?: C[] };
     type A = { from: { cardId: string }; to: { cardId: string } };
     const later = await ctx.db.query('boardOps').withIndex('by_boardId', (q) => q.eq('boardId', b._id).gt('_creationTime', b.snapshotAt)).take(1001);
-    if (later.length > 1000) fail('bad_request', 'This board has too many unsaved changes to read; open it in Atlas to save it');
+    if (later.length > 1000) fail('bad_request', 'This board has too many unsaved changes to read; open it in KRNL OS to save it');
     const { replayBoard } = await import('./lib/knowledge');
     // Every change since the last save: edits, deletions and moves, not only additions.
     const board = replayBoard(b.board, later.map((o) => o.op)) as { cards?: C[]; arrows?: A[] };
@@ -1742,7 +1742,7 @@ export async function remoteMember(ctx: QueryCtx | MutationCtx, tokenHash: strin
   if (!edit && databasePageWrite(action, args)) fail('forbidden', 'Page writes require the write path');
   if (!(edit ? REMOTE_WRITE_ACTIONS : REMOTE_READ_ACTIONS).has(action)) fail('forbidden', 'This operation is unavailable through remote MCP');
   if (edit && principal.scope !== 'write') fail('forbidden', 'OAuth write scope is required');
-  if (action === 'doc_metadata' && args.status === 'approved') fail('forbidden', 'A person must approve knowledge in Atlas');
+  if (action === 'doc_metadata' && args.status === 'approved') fail('forbidden', 'A person must approve knowledge in KRNL OS');
   return principal.member;
 }
 export const remoteRead = internalQuery({

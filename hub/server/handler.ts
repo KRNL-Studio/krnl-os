@@ -107,14 +107,14 @@ const withoutAgentArg = (tool: McpTool): McpTool => {
 const KNOWLEDGE_PAIR: McpTool[] = [
   {
     name: 'search',
-    description: "Search the user's Atlas knowledge base (documents, database rows, chat, issues, boards). Returns result ids for fetch.",
+    description: "Search the user's KRNL OS knowledge base (documents, database rows, chat, issues, boards). Returns result ids for fetch.",
     inputSchema: { type: 'object', properties: { query: { type: 'string' } }, required: ['query'] },
     action: 'search',
     readOnly: true,
   },
   {
     name: 'fetch',
-    description: 'Read the full text of one Atlas search result by its id.',
+    description: 'Read the full text of one KRNL OS search result by its id.',
     inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
     action: 'fetch',
     readOnly: true,

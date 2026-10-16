@@ -1,6 +1,6 @@
-# Atlas hub: how the backend works
+# KRNL OS hub: how the backend works
 
-Atlas's server functions live in `convex/` and are written with Convex's function API
+KRNL OS's server functions live in `convex/` and are written with Convex's function API
 (`query`, `mutation`, `action`, `ctx.db`, `v` validators). They do **not** run on Convex.
 `server/engine/` runs them on Postgres (Supabase, schema `atlas`), and `server/handler.ts`
 serves them at `/api` from one Vercel function (`api/handler.js`, bundled by
@@ -36,6 +36,16 @@ serves them at `/api` from one Vercel function (`api/handler.js`, bundled by
 - The device kit (runner, MCP server, history import) is `public/agent/`; `docs/folders.md`
   explains run access and sealed runs.
 - Operations (deploys, secrets, devices, recovery, R2): `../docs/go-live.md`.
+
+## The name
+
+The product is **KRNL OS** (it was Atlas), at `os.krnl.studio`. Use that name in anything a person
+or agent reads. Internal names keep `atlas`, because renaming them would break what already
+depends on them: the Postgres schema `atlas`, `ATLAS_*` variables, `atlas.*` local storage keys,
+the `atlas_*` MCP tools and the `atlas` MCP server name, the device kit's `atlas-*.mjs` files and
+`~/.atlas`, the `X-Atlas-Agent` header, the Vercel project, the Vault OS project and the
+`atlas-krnl` GitHub App. The mark lives in `src/shell/mark.ts`; after changing it, run
+`npx tsx scripts/brand-assets.ts --og <preview URL>` to redraw the icons and the social image.
 
 ## House style
 

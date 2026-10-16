@@ -132,7 +132,7 @@ function WorkspaceTools({ workspaceId }: { workspaceId: Id<'workspaces'> }) {
         <DialogHeader>
           <DialogTitle>Review proposed edit: {proposal?.title}</DialogTitle>
           <DialogDescription>
-            Review this Markdown replacement before applying it. If the page changes while you review, Atlas asks for a
+            Review this Markdown replacement before applying it. If the page changes while you review, KRNL OS asks for a
             new proposal.
           </DialogDescription>
         </DialogHeader>

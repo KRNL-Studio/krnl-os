@@ -70,13 +70,13 @@ async function chainFor(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs): Pr
  *  and how to report back. */
 function preamble(agent: Doc<'members'>, by: Doc<'members'>, where: string, issueKey?: string, depth = 0) {
   return [
-    `You are ${agent.name}, an agent in Atlas (${where}). ${by.name} started this run.`,
+    `You are ${agent.name}, an agent in KRNL OS (${where}). ${by.name} started this run.`,
     depth
       ? `${by.name} is an agent, so this is hand-off ${depth} of ${MAX_HANDOFFS} in a chain of agents. ${depth < MAX_HANDOFFS ? 'Mentioning another agent hands off again.' : 'An agent you mention will not start: tell a person instead.'}`
       : '',
     agent.agent?.instructions ? `Your standing instructions:\n${agent.agent.instructions}\n` : '',
     issueKey ? `It is about issue ${issueKey}.` : '',
-    `Use the Atlas tools: call atlas_checkin as "${agent.name}" first${issueKey ? `, claim ${issueKey} with atlas_issue_update {claim: true}` : ''},`,
+    `Use the KRNL OS tools: call atlas_checkin as "${agent.name}" first${issueKey ? `, claim ${issueKey} with atlas_issue_update {claim: true}` : ''},`,
     'post a result with atlas_post {kind: "result"} when you finish, or a question with needs_reply if you are blocked.',
   ]
     .filter(Boolean)
@@ -135,7 +135,7 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
   if (device.key.invited) {
     // A hosted agent (an agent invite or a cloud connection) runs where it lives, not on a runner here.
     const status = await ctx.db.query('agentStatus').withIndex('by_memberId', (q) => q.eq('memberId', agent.agent?.hostId ?? agent._id)).unique();
-    if (!status?.runner) return { error: { code: 'bad_request', message: `${agent.name} is a cloud agent, so Atlas cannot start it. Mention it or assign it an issue; it sees that in its inbox when it next checks in.` } };
+    if (!status?.runner) return { error: { code: 'bad_request', message: `${agent.name} is a cloud agent, so KRNL OS cannot start it. Mention it or assign it an issue; it sees that in its inbox when it next checks in.` } };
   }
   const accountable = await starterFor(ctx, by);
   if (!accountable) return { error: { code: 'forbidden', message: `Cannot resolve everyone behind ${by.name} to an active human device owner. Try again when its held runs are released.` } };

@@ -11,7 +11,7 @@ import { createIssue, moveFromGitHub, LABEL_MAX, LABELS_MAX } from './issues';
 import { githubConfig, gh, installationToken, issueKeys, signState, type Digest, type GitHubRepo } from './lib/github';
 
 /* GitHub in Atlas (docs/github.md): connecting repositories to projects, linking pull requests
-   and commits to issues, moving issues along, and the changelog. Atlas only reads GitHub. */
+   and commits to issues, moving issues along, and the changelog. KRNL OS only reads GitHub. */
 
 const WEEK = 7 * 24 * 60 * 60_000;
 const STATE_TTL = 60 * 60_000;
@@ -103,7 +103,7 @@ export const connectUrl = mutation({
   handler: async (ctx, { projectId }) => {
     const { project, me } = await managed(ctx, projectId);
     const c = githubConfig();
-    if (!c) fail('bad_request', 'GitHub is not set up for this Atlas yet');
+    if (!c) fail('bad_request', 'GitHub is not set up here yet');
     const state = signState(c.webhookSecret, {
       w: project.workspaceId,
       m: me._id,
@@ -135,7 +135,7 @@ export const saveInstallation = internalMutation({
       .withIndex('by_installationId', (q) => q.eq('installationId', a.installationId))
       .unique();
     if (had && had.workspaceId !== workspaceId)
-      fail('conflict', `Atlas on ${a.account} is already connected to another workspace`);
+      fail('conflict', `KRNL OS on ${a.account} is already connected to another workspace`);
     if (had) await ctx.db.patch('githubInstallations', had._id, { account: a.account, accountType: a.accountType });
     else
       await ctx.db.insert('githubInstallations', {
@@ -182,7 +182,7 @@ export const availableRepos = action({
   returns: v.array(available),
   handler: async (ctx, { projectId }) => {
     const c = githubConfig();
-    if (!c) fail('bad_request', 'GitHub is not set up for this Atlas yet');
+    if (!c) fail('bad_request', 'GitHub is not set up here yet');
     const m = await ctx.runQuery(internal.github.managedInstallations, { projectId });
     const linked = new Set(m.linked);
     const out: {
@@ -222,7 +222,7 @@ export const linkRepo = action({
   returns: v.id('githubRepos'),
   handler: async (ctx, { projectId, installationId, repoId }): Promise<Id<'githubRepos'>> => {
     const c = githubConfig();
-    if (!c) fail('bad_request', 'GitHub is not set up for this Atlas yet');
+    if (!c) fail('bad_request', 'GitHub is not set up here yet');
     const m = await ctx.runQuery(internal.github.managedInstallations, { projectId });
     if (!m.installations.some((i) => i.installationId === installationId))
       fail('forbidden', 'That GitHub account is not connected to this workspace');
@@ -332,7 +332,7 @@ export const importIssues = action({
   returns: v.object({ created: v.number(), skipped: v.number(), more: v.boolean() }),
   handler: async (ctx, { id }) => {
     const c = githubConfig();
-    if (!c) fail('bad_request', 'GitHub is not set up for this Atlas yet');
+    if (!c) fail('bad_request', 'GitHub is not set up here yet');
     const t = await ctx.runQuery(internal.github.importTarget, { id });
     const token = await installationToken(c, t.installationId);
     let created = 0;

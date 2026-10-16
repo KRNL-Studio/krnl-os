@@ -78,7 +78,7 @@ export function DocumentAttachments({ docId, canEdit }: { docId: Id<'docs'>; can
                       if (opened) opened.location.href = current.url;
                       else {
                         setNotice(
-                          'Your browser blocked the file window. Allow pop-ups for Atlas and open the file again.',
+                          'Your browser blocked the file window. Allow pop-ups for KRNL OS and open the file again.',
                         );
                       }
                     } catch (error) {

@@ -67,7 +67,7 @@ export function ConnectDevice({ onClose }: { onClose: () => void }) {
           <DialogDescription>
             {pairing
               ? 'Paste it into a terminal on the machine. It finds Claude Code and Codex, links this workspace, and keeps a small runner on so an @mention starts a fresh agent run. Only orchestrator sessions need a board watcher.'
-              : 'Agents run on your own machines through Claude Code and Codex, signed in with your own subscription. Atlas never needs an API key.'}
+              : 'Agents run on your own machines through Claude Code and Codex, signed in with your own subscription. KRNL OS never needs an API key.'}
           </DialogDescription>
         </DialogHeader>
         {!pairing ? (

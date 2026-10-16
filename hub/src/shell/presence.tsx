@@ -3,7 +3,7 @@ import usePresence from '@/backend/presence';
 import { useWorkspace } from './workspace';
 
 /* Who is online in this workspace. The shell keeps one presence room open for
-   as long as Atlas is, so a person counts as online on any page, not only in chat. */
+   as long as KRNL OS is, so a person counts as online on any page, not only in chat. */
 const OnlineContext = createContext<ReadonlySet<string> | undefined>(undefined);
 
 export function PresenceProvider({ children }: { children: React.ReactNode }) {

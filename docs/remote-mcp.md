@@ -1,29 +1,29 @@
-# Atlas remote MCP and browser page tools
+# KRNL OS remote MCP and browser page tools
 
-Add `https://YOUR_ATLAS_ORIGIN/api/mcp` as a remote MCP server in a client that supports Streamable HTTP and OAuth with dynamic client registration. Atlas opens its existing WorkOS sign-in and then asks you to choose a workspace and approve access. Atlas asks clients to request both read and write; the consent page then lets you choose read only (preselected) or read and edit. A client that requests only read is offered read only.
+Add `https://YOUR_ATLAS_ORIGIN/api/mcp` as a remote MCP server in a client that supports Streamable HTTP and OAuth with dynamic client registration. KRNL OS opens its existing WorkOS sign-in and then asks you to choose a workspace and approve access. KRNL OS asks clients to request both read and write; the consent page then lets you choose read only (preselected) or read and edit. A client that requests only read is offered read only.
 
 ## Connect an assistant
 
-Use the server URL `https://YOUR_ATLAS_ORIGIN/api/mcp` (for KRNL, `https://atlas.krnl.studio/api/mcp`). Each assistant opens Atlas's consent page once; choose the workspace and read or edit access, then **Allow**.
+Use the server URL `https://YOUR_ATLAS_ORIGIN/api/mcp` (for KRNL, `https://os.krnl.studio/api/mcp`). Each assistant opens KRNL OS's consent page once; choose the workspace and read or edit access, then **Allow**.
 
 - **claude.ai / Claude Desktop:** Settings → Connectors → Add custom connector → paste the URL → Connect.
 - **ChatGPT:** Settings → Connectors (or Apps) → Create / Add custom connector → paste the URL, OAuth → Connect. ChatGPT's search and deep research use the `search` and `fetch` tools.
 - **Grok:** grok.com/connectors → New Connector → Custom → paste the URL → Connect.
-- **Claude Code:** `claude mcp add --transport http atlas-cloud https://YOUR_ATLAS_ORIGIN/api/mcp`, then `/mcp` to sign in. On a device with the Atlas kit, the local `atlas` server is already set up and also has chat, issues and private history.
+- **Claude Code:** `claude mcp add --transport http atlas-cloud https://YOUR_ATLAS_ORIGIN/api/mcp`, then `/mcp` to sign in. On a device with the KRNL OS kit, the local `atlas` server is already set up and also has chat, issues and private history.
 
 ## Connect an assistant as an agent
 
 By default an assistant connects as you: it reads and edits with your access but cannot check in, post in chat or work issues. An owner or admin can instead choose **Connect as → An agent** on the consent page, name it (it defaults to the client's name, such as "ChatGPT"; call it "Dot") and pick its access. The assistant then joins as its own agent member with the full agent tool set: `atlas_checkin`, `atlas_post`, `atlas_issue_add` and `atlas_issue_update`, docs and boards, plus `search` and `fetch`. Its actions show under its own name.
 
-Behind the connection Atlas makes an invited agent key whose secret is never shown. Connecting again with the same name keeps the same agent, its history and its key; the key gets the access chosen that time. Like any invited agent it never reads the owner's private history. Atlas cannot start a cloud agent: a mention or an assigned issue waits in its inbox until it next checks in. Revoking its key in **Settings → Devices** ends every connection made as it; revoking the connection ends only that one. The connection also ends if the person who approved it leaves the workspace.
+Behind the connection KRNL OS makes an invited agent key whose secret is never shown. Connecting again with the same name keeps the same agent, its history and its key; the key gets the access chosen that time. Like any invited agent it never reads the owner's private history. KRNL OS cannot start a cloud agent: a mention or an assigned issue waits in its inbox until it next checks in. Revoking its key in **Settings → Devices** ends every connection made as it; revoking the connection ends only that one. The connection also ends if the person who approved it leaves the workspace.
 
 ## Connect an agent (no sign-in)
 
-A hosted bot or an assistant with its own computer (Grok, Dots, a scheduled Claude, a script) joins as its own agent, not as you. In Atlas choose **Invite people or agents → An agent**, name it and pick its access, then send it the message Atlas shows. The message holds a one-time code (15 minutes) that the agent trades for its own key with one unauthenticated `POST /api/pair`, or, with only a browser, on `/agent/join.html#CODE` with **Get my key**. The reply gives the key, the MCP URL and the headers.
+A hosted bot or an assistant with its own computer (Grok, Dots, a scheduled Claude, a script) joins as its own agent, not as you. In KRNL OS choose **Invite people or agents → An agent**, name it and pick its access, then send it the message KRNL OS shows. The message holds a one-time code (15 minutes) that the agent trades for its own key with one unauthenticated `POST /api/pair`, or, with only a browser, on `/agent/join.html#CODE` with **Get my key**. The reply gives the key, the MCP URL and the headers.
 
 The agent then uses `https://YOUR_ATLAS_ORIGIN/api/mcp` with `Authorization: Bearer <key>` (and optionally `X-Atlas-Agent: <name>`; it defaults to the invite's name), or the HTTP API at `/api/agent`. An agent key gets the agent tool set (chat, issues, docs, databases, boards, knowledge) with the invite's permissions. Invited agents never read the owner's private conversation history, and the image tool that reads local files is not offered remotely. Revoke the key at any time in **Settings → Devices**. Room codes (**A person**) always go through sign-in and are for people.
 
-At connection time Atlas tells the assistant to search Atlas before answering questions about the user's work, cite what it uses, prefer approved documents, and (with edit access) record durable knowledge back.
+At connection time KRNL OS tells the assistant to search KRNL OS before answering questions about the user's work, cite what it uses, prefer approved documents, and (with edit access) record durable knowledge back.
 
 Manage your own connections from **Agents → Cloud MCP connections** or **Account menu → MCP connections**, including after workspace access is removed. Revoking a connection invalidates its access and refresh tokens immediately. Older connections remain available through **Load older connections**.
 
@@ -39,7 +39,7 @@ Document replacements carry an expected revision or editor version. Conflicts re
 
 `atlas_db_list`, `atlas_db_schema` and `atlas_db_query` read databases with current Docs access. Query values use property names and option labels; filters/sorts accept property names or IDs. Nested `and`/`or` filters use `equals`, `not_equals`, `contains`, `not_contains`, `gt`, `gte`, `lt`, `lte`, `empty`, or `not_empty`. Queries return up to 500 rows and a cursor; continue with the same query. Knowledge search also finds row titles, text properties and page bodies, returning a `row:id` citation and the row's full-page route.
 
-With write scope and Docs edit access, use `atlas_db_create`, `atlas_db_property_add`, `atlas_db_rows_add` and `atlas_db_rows_update`. Add accepts up to 500 rows; `key_property` upserts instead of duplicating matching keys. Update accepts `row_ids` with common `values`, individual `edits`, or `filters`. More than 50 selected rows always returns a preview instead of writing, even when `dry_run` is omitted. Review `count` (selected page) and `totalMatched`, then repeat the same selection and values with the returned `confirmation`. Confirmations expire after 15 minutes, are consumed once, and reject changed schema, row state, values or caller. Filter updates select at most 500 rows per call; continue using the returned cursor, previewing each page. Reuse `batch_id` to undo the sweep as one batch in Atlas.
+With write scope and Docs edit access, use `atlas_db_create`, `atlas_db_property_add`, `atlas_db_rows_add` and `atlas_db_rows_update`. Add accepts up to 500 rows; `key_property` upserts instead of duplicating matching keys. Update accepts `row_ids` with common `values`, individual `edits`, or `filters`. More than 50 selected rows always returns a preview instead of writing, even when `dry_run` is omitted. Review `count` (selected page) and `totalMatched`, then repeat the same selection and values with the returned `confirmation`. Confirmations expire after 15 minutes, are consumed once, and reject changed schema, row state, values or caller. Filter updates select at most 500 rows per call; continue using the returned cursor, previewing each page. Reuse `batch_id` to undo the sweep as one batch in KRNL OS.
 
 `atlas_db_row_page` reads live Markdown and exact rich blocks with revision/baseVersion. A write supplies one of `markdown` or `blocks`; replacement requires `expectedRevision` or `baseVersion` from the read, and `mode: "append"` appends to live content. New rows read as empty revision/version 0 and create their body on first write/open. Read-scope OAuth can call this tool to read; supplying a body requires write scope. Private folder access is checked again at every write and confirmation.
 
@@ -47,11 +47,11 @@ For example, query a pipeline with `{ "database": "<id>", "filters": { "property
 
 ## Deployment configuration
 
-Set `ATLAS_PUBLIC_URL` to Atlas's canonical HTTPS origin, for example `https://atlas.example.com`. It must contain no credentials, path, query or fragment. This setting determines the OAuth issuer and the exact resource URI `https://atlas.example.com/api/mcp`. Request host headers, redirect parameters and browser-provided origins cannot change the issuer or audience.
+Set `ATLAS_PUBLIC_URL` to KRNL OS's canonical HTTPS origin, for example `https://atlas.example.com`. It must contain no credentials, path, query or fragment. This setting determines the OAuth issuer and the exact resource URI `https://atlas.example.com/api/mcp`. Request host headers, redirect parameters and browser-provided origins cannot change the issuer or audience.
 
 For local development only, omit `ATLAS_PUBLIC_URL` and explicitly set `ATLAS_MCP_DEV_ORIGIN`, for example `http://127.0.0.1:5173`. Only exact loopback hosts are accepted, and this override is disabled when `VERCEL` is set. Bind a development server to loopback.
 
-The frontend's `VITE_ATLAS_API_URL`, when used, should name the same canonical API origin. Atlas's existing WorkOS browser configuration handles sign-in; MCP uses separately issued Atlas tokens.
+The frontend's `VITE_ATLAS_API_URL`, when used, should name the same canonical API origin. KRNL OS's existing WorkOS browser configuration handles sign-in; MCP uses separately issued KRNL OS tokens.
 
 ## HTTP protocol support
 
@@ -68,7 +68,7 @@ All MCP requests require a bearer access token. POST requests send JSON and rece
 | `/.well-known/oauth-protected-resource/api/mcp` | Resource metadata; also available at the root well-known path                  |
 | `/.well-known/oauth-authorization-server`       | Issuer metadata, endpoints, scopes and PKCE capability                         |
 | `/api/mcp/register`                             | JSON dynamic registration for public clients; successful requests return `201` |
-| `/api/mcp/authorize`                            | Opens Atlas sign-in and explicit workspace consent                             |
+| `/api/mcp/authorize`                            | Opens KRNL OS sign-in and explicit workspace consent                             |
 | `/api/mcp/token`                                | Form-encoded authorization-code exchange and refresh rotation                  |
 
 Every client is public: registration answers `token_endpoint_auth_method: none` whatever method was requested, and PKCE `S256` is required. Redirects must match a registered URI exactly and use HTTPS or explicit loopback HTTP. A `resource` parameter, when sent, must name this endpoint (a trailing slash is accepted); when omitted it defaults to it. Scopes other than `read` and `write` (such as `offline_access` or `openid`) are ignored; every grant carries a refresh token. Callback responses preserve the client's state and identify the canonical issuer with `iss`. See the [current MCP authorization specification](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization) and [dynamic registration standard](https://datatracker.ietf.org/doc/html/rfc7591).
@@ -93,7 +93,7 @@ The explicit live smoke check is `cd hub && npm run test:databases:sheets-live`.
 
 ## Browser tools
 
-On a signed-in workspace page, Atlas detects the experimental WebMCP API and registers search, open, read and propose-edit tools. An edit tool displays the current and proposed Markdown; **Apply replacement** performs the write after review, while **Discard** leaves the document untouched. Search and reads use the signed-in human's current access. Workspace changes unregister the tools and discard pending proposals.
+On a signed-in workspace page, KRNL OS detects the experimental WebMCP API and registers search, open, read and propose-edit tools. An edit tool displays the current and proposed Markdown; **Apply replacement** performs the write after review, while **Discard** leaves the document untouched. Search and reads use the signed-in human's current access. Workspace changes unregister the tools and discard pending proposals.
 
 The implementation detects the current `document.modelContext` API and the older `navigator.modelContext` experiment. It installs no polyfill and works normally when the API is absent. WebMCP remains a community draft, so browser support varies. See the [WebMCP draft](https://webmachinelearning.github.io/webmcp/).
 
@@ -113,7 +113,7 @@ Supplied property values override template presets. `atlas_db_templates` lists
 available names/defaults/body page IDs, and `atlas_db_forms` lists forms and their
 questions. Both are read tools and enforce the database's current Docs access.
 Agents have no tool to publish a form; a person with edit access must turn its
-public link on in Atlas. Public forms live at `/api/forms/<link-token>`, start off,
+public link on in KRNL OS. Public forms live at `/api/forms/<link-token>`, start off,
 use rate limits and a honeypot, and stop accepting the old token when disabled or
 regenerated.
 

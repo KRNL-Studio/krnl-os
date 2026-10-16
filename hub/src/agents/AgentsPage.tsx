@@ -306,8 +306,8 @@ function useLatestKit() {
   return latest;
 }
 
-const UPDATE_SH = 'curl -fsSL https://atlas.krnl.studio/agent/update.sh | sh';
-const UPDATE_PS1 = '& ([scriptblock]::Create((irm https://atlas.krnl.studio/agent/setup.ps1))) -Update';
+const UPDATE_SH = 'curl -fsSL https://os.krnl.studio/agent/update.sh | sh';
+const UPDATE_PS1 = '& ([scriptblock]::Create((irm https://os.krnl.studio/agent/setup.ps1))) -Update';
 const Command = ({ text }: { text: string }) => <code className="font-mono break-all text-foreground">{text}</code>;
 
 function DeviceRow({

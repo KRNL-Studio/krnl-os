@@ -93,7 +93,7 @@ test('a tampered kit.json is refused', async () => {
   const m = JSON.parse(pub.served['kit.json'].toString());
   m.files['atlas-runner.mjs'] = 'f'.repeat(64);
   pub.served['kit.json'] = Buffer.from(JSON.stringify(m, null, 2) + '\n');
-  await expect(checkForUpdate({ url: URL_ }, { dir, fetch: pub.fetch, publicKey })).rejects.toThrow(/not signed by Atlas/);
+  await expect(checkForUpdate({ url: URL_ }, { dir, fetch: pub.fetch, publicKey })).rejects.toThrow(/not signed by KRNL OS/);
   expect(snapshot(dir)).toEqual(before);
 });
 
@@ -101,9 +101,9 @@ test('a kit signed with another key is refused', async () => {
   const dir = installed();
   const before = snapshot(dir);
   const pub = publish('2', { key: keypair().privateKey });
-  await expect(checkForUpdate({ url: URL_ }, { dir, fetch: pub.fetch, publicKey })).rejects.toThrow(/not signed by Atlas/);
+  await expect(checkForUpdate({ url: URL_ }, { dir, fetch: pub.fetch, publicKey })).rejects.toThrow(/not signed by KRNL OS/);
   // And the key pinned in the kit itself is not this test's either.
-  await expect(checkForUpdate({ url: URL_ }, { dir, fetch: publish('2').fetch })).rejects.toThrow(/not signed by Atlas/);
+  await expect(checkForUpdate({ url: URL_ }, { dir, fetch: publish('2').fetch })).rejects.toThrow(/not signed by KRNL OS/);
   expect(snapshot(dir)).toEqual(before);
 });
 
@@ -319,7 +319,7 @@ test('manual bootstrap rejects wrong signatures and tampered bootstrap modules b
   const dir = installed(), before = snapshot(dir);
   const wrong = publish('wrong', { real: true, key: keypair().privateKey });
   const signature = await manualBootstrap(dir, wrong);
-  expect(signature.code).not.toBe(0); expect(signature.stderr).toContain('not signed by Atlas'); expect(snapshot(dir)).toEqual(before);
+  expect(signature.code).not.toBe(0); expect(signature.stderr).toContain('not signed by KRNL OS'); expect(snapshot(dir)).toEqual(before);
   const tampered = publish('tampered', { real: true });
   tampered.served['atlas-kit.mjs'] = Buffer.from("throw new Error('UNVERIFIED MODULE EXECUTED');\n");
   const module = await manualBootstrap(dir, tampered);

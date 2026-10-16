@@ -11,8 +11,8 @@ WEB=${1:-}; SITE=${2:-}; CODE=${3:-}
 [ -n "$WEB" ] && [ -n "$SITE" ] && [ -n "$CODE" ] || { echo "usage: setup.sh <atlas url> <atlas api url> <code>" >&2; exit 1; }
 DIR="$HOME/.atlas"
 
-command -v node >/dev/null 2>&1 || { echo "Atlas needs Node 18+. Install it from https://nodejs.org and run this again." >&2; exit 1; }
-[ "$(node -p 'process.versions.node.split(".")[0]')" -ge 18 ] || { echo "Node $(node -v) is too old; Atlas needs 18+." >&2; exit 1; }
+command -v node >/dev/null 2>&1 || { echo "KRNL OS needs Node 18+. Install it from https://nodejs.org and run this again." >&2; exit 1; }
+[ "$(node -p 'process.versions.node.split(".")[0]')" -ge 18 ] || { echo "Node $(node -v) is too old; KRNL OS needs 18+." >&2; exit 1; }
 
 mkdir -p "$DIR" && chmod 700 "$DIR"
 # Verify the pinned signature and bootstrap modules before executing downloaded code.
@@ -44,7 +44,7 @@ async function download(name) {
 try {
   const [bytes, signature] = await Promise.all([download('kit.json'), download('kit.sig')]);
   const key = createPublicKey({ key: Buffer.from(PINNED_KEY, 'base64'), format: 'der', type: 'spki' });
-  if (!verify(null, bytes, key, Buffer.from(signature.toString().trim(), 'base64'))) throw new Error('kit.json is not signed by Atlas; nothing installed');
+  if (!verify(null, bytes, key, Buffer.from(signature.toString().trim(), 'base64'))) throw new Error('kit.json is not signed by KRNL OS; nothing installed');
   const manifest = JSON.parse(bytes.toString());
   for (const name of ['atlas-kit-recover.mjs', 'atlas-kit.mjs']) {
     const expected = manifest.files?.[name];
@@ -75,14 +75,14 @@ node "$DIR/atlas-runner.mjs" --pair "$SITE" "$CODE"
 # The Atlas tools in your own Claude Code and Codex sessions too, not only in runs.
 if command -v claude >/dev/null 2>&1; then
   claude mcp remove --scope user atlas >/dev/null 2>&1 || true
-  claude mcp add --scope user atlas -- node "$DIR/atlas-mcp.mjs" >/dev/null && echo "✓ Atlas tools added to Claude Code"
+  claude mcp add --scope user atlas -- node "$DIR/atlas-mcp.mjs" >/dev/null && echo "✓ KRNL OS tools added to Claude Code"
 fi
 if command -v codex >/dev/null 2>&1; then
   codex mcp remove atlas >/dev/null 2>&1 || true
-  codex mcp add atlas -- node "$DIR/atlas-mcp.mjs" >/dev/null && echo "✓ Atlas tools added to Codex"
+  codex mcp add atlas -- node "$DIR/atlas-mcp.mjs" >/dev/null && echo "✓ KRNL OS tools added to Codex"
 fi
 
 sh "$DIR/install.sh"
 echo
-echo "Done. Mention an agent in Atlas and it starts here."
+echo "Done. Mention an agent in KRNL OS and it starts here."
 echo "Agents may work anywhere in your home folder; narrow \"dirs\" in $DIR/agent.json if you like."

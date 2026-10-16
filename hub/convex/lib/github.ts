@@ -105,7 +105,7 @@ export async function gh<T>(path: string, auth: string, init: { method?: string;
     headers: {
       'accept': 'application/vnd.github+json',
       'authorization': auth,
-      'user-agent': 'Atlas',
+      'user-agent': 'KRNL-OS',
       'x-github-api-version': '2022-11-28',
       ...(init.body ? { 'content-type': 'application/json' } : {}),
     },
@@ -134,7 +134,7 @@ export async function installationToken(c: GitHubConfig, installationId: number)
 export async function userToken(c: GitHubConfig, code: string) {
   const res = await fetch('https://github.com/login/oauth/access_token', {
     method: 'POST',
-    headers: { 'accept': 'application/json', 'content-type': 'application/json', 'user-agent': 'Atlas' },
+    headers: { 'accept': 'application/json', 'content-type': 'application/json', 'user-agent': 'KRNL-OS' },
     body: JSON.stringify({ client_id: c.clientId, client_secret: c.clientSecret, code }),
     signal: AbortSignal.timeout(10_000),
   });
@@ -152,7 +152,7 @@ export type GitHubRepo = {
 };
 
 /* Webhook payloads are large. `digest` keeps only what Atlas uses, so the mutation that handles
-   a delivery gets a small, known shape. Events Atlas does not use come back null. */
+   a delivery gets a small, known shape. Events KRNL OS does not use come back null. */
 
 export type RepoRef = { id: number; fullName: string; defaultBranch?: string; private?: boolean };
 export type Checks = 'pending' | 'success' | 'failure';

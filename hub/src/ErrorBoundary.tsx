@@ -16,7 +16,7 @@ export class ErrorBoundary extends Component<{ children: ReactNode }, { error: R
       return {
         error: (
           <div className="flex flex-col items-start gap-3">
-            <p className="font-medium">{reloading ? 'Atlas was updated. Reloading…' : 'Atlas was updated.'}</p>
+            <p className="font-medium">{reloading ? 'KRNL OS was updated. Reloading…' : 'KRNL OS was updated.'}</p>
             {!reloading && (
               <button type="button" className="rounded-md border px-3 py-1.5 text-base" onClick={() => window.location.reload()}>
                 Reload the page

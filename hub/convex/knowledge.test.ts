@@ -403,7 +403,7 @@ test('remote OAuth tools use current human grants, scoped allowlists and no appr
   );
   await remoteCall('doc_metadata', { id: doc.docId, tags: ['remote'], status: 'in_review' });
   await expect(remoteCall('doc_metadata', { id: doc.docId, status: 'approved' })).rejects.toThrow(
-    'A person must approve knowledge in Atlas',
+    'A person must approve knowledge in KRNL OS',
   );
   await expect(remoteRead('docs_page', [])).rejects.toThrow('arguments must be an object');
   const after = await t.run((ctx) =>

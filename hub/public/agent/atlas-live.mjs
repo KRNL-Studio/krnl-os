@@ -40,11 +40,11 @@ export async function live(cfg, log = () => {}) {
     const res = await fetch(`${apiBase(cfg)}/api/config`, { signal: AbortSignal.timeout(15_000) });
     rt = (await res.json()).realtime;
   } catch (e) {
-    log(`could not reach Atlas for live updates (${e.message}); polling instead`);
+    log(`could not reach KRNL OS for live updates (${e.message}); polling instead`);
     return null;
   }
   if (!rt?.url || !rt?.key) {
-    log('this Atlas has no live updates; polling instead');
+    log('this KRNL OS server has no live updates; polling instead');
     return null;
   }
   // Channels are private: Realtime admits this device only with a pass from Atlas, which names

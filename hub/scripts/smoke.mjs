@@ -3,8 +3,8 @@
  * Check that a built or deployed Atlas site serves what people and agents need.
  *
  *   node scripts/smoke.mjs                          # serves the built dist/ with vite preview
- *   node scripts/smoke.mjs https://atlas.krnl.studio
- *   node scripts/smoke.mjs https://atlas.krnl.studio --kit   # only the signed agent kit (deploy.mjs runs this)
+ *   node scripts/smoke.mjs https://os.krnl.studio
+ *   node scripts/smoke.mjs https://os.krnl.studio --kit   # only the signed agent kit (deploy.mjs runs this)
  *
  * It fetches the app shell, a deep link, the favicon, the board engine and the
  * agent setup files, and checks that the app bundle was built with a Realtime

@@ -345,7 +345,7 @@ test('an invited agent pairs with no sign-in, then works over MCP with its key a
   expect((await history.json()).error.message).toMatch(/invited agents cannot read it/);
   const denied = await call('tools/call', { name: 'atlas_issue', arguments: { id: 'NOPE-1' } });
   expect(denied.result.isError).toBe(true);
-  expect(denied.result.content[0].text).not.toBe('Atlas denied or could not complete this request.');
+  expect(denied.result.content[0].text).not.toBe('KRNL OS denied or could not complete this request.');
 });
 
 test('a cloud client approved as an agent joins as its own member, keeps its name on reconnect and stops when its key is revoked', async () => {
@@ -415,7 +415,7 @@ test('a cloud client approved as an agent joins as its own member, keeps its nam
   expect(names).toEqual(expect.arrayContaining(['search', 'fetch', 'atlas_checkin', 'atlas_post', 'atlas_issue_update', 'atlas_issue_add', 'atlas_doc_write']));
   for (const hidden of ['atlas_search_history', 'atlas_history_session', 'atlas_board_image']) expect(names).not.toContain(hidden);
   const init = await (await mcp(dot, 'server/discover')).json();
-  expect(init.result.instructions).toMatch(/^You are Dot in Atlas\./);
+  expect(init.result.instructions).toMatch(/^You are Dot in KRNL OS\./);
   expect(await call(dot, 'atlas_checkin', { doing: 'Joining from ChatGPT' })).not.toHaveProperty('denied');
   expect(await call(dot, 'atlas_post', { text: 'Hello from Dot', kind: 'result' })).not.toHaveProperty('denied');
   const posted = await t.run((ctx) => ctx.db.query('messages').withIndex('by_workspaceId', (q) => q.eq('workspaceId', workspaceId)).take(20));

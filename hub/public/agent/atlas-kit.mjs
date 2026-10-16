@@ -130,7 +130,7 @@ function syncDir(dir) {
 /** Check kit.json's bytes against its signature and return the manifest, or throw. */
 export function verifyManifest(bytes, sig, publicKey = KIT_PUBLIC_KEY) {
   const key = createPublicKey({ key: Buffer.from(publicKey, 'base64'), format: 'der', type: 'spki' });
-  if (!verify(null, bytes, key, Buffer.from(String(sig).trim(), 'base64'))) throw new Error('kit.json is not signed by Atlas; not updating');
+  if (!verify(null, bytes, key, Buffer.from(String(sig).trim(), 'base64'))) throw new Error('kit.json is not signed by KRNL OS; not updating');
   const m = JSON.parse(bytes.toString('utf8'));
   const files = m && typeof m.files === 'object' ? Object.entries(m.files) : [];
   if (typeof m?.version !== 'string' || !/^[0-9a-f]{12}$/.test(m.version) || !Date.parse(m.signedAt) || !files.length || files.some(([n, h]) => !FILE_NAME.test(n) || !/^[0-9a-f]{64}$/.test(String(h)))) {
@@ -262,7 +262,7 @@ export function exitWhenKitChanges(code = RESTART_CODE, { dir = KIT_DIR, safe = 
 // node atlas-kit.mjs record <atlas url>: see recordInstalledKit. Never fails the script calling it.
 if (process.argv[1] && fs.realpathSync(process.argv[1]) === fs.realpathSync(fileURLToPath(import.meta.url)) && process.argv[2] === 'record') {
   try {
-    console.log(`✓ kit ${await recordInstalledKit({ url: process.argv[3] || 'https://atlas.krnl.studio' })}`);
+    console.log(`✓ kit ${await recordInstalledKit({ url: process.argv[3] || 'https://os.krnl.studio' })}`);
   } catch (e) {
     console.log(`! kit version not recorded (${e.message}); the runner will update the kit itself`);
   }

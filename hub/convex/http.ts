@@ -181,7 +181,7 @@ http.route({
         mcp: { url: `${origin}/api/mcp`, headers: { 'Authorization': `Bearer ${r.key}`, 'X-Atlas-Agent': r.label } },
         api: {
           url: `${origin}/api/agent`,
-          body: { agent: r.label, action: 'checkin', args: { doing: 'Joined Atlas' } },
+          body: { agent: r.label, action: 'checkin', args: { doing: 'Joined KRNL OS' } },
         },
         next: `Keep the key secret. Connect over MCP with the url and headers above, or POST the api body to the api url with "Authorization: Bearer <key>". Start with checkin, as "${r.label}".`,
       },

@@ -40,7 +40,7 @@ class Boundary extends Component<Props, State> {
       <>
         {this.props.header}
         <div role="alert" className="flex min-h-48 flex-1 flex-col items-center justify-center gap-3 p-6 text-center">
-          <p className="font-medium">{chunk ? 'Atlas was updated.' : `This ${this.props.label} could not load.`}</p>
+          <p className="font-medium">{chunk ? 'KRNL OS was updated.' : `This ${this.props.label} could not load.`}</p>
           <p className="max-w-sm text-sm text-muted-foreground">
             {chunk
               ? 'Reload to get the new version.'

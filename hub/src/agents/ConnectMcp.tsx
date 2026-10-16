@@ -20,7 +20,7 @@ function McpFrame({ children, className }: { children: ReactNode; className?: st
     <main className="min-h-dvh px-5 py-6 sm:px-8">
       <Link to="/" className="inline-flex items-center gap-2 font-display text-lg font-bold">
         <Logo className="size-6" />
-        Atlas
+        KRNL OS
       </Link>
       <div className={cn('mx-auto w-full max-w-lg py-8 sm:py-12', className)}>{children}</div>
     </main>
@@ -33,7 +33,7 @@ function InvalidRequest() {
       <h1 className="font-display text-xl font-bold">This connection request is invalid</h1>
       <p className="mt-3 text-base text-muted-foreground">Start the connection again from your MCP client.</p>
       <Button className="mt-5" variant="outline" render={<Link to="/" />}>
-        Back to Atlas
+        Back to KRNL OS
       </Button>
     </McpFrame>
   );
@@ -327,7 +327,7 @@ export function McpConnectionsPage() {
   return (
     <McpFrame>
       <Link to="/" className="mb-6 inline-flex items-center gap-2 text-base text-muted-foreground hover:text-foreground">
-        <ArrowLeft className="size-4" aria-hidden /> Back to Atlas
+        <ArrowLeft className="size-4" aria-hidden /> Back to KRNL OS
       </Link>
       <McpConnections standalone />
     </McpFrame>
