@@ -17,7 +17,7 @@ async function world() {
   const { key } = await owner.mutation(api.keys.create, { workspaceId: ws, label: 'MacBook' });
   const tokenHash = await sha256(key);
   const agent = (action: string, args: Record<string, unknown> = {}) =>
-    t.mutation(internal.agentApi.call, { tokenHash, agent: 'codex@mac', action, args }) as Promise<any>; // eslint-disable-line @typescript-eslint/no-explicit-any
+    t.mutation(internal.agentApi.call, { tokenHash, agent: 'codex@mac', action, args }) as Promise<any>;  
   const keyOf = async (projectId: Id<'projects'>) => (await t.run((ctx) => ctx.db.get('projects', projectId)))!.key;
   return { t, owner, ws, vale, priya, priyaId, agent, keyOf };
 }
