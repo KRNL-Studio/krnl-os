@@ -32,7 +32,7 @@ async function world() {
       sourceId,
       sourceHash: 'v1',
       ...extra,
-    } as never);
+    });
   return { t, owner, ws, project, priya, sam, folder, member, importDoc };
 }
 
@@ -947,7 +947,7 @@ test('snippets quote the body rather than repeat a title heading', async () => {
   await importDoc('heading-src', { title: 'Launch plan', markdown: '# Launch plan\n\nWe launch the kestrel pilot in March.' });
   const hit = (
     await owner.query(api.knowledge.search, { workspaceId: ws, workspace: true, q: 'launch', paginationOpts: { numItems: 5, cursor: null } })
-  ).page[0] as SearchHit;
+  ).page[0];
   expect(hit.title).toBe('Launch plan');
   expect(hit.snippet).toContain('We launch the kestrel pilot');
   expect(hit.snippet).not.toMatch(/^Launch plan/);
@@ -982,7 +982,7 @@ test('library pages are filled with matching documents, not a fixed slice that f
     for (let i = 0; i < 200; i++) {
       const result: { page: { _id: string }[]; isDone: boolean; continueCursor: string } = await owner.query(
         api.knowledge.page,
-        { workspaceId: ws, ...args, paginationOpts: { numItems: 2, cursor } } as never,
+        { workspaceId: ws, ...args, paginationOpts: { numItems: 2, cursor } },
       );
       expect(result.page.length === 0 && !result.isDone).toBe(false);
       ids.push(...result.page.map((doc) => doc._id));

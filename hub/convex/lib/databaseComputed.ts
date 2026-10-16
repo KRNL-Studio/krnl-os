@@ -11,6 +11,7 @@ import type { MutationCtx, QueryCtx } from '../_generated/server';
 import { access, fail } from './access';
 import {
   computed,
+  displayValue,
   instantMs,
   resultType,
   stableSerialize,
@@ -163,7 +164,7 @@ class Computation {
         return [
           {
             id,
-            title: String(linked.values[title.id] ?? 'Untitled'),
+            title: displayValue(linked.values[title.id]) || 'Untitled',
             href: `/w/${target.workspaceId}${target.projectId ? `/p/${target.projectId}` : ''}/databases/${target._id}/rows/${id}`,
           },
         ];

@@ -2,6 +2,7 @@ import { v } from 'convex/values';
 import { query } from './_generated/server';
 import { databaseFor } from './databases';
 import { databaseView } from '../server/engine/runtime';
+import { displayValue } from '../shared/databases';
 import { requireMember, fail, access } from './lib/access';
 
 export const targets = query({
@@ -38,7 +39,7 @@ export const pick = query({
     });
     const title = database.properties.find((p) => p.type === 'title')!;
     return {
-      rows: result.rows.map((r) => ({ id: r._id, title: String(r.values[title.id] ?? 'Untitled') })),
+      rows: result.rows.map((r) => ({ id: r._id, title: displayValue(r.values[title.id]) || 'Untitled' })),
       cursor: result.cursor,
     };
   },

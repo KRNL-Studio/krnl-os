@@ -44,7 +44,7 @@ test('personal views remain creator-only on every list/open/export/embed path; v
     expect((await owner.query(ref, { databaseId })).views!.some((v: any) => v._id === personal)).toBe(false);
   }
   const picker = await owner.query(api.databaseLinked.picker, { workspaceId });
-  expect(picker[0].views!.some((v) => v._id === personal)).toBe(false);
+  expect(picker[0].views.some((v) => v._id === personal)).toBe(false);
   const shared = (await viewer.query(api.databases.get, { databaseId })).views[0];
   await expect(viewer.mutation(api.databases.saveView, { ...args, viewId: shared._id })).rejects.toThrow();
   await expect(viewer.mutation(api.databases.saveView, { ...args, visibility: 'shared' })).rejects.toThrow();
@@ -70,8 +70,8 @@ test('personal views remain creator-only on every list/open/export/embed path; v
     visibility: 'shared',
     config: {},
   });
-  expect((await viewer.query(api.databases.get, { databaseId })).views!.some((v: any) => v._id === copy)).toBe(true);
-  expect((await viewer.query(api.databases.get, { databaseId })).views!.some((v: any) => v._id === ownPersonal)).toBe(
+  expect((await viewer.query(api.databases.get, { databaseId })).views.some((v: any) => v._id === copy)).toBe(true);
+  expect((await viewer.query(api.databases.get, { databaseId })).views.some((v: any) => v._id === ownPersonal)).toBe(
     false,
   );
   const first = await owner.action(internal.docsNode.readDocument, { docId });

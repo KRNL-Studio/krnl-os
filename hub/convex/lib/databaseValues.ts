@@ -1,6 +1,7 @@
 import {
   automatic,
   computed,
+  displayValue,
   instantMs,
   resultType,
   rollupOperations,
@@ -175,7 +176,7 @@ export function validateValues(properties: Property[], values: Values) {
 export function searchText(properties: Property[], values: Values) {
   return properties
     .filter((p) => ['title', 'text', 'email', 'url', 'phone'].includes(p.type))
-    .map((p) => values[p.id] ?? '')
+    .map((p) => displayValue(values[p.id]))
     .join(' ')
     .slice(0, 100_000);
 }
@@ -306,7 +307,7 @@ export function cleanConfig(properties: Property[], config: ViewConfig): ViewCon
   };
   const settings = { ...config.settings };
   for (const k of ['swimlane', 'dateProperty', 'endDateProperty', 'coverProperty'] as const)
-    if (settings[k] && (!ids.has(settings[k]!) || (['dateProperty', 'endDateProperty'].includes(k) && properties.find((p) => p.id === settings[k])?.type !== 'date'))) delete settings[k];
+    if (settings[k] && (!ids.has(settings[k]) || (['dateProperty', 'endDateProperty'].includes(k) && properties.find((p) => p.id === settings[k])?.type !== 'date'))) delete settings[k];
   return {
     ...config,
     filters: config.filters ? filter(config.filters) : undefined,

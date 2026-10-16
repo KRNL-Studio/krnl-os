@@ -261,7 +261,7 @@ export async function reportChannel(ctx: QueryCtx, run: Doc<'runs'>) {
 async function itemOf(ctx: QueryCtx, kind: ItemKind, id: string) {
   const table = ({ channel: 'channels', issue: 'issues', doc: 'docs', board: 'boards', database: 'databases' } as const)[kind];
   const nid = ctx.db.normalizeId(table, id);
-  return nid ? ((await ctx.db.get(table, nid as never)) as Doc<'channels'> | Doc<'issues'> | Doc<'docs'> | Doc<'boards'> | Doc<'databases'> | null) : null;
+  return nid ? await ctx.db.get(table, nid as never) : null;
 }
 
 /** File a channel, issue, doc or board in a folder of its project, or with none take it out. */

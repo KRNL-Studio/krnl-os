@@ -487,7 +487,7 @@ function buildCards(a: Args) {
   const arrows = (Array.isArray(a.arrows) ? (a.arrows as { from: unknown; to: unknown }[]) : []).slice(0, 400).map((ar) => {
     const from = byKey.get(String(ar.from));
     const to = byKey.get(String(ar.to));
-    if (!from || !to) fail('bad_request', `An arrow points at a card that is not in this call: ${ar.from} → ${ar.to}`);
+    if (!from || !to) fail('bad_request', `An arrow points at a card that is not in this call: ${String(ar.from)} → ${String(ar.to)}`);
     return { id: rid('a'), from: { cardId: from }, to: { cardId: to } };
   });
   return { cards, arrows };
@@ -678,7 +678,7 @@ function knowledgePagination(a: Args) {
   if (a.cursor !== undefined && a.cursor !== null && (typeof a.cursor !== 'string' || a.cursor.length > 32_000)) {
     fail('bad_request', 'Invalid cursor');
   }
-  return { numItems, cursor: (a.cursor ?? null) as string | null };
+  return { numItems, cursor: a.cursor ?? null };
 }
 /** Absolute links for clients outside the browser, when the public origin is configured. */
 function knowledgeOrigin(): string | null {
@@ -745,7 +745,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const folder = await folderFor(access(ctx, me), project, knowledgeText(a, 'folder', 200));
     if (a.archived !== undefined && typeof a.archived !== 'boolean') fail('bad_request', 'archived must be a boolean');
     const result = await pageFor(ctx, me, { workspaceId: me.workspaceId, projectId: project?._id,
-      paginationOpts: knowledgePagination(a), archived: a.archived as boolean | undefined,
+      paginationOpts: knowledgePagination(a), archived: a.archived,
       docType: knowledgeEnum(a, 'docType', KNOWLEDGE_DOC_TYPES), status: knowledgeEnum(a, 'status', KNOWLEDGE_STATUSES),
       tag: knowledgeText(a, 'tag', 100), folderId: folder?._id });
     return { ...result, documents: result.page.map((doc) => ({ ...doc, id: doc._id })), nextCursor: result.isDone ? null : result.continueCursor };
@@ -772,9 +772,9 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     if (a.supersededBy === null) supersededBy = null;
     else if (a.supersededBy !== undefined) supersededBy = (await docFor(ctx, me, { id: knowledgeText(a, 'supersededBy', 200, true)!, project: a.project }))._id;
     await updateMetadataFor(ctx, me, { docId: doc._id, docType: knowledgeEnum(a, 'docType', KNOWLEDGE_DOC_TYPES),
-      expectedRevision: a.expectedRevision as number | undefined,
-      status: knowledgeEnum(a, 'status', KNOWLEDGE_STATUSES), tags: a.tags as string[] | undefined,
-      reviewDueAt: a.reviewDueAt as number | null | undefined, sourceUrl: a.sourceUrl as string | null | undefined, supersededBy });
+      expectedRevision: a.expectedRevision,
+      status: knowledgeEnum(a, 'status', KNOWLEDGE_STATUSES), tags: a.tags,
+      reviewDueAt: a.reviewDueAt, sourceUrl: a.sourceUrl, supersededBy });
     return { ok: true, docId: doc._id };
   },
 
@@ -793,7 +793,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const { revisionsFor } = await import('./knowledge');
     const doc = await docFor(ctx, me, a);
     if (a.revision !== undefined && (typeof a.revision !== 'number' || !Number.isSafeInteger(a.revision) || a.revision < 1)) fail('bad_request', 'Invalid revision');
-    const result = await revisionsFor(ctx, me, { docId: doc._id, paginationOpts: knowledgePagination(a), revision: a.revision as number | undefined });
+    const result = await revisionsFor(ctx, me, { docId: doc._id, paginationOpts: knowledgePagination(a), revision: a.revision });
     return { ...result, revisions: result.page, nextCursor: result.isDone ? null : result.continueCursor };
   },
 
@@ -846,7 +846,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
         : {}),
       waiting,
       yourIssues: await Promise.all(
-        (await filterAsync(assigned, async (i) => i.status !== 'done' && i.status !== 'canceled' && (await ac.can(i, 'issues', 'view')))).map((i) => (full ? issueOut(ctx, i, ac) : issueSummary(i))),
+        (await filterAsync(assigned, async (i) => i.status !== 'done' && i.status !== 'canceled' && (await ac.can(i, 'issues', 'view')))).map(async (i) => (full ? issueOut(ctx, i, ac) : issueSummary(i))),
       ),
       ...(full ? {
         otherAgents: others,
@@ -1046,7 +1046,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
         folderId: folder?._id,
         title: need(merged, 'title', 300),
         description: str(merged, 'description'),
-        status: statusIn ? ((STATUS_ALIASES[statusIn] ?? statusIn) as Status) : undefined,
+        status: statusIn ? (STATUS_ALIASES[statusIn] ?? statusIn) : undefined,
         priority: typeof merged.priority === 'number' ? merged.priority : undefined,
         assigneeId: assignee?._id,
         dueDate: str(merged, 'due', 10),
@@ -1072,7 +1072,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     await updateIssue(ctx, me, i._id, {
       title: str(a, 'title', 300),
       description: str(a, 'description'),
-      status: statusIn ? ((STATUS_ALIASES[statusIn] ?? statusIn) as Status) : undefined,
+      status: statusIn ? (STATUS_ALIASES[statusIn] ?? statusIn) : undefined,
       priority: typeof a.priority === 'number' ? a.priority : undefined,
       assigneeId: assigneeRef === null ? null : assigneeRef ? (await memberFor(ctx, me, assigneeRef))!._id : undefined,
       dueDate: a.due === null ? null : str(a, 'due', 10),
@@ -1368,7 +1368,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       await ctx.db.insert('boardMedia', { boardId: b._id, name, storageId });
     }
     const spec: CardSpec = { image: name };
-    for (const f of ['title', 'headline', 'text', 'quote', 'fill'] as const) if (typeof a[f] === 'string') spec[f] = a[f] as string;
+    for (const f of ['title', 'headline', 'text', 'quote', 'fill'] as const) if (typeof a[f] === 'string') spec[f] = a[f];
     if (Array.isArray(a.bullets)) spec.bullets = (a.bullets as unknown[]).map(String);
     if (typeof a.width === 'number') spec.width = a.width;
     const card = cardFrom(spec);

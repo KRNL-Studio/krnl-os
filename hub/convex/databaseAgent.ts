@@ -149,7 +149,7 @@ function propertyInput(raw: unknown): Property {
                   ),
                 }
               : {}),
-          } as Property['settings'],
+          },
         }
       : {}),
   };

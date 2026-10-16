@@ -289,7 +289,7 @@ async function remap(ctx: MutationCtx, a: RestoreArgs, s: Awaited<ReturnType<typ
     } catch {
       fail('bad_request', 'Invalid mapped attachment URL');
     }
-    const current = await ctx.storage.getUrl(storageId!);
+    const current = await ctx.storage.getUrl(storageId);
     if (
       !['https:', 'http:'].includes(url.protocol) ||
       url.username ||

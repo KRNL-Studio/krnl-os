@@ -123,7 +123,7 @@ export const ofProject = query({
           .withIndex('by_memberId_and_projectId', (q) => q.eq('memberId', m._id).eq('projectId', undefined))
           .unique();
         const wideOpen = !!wide && FEATURES.some((f) => wide.perms[f] !== 'none');
-        const via = isAdmin(m) ? 'admin' : scoped && !wideOpen ? 'project' : 'workspace';
+        const via: 'admin' | 'workspace' | 'project' = isAdmin(m) ? 'admin' : scoped && !wideOpen ? 'project' : 'workspace';
         const user = m.userId ? await ctx.db.get('users', m.userId) : null;
         let status = null;
         if (kind === 'agent') {
@@ -138,7 +138,7 @@ export const ofProject = query({
           kind,
           role: m.role,
           avatarUrl: user?.avatarUrl,
-          via: via as 'admin' | 'workspace' | 'project',
+          via,
           perms: admin ? perms : undefined,
           doing: status?.doing,
           lastSeen: status?.lastSeen,

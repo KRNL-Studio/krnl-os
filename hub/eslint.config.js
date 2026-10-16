@@ -25,8 +25,6 @@ export default defineConfig([
   {
     extends: [js.configs.recommended, ...tseslint.configs.recommendedTypeChecked],
     files: ['**/*.{ts,tsx}'],
-    // The backend has its own block below; the typed rule set is not on for it yet.
-    ignores: ['convex/**'],
     languageOptions: {
       ecmaVersion: 2020,
       globals: {

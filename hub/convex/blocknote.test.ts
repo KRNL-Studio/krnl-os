@@ -1,7 +1,7 @@
 import { expect, test } from 'vitest';
 import { blocksToMarkdown, markdownToBlocks } from './lib/blocknote';
 
-const round = (md: string) => blocksToMarkdown(markdownToBlocks(md) as never);
+const round = (md: string) => blocksToMarkdown(markdownToBlocks(md));
 
 test('markdown survives a round trip through blocks', () => {
   const md = [
@@ -33,7 +33,7 @@ test('markdown survives a round trip through blocks', () => {
 
 test('text that only looks like syntax stays text', () => {
   const blocks = [{ type: 'paragraph', content: [{ type: 'text', text: '# not a heading', styles: {} }] }];
-  const md = blocksToMarkdown(blocks as never);
+  const md = blocksToMarkdown(blocks);
   expect(md).toBe('\\# not a heading\n');
   expect(markdownToBlocks(md)[0].type).toBe('paragraph');
 });
@@ -162,14 +162,14 @@ test('the reserved rich fence language cannot turn a code block into another kin
 test('a plain table reads as a Markdown table, and a styled one keeps the lossless fence', async () => {
   const { blocksNode, documentBlocks, documentMarkdown } = await import('./lib/document');
   const md = '| Step | Price | Notes |\n| --- | :---: | ---: |\n| Review | Free | No **signup** |\n| Report | ₹149 | a \\| pipe |\n';
-  const once = documentMarkdown(blocksNode(markdownToBlocks(md) as never));
+  const once = documentMarkdown(blocksNode(markdownToBlocks(md)));
   expect(once).toBe(md);
   expect(documentMarkdown(blocksNode(markdownToBlocks(once) as never))).toBe(once);
-  const blocks = documentBlocks(blocksNode(markdownToBlocks(md) as never)) as {
+  const blocks = documentBlocks(blocksNode(markdownToBlocks(md))) as {
     content: { rows: { cells: { props: Record<string, unknown> }[] }[] };
   }[];
   blocks[0].content.rows[1].cells[0].props.backgroundColor = 'yellow';
-  const styled = documentMarkdown(blocksNode(blocks as never));
+  const styled = documentMarkdown(blocksNode(blocks));
   expect(styled).toContain('```atlas-block');
   expect(documentBlocks(blocksNode(markdownToBlocks(styled) as never))).toEqual(blocks);
 });
@@ -194,7 +194,7 @@ test('reference-style images and links resolve against their definitions', () =>
 test('nested numbered lists export under their markers and read back with the same nesting', () => {
   const source = '1. Parent\n   1. Nested\n      - Deep\n2. Second\n';
   const once = markdownToBlocks(source);
-  const exported = blocksToMarkdown(once as never);
+  const exported = blocksToMarkdown(once);
   expect(exported).toContain('   1. Nested');
   expect(exported).toContain('      - Deep');
   expect(markdownToBlocks(exported)).toEqual(once);
@@ -205,6 +205,14 @@ test('nested numbered lists export under their markers and read back with the sa
 test('a numbered item past nine keeps its children under the wider marker', () => {
   const source = '9. Nine\n10. Ten\n    - Under ten\n';
   const once = markdownToBlocks(source);
-  const exported = blocksToMarkdown(once as never);
+  const exported = blocksToMarkdown(once);
   expect(markdownToBlocks(exported)).toEqual(once);
+});
+
+test('a database block whose names are not text falls back to its ids instead of printing an object', () => {
+  const md = blocksToMarkdown([
+    { type: 'databaseView', props: { databaseName: { forged: true }, databaseId: 'db1', viewName: ['Board'], url: { href: 'x' } } },
+  ]);
+  expect(md.split('\n').slice(1, 3)).toEqual(['db1 · View', '']);
+  expect(md).not.toContain('[object Object]');
 });

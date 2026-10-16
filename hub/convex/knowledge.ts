@@ -217,7 +217,7 @@ export async function pageFor(ctx: Ctx, me: Doc<'members'>, args: PageArgs) {
         ? await ctx.db
             .query('docs')
             .withIndex('by_workspaceId_and_projectId', (q) =>
-              q.eq('workspaceId', me.workspaceId).eq('projectId', args.projectId!).lte('_creationTime', bound),
+              q.eq('workspaceId', me.workspaceId).eq('projectId', args.projectId).lte('_creationTime', bound),
             )
             .order('desc')
             .take(batchSize)
@@ -653,7 +653,7 @@ export async function fetchFor(ctx: Ctx, me: Doc<'members'>, args: { id: string 
   const type = searchTypes.find((t) => t === kind);
   const table = type && ({ doc: 'docs', message: 'messages', issue: 'issues', board: 'boards', row: 'databaseRows' } as const)[type];
   const id = table && ctx.db.normalizeId(table, raw);
-  const row = id ? await ctx.db.get(table!, id as never) : null;
+  const row = id ? await ctx.db.get(table, id as never) : null;
   const hit = row ? await describe(ctx, access(ctx, me), type!, row) : null;
   if (!hit) fail('not_found', 'No such result, or it is not visible to you');
   const { body: _body, ...rest } = hit;

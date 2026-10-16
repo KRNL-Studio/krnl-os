@@ -91,7 +91,7 @@ test('template paths reject outsiders and foreign IDs', async () => {
     [api.databaseTemplates.configure, { defaultId: id }],
     [api.databases.rowsAdd, { rows: [{}], template: 'Inbound' }],
   ] as const)
-    await expect(stranger.mutation(ref, { databaseId, ...args } as never)).rejects.toThrow();
+    await expect(stranger.mutation(ref, { databaseId, ...args })).rejects.toThrow();
   expect(await stranger.query(api.docs.get, { docId: pageId })).toBeNull();
   const other = await owner.mutation(api.databases.create, { workspaceId, name: 'Other' });
   await expect(
@@ -242,7 +242,7 @@ test('viewers cannot write templates or their bodies; current private folders go
     [api.databaseTemplates.duplicate, { templateId }],
     [api.databaseTemplates.remove, { templateId }],
   ] as const)
-    await expect(viewer.mutation(ref, { databaseId, ...args } as never)).rejects.toThrow();
+    await expect(viewer.mutation(ref, { databaseId, ...args })).rejects.toThrow();
   await expect(viewer.mutation(api.docs.update, { docId: template.pageId!, title: 'Denied' })).rejects.toThrow();
   const projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'Private' });
   const folderId = await owner.mutation(api.folders.create, { projectId, name: 'Hidden' });
