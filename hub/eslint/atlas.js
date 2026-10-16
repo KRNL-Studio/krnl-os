@@ -19,6 +19,22 @@ function rowsOf(ref, kind) {
   return p?.type === 'MemberExpression' && p.object === ref && p.property.name === 'page' ? p : null;
 }
 
+const isFunction = (n) => n.type === 'FunctionDeclaration' || n.type === 'FunctionExpression' || n.type === 'ArrowFunctionExpression';
+
+/**
+ * `result.continueCursor` read to carry on the walk, by rescheduling or by handing the cursor back so the caller
+ * pages through every row. Not a walk when it leaves in an object with a `page`: that is a short page of a listing
+ * (the library bug in 12e4eb3), and the client stops reading at the rows it was given.
+ */
+function walksOn(ref) {
+  const p = ref.parent;
+  if (p?.type !== 'MemberExpression' || p.object !== ref || p.property.name !== 'continueCursor') return false;
+  for (let n = p.parent; n && !isFunction(n); n = n.parent) {
+    if (n.type === 'ObjectExpression' && n.properties.some((q) => q.type === 'Property' && q.key.name === 'page')) return false;
+  }
+  return true;
+}
+
 /** `for (const r of rows) { if (…) continue; … }`: rows are dropped one by one after the limit. */
 function skipsRows(loop) {
   const body = loop.body.type === 'BlockStatement' ? loop.body.body : [loop.body];
@@ -58,6 +74,7 @@ const filterAfterLimit = {
           for (const variable of scope.variables) {
             const kind = variable.references.map((r) => r.writeExpr && limitOf(r.writeExpr)).find(Boolean);
             if (!kind) continue;
+            if (kind === 'paginate' && variable.references.some((r) => walksOn(r.identifier))) continue;
             for (const ref of variable.references) {
               if (!ref.isRead()) continue;
               const rows = rowsOf(ref.identifier, kind);

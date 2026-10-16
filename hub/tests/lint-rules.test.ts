@@ -21,6 +21,10 @@ tester.run('atlas/filter-after-limit', atlas.rules['filter-after-limit'], {
     `const rows = await ctx.db.query('docs').take(20); return rows.map((r) => r.title);`,
     // A loop that stops early does not drop rows from the middle.
     `const rows = await ctx.db.query('docs').take(20); for (const r of rows) { if (done) break; use(r); }`,
+    // A cursor walk that reschedules itself (compact): every row is read in turn, so a skipped one hides nothing.
+    `const rows = await ctx.db.query('docRevisions').paginate({ numItems: 50, cursor }); for (const row of rows.page) { if (row.protected) continue; await ctx.db.delete(row._id); } await ctx.scheduler.runAfter(0, self, { cursor: rows.continueCursor });`,
+    // A cursor walk the client drives to the end (databases undo): the cursor goes back, the rows do not.
+    `const page = await ctx.db.query('databaseChanges').paginate({ numItems: 500, cursor }); for (const c of page.page) { if (c.undoneBy) continue; restored++; } return { cursor: page.isDone ? null : page.continueCursor, restored };`,
     // An array's own filter, not a limited read.
     `const ids = list.filter(Boolean);`,
   ],
@@ -38,6 +42,16 @@ tester.run('atlas/filter-after-limit', atlas.rules['filter-after-limit'], {
     // The library listing (12e4eb3): a page of documents, then filtered by access.
     {
       code: `const rows = await ctx.db.query('docs').withIndex('by_workspaceId', (q) => q.eq('workspaceId', w)).paginate(opts); const page = rows.page.filter((d) => canSee(d));`,
+      errors: [found('paginate')],
+    },
+    // A page skipped row by row with no cursor follow-up: the rest of the walk never happens.
+    {
+      code: `const rows = await ctx.db.query('docs').paginate(opts); for (const d of rows.page) { if (!canSee(d)) continue; out.push(d); } return out;`,
+      errors: [found('paginate')],
+    },
+    // The library listing before 12e4eb3: the cursor is returned, but beside a short page the client stops at.
+    {
+      code: `const rows = await ctx.db.query('docs').paginate(opts); const page = []; for (const doc of rows.page) { if (!canSee(doc)) continue; page.push(doc); } return { page, isDone: rows.isDone, continueCursor: rows.isDone ? '' : encodeCursor(scope, rows.continueCursor) };`,
       errors: [found('paginate')],
     },
     // Inline, with no variable in between.

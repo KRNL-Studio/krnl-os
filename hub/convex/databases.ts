@@ -957,7 +957,6 @@ export const undo = mutation({
         );
     const page = await selected.order('desc').paginate({ numItems: 500, cursor: a.cursor ?? null });
     let conflicts = 0;
-    // eslint-disable-next-line atlas/filter-after-limit -- a cursor walk: the client pages through the whole batch, so a skipped change hides nothing (until 2027-04-30, needs Rohit's approval)
     for (const c of page.page) {
       if (c.undoneBy || c.pending || c.derived) continue;
       const changedDatabase = c.databaseId === database._id ? database : await ctx.db.get('databases', c.databaseId);
