@@ -126,6 +126,7 @@
   --color-secondary: var(--secondary);
   --color-primary-foreground: var(--primary-foreground);
   --color-primary: var(--primary);
+  --color-primary-fill: var(--primary-fill);
   --color-popover-foreground: var(--popover-foreground);
   --color-popover: var(--popover);
   --color-card-foreground: var(--card-foreground);
@@ -219,6 +220,8 @@
   --popover: var(--white);
   --popover-foreground: var(--ink-900);
   --primary: var(--accent-500);
+  /* Filled buttons. White text on it must stay readable (4.5:1). */
+  --primary-fill: var(--primary);
   --primary-foreground: #ffffff;
   --secondary: #f3f0ea;
   --secondary-foreground: #241f2e;
@@ -321,6 +324,8 @@
   --popover: #231f2b;
   --popover-foreground: var(--ink-900);
   --primary: var(--accent-500);
+  /* The dark accent is light enough for text on dark grounds, too light under white text. */
+  --primary-fill: #6655f0;
   --primary-foreground: #ffffff;
   --secondary: #2a2633;
   --secondary-foreground: #ece8f4;

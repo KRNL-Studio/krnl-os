@@ -95,6 +95,24 @@ test('with receipts, a write whose response is lost is sent again and runs once'
   await client.close();
 });
 
+test('a lost write refused on resend because the sign-in ran out says it may have been saved', async () => {
+  const { workspaceId, client, requests, serve } = await world({ receipts: true });
+  const name = nameOf(api.channels.create);
+  await client.query(api.workspaces.mine, {}); // the server says it keeps receipts
+  let first = true;
+  vi.mocked(fetch).mockImplementation(async (url, init) => {
+    if (first) {
+      first = false;
+      await serve(url, init); // the server commits the write...
+      throw new TypeError('Failed to fetch'); // ...and the response never arrives
+    }
+    return new Response('{}', { status: 401 }); // every resend: signed out
+  });
+  await expect(client.mutation(api.channels.create, { workspaceId, name: 'Saved?' })).rejects.toThrow(/signed out before the server confirmed/);
+  expect(requests.filter((p) => p === name)).toHaveLength(1);
+  await client.close();
+});
+
 test('after a rollback to a server without receipts, a lost write is not sent again', async () => {
   const { workspaceId, projectId, client, requests, serve } = await world({ receipts: true });
   const name = nameOf(api.channels.create);

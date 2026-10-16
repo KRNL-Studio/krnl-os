@@ -36,7 +36,8 @@ These are wider than this note, and need a decision before they are built:
 
 - **A guest with workspace-wide access.** Making a member a guest does not take away a
   workspace-wide grant they already hold, and such a guest sees every project, as a member would.
-  Changing the role could clear it, or the access screen could warn.
+  The access screen now warns about it, and says how to remove the grant. Clearing it when the
+  role changes is still open.
 - **Presence.** The online list is one channel per workspace, so a guest's browser hears every
   member's "here", even of people outside their projects. The app shows presence only beside people
   it lists. A presence channel per project would close this.

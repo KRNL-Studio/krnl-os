@@ -4,7 +4,7 @@ import { mutation, query } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import schema, { issueStatus } from './schema';
-import { access, assertCanAt, atLeast, fail, isAdmin, memberOf, requireMember } from './lib/access';
+import { access, assertCanAt, atLeast, currentMembers, fail, isAdmin, memberOf, requireMember } from './lib/access';
 import { visibleFolder } from './folders';
 import { mentionIds, plain } from './lib/mentions';
 import { notify } from './lib/notify';
@@ -252,6 +252,27 @@ async function validAssignee(ctx: QueryCtx, project: Doc<'projects'>, folderId: 
     fail('bad_request', `${m.name} cannot see issues in ${project.name}${folderId ? ' in that folder' : ''}. Give them access first.`);
   return m;
 }
+
+const ASSIGNABLE_READ = 1000;
+
+/** Who an issue filed here can be given to: the people and agents who can see it (validAssignee's rule). */
+export const assignable = query({
+  args: { projectId: v.id('projects'), folderId: v.optional(v.id('folders')) },
+  returns: v.array(v.id('members')),
+  handler: async (ctx, { projectId, folderId }) => {
+    const r = await readableProject(ctx, projectId);
+    if (!r || !(await r.ac.open(folderId))) return [];
+    const out: Id<'members'>[] = [];
+    for (const kind of ['human', 'agent'] as const) {
+      const { rows } = await takeVisible(currentMembers(ctx, r.project.workspaceId, kind), ASSIGNABLE_READ, async (m) => {
+        const theirs = access(ctx, m);
+        return atLeast((await theirs.perms(projectId)).issues, 'view') && (await theirs.open(folderId));
+      });
+      out.push(...rows.map((m) => m._id));
+    }
+    return out;
+  },
+});
 
 async function tellAssignee(ctx: MutationCtx, me: Doc<'members'>, issue: Doc<'issues'>, key: string, assignee: Doc<'members'>) {
   await notify(ctx, assignee._id, {

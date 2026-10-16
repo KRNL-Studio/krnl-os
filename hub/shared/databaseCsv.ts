@@ -1,5 +1,5 @@
 import Papa from 'papaparse';
-import { automatic, displayValue, parseCell, type CellValue, type Property, type Values } from './databases';
+import { automatic, joinKnown, displayValue, parseCell, type CellValue, type Property, type Values } from './databases';
 
 export function readCsv(text: string) {
   const parsed = Papa.parse<string[]>(text, { skipEmptyLines: 'greedy' });
@@ -77,7 +77,12 @@ export function csvOptions(property: Property, cells: string[]): Property {
   const names = [
     ...new Set(
       cells
-        .flatMap((v) => (property.type === 'multi_select' ? v.split(',') : [v]))
+        // Options the property already has stay whole even when their names hold commas.
+        .flatMap((v) =>
+          property.type === 'multi_select'
+            ? joinKnown(v.split(','), (name) => property.settings?.options?.some((o) => o.name === name) ?? false)
+            : [v],
+        )
         .map((v) => v.trim())
         .filter(Boolean),
     ),

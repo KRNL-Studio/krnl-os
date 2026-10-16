@@ -209,6 +209,8 @@ async function* issueProjects(ctx: Ctx, me: Doc<'members'>, project?: Doc<'proje
   yield* mine.sort((x, y) => x.order - y.order);
 }
 
+/** The project an agent named, by id, name or key. Only atlas_project_add creates one: anywhere else a
+ *  typo would make a stray project, so an unknown name is refused with the closest match. */
 export async function projectFor(ctx: Ctx, me: Doc<'members'>, ref: string | undefined, create = false) {
   if (!ref) return undefined;
   const id = ctx.db.normalizeId('projects', ref);
@@ -924,7 +926,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       channelId = parent.channelId;
       parentId = parent.parentId ?? parent._id;
     } else {
-      const project = str(a, 'project') ? await projectFor(ctx, me, str(a, 'project'), true) : issue ? await ctx.db.get('projects', issue.projectId) ?? undefined : undefined;
+      const project = str(a, 'project') ? await projectFor(ctx, me, str(a, 'project')) : issue ? await ctx.db.get('projects', issue.projectId) ?? undefined : undefined;
       const channelName = str(a, 'channel', 60)?.replace(/^#/, '');
       const rows = await filterAsync(
         await ctx.db
@@ -1339,7 +1341,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
 
   /** A new board from cards and arrows; the canvas lays it out when it opens. */
   async board_create(ctx, me, a) {
-    const project = await projectFor(ctx, me, str(a, 'project'), true);
+    const project = await projectFor(ctx, me, str(a, 'project'));
     const folder = await folderFor(access(ctx, me), project, str(a, 'folder', 200));
     await assertCanAt(ctx, me, { projectId: project?._id, folderId: folder?._id }, 'boards', 'edit', 'folder');
     if (Array.isArray(a.cards) && (a.cards as CardSpec[]).some((sp) => sp?.image !== undefined)) {
@@ -1805,7 +1807,7 @@ async function prepareDoc(ctx: Ctx, me: Doc<'members'>, a: Args) {
   } catch (e) {
     if (!(e instanceof ConvexError) || (e.data as { code?: string }).code !== 'not_found') throw e;
     if (a.id !== undefined) throw e;
-    const project = await projectFor(ctx, me, str(a, 'project'), true);
+    const project = await projectFor(ctx, me, str(a, 'project'));
     const folder = await folderFor(access(ctx, me), project, str(a, 'folder', 200));
     // A new doc is seeded with the Markdown directly; nothing to merge into.
     const docId = await createDoc(ctx, me, { projectId: project?._id, folderId: folder?._id, title: str(a, 'title', 200) ?? ref, markdown: str(a, 'markdown', 500_000) ?? '' });

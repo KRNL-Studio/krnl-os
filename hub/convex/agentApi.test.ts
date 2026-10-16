@@ -384,3 +384,25 @@ test('checkin lists a visible notice behind 30 newer ones about what the agent c
   });
   expect((await call('checkin')).waiting.map((n: any) => n.title)).toEqual(['Wanted']);
 });
+
+test('posting, a new board or a new doc in a project that does not exist is refused, not a new project', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Rohit');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
+  await owner.mutation(api.projects.create, { workspaceId, name: 'Launch' });
+  const { key } = await owner.mutation(api.keys.create, { workspaceId, label: 'Test device' });
+  const tokenHash = await sha256(key);
+  const call = (action: string, args: object = {}) => t.mutation(internal.agentApi.call, { tokenHash, agent: 'codex@test', action, args }) as Promise<any>;
+  await call('checkin');
+  const projects = async () => (await t.run(async (ctx: any) => ctx.db.query('projects').collect())).map((p: any) => p.name).sort();
+  const before = await projects();
+  await expect(call('post', { text: 'Hello', project: 'Lanch' })).rejects.toThrow(/No project .{1,2}Lanch.{1,2}\. Did you mean .{1,2}Launch/);
+  await expect(call('board_create', { name: 'Plan', project: 'Lanch' })).rejects.toThrow(/No project .{1,2}Lanch/);
+  await expect(
+    t.mutation(internal.agentApi.prepareDocWrite, { tokenHash, agent: 'codex@test', args: { title: 'Notes', markdown: 'Hi', project: 'Lanch', create: true } }),
+  ).rejects.toThrow(/No project .{1,2}Lanch/);
+  expect(await projects()).toEqual(before);
+  // atlas_project_add still makes one.
+  await call('project_add', { name: 'Lanch' });
+  expect(await projects()).toEqual([...before, 'Lanch'].sort());
+});

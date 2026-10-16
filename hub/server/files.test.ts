@@ -168,6 +168,23 @@ test('an editor can remove an attachment the page no longer shows, and its bytes
   const stored = await sql.unsafe(`select count(*)::int as count from ${schema}.files`); expect(stored[0].count).toBe(0);
 });
 
+test('a file an older revision shows leaves the page but stays readable, so the revision still opens', async () => {
+  const { file } = await uploaded();
+  const detach = () => runMutation(newRoot(owner), { component: '', udfPath: 'filesAccess:detach' }, { docId, storageId: file.storageId });
+  await edit(owner, async ctx => {
+    await ctx.db.insert('docRevisions', { docId, workspaceId: ws, revision: 1, markdown: `See ![](atlas://file/${file.storageId})`, createdBy: ownerId, createdAt: Date.now(), kind: 'edit' });
+    await ctx.db.patch('docs', docId, { markdown: 'The image is gone from the page now' });
+    return null;
+  });
+  expect(await detach()).toBeNull();
+  // Off the page's attachment list, but the revision's image still loads.
+  expect(await query(owner, 'filesAccess:list', { docId })).toEqual([]);
+  expect(await query(owner, 'filesAccess:read', { storageId: file.storageId })).not.toBeNull();
+  expect((await download(file.url)).status).toBe(200);
+  // Removing it again says it is not attached.
+  await expect(detach()).rejects.toThrow(/not attached/);
+});
+
 test('unfinished upload and expired session have no readable public bytes', async () => {
   const bytes = Buffer.from('unfinished'); const session = await start(bytes);
   expect((await finish(session)).status).toBe(409);

@@ -265,8 +265,52 @@ export function parseCell(text: string, property: Property): CellValue {
   }
   const option = (name: string) =>
     property.settings?.options?.find((o) => o.name === name.trim() || o.id === name.trim())?.id ?? name.trim();
-  if (['multi_select', 'person', 'files', 'relation'].includes(property.type)) return text.split(',').map(option);
+  // A title with commas ("Smith, John") arrives in pieces; the server joins them back (resolveRelations).
+  if (property.type === 'relation')
+    return text
+      .split(',')
+      .map((ref) => ref.trim())
+      .filter(Boolean);
+  if (property.type === 'multi_select')
+    return joinKnown(text.split(','), (name) => property.settings?.options?.some((o) => o.name === name) ?? false).map(
+      option,
+    );
+  if (['person', 'files'].includes(property.type)) return text.split(',').map(option);
   return ['select', 'status'].includes(property.type) ? option(text) : text;
+}
+
+/** The most pieces joined back together with commas, at most this many, when looking for a known name. */
+export const JOIN_MAX = 5;
+
+/**
+ * Splits on commas while keeping known names whole: "Red, green, Blue" with an option "Red, green" is two
+ * values, not three. At each piece the longest run that spells a known name wins; otherwise the piece
+ * stands alone. Blank pieces are dropped.
+ */
+export function joinKnown(pieces: string[], known: (name: string) => boolean, separator = ','): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < pieces.length;) {
+    let take = 1;
+    for (let n = Math.min(JOIN_MAX, pieces.length - i); n > 1; n--)
+      if (
+        known(
+          pieces
+            .slice(i, i + n)
+            .join(separator)
+            .trim(),
+        )
+      ) {
+        take = n;
+        break;
+      }
+    const name = pieces
+      .slice(i, i + take)
+      .join(separator)
+      .trim();
+    if (name) out.push(name);
+    i += take;
+  }
+  return out;
 }
 
 /**

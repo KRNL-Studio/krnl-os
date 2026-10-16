@@ -1,5 +1,6 @@
 // Every download follows an attachment's current document/board ACL. A storage ID
 // alone never grants access; credential hashes are accepted only by internal calls.
+import { takeVisible } from './lib/scan';
 import { v } from 'convex/values';
 import { internalQuery, mutation, query } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
@@ -75,8 +76,8 @@ export async function listForMember(ctx: Ctx, me: Doc<'members'>, docId: Id<'doc
   if (!doc || doc.workspaceId !== me.workspaceId || me.removed) fail('forbidden', 'No access to that document');
   const ac = access(ctx, me);
   if (!atLeast((await ac.at(await ac.docPlace(doc))).docs, 'view')) fail('forbidden', 'No access to that document');
-  const rows = await ctx.db.query('docMedia').withIndex('by_docId', q => q.eq('docId', docId)).take(501);
-  if (rows.length > 500) fail('bad_request', 'Document attachment limit exceeded');
+  const { rows, truncated } = await takeVisible(ctx.db.query('docMedia').withIndex('by_docId', q => q.eq('docId', docId)), 500, a => !a.removedAt);
+  if (truncated) fail('bad_request', 'Document attachment limit exceeded');
   return Promise.all(rows.map(a => readFileFor(ctx, me, { storageId: a.storageId })));
 }
 
@@ -145,9 +146,24 @@ function contentUses(doc: Doc<'docs'>, storageId: Id<'_storage'>) {
   return text.includes(`atlas://file/${storageId}`) || text.includes(`storageId=${storageId}`);
 }
 
+const REVISIONS_CHECKED = 2000;
+
+/** Whether a kept revision of the page shows the file, so restoring or reading it still needs it. */
+async function revisionUses(ctx: Ctx, docId: Id<'docs'>, storageId: Id<'_storage'>) {
+  let read = 0;
+  for await (const r of ctx.db.query('docRevisions').withIndex('by_docId_and_revision', q => q.eq('docId', docId))) {
+    const text = (r.markdown ?? '') + (r.blocks ? JSON.stringify(r.blocks) : '');
+    if (text.includes(`atlas://file/${storageId}`) || text.includes(`storageId=${storageId}`)) return true;
+    // Past the cap, keep the file rather than risk breaking a revision not looked at.
+    if (++read >= REVISIONS_CHECKED) return true;
+  }
+  return false;
+}
+
 /**
- * Takes a file off a page and deletes it. A file the page still shows is kept: remove it from the
- * page first. Older revisions that showed the file can no longer open it.
+ * Takes a file off a page. A file the page still shows is kept: remove it from the page first. A file
+ * an older revision shows leaves the attachment list but stays readable, so that revision still opens
+ * and restores whole. Otherwise its bytes are deleted.
  */
 export async function detachFile(ctx: MutationCtx, me: Doc<'members'>, a: { docId: Id<'docs'>; storageId: Id<'_storage'> }) {
   const doc = await ctx.db.get('docs', a.docId);
@@ -156,8 +172,13 @@ export async function detachFile(ctx: MutationCtx, me: Doc<'members'>, a: { docI
   if (!atLeast((await ac.at(await ac.docPlace(doc))).docs, 'edit')) fail('forbidden', 'No edit access to that document');
   const claims = await ctx.db.query('docMedia').withIndex('by_storageId', q => q.eq('storageId', a.storageId)).take(2);
   const claim = claims.find(c => c.docId === doc._id);
-  if (!claim) fail('not_found', 'That file is not attached to this page');
+  if (!claim || claim.removedAt) fail('not_found', 'That file is not attached to this page');
   if (contentUses(doc, a.storageId)) fail('conflict', 'The page still shows this file. Remove it from the page first.');
+  if (await revisionUses(ctx, doc._id, a.storageId)) {
+    await ctx.db.patch('docMedia', claim._id, { removedAt: Date.now() });
+    await ctx.db.patch('docs', doc._id, { updatedAt: Date.now(), updatedBy: me._id });
+    return null;
+  }
   await ctx.db.delete('docMedia', claim._id);
   // The claim was the only way to read the file, so its bytes go too.
   if (claims.length === 1 && (await ctx.db.system.get('_storage', a.storageId))) await ctx.storage.delete(a.storageId);

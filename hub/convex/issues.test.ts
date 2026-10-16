@@ -176,3 +176,20 @@ test('deleting a busy issue removes all of its activity', async () => {
   const left = await t.run((ctx) => ctx.db.query('issueActivity').withIndex('by_issueId', (q) => q.eq('issueId', i.id)).take(5));
   expect(left).toEqual([]);
 });
+
+test('the assignee list offers only people who can see the issue', async () => {
+  const { owner, ws, vale, priya, priyaId } = await world();
+  const ownerId = (await owner.query(api.members.list, { workspaceId: ws })).find((m) => m.member.role === 'owner')!.member._id;
+  expect(await owner.query(api.issues.assignable, { projectId: vale })).toEqual(expect.arrayContaining([ownerId, priyaId]));
+  // A folder only the owner can open.
+  const ops = await owner.mutation(api.folders.create, { projectId: vale, name: 'Admin' });
+  await owner.mutation(api.folders.setAccess, { folderId: ops, members: [] });
+  const inFolder = await owner.query(api.issues.assignable, { projectId: vale, folderId: ops });
+  expect(inFolder).toContain(ownerId);
+  expect(inFolder).not.toContain(priyaId);
+  // No issue access at all.
+  const none = { chat: 'view', issues: 'none', docs: 'view', boards: 'view', agents: 'none' } as const;
+  await owner.mutation(api.members.setAccess, { memberId: priyaId, perms: none });
+  await expect(priya.query(api.issues.list, { projectId: vale })).resolves.toBeNull();
+  expect(await owner.query(api.issues.assignable, { projectId: vale })).not.toContain(priyaId);
+});

@@ -21,6 +21,7 @@ import { Markdown } from './Markdown';
 import { Composer, type ComposerHandle } from './Composer';
 import { decodeMentions } from './mentionText';
 import { useFeedScroll } from './use-feed-scroll';
+import { PanelBoundary } from '@/shell/PanelBoundary';
 
 type Item = FunctionReturnType<typeof api.messages.list>['page'][number];
 
@@ -206,7 +207,7 @@ export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
                   <SheetTitle className="text-md font-semibold tracking-tight">Thread</SheetTitle>
                 </div>
               </SheetHeader>
-              <Thread key={threadId} rootId={threadId} canPost={canPost} />
+              <PanelBoundary label="thread"><Thread key={threadId} rootId={threadId} canPost={canPost} /></PanelBoundary>
             </SheetContent>
           </Sheet>
         ) : (
@@ -217,7 +218,7 @@ export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
                 <X />
               </Button>
             </div>
-            <Thread key={threadId} rootId={threadId} canPost={canPost} />
+            <PanelBoundary label="thread"><Thread key={threadId} rootId={threadId} canPost={canPost} /></PanelBoundary>
           </aside>
         ))}
     </div>

@@ -1,5 +1,6 @@
 import { v } from 'convex/values';
 import { query } from './_generated/server';
+import { takeVisible } from './lib/scan';
 import { requireMember, fail } from './lib/access';
 import { computed } from '../shared/databases';
 import { databaseFor, viewsOf, visibleView } from './databases';
@@ -26,10 +27,13 @@ export const archivePage = query({
         fail('not_found', 'Invalid row page');
       const live = doc ? await liveDocument(ctx, doc._id) : null;
       const attachments = doc
-        ? await ctx.db
-            .query('docMedia')
-            .withIndex('by_docId', (q) => q.eq('docId', doc._id))
-            .take(1001)
+        ? (
+            await takeVisible(
+              ctx.db.query('docMedia').withIndex('by_docId', (q) => q.eq('docId', doc._id)),
+              1001,
+              (f) => !f.removedAt,
+            )
+          ).rows
         : [];
       const comments = await ctx.db
         .query('databaseComments')
@@ -96,6 +100,8 @@ export const archiveDetails = query({
     return ctx.db
       .query('docMedia')
       .withIndex('by_docId', (q) => q.eq('docId', doc._id))
+      // eslint-disable-next-line @convex-dev/no-filter-in-query -- files taken off the page stay out; a page can come back short, and the cursor carries on
+      .filter((q) => q.eq(q.field('removedAt'), undefined))
       .paginate({ numItems: 100, cursor: a.cursor ?? null });
   },
 });

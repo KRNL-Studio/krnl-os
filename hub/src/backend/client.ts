@@ -62,6 +62,9 @@ type Call = { kind: Kind; name: string; args: any; opId?: string };
 const NETWORK = 'network';
 const UNCERTAIN =
   'The connection dropped before the server confirmed this change, so it may or may not have been saved. Check before trying again.';
+/** A resent write refused because the sign-in ran out: the first attempt may still have been saved. */
+const SIGNED_OUT_UNCERTAIN =
+  'You were signed out before the server confirmed this change, so it may or may not have been saved. Sign in again and check before trying again.';
 
 export type ClientOptions = { realtimeUrl?: string; realtimeKey?: string; apiBase?: string };
 
@@ -206,6 +209,8 @@ export class ConvexReactClient {
     });
     const identified = calls.every((c) => c.opId);
     const failed = (message: string): Result[] => calls.map(() => ({ status: 'error', errorMessage: message, code: NETWORK }));
+    // A write whose earlier attempt was lost may have been saved, whatever a later attempt is told.
+    let lost = false;
     for (let attempt = 0; ; attempt++) {
       try {
         const token = await this.token(attempt > 0);
@@ -216,7 +221,8 @@ export class ConvexReactClient {
         });
         if (res.status === 401) {
           if (attempt < 1) continue;
-          return calls.map(() => ({ status: 'error', errorMessage: 'Unauthenticated', code: 'unauthenticated' }));
+          const message = lost && !resend ? SIGNED_OUT_UNCERTAIN : 'Unauthenticated';
+          return calls.map(() => ({ status: 'error', errorMessage: message, code: 'unauthenticated' }));
         }
         // Over the per-caller limit: refused before anything ran, with an error for each call.
         if (res.status === 429) return ((await res.json()) as { results: Result[] }).results;
@@ -225,6 +231,7 @@ export class ConvexReactClient {
         this.receipts = answer.receipts === true;
         return answer.results;
       } catch (e) {
+        lost = true;
         const again = resend || (identified && this.receipts);
         if (!again) return failed(UNCERTAIN);
         if (attempt >= 3) return failed(resend ? (e as Error).message || 'Network error' : UNCERTAIN);

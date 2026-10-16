@@ -1,4 +1,7 @@
+import { useState } from 'react';
+import { useQuery } from 'convex/react';
 import { Check, UserRound } from 'lucide-react';
+import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import {
   DropdownMenu,
@@ -57,15 +60,25 @@ export function AssigneePicker({
   onChange,
   disabled,
   compact,
+  projectId,
+  folderId,
 }: {
   value: { _id: string; name: string; kind: 'human' | 'agent'; avatarUrl?: string } | undefined;
   onChange: (id: Id<'members'> | null) => void;
   disabled?: boolean;
   compact?: boolean;
+  /** Where the issue is filed: only people and agents who can see it there are offered. */
+  projectId?: Id<'projects'>;
+  folderId?: Id<'folders'>;
 }) {
-  const people = useMentionables();
+  const [open, setOpen] = useState(false);
+  const everyone = useMentionables();
+  // Asked only while the menu is open, so a long issue list makes one query, not one per row.
+  const allowed = useQuery(api.issues.assignable, open && projectId ? { projectId, folderId } : 'skip');
+  const can = allowed ? new Set<string>(allowed) : null;
+  const people = can ? everyone.filter((p) => can.has(p.id)) : projectId ? [] : everyone;
   return (
-    <DropdownMenu>
+    <DropdownMenu open={open} onOpenChange={setOpen}>
       <DropdownMenuTrigger disabled={disabled} className={cn(trigger, 'max-w-48')} aria-label={value ? `Assigned to ${value.name}. Change assignee` : 'Unassigned. Assign someone'}>
         {value ? <Avatar name={value.name} url={value.avatarUrl} agent={value.kind === 'agent'} size={20} /> : <UserRound className="size-4 text-muted-foreground" />}
         {!compact && <span className={cn('truncate', !value && 'text-muted-foreground')}>{value?.name ?? 'Unassigned'}</span>}
@@ -75,6 +88,7 @@ export function AssigneePicker({
           <UserRound className="text-muted-foreground" /> Unassigned
           {!value && <Check className="ml-auto" />}
         </DropdownMenuItem>
+        {projectId && open && allowed === undefined && <p className="px-2 py-1.5 text-xs text-muted-foreground">Checking who can see it…</p>}
         {people.map((p) => (
           <DropdownMenuItem key={p.id} onClick={() => onChange(p.id as Id<'members'>)}>
             <Avatar name={p.name} url={p.avatarUrl} agent={p.kind === 'agent'} size={20} />

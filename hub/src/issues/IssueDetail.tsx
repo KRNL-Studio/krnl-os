@@ -30,6 +30,7 @@ import { DescriptionHistory } from './DescriptionHistory';
 import { LABEL_MAX, LABELS_MAX } from './meta';
 import { composing, modalOpen, pageKey } from '@/lib/keys';
 import { IssueGitHub } from '@/github/IssueGitHub';
+import { PanelBoundary } from '@/shell/PanelBoundary';
 
 /** Keyed by issue, so one issue's drafts and editor state never carry over to another. */
 export function IssueDetail() {
@@ -109,7 +110,7 @@ function IssueDetailView() {
             <dt className="text-muted-foreground">Priority</dt>
             <dd><PriorityPicker value={issue.priority} disabled={!canEdit} onChange={(priority) => void set({ priority })} /></dd>
             <dt className="text-muted-foreground">Assignee</dt>
-            <dd><AssigneePicker value={data.assignee} disabled={!canEdit} onChange={(assigneeId) => void set({ assigneeId })} /></dd>
+            <dd><AssigneePicker projectId={issue.projectId} folderId={issue.folderId} value={data.assignee} disabled={!canEdit} onChange={(assigneeId) => void set({ assigneeId })} /></dd>
             {(folders.folders.length > 0 || issue.folderId) && (
               <>
                 <dt className="text-muted-foreground">Folder</dt>
@@ -159,7 +160,7 @@ function IssueDetailView() {
             Updated {formatDistanceToNowStrict(Math.max(issue._creationTime, ...activity.results.map((a) => a.entry._creationTime)), { addSuffix: true })}
             {issue.completedAt && <> · done {format(issue.completedAt, 'd MMM')}</>}
           </p>
-          <IssueGitHub issueId={issue._id} />
+          <PanelBoundary label="GitHub section"><IssueGitHub issueId={issue._id} /></PanelBoundary>
   </>);
 
   return (
@@ -196,7 +197,7 @@ function IssueDetailView() {
       </PageHeader>
 
       <div className="flex min-h-0 flex-1 flex-col overflow-y-auto lg:flex-row lg:overflow-hidden">
-        <main className="min-w-0 flex-1 px-4 py-6 lg:overflow-y-auto lg:px-10">
+        <div className="min-w-0 flex-1 px-4 py-6 lg:overflow-y-auto lg:px-10">
           <div className="mx-auto max-w-3xl">
             <label htmlFor="issue-title-edit" className="sr-only">Title</label>
             <TitleField
@@ -304,7 +305,7 @@ function IssueDetailView() {
               )}
             </section>
           </div>
-        </main>
+        </div>
 
         <aside data-mobile-hide className="shrink-0 border-t px-4 py-4 lg:w-72 lg:border-t-0 lg:border-l" aria-label="Properties">
           {properties}

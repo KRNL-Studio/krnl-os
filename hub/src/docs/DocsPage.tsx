@@ -462,6 +462,11 @@ function SearchResults({
           </ul>
         )}
       </div>
+      {page?.truncated && (
+        <p className="mt-3 text-sm text-muted-foreground">
+          Search stopped after 500 matches, so some may be missing. Add a word or two to narrow it.
+        </p>
+      )}
       <Pagination
         page={page}
         previous={previous}

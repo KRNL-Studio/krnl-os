@@ -54,6 +54,7 @@ import { normalizeTitle, serverTitleChange } from './saveState';
 import { DocContextRail, DocToc, type RailTab } from './DocContextRail';
 import type { DocEditorHandle, OutlineItem } from './DocEditor';
 import { composing } from '@/lib/keys';
+import { PanelBoundary } from '@/shell/PanelBoundary';
 
 const Editor = lazy(() => import('./DocEditor').then((m) => ({ default: m.DocEditor })));
 
@@ -305,16 +306,18 @@ function DocumentPage() {
     ...(folder ? [{ label: folder.name, to: back }] : []),
   ];
   const panel = (
-    <DocContextRail
-      doc={doc}
-      canEdit={canEdit}
-      outline={outline}
-      tab={railTab}
-      onTabChange={setRailTab}
-      onJump={jump}
-      onRestored={restored}
-      onClose={mobile ? () => setSheetOpen(false) : togglePanel}
-    />
+    <PanelBoundary label="side panel">
+      <DocContextRail
+        doc={doc}
+        canEdit={canEdit}
+        outline={outline}
+        tab={railTab}
+        onTabChange={setRailTab}
+        onJump={jump}
+        onRestored={restored}
+        onClose={mobile ? () => setSheetOpen(false) : togglePanel}
+      />
+    </PanelBoundary>
   );
   const requestable = canEdit && (doc.status ?? 'draft') === 'draft';
 
@@ -417,8 +420,9 @@ function DocumentPage() {
         </DropdownMenu>
       </PageHeader>
       <div className="flex min-w-0 flex-1 items-start">
-        <main data-doc-font={doc.font ?? 'default'} className="min-w-0 flex-1 pt-6 pb-24 sm:pt-12">
+        <div data-doc-font={doc.font ?? 'default'} className="min-w-0 flex-1 pt-6 pb-24 sm:pt-12">
           <article className="mx-auto w-full max-w-[828px] min-w-0">
+            <h1 className="sr-only">{title || 'Untitled'}</h1>
             <label htmlFor="doc-title" className="sr-only">
               Title
             </label>
@@ -485,7 +489,7 @@ function DocumentPage() {
               </Suspense>
             </div>
           </article>
-        </main>
+        </div>
         {!panelOpen && <DocToc items={outline} onJump={jump} />}
         {!mobile && panelOpen && (
           <aside

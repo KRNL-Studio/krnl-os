@@ -4,7 +4,7 @@ import { access, fail } from './access';
 import { computedRelations, refreshComputed, syncStoredComputed, validateComputed } from './databaseComputed';
 import { cleanConfig, validateProperties } from './databaseValues';
 import { databaseRowsFor } from '../../server/engine/runtime';
-import type { DatabaseRow, Property, Values } from '../../shared/databases';
+import { JOIN_MAX, joinKnown, type DatabaseRow, type Property, type Values } from '../../shared/databases';
 
 type Ctx = MutationCtx | QueryCtx;
 const ids = (value: unknown): string[] => (Array.isArray(value) ? value : []);
@@ -38,18 +38,39 @@ export async function resolveRelations(
     if (raw.every((v) => ids(before[p.id]).includes(v))) continue;
     const target = await targetFor(ctx, me, p);
     const title = target.properties.find((p) => p.type === 'title')!;
-    const rows = await databaseRowsFor(target._id, target.properties, { keyProperty: title.id, keyValues: raw });
-    out[p.id] = await Promise.all(
-      raw.map(async (ref) => {
+    const lookup = async (refs: string[]) => {
+      const rows = await databaseRowsFor(target._id, target.properties, { keyProperty: title.id, keyValues: refs });
+      const find = async (ref: string) => {
         const id = ctx.db.normalizeId('databaseRows', ref);
         const row = id && (await ctx.db.get('databaseRows', id));
-        if (row && !row.archived && row.databaseId === target._id) return row._id;
-        const matches = rows.filter((r) => r.values[title.id] === ref);
-        if (matches.length !== 1)
-          fail('bad_request', matches.length ? 'Relation title is ambiguous; use a row id' : 'No such related row');
-        return matches[0]._id;
-      }),
-    );
+        if (row && !row.archived && row.databaseId === target._id) return [row._id];
+        return rows.filter((r) => r.values[title.id] === ref).map((r) => r._id);
+      };
+      return { rows, find };
+    };
+    let refs = raw;
+    let { rows, find } = await lookup(refs);
+    let found = await Promise.all(refs.map(find));
+    if (found.some((ids) => !ids.length) && refs.length > 1) {
+      // A title with commas ("Smith, John") comes from a CSV or a paste in pieces. Runs of pieces that
+      // spell a title are joined back, longest first.
+      const runs = new Set<string>();
+      for (let i = 0; i < refs.length; i++)
+        for (let n = 2; n <= JOIN_MAX && i + n <= refs.length; n++) runs.add(refs.slice(i, i + n).join(', '));
+      ({ rows, find } = await lookup([...runs].slice(0, 500)));
+      const titles = new Set(rows.map((r) => r.values[title.id]));
+      const joined = joinKnown(refs, (name) => titles.has(name), ', ');
+      if (joined.length < refs.length) {
+        refs = joined;
+        ({ rows, find } = await lookup(refs));
+        found = await Promise.all(refs.map(find));
+      }
+    }
+    out[p.id] = found.map((ids) => {
+      if (ids.length !== 1)
+        fail('bad_request', ids.length ? 'Relation title is ambiguous; use a row id' : 'No such related row');
+      return ids[0];
+    });
     out[p.id] = [...new Set(out[p.id] as string[])];
   }
   return out;

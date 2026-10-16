@@ -521,7 +521,7 @@ export const MapCanvas = forwardRef<MapHandle, Props>(function MapCanvas(props, 
   const n = tip?.n;
   return (
     <div ref={wrap} className="absolute inset-0 overflow-hidden bg-background">
-      <canvas ref={canvas} tabIndex={0} aria-label="Map of your history. Drag to pan, scroll or pinch to zoom, click a branch to focus it." className="block size-full cursor-grab touch-none outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-inset" />
+      <canvas ref={canvas} tabIndex={0} aria-label="Map of your history. Drag or use the arrow keys to pan, scroll, pinch or press plus and minus to zoom, click a branch to focus it. Press Tab for a list of the branches." className="block size-full cursor-grab touch-none outline-none focus-visible:ring-2 focus-visible:ring-ring/50 focus-visible:ring-inset" />
       <div className="pointer-events-none absolute bottom-3 left-3 z-10 rounded-xl border bg-card/90 p-1 shadow-raised backdrop-blur max-sm:hidden">
         <canvas ref={mini} aria-hidden className="pointer-events-auto block h-[104px] w-[140px] cursor-crosshair" />
       </div>
