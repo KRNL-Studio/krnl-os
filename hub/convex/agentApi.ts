@@ -266,7 +266,7 @@ async function memberFor(ctx: Ctx, me: Doc<'members'>, ref: string | undefined) 
     const m = await ctx.db.get('members', id);
     if (m && m.workspaceId === me.workspaceId && !m.removed) return m;
   }
-  const all = [...(await currentMembers(ctx, me.workspaceId, 'human')), ...(await currentMembers(ctx, me.workspaceId, 'agent'))];
+  const all = [...(await currentMembers(ctx, me.workspaceId, 'human').take(500)), ...(await currentMembers(ctx, me.workspaceId, 'agent').take(500))];
   const lower = ref.toLowerCase().replace(/^@/, '');
   // 'owner' or 'me' from an agent means the person who owns the workspace.
   if (lower === 'owner' || lower === 'me') return all.find((m) => m.role === 'owner') ?? fail('not_found', 'No owner');
@@ -296,7 +296,7 @@ export async function folderFor(ac: Access, project: Doc<'projects'> | undefined
 /** "@Rohit" and "@codex@rog" in an agent's text become real mentions. */
 async function linkMentions(ctx: Ctx, me: Doc<'members'>, text: string) {
   if (!text.includes('@')) return text;
-  const all = [...(await currentMembers(ctx, me.workspaceId, 'human')), ...(await currentMembers(ctx, me.workspaceId, 'agent'))];
+  const all = [...(await currentMembers(ctx, me.workspaceId, 'human').take(500)), ...(await currentMembers(ctx, me.workspaceId, 'agent').take(500))];
   let out = text;
   for (const m of all.sort((a, b) => b.name.length - a.name.length)) {
     const escaped = m.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -1099,7 +1099,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   async members(ctx, me) {
     const out = [];
     for (const kind of ['human', 'agent'] as const) {
-      for (const m of await currentMembers(ctx, me.workspaceId, kind)) out.push({ name: m.name, kind, role: m.role });
+      for (const m of await currentMembers(ctx, me.workspaceId, kind).take(500)) out.push({ name: m.name, kind, role: m.role });
     }
     return out;
   },
@@ -1426,11 +1426,11 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     await sweepOwnerRuns(ctx, key);
     await releaseUnstarted(ctx, key);
     const out = [];
-    // Named agents (Scout, Editor…) run as one of this device's agents: only this key's agents are read.
-    const named = await keyAgents(ctx, key._id, me.workspaceId);
     for (const name of names) {
       const { me: host } = await agentFor(ctx, key.tokenHash, name);
-      for (const agent of [host, ...named.filter((m) => m.agent?.hostId === host._id)]) {
+      // Named agents (Scout, Editor…) run as one of this device's agents: only this key's agents are read.
+      const named = await keyAgents(ctx, key._id, me.workspaceId).filter((q) => q.eq(q.field('agent.hostId'), host._id)).take(200);
+      for (const agent of [host, ...named]) {
         const busy = await ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', agent._id).eq('status', 'running')).take(10);
         const s = await ctx.db.query('agentStatus').withIndex('by_memberId', (q) => q.eq('memberId', agent._id)).unique();
         await setStatus(ctx, agent, { device, runner: true, doing: busy.length ? s?.doing ?? 'running' : 'idle', kit, platform });

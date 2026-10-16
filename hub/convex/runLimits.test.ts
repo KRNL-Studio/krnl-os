@@ -236,3 +236,14 @@ test('non-owners see only their own device quota, and revoked devices are unavai
   await expect(start()).rejects.toThrow(/no connected device/);
   expect((await person.query(api.runLimits.availability, { workspaceId: ws }))[0].access.allowed).toBe(false);
 });
+
+test('devices lists a device connected after 200 revoked keys', async () => {
+  const { t, owner, ws, ownerId } = await world();
+  await t.run(async (ctx: any) => {
+    for (let i = 1; i <= 200; i++) {
+      await ctx.db.insert('apiKeys', { workspaceId: ws, label: `Old ${i}`, tokenHash: `old-${i}`, hint: '0000', perms: ALL_EDIT, createdBy: ownerId, revoked: true });
+    }
+  });
+  await owner.mutation(api.keys.create, { workspaceId: ws, label: 'New laptop' });
+  expect((await owner.query(api.runLimits.devices, { workspaceId: ws })).map((d) => d.label)).toEqual(['rog', 'New laptop']);
+});

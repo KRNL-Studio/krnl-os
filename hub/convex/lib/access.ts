@@ -75,22 +75,20 @@ export async function requireMember(ctx: Ctx, workspaceId: Id<'workspaces'>): Pr
 }
 
 /** A workspace's people or agents, without removed ones. They are left out by the read itself,
- *  so however many have been removed they never use up the limit. */
-export function currentMembers(ctx: Ctx, workspaceId: Id<'workspaces'>, kind: 'human' | 'agent', limit = 500) {
+ *  so however many have been removed they never use up a limit. */
+export function currentMembers(ctx: Ctx, workspaceId: Id<'workspaces'>, kind: 'human' | 'agent') {
   return ctx.db
     .query('members')
     .withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', workspaceId).eq('kind', kind))
-    .filter((q) => q.neq(q.field('removed'), true))
-    .take(limit);
+    .filter((q) => q.neq(q.field('removed'), true));
 }
 
-/** The agents in a workspace that run on one device key, without removed ones. */
+/** The agents in a workspace that run on one device key (its own and the named agents they host), without removed ones. */
 export function keyAgents(ctx: Ctx, keyId: Id<'apiKeys'>, workspaceId: Id<'workspaces'>) {
   return ctx.db
     .query('members')
     .withIndex('by_agentKeyId', (q) => q.eq('agent.keyId', keyId))
-    .filter((q) => q.and(q.neq(q.field('removed'), true), q.eq(q.field('workspaceId'), workspaceId)))
-    .take(200);
+    .filter((q) => q.and(q.neq(q.field('removed'), true), q.eq(q.field('workspaceId'), workspaceId)));
 }
 
 export function isAdmin(m: Doc<'members'>) {

@@ -12,6 +12,7 @@ import {
   visibleProjectIds,
   currentUser,
 } from './lib/access';
+import { takeVisible } from './lib/scan';
 import { pickColor } from './lib/colors';
 import { perms as permsV } from './schema';
 
@@ -47,10 +48,10 @@ export const mine = query({
     const rows = await ctx.db
       .query('members')
       .withIndex('by_userId_and_workspaceId', (q) => q.eq('userId', user._id))
+      .filter((q) => q.neq(q.field('removed'), true))
       .take(100);
     const out = [];
     for (const m of rows) {
-      if (m.removed) continue;
       const w = await ctx.db.get('workspaces', m.workspaceId);
       if (w) out.push({ _id: w._id, name: w.name, color: w.color, role: m.role });
     }
@@ -79,26 +80,22 @@ export const get = query({
     const workspace = await ctx.db.get('workspaces', workspaceId);
     if (!workspace) return null;
     const visible = await visibleProjectIds(ctx, me);
-    const all = await ctx.db
-      .query('projects')
-      .withIndex('by_workspaceId_and_order', (q) => q.eq('workspaceId', workspaceId))
-      .take(500);
-    const projects = [];
-    for (const p of all) {
-      if (visible !== 'all' && !visible.has(p._id)) continue;
-      projects.push({ project: p, perms: await permsFor(ctx, me, p._id) });
-    }
+    const { rows: shown } = await takeVisible(
+      ctx.db.query('projects').withIndex('by_workspaceId_and_order', (q) => q.eq('workspaceId', workspaceId)),
+      500,
+      (p) => visible === 'all' || visible.has(p._id),
+    );
+    const projects = await Promise.all(shown.map(async (p) => ({ project: p, perms: await permsFor(ctx, me, p._id) })));
     const wide = await permsFor(ctx, me);
     const ac = access(ctx, me);
-    const channels = [];
-    const rows = await ctx.db
-      .query('channels')
-      .withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', workspaceId))
-      .take(1000);
-    for (const c of rows) {
-      const p = c.projectId ? projects.find((x) => x.project._id === c.projectId)?.perms : wide;
-      if (p && p.chat !== 'none' && (await ac.open(c.folderId))) channels.push(c);
-    }
+    const { rows: channels } = await takeVisible(
+      ctx.db.query('channels').withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', workspaceId)),
+      1000,
+      async (c) => {
+        const p = c.projectId ? projects.find((x) => x.project._id === c.projectId)?.perms : wide;
+        return !!p && p.chat !== 'none' && (await ac.open(c.folderId));
+      },
+    );
     // The folders under each project in the sidebar: those in projects I can see, that let me in.
     const folders = [];
     for (const f of (await ac.folders()).values()) {

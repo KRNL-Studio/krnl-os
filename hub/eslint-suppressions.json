@@ -1,14 +1,4 @@
 {
-  "convex/agentLive.ts": {
-    "atlas/filter-after-limit": {
-      "count": 1
-    }
-  },
-  "convex/agents.ts": {
-    "atlas/filter-after-limit": {
-      "count": 1
-    }
-  },
   "convex/boards.ts": {
     "atlas/filter-after-limit": {
       "count": 1
@@ -49,11 +39,6 @@
       "count": 1
     }
   },
-  "convex/keys.ts": {
-    "atlas/filter-after-limit": {
-      "count": 3
-    }
-  },
   "convex/lib/access.ts": {
     "atlas/filter-after-limit": {
       "count": 1
@@ -64,22 +49,7 @@
       "count": 1
     }
   },
-  "convex/members.ts": {
-    "atlas/filter-after-limit": {
-      "count": 3
-    }
-  },
-  "convex/messages.ts": {
-    "atlas/filter-after-limit": {
-      "count": 1
-    }
-  },
   "convex/revisionMaintenance.ts": {
-    "atlas/filter-after-limit": {
-      "count": 2
-    }
-  },
-  "convex/runLimits.ts": {
     "atlas/filter-after-limit": {
       "count": 2
     }
@@ -97,11 +67,6 @@
   "convex/users.ts": {
     "atlas/filter-after-limit": {
       "count": 1
-    }
-  },
-  "convex/workspaces.ts": {
-    "atlas/filter-after-limit": {
-      "count": 2
     }
   }
 }
