@@ -47,111 +47,229 @@
   }
 }
 
+/* Full page: the title on top, the page body on the left and the properties in a rail on the right.
+ * Below 1024px the properties sit between the title and the body. */
 .record-layout {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 300px;
-  gap: 40px;
-  padding: 28px 24px 56px;
+  grid-template-columns: minmax(0, 1fr) 360px;
+  grid-template-areas:
+    'head rail'
+    'main rail';
+  column-gap: 48px;
+  row-gap: 20px;
+  padding: 32px 24px 64px;
+}
+.record-head {
+  grid-area: head;
+}
+.record-main {
+  grid-area: main;
+}
+.record-rail {
+  grid-area: rail;
+  align-self: start;
+  position: sticky;
+  top: 64px;
+  max-height: calc(100dvh - 88px);
+  overflow-y: auto;
+  padding: 4px 0 4px 20px;
+  border-left: 1px solid var(--border);
 }
 @media (max-width: 1023px) {
   .record-layout {
     grid-template-columns: minmax(0, 1fr);
-    gap: 32px;
+    grid-template-areas: 'head' 'rail' 'main';
+    row-gap: 20px;
     padding: 20px 16px 48px;
   }
-}
-.record-rail {
-  align-self: start;
-  position: sticky;
-  top: 56px;
-}
-@media (max-width: 1023px) {
   .record-rail {
     position: static;
-    border-top: 1px solid rgb(23 20 31 / 0.08);
-    padding-top: 20px;
+    max-height: none;
+    overflow: visible;
+    padding: 0 0 16px;
+    border-left: 0;
+    border-bottom: 1px solid var(--border);
   }
 }
 
-.record-pills {
+/* Side peek: one column. A bar with the trail, prev and next, Open full page and Close. */
+.record-peek-bar {
+  position: sticky;
+  top: 0;
+  z-index: 5;
   display: flex;
-  flex-wrap: wrap;
   align-items: center;
-  gap: 8px;
+  gap: 4px;
+  height: 48px;
+  padding: 0 8px 0 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--background);
+}
+.record-peek-content {
+  display: grid;
+  gap: 24px;
+  padding: 24px 24px 48px;
+}
+@media (max-width: 639px) {
+  .record-peek-content {
+    padding: 20px 16px 40px;
+  }
+}
+
+.record-lead {
+  display: flex;
+  align-items: center;
+  min-height: 24px;
+}
+.record-lead > div {
+  width: auto;
 }
 
 .record-section-title {
   font-size: 15px;
   line-height: 22px;
   font-weight: 600;
-  color: var(--ink-800, #2a2634);
+  color: var(--foreground);
 }
 
-.record-group-title {
-  margin: 0 0 6px;
-  font-size: 12px;
-  line-height: 16px;
-  font-weight: 600;
-  letter-spacing: 0.02em;
-  color: var(--ink-600, #6e6878);
+/* Properties: a label column that never wraps, the value, and a pin that shows on hover. */
+.record-block {
+  display: grid;
+  gap: 2px;
 }
-.record-group + .record-group {
-  margin-top: 18px;
-  padding-top: 18px;
-  border-top: 1px solid rgb(23 20 31 / 0.08);
-}
-
 .record-props {
   display: grid;
+  gap: 1px;
   margin: 0;
 }
+.record-props-pinned {
+  padding-bottom: 6px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid var(--border);
+}
 .record-prop {
+  position: relative;
   display: grid;
-  grid-template-columns: 104px minmax(0, 1fr);
-  gap: 12px;
-  padding: 6px 0;
+  grid-template-columns: 140px minmax(0, 1fr) 24px;
+  gap: 8px;
   align-items: start;
+  min-height: 32px;
+  padding: 4px 4px 4px 6px;
+  margin: 0 -6px;
+  border-radius: 6px;
+}
+.record-prop:hover,
+.record-prop:focus-within {
+  background: var(--muted);
+}
+.record-rail .record-prop {
+  grid-template-columns: 124px minmax(0, 1fr) 24px;
 }
 .record-prop-label {
-  padding-top: 3px;
+  display: flex;
+  min-width: 0;
+  align-items: center;
+  gap: 6px;
+  height: 24px;
   font-size: 13px;
-  line-height: 18px;
-  color: var(--ink-600, #6e6878);
-  overflow-wrap: anywhere;
+  color: var(--muted-foreground);
+  white-space: nowrap;
+}
+.record-prop-label > svg {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  opacity: 0.8;
 }
 .record-prop-value {
   min-width: 0;
+  min-height: 24px;
+  display: flex;
+  align-items: center;
   font-size: 13px;
   line-height: 20px;
-  color: var(--ink-800, #2a2634);
+  color: var(--foreground);
+  overflow-wrap: break-word;
+}
+.record-prop-value > * {
+  max-width: 100%;
 }
 .record-prop-value > div {
   min-height: 24px;
-  align-items: flex-start;
+  align-items: center;
 }
-@media (max-width: 767px) {
-  .record-prop {
-    grid-template-columns: 96px minmax(0, 1fr);
+.record-pin {
+  display: inline-grid;
+  width: 24px;
+  height: 24px;
+  place-items: center;
+  border-radius: 6px;
+  color: var(--muted-foreground);
+  opacity: 0;
+}
+.record-pin svg {
+  width: 13px;
+  height: 13px;
+}
+.record-prop:hover .record-pin,
+.record-pin:focus-visible,
+.record-pin[data-pinned] {
+  opacity: 1;
+}
+.record-pin:hover {
+  background: var(--background);
+  color: var(--foreground);
+}
+@media (hover: none) {
+  .record-pin {
+    opacity: 0.4;
+  }
+}
+/* Phones make every button 44px tall (src/mobile.css), so the label takes the same 44px band and the
+ * value is centred in it. A long value grows downwards and its label stays at the top. */
+@media (max-width: 767px), (max-height: 500px) and (pointer: coarse) {
+  .record-prop,
+  .record-rail .record-prop {
+    grid-template-columns: 108px minmax(0, 1fr) auto;
+    gap: 4px;
+    min-height: 44px;
+    padding-block: 0;
+  }
+  .record-prop-label {
+    height: 44px;
+  }
+  .record-prop-value,
+  .record-prop-value > div {
+    min-height: 44px;
+  }
+  .record-pin {
+    width: 44px;
+    height: 44px;
   }
 }
 
-.record-fold {
+.record-folds {
   display: flex;
-  width: 100%;
+  flex-wrap: wrap;
+  gap: 2px 4px;
+  margin: 4px -8px 0;
+}
+.record-fold {
+  display: inline-flex;
   align-items: center;
   gap: 6px;
-  min-height: 34px;
+  min-height: 30px;
   padding: 0 8px;
-  margin-top: 6px;
-  border-radius: 8px;
+  border-radius: 6px;
   font-size: 13px;
   font-weight: 500;
   line-height: 18px;
-  color: var(--ink-700, #433d4f);
+  color: var(--muted-foreground);
   text-align: left;
 }
 .record-fold:hover {
-  background: var(--ink-100, #efebe3);
+  background: var(--muted);
+  color: var(--foreground);
 }
 .record-fold svg {
   width: 14px;
@@ -163,6 +281,22 @@
   .record-fold {
     min-height: 44px;
   }
+}
+
+/* The page body: the row's written content, edited like a document. BlockNote pads its blocks, so
+ * pull the editor back to the column edge. */
+.record-body {
+  min-height: 120px;
+  margin-inline: -48px;
+}
+@media (max-width: 767px) {
+  .record-body {
+    margin-inline: -16px;
+  }
+}
+.record-peek .record-body {
+  margin-inline: -48px;
+  min-height: 160px;
 }
 
 .record-activity-item {
@@ -177,20 +311,18 @@
   flex: none;
   border-radius: 999px;
   background: var(--ink-300, #cdc9d6);
-  box-shadow: 0 0 0 3px rgb(23 20 31 / 0.04);
 }
 
 .record-composer {
   display: grid;
   gap: 8px;
   padding: 10px 12px 8px;
-  border: 1px solid rgb(23 20 31 / 0.13);
+  border: 1px solid var(--border);
   border-radius: 10px;
-  background: #fff;
+  background: var(--card);
 }
 .record-composer:focus-within {
-  border-color: var(--accent-500, #5b4bff);
-  box-shadow: 0 0 0 3px rgb(91 75 255 / 0.12);
+  border-color: var(--ring);
 }
 .record-textarea {
   width: 100%;
@@ -215,23 +347,34 @@
   flex: none;
   place-items: center;
   border-radius: 999px;
-  background: var(--ink-100, #efebe3);
-  color: var(--ink-700, #433d4f);
+  background: var(--muted);
+  color: var(--muted-foreground);
   font-size: 10px;
   font-weight: 600;
 }
 
-/* The pencil is always reachable, but quiet until the value is hovered (always visible on touch). */
+/* Long text on a row page wraps; the grid's one-line text style does not apply. */
+.db-wrap-text {
+  font-size: inherit;
+  overflow-wrap: break-word;
+}
+.db-wrap-text p {
+  margin: 0;
+}
+
+/* The pencil sits right after the value, quiet until the row is hovered (always visible on touch). */
 .record-page .db-cell-edit,
 .record-peek .db-cell-edit,
 .db-linked-view .db-cell-edit {
   display: inline-grid;
   width: 24px;
   height: 24px;
+  margin-left: 0;
+  padding: 0;
   place-items: center;
   border-radius: 6px;
-  color: var(--ink-500, #8a8496);
-  opacity: 0.35;
+  color: var(--muted-foreground);
+  opacity: 0;
   transition: opacity 120ms ease;
 }
 .record-page .db-cell-edit svg,
@@ -240,9 +383,8 @@
   width: 13px;
   height: 13px;
 }
-.record-page :hover > .db-cell-edit,
+.record-prop:hover .db-cell-edit,
 .record-page .db-cell-edit:focus-visible,
-.record-peek :hover > .db-cell-edit,
 .record-peek .db-cell-edit:focus-visible,
 .db-linked-view :hover > .db-cell-edit,
 .db-linked-view .db-cell-edit:focus-visible {
@@ -250,14 +392,17 @@
 }
 .record-page .db-cell-edit:hover,
 .record-peek .db-cell-edit:hover {
-  background: var(--ink-100, #efebe3);
-  color: var(--ink-800, #2a2634);
+  background: var(--background);
+  color: var(--foreground);
+}
+.record-prop-value [data-cell-text] {
+  cursor: text;
 }
 @media (hover: none) {
   .record-page .db-cell-edit,
   .record-peek .db-cell-edit,
   .db-linked-view .db-cell-edit {
-    opacity: 0.7;
+    opacity: 0.6;
   }
 }
 
@@ -309,9 +454,9 @@
 /* Inline database block inside a document. */
 .db-linked-view {
   margin: 4px 0 12px;
-  border: 1px solid rgb(23 20 31 / 0.08);
+  border: 1px solid var(--border);
   border-radius: 12px;
-  background: #fff;
+  background: var(--card);
   overflow: hidden;
 }
 .db-linked-head {
@@ -411,10 +556,10 @@
   display: grid;
   gap: 2px;
   padding: 10px 12px;
-  border: 1px solid rgb(23 20 31 / 0.13);
+  border: 1px solid var(--border);
   border-radius: 10px;
   text-align: left;
-  background: #fff;
+  background: var(--card);
 }
 .db-linked-choice:hover {
   background: var(--ink-50, #f7f4ee);
@@ -431,7 +576,7 @@
 .db-linked-placeholder {
   margin: 4px 0 12px;
   padding: 12px 14px;
-  border: 1px dashed rgb(23 20 31 / 0.13);
+  border: 1px dashed var(--border);
   border-radius: 12px;
   font-size: 13px;
   color: var(--ink-600, #6e6878);

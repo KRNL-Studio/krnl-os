@@ -670,7 +670,7 @@ function PanelButton({
   const contents = (
     <>
       {icon}
-      <span>{label}</span>
+      <span className="db-tool-label">{label}</span>
       {summary && <span className="db-tool-summary">{summary}</span>}
       {count > 0 && <span className="db-count-badge tabular-nums">{count}</span>}
     </>

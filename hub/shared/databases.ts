@@ -201,8 +201,14 @@ export function localDay(now = new Date()) {
 export const automatic = (type: PropertyType) =>
   ['created_time', 'created_by', 'edited_time', 'edited_by', 'unique_id', 'rollup', 'formula'].includes(type);
 
+/**
+ * A value as plain text, for editing drafts, copying, CSV export and type conversion. Dates stay ISO so
+ * the text parses back; screens format them with presentValue. A checkbox reads Yes or No, which
+ * parseCell and the CSV importer both accept.
+ */
 export function displayValue(value: CellValue | undefined, property?: Property): string {
   if (value == null) return '';
+  if (typeof value === 'boolean') return value ? 'Yes' : 'No';
   if (Array.isArray(value))
     return value.map((v) => property?.settings?.options?.find((o) => o.id === v)?.name ?? v).join(', ');
   if (typeof value === 'object') return `${value.start}${value.end ? ` → ${value.end}` : ''}`;
