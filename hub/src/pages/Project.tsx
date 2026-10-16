@@ -435,9 +435,10 @@ function PeopleSection({
         {action}
       </div>
       {open && (
-        <div id={listId} className="px-2 pb-2">
+        <div id={listId} className="@container px-2 pb-2">
           {shown.length > 0 ? (
-            <ul className="grid gap-x-2 sm:grid-cols-2">
+            // Two columns only when the card itself is wide: the overview often puts it in a narrow column.
+            <ul className="grid gap-x-2 @xl:grid-cols-2">
               {shown.map((p) => (
                 <PersonRow key={p.id} p={p} />
               ))}
@@ -475,7 +476,7 @@ function PersonRow({ p }: { p: Person }) {
         <Avatar name={p.name} url={p.avatarUrl} agent={p.kind === 'agent'} size={30} />
         <span className={cn('absolute -right-0.5 -bottom-0.5 size-2.5 rounded-full ring-2 ring-card', p.live ? 'bg-emerald-500' : 'bg-muted-foreground/35')} aria-hidden />
       </span>
-      <div className="min-w-0 flex-1">
+      <div className="min-w-16 flex-1">
         <p className="truncate text-base font-medium">
           {p.name}
           {p.id === w.me._id && <span className="font-normal text-muted-foreground"> (you)</span>}
@@ -485,9 +486,10 @@ function PersonRow({ p }: { p: Person }) {
           {status}
         </p>
       </div>
-      <span className="shrink-0 text-right text-xs text-muted-foreground">
-        {reach}
-        {preset && <span className="block">{preset}</span>}
+      {/* The name comes first: access gives way and truncates before it does. */}
+      <span className="max-w-[45%] min-w-0 text-right text-xs text-muted-foreground">
+        <span className="block truncate">{reach}</span>
+        {preset && <span className="block truncate">{preset}</span>}
       </span>
     </li>
   );
