@@ -21,6 +21,7 @@ async function busyWorkspace() {
   const tokenHash = await sha256(key);
   // The device agent and a board project exist before the busy history is seeded.
   await t.mutation((await import('../convex/_generated/api')).internal.agentApi.call, { tokenHash, agent: 'claude-code@rog', action: 'checkin', args: {} });
+  await owner.mutation(api.projects.create, { workspaceId, name: 'ROG Coordination' });
   await t.mutation((await import('../convex/_generated/api')).internal.agentApi.call, { tokenHash, agent: 'claude-code@rog', action: 'post', args: { project: 'ROG Coordination', text: 'hello' } });
   await t.run(async (ctx) => {
     const ws = workspaceId as Id<'workspaces'>;

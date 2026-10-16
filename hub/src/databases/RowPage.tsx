@@ -387,7 +387,7 @@ export function RowContent({
         <aside aria-label="Record properties" className="record-rail min-w-0">
           {block}
         </aside>
-        <main className="record-main min-w-0 space-y-10">
+        <div className="record-main min-w-0 space-y-10">
           {body}
           {pageId && (
             <div id={`attachments-${rowId}`}>
@@ -407,7 +407,7 @@ export function RowContent({
           {revisions && page && (
             <RevisionHistory doc={page.doc} canEdit={data.canEdit} onRestored={() => setGeneration((g) => g + 1)} />
           )}
-        </main>
+        </div>
       </div>
     </div>
   );

@@ -383,3 +383,43 @@ test('a filtered bulk update over several pages cannot change its own sort prope
   expect(byStatus.totalMatched).toBe(501);
   expect(byStatus.cursor).not.toBeNull();
 });
+
+test('a CSV export of titles and options that hold commas imports back whole', async () => {
+  const { owner, database, call } = await fixture();
+  const target = (await call('db_create', { name: 'People', properties: [{ id: 'title', name: 'Name', type: 'title' }] })).id;
+  const people = await call('db_rows_add', {
+    database: target,
+    rows: [{ Name: 'Smith, John' }, { Name: 'Asha' }, { Name: 'Smith' }],
+  });
+  const relation = await call('db_property_add', {
+    database,
+    property: { id: 'rel', name: 'Contacts', type: 'relation', settings: { relation: { databaseId: target } } },
+  });
+  const tags: Property = {
+    id: 'tags',
+    name: 'Tags',
+    type: 'multi_select',
+    settings: {
+      options: [
+        { id: 'big', name: 'Big, urgent', color: 'red' },
+        { id: 'new', name: 'New', color: 'blue' },
+      ],
+    },
+  };
+  await call('db_property_add', { database, property: tags });
+  const { csvCell, csvValues } = await import('../shared/databaseCsv');
+  const mapping: Property[] = [{ id: 'title', name: 'Name', type: 'title' }, relation, tags];
+  // As the export writes them: titles and option names joined with ", ".
+  const cells = ['Lead', 'Smith, John, Asha', csvCell(['big', 'new'], tags, [])];
+  expect(cells[2]).toBe('Big, urgent, New');
+  const values = csvValues(cells, mapping);
+  expect(values.tags).toEqual(['big', 'new']);
+  const { ids } = await owner.mutation(api.databases.rowsAdd, { databaseId: database, rows: [values] });
+  const archive = await owner.query(api.databaseExport.archivePage, { databaseId: database });
+  expect(archive.rows.find((r: any) => r._id === ids[0])!.values.rel).toEqual([people.ids[0], people.ids[1]]);
+  // A list where every piece is a title on its own keeps its pieces.
+  const pieces = csvValues(['Two', 'Smith, Asha'], mapping.slice(0, 2));
+  const two = await owner.mutation(api.databases.rowsAdd, { databaseId: database, rows: [pieces] });
+  const again = await owner.query(api.databaseExport.archivePage, { databaseId: database });
+  expect(again.rows.find((r: any) => r._id === two.ids[0])!.values.rel).toEqual([people.ids[2], people.ids[1]]);
+});

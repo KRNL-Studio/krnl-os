@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from 'convex/react';
 import { Link, useNavigate, useParams, useSearchParams } from 'react-router';
 import { ArrowLeft, Maximize2, Minus, Plus, Search, X } from 'lucide-react';
@@ -30,6 +30,8 @@ export function MapPage() {
   const [q, setQ] = useState('');
   const [focusId, setFocusId] = useState<string | null>(null);
   const handle = useRef<MapHandle>(null);
+  const branchList = useRef<HTMLElement>(null);
+  const keepFocus = useRef(false);
 
   const sessions = useQuery(api.history.map);
   const items = useQuery(api.historyWeb.mapItemsAll);
@@ -41,6 +43,15 @@ export function MapPage() {
   const open = selectedId && tree?.byId.has(selectedId) ? selectedId : null;
   const inset = open ? (mobile ? { right: 0, bottom: Math.round(window.innerHeight * 0.5) } : { right: 380, bottom: 0 }) : { right: 0, bottom: 0 };
   const scope = open ? tree!.byId.get(open)! : focusId ? tree?.byId.get(focusId) ?? null : null;
+  // What the branch list offers: the children of where you are (a session's siblings while one is open).
+  const here = scope?.kind === 'session' ? scope.parent : scope ?? tree?.root;
+  const branches = (here?.children ?? []).filter((n) => n.kind === 'project' || n.kind === 'topic' || n.kind === 'session').slice(0, 60);
+  // Opening a branch replaces the list, so focus moves to its first entry instead of falling out of it.
+  useEffect(() => {
+    if (!keepFocus.current) return;
+    keepFocus.current = false;
+    if (!branchList.current?.contains(document.activeElement)) branchList.current?.querySelector('button')?.focus();
+  }, [here]);
   const trail = scope ? [...(function* () { for (let n: typeof scope | null = scope; n && n.kind !== 'root'; n = n.parent) yield n; })()].reverse() : [];
 
   return (
@@ -84,6 +95,21 @@ export function MapPage() {
                     <button type="button" onClick={() => (n.kind === 'session' ? select(n.id) : (select(null), setFocusId(n.id)))} className="max-w-40 truncate rounded-full px-2 py-0.5 hover:bg-muted">{n.label}</button>
                   </span>
                 ))}
+              </nav>
+              {/* The canvas can't be tabbed through, so keyboard and screen reader users pick branches here.
+                  It stays out of sight until it has focus. */}
+              <nav ref={branchList} aria-label="Branches on the map" className="sr-only focus-within:not-sr-only focus-within:absolute focus-within:top-12 focus-within:left-3 focus-within:z-20 focus-within:max-h-[60%] focus-within:w-64 focus-within:overflow-y-auto focus-within:rounded-xl focus-within:border focus-within:bg-card focus-within:p-1 focus-within:shadow-raised">
+                <p className="px-2 py-1 text-xs text-muted-foreground">{here?.kind === 'root' ? 'Projects' : `In ${here?.label}`}</p>
+                <ul>
+                  {branches.map((n) => (
+                    <li key={n.id}>
+                      <button type="button" aria-current={n.id === open ? 'true' : undefined} onClick={() => { keepFocus.current = true; if (n.kind === 'session') select(n.id); else { select(null); setFocusId(n.id); } }} className="flex w-full items-center justify-between gap-2 rounded-md px-2 py-1.5 text-left text-sm hover:bg-muted focus-visible:bg-muted focus-visible:outline-none aria-[current=true]:font-medium">
+                        <span className="truncate">{n.label}</span>
+                        {n.kind !== 'session' && <span className="shrink-0 text-xs text-muted-foreground">{n.count}</span>}
+                      </button>
+                    </li>
+                  ))}
+                </ul>
               </nav>
               <div className="absolute bottom-3 z-10 flex flex-col overflow-hidden rounded-xl border bg-card/90 shadow-raised backdrop-blur transition-[right] duration-300" style={{ right: 12 + (mobile ? 0 : inset.right), bottom: mobile ? 12 + inset.bottom : 12 }}>
                 <Button variant="ghost" size="icon" aria-label="Zoom in" onClick={() => handle.current?.zoom(1.5)}><Plus /></Button>

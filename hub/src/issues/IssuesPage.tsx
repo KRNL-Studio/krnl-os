@@ -268,7 +268,7 @@ function ListView({
                       ))}
                     </span>
                     {r.issue.dueDate && <span className="hidden sm:contents"><DueLabel date={r.issue.dueDate} done={r.issue.status === 'done'} /></span>}
-                    <AssigneePicker compact value={r.assignee} disabled={!canEdit} onChange={(assigneeId) => void act(r.issue._id, { assigneeId })} />
+                    <AssigneePicker compact projectId={r.issue.projectId} folderId={r.issue.folderId} value={r.assignee} disabled={!canEdit} onChange={(assigneeId) => void act(r.issue._id, { assigneeId })} />
                   </div>
                 );
               })}

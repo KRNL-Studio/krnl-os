@@ -501,7 +501,7 @@ function PersonRow({ p }: { p: Person }) {
           {p.name}
           {p.id === w.me._id && <span className="font-normal text-muted-foreground"> (you)</span>}
         </p>
-        <p className={cn('truncate text-xs', p.live ? 'text-emerald-600 dark:text-emerald-400' : 'text-muted-foreground')}>
+        <p className={cn('truncate text-xs', p.live ? 'text-emerald-700 dark:text-emerald-400' : 'text-muted-foreground')}>
           <span className="sr-only">{p.live ? 'Online. ' : 'Not online. '}</span>
           {status}
         </p>

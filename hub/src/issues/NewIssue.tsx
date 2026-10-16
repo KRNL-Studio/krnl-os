@@ -104,7 +104,7 @@ export function NewIssueDialog({
             <div className="flex flex-wrap items-center gap-1 rounded-md border p-1">
               <StatusPicker value={status} onChange={setStatus} />
               <PriorityPicker value={priority} onChange={setPriority} />
-              <AssigneePicker value={who ? { _id: who.id, name: who.name, kind: who.kind, avatarUrl: who.avatarUrl } : undefined} onChange={setAssignee} />
+              <AssigneePicker projectId={projectId} folderId={folderId ?? undefined} value={who ? { _id: who.id, name: who.name, kind: who.kind, avatarUrl: who.avatarUrl } : undefined} onChange={setAssignee} />
               <label className="inline-flex h-7 items-center gap-1.5 rounded-md px-1.5 text-base hover:bg-muted">
                 <span className="text-muted-foreground">Due</span>
                 <input type="date" value={due} onChange={(e) => setDue(e.target.value)} className="bg-transparent text-base outline-none" aria-label="Due date" />

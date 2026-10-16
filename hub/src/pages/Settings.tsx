@@ -2,7 +2,7 @@ import { useLayoutEffect, useRef, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { NavLink, useParams } from 'react-router';
 import { formatDistanceToNowStrict } from 'date-fns';
-import { Plus } from 'lucide-react';
+import { Monitor, Moon, Plus, Sun } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
@@ -12,6 +12,7 @@ import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Badge } from '@/components/ui/badge';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { RadioGroup, RadioGroupItem } from '@/components/ui/radio-group';
 import { NativeSelect } from '@/components/NativeSelect';
 import { PageHeader } from '@/shell/PageHeader';
 import { Avatar } from '@/shell/Avatar';
@@ -20,6 +21,7 @@ import { PermsEditor } from '@/shell/PermsEditor';
 import { FEATURE_LABELS, LEVEL_LABELS, PRESETS, presetOf, type Perms } from '@/shell/access';
 import { isAdmin, useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
+import { useTheme } from '@/lib/theme';
 import { cn } from '@/lib/utils';
 
 const TABS = [
@@ -61,7 +63,7 @@ export function Settings() {
               to={t.key === 'general' ? base : `${base}/${t.key}`}
               end
               className={({ isActive }) =>
-                cn('shrink-0 rounded-md px-3 py-1.5 text-base whitespace-nowrap hover:bg-muted', (isActive || (t.key === 'general' && tab === 'general')) && 'bg-muted font-medium')
+                cn('inline-flex shrink-0 items-center rounded-md px-3 py-1.5 text-base whitespace-nowrap hover:bg-muted', (isActive || (t.key === 'general' && tab === 'general')) && 'bg-muted font-medium')
               }
             >
               {t.label}
@@ -112,6 +114,7 @@ function General() {
           <Button type="submit" variant="outline" disabled={!myName.trim() || myName === w.me.name}>Save</Button>
         </form>
       </Section>
+      <Appearance />
       {isAdmin(w) && (
         <Section title="Workspace name">
           <form className="flex max-w-md gap-2" onSubmit={(e) => { e.preventDefault(); void save(() => update({ workspaceId: w.workspace._id, name })); }}>
@@ -122,6 +125,29 @@ function General() {
         </Section>
       )}
     </>
+  );
+}
+
+const THEMES = [
+  { key: 'system', label: 'Same as this device', icon: Monitor },
+  { key: 'light', label: 'Light', icon: Sun },
+  { key: 'dark', label: 'Dark', icon: Moon },
+] as const;
+
+function Appearance() {
+  const { theme, setTheme } = useTheme();
+  return (
+    <Section title="Appearance" desc="Kept on this device, so each of your devices can differ.">
+      <RadioGroup value={theme ?? 'system'} onValueChange={(next) => setTheme(String(next))} aria-label="Appearance" className="grid max-w-md gap-1">
+        {THEMES.map(({ key, label, icon: Icon }) => (
+          <label key={key} className="flex min-h-10 cursor-pointer items-center gap-3 rounded-lg px-2 hover:bg-muted/60">
+            <RadioGroupItem value={key} aria-label={label} />
+            <Icon className="size-4 text-muted-foreground" aria-hidden />
+            <span>{label}</span>
+          </label>
+        ))}
+      </RadioGroup>
+    </Section>
   );
 }
 
@@ -252,6 +278,12 @@ function AccessDialog({ row, onClose }: { row: Row; onClose: () => void }) {
               </Button>
             </div>
           </div>
+          {role === 'guest' && grantFor('workspace') && (
+            <p role="note" className="rounded-md bg-warning-bg px-3 py-2 text-base text-warning-fg">
+              This guest still has access to the whole workspace, so they see every project as a member would. Pick
+              Whole workspace below and remove it to keep them to their projects.
+            </p>
+          )}
           {elevated ? (
             <p className="rounded-md bg-muted px-3 py-2 text-base text-muted-foreground">Owners and admins can do everything, in every room.</p>
           ) : (

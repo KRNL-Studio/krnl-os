@@ -106,4 +106,4 @@ export type KnowledgeHit = {
   projectId?: Id<'projects'>;
   folderId?: Id<'folders'>;
 };
-export type KnowledgePage<T> = { page: T[]; isDone: boolean; continueCursor: string };
+export type KnowledgePage<T> = { page: T[]; isDone: boolean; continueCursor: string; truncated?: boolean };

@@ -276,7 +276,7 @@ export async function references(
             .query('docMedia')
             .withIndex('by_storageId', (q) => q.eq('storageId', storageId))
             .unique());
-        if (!attachment || attachment.docId !== pageId) fail('bad_request', 'Attach files to this row page first');
+        if (!attachment || attachment.removedAt || attachment.docId !== pageId) fail('bad_request', 'Attach files to this row page first');
       }
   }
 }
@@ -1016,7 +1016,7 @@ export const refreshTimeFormulas = internalMutation({
   handler: async (ctx, a) => {
     const database = await ctx.db.get('databases', a.databaseId);
     if (!database || database.timeRefreshAt !== a.at) return null;
-    if (database.archived || !readsClock(database)) {
+    if (database.archived || !(await readsClock(ctx, database))) {
       await ctx.db.patch('databases', database._id, { timeRefreshAt: undefined });
       return null;
     }

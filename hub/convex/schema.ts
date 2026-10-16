@@ -632,6 +632,8 @@ export default defineSchema({
     name: v.string(),
     contentType: v.string(),
     size: v.number(),
+    // Taken off the page, but an older revision still shows it, so it stays readable (detachFile).
+    removedAt: v.optional(v.number()),
   })
     .index('by_docId', ['docId'])
     .index('by_storageId', ['storageId'])

@@ -31,7 +31,7 @@ export function SidebarFolders({ projectId, root }: { projectId: Id<'projects'>;
       ))}
       {canOrganise && (
         <SidebarMenuSubItem>
-          <SidebarMenuSubButton render={<button type="button" onClick={() => setAdding(true)} />} className="w-full text-sidebar-foreground/60">
+          <SidebarMenuSubButton render={<button type="button" onClick={() => setAdding(true)} />} className="w-full text-sidebar-foreground/80">
             <FolderPlus aria-hidden />
             <span>New folder</span>
           </SidebarMenuSubButton>

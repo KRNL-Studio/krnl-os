@@ -1,5 +1,6 @@
 import { ConvexError, v, type Infer } from 'convex/values';
 import { action, internalMutation, internalQuery, mutation, query } from './_generated/server';
+import { takeVisible } from './lib/scan';
 import type { ActionCtx, MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { internal } from './_generated/api';
@@ -717,10 +718,11 @@ export async function detailsFor(ctx: Ctx, me: Doc<'members'>, args: { docId: Id
     .query('docLinks')
     .withIndex('by_toId', (q) => q.eq('toId', doc._id))
     .take(MAX_RELATIONS + 1);
-  const media = await ctx.db
-    .query('docMedia')
-    .withIndex('by_docId', (q) => q.eq('docId', doc._id))
-    .take(MAX_LINKS + 1);
+  const { rows: media } = await takeVisible(
+    ctx.db.query('docMedia').withIndex('by_docId', (q) => q.eq('docId', doc._id)),
+    MAX_LINKS + 1,
+    (m) => !m.removedAt,
+  );
   const childrenComplete = children.length <= MAX_RELATIONS;
   const outgoingComplete = forward.length <= MAX_RELATIONS;
   const backlinksComplete = backward.length <= MAX_RELATIONS;

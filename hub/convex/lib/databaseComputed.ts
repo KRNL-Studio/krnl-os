@@ -361,16 +361,50 @@ export async function validateComputed(ctx: Ctx, me: Doc<'members'>, database: D
 
 /** How often stored values of formulas that read now() are computed again, so filters and sorts follow the clock. */
 export const TIME_REFRESH_MS = 15 * 60_000;
-/** Whether a stored value can go stale with time alone: a formula in the database calls now(). */
-export function readsClock(database: Doc<'databases'>) {
-  return (
-    !!database.storedComputed?.length &&
-    database.properties.some((p) => p.type === 'formula' && /\bnow\s*\(/.test(p.settings?.formula?.expression ?? ''))
-  );
+/**
+ * Whether a stored value can go stale with time alone: a formula in the database calls now(), or a stored
+ * rollup or formula reads one through a relation (a few hops at most).
+ */
+export async function readsClock(ctx: QueryCtx | MutationCtx, database: Doc<'databases'>) {
+  const seen = new Set<string>();
+  // Walks inputs as assertComputedVisible does, without the access checks: this runs as the system.
+  async function visit(db: Doc<'databases'>, property: Property): Promise<boolean> {
+    const key = `${db._id}:${property.id}`;
+    if (seen.has(key) || seen.size > 50) return false;
+    seen.add(key);
+    async function related(relationId: string, propertyRef?: string) {
+      const relation = db.properties.find((p) => p.id === relationId);
+      const id = ctx.db.normalizeId('databases', relation?.settings?.relation?.databaseId ?? '');
+      const target = id && (await ctx.db.get('databases', id));
+      if (!target || target.archived || target.workspaceId !== db.workspaceId) return false;
+      const input = target.properties.find((p) => p.id === propertyRef || p.name === propertyRef);
+      return !!input && computed(input.type) && (await visit(target, input));
+    }
+    if (property.type === 'rollup') return related(property.settings!.rollup!.relationId, property.settings!.rollup!.propertyId);
+    if (property.type !== 'formula') return false;
+    const config = property.settings!.formula!;
+    if (/\bnow\s*\(/.test(config.expression)) return true;
+    const deps = formulaDependencies(parseFormula(config.expression));
+    for (const name of deps.properties) {
+      const input = db.properties.find((p) => p.name === name || p.id === config.bindings?.[name]);
+      if (input && computed(input.type) && (await visit(db, input))) return true;
+    }
+    for (const dep of deps.related) {
+      const relation = db.properties.find((p) => p.name === dep.relation || p.id === config.bindings?.[dep.relation]);
+      if (relation && (await related(relation.id, config.relatedBindings?.[`${dep.relation}:${dep.property}`] ?? dep.property)))
+        return true;
+    }
+    return false;
+  }
+  for (const id of database.storedComputed ?? []) {
+    const property = database.properties.find((p) => p.id === id);
+    if (property && (await visit(database, property))) return true;
+  }
+  return false;
 }
 /** Starts the refresh rounds for a database whose stored values read the clock, unless a round is already due. */
 export async function scheduleTimeRefresh(ctx: MutationCtx, database: Doc<'databases'>) {
-  if (!readsClock(database)) return;
+  if (!(await readsClock(ctx, database))) return;
   // A round that is more than one period overdue has stopped, so a new one starts.
   if (database.timeRefreshAt && database.timeRefreshAt > Date.now() - TIME_REFRESH_MS) return;
   const at = Date.now() + TIME_REFRESH_MS;

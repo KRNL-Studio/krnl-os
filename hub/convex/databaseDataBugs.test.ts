@@ -145,6 +145,55 @@ test('a filter on a formula that uses now() follows the clock', async () => {
   expect((await view({ filters })).total).toBe(1);
 });
 
+test('a rollup of a now() formula in another database follows the clock too', async () => {
+  const { t, owner, workspaceId, databaseId: tasks } = await fixture(
+    [
+      { id: 'title', name: 'Name', type: 'title' },
+      { id: 'due', name: 'Due', type: 'date' },
+      {
+        id: 'overdue',
+        name: 'Overdue',
+        type: 'formula',
+        settings: { formula: { expression: 'dateBetween(now(), prop("Due"), "hours") > 0', resultType: 'checkbox' } },
+      },
+    ],
+    'Tasks',
+  );
+  const start = Date.now();
+  const { ids } = await owner.mutation(api.databases.rowsAdd, {
+    databaseId: tasks,
+    rows: [{ title: 'Call back', due: { start: new Date(start + 60 * 60_000).toISOString() } }],
+  });
+  const projects = await owner.mutation(api.databases.create, {
+    workspaceId,
+    name: 'Projects',
+    properties: [
+      { id: 'title', name: 'Name', type: 'title' },
+      { id: 'tasks', name: 'Tasks', type: 'relation', settings: { relation: { databaseId: tasks, twoWay: false } } },
+      {
+        id: 'late',
+        name: 'Late',
+        type: 'rollup',
+        settings: { rollup: { relationId: 'tasks', propertyId: 'overdue', operation: 'percent_checked' } },
+      },
+    ],
+  });
+  await owner.mutation(api.databases.rowsAdd, { databaseId: projects, rows: [{ title: 'Launch', tasks: ids }] });
+  const filters = { propertyId: 'late', op: 'gt', value: 0 };
+  await owner.mutation(api.databases.saveView, { databaseId: projects, name: 'Late', type: 'table', config: { filters } });
+  const late = async () => (await owner.query(api.databases.view, { databaseId: projects, request: { filters } })).total;
+  expect(await late()).toBe(0);
+
+  vi.spyOn(Date, 'now').mockReturnValue(start + 2 * 60 * 60_000);
+  const jobs = await t.run((ctx) => ctx.db.system.query('_scheduled_functions').collect());
+  const refresh = jobs.filter(
+    (job) => job.name.includes('refreshTimeFormulas') && job.state.kind === 'pending' && job.args[0].databaseId === projects,
+  );
+  expect(refresh).toHaveLength(1);
+  await t.mutation(internal.databases.refreshTimeFormulas, refresh[0].args[0] as { databaseId: Id<'databases'>; at: number });
+  expect(await late()).toBe(1);
+});
+
 test('select, status and person columns sort by label, not by id, across pages', async () => {
   const { t, owner, workspaceId, databaseId, titles } = await fixture([
     { id: 'title', name: 'Name', type: 'title' },

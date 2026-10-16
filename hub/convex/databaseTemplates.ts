@@ -1,5 +1,6 @@
 import { v } from 'convex/values';
 import { mutation, query, type MutationCtx, type QueryCtx } from './_generated/server';
+import { takeVisible } from './lib/scan';
 import type { Doc, Id } from './_generated/dataModel';
 import { databaseFor, ensurePageFor, references } from './databases';
 import { fail, requireMember } from './lib/access';
@@ -97,11 +98,12 @@ export async function templateFor(ctx: Ctx, me: Doc<'members'>, database: Doc<'d
 async function copyBody(ctx: MutationCtx, me: Doc<'members'>, source: Id<'docs'>, target: Id<'docs'>) {
   let content = JSON.stringify((await liveDocument(ctx, source)).doc.toJSON());
   const copied = new Map<string, string>();
-  const files = await ctx.db
-    .query('docMedia')
-    .withIndex('by_docId', (q) => q.eq('docId', source))
-    .take(501);
-  if (files.length > 500) fail('bad_request', 'Too many template attachments');
+  const { rows: files, truncated } = await takeVisible(
+    ctx.db.query('docMedia').withIndex('by_docId', (q) => q.eq('docId', source)),
+    500,
+    (f) => !f.removedAt,
+  );
+  if (truncated) fail('bad_request', 'Too many template attachments');
   for (const file of files) {
     const storageId = (await copyStoredFile(file.storageId, { workspaceId: me.workspaceId, owner: me._id })) as Id<'_storage'>;
     await ctx.db.insert('docMedia', {
