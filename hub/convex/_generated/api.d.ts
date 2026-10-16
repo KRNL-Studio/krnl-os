@@ -55,6 +55,7 @@ import type * as lib_mentions from "../lib/mentions.js";
 import type * as lib_notify from "../lib/notify.js";
 import type * as lib_revisions from "../lib/revisions.js";
 import type * as lib_runPolicy from "../lib/runPolicy.js";
+import type * as lib_scan from "../lib/scan.js";
 import type * as lib_sessions from "../lib/sessions.js";
 import type * as lib_threads from "../lib/threads.js";
 import type * as linkPreview from "../linkPreview.js";
@@ -126,6 +127,7 @@ declare const fullApi: ApiFromModules<{
   "lib/notify": typeof lib_notify;
   "lib/revisions": typeof lib_revisions;
   "lib/runPolicy": typeof lib_runPolicy;
+  "lib/scan": typeof lib_scan;
   "lib/sessions": typeof lib_sessions;
   "lib/threads": typeof lib_threads;
   linkPreview: typeof linkPreview;

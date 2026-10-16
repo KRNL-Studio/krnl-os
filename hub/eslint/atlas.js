@@ -1,0 +1,73 @@
+// Atlas's own lint rules: each one stops a mistake that has shipped more than once.
+// The rule table in AGENTS.md says which mistake each rule is for.
+
+/** `x`, `await x` and `(x)` all mean the same value here. */
+const unwrap = (n) => (n?.type === 'AwaitExpression' ? unwrap(n.argument) : n?.type === 'ChainExpression' ? unwrap(n.expression) : n);
+
+/** 'take' or 'paginate' when `n` is a database read with a limit, such as `ctx.db.query(…).take(50)`. */
+function limitOf(n) {
+  const call = unwrap(n);
+  if (call?.type !== 'CallExpression' || call.callee.type !== 'MemberExpression') return null;
+  const name = call.callee.property.name;
+  return name === 'take' || name === 'paginate' ? name : null;
+}
+
+/** The rows of a limited read, as used: `rows` for take, `result.page` for paginate. */
+function rowsOf(ref, kind) {
+  if (kind === 'take') return ref;
+  const p = ref.parent;
+  return p?.type === 'MemberExpression' && p.object === ref && p.property.name === 'page' ? p : null;
+}
+
+/** `for (const r of rows) { if (…) continue; … }`: rows are dropped one by one after the limit. */
+function skipsRows(loop) {
+  const body = loop.body.type === 'BlockStatement' ? loop.body.body : [loop.body];
+  const isContinue = (s) => s?.type === 'ContinueStatement' || (s?.type === 'BlockStatement' && s.body.length === 1 && s.body[0].type === 'ContinueStatement');
+  return body.some((s) => s.type === 'IfStatement' && isContinue(s.consequent));
+}
+
+const filterAfterLimit = {
+  meta: {
+    type: 'problem',
+    docs: { description: 'Rows filtered after a limited read: refused rows use up the limit and wanted rows go missing.' },
+    messages: {
+      found:
+        'These rows were limited by .{{kind}}() and are filtered afterwards, so refused rows use up the limit and visible ones go missing (SEC-13, ISSUE-5, AG-11). ' +
+        'Use takeVisible() from convex/lib/scan.ts, or narrow with an index or q.filter() before the limit.',
+    },
+    schema: [],
+  },
+  create(context) {
+    const report = (node, kind) => context.report({ node, messageId: 'found', data: { kind } });
+    /** Called on the rows of a limited read: flags `.filter(…)` on them and loops that skip some. */
+    const check = (rows, kind) => {
+      const p = rows.parent;
+      if (p?.type === 'MemberExpression' && p.object === rows && p.property.name === 'filter') report(p.property, kind);
+      if (p?.type === 'ForOfStatement' && p.right === rows && skipsRows(p)) report(rows, kind);
+    };
+    return {
+      // (await ctx.db.query(…).take(n)).filter(…)
+      MemberExpression(node) {
+        const kind = limitOf(node.object);
+        if (kind === 'take' && node.property.name === 'filter') report(node.property, kind);
+        if (kind === 'paginate' && node.property.name === 'page') check(node, kind);
+      },
+      // const rows = await ctx.db.query(…).take(n); … rows.filter(…)
+      'Program:exit'() {
+        for (const scope of context.sourceCode.scopeManager.scopes) {
+          for (const variable of scope.variables) {
+            const kind = variable.references.map((r) => r.writeExpr && limitOf(r.writeExpr)).find(Boolean);
+            if (!kind) continue;
+            for (const ref of variable.references) {
+              if (!ref.isRead()) continue;
+              const rows = rowsOf(ref.identifier, kind);
+              if (rows) check(rows, kind);
+            }
+          }
+        }
+      },
+    };
+  },
+};
+
+export default { rules: { 'filter-after-limit': filterAfterLimit } };
