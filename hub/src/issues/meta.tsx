@@ -60,3 +60,7 @@ export function DueLabel({ date, done }: { date: string; done?: boolean }) {
   const label = date === t ? 'Today' : date === tomorrow ? 'Tomorrow' : d.toLocaleDateString(undefined, { weekday: 'short', day: 'numeric', month: 'short' });
   return <span className={cn('text-xs', overdue ? 'font-medium text-red-600 dark:text-red-400' : 'text-muted-foreground')}>{overdue ? `Overdue · ${label}` : label}</span>;
 }
+
+/** The server refuses longer labels, or more of them (convex/issues.ts). */
+export const LABEL_MAX = 30;
+export const LABELS_MAX = 10;

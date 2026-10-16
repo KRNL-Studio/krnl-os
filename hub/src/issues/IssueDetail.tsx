@@ -3,7 +3,7 @@ import { useMutation, usePaginatedQuery, useQuery } from 'convex/react';
 import { useUpdateIssue } from './optimistic';
 import { Link, useNavigate, useParams } from 'react-router';
 import { format, formatDistanceToNowStrict } from 'date-fns';
-import { Bot, Pencil, SlidersHorizontal, Trash2, X } from 'lucide-react';
+import { Bot, History, Pencil, SlidersHorizontal, Trash2, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
@@ -26,6 +26,8 @@ import { useRunAvailability } from '@/agents/useRunAvailability';
 import { atLeast } from '@/shell/workspace';
 import { FolderPicker } from '@/folders/FolderUI';
 import { useFileItem, useFolders } from '@/folders/model';
+import { DescriptionHistory } from './DescriptionHistory';
+import { LABEL_MAX, LABELS_MAX } from './meta';
 
 /** Keyed by issue, so one issue's drafts and editor state never carry over to another. */
 export function IssueDetail() {
@@ -48,6 +50,9 @@ function IssueDetailView() {
   const [title, setTitle] = useState('');
   const [editingDesc, setEditingDesc] = useState(false);
   const [desc, setDesc] = useState('');
+  // The description revision the editor started from, so a save over someone else's newer text is refused.
+  const [descFrom, setDescFrom] = useState(0);
+  const [history, setHistory] = useState(false);
   const [label, setLabel] = useState('');
   const [running, setRunning] = useState(false);
   const [propertiesOpen, setPropertiesOpen] = useState(false);
@@ -80,6 +85,20 @@ function IssueDetailView() {
   const { issue, canEdit, canComment } = data;
   const set = (patch: Omit<Parameters<typeof update>[0], 'issueId'>) => update({ issueId: issue._id, ...patch }).catch((e) => toast.error(errorText(e)));
   const canDelete = issue.creatorId === w.me._id || isAdmin(w);
+  const editDescription = (text: string) => {
+    setDesc(text);
+    setDescFrom(issue.descriptionRevision ?? 0);
+    setEditingDesc(true);
+  };
+  const saveDescription = async () => {
+    try {
+      await update({ issueId: issue._id, description: desc, descriptionRevision: descFrom });
+      setEditingDesc(false);
+    } catch (e) {
+      // The text stays in the editor, so nothing typed is lost when someone else saved first.
+      toast.error(errorText(e));
+    }
+  };
 
   const properties = (<>
           <dl className="grid grid-cols-[88px_1fr] items-center gap-y-2 text-base">
@@ -118,7 +137,10 @@ function IssueDetailView() {
                   )}
                 </Badge>
               ))}
-              {canEdit && (
+              {canEdit && issue.labels.length >= LABELS_MAX && (
+                <span className="text-xs text-muted-foreground">{LABELS_MAX} labels at most</span>
+              )}
+              {canEdit && issue.labels.length < LABELS_MAX && (
                 <form
                   onSubmit={(e) => {
                     e.preventDefault();
@@ -126,7 +148,7 @@ function IssueDetailView() {
                     setLabel('');
                   }}
                 >
-                  <Input value={label} onChange={(e) => setLabel(e.target.value)} placeholder="Add label" aria-label="Add label" className="h-7 w-28 text-xs" />
+                  <Input value={label} onChange={(e) => setLabel(e.target.value)} maxLength={LABEL_MAX} placeholder="Add label" aria-label={`Add label, up to ${LABEL_MAX} characters`} className="h-7 w-28 text-xs" />
                 </form>
               )}
             </dd>
@@ -190,20 +212,27 @@ function IssueDetailView() {
                   <Textarea value={desc} onChange={(e) => setDesc(e.target.value)} rows={10} autoFocus aria-label="Description (Markdown)" />
                   <div className="flex justify-end gap-2">
                     <Button variant="ghost" size="sm" className="touch-face" onClick={() => setEditingDesc(false)}>Cancel</Button>
-                    <Button size="sm" className="touch-face" onClick={() => { void set({ description: desc }); setEditingDesc(false); }}>Save</Button>
+                    <Button size="sm" className="touch-face" onClick={() => void saveDescription()}>Save</Button>
                   </div>
                 </div>
               ) : issue.description ? (
                 <div className="group relative">
                   <Markdown body={issue.description} className="text-md" />
-                  {canEdit && (
-                    <Button variant="ghost" size="xs" className="mt-2" onClick={() => { setDesc(issue.description ?? ''); setEditingDesc(true); }}>
-                      <Pencil /> Edit description
-                    </Button>
-                  )}
+                  <div className="mt-2 flex flex-wrap gap-1">
+                    {canEdit && (
+                      <Button variant="ghost" size="xs" onClick={() => editDescription(issue.description ?? '')}>
+                        <Pencil /> Edit description
+                      </Button>
+                    )}
+                    {(issue.descriptionRevision ?? 0) > 0 && (
+                      <Button variant="ghost" size="xs" aria-haspopup="dialog" onClick={() => setHistory(true)}>
+                        <History /> Earlier versions
+                      </Button>
+                    )}
+                  </div>
                 </div>
               ) : canEdit ? (
-                <button type="button" onClick={() => { setDesc(''); setEditingDesc(true); }} className="text-base text-muted-foreground hover:text-foreground">
+                <button type="button" onClick={() => editDescription('')} className="text-base text-muted-foreground hover:text-foreground">
                   Add a description…
                 </button>
               ) : null}
@@ -280,6 +309,19 @@ function IssueDetailView() {
           onClose={() => setRunning(false)}
         />
       )}
+      <DescriptionHistory
+        issueId={issue._id}
+        open={history}
+        onOpenChange={setHistory}
+        onUse={
+          canEdit
+            ? (text) => {
+                setHistory(false);
+                editDescription(text);
+              }
+            : undefined
+        }
+      />
     </div>
   );
 }

@@ -2,6 +2,7 @@ import { v } from 'convex/values';
 import { mutation } from './_generated/server';
 import { fail, isAdmin, requireMember, permsFor } from './lib/access';
 import { pickColor, projectKey } from './lib/colors';
+import { assertKeyFree, freeKey, KEY_MAX, workspaceProjects } from './lib/projectKeys';
 
 export const create = mutation({
   args: { workspaceId: v.id('workspaces'), name: v.string(), color: v.optional(v.string()) },
@@ -19,7 +20,7 @@ export const create = mutation({
     const projectId = await ctx.db.insert('projects', {
       workspaceId,
       name: clean,
-      key: projectKey(clean),
+      key: freeKey(await workspaceProjects(ctx, workspaceId), projectKey(clean)),
       color: color ?? pickColor(clean),
       status: 'active',
       nextIssueNumber: 1,
@@ -52,10 +53,15 @@ export const update = mutation({
       if (!out.name) fail('bad_request', 'Name cannot be empty');
     }
     if (patch.key !== undefined) {
-      out.key = patch.key.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 5);
+      out.key = patch.key.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, KEY_MAX);
       if (!out.key) fail('bad_request', 'Key needs a letter or digit');
+      // Issue keys like ATL-12 must name one issue, so no two projects in a workspace share a key.
+      assertKeyFree(await workspaceProjects(ctx, project.workspaceId), out.key, projectId);
     }
-    if (patch.color !== undefined) out.color = patch.color;
+    if (patch.color !== undefined) {
+      if (!/^#[0-9a-f]{6}$/i.test(patch.color)) fail('bad_request', 'A colour is a hex value like #4f46e5');
+      out.color = patch.color;
+    }
     if (patch.description !== undefined) out.description = patch.description.slice(0, 2000);
     if (patch.status !== undefined) out.status = patch.status;
     await ctx.db.patch('projects', projectId, out);

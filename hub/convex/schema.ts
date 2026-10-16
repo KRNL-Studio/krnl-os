@@ -353,6 +353,8 @@ export default defineSchema({
     number: v.number(),
     title: v.string(),
     description: v.optional(v.string()), // markdown
+    descriptionRevision: v.optional(v.number()), // counts description edits, so a stale save is refused
+    descriptionBy: v.optional(v.id('members')), // who wrote the current description; the creator when unset
     status: issueStatus,
     priority: v.number(), // 0 none, 1 urgent, 2 high, 3 medium, 4 low
     assigneeId: v.optional(v.id('members')),
@@ -371,6 +373,14 @@ export default defineSchema({
     .searchIndex('search_title', { searchField: 'title', filterFields: ['workspaceId'] }),
 
   // Comments and history on an issue, oldest first.
+  // Descriptions an issue had before, newest revision last, so an overwrite can be undone.
+  issueDescriptions: defineTable({
+    issueId: v.id('issues'),
+    revision: v.number(),
+    description: v.string(),
+    authorId: v.id('members'),
+  }).index('by_issueId_and_revision', ['issueId', 'revision']),
+
   issueActivity: defineTable({
     issueId: v.id('issues'),
     authorId: v.id('members'),
