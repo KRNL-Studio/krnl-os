@@ -32,10 +32,15 @@ const subscribe = (fn: () => void) => {
 };
 const snapshot = () => revision;
 
+// `?fail=inbox:list` makes that query fail until "Try again" (the error boundaries' tests).
+const failing = new Set(new URLSearchParams(window.location.search).getAll('fail'));
+
 export function useQuery(ref: Any, args?: Any): Any {
   useSyncExternalStore(subscribe, snapshot);
   if (args === 'skip') return undefined;
-  return answer(getFunctionName(ref), args ?? {});
+  const name = getFunctionName(ref);
+  if (failing.has(name)) throw new Error(`Preview: ${name} failed`);
+  return answer(name, args ?? {});
 }
 
 export function usePaginatedQuery(ref: Any, args: Any): Any {
@@ -56,6 +61,10 @@ export function useMutation(ref: Any): Any {
 const previewClient = {
   query: async (ref: Any, args: Any) => answer(getFunctionName(ref), args),
   prime: () => {},
+  retryFailed: () => {
+    failing.clear();
+    window.dispatchEvent(new Event('atlas-preview-update'));
+  },
   watchQuery: (ref: Any, args: Any) => ({
     localQueryResult: () => answer(getFunctionName(ref), args),
     onUpdate: () => () => {},

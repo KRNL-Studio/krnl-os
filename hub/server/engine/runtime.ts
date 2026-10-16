@@ -25,6 +25,7 @@ import { indexFields, tableByNumber, tableFor, type TableInfo } from './registry
 import { after, compare, orderBy, Params, tsQuery, tsvExpr, upTo, type Order, type Row } from './sql';
 import { validate } from './validate';
 import { storedFileOf, type StoredFile, type StoreName } from '../blobs';
+import { currentRequestId } from '../requestLog';
 import { compileDatabaseView } from './databaseQuery';
 import { compareKeys, groupLimit, rowKeys, type DatabaseRow, type Property, type ViewRequest, type ViewResult } from '../../shared/databases';
 
@@ -60,20 +61,37 @@ export type EngineConfig = {
   /** The Postgres schema holding `documents` (tests use one per test). */
   schema?: string;
   storage?: Storage;
-  /** Announce committed changes. Defaults to Realtime broadcast in the same transaction. */
+  /** Announce committed changes, after the mutation commits. Defaults to Realtime broadcast. */
   notify?: (tx: Tx, topic: string, tables: string[]) => Promise<void>;
 };
 
 let config: EngineConfig | null = null;
+/** The notify that reaches listeners. */
+let deliver: NonNullable<EngineConfig['notify']> = defaultNotify;
+/** Notices waiting for their transaction to commit, by transaction. */
+const queued = new WeakMap<object, [string, string[]][]>();
 export function configure(c: EngineConfig) {
-  config = c;
+  deliver = c.notify ?? defaultNotify;
+  // A mutation hands over its notices inside its transaction (mutate). They are only queued there
+  // and sent once it has committed (announce): a retried attempt sends nothing, the transaction
+  // writes nothing to Realtime, and a failed notice cannot undo a change already made.
+  config = {
+    ...c,
+    notify: async (tx, topic, tables) => {
+      let list = queued.get(tx);
+      if (!list) queued.set(tx, (list = []));
+      list.push([topic, tables]);
+    },
+  };
   installGlobal();
 }
 const cfg = () => {
   if (!config) throw new Error('Engine not configured');
   return config;
 };
-const D = () => `${cfg().schema ?? 'atlas'}.documents`;
+/** The Postgres schema the engine is configured with. */
+export const engineSchema = () => cfg().schema ?? 'atlas';
+const D = () => `${engineSchema()}.documents`;
 
 /* ---------------------------------------------------------------- contexts */
 
@@ -168,11 +186,12 @@ const VIA: Record<string, [string, string]> = {
 };
 const silent = (t: TableInfo) => t.component === 'rateLimiter' || t.key.startsWith('_');
 
+/** The scope of the document `id` names: its workspace, else its user. */
 async function viaScope(e: Exec, id: unknown): Promise<string | null> {
   if (typeof id !== 'string') return null;
   if (e.root.scopeCache.has(id)) return e.root.scopeCache.get(id)!;
-  const rows = (await dbOf(e).unsafe(`select doc->>'workspaceId' as w from ${D()} where id = $1`, [id])) as unknown as { w: string | null }[];
-  const scope = rows[0]?.w ? `ws:${rows[0].w}` : null;
+  const rows = (await dbOf(e).unsafe(`select doc->>'workspaceId' as w, doc->>'userId' as u from ${D()} where id = $1`, [id])) as unknown as { w: string | null; u: string | null }[];
+  const scope = rows[0]?.w ? `ws:${rows[0].w}` : rows[0]?.u ? `u:${rows[0].u}` : null;
   e.root.scopeCache.set(id, scope);
   return scope;
 }
@@ -218,7 +237,7 @@ async function noteRangeRead(e: Exec, t: TableInfo, eqs: Map<string, Value | und
     if (of.key === 'users') return addTo(e.root.reads, `u:${value}`, t.key);
     // Writes announce top-level fields only (noteWrite), so a nested one keeps the workspace.
     if (pinnable(value) && !field.includes('.')) return addTo(e.root.reads, `id:${value}`, t.key);
-    if (of.documentType?.value?.workspaceId) {
+    if (of.documentType?.value?.workspaceId || of.documentType?.value?.userId) {
       const scope = await viaScope(e, value);
       if (scope) return addTo(e.root.reads, scope, t.key);
     }
@@ -227,15 +246,20 @@ async function noteRangeRead(e: Exec, t: TableInfo, eqs: Map<string, Value | und
   for (const d of docs) await noteDocRead(e, t, d);
 }
 
+/** The topics a write wakes. The global topic, which everyone signed in may listen to, hears only
+ *  of documents with no workspace or user of their own: a write in a workspace is announced to that
+ *  workspace alone, so no one learns what changes in workspaces they are not in. (A read is noted
+ *  as global only when it found nothing and named no workspace, user or document in one.) */
 async function noteWrite(e: Exec, t: TableInfo, ...docs: (Record<string, any> | null)[]) {
   if (silent(t)) return;
-  addTo(e.writes, 'global', t.key);
   if (t.key === 'databases' && docs.length > 1 && ['properties', 'name', 'description', 'archived', 'projectId', 'folderId', 'storedComputed'].some((key) => JSON.stringify(docs[0]?.[key]) !== JSON.stringify(docs[1]?.[key]))) addTo(e.writes, `id:${docs[1]?._id}`, 'databaseSchema');
   for (const d of docs) {
     if (!d) continue;
     if (t.key === 'databases') addTo(e.writes, `id:${d._id}`, t.key);
     if (t.key === 'databaseRows') { addTo(e.writes, `id:${d.databaseId}`, `databaseRow:${d._id}`); addTo(e.writes, `id:${d._id}`, 'databaseRows'); }
-    for (const s of await scopesOf(e, t, d)) addTo(e.writes, s, t.key);
+    const scopes = await scopesOf(e, t, d);
+    for (const s of scopes) addTo(e.writes, s, t.key);
+    if (!scopes.length) addTo(e.writes, 'global', t.key);
     // Every row a read could be pinned to through this document (see pinnable).
     for (const [k, v] of Object.entries(d)) if (k !== '_id' && pinnable(v)) addTo(e.writes, `id:${v}`, t.key);
   }
@@ -357,6 +381,11 @@ export async function topicAccess(identity: Identity | null): Promise<TopicAcces
   return { userId, workspaces: new Set(memberships.map((m) => m.w)) };
 }
 
+/** Throws unless the engine's database answers a query (/api/health). */
+export async function databaseReachable(): Promise<void> {
+  await cfg().sql.unsafe('select 1');
+}
+
 /** The access of a live agent key (a device's key, as the agent kit sends it): the workspace
  *  it belongs to, while the key is not revoked. */
 export async function agentTopicAccess(token: string): Promise<TopicAccess> {
@@ -397,6 +426,19 @@ export async function writesOf(root: Root): Promise<{ topic: string; tables: str
 async function defaultNotify(tx: Tx, topic: string, tables: string[]) {
   // Private: only listeners whose pass covers the topic's home receive it.
   await tx.unsafe(`select atlas_private.announce_private($1::text::jsonb, $2)`, [JSON.stringify({ tables }), topic]);
+}
+
+/** Send the notices a mutation queued in its transaction (see configure), now that it has
+ *  committed. A notice that fails is logged: the change itself has already been made. */
+async function announce(tx: Tx | null) {
+  const notices = tx && queued.get(tx);
+  if (!notices) return;
+  queued.delete(tx);
+  try {
+    for (const [topic, tables] of notices) await deliver(cfg().sql, topic, tables);
+  } catch (err) {
+    console.error('[engine] change notices failed after commit', err);
+  }
 }
 
 /** Scoped batch lookup after the app has checked the database ACL and validated keys. */
@@ -478,7 +520,6 @@ export async function insertDocuments(table: string, documents: Record<string, a
   }
   mark('write');
   if (t.key === 'databaseChanges' && documents.length) {
-    addTo(e.writes, 'global', t.key);
     const seen = new Set<string>();
     for (const document of documents) {
       addTo(e.writes, `ws:${document.workspaceId}`, t.key);
@@ -941,6 +982,8 @@ export function restoreError(thrown: unknown): unknown {
 
 const SERIALIZATION = new Set(['40001', '40P01']);
 const MAX_ATTEMPTS = 16;
+/** Mutations retried after a serialization conflict, by component ('app' for Atlas's own). */
+export const conflicts = new Map<string, number>();
 const isConflict = (err: unknown) => {
   const code = (err as { code?: string } | null)?.code;
   return !!code && SERIALIZATION.has(code);
@@ -1067,12 +1110,16 @@ async function mutate(root: Root, component: string, handler: (ctx: any, args: a
       for (const [s, ts] of (replayed ?? []) as [string, string[]][]) for (const t of ts) addTo(root.writes, s, t);
       const done = e as Exec | null;
       if (done) {
+        await announce(done.tx);
+        // Evidence for docs/contention.md: how often mutations collide in production.
+        if (attempt >= 4) console.warn(`[engine] mutation in ${component || 'app'} committed after ${attempt} attempts`);
         for (const [s, ts] of done.writes) for (const t of ts) addTo(root.writes, s, t);
         for (const job of done.jobs) root.background.push(runJob(job));
       }
       return value;
     } catch (err) {
       if (isConflict(err) || isConflict(root.conflict)) {
+        conflicts.set(component || 'app', (conflicts.get(component || 'app') ?? 0) + 1);
         if (attempt < MAX_ATTEMPTS) {
           // Exponential backoff with full jitter, so writers to the same rows spread out.
           await new Promise((res) => setTimeout(res, Math.random() * Math.min(400, 10 * 2 ** attempt)));
@@ -1135,8 +1182,22 @@ async function schedule(e: Exec, a: any): Promise<string> {
   return id;
 }
 
+/** How long a running job's claim lasts without a heartbeat. A function runs for at most a
+ *  minute (vercel.json), so a job whose lease has run out was killed with its instance. */
+export const JOB_LEASE_MS = 2 * 60_000;
+const HEARTBEAT_MS = 30_000;
+/** A job interrupted this many times is not tried again. */
+const MAX_INTERRUPTIONS = 3;
+/** Finished jobs are kept this long, then purged by the sweep. */
+export const JOB_RETENTION_MS = 7 * 24 * 60 * 60_000;
+const FINISHED = `doc->'state'->>'kind' in ('success', 'failed', 'canceled')`;
+
 async function setJob(id: string, state: Record<string, unknown>) {
-  await cfg().sql.unsafe(`update ${D()} set doc = jsonb_set(doc, '{state}', $2::text::jsonb) where id = $1`, [id, JSON.stringify(state)]);
+  const done = ['success', 'failed', 'canceled'].includes(String(state.kind));
+  await cfg().sql.unsafe(
+    `update ${D()} set doc = jsonb_set(doc, '{state}', $2::text::jsonb)${done ? ` || jsonb_build_object('completedTime', $3::float8)` : ''} where id = $1`,
+    done ? [id, JSON.stringify(state), Date.now()] : [id, JSON.stringify(state)],
+  );
 }
 
 /** Run a scheduled job once it is due. Jobs run without a user, as in Convex. */
@@ -1149,11 +1210,19 @@ export async function runJob(id: string): Promise<void> {
     if (wait > 25_000) return; // left for the sweeper
     await new Promise((res) => setTimeout(res, wait));
   }
+  // The claim is a lease. While the job runs it is renewed; if the instance dies, the sweep finds
+  // the lease run out and settles the job (recoverJobs).
+  const lease = () => JSON.stringify({ kind: 'inProgress', leaseUntil: Date.now() + JOB_LEASE_MS });
   const claimed = (await cfg().sql.unsafe(
-    `update ${D()} set doc = jsonb_set(doc, '{state}', '{"kind":"inProgress"}') where id = $1 and doc->'state'->>'kind' = 'pending' returning id`,
-    [id],
+    `update ${D()} set doc = jsonb_set(doc, '{state}', $2::text::jsonb) where id = $1 and doc->'state'->>'kind' = 'pending' returning id`,
+    [id, lease()],
   )) as unknown as unknown[];
   if (!claimed.length) return;
+  const heartbeat = setInterval(() => {
+    cfg().sql.unsafe(`update ${D()} set doc = jsonb_set(doc, '{state}', $2::text::jsonb) where id = $1 and doc->'state'->>'kind' = 'inProgress'`, [id, lease()])
+      .catch((err) => console.error(`[jobs] heartbeat for ${job.name} failed`, err));
+  }, HEARTBEAT_MS);
+  heartbeat.unref?.();
   const root = newRoot(null);
   try {
     await runAny(root, { component: job.component ?? '', udfPath: job.name }, jsonToConvex(job.args[0]) as Record<string, any>);
@@ -1161,17 +1230,63 @@ export async function runJob(id: string): Promise<void> {
   } catch (err) {
     console.error(`Scheduled function ${job.name} failed`, err);
     await setJob(id, { kind: 'failed', error: String((err as Error)?.message ?? err).slice(0, 500) });
+  } finally {
+    clearInterval(heartbeat);
   }
   await Promise.allSettled(root.background);
 }
 
-/** Run every job that is due (for a periodic sweep). */
-export async function runDueJobs(limit = 20): Promise<number> {
+/** Settle jobs whose instance died mid-run (their lease ran out). A query or mutation rolled back
+ *  with the instance, so it is run again; an action may have done part of its work, so, as in
+ *  Convex, it is not repeated and is marked failed. Jobs claimed before leases existed have none:
+ *  they count as expired once they are a lease past their scheduled time. */
+export async function recoverJobs(limit = 50): Promise<number> {
+  const now = Date.now();
   const rows = (await cfg().sql.unsafe(
-    `select id from ${D()} where tbl = '_scheduled_functions' and doc->'state'->>'kind' = 'pending' and (doc->>'scheduledTime')::float8 <= $1 order by creation_time limit ${limit}`,
+    `select id, doc from ${D()} where tbl = '_scheduled_functions' and doc->'state'->>'kind' = 'inProgress'
+       and coalesce((doc->'state'->>'leaseUntil')::float8, (doc->>'scheduledTime')::float8 + $2) < $1 limit ${limit}`,
+    [now, JOB_LEASE_MS],
+  )) as unknown as { id: string; doc: any }[];
+  for (const { id, doc } of rows) {
+    const interrupted = (Number(doc.interrupted) || 0) + 1;
+    let retry = interrupted < MAX_INTERRUPTIONS;
+    if (retry) {
+      try {
+        retry = !(await resolve({ component: doc.component ?? '', udfPath: doc.name }, 'any')).func.isAction;
+      } catch {
+        retry = false;
+      }
+    }
+    const state = retry ? { kind: 'pending' } : { kind: 'failed', error: 'Interrupted: the job stopped before it finished.' };
+    console.warn(`[jobs] ${doc.name} was interrupted (${interrupted}); ${retry ? 'running it again' : 'marked failed'}`);
+    await cfg().sql.unsafe(
+      `update ${D()} set doc = jsonb_set(doc, '{state}', $2::text::jsonb) || jsonb_build_object('interrupted', $3::int${retry ? '' : `, 'completedTime', $4::float8`})
+         where id = $1 and doc->'state'->>'kind' = 'inProgress'`,
+      retry ? [id, JSON.stringify(state), interrupted] : [id, JSON.stringify(state), interrupted, now],
+    );
+  }
+  return rows.length;
+}
+
+/** Delete finished jobs older than the retention, a batch at a time. */
+export async function purgeJobs(limit = 500): Promise<number> {
+  const rows = await cfg().sql.unsafe(
+    `delete from ${D()} where id in (select id from ${D()} where tbl = '_scheduled_functions' and ${FINISHED}
+       and coalesce((doc->>'completedTime')::float8, (doc->>'scheduledTime')::float8) < $1 limit ${limit})`,
+    [Date.now() - JOB_RETENTION_MS],
+  );
+  return rows.count;
+}
+
+/** Run every job that is due (for a periodic sweep), after settling interrupted ones. */
+export async function runDueJobs(limit = 20): Promise<number> {
+  await recoverJobs().catch((err) => console.error('[jobs] recovering interrupted jobs failed', err));
+  const rows = (await cfg().sql.unsafe(
+    `select id from ${D()} where tbl = '_scheduled_functions' and doc->'state'->>'kind' = 'pending' and (doc->>'scheduledTime')::float8 <= $1 order by (doc->>'scheduledTime')::float8 limit ${limit}`,
     [Date.now()],
   )) as unknown as { id: string }[];
   await Promise.allSettled(rows.map((r) => runJob(r.id)));
+  await purgeJobs().catch((err) => console.error('[jobs] purging finished jobs failed', err));
   return rows.length;
 }
 
@@ -1332,7 +1447,7 @@ async function asyncSyscall(op: string, json: string): Promise<string> {
     case '1.0/getFunctionMetadata':
       return out({ name: 'unknown', componentPath: e.component });
     case '1.0/getRequestMetadata':
-      return out({ ip: null, userAgent: null, requestId: randomUUID(), scheduledFunctionId: null, authToken: null });
+      return out({ ip: null, userAgent: null, requestId: currentRequestId() ?? randomUUID(), scheduledFunctionId: null, authToken: null });
     case '1.0/getDeploymentMetadata':
       return out({ name: 'atlas', region: 'ap-south-1', class: 's16' });
     case '1.0/auditLog':
