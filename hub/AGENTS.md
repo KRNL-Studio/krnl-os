@@ -4,7 +4,7 @@ Atlas's server functions live in `convex/` and are written with Convex's functio
 (`query`, `mutation`, `action`, `ctx.db`, `v` validators). They do **not** run on Convex.
 `server/engine/` runs them on Postgres (Supabase, schema `atlas`), and `server/handler.ts`
 serves them at `/api` from one Vercel function (`api/handler.js`, bundled by
-`scripts/build-server.mjs`). Live updates go out on Supabase Realtime.
+`scripts/build-server.mjs`). Live updates go out on Supabase Realtime, on private channels.
 
 - Write functions as Convex documents them. `convex/_generated/ai/guidelines.md` still
   describes the API correctly: indexes rather than filters, validators on arguments and
@@ -12,11 +12,31 @@ serves them at `/api` from one Vercel function (`api/handler.js`, bundled by
 - Never run `npx convex` (`dev`, `deploy`, codegen): there is no Convex deployment. After
   adding, renaming or removing a file in `convex/`, run `npm run codegen` (it updates
   `convex/_generated/api.d.ts` and `server/modules.ts`; a test fails if they drift).
-- New tables and indexes go in `convex/schema.ts`; `npm run db:migrate` creates them
-  (needs `ATLAS_DATABASE_URL`), and `npm run deploy` runs it before deploying.
+- Every app table is stored as jsonb rows of one `documents` table, so new tables and
+  optional fields in `convex/schema.ts` need no migration. New indexes do: `npm run db:migrate`
+  creates them (needs `ATLAS_DATABASE_URL`), and `npm run deploy` runs it before deploying.
+  The engine's own SQL tables (file storage, upload sessions, quotas) and special indexes
+  are in `server/engine/sql.ts`.
+- Files: metadata is on `_storage` documents; the bytes go to Cloudflare R2 when the `R2_*`
+  variables are set and to Postgres otherwise (`server/files.ts`, `server/blobs.ts`).
+  Tests use Postgres, or the stand-in in `server/fake-r2.ts`.
 - Tests run the functions on the real engine against a real Postgres. Start one with
   `docker run -d --name atlas-test-pg -p 54329:5432 -e POSTGRES_PASSWORD=postgres postgres:17-alpine`,
-  then `npm test`.
+  then `npm test` (it uses that database unless `ATLAS_TEST_DATABASE_URL` names another;
+  `npx vitest run <file>` runs one file). The `*.performance.test.ts` files and the long
+  revision tests time out or miss their budgets on a busy machine; rerun them alone before
+  calling them broken.
 - The browser client is `src/backend/`: `convex/react`'s interface on `/api`, aliased in
   `vite.config.ts` (so libraries written for Convex keep working).
-- Operations (deploys, secrets, devices, recovery): `../docs/go-live.md`.
+  `npm run preview:design` runs the app on sample data (`preview/`), with no backend or sign-in.
+- The device kit (runner, MCP server, history import) is `public/agent/`; `docs/folders.md`
+  explains run access and sealed runs.
+- Operations (deploys, secrets, devices, recovery, R2): `../docs/go-live.md`.
+
+## House style
+
+- Copy and comments: plain British English, short sentences, no em dashes.
+- UI: shadcn/ui components and the existing tokens; no decorative shadows or coloured left
+  accent bars. Check new screens at phone width too (`src/mobile.css`).
+- Before a PR: `npm run lint` (it typechecks), `npm test` and `npm run build`. Don't run
+  `npm run format` over the repo; format only the files you touch.

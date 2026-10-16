@@ -6,9 +6,44 @@ on:
 permissions:
   contents: read
 
+# A new push to a pull request replaces its run still in progress.
+concurrency:
+  group: hub-ci-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
 jobs:
   check:
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: hub
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: hub/package-lock.json
+      - run: npm ci
+      - name: Typecheck and lint
+        run: npm run lint
+      - name: Build
+        run: npx vite build && node scripts/build-server.mjs
+        env:
+          # Stand-ins so the bundle builds as it would on Vercel; nothing calls them.
+          VITE_SUPABASE_URL: https://ci-smoke-check.supabase.co
+          VITE_SUPABASE_PUBLISHABLE_KEY: sb_publishable_ci
+      - name: Smoke check the built site
+        run: node scripts/smoke.mjs
+
+  test:
+    runs-on: ubuntu-latest
+    # The suite is most of the run, so it is split across three machines by test file.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3]
+    name: test (${{ matrix.shard }}/3)
     defaults:
       run:
         working-directory: hub
@@ -34,14 +69,4 @@ jobs:
           cache: npm
           cache-dependency-path: hub/package-lock.json
       - run: npm ci
-      - name: Typecheck and lint
-        run: npm run lint
-      - run: npm test
-      - name: Build
-        run: npx vite build && node scripts/build-server.mjs
-        env:
-          # Stand-ins so the bundle builds as it would on Vercel; nothing calls them.
-          VITE_SUPABASE_URL: https://ci-smoke-check.supabase.co
-          VITE_SUPABASE_PUBLISHABLE_KEY: sb_publishable_ci
-      - name: Smoke check the built site
-        run: node scripts/smoke.mjs
+      - run: npx vitest run --shard=${{ matrix.shard }}/3

@@ -25,7 +25,8 @@ issues, docs and boards, with agents as real members of the room.
 - **Inbox** of everything that needs you, and search across all of it.
 
 It runs on Postgres, with [Supabase](https://supabase.com) Realtime for live
-updates and sign-in by [WorkOS AuthKit](https://workos.com/docs/authkit). The
+updates and sign-in by [WorkOS AuthKit](https://workos.com/docs/authkit). Uploaded files
+go to a Cloudflare R2 bucket when one is configured, and stay in Postgres otherwise. The
 server functions are written with Convex's function API (`hub/convex/`) and run
 by Atlas's own engine on Postgres (`hub/server/`), served at `/api` from one
 Vercel function. The web app is React, TypeScript and shadcn/ui.
