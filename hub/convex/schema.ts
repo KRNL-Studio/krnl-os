@@ -387,10 +387,92 @@ export default defineSchema({
 
   issueActivity: defineTable({
     issueId: v.id('issues'),
-    authorId: v.id('members'),
+    // Who did it. A change GitHub made (docs/github.md) has no member, and says so in `github`.
+    authorId: v.optional(v.id('members')),
+    github: v.optional(v.object({ login: v.optional(v.string()), url: v.string() })),
     kind: v.union(v.literal('comment'), v.literal('change')),
     body: v.string(),
   }).index('by_issueId', ['issueId']),
+
+  /* GitHub (docs/github.md). An installation of the Atlas GitHub App belongs to one workspace;
+     each project picks repositories it can see. Nothing here is a GitHub token: those are
+     asked for when needed and never kept. */
+  githubInstallations: defineTable({
+    workspaceId: v.id('workspaces'),
+    installationId: v.number(),
+    account: v.string(), // the GitHub user or organisation it is installed on
+    accountType: v.string(), // 'User' or 'Organization'
+    addedBy: v.id('members'),
+    suspended: v.optional(v.boolean()),
+  })
+    .index('by_installationId', ['installationId'])
+    .index('by_workspaceId', ['workspaceId']),
+
+  // A repository connected to a project. One repository can be connected to several projects.
+  githubRepos: defineTable({
+    workspaceId: v.id('workspaces'),
+    projectId: v.id('projects'),
+    installationId: v.number(),
+    repoId: v.number(),
+    fullName: v.string(), // owner/name, kept current from webhooks
+    defaultBranch: v.string(),
+    private: v.boolean(),
+    automation: v.boolean(), // move linked issues when pull requests open and merge
+    addedBy: v.id('members'),
+  })
+    .index('by_repoId', ['repoId'])
+    .index('by_projectId', ['projectId'])
+    .index('by_installationId', ['installationId']),
+
+  // A pull request, commit or imported GitHub issue linked to an Atlas issue.
+  githubLinks: defineTable({
+    workspaceId: v.id('workspaces'),
+    projectId: v.id('projects'),
+    issueId: v.id('issues'),
+    repoId: v.number(),
+    repo: v.string(), // owner/name when linked
+    kind: v.union(v.literal('pull'), v.literal('commit'), v.literal('issue')),
+    number: v.optional(v.number()), // pull requests and issues
+    sha: v.optional(v.string()), // commits
+    title: v.string(),
+    url: v.string(),
+    author: v.optional(v.string()),
+    state: v.optional(v.union(v.literal('open'), v.literal('draft'), v.literal('closed'), v.literal('merged'))),
+    branch: v.optional(v.string()),
+    headSha: v.optional(v.string()),
+    checks: v.optional(v.union(v.literal('pending'), v.literal('success'), v.literal('failure'))),
+    mergedAt: v.optional(v.number()),
+    at: v.number(), // when it last changed on GitHub
+  })
+    .index('by_issueId', ['issueId'])
+    .index('by_repoId_and_kind_and_number', ['repoId', 'kind', 'number'])
+    .index('by_repoId_and_sha', ['repoId', 'sha'])
+    .index('by_projectId_and_repoId_and_mergedAt', ['projectId', 'repoId', 'mergedAt']),
+
+  // Webhook deliveries already handled, so a redelivery does nothing. Kept a week.
+  githubDeliveries: defineTable({ deliveryId: v.string(), at: v.number() })
+    .index('by_deliveryId', ['deliveryId'])
+    .index('by_at', ['at']),
+
+  // A project's changelog: one entry per published release of a connected repository.
+  changelogEntries: defineTable({
+    workspaceId: v.id('workspaces'),
+    projectId: v.id('projects'),
+    repoId: v.number(),
+    repo: v.string(),
+    releaseId: v.number(),
+    tag: v.string(),
+    name: v.string(),
+    notes: v.string(), // markdown, as written on GitHub
+    url: v.string(),
+    author: v.optional(v.string()),
+    prerelease: v.boolean(),
+    publishedAt: v.number(),
+    issueIds: v.array(v.id('issues')), // finished by pull requests merged since the release before
+  })
+    .index('by_projectId_and_publishedAt', ['projectId', 'publishedAt'])
+    .index('by_projectId_and_repoId_and_publishedAt', ['projectId', 'repoId', 'publishedAt'])
+    .index('by_releaseId', ['releaseId']),
 
   docs: defineTable({
     databaseRowId: v.optional(v.id('databaseRows')),

@@ -1,5 +1,6 @@
 import { useState } from 'react';
 import { useMutation } from 'convex/react';
+import { Link } from 'react-router';
 import { Check } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import type { Doc } from '../../convex/_generated/dataModel';
@@ -18,7 +19,7 @@ import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { errorText } from '@/lib/errors';
 import { cn } from '@/lib/utils';
-import { useWorkspace } from './workspace';
+import { isAdmin, useWorkspace } from './workspace';
 
 /** A project's name, issue key, description and colour. */
 export function ProjectSettingsDialog({
@@ -138,6 +139,17 @@ function SettingsForm({ project, onDone }: { project: Doc<'projects'>; onDone: (
             ))}
           </div>
         </fieldset>
+        {isAdmin(w) && (
+          <div className="space-y-1">
+            <p className="text-sm font-medium">GitHub</p>
+            <p className="text-xs text-muted-foreground">
+              Connect repositories so pull requests and releases show up on issues and in the changelog.{' '}
+              <Link to={`/w/${w.workspace._id}/p/${project._id}/changelog?github=manage`} onClick={onDone} className="font-medium text-primary hover:underline">
+                Manage GitHub
+              </Link>
+            </p>
+          </div>
+        )}
         {error && (
           <p role="alert" className="text-base text-destructive">
             {error}

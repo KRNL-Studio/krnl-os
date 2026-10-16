@@ -227,7 +227,7 @@ export const activity = query({
         const name = await cache.name(id);
         if (name) names[id] = name;
       }
-      page.push({ entry, author: await cache.person(entry.authorId), names });
+      page.push({ entry, author: entry.authorId ? await cache.person(entry.authorId) : undefined, names });
     }
     return { ...res, page };
   },
@@ -434,6 +434,38 @@ export async function updateIssue(ctx: MutationCtx, me: Doc<'members'>, issueId:
       title: `${key} ${updated.title}`,
       preview: `${me.name} marked it done`,
       issueId,
+    });
+  }
+}
+
+/** Where a change GitHub made came from: the person on GitHub, and the pull request. */
+export type GitHubCause = { login?: string; url: string; what: string };
+
+/**
+ * GitHub moves an issue (docs/github.md): a linked pull request opened or merged. Written on the
+ * activity as GitHub's, with no member. The caller decides the move is forward only.
+ */
+export async function moveFromGitHub(ctx: MutationCtx, issue: Doc<'issues'>, status: Status, cause: GitHubCause) {
+  if (issue.status === status) return;
+  await ctx.db.patch('issues', issue._id, {
+    status,
+    rank: await nextRank(ctx, issue.projectId, status),
+    completedAt: status === 'done' ? Date.now() : undefined,
+  });
+  await ctx.db.insert('issueActivity', {
+    issueId: issue._id,
+    github: { login: cause.login, url: cause.url },
+    kind: 'change',
+    body: `moved it from ${STATUS_LABEL[issue.status]} to ${STATUS_LABEL[status]}: ${cause.what}`,
+  });
+  if (status === 'done') {
+    const project = (await ctx.db.get('projects', issue.projectId))!;
+    await notify(ctx, issue.creatorId, {
+      workspaceId: issue.workspaceId,
+      kind: 'comment',
+      title: `${project.key}-${issue.number} ${issue.title}`,
+      preview: `Done on GitHub: ${cause.what}`,
+      issueId: issue._id,
     });
   }
 }

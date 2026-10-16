@@ -62,7 +62,7 @@ const tools = [
     assignee: { type: 'string' },
     open: { type: 'boolean' },
   }),
-  T('atlas_issue', 'Read one issue with its description and activity, by key (VAL-3) or id.', { id: { type: 'string' } }, ['id']),
+  T('atlas_issue', 'Read one issue with its description, activity, and linked GitHub pull requests and commits, by key (VAL-3) or id.', { id: { type: 'string' } }, ['id']),
   T('atlas_issue_add', 'File an issue, or several with `issues: [...]` (each inherits the call\'s fields). An assignee that is an agent gets the work handed to it.', {
     project: { type: 'string' },
     title: { type: 'string' },
@@ -91,7 +91,7 @@ const tools = [
     comment: { type: 'string' },
   }, ['id']),
   T('atlas_issue_comment', 'Comment on an issue.', { id: { type: 'string' }, text: { type: 'string' } }, ['id', 'text']),
-  T('atlas_projects', 'Every project you can see.', { include_archived: { type: 'boolean' } }),
+  T('atlas_projects', 'Every project you can see, with the GitHub repositories connected to it (where its code is).', { include_archived: { type: 'boolean' } }),
   T('atlas_project_add', 'Create a project.', { name: { type: 'string' } }, ['name']),
   T('atlas_members', 'Who is in the workspace: people and agents.'),
   T('atlas_folders', 'Folders you can see, as paths ("Marketing / Campaigns"), in one project or all.', { project: { type: 'string' } }),

@@ -18,6 +18,7 @@ import {
   Monitor,
   Moon,
   Plus,
+  ScrollText,
   Search,
   Settings as SettingsIcon,
   Sun,
@@ -340,6 +341,14 @@ function ProjectItem({
       tone: 'text-room-issues!',
       show: perms.issues !== 'none',
       to: `${root}/issues`,
+    },
+    {
+      key: 'changelog',
+      label: 'Changelog',
+      icon: ScrollText,
+      tone: 'text-room-issues!',
+      show: perms.issues !== 'none',
+      to: `${root}/changelog`,
     },
     {
       key: 'docs',

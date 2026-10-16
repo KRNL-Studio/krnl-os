@@ -3,7 +3,7 @@ import { useMutation, usePaginatedQuery, useQuery } from 'convex/react';
 import { useUpdateIssue } from './optimistic';
 import { Link, useNavigate, useParams } from 'react-router';
 import { format, formatDistanceToNowStrict } from 'date-fns';
-import { Bot, History, Pencil, SlidersHorizontal, Trash2, X } from 'lucide-react';
+import { Bot, GitBranch, History, Pencil, SlidersHorizontal, Trash2, X } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
@@ -29,6 +29,7 @@ import { useFileItem, useFolders } from '@/folders/model';
 import { DescriptionHistory } from './DescriptionHistory';
 import { LABEL_MAX, LABELS_MAX } from './meta';
 import { composing, modalOpen, pageKey } from '@/lib/keys';
+import { IssueGitHub } from '@/github/IssueGitHub';
 
 /** Keyed by issue, so one issue's drafts and editor state never carry over to another. */
 export function IssueDetail() {
@@ -158,6 +159,7 @@ function IssueDetailView() {
             Updated {formatDistanceToNowStrict(Math.max(issue._creationTime, ...activity.results.map((a) => a.entry._creationTime)), { addSuffix: true })}
             {issue.completedAt && <> · done {format(issue.completedAt, 'd MMM')}</>}
           </p>
+          <IssueGitHub issueId={issue._id} />
   </>);
 
   return (
@@ -254,8 +256,20 @@ function IssueDetailView() {
                 {[...activity.results].reverse().map(({ entry, author, names }) =>
                   entry.kind === 'change' ? (
                     <li key={entry._id} className="flex items-center gap-2 text-base text-muted-foreground">
-                      <Avatar name={author?.name ?? '?'} url={author?.avatarUrl} agent={author?.kind === 'agent'} size={18} />
-                      <span><b className="font-medium text-foreground">{author?.name}</b> {entry.body} · {formatDistanceToNowStrict(entry._creationTime, { addSuffix: true })}</span>
+                      {entry.github ? (
+                        <>
+                          <span className="flex size-[18px] shrink-0 items-center justify-center rounded-full bg-muted" aria-hidden><GitBranch className="size-3" /></span>
+                          <span>
+                            <a href={entry.github.url} target="_blank" rel="noreferrer" className="font-medium text-foreground hover:underline">{entry.github.login ? `${entry.github.login} on GitHub` : 'GitHub'}</a>{' '}
+                            {entry.body} · {formatDistanceToNowStrict(entry._creationTime, { addSuffix: true })}
+                          </span>
+                        </>
+                      ) : (
+                        <>
+                          <Avatar name={author?.name ?? '?'} url={author?.avatarUrl} agent={author?.kind === 'agent'} size={18} />
+                          <span><b className="font-medium text-foreground">{author?.name}</b> {entry.body} · {formatDistanceToNowStrict(entry._creationTime, { addSuffix: true })}</span>
+                        </>
+                      )}
                     </li>
                   ) : (
                     <li key={entry._id} className="rounded-xl bg-card p-3 shadow-raised">
