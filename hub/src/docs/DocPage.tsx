@@ -53,6 +53,7 @@ import { DocProperties } from './DocProperties';
 import { normalizeTitle, serverTitleChange } from './saveState';
 import { DocContextRail, DocToc, type RailTab } from './DocContextRail';
 import type { DocEditorHandle, OutlineItem } from './DocEditor';
+import { composing } from '@/lib/keys';
 
 const Editor = lazy(() => import('./DocEditor').then((m) => ({ default: m.DocEditor })));
 
@@ -431,7 +432,7 @@ function DocumentPage() {
               onChange={(e) => setTitleText(e.target.value)}
               onBlur={saveTitle}
               onKeyDown={(e) => {
-                if (e.key === 'Enter') {
+                if (e.key === 'Enter' && !composing(e)) {
                   e.preventDefault();
                   saveTitle();
                   document.querySelector<HTMLElement>('.bn-editor')?.focus();

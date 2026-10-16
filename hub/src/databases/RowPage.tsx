@@ -35,6 +35,7 @@ import {
   type ViewConfig,
   type Values,
 } from '../../shared/databases';
+import { composing } from '@/lib/keys';
 
 /** Below the two-column layout, the property list sits above the page body and is cut short. */
 const narrowQuery = '(max-width: 1023px)';
@@ -440,7 +441,7 @@ function RecordTitle({
         focused.current = true;
       }}
       onKeyDown={(event) => {
-        if (event.key === 'Enter') {
+        if (event.key === 'Enter' && !composing(event)) {
           event.preventDefault();
           event.currentTarget.blur();
         }

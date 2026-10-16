@@ -2,14 +2,29 @@
 // build that was interrupted is redone on the next run.
 import { randomUUID } from 'node:crypto';
 import postgres from 'postgres';
-import { afterAll, expect, test } from 'vitest';
+import { afterAll, beforeAll, expect, test } from 'vitest';
 import { migrate } from './engine/migrate';
 
-const sql = postgres(process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres', { max: 1, prepare: false, onnotice: () => {} });
+// A database of its own: a concurrent index build waits for every open transaction in its database,
+// and in the shared test database the rest of the suite always has some, so builds crawl. It is kept
+// between runs (dropping a database forces a checkpoint, which is slow under the suite's writes);
+// each run gets a schema of its own in it and drops that.
+const base = new URL(process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres');
+const database = 'atlas_migrate_test';
+const admin = postgres(base.href, { max: 1, prepare: false, onnotice: () => {} });
+const sql = postgres(Object.assign(new URL(base.href), { pathname: `/${database}` }).href, { max: 1, prepare: false, onnotice: () => {} });
 const schemas: string[] = [];
+beforeAll(async () => {
+  const [found] = await admin.unsafe(`select 1 from pg_database where datname = $1`, [database]);
+  if (!found)
+    await admin.unsafe(`create database ${database}`).catch((err: { code?: string }) => {
+      if (err.code !== '42P04') throw err; // another run made it first
+    });
+  await admin.end();
+});
 afterAll(async () => {
   for (const s of schemas) await sql.unsafe(`drop schema if exists ${s} cascade`);
-  await sql.end();
+  await sql.end({ timeout: 1 });
 });
 
 const indexes = async (schema: string) =>

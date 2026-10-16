@@ -38,6 +38,7 @@ import {
   type ViewConfig,
   type ViewResult,
 } from '../../shared/databases';
+import { composing } from '@/lib/keys';
 
 /** Text width in the grid's font. The canvas painter and this measure use the same font, so a title wraps the same way in both. */
 function measureIn(font: string): TextMeasure {
@@ -344,7 +345,7 @@ export function TableGrid({
           }
           tabIndex={0}
           onKeyDown={(event) => {
-            if (event.target !== event.currentTarget) return;
+            if (event.target !== event.currentTarget || composing(event)) return;
             // A modifier on its own (Shift for a range of checkboxes) does not activate a cell.
             if (['Shift', 'Control', 'Alt', 'Meta'].includes(event.key)) return;
             if (!engaged) {

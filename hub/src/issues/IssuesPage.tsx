@@ -24,6 +24,7 @@ import { AssigneePicker, PriorityPicker, StatusPicker } from './pickers';
 import { NewIssueDialog } from './NewIssue';
 import { FolderChip, FolderFilter } from '@/folders/FolderUI';
 import { DRAG_TYPE, dragProps, matchesFolder, useFolders, type FolderTree } from '@/folders/model';
+import { modalOpen, onControl, pageKey } from '@/lib/keys';
 
 type Row = NonNullable<FunctionReturnType<typeof api.issues.list>>['rows'][number];
 type Columns = NonNullable<FunctionReturnType<typeof api.issues.list>>['columns'];
@@ -76,13 +77,15 @@ export function IssuesPage() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const t = e.target as HTMLElement;
-      if (t.closest('input, textarea, [contenteditable], [role="dialog"], [role="menu"]') || e.metaKey || e.ctrlKey || e.altKey) return;
-      if (e.key === 'c' && data?.canEdit) { e.preventDefault(); setCreating('todo'); }
+      if (!pageKey(e) || modalOpen()) return;
+      // A focused button, link or tab keeps Enter and the arrow keys for itself.
+      const control = onControl(e.target);
+      const key = e.key.length === 1 && !e.shiftKey ? e.key.toLowerCase() : e.key;
+      if (key === 'c' && data?.canEdit) { e.preventDefault(); setCreating('todo'); }
       else if (e.key === '/') { e.preventDefault(); search.current?.focus(); }
-      else if (view === 'list' && (e.key === 'j' || e.key === 'ArrowDown')) { e.preventDefault(); setCursor((c) => Math.min(shown.length - 1, c + 1)); }
-      else if (view === 'list' && (e.key === 'k' || e.key === 'ArrowUp')) { e.preventDefault(); setCursor((c) => Math.max(0, c - 1)); }
-      else if (view === 'list' && e.key === 'Enter' && shown[cursor]) { e.preventDefault(); navigate(`${base}/${shown[cursor].issue._id}`); }
+      else if (view === 'list' && (key === 'j' || (e.key === 'ArrowDown' && !control))) { e.preventDefault(); setCursor((c) => Math.min(shown.length - 1, c + 1)); }
+      else if (view === 'list' && (key === 'k' || (e.key === 'ArrowUp' && !control))) { e.preventDefault(); setCursor((c) => Math.max(0, c - 1)); }
+      else if (view === 'list' && e.key === 'Enter' && !control && shown[cursor]) { e.preventDefault(); navigate(`${base}/${shown[cursor].issue._id}`); }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);

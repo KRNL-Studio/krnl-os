@@ -87,4 +87,39 @@ const filterAfterLimit = {
   },
 };
 
-export default { rules: { 'filter-after-limit': filterAfterLimit } };
+
+/**
+ * Enter that commits (sends, saves, blurs, picks) must leave Enter alone while an input method is
+ * composing: there Enter accepts the word being typed, in Hindi, Japanese, Chinese and others.
+ * Messages and titles were sent half typed. The handler shows it checked with `composing(e)`
+ * (src/lib/keys.ts) or `isComposing`.
+ */
+const enterWhileComposing = {
+  meta: {
+    type: 'problem',
+    docs: { description: 'An Enter key handler must ignore Enter while an input method is composing.' },
+    messages: {
+      found: 'This handler acts on Enter without checking composing(e) (src/lib/keys.ts): it would fire while an input method is still composing a word.',
+    },
+    schema: [],
+  },
+  create(context) {
+    const source = context.sourceCode ?? context.getSourceCode();
+    const isEnter = (n) => n?.type === 'Literal' && n.value === 'Enter';
+    const isKey = (n) => n?.type === 'MemberExpression' && !n.computed && n.property.name === 'key';
+    return {
+      BinaryExpression(node) {
+        if (!['===', '=='].includes(node.operator)) return;
+        if (!((isEnter(node.left) && isKey(node.right)) || (isEnter(node.right) && isKey(node.left)))) return;
+        let fn = node.parent;
+        while (fn && !['FunctionDeclaration', 'FunctionExpression', 'ArrowFunctionExpression'].includes(fn.type)) fn = fn.parent;
+        if (!fn) return;
+        const text = source.getText(fn);
+        if (/\b(composing|pageKey)\(|isComposing/.test(text)) return;
+        context.report({ node, messageId: 'found' });
+      },
+    };
+  },
+};
+
+export default { rules: { 'filter-after-limit': filterAfterLimit, 'enter-while-composing': enterWhileComposing } };

@@ -58,3 +58,20 @@ tester.run('atlas/filter-after-limit', atlas.rules['filter-after-limit'], {
     { code: `const open = (await ctx.db.query('runs').take(100)).filter((r) => !r.endedAt);`, errors: [found('take')] },
   ],
 });
+
+tester.run('atlas/enter-while-composing', atlas.rules['enter-while-composing'], {
+  valid: [
+    // The fix: Enter is left to the input method while it composes.
+    `const f = (e) => { if (e.key === 'Enter' && !composing(e)) send(); };`,
+    `const f = (e) => { if (e.nativeEvent.isComposing) return; if (e.key === 'Enter') save(); };`,
+    // Page shortcuts check it through pageKey.
+    `const f = (e) => { if (!pageKey(e)) return; if (e.key === 'Enter') open(); };`,
+    // Other keys are not Enter.
+    `const f = (e) => { if (e.key === 'Escape') close(); };`,
+  ],
+  invalid: [
+    // A chat message or a title sent half typed, mid-composition.
+    { code: `const f = (e) => { if (e.key === 'Enter') send(); };`, errors: [{ messageId: 'found' }] },
+    { code: `<input onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()} />`, errors: [{ messageId: 'found' }], languageOptions: { parserOptions: { ecmaFeatures: { jsx: true } } } },
+  ],
+});

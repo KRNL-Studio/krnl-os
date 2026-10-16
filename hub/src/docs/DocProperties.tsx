@@ -18,6 +18,7 @@ import {
 import { errorText } from '@/lib/errors';
 import { templates, statuses } from '@/knowledge/templates';
 import { shownStatus } from '../../shared/knowledgeStatus';
+import { composing } from '@/lib/keys';
 
 type Status = NonNullable<Doc<'docs'>['status']>;
 type DocType = keyof typeof templates;
@@ -346,7 +347,7 @@ function TagsEditor({
           aria-describedby="doc-tags-hint"
           onChange={(event) => setDraft(event.target.value)}
           onKeyDown={(event) => {
-            if (event.key === 'Enter') {
+            if (event.key === 'Enter' && !composing(event)) {
               event.preventDefault();
               void commit();
             }

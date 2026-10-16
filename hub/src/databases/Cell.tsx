@@ -15,6 +15,7 @@ import {
   type DatabaseRow,
   type Property,
 } from '../../shared/databases';
+import { composing } from '@/lib/keys';
 
 type Member = { id: string; name: string };
 type DateValue = Extract<CellValue, { start: string }>;
@@ -350,7 +351,7 @@ function TextCell({
           onBlur={save}
           onKeyDown={(event) => {
             event.stopPropagation();
-            if (event.key === 'Enter') {
+            if (event.key === 'Enter' && !composing(event)) {
               event.preventDefault();
               save();
             }
@@ -527,7 +528,7 @@ function DateCell({
             event.preventDefault();
             setOpen(false);
           }
-          if (event.key === 'Enter' && event.target instanceof HTMLInputElement) {
+          if (event.key === 'Enter' && event.target instanceof HTMLInputElement && !composing(event)) {
             event.preventDefault();
             save(false);
           }

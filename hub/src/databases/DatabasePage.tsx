@@ -57,6 +57,7 @@ import {
 } from '../../shared/databases';
 import './databases.css';
 import './tableViews.css';
+import { composing } from '@/lib/keys';
 
 const RowContent = lazy(() => import('./RowPage').then((m) => ({ default: m.RowContent })));
 
@@ -454,7 +455,7 @@ function DatabaseName({ databaseId, name, readOnly }: { databaseId: Id<'database
       }}
       onChange={(e) => setDraft(e.target.value)}
       onKeyDown={(e) => {
-        if (e.key === 'Enter') e.currentTarget.blur();
+        if (e.key === 'Enter' && !composing(e)) e.currentTarget.blur();
       }}
       onBlur={() => {
         editing.current = false;
