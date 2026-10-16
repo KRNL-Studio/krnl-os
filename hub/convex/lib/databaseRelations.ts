@@ -174,7 +174,7 @@ export async function syncRelations(
       if (JSON.stringify(links) !== JSON.stringify(updated)) {
         await record(ctx, me, row, paired, row.values[paired], updated, batchId, database._id, true);
         await ctx.db.patch('databaseRows', targetId, {
-          ...relationTouch(target!, { ...row.values, [paired]: updated }, me),
+          ...relationTouch(target, { ...row.values, [paired]: updated }, me),
         });
       }
       await edge(ctx, targetId, paired, rowId, row.databaseId, add);

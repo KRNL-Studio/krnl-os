@@ -1,7 +1,7 @@
 import { expect, test } from 'vitest';
 import { api } from './_generated/api';
 import { setup, signIn } from '../tests/setup';
-import { localDay, type Filter, type Property, type ViewRequest, type ViewResult } from '../shared/databases';
+import { localDay, type Filter, type Property, type ViewRequest } from '../shared/databases';
 
 const TODAY = '2026-10-11';
 const option = (id: string, name: string, color = 'blue') => ({ id, name, color });
@@ -41,7 +41,7 @@ async function seeded() {
   });
   const title = async (filters: Filter | undefined, today = TODAY) => {
     const request: ViewRequest = { filters, sorts: [{ propertyId: 'amount', direction: 'asc' }], today };
-    const page = (await owner.query(api.databases.view, { databaseId, request })) as ViewResult;
+    const page = await owner.query(api.databases.view, { databaseId, request });
     return page.rows.map((row) => row.values.title);
   };
   return { t, owner, workspaceId, databaseId, ids, title };
@@ -157,7 +157,7 @@ test('explicit datetimes compare by instant, and dates and floating times follow
     ],
   });
   const view = (request: ViewRequest) =>
-    owner.query(api.databases.view, { databaseId, request: { today: TODAY, ...request } }) as Promise<ViewResult>;
+    owner.query(api.databases.view, { databaseId, request: { today: TODAY, ...request } });
   const titles = async (request: ViewRequest) => (await view(request)).rows.map((row) => row.values.title as string);
   const asc = [{ propertyId: 'when', direction: 'asc' as const }];
 

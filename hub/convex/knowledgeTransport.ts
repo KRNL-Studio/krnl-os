@@ -392,6 +392,6 @@ export const fileInfo = internalQuery({
     const me = await member(ctx, { ...a, action: 'knowledge_export', args: {} });
     if (!me) fail('unauthorized', 'Check in before reading files');
     const { readFileFor } = await import('./filesAccess');
-    return readFileFor(ctx, me, { storageId: a.storageId as Id<'_storage'> });
+    return readFileFor(ctx, me, { storageId: a.storageId });
   },
 });

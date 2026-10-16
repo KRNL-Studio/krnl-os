@@ -14,7 +14,7 @@ import { stableSerialize } from '../../shared/databases';
 import { unified } from 'unified';
 import remarkParse from 'remark-parse';
 import remarkGfm from 'remark-gfm';
-import type { Root, RootContent, PhrasingContent, ListItem, List } from 'mdast';
+import type { RootContent, PhrasingContent, ListItem, List } from 'mdast';
 
 type Styles = { bold?: true; italic?: true; strike?: true; code?: true };
 type Text = { type: 'text'; text: string; styles: Styles };
@@ -190,7 +190,7 @@ function block(node: RootContent): Block[] {
                   ? {
                       type: 'tableCell' as const,
                       content: inline(cell.children),
-                      props: { textAlignment: node.align[i]! },
+                      props: { textAlignment: node.align[i] },
                     }
                   : inline(cell.children),
               ),
@@ -206,7 +206,7 @@ function block(node: RootContent): Block[] {
 }
 
 export function markdownToBlocks(markdown: string): Block[] {
-  const tree = unified().use(remarkParse).use(remarkGfm).parse(markdown) as Root;
+  const tree = unified().use(remarkParse).use(remarkGfm).parse(markdown);
   definitions = new Map();
   try {
     collectDefinitions(tree);
@@ -290,6 +290,9 @@ const ordinaryInline = (content: unknown): boolean =>
       );
     }));
 
+/** A prop as Markdown text: blocks come from clients, so anything but a string or number is dropped. */
+const propText = (value: unknown) => (typeof value === 'string' || typeof value === 'number' ? String(value) : '');
+
 type TableCell = { type?: string; content?: unknown; props?: Record<string, unknown> };
 const ALIGN: Record<string, string> = { left: '---', center: ':---:', right: '---:' };
 
@@ -315,13 +318,14 @@ function simpleTable(b: AnyBlock): string[] | null {
     for (const [i, raw] of row.cells.entries()) {
       const cell: TableCell = Array.isArray(raw) ? { content: raw } : (raw as TableCell);
       const p = cell.props ?? {};
-      const a = String(p.textAlignment ?? 'left');
+      const a = p.textAlignment ?? 'left';
       if (
         (cell.type !== undefined && cell.type !== 'tableCell') ||
         ![undefined, 1].includes(p.colspan as number) ||
         ![undefined, 1].includes(p.rowspan as number) ||
         ![undefined, 'default'].includes(p.backgroundColor as string) ||
         ![undefined, 'default'].includes(p.textColor as string) ||
+        typeof a !== 'string' ||
         !ALIGN[a] ||
         (align[i] !== undefined && align[i] !== a) ||
         !ordinaryInline(cell.content ?? []) ||
@@ -392,9 +396,9 @@ function blockMd(b: AnyBlock, indent: string, ordinal: number, forceFence = fals
     const p = b.props ?? {};
     const json = JSON.stringify(JSON.parse(stableSerialize(b)), null, 2);
     const fence = '`'.repeat(Math.max(3, ...Array.from(json.matchAll(/`+/g), (m) => m[0].length + 1)));
-    const name = String(p.databaseName || p.databaseId || 'Database').replace(/[\r\n]/g, ' ');
-    const view = String(p.viewName || p.viewId || 'View').replace(/[\r\n]/g, ' ');
-    return `${pad}${fence}atlas-database-view\n${pad}${name} · ${view}\n${pad}${String(p.url ?? '').replace(/[\r\n]/g, '')}\n${json.split('\n').map((line) => pad + line).join('\n')}\n${pad}${fence}`;
+    const name = (propText(p.databaseName) || propText(p.databaseId) || 'Database').replace(/[\r\n]/g, ' ');
+    const view = (propText(p.viewName) || propText(p.viewId) || 'View').replace(/[\r\n]/g, ' ');
+    return `${pad}${fence}atlas-database-view\n${pad}${name} · ${view}\n${pad}${propText(p.url).replace(/[\r\n]/g, '')}\n${json.split('\n').map((line) => pad + line).join('\n')}\n${pad}${fence}`;
   }
   // atlas-block is a lossless JSON fenced extension for rich block kinds,
   // props, children and stable IDs that standard Markdown cannot represent.
@@ -425,8 +429,8 @@ function blockMd(b: AnyBlock, indent: string, ordinal: number, forceFence = fals
     case 'codeBlock': {
       const text = Array.isArray(b.content)
         ? (b.content as AnyInline[]).map((c) => c.text ?? '').join('')
-        : String(b.content ?? '');
-      const lang = p.language && p.language !== 'text' ? String(p.language) : '';
+        : propText(b.content);
+      const lang = p.language !== 'text' ? propText(p.language) : '';
       const fence = '`'.repeat(Math.max(3, ...Array.from(text.matchAll(/`+/g), (m) => m[0].length + 1)));
       return withKids(`${pad}${fence}${lang}\n${text}\n${pad}${fence}`);
     }
@@ -436,7 +440,7 @@ function blockMd(b: AnyBlock, indent: string, ordinal: number, forceFence = fals
     case 'video':
     case 'audio':
     case 'file':
-      return p.url ? `${pad}![${String(p.caption ?? p.name ?? '')}](${String(p.url)})` : '';
+      return p.url ? `${pad}![${propText(p.caption ?? p.name)}](${propText(p.url)})` : '';
     case 'table': {
       const rows = ((b.content as { rows?: { cells: unknown[] }[] })?.rows ?? []).map(
         (r) =>

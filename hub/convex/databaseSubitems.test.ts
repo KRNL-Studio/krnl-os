@@ -86,7 +86,7 @@ test('nested keyset pages combine typed computed root sorts, relation filters an
       sorts: ['score', 'label', 'date', 'checked', 'count'].map((propertyId) => ({ propertyId, direction: 'asc' })),
     },
   });
-  const rows = (await owner.query(api.databases.view, { databaseId, request: {} })).rows as ViewResult['rows'];
+  const rows = (await owner.query(api.databases.view, { databaseId, request: {} })).rows;
   const byId = new Map(rows.map((row) => [row._id, row]));
   for (const propertyId of ['score', 'label', 'date', 'checked', 'count', 'rel']) {
     for (const direction of ['asc', 'desc'] as const) {

@@ -118,7 +118,8 @@ export async function checkLinkedBlocks(
     if (!view || view.databaseId !== database._id || !visibleView(view, me)) fail('not_found', 'No such view');
     let config: ViewConfig;
     try {
-      config = JSON.parse(String(props.config ?? '{}'));
+      // Settings that are not text parse as '' and are refused like any other bad JSON.
+      config = JSON.parse(typeof props.config === 'string' ? props.config : props.config === undefined ? '{}' : '');
     } catch {
       fail('bad_request', 'Invalid linked view settings');
     }

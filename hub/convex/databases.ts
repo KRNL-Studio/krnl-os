@@ -352,7 +352,7 @@ export async function updateFor(
   if (row.pageId) {
     const title = database.properties.find((p) => p.type === 'title')!;
     await ctx.db.patch('docs', row.pageId, {
-      ...(input[title.id] !== undefined ? { title: String(next[title.id]) } : {}),
+      ...(input[title.id] !== undefined ? { title: displayValue(next[title.id]) } : {}),
       ...(archived !== undefined ? { archived } : {}),
     });
   }
@@ -762,7 +762,7 @@ export const optionUsage = query({
     const property = database.properties.find((p) => p.id === a.propertyId);
     if (!property || !choiceTypes.includes(property.type))
       fail('bad_request', 'Choose a select, status or multi-select property');
-    return databaseOptionUsage(a.databaseId, a.propertyId, property!.type === 'multi_select');
+    return databaseOptionUsage(a.databaseId, a.propertyId, property.type === 'multi_select');
   },
 });
 export async function propertiesFor(

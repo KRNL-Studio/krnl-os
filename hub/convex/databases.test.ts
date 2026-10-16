@@ -61,7 +61,7 @@ test('typed rows, nested filters, numeric sorts, groups, aggregates, search and 
     totals: { amount: 'sum' },
     limit: 2,
   };
-  const first = (await owner.query(api.databases.view, { databaseId, request })) as ViewResult;
+  const first = await owner.query(api.databases.view, { databaseId, request });
   expect(first.rows.map((r) => r.values.amount)).toEqual([20, 10]);
   expect(first.total).toBe(3);
   expect(first.aggregates.amount).toBe(32);
@@ -820,7 +820,7 @@ test('concurrent file uploads to one row both survive, and a file from another r
           contentType: 'image/png',
           createdBy: memberId,
         });
-        return storageId as string;
+        return storageId;
       });
     };
     const first = await attach('append-a', pageId);

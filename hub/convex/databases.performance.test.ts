@@ -67,7 +67,7 @@ test('10,000 rows × 25 properties: filtered sorted pages take under 100 ms serv
       expect(page.total).toBe(5000);
       const compiled = compileDatabaseView(databaseId, wide, request as any, `${t.schema}.documents`);
       const plan = await sql.unsafe(`explain (analyze, format json) ${compiled.text}`, compiled.values as never[]);
-      timings.push((plan[0]['QUERY PLAN'] as any)[0]['Execution Time']);
+      timings.push(plan[0]['QUERY PLAN'][0]['Execution Time']);
     }
     const p95 = timings.sort((a, b) => a - b)[18];
     console.log(`Database 10k × 25 filtered/sorted/grouped p95: ${p95.toFixed(1)} ms`);

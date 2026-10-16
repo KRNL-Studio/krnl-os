@@ -62,7 +62,7 @@ export const updateAgent = mutation({
         ...(await ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', memberId).eq('status', 'cancelled')).take(50)),
         // A run that has ended but whose runner has not let go of it yet (its processes are still going) is still held
         // on the old device too. Those are read by the device they are held on, whatever their status.
-        ...(agent.agent.keyId ? await ctx.db.query('runs').withIndex('by_heldOn', (q) => q.eq('heldOn', agent.agent!.keyId!)).filter((q) => q.eq(q.field('agentId'), memberId)).take(50) : []),
+        ...(agent.agent.keyId ? await ctx.db.query('runs').withIndex('by_heldOn', (q) => q.eq('heldOn', agent.agent!.keyId)).filter((q) => q.eq(q.field('agentId'), memberId)).take(50) : []),
       ];
       if (busy.some(heldRun)) fail('conflict', `${agent.name} is still running on its device. Let its run end before moving it.`);
     }

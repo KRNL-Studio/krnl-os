@@ -51,7 +51,7 @@ test('relation equality filters accept titles and match the same rows as their r
         databaseId: a,
         request: { filters: { propertyId: 'company', op, value } },
       })
-    ).rows.map((r) => String(r.values.title));
+    ).rows.map((r) => r.values.title);
   expect(await titles('equals', ['Acme'])).toEqual(['Lead']);
   expect(await titles('equals', [targets[0]])).toEqual(['Lead']);
   expect(await titles('not_equals', ['Acme'])).toEqual(['Unassigned']);

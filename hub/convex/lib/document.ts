@@ -6,7 +6,7 @@ import { fail } from './access';
 let schema: Schema | null = null;
 let editor: BlockNoteEditor<any, any, any> | null = null;
 const makeEditor = () => BlockNoteEditor.create({ schema: serverDocumentSchema });
-export const documentSchema = () => (schema ??= (editor ??= makeEditor()).pmSchema as unknown as Schema);
+export const documentSchema = () => (schema ??= (editor ??= makeEditor()).pmSchema);
 
 const object = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === 'object' && !Array.isArray(value);
@@ -199,7 +199,7 @@ export function blocksNode(blocks: unknown[]): Node {
         s.node(
           'blockGroup',
           null,
-          values.map((b) => blockToNode(b as never, s as never) as unknown as Node),
+          values.map((b) => blockToNode(b as never, s as never)),
         ),
       ]),
     );
@@ -224,7 +224,7 @@ export function documentBlocks(doc: Node): unknown[] {
   doc.firstChild?.forEach((n) => blocks.push(nodeToBlock(n as never, doc as never)));
   // BlockNote represents unset column widths as undefined array entries;
   // transport/storage uses null for these, and omits undefined object fields.
-  return withoutDerivedLinkProps(JSON.parse(JSON.stringify(blocks))) as unknown[];
+  return withoutDerivedLinkProps(JSON.parse(JSON.stringify(blocks)));
 }
 export function documentMarkdown(doc: Node) {
   return blocksToMarkdown(documentBlocks(doc) as Parameters<typeof blocksToMarkdown>[0]);

@@ -2,7 +2,6 @@
 // (agents.requestKitUpdate) reaches the device's runner over its live subscription.
 import { expect, test } from 'vitest';
 import { api, internal } from './_generated/api';
-import type { Id } from './_generated/dataModel';
 import { sha256 } from './keys';
 import { setup, signIn } from '../tests/setup';
 import { depsOf, newRoot, pathOf, runQuery } from '../server/engine/runtime';
@@ -64,7 +63,7 @@ test('Update reaches the runner through runnerWatch and runner_poll', async () =
   expect(seen).toBeGreaterThanOrEqual(before);
   expect((await poll({ kit: 'aaaaaaaaaaaa' })).update).toBe(seen);
   // The press is on the device key; its agents' status rows carry a copy for the Agents page.
-  expect((await t.run(async (ctx) => ctx.db.get('apiKeys', keyId as Id<'apiKeys'>)))?.updateRequestedAt).toBe(seen);
+  expect((await t.run(async (ctx) => ctx.db.get('apiKeys', keyId)))?.updateRequestedAt).toBe(seen);
   expect((await statusOf('codex@rog')).status?.updateRequestedAt).toBe(seen);
 });
 
@@ -87,7 +86,7 @@ test('only an owner, an admin or whoever made the device key may press Update', 
   const guest = await join('Gus', 'guest');
   const stranger = await signIn(t, 'Stranger');
   // Kim connected this device (made its key) and has since been made a plain member.
-  await t.run(async (ctx) => ctx.db.patch('apiKeys', keyId as Id<'apiKeys'>, { createdBy: creator.id }));
+  await t.run(async (ctx) => ctx.db.patch('apiKeys', keyId, { createdBy: creator.id }));
 
   await expect(owner.mutation(api.agents.requestKitUpdate, { memberId })).resolves.toBeNull();
   await expect(admin.as.mutation(api.agents.requestKitUpdate, { memberId })).resolves.toBeNull();

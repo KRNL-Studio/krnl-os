@@ -5,6 +5,7 @@ import { fail, requireMember } from './lib/access';
 import { computeRows } from './lib/databaseComputed';
 import { databaseView } from '../server/engine/runtime';
 import { parseFormula, formulaDependencies } from '../shared/databaseFormula';
+import { displayValue } from '../shared/databases';
 
 export const preview = query({
   args: {
@@ -39,7 +40,7 @@ export const preview = query({
     return {
       rows: rows.map((row) => ({
         id: row._id,
-        title: String(row.values[title.id]),
+        title: displayValue(row.values[title.id]),
         value: row.values[a.propertyId],
         error: row.computedErrors?.[a.propertyId],
       })),
