@@ -1,9 +1,4 @@
 {
-  "convex/agentApi.ts": {
-    "atlas/filter-after-limit": {
-      "count": 10
-    }
-  },
   "convex/agentLive.ts": {
     "atlas/filter-after-limit": {
       "count": 1
