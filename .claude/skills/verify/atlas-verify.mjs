@@ -216,6 +216,8 @@ async function browser(s, opts) {
     isMobile: !!opts.phone,
     colorScheme: opts.dark ? 'dark' : 'light',
   });
+  // Atlas starts light whatever the system says (src/lib/theme.tsx): pick dark the way a person does.
+  if (opts.dark) await context.addInitScript(() => localStorage.setItem('atlas.theme', 'dark'));
   const page = await context.newPage();
   const errors = [];
   page.on('pageerror', (e) => errors.push(String(e)));
