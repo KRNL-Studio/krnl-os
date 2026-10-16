@@ -604,6 +604,7 @@ export default defineSchema({
     workspaceId: v.id('workspaces'),
     agentId: v.id('members'),
     requestedBy: v.id('members'),
+    afterRunId: v.optional(v.id('runs')), // waits for this run to end (a follow-up in the same conversation)
     starterId: v.optional(v.id('members')), // quota starter: the requesting human or requesting agent's device owner
     requesterOwnerId: v.optional(v.id('members')), // requesting agent's device owner, fixed when queued
     accountableStarterIds: v.optional(v.array(v.id('members'))), // all people behind the request, including its device owner and narrowing

@@ -24,7 +24,7 @@ import { createBoard } from './boards';
 import { mintUploadUrl } from '../server/engine/runtime';
 import { createChannel } from './channels';
 import { channelWithin, createFolder, fileItem, visibleFolder, type ItemKind } from './folders';
-import { defaultChannel, finish, MAX_HANDOFFS, summon, TAIL_MAX } from './runs';
+import { defaultChannel, EXPIRED, failQueued, finish, MAX_HANDOFFS, summon, TAIL_MAX } from './runs';
 import { mentionIds, plain } from './lib/mentions';
 import { notify } from './lib/notify';
 import { pickColor, projectKey } from './lib/colors';
@@ -594,6 +594,13 @@ async function sweepOwnerRuns(ctx: Ctx, key: Doc<'apiKeys'>) {
 
 const OLD_KIT = "Waiting for this device's kit to update: its runner is older than sealed runs.";
 const SHARED = 'Waiting for another run on this device to end.';
+const FOLLOWS = 'Waiting for its run before it in this conversation to end.';
+
+/** Whether a follow-up run must still wait: the run it comes after has not ended. */
+async function stillBehind(ctx: Ctx, run: Doc<'runs'>) {
+  const before = run.afterRunId ? await ctx.db.get('runs', run.afterRunId) : null;
+  return !!before && (before.status === 'queued' || before.status === 'running');
+}
 
 /** Say why a queued run is not handed over yet; written only when that changes. */
 async function waitFor(ctx: Ctx, run: Doc<'runs'>, why: string) {
@@ -629,11 +636,10 @@ async function releaseUnstarted(ctx: Ctx, key: Doc<'apiKeys'>) {
   }
 }
 
-const EXPIRED = 'Not started: it waited in the queue past its time.';
 
 /** A queued run that waited past its expiry: it ends here, unstarted, and can no longer be claimed. */
 async function expireRun(ctx: Ctx, run: Doc<'runs'>) {
-  await ctx.db.patch('runs', run._id, { status: 'failed', endedAt: Date.now(), tail: EXPIRED });
+  await failQueued(ctx, run, EXPIRED);
 }
 
 async function withhold(ctx: Ctx, run: Doc<'runs'>, agent: Doc<'members'>) {
@@ -956,7 +962,8 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const channel = await ctx.db.get('channels', root.channelId);
     if (!channel || !(await access(ctx, me).can(channel, 'chat', 'view'))) fail('not_found', 'No such thread');
     const top = root.parentId ? (await ctx.db.get('messages', root.parentId))! : root;
-    const replies = await ctx.db.query('messages').withIndex('by_parentId', (q) => q.eq('parentId', top._id)).take(200);
+    // The newest 200 replies, oldest first: the end of a long thread is what an agent needs.
+    const replies = (await ctx.db.query('messages').withIndex('by_parentId', (q) => q.eq('parentId', top._id)).order('desc').take(200)).reverse();
     const look = lookups(ctx);
     return Promise.all([top, ...replies].map((m) => messageOut(ctx, m, look)));
   },
@@ -1458,6 +1465,10 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
               return false;
             }
             if (await refuseMovedRun(ctx, key, r)) return false;
+            if (await stillBehind(ctx, r)) {
+              await waitFor(ctx, r, FOLLOWS);
+              return false;
+            }
             if (!sealed && foreignRun(r, key)) {
               await waitFor(ctx, r, OLD_KIT);
               return false;
@@ -1523,6 +1534,10 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     // A session that no longer fits is dropped, and the run is offered again to start fresh.
     if (!(await resumeStillFits(ctx, run, key))) {
       await ctx.db.patch('runs', run._id, { resume: undefined });
+      return { won: false, status: 'queued' };
+    }
+    if (await stillBehind(ctx, run)) {
+      await waitFor(ctx, run, FOLLOWS);
       return { won: false, status: 'queued' };
     }
     if (a.hold !== true && foreignRun(run, key)) {

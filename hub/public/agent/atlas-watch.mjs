@@ -41,6 +41,58 @@ export function eachLine(file, start, end, onLine, carry = '') {
   return carry;
 }
 
+/** A feed file is cut once it passes this size (AG-17): it becomes <name>.1.jsonl, replacing the one
+ *  before, and a new file starts. So a device keeps at most about twice this per project. */
+export const FEED_MAX_BYTES = 8 * 1024 * 1024;
+export const rotatedOf = (file) => file.replace(/\.jsonl$/, '') + '.1.jsonl';
+
+/** Cut the feed file if it has grown past `max`. The feed calls this before it appends. */
+export function rotateFeed(file, max = FEED_MAX_BYTES) {
+  let size = 0;
+  try {
+    size = fs.statSync(file).size;
+  } catch {
+    return false;
+  }
+  if (size < max) return false;
+  fs.renameSync(file, rotatedOf(file));
+  return true;
+}
+
+/** Read what was added to a feed file since `at` ({ino, offset, carry}), across a cut: the rest of the
+ *  file that was cut is read first, then the new file from its start. Returns where to read from next. */
+export function follow(file, at, onLine) {
+  let { ino, offset, carry } = at;
+  // The rest of the file that was cut, if it is the one being read.
+  const rest = () => {
+    try {
+      const old = fs.statSync(rotatedOf(file));
+      if (old.ino === ino && old.size > offset) {
+        carry = eachLine(rotatedOf(file), offset, old.size, onLine, carry);
+        offset = old.size;
+      }
+    } catch {}
+  };
+  let st;
+  try {
+    st = fs.statSync(file);
+  } catch {
+    rest(); // cut, and nothing written since
+    return { ino, offset, carry };
+  }
+  if (ino !== undefined && st.ino !== ino) {
+    rest();
+    if (carry.trim()) onLine(carry);
+    offset = 0;
+    carry = '';
+  } else if (st.size < offset) {
+    offset = 0;
+    carry = '';
+  }
+  if (st.size > offset) carry = eachLine(file, offset, st.size, onLine, carry);
+  return { ino: st.ino, offset: Math.max(offset, st.size), carry };
+}
+
 /** Decide without changing the caller's thread set, including when seeding from old rows. */
 export function watchDecision(m, { agent, threads = new Set(), role, all = false }) {
   const own = m.by === agent;
@@ -111,31 +163,24 @@ export function watch(argv = process.argv.slice(2)) {
   ensureFeed();
   fs.mkdirSync(FEED, { recursive: true });
   if (!fs.existsSync(file)) fs.writeFileSync(file, '');
-  let offset = fs.statSync(file).size;
-  // Remember participation before starting at the end; never print the old messages. The file is read in
-  // pieces, so a feed that has run for months is never held whole in memory.
-  let carry = eachLine(file, 0, offset, (line) => {
+  // Remember participation before starting at the end; never print the old messages. The files are read in
+  // pieces and cut at FEED_MAX_BYTES, so a feed that has run for months is never held whole in memory.
+  const remember = (line) => {
     try {
       const m = JSON.parse(line);
       if (watchDecision(m, options).join) threads.add(m.thread);
     } catch {}
-  });
+  };
+  try {
+    eachLine(rotatedOf(file), 0, fs.statSync(rotatedOf(file)).size, remember);
+  } catch {}
+  let at = follow(file, { offset: 0, carry: '' }, remember);
   let batch = { lines: [], more: 0 };
   let nextDigest = Date.now() + digest;
 
   return setInterval(() => {
     ensureFeed(); // restarts the feed if it died
-    let size;
-    try {
-      size = fs.statSync(file).size;
-    } catch {
-      size = offset;
-    }
-    if (size < offset) {
-      offset = 0;
-      carry = '';
-    }
-    if (size > offset) {
+    {
       const handle = (line) => {
         if (!line.trim()) return;
         let m;
@@ -151,8 +196,7 @@ export function watch(argv = process.argv.slice(2)) {
         // The digest skips the agent's own posts and anything that already woke it.
         else if (digest && m.by !== agent) batch = batchDigest(batch, m);
       };
-      carry = eachLine(file, offset, size, handle, carry);
-      offset = size;
+      at = follow(file, at, handle);
     }
     if (digest && Date.now() >= nextDigest) {
       const block = formatDigest(batch, project);

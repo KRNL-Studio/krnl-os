@@ -6,6 +6,7 @@ import type { MutationCtx, QueryCtx } from './_generated/server';
 import { perms as permsV } from './schema';
 import { ALL_EDIT, currentMembers, fail, isAdmin, keyAgents, requireMember } from './lib/access';
 import { takeVisible } from './lib/scan';
+import { DISCONNECTED, failQueued } from './runs';
 
 export async function sha256(text: string) {
   const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)));
@@ -121,7 +122,12 @@ export const redeemPairing = internalMutation({
     // that run as them, so history and mentions carry on. An invitation never does: the device name it
     // reports is not proof of ownership, so an invited key only ever gets identities of its own.
     if (!p.invited) {
-      const { rows: hosts } = await takeVisible(currentMembers(ctx, p.workspaceId, 'agent'), 500, (m) => !!m.agent?.keyId && !m.agent.hostId && m.name.endsWith(`@${device}`));
+      // Only agents on a key the same person made: two people's machines can share a name.
+      const { rows: hosts } = await takeVisible(currentMembers(ctx, p.workspaceId, 'agent'), 500, async (m) => {
+        if (!m.agent?.keyId || m.agent.hostId || !m.name.endsWith(`@${device}`)) return false;
+        const old = await ctx.db.get('apiKeys', m.agent.keyId);
+        return !!old && old.createdBy === p.createdBy && !old.invited;
+      });
       for (const host of hosts) {
         // Its named agents run on the same key as it does.
         const named = await keyAgents(ctx, host.agent!.keyId!, p.workspaceId).filter((q) => q.eq(q.field('agent.hostId'), host._id)).take(200);
@@ -196,6 +202,9 @@ export const revoke = mutation({
     const me = await requireMember(ctx, k.workspaceId);
     if (!isAdmin(me)) fail('forbidden', 'Only an owner or admin can revoke keys');
     await ctx.db.patch('apiKeys', keyId, { revoked: true });
+    // Runs waiting for this device will never start: they end now, and whoever asked hears.
+    const waiting = await ctx.db.query('runs').withIndex('by_deviceKeyId_and_status', (q) => q.eq('deviceKeyId', keyId).eq('status', 'queued')).take(200);
+    for (const run of waiting) await failQueued(ctx, run, DISCONNECTED);
     return null;
   },
 });

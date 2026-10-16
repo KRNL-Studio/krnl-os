@@ -4,7 +4,7 @@ import { internal } from './_generated/api';
 import type { MutationCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import schema, { runStatus } from './schema';
-import { access as reach, assertCan, atLeast, fail, foreignRun, heldRun, lets, memberOf, permsAt, requireMember, sealedRun, starterFor } from './lib/access';
+import { access as reach, assertCan, atLeast, fail, foreignRun, heldRun, lets, memberOf, permsAt, requireMember, sealedRun, starterFor, widens } from './lib/access';
 import { takeVisible } from './lib/scan';
 import { reportChannel } from './folders';
 import { notify } from './lib/notify';
@@ -94,6 +94,8 @@ export type SummonArgs = {
   threadId?: Id<'messages'>;
   /** Start a fresh agent session even if one could be resumed ("@agent /new"). */
   fresh?: boolean;
+  /** A run of the same agent in the same conversation that this one waits for (lib/agentHooks.ts). */
+  afterRunId?: Id<'runs'>;
 };
 
 /** Queue a run for an agent. A runner on its device picks it up. */
@@ -103,11 +105,22 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
   if (agent._id === by._id) fail('bad_request', 'An agent cannot summon itself');
   const issue = a.issueId ? await ctx.db.get('issues', a.issueId) : null;
   if (a.issueId && (!issue || issue.workspaceId !== by.workspaceId || !(await reach(ctx, by).open(issue.folderId)))) fail('not_found', 'No such issue');
+  // A hand-off with atlas_summon from a run carries words only that run has seen. So it stays inside the
+  // run: the agent it goes to must be let into the run's folders, the new run is filed in the run's
+  // channel, and it may not be about an issue more people can see. A mention is already in a channel.
+  const parent = by.kind === 'agent' && !a.channelId ? sealedRun(ctx, by) : null;
+  const channelId = a.channelId ?? parent?.channelId;
   // The agent must be let into the issue's (and the channel's) folder too, or the run would hand it what it cannot see.
-  const asked = a.channelId ? await ctx.db.get('channels', a.channelId) : null;
-  if (a.channelId && (!asked || asked.workspaceId !== by.workspaceId || !(await reach(ctx, by).open(asked.folderId)))) fail('not_found', 'No such channel');
+  const asked = channelId ? await ctx.db.get('channels', channelId) : null;
+  if (channelId && (!asked || asked.workspaceId !== by.workspaceId || !(await reach(ctx, by).open(asked.folderId)))) fail('not_found', 'No such channel');
   const folders = await reach(ctx, by).folders();
   if (!(await lets(ctx, folders, issue?.folderId, agent)) || !(await lets(ctx, folders, asked?.folderId, agent))) fail('forbidden', `${agent.name} is not in the folder this is in`);
+  if (parent?.issueId) {
+    const about = await ctx.db.get('issues', parent.issueId);
+    if (!about || !(await lets(ctx, folders, about.folderId, agent))) fail('forbidden', `${agent.name} is not in the folder this run is in`);
+    if (issue && widens(folders, about.folderId, issue.folderId)) fail('forbidden', 'That issue is in a folder more people can see than this run’s. Ask a person to hand it on.');
+  }
+  if (parent && asked && issue && widens(folders, asked.folderId, issue.folderId)) fail('forbidden', 'That issue is in a folder more people can see than this run’s. Ask a person to hand it on.');
   const projectId = a.projectId ?? issue?.projectId;
   await assertCan(ctx, by, projectId, 'agents', 'edit');
   const project = projectId ? await ctx.db.get('projects', projectId) : null;
@@ -155,8 +168,9 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
     prompt: preamble(agent, by, project ? `${workspace.name} / ${project.name}` : workspace.name, key, chain.depth) + prompt,
     projectId,
     issueId: a.issueId,
-    channelId: a.channelId,
+    channelId,
     cwd: a.cwd?.slice(0, 500),
+    afterRunId: a.afterRunId,
     parentRunId: chain.parentRunId,
     depth: chain.depth || undefined,
     threadId: chain.threadId,
@@ -169,8 +183,57 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
   });
   // A run that starts a chain is its own root, so what it hands off to counts against it.
   if (!chain.chainRootId) await ctx.db.patch('runs', runId, { chainRootId: runId });
+  // A device that is switched off never polls, so the queue is checked on its behalf (checkQueued).
+  await ctx.scheduler.runAfter(QUEUE_CHECK_MS, internal.runs.checkQueued, { runId });
   return runId;
 }
+
+/** How often a queued run checks that its device is still there, and how long a device may be silent. */
+export const QUEUE_CHECK_MS = 30 * 60_000;
+export const DISCONNECTED = 'Not started: its device was disconnected.';
+export const SILENT = 'Not started: its device has not been heard from in over 30 minutes. Ask its owner to start its runner.';
+export const EXPIRED = 'Not started: it waited in the queue past its time.';
+
+/** End a run that never started, and tell whoever asked for it. */
+export async function failQueued(ctx: MutationCtx, run: Doc<'runs'>, why: string) {
+  await ctx.db.patch('runs', run._id, { status: 'failed', endedAt: Date.now(), tail: why });
+  const agent = await ctx.db.get('members', run.agentId);
+  await notify(ctx, run.requestedBy, {
+    workspaceId: run.workspaceId,
+    kind: 'run',
+    actorId: run.agentId,
+    title: `${agent?.name ?? 'The agent'} did not start`,
+    preview: why,
+    runId: run._id,
+    issueId: run.issueId,
+    channelId: run.channelId,
+  });
+}
+
+/** Why a queued run's device cannot run it, if it cannot: its key was revoked, or its runner has gone quiet. */
+async function deviceGone(ctx: MutationCtx, run: Doc<'runs'>, now: number) {
+  const key = run.deviceKeyId ? await ctx.db.get('apiKeys', run.deviceKeyId) : null;
+  if (!key || key.revoked) return DISCONNECTED;
+  const agent = await ctx.db.get('members', run.agentId);
+  const status = agent ? await ctx.db.query('agentStatus').withIndex('by_memberId', (q) => q.eq('memberId', agent.agent?.hostId ?? agent._id)).unique() : null;
+  if (!status?.runner || now - status.lastSeen > QUEUE_CHECK_MS) return SILENT;
+  return null;
+}
+
+/** A queued run's check on its device: ended if the device is gone or its time is up, otherwise checked again later. */
+export const checkQueued = internalMutation({
+  args: { runId: v.id('runs') },
+  returns: v.null(),
+  handler: async (ctx, { runId }) => {
+    const run = await ctx.db.get('runs', runId);
+    if (!run || run.status !== 'queued') return null;
+    const now = Date.now();
+    const why = (await deviceGone(ctx, run, now)) ?? (run.expiresAt <= now ? EXPIRED : null);
+    if (why) await failQueued(ctx, run, why);
+    else await ctx.scheduler.runAfter(Math.min(QUEUE_CHECK_MS, run.expiresAt - now), internal.runs.checkQueued, { runId });
+    return null;
+  },
+});
 
 const startArgs = {
   agentId: v.id('members'),
@@ -367,11 +430,16 @@ export async function defaultChannel(ctx: MutationCtx, workspaceId: Id<'workspac
  *  is this run's own. Older posts carry no run: they count only in the run's own thread, when it has one. */
 async function agentSpokeSince(ctx: MutationCtx, channelId: Id<'channels'>, run: Doc<'runs'>) {
   const since = run.startedAt ?? run._creationTime;
+  // Everything said in the channel since the run started, newest first, and the run's own thread.
   const recent = await ctx.db
     .query('messages')
-    .withIndex('by_channelId_and_parentId', (q) => q.eq('channelId', channelId))
+    .withIndex('by_channelId', (q) => q.eq('channelId', channelId).gte('_creationTime', since))
     .order('desc')
-    .take(100);
+    .take(200);
+  if (run.threadId) {
+    const threadId = run.threadId;
+    recent.push(...(await ctx.db.query('messages').withIndex('by_parentId', (q) => q.eq('parentId', threadId).gte('_creationTime', since)).take(200)));
+  }
   const ownScope = (m: Doc<'messages'>) =>
     m.runId ? m.runId === run._id : !run.threadId || m._id === run.threadId || m.parentId === run.threadId;
   return recent.some(
