@@ -13,7 +13,6 @@ export default defineConfig([
       'api/_server.mjs',
       'eslint.config.js',
       'convex/_generated',
-      'convex/**/*.ts',
       'postcss.config.js',
       'tailwind.config.js',
       'vite.config.ts',
@@ -25,6 +24,8 @@ export default defineConfig([
   {
     extends: [js.configs.recommended, ...tseslint.configs.recommendedTypeChecked],
     files: ['**/*.{ts,tsx}'],
+    // The backend has its own block below; the typed rule set is not on for it yet.
+    ignores: ['convex/**'],
     languageOptions: {
       ecmaVersion: 2020,
       globals: {
@@ -82,4 +83,15 @@ export default defineConfig([
     },
   },
   ...convexPlugin.configs.recommended,
+  {
+    files: ['convex/**/*.ts'],
+    languageOptions: { parser: tseslint.parser },
+    rules: {
+      // These functions run on Node in Atlas's own engine, not on Convex: settings come from process.env.
+      '@convex-dev/no-process-env': 'off',
+      // A prefix index is not redundant here: it orders by _creationTime after its fields, which the
+      // longer index does not, and the engine builds each one as its own Postgres index.
+      '@convex-dev/no-duplicate-indexes': 'off',
+    },
+  },
 ]);
