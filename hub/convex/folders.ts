@@ -22,6 +22,7 @@ import {
   access,
   audienceChanges,
   audienceOf,
+  currentMembers,
   FOLDER_LIMIT,
   fail,
   foldersOf,
@@ -35,6 +36,7 @@ import {
   type Perms,
 } from './lib/access';
 import { deviceFor } from './lib/runPolicy';
+import { takeVisible } from './lib/scan';
 
 export const itemKind = v.union(v.literal('channel'), v.literal('issue'), v.literal('doc'), v.literal('board'), v.literal('database'));
 export type ItemKind = 'channel' | 'issue' | 'doc' | 'board' | 'database';
@@ -243,6 +245,7 @@ export async function channelWithin(
   const fits = (c: Doc<'channels'> | undefined) => !!c && folderIds.every((f) => !widens(all, f, c.folderId));
   const candidates = [
     rows.find((c) => c._id === preferred),
+    // eslint-disable-next-line atlas/filter-after-limit -- every channel of one project is read: 200 only caps a small set, and nothing is listed (until 2027-04-30, needs Rohit's approval)
     ...rows.filter((c) => c.folderId && folderIds.includes(c.folderId)),
     rows.find((c) => c.name === 'general'),
     rows[0],
@@ -392,16 +395,23 @@ export const audience = query({
     const above = audienceOf(all, row.parentId);
     const people = [];
     const eligible = new Set<Id<'members'>>();
+    const owners = new Map<Id<'members'>, Doc<'members'>>();
     for (const kind of ['human', 'agent'] as const) {
-      const rows = await ctx.db.query('members').withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', row.workspaceId).eq('kind', kind)).take(500);
-      for (const m of rows) {
-        if (m.removed) continue;
+      // Members who could not be let in are passed over without using up the 500.
+      const { rows } = await takeVisible(currentMembers(ctx, row.workspaceId, kind), 500, async (m) => {
         const always = isAdmin(m);
-        if (!always && above !== 'all' && !above.has(m._id)) continue;
-        if (!always && !seesProject(await access(ctx, m).perms(row.projectId))) continue;
+        if (!always && above !== 'all' && !above.has(m._id)) return false;
+        if (!always && !seesProject(await access(ctx, m).perms(row.projectId))) return false;
+        if (kind === 'human') return true;
         // Only agents whose device owner could be let in too (humans come first, so they are known).
-        const owner = kind === 'agent' ? (await deviceFor(ctx, m))?.owner : undefined;
-        if (kind === 'agent' && (!owner || (!isAdmin(owner) && !eligible.has(owner._id)))) continue;
+        const owner = (await deviceFor(ctx, m))?.owner;
+        if (!owner || (!isAdmin(owner) && !eligible.has(owner._id))) return false;
+        owners.set(m._id, owner);
+        return true;
+      });
+      for (const m of rows) {
+        const always = isAdmin(m);
+        const owner = owners.get(m._id);
         eligible.add(m._id);
         const user = m.userId ? await ctx.db.get('users', m.userId) : null;
         people.push({

@@ -2,7 +2,7 @@ import { v } from 'convex/values';
 import { query } from './_generated/server';
 import { requireMember, fail } from './lib/access';
 import { computed } from '../shared/databases';
-import { databaseFor, visibleView } from './databases';
+import { databaseFor, viewsOf, visibleView } from './databases';
 import { liveDocument } from './prosemirror';
 import { documentBlocks, documentMarkdown } from './lib/document';
 
@@ -60,10 +60,7 @@ export const archivePage = query({
       });
     }
     const views = !a.cursor
-      ? await ctx.db
-          .query('databaseViews')
-          .withIndex('by_databaseId', (q) => q.eq('databaseId', a.databaseId))
-          .take(50)
+      ? await viewsOf(ctx, a.databaseId)
       : undefined;
     return {
       database: !a.cursor ? database : undefined,

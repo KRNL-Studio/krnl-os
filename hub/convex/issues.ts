@@ -401,12 +401,11 @@ async function beside(ctx: QueryCtx, issue: Doc<'issues'>, id: Id<'issues'>, sta
 
 /** Renumbers a column, in its order with `issue` put just below `above`, so there is room again between cards. */
 async function reorder(ctx: MutationCtx, issue: Doc<'issues'>, status: Status, above: Doc<'issues'>) {
-  const order = (
-    await ctx.db
-      .query('issues')
-      .withIndex('by_projectId_and_status_and_rank', (q) => q.eq('projectId', issue.projectId).eq('status', status))
-      .take(COLUMN_MAX)
-  ).filter((c) => c._id !== issue._id);
+  const order = await ctx.db
+    .query('issues')
+    .withIndex('by_projectId_and_status_and_rank', (q) => q.eq('projectId', issue.projectId).eq('status', status))
+    .filter((q) => q.neq(q.field('_id'), issue._id))
+    .take(COLUMN_MAX);
   order.splice(order.findIndex((c) => c._id === above._id) + 1, 0, issue);
   for (const [i, c] of order.entries()) {
     const rank = (i + 1) * 1024;

@@ -5,6 +5,7 @@ import type { MutationCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import schema, { runStatus } from './schema';
 import { access as reach, assertCan, atLeast, fail, foreignRun, heldRun, lets, memberOf, permsAt, requireMember, sealedRun, starterFor } from './lib/access';
+import { takeVisible } from './lib/scan';
 import { reportChannel } from './folders';
 import { notify } from './lib/notify';
 import { post } from './messages';
@@ -289,26 +290,20 @@ export const list = query({
   handler: async (ctx, { workspaceId, issueId }) => {
     const me = await memberOf(ctx, workspaceId);
     if (!me) return [];
-    let rows: Doc<'runs'>[];
-    if (issueId) rows = await ctx.db.query('runs').withIndex('by_issueId', (q) => q.eq('issueId', issueId)).order('desc').take(20);
+    const ac = reach(ctx, me);
+    // Agents access to its project, and a run about something in a folder I cannot see carries its words (lib/access.ts runVisible).
+    // Runs I cannot see are passed over without using up the window, and at most 500 are read for each.
+    const visible = async (run: Doc<'runs'>) => run.workspaceId === workspaceId && (await ac.runVisible(run));
+    const rows: Doc<'runs'>[] = [];
+    if (issueId) rows.push(...(await takeVisible(ctx.db.query('runs').withIndex('by_issueId', (q) => q.eq('issueId', issueId)).order('desc'), 20, visible, 500)).rows);
     else {
-      rows = [];
       for (const s of ['running', 'queued', 'done', 'failed', 'cancelled'] as const) {
-        rows.push(
-          ...(await ctx.db
-            .query('runs')
-            .withIndex('by_workspaceId_and_status', (q) => q.eq('workspaceId', workspaceId).eq('status', s))
-            .order('desc')
-            .take(s === 'running' || s === 'queued' ? 50 : 25)),
-        );
+        const recent = ctx.db.query('runs').withIndex('by_workspaceId_and_status', (q) => q.eq('workspaceId', workspaceId).eq('status', s)).order('desc');
+        rows.push(...(await takeVisible(recent, s === 'running' || s === 'queued' ? 50 : 25, visible, 500)).rows);
       }
     }
     const out = [];
-    const ac = reach(ctx, me);
     for (const run of rows) {
-      if (run.workspaceId !== workspaceId) continue;
-      // Agents access to its project, and a run about something in a folder I cannot see carries its words (lib/access.ts runVisible).
-      if (!(await ac.runVisible(run))) continue;
       const agent = await ctx.db.get('members', run.agentId);
       const by = await ctx.db.get('members', run.requestedBy);
       // The hashes of a run's secrets stay on the server.

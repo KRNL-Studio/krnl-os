@@ -297,6 +297,28 @@ test('the agent issue list reaches a visible project behind more than 200 hidden
   expect((await call('codex@test', 'issues')).map((i: any) => i.title)).toEqual(['Visible one']);
 });
 
+test('the agent issue list finds a project’s issues for an assignee with more than 500 elsewhere', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Rohit');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
+  const busy = await owner.mutation(api.projects.create, { workspaceId, name: 'Busy' });
+  const target = await owner.mutation(api.projects.create, { workspaceId, name: 'Target' });
+  const { key } = await owner.mutation(api.keys.create, { workspaceId, label: 'Test device' });
+  const tokenHash = await sha256(key);
+  const call = (action: string, args: object = {}) => t.mutation(internal.agentApi.call, { tokenHash, agent: 'codex@test', action, args }) as Promise<any>;
+  await call('checkin');
+  const members = await owner.query(api.members.list, { workspaceId });
+  const ownerId = members.find((m) => m.member.role === 'owner')!.member._id;
+  // Assigned earlier, so they come first on the assignee's index.
+  await t.run(async (ctx: any) => {
+    for (let i = 1; i <= 500; i++) {
+      await ctx.db.insert('issues', { workspaceId, projectId: busy, number: i, title: `Busy ${i}`, status: 'todo', priority: 0, creatorId: ownerId, assigneeId: ownerId, labels: [], rank: i * 1024 });
+    }
+  });
+  await owner.mutation(api.issues.create, { projectId: target, title: 'Wanted', assigneeId: ownerId });
+  expect((await call('issues', { project: 'Target', assignee: 'Rohit' })).map((i: any) => i.title)).toEqual(['Wanted']);
+});
+
 test('an agent cannot delete its own message once it can no longer comment where it is (SEC-5)', async () => {
   const t = setup();
   const owner = await signIn(t, 'Rohit');
@@ -313,4 +335,52 @@ test('an agent cannot delete its own message once it can no longer comment where
   const general = w!.channels.find((c) => !c.projectId)!._id;
   const left = await owner.query(api.messages.list, { channelId: general, paginationOpts: { numItems: 20, cursor: null } });
   expect(left.page.map((m) => m.message.body)).toEqual(['said while allowed']);
+});
+
+test('agent docs and boards are not crowded out by 500 archived ones', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Rohit');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
+  const { key } = await owner.mutation(api.keys.create, { workspaceId, label: 'Test device' });
+  const tokenHash = await sha256(key);
+  const call = (action: string, args: object = {}) => t.mutation(internal.agentApi.call, { tokenHash, agent: 'codex@test', action, args }) as Promise<any>;
+  await call('checkin');
+  const members = await owner.query(api.members.list, { workspaceId });
+  const ownerId = members.find((m) => m.member.role === 'owner')!.member._id;
+  await t.run(async (ctx: any) => {
+    const by = { workspaceId, createdBy: ownerId, updatedBy: ownerId, updatedAt: Date.now() };
+    for (let i = 1; i <= 500; i++) {
+      await ctx.db.insert('docs', { ...by, title: `Old ${i}`, markdown: '', archived: true });
+      await ctx.db.insert('boards', { ...by, name: `Old ${i}`, theme: 'light', board: '{}', snapshotAt: 0, archived: true });
+    }
+    await ctx.db.insert('docs', { ...by, title: 'Current', markdown: 'still here', archived: false });
+    await ctx.db.insert('boards', { ...by, name: 'Current', theme: 'light', board: '{}', snapshotAt: 0, archived: false });
+  });
+  expect((await call('docs')).map((d: any) => d.title)).toEqual(['Current']);
+  expect((await call('boards')).map((b: any) => b.name)).toEqual(['Current']);
+});
+
+test('checkin lists a visible notice behind 30 newer ones about what the agent cannot see', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Rohit');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
+  const hidden = await owner.mutation(api.projects.create, { workspaceId, name: 'Hidden' });
+  const open = await owner.mutation(api.projects.create, { workspaceId, name: 'Open' });
+  const { key } = await owner.mutation(api.keys.create, { workspaceId, label: 'Test device' });
+  const tokenHash = await sha256(key);
+  const call = (action: string, args: object = {}) => t.mutation(internal.agentApi.call, { tokenHash, agent: 'codex@test', action, args }) as Promise<any>;
+  await call('checkin');
+  const members = await owner.query(api.members.list, { workspaceId });
+  const agentId = members.find((m) => m.member.name === 'codex@test')!.member._id;
+  await owner.mutation(api.members.setAccess, { memberId: agentId, perms: { chat: 'none', issues: 'none', docs: 'none', boards: 'none', agents: 'none' } });
+  await owner.mutation(api.members.setAccess, { memberId: agentId, projectId: open, perms: { chat: 'view', issues: 'view', docs: 'view', boards: 'view', agents: 'none' } });
+  const seen = await owner.mutation(api.issues.create, { projectId: open, title: 'Seen' });
+  const unseen = await owner.mutation(api.issues.create, { projectId: hidden, title: 'Unseen' });
+  await t.run(async (ctx: any) => {
+    await ctx.db.insert('notifications', { workspaceId, recipientId: agentId, kind: 'assigned', title: 'Wanted', issueId: seen.id });
+    for (let i = 1; i <= 30; i++) {
+      await ctx.db.insert('notifications', { workspaceId, recipientId: agentId, kind: 'assigned', title: `Hidden ${i}`, issueId: unseen.id });
+    }
+  });
+  expect((await call('checkin')).waiting.map((n: any) => n.title)).toEqual(['Wanted']);
 });

@@ -9,7 +9,7 @@ import { query, type QueryCtx } from './_generated/server';
 import type { Doc } from './_generated/dataModel';
 import { existingAgent, feedMessages } from './agentApi';
 import { sha256 } from './keys';
-import { fail } from './lib/access';
+import { fail, keyAgents } from './lib/access';
 
 async function liveAgent(ctx: Parameters<typeof existingAgent>[0], token: string, agent: string) {
   const { key, me } = await existingAgent(ctx, await sha256(token), agent);
@@ -46,7 +46,7 @@ export const runnerWatch = query({
 
 /** What runnerWatch returns, exported so tests can measure it. */
 export async function runnerWork(ctx: QueryCtx, key: Doc<'apiKeys'>, me: Doc<'members'>, _device: string) {
-    const agents = (await ctx.db.query('members').withIndex('by_agentKeyId', (q) => q.eq('agent.keyId', key._id)).take(200)).filter((m) => !m.removed && m.workspaceId === me.workspaceId);
+    const agents = await keyAgents(ctx, key._id, me.workspaceId).take(200);
     // Expired runs are not offered: they can no longer start (agentApi run_claim), and they must not fill the window.
     const now = Date.now();
     const queued = [];

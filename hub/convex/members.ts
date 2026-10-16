@@ -1,7 +1,8 @@
 import { v } from 'convex/values';
 import { mutation, query } from './_generated/server';
 import schema, { perms as permsV, role as roleV } from './schema';
-import { clearGrants, FEATURES, fail, isAdmin, memberOf, permsFor, requireMember, visibleProjectIds } from './lib/access';
+import { clearGrants, currentMembers, FEATURES, fail, isAdmin, memberOf, permsFor, requireMember, visibleProjectIds } from './lib/access';
+import { takeVisible } from './lib/scan';
 import type { Id } from './_generated/dataModel';
 
 const memberOut = v.object({
@@ -22,12 +23,7 @@ export const list = query({
     const admin = isAdmin(me);
     const out = [];
     for (const kind of ['human', 'agent'] as const) {
-      const rows = await ctx.db
-        .query('members')
-        .withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', workspaceId).eq('kind', kind))
-        .take(500);
-      for (const m of rows) {
-        if (m.removed) continue;
+      for (const m of await currentMembers(ctx, workspaceId, kind).take(500)) {
         const user = m.userId ? await ctx.db.get('users', m.userId) : null;
         const status =
           kind === 'agent'
@@ -62,12 +58,7 @@ export const mentionable = query({
     if (!me) return [];
     const out = [];
     for (const kind of ['human', 'agent'] as const) {
-      const rows = await ctx.db
-        .query('members')
-        .withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', workspaceId).eq('kind', kind))
-        .take(500);
-      for (const m of rows) {
-        if (m.removed) continue;
+      for (const m of await currentMembers(ctx, workspaceId, kind).take(500)) {
         const user = m.userId ? await ctx.db.get('users', m.userId) : null;
         out.push({ id: m._id, name: m.name, kind, avatarUrl: user?.avatarUrl });
       }
@@ -106,14 +97,14 @@ export const ofProject = query({
     const admin = isAdmin(me);
     const out = [];
     for (const kind of ['human', 'agent'] as const) {
-      const rows = await ctx.db
-        .query('members')
-        .withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', project.workspaceId).eq('kind', kind))
-        .take(500);
-      for (const m of rows) {
-        if (m.removed) continue;
+      // Members with no access here are passed over without using up the 500.
+      const permsOf = new Map<Id<'members'>, Awaited<ReturnType<typeof permsFor>>>();
+      const { rows } = await takeVisible(currentMembers(ctx, project.workspaceId, kind), 500, async (m) => {
         const perms = await permsFor(ctx, m, projectId);
-        if (FEATURES.every((f) => perms[f] === 'none')) continue;
+        permsOf.set(m._id, perms);
+        return FEATURES.some((f) => perms[f] !== 'none');
+      });
+      for (const m of rows) {
         const scoped = await ctx.db
           .query('grants')
           .withIndex('by_memberId_and_projectId', (q) => q.eq('memberId', m._id).eq('projectId', projectId))
@@ -139,7 +130,7 @@ export const ofProject = query({
           role: m.role,
           avatarUrl: user?.avatarUrl,
           via,
-          perms: admin ? perms : undefined,
+          perms: admin ? permsOf.get(m._id) : undefined,
           doing: status?.doing,
           lastSeen: status?.lastSeen,
         });

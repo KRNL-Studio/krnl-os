@@ -366,6 +366,7 @@ export default defineSchema({
     .index('by_workspaceId', ['workspaceId'])
     .index('by_projectId_and_status_and_rank', ['projectId', 'status', 'rank'])
     .index('by_workspaceId_and_assigneeId', ['workspaceId', 'assigneeId'])
+    .index('by_projectId_and_assigneeId', ['projectId', 'assigneeId'])
     .index('by_projectId_and_number', ['projectId', 'number'])
     .index('by_folderId', ['folderId'])
     .searchIndex('search_title', { searchField: 'title', filterFields: ['workspaceId'] }),

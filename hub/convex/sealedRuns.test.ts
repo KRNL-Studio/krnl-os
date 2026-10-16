@@ -320,6 +320,18 @@ test("an old kit's runner is not handed someone else's run; it waits, saying why
   expect((await runOf(samRun)).waiting).toBeUndefined();
 });
 
+test("an old kit's runner still gets the owner's run behind 20 of someone else's that wait for the kit", async () => {
+  const { t, sam, owner, ids, runner, runOf } = await world();
+  const samRun = await sam.action(api.runs.start, { agentId: ids.codex, prompt: 'look around' });
+  await t.run(async (ctx: any) => {
+    const { _id, _creationTime, ...copy } = await runOf(samRun);
+    for (let i = 0; i < 19; i++) await ctx.db.insert('runs', copy);
+  });
+  const mine = await owner.action(api.runs.start, { agentId: ids.codex, prompt: 'tidy up' });
+  const offered = await runner.call('runner_poll', { device: 'mac', agents: ['claude-code@mac', 'codex@mac'] });
+  expect(offered.runs.map((r: { id: string }) => r.id)).toEqual([mine]);
+});
+
 test.each(['running', 'cancelled'] as const)('50 stuck owner %s runs never narrow or lock the device, including legacy marks', async (status) => {
   const { t, ws, ids, keyId, scoutReads, scout, owner, runner } = await world();
   await t.run(async (ctx: any) => {

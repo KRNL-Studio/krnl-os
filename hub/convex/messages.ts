@@ -4,7 +4,7 @@ import { mutation, query } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import schema, { messageKind } from './schema';
-import { access, assertCanAt, atLeast, fail, isAdmin, memberOf, permsAt, requireMember, widens } from './lib/access';
+import { access, assertCanAt, atLeast, currentMembers, fail, isAdmin, memberOf, permsAt, requireMember, widens } from './lib/access';
 import { mentionIds, plain } from './lib/mentions';
 import { notify } from './lib/notify';
 import { onAgentAddressed } from './lib/agentHooks';
@@ -210,12 +210,8 @@ export async function post(ctx: MutationCtx, me: Doc<'members'>, a: PostArgs): P
   }
   // A question that names nobody goes to the workspace's owners.
   if (a.needsReply && !mentions.length && me.kind === 'agent') {
-    const humans = await ctx.db
-      .query('members')
-      .withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', me.workspaceId).eq('kind', 'human'))
-      .take(200);
-    for (const h of humans) {
-      if (h.role !== 'owner' || h.removed) continue;
+    const owners = await currentMembers(ctx, me.workspaceId, 'human').filter((q) => q.eq(q.field('role'), 'owner')).take(200);
+    for (const h of owners) {
       await notify(ctx, h._id, {
         workspaceId: me.workspaceId,
         kind: 'question',
