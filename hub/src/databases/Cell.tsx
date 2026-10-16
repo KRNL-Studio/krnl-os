@@ -1,4 +1,4 @@
-import { memo, useState } from 'react';
+import { memo, useLayoutEffect, useRef, useState } from 'react';
 import { Check, Pencil, X } from 'lucide-react';
 import { Markdown } from '@/chat/Markdown';
 import { Badge } from '@/components/ui/badge';
@@ -125,6 +125,38 @@ function computedCheckbox(property: Property) {
 
 const valueClass = (wrap: boolean, empty: boolean) =>
   `min-w-0 ${wrap ? 'whitespace-normal break-words' : 'truncate'} ${empty ? 'text-muted-foreground' : ''}`;
+
+/** Long text on a row page shows four lines, with Show more when there is more. */
+function Clamp({ children }: { children: React.ReactNode }) {
+  const box = useRef<HTMLDivElement>(null);
+  const [open, setOpen] = useState(false);
+  const [overflows, setOverflows] = useState(false);
+  useLayoutEffect(() => {
+    const element = box.current;
+    if (!element || open) return;
+    const check = () => setOverflows(element.scrollHeight > element.clientHeight + 1);
+    check();
+    const observer = new ResizeObserver(check);
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, [open, children]);
+  return (
+    <div className="min-w-0">
+      <div ref={box} className={open ? '' : 'line-clamp-4'}>
+        {children}
+      </div>
+      {(overflows || open) && (
+        <button
+          type="button"
+          className="mt-0.5 text-xs font-medium text-muted-foreground hover:text-foreground"
+          onClick={() => setOpen(!open)}
+        >
+          {open ? 'Show less' : 'Show more'}
+        </button>
+      )}
+    </div>
+  );
+}
 
 /** The pencil sits beside the value, never over it, so long values are not clipped by it. */
 function EditButton({ label, onClick }: { label: string; onClick: () => void }) {
@@ -368,7 +400,13 @@ function TextCell({
       </button>
     );
   else if (property.type === 'text' && text)
-    body = <Markdown body={text} names={names} className={`db-inline-text ${wrap ? '' : 'truncate'}`} />;
+    body = wrap ? (
+      <Clamp>
+        <Markdown body={text} names={names} className="db-wrap-text" />
+      </Clamp>
+    ) : (
+      <Markdown body={text} names={names} className="db-inline-text truncate" />
+    );
   else if (href)
     body = (
       <a
@@ -382,8 +420,19 @@ function TextCell({
     );
   else body = <span className={valueClass(wrap, !text)}>{text || 'Empty'}</span>;
   return (
-    <div className="flex min-w-0 items-start gap-1" onDoubleClick={begin}>
-      <div className="min-w-0 flex-1" data-cell-text>
+    <div
+      className="flex min-w-0 items-start gap-1"
+      onDoubleClick={begin}
+      // On a row page a click on the value starts editing, as in a form; links and buttons keep their own click.
+      onClick={
+        wrap && canEdit
+          ? (event) => {
+              if (!(event.target as HTMLElement).closest('a, button')) begin();
+            }
+          : undefined
+      }
+    >
+      <div className={wrap ? 'min-w-0' : 'min-w-0 flex-1'} data-cell-text>
         {body}
       </div>
       {canEdit && <EditButton label={label} onClick={begin} />}
@@ -461,7 +510,7 @@ function DateCell({
     >
       <div className="flex min-w-0 items-start gap-1">
         <PopoverTrigger
-          className="min-w-0 flex-1 rounded-sm text-left"
+          className={`min-w-0 rounded-sm text-left ${wrap ? '' : 'flex-1'}`}
           aria-label={`Edit ${property.name}`}
           title={shown}
         >

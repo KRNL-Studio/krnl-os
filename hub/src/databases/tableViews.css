@@ -486,27 +486,27 @@
 /* Database title block: icon tile, the name once, an optional description and a stats line. */
 .db-title-row {
   display: flex;
-  align-items: flex-start;
-  gap: 14px;
+  align-items: center;
+  gap: 12px;
   min-width: 0;
 }
 .db-title-icon {
   display: inline-grid;
   place-items: center;
   flex-shrink: 0;
-  width: 48px;
-  height: 48px;
-  border-radius: 12px;
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
   background: var(--accent-50);
   color: var(--accent-500);
-  font-size: 1.375rem;
+  font-size: 1.25rem;
 }
 .db-title-open {
   flex: none;
-  height: 26px;
-  margin-left: 6px;
-  padding: 0 8px;
-  border-radius: 6px;
+  height: 22px;
+  width: 44px;
+  padding: 0;
+  border-radius: 5px;
   border: 1px solid var(--border);
   background: var(--background);
   color: var(--foreground);
@@ -518,8 +518,8 @@
   background: var(--muted);
 }
 .db-title-icon > svg {
-  width: 24px;
-  height: 24px;
+  width: 20px;
+  height: 20px;
   stroke-width: 1.75;
 }
 .db-title {
@@ -529,10 +529,10 @@
   padding: 0;
   border: 0;
   background: transparent;
-  font-size: clamp(1.5rem, 3vw, 2rem);
+  font-size: clamp(1.375rem, 2.4vw, 1.75rem);
   font-weight: 700;
   letter-spacing: -0.01em;
-  line-height: 1.15;
+  line-height: 1.2;
   color: var(--foreground);
   outline: none;
 }
@@ -548,12 +548,64 @@
   color: var(--muted-foreground);
 }
 .db-stats {
-  margin-top: 6px;
+  margin-top: 2px;
   font-size: 0.8125rem;
   color: var(--muted-foreground);
 }
 .db-database-toolbar {
-  margin-top: 20px;
+  margin-top: 14px;
+}
+/* Phone: a compact header, so the rows start in the top third of the screen. The icon goes, the
+   tools shrink to icons beside the search field, and New row lives in the bottom bar. */
+@media (max-width: 639px) {
+  .db-title-icon {
+    display: none;
+  }
+  .db-title {
+    font-size: 1.375rem;
+  }
+  .db-database-toolbar {
+    margin-top: 8px;
+    gap: 6px;
+  }
+  .db-view-toolbar .db-toolbar-row {
+    flex-direction: row;
+    align-items: center;
+  }
+  .db-view-toolbar .db-toolbar-end {
+    order: -1;
+    flex: 1 1 auto;
+    width: auto;
+  }
+  .db-view-toolbar .db-toolbar-end > :not(.db-search-field) {
+    display: none;
+  }
+  .db-view-toolbar .db-toolbar-tools {
+    flex: none;
+    overflow: visible;
+    padding-right: 0;
+    mask-image: none;
+  }
+  .db-view-toolbar .db-toolbar-tools .db-tool {
+    width: 40px;
+    padding: 0;
+    justify-content: center;
+  }
+  .db-view-toolbar .db-toolbar-tools .db-tool .db-tool-label {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+  .db-view-toolbar .db-toolbar-tools .db-tool .db-count-badge {
+    position: absolute;
+    top: -4px;
+    right: -4px;
+  }
+  .db-view-toolbar .db-search-field input {
+    height: 40px;
+  }
 }
 .db-view-tile[aria-pressed='true'] {
   border-color: var(--accent-500);

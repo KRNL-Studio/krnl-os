@@ -160,6 +160,22 @@ test('cell history, atomic rollback, key upsert, and batch undo preserve later w
     ),
   ).toBe(true);
 });
+test('row history says how many rows each batch touched, so Undo can name what it reverts', async () => {
+  const { owner, databaseId } = await fixture();
+  const imported = await owner.mutation(api.databases.rowsAdd, {
+    databaseId,
+    rows: [{ title: 'Acme' }, { title: 'Bee' }, { title: 'Cat' }],
+  });
+  await owner.mutation(api.databases.rowsUpdate, {
+    databaseId,
+    edits: [{ rowId: imported.ids[0], values: { amount: 4 } }],
+  });
+  const history = (await owner.query(api.databases.history, { databaseId, rowId: imported.ids[0] })).page;
+  const created = history.find((c: any) => c.propertyId === '__created');
+  const edited = history.find((c: any) => c.propertyId === 'amount');
+  expect(created).toMatchObject({ batchId: imported.batchId, batchRows: 3, batchMore: false });
+  expect(edited).toMatchObject({ batchRows: 1, batchMore: false });
+});
 test('all Phase 1 types validate and untrusted SQL inputs remain parameters', () => {
   expect(propertyTypes.slice(0, 18)).toHaveLength(18);
   const values: Record<string, unknown> = {

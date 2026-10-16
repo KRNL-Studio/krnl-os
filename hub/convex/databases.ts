@@ -927,10 +927,31 @@ export const history = query({
       .filter((q) => q.neq(q.field('pending'), true))
       .order('desc')
       .paginate({ numItems: 100, cursor: a.cursor ?? null });
+    // How many rows each batch touched, so the row page can say what "Undo" reverts. A sample of
+    // changes is counted; `batchMore` says the batch is larger than the sample shows.
+    const batches = new Map<string, { rows: number; more: boolean }>();
+    for (const batchId of new Set(page.page.map((c) => c.batchId))) {
+      // Older changes have no undoDatabaseId; undo reads those by databaseId, and so does this count.
+      let sample = await ctx.db
+        .query('databaseChanges')
+        .withIndex('by_undoDatabaseId_and_batchId', (q) => q.eq('undoDatabaseId', a.databaseId).eq('batchId', batchId))
+        .take(501);
+      if (!sample.length)
+        sample = await ctx.db
+          .query('databaseChanges')
+          .withIndex('by_databaseId_and_batchId', (q) => q.eq('databaseId', a.databaseId).eq('batchId', batchId))
+          .take(501);
+      batches.set(batchId, { rows: new Set(sample.map((c) => c.rowId)).size, more: sample.length > 500 });
+    }
     return {
       ...page,
       page: await Promise.all(
-        page.page.map(async (c) => ({ ...c, author: (await ctx.db.get('members', c.by))?.name ?? 'Someone' })),
+        page.page.map(async (c) => ({
+          ...c,
+          author: (await ctx.db.get('members', c.by))?.name ?? 'Someone',
+          batchRows: Math.max(1, batches.get(c.batchId)?.rows ?? 1),
+          batchMore: batches.get(c.batchId)?.more ?? false,
+        })),
       ),
     };
   },

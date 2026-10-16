@@ -5,6 +5,7 @@ import type { ViewProps } from './Views';
 import { Button } from '@/components/ui/button';
 import { Cell } from './Cell';
 import { useRows } from './useRows';
+import { presentValue } from './presentation';
 import { dayNumber, shiftDay, timelineDates, timelineEdit, timelineWindow } from '../../shared/databaseTimeline';
 import { displayValue, type DatabaseRow, type ViewRequest } from '../../shared/databases';
 
@@ -183,7 +184,7 @@ export function Timeline(props: ViewProps) {
             lanes.get(key)!.push(row);
           }
           return [...lanes].flatMap(([key, rows]) => [
-            { key, label: displayValue(rows[0].values[group.id], group) || 'Empty' },
+            { key, label: presentValue(rows[0].values[group.id], group) || 'Empty' },
             ...(collapsed.has(key) ? [] : rows.map((row) => ({ row, key: row._id }))),
           ]);
         })();

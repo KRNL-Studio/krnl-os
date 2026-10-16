@@ -31,6 +31,7 @@ import { Button } from '@/components/ui/button';
 import { Badge, type BadgeTone } from '@/components/ui/badge';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { optionHex, optionTone } from './optionTone';
+import { presentValue } from './presentation';
 import { boardMove, calendarDays, onDay, reschedule } from '../../shared/databaseViews';
 import {
   displayValue,
@@ -531,7 +532,7 @@ function Board(props: ViewProps) {
                 }}
               >
                 <span className="truncate">
-                  {c.name === 'Unknown option' ? 'Unknown option' : displayValue(c.value, group) || c.name}
+                  {c.name === 'Unknown option' ? 'Unknown option' : presentValue(c.value, group) || c.name}
                 </span>
                 <span className="tabular-nums text-muted-foreground">{count}</span>
               </button>
@@ -548,7 +549,7 @@ function Board(props: ViewProps) {
       >
         {lanes.map((lane) => (
           <div key={JSON.stringify(lane)} className="mb-5">
-            {swimlane && <h3 className="text-base font-medium mb-2">{displayValue(lane, swimlane) || 'Empty'}</h3>}
+            {swimlane && <h3 className="text-base font-medium mb-2">{presentValue(lane, swimlane) || 'Empty'}</h3>}
             <div style={{ width: virtual.getTotalSize(), height: 'min(66dvh,660px)', position: 'relative' }}>
               {virtual.getVirtualItems().map((v) => {
                 const c = columns[v.index];

@@ -1,14 +1,48 @@
 /** Row geometry for the table canvas. One pass decides every row's height, so the virtualizer and the painter agree. */
 
-export const ROW_HEIGHT = 44;
+export const ROW_HEIGHT = 36;
 /** A row whose title wraps to two lines. */
-export const TWO_LINE_ROW_HEIGHT = 58;
-export const TITLE_LINE_HEIGHT = 18;
-/** Room kept free at the end of a title cell for the hover controls (Open and the row menu). */
-export const TITLE_RESERVED = 66;
+export const TWO_LINE_ROW_HEIGHT = 50;
+export const TITLE_LINE_HEIGHT = 17;
+export const HEADER_HEIGHT = 34;
+/** Room kept at the end of a title cell. The hover controls (Open and the row menu) sit over the text. */
+export const TITLE_RESERVED = 12;
 /** Indent per level of the subitem tree, plus the width of the expand control. */
 export const TREE_INDENT = 20;
 export const TREE_CONTROL_WIDTH = 24;
+/** The row checkbox sits at the start of every title cell. */
+export const CHECK_GUTTER = 30;
+export const CHECK_SIZE = 14;
+export const NAME_COLUMN_WIDTH = 240;
+export const COLUMN_WIDTH = 160;
+/** Option pills inside a cell. */
+export const PILL_HEIGHT = 22;
+
+/** Where a title cell's hover controls sit, in pixels from the cell's left edge. */
+export function titleControls(width: number, menu: boolean) {
+  const menuBox = menu ? { left: width - 28, width: 22 } : null;
+  const open = { left: (menuBox ? menuBox.left : width - 6) - 4 - 44, width: 44 };
+  return { open, menu: menuBox };
+}
+
+/** What a click at `x` (from the title cell's left edge) means. */
+export function titleHit(
+  x: number,
+  width: number,
+  { menu, depth, tree }: { menu: boolean; depth: number; tree: boolean },
+): 'check' | 'toggle' | 'open' | 'menu' | 'cell' {
+  if (x < CHECK_GUTTER) return 'check';
+  const toggleLeft = CHECK_GUTTER + depth * TREE_INDENT;
+  if (tree && x >= toggleLeft && x < toggleLeft + TREE_CONTROL_WIDTH) return 'toggle';
+  const controls = titleControls(width, menu);
+  if (controls.menu && x >= controls.menu.left && x < controls.menu.left + controls.menu.width) return 'menu';
+  if (x >= controls.open.left && x < controls.open.left + controls.open.width) return 'open';
+  return 'cell';
+}
+
+/** Where the title text starts: after the checkbox, and after the tree control when the view has sub-items. */
+export const titleIndent = (depth: number, tree: boolean) =>
+  CHECK_GUTTER + (tree ? depth * TREE_INDENT + TREE_CONTROL_WIDTH : 0);
 
 export type TextMeasure = (text: string) => number;
 

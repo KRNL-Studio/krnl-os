@@ -10,7 +10,8 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { PageHeader } from '@/shell/PageHeader';
 import { homeCrumb } from '@/shell/crumbs';
-import { useWorkspace } from '@/shell/workspace';
+import { useWorkspace, type WorkspaceData } from '@/shell/workspace';
+import type { Crumb } from '@/components/ui/breadcrumb';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover';
@@ -38,6 +39,7 @@ import { Forms, WatchDatabase } from './Forms';
 import { TableGrid, type HiddenRows } from './TableGrid';
 import { OtherViews } from './Views';
 import { ConfirmDialog } from './Confirm';
+import { bulkBatches, type BulkEdit } from './bulk';
 import { requestForView } from '../../shared/databaseViewRequest';
 import { useRows, type RowSource } from './useRows';
 import {
@@ -132,7 +134,6 @@ function Database({ databaseId }: { databaseId: Id<'databases'> }) {
     );
   const { database, views, canEdit } = data;
   const view = views.find((v) => v._id === viewId) ?? views[0];
-  const base = `/w/${database.workspaceId}${database.projectId ? `/p/${database.projectId}` : ''}`;
   const createView = async (type: ViewType, name: string) => {
     const id = await saveView({
       databaseId,
@@ -153,8 +154,8 @@ function Database({ databaseId }: { databaseId: Id<'databases'> }) {
   return (
     // The phone's bottom bar is fixed over the page, so leave room under the last row.
     <div className="flex min-w-0 flex-col max-md:pb-24">
-      <PageHeader trail={[homeCrumb(w, database.projectId), { label: 'Knowledge', to: `${base}/docs` }]} />
-      <div className="min-w-0 px-4 pt-6 sm:px-6">
+      <PageHeader trail={databaseTrail(w, database)} />
+      <div className="min-w-0 px-4 pt-4 sm:px-6 sm:pt-5">
         <div className="db-title-row">
           <span className="db-title-icon" aria-hidden>
             {database.icon ?? <Table2 />}
@@ -421,6 +422,18 @@ function Database({ databaseId }: { databaseId: Id<'databases'> }) {
   );
 }
 
+/** Project › Knowledge › Folder › Database, as a document's trail reads. The database is the current page. */
+function databaseTrail(w: WorkspaceData, database: Doc<'databases'>): Crumb[] {
+  const knowledge = `/w/${database.workspaceId}${database.projectId ? `/p/${database.projectId}` : ''}/docs`;
+  const folder = database.folderId ? w.folders.find((f) => f._id === database.folderId) : undefined;
+  return [
+    homeCrumb(w, database.projectId),
+    { label: database.projectId ? 'Knowledge' : 'All knowledge', to: knowledge },
+    ...(folder ? [{ label: folder.name, to: knowledge }] : []),
+    { label: database.name },
+  ];
+}
+
 /** The database name. A live update from another session does not replace a name the user is typing. */
 function DatabaseName({ databaseId, name, readOnly }: { databaseId: Id<'databases'>; name: string; readOnly: boolean }) {
   const rename = useMutation(api.databases.update);
@@ -683,6 +696,41 @@ export function DatabaseView({
       toast.error(errorText(e));
     }
   };
+  const undoBatch = async (batchId: string) => {
+    let cursor: string | undefined;
+    const undoId = crypto.randomUUID();
+    let conflicts = 0;
+    do {
+      const result = await undo({ databaseId, batchId, undoId, cursor });
+      cursor = result.cursor ?? undefined;
+      conflicts += result.conflicts;
+    } while (cursor);
+    toast.success(conflicts ? `Undone. ${conflicts} later changes kept.` : 'Undone');
+  };
+  // Bulk actions on checked rows: one batch, so Undo reverts the whole action.
+  const bulkWrite = async (rows: DatabaseRow[], change: BulkEdit, done: string) => {
+    const batchId = crypto.randomUUID();
+    try {
+      for (const edits of bulkBatches(
+        rows.map((r) => r._id as Id<'databaseRows'>),
+        change,
+      ))
+        await update({ databaseId, batchId, edits });
+    } catch (e) {
+      toast.error(errorText(e));
+      throw e;
+    } finally {
+      setLastBatch(batchId);
+    }
+    toast.success(done, {
+      action: { label: 'Undo', onClick: () => void undoBatch(batchId).catch((e) => toast.error(errorText(e))) },
+    });
+  };
+  const rowCount = (n: number) => `${n.toLocaleString('en-IN')} ${n === 1 ? 'row' : 'rows'}`;
+  const bulk = {
+    set: (rows: DatabaseRow[], values: Values) => bulkWrite(rows, { values }, `Updated ${rowCount(rows.length)}`),
+    archive: (rows: DatabaseRow[]) => bulkWrite(rows, { archive: true }, `Archived ${rowCount(rows.length)}`),
+  };
   const filtersOn = !!config.filters || !!search;
   const newRow = useNewRow(databaseId, add, setLastBatch);
   const phone = useIsMobile();
@@ -758,16 +806,8 @@ export function DatabaseView({
                 <DropdownMenuItem
                   onClick={async () => {
                     try {
-                      let cursor: string | undefined;
-                      const undoId = crypto.randomUUID();
-                      let conflicts = 0;
-                      do {
-                        const result = await undo({ databaseId, batchId: lastBatch, undoId, cursor });
-                        cursor = result.cursor ?? undefined;
-                        conflicts += result.conflicts;
-                      } while (cursor);
+                      await undoBatch(lastBatch);
                       setLastBatch(undefined);
-                      toast.success(conflicts ? `Undone. ${conflicts} later changes kept.` : 'Batch undone');
                     } catch (e) {
                       toast.error(errorText(e));
                     }
@@ -925,6 +965,7 @@ export function DatabaseView({
                     open={(row) => setPeekId(row._id as Id<'databaseRows'>)}
                     configure={change}
                     upload={upload}
+                    bulk={bulk}
                   />
                 ) : (
                   <>
@@ -980,7 +1021,7 @@ export function DatabaseView({
           if (!open) setPeekId(null);
         }}
       >
-        <SheetContent className="db-row-peek w-full! max-w-2xl! overflow-y-auto">
+        <SheetContent showCloseButton={false} className="db-row-peek w-full! max-w-2xl! overflow-y-auto p-0">
           <SheetHeader className="sr-only">
             <SheetTitle>Row page</SheetTitle>
             <SheetDescription>Properties, notes and comments.</SheetDescription>

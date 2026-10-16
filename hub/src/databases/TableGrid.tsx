@@ -14,10 +14,22 @@ import { bounds, copyRange, pasteRange, type Coordinate } from './clipboard';
 import { optionTone } from './optionTone';
 import { gridLabels } from './gridLabels';
 import { presentValue } from './presentation';
-import { ROW_HEIGHT, TREE_CONTROL_WIDTH, TREE_INDENT, layoutRows, type RowLayout, type TextMeasure } from './rowLayout';
+import {
+  COLUMN_WIDTH,
+  NAME_COLUMN_WIDTH,
+  ROW_HEIGHT,
+  layoutRows,
+  titleIndent,
+  type RowLayout,
+  type TextMeasure,
+} from './rowLayout';
+import { PropertyIcon } from './PropertyIcon';
+import { BulkBar } from './BulkActions';
+import { toggleChecked } from './bulk';
 import {
   automatic,
   displayValue,
+  type CellValue,
   groupId,
   groupLabel,
   type DatabaseRow,
@@ -55,6 +67,11 @@ type Props = {
   open: (row: DatabaseRow) => void;
   configure: (config: ViewConfig) => void;
   upload?: (row: DatabaseRow, property: Property, files: File[]) => void;
+  /** Bulk actions on checked rows. Without them the table has no row checkboxes' actions, only the count. */
+  bulk?: {
+    set: (rows: DatabaseRow[], values: Values) => Promise<void>;
+    archive: (rows: DatabaseRow[]) => Promise<void>;
+  };
 };
 
 /** Selection is stored by row id, so an insert or reorder elsewhere moves it with its record. */
@@ -81,6 +98,7 @@ export function TableGrid({
   open,
   configure,
   upload,
+  bulk,
 }: Props) {
   const mobile = useIsMobile();
   const [collapsedItems, setCollapsedItems] = useState<Set<string>>(new Set());
@@ -98,6 +116,11 @@ export function TableGrid({
   const [endState, setEnd] = useState<Coordinate>(anchorState);
   const [collapsed, setCollapsed] = useState<Set<string>>(new Set());
   const [resizeWidths, setResizeWidths] = useState<Record<string, number>>({});
+  // No cell is active until the grid is clicked or reached by keyboard, so a fresh table shows no controls.
+  const [engaged, setEngaged] = useState(false);
+  const [checked, setChecked] = useState<Set<string>>(new Set());
+  const checkAnchor = useRef<number | null>(null);
+  const resizing = useRef(false);
   // Titles are measured in the loaded font, so the layout is redone once the fonts arrive.
   const [fontEpoch, setFontEpoch] = useState(0);
   useEffect(() => {
@@ -127,25 +150,26 @@ export function TableGrid({
       properties.map((p) => ({
         id: p.id,
         accessorFn: (r: DatabaseRow) => r.values[p.id],
-        size: resizeWidths[p.id] ?? config.widths?.[p.id] ?? (p.type === 'title' ? 360 : 180),
+        size: resizeWidths[p.id] ?? config.widths?.[p.id] ?? (p.type === 'title' ? NAME_COLUMN_WIDTH : COLUMN_WIDTH),
       })),
     [properties, config.widths, resizeWidths],
   );
   // Each row's height (a title that wraps to two lines is taller) and the title's lines, from one pass.
-  const titleWidth = titleIndex >= 0 ? (columns[titleIndex]?.size ?? 360) : 0;
+  const titleWidth = titleIndex >= 0 ? (columns[titleIndex]?.size ?? NAME_COLUMN_WIDTH) : 0;
+  const tree = rows.some((r) => r.hasChildren || (r.ancestors?.length ?? 0) > 0);
   const layout: RowLayout = useMemo(() => {
     const titles = titleIndex >= 0 ? gridLabels(members) : undefined;
     const measure = measureIn(`13px ${getComputedStyle(document.body).fontFamily}`);
     return layoutRows(
       rows.map((row) => ({
         title: titles && titleIndex >= 0 ? titles(row, properties[titleIndex]) : null,
-        indent: (row.ancestors?.length ?? 0) * TREE_INDENT + TREE_CONTROL_WIDTH,
+        indent: titleIndent(row.ancestors?.length ?? 0, tree),
       })),
       titleWidth,
       measure,
     );
     // eslint-disable-next-line react-hooks/exhaustive-deps -- fontEpoch re-measures once the web fonts load.
-  }, [rows, members, properties, titleIndex, titleWidth, fontEpoch]);
+  }, [rows, members, properties, titleIndex, titleWidth, tree, fontEpoch]);
   // Rows that left the top of the page (or joined it) move the scroll position by their own heights.
   const previousHeights = useRef<number[]>([]);
   useLayoutEffect(() => {
@@ -177,7 +201,7 @@ export function TableGrid({
     horizontal: true,
     count: allColumns.length,
     getScrollElement: () => scroll.current,
-    estimateSize: (i) => columns[i]?.size ?? 180,
+    estimateSize: (i) => columns[i]?.size ?? COLUMN_WIDTH,
     overscan: 2,
     useFlushSync: false,
   });
@@ -206,6 +230,7 @@ export function TableGrid({
   ].sort((a, b) => a - b);
   const startOf = (index: number) => columns.slice(0, index).reduce((sum, c) => sum + c.size, 0);
   const select = (next: Coordinate, extend = false) => {
+    setEngaged(true);
     const withId = { ...next, id: rows[next.row]?._id };
     if (!extend) setAnchor(withId);
     setEnd(withId);
@@ -217,6 +242,37 @@ export function TableGrid({
     virtualRows.scrollToIndex(next.row);
     virtualColumns.scrollToIndex(next.column);
   };
+  // Checked rows that are still loaded; an archived row drops out of the count by itself.
+  const checkable = rows.filter((r) => !r.contextOnly);
+  const checkedRows = checkable.filter((r) => checked.has(r._id));
+  const toggleCheck = (index: number, range: boolean) => {
+    // Read the anchor now: the state updater runs later, after the anchor has moved to this row.
+    const anchor = checkAnchor.current;
+    const ids = rows.map((r) => (r.contextOnly ? '' : r._id));
+    setChecked((current) => toggleChecked(current, ids, index, anchor, range));
+    checkAnchor.current = index;
+  };
+  const clearChecked = () => {
+    setChecked(new Set());
+    checkAnchor.current = null;
+  };
+  const allChecked = checkable.length > 0 && checkedRows.length === checkable.length;
+  const bulkBar = checkedRows.length > 0 && (
+    <BulkBar
+      count={checkedRows.length}
+      properties={properties}
+      members={members}
+      editable={editable && !!bulk}
+      onSet={async (property: Property, value: CellValue) => {
+        await bulk?.set(checkedRows, { [property.id]: value });
+      }}
+      onArchive={async () => {
+        await bulk?.archive(checkedRows);
+        clearChecked();
+      }}
+      onClear={clearChecked}
+    />
+  );
   const group = config.groupBy && properties.find((p) => p.id === config.groupBy);
   const hidden: HiddenRows = { groups: collapsed, items: collapsedItems };
   const styles = (index: number) => ({
@@ -282,13 +338,33 @@ export function TableGrid({
           aria-rowcount={inputRows.some((r) => r.contextOnly) ? -1 : metadata.total + 1}
           aria-colcount={properties.length}
           aria-activedescendant={
-            rows[end.row] && rowItems.some((v) => v.index === end.row) && properties[end.column]
+            engaged && rows[end.row] && rowItems.some((v) => v.index === end.row) && properties[end.column]
               ? `${cellPrefix}-${rows[end.row]._id}-${properties[end.column].id}`
               : undefined
           }
           tabIndex={0}
           onKeyDown={(event) => {
             if (event.target !== event.currentTarget) return;
+            // A modifier on its own (Shift for a range of checkboxes) does not activate a cell.
+            if (['Shift', 'Control', 'Alt', 'Meta'].includes(event.key)) return;
+            if (!engaged) {
+              setEngaged(true);
+              if (event.key.startsWith('Arrow')) {
+                event.preventDefault();
+                return;
+              }
+            }
+            if (event.key === 'Escape' && checked.size) {
+              event.preventDefault();
+              clearChecked();
+              return;
+            }
+            // Shift+Space ticks the active row, as spreadsheets select a row.
+            if (event.key === ' ' && event.shiftKey && rows[end.row] && !rows[end.row].contextOnly) {
+              event.preventDefault();
+              toggleCheck(end.row, false);
+              return;
+            }
             const current = rows[end.row];
             // With every property hidden there is no active cell; nothing below may index into properties.
             if (!current || !properties[end.column]) return;
@@ -398,7 +474,14 @@ export function TableGrid({
                 key={properties[i].id}
                 style={styles(i)}
                 draggable={editable}
-                onDragStart={(e) => e.dataTransfer.setData('text/atlas-property', properties[i].id)}
+                onDragStart={(e) => {
+                  // A drag that starts on the resize handle resizes; it must not also move the column.
+                  if (resizing.current) {
+                    e.preventDefault();
+                    return;
+                  }
+                  e.dataTransfer.setData('text/atlas-property', properties[i].id);
+                }}
                 onDragOver={(e) => e.preventDefault()}
                 onDrop={(e) => {
                   e.preventDefault();
@@ -410,32 +493,49 @@ export function TableGrid({
                   }
                 }}
               >
-                <span className="truncate">{properties[i].name}</span>
-                {editable && (
-                  <button
-                    className="db-resize"
-                    aria-label={`Resize ${properties[i].name}`}
-                    onPointerDown={(e) => {
-                      e.preventDefault();
-                      const x = e.clientX;
-                      const width = columns[i].size;
-                      const clamp = (value: number) => Math.max(60, Math.min(1000, value));
-                      const move = (e: PointerEvent) => {
-                        const next = clamp(width + e.clientX - x);
-                        setResizeWidths((current) => ({ ...current, [properties[i].id]: next }));
-                      };
-                      const up = (e: PointerEvent) => {
-                        document.removeEventListener('pointermove', move);
-                        configure({
-                          ...config,
-                          widths: { ...config.widths, [properties[i].id]: clamp(width + e.clientX - x) },
-                        });
-                      };
-                      document.addEventListener('pointermove', move);
-                      document.addEventListener('pointerup', up, { once: true });
-                    }}
-                  />
+                {properties[i].type === 'title' && (
+                  <label className="db-row-check" title={allChecked ? 'Clear selection' : 'Select all loaded rows'}>
+                    <input
+                      type="checkbox"
+                      className="db-check"
+                      aria-label={allChecked ? 'Clear selection' : 'Select all loaded rows'}
+                      checked={allChecked}
+                      ref={(input) => {
+                        if (input) input.indeterminate = checkedRows.length > 0 && !allChecked;
+                      }}
+                      onChange={() => (allChecked ? clearChecked() : setChecked(new Set(checkable.map((r) => r._id))))}
+                    />
+                  </label>
                 )}
+                <PropertyIcon type={properties[i].type} className="db-header-icon" />
+                <span className="truncate">{properties[i].name}</span>
+                <button
+                  className="db-resize"
+                  aria-label={`Resize ${properties[i].name}`}
+                  title="Drag to resize"
+                  onPointerDown={(e) => {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    resizing.current = true;
+                    const x = e.clientX;
+                    const width = columns[i].size;
+                    const clamp = (value: number) => Math.max(60, Math.min(1000, value));
+                    const move = (e: PointerEvent) => {
+                      const next = clamp(width + e.clientX - x);
+                      setResizeWidths((current) => ({ ...current, [properties[i].id]: next }));
+                    };
+                    const up = (e: PointerEvent) => {
+                      resizing.current = false;
+                      document.removeEventListener('pointermove', move);
+                      configure({
+                        ...config,
+                        widths: { ...config.widths, [properties[i].id]: clamp(width + e.clientX - x) },
+                      });
+                    };
+                    document.addEventListener('pointermove', move);
+                    document.addEventListener('pointerup', up, { once: true });
+                  }}
+                />
               </div>
             ))}
           </div>
@@ -461,6 +561,10 @@ export function TableGrid({
             collapsedItems={collapsedItems}
             toggleItem={toggleItem}
             select={select}
+            checked={checked}
+            toggleCheck={toggleCheck}
+            engaged={engaged}
+            tree={tree}
           />
           {config.totals && Object.keys(config.totals).length > 0 && (
             <div className="db-grid-totals" role="row" style={{ width: virtualColumns.getTotalSize() }}>
@@ -474,6 +578,7 @@ export function TableGrid({
             </div>
           )}
         </div>
+        {bulkBar}
       </div>
       {footer}
     </div>
@@ -523,10 +628,10 @@ function GroupChips({
         );
       })}
       {metadata.groupsTruncated && (
-          <span className="text-xs text-muted-foreground">
-            +{(metadata.groupsTotal - metadata.groups.length).toLocaleString('en-IN')} more groups
-          </span>
-        )}
+        <span className="text-xs text-muted-foreground">
+          +{(metadata.groupsTotal - metadata.groups.length).toLocaleString('en-IN')} more groups
+        </span>
+      )}
     </div>
   );
 }
@@ -551,7 +656,9 @@ export function RowsFooter({
   return (
     <div className="db-table-footer">
       <span className="tabular-nums">
-        {shown > 0 ? `Showing ${n(first)}–${n(first + shown - 1)} of ${n(total)}` : `${n(total)} ${total === 1 ? 'row' : 'rows'}`}
+        {shown > 0
+          ? `Showing ${n(first)}–${n(first + shown - 1)} of ${n(total)}`
+          : `${n(total)} ${total === 1 ? 'row' : 'rows'}`}
       </span>
       {hasMore && (
         <Button variant="ghost" size="sm" disabled={loading} onClick={loadMore}>

@@ -1,5 +1,15 @@
 import { expect, test } from 'vitest';
-import { ROW_HEIGHT, TWO_LINE_ROW_HEIGHT, layoutRows, rowAt, rowBand, titleLines } from './rowLayout';
+import {
+  CHECK_GUTTER,
+  ROW_HEIGHT,
+  TWO_LINE_ROW_HEIGHT,
+  layoutRows,
+  rowAt,
+  rowBand,
+  titleHit,
+  titleIndent,
+  titleLines,
+} from './rowLayout';
 
 /** A monospaced test font: each character is 7 pixels wide. */
 const measure = (text: string) => text.length * 7;
@@ -26,8 +36,8 @@ test('rows are as tall as their titles need, and tops stack in display order', (
     { title: null, indent: 24 },
     { title: 'Short again', indent: 44 },
   ];
-  const layout = layoutRows(rows, 200, measure);
-  // The title gets 200 - 66 - indent pixels: 110 at indent 24, 90 at indent 44.
+  const layout = layoutRows(rows, 140, measure);
+  // The title gets 140 - 12 - indent pixels: 104 at indent 24, 84 at indent 44.
   expect(layout.heights).toEqual([ROW_HEIGHT, TWO_LINE_ROW_HEIGHT, ROW_HEIGHT, ROW_HEIGHT]);
   expect(layout.tops).toEqual([0, ROW_HEIGHT, ROW_HEIGHT + TWO_LINE_ROW_HEIGHT, 2 * ROW_HEIGHT + TWO_LINE_ROW_HEIGHT]);
   expect(layout.total).toBe(3 * ROW_HEIGHT + TWO_LINE_ROW_HEIGHT);
@@ -50,7 +60,27 @@ test('a row finds its index from a pixel offset, and the rows that overlap a ban
   expect(rowAt(layout.tops, ROW_HEIGHT - 1)).toBe(0);
   expect(rowAt(layout.tops, ROW_HEIGHT)).toBe(1);
   expect(rowAt(layout.tops, 10_000)).toBe(2);
-  expect(rowBand(layout, 40, 30)).toEqual({ first: 0, last: 2 });
+  expect(rowBand(layout, 20, 30)).toEqual({ first: 0, last: 2 });
   expect(rowBand(layout, 2 * ROW_HEIGHT, 10)).toEqual({ first: 2, last: 3 });
   expect(rowAt([], 10)).toBe(0);
+});
+
+test('a title cell starts with the checkbox, then the tree control only when the view has sub-items', () => {
+  expect(titleIndent(0, false)).toBe(CHECK_GUTTER);
+  expect(titleIndent(0, true)).toBe(CHECK_GUTTER + 24);
+  expect(titleIndent(2, true)).toBe(CHECK_GUTTER + 40 + 24);
+});
+
+test('clicks in a title cell reach the checkbox, the tree control, Open and the row menu', () => {
+  const at = (x: number, menu = true, depth = 0, tree = false) => titleHit(x, 240, { menu, depth, tree });
+  expect(at(4)).toBe('check');
+  expect(at(CHECK_GUTTER + 2)).toBe('cell');
+  expect(at(CHECK_GUTTER + 2, true, 0, true)).toBe('toggle');
+  expect(at(CHECK_GUTTER + 22, true, 1, true)).toBe('toggle');
+  expect(at(120)).toBe('cell');
+  // The menu is the last 28 pixels but 6; Open sits 4 pixels before it.
+  expect(at(230)).toBe('menu');
+  expect(at(200)).toBe('open');
+  expect(at(220, false)).toBe('open');
+  expect(at(236)).toBe('cell');
 });
