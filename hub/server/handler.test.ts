@@ -483,7 +483,8 @@ test('a write resent with its id returns the first result and runs once', async 
     const reused = await writeAs('test|receipt-a', [{ kind: 'mutation', path: 'users:rename', args: { name: 'Receipt A2' }, opId: create.opId }]);
     expect(reused.results[0]).toMatchObject({ status: 'error', errorData: { code: 'bad_request' } });
   } finally {
-    process.env.ATLAS_DEV_AS = previous;
+    if (previous === undefined) delete process.env.ATLAS_DEV_AS;
+    else process.env.ATLAS_DEV_AS = previous;
   }
 });
 
@@ -499,7 +500,8 @@ test('the same write sent twice at once commits once', async () => {
     expect(new Set(values.map((v) => v.value)).size).toBe(1);
     expect(await workspacesOf('test|receipt-race', 'Receipts race')).toBe(1);
   } finally {
-    process.env.ATLAS_DEV_AS = previous;
+    if (previous === undefined) delete process.env.ATLAS_DEV_AS;
+    else process.env.ATLAS_DEV_AS = previous;
   }
 });
 
@@ -521,7 +523,8 @@ test('a failed write keeps no receipt, and ids are checked', async () => {
     ]);
     expect(bad.results.map((r) => r.errorMessage)).toEqual(['Bad call', 'Bad call']);
   } finally {
-    process.env.ATLAS_DEV_AS = previous;
+    if (previous === undefined) delete process.env.ATLAS_DEV_AS;
+    else process.env.ATLAS_DEV_AS = previous;
     await sql.end();
   }
 });

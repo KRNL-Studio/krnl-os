@@ -95,6 +95,21 @@ test('with receipts, a write whose response is lost is sent again and runs once'
   await client.close();
 });
 
+test('after a rollback to a server without receipts, a lost write is not sent again', async () => {
+  const { workspaceId, projectId, client, requests, serve } = await world({ receipts: true });
+  const name = nameOf(api.channels.create);
+  await client.query(api.workspaces.mine, {}); // the new server says it keeps receipts
+  vi.mocked(fetch).mockImplementation(async (url, init) => {
+    const { results } = (await (await serve(url, init)).json()) as { results: unknown[] };
+    if (JSON.parse(init!.body as string).calls[0].kind === 'query') return Response.json({ results }); // the old server is back
+    throw new TypeError('Failed to fetch'); // it commits the write, and the response never arrives
+  });
+  await client.query(api.issues.list, { projectId });
+  await expect(client.mutation(api.channels.create, { workspaceId, name: 'Once only' })).rejects.toThrow(/may or may not/);
+  expect(requests.filter((p) => p === name)).toHaveLength(1);
+  await client.close();
+});
+
 test('a query that loses one response is sent again', async () => {
   const { projectId, client, serve } = await world();
   let failures = 1;

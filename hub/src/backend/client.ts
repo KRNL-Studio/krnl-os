@@ -76,7 +76,8 @@ export class ConvexReactClient {
   private databasePatches: Promise<void> = Promise.resolve();
   private topics = new Map<string, { channel: RealtimeChannel; count: number }>();
   private mutations: Promise<unknown> = Promise.resolve();
-  /** Set once the server says it keeps write receipts: from then on a lost write is sent again. */
+  /** Whether the server's latest answer said it keeps write receipts: only then is a lost write sent
+   *  again, so a rollback to a server without them stops the resends. */
   private receipts = false;
   private hiddenAt = 0;
   readonly realtime: RealtimeClient | null;
@@ -219,7 +220,7 @@ export class ConvexReactClient {
         }
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         const answer = (await res.json()) as { results: Result[]; receipts?: boolean };
-        if (answer.receipts) this.receipts = true;
+        this.receipts = answer.receipts === true;
         return answer.results;
       } catch (e) {
         const again = resend || (identified && this.receipts);

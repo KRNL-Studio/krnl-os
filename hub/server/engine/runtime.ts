@@ -1052,12 +1052,12 @@ async function mutate(root: Root, component: string, handler: (ctx: any, args: a
         for (const { topic, tables } of await topicsOf(e.writes, tx as Tx, root.topicHomes)) await notify(tx as Tx, topic, tables);
         if (receipt) {
           const writes = [...e.writes].map(([s, ts]) => [s, [...ts]]);
-          const kept = await tx.unsafe(
-            `insert into ${RECEIPTS()} (owner, op_id, path, result, writes) values ($1, $2, $3, $4::text::jsonb, $5::text::jsonb) on conflict do nothing returning 1`,
+          // A copy of this write that commits first makes Postgres fail this insert with a conflict
+          // (40001, as the select above read the key), so the retry replays that copy's result.
+          await tx.unsafe(
+            `insert into ${RECEIPTS()} (owner, op_id, path, result, writes) values ($1, $2, $3, $4::text::jsonb, $5::text::jsonb)`,
             [receipt.owner, receipt.opId, receipt.path, JSON.stringify(convexToJson(v)), JSON.stringify(writes)],
           );
-          // The same write committed meanwhile: roll this attempt back and return that one's result.
-          if (!kept.length) throw Object.assign(new Error('write receipt taken'), { code: '40001' });
         }
         return v;
       }).finally(() => {
