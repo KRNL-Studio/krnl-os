@@ -9,6 +9,7 @@ import { visibleFolder } from './folders';
 import { mentionIds, plain } from './lib/mentions';
 import { notify } from './lib/notify';
 import { onAgentAddressed } from './lib/agentHooks';
+import { takeVisible } from './lib/scan';
 
 export const STATUSES = ['backlog', 'todo', 'in_progress', 'in_review', 'done', 'canceled'] as const;
 type Status = (typeof STATUSES)[number];
@@ -49,21 +50,6 @@ async function readableProject(ctx: QueryCtx, projectId: Id<'projects'>) {
   return atLeast(perms.issues, 'view') ? { project, me, perms, ac } : null;
 }
 
-/**
- * Walks an index in order and keeps the rows `keep` accepts, up to `limit`. Rows that are refused
- * (closed, or in a folder this member cannot open) do not count towards the limit, so they cannot
- * push visible rows out. `truncated` says whether more visible rows came after the last one kept.
- */
-async function collectVisible<T>(rows: AsyncIterable<T>, limit: number, keep: (row: T) => Promise<boolean>) {
-  const out: T[] = [];
-  for await (const row of rows) {
-    if (!(await keep(row))) continue;
-    if (out.length === limit) return { rows: out, truncated: true };
-    out.push(row);
-  }
-  return { rows: out, truncated: false };
-}
-
 const CLOSED: readonly Status[] = ['done', 'canceled'];
 
 /** Every issue in a project that I can see, by status and rank. */
@@ -80,7 +66,7 @@ export const list = query({
     let truncated = false;
     const people = new Map<string, Awaited<ReturnType<typeof personOf>>>();
     for (const status of STATUSES) {
-      const found = await collectVisible(
+      const found = await takeVisible(
         ctx.db.query('issues').withIndex('by_projectId_and_status_and_rank', (q) => q.eq('projectId', projectId).eq('status', status)),
         CLOSED.includes(status) ? 200 : 1000,
         (issue) => r.ac.open(issue.folderId),
@@ -105,7 +91,7 @@ export const mine = query({
     if (!me) return [];
     const ac = access(ctx, me);
     const projects = new Map<string, Doc<'projects'> | null>();
-    const found = await collectVisible(
+    const found = await takeVisible(
       ctx.db.query('issues').withIndex('by_workspaceId_and_assigneeId', (q) => q.eq('workspaceId', workspaceId).eq('assigneeId', me._id)),
       500,
       async (issue) => {

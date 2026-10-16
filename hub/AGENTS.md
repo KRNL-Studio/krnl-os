@@ -9,6 +9,8 @@ serves them at `/api` from one Vercel function (`api/handler.js`, bundled by
 - Write functions as Convex documents them. `convex/_generated/ai/guidelines.md` still
   describes the API correctly: indexes rather than filters, validators on arguments and
   returns, no unbounded `.collect()`.
+- A listing that a check can refuse rows from (access, folders, status) walks with
+  `takeVisible()` from `convex/lib/scan.ts`. Never `.take(n)` or `.paginate()` and then filter.
 - Never run `npx convex` (`dev`, `deploy`, codegen): there is no Convex deployment. After
   adding, renaming or removing a file in `convex/`, run `npm run codegen` (it updates
   `convex/_generated/api.d.ts` and `server/modules.ts`; a test fails if they drift).
@@ -42,3 +44,21 @@ serves them at `/api` from one Vercel function (`api/handler.js`, bundled by
   accent bars. Check new screens at phone width too (`src/mobile.css`).
 - Before a PR: `npm run lint` (it typechecks), `npm test` and `npm run build`. Don't run
   `npm run format` over the repo; format only the files you touch.
+
+## Rules and what enforces them
+
+Each rule is here because the mistake shipped more than once. When a correction repeats a rule
+that nothing enforces, enforce it in the same change, as high up this list as works:
+structure, types, lint, test, and only then words.
+
+| Rule | Why | Enforced by |
+|---|---|---|
+| Filter while walking (`takeVisible`), never after `.take()` or `.paginate()` | Refused rows used up the limit and visible ones went missing: SEC-13 (twice), ISSUE-5, ISSUE-6, AG-11, the library listing | `atlas/filter-after-limit` (`eslint/atlas.js`), tested in `tests/lint-rules.test.ts` |
+| Generated API and module list match `convex/` | New functions were left out of the generated types (c2f005b) | A test fails on drift; `npm run codegen` fixes it |
+| Plain British English, no em dashes, in copy and comments | House style | Review only |
+
+The 46 places that filtered after a limit when the rule arrived are listed in
+`eslint-suppressions.json`. A file may not gain one. Fixing one makes lint fail until you run
+`npx eslint convex --prune-suppressions`, so the count only goes down. A new exception goes
+on its line, with a reason, an end date and who approved it:
+`// eslint-disable-next-line atlas/filter-after-limit -- every row is read: the cap is the only limit (until 2027-01-31, approved by Rohit)`.
