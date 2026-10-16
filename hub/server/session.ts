@@ -1,0 +1,281 @@
+// Sign-in on our own domain: /api/auth/*.
+//
+// WorkOS still owns the users and issues the tokens, but people never see a WorkOS page: the app
+// asks for an email code or sends them straight to Google or GitHub, and the server talks to
+// WorkOS with the API key. The refresh token lives in an HttpOnly cookie on this origin; the
+// browser keeps only the short-lived access token, in memory.
+//
+//   POST /api/auth/email     { email }          sends a sign-in code
+//   POST /api/auth/verify    { email, code }    signs in with that code
+//   GET  /api/auth/start?provider=google|github&return=/path
+//   GET  /api/auth/callback                     where Google or GitHub (through WorkOS) come back
+//   POST /api/auth/token                        a fresh access token from the cookie
+//   POST /api/auth/adopt     { refreshToken }   moves a session the old AuthKit client kept in
+//                                               localStorage into the cookie, once
+//   POST /api/auth/signout
+import { randomBytes } from 'node:crypto';
+import { decodeJwt } from 'jose';
+
+const API = 'https://api.workos.com';
+const COOKIE = 'krnl_session';
+const STATE_COOKIE = 'krnl_oauth';
+/** WorkOS ends idle sessions itself; the cookie only needs to outlive them. */
+const SESSION_AGE = 60 * 60 * 24 * 30;
+const PROVIDERS: Record<string, string> = { google: 'GoogleOAuth', github: 'GitHubOAuth' };
+
+export type SessionUser = {
+  id: string;
+  email: string;
+  firstName: string | null;
+  lastName: string | null;
+  profilePictureUrl: string | null;
+};
+type Authenticated = { user: SessionUser; accessToken: string; refreshToken: string };
+type Config = { apiKey: string; clientId: string };
+
+/** Thrown for a request WorkOS refused, with words a person can act on. */
+class AuthError extends Error {
+  constructor(
+    message: string,
+    readonly status = 400,
+  ) {
+    super(message);
+  }
+}
+
+function config(): Config | null {
+  const apiKey = process.env.WORKOS_API_KEY;
+  // WORKOS_CLIENT_ID may list several clients for token checks (server/auth.ts); sign-in uses the first.
+  const clientId = (process.env.WORKOS_CLIENT_ID ?? '').split(',')[0]?.trim();
+  return apiKey && clientId ? { apiKey, clientId } : null;
+}
+
+const json = (body: unknown, status = 200, headers: Headers = new Headers()) => {
+  headers.set('content-type', 'application/json');
+  headers.set('cache-control', 'no-store');
+  return new Response(JSON.stringify(body), { status, headers });
+};
+
+function cookie(name: string, value: string, maxAge: number) {
+  return `${name}=${value}; Path=/api/auth; Max-Age=${maxAge}; HttpOnly; Secure; SameSite=Lax`;
+}
+
+function readCookie(req: Request, name: string) {
+  for (const part of (req.headers.get('cookie') ?? '').split(';')) {
+    const [k, ...v] = part.trim().split('=');
+    if (k === name) return v.join('=');
+  }
+  return null;
+}
+
+/** This deployment's public address: the configured one, or the address the request came to. */
+function origin(req: Request) {
+  return (process.env.ATLAS_PUBLIC_URL ?? new URL(req.url).origin).replace(/\/+$/, '');
+}
+
+/** Writes must come from our own pages: a JSON body and our Origin, which a form on another site cannot send. */
+function sameOrigin(req: Request) {
+  const from = req.headers.get('origin');
+  const ours = new Set([origin(req), new URL(req.url).origin]);
+  return !!from && ours.has(from) && (req.headers.get('content-type') ?? '').includes('application/json');
+}
+
+/** Only a path on this site, so the return address can never send someone elsewhere. */
+export function safeReturn(raw: string | null) {
+  if (!raw || !raw.startsWith('/') || raw.startsWith('//') || raw.startsWith('/\\') || raw.startsWith('/api/'))
+    return '/';
+  return raw.slice(0, 2000);
+}
+
+/** A string field of a JSON body, or empty. */
+const text = (v: unknown) => (typeof v === 'string' ? v : '');
+
+function userOf(u: Record<string, unknown>): SessionUser {
+  const s = (k: string) => text(u[k]) || null;
+  return {
+    id: text(u.id),
+    email: text(u.email),
+    firstName: s('first_name'),
+    lastName: s('last_name'),
+    profilePictureUrl: s('profile_picture_url'),
+  };
+}
+
+/** Plain words for what WorkOS refused. */
+function refusal(code: string | undefined, description: string | undefined) {
+  if (code === 'invalid_grant' || code === 'magic_auth_code_expired' || code === 'invalid_one_time_code')
+    return 'That code did not work. Check it, or send a new one.';
+  if (code === 'email_verification_required')
+    return 'Check your email for a code to confirm your address, then sign in again.';
+  if (code === 'organization_selection_required')
+    return 'Your account belongs to several organisations. Sign in with Google or GitHub instead.';
+  return description || 'Sign-in failed. Try again.';
+}
+
+async function workos(cfg: Config, path: string, body: Record<string, unknown>) {
+  const res = await fetch(`${API}${path}`, {
+    method: 'POST',
+    headers: { 'authorization': `Bearer ${cfg.apiKey}`, 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  if (!res.ok) {
+    const code = (data.code ?? data.error) as string | undefined;
+    throw new AuthError(
+      refusal(code, (data.message ?? data.error_description) as string | undefined),
+      res.status >= 500 ? 502 : 400,
+    );
+  }
+  return data;
+}
+
+async function authenticate(cfg: Config, req: Request, grant: Record<string, unknown>): Promise<Authenticated> {
+  const data = await workos(cfg, '/user_management/authenticate', {
+    client_id: cfg.clientId,
+    client_secret: cfg.apiKey,
+    ip_address: req.headers.get('x-real-ip') ?? req.headers.get('x-forwarded-for')?.split(',')[0]?.trim(),
+    user_agent: req.headers.get('user-agent') ?? undefined,
+    ...grant,
+  });
+  if (typeof data.access_token !== 'string' || typeof data.refresh_token !== 'string' || !data.user)
+    throw new AuthError('Sign-in failed. Try again.', 502);
+  return {
+    user: userOf(data.user as Record<string, unknown>),
+    accessToken: data.access_token,
+    refreshToken: data.refresh_token,
+  };
+}
+
+function signedIn(a: Authenticated) {
+  const headers = new Headers();
+  headers.append('set-cookie', cookie(COOKIE, a.refreshToken, SESSION_AGE));
+  return json({ user: a.user, accessToken: a.accessToken }, 200, headers);
+}
+
+function signedOut(status = 200) {
+  const headers = new Headers();
+  headers.append('set-cookie', cookie(COOKIE, '', 0));
+  return json({ user: null }, status, headers);
+}
+
+async function body(req: Request): Promise<Record<string, unknown>> {
+  try {
+    const b = await req.json();
+    return b && typeof b === 'object' ? (b as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+const EMAIL = /^[^\s@]{1,64}@[^\s@]{1,190}\.[^\s@]{2,}$/;
+
+/** Answers /api/auth/* and returns null for any other path. */
+export async function handleSession(req: Request): Promise<Response | null> {
+  const path = new URL(req.url).pathname.replace(/\/+$/, '');
+  if (!path.startsWith('/api/auth/')) return null;
+  const route = path.slice('/api/auth/'.length);
+  const cfg = config();
+  if (!cfg) return json({ error: 'Sign-in is not set up on this server.' }, 503);
+  try {
+    if (req.method === 'GET' && route === 'start') return start(cfg, req);
+    if (req.method === 'GET' && route === 'callback') return await callback(cfg, req);
+    if (req.method !== 'POST') return json({ error: 'Not found' }, 404);
+    if (!sameOrigin(req)) return json({ error: 'Not allowed' }, 403);
+
+    if (route === 'email') {
+      const email = text((await body(req)).email)
+        .trim()
+        .toLowerCase();
+      if (!EMAIL.test(email)) return json({ error: 'Enter a valid email address.' }, 400);
+      await workos(cfg, '/user_management/magic_auth', { email });
+      return json({ ok: true });
+    }
+    if (route === 'verify') {
+      const b = await body(req);
+      const email = text(b.email).trim().toLowerCase();
+      const code = text(b.code).replace(/\s/g, '');
+      if (!EMAIL.test(email) || !/^\d{6}$/.test(code))
+        return json({ error: 'Enter the 6-digit code from the email.' }, 400);
+      return signedIn(
+        await authenticate(cfg, req, { grant_type: 'urn:workos:oauth:grant-type:magic-auth:code', email, code }),
+      );
+    }
+    if (route === 'token') {
+      const refreshToken = readCookie(req, COOKIE);
+      if (!refreshToken) return json({ user: null });
+      try {
+        return signedIn(await authenticate(cfg, req, { grant_type: 'refresh_token', refresh_token: refreshToken }));
+      } catch (e) {
+        // A refused refresh token is a session that ended: sign out. WorkOS being down is not.
+        if (e instanceof AuthError && e.status === 400) return signedOut();
+        throw e;
+      }
+    }
+    if (route === 'adopt') {
+      const refreshToken = text((await body(req)).refreshToken);
+      if (!refreshToken || refreshToken.length > 4000) return json({ error: 'No session to move.' }, 400);
+      try {
+        return signedIn(await authenticate(cfg, req, { grant_type: 'refresh_token', refresh_token: refreshToken }));
+      } catch (e) {
+        if (e instanceof AuthError && e.status === 400) return signedOut();
+        throw e;
+      }
+    }
+    if (route === 'signout') {
+      const token = /^Bearer\s+(\S+)$/i.exec(req.headers.get('authorization') ?? '')?.[1];
+      try {
+        const sid = token ? decodeJwt(token).sid : undefined;
+        if (typeof sid === 'string') await workos(cfg, '/user_management/sessions/revoke', { session_id: sid });
+      } catch {
+        /* The cookie goes either way; the session also ends when its refresh token is never used again. */
+      }
+      return signedOut();
+    }
+    return json({ error: 'Not found' }, 404);
+  } catch (e) {
+    if (e instanceof AuthError) return json({ error: e.message }, e.status);
+    console.error('[auth]', e);
+    return json({ error: 'Sign-in is unavailable right now. Try again in a minute.' }, 502);
+  }
+}
+
+/** Sends the browser straight to Google or GitHub, by way of WorkOS, with a one-time state. */
+function start(cfg: Config, req: Request) {
+  const url = new URL(req.url);
+  const provider = PROVIDERS[url.searchParams.get('provider') ?? ''];
+  if (!provider) return json({ error: 'Unknown provider' }, 400);
+  const state = randomBytes(24).toString('base64url');
+  const back = Buffer.from(safeReturn(url.searchParams.get('return'))).toString('base64url');
+  const to = new URL(`${API}/user_management/authorize`);
+  to.searchParams.set('client_id', cfg.clientId);
+  to.searchParams.set('redirect_uri', `${origin(req)}/api/auth/callback`);
+  to.searchParams.set('response_type', 'code');
+  to.searchParams.set('provider', provider);
+  to.searchParams.set('state', state);
+  const headers = new Headers({ 'location': to.toString(), 'cache-control': 'no-store' });
+  headers.append('set-cookie', cookie(STATE_COOKIE, `${state}.${back}`, 600));
+  return new Response(null, { status: 302, headers });
+}
+
+async function callback(cfg: Config, req: Request) {
+  const url = new URL(req.url);
+  const [state, back] = (readCookie(req, STATE_COOKIE) ?? '').split('.');
+  const returnTo = safeReturn(back ? Buffer.from(back, 'base64url').toString() : null);
+  const headers = new Headers({ 'cache-control': 'no-store' });
+  headers.append('set-cookie', cookie(STATE_COOKIE, '', 0));
+  const fail = (why: string) => {
+    headers.set('location', `/signin?error=${encodeURIComponent(why)}&return=${encodeURIComponent(returnTo)}`);
+    return new Response(null, { status: 302, headers });
+  };
+  const code = url.searchParams.get('code');
+  if (url.searchParams.get('error')) return fail('Sign-in was cancelled. Try again.');
+  if (!code || !state || url.searchParams.get('state') !== state) return fail('That sign-in link expired. Try again.');
+  try {
+    const a = await authenticate(cfg, req, { grant_type: 'authorization_code', code });
+    headers.append('set-cookie', cookie(COOKIE, a.refreshToken, SESSION_AGE));
+    headers.set('location', returnTo);
+    return new Response(null, { status: 302, headers });
+  } catch (e) {
+    return fail(e instanceof AuthError ? e.message : 'Sign-in failed. Try again.');
+  }
+}

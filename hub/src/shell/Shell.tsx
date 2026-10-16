@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { NavLink, Outlet, useLocation, useNavigate, useParams } from 'react-router';
-import { useAuth } from '@workos-inc/authkit-react';
+import { useAuth } from '@/auth';
 import { useTheme } from '@/lib/theme';
 import {
   Bot,

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useMutation, usePaginatedQuery, useQuery } from 'convex/react';
-import { useAuth } from '@workos-inc/authkit-react';
+import { useAuth } from '@/auth';
 import { Link, useLocation } from 'react-router';
 import { ArrowLeft, ChevronDown, Copy, Loader2 } from 'lucide-react';
 import { toast } from 'sonner';

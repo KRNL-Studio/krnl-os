@@ -2,7 +2,7 @@ import { lazy, Suspense, useEffect, useMemo, useRef, useState, useSyncExternalSt
 import { useConvex, useMutation, useQuery } from 'convex/react';
 import { Link, useParams } from 'react-router';
 import { toast } from 'sonner';
-import { useAuth } from '@workos-inc/authkit-react';
+import { useAuth } from '@/auth';
 import { ChevronDown, ChevronRight, ChevronUp, History, Maximize2, Pin, PinOff, X } from 'lucide-react';
 import '@blocknote/shadcn/style.css';
 import './record.css';

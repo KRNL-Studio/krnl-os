@@ -1,7 +1,7 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
 import { useConvex, useConvexAuth, useMutation, useQuery } from 'convex/react';
 import { Navigate, Route, Routes, useLocation } from 'react-router';
-import { useAuth } from '@workos-inc/authkit-react';
+import { useAuth } from '@/auth';
 import { api } from '../../convex/_generated/api';
 import { SignIn } from '@/pages/SignIn';
 import { Loading } from '@/shell/Loading';
@@ -44,24 +44,11 @@ function warmRoutes() {
 // (0.5–1.5 s from India) instead of after it.
 if (typeof window !== 'undefined' && hasSession()) warmRoutes();
 
-/** A refresh token is still stored but sign-in failed: usually a dropped connection. Try once more. */
-function retryDroppedSession() {
-  try {
-    const stored = Object.keys(localStorage).some((k) => k.startsWith('workos:refresh-token'));
-    if (!stored || sessionStorage.getItem('atlas.authRetry')) return;
-    sessionStorage.setItem('atlas.authRetry', '1');
-    setTimeout(() => window.location.reload(), 1200);
-  } catch {
-    /* storage blocked: show sign-in */
-  }
-}
-
 function SignedOut() {
   const { isLoading } = useConvexAuth();
   useEffect(() => {
     if (isLoading) return;
     markSession(false);
-    retryDroppedSession();
   }, [isLoading]);
   return (
     <Routes>

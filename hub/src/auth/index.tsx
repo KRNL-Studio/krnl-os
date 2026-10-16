@@ -1,0 +1,135 @@
+/* The signed-in person, from our own sign-in (server/session.ts). The refresh token stays in an
+   HttpOnly cookie; this keeps the short-lived access token in memory and asks /api/auth/token for a
+   new one before it runs out. The interface matches the AuthKit hook it replaced, so screens ask
+   the same questions: isLoading, user, getAccessToken, signIn, signOut. */
+import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { authPost, type User } from './api';
+
+export type { User };
+
+type Session = { user: User | null; accessToken?: string };
+type Auth = {
+  isLoading: boolean;
+  user: User | null;
+  getAccessToken: () => Promise<string | null>;
+  /** Opens the sign-in page, coming back here afterwards. */
+  signIn: () => void;
+  signOut: () => Promise<void>;
+  /** Used by the sign-in page once a code is accepted. */
+  accept: (session: Session) => void;
+};
+
+const Ctx = createContext<Auth | null>(null);
+/** A token this close to its end is refreshed first. */
+const MARGIN_MS = 60_000;
+
+function expiry(token: string) {
+  try {
+    const { exp } = JSON.parse(atob(token.split('.')[1].replace(/-/g, '+').replace(/_/g, '/'))) as { exp?: number };
+    return typeof exp === 'number' ? exp * 1000 : 0;
+  } catch {
+    return 0;
+  }
+}
+
+/** The session the old AuthKit client kept in localStorage, if any. */
+function legacyRefreshToken() {
+  try {
+    const key = Object.keys(localStorage).find((k) => k.startsWith('workos:refresh-token'));
+    return key ? localStorage.getItem(key) : null;
+  } catch {
+    return null;
+  }
+}
+function forgetLegacy() {
+  try {
+    for (const k of Object.keys(localStorage)) if (k.startsWith('workos:')) localStorage.removeItem(k);
+  } catch {
+    /* storage blocked */
+  }
+}
+
+/** Two tabs refreshing at once would spend the same refresh token twice; take turns. */
+function oneAtATime<T>(work: () => Promise<T>): Promise<T> {
+  const locks = typeof navigator !== 'undefined' ? navigator.locks : undefined;
+  return locks ? locks.request('krnl-auth-refresh', work) : work();
+}
+
+export function AuthProvider({ children }: { children: ReactNode }) {
+  const [state, setState] = useState<{ isLoading: boolean; user: User | null }>({ isLoading: true, user: null });
+  const token = useRef<{ value: string; until: number } | null>(null);
+  const inFlight = useRef<Promise<string | null> | null>(null);
+
+  const apply = useCallback((s: Session) => {
+    token.current = s.user && s.accessToken ? { value: s.accessToken, until: expiry(s.accessToken) } : null;
+    setState({ isLoading: false, user: s.user });
+  }, []);
+
+  const refresh = useCallback(() => {
+    inFlight.current ??= oneAtATime(async () => {
+      try {
+        const s = await authPost('token');
+        apply(s);
+        return s.accessToken ?? null;
+      } catch {
+        // The server or the connection failed, not the session: keep the person signed in and let
+        // the next call try again.
+        setState((prev) => ({ ...prev, isLoading: false }));
+        return null;
+      }
+    }).finally(() => (inFlight.current = null));
+    return inFlight.current;
+  }, [apply]);
+
+  useEffect(() => {
+    // Moved once into the cookie, so nobody signed in before the switch has to sign in again. Kept
+    // if the move fails on the way, so a dropped connection loses nothing.
+    const legacy = legacyRefreshToken();
+    if (!legacy) return void refresh();
+    authPost('adopt', { refreshToken: legacy }).then(
+      (s) => {
+        forgetLegacy();
+        apply(s);
+      },
+      (e: { status?: number }) => {
+        if (e.status && e.status < 500) forgetLegacy();
+        void refresh();
+      },
+    );
+  }, [apply, refresh]);
+
+  const getAccessToken = useCallback(async () => {
+    const t = token.current;
+    if (t && t.until - Date.now() > MARGIN_MS) return t.value;
+    return refresh();
+  }, [refresh]);
+
+  const signIn = useCallback(() => {
+    const back = window.location.pathname + window.location.search;
+    window.location.assign(`/signin?return=${encodeURIComponent(back)}`);
+  }, []);
+
+  const signOut = useCallback(async () => {
+    const t = token.current?.value;
+    try {
+      await authPost('signout', {}, t);
+    } finally {
+      token.current = null;
+      setState({ isLoading: false, user: null });
+      window.location.assign('/');
+    }
+  }, []);
+
+  const auth = useMemo<Auth>(
+    () => ({ ...state, getAccessToken, signIn, signOut, accept: apply }),
+    [state, getAccessToken, signIn, signOut, apply],
+  );
+  return <Ctx.Provider value={auth}>{children}</Ctx.Provider>;
+}
+
+// eslint-disable-next-line react-refresh/only-export-components -- the hook belongs with its provider
+export function useAuth() {
+  const auth = useContext(Ctx);
+  if (!auth) throw new Error('useAuth outside AuthProvider');
+  return auth;
+}

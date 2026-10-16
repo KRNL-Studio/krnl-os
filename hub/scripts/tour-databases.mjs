@@ -28,9 +28,9 @@ try {
     plugins: [react(), tailwindcss()],
     resolve: {
       alias: [
+        { find: /^@\/auth$/, replacement: path.resolve('tests/database-browser/auth.ts') },
         { find: '@', replacement: path.resolve('src') },
         { find: /^convex\/react$/, replacement: path.resolve('src/backend/react.tsx') },
-        { find: '@workos-inc/authkit-react', replacement: path.resolve('tests/database-browser/auth.ts') },
         { find: /^@convex-dev\/presence\/react$/, replacement: path.resolve('src/backend/presence.ts') },
       ],
     },

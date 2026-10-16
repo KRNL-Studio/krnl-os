@@ -10,6 +10,7 @@ import { convexToJson, jsonToConvex } from 'convex/values';
 import postgres from 'postgres';
 import { createHash } from 'node:crypto';
 import { identify } from './auth';
+import { handleSession } from './session';
 import { realtimePass } from './realtime';
 import { agentTopicAccess, authorizedDepsOf, cleanupWriteReceipts, configure, newRoot, topicAccess, type TopicAccess, runAction, runDueJobs, runHttp, runMutation, runQuery, writesOf, type Root } from './engine/runtime';
 import { cleanupExpiredUploads, fileStorage, handleAttachment, handleUpload, serveFile, sweepFiles } from './files';
@@ -196,6 +197,9 @@ async function route(req: Request, opts: HandlerOptions): Promise<Response> {
     if (opts.waitUntil) opts.waitUntil(all);
   };
   try {
+    // Sign-in (server/session.ts) needs neither the database nor an identity.
+    const session = await handleSession(req);
+    if (session) return session;
     if (path === '/api/mcp' || path.startsWith('/api/mcp/') || path.startsWith('/.well-known/oauth-')) {
       let origin: string;
       try { origin = configuredMcpOrigin(); } catch { return json({ error: 'Remote MCP is not configured' }, 503); }

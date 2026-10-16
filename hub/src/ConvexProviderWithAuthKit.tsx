@@ -12,8 +12,7 @@ type UseAuth = () => {
  * A wrapper React component which provides a {@link ConvexReactClient}
  * authenticated with WorkOS AuthKit.
  *
- * It must be wrapped by a configured `AuthKitProvider`, from
- * `@workos-inc/authkit-react`.
+ * It must be wrapped by `AuthProvider` from `@/auth`.
  *
  * @public
  */

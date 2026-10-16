@@ -2,7 +2,7 @@ import { lazy, Suspense, useEffect, useMemo, useRef, useState, type ReactNode } 
 import { useConvex, useMutation, useQuery } from 'convex/react';
 import { useParams } from 'react-router';
 import { toast } from 'sonner';
-import { useAuth } from '@workos-inc/authkit-react';
+import { useAuth } from '@/auth';
 import { uploadDocumentAttachment } from '@/knowledge/attachments';
 import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
