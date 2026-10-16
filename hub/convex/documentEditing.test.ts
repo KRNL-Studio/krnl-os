@@ -438,7 +438,11 @@ test('edits and historical restores reset superseded pages to draft without stal
   const successor = await owner.run((ctx) => createDoc(ctx, me, { title: 'Successor' }, { seed: false }));
   const supersede = async () => {
     await owner.mutation(api.knowledge.updateMetadata, { docId, status: 'in_review' });
-    await owner.mutation(api.knowledge.updateMetadata, { docId, status: 'approved' });
+    await owner.mutation(api.knowledge.updateMetadata, {
+      docId,
+      status: 'approved',
+      expectedRevision: (await owner.query(api.docs.get, { docId }))!.doc.revision,
+    });
     await owner.mutation(api.knowledge.updateMetadata, { docId, status: 'superseded', supersededBy: successor });
     expect((await owner.query(api.docs.get, { docId }))?.doc).toMatchObject({
       status: 'superseded',

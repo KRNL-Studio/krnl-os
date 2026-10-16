@@ -33,6 +33,7 @@ import {
 } from './lib/knowledge';
 import { createDoc } from './docs';
 import { revisionContent } from './lib/revisions';
+import { shownStatus } from '../shared/knowledgeStatus';
 
 type Ctx = QueryCtx | MutationCtx;
 const paginationOpts = v.object({
@@ -251,6 +252,7 @@ export async function pageFor(ctx: Ctx, me: Doc<'members'>, args: PageArgs) {
           ...metadata,
           docType: doc.docType ?? 'note',
           status: doc.status ?? 'draft',
+          shownStatus: shownStatus(doc, Date.now()),
           effectiveFolderId: place.folderId,
           excerpt: markdownText(doc.blocks ? richText(doc.blocks) : markdown).slice(0, 160),
           updatedByLabel: names.get(doc.updatedBy)!,
@@ -402,7 +404,8 @@ async function describe(ctx: Ctx, ac: Access, type: SearchType, row: unknown): P
       folderId: place.folderId === UNRESOLVED ? undefined : place.folderId,
       docId: data._id,
       revision: data.revision ?? 0,
-      status: data.status ?? 'draft',
+      // An approval past its review date is not shown as approved, to people or agents.
+      status: shownStatus(data, Date.now()),
       docType: data.docType ?? 'note',
       updatedAt: data.updatedAt ?? data._creationTime,
     };
@@ -812,10 +815,17 @@ export async function updateMetadataFor(ctx: MutationCtx, me: Doc<'members'>, ar
   if (next === 'superseded' && !successorId) fail('bad_request', 'Choose a successor document');
   if (args.status !== undefined) {
     if (next === 'approved' && me.kind !== 'human') fail('forbidden', 'A person must approve a document');
-    if (next === 'approved' && old !== 'approved') {
-      if (me.kind !== 'human') fail('forbidden', 'A person must approve a document');
-      patch.reviewedAt = Date.now();
+    // Approving, or approving again once the review date has passed, vouches for one revision: the one the
+    // person read. Without it, content replaced after they looked would be approved unseen.
+    const now = Date.now();
+    if (next === 'approved' && (old !== 'approved' || shownStatus(doc, now) === 'review_overdue')) {
+      if (args.expectedRevision === undefined)
+        fail('bad_request', 'Approve the revision you reviewed: pass expectedRevision');
+      patch.reviewedAt = now;
       patch.reviewedBy = me._id;
+      // A review date already passed is met by this approval, unless a new one is set with it.
+      if (args.reviewDueAt === undefined && doc.reviewDueAt !== undefined && doc.reviewDueAt <= now)
+        patch.reviewDueAt = undefined;
     }
     if (next === 'draft' || next === 'in_review') {
       patch.reviewedAt = undefined;

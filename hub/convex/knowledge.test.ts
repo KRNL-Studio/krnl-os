@@ -776,7 +776,11 @@ test('review transitions need a human editor, retain history, and accepted edits
       return updateMetadataFor(ctx, me!, { docId: doc.docId, status: 'approved' });
     }),
   ).rejects.toThrow('A person must approve');
-  await owner.mutation(api.knowledge.updateMetadata, { docId: doc.docId, status: 'approved' });
+  await owner.mutation(api.knowledge.updateMetadata, {
+    docId: doc.docId,
+    status: 'approved',
+    expectedRevision: (await owner.query(api.docs.get, { docId: doc.docId }))!.doc.revision,
+  });
   const approved = await owner.query(api.knowledge.details, { docId: doc.docId });
   expect(approved?.doc.reviewedBy).toBeDefined();
   expect(approved?.doc.tags).toEqual(['clean']);
@@ -816,7 +820,11 @@ test('successor metadata rejects cycles and a superseded page cannot lose its su
     'cycle',
   );
   await owner.mutation(api.knowledge.updateMetadata, { docId: a.docId, status: 'in_review' });
-  await owner.mutation(api.knowledge.updateMetadata, { docId: a.docId, status: 'approved' });
+  await owner.mutation(api.knowledge.updateMetadata, {
+    docId: a.docId,
+    status: 'approved',
+    expectedRevision: (await owner.query(api.docs.get, { docId: a.docId }))!.doc.revision,
+  });
   await owner.mutation(api.knowledge.updateMetadata, { docId: a.docId, status: 'superseded' });
   await expect(owner.mutation(api.knowledge.updateMetadata, { docId: a.docId, supersededBy: null })).rejects.toThrow(
     'Choose a successor',
@@ -939,7 +947,8 @@ test('one search ranks approved documents first across documents, issues and cha
 });
 
 async function updateMetadataViaHuman(owner: Awaited<ReturnType<typeof signIn>>, docId: Id<'docs'>, status: 'in_review' | 'approved') {
-  await owner.mutation(api.knowledge.updateMetadata, { docId, status });
+  const expectedRevision = (await owner.query(api.docs.get, { docId }))!.doc.revision;
+  await owner.mutation(api.knowledge.updateMetadata, { docId, status, expectedRevision });
 }
 
 test('snippets quote the body rather than repeat a title heading', async () => {

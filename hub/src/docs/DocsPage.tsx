@@ -682,7 +682,7 @@ function DocList({
             )}
             <span className="mt-1.5 flex flex-wrap items-center gap-1.5">
               <DocTypeTag docType={doc.docType} />
-              <DocStatusBadge status={doc.status} archived={doc.archived} />
+              <DocStatusBadge status={doc.status} archived={doc.archived} reviewDueAt={doc.reviewDueAt} />
               {reviewDue && <span className="text-xs text-warning-fg">Review due</span>}
               {doc.parentId && !ids.has(doc.parentId) && (
                 <span className="text-xs text-muted-foreground">Child page</span>
