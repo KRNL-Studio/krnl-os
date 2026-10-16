@@ -210,6 +210,8 @@ export class ConvexReactClient {
           if (attempt < 1) continue;
           return calls.map(() => ({ status: 'error', errorMessage: 'Unauthenticated', code: 'unauthenticated' }));
         }
+        // Over the per-caller limit: refused before anything ran, with an error for each call.
+        if (res.status === 429) return ((await res.json()) as { results: Result[] }).results;
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
         return ((await res.json()) as { results: Result[] }).results;
       } catch (e) {
@@ -341,6 +343,19 @@ export class ConvexReactClient {
     }
     const e = this.entries.get(key);
     return e ? { value: e.value, error: e.error, loaded: e.loaded } : { value: undefined, error: null, loaded: false };
+  }
+
+  /** Forget the queries that failed, so they show as loading and are fetched again. An error
+   *  boundary's "Try again" calls this; otherwise the same error would be thrown straight back. */
+  retryFailed() {
+    for (const e of this.entries.values()) {
+      if (!e.error) continue;
+      e.error = null;
+      e.loaded = false;
+      e.stale = true;
+      if (e.watchers > 0 && !e.inflight) void this.fetchEntry(e);
+      this.emit(e);
+    }
   }
 
   /* ------------------------------------------------------------ realtime */
