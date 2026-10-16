@@ -14,6 +14,7 @@ import { v } from 'convex/values';
 import schema from './schema';
 import { checkDocument, documentSchema, documentBlocks, documentMarkdown, parseDocument } from './lib/document';
 import { EDIT_SESSION_MS, RECENT_HISTORY_MS, type RevisionKind } from './lib/revisions';
+import { searchTail } from './lib/knowledge';
 export { EDIT_SESSION_MS } from './lib/revisions';
 
 export const prosemirrorSync = new ProsemirrorSync<string>(components.prosemirrorSync);
@@ -167,6 +168,7 @@ export async function recordDocument(
   await ctx.db.patch('docs', docId, {
     revision,
     markdown,
+    searchTail: searchTail(markdown),
     blocks,
     updatedAt: now,
     updatedBy: createdBy,

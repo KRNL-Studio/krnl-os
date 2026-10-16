@@ -391,10 +391,14 @@ export default defineSchema({
     // doc's id. This is its Markdown, refreshed after each snapshot, for search,
     // export and agents.
     markdown: v.string(),
+    // The distinct words past the start the search index covers, for a page longer than that.
+    searchTail: v.optional(v.string()),
     createdBy: v.id('members'),
     updatedBy: v.id('members'),
     updatedAt: v.number(),
     archived: v.boolean(),
+    // The archived page this one was archived with: restoring that page restores this one.
+    archivedWith: v.optional(v.id('docs')),
     docType: v.optional(
       v.union(
         v.literal('note'),
@@ -443,6 +447,7 @@ export default defineSchema({
     .index('by_folderId', ['folderId'])
     .index('by_parentId', ['parentId'])
     .searchIndex('search_markdown', { searchField: 'markdown', filterFields: ['workspaceId'] })
+    .searchIndex('search_tail', { searchField: 'searchTail', filterFields: ['workspaceId'] })
     .searchIndex('search_title', { searchField: 'title', filterFields: ['workspaceId'] }),
 
   mcpClients: defineTable({

@@ -24,6 +24,7 @@ import {
   MAX_LINKS,
   MAX_RELATIONS,
   pageSize,
+  relevance,
   reviewDate,
   richText,
   searchWords,
@@ -460,15 +461,16 @@ function withoutTitle(body: string, title: string) {
   return trimmed.toLowerCase().startsWith(title.toLowerCase()) ? trimmed.slice(title.length) : body;
 }
 
-/** Curated, current knowledge ranks above chat; a title match above a passing mention. */
+/** Curated, current knowledge ranks above chat; a title match above a passing mention; and among
+ *  otherwise equal hits, the one whose text is most about the words. */
 function score(hit: Described, words: string[], now: number) {
   let value = { doc: 3, row: 2, issue: 1, board: 1, message: 0 }[hit.type];
   if (matchesWords(hit.title, words)) value += 4;
   else if (words.some((word) => matchesWords(hit.title, [word]))) value += 1;
   if (hit.status === 'approved') value += 3;
-  else if (hit.status === 'in_review') value += 1;
+  else if (hit.status === 'in_review' || hit.status === 'review_overdue') value += 1;
   else if (hit.status === 'superseded') value -= 3;
-  return value + Math.max(0, 2 - (now - hit.updatedAt) / (90 * 86400_000));
+  return value + relevance(hit.text, words) + Math.max(0, 2 - (now - hit.updatedAt) / (90 * 86400_000));
 }
 
 type SearchTable = 'docs' | 'messages' | 'issues' | 'boards' | 'databaseRows';
@@ -522,6 +524,15 @@ async function searchCandidates(
       await ctx.db
         .query('docs')
         .withSearchIndex('search_markdown', (s) => s.search('markdown', q).eq('workspaceId', ws))
+        .take(size(SEARCH_INDEX_TAKE)),
+      SEARCH_INDEX_TAKE,
+    );
+    // Only pages longer than the engine indexes have a tail, so this pool is small.
+    await pool(
+      'docs',
+      await ctx.db
+        .query('docs')
+        .withSearchIndex('search_tail', (s) => s.search('searchTail', q).eq('workspaceId', ws))
         .take(size(SEARCH_INDEX_TAKE)),
       SEARCH_INDEX_TAKE,
     );
@@ -600,6 +611,10 @@ export async function searchFor(ctx: Ctx, me: Doc<'members'>, args: SearchArgs) 
   // Restricted matches can fill a pool, hiding readable older ones. When a kind's pools are full
   // and the page is still short, that kind is read again with the widest pools.
   const need = offset + limit;
+  // A kind that stopped with a full pool before its wide pass may hold more matches: the next page reads them.
+  let unread = false;
+  // A wide pass that still fills a pool has reached what the engine returns: matches past it cannot be listed.
+  let truncated = false;
   for (const type of args.type ? [args.type] : searchTypes) {
     // A candidate is described once, however many pools and passes return it; a hit is kept once.
     const examined = new Set<string>();
@@ -625,10 +640,13 @@ export async function searchFor(ctx: Ctx, me: Doc<'members'>, args: SearchArgs) 
           hits.push({ type, table, rowId: row._id, score: score(hit, words, now), updatedAt: hit.updatedAt });
         }
       });
+      if (full && wide) truncated = true;
+      if (full && !wide && hits.length >= need) unread = true;
       if (!full || wide || hits.length >= need) break;
     }
   }
   hits.sort((x, y) => y.score - x.score || y.updatedAt - x.updatedAt);
+  if (hits.length > MAX_SEARCH_HITS) truncated = true;
   const ranked = hits.slice(0, MAX_SEARCH_HITS);
   // Only the page is read in full: each of its hits is loaded and described again, in ranking order.
   const page: SearchHit[] = [];
@@ -643,8 +661,8 @@ export async function searchFor(ctx: Ctx, me: Doc<'members'>, args: SearchArgs) 
       citation: { id: shown.id, url: shown.url, title: shown.title, revision: shown.revision },
     });
   }
-  const isDone = offset + limit >= ranked.length;
-  return { page, isDone, continueCursor: isDone ? '' : encodeCursor(scope, offset + limit) };
+  const isDone = offset + limit >= ranked.length && (!unread || ranked.length >= MAX_SEARCH_HITS);
+  return { page, isDone, truncated, continueCursor: isDone ? '' : encodeCursor(scope, offset + limit) };
 }
 
 /** The full text of one search result, for clients that search then fetch (ChatGPT). */
