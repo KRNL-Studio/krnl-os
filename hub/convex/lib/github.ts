@@ -1,0 +1,309 @@
+import { createHmac, createPrivateKey, sign, timingSafeEqual } from 'node:crypto';
+import { KEY_MAX } from './projectKeys';
+
+/* Talking to GitHub as the Atlas GitHub App (docs/github.md). Nothing here keeps a token. */
+
+export const GITHUB_API = 'https://api.github.com';
+
+export type GitHubConfig = {
+  appId: string;
+  slug: string;
+  privateKey: string;
+  webhookSecret: string;
+  clientId: string;
+  clientSecret: string;
+};
+
+/** The App's settings, or null until all of them are set (then GitHub shows as not configured). */
+export function githubConfig(): GitHubConfig | null {
+  const c = {
+    appId: process.env.GITHUB_APP_ID ?? '',
+    slug: process.env.GITHUB_APP_SLUG ?? '',
+    // Vercel and .env files often keep a PEM on one line with literal \n.
+    privateKey: (process.env.GITHUB_APP_PRIVATE_KEY ?? '').replace(/\\n/g, '\n'),
+    webhookSecret: process.env.GITHUB_WEBHOOK_SECRET ?? '',
+    clientId: process.env.GITHUB_APP_CLIENT_ID ?? '',
+    clientSecret: process.env.GITHUB_APP_CLIENT_SECRET ?? '',
+  };
+  return Object.values(c).every(Boolean) ? c : null;
+}
+
+const hmac = (secret: string, data: string) => createHmac('sha256', secret).update(data).digest();
+
+/** Whether `header` (X-Hub-Signature-256) is GitHub's signature of exactly this body. */
+export function verifySignature(secret: string, body: string, header: string | null) {
+  const m = /^sha256=([0-9a-f]{64})$/.exec(header ?? '');
+  if (!m) return false;
+  const want = hmac(secret, body);
+  const got = Buffer.from(m[1], 'hex');
+  return got.length === want.length && timingSafeEqual(got, want);
+}
+
+export type State = { w: string; m: string; p: string; exp: number };
+
+const stateKey = (secret: string) => hmac(secret, 'atlas-github-state').toString('hex');
+
+/** A short-lived, signed note of who started connecting, carried through GitHub's install page. */
+export function signState(secret: string, s: State) {
+  const body = Buffer.from(JSON.stringify(s)).toString('base64url');
+  return `${body}.${hmac(stateKey(secret), body).toString('base64url')}`;
+}
+
+export function readState(secret: string, raw: string | null, now = Date.now()): State | null {
+  const [body, mac] = (raw ?? '').split('.');
+  if (!body || !mac) return null;
+  const want = hmac(stateKey(secret), body);
+  const got = Buffer.from(mac, 'base64url');
+  if (got.length !== want.length || !timingSafeEqual(got, want)) return null;
+  try {
+    const s = JSON.parse(Buffer.from(body, 'base64url').toString()) as State;
+    return typeof s.exp === 'number' && s.exp > now && s.w && s.m && s.p ? s : null;
+  } catch {
+    return null;
+  }
+}
+
+const KEY_RE = new RegExp(`(?<![A-Za-z0-9])([A-Za-z0-9]{1,${KEY_MAX}})-(\\d{1,7})(?![0-9])`, 'g');
+const KEYS_MAX = 20;
+
+/** Issue keys named in branch names, titles, bodies or commit messages: `ATL-12`, or `atl-12` in a branch. */
+export function issueKeys(...texts: (string | null | undefined)[]) {
+  const out = new Map<string, { key: string; number: number }>();
+  for (const text of texts) {
+    for (const m of (text ?? '').slice(0, 20_000).matchAll(KEY_RE)) {
+      const key = m[1].toUpperCase();
+      const number = Number(m[2]);
+      if (number > 0) out.set(`${key}-${number}`, { key, number });
+      if (out.size >= KEYS_MAX) return [...out.values()];
+    }
+  }
+  return [...out.values()];
+}
+
+/** The App's own JWT (RS256, ten minutes at most), for asking GitHub for installation tokens. */
+export function appJwt(c: Pick<GitHubConfig, 'appId' | 'privateKey'>, now = Date.now()) {
+  const enc = (o: object) => Buffer.from(JSON.stringify(o)).toString('base64url');
+  const iat = Math.floor(now / 1000) - 60; // GitHub's clock may be behind
+  const head = `${enc({ alg: 'RS256', typ: 'JWT' })}.${enc({ iat, exp: iat + 540, iss: c.appId })}`;
+  const sig = sign('sha256', Buffer.from(head), createPrivateKey(c.privateKey)).toString('base64url');
+  return `${head}.${sig}`;
+}
+
+export class GitHubError extends Error {
+  constructor(
+    public status: number,
+    message: string,
+  ) {
+    super(message);
+  }
+}
+
+/** One call to GitHub's REST API. */
+export async function gh<T>(path: string, auth: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
+  const res = await fetch(path.startsWith('https://') ? path : `${GITHUB_API}${path}`, {
+    method: init.method ?? 'GET',
+    headers: {
+      'accept': 'application/vnd.github+json',
+      'authorization': auth,
+      'user-agent': 'Atlas',
+      'x-github-api-version': '2022-11-28',
+      ...(init.body ? { 'content-type': 'application/json' } : {}),
+    },
+    body: init.body ? JSON.stringify(init.body) : undefined,
+    signal: AbortSignal.timeout(10_000),
+  });
+  if (!res.ok) {
+    const detail = await res.text().catch(() => '');
+    throw new GitHubError(
+      res.status,
+      `GitHub said ${res.status} to ${path.split('?')[0]}${detail ? `: ${detail.slice(0, 200)}` : ''}`,
+    );
+  }
+  return (await res.json()) as T;
+}
+
+/** A ten-minute token to act as one installation. Asked for each time, never kept. */
+export async function installationToken(c: GitHubConfig, installationId: number) {
+  const r = await gh<{ token: string }>(`/app/installations/${installationId}/access_tokens`, `Bearer ${appJwt(c)}`, {
+    method: 'POST',
+  });
+  return `Bearer ${r.token}`;
+}
+
+/** Trades the code GitHub gives back after installing for a token that speaks as that person. */
+export async function userToken(c: GitHubConfig, code: string) {
+  const res = await fetch('https://github.com/login/oauth/access_token', {
+    method: 'POST',
+    headers: { 'accept': 'application/json', 'content-type': 'application/json', 'user-agent': 'Atlas' },
+    body: JSON.stringify({ client_id: c.clientId, client_secret: c.clientSecret, code }),
+    signal: AbortSignal.timeout(10_000),
+  });
+  const r = (await res.json().catch(() => ({}))) as { access_token?: string };
+  if (!res.ok || !r.access_token) throw new GitHubError(res.status, 'GitHub did not accept the sign-in code');
+  return `Bearer ${r.access_token}`;
+}
+
+export type GitHubRepo = {
+  id: number;
+  full_name: string;
+  private: boolean;
+  default_branch: string;
+  html_url?: string;
+};
+
+/* Webhook payloads are large. `digest` keeps only what Atlas uses, so the mutation that handles
+   a delivery gets a small, known shape. Events Atlas does not use come back null. */
+
+export type RepoRef = { id: number; fullName: string; defaultBranch?: string; private?: boolean };
+export type Checks = 'pending' | 'success' | 'failure';
+
+export type Digest =
+  | {
+      kind: 'pull';
+      installationId: number;
+      repo: RepoRef;
+      action: string;
+      number: number;
+      title: string;
+      body: string;
+      url: string;
+      author?: string;
+      branch: string;
+      headSha: string;
+      state: 'open' | 'draft' | 'closed' | 'merged';
+      mergedAt?: number;
+      at: number;
+    }
+  | {
+      kind: 'push';
+      installationId: number;
+      repo: RepoRef;
+      branch?: string;
+      commits: { sha: string; message: string; url: string; author?: string; at: number }[];
+    }
+  | {
+      kind: 'release';
+      installationId: number;
+      repo: RepoRef;
+      action: 'published' | 'edited' | 'deleted';
+      id: number;
+      tag: string;
+      name: string;
+      notes: string;
+      url: string;
+      author?: string;
+      prerelease: boolean;
+      publishedAt: number;
+    }
+  | { kind: 'checks'; installationId: number; repo: RepoRef; headSha: string; checks: Checks; pulls: number[] }
+  | { kind: 'installation'; installationId: number; action: 'deleted' | 'suspend' | 'unsuspend' }
+  | { kind: 'repos'; installationId: number; removed: number[] };
+
+type Any = Record<string, any>; // a webhook payload, checked field by field below
+const str = (x: unknown, max = 500) => (typeof x === 'string' ? x.slice(0, max) : '');
+const num = (x: unknown) => (typeof x === 'number' && Number.isFinite(x) ? x : 0);
+const time = (x: unknown) => {
+  const t = typeof x === 'string' ? Date.parse(x) : NaN;
+  return Number.isFinite(t) ? t : Date.now();
+};
+const login = (u: unknown) => str((u as Any | null)?.login, 100) || undefined;
+
+function repoOf(r: Any | undefined): RepoRef | null {
+  if (!r || !num(r.id) || !str(r.full_name)) return null;
+  return {
+    id: num(r.id),
+    fullName: str(r.full_name, 200),
+    ...(typeof r.default_branch === 'string' ? { defaultBranch: str(r.default_branch, 200) } : {}),
+    ...(typeof r.private === 'boolean' ? { private: r.private } : {}),
+  };
+}
+
+const FAILED = new Set(['failure', 'timed_out', 'cancelled', 'action_required', 'startup_failure']);
+
+export function digest(event: string, p: Any): Digest | null {
+  const installationId = num(p?.installation?.id);
+  if (!installationId) return null;
+  if (event === 'installation') {
+    return ['deleted', 'suspend', 'unsuspend'].includes(p.action)
+      ? { kind: 'installation', installationId, action: p.action }
+      : null;
+  }
+  if (event === 'installation_repositories') {
+    const removed = (Array.isArray(p.repositories_removed) ? p.repositories_removed : [])
+      .map((r: Any) => num(r?.id))
+      .filter(Boolean);
+    return removed.length ? { kind: 'repos', installationId, removed: removed.slice(0, 500) } : null;
+  }
+  const repo = repoOf(p.repository);
+  if (!repo) return null;
+  if (event === 'pull_request') {
+    const pr = p.pull_request as Any | undefined;
+    if (!pr || !num(pr.number)) return null;
+    const merged = pr.merged === true;
+    return {
+      kind: 'pull',
+      installationId,
+      repo,
+      action: str(p.action, 40),
+      number: num(pr.number),
+      title: str(pr.title, 300),
+      body: str(pr.body, 20_000),
+      url: str(pr.html_url),
+      author: login(pr.user),
+      branch: str(pr.head?.ref, 250),
+      headSha: str(pr.head?.sha, 64),
+      state: merged ? 'merged' : pr.state === 'closed' ? 'closed' : pr.draft ? 'draft' : 'open',
+      ...(merged ? { mergedAt: time(pr.merged_at) } : {}),
+      at: time(pr.updated_at),
+    };
+  }
+  if (event === 'push') {
+    const ref = str(p.ref, 300);
+    if (!ref.startsWith('refs/heads/')) return null; // tags are releases' business
+    const commits = (Array.isArray(p.commits) ? p.commits : []).slice(0, 100).map((c: Any) => ({
+      sha: str(c?.id, 64),
+      message: str(c?.message, 5_000),
+      url: str(c?.url),
+      author: str(c?.author?.username, 100) || str(c?.author?.name, 100) || undefined,
+      at: time(c?.timestamp),
+    }));
+    return {
+      kind: 'push',
+      installationId,
+      repo,
+      branch: ref.slice('refs/heads/'.length),
+      commits: commits.filter((c: { sha: string }) => c.sha),
+    };
+  }
+  if (event === 'release') {
+    const r = p.release as Any | undefined;
+    if (!r || !num(r.id) || !['published', 'edited', 'deleted'].includes(p.action)) return null;
+    if (r.draft) return null;
+    return {
+      kind: 'release',
+      installationId,
+      repo,
+      action: p.action,
+      id: num(r.id),
+      tag: str(r.tag_name, 200),
+      name: str(r.name, 300) || str(r.tag_name, 200),
+      notes: str(r.body, 50_000),
+      url: str(r.html_url),
+      author: login(r.author),
+      prerelease: r.prerelease === true,
+      publishedAt: time(r.published_at),
+    };
+  }
+  if (event === 'check_suite') {
+    const s = p.check_suite as Any | undefined;
+    if (!s || !str(s.head_sha)) return null;
+    const c = s.conclusion as string | null;
+    if (c === 'stale') return null;
+    const checks: Checks = s.status !== 'completed' || !c ? 'pending' : FAILED.has(c) ? 'failure' : 'success';
+    const pulls = (Array.isArray(s.pull_requests) ? s.pull_requests : [])
+      .map((x: Any) => num(x?.number))
+      .filter(Boolean);
+    return { kind: 'checks', installationId, repo, headSha: str(s.head_sha, 64), checks, pulls: pulls.slice(0, 50) };
+  }
+  return null;
+}

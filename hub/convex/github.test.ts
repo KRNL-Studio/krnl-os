@@ -1,0 +1,518 @@
+import { createHmac, generateKeyPairSync } from 'node:crypto';
+import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { api, internal } from './_generated/api';
+import { sha256 } from './keys';
+import type { Id } from './_generated/dataModel';
+import { setup, signIn } from '../tests/setup';
+import { digest, issueKeys, readState, signState, verifySignature } from './lib/github';
+
+const SECRET = 'webhook-secret';
+const INSTALLATION = 77;
+const REPO = { id: 501, full_name: 'krnl/atlas', default_branch: 'main', private: true };
+
+const { privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+const ENV = {
+  GITHUB_APP_ID: '123',
+  GITHUB_APP_SLUG: 'atlas-krnl',
+  GITHUB_APP_PRIVATE_KEY: privateKey.export({ type: 'pkcs8', format: 'pem' }).toString().replace(/\n/g, '\\n'),
+  GITHUB_WEBHOOK_SECRET: SECRET,
+  GITHUB_APP_CLIENT_ID: 'client',
+  GITHUB_APP_CLIENT_SECRET: 'client-secret',
+};
+
+beforeEach(() => {
+  for (const [k, value] of Object.entries(ENV)) process.env[k] = value;
+});
+afterEach(() => {
+  for (const k of Object.keys(ENV)) delete process.env[k];
+  vi.unstubAllGlobals();
+});
+
+/** Answers GitHub API calls from a table of path → body, and records what was asked. */
+function fakeGitHub(routes: Record<string, unknown>) {
+  const calls: string[] = [];
+  vi.stubGlobal('fetch', async (input: string | URL, init?: RequestInit) => {
+    const url = new URL(String(input));
+    const key = `${init?.method ?? 'GET'} ${url.pathname}${url.search}`;
+    calls.push(key);
+    const hit = Object.entries(routes).find(([k]) => key.startsWith(k));
+    if (!hit) return new Response('{"message":"Not Found"}', { status: 404 });
+    return new Response(JSON.stringify(hit[1]), { status: 200, headers: { 'content-type': 'application/json' } });
+  });
+  return calls;
+}
+
+async function world() {
+  const t = setup();
+  const owner = await signIn(t, 'Rohit');
+  const ws = await owner.mutation(api.workspaces.create, { name: 'KRNL' });
+  const projectId = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Atlas' });
+  await owner.mutation(api.projects.update, { projectId, key: 'ATL' });
+  const one = await owner.mutation(api.issues.create, { projectId, title: 'Webhooks' });
+  const two = await owner.mutation(api.issues.create, { projectId, title: 'Changelog' });
+  const ownerId = (await owner.query(api.members.list, { workspaceId: ws }))[0].member._id;
+  const connect = async (automation = true) => {
+    await t.run(async (ctx) => {
+      await ctx.db.insert('githubInstallations', {
+        workspaceId: ws,
+        installationId: INSTALLATION,
+        account: 'krnl',
+        accountType: 'Organization',
+        addedBy: ownerId,
+      });
+    });
+    return await t.run((ctx) =>
+      ctx.db.insert('githubRepos', {
+        workspaceId: ws,
+        projectId,
+        installationId: INSTALLATION,
+        repoId: REPO.id,
+        fullName: REPO.full_name,
+        defaultBranch: 'main',
+        private: true,
+        automation,
+        addedBy: ownerId,
+      }),
+    );
+  };
+  let n = 0;
+  const send = (event: string, payload: object, opts: { delivery?: string; secret?: string } = {}) => {
+    const body = JSON.stringify({ installation: { id: INSTALLATION }, repository: REPO, ...payload });
+    const sig = `sha256=${createHmac('sha256', opts.secret ?? SECRET)
+      .update(body)
+      .digest('hex')}`;
+    return t.fetch('/api/github/webhook', {
+      method: 'POST',
+      body,
+      headers: {
+        'x-github-event': event,
+        'x-github-delivery': opts.delivery ?? `d-${++n}`,
+        'x-hub-signature-256': sig,
+      },
+    });
+  };
+  const issue = async (id: Id<'issues'>) => (await owner.query(api.issues.get, { issueId: id }))!.issue;
+  const activity = async (id: Id<'issues'>) =>
+    (await owner.query(api.issues.activity, { issueId: id, paginationOpts: { numItems: 50, cursor: null } })).page;
+  return { t, owner, ws, projectId, ownerId, one: one.id, two: two.id, connect, send, issue, activity };
+}
+
+const pr = (o: {
+  action: string;
+  number?: number;
+  title?: string;
+  branch?: string;
+  body?: string;
+  merged?: boolean;
+  state?: string;
+  draft?: boolean;
+  sha?: string;
+  mergedAt?: string;
+}) => ({
+  action: o.action,
+  pull_request: {
+    number: o.number ?? 9,
+    title: o.title ?? 'Add webhooks',
+    body: o.body ?? '',
+    html_url: `https://github.com/krnl/atlas/pull/${o.number ?? 9}`,
+    user: { login: 'priya' },
+    head: { ref: o.branch ?? 'atl-1-webhooks', sha: o.sha ?? 'aaa' },
+    draft: o.draft ?? false,
+    merged: o.merged ?? false,
+    merged_at: o.mergedAt ?? (o.merged ? '2026-10-10T10:00:00Z' : null),
+    state: o.state ?? 'open',
+    updated_at: '2026-10-10T10:00:00Z',
+  },
+});
+
+test('signatures, state and issue keys', () => {
+  const sig = `sha256=${createHmac('sha256', 's').update('body').digest('hex')}`;
+  expect(verifySignature('s', 'body', sig)).toBe(true);
+  expect(verifySignature('s', 'body2', sig)).toBe(false);
+  expect(verifySignature('other', 'body', sig)).toBe(false);
+  expect(verifySignature('s', 'body', null)).toBe(false);
+  expect(verifySignature('s', 'body', 'sha256=abc')).toBe(false);
+
+  const state = signState('s', { w: 'w1', m: 'm1', p: 'p1', exp: 2000 });
+  expect(readState('s', state, 1000)).toEqual({ w: 'w1', m: 'm1', p: 'p1', exp: 2000 });
+  expect(readState('s', state, 3000)).toBeNull(); // expired
+  expect(readState('t', state, 1000)).toBeNull(); // another secret
+  const [body, mac] = state.split('.');
+  const forged = Buffer.from(JSON.stringify({ w: 'w2', m: 'm1', p: 'p1', exp: 2000 })).toString('base64url');
+  expect(readState('s', `${forged}.${mac}`, 1000)).toBeNull();
+  expect(readState('s', body, 1000)).toBeNull();
+
+  expect(issueKeys('atl-12-fix-login', 'Fixes ATL-3 and VAL-40', 'ATL-12 again')).toEqual([
+    { key: 'ATL', number: 12 },
+    { key: 'ATL', number: 3 },
+    { key: 'VAL', number: 40 },
+  ]);
+  expect(issueKeys('XATLAS-1 is too long a key, ATL-0 is no issue, ATL-1234567890 neither')).toEqual([]);
+});
+
+test('payloads Atlas does not use are ignored', () => {
+  expect(digest('star', { installation: { id: 1 }, repository: REPO })).toBeNull();
+  expect(digest('pull_request', { repository: REPO, ...pr({ action: 'opened' }) })).toBeNull(); // no installation
+  expect(digest('push', { installation: { id: 1 }, repository: REPO, ref: 'refs/tags/v1', commits: [] })).toBeNull();
+  expect(
+    digest('release', { installation: { id: 1 }, repository: REPO, action: 'created', release: { id: 1 } }),
+  ).toBeNull();
+});
+
+test('a webhook with a bad signature, or with GitHub not set up, does nothing', async () => {
+  const { connect, send, issue, one } = await world();
+  await connect();
+  expect((await send('pull_request', pr({ action: 'opened' }), { secret: 'wrong' })).status).toBe(401);
+  delete process.env.GITHUB_WEBHOOK_SECRET;
+  expect((await send('pull_request', pr({ action: 'opened' }))).status).toBe(503);
+  expect((await issue(one)).status).toBe('todo');
+});
+
+test('a pull request naming an issue links it, moves it forward, and never back', async () => {
+  const { t, owner, connect, send, issue, activity, one, two } = await world();
+  await connect();
+  expect((await send('ping', {})).status).toBe(200);
+
+  // Opened, naming ATL-1 in its branch: linked, and moved to In progress, by GitHub.
+  expect((await send('pull_request', pr({ action: 'opened' }))).status).toBe(200);
+  expect((await issue(one)).status).toBe('in_progress');
+  expect((await issue(two)).status).toBe('todo');
+  const links = await owner.query(api.github.issueLinks, { issueId: one });
+  expect(links).toMatchObject([{ kind: 'pull', number: 9, state: 'open', branch: 'atl-1-webhooks', author: 'priya' }]);
+  const moves = (await activity(one)).map((a) => [a.entry.body, a.author, a.entry.github?.login]);
+  expect(moves).toEqual([
+    ['moved it from Todo to In progress: pull request krnl/atlas#9 was opened', undefined, 'priya'],
+    ['linked pull request krnl/atlas#9: Add webhooks', undefined, 'priya'],
+  ]);
+
+  // The same delivery again changes nothing.
+  await send('pull_request', pr({ action: 'opened' }), { delivery: 'again' });
+  await send('pull_request', pr({ action: 'opened' }), { delivery: 'again' });
+  expect(await owner.query(api.github.issueLinks, { issueId: one })).toHaveLength(1);
+
+  // Someone moves it back to Todo by hand. A new commit on the pull request leaves it there.
+  await owner.mutation(api.issues.update, { issueId: one, status: 'todo' });
+  await send('pull_request', pr({ action: 'synchronize', sha: 'bbb' }));
+  expect((await issue(one)).status).toBe('todo');
+
+  // Merged: Done. The creator hears about it.
+  await send('pull_request', pr({ action: 'closed', merged: true, state: 'closed', sha: 'bbb' }));
+  expect((await issue(one)).status).toBe('done');
+  expect((await owner.query(api.github.issueLinks, { issueId: one }))[0].state).toBe('merged');
+
+  // Reopened by a person after the merge: a later event does not close it again.
+  await owner.mutation(api.issues.update, { issueId: one, status: 'in_review' });
+  await send('pull_request', pr({ action: 'edited', merged: true, state: 'closed', sha: 'bbb' }));
+  expect((await issue(one)).status).toBe('in_review');
+
+  // A closed, unmerged pull request moves nothing.
+  await send('pull_request', pr({ action: 'opened', number: 10, branch: 'x', title: 'Try ATL-2' }));
+  expect((await issue(two)).status).toBe('in_progress');
+  await owner.mutation(api.issues.update, { issueId: two, status: 'todo' });
+  await send('pull_request', pr({ action: 'closed', number: 10, branch: 'x', title: 'Try ATL-2', state: 'closed' }));
+  expect((await issue(two)).status).toBe('todo');
+  expect(await t.run((ctx) => ctx.db.query('githubDeliveries').take(100))).toHaveLength(7); // the ping is not kept
+});
+
+test('keys link only in projects the repository is connected to, and drafts wait', async () => {
+  const { owner, ws, connect, send, issue, one } = await world();
+  // Not connected yet: nothing happens.
+  await send('pull_request', pr({ action: 'opened' }));
+  expect(await owner.query(api.github.issueLinks, { issueId: one })).toEqual([]);
+
+  await connect();
+  // Another project with its own issue 1, not connected to this repository.
+  const other = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Vale' });
+  await owner.mutation(api.projects.update, { projectId: other, key: 'VAL' });
+  const val1 = await owner.mutation(api.issues.create, { projectId: other, title: 'Elsewhere' });
+  await send(
+    'pull_request',
+    pr({ action: 'opened', number: 11, title: 'VAL-1 and ATL-1', draft: true, branch: 'feature' }),
+  );
+  expect(await owner.query(api.github.issueLinks, { issueId: val1.id })).toEqual([]);
+  expect((await owner.query(api.github.issueLinks, { issueId: one }))[0].state).toBe('draft');
+  expect((await issue(one)).status).toBe('todo');
+  await send(
+    'pull_request',
+    pr({ action: 'ready_for_review', number: 11, title: 'VAL-1 and ATL-1', branch: 'feature' }),
+  );
+  expect((await issue(one)).status).toBe('in_progress');
+});
+
+test('with automation off, pull requests link but move nothing', async () => {
+  const { owner, connect, send, issue, one } = await world();
+  const repoLink = await connect();
+  await owner.mutation(api.github.setAutomation, { id: repoLink, automation: false });
+  await send('pull_request', pr({ action: 'opened' }));
+  await send('pull_request', pr({ action: 'closed', merged: true, state: 'closed' }));
+  expect((await issue(one)).status).toBe('todo');
+  expect(await owner.query(api.github.issueLinks, { issueId: one })).toHaveLength(1);
+});
+
+test('commits link once, checks report on pull requests', async () => {
+  const { owner, connect, send, one, two } = await world();
+  await connect();
+  const commits = [
+    {
+      id: 'c1',
+      message: 'ATL-2: draft the changelog\n\nlonger text',
+      url: 'https://github.com/krnl/atlas/commit/c1',
+      author: { username: 'priya' },
+      timestamp: '2026-10-10T09:00:00Z',
+    },
+    {
+      id: 'c2',
+      message: 'tidy',
+      url: 'https://github.com/krnl/atlas/commit/c2',
+      author: { name: 'Rohit' },
+      timestamp: '2026-10-10T09:01:00Z',
+    },
+  ];
+  await send('push', { ref: 'refs/heads/main', commits });
+  await send('push', { ref: 'refs/heads/release', commits }); // the same commits on another branch
+  expect(await owner.query(api.github.issueLinks, { issueId: two })).toMatchObject([
+    { kind: 'commit', sha: 'c1', title: 'ATL-2: draft the changelog', author: 'priya' },
+  ]);
+  // Every commit on a branch named for an issue links to it.
+  await send('push', { ref: 'refs/heads/atl-1-webhooks', commits: commits.slice(1) });
+  expect((await owner.query(api.github.issueLinks, { issueId: one })).map((l) => l.sha)).toEqual(['c2']);
+
+  await send('pull_request', pr({ action: 'opened' }));
+  const suite = (status: string, conclusion: string | null, sha = 'aaa') => ({
+    action: status === 'completed' ? 'completed' : 'requested',
+    check_suite: { head_sha: sha, status, conclusion, pull_requests: [{ number: 9 }] },
+  });
+  const checks = async () =>
+    (await owner.query(api.github.issueLinks, { issueId: one })).find((l) => l.kind === 'pull')!.checks;
+  await send('check_suite', suite('queued', null));
+  expect(await checks()).toBe('pending');
+  await send('check_suite', suite('completed', 'success'));
+  expect(await checks()).toBe('success');
+  await send('check_suite', suite('completed', 'failure'));
+  await send('check_suite', suite('completed', 'success'));
+  expect(await checks()).toBe('failure'); // one failing suite fails the commit
+  await send('check_suite', suite('completed', 'success', 'old')); // for another commit
+  expect(await checks()).toBe('failure');
+  await send('pull_request', pr({ action: 'synchronize', sha: 'ccc' }));
+  expect(await checks()).toBeUndefined();
+});
+
+test('a release becomes a changelog entry with the issues merged since the last one', async () => {
+  const { owner, connect, send, projectId, one, two } = await world();
+  await connect();
+  await send('pull_request', pr({ action: 'closed', merged: true, state: 'closed', mergedAt: '2026-10-01T00:00:00Z' }));
+  await send('push', {
+    ref: 'refs/heads/main',
+    commits: [{ id: 'c9', message: 'ATL-2 wip', url: 'u', timestamp: '2026-10-01T00:00:00Z' }],
+  });
+  const release = (id: number, tag: string, at: string, action = 'published') => ({
+    action,
+    release: {
+      id,
+      tag_name: tag,
+      name: '',
+      body: `Notes for ${tag}`,
+      html_url: `https://github.com/krnl/atlas/releases/${tag}`,
+      author: { login: 'rohit' },
+      prerelease: false,
+      draft: false,
+      published_at: at,
+    },
+  });
+  await send('release', release(1, 'v1.0', '2026-10-02T00:00:00Z'));
+  await send(
+    'pull_request',
+    pr({
+      action: 'closed',
+      number: 12,
+      title: 'ATL-2 changelog',
+      branch: 'b',
+      merged: true,
+      state: 'closed',
+      mergedAt: '2026-10-05T00:00:00Z',
+    }),
+  );
+  await send('release', release(2, 'v1.1', '2026-10-06T00:00:00Z'));
+  await send('release', release(2, 'v1.1', '2026-10-06T00:00:00Z'), { delivery: 'redelivered-under-a-new-id' });
+
+  const page = async () =>
+    (await owner.query(api.github.changelog, { projectId, paginationOpts: { numItems: 10, cursor: null } })).page;
+  expect((await page()).map((e) => [e.tag, e.name, e.issues.map((i) => i.key)])).toEqual([
+    ['v1.1', 'v1.1', ['ATL-2']],
+    ['v1.0', 'v1.0', ['ATL-1']],
+  ]);
+  expect((await owner.query(api.issues.get, { issueId: one }))!.issue.status).toBe('done');
+  expect((await owner.query(api.issues.get, { issueId: two }))!.issue.status).toBe('done');
+
+  await send('release', {
+    ...release(2, 'v1.1', '2026-10-06T00:00:00Z', 'edited'),
+    release: { ...release(2, 'v1.1', '').release, name: 'Changelog', body: 'New notes' },
+  });
+  expect((await page())[0]).toMatchObject({ name: 'Changelog', notes: 'New notes' });
+  await send('release', release(1, 'v1.0', '2026-10-02T00:00:00Z', 'deleted'));
+  expect((await page()).map((e) => e.tag)).toEqual(['v1.1']);
+});
+
+test('uninstalling, or taking a repository away, disconnects it', async () => {
+  const { t, owner, connect, send, projectId } = await world();
+  await connect();
+  await send('installation', { action: 'suspend' });
+  expect((await owner.query(api.github.forProject, { projectId }))!.installations[0].suspended).toBe(true);
+  await send('installation_repositories', { action: 'removed', repositories_removed: [{ id: REPO.id }] });
+  expect((await owner.query(api.github.forProject, { projectId }))!.repos).toEqual([]);
+  await send('installation', { action: 'deleted' });
+  expect(await t.run((ctx) => ctx.db.query('githubInstallations').take(10))).toEqual([]);
+});
+
+test('connecting: only an admin, and only an installation GitHub says is theirs', async () => {
+  const { t, owner, ws, projectId, ownerId } = await world();
+  const url = await owner.mutation(api.github.connectUrl, { projectId });
+  expect(url).toMatch(/^https:\/\/github\.com\/apps\/atlas-krnl\/installations\/new\?state=/);
+  const state = new URL(url).searchParams.get('state')!;
+  expect(readState(SECRET, state)).toMatchObject({ w: ws, m: ownerId, p: projectId });
+
+  const { display } = await owner.mutation(api.rooms.createCode, { workspaceId: ws });
+  const priya = await signIn(t, 'Priya');
+  await priya.mutation(api.rooms.enter, { code: display });
+  await expect(priya.mutation(api.github.connectUrl, { projectId })).rejects.toThrow(/owner or admin/);
+
+  const setupAt = (id: number, s = state) =>
+    t.fetch(`/api/github/setup?installation_id=${id}&setup_action=install&code=abc&state=${encodeURIComponent(s)}`);
+  const calls = fakeGitHub({
+    'POST /login/oauth/access_token': { access_token: 'user-token' },
+    'GET /user/installations': {
+      installations: [{ id: INSTALLATION, account: { login: 'krnl', type: 'Organization' } }],
+    },
+  });
+  // Someone else's installation: refused.
+  const refused = await setupAt(999);
+  expect(refused.headers.get('location')).toBe(`/w/${ws}/p/${projectId}/changelog?github=not-yours`);
+  // A forged state: sent home.
+  expect((await setupAt(INSTALLATION, state.replace(/^./, 'x'))).headers.get('location')).toBe('/');
+  const ok = await setupAt(INSTALLATION);
+  expect(ok.status).toBe(302);
+  expect(ok.headers.get('location')).toBe(`/w/${ws}/p/${projectId}/changelog?github=connected`);
+  expect(calls).toContain('POST /login/oauth/access_token');
+  expect((await owner.query(api.github.forProject, { projectId }))!.installations).toEqual([
+    { installationId: INSTALLATION, account: 'krnl', accountType: 'Organization', suspended: false },
+  ]);
+  // Priya cannot see installations, but can see which repositories are connected.
+  expect(await priya.query(api.github.forProject, { projectId })).toMatchObject({
+    canManage: false,
+    installations: [],
+  });
+
+  // The same installation for another workspace is refused.
+  const other = await owner.mutation(api.workspaces.create, { name: 'Other' });
+  const otherProject = await owner.mutation(api.projects.create, { workspaceId: other, name: 'Other' });
+  const otherUrl = await owner.mutation(api.github.connectUrl, { projectId: otherProject });
+  const taken = await setupAt(INSTALLATION, new URL(otherUrl).searchParams.get('state')!);
+  expect(taken.headers.get('location')).toBe(`/w/${other}/p/${otherProject}/changelog?github=taken`);
+});
+
+test('picking repositories and importing their open issues', async () => {
+  const { t, owner, ws, projectId, ownerId } = await world();
+  await t.run((ctx) =>
+    ctx.db.insert('githubInstallations', {
+      workspaceId: ws,
+      installationId: INSTALLATION,
+      account: 'krnl',
+      accountType: 'Organization',
+      addedBy: ownerId,
+    }),
+  );
+  fakeGitHub({
+    [`POST /app/installations/${INSTALLATION}/access_tokens`]: { token: 'inst-token' },
+    'GET /installation/repositories': { repositories: [REPO, { ...REPO, id: 502, full_name: 'krnl/site' }] },
+    [`GET /repositories/${REPO.id}`]: REPO,
+    'GET /repos/krnl/atlas/issues?state=open&sort=created&direction=asc&per_page=100&page=1': [
+      {
+        number: 3,
+        title: 'Crash on start',
+        body: 'Steps…',
+        html_url: 'https://github.com/krnl/atlas/issues/3',
+        user: { login: 'priya' },
+        labels: [{ name: 'Bug' }, 'p1'],
+        created_at: '2026-01-01T00:00:00Z',
+      },
+      {
+        number: 4,
+        title: 'A pull request',
+        html_url: 'x',
+        labels: [],
+        created_at: '2026-01-02T00:00:00Z',
+        pull_request: {},
+      },
+    ],
+  });
+  const repos = await owner.action(api.github.availableRepos, { projectId });
+  expect(repos.map((r: { fullName: string; linked: boolean }) => [r.fullName, r.linked])).toEqual([
+    ['krnl/atlas', false],
+    ['krnl/site', false],
+  ]);
+  const id = await owner.action(api.github.linkRepo, { projectId, installationId: INSTALLATION, repoId: REPO.id });
+  expect(await owner.action(api.github.linkRepo, { projectId, installationId: INSTALLATION, repoId: REPO.id })).toBe(
+    id,
+  );
+  await expect(owner.action(api.github.linkRepo, { projectId, installationId: 5, repoId: REPO.id })).rejects.toThrow(
+    /not connected/,
+  );
+  // A repository the installation cannot see: GitHub says 404.
+  await expect(
+    owner.action(api.github.linkRepo, { projectId, installationId: INSTALLATION, repoId: 999 }),
+  ).rejects.toThrow(/404/);
+
+  expect(await owner.action(api.github.importIssues, { id })).toEqual({ created: 1, skipped: 0, more: false });
+  expect(await owner.action(api.github.importIssues, { id })).toEqual({ created: 0, skipped: 1, more: false });
+  const list = await owner.query(api.issues.list, { projectId });
+  const imported = list!.rows.find((r) => r.issue.title === 'Crash on start')!.issue;
+  expect(imported.labels).toEqual(['bug', 'p1']);
+  expect(imported.description).toContain(
+    'Imported from [krnl/atlas#3](https://github.com/krnl/atlas/issues/3) (opened by priya).',
+  );
+  expect(imported.createdAt).toBe(Date.parse('2026-01-01T00:00:00Z'));
+  expect(await owner.query(api.github.issueLinks, { issueId: imported._id })).toMatchObject([
+    { kind: 'issue', number: 3 },
+  ]);
+});
+
+test('linked work is shown only to those who can see the issue', async () => {
+  const { t, connect, send, one } = await world();
+  await connect();
+  await send('pull_request', pr({ action: 'opened' }));
+  const stranger = await signIn(t, 'Stranger');
+  expect(await stranger.query(api.github.issueLinks, { issueId: one })).toEqual([]);
+  expect(await t.run((ctx) => ctx.db.query('githubLinks').take(10))).toHaveLength(1);
+});
+
+test("agents see where a project's code is, and what is linked to an issue", async () => {
+  const { t, owner, ws, connect, send } = await world();
+  await connect();
+  await send('pull_request', pr({ action: 'opened' }));
+  const { key } = await owner.mutation(api.keys.create, { workspaceId: ws, label: 'MacBook' });
+  const tokenHash = await sha256(key);
+  const agent = (action: string, args: Record<string, unknown> = {}) =>
+    t.mutation(internal.agentApi.call, { tokenHash, agent: 'codex@mac', action, args }) as Promise<any>;
+  expect((await agent('projects')).find((p: { key: string }) => p.key === 'ATL').repos).toEqual([
+    { repo: 'krnl/atlas', url: 'https://github.com/krnl/atlas', default_branch: 'main' },
+  ]);
+  const issue = await agent('issue', { id: 'ATL-1' });
+  expect(issue.github).toEqual([
+    {
+      kind: 'pull_request',
+      ref: 'krnl/atlas#9',
+      title: 'Add webhooks',
+      url: 'https://github.com/krnl/atlas/pull/9',
+      state: 'open',
+      branch: 'atl-1-webhooks',
+      author: 'priya',
+    },
+  ]);
+  expect(issue.activity.map((a: { by: string }) => a.by)).toEqual(['priya on GitHub', 'priya on GitHub']);
+  // An issue with nothing linked yet still says where its project's code is.
+  expect(await agent('issue', { id: 'ATL-2' })).toMatchObject({ repos: [{ repo: 'krnl/atlas' }], github: [] });
+  // A project with nothing connected says nothing about GitHub.
+  const vale = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Vale' });
+  await owner.mutation(api.issues.create, { projectId: vale, title: 'Quiet' });
+  expect(await agent('issue', { id: 'VAL-1' })).not.toHaveProperty('github');
+});

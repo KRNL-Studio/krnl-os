@@ -29,6 +29,7 @@ import { mentionIds, plain } from './lib/mentions';
 import { notify } from './lib/notify';
 import { pickColor, projectKey } from './lib/colors';
 import { takeVisible } from './lib/scan';
+import { linksOf } from './github';
 import { closestProject, freeKey, projectNamed, workspaceProjects } from './lib/projectKeys';
 
 type Ctx = MutationCtx;
@@ -341,6 +342,32 @@ async function issueOut(ctx: QueryCtx, i: Doc<'issues'>, ac: Access) {
     ...(i.folderId ? { folder: folderPath(await ac.folders(), i.folderId) } : {}),
     description: i.description,
     description_revision: i.descriptionRevision ?? 0,
+  };
+}
+
+/** A project's connected GitHub repositories (docs/github.md), so an agent knows where the code is. */
+async function reposOf(ctx: QueryCtx, projectId: Id<'projects'>) {
+  const rows = await ctx.db.query('githubRepos').withIndex('by_projectId', (q) => q.eq('projectId', projectId)).take(20);
+  return rows.map((r) => ({ repo: r.fullName, url: `https://github.com/${r.fullName}`, default_branch: r.defaultBranch }));
+}
+
+/** An issue's repositories and linked GitHub work, left out when there is none. */
+async function githubOf(ctx: QueryCtx, i: Doc<'issues'>) {
+  const repos = await reposOf(ctx, i.projectId);
+  const links = await linksOf(ctx, i._id);
+  if (!repos.length && !links.length) return {};
+  return {
+    repos,
+    github: links.map((l) => ({
+      kind: l.kind === 'pull' ? 'pull_request' : l.kind,
+      ...(l.number !== undefined ? { ref: `${l.repo}#${l.number}` } : { ref: `${l.repo}@${l.sha?.slice(0, 7)}` }),
+      title: l.title,
+      url: l.url,
+      ...(l.state ? { state: l.state } : {}),
+      ...(l.branch ? { branch: l.branch } : {}),
+      ...(l.checks ? { checks: l.checks } : {}),
+      ...(l.author ? { author: l.author } : {}),
+    })),
   };
 }
 
@@ -1044,7 +1071,8 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const activity = await ctx.db.query('issueActivity').withIndex('by_issueId', (q) => q.eq('issueId', i._id)).take(200);
     return {
       ...(await issueOut(ctx, i, ac)),
-      activity: await Promise.all(activity.map(async (x) => ({ by: await nameOf(ctx, x.authorId), kind: x.kind, text: x.body, at: new Date(x._creationTime).toISOString() }))),
+      activity: await Promise.all(activity.map(async (x) => ({ by: x.github ? `${x.github.login ?? 'someone'} on GitHub` : await nameOf(ctx, x.authorId), kind: x.kind, text: x.body, at: new Date(x._creationTime).toISOString() }))),
+      ...(await githubOf(ctx, i)),
     };
   },
 
@@ -1118,7 +1146,12 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       500,
       (p) => (visible === 'all' || visible.has(p._id)) && (p.status !== 'archived' || a.include_archived === true),
     );
-    return rows.map((p) => ({ id: p._id, name: p.name, key: p.key, status: p.status, description: p.description }));
+    const out = [];
+    for (const p of rows) {
+      const repos = await reposOf(ctx, p._id);
+      out.push({ id: p._id, name: p.name, key: p.key, status: p.status, description: p.description, ...(repos.length ? { repos } : {}) });
+    }
+    return out;
   },
 
   async project_add(ctx, me, a) {

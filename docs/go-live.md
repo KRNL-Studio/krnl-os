@@ -40,7 +40,9 @@ without a fresh signature, and devices would refuse it until the next signed dep
 Production and Preview: `ATLAS_DATABASE_URL`, `ATLAS_TOPIC_SECRET`, `CRON_SECRET`,
 `WORKOS_CLIENT_ID`, `VITE_WORKOS_CLIENT_ID`, `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`,
 `VITE_SUPABASE_URL`, `VITE_SUPABASE_PUBLISHABLE_KEY`, `ATLAS_REALTIME_JWT_SECRET`. Production also has
-`ATLAS_PUBLIC_URL=https://atlas.krnl.studio`. A cron calls `/api/jobs` every five minutes to run any
+`ATLAS_PUBLIC_URL=https://atlas.krnl.studio`, and, once the Atlas GitHub App exists, its five
+`GITHUB_APP_*` and `GITHUB_WEBHOOK_SECRET` values ([github.md](github.md); until then GitHub shows as
+not configured). A cron calls `/api/jobs` every five minutes to run any
 scheduled function that is due.
 
 ## Live updates (Realtime)
