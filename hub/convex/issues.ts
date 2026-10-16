@@ -570,7 +570,7 @@ export const move = mutation({
         ? [await neighbour(ctx, issue, below, false), below]
         : [null, null];
     if (!upper && !lower) return null;
-    const rank = !upper ? lower!.rank - 1024 : !lower ? upper.rank + 1024 : (upper.rank + lower.rank) / 2;
+    const rank = !upper ? lower.rank - 1024 : !lower ? upper.rank + 1024 : (upper.rank + lower.rank) / 2;
     // Halving runs out of floating-point room after about 40 drops into one gap. Then the column is renumbered.
     if ((!upper || upper.rank < rank) && (!lower || rank < lower.rank)) await ctx.db.patch('issues', issueId, { rank });
     else await reorder(ctx, issue, status, upper);

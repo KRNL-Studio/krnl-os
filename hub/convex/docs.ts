@@ -202,15 +202,18 @@ async function archiveSubpages(ctx: MutationCtx, root: Doc<'docs'>, archived: bo
   const seen = new Set<string>([root._id]);
   const changed: Id<'docs'>[] = [];
   while (queue.length) {
-    const children = await ctx.db
-      .query('docs')
-      .withIndex('by_parentId', (q) => q.eq('parentId', queue.shift()!))
-      .take(MAX_ARCHIVED_SUBPAGES + 1);
+    // Subpages left as they are (archived on their own, or already open) do not use up the limit.
+    const { rows: children } = await takeVisible(
+      ctx.db.query('docs').withIndex('by_parentId', (q) => q.eq('parentId', queue.shift())),
+      MAX_ARCHIVED_SUBPAGES + 1,
+      (child) => {
+        if (seen.has(child._id) || child.workspaceId !== root.workspaceId) return false;
+        seen.add(child._id);
+        const along = child.archivedWith === root._id || (!!root.archivedWith && child.archivedWith === root.archivedWith);
+        return archived ? !child.archived : along;
+      },
+    );
     for (const child of children) {
-      if (seen.has(child._id) || child.workspaceId !== root.workspaceId) continue;
-      seen.add(child._id);
-      const along = child.archivedWith === root._id || (!!root.archivedWith && child.archivedWith === root.archivedWith);
-      if (archived ? child.archived : !along) continue;
       if (changed.push(child._id) > MAX_ARCHIVED_SUBPAGES)
         fail('bad_request', `A page with more than ${MAX_ARCHIVED_SUBPAGES} subpages cannot be archived at once`);
       queue.push(child._id);

@@ -187,7 +187,7 @@ const choiceFilterTypes = ['select', 'status', 'multi_select', 'person', 'create
 const dayFilterTypes = ['date', 'created_time', 'edited_time'];
 /** An IANA zone name such as Asia/Kolkata, as the browser reports it. */
 export function validTimeZone(zone: unknown): zone is string {
-  if (typeof zone !== 'string' || zone.length > 64 || !/^[A-Za-z][A-Za-z0-9_+\-]*(\/[A-Za-z0-9_+\-]+)*$/.test(zone))
+  if (typeof zone !== 'string' || zone.length > 64 || !/^[A-Za-z][A-Za-z0-9_+-]*(\/[A-Za-z0-9_+-]+)*$/.test(zone))
     return false;
   try {
     new Intl.DateTimeFormat('en-GB', { timeZone: zone });

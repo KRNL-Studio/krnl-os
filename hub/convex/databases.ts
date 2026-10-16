@@ -977,30 +977,32 @@ export const cancelConversion = mutation({
     return null;
   },
 });
+/** Clears what a cancelled conversion staged, a page at a time: first its pending changes, then its rows. */
 export const discardConversion = internalMutation({
-  args: { databaseId: v.id('databases'), batchId: v.string(), after: v.optional(v.number()) },
+  args: { databaseId: v.id('databases'), batchId: v.string(), rows: v.optional(v.boolean()), cursor: v.optional(v.string()) },
   returns: v.null(),
   handler: async (ctx, a) => {
-    const changes = await ctx.db
-      .query('databaseChanges')
-      .withIndex('by_databaseId_and_batchId', (q) => q.eq('databaseId', a.databaseId).eq('batchId', a.batchId))
-      .take(200);
-    const staging = changes.filter((change) => change.pending);
-    for (const change of staging) await ctx.db.delete('databaseChanges', change._id);
+    const next = (rows: boolean, cursor: string) =>
+      ctx.scheduler.runAfter(0, internal.databases.discardConversion, { databaseId: a.databaseId, batchId: a.batchId, rows, cursor });
+    if (!a.rows) {
+      const changes = await ctx.db
+        .query('databaseChanges')
+        .withIndex('by_databaseId_and_batchId', (q) => q.eq('databaseId', a.databaseId).eq('batchId', a.batchId))
+        .paginate({ numItems: 200, cursor: a.cursor ?? null });
+      for (const change of changes.page) if (change.pending) await ctx.db.delete('databaseChanges', change._id);
+      if (changes.isDone) await ctx.scheduler.runAfter(0, internal.databases.discardConversion, { databaseId: a.databaseId, batchId: a.batchId, rows: true });
+      else await next(false, changes.continueCursor);
+      return null;
+    }
     const rows = await ctx.db
       .query('databaseRows')
-      .withIndex('by_databaseId', (q) => q.eq('databaseId', a.databaseId).gt('_creationTime', a.after ?? -1))
-      .take(200);
-    const staged = rows
+      .withIndex('by_databaseId', (q) => q.eq('databaseId', a.databaseId))
+      .paginate({ numItems: 200, cursor: a.cursor ?? null });
+    const staged = rows.page
       .filter((row) => row.pendingConversion?.batchId === a.batchId)
       .map(({ pendingConversion: _staged, ...row }) => row);
     if (staged.length) await replaceDocuments('databaseRows', staged);
-    if (staging.length === 200 || rows.length === 200)
-      await ctx.scheduler.runAfter(0, internal.databases.discardConversion, {
-        databaseId: a.databaseId,
-        batchId: a.batchId,
-        after: rows.length === 200 ? rows[rows.length - 1]._creationTime : a.after,
-      });
+    if (!rows.isDone) await next(true, rows.continueCursor);
     return null;
   },
 });

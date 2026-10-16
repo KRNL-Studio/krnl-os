@@ -194,7 +194,7 @@ function block(node: RootContent): Block[] {
       const [first, ...rest] = node.children.flatMap(block);
       const label: Inline = { type: 'text', text: `[^${node.label ?? node.identifier}]: `, styles: {} };
       if (first?.type === 'paragraph' && Array.isArray(first.content))
-        return [{ ...first, content: [label, ...(first.content as Inline[])] }, ...rest];
+        return [{ ...first, content: [label, ...(first.content)] }, ...rest];
       return [{ type: 'paragraph', content: [label] }, ...(first ? [first] : []), ...rest];
     }
     case 'thematicBreak':
@@ -281,7 +281,7 @@ function escape(text: string) {
   let at = 0;
   for (const match of text.matchAll(BARE_URL)) {
     out += escapeText(text.slice(at, match.index)) + match[0];
-    at = match.index! + match[0].length;
+    at = match.index + match[0].length;
     const next = text[at];
     if (next && ENTITY[next]) {
       out += ENTITY[next];
@@ -331,7 +331,7 @@ function inlineMd(content: unknown): string {
     .join('')
     .replace(/\n/g, '  \n')
     // Markdown drops spaces at the start of a line; as character references they are kept.
-    .replace(/(^|  \n)([ \t]+)/g, (_, start: string, space: string) =>
+    .replace(/(^| {2}\n)([ \t]+)/g, (_, start: string, space: string) =>
       start + space.replace(/ /g, '&#32;').replace(/\t/g, '&#9;'),
     );
 }

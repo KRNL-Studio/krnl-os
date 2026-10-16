@@ -110,7 +110,7 @@ test('deleting a property removes its values from search and export', async () =
     databaseId,
     properties: [{ id: 'title', name: 'Name', type: 'title' }],
   });
-  const stored = await t.run((ctx) => ctx.db.get('databaseRows', ids[0] as Id<'databaseRows'>));
+  const stored = await t.run((ctx) => ctx.db.get('databaseRows', ids[0]));
   expect(stored!.values).not.toHaveProperty('notes');
   expect(stored!.searchText).not.toContain('confidential');
   const archive = await owner.query(api.databaseExport.archivePage, { databaseId });
