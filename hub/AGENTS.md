@@ -55,8 +55,7 @@ structure, types, lint, test, and only then words.
 | Generated API and module list match `convex/` | New functions were left out of the generated types (c2f005b) | A test fails on drift; `npm run codegen` fixes it |
 | Plain British English, no em dashes, in copy and comments | House style | Review only |
 
-The 46 places that filtered after a limit when the rule arrived are listed in
-`eslint-suppressions.json`. A file may not gain one. Fixing one makes lint fail until you run
-`npx eslint convex --prune-suppressions`, so the count only goes down. A new exception goes
-on its line, with a reason, an end date and who approved it:
+The 46 places that filtered after a limit when the rule arrived have been fixed, and
+`eslint-suppressions.json` is empty: keep it that way. An exception goes on its line, with a
+reason, an end date and who approved it:
 `// eslint-disable-next-line atlas/filter-after-limit -- every row is read: the cap is the only limit (until 2027-01-31, approved by Rohit)`.

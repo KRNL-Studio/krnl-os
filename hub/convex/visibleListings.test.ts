@@ -63,6 +63,16 @@ test('search finds what I can see behind ten better matches I cannot', async () 
   expect(titles('message')).toEqual(['budget for everyone']);
 });
 
+test('search finds a doc by its title however many docs came before it', async () => {
+  const { t, sam, ws, projectId, by } = await world();
+  await t.run(async (ctx: any) => {
+    for (let i = 1; i <= 500; i++) await ctx.db.insert('docs', { ...by, projectId, title: `Other ${i}`, markdown: '', archived: false });
+    await ctx.db.insert('docs', { ...by, projectId, title: 'Budget plan', markdown: '', archived: false });
+  });
+  const hits = await sam.query(api.search.all, { workspaceId: ws, q: 'budget' });
+  expect(hits.filter((h) => h.kind === 'doc').map((h) => h.title)).toEqual(['Budget plan']);
+});
+
 test('runs about what I cannot see do not hide the recent runs I can', async () => {
   const { t, owner, sam, ws, projectId, ownerId, admin } = await world();
   const seen = await owner.mutation(api.issues.create, { projectId, title: 'Open work' });
