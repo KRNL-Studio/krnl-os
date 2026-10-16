@@ -19,6 +19,9 @@ import { decodeJwt } from 'jose';
 const API = 'https://api.workos.com';
 const COOKIE = 'krnl_session';
 const STATE_COOKIE = 'krnl_oauth';
+/** A readable "signed in" hint for the whole site, with nothing secret in it. "/" checks it before
+ *  any code loads, to boot the app rather than show the landing page (src/lib/session.ts). */
+const HINT_COOKIE = 'krnl_signed_in';
 /** WorkOS ends idle sessions itself; the cookie only needs to outlive them. */
 const SESSION_AGE = 60 * 60 * 24 * 30;
 const PROVIDERS: Record<string, string> = { google: 'GoogleOAuth', github: 'GitHubOAuth' };
@@ -58,6 +61,10 @@ const json = (body: unknown, status = 200, headers: Headers = new Headers()) => 
 
 function cookie(name: string, value: string, maxAge: number) {
   return `${name}=${value}; Path=/api/auth; Max-Age=${maxAge}; HttpOnly; Secure; SameSite=Lax`;
+}
+
+function hint(on: boolean) {
+  return `${HINT_COOKIE}=${on ? '1' : ''}; Path=/; Max-Age=${on ? SESSION_AGE : 0}; Secure; SameSite=Lax`;
 }
 
 function readCookie(req: Request, name: string) {
@@ -149,12 +156,14 @@ async function authenticate(cfg: Config, req: Request, grant: Record<string, unk
 function signedIn(a: Authenticated) {
   const headers = new Headers();
   headers.append('set-cookie', cookie(COOKIE, a.refreshToken, SESSION_AGE));
+  headers.append('set-cookie', hint(true));
   return json({ user: a.user, accessToken: a.accessToken }, 200, headers);
 }
 
 function signedOut(status = 200) {
   const headers = new Headers();
   headers.append('set-cookie', cookie(COOKIE, '', 0));
+  headers.append('set-cookie', hint(false));
   return json({ user: null }, status, headers);
 }
 
@@ -202,7 +211,7 @@ export async function handleSession(req: Request): Promise<Response | null> {
     }
     if (route === 'token') {
       const refreshToken = readCookie(req, COOKIE);
-      if (!refreshToken) return json({ user: null });
+      if (!refreshToken) return signedOut();
       try {
         return signedIn(await authenticate(cfg, req, { grant_type: 'refresh_token', refresh_token: refreshToken }));
       } catch (e) {
@@ -273,6 +282,7 @@ async function callback(cfg: Config, req: Request) {
   try {
     const a = await authenticate(cfg, req, { grant_type: 'authorization_code', code });
     headers.append('set-cookie', cookie(COOKIE, a.refreshToken, SESSION_AGE));
+    headers.append('set-cookie', hint(true));
     headers.set('location', returnTo);
     return new Response(null, { status: 302, headers });
   } catch (e) {

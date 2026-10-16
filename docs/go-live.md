@@ -151,7 +151,8 @@ environment Convex provisioned, `client_01M3P7ZS712SZF53RQCWRNZYFH`, on 5 Octobe
   (`server/session.ts`, `/api/auth/*`) with `WORKOS_API_KEY`: key "KRNL OS server (sign-in)",
   stored in Vault as `KRNL_WORKOS_API_KEY`. The refresh token lives in an HttpOnly cookie,
   `krnl_session`, on `/api/auth`; the page keeps only the access token, in memory
-  (`src/auth/`). A browser that still has the old AuthKit session in localStorage moves it
+  (`src/auth/`). A second, readable cookie, `krnl_signed_in=1`, holds nothing secret: it tells
+  `/` to boot the app instead of the landing page, also straight after Google or GitHub. A browser that still has the old AuthKit session in localStorage moves it
   into the cookie on its first visit (`/api/auth/adopt`), so nobody is signed out by the
   switch. Google and GitHub come back to `https://os.krnl.studio/api/auth/callback`, which
   must be listed under WorkOS → Production → Applications → Redirects.
