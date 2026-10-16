@@ -15,6 +15,7 @@ import {
   propertiesFor,
   queryFor,
   updateFor,
+  viewsOf,
   visibleView,
 } from './databases';
 import { resolveRelations } from './lib/databaseRelations';
@@ -229,10 +230,7 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
     }));
   }
   if (action === 'db_schema') {
-    const views = await ctx.db
-      .query('databaseViews')
-      .withIndex('by_databaseId', (q) => q.eq('databaseId', database._id))
-      .take(50);
+    const views = await viewsOf(ctx, database._id);
     return {
       id: database._id,
       name: database.name,

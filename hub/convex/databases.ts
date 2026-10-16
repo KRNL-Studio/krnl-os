@@ -63,6 +63,11 @@ import { requestForView } from '../shared/databaseViewRequest';
 type Ctx = QueryCtx | MutationCtx;
 export const visibleView = (view: Doc<'databaseViews'>, me: Doc<'members'>) =>
   view.visibility !== 'personal' || view.createdBy === me._id;
+/** A database has at most this many views, everyone's personal ones included. */
+export const MAX_VIEWS = 50;
+/** All of a database's views: there are never more than MAX_VIEWS, so none is cut off. */
+export const viewsOf = (ctx: Ctx, databaseId: Id<'databases'>) =>
+  ctx.db.query('databaseViews').withIndex('by_databaseId', (q) => q.eq('databaseId', databaseId)).take(MAX_VIEWS);
 export async function databaseFor(ctx: Ctx, me: Doc<'members'>, id: Id<'databases'>, need: Level = 'view') {
   const database = await ctx.db.get('databases', id);
   if (!database || database.archived || me.removed || database.workspaceId !== me.workspaceId)
@@ -151,10 +156,7 @@ export const get = query({
   handler: async (ctx, a) => {
     const { me, database } = await signed(ctx, a.databaseId);
     const perms = await access(ctx, me).at(database);
-    const views = await ctx.db
-      .query('databaseViews')
-      .withIndex('by_databaseId', (q) => q.eq('databaseId', a.databaseId))
-      .take(50);
+    const views = await viewsOf(ctx, a.databaseId);
     return {
       database,
       memberId: me._id,
@@ -651,10 +653,7 @@ export const saveView = mutation({
     validateConfig(database.properties, a.config as ViewConfig);
     if (a.config.filters)
       a.config = { ...a.config, filters: await resolveRelationFilters(ctx, me, database.properties, a.config.filters) };
-    const views = await ctx.db
-      .query('databaseViews')
-      .withIndex('by_databaseId', (q) => q.eq('databaseId', a.databaseId))
-      .take(50);
+    const views = await viewsOf(ctx, a.databaseId);
     if (a.viewId) {
       const existing = views.find((view) => view._id === a.viewId && visibleView(view, me));
       if (!existing) fail('not_found', 'No such view');
@@ -675,7 +674,7 @@ export const saveView = mutation({
     }
     const visibility = a.visibility ?? 'shared';
     if (visibility === 'shared') await assertCanAt(ctx, me, database, 'docs', 'edit', 'shared view');
-    if (views.length >= 50) fail('bad_request', 'Use at most 50 views');
+    if (views.length >= MAX_VIEWS) fail('bad_request', `Use at most ${MAX_VIEWS} views`);
     await assertComputedVisible(ctx, me, database, computedReferences(database.properties, a.config), false);
     await storeComputed(ctx, database, computedReferences(database.properties, a.config));
     return ctx.db.insert('databaseViews', {
@@ -801,10 +800,7 @@ export const properties = mutation({
     propertiesFor(ctx, (await signed(ctx, a.databaseId, 'edit')).me, a.databaseId, a.properties),
 });
 async function syncViews(ctx: MutationCtx, databaseId: Id<'databases'>, properties: Property[]) {
-  const views = await ctx.db
-    .query('databaseViews')
-    .withIndex('by_databaseId', (q) => q.eq('databaseId', databaseId))
-    .take(50);
+  const views = await viewsOf(ctx, databaseId);
   for (const view of views)
     await ctx.db.patch('databaseViews', view._id, { config: cleanConfig(properties, view.config) });
 }
@@ -961,6 +957,7 @@ export const undo = mutation({
         );
     const page = await selected.order('desc').paginate({ numItems: 500, cursor: a.cursor ?? null });
     let conflicts = 0;
+    // eslint-disable-next-line atlas/filter-after-limit -- a cursor walk: the client pages through the whole batch, so a skipped change hides nothing (until 2027-04-30, needs Rohit's approval)
     for (const c of page.page) {
       if (c.undoneBy || c.pending || c.derived) continue;
       const changedDatabase = c.databaseId === database._id ? database : await ctx.db.get('databases', c.databaseId);
@@ -1128,10 +1125,7 @@ export const deleteView = mutation({
   returns: v.null(),
   handler: async (ctx, a) => {
     const { me, database } = await signed(ctx, a.databaseId);
-    const views = await ctx.db
-      .query('databaseViews')
-      .withIndex('by_databaseId', (q) => q.eq('databaseId', a.databaseId))
-      .take(50);
+    const views = await viewsOf(ctx, a.databaseId);
     const view = views.find((v) => v._id === a.viewId && visibleView(v, me));
     if (!view) fail('not_found', 'No such view');
     if (view.visibility !== 'personal') {
@@ -1150,10 +1144,7 @@ export const open = query({
   returns: v.any(),
   handler: async (ctx, a) => {
     const { me, database } = await signed(ctx, a.databaseId);
-    const allViews = await ctx.db
-      .query('databaseViews')
-      .withIndex('by_databaseId', (q) => q.eq('databaseId', a.databaseId))
-      .take(50);
+    const allViews = await viewsOf(ctx, a.databaseId);
     const views = allViews.filter((view) => visibleView(view, me));
     views.sort((a, b) => a.order - b.order);
     const config = (views[0]?.config ?? {}) as ViewConfig;

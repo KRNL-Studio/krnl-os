@@ -4,21 +4,6 @@
       "count": 1
     }
   },
-  "convex/databaseAgent.ts": {
-    "atlas/filter-after-limit": {
-      "count": 1
-    }
-  },
-  "convex/databaseLinked.ts": {
-    "atlas/filter-after-limit": {
-      "count": 2
-    }
-  },
-  "convex/databases.ts": {
-    "atlas/filter-after-limit": {
-      "count": 4
-    }
-  },
   "convex/docs.ts": {
     "atlas/filter-after-limit": {
       "count": 1
