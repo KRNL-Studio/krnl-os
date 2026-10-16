@@ -1,0 +1,30 @@
+# Atlas feature map
+
+One file per feature a person uses. Each says what the feature covers, how a person reaches it,
+how to drive it with `atlas-verify.mjs`, and what trips a check up. Handles are accessible names
+taken from the running app; when one stops matching, fix the file.
+
+| Feature | File | Named route | Journey proven |
+|---|---|---|---|
+| Issues: create, triage, open | [issues.md](issues.md) | `issues` | Create from the list |
+| Project chat | [chat.md](chat.md) | `chat` | Send a message |
+| Knowledge pages | [knowledge.md](knowledge.md) | `knowledge`, `doc` | Edit a page body |
+| Boards | [boards.md](boards.md) | `boards`, `board` | Rename a board |
+| Inbox | [inbox.md](inbox.md) | `inbox` | Renders (empty state) |
+| Agents and runs | [agents.md](agents.md) | `agents` | Renders (empty state) |
+
+Seed data from `up` (ids and routes are in `info`):
+
+- Workspace "Verify", project "Launch" with issue key prefix `LAU`.
+- `#launch` channel in the project, with one message from Verify Owner.
+- Issue `LAU-1` "Write the launch checklist" (High, Todo, unassigned).
+- Doc "Launch plan" (Note, Draft) and board "Launch map", both in the project.
+
+Shared traps:
+
+- Project content lives under `/w/<ws>/p/<project>/…`. A project channel, doc or board opened
+  on its workspace path (`/w/<ws>/chat/<id>`, `/w/<ws>/boards`) redirects to the inbox or shows
+  only workspace-level items.
+- Pages mount behind a lazy chunk and a first query. Call `settle()` after every `goto`.
+- The workspace switcher, search (`Search or jump to… ⌘K`) and sidebar links are outside `main`;
+  scope page handles to `page.getByRole('main')` when a name could repeat.

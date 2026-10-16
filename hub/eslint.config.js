@@ -18,6 +18,7 @@ export default defineConfig([
       'tailwind.config.js',
       'vite.config.ts',
       'vite.preview.config.ts',
+      'vite.verify.config.ts',
       'vitest.config.ts',
       'tests/**',
     ],

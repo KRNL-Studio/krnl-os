@@ -5,3 +5,7 @@ node_modules/
 legacy/app/build/
 legacy/app/build.noindex/
 legacy/share/.dev/
+
+# Local agent state: verify instances and their evidence, app-made worktrees
+.verify/
+.claude/worktrees/

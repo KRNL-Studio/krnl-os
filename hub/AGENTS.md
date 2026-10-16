@@ -29,6 +29,8 @@ serves them at `/api` from one Vercel function (`api/handler.js`, bundled by
 - The browser client is `src/backend/`: `convex/react`'s interface on `/api`, aliased in
   `vite.config.ts` (so libraries written for Convex keep working).
   `npm run preview:design` runs the app on sample data (`preview/`), with no backend or sign-in.
+- To check a change in a real browser, use the `verify` skill (`../.claude/skills/verify/`): it
+  runs this checkout's app on the test Postgres, signed in and seeded, and keeps screenshots.
 - The device kit (runner, MCP server, history import) is `public/agent/`; `docs/folders.md`
   explains run access and sealed runs.
 - Operations (deploys, secrets, devices, recovery, R2): `../docs/go-live.md`.
