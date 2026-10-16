@@ -108,6 +108,19 @@ export function ddl(schema = 'atlas'): string {
 );`,
     `create index if not exists file_blobs_by_action_time on ${schema}.file_blobs (action, created_at);`,
     `alter table ${schema}.file_blobs enable row level security;`,
+    // A browser write's result, kept for a day under the caller and the id the client gave it, so a
+    // write resent after a lost response returns the first result instead of running again.
+    `create table if not exists ${schema}.write_receipts (
+  owner text not null,
+  op_id text not null,
+  path text not null,
+  result jsonb not null,
+  writes jsonb not null,
+  created_at timestamptz not null default now(),
+  primary key (owner, op_id)
+);`,
+    `create index if not exists write_receipts_by_time on ${schema}.write_receipts (created_at);`,
+    `alter table ${schema}.write_receipts enable row level security;`,
     // Storage metadata by path (downloads, migration, sweep) and by workspace (the quota).
     `create index if not exists storage_by_path on ${DOCS} ((doc->>'path')) where tbl = '_storage';`,
     `create index if not exists storage_by_workspace on ${DOCS} ((doc->>'workspaceId')) where tbl = '_storage';`,

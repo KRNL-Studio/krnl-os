@@ -36,7 +36,8 @@ afterEach(() => {
   statusOf.clear();
 });
 
-async function world() {
+/** `receipts`: the server keeps write receipts and says so, as /api/rpc does. */
+async function world({ receipts = false } = {}) {
   const t = setup();
   const owner = await signIn(t, 'Rohit');
   const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
@@ -51,17 +52,18 @@ async function world() {
       requests.push(call.path);
       const root = newRoot(identity);
       const args = jsonToConvex(call.args) as Record<string, any>;
-      const value = await (call.kind === 'query' ? runQuery : runMutation)(root, pathOf(call.path), args);
+      const receipt = receipts && call.opId ? { owner: identity.tokenIdentifier, opId: call.opId as string } : undefined;
+      const value = call.kind === 'query' ? await runQuery(root, pathOf(call.path), args) : await runMutation(root, pathOf(call.path), args, undefined, receipt);
       results.push({ status: 'success', value: convexToJson(value), deps: await depsOf(root), writes: await writesOf(root) });
     }
-    return Response.json({ results });
+    return Response.json(receipts ? { results, receipts: true } : { results });
   };
   vi.spyOn(globalThis, 'fetch').mockImplementation(serve as any);
   const client = new ConvexReactClient('', { realtimeUrl: 'https://realtime.test', realtimeKey: 'test' });
   return { t, owner, workspaceId, projectId, client, requests, serve };
 }
 
-test('a write whose response is lost is not sent again', async () => {
+test('a write whose response is lost is not sent again to a server without receipts', async () => {
   const { workspaceId, client, requests, serve } = await world();
   const name = nameOf(api.channels.create);
   vi.mocked(fetch).mockImplementation(async (url, init) => {
@@ -70,6 +72,26 @@ test('a write whose response is lost is not sent again', async () => {
   });
   await expect(client.mutation(api.channels.create, { workspaceId, name: 'Once' })).rejects.toThrow(/may or may not/);
   expect(requests.filter((p) => p === name)).toHaveLength(1);
+  await client.close();
+});
+
+test('with receipts, a write whose response is lost is sent again and runs once', async () => {
+  const { t, workspaceId, client, requests, serve } = await world({ receipts: true });
+  const name = nameOf(api.channels.create);
+  await client.query(api.workspaces.mine, {}); // the server says it keeps receipts
+  const ids: string[] = [];
+  let lost = 1;
+  vi.mocked(fetch).mockImplementation(async (url, init) => {
+    ids.push(JSON.parse(init!.body as string).calls[0].opId);
+    const response = await serve(url, init); // the server commits the write...
+    if (lost-- > 0) throw new TypeError('Failed to fetch'); // ...and the first response never arrives
+    return response;
+  });
+  const channelId = await client.mutation(api.channels.create, { workspaceId, name: 'Twice' });
+  expect(requests.filter((p) => p === name)).toHaveLength(2);
+  expect(new Set(ids).size).toBe(1);
+  const channels = await t.run(async (ctx) => (await ctx.db.query('channels').take(1000)).filter((c) => c.workspaceId === workspaceId && c.name !== 'general'));
+  expect(channels.map((c) => c._id)).toEqual([channelId]);
   await client.close();
 });
 

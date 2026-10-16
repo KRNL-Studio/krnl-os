@@ -11,7 +11,7 @@ import postgres from 'postgres';
 import { createHash } from 'node:crypto';
 import { identify } from './auth';
 import { realtimePass } from './realtime';
-import { agentTopicAccess, authorizedDepsOf, configure, newRoot, topicAccess, type TopicAccess, runAction, runDueJobs, runHttp, runMutation, runQuery, writesOf, type Root } from './engine/runtime';
+import { agentTopicAccess, authorizedDepsOf, cleanupWriteReceipts, configure, newRoot, topicAccess, type TopicAccess, runAction, runDueJobs, runHttp, runMutation, runQuery, writesOf, type Root } from './engine/runtime';
 import { cleanupExpiredUploads, fileStorage, handleAttachment, handleUpload, serveFile, sweepFiles } from './files';
 import { blobsFromEnv, type Blobs } from './blobs';
 import { handleMcp, type McpTool } from './mcp';
@@ -50,7 +50,9 @@ function boot() {
 const json = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store', ...headers } });
 
-type Call = { kind: 'query' | 'mutation' | 'action'; path: string; args?: unknown };
+/** `opId` is a browser write's id: resent with the same id, it returns the first result (SEC-11). */
+type Call = { kind: 'query' | 'mutation' | 'action'; path: string; args?: unknown; opId?: unknown };
+const OP_ID = /^[A-Za-z0-9_-]{16,64}$/;
 
 async function isPublic(call: Call): Promise<boolean> {
   const [modulePath, name = 'default'] = call.path.split(':');
@@ -75,8 +77,11 @@ async function runCall(root: Root, call: Call) {
   if (!(await isPublic(call))) return { status: 'error', errorMessage: `Could not find public function for '${call.path}'` };
   const args = (call.args === undefined ? {} : jsonToConvex(call.args as never)) as Record<string, any>;
   const path = { component: '', udfPath: call.path };
+  if (call.opId !== undefined && (call.kind !== 'mutation' || typeof call.opId !== 'string' || !OP_ID.test(call.opId))) return { status: 'error', errorMessage: 'Bad call' };
+  // Receipts are kept per caller, so one person's id never returns another's result.
+  const receipt = typeof call.opId === 'string' ? { owner: root.identity?.tokenIdentifier ?? '', opId: call.opId } : undefined;
   try {
-    const value = call.kind === 'query' ? await runQuery(root, path, args) : call.kind === 'mutation' ? await runMutation(root, path, args) : await runAction(root, path, args);
+    const value = call.kind === 'query' ? await runQuery(root, path, args) : call.kind === 'mutation' ? await runMutation(root, path, args, undefined, receipt) : await runAction(root, path, args);
     return { status: 'success', value: convexToJson(value as never), deps: call.kind === 'query' ? ([] as { topic: string; tables: string[] }[]) : undefined, writes: call.kind === 'query' ? undefined : await writesOf(root) };
   } catch (e) {
     return errorBody(e);
@@ -254,7 +259,8 @@ export async function handle(req: Request, opts: HandlerOptions = {}): Promise<R
       const results = await Promise.all(
         done.map(async ({ root, r }, i) => ('deps' in r && r.deps ? { ...r, deps: await authorizedDepsOf(root, accessFor(calls[i])) } : r)),
       );
-      return json({ results });
+      // `receipts` tells the client it may resend a write with an opId after a lost response.
+      return json({ results, receipts: true });
     }
     if (path === '/api/storage/upload' && req.method === 'POST') return await handleUpload(db, SCHEMA, process.env.ATLAS_TOPIC_SECRET!, req, files);
     if (path.startsWith('/api/storage/') && req.method === 'GET') return await serveFile(db, SCHEMA, decodeURIComponent(path.slice('/api/storage/'.length)), req, process.env.ATLAS_TOPIC_SECRET ?? '', files);
@@ -263,6 +269,7 @@ export async function handle(req: Request, opts: HandlerOptions = {}): Promise<R
       if (!want || req.headers.get('authorization') !== `Bearer ${want}`) return json({ error: 'forbidden' }, 403);
       // Upload and file housekeeping never holds back the scheduled functions.
       await cleanupExpiredUploads(db, SCHEMA).catch((error) => console.error('upload cleanup failed', error));
+      await cleanupWriteReceipts(db, SCHEMA).catch((error) => console.error('write receipt cleanup failed', error));
       await sweepFiles(db, SCHEMA, files).catch((error) => console.error('file sweep failed', error));
       return json({ ran: await runDueJobs() });
     }
