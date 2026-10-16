@@ -14,7 +14,7 @@ async function world() {
   const priya = await signIn(t, 'Priya');
   await priya.mutation(api.rooms.enter, { code: display });
   const docId = await owner.mutation(api.docs.create, { workspaceId, title: 'Notes' });
-  await t.finishAllScheduledFunctions();
+  await t.finishAllScheduledFunctions(() => {});
   const row = async () => (await owner.query(api.docs.get, { docId }))!.doc;
   /** The live page as an editor would hold it, read without recording anything. */
   const live = async () => {
@@ -29,7 +29,11 @@ async function world() {
   const type = async (who: typeof owner, text: string) => {
     const current = await live();
     const incoming = blocksNode([{ id: 'typed', type: 'paragraph', content: text }]);
-    const tr = new Transform(current.doc).replaceWith(1, 1 + current.doc.firstChild!.content.size, incoming.firstChild!.content);
+    const tr = new Transform(current.doc).replaceWith(
+      1,
+      1 + current.doc.firstChild!.content.size,
+      incoming.firstChild!.content,
+    );
     return who.mutation(api.prosemirror.submitSteps, {
       id: docId,
       version: current.version,
@@ -53,7 +57,7 @@ test('typing stores steps at once but writes the page row once it settles, not p
   // Every batch is stored: another editor loading the page sees it all.
   const snapshot = await owner.query(api.prosemirror.getSteps, { id: docId, version: 1 });
   expect(snapshot.steps.length).toBeGreaterThan(0);
-  await t.finishAllScheduledFunctions();
+  await t.finishAllScheduledFunctions(() => {});
   const after = await row();
   expect(after.markdown).toBe('Hello\n');
   expect(after.revision).toBe((before.revision ?? 0) + 1);
@@ -66,13 +70,17 @@ test('a guard taken before typing still fails while the typing waits to settle',
   const before = await row();
   await type(owner, 'Typed by a person');
   await expect(
-    owner.action(internal.docsNode.writeDocument, { docId, markdown: 'Stale agent text', expectedRevision: before.revision }),
+    owner.action(internal.docsNode.writeDocument, {
+      docId,
+      markdown: 'Stale agent text',
+      expectedRevision: before.revision,
+    }),
   ).rejects.toThrow(/Document changed/);
   // A read records the typing, so its revision covers what it returns.
   const read = await owner.action(internal.docsNode.readDocument, { docId });
   expect(read.markdown).toBe('Typed by a person\n');
   expect(read.revision).toBe((before.revision ?? 0) + 1);
-  await t.finishAllScheduledFunctions();
+  await t.finishAllScheduledFunctions(() => {});
   expect((await row()).revision).toBe(read.revision);
 });
 
@@ -85,7 +93,7 @@ test('two people typing within one window get a revision each, and only the typi
   await expect(
     priya.mutation(api.knowledge.updateMetadata, { docId, status: 'in_review', expectedRevision: before.revision }),
   ).rejects.toThrow(/Document changed/);
-  await t.finishAllScheduledFunctions();
+  await t.finishAllScheduledFunctions(() => {});
   const [latest, previous] = await history();
   expect(previous).toMatchObject({ markdown: 'Rohit wrote this\n', reason: 'human edit' });
   expect(latest).toMatchObject({ markdown: 'Priya rewrote this\n', reason: 'human edit' });
@@ -95,7 +103,7 @@ test('two people typing within one window get a revision each, and only the typi
   await type(owner, 'Rohit again');
   await owner.mutation(api.knowledge.updateMetadata, { docId, status: 'in_review', expectedRevision: seen });
   expect((await row()).markdown).toBe('Rohit again\n');
-  await t.finishAllScheduledFunctions();
+  await t.finishAllScheduledFunctions(() => {});
   expect((await row()).status).toBe('in_review');
   void (docId as Id<'docs'>);
 });

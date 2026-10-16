@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { Badge, type BadgeTone } from '@/components/ui/badge';
 import { templates } from './templates';
 import { shownStatus, type DocStatus } from '../../shared/knowledgeStatus';
@@ -21,8 +22,9 @@ export function DocStatusBadge({
   archived?: boolean;
   reviewDueAt?: number;
 }) {
+  const [now] = useState(Date.now);
   if (archived) return <Badge tone="neutral">Archived</Badge>;
-  const shown = status in STATUS ? shownStatus({ status: status as DocStatus, reviewDueAt }, Date.now()) : status;
+  const shown = status in STATUS ? shownStatus({ status: status as DocStatus, reviewDueAt }, now) : status;
   const item = STATUS[shown] ?? { label: shown.replace(/_/g, ' '), tone: 'neutral' as const };
   return <Badge tone={item.tone}>{item.label}</Badge>;
 }

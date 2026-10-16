@@ -1,5 +1,14 @@
 import { describe, expect, it } from 'vitest';
-import { normalizeTitle, serverTitleChange, untilSaved } from '../src/docs/saveState';
+import {
+  clearBackup,
+  normalizeTitle,
+  readBackup,
+  retryDelay,
+  saveStatus,
+  serverTitleChange,
+  untilSaved,
+  writeBackup,
+} from '../src/docs/saveState';
 
 describe('page title sync (DOC-22)', () => {
   it('treats a blank title as Untitled', () => {
@@ -38,5 +47,69 @@ describe('archiving waits for edits (DOC-1)', () => {
 
   it('refuses to report saved while edits are still unacknowledged', async () => {
     await expect(untilSaved(() => true, 40, 5)).rejects.toThrow('Some edits have not saved yet');
+  });
+});
+
+describe('typing that has not saved', () => {
+  const now = 1_000_000;
+
+  it('says nothing while saved or for a moment after typing', () => {
+    expect(saveStatus({ pendingSince: null, failed: false, online: true, now })).toBe('saved');
+    expect(saveStatus({ pendingSince: now - 200, failed: false, online: true, now })).toBe('saved');
+    expect(saveStatus({ pendingSince: now - 2_000, failed: false, online: true, now })).toBe('saving');
+  });
+
+  it('says when a send failed, stalled or the browser is offline', () => {
+    expect(saveStatus({ pendingSince: now - 100, failed: true, online: true, now })).toBe('retrying');
+    expect(saveStatus({ pendingSince: now - 6_000, failed: false, online: true, now })).toBe('retrying');
+    expect(saveStatus({ pendingSince: now - 100, failed: true, online: false, now })).toBe('offline');
+  });
+
+  it('backs off between resends, up to 30 seconds', () => {
+    expect([0, 1, 2, 3, 10].map(retryDelay)).toEqual([1_000, 2_000, 4_000, 8_000, 30_000]);
+  });
+});
+
+describe('unsaved typing kept on this device', () => {
+  const memory = () => {
+    const items = new Map<string, string>();
+    return {
+      getItem: (key: string) => items.get(key) ?? null,
+      setItem: (key: string, value: string) => void items.set(key, value),
+      removeItem: (key: string) => void items.delete(key),
+      items,
+    };
+  };
+  const typed = [{ id: 'a', type: 'paragraph', content: 'Typed offline' }];
+  const saved = [{ id: 'a', type: 'paragraph', content: 'Before' }];
+
+  it('offers typing back after a reload when the page does not have it', () => {
+    const storage = memory();
+    writeBackup('doc1', typed, 10, storage);
+    expect(readBackup('doc1', saved, 20, storage)).toEqual({ blocks: typed, savedAt: 10 });
+    expect(readBackup('doc2', saved, 20, storage)).toBeNull();
+  });
+
+  it('drops a copy the page already has, a stale one, or an unreadable one', () => {
+    const storage = memory();
+    writeBackup('doc1', typed, 10, storage);
+    expect(readBackup('doc1', typed, 20, storage)).toBeNull();
+    expect(storage.items.size).toBe(0);
+    writeBackup('doc1', typed, 10, storage);
+    expect(readBackup('doc1', saved, 10 + 31 * 24 * 60 * 60 * 1000, storage)).toBeNull();
+    storage.setItem('atlas.unsaved.doc1', '{not json');
+    expect(readBackup('doc1', saved, 20, storage)).toBeNull();
+    expect(storage.items.size).toBe(0);
+  });
+
+  it('survives storage that refuses writes', () => {
+    const full = {
+      ...memory(),
+      setItem: () => {
+        throw new Error('QuotaExceededError');
+      },
+    };
+    expect(writeBackup('doc1', typed, 10, full)).toBe(false);
+    expect(() => clearBackup('doc1', full)).not.toThrow();
   });
 });
