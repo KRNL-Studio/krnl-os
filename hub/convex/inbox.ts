@@ -107,8 +107,12 @@ export const setDone = mutation({
   },
 });
 
-/** How many open items one call to markAllDone moves to Done. */
+/** How many open items one call to markAllDone moves to Done, and how many ids markManyDone,
+ *  markManyRead and restoreDone take at once. */
 const DONE_PAGE = 200;
+
+/** How long after moving items to Done they can still be moved back in one go. */
+const UNDO_MS = 10 * 60_000;
 
 /** The caller's open items. The index is on the recipient, and a member belongs to one workspace,
  *  so this is only ever the caller's items in the workspace they named. */
@@ -118,16 +122,80 @@ function open(ctx: MutationCtx, recipientId: Id<'members'>) {
     .withIndex('by_recipientId_and_doneAt', (q) => q.eq('recipientId', recipientId).eq('doneAt', undefined));
 }
 
-/** Move up to 200 of the caller's open items in this workspace to Done. Returns true when more
- *  remain: a done item leaves the index, so each call starts from the open items still left. */
+/** Move one item to Done, stamped with `at`. An unread item is read at the same moment, so
+ *  restoreDone can tell which ones to make unread again. */
+async function moveToDone(ctx: MutationCtx, n: Doc<'notifications'>, at: number) {
+  await ctx.db.patch('notifications', n._id, { doneAt: at, readAt: n.readAt ?? at });
+}
+
+/** Move up to 200 of the caller's open items in this workspace to Done. `more` is true when more
+ *  remain: a done item leaves the index, so each call starts from the open items still left.
+ *  `at` is the stamp to pass to restoreDone to undo this call, and `moved` how many items it moved. */
 export const markAllDone = mutation({
   args: { workspaceId: v.id('workspaces') },
-  returns: v.boolean(),
+  returns: v.object({ more: v.boolean(), at: v.number(), moved: v.number() }),
   handler: async (ctx, { workspaceId }) => {
     const me = await requireMember(ctx, workspaceId);
     const page = await open(ctx, me._id).paginate({ numItems: DONE_PAGE, cursor: null });
     const now = Date.now();
-    for (const n of page.page) await ctx.db.patch('notifications', n._id, { doneAt: now, readAt: now });
+    for (const n of page.page) await moveToDone(ctx, n, now);
+    return { more: !page.isDone, at: now, moved: page.page.length };
+  },
+});
+
+/** Move up to 200 of the caller's items to Done at once (a group of notices from one thread or
+ *  channel). Returns the stamp to pass to restoreDone to undo it. */
+export const markManyDone = mutation({
+  args: { workspaceId: v.id('workspaces'), ids: v.array(v.id('notifications')) },
+  returns: v.number(),
+  handler: async (ctx, { workspaceId, ids }) => {
+    const me = await requireMember(ctx, workspaceId);
+    if (ids.length > DONE_PAGE) fail('bad_request', `At most ${DONE_PAGE} items at once`);
+    const now = Date.now();
+    for (const id of ids) {
+      const n = await ctx.db.get('notifications', id);
+      if (n && n.recipientId === me._id && !n.doneAt) await moveToDone(ctx, n, now);
+    }
+    return now;
+  },
+});
+
+/** Mark up to 200 of the caller's items read at once. */
+export const markManyRead = mutation({
+  args: { workspaceId: v.id('workspaces'), ids: v.array(v.id('notifications')) },
+  returns: v.null(),
+  handler: async (ctx, { workspaceId, ids }) => {
+    const me = await requireMember(ctx, workspaceId);
+    if (ids.length > DONE_PAGE) fail('bad_request', `At most ${DONE_PAGE} items at once`);
+    const now = Date.now();
+    for (const id of ids) {
+      const n = await ctx.db.get('notifications', id);
+      if (n && n.recipientId === me._id && !n.readAt) await ctx.db.patch('notifications', id, { readAt: now });
+    }
+    return null;
+  },
+});
+
+/** Undo markAllDone or markManyDone: move the caller's items stamped `at` back to open, and make
+ *  the ones that were unread unread again. Works through up to 200 a call and returns true when
+ *  more remain. Only recent stamps count, so this stays an undo. */
+export const restoreDone = mutation({
+  args: { workspaceId: v.id('workspaces'), at: v.number() },
+  returns: v.boolean(),
+  handler: async (ctx, { workspaceId, at }) => {
+    const me = await requireMember(ctx, workspaceId);
+    if (Date.now() - at > UNDO_MS) fail('bad_request', 'Too late to undo. Move items back from the Done tab.');
+    const page = await ctx.db
+      .query('notifications')
+      .withIndex('by_recipientId_and_doneAt', (q) => q.eq('recipientId', me._id).eq('doneAt', at))
+      .paginate({ numItems: DONE_PAGE, cursor: null });
+    for (const n of page.page) {
+      await ctx.db.patch(
+        'notifications',
+        n._id,
+        n.readAt === at ? { doneAt: undefined, readAt: undefined } : { doneAt: undefined },
+      );
+    }
     return !page.isDone;
   },
 });

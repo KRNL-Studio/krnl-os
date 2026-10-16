@@ -2,7 +2,7 @@ import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { Link, useSearchParams } from 'react-router';
 import { formatDistanceToNowStrict } from 'date-fns';
-import { Laptop, MoreHorizontal, Play, Plus, RefreshCw, Square, Terminal } from 'lucide-react';
+import { Info, Laptop, MoreHorizontal, Play, Plus, RefreshCw, Square, Terminal } from 'lucide-react';
 import { toast } from 'sonner';
 import type { FunctionReturnType } from 'convex/server';
 import { api } from '../../convex/_generated/api';
@@ -50,6 +50,20 @@ export function agentState(m: Member, now: number) {
   };
 }
 
+/** Why nobody can be started from the header's Start a run, or null when someone can. */
+function whyNoRun(agents: Member[], availability: ReturnType<typeof useRunAvailability>, now: number): string | null {
+  if (!availability) return 'Checking run access';
+  const startable = agents.filter((m) => agentState(m, now).summonable);
+  const access = (m: Member) => availability.find((a) => a.agentId === m.member._id)?.access;
+  if (startable.some((m) => access(m)?.allowed)) return null;
+  if (!agents.length) return 'There are no agents yet. Connect a device and its agents join here.';
+  if (!startable.length) return "No agent's device has its runner on. Runs start once a connected device's runner is on.";
+  return (
+    startable.map((m) => access(m)?.reason).find(Boolean) ??
+    'You cannot start runs on these agents. Ask the owner of their device to allow you on the Agents page.'
+  );
+}
+
 export function AgentsPage() {
   const w = useWorkspace();
   const members = useQuery(api.members.list, { workspaceId: w.workspace._id });
@@ -67,6 +81,7 @@ export function AgentsPage() {
   const agents = useMemo(() => (members ?? []).filter((m) => m.member.kind === 'agent'), [members]);
   const devices = useMemo(() => devicesOf(agents), [agents]);
   const latestKit = useLatestKit();
+  const runBlocked = whyNoRun(agents, availability, now);
 
   return (
     <>
@@ -98,18 +113,9 @@ export function AgentsPage() {
               aria-label="Start a run"
               aria-haspopup="dialog"
               onClick={() => setSummon('pick')}
-              disabled={
-                !agents.some(
-                  (m) =>
-                    agentState(m, now).summonable &&
-                    availability?.find((a) => a.agentId === m.member._id)?.access.allowed,
-                )
-              }
-              title={
-                availability?.some((a) => a.access.allowed)
-                  ? 'Start a run'
-                  : (availability?.[0]?.access.reason ?? 'Checking run access')
-              }
+              disabled={runBlocked !== null}
+              title={runBlocked ?? 'Start a run'}
+              aria-describedby={runBlocked && availability ? 'run-unavailable' : undefined}
             >
               <Play />
               <span data-mobile-hide>Start a run</span>
@@ -121,6 +127,14 @@ export function AgentsPage() {
         )}
       </PageHeader>
       <div className="mx-auto grid w-full max-w-6xl grid-cols-1 gap-6 px-3 py-4 lg:grid-cols-[320px_1fr]">
+        {canUse && runBlocked && availability && (
+          <p id="run-unavailable" className="flex items-start gap-2 text-xs text-muted-foreground lg:col-span-2">
+            <Info className="mt-px size-3.5 shrink-0" aria-hidden />
+            <span>
+              <span className="font-medium text-foreground">Start a run is unavailable.</span> {runBlocked}
+            </span>
+          </p>
+        )}
         <section className="min-w-0" aria-label="Agents">
           <h2 className="mb-2 text-base font-semibold">Agents</h2>
           {members && !agents.length ? (
