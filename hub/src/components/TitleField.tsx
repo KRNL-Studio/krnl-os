@@ -1,5 +1,6 @@
 import { useLayoutEffect, useRef } from 'react';
 import { cn } from '@/lib/utils';
+import { composing } from '@/lib/keys';
 
 /** A big title that wraps onto more lines instead of scrolling sideways. It
  *  stays one paragraph: Enter never adds a line, and pasted lines are joined. */
@@ -46,6 +47,7 @@ export function TitleField({
         onChange?.(e);
       }}
       onKeyDown={(e) => {
+        if (composing(e)) return;
         if (e.key === 'Enter') e.preventDefault();
         onKeyDown?.(e);
       }}

@@ -96,6 +96,11 @@ export default defineConfig([
       '@convex-dev/no-duplicate-indexes': 'off',
     },
   },
+  {
+    files: ['src/**/*.{ts,tsx}'],
+    plugins: { atlas },
+    rules: { 'atlas/enter-while-composing': 'error' },
+  },
   // Tests may read a fixed window and pick from it: they are not listings anyone sees.
   { files: ['convex/**/*.test.ts'], rules: { 'atlas/filter-after-limit': 'off' } },
 ]);

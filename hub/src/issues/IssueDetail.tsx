@@ -28,6 +28,7 @@ import { FolderPicker } from '@/folders/FolderUI';
 import { useFileItem, useFolders } from '@/folders/model';
 import { DescriptionHistory } from './DescriptionHistory';
 import { LABEL_MAX, LABELS_MAX } from './meta';
+import { composing, modalOpen, pageKey } from '@/lib/keys';
 
 /** Keyed by issue, so one issue's drafts and editor state never carry over to another. */
 export function IssueDetail() {
@@ -66,12 +67,12 @@ function IssueDetailView() {
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      const t = e.target as HTMLElement;
-      if (e.key === 'Escape' && !t.closest('input, textarea, [role="dialog"], [role="menu"]')) navigate(back);
+      // Not with a description being written: Escape from its Save button would throw the draft away.
+      if (e.key === 'Escape' && pageKey(e) && !editingDesc && !modalOpen()) navigate(back);
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [navigate, back]);
+  }, [navigate, back, editingDesc]);
 
   if (data === undefined) return <PageHeader title="Loading…" />;
   if (data === null)
@@ -202,7 +203,7 @@ function IssueDetailView() {
               readOnly={!canEdit}
               onChange={(e) => setTitle(e.target.value)}
               onBlur={() => title.trim() && title !== issue.title && void set({ title })}
-              onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
+              onKeyDown={(e) => e.key === 'Enter' && !composing(e) && e.currentTarget.blur()}
               className="w-full rounded-md bg-transparent font-display text-[1.5rem] leading-tight font-bold tracking-[-0.03em] outline-none sm:text-[1.75rem] focus-visible:ring-2 focus-visible:ring-ring/40"
             />
 

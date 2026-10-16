@@ -13,6 +13,7 @@ import { errorText } from '@/lib/errors';
 import { FolderPicker } from '@/folders/FolderUI';
 import { AssigneePicker, PriorityPicker, StatusPicker } from './pickers';
 import type { Status } from './meta';
+import { composing } from '@/lib/keys';
 
 export function NewIssueDialog({
   projectId,
@@ -85,7 +86,7 @@ export function NewIssueDialog({
             void submit();
           }}
           onKeyDown={(e) => {
-            if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+            if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !composing(e)) {
               e.preventDefault();
               void submit();
             }

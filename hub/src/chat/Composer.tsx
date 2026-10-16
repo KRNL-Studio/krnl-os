@@ -8,6 +8,7 @@ import { useWorkspace } from '@/shell/workspace';
 import { cn } from '@/lib/utils';
 import { useRunAvailability } from '@/agents/useRunAvailability';
 import { encodeMentions, shiftMentions, type Mention } from './mentionText';
+import { composing } from '@/lib/keys';
 
 export type ComposerHandle = { focus: () => void; setText: (s: string) => void };
 
@@ -133,10 +134,10 @@ export const Composer = forwardRef<
     if (query && matches.length) {
       if (e.key === 'ArrowDown') { e.preventDefault(); setActive((a) => (a + 1) % matches.length); return; }
       if (e.key === 'ArrowUp') { e.preventDefault(); setActive((a) => (a - 1 + matches.length) % matches.length); return; }
-      if (e.key === 'Enter' || e.key === 'Tab') { e.preventDefault(); pick(matches[active]); return; }
+      if ((e.key === 'Enter' && !composing(e)) || e.key === 'Tab') { e.preventDefault(); pick(matches[active]); return; }
       if (e.key === 'Escape') { e.preventDefault(); setQuery(null); return; }
     }
-    if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) {
+    if (e.key === 'Enter' && !e.shiftKey && !composing(e)) {
       e.preventDefault();
       void send();
       return;
@@ -160,7 +161,7 @@ export const Composer = forwardRef<
               aria-selected={i === active}
               onPointerDown={(e) => { e.preventDefault(); pick(c); }}
               tabIndex={0}
-              onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); pick(c); } }}
+              onKeyDown={(e) => { if ((e.key === 'Enter' && !composing(e)) || e.key === ' ') { e.preventDefault(); pick(c); } }}
               className={cn('flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-base', i === active && 'bg-muted')}
             >
               <Avatar name={c.name} url={c.avatarUrl} agent={c.kind === 'agent'} size={20} />

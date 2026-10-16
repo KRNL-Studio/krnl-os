@@ -45,9 +45,12 @@
   addEventListener('keydown', (e) => {
     if (!e.metaKey && !e.ctrlKey) return;
     if (e.key.toLowerCase() === 'k') e.preventDefault();
+    // While text is being typed on the canvas, the app leaves its keys alone (⌘B there means bold).
+    const t = e.target;
+    const typing = !!(t && t.closest && t.closest('input, textarea, select, [contenteditable=""], [contenteditable="true"]'));
     parent.postMessage({ atlas: 1, type: 'tell', name: 'shortcut', value: {
       key: e.key, code: e.code, metaKey: e.metaKey, ctrlKey: e.ctrlKey,
-      altKey: e.altKey, shiftKey: e.shiftKey,
+      altKey: e.altKey, shiftKey: e.shiftKey, typing,
     } }, location.origin);
   }, true);
 })();

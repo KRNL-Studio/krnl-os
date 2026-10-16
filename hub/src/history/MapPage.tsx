@@ -13,6 +13,7 @@ import { useWorkspace } from '@/shell/workspace';
 import { MapCanvas, type MapHandle } from './map/MapCanvas';
 import { SessionPanel, Panel } from './map/SessionPanel';
 import { buildTree, search, type Filters, type ItemRow, type SessionRow } from './map/layout';
+import { composing } from '@/lib/keys';
 
 const uniq = (xs: (string | undefined)[] = []) => [...new Set(xs.filter((x): x is string => !!x))].sort();
 const sel = (label: string, xs: string[] = []) => [{ value: '', label }, ...xs.map((x) => ({ value: x, label: x }))];
@@ -57,7 +58,7 @@ export function MapPage() {
         <div className="flex flex-wrap items-center gap-2 border-b px-3 py-2 text-base sm:px-4">
           <div className="relative min-w-40 flex-1 sm:max-w-xs">
             <Search className="pointer-events-none absolute top-2.5 left-2.5 size-3.5 text-muted-foreground" aria-hidden />
-            <Input value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && found?.hit.size) handle.current?.show([...found.hit]); if (e.key === 'Escape') setQ(''); }} placeholder="Find on the map" aria-label="Find on the map" className="h-8 pl-7" />
+            <Input value={q} onChange={(e) => setQ(e.target.value)} onKeyDown={(e) => { if (e.key === 'Enter' && !composing(e) && found?.hit.size) handle.current?.show([...found.hit]); if (e.key === 'Escape') setQ(''); }} placeholder="Find on the map" aria-label="Find on the map" className="h-8 pl-7" />
             {q && <button type="button" aria-label="Clear search" onClick={() => setQ('')} className="absolute top-1.5 right-1.5 rounded p-1 text-muted-foreground hover:text-foreground"><X className="size-3.5" /></button>}
           </div>
           <NativeSelect aria-label="Project" value={f.project} onChange={(v) => { setFocusId(null); setF({ ...f, project: v }); }} options={sel('All projects', uniq(sessions?.map((s) => s.project)))} />

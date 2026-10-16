@@ -20,6 +20,7 @@ import { errorText } from '@/lib/errors';
 import { cn } from '@/lib/utils';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { outboxFor, toQueued, type QueuedOp } from '@/boards/outbox';
+import { composing } from '@/lib/keys';
 
 type Msg = {
   atlas: 1;
@@ -242,8 +243,10 @@ function BoardPage() {
             ctrlKey?: boolean;
             altKey?: boolean;
             shiftKey?: boolean;
+            typing?: boolean;
           };
-          if ((key.metaKey || key.ctrlKey) && typeof key.key === 'string') {
+          // A key typed into text on the canvas is the canvas's (⌘B means bold there); only ⌘K reaches the app.
+          if ((key.metaKey || key.ctrlKey) && typeof key.key === 'string' && (!key.typing || key.key.toLowerCase() === 'k')) {
             window.dispatchEvent(
               new KeyboardEvent('keydown', {
                 key: key.key,
@@ -418,7 +421,7 @@ function BoardPage() {
                 name !== load?.name &&
                 void update({ boardId: id, name }).catch((err) => toast.error(errorText(err)))
               }
-              onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()}
+              onKeyDown={(e) => e.key === 'Enter' && !composing(e) && e.currentTarget.blur()}
               className="w-full min-w-0 rounded bg-transparent font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
             />
               ),
