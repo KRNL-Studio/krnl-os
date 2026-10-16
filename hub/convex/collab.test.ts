@@ -1,0 +1,220 @@
+// Chat and collaboration: deleting, editing, mentions, questions, #general, presence and guests.
+import { expect, test } from 'vitest';
+import { api, internal } from './_generated/api';
+import type { Id } from './_generated/dataModel';
+import { sha256 } from './keys';
+import { setup, signIn } from '../tests/setup';
+import { verifyPresence } from '../shared/presence';
+
+const ALL = { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'edit', agents: 'view' } as const;
+
+async function world() {
+  const t = setup();
+  const owner = await signIn(t, 'Rohit');
+  const ws = await owner.mutation(api.workspaces.create, { name: 'KRNL' });
+  const vale = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Vale' });
+  const w = await owner.query(api.workspaces.get, { workspaceId: ws });
+  const general = w!.channels.find((c) => !c.projectId)!._id;
+  const valeChat = w!.channels.find((c) => c.projectId === vale)!._id;
+  const ownerId = w!.me._id;
+  return { t, owner, ownerId, ws, vale, general, valeChat };
+}
+
+type World = Awaited<ReturnType<typeof world>>;
+
+async function join(w: World, name: string, opts: Record<string, unknown> = {}) {
+  const { display } = await w.owner.mutation(api.rooms.createCode, { workspaceId: w.ws, ...opts });
+  const who = await signIn(w.t, name);
+  await who.mutation(api.rooms.enter, { code: display });
+  const members = await w.owner.query(api.members.list, { workspaceId: w.ws });
+  return { who, id: members.find((m) => m.member.name === name)!.member._id };
+}
+
+/** An agent on a device whose key `by` made. */
+async function agent(w: World, by: Awaited<ReturnType<typeof signIn>>, name: string, doing = 'working') {
+  const { key } = await by.mutation(api.keys.create, { workspaceId: w.ws, label: `${name} device` });
+  const tokenHash = await sha256(key);
+  const call = (action: string, args: object = {}) => w.t.mutation(internal.agentApi.call, { tokenHash, agent: name, action, args }) as Promise<any>;
+  await call('checkin', { doing });
+  const members = await w.owner.query(api.members.list, { workspaceId: w.ws });
+  return { call, id: members.find((m) => m.member.name === name)!.member._id };
+}
+
+const inbox = (who: Awaited<ReturnType<typeof signIn>>, ws: Id<'workspaces'>) => who.query(api.inbox.list, { workspaceId: ws });
+
+test('1. a deleted message leaves every inbox and the agent check-in', async () => {
+  const w = await world();
+  const priya = await join(w, 'Priya');
+  const bot = await agent(w, w.owner, 'codex@test');
+
+  // A root with no replies goes outright.
+  const alone = await w.owner.mutation(api.messages.send, { channelId: w.general, body: `<@${priya.id}> <@${bot.id}> the password is hunter2` });
+  expect(await inbox(priya.who, w.ws)).toHaveLength(1);
+  expect(JSON.stringify(await bot.call('checkin'))).toContain('hunter2');
+  await w.owner.mutation(api.messages.remove, { id: alone });
+  expect(await inbox(priya.who, w.ws)).toEqual([]);
+  expect(await priya.who.query(api.inbox.unreadCount, { workspaceId: w.ws })).toBe(0);
+  expect(JSON.stringify(await bot.call('checkin'))).not.toContain('hunter2');
+
+  // A root with replies keeps its place, but not its words, in anyone's inbox.
+  const root = await w.owner.mutation(api.messages.send, { channelId: w.general, body: `<@${priya.id}> <@${bot.id}> the key is swordfish` });
+  await priya.who.mutation(api.messages.send, { channelId: w.general, body: 'noted', parentId: root });
+  await w.owner.mutation(api.messages.remove, { id: root });
+  expect(JSON.stringify(await inbox(priya.who, w.ws))).not.toContain('swordfish');
+  expect(JSON.stringify(await bot.call('checkin', { full: true }))).not.toContain('swordfish');
+
+  // A deleted reply goes too.
+  const reply = await w.owner.mutation(api.messages.send, { channelId: w.general, body: `<@${priya.id}> pin is 4321`, parentId: root });
+  await w.owner.mutation(api.messages.remove, { id: reply });
+  expect(JSON.stringify(await inbox(priya.who, w.ws))).not.toContain('4321');
+});
+
+test('2. the author cannot edit an admin-deleted root back', async () => {
+  const w = await world();
+  const priya = await join(w, 'Priya');
+  const root = await priya.who.mutation(api.messages.send, { channelId: w.general, body: 'something rude' });
+  await w.owner.mutation(api.messages.send, { channelId: w.general, body: 'please stop', parentId: root });
+  await w.owner.mutation(api.messages.remove, { id: root });
+  await expect(priya.who.mutation(api.messages.edit, { id: root, body: 'something rude again' })).rejects.toThrow(/deleted/);
+  const thread = await w.owner.query(api.messages.thread, { rootId: root });
+  expect(thread!.root.message.body).toMatch(/deleted/);
+  expect(thread!.root.message.deletedAt).toBeTypeOf('number');
+});
+
+test('3. guests do not see what agents are doing', async () => {
+  const w = await world();
+  const bot = await agent(w, w.owner, 'codex@test', 'fixing SEC-12 in Payroll');
+  await w.owner.mutation(api.members.setAccess, { memberId: bot.id, projectId: w.vale, perms: ALL });
+  const guest = await join(w, 'Client', { projectId: w.vale, perms: ALL });
+  const member = await join(w, 'Priya');
+
+  const seen = await guest.who.query(api.members.list, { workspaceId: w.ws });
+  expect(seen.some((m) => m.member._id === bot.id)).toBe(true);
+  expect(JSON.stringify(seen)).not.toContain('SEC-12');
+  const people = await guest.who.query(api.members.ofProject, { projectId: w.vale });
+  expect(people.some((p) => p.id === bot.id)).toBe(true);
+  expect(JSON.stringify(people)).not.toContain('SEC-12');
+
+  // Members of the team still see it.
+  expect(JSON.stringify(await member.who.query(api.members.list, { workspaceId: w.ws }))).toContain('SEC-12');
+});
+
+test('4. an agent question goes to the thread it was asked in, not the workspace owners', async () => {
+  const w = await world();
+  const priya = await join(w, 'Priya');
+  const bot = await agent(w, w.owner, 'codex@test');
+  const root = await priya.who.mutation(api.messages.send, { channelId: w.general, body: 'Can someone tidy the copy?' });
+
+  await bot.call('post', { reply_to: root, text: 'British or American spelling?', needs_reply: true });
+  expect((await inbox(priya.who, w.ws)).map((i) => i.n.kind)).toEqual(['question']);
+  // Rohit owns the workspace and the device, but was not in the thread.
+  expect(await inbox(w.owner, w.ws)).toEqual([]);
+});
+
+test('5. a mention of someone who cannot see the channel is reported, and an admin can share it', async () => {
+  const w = await world();
+  const guest = await join(w, 'Client', { projectId: w.vale, perms: ALL });
+  const priya = await join(w, 'Priya');
+
+  // A workspace channel: a project guest cannot be let in from here.
+  const there = await w.owner.mutation(api.messages.deliver, { channelId: w.general, body: `<@${guest.id}> see this` });
+  expect(there.notTold).toEqual([{ id: guest.id, name: 'Client', canShare: false }]);
+  expect(await inbox(guest.who, w.ws)).toEqual([]);
+
+  // A restricted folder in the guest's project: an admin can let them in.
+  const folder = await w.owner.mutation(api.folders.create, { projectId: w.vale, name: 'Inner' });
+  await w.owner.mutation(api.folders.setAccess, { folderId: folder, members: [] });
+  const inner = await w.owner.mutation(api.channels.create, { workspaceId: w.ws, projectId: w.vale, folderId: folder, name: 'inner' });
+  const sent = await w.owner.mutation(api.messages.deliver, { channelId: inner, body: `<@${guest.id}> plans` });
+  expect(sent.notTold).toEqual([{ id: guest.id, name: 'Client', canShare: true }]);
+  expect(sent.nobodyTold).toBe(false);
+
+  // Someone who is not an admin hears who missed out, but cannot share.
+  await w.owner.mutation(api.folders.setAccess, { folderId: folder, members: [priya.id] });
+  const theirs = await priya.who.mutation(api.messages.deliver, { channelId: inner, body: `<@${guest.id}> hello` });
+  expect(theirs.notTold).toEqual([{ id: guest.id, name: 'Client', canShare: false }]);
+  await expect(priya.who.mutation(api.messages.shareMention, { messageId: theirs.id, memberId: guest.id })).rejects.toThrow(/admin/);
+
+  await w.owner.mutation(api.messages.shareMention, { messageId: sent.id, memberId: guest.id });
+  expect(await guest.who.query(api.messages.channel, { channelId: inner })).not.toBeNull();
+  expect((await inbox(guest.who, w.ws)).map((i) => i.n.messageId)).toEqual([sent.id]);
+});
+
+test('6. a question nobody was asked is routed or reported', async () => {
+  const w = await world();
+  const priya = await join(w, 'Priya', { role: 'admin' });
+
+  // A person asking the room is told nobody heard.
+  const asked = await w.owner.mutation(api.messages.deliver, { channelId: w.general, body: 'Who has the logo files?', needsReply: true });
+  expect(asked.nobodyTold).toBe(true);
+  // In a thread, its voices hear it.
+  const root = await priya.who.mutation(api.messages.send, { channelId: w.general, body: 'Logo update' });
+  const inThread = await w.owner.mutation(api.messages.deliver, { channelId: w.general, body: 'Which version?', parentId: root, needsReply: true });
+  expect(inThread.nobodyTold).toBe(false);
+  expect((await inbox(priya.who, w.ws)).map((i) => i.n.kind)).toEqual(['question']);
+
+  // An agent asking the room reaches the person whose device it runs on, not every owner.
+  const bot = await agent(w, priya.who, 'claude@test');
+  const posted = await bot.call('post', { channel: 'general', text: 'Shall I ship it?', needs_reply: true });
+  expect(posted.nobodyTold).toBeUndefined();
+  expect((await inbox(priya.who, w.ws)).filter((i) => i.n.kind === 'question')).toHaveLength(2);
+  expect(await inbox(w.owner, w.ws)).toEqual([]);
+});
+
+test('7. an edit that adds a mention notifies, under the same rules as a post', async () => {
+  const w = await world();
+  const priya = await join(w, 'Priya');
+  const sam = await join(w, 'Sam');
+  const guest = await join(w, 'Client', { projectId: w.vale, perms: ALL });
+  await w.owner.mutation(api.members.remove, { memberId: sam.id });
+
+  const id = await w.owner.mutation(api.messages.send, { channelId: w.general, body: 'Draft ready' });
+  const reach = await w.owner.mutation(api.messages.edit, { id, body: `Draft ready <@${priya.id}> <@${sam.id}> <@${guest.id}>` });
+  expect(reach.notTold.map((x) => x.name)).toEqual(['Client']);
+  expect((await inbox(priya.who, w.ws)).map((i) => i.n.kind)).toEqual(['mention']);
+  const thread = await w.owner.query(api.messages.thread, { rootId: id });
+  expect(thread!.root.message.mentions).not.toContain(sam.id);
+
+  // Editing again does not tell Priya twice.
+  await w.owner.mutation(api.messages.edit, { id, body: `Draft ready, <@${priya.id}>` });
+  expect(await inbox(priya.who, w.ws)).toHaveLength(1);
+});
+
+test('8. #general cannot be renamed or deleted, and no other channel can take its name', async () => {
+  const w = await world();
+  await expect(w.owner.mutation(api.channels.update, { channelId: w.general, name: 'lobby' })).rejects.toThrow(/general/);
+  await expect(w.owner.mutation(api.channels.update, { channelId: w.valeChat, name: 'renamed' })).rejects.toThrow(/general/);
+  await expect(w.owner.mutation(api.channels.remove, { channelId: w.general })).rejects.toThrow(/general/);
+  const other = await w.owner.mutation(api.channels.create, { workspaceId: w.ws, name: 'random' });
+  await expect(w.owner.mutation(api.channels.update, { channelId: other, name: 'General' })).rejects.toThrow(/already exists/);
+  // Its topic can still change.
+  await w.owner.mutation(api.channels.update, { channelId: w.general, topic: 'Hello' });
+});
+
+test('10. a presence pass names its member, so nobody can speak as someone else', async () => {
+  const w = await world();
+  const priya = await join(w, 'Priya');
+  const mine = await priya.who.query(api.presence.room, { roomId: w.ws });
+  expect(mine.memberId).toBe(priya.id);
+  expect(await verifyPresence(mine.key, mine.topic, { userId: priya.id, pass: mine.pass })).toBe(true);
+  // Priya's pass does not let her say Rohit is here, or work in another room.
+  expect(await verifyPresence(mine.key, mine.topic, { userId: w.ownerId, pass: mine.pass })).toBe(false);
+  expect(await verifyPresence(mine.key, 'atlas-p-other', { userId: priya.id, pass: mine.pass })).toBe(false);
+  expect(await verifyPresence(mine.key, mine.topic, { userId: w.ownerId })).toBe(false);
+});
+
+test('11. a guest sees only the people in their projects', async () => {
+  const w = await world();
+  const ops = await w.owner.mutation(api.projects.create, { workspaceId: w.ws, name: 'Ops' });
+  const guest = await join(w, 'Client', { projectId: w.vale, perms: ALL });
+  const sam = await join(w, 'Sam', { projectId: ops, perms: ALL, role: 'member' });
+  const priya = await join(w, 'Priya');
+
+  const names = (rows: { member: { name: string } }[]) => rows.map((r) => r.member.name).sort();
+  expect(names(await guest.who.query(api.members.list, { workspaceId: w.ws }))).toEqual(['Client', 'Priya', 'Rohit']);
+  const mentionable = await guest.who.query(api.members.mentionable, { workspaceId: w.ws });
+  expect(mentionable.map((m) => m.name).sort()).toEqual(['Client', 'Priya', 'Rohit']);
+  // Everyone else still sees the whole team.
+  expect(names(await priya.who.query(api.members.list, { workspaceId: w.ws }))).toContain('Sam');
+  expect(sam.id).toBeTruthy();
+});

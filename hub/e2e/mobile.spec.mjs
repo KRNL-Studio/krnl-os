@@ -219,6 +219,15 @@ test('editing keeps Save and Cancel visible in a short viewport',async({page})=>
  await expect(page.getByRole('textbox',{name:'Message #general'})).toBeVisible();
 });
 
+test('deleting a message asks first, and Cancel keeps it',async({page})=>{
+ await openScreen(page,screens.find(s=>s[0]==='chat-delete'));
+ const dialog=page.getByRole('dialog',{name:'Delete this message?'});
+ await expect(dialog.getByRole('button',{name:'Delete',exact:true})).toBeVisible();
+ const before=await page.locator('article').count();
+ await dialog.getByRole('button',{name:'Cancel',exact:true}).click();await expect(dialog).toHaveCount(0);
+ await expect(page.locator('article')).toHaveCount(before);
+});
+
 test('document tables can be edited with touch controls',async({page})=>{
  await openScreen(page,screens.find(s=>s[0]==='doc'));
  const table=page.getByRole('region',{name:/Document table/});const rows=await table.locator('tr').count();

@@ -16,7 +16,7 @@ import { deviceFor, refuseMovedRun } from './lib/runPolicy';
 import { keepSession, resumeStillFits } from './lib/sessions';
 import { keyFor, newSecret, sha256 } from './keys';
 import { limiter } from './agentLimits';
-import { assertCanWrite, post, removeMessage } from './messages';
+import { assertCanWrite, postMessage, removeMessage } from './messages';
 import { commentOn, createIssue, updateIssue } from './issues';
 import { createDoc } from './docs';
 import { keyOwner, searchHistory, searchLabels, sessionWindow } from './history';
@@ -906,8 +906,14 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     }
     const kindIn = str(a, 'kind', 20);
     const kind = kindIn === 'result' || kindIn === 'question' || kindIn === 'status' ? kindIn : 'note';
-    const id = await post(ctx, me, { channelId, body, parentId, kind, needsReply: a.needs_reply === true || kind === 'question', issueId: issue?._id, runId: a[VERIFIED_RUN] as Id<'runs'> | undefined });
-    return { id, thread: parentId ?? id };
+    const { id, reach } = await postMessage(ctx, me, { channelId, body, parentId, kind, needsReply: a.needs_reply === true || kind === 'question', issueId: issue?._id, runId: a[VERIFIED_RUN] as Id<'runs'> | undefined });
+    // Say who it missed, so the agent can ask someone who can see the channel instead.
+    return {
+      id,
+      thread: parentId ?? id,
+      ...(reach.notTold.length ? { notTold: reach.notTold.map((x) => x.name), notToldWhy: 'They cannot see this channel, so they were not told.' } : {}),
+      ...(reach.nobodyTold ? { nobodyTold: true, nobodyToldWhy: 'Nobody who can see this channel was asked. Mention someone (to: name) so the question reaches them.' } : {}),
+    };
   },
 
   async messages(ctx, me, a) {

@@ -1,9 +1,10 @@
 import { v } from 'convex/values';
 import { mutation, query } from './_generated/server';
 import schema, { perms as permsV, role as roleV } from './schema';
-import { clearGrants, currentMembers, FEATURES, fail, isAdmin, memberOf, permsFor, requireMember, visibleProjectIds } from './lib/access';
+import { atLeast, clearGrants, currentMembers, FEATURES, fail, isAdmin, memberOf, permsFor, requireMember, visibleProjectIds } from './lib/access';
 import { takeVisible } from './lib/scan';
-import type { Id } from './_generated/dataModel';
+import type { QueryCtx } from './_generated/server';
+import type { Doc, Id } from './_generated/dataModel';
 
 const memberOut = v.object({
   member: schema.doc('members'),
@@ -13,6 +14,35 @@ const memberOut = v.object({
   grants: v.array(v.object({ _id: v.id('grants'), projectId: v.optional(v.id('projects')), perms: permsV })),
 });
 
+/** Whether a member may read what agents say they are doing. It can name work anywhere in the
+ *  workspace, so it takes agents access workspace-wide, and guests never see it. */
+async function seesAgentWork(ctx: QueryCtx, me: Doc<'members'>) {
+  return me.role !== 'guest' && atLeast((await permsFor(ctx, me)).agents, 'view');
+}
+
+/** Projects a guest's directory is drawn from, at most this many. */
+const GUEST_PROJECTS = 20;
+
+/** Who a member may see in the workspace's directory. A guest came in for a project, so they see
+ *  only the people and agents who can reach a project they are in; everyone else sees the whole
+ *  workspace. Null means everyone. */
+async function directoryOf(ctx: QueryCtx, me: Doc<'members'>) {
+  if (me.role !== 'guest') return null;
+  const mine = await visibleProjectIds(ctx, me);
+  if (mine === 'all') return null;
+  const projects = [...mine].slice(0, GUEST_PROJECTS);
+  return async (m: Doc<'members'>) => {
+    if (m._id === me._id) return true;
+    for (const p of projects) if (await reaches(ctx, m, p)) return true;
+    return false;
+  };
+}
+
+async function reaches(ctx: QueryCtx, m: Doc<'members'>, projectId: Id<'projects'>) {
+  const perms = await permsFor(ctx, m, projectId);
+  return FEATURES.some((f) => perms[f] !== 'none');
+}
+
 /** Everyone in the workspace, people and agents. Grants only for admins. */
 export const list = query({
   args: { workspaceId: v.id('workspaces') },
@@ -21,9 +51,13 @@ export const list = query({
     const me = await memberOf(ctx, workspaceId);
     if (!me) return [];
     const admin = isAdmin(me);
+    const sees = await directoryOf(ctx, me);
+    const work = await seesAgentWork(ctx, me);
     const out = [];
     for (const kind of ['human', 'agent'] as const) {
-      for (const m of await currentMembers(ctx, workspaceId, kind).take(500)) {
+      // Members this caller may not see are passed over without using up the 500.
+      const { rows } = await takeVisible(currentMembers(ctx, workspaceId, kind), 500, async (m) => !sees || (await sees(m)));
+      for (const m of rows) {
         const user = m.userId ? await ctx.db.get('users', m.userId) : null;
         const status =
           kind === 'agent'
@@ -38,7 +72,8 @@ export const list = query({
           member: m,
           avatarUrl: user?.avatarUrl,
           email: admin ? user?.email : undefined,
-          status: status ?? undefined,
+          // Without leave to see agents' work, only whether the agent is about: not what it is doing, or where.
+          status: status ? (work ? status : { ...status, doing: '', device: undefined }) : undefined,
           grants,
         });
       }
@@ -56,9 +91,12 @@ export const mentionable = query({
   handler: async (ctx, { workspaceId }) => {
     const me = await memberOf(ctx, workspaceId);
     if (!me) return [];
+    const sees = await directoryOf(ctx, me);
     const out = [];
     for (const kind of ['human', 'agent'] as const) {
-      for (const m of await currentMembers(ctx, workspaceId, kind).take(500)) {
+      // Members this caller may not see are passed over without using up the 500.
+      const { rows } = await takeVisible(currentMembers(ctx, workspaceId, kind), 500, async (m) => !sees || (await sees(m)));
+      for (const m of rows) {
         const user = m.userId ? await ctx.db.get('users', m.userId) : null;
         out.push({ id: m._id, name: m.name, kind, avatarUrl: user?.avatarUrl });
       }
@@ -95,6 +133,7 @@ export const ofProject = query({
     const mine = await visibleProjectIds(ctx, me);
     if (mine !== 'all' && !mine.has(projectId)) return [];
     const admin = isAdmin(me);
+    const work = await seesAgentWork(ctx, me);
     const out = [];
     for (const kind of ['human', 'agent'] as const) {
       // Members with no access here are passed over without using up the 500.
@@ -131,7 +170,7 @@ export const ofProject = query({
           avatarUrl: user?.avatarUrl,
           via,
           perms: admin ? permsOf.get(m._id) : undefined,
-          doing: status?.doing,
+          doing: work ? status?.doing : undefined,
           lastSeen: status?.lastSeen,
         });
       }

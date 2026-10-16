@@ -132,7 +132,8 @@ test('a restricted folder and everything in it is invisible to anyone it does no
   await owner.mutation(api.folders.setAccess, { folderId: ops, members: null });
   expect((await sam.query(api.issues.list, { projectId: res }))!.rows).toHaveLength(1);
   expect(await sam.query(api.docs.get, { docId: child })).not.toBeNull();
-  expect((await sam.query(api.inbox.list, { workspaceId: ws })).map((n) => n.n.kind).sort()).toEqual(['assigned', 'mention']);
+  // The mention was never his: he could not see the channel then, so the sender was told instead (collab.test.ts, 5).
+  expect((await sam.query(api.inbox.list, { workspaceId: ws })).map((n) => n.n.kind).sort()).toEqual(['assigned']);
   expect((await read('issues', { project: 'ResumeGuru' }))[0]).toMatchObject({ key: 'RES-1', folder: 'Admin' });
   expect((await read('messages')).map((m: { text: string }) => m.text)).toContain('@Sam salary bands are in');
   expect((await sam.query(api.search.all, { workspaceId: ws, q: 'Salaries' })).map((h) => h.kind)).toEqual(['doc']);

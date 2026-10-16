@@ -4,11 +4,12 @@ import { mutation, query } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import schema, { messageKind } from './schema';
-import { access, assertCanAt, atLeast, currentMembers, fail, isAdmin, memberOf, permsAt, requireMember, widens } from './lib/access';
+import { access, assertCanAt, atLeast, fail, foldersOf, isAdmin, lets, memberOf, NONE, permsAt, permsFor, requireMember, seesOwn, widens } from './lib/access';
 import { mentionIds, plain } from './lib/mentions';
 import { notify } from './lib/notify';
 import { onAgentAddressed } from './lib/agentHooks';
-import { noteReply } from './lib/threads';
+import { deviceFor } from './lib/runPolicy';
+import { DELETED_BODY, isDeleted, noteReply } from './lib/threads';
 
 const author = v.object({
   _id: v.id('members'),
@@ -124,9 +125,110 @@ export type PostArgs = {
   runId?: Id<'runs'>;
 };
 
+/** What a post or an edit did not do, so the sender is never left thinking it did: the people it
+ *  mentioned who cannot see the channel (and whether the sender can let them in), and whether a
+ *  question reached anyone at all. */
+const reach = {
+  notTold: v.array(v.object({ id: v.id('members'), name: v.string(), canShare: v.boolean() })),
+  nobodyTold: v.boolean(),
+};
+export type Reach = { notTold: { id: Id<'members'>; name: string; canShare: boolean }[]; nobodyTold: boolean };
+
+type Folders = Awaited<ReturnType<typeof foldersOf>>;
+
+/** Whether a member can see a channel on their own, with no runs counted, so a mention there reaches
+ *  them. An agent's device owner must be let into its folders too, as when it is handed work. */
+async function hears(ctx: QueryCtx, folders: Folders, m: Doc<'members'>, channel: Doc<'channels'>) {
+  if (!(await seesOwn(ctx, folders, m, channel, 'chat'))) return false;
+  return m.kind !== 'agent' || (await lets(ctx, folders, channel.folderId, m));
+}
+
+/** Who a body mentions: members of this workspace who are still in it. Of those, `hear` can see the
+ *  channel and are told; `notTold` cannot, and are reported to the sender instead. */
+async function mentionsIn(ctx: MutationCtx, me: Doc<'members'>, channel: Doc<'channels'>, body: string) {
+  const folders = await foldersOf(ctx, me.workspaceId);
+  const out = { mentions: [] as Id<'members'>[], names: new Map<string, string>(), hear: [] as Doc<'members'>[], notTold: [] as Reach['notTold'] };
+  for (const raw of mentionIds(body)) {
+    const id = ctx.db.normalizeId('members', raw);
+    const m = id ? await ctx.db.get('members', id) : null;
+    if (!m || m.workspaceId !== me.workspaceId || m.removed) continue;
+    out.mentions.push(m._id);
+    out.names.set(m._id, m.name);
+    if (await hears(ctx, folders, m, channel)) out.hear.push(m);
+    else out.notTold.push({ id: m._id, name: m.name, canShare: canShare(me, m, channel) });
+  }
+  return out;
+}
+
+/** Only an owner or admin chooses who sees what, and only a person can be let into a project's
+ *  channel from a message. A workspace channel would need workspace-wide access, which is more
+ *  than a mention should open. */
+const canShare = (me: Doc<'members'>, m: Doc<'members'>, channel: Doc<'channels'>) => isAdmin(me) && m.kind === 'human' && !!channel.projectId;
+
+async function whereOf(ctx: QueryCtx, channel: Doc<'channels'>) {
+  if (!channel.projectId) return '#' + channel.name;
+  return (await ctx.db.get('projects', channel.projectId))?.name ?? '#' + channel.name;
+}
+
+/** Tell the people a message mentions, once each. `told` collects who has heard. */
+async function tellMentioned(
+  ctx: MutationCtx,
+  by: Doc<'members'>,
+  message: Doc<'messages'>,
+  to: Doc<'members'>[],
+  where: string,
+  preview: string,
+  told: Set<Id<'members'>>,
+) {
+  for (const x of to) {
+    if (told.has(x._id)) continue;
+    told.add(x._id);
+    await notify(ctx, x._id, {
+      workspaceId: by.workspaceId,
+      kind: message.needsReply ? 'question' : 'mention',
+      actorId: by._id,
+      title: `${by.name} mentioned you in ${where}`,
+      preview,
+      messageId: message._id,
+      channelId: message.channelId,
+    });
+  }
+}
+
+/** Agents that were addressed get to work. An agent's result is its report, not a hand-off: the
+ *  agents it names hear in their inbox, but no run starts ("@lead done" spends nothing). */
+async function addressAgents(ctx: MutationCtx, me: Doc<'members'>, channel: Doc<'channels'>, message: Doc<'messages'>, to: Doc<'members'>[]) {
+  if (me.kind === 'agent' && message.kind === 'result') return;
+  for (const x of to) {
+    if (x.kind === 'agent') await onAgentAddressed(ctx, { agent: x, by: me, messageId: message._id, channel, rootId: message.parentId ?? message._id });
+  }
+}
+
+/** Who hears a question that mentions nobody who can see it: everyone else in the thread it was
+ *  asked in. An agent asking outside a thread asks the person it works for: whoever started its
+ *  run, or else its device's owner. A person asking the room is told that nobody heard. */
+async function askees(ctx: MutationCtx, me: Doc<'members'>, channel: Doc<'channels'>, voices: Id<'members'>[], runId?: Id<'runs'>) {
+  const folders = await foldersOf(ctx, me.workspaceId);
+  const out: Doc<'members'>[] = [];
+  for (const id of voices) {
+    const x = id === me._id ? null : await ctx.db.get('members', id);
+    if (x && !x.removed && (await hears(ctx, folders, x, channel))) out.push(x);
+  }
+  if (out.length || me.kind !== 'agent') return out;
+  const run = runId ? await ctx.db.get('runs', runId) : null;
+  const starter = run && run.agentId === me._id ? await ctx.db.get('members', run.requestedBy) : null;
+  const person = starter?.kind === 'human' ? starter : (await deviceFor(ctx, me))?.owner;
+  return person && !person.removed && (await hears(ctx, folders, person, channel)) ? [person] : [];
+}
+
 /** Post as a member — a person from the browser, or an agent over the API.
  *  Permission is checked here, so every caller gets the same rules. */
 export async function post(ctx: MutationCtx, me: Doc<'members'>, a: PostArgs): Promise<Id<'messages'>> {
+  return (await postMessage(ctx, me, a)).id;
+}
+
+/** `post`, and what it did not reach. */
+export async function postMessage(ctx: MutationCtx, me: Doc<'members'>, a: PostArgs): Promise<{ id: Id<'messages'>; reach: Reach }> {
   const channel = await ctx.db.get('channels', a.channelId);
   if (!channel || channel.workspaceId !== me.workspaceId) fail('not_found', 'No such channel');
   await assertCanAt(ctx, me, channel, 'chat', 'comment', 'channel');
@@ -150,18 +252,7 @@ export async function post(ctx: MutationCtx, me: Doc<'members'>, a: PostArgs): P
     if (root.parentId) root = await ctx.db.get('messages', root.parentId); // threads are one level deep
   }
 
-  // Only people and agents in this workspace can be mentioned.
-  const mentions: Id<'members'>[] = [];
-  const names = new Map<string, string>();
-  for (const raw of mentionIds(body)) {
-    const id = ctx.db.normalizeId('members', raw);
-    const m = id ? await ctx.db.get('members', id) : null;
-    if (m && m.workspaceId === me.workspaceId && !m.removed) {
-      mentions.push(m._id);
-      names.set(m._id, m.name);
-    }
-  }
-
+  const found = await mentionsIn(ctx, me, channel, body);
   const now = Date.now();
   const id = await ctx.db.insert('messages', {
     workspaceId: me.workspaceId,
@@ -170,7 +261,7 @@ export async function post(ctx: MutationCtx, me: Doc<'members'>, a: PostArgs): P
     authorId: me._id,
     body,
     kind: a.kind ?? 'note',
-    mentions,
+    mentions: found.mentions,
     needsReply: a.needsReply || undefined,
     issueId: a.issueId,
     runId: a.runId,
@@ -181,20 +272,27 @@ export async function post(ctx: MutationCtx, me: Doc<'members'>, a: PostArgs): P
   // A reply tells the thread's author and whoever else has spoken in it.
   const voices = root ? await noteReply(ctx, root, { authorId: me._id, at: now }) : [];
 
-  const preview = plain(body, names);
-  const where = channel.projectId ? (await ctx.db.get('projects', channel.projectId))?.name : '#' + channel.name;
-  const told = new Set<string>();
-  for (const to of mentions) {
-    told.add(to);
-    await notify(ctx, to, {
-      workspaceId: me.workspaceId,
-      kind: a.needsReply ? 'question' : 'mention',
-      actorId: me._id,
-      title: `${me.name} mentioned you in ${where}`,
-      preview,
-      messageId: id,
-      channelId: channel._id,
-    });
+  const message = (await ctx.db.get('messages', id))!;
+  const preview = plain(body, found.names);
+  const where = await whereOf(ctx, channel);
+  const told = new Set<Id<'members'>>([me._id]);
+  await tellMentioned(ctx, me, message, found.hear, where, preview, told);
+  let nobodyTold = false;
+  if (a.needsReply && told.size === 1) {
+    const asked = await askees(ctx, me, channel, voices, a.runId);
+    for (const to of asked) {
+      told.add(to._id);
+      await notify(ctx, to._id, {
+        workspaceId: me.workspaceId,
+        kind: 'question',
+        actorId: me._id,
+        title: `${me.name} asked a question in ${where}`,
+        preview,
+        messageId: id,
+        channelId: channel._id,
+      });
+    }
+    nobodyTold = !asked.length;
   }
   for (const to of voices) {
     if (told.has(to)) continue;
@@ -208,45 +306,39 @@ export async function post(ctx: MutationCtx, me: Doc<'members'>, a: PostArgs): P
       channelId: channel._id,
     });
   }
-  // A question that names nobody goes to the workspace's owners.
-  if (a.needsReply && !mentions.length && me.kind === 'agent') {
-    const owners = await currentMembers(ctx, me.workspaceId, 'human').filter((q) => q.eq(q.field('role'), 'owner')).take(200);
-    for (const h of owners) {
-      await notify(ctx, h._id, {
-        workspaceId: me.workspaceId,
-        kind: 'question',
-        actorId: me._id,
-        title: `${me.name} asked a question in ${where}`,
-        preview,
-        messageId: id,
-        channelId: channel._id,
-      });
-    }
-  }
-
-  // Agents that were addressed get to work. An agent's result is its report, not a hand-off: the
-  // agents it names hear in their inbox, but no run starts ("@lead done" spends nothing).
-  for (const to of me.kind === 'agent' && a.kind === 'result' ? [] : mentions) {
-    const m = await ctx.db.get('members', to);
-    if (m?.kind === 'agent') await onAgentAddressed(ctx, { agent: m, by: me, messageId: id, channel, rootId: root?._id ?? id });
-  }
-  return id;
+  await addressAgents(ctx, me, channel, message, found.hear);
+  return { id, reach: { notTold: found.notTold, nobodyTold } };
 }
 
+const sendArgs = {
+  channelId: v.id('channels'),
+  body: v.string(),
+  parentId: v.optional(v.id('messages')),
+  kind: v.optional(messageKind),
+  needsReply: v.optional(v.boolean()),
+};
+
+async function sendAs(ctx: MutationCtx, a: { channelId: Id<'channels'>; body: string; parentId?: Id<'messages'>; kind?: Doc<'messages'>['kind']; needsReply?: boolean }) {
+  const channel = await ctx.db.get('channels', a.channelId);
+  if (!channel) fail('not_found', 'No such channel');
+  const me = await requireMember(ctx, channel.workspaceId);
+  return await postMessage(ctx, me, { ...a, kind: a.kind === 'system' ? 'note' : a.kind });
+}
+
+/** Send a message. The app uses `deliver`, which also says who it did not reach. */
 export const send = mutation({
-  args: {
-    channelId: v.id('channels'),
-    body: v.string(),
-    parentId: v.optional(v.id('messages')),
-    kind: v.optional(messageKind),
-    needsReply: v.optional(v.boolean()),
-  },
+  args: sendArgs,
   returns: v.id('messages'),
+  handler: async (ctx, a) => (await sendAs(ctx, a)).id,
+});
+
+/** Send a message, and say who it did not reach, so the app can tell the sender. */
+export const deliver = mutation({
+  args: sendArgs,
+  returns: v.object({ id: v.id('messages'), ...reach }),
   handler: async (ctx, a) => {
-    const channel = await ctx.db.get('channels', a.channelId);
-    if (!channel) fail('not_found', 'No such channel');
-    const me = await requireMember(ctx, channel.workspaceId);
-    return await post(ctx, me, { ...a, kind: a.kind === 'system' ? 'note' : a.kind });
+    const { id, reach } = await sendAs(ctx, a);
+    return { id, ...reach };
   },
 });
 
@@ -267,23 +359,27 @@ export async function assertCanWrite(ctx: MutationCtx, me: Doc<'members'>, m: Do
   await assertCanAt(ctx, me, channel, 'chat', 'comment', 'message');
 }
 
+/** Edit your own message. Mentions follow the same rules as a post, and anyone mentioned for the
+ *  first time is told, as they would have been had the message said so from the start. */
 export const edit = mutation({
   args: { id: v.id('messages'), body: v.string() },
-  returns: v.null(),
+  returns: v.object(reach),
   handler: async (ctx, { id, body }) => {
-    const { m, me } = await own(ctx, id);
+    const { m, me, channel } = await own(ctx, id);
     if (m.authorId !== me._id) fail('forbidden', 'You can only edit your own messages');
+    if (isDeleted(m)) fail('bad_request', 'That message was deleted, so it cannot be edited');
     await assertCanWrite(ctx, me, m);
     const clean = body.trim();
     if (!clean) fail('bad_request', 'A message cannot be empty; delete it instead');
-    const mentions: Id<'members'>[] = [];
-    for (const raw of mentionIds(clean)) {
-      const mid = ctx.db.normalizeId('members', raw);
-      const x = mid ? await ctx.db.get('members', mid) : null;
-      if (x && x.workspaceId === m.workspaceId) mentions.push(x._id);
-    }
-    await ctx.db.patch('messages', id, { body: clean, mentions, editedAt: Date.now() });
-    return null;
+    if (clean.length > 20000) fail('bad_request', 'That message is too long');
+    const found = await mentionsIn(ctx, me, channel, clean);
+    await ctx.db.patch('messages', id, { body: clean, mentions: found.mentions, editedAt: Date.now() });
+    const before = new Set<Id<'members'>>(m.mentions);
+    const fresh = found.hear.filter((x) => !before.has(x._id));
+    const message = { ...m, body: clean, mentions: found.mentions };
+    await tellMentioned(ctx, me, message, fresh, await whereOf(ctx, channel), plain(clean, found.names), new Set([me._id]));
+    await addressAgents(ctx, me, channel, message, fresh);
+    return { notTold: found.notTold.filter((x) => !before.has(x.id)), nobodyTold: false };
   },
 });
 
@@ -300,7 +396,9 @@ export const remove = mutation({
 });
 
 /** Delete a message, as the app and the agent API both do it. A reply goes and its thread's
- *  count drops; a root with replies keeps its thread: the text goes, the place stays. */
+ *  count drops; a root with replies keeps its thread: the text goes, the place stays, and it is
+ *  marked deleted so nobody can edit it back. Inbox items about it go with it (lib/access.ts,
+ *  seesNotice), and so does every agent's check-in, which reads the same items. */
 export async function removeMessage(ctx: MutationCtx, m: Doc<'messages'>) {
   if (m.parentId) {
     const root = await ctx.db.get('messages', m.parentId);
@@ -308,9 +406,57 @@ export async function removeMessage(ctx: MutationCtx, m: Doc<'messages'>) {
     await ctx.db.delete('messages', m._id);
     return;
   }
-  if (m.replyCount) await ctx.db.patch('messages', m._id, { body: '_This message was deleted._', mentions: [], editedAt: Date.now() });
-  else await ctx.db.delete('messages', m._id);
+  if (m.replyCount) {
+    await ctx.db.patch('messages', m._id, {
+      body: DELETED_BODY,
+      mentions: [],
+      deletedAt: Date.now(),
+      editedAt: undefined,
+      needsReply: undefined,
+      resolved: undefined,
+    });
+  } else await ctx.db.delete('messages', m._id);
 }
+
+/** Let someone a message mentioned into its channel, and tell them about it. Owners and admins
+ *  only, as with every choice of who sees what. They get chat access to the project if they had
+ *  none, and a place on each folder above the channel that kept them out; nothing else changes. */
+export const shareMention = mutation({
+  args: { messageId: v.id('messages'), memberId: v.id('members') },
+  returns: v.null(),
+  handler: async (ctx, { messageId, memberId }) => {
+    const { m, me, channel } = await own(ctx, messageId);
+    if (!isAdmin(me)) fail('forbidden', 'Only an owner or admin can choose who sees a channel');
+    if (isDeleted(m) || !m.mentions.includes(memberId)) fail('bad_request', 'That message does not mention them');
+    const target = await ctx.db.get('members', memberId);
+    if (!target || target.workspaceId !== me.workspaceId || target.removed) fail('not_found', 'That person is not in this workspace');
+    if (!canShare(me, target, channel)) fail('bad_request', 'Only a person can be let into a project’s channel from here. Change their access in Settings instead.');
+    const projectId = channel.projectId!;
+    if (!atLeast((await permsFor(ctx, target, projectId)).chat, 'view')) {
+      const grant = await ctx.db
+        .query('grants')
+        .withIndex('by_memberId_and_projectId', (q) => q.eq('memberId', memberId).eq('projectId', projectId))
+        .unique();
+      if (grant) await ctx.db.patch('grants', grant._id, { perms: { ...grant.perms, chat: 'comment' } });
+      else await ctx.db.insert('grants', { workspaceId: me.workspaceId, memberId, projectId, perms: { ...NONE, chat: 'comment' } });
+    }
+    for (let id = channel.folderId, i = 0; id && i < 20; i++) {
+      const f = await ctx.db.get('folders', id);
+      if (!f) fail('not_found', 'That channel’s folder is gone');
+      id = f.parentId;
+      if (!f.restrictedTo || f.restrictedTo.includes(memberId)) continue;
+      if (f.restrictedTo.length >= 500) fail('bad_request', `${f.name} cannot let in anyone else`);
+      await ctx.db.patch('folders', f._id, { restrictedTo: [...f.restrictedTo, memberId] });
+    }
+    const author = await ctx.db.get('members', m.authorId);
+    if (author) {
+      const names = new Map<string, string>();
+      for (const x of m.mentions) names.set(x, (await ctx.db.get('members', x))?.name ?? 'someone');
+      await tellMentioned(ctx, author, m, [target], await whereOf(ctx, channel), plain(m.body, names), new Set());
+    }
+    return null;
+  },
+});
 
 /** Close a question (or reopen it). */
 export const resolve = mutation({

@@ -954,7 +954,9 @@ export function answer(name: string, args: Any) {
 }
 
 /** Local preview interactions. This module is excluded from the production app. */
-export function previewMutation(name: string, args: Any) {
+export function previewMutation(name: string, args: Any): Any {
+  if (name === 'messages:deliver') return { id: previewMutation('messages:send', args), notTold: [], nobodyTold: false };
+  if (name === 'messages:edit') return { notTold: [], nobodyTold: false };
   if (name === 'messages:send') {
     const item = msg(args.channelId, args.authorId ?? 'mrohit0000', args.body, 0, {
       parentId: args.parentId,

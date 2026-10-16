@@ -3,10 +3,13 @@
 //
 // Each open tab says "here" on the room's Realtime channel every 15 seconds and
 // "bye" when it closes; a member counts as online if any of their tabs was heard from in the
-// last 40 seconds. Nothing is stored, so presence costs no database writes at all.
+// last 40 seconds. Nothing is stored, so presence costs no database writes at all. Each message
+// carries the sender's pass, and one whose pass does not name its sender is ignored
+// (shared/presence.ts), so nobody can say someone else is here.
 import { useEffect, useRef, useState } from 'react';
 import { REALTIME_SUBSCRIBE_STATES } from '@supabase/realtime-js';
 import { api } from '../../convex/_generated/api';
+import { verifyPresence, type PresenceKey } from '../../shared/presence';
 import { useConvex, useQuery } from './react';
 
 const BEAT_MS = 15_000;
@@ -27,10 +30,16 @@ export default function usePresence(_api: unknown, roomId: string, userId: strin
   const [now, setNow] = useState(() => Date.now());
   // Each subscription to a room gets its own number; a callback from an earlier room is ignored.
   const generation = useRef(0);
+  // A fresh pass comes with every read of the room; the channel stays as it is.
+  const pass = useRef<{ pass: string; key: PresenceKey } | null>(null);
+  useEffect(() => {
+    pass.current = room ? { pass: room.pass, key: room.key } : null;
+  }, [room]);
+  const memberId = room?.memberId;
 
   useEffect(() => {
     const rt = client.realtime;
-    if (!rt || !room?.topic) return;
+    if (!rt || !room?.topic || !memberId) return;
     const topic = room.topic;
     const mine = ++generation.current;
     const channel = rt.channel(topic, { config: { broadcast: { self: false }, private: true } });
@@ -46,18 +55,35 @@ export default function usePresence(_api: unknown, roomId: string, userId: strin
         return { room: topic, members };
       });
     const tabOf = (payload: any) => (typeof payload?.tab === 'string' ? payload.tab : '');
+    // Passes already checked, by member, so a tab's beats are verified once.
+    const checked = new Map<string, string>();
+    const genuine = async (payload: any): Promise<string | null> => {
+      const key = pass.current?.key;
+      if (!key || typeof payload?.userId !== 'string' || typeof payload.pass !== 'string') return null;
+      if (checked.get(payload.userId) !== payload.pass) {
+        if (!(await verifyPresence(key, topic, payload))) return null;
+        checked.set(payload.userId, payload.pass);
+      }
+      return payload.userId;
+    };
     channel.on('broadcast', { event: 'here' }, (msg) => {
-      if (typeof msg.payload?.userId !== 'string') return;
-      const at = Date.now();
-      mark(msg.payload.userId, tabOf(msg.payload), at);
-      setNow(at);
+      void genuine(msg.payload).then((id) => {
+        if (!id) return;
+        const at = Date.now();
+        mark(id, tabOf(msg.payload), at);
+        setNow(at);
+      });
     });
-    channel.on('broadcast', { event: 'bye' }, (msg) => typeof msg.payload?.userId === 'string' && mark(msg.payload.userId, tabOf(msg.payload), 0));
-    const here = () => void channel.send({ type: 'broadcast', event: 'here', payload: { userId, tab: TAB } });
+    channel.on('broadcast', { event: 'bye' }, (msg) => void genuine(msg.payload).then((id) => id && mark(id, tabOf(msg.payload), 0)));
+    const say = (event: 'here' | 'bye') => {
+      const p = pass.current?.pass;
+      if (p) void channel.send({ type: 'broadcast', event, payload: { userId: memberId, tab: TAB, pass: p } });
+    };
+    const here = () => say('here');
     channel.subscribe((status) => status === REALTIME_SUBSCRIBE_STATES.SUBSCRIBED && here());
     const beat = setInterval(() => !document.hidden && here(), BEAT_MS);
     const repaint = setInterval(() => setNow(Date.now()), 10_000);
-    const bye = () => void channel.send({ type: 'broadcast', event: 'bye', payload: { userId, tab: TAB } });
+    const bye = () => say('bye');
     window.addEventListener('pagehide', bye);
     return () => {
       bye();
@@ -66,7 +92,7 @@ export default function usePresence(_api: unknown, roomId: string, userId: strin
       window.removeEventListener('pagehide', bye);
       void rt.removeChannel(channel);
     };
-  }, [client, room?.topic, userId]);
+  }, [client, room?.topic, memberId]);
 
   if (!room) return undefined;
   // Only what was heard in this room counts: another workspace's members are never shown here.
