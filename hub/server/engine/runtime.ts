@@ -89,7 +89,9 @@ const cfg = () => {
   if (!config) throw new Error('Engine not configured');
   return config;
 };
-const D = () => `${cfg().schema ?? 'atlas'}.documents`;
+/** The Postgres schema the engine is configured with. */
+export const engineSchema = () => cfg().schema ?? 'atlas';
+const D = () => `${engineSchema()}.documents`;
 
 /* ---------------------------------------------------------------- contexts */
 
@@ -377,6 +379,11 @@ export async function topicAccess(identity: Identity | null): Promise<TopicAcces
     [userId],
   )) as unknown as { w: string }[];
   return { userId, workspaces: new Set(memberships.map((m) => m.w)) };
+}
+
+/** Throws unless the engine's database answers a query (/api/health). */
+export async function databaseReachable(): Promise<void> {
+  await cfg().sql.unsafe('select 1');
 }
 
 /** The access of a live agent key (a device's key, as the agent kit sends it): the workspace

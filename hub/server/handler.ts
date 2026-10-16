@@ -18,6 +18,7 @@ import { handleMcp, type McpTool } from './mcp';
 import { clientAddress } from './clientAddress';
 import { purgeRpcCalls, rpcCaller, takeRpcCalls } from './rpcLimit';
 import { requestIdOf, withRequestId } from './requestLog';
+import { databaseReachable, engineSchema } from './engine/runtime';
 import { configuredMcpOrigin, mcpResource } from './mcpConfig';
 import { createTools } from '../public/agent/atlas-tools.mjs';
 import { appModules, moduleLoaders } from './modules';
@@ -157,12 +158,12 @@ export async function handle(req: Request, opts: HandlerOptions = {}): Promise<R
   }
 }
 
-/** Health: the function is up and can reach its own table in the database, within a few seconds. */
-async function health(db: postgres.Sql<Record<string, never>>): Promise<Response> {
+/** Health: the function is up and its database answers, within a few seconds. */
+async function health(): Promise<Response> {
   const started = Date.now();
   try {
     await Promise.race([
-      db.unsafe(`select 1 from ${SCHEMA}.documents limit 1`),
+      databaseReachable(),
       new Promise((_, reject) => setTimeout(() => reject(new Error('timed out')), 3000).unref?.()),
     ]);
     return json({ ok: true, database: 'ok', ms: Date.now() - started });
@@ -265,7 +266,7 @@ async function route(req: Request, opts: HandlerOptions): Promise<Response> {
       const body = (await req.json().catch(() => null)) as { calls?: Call[] } | null;
       const calls = body && Array.isArray(body.calls) ? body.calls.slice(0, 64) : [];
       // Refused before anything runs, so the client knows no write in the batch happened.
-      const allowed = await takeRpcCalls(db, SCHEMA, rpcCaller(identity ?? null, client.ip), calls.length || 1);
+      const allowed = await takeRpcCalls(db, engineSchema(), rpcCaller(identity ?? null, client.ip), calls.length || 1);
       if (!allowed.ok) {
         const results = calls.map(() => ({ status: 'error', errorMessage: 'Too many requests. Wait a moment and try again.', code: 'rate_limited' }));
         return json({ results }, 429, { 'retry-after': String(allowed.retryAfter) });
@@ -298,13 +299,13 @@ async function route(req: Request, opts: HandlerOptions): Promise<Response> {
     if (path === '/api/jobs') {
       const want = process.env.CRON_SECRET;
       if (!want || req.headers.get('authorization') !== `Bearer ${want}`) return json({ error: 'forbidden' }, 403);
-      await purgeRpcCalls(db, SCHEMA).catch((error) => console.error('rpc limit purge failed', error));
+      await purgeRpcCalls(db, engineSchema()).catch((error) => console.error('rpc limit purge failed', error));
       // Upload and file housekeeping never holds back the scheduled functions.
       await cleanupExpiredUploads(db, SCHEMA).catch((error) => console.error('upload cleanup failed', error));
       await sweepFiles(db, SCHEMA, files).catch((error) => console.error('file sweep failed', error));
       return json({ ran: await runDueJobs() });
     }
-    if (path === '/api/health') return await health(db);
+    if (path === '/api/health') return await health();
     // A pass to listen on Realtime (server/realtime.ts): for the signed-in person, or for the agent
     // kit's device key. It names the workspaces the caller is a member of now.
     if (path === '/api/realtime-token' && req.method === 'POST') {
