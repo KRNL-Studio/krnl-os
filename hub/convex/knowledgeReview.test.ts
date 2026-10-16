@@ -16,12 +16,12 @@ async function world() {
   const tokenHash = await sha256(key);
   await t.mutation(internal.agentApi.call, { tokenHash, agent: 'writer', action: 'checkin', args: {} });
   const agent = (action: string, args: Record<string, unknown>) =>
-    action === 'doc_metadata'
+    (action === 'doc_metadata'
       ? t.mutation(internal.agentApi.call, { tokenHash, agent: 'writer', action, args })
-      : (t.action(internal.knowledgeTransport.call, { tokenHash, agent: 'writer', action, args }) as Promise<{
-          documentId: Id<'docs'>;
-          revision: number;
-        }>);
+      : t.action(internal.knowledgeTransport.call, { tokenHash, agent: 'writer', action, args })) as Promise<{
+      documentId: Id<'docs'>;
+      revision: number;
+    }>;
   const doc = async (docId: Id<'docs'>) => (await owner.query(api.docs.get, { docId }))!.doc;
   const created = await agent('doc_write', {
     title: 'Refund policy',
@@ -92,7 +92,7 @@ test('approval names the revision the person read, so content an agent replaced 
   ).rejects.toThrow('Document changed');
   expect((await doc(docId)).status).toBe('in_review');
   const current = (await doc(docId)).revision;
-  expect(current).toBeGreaterThan(reviewed);
+  expect(current).toBeGreaterThan(reviewed ?? 0);
   await owner.mutation(api.knowledge.updateMetadata, { docId, status: 'approved', expectedRevision: current });
   expect((await doc(docId)).status).toBe('approved');
 });

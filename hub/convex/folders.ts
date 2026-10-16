@@ -34,6 +34,7 @@ import {
   type Feature,
   type Perms,
 } from './lib/access';
+import { shownStatus } from '../shared/knowledgeStatus';
 import { deviceFor } from './lib/runPolicy';
 
 export const itemKind = v.union(v.literal('channel'), v.literal('issue'), v.literal('doc'), v.literal('board'), v.literal('database'));
@@ -345,7 +346,7 @@ export const contents = query({
       if (p.docs !== 'none') {
         // A top page is filed here; its child pages go wherever it is.
         const rows = await ctx.db.query('docs').withIndex('by_folderId', (q) => q.eq('folderId', folderId)).take(FOLDER_CONTENTS);
-        for (const d of rows) if (!d.databaseRowId && !d.databaseTemplateId && !d.archived && !d.parentId) out.push({ kind: 'doc', id: d._id, folderId, title: d.title, icon: d.icon, status: d.status ?? 'draft', docType: d.docType ?? 'note', updatedAt: d.updatedAt });
+        for (const d of rows) if (!d.databaseRowId && !d.databaseTemplateId && !d.archived && !d.parentId) out.push({ kind: 'doc', id: d._id, folderId, title: d.title, icon: d.icon, status: shownStatus(d, Date.now()), docType: d.docType ?? 'note', updatedAt: d.updatedAt });
         const databases = await ctx.db.query('databases').withIndex('by_folderId', (q) => q.eq('folderId', folderId)).take(FOLDER_CONTENTS);
         for (const d of databases) if (!d.archived) out.push({ kind: 'database', id: d._id, folderId, title: d.name, icon: d.icon, rowCount: d.rowCount });
       }

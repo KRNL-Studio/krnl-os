@@ -173,7 +173,7 @@ export function FolderPage() {
                           ) : (
                             <>
                               <DocTypeTag docType={i.docType} />
-                              <DocStatusBadge status={i.status} reviewDueAt={i.reviewDueAt} />
+                              <DocStatusBadge status={i.status} />
                             </>
                           )}
                         </span>

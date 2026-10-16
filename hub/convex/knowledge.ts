@@ -766,11 +766,17 @@ function metadataValidator() {
   return v.object({ docId: v.id('docs'), ...metadataArgs });
 }
 export async function updateMetadataFor(ctx: MutationCtx, me: Doc<'members'>, args: MetadataArgs) {
+  await editable(ctx, me, args.docId);
+  // Typing not yet recorded is recorded first, so the revision guard covers it. The person who typed
+  // it has seen it: their view from just before still counts as current.
+  const { settleEdits } = await import('./prosemirror');
+  const settled = await settleEdits(ctx, args.docId);
   const doc = await editable(ctx, me, args.docId);
   if (args.expectedRevision !== undefined) {
     if (!Number.isSafeInteger(args.expectedRevision) || args.expectedRevision < 0)
       fail('bad_request', 'Invalid document revision');
-    if (args.expectedRevision !== (doc.revision ?? 0))
+    const ownTyping = settled?.by === me._id && args.expectedRevision === settled.before;
+    if (args.expectedRevision !== (doc.revision ?? 0) && !ownTyping)
       fail('conflict', 'Document changed; review its current content before updating metadata');
   }
   if (args.expectedMetadataVersion !== undefined) {
@@ -1144,11 +1150,13 @@ export const importCommit = internalMutation({
   handler: async (ctx, a): Promise<ImportResult> => {
     importValid(a);
     const me = await memberFor(ctx, a.workspaceId, a, true);
-    const { commitPreparedDocument, initializeDocument, liveDocument } = await import('./prosemirror');
+    const { commitPreparedDocument, initializeDocument, liveDocument, settleEdits } = await import('./prosemirror');
     let doc = await ctx.db
       .query('docs')
       .withIndex('by_workspaceId_and_sourceId', (q) => q.eq('workspaceId', me.workspaceId).eq('sourceId', a.sourceId))
       .unique();
+    // Typing on the page counts as an edit of the import before the baseline is compared.
+    if (doc && (await settleEdits(ctx, doc._id))) doc = await ctx.db.get('docs', doc._id);
     let result: { revision: number; baseVersion: number; markdown: string; blocks: unknown[] };
     if (doc) {
       // A colliding inaccessible source responds just like a missing document: no title/id/revision leak.

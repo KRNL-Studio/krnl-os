@@ -450,6 +450,15 @@ export default defineSchema({
     .searchIndex('search_tail', { searchField: 'searchTail', filterFields: ['workspaceId'] })
     .searchIndex('search_title', { searchField: 'title', filterFields: ['workspaceId'] }),
 
+  // A person's typing stored as steps but not yet recorded in its page row and history (prosemirror.ts settleEdits).
+  docEdits: defineTable({
+    docId: v.id('docs'),
+    workspaceId: v.id('workspaces'),
+    memberId: v.id('members'),
+    // The live version before this typing began.
+    fromVersion: v.number(),
+  }).index('by_docId', ['docId']),
+
   mcpClients: defineTable({
     clientId: v.string(),
     name: v.string(),

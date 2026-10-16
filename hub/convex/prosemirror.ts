@@ -217,6 +217,110 @@ function transformSteps(live: Node, steps: string[]) {
 /** Accepted steps are kept this long after the snapshot that includes them. */
 const STEP_RETENTION_MS = 14 * 24 * 3600_000;
 
+/**
+ * How long a person's typing waits before the page row, its revision and a snapshot catch up.
+ * Each keystroke batch is still stored at once, as steps; only the derived copies wait. Writing the
+ * page row is what wakes every open list and page in the workspace, so it happens once per window
+ * rather than once per batch.
+ */
+export const SETTLE_MS = 2_000;
+
+/** A snapshot of the live page, so loading it replays few steps, and old steps it covers can go. */
+async function snapshot(ctx: MutationCtx, docId: Id<'docs'>, live: { doc: Node; version: number }) {
+  await ctx.runMutation(components.prosemirrorSync.lib.submitSnapshot, {
+    id: docId,
+    version: live.version,
+    content: JSON.stringify(live.doc.toJSON()),
+    pruneSnapshots: true,
+  });
+  // The snapshot holds the result of every older step, so steps past the retention window go.
+  // A collaborator still open from before that window must reload to read the current page.
+  await ctx.runMutation(components.prosemirrorSync.lib.deleteSteps, {
+    id: docId,
+    afterVersion: 0,
+    beforeTs: Date.now() - STEP_RETENTION_MS,
+  });
+}
+
+/**
+ * Records a person's typing that is stored as steps but not yet in the page row and its history.
+ * Everything that reads or guards on the revision calls this first, so a guard never passes over
+ * typing it has not seen. Returns the revision the page had before and whose typing it was.
+ */
+export async function settleEdits(ctx: MutationCtx, docId: Id<'docs'>) {
+  const pending = await ctx.db
+    .query('docEdits')
+    .withIndex('by_docId', (q) => q.eq('docId', docId))
+    .take(10);
+  if (!pending.length) return null;
+  for (const edit of pending) await ctx.db.delete('docEdits', edit._id);
+  const row = await ctx.db.get('docs', docId);
+  if (!row) return null;
+  const live = await liveDocument(ctx, docId);
+  const from = Math.min(...pending.map((edit) => edit.fromVersion));
+  if (live.version <= from) return null;
+  await snapshot(ctx, docId, live);
+  const before = row.revision ?? 0;
+  await recordDocument(ctx, docId, pending[0].memberId, 'human edit', live.doc, { kind: 'edit' });
+  return { before, by: pending[0].memberId };
+}
+
+export const settle = internalMutation({
+  args: { docId: v.id('docs'), editId: v.id('docEdits') },
+  returns: v.null(),
+  handler: async (ctx, a) => {
+    // Already recorded by a read, a guard or another person's typing.
+    if (!(await ctx.db.get('docEdits', a.editId))) return null;
+    await settleEdits(ctx, a.docId);
+    return null;
+  },
+});
+
+/**
+ * A person's keystroke batch: checked and stored as steps now, recorded in the page row and its
+ * history once the typing settles (SETTLE_MS). One person's typing is recorded as theirs: another
+ * person's batch first records what is pending.
+ */
+async function acceptTyping(
+  ctx: MutationCtx,
+  row: Doc<'docs'>,
+  me: Doc<'members'>,
+  live: { doc: Node; version: number },
+  steps: string[],
+  clientId: string | number,
+) {
+  if (!steps.length) return;
+  const accepted = transformSteps(live.doc, steps);
+  const { checkLinkedBlocks } = await import('./databaseLinked');
+  await checkLinkedBlocks(ctx, me, documentBlocks(accepted), documentBlocks(live.doc));
+  let pending = await ctx.db
+    .query('docEdits')
+    .withIndex('by_docId', (q) => q.eq('docId', row._id))
+    .first();
+  if (pending && pending.memberId !== me._id) {
+    await settleEdits(ctx, row._id);
+    pending = null;
+  }
+  // A page written before revisions existed keeps its prior content as revision 1.
+  if (!(await ctx.db.get('docs', row._id))?.revision)
+    await recordDocument(ctx, row._id, row.updatedBy, 'Before tracked edits', live.doc);
+  const result = await ctx.runMutation(components.prosemirrorSync.lib.submitSteps, {
+    id: row._id,
+    version: live.version,
+    steps,
+    clientId,
+  });
+  if (result.status !== 'synced') fail('conflict', 'Document changed; read it again before editing');
+  if (pending) return;
+  const editId = await ctx.db.insert('docEdits', {
+    docId: row._id,
+    workspaceId: row.workspaceId,
+    memberId: me._id,
+    fromVersion: live.version,
+  });
+  await ctx.scheduler.runAfter(SETTLE_MS, internal.prosemirror.settle, { docId: row._id, editId });
+}
+
 async function acceptSteps(
   ctx: MutationCtx,
   row: Doc<'docs'>,
@@ -231,8 +335,7 @@ async function acceptSteps(
   const accepted = transformSteps(live.doc, steps);
   const { checkLinkedBlocks } = await import('./databaseLinked');
   await checkLinkedBlocks(ctx, me, documentBlocks(accepted), documentBlocks(live.doc));
-  const serialized = JSON.stringify(accepted.toJSON());
-  if (content !== undefined && serialized !== JSON.stringify(parseDocument(content).toJSON()))
+  if (content !== undefined && JSON.stringify(accepted.toJSON()) !== JSON.stringify(parseDocument(content).toJSON()))
     fail('bad_request', 'Content does not match submitted steps');
   if (!steps.length) return resultFor(live.doc, row.revision ?? 0, live.version);
   const result = await ctx.runMutation(components.prosemirrorSync.lib.submitSteps, {
@@ -243,19 +346,7 @@ async function acceptSteps(
   });
   if (result.status !== 'synced') fail('conflict', 'Document changed; read it again before editing');
   const version = live.version + steps.length;
-  await ctx.runMutation(components.prosemirrorSync.lib.submitSnapshot, {
-    id: row._id,
-    version,
-    content: serialized,
-    pruneSnapshots: true,
-  });
-  // The snapshot above holds the result of every older step, so steps past the retention window go.
-  // A collaborator still open from before that window must reload to read the current page.
-  await ctx.runMutation(components.prosemirrorSync.lib.deleteSteps, {
-    id: row._id,
-    afterVersion: 0,
-    beforeTs: Date.now() - STEP_RETENTION_MS,
-  });
+  await snapshot(ctx, row._id, { doc: accepted, version });
   // A page written before revisions existed keeps its prior content as revision 1.
   if (!row.revision) await recordDocument(ctx, row._id, row.updatedBy, 'Before tracked edits', live.doc);
   const revision = await recordDocument(ctx, row._id, me._id, reason ?? 'agent edit', accepted, {
@@ -280,6 +371,7 @@ export async function commitPreparedDocument(
 ): Promise<DocumentResult> {
   if (a.expectedRevision === undefined && a.baseVersion === undefined)
     fail('bad_request', 'Replacement requires expectedRevision or baseVersion');
+  await settleEdits(ctx, a.docId);
   const row = await ctx.db.get('docs', a.docId);
   const member = await ctx.db.get('members', me._id);
   if (!row || row.archived || !member || member.removed || member.workspaceId !== row.workspaceId)
@@ -351,7 +443,8 @@ const sync = prosemirrorSync.syncApi<DataModel>({
 });
 export const { getSnapshot, latestVersion, getSteps } = sync;
 
-// Client snapshots cache accepted steps; they cannot supply a new document state.
+// The server snapshots a page when it records typing (settleEdits) and on every other write, so a
+// client's snapshot would only write the whole page again. It is checked and not stored.
 export const submitSnapshot = mutation({
   args: { id: v.string(), version: v.number(), content: v.string() },
   returns: v.null(),
@@ -363,10 +456,6 @@ export const submitSnapshot = mutation({
       JSON.stringify(parseDocument(args.content).toJSON()) !== JSON.stringify(live.doc.toJSON())
     )
       fail('conflict', 'Snapshot does not match the live document');
-    await ctx.runMutation(components.prosemirrorSync.lib.submitSnapshot, {
-      ...args,
-      content: JSON.stringify(live.doc.toJSON()),
-    });
     return null;
   },
 });
@@ -392,7 +481,7 @@ export const submitSteps = mutation({
       });
       return { status: 'needs-rebase' as const, steps: changes.steps, clientIds: changes.clientIds };
     }
-    await acceptSteps(ctx, doc, me, live, args.steps, 'human edit', undefined, args.clientId);
+    await acceptTyping(ctx, doc, me, live, args.steps, args.clientId);
     return { status: 'synced' as const };
   },
 });
@@ -407,7 +496,9 @@ export const authorizeDocument = internalMutation({
     content: v.string(),
   }),
   handler: async (ctx, a) => {
-    const { doc } = await documentAccess(ctx, a.docId, a.edit, a.tokenHash, a.agent, a.mcpTokenHash, false, a.grantTokenHash);
+    const access = await documentAccess(ctx, a.docId, a.edit, a.tokenHash, a.agent, a.mcpTokenHash, false, a.grantTokenHash);
+    // A reader gets the revision of what it reads, typing included.
+    const doc = (await settleEdits(ctx, a.docId)) ? (await ctx.db.get('docs', a.docId))! : access.doc;
     const live = await liveDocument(ctx, a.docId);
     return { doc, ...resultFor(live.doc, doc.revision ?? 0, live.version), content: JSON.stringify(live.doc.toJSON()) };
   },
@@ -426,7 +517,10 @@ export const commitDocument = internalMutation({
   },
   returns: documentResultValidator,
   handler: async (ctx, a): Promise<DocumentResult> => {
-    const { doc, me } = await documentAccess(ctx, a.docId, true, a.tokenHash, a.agent, a.mcpTokenHash, true, a.grantTokenHash);
+    const { me } = await documentAccess(ctx, a.docId, true, a.tokenHash, a.agent, a.mcpTokenHash, true, a.grantTokenHash);
+    // Typing not yet recorded advances the revision first, so a stale guard fails.
+    await settleEdits(ctx, a.docId);
+    const doc = (await ctx.db.get('docs', a.docId))!;
     const live = await liveDocument(ctx, a.docId);
     expectCurrent(doc, live.version, a.expectedRevision, a.baseVersion);
     return await acceptSteps(ctx, doc, me, live, a.steps, a.reason, a.content, 'agent', {
