@@ -4,6 +4,7 @@ import type { Doc, Id } from '../_generated/dataModel';
 import type { MutationCtx, QueryCtx } from '../_generated/server';
 import type { level, perms } from '../schema';
 import { deviceFor, perRequest } from './runPolicy';
+import { isDeleted } from './threads';
 
 export type Level = Infer<typeof level>;
 export type Perms = Infer<typeof perms>;
@@ -531,10 +532,11 @@ export function access(ctx: Ctx, m: Doc<'members'>) {
         if (!i || !(await a.can({ projectId: i.projectId, folderId: i.folderId }, 'issues', 'view'))) return false;
       }
       let channelId = n.channelId;
-      if (!channelId && n.messageId) {
+      // A deleted message takes its inbox items with it: their previews quote it.
+      if (n.messageId) {
         const m = await ctx.db.get('messages', n.messageId);
-        if (!m) return false;
-        channelId = m.channelId;
+        if (!m || isDeleted(m)) return false;
+        channelId ??= m.channelId;
       }
       if (channelId) {
         const c = await ctx.db.get('channels', channelId);

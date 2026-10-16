@@ -334,6 +334,7 @@ export default defineSchema({
     issueId: v.optional(v.id('issues')),
     runId: v.optional(v.id('runs')),
     editedAt: v.optional(v.number()),
+    deletedAt: v.optional(v.number()), // a deleted root kept for its replies (messages.ts, removeMessage)
     replyCount: v.optional(v.number()),
     lastReplyAt: v.optional(v.number()),
     voices: v.optional(v.array(v.id('members'))), // on a thread's root: everyone who has spoken in it (lib/threads.ts)
