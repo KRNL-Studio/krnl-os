@@ -196,6 +196,9 @@
   .inbox-meta { display: block; max-width: 100%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .inbox-meta svg { display: inline; vertical-align: -2px; }
   .inbox-preview { display: none; }
+  /* A group's toggle and its other items line up with the titles above them. */
+  .inbox-more { min-height: 44px; margin-top: -8px; padding: 0 12px 0 48px; }
+  .inbox-nested .inbox-row { padding-left: 48px; }
   .doc-library-row { min-height: 64px; align-items: center; gap: 8px; padding: 8px 12px; }
   .doc-library-excerpt { display: none; }
   .doc-library-row .mt-1 { margin-top: 2px; }
