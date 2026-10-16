@@ -62,7 +62,11 @@ test('search ranks by how well the text matches, not only by date', async () => 
   const { insert, search } = await world();
   const filler = 'meeting notes about many unrelated things '.repeat(60);
   const [about, mention] = await insert([
-    { title: 'Runbook', markdown: 'Quartzline setup. Restart quartzline, then check the quartzline logs.', updatedAt: 1_000 },
+    {
+      title: 'Runbook',
+      markdown: 'Quartzline setup. Restart quartzline, then check the quartzline logs.',
+      updatedAt: 1_000,
+    },
     // Newer, so a date-only order would put it first.
     { title: 'Weekly notes', markdown: `${filler} quartzline ${filler}`, updatedAt: 2_000 },
   ]);
@@ -77,7 +81,9 @@ test('search ranks by how well the text matches, not only by date', async () => 
 test('search reports more results while a full pool is unread, and pages reach every match', async () => {
   const { insert, search } = await world();
   // More matches than the first candidate pool (256) holds.
-  await insert(Array.from({ length: 300 }, (_, i) => ({ title: `Page ${i}`, markdown: `zephyrine ${i}`, updatedAt: i })));
+  await insert(
+    Array.from({ length: 300 }, (_, i) => ({ title: `Page ${i}`, markdown: `zephyrine ${i}`, updatedAt: i })),
+  );
   const seen = new Set<string>();
   let cursor: string | null = null;
   for (let i = 0; i < 20; i++) {
@@ -106,9 +112,13 @@ test('words past the indexed start of a long page are found, including on pages 
     sourceHash: 'v1',
   });
   // A page written before tails existed: no searchTail field.
-  const [legacy] = await insert([{ title: 'Old handbook', markdown: long.replace('bramblewick', 'bramblewick legacy'), updatedAt: 1 }]);
+  const [legacy] = await insert([
+    { title: 'Old handbook', markdown: long.replace('bramblewick', 'bramblewick legacy'), updatedAt: 1 },
+  ]);
   // Newer pages push both out of the recent scan, even its widest pass, so only an index can find them.
-  await insert(Array.from({ length: 1_030 }, (_, i) => ({ title: `Filler ${i}`, markdown: 'filler', updatedAt: 10 + i })));
+  await insert(
+    Array.from({ length: 1_030 }, (_, i) => ({ title: `Filler ${i}`, markdown: 'filler', updatedAt: 10 + i })),
+  );
   expect((await search('bramblewick')).page.map((hit) => hit.id)).toEqual([saved.docId]);
   const sql = postgres(process.env.ATLAS_TEST_DATABASE_URL!, { prepare: false, max: 1, onnotice: () => {} });
   try {

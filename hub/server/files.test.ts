@@ -152,6 +152,22 @@ test('attachment bytes cannot cross workspaces or be rebound to another document
   expect((await download(file.url)).status).toBe(200);
 });
 
+test('an editor can remove an attachment the page no longer shows, and its bytes go with it', async () => {
+  const { file } = await uploaded();
+  const detach = (as: Identity) => runMutation(newRoot(as), { component: '', udfPath: 'filesAccess:detach' }, { docId, storageId: file.storageId });
+  // The page still shows the file: removing it would break the page.
+  await edit(owner, ctx => ctx.db.patch('docs', docId, { markdown: `![](atlas://file/${file.storageId})` }));
+  await expect(detach(owner)).rejects.toThrow(/still shows this file/);
+  await edit(owner, ctx => ctx.db.patch('docs', docId, { markdown: 'No file here now' }));
+  await expect(detach(outsider)).rejects.toThrow();
+  await expect(runMutation(newRoot(owner), { component: '', udfPath: 'filesAccess:detach' }, { docId: otherDocId, storageId: file.storageId })).rejects.toThrow(/not attached/);
+  expect(await detach(owner)).toBeNull();
+  expect(await query(owner, 'filesAccess:list', { docId })).toEqual([]);
+  expect(await query(owner, 'filesAccess:read', { storageId: file.storageId })).toBeNull();
+  expect((await download(file.url)).status).not.toBe(200);
+  const stored = await sql.unsafe(`select count(*)::int as count from ${schema}.files`); expect(stored[0].count).toBe(0);
+});
+
 test('unfinished upload and expired session have no readable public bytes', async () => {
   const bytes = Buffer.from('unfinished'); const session = await start(bytes);
   expect((await finish(session)).status).toBe(409);

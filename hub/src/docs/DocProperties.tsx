@@ -271,9 +271,9 @@ function TagsEditor({
   );
   const chosen = tagsIn(draft);
   const typed = (draft.split(',').pop() ?? '').trim().toLowerCase();
-  const known = [...new Set<string>((pages?.page ?? []).flatMap((page: { tags?: string[] }) => page.tags ?? []))].filter(
-    (tag) => !chosen.includes(tag) && tag.toLowerCase().includes(typed),
-  );
+  const known = [
+    ...new Set<string>((pages?.page ?? []).flatMap((page: { tags?: string[] }) => page.tags ?? [])),
+  ].filter((tag) => !chosen.includes(tag) && tag.toLowerCase().includes(typed));
   const commit = async () => {
     const next = tagsIn(draft);
     setOpen(false);

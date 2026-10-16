@@ -23,7 +23,11 @@ async function world() {
           revision: number;
         }>);
   const doc = async (docId: Id<'docs'>) => (await owner.query(api.docs.get, { docId }))!.doc;
-  const created = await agent('doc_write', { title: 'Refund policy', markdown: 'Refunds within 30 days', create: true });
+  const created = await agent('doc_write', {
+    title: 'Refund policy',
+    markdown: 'Refunds within 30 days',
+    create: true,
+  });
   return { t, owner, ws, agent, doc, docId: created.documentId };
 }
 
