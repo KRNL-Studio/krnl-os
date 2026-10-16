@@ -5,6 +5,9 @@ const backend = {
   server: { deps: { inline: ['@convex-dev/prosemirror-sync'] } },
   environment: 'node' as const,
   testTimeout: 30_000,
+  // The local test Postgres from hub/AGENTS.md unless CI or the caller names another, so
+  // suites and scripts that read the variable directly need no default of their own.
+  env: { ATLAS_TEST_DATABASE_URL: process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres' },
 };
 
 export default defineConfig({
