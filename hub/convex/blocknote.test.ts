@@ -1,5 +1,6 @@
 import { expect, test } from 'vitest';
 import { blocksToMarkdown, markdownToBlocks } from './lib/blocknote';
+import { blocksNode, documentBlocks, documentMarkdown } from './lib/document';
 
 const round = (md: string) => blocksToMarkdown(markdownToBlocks(md) as never);
 
@@ -161,7 +162,8 @@ test('the reserved rich fence language cannot turn a code block into another kin
 
 test('a plain table reads as a Markdown table, and a styled one keeps the lossless fence', async () => {
   const { blocksNode, documentBlocks, documentMarkdown } = await import('./lib/document');
-  const md = '| Step | Price | Notes |\n| --- | :---: | ---: |\n| Review | Free | No **signup** |\n| Report | ₹149 | a \\| pipe |\n';
+  const md =
+    '| Step | Price | Notes |\n| --- | :---: | ---: |\n| Review | Free | No **signup** |\n| Report | ₹149 | a \\| pipe |\n';
   const once = documentMarkdown(blocksNode(markdownToBlocks(md) as never));
   expect(once).toBe(md);
   expect(documentMarkdown(blocksNode(markdownToBlocks(once) as never))).toBe(once);
@@ -207,4 +209,82 @@ test('a numbered item past nine keeps its children under the wider marker', () =
   const once = markdownToBlocks(source);
   const exported = blocksToMarkdown(once as never);
   expect(markdownToBlocks(exported)).toEqual(once);
+});
+
+const viaEditor = (md: string) => documentMarkdown(blocksNode(markdownToBlocks(md) as never));
+const exported = (text: string) =>
+  documentMarkdown(blocksNode([{ type: 'paragraph', content: [{ type: 'text', text, styles: {} }] }]));
+const plain = (md: string) =>
+  JSON.stringify(documentBlocks(blocksNode(markdownToBlocks(md) as never))).replace(
+    /"(id|props)":(\{[^}]*\}|"[^"]*"),?/g,
+    '',
+  );
+
+test('import keeps lists, code and nested quotes inside a quote', () => {
+  const md = '> Intro\n>\n> - one\n> - two\n>\n> ```js\n> code()\n> ```\n>\n> > inner **bold**\n';
+  expect(viaEditor(md)).toBe(md);
+  const [quote] = markdownToBlocks(md);
+  expect(quote.children?.map((child) => child.type)).toEqual([
+    'bulletListItem',
+    'bulletListItem',
+    'codeBlock',
+    'quote',
+  ]);
+});
+
+test('import keeps inline image addresses, footnotes and front matter', () => {
+  expect(viaEditor('See ![diagram](https://x.test/a.png) here')).toBe('See [diagram](https://x.test/a.png) here\n');
+  expect(viaEditor('![alt][img] inline\n\n[img]: https://x.test/i.png')).toBe('[alt](https://x.test/i.png) inline\n');
+  const footnote = viaEditor('Claim[^1] here.\n\n[^1]: The source.');
+  expect(plain(footnote)).toContain('Claim[^1] here.');
+  expect(plain(footnote)).toContain('[^1]: The source.');
+  expect(viaEditor('---\ntitle: Hello\ntags: [a]\n---\n\nBody')).toBe(
+    '```yaml\ntitle: Hello\ntags: [a]\n```\n\nBody\n',
+  );
+  // Dividers around ordinary text are not front matter.
+  expect(markdownToBlocks('---\n\nIntro\n\n---\n\nText').map((b) => b.type)).toEqual([
+    'divider',
+    'paragraph',
+    'divider',
+    'paragraph',
+  ]);
+});
+
+test('export keeps entities, angle brackets, addresses and leading spaces as typed', () => {
+  for (const text of [
+    'Type &amp; to get & and &lt; or &#169;',
+    'Use <Widget> and <b>bold</b>',
+    '<https://x.test>',
+    'see https://x.test/a_b_c, then (www.x.test/p*q).',
+    'https://x.test/a_b|c',
+    '    indented words\n  second line',
+  ]) {
+    const back = documentBlocks(blocksNode(markdownToBlocks(exported(text)) as never)) as {
+      content: { type: string; text?: string; content?: { text: string }[] }[];
+    }[];
+    const read = back[0].content
+      .map((c) => (c.type === 'link' ? c.content!.map((x) => x.text).join('') : c.text))
+      .join('');
+    expect(read).toBe(text);
+  }
+  // An address keeps its underscores rather than gaining backslashes.
+  expect(exported('see https://x.test/a_b_c')).toBe('see https://x.test/a_b_c\n');
+});
+
+test('a table cell with an address holding "|" keeps the exact form, not a broken row', () => {
+  const cell = (text: string) => [{ type: 'text', text, styles: {} }];
+  const md = documentMarkdown(
+    blocksNode([
+      {
+        type: 'table',
+        content: {
+          type: 'tableContent',
+          headerRows: 1,
+          rows: [{ cells: [cell('Link')] }, { cells: [cell('https://x.test/a|b')] }],
+        },
+      },
+    ]),
+  );
+  expect(md).toContain('atlas-block');
+  expect(md).toContain('https://x.test/a|b');
 });

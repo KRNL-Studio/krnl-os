@@ -306,7 +306,8 @@ test('creation validates the full document ancestry and allows exactly 32 levels
   await expect(owner.mutation(api.docs.create, { workspaceId, parentId: chain, title: 'Level 33' })).rejects.toThrow(
     /nesting limit/i,
   );
-  await owner.mutation(api.docs.update, { docId, archived: true });
+  // Archived alone, as before subpages went with their page, so the chain under it stays open.
+  await t.run((ctx) => ctx.db.patch('docs', docId, { archived: true }));
   await expect(
     owner.mutation(api.docs.create, { workspaceId, parentId: docId, title: 'Archived parent' }),
   ).rejects.toThrow(/archived/i);
