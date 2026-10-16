@@ -108,6 +108,9 @@ export function ddlStatements(schema = 'atlas'): string[] {
 );`,
     `create index if not exists file_blobs_by_action_time on ${schema}.file_blobs (action, created_at);`,
     `alter table ${schema}.file_blobs enable row level security;`,
+    // Storage metadata by path (downloads, migration, sweep) and by workspace (the quota).
+    `create index if not exists storage_by_path on ${DOCS} ((doc->>'path')) where tbl = '_storage';`,
+    `create index if not exists storage_by_workspace on ${DOCS} ((doc->>'workspaceId')) where tbl = '_storage';`,
     // The scheduler (runtime.ts): due jobs, expired leases, and finished jobs to purge, each
     // without scanning every job.
     `create index if not exists scheduled_due on ${DOCS} (((doc->>'scheduledTime')::float8)) where tbl = '_scheduled_functions' and doc->'state'->>'kind' = 'pending';`,
@@ -120,9 +123,6 @@ export function ddlStatements(schema = 'atlas'): string[] {
   calls integer not null
 );`,
     `alter table ${schema}.rpc_calls enable row level security;`,
-    // Storage metadata by path (downloads, migration, sweep) and by workspace (the quota).
-    `create index if not exists storage_by_path on ${DOCS} ((doc->>'path')) where tbl = '_storage';`,
-    `create index if not exists storage_by_workspace on ${DOCS} ((doc->>'workspaceId')) where tbl = '_storage';`,
   ];
   for (const t of allTables()) {
     for (const i of t.indexes) {
