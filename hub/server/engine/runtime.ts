@@ -18,7 +18,7 @@ import { pipeline } from 'node:stream/promises';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash, createHmac, randomUUID } from 'node:crypto';
 import { actionGeneric, getFunctionAddress, httpActionGeneric, makeFunctionReference, mutationGeneric, queryGeneric } from 'convex/server';
-import { compareValues, ConvexError, convexToJson, jsonToConvex, type Value } from 'convex/values';
+import { compareValues, ConvexError, convexToJson, jsonToConvex, type JSONValue, type Value } from 'convex/values';
 import type { Sql, TransactionSql } from 'postgres';
 import { newId, tableNumberOf } from './ids';
 import { indexFields, tableByNumber, tableFor, type TableInfo } from './registry';
@@ -969,13 +969,30 @@ export async function runQuery(root: Root, path: FunctionPath, args: Record<stri
   return value;
 }
 
-/** Run a mutation: in its own serializable transaction, or a savepoint inside `parent`'s. */
-export async function runMutation(root: Root, path: FunctionPath, args: Record<string, any>, parent?: Exec): Promise<any> {
+/** A browser write's id: whose it is and the id the client gave it (write_receipts in sql.ts). */
+export type WriteReceipt = { owner: string; opId: string };
+type Receipt = WriteReceipt & { path: string };
+const RECEIPTS = () => `${cfg().schema ?? 'atlas'}.write_receipts`;
+/** How long a write's result is kept for a resend: far longer than any client retries. */
+export const RECEIPT_TTL_MS = 24 * 60 * 60_000;
+
+/** Run a mutation: in its own serializable transaction, or a savepoint inside `parent`'s. With a
+ *  receipt, a write already committed under that id returns its first result without running again. */
+export async function runMutation(root: Root, path: FunctionPath, args: Record<string, any>, parent?: Exec, receipt?: WriteReceipt): Promise<any> {
   const r = await resolve(path, 'mutation');
   checkArgs(r.args, args, path);
-  const value = await mutate(root, path.component, r.handler, args, parent);
+  const value = await mutate(root, path.component, r.handler, args, parent, receipt && !parent ? { ...receipt, path: path.udfPath } : undefined);
   checkReturn(r.returns, value, path);
   return value;
+}
+
+/** Deletes receipts older than RECEIPT_TTL_MS, a bounded batch per run of the scheduled jobs. */
+export async function cleanupWriteReceipts(sql: Sql<Record<string, never>>, schema: string, batch = 5000): Promise<number> {
+  const rows = await sql.unsafe(
+    `delete from ${schema}.write_receipts where (owner, op_id) in (select owner, op_id from ${schema}.write_receipts where created_at < now() - make_interval(secs => $1) order by created_at limit $2) returning 1`,
+    [RECEIPT_TTL_MS / 1000, batch],
+  );
+  return rows.length;
 }
 
 /** Run a handler as a mutation without a module (tests' `t.run`). */
@@ -983,7 +1000,7 @@ export async function runInlineMutation(root: Root, handler: (ctx: any) => any):
   return await mutate(root, '', (ctx) => handler(ctx), {});
 }
 
-async function mutate(root: Root, component: string, handler: (ctx: any, args: any) => any, args: Record<string, any>, parent?: Exec): Promise<any> {
+async function mutate(root: Root, component: string, handler: (ctx: any, args: any) => any, args: Record<string, any>, parent?: Exec, receipt?: Receipt): Promise<any> {
   const invoke = async (e: Exec) => {
     const m = mutationGeneric({ handler: (ctx: any, a: any) => handler({ ...ctx, ...requestContext(e) }, a) });
     const raw = await als.run(e, () => (m as any).invokeMutation(JSON.stringify(convexToJson([args])))).catch((err: unknown) => {
@@ -1009,10 +1026,23 @@ async function mutate(root: Root, component: string, handler: (ctx: any, args: a
   }
   for (let attempt = 1; ; attempt++) {
     let e: Exec | null = null;
+    let replayed: [string, string[]][] | null = null;
     root.conflict = null;
     const gate: Gate = { open: true, parent: null };
     try {
       const value = await cfg().sql.begin('isolation level serializable', async (tx) => {
+        if (receipt) {
+          const [prior] = (await tx.unsafe(`select path, result, writes from ${RECEIPTS()} where owner = $1 and op_id = $2`, [receipt.owner, receipt.opId])) as unknown as {
+            path: string;
+            result: JSONValue;
+            writes: [string, string[]][];
+          }[];
+          if (prior) {
+            if (prior.path !== receipt.path) throw new ConvexError({ code: 'bad_request', message: 'This operation id was already used for a different change.' });
+            replayed = prior.writes;
+            return jsonToConvex(prior.result);
+          }
+        }
         e = exec(root, 'mutation', component, tx as Tx, gate);
         const v = await invoke(e).catch((err: unknown) => {
           gate.open = false; // before the rollback: nothing more from this attempt may write
@@ -1020,10 +1050,21 @@ async function mutate(root: Root, component: string, handler: (ctx: any, args: a
         });
         const notify = cfg().notify ?? defaultNotify;
         for (const { topic, tables } of await topicsOf(e.writes, tx as Tx, root.topicHomes)) await notify(tx as Tx, topic, tables);
+        if (receipt) {
+          const writes = [...e.writes].map(([s, ts]) => [s, [...ts]]);
+          // A copy of this write that commits first makes Postgres fail this insert with a conflict
+          // (40001, as the select above read the key), so the retry replays that copy's result.
+          await tx.unsafe(
+            `insert into ${RECEIPTS()} (owner, op_id, path, result, writes) values ($1, $2, $3, $4::text::jsonb, $5::text::jsonb)`,
+            [receipt.owner, receipt.opId, receipt.path, JSON.stringify(convexToJson(v)), JSON.stringify(writes)],
+          );
+        }
         return v;
       }).finally(() => {
         gate.open = false;
       });
+      // A replay changes nothing, but the caller's views of what the first run wrote still refresh.
+      for (const [s, ts] of (replayed ?? []) as [string, string[]][]) for (const t of ts) addTo(root.writes, s, t);
       const done = e as Exec | null;
       if (done) {
         for (const [s, ts] of done.writes) for (const t of ts) addTo(root.writes, s, t);

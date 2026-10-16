@@ -449,3 +449,101 @@ test('Realtime passes name only the caller’s workspaces, for people and for ag
     else process.env.ATLAS_REALTIME_JWT_SECRET = previous.secret;
   }
 });
+
+// SEC-11: a browser write carries an id, and a resend after a lost response returns the first result.
+const writeAs = async (who: string, calls: unknown[]) => {
+  process.env.ATLAS_DEV_AS = who;
+  const res = await rpc(calls, { authorization: 'Bearer dev' });
+  return (await res.json()) as { results: { status: string; value?: unknown; errorMessage?: string; errorData?: { code?: string } }[]; receipts?: boolean };
+};
+const workspacesOf = async (who: string, name: string) =>
+  ((await writeAs(who, [{ kind: 'query', path: 'workspaces:mine', args: {} }])).results[0].value as { name: string }[]).filter((w) => w.name === name).length;
+const opId = () => crypto.randomUUID();
+
+test('a write resent with its id returns the first result and runs once', async () => {
+  const previous = process.env.ATLAS_DEV_AS;
+  try {
+    await writeAs('test|receipt-a', [{ kind: 'mutation', path: 'users:ensure', args: { name: 'Receipt A' } }]);
+    const create = { kind: 'mutation', path: 'workspaces:create', args: { name: 'Receipts once' }, opId: opId() };
+    const first = await writeAs('test|receipt-a', [create]);
+    expect(first.receipts).toBe(true);
+    expect(first.results[0].status).toBe('success');
+    const again = await writeAs('test|receipt-a', [create]);
+    expect(again.results[0]).toEqual(first.results[0]);
+    expect(await workspacesOf('test|receipt-a', 'Receipts once')).toBe(1);
+
+    // Receipts are per caller: someone else's write with the same id is their own change.
+    await writeAs('test|receipt-b', [{ kind: 'mutation', path: 'users:ensure', args: { name: 'Receipt B' } }]);
+    const other = await writeAs('test|receipt-b', [create]);
+    expect(other.results[0].status).toBe('success');
+    expect(other.results[0].value).not.toEqual(first.results[0].value);
+    expect(await workspacesOf('test|receipt-b', 'Receipts once')).toBe(1);
+
+    // An id names one change: reused for another function it is refused.
+    const reused = await writeAs('test|receipt-a', [{ kind: 'mutation', path: 'users:rename', args: { name: 'Receipt A2' }, opId: create.opId }]);
+    expect(reused.results[0]).toMatchObject({ status: 'error', errorData: { code: 'bad_request' } });
+  } finally {
+    if (previous === undefined) delete process.env.ATLAS_DEV_AS;
+    else process.env.ATLAS_DEV_AS = previous;
+  }
+});
+
+test('the same write sent twice at once commits once', async () => {
+  const previous = process.env.ATLAS_DEV_AS;
+  try {
+    await writeAs('test|receipt-race', [{ kind: 'mutation', path: 'users:ensure', args: { name: 'Receipt race' } }]);
+    const create = { kind: 'mutation', path: 'workspaces:create', args: { name: 'Receipts race' }, opId: opId() };
+    process.env.ATLAS_DEV_AS = 'test|receipt-race';
+    const answers = await Promise.all([0, 1, 2].map(() => rpc([create], { authorization: 'Bearer dev' }).then((r) => r.json())));
+    const values = answers.map((a) => (a as { results: { status: string; value: unknown }[] }).results[0]);
+    for (const v of values) expect(v.status).toBe('success');
+    expect(new Set(values.map((v) => v.value)).size).toBe(1);
+    expect(await workspacesOf('test|receipt-race', 'Receipts race')).toBe(1);
+  } finally {
+    if (previous === undefined) delete process.env.ATLAS_DEV_AS;
+    else process.env.ATLAS_DEV_AS = previous;
+  }
+});
+
+test('a failed write keeps no receipt, and ids are checked', async () => {
+  const previous = process.env.ATLAS_DEV_AS;
+  const sql = postgres(DB, { max: 1, onnotice: () => {} });
+  try {
+    await writeAs('test|receipt-fail', [{ kind: 'mutation', path: 'users:ensure', args: { name: 'Receipt fail' } }]);
+    const blank = { kind: 'mutation', path: 'workspaces:create', args: { name: '  ' }, opId: opId() };
+    expect((await writeAs('test|receipt-fail', [blank])).results[0]).toMatchObject({ status: 'error', errorData: { code: 'bad_request' } });
+    expect(await sql.unsafe(`select 1 from ${SCHEMA}.write_receipts where op_id = $1`, [blank.opId])).toHaveLength(0);
+    // Nothing committed, so the same id may still carry the change once it is valid.
+    const fixed = await writeAs('test|receipt-fail', [{ ...blank, args: { name: 'Receipts fixed' } }]);
+    expect(fixed.results[0].status).toBe('success');
+
+    const bad = await writeAs('test|receipt-fail', [
+      { kind: 'mutation', path: 'workspaces:create', args: { name: 'x' }, opId: 'short' },
+      { kind: 'query', path: 'workspaces:mine', args: {}, opId: opId() },
+    ]);
+    expect(bad.results.map((r) => r.errorMessage)).toEqual(['Bad call', 'Bad call']);
+  } finally {
+    if (previous === undefined) delete process.env.ATLAS_DEV_AS;
+    else process.env.ATLAS_DEV_AS = previous;
+    await sql.end();
+  }
+});
+
+test('receipts older than a day are swept, newer ones kept', async () => {
+  const { cleanupWriteReceipts } = await import('./engine/runtime');
+  const sql = postgres(DB, { max: 1, onnotice: () => {} });
+  try {
+    const old = opId();
+    const fresh = opId();
+    await sql.unsafe(
+      `insert into ${SCHEMA}.write_receipts (owner, op_id, path, result, writes, created_at) values
+       ('sweep', $1, 'x:y', 'null', '[]', now() - interval '25 hours'), ('sweep', $2, 'x:y', 'null', '[]', now() - interval '23 hours')`,
+      [old, fresh],
+    );
+    await cleanupWriteReceipts(sql as never, SCHEMA);
+    const left = (await sql.unsafe(`select op_id from ${SCHEMA}.write_receipts where owner = 'sweep'`)) as unknown as { op_id: string }[];
+    expect(left.map((r) => r.op_id)).toEqual([fresh]);
+  } finally {
+    await sql.end();
+  }
+});
