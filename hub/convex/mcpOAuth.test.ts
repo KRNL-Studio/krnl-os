@@ -267,7 +267,7 @@ test('connector defaults are accepted: extra scopes, an omitted resource and a t
       code_verifier: VERIFIER,
       scope: 'read write offline_access',
     },
-  })) as Tokens;
+  }));
   expect(tokens).toMatchObject({ scope: 'write', refresh_token: expect.any(String) });
   const refreshed = await invoke<Tokens>(f.t, oauth.exchange, {
     args: {
@@ -405,7 +405,7 @@ test('a validated exchange is also limited per grant, so changing address does n
       args: { grant_type: 'refresh_token', client_id: f.registered.client_id, refresh_token: refresh, resource: RESOURCE },
     });
     expect(next).toHaveProperty('refresh_token');
-    refresh = (next as Tokens).refresh_token;
+    refresh = next.refresh_token;
   }
   expect(
     await invoke(f.t.withClient('192.0.2.200'), oauth.exchange, {

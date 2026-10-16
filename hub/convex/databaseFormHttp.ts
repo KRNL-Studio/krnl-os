@@ -1,6 +1,5 @@
 import { httpAction, type ActionCtx } from './_generated/server';
 import { internal } from './_generated/api';
-import { sha256 } from './keys';
 import { FORM_BODY_LIMIT, formHtml, type FormFeedback, type PublicForm } from '../shared/databaseFormHtml';
 
 const response = (body: string, status = 200) =>
@@ -104,9 +103,7 @@ export const page = httpAction(async (ctx, req) => {
       );
     return rerender(ctx, token, 400, notice({}, 'We could not read your submission. Reload the page and try again.'));
   }
-  // Vercel sets this header itself. An absent address shares one conservative bucket.
-  const ip = (req.headers.get('x-vercel-forwarded-for') ?? 'unknown').split(',')[0].trim().slice(0, 100);
-  const allowed = await ctx.runMutation(internal.databaseForms.attempt, { token, ipHash: await sha256(ip) });
+  const allowed = await ctx.runMutation(internal.databaseForms.attempt, { token });
   if (allowed === 'unavailable') return response(formHtml(null, ''), 404);
   if (allowed === 'limited')
     return rerender(

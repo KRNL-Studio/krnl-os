@@ -35,8 +35,8 @@ function indexName(prefix: string, tbl: string, name: string) {
   return `${prefix}_${createHash('sha1').update(`${tbl}.${name}`).digest('hex').slice(0, 20)}`;
 }
 
-/** The whole schema, idempotent: safe to run on every deploy. */
-export function ddl(schema = 'atlas'): string {
+/** The whole schema as separate statements, each idempotent. */
+export function ddlStatements(schema = 'atlas'): string[] {
   const DOCS = `${schema}.documents`;
   const out = [
     // Only when missing: a role that owns the schema need not be allowed to create schemas.
@@ -108,9 +108,34 @@ export function ddl(schema = 'atlas'): string {
 );`,
     `create index if not exists file_blobs_by_action_time on ${schema}.file_blobs (action, created_at);`,
     `alter table ${schema}.file_blobs enable row level security;`,
+    // A browser write's result, kept for a day under the caller and the id the client gave it, so a
+    // write resent after a lost response returns the first result instead of running again.
+    `create table if not exists ${schema}.write_receipts (
+  owner text not null,
+  op_id text not null,
+  path text not null,
+  result jsonb not null,
+  writes jsonb not null,
+  created_at timestamptz not null default now(),
+  primary key (owner, op_id)
+);`,
+    `create index if not exists write_receipts_by_time on ${schema}.write_receipts (created_at);`,
+    `alter table ${schema}.write_receipts enable row level security;`,
     // Storage metadata by path (downloads, migration, sweep) and by workspace (the quota).
     `create index if not exists storage_by_path on ${DOCS} ((doc->>'path')) where tbl = '_storage';`,
     `create index if not exists storage_by_workspace on ${DOCS} ((doc->>'workspaceId')) where tbl = '_storage';`,
+    // The scheduler (runtime.ts): due jobs, expired leases, and finished jobs to purge, each
+    // without scanning every job.
+    `create index if not exists scheduled_due on ${DOCS} (((doc->>'scheduledTime')::float8)) where tbl = '_scheduled_functions' and doc->'state'->>'kind' = 'pending';`,
+    `create index if not exists scheduled_running on ${DOCS} (id) where tbl = '_scheduled_functions' and doc->'state'->>'kind' = 'inProgress';`,
+    `create index if not exists scheduled_finished on ${DOCS} ((coalesce((doc->>'completedTime')::float8, (doc->>'scheduledTime')::float8))) where tbl = '_scheduled_functions' and doc->'state'->>'kind' in ('success', 'failed', 'canceled');`,
+    // Calls to /api/rpc per caller in the current minute (server/rpcLimit.ts).
+    `create table if not exists ${schema}.rpc_calls (
+  caller text primary key,
+  window_start double precision not null,
+  calls integer not null
+);`,
+    `alter table ${schema}.rpc_calls enable row level security;`,
   ];
   for (const t of allTables()) {
     for (const i of t.indexes) {
@@ -123,7 +148,13 @@ export function ddl(schema = 'atlas'): string {
       out.push(`create index if not exists ${indexName('sy', t.key, s.name)} on ${DOCS} using gin (${tsvExpr(s.searchField)}) where tbl = ${quoteLit(t.key)};`);
     }
   }
-  return out.join('\n');
+  return out;
+}
+
+/** The whole schema in one script, for a new, empty schema (tests). A live database is migrated
+ *  with migrate.ts instead, which builds indexes without blocking writes. */
+export function ddl(schema = 'atlas'): string {
+  return ddlStatements(schema).join('\n');
 }
 
 /** A Convex value as a jsonb literal parameter. */

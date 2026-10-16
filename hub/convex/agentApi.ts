@@ -11,12 +11,12 @@ import { v, ConvexError } from 'convex/values';
 import { internalMutation, internalQuery } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
-import { access, assertCanAt, atLeast, fail, folderPath, foldersOf, foreignRun, foreignStarters, heldRun, heldRuns, HISTORY_CLOSED, liveRun, ownerRuns, heardAt, STALE_OWNER_RUN_MS, STALE_RUN_MS, RUNS_READ, runStarters, sealTo, seesOwn, startersOf, visibleProjectIds, type Access, type Feature, type Place } from './lib/access';
+import { access, assertCanAt, atLeast, fail, folderPath, foldersOf, foreignRun, foreignStarters, heldRun, heldRuns, HISTORY_CLOSED, currentMembers, keyAgents, liveRun, ownerRuns, heardAt, STALE_OWNER_RUN_MS, STALE_RUN_MS, RUNS_READ, runStarters, sealTo, seesOwn, startersOf, visibleProjectIds, type Access, type Feature, type Place } from './lib/access';
 import { deviceFor, refuseMovedRun } from './lib/runPolicy';
 import { keepSession, resumeStillFits } from './lib/sessions';
 import { keyFor, newSecret, sha256 } from './keys';
 import { limiter } from './agentLimits';
-import { assertCanWrite, post, removeMessage } from './messages';
+import { assertCanWrite, postMessage, removeMessage } from './messages';
 import { commentOn, createIssue, updateIssue } from './issues';
 import { createDoc } from './docs';
 import { keyOwner, searchHistory, searchLabels, sessionWindow } from './history';
@@ -24,10 +24,12 @@ import { createBoard } from './boards';
 import { mintUploadUrl } from '../server/engine/runtime';
 import { createChannel } from './channels';
 import { channelWithin, createFolder, fileItem, visibleFolder, type ItemKind } from './folders';
-import { defaultChannel, finish, MAX_HANDOFFS, summon, TAIL_MAX } from './runs';
+import { defaultChannel, EXPIRED, failQueued, finish, MAX_HANDOFFS, summon, TAIL_MAX } from './runs';
 import { mentionIds, plain } from './lib/mentions';
 import { notify } from './lib/notify';
 import { pickColor, projectKey } from './lib/colors';
+import { takeVisible } from './lib/scan';
+import { closestProject, freeKey, projectNamed, workspaceProjects } from './lib/projectKeys';
 
 type Ctx = MutationCtx;
 type Args = Record<string, unknown>;
@@ -209,20 +211,26 @@ async function* issueProjects(ctx: Ctx, me: Doc<'members'>, project?: Doc<'proje
 export async function projectFor(ctx: Ctx, me: Doc<'members'>, ref: string | undefined, create = false) {
   if (!ref) return undefined;
   const id = ctx.db.normalizeId('projects', ref);
-  const all = await ctx.db.query('projects').withIndex('by_workspaceId_and_order', (q) => q.eq('workspaceId', me.workspaceId)).take(500);
-  const p = (id && all.find((x) => x._id === id)) || all.find((x) => x.name.toLowerCase() === ref.toLowerCase() || x.key.toLowerCase() === ref.toLowerCase());
+  const all = await workspaceProjects(ctx, me.workspaceId);
+  const visible = await visibleProjectIds(ctx, me);
+  const seen = visible === 'all' ? all : all.filter((x) => visible.has(x._id));
+  const p = (id && all.find((x) => x._id === id)) || projectNamed(seen, ref);
+  const lower = ref.trim().toLowerCase();
+  if (!p && all.some((x) => x.name.toLowerCase() === lower || x.key.toLowerCase() === lower)) fail('not_found', `No project "${ref}"`);
   if (p) {
-    const visible = await visibleProjectIds(ctx, me);
     if (visible !== 'all' && !visible.has(p._id)) fail('not_found', `No project "${ref}"`);
     return p;
   }
-  if (!create) fail('not_found', `No project "${ref}". atlas_projects lists them.`);
+  if (!create) {
+    const near = closestProject(seen, ref);
+    fail('not_found', `No project "${ref}". ${near ? `Did you mean "${near.name}" (${near.key})? ` : ''}atlas_projects lists them.`);
+  }
   if (me.role === 'guest') fail('forbidden', 'This agent cannot create projects');
   const last = all.reduce((m, x) => Math.max(m, x.order), 0);
   const pid = await ctx.db.insert('projects', {
     workspaceId: me.workspaceId,
     name: ref.trim().slice(0, 80),
-    key: projectKey(ref),
+    key: freeKey(all, projectKey(ref)),
     color: pickColor(ref),
     status: 'active',
     nextIssueNumber: 1,
@@ -247,8 +255,11 @@ async function findIssue(ctx: Ctx, me: Doc<'members'>, ref: string) {
   }
   const m = /^([A-Za-z0-9]+)-(\d+)$/.exec(ref.trim());
   if (m) {
-    const projects = await ctx.db.query('projects').withIndex('by_workspaceId_and_order', (q) => q.eq('workspaceId', me.workspaceId)).take(500);
-    const p = projects.find((x) => x.key.toLowerCase() === m[1].toLowerCase());
+    const projects = await workspaceProjects(ctx, me.workspaceId);
+    const sharing = projects.filter((x) => x.key.toLowerCase() === m[1].toLowerCase());
+    if (sharing.length > 1)
+      fail('conflict', `${m[1].toUpperCase()} is the key of more than one project: ${sharing.map((x) => x.name).join(', ')}. Use the issue's id, or rename a key in project settings.`);
+    const p = sharing[0];
     if (p) {
       const i = await ctx.db.query('issues').withIndex('by_projectId_and_number', (q) => q.eq('projectId', p._id).eq('number', Number(m[2]))).unique();
       if (i) return i;
@@ -265,10 +276,7 @@ async function memberFor(ctx: Ctx, me: Doc<'members'>, ref: string | undefined) 
     const m = await ctx.db.get('members', id);
     if (m && m.workspaceId === me.workspaceId && !m.removed) return m;
   }
-  const all = [
-    ...(await ctx.db.query('members').withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', me.workspaceId).eq('kind', 'human')).take(500)),
-    ...(await ctx.db.query('members').withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', me.workspaceId).eq('kind', 'agent')).take(500)),
-  ].filter((m) => !m.removed);
+  const all = [...(await currentMembers(ctx, me.workspaceId, 'human').take(500)), ...(await currentMembers(ctx, me.workspaceId, 'agent').take(500))];
   const lower = ref.toLowerCase().replace(/^@/, '');
   // 'owner' or 'me' from an agent means the person who owns the workspace.
   if (lower === 'owner' || lower === 'me') return all.find((m) => m.role === 'owner') ?? fail('not_found', 'No owner');
@@ -298,10 +306,7 @@ export async function folderFor(ac: Access, project: Doc<'projects'> | undefined
 /** "@Rohit" and "@codex@rog" in an agent's text become real mentions. */
 async function linkMentions(ctx: Ctx, me: Doc<'members'>, text: string) {
   if (!text.includes('@')) return text;
-  const all = [
-    ...(await ctx.db.query('members').withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', me.workspaceId).eq('kind', 'human')).take(500)),
-    ...(await ctx.db.query('members').withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', me.workspaceId).eq('kind', 'agent')).take(500)),
-  ].filter((m) => !m.removed);
+  const all = [...(await currentMembers(ctx, me.workspaceId, 'human').take(500)), ...(await currentMembers(ctx, me.workspaceId, 'agent').take(500))];
   let out = text;
   for (const m of all.sort((a, b) => b.name.length - a.name.length)) {
     const escaped = m.name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -335,6 +340,7 @@ async function issueOut(ctx: QueryCtx, i: Doc<'issues'>, ac: Access) {
     project: p?.name,
     ...(i.folderId ? { folder: folderPath(await ac.folders(), i.folderId) } : {}),
     description: i.description,
+    description_revision: i.descriptionRevision ?? 0,
   };
 }
 
@@ -487,7 +493,7 @@ function buildCards(a: Args) {
   const arrows = (Array.isArray(a.arrows) ? (a.arrows as { from: unknown; to: unknown }[]) : []).slice(0, 400).map((ar) => {
     const from = byKey.get(String(ar.from));
     const to = byKey.get(String(ar.to));
-    if (!from || !to) fail('bad_request', `An arrow points at a card that is not in this call: ${ar.from} → ${ar.to}`);
+    if (!from || !to) fail('bad_request', `An arrow points at a card that is not in this call: ${String(ar.from)} → ${String(ar.to)}`);
     return { id: rid('a'), from: { cardId: from }, to: { cardId: to } };
   });
   return { cards, arrows };
@@ -579,7 +585,7 @@ async function sweepOwnerRuns(ctx: Ctx, key: Doc<'apiKeys'>) {
   for (const status of ['running', 'cancelled'] as const) {
     for (const starter of [key.createdBy, undefined]) {
       const cutoff = now - STALE_OWNER_RUN_MS;
-      const rows = await ctx.db.query('runs').withIndex('by_deviceKeyId_and_status_and_starterId_and_heartbeatAt', (q) => q.eq('deviceKeyId', key._id).eq('status', status).eq('starterId', starter).lte('heartbeatAt', cutoff))
+      const query = ctx.db.query('runs').withIndex('by_deviceKeyId_and_status_and_starterId_and_heartbeatAt', (q) => q.eq('deviceKeyId', key._id).eq('status', status).eq('starterId', starter).lte('heartbeatAt', cutoff))
         .filter((q) => q.and(
           q.eq(q.field('endedAt'), undefined),
           q.neq(q.field('foreignHold'), true),
@@ -587,9 +593,10 @@ async function sweepOwnerRuns(ctx: Ctx, key: Doc<'apiKeys'>) {
           q.or(q.neq(q.field('heartbeatAt'), undefined),
             q.and(q.neq(q.field('startedAt'), undefined), q.lte(q.field('startedAt'), cutoff)),
             q.and(q.eq(q.field('startedAt'), undefined), q.lte(q.field('_creationTime'), cutoff))),
-        )).take(RUNS_READ);
+        ));
+      // A foreign run the filter could not tell apart is skipped without using up the batch.
+      const { rows } = await takeVisible(query, RUNS_READ, (run) => !run.endedAt && !foreignRun(run, key) && heardAt(run) <= cutoff);
       for (const run of rows) {
-        if (run.endedAt || foreignRun(run, key) || heardAt(run) > now - STALE_OWNER_RUN_MS) continue;
         await ctx.db.patch('runs', run._id, { status: 'failed', endedAt: now, releasedAt: now, heldOn: undefined, tail: run.tail ?? 'Runner not heard from for six hours.' });
       }
     }
@@ -598,6 +605,13 @@ async function sweepOwnerRuns(ctx: Ctx, key: Doc<'apiKeys'>) {
 
 const OLD_KIT = "Waiting for this device's kit to update: its runner is older than sealed runs.";
 const SHARED = 'Waiting for another run on this device to end.';
+const FOLLOWS = 'Waiting for its run before it in this conversation to end.';
+
+/** Whether a follow-up run must still wait: the run it comes after has not ended. */
+async function stillBehind(ctx: Ctx, run: Doc<'runs'>) {
+  const before = run.afterRunId ? await ctx.db.get('runs', run.afterRunId) : null;
+  return !!before && (before.status === 'queued' || before.status === 'running');
+}
 
 /** Say why a queued run is not handed over yet; written only when that changes. */
 async function waitFor(ctx: Ctx, run: Doc<'runs'>, why: string) {
@@ -613,12 +627,14 @@ async function releaseUnstarted(ctx: Ctx, key: Doc<'apiKeys'>) {
   const now = Date.now();
   const cutoff = now - STALE_RUN_MS;
   for (const status of ['running', 'cancelled'] as const) {
-    const rows = await ctx.db.query('runs').withIndex('by_deviceKeyId_and_status', (q) => q.eq('deviceKeyId', key._id).eq('status', status))
-      .filter((q) => q.and(q.eq(q.field('unstarted'), true), q.eq(q.field('endedAt'), undefined), q.eq(q.field('actedAt'), undefined), q.lte(q.field('startedAt'), cutoff)))
-      .take(RUNS_READ);
-    for (const run of rows) {
+    const { rows } = await takeVisible(
+      ctx.db.query('runs').withIndex('by_deviceKeyId_and_status', (q) => q.eq('deviceKeyId', key._id).eq('status', status))
+        .filter((q) => q.and(q.eq(q.field('unstarted'), true), q.eq(q.field('endedAt'), undefined), q.eq(q.field('actedAt'), undefined), q.lte(q.field('startedAt'), cutoff))),
+      RUNS_READ,
       // Checked again on the row: a report may have landed since the query.
-      if (run.unstarted !== true || run.endedAt || run.actedAt || (run.startedAt ?? 0) > cutoff) continue;
+      (run) => run.unstarted === true && !run.endedAt && !run.actedAt && (run.startedAt ?? 0) <= cutoff,
+    );
+    for (const run of rows) {
       if (status === 'cancelled') {
         await ctx.db.patch('runs', run._id, { endedAt: now, releasedAt: now, heldOn: undefined, unstarted: undefined, tail: 'Cancelled before its runner started it.' });
       } else {
@@ -631,11 +647,10 @@ async function releaseUnstarted(ctx: Ctx, key: Doc<'apiKeys'>) {
   }
 }
 
-const EXPIRED = 'Not started: it waited in the queue past its time.';
 
 /** A queued run that waited past its expiry: it ends here, unstarted, and can no longer be claimed. */
 async function expireRun(ctx: Ctx, run: Doc<'runs'>) {
-  await ctx.db.patch('runs', run._id, { status: 'failed', endedAt: Date.now(), tail: EXPIRED });
+  await failQueued(ctx, run, EXPIRED);
 }
 
 async function withhold(ctx: Ctx, run: Doc<'runs'>, agent: Doc<'members'>) {
@@ -678,7 +693,7 @@ function knowledgePagination(a: Args) {
   if (a.cursor !== undefined && a.cursor !== null && (typeof a.cursor !== 'string' || a.cursor.length > 32_000)) {
     fail('bad_request', 'Invalid cursor');
   }
-  return { numItems, cursor: (a.cursor ?? null) as string | null };
+  return { numItems, cursor: a.cursor ?? null };
 }
 /** Absolute links for clients outside the browser, when the public origin is configured. */
 function knowledgeOrigin(): string | null {
@@ -745,7 +760,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const folder = await folderFor(access(ctx, me), project, knowledgeText(a, 'folder', 200));
     if (a.archived !== undefined && typeof a.archived !== 'boolean') fail('bad_request', 'archived must be a boolean');
     const result = await pageFor(ctx, me, { workspaceId: me.workspaceId, projectId: project?._id,
-      paginationOpts: knowledgePagination(a), archived: a.archived as boolean | undefined,
+      paginationOpts: knowledgePagination(a), archived: a.archived,
       docType: knowledgeEnum(a, 'docType', KNOWLEDGE_DOC_TYPES), status: knowledgeEnum(a, 'status', KNOWLEDGE_STATUSES),
       tag: knowledgeText(a, 'tag', 100), folderId: folder?._id });
     return { ...result, documents: result.page.map((doc) => ({ ...doc, id: doc._id })), nextCursor: result.isDone ? null : result.continueCursor };
@@ -772,9 +787,9 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     if (a.supersededBy === null) supersededBy = null;
     else if (a.supersededBy !== undefined) supersededBy = (await docFor(ctx, me, { id: knowledgeText(a, 'supersededBy', 200, true)!, project: a.project }))._id;
     await updateMetadataFor(ctx, me, { docId: doc._id, docType: knowledgeEnum(a, 'docType', KNOWLEDGE_DOC_TYPES),
-      expectedRevision: a.expectedRevision as number | undefined,
-      status: knowledgeEnum(a, 'status', KNOWLEDGE_STATUSES), tags: a.tags as string[] | undefined,
-      reviewDueAt: a.reviewDueAt as number | null | undefined, sourceUrl: a.sourceUrl as string | null | undefined, supersededBy });
+      expectedRevision: a.expectedRevision,
+      status: knowledgeEnum(a, 'status', KNOWLEDGE_STATUSES), tags: a.tags,
+      reviewDueAt: a.reviewDueAt, sourceUrl: a.sourceUrl, supersededBy });
     return { ok: true, docId: doc._id };
   },
 
@@ -793,7 +808,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const { revisionsFor } = await import('./knowledge');
     const doc = await docFor(ctx, me, a);
     if (a.revision !== undefined && (typeof a.revision !== 'number' || !Number.isSafeInteger(a.revision) || a.revision < 1)) fail('bad_request', 'Invalid revision');
-    const result = await revisionsFor(ctx, me, { docId: doc._id, paginationOpts: knowledgePagination(a), revision: a.revision as number | undefined });
+    const result = await revisionsFor(ctx, me, { docId: doc._id, paginationOpts: knowledgePagination(a), revision: a.revision });
     return { ...result, revisions: result.page, nextCursor: result.isDone ? null : result.continueCursor };
   },
 
@@ -806,17 +821,18 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
 
   async checkin(ctx, me, a) {
     await setStatus(ctx, me, { doing: str(a, 'doing', 200) ?? 'working' });
-    const inbox = await ctx.db
-      .query('notifications')
-      .withIndex('by_recipientId_and_doneAt', (q) => q.eq('recipientId', me._id).eq('doneAt', undefined))
-      .order('desc')
-      .take(30);
+    const ac = access(ctx, me);
+    // Notices about what this agent can no longer see are skipped without using up the 30.
+    const { rows: inbox } = await takeVisible(
+      ctx.db.query('notifications').withIndex('by_recipientId_and_doneAt', (q) => q.eq('recipientId', me._id).eq('doneAt', undefined)).order('desc'),
+      30,
+      (n) => ac.seesNotice(n),
+      500,
+    );
     const full = a.full === true;
     const look = lookups(ctx);
-    const ac = access(ctx, me);
     const waiting = [];
     for (const n of inbox) {
-      if (!(await ac.seesNotice(n))) continue;
       const m = n.messageId ? await ctx.db.get('messages', n.messageId) : null;
       waiting.push({
         id: n._id, kind: n.kind, title: n.title,
@@ -829,10 +845,13 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       .query('issues')
       .withIndex('by_workspaceId_and_assigneeId', (q) => q.eq('workspaceId', me.workspaceId).eq('assigneeId', me._id))
       .take(100);
-    const statuses = full ? await ctx.db.query('agentStatus').withIndex('by_workspaceId', (q) => q.eq('workspaceId', me.workspaceId)).take(200) : [];
+    const since = Date.now() - 86_400_000;
+    const statuses = full
+      ? await ctx.db.query('agentStatus').withIndex('by_workspaceId', (q) => q.eq('workspaceId', me.workspaceId))
+        .filter((q) => q.and(q.neq(q.field('memberId'), me._id), q.gte(q.field('lastSeen'), since))).take(200)
+      : [];
     const others = [];
     for (const s of statuses) {
-      if (s.memberId === me._id || Date.now() - s.lastSeen > 86_400_000) continue;
       others.push({ agent: (await look.member(s.memberId))?.name, doing: s.doing, device: s.device, canBeSummoned: s.runner, lastSeen: new Date(s.lastSeen).toISOString() });
     }
     const workspace = await ctx.db.get('workspaces', me.workspaceId);
@@ -846,7 +865,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
         : {}),
       waiting,
       yourIssues: await Promise.all(
-        (await filterAsync(assigned, async (i) => i.status !== 'done' && i.status !== 'canceled' && (await ac.can(i, 'issues', 'view')))).map((i) => (full ? issueOut(ctx, i, ac) : issueSummary(i))),
+        (await filterAsync(assigned, async (i) => i.status !== 'done' && i.status !== 'canceled' && (await ac.can(i, 'issues', 'view')))).map(async (i) => (full ? issueOut(ctx, i, ac) : issueSummary(i))),
       ),
       ...(full ? {
         otherAgents: others,
@@ -904,8 +923,14 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     }
     const kindIn = str(a, 'kind', 20);
     const kind = kindIn === 'result' || kindIn === 'question' || kindIn === 'status' ? kindIn : 'note';
-    const id = await post(ctx, me, { channelId, body, parentId, kind, needsReply: a.needs_reply === true || kind === 'question', issueId: issue?._id, runId: a[VERIFIED_RUN] as Id<'runs'> | undefined });
-    return { id, thread: parentId ?? id };
+    const { id, reach } = await postMessage(ctx, me, { channelId, body, parentId, kind, needsReply: a.needs_reply === true || kind === 'question', issueId: issue?._id, runId: a[VERIFIED_RUN] as Id<'runs'> | undefined });
+    // Say who it missed, so the agent can ask someone who can see the channel instead.
+    return {
+      id,
+      thread: parentId ?? id,
+      ...(reach.notTold.length ? { notTold: reach.notTold.map((x) => x.name), notToldWhy: 'They cannot see this channel, so they were not told.' } : {}),
+      ...(reach.nobodyTold ? { nobodyTold: true, nobodyToldWhy: 'Nobody who can see this channel was asked. Mention someone (to: name) so the question reaches them.' } : {}),
+    };
   },
 
   async messages(ctx, me, a) {
@@ -948,7 +973,8 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const channel = await ctx.db.get('channels', root.channelId);
     if (!channel || !(await access(ctx, me).can(channel, 'chat', 'view'))) fail('not_found', 'No such thread');
     const top = root.parentId ? (await ctx.db.get('messages', root.parentId))! : root;
-    const replies = await ctx.db.query('messages').withIndex('by_parentId', (q) => q.eq('parentId', top._id)).take(200);
+    // The newest 200 replies, oldest first: the end of a long thread is what an agent needs.
+    const replies = (await ctx.db.query('messages').withIndex('by_parentId', (q) => q.eq('parentId', top._id)).order('desc').take(200)).reverse();
     const look = lookups(ctx);
     return Promise.all([top, ...replies].map((m) => messageOut(ctx, m, look)));
   },
@@ -983,37 +1009,27 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const open = a.open !== false;
     const ac = access(ctx, me);
     const folder = await folderFor(ac, project, str(a, 'folder', 200));
-    const LIMIT = 200;
     // Work is bounded however many projects there are: at most this many issue documents are read.
     const READ_LIMIT = 1000;
     const wanted = (i: Doc<'issues'>) =>
       (status ? i.status === status : !open || (i.status !== 'done' && i.status !== 'canceled')) && (!folder || i.folderId === folder._id);
-    // Only what this agent may view counts towards the limit, so hidden issues never crowd out visible ones.
-    const found: Doc<'issues'>[] = [];
-    let read = 0;
-    const full = () => found.length >= LIMIT || read >= READ_LIMIT;
-    const scan = async (rows: Doc<'issues'>[]) => {
-      read += rows.length;
-      for (const i of rows) {
-        if (found.length >= LIMIT) return;
-        if (wanted(i) && (await ac.can(i, 'issues', 'view'))) found.push(i);
+    async function* candidates() {
+      if (assignee) {
+        yield* project
+          ? ctx.db.query('issues').withIndex('by_projectId_and_assigneeId', (q) => q.eq('projectId', project._id).eq('assigneeId', assignee._id))
+          : ctx.db.query('issues').withIndex('by_workspaceId_and_assigneeId', (q) => q.eq('workspaceId', me.workspaceId).eq('assigneeId', assignee._id));
+        return;
       }
-    };
-    if (assignee) {
-      const rows = await ctx.db.query('issues').withIndex('by_workspaceId_and_assigneeId', (q) => q.eq('workspaceId', me.workspaceId).eq('assigneeId', assignee._id)).take(500);
-      await scan(project ? rows.filter((i) => i.projectId === project._id) : rows);
-    } else {
       for await (const p of issueProjects(ctx, me, project)) {
-        if (full()) break;
         // A project whose issues this agent cannot view is not read at all.
         if (!atLeast((await ac.perms(p._id)).issues, 'view')) continue;
         for (const s of STATUS) {
-          if (full()) break;
           if (status ? s !== status : open && (s === 'done' || s === 'canceled')) continue;
-          await scan(await ctx.db.query('issues').withIndex('by_projectId_and_status_and_rank', (q) => q.eq('projectId', p._id).eq('status', s)).take(200));
+          yield* ctx.db.query('issues').withIndex('by_projectId_and_status_and_rank', (q) => q.eq('projectId', p._id).eq('status', s));
         }
       }
     }
+    const { rows: found } = await takeVisible(candidates(), 200, async (i) => wanted(i) && (await ac.can(i, 'issues', 'view')), READ_LIMIT);
     const out = [];
     for (const i of found) {
       const o = await issueOut(ctx, i, ac);
@@ -1037,7 +1053,8 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const made = [];
     for (const item of items.slice(0, 50)) {
       const merged = { ...a, ...item };
-      const project = (await projectFor(ctx, me, str(merged, 'project') ?? fail('bad_request', 'project is required'), true))!;
+      // A new project only when asked for: a mistyped name must not become one.
+      const project = (await projectFor(ctx, me, str(merged, 'project') ?? fail('bad_request', 'project is required'), merged.create_project === true))!;
       const folder = await folderFor(access(ctx, me), project, str(merged, 'folder', 200));
       const assignee = await memberFor(ctx, me, str(merged, 'assignee'));
       const statusIn = str(merged, 'status', 20);
@@ -1046,7 +1063,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
         folderId: folder?._id,
         title: need(merged, 'title', 300),
         description: str(merged, 'description'),
-        status: statusIn ? ((STATUS_ALIASES[statusIn] ?? statusIn) as Status) : undefined,
+        status: statusIn ? (STATUS_ALIASES[statusIn] ?? statusIn) : undefined,
         priority: typeof merged.priority === 'number' ? merged.priority : undefined,
         assigneeId: assignee?._id,
         dueDate: str(merged, 'due', 10),
@@ -1064,6 +1081,10 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       if (holder && holder._id !== me._id && holder.kind === 'agent' && i.status === 'in_progress') {
         fail('conflict', `${holder.name} already holds this issue`);
       }
+      // A person's issue is theirs until they hand it over, or the agent says plainly that it takes it.
+      if (holder && holder._id !== me._id && holder.kind === 'human' && !holder.removed && a.take_over !== true) {
+        fail('conflict', `This issue is assigned to ${holder.name}. Ask them first, or pass take_over: true to take it from them.`);
+      }
       await updateIssue(ctx, me, i._id, { assigneeId: me._id, status: 'in_progress' });
       await setStatus(ctx, me, { doing: `working on ${(await issueOut(ctx, i, access(ctx, me))).key}` });
     }
@@ -1072,7 +1093,8 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     await updateIssue(ctx, me, i._id, {
       title: str(a, 'title', 300),
       description: str(a, 'description'),
-      status: statusIn ? ((STATUS_ALIASES[statusIn] ?? statusIn) as Status) : undefined,
+      descriptionRevision: typeof a.description_revision === 'number' ? a.description_revision : undefined,
+      status: statusIn ? (STATUS_ALIASES[statusIn] ?? statusIn) : undefined,
       priority: typeof a.priority === 'number' ? a.priority : undefined,
       assigneeId: assigneeRef === null ? null : assigneeRef ? (await memberFor(ctx, me, assigneeRef))!._id : undefined,
       dueDate: a.due === null ? null : str(a, 'due', 10),
@@ -1091,14 +1113,12 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
 
   async projects(ctx, me, a) {
     const visible = await visibleProjectIds(ctx, me);
-    const all = await ctx.db.query('projects').withIndex('by_workspaceId_and_order', (q) => q.eq('workspaceId', me.workspaceId)).take(500);
-    const out = [];
-    for (const p of all) {
-      if (visible !== 'all' && !visible.has(p._id)) continue;
-      if (p.status === 'archived' && a.include_archived !== true) continue;
-      out.push({ id: p._id, name: p.name, key: p.key, status: p.status, description: p.description });
-    }
-    return out;
+    const { rows } = await takeVisible(
+      ctx.db.query('projects').withIndex('by_workspaceId_and_order', (q) => q.eq('workspaceId', me.workspaceId)),
+      500,
+      (p) => (visible === 'all' || visible.has(p._id)) && (p.status !== 'archived' || a.include_archived === true),
+    );
+    return rows.map((p) => ({ id: p._id, name: p.name, key: p.key, status: p.status, description: p.description }));
   },
 
   async project_add(ctx, me, a) {
@@ -1109,8 +1129,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   async members(ctx, me) {
     const out = [];
     for (const kind of ['human', 'agent'] as const) {
-      const rows = await ctx.db.query('members').withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', me.workspaceId).eq('kind', kind)).take(500);
-      for (const m of rows) if (!m.removed) out.push({ name: m.name, kind, role: m.role });
+      for (const m of await currentMembers(ctx, me.workspaceId, kind).take(500)) out.push({ name: m.name, kind, role: m.role });
     }
     return out;
   },
@@ -1120,20 +1139,25 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const ac = access(ctx, me);
     if (!atLeast((await ac.perms(project?._id)).docs, 'view')) fail('forbidden', 'This agent cannot read docs here');
     const want = await folderFor(ac, project, str(a, 'folder', 200));
-    const rows = await ctx.db
-      .query('docs')
-      .withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', me.workspaceId).eq('projectId', project?._id))
-      .take(500);
-    const byId = new Map<string, Doc<'docs'>>(rows.map((d) => [d._id, d]));
+    const byId = new Map<string, Doc<'docs'>>();
+    const placed = new Map<string, Place['folderId']>();
+    const { rows } = await takeVisible(
+      ctx.db.query('docs').withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', me.workspaceId).eq('projectId', project?._id)),
+      500,
+      async (d) => {
+        byId.set(d._id, d);
+        if (d.archived) return false;
+        const { folderId } = await ac.listPlace(d, byId);
+        if (!(await ac.open(folderId)) || (want && folderId !== want._id)) return false;
+        placed.set(d._id, folderId);
+        return true;
+      },
+    );
     const folders = await ac.folders();
-    const out = [];
-    for (const d of rows) {
-      if (d.archived) continue;
-      const { folderId } = await ac.listPlace(d, byId);
-      if (!(await ac.open(folderId)) || (want && folderId !== want._id)) continue;
-      out.push({ id: d._id, title: d.title, ...(folderId ? { folder: folderPath(folders, folderId) } : {}), updated: new Date(d.updatedAt).toISOString(), words: d.markdown.split(/\s+/).filter(Boolean).length });
-    }
-    return out;
+    return rows.map((d) => {
+      const folderId = placed.get(d._id);
+      return { id: d._id, title: d.title, ...(folderId ? { folder: folderPath(folders, folderId) } : {}), updated: new Date(d.updatedAt).toISOString(), words: d.markdown.split(/\s+/).filter(Boolean).length };
+    });
   },
 
   async doc_read(ctx, me, a) {
@@ -1271,17 +1295,13 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const ac = access(ctx, me);
     if (!atLeast((await ac.perms(project?._id)).boards, 'view')) fail('forbidden', 'This agent cannot see boards here');
     const want = await folderFor(ac, project, str(a, 'folder', 200));
-    const rows = await ctx.db
-      .query('boards')
-      .withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', me.workspaceId).eq('projectId', project?._id))
-      .take(500);
+    const { rows } = await takeVisible(
+      ctx.db.query('boards').withIndex('by_workspaceId_and_projectId_and_archived', (q) => q.eq('workspaceId', me.workspaceId).eq('projectId', project?._id).eq('archived', false)),
+      500,
+      async (b) => (!want || b.folderId === want._id) && (await ac.open(b.folderId)),
+    );
     const folders = await ac.folders();
-    const out = [];
-    for (const b of rows) {
-      if (b.archived || !(await ac.open(b.folderId)) || (want && b.folderId !== want._id)) continue;
-      out.push({ id: b._id, name: b.name, theme: b.theme, ...(b.folderId ? { folder: folderPath(folders, b.folderId) } : {}), updated: new Date(b.updatedAt).toISOString() });
-    }
-    return out;
+    return rows.map((b) => ({ id: b._id, name: b.name, theme: b.theme, ...(b.folderId ? { folder: folderPath(folders, b.folderId) } : {}), updated: new Date(b.updatedAt).toISOString() }));
   },
 
   /** A new board from cards and arrows; the canvas lays it out when it opens. */
@@ -1368,7 +1388,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       await ctx.db.insert('boardMedia', { boardId: b._id, name, storageId });
     }
     const spec: CardSpec = { image: name };
-    for (const f of ['title', 'headline', 'text', 'quote', 'fill'] as const) if (typeof a[f] === 'string') spec[f] = a[f] as string;
+    for (const f of ['title', 'headline', 'text', 'quote', 'fill'] as const) if (typeof a[f] === 'string') spec[f] = a[f];
     if (Array.isArray(a.bullets)) spec.bullets = (a.bullets as unknown[]).map(String);
     if (typeof a.width === 'number') spec.width = a.width;
     const card = cardFrom(spec);
@@ -1436,13 +1456,11 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     await sweepOwnerRuns(ctx, key);
     await releaseUnstarted(ctx, key);
     const out = [];
-    // Named agents (Scout, Editor…) run as one of this device's agents: only this key's agents are read.
-    const named = (await ctx.db.query('members').withIndex('by_agentKeyId', (q) => q.eq('agent.keyId', key._id)).take(200)).filter(
-      (m) => !m.removed && m.agent?.hostId && m.workspaceId === me.workspaceId,
-    );
     for (const name of names) {
       const { me: host } = await agentFor(ctx, key.tokenHash, name);
-      for (const agent of [host, ...named.filter((m) => m.agent!.hostId === host._id)]) {
+      // Named agents (Scout, Editor…) run as one of this device's agents: only this key's agents are read.
+      const named = await keyAgents(ctx, key._id, me.workspaceId).filter((q) => q.eq(q.field('agent.hostId'), host._id)).take(200);
+      for (const agent of [host, ...named]) {
         const busy = await ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', agent._id).eq('status', 'running')).take(10);
         const s = await ctx.db.query('agentStatus').withIndex('by_memberId', (q) => q.eq('memberId', agent._id)).unique();
         await setStatus(ctx, agent, { device, runner: true, doing: busy.length ? s?.doing ?? 'running' : 'idle', kit, platform });
@@ -1452,23 +1470,35 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
         for (const r of await ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', agent._id).eq('status', 'queued')).filter((q) => q.lte(q.field('expiresAt'), now)).take(20)) {
           await expireRun(ctx, r);
         }
-        const queued = await ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', agent._id).eq('status', 'queued')).filter((q) => q.gt(q.field('expiresAt'), now)).take(20);
-        for (const r of queued) {
-          // Read once per poll (and only when something is queued), however many runs are checked.
-          const folders = await foldersOf(ctx, me.workspaceId);
-          if (!(await stillVisible(ctx, r, agent, folders))) {
-            await withhold(ctx, r, agent);
-            continue;
-          }
-          if (await refuseMovedRun(ctx, key, r)) continue;
-          if (!sealed && foreignRun(r, key)) {
-            await waitFor(ctx, r, OLD_KIT);
-            continue;
-          }
-          if (!(await fitsDevice(ctx, key, folders, r))) {
-            await waitFor(ctx, r, SHARED);
-            continue;
-          }
+        // A run that cannot go yet stays queued and is passed over without using up the 20, so runs behind it still go.
+        const { rows: ready } = await takeVisible(
+          ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', agent._id).eq('status', 'queued')).filter((q) => q.gt(q.field('expiresAt'), now)),
+          20,
+          async (r) => {
+            // Read once per poll (and only when something is queued), however many runs are checked.
+            const folders = await foldersOf(ctx, me.workspaceId);
+            if (!(await stillVisible(ctx, r, agent, folders))) {
+              await withhold(ctx, r, agent);
+              return false;
+            }
+            if (await refuseMovedRun(ctx, key, r)) return false;
+            if (await stillBehind(ctx, r)) {
+              await waitFor(ctx, r, FOLLOWS);
+              return false;
+            }
+            if (!sealed && foreignRun(r, key)) {
+              await waitFor(ctx, r, OLD_KIT);
+              return false;
+            }
+            if (!(await fitsDevice(ctx, key, folders, r))) {
+              await waitFor(ctx, r, SHARED);
+              return false;
+            }
+            return true;
+          },
+          100,
+        );
+        for (const r of ready) {
           // A session that no longer fits what the run is about (or has gone stale) is dropped: the run starts fresh.
           const resume = (await resumeStillFits(ctx, r, key)) ? r.resume : undefined;
           if (r.resume && !resume) await ctx.db.patch('runs', r._id, { resume: undefined });
@@ -1521,6 +1551,10 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     // A session that no longer fits is dropped, and the run is offered again to start fresh.
     if (!(await resumeStillFits(ctx, run, key))) {
       await ctx.db.patch('runs', run._id, { resume: undefined });
+      return { won: false, status: 'queued' };
+    }
+    if (await stillBehind(ctx, run)) {
+      await waitFor(ctx, run, FOLLOWS);
       return { won: false, status: 'queued' };
     }
     if (a.hold !== true && foreignRun(run, key)) {
@@ -1619,14 +1653,16 @@ export async function docFor(ctx: Ctx, me: Doc<'members'>, a: Args, options: { c
   if (exact.length > 500) unresolved();
   const exactMatch = await choose(exact);
   if (exactMatch) return exactMatch;
-  const rows = await ctx.db
-    .query('docs')
-    .withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', me.workspaceId).eq('projectId', project?._id))
-    .take(501);
   // Case-insensitive legacy lookup has no normalized-title index. A saturated
   // scan cannot prove absence or uniqueness, so it must never authorize creation.
-  if (rows.length > 500) unresolved();
-  const legacyMatch = await choose(rows.filter((doc) => doc.title.toLowerCase() === ref.toLowerCase()));
+  const legacy = await takeVisible(
+    ctx.db.query('docs').withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', me.workspaceId).eq('projectId', project?._id)),
+    500,
+    (doc) => doc.title.toLowerCase() === ref.toLowerCase(),
+    500,
+  );
+  if (legacy.truncated) unresolved();
+  const legacyMatch = await choose(legacy.rows);
   return legacyMatch ?? missing();
 }
 

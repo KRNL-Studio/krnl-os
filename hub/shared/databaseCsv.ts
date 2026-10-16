@@ -1,12 +1,16 @@
 import Papa from 'papaparse';
-import { automatic, parseCell, type Property, type Values } from './databases';
+import { automatic, displayValue, parseCell, type CellValue, type Property, type Values } from './databases';
 
 export function readCsv(text: string) {
   const parsed = Papa.parse<string[]>(text, { skipEmptyLines: 'greedy' });
   const errors = parsed.errors.filter((error) => error.code !== 'UndetectableDelimiter');
   if (errors.length)
     throw new Error(`CSV${errors[0].row !== undefined ? ` row ${errors[0].row + 1}` : ''}: ${errors[0].message}`);
-  const [head, ...records] = parsed.data;
+  // Exports escape a cell that starts like a formula with a leading apostrophe ('-5, '+91 …, '=SUM).
+  // Reading takes it off again, so negative numbers and phone numbers come back as they were.
+  const [head, ...records] = parsed.data.map((record) =>
+    record.map((cell) => (/^'[=+\-@\t\r]/.test(cell) ? cell.slice(1) : cell)),
+  );
   if (!head?.length || head.length > 100 || records.length > 50_000)
     throw new Error('Use a header, at most 100 columns and 50,000 rows.');
   const names = new Set<string>();
@@ -50,12 +54,21 @@ export function inferredProperty(name: string, cells: string[], id: string, titl
       : {}),
   };
 }
-export function csvValues(record: string[], mapping: (Property | null)[]): Values {
+export function csvValues(
+  record: string[],
+  mapping: (Property | null)[],
+  members: { id: string; name: string }[] = [],
+): Values {
   const out: Values = {};
   for (const [i, property] of mapping.entries())
     if (property && !automatic(property.type)) {
       if (Object.prototype.hasOwnProperty.call(out, property.id)) throw new Error('Map each property to one column.');
-      out[property.id] = parseCell(record[i] ?? '', property);
+      const value = parseCell(record[i] ?? '', property);
+      // Exports write people by name. A name that matches no member is kept, and the write reports it.
+      out[property.id] =
+        property.type === 'person' && Array.isArray(value)
+          ? value.map((v) => members.find((m) => m.id === v || m.name.toLowerCase() === v.toLowerCase())?.id ?? v)
+          : value;
     }
   return out;
 }
@@ -81,4 +94,13 @@ export function csvOptions(property: Property, cells: string[]): Property {
       })),
     },
   };
+}
+
+/** One exported CSV cell. People are written by name; relations are written by the caller, which has their titles. */
+export function csvCell(value: CellValue | undefined, property: Property, members: { id: string; name: string }[]) {
+  if (['person', 'created_by', 'edited_by'].includes(property.type))
+    return (Array.isArray(value) ? value : typeof value === 'string' ? [value] : [])
+      .map((id) => members.find((m) => m.id === id)?.name ?? id)
+      .join(', ');
+  return displayValue(value, property);
 }

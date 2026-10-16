@@ -48,6 +48,15 @@ export function compileDatabaseView(
   properties = properties.map((p) => ({ ...p, type: resultType(p) }));
   const today = request.today ?? new Date().toISOString().slice(0, 10);
   const p = new Params();
+  let zoneParam: string | undefined;
+  const zone = () => (zoneParam ??= `${p.add(request.timeZone ?? 'UTC')}::text`);
+  // The calendar day a value falls on for the viewer. A date is that day wherever you are, and so is a
+  // datetime without an offset; a datetime with an offset, or a created or edited time, is moved into
+  // the viewer's zone first.
+  const dayOf = (text: string, epoch: boolean) =>
+    epoch
+      ? `to_char(to_timestamp(${text}::double precision / 1000) at time zone ${zone()}, 'YYYY-MM-DD')`
+      : `(case when ${text} ~ '(Z|[+-][0-9]{2}:[0-9]{2})$' then to_char((${text})::timestamptz at time zone ${zone()}, 'YYYY-MM-DD') else left(${text}, 10) end)`;
   let filtered = false;
   let sorting = false;
   const metadataIds = [
@@ -88,11 +97,7 @@ export function compileDatabaseView(
     }
     if (dayFilterOps.includes(leaf.op)) {
       // Days compare as YYYY-MM-DD text, so the bounds are plain strings computed here.
-      const text = `(${e} #>> '{}')`;
-      const day =
-        prop.type === 'date'
-          ? `left(${text}, 10)`
-          : `to_char(to_timestamp(${text}::double precision / 1000) at time zone 'UTC', 'YYYY-MM-DD')`;
+      const day = dayOf(`(${e} #>> '{}')`, prop.type !== 'date');
       const between = (low: string, high: string) =>
         `coalesce(${day} >= ${p.add(low)}::text and ${day} <= ${p.add(high)}::text, false)`;
       const days = Number(leaf.value);
@@ -126,6 +131,10 @@ export function compileDatabaseView(
     };
     if (prop.type === 'date' && ['equals', 'not_equals', 'gt', 'gte', 'lt', 'lte'].includes(leaf.op)) {
       const start = leaf.value && typeof leaf.value === 'object' && !Array.isArray(leaf.value) ? leaf.value.start : leaf.value;
+      // A day compares with the day each value falls on, so 10 October matches 10:00 that day. A filter
+      // with a time compares instants.
+      if (typeof start === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(start))
+        return `${dayOf(`(${e} #>> '{}')`, false)} ${ops[leaf.op]} ${p.add(start)}::text`;
       if (typeof start === 'string')
         return `${instantSql(`(${e} #>> '{}')`)} ${ops[leaf.op]} ${p.add(instantMs(start))}::double precision`;
     }
@@ -171,8 +180,21 @@ export function compileDatabaseView(
     );
   filtered = true;
   sorting = true;
+  // Choice and person sorts order by name, case-insensitively, not by the ids the rows store.
+  const labelled = (id: string, value: string) =>
+    `lower(coalesce(${p.add(JSON.stringify(request.labels?.[id] ?? {}))}::text::jsonb ->> ${value}, ${value}))`;
   const sorts = (request.sorts ?? []).map((s) => {
     const property = properties.find((prop) => prop.id === s.propertyId)!;
+    if (['select', 'status', 'created_by', 'edited_by'].includes(property.type))
+      return { e: `(${labelled(s.propertyId, `(${path(s.propertyId)} #>> '{}')`)}) collate "C"`, direction: s.direction, type: 'text' };
+    if (['person', 'multi_select'].includes(property.type)) {
+      const list = path(s.propertyId);
+      return {
+        e: `(select string_agg(${labelled(s.propertyId, 'item.value')}, ', ' order by item.position) from jsonb_array_elements_text(case when jsonb_typeof(${list}) = 'array' then ${list} else '[]'::jsonb end) with ordinality item(value, position)) collate "C"`,
+        direction: s.direction,
+        type: 'text',
+      };
+    }
     const type = ['number', 'created_time', 'edited_time', 'date'].includes(property.type)
       ? 'double precision'
       : property.type === 'checkbox'
@@ -212,6 +234,7 @@ export function compileDatabaseView(
         filters: request.filters,
         sorts: request.sorts,
         search: request.search,
+        timeZone: request.timeZone,
         dateRange: request.dateRange,
         nested: request.nested,
       }),
@@ -290,7 +313,7 @@ export function compileDatabaseView(
     from filtered where ${after} order by ${sorts.map((s) => `${s.e} ${s.direction} nulls first`).join(', ')} limit ${p.add(limit + 1)}
     ) selected
   )${groupCte} select
-    coalesce((select jsonb_agg(jsonb_build_object('_id', d.id, '_creationTime', d.creation_time) || d.doc || jsonb_build_object('__keys', page.keys) order by ${pageOrder}) from page join ${documents} d on d.tbl = 'databaseRows' and d.id = page.id), '[]'::jsonb) as rows,
+    coalesce((select jsonb_agg(jsonb_build_object('_id', d.id, '_creationTime', d.creation_time) || d.doc || jsonb_build_object('__keys', page.keys${request.nested ? '' : ", 'sortKeys', page.keys"}) order by ${pageOrder}) from page join ${documents} d on d.tbl = 'databaseRows' and d.id = page.id), '[]'::jsonb) as rows,
     (select count(*)::int from filtered) as total,
     ${group ? `(select coalesce(jsonb_agg(jsonb_build_object('value', top.value, 'count', top.n) order by top.n desc, top.value), '[]'::jsonb) from (select value, n from grouped order by n desc, value limit ${groupLimit}) top)` : `'[]'::jsonb`} as groups,
     ${group ? `(select count(*)::int from grouped)` : '0'} as "groupsTotal",

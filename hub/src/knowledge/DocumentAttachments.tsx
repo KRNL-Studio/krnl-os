@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { useConvex, useQuery } from 'convex/react';
+import { useConvex, useMutation, useQuery } from 'convex/react';
 import { Paperclip } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
@@ -8,6 +8,7 @@ import { Button } from '@/components/ui/button';
 import { errorText } from '@/lib/errors';
 import { readableError } from './document';
 import { uploadDocumentAttachment, useDocumentAttachments } from './attachments';
+import { ConfirmDialog } from '@/databases/Confirm';
 
 export function DocumentAttachments({ docId, canEdit }: { docId: Id<'docs'>; canEdit: boolean }) {
   const files = useQuery(api.filesAccess.list, { docId });
@@ -21,6 +22,8 @@ export function DocumentAttachments({ docId, canEdit }: { docId: Id<'docs'>; can
   const [progress, setProgress] = useState(0);
   const [notice, setNotice] = useState('');
   const [filename, setFilename] = useState('');
+  const detach = useMutation(api.filesAccess.detach);
+  const [removing, setRemoving] = useState<{ storageId: Id<'_storage'>; name: string } | null>(null);
   useEffect(() => () => controller.current?.abort(), []);
   useEffect(() => {
     let active = true;
@@ -86,6 +89,15 @@ export function DocumentAttachments({ docId, canEdit }: { docId: Id<'docs'>; can
                 >
                   Open file
                 </Button>
+                {canEdit && (
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    onClick={() => setRemoving({ storageId: file.storageId, name: file.name })}
+                  >
+                    Remove
+                  </Button>
+                )}
               </li>
             ))}
           </ul>
@@ -152,6 +164,19 @@ export function DocumentAttachments({ docId, canEdit }: { docId: Id<'docs'>; can
           </p>
         )}
       </div>
+      <ConfirmDialog
+        open={removing !== null}
+        onOpenChange={(open) => !open && setRemoving(null)}
+        title={`Remove ${removing?.name ?? 'this file'}?`}
+        description="The file is deleted. Older versions of the page that showed it can no longer open it."
+        confirmLabel="Remove file"
+        destructive
+        onConfirm={async () => {
+          if (!removing) return;
+          await detach({ docId, storageId: removing.storageId });
+          toast.success('File removed');
+        }}
+      />
     </section>
   );
 }

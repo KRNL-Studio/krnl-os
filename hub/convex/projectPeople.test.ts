@@ -51,3 +51,14 @@ test('nobody learns who is in a project they cannot see', async () => {
   const stranger = await signIn(t, 'Stranger');
   expect(await stranger.query(api.members.ofProject, { projectId: site })).toEqual([]);
 });
+
+test('a project lists someone who joined after 500 people who cannot reach it', async () => {
+  const { t, owner, ws, vale } = await world();
+  await t.run(async (ctx: any) => {
+    for (let i = 1; i <= 500; i++) await ctx.db.insert('members', { workspaceId: ws, kind: 'human', name: `Elsewhere ${i}`, role: 'guest' });
+  });
+  const code = await owner.mutation(api.rooms.createCode, { workspaceId: ws, projectId: vale, perms: { chat: 'view', issues: 'view', docs: 'view', boards: 'view', agents: 'none' } });
+  const late = await signIn(t, 'Late');
+  await late.mutation(api.rooms.enter, { code: code.display });
+  expect((await owner.query(api.members.ofProject, { projectId: vale })).map((p) => p.name)).toContain('Late');
+});

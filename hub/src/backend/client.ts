@@ -55,7 +55,8 @@ class Entry {
 }
 
 type Pending = { kind: Kind; name: string; args: any; resolve: (r: Result) => void };
-type Call = { kind: Kind; name: string; args: any };
+/** `opId` names one write, so the server can tell a resend from a new change. */
+type Call = { kind: Kind; name: string; args: any; opId?: string };
 
 /** Marks a request that failed in transit, as opposed to an answer from the server. */
 const NETWORK = 'network';
@@ -75,6 +76,9 @@ export class ConvexReactClient {
   private databasePatches: Promise<void> = Promise.resolve();
   private topics = new Map<string, { channel: RealtimeChannel; count: number }>();
   private mutations: Promise<unknown> = Promise.resolve();
+  /** Whether the server's latest answer said it keeps write receipts: only then is a lost write sent
+   *  again, so a rollback to a server without them stops the resends. */
+  private receipts = false;
   private hiddenAt = 0;
   readonly realtime: RealtimeClient | null;
   private readonly base: string;
@@ -168,8 +172,10 @@ export class ConvexReactClient {
         }
       });
     }
-    const send = () => this.post([{ kind, name, args }], false).then(([r]) => r);
-    if (kind === 'action') return send();
+    if (kind === 'action') return this.post([{ kind, name, args }], false).then(([r]) => r);
+    // One id for every attempt at this write: a resend after a lost response returns the first result.
+    const opId = crypto.randomUUID();
+    const send = () => this.post([{ kind, name, args, opId }], false).then(([r]) => r);
     // Mutations go out one request at a time, in the order they were made. The server runs the calls
     // of one request concurrently, so a retried earlier write could otherwise commit after a later one.
     const sent = this.mutations.then(send);
@@ -189,14 +195,16 @@ export class ConvexReactClient {
     batch.forEach((p, i) => p.resolve(results[i] ?? { status: 'error', errorMessage: 'No result', code: NETWORK }));
   }
 
-  /** One request to /api/rpc. Queries only read, so a failed request is sent again. A write is sent
-   *  once: when the connection fails, it may already have run, and sending it again would repeat it.
+  /** One request to /api/rpc. Queries only read, so a failed request is sent again. A mutation is sent
+   *  again with the same id once the server has said it keeps receipts, since the server then returns
+   *  the first result rather than running it twice; otherwise, and for actions, a write is sent once.
    *  A 401 is repeated with a fresh token, since the server rejects an unauthenticated request before
    *  running anything. */
   private async post(calls: Call[], resend: boolean): Promise<Result[]> {
     const body = JSON.stringify({
-      calls: calls.map((c) => ({ kind: c.kind, path: c.name, args: convexToJson((c.args ?? {}) as Value) })),
+      calls: calls.map((c) => ({ kind: c.kind, path: c.name, args: convexToJson((c.args ?? {}) as Value), ...(c.opId ? { opId: c.opId } : {}) })),
     });
+    const identified = calls.every((c) => c.opId);
     const failed = (message: string): Result[] => calls.map(() => ({ status: 'error', errorMessage: message, code: NETWORK }));
     for (let attempt = 0; ; attempt++) {
       try {
@@ -210,11 +218,16 @@ export class ConvexReactClient {
           if (attempt < 1) continue;
           return calls.map(() => ({ status: 'error', errorMessage: 'Unauthenticated', code: 'unauthenticated' }));
         }
+        // Over the per-caller limit: refused before anything ran, with an error for each call.
+        if (res.status === 429) return ((await res.json()) as { results: Result[] }).results;
         if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        return ((await res.json()) as { results: Result[] }).results;
+        const answer = (await res.json()) as { results: Result[]; receipts?: boolean };
+        this.receipts = answer.receipts === true;
+        return answer.results;
       } catch (e) {
-        if (!resend) return failed(UNCERTAIN);
-        if (attempt >= 3) return failed((e as Error).message || 'Network error');
+        const again = resend || (identified && this.receipts);
+        if (!again) return failed(UNCERTAIN);
+        if (attempt >= 3) return failed(resend ? (e as Error).message || 'Network error' : UNCERTAIN);
         await new Promise((r) => setTimeout(r, 300 * 2 ** attempt));
       }
     }
@@ -341,6 +354,19 @@ export class ConvexReactClient {
     }
     const e = this.entries.get(key);
     return e ? { value: e.value, error: e.error, loaded: e.loaded } : { value: undefined, error: null, loaded: false };
+  }
+
+  /** Forget the queries that failed, so they show as loading and are fetched again. An error
+   *  boundary's "Try again" calls this; otherwise the same error would be thrown straight back. */
+  retryFailed() {
+    for (const e of this.entries.values()) {
+      if (!e.error) continue;
+      e.error = null;
+      e.loaded = false;
+      e.stale = true;
+      if (e.watchers > 0 && !e.inflight) void this.fetchEntry(e);
+      this.emit(e);
+    }
   }
 
   /* ------------------------------------------------------------ realtime */

@@ -11,11 +11,14 @@ import postgres from 'postgres';
 import { createHash } from 'node:crypto';
 import { identify } from './auth';
 import { realtimePass } from './realtime';
-import { agentTopicAccess, authorizedDepsOf, configure, newRoot, topicAccess, type TopicAccess, runAction, runDueJobs, runHttp, runMutation, runQuery, writesOf, type Root } from './engine/runtime';
+import { agentTopicAccess, authorizedDepsOf, cleanupWriteReceipts, configure, newRoot, topicAccess, type TopicAccess, runAction, runDueJobs, runHttp, runMutation, runQuery, writesOf, type Root } from './engine/runtime';
 import { cleanupExpiredUploads, fileStorage, handleAttachment, handleUpload, serveFile, sweepFiles } from './files';
 import { blobsFromEnv, type Blobs } from './blobs';
 import { handleMcp, type McpTool } from './mcp';
 import { clientAddress } from './clientAddress';
+import { purgeRpcCalls, rpcCaller, takeRpcCalls } from './rpcLimit';
+import { requestIdOf, withRequestId } from './requestLog';
+import { databaseReachable, engineSchema } from './engine/runtime';
 import { configuredMcpOrigin, mcpResource } from './mcpConfig';
 import { createTools } from '../public/agent/atlas-tools.mjs';
 import { appModules, moduleLoaders } from './modules';
@@ -50,7 +53,9 @@ function boot() {
 const json = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', 'cache-control': 'no-store', ...headers } });
 
-type Call = { kind: 'query' | 'mutation' | 'action'; path: string; args?: unknown };
+/** `opId` is a browser write's id: resent with the same id, it returns the first result (SEC-11). */
+type Call = { kind: 'query' | 'mutation' | 'action'; path: string; args?: unknown; opId?: unknown };
+const OP_ID = /^[A-Za-z0-9_-]{16,64}$/;
 
 async function isPublic(call: Call): Promise<boolean> {
   const [modulePath, name = 'default'] = call.path.split(':');
@@ -75,8 +80,11 @@ async function runCall(root: Root, call: Call) {
   if (!(await isPublic(call))) return { status: 'error', errorMessage: `Could not find public function for '${call.path}'` };
   const args = (call.args === undefined ? {} : jsonToConvex(call.args as never)) as Record<string, any>;
   const path = { component: '', udfPath: call.path };
+  if (call.opId !== undefined && (call.kind !== 'mutation' || typeof call.opId !== 'string' || !OP_ID.test(call.opId))) return { status: 'error', errorMessage: 'Bad call' };
+  // Receipts are kept per caller, so one person's id never returns another's result.
+  const receipt = typeof call.opId === 'string' ? { owner: root.identity?.tokenIdentifier ?? '', opId: call.opId } : undefined;
   try {
-    const value = call.kind === 'query' ? await runQuery(root, path, args) : call.kind === 'mutation' ? await runMutation(root, path, args) : await runAction(root, path, args);
+    const value = call.kind === 'query' ? await runQuery(root, path, args) : call.kind === 'mutation' ? await runMutation(root, path, args, undefined, receipt) : await runAction(root, path, args);
     return { status: 'success', value: convexToJson(value as never), deps: call.kind === 'query' ? ([] as { topic: string; tables: string[] }[]) : undefined, writes: call.kind === 'query' ? undefined : await writesOf(root) };
   } catch (e) {
     return errorBody(e);
@@ -142,6 +150,35 @@ async function knowledgePair(action: 'search' | 'fetch', args: Record<string, un
 }
 
 export async function handle(req: Request, opts: HandlerOptions = {}): Promise<Response> {
+  const id = requestIdOf(req);
+  const res = await withRequestId(id, () => route(req, opts));
+  // A Response from fetch() or Response.redirect() has immutable headers: copy it.
+  try {
+    res.headers.set('x-request-id', id);
+    return res;
+  } catch {
+    const copy = new Response(res.body, res);
+    copy.headers.set('x-request-id', id);
+    return copy;
+  }
+}
+
+/** Health: the function is up and its database answers, within a few seconds. */
+async function health(): Promise<Response> {
+  const started = Date.now();
+  try {
+    await Promise.race([
+      databaseReachable(),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('timed out')), 3000).unref?.()),
+    ]);
+    return json({ ok: true, database: 'ok', ms: Date.now() - started });
+  } catch (err) {
+    console.error('[health] database check failed', err);
+    return json({ ok: false, database: 'unreachable' }, 503);
+  }
+}
+
+async function route(req: Request, opts: HandlerOptions): Promise<Response> {
   const url = new URL(req.url);
   const rewritten = url.searchParams.get('__path');
   const path = (rewritten ? `${rewritten.startsWith('.well-known/') ? '/' : '/api/'}${rewritten}` : url.pathname).replace(/\/+$/, '');
@@ -233,6 +270,12 @@ export async function handle(req: Request, opts: HandlerOptions = {}): Promise<R
       }
       const body = (await req.json().catch(() => null)) as { calls?: Call[] } | null;
       const calls = body && Array.isArray(body.calls) ? body.calls.slice(0, 64) : [];
+      // Refused before anything runs, so the client knows no write in the batch happened.
+      const allowed = await takeRpcCalls(db, engineSchema(), rpcCaller(identity ?? null, client.ip), calls.length || 1);
+      if (!allowed.ok) {
+        const results = calls.map(() => ({ status: 'error', errorMessage: 'Too many requests. Wait a moment and try again.', code: 'rate_limited' }));
+        return json({ results }, 429, { 'retry-after': String(allowed.retryAfter) });
+      }
       const done = await Promise.all(
         calls.map(async (c) => {
           // Each call has its own root: its own reads, writes and background work.
@@ -254,19 +297,22 @@ export async function handle(req: Request, opts: HandlerOptions = {}): Promise<R
       const results = await Promise.all(
         done.map(async ({ root, r }, i) => ('deps' in r && r.deps ? { ...r, deps: await authorizedDepsOf(root, accessFor(calls[i])) } : r)),
       );
-      return json({ results });
+      // `receipts` tells the client it may resend a write with an opId after a lost response.
+      return json({ results, receipts: true });
     }
     if (path === '/api/storage/upload' && req.method === 'POST') return await handleUpload(db, SCHEMA, process.env.ATLAS_TOPIC_SECRET!, req, files);
     if (path.startsWith('/api/storage/') && req.method === 'GET') return await serveFile(db, SCHEMA, decodeURIComponent(path.slice('/api/storage/'.length)), req, process.env.ATLAS_TOPIC_SECRET ?? '', files);
     if (path === '/api/jobs') {
       const want = process.env.CRON_SECRET;
       if (!want || req.headers.get('authorization') !== `Bearer ${want}`) return json({ error: 'forbidden' }, 403);
+      await purgeRpcCalls(db, engineSchema()).catch((error) => console.error('rpc limit purge failed', error));
       // Upload and file housekeeping never holds back the scheduled functions.
       await cleanupExpiredUploads(db, SCHEMA).catch((error) => console.error('upload cleanup failed', error));
+      await cleanupWriteReceipts(db, SCHEMA).catch((error) => console.error('write receipt cleanup failed', error));
       await sweepFiles(db, SCHEMA, files).catch((error) => console.error('file sweep failed', error));
       return json({ ran: await runDueJobs() });
     }
-    if (path === '/api/health') return json({ ok: true });
+    if (path === '/api/health') return await health();
     // A pass to listen on Realtime (server/realtime.ts): for the signed-in person, or for the agent
     // kit's device key. It names the workspaces the caller is a member of now.
     if (path === '/api/realtime-token' && req.method === 'POST') {

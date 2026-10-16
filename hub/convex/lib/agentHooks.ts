@@ -1,7 +1,7 @@
 import type { MutationCtx } from '../_generated/server';
 import type { Doc, Id } from '../_generated/dataModel';
 import { atLeast, foldersOf, lets, permsFor } from './access';
-import { plain } from './mentions';
+import { mentionIds, plain } from './mentions';
 import { summon } from '../runs';
 import { channelWithin } from '../folders';
 import { notify } from './notify';
@@ -21,6 +21,8 @@ export async function onAgentAddressed(
     channel?: Doc<'channels'>;
     rootId?: Id<'messages'>;
     issueId?: Id<'issues'>;
+    /** The comment on the issue that mentioned it, when it was one. */
+    comment?: string;
   },
 ) {
   // An agent mentioning itself never starts a run. Another agent's mention does, as a hand-off,
@@ -38,18 +40,9 @@ export async function onAgentAddressed(
   const status = await ctx.db.query('agentStatus').withIndex('by_memberId', (q) => q.eq('memberId', runsOn)).unique();
   if (!status?.runner) return;
 
-  // One live run per agent per conversation: a second mention adds to the thread, not the queue.
-  const live = await ctx.db
-    .query('runs')
-    .withIndex('by_agentId_and_status', (q) => q.eq('agentId', a.agent._id).eq('status', 'queued'))
-    .take(50);
-  const running = await ctx.db
-    .query('runs')
-    .withIndex('by_agentId_and_status', (q) => q.eq('agentId', a.agent._id).eq('status', 'running'))
-    .take(50);
-  if ([...live, ...running].some((r) => (a.issueId && r.issueId === a.issueId) || (a.rootId && (r.threadId === a.rootId || (r.channelId === a.channel?._id && r.prompt.includes(a.rootId)))))) return;
-
+  // What was said, and the prompt a new run would get.
   let prompt = '';
+  let said = '';
   let fresh = false;
   if (a.messageId) {
     const m = await ctx.db.get('messages', a.messageId);
@@ -61,14 +54,41 @@ export async function onAgentAddressed(
     // "@agent /new …" starts the agent's conversation in this thread afresh (lib/sessions.ts).
     const restart = new RegExp(`(<@${a.agent._id}>)\\s*/new\\b`);
     fresh = restart.test(m?.body ?? '');
-    const body = (m?.body ?? '').replace(restart, '$1');
-    prompt = `${a.by.name} wrote to you in #${a.channel?.name ?? 'chat'} (thread ${a.rootId}):\n\n${plain(body, names)}\n\nReply in that thread with atlas_post {reply_to: "${a.rootId}"}.`;
+    said = plain((m?.body ?? '').replace(restart, '$1'), names);
+    prompt = `${a.by.name} wrote to you in #${a.channel?.name ?? 'chat'} (thread ${a.rootId}):\n\n${said}\n\nReply in that thread with atlas_post {reply_to: "${a.rootId}"}.`;
   } else if (issue) {
     const project = (await ctx.db.get('projects', issue.projectId))!;
-    prompt = `${a.by.name} assigned you ${project.key}-${issue.number}: ${issue.title}\n\n${issue.description ?? ''}`.trim();
+    const key = `${project.key}-${issue.number}`;
+    if (a.comment !== undefined) {
+      const names = new Map<string, string>();
+      for (const raw of mentionIds(a.comment)) {
+        const id = ctx.db.normalizeId('members', raw);
+        const x = id ? await ctx.db.get('members', id) : null;
+        if (x) names.set(raw, x.name);
+      }
+      said = plain(a.comment, names);
+      prompt = `${a.by.name} mentioned you in a comment on ${key}: ${issue.title}\n\n${said}\n\nThe issue says:\n${issue.description ?? '(no description)'}\n\nReply with atlas_issue_comment {id: "${key}"}.`;
+    } else {
+      said = `${key}: ${issue.title}`;
+      prompt = `${a.by.name} assigned you ${key}: ${issue.title}\n\n${issue.description ?? ''}`.trim();
+    }
+  }
+
+  // One run at a time per agent per conversation. A mention while one waits to start joins it; one
+  // while it is running waits for it, as a follow-up run. Either way, whoever mentioned it hears.
+  const same = (r: Doc<'runs'>) => (a.issueId && r.issueId === a.issueId) || (a.rootId && (r.threadId === a.rootId || (r.channelId === a.channel?._id && r.prompt.includes(a.rootId))));
+  const queued = (await ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', a.agent._id).eq('status', 'queued')).take(50)).find(same);
+  const running = (await ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', a.agent._id).eq('status', 'running')).take(50)).find(same);
+  const heard = (runId: Id<'runs'>, preview: string) =>
+    notify(ctx, a.by._id, { workspaceId: a.by.workspaceId, kind: 'run', actorId: a.agent._id, title: `${a.agent.name} has your message`, preview, runId, issueId: a.issueId, channelId: a.channel?._id, messageId: a.messageId });
+  if (queued) {
+    if (said && !queued.prompt.endsWith(said)) await ctx.db.patch('runs', queued._id, { prompt: `${queued.prompt}\n\n${a.by.name} added:\n\n${said}`.slice(0, 40000) });
+    await heard(queued._id, 'It was added to the run waiting to start.');
+    return;
   }
   if (!prompt) return;
-  const result = await summon(ctx, a.by, { agentId: a.agent._id, prompt, projectId, issueId: a.issueId, channelId: a.channel?._id, threadId: a.rootId, fresh });
+  const result = await summon(ctx, a.by, { agentId: a.agent._id, prompt, projectId, issueId: a.issueId, channelId: a.channel?._id, threadId: a.rootId, fresh, afterRunId: running?._id });
+  if (running && typeof result === 'string') await heard(result, 'It is busy here, so it picks this up when its current run ends.');
   if (typeof result !== 'string') {
     // Never wider than the issue it is about (see folders.ts, channelWithin).
     const channelId = a.channel?._id ?? (await channelWithin(ctx, a.by.workspaceId, projectId, [issue?.folderId]));

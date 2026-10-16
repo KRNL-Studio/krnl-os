@@ -14,7 +14,7 @@ import { stableSerialize } from '../../shared/databases';
 import { unified } from 'unified';
 import remarkParse from 'remark-parse';
 import remarkGfm from 'remark-gfm';
-import type { Root, RootContent, PhrasingContent, ListItem, List } from 'mdast';
+import type { RootContent, PhrasingContent, ListItem, List } from 'mdast';
 
 type Styles = { bold?: true; italic?: true; strike?: true; code?: true };
 type Text = { type: 'text'; text: string; styles: Styles };
@@ -65,8 +65,15 @@ function inline(nodes: PhrasingContent[], styles: Styles = {}): Inline[] {
         });
         break;
       }
-      case 'imageReference':
-        out.push({ type: 'text', text: n.alt || definitions.get(n.identifier) || '', styles: { ...styles } });
+      case 'imageReference': {
+        // An image inside text keeps its address as a link: an inline image has no block of its own.
+        const href = definitions.get(n.identifier);
+        if (href === undefined) out.push({ type: 'text', text: n.alt ?? '', styles: { ...styles } });
+        else out.push({ type: 'link', href, content: [{ type: 'text', text: n.alt || href, styles: { ...styles } }] });
+        break;
+      }
+      case 'footnoteReference':
+        out.push({ type: 'text', text: `[^${n.label ?? n.identifier}]`, styles: { ...styles } });
         break;
       case 'text':
         out.push({ type: 'text', text: n.value, styles: { ...styles } });
@@ -96,7 +103,7 @@ function inline(nodes: PhrasingContent[], styles: Styles = {}): Inline[] {
         break;
       }
       case 'image':
-        out.push({ type: 'text', text: n.alt || n.url, styles: { ...styles } });
+        out.push({ type: 'link', href: n.url, content: [{ type: 'text', text: n.alt || n.url, styles: { ...styles } }] });
         break;
       default:
         if ('value' in n && typeof n.value === 'string')
@@ -165,16 +172,31 @@ function block(node: RootContent): Block[] {
         return [value];
       }
       return [{ type: 'codeBlock', props: { language: node.lang ?? 'text' }, content: node.value }];
-    case 'blockquote':
+    case 'blockquote': {
+      // The quote's leading paragraphs are its text, one line each. Lists, code, nested quotes and
+      // anything after them keep their own structure as blocks inside the quote.
+      const lead = node.children.findIndex((c) => c.type !== 'paragraph');
+      const paragraphs = lead < 0 ? node.children : node.children.slice(0, lead);
+      const rest = lead < 0 ? [] : node.children.slice(lead);
       return [
         {
           type: 'quote',
-          content: node.children.flatMap((c, i) => [
+          content: paragraphs.flatMap((c, i) => [
             ...(i ? [{ type: 'text' as const, text: '\n', styles: {} }] : []),
-            ...(c.type === 'paragraph' ? inline(c.children) : [{ type: 'text' as const, text: textOf(c), styles: {} }]),
+            ...(c.type === 'paragraph' ? inline(c.children) : []),
           ]),
+          ...(rest.length ? { children: rest.flatMap(block) } : {}),
         },
       ];
+    }
+    case 'footnoteDefinition': {
+      // A footnote stays where it was written, labelled as it was.
+      const [first, ...rest] = node.children.flatMap(block);
+      const label: Inline = { type: 'text', text: `[^${node.label ?? node.identifier}]: `, styles: {} };
+      if (first?.type === 'paragraph' && Array.isArray(first.content))
+        return [{ ...first, content: [label, ...(first.content)] }, ...rest];
+      return [{ type: 'paragraph', content: [label] }, ...(first ? [first] : []), ...rest];
+    }
     case 'thematicBreak':
       return [{ type: 'divider' }];
     case 'table':
@@ -190,7 +212,7 @@ function block(node: RootContent): Block[] {
                   ? {
                       type: 'tableCell' as const,
                       content: inline(cell.children),
-                      props: { textAlignment: node.align[i]! },
+                      props: { textAlignment: node.align[i] },
                     }
                   : inline(cell.children),
               ),
@@ -205,12 +227,22 @@ function block(node: RootContent): Block[] {
   }
 }
 
+/** YAML front matter at the very start, which Markdown alone would read as a rule and a heading. */
+const FRONT_MATTER = /^---[ \t]*\r?\n((?:[\w-]+:.*|[ \t-].*|[ \t]*)(?:\r?\n(?:[\w-]+:.*|[ \t-].*|[ \t]*))*)\r?\n---[ \t]*(?:\r?\n|$)/;
+
 export function markdownToBlocks(markdown: string): Block[] {
-  const tree = unified().use(remarkParse).use(remarkGfm).parse(markdown) as Root;
+  // Front matter is kept as a YAML code block rather than read as a divider and a heading.
+  const front = FRONT_MATTER.exec(markdown);
+  const header: Block[] =
+    front && /^[\w-]+:/m.test(front[1])
+      ? [{ type: 'codeBlock', props: { language: 'yaml' }, content: front[1] }]
+      : [];
+  if (header.length) markdown = markdown.slice(front![0].length);
+  const tree = unified().use(remarkParse).use(remarkGfm).parse(markdown);
   definitions = new Map();
   try {
     collectDefinitions(tree);
-    const blocks = tree.children.flatMap(block);
+    const blocks = [...header, ...tree.children.flatMap(block)];
     return blocks.length ? blocks : [{ type: 'paragraph', content: [] }];
   } finally {
     definitions = new Map();
@@ -234,9 +266,36 @@ type AnyBlock = {
   children?: AnyBlock[];
 };
 
+/** Web addresses are left as typed: GFM links them as they are, so escapes would become part of them. */
+const BARE_URL = /\b(?:https?:\/\/|www\.)[^\s<>]*[^\s<>.,:;"')\]*_~?!]/g;
+
+/** Named references for the characters `escapeText` escapes. Right after an address a backslash
+ *  would join the link, while GFM ends a link before an entity. */
+const ENTITY: Record<string, string> = {
+  '\\': '&bsol;', '`': '&grave;', '*': '&ast;', _: '&lowbar;', '~': '&tilde;', '[': '&lsqb;', ']': '&rsqb;',
+  '#': '&num;', '!': '&excl;', '<': '&lt;', '>': '&gt;', '|': '&vert;',
+};
+
 function escape(text: string) {
+  let out = '';
+  let at = 0;
+  for (const match of text.matchAll(BARE_URL)) {
+    out += escapeText(text.slice(at, match.index)) + match[0];
+    at = match.index + match[0].length;
+    const next = text[at];
+    if (next && ENTITY[next]) {
+      out += ENTITY[next];
+      at++;
+    }
+  }
+  return out + escapeText(text.slice(at));
+}
+
+function escapeText(text: string) {
   return text
-    .replace(/([\\`*_~[\]#!>|])/g, '\\$1')
+    .replace(/([\\`*_~[\]#!<>|])/g, '\\$1')
+    // An entity typed as text stays text: "&amp;" must not come back as "&".
+    .replace(/&(?=#?\w+;)/g, '\\&')
     .replace(/(^|\n)(\d+)([.)])(?=\s)/g, '$1$2\\$3')
     .replace(/(^|\n)([-+])(?=\s)/g, '$1\\$2')
     .replace(/(^|\n)([=-]{3,})(?=\n|$)/g, '$1\\$2');
@@ -270,7 +329,11 @@ function inlineMd(content: unknown): string {
       return leading + t + trailing;
     })
     .join('')
-    .replace(/\n/g, '  \n');
+    .replace(/\n/g, '  \n')
+    // Markdown drops spaces at the start of a line; as character references they are kept.
+    .replace(/(^| {2}\n)([ \t]+)/g, (_, start: string, space: string) =>
+      start + space.replace(/ /g, '&#32;').replace(/\t/g, '&#9;'),
+    );
 }
 
 const ordinaryInline = (content: unknown): boolean =>
@@ -289,6 +352,9 @@ const ordinaryInline = (content: unknown): boolean =>
         )
       );
     }));
+
+/** A prop as Markdown text: blocks come from clients, so anything but a string or number is dropped. */
+const propText = (value: unknown) => (typeof value === 'string' || typeof value === 'number' ? String(value) : '');
 
 type TableCell = { type?: string; content?: unknown; props?: Record<string, unknown> };
 const ALIGN: Record<string, string> = { left: '---', center: ':---:', right: '---:' };
@@ -315,16 +381,19 @@ function simpleTable(b: AnyBlock): string[] | null {
     for (const [i, raw] of row.cells.entries()) {
       const cell: TableCell = Array.isArray(raw) ? { content: raw } : (raw as TableCell);
       const p = cell.props ?? {};
-      const a = String(p.textAlignment ?? 'left');
+      const a = p.textAlignment ?? 'left';
       if (
         (cell.type !== undefined && cell.type !== 'tableCell') ||
         ![undefined, 1].includes(p.colspan as number) ||
         ![undefined, 1].includes(p.rowspan as number) ||
         ![undefined, 'default'].includes(p.backgroundColor as string) ||
         ![undefined, 'default'].includes(p.textColor as string) ||
+        typeof a !== 'string' ||
         !ALIGN[a] ||
         (align[i] !== undefined && align[i] !== a) ||
         !ordinaryInline(cell.content ?? []) ||
+        // A web address keeps a "|" as typed, which a table would read as a new cell.
+        /(?:https?:\/\/|www\.)[^\s<>]*\|/.test(JSON.stringify(cell.content ?? [])) ||
         JSON.stringify(cell.content ?? []).includes('\\n')
       )
         return null;
@@ -375,6 +444,10 @@ function needsFence(b: AnyBlock): boolean {
   }
   if (b.content !== undefined && !ordinaryInline(b.content)) return true;
   const kids = b.children ?? [];
+  // A quote can hold lists, code and other quotes, as Markdown can. A paragraph right inside it
+  // would read back as part of its text, so that keeps the exact form.
+  if (b.type === 'quote' && kids.length)
+    return kids.some((c) => c.type === 'paragraph' || c.type === 'table' || needsFence(c));
   if (
     kids.length &&
     (!['bulletListItem', 'numberedListItem', 'checkListItem'].includes(b.type) ||
@@ -392,9 +465,9 @@ function blockMd(b: AnyBlock, indent: string, ordinal: number, forceFence = fals
     const p = b.props ?? {};
     const json = JSON.stringify(JSON.parse(stableSerialize(b)), null, 2);
     const fence = '`'.repeat(Math.max(3, ...Array.from(json.matchAll(/`+/g), (m) => m[0].length + 1)));
-    const name = String(p.databaseName || p.databaseId || 'Database').replace(/[\r\n]/g, ' ');
-    const view = String(p.viewName || p.viewId || 'View').replace(/[\r\n]/g, ' ');
-    return `${pad}${fence}atlas-database-view\n${pad}${name} · ${view}\n${pad}${String(p.url ?? '').replace(/[\r\n]/g, '')}\n${json.split('\n').map((line) => pad + line).join('\n')}\n${pad}${fence}`;
+    const name = (propText(p.databaseName) || propText(p.databaseId) || 'Database').replace(/[\r\n]/g, ' ');
+    const view = (propText(p.viewName) || propText(p.viewId) || 'View').replace(/[\r\n]/g, ' ');
+    return `${pad}${fence}atlas-database-view\n${pad}${name} · ${view}\n${pad}${propText(p.url).replace(/[\r\n]/g, '')}\n${json.split('\n').map((line) => pad + line).join('\n')}\n${pad}${fence}`;
   }
   // atlas-block is a lossless JSON fenced extension for rich block kinds,
   // props, children and stable IDs that standard Markdown cannot represent.
@@ -420,13 +493,17 @@ function blockMd(b: AnyBlock, indent: string, ordinal: number, forceFence = fals
       return withKids(`${pad}${ordinal}. ${inlineMd(b.content)}`);
     case 'checkListItem':
       return withKids(`${pad}- [${p.checked ? 'x' : ' '}] ${inlineMd(b.content)}`);
-    case 'quote':
-      return withKids(`${pad}> ${inlineMd(b.content).replace(/\n/g, `\n${pad}> `)}`);
+    case 'quote': {
+      const text = `${pad}> ${inlineMd(b.content).replace(/\n/g, `\n${pad}> `)}`;
+      if (!b.children?.length) return text;
+      const inner = renderBlocks(b.children, '').trimEnd().split('\n');
+      return `${text}\n${pad}>\n${inner.map((line) => (line ? `${pad}> ${line}` : `${pad}>`)).join('\n')}`;
+    }
     case 'codeBlock': {
       const text = Array.isArray(b.content)
         ? (b.content as AnyInline[]).map((c) => c.text ?? '').join('')
-        : String(b.content ?? '');
-      const lang = p.language && p.language !== 'text' ? String(p.language) : '';
+        : propText(b.content);
+      const lang = p.language !== 'text' ? propText(p.language) : '';
       const fence = '`'.repeat(Math.max(3, ...Array.from(text.matchAll(/`+/g), (m) => m[0].length + 1)));
       return withKids(`${pad}${fence}${lang}\n${text}\n${pad}${fence}`);
     }
@@ -436,7 +513,7 @@ function blockMd(b: AnyBlock, indent: string, ordinal: number, forceFence = fals
     case 'video':
     case 'audio':
     case 'file':
-      return p.url ? `${pad}![${String(p.caption ?? p.name ?? '')}](${String(p.url)})` : '';
+      return p.url ? `${pad}![${propText(p.caption ?? p.name)}](${propText(p.url)})` : '';
     case 'table': {
       const rows = ((b.content as { rows?: { cells: unknown[] }[] })?.rows ?? []).map(
         (r) =>

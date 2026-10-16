@@ -20,7 +20,7 @@ const requestArgs = {
   requestedScope: v.optional(v.string()),
 };
 const text = (args: Record<string, unknown>, key: string) =>
-  typeof args[key] === 'string' ? (args[key] as string) : '';
+  typeof args[key] === 'string' ? args[key] : '';
 const object = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === 'object' && !Array.isArray(value);
 // Unauthenticated attempts (registration, and code or refresh exchanges that are not yet validated) are
@@ -325,6 +325,7 @@ export const register = internalMutation({
       return { error: 'invalid_client_metadata' };
     // Display only the client's name and exact callback host; no arbitrary logos/URLs are fetched.
     const rawName = text(args, 'client_name').trim();
+    // eslint-disable-next-line no-control-regex -- control characters are exactly what a client name must not hold
     if (rawName.length > 200 || /[\u0000-\u001f\u007f]/.test(rawName)) return { error: 'invalid_client_metadata' };
     const clientId = newSecret('atlas_client_');
     const name = rawName.slice(0, 120) || 'MCP client';

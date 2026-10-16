@@ -162,3 +162,22 @@ test('an unconfigured database block is an accepted placeholder, while a half-co
     }),
   ).rejects.toThrow('No such view');
 });
+
+test('linked view settings that are not JSON text are refused', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Settings');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Settings' });
+  const databaseId = await owner.mutation(api.databases.create, { workspaceId, name: 'Pipeline' });
+  const viewId = (await owner.query(api.databases.get, { databaseId })).views[0]._id;
+  const docId = await owner.mutation(api.docs.create, { workspaceId, title: 'Notes' });
+  await t.finishAllScheduledFunctions(() => {});
+  const first = await owner.action(internal.docsNode.readDocument, { docId });
+  const write = (config: unknown) =>
+    owner.action(internal.docsNode.writeDocument, {
+      docId,
+      expectedRevision: first.revision,
+      blocks: [{ id: 'linked', type: 'databaseView', props: { databaseId, viewId, config } }],
+    });
+  await expect(write('{not json')).rejects.toThrow('Invalid linked view settings');
+  for (const config of [{ visibleProperties: ['title'] }, 5]) await expect(write(config)).rejects.toThrow('bad_request');
+});

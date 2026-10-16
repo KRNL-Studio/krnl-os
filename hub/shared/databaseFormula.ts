@@ -42,7 +42,7 @@ export const formulaFunctions = [
     'dateBetween(end, start, "days")',
     'Difference in seconds, minutes, hours, days, weeks, months or years; fractional units are retained.',
   ],
-  ['now', 'now()', 'Current UTC date/time. Stored values use the most recent input refresh time.'],
+  ['now', 'now()', 'Current UTC date/time. Filters and sorts use a value refreshed every 15 minutes.'],
 ] as const;
 /**
  * A select or status choice as a formula sees it: `option` is its stored id, `label` its name, and

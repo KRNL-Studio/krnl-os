@@ -1,4 +1,5 @@
 import { defineConfig, type Alias, type ConfigEnv, type UserConfig } from 'vite';
+import fs from 'fs';
 import path from 'path';
 import base from './vite.config';
 
@@ -8,7 +9,8 @@ import base from './vite.config';
 const p = (f: string) => path.resolve(import.meta.dirname, 'preview', f);
 
 export default defineConfig((env) => {
-  const b = (base as (e: ConfigEnv) => UserConfig)(env);
+  // As a build, so .env.local is not loaded: sample data needs no server settings.
+  const b = (base as (e: ConfigEnv) => UserConfig)({ ...env, command: 'build' });
   // The sample-data stand-ins replace the real backend's aliases, so they must come first.
   const mocks: Alias[] = [
     { find: /^convex\/react$/, replacement: p('convex-react.tsx') },
@@ -19,8 +21,13 @@ export default defineConfig((env) => {
     { find: /^@convex-dev\/prosemirror-sync\/blocknote$/, replacement: p('prosemirror-sync.ts') },
   ];
   const rest = ((b.resolve?.alias ?? []) as Alias[]).filter((a) => !mocks.some((m) => String(m.find) === String(a.find)));
+  // Worktrees often link node_modules to the main checkout's: its fonts must still be served.
+  const allow = [import.meta.dirname, fs.realpathSync(path.join(import.meta.dirname, 'node_modules'))];
   return {
     ...b,
+    // No /api here: the sample data stands in for it.
+    plugins: (b.plugins ?? []).filter((p) => !(p && typeof p === 'object' && 'name' in p && p.name === 'atlas-api')),
+    server: { ...b.server, fs: { allow } },
     define: { 'import.meta.env.VITE_ATLAS_API_URL': JSON.stringify('http://localhost:3058') },
     resolve: { ...b.resolve, alias: [...mocks, ...rest] },
   };

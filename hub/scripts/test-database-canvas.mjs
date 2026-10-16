@@ -91,7 +91,7 @@ try {
     });
     expect(chip).toBeTruthy();
     const box = await surface.boundingBox();
-    await page.mouse.click(box.x + 240 + chip.left + chip.width / 2, box.y + row * 44 + 22);
+    await page.mouse.click(box.x + 240 + chip.left + chip.width / 2, box.y + row * 36 + 18);
   };
   await clickChip(1, 'link');
   await expect(page.locator('#location')).toHaveText('/rows/target-0');
@@ -144,7 +144,7 @@ try {
   );
   await expect(page.locator('[role="gridcell"][id$="-source-0-title"]')).toContainText('parent context');
   const box = await surface.boundingBox();
-  await page.mouse.click(box.x + 100, box.y + 22);
+  await page.mouse.click(box.x + 100, box.y + 18);
   await expect(page.locator('[data-cell="0:0"]')).toContainText('parent context');
   await tree.focus();
   await tree.press('ArrowLeft');

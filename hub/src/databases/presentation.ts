@@ -1,5 +1,12 @@
 import { format, formatDistanceToNow, isValid, parseISO } from 'date-fns';
-import { automatic, displayValue, resultType, type CellValue, type Property } from '../../shared/databases';
+import {
+  automatic,
+  displayValue,
+  resultType,
+  type CellValue,
+  type Property,
+  type Values,
+} from '../../shared/databases';
 
 export function presentValue(value: CellValue | undefined, property?: Property): string {
   if (property && ['created_time', 'edited_time'].includes(property.type) && typeof value === 'number')
@@ -72,23 +79,55 @@ export function nextOptionColour(options: { color: string }[] = []) {
   return (OPTION_COLOURS.find((c) => !used.has(c.hex)) ?? OPTION_COLOURS[options.length % OPTION_COLOURS.length]).hex;
 }
 
-/* Record page grouping. Databases have no sections yet, so groups follow the property type. */
+/** A moment in the app's en-GB style, as created and edited times show it: 16 Oct 2026, 20:50. */
+export const formatStamp = (ms: number) => format(new Date(ms), 'd MMM yyyy, HH:mm');
+
+/* Record page. Automatic and formula properties sit in Advanced; everything else is one list. */
 export type RecordGroup = 'dates' | 'people' | 'details' | 'advanced';
-export const recordGroupLabel: Record<RecordGroup, string> = {
-  dates: 'Dates',
-  people: 'People and links',
-  details: 'Details',
-  advanced: 'Advanced',
-};
 export function recordGroup(property: Property): RecordGroup {
   if (automatic(property.type)) return 'advanced';
   if (property.type === 'date') return 'dates';
   if (['person', 'relation', 'files'].includes(property.type)) return 'people';
   return 'details';
 }
-/** Status and select properties sit in the header as pills, so they are left out of the groups. */
-export const isHeaderPill = (property: Property) =>
-  property.type !== 'title' && ['status', 'select', 'multi_select'].includes(property.type);
+
+/** The status shown as a pill under the row's title: the first status property, else none. */
+export const leadProperty = (properties: Property[]) => properties.find((p) => p.type === 'status');
+
+/** Pinned properties lead the row page's property list, filled or not. The flag lives in the property's settings. */
+export const isPinned = (property: Property) =>
+  (property.settings as { pinned?: boolean } | undefined)?.pinned === true;
+export function withPin(properties: Property[], id: string, pinned: boolean): Property[] {
+  return properties.map((p) => {
+    if (p.id !== id) return p;
+    const settings: Record<string, unknown> = { ...p.settings };
+    if (pinned) settings.pinned = true;
+    else delete settings.pinned;
+    return { ...p, settings };
+  });
+}
+
+export type RecordBlock = {
+  pinned: Property[];
+  /** Filled properties that are not pinned, in property order. */
+  filled: Property[];
+  /** Empty ones, folded behind "Show N empty". A property set to always show counts as filled. */
+  empty: Property[];
+  advanced: Property[];
+};
+/** How a row page lays out its properties. The title and the lead status are shown above, so they are left out. */
+export function recordBlock(properties: Property[], values: Values): RecordBlock {
+  const lead = leadProperty(properties);
+  const block: RecordBlock = { pinned: [], filled: [], empty: [], advanced: [] };
+  for (const p of properties) {
+    if (p.type === 'title' || p === lead) continue;
+    if (isPinned(p)) block.pinned.push(p);
+    else if (recordGroup(p) === 'advanced') block.advanced.push(p);
+    else if (!isEmptyValue(values[p.id]) || p.settings?.hideWhenEmpty === false) block.filled.push(p);
+    else block.empty.push(p);
+  }
+  return block;
+}
 
 /** An empty value, for folding fields away. Unchecked checkboxes hold a value, so they stay visible. */
 export function isEmptyValue(value: CellValue | undefined) {
@@ -128,4 +167,11 @@ export function dateFromInput(input: string, withTime: boolean): string | null {
   if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(input) || Number.isNaN(date.getTime()))
     throw new Error('Enter a date and time');
   return date.toISOString();
+}
+
+/** Undo reverts a whole batch, so a change made to many rows at once says how many before it runs. */
+export function undoLabel(change: { batchRows: number; batchMore: boolean }) {
+  if (change.batchRows <= 1 && !change.batchMore) return { button: 'Undo', note: '' };
+  const count = `${change.batchRows.toLocaleString('en-IN')}${change.batchMore ? '+' : ''}`;
+  return { button: `Undo for all ${count} rows`, note: `Made to ${count} rows at once.` };
 }

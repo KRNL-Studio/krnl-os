@@ -67,10 +67,12 @@ export async function prunePresets(ctx: MutationCtx, me: Doc<'members'>, databas
     .query('databaseForms')
     .withIndex('by_databaseId', (q) => q.eq('databaseId', databaseId))
     .take(50);
+  const { liveField } = await import('./databaseForms');
   for (const form of forms) {
     const defaults = validPresets(properties, form.defaults, (v) => v);
-    if (JSON.stringify(defaults) !== JSON.stringify(form.defaults))
-      await ctx.db.patch('databaseForms', form._id, { defaults });
+    const fields = form.fields.filter((f) => liveField(properties, f));
+    if (JSON.stringify(defaults) !== JSON.stringify(form.defaults) || fields.length !== form.fields.length)
+      await ctx.db.patch('databaseForms', form._id, { defaults, fields });
   }
 }
 export async function listTemplatesFor(ctx: Ctx, me: Doc<'members'>, databaseId: Id<'databases'>) {
@@ -131,7 +133,8 @@ export async function copyTemplatePage(
   source: Id<'docs'>,
 ) {
   const pageId = await ensurePageFor(ctx, me, databaseId, rowId);
-  const { commitPreparedDocument } = await import('./prosemirror');
+  const { commitPreparedDocument, settleEdits } = await import('./prosemirror');
+  await settleEdits(ctx, pageId);
   const current = await liveDocument(ctx, pageId);
   const doc = (await ctx.db.get('docs', pageId))!;
   const body = await copyBody(ctx, me, source, pageId);

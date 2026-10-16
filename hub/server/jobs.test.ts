@@ -1,0 +1,74 @@
+// The scheduler's sweep: jobs whose instance died mid-run, the index it reads, and retention.
+import postgres from 'postgres';
+import { afterAll, expect, test } from 'vitest';
+import { setup, signIn } from '../tests/setup';
+import { JOB_LEASE_MS, JOB_RETENTION_MS, runDueJobs } from './engine/runtime';
+
+const sql = postgres(process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres', { max: 2, onnotice: () => {} });
+afterAll(() => sql.end());
+
+async function world() {
+  const t = setup();
+  await signIn(t, 'Rohit');
+  const userId = await t.run(async (ctx) => (await ctx.db.query('users').first())!._id);
+  let n = 0;
+  const job = async (name: string, state: Record<string, unknown>, extra: Record<string, unknown> = {}) => {
+    const id = `job${n++}_${Math.random().toString(36).slice(2)}`;
+    const doc = { name, component: '', args: [{ userId }], scheduledTime: Date.now() - 60_000, state, ...extra };
+    await sql.unsafe(`insert into ${t.schema}.documents (id, tbl, creation_time, doc) values ($1, '_scheduled_functions', $2, $3::text::jsonb)`, [id, Date.now(), JSON.stringify(doc)]);
+    return id;
+  };
+  const stateOf = async (id: string) => (await sql.unsafe(`select doc from ${t.schema}.documents where id = $1`, [id]))[0]?.doc;
+  return { t, job, stateOf };
+}
+
+test('a job whose instance died mid-run is run again, or failed if it is an action, and a live one is left alone', async () => {
+  const { job, stateOf } = await world();
+  const expired = { kind: 'inProgress', leaseUntil: Date.now() - 1000 };
+  const mutation = await job('history:clearBatch', expired);
+  const action = await job('docsNode:prepareDocument', expired);
+  const legacy = await job('history:clearBatch', { kind: 'inProgress' }, { scheduledTime: Date.now() - JOB_LEASE_MS - 60_000 });
+  const live = await job('history:clearBatch', { kind: 'inProgress', leaseUntil: Date.now() + JOB_LEASE_MS });
+  const hopeless = await job('history:clearBatch', expired, { interrupted: 2 });
+
+  await runDueJobs();
+  expect((await stateOf(mutation)).state.kind).toBe('success');
+  expect((await stateOf(legacy)).state.kind).toBe('success');
+  expect((await stateOf(action)).state).toMatchObject({ kind: 'failed', error: expect.stringContaining('Interrupted') });
+  expect((await stateOf(live)).state.kind).toBe('inProgress');
+  // One that keeps killing its instance is not tried forever.
+  expect((await stateOf(hopeless)).state.kind).toBe('failed');
+});
+
+test('a running job renews its lease, and a finished one records when it finished', async () => {
+  const { t, stateOf } = await world();
+  const before = Date.now();
+  await t.run(async (ctx) => {
+    await ctx.scheduler.runAfter(0, (await import('../convex/_generated/api')).internal.history.clearBatch, { userId: (await ctx.db.query('users').first())!._id });
+  });
+  await t.finishInProgressScheduledFunctions();
+  const [row] = await sql.unsafe(`select id from ${t.schema}.documents where tbl = '_scheduled_functions'`);
+  const doc = await stateOf(row.id);
+  expect(doc.state.kind).toBe('success');
+  expect(doc.completedTime).toBeGreaterThanOrEqual(before);
+});
+
+test('the sweep reads due jobs through an index, and purges finished jobs past the retention', async () => {
+  const { t, job, stateOf } = await world();
+  const old = Date.now() - JOB_RETENTION_MS - 60_000;
+  const purged = await job('history:clearBatch', { kind: 'success' }, { completedTime: old });
+  const legacy = await job('history:clearBatch', { kind: 'failed', error: 'x' }, { scheduledTime: old });
+  const recent = await job('history:clearBatch', { kind: 'success' }, { completedTime: Date.now() });
+  const pending = await job('history:clearBatch', { kind: 'pending' }, { scheduledTime: Date.now() + 60 * 60_000 });
+  await runDueJobs();
+  expect(await stateOf(purged)).toBeUndefined();
+  expect(await stateOf(legacy)).toBeUndefined();
+  expect(await stateOf(recent)).toBeDefined();
+  expect(await stateOf(pending)).toBeDefined();
+
+  const plan = await sql.begin(async (tx) => {
+    await tx.unsafe('set local enable_seqscan = off');
+    return tx.unsafe(`explain select id from ${t.schema}.documents where tbl = '_scheduled_functions' and doc->'state'->>'kind' = 'pending' and (doc->>'scheduledTime')::float8 <= ${Date.now()} order by (doc->>'scheduledTime')::float8 limit 20`);
+  });
+  expect(plan.map((r: any) => r['QUERY PLAN']).join('\n')).toContain('scheduled_due');
+});

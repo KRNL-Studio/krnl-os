@@ -28,7 +28,7 @@ const run = (cmd, args) => {
 const ROTATE = process.argv.includes('--rotate');
 run('node', ['scripts/kit-sign.mjs', ...(ROTATE ? ['--rotate'] : [])]);
 if (process.env.ATLAS_DATABASE_URL) run('npx', ['tsx', 'scripts/migrate-db.ts']);
-else console.warn('ATLAS_DATABASE_URL is not set: skipping the database migration (fine if the schema did not change).');
+else console.warn('ATLAS_DATABASE_URL is not set: skipping the database migration. Run `npm run db:migrate` first if this release adds an index or an engine table (server/engine/sql.ts), or writes that need them fail.');
 run('npx', ['vercel', 'deploy', '--prod', '--yes']);
 
 // What every device checks before updating itself: kit.json signed with the pinned key, every file matching.

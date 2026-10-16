@@ -51,7 +51,8 @@ test('a query reports the topics it read; a write announces on them, and only th
   await t.withIdentity(OWNER).mutation(api.messages.send, { channelId: general, body: 'hello' });
   expect(t.notices.find((n) => n.topic === channelTopic)?.tables).toContain('messages');
   expect(t.notices.find((n) => n.topic === wsTopic)?.tables).toContain('messages');
-  expect(t.notices.find((n) => n.topic === topicFor('global', 'g'))?.tables).toContain('messages');
+  // The global topic, open to everyone signed in, hears nothing of a write in a workspace.
+  expect(t.notices.some((n) => n.topic === topicFor('global', 'g'))).toBe(false);
   // Nothing is announced for another workspace.
   expect(t.notices.some((n) => n.topic === topicFor('ws:someone-else', 'wsomeone-else'))).toBe(false);
   // A post in another channel leaves this channel's readers alone.
@@ -60,6 +61,19 @@ test('a query reports the topics it read; a write announces on them, and only th
   await t.withIdentity(OWNER).mutation(api.messages.send, { channelId: other, body: 'elsewhere' });
   expect(t.notices.some((n) => n.topic === channelTopic && n.tables.includes('messages'))).toBe(false);
   expect(t.notices.find((n) => n.topic === topicFor(`id:${other}`, `w${ws}`))?.tables).toContain('messages');
+});
+
+test('a read that finds nothing under a user’s own document listens on that user’s topic, not the global one', async () => {
+  const { t } = await world();
+  const userId = await t.run(async (ctx) => (await ctx.db.query('users').first())!._id);
+  const sessionId = await t.run(async (ctx) =>
+    ctx.db.insert('historySessions', { userId, source: 'claude', sourceId: 's1', title: 'Empty', project: 'atlas', startedAt: 1, endedAt: 1, messageCount: 0 }),
+  );
+  const root = newRoot(OWNER);
+  await runQuery(root, pathOf(api.history.messages), { sessionId, from: 0 });
+  const deps = await depsOf(root);
+  expect(deps.find((d) => d.topic === topicFor('global', 'g'))).toBeUndefined();
+  expect(deps.find((d) => d.topic === topicFor(`u:${userId}`, `u${userId}`))?.tables).toEqual(expect.arrayContaining(['historyItems', 'historyMessages']));
 });
 
 test('topics are handed out only to members of the workspace they belong to', async () => {

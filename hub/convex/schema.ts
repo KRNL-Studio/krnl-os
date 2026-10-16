@@ -130,6 +130,8 @@ export default defineSchema({
     nextSequence: v.number(),
     storedComputed: v.optional(v.array(v.string())),
     computedLeases: v.optional(v.array(v.object({ propertyId: v.string(), expiresAt: v.number() }))),
+    /** When the next refresh of stored formulas that read now() is due. See lib/databaseComputed.ts. */
+    timeRefreshAt: v.optional(v.number()),
     computedRelations: v.optional(v.array(v.string())),
     defaultTemplateId: v.optional(v.id('databaseTemplates')),
     watchers: v.optional(v.array(v.id('members'))),
@@ -334,6 +336,7 @@ export default defineSchema({
     issueId: v.optional(v.id('issues')),
     runId: v.optional(v.id('runs')),
     editedAt: v.optional(v.number()),
+    deletedAt: v.optional(v.number()), // a deleted root kept for its replies (messages.ts, removeMessage)
     replyCount: v.optional(v.number()),
     lastReplyAt: v.optional(v.number()),
     voices: v.optional(v.array(v.id('members'))), // on a thread's root: everyone who has spoken in it (lib/threads.ts)
@@ -353,6 +356,8 @@ export default defineSchema({
     number: v.number(),
     title: v.string(),
     description: v.optional(v.string()), // markdown
+    descriptionRevision: v.optional(v.number()), // counts description edits, so a stale save is refused
+    descriptionBy: v.optional(v.id('members')), // who wrote the current description; the creator when unset
     status: issueStatus,
     priority: v.number(), // 0 none, 1 urgent, 2 high, 3 medium, 4 low
     assigneeId: v.optional(v.id('members')),
@@ -366,11 +371,20 @@ export default defineSchema({
     .index('by_workspaceId', ['workspaceId'])
     .index('by_projectId_and_status_and_rank', ['projectId', 'status', 'rank'])
     .index('by_workspaceId_and_assigneeId', ['workspaceId', 'assigneeId'])
+    .index('by_projectId_and_assigneeId', ['projectId', 'assigneeId'])
     .index('by_projectId_and_number', ['projectId', 'number'])
     .index('by_folderId', ['folderId'])
     .searchIndex('search_title', { searchField: 'title', filterFields: ['workspaceId'] }),
 
   // Comments and history on an issue, oldest first.
+  // Descriptions an issue had before, newest revision last, so an overwrite can be undone.
+  issueDescriptions: defineTable({
+    issueId: v.id('issues'),
+    revision: v.number(),
+    description: v.string(),
+    authorId: v.id('members'),
+  }).index('by_issueId_and_revision', ['issueId', 'revision']),
+
   issueActivity: defineTable({
     issueId: v.id('issues'),
     authorId: v.id('members'),
@@ -391,10 +405,14 @@ export default defineSchema({
     // doc's id. This is its Markdown, refreshed after each snapshot, for search,
     // export and agents.
     markdown: v.string(),
+    // The distinct words past the start the search index covers, for a page longer than that.
+    searchTail: v.optional(v.string()),
     createdBy: v.id('members'),
     updatedBy: v.id('members'),
     updatedAt: v.number(),
     archived: v.boolean(),
+    // The archived page this one was archived with: restoring that page restores this one.
+    archivedWith: v.optional(v.id('docs')),
     docType: v.optional(
       v.union(
         v.literal('note'),
@@ -443,7 +461,17 @@ export default defineSchema({
     .index('by_folderId', ['folderId'])
     .index('by_parentId', ['parentId'])
     .searchIndex('search_markdown', { searchField: 'markdown', filterFields: ['workspaceId'] })
+    .searchIndex('search_tail', { searchField: 'searchTail', filterFields: ['workspaceId'] })
     .searchIndex('search_title', { searchField: 'title', filterFields: ['workspaceId'] }),
+
+  // A person's typing stored as steps but not yet recorded in its page row and history (prosemirror.ts settleEdits).
+  docEdits: defineTable({
+    docId: v.id('docs'),
+    workspaceId: v.id('workspaces'),
+    memberId: v.id('members'),
+    // The live version before this typing began.
+    fromVersion: v.number(),
+  }).index('by_docId', ['docId']),
 
   mcpClients: defineTable({
     clientId: v.string(),
@@ -588,6 +616,7 @@ export default defineSchema({
     workspaceId: v.id('workspaces'),
     agentId: v.id('members'),
     requestedBy: v.id('members'),
+    afterRunId: v.optional(v.id('runs')), // waits for this run to end (a follow-up in the same conversation)
     starterId: v.optional(v.id('members')), // quota starter: the requesting human or requesting agent's device owner
     requesterOwnerId: v.optional(v.id('members')), // requesting agent's device owner, fixed when queued
     accountableStarterIds: v.optional(v.array(v.id('members'))), // all people behind the request, including its device owner and narrowing

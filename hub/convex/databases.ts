@@ -1,5 +1,6 @@
 import { v } from 'convex/values';
-import { mutation, query, type MutationCtx, type QueryCtx } from './_generated/server';
+import { internalMutation, mutation, query, type MutationCtx, type QueryCtx } from './_generated/server';
+import { internal } from './_generated/api';
 import type { Doc, Id } from './_generated/dataModel';
 import { access, assertCanAt, atLeast, fail, memberOf, requireMember, type Level } from './lib/access';
 import { visibleFolder } from './folders';
@@ -37,6 +38,7 @@ import {
 
 import {
   resolveRelations,
+  presetRelations,
   prepareRelations,
   syncRelations,
   clearIncoming,
@@ -56,6 +58,9 @@ import {
   refreshDatabaseComputed,
   syncStoredComputed,
   prepareLocalComputed,
+  readsClock,
+  scheduleTimeRefresh,
+  storeComputedRows,
 } from './lib/databaseComputed';
 import { newId } from '../server/engine/ids';
 import { requestForView } from '../shared/databaseViewRequest';
@@ -63,6 +68,11 @@ import { requestForView } from '../shared/databaseViewRequest';
 type Ctx = QueryCtx | MutationCtx;
 export const visibleView = (view: Doc<'databaseViews'>, me: Doc<'members'>) =>
   view.visibility !== 'personal' || view.createdBy === me._id;
+/** A database has at most this many views, everyone's personal ones included. */
+export const MAX_VIEWS = 50;
+/** All of a database's views: there are never more than MAX_VIEWS, so none is cut off. */
+export const viewsOf = (ctx: Ctx, databaseId: Id<'databases'>) =>
+  ctx.db.query('databaseViews').withIndex('by_databaseId', (q) => q.eq('databaseId', databaseId)).take(MAX_VIEWS);
 export async function databaseFor(ctx: Ctx, me: Doc<'members'>, id: Id<'databases'>, need: Level = 'view') {
   const database = await ctx.db.get('databases', id);
   if (!database || database.archived || me.removed || database.workspaceId !== me.workspaceId)
@@ -151,10 +161,7 @@ export const get = query({
   handler: async (ctx, a) => {
     const { me, database } = await signed(ctx, a.databaseId);
     const perms = await access(ctx, me).at(database);
-    const views = await ctx.db
-      .query('databaseViews')
-      .withIndex('by_databaseId', (q) => q.eq('databaseId', a.databaseId))
-      .take(50);
+    const views = await viewsOf(ctx, a.databaseId);
     return {
       database,
       memberId: me._id,
@@ -170,10 +177,34 @@ export async function queryFor(ctx: Ctx, me: Doc<'members'>, databaseId: Id<'dat
   if (request.filters)
     request = { ...request, filters: await resolveRelationFilters(ctx, me, database.properties, request.filters) };
   await assertComputedVisible(ctx, me, database, computedReferences(database.properties, request));
+  request = { ...request, labels: await sortLabels(ctx, me, database.properties, request) };
   const result = await databaseView(databaseId, database.properties, request);
   result.rows = await computeRows(ctx, me, database, result.rows);
   result.rows = await relationRows(ctx, me, database, result.rows);
   return result;
+}
+/** The names that choice and person sorts order by: option names, and member names in this workspace. */
+async function sortLabels(ctx: Ctx, me: Doc<'members'>, properties: Property[], request: ViewRequest) {
+  const labels: Record<string, Record<string, string>> = {};
+  let names: Record<string, string> | undefined;
+  for (const sort of request.sorts ?? []) {
+    const property = properties.find((p) => p.id === sort.propertyId);
+    if (!property) continue;
+    if (['select', 'status', 'multi_select'].includes(property.type))
+      labels[property.id] = Object.fromEntries((property.settings?.options ?? []).map((o) => [o.id, o.name]));
+    if (['person', 'created_by', 'edited_by'].includes(property.type)) {
+      names ??= Object.fromEntries(
+        (
+          await ctx.db
+            .query('members')
+            .withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', me.workspaceId))
+            .take(1000)
+        ).map((m) => [m._id, m.name]),
+      );
+      labels[property.id] = names;
+    }
+  }
+  return labels;
 }
 export const view = query({
   args: { databaseId: v.id('databases'), request: v.any() },
@@ -352,7 +383,7 @@ export async function updateFor(
   if (row.pageId) {
     const title = database.properties.find((p) => p.type === 'title')!;
     await ctx.db.patch('docs', row.pageId, {
-      ...(input[title.id] !== undefined ? { title: String(next[title.id]) } : {}),
+      ...(input[title.id] !== undefined ? { title: displayValue(next[title.id]) } : {}),
       ...(archived !== undefined ? { archived } : {}),
     });
   }
@@ -417,7 +448,7 @@ export async function addFor(
   const preset = await templateFor(ctx, me, database, template);
   const defaults = validateValues(
     database.properties,
-    await resolveRelations(ctx, me, database.properties, resolveTemplateValues(preset?.values ?? {}, me)),
+    await presetRelations(ctx, me, database.properties, resolveTemplateValues(preset?.values ?? {}, me)),
   );
   const inputs: Values[] = [];
   for (const input of rows)
@@ -651,10 +682,7 @@ export const saveView = mutation({
     validateConfig(database.properties, a.config as ViewConfig);
     if (a.config.filters)
       a.config = { ...a.config, filters: await resolveRelationFilters(ctx, me, database.properties, a.config.filters) };
-    const views = await ctx.db
-      .query('databaseViews')
-      .withIndex('by_databaseId', (q) => q.eq('databaseId', a.databaseId))
-      .take(50);
+    const views = await viewsOf(ctx, a.databaseId);
     if (a.viewId) {
       const existing = views.find((view) => view._id === a.viewId && visibleView(view, me));
       if (!existing) fail('not_found', 'No such view');
@@ -675,7 +703,7 @@ export const saveView = mutation({
     }
     const visibility = a.visibility ?? 'shared';
     if (visibility === 'shared') await assertCanAt(ctx, me, database, 'docs', 'edit', 'shared view');
-    if (views.length >= 50) fail('bad_request', 'Use at most 50 views');
+    if (views.length >= MAX_VIEWS) fail('bad_request', `Use at most ${MAX_VIEWS} views`);
     await assertComputedVisible(ctx, me, database, computedReferences(database.properties, a.config), false);
     await storeComputed(ctx, database, computedReferences(database.properties, a.config));
     return ctx.db.insert('databaseViews', {
@@ -726,6 +754,7 @@ async function migrateRows(
   database: Doc<'databases'>,
   removed: Map<string, Set<string>>,
   filled: Set<string>,
+  deleted: Set<string> = new Set(),
 ) {
   let after = -1;
   while (true) {
@@ -737,6 +766,8 @@ async function migrateRows(
     const changed: Doc<'databaseRows'>[] = [];
     for (const row of rows) {
       const values: Values = { ...row.values };
+      // A deleted property takes its values with it, so they leave search and export too.
+      for (const id of deleted) delete values[id];
       for (const [id, gone] of removed) {
         const cell = values[id];
         if (Array.isArray(cell)) values[id] = cell.filter((option) => !gone.has(option));
@@ -762,7 +793,7 @@ export const optionUsage = query({
     const property = database.properties.find((p) => p.id === a.propertyId);
     if (!property || !choiceTypes.includes(property.type))
       fail('bad_request', 'Choose a select, status or multi-select property');
-    return databaseOptionUsage(a.databaseId, a.propertyId, property!.type === 'multi_select');
+    return databaseOptionUsage(a.databaseId, a.propertyId, property.type === 'multi_select');
   },
 });
 export async function propertiesFor(
@@ -788,11 +819,28 @@ export async function propertiesFor(
   await prunePresets(ctx, me, databaseId, properties);
   const removed = removedOptions(database.properties, properties);
   const filled = automaticToFill(database.properties, properties);
+  const deleted = new Set(database.properties.filter((p) => !properties.some((n) => n.id === p.id)).map((p) => p.id));
   await ctx.db.patch('databases', databaseId, { properties, computedRelations: computedRelations(properties) });
-  if (removed.size || filled.size) await migrateRows(ctx, { ...database, properties }, removed, filled);
+  if (removed.size || filled.size || deleted.size)
+    await migrateRows(ctx, { ...database, properties }, removed, filled, deleted);
   await syncStoredComputed(ctx, databaseId);
-  await refreshDatabaseComputed(ctx, databaseId);
+  // A save that changes nothing (Save on an unchanged formula) is how a person asks for its values again.
+  const resaved = stableSerialize(database.properties) === stableSerialize(properties);
+  if (resaved || computedInputsChanged(database.properties, properties))
+    await refreshDatabaseComputed(ctx, databaseId);
   return null;
+}
+/**
+ * Whether a schema save can change a formula or rollup result, so its rows need computing again. Pinning,
+ * hiding, colours and number formats cannot, and saving them must not walk every row.
+ */
+function computedInputsChanged(before: Property[], after: Property[]) {
+  if (![...before, ...after].some((p) => computed(p.type))) return false;
+  const reads = (p: Property) =>
+    computed(p.type) || p.type === 'relation'
+      ? stableSerialize(p)
+      : stableSerialize({ id: p.id, name: p.name, type: p.type, options: p.settings?.options?.map((o) => [o.id, o.name]) });
+  return stableSerialize(before.map(reads).sort()) !== stableSerialize(after.map(reads).sort());
 }
 export const properties = mutation({
   args: { databaseId: v.id('databases'), properties: v.array(databaseProperty) },
@@ -801,10 +849,7 @@ export const properties = mutation({
     propertiesFor(ctx, (await signed(ctx, a.databaseId, 'edit')).me, a.databaseId, a.properties),
 });
 async function syncViews(ctx: MutationCtx, databaseId: Id<'databases'>, properties: Property[]) {
-  const views = await ctx.db
-    .query('databaseViews')
-    .withIndex('by_databaseId', (q) => q.eq('databaseId', databaseId))
-    .take(50);
+  const views = await viewsOf(ctx, databaseId);
   for (const view of views)
     await ctx.db.patch('databaseViews', view._id, { config: cleanConfig(properties, view.config) });
 }
@@ -914,6 +959,82 @@ export const convertProperty = mutation({
     return { cursor: page.isDone ? null : page.continueCursor, cleared };
   },
 });
+/**
+ * Stops a paused or failing conversion. The property keeps its old type and every value, and the database
+ * unlocks at once. The values staged for the conversion are cleared in the background.
+ */
+export const cancelConversion = mutation({
+  args: { databaseId: v.id('databases') },
+  returns: v.null(),
+  handler: async (ctx, a) => {
+    const { database } = await signed(ctx, a.databaseId, 'edit');
+    if (!database.conversion) return null;
+    await ctx.db.patch('databases', database._id, { conversion: undefined });
+    await ctx.scheduler.runAfter(0, internal.databases.discardConversion, {
+      databaseId: database._id,
+      batchId: database.conversion.batchId,
+    });
+    return null;
+  },
+});
+/** Clears what a cancelled conversion staged, a page at a time: first its pending changes, then its rows. */
+export const discardConversion = internalMutation({
+  args: { databaseId: v.id('databases'), batchId: v.string(), rows: v.optional(v.boolean()), cursor: v.optional(v.string()) },
+  returns: v.null(),
+  handler: async (ctx, a) => {
+    const next = (rows: boolean, cursor: string) =>
+      ctx.scheduler.runAfter(0, internal.databases.discardConversion, { databaseId: a.databaseId, batchId: a.batchId, rows, cursor });
+    if (!a.rows) {
+      const changes = await ctx.db
+        .query('databaseChanges')
+        .withIndex('by_databaseId_and_batchId', (q) => q.eq('databaseId', a.databaseId).eq('batchId', a.batchId))
+        .paginate({ numItems: 200, cursor: a.cursor ?? null });
+      for (const change of changes.page) if (change.pending) await ctx.db.delete('databaseChanges', change._id);
+      if (changes.isDone) await ctx.scheduler.runAfter(0, internal.databases.discardConversion, { databaseId: a.databaseId, batchId: a.batchId, rows: true });
+      else await next(false, changes.continueCursor);
+      return null;
+    }
+    const rows = await ctx.db
+      .query('databaseRows')
+      .withIndex('by_databaseId', (q) => q.eq('databaseId', a.databaseId))
+      .paginate({ numItems: 200, cursor: a.cursor ?? null });
+    const staged = rows.page
+      .filter((row) => row.pendingConversion?.batchId === a.batchId)
+      .map(({ pendingConversion: _staged, ...row }) => row);
+    if (staged.length) await replaceDocuments('databaseRows', staged);
+    if (!rows.isDone) await next(true, rows.continueCursor);
+    return null;
+  },
+});
+/**
+ * One round of refreshing stored formulas that read now(), a page of rows at a time. A round that a newer
+ * one replaced stops, and the last page books the next round while the database still needs it.
+ */
+export const refreshTimeFormulas = internalMutation({
+  args: { databaseId: v.id('databases'), at: v.number(), after: v.optional(v.number()) },
+  returns: v.null(),
+  handler: async (ctx, a) => {
+    const database = await ctx.db.get('databases', a.databaseId);
+    if (!database || database.timeRefreshAt !== a.at) return null;
+    if (database.archived || !readsClock(database)) {
+      await ctx.db.patch('databases', database._id, { timeRefreshAt: undefined });
+      return null;
+    }
+    const rows = await ctx.db
+      .query('databaseRows')
+      .withIndex('by_databaseId', (q) => q.eq('databaseId', database._id).gt('_creationTime', a.after ?? -1))
+      .take(200);
+    await storeComputedRows(ctx, database, rows);
+    if (rows.length === 200)
+      await ctx.scheduler.runAfter(0, internal.databases.refreshTimeFormulas, {
+        databaseId: database._id,
+        at: a.at,
+        after: rows[rows.length - 1]._creationTime,
+      });
+    else await scheduleTimeRefresh(ctx, { ...database, timeRefreshAt: undefined });
+    return null;
+  },
+});
 export const history = query({
   args: { databaseId: v.id('databases'), rowId: v.id('databaseRows'), cursor: v.optional(v.string()) },
   returns: v.any(),
@@ -927,10 +1048,31 @@ export const history = query({
       .filter((q) => q.neq(q.field('pending'), true))
       .order('desc')
       .paginate({ numItems: 100, cursor: a.cursor ?? null });
+    // How many rows each batch touched, so the row page can say what "Undo" reverts. A sample of
+    // changes is counted; `batchMore` says the batch is larger than the sample shows.
+    const batches = new Map<string, { rows: number; more: boolean }>();
+    for (const batchId of new Set(page.page.map((c) => c.batchId))) {
+      // Older changes have no undoDatabaseId; undo reads those by databaseId, and so does this count.
+      let sample = await ctx.db
+        .query('databaseChanges')
+        .withIndex('by_undoDatabaseId_and_batchId', (q) => q.eq('undoDatabaseId', a.databaseId).eq('batchId', batchId))
+        .take(501);
+      if (!sample.length)
+        sample = await ctx.db
+          .query('databaseChanges')
+          .withIndex('by_databaseId_and_batchId', (q) => q.eq('databaseId', a.databaseId).eq('batchId', batchId))
+          .take(501);
+      batches.set(batchId, { rows: new Set(sample.map((c) => c.rowId)).size, more: sample.length > 500 });
+    }
     return {
       ...page,
       page: await Promise.all(
-        page.page.map(async (c) => ({ ...c, author: (await ctx.db.get('members', c.by))?.name ?? 'Someone' })),
+        page.page.map(async (c) => ({
+          ...c,
+          author: (await ctx.db.get('members', c.by))?.name ?? 'Someone',
+          batchRows: Math.max(1, batches.get(c.batchId)?.rows ?? 1),
+          batchMore: batches.get(c.batchId)?.more ?? false,
+        })),
       ),
     };
   },
@@ -1128,10 +1270,7 @@ export const deleteView = mutation({
   returns: v.null(),
   handler: async (ctx, a) => {
     const { me, database } = await signed(ctx, a.databaseId);
-    const views = await ctx.db
-      .query('databaseViews')
-      .withIndex('by_databaseId', (q) => q.eq('databaseId', a.databaseId))
-      .take(50);
+    const views = await viewsOf(ctx, a.databaseId);
     const view = views.find((v) => v._id === a.viewId && visibleView(v, me));
     if (!view) fail('not_found', 'No such view');
     if (view.visibility !== 'personal') {
@@ -1150,10 +1289,7 @@ export const open = query({
   returns: v.any(),
   handler: async (ctx, a) => {
     const { me, database } = await signed(ctx, a.databaseId);
-    const allViews = await ctx.db
-      .query('databaseViews')
-      .withIndex('by_databaseId', (q) => q.eq('databaseId', a.databaseId))
-      .take(50);
+    const allViews = await viewsOf(ctx, a.databaseId);
     const views = allViews.filter((view) => visibleView(view, me));
     views.sort((a, b) => a.order - b.order);
     const config = (views[0]?.config ?? {}) as ViewConfig;

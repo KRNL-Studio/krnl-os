@@ -3,7 +3,8 @@ import { query, internalMutation, type MutationCtx } from './_generated/server';
 import type { Doc } from './_generated/dataModel';
 import { access, atLeast, memberOf, fail } from './lib/access';
 import { documentAccess, documentCaller } from './prosemirror';
-import { visibleView, queryFor } from './databases';
+import { visibleView, queryFor, viewsOf } from './databases';
+import { takeVisible } from './lib/scan';
 import { assertComputedVisible, computedReferences, prepareLocalComputed } from './lib/databaseComputed';
 import { cleanConfig, validateConfig } from './lib/databaseValues';
 import { blocksToMarkdown, type Block } from './lib/blocknote';
@@ -17,17 +18,14 @@ export const picker = query({
     const me = await memberOf(ctx, workspaceId);
     if (!me) return [];
     const ac = access(ctx, me);
-    const databases = await ctx.db
-      .query('databases')
-      .withIndex('by_workspaceId', (q) => q.eq('workspaceId', workspaceId))
-      .take(1000);
+    const { rows: databases } = await takeVisible(
+      ctx.db.query('databases').withIndex('by_workspaceId', (q) => q.eq('workspaceId', workspaceId)),
+      1000,
+      async (database) => !database.archived && (await ac.can(database, 'docs', 'view')),
+    );
     const results = [];
     for (const database of databases) {
-      if (database.archived || !(await ac.can(database, 'docs', 'view'))) continue;
-      const views = await ctx.db
-        .query('databaseViews')
-        .withIndex('by_databaseId', (q) => q.eq('databaseId', database._id))
-        .take(50);
+      const views = await viewsOf(ctx, database._id);
       results.push({ database, views: views.filter((view) => visibleView(view, me)) });
     }
     return results;
@@ -118,7 +116,8 @@ export async function checkLinkedBlocks(
     if (!view || view.databaseId !== database._id || !visibleView(view, me)) fail('not_found', 'No such view');
     let config: ViewConfig;
     try {
-      config = JSON.parse(String(props.config ?? '{}'));
+      // Settings that are not text parse as '' and are refused like any other bad JSON.
+      config = JSON.parse(typeof props.config === 'string' ? props.config : props.config === undefined ? '{}' : '');
     } catch {
       fail('bad_request', 'Invalid linked view settings');
     }

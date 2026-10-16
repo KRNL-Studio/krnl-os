@@ -1,7 +1,6 @@
 import { afterEach, expect, test, vi } from 'vitest';
 import { api, internal } from './_generated/api';
 import { setup, signIn } from '../tests/setup';
-import { sha256 } from './keys';
 
 afterEach(() => vi.restoreAllMocks());
 async function fixture() {
@@ -38,9 +37,9 @@ async function fixture() {
     return (await form()).token!;
   };
   const post = (token: string, body: unknown, ip = '192.0.2.1', contentType = 'application/json') =>
-    t.fetch(`/api/forms/${token}`, {
+    t.withClient(ip).fetch(`/api/forms/${token}`, {
       method: 'POST',
-      headers: { 'content-type': contentType, 'x-vercel-forwarded-for': ip },
+      headers: { 'content-type': contentType },
       body: typeof body === 'string' ? body : JSON.stringify(body),
     });
   const count = async () => (await owner.query(api.databases.get, { databaseId })).database.rowCount;
@@ -269,16 +268,14 @@ test('persistent per-IP and per-form limits refuse excess submissions visibly an
   expect(html).toContain('value="Lead 10"');
   expect(await count()).toBe(10);
   for (let i = 0; i < 89; i++)
-    expect(await t.mutation(internal.databaseForms.attempt, { token, ipHash: await sha256(`ip-${i}`) })).toBe('ok');
-  expect(await t.mutation(internal.databaseForms.attempt, { token, ipHash: await sha256('another-ip') })).toBe(
-    'limited',
-  );
+    expect(await t.withClient(`198.18.0.${i}`).mutation(internal.databaseForms.attempt, { token })).toBe('ok');
+  expect(await t.withClient('198.18.1.1').mutation(internal.databaseForms.attempt, { token })).toBe('limited');
 });
 test('a form disabled while a submission is in flight saves nothing and says so', async () => {
   const { t, owner, databaseId, formId, publish, post, count } = await fixture();
   const token = await publish();
   await owner.mutation(api.databaseForms.publish, { databaseId, formId, enabled: false });
-  expect(await t.mutation(internal.databaseForms.attempt, { token, ipHash: await sha256('late') })).toBe('unavailable');
+  expect(await t.withClient('198.18.1.2').mutation(internal.databaseForms.attempt, { token })).toBe('unavailable');
   await expect(
     t.mutation(internal.databaseForms.submit, { token, values: { title: 'Late', email: 'ok@example.com' } }),
   ).rejects.toThrow();

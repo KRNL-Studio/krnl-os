@@ -219,6 +219,15 @@ test('editing keeps Save and Cancel visible in a short viewport',async({page})=>
  await expect(page.getByRole('textbox',{name:'Message #general'})).toBeVisible();
 });
 
+test('deleting a message asks first, and Cancel keeps it',async({page})=>{
+ await openScreen(page,screens.find(s=>s[0]==='chat-delete'));
+ const dialog=page.getByRole('dialog',{name:'Delete this message?'});
+ await expect(dialog.getByRole('button',{name:'Delete',exact:true})).toBeVisible();
+ const before=await page.locator('article').count();
+ await dialog.getByRole('button',{name:'Cancel',exact:true}).click();await expect(dialog).toHaveCount(0);
+ await expect(page.locator('article')).toHaveCount(before);
+});
+
 test('document tables can be edited with touch controls',async({page})=>{
  await openScreen(page,screens.find(s=>s[0]==='doc'));
  const table=page.getByRole('region',{name:/Document table/});const rows=await table.locator('tr').count();
@@ -299,4 +308,19 @@ test('visual viewport keyboard events keep document tools and chat actions visib
  await page.getByRole('textbox',{name:'Message #general'}).focus();await page.evaluate(()=>window.setPreviewViewport(380,24));
  await expect.poll(()=>page.locator('.chat-composer').evaluate(el=>Math.round(el.getBoundingClientRect().bottom))).toBe(404);
  await fits(page.getByRole('button',{name:'Send',exact:true}));
+});
+test('a page that fails keeps the rest of the app, and Try again brings it back',async({page})=>{
+ await loadPreview(page,'/w/ws1/inbox?fail=inbox:list');
+ const alert=page.getByRole('alert');
+ await expect(alert).toContainText('This page could not load.');
+ expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(await page.evaluate(()=>innerWidth));
+ const retry=alert.getByRole('button',{name:'Try again'});
+ const box=await retry.boundingBox();expect(box.height).toBeGreaterThanOrEqual(43.5);
+ // The rest of the app is still there: the drawer opens and navigates.
+ await page.getByRole('button',{name:/toggle sidebar|open navigation|menu/i}).first().click();
+ await expect(page.getByRole('link',{name:'My issues'})).toBeVisible();
+ await page.keyboard.press('Escape');
+ await retry.click();
+ await expect(page.getByRole('alert')).toHaveCount(0);
+ await expect(page.getByRole('heading',{name:'Inbox'})).toBeVisible();
 });

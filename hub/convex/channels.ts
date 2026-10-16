@@ -40,14 +40,22 @@ export async function createChannel(
   if (!projectId && me.role === 'guest') fail('forbidden', 'Guests cannot add workspace channels');
   const n = clean(name);
   if (!n) fail('bad_request', 'Give the channel a name');
+  await assertNameFree(ctx, me, projectId, n);
+  return await ctx.db.insert('channels', { workspaceId, projectId, folderId, name: n, topic: topic?.slice(0, 200) });
+}
+
+const GENERAL = 'general';
+
+/** A room's channel names are its own. Only names you can see clash: a channel in a folder you are
+ *  not in may share one, and is never revealed. #general always clashes, as every room has one. */
+async function assertNameFree(ctx: MutationCtx, me: Doc<'members'>, projectId: Id<'projects'> | undefined, n: string) {
+  if (n === GENERAL) fail('conflict', `#${n} already exists here`);
   const siblings = await ctx.db
     .query('channels')
-    .withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', workspaceId).eq('projectId', projectId))
+    .withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', me.workspaceId).eq('projectId', projectId))
     .take(200);
-  // Only names you can see clash: a channel in a folder you are not in may share one, and is never revealed.
   const ac = access(ctx, me);
   for (const c of siblings) if (c.name === n && (await ac.open(c.folderId))) fail('conflict', `#${n} already exists here`);
-  return await ctx.db.insert('channels', { workspaceId, projectId, folderId, name: n, topic: topic?.slice(0, 200) });
 }
 
 export const update = mutation({
@@ -59,9 +67,12 @@ export const update = mutation({
     const me = await requireMember(ctx, c.workspaceId);
     await assertCanAt(ctx, me, c, 'chat', 'edit', 'channel');
     const patch: { name?: string; topic?: string } = {};
-    if (name !== undefined) {
+    if (name !== undefined && clean(name) !== c.name) {
       patch.name = clean(name);
       if (!patch.name) fail('bad_request', 'Give the channel a name');
+      // Every room keeps one #general: agents and new members land there.
+      if (c.name === GENERAL) fail('bad_request', 'Every room keeps its general channel, so it cannot be renamed');
+      await assertNameFree(ctx, me, c.projectId, patch.name);
     }
     if (topic !== undefined) patch.topic = topic.slice(0, 200);
     await ctx.db.patch('channels', channelId, patch);
@@ -90,7 +101,7 @@ export const remove = mutation({
     const me = await requireMember(ctx, c.workspaceId);
     if (!isAdmin(me)) fail('forbidden', 'Only an owner or admin can delete channels');
     await assertCanAt(ctx, me, c, 'chat', 'view', 'channel');
-    if (c.name === 'general') fail('bad_request', 'Every room keeps its general channel');
+    if (c.name === GENERAL) fail('bad_request', 'Every room keeps its general channel');
     if (await clearBatch(ctx, channelId)) await ctx.db.delete('channels', channelId);
     else await ctx.scheduler.runAfter(0, internal.channels.finishRemoval, { channelId });
     return null;

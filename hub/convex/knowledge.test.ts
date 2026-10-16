@@ -32,7 +32,7 @@ async function world() {
       sourceId,
       sourceHash: 'v1',
       ...extra,
-    } as never);
+    });
   return { t, owner, ws, project, priya, sam, folder, member, importDoc };
 }
 
@@ -776,7 +776,11 @@ test('review transitions need a human editor, retain history, and accepted edits
       return updateMetadataFor(ctx, me!, { docId: doc.docId, status: 'approved' });
     }),
   ).rejects.toThrow('A person must approve');
-  await owner.mutation(api.knowledge.updateMetadata, { docId: doc.docId, status: 'approved' });
+  await owner.mutation(api.knowledge.updateMetadata, {
+    docId: doc.docId,
+    status: 'approved',
+    expectedRevision: (await owner.query(api.docs.get, { docId: doc.docId }))!.doc.revision,
+  });
   const approved = await owner.query(api.knowledge.details, { docId: doc.docId });
   expect(approved?.doc.reviewedBy).toBeDefined();
   expect(approved?.doc.tags).toEqual(['clean']);
@@ -816,7 +820,11 @@ test('successor metadata rejects cycles and a superseded page cannot lose its su
     'cycle',
   );
   await owner.mutation(api.knowledge.updateMetadata, { docId: a.docId, status: 'in_review' });
-  await owner.mutation(api.knowledge.updateMetadata, { docId: a.docId, status: 'approved' });
+  await owner.mutation(api.knowledge.updateMetadata, {
+    docId: a.docId,
+    status: 'approved',
+    expectedRevision: (await owner.query(api.docs.get, { docId: a.docId }))!.doc.revision,
+  });
   await owner.mutation(api.knowledge.updateMetadata, { docId: a.docId, status: 'superseded' });
   await expect(owner.mutation(api.knowledge.updateMetadata, { docId: a.docId, supersededBy: null })).rejects.toThrow(
     'Choose a successor',
@@ -939,7 +947,8 @@ test('one search ranks approved documents first across documents, issues and cha
 });
 
 async function updateMetadataViaHuman(owner: Awaited<ReturnType<typeof signIn>>, docId: Id<'docs'>, status: 'in_review' | 'approved') {
-  await owner.mutation(api.knowledge.updateMetadata, { docId, status });
+  const expectedRevision = (await owner.query(api.docs.get, { docId }))!.doc.revision;
+  await owner.mutation(api.knowledge.updateMetadata, { docId, status, expectedRevision });
 }
 
 test('snippets quote the body rather than repeat a title heading', async () => {
@@ -947,7 +956,7 @@ test('snippets quote the body rather than repeat a title heading', async () => {
   await importDoc('heading-src', { title: 'Launch plan', markdown: '# Launch plan\n\nWe launch the kestrel pilot in March.' });
   const hit = (
     await owner.query(api.knowledge.search, { workspaceId: ws, workspace: true, q: 'launch', paginationOpts: { numItems: 5, cursor: null } })
-  ).page[0] as SearchHit;
+  ).page[0];
   expect(hit.title).toBe('Launch plan');
   expect(hit.snippet).toContain('We launch the kestrel pilot');
   expect(hit.snippet).not.toMatch(/^Launch plan/);
@@ -982,7 +991,7 @@ test('library pages are filled with matching documents, not a fixed slice that f
     for (let i = 0; i < 200; i++) {
       const result: { page: { _id: string }[]; isDone: boolean; continueCursor: string } = await owner.query(
         api.knowledge.page,
-        { workspaceId: ws, ...args, paginationOpts: { numItems: 2, cursor } } as never,
+        { workspaceId: ws, ...args, paginationOpts: { numItems: 2, cursor } },
       );
       expect(result.page.length === 0 && !result.isDone).toBe(false);
       ids.push(...result.page.map((doc) => doc._id));

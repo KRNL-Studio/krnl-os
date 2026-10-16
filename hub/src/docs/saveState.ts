@@ -33,3 +33,95 @@ export function untilSaved(pending: () => boolean, timeoutMs = 10_000, intervalM
     check();
   });
 }
+
+/** What the status line above the page says about the reader's typing. `saved` shows nothing. */
+export type SaveStatus = 'saved' | 'saving' | 'retrying' | 'offline';
+
+/**
+ * Typing that has not reached the server says nothing for a moment, then `saving`. It is
+ * `retrying` once a send has failed or it has waited too long, and `offline` while the browser
+ * has no connection.
+ */
+export function saveStatus({
+  pendingSince,
+  failed,
+  online,
+  now,
+}: {
+  pendingSince: number | null;
+  failed: boolean;
+  online: boolean;
+  now: number;
+}): SaveStatus {
+  if (pendingSince === null) return 'saved';
+  if (!online) return 'offline';
+  if (failed || now - pendingSince > SLOW_SAVE_MS) return 'retrying';
+  return now - pendingSince < QUIET_SAVE_MS ? 'saved' : 'saving';
+}
+const QUIET_SAVE_MS = 1_500;
+export const SLOW_SAVE_MS = 5_000;
+
+/** Waits before the next send of unsaved typing: 1s, 2s, 4s and so on, at most 30s. */
+export function retryDelay(attempt: number) {
+  return Math.min(30_000, 1_000 * 2 ** Math.max(0, attempt));
+}
+
+/** Unsaved typing kept on this device, so a reload, a crash or a lost connection cannot lose it. */
+export type PageBackup = { blocks: unknown[]; savedAt: number };
+
+const BACKUP_PREFIX = 'atlas.unsaved.';
+const BACKUP_MAX_AGE = 30 * 24 * 60 * 60 * 1000;
+
+type Store = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
+
+function store(): Store | null {
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
+export function writeBackup(docId: string, blocks: unknown[], now = Date.now(), storage = store()) {
+  try {
+    storage?.setItem(BACKUP_PREFIX + docId, JSON.stringify({ blocks, savedAt: now } satisfies PageBackup));
+    return true;
+  } catch {
+    // Full or blocked storage: the status line still says the typing is unsaved.
+    return false;
+  }
+}
+
+export function clearBackup(docId: string, storage = store()) {
+  try {
+    storage?.removeItem(BACKUP_PREFIX + docId);
+  } catch {
+    // Nothing to clear.
+  }
+}
+
+/**
+ * The typing kept for this page, when it differs from what the page now holds. A backup that
+ * matches the page has saved after all, and an old one is stale; both are cleared.
+ */
+export function readBackup(docId: string, current: unknown[], now = Date.now(), storage = store()): PageBackup | null {
+  let backup: PageBackup;
+  try {
+    const raw = storage?.getItem(BACKUP_PREFIX + docId);
+    if (!raw) return null;
+    backup = JSON.parse(raw) as PageBackup;
+  } catch {
+    clearBackup(docId, storage);
+    return null;
+  }
+  if (
+    !Array.isArray(backup?.blocks) ||
+    typeof backup.savedAt !== 'number' ||
+    now - backup.savedAt > BACKUP_MAX_AGE ||
+    JSON.stringify(backup.blocks) === JSON.stringify(current)
+  ) {
+    clearBackup(docId, storage);
+    return null;
+  }
+  return backup;
+}

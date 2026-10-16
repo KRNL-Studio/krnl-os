@@ -21,3 +21,11 @@ export async function noteReply(ctx: MutationCtx, root: Doc<'messages'>, reply: 
   });
   return voices;
 }
+
+/** What a deleted root keeps in place of its words, so its thread stays (messages.ts, removeMessage). */
+export const DELETED_BODY = '_This message was deleted._';
+
+/** Whether a message was deleted. A root deleted before `deletedAt` existed is known by its words. */
+export function isDeleted(m: Doc<'messages'>) {
+  return m.deletedAt !== undefined || (m.body === DELETED_BODY && m.editedAt !== undefined);
+}

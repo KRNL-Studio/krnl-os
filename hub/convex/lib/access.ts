@@ -4,6 +4,7 @@ import type { Doc, Id } from '../_generated/dataModel';
 import type { MutationCtx, QueryCtx } from '../_generated/server';
 import type { level, perms } from '../schema';
 import { deviceFor, perRequest } from './runPolicy';
+import { isDeleted } from './threads';
 
 export type Level = Infer<typeof level>;
 export type Perms = Infer<typeof perms>;
@@ -72,6 +73,23 @@ export async function requireMember(ctx: Ctx, workspaceId: Id<'workspaces'>): Pr
   const m = await memberOf(ctx, workspaceId);
   if (!m) fail('forbidden', 'You are not in this workspace');
   return m;
+}
+
+/** A workspace's people or agents, without removed ones. They are left out by the read itself,
+ *  so however many have been removed they never use up a limit. */
+export function currentMembers(ctx: Ctx, workspaceId: Id<'workspaces'>, kind: 'human' | 'agent') {
+  return ctx.db
+    .query('members')
+    .withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', workspaceId).eq('kind', kind))
+    .filter((q) => q.neq(q.field('removed'), true));
+}
+
+/** The agents in a workspace that run on one device key (its own and the named agents they host), without removed ones. */
+export function keyAgents(ctx: Ctx, keyId: Id<'apiKeys'>, workspaceId: Id<'workspaces'>) {
+  return ctx.db
+    .query('members')
+    .withIndex('by_agentKeyId', (q) => q.eq('agent.keyId', keyId))
+    .filter((q) => q.and(q.neq(q.field('removed'), true), q.eq(q.field('workspaceId'), workspaceId)));
 }
 
 export function isAdmin(m: Doc<'members'>) {
@@ -297,12 +315,16 @@ export async function visibleProjectIds(ctx: Ctx, m: Doc<'members'>): Promise<Se
 
 async function ownProjects(ctx: Ctx, m: Doc<'members'>): Promise<Set<Id<'projects'>> | 'all'> {
   if (isAdmin(m)) return 'all';
-  const rows = await ctx.db
+  const wide = await ctx.db
     .query('grants')
-    .withIndex('by_memberId_and_projectId', (q) => q.eq('memberId', m._id))
+    .withIndex('by_memberId_and_projectId', (q) => q.eq('memberId', m._id).eq('projectId', undefined))
+    .unique();
+  if (wide && FEATURES.some((f) => wide.perms[f] !== 'none')) return 'all';
+  const scoped = await ctx.db
+    .query('grants')
+    .withIndex('by_memberId_and_projectId', (q) => q.eq('memberId', m._id).gt('projectId', undefined))
     .take(500);
-  if (rows.some((g) => g.projectId === undefined && FEATURES.some((f) => g.perms[f] !== 'none'))) return 'all';
-  return new Set(rows.filter((g) => g.projectId).map((g) => g.projectId!));
+  return new Set(scoped.map((g) => g.projectId!));
 }
 
 export async function assertCan(ctx: Ctx, m: Doc<'members'>, projectId: Id<'projects'> | undefined, feature: Feature, need: Level) {
@@ -531,10 +553,11 @@ export function access(ctx: Ctx, m: Doc<'members'>) {
         if (!i || !(await a.can({ projectId: i.projectId, folderId: i.folderId }, 'issues', 'view'))) return false;
       }
       let channelId = n.channelId;
-      if (!channelId && n.messageId) {
+      // A deleted message takes its inbox items with it: their previews quote it.
+      if (n.messageId) {
         const m = await ctx.db.get('messages', n.messageId);
-        if (!m) return false;
-        channelId = m.channelId;
+        if (!m || isDeleted(m)) return false;
+        channelId ??= m.channelId;
       }
       if (channelId) {
         const c = await ctx.db.get('channels', channelId);

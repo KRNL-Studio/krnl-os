@@ -1,7 +1,8 @@
 import { expect, test } from 'vitest';
 import { blocksToMarkdown, markdownToBlocks } from './lib/blocknote';
+import { blocksNode, documentBlocks, documentMarkdown } from './lib/document';
 
-const round = (md: string) => blocksToMarkdown(markdownToBlocks(md) as never);
+const round = (md: string) => blocksToMarkdown(markdownToBlocks(md));
 
 test('markdown survives a round trip through blocks', () => {
   const md = [
@@ -33,7 +34,7 @@ test('markdown survives a round trip through blocks', () => {
 
 test('text that only looks like syntax stays text', () => {
   const blocks = [{ type: 'paragraph', content: [{ type: 'text', text: '# not a heading', styles: {} }] }];
-  const md = blocksToMarkdown(blocks as never);
+  const md = blocksToMarkdown(blocks);
   expect(md).toBe('\\# not a heading\n');
   expect(markdownToBlocks(md)[0].type).toBe('paragraph');
 });
@@ -162,14 +163,14 @@ test('the reserved rich fence language cannot turn a code block into another kin
 test('a plain table reads as a Markdown table, and a styled one keeps the lossless fence', async () => {
   const { blocksNode, documentBlocks, documentMarkdown } = await import('./lib/document');
   const md = '| Step | Price | Notes |\n| --- | :---: | ---: |\n| Review | Free | No **signup** |\n| Report | ₹149 | a \\| pipe |\n';
-  const once = documentMarkdown(blocksNode(markdownToBlocks(md) as never));
+  const once = documentMarkdown(blocksNode(markdownToBlocks(md)));
   expect(once).toBe(md);
   expect(documentMarkdown(blocksNode(markdownToBlocks(once) as never))).toBe(once);
-  const blocks = documentBlocks(blocksNode(markdownToBlocks(md) as never)) as {
+  const blocks = documentBlocks(blocksNode(markdownToBlocks(md))) as {
     content: { rows: { cells: { props: Record<string, unknown> }[] }[] };
   }[];
   blocks[0].content.rows[1].cells[0].props.backgroundColor = 'yellow';
-  const styled = documentMarkdown(blocksNode(blocks as never));
+  const styled = documentMarkdown(blocksNode(blocks));
   expect(styled).toContain('```atlas-block');
   expect(documentBlocks(blocksNode(markdownToBlocks(styled) as never))).toEqual(blocks);
 });
@@ -194,7 +195,7 @@ test('reference-style images and links resolve against their definitions', () =>
 test('nested numbered lists export under their markers and read back with the same nesting', () => {
   const source = '1. Parent\n   1. Nested\n      - Deep\n2. Second\n';
   const once = markdownToBlocks(source);
-  const exported = blocksToMarkdown(once as never);
+  const exported = blocksToMarkdown(once);
   expect(exported).toContain('   1. Nested');
   expect(exported).toContain('      - Deep');
   expect(markdownToBlocks(exported)).toEqual(once);
@@ -205,6 +206,92 @@ test('nested numbered lists export under their markers and read back with the sa
 test('a numbered item past nine keeps its children under the wider marker', () => {
   const source = '9. Nine\n10. Ten\n    - Under ten\n';
   const once = markdownToBlocks(source);
-  const exported = blocksToMarkdown(once as never);
+  const exported = blocksToMarkdown(once);
   expect(markdownToBlocks(exported)).toEqual(once);
+});
+
+test('a database block whose names are not text falls back to its ids instead of printing an object', () => {
+  const md = blocksToMarkdown([
+    { type: 'databaseView', props: { databaseName: { forged: true }, databaseId: 'db1', viewName: ['Board'], url: { href: 'x' } } },
+  ]);
+  expect(md.split('\n').slice(1, 3)).toEqual(['db1 · View', '']);
+  expect(md).not.toContain('[object Object]');
+});
+
+const viaEditor = (md: string) => documentMarkdown(blocksNode(markdownToBlocks(md)));
+const exported = (text: string) =>
+  documentMarkdown(blocksNode([{ type: 'paragraph', content: [{ type: 'text', text, styles: {} }] }]));
+const plain = (md: string) =>
+  JSON.stringify(documentBlocks(blocksNode(markdownToBlocks(md)))).replace(
+    /"(id|props)":(\{[^}]*\}|"[^"]*"),?/g,
+    '',
+  );
+
+test('import keeps lists, code and nested quotes inside a quote', () => {
+  const md = '> Intro\n>\n> - one\n> - two\n>\n> ```js\n> code()\n> ```\n>\n> > inner **bold**\n';
+  expect(viaEditor(md)).toBe(md);
+  const [quote] = markdownToBlocks(md);
+  expect(quote.children?.map((child) => child.type)).toEqual([
+    'bulletListItem',
+    'bulletListItem',
+    'codeBlock',
+    'quote',
+  ]);
+});
+
+test('import keeps inline image addresses, footnotes and front matter', () => {
+  expect(viaEditor('See ![diagram](https://x.test/a.png) here')).toBe('See [diagram](https://x.test/a.png) here\n');
+  expect(viaEditor('![alt][img] inline\n\n[img]: https://x.test/i.png')).toBe('[alt](https://x.test/i.png) inline\n');
+  const footnote = viaEditor('Claim[^1] here.\n\n[^1]: The source.');
+  expect(plain(footnote)).toContain('Claim[^1] here.');
+  expect(plain(footnote)).toContain('[^1]: The source.');
+  expect(viaEditor('---\ntitle: Hello\ntags: [a]\n---\n\nBody')).toBe(
+    '```yaml\ntitle: Hello\ntags: [a]\n```\n\nBody\n',
+  );
+  // Dividers around ordinary text are not front matter.
+  expect(markdownToBlocks('---\n\nIntro\n\n---\n\nText').map((b) => b.type)).toEqual([
+    'divider',
+    'paragraph',
+    'divider',
+    'paragraph',
+  ]);
+});
+
+test('export keeps entities, angle brackets, addresses and leading spaces as typed', () => {
+  for (const text of [
+    'Type &amp; to get & and &lt; or &#169;',
+    'Use <Widget> and <b>bold</b>',
+    '<https://x.test>',
+    'see https://x.test/a_b_c, then (www.x.test/p*q).',
+    'https://x.test/a_b|c',
+    '    indented words\n  second line',
+  ]) {
+    const back = documentBlocks(blocksNode(markdownToBlocks(exported(text)))) as {
+      content: { type: string; text?: string; content?: { text: string }[] }[];
+    }[];
+    const read = back[0].content
+      .map((c) => (c.type === 'link' ? c.content!.map((x) => x.text).join('') : c.text))
+      .join('');
+    expect(read).toBe(text);
+  }
+  // An address keeps its underscores rather than gaining backslashes.
+  expect(exported('see https://x.test/a_b_c')).toBe('see https://x.test/a_b_c\n');
+});
+
+test('a table cell with an address holding "|" keeps the exact form, not a broken row', () => {
+  const cell = (text: string) => [{ type: 'text', text, styles: {} }];
+  const md = documentMarkdown(
+    blocksNode([
+      {
+        type: 'table',
+        content: {
+          type: 'tableContent',
+          headerRows: 1,
+          rows: [{ cells: [cell('Link')] }, { cells: [cell('https://x.test/a|b')] }],
+        },
+      },
+    ]),
+  );
+  expect(md).toContain('atlas-block');
+  expect(md).toContain('https://x.test/a|b');
 });

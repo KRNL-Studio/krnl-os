@@ -5,7 +5,7 @@
 }
 .db-grid {
   overflow: auto;
-  max-height: calc(100dvh - 270px);
+  max-height: calc(100dvh - 236px);
   min-height: 240px;
   width: 100%;
   border: 1px solid var(--border);
@@ -20,38 +20,77 @@
 .db-grid-header {
   position: sticky;
   top: 0;
-  height: 38px;
+  height: 34px;
   z-index: 10;
   background: var(--muted);
   display: flex;
+  border-bottom: 1px solid var(--border);
 }
 .db-column-header {
-  height: 38px;
+  height: 34px;
   display: flex;
   align-items: center;
   gap: 6px;
   border-right: 1px solid var(--border);
-  padding: 0 12px;
+  padding: 0 10px;
+  font-size: 12.5px;
   font-weight: 500;
+  color: var(--muted-foreground);
   background: var(--muted);
+  white-space: nowrap;
+}
+.db-column-header:has(.db-row-check) {
+  padding-left: 0;
+}
+.db-header-icon {
+  width: 14px;
+  height: 14px;
+  flex: none;
+  opacity: 0.8;
 }
 .db-resize {
   position: absolute;
-  right: 0;
+  right: -3px;
   top: 0;
+  z-index: 1;
   width: 7px;
   height: 100%;
   cursor: col-resize;
 }
-.db-resize:hover {
-  background: var(--primary);
-  opacity: 0.4;
+.db-resize::after {
+  content: '';
+  position: absolute;
+  top: 6px;
+  bottom: 6px;
+  left: 2px;
+  width: 3px;
+  border-radius: 2px;
+}
+.db-column-header:hover .db-resize::after {
+  background: var(--border);
+}
+.db-resize:hover::after,
+.db-resize:active::after {
+  background: var(--primary) !important;
+}
+/* The row checkbox: the first 30 pixels of every title cell and of the Name header. */
+.db-row-check {
+  display: inline-flex;
+  width: 30px;
+  height: 100%;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+}
+.db-row-check .db-check {
+  width: 14px;
+  height: 14px;
 }
 .db-grid-row {
   display: flex;
 }
 .db-grid-cell {
-  height: 44px;
+  height: 36px;
   display: flex;
   align-items: center;
   border-right: 1px solid var(--border);
@@ -77,6 +116,69 @@
   flex-shrink: 0;
   color: var(--muted-foreground);
   padding: 5px;
+}
+.db-grid .db-cell-edit {
+  display: inline-grid;
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  place-items: center;
+  border-radius: 5px;
+}
+.db-grid .db-cell-edit svg {
+  width: 13px;
+  height: 13px;
+}
+.db-grid .db-cell-edit:hover {
+  background: var(--muted);
+  color: var(--foreground);
+}
+/* The title cell: checkbox, name, then Open and the row menu over the end of the name on hover.
+ * Its pencil stays in the tree for Enter, but out of sight: double-click or Enter edits the name. */
+.db-grid .db-title-cell {
+  padding-left: 0;
+  padding-right: 6px;
+}
+.db-title-cell .db-cell-edit {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+.db-title-cell [data-cell-text] > button {
+  line-height: 17px;
+}
+.db-title-actions {
+  position: absolute;
+  top: 50%;
+  right: 6px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-left: 6px;
+  transform: translateY(-50%);
+  background: inherit;
+  opacity: 0;
+}
+.db-title-cell:hover .db-title-actions,
+.db-grid:focus-visible .db-title-actions,
+.db-title-actions:focus-within {
+  opacity: 1;
+}
+.db-title-actions [data-row-actions] {
+  width: 22px;
+  height: 22px;
+  min-width: 22px;
+}
+.db-title-actions [data-row-actions] svg {
+  width: 14px;
+  height: 14px;
+}
+@media (hover: none) {
+  .db-title-actions {
+    opacity: 1;
+  }
 }
 .db-grid-cell:hover .db-cell-edit,
 .db-grid-cell:focus-within .db-cell-edit,
@@ -108,7 +210,7 @@ select.db-cell-input[multiple] {
 .db-grid-totals {
   position: sticky;
   bottom: 0;
-  height: 44px;
+  height: 36px;
   background: var(--muted);
   z-index: 10;
   display: flex;
@@ -167,12 +269,6 @@ select.db-cell-input[multiple] {
 .db-property-value:focus-within .db-cell-edit {
   opacity: 1;
 }
-.db-row-peek [data-slot='sheet-close'] {
-  z-index: 20;
-}
-.db-row-peek .atlas-header {
-  padding-right: 56px;
-}
 
 .db-cell-edit:focus-visible,
 .db-controls :is(input, select, textarea, button):focus-visible {
@@ -185,6 +281,34 @@ select.db-cell-input[multiple] {
 .db-controls input,
 .db-controls textarea {
   background: var(--background);
+}
+/* Bulk actions float over the bottom of the table while rows are checked, so the rows never move. */
+.db-bulk-bar {
+  position: absolute;
+  bottom: 12px;
+  left: 50%;
+  z-index: 14;
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  width: max-content;
+  max-width: calc(100% - 24px);
+  min-height: 40px;
+  padding: 3px 4px 3px 14px;
+  transform: translateX(-50%);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--popover);
+  color: var(--popover-foreground);
+  box-shadow: var(--shadow-raised);
+  font-size: 13px;
+}
+.db-bulk-bar > .ml-auto {
+  margin-left: 8px;
+}
+.db-bulk-count {
+  margin-right: 8px;
+  font-weight: 600;
 }
 @media (max-width: 640px) {
   .db-grid {

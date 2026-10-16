@@ -124,12 +124,16 @@ export type ViewConfig = {
 export type ViewRequest = ViewConfig & {
   /** The viewer's calendar day, for the relative date conditions. The server uses its own UTC day when absent. */
   today?: string;
+  /** The viewer's IANA time zone. A date filter on a datetime compares the day it falls on there. UTC when absent. */
+  timeZone?: string;
   search?: string;
   cursor?: string | null;
   limit?: number;
   rowIds?: string[];
   nested?: boolean;
   dateRange?: { propertyId: string; endPropertyId?: string; start: string; end: string };
+  /** Set by the server, never by a client: the option and member names that choice and person sorts order by. */
+  labels?: Record<string, Record<string, string>>;
 };
 export type DatabaseRow = {
   _id: string;
@@ -150,6 +154,8 @@ export type DatabaseRow = {
   contextOnly?: boolean;
   hasChildren?: boolean;
   nestedKeys?: CellValue[];
+  /** The row's position in a flat view, as the server sorted it. Live updates merge rows by these keys. */
+  sortKeys?: CellValue[];
   searchText: string;
   computedErrors?: Record<string, string>;
   relations?: Record<
@@ -198,17 +204,28 @@ export function localDay(now = new Date()) {
   const pad = (n: number) => String(n).padStart(2, '0');
   return `${now.getFullYear()}-${pad(now.getMonth() + 1)}-${pad(now.getDate())}`;
 }
+/** The viewer's IANA time zone, sent as the request's `timeZone` with `today`. */
+export function viewerZone() {
+  return Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC';
+}
 export const automatic = (type: PropertyType) =>
   ['created_time', 'created_by', 'edited_time', 'edited_by', 'unique_id', 'rollup', 'formula'].includes(type);
 
+/**
+ * A value as plain text, for editing drafts, copying, CSV export and type conversion. Dates stay ISO so
+ * the text parses back; screens format them with presentValue. A checkbox reads Yes or No, which
+ * parseCell and the CSV importer both accept.
+ */
 export function displayValue(value: CellValue | undefined, property?: Property): string {
   if (value == null) return '';
+  if (typeof value === 'boolean') return value ? 'Yes' : 'No';
   if (Array.isArray(value))
     return value.map((v) => property?.settings?.options?.find((o) => o.id === v)?.name ?? v).join(', ');
   if (typeof value === 'object') return `${value.start}${value.end ? ` → ${value.end}` : ''}`;
   if (property?.type === 'number' && typeof value === 'number') {
     const format = property.settings?.format;
-    if (format === 'percent') return `${value * 100}%`;
+    // 0.29 * 100 is 28.999999999999996 in floating point; twelve significant digits drop that noise.
+    if (format === 'percent') return `${Number((value * 100).toPrecision(12))}%`;
     if (format === 'currency')
       return new Intl.NumberFormat(property.settings?.currency === '$' ? 'en-US' : 'en-IN', {
         style: 'currency',
@@ -264,6 +281,8 @@ export function instantMs(value: string): number {
 
 export function rowKeys(row: DatabaseRow, request: ViewRequest): CellValue[] {
   if (request.nested && row.nestedKeys) return row.nestedKeys;
+  // Labels the server sorted by (option and member names) are not on the row, so its own keys win.
+  if (!request.nested && row.sortKeys) return row.sortKeys;
   const sorts = request.sorts ?? [];
   const values = sorts.length
     ? sorts.map((s) => {

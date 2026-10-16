@@ -14,6 +14,7 @@ import { Sheet, SheetContent, SheetHeader, SheetTitle } from '@/components/ui/sh
 import { useIsMobile } from '@/hooks/use-mobile';
 import { Avatar } from '@/shell/Avatar';
 import { useWorkspace, isAdmin } from '@/shell/workspace';
+import { ConfirmDialog } from '@/databases/Confirm';
 import { errorText } from '@/lib/errors';
 import { cn } from '@/lib/utils';
 import { Markdown } from './Markdown';
@@ -27,7 +28,7 @@ type Item = FunctionReturnType<typeof api.messages.list>['page'][number];
 function useSend() {
   const w = useWorkspace();
   const { user } = useAuth();
-  return useMutation(api.messages.send).withOptimisticUpdate((store, a) => {
+  return useMutation(api.messages.deliver).withOptimisticUpdate((store, a) => {
     const now = Date.now();
     const temp: Item = {
       message: {
@@ -60,6 +61,29 @@ function useSend() {
   });
 }
 
+type Reach = { notTold: { id: Id<'members'>; name: string; canShare: boolean }[]; nobodyTold: boolean };
+
+const names = (xs: string[]) => (xs.length < 2 ? xs.join('') : `${xs.slice(0, -1).join(', ')} and ${xs[xs.length - 1]}`);
+
+/** Tell the sender who a message did not reach. An admin can let the people it missed in from there. */
+function useReport() {
+  const share = useMutation(api.messages.shareMention);
+  return (messageId: Id<'messages'>, r: Reach) => {
+    if (r.notTold.length) {
+      const open = r.notTold.filter((x) => x.canShare);
+      const letIn = () =>
+        Promise.all(open.map((x) => share({ messageId, memberId: x.id })))
+          .then(() => toast.success(`Shared with ${names(open.map((x) => x.name))}, and told`))
+          .catch((e) => toast.error(errorText(e)));
+      toast.warning(`${names(r.notTold.map((x) => x.name))} can’t see this channel, so ${r.notTold.length === 1 ? 'they weren’t' : 'none of them were'} told.`, {
+        duration: 12_000,
+        ...(open.length ? { action: { label: open.length === 1 ? `Let ${open[0].name} in` : 'Let them in', onClick: () => void letIn() } } : {}),
+      });
+    }
+    if (r.nobodyTold) toast.info('Nobody was asked. Mention someone with @ so your question reaches them.');
+  };
+}
+
 /** When it was said: imported history keeps its original time. */
 const at = (m: { createdAt?: number; _creationTime: number }) => m.createdAt ?? m._creationTime;
 
@@ -68,6 +92,7 @@ export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
   const info = useQuery(api.messages.channel, { channelId });
   const { results, status, loadMore } = usePaginatedQuery(api.messages.list, { channelId }, { initialNumItems: 40 });
   const send = useSend();
+  const report = useReport();
   const [params, setParams] = useSearchParams();
   const threadId = params.get('m') as Id<'messages'> | null;
   const composer = useRef<ComposerHandle>(null);
@@ -156,7 +181,8 @@ export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
           onArrowUpEmpty={() => canPost && mineLast && setEditing(mineLast.message._id)}
           onSend={async (body, { needsReply }) => {
             try {
-              await send({ channelId, body, needsReply });
+              const sent = await send({ channelId, body, needsReply });
+              report(sent.id, sent);
             } catch (e) {
               toast.error(errorText(e));
               throw e;
@@ -216,6 +242,7 @@ function Thread({ rootId, canPost }: { rootId: Id<'messages'>; canPost: boolean 
   const [shown, setShown] = useState(REPLY_PAGE);
   const t = useQuery(api.messages.thread, { rootId, limit: shown });
   const send = useSend();
+  const report = useReport();
   const [editing, setEditing] = useState<Id<'messages'> | null>(null);
   const feedRef = useRef<HTMLDivElement>(null);
   const onFeedScroll = useFeedScroll(feedRef, t?.replies.slice(-1)[0]?.message._id, t?.replies.length ?? 0, editing !== null);
@@ -257,7 +284,8 @@ function Thread({ rootId, canPost }: { rootId: Id<'messages'>; canPost: boolean 
           disabled={!canPost}
           onSend={async (body) => {
             try {
-              await send({ channelId: t.root.message.channelId, body, parentId: rootId });
+              const sent = await send({ channelId: t.root.message.channelId, body, parentId: rootId });
+              report(sent.id, sent);
             } catch (e) {
               toast.error(errorText(e));
               throw e;
@@ -316,9 +344,13 @@ function Message({
   const edit = useMutation(api.messages.edit);
   const remove = useMutation(api.messages.remove);
   const resolve = useMutation(api.messages.resolve);
+  const report = useReport();
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const mine = m.authorId === w.me._id;
-  const canEdit = canWrite && mine;
-  const canDelete = canWrite && (mine || isAdmin(w));
+  // A deleted root stays for its replies, but there is nothing left in it to change.
+  const gone = m.deletedAt !== undefined;
+  const canEdit = canWrite && mine && !gone;
+  const canDelete = canWrite && (mine || isAdmin(w)) && !gone;
   const time = format(at(m), 'HH:mm');
   const act = (p: Promise<unknown>) => p.catch((e) => toast.error(errorText(e)));
   const editor = useRef<HTMLDivElement>(null);
@@ -360,12 +392,13 @@ function Message({
         {!inThread && onThread && <DropdownMenuItem onClick={onThread}><MessageSquareReply />Reply in thread</DropdownMenuItem>}
         {m.needsReply && canWrite && <DropdownMenuItem onClick={() => void act(resolve({ id: m._id, resolved: !m.resolved }))}><CheckCircle2 />{m.resolved ? 'Reopen question' : 'Mark answered'}</DropdownMenuItem>}
         {canEdit && <DropdownMenuItem onClick={onEdit}><Pencil />Edit</DropdownMenuItem>}
-        {canDelete && <DropdownMenuItem variant="destructive" onClick={() => void act(remove({ id: m._id }))}><Trash2 />Delete</DropdownMenuItem>}
+        {canDelete && <DropdownMenuItem variant="destructive" onClick={() => setConfirmDelete(true)}><Trash2 />Delete</DropdownMenuItem>}
       </DropdownMenuContent>
     </DropdownMenu>
   );
 
   return (
+    <>
     <article
       tabIndex={0}
       className={cn(
@@ -410,7 +443,7 @@ function Message({
               onSend={async (body) => {
                 // Close only once the edit has landed; on failure the editor stays open with the text.
                 try {
-                  await edit({ id: m._id, body });
+                  report(m._id, await edit({ id: m._id, body }));
                 } catch (e) {
                   toast.error(errorText(e));
                   throw e;
@@ -466,7 +499,7 @@ function Message({
                   </DropdownMenuItem>
                 )}
                 {canDelete && (
-                  <DropdownMenuItem variant="destructive" onClick={() => void act(remove({ id: m._id }))}>
+                  <DropdownMenuItem variant="destructive" onClick={() => setConfirmDelete(true)}>
                     <Trash2 /> Delete
                   </DropdownMenuItem>
                 )}
@@ -476,5 +509,19 @@ function Message({
         </div>
       )}
     </article>
+    <ConfirmDialog
+      open={confirmDelete}
+      onOpenChange={setConfirmDelete}
+      title="Delete this message?"
+      description={
+        m.replyCount
+          ? 'Its replies stay. The message itself is replaced with a note that it was deleted, for everyone.'
+          : 'It goes for everyone, and this can’t be undone.'
+      }
+      confirmLabel="Delete"
+      destructive
+      onConfirm={() => remove({ id: m._id })}
+    />
+    </>
   );
 }

@@ -1,15 +1,16 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState, useSyncExternalStore } from 'react';
 import { useConvex, useMutation, useQuery } from 'convex/react';
 import { Link, useParams } from 'react-router';
 import { toast } from 'sonner';
 import { useAuth } from '@workos-inc/authkit-react';
-import { ChevronDown, ChevronUp, ExternalLink, History, ChevronRight } from 'lucide-react';
+import { ChevronDown, ChevronRight, ChevronUp, History, Maximize2, Pin, PinOff, X } from 'lucide-react';
 import '@blocknote/shadcn/style.css';
 import './record.css';
 import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
 import { Breadcrumb } from '@/components/ui/breadcrumb';
+import { SheetClose } from '@/components/ui/sheet';
 import { PageHeader } from '@/shell/PageHeader';
 import { homeCrumb } from '@/shell/crumbs';
 import { useWorkspace } from '@/shell/workspace';
@@ -20,17 +21,33 @@ import { uploadDocumentAttachment } from '@/knowledge/attachments';
 import { errorText } from '@/lib/errors';
 import { Cell } from './Cell';
 import { RowMenu } from './Subitems';
-import { isEmptyValue, isHeaderPill, recordGroup, recordGroupLabel, type RecordGroup } from './presentation';
+import { ConfirmDialog } from './Confirm';
+import { PropertyIcon } from './PropertyIcon';
+import { formatStamp, isPinned, leadProperty, presentValue, recordBlock, undoLabel, withPin } from './presentation';
 import { requestForView } from '../../shared/databaseViewRequest';
 import {
   displayValue,
   localDay,
+  viewerZone,
   type CellValue,
   type DatabaseRow,
   type Property,
   type ViewConfig,
   type Values,
 } from '../../shared/databases';
+
+/** Below the two-column layout, the property list sits above the page body and is cut short. */
+const narrowQuery = '(max-width: 1023px)';
+function useNarrow() {
+  return useSyncExternalStore(
+    (change) => {
+      const query = window.matchMedia(narrowQuery);
+      query.addEventListener('change', change);
+      return () => query.removeEventListener('change', change);
+    },
+    () => window.matchMedia(narrowQuery).matches,
+  );
+}
 
 const Editor = lazy(() => import('@/docs/DocEditor').then((m) => ({ default: m.DocEditor })));
 export type RowData = {
@@ -65,7 +82,7 @@ async function rowOrder(client: ReturnType<typeof useConvex>, data: RowData): Pr
   for (let page = 0; page < 25; page++) {
     const result: { rows: DatabaseRow[]; cursor: string | null } = await client.query(api.databases.view, {
       databaseId: data.database._id,
-      request: { ...request, today: localDay(), limit: 100, cursor },
+      request: { ...request, today: localDay(), timeZone: viewerZone(), limit: 100, cursor },
     });
     ids.push(...result.rows.map((row) => row._id));
     if (!result.cursor) break;
@@ -101,6 +118,8 @@ export function RowContent({
   const page = useQuery(api.docs.get, pageId ? { docId: pageId } : 'skip');
   const client = useConvex();
   const appendFiles = useMutation(api.databases.appendFiles);
+  const saveProperties = useMutation(api.databases.properties);
+  const narrow = useNarrow();
   const update = useMutation(api.databases.rowsUpdate).withOptimisticUpdate((store, args) => {
     const cached = store.getQuery(api.databases.row, { databaseId, rowId });
     if (cached)
@@ -179,8 +198,8 @@ export function RowContent({
         </Link>
       </div>
     );
-  const title = database.properties.find((p) => p.type === 'title')!;
-  const titleText = displayValue(row.values[title.id]);
+  const titleProperty = database.properties.find((p) => p.type === 'title')!;
+  const titleText = displayValue(row.values[titleProperty.id]);
   const editable = data.canEdit && !database.conversion;
   const commitValue = (propertyId: string) => (value: CellValue) => {
     void run(() => ({ [propertyId]: value }));
@@ -257,32 +276,85 @@ export function RowContent({
       {stepLink(next, 'Next row', <ChevronDown />)}
     </div>
   );
-  const pills = database.properties.filter(isHeaderPill).slice(0, 3);
-  const rail = (
-    <PropertyRail
-      properties={database.properties.filter((p) => p.type !== 'title' && !isHeaderPill(p))}
+  const lead = leadProperty(database.properties);
+  const canPin = editable;
+  const pin = (id: string, pinned: boolean) =>
+    void saveProperties({ databaseId, properties: withPin(database.properties, id, pinned) }).catch((e) =>
+      toast.error(errorText(e)),
+    );
+  const block = (
+    <PropertyBlock
+      properties={database.properties}
       row={row}
       cell={cell}
-      compact={side}
+      limit={side || narrow ? 8 : undefined}
+      onPin={canPin ? pin : undefined}
     />
   );
+  const title = (
+    <RecordTitle
+      key={rowId}
+      value={titleText}
+      readOnly={!editable}
+      onSave={(text) => {
+        if (text !== titleText) void run(() => ({ [titleProperty.id]: text }));
+      }}
+    />
+  );
+  const leadPill = lead && (
+    <div className="record-lead" title={lead.name}>
+      <span className="sr-only">{lead.name}: </span>
+      {cell(lead)}
+    </div>
+  );
+  const body = pageId ? (
+    <Suspense fallback={<p className="text-sm text-muted-foreground">Opening page…</p>}>
+      <section aria-label="Page body" className="record-body">
+        <Editor
+          key={`${pageId}:${generation}`}
+          docId={pageId}
+          workspaceId={database.workspaceId}
+          editable={data.canEdit}
+        />
+      </section>
+    </Suspense>
+  ) : (
+    <p className="text-sm text-muted-foreground">Preparing the page…</p>
+  );
+  const hasFiles = database.properties.some((p) => p.type === 'files');
   if (side)
     return (
       <div className="record-peek min-w-0">
-        <header className="flex items-center gap-2 border-b border-border/70 px-4 py-2.5">
+        <header className="record-peek-bar">
           <nav aria-label="Breadcrumb" className="min-w-0 flex-1">
             <Breadcrumb items={[homeCrumb(w, database.projectId), { label: database.name, to: base }]} />
           </nav>
           {stepper}
-          <Button size="sm" variant="ghost" render={<Link to={`${base}/rows/${rowId}`} />}>
-            <ExternalLink />
-            Open full page
+          <Button
+            size="icon-sm"
+            variant="ghost"
+            aria-label="Open full page"
+            title="Open full page"
+            render={<Link to={`${base}/rows/${rowId}`} />}
+          >
+            <Maximize2 />
           </Button>
+          <SheetClose render={<Button size="icon-sm" variant="ghost" aria-label="Close" title="Close" />}>
+            <X />
+          </SheetClose>
         </header>
-        <div className="space-y-5 px-5 pt-5 pb-8">
-          <h2 className="record-title text-2xl">{titleText || 'Untitled'}</h2>
-          {pills.length > 0 && <div className="record-pills">{pills.map((p) => cell(p))}</div>}
-          {rail}
+        <div className="record-peek-content">
+          <div className="space-y-3">
+            {title}
+            {leadPill}
+          </div>
+          {block}
+          {body}
+          {pageId && hasFiles && (
+            <div id={`attachments-${rowId}`}>
+              <DocumentAttachments docId={pageId} canEdit={data.canEdit} />
+            </div>
+          )}
           <CommentBox data={data} rowId={rowId} compact />
         </div>
       </div>
@@ -307,37 +379,22 @@ export function RowContent({
         </p>
       )}
       <div className="record-layout mx-auto w-full max-w-6xl">
-        <main className="record-main min-w-0 space-y-8">
-          <RecordTitle
-            key={rowId}
-            value={titleText}
-            readOnly={!editable}
-            onSave={(text) => {
-              if (text !== titleText) void run(() => ({ [title.id]: text }));
-            }}
-          />
-          {pills.length > 0 && <div className="record-pills">{pills.map((p) => cell(p))}</div>}
-          {pageId ? (
-            <Suspense fallback={<p className="text-base text-muted-foreground">Opening editor…</p>}>
-              <section aria-label="Page body" className="record-body">
-                <Editor
-                  key={`${pageId}:${generation}`}
-                  docId={pageId}
-                  workspaceId={database.workspaceId}
-                  editable={data.canEdit}
-                />
-              </section>
-            </Suspense>
-          ) : (
-            <p className="text-base text-muted-foreground">Preparing notes…</p>
-          )}
+        <div className="record-head min-w-0 space-y-3">
+          {title}
+          {leadPill}
+        </div>
+        <aside aria-label="Record properties" className="record-rail min-w-0">
+          {block}
+        </aside>
+        <main className="record-main min-w-0 space-y-10">
+          {body}
           {pageId && (
             <div id={`attachments-${rowId}`}>
               <DocumentAttachments docId={pageId} canEdit={data.canEdit} />
             </div>
           )}
-          <Activity data={data} rowId={rowId} />
           <CommentBox data={data} rowId={rowId} />
+          <Activity data={data} rowId={rowId} />
           {pageId && (
             <div className="flex flex-wrap items-center gap-2 border-t border-border/70 pt-4">
               <Button size="sm" variant="ghost" onClick={() => setRevisions(!revisions)}>
@@ -350,9 +407,6 @@ export function RowContent({
             <RevisionHistory doc={page.doc} canEdit={data.canEdit} onRestored={() => setGeneration((g) => g + 1)} />
           )}
         </main>
-        <aside aria-label="Record properties" className="record-rail min-w-0">
-          {rail}
-        </aside>
       </div>
     </div>
   );
@@ -404,168 +458,194 @@ function RecordTitle({
   );
 }
 
-const groupOrder: RecordGroup[] = ['dates', 'people', 'details'];
-
-/** Properties grouped by type. Empty ones fold away; automatic and formula properties sit in Advanced. */
-function PropertyRail({
+/**
+ * The row's properties as one compact list: pinned first, then filled ones in property order. Empty
+ * ones fold behind "Show N empty", and automatic ones sit in Advanced. With a limit (the peek, narrow
+ * screens) the filled list is cut short, so the page body stays near the top.
+ */
+function PropertyBlock({
   properties,
   row,
   cell,
-  compact,
+  limit,
+  onPin,
 }: {
   properties: Property[];
   row: DatabaseRow;
   cell: (p: Property) => React.ReactNode;
-  compact: boolean;
+  limit?: number;
+  onPin?: (id: string, pinned: boolean) => void;
 }) {
+  const [showAll, setShowAll] = useState(false);
   const [showEmpty, setShowEmpty] = useState(false);
   const [advanced, setAdvanced] = useState(false);
-  const shown = (p: Property) => !isEmptyValue(row.values[p.id]) || p.settings?.hideWhenEmpty === false;
-  const advancedProps = properties.filter((p) => recordGroup(p) === 'advanced');
-  const empties = properties.filter((p) => recordGroup(p) !== 'advanced' && !shown(p));
+  const { pinned, filled, empty, advanced: automaticProps } = recordBlock(properties, row.values);
+  const cut = limit !== undefined && !showAll && filled.length > limit;
+  const shown = cut ? filled.slice(0, limit) : filled;
+  const item = (p: Property) => {
+    const isPin = isPinned(p);
+    return (
+      <div key={p.id} className="record-prop">
+        <dt className="record-prop-label" title={p.name}>
+          <PropertyIcon type={p.type} />
+          <span className="truncate">{p.name}</span>
+        </dt>
+        <dd className="record-prop-value">{cell(p)}</dd>
+        {onPin && (
+          <button
+            type="button"
+            className="record-pin"
+            data-pinned={isPin || undefined}
+            aria-label={isPin ? `Unpin ${p.name}` : `Pin ${p.name} to the top`}
+            title={isPin ? 'Unpin' : 'Pin to the top'}
+            onClick={() => onPin(p.id, !isPin)}
+          >
+            {isPin ? <PinOff aria-hidden /> : <Pin aria-hidden />}
+          </button>
+        )}
+      </div>
+    );
+  };
   return (
-    <div className={compact ? 'space-y-4' : 'space-y-6'}>
-      {groupOrder.map((group) => {
-        const items = properties.filter((p) => recordGroup(p) === group);
-        const visible = items.filter(shown);
-        if (!visible.length && !(showEmpty && items.length)) return null;
-        return (
-          <section key={group} aria-labelledby={`rail-${group}`} className="record-group">
-            <h2 id={`rail-${group}`} className="record-group-title">
-              {recordGroupLabel[group]}
-            </h2>
-            <dl className="record-props">
-              {(showEmpty ? items : visible).map((p) => (
-                <div key={p.id} className="record-prop" data-empty={!shown(p) || undefined}>
-                  <dt className="record-prop-label" title={p.name}>
-                    {p.name}
-                  </dt>
-                  <dd className="record-prop-value">{cell(p)}</dd>
-                </div>
-              ))}
-            </dl>
-          </section>
-        );
-      })}
-      {!!empties.length && (
-        <button
-          type="button"
-          className="record-fold"
-          aria-expanded={showEmpty}
-          onClick={() => setShowEmpty(!showEmpty)}
-        >
-          <ChevronRight className={showEmpty ? 'rotate-90' : ''} aria-hidden />
-          {showEmpty ? 'Hide empty fields' : `Show ${empties.length} empty field${empties.length === 1 ? '' : 's'}`}
-        </button>
+    <div className="record-block">
+      {pinned.length > 0 && (
+        <dl className="record-props record-props-pinned" aria-label="Pinned properties">
+          {pinned.map(item)}
+        </dl>
       )}
-      {!!advancedProps.length && (
-        <section aria-label="Advanced" className="record-group">
+      {shown.length > 0 && (
+        <dl className="record-props" aria-label="Properties">
+          {shown.map(item)}
+        </dl>
+      )}
+      {showEmpty && empty.length > 0 && (
+        <dl className="record-props" aria-label="Empty properties">
+          {empty.map(item)}
+        </dl>
+      )}
+      <div className="record-folds">
+        {cut && (
+          <button type="button" className="record-fold" onClick={() => setShowAll(true)}>
+            <ChevronDown aria-hidden />
+            Show {filled.length - shown.length} more
+          </button>
+        )}
+        {limit !== undefined && showAll && filled.length > limit && (
+          <button type="button" className="record-fold" onClick={() => setShowAll(false)}>
+            <ChevronUp aria-hidden />
+            Show fewer
+          </button>
+        )}
+        {empty.length > 0 && (
+          <button
+            type="button"
+            className="record-fold"
+            aria-expanded={showEmpty}
+            onClick={() => setShowEmpty(!showEmpty)}
+          >
+            <ChevronRight className={showEmpty ? 'rotate-90' : ''} aria-hidden />
+            {showEmpty ? 'Hide empty' : `Show ${empty.length} empty`}
+          </button>
+        )}
+        {automaticProps.length > 0 && (
           <button type="button" className="record-fold" aria-expanded={advanced} onClick={() => setAdvanced(!advanced)}>
             <ChevronRight className={advanced ? 'rotate-90' : ''} aria-hidden />
             Advanced
-            <span className="ml-auto font-mono text-xs text-muted-foreground">
-              {advancedProps.length} formulas and IDs
-            </span>
+            <span className="text-muted-foreground tabular-nums">{automaticProps.length}</span>
           </button>
-          {advanced && (
-            <dl className="record-props">
-              {advancedProps.map((p) => (
-                <div key={p.id} className="record-prop">
-                  <dt className="record-prop-label" title={p.name}>
-                    {p.name}
-                  </dt>
-                  <dd className="record-prop-value">{cell(p)}</dd>
-                </div>
-              ))}
-            </dl>
-          )}
-        </section>
+        )}
+      </div>
+      {advanced && automaticProps.length > 0 && (
+        <dl className="record-props" aria-label="Advanced properties">
+          {automaticProps.map(item)}
+        </dl>
       )}
     </div>
   );
 }
 
+type Change = {
+  _id: string;
+  propertyId: string;
+  before: CellValue;
+  after: CellValue;
+  author: string;
+  at: number;
+  batchId: string;
+  undoneBy?: string;
+  /** Rows the change's batch touched; Undo reverts all of them. */
+  batchRows: number;
+  batchMore: boolean;
+};
+
 function Activity({ data, rowId }: { data: RowData; rowId: Id<'databaseRows'> }) {
   const [cursor, setCursor] = useState<string>();
   const [previous, setPrevious] = useState<(string | undefined)[]>([]);
+  const [confirming, setConfirming] = useState<Change | null>(null);
   const records = useQuery(api.databases.history, { databaseId: data.database._id, rowId, cursor });
   const undo = useMutation(api.databases.undo);
+  const revert = async (c: Change) => {
+    const undoId = crypto.randomUUID();
+    let next: string | undefined;
+    let conflicts = 0;
+    do {
+      const r = await undo({ databaseId: data.database._id, batchId: c.batchId, cursor: next, undoId });
+      next = r.cursor ?? undefined;
+      conflicts += r.conflicts;
+    } while (next);
+    toast.success(conflicts ? `Undone. ${conflicts} later changes kept.` : 'Undone');
+  };
   return (
     <section className="space-y-3" aria-labelledby="record-activity">
       <h2 id="record-activity" className="record-section-title">
         Activity
       </h2>
       <ol className="space-y-3">
-        {records?.page.map(
-          (c: {
-            _id: string;
-            propertyId: string;
-            before: CellValue;
-            after: CellValue;
-            author: string;
-            at: number;
-            batchId: string;
-            undoneBy?: string;
-          }) => {
-            const property = data.database.properties.find((p) => p.id === c.propertyId);
-            const label =
-              property?.name ??
-              (c.propertyId === '__created'
-                ? 'Row created'
-                : c.propertyId === '__archived'
-                  ? 'Archived'
-                  : c.propertyId === '__order'
-                    ? 'Order'
-                    : 'Removed property');
-            return (
-              <li key={c._id} className="record-activity-item">
-                <span className="record-activity-dot" aria-hidden />
-                <div className="min-w-0 flex-1 space-y-0.5">
-                  <p className="text-sm">
-                    <span className="font-medium">{label}</span>
-                    {c.propertyId !== '__created' && (
-                      <span className="text-ink-600">
-                        {' '}
-                        · {displayValue(c.before, property) || 'Empty'} → {displayValue(c.after, property) || 'Empty'}
-                      </span>
-                    )}
-                  </p>
-                  <p className="text-xs text-muted-foreground">
-                    {c.author} · {new Date(c.at).toLocaleString()}
-                  </p>
-                  {data.canEdit && !c.undoneBy && (
-                    <button
-                      type="button"
-                      className="text-xs font-medium text-primary"
-                      onClick={async () => {
-                        try {
-                          const undoId = crypto.randomUUID();
-                          let next: string | undefined;
-                          let conflicts = 0;
-                          do {
-                            const r = await undo({
-                              databaseId: data.database._id,
-                              batchId: c.batchId,
-                              cursor: next,
-                              undoId,
-                            });
-                            next = r.cursor ?? undefined;
-                            conflicts += r.conflicts;
-                          } while (next);
-                          toast.success(conflicts ? `Undone. ${conflicts} later changes kept.` : 'Batch undone');
-                        } catch (e) {
-                          toast.error(errorText(e));
-                        }
-                      }}
-                    >
-                      Undo this batch
-                    </button>
+        {records?.page.map((c: Change) => {
+          const property = data.database.properties.find((p) => p.id === c.propertyId);
+          const label =
+            property?.name ??
+            (c.propertyId === '__created'
+              ? 'Row created'
+              : c.propertyId === '__archived'
+                ? 'Archived'
+                : c.propertyId === '__order'
+                  ? 'Order'
+                  : 'Removed property');
+          const wording = undoLabel(c);
+          return (
+            <li key={c._id} className="record-activity-item">
+              <span className="record-activity-dot" aria-hidden />
+              <div className="min-w-0 flex-1 space-y-0.5">
+                <p className="text-sm">
+                  <span className="font-medium">{label}</span>
+                  {c.propertyId !== '__created' && property && (
+                    <span className="text-muted-foreground">
+                      {' '}
+                      · {presentValue(c.before, property) || 'Empty'} → {presentValue(c.after, property) || 'Empty'}
+                    </span>
                   )}
-                </div>
-              </li>
-            );
-          },
-        )}
+                </p>
+                <p className="text-xs text-muted-foreground">
+                  {c.author} · {formatStamp(c.at)}
+                  {wording.note && ` · ${wording.note}`}
+                </p>
+                {data.canEdit && !c.undoneBy && (
+                  <button
+                    type="button"
+                    className="text-xs font-medium text-primary"
+                    onClick={() => {
+                      if (wording.note) setConfirming(c);
+                      else void revert(c).catch((e) => toast.error(errorText(e)));
+                    }}
+                  >
+                    {wording.button}
+                  </button>
+                )}
+              </div>
+            </li>
+          );
+        })}
       </ol>
       {records && records.page.length === 0 && <p className="text-sm text-muted-foreground">No changes yet.</p>}
       {(previous.length > 0 || (records && !records.isDone)) && (
@@ -596,6 +676,24 @@ function Activity({ data, rowId }: { data: RowData; rowId: Id<'databaseRows'> })
           )}
         </div>
       )}
+      <ConfirmDialog
+        open={!!confirming}
+        onOpenChange={(open) => {
+          if (!open) setConfirming(null);
+        }}
+        title={confirming ? `${undoLabel(confirming).button}?` : 'Undo'}
+        description={
+          confirming
+            ? `This change was made to ${confirming.batchRows.toLocaleString('en-IN')}${confirming.batchMore ? '+' : ''} rows at once, for example by an import or a bulk edit. Undo reverts it on every one of those rows, not only this one. Later edits are kept.`
+            : ''
+        }
+        confirmLabel={confirming ? undoLabel(confirming).button : 'Undo'}
+        destructive
+        onConfirm={async () => {
+          if (confirming) await revert(confirming);
+          setConfirming(null);
+        }}
+      />
     </section>
   );
 }
@@ -609,18 +707,12 @@ function CommentBox({ data, rowId, compact = false }: { data: RowData; rowId: Id
   const add = useMutation(api.databasePages.comment);
   const remove = useMutation(api.databasePages.removeComment);
   const [busy, setBusy] = useState(false);
-  const shown = compact ? comments?.page.slice(0, 2) : comments?.page;
+  const heading = `record-comments-${rowId}`;
   return (
-    <section
-      className="space-y-4"
-      aria-labelledby={compact ? undefined : 'record-comments'}
-      aria-label={compact ? 'Comments' : undefined}
-    >
-      {!compact && (
-        <h2 id="record-comments" className="record-section-title">
-          Comments
-        </h2>
-      )}
+    <section className="space-y-4" aria-labelledby={heading}>
+      <h2 id={heading} className="record-section-title">
+        Comments
+      </h2>
       {data.canComment && (
         <form
           className="record-composer"
@@ -661,10 +753,10 @@ function CommentBox({ data, rowId, compact = false }: { data: RowData; rowId: Id
           </div>
         </form>
       )}
-      {!compact && comments && comments.page.length === 0 && (
+      {comments && comments.page.length === 0 && !data.canComment && (
         <p className="text-sm text-muted-foreground">No comments yet.</p>
       )}
-      {shown?.map(
+      {comments?.page.map(
         (c: {
           _id: Id<'databaseComments'>;
           body: string;
@@ -679,9 +771,7 @@ function CommentBox({ data, rowId, compact = false }: { data: RowData; rowId: Id
             <div className="min-w-0 flex-1">
               <p className="text-sm font-medium">
                 {c.author}
-                <span className="ml-2 text-xs font-normal text-muted-foreground">
-                  {new Date(c._creationTime).toLocaleString()}
-                </span>
+                <span className="ml-2 text-xs font-normal text-muted-foreground">{formatStamp(c._creationTime)}</span>
               </p>
               <div className="text-[15px] leading-6">
                 <Markdown body={c.body} />
@@ -699,7 +789,7 @@ function CommentBox({ data, rowId, compact = false }: { data: RowData; rowId: Id
           </article>
         ),
       )}
-      {!compact && (
+      {(previous.length > 0 || (comments && !comments.isDone)) && (
         <div className="flex gap-2">
           {previous.length > 0 && (
             <Button

@@ -2,7 +2,8 @@ import { v } from 'convex/values';
 import { mutation, query, type QueryCtx } from './_generated/server';
 import type { Doc } from './_generated/dataModel';
 import { runSettings } from './schema';
-import { assertCan, fail, foreignRun, heardAt, heldRuns, memberOf, requireMember, STALE_RUN_MS } from './lib/access';
+import { assertCan, currentMembers, fail, foreignRun, heardAt, heldRuns, memberOf, requireMember, STALE_RUN_MS } from './lib/access';
+import { takeVisible } from './lib/scan';
 import { accessOut, AGENT_RUNS_DEFAULT, AGENT_RUNS_MAX, agentRunsOn, deviceAccess, deviceFor } from './lib/runPolicy';
 
 /** Device policy only; project agents:edit is still checked when a run starts. */
@@ -12,11 +13,10 @@ export const availability = query({
   handler: async (ctx, { workspaceId }) => {
     const me = await memberOf(ctx, workspaceId);
     if (!me) return [];
-    const agents = await ctx.db.query('members').withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', workspaceId).eq('kind', 'agent')).take(500);
+    const agents = await currentMembers(ctx, workspaceId, 'agent').take(500);
     const cache = new Map<string, Awaited<ReturnType<typeof deviceAccess>>>();
     const out = [];
     for (const agent of agents) {
-      if (agent.removed) continue;
       const device = await deviceFor(ctx, agent);
       let access;
       if (device) {
@@ -72,12 +72,21 @@ export const devices = query({
   handler: async (ctx, { workspaceId }) => {
     const me = await memberOf(ctx, workspaceId);
     if (!me) return [];
-    const keys = await ctx.db.query('apiKeys').withIndex('by_workspaceId', (q) => q.eq('workspaceId', workspaceId)).take(200);
+    // Revoked keys, and keys whose owner has gone, are passed over without using up the 200.
+    const owners = new Map<string, Doc<'members'>>();
+    const { rows: keys } = await takeVisible(
+      ctx.db.query('apiKeys').withIndex('by_workspaceId', (q) => q.eq('workspaceId', workspaceId)).filter((q) => q.eq(q.field('revoked'), false)),
+      200,
+      async (key) => {
+        const owner = await ctx.db.get('members', key.createdBy);
+        if (!owner || owner.removed || owner.kind !== 'human' || owner.workspaceId !== workspaceId) return false;
+        owners.set(key._id, owner);
+        return true;
+      },
+    );
     const out = [];
     for (const key of keys) {
-      if (key.revoked) continue;
-      const owner = await ctx.db.get('members', key.createdBy);
-      if (!owner || owner.removed || owner.kind !== 'human' || owner.workspaceId !== workspaceId) continue;
+      const owner = owners.get(key._id)!;
       const own = owner._id === me._id;
       const usage = [];
       if (own) {

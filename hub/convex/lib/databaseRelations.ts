@@ -55,6 +55,32 @@ export async function resolveRelations(
   return out;
 }
 
+/**
+ * Relation presets (template values and form defaults) as they stand now. A linked row that was deleted
+ * or archived, or a database the writer can no longer see, drops out instead of failing the row.
+ */
+export async function presetRelations(ctx: Ctx, me: Doc<'members'>, properties: Property[], input: Values) {
+  const out = { ...input };
+  for (const p of properties.filter((p) => p.type === 'relation' && Array.isArray(input[p.id]))) {
+    try {
+      await targetFor(ctx, me, p);
+      const kept: string[] = [];
+      for (const ref of input[p.id] as unknown[]) {
+        if (typeof ref !== 'string') continue;
+        try {
+          kept.push(...((await resolveRelations(ctx, me, [p], { [p.id]: [ref] }))[p.id] as string[]));
+        } catch {
+          /* The linked row is gone. */
+        }
+      }
+      out[p.id] = [...new Set(kept)];
+    } catch {
+      delete out[p.id];
+    }
+  }
+  return out;
+}
+
 export async function prepareRelations(
   ctx: MutationCtx,
   me: Doc<'members'>,
@@ -174,7 +200,7 @@ export async function syncRelations(
       if (JSON.stringify(links) !== JSON.stringify(updated)) {
         await record(ctx, me, row, paired, row.values[paired], updated, batchId, database._id, true);
         await ctx.db.patch('databaseRows', targetId, {
-          ...relationTouch(target!, { ...row.values, [paired]: updated }, me),
+          ...relationTouch(target, { ...row.values, [paired]: updated }, me),
         });
       }
       await edge(ctx, targetId, paired, rowId, row.databaseId, add);
@@ -198,12 +224,12 @@ export async function clearIncoming(
     if (!page.length) break;
     for (const e of page) {
       const source = await ctx.db.get('databaseRows', e.sourceId);
-      if (!source) {
+      const database = source && (await ctx.db.get('databases', source.databaseId));
+      // Every edge read is removed, here or by syncRelations; one left behind would be read again on every pass.
+      if (!source || !database) {
         await ctx.db.delete('databaseRelationEdges', e._id);
         continue;
       }
-      const database = await ctx.db.get('databases', source.databaseId);
-      if (!database) continue;
       const values = {
         ...source.values,
         [e.propertyId]: ids(source.values[e.propertyId]).filter((id) => id !== rowId),

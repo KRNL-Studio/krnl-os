@@ -9,15 +9,8 @@ import { Button } from '@/components/ui/button';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
 import { downloadFile } from '@/knowledge/templates';
 import { errorText } from '@/lib/errors';
-import {
-  automatic,
-  displayValue,
-  localDay,
-  type Property,
-  type Values,
-  type ViewRequest,
-} from '../../shared/databases';
-import { csvOptions, csvValues, inferredProperty, readCsv } from '../../shared/databaseCsv';
+import { automatic, localDay, viewerZone, type Property, type Values, type ViewRequest } from '../../shared/databases';
+import { csvCell, csvOptions, csvValues, inferredProperty, readCsv } from '../../shared/databaseCsv';
 import { importMapping } from '../../shared/databaseImport';
 
 type Parsed = ReturnType<typeof readCsv>;
@@ -120,13 +113,7 @@ export function ImportExport({
   };
   const valuesFor = (record: string[]) => {
     const current = mapping.map((p) => (p ? (database.properties.find((old) => old.id === p.id) ?? p) : null));
-    const values = csvValues(record, current);
-    for (const p of current)
-      if (p?.type === 'person' && Array.isArray(values[p.id]))
-        values[p.id] = (values[p.id] as string[]).map(
-          (name) => members.find((m) => m.id === name || m.name.toLowerCase() === name.toLowerCase())?.id ?? name,
-        );
-    return values;
+    return csvValues(record, current, members);
   };
   const start = async () => {
     if (!parsed) return;
@@ -165,7 +152,7 @@ export function ImportExport({
         const page = await backend.query(api.databases.view, {
           databaseId: database._id,
           // Flat: nested pages repeat the ancestors they keep for context, which are not matching rows.
-          request: { ...request, today: localDay(), nested: false, cursor, limit: 500 },
+          request: { ...request, today: localDay(), timeZone: viewerZone(), nested: false, cursor, limit: 500 },
         });
         for (const row of page.rows.filter(
           (r: { _id: string; contextOnly?: boolean }) => !r.contextOnly && !exported.has(r._id),
@@ -173,21 +160,12 @@ export function ImportExport({
           exported.add(row._id);
           rows.push(
             visible.map((p) =>
-              ['person', 'created_by', 'edited_by'].includes(p.type)
-                ? (Array.isArray(row.values[p.id])
-                    ? (row.values[p.id] as string[])
-                    : typeof row.values[p.id] === 'string'
-                      ? [row.values[p.id] as string]
-                      : []
-                  )
-                    .map((id) => members.find((m) => m.id === id)?.name ?? id)
-                    .join(', ')
-                : p.type === 'relation'
-                  ? [
-                      ...(row.relations?.[p.id]?.rows.map((r: { title: string }) => r.title) ?? []),
-                      ...(row.relations?.[p.id]?.hidden ? [`${row.relations[p.id].hidden} restricted`] : []),
-                    ].join(', ')
-                  : displayValue(row.values[p.id], p),
+              p.type === 'relation'
+                ? [
+                    ...(row.relations?.[p.id]?.rows.map((r: { title: string }) => r.title) ?? []),
+                    ...(row.relations?.[p.id]?.hidden ? [`${row.relations[p.id].hidden} restricted`] : []),
+                  ].join(', ')
+                : csvCell(row.values[p.id], p, members),
             ),
           );
         }

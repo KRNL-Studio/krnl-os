@@ -384,15 +384,37 @@ const boardJson = JSON.stringify({
   })),
 });
 
+// Twenty mentions from one channel and three replies in one thread, so the inbox shows its groups.
+const designAsks = [
+  'Please review the updated onboarding copy and the accessibility checklist before we share this with the team.',
+  'Can you check the focus order on the sign-up form? Tabbing skips the email field.',
+  'The contrast on the secondary buttons fails AA in dark mode. Can we use the muted token instead?',
+  'I have added screen reader labels to the export dialog. Could you confirm they read well?',
+];
 const inbox: Any[] = [
   ...Array.from({ length: 20 }, (_, i) => ({
     kind: 'mention',
-    actorId: 'mmaya00000',
-    title: 'Maya mentioned you in #design-and-accessibility-review',
-    preview:
-      'Please review the updated onboarding copy and the accessibility checklist before we share this with the team.',
+    actorId: i % 3 === 1 ? 'msam000000' : 'mmaya00000',
+    title: `${i % 3 === 1 ? 'Sam' : 'Maya'} mentioned you in #design-and-accessibility-review`,
+    preview: designAsks[i % designAsks.length],
     channelId: 'c_design',
+    messageId: `msg_design${i}`,
+    threadId: `msg_design${i}`,
     ago: (i + 3) * hour,
+  })),
+  ...Array.from({ length: 3 }, (_, i) => ({
+    kind: 'reply',
+    actorId: i === 1 ? 'msam000000' : 'mmaya00000',
+    title: `${i === 1 ? 'Sam' : 'Maya'} replied in a thread in #general`,
+    preview: [
+      'Checked the smaller screen layout. The export button now fits on one line.',
+      'Line lengths look comfortable on a phone. Two typos left in the confirmation email.',
+      'Fixed the typos. Ready for your sign-off.',
+    ][2 - i],
+    channelId: 'c_general',
+    messageId: `msg_reply${i}`,
+    threadId: 'msg1',
+    ago: (12 + i * 7) * min,
   })),
   {
     kind: 'question',
@@ -437,11 +459,43 @@ const inbox: Any[] = [
     ago: 2 * day,
     readAt: NOW - day,
   },
-].map((n, i) => ({
-  n: { _id: `n${i}`, _creationTime: NOW - n.ago, workspaceId: 'ws1', recipientId: 'mrohit0000', ...n, ago: undefined },
-  actor: { name: person(n.actorId).name, kind: person(n.actorId).kind },
-  projectId: ('issueId' in n && n.issueId) || n.channelId === 'c_vale' ? 'p_vale' : undefined,
-}));
+]
+  .map(({ threadId, ...n }: Any, i) => ({
+    n: { _id: `n${i}`, _creationTime: NOW - n.ago, workspaceId: 'ws1', recipientId: 'mrohit0000', ...n, ago: undefined },
+    actor: { name: person(n.actorId).name, kind: person(n.actorId).kind },
+    projectId: ('issueId' in n && n.issueId) || n.channelId === 'c_vale' ? 'p_vale' : undefined,
+    threadId,
+  }))
+  .sort((a, b) => b.n._creationTime - a.n._creationTime);
+
+/** The preview's inbox changes as items are marked, so Mark all done and Undo can be tried. */
+function inboxMutation(name: string, args: Any) {
+  const now = Date.now();
+  const find = (id: string) => inbox.find((i) => i.n._id === id);
+  const patch = (i: Any, fields: Any) => (i.n = { ...i.n, ...fields });
+  const toDone = (i: Any) => patch(i, { doneAt: now, readAt: i.n.readAt ?? now });
+  const open = () => inbox.filter((i) => !i.n.doneAt);
+  let result: Any = null;
+  if (name === 'inbox:markRead') patch(find(args.id), { readAt: find(args.id).n.readAt ?? now });
+  else if (name === 'inbox:setDone') patch(find(args.id), args.done ? { doneAt: now, readAt: now } : { doneAt: undefined });
+  else if (name === 'inbox:markAllRead') {
+    open().filter((i) => !i.n.readAt).forEach((i) => patch(i, { readAt: now }));
+    result = false;
+  } else if (name === 'inbox:markManyRead') args.ids.map(find).filter((i: Any) => !i.n.readAt).forEach((i: Any) => patch(i, { readAt: now }));
+  else if (name === 'inbox:markAllDone') {
+    const moving = open();
+    moving.forEach(toDone);
+    result = { more: false, at: now, moved: moving.length };
+  } else if (name === 'inbox:markManyDone') {
+    args.ids.map(find).filter((i: Any) => !i.n.doneAt).forEach(toDone);
+    result = now;
+  } else if (name === 'inbox:restoreDone') {
+    inbox.filter((i) => i.n.doneAt === args.at).forEach((i) => patch(i, { doneAt: undefined, readAt: i.n.readAt === args.at ? undefined : i.n.readAt }));
+    result = false;
+  } else return undefined;
+  window.dispatchEvent(new Event('atlas-preview-update'));
+  return result;
+}
 
 const status = (memberId: string, doing: string) => ({
   _id: `s_${memberId}`,
@@ -531,8 +585,8 @@ const answers: Record<string, (a: Any) => Any> = {
   }),
   'members:list': () => [...members, ...databaseMemberRows],
   'members:mentionable': () => people.map((p) => ({ id: p._id, name: p.name, kind: p.kind })),
-  'inbox:list': (a) => (a.done ? [] : inbox),
-  'inbox:unreadCount': () => inbox.filter((i) => !i.n.readAt).length,
+  'inbox:list': (a) => inbox.filter((i) => !!i.n.doneAt === !!a.done).sort((x, y) => (a.done ? (y.n.doneAt ?? 0) - (x.n.doneAt ?? 0) : 0)),
+  'inbox:unreadCount': () => inbox.filter((i) => !i.n.doneAt && !i.n.readAt).length,
   'messages:list': (a) => ({
     page: messages
       .filter((m) => m.message.channelId === a.channelId)
@@ -577,7 +631,11 @@ const answers: Record<string, (a: Any) => Any> = {
     threads.set(a.rootId, thread);
     return thread;
   },
-  'issues:list': () => ({ rows: issues.map(issueRow), canEdit: true, canComment: true }),
+  'issues:list': () => {
+    const count = (status: string) => issues.filter((i) => i.status === status).length;
+    const column = (status: string) => ({ shown: count(status), total: count(status) });
+    return { rows: issues.map(issueRow), canEdit: true, canComment: true, truncated: false, columns: { done: column('done'), canceled: column('canceled') } };
+  },
   'issues:mine': () =>
     issues
       .slice(0, 5)
@@ -674,6 +732,22 @@ const answers: Record<string, (a: Any) => Any> = {
   'boards:ops': () => [],
   'boards:media': () => ({}),
   'runs:list': () => runs,
+  // Add ?runs=limit to the URL to see the Agents page when every run limit is used up.
+  'runLimits:availability': () =>
+    ['mclaude000', 'mscout0000'].map((agentId) => ({
+      agentId,
+      access: new URLSearchParams(window.location.search).get('runs') === 'limit'
+        ? {
+            allowed: false,
+            reason:
+              'You have used your 20 runs on macbook in the last 24 hours; the next run becomes available 17 Oct 2026, 09:40 UTC. Ask Maya Chen to change your limit on the Agents page.',
+            used: 20,
+            usageCapped: false,
+            limit: 20,
+            remaining: 0,
+          }
+        : { allowed: true, used: 3, usageCapped: false, limit: null, remaining: null },
+    })),
   'keys:list': () => [
     {
       _id: 'k1',
@@ -728,7 +802,6 @@ const answers: Record<string, (a: Any) => Any> = {
           })),
         ]
       : [],
-  'inbox:markRead': () => null,
   'history:projects': () => HP.map(([name, sessions]) => ({ name, sessions })),
   'history:facets': () => ({ kinds: KINDS, outcomes: OUTCOMES, topics: TOPICS }),
   'history:list': () => ({
@@ -885,7 +958,9 @@ export function answer(name: string, args: Any) {
 }
 
 /** Local preview interactions. This module is excluded from the production app. */
-export function previewMutation(name: string, args: Any) {
+export function previewMutation(name: string, args: Any): Any {
+  if (name === 'messages:deliver') return { id: previewMutation('messages:send', args), notTold: [], nobodyTold: false };
+  if (name === 'messages:edit') return { notTold: [], nobodyTold: false };
   if (name === 'messages:send') {
     const item = msg(args.channelId, args.authorId ?? 'mrohit0000', args.body, 0, {
       parentId: args.parentId,
@@ -896,6 +971,7 @@ export function previewMutation(name: string, args: Any) {
     window.dispatchEvent(new Event('atlas-preview-update'));
     return item.message._id;
   }
+  if (name.startsWith('inbox:')) return inboxMutation(name, args);
   if (name === 'rooms:createCode') return { display: 'KRNL-7Q4X' };
   if (name === 'keys:startPairing') return { pairingId: 'preview-pairing', code: 'PREVIEW-ONLY' };
   return null;

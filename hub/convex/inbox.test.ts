@@ -99,13 +99,13 @@ test("mark all done moves only the caller's open items, and leaves their done on
   await addInbox(t, { ws, recipientId: me, count: 1, done: true });
   await addInbox(t, { ws, recipientId: priyaMe, count: 2 });
 
-  expect(await owner.mutation(api.inbox.markAllDone, { workspaceId: ws })).toBe(false);
+  expect((await owner.mutation(api.inbox.markAllDone, { workspaceId: ws })).more).toBe(false);
   expect(await owner.query(api.inbox.list, { workspaceId: ws })).toEqual([]);
   expect(await owner.query(api.inbox.list, { workspaceId: ws, done: true })).toHaveLength(3);
   expect(await openCount(t, me)).toBe(0);
   expect(await openCount(t, priyaMe)).toBe(2);
 
-  expect(await priya.mutation(api.inbox.markAllDone, { workspaceId: ws })).toBe(false);
+  expect((await priya.mutation(api.inbox.markAllDone, { workspaceId: ws })).more).toBe(false);
   expect(await openCount(t, priyaMe)).toBe(0);
 });
 
@@ -117,7 +117,7 @@ test("mark all done leaves the caller's items in other workspaces open", async (
   await addInbox(t, { ws, recipientId: me, count: 3 });
   await addInbox(t, { ws: other, recipientId: otherMe, count: 4 });
 
-  expect(await owner.mutation(api.inbox.markAllDone, { workspaceId: ws })).toBe(false);
+  expect((await owner.mutation(api.inbox.markAllDone, { workspaceId: ws })).more).toBe(false);
   expect(await openCount(t, me)).toBe(0);
   expect(await openCount(t, otherMe)).toBe(4);
   expect(await owner.query(api.inbox.list, { workspaceId: other })).toHaveLength(4);
@@ -129,11 +129,98 @@ test('mark all done works through more than one page of open items', async () =>
   expect(await openCount(t, me)).toBe(450);
 
   // The first call moves one page of 200 and says more remain.
-  expect(await owner.mutation(api.inbox.markAllDone, { workspaceId: ws })).toBe(true);
+  expect((await owner.mutation(api.inbox.markAllDone, { workspaceId: ws })).more).toBe(true);
   expect(await openCount(t, me)).toBe(250);
 
   let more = true;
-  for (let rounds = 0; more && rounds < 10; rounds++) more = await owner.mutation(api.inbox.markAllDone, { workspaceId: ws });
+  for (let rounds = 0; more && rounds < 10; rounds++) more = (await owner.mutation(api.inbox.markAllDone, { workspaceId: ws })).more;
   expect(more).toBe(false);
   expect(await openCount(t, me)).toBe(0);
+});
+
+test('undo after mark all done restores exactly the items it moved, unread ones unread again', async () => {
+  const { t, owner, ws, me } = await world();
+  const priya = await signIn(t, 'Priya');
+  const { display } = await owner.mutation(api.rooms.createCode, { workspaceId: ws });
+  await priya.mutation(api.rooms.enter, { code: display });
+  const priyaMe = (await priya.query(api.workspaces.get, { workspaceId: ws }))!.me._id;
+
+  await addNotices(t, { ws, recipientId: me, read: 2, unread: 3 });
+  await addInbox(t, { ws, recipientId: me, count: 1, done: true });
+  await addInbox(t, { ws, recipientId: priyaMe, count: 2 });
+
+  const { more, at, moved } = await owner.mutation(api.inbox.markAllDone, { workspaceId: ws });
+  expect(moved).toBe(5);
+  expect(more).toBe(false);
+  expect(await openCount(t, me)).toBe(0);
+  expect(await owner.query(api.inbox.unreadCount, { workspaceId: ws })).toBe(0);
+
+  // Priya cannot undo it for Rohit: her call only looks at her own items.
+  await priya.mutation(api.inbox.markAllDone, { workspaceId: ws });
+  expect(await priya.mutation(api.inbox.restoreDone, { workspaceId: ws, at })).toBe(false);
+  expect(await openCount(t, me)).toBe(0);
+
+  expect(await owner.mutation(api.inbox.restoreDone, { workspaceId: ws, at })).toBe(false);
+  expect(await openCount(t, me)).toBe(5);
+  expect(await owner.query(api.inbox.unreadCount, { workspaceId: ws })).toBe(3);
+  // The item that was already done stays in Done.
+  expect(await owner.query(api.inbox.list, { workspaceId: ws, done: true })).toHaveLength(1);
+});
+
+test('undo works through more than one page of restored items', async () => {
+  const { t, owner, ws, me } = await world();
+  await addInbox(t, { ws, recipientId: me, count: 250 });
+  const stamps: number[] = [];
+  for (let more = true, rounds = 0; more && rounds < 10; rounds++) {
+    const r = await owner.mutation(api.inbox.markAllDone, { workspaceId: ws });
+    stamps.push(r.at);
+    more = r.more;
+  }
+  expect(await openCount(t, me)).toBe(0);
+  for (const at of new Set(stamps)) {
+    let more = true;
+    for (let rounds = 0; more && rounds < 10; rounds++) more = await owner.mutation(api.inbox.restoreDone, { workspaceId: ws, at });
+    expect(more).toBe(false);
+  }
+  expect(await openCount(t, me)).toBe(250);
+});
+
+test('undo is refused once the items have been in Done for a while', async () => {
+  const { t, owner, ws, me } = await world();
+  const at = Date.now() - 60 * 60_000;
+  await t.run(async (ctx) => {
+    await ctx.db.insert('notifications', { recipientId: me, workspaceId: ws, kind: 'mention', title: 'Old', doneAt: at, readAt: at });
+  });
+  await expect(owner.mutation(api.inbox.restoreDone, { workspaceId: ws, at })).rejects.toThrow(/Too late to undo/);
+  expect(await openCount(t, me)).toBe(0);
+});
+
+test("a group's items move to Done together, can be undone, and only the caller's own items move", async () => {
+  const { t, owner, ws, me } = await world();
+  const priya = await signIn(t, 'Priya');
+  const { display } = await owner.mutation(api.rooms.createCode, { workspaceId: ws });
+  await priya.mutation(api.rooms.enter, { code: display });
+  const priyaMe = (await priya.query(api.workspaces.get, { workspaceId: ws }))!.me._id;
+  await addNotices(t, { ws, recipientId: me, read: 0, unread: 3 });
+  await addInbox(t, { ws, recipientId: priyaMe, count: 1 });
+
+  const mine = (await owner.query(api.inbox.list, { workspaceId: ws })).map((i) => i.n._id);
+  const theirs = (await priya.query(api.inbox.list, { workspaceId: ws })).map((i) => i.n._id);
+
+  await owner.mutation(api.inbox.markManyRead, { workspaceId: ws, ids: [mine[0], ...theirs] });
+  expect(await owner.query(api.inbox.unreadCount, { workspaceId: ws })).toBe(2);
+  expect(await priya.query(api.inbox.unreadCount, { workspaceId: ws })).toBe(1);
+
+  const at = await owner.mutation(api.inbox.markManyDone, { workspaceId: ws, ids: [mine[0], mine[1], ...theirs] });
+  expect((await owner.query(api.inbox.list, { workspaceId: ws })).map((i) => i.n._id)).toEqual([mine[2]]);
+  expect(await openCount(t, priyaMe)).toBe(1);
+
+  await owner.mutation(api.inbox.restoreDone, { workspaceId: ws, at });
+  expect(await openCount(t, me)).toBe(3);
+  // The one read before the group moved stays read; the other comes back unread.
+  expect(await owner.query(api.inbox.unreadCount, { workspaceId: ws })).toBe(2);
+
+  await expect(
+    owner.mutation(api.inbox.markManyDone, { workspaceId: ws, ids: Array.from({ length: 201 }, () => mine[0]) }),
+  ).rejects.toThrow(/At most 200/);
 });

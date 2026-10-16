@@ -359,7 +359,7 @@ export async function searchHistory(ctx: QueryCtx, userId: Id<'users'>, a: Facet
   for (const m of rows) {
     if (!sessions.has(m.sessionId)) sessions.set(m.sessionId, await ctx.db.get('historySessions', m.sessionId));
     const s = sessions.get(m.sessionId)!;
-    if (facetOk(s, a)) out.push({ automated: s!.automated, sessionId: m.sessionId, seq: m.seq, role: m.role, at: m.at, text: snippet(m.text, q), title: nameOf(s!), project: m.project, source: m.source });
+    if (facetOk(s, a)) out.push({ automated: s.automated, sessionId: m.sessionId, seq: m.seq, role: m.role, at: m.at, text: snippet(m.text, q), title: nameOf(s), project: m.project, source: m.source });
   }
   return out;
 }
@@ -449,11 +449,15 @@ export async function sessionWindow(ctx: QueryCtx, userId: Id<'users'>, sessionI
   const rows = forward;
   const items = await ctx.db.query('historyItems').withIndex('by_sessionId', (q) => q.eq('sessionId', sessionId)).take(20);
   const parent = s.parent ? await sessionBy(ctx, userId, s.source, s.parent) : null;
-  const children = await ctx.db.query('historySessions').withIndex('by_userId_and_parent', (q) => q.eq('userId', userId).eq('parent', s.sourceId)).take(30);
+  const children = await ctx.db
+    .query('historySessions')
+    .withIndex('by_userId_and_parent', (q) => q.eq('userId', userId).eq('parent', s.sourceId))
+    .filter((q) => q.eq(q.field('source'), s.source))
+    .take(30);
   return {
     session: s,
     parent: parent ? { id: parent._id, title: nameOf(parent) } : null,
-    children: children.filter((c) => c.source === s.source).map((c) => ({ id: c._id, title: nameOf(c), messages: c.messageCount })),
+    children: children.map((c) => ({ id: c._id, title: nameOf(c), messages: c.messageCount })),
     from: start,
     next,
     prev,

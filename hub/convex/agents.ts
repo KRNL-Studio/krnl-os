@@ -2,7 +2,7 @@ import { v } from 'convex/values';
 import { mutation } from './_generated/server';
 import type { MutationCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
-import { assertCan, fail, heldRun, isAdmin, requireMember } from './lib/access';
+import { assertCan, fail, heldRun, isAdmin, keyAgents, requireMember } from './lib/access';
 
 /** The device agent a named agent runs as: one that checked in with a key and
  *  is not itself a named agent. */
@@ -62,7 +62,7 @@ export const updateAgent = mutation({
         ...(await ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', memberId).eq('status', 'cancelled')).take(50)),
         // A run that has ended but whose runner has not let go of it yet (its processes are still going) is still held
         // on the old device too. Those are read by the device they are held on, whatever their status.
-        ...(agent.agent.keyId ? await ctx.db.query('runs').withIndex('by_heldOn', (q) => q.eq('heldOn', agent.agent!.keyId!)).filter((q) => q.eq(q.field('agentId'), memberId)).take(50) : []),
+        ...(agent.agent.keyId ? await ctx.db.query('runs').withIndex('by_heldOn', (q) => q.eq('heldOn', agent.agent!.keyId)).filter((q) => q.eq(q.field('agentId'), memberId)).take(50) : []),
       ];
       if (busy.some(heldRun)) fail('conflict', `${agent.name} is still running on its device. Let its run end before moving it.`);
     }
@@ -93,9 +93,7 @@ export const requestKitUpdate = mutation({
     const now = Date.now();
     await ctx.db.patch('apiKeys', key._id, { updateRequestedAt: now });
     // A copy on the device's status rows, which the Agents page reads, to show "Updating…".
-    const agents = await ctx.db.query('members').withIndex('by_agentKeyId', (q) => q.eq('agent.keyId', key._id)).take(200);
-    for (const m of agents) {
-      if (m.removed || m.workspaceId !== agent.workspaceId) continue;
+    for (const m of await keyAgents(ctx, key._id, agent.workspaceId).take(200)) {
       const s = await ctx.db.query('agentStatus').withIndex('by_memberId', (q) => q.eq('memberId', m._id)).unique();
       if (s) await ctx.db.patch('agentStatus', s._id, { updateRequestedAt: now });
     }

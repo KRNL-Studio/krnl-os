@@ -2,13 +2,18 @@ import { describe, expect, it } from 'vitest';
 import {
   dateFromInput,
   dateInputValue,
+  formatStamp,
   isEmptyValue,
+  isPinned,
+  recordBlock,
+  undoLabel,
+  withPin,
   nextOptionColour,
   optionSwatch,
   recordGroup,
   relativeDate,
 } from '../src/databases/presentation';
-import type { Property } from '../shared/databases';
+import { displayValue, parseCell, type Property } from '../shared/databases';
 
 const prop = (type: Property['type'], settings?: Property['settings']): Property => ({
   id: type,
@@ -69,5 +74,57 @@ describe('record page helpers', () => {
     expect(dateFromInput('2026-10-10', false)).toBe('2026-10-10');
     expect(() => dateFromInput('10/10/2026', false)).toThrow('Enter a date');
     expect(() => dateFromInput('2026-10-10', true)).toThrow('Enter a date and time');
+  });
+
+  it('lays out a row page: pinned first, then filled, empty folded, automatic in Advanced', () => {
+    const properties: Property[] = [
+      { id: 'name', name: 'Name', type: 'title' },
+      { id: 'stage', name: 'Stage', type: 'status' },
+      { id: 'company', name: 'Company', type: 'text' },
+      { id: 'phone', name: 'Phone', type: 'phone' },
+      { id: 'owner', name: 'Owner', type: 'person', settings: { pinned: true } as Property['settings'] },
+      { id: 'notes', name: 'Notes', type: 'text', settings: { hideWhenEmpty: false } },
+      { id: 'created', name: 'Created', type: 'created_time' },
+      { id: 'other', name: 'Other status', type: 'status' },
+    ];
+    const block = recordBlock(properties, { name: 'Acme', stage: 'a', company: 'Acme Ltd', other: 'b' });
+    // The title and the first status sit above the list; a second status is an ordinary property.
+    expect(block.pinned.map((p) => p.id)).toEqual(['owner']);
+    expect(block.filled.map((p) => p.id)).toEqual(['company', 'notes', 'other']);
+    expect(block.empty.map((p) => p.id)).toEqual(['phone']);
+    expect(block.advanced.map((p) => p.id)).toEqual(['created']);
+  });
+
+  it('pins and unpins a property without touching its other settings', () => {
+    const properties: Property[] = [{ id: 'notes', name: 'Notes', type: 'text', settings: { hideWhenEmpty: false } }];
+    const pinned = withPin(properties, 'notes', true);
+    expect(isPinned(pinned[0])).toBe(true);
+    expect(pinned[0].settings?.hideWhenEmpty).toBe(false);
+    const unpinned = withPin(pinned, 'notes', false);
+    expect(isPinned(unpinned[0])).toBe(false);
+    expect(unpinned[0].settings).toEqual({ hideWhenEmpty: false });
+  });
+
+  it('writes activity times in the app’s en-GB style', () => {
+    expect(formatStamp(new Date(2026, 9, 16, 20, 50, 46).getTime())).toBe('16 Oct 2026, 20:50');
+  });
+
+  it('says how many rows an Undo reverts when the change was made to many at once', () => {
+    expect(undoLabel({ batchRows: 1, batchMore: false })).toEqual({ button: 'Undo', note: '' });
+    expect(undoLabel({ batchRows: 100, batchMore: false })).toEqual({
+      button: 'Undo for all 100 rows',
+      note: 'Made to 100 rows at once.',
+    });
+    expect(undoLabel({ batchRows: 500, batchMore: true }).button).toBe('Undo for all 500+ rows');
+  });
+
+  it('reads checkboxes as Yes or No, and that text parses back', () => {
+    const checkbox: Property = { id: 'vip', name: 'VIP', type: 'checkbox' };
+    expect(displayValue(true, checkbox)).toBe('Yes');
+    expect(displayValue(false, checkbox)).toBe('No');
+    expect(parseCell(displayValue(true, checkbox), checkbox)).toBe(true);
+    expect(parseCell(displayValue(false, checkbox), checkbox)).toBe(false);
+    // Dates stay ISO here, so copying and CSV export parse back; screens format them with presentValue.
+    expect(displayValue({ start: '2026-10-16' }, { id: 'd', name: 'Due', type: 'date' })).toBe('2026-10-16');
   });
 });

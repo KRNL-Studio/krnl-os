@@ -5,6 +5,7 @@ import reactHooks from 'eslint-plugin-react-hooks';
 import reactRefresh from 'eslint-plugin-react-refresh';
 import tseslint from 'typescript-eslint';
 import convexPlugin from '@convex-dev/eslint-plugin';
+import atlas from './eslint/atlas.js';
 
 export default defineConfig([
   {
@@ -13,11 +14,11 @@ export default defineConfig([
       'api/_server.mjs',
       'eslint.config.js',
       'convex/_generated',
-      'convex/**/*.ts',
       'postcss.config.js',
       'tailwind.config.js',
       'vite.config.ts',
       'vite.preview.config.ts',
+      'vite.verify.config.ts',
       'vitest.config.ts',
       'tests/**',
     ],
@@ -82,4 +83,19 @@ export default defineConfig([
     },
   },
   ...convexPlugin.configs.recommended,
+  {
+    files: ['convex/**/*.ts'],
+    languageOptions: { parser: tseslint.parser },
+    plugins: { atlas },
+    rules: {
+      'atlas/filter-after-limit': 'error',
+      // These functions run on Node in Atlas's own engine, not on Convex: settings come from process.env.
+      '@convex-dev/no-process-env': 'off',
+      // A prefix index is not redundant here: it orders by _creationTime after its fields, which the
+      // longer index does not, and the engine builds each one as its own Postgres index.
+      '@convex-dev/no-duplicate-indexes': 'off',
+    },
+  },
+  // Tests may read a fixed window and pick from it: they are not listings anyone sees.
+  { files: ['convex/**/*.test.ts'], rules: { 'atlas/filter-after-limit': 'off' } },
 ]);

@@ -4,7 +4,9 @@ import { components } from './_generated/api';
 import { internalMutation, internalQuery, mutation, query } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import { perms as permsV } from './schema';
-import { ALL_EDIT, fail, isAdmin, requireMember } from './lib/access';
+import { ALL_EDIT, currentMembers, fail, isAdmin, keyAgents, requireMember } from './lib/access';
+import { takeVisible } from './lib/scan';
+import { DISCONNECTED, failQueued } from './runs';
 
 export async function sha256(text: string) {
   const bytes = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)));
@@ -120,13 +122,16 @@ export const redeemPairing = internalMutation({
     // that run as them, so history and mentions carry on. An invitation never does: the device name it
     // reports is not proof of ownership, so an invited key only ever gets identities of its own.
     if (!p.invited) {
-      const agents = await ctx.db
-        .query('members')
-        .withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', p.workspaceId).eq('kind', 'agent'))
-        .take(500);
-      const hosts = agents.filter((m) => !m.removed && m.agent?.keyId && !m.agent.hostId && m.name.endsWith(`@${device}`));
-      for (const m of [...hosts, ...agents.filter((m) => hosts.some((h) => h._id === m.agent?.hostId))]) {
-        await ctx.db.patch('members', m._id, { agent: { ...m.agent!, keyId } });
+      // Only agents on a key the same person made: two people's machines can share a name.
+      const { rows: hosts } = await takeVisible(currentMembers(ctx, p.workspaceId, 'agent'), 500, async (m) => {
+        if (!m.agent?.keyId || m.agent.hostId || !m.name.endsWith(`@${device}`)) return false;
+        const old = await ctx.db.get('apiKeys', m.agent.keyId);
+        return !!old && old.createdBy === p.createdBy && !old.invited;
+      });
+      for (const host of hosts) {
+        // Its named agents run on the same key as it does.
+        const named = await keyAgents(ctx, host.agent!.keyId!, p.workspaceId).filter((q) => q.eq(q.field('agent.hostId'), host._id)).take(200);
+        for (const m of [host, ...named]) await ctx.db.patch('members', m._id, { agent: { ...m.agent!, keyId } });
       }
     }
     const workspace = await ctx.db.get('workspaces', p.workspaceId);
@@ -175,11 +180,7 @@ export const list = query({
     const me = await requireMember(ctx, workspaceId);
     if (!isAdmin(me)) return [];
     const keys = await ctx.db.query('apiKeys').withIndex('by_workspaceId', (q) => q.eq('workspaceId', workspaceId)).order('desc').take(100);
-    const agents = await ctx.db
-      .query('members')
-      .withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', workspaceId).eq('kind', 'agent'))
-      .take(500);
-    return keys.map((k) => ({
+    return await Promise.all(keys.map(async (k) => ({
       _id: k._id,
       label: k.label,
       hint: k.hint,
@@ -187,8 +188,8 @@ export const list = query({
       lastUsedAt: k.lastUsedAt,
       revoked: k.revoked,
       createdAt: k._creationTime,
-      agents: agents.filter((a) => a.agent?.keyId === k._id && !a.removed).map((a) => a.name),
-    }));
+      agents: (await keyAgents(ctx, k._id, workspaceId).take(200)).map((a) => a.name),
+    })));
   },
 });
 
@@ -201,6 +202,9 @@ export const revoke = mutation({
     const me = await requireMember(ctx, k.workspaceId);
     if (!isAdmin(me)) fail('forbidden', 'Only an owner or admin can revoke keys');
     await ctx.db.patch('apiKeys', keyId, { revoked: true });
+    // Runs waiting for this device will never start: they end now, and whoever asked hears.
+    const waiting = await ctx.db.query('runs').withIndex('by_deviceKeyId_and_status', (q) => q.eq('deviceKeyId', keyId).eq('status', 'queued')).take(200);
+    for (const run of waiting) await failQueued(ctx, run, DISCONNECTED);
     return null;
   },
 });

@@ -1,11 +1,22 @@
-import { lazy, Suspense, useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react';
 import { sendableSteps } from 'prosemirror-collab';
 import { toast } from 'sonner';
 import { atlasDocumentSchema, DatabaseBlockContext, type DocumentEditor } from './databaseBlock';
 import { useBlockNoteSync } from '@convex-dev/prosemirror-sync/blocknote';
 import { PagePicker } from '@/knowledge/PagePicker';
 import { useDocumentAttachments } from '@/knowledge/attachments';
-import { untilSaved } from './saveState';
+import { Button } from '@/components/ui/button';
+import {
+  clearBackup,
+  readBackup,
+  retryDelay,
+  saveStatus,
+  SLOW_SAVE_MS,
+  untilSaved,
+  writeBackup,
+  type PageBackup,
+  type SaveStatus,
+} from './saveState';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 
@@ -40,17 +51,24 @@ export function DocEditor({
   onOutline?: (items: OutlineItem[]) => void;
 }) {
   const [open, setOpen] = useState(false);
+  const failed = useRef(false);
   const { uploadFile, resolveFileUrl } = useDocumentAttachments(docId);
   const sync = useBlockNoteSync<DocumentEditor>(api.prosemirror, docId, {
     editorOptions: { uploadFile, resolveFileUrl, schema: atlasDocumentSchema },
     onSyncError: (error) => {
-      // Background sync failures are retried by the sync extension; only lost edits need the reader's attention.
+      // Lost sends are retried below; the typing is also kept on this device until it saves.
       if (error.message.includes(DATA_LOSS))
-        toast.error('Some edits did not save. Copy them before you leave this page.');
-      else console.warn('Document sync is retrying', error);
+        toast.error(
+          'Some edits did not reach the server. They are kept on this device: reopen the page to restore them.',
+        );
+      else {
+        failed.current = true;
+        console.warn('Document sync is retrying', error);
+      }
     },
   });
   const editor = sync.editor;
+  const { status, retry, backup, restore, discard } = useSaveGuard(editable ? editor : null, docId, failed);
   useEffect(() => {
     if (!editor || !onReady) return;
     onReady({
@@ -78,6 +96,23 @@ export function DocEditor({
   return (
     <DatabaseBlockContext.Provider value={{ docId, workspaceId, editable }}>
       <Suspense fallback={<p className="px-3 text-base text-muted-foreground sm:px-[54px]">Opening editor…</p>}>
+        {backup && (
+          <div
+            role="alert"
+            className="mx-3 mb-3 flex flex-wrap items-center gap-2 rounded-md border px-3 py-2 text-sm sm:mx-[54px]"
+          >
+            <span className="min-w-0 flex-1">
+              This device has edits to this page from {new Date(backup.savedAt).toLocaleString()} that did not save.
+            </span>
+            <Button size="sm" onClick={restore}>
+              Restore them
+            </Button>
+            <Button size="sm" variant="ghost" onClick={discard}>
+              Discard
+            </Button>
+          </div>
+        )}
+        <SaveStatusLine status={status} onRetry={retry} />
         {editable && open && (
           <div id="document-page-picker" className="mx-3 mb-3 border-y py-3 sm:mx-[54px]">
             <PagePicker
@@ -104,15 +139,139 @@ export function DocEditor({
   );
 }
 
+const STATUS_TEXT: Record<Exclude<SaveStatus, 'saved'>, string> = {
+  saving: 'Saving…',
+  retrying: 'Not saved yet. Retrying. Your edits are kept on this device.',
+  offline: 'Offline. Your edits are kept on this device and will save when you reconnect.',
+};
+
+function SaveStatusLine({ status, onRetry }: { status: SaveStatus; onRetry: () => void }) {
+  return (
+    <div role="status" aria-live="polite" className="px-3 sm:px-[54px]">
+      {status !== 'saved' && (
+        <p
+          className={`mb-2 flex flex-wrap items-center gap-x-2 text-sm ${status === 'saving' ? 'text-muted-foreground' : 'text-destructive'}`}
+        >
+          {STATUS_TEXT[status]}
+          {status === 'retrying' && (
+            <Button size="sm" variant="link" className="h-auto p-0" onClick={onRetry}>
+              Retry now
+            </Button>
+          )}
+        </p>
+      )}
+    </div>
+  );
+}
+
+function hasUnsaved(editor: DocumentEditor) {
+  const view = editor.prosemirrorView;
+  if (!view) return false;
+  try {
+    return !!sendableSteps(view.state);
+  } catch {
+    // An editor without the sync plugin (the design preview) has nothing to send.
+    return false;
+  }
+}
+
+/**
+ * Keeps typing safe until the server has it. The sync extension only sends again on the next
+ * local change or server update, so a failed send would otherwise wait for more typing. This
+ * resends with backoff, says when typing is unsaved, and keeps a copy on this device that is
+ * offered back if the page closes before it saves.
+ */
+function useSaveGuard(editor: DocumentEditor | null, docId: string, failed: { current: boolean }) {
+  const [status, setStatus] = useState<SaveStatus>('saved');
+  // What this device kept of the page when it last closed unsaved, read once the editor opens.
+  const kept = useMemo(() => (editor ? readBackup(docId, editor.document) : null), [editor, docId]);
+  const [handled, setHandled] = useState<PageBackup | null>(null);
+  const backup = kept && kept !== handled ? kept : null;
+  const resend = useRef<() => void>(() => {});
+  useEffect(() => {
+    if (!editor) return;
+    let pendingSince: number | null = null;
+    let attempt = 0;
+    let nextTry = 0;
+    let backupTimer: ReturnType<typeof setTimeout> | undefined;
+    const keep = () => {
+      clearTimeout(backupTimer);
+      backupTimer = undefined;
+      try {
+        if (hasUnsaved(editor)) writeBackup(docId, editor.document);
+      } catch {
+        // The editor is already gone; the backup from the last change stands.
+      }
+    };
+    const nudge = () => {
+      // An empty update makes the sync extension send whatever is still unsent.
+      const tiptap = editor._tiptapEditor;
+      tiptap.emit('update', { editor: tiptap, transaction: tiptap.state.tr, appendedTransactions: [] });
+    };
+    const check = () => {
+      const now = Date.now();
+      if (!hasUnsaved(editor)) {
+        if (pendingSince !== null) clearBackup(docId);
+        pendingSince = null;
+        attempt = 0;
+        nextTry = 0;
+        failed.current = false;
+        setStatus('saved');
+        return;
+      }
+      pendingSince ??= now;
+      const online = navigator.onLine !== false;
+      if (online && (failed.current || now - pendingSince > SLOW_SAVE_MS) && now >= nextTry) {
+        nextTry = now + retryDelay(attempt++);
+        nudge();
+      }
+      setStatus(saveStatus({ pendingSince, failed: failed.current, online, now }));
+    };
+    resend.current = () => {
+      nextTry = 0;
+      failed.current = true;
+      check();
+    };
+    const stopChange = editor.onChange(() => {
+      if (!backupTimer) backupTimer = setTimeout(keep, 500);
+    });
+    const timer = setInterval(check, 1_000);
+    const reconnect = () => resend.current();
+    window.addEventListener('online', reconnect);
+    window.addEventListener('offline', check);
+    window.addEventListener('pagehide', keep);
+    return () => {
+      // Leaving the page with unsaved typing: keep it here before the editor goes.
+      keep();
+      stopChange?.();
+      clearInterval(timer);
+      window.removeEventListener('online', reconnect);
+      window.removeEventListener('offline', check);
+      window.removeEventListener('pagehide', keep);
+    };
+  }, [editor, docId, failed]);
+  return {
+    status,
+    backup,
+    retry: () => resend.current(),
+    restore: () => {
+      if (!editor || !backup) return;
+      editor.replaceBlocks(editor.document, backup.blocks as DocumentEditor['document']);
+      setHandled(backup);
+    },
+    discard: () => {
+      clearBackup(docId);
+      setHandled(backup);
+    },
+  };
+}
+
 /**
  * Resolves when the editor has no local steps the server has not acknowledged. The sync
  * extension sends them on every local change; this only waits for those sends to land.
  */
 function settled(editor: DocumentEditor) {
-  return untilSaved(() => {
-    const view = editor.prosemirrorView;
-    return !!view && !!sendableSteps(view.state);
-  });
+  return untilSaved(() => hasUnsaved(editor));
 }
 
 type AnyBlock = { id: string; type: string; props?: Record<string, unknown>; content?: unknown; children?: AnyBlock[] };

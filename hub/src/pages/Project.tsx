@@ -2,7 +2,7 @@ import { lazy, Suspense, useEffect, useState } from 'react';
 import { useQuery } from 'convex/react';
 import { Link, Route, Routes, useParams } from 'react-router';
 import { formatDistanceToNowStrict } from 'date-fns';
-import { ArrowRight, Bot, ChevronDown, FileText, Folder as FolderIcon, FolderPlus, Table2, UserPlus, Users } from 'lucide-react';
+import { ArrowRight, Bot, ChevronDown, Settings2, FileText, Folder as FolderIcon, FolderPlus, Table2, UserPlus, Users } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import type { FunctionReturnType } from 'convex/server';
@@ -19,6 +19,7 @@ import { Empty, PageHeader } from '@/shell/PageHeader';
 import { homeCrumb } from '@/shell/crumbs';
 import { ProjectMark } from '@/shell/ProjectMark';
 import { InviteDialog } from '@/shell/InviteDialog';
+import { ProjectSettingsDialog } from '@/shell/ProjectSettingsDialog';
 import { useOnline } from '@/shell/presence';
 import { PRESETS, presetOf } from '@/shell/access';
 import { isAdmin, useProject, useWorkspace } from '@/shell/workspace';
@@ -80,12 +81,20 @@ function Overview() {
   const w = useWorkspace();
   const { project, perms } = useProject(projectId)!;
   const [invite, setInvite] = useState(false);
+  const [settings, setSettings] = useState(false);
+  // The same rule as projects.update: an admin, or anyone who can edit the project's issues.
+  const canManage = isAdmin(w) || perms.issues === 'edit';
   const people = usePeople(project._id);
   const base = `/w/${w.workspace._id}/p/${project._id}`;
   return (
     <>
       <PageHeader trail={[{ label: w.workspace.name, to: `/w/${w.workspace._id}/inbox` }, { label: <ProjectMark name={project.name} color={project.color} /> }]}>
         {people && <LiveNow people={people} />}
+        {canManage && (
+          <Button variant="outline" size="sm" aria-haspopup="dialog" onClick={() => setSettings(true)}>
+            <Settings2 /> <span className="max-md:sr-only">Settings</span>
+          </Button>
+        )}
         {isAdmin(w) && (
           <Button variant="outline" size="sm" aria-haspopup="dialog" onClick={() => setInvite(true)}>
             <UserPlus /> Invite
@@ -98,7 +107,15 @@ function Overview() {
             {project.name[0]}
           </span>
           <div className="min-w-0">
-            <p className="text-md">{project.description || `Outreach, content and research for ${project.name}.`}</p>
+            {project.description ? (
+              <p className="text-md whitespace-pre-line">{project.description}</p>
+            ) : canManage ? (
+              <button type="button" className="text-md text-muted-foreground hover:text-foreground" onClick={() => setSettings(true)}>
+                Add a description…
+              </button>
+            ) : (
+              <p className="text-md">{project.name}</p>
+            )}
             <p className="mt-0.5 text-xs text-muted-foreground">
               Issues are <span className="font-mono">{project.key}-1</span>, <span className="font-mono">{project.key}-2</span> and so on.
             </p>
@@ -118,6 +135,7 @@ function Overview() {
         </div>
       </div>
       <InviteDialog open={invite} onOpenChange={setInvite} projectId={project._id} />
+      <ProjectSettingsDialog project={project} open={settings} onOpenChange={setSettings} />
     </>
   );
 }
@@ -435,9 +453,10 @@ function PeopleSection({
         {action}
       </div>
       {open && (
-        <div id={listId} className="px-2 pb-2">
+        <div id={listId} className="@container px-2 pb-2">
           {shown.length > 0 ? (
-            <ul className="grid gap-x-2 sm:grid-cols-2">
+            // Two columns only when the card itself is wide: the overview often puts it in a narrow column.
+            <ul className="grid gap-x-2 @xl:grid-cols-2">
               {shown.map((p) => (
                 <PersonRow key={p.id} p={p} />
               ))}
@@ -475,7 +494,7 @@ function PersonRow({ p }: { p: Person }) {
         <Avatar name={p.name} url={p.avatarUrl} agent={p.kind === 'agent'} size={30} />
         <span className={cn('absolute -right-0.5 -bottom-0.5 size-2.5 rounded-full ring-2 ring-card', p.live ? 'bg-emerald-500' : 'bg-muted-foreground/35')} aria-hidden />
       </span>
-      <div className="min-w-0 flex-1">
+      <div className="min-w-16 flex-1">
         <p className="truncate text-base font-medium">
           {p.name}
           {p.id === w.me._id && <span className="font-normal text-muted-foreground"> (you)</span>}
@@ -485,9 +504,10 @@ function PersonRow({ p }: { p: Person }) {
           {status}
         </p>
       </div>
-      <span className="shrink-0 text-right text-xs text-muted-foreground">
-        {reach}
-        {preset && <span className="block">{preset}</span>}
+      {/* The name comes first: access gives way and truncates before it does. */}
+      <span className="max-w-[45%] min-w-0 text-right text-xs text-muted-foreground">
+        <span className="block truncate">{reach}</span>
+        {preset && <span className="block truncate">{preset}</span>}
       </span>
     </li>
   );

@@ -70,6 +70,8 @@ import { InviteDialog } from './InviteDialog';
 import { Avatar } from './Avatar';
 import { prefetchFor, prefetchRoute } from '@/lib/prefetch';
 import { SidebarFolders } from '@/folders/SidebarFolders';
+import { PageHeader } from './PageHeader';
+import { PanelBoundary } from './PanelBoundary';
 import { useDropInto } from '@/folders/model';
 import { cn } from '@/lib/utils';
 
@@ -126,11 +128,15 @@ function ShellFrame({ data }: { data: WorkspaceData }) {
       <PresenceProvider>
         <TooltipProvider>
           <SidebarProvider>
-            <AppSidebar data={data} />
+            <PanelBoundary label="sidebar">
+              <AppSidebar data={data} />
+            </PanelBoundary>
             <SidebarInset className="min-w-0">
-              <Suspense fallback={<PageLoading />}>
-                <Outlet />
-              </Suspense>
+              <PanelBoundary label="page" header={<PageHeader title="Page unavailable" />}>
+                <Suspense fallback={<PageLoading />}>
+                  <Outlet />
+                </Suspense>
+              </PanelBoundary>
             </SidebarInset>
           </SidebarProvider>
         </TooltipProvider>

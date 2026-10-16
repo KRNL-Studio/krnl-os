@@ -90,7 +90,7 @@ http.route({
       retopic?: unknown;
     };
     try {
-      body = ((await req.json()) ?? {}) as typeof body;
+      body = (await req.json()) ?? {};
     } catch {
       return json({ error: { code: 'bad_request', message: 'Body must be JSON' } }, 400);
     }
@@ -147,7 +147,7 @@ http.route({
   handler: httpAction(async (ctx, req) => {
     let b: { code?: unknown; device?: unknown; found?: unknown };
     try {
-      b = ((await req.json()) ?? {}) as typeof b;
+      b = (await req.json()) ?? {};
     } catch {
       return json({ error: { code: 'bad_request', message: 'Body must be JSON' } }, 400);
     }

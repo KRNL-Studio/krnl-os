@@ -73,14 +73,17 @@ const tools = [
     labels: { type: 'array', items: { type: 'string' } },
     status: { type: 'string' },
     folder: { type: 'string', description: 'Folder path in the project, e.g. "Marketing / Campaigns".' },
+    create_project: { type: 'boolean', description: 'Create the project if no project has that name. Otherwise an unknown name fails and suggests the closest one.' },
     issues: { type: 'array', items: { type: 'object' } },
   }),
-  T('atlas_issue_update', 'Change an issue. claim: true makes it yours and in progress — do that before working on it; it fails if another agent holds it. A comment is added to its activity.', {
+  T('atlas_issue_update', 'Change an issue. claim: true makes it yours and in progress — do that before working on it; it fails if another agent holds it, or if a person is assigned to it unless you also pass take_over: true. A comment is added to its activity.', {
     id: { type: 'string', description: 'Key like VAL-3, or id.' },
     claim: { type: 'boolean' },
+    take_over: { type: 'boolean', description: 'With claim: take the issue from the person assigned to it. Only when they asked you to.' },
     status: { type: 'string' },
     title: { type: 'string' },
     description: { type: 'string' },
+    description_revision: { type: 'number', description: 'The description_revision you read. The write fails if the description changed since.' },
     assignee: { type: ['string', 'null'] },
     priority: { type: 'number' },
     due: { type: ['string', 'null'] },
@@ -193,4 +196,41 @@ const tools = [
 
 
 return tools.map((tool) => ({ ...tool, readOnly: READ_ACTIONS.has(tool.action) && tool.action !== 'db_row_page' }));
+}
+
+/** The Atlas tools a run may use: all of them but the owner's private history, which atlas-mcp.mjs
+ *  hides in a run and the hub refuses there too. Built from the catalogue, so a new tool reaches
+ *  every agent's runs, not only some. */
+export function runTools() {
+  return createTools().filter((t) => !/history/.test(t.action)).map((t) => t.name);
+}
+
+/** The command line for a built-in agent. The Atlas MCP server is handed to the CLI for this run
+ *  only; the run's token reaches it through the environment. Both CLIs get the same reach: every run
+ *  tool, edits in the working directory, and a shell inside each CLI's own sandbox (Codex's
+ *  workspace-write; Claude Code's Bash sandbox, which runs commands without asking only when they
+ *  are sandboxed). Neither sandbox is a wall (docs/folders.md, "Runs are sealed in Atlas"). */
+export function runPresets(mcpPath, node = process.execPath) {
+  const tools = runTools();
+  return {
+    claude: (bin) => [
+      bin, '-p', '{prompt}',
+      '--permission-mode', 'acceptEdits',
+      '--allowedTools', 'mcp__atlas',
+      '--settings', JSON.stringify({ sandbox: { enabled: true, autoAllowBashIfSandboxed: true } }),
+      '--strict-mcp-config',
+      '--mcp-config', JSON.stringify({ mcpServers: { atlas: { command: node, args: [mcpPath], env: { ATLAS_AGENT: '{agent}' } } } }),
+    ],
+    codex: (bin) => [
+      bin, '-a', 'never', 'exec', '--skip-git-repo-check',
+      '--sandbox', 'workspace-write',
+      '-c', 'mcp_servers.atlas.enabled=true',
+      '-c', `mcp_servers.atlas.command=${JSON.stringify(node)}`,
+      '-c', `mcp_servers.atlas.args=${JSON.stringify([mcpPath])}`,
+      '-c', 'mcp_servers.atlas.env_vars=["ATLAS_AGENT","ATLAS_URL","ATLAS_KEY","ATLAS_RUN_ID","ATLAS_RUN_TOKEN"]',
+      '-c', `mcp_servers.atlas.enabled_tools=${JSON.stringify(tools)}`,
+      ...tools.flatMap((t) => ['-c', `mcp_servers.atlas.tools.${t}.approval_mode="approve"`]),
+      '{prompt}',
+    ],
+  };
 }

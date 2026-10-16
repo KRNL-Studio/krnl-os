@@ -173,7 +173,7 @@ test('clearing removes everything of yours and nothing of anyone else', async ()
 });
 
 const op = (t: ReturnType<typeof setup>, tokenHash: string, name: string, extra: Record<string, unknown> = {}) =>
-  t.mutation(internal.history.labelOp, { tokenHash, op: name, ...extra } as never) as Promise<any>;
+  t.mutation(internal.history.labelOp, { tokenHash, op: name, ...extra }) as Promise<any>;
 
 test('labels: written, judged and cross-checked results are searchable and filterable, and stay private', async () => {
   const { t, send, tokenHash, rohit, priya, workspaceId } = await world();

@@ -6,6 +6,7 @@ import { api } from '../../convex/_generated/api';
 import { SignIn } from '@/pages/SignIn';
 import { Loading } from '@/shell/Loading';
 import { prefetchData, prefetchRoute } from '@/lib/prefetch';
+import { PanelBoundary } from '@/shell/PanelBoundary';
 import { hasSession, markSession } from '@/lib/session';
 import { takePendingCode } from '@/lib/pending';
 import { takePendingMcpRequest } from '@/agents/mcpRequest';
@@ -117,34 +118,36 @@ function SignedIn() {
   }, [isAuthenticated, ensure, user?.id]); // eslint-disable-line react-hooks/exhaustive-deps
   if (!ready) return <Loading />;
   return (
-    <Suspense fallback={<Loading />}>
-      <Routes>
-        <Route path="/" element={<Home />} />
-        <Route path="/signin" element={<Navigate to="/" replace />} />
-        <Route path="/welcome" element={<Welcome />} />
-        <Route path="/join/:code?" element={<Join />} />
-        <Route path="/connect/mcp" element={<ConnectMcp />} />
-        <Route path="/connections" element={<McpConnectionsPage />} />
-        <Route path="/w/:workspaceId" element={<Shell />}>
-          <Route index element={<Navigate to="inbox" replace />} />
-          <Route path="inbox" element={<Inbox />} />
-          <Route path="chat/:channelId" element={<WorkspaceChat />} />
-          <Route path="my-issues" element={<MyIssues />} />
-          <Route path="docs" element={<DocsPage />} />
-          <Route path="databases/:databaseId/rows/:rowId" element={<RowPage />} />
-      <Route path="databases/:databaseId" element={<DatabasePage />} />
-          <Route path="docs/:docId" element={<DocPage />} />
-          <Route path="boards" element={<BoardsPage />} />
-          <Route path="boards/:boardId" element={<BoardRoute />} />
-          <Route path="agents" element={<AgentsPage />} />
-          <Route path="history/map" element={<HistoryMap />} />
-          <Route path="history/:sessionId?" element={<HistoryPage />} />
-          <Route path="p/:projectId/*" element={<ProjectPage />} />
-          <Route path="settings/:tab?" element={<Settings />} />
-        </Route>
-        <Route path="*" element={<Navigate to="/" replace />} />
-      </Routes>
-    </Suspense>
+    <PanelBoundary label="page">
+      <Suspense fallback={<Loading />}>
+        <Routes>
+          <Route path="/" element={<Home />} />
+          <Route path="/signin" element={<Navigate to="/" replace />} />
+          <Route path="/welcome" element={<Welcome />} />
+          <Route path="/join/:code?" element={<Join />} />
+          <Route path="/connect/mcp" element={<ConnectMcp />} />
+          <Route path="/connections" element={<McpConnectionsPage />} />
+          <Route path="/w/:workspaceId" element={<Shell />}>
+            <Route index element={<Navigate to="inbox" replace />} />
+            <Route path="inbox" element={<Inbox />} />
+            <Route path="chat/:channelId" element={<WorkspaceChat />} />
+            <Route path="my-issues" element={<MyIssues />} />
+            <Route path="docs" element={<DocsPage />} />
+            <Route path="databases/:databaseId/rows/:rowId" element={<RowPage />} />
+            <Route path="databases/:databaseId" element={<DatabasePage />} />
+            <Route path="docs/:docId" element={<DocPage />} />
+            <Route path="boards" element={<BoardsPage />} />
+            <Route path="boards/:boardId" element={<BoardRoute />} />
+            <Route path="agents" element={<AgentsPage />} />
+            <Route path="history/map" element={<HistoryMap />} />
+            <Route path="history/:sessionId?" element={<HistoryPage />} />
+            <Route path="p/:projectId/*" element={<ProjectPage />} />
+            <Route path="settings/:tab?" element={<Settings />} />
+          </Route>
+          <Route path="*" element={<Navigate to="/" replace />} />
+        </Routes>
+      </Suspense>
+    </PanelBoundary>
   );
 }
 

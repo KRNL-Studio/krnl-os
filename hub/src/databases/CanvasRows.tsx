@@ -7,7 +7,21 @@ import { type DatabaseRow, type Property, type Values } from '../../shared/datab
 import type { Coordinate } from './clipboard';
 import type { Id } from '../../convex/_generated/dataModel';
 import { SubitemToggle, RowMenu } from './Subitems';
-import { TITLE_LINE_HEIGHT, rowAt, rowBand, type RowLayout } from './rowLayout';
+import {
+  CHECK_GUTTER,
+  CHECK_SIZE,
+  PILL_HEIGHT,
+  TITLE_LINE_HEIGHT,
+  TITLE_RESERVED,
+  TREE_CONTROL_WIDTH,
+  TREE_INDENT,
+  rowAt,
+  rowBand,
+  titleControls,
+  titleHit,
+  titleIndent,
+  type RowLayout,
+} from './rowLayout';
 
 type Props = {
   databaseId?: Id<'databases'>;
@@ -32,6 +46,13 @@ type Props = {
   open: (row: DatabaseRow) => void;
   select: (next: Coordinate, extend: boolean) => void;
   upload?: (row: DatabaseRow, property: Property, files: File[]) => void;
+  /** Rows ticked for a bulk action, by id. */
+  checked: ReadonlySet<string>;
+  toggleCheck: (index: number, range: boolean) => void;
+  /** False until the grid is clicked or focused, so a fresh table shows no active cell. */
+  engaged: boolean;
+  /** Some row has sub-items, so title cells keep room for the expand control. */
+  tree: boolean;
 };
 /** Longest prefix of `text` that fits `max` pixels, with an ellipsis. Binary search: each step measures once. */
 function fitText(context: CanvasRenderingContext2D, text: string, max: number) {
@@ -64,7 +85,7 @@ function drawPill(
   const width = Math.min(max, context.measureText(shown).width + 14 + lead);
   context.save();
   context.beginPath();
-  context.roundRect(x, y, width, 26, 13);
+  context.roundRect(x, y, width, PILL_HEIGHT, PILL_HEIGHT / 2);
   if (outline) {
     context.globalAlpha = alpha * 0.55;
     context.strokeStyle = color;
@@ -78,14 +99,47 @@ function drawPill(
   context.globalAlpha = alpha;
   if (dot) {
     context.beginPath();
-    context.arc(x + 10, y + 13, 3, 0, Math.PI * 2);
+    context.arc(x + 10, y + PILL_HEIGHT / 2, 3, 0, Math.PI * 2);
     context.fillStyle = color;
     context.fill();
   }
   context.fillStyle = foreground;
-  context.fillText(shown, x + 7 + lead, y + 13);
+  context.fillText(shown, x + 7 + lead, y + PILL_HEIGHT / 2);
   context.restore();
   return width;
+}
+
+/** A checkbox: a rounded box, filled with the accent and a tick when on. */
+function drawCheck(
+  context: CanvasRenderingContext2D,
+  x: number,
+  cy: number,
+  on: boolean,
+  { border, primary, alpha = 1 }: { border: string; primary: string; alpha?: number },
+) {
+  const y = cy - CHECK_SIZE / 2;
+  context.save();
+  context.globalAlpha = alpha;
+  context.beginPath();
+  context.roundRect(x + 0.5, y + 0.5, CHECK_SIZE - 1, CHECK_SIZE - 1, 3);
+  if (on) {
+    context.fillStyle = primary;
+    context.fill();
+    context.strokeStyle = '#fff';
+    context.lineWidth = 1.75;
+    context.lineCap = 'round';
+    context.lineJoin = 'round';
+    context.beginPath();
+    context.moveTo(x + 3.5, cy);
+    context.lineTo(x + 6, cy + 2.5);
+    context.lineTo(x + 10.5, cy - 2.5);
+    context.stroke();
+  } else {
+    context.strokeStyle = border;
+    context.lineWidth = 1;
+    context.stroke();
+  }
+  context.restore();
 }
 
 export function CanvasRows(props: Props) {
@@ -95,7 +149,7 @@ export function CanvasRows(props: Props) {
   const activeElement = useRef<HTMLDivElement>(null);
   const hovered = useRef<Coordinate | null>(null);
   const repaint = useRef<(() => void) | null>(null);
-  const [size, setSize] = useState({ width: 0, height: 0, header: 38 });
+  const [size, setSize] = useState({ width: 0, height: 0, header: 34 });
   const starts = useMemo(() => widths.map((_, i) => widths.slice(0, i).reduce((a, b) => a + b, 0)), [widths]);
   const totalWidth = widths.reduce((a, b) => a + b, 0);
   const labels = useMemo(() => gridLabels(members), [members]);
@@ -104,7 +158,7 @@ export function CanvasRows(props: Props) {
     const el = scroll.current;
     if (!el) return;
     const resize = () => {
-      const header = el.querySelector<HTMLElement>('.db-grid-header')?.clientHeight ?? 38;
+      const header = el.querySelector<HTMLElement>('.db-grid-header')?.clientHeight ?? 34;
       const footer = el.querySelector<HTMLElement>('.db-grid-totals')?.clientHeight ?? 44;
       setSize({ width: el.clientWidth, height: Math.max(44, el.clientHeight - header - footer), header });
     };
@@ -132,7 +186,8 @@ export function CanvasRows(props: Props) {
       const primary = gridCss.getPropertyValue('--primary').trim();
       const errorColor = gridCss.getPropertyValue('--destructive').trim() || '#c44';
       const border = gridCss.borderTopColor;
-      const treeWidth = parseFloat(gridCss.getPropertyValue('--db-tree-control-width')) || 24;
+      const strong = gridCss.getPropertyValue('--muted-foreground').trim() || border;
+      const selecting = props.checked.size > 0;
       context.setTransform(ratio, 0, 0, ratio, 0, 0);
       context.clearRect(0, 0, size.width, size.height);
       context.fillStyle = background;
@@ -155,7 +210,8 @@ export function CanvasRows(props: Props) {
           const y = tops[r] - el.scrollTop;
           const h = heights[r];
           const cy = y + h / 2;
-          const selected = r >= range.top && r <= range.bottom && i >= range.left && i <= range.right;
+          const selected = props.engaged && r >= range.top && r <= range.bottom && i >= range.left && i <= range.right;
+          const ticked = props.checked.has(row._id);
           const error = row.computedErrors?.[p.id];
           context.save();
           context.beginPath();
@@ -163,8 +219,12 @@ export function CanvasRows(props: Props) {
           context.clip();
           context.fillStyle = background;
           context.fillRect(x, y, width, h);
-          if (r === hovered.current?.row && r !== end.row) {
+          if (r === hovered.current?.row && !(props.engaged && r === end.row)) {
             context.fillStyle = `color-mix(in srgb, ${foreground} 4%, ${background})`;
+            context.fillRect(x, y, width, h);
+          }
+          if (ticked) {
+            context.fillStyle = `color-mix(in srgb, ${primary} 6%, ${background})`;
             context.fillRect(x, y, width, h);
           }
           if (selected) {
@@ -180,12 +240,12 @@ export function CanvasRows(props: Props) {
           if (p.type === 'relation' && !error) {
             const chips = gridRelationChips(row, p, width, (text) => context.measureText(text).width, props.editable);
             for (const chip of chips) {
-              if (chip.kind === 'edit' && r !== end.row && r !== hovered.current?.row) continue;
+              if (chip.kind === 'edit' && !(props.engaged && r === end.row) && r !== hovered.current?.row) continue;
               if (chip.kind !== 'restricted') {
                 context.fillStyle = primary;
                 context.globalAlpha = 0.16 * alpha;
                 context.beginPath();
-                context.roundRect(x + chip.left, cy - 13, chip.width, 26, 4);
+                context.roundRect(x + chip.left, cy - PILL_HEIGHT / 2, chip.width, PILL_HEIGHT, 4);
                 context.fill();
                 context.globalAlpha = alpha;
               }
@@ -193,12 +253,12 @@ export function CanvasRows(props: Props) {
               context.fillText(chip.text, x + chip.left + 7, cy);
             }
           } else if (p.type === 'checkbox' && !error) {
-            context.strokeRect(x + 12, cy - 7, 14, 14);
-            if (row.values[p.id] === true) context.fillText('✓', x + 13, cy);
+            drawCheck(context, x + 10, cy, row.values[p.id] === true, { border: strong, primary, alpha });
           } else {
             const full = labels(row, p);
-            const indent = p.type === 'title' ? (row.ancestors?.length ?? 0) * 20 + treeWidth : 0;
-            const available = Math.max(0, width - (p.type === 'title' ? 66 : 24) - indent);
+            const depth = row.ancestors?.length ?? 0;
+            const indent = p.type === 'title' ? titleIndent(depth, props.tree) : 10;
+            const available = Math.max(0, width - (p.type === 'title' ? TITLE_RESERVED : 10) - indent);
             const key = `${i}:${width}:${indent}:${full}`;
             let text = truncated.get(key);
             if (text === undefined) {
@@ -222,7 +282,7 @@ export function CanvasRows(props: Props) {
               p.settings?.options?.find((o) => o.id === row.values[p.id]);
             const values = row.values[p.id];
             if (option) {
-              drawPill(context, x + 8, cy - 13, option.name, optionHex(option.color), foreground, {
+              drawPill(context, x + 8, cy - PILL_HEIGHT / 2, option.name, optionHex(option.color), foreground, {
                 dot: p.type === 'status',
                 alpha,
                 max: width - 16,
@@ -235,7 +295,7 @@ export function CanvasRows(props: Props) {
                 const chip = context.measureText(label).width + 14;
                 if (at + chip > x + width - 6) break;
                 at +=
-                  drawPill(context, at, cy - 13, label, optionHex(option?.color), foreground, {
+                  drawPill(context, at, cy - PILL_HEIGHT / 2, label, optionHex(option?.color), foreground, {
                     outline: true,
                     alpha,
                     max: x + width - 6 - at,
@@ -266,19 +326,33 @@ export function CanvasRows(props: Props) {
               // A title that wraps is drawn line by line, centred on the row.
               const split = p.type === 'title' && !error && lines[r] ? lines[r]! : [text];
               split.forEach((line, n) =>
-                context.fillText(line, x + 10 + indent, cy + (n - (split.length - 1) / 2) * TITLE_LINE_HEIGHT),
+                context.fillText(line, x + indent, cy + (n - (split.length - 1) / 2) * TITLE_LINE_HEIGHT),
               );
             }
             if (p.type === 'title') {
               context.globalAlpha = 1;
-              if (row.hasChildren)
-                context.fillText(props.collapsedItems.has(row._id) ? '▸' : '▾', x + 7 + indent - treeWidth / 2, cy);
-              if (r === end.row || r === hovered.current?.row) {
-                // Hover affordance: an Open button at the end of the title, and the row menu beside it.
-                const pillX = x + width - 104;
+              const hover = r === hovered.current?.row;
+              if (hover || ticked || selecting)
+                drawCheck(context, x + (CHECK_GUTTER - CHECK_SIZE) / 2, cy, ticked, {
+                  border: strong,
+                  primary,
+                  alpha: ticked || hover ? 1 : 0.6,
+                });
+              if (props.tree && row.hasChildren)
+                context.fillText(
+                  props.collapsedItems.has(row._id) ? '▸' : '▾',
+                  x + CHECK_GUTTER + depth * TREE_INDENT + TREE_CONTROL_WIDTH / 2 - 4,
+                  cy,
+                );
+              if (hover || (props.engaged && r === end.row)) {
+                // Hover controls sit over the end of the title on the cell's own background: Open, then the row menu.
+                const menu = props.editable && !!props.databaseId;
+                const controls = titleControls(width, menu);
                 context.save();
+                context.fillStyle = hover ? `color-mix(in srgb, ${foreground} 4%, ${background})` : background;
+                context.fillRect(x + controls.open.left - 6, y + 1, width - controls.open.left + 5, h - 2);
                 context.beginPath();
-                context.roundRect(pillX, cy - 12, 46, 24, 6);
+                context.roundRect(x + controls.open.left, cy - 11, controls.open.width, 22, 5);
                 context.fillStyle = background;
                 context.fill();
                 context.strokeStyle = border;
@@ -286,9 +360,9 @@ export function CanvasRows(props: Props) {
                 context.fillStyle = foreground;
                 context.font = `500 12px ${css.fontFamily}`;
                 context.textAlign = 'center';
-                context.fillText('Open', pillX + 23, cy);
+                context.fillText('Open', x + controls.open.left + controls.open.width / 2, cy);
+                if (controls.menu) context.fillText('⋯', x + controls.menu.left + controls.menu.width / 2, cy);
                 context.restore();
-                if (props.editable && props.databaseId) context.fillText('⋯', x + width - 40, cy);
               }
             }
           }
@@ -336,6 +410,9 @@ export function CanvasRows(props: Props) {
     props.collapsedItems,
     props.databaseId,
     props.editable,
+    props.checked,
+    props.engaged,
+    props.tree,
   ]);
   const hit = (event: React.PointerEvent | React.MouseEvent): Coordinate | null => {
     const el = scroll.current!;
@@ -348,6 +425,10 @@ export function CanvasRows(props: Props) {
     return column >= 0 && row >= 0 && row < rows.length ? { row, column } : null;
   };
   const accessibleValue = (row: DatabaseRow, property: Property) => {
+    // A checkbox reads as its state, never as "true" or "false".
+    if (property.type === 'checkbox' && !row.computedErrors?.[property.id])
+      return row.values[property.id] === true ? 'Checked' : 'Not checked';
+    if (property.type === 'title' && props.checked.has(row._id)) return `${labels(row, property)} (selected)`;
     const relation = row.relations?.[property.id];
     if (row.computedErrors?.[property.id] || property.type !== 'relation' || !relation) return labels(row, property);
     return (
@@ -372,7 +453,7 @@ export function CanvasRows(props: Props) {
       aria-colindex={end.column + 1}
       aria-selected="true"
       aria-invalid={!!active.computedErrors?.[property.id]}
-      className="db-grid-cell db-selected"
+      className={`db-grid-cell db-selected ${property?.type === 'title' ? 'db-title-cell' : ''}`}
       data-cell={`${end.row}:${end.column}`}
       onPointerDown={(event) => {
         if (!event.currentTarget.contains(event.target as Node)) return;
@@ -383,7 +464,7 @@ export function CanvasRows(props: Props) {
       }}
       style={{
         width: widths[end.column],
-        height: heights[end.row] ?? 44,
+        height: heights[end.row] ?? 36,
         left: starts[end.column],
         marginLeft: end.column < frozen ? starts[end.column] : undefined,
         position: end.column < frozen ? 'sticky' : 'absolute',
@@ -392,6 +473,23 @@ export function CanvasRows(props: Props) {
       }}
     >
       {property.type === 'title' && (
+        <label className="db-row-check" title="Select row">
+          <input
+            type="checkbox"
+            className="db-check"
+            aria-label={`Select ${labels(active, property) || 'row'}`}
+            checked={props.checked.has(active._id)}
+            onChange={() => props.toggleCheck(end.row, false)}
+            onClick={(event) => {
+              if (event.shiftKey) {
+                event.preventDefault();
+                props.toggleCheck(end.row, true);
+              }
+            }}
+          />
+        </label>
+      )}
+      {property.type === 'title' && props.tree && (
         <SubitemToggle
           row={active}
           collapsed={props.collapsedItems.has(active._id)}
@@ -414,12 +512,14 @@ export function CanvasRows(props: Props) {
       </div>
       {active.contextOnly && property.type === 'title' && <span className="sr-only"> (parent context)</span>}
       {property.type === 'title' && (
-        <button type="button" className="db-title-open" onClick={() => props.open(active)}>
-          Open
-        </button>
-      )}
-      {property.type === 'title' && props.editable && props.databaseId && (
-        <RowMenu key={active._id} databaseId={props.databaseId} row={active} />
+        <span className="db-title-actions">
+          <button type="button" className="db-title-open" onClick={() => props.open(active)}>
+            Open
+          </button>
+          {props.editable && props.databaseId && (
+            <RowMenu key={active._id} databaseId={props.databaseId} row={active} />
+          )}
+        </span>
       )}
     </div>
   );
@@ -442,14 +542,34 @@ export function CanvasRows(props: Props) {
           if (!next) return;
           event.currentTarget.setPointerCapture(event.pointerId);
           scroll.current?.focus({ preventScroll: true });
-          props.select(next, event.shiftKey);
           const p = properties[next.column];
           const rect = canvas.current!.getBoundingClientRect();
           const x = starts[next.column] - (next.column < frozen ? 0 : scroll.current!.scrollLeft);
           const localX = event.clientX - rect.left - x;
           const row = rows[next.row];
-          const treeWidth =
-            parseFloat(getComputedStyle(scroll.current!).getPropertyValue('--db-tree-control-width')) || 24;
+          if (p.type === 'title') {
+            const part = titleHit(localX, widths[next.column], {
+              menu: props.editable && !!props.databaseId,
+              depth: row.ancestors?.length ?? 0,
+              tree: props.tree,
+            });
+            if (part === 'check') {
+              props.toggleCheck(next.row, event.shiftKey);
+              return;
+            }
+            props.select(next, event.shiftKey);
+            if (part === 'toggle' && row.hasChildren) props.toggleItem(row._id);
+            else if (part === 'open') props.open(row);
+            else if (part === 'menu')
+              requestAnimationFrame(() => {
+                scroll.current?.querySelector<HTMLButtonElement>('[data-row-actions]')?.click();
+                requestAnimationFrame(() =>
+                  document.querySelector<HTMLElement>('[data-slot="dropdown-menu-content"] [role="menuitem"]')?.focus(),
+                );
+              });
+            return;
+          }
+          props.select(next, event.shiftKey);
           if (p.type === 'relation' && !event.shiftKey) {
             const context = canvas.current!.getContext('2d')!;
             const chips = gridRelationChips(
@@ -459,8 +579,7 @@ export function CanvasRows(props: Props) {
               (text) => context.measureText(text).width,
               props.editable,
             );
-            const at = event.clientX - rect.left - x;
-            const chip = chips.find((chip) => at >= chip.left && at < chip.left + chip.width);
+            const chip = chips.find((chip) => localX >= chip.left && localX < chip.left + chip.width);
             if (chip?.href) navigate(chip.href);
             else if (chip && ['edit', 'more'].includes(chip.kind))
               requestAnimationFrame(() =>
@@ -468,30 +587,7 @@ export function CanvasRows(props: Props) {
                   ?.querySelector<HTMLElement>(`[data-cell="${next.row}:${next.column}"] button[aria-label]`)
                   ?.click(),
               );
-          } else if (
-            p.type === 'title' &&
-            row.hasChildren &&
-            localX >= 10 + (row.ancestors?.length ?? 0) * 20 &&
-            localX < 10 + treeWidth + (row.ancestors?.length ?? 0) * 20
-          )
-            props.toggleItem(row._id);
-          else if (p.type === 'title' && localX >= widths[next.column] - 104 && localX < widths[next.column] - 58)
-            props.open(row);
-          else if (
-            p.type === 'title' &&
-            localX >= widths[next.column] - 58 &&
-            localX < widths[next.column] - 28 &&
-            props.editable &&
-            props.databaseId
-          )
-            requestAnimationFrame(() => {
-              scroll.current?.querySelector<HTMLButtonElement>('[data-row-actions]')?.click();
-              requestAnimationFrame(() =>
-                document.querySelector<HTMLElement>('[data-slot="dropdown-menu-content"] [role="menuitem"]')?.focus(),
-              );
-            });
-          else if (p.type === 'title' && localX >= widths[next.column] - 28) props.open(row);
-          else if (p.type === 'checkbox' && props.editable && !event.shiftKey)
+          } else if (p.type === 'checkbox' && props.editable && !event.shiftKey)
             props.edit(rows[next.row], { [p.id]: rows[next.row].values[p.id] !== true });
         }}
         onPointerMove={(event) => {
@@ -514,6 +610,9 @@ export function CanvasRows(props: Props) {
         onDoubleClick={(event) => {
           const next = hit(event);
           if (!next) return;
+          const rect = canvas.current!.getBoundingClientRect();
+          const x = starts[next.column] - (next.column < frozen ? 0 : scroll.current!.scrollLeft);
+          if (properties[next.column].type === 'title' && event.clientX - rect.left - x < CHECK_GUTTER) return;
           if (properties[next.column].type === 'title') props.open(rows[next.row]);
           else
             scroll.current
@@ -524,7 +623,7 @@ export function CanvasRows(props: Props) {
         }}
       />
       {props.indexes.map((r) =>
-        r === end.row && active && property ? (
+        props.engaged && r === end.row && active && property ? (
           <div
             key={active._id}
             role="row"
