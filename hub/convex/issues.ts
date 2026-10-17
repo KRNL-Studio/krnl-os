@@ -283,7 +283,7 @@ async function tellAssignee(ctx: MutationCtx, me: Doc<'members'>, issue: Doc<'is
     preview: `${me.name} assigned this to ${assignee._id === me._id ? 'themselves' : 'you'}`,
     issueId: issue._id,
   });
-  if (assignee.kind === 'agent' && assignee._id !== me._id) await onAgentAddressed(ctx, { agent: assignee, by: me, issueId: issue._id });
+  if (assignee.kind === 'agent' && assignee._id !== me._id && !issue.workQueue) await onAgentAddressed(ctx, { agent: assignee, by: me, issueId: issue._id });
 }
 
 export type CreateIssueArgs = {
@@ -386,10 +386,14 @@ export type UpdateIssueArgs = {
 };
 
 /** Change an issue as a member. Each visible change is written to the activity. */
-export async function updateIssue(ctx: MutationCtx, me: Doc<'members'>, issueId: Id<'issues'>, a: UpdateIssueArgs) {
+export async function updateIssue(ctx: MutationCtx, me: Doc<'members'>, issueId: Id<'issues'>, a: UpdateIssueArgs, fromQueue = false) {
   const issue = await ctx.db.get('issues', issueId);
   if (!issue || issue.workspaceId !== me.workspaceId) fail('not_found', 'No such issue');
   await assertCanAt(ctx, me, issue, 'issues', 'edit', 'issue');
+  if (issue.workQueue && !fromQueue && ((a.status !== undefined && a.status !== issue.status) || (a.assigneeId !== undefined && (a.assigneeId ?? undefined) !== issue.assigneeId)))
+    fail('conflict', 'Use Work queue to claim, review or cancel this issue');
+  if (issue.workQueue && ((a.title !== undefined && a.title !== issue.title) || (a.description !== undefined && a.description !== (issue.description ?? ''))))
+    fail('conflict', 'Queued scope is fixed. Cancel this job and create a new issue to change it');
   const project = (await ctx.db.get('projects', issue.projectId))!;
   const patch: Partial<Doc<'issues'>> = {};
   const changes: string[] = [];
@@ -467,6 +471,8 @@ export type GitHubCause = { login?: string; url: string; what: string };
  * activity as GitHub's, with no member. The caller decides the move is forward only.
  */
 export async function moveFromGitHub(ctx: MutationCtx, issue: Doc<'issues'>, status: Status, cause: GitHubCause) {
+  // A pull request event cannot stand in for the queue's independent review.
+  if (issue.workQueue) return;
   if (issue.status === status) return;
   await ctx.db.patch('issues', issue._id, {
     status,

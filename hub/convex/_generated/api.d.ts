@@ -76,6 +76,7 @@ import type * as runs from "../runs.js";
 import type * as search from "../search.js";
 import type * as users from "../users.js";
 import type * as whatChanged from "../whatChanged.js";
+import type * as workQueue from "../workQueue.js";
 import type * as workspaces from "../workspaces.js";
 
 import type {
@@ -153,6 +154,7 @@ declare const fullApi: ApiFromModules<{
   search: typeof search;
   users: typeof users;
   whatChanged: typeof whatChanged;
+  workQueue: typeof workQueue;
   workspaces: typeof workspaces;
 }>;
 
