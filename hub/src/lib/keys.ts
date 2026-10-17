@@ -21,8 +21,18 @@ type Keyish = {
 };
 
 /** ⌘ on a Mac, Ctrl elsewhere, and not both. */
-export function modKey(e: Keyish) {
+function modKey(e: Keyish) {
   return isMac ? e.metaKey && !e.ctrlKey : e.ctrlKey && !e.metaKey;
+}
+
+/** Claim a shortcut once. Held keys stay consumed, but do not act again. */
+export function modifierShortcut(
+  e: Keyish & Pick<KeyboardEvent, 'shiftKey' | 'defaultPrevented' | 'repeat' | 'preventDefault'>,
+  key: string,
+) {
+  if (!modKey(e) || e.key.toLowerCase() !== key || e.altKey || e.shiftKey || e.defaultPrevented || composing(e)) return false;
+  e.preventDefault();
+  return !e.repeat;
 }
 
 /** An input method is mid-composition: Enter accepts the word, it does not submit. */
@@ -70,4 +80,9 @@ export function modalOpen(except?: Element | null) {
   return [...document.querySelectorAll('[role="dialog"][data-open], [role="alertdialog"][data-open]')].some(
     (d) => d !== except && !except?.contains(d),
   );
+}
+
+/** A shell shortcut must leave typing and open dialogs alone. */
+export function shellShortcut(e: KeyboardEvent, key: string) {
+  return !typingIn(e.target) && !insideOverlay(e.target) && !modalOpen() && modifierShortcut(e, key);
 }
