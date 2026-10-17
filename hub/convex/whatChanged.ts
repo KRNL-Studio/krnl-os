@@ -1,6 +1,6 @@
 import { v } from 'convex/values';
 import { action, internalMutation, internalQuery, query } from './_generated/server';
-import { internal } from './_generated/api';
+import { api, internal } from './_generated/api';
 import type { QueryCtx } from './_generated/server';
 import type { Id } from './_generated/dataModel';
 import { access, fail, isAdmin, requireMember } from './lib/access';
@@ -114,6 +114,43 @@ export const command = action({
       productId: link.productId,
       maxRole: r.role,
       actor: { id: r.member._id, name: r.member.name },
+    });
+  },
+});
+
+/** Read the issue again at capture time, including folder visibility. Never trust browser copy. */
+export const issueCapture = internalQuery({
+  args: { projectId: v.id('projects'), issueId: v.id('issues') },
+  handler: async (ctx, { projectId, issueId }) => {
+    const r = await rights(ctx, projectId);
+    if (r.role === 'viewer') fail('forbidden', 'You need edit access to capture an issue');
+    const issue = await ctx.db.get('issues', issueId);
+    if (!issue || issue.projectId !== projectId || !(await access(ctx, r.member).can(issue, 'issues', 'view')))
+      fail('not_found', 'No such issue in this project');
+    if (issue.status !== 'done') fail('bad_request', 'Complete the issue before capturing it');
+    const key = `${r.project.key}-${issue.number}`;
+    const origin = process.env.ATLAS_PUBLIC_URL;
+    if (!origin) fail('bad_request', 'Set the KRNL OS public URL before capturing issue sources');
+    const url = new URL(`/w/${r.project.workspaceId}/p/${projectId}/issues/${issueId}`, origin).href;
+    return {
+      title: issue.title,
+      body: issue.description ?? '',
+      kind: 'improvement',
+      sources: [{ type: 'krnl', id: `issue:${issueId}`, url, label: key }],
+    };
+  },
+});
+
+/** Same entry.create dispatcher as MCP and the workspace. Capture never approves or publishes. */
+export const captureIssue = action({
+  args: { projectId: v.id('projects'), issueId: v.id('issues') },
+  returns: v.any(),
+  handler: async (ctx, args): Promise<Awaited<ReturnType<typeof remote>>> => {
+    const entry = await ctx.runQuery(internal.whatChanged.issueCapture, args);
+    return await ctx.runAction(api.whatChanged.command, {
+      projectId: args.projectId,
+      command: 'entry.create',
+      args: entry,
     });
   },
 });

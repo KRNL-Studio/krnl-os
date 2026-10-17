@@ -5,6 +5,7 @@ const previousOrigins = process.env.WHAT_CHANGED_ORIGINS,
   previousKey = process.env.WHAT_CHANGED_ENCRYPTION_KEY;
 afterEach(() => {
   vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
   if (previousOrigins === undefined) delete process.env.WHAT_CHANGED_ORIGINS;
   else process.env.WHAT_CHANGED_ORIGINS = previousOrigins;
   if (previousKey === undefined) delete process.env.WHAT_CHANGED_ENCRYPTION_KEY;
@@ -88,4 +89,80 @@ test('native integration encrypts links, narrows live rights and refuses removed
   ).rejects.toThrow('not in this workspace');
   await owner.action(api.whatChanged.unlink, { projectId });
   expect((await owner.query(api.whatChanged.status, { projectId })).linked).toBe(false);
+});
+
+test('completed issue capture reads saved private source and rejects unfinished, foreign and hidden issues', async () => {
+  vi.stubEnv('ATLAS_PUBLIC_URL', 'https://os.krnl.studio');
+  process.env.WHAT_CHANGED_ORIGINS = 'https://changes.example.com';
+  process.env.WHAT_CHANGED_ENCRYPTION_KEY = Buffer.alloc(32, 8).toString('base64');
+  const t = setup(),
+    owner = await signIn(t, 'CaptureOwner'),
+    editor = await signIn(t, 'CaptureEditor');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Capture' });
+  const projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'Launch' });
+  const other = await owner.mutation(api.projects.create, { workspaceId, name: 'Other' });
+  const { display } = await owner.mutation(api.rooms.createCode, { workspaceId });
+  await editor.mutation(api.rooms.enter, { code: display });
+  const sent: Record<string, any>[] = [];
+  vi.stubGlobal('fetch', async (_url: unknown, init: RequestInit) => {
+    sent.push(JSON.parse(init.body as string));
+    return Response.json({ ok: true, data: { products: [{ id: 'launch-product' }], id: 'captured-entry' } });
+  });
+  await owner.action(api.whatChanged.link, {
+    projectId,
+    origin: 'https://changes.example.com',
+    productId: 'launch-product',
+    token: 'capture-secret',
+  });
+  const issue = await owner.mutation(api.issues.create, {
+    projectId,
+    title: 'Restore the saved filter',
+    description: 'Private diagnostic notes',
+    status: 'done',
+  });
+  const captured = await editor.action(api.whatChanged.captureIssue, { projectId, issueId: issue.id });
+  expect(captured.ok).toBe(true);
+  expect(sent.at(-1)).toMatchObject({
+    command: 'entry.create',
+    maxRole: 'editor',
+    args: {
+      title: 'Restore the saved filter',
+      body: 'Private diagnostic notes',
+      productId: 'launch-product',
+      sources: [
+        {
+          type: 'krnl',
+          id: `issue:${issue.id}`,
+          label: issue.key,
+          url: `https://os.krnl.studio/w/${workspaceId}/p/${projectId}/issues/${issue.id}`,
+        },
+      ],
+    },
+  });
+  const unfinished = await owner.mutation(api.issues.create, {
+    projectId,
+    title: 'Still being reviewed',
+    status: 'in_review',
+  });
+  await expect(owner.action(api.whatChanged.captureIssue, { projectId, issueId: unfinished.id })).rejects.toThrow(
+    'Complete the issue',
+  );
+  const foreign = await owner.mutation(api.issues.create, { projectId: other, title: 'Other product', status: 'done' });
+  await expect(owner.action(api.whatChanged.captureIssue, { projectId, issueId: foreign.id })).rejects.toThrow(
+    'No such issue',
+  );
+  const folderId = await owner.mutation(api.folders.create, { projectId, name: 'Owner only' });
+  const members = await owner.query(api.members.list, { workspaceId });
+  const ownerId = members.find((m) => m.member.name === 'CaptureOwner')!.member._id;
+  await owner.mutation(api.folders.setAccess, { folderId, members: [ownerId] });
+  const hidden = await owner.mutation(api.issues.create, {
+    projectId,
+    title: 'Hidden source',
+    status: 'done',
+    folderId,
+  });
+  await expect(editor.action(api.whatChanged.captureIssue, { projectId, issueId: hidden.id })).rejects.toThrow(
+    'No such issue',
+  );
+  expect(sent).toHaveLength(2);
 });

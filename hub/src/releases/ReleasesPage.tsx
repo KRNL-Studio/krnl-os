@@ -15,6 +15,7 @@ export function ReleasesPage() {
   const w = useWorkspace();
   const status = useQuery(api.whatChanged.status, { projectId: project._id });
   const command = useAction(api.whatChanged.command);
+  const captureIssue = useAction(api.whatChanged.captureIssue);
   const link = useAction(api.whatChanged.link);
   const unlink = useAction(api.whatChanged.unlink);
   const frame = useRef<HTMLIFrameElement>(null);
@@ -222,22 +223,9 @@ export function ReleasesPage() {
                             setBusy(true);
                             setCaptureMessage('');
                             try {
-                              const result = await command({
+                              const result = await captureIssue({
                                 projectId: project._id,
-                                command: 'entry.create',
-                                args: {
-                                  title: row.issue.title,
-                                  body: row.issue.description ?? '',
-                                  kind: 'improvement',
-                                  sources: [
-                                    {
-                                      type: 'krnl',
-                                      id: `issue:${row.issue._id}`,
-                                      url: `${window.location.origin}/w/${w.workspace._id}/p/${project._id}/issues/${row.issue._id}`,
-                                      label: row.key,
-                                    },
-                                  ],
-                                },
+                                issueId: row.issue._id,
                               });
                               if (!result.ok) throw new Error('Capture failed');
                               setCaptured((previous) => ({ ...previous, [row.issue._id]: true }));

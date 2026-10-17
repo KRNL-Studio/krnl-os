@@ -15,6 +15,8 @@ Browser journey:
 2. Check the full workspace opens and the same records appear in standalone.
 3. Use **Capture completed issues**, then **Capture privately** on a completed issue. Refresh the
    embedded workspace. Confirm the source reference survives and recapturing does not duplicate it.
+   The server reads saved issue content at capture time and refuses unfinished, foreign and hidden
+   issues. Check the returned entry through `whatChanged:command` with `workspace.get`.
 4. Capture, draft, preview, approve and publish to the hosted feed. Read the same release through the
    standalone feed/API. Editing must invalidate approval; viewer/editor ceilings must still hold.
 5. Check removed members, revoked credentials, unavailable services, forged origin/window messages
@@ -24,3 +26,7 @@ Browser journey:
 The local verification origin needs explicit permission in the service's `KRNL_OS_ORIGINS`. Remove
 that temporary test origin from production after testing. Keep credentials out of screenshots,
 URLs and client storage. Always run `atlas-verify.mjs down` after the journey.
+
+The complete cross-product procedure is in `docs/release-journey.md`. Use the synthetic runner in
+the private what changed? repository for Studio/Payload persistence proof; never use a live
+Studio key or production destination as a development check.
