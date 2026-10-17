@@ -30,6 +30,24 @@ accepted, and the server never sees `hub/.env.local`, `R2_*`, `WORKOS_*` or `SUP
 Sign-in is a stand-in (`hub/verify/authkit.tsx`) that sends the token `dev`, which the server
 accepts only with `ATLAS_DEV_AS` set and never on Vercel. The user is "Verify Owner".
 
+## Repeatable dogfood journey
+
+`node .claude/skills/verify/atlas-verify.mjs dogfood` starts a fresh seeded instance, runs
+`journeys/dogfood.mjs` and stops its server and drops its schema even if the journey fails.
+Run again with `--phone` for 390px. It refuses a running instance or a design preview.
+Use `ATLAS_VERIFY_OUT` for evidence on a large data disk. Run browser work under the workstation's
+build lock where required. If Vite reports `EMFILE` on this host, set `CHOKIDAR_USEPOLLING=true`
+and `CHOKIDAR_INTERVAL=1000` for this command rather than changing system limits.
+
+The journey checks modal and input-method shortcut safety; creates and triages an issue; creates
+a named agent; queues a run, claims it exactly once and records a synthetic completion; sends
+chat; and checks the disconnected GitHub changelog. Every saved action has an API read-back or
+reload check. Its disposable local device key stays in memory and is revoked in `finally`.
+Console and page errors fail this journey. The server inherits only an allowlist of runtime
+settings, so new service credentials such as GitHub or what changed? keys cannot leak into it.
+The runner calls the real local API but never launches a CLI, model or child task. GitHub and
+what changed? publication are not exercised; use the release journey for those integrations.
+
 ## Doctor
 
 `node .claude/skills/verify/atlas-verify.mjs doctor` before driving, and again whenever

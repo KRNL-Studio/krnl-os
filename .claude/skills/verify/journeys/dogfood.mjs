@@ -1,0 +1,158 @@
+import assert from 'node:assert/strict';
+
+/** Real UI and API on the disposable verify schema. No CLI or model process is ever started. */
+export default async ({ page, url, state, settle, shot, rpc }) => {
+  assert.equal(state.preview, false, 'dogfood needs the real local API');
+  assert.match(state.schema, /^atlas_verify_[a-z0-9]+$/);
+  assert.ok(['127.0.0.1', 'localhost', '[::1]'].includes(new URL(state.url).hostname));
+  assert.equal((await rpc('query', 'users:me')).name, 'Verify Owner');
+  const { workspaceId, projectId } = state.ids;
+  const stamp = Date.now().toString(36);
+  const title = `Dogfood issue ${stamp}`;
+  const name = `Dogfood Scout ${stamp}`;
+  const host = `dogfood@verify-${stamp}`;
+  const device = `verify-${stamp}`;
+  const isPhone = page.viewportSize().width < 768;
+  const modifier = await page.evaluate(() => /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent)) ? 'Meta' : 'Control';
+  const modifierFlag = modifier === 'Meta' ? { metaKey: true } : { ctrlKey: true };
+  const checkFit = async () => assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, 'page overflows the viewport');
+
+  await page.goto(url(state.routes.issues));
+  await settle();
+  await page.getByRole('button', { name: /New issue/ }).click();
+  const dialog = page.getByRole('dialog', { name: 'New issue' });
+  await dialog.getByPlaceholder('Issue title').fill(title);
+  await dialog.getByPlaceholder('Add a description… (Markdown works)').fill('Synthetic local verification. No customer data.');
+  await dialog.getByRole('button', { name: 'Cancel', exact: true }).focus();
+  const sidebar = page.locator('[data-slot="sidebar"][data-state]');
+  const sidebarState = isPhone ? null : await sidebar.getAttribute('data-state');
+  await page.keyboard.press(`${modifier}+b`);
+  if (!isPhone) assert.equal(await sidebar.getAttribute('data-state'), sidebarState, 'sidebar changed behind a dialog');
+  await page.keyboard.press(`${modifier}+k`);
+  assert.equal(await page.getByRole('dialog').count(), 1, 'the palette stacked on a dialog');
+  await checkFit();
+  await shot('dogfood-shortcut-dialog');
+  await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await dialog.waitFor({ state: 'hidden' });
+
+  // IME and consumed events cannot be produced by keyboard.press. Dispatch the native event shapes.
+  for (const extra of [{ isComposing: true }, { keyCode: 229 }, { repeat: true }]) {
+    await page.locator('body').dispatchEvent('keydown', { key: 'k', bubbles: true, cancelable: true, ...modifierFlag, ...extra });
+    assert.equal(await page.getByRole('dialog').count(), 0, 'a composing or held key opened the palette');
+  }
+  await page.evaluate((flags) => {
+    document.body.addEventListener('keydown', (event) => event.preventDefault(), { once: true });
+    document.body.dispatchEvent(new KeyboardEvent('keydown', { key: 'k', bubbles: true, cancelable: true, ...flags }));
+  }, modifierFlag);
+  assert.equal(await page.getByRole('dialog').count(), 0, 'a consumed key opened the palette twice');
+  await page.keyboard.press(`${modifier}+k`);
+  await page.getByRole('dialog', { name: 'Search and commands' }).waitFor();
+  await page.keyboard.press(`${modifier}+k`);
+  await page.getByRole('dialog').waitFor({ state: 'hidden' });
+
+  await page.getByRole('button', { name: /New issue/ }).click();
+  await dialog.getByPlaceholder('Issue title').fill(title);
+  await dialog.getByRole('button', { name: /Create issue/ }).click();
+  await dialog.waitFor({ state: 'hidden' });
+  const list = await rpc('query', 'issues:list', { projectId });
+  const created = list.rows.find((row) => row.issue.title === title);
+  assert.ok(created, 'created issue is missing from persistence');
+  const row = page.getByRole('group', { name: `${created.key}: ${title}`, exact: true });
+  await row.waitFor();
+  await row.getByRole('button', { name: 'Status: Todo. Change status' }).click();
+  await page.getByRole('menuitem', { name: 'In progress', exact: true }).click();
+  await row.getByRole('button', { name: 'Status: In progress. Change status' }).waitFor();
+  assert.equal((await rpc('query', 'issues:get', { issueId: created.issue._id })).issue.status, 'in_progress');
+  await page.reload();
+  await settle();
+  await row.getByRole('button', { name: 'Status: In progress. Change status' }).waitFor();
+  await checkFit();
+  await shot('dogfood-issue-saved');
+
+  // A disposable device speaks only to this local API. Its key stays in memory and is revoked below.
+  const credential = await rpc('mutation', 'keys:create', { workspaceId, label: `Dogfood ${stamp}` });
+  const agent = async (action, args = {}) => {
+    const response = await fetch(url('/api/agent'), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${credential.key}` },
+      body: JSON.stringify({ agent: host, action, args }),
+    });
+    const body = await response.json();
+    assert.ok(response.ok && !body.error, `${action} failed: ${body.error?.message ?? response.status}`);
+    return body.result;
+  };
+  const poll = () => agent('runner_poll', { device, agents: [host], sealed: true, platform: 'linux', kit: 'verify-dogfood' });
+  try {
+    await poll();
+    await page.goto(url(state.routes.agents));
+    await settle();
+    await page.getByRole('button', { name: 'New agent', exact: true }).click();
+    const agentDialog = page.getByRole('dialog', { name: 'New agent' });
+    await agentDialog.getByLabel('Name', { exact: true }).fill(name);
+    await agentDialog.getByLabel('Standing instructions (optional)', { exact: true }).fill('Synthetic fixture only. Never launch a real process.');
+    await agentDialog.getByRole('button', { name: 'Create agent', exact: true }).click();
+    await agentDialog.waitFor({ state: 'hidden' });
+    const members = await rpc('query', 'members:list', { workspaceId });
+    const named = members.find((member) => member.member.name === name);
+    assert.ok(named?.member.agent?.hostId, 'named agent was not saved with its device host');
+    await poll();
+    await page.goto(url(`${state.routes.issues}/${created.issue._id}`));
+    await settle();
+    await page.getByRole('button', { name: 'Hand to an agent', exact: true }).click();
+    const runDialog = page.getByRole('dialog', { name: 'Start a run', exact: true });
+    await runDialog.getByLabel('Agent', { exact: true }).selectOption(named.member._id);
+    const prompt = `Read ${created.key}. Synthetic dogfood ${stamp}.`;
+    await runDialog.getByLabel('What should it do?', { exact: true }).fill(prompt);
+    await runDialog.getByRole('button', { name: 'Start', exact: true }).click();
+    await runDialog.waitFor({ state: 'hidden' });
+    const runs = await rpc('query', 'runs:list', { workspaceId });
+    const run = runs.find((row) => row.run.agentId === named.member._id && row.run.prompt.includes(prompt));
+    assert.equal(run?.run.status, 'queued', 'UI start did not persist exactly one queued run');
+    assert.equal(run.run.issueId, created.issue._id, 'the run lost its issue context');
+    assert.equal(run.run.projectId, projectId, 'the run lost its project context');
+    assert.equal(runs.filter((row) => row.run.prompt.includes(prompt)).length, 1);
+    assert.ok((await poll()).runs.some((item) => item.id === run.run._id), 'runner cannot see the queued run');
+    const claim = await agent('run_claim', { id: run.run._id, device, runner: 'synthetic-dogfood', hold: true, nonce: `dogfood-${stamp}` });
+    assert.equal(claim.won, true);
+    assert.equal((await agent('run_claim', { id: run.run._id, device, runner: 'second-synthetic-runner' })).won, false, 'a second runner claimed the same run');
+    await agent('run_update', { id: run.run._id, status: 'done', exit: 0, tail: 'Synthetic dogfood completed without launching a process.', ...(claim.release ? { release: claim.release } : {}) });
+    const completed = (await rpc('query', 'runs:list', { workspaceId })).find((row) => row.run._id === run.run._id);
+    assert.equal(completed.run.status, 'done');
+    assert.equal(completed.run.exit, 0);
+    assert.ok(completed.run.endedAt);
+    await page.goto(url(state.routes.agents));
+    await settle();
+    const runRegion = page.getByRole('region', { name: 'Runs', exact: true }).getByRole('listitem').filter({ hasText: prompt });
+    await runRegion.getByText(prompt, { exact: false }).waitFor();
+    await runRegion.getByText('done', { exact: true }).waitFor();
+    if (!isPhone) {
+      await runRegion.getByRole('button', { name: 'Show output', exact: true }).click();
+      await runRegion.getByText('Synthetic dogfood completed without launching a process.', { exact: true }).waitFor();
+    }
+    await checkFit();
+    await shot('dogfood-agent-run-saved');
+  } finally {
+    await rpc('mutation', 'keys:revoke', { keyId: credential.id });
+  }
+
+  await page.goto(url(state.routes.chat));
+  await settle();
+  const message = `Dogfood ${stamp}: ${created.key} verified through UI and persistence.`;
+  const box = page.getByRole('textbox', { name: 'Message #launch' });
+  await box.fill(message);
+  await box.press('Enter');
+  await page.getByText(message, { exact: true }).first().waitFor();
+  const feed = await rpc('query', 'messages:list', { channelId: state.ids.channelId, paginationOpts: { numItems: 30, cursor: null } });
+  assert.ok(feed.page.some((item) => item.message.body === message), 'chat result was not persisted');
+
+  await page.goto(url(`${state.routes.project}/changelog`));
+  await settle();
+  await page.getByText('No repository connected', { exact: true }).waitFor();
+  const github = await rpc('query', 'github:forProject', { projectId });
+  assert.deepEqual(github.repos, []);
+  assert.equal(github.configured, false, 'verify unexpectedly has live GitHub configuration');
+  const changelog = await rpc('query', 'github:changelog', { projectId, paginationOpts: { numItems: 20, cursor: null } });
+  assert.deepEqual(changelog.page, []);
+  await checkFit();
+  await shot('dogfood-changelog-local');
+};

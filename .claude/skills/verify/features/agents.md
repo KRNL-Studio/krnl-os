@@ -23,6 +23,11 @@ Preconditions: `doctor` is healthy; route `agents`.
 - **MCP URL.** `getByRole('textbox', { name: 'Server URL' })` reads `<instance url>/api/mcp`.
 - **Proof.** `shot agents`.
 
+For saved named-agent and run coverage, use `atlas-verify.mjs dogfood [--phone]`. It creates a
+disposable local device key, advertises a synthetic runner, creates the agent through the UI,
+starts its run through the UI and proves exclusive claim and completion through `/api/agent`.
+The output survives a reload and agrees with `runs:list`. No actual agent process starts.
+
 ## Gotchas
 
 - The verify instance has no device, so runs cannot start; check run UI against seeded data

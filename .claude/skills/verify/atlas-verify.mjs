@@ -3,6 +3,7 @@
 //
 //   node .claude/skills/verify/atlas-verify.mjs up [--preview]     start (and seed) this checkout's instance
 //   node .claude/skills/verify/atlas-verify.mjs doctor             is the instance worth driving?
+//   node .claude/skills/verify/atlas-verify.mjs dogfood [--phone]   fresh issue, agent/run and chat journey; always cleans up
 //   node .claude/skills/verify/atlas-verify.mjs info               URLs, ids and paths, as JSON
 //   node .claude/skills/verify/atlas-verify.mjs shot <route> [--name n] [--phone] [--dark] [--signed-out]
 //   node .claude/skills/verify/atlas-verify.mjs run <script.mjs> [--phone] [--dark]
@@ -17,6 +18,7 @@ import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import path from 'node:path';
+import { serverEnvironment } from './environment.mjs';
 
 const skill = import.meta.dirname;
 const root = fs.realpathSync(path.resolve(skill, '../../..'));
@@ -58,21 +60,9 @@ function portFor(preview) {
   return 5300 + (parseInt(key.slice(0, 6), 16) % 500) * 2 + (preview ? 1 : 0);
 }
 
-/** The server's environment: the parent's, minus every setting that could reach a real service.
-    The preview (no schema) gets nothing added: it has no backend. */
+/** Only runtime settings pass through. The preview has no backend settings. */
 function serverEnv(port, schema) {
-  const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !/^(ATLAS_|R2_|WORKOS_|SUPABASE_|VITE_|CRON_SECRET$|VERCEL)/.test(k)));
-  if (!schema) return env;
-  return {
-    ...env,
-    ATLAS_DATABASE_URL: DB,
-    ATLAS_SCHEMA: schema,
-    ATLAS_TOPIC_SECRET: `verify-${key}`,
-    ATLAS_REALTIME: 'off',
-    ATLAS_DEV_AS: USER,
-    ATLAS_PUBLIC_URL: `http://127.0.0.1:${port}`,
-    WORKOS_CLIENT_ID: 'client_verify',
-  };
+  return serverEnvironment(process.env, { database: DB, schema, user: USER, port, key });
 }
 
 async function rpc(base, kind, fn, fnArgs = {}) {
@@ -255,7 +245,7 @@ async function capture(s, route, opts = {}) {
   }
 }
 
-async function run(script) {
+async function run(script, { strict = false } = {}) {
   const s = read();
   if (!s || !alive(s.pid)) fail('no running instance (run up)');
   const mod = await import(path.resolve(script));
@@ -275,6 +265,7 @@ async function run(script) {
       },
       rpc: (kind, fn, a) => rpc(s.url, kind, fn, a),
     });
+    if (strict && errors.length) throw new Error(`browser reported ${errors.length} console or page errors`);
     console.log(JSON.stringify({ ok: true, screenshots: shots, consoleErrors: errors }, null, 2));
   } catch (e) {
     const file = evidencePath('failure');
@@ -310,6 +301,17 @@ switch (command) {
   case 'doctor':
     await doctor();
     break;
+  case 'dogfood': {
+    if (read() && alive(read().pid)) fail('dogfood needs a fresh instance; run down first');
+    if (flags.has('--preview')) fail('dogfood requires the real local API, not the design preview');
+    try {
+      await up();
+      await run(path.join(skill, 'journeys/dogfood.mjs'), { strict: true });
+    } finally {
+      await down();
+    }
+    break;
+  }
   case 'info':
     console.log(JSON.stringify(read() ?? { running: false, checkout: root, evidence }, null, 2));
     break;
