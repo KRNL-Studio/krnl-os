@@ -44,12 +44,14 @@ test('native integration encrypts links, narrows live rights and refuses removed
         perms: { chat: 'none', issues: level, docs: level, boards: 'none', agents: 'none' },
       });
     }
-    return editorId!;
+    if (!editorId) throw new Error('Editor fixture missing');
+    return editorId;
   });
   const sent: Array<{ command: string; maxRole: string; args: Record<string, unknown> }> = [];
   vi.stubGlobal('fetch', async (_url: unknown, init: RequestInit) => {
     expect(new Headers(init.headers).get('authorization')).toBe('Bearer scoped-secret');
-    const body = JSON.parse(String(init.body));
+    if (typeof init.body !== 'string') throw new Error('Expected JSON request body');
+    const body = JSON.parse(init.body);
     sent.push(body);
     return Response.json({ ok: true, data: { products: [{ id: 'tool-product' }] } });
   });
