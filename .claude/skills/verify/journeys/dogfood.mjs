@@ -62,6 +62,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   await row.getByRole('button', { name: 'Status: Todo. Change status' }).click();
   await page.getByRole('menuitem', { name: 'In progress', exact: true }).click();
   await row.getByRole('button', { name: 'Status: In progress. Change status' }).waitFor();
+  await settle();
   assert.equal((await rpc('query', 'issues:get', { issueId: created.issue._id })).issue.status, 'in_progress');
   await page.reload();
   await settle();
@@ -142,6 +143,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   await box.fill(message);
   await box.press('Enter');
   await page.getByText(message, { exact: true }).first().waitFor();
+  await settle();
   const feed = await rpc('query', 'messages:list', { channelId: state.ids.channelId, paginationOpts: { numItems: 30, cursor: null } });
   assert.ok(feed.page.some((item) => item.message.body === message), 'chat result was not persisted');
 
