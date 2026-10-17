@@ -15,6 +15,7 @@ import { ProjectChat } from '@/chat/ChatPage';
 import { IssuesPage } from '@/issues/IssuesPage';
 import { IssueDetail } from '@/issues/IssueDetail';
 import { ChangelogPage } from '@/github/ChangelogPage';
+import { ReleasesPage } from '@/releases/ReleasesPage';
 import { DocsPage } from '@/docs/DocsPage';
 import { Empty, PageHeader } from '@/shell/PageHeader';
 import { homeCrumb } from '@/shell/crumbs';
@@ -44,6 +45,7 @@ export function ProjectPage() {
       <Route path="issues" element={<IssuesPage />} />
       <Route path="issues/:issueId" element={<IssueDetail />} />
       <Route path="changelog" element={<ChangelogPage />} />
+      <Route path="releases" element={<ReleasesPage />} />
       <Route path="docs" element={<DocsPage />} />
       <Route path="databases/:databaseId/rows/:rowId" element={<Suspense fallback={<PageHeader title="Opening row…" />}><RowPage /></Suspense>} />
       <Route path="databases/:databaseId" element={<Suspense fallback={<PageHeader title="Opening database…" />}><DatabasePage /></Suspense>} />

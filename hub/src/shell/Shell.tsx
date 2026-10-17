@@ -343,6 +343,14 @@ function ProjectItem({
       to: `${root}/issues`,
     },
     {
+      key: 'releases',
+      label: 'what changed?',
+      icon: ScrollText,
+      tone: 'text-room-issues!',
+      show: perms.issues !== 'none' && perms.docs !== 'none',
+      to: `${root}/releases`,
+    },
+    {
       key: 'changelog',
       label: 'Changelog',
       icon: ScrollText,

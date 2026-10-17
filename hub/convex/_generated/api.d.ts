@@ -61,6 +61,7 @@ import type * as lib_runPolicy from "../lib/runPolicy.js";
 import type * as lib_scan from "../lib/scan.js";
 import type * as lib_sessions from "../lib/sessions.js";
 import type * as lib_threads from "../lib/threads.js";
+import type * as lib_whatChanged from "../lib/whatChanged.js";
 import type * as linkPreview from "../linkPreview.js";
 import type * as mcpOAuth from "../mcpOAuth.js";
 import type * as members from "../members.js";
@@ -74,6 +75,7 @@ import type * as runLimits from "../runLimits.js";
 import type * as runs from "../runs.js";
 import type * as search from "../search.js";
 import type * as users from "../users.js";
+import type * as whatChanged from "../whatChanged.js";
 import type * as workspaces from "../workspaces.js";
 
 import type {
@@ -136,6 +138,7 @@ declare const fullApi: ApiFromModules<{
   "lib/scan": typeof lib_scan;
   "lib/sessions": typeof lib_sessions;
   "lib/threads": typeof lib_threads;
+  "lib/whatChanged": typeof lib_whatChanged;
   linkPreview: typeof linkPreview;
   mcpOAuth: typeof mcpOAuth;
   members: typeof members;
@@ -149,6 +152,7 @@ declare const fullApi: ApiFromModules<{
   runs: typeof runs;
   search: typeof search;
   users: typeof users;
+  whatChanged: typeof whatChanged;
   workspaces: typeof workspaces;
 }>;
 
