@@ -6,6 +6,7 @@ taken from the running app; when one stops matching, fix the file.
 
 | Feature | File | Named route | Journey proven |
 |---|---|---|---|
+| Product releases | [releases.md](releases.md) | project `/releases` | Link, capture privately, shared editor |
 | Issues: create, triage, open | [issues.md](issues.md) | `issues` | Create from the list |
 | Project chat | [chat.md](chat.md) | `chat` | Send a message |
 | Knowledge pages | [knowledge.md](knowledge.md) | `knowledge`, `doc` | Edit a page body |

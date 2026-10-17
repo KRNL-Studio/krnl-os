@@ -231,6 +231,7 @@ export default defineSchema({
   }),
 
   projects: defineTable({
+    whatChanged: v.optional(v.object({ origin: v.string(), productId: v.string(), credential: v.string() })),
     workspaceId: v.id('workspaces'),
     name: v.string(),
     key: v.string(), // issue prefix: "VAL" -> VAL-12

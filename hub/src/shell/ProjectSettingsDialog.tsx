@@ -141,6 +141,11 @@ function SettingsForm({ project, onDone }: { project: Doc<'projects'>; onDone: (
         </fieldset>
         {isAdmin(w) && (
           <div className="space-y-1">
+            <p className="text-sm font-medium">what changed?</p>
+            <p className="text-xs text-muted-foreground">
+              Link a product to edit and publish its releases inside this project.{' '}
+              <Link to={`/w/${w.workspace._id}/p/${project._id}/releases`} onClick={onDone} className="font-medium text-primary hover:underline">Manage linked product</Link>
+            </p>
             <p className="text-sm font-medium">GitHub</p>
             <p className="text-xs text-muted-foreground">
               Connect repositories so pull requests and releases show up on issues and in the changelog.{' '}
