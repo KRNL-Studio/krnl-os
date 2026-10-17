@@ -106,23 +106,31 @@ export function ReleasesPage() {
       setBusy(false);
     }
   }
+  const releaseActions = (
+    <>
+      <Link className="text-sm underline" to={`/w/${w.workspace._id}/p/${project._id}/changelog`}>
+        GitHub changelog
+      </Link>
+      {status?.linked && status.role !== 'viewer' && (
+        <Button variant="outline" size="sm" onClick={() => setCapture(!capture)}>
+          Capture completed issues
+        </Button>
+      )}
+      {status?.canManage && (
+        <Button variant="outline" size="sm" onClick={() => setManage(!manage)}>
+          {status.linked ? 'Manage link' : 'Link product'}
+        </Button>
+      )}
+    </>
+  );
   return (
     <>
       <PageHeader trail={[homeCrumb(w, project._id), { label: 'what changed?' }]}>
-        <Link className="text-sm underline" to={`/w/${w.workspace._id}/p/${project._id}/changelog`}>
-          GitHub changelog
-        </Link>
-        {status?.linked && status.role !== 'viewer' && (
-          <Button variant="outline" size="sm" onClick={() => setCapture(!capture)}>
-            Capture completed issues
-          </Button>
-        )}
-        {status?.canManage && (
-          <Button variant="outline" size="sm" onClick={() => setManage(!manage)}>
-            {status.linked ? 'Manage link' : 'Link product'}
-          </Button>
-        )}
+        <div className="hidden items-center gap-2 sm:flex">{releaseActions}</div>
       </PageHeader>
+      <div className="flex flex-wrap items-center gap-2 px-6 py-3 sm:hidden" aria-label="Release actions">
+        {releaseActions}
+      </div>
       {status === undefined ? (
         <p className="p-6" role="status">
           Loading…
