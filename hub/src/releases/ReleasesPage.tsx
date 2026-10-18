@@ -16,7 +16,7 @@ import { useWorkspace } from '@/shell/workspace';
 import { cn } from '@/lib/utils';
 import { LinkPanel } from './LinkPanel';
 import { AuthorMark, DestinationLogo } from './logos';
-import { KIND_LABEL, KIND_TONE, KINDS, ago, authorOf, dayLabel, shortDate, useSeen, useWhatChanged, type Author, type Delivery, type Entry, type Kind, type Release, type WhatChanged } from './model';
+import { KIND_LABEL, KIND_TONE, KINDS, ago, authorOf, dayLabel, shortDate, useSeen, useWhatChanged, webHref, type Author, type Delivery, type Entry, type Kind, type Release, type WhatChanged } from './model';
 
 type Tab = 'log' | 'releases' | 'deliveries';
 const TABS: { key: Tab; label: string; Icon: typeof Inbox }[] = [
@@ -228,7 +228,7 @@ function EntryRow({ entry: e, wc, fresh, chosen, canEdit, toggle, base }: { entr
         <p className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
           <span className="font-medium text-foreground/80">{a.name}</span>
           <span>{ago(e.createdAt)}</span>
-          {e.sources.filter((s) => s.url).slice(0, 2).map((s) => <a key={s.id} href={s.url} className="inline-flex items-center gap-0.5 hover:text-foreground" target={s.type === 'krnl' ? undefined : '_blank'} rel="noreferrer">{s.label || s.type}<ArrowUpRight className="size-3" aria-hidden /></a>)}
+          {e.sources.filter((s) => webHref(s.url)).slice(0, 2).map((s) => <a key={s.id} href={webHref(s.url)} className="inline-flex items-center gap-0.5 hover:text-foreground" target={s.type === 'krnl' ? undefined : '_blank'} rel="noreferrer">{s.label || s.type}<ArrowUpRight className="size-3" aria-hidden /></a>)}
           {release && <Link to={`${base}/${release.id}`} className="rounded-full bg-muted px-2 py-0.5 hover:text-foreground">In {release.title || 'a release'}</Link>}
         </p>
       </div>
@@ -380,7 +380,7 @@ function DeliveriesTab({ wc, base }: { wc: WhatChanged; base: string }) {
                     {d.error && <p className="mt-1 text-xs text-status-blocked-fg">{d.error}</p>}
                   </div>
                   <Badge tone={DELIVERY[d.state].tone}>{DELIVERY[d.state].label}</Badge>
-                  {d.remoteUrl && <a href={d.remoteUrl} target="_blank" rel="noreferrer" className="text-muted-foreground hover:text-foreground" aria-label="Open the post"><ExternalLink className="size-4" /></a>}
+                  {webHref(d.remoteUrl) && <a href={webHref(d.remoteUrl)} target="_blank" rel="noreferrer" className="text-muted-foreground hover:text-foreground" aria-label="Open the post"><ExternalLink className="size-4" /></a>}
                   {d.state === 'failed' && canPublish && <Button size="xs" variant="outline" disabled={busy} onClick={() => void attempt('delivery.retry', { id: d.id }, 'Trying that one again.')}><RotateCcw /> Retry</Button>}
                   {d.state === 'needs_check' && canPublish && (
                     <>

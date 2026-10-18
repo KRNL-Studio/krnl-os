@@ -16,7 +16,7 @@ import { Markdown } from '@/chat/Markdown';
 import { cn } from '@/lib/utils';
 import { composing } from '@/lib/keys';
 import { AuthorMark, DestinationLogo } from './logos';
-import { KIND_LABEL, KINDS, ago, authorOf, draftFrom, shortDate, useWhatChanged, type Delivery, type Kind, type Release, type WhatChanged } from './model';
+import { KIND_LABEL, KINDS, ago, authorOf, draftFrom, shortDate, useWhatChanged, webHref, type Delivery, type Kind, type Release, type WhatChanged } from './model';
 
 const zone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
 const RECEIPT: Record<Delivery['state'], { label: string; tone: 'done' | 'blocked' | 'progress' | 'neutral' }> = {
@@ -247,7 +247,7 @@ function Editor({ wc, release, base }: { wc: WhatChanged; release: Release | nul
                   <li key={d.id} className="flex items-center gap-2.5 text-sm">
                     <DestinationLogo kind={destinations.find((t) => t.id === d.destinationId)?.kind ?? 'webhook'} size={24} />
                     <span className="min-w-0 flex-1"><span className="block truncate font-medium">{destinations.find((t) => t.id === d.destinationId)?.name ?? 'Destination'}</span><span className="block text-xs text-muted-foreground">Revision {d.revision} · {ago(d.updatedAt)}</span></span>
-                    {d.remoteUrl ? <a href={d.remoteUrl} target="_blank" rel="noreferrer"><Badge tone={RECEIPT[d.state].tone}>{RECEIPT[d.state].label}</Badge></a> : <Badge tone={RECEIPT[d.state].tone}>{RECEIPT[d.state].label}</Badge>}
+                    {webHref(d.remoteUrl) ? <a href={webHref(d.remoteUrl)} target="_blank" rel="noreferrer"><Badge tone={RECEIPT[d.state].tone}>{RECEIPT[d.state].label}</Badge></a> : <Badge tone={RECEIPT[d.state].tone}>{RECEIPT[d.state].label}</Badge>}
                   </li>
                 ))}
               </ul>

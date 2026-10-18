@@ -41,6 +41,9 @@ export function draftFrom(entries: Entry[]): { kind: Kind; body: string } {
   return { kind, body };
 }
 
+/** A link from the linked product, only when it opens a web page. */
+export const webHref = (value?: string | null) => (value && /^https?:\/\//i.test(value) ? value : undefined);
+
 export class CommandError extends Error {}
 
 /**
