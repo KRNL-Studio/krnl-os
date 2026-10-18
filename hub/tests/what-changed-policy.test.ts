@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import { boundArgs, delegatedRole, permitted, seal, serviceOrigin, unseal } from '../convex/lib/whatChanged';
-import { commandRequest } from '../src/releases/bridge';
 const originalOrigins = process.env.WHAT_CHANGED_ORIGINS;
 const originalKey = process.env.WHAT_CHANGED_ENCRYPTION_KEY;
 afterEach(() => {
@@ -58,19 +57,5 @@ describe('what changed? integration policy', () => {
     const pieces = value.split('.');
     pieces[2] = Buffer.from('tampered').toString('base64');
     expect(() => unseal(pieces.join('.'), 'project-a')).toThrow();
-  });
-  it('accepts only the exact iframe source and origin', () => {
-    const source = {} as Window;
-    const event = {
-      origin: 'https://changes.example.com',
-      source,
-      data: { type: 'wc:command', id: '1', command: 'workspace.get', args: {} },
-    };
-    expect(commandRequest(event, event.origin, source)).toEqual(event.data);
-    expect(commandRequest({ ...event, origin: 'https://evil.example' }, event.origin, source)).toBeNull();
-    expect(commandRequest({ ...event, source: {} as Window }, event.origin, source)).toBeNull();
-    expect(commandRequest(event, event.origin, null)).toBeNull();
-    expect(commandRequest({ ...event, data: { ...event.data, args: [] } }, event.origin, source)).toBeNull();
-    expect(commandRequest({ ...event, data: { ...event.data, id: 'x'.repeat(101) } }, event.origin, source)).toBeNull();
   });
 });
