@@ -51,6 +51,15 @@ otherwise load client `VITE_*` values after the config callback and could redire
 The runner calls the real local API but never launches a CLI, model or child task. GitHub and
 what changed? publication are not exercised; use the release journey for those integrations.
 
+The release journey may opt into its generated HTTPS fixture with both
+`ATLAS_VERIFY_WHAT_CHANGED_ORIGIN=https://127.0.0.1:PORT` (3050..65535) and
+`ATLAS_VERIFY_WHAT_CHANGED_CA=/absolute/path/synthetic-cert.pem`. The trust file must contain
+exactly one current self-signed certificate whose SANs include IP 127.0.0.1 and optionally DNS
+localhost, with no other names. The real local API gets this origin, the explicit trust path and
+a derived synthetic 32-byte encryption key. Ordinary `WHAT_CHANGED_*`, `NODE_EXTRA_CA_CERTS` and
+TLS bypass settings remain stripped. Preview ignores these fixture knobs. Never use service
+credentials or a production CA bundle; the release driver creates and cleans up this fixture.
+
 ## Doctor
 
 `node .claude/skills/verify/atlas-verify.mjs doctor` before driving, and again whenever

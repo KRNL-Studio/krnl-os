@@ -1,6 +1,7 @@
-import { expect, test, vi } from 'vitest';
+import { afterAll, beforeAll, describe, expect, test, vi } from 'vitest';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
+import { createServer } from 'node:https';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { resolveConfig } from 'vite';
@@ -12,6 +13,7 @@ const parent = {
   ATLAS_DATABASE_URL: 'postgres://production.invalid/live', R2_SECRET_ACCESS_KEY: 'sentinel',
   WORKOS_API_KEY: 'sentinel', SUPABASE_SERVICE_ROLE_KEY: 'sentinel', VITE_API_URL: 'https://live.invalid',
   GITHUB_APP_PRIVATE_KEY: 'sentinel', WHAT_CHANGED_ENCRYPTION_KEY: 'sentinel',
+  WHAT_CHANGED_ORIGINS: 'https://live.invalid', NODE_EXTRA_CA_CERTS: '/synthetic-parent-ca.pem', NODE_TLS_REJECT_UNAUTHORIZED: '0',
   GITHUB_TOKEN: 'sentinel', UNRECOGNISED_FUTURE_SERVICE_KEY: 'sentinel',
   NODE_OPTIONS: '--import=/tmp/do-not-load.mjs', CRON_SECRET: 'sentinel', VERCEL: '1',
 };
@@ -31,6 +33,95 @@ test('design preview inherits no credentials or backend configuration either', (
 
 test('a non-loopback database cannot reach the verification server', () => {
   expect(() => serverEnvironment(parent, { ...settings, database: parent.ATLAS_DATABASE_URL })).toThrow(/loopback/);
+});
+
+describe('explicit synthetic what changed? fixture', () => {
+  let root = '';
+  let ca: string;
+  let key: string;
+  let foreignCa: string;
+  beforeAll(() => {
+    root = mkdtempSync(path.join(tmpdir(), 'atlas-verify-tls-'));
+    const certificate = (name: string, san: string) => {
+      const cert = path.join(root, `${name}-cert.pem`);
+      const privateKey = path.join(root, `${name}-key.pem`);
+      const result = spawnSync('openssl', ['req', '-x509', '-newkey', 'rsa:2048', '-nodes', '-keyout', privateKey,
+        '-out', cert, '-days', '1', '-subj', '/CN=127.0.0.1', '-addext', `subjectAltName=${san}`], { encoding: 'utf8' });
+      expect(result.status).toBe(0);
+      return { cert, privateKey };
+    };
+    ({ cert: ca, privateKey: key } = certificate('synthetic', 'IP:127.0.0.1,DNS:localhost'));
+    foreignCa = certificate('foreign', 'IP:127.0.0.1,DNS:external.invalid').cert;
+  });
+  afterAll(() => { if (root) rmSync(root, { recursive: true, force: true }); });
+  const fixture = (origin = 'https://127.0.0.1:3052', certificate = ca) => ({
+    ...parent, ATLAS_VERIFY_WHAT_CHANGED_ORIGIN: origin, ATLAS_VERIFY_WHAT_CHANGED_CA: certificate,
+  });
+
+  test.each([3050, 65535])('accepts numeric loopback at port boundary %s with a derived 32-byte synthetic key', (port) => {
+    const input = fixture(`https://127.0.0.1:${port}`);
+    const env = serverEnvironment(input, settings);
+    expect(env.WHAT_CHANGED_ORIGINS).toBe(input.ATLAS_VERIFY_WHAT_CHANGED_ORIGIN);
+    expect(env.NODE_EXTRA_CA_CERTS).toBe(ca);
+    expect(Buffer.from(env.WHAT_CHANGED_ENCRYPTION_KEY, 'base64')).toHaveLength(32);
+    expect(env.WHAT_CHANGED_ENCRYPTION_KEY).not.toBe(parent.WHAT_CHANGED_ENCRYPTION_KEY);
+    expect(serverEnvironment(input, settings).WHAT_CHANGED_ENCRYPTION_KEY).toBe(env.WHAT_CHANGED_ENCRYPTION_KEY);
+    expect(env).not.toHaveProperty('NODE_TLS_REJECT_UNAUTHORIZED');
+    expect(env).not.toHaveProperty('ATLAS_VERIFY_WHAT_CHANGED_ORIGIN');
+    expect(env).not.toHaveProperty('ATLAS_VERIFY_WHAT_CHANGED_CA');
+  });
+
+  test.each([
+    'http://127.0.0.1:3052', 'https://localhost:3052', 'https://127.1:3052', 'https://[::1]:3052',
+    'https://external.invalid:3052', 'https://127.0.0.1:3049', 'https://127.0.0.1:65536',
+    'https://127.0.0.1', 'https://127.0.0.1:3052/', 'https://127.0.0.1:3052/path',
+    'https://user:pass@127.0.0.1:3052', 'https://127.0.0.1:3052?next=external.invalid',
+    'https://127.0.0.1:3052#fragment', 'https://127.0.0.1:03052',
+  ])('rejects ineligible fixture origin %s', (origin) => {
+    expect(() => serverEnvironment(fixture(origin), settings)).toThrow(/loopback HTTPS origin/);
+  });
+
+  test('rejects partial configuration, missing/relative/non-certificate paths, bundles and foreign SANs', () => {
+    for (const input of [{ ATLAS_VERIFY_WHAT_CHANGED_ORIGIN: 'https://127.0.0.1:3052' }, { ATLAS_VERIFY_WHAT_CHANGED_CA: ca }]) {
+      expect(() => serverEnvironment({ ...parent, ...input }, settings)).toThrow(/both origin and CA/);
+    }
+    const bundle = path.join(root, 'bundle.pem');
+    writeFileSync(bundle, readFileSync(ca, 'utf8').repeat(2));
+    for (const invalid of ['relative.pem', path.join(root, 'absent.pem'), root, key, bundle, foreignCa]) {
+      expect(() => serverEnvironment(fixture(undefined, invalid), settings)).toThrow(/verification fixture CA/);
+    }
+  });
+
+  test('rejects expired fixture trust and ignores even invalid fixture knobs in design preview', () => {
+    try {
+      vi.setSystemTime(Date.now() + 3 * 24 * 60 * 60 * 1000);
+      expect(() => serverEnvironment(fixture(), settings)).toThrow(/current self-signed/);
+    } finally { vi.useRealTimers(); }
+    expect(serverEnvironment(fixture('https://external.invalid', '/does-not-exist'), { ...settings, schema: null }))
+      .toEqual(serverEnvironment(parent, { ...settings, schema: null }));
+  });
+
+  test('a fresh Node process trusts only the explicit generated fixture certificate for real HTTPS', async () => {
+    const server = createServer({ cert: readFileSync(ca), key: readFileSync(key) }, (_request, response) => response.end('synthetic fixture'));
+    await new Promise<void>((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('fixture did not bind a TCP port');
+    expect(address.port).toBeGreaterThanOrEqual(3050);
+    const origin = `https://127.0.0.1:${address.port}`;
+    const probe = (env: Record<string, string>) => new Promise<{ status: number | null; stdout: string }>((resolve, reject) => {
+      const child = spawn(process.execPath, ['--input-type=module', '--eval',
+        'try { console.log(await (await fetch(process.argv[1])).text()); } catch { process.exitCode = 2; }', origin], { env, timeout: 10_000 });
+      let stdout = '';
+      child.stdout.on('data', (chunk) => { stdout += chunk; });
+      child.on('error', reject);
+      child.on('close', (status) => resolve({ status, stdout }));
+    });
+    try {
+      // An ordinary parent CA and TLS bypass flag are stripped, so this request must fail.
+      expect((await probe(serverEnvironment({ ...parent, NODE_EXTRA_CA_CERTS: ca }, settings))).status).not.toBe(0);
+      expect(await probe(serverEnvironment(fixture(origin), settings))).toEqual({ status: 0, stdout: 'synthetic fixture\n' });
+    } finally { await new Promise<void>((resolve) => server.close(() => resolve())); }
+  });
 });
 
 test.each(['vite.verify.config.ts', 'vite.preview.config.ts'])('%s cannot load a client API target or credentials from env files', async (config) => {
