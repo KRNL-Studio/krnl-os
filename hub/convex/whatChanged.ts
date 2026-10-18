@@ -1,10 +1,10 @@
 import { v } from 'convex/values';
 import { action, internalMutation, internalQuery, query } from './_generated/server';
 import { internal } from './_generated/api';
-import type { QueryCtx } from './_generated/server';
+import type { ActionCtx, QueryCtx } from './_generated/server';
 import type { Id } from './_generated/dataModel';
 import { access, fail, isAdmin, requireMember } from './lib/access';
-import { boundArgs, delegatedRole, permitted, remote, seal, serviceOrigin, unseal } from './lib/whatChanged';
+import { boundArgs, carriesKrnlSource, delegatedRole, permitted, remote, seal, serviceOrigin, unseal } from './lib/whatChanged';
 
 async function rights(ctx: QueryCtx, projectId: Id<'projects'>) {
   const project = await ctx.db.get('projects', projectId);
@@ -92,28 +92,61 @@ export const unlink = action({
     return null;
   },
 });
+/** The one way a command reaches the linked product: live project rights, the bound product and the sealed credential. */
+async function dispatch(ctx: ActionCtx, projectId: Id<'projects'>, command: string, args: unknown) {
+  const r = await ctx.runQuery(internal.whatChanged.authority, { projectId });
+  const link = r.project.whatChanged;
+  if (!link) fail('bad_request', 'Link a product first');
+  if (!permitted(command, r.role)) fail('forbidden', 'This operation is not available with your current project access');
+  if (!args || typeof args !== 'object' || Array.isArray(args) || JSON.stringify(args).length > 1_000_000)
+    fail('bad_request', 'Invalid command arguments');
+  return await remote(link.origin, unseal(link.credential, projectId), {
+    command,
+    args: boundArgs(args as Record<string, unknown>, link.productId),
+    productId: link.productId,
+    maxRole: r.role,
+    actor: { id: r.member._id, name: r.member.name },
+  });
+}
 export const command = action({
   args: { projectId: v.id('projects'), command: v.string(), args: v.any() },
   returns: v.any(),
   handler: async (ctx, input): Promise<Awaited<ReturnType<typeof remote>>> => {
-    const r = await ctx.runQuery(internal.whatChanged.authority, { projectId: input.projectId });
-    const link = r.project.whatChanged;
-    if (!link) fail('bad_request', 'Link a product first');
-    if (!permitted(input.command, r.role))
-      fail('forbidden', 'This operation is not available with your current project access');
-    if (
-      !input.args ||
-      typeof input.args !== 'object' ||
-      Array.isArray(input.args) ||
-      JSON.stringify(input.args).length > 1_000_000
-    )
-      fail('bad_request', 'Invalid command arguments');
-    return await remote(link.origin, unseal(link.credential, input.projectId), {
-      command: input.command,
-      args: boundArgs(input.args, link.productId),
-      productId: link.productId,
-      maxRole: r.role,
-      actor: { id: r.member._id, name: r.member.name },
-    });
+    if (input.args && typeof input.args === 'object' && carriesKrnlSource(input.command, input.args))
+      fail('bad_request', 'Use Capture completed issues for KRNL OS issues, so the server checks them first');
+    return await dispatch(ctx, input.projectId, input.command, input.args);
+  },
+});
+
+/** Read the issue again at capture time, including folder visibility. Never trust browser copy. */
+export const issueCapture = internalQuery({
+  args: { projectId: v.id('projects'), issueId: v.id('issues') },
+  handler: async (ctx, { projectId, issueId }) => {
+    const r = await rights(ctx, projectId);
+    if (r.role === 'viewer') fail('forbidden', 'You need edit access to capture an issue');
+    const issue = await ctx.db.get('issues', issueId);
+    if (!issue || issue.projectId !== projectId || !(await access(ctx, r.member).can(issue, 'issues', 'view')))
+      fail('not_found', 'No such issue in this project');
+    if (issue.status !== 'done') fail('bad_request', 'Complete the issue before capturing it');
+    const key = `${r.project.key}-${issue.number}`;
+    const origin = process.env.ATLAS_PUBLIC_URL;
+    if (!origin) fail('bad_request', 'Set the KRNL OS public URL before capturing issue sources');
+    const url = new URL(`/w/${r.project.workspaceId}/p/${projectId}/issues/${issueId}`, origin).href;
+    return {
+      title: issue.title,
+      body: issue.description ?? '',
+      kind: 'improvement',
+      sources: [{ type: 'krnl', id: `issue:${issueId}`, url, label: key }],
+    };
+  },
+});
+
+/** Same dispatcher as every other command, with the source built here. Capture never approves or publishes. */
+export const captureIssue = action({
+  args: { projectId: v.id('projects'), issueId: v.id('issues') },
+  returns: v.any(),
+  handler: async (ctx, args): Promise<Awaited<ReturnType<typeof remote>>> => {
+    const entry = await ctx.runQuery(internal.whatChanged.issueCapture, args);
+    return await dispatch(ctx, args.projectId, 'entry.create', entry);
   },
 });

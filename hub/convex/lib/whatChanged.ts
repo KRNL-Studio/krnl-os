@@ -33,6 +33,18 @@ export function delegatedRole(admin: boolean, issues: string, docs: string): Del
   if (admin) return 'publisher';
   return issues === 'edit' && docs === 'edit' ? 'editor' : 'viewer';
 }
+/** KRNL OS issue sources come only from captureIssue, which re-reads the issue. A browser copy could name any issue. */
+export function carriesKrnlSource(command: string, args: Record<string, unknown>) {
+  const krnl = (entry: unknown) =>
+    !!entry &&
+    typeof entry === 'object' &&
+    Array.isArray((entry as { sources?: unknown }).sources) &&
+    (entry as { sources: unknown[] }).sources.some((s) => !!s && typeof s === 'object' && (s as { type?: unknown }).type === 'krnl');
+  if (command === 'entry.create' || command === 'entry.update') return krnl(args) || krnl(args.data) || krnl(args.patch);
+  if (command === 'import.preview' || command === 'import.apply')
+    return Array.isArray(args.entries) && args.entries.some(krnl);
+  return false;
+}
 /** Only deployment-controlled origins are eligible for server-side requests. No redirects are followed. */
 export function serviceOrigin(input: string) {
   const url = new URL(input);
