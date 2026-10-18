@@ -7,12 +7,21 @@ import { access, assertCanAt, atLeast, fail, memberOf, requireMember } from './l
 import { takeVisible } from './lib/scan';
 import { updateIssue } from './issues';
 import { notify } from './lib/notify';
+import { OPEN_JOB_STATES } from './lib/workQueueState';
 
 // A bounded view of existing issues. It does not start or schedule runners.
 const JOBS = 100;
 const SCAN = 1000;
+// Open work first, then the most recently closed.
+const LISTED = [...OPEN_JOB_STATES, 'accepted', 'canceled'] as const;
 type Ctx = QueryCtx | MutationCtx;
 type Job = NonNullable<Doc<'issues'>['workQueue']>;
+type JobState = Job['state'];
+
+const jobsIn = (ctx: Ctx, projectId: Id<'projects'>, state: JobState) =>
+  ctx.db
+    .query('issues')
+    .withIndex('by_projectId_and_queueState', (q) => q.eq('projectId', projectId).eq('workQueue.state', state));
 
 async function issueFor(ctx: Ctx, me: Doc<'members'>, id: Id<'issues'>, edit = true) {
   const issue = await ctx.db.get('issues', id);
@@ -64,14 +73,24 @@ export async function listWork(ctx: Ctx, me: Doc<'members'>, projectId: Id<'proj
     !atLeast((await access(ctx, me).perms(projectId)).issues, 'view')
   )
     return { rows: [], truncated: false };
-  const found = await takeVisible(
-    ctx.db.query('issues').withIndex('by_projectId_and_number', (q) => q.eq('projectId', projectId)),
-    JOBS,
-    async (issue) => !!issue.workQueue && (await access(ctx, me).can(issue, 'issues', 'view')),
-    SCAN,
-  );
+  const visible: Doc<'issues'>[] = [];
+  let truncated = false;
+  for (const state of LISTED) {
+    const closed = state === 'accepted' || state === 'canceled';
+    const found = await takeVisible(
+      jobsIn(ctx, projectId, state).order(closed ? 'desc' : 'asc'),
+      JOBS - visible.length,
+      (issue) => access(ctx, me).can(issue, 'issues', 'view'),
+      SCAN,
+    );
+    visible.push(...found.rows);
+    if (found.truncated) {
+      truncated = true;
+      break;
+    }
+  }
   const rows = [];
-  for (const issue of found.rows) {
+  for (const issue of visible) {
     const job = issue.workQueue!;
     const owner = issue.assigneeId ? await ctx.db.get('members', issue.assigneeId) : null;
     const reviewer = await ctx.db.get('members', job.reviewerId);
@@ -83,7 +102,7 @@ export async function listWork(ctx: Ctx, me: Doc<'members'>, projectId: Id<'proj
       blocked: await blocked(ctx, me, issue, job),
     });
   }
-  return { rows, truncated: found.truncated };
+  return { rows, truncated };
 }
 export const list = query({
   args: { projectId: v.id('projects') },
@@ -130,14 +149,13 @@ export const configure = mutation({
       fail('bad_request', 'Attempt limit must be 1 to 5');
     if (a.dependsOn.length > 10 || new Set(a.dependsOn).size !== a.dependsOn.length)
       fail('bad_request', 'Choose at most 10 distinct dependencies');
-    const existing = await takeVisible(
-      ctx.db.query('issues').withIndex('by_projectId_and_number', (q) => q.eq('projectId', issue.projectId)),
-      JOBS,
-      (i) => !!i.workQueue,
-      SCAN,
-    );
-    if (existing.truncated || existing.rows.length >= JOBS)
-      fail('bad_request', 'This queue has reached its bounded capacity');
+    // Only open jobs use capacity. Closed jobs stay listed but never block new work.
+    let open = 0;
+    for (const state of OPEN_JOB_STATES) {
+      open += (await jobsIn(ctx, issue.projectId, state).take(JOBS - open + 1)).length;
+      if (open >= JOBS)
+        fail('bad_request', `This project already has ${JOBS} open queue jobs. Finish or cancel one first`);
+    }
     await participant(ctx, issue, a.reviewerId, true);
     const workerId = a.workerId ?? issue.assigneeId;
     if (workerId) await participant(ctx, issue, workerId);

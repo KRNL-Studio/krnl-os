@@ -30,6 +30,7 @@ import { mentionIds, plain } from './lib/mentions';
 import { notify } from './lib/notify';
 import { pickColor, projectKey } from './lib/colors';
 import { takeVisible } from './lib/scan';
+import { openQueueJob } from './lib/workQueueState';
 import { linksOf } from './github';
 import { closestProject, freeKey, projectNamed, workspaceProjects } from './lib/projectKeys';
 
@@ -1108,7 +1109,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   async issue_update(ctx, me, a) {
     const i = await issueFor(ctx, me, need(a, 'id'));
     if (a.claim === true) {
-      if (i.workQueue) await claimWork(ctx, me, i._id);
+      if (openQueueJob(i)) await claimWork(ctx, me, i._id);
       else {
         const holder = i.assigneeId ? await ctx.db.get('members', i.assigneeId) : null;
         if (holder && holder._id !== me._id && holder.kind === 'agent' && i.status === 'in_progress') {

@@ -10,6 +10,7 @@ import { mentionIds, plain } from './lib/mentions';
 import { notify } from './lib/notify';
 import { onAgentAddressed } from './lib/agentHooks';
 import { takeVisible } from './lib/scan';
+import { openQueueJob } from './lib/workQueueState';
 
 export const STATUSES = ['backlog', 'todo', 'in_progress', 'in_review', 'done', 'canceled'] as const;
 type Status = (typeof STATUSES)[number];
@@ -283,7 +284,7 @@ async function tellAssignee(ctx: MutationCtx, me: Doc<'members'>, issue: Doc<'is
     preview: `${me.name} assigned this to ${assignee._id === me._id ? 'themselves' : 'you'}`,
     issueId: issue._id,
   });
-  if (assignee.kind === 'agent' && assignee._id !== me._id && !issue.workQueue) await onAgentAddressed(ctx, { agent: assignee, by: me, issueId: issue._id });
+  if (assignee.kind === 'agent' && assignee._id !== me._id && !openQueueJob(issue)) await onAgentAddressed(ctx, { agent: assignee, by: me, issueId: issue._id });
 }
 
 export type CreateIssueArgs = {
@@ -390,10 +391,11 @@ export async function updateIssue(ctx: MutationCtx, me: Doc<'members'>, issueId:
   const issue = await ctx.db.get('issues', issueId);
   if (!issue || issue.workspaceId !== me.workspaceId) fail('not_found', 'No such issue');
   await assertCanAt(ctx, me, issue, 'issues', 'edit', 'issue');
-  if (issue.workQueue && !fromQueue && ((a.status !== undefined && a.status !== issue.status) || (a.assigneeId !== undefined && (a.assigneeId ?? undefined) !== issue.assigneeId)))
+  if (openQueueJob(issue) && !fromQueue && ((a.status !== undefined && a.status !== issue.status) || (a.assigneeId !== undefined && (a.assigneeId ?? undefined) !== issue.assigneeId)))
     fail('conflict', 'Use Work queue to claim, review or cancel this issue');
-  if (issue.workQueue && ((a.title !== undefined && a.title !== issue.title) || (a.description !== undefined && a.description !== (issue.description ?? ''))))
-    fail('conflict', 'Queued scope is fixed. Cancel this job and create a new issue to change it');
+  // Accepted work keeps the scope its reviewer signed off. Canceled work hands the issue back.
+  if ((openQueueJob(issue) || issue.workQueue?.state === 'accepted') && ((a.title !== undefined && a.title !== issue.title) || (a.description !== undefined && a.description !== (issue.description ?? ''))))
+    fail('conflict', openQueueJob(issue) ? 'Queued scope is fixed. Cancel this job and create a new issue to change it' : 'Reviewed scope is fixed. Create a new issue to change it');
   const project = (await ctx.db.get('projects', issue.projectId))!;
   const patch: Partial<Doc<'issues'>> = {};
   const changes: string[] = [];
@@ -472,7 +474,7 @@ export type GitHubCause = { login?: string; url: string; what: string };
  */
 export async function moveFromGitHub(ctx: MutationCtx, issue: Doc<'issues'>, status: Status, cause: GitHubCause) {
   // A pull request event cannot stand in for the queue's independent review.
-  if (issue.workQueue) return;
+  if (openQueueJob(issue)) return;
   if (issue.status === status) return;
   await ctx.db.patch('issues', issue._id, {
     status,

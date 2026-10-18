@@ -61,5 +61,8 @@ Preconditions: `doctor` is healthy; route `issues` from `info`.
 - Prove blocked → claimed → needs review → accepted → dependency ready, then reload and read
   `workQueue:list` through `/api`. PR/evidence links are records for human inspection; KRNL OS does
   not fetch them, verify their contents, merge PRs or deploy anything.
-- A project holds at most 100 queue jobs; its first 1,000 issues are scanned. Capacity and listing
-  truncation are reported. Closed jobs keep their result and review in issue activity.
+- A project holds at most 100 open queue jobs (queued, working or in review); accepted and canceled
+  jobs never use capacity, however many issues the project has. The list shows open jobs first, then
+  the latest closed, 100 at most, and says when more exist. Closed jobs keep their result and review
+  in issue activity. Open jobs, and issues an open job depends on, cannot move folder. A canceled job
+  hands its issue back for editing; an accepted job keeps the title and description it was reviewed on.

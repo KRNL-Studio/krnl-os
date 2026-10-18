@@ -62,6 +62,7 @@ import type * as lib_scan from "../lib/scan.js";
 import type * as lib_sessions from "../lib/sessions.js";
 import type * as lib_threads from "../lib/threads.js";
 import type * as lib_whatChanged from "../lib/whatChanged.js";
+import type * as lib_workQueueState from "../lib/workQueueState.js";
 import type * as linkPreview from "../linkPreview.js";
 import type * as mcpOAuth from "../mcpOAuth.js";
 import type * as members from "../members.js";
@@ -140,6 +141,7 @@ declare const fullApi: ApiFromModules<{
   "lib/sessions": typeof lib_sessions;
   "lib/threads": typeof lib_threads;
   "lib/whatChanged": typeof lib_whatChanged;
+  "lib/workQueueState": typeof lib_workQueueState;
   linkPreview: typeof linkPreview;
   mcpOAuth: typeof mcpOAuth;
   members: typeof members;

@@ -257,3 +257,59 @@ test('real agent API claims and submits without gaining review authority or bypa
   });
   await expect(call('issue_update', { id: blocked.id, claim: true, take_over: true })).rejects.toThrow(/Dependencies/);
 });
+
+test('only open jobs use capacity, even in a project with more than a thousand issues', async () => {
+  const { t, owner, projectId, reviewerId, make } = await world();
+  const seed = await owner.mutation(api.issues.create, { projectId, title: 'Seed' });
+  const copies = (n: number, from: number, state?: 'queued' | 'accepted') =>
+    t.run(async (ctx) => {
+      const { _id, _creationTime, ...base } = (await ctx.db.get('issues', seed.id))!;
+      const workQueue = state && {
+        dependsOn: [],
+        reviewerId,
+        budgetMinutes: 5,
+        maxAttempts: 1,
+        attempts: 0,
+        revision: 1,
+        state,
+      };
+      const ids = [];
+      for (let i = 0; i < n; i++) ids.push(await ctx.db.insert('issues', { ...base, number: from + i, workQueue }));
+      return ids;
+    });
+  await copies(1000, 10_000);
+  await copies(150, 20_000, 'accepted');
+  await make('Still queues');
+  const queued = await copies(98, 30_000, 'queued');
+  await make('Hundredth open job');
+  await expect(make('One too many')).rejects.toThrow(/100 open queue jobs/);
+  await owner.mutation(api.workQueue.recover, { issueId: queued[0], revision: 1, cancel: true, note: 'Out of scope' });
+  await make('Room again');
+  const list = await owner.query(api.workQueue.list, { projectId });
+  expect(list.rows).toHaveLength(100);
+  expect(list.rows.every((r) => ['queued', 'working', 'in_review'].includes(r.issue.workQueue!.state))).toBe(true);
+  expect(list.truncated).toBe(true);
+});
+
+test('open queue work stays in its folder, and canceled work hands the issue back', async () => {
+  const { owner, projectId, make } = await world();
+  const folder = await owner.mutation(api.folders.create, { projectId, name: 'Elsewhere' });
+  const first = await make('Dependency');
+  const second = await make('Dependent', [first]);
+  await expect(owner.mutation(api.folders.file, { kind: 'issue', id: second, folderId: folder })).rejects.toThrow(
+    /open Work queue jobs/,
+  );
+  await owner.mutation(api.workQueue.recover, { issueId: first, revision: 1, cancel: true, note: 'Not needed' });
+  // The canceled dependency still anchors the open job that names it.
+  await expect(owner.mutation(api.folders.file, { kind: 'issue', id: first, folderId: folder })).rejects.toThrow(
+    /open Work queue jobs/,
+  );
+  await owner.mutation(api.workQueue.recover, { issueId: second, revision: 1, cancel: true, note: 'Blocked for good' });
+  await owner.mutation(api.folders.file, { kind: 'issue', id: second, folderId: folder });
+  await owner.mutation(api.issues.update, { issueId: second, title: 'Rescoped', status: 'todo' });
+  expect((await owner.query(api.issues.get, { issueId: second }))!.issue).toMatchObject({
+    title: 'Rescoped',
+    status: 'todo',
+    folderId: folder,
+  });
+});

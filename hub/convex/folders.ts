@@ -38,6 +38,7 @@ import {
 import { shownStatus } from '../shared/knowledgeStatus';
 import { deviceFor } from './lib/runPolicy';
 import { takeVisible } from './lib/scan';
+import { queueHolds } from './lib/workQueueState';
 
 export const itemKind = v.union(v.literal('channel'), v.literal('issue'), v.literal('doc'), v.literal('board'), v.literal('database'));
 export type ItemKind = 'channel' | 'issue' | 'doc' | 'board' | 'database';
@@ -286,6 +287,9 @@ export async function fileItem(ctx: MutationCtx, me: Doc<'members'>, kind: ItemK
     if (!(await ac.can({ projectId: item.projectId, folderId }, feature, 'edit'))) fail('forbidden', `You need edit access to ${feature} here`);
   }
   if (folderId === item.folderId) return;
+  // Queue dependencies and the reviewer's access are checked within one folder.
+  if (kind === 'issue' && (await queueHolds(ctx, item as Doc<'issues'>)))
+    fail('conflict', 'This issue is part of open Work queue jobs. Finish or cancel them before moving it');
   const all = await ac.folders();
   if (!isAdmin(me) && !sameAudience(audienceOf(all, item.folderId), audienceOf(all, folderId))) fail('forbidden', ASK_AN_ADMIN);
   if (kind === 'channel') await ctx.db.patch('channels', item._id as Id<'channels'>, { folderId });

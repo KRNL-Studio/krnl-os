@@ -197,7 +197,7 @@ export function WorkQueue({
           <>
             {data.truncated && (
               <p role="status">
-                Showing up to 100 jobs from the first 1,000 project issues. Narrow the project before adding more.
+                Showing 100 jobs: open work first, then the latest closed.
               </p>
             )}
             {!data.rows.length && (
