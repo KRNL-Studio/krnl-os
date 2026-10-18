@@ -3,6 +3,7 @@ import { useQuery } from 'convex/react';
 import { useNavigate } from 'react-router';
 import { api } from '../../convex/_generated/api';
 import { useTheme } from '@/lib/theme';
+import { modifierShortcut } from '@/lib/keys';
 import { Bot, CircleDot, FileText, Folder, Hash, History, Inbox, KeyRound, MessageSquare, Moon, Plus, Settings, Sun, Table2, UserPlus, Waypoints } from 'lucide-react';
 import {
   Command,
@@ -62,7 +63,13 @@ export function CommandMenu({
   };
   return (
     <CommandDialog open={open} onOpenChange={onOpenChange} title="Search and commands" description="Jump anywhere or run a command">
-      <Command>
+      <Command onKeyDownCapture={(e) => {
+        // Own the palette's close shortcut before cmdk treats Ctrl+K as list navigation.
+        const handled = e.defaultPrevented;
+        const close = modifierShortcut(e, 'k');
+        if (!handled && e.defaultPrevented) e.stopPropagation();
+        if (close) onOpenChange(false);
+      }}>
         <CommandInput placeholder="Search issues, knowledge, chat, boards and commands…" value={q} onValueChange={setQ} />
         <CommandList>
           <CommandEmpty>{searching ? 'Searching…' : 'Nothing matches.'}</CommandEmpty>
