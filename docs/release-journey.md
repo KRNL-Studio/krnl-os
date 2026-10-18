@@ -4,7 +4,7 @@ Choose one KRNL OS project and one what changed? product. Link that product from
 
 ## Capture one completed issue
 
-Complete the issue, open **Capture completed issues** and choose **Capture privately**. The server reads the issue again, checks its project and folder access, and records its saved title, description and source link through `entry.create`. An unfinished, foreign or hidden issue is refused. Capturing never creates a release or publishes anything. Capturing the same issue again returns the existing private entry.
+Complete the issue, open **Capture completed issues** and choose **Capture privately**. The server reads the issue again, checks its project and folder access, and records its saved title, description and source link through `entry.create`. An unfinished, foreign or hidden issue is refused. Other commands from the browser can't carry a KRNL OS issue source, so this is the only way one is recorded from KRNL OS. Capturing never creates a release or publishes anything. Capturing the same issue again returns the existing private entry.
 
 An external agent can use its existing KRNL OS MCP to read the selected issue, then use a separately issued what changed? token with `read` and `write` scopes. Start with `workspace.get` to confirm the configured product. Call the what changed? MCP `entry.create` for that product with only the issue that the user selected:
 

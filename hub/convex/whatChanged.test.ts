@@ -164,5 +164,26 @@ test('completed issue capture reads saved private source and rejects unfinished,
   await expect(editor.action(api.whatChanged.captureIssue, { projectId, issueId: hidden.id })).rejects.toThrow(
     'No such issue',
   );
+  const forged = { type: 'krnl', id: `issue:${hidden.id}`, label: 'Hidden' };
+  await expect(
+    editor.action(api.whatChanged.command, {
+      projectId,
+      command: 'entry.create',
+      args: { title: 'Hidden source', sources: [forged] },
+    }),
+  ).rejects.toThrow('Capture completed issues');
+  await expect(
+    editor.action(api.whatChanged.command, {
+      projectId,
+      command: 'import.apply',
+      args: { reviewed: true, entries: [{ title: 'Hidden source', sources: [forged] }] },
+    }),
+  ).rejects.toThrow('Capture completed issues');
   expect(sent).toHaveLength(2);
+  await editor.action(api.whatChanged.command, {
+    projectId,
+    command: 'entry.create',
+    args: { title: 'Typed by hand', sources: [{ type: 'manual', id: 'note:1' }] },
+  });
+  expect(sent).toHaveLength(3);
 });
