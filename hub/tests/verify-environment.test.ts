@@ -1,4 +1,8 @@
-import { expect, test } from 'vitest';
+import { expect, test, vi } from 'vitest';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { resolveConfig } from 'vite';
 import { serverEnvironment } from '../../.claude/skills/verify/environment.mjs';
 
 const settings = { database: 'postgres://postgres:postgres@127.0.0.1:54329/postgres', schema: 'atlas_verify_test', user: 'verify|test', port: 5512, key: 'test' };
@@ -26,4 +30,20 @@ test('design preview inherits no credentials or backend configuration either', (
 
 test('a non-loopback database cannot reach the verification server', () => {
   expect(() => serverEnvironment(parent, { ...settings, database: parent.ATLAS_DATABASE_URL })).toThrow(/loopback/);
+});
+
+test.each(['vite.verify.config.ts', 'vite.preview.config.ts'])('%s cannot load a client API target or credentials from env files', async (config) => {
+  const root = mkdtempSync(path.join(tmpdir(), 'atlas-verify-env-'));
+  vi.stubEnv('VITE_ATLAS_API_URL', undefined);
+  vi.stubEnv('VITE_SYNTHETIC_SECRET', undefined);
+  try {
+    writeFileSync(path.join(root, '.env.local'), 'VITE_ATLAS_API_URL=https://synthetic-live.invalid\nVITE_SYNTHETIC_SECRET=synthetic-sentinel\n');
+    // Resolve the actual Vite config with a synthetic root. Never inspect this checkout's env files.
+    const resolved = await resolveConfig({ configFile: path.resolve(import.meta.dirname, '..', config), root, logLevel: 'silent' }, 'serve');
+    expect(resolved.env.VITE_ATLAS_API_URL).toBeUndefined();
+    expect(resolved.env.VITE_SYNTHETIC_SECRET).toBeUndefined();
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(root, { recursive: true, force: true });
+  }
 });

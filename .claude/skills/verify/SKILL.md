@@ -45,6 +45,8 @@ chat; and checks the disconnected GitHub changelog. Every saved action has an AP
 reload check. Its disposable local device key stays in memory and is revoked in `finally`.
 Console and page errors fail this journey. The server inherits only an allowlist of runtime
 settings, so new service credentials such as GitHub or what changed? keys cannot leak into it.
+Both verification and design-preview configs disable Vite's env-file loading, which would
+otherwise load client `VITE_*` values after the config callback and could redirect the API.
 The runner calls the real local API but never launches a CLI, model or child task. GitHub and
 what changed? publication are not exercised; use the release journey for those integrations.
 

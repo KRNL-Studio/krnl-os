@@ -25,6 +25,8 @@ export default defineConfig((env) => {
   const allow = [import.meta.dirname, fs.realpathSync(path.join(import.meta.dirname, 'node_modules'))];
   return {
     ...b,
+    // Vite's own client env loading must not expose local credentials to a design preview.
+    envDir: false,
     // No /api here: the sample data stands in for it.
     plugins: (b.plugins ?? []).filter((p) => !(p && typeof p === 'object' && 'name' in p && p.name === 'atlas-api')),
     server: { ...b.server, fs: { allow } },
