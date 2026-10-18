@@ -289,7 +289,13 @@ async function down(quiet = false) {
     }
     await waitFor(async () => !alive(s.pid), 10_000, 'the server to stop').catch(() => process.kill(-s.pid, 'SIGKILL'));
   }
-  if (s.schema && !flags.has('--keep-data')) spawnSync(process.execPath, ['--import', 'tsx', path.join(skill, 'provision.mts'), DB, s.schema, '--drop'], { cwd: hub, stdio: 'inherit' });
+  if (s.schema && !flags.has('--keep-data')) {
+    const dropped = spawnSync(process.execPath, ['--import', 'tsx', path.join(skill, 'provision.mts'), DB, s.schema, '--drop'], { cwd: hub, stdio: 'inherit' });
+    if (dropped.error || dropped.status !== 0) {
+      console.error(JSON.stringify({ stopped: s.url, schemaDropped: false, stateKept: stateFile, evidenceKept: evidence }));
+      throw new Error('Could not drop the verify schema. State kept: retry down once the local database is available.');
+    }
+  }
   fs.rmSync(stateFile, { force: true });
   if (!quiet) console.log(JSON.stringify({ stopped: s.url, schemaDropped: !!s.schema && !flags.has('--keep-data'), evidenceKept: evidence }, null, 2));
 }

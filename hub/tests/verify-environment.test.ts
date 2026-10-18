@@ -1,5 +1,6 @@
 import { expect, test, vi } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { resolveConfig } from 'vite';
@@ -44,6 +45,39 @@ test.each(['vite.verify.config.ts', 'vite.preview.config.ts'])('%s cannot load a
     expect(resolved.env.VITE_SYNTHETIC_SECRET).toBeUndefined();
   } finally {
     vi.unstubAllEnvs();
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test('a failed schema-drop subprocess fails the real cleanup command and retains retry state', () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'atlas-verify-drop-'));
+  const skill = path.join(root, '.claude', 'skills', 'verify');
+  const source = path.resolve(import.meta.dirname, '../../.claude/skills/verify');
+  const stateFile = path.join(root, '.verify', 'state.json');
+  try {
+    mkdirSync(skill, { recursive: true });
+    mkdirSync(path.join(root, 'hub'));
+    mkdirSync(path.dirname(stateFile));
+    copyFileSync(path.join(source, 'atlas-verify.mjs'), path.join(skill, 'atlas-verify.mjs'));
+    copyFileSync(path.join(source, 'environment.mjs'), path.join(skill, 'environment.mjs'));
+    writeFileSync(path.join(root, 'hub', 'package.json'), '{"type":"module"}');
+    // No database or server is started. The child fails before any connection or DROP.
+    writeFileSync(path.join(skill, 'provision.mts'), 'throw new Error("synthetic drop failure");');
+    const state = { pid: 2147483647, schema: 'atlas_verify_failure', url: 'http://127.0.0.1:1' };
+    writeFileSync(stateFile, JSON.stringify(state));
+    const result = spawnSync(process.execPath, [path.join(skill, 'atlas-verify.mjs'), 'down'], {
+      cwd: root,
+      env: { ...serverEnvironment(process.env, { ...settings, schema: null }), ATLAS_TEST_DATABASE_URL: 'postgres://synthetic:synthetic@127.0.0.1:1/synthetic' },
+      encoding: 'utf8',
+      timeout: 10_000,
+    });
+    expect(result.error).toBeUndefined();
+    expect(result.status).not.toBe(0);
+    expect(existsSync(stateFile)).toBe(true);
+    expect(JSON.parse(readFileSync(stateFile, 'utf8'))).toEqual(state);
+    expect(result.stderr).toContain('"schemaDropped":false');
+    expect(result.stdout).not.toContain('"schemaDropped": true');
+  } finally {
     rmSync(root, { recursive: true, force: true });
   }
 });

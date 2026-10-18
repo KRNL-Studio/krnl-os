@@ -33,7 +33,8 @@ accepts only with `ATLAS_DEV_AS` set and never on Vercel. The user is "Verify Ow
 ## Repeatable dogfood journey
 
 `node .claude/skills/verify/atlas-verify.mjs dogfood` starts a fresh seeded instance, runs
-`journeys/dogfood.mjs` and stops its server and drops its schema even if the journey fails.
+`journeys/dogfood.mjs`, then stops its server and drops its schema even if the journey fails.
+If the drop itself fails, the command fails and keeps its state for a later `down` retry.
 Run again with `--phone` for 390px. It refuses a running instance or a design preview.
 Use `ATLAS_VERIFY_OUT` for evidence on a large data disk. Run browser work under the workstation's
 build lock where required. If Vite reports `EMFILE` on this host, set `CHOKIDAR_USEPOLLING=true`
@@ -108,6 +109,9 @@ what it shows. Attach the ones that prove the change to the PR or report.
 started and drops the schema. Evidence stays. `down --keep-data` leaves the schema and its data
 in Postgres for a look afterwards. Always `down` before you finish, and before removing a
 worktree.
+
+A failed schema-drop subprocess reports `schemaDropped: false`, exits unsuccessfully and keeps
+`state.json` so `down` can retry. It never reports successful cleanup or forgets the schema on failure.
 
 ## When the app changes
 
