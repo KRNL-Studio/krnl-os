@@ -125,7 +125,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     await settle();
     const runRegion = page.getByRole('region', { name: 'Runs', exact: true }).getByRole('listitem').filter({ hasText: prompt });
     await runRegion.getByText(prompt, { exact: false }).waitFor();
-    await runRegion.getByText('done', { exact: true }).waitFor();
+    await runRegion.getByText(/\bdone\b/).waitFor();
     if (!isPhone) {
       await runRegion.getByRole('button', { name: 'Show output', exact: true }).click();
       await runRegion.getByText('Synthetic dogfood completed without launching a process.', { exact: true }).waitFor();
