@@ -3,7 +3,7 @@ import { mergeProps } from "@base-ui/react/merge-props"
 import { useRender } from "@base-ui/react/use-render"
 import { cva, type VariantProps } from "class-variance-authority"
 import { cn } from "@/lib/utils"
-import { modKey, typingIn } from "@/lib/keys"
+import { shellShortcut } from "@/lib/keys"
 
 import { useIsMobile } from "@/hooks/use-mobile"
 import { Button } from "@/components/ui/button"
@@ -96,16 +96,8 @@ function SidebarProvider({
   React.useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
       // Not while typing: there ⌘B means bold (the editor) or nothing it should take over.
-      if (
-        event.key.toLowerCase() === SIDEBAR_KEYBOARD_SHORTCUT &&
-        modKey(event) &&
-        !event.altKey &&
-        !event.shiftKey &&
-        !event.defaultPrevented &&
-        !typingIn(event.target)
-      ) {
-        event.preventDefault()
-        if (!event.repeat) toggleSidebar()
+      if (shellShortcut(event, SIDEBAR_KEYBOARD_SHORTCUT)) {
+        toggleSidebar()
       }
     }
 

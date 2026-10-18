@@ -75,7 +75,7 @@ import { PageHeader } from './PageHeader';
 import { PanelBoundary } from './PanelBoundary';
 import { useDropInto } from '@/folders/model';
 import { cn } from '@/lib/utils';
-import { modalOpen, modKey } from '@/lib/keys';
+import { modalOpen, modifierShortcut } from '@/lib/keys';
 
 const KnowledgeWebMcp = lazy(() => import('@/knowledge/KnowledgeWebMcp').then((m) => ({ default: m.KnowledgeWebMcp })));
 
@@ -109,9 +109,7 @@ function ShellFrame({ data }: { data: WorkspaceData }) {
   const [invite, setInvite] = useState(false);
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (!modKey(e) || e.altKey || e.shiftKey || e.key.toLowerCase() !== 'k') return;
-      e.preventDefault();
-      if (e.repeat) return;
+      if (!modifierShortcut(e, 'k')) return;
       // ⌘K closes the palette, and opens it unless another dialog is open: it never stacks on one.
       const blocked = modalOpen();
       setPaletteOpen((o) => (o ? false : !blocked));
