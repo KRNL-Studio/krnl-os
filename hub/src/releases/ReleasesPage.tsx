@@ -1,278 +1,400 @@
-import { useEffect, useRef, useState } from 'react';
+import { useMemo, useState } from 'react';
 import { useAction, useQuery } from 'convex/react';
-import { Link, useParams } from 'react-router';
+import { Link, useNavigate, useParams, useSearchParams } from 'react-router';
+import { toast } from 'sonner';
+import { AlertTriangle, ArrowUpRight, Check, CheckCircle2, ExternalLink, Inbox, Layers, Link2, Loader2, Lock, Plus, RotateCcw, Search, Send } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
+import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
-import { PageHeader } from '@/shell/PageHeader';
+import { Badge } from '@/components/ui/badge';
+import { Checkbox } from '@/components/ui/checkbox';
+import { NativeSelect } from '@/components/NativeSelect';
+import { Empty, PageHeader } from '@/shell/PageHeader';
 import { homeCrumb } from '@/shell/crumbs';
-import { useProject, useWorkspace } from '@/shell/workspace';
-import { commandRequest } from './bridge';
+import { useWorkspace } from '@/shell/workspace';
+import { cn } from '@/lib/utils';
+import { LinkPanel } from './LinkPanel';
+import { AuthorMark, DestinationLogo } from './logos';
+import { KIND_LABEL, KIND_TONE, KINDS, ago, authorOf, dayLabel, shortDate, useSeen, useWhatChanged, type Author, type Delivery, type Entry, type Kind, type Release, type WhatChanged } from './model';
 
+type Tab = 'log' | 'releases' | 'deliveries';
+const TABS: { key: Tab; label: string; Icon: typeof Inbox }[] = [
+  { key: 'log', label: 'Log', Icon: Inbox },
+  { key: 'releases', label: 'Releases', Icon: Layers },
+  { key: 'deliveries', label: 'Deliveries', Icon: Send },
+];
+
+/** A project's releases, natively: the shared log, release drafts and every delivery receipt from the linked what changed? product. */
 export function ReleasesPage() {
   const { projectId } = useParams();
-  const { project } = useProject(projectId)!;
+  const pid = projectId as Id<'projects'>;
   const w = useWorkspace();
-  const status = useQuery(api.whatChanged.status, { projectId: project._id });
-  const command = useAction(api.whatChanged.command);
-  const captureIssue = useAction(api.whatChanged.captureIssue);
-  const link = useAction(api.whatChanged.link);
-  const unlink = useAction(api.whatChanged.unlink);
-  const frame = useRef<HTMLIFrameElement>(null);
-  const [origin, setOrigin] = useState('');
-  const [product, setProduct] = useState('');
-  const [token, setToken] = useState('');
-  const [manage, setManage] = useState(false);
-  const [capture, setCapture] = useState(false);
-  const [captured, setCaptured] = useState<Record<string, boolean>>({});
-  const [captureMessage, setCaptureMessage] = useState('');
-  const issues = useQuery(
-    api.issues.list,
-    capture && status?.linked ? { projectId: project._id, closedLimit: 20 } : 'skip',
-  );
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-  const [loadedSource, setLoadedSource] = useState('');
-  const [slowSource, setSlowSource] = useState('');
-  const linkedOrigin = status?.origin;
-  const linkedProduct = status?.productId;
-  useEffect(() => {
-    if (!linkedOrigin) return;
-    const pending = new Set<string>();
-    let active = true;
-    const receive = async (event: MessageEvent) => {
-      const request = commandRequest(event, linkedOrigin, frame.current?.contentWindow ?? null);
-      if (!request || pending.has(request.id) || pending.size >= 20) return;
-      pending.add(request.id);
-      const source = event.source as Window;
-      let timeout: ReturnType<typeof setTimeout> | undefined;
-      try {
-        const result = await Promise.race([
-          command({ projectId: project._id, command: request.command, args: request.args }),
-          new Promise<never>((_, reject) => {
-            timeout = setTimeout(
-              () => reject(new Error('Request timed out. Check the saved state before retrying.')),
-              30_000,
-            );
-          }),
-        ]);
-        if (active) source.postMessage({ type: 'wc:result', id: request.id, ...result }, linkedOrigin);
-      } catch {
-        if (active)
-          source.postMessage(
-            {
-              type: 'wc:result',
-              id: request.id,
-              ok: false,
-              error: {
-                code: 'integration_error',
-                message: 'The request could not be completed. Check the saved state before retrying.',
-              },
-            },
-            linkedOrigin,
-          );
-      } finally {
-        clearTimeout(timeout);
-        pending.delete(request.id);
-      }
-    };
-    const listener = (event: MessageEvent) => {
-      void receive(event);
-    };
-    window.addEventListener('message', listener);
-    return () => {
-      active = false;
-      window.removeEventListener('message', listener);
-    };
-  }, [linkedOrigin, linkedProduct, command, project._id]);
-  useEffect(() => {
-    if (!linkedOrigin || !linkedProduct) return;
-    const timer = setTimeout(() => setSlowSource(`${linkedOrigin}:${linkedProduct}`), 15_000);
-    return () => clearTimeout(timer);
-  }, [linkedOrigin, linkedProduct]);
-  const src =
-    linkedOrigin && linkedProduct
-      ? `${linkedOrigin}/integrations/krnl?${new URLSearchParams({ parentOrigin: window.location.origin, productId: linkedProduct })}`
-      : undefined;
-  async function save() {
-    setBusy(true);
-    setError('');
-    try {
-      await link({ projectId: project._id, origin, productId: product, token });
-      setToken('');
-      setManage(false);
-    } catch {
-      setError('Could not link this product. Check the approved service origin, product ID and scoped credential.');
-    } finally {
-      setBusy(false);
-    }
-  }
-  const releaseActions = (
-    <>
-      <Link className="text-sm underline" to={`/w/${w.workspace._id}/p/${project._id}/changelog`}>
-        GitHub changelog
-      </Link>
-      {status?.linked && status.role !== 'viewer' && (
-        <Button variant="outline" size="sm" onClick={() => setCapture(!capture)}>
-          Capture completed issues
-        </Button>
-      )}
-      {status?.canManage && (
-        <Button variant="outline" size="sm" onClick={() => setManage(!manage)}>
-          {status.linked ? 'Manage link' : 'Link product'}
-        </Button>
-      )}
-    </>
-  );
+  const wc = useWhatChanged(pid);
+  const [params, setParams] = useSearchParams();
+  const tab = (TABS.some((t) => t.key === params.get('tab')) ? params.get('tab') : 'log') as Tab;
+  const [managing, setManaging] = useState(false);
+  const { status, snapshot, product, loadError } = wc;
+  const base = `/w/${w.workspace._id}/p/${projectId}/releases`;
+  const counts = {
+    releases: snapshot?.releases.filter((r) => r.state === 'draft' || r.state === 'approved').length ?? 0,
+    deliveries: snapshot?.deliveries.filter((d) => d.state === 'failed' || d.state === 'needs_check').length ?? 0,
+  };
+
   return (
-    <>
-      <PageHeader trail={[homeCrumb(w, project._id), { label: 'what changed?' }]}>
-        <div className="hidden items-center gap-2 sm:flex">{releaseActions}</div>
+    <div className="flex h-(--shell-h) flex-col">
+      <PageHeader trail={[homeCrumb(w, projectId), { label: 'Releases' }]}>
+        {status?.linked && product && (
+          <a className="hidden items-center gap-1 text-sm text-muted-foreground hover:text-foreground sm:inline-flex" href={`${status.origin}/${product.slug}`} target="_blank" rel="noreferrer">
+            Public changelog <ArrowUpRight className="size-3.5" aria-hidden />
+          </a>
+        )}
+        {status?.canManage && (
+          <Button variant="outline" size="sm" onClick={() => setManaging(!managing)}><Link2 /> <span className="max-md:sr-only">{status.linked ? 'Manage link' : 'Link product'}</span></Button>
+        )}
       </PageHeader>
-      <div className="flex flex-wrap items-center gap-2 px-6 py-3 sm:hidden" aria-label="Release actions">
-        {releaseActions}
+
+      {status?.linked && !managing && (
+        <div className="flex items-center gap-1 border-b border-border/70 px-4 py-1.5" role="tablist" aria-label="Releases">
+          {TABS.map(({ key, label, Icon }) => {
+            const badge = key === 'releases' ? counts.releases : key === 'deliveries' ? counts.deliveries : 0;
+            return (
+              <button
+                key={key}
+                type="button"
+                role="tab"
+                aria-selected={tab === key}
+                onClick={() => setParams(key === 'log' ? {} : { tab: key })}
+                className={cn('inline-flex h-8 items-center gap-2 rounded-md px-2.5 text-sm font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground', tab === key && 'bg-muted text-foreground')}
+              >
+                <Icon className="size-4" aria-hidden /> {label}
+                {badge > 0 && <span className={cn('rounded-full px-1.5 text-xs tabular-nums', key === 'deliveries' ? 'bg-status-blocked-bg text-status-blocked-fg' : 'bg-ink-100 text-ink-700')}>{badge}</span>}
+              </button>
+            );
+          })}
+          {product && <span className="ml-auto truncate pl-3 text-xs text-muted-foreground">{product.name}</span>}
+        </div>
+      )}
+
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        {status === undefined ? (
+          <p className="p-6 text-base text-muted-foreground" role="status">Loading…</p>
+        ) : managing && status.canManage ? (
+          <div className="p-6"><LinkPanel projectId={pid} linked={status.linked} done={() => setManaging(false)} /></div>
+        ) : !status.linked ? (
+          <Empty
+            title="Tell people what changed"
+            action={status.canManage && <Button onClick={() => setManaging(true)}><Link2 /> Link a product</Button>}
+          >
+            Link a what changed? product to keep a shared log of finished work, draft releases from it and send them, all from this project.
+            {!status.canManage && ' An owner or admin can link one.'}
+          </Empty>
+        ) : loadError && !snapshot ? (
+          <Empty title="The linked product didn’t answer" action={<Button variant="outline" onClick={() => void wc.reload()}><RotateCcw /> Try again</Button>}>{loadError}</Empty>
+        ) : !snapshot ? (
+          <p className="p-6 text-base text-muted-foreground" role="status">Opening the log…</p>
+        ) : tab === 'log' ? (
+          <LogTab wc={wc} projectId={pid} base={base} />
+        ) : tab === 'releases' ? (
+          <BoardTab wc={wc} base={base} />
+        ) : (
+          <DeliveriesTab wc={wc} base={base} />
+        )}
       </div>
-      {status === undefined ? (
-        <p className="p-6" role="status">
-          Loading…
-        </p>
+    </div>
+  );
+}
+
+function KindBadge({ kind }: { kind: Kind }) {
+  return <Badge tone={KIND_TONE[kind]}>{kind === 'internal' && <Lock aria-hidden />}{KIND_LABEL[kind]}</Badge>;
+}
+
+function LogTab({ wc, projectId, base }: { wc: WhatChanged; projectId: Id<'projects'>; base: string }) {
+  const { snapshot, status, run, busy } = wc;
+  const navigate = useNavigate();
+  const canEdit = status?.role !== 'viewer';
+  const { seen, markSeen } = useSeen(projectId);
+  const [title, setTitle] = useState('');
+  const [kind, setKind] = useState<Kind>('improvement');
+  const [q, setQ] = useState('');
+  const [filter, setFilter] = useState<'all' | Kind>('all');
+  const [chosen, setChosen] = useState<string[]>([]);
+  const entries = useMemo(() => [...(snapshot?.entries ?? [])].sort((a, b) => b.occurredAt - a.occurredAt || b.createdAt - a.createdAt), [snapshot]);
+  const fresh = entries.filter((e) => e.createdAt > seen);
+  const authors = useMemo(() => {
+    const map = new Map<string, { author: Author; count: number }>();
+    for (const e of fresh) { const a = authorOf(e); const key = `${a.type}:${a.name}`; map.set(key, { author: a, count: (map.get(key)?.count ?? 0) + 1 }); }
+    return [...map.values()].sort((a, b) => b.count - a.count);
+  }, [fresh]);
+  const needle = q.trim().toLowerCase();
+  const visible = entries.filter((e) => (filter === 'all' || e.kind === filter) && (!needle || `${e.title} ${e.body} ${authorOf(e).name}`.toLowerCase().includes(needle)));
+  const groups: [string, Entry[]][] = [];
+  for (const e of visible) { const label = dayLabel(e.occurredAt); const last = groups[groups.length - 1]; if (last?.[0] === label) last[1].push(e); else groups.push([label, [e]]); }
+
+  async function record(event: React.FormEvent) {
+    event.preventDefault();
+    if (!title.trim()) return;
+    try {
+      await run('entry.create', { title: title.trim(), kind, body: '', sources: [{ type: 'manual', id: crypto.randomUUID(), label: 'Recorded in KRNL OS' }] });
+      setTitle('');
+      toast.success('Recorded. It stays private until it’s in a release.');
+    } catch (e) { toast.error((e as Error).message); }
+  }
+
+  return (
+    <div className="mx-auto w-full max-w-4xl space-y-4 px-4 py-5 sm:px-6">
+      {entries.length > 0 && (fresh.length ? (
+        <section className="animate-rise flex flex-wrap items-center gap-4 rounded-2xl bg-foreground px-5 py-4 text-background" aria-label="Catch up">
+          <div className="min-w-0 flex-1">
+            <p className="flex items-center gap-2 font-display text-base font-bold tracking-[-0.01em]">
+              <span className="relative flex size-2"><span className="absolute inline-flex size-full animate-ping rounded-full bg-orange-400 opacity-60" /><span className="relative inline-flex size-2 rounded-full bg-orange-500" /></span>
+              {fresh.length} new {seen ? `since you looked ${ago(seen)}` : 'to catch up on'}
+            </p>
+            <ul className="mt-2.5 flex flex-wrap gap-1.5">
+              {authors.slice(0, 5).map((a) => (
+                <li key={`${a.author.type}:${a.author.name}`} className="inline-flex items-center gap-1.5 rounded-full bg-background/10 py-0.5 pr-2.5 pl-0.5 text-xs font-medium">
+                  <AuthorMark author={a.author} size={20} className="rounded-full" /> {a.author.name} <b className="font-bold">{a.count}</b>
+                </li>
+              ))}
+            </ul>
+          </div>
+          <Button variant="secondary" size="sm" onClick={markSeen}><Check /> Mark as caught up</Button>
+        </section>
+      ) : (
+        <p className="inline-flex items-center gap-2 rounded-lg bg-status-done-bg px-3 py-1.5 text-sm font-medium text-status-done-fg"><CheckCircle2 className="size-4" aria-hidden /> You’re caught up{seen ? `. Last checked ${ago(seen)}.` : '.'}</p>
+      ))}
+
+      {canEdit && <DoneIssues wc={wc} projectId={projectId} />}
+
+      {canEdit && (
+        <form onSubmit={(e) => void record(e)} className="flex items-center gap-2 rounded-xl border border-border bg-card p-1.5 shadow-raised focus-within:ring-3 focus-within:ring-ring/40">
+          <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="What changed?" aria-label="What changed?" maxLength={200} className="h-9 border-0 bg-transparent shadow-none focus-visible:ring-0" />
+          <NativeSelect aria-label="Type of change" className="w-32 shrink-0" value={kind} onChange={(v) => setKind(v as Kind)} options={KINDS.map((k) => ({ value: k, label: KIND_LABEL[k] }))} />
+          <Button type="submit" size="sm" disabled={busy || !title.trim()}>Record</Button>
+        </form>
+      )}
+
+      {!entries.length ? (
+        <Empty title="Nothing recorded yet">Capture a finished issue above, record a change, or let your agents record theirs. Nothing here is public until it’s in a release.</Empty>
       ) : (
         <>
-          <p className="px-6 py-2 text-xs text-muted-foreground">
-            {status.linked
-              ? `Linked to product ${status.productId}`
-              : 'No product linked. An owner or admin can link an existing what changed? product.'}
-          </p>
-          {manage && status.canManage && (
-            <section className="mx-auto max-w-xl space-y-3 p-6" aria-label="Link what changed?">
-              <p className="text-sm">
-                Use a product-scoped integration credential. The full workspace opens here using your current project
-                permissions.
-              </p>
-              <label className="block text-sm">
-                Service origin
-                <Input
-                  value={origin}
-                  onChange={(e) => setOrigin(e.target.value)}
-                  placeholder="https://changes.example.com"
-                />
-              </label>
-              <label className="block text-sm">
-                Product ID
-                <Input value={product} onChange={(e) => setProduct(e.target.value)} />
-              </label>
-              <label className="block text-sm">
-                Integration credential
-                <Input type="password" autoComplete="off" value={token} onChange={(e) => setToken(e.target.value)} />
-              </label>
-              <Button disabled={busy || !origin || !product || !token} onClick={() => void save()}>
-                {busy ? 'Saving…' : 'Save link'}
-              </Button>
-              {status.linked && (
-                <Button
-                  variant="outline"
-                  disabled={busy}
-                  onClick={async () => {
-                    setBusy(true);
-                    setError('');
-                    try {
-                      await unlink({ projectId: project._id });
-                      setManage(false);
-                    } catch {
-                      setError('Could not unlink this product.');
-                    } finally {
-                      setBusy(false);
-                    }
-                  }}
-                >
-                  Unlink
-                </Button>
-              )}
-              {error && (
-                <p role="alert" className="text-sm text-destructive">
-                  {error}
-                </p>
-              )}
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="relative">
+              <Search className="pointer-events-none absolute top-1/2 left-2 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden />
+              <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Filter the log…" aria-label="Filter the log" className="h-8 w-52 pl-8" />
+            </div>
+            <div className="flex flex-wrap gap-1" role="group" aria-label="Type">
+              {(['all', ...KINDS] as const).map((k) => (
+                <Button key={k} type="button" variant="ghost" size="xs" aria-pressed={filter === k} className={cn(filter === k && 'bg-muted text-foreground')} onClick={() => setFilter(k)}>{k === 'all' ? 'All' : KIND_LABEL[k]}</Button>
+              ))}
+            </div>
+          </div>
+          {groups.map(([label, items]) => (
+            <section key={label} aria-label={label}>
+              <h2 className="sticky top-0 z-[1] bg-background/90 py-2 text-xs font-semibold text-muted-foreground backdrop-blur">{label} <span className="font-normal">{items.length}</span></h2>
+              <ol className="overflow-hidden rounded-xl border border-border bg-card">
+                {items.map((e) => <EntryRow key={e.id} entry={e} wc={wc} fresh={e.createdAt > seen} chosen={chosen.includes(e.id)} canEdit={canEdit} toggle={() => setChosen(chosen.includes(e.id) ? chosen.filter((x) => x !== e.id) : [...chosen, e.id])} base={base} />)}
+              </ol>
             </section>
-          )}
-          {capture && status.linked && status.role !== 'viewer' && (
-            <section className="mx-auto max-w-3xl space-y-3 p-6" aria-label="Capture completed issues">
-              <h2 className="font-medium">Capture completed issues</h2>
-              <p className="text-sm text-muted-foreground">
-                Add a completed issue to the private work log. Nothing is announced. Matching source references prevent
-                duplicates.
-              </p>
-              {issues === undefined ? (
-                <p role="status">Loading completed issues…</p>
-              ) : !issues?.rows.some((row) => row.issue.status === 'done') ? (
-                <p>No completed issues to capture.</p>
-              ) : (
-                issues.rows
-                  .filter((row) => row.issue.status === 'done')
-                  .map((row) => (
-                    <div key={row.issue._id} className="flex items-center justify-between gap-3 border-b py-2">
-                      <span className="text-sm">
-                        {row.key} · {row.issue.title}
-                      </span>
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={busy || captured[row.issue._id]}
-                        onClick={() => {
-                          void (async () => {
-                            setBusy(true);
-                            setCaptureMessage('');
-                            try {
-                              const result = await captureIssue({
-                                projectId: project._id,
-                                issueId: row.issue._id,
-                              });
-                              if (!result.ok) throw new Error('Capture failed');
-                              setCaptured((previous) => ({ ...previous, [row.issue._id]: true }));
-                              setCaptureMessage(`${row.key} saved privately. Refresh the release workspace to see it.`);
-                            } catch {
-                              setCaptureMessage('The issue could not be captured. Check the work log before retrying.');
-                            } finally {
-                              setBusy(false);
-                            }
-                          })();
-                        }}
-                      >
-                        {captured[row.issue._id] ? 'Captured' : 'Capture privately'}
-                      </Button>
-                    </div>
-                  ))
-              )}
-              {captureMessage && (
-                <p role="status" className="text-sm">
-                  {captureMessage}
-                </p>
-              )}
-            </section>
-          )}
-          {src && (
-            <>
-              {loadedSource !== src && (
-                <p role="status" className="px-6 py-2 text-sm">
-                  {slowSource === `${linkedOrigin}:${linkedProduct}`
-                    ? 'The linked workspace is taking longer to open. Check the service is available and permits embedding by KRNL OS.'
-                    : 'Opening linked workspace…'}
-                </p>
-              )}
-              <iframe
-                key={src}
-                ref={frame}
-                src={src}
-                title="what changed? workspace"
-                className="h-[calc(100dvh-11rem)] min-h-96 w-full border-0"
-                sandbox="allow-scripts allow-same-origin allow-forms allow-downloads allow-popups"
-                referrerPolicy="no-referrer"
-                onLoad={() => setLoadedSource(src)}
-              />
-            </>
-          )}
+          ))}
+          {!visible.length && <p className="py-8 text-center text-sm text-muted-foreground">Nothing matches.</p>}
         </>
       )}
-    </>
+
+      {chosen.length > 0 && (
+        <div className="animate-rise sticky bottom-4 z-10 mx-auto flex w-fit items-center gap-3 rounded-xl bg-foreground py-1.5 pr-1.5 pl-3 text-sm font-medium text-background shadow-lg" role="region" aria-label="Chosen changes">
+          <span className="grid min-w-6 place-items-center rounded-md bg-orange-500 px-1.5 py-0.5 font-bold tabular-nums text-white">{chosen.length}</span>
+          {chosen.length === 1 ? 'change' : 'changes'} chosen
+          <Button variant="ghost" size="sm" className="text-background/70 hover:bg-background/10 hover:text-background" onClick={() => setChosen([])}>Clear</Button>
+          <Button size="sm" variant="secondary" onClick={() => navigate(`${base}/new?entries=${chosen.join(',')}`)}>Draft a release</Button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function EntryRow({ entry: e, wc, fresh, chosen, canEdit, toggle, base }: { entry: Entry; wc: WhatChanged; fresh: boolean; chosen: boolean; canEdit: boolean; toggle: () => void; base: string }) {
+  const a = authorOf(e);
+  const release = e.releaseId ? wc.snapshot?.releases.find((r) => r.id === e.releaseId) : undefined;
+  const internal = e.kind === 'internal';
+  return (
+    <li className={cn('group relative flex items-start gap-3 border-b border-border/60 px-3.5 py-3 last:border-b-0 transition-colors hover:bg-muted/40', internal && 'bg-info-bg/40', chosen && 'bg-accent', e.state === 'released' && 'opacity-70')}>
+      {fresh && <span aria-label="New" className="absolute top-3 bottom-3 left-0 w-0.5 rounded-r bg-orange-500" />}
+      <Checkbox className="mt-1" checked={chosen} disabled={!canEdit || e.state === 'released'} onCheckedChange={toggle} aria-label={`Choose ${e.title} for a release`} />
+      <AuthorMark author={a} size={26} className="mt-0.5" />
+      <div className="min-w-0 flex-1">
+        <p className="text-sm font-semibold leading-snug">{e.title}</p>
+        {e.body && <p className="mt-0.5 line-clamp-2 text-sm text-muted-foreground">{e.body}</p>}
+        <p className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+          <span className="font-medium text-foreground/80">{a.name}</span>
+          <span>{ago(e.createdAt)}</span>
+          {e.sources.filter((s) => s.url).slice(0, 2).map((s) => <a key={s.id} href={s.url} className="inline-flex items-center gap-0.5 hover:text-foreground" target={s.type === 'krnl' ? undefined : '_blank'} rel="noreferrer">{s.label || s.type}<ArrowUpRight className="size-3" aria-hidden /></a>)}
+          {release && <Link to={`${base}/${release.id}`} className="rounded-full bg-muted px-2 py-0.5 hover:text-foreground">In {release.title || 'a release'}</Link>}
+        </p>
+      </div>
+      <div className="flex shrink-0 flex-col items-end gap-1">
+        <KindBadge kind={e.kind} />
+        {e.state === 'held' && <Badge tone="orange">On hold</Badge>}
+        {e.state === 'ready' && <Badge tone="done">Ready</Badge>}
+      </div>
+    </li>
+  );
+}
+
+/** Finished issues that aren't in the log yet. Capture re-reads each issue on the server, so the source can be trusted. */
+function DoneIssues({ wc, projectId }: { wc: WhatChanged; projectId: Id<'projects'> }) {
+  const issues = useQuery(api.issues.list, { projectId, closedLimit: 30 });
+  const captureIssue = useAction(api.whatChanged.captureIssue);
+  const [working, setWorking] = useState<string[]>([]);
+  const [hidden, setHidden] = useState(false);
+  const captured = new Set(wc.snapshot?.entries.flatMap((e) => e.sources.filter((s) => s.type === 'krnl').map((s) => s.id)) ?? []);
+  const waiting = (issues?.rows ?? []).filter((r) => r.issue.status === 'done' && !captured.has(`issue:${r.issue._id}`)).slice(0, 6);
+  if (hidden || !waiting.length) return null;
+  async function capture(rows: typeof waiting) {
+    setWorking(rows.map((r) => r.issue._id));
+    let ok = 0;
+    for (const row of rows) {
+      try { const result = (await captureIssue({ projectId, issueId: row.issue._id })) as { ok: boolean }; if (result.ok) ok++; } catch { /* reported below */ }
+    }
+    setWorking([]);
+    await wc.reload();
+    if (ok === rows.length) toast.success(rows.length === 1 ? `${rows[0].key} is in the log, privately.` : `${ok} issues are in the log, privately.`);
+    else toast.error(`${rows.length - ok} could not be captured. Check the log before trying again.`);
+  }
+  return (
+    <section className="animate-rise rounded-xl border border-dashed border-border bg-card/60 p-3" aria-label="Finished issues">
+      <div className="flex items-center gap-2 px-1 pb-2">
+        <CheckCircle2 className="size-4 text-status-done-fg" aria-hidden />
+        <h2 className="text-sm font-semibold">Finished, not in the log yet</h2>
+        <Button variant="ghost" size="xs" className="ml-auto" disabled={working.length > 0} onClick={() => void capture(waiting)}>Capture all {waiting.length}</Button>
+        <Button variant="ghost" size="xs" onClick={() => setHidden(true)}>Hide</Button>
+      </div>
+      <ul className="space-y-1">
+        {waiting.map((row) => (
+          <li key={row.issue._id} className="flex items-center gap-3 rounded-lg px-2 py-1.5 hover:bg-muted/50">
+            <span className="w-14 shrink-0 font-mono text-xs text-muted-foreground tabular-nums">{row.key}</span>
+            <span className="min-w-0 flex-1 truncate text-sm">{row.issue.title}</span>
+            <Button size="xs" variant="outline" disabled={working.length > 0} onClick={() => void capture([row])}>{working.includes(row.issue._id) ? <Loader2 className="animate-spin" /> : <Plus />} Capture</Button>
+          </li>
+        ))}
+      </ul>
+    </section>
+  );
+}
+
+const COLUMNS: { key: string; label: string; states: Release['state'][]; dot: string }[] = [
+  { key: 'draft', label: 'Drafts', states: ['draft'], dot: 'bg-ink-300' },
+  { key: 'approved', label: 'Approved', states: ['approved'], dot: 'bg-orange-500' },
+  { key: 'scheduled', label: 'On the way', states: ['scheduled', 'publishing'], dot: 'bg-info-fg' },
+  { key: 'published', label: 'Sent', states: ['published'], dot: 'bg-status-done-fg' },
+];
+
+function BoardTab({ wc, base }: { wc: WhatChanged; base: string }) {
+  const releases = [...(wc.snapshot?.releases ?? [])].sort((a, b) => (b.publishedAt || b.updatedAt) - (a.publishedAt || a.updatedAt));
+  const canEdit = wc.status?.role !== 'viewer';
+  const navigate = useNavigate();
+  if (!releases.length) {
+    return <Empty title="No releases yet" action={canEdit && <Button onClick={() => navigate(`${base}/new`)}><Plus /> Write a release</Button>}>Choose changes in the log, draft a release from them, approve the exact revision and send it.</Empty>;
+  }
+  return (
+    <div className="px-4 py-5 sm:px-6">
+      <div className="mb-4 flex items-center justify-between gap-3">
+        <p className="text-sm text-muted-foreground">Each approval covers one exact revision. Editing after approval needs a new one.</p>
+        {canEdit && <Button size="sm" onClick={() => navigate(`${base}/new`)}><Plus /> New release</Button>}
+      </div>
+      <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
+        {COLUMNS.map((column) => {
+          const items = releases.filter((r) => column.states.includes(r.state));
+          return (
+            <section key={column.key} className="min-w-0 rounded-xl bg-muted/50 p-2" aria-label={column.label}>
+              <h2 className="flex items-center gap-2 px-1.5 pt-0.5 pb-2 text-sm font-semibold"><span className={cn('size-2 rounded-full', column.dot)} aria-hidden />{column.label}<span className="ml-auto text-xs font-normal text-muted-foreground">{items.length}</span></h2>
+              {items.length ? (
+                <ul className="space-y-2">{items.map((r) => <li key={r.id}><ReleaseCard release={r} wc={wc} to={`${base}/${r.id}`} /></li>)}</ul>
+              ) : <p className="rounded-lg border border-dashed border-border px-3 py-5 text-center text-xs text-muted-foreground">Nothing here</p>}
+            </section>
+          );
+        })}
+      </div>
+    </div>
+  );
+}
+
+function ReleaseCard({ release: r, wc, to }: { release: Release; wc: WhatChanged; to: string }) {
+  const entries = wc.snapshot?.entries.filter((e) => r.entryIds.includes(e.id)) ?? [];
+  const people = [...new Map(entries.map((e) => { const a = authorOf(e); return [a.name, a]; })).values()].slice(0, 4);
+  const stale = r.approvedRevision !== null && r.approvedRevision !== r.revision && r.state === 'draft';
+  const failed = wc.snapshot?.deliveries.filter((d) => d.releaseId === r.id && (d.state === 'failed' || d.state === 'needs_check')).length ?? 0;
+  return (
+    <Link to={to} className="group relative block rounded-lg border border-border bg-card p-3 shadow-raised transition hover:-translate-y-0.5 hover:border-ink-300">
+      <div className="flex items-center gap-1.5"><KindBadge kind={r.kind} />{r.version && <span className="rounded border border-border px-1.5 font-mono text-[11px] text-muted-foreground">{r.version}</span>}</div>
+      <p className="mt-2 text-sm font-semibold leading-snug">{r.title || 'Untitled release'}</p>
+      {r.summary && <p className="mt-1 line-clamp-2 text-xs text-muted-foreground">{r.summary}</p>}
+      <div className="mt-3 flex items-center justify-between gap-2">
+        <span className="flex -space-x-1.5">{people.map((a) => <AuthorMark key={a.name} author={a} size={18} className="ring-2 ring-card" />)}</span>
+        <span className="text-right text-xs text-muted-foreground">
+          {stale ? <span className="font-medium text-status-progress-fg">Edited after approval</span> : r.state === 'published' ? `Sent ${shortDate(r.publishedAt)}` : r.state === 'scheduled' ? `Sends ${shortDate(r.scheduledAt)}` : `Revision ${r.revision}`}
+          {failed > 0 && <span className="block font-medium text-status-blocked-fg">{failed} need{failed === 1 ? 's' : ''} a look</span>}
+        </span>
+      </div>
+      {r.state === 'approved' && <span aria-hidden className="absolute top-2.5 right-2.5 rotate-[-8deg] rounded border-2 border-double border-orange-500 px-1 text-[9px] font-extrabold tracking-widest text-orange-500 uppercase">Approved</span>}
+    </Link>
+  );
+}
+
+const DELIVERY: Record<Delivery['state'], { label: string; tone: 'done' | 'blocked' | 'progress' | 'neutral' }> = {
+  published: { label: 'Delivered', tone: 'done' },
+  failed: { label: 'Failed', tone: 'blocked' },
+  needs_check: { label: 'Needs checking', tone: 'progress' },
+  pending: { label: 'Waiting', tone: 'neutral' },
+  processing: { label: 'Sending', tone: 'neutral' },
+};
+
+function DeliveriesTab({ wc, base }: { wc: WhatChanged; base: string }) {
+  const { snapshot, status, run, busy } = wc;
+  const canPublish = status?.role === 'publisher';
+  const deliveries = [...(snapshot?.deliveries ?? [])].sort((a, b) => b.updatedAt - a.updatedAt);
+  if (!deliveries.length) return <Empty title="Nothing sent yet">Every send leaves a receipt here: where it went, which revision, and whether it landed.</Empty>;
+  const attempt = async (name: string, args: Record<string, unknown>, done: string) => {
+    try { await run(name, args); toast.success(done); } catch (e) { toast.error((e as Error).message); }
+  };
+  const groups = [
+    { label: 'Needs a look', Icon: AlertTriangle, items: deliveries.filter((d) => d.state === 'failed' || d.state === 'needs_check') },
+    { label: 'On the way', Icon: Loader2, items: deliveries.filter((d) => d.state === 'pending' || d.state === 'processing') },
+    { label: 'Delivered', Icon: CheckCircle2, items: deliveries.filter((d) => d.state === 'published') },
+  ];
+  return (
+    <div className="mx-auto w-full max-w-4xl space-y-6 px-4 py-5 sm:px-6">
+      {groups.filter((g) => g.items.length).map(({ label, Icon, items }) => (
+        <section key={label} aria-label={label}>
+          <h2 className="mb-2 flex items-center gap-2 text-sm font-semibold"><Icon className={cn('size-4', label === 'On the way' && 'animate-spin', label === 'Needs a look' && 'text-status-blocked-fg', label === 'Delivered' && 'text-status-done-fg')} aria-hidden />{label}<span className="text-xs font-normal text-muted-foreground">{items.length}</span></h2>
+          <ul className="overflow-hidden rounded-xl border border-border bg-card">
+            {items.map((d) => {
+              const release = snapshot?.releases.find((r) => r.id === d.releaseId);
+              const destination = snapshot?.destinations.find((t) => t.id === d.destinationId);
+              return (
+                <li key={d.id} className="flex flex-wrap items-center gap-3 border-b border-border/60 px-4 py-3 last:border-b-0">
+                  <DestinationLogo kind={destination?.kind ?? 'webhook'} size={32} />
+                  <div className="min-w-0 flex-1">
+                    <p className="text-sm font-semibold">{destination?.name ?? 'A removed destination'}</p>
+                    <p className="truncate text-xs text-muted-foreground">{release ? <Link to={`${base}/${release.id}`} className="hover:text-foreground">{release.title || 'Untitled release'}</Link> : 'A removed release'}, revision {d.revision} · {ago(d.updatedAt)}</p>
+                    {d.error && <p className="mt-1 text-xs text-status-blocked-fg">{d.error}</p>}
+                  </div>
+                  <Badge tone={DELIVERY[d.state].tone}>{DELIVERY[d.state].label}</Badge>
+                  {d.remoteUrl && <a href={d.remoteUrl} target="_blank" rel="noreferrer" className="text-muted-foreground hover:text-foreground" aria-label="Open the post"><ExternalLink className="size-4" /></a>}
+                  {d.state === 'failed' && canPublish && <Button size="xs" variant="outline" disabled={busy} onClick={() => void attempt('delivery.retry', { id: d.id }, 'Trying that one again.')}><RotateCcw /> Retry</Button>}
+                  {d.state === 'needs_check' && canPublish && (
+                    <>
+                      <Button size="xs" variant="outline" disabled={busy} onClick={() => void attempt('delivery.reconcile', { id: d.id, state: 'published' }, 'Marked as posted.')}>It was posted</Button>
+                      <Button size="xs" variant="ghost" disabled={busy} onClick={() => void attempt('delivery.reconcile', { id: d.id, state: 'failed' }, 'Marked as failed. You can retry it.')}>It never arrived</Button>
+                    </>
+                  )}
+                </li>
+              );
+            })}
+          </ul>
+        </section>
+      ))}
+      <p className="text-xs text-muted-foreground">A retry only touches the destination that failed. Check the provider before marking a timed-out send as posted, so nothing goes out twice.</p>
+    </div>
   );
 }

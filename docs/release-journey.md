@@ -1,10 +1,10 @@
 # From an issue to a reviewed release
 
-Choose one KRNL OS project and one what changed? product. Link that product from the project's **what changed?** page. The server needs `WHAT_CHANGED_ORIGINS`, `WHAT_CHANGED_ENCRYPTION_KEY` and `ATLAS_PUBLIC_URL`. An owner supplies a product-scoped what changed? credential. The credential stays encrypted on the server. Linking grants no broader product access than the current project membership allows.
+Choose one KRNL OS project and one what changed? product. Link that product from the project's **Releases** page (**Link a product**). The server needs `WHAT_CHANGED_ORIGINS`, `WHAT_CHANGED_ENCRYPTION_KEY` and `ATLAS_PUBLIC_URL`. An owner supplies a product-scoped what changed? credential. The credential stays encrypted on the server. Linking grants no broader product access than the current project membership allows.
 
 ## Capture one completed issue
 
-Complete the issue, open **Capture completed issues** and choose **Capture privately**. The server reads the issue again, checks its project and folder access, and records its saved title, description and source link through `entry.create`. An unfinished, foreign or hidden issue is refused. Other commands from the browser can't carry a KRNL OS issue source, so this is the only way one is recorded from KRNL OS. Capturing never creates a release or publishes anything. Capturing the same issue again returns the existing private entry.
+Complete the issue. It appears on the **Releases** log under **Finished, not in the log yet**; choose **Capture** (or **Capture all**). The server reads the issue again, checks its project and folder access, and records its saved title, description and source link through `entry.create`. An unfinished, foreign or hidden issue is refused. Other commands from the browser can't carry a KRNL OS issue source, so this is the only way one is recorded from KRNL OS. Capturing never creates a release or publishes anything. Capturing the same issue again returns the existing private entry.
 
 An external agent can use its existing KRNL OS MCP to read the selected issue, then use a separately issued what changed? token with `read` and `write` scopes. Start with `workspace.get` to confirm the configured product. Call the what changed? MCP `entry.create` for that product with only the issue that the user selected:
 
@@ -26,7 +26,7 @@ Use the stable `issue:<id>` reference for both transports. Read back `workspace.
 
 ## Prepare and review
 
-Use `release.create` with the private `entryIds` and separately written reader-facing `title` and `body`. Source descriptions and source links remain private unless an editor deliberately includes them in release copy. Read the saved release back through both the native project workspace and standalone what changed?. They are the same record IDs and revisions.
+Use `release.create` with the private `entryIds` and separately written reader-facing `title` and `body`. Source descriptions and source links remain private unless an editor deliberately includes them in release copy. In KRNL OS, choose changes in the log and **Draft a release**: the draft starts as a list of them to rewrite for readers. Read the saved release back through both the native **Releases** screens and standalone what changed?. They are the same record IDs and revisions.
 
 A publisher reviews the exact saved revision, calls `release.approve`, then queues that revision with `release.publish`. The default capture agent needs no `publish` scope. An edit clears approval and requires another review. A KRNL OS editor cannot approve even when the integration credential has publishing scope.
 

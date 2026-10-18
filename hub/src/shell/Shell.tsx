@@ -344,7 +344,7 @@ function ProjectItem({
     },
     {
       key: 'releases',
-      label: 'what changed?',
+      label: 'Releases',
       icon: ScrollText,
       tone: 'text-room-issues!',
       show: perms.issues !== 'none' && perms.docs !== 'none',
