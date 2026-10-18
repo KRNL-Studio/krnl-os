@@ -57,16 +57,33 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   const list = await rpc('query', 'issues:list', { projectId });
   const created = list.rows.find((row) => row.issue.title === title);
   assert.ok(created, 'created issue is missing from persistence');
-  const row = page.getByRole('group', { name: `${created.key}: ${title}`, exact: true });
-  await row.waitFor();
-  await row.getByRole('button', { name: 'Status: Todo. Change status' }).click();
-  await page.getByRole('menuitem', { name: /^In progress/ }).click();
-  await row.getByRole('button', { name: 'Status: In progress. Change status' }).waitFor();
-  await settle();
-  assert.equal((await rpc('query', 'issues:get', { issueId: created.issue._id })).issue.status, 'in_progress');
-  await page.reload();
-  await settle();
-  await row.getByRole('button', { name: 'Status: In progress. Change status' }).waitFor();
+  if (isPhone) {
+    const row = page.getByRole('link').filter({ hasText: title });
+    await row.click();
+    await settle();
+    await page.getByRole('button', { name: 'Issue properties', exact: true }).click();
+    const properties = page.getByRole('dialog', { name: 'Issue properties', exact: true });
+    await properties.getByRole('button', { name: 'Status: Todo. Change status' }).click();
+    await page.getByRole('menuitem', { name: /^In progress/ }).click();
+    await properties.getByRole('button', { name: 'Status: In progress. Change status' }).waitFor();
+    await settle();
+    assert.equal((await rpc('query', 'issues:get', { issueId: created.issue._id })).issue.status, 'in_progress');
+    await page.goto(url(state.routes.issues));
+    await page.reload();
+    await settle();
+    await row.getByRole('img', { name: 'In progress', exact: true }).waitFor();
+  } else {
+    const row = page.getByRole('group', { name: `${created.key}: ${title}`, exact: true });
+    await row.waitFor();
+    await row.getByRole('button', { name: 'Status: Todo. Change status' }).click();
+    await page.getByRole('menuitem', { name: /^In progress/ }).click();
+    await row.getByRole('button', { name: 'Status: In progress. Change status' }).waitFor();
+    await settle();
+    assert.equal((await rpc('query', 'issues:get', { issueId: created.issue._id })).issue.status, 'in_progress');
+    await page.reload();
+    await settle();
+    await row.getByRole('button', { name: 'Status: In progress. Change status' }).waitFor();
+  }
   await checkFit();
   await shot('dogfood-issue-saved');
 
