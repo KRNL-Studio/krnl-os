@@ -25,12 +25,13 @@ import { NewIssueDialog } from './NewIssue';
 import { FolderChip, FolderFilter } from '@/folders/FolderUI';
 import { DRAG_TYPE, dragProps, matchesFolder, useFolders, type FolderTree } from '@/folders/model';
 import { modalOpen, onControl, pageKey } from '@/lib/keys';
+import { WorkQueue } from './WorkQueue';
 
 type Row = NonNullable<FunctionReturnType<typeof api.issues.list>>['rows'][number];
 type Columns = NonNullable<FunctionReturnType<typeof api.issues.list>>['columns'];
 /** Closed issues fetched per column at first, and added each time the reader asks for more. */
 const CLOSED_PAGE = 200;
-type View = 'list' | 'board';
+type View = 'list' | 'board' | 'queue';
 
 const VIEW_KEY = 'atlas.issues.view';
 function savedView(): View {
@@ -82,7 +83,7 @@ export function IssuesPage() {
       const control = onControl(e.target);
       const key = e.key.length === 1 && !e.shiftKey ? e.key.toLowerCase() : e.key;
       if (key === 'c' && data?.canEdit) { e.preventDefault(); setCreating('todo'); }
-      else if (e.key === '/') { e.preventDefault(); search.current?.focus(); }
+      else if (e.key === '/' && view !== 'queue') { e.preventDefault(); search.current?.focus(); }
       else if (view === 'list' && (key === 'j' || (e.key === 'ArrowDown' && !control))) { e.preventDefault(); setCursor((c) => Math.min(shown.length - 1, c + 1)); }
       else if (view === 'list' && (key === 'k' || (e.key === 'ArrowUp' && !control))) { e.preventDefault(); setCursor((c) => Math.max(0, c - 1)); }
       else if (view === 'list' && e.key === 'Enter' && !control && shown[cursor]) { e.preventDefault(); navigate(`${base}/${shown[cursor].issue._id}`); }
@@ -104,6 +105,7 @@ export function IssuesPage() {
         )}
       </PageHeader>
       <div className="issue-filters flex flex-wrap items-center gap-2 border-b border-border/70 px-4 py-2">
+        {view !== 'queue' && <>
         <div className="relative">
           <Search className="pointer-events-none absolute top-1/2 left-2 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden />
           <Input ref={search} value={q} onChange={(e) => setQ(e.target.value)} placeholder={mobile ? 'Filter…' : 'Filter issues…'} aria-label="Filter issues" className="h-8 w-56 pl-8" onKeyDown={(e) => e.key === 'Escape' && (setQ(''), e.currentTarget.blur())} />
@@ -123,7 +125,8 @@ export function IssuesPage() {
         <FolderFilter tree={tree} value={folder} onChange={setFolder} />
         <span className="text-base text-muted-foreground">{open} open</span>
         {data?.truncated && <span className="text-xs text-muted-foreground">Open columns show their first 1,000 issues.</span>}
-        {mobile && <NativeSelect className="phone-issue-view" aria-label="Issue view" value={view} onChange={(v) => setView(v as View)} options={[{ value: 'list', label: 'List' }, { value: 'board', label: 'Board' }]} />}
+        </>}
+        {mobile && <NativeSelect className="phone-issue-view" aria-label="Issue view" value={view} onChange={(v) => setView(v as View)} options={[{ value: 'list', label: 'List' }, { value: 'board', label: 'Board' }, { value: 'queue', label: 'Work queue' }]} />}
         <div data-mobile-hide className="ml-auto flex rounded-lg bg-muted p-0.5" role="group" aria-label="View">
           <Button variant="ghost" size="xs" className={cn(view === 'list' && 'bg-background text-foreground shadow-raised hover:bg-background dark:bg-white/10')} aria-pressed={view === 'list'} onClick={() => setView('list')}>
             <List /> List
@@ -131,6 +134,7 @@ export function IssuesPage() {
           <Button variant="ghost" size="xs" className={cn(view === 'board' && 'bg-background text-foreground shadow-raised hover:bg-background dark:bg-white/10')} aria-pressed={view === 'board'} onClick={() => setView('board')}>
             <Columns3 /> Board
           </Button>
+          <Button variant="ghost" size="xs" className={cn(view === 'queue' && 'bg-background text-foreground shadow-raised hover:bg-background dark:bg-white/10')} aria-pressed={view === 'queue'} onClick={() => setView('queue')}>Work queue</Button>
         </div>
       </div>
 
@@ -138,6 +142,8 @@ export function IssuesPage() {
         <p className="p-6 text-base text-muted-foreground">Loading…</p>
       ) : data === null ? (
         <Empty title="You cannot see issues here" />
+      ) : view === 'queue' ? (
+        <WorkQueue projectId={projectId as Id<'projects'>} issues={data.rows} canEdit={data.canEdit} base={base} />
       ) : !data.rows.length ? (
         <Empty
           title="No issues yet"

@@ -18,6 +18,7 @@ import { keyFor, newSecret, sha256 } from './keys';
 import { limiter } from './agentLimits';
 import { assertCanWrite, postMessage, removeMessage } from './messages';
 import { commentOn, createIssue, updateIssue } from './issues';
+import { claimWork, listWork, submitWork } from './workQueue';
 import { createDoc } from './docs';
 import { keyOwner, searchHistory, searchLabels, sessionWindow } from './history';
 import { createBoard } from './boards';
@@ -29,6 +30,7 @@ import { mentionIds, plain } from './lib/mentions';
 import { notify } from './lib/notify';
 import { pickColor, projectKey } from './lib/colors';
 import { takeVisible } from './lib/scan';
+import { openQueueJob } from './lib/workQueueState';
 import { linksOf } from './github';
 import { closestProject, freeKey, projectNamed, workspaceProjects } from './lib/projectKeys';
 
@@ -1107,15 +1109,18 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   async issue_update(ctx, me, a) {
     const i = await issueFor(ctx, me, need(a, 'id'));
     if (a.claim === true) {
-      const holder = i.assigneeId ? await ctx.db.get('members', i.assigneeId) : null;
-      if (holder && holder._id !== me._id && holder.kind === 'agent' && i.status === 'in_progress') {
-        fail('conflict', `${holder.name} already holds this issue`);
+      if (openQueueJob(i)) await claimWork(ctx, me, i._id);
+      else {
+        const holder = i.assigneeId ? await ctx.db.get('members', i.assigneeId) : null;
+        if (holder && holder._id !== me._id && holder.kind === 'agent' && i.status === 'in_progress') {
+          fail('conflict', `${holder.name} already holds this issue`);
+        }
+        // A person's issue is theirs until they hand it over, or the agent says plainly that it takes it.
+        if (holder && holder._id !== me._id && holder.kind === 'human' && !holder.removed && a.take_over !== true) {
+          fail('conflict', `This issue is assigned to ${holder.name}. Ask them first, or pass take_over: true to take it from them.`);
+        }
+        await updateIssue(ctx, me, i._id, { assigneeId: me._id, status: 'in_progress' });
       }
-      // A person's issue is theirs until they hand it over, or the agent says plainly that it takes it.
-      if (holder && holder._id !== me._id && holder.kind === 'human' && !holder.removed && a.take_over !== true) {
-        fail('conflict', `This issue is assigned to ${holder.name}. Ask them first, or pass take_over: true to take it from them.`);
-      }
-      await updateIssue(ctx, me, i._id, { assigneeId: me._id, status: 'in_progress' });
       await setStatus(ctx, me, { doing: `working on ${(await issueOut(ctx, i, access(ctx, me))).key}` });
     }
     const statusIn = str(a, 'status', 20);
@@ -1133,6 +1138,17 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const comment = str(a, 'comment');
     if (comment) await commentOn(ctx, me, i._id, await linkMentions(ctx, me, comment));
     return issueOut(ctx, (await ctx.db.get('issues', i._id))!, access(ctx, me));
+  },
+
+  async work_queue(ctx, me, a) {
+    const project = (await projectFor(ctx, me, need(a, 'project')))!;
+    return listWork(ctx, me, project._id);
+  },
+  async work_result(ctx, me, a) {
+    const issue = await issueFor(ctx, me, need(a, 'id'));
+    if (typeof a.revision !== 'number' || !Number.isInteger(a.revision)) fail('bad_request', 'revision must be the current job revision');
+    const runId = a[VERIFIED_RUN] as Id<'runs'> | undefined;
+    return submitWork(ctx, me, { issueId: issue._id, revision: a.revision, summary: need(a, 'summary', 4001), pullRequest: need(a, 'pull_request', 2001), evidenceUrl: need(a, 'evidence_url', 2001), runId });
   },
 
   async issue_comment(ctx, me, a) {
@@ -1725,7 +1741,7 @@ export async function feedMessages(ctx: QueryCtx, me: Doc<'members'>, a: { proje
   return (await ACTIONS.messages(ctx as unknown as Ctx, me, { project: a.project, since: String(a.since), limit: a.limit, max_text: a.maxText })) as Awaited<ReturnType<typeof messageOut>>[];
 }
 
-export const READ_ACTIONS = new Set(['messages', 'thread', 'issues', 'issue', 'projects', 'members', 'docs', 'doc_read', 'history_search', 'history_session', 'runs', 'boards', 'board_read', 'folders', 'knowledge_search', 'knowledge_fetch', 'docs_page', 'doc_details', 'doc_revisions', 'file_read', 'db_list', 'db_templates', 'db_forms', 'db_schema', 'db_query', 'db_row_page']);
+export const READ_ACTIONS = new Set(['work_queue', 'messages', 'thread', 'issues', 'issue', 'projects', 'members', 'docs', 'doc_read', 'history_search', 'history_session', 'runs', 'boards', 'board_read', 'folders', 'knowledge_search', 'knowledge_fetch', 'docs_page', 'doc_details', 'doc_revisions', 'file_read', 'db_list', 'db_templates', 'db_forms', 'db_schema', 'db_query', 'db_row_page']);
 
 // Remote OAuth calls carry the current human's grants. They never create a device/agent,
 // access private history, drive a runner, or obtain human review authority from MCP.

@@ -363,6 +363,31 @@ export default defineSchema({
     priority: v.number(), // 0 none, 1 urgent, 2 high, 3 medium, 4 low
     assigneeId: v.optional(v.id('members')),
     creatorId: v.id('members'),
+    workQueue: v.optional(
+      v.object({
+        dependsOn: v.array(v.id('issues')),
+        reviewerId: v.id('members'),
+        budgetMinutes: v.number(),
+        maxAttempts: v.number(),
+        attempts: v.number(),
+        revision: v.number(),
+        state: v.union(
+          v.literal('queued'),
+          v.literal('working'),
+          v.literal('in_review'),
+          v.literal('accepted'),
+          v.literal('canceled'),
+        ),
+        claimedBy: v.optional(v.id('members')),
+        expiresAt: v.optional(v.number()),
+        summary: v.optional(v.string()),
+        pullRequest: v.optional(v.string()),
+        evidenceUrl: v.optional(v.string()),
+        runId: v.optional(v.id('runs')),
+        reviewedAt: v.optional(v.number()),
+        reviewNote: v.optional(v.string()),
+      }),
+    ),
     dueDate: v.optional(v.string()), // YYYY-MM-DD
     labels: v.array(v.string()),
     rank: v.number(), // order within a status column
@@ -374,6 +399,7 @@ export default defineSchema({
     .index('by_workspaceId_and_assigneeId', ['workspaceId', 'assigneeId'])
     .index('by_projectId_and_assigneeId', ['projectId', 'assigneeId'])
     .index('by_projectId_and_number', ['projectId', 'number'])
+    .index('by_projectId_and_queueState', ['projectId', 'workQueue.state'])
     .index('by_folderId', ['folderId'])
     .searchIndex('search_title', { searchField: 'title', filterFields: ['workspaceId'] }),
 

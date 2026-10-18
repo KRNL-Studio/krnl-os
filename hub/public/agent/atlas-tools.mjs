@@ -1,5 +1,5 @@
 // Shared MCP tool catalog used by local and remote transports.
-const READ_ACTIONS = new Set(['messages','thread','issues','issue','projects','members','docs','doc_read','history_search','history_session','runs','boards','board_read','folders','knowledge_search','knowledge_fetch','docs_page','doc_details','doc_revisions','knowledge_export','file_read','db_list','db_templates','db_forms','db_schema','db_query','db_row_page']);
+const READ_ACTIONS = new Set(['work_queue','messages','thread','issues','issue','projects','members','docs','doc_read','history_search','history_session','runs','boards','board_read','folders','knowledge_search','knowledge_fetch','docs_page','doc_details','doc_revisions','knowledge_export','file_read','db_list','db_templates','db_forms','db_schema','db_query','db_row_page']);
 
 export function createTools(DEFAULT_AGENT = "atlas-client") {
 const agentProp = {
@@ -91,6 +91,10 @@ const tools = [
     comment: { type: 'string' },
   }, ['id']),
   T('atlas_issue_comment', 'Comment on an issue.', { id: { type: 'string' }, text: { type: 'string' } }, ['id', 'text']),
+  T('atlas_work_queue', 'Read a project work queue with dependencies, budgets, attempts, owners and independent review state. Claim a ready job with atlas_issue_update {id,claim:true}; configured ownership and dependencies are enforced. Read the new revision after claiming. This does not start a runner.', { project: { type: 'string' } }, ['project']),
+  T('atlas_work_result', 'Submit your claimed queue job for human review within its time budget. Requires a PR and evidence link. Only its worker may submit. Read revision from atlas_work_queue after claiming. Review and recovery are human-only in KRNL OS. A run token attaches its verified run automatically.', {
+    id: { type: 'string' }, revision: { type: 'integer' }, summary: { type: 'string' }, pull_request: { type: 'string' }, evidence_url: { type: 'string' },
+  }, ['id', 'revision', 'summary', 'pull_request', 'evidence_url']),
   T('atlas_projects', 'Every project you can see, with the GitHub repositories connected to it (where its code is).', { include_archived: { type: 'boolean' } }),
   T('atlas_project_add', 'Create a project.', { name: { type: 'string' } }, ['name']),
   T('atlas_members', 'Who is in the workspace: people and agents.'),
