@@ -60,7 +60,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   const row = page.getByRole('group', { name: `${created.key}: ${title}`, exact: true });
   await row.waitFor();
   await row.getByRole('button', { name: 'Status: Todo. Change status' }).click();
-  await page.getByRole('menuitem', { name: 'In progress', exact: true }).click();
+  await page.getByRole('menuitem', { name: /^In progress/ }).click();
   await row.getByRole('button', { name: 'Status: In progress. Change status' }).waitFor();
   await settle();
   assert.equal((await rpc('query', 'issues:get', { issueId: created.issue._id })).issue.status, 'in_progress');
