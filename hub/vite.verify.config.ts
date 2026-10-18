@@ -13,5 +13,6 @@ export default defineConfig((env) => {
   const signIn: Alias = { find: /^@\/auth$/, replacement: path.resolve(import.meta.dirname, 'verify', 'authkit.tsx') };
   // Worktrees often link node_modules to the main checkout's: its fonts must still be served.
   const allow = [import.meta.dirname, fs.realpathSync(path.join(import.meta.dirname, 'node_modules'))];
-  return { ...b, resolve: { ...b.resolve, alias: [signIn, ...((b.resolve?.alias ?? []) as Alias[])] }, server: { ...b.server, fs: { allow } } };
+  // Vite also loads client env files after this callback. Keep the browser on this local API.
+  return { ...b, envDir: false, resolve: { ...b.resolve, alias: [signIn, ...((b.resolve?.alias ?? []) as Alias[])] }, server: { ...b.server, fs: { allow } } };
 });

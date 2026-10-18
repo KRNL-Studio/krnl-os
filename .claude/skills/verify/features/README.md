@@ -14,6 +14,10 @@ taken from the running app; when one stops matching, fix the file.
 | Inbox | [inbox.md](inbox.md) | `inbox` | Renders (empty state) |
 | Agents and runs | [agents.md](agents.md) | `agents` | Renders (empty state) |
 
+`atlas-verify.mjs dogfood [--phone]` runs the checked-in issue, named agent/run, chat and
+disconnected changelog journey on a fresh schema, with API read-backs and cleanup. The script
+is in `../journeys/dogfood.mjs`.
+
 Seed data from `up` (ids and routes are in `info`):
 
 - Workspace "Verify", project "Launch" with issue key prefix `LAU`.

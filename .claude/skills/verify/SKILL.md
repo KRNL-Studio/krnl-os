@@ -30,6 +30,36 @@ accepted, and the server never sees `hub/.env.local`, `R2_*`, `WORKOS_*` or `SUP
 Sign-in is a stand-in (`hub/verify/authkit.tsx`) that sends the token `dev`, which the server
 accepts only with `ATLAS_DEV_AS` set and never on Vercel. The user is "Verify Owner".
 
+## Repeatable dogfood journey
+
+`node .claude/skills/verify/atlas-verify.mjs dogfood` starts a fresh seeded instance, runs
+`journeys/dogfood.mjs`, then stops its server and drops its schema even if the journey fails.
+If the drop itself fails, the command fails and keeps its state for a later `down` retry.
+Run again with `--phone` for 390px. It refuses a running instance or a design preview.
+Use `ATLAS_VERIFY_OUT` for evidence on a large data disk. Run browser work under the workstation's
+build lock where required. If Vite reports `EMFILE` on this host, set `CHOKIDAR_USEPOLLING=true`
+and `CHOKIDAR_INTERVAL=1000` for this command rather than changing system limits.
+
+The journey checks modal and input-method shortcut safety; creates and triages an issue; creates
+a named agent; queues a run, claims it exactly once and records a synthetic completion; sends
+chat; and checks the disconnected GitHub changelog. Every saved action has an API read-back or
+reload check. Its disposable local device key stays in memory and is revoked in `finally`.
+Console and page errors fail this journey. The server inherits only an allowlist of runtime
+settings, so new service credentials such as GitHub or what changed? keys cannot leak into it.
+Both verification and design-preview configs disable Vite's env-file loading, which would
+otherwise load client `VITE_*` values after the config callback and could redirect the API.
+The runner calls the real local API but never launches a CLI, model or child task. GitHub and
+what changed? publication are not exercised; use the release journey for those integrations.
+
+The release journey may opt into its generated HTTPS fixture with both
+`ATLAS_VERIFY_WHAT_CHANGED_ORIGIN=https://127.0.0.1:PORT` (3050..65535) and
+`ATLAS_VERIFY_WHAT_CHANGED_CA=/absolute/path/synthetic-cert.pem`. The trust file must contain
+exactly one current self-signed certificate whose SANs include IP 127.0.0.1 and optionally DNS
+localhost, with no other names. The real local API gets this origin, the explicit trust path and
+a derived synthetic 32-byte encryption key. Ordinary `WHAT_CHANGED_*`, `NODE_EXTRA_CA_CERTS` and
+TLS bypass settings remain stripped. Preview ignores these fixture knobs. Never use service
+credentials or a production CA bundle; the release driver creates and cleans up this fixture.
+
 ## Doctor
 
 `node .claude/skills/verify/atlas-verify.mjs doctor` before driving, and again whenever
@@ -88,6 +118,9 @@ what it shows. Attach the ones that prove the change to the PR or report.
 started and drops the schema. Evidence stays. `down --keep-data` leaves the schema and its data
 in Postgres for a look afterwards. Always `down` before you finish, and before removing a
 worktree.
+
+A failed schema-drop subprocess reports `schemaDropped: false`, exits unsuccessfully and keeps
+`state.json` so `down` can retry. It never reports successful cleanup or forgets the schema on failure.
 
 ## When the app changes
 

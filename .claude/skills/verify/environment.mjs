@@ -1,0 +1,58 @@
+import { createHash, X509Certificate } from 'node:crypto';
+import { readFileSync, statSync } from 'node:fs';
+import path from 'node:path';
+
+/** Opt-in trust for the release journey's disposable HTTPS fixture, never a live service. */
+function whatChangedFixture(parent) {
+  const origin = parent.ATLAS_VERIFY_WHAT_CHANGED_ORIGIN;
+  const ca = parent.ATLAS_VERIFY_WHAT_CHANGED_CA;
+  if (origin === undefined && ca === undefined) return {};
+  if (!origin || !ca) throw new Error('verification fixture needs both origin and CA');
+  let url;
+  try { url = new URL(origin); } catch { throw new Error('verification fixture requires a canonical loopback HTTPS origin'); }
+  if (url.protocol !== 'https:' || url.hostname !== '127.0.0.1' || origin !== url.origin ||
+      !/^\d+$/.test(url.port) || Number(url.port) < 3050 || Number(url.port) > 65535) {
+    throw new Error('verification fixture requires a canonical loopback HTTPS origin on port 3050..65535');
+  }
+  if (!path.isAbsolute(ca)) throw new Error('verification fixture CA must be an absolute certificate path');
+  try {
+    const file = statSync(ca);
+    if (!file.isFile() || file.size > 16_384) throw new Error();
+    const pem = readFileSync(ca, 'utf8');
+    // Node trusts every certificate in this file: permit exactly one, with no private key or bundle.
+    if (!/^\s*-----BEGIN CERTIFICATE-----\r?\n[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----\s*$/.test(pem)) throw new Error();
+    const cert = new X509Certificate(pem);
+    const names = cert.subjectAltName?.split(',').map((name) => name.trim()) ?? [];
+    if (cert.subject !== cert.issuer || !cert.verify(cert.publicKey) || !cert.checkIP('127.0.0.1') ||
+        names.some((name) => !['IP Address:127.0.0.1', 'DNS:localhost'].includes(name)) ||
+        Date.now() < Date.parse(cert.validFrom) || Date.now() > Date.parse(cert.validTo)) throw new Error();
+  } catch {
+    throw new Error('verification fixture CA must contain one current self-signed loopback-only certificate');
+  }
+  return {
+    WHAT_CHANGED_ORIGINS: origin,
+    WHAT_CHANGED_ENCRYPTION_KEY: createHash('sha256').update(`atlas-verify synthetic what-changed fixture\n${origin}`).digest('base64'),
+    NODE_EXTRA_CA_CERTS: ca,
+  };
+}
+
+/** Verification must not inherit credentials or service configuration from the caller. */
+export function serverEnvironment(parent, { database, schema, user, port, key }) {
+  const env = Object.fromEntries(Object.entries(parent).filter(([name]) =>
+    /^(PATH|HOME|USER|LOGNAME|SHELL|TMPDIR|TMP|TEMP|LANG|LANGUAGE|TZ|SYSTEMROOT|WINDIR|CHOKIDAR_USEPOLLING|CHOKIDAR_INTERVAL|VITE_CONFIG_NATIVE_IGNORE_WARNING)$/.test(name) || name.startsWith('LC_'),
+  ));
+  if (!schema) return env;
+  const host = new URL(database).hostname;
+  if (!['127.0.0.1', 'localhost', '[::1]'].includes(host)) throw new Error('verification requires a loopback database');
+  return {
+    ...env,
+    ATLAS_DATABASE_URL: database,
+    ATLAS_SCHEMA: schema,
+    ATLAS_TOPIC_SECRET: `verify-${key}`,
+    ATLAS_REALTIME: 'off',
+    ATLAS_DEV_AS: user,
+    ATLAS_PUBLIC_URL: `http://127.0.0.1:${port}`,
+    WORKOS_CLIENT_ID: 'client_verify',
+    ...whatChangedFixture(parent),
+  };
+}
