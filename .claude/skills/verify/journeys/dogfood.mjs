@@ -141,11 +141,22 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   const message = `Dogfood ${stamp}: ${created.key} verified through UI and persistence.`;
   const box = page.getByRole('textbox', { name: 'Message #launch' });
   await box.fill(message);
+  // UI text is optimistic. Wait for the actual send response before checking persistence.
+  const delivered = page.waitForResponse((response) => response.url() === url('/api/rpc') && response.request().method() === 'POST' &&
+    response.request().postDataJSON().calls?.some((call) => call.path === 'messages:deliver'));
   await box.press('Enter');
   await page.getByText(message, { exact: true }).first().waitFor();
+  const response = await delivered;
+  const calls = response.request().postDataJSON().calls;
+  const saved = (await response.json()).results[calls.findIndex((call) => call.path === 'messages:deliver')];
+  assert.equal(saved.status, 'success', `chat send failed: ${saved.errorMessage}`);
+  assert.ok(saved.value.id, 'chat send returned no saved message ID');
+  await page.reload();
   await settle();
+  await page.getByText(message, { exact: true }).first().waitFor();
   const feed = await rpc('query', 'messages:list', { channelId: state.ids.channelId, paginationOpts: { numItems: 30, cursor: null } });
-  assert.ok(feed.page.some((item) => item.message.body === message), 'chat result was not persisted');
+  assert.ok(feed.page.some((item) => item.message._id === saved.value.id && item.message.body === message),
+    `chat result was not persisted: ${JSON.stringify({ savedId: saved.value.id, expected: message, rows: feed.page.map((item) => ({ id: item.message._id, body: item.message.body })) })}`);
 
   await page.goto(url(`${state.routes.project}/changelog`));
   await settle();
