@@ -8,6 +8,7 @@ import type { Doc, Id } from './_generated/dataModel';
 import { access, atLeast, fail, memberOf, REVOKED_CONNECTION } from './lib/access';
 import { readAgentMember } from './agentApi';
 import { agentGrantLive, principalFor } from './mcpOAuth';
+import { claimsOf } from './lib/media';
 
 type Ctx = MutationCtx | QueryCtx;
 // grant: an agent's OAuth connection, when it came from one. Its key alone is not enough once the connection is revoked.
@@ -41,10 +42,17 @@ export async function uploadTarget(ctx: Ctx, docId: Id<'docs'>, credential?: Fil
 }
 
 async function attachmentFor(ctx: Ctx, storageId: Id<'_storage'>, member?: Doc<'members'>, credential?: FileCredential) {
-  const docs = await ctx.db.query('docMedia').withIndex('by_storageId', q => q.eq('storageId', storageId)).take(2);
-  const boards = await ctx.db.query('boardMedia').withIndex('by_storageId', q => q.eq('storageId', storageId)).take(2);
+  const { docMedia: docs, boardMedia: boards, issueMedia: issues, count } = await claimsOf(ctx, storageId);
   // Ambiguous historical claims fail closed rather than widening a private file's audience.
-  if (docs.length + boards.length !== 1) return null;
+  if (count !== 1) return null;
+  if (issues.length) {
+    const a = issues[0]; const issue = await ctx.db.get('issues', a.issueId);
+    if (!issue || issue.workspaceId !== a.workspaceId) return null;
+    const me = member ?? await fileMember(ctx, issue.workspaceId, credential);
+    if (me.removed || me.workspaceId !== issue.workspaceId) return null;
+    if (!(await access(ctx, me).can(issue, 'issues', 'view'))) return null;
+    return { name: a.name, workspaceId: issue.workspaceId };
+  }
   if (docs.length) {
     const a = docs[0]; const doc = await ctx.db.get('docs', a.docId);
     if (!doc || doc.workspaceId !== a.workspaceId) return null;
@@ -92,9 +100,8 @@ export async function attachFile(ctx: MutationCtx, me: Doc<'members'>, a: { docI
   if (!atLeast((await ac.at(await ac.docPlace(doc))).docs, 'edit')) fail('forbidden', 'No edit access to that document');
   const meta = await ctx.db.system.get('_storage', a.storageId);
   if (!meta || meta.size > 100 * 1024 * 1024 || Date.now() - meta._creationTime > 60 * 60_000) fail('bad_request', 'No valid recent upload');
-  const claims = await ctx.db.query('docMedia').withIndex('by_storageId', q => q.eq('storageId', a.storageId)).take(2);
-  const boardClaim = await ctx.db.query('boardMedia').withIndex('by_storageId', q => q.eq('storageId', a.storageId)).first();
-  if (boardClaim || claims.length > 1 || (claims[0] && claims[0].docId !== doc._id)) fail('forbidden', 'This file belongs to another attachment');
+  const { docMedia: claims, count } = await claimsOf(ctx, a.storageId);
+  if (count !== claims.length || claims.length > 1 || (claims[0] && claims[0].docId !== doc._id)) fail('forbidden', 'This file belongs to another attachment');
   if (claims[0]) return await readFileFor(ctx, me, { storageId: a.storageId });
   const existing = await ctx.db.query('docMedia').withIndex('by_docId', q => q.eq('docId', doc._id)).take(500);
   if (existing.length >= 500) fail('bad_request', 'Document has too many attachments');
@@ -124,9 +131,9 @@ export const authorize = internalQuery({
 export const read = query({
   args: { storageId: v.id('_storage') }, returns: v.union(v.null(), metadataV),
   handler: async (ctx, a) => {
-    const attachment = await ctx.db.query('docMedia').withIndex('by_storageId', q => q.eq('storageId', a.storageId)).first();
-    const boardAttachment = !attachment && await ctx.db.query('boardMedia').withIndex('by_storageId', q => q.eq('storageId', a.storageId)).first();
-    const workspaceId = attachment?.workspaceId ?? (boardAttachment && (await ctx.db.get('boards', boardAttachment.boardId))?.workspaceId);
+    const claims = await claimsOf(ctx, a.storageId);
+    const board = claims.boardMedia[0] && await ctx.db.get('boards', claims.boardMedia[0].boardId);
+    const workspaceId = claims.docMedia[0]?.workspaceId ?? claims.issueMedia[0]?.workspaceId ?? board?.workspaceId;
     if (!workspaceId) return null;
     const me = await memberOf(ctx, workspaceId);
     if (!me) return null;

@@ -26,6 +26,7 @@ import { useRunAvailability } from '@/agents/useRunAvailability';
 import { atLeast } from '@/shell/workspace';
 import { FolderPicker } from '@/folders/FolderUI';
 import { useFileItem, useFolders } from '@/folders/model';
+import { IssuePins } from '@/devmode/IssuePins';
 import { DescriptionHistory } from './DescriptionHistory';
 import { LABEL_MAX, LABELS_MAX } from './meta';
 import { composing, modalOpen, pageKey } from '@/lib/keys';
@@ -241,6 +242,8 @@ function IssueDetailView() {
                 </button>
               ) : null}
             </div>
+
+            <IssuePins issueId={issue._id} />
 
             <section className="mt-10" aria-label="Activity">
               <h2 className="mb-3 text-base font-semibold">Activity</h2>

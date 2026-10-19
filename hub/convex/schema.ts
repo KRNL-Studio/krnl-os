@@ -67,6 +67,35 @@ export const runSettings = v.object({
   agentDailyLimit: v.optional(v.number()),
 });
 
+/* A pin's element, every stable signal at once, so it can be found again after the page changes
+   (src/devmode/embed/target.ts, `describe` and `locate`). */
+export const pinTarget = v.object({
+  tag: v.string(),
+  testId: v.optional(v.string()),
+  domId: v.optional(v.string()),
+  role: v.optional(v.string()), // the accessible role and name
+  name: v.optional(v.string()),
+  text: v.optional(v.string()),
+  css: v.array(v.string()), // most specific last
+  rect: v.object({ x: v.number(), y: v.number(), w: v.number(), h: v.number() }), // page coordinates
+  point: v.object({ x: v.number(), y: v.number() }), // where inside the element, 0 to 1
+});
+
+export const pinPage = v.object({
+  title: v.string(),
+  viewport: v.object({ w: v.number(), h: v.number(), dpr: v.number() }),
+  scrollY: v.number(),
+  theme: v.optional(v.union(v.literal('light'), v.literal('dark'))),
+  userAgent: v.string(),
+});
+
+// What led up to the pin: recent console errors, failed or slow requests, and clicks and page changes.
+export const pinEvidence = v.object({
+  console: v.array(v.object({ level: v.string(), text: v.string(), at: v.number() })),
+  network: v.array(v.object({ method: v.string(), url: v.string(), status: v.number(), ms: v.number(), at: v.number() })),
+  steps: v.array(v.object({ kind: v.string(), label: v.string(), at: v.number() })),
+});
+
 export default defineSchema({
   databaseRelationEdges: defineTable({
     sourceId: v.id('databaseRows'),
@@ -420,6 +449,65 @@ export default defineSchema({
     kind: v.union(v.literal('comment'), v.literal('change')),
     body: v.string(),
   }).index('by_issueId', ['issueId']),
+
+  /* Dev mode (docs/devmode.md). A site is an app, website or tool a project builds. Its origins are
+     the only pages that may embed the dev mode frame, and pins on it become issues in its folder. */
+  sites: defineTable({
+    workspaceId: v.id('workspaces'),
+    projectId: v.id('projects'),
+    name: v.string(),
+    origins: v.array(v.string()), // exact origins, no wildcards: "https://app.example.com", "http://localhost:3000"
+    folderId: v.optional(v.id('folders')), // where pins are filed; its access decides who sees them
+    assigneeId: v.optional(v.id('members')), // who new pins go to, often an agent
+    createdBy: v.id('members'),
+    archived: v.optional(v.boolean()),
+  }).index('by_projectId', ['projectId']),
+
+  // A browser that may pin on one site as one member: the dev mode frame holds the token itself.
+  siteConnections: defineTable({
+    workspaceId: v.id('workspaces'),
+    siteId: v.id('sites'),
+    memberId: v.id('members'),
+    origin: v.string(), // the page it was approved on; calls from any other origin are refused
+    tokenHash: v.string(),
+    expiresAt: v.number(),
+    lastUsedAt: v.optional(v.number()),
+    revokedAt: v.optional(v.number()),
+  })
+    .index('by_tokenHash', ['tokenHash'])
+    .index('by_siteId_and_memberId', ['siteId', 'memberId']),
+
+  // Where on a site someone pointed. The issue says what is wrong; the pin says where.
+  pins: defineTable({
+    workspaceId: v.id('workspaces'),
+    projectId: v.id('projects'),
+    siteId: v.id('sites'),
+    issueId: v.id('issues'),
+    createdBy: v.id('members'),
+    origin: v.string(),
+    route: v.string(), // the path: "pins on this page" is one index lookup
+    url: v.string(), // with the values of secret-looking query keys removed
+    target: pinTarget,
+    page: pinPage,
+    build: v.optional(v.string()), // the commit or version the page says it was built from
+    evidence: pinEvidence,
+  })
+    .index('by_siteId_and_route', ['siteId', 'route'])
+    .index('by_issueId', ['issueId']),
+
+  // Files on an issue, such as a pin's screenshots. Readable by whoever can see the issue.
+  issueMedia: defineTable({
+    workspaceId: v.id('workspaces'),
+    issueId: v.id('issues'),
+    storageId: v.id('_storage'),
+    createdBy: v.id('members'),
+    name: v.string(),
+    contentType: v.string(),
+    size: v.number(),
+    role: v.union(v.literal('page'), v.literal('element')),
+  })
+    .index('by_issueId', ['issueId'])
+    .index('by_storageId', ['storageId']),
 
   /* GitHub (docs/github.md). An installation of the Atlas GitHub App belongs to one workspace;
      each project picks repositories it can see. Nothing here is a GitHub token: those are

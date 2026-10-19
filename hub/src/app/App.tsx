@@ -10,6 +10,7 @@ import { PanelBoundary } from '@/shell/PanelBoundary';
 import { hasSession, markSession } from '@/lib/session';
 import { takePendingCode } from '@/lib/pending';
 import { takePendingMcpRequest } from '@/agents/mcpRequest';
+import { takePendingDevmode } from '@/devmode/connectRequest';
 import { Landing } from '@/pages/Landing';
 import { useVisualViewport } from '@/hooks/use-visual-viewport';
 import { useInputModality } from '@/hooks/use-input-modality';
@@ -34,6 +35,8 @@ const DocPage = lazy(() => import('@/docs/DocPage').then((m) => ({ default: m.Do
 const ConnectMcp = lazy(() => import('@/agents/ConnectMcp').then((m) => ({ default: m.ConnectMcp })));
 const McpConnectionsPage = lazy(() => import('@/agents/ConnectMcp').then((m) => ({ default: m.McpConnectionsPage })));
 const McpSignIn = lazy(() => import('@/agents/ConnectMcp').then((m) => ({ default: m.McpSignIn })));
+const ConnectDevmode = lazy(() => import('@/devmode/ConnectDevmode').then((m) => ({ default: m.ConnectDevmode })));
+const DevmodeSignIn = lazy(() => import('@/devmode/ConnectDevmode').then((m) => ({ default: m.DevmodeSignIn })));
 
 /** Start the shell and the page this URL opens while the user row is ensured. */
 function warmRoutes() {
@@ -59,6 +62,14 @@ function SignedOut() {
         element={
           <Suspense fallback={<Loading />}>
             <McpSignIn />
+          </Suspense>
+        }
+      />
+      <Route
+        path="/connect/devmode"
+        element={
+          <Suspense fallback={<Loading />}>
+            <DevmodeSignIn />
           </Suspense>
         }
       />
@@ -113,6 +124,7 @@ function SignedIn() {
           <Route path="/welcome" element={<Welcome />} />
           <Route path="/join/:code?" element={<Join />} />
           <Route path="/connect/mcp" element={<ConnectMcp />} />
+          <Route path="/connect/devmode" element={<ConnectDevmode />} />
           <Route path="/connections" element={<McpConnectionsPage />} />
           <Route path="/w/:workspaceId" element={<Shell />}>
             <Route index element={<Navigate to="inbox" replace />} />
@@ -143,8 +155,10 @@ function Home() {
   const me = useQuery(api.users.me);
   const mine = useQuery(api.workspaces.mine);
   const [pendingMcp] = useState(takePendingMcpRequest);
-  const [pending] = useState(() => (pendingMcp ? null : takePendingCode()));
+  const [pendingDevmode] = useState(() => (pendingMcp ? null : takePendingDevmode()));
+  const [pending] = useState(() => (pendingMcp || pendingDevmode ? null : takePendingCode()));
   if (pendingMcp) return <Navigate to={pendingMcp} replace />;
+  if (pendingDevmode) return <Navigate to={pendingDevmode} replace />;
   if (pending) return <Navigate to={`/join/${pending}`} replace />;
   if (me === undefined || mine === undefined) return <Loading />;
   if (!mine.length) return <Navigate to="/welcome" replace />;

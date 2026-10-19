@@ -34,6 +34,7 @@ const RowPage = lazy(() => import('@/databases/RowPage').then((m) => ({ default:
 const DatabasePage = lazy(() => import('@/databases/DatabasePage').then((m) => ({ default: m.DatabasePage })));
 const DocPage = lazy(() => import('@/docs/DocPage').then((m) => ({ default: m.DocPage })));
 const BoardRoute = lazy(() => import('@/boards/BoardPage').then((m) => ({ default: m.BoardRoute })));
+const DevmodePage = lazy(() => import('@/devmode/DevmodePage').then((m) => ({ default: m.DevmodePage })));
 
 export function ProjectPage() {
   const { projectId } = useParams();
@@ -48,6 +49,7 @@ export function ProjectPage() {
       <Route path="changelog" element={<ChangelogPage />} />
       <Route path="releases" element={<ReleasesPage />} />
       <Route path="releases/:releaseId" element={<ReleaseDetail />} />
+      <Route path="devmode" element={<Suspense fallback={<PageHeader title="Opening dev mode…" />}><DevmodePage /></Suspense>} />
       <Route path="docs" element={<DocsPage />} />
       <Route path="databases/:databaseId/rows/:rowId" element={<Suspense fallback={<PageHeader title="Opening row…" />}><RowPage /></Suspense>} />
       <Route path="databases/:databaseId" element={<Suspense fallback={<PageHeader title="Opening database…" />}><DatabasePage /></Suspense>} />

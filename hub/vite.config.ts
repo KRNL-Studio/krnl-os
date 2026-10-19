@@ -2,14 +2,14 @@ import { defineConfig, loadEnv } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import path from 'path';
-import { atlasApi } from './server/vite';
+import { atlasApi, devmodeScripts } from './server/vite';
 
 // https://vite.dev/config/
 export default defineConfig(({ mode, command }) => {
   // `npm run dev` serves /api too: give it the server's settings from .env.local.
   if (command === 'serve') Object.assign(process.env, loadEnv(mode, process.cwd(), ''));
   return {
-    plugins: [react(), tailwindcss(), atlasApi()],
+    plugins: [react(), tailwindcss(), atlasApi(), devmodeScripts()],
     resolve: {
       alias: [
         { find: '@', replacement: path.resolve(import.meta.dirname, './src') },

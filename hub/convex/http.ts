@@ -259,4 +259,71 @@ http.route({
   }),
 });
 
+/**
+ * Dev mode's frame: GET /api/devmode/frame?site=<id>
+ * The page the dev mode overlay (src/devmode/embed/overlay.ts) embeds to talk to KRNL OS. Only the site's own origins may
+ * frame it, so the browser refuses it anywhere else; vercel.json leaves this path out of the
+ * site-wide `frame-ancestors 'self'`. Everything it does is in src/devmode/embed/frame.ts.
+ */
+http.route({
+  path: '/api/devmode/frame',
+  method: 'GET',
+  handler: httpAction(async (ctx, req) => {
+    const site = await ctx.runQuery(internal.devmode.frameSite, { siteId: new URL(req.url).searchParams.get('site') ?? '' });
+    const headers = { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' };
+    if (!site) return new Response('Dev mode is not set up for this site.', { status: 404, headers: { ...headers, 'content-security-policy': "default-src 'none'; frame-ancestors 'none'" } });
+    const data = JSON.stringify(site).replace(/</g, '\\u003c');
+    const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="robots" content="noindex"><title>KRNL OS dev mode</title></head><body><script type="application/json" id="krnl-site">${data}</script><script src="/devmode-frame.js"></script></body></html>`;
+    const csp = [
+      "default-src 'none'",
+      "script-src 'self'",
+      "style-src 'unsafe-inline'",
+      "img-src 'self' data: blob:",
+      "connect-src 'self'",
+      "base-uri 'none'",
+      "form-action 'none'",
+      `frame-ancestors ${site.origins.join(' ')}`,
+    ].join('; ');
+    return new Response(html, { headers: { ...headers, 'content-security-policy': csp } });
+  }),
+});
+
+/**
+ * Dev mode's calls: POST /api/devmode/call
+ *   Authorization: Bearer krnl_dev_…   (the token the frame got when its member approved it)
+ *   { "origin": "https://app.example.com", "action": "hello" | "pins" | "upload" | "file" | "disconnect", "args": { … } }
+ * Answers { result } or { error: { code, message } }. Only the frame calls it, from KRNL OS's own origin.
+ */
+http.route({
+  path: '/api/devmode/call',
+  method: 'POST',
+  handler: httpAction(async (ctx, req) => {
+    const token = /^Bearer\s+(krnl_dev_\S+)$/i.exec(req.headers.get('authorization') ?? '')?.[1];
+    if (!token) return json({ error: { code: 'unauthorized', message: 'Connect dev mode first' } }, 401);
+    let b: { origin?: unknown; action?: unknown; args?: unknown };
+    try {
+      b = (await req.json()) ?? {};
+    } catch {
+      return json({ error: { code: 'bad_request', message: 'Body must be JSON' } }, 400);
+    }
+    if (typeof b.origin !== 'string' || typeof b.action !== 'string')
+      return json({ error: { code: 'bad_request', message: 'Send { origin, action, args }' } }, 400);
+    const call = { tokenHash: await sha256(token), origin: b.origin, action: b.action, args: b.args ?? {} };
+    try {
+      const r: { result?: unknown; error?: { code: string; message: string }; retryAfter?: number } = ['hello', 'pins'].includes(b.action)
+        ? await ctx.runQuery(internal.devmode.frameRead, call)
+        : await ctx.runMutation(internal.devmode.frameWrite, call);
+      if (r.error) return json({ error: r.error }, STATUS[r.error.code] ?? 400, r.retryAfter ? { 'Retry-After': String(Math.ceil(r.retryAfter / 1000)) } : {});
+      return json({ result: r.result });
+    } catch (e) {
+      if (e instanceof ConvexError) {
+        const d = e.data as { code?: string; message?: string };
+        return json({ error: { code: d.code ?? 'error', message: d.message ?? 'Failed' } }, STATUS[d.code ?? ''] ?? 400);
+      }
+      console.error(e);
+      return json({ error: { code: 'server_error', message: 'Something went wrong on the server' } }, 500);
+    }
+  }),
+});
+
 export default http;

@@ -1,0 +1,259 @@
+import { useState } from 'react';
+import { useMutation, useQuery } from 'convex/react';
+import { useParams } from 'react-router';
+import { Check, Copy, ExternalLink, Pencil, Plus, Trash2 } from 'lucide-react';
+import { toast } from 'sonner';
+import { api } from '../../convex/_generated/api';
+import type { Id } from '../../convex/_generated/dataModel';
+import { Button } from '@/components/ui/button';
+import { Input } from '@/components/ui/input';
+import { Label } from '@/components/ui/label';
+import { Textarea } from '@/components/ui/textarea';
+import { PageHeader } from '@/shell/PageHeader';
+import { homeCrumb } from '@/shell/crumbs';
+import { useProject, useWorkspace } from '@/shell/workspace';
+import { AssigneePicker } from '@/issues/pickers';
+import { FolderPicker } from '@/folders/FolderUI';
+import { useFolders } from '@/folders/model';
+import { useMentionables } from '@/chat/Composer';
+import { errorText } from '@/lib/errors';
+
+type Site = { _id: Id<'sites'>; name: string; origins: string[]; folderId?: Id<'folders'>; assigneeId?: Id<'members'> };
+
+/** A project's dev mode sites: where the pencil works, and where its pins go. */
+export function DevmodePage() {
+  const { projectId } = useParams();
+  const { project } = useProject(projectId)!;
+  const w = useWorkspace();
+  const data = useQuery(api.devmode.sites, { projectId: project._id });
+  const [editing, setEditing] = useState<Site | 'new' | null>(null);
+  const canManage = !!data?.canManage;
+  return (
+    <>
+      <PageHeader trail={[homeCrumb(w, project._id), { label: 'Dev mode' }]}>
+        {canManage && editing === null && (
+          <Button size="sm" variant="outline" onClick={() => setEditing('new')}>
+            <Plus aria-hidden /> Add a site
+          </Button>
+        )}
+      </PageHeader>
+      <div className="mx-auto w-full max-w-3xl space-y-6 px-4 py-6 sm:px-6">
+        <p className="text-base text-muted-foreground">
+          Dev mode puts a pencil on the apps {project.name} builds. Point at anything on the page, say what is wrong,
+          and it becomes an issue here, with the element, screenshots and what led up to it. Only people who can add
+          issues in this project can connect.
+        </p>
+        {editing === 'new' && <SiteForm projectId={project._id} onDone={() => setEditing(null)} />}
+        {data === undefined ? (
+          <p role="status">Loading…</p>
+        ) : data.sites.length === 0 ? (
+          editing === null && (
+            <div className="rounded-lg border border-dashed p-6 text-base text-muted-foreground">
+              {canManage
+                ? 'No sites yet. Add the address your app runs at to get its snippet.'
+                : 'No sites yet. An owner or admin can add one.'}
+            </div>
+          )
+        ) : (
+          data.sites.map((site) =>
+            editing !== null && editing !== 'new' && editing._id === site._id ? (
+              <SiteForm key={site._id} projectId={project._id} site={site} onDone={() => setEditing(null)} />
+            ) : (
+              <SiteCard
+                key={site._id}
+                projectId={project._id}
+                site={site}
+                canManage={canManage}
+                onEdit={() => setEditing(site)}
+              />
+            ),
+          )
+        )}
+      </div>
+    </>
+  );
+}
+
+function SiteCard({
+  projectId,
+  site,
+  canManage,
+  onEdit,
+}: {
+  projectId: Id<'projects'>;
+  site: Site;
+  canManage: boolean;
+  onEdit: () => void;
+}) {
+  const archive = useMutation(api.devmode.archiveSite);
+  const folders = useFolders(projectId);
+  const people = useMentionables();
+  const [copied, setCopied] = useState(false);
+  const assignee = people.find((p) => p.id === site.assigneeId);
+  const snippet = `<script src="${window.location.origin}/devmode.js" data-site="${site._id}" async></script>`;
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(snippet);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch {
+      toast.error('Could not copy. Select the snippet and copy it.');
+    }
+  };
+  const remove = async () => {
+    if (!confirm(`Remove ${site.name}? Dev mode stops working on it at once. Its issues stay.`)) return;
+    try {
+      await archive({ siteId: site._id });
+    } catch (e) {
+      toast.error(errorText(e));
+    }
+  };
+  return (
+    <section className="rounded-lg border p-4" aria-label={site.name}>
+      <div className="flex flex-wrap items-start justify-between gap-2">
+        <div className="min-w-0">
+          <h2 className="font-display text-lg font-semibold">{site.name}</h2>
+          <p className="text-sm text-muted-foreground">
+            Pins go to {site.folderId ? folders.path(site.folderId) : 'the backlog'}
+            {assignee ? `, assigned to ${assignee.name}` : ''}.
+          </p>
+        </div>
+        {canManage && (
+          <div className="flex gap-1">
+            <Button size="sm" variant="ghost" onClick={onEdit}>
+              <Pencil aria-hidden /> Edit
+            </Button>
+            <Button size="sm" variant="ghost" onClick={() => void remove()} aria-label={`Remove ${site.name}`}>
+              <Trash2 aria-hidden />
+            </Button>
+          </div>
+        )}
+      </div>
+      <ul className="mt-3 space-y-1">
+        {site.origins.map((origin) => (
+          <li key={origin} className="flex min-w-0 items-center gap-2 text-base">
+            <span className="truncate font-mono text-sm">{origin}</span>
+            <a
+              className="inline-flex shrink-0 items-center gap-1 text-sm font-medium text-primary hover:underline"
+              href={`${origin}/#krnl`}
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              Open in dev mode <ExternalLink className="size-3.5" aria-hidden />
+            </a>
+          </li>
+        ))}
+      </ul>
+      <div className="mt-4">
+        <p className="mb-1 text-sm font-medium">Add this to the app's pages</p>
+        <div className="flex items-start gap-2">
+          <code className="block min-w-0 flex-1 whitespace-pre-wrap break-all rounded-md bg-muted px-3 py-2 font-mono text-xs">
+            {snippet}
+          </code>
+          <Button size="sm" variant="outline" onClick={() => void copy()} aria-label="Copy the snippet">
+            {copied ? <Check aria-hidden /> : <Copy aria-hidden />}
+          </Button>
+        </div>
+        <p className="mt-2 text-xs text-muted-foreground">
+          It does nothing until someone opens dev mode with #krnl in the address or Alt+Shift+K. If the app sets a
+          Content-Security-Policy, allow {window.location.origin} in script-src and frame-src.
+        </p>
+      </div>
+    </section>
+  );
+}
+
+function SiteForm({ projectId, site, onDone }: { projectId: Id<'projects'>; site?: Site; onDone: () => void }) {
+  const save = useMutation(api.devmode.saveSite);
+  const people = useMentionables();
+  const [name, setName] = useState(site?.name ?? '');
+  const [origins, setOrigins] = useState(site?.origins.join('\n') ?? '');
+  const [folderId, setFolderId] = useState<Id<'folders'> | undefined>(site?.folderId);
+  const [assigneeId, setAssigneeId] = useState<Id<'members'> | undefined>(site?.assigneeId);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const who = people.find((p) => p.id === assigneeId);
+  const submit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      await save({
+        projectId,
+        siteId: site?._id,
+        name,
+        origins: origins.split(/[\s,]+/).filter(Boolean),
+        folderId,
+        assigneeId,
+      });
+      onDone();
+    } catch (err) {
+      setError(errorText(err));
+      setBusy(false);
+    }
+  };
+  return (
+    <form onSubmit={(e) => void submit(e)} className="space-y-4 rounded-lg border p-4">
+      <h2 className="font-display text-lg font-semibold">{site ? `Edit ${site.name}` : 'Add a site'}</h2>
+      <div className="space-y-1.5">
+        <Label htmlFor="devmode-name">Name</Label>
+        <Input
+          id="devmode-name"
+          value={name}
+          onChange={(e) => setName(e.target.value)}
+          placeholder="ResumeGuru app"
+          maxLength={80}
+          required
+        />
+      </div>
+      <div className="space-y-1.5">
+        <Label htmlFor="devmode-origins">Addresses</Label>
+        <Textarea
+          id="devmode-origins"
+          value={origins}
+          onChange={(e) => setOrigins(e.target.value)}
+          placeholder={'https://app.example.com\nhttps://staging.example.com\nhttp://localhost:5173'}
+          rows={3}
+          className="font-mono text-sm"
+        />
+        <p className="text-xs text-muted-foreground">
+          One per line, exactly as the browser shows them: https, or http on localhost. Dev mode works only on these.
+        </p>
+      </div>
+      <dl className="grid grid-cols-[96px_1fr] items-center gap-y-2 text-base">
+        <dt className="text-muted-foreground">Folder</dt>
+        <dd className="min-w-0">
+          <FolderPicker
+            projectId={projectId}
+            value={folderId}
+            onChange={(id) => setFolderId(id ?? undefined)}
+            className="max-w-full"
+          />
+          {!folderId && <span className="text-sm text-muted-foreground"> Pins go to the backlog</span>}
+        </dd>
+        <dt className="text-muted-foreground">Assign to</dt>
+        <dd>
+          <AssigneePicker
+            projectId={projectId}
+            folderId={folderId}
+            value={who ? { _id: who.id, name: who.name, kind: who.kind, avatarUrl: who.avatarUrl } : undefined}
+            onChange={(id) => setAssigneeId(id ?? undefined)}
+          />
+        </dd>
+      </dl>
+      {error && (
+        <p role="alert" className="text-base text-destructive">
+          {error}
+        </p>
+      )}
+      <div className="flex justify-end gap-2">
+        <Button type="button" variant="ghost" onClick={onDone}>
+          Cancel
+        </Button>
+        <Button type="submit" disabled={busy || !name.trim() || !origins.trim()}>
+          {busy ? 'Saving…' : 'Save'}
+        </Button>
+      </div>
+    </form>
+  );
+}

@@ -203,6 +203,20 @@ test('unclaimed uploads older than a day are swept from metadata and R2; claimed
   expect((await download(kept.url)).status).toBe(200);
 });
 
+test('an issue keeps its screenshots through the sweep', async () => {
+  const stored = await legacyUpload('site-1', Buffer.from('screenshot'));
+  const { storageId } = (await stored.json()) as { storageId: string };
+  await edit(async (ctx) => {
+    const projectId = await ctx.db.insert('projects', { workspaceId: ws, name: 'App', key: 'APP', color: 'blue', status: 'active', nextIssueNumber: 2, order: 0 });
+    const issueId = await ctx.db.insert('issues', { workspaceId: ws, projectId, number: 1, title: 'Pinned', status: 'todo', priority: 0, creatorId: ownerId, labels: ['pin'], rank: 0 });
+    await ctx.db.insert('issueMedia', { workspaceId: ws, issueId, storageId: storageId as Id<'_storage'>, createdBy: ownerId, name: 'app-1-page.png', contentType: 'image/png', size: 10, role: 'page' });
+    return null;
+  });
+  await age(storageId);
+  expect((await sweep()).released).toBe(0);
+  expect(await count(`select count(*)::int as count from ${schema}.documents where id = '${storageId}'`)).toBe(1);
+});
+
 test('removing an attachment, or deleting a stored file, removes its bytes through the sweep', async () => {
   const attached = await attach(Buffer.from('attached then removed'));
   const claim = await sql.unsafe(`select id from ${schema}.documents where tbl = 'docMedia' and doc->'storageId' = to_jsonb($1::text)`, [attached.storageId]);

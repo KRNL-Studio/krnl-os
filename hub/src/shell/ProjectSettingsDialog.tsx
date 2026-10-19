@@ -153,6 +153,13 @@ function SettingsForm({ project, onDone }: { project: Doc<'projects'>; onDone: (
                 Manage GitHub
               </Link>
             </p>
+            <p className="text-sm font-medium">Dev mode</p>
+            <p className="text-xs text-muted-foreground">
+              Let the team pin issues straight on the apps this project builds.{' '}
+              <Link to={`/w/${w.workspace._id}/p/${project._id}/devmode`} onClick={onDone} className="font-medium text-primary hover:underline">
+                Set up dev mode
+              </Link>
+            </p>
           </div>
         )}
         {error && (
