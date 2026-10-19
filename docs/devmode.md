@@ -103,6 +103,15 @@ The new indexes need `npm run db:migrate`.
 - Tests: `hub/convex/devmode.test.ts`, `hub/tests/devmode-pass.test.ts` (the pass contract, against the package's own verifier), `hub/tests/devmode-panel.test.ts` (the panel's calls, against the real package), `hub/tests/media-tables.test.ts`, and the sweep in `hub/server/files-r2.test.ts`.
 - In a real browser: `.claude/skills/verify/features/devmode.md` runs a cross-site test app through connecting, pinning, the edges, phone width, dark mode and the Test panel.
 
+## Decided (19 October 2026, Rohit)
+
+The open questions from dev mode's design, answered as Phase 0 built them. "Keep all":
+
+- **Each pin is its own issue.** Pins are never folded into an existing issue on their own.
+- **Pins go to the site's chosen folder**, or to the backlog when the site has none.
+- **Only project members** use dev mode. There are no outside testers, so passes go only to connected members too.
+- **Screenshots are taken on any approved address, production included**, with what was typed into form fields masked.
+
 ## Not yet
 
 Attaching a pin to an existing issue, sending pins to an agent from the page, marking a fix as checked from the pin, and showing what changed? releases next to pins are planned, not built.
