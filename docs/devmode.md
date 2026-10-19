@@ -54,7 +54,7 @@ Every call the panel makes carries a pass: an ES256 JWT that KRNL OS signs for o
 
 The header names the key (`kid`). Apps check passes against `GET /.well-known/devmode-jwks.json`, which holds only the public halves.
 
-- **Who gets one**: a connected browser's member, while they can still see issues where the site files (the same check as seeing pins), for the origin they connected on. Removing the member, the address or the site, or moving the site's issues into a folder they cannot open, stops passes at once. At most 30 a minute per member.
+- **Who gets one**: a connected browser's member, while they can still edit issues where the site files (the same check as filing a pin), for the origin they connected on. A member who can only view sees pins but not **Test as**. Removing the member, the address or the site, or moving the site's issues into a folder they cannot open, stops passes at once. At most 30 a minute per member.
 - **What it can do**: only what the app's own dev mode allows, at that one origin, for five minutes. It means nothing to KRNL OS, which never accepts one. Like the frame's other calls, any script on an approved address can ask for one, so the warning under **What it cannot stop** covers it too.
 - **The keys**: `ATLAS_DEVMODE_KEYS` holds a JWK set of ES256 private keys, each with its own `kid`. The first one signs; all are published. Without it, KRNL OS issues no passes (the panel says so) and the key set is empty. A set that is there but unusable makes the key set answer 503 and is logged, never printed. The value is in Vault OS (project Atlas).
 - **Rotating**: make a new key, put it first, deploy. Apps that meet a pass with an unknown `kid` fetch the set again. Drop the old key once its last passes have run out and apps have refetched: ten minutes is plenty.
@@ -111,6 +111,8 @@ The open questions from dev mode's design, answered as Phase 0 built them. "Keep
 - **Pins go to the site's chosen folder**, or to the backlog when the site has none.
 - **Only project members** use dev mode. There are no outside testers, so passes go only to connected members too.
 - **Screenshots are taken on any approved address, production included**, with what was typed into form fields masked.
+- **Passes need edit access** where the site files, the same as filing a pin, because signing in as test accounts and running scenarios change the app's data. Viewers see pins only.
+- **Test as works on any approved address, production included.** The app's own `isTestAccount` guard is what keeps real accounts out of it.
 
 ## Not yet
 
