@@ -136,7 +136,8 @@ function start(cfg: Config) {
       ui.issues.href = `${cfg.base}${me.issues}`;
       host.setAttribute('data-connected', '');
       ui.count.hidden = false;
-      ui.test.hidden = false;
+      // Passes need edit access, like filing (convex/devmode.ts framePass).
+      ui.test.hidden = !me.canFile;
       ui.more.hidden = false;
       await loadPins();
     } catch (e) {

@@ -10,7 +10,7 @@
    - Every call from the frame checks the member's access again, as it stands now: filing needs
      issues edit where the site files; seeing pins needs issues view, and folder access applies.
    - A pass for the app's own dev mode (test identities, scenarios, the access check) goes to a
-     connected member who can see issues where the site files, for the origin they connected on.
+     connected member who can edit issues where the site files, for the origin they connected on.
      http.ts signs it (lib/devmodePass.ts). */
 import { v } from 'convex/values';
 import { RateLimiter, MINUTE } from '@convex-dev/rate-limiter';
@@ -283,6 +283,7 @@ async function caller(ctx: Ctx, tokenHash: string, origin: string, need: 'view' 
 
 const SIGNED_OUT = { error: { code: 'unauthorized', message: 'Connect dev mode again' } } as const;
 const CANNOT_FILE = { error: { code: 'forbidden', message: 'You can see pins here but not add them' } } as const;
+const CANNOT_TEST = { error: { code: 'forbidden', message: 'You can see pins here but not test as other accounts' } } as const;
 
 /** Reads: who is connected, and the pins on one page. */
 export const frameRead = internalQuery({
@@ -361,6 +362,8 @@ export const framePass = internalMutation({
     const who = await caller(ctx, a.tokenHash, a.origin, 'view');
     if (!who) return SIGNED_OUT;
     const { connection, site, me } = who;
+    // Signing in as test accounts and running scenarios change the app's data: the same edit access as filing.
+    if (!(await access(ctx, me).can(placeOf(site), 'issues', 'edit'))) return CANNOT_TEST;
     const { ok, retryAfter } = await limiter.limit(ctx, 'devmodePass', { key: me._id });
     if (!ok) return { error: { code: 'rate_limited', message: 'Too many passes in a minute. Wait a moment.' }, retryAfter };
     await ctx.db.patch('siteConnections', connection._id, { lastUsedAt: Date.now() });

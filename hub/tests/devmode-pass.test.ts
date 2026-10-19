@@ -117,8 +117,16 @@ test('a pass is only for the origin the browser was approved on', async () => {
   expect((await pass(APP, 'krnl_dev_not-a-real-token')).status).toBe(401);
 });
 
-test('only members who can still see the project get one', async () => {
+test('only members who can still edit issues where the site files get one', async () => {
   const { owner, res, priya, priyaId, siteId, pass } = await world();
+  expect((await pass()).status).toBe(200);
+
+  // Dropping to view only: Priya still sees pins, but test accounts and scenarios need edit.
+  await owner.mutation(api.members.setAccess, { memberId: priyaId, perms: { chat: 'edit', issues: 'view', docs: 'edit', boards: 'edit', agents: 'none' } });
+  const viewer = await pass();
+  expect(viewer.status).toBe(403);
+  expect(viewer.error?.message).toMatch(/not test as other accounts/);
+  await owner.mutation(api.members.setAccess, { memberId: priyaId, perms: { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'edit', agents: 'none' } });
   expect((await pass()).status).toBe(200);
 
   // Filing into a folder Priya is not let into: she can no longer see issues where the site files.
