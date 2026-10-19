@@ -8,7 +8,14 @@ export type { PinEvidence, PinPage, PinTarget };
 export const TAG = 'krnl-devmode';
 
 /** What the loader leaves on the page for the overlay. */
-export type Config = { site: string; base: string; build?: string; toggle?: () => void };
+export type Config = {
+  site: string;
+  base: string;
+  build?: string;
+  /** Where the app mounts @krnl/devmode. Default /krnl-devmode. */
+  mount?: string;
+  toggle?: () => void;
+};
 
 export type Shot = { role: 'page' | 'element'; blob: Blob };
 
@@ -26,6 +33,7 @@ export type Calls = {
   hello: { args: Record<string, never>; result: Hello };
   pins: { args: { route: string }; result: PagePin[] };
   file: { args: NewPin; result: Filed };
+  pass: { args: Record<string, never>; result: Pass };
   disconnect: { args: Record<string, never>; result: null };
 };
 export type Action = keyof Calls;
@@ -48,6 +56,9 @@ export type PagePin = {
   target: PinTarget;
   by: string;
 };
+
+/** A pass for the app's own dev mode (@krnl/devmode): good at this origin only, until `expiresAt` (ms). */
+export type Pass = { token: string; expiresAt: number };
 
 export type Filed = { pinId: string; issueId: string; key: string; path: string; shots: number };
 

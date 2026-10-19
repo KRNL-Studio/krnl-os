@@ -12,7 +12,7 @@ import type { Config } from './protocol';
   if (!script || !site || !/^[a-z0-9]{16,40}$/.test(site)) return;
   const w = window as Window & { __krnlDevmode?: Config };
   if (w.__krnlDevmode) return;
-  const config: Config = { site, base: new URL(script.src).origin, build: script.dataset.build };
+  const config: Config = { site, base: new URL(script.src).origin, build: script.dataset.build, mount: script.dataset.mount };
   const KEY = 'krnl.devmode';
   let loaded = false;
 

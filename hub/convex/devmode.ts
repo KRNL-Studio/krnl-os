@@ -8,7 +8,10 @@
      token lives in the KRNL OS frame the page embeds (src/devmode/embed/frame.ts), never in the app's
      own scripts, and works only from the origin it was approved on.
    - Every call from the frame checks the member's access again, as it stands now: filing needs
-     issues edit where the site files; seeing pins needs issues view, and folder access applies. */
+     issues edit where the site files; seeing pins needs issues view, and folder access applies.
+   - A pass for the app's own dev mode (test identities, scenarios, the access check) goes to a
+     connected member who can see issues where the site files, for the origin they connected on.
+     http.ts signs it (lib/devmodePass.ts). */
 import { v } from 'convex/values';
 import { RateLimiter, MINUTE } from '@convex-dev/rate-limiter';
 import { components } from './_generated/api';
@@ -45,6 +48,7 @@ type Ctx = QueryCtx | MutationCtx;
 const limiter = new RateLimiter(components.rateLimiter, {
   devmodeFile: { kind: 'token bucket', rate: 30, period: MINUTE, capacity: 30 },
   devmodeConnect: { kind: 'token bucket', rate: 10, period: MINUTE, capacity: 10 },
+  devmodePass: { kind: 'token bucket', rate: 30, period: MINUTE, capacity: 30 },
 });
 
 const PINS_ON_PAGE = 100;
@@ -345,6 +349,22 @@ export const frameRead = internalQuery({
       return { result: out };
     }
     return { error: { code: 'bad_request', message: 'Unknown action' } };
+  },
+});
+
+/** Who a pass is for: the connected member, the site and the exact origin the browser was approved
+ *  on, which becomes the pass's audience. http.ts signs it; nothing here holds a key. */
+export const framePass = internalMutation({
+  args: { tokenHash: v.string(), origin: v.string() },
+  returns: v.any(),
+  handler: async (ctx, a) => {
+    const who = await caller(ctx, a.tokenHash, a.origin, 'view');
+    if (!who) return SIGNED_OUT;
+    const { connection, site, me } = who;
+    const { ok, retryAfter } = await limiter.limit(ctx, 'devmodePass', { key: me._id });
+    if (!ok) return { error: { code: 'rate_limited', message: 'Too many passes in a minute. Wait a moment.' }, retryAfter };
+    await ctx.db.patch('siteConnections', connection._id, { lastUsedAt: Date.now() });
+    return { result: { member: me._id, site: site._id, origin: connection.origin } };
   },
 });
 

@@ -1,10 +1,13 @@
 /* devmode-overlay.js: the dev mode UI on an app's page, loaded by devmode.js once someone opens dev
    mode in the tab. A toolbar, a pencil (C) to point at an element and say what is wrong, and the
-   page's pins. Everything that reaches KRNL OS goes through the frame (devmode-frame.js), which
-   holds the member's token; this script never sees it. */
+   page's pins, and the Test panel for the app's own dev mode (panel.ts). Everything that reaches
+   KRNL OS goes through the frame (devmode-frame.js), which holds the member's token; this script
+   never sees it. It only gets passes for the app's own dev mode, good at this origin for minutes. */
 import { describe, label, locate, pick } from './target';
 import { record } from './evidence';
 import { takeShots } from './shots';
+import { appDevmode, passCache } from './app';
+import { PANEL_CSS, testPanel } from './panel';
 import {
   DevmodeError,
   TAG,
@@ -24,7 +27,7 @@ function start(cfg: Config) {
   const host = document.createElement('krnl-devmode');
   host.style.cssText = 'all: initial; position: fixed; inset: 0; pointer-events: none; z-index: 2147483647;';
   const root = host.attachShadow({ mode: 'open' });
-  root.innerHTML = `<style>${CSS_TEXT}</style>
+  root.innerHTML = `<style>${CSS_TEXT}${PANEL_CSS}</style>
     <div class="hl" hidden><span class="tag"></span></div>
     <div class="marks"></div>
     <div class="card off"><iframe title="KRNL OS dev mode" referrerpolicy="no-referrer"></iframe></div>
@@ -39,6 +42,7 @@ function start(cfg: Config) {
       <span class="status">Dev mode</span>
       <button type="button" class="pencil" title="Pin an element (C)" aria-pressed="false" disabled>${PENCIL}</button>
       <button type="button" class="count" title="Pins on this page: show or hide" aria-pressed="true" hidden>${PIN}<span>0</span></button>
+      <button type="button" class="test" title="Test as an identity, run a scenario, check access" aria-label="Test as" aria-expanded="false" hidden>${PERSON}</button>
       <button type="button" class="more" title="More" aria-haspopup="menu" aria-expanded="false" hidden>${DOTS}</button>
       <button type="button" class="close" title="Close dev mode (Alt+Shift+K)">${CROSS}</button>
       <div class="menu" role="menu" hidden>
@@ -63,6 +67,7 @@ function start(cfg: Config) {
     status: $<HTMLSpanElement>('.status'),
     pencil: $<HTMLButtonElement>('.pencil'),
     count: $<HTMLButtonElement>('.count'),
+    test: $<HTMLButtonElement>('.test'),
     more: $<HTMLButtonElement>('.more'),
     menu: $<HTMLDivElement>('.menu'),
     issues: $<HTMLAnchorElement>('.issues'),
@@ -102,6 +107,21 @@ function start(cfg: Config) {
     else if (d.event === 'signed-out') signedOut();
   });
 
+  // ---------------------------------------------------------------- the app's own dev mode (Test)
+  // A pass is asked for when the panel needs one, and kept until a minute before it runs out.
+  const newPass = () => passCache(() => call('pass', {}));
+  let pass = newPass();
+  const panel = testPanel({
+    root,
+    base: cfg.base,
+    site: cfg.site,
+    app: appDevmode({ mount: cfg.mount ?? '', pass: (fresh) => pass(fresh) }),
+    reload: () => setTimeout(() => location.reload(), 600),
+  });
+  new MutationObserver(() => ui.test.setAttribute('aria-expanded', String(panel.isOpen))).observe(panel.element, {
+    attributeFilter: ['hidden'],
+  });
+
   // ---------------------------------------------------------------- connection
   let me: Hello | null = null;
   let shown = true;
@@ -116,6 +136,7 @@ function start(cfg: Config) {
       ui.issues.href = `${cfg.base}${me.issues}`;
       host.setAttribute('data-connected', '');
       ui.count.hidden = false;
+      ui.test.hidden = false;
       ui.more.hidden = false;
       await loadPins();
     } catch (e) {
@@ -131,6 +152,9 @@ function start(cfg: Config) {
     pins = [];
     drawPins();
     ui.count.hidden = true;
+    ui.test.hidden = true;
+    panel.close();
+    pass = newPass();
     ui.more.hidden = true;
     ui.menu.hidden = true;
     ui.pop.hidden = true;
@@ -467,9 +491,17 @@ function start(cfg: Config) {
     ui.pop.hidden = true;
     placePins();
   });
+  ui.test.addEventListener('click', () => {
+    ui.menu.hidden = true;
+    ui.pop.hidden = true;
+    ui.toast.hidden = true;
+    panel.toggle();
+  });
   ui.more.addEventListener('click', () => {
     ui.menu.hidden = !ui.menu.hidden;
     if (!ui.menu.hidden) ui.toast.hidden = true;
+    // The menu opens where the panel sits.
+    if (!ui.menu.hidden) panel.close();
   });
   new MutationObserver(() => ui.more.setAttribute('aria-expanded', String(!ui.menu.hidden))).observe(ui.menu, {
     attributeFilter: ['hidden'],
@@ -493,12 +525,13 @@ function start(cfg: Config) {
     'keydown',
     (e) => {
       if (!visible || e.defaultPrevented || typing(e) || e.metaKey || e.ctrlKey || e.altKey) return;
-      if (e.key === 'Escape' && (chosen || pencil || !ui.pop.hidden || !ui.menu.hidden)) {
+      if (e.key === 'Escape' && (chosen || pencil || !ui.pop.hidden || !ui.menu.hidden || panel.isOpen)) {
         e.preventDefault();
         if (chosen) closeBox();
         else if (!ui.menu.hidden) ui.menu.hidden = true;
         else if (!ui.pop.hidden) ui.pop.hidden = true;
-        else setPencil(false);
+        else if (pencil) setPencil(false);
+        else panel.close();
       } else if ((e.key === 'c' || e.key === 'C') && !e.shiftKey && me?.canFile) {
         e.preventDefault();
         setPencil(!pencil);
@@ -515,6 +548,7 @@ function start(cfg: Config) {
     if (!on) {
       setPencil(false);
       closeBox();
+      panel.close();
       try {
         sessionStorage.removeItem('krnl.devmode');
       } catch {
@@ -537,6 +571,8 @@ const PENCIL =
   '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>';
 const PIN =
   '<svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20 10c0 6-8 12-8 12s-8-6-8-12a8 8 0 0 1 16 0Z"/><circle cx="12" cy="10" r="3"/></svg>';
+const PERSON =
+  '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg>';
 const DOTS =
   '<svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>';
 const CROSS =
@@ -549,7 +585,7 @@ const CSS_TEXT = `
   button, a { -webkit-tap-highlight-color: transparent; }
   button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
   button:focus-visible, a:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-  .bar, .box, .pop, .card, .toast, .menu { pointer-events: auto; font: 13px/1.4 var(--font); color: var(--ink); background: var(--tile); border: 1px solid var(--line); border-radius: 12px; }
+  .bar, .box, .pop, .card, .toast, .menu, .panel { pointer-events: auto; font: 13px/1.4 var(--font); color: var(--ink); background: var(--tile); border: 1px solid var(--line); border-radius: 12px; }
   .bar { position: fixed; right: 16px; bottom: 16px; display: flex; align-items: center; gap: 2px; padding: 4px 4px 4px 10px; border-radius: 999px; }
   .logo { width: 10px; height: 10px; border-radius: 50%; background: #6b6b68; margin-right: 6px; }
   :host([data-connected]) .logo { background: var(--accent); }
@@ -558,7 +594,7 @@ const CSS_TEXT = `
   .bar > button:hover:not(:disabled) { background: #2d2d2b; }
   .bar > button:disabled { opacity: .4; cursor: default; }
   .pencil[aria-pressed=true] { background: var(--accent) !important; color: #fff; }
-  .more[aria-expanded=true] { background: #2d2d2b; }
+  .more[aria-expanded=true], .test[aria-expanded=true] { background: #2d2d2b; }
   .count { gap: 4px; font-weight: 600; font-variant-numeric: tabular-nums; }
   .count[aria-pressed=false] { color: var(--muted); text-decoration: line-through; }
   .menu { position: absolute; right: 0; bottom: 40px; min-width: 220px; padding: 4px; display: flex; flex-direction: column; }
