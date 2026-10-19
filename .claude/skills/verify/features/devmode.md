@@ -13,6 +13,8 @@ node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/features/d
 node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/features/devmode/edges.mjs
 node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/features/devmode/phone.mjs --phone
 node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/features/devmode/phone.mjs --dark
+node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/features/devmode/test-panel.mjs
+node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/features/devmode/test-panel.mjs --phone
 ```
 
 - `journey.mjs`: connect through the popup, pin Save, and read the issue back: title, `pin` label,
@@ -26,9 +28,19 @@ node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/features/d
   pages, a phone's page shot tall on the issue (at phone width and on a computer), the site form
   editing in place, and the theme recorded from the page.
 
+- `test-panel.mjs`: the Test panel against the real `@krnl/devmode` (bundled from
+  `packages/devmode/src` with the hub's esbuild and jose), mounted in the test app and checking this
+  instance's passes: the pass's claims, signing in as New user (the app's header says so after the
+  reload), a scenario (the app shows it after a reload), the access check finding the app's `/admin`
+  bug as two mismatches, an app with nothing at its mount (`/elsewhere`, `data-mount="/nowhere"`),
+  and disconnecting. With `--phone` it taps, and checks the panel is on screen with no sideways scroll.
+
 Handles: the toolbar is `getByRole('toolbar', { name: 'KRNL OS dev mode' })`; the Connect button
 is inside `frameLocator('iframe[title="KRNL OS dev mode"]')`; the note is
-`getByRole('textbox', { name: 'What is wrong here?' })`; the approval window is a popup
+`getByRole('textbox', { name: 'What is wrong here?' })`; the Test panel is
+`getByRole('dialog', { name: 'Test as' })`, opened by the toolbar's `Test as` button, with buttons
+`Sign in as <identity>`, `Run <scenario>`, `Check access` and `Close`, the select
+`Identity for scenarios`, and the table `Access by identity and page`; the approval window is a popup
 (`waitForEvent('popup')`) with a **Connect** button. Marks and the popover have no roles of their
 own: `krnl-devmode .mark[title^="LAU-7:"]` and `krnl-devmode .pop`.
 
@@ -42,5 +54,9 @@ Traps:
   past 20 for a member, the oldest is revoked).
 - Playwright's `tap()` needs `--phone`; `phone.mjs` clicks instead when there is no touch.
 - Headless Chrome ignores `Input.synthesizeScrollGesture`: swipe with raw `Input.dispatchTouchEvent`.
+- The verify server signs passes with a synthetic key derived from the checkout
+  (`environment.mjs`), never the real `ATLAS_DEVMODE_KEYS`, and its issuer is
+  `http://127.0.0.1:<port>`: the test app's `krnl.issuer` must be that exactly.
+- At phone width the panel covers the page: close it with its Close button, not by clicking the page.
 - Console errors from the test app (a 500, a logged token) are on purpose: the journey checks they
   were recorded and redacted.

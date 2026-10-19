@@ -5,6 +5,7 @@ import { internal } from './_generated/api';
 import { sha256 } from './keys';
 import { page as formPage } from './databaseFormHttp';
 import { digest, gh, githubConfig, userToken, readState, verifySignature } from './lib/github';
+import { devmodeKeys, mintPass, passIssuer } from './lib/devmodePass';
 
 const http = httpRouter();
 http.route({ pathPrefix: '/api/forms/', method: 'GET', handler: formPage });
@@ -291,8 +292,9 @@ http.route({
 /**
  * Dev mode's calls: POST /api/devmode/call
  *   Authorization: Bearer krnl_dev_…   (the token the frame got when its member approved it)
- *   { "origin": "https://app.example.com", "action": "hello" | "pins" | "upload" | "file" | "disconnect", "args": { … } }
+ *   { "origin": "https://app.example.com", "action": "hello" | "pins" | "upload" | "file" | "pass" | "disconnect", "args": { … } }
  * Answers { result } or { error: { code, message } }. Only the frame calls it, from KRNL OS's own origin.
+ * "pass" answers { token, expiresAt }: a pass for the app's own dev mode (lib/devmodePass.ts).
  */
 http.route({
   path: '/api/devmode/call',
@@ -310,11 +312,19 @@ http.route({
       return json({ error: { code: 'bad_request', message: 'Send { origin, action, args }' } }, 400);
     const call = { tokenHash: await sha256(token), origin: b.origin, action: b.action, args: b.args ?? {} };
     try {
-      const r: { result?: unknown; error?: { code: string; message: string }; retryAfter?: number } = ['hello', 'pins'].includes(b.action)
-        ? await ctx.runQuery(internal.devmode.frameRead, call)
-        : await ctx.runMutation(internal.devmode.frameWrite, call);
+      const r: { result?: unknown; error?: { code: string; message: string }; retryAfter?: number } =
+        b.action === 'pass'
+          ? await ctx.runMutation(internal.devmode.framePass, { tokenHash: call.tokenHash, origin: call.origin })
+          : ['hello', 'pins'].includes(b.action)
+            ? await ctx.runQuery(internal.devmode.frameRead, call)
+            : await ctx.runMutation(internal.devmode.frameWrite, call);
       if (r.error) return json({ error: r.error }, STATUS[r.error.code] ?? 400, r.retryAfter ? { 'Retry-After': String(Math.ceil(r.retryAfter / 1000)) } : {});
-      return json({ result: r.result });
+      if (b.action !== 'pass') return json({ result: r.result });
+      // Signed here, after the member's access was checked; the key never reaches the database layer.
+      const keys = await devmodeKeys();
+      if (!keys) return json({ error: { code: 'not_configured', message: 'This KRNL OS does not issue dev mode passes yet' } }, 503);
+      const who = r.result as { member: string; site: string; origin: string };
+      return json({ result: await mintPass(keys, { issuer: passIssuer(req), audience: who.origin, member: who.member, site: who.site }) }, 200, { 'cache-control': 'no-store' });
     } catch (e) {
       if (e instanceof ConvexError) {
         const d = e.data as { code?: string; message?: string };
@@ -322,6 +332,25 @@ http.route({
       }
       console.error(e);
       return json({ error: { code: 'server_error', message: 'Something went wrong on the server' } }, 500);
+    }
+  }),
+});
+
+/**
+ * Dev mode's public keys: GET /.well-known/devmode-jwks.json
+ * What an app's @krnl/devmode checks passes against (lib/devmodePass.ts). Only public halves, so
+ * anyone may read it; an empty set when this KRNL OS issues no passes.
+ */
+http.route({
+  path: '/.well-known/devmode-jwks.json',
+  method: 'GET',
+  handler: httpAction(async () => {
+    try {
+      const keys = await devmodeKeys();
+      return json(keys?.jwks ?? { keys: [] }, 200, { 'cache-control': 'public, max-age=300', 'access-control-allow-origin': '*' });
+    } catch (e) {
+      console.error(e);
+      return json({ error: 'Dev mode keys are not set up correctly' }, 503, { 'cache-control': 'no-store' });
     }
   }),
 });

@@ -28,6 +28,41 @@ The snippet does nothing until someone opens dev mode in that tab: `#krnl` at th
 - Numbered marks show the page's pins: orange open, amber in progress, green done. A dashed mark could not find its element and sits where it was.
 - **Open issues in KRNL OS** and **Disconnect this browser** are in the toolbar's menu.
 
+## Testing as someone else
+
+When the app mounts [`@krnl/devmode`](../packages/devmode/README.md), the toolbar's **Test as** button (the person icon) opens a panel with the app's own:
+
+- **Identities**: **Sign in** signs this tab in as that test account and reloads the page as them.
+- **Scenarios**: put one test account in a known state (pick which in **for**), then **Run**.
+- **Access**: **Check access** tries every page the app lists as someone signed out and as each identity, and shows what did not match what the app expects, as a list and as a table.
+
+The panel calls the app at `/krnl-devmode` on the page's own origin. An app that mounts the package elsewhere says so on the snippet: `data-mount="/dev/krnl"`. If nothing answers there, or the app does not accept the pass, the panel says how the package should be set up: this site's id, KRNL OS as the issuer and the page's exact origin.
+
+### The pass
+
+Every call the panel makes carries a pass: an ES256 JWT that KRNL OS signs for one member, one site and one exact origin, valid for 300 seconds. The overlay asks the frame for one (`pass`) when it needs it and keeps it until a minute before it runs out.
+
+| Claim | Value |
+| --- | --- |
+| `iss` | KRNL OS's address (`ATLAS_PUBLIC_URL`, `https://os.krnl.studio` in production) |
+| `aud` | the origin this browser was approved on, exactly |
+| `sub` | the member's id |
+| `site` | the dev mode site's id |
+| `scope` | `devmode` |
+| `iat`, `exp` | 300 seconds apart |
+| `jti` | a new id for each pass |
+
+The header names the key (`kid`). Apps check passes against `GET /.well-known/devmode-jwks.json`, which holds only the public halves.
+
+- **Who gets one**: a connected browser's member, while they can still see issues where the site files (the same check as seeing pins), for the origin they connected on. Removing the member, the address or the site, or moving the site's issues into a folder they cannot open, stops passes at once. At most 30 a minute per member.
+- **What it can do**: only what the app's own dev mode allows, at that one origin, for five minutes. It means nothing to KRNL OS, which never accepts one. Like the frame's other calls, any script on an approved address can ask for one, so the warning under **What it cannot stop** covers it too.
+- **The keys**: `ATLAS_DEVMODE_KEYS` holds a JWK set of ES256 private keys, each with its own `kid`. The first one signs; all are published. Without it, KRNL OS issues no passes (the panel says so) and the key set is empty. A set that is there but unusable makes the key set answer 503 and is logged, never printed. The value is in Vault OS (project Atlas).
+- **Rotating**: make a new key, put it first, deploy. Apps that meet a pass with an unknown `kid` fetch the set again. Drop the old key once its last passes have run out and apps have refetched: ten minutes is plenty.
+
+  ```sh
+  node -e 'const k=require("node:crypto").generateKeyPairSync("ec",{namedCurve:"P-256"}).privateKey.export({format:"jwk"});process.stdout.write(JSON.stringify({...k,kid:"devmode-"+new Date().toISOString().slice(0,10),alg:"ES256",use:"sig"}))'
+  ```
+
 ## What a pin records
 
 - **The element**: its tag, test id (`data-testid`, `data-test-id`, `data-test`, `data-cy`), id, role and accessible name, its text (never a form field's), CSS selectors from short to exact, and where it was clicked. `button "Save"` is how people and agents see it.
@@ -61,12 +96,22 @@ The new indexes need `npm run db:migrate`.
 ## Code
 
 - `hub/convex/devmode.ts`: sites, connecting, the frame's calls, filing, and an issue's pins. `hub/convex/lib/devmode.ts`: origin and address cleaning, limits, how an element is named.
-- `hub/convex/http.ts`: `GET /api/devmode/frame` and `POST /api/devmode/call`.
+- `hub/convex/http.ts`: `GET /api/devmode/frame`, `POST /api/devmode/call` (signing passes after `devmode.framePass` checks the member) and `GET /.well-known/devmode-jwks.json`. `hub/convex/lib/devmodePass.ts`: the keys and minting.
 - `hub/src/devmode/embed/`: the three scripts, built by `devmodeScripts()` in `hub/server/vite.ts` to `/devmode.js` (the loader apps include), `/devmode-overlay.js` (toolbar, pencil, pins, evidence, screenshots) and `/devmode-frame.js` (the frame).
+- `hub/src/devmode/embed/app.ts` and `panel.ts`: the Test panel, and its calls to the app's `@krnl/devmode`.
 - `hub/src/devmode/`: the approval window, the sites page and the issue's pins.
-- Tests: `hub/convex/devmode.test.ts`, `hub/tests/media-tables.test.ts`, and the sweep in `hub/server/files-r2.test.ts`.
-- In a real browser: `.claude/skills/verify/features/devmode.md` runs a cross-site test app through connecting, pinning, the edges, phone width and dark mode.
+- Tests: `hub/convex/devmode.test.ts`, `hub/tests/devmode-pass.test.ts` (the pass contract, against the package's own verifier), `hub/tests/devmode-panel.test.ts` (the panel's calls, against the real package), `hub/tests/media-tables.test.ts`, and the sweep in `hub/server/files-r2.test.ts`.
+- In a real browser: `.claude/skills/verify/features/devmode.md` runs a cross-site test app through connecting, pinning, the edges, phone width, dark mode and the Test panel.
+
+## Decided (19 October 2026, Rohit)
+
+The open questions from dev mode's design, answered as Phase 0 built them. "Keep all":
+
+- **Each pin is its own issue.** Pins are never folded into an existing issue on their own.
+- **Pins go to the site's chosen folder**, or to the backlog when the site has none.
+- **Only project members** use dev mode. There are no outside testers, so passes go only to connected members too.
+- **Screenshots are taken on any approved address, production included**, with what was typed into form fields masked.
 
 ## Not yet
 
-Attaching a pin to an existing issue, sending pins to an agent from the page, marking a fix as checked from the pin, auth checks and test accounts, and showing what changed? releases next to pins are planned, not built.
+Attaching a pin to an existing issue, sending pins to an agent from the page, marking a fix as checked from the pin, and showing what changed? releases next to pins are planned, not built.

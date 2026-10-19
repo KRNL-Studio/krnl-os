@@ -88,6 +88,7 @@ async function upload(shot: Shot): Promise<string | null> {
 const handlers: Record<Action, (args: Record<string, unknown>) => Promise<unknown>> = {
   hello: () => api('hello'),
   pins: (args) => api('pins', { route: args.route }),
+  pass: () => api('pass'),
   file: async (args) => {
     const shots = Array.isArray(args.shots)
       ? (args.shots as Shot[]).filter((s) => s?.blob instanceof Blob).slice(0, 2)

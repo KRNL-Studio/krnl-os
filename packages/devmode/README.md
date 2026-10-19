@@ -47,4 +47,4 @@ KRNL OS signs an ES256 JWT for one member, one site and one exact origin, and th
 | `scope` | `devmode` |
 | `iat`, `exp` | at most 300 seconds apart |
 
-KRNL OS doesn't issue these passes yet; that lands with Phase 0's site connections.
+KRNL OS issues them to a member's connected browser (dev mode's site connections), and the overlay's **Test as** panel sends one with every call. It calls the handler at `/krnl-devmode` on the page's origin; if you mount it elsewhere, say so on the snippet with `data-mount="/your/path"`. How KRNL OS signs and rotates its keys: [docs/devmode.md](../../docs/devmode.md#the-pass).

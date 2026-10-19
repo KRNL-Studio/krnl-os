@@ -49,7 +49,7 @@ without a fresh signature, and devices would refuse it until the next signed dep
 Production and Preview: `ATLAS_DATABASE_URL`, `ATLAS_TOPIC_SECRET`, `CRON_SECRET`,
 `WORKOS_CLIENT_ID`, `WORKOS_API_KEY`, `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`,
 `VITE_SUPABASE_URL`, `VITE_SUPABASE_PUBLISHABLE_KEY`, `ATLAS_REALTIME_JWT_SECRET`. Production also has
-`ATLAS_PUBLIC_URL=https://os.krnl.studio`, and, once the KRNL OS GitHub App exists, its five
+`ATLAS_PUBLIC_URL=https://os.krnl.studio`, `ATLAS_DEVMODE_KEYS` (dev mode passes, [devmode.md](devmode.md#the-pass); Vault OS, project Atlas), and, once the KRNL OS GitHub App exists, its five
 `GITHUB_APP_*` and `GITHUB_WEBHOOK_SECRET` values ([github.md](github.md); until then GitHub shows as
 not configured). A cron calls `/api/jobs` every five minutes to run any
 scheduled function that is due.
