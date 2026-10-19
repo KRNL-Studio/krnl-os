@@ -4,6 +4,7 @@
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { Id } from '../convex/_generated/dataModel';
 import { attachmentName, attachFile, uploadTarget } from '../convex/filesAccess';
+import { MEDIA_TABLES } from '../convex/lib/media';
 import { newRoot, recordUpload, runQuery, runStorageMutation, type Storage, type StorageContext, type Tx, type UploadGrant } from './engine/runtime';
 import { base64OfHex, createBlobs, hexOfBase64, noteBlob, reserveQuota, storedFileOf, type Blobs, type Db, type Source, type StoredFile } from './blobs';
 
@@ -232,8 +233,7 @@ async function* chunksOf(tx: Tx, schema: string, uploadId: string, count: number
  */
 export async function sweepFiles(sql: Db, schema: string, blobs: Blobs, batch = 50): Promise<{ released: number; objectsRemoved: number; intentsCleared: number }> {
   const cutoff = Date.now() - ORPHAN_AFTER_MS;
-  const unclaimed = `not exists (select 1 from ${schema}.documents m where m.tbl = 'docMedia' and m.doc->'storageId' = to_jsonb(d.id))
-    and not exists (select 1 from ${schema}.documents m where m.tbl = 'boardMedia' and m.doc->'storageId' = to_jsonb(d.id))`;
+  const unclaimed = MEDIA_TABLES.map((t) => `not exists (select 1 from ${schema}.documents m where m.tbl = '${t}' and m.doc->'storageId' = to_jsonb(d.id))`).join(' and ');
   let released = 0; let objectsRemoved = 0; let intentsCleared = 0;
 
   // 1. Metadata nothing claims (no attachment, no board image) and older than a day.

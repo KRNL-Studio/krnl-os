@@ -5,6 +5,7 @@ import type { Doc, Id } from './_generated/dataModel';
 import { access, assertCanAt, atLeast, fail, memberOf, permsAt, requireMember } from './lib/access';
 import { visibleFolder } from './folders';
 import { takeVisible } from './lib/scan';
+import { claimsOf } from './lib/media';
 import { mintUploadUrl } from '../server/engine/runtime';
 
 const MAX_OP = 200_000; // one op's JSON; a pasted image is a hash, not bytes
@@ -263,9 +264,9 @@ export const addMedia = mutation({
   returns: v.union(v.string(), v.null()),
   handler: async (ctx, { boardId, name, storageId }) => {
     const { me } = await editable(ctx, boardId);
-    const docClaim = await ctx.db.query('docMedia').withIndex('by_storageId', q => q.eq('storageId', storageId)).first();
-    const boardClaim = await ctx.db.query('boardMedia').withIndex('by_storageId', q => q.eq('storageId', storageId)).first();
-    if (docClaim || (boardClaim && (boardClaim.boardId !== boardId || boardClaim.name !== name))) fail('forbidden', 'This file belongs to another attachment');
+    const claims = await claimsOf(ctx, storageId);
+    const boardClaim = claims.boardMedia[0];
+    if (claims.count !== claims.boardMedia.length || (boardClaim && (boardClaim.boardId !== boardId || boardClaim.name !== name))) fail('forbidden', 'This file belongs to another attachment');
     if (!/^[a-f0-9]{16,64}\.(png|jpe?g|gif|webp)$/.test(name)) fail('bad_request', 'Only images, named by their hash');
     const meta = await ctx.db.system.get('_storage', storageId);
     if (!meta || !/^image\/(png|jpeg|gif|webp)$/.test(meta.contentType ?? '')) {

@@ -13,6 +13,7 @@ taken from the running app; when one stops matching, fix the file.
 | Boards | [boards.md](boards.md) | `boards`, `board` | Rename a board |
 | Inbox | [inbox.md](inbox.md) | `inbox` | Renders (empty state) |
 | Agents and runs | [agents.md](agents.md) | `agents` | Renders (empty state) |
+| Dev mode: pencil, pins, issue screenshots | [devmode.md](devmode.md) | project `/devmode` | Connect cross-site, pin, read back; edges; phone and dark |
 
 `atlas-verify.mjs dogfood [--phone]` runs the checked-in issue, named agent/run, chat and
 disconnected changelog journey on a fresh schema, with API read-backs and cleanup. The script

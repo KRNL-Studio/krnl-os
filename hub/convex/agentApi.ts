@@ -33,6 +33,8 @@ import { takeVisible } from './lib/scan';
 import { openQueueJob } from './lib/workQueueState';
 import { linksOf } from './github';
 import { closestProject, freeKey, projectNamed, workspaceProjects } from './lib/projectKeys';
+import { claimsOf } from './lib/media';
+import { pinsForAgent } from './devmode';
 
 type Ctx = MutationCtx;
 type Args = Record<string, unknown>;
@@ -1077,6 +1079,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       ...(await issueOut(ctx, i, ac)),
       activity: await Promise.all(activity.map(async (x) => ({ by: x.github ? `${x.github.login ?? 'someone'} on GitHub` : await nameOf(ctx, x.authorId), kind: x.kind, text: x.body, at: new Date(x._creationTime).toISOString() }))),
       ...(await githubOf(ctx, i)),
+      ...(await pinsForAgent(ctx, i)),
     };
   },
 
@@ -1404,11 +1407,11 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   async board_image(ctx, me, a) {
     const b = await boardFor(ctx, me, a, 'edit');
     const storageId = need(a, 'storageId', 100) as Id<'_storage'>;
-    const docClaim = await ctx.db.query('docMedia').withIndex('by_storageId', (q) => q.eq('storageId', storageId)).first();
-    if (docClaim) fail('forbidden', 'That upload belongs to a document');
+    const claims = await claimsOf(ctx, storageId);
+    if (claims.count !== claims.boardMedia.length) fail('forbidden', 'That upload belongs to a document or an issue');
     // Ownership first: an upload already on a board is never deleted or re-pointed by
     // another board, whichever branch below would have removed it.
-    const claimed = await ctx.db.query('boardMedia').withIndex('by_storageId', (q) => q.eq('storageId', storageId)).first();
+    const claimed = claims.boardMedia[0];
     if (claimed && claimed.boardId !== b._id) fail('bad_request', 'That upload already belongs to another board');
     let meta: { _creationTime: number; sha256: string; size: number; contentType?: string } | null = null;
     try { meta = await ctx.db.system.get('_storage', storageId); } catch { meta = null; }
