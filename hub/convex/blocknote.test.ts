@@ -352,17 +352,35 @@ test('code inside italic: the code keeps its own span and the italic text around
   ]);
 });
 
-test('a link around code: the code sits outside the link, and the link resumes after it', () => {
-  expect(firstContent('[link `code` mid](https://example.com) end')).toEqual([
-    { type: 'link', href: 'https://example.com', content: [{ type: 'text', text: 'link ', styles: {} }] },
-    { type: 'text', text: 'code', styles: { code: true } },
-    { type: 'link', href: 'https://example.com', content: [{ type: 'text', text: ' mid', styles: {} }] },
+test('a link around code is one link: the URL stays, and the code is plain text inside it', () => {
+  expect(firstContent('[a `b` c](https://example.com) end')).toEqual([
+    { type: 'link', href: 'https://example.com', content: [{ type: 'text', text: 'a b c', styles: {} }] },
     { type: 'text', text: ' end', styles: {} },
   ]);
-  // A link whose whole text is code has no text left to link, so the code keeps its span alone.
-  expect(firstContent('[`code`](https://example.com) end')).toEqual([
-    { type: 'text', text: 'code', styles: { code: true } },
+  expect(firstContent('[`npm run lint`](https://example.com/lint) before a PR')).toEqual([
+    { type: 'link', href: 'https://example.com/lint', content: [{ type: 'text', text: 'npm run lint', styles: {} }] },
+    { type: 'text', text: ' before a PR', styles: {} },
+  ]);
+});
+
+test('a reference link around code behaves the same way', () => {
+  expect(firstContent('[`npm run lint`][lint] now\n\n[lint]: https://example.com/lint')).toEqual([
+    { type: 'link', href: 'https://example.com/lint', content: [{ type: 'text', text: 'npm run lint', styles: {} }] },
+    { type: 'text', text: ' now', styles: {} },
+  ]);
+  expect(firstContent('[a `b` c][ref] end\n\n[ref]: https://example.com/r')).toEqual([
+    { type: 'link', href: 'https://example.com/r', content: [{ type: 'text', text: 'a b c', styles: {} }] },
     { type: 'text', text: ' end', styles: {} },
+  ]);
+});
+
+test('a link inside bold keeps its bold, code included', () => {
+  expect(firstContent('**[bold `code` link](https://example.com)**')).toEqual([
+    {
+      type: 'link',
+      href: 'https://example.com',
+      content: [{ type: 'text', text: 'bold code link', styles: { bold: true } }],
+    },
   ]);
 });
 

@@ -209,18 +209,17 @@ function blockFailure(value: unknown, position: string) {
   return `Invalid document block content in block ${position} (${block.type})${start ? `: "${start}"` : ''}`;
 }
 
-/** Converts a block and its children. A block that cannot be stored is named by its position: its
- *  index from 1, after its parents' indexes (2.1 is the first child of block 2). */
-function blockNode(value: unknown, position: string, s: Schema): Node {
+/** Converts and checks one block and its children, and fails naming the first that cannot be stored.
+ *  A block is named by its position: its index from 1, after its parents' indexes (2.1 is the first
+ *  child of block 2). Only a refused document is checked this way, so valid writes pay for one check. */
+function locateBlock(value: unknown, position: string, s: Schema): void {
   try {
-    const node = blockToNode(value as never, s as never);
-    node.check();
-    return node;
+    blockToNode(value as never, s as never).check();
   } catch (error) {
     if (error instanceof Error && error.name === 'ConvexError') throw error;
     // A child that cannot be stored names itself; otherwise the block does.
     for (const [i, child] of ((value as { children?: unknown[] }).children ?? []).entries())
-      blockNode(child, `${position}.${i + 1}`, s);
+      locateBlock(child, `${position}.${i + 1}`, s);
     fail('bad_request', blockFailure(value, position));
   }
 }
@@ -235,12 +234,13 @@ export function blocksNode(blocks: unknown[]): Node {
         s.node(
           'blockGroup',
           null,
-          values.map((b, i) => blockNode(b, `${i + 1}`, s)),
+          values.map((b) => blockToNode(b as never, s as never)),
         ),
       ]),
     );
   } catch (error) {
     if (error instanceof Error && error.name === 'ConvexError') throw error;
+    values.forEach((value, i) => locateBlock(value, `${i + 1}`, s));
     fail('bad_request', 'Invalid document block content');
   }
 }
