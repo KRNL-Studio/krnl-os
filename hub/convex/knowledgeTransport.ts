@@ -48,6 +48,16 @@ function version(a: Args, key: string) {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 0) fail('bad_request', `Invalid ${key}`);
   return value;
 }
+/** Documents per export page. One is the default: a rich document can fill most of a serverless response
+ *  by itself, so a caller asks for more only when it knows its documents are small. A limit is the most a
+ *  page holds, so one above the maximum is served at the maximum: installed device kits ask for 50. */
+const EXPORT_PAGE = 1;
+export const EXPORT_PAGE_MAX = 10;
+function exportLimit(a: Args) {
+  const value = a.limit ?? EXPORT_PAGE;
+  if (typeof value !== 'number' || !Number.isInteger(value) || value < 1) fail('bad_request', 'limit must be a whole number, 1 or more');
+  return Math.min(value, EXPORT_PAGE_MAX);
+}
 function explicitCreation(a: Args) {
   if (a.create !== undefined && typeof a.create !== 'boolean') fail('bad_request', 'create must be a boolean');
   if (a.create !== true) return false;
@@ -218,8 +228,7 @@ export const context = internalQuery({
         projectId: project?._id,
         archived: archive.stage === 1,
         ...(folder ? { folderId: folder._id } : {}),
-        // A rich document can occupy most of a serverless response by itself.
-        paginationOpts: { numItems: 1, cursor: archive.cursor },
+        paginationOpts: { numItems: exportLimit(a), cursor: archive.cursor },
       });
       const isDone = scanned.isDone && archive.stage === 1;
       page = {

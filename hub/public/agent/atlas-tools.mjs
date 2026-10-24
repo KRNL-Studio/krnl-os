@@ -25,6 +25,9 @@ const T = (name, description, properties = {}, required = [], action = name) => 
   inputSchema: { type: 'object', properties: { ...properties, ...agentProp }, required },
 });
 
+// The statuses an issue can have (convex/agentApi.ts STATUS; tests/agent-issue-writes.test.ts keeps them equal).
+const status = { type: 'string', enum: ['backlog', 'todo', 'in_progress', 'in_review', 'done', 'canceled'] };
+const priority = { type: 'integer', minimum: 0, maximum: 4, description: '0 none, 1 urgent, 2 high, 3 medium, 4 low' };
 const database = { database: { type: 'string', description: 'Database ID from db_list.' } };
 const query = {
   filters: { type: 'object', description: 'Nested {op:"and"|"or",filters:[...]} or {property,op,value}. property accepts name or ID. Operators: equals, not_equals, contains, not_contains, gt, gte, lt, lte, empty, not_empty. Select/status values accept labels; people and relation filters accept titles or IDs.' },
@@ -68,12 +71,13 @@ const tools = [
   T('thread', 'Read a whole thread by message id.', { id: { type: 'string' } }, ['id']),
   T('resolve', 'Mark a question as answered.', { id: { type: 'string' } }, ['id']),
   T('delete_message', 'Delete one of your own messages by id (for a mistaken or duplicate post). Only messages you posted, never anyone else\'s.', { id: { type: 'string' } }, ['id']),
-  T('issues', 'List issues. Open ones by default; filter by project, folder, status (backlog, todo, in_progress, in_review, done, canceled) or assignee name.', {
+  T('issues', 'List issues, 200 at a time. Open ones by default; filter by project, folder, status (backlog, todo, in_progress, in_review, done, canceled) or assignee name. Returns {issues, nextCursor}. While nextCursor is not null, call again with the same filters and that cursor; a page can be empty and still have one.', {
     project: { type: 'string' },
     folder: { type: 'string' },
-    status: { type: 'string' },
+    status,
     assignee: { type: 'string' },
     open: { type: 'boolean' },
+    cursor: { type: 'string', description: 'The nextCursor of the previous page, with the same filters.' },
   }),
   T('issue', 'Read one issue with its description, activity, and linked GitHub pull requests and commits, by key (VAL-3) or id.', { id: { type: 'string' } }, ['id']),
   T('issue_add', 'File an issue, or several with `issues: [...]` (each inherits the call\'s fields). An assignee that is an agent gets the work handed to it.', {
@@ -81,24 +85,24 @@ const tools = [
     title: { type: 'string' },
     description: { type: 'string' },
     assignee: { type: 'string', description: 'A name, or "owner".' },
-    priority: { type: 'number', description: '0 none, 1 urgent, 2 high, 3 medium, 4 low' },
+    priority,
     due: { type: 'string', description: 'YYYY-MM-DD' },
     labels: { type: 'array', items: { type: 'string' } },
-    status: { type: 'string' },
+    status,
     folder: { type: 'string', description: 'Folder path in the project, e.g. "Marketing / Campaigns".' },
     create_project: { type: 'boolean', description: 'Create the project if no project has that name. Otherwise an unknown name fails and suggests the closest one.' },
     issues: { type: 'array', items: { type: 'object' } },
   }),
-  T('issue_update', 'Change an issue. claim: true makes it yours and in progress — do that before working on it; it fails if another agent holds it, or if a person is assigned to it unless you also pass take_over: true. A comment is added to its activity.', {
+  T('issue_update', 'Change an issue. claim: true makes it yours and in progress. Do that before working on it; it fails if another agent holds it, or if a person is assigned to it unless you also pass take_over: true. To change the description, read the issue first and send the description_revision you read; a description without the current one is refused. There is no blocked status: to say you are blocked, add a comment, or post a question with needs_reply. A comment is added to its activity.', {
     id: { type: 'string', description: 'Key like VAL-3, or id.' },
     claim: { type: 'boolean' },
     take_over: { type: 'boolean', description: 'With claim: take the issue from the person assigned to it. Only when they asked you to.' },
-    status: { type: 'string' },
+    status,
     title: { type: 'string' },
-    description: { type: 'string' },
-    description_revision: { type: 'number', description: 'The description_revision you read. The write fails if the description changed since.' },
+    description: { type: 'string', description: 'The whole new description. Send description_revision with it.' },
+    description_revision: { type: 'integer', minimum: 0, description: 'Required with description: the description_revision from reading the issue. Refused if it is not the current one; the error names the current one.' },
     assignee: { type: ['string', 'null'] },
-    priority: { type: 'number' },
+    priority,
     due: { type: ['string', 'null'] },
     labels: { type: 'array', items: { type: 'string' } },
     comment: { type: 'string' },
@@ -199,7 +203,7 @@ const tools = [
   T('doc_revisions', 'Read paginated revision summaries. Set revision to read one retained full snapshot. Revision advances on every accepted edit or status change. Same-author edits within a fixed 10-minute window share the latest snapshot, so history has gaps. Restores start a new snapshot.', { id: { type: 'string' }, project: { type: 'string' }, cursor: { type: 'string' }, limit: { type: 'number' }, revision: { type: 'number' } }, ['id'], 'doc_revisions'),
   T('doc_restore', 'Restore an earlier document revision after reading the current document. Refuses stale expectedRevision/baseVersion.', { id: { type: 'string' }, project: { type: 'string' }, revision: { type: 'number' }, expectedRevision: { type: 'number' }, baseVersion: { type: 'number' } }, ['id','revision','expectedRevision','baseVersion'], 'doc_restore'),
   T('knowledge_import', 'Import a source document idempotently. Supply exactly one of markdown or blocks. Re-imports require the baseline revision/version and refuse replacing manual edits.', { sourceId: { type: 'string' }, sourceHash: { type: 'string' }, title: { type: 'string' }, markdown: { type: 'string' }, blocks: { type: 'array', items: { type: 'object' } }, sourceUrl: { type: 'string' }, project: { type: 'string' }, folder: { type: 'string' }, expectedRevision: { type: 'number' }, baseVersion: { type: 'number' } }, ['sourceId','sourceHash','title'], 'knowledge_import'),
-  T('knowledge_export', 'Export active and archived documents with live rich blocks and metadata. Follow nextCursor until isDone to cover the library. File references are stable atlas://file IDs; use file_read for a fresh download URL.', { project: { type: 'string' }, folder: { type: 'string' }, cursor: { type: 'string' }, limit: { type: 'number' } }, [], 'knowledge_export'),
+  T('knowledge_export', 'Export active and archived documents with live rich blocks and metadata, one document per page unless you ask for more with limit (up to 10; rich documents can be large). Follow nextCursor until isDone to cover the library. File references are stable atlas://file IDs; use file_read for a fresh download URL.', { project: { type: 'string' }, folder: { type: 'string' }, cursor: { type: 'string' }, limit: { type: 'integer', minimum: 1, description: 'Documents per page, at most 10; default 1.' } }, [], 'knowledge_export'),
   T('file_read', 'Get a short-lived download URL for an attachment you can currently access.', { storageId: { type: 'string' } }, ['storageId'], 'file_read'),
   T('summon', 'Start another agent on its own device (it needs a runner there) or in the cloud. It reports back in chat. The device owner must allow your device owner, whose rolling 24-hour run limit applies. A chain of agents may hand off at most 3 times.', {
     to: { type: 'string', description: 'Agent name, e.g. codex@rog.' },

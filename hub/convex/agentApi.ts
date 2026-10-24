@@ -17,7 +17,7 @@ import { keepSession, resumeStillFits } from './lib/sessions';
 import { keyFor, newSecret, sha256 } from './keys';
 import { limiter } from './agentLimits';
 import { assertCanWrite, postMessage, removeMessage } from './messages';
-import { commentOn, createIssue, updateIssue } from './issues';
+import { commentOn, createIssue, shown, updateIssue, validPriority } from './issues';
 import { claimWork, listWork, submitWork } from './workQueue';
 import { createDoc } from './docs';
 import { historyOwner, searchHistory, searchLabels, sessionWindow } from './history';
@@ -39,10 +39,13 @@ import { pinsForAgent } from './devmode';
 type Ctx = MutationCtx;
 type Args = Record<string, unknown>;
 
-const STATUS = ['backlog', 'todo', 'in_progress', 'in_review', 'done', 'canceled'] as const;
+export const STATUS = ['backlog', 'todo', 'in_progress', 'in_review', 'done', 'canceled'] as const;
 type Status = (typeof STATUS)[number];
-// Words agents already use for task states.
-const STATUS_ALIASES: Record<string, Status> = { doing: 'in_progress', blocked: 'in_review', open: 'todo', review: 'in_review', cancelled: 'canceled' };
+// Other words for a status, only where they mean the same thing. There is no alias for "blocked": it is
+// not a state an issue can be in here, so it is refused (statusArg) rather than filed under another one.
+const STATUS_ALIASES: Record<string, Status> = { doing: 'in_progress', review: 'in_review', cancelled: 'canceled' };
+/** How many issues one `issues` call returns; `nextCursor` continues the list. */
+export const ISSUES_PAGE = 200;
 
 const str = (a: Args, k: string, max = 20000) => {
   const x = a[k];
@@ -51,6 +54,39 @@ const str = (a: Args, k: string, max = 20000) => {
   return x.slice(0, max);
 };
 const need = (a: Args, k: string, max?: number) => str(a, k, max) ?? fail('bad_request', `${k} is required`);
+
+// Fixed-set arguments are checked, never bent into range: a value that is not allowed is refused with
+// the field and what it may be, so the agent can correct it (and nothing reaches the database layer,
+// which would answer "Something went wrong"). Absent and null both mean "not given".
+const given = (x: unknown) => x !== undefined && x !== null && x !== '';
+
+function statusArg(a: Args): Status | undefined {
+  const x = a.status;
+  if (!given(x)) return undefined;
+  const word = typeof x === 'string' ? x.trim().toLowerCase() : '';
+  const status = (STATUS as readonly string[]).includes(word) ? (word as Status) : Object.prototype.hasOwnProperty.call(STATUS_ALIASES, word) ? STATUS_ALIASES[word] : undefined;
+  if (!status)
+    fail('bad_request', `status must be one of ${STATUS.join(', ')}; got ${shown(x)}. To say you are blocked, comment on the issue or post a question with needs_reply: there is no blocked status.`);
+  return status;
+}
+
+function priorityArg(a: Args): number | undefined {
+  if (!given(a.priority)) return undefined;
+  return validPriority(a.priority);
+}
+
+function labelsArg(a: Args): string[] | undefined {
+  if (a.labels === undefined || a.labels === null) return undefined;
+  if (!Array.isArray(a.labels) || !a.labels.every((l) => typeof l === 'string')) fail('bad_request', 'labels must be a list of text');
+  return a.labels;
+}
+
+function flag(a: Args, k: string, otherwise = false): boolean {
+  const x = a[k];
+  if (x === undefined || x === null) return otherwise;
+  if (typeof x !== 'boolean') fail('bad_request', `${k} must be true or false; got ${shown(x)}`);
+  return x;
+}
 async function filterAsync<T>(rows: T[], keep: (x: T) => Promise<boolean>) {
   const out: T[] = [];
   for (const x of rows) if (await keep(x)) out.push(x);
@@ -210,6 +246,55 @@ async function* issueProjects(ctx: Ctx, me: Doc<'members'>, project?: Doc<'proje
   const rows = await Promise.all([...visible].map((id) => ctx.db.get('projects', id)));
   const mine = rows.filter((p): p is Doc<'projects'> => !!p && p.workspaceId === me.workspaceId);
   yield* mine.sort((x, y) => x.order - y.order);
+}
+
+// ------------------------------------------------------------ writing a description
+
+async function issueKey(ctx: QueryCtx, i: Doc<'issues'>) {
+  return `${(await ctx.db.get('projects', i.projectId))?.key}-${i.number}`;
+}
+
+/** A description is replaced whole, so a write must say which version it was made from. Without that, an
+ *  agent that never read the issue wipes what a person wrote since; an out-of-date one, the same. Either is
+ *  refused with the revision to read against. Returns the revision to hand to updateIssue. */
+function descriptionGuard(a: Args, i: Doc<'issues'>, description: string | undefined, key: string): number | undefined {
+  const sent = a.description_revision;
+  if (given(sent) && (typeof sent !== 'number' || !Number.isInteger(sent) || sent < 0))
+    fail('bad_request', `description_revision must be a whole number: the description_revision that issue returned; got ${shown(sent)}`);
+  if (description === undefined) return undefined;
+  const current = i.descriptionRevision ?? 0;
+  if (!given(sent))
+    fail('bad_request', `Sending a description needs description_revision. ${key} is at revision ${current}. Read the issue first (issue), put your change into the description you read, then send it with description_revision ${current}.`);
+  if (sent !== current)
+    fail('bad_request', `description_revision ${shown(sent)} is out of date: the description of ${key} is now at revision ${current}. Read the issue first, put your change into its current description, then send it with description_revision ${current}.`);
+  return current;
+}
+
+// ------------------------------------------------------------ paging the issue list
+
+/** Where a page of `issues` stopped: the last row it passed, in the walk's own order. `scope` ties it to the
+ *  filters it was made for. An agent treats it as opaque. */
+type IssueCursor = { scope: string; p: string; s: number; r: number; t: number; i: string };
+
+function cursorAfter(i: Doc<'issues'>, scope: string): string {
+  const c: IssueCursor = { scope, p: i.projectId, s: STATUS.indexOf(i.status), r: i.rank, t: i._creationTime, i: i._id };
+  return JSON.stringify(c);
+}
+
+function issueCursor(raw: unknown, scope: string): IssueCursor | undefined {
+  if (!given(raw)) return undefined;
+  const bad = (): never => fail('bad_request', 'cursor is not one that issues returned. Start again without it.');
+  if (typeof raw !== 'string' || raw.length > 4000) return bad();
+  let c: Partial<IssueCursor> | null;
+  try {
+    c = JSON.parse(raw);
+  } catch {
+    return bad();
+  }
+  if (!c || typeof c !== 'object' || typeof c.scope !== 'string' || typeof c.p !== 'string' || typeof c.i !== 'string') return bad();
+  if (!Number.isInteger(c.s) || c.s! < 0 || c.s! >= STATUS.length || !Number.isFinite(c.r) || !Number.isFinite(c.t)) return bad();
+  if (c.scope !== scope) fail('bad_request', 'cursor was made for a different listing. Send the same project, folder, status, assignee and open as before, or start again without it.');
+  return c as IssueCursor;
 }
 
 /** The project an agent named, by id, name or key. Only project_add creates one: anywhere else a
@@ -1025,38 +1110,59 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   async issues(ctx, me, a) {
     const project = await projectFor(ctx, me, str(a, 'project'));
     const assignee = await memberFor(ctx, me, str(a, 'assignee'));
-    const statusIn = str(a, 'status', 20);
-    const status = statusIn ? (STATUS_ALIASES[statusIn] ?? statusIn) : undefined;
-    const open = a.open !== false;
+    const status = statusArg(a);
+    const open = flag(a, 'open', true);
     const ac = access(ctx, me);
     const folder = await folderFor(ac, project, str(a, 'folder', 200));
+    // A cursor only means something for the listing it came from.
+    const scope = JSON.stringify([me._id, project?._id ?? null, assignee?._id ?? null, status ?? null, open, folder?._id ?? null]);
+    const at = issueCursor(a.cursor, scope);
     // Work is bounded however many projects there are: at most this many issue documents are read.
     const READ_LIMIT = 1000;
     const wanted = (i: Doc<'issues'>) =>
       (status ? i.status === status : !open || (i.status !== 'done' && i.status !== 'canceled')) && (!folder || i.folderId === folder._id);
+    // The walk's order, which a cursor resumes: projects in their order, then status, then rank (or, for
+    // an assignee, creation order). Rows the cursor has passed are skipped, and the index starts near it.
+    const passed = (i: Doc<'issues'>) => i._creationTime < at!.t || (i._creationTime === at!.t && i._id <= at!.i);
     async function* candidates() {
       if (assignee) {
-        yield* project
-          ? ctx.db.query('issues').withIndex('by_projectId_and_assigneeId', (q) => q.eq('projectId', project._id).eq('assigneeId', assignee._id))
-          : ctx.db.query('issues').withIndex('by_workspaceId_and_assigneeId', (q) => q.eq('workspaceId', me.workspaceId).eq('assigneeId', assignee._id));
+        const rows = project
+          ? ctx.db.query('issues').withIndex('by_projectId_and_assigneeId', (q) => { const r = q.eq('projectId', project._id).eq('assigneeId', assignee._id); return at ? r.gte('_creationTime', at.t) : r; })
+          : ctx.db.query('issues').withIndex('by_workspaceId_and_assigneeId', (q) => { const r = q.eq('workspaceId', me.workspaceId).eq('assigneeId', assignee._id); return at ? r.gte('_creationTime', at.t) : r; });
+        for await (const i of rows) if (!at || !passed(i)) yield i;
         return;
       }
+      let reached = !at;
       for await (const p of issueProjects(ctx, me, project)) {
+        if (!reached && p._id !== at!.p) continue;
+        reached = true;
         // A project whose issues this agent cannot view is not read at all.
         if (!atLeast((await ac.perms(p._id)).issues, 'view')) continue;
-        for (const s of STATUS) {
+        for (const [n, s] of STATUS.entries()) {
           if (status ? s !== status : open && (s === 'done' || s === 'canceled')) continue;
-          yield* ctx.db.query('issues').withIndex('by_projectId_and_status_and_rank', (q) => q.eq('projectId', p._id).eq('status', s));
+          const here = at?.p === p._id && at.s === n;
+          if (at?.p === p._id && n < at.s) continue;
+          const rows = ctx.db.query('issues').withIndex('by_projectId_and_status_and_rank', (q) => { const r = q.eq('projectId', p._id).eq('status', s); return here ? r.gte('rank', at.r) : r; });
+          for await (const i of rows) if (!here || i.rank > at.r || !passed(i)) yield i;
         }
       }
+      if (!reached) fail('bad_request', 'That cursor points at a project that is not in this listing any more. Start again without it.');
     }
-    const { rows: found } = await takeVisible(candidates(), 200, async (i) => wanted(i) && (await ac.can(i, 'issues', 'view')), READ_LIMIT);
+    // `last` is the row the walk has judged most recently: a page stopped by the read budget (all refused
+    // rows) resumes after it, so a long run of rows this agent cannot see is passed, not read again.
+    const seen: { last?: Doc<'issues'> } = {};
+    const { rows: found, truncated } = await takeVisible(candidates(), ISSUES_PAGE, async (i) => {
+      seen.last = i;
+      return wanted(i) && (await ac.can(i, 'issues', 'view'));
+    }, READ_LIMIT);
     const out = [];
     for (const i of found) {
       const o = await issueOut(ctx, i, ac);
       out.push({ ...o, description: undefined });
     }
-    return out;
+    // A full page ended on a row it did not return (the next visible one), so it resumes after its last.
+    const resumeAfter = found.length === ISSUES_PAGE ? found[found.length - 1] : seen.last;
+    return { issues: out, nextCursor: truncated && resumeAfter ? cursorAfter(resumeAfter, scope) : null };
   },
 
   async issue(ctx, me, a) {
@@ -1077,20 +1183,19 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     for (const item of items.slice(0, 50)) {
       const merged = { ...a, ...item };
       // A new project only when asked for: a mistyped name must not become one.
-      const project = (await projectFor(ctx, me, str(merged, 'project') ?? fail('bad_request', 'project is required'), merged.create_project === true))!;
+      const project = (await projectFor(ctx, me, str(merged, 'project') ?? fail('bad_request', 'project is required'), flag(merged, 'create_project')))!;
       const folder = await folderFor(access(ctx, me), project, str(merged, 'folder', 200));
       const assignee = await memberFor(ctx, me, str(merged, 'assignee'));
-      const statusIn = str(merged, 'status', 20);
       const r = await createIssue(ctx, me, {
         projectId: project._id,
         folderId: folder?._id,
         title: need(merged, 'title', 300),
         description: str(merged, 'description'),
-        status: statusIn ? (STATUS_ALIASES[statusIn] ?? statusIn) : undefined,
-        priority: typeof merged.priority === 'number' ? merged.priority : undefined,
+        status: statusArg(merged),
+        priority: priorityArg(merged),
         assigneeId: assignee?._id,
         dueDate: str(merged, 'due', 10),
-        labels: Array.isArray(merged.labels) ? (merged.labels as string[]) : undefined,
+        labels: labelsArg(merged),
       });
       made.push(r);
     }
@@ -1099,7 +1204,15 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
 
   async issue_update(ctx, me, a) {
     const i = await issueFor(ctx, me, need(a, 'id'));
-    if (a.claim === true) {
+    // Everything sent is checked before anything is written, so a refused call changes nothing.
+    const claim = flag(a, 'claim');
+    const takeOver = flag(a, 'take_over');
+    const status = statusArg(a);
+    const priority = priorityArg(a);
+    const labels = labelsArg(a);
+    const description = str(a, 'description');
+    const descriptionRevision = descriptionGuard(a, i, description, await issueKey(ctx, i));
+    if (claim) {
       if (openQueueJob(i)) await claimWork(ctx, me, i._id);
       else {
         const holder = i.assigneeId ? await ctx.db.get('members', i.assigneeId) : null;
@@ -1107,24 +1220,23 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
           fail('conflict', `${holder.name} already holds this issue`);
         }
         // A person's issue is theirs until they hand it over, or the agent says plainly that it takes it.
-        if (holder && holder._id !== me._id && holder.kind === 'human' && !holder.removed && a.take_over !== true) {
+        if (holder && holder._id !== me._id && holder.kind === 'human' && !holder.removed && !takeOver) {
           fail('conflict', `This issue is assigned to ${holder.name}. Ask them first, or pass take_over: true to take it from them.`);
         }
         await updateIssue(ctx, me, i._id, { assigneeId: me._id, status: 'in_progress' });
       }
       await setStatus(ctx, me, { doing: `working on ${(await issueOut(ctx, i, access(ctx, me))).key}` });
     }
-    const statusIn = str(a, 'status', 20);
     const assigneeRef = a.assignee === null ? null : str(a, 'assignee');
     await updateIssue(ctx, me, i._id, {
       title: str(a, 'title', 300),
-      description: str(a, 'description'),
-      descriptionRevision: typeof a.description_revision === 'number' ? a.description_revision : undefined,
-      status: statusIn ? (STATUS_ALIASES[statusIn] ?? statusIn) : undefined,
-      priority: typeof a.priority === 'number' ? a.priority : undefined,
+      description,
+      descriptionRevision,
+      status,
+      priority,
       assigneeId: assigneeRef === null ? null : assigneeRef ? (await memberFor(ctx, me, assigneeRef))!._id : undefined,
       dueDate: a.due === null ? null : str(a, 'due', 10),
-      labels: Array.isArray(a.labels) ? (a.labels as string[]) : undefined,
+      labels,
     });
     const comment = str(a, 'comment');
     if (comment) await commentOn(ctx, me, i._id, await linkMentions(ctx, me, comment));

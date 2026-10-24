@@ -55,7 +55,7 @@ test('a key two projects already share never resolves to one of them silently', 
   );
   await expect(agent('issues', { project: 'ATL' })).rejects.toThrow(/more than one project: Atlas, Atlantic/);
   // Names still resolve, and so do issue ids.
-  expect((await agent('issues', { project: 'Atlantic' })).map((i: { title: string }) => i.title)).toEqual([
+  expect((await agent('issues', { project: 'Atlantic' })).issues.map((i: { title: string }) => i.title)).toEqual([
     'In Atlantic',
   ]);
 });

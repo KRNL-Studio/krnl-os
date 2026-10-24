@@ -432,6 +432,50 @@ test('paginated public exports include active and archived live PM pages and hon
   expect(new Set(scoped.map((doc) => doc._id))).toEqual(new Set([active.id, archived.id]));
 });
 
+test('an export page holds the number of documents asked for, one by default, and every document comes once', async () => {
+  const { owner, call, create } = await world();
+  const made = [];
+  for (const title of ['One', 'Two', 'Three', 'Four', 'Five']) made.push(await create(title));
+  // Two of them archived: they come after the active ones, in pages of their own.
+  for (const doc of made.slice(3)) await owner.mutation(api.docs.update, { docId: doc.id, archived: true });
+  const collect = async (args: Record<string, unknown>) => {
+    const pages: string[][] = [];
+    let cursor: string | null = null;
+    do {
+      const page: Reply = await call('knowledge_export', { ...args, ...(cursor ? { cursor } : {}) });
+      expect(page.status, JSON.stringify(page.error)).toBe(200);
+      pages.push(page.result.documents.map((doc: { _id: string }) => doc._id));
+      cursor = page.result.nextCursor;
+      expect(page.result.isDone).toBe(cursor === null);
+      expect(pages.length).toBeLessThan(20);
+    } while (cursor);
+    return pages;
+  };
+  const everyone = new Set(made.map((doc) => doc.id));
+  const one = await collect({});
+  expect(Math.max(...one.map((page) => page.length))).toBe(1);
+  expect(new Set(one.flat())).toEqual(everyone);
+  const two = await collect({ limit: 2 });
+  expect(Math.max(...two.map((page) => page.length))).toBe(2);
+  expect(two.flat()).toHaveLength(5);
+  expect(new Set(two.flat())).toEqual(everyone);
+  expect(two.length).toBeLessThan(one.length);
+  const wide = await collect({ limit: 10 });
+  expect(wide.flat()).toHaveLength(5);
+  expect(new Set(wide.flat())).toEqual(everyone);
+  for (const limit of [0, 1.5, -1, '2', true]) {
+    const refused = await call('knowledge_export', { limit });
+    expect([String(limit), refused.status]).toEqual([String(limit), 400]);
+    expect(refused.error).toMatchObject({ code: 'bad_request', message: 'limit must be a whole number, 1 or more' });
+  }
+  // Installed device kits ask for 50: above the maximum is served at the maximum, not refused.
+  for (let n = 0; n < 9; n++) await create(`More ${n}`);
+  const many = await call('knowledge_export', { limit: 50 });
+  expect(many.status, JSON.stringify(many.error)).toBe(200);
+  expect(many.result.documents).toHaveLength(10);
+  expect(many.result.isDone).toBe(false);
+});
+
 test('exports include owned attachment metadata and canonicalize only recognized live media/link destinations', async () => {
   const { t, owner, workspaceId, keyId, caller, create, read } = await world();
   const page = await create('Attachment page');
