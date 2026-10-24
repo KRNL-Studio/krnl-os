@@ -154,6 +154,8 @@ export const cascade: Record<TableNames, Entry> = {
   issueDescriptions: { parents: [under('issues', 'by_issueId_and_revision', 'issueId')] },
   issueActivity: { parents: [under('issues', 'by_issueId', 'issueId')] },
   issueMedia: { files: ['storageId'], parents: [under('issues', 'by_issueId', 'issueId')] },
+  // A person's saved filters go with their project; they point at no issue.
+  issueViews: { parents: [under('projects', 'by_projectId_and_memberId', 'projectId')] },
   sites: { parents: [under('projects', 'by_projectId', 'projectId')] },
   siteConnections: { parents: [under('sites', 'by_siteId_and_memberId', 'siteId')] },
   pins: { parents: [under('issues', 'by_issueId', 'issueId'), under('sites', 'by_siteId_and_route', 'siteId')] },

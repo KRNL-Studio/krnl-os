@@ -196,6 +196,12 @@ async function seed() {
   const issue = await alice.mutation(api.issues.create, { projectId, title: `Issue ${CANARY} ${FIND}`, description: `Details ${CANARY}`, assigneeId: hostId });
   await alice.mutation(api.issues.update, { issueId: issue.id, description: `Revised ${CANARY}` });
   await alice.mutation(api.issues.comment, { issueId: issue.id, body: `Comment ${CANARY}` });
+  await alice.mutation(api.issueViews.save, {
+    projectId,
+    name: `View ${CANARY}`,
+    view: { q: CANARY, who: 'all', folder: 'all', pins: false, labels: [CANARY.toLowerCase()], priorities: [2], statuses: ['todo'], sort: { by: 'title', dir: 'asc' } },
+  });
+  const issueViewId = (await alice.query(api.issueViews.list, { projectId }))[0]._id;
   const docId = await alice.mutation(api.docs.create, { workspaceId, projectId, title: `Doc ${CANARY} ${FIND}` });
   await alice.mutation(api.folders.file, { kind: 'doc', id: docId, folderId });
   const boardId = await alice.mutation(api.boards.create, { workspaceId, projectId, name: `Board ${CANARY}` });
@@ -345,6 +351,7 @@ async function seed() {
     channels: channelId,
     messages: messageId,
     issues: issue.id,
+    issueViews: issueViewId,
     docs: docId,
     boards: boardId,
     databases: databaseId,

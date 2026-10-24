@@ -110,16 +110,37 @@ export default async ({ page: tab, state, url, settle, shot, rpc }) => {
     const rows = tab.getByRole('main');
     await rows.getByText('Spinning wheel never stops').first().waitFor({ timeout: 15_000 });
     await rows.getByText('Write the launch checklist').first().waitFor();
-    const pins = tab.getByRole('button', { name: 'Pins', exact: true });
-    check((await pins.getAttribute('aria-pressed')) === 'false', 'Pins starts pressed');
+    // On a phone the Pins button is in the Filter sheet, which is opened and closed round each use.
+    const sheet = tab.getByRole('dialog', { name: 'Filter and sort' });
+    const withPins = async (act) => {
+      if (touch) {
+        await tab.getByRole('button', { name: /^Filter(,|$)/ }).tap();
+        await sheet.waitFor();
+      }
+      const result = await act(tab.getByRole('button', { name: 'Pins', exact: true }));
+      if (touch) {
+        await tab.keyboard.press('Escape');
+        await sheet.waitFor({ state: 'hidden' });
+      }
+      return result;
+    };
+    const press = (pins) => (touch ? pins.tap() : pins.click());
+    check((await withPins((pins) => pins.getAttribute('aria-pressed'))) === 'false', 'Pins starts pressed');
     await shot('devmode-find-6-issues');
-    await (touch ? pins.tap() : pins.click());
-    check((await pins.getAttribute('aria-pressed')) === 'true', 'Pins did not press');
+    await withPins(async (pins) => {
+      await press(pins);
+      // The filter lives in the address, which the router shows a moment after the tap.
+      const pressed = await tab
+        .getByRole('button', { name: 'Pins', exact: true, pressed: true })
+        .waitFor({ timeout: 5_000 })
+        .then(() => true, () => false);
+      check(pressed, 'Pins did not press');
+    });
     await rows.getByText('Save does nothing').first().waitFor();
     check(!(await rows.getByText('Spinning wheel never stops').count()), 'Pins left an issue without the pin label');
     check(!(await rows.getByText('Write the launch checklist').count()), 'Pins left the seeded issue');
     await shot('devmode-find-7-pins-only');
-    await (touch ? pins.tap() : pins.click());
+    await withPins(press);
     await rows.getByText('Write the launch checklist').first().waitFor();
     check(await rows.getByText('Spinning wheel never stops').first().isVisible(), 'turning Pins off did not bring the issues back');
     // API read-back: the label is what the filter used.

@@ -7,6 +7,7 @@ import { internal } from './_generated/api';
 import { issueStatus } from './schema';
 import { access, atLeast, fail, isAdmin, memberOf, requireMember } from './lib/access';
 import { takeVisible } from './lib/scan';
+import { addActivity } from './lib/issueActivity';
 import { createIssue, moveFromGitHub, LABEL_MAX, LABELS_MAX } from './issues';
 import { githubConfig, gh, installationToken, issueKeys, signState, type Digest, type GitHubRepo } from './lib/github';
 
@@ -521,8 +522,7 @@ async function onPull(ctx: MutationCtx, d: Extract<Digest, { kind: 'pull' }>) {
       number: d.number,
       ...fields,
     });
-    await ctx.db.insert('issueActivity', {
-      issueId: issue._id,
+    await addActivity(ctx, issue._id, {
       github: { login: d.author, url: d.url },
       kind: 'change',
       body: `linked pull request ${d.repo.fullName}#${d.number}: ${d.title}`,

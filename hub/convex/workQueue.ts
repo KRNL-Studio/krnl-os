@@ -5,6 +5,7 @@ import type { Doc, Id } from './_generated/dataModel';
 import schema from './schema';
 import { access, assertCanAt, atLeast, fail, memberOf, requireMember } from './lib/access';
 import { takeVisible } from './lib/scan';
+import { addActivity } from './lib/issueActivity';
 import { updateIssue } from './issues';
 import { notify } from './lib/notify';
 import { OPEN_JOB_STATES } from './lib/workQueueState';
@@ -62,7 +63,7 @@ async function blocked(ctx: Ctx, me: Doc<'members'>, issue: Doc<'issues'>, job: 
   return false;
 }
 async function activity(ctx: MutationCtx, me: Doc<'members'>, issue: Doc<'issues'>, body: string) {
-  await ctx.db.insert('issueActivity', { issueId: issue._id, authorId: me._id, kind: 'change', body });
+  await addActivity(ctx, issue._id, { authorId: me._id, kind: 'change', body });
 }
 
 export async function listWork(ctx: Ctx, me: Doc<'members'>, projectId: Id<'projects'>) {
