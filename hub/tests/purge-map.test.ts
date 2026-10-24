@@ -234,6 +234,15 @@ describe('what each root takes with it', () => {
       for (const n of list) expect(reachableFrom(root as never).has(n as never), `${root} -> ${n}`).toBe(true);
   });
 
+  test('a message does not take its replies with it', () => {
+    // A reply is reached from its channel and its workspace, never from the root of its thread.
+    const below = (table: string) => edgesOf(table as never).map((e) => e.child as string);
+    expect(below('messages')).not.toContain('messages');
+    expect(below('channels')).toContain('messages');
+    expect(below('workspaces')).toContain('messages');
+    expect(cascade.messages.references).toHaveProperty('parentId');
+  });
+
   test('every root has something beneath it', () => {
     for (const t of rootTables) expect(edgesOf(t as never).length, t).toBeGreaterThan(0);
   });

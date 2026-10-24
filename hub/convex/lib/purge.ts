@@ -1,8 +1,10 @@
+import { ConvexError } from 'convex/values';
 import { components, internal } from '../_generated/api';
 import type { Doc, Id, TableNames } from '../_generated/dataModel';
 import type { MutationCtx } from '../_generated/server';
 import { storedFilesIn } from '../../server/engine/runtime';
 import { claimsOf } from './media';
+import { takeVisible } from './scan';
 
 /*
  * Deleting for good. Nothing here is reachable from a client: `purge` runs inside the internal
@@ -129,12 +131,14 @@ export const cascade: Record<TableNames, Entry> = {
   },
   messages: {
     root: 'message',
-    parents: [
-      inWorkspace('by_workspaceId'),
-      under('channels', 'by_channelId', 'channelId'),
-      under('messages', 'by_parentId', 'parentId'),
-    ],
-    references: { issueId: 'a chat line about an issue stays in its channel when the issue goes' },
+    // No link from a thread root to its replies: purging one message must not take other people's
+    // replies with it. A root that still has replies is refused (see `refusalFor`). A channel or a
+    // workspace takes every message, replies included, through its own link.
+    parents: [inWorkspace('by_workspaceId'), under('channels', 'by_channelId', 'channelId')],
+    references: {
+      issueId: 'a chat line about an issue stays in its channel when the issue goes',
+      parentId: 'a root with replies is refused, so no reply is left pointing at a root that went',
+    },
   },
 
   // Issues, and what is filed against them.
@@ -315,7 +319,9 @@ type Frame = { table: TableNames; id: string; row: Row | null; edge: number };
  * access refuses nothing, and there is no visibility to walk with takeVisible. It reads every row.
  */
 type Loose = {
-  query(table: string): { withIndex(index: string, range: (q: any) => any): { take(n: number): Promise<Row[]> } };
+  query(table: string): {
+    withIndex(index: string, range: (q: any) => any): { take(n: number): Promise<Row[]> } & AsyncIterable<Row>;
+  };
   get(table: string, id: string): Promise<Row | null>;
   delete(table: string, id: string): Promise<void>;
 };
@@ -450,6 +456,85 @@ async function pass(ctx: MutationCtx, root: PurgeRoot, counts: Counts): Promise<
   return true;
 }
 
+/* ------------------------------------------------------------------ what a purge refuses */
+
+/** A run in either of these states is still wanted by a device's runner. */
+const LIVE_RUNS: Doc<'runs'>['status'][] = ['queued', 'running'];
+/** How many live runs are counted before the answer is "that many or more". */
+const LIVE_RUNS_SHOWN = 100;
+
+/**
+ * Whether a row hangs beneath the root. It follows the row's own links upward, through the same map
+ * the walk goes down: a link where the row holds its parent's id in a field. Links that point down
+ * from a parent (held) are not followed. The workspace link is skipped unless the root is a workspace,
+ * since every row is in one.
+ */
+async function isBeneath(db: Loose, table: TableNames, row: Row, root: PurgeRoot, seen = new Set<string>()) {
+  if (seen.has(keyOf(table, row._id))) return false;
+  seen.add(keyOf(table, row._id));
+  for (const link of cascade[table].parents) {
+    if ('held' in link || link.keep) continue;
+    const field = Object.keys(link.eq).find((f) => link.eq[f] === '_id');
+    const id = field ? row[field] : undefined;
+    if (typeof id !== 'string') continue;
+    if (link.parent === ROOTS[root.kind] && id === root.id) return true;
+    if (link.parent === 'workspaces') continue;
+    const parent = await db.get(link.parent, id);
+    if (parent && (await isBeneath(db, link.parent, parent, root, seen))) return true;
+  }
+  return false;
+}
+
+/**
+ * The queued and running runs beneath the root. Purge deletes runs with everything else, and a run
+ * that a device is working on would vanish under its runner. Reading every run of the workspace in
+ * those two states is bounded by what can be live at once; each is then placed under the root or not.
+ */
+async function liveRunsUnder(ctx: MutationCtx, root: PurgeRoot) {
+  const none = { count: 0, more: false };
+  const table = ROOTS[root.kind];
+  // An account, a doc, a database and a board have no run beneath them.
+  if (!reachableFrom(table).has('runs')) return none;
+  const db = loose(ctx);
+  const workspaceId = root.kind === 'workspace' ? root.id : (await db.get(table, root.id))?.workspaceId;
+  // The root is already gone: this purge was started before and checked then.
+  if (typeof workspaceId !== 'string') return none;
+  let count = 0;
+  let more = false;
+  for (const status of LIVE_RUNS) {
+    const found = await takeVisible(
+      db
+        .query('runs')
+        .withIndex('by_workspaceId_and_status', (q) => q.eq('workspaceId', workspaceId).eq('status', status)),
+      LIVE_RUNS_SHOWN - count,
+      (run) => isBeneath(db, 'runs', run, root),
+    );
+    count += found.rows.length;
+    more ||= found.truncated;
+  }
+  return { count, more };
+}
+
+/**
+ * Why this root cannot be purged now, or null. Checked when a purge starts, before anything is
+ * written, so a refusal changes nothing.
+ * - A message with replies: its replies are other people's, and are not taken with it. Step 2 leaves
+ *   an empty "deleted" line there instead. Once the last reply is gone, the message can be purged.
+ * - A live run beneath the root: stop it first.
+ */
+export async function refusalFor(ctx: MutationCtx, root: PurgeRoot): Promise<string | null> {
+  if (root.kind === 'message') {
+    const reply = await loose(ctx)
+      .query('messages')
+      .withIndex('by_parentId', (q) => q.eq('parentId', root.id))
+      .take(1);
+    if (reply.length) return 'This message has replies; step 2 replaces it with a deleted line instead';
+  }
+  const live = await liveRunsUnder(ctx, root);
+  if (live.count) return `Stop the runs on this first (${live.count}${live.more ? '+' : ''} running or queued)`;
+  return null;
+}
+
 /* ------------------------------------------------------------------ calls */
 
 export type PurgeProgress = {
@@ -476,6 +561,8 @@ export async function purge(
   if (options.deletionId && !log)
     return { deletionId: options.deletionId, done: true, removed: { rows: 0, files: 0, bytes: 0 } };
   if (!log) {
+    const why = await refusalFor(ctx, root);
+    if (why) throw new ConvexError({ code: 'conflict', message: why });
     const table = ROOTS[root.kind];
     // A workspace or an account is logged apart from any workspace, so its row outlasts it.
     const workspaceId =

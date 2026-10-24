@@ -12,7 +12,7 @@ import postgres from 'postgres';
 import { afterAll, describe, expect, test } from 'vitest';
 import { api, internal } from './_generated/api';
 import type { Id } from './_generated/dataModel';
-import { PURGE_BATCH, type PurgeRoot } from './lib/purge';
+import { PURGE_BATCH, refusalFor, type PurgeRoot } from './lib/purge';
 import { setup, signIn } from '../tests/setup';
 import { recordUpload } from '../server/engine/runtime';
 import { appModules } from '../server/modules';
@@ -375,17 +375,25 @@ async function world() {
         family('channel'),
         family('message'),
       );
+      // Each reply is another person's own, so each has its own tag: purging the root takes none of them.
       const replies = [];
-      for (const body of ['First reply', 'Second reply'])
+      for (const [n, body] of ['First reply', 'Second reply'].entries())
         replies.push(
           await insert(
             'messages',
             { ...ws, channelId: channel, parentId: root, authorId: members.priya, body, kind: 'note', mentions: [] },
             ...base,
             family('channel'),
-            family('message'),
+            family(`reply${n + 1}`),
           ),
         );
+      await insert(
+        'notifications',
+        { ...ws, recipientId: me, kind: 'reply', title: 'First reply', messageId: replies[0], channelId: channel },
+        ...base,
+        family('channel'),
+        family('reply1'),
+      );
       const other = await insert(
         'messages',
         { ...ws, channelId: channel, authorId: me, body: 'A separate line', kind: 'note', mentions: [] },
@@ -1065,6 +1073,19 @@ async function purgeAndCheck(
   return { before, after, gone: goneIds, log: doc };
 }
 
+/** A purge that is refused: it throws, and nothing at all changes, not even a log row. */
+async function refused(w: World, root: PurgeRoot, why: RegExp) {
+  const before = await snapshot(w.schema);
+  const logsBefore = await logs(w.schema);
+  await expect(w.t.mutation(internal.deletions.start, { root })).rejects.toThrow(why);
+  await w.t.finishAllScheduledFunctions(() => {});
+  const after = await snapshot(w.schema);
+  expect([...after.keys()].sort()).toEqual([...before.keys()].sort());
+  for (const [id, row] of after)
+    expect(isDeepStrictEqual(row.doc, before.get(id)!.doc), `${row.tbl}/${id} changed`).toBe(true);
+  expect((await logs(w.schema)).length).toBe(logsBefore.length);
+}
+
 describe('purging each kind of root', () => {
   test('a doc takes its child pages, revisions, edits, links, files and inbox items, and its editor text', async () => {
     const w = await world();
@@ -1107,9 +1128,28 @@ describe('purging each kind of root', () => {
     await purgeAndCheck(w, { kind: 'channel', id: w.sets.p1.channel }, 'channel:p1', [], w.members.rohit);
   });
 
-  test('a message takes its replies, its inbox items and the runs of its thread, and leaves the channel', async () => {
+  test('a reply on its own can be purged, and the root and the other reply stay', async () => {
     const w = await world();
-    await purgeAndCheck(w, { kind: 'message', id: w.sets.p1.root }, 'message:p1', [], w.members.rohit);
+    const s = w.sets.p1;
+    const { after } = await purgeAndCheck(w, { kind: 'message', id: s.replies[0] }, 'reply1:p1', [], w.members.rohit);
+    expect(after.has(s.root) && after.has(s.replies[1])).toBe(true);
+  });
+
+  test('a message with replies is refused, and nothing changes', async () => {
+    const w = await world();
+    await refused(w, { kind: 'message', id: w.sets.p1.root }, /This message has replies/);
+  });
+
+  test('a message takes its inbox items and the runs of its thread once its last reply has gone', async () => {
+    const w = await world();
+    const s = w.sets.p1;
+    await purgeAndCheck(w, { kind: 'message', id: s.replies[0] }, 'reply1:p1', [], w.members.rohit);
+    // One reply is still there.
+    await refused(w, { kind: 'message', id: s.root }, /This message has replies/);
+    await purgeAndCheck(w, { kind: 'message', id: s.replies[1] }, 'reply2:p1', [], w.members.rohit);
+    const { after } = await purgeAndCheck(w, { kind: 'message', id: s.root }, 'message:p1', [], w.members.rohit);
+    // The rest of the channel is as it was.
+    expect(after.has(s.channel) && after.has(s.other)).toBe(true);
   });
 
   test('an issue takes its descriptions, activity, picture, pin, pull request link, runs and inbox items', async () => {
@@ -1169,6 +1209,60 @@ describe('purging each kind of root', () => {
     expect(
       [...after.values()].filter((r) => r.tbl === 'historySessions' && r.doc.userId === w.priyaUser._id),
     ).toHaveLength(2);
+  });
+});
+
+describe('a live run beneath the root', () => {
+  /** A run put in a state, filed under only the one thing it names, so it is found through the map. */
+  const run = (
+    w: World,
+    status: 'queued' | 'running',
+    under: { issueId?: Id<'issues'>; threadId?: Id<'messages'> },
+    ...tags: string[]
+  ) =>
+    w.t.run(async (ctx) => {
+      const id = await ctx.db.insert('runs', {
+        workspaceId: w.W,
+        agentId: w.members.agent,
+        requestedBy: w.members.rohit,
+        prompt: 'live',
+        status,
+        expiresAt: Date.now() + 1000,
+        ...under,
+      });
+      for (const tag of tags) w.owned.get(tag)!.add(id);
+      return id;
+    });
+
+  test('a purge is refused while a run is live beneath the root, and goes ahead once it has ended', async () => {
+    const w = await world();
+    const { p1, p2 } = w.sets;
+    const queued = await run(w, 'queued', { threadId: p1.other }, 'ws:W', 'project:p1');
+    const running = await run(w, 'running', { issueId: p1.issue }, 'ws:W', 'project:p1');
+    // A run in the other project does not count against this one.
+    await run(w, 'running', { issueId: p2.issue }, 'ws:W', 'project:p2');
+
+    await refused(w, { kind: 'issue', id: p1.issue }, /Stop the runs on this first \(1 running or queued\)/);
+    await refused(w, { kind: 'message', id: p1.other }, /Stop the runs on this first \(1 running or queued\)/);
+    await refused(w, { kind: 'channel', id: p1.channel }, /Stop the runs on this first \(1 running or queued\)/);
+    await refused(w, { kind: 'project', id: w.p1 }, /Stop the runs on this first \(2 running or queued\)/);
+    await refused(w, { kind: 'workspace', id: w.W }, /Stop the runs on this first \(3 running or queued\)/);
+
+    // No run is beneath a doc, a database, a board or an account, so a live run elsewhere does not stop them.
+    for (const root of [
+      { kind: 'doc', id: p1.D },
+      { kind: 'database', id: p1.database },
+      { kind: 'board', id: p1.board },
+      { kind: 'user', id: w.rohitUser._id },
+    ] as PurgeRoot[])
+      expect(await w.t.run((ctx) => refusalFor(ctx, root)), root.kind).toBeNull();
+
+    // Once they have ended, the project goes, and the other project's live run stays.
+    await w.t.run(async (ctx) => {
+      for (const id of [queued, running]) await ctx.db.patch('runs', id, { status: 'done' });
+    });
+    const { after } = await purgeAndCheck(w, { kind: 'project', id: w.p1 }, 'project:p1', [], w.members.rohit);
+    expect([...after.values()].filter((r) => r.tbl === 'runs' && r.doc.status === 'running')).toHaveLength(1);
   });
 });
 
