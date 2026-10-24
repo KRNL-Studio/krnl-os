@@ -437,6 +437,8 @@ export default defineSchema({
     kind: messageKind,
     mentions: v.array(v.id('members')),
     needsReply: v.optional(v.boolean()),
+    // A question that reached nobody: it mentioned no one who could hear it, and no thread or agent owner took it.
+    noOneAsked: v.optional(v.boolean()),
     resolved: v.optional(v.boolean()),
     issueId: v.optional(v.id('issues')),
     runId: v.optional(v.id('runs')),
@@ -1096,6 +1098,8 @@ export default defineSchema({
       v.literal('assigned'),
       v.literal('comment'),
       v.literal('run'),
+      // Someone filled in a public form. Before this kind, these were 'comment' (shared/inbox.ts, formOf).
+      v.literal('form_response'),
     ),
     actorId: v.optional(v.id('members')),
     title: v.string(),
@@ -1107,6 +1111,11 @@ export default defineSchema({
     channelId: v.optional(v.id('channels')),
     readAt: v.optional(v.number()),
     doneAt: v.optional(v.number()),
+    // Snoozed: hidden from the list and the badge until this time (convex/inbox.ts). The row belongs to
+    // one recipient, so a snooze is that person's alone.
+    snoozedUntil: v.optional(v.number()),
+    // When the item last came back from a snooze: the scheduled wake clears snoozedUntil and keeps the time here.
+    returnedAt: v.optional(v.number()),
   })
     .index('by_recipientId_and_doneAt', ['recipientId', 'doneAt'])
     // One index for each thing an item points at, so deleting it finds the items about it (lib/purge.ts).

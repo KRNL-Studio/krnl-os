@@ -147,11 +147,19 @@ test('6. a question nobody was asked is routed or reported', async () => {
   // A person asking the room is told nobody heard.
   const asked = await w.owner.mutation(api.messages.deliver, { channelId: w.general, body: 'Who has the logo files?', needsReply: true });
   expect(asked.nobodyTold).toBe(true);
+  // It says so on the question, instead of waiting in the channel as "Needs a reply" for no one, and is in nobody's inbox.
+  const unasked = (await w.owner.query(api.messages.thread, { rootId: asked.id }))!.root.message;
+  expect(unasked.needsReply).toBe(true);
+  expect(unasked.noOneAsked).toBe(true);
+  expect(await inbox(priya.who, w.ws)).toEqual([]);
+  expect(await w.owner.query(api.inbox.unreadCount, { workspaceId: w.ws })).toBe(0);
   // In a thread, its voices hear it.
   const root = await priya.who.mutation(api.messages.send, { channelId: w.general, body: 'Logo update' });
   const inThread = await w.owner.mutation(api.messages.deliver, { channelId: w.general, body: 'Which version?', parentId: root, needsReply: true });
   expect(inThread.nobodyTold).toBe(false);
   expect((await inbox(priya.who, w.ws)).map((i) => i.n.kind)).toEqual(['question']);
+  const replies = (await w.owner.query(api.messages.thread, { rootId: root }))!.replies;
+  expect(replies.find((r) => r.message._id === inThread.id)!.message.noOneAsked).toBeUndefined();
 
   // An agent asking the room reaches the person whose device it runs on, not every owner.
   const bot = await agent(w, priya.who, 'claude@test');
@@ -159,6 +167,17 @@ test('6. a question nobody was asked is routed or reported', async () => {
   expect(posted.nobodyTold).toBeUndefined();
   expect((await inbox(priya.who, w.ws)).filter((i) => i.n.kind === 'question')).toHaveLength(2);
   expect(await inbox(w.owner, w.ws)).toEqual([]);
+});
+
+test('6b. a question nobody was asked stops saying so once someone is asked', async () => {
+  const w = await world();
+  const priya = await join(w, 'Priya');
+  const asked = await w.owner.mutation(api.messages.deliver, { channelId: w.general, body: 'Who has the logo files?', needsReply: true });
+  const flag = async () => (await w.owner.query(api.messages.thread, { rootId: asked.id }))!.root.message.noOneAsked;
+  expect(await flag()).toBe(true);
+  await w.owner.mutation(api.messages.edit, { id: asked.id, body: `<@${priya.id}> who has the logo files?` });
+  expect(await flag()).toBeUndefined();
+  expect((await inbox(priya.who, w.ws)).map((i) => i.n.kind)).toEqual(['question']);
 });
 
 test('7. an edit that adds a mention notifies, under the same rules as a post', async () => {

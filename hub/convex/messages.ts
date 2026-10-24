@@ -293,6 +293,8 @@ export async function postMessage(ctx: MutationCtx, me: Doc<'members'>, a: PostA
       });
     }
     nobodyTold = !asked.length;
+    // Say so on the question itself, so it does not sit in the channel as "Needs a reply" for no one.
+    if (nobodyTold) await ctx.db.patch('messages', id, { noOneAsked: true });
   }
   for (const to of voices) {
     if (told.has(to)) continue;
@@ -378,6 +380,7 @@ export const edit = mutation({
     const fresh = found.hear.filter((x) => !before.has(x._id));
     const message = { ...m, body: clean, mentions: found.mentions };
     await tellMentioned(ctx, me, message, fresh, await whereOf(ctx, channel), plain(clean, found.names), new Set([me._id]));
+    if (m.noOneAsked && fresh.length) await ctx.db.patch('messages', id, { noOneAsked: undefined });
     await addressAgents(ctx, me, channel, message, fresh);
     return { notTold: found.notTold.filter((x) => !before.has(x.id)), nobodyTold: false };
   },
@@ -413,6 +416,7 @@ export async function removeMessage(ctx: MutationCtx, m: Doc<'messages'>) {
       deletedAt: Date.now(),
       editedAt: undefined,
       needsReply: undefined,
+      noOneAsked: undefined,
       resolved: undefined,
     });
   } else await ctx.db.delete('messages', m._id);
@@ -453,6 +457,7 @@ export const shareMention = mutation({
       const names = new Map<string, string>();
       for (const x of m.mentions) names.set(x, (await ctx.db.get('members', x))?.name ?? 'someone');
       await tellMentioned(ctx, author, m, [target], await whereOf(ctx, channel), plain(m.body, names), new Set());
+      if (m.noOneAsked) await ctx.db.patch('messages', m._id, { noOneAsked: undefined });
     }
     return null;
   },

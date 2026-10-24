@@ -18,7 +18,7 @@ import { useInputModality } from '@/hooks/use-input-modality';
 const Welcome = lazy(() => import('@/pages/Welcome').then((m) => ({ default: m.Welcome })));
 const Join = lazy(() => import('@/pages/Join').then((m) => ({ default: m.Join })));
 const Shell = lazy(() => import('@/shell/Shell').then((m) => ({ default: m.Shell })));
-const Inbox = lazy(() => import('@/pages/Inbox').then((m) => ({ default: m.Inbox })));
+const Inbox = lazy(() => import('@/inbox/Inbox').then((m) => ({ default: m.Inbox })));
 const ProjectPage = lazy(() => import('@/pages/Project').then((m) => ({ default: m.ProjectPage })));
 const Settings = lazy(() => import('@/pages/Settings').then((m) => ({ default: m.Settings })));
 const WorkspaceChat = lazy(() => import('@/chat/ChatPage').then((m) => ({ default: m.WorkspaceChat })));

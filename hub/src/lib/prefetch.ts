@@ -28,7 +28,7 @@ export function prefetchRoute(path: string) {
   if (/\/docs\/[^/]+/.test(path)) return prefetchDocs();
   if (/\/boards\/[^/]+/.test(path)) return prefetchBoards();
   const page = path.replace(/^\/w\/[^/]+\/?/, '').split('/')[0];
-  if (path === '/' || page === '' || page === 'inbox') void import('@/pages/Inbox');
+  if (path === '/' || page === '' || page === 'inbox') void import('@/inbox/Inbox');
   else if (page === 'chat') void import('@/chat/ChatPage');
   else if (page === 'my-issues') void import('@/issues/MyIssues');
   else if (page === 'agents') void import('@/agents/AgentsPage');

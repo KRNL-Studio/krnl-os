@@ -459,40 +459,89 @@ const inbox: Any[] = [
     ago: 2 * day,
     readAt: NOW - day,
   },
+  // Responses to a public form, and an agent asking for approvals: each is one row.
+  ...Array.from({ length: 4 }, (_, i) => ({
+    kind: 'form_response',
+    title: 'New response to Beta waitlist',
+    preview: ['Ana wants early access.', 'Kofi wants early access.', 'Mei wants early access.', 'Luis wants early access.'][i],
+    docId: `d_waitlist${i}`,
+    ago: (20 + i * 25) * min,
+  })),
+  ...Array.from({ length: 3 }, (_, i) => ({
+    kind: 'question',
+    actorId: 'mscout0000',
+    title: 'Scout asked a question in #general',
+    preview: `Approve draft ${i + 1} for the weekly update?`,
+    channelId: 'c_general',
+    ago: (3 + i) * hour,
+  })),
+  // Questions nobody has touched for a week: listed under Older.
+  ...Array.from({ length: 2 }, (_, i) => ({
+    kind: 'question',
+    actorId: 'mscout0000',
+    title: 'Scout asked a question in #general',
+    preview: `Approve the old draft ${i + 1}?`,
+    channelId: 'c_general',
+    ago: (9 + i) * day,
+  })),
+  {
+    kind: 'mention',
+    actorId: 'msam000000',
+    title: 'Sam mentioned you in #resumeguru',
+    preview: 'Can you look at the pricing page tomorrow?',
+    channelId: 'c_vale',
+    ago: 3 * hour,
+    snoozedUntil: NOW + 20 * hour,
+  },
 ]
-  .map(({ threadId, ...n }: Any, i) => ({
-    n: { _id: `n${i}`, _creationTime: NOW - n.ago, workspaceId: 'ws1', recipientId: 'mrohit0000', ...n, ago: undefined },
-    actor: { name: person(n.actorId).name, kind: person(n.actorId).kind },
-    projectId: ('issueId' in n && n.issueId) || n.channelId === 'c_vale' ? 'p_vale' : undefined,
-    threadId,
-  }))
+  .map(({ threadId, ...n }: Any, i) => {
+    const actor = n.actorId ? person(n.actorId) : undefined;
+    return {
+      n: { _id: `n${i}`, _creationTime: NOW - n.ago, workspaceId: 'ws1', recipientId: 'mrohit0000', ...n, ago: undefined },
+      actor: actor && { name: actor.name, kind: actor.kind },
+      projectId: ('issueId' in n && n.issueId) || n.channelId === 'c_vale' ? 'p_vale' : undefined,
+      threadId,
+    };
+  })
+  // What the server adds to each item: where it came from, and whether it has gone stale (convex/inbox.ts).
+  .map((i: Any) => {
+    const { n, actor, threadId } = i;
+    const q = n.kind === 'question' ? ':question' : '';
+    const channel = channels.find((c) => c._id === n.channelId);
+    const source = n.kind === 'form_response' ? { key: `form:${n.title}`, kind: 'form', name: n.title.replace('New response to ', '') }
+      : n.issueId ? { key: `issue:${n.issueId}${q}`, kind: 'issue', name: n.title }
+      : actor?.kind === 'agent' ? { key: `agent:${n.actorId}${q}`, kind: 'agent', name: actor.name }
+      : threadId && threadId !== n.messageId ? { key: `thread:${threadId}${q}`, kind: 'thread', name: `Thread in #${channel?.name}` }
+      : channel ? { key: `channel:${channel._id}${q}`, kind: 'channel', name: `#${channel.name}` }
+      : { key: `item:${n._id}`, kind: 'item', name: n.title };
+    return { ...i, source };
+  })
   .sort((a, b) => b.n._creationTime - a.n._creationTime);
+const STALE = 7 * day;
+const asleep = (i: Any) => !!i.n.snoozedUntil && i.n.snoozedUntil > Date.now();
 
-/** The preview's inbox changes as items are marked, so Mark all done and Undo can be tried. */
+/** The preview's inbox changes as items are marked, so Mark done, Snooze and Undo can be tried. */
 function inboxMutation(name: string, args: Any) {
   const now = Date.now();
   const find = (id: string) => inbox.find((i) => i.n._id === id);
   const patch = (i: Any, fields: Any) => (i.n = { ...i.n, ...fields });
-  const toDone = (i: Any) => patch(i, { doneAt: now, readAt: i.n.readAt ?? now });
-  const open = () => inbox.filter((i) => !i.n.doneAt);
+  const toDone = (i: Any) => patch(i, { doneAt: now, readAt: i.n.readAt ?? now, snoozedUntil: undefined });
   let result: Any = null;
   if (name === 'inbox:markRead') patch(find(args.id), { readAt: find(args.id).n.readAt ?? now });
-  else if (name === 'inbox:setDone') patch(find(args.id), args.done ? { doneAt: now, readAt: now } : { doneAt: undefined });
-  else if (name === 'inbox:markAllRead') {
-    open().filter((i) => !i.n.readAt).forEach((i) => patch(i, { readAt: now }));
-    result = false;
-  } else if (name === 'inbox:markManyRead') args.ids.map(find).filter((i: Any) => !i.n.readAt).forEach((i: Any) => patch(i, { readAt: now }));
-  else if (name === 'inbox:markAllDone') {
-    const moving = open();
-    moving.forEach(toDone);
-    result = { more: false, at: now, moved: moving.length };
-  } else if (name === 'inbox:markManyDone') {
+  else if (name === 'inbox:setDone') patch(find(args.id), args.done ? { doneAt: now, readAt: now, snoozedUntil: undefined } : { doneAt: undefined });
+  else if (name === 'inbox:markManyRead') args.ids.map(find).filter((i: Any) => !i.n.readAt).forEach((i: Any) => patch(i, { readAt: now }));
+  else if (name === 'inbox:markManyDone') {
     args.ids.map(find).filter((i: Any) => !i.n.doneAt).forEach(toDone);
     result = now;
   } else if (name === 'inbox:restoreDone') {
     inbox.filter((i) => i.n.doneAt === args.at).forEach((i) => patch(i, { doneAt: undefined, readAt: i.n.readAt === args.at ? undefined : i.n.readAt }));
     result = false;
-  } else return undefined;
+  } else if (name === 'inbox:snooze') {
+    const items = args.ids.map(find).filter((i: Any) => !i.n.doneAt);
+    items.forEach((i: Any) => patch(i, { snoozedUntil: args.until, readAt: undefined }));
+    result = items.length;
+  } else if (name === 'inbox:unsnooze') args.ids.map(find).forEach((i: Any) => patch(i, { snoozedUntil: undefined }));
+  else return undefined;
   window.dispatchEvent(new Event('atlas-preview-update'));
   return result;
 }
@@ -585,8 +634,19 @@ const answers: Record<string, (a: Any) => Any> = {
   }),
   'members:list': () => [...members, ...databaseMemberRows],
   'members:mentionable': () => people.map((p) => ({ id: p._id, name: p.name, kind: p.kind })),
-  'inbox:list': (a) => inbox.filter((i) => !!i.n.doneAt === !!a.done).sort((x, y) => (a.done ? (y.n.doneAt ?? 0) - (x.n.doneAt ?? 0) : 0)),
-  'inbox:unreadCount': () => inbox.filter((i) => !i.n.doneAt && !i.n.readAt).length,
+  'inbox:list': (a) =>
+    inbox
+      .filter((i) => !!i.n.doneAt === !!a.done && (a.done || !asleep(i)))
+      .map((i) => ({ ...i, older: !a.done && i.n.kind === 'question' && Date.now() - i.n._creationTime > STALE }))
+      .sort((x, y) => (a.done ? (y.n.doneAt ?? 0) - (x.n.doneAt ?? 0) : 0)),
+  'inbox:snoozed': () =>
+    inbox
+      .filter((i) => !i.n.doneAt && asleep(i))
+      .map((i) => ({ ...i, older: false }))
+      .sort((x, y) => x.n.snoozedUntil - y.n.snoozedUntil),
+  // One dot per row with something unread: items of a source are one row, and stale questions do not count.
+  'inbox:unreadCount': () =>
+    new Set(inbox.filter((i) => !i.n.doneAt && !i.n.readAt && !asleep(i) && !(i.n.kind === 'question' && Date.now() - i.n._creationTime > STALE)).map((i) => i.source.key)).size,
   'messages:list': (a) => ({
     page: messages
       .filter((m) => m.message.channelId === a.channelId)

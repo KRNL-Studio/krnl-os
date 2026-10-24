@@ -325,7 +325,7 @@ export const submit = internalMutation({
       )
         await notify(ctx, id, {
           workspaceId: database.workspaceId,
-          kind: 'comment',
+          kind: 'form_response',
           actorId: form.actorId,
           title: `New response to ${form.name}`,
           docId: pageId,

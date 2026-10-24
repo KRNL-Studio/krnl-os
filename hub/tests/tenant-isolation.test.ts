@@ -344,6 +344,9 @@ async function seed() {
     });
     await ctx.db.patch('issues', issue.id, { workQueue: { dependsOn: [], reviewerId: hostId, budgetMinutes: 30, maxAttempts: 2, attempts: 0, revision: 1, state: 'queued' } });
     const notificationId = await ctx.db.insert('notifications', { workspaceId, recipientId: hostId, kind: 'mention', title: `Notice ${CANARY}`, issueId: issue.id });
+    // The inbox's own state: a response to a form, and one item put away. A snooze is the owner's alone.
+    await ctx.db.insert('notifications', { workspaceId, recipientId: hostId, kind: 'form_response', title: `New response to Form ${CANARY}`, docId });
+    await ctx.db.insert('notifications', { workspaceId, recipientId: hostId, kind: 'mention', title: `Asleep ${CANARY}`, issueId: issue.id, snoozedUntil: Date.now() + 86_400_000 });
     return { deviceId, namedId, storageId, githubRepoId, mcpGrantId, historySessionId, runId, notificationId };
   });
   const pool: Pool = {
@@ -632,7 +635,7 @@ test('every public function refuses or comes back empty for someone outside work
     // The control: A's own owner makes the same calls and sees A's data, so an empty answer to an outsider means something.
     const control = await sweep(alice, 'query');
     const rich = [...control.values()].filter((o) => o.real).map((o) => o.path);
-    for (const path of ['docs:get', 'issues:get', 'boards:list', 'databases:get', 'members:list', 'keys:list', 'workspaces:mine']) expect(rich, path).toContain(path);
+    for (const path of ['docs:get', 'issues:get', 'boards:list', 'databases:get', 'members:list', 'keys:list', 'workspaces:mine', 'inbox:list', 'inbox:snoozed', 'inbox:unreadCount']) expect(rich, path).toContain(path);
 
     const bob = await signIn(t, 'Bob');
     await bob.mutation(api.workspaces.create, { name: 'Workspace B' });

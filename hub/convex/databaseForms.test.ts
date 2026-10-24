@@ -81,9 +81,36 @@ test('public forms start off, expose only questions, create attributed rows with
   expect((await owner.query(api.databases.history, { databaseId, rowId: row._id as never })).page).toMatchObject([
     { kind: 'created', propertyId: '__created' },
   ]);
-  expect((await owner.query(api.inbox.list, { workspaceId: row.workspaceId as never }))[0].n.title).toBe(
-    'New response to Contact us',
-  );
+  const [notice] = await owner.query(api.inbox.list, { workspaceId: row.workspaceId as never });
+  expect(notice.n.title).toBe('New response to Contact us');
+  expect(notice.n.kind).toBe('form_response');
+});
+test('responses to one form are one row in the inbox, and the badge counts it once', async () => {
+  const { owner, workspaceId, formId, databaseId, publish, post } = await fixture();
+  await owner.mutation(api.databaseForms.watch, { databaseId, watching: true });
+  const token = await publish();
+  for (const name of ['Acme', 'Globex', 'Initech'])
+    expect((await post(token, { title: name, email: `${name.toLowerCase()}@example.com` }, `192.0.2.${name.length}`)).status).toBe(200);
+
+  // A second form on the same database is its own row.
+  const other = await owner.mutation(api.databaseForms.save, {
+    databaseId,
+    name: 'Newsletter',
+    fields: [{ propertyId: 'title', label: 'Your name', help: '', required: true }],
+    defaults: {},
+    thankYou: 'Thanks.',
+  });
+  await owner.mutation(api.databaseForms.publish, { databaseId, formId: other, enabled: true });
+  const otherToken = (await owner.query(api.databaseForms.list, { databaseId })).find((f) => f._id === other)!.token!;
+  expect((await post(otherToken, { title: 'Umbrella' }, '192.0.2.99')).status).toBe(200);
+
+  const items = await owner.query(api.inbox.list, { workspaceId });
+  expect(items).toHaveLength(4);
+  expect(items.every((i) => i.n.kind === 'form_response' && i.source.kind === 'form')).toBe(true);
+  expect(items.filter((i) => i.source.name === 'Contact us')).toHaveLength(3);
+  expect(new Set(items.map((i) => i.source.key)).size).toBe(2);
+  expect(await owner.query(api.inbox.unreadCount, { workspaceId })).toBe(2);
+  expect(formId).toBeTruthy();
 });
 test('the honeypot is the only silent success; malformed and oversized submissions are visible errors', async () => {
   const { publish, post, count } = await fixture();
