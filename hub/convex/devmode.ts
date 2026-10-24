@@ -33,6 +33,7 @@ import {
   type PinPage,
   type PinTarget,
   ORIGINS_MAX,
+  PIN_LABEL,
   SHOT_MAX_BYTES,
   SHOT_TYPES,
   cleanOrigin,
@@ -444,7 +445,7 @@ async function file(ctx: MutationCtx, site: Doc<'sites'>, me: Doc<'members'>, or
     folderId: site.folderId,
     title,
     description,
-    labels: ['pin'],
+    labels: [PIN_LABEL],
     assigneeId: who?._id,
   });
   const pinId = await ctx.db.insert('pins', {

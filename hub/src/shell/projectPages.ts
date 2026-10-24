@@ -1,0 +1,69 @@
+import { CircleDot, FileText, Hash, LayoutDashboard, MapPin, ScrollText, Waypoints, type LucideIcon } from 'lucide-react';
+import type { Perms } from '../../convex/lib/access';
+
+export type ProjectPage = {
+  key: string;
+  label: string;
+  icon: LucideIcon;
+  tone: string;
+  /** Whether the person with these permissions is offered the page. */
+  show: boolean;
+  to: string;
+};
+
+/** The pages in a project's own navigation, in order, and who is offered each one. */
+export function projectPages(root: string, perms: Perms): ProjectPage[] {
+  return [
+    { key: 'overview', label: 'Overview', icon: LayoutDashboard, tone: 'text-primary!', show: true, to: root },
+    { key: 'chat', label: 'Chat', icon: Hash, tone: 'text-room-chat!', show: perms.chat !== 'none', to: `${root}/chat` },
+    {
+      key: 'issues',
+      label: 'Issues',
+      icon: CircleDot,
+      tone: 'text-room-issues!',
+      show: perms.issues !== 'none',
+      to: `${root}/issues`,
+    },
+    {
+      key: 'releases',
+      label: 'Releases',
+      icon: ScrollText,
+      tone: 'text-room-issues!',
+      show: perms.issues !== 'none' && perms.docs !== 'none',
+      to: `${root}/releases`,
+    },
+    // Anyone who can see the issues can see which apps are connected (convex/devmode.ts, sites).
+    {
+      key: 'devmode',
+      label: 'Dev mode',
+      icon: MapPin,
+      tone: 'text-room-issues!',
+      show: perms.issues !== 'none',
+      to: `${root}/devmode`,
+    },
+    {
+      key: 'changelog',
+      label: 'Changelog',
+      icon: ScrollText,
+      tone: 'text-room-issues!',
+      show: perms.issues !== 'none',
+      to: `${root}/changelog`,
+    },
+    {
+      key: 'docs',
+      label: 'Knowledge',
+      icon: FileText,
+      tone: 'text-room-docs!',
+      show: perms.docs !== 'none',
+      to: `${root}/docs`,
+    },
+    {
+      key: 'boards',
+      label: 'Boards',
+      icon: Waypoints,
+      tone: 'text-room-boards!',
+      show: perms.boards !== 'none',
+      to: `${root}/boards`,
+    },
+  ];
+}

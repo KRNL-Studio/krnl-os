@@ -12,18 +12,15 @@ import {
   History,
   Inbox as InboxIcon,
   KeyRound,
-  LayoutDashboard,
   Link2,
   LogOut,
   Monitor,
   Moon,
   Plus,
-  ScrollText,
   Search,
   Settings as SettingsIcon,
   Sun,
   UserPlus,
-  Waypoints,
   X,
 } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
@@ -73,6 +70,7 @@ import { prefetchFor, prefetchRoute } from '@/lib/prefetch';
 import { SidebarFolders } from '@/folders/SidebarFolders';
 import { PageHeader } from './PageHeader';
 import { PanelBoundary } from './PanelBoundary';
+import { projectPages } from './projectPages';
 import { useDropInto } from '@/folders/model';
 import { cn } from '@/lib/utils';
 import { modalOpen, modifierShortcut } from '@/lib/keys';
@@ -322,57 +320,7 @@ function ProjectItem({
   useEffect(() => {
     if (here) setOpen(true);
   }, [here]);
-  const tabs = [
-    { key: 'overview', label: 'Overview', icon: LayoutDashboard, tone: 'text-primary!', show: true, to: root },
-    {
-      key: 'chat',
-      label: 'Chat',
-      icon: Hash,
-      tone: 'text-room-chat!',
-      show: perms.chat !== 'none',
-      to: `${root}/chat`,
-    },
-    {
-      key: 'issues',
-      label: 'Issues',
-      icon: CircleDot,
-      tone: 'text-room-issues!',
-      show: perms.issues !== 'none',
-      to: `${root}/issues`,
-    },
-    {
-      key: 'releases',
-      label: 'Releases',
-      icon: ScrollText,
-      tone: 'text-room-issues!',
-      show: perms.issues !== 'none' && perms.docs !== 'none',
-      to: `${root}/releases`,
-    },
-    {
-      key: 'changelog',
-      label: 'Changelog',
-      icon: ScrollText,
-      tone: 'text-room-issues!',
-      show: perms.issues !== 'none',
-      to: `${root}/changelog`,
-    },
-    {
-      key: 'docs',
-      label: 'Knowledge',
-      icon: FileText,
-      tone: 'text-room-docs!',
-      show: perms.docs !== 'none',
-      to: `${root}/docs`,
-    },
-    {
-      key: 'boards',
-      label: 'Boards',
-      icon: Waypoints,
-      tone: 'text-room-boards!',
-      show: perms.boards !== 'none',
-      to: `${root}/boards`,
-    },
-  ];
+  const tabs = projectPages(root, perms);
   // Dropping something on the project takes it out of its folder.
   const drop = useDropInto(project._id, null);
   return (

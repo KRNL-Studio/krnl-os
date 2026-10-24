@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateActio
 import { useQuery } from 'convex/react';
 import { useMoveIssue, useUpdateIssue } from './optimistic';
 import { Link, useNavigate, useParams } from 'react-router';
-import { ChevronRight, Columns3, List, Plus, Search } from 'lucide-react';
+import { ChevronRight, Columns3, List, MapPin, Plus, Search } from 'lucide-react';
 import { toast } from 'sonner';
 import type { FunctionReturnType } from 'convex/server';
 import { api } from '../../convex/_generated/api';
@@ -26,6 +26,7 @@ import { FolderChip, FolderFilter } from '@/folders/FolderUI';
 import { DRAG_TYPE, dragProps, matchesFolder, useFolders, type FolderTree } from '@/folders/model';
 import { modalOpen, onControl, pageKey } from '@/lib/keys';
 import { WorkQueue } from './WorkQueue';
+import { PIN_LABEL } from '../../convex/lib/devmode';
 
 type Row = NonNullable<FunctionReturnType<typeof api.issues.list>>['rows'][number];
 type Columns = NonNullable<FunctionReturnType<typeof api.issues.list>>['columns'];
@@ -49,6 +50,7 @@ export function IssuesPage() {
   const [q, setQ] = useState('');
   const [who, setWho] = useState('all');
   const [folder, setFolder] = useState('all');
+  const [pinsOnly, setPinsOnly] = useState(false);
   const tree = useFolders(projectId);
   const [creating, setCreating] = useState<Status | null>(null);
   const [cursor, setCursor] = useState(0);
@@ -65,10 +67,11 @@ export function IssuesPage() {
       if (who === 'none' && r.issue.assigneeId) return false;
       if (who === 'agents' && r.assignee?.kind !== 'agent') return false;
       if (!matchesFolder(tree, folder, r.issue.folderId)) return false;
+      if (pinsOnly && !r.issue.labels.includes(PIN_LABEL)) return false;
       if (needle && !`${r.key} ${r.issue.title} ${r.issue.labels.join(' ')}`.toLowerCase().includes(needle)) return false;
       return true;
     });
-  }, [data, q, who, folder, tree, w.me._id]);
+  }, [data, q, who, folder, pinsOnly, tree, w.me._id]);
 
   const shown = useMemo(() => rows.filter((r) => !collapsed[r.issue.status]), [rows, collapsed]);
 
@@ -123,6 +126,15 @@ export function IssuesPage() {
           ]}
         />
         <FolderFilter tree={tree} value={folder} onChange={setFolder} />
+        <Button
+          variant="outline"
+          className="issue-pin-filter aria-pressed:border-primary/40 aria-pressed:bg-primary/10 aria-pressed:text-primary"
+          aria-pressed={pinsOnly}
+          title="Only issues pinned in dev mode"
+          onClick={() => setPinsOnly((on) => !on)}
+        >
+          <MapPin aria-hidden /> <span className="max-md:sr-only">Pins</span>
+        </Button>
         <span className="text-base text-muted-foreground">{open} open</span>
         {data?.truncated && <span className="text-xs text-muted-foreground">Open columns show their first 1,000 issues.</span>}
         </>}
