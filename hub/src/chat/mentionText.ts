@@ -39,12 +39,19 @@ export function encodeMentions(text: string, mentions: Mention[]) {
   return out + text.slice(at);
 }
 
+const TOKEN = /<@([a-z0-9]{10,64})>/g;
+
+/** Who a stored body addresses, once each, in the order they appear. */
+export function mentionedIds(body: string) {
+  return [...new Set([...body.matchAll(TOKEN)].map((m) => m[1]))];
+}
+
 /** A stored body back into editable text, with each `<@id>` shown as its "@Name" and remembered. */
 export function decodeMentions(body: string, names: Record<string, string>): { text: string; mentions: Mention[] } {
   const mentions: Mention[] = [];
   let text = '';
   let last = 0;
-  for (const m of body.matchAll(/<@([a-z0-9]{10,64})>/g)) {
+  for (const m of body.matchAll(TOKEN)) {
     const at = m.index ?? 0;
     text += body.slice(last, at);
     const name = names[m[1]] ?? 'someone';
@@ -54,4 +61,21 @@ export function decodeMentions(body: string, names: Record<string, string>): { t
     last = at + m[0].length;
   }
   return { text: text + body.slice(last), mentions };
+}
+
+// Intl.Segmenter is in every current browser but not in this project's TypeScript library.
+type Segmenter = new (locale: undefined, options: { granularity: 'grapheme' }) => { segment(text: string): Iterable<{ segment: string }> };
+const graphemes = (text: string) => {
+  const Seg = (Intl as unknown as { Segmenter?: Segmenter }).Segmenter;
+  return Seg ? Array.from(new Seg(undefined, { granularity: 'grapheme' }).segment(text), (s) => s.segment) : [...text];
+};
+
+/** The first line of a message with something in it, cut to `max` characters with an ellipsis, so a
+ *  dialog can say which message it is about. Counted in characters a person sees, so an emoji made
+ *  of several code points is kept whole or dropped whole. */
+export function firstLine(text: string, max = 80) {
+  const line = text.split('\n').map((l) => l.trim()).find(Boolean) ?? '';
+  if (line.length <= max) return line;
+  const chars = graphemes(line);
+  return chars.length <= max ? line : chars.slice(0, max).join('').trimEnd() + '…';
 }

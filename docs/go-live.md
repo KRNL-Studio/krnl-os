@@ -303,7 +303,7 @@ node scripts/smoke.mjs https://os.krnl.studio
 It checks the app shell, deep links, the board engine, the agent files, `/api/health` (it must
 name its commit), `/api/config`, that a file under `/assets` that does not exist is a 404 that is not
 cached, not the app shell, and the security headers below. By hand: sign in, open a chat and send a message, change an issue's status,
-type in a doc, and mention an agent to start a run on a connected device.
+type in a doc, and mention an agent to start a run on a connected device (the app asks first: confirm it).
 
 ## Read-only checks on production
 
