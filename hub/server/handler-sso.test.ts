@@ -41,7 +41,7 @@ beforeEach(() => {
   vi.stubEnv('WHAT_CHANGED_SECRET', SECRET);
   const token = `h.${Buffer.from(JSON.stringify({ sid: 'session_1' })).toString('base64url')}.s`;
   vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => {
-    const path = new URL(String(input)).pathname;
+    const path = new URL(typeof input === 'string' || input instanceof URL ? input : input.url).pathname;
     if (path === '/user_management/authenticate')
       return Response.json({
         user: { id: 'user_1', email: 'asha@example.com', email_verified: true, first_name: 'Asha', last_name: null },
