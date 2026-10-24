@@ -182,7 +182,7 @@ export function FolderPage() {
                         <span className="hidden shrink-0 text-xs text-muted-foreground sm:inline">{formatDistanceToNowStrict(i.updatedAt, { addSuffix: true })}</span>
                       )}
                     </Link>
-                    {can.docs && <FolderPicker compact projectId={projectId!} value={folder._id} onChange={(to) => void fileItem(i.kind, i.id, to)} />}
+                    {can.docs && <FolderPicker compact row={i.title} projectId={projectId!} value={folder._id} onChange={(to) => void fileItem(i.kind, i.id, to)} />}
                   </li>
                 );
               })}
@@ -204,7 +204,7 @@ export function FolderPage() {
                       {i.key && <span className="w-14 shrink-0 font-mono text-xs text-muted-foreground">{i.key}</span>}
                       <span className="min-w-0 flex-1 truncate">{i.title}</span>
                     </Link>
-                    {editable && <FolderPicker compact projectId={projectId!} value={folder._id} onChange={(to) => void fileItem(kind, i.id, to)} />}
+                    {editable && <FolderPicker compact row={i.title} projectId={projectId!} value={folder._id} onChange={(to) => void fileItem(kind, i.id, to)} />}
                   </li>
                 ))}
               </ul>

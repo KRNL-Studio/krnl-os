@@ -183,7 +183,8 @@ function HomeCard({
         <h2 className="text-sm font-semibold tracking-tight">{title}</h2>
         {count !== undefined && <span className="font-mono text-xs text-muted-foreground tabular-nums">{count}</span>}
         {to && (
-          <Link to={to} className="ml-auto inline-flex items-center gap-1 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground">
+          // As tall as the header, so it is a fair target on a phone.
+          <Link to={to} className="-mr-1.5 ml-auto inline-flex items-center gap-1 self-stretch rounded-md px-1.5 text-xs font-medium text-muted-foreground transition-colors hover:text-foreground">
             {cta} <ArrowRight className="size-3.5" aria-hidden />
           </Link>
         )}

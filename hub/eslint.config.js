@@ -99,8 +99,10 @@ export default defineConfig([
   {
     files: ['src/**/*.{ts,tsx}'],
     plugins: { atlas },
-    rules: { 'atlas/enter-while-composing': 'error' },
+    rules: { 'atlas/enter-while-composing': 'error', 'atlas/no-smooth-scroll': 'error' },
   },
+  // The one place that may say 'smooth': it checks prefers-reduced-motion first.
+  { files: ['src/lib/motion.ts'], rules: { 'atlas/no-smooth-scroll': 'off' } },
   // Tests may read a fixed window and pick from it: they are not listings anyone sees.
   { files: ['convex/**/*.test.ts'], rules: { 'atlas/filter-after-limit': 'off' } },
 ]);

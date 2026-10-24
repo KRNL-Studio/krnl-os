@@ -1,0 +1,173 @@
+import { readdirSync, readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
+import { describe, expect, it } from 'vitest';
+
+/*
+ * The colour tokens in src/index.css, measured. Every text colour must reach 4.5:1 on the grounds it is
+ * drawn on, every focus ring 3:1 (WCAG 2.1 AA 1.4.3 and 1.4.11). Dark mode failed this in the round 4 audit
+ * (KOB-41): the unread badge was 3.84:1 and accent text 3.9 to 4.4:1. Change a token and this says whether
+ * the pair still reads; it is also where to add a pair when a new surface starts using one.
+ */
+
+const css = readFileSync(new URL('../src/index.css', import.meta.url), 'utf8');
+
+function block(selector: string): string {
+  const open = css.match(new RegExp(`(^|\\n)${selector.replace('.', '\\.')}\\s*\\{`));
+  if (!open || open.index === undefined) throw new Error(`no ${selector} block in index.css`);
+  let depth = 1;
+  let i = open.index + open[0].length;
+  const start = i;
+  while (depth > 0) {
+    const c = css[i++];
+    if (c === '{') depth++;
+    else if (c === '}') depth--;
+  }
+  return css.slice(start, i - 1);
+}
+
+const declarations = (text: string) =>
+  Object.fromEntries([...text.matchAll(/(--[\w-]+)\s*:\s*([^;]+);/g)].map((m) => [m[1], m[2].trim()]));
+
+type Theme = 'light' | 'dark';
+const tokens: Record<Theme, Record<string, string>> = {
+  light: declarations(block(':root')),
+  dark: { ...declarations(block(':root')), ...declarations(block('.dark')) },
+};
+
+type Rgba = [number, number, number, number];
+
+function parse(value: string, theme: Theme): Rgba {
+  const v = value.trim();
+  const ref = v.match(/^var\((--[\w-]+)\)$/);
+  if (ref) {
+    const next = tokens[theme][ref[1]];
+    if (next === undefined) throw new Error(`${ref[1]} is not defined in ${theme}`);
+    return parse(next, theme);
+  }
+  const hex = v.match(/^#([0-9a-f]{6})$/i);
+  if (hex) return [0, 2, 4].map((i) => parseInt(hex[1].slice(i, i + 2), 16)).concat(1) as Rgba;
+  const rgb = v.match(/^rgb\(\s*(\d+)\s+(\d+)\s+(\d+)\s*(?:\/\s*([\d.]+))?\)$/);
+  if (rgb) return [+rgb[1], +rgb[2], +rgb[3], rgb[4] === undefined ? 1 : +rgb[4]];
+  throw new Error(`cannot read the colour "${v}"`);
+}
+
+const token = (theme: Theme, name: string, alpha = 1): Rgba => {
+  const [r, g, b, a] = parse(`var(--${name})`, theme);
+  return [r, g, b, a * alpha];
+};
+
+/** `top` painted over `ground`, as the browser composites it. */
+const over = (top: Rgba, ground: Rgba): Rgba => [
+  top[0] * top[3] + ground[0] * (1 - top[3]),
+  top[1] * top[3] + ground[1] * (1 - top[3]),
+  top[2] * top[3] + ground[2] * (1 - top[3]),
+  1,
+];
+
+const channel = (c: number) => {
+  const s = c / 255;
+  return s <= 0.03928 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4;
+};
+const luminance = (c: Rgba) => 0.2126 * channel(c[0]) + 0.7152 * channel(c[1]) + 0.0722 * channel(c[2]);
+export function contrast(a: Rgba, b: Rgba): number {
+  const [hi, lo] = [luminance(a), luminance(b)].sort((x, y) => y - x);
+  return (hi + 0.05) / (lo + 0.05);
+}
+
+/** A ground is a token, painted over the page (`background`), optionally under one or more tints on top of it. */
+function ground(theme: Theme, name: string, tints: [string, number][] = []): Rgba {
+  let g = over(token(theme, name), token(theme, 'background'));
+  for (const [tint, alpha] of tints) g = over(token(theme, tint, alpha), g);
+  return g;
+}
+function ratio(theme: Theme, fg: string, bg: string, tints: [string, number][] = []) {
+  const g = ground(theme, bg, tints);
+  return contrast(over(token(theme, fg), g), g);
+}
+
+const SURFACES = ['background', 'card', 'popover', 'muted', 'secondary', 'sidebar'];
+const TEXT = 4.5;
+const LINE = 3;
+
+// [foreground, background, minimum, tints painted over the background]
+type Pair = [string, string, number, ([string, number][])?];
+const pairs: Pair[] = [
+  ...SURFACES.map((s): Pair => ['foreground', s, TEXT]),
+  ...SURFACES.map((s): Pair => ['muted-foreground', s, TEXT]),
+  // Accent text: links, "Show output", agent tags, mention chips (accent at 10% under its own text), and a
+  // chat message that is the active one (a further 6%).
+  ...['background', 'card', 'popover', 'muted', 'sidebar'].flatMap((s): Pair[] => [
+    ['primary', s, TEXT],
+    ['accent-500', s, TEXT],
+    ['primary', s, TEXT, [['primary', 0.1]]],
+  ]),
+  ['primary', 'background', TEXT, [['primary', 0.06], ['primary', 0.1]]],
+  ['accent-ink', 'accent', TEXT],
+  ['accent-foreground', 'accent', TEXT],
+  // Filled controls: white on the fill token (buttons, the unread badge, checked boxes).
+  ['primary-foreground', 'primary-fill', TEXT],
+  ['sidebar-primary-foreground', 'sidebar-primary', TEXT],
+  ['sidebar-foreground', 'sidebar', TEXT],
+  ['sidebar-accent-foreground', 'sidebar', TEXT, [['sidebar-accent', 1]]],
+  // Semantic and status pairs, as text and on their own tint.
+  ...['danger', 'success', 'warning', 'info'].flatMap((n): Pair[] => [
+    [`${n}-fg`, `${n}-bg`, TEXT],
+    [`${n}-fg`, 'background', TEXT],
+  ]),
+  ...['backlog', 'todo', 'progress', 'review', 'done', 'blocked', 'info'].map((n): Pair => [`status-${n}-fg`, `status-${n}-bg`, TEXT]),
+  ...['teal', 'orange', 'pink'].map((n): Pair => [`hue-${n}-fg`, `hue-${n}-bg`, TEXT]),
+  // The focus ring, drawn against every surface it can sit on, and the red one on destructive buttons.
+  ...SURFACES.map((s): Pair => ['ring', s, LINE]),
+  ...SURFACES.map((s): Pair => ['destructive', s, LINE]),
+];
+
+describe.each(['light', 'dark'] as const)('colour tokens, %s mode', (theme) => {
+  it.each(pairs.map((p) => [`${p[0]} on ${p[1]}${p[3] ? ` under ${p[3].map(([t, a]) => `${t}/${a * 100}%`).join(' + ')}` : ''}`, p] as const))(
+    '%s reaches its minimum',
+    (_name, [fg, bg, min, tints]) => {
+      expect(ratio(theme, fg, bg, tints)).toBeGreaterThanOrEqual(min);
+    },
+  );
+});
+
+describe('where the unread badge and filled controls take their colour', () => {
+  it('dark mode: white under the filled badge was 3.84:1 before KOB-41', () => {
+    expect(ratio('dark', 'primary-foreground', 'primary-fill')).toBeGreaterThanOrEqual(TEXT);
+    expect(contrast([255, 255, 255, 1], [123, 109, 255, 1])).toBeLessThan(TEXT); // the old fill, kept as the measured failure
+  });
+});
+
+// A className that fills with --primary and puts white on it cannot be right in dark mode: --primary is the
+// light accent that text needs. Fills use --primary-fill, the darker one made for white text.
+function sources(dir: string): string[] {
+  return readdirSync(dir).flatMap((name) => {
+    const path = join(dir, name);
+    if (statSync(path).isDirectory()) return sources(path);
+    return /\.(tsx|ts)$/.test(name) ? [path] : [];
+  });
+}
+const files = sources(new URL('../src', import.meta.url).pathname).map((path) => ({ path, text: readFileSync(path, 'utf8') }));
+
+describe('colour classes in the app', () => {
+  it('never put text-primary-foreground on bg-primary (use bg-primary-fill)', () => {
+    const found: string[] = [];
+    for (const { path, text } of files) {
+      for (const literal of text.match(/(["'`])(?:(?!\1)[^\n])*text-primary-foreground(?:(?!\1)[^\n])*\1/g) ?? []) {
+        if (/(^|[\s"'`:])(?:[a-z-]+:)*bg-primary(?![\w/-])/.test(literal)) found.push(`${path}: ${literal.slice(0, 120)}`);
+      }
+    }
+    expect(found).toEqual([]);
+  });
+
+  // An invalid field's ring comes after the focus ring in the CSS, so a faded one replaces it. A code
+  // input's slot shows focus as data-active.
+  it('never fade a focus ring: ring-ring/NN under a focus variant reaches under 3:1', () => {
+    const found: string[] = [];
+    for (const { path, text } of files) {
+      for (const m of text.matchAll(/(?:focus|focus-visible|focus-within|keyboard-focus-within|data-\[active=true\]|(?<!has-)aria-invalid)[\w:[\]-]*:ring(?:-[\w]+)*\/\d+/g)) {
+        if (/ring-(ring|primary|accent-\d+|sidebar-ring|destructive)\/\d+/.test(m[0])) found.push(`${path}: ${m[0]}`);
+      }
+    }
+    expect(found).toEqual([]);
+  });
+});

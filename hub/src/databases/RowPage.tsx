@@ -36,6 +36,7 @@ import {
   type Values,
 } from '../../shared/databases';
 import { composing } from '@/lib/keys';
+import { glideIntoView } from '@/lib/motion';
 
 /** Below the two-column layout, the property list sits above the page body and is cut short. */
 const narrowQuery = '(max-width: 1023px)';
@@ -231,7 +232,7 @@ export function RowContent({
       commit={commitValue(p.id)}
       open={
         p.type === 'files'
-          ? () => document.getElementById(`attachments-${rowId}`)?.scrollIntoView({ behavior: 'smooth' })
+          ? () => glideIntoView(document.getElementById(`attachments-${rowId}`))
           : undefined
       }
       upload={p.type === 'files' && pageId ? uploadFiles(p) : undefined}
@@ -436,7 +437,7 @@ function RecordTitle({
       defaultValue={value}
       placeholder="Untitled"
       readOnly={readOnly}
-      className="record-title w-full min-w-0 resize-none bg-transparent outline-none"
+      className="record-title w-full min-w-0 resize-none rounded-md bg-transparent"
       onFocus={() => {
         focused.current = true;
       }}

@@ -195,7 +195,7 @@
 
   --hue-teal-fg: #0b7285;
   --hue-teal-bg: #d9f3f6;
-  --hue-orange-fg: #b4500f;
+  --hue-orange-fg: #aa4a0b;
   --hue-orange-bg: #ffe8d6;
   --hue-pink-fg: #b02a63;
   --hue-pink-bg: #fde4ef;
@@ -219,9 +219,11 @@
   --card-foreground: var(--ink-900);
   --popover: var(--white);
   --popover-foreground: var(--ink-900);
-  --primary: var(--accent-500);
-  /* Filled buttons. White text on it must stay readable (4.5:1). */
-  --primary-fill: var(--primary);
+  /* Accent as ink: links, tags, mention chips (text on its own 10% tint, and on a chat message's 6% tint).
+     A shade deeper than the brand accent so those reach 4.5:1. */
+  --primary: #5343f2;
+  /* Filled buttons and badges keep the brand accent. White text on it must stay readable (4.5:1). */
+  --primary-fill: var(--accent-500);
   --primary-foreground: #ffffff;
   --secondary: #f3f0ea;
   --secondary-foreground: #241f2e;
@@ -253,8 +255,6 @@
   --elev-2: 0 0 0 1px rgb(23 20 31 / 0.07), 0 1px 2px rgb(23 20 31 / 0.04), 0 8px 24px -12px rgb(23 20 31 / 0.12);
   --elev-raised: var(--elev-1);
   --elev-panel: var(--elev-2);
-  /* One focus ring, used by every control through the base outline below. */
-  --focus-ring: 0 0 0 2px var(--paper), 0 0 0 4px rgb(91 75 255 / 0.5);
   --glow: rgb(91 75 255 / 0.16);
 }
 
@@ -275,8 +275,10 @@
 
   --accent-50: #2c2745;
   --accent-100: #3a3360;
-  --accent-500: #7b6dff;
-  --accent-600: #8f84ff;
+  /* Accent text sits on dark grounds and on its own 10% tint (mention chips), so it is light enough for 4.5:1
+     there. Filled controls use --primary-fill, which is darker, so white on them is readable too. */
+  --accent-500: #9488ff;
+  --accent-600: #a79eff;
   --accent-ink: #e4e0ff;
 
   --success-fg: #5fd4a8;
@@ -324,7 +326,7 @@
   --popover: #231f2b;
   --popover-foreground: var(--ink-900);
   --primary: var(--accent-500);
-  /* The dark accent is light enough for text on dark grounds, too light under white text. */
+  /* The dark accent is light enough for text on dark grounds, too light under white text: fills use this. */
   --primary-fill: #6655f0;
   --primary-foreground: #ffffff;
   --secondary: #2a2633;
@@ -344,7 +346,7 @@
   --chart-5: #ff7a9a;
   --sidebar: #121016;
   --sidebar-foreground: #bfb9ca;
-  --sidebar-primary: var(--accent-500);
+  --sidebar-primary: var(--primary-fill);
   --sidebar-primary-foreground: #ffffff;
   --sidebar-accent: rgb(255 255 255 / 0.07);
   --sidebar-accent-foreground: #f7f5fb;
@@ -355,13 +357,12 @@
   --elev-2: 0 0 0 1px rgb(255 255 255 / 0.07), 0 1px 0 0 rgb(255 255 255 / 0.04) inset, 0 8px 24px -8px rgb(0 0 0 / 0.5);
   --elev-raised: var(--elev-1);
   --elev-panel: var(--elev-2);
-  --focus-ring: 0 0 0 2px var(--paper), 0 0 0 4px rgb(123 109 255 / 0.6);
   --glow: rgb(123 109 255 / 0.22);
 }
 
 @layer base {
   * {
-    @apply border-border outline-ring/50;
+    @apply border-border outline-ring;
   }
   body {
     @apply bg-background text-foreground;

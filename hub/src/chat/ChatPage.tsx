@@ -79,7 +79,7 @@ export function ProjectChat() {
       >
         <Online />
       </PageHeader>
-      <ChannelTabs channels={channels} current={channel._id} base={`/w/${w.workspace._id}/p/${projectId}/chat`} projectId={projectId as Id<'projects'>} />
+      <ChannelTabs channels={channels} current={channel._id} base={`/w/${w.workspace._id}/p/${projectId}/chat`} projectId={projectId as Id<'projects'>} context={entry.project.name} />
       <ChatView key={channel._id} channelId={channel._id} />
     </div>
   );
@@ -134,7 +134,7 @@ function ChannelTitle({ channels, current, base, projectId, context }: { channel
               <DialogDescription>Switch channel{canAdd ? ' or add one' : ''}.</DialogDescription>
             </DialogHeader>
             <p aria-hidden className="px-2 text-xs font-medium text-muted-foreground">{context ? `${context} channels` : 'Channels'}</p>
-            <nav aria-label="Channels" className="-mx-2 flex max-h-[min(50vh,360px)] flex-col overflow-y-auto">
+            <nav aria-label={context ? `${context} channels` : 'Channels'} className="-mx-2 flex max-h-[min(50vh,360px)] flex-col overflow-y-auto">
               {channels.map((c) => (
                 <NavLink
                   key={c._id}
@@ -184,11 +184,14 @@ function ChannelTabs({
   current,
   base,
   projectId,
+  context,
 }: {
   channels: ChannelRow[];
   current: Id<'channels'>;
   base: string;
   projectId?: Id<'projects'>;
+  /** The project's name, so a screen reader tells its #general from the workspace's. */
+  context?: string;
 }) {
   const canAdd = useCanAddChannel(projectId);
   const canFile = useCan('chat', 'edit', projectId);
@@ -207,7 +210,7 @@ function ChannelTabs({
   return (
     <div className="channel-tabs flex min-w-0 shrink-0 items-center gap-1 border-b px-2 py-1.5 max-md:hidden">
       {projectId && <FolderFilter tree={tree} value={folder} onChange={setFolder} />}
-      <nav ref={nav} aria-label="Channels" className="flex min-w-0 flex-1 gap-1 overflow-x-auto">
+      <nav ref={nav} aria-label={context ? `${context} channels` : 'Channels'} className="flex min-w-0 flex-1 gap-1 overflow-x-auto">
         {shown.map((c) => (
           <NavLink
             key={c._id}

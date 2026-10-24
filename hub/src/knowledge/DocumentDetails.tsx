@@ -490,7 +490,7 @@ export function DatePicker({
                 aria-pressed={chosen}
                 data-today={key === today || undefined}
                 onClick={() => pick(key)}
-                className="mx-auto grid size-9 place-items-center rounded-md text-sm tabular-nums text-foreground hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none aria-pressed:bg-primary aria-pressed:text-primary-foreground data-today:font-semibold data-today:ring-1 data-today:ring-ink-300 max-sm:size-11"
+                className="mx-auto grid size-9 place-items-center rounded-md text-sm tabular-nums text-foreground hover:bg-muted focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none aria-pressed:bg-primary-fill aria-pressed:text-primary-foreground data-today:font-semibold data-today:ring-1 data-today:ring-ink-300 max-sm:size-11"
               >
                 {day.getDate()}
               </button>

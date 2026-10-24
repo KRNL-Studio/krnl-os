@@ -98,6 +98,7 @@ export function BoardsPage() {
                 {data.canEdit && projectId && (
                   <FolderPicker
                     compact
+                    row={b.name}
                     projectId={projectId}
                     value={b.folderId}
                     onChange={(to) => void fileItem('board', b._id, to)}

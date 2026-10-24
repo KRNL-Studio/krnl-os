@@ -69,6 +69,22 @@ editor's menus, the board canvas, the sign-in pages and the agent join page, and
 violation or Permissions-Policy warning. Run it after changing the policy or adding a dependency that
 loads from outside. The one inline script the dev server allows is React's refresh preamble, by hash.
 
+## Accessibility
+
+`run .claude/skills/verify/journeys/a11y.mjs`, and again with `--phone`, after changing a shared component,
+a colour token, focus styles, the shell or anything that scrolls. On the inbox, an issue, a page and chat (and,
+as information, the other main pages, a page in a folder and Settings), in light and dark, it checks:
+axe-core (WCAG 2.0 to 2.2 A and AA); no repeated button names, and no two links of one name to different
+pages unless where they sit says which; the first Tab is "Skip to content", it focuses main, and the next Tab is
+in the page; a focus ring of 3:1 or more on every Tab stop, read after its transition (a page's editor
+shows its caret instead); the issue title is the h1; at 390px, no tap target under 24px; and smooth
+scrolling that respects reduced motion. Each run seeds more rows into the instance, so it can run again.
+
+Two traps it has caught:
+- `scrollIntoView` makes the element where the next Tab starts (Chrome). A page that shows its own place
+  in the navigation (the Settings tab bar, a sidebar row) must use `reveal()` from `hub/src/lib/reveal.ts`.
+- On a phone the header's buttons have no shadow, so their ring is an outline (`hub/src/mobile.css`).
+
 ## Doctor
 
 `node .claude/skills/verify/atlas-verify.mjs doctor` before driving, and again whenever

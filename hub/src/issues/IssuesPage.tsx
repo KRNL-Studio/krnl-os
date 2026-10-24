@@ -292,9 +292,9 @@ function ListView({
                     className={cn('issue-row group flex h-10 items-center gap-2.5 border-b border-border/50 px-4 text-sm transition-colors hover:bg-muted/45', selected && 'bg-accent')}
                     onMouseEnter={() => setCursor(i)}
                   >
-                    <PriorityPicker compact value={r.issue.priority} disabled={!canEdit} onChange={(priority) => void act(r.issue._id, { priority })} />
+                    <PriorityPicker compact row={`${r.key} ${r.issue.title}`} value={r.issue.priority} disabled={!canEdit} onChange={(priority) => void act(r.issue._id, { priority })} />
                     <span className="issue-key w-12 shrink-0 font-mono sm:w-16 text-xs text-muted-foreground tabular-nums">{r.key}</span>
-                    <StatusPicker compact value={r.issue.status} disabled={!canEdit} onChange={(status) => void act(r.issue._id, { status })} />
+                    <StatusPicker compact row={`${r.key} ${r.issue.title}`} value={r.issue.status} disabled={!canEdit} onChange={(status) => void act(r.issue._id, { status })} />
                     <button type="button" className="issue-title min-w-0 flex-1 truncate text-left" onClick={() => navigate(`${base}/${r.issue._id}`)}>
                       <span className="block min-w-0 truncate">{r.issue.title}</span>
                     </button>
@@ -305,7 +305,7 @@ function ListView({
                       ))}
                     </span>
                     {r.issue.dueDate && <span className="hidden sm:contents"><DueLabel date={r.issue.dueDate} done={r.issue.status === 'done'} /></span>}
-                    <AssigneePicker compact projectId={r.issue.projectId} folderId={r.issue.folderId} value={r.assignee} disabled={!canEdit} onChange={(assigneeId) => void act(r.issue._id, { assigneeId })} />
+                    <AssigneePicker compact row={`${r.key} ${r.issue.title}`} projectId={r.issue.projectId} folderId={r.issue.folderId} value={r.assignee} disabled={!canEdit} onChange={(assigneeId) => void act(r.issue._id, { assigneeId })} />
                   </div>
                 );
               })}

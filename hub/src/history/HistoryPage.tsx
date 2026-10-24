@@ -59,7 +59,7 @@ export function Labels({ s }: { s: { kind?: string; outcome?: string; topic?: st
   );
 }
 
-const row = 'history-list-row block w-full rounded-md px-2 py-2.5 text-left hover:bg-muted/60 focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none';
+const row = 'history-list-row block w-full rounded-md px-2 py-2.5 text-left hover:bg-muted/60 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none';
 const all = { value: '', label: '' };
 
 function Browse({ base }: { base: string }) {

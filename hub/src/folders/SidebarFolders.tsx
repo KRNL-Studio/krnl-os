@@ -7,6 +7,7 @@ import type { Id } from '../../convex/_generated/dataModel';
 import { SidebarMenuSubButton, SidebarMenuSubItem } from '@/components/ui/sidebar';
 import { useWorkspace } from '@/shell/workspace';
 import { cn } from '@/lib/utils';
+import { reveal } from '@/lib/reveal';
 import { FolderLock, FolderMenu, FolderNameDialog } from './FolderUI';
 import { dragProps, useCanOrganise, useDropInto, useFolders, type Folder, type FolderTree, type ItemKind } from './model';
 
@@ -69,7 +70,7 @@ function FolderNode({ folder, tree, items, root }: { folder: Folder; tree: Folde
   const rowRef = useRef<HTMLDivElement>(null);
   const atFolder = pathname === to;
   useEffect(() => {
-    if (atFolder) rowRef.current?.scrollIntoView({ block: 'nearest' });
+    if (atFolder) reveal(rowRef.current);
   }, [atFolder]);
   return (
     <SidebarMenuSubItem>
@@ -121,7 +122,7 @@ function FiledItem({ item, root, projectId }: { item: Filed; root: string; proje
   const active = pathname.startsWith(to);
   const itemRef = useRef<HTMLLIElement>(null);
   useEffect(() => {
-    if (active) itemRef.current?.scrollIntoView({ block: 'nearest' });
+    if (active) reveal(itemRef.current);
   }, [active]);
   return (
     <SidebarMenuSubItem ref={itemRef}>

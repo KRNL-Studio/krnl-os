@@ -243,7 +243,7 @@ test('incoming content preserves an active message edit',async({page})=>{
  await page.getByRole('textbox',{name:'Message #general'}).fill('The final launch checklist is ready to review.');
  await page.getByRole('button',{name:'Send',exact:true}).click();
  const message=page.locator('article').filter({has:page.getByText('The final launch checklist is ready to review.',{exact:true})});
- await message.getByRole('button',{name:'More actions',exact:true}).click();
+ await message.getByRole('button',{name:/^More actions/}).click();
  await page.getByRole('menuitem',{name:'Edit',exact:true}).click();
  const editor=page.locator('.message-editor');await expect(editor.getByRole('textbox',{name:'Edit message'})).toBeFocused();
  await page.evaluate(()=>new Promise(resolve=>requestAnimationFrame(()=>requestAnimationFrame(resolve))));
