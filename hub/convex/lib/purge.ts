@@ -246,6 +246,9 @@ export const cascade: Record<TableNames, Entry> = {
   historyMessages: { parents: [under('historySessions', 'by_sessionId_and_seq', 'sessionId')] },
   historyItems: { parents: [under('historySessions', 'by_sessionId', 'sessionId')] },
 
+  // Errors the app reported (KOB-39). One that names a workspace goes with it; the rest name no one.
+  clientErrors: { parents: [inWorkspace('by_workspaceId')] },
+
   // The log of what was deleted: a workspace's own rows go with it.
   deletions: {
     parents: [inWorkspace('by_workspaceId')],

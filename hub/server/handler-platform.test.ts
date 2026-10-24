@@ -76,6 +76,15 @@ test('each request carries a correlation id into its response and its log lines'
   expect(lines.some((l) => l.startsWith('[req trace-def67890]'))).toBe(true);
 });
 
+test('a missing /assets file is a 404 that is never cached, not the app shell', async () => {
+  // The path vercel.json sends it to (/assets/:path* -> /api/handler?__path=missing-asset).
+  const res = await handle(new Request('https://atlas.test/api/handler?__path=missing-asset'));
+  expect(res.status).toBe(404);
+  expect(res.headers.get('cache-control')).toBe('no-store');
+  expect(res.headers.get('content-type')).toMatch(/^text\/plain/);
+  expect(await res.text()).not.toContain('<div id="root">');
+});
+
 test('/api/health?deep=1 needs the cron secret, and names each problem with the configuration', async () => {
   const keys = [
     'ATLAS_DEVMODE_KEYS', 'CRON_SECRET', 'WORKOS_API_KEY', 'SUPABASE_URL', 'SUPABASE_PUBLISHABLE_KEY', 'VITE_SUPABASE_URL',
@@ -138,7 +147,14 @@ test('/api/health?deep=1 needs the cron secret, and names each problem with the 
 test('/api/health checks the database, and says so when it cannot reach it', async () => {
   const ok = await handle(new Request('https://atlas.test/api/health'));
   expect(ok.status).toBe(200);
-  expect(await ok.json()).toMatchObject({ ok: true, database: 'ok' });
+  expect(await ok.json()).toMatchObject({ ok: true, database: 'ok', commit: null });
+  // The commit that is live can be read, in an outage too.
+  process.env.VERCEL_GIT_COMMIT_SHA = '0123456789abcdef0123456789abcdef01234567';
+  try {
+    expect(await (await handle(new Request('https://atlas.test/api/health'))).json()).toMatchObject({ ok: true, commit: '0123456789abcdef0123456789abcdef01234567' });
+  } finally {
+    delete process.env.VERCEL_GIT_COMMIT_SHA;
+  }
   const { configure } = await import('./engine/runtime');
   const nowhere = postgres('postgres://postgres:postgres@127.0.0.1:1/postgres', { max: 1, connect_timeout: 1, onnotice: () => {} });
   configure({ sql: nowhere, modules: {}, topicSecret: 'x', schema: SCHEMA });
@@ -146,7 +162,7 @@ test('/api/health checks the database, and says so when it cannot reach it', asy
   try {
     const down = await handle(new Request('https://atlas.test/api/health'));
     expect(down.status).toBe(503);
-    expect(await down.json()).toEqual({ ok: false, database: 'unreachable' });
+    expect(await down.json()).toEqual({ ok: false, database: 'unreachable', commit: null });
   } finally {
     quiet.mockRestore();
     await nowhere.end();
