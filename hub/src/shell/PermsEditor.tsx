@@ -28,7 +28,11 @@ export function PermsEditor({ value, onChange, idPrefix }: { value: Perms; onCha
         <div className="mt-3 grid grid-cols-[1fr_auto] items-center gap-2">
           {(Object.keys(FEATURE_LABELS) as (keyof Perms)[]).map((f) => (
             <div key={f} className="contents">
-              <label htmlFor={`${idPrefix}-${f}`}>{FEATURE_LABELS[f]}</label>
+              {/* Seen as "Docs", announced as "Docs access": a list of bare feature names says nothing alone. */}
+              <label htmlFor={`${idPrefix}-${f}`}>
+                {FEATURE_LABELS[f]}
+                <span className="sr-only"> access</span>
+              </label>
               <NativeSelect
                 id={`${idPrefix}-${f}`}
                 className="w-36"

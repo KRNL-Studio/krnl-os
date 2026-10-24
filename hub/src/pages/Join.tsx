@@ -1,20 +1,22 @@
 import { useEffect, useRef, useState } from 'react';
 import { useMutation } from 'convex/react';
 import { Link, useNavigate, useParams } from 'react-router';
-import { REGEXP_ONLY_DIGITS_AND_CHARS } from 'input-otp';
 import { api } from '../../convex/_generated/api';
 import { Button } from '@/components/ui/button';
-import { InputOTP, InputOTPGroup, InputOTPSeparator, InputOTPSlot } from '@/components/ui/input-otp';
+import { Input } from '@/components/ui/input';
 import { errorText } from '@/lib/errors';
+import { composing } from '@/lib/keys';
 import { Logo } from '@/shell/Logo';
 import { AuthFrame } from '@/shell/AuthFrame';
+import { ROOM_CODE_LENGTH, normaliseRoomCode } from '../../shared/roomCode';
 
-const clean = (s: string) => s.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 8);
-
-/** Enter a room code, like an old game lobby: eight characters and you're in. */
+/** Enter a room code, like an old game lobby: eight characters and you're in. The field keeps what
+ *  was typed or pasted, dash and spaces included; the code is cleaned only to join, by the same
+ *  function the server uses. */
 export function Join({ embedded = false }: { embedded?: boolean }) {
   const params = useParams();
-  const [code, setCode] = useState(clean(params.code ?? ''));
+  const [text, setText] = useState(params.code ?? '');
+  const code = normaliseRoomCode(text);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const enter = useMutation(api.rooms.enter);
@@ -22,7 +24,11 @@ export function Join({ embedded = false }: { embedded?: boolean }) {
   const tried = useRef('');
 
   const submit = async (value = code) => {
-    if (value.length !== 8 || busy) return;
+    if (busy) return;
+    if (value.length !== ROOM_CODE_LENGTH) {
+      setError(`A room code has ${ROOM_CODE_LENGTH} letters and numbers.`);
+      return;
+    }
     tried.current = value;
     setBusy(true);
     setError(null);
@@ -42,7 +48,7 @@ export function Join({ embedded = false }: { embedded?: boolean }) {
 
   // A code that arrived in the link goes straight through.
   useEffect(() => {
-    if (code.length === 8 && tried.current !== code) void submit(code);
+    if (code.length === ROOM_CODE_LENGTH && tried.current !== code) void submit(code);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -50,7 +56,7 @@ export function Join({ embedded = false }: { embedded?: boolean }) {
     <div className="w-full max-w-md text-center">
       {!embedded && <Logo className="mx-auto mb-8 size-10" />}
       <h1 className="font-display text-[2rem] leading-tight font-bold tracking-[-0.03em]">Enter a room code</h1>
-      <p className="mt-2 text-muted-foreground">Eight letters and numbers, from whoever invited you.</p>
+      <p className="mt-2 text-muted-foreground">Eight letters and numbers, from whoever invited you. Paste it with or without the dash.</p>
       <form
         className="mt-8 flex flex-col items-center gap-6"
         onSubmit={(e) => {
@@ -59,38 +65,34 @@ export function Join({ embedded = false }: { embedded?: boolean }) {
         }}
       >
         <label htmlFor="room-code" className="sr-only">Room code</label>
-        <InputOTP
+        <Input
           id="room-code"
-          maxLength={8}
-          value={code}
-          onChange={(v) => {
-            setCode(clean(v));
+          value={text}
+          onChange={(e) => {
+            setText(e.target.value);
             setError(null);
           }}
-          onComplete={(v: string) => void submit(clean(v))}
-          pattern={REGEXP_ONLY_DIGITS_AND_CHARS}
-          pasteTransformer={clean}
+          onKeyDown={(e) => {
+            if (e.key !== 'Enter') return;
+            // Enter joins, like the button. While an input method is composing it accepts the word instead.
+            e.preventDefault();
+            if (!composing(e)) void submit();
+          }}
+          placeholder="XXXX-XXXX"
           autoFocus
+          autoComplete="off"
+          autoCapitalize="characters"
+          autoCorrect="off"
+          spellCheck={false}
           aria-invalid={!!error}
           aria-describedby={error ? 'room-code-error' : undefined}
-          disabled={busy}
-        >
-          <InputOTPGroup>
-            {[0, 1, 2, 3].map((i) => (
-              <InputOTPSlot key={i} index={i} className="size-12 font-mono text-xl uppercase sm:size-14 sm:text-xl" />
-            ))}
-          </InputOTPGroup>
-          <InputOTPSeparator />
-          <InputOTPGroup>
-            {[4, 5, 6, 7].map((i) => (
-              <InputOTPSlot key={i} index={i} className="size-12 font-mono text-xl uppercase sm:size-14 sm:text-xl" />
-            ))}
-          </InputOTPGroup>
-        </InputOTP>
+          readOnly={busy}
+          className="h-14 max-w-xs text-center font-mono text-2xl tracking-[0.2em] uppercase placeholder:tracking-[0.2em] md:text-2xl"
+        />
         <p id="room-code-error" role="alert" className="min-h-5 text-base text-destructive">
           {error}
         </p>
-        <Button type="submit" size="lg" className="w-full max-w-xs" disabled={code.length !== 8 || busy}>
+        <Button type="submit" size="lg" className="w-full max-w-xs" disabled={code.length !== ROOM_CODE_LENGTH || busy}>
           {busy ? 'Opening…' : 'Enter'}
         </Button>
       </form>

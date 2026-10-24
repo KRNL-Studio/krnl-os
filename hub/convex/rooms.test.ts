@@ -152,3 +152,29 @@ test('removing a member clears all their grants, so rejoining gets only the new 
   expect(after).toHaveLength(1);
   expect(after[0]).toMatchObject({ projectId: vale, perms: view });
 });
+
+test('a code joins however it was copied: with its dash, spaces, lower case or a typographic dash (KOB-23)', async () => {
+  const { t, owner, ws, vale } = await world();
+  const { display } = await owner.mutation(api.rooms.createCode, { workspaceId: ws, projectId: vale });
+  expect(display).toMatch(/^[A-Z0-9]{4}-[A-Z0-9]{4}$/);
+  const [a, b] = display.split('-');
+  const forms = [
+    display,
+    display.toLowerCase(),
+    `${a}${b}`,
+    `  ${display}  `,
+    `${a} ${b}`,
+    `${a} - ${b}`,
+    `${a}\u2011${b}`,
+    `${a}\u2013${b}`,
+    `${a}\u200b-${b}`,
+    `${display}\n`,
+  ];
+  for (const [i, code] of forms.entries()) {
+    const joiner = await signIn(t, `Joiner ${i}`);
+    expect(await joiner.mutation(api.rooms.enter, { code }), JSON.stringify(code)).toMatchObject({ ok: true, workspaceId: ws, projectId: vale });
+  }
+  // Each joined once, so the code counted every one of them.
+  const [row] = await owner.query(api.rooms.listCodes, { workspaceId: ws });
+  expect(row.uses).toBe(forms.length);
+});

@@ -4,6 +4,7 @@ import { components } from './_generated/api';
 import { mutation, query } from './_generated/server';
 import { perms as permsV, role as roleV } from './schema';
 import { ALL_EDIT, clearGrants, fail, isAdmin, requireMember, requireUser, type Perms } from './lib/access';
+import { displayRoomCode, normaliseRoomCode } from '../shared/roomCode';
 
 const limiter = new RateLimiter(components.rateLimiter, {
   // Codes are short enough to type, so guessing them must be slow.
@@ -12,10 +13,6 @@ const limiter = new RateLimiter(components.rateLimiter, {
 
 // No 0/O, 1/I/L: a code is read aloud and typed from a screenshot.
 const ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
-
-export function normalise(code: string) {
-  return code.toUpperCase().replace(/[^A-Z0-9]/g, '');
-}
 
 function newCode() {
   const bytes = new Uint8Array(8);
@@ -64,7 +61,7 @@ export const createCode = mutation({
       if (!clash) break;
       code = newCode();
     }
-    const display = `${code.slice(0, 4)}-${code.slice(4)}`;
+    const display = displayRoomCode(code);
     const id = await ctx.db.insert('roomCodes', {
       code,
       display,
@@ -152,7 +149,7 @@ export const enter = mutation({
     const user = await requireUser(ctx);
     const limit = await limiter.limit(ctx, 'enterCode', { key: user._id });
     if (!limit.ok) return { ok: false as const, error: `Too many tries. Wait ${Math.ceil((limit.retryAfter ?? 60000) / 1000)}s and try again.` };
-    const c = await ctx.db.query('roomCodes').withIndex('by_code', (q) => q.eq('code', normalise(code))).first();
+    const c = await ctx.db.query('roomCodes').withIndex('by_code', (q) => q.eq('code', normaliseRoomCode(code))).first();
     const dead =
       !c || c.revoked || (c.expiresAt !== undefined && c.expiresAt < Date.now()) || (c.maxUses !== undefined && c.uses >= c.maxUses);
     if (!c || dead) return { ok: false as const, error: BAD };

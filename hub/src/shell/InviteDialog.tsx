@@ -11,7 +11,7 @@ import { Input } from '@/components/ui/input';
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { NativeSelect } from '@/components/NativeSelect';
 import { errorText } from '@/lib/errors';
-import { PRESETS, type Perms } from './access';
+import { INVITE_DEFAULTS, INVITE_EXPIRY, INVITE_USES } from './access';
 import { PermsEditor } from './PermsEditor';
 import { useWorkspace } from './workspace';
 
@@ -27,9 +27,9 @@ export function InviteDialog({
   const w = useWorkspace();
   const createCode = useMutation(api.rooms.createCode);
   const [room, setRoom] = useState<string>(initialProject ?? 'workspace');
-  const [perms, setPerms] = useState<Perms>(PRESETS[1].perms);
-  const [uses, setUses] = useState('0');
-  const [days, setDays] = useState('7');
+  const [perms, setPerms] = useState(INVITE_DEFAULTS.perms);
+  const [uses, setUses] = useState(INVITE_DEFAULTS.uses);
+  const [days, setDays] = useState(INVITE_DEFAULTS.days);
   const [made, setMade] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [copied, setCopied] = useState<'code' | 'link' | null>(null);
@@ -42,6 +42,14 @@ export function InviteDialog({
     setMade(null);
     setCopied(null);
     setAgentInvite(null);
+  };
+  // What was picked for one code is not carried to the next time the dialog opens: a leaked code
+  // should be the narrow one unless someone chooses otherwise again.
+  const close = () => {
+    reset();
+    setPerms(INVITE_DEFAULTS.perms);
+    setUses(INVITE_DEFAULTS.uses);
+    setDays(INVITE_DEFAULTS.days);
   };
 
   /* A room code always goes through sign-in: it is for people. An agent gets a one-time code it
@@ -92,7 +100,7 @@ export function InviteDialog({
       open={open}
       onOpenChange={(o) => {
         onOpenChange(o);
-        if (!o) reset();
+        if (!o) close();
       }}
     >
       <DialogContent className="sm:max-w-md">
@@ -182,12 +190,7 @@ export function InviteDialog({
                   className="w-full"
                   value={uses}
                   onChange={setUses}
-                  options={[
-                    { value: '1', label: 'Once' },
-                    { value: '5', label: '5 times' },
-                    { value: '25', label: '25 times' },
-                    { value: '0', label: 'Unlimited' },
-                  ]}
+                  options={INVITE_USES}
                 />
               </div>
               <div className="space-y-2">
@@ -197,12 +200,7 @@ export function InviteDialog({
                   className="w-full"
                   value={days}
                   onChange={setDays}
-                  options={[
-                    { value: '1', label: 'In a day' },
-                    { value: '7', label: 'In a week' },
-                    { value: '30', label: 'In 30 days' },
-                    { value: '0', label: 'Never' },
-                  ]}
+                  options={INVITE_EXPIRY}
                 />
               </div>
             </div>
