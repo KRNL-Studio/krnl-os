@@ -13,13 +13,15 @@ import { Avatar } from '@/shell/Avatar';
 import { useMentionables } from '@/chat/Composer';
 import { cn } from '@/lib/utils';
 import { PRIORITIES, PriorityIcon, STATUS, STATUSES, StatusIcon, priorityOf, type Status } from './meta';
+import { rowAction } from '@/lib/labels';
 
 const trigger = 'inline-flex h-7 items-center gap-1.5 rounded-md px-1.5 text-base hover:bg-muted disabled:pointer-events-none aria-expanded:bg-muted';
 
-export function StatusPicker({ value, onChange, disabled, compact }: { value: Status; onChange: (s: Status) => void; disabled?: boolean; compact?: boolean }) {
+/** `row` names the issue when the picker repeats down a list: "Status: Todo. Change status: LAU-1 Write the checklist". */
+export function StatusPicker({ value, onChange, disabled, compact, row }: { value: Status; onChange: (s: Status) => void; disabled?: boolean; compact?: boolean; row?: string }) {
   return (
     <DropdownMenu>
-      <DropdownMenuTrigger disabled={disabled} className={trigger} aria-label={`Status: ${STATUS[value].label}. Change status`}>
+      <DropdownMenuTrigger disabled={disabled} className={trigger} aria-label={rowAction(`Status: ${STATUS[value].label}. Change status`, row)}>
         <StatusIcon status={value} />
         {!compact && <span>{STATUS[value].label}</span>}
       </DropdownMenuTrigger>
@@ -35,11 +37,11 @@ export function StatusPicker({ value, onChange, disabled, compact }: { value: St
   );
 }
 
-export function PriorityPicker({ value, onChange, disabled, compact }: { value: number; onChange: (p: number) => void; disabled?: boolean; compact?: boolean }) {
+export function PriorityPicker({ value, onChange, disabled, compact, row }: { value: number; onChange: (p: number) => void; disabled?: boolean; compact?: boolean; row?: string }) {
   const level = priorityOf(value);
   return (
     <DropdownMenu>
-      <DropdownMenuTrigger disabled={disabled} className={trigger} aria-label={`Priority: ${PRIORITIES[level].label}. Change priority`}>
+      <DropdownMenuTrigger disabled={disabled} className={trigger} aria-label={rowAction(`Priority: ${PRIORITIES[level].label}. Change priority`, row)}>
         <PriorityIcon priority={level} />
         {!compact && <span>{PRIORITIES[level].label}</span>}
       </DropdownMenuTrigger>
@@ -62,8 +64,11 @@ export function AssigneePicker({
   compact,
   projectId,
   folderId,
+  row,
 }: {
   value: { _id: string; name: string; kind: 'human' | 'agent'; avatarUrl?: string } | undefined;
+  /** The issue this picker is on, when it repeats down a list. */
+  row?: string;
   onChange: (id: Id<'members'> | null) => void;
   disabled?: boolean;
   compact?: boolean;
@@ -79,7 +84,7 @@ export function AssigneePicker({
   const people = can ? everyone.filter((p) => can.has(p.id)) : projectId ? [] : everyone;
   return (
     <DropdownMenu open={open} onOpenChange={setOpen}>
-      <DropdownMenuTrigger disabled={disabled} className={cn(trigger, 'max-w-48')} aria-label={value ? `Assigned to ${value.name}. Change assignee` : 'Unassigned. Assign someone'}>
+      <DropdownMenuTrigger disabled={disabled} className={cn(trigger, 'max-w-48')} aria-label={rowAction(value ? `Assigned to ${value.name}. Change assignee` : 'Unassigned. Assign someone', row)}>
         {value ? <Avatar name={value.name} url={value.avatarUrl} agent={value.kind === 'agent'} size={20} /> : <UserRound className="size-4 text-muted-foreground" />}
         {!compact && <span className={cn('truncate', !value && 'text-muted-foreground')}>{value?.name ?? 'Unassigned'}</span>}
       </DropdownMenuTrigger>

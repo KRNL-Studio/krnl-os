@@ -8,6 +8,7 @@ import { useRows } from './useRows';
 import { presentValue } from './presentation';
 import { dayNumber, shiftDay, timelineDates, timelineEdit, timelineWindow } from '../../shared/databaseTimeline';
 import { displayValue, type DatabaseRow, type ViewRequest } from '../../shared/databases';
+import { glideTo } from '@/lib/motion';
 
 const ReadOnlyCell = memo(function ReadOnlyCell({
   row,
@@ -330,7 +331,7 @@ export function Timeline(props: ViewProps) {
           onClick={() => {
             const today = new Date().toISOString().slice(0, 10);
             props.setAnchor(today);
-            scroll.current?.scrollTo({ left: (dayNumber(today) - dayNumber(start)) * scale - 200, behavior: 'smooth' });
+            glideTo(scroll.current, { left: (dayNumber(today) - dayNumber(start)) * scale - 200 });
           }}
         >
           Today

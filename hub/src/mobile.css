@@ -58,6 +58,8 @@
   [data-header-actions] { gap: 0; padding-right: 4px; }
   /* A 44px target with a 36px face: the transparent border takes the difference, and the fill stops at the padding box. */
   [data-header-actions] [data-slot='button'], .touch-face { border: 4px solid transparent !important; box-shadow: none; padding-inline: 8px; border-radius: 14px; }
+  /* With no shadow there is no ring, so focus draws one round the face, inside the transparent border. */
+  [data-header-actions] [data-slot='button']:focus-visible, .touch-face:focus-visible { outline: 2px solid var(--ring); outline-offset: -4px; }
   [data-header-actions]:has(> :nth-child(3)) [data-header-search] { display: none; }
   [data-mobile-hide] { display: none; }
   [data-slot='tabs-list'] { min-height: 48px; height: auto; }

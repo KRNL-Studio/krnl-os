@@ -22,6 +22,7 @@ import { Composer, type ComposerHandle } from './Composer';
 import { decodeMentions, firstLine } from './mentionText';
 import { useFeedScroll } from './use-feed-scroll';
 import { PanelBoundary } from '@/shell/PanelBoundary';
+import { rowAction } from '@/lib/labels';
 
 type Item = FunctionReturnType<typeof api.messages.list>['page'][number];
 
@@ -359,6 +360,9 @@ function Message({
   const canEdit = canWrite && mine && !gone;
   const canDelete = canWrite && (mine || isAdmin(w)) && !gone;
   const time = format(at(m), 'HH:mm');
+  // Which message a button is for: who wrote it and how it starts. Messages in a run share an author and a minute.
+  const line = firstLine(decodeMentions(m.body, names).text);
+  const subject = line ? `${author.name}: ${line}` : `${author.name} at ${time}`;
   const act = (p: Promise<unknown>) => p.catch((e) => toast.error(errorText(e)));
   const editor = useRef<HTMLDivElement>(null);
 
@@ -394,7 +398,7 @@ function Message({
   /** The phone's "…" menu. It stays one 44px target; the glyph is smaller than the box. */
   const touchMenu = (className: string) => (
     <DropdownMenu>
-      <DropdownMenuTrigger render={<Button className={cn('size-11 shrink-0 rounded-full text-muted-foreground md:hidden', className)} variant="ghost" size="icon" aria-label="More actions" />}><MoreHorizontal /></DropdownMenuTrigger>
+      <DropdownMenuTrigger render={<Button className={cn('size-11 shrink-0 rounded-full text-muted-foreground md:hidden', className)} variant="ghost" size="icon" aria-label={rowAction('More actions', subject)} />}><MoreHorizontal /></DropdownMenuTrigger>
       <DropdownMenuContent align="end" className="min-w-52">
         {!inThread && onThread && <DropdownMenuItem onClick={onThread}><MessageSquareReply />Reply in thread</DropdownMenuItem>}
         {m.needsReply && canWrite && <DropdownMenuItem onClick={() => void act(resolve({ id: m._id, resolved: !m.resolved }))}><CheckCircle2 />{m.resolved ? 'Reopen question' : 'Mark answered'}</DropdownMenuItem>}
@@ -464,7 +468,7 @@ function Message({
         )}
         {m.editedAt && !editing && <span className="text-xs text-muted-foreground">(edited)</span>}
         {!inThread && !!m.replyCount && (
-          <button type="button" aria-haspopup="dialog" onClick={(e) => { e.currentTarget.focus({ preventScroll: true }); onThread?.(); }} className="group/replies mt-0.5 -ml-1 flex min-w-0 max-w-full items-center rounded-lg px-1 py-0 text-xs font-medium text-primary max-md:min-h-11 md:mt-1.5 md:ml-0 md:p-0">
+          <button type="button" aria-haspopup="dialog" onClick={(e) => { e.currentTarget.focus({ preventScroll: true }); onThread?.(); }} aria-label={rowAction(`${m.replyCount} ${m.replyCount === 1 ? 'reply' : 'replies'}${m.lastReplyAt ? ` · last ${formatDistanceToNowStrict(m.lastReplyAt, { addSuffix: true })}` : ''}`, subject)} className="group/replies mt-0.5 -ml-1 flex min-w-0 max-w-full items-center rounded-lg px-1 py-0 text-xs font-medium text-primary max-md:min-h-11 md:mt-1.5 md:ml-0 md:p-0">
             <span className="flex min-w-0 items-center gap-1.5 rounded-full border bg-background px-2.5 py-1 shadow-raised transition-colors group-hover/replies:bg-muted/60 md:rounded-md md:px-2">
               <MessageSquareReply className="size-3.5 shrink-0" aria-hidden />
               <span className="shrink-0">{m.replyCount} {m.replyCount === 1 ? 'reply' : 'replies'}</span>
@@ -479,7 +483,7 @@ function Message({
       {!editing && (
         <div className="message-hover-actions absolute top-0 right-2 hidden -translate-y-1/2 items-center rounded-lg bg-popover p-0.5 shadow-raised group-focus-within:flex group-hover:flex">
           {!inThread && onThread && (
-            <Button variant="ghost" size="icon-sm" aria-label="Reply in thread" title="Reply in thread" aria-haspopup="dialog" onClick={onThread}>
+            <Button variant="ghost" size="icon-sm" aria-label={rowAction('Reply in thread', subject)} title="Reply in thread" aria-haspopup="dialog" onClick={onThread}>
               <MessageSquareReply />
             </Button>
           )}
@@ -487,7 +491,7 @@ function Message({
             <Button
               variant="ghost"
               size="icon-sm"
-              aria-label={m.resolved ? 'Reopen question' : 'Mark answered'}
+              aria-label={rowAction(m.resolved ? 'Reopen question' : 'Mark answered', subject)}
               title={m.resolved ? 'Reopen question' : 'Mark answered'}
               onClick={() => void act(resolve({ id: m._id, resolved: !m.resolved }))}
             >
@@ -496,7 +500,7 @@ function Message({
           )}
           {(canEdit || canDelete) && (
             <DropdownMenu>
-              <DropdownMenuTrigger render={<Button variant="ghost" size="icon-sm" aria-label="More actions" />}>
+              <DropdownMenuTrigger render={<Button variant="ghost" size="icon-sm" aria-label={rowAction('More actions', subject)} />}>
                 <MoreHorizontal />
               </DropdownMenuTrigger>
               <DropdownMenuContent align="end">

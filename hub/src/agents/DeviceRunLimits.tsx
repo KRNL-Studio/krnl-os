@@ -11,6 +11,7 @@ import { Input } from '@/components/ui/input';
 import { NativeSelect } from '@/components/NativeSelect';
 import { useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
+import { rowAction } from '@/lib/labels';
 
 type Device = FunctionReturnType<typeof api.runLimits.devices>[number];
 type Member = FunctionReturnType<typeof api.members.list>[number];
@@ -62,7 +63,7 @@ function HeldRuns({ device }: { device: Device }) {
         </span>
         <Button type="button" variant="outline" size="sm" onClick={() => {
           if (ask(`${r.agent}'s run, started by ${r.startedBy}`)) void release({ runId: r.runId }).then(() => toast.success('Run released'), (e) => toast.error(errorText(e)));
-        }}>Release</Button>
+        }} aria-label={rowAction('Release', `${r.agent}, started by ${r.foreign ? r.startedBy : 'you'}`)}>Release</Button>
       </li>)}
     </ul>
     {(held.unreadable || held.runs.length > 1) && <Button type="button" variant="outline" size="sm" onClick={() => {
@@ -89,7 +90,7 @@ function OwnerLimits({ device, people }: { device: Device; people: Member[] }) {
     if (!yes) setOverrides((prev) => { const next = { ...prev }; delete next[id]; return next; });
   };
   return <details className="border-t border-border/70 px-3 py-3">
-    <summary className="cursor-pointer text-base font-medium">Who can start runs</summary>
+    <summary className="cursor-pointer text-base font-medium" aria-label={rowAction('Who can start runs', device.label)}>Who can start runs</summary>
     <form className="mt-3 space-y-3" onSubmit={async (e) => {
       e.preventDefault();
       setSaving(true);
@@ -119,7 +120,7 @@ function OwnerLimits({ device, people }: { device: Device; people: Member[] }) {
           const usage = device.usage.find((u) => u.memberId === person._id)?.access;
           return <div key={person._id} className="space-y-2 rounded-md border p-2">
             <label className="flex min-h-8 items-center gap-2 text-base">
-              <Checkbox checked={checked} onCheckedChange={(yes) => toggle(person._id, yes)} />
+              <Checkbox checked={checked} onCheckedChange={(yes) => toggle(person._id, yes)} aria-label={`${person.name} on ${device.label}`} />
               <span className="min-w-0 break-words">{person.name}</span>
             </label>
             {checked && <>

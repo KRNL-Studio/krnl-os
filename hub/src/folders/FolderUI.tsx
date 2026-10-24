@@ -29,6 +29,7 @@ import { isAdmin, useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
 import { cn } from '@/lib/utils';
 import { useCanOrganise, useFolders, type Folder, type FolderTree } from './model';
+import { rowAction } from '@/lib/labels';
 
 /** The lock a restricted folder shows: on the folder itself, and quieter on folders inside one. */
 export function FolderLock({ own, className }: { own: boolean; className?: string }) {
@@ -102,6 +103,7 @@ export function FolderPicker({
   disabled,
   compact,
   className,
+  row,
 }: {
   projectId: string;
   value?: Id<'folders'>;
@@ -109,6 +111,8 @@ export function FolderPicker({
   disabled?: boolean;
   compact?: boolean;
   className?: string;
+  /** The page, board or issue this picker is on, when it repeats down a list. */
+  row?: string;
 }) {
   const tree = useFolders(projectId);
   if (!tree.folders.length && !value) return null;
@@ -118,7 +122,7 @@ export function FolderPicker({
       <DropdownMenuTrigger
         disabled={disabled}
         className={cn('inline-flex h-7 min-w-0 items-center gap-1.5 rounded-md px-1.5 text-base hover:bg-muted disabled:pointer-events-none aria-expanded:bg-muted', className)}
-        aria-label={`Folder: ${label}. Move to a folder`}
+        aria-label={rowAction(`Folder: ${label}. Move to a folder`, row)}
         title={compact ? `Move to a folder (${label})` : undefined}
       >
         {value ? <FolderIcon className="size-4 shrink-0 text-muted-foreground" /> : <FolderInput className="size-4 shrink-0 text-muted-foreground" />}

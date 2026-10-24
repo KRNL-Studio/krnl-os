@@ -145,7 +145,7 @@ function Editor({ wc, release, base }: { wc: WhatChanged; release: Release | nul
             </span>
           )}
           <label className="sr-only" htmlFor="release-title">Title</label>
-          <textarea id="release-title" rows={1} value={title} readOnly={locked} maxLength={200} onChange={(e) => edit(setTitle)(e.target.value.replace(/\n/g, ' '))} onKeyDown={(e) => { if (e.key === 'Enter' && !composing(e)) e.preventDefault(); }} placeholder="A title people want to open" className="field-sizing-content w-full resize-none bg-transparent font-display text-2xl leading-tight font-bold tracking-[-0.03em] outline-none placeholder:text-muted-foreground/50 sm:pr-32 sm:text-3xl" />
+          <textarea id="release-title" rows={1} value={title} readOnly={locked} maxLength={200} onChange={(e) => edit(setTitle)(e.target.value.replace(/\n/g, ' '))} onKeyDown={(e) => { if (e.key === 'Enter' && !composing(e)) e.preventDefault(); }} placeholder="A title people want to open" className="field-sizing-content w-full resize-none bg-transparent font-display text-2xl leading-tight font-bold tracking-[-0.03em] placeholder:text-muted-foreground sm:pr-32 sm:text-3xl" />
           {reading ? (
             <p className="mt-3 text-base text-muted-foreground sm:pr-24">{summary || <span className="italic">No summary yet.</span>}</p>
           ) : (

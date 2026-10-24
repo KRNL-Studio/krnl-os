@@ -46,6 +46,7 @@ import {
   type ViewResult,
   type ViewType,
 } from '../../shared/databases';
+import { glideTo } from '@/lib/motion';
 
 export type ViewProps = {
   offset?: number;
@@ -528,7 +529,7 @@ function Board(props: ViewProps) {
                 aria-selected={stage === i}
                 onClick={() => {
                   setStage(i);
-                  scroll.current?.scrollTo({ left: i * columnWidth, behavior: 'smooth' });
+                  glideTo(scroll.current, { left: i * columnWidth });
                 }}
               >
                 <span className="truncate">

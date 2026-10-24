@@ -122,4 +122,30 @@ const enterWhileComposing = {
   },
 };
 
-export default { rules: { 'filter-after-limit': filterAfterLimit, 'enter-while-composing': enterWhileComposing } };
+/**
+ * A scroll that script starts with `behavior: 'smooth'` ignores prefers-reduced-motion, which CSS
+ * cannot switch off for it. glideIntoView and glideTo (src/lib/motion.ts) check the setting and jump.
+ */
+const noSmoothScroll = {
+  meta: {
+    type: 'problem',
+    docs: { description: "Scroll with glideIntoView or glideTo, not behavior: 'smooth'." },
+    messages: {
+      found: "behavior: 'smooth' ignores the reader's reduced-motion setting. Use glideIntoView or glideTo from '@/lib/motion', which jump instead.",
+    },
+    schema: [],
+  },
+  create(context) {
+    return {
+      Property(node) {
+        const key = node.key.type === 'Identifier' ? node.key.name : node.key.value;
+        if (key !== 'behavior' || node.computed) return;
+        if (node.value.type === 'Literal' && node.value.value === 'smooth') context.report({ node, messageId: 'found' });
+      },
+    };
+  },
+};
+
+export default {
+  rules: { 'filter-after-limit': filterAfterLimit, 'enter-while-composing': enterWhileComposing, 'no-smooth-scroll': noSmoothScroll },
+};

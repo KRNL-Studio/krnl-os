@@ -144,7 +144,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     await runRegion.getByText(prompt, { exact: false }).waitFor();
     await runRegion.getByText(/\bdone\b/).waitFor();
     if (!isPhone) {
-      await runRegion.getByRole('button', { name: 'Show output', exact: true }).click();
+      await runRegion.getByRole('button', { name: /^Show output/ }).click();
       await runRegion.getByText('Synthetic dogfood completed without launching a process.', { exact: true }).waitFor();
     }
     await checkFit();

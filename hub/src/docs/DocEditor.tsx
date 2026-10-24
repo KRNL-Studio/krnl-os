@@ -19,6 +19,7 @@ import {
 } from './saveState';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
+import { glideIntoView } from '@/lib/motion';
 
 const BlockNoteRender = lazy(() => import('./BlockNoteRender').then((m) => ({ default: m.BlockNoteRender })));
 
@@ -306,5 +307,5 @@ function inlineText(content: unknown): string {
 
 function scrollToBlock(editor: DocumentEditor, blockId: string) {
   const element = editor.domElement?.querySelector<HTMLElement>(`[data-id="${CSS.escape(blockId)}"]`);
-  element?.scrollIntoView({ block: 'start', behavior: 'smooth' });
+  glideIntoView(element, { block: 'start' });
 }

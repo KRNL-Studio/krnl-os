@@ -51,7 +51,7 @@ export function TitleField({
         if (e.key === 'Enter') e.preventDefault();
         onKeyDown?.(e);
       }}
-      className={cn('block resize-none overflow-hidden', className)}
+      className={cn('block resize-none overflow-hidden rounded-md', className)}
     />
   );
 }

@@ -177,7 +177,7 @@ function IssueDetailView() {
 
   return (
     <div className="flex h-(--shell-h) flex-col">
-      <PageHeader trail={[homeCrumb(w, entry.project._id), { label: 'Issues', to: back }, { label: data.key }]}>
+      <PageHeader headless trail={[homeCrumb(w, entry.project._id), { label: 'Issues', to: back }, { label: data.key }]}>
         <Button data-mobile-only className="md:hidden" variant="ghost" size="sm" aria-label="Issue properties" aria-haspopup="dialog" onClick={() => setPropertiesOpen(true)}><SlidersHorizontal /> Details</Button>
         <Button variant="ghost" size="sm" aria-label="Copy branch name" title={`Copy branch name: ${branch}`} onClick={() => void copyBranch()}>
           <GitBranch /> <span data-mobile-hide>Copy branch name</span>
@@ -215,15 +215,19 @@ function IssueDetailView() {
         <div className="min-w-0 flex-1 px-4 py-6 lg:overflow-y-auto lg:px-10">
           <div className="mx-auto max-w-3xl">
             <label htmlFor="issue-title-edit" className="sr-only">Title</label>
-            <TitleField
-              id="issue-title-edit"
-              value={title}
-              readOnly={!canEdit}
-              onChange={(e) => setTitle(e.target.value)}
-              onBlur={() => title.trim() && title !== issue.title && void set({ title })}
-              onKeyDown={(e) => e.key === 'Enter' && !composing(e) && e.currentTarget.blur()}
-              className="w-full rounded-md bg-transparent font-display text-[1.5rem] leading-tight font-bold tracking-[-0.03em] outline-none sm:text-[1.75rem] focus-visible:ring-2 focus-visible:ring-ring/40"
-            />
+            {/* The title is the page's heading and stays editable: the field sits inside the h1, so a screen reader's
+                heading list names the issue, and the crumb above holds only the key. */}
+            <h1>
+              <TitleField
+                id="issue-title-edit"
+                value={title}
+                readOnly={!canEdit}
+                onChange={(e) => setTitle(e.target.value)}
+                onBlur={() => title.trim() && title !== issue.title && void set({ title })}
+                onKeyDown={(e) => e.key === 'Enter' && !composing(e) && e.currentTarget.blur()}
+                className="w-full rounded-md bg-transparent font-display text-[1.5rem] leading-tight font-bold tracking-[-0.03em] sm:text-[1.75rem]"
+              />
+            </h1>
 
             <div className="mt-4">
               {editingDesc ? (

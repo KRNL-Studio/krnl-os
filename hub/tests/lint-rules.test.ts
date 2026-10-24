@@ -75,3 +75,22 @@ tester.run('atlas/enter-while-composing', atlas.rules['enter-while-composing'], 
     { code: `<input onKeyDown={(e) => e.key === 'Enter' && e.currentTarget.blur()} />`, errors: [{ messageId: 'found' }], languageOptions: { parserOptions: { ecmaFeatures: { jsx: true } } } },
   ],
 });
+
+tester.run('atlas/no-smooth-scroll', atlas.rules['no-smooth-scroll'], {
+  valid: [
+    // The fix: the helpers jump when the reader wants less motion.
+    `glideIntoView(document.getElementById(id), { block: 'start' });`,
+    `glideTo(scroll.current, { left: 0 });`,
+    // Instant and automatic scrolls move nothing slowly.
+    `link.scrollIntoView({ behavior: 'instant', block: 'nearest' });`,
+    `el.scrollTo({ top: 0, behavior: 'auto' });`,
+    // A different property that happens to hold the word.
+    `const style = { arrows: 'smooth' };`,
+  ],
+  invalid: [
+    // DocEditor, RowPage, Views and Timeline each did this before KOB-41.
+    { code: `element?.scrollIntoView({ block: 'start', behavior: 'smooth' });`, errors: [{ messageId: 'found' }] },
+    { code: `scroll.current?.scrollTo({ left: i * columnWidth, behavior: 'smooth' });`, errors: [{ messageId: 'found' }] },
+    { code: `window.scrollTo({ top: 0, 'behavior': 'smooth' });`, errors: [{ messageId: 'found' }] },
+  ],
+});

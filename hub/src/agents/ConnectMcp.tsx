@@ -14,6 +14,7 @@ import { PRESETS, presetOf, type Perms } from '@/shell/access';
 import { cn } from '@/lib/utils';
 import { errorText } from '@/lib/errors';
 import { mcpCallback, parseMcpAuthorizationRequest, savePendingMcpRequest } from './mcpRequest';
+import { rowAction } from '@/lib/labels';
 
 function McpFrame({ children, className }: { children: ReactNode; className?: string }) {
   return (
@@ -467,7 +468,7 @@ export function McpConnections({
                 <Button
                   size="sm"
                   variant="outline"
-                  aria-label={`Revoke ${connection.name} in ${connection.workspaceName}`}
+                  aria-label={rowAction('Revoke', `${connection.name} in ${connection.workspaceName}, connected ${new Date(connection.createdAt).toLocaleString()}`, 120)}
                   disabled={connection.revoked || busy !== null}
                   onClick={async () => {
                     setBusy(connection.id);
