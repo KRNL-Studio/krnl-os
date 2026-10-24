@@ -50,6 +50,7 @@ test('scripts come from this site only, and nothing else is open further than th
   // Only styles may be inline; pictures may come from any https address (link previews and avatars).
   expect(Object.entries(policy).filter(([, sources]) => sources.includes("'unsafe-inline'")).map(([name]) => name)).toEqual(['style-src']);
   expect(policy['img-src']).toEqual(["'self'", 'data:', 'blob:', 'https:']);
+  expect(policy['media-src']).toEqual(["'self'", 'blob:', 'data:', 'https:']);
   // The one other place the app connects to is Supabase Realtime.
   expect(policy['connect-src']).toEqual(["'self'", 'https://*.supabase.co', 'wss://*.supabase.co']);
   expect(policy['object-src']).toEqual(["'none'"]);

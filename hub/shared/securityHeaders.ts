@@ -27,8 +27,10 @@ export type DevAdditions = {
  * The browser's policy for a page of the app.
  *
  * Scripts come from this site only: no inline script, no eval, no other host. Styles allow inline
- * rules because the editor, the board canvas and React's style attributes write them. Pictures may
- * come from any https address, because link previews and avatars name pictures on other sites.
+ * rules because the editor, the board canvas and React's style attributes write them. Pictures,
+ * video and audio may come from any https address, because link previews and avatars name pictures
+ * on other sites and a media block in a document may point at a file anywhere. Media cannot run
+ * script, so this costs nothing in safety.
  * The one other place the app connects to is Supabase Realtime, whose address is set per
  * deployment (VITE_SUPABASE_URL), so it is allowed by domain.
  */
@@ -40,7 +42,7 @@ export function contentSecurityPolicy({ scriptHashes = [], connect = [] }: DevAd
     ['img-src', ["'self'", 'data:', 'blob:', 'https:']],
     ['font-src', ["'self'", 'data:']],
     ['connect-src', ["'self'", 'https://*.supabase.co', 'wss://*.supabase.co', ...connect]],
-    ['media-src', ["'self'", 'blob:', 'data:']],
+    ['media-src', ["'self'", 'blob:', 'data:', 'https:']],
     ['frame-src', ["'self'"]],
     ['worker-src', ["'self'", 'blob:']],
     ['manifest-src', ["'self'"]],
