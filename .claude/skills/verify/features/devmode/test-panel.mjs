@@ -147,6 +147,11 @@ export default async ({ page: tab, state, shot, rpc }) => {
     const claims = JSON.parse(Buffer.from(passes[0].split(' ')[1].split('.')[1], 'base64url').toString());
     check(claims.iss === state.url && claims.aud === APP && claims.site === site && claims.scope === 'devmode', `pass claims ${JSON.stringify(claims)}`);
     check(claims.exp - claims.iat === 300, `pass lives ${claims.exp - claims.iat} s`);
+    check(typeof claims.jti === 'string' && claims.jti.length > 0, 'the pass has no jti');
+    // The app takes each pass once: the same pass sent again is a plain 404, like no pass at all.
+    const replayed = await tab.evaluate(async (authorization) => (await fetch('/krnl-devmode', { headers: { authorization } })).status, passes[0]);
+    check(replayed === 404, `a pass used a second time answered ${replayed}`);
+    passes.pop(); // that request was this check's, not the panel's
     const jwks = await (await fetch(`${state.url}/.well-known/devmode-jwks.json`)).json();
     check(jwks.keys?.length === 1 && !('d' in jwks.keys[0]), `key set ${JSON.stringify(jwks.keys?.map((k) => Object.keys(k)))}`);
 
@@ -193,6 +198,7 @@ export default async ({ page: tab, state, shot, rpc }) => {
     await panel().waitFor({ state: 'hidden' });
     check((await test.getAttribute('aria-expanded')) === 'false', 'Test still says it is open');
     check(passes.every((p) => /^Bearer ey/.test(p)), 'a call to the app went without a pass');
+    check(new Set(passes).size === passes.length, 'the panel used a pass for a second call');
 
     // 7. An app with nothing at its mount: the panel says so, and how to set it up.
     await tab.goto(`${APP}/elsewhere#krnl`);

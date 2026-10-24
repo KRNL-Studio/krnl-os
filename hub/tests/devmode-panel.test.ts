@@ -7,11 +7,13 @@ import { afterAll, beforeAll, beforeEach, expect, test, vi } from 'vitest';
 import { createDevmodeHandler, type DevmodeConfig } from '../../packages/devmode/src/index';
 import { api } from '../convex/_generated/api';
 import { setup, signIn } from './setup';
-import { AppError, accessGrid, appDevmode, cleanMount, describeResult, passCache } from '../src/devmode/embed/app';
+import { AppError, accessGrid, appDevmode, cleanMount, describeResult } from '../src/devmode/embed/app';
 import type { Pass } from '../src/devmode/embed/protocol';
 
 const ISSUER = 'https://os.krnl.test';
 const APP = 'https://app.example.com';
+/** What the overlay hands the panel: a new pass for each call. */
+const tokenOf = (mint: () => Promise<Pass>) => async () => (await mint()).token;
 
 const before = { url: process.env.ATLAS_PUBLIC_URL, keys: process.env.ATLAS_DEVMODE_KEYS };
 beforeAll(async () => {
@@ -98,7 +100,7 @@ async function makeWorld() {
     });
   };
   const appFetch = served(config);
-  const panel = appDevmode({ mount: '/krnl-devmode', pass: passCache(mint), fetch: appFetch });
+  const panel = appDevmode({ mount: '/krnl-devmode', pass: tokenOf(mint), fetch: appFetch });
   return { t, owner, siteId, mint, config, served, appFetch, panel, signInAs, reset };
 }
 
@@ -143,54 +145,40 @@ test('signing in, running a scenario and checking access all work through the pa
   expect(describeResult(report.mismatches[0]!, 'New user')).toBe('New user on /admin: should be refused, got in (200)');
   expect(describeResult(report.results[1]!, 'Signed out')).toBe('Signed out on /app: should be refused, was refused (302 to /login)');
 
-  // Five calls, one pass: it is kept until a minute before it runs out.
-  expect(mint).toHaveBeenCalledTimes(1);
+  // Each call asked KRNL OS for a pass of its own: signing in, the scenario, the offer, the access check.
+  expect(mint).toHaveBeenCalledTimes(4);
 });
 
-test('a pass is renewed a minute before it runs out', async () => {
-  let now = 1_000_000;
-  const mint = vi.fn(async () => ({ token: `t${mint.mock.calls.length}`, expiresAt: now + 300_000 }));
-  const pass = passCache(mint, () => now);
-  expect(await pass()).toEqual({ token: 't1', reused: false });
-  now += 239_000;
-  expect(await pass()).toEqual({ token: 't1', reused: true });
-  now += 2_000;
-  expect(await pass()).toEqual({ token: 't2', reused: false });
-  expect(await pass(true)).toEqual({ token: 't3', reused: false });
-  // Two at once ask KRNL OS once.
-  const [a, b] = await Promise.all([pass(true), pass(true)]);
-  expect(a.token).toBe(b.token);
-});
-
-test('a kept pass the app refuses is tried once more with a new one', async () => {
+test('the app takes each pass once, so every call gets a new one', async () => {
   const { mint, appFetch } = world;
-  let calls = 0;
-  // The first pass KRNL OS hands out is one the app will not take (as if signed by a dropped key).
-  const pass = passCache(async () => (calls++ === 0 ? { token: 'eyJ.stale.pass', expiresAt: Date.now() + 300_000 } : mint()));
-  const panel = appDevmode({ mount: '/krnl-devmode', pass, fetch: appFetch });
-  // Fresh and refused: no retry, the panel says nothing answered.
-  await expect(panel.offer()).rejects.toMatchObject({ code: 'missing' });
-  // Kept and refused: one more try with a new pass, which works.
-  await expect(panel.offer()).resolves.toMatchObject({ identities: expect.any(Array) });
-  expect(calls).toBe(2);
+  // The same pass twice: the first call works, and the second is refused as a replay, which looks like a 404.
+  const token = (await mint()).token;
+  const reusing = appDevmode({ mount: '/krnl-devmode', pass: async () => token, fetch: appFetch });
+  await expect(reusing.offer()).resolves.toMatchObject({ identities: expect.any(Array) });
+  await expect(reusing.offer()).rejects.toMatchObject({ code: 'missing' });
+  // The panel never does that: every call asks for its own.
+  const asked = mint.mock.calls.length;
+  const panel = appDevmode({ mount: '/krnl-devmode', pass: tokenOf(mint), fetch: appFetch });
+  for (let i = 0; i < 3; i++) await expect(panel.offer()).resolves.toMatchObject({ identities: expect.any(Array) });
+  expect(mint.mock.calls.length - asked).toBe(3);
 });
 
 test('the panel tells a missing handler from a refusal', async () => {
   const { config, served, mint } = world;
   // Mounted somewhere else, or set up for another site: both are a plain 404, never a hint.
   for (const cfg of [{ ...config, basePath: '/dev' }, { ...config, site: 'site_other' }]) {
-    const panel = appDevmode({ mount: '/krnl-devmode', pass: passCache(mint), fetch: served(cfg) });
+    const panel = appDevmode({ mount: '/krnl-devmode', pass: tokenOf(mint), fetch: served(cfg) });
     const error = await panel.offer().catch((e: unknown) => e);
     expect(error).toBeInstanceOf(AppError);
     expect(error).toMatchObject({ code: 'missing', message: 'Nothing answered at /krnl-devmode' });
   }
   // A single-page app answers every path with its own page: that is not dev mode either.
   const spa = vi.fn(async () => new Response('<!doctype html><title>App</title>', { headers: { 'content-type': 'text/html' } }));
-  const onSpa = appDevmode({ mount: '/krnl-devmode', pass: passCache(mint), fetch: spa });
+  const onSpa = appDevmode({ mount: '/krnl-devmode', pass: tokenOf(mint), fetch: spa });
   await expect(onSpa.offer()).rejects.toMatchObject({ code: 'missing' });
   // A mislabelled real account: the app's own guard refuses it, and the panel says why.
   const real = served({ ...config, identities: [{ id: 'real_rohit', label: 'Rohit' }] });
-  const panel = appDevmode({ mount: '/krnl-devmode', pass: passCache(mint), fetch: real });
+  const panel = appDevmode({ mount: '/krnl-devmode', pass: tokenOf(mint), fetch: real });
   await expect(panel.signIn('real_rohit')).rejects.toMatchObject({ code: 'refused', message: 'Refusing: real_rohit is not a test account' });
   await expect(panel.signIn('nobody')).rejects.toMatchObject({ code: 'failed', message: 'Unknown identity' });
 });

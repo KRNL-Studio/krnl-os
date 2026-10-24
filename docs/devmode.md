@@ -46,7 +46,7 @@ The panel calls the app at `/krnl-devmode` on the page's own origin. An app that
 
 ### The pass
 
-Every call the panel makes carries a pass: an ES256 JWT that KRNL OS signs for one member, one site and one exact origin, valid for 300 seconds. The overlay asks the frame for one (`pass`) when it needs it and keeps it until a minute before it runs out.
+Every call the panel makes carries a pass: an ES256 JWT that KRNL OS signs for one member, one site and one exact origin, valid for 300 seconds. The overlay asks the frame for a new one (`pass`) for every call it makes to the app, because the app accepts each pass once.
 
 | Claim | Value |
 | --- | --- |
@@ -56,11 +56,12 @@ Every call the panel makes carries a pass: an ES256 JWT that KRNL OS signs for o
 | `site` | the dev mode site's id |
 | `scope` | `devmode` |
 | `iat`, `exp` | 300 seconds apart |
-| `jti` | a new id for each pass |
+| `jti` | a new random id for each pass (a UUID); the app refuses one it has already seen |
 
 The header names the key (`kid`). Apps check passes against `GET /.well-known/devmode-jwks.json`, which holds only the public halves.
 
-- **Who gets one**: a connected browser's member, while they can still edit issues where the site files (the same check as filing a pin), for the origin they connected on. A member who can only view sees pins but not **Test as**. Removing the member, the address or the site, or moving the site's issues into a folder they cannot open, stops passes at once. At most 30 a minute per member.
+- **Each pass is used once.** The package's handler remembers every `jti` until its pass expires (at most 300 seconds) and answers a second use with the same 404 as no pass. The default store is the server's memory, bounded at 10 000 live passes (it refuses the next one when full, rather than forget one). An app on many serverless instances gives the handler a shared `replay` store; the package README says how. A pass without a `jti` is refused. `origin` takes a list, each matched exactly against `aud`.
+- **Who gets one**: a connected browser's member, while they can still edit issues where the site files (the same check as filing a pin), for the origin they connected on. A member who can only view sees pins but not **Test as**. Removing the member, the address or the site, or moving the site's issues into a folder they cannot open, stops passes at once. At most 30 a minute per member, which is enough for a pass per call.
 - **What it can do**: only what the app's own dev mode allows, at that one origin, for five minutes. It means nothing to KRNL OS, which never accepts one. Like the frame's other calls, any script on an approved address can ask for one, so the warning under **What it cannot stop** covers it too.
 - **The keys**: `ATLAS_DEVMODE_KEYS` holds a JWK set of ES256 private keys, each with its own `kid`. The first one signs; all are published. Without it, KRNL OS issues no passes (the panel says so, and so does the Dev mode page: "Signing is not configured on this server") and the key set is empty. `npm run deploy` refuses to deploy when it is missing or has no keys. A set that is there but unusable makes the key set answer 503 and is logged, never printed. The value is in Vault OS (project Atlas).
 - **Rotating**: make a new key, put it first, deploy. Apps that meet a pass with an unknown `kid` fetch the set again. Drop the old key once its last passes have run out and apps have refetched: ten minutes is plenty.

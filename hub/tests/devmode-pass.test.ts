@@ -89,7 +89,7 @@ test('a connected member gets a pass for exactly the origin they connected on, a
   expect(expiresAt).toBe(claims.exp! * 1000);
   expect(claims.jti).toEqual(expect.any(String));
 
-  expect(await verifierFor()(token)).toEqual({ member: priyaId, site: siteId, expiresAt: new Date(expiresAt) });
+  expect(await verifierFor()(token)).toEqual({ member: priyaId, site: siteId, origin: APP, jti: claims.jti, expiresAt: new Date(expiresAt) });
 });
 
 test('every pass carries its own random jti, so an app can refuse one it has already seen (KOB-7)', async () => {

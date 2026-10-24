@@ -64,7 +64,7 @@ node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/features/d
 
 - `test-panel.mjs`: the Test panel against the real `@krnl/devmode` (bundled from
   `packages/devmode/src` with the hub's esbuild and jose), mounted in the test app and checking this
-  instance's passes: the pass's claims, signing in as New user (the app's header says so after the
+  instance's passes: the pass's claims (with a `jti`), the same pass sent a second time answered with a 404, a new pass for every call the panel makes, signing in as New user (the app's header says so after the
   reload), a scenario (the app shows it after a reload), the access check finding the app's `/admin`
   bug as two mismatches, an app with nothing at its mount (`/elsewhere`, `data-mount="/nowhere"`),
   and disconnecting. With `--phone` it taps, and checks the panel is on screen with no sideways scroll.

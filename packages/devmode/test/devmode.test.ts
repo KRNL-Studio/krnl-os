@@ -1,6 +1,9 @@
+import { createServer } from 'node:http';
+import { randomUUID } from 'node:crypto';
+import type { AddressInfo } from 'node:net';
 import { exportJWK, generateKeyPair, SignJWT, type JWK } from 'jose';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
-import { createDevmodeHandler, type DevmodeConfig, type TestAccount } from '../src/index.js';
+import { createDevmodeHandler, memoryReplayStore, MEMORY_REPLAY_LIMIT, type DevmodeConfig, type Pass, type ReplayStore, type TestAccount } from '../src/index.js';
 
 const ORIGIN = 'https://app.example.test';
 const KRNL = 'https://os.krnl.test';
@@ -15,22 +18,24 @@ beforeAll(async () => {
   publicJwk = await exportJWK(pair.publicKey);
 });
 
-const pass = (claims: Record<string, unknown> = {}, opts: { lifetime?: number; key?: CryptoKey | Uint8Array; alg?: string } = {}) => {
+const pass = (claims: Record<string, unknown> = {}, opts: { lifetime?: number; key?: CryptoKey | Uint8Array; alg?: string; audience?: string | string[]; jti?: string | null } = {}) => {
   const now = Math.floor(Date.now() / 1000);
-  return new SignJWT({ scope: 'devmode', site: SITE, ...claims })
+  const jwt = new SignJWT({ scope: 'devmode', site: SITE, ...claims })
     .setProtectedHeader({ alg: opts.alg ?? 'ES256' })
     .setIssuer(KRNL)
-    .setAudience(ORIGIN)
+    .setAudience(opts.audience ?? ORIGIN)
     .setSubject('member_1')
     .setIssuedAt(now)
-    .setExpirationTime(now + (opts.lifetime ?? 120))
-    .sign(opts.key ?? privateKey);
+    .setExpirationTime(now + (opts.lifetime ?? 120));
+  // KRNL OS gives every pass its own id.
+  if (opts.jti !== null) jwt.setJti(opts.jti ?? randomUUID());
+  return jwt.sign(opts.key ?? privateKey);
 };
 
 const TEST_IDS = new Set(['test_new', 'test_admin']);
 
 function setup(overrides: Partial<DevmodeConfig> = {}) {
-  const signInAs = vi.fn(async (account: TestAccount) => [['set-cookie', `session=${account.id}; Path=/; HttpOnly`]] as [string, string][]);
+  const signInAs = vi.fn(async (account: TestAccount, _request?: Request, _pass?: Pass) => [['set-cookie', `session=${account.id}; Path=/; HttpOnly`]] as [string, string][]);
   const run = vi.fn(async (_account: TestAccount) => {});
   const handler = createDevmodeHandler({
     origin: ORIGIN,
@@ -67,8 +72,13 @@ describe('without a valid pass, dev mode does not exist', () => {
     ['garbage', async () => 'not.a.jwt'],
     ['another site', () => pass({ site: 'site_2' })],
     ['another scope', () => pass({ scope: 'admin' })],
-    ['another origin', () => new SignJWT({ scope: 'devmode', site: SITE }).setProtectedHeader({ alg: 'ES256' }).setIssuer(KRNL).setAudience('https://evil.test').setSubject('m').setIssuedAt().setExpirationTime('2m').sign(privateKey)],
-    ['another issuer', () => new SignJWT({ scope: 'devmode', site: SITE }).setProtectedHeader({ alg: 'ES256' }).setIssuer('https://evil.test').setAudience(ORIGIN).setSubject('m').setIssuedAt().setExpirationTime('2m').sign(privateKey)],
+    ['another origin', () => pass({}, { audience: 'https://evil.test' })],
+    ['an origin with a path', () => pass({}, { audience: `${ORIGIN}/` })],
+    ['two origins, one of them this app', () => pass({}, { audience: [ORIGIN, 'https://evil.test'] })],
+    ['another issuer', () => new SignJWT({ scope: 'devmode', site: SITE }).setProtectedHeader({ alg: 'ES256' }).setIssuer('https://evil.test').setAudience(ORIGIN).setSubject('m').setJti(randomUUID()).setIssuedAt().setExpirationTime('2m').sign(privateKey)],
+    ['no id (jti)', () => pass({}, { jti: null })],
+    ['an empty id', () => pass({}, { jti: '' })],
+    ['an id too long to be one', () => pass({}, { jti: 'x'.repeat(201) })],
     ['expired', () => pass({}, { lifetime: -10 })],
     ['lives too long', () => pass({}, { lifetime: 3600 })],
     ['signed with a shared secret', () => pass({}, { key: new TextEncoder().encode('x'.repeat(32)), alg: 'HS256' })],
@@ -201,6 +211,255 @@ describe('check access', () => {
   it('will not run if any identity is not a test account', async () => {
     const { handler } = setup({ access, fetch: app });
     expect((await handler(await req('/krnl-devmode/check-access', { method: 'POST' }))).status).toBe(403);
+  });
+});
+
+describe('more than one origin', () => {
+  const STAGING = 'https://staging.example.test';
+  const both = { origin: [ORIGIN, STAGING] };
+
+  it('takes a pass for any listed origin, each matched exactly', async () => {
+    const { handler } = setup(both);
+    for (const origin of [ORIGIN, STAGING]) {
+      const res = await handler(await req('/krnl-devmode', { token: await pass({}, { audience: origin }) }));
+      expect(res.status, origin).toBe(200);
+    }
+    for (const audience of ['https://evil.test', `${STAGING}:8443`, 'http://staging.example.test', 'https://example.test']) {
+      const res = await handler(await req('/krnl-devmode', { token: await pass({}, { audience }) }));
+      expect(res.status, audience).toBe(404);
+    }
+  });
+
+  it('answers a change only from the origin its pass names', async () => {
+    const { handler, signInAs } = setup(both);
+    const forStaging = () => pass({}, { audience: STAGING });
+    // The pass is for staging, the page it came from is the app's production origin: refused.
+    const wrong = await handler(await req('/krnl-devmode/sign-in', { token: await forStaging(), method: 'POST', origin: ORIGIN, body: { identity: 'test_new' } }));
+    expect(wrong.status).toBe(403);
+    expect(signInAs).not.toHaveBeenCalled();
+    const right = await handler(await req('/krnl-devmode/sign-in', { token: await forStaging(), method: 'POST', origin: STAGING, body: { identity: 'test_new' } }));
+    expect(right.status).toBe(200);
+    expect(signInAs.mock.calls[0]![2]).toMatchObject({ origin: STAGING, site: SITE, member: 'member_1' });
+  });
+
+  it('checks access on the origin the pass names', async () => {
+    const asked: string[] = [];
+    const { handler } = setup({
+      ...both,
+      identities: [{ id: 'test_new', label: 'New user' }],
+      access: { pages: ['/'], expect: () => 'allow', sessionFor: () => ({}) },
+      fetch: async (input) => {
+        asked.push(String(input));
+        return new Response('ok');
+      },
+    });
+    await handler(await req('/krnl-devmode/check-access', { token: await pass({}, { audience: STAGING }), method: 'POST', origin: STAGING }));
+    expect(new Set(asked)).toEqual(new Set([`${STAGING}/`]));
+  });
+
+  it('writes an origin as the browser sends it, and refuses a list with none', () => {
+    expect(() => setup({ origin: [] })).toThrow(/at least one origin/);
+    expect(() => setup({ origin: ['not a url'] })).toThrow();
+  });
+});
+
+describe('each pass is accepted once', () => {
+  it('refuses a pass the second time, and takes a new one', async () => {
+    const { handler } = setup();
+    const token = await pass();
+    expect((await handler(await req('/krnl-devmode', { token }))).status).toBe(200);
+    const again = await handler(await req('/krnl-devmode', { token }));
+    expect(again.status).toBe(404);
+    expect(await again.text()).toBe('Not found');
+    expect((await handler(await req('/krnl-devmode', { token: await pass() }))).status).toBe(200);
+  });
+
+  it('refuses a pass used once for something else, too', async () => {
+    const { handler, signInAs } = setup();
+    const token = await pass();
+    expect((await handler(await req('/krnl-devmode/sign-in', { token, method: 'POST', body: { identity: 'test_new' } }))).status).toBe(200);
+    expect((await handler(await req('/krnl-devmode/sign-in', { token, method: 'POST', body: { identity: 'test_new' } }))).status).toBe(404);
+    expect(signInAs).toHaveBeenCalledTimes(1);
+  });
+
+  it('lets only one of two requests with the same pass in, even at the same moment', async () => {
+    const { handler } = setup();
+    const token = await pass();
+    const answers = await Promise.all([handler(await req('/krnl-devmode', { token })), handler(await req('/krnl-devmode', { token }))]);
+    expect(answers.map((a) => a.status).sort()).toEqual([200, 404]);
+  });
+
+  it('does not remember a pass it refused for another reason', async () => {
+    const seen = vi.fn(async () => false);
+    const { handler } = setup({ replay: { seen } });
+    await handler(await req('/krnl-devmode', { token: await pass({ site: 'site_2' }) }));
+    await handler(await req('/krnl-devmode', { token: await pass({}, { audience: 'https://evil.test' }) }));
+    await handler(await req('/krnl-devmode', { token: null }));
+    expect(seen).not.toHaveBeenCalled();
+  });
+
+  it('asks a shared store for the pass id, until the pass expires', async () => {
+    const mine = new Set<string>();
+    const store: ReplayStore = { seen: vi.fn(async (jti) => (mine.has(jti) ? true : (mine.add(jti), false))) };
+    // Two handlers, as on two serverless instances: one store between them.
+    const [a, b] = [setup({ replay: store }).handler, setup({ replay: store }).handler];
+    const token = await pass({}, { jti: 'pass-1', lifetime: 120 });
+    expect((await a(await req('/krnl-devmode', { token }))).status).toBe(200);
+    expect((await b(await req('/krnl-devmode', { token }))).status).toBe(404);
+    const [jti, expiresAt] = (store.seen as ReturnType<typeof vi.fn>).mock.calls[0]!;
+    expect(jti).toBe('pass-1');
+    expect(expiresAt).toBeInstanceOf(Date);
+    expect(expiresAt.getTime() - Date.now()).toBeGreaterThan(110_000);
+    expect(expiresAt.getTime() - Date.now()).toBeLessThanOrEqual(120_000);
+  });
+
+  it('fails the request, never open, when the shared store fails', async () => {
+    const { handler } = setup({ replay: { seen: async () => Promise.reject(new Error('redis is down')) } });
+    await expect(handler(await req('/krnl-devmode'))).rejects.toThrow('redis is down');
+  });
+
+  describe('the default store', () => {
+    it('remembers a pass until it expires, then lets the id go', async () => {
+      let now = 1_000_000;
+      const store = memoryReplayStore({ now: () => now });
+      const until = new Date(now + 120_000);
+      expect(await store.seen('a', until)).toBe(false);
+      expect(await store.seen('a', until)).toBe(true);
+      now += 119_999;
+      expect(await store.seen('a', until)).toBe(true);
+      now += 2;
+      expect(await store.seen('a', new Date(now + 120_000))).toBe(false);
+    });
+
+    it('holds a bounded number of passes, and refuses the next when they are all still good', async () => {
+      expect(MEMORY_REPLAY_LIMIT).toBe(10_000);
+      let now = 1_000_000;
+      const store = memoryReplayStore({ max: 3, now: () => now });
+      const until = () => new Date(now + 60_000);
+      for (const id of ['a', 'b', 'c']) expect(await store.seen(id, until())).toBe(false);
+      // Full of good passes: a new one is refused, and the old ones are not forgotten to make room.
+      expect(await store.seen('d', until())).toBe(true);
+      expect(await store.seen('a', until())).toBe(true);
+      // Once they expire, there is room again.
+      now += 61_000;
+      expect(await store.seen('d', until())).toBe(false);
+    });
+
+    it('never grows past its bound, however many passes expire and arrive', async () => {
+      let now = 1_000_000;
+      const store = memoryReplayStore({ max: 50, now: () => now });
+      let accepted = 0;
+      for (let i = 0; i < 2000; i++) {
+        now += 1000;
+        if (!(await store.seen(`p${i}`, new Date(now + 5000)))) accepted++;
+      }
+      // Each lives five seconds, one arrives a second: all are accepted, and room is made as they expire.
+      expect(accepted).toBe(2000);
+    });
+  });
+});
+
+describe('check access, the way it asks', () => {
+  const identities = [
+    { id: 'test_new', label: 'New user' },
+    { id: 'test_admin', label: 'Admin' },
+  ];
+  const base = (extra: Partial<NonNullable<DevmodeConfig['access']>> = {}) => ({
+    pages: ['/', '/app', '/admin'],
+    expect: () => 'allow' as const,
+    sessionFor: () => ({}),
+    ...extra,
+  });
+
+  it('asks for each account\'s session once, and uses it for every page', async () => {
+    const sessionFor = vi.fn((account: TestAccount) => ({ cookie: `session=${account.id}` }));
+    const cookies: string[] = [];
+    const { handler } = setup({
+      identities,
+      access: base({ sessionFor }),
+      fetch: async (_input, init) => {
+        cookies.push(new Headers(init?.headers).get('cookie') ?? '');
+        return new Response('ok');
+      },
+    });
+    const res = await handler(await req('/krnl-devmode/check-access', { method: 'POST' }));
+    expect(res.status).toBe(200);
+    expect(sessionFor).toHaveBeenCalledTimes(2);
+    expect(sessionFor.mock.calls.map((c) => c[0].id).sort()).toEqual(['test_admin', 'test_new']);
+    // Three pages for each of three people (signed out, and the two accounts).
+    expect(cookies.filter((c) => c === 'session=test_new')).toHaveLength(3);
+    expect(cookies.filter((c) => c === 'session=test_admin')).toHaveLength(3);
+    expect(cookies.filter((c) => c === '')).toHaveLength(3);
+  });
+
+  it('reads only the status and Location, and never touches the body', async () => {
+    const touched: string[] = [];
+    const { handler } = setup({
+      identities,
+      access: base(),
+      fetch: async () => {
+        // No high-water mark: the stream is only pulled when something reads it.
+        const body = new ReadableStream({ cancel: () => void touched.push('cancel'), pull: () => void touched.push('read') }, { highWaterMark: 0 });
+        return new Response(body, { status: 302, headers: { location: '/login' } });
+      },
+    });
+    const report = (await (await handler(await req('/krnl-devmode/check-access', { method: 'POST' }))).json()) as { results: { status: number; location?: string }[] };
+    expect(report.results.every((r) => r.status === 302 && r.location === '/login')).toBe(true);
+    expect(touched.includes('read')).toBe(false);
+  });
+
+  it('asks with redirect: manual and a signal, and aborts the request once the headers are in', async () => {
+    const calls: { redirect?: string; aborted: () => boolean }[] = [];
+    const { handler } = setup({
+      identities: identities.slice(0, 1),
+      access: base({ pages: ['/'] }),
+      fetch: async (_input, init) => {
+        calls.push({ redirect: init?.redirect, aborted: () => init?.signal?.aborted ?? false });
+        expect(init?.signal?.aborted).toBe(false);
+        return new Response('ok');
+      },
+    });
+    await handler(await req('/krnl-devmode/check-access', { method: 'POST' }));
+    expect(calls).toHaveLength(2);
+    expect(calls.every((c) => c.redirect === 'manual' && c.aborted())).toBe(true);
+  });
+
+  it('works against a real server: redirects are not followed, and nothing is left hanging', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (e: unknown) => void unhandled.push(e);
+    process.on('unhandledRejection', onUnhandled);
+    const hits: string[] = [];
+    const server = createServer((request, response) => {
+      hits.push(`${request.url} ${request.headers.cookie ?? ''}`);
+      if (request.url === '/admin') return response.writeHead(302, { location: '/login' }).end();
+      // A body that never ends: reading or waiting for it would hang.
+      response.writeHead(200, { 'content-type': 'text/plain' });
+      response.write('start');
+    });
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+    try {
+      const { handler } = setup({
+        origin,
+        identities: identities.slice(0, 1),
+        access: base({ pages: ['/', '/admin'], expect: (_who, page) => (page === '/admin' ? 'deny' : 'allow'), sessionFor: () => ({ cookie: 'session=test_new' }) }),
+      });
+      const token = await pass({}, { audience: origin });
+      const res = await Promise.race([
+        handler(await req('/krnl-devmode/check-access', { token, method: 'POST', origin })),
+        new Promise<never>((_, reject) => setTimeout(() => reject(new Error('the access check hung')), 8000)),
+      ]);
+      const report = (await res.json()) as { mismatches: unknown[]; results: { page: string; status: number; location?: string }[] };
+      expect(report.mismatches).toEqual([]);
+      expect(report.results.filter((r) => r.page === '/admin').map((r) => [r.status, r.location])).toEqual([[302, '/login'], [302, '/login']]);
+      expect(hits).not.toContain('/login ');
+      await new Promise((resolve) => setTimeout(resolve, 50));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+      server.closeAllConnections();
+      await new Promise((resolve) => server.close(resolve));
+    }
   });
 });
 
