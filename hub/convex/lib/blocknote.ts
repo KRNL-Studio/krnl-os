@@ -46,6 +46,26 @@ function collectDefinitions(node: { type: string; identifier?: string; url?: str
   for (const child of node.children ?? []) collectDefinitions(child as typeof node);
 }
 
+/** A link's text, split around each code span. The editor's code mark excludes every other mark, so
+ *  code cannot sit inside a link: the code keeps its span, and the link resumes after it. */
+function linked(href: string, items: Inline[]): Inline[] {
+  const flat = (list: Inline[]): Text[] => list.flatMap((c) => (c.type === 'text' ? [c] : flat(c.content)));
+  const out: Inline[] = [];
+  let run: Text[] = [];
+  const close = () => {
+    if (run.length) out.push({ type: 'link', href, content: run });
+    run = [];
+  };
+  for (const text of flat(items)) {
+    if (text.styles.code) {
+      close();
+      out.push(text);
+    } else run.push(text);
+  }
+  close();
+  return out.length ? out : [{ type: 'link', href, content: [{ type: 'text', text: href, styles: {} }] }];
+}
+
 function inline(nodes: PhrasingContent[], styles: Styles = {}): Inline[] {
   const out: Inline[] = [];
   for (const n of nodes) {
@@ -57,12 +77,7 @@ function inline(nodes: PhrasingContent[], styles: Styles = {}): Inline[] {
           out.push(...inline(n.children, styles));
           break;
         }
-        const content = inline(n.children, styles).flatMap((c) => (c.type === 'text' ? [c] : c.content));
-        out.push({
-          type: 'link',
-          href,
-          content: content.length ? content : [{ type: 'text', text: href, styles: {} }],
-        });
+        out.push(...linked(href, inline(n.children, styles)));
         break;
       }
       case 'imageReference': {
@@ -88,20 +103,15 @@ function inline(nodes: PhrasingContent[], styles: Styles = {}): Inline[] {
         out.push(...inline(n.children, { ...styles, strike: true }));
         break;
       case 'inlineCode':
-        out.push({ type: 'text', text: n.value, styles: { ...styles, code: true } });
+        // Code takes the span alone: the editor's code mark excludes bold, italic, strike and links.
+        out.push({ type: 'text', text: n.value, styles: { code: true } });
         break;
       case 'break':
         out.push({ type: 'text', text: '\n', styles: { ...styles } });
         break;
-      case 'link': {
-        const content = inline(n.children, styles).flatMap((c) => (c.type === 'text' ? [c] : c.content));
-        out.push({
-          type: 'link',
-          href: n.url,
-          content: content.length ? content : [{ type: 'text', text: n.url, styles: {} }],
-        });
+      case 'link':
+        out.push(...linked(n.url, inline(n.children, styles)));
         break;
-      }
       case 'image':
         out.push({ type: 'link', href: n.url, content: [{ type: 'text', text: n.alt || n.url, styles: { ...styles } }] });
         break;
