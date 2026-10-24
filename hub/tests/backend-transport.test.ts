@@ -148,6 +148,18 @@ test('a request that never answers ends in an error, and the writes behind it st
   const names = await t.run(async (ctx) => (await ctx.db.query('channels').take(10)).map((c) => c.name));
   expect(names).toContain('behind');
   expect(names).not.toContain('hung');
+});
+
+test('a write made as the page closes asks the browser to keep the request alive', async () => {
+  const { workspaceId, client, serve } = await world();
+  const kept: (boolean | undefined)[] = [];
+  vi.mocked(fetch).mockImplementation(async (url, init) => {
+    if (JSON.parse(init!.body as string).calls[0].kind === 'mutation') kept.push(init!.keepalive);
+    return serve(url, init);
+  });
+  await client.mutation(api.channels.create, { workspaceId, name: 'Closing' }, { keepalive: true });
+  await client.mutation(api.channels.create, { workspaceId, name: 'Staying' });
+  expect(kept).toEqual([true, undefined]);
   await client.close();
 });
 

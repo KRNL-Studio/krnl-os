@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  acknowledgeTitle,
   clearBackup,
   normalizeTitle,
   readBackup,
@@ -31,6 +32,27 @@ describe('page title sync (DOC-22)', () => {
 
   it('keeps another editor’s change out of an unsaved title and offers it instead', () => {
     expect(serverTitleChange('Typing a new title', 'Plan', 'Launch plan')).toBe('offer');
+  });
+});
+
+describe('saving the title while the reader types (KOB-38)', () => {
+  it('recognises the echo of an earlier save that arrives after later typing', () => {
+    // "Lau" and "Launch" are in flight; the server shows "Lau" first.
+    expect(acknowledgeTitle(['Lau', 'Launch'], 'Lau')).toEqual(['Launch']);
+    expect(acknowledgeTitle(['Lau', 'Launch'], 'Launch')).toEqual([]);
+  });
+
+  it('counts a skipped echo as acknowledged, since writes arrive in order', () => {
+    expect(acknowledgeTitle(['Lau', 'Launch', 'Launch plan'], 'Launch')).toEqual(['Launch plan']);
+  });
+
+  it('does not take someone else’s rename for one of its own saves', () => {
+    expect(acknowledgeTitle(['Lau'], 'Roadmap')).toBeNull();
+    expect(acknowledgeTitle([], 'Lau')).toBeNull();
+  });
+
+  it('matches a blank title as Untitled, the way the server stores it', () => {
+    expect(acknowledgeTitle(['Untitled'], 'Untitled')).toEqual([]);
   });
 });
 

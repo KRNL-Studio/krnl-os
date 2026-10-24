@@ -6,6 +6,7 @@ import * as oauth from './mcpOAuth';
 import { agentGrantLive } from './mcpOAuth';
 import { sha256 } from './keys';
 import { ALL_EDIT } from './lib/access';
+import { verifiedApp } from '../server/mcpConfig';
 
 type TestHarness = Pick<ReturnType<typeof setup>, 'run'>;
 type Tokens = { access_token: string; refresh_token: string; expires_in: number; scope: 'read' | 'write' };
@@ -375,12 +376,18 @@ test('a flood of registrations from one address does not block another address',
   frozenClock();
   const f = await fixture();
   const body = { client_name: 'Flood', redirect_uris: [REDIRECT] };
-  for (let i = 0; i < 30; i++)
+  for (let i = 0; i < 20; i++)
     expect(await invoke(f.t.withClient('198.51.100.9'), oauth.register, { args: body })).toHaveProperty('client_id');
   expect(await invoke(f.t.withClient('198.51.100.9'), oauth.register, { args: body })).toMatchObject({
     error: 'temporarily_unavailable',
   });
   expect(await invoke(f.t.withClient('203.0.113.20'), oauth.register, { args: body })).toHaveProperty('client_id');
+  // The allowance comes back slowly: sixty an hour, so one a minute.
+  vi.setSystemTime(new Date('2030-01-01T00:01:01Z'));
+  expect(await invoke(f.t.withClient('198.51.100.9'), oauth.register, { args: body })).toHaveProperty('client_id');
+  expect(await invoke(f.t.withClient('198.51.100.9'), oauth.register, { args: body })).toMatchObject({
+    error: 'temporarily_unavailable',
+  });
 });
 
 test('the global ceiling applies across addresses, and counts every caller', async () => {
@@ -413,3 +420,134 @@ test('a validated exchange is also limited per grant, so changing address does n
     }),
   ).toMatchObject({ error: 'temporarily_unavailable' });
 }, 60_000);
+
+// SEC-30: the connect screen says where access goes, and a stranger's registration does not linger.
+test('the app KRNL OS vouches for comes from where it returns to, never from the name it gives', () => {
+  const claude = 'https://claude.ai/api/mcp/auth_callback';
+  expect(verifiedApp(claude)).toBe('Claude');
+  expect(verifiedApp('https://claude.com/api/mcp/auth_callback')).toBe('Claude');
+  expect(verifiedApp('https://chatgpt.com/connector_platform_oauth_redirect')).toBe('ChatGPT');
+  for (const device of ['http://127.0.0.1:45678/callback', 'http://localhost:6274/oauth/callback', 'http://[::1]:5000/cb'])
+    expect(verifiedApp(device), device).toMatch(/this device/);
+  for (const other of [
+    'https://claude.ai.evil.example/cb',
+    'https://evilclaude.ai/cb',
+    'https://sub.claude.ai/cb',
+    'https://claude.ai:8443/cb',
+    'https://example.com/claude.ai',
+    'https://constructor/cb',
+    'https://localhost/cb',
+    'http://claude.ai/cb',
+    'http://127.0.0.1.evil.example/cb',
+    'http://localhost@evil.example/cb',
+    'not a url',
+  ])
+    expect(verifiedApp(other), other).toBeNull();
+});
+
+test('the connect screen is told the host the person returns to, and whether KRNL OS knows it', async () => {
+  const f = await fixture();
+  expect(await invoke(f.owner, oauth.inspect, f.request)).toMatchObject({
+    name: 'Local test client',
+    host: '127.0.0.1',
+    verifiedAs: expect.stringMatching(/this device/),
+  });
+  const register = (name: string, redirect: string) =>
+    invoke<{ client_id: string }>(f.t, oauth.register, { args: { client_name: name, redirect_uris: [redirect] } });
+  const real = await register('Claude', 'https://claude.ai/api/mcp/auth_callback');
+  expect(
+    await invoke(f.owner, oauth.inspect, { ...f.request, clientId: real.client_id, redirectUri: 'https://claude.ai/api/mcp/auth_callback' }),
+  ).toMatchObject({ name: 'Claude', host: 'claude.ai', verifiedAs: 'Claude' });
+  // A look-alike calls itself "Claude" and returns to its own address.
+  const fake = await register('Claude', 'https://evil.example/cb');
+  expect(
+    await invoke(f.owner, oauth.inspect, { ...f.request, clientId: fake.client_id, redirectUri: 'https://evil.example/cb' }),
+  ).toMatchObject({ name: 'Claude', host: 'evil.example', verifiedAs: null });
+});
+
+test('a registration nobody approves lapses after a day, and one that was approved stays', async () => {
+  frozenClock();
+  const f = await fixture(); // approved straight away
+  const stranger = await invoke<{ client_id: string }>(f.t, oauth.register, {
+    args: { client_name: 'Stranger', redirect_uris: [REDIRECT] },
+  });
+  const strangerRequest = { ...f.request, clientId: stranger.client_id };
+  const ask = (request: typeof f.request) => invoke(f.owner, oauth.inspect, request);
+  const consent = (request: typeof f.request) =>
+    invoke(f.owner, oauth.consent, { ...request, workspaceId: f.workspaceId, scope: 'read' });
+
+  // Each registration booked its own removal for a day later.
+  const jobs = await f.t.run((ctx) => ctx.db.system.query('_scheduled_functions').collect());
+  expect(jobs.filter((job) => job.name.includes('expireClient') && job.state.kind === 'pending')).toHaveLength(2);
+
+  vi.setSystemTime(new Date('2030-01-01T23:59:00Z'));
+  expect(await ask(strangerRequest)).not.toBeNull();
+  vi.setSystemTime(new Date('2030-01-02T00:00:01Z'));
+  expect(await ask(strangerRequest)).toBeNull();
+  await expect(consent(strangerRequest)).rejects.toThrow(/Invalid OAuth request/);
+
+  // The clean-up removes the stranger's row and leaves the approved client's.
+  for (const clientId of [stranger.client_id, f.registered.client_id])
+    await f.t.mutation(internal.mcpOAuth.expireClient, { clientId });
+  const left = await f.t.run((ctx) => ctx.db.query('mcpClients').take(10));
+  expect(left.map((c) => c.clientId)).toEqual([f.registered.client_id]);
+  expect(await ask(strangerRequest)).toBeNull();
+
+  // The approved one still works for the next connection, a month on.
+  vi.setSystemTime(new Date('2030-02-01T00:00:00Z'));
+  expect(await ask(f.request)).not.toBeNull();
+  expect(await consent(f.request)).toHaveProperty('code');
+});
+
+test('connecting an agent again keeps the access it had unless a new choice is sent', async () => {
+  const f = await fixture('write');
+  const view = { chat: 'view', issues: 'view', docs: 'view', boards: 'view', agents: 'view' } as const;
+  const approve = (agentPerms?: typeof view | typeof ALL_EDIT) =>
+    invoke<{ code: string }>(f.owner, oauth.consent, { ...f.request, workspaceId: f.workspaceId, scope: 'write', as: 'agent', agentName: 'Scout', agentPerms });
+  const access = () =>
+    f.t.run(async (ctx) => {
+      const member = await ctx.db
+        .query('members')
+        .withIndex('by_workspaceId_and_name', (q) => q.eq('workspaceId', f.workspaceId).eq('name', 'Scout'))
+        .unique();
+      const key = await ctx.db.get('apiKeys', member!.agent!.keyId!);
+      const grant = await ctx.db
+        .query('grants')
+        .withIndex('by_memberId_and_projectId', (q) => q.eq('memberId', member!._id).eq('projectId', undefined))
+        .unique();
+      return { key: key!.perms, grant: grant?.perms, keyId: key!._id };
+    });
+  const exists = () => invoke(f.owner, oauth.existingAgent, { workspaceId: f.workspaceId, name: 'Scout' });
+
+  expect(await exists()).toBeNull();
+  // The agent joins the workspace when it first checks in.
+  const { code } = await approve(view);
+  const tokens = await invoke<Tokens>(f.t, oauth.exchange, {
+    args: { grant_type: 'authorization_code', client_id: f.registered.client_id, code, redirect_uri: REDIRECT, resource: RESOURCE, code_verifier: VERIFIER },
+  });
+  const agent = (await f.auth(tokens.access_token)) as { agent: { tokenHash: string } };
+  await f.t.action(internal.agentDispatch.dispatch, { tokenHash: agent.agent.tokenHash, agent: 'Scout', action: 'checkin', args: {} });
+  const first = await access();
+  expect(first).toMatchObject({ key: view, grant: view });
+  expect(await exists()).toEqual({ perms: view });
+
+  // Nothing chosen: what it had, not full access.
+  await approve();
+  expect(await access()).toEqual(first);
+  // The person chooses more, or less, and gets exactly that.
+  await approve(ALL_EDIT);
+  expect(await access()).toMatchObject({ key: ALL_EDIT, grant: ALL_EDIT, keyId: first.keyId });
+  await approve(view);
+  expect(await access()).toMatchObject({ key: view, grant: view });
+
+  // After the key is revoked, connecting again with nothing chosen still does not start at full access.
+  await f.t.run((ctx) => ctx.db.patch('apiKeys', first.keyId, { revoked: true }));
+  await approve();
+  const again = await access();
+  expect(again.keyId).not.toBe(first.keyId);
+  expect(again).toMatchObject({ key: view, grant: view });
+
+  // Only people in the workspace can ask what an agent has.
+  const stranger = await signIn(f.t, 'Mallory');
+  await expect(invoke(stranger, oauth.existingAgent, { workspaceId: f.workspaceId, name: 'Scout' })).rejects.toThrow();
+});

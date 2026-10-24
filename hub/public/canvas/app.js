@@ -197,6 +197,26 @@ function starterBoard() {
 
 // ---------------------------------------------------------------- store
 
+/** An open run of typing has no id until it settles; it stands in the unconfirmed list under this one. */
+const RUN_HID = '\0run';
+/** How long a card we made counts as "a moment ago" when another canvas's card arrives. */
+const RECENT_CARD_MS = 10000;
+
+/** Two cards sit on top of each other (sizes are measured; before that, a card's usual size). */
+function cardsOverlap(a, b) {
+  return a.x < b.x + (b._w || DEFAULT_W) && a.x + (a._w || DEFAULT_W) > b.x
+      && a.y < b.y + (b._h || 120) && a.y + (a._h || 120) > b.y;
+}
+
+/** The first y, at or below `y`, where a new card at `x` does not sit on another card. */
+function clearY(x, y, except = null) {
+  const hits = (py) => Atlas.board.cards.some((c) => c.id !== except
+    && x < c.x + (c._w || DEFAULT_W) + 16 && x + DEFAULT_W + 16 > c.x
+    && py < c.y + (c._h || 120) + 16 && py + 120 > c.y);
+  for (let i = 0; i < 60 && hits(y); i++) y += 40;
+  return y;
+}
+
 const Atlas = {
   board: null,
   sel: { cardId: null, cmpId: null },
@@ -209,10 +229,16 @@ const Atlas = {
   cursor: 0,
   run: null,          // the open run of coalesced edits, see armRun()
   runTimer: null,
-  /* Our own entries, by id, until externalChange sees them on disk. Counting them
+  /* Our own entries, by id, until the server's copy comes back. Counting them
      instead broke when an agent's line landed while ours sat in Store's 350ms
-     buffer: the agent's op was skipped, and ours was later replayed a second time. */
-  ownHist: new Set(),
+     buffer: the agent's op was skipped, and ours was later replayed a second time.
+     They are also the changes receive() takes off and puts back on top of the
+     server's order, so each keeps the entry that was sent and the log entry whose
+     inverse has to follow it: { entry, holder }. */
+  ownHist: new Map(),
+  /* Cards this canvas made a moment ago, by id. A card someone else made at the
+     same moment lands in the same place, and receive() makes room for one of them. */
+  recentCards: new Map(),
   listeners: [],
 
   on(fn) { this.listeners.push(fn); },
@@ -272,6 +298,7 @@ const Atlas = {
       }
       this.settleRun();
       const entry = { label: label || LABELS[op.type] || op.type, inverse, time: Date.now(), by, coalesce };
+      if (op.type === 'createCard' && !op.parentId && op.card?.id) this.recentCards.set(op.card.id, Date.now());
       this.log.push(entry);
       // History lives in the file. Memory only needs enough to undo comfortably.
       if (this.log.length > 300) this.log.splice(0, this.log.length - 300);
@@ -281,7 +308,7 @@ const Atlas = {
         this.armRun();
       } else {
         // The durable record. Every operation, forever, append-only.
-        this.appendOwn({ t: entry.time, by, label: entry.label, op, inv: inverse });
+        this.appendOwn({ t: entry.time, by, label: entry.label, op, inv: inverse }, entry);
       }
     }
     pendingReflow = pendingReflow || reflow;
@@ -305,7 +332,7 @@ const Atlas = {
     const r = this.run;
     if (!r) return;
     this.run = null;
-    this.appendOwn({ t: r.entry.time, by: r.by, label: r.label, op: r.op, inv: r.inverse });
+    this.appendOwn({ t: r.entry.time, by: r.by, label: r.label, op: r.op, inv: r.inverse }, r.entry);
   },
 
   /** Local expansion of toggles and accordions, for viewers who cannot persist an edit.
@@ -328,10 +355,11 @@ const Atlas = {
        still in the sentence you were writing appeared to do nothing at all. */
     pending = null;
     const back = OPS[e.inverse.type](this, e.inverse);
-    this.redoStack.push({ label: e.label, inverse: back, time: Date.now() });
+    const redo = { label: e.label, inverse: back, time: Date.now() };
+    this.redoStack.push(redo);
     // An undo is itself an operation in the record. Nothing is ever erased from
     // history; the board moves forward to a previous state.
-    this.appendOwn({ t: Date.now(), by: 'user', label: 'Undo ' + e.label, op: e.inverse, inv: back, undo: true });
+    this.appendOwn({ t: Date.now(), by: 'user', label: 'Undo ' + e.label, op: e.inverse, inv: back, undo: true }, redo);
     pendingReflow = true;
     this.emit(); save();
     return true;
@@ -343,17 +371,19 @@ const Atlas = {
     if (!e) return false;
     pending = null;                       // as undo, for the same reason
     const back = OPS[e.inverse.type](this, e.inverse);
-    this.log.push({ label: e.label, inverse: back, time: Date.now() });
-    this.appendOwn({ t: Date.now(), by: 'user', label: 'Redo ' + e.label, op: e.inverse, inv: back });
+    const again = { label: e.label, inverse: back, time: Date.now() };
+    this.log.push(again);
+    this.appendOwn({ t: Date.now(), by: 'user', label: 'Redo ' + e.label, op: e.inverse, inv: back }, again);
     pendingReflow = true;
     this.emit(); save();
     return true;
   },
 
-  /** Append to history.jsonl, tagged so externalChange knows the line is ours. */
-  appendOwn(entry) {
+  /** Send an operation to the record, tagged so receive() knows it when it comes back.
+   *  `holder` is the undo or redo entry that carries its inverse. */
+  appendOwn(entry, holder) {
     entry.hid = nid('h') + Date.now().toString(36);
-    this.ownHist.add(entry.hid);
+    this.ownHist.set(entry.hid, { entry, holder });
     Store.appendHistory(entry);
   },
 
@@ -368,36 +398,78 @@ const Atlas = {
     UI.toast('Opened by an agent');
   },
 
-  /** Ops from someone else — a person in another tab, or an agent — pushed by
-   *  the page around the canvas. Our own come back too and are skipped by id. */
+  /** Ops from the server, in its order: someone else's — a person in another tab, or
+   *  an agent — and our own coming back. The page around the canvas pushes them.
+   *
+   *  Our own changes are on the board already, ahead of the server's order. When
+   *  someone else's change arrives, ours come off, the server's go on in its order,
+   *  and ours that are still unconfirmed go back on top (see rebase.js). Applying
+   *  theirs on top of ours, as this did, left each canvas with the same changes in a
+   *  different order, so two people editing one card's text each saw the other's. */
   receive(entries) {
-    const fresh = [];
-    let echoed = 0, unreadable = 0;
+    let unreadable = 0;
     const sel = this.sel;
     for (const e of entries) {
       if (!e) continue;
       // Every entry, ours included, is now folded into the board: the cursor says so.
       if (typeof e.t === 'number' && e.t > this.cursor) this.cursor = e.t;
-      if (e.hid && this.ownHist.delete(e.hid)) { echoed++; continue; } // ours, already applied
-      // One malformed entry is skipped and counted. The rest of the batch still applies.
-      if (!e.op || !OPS[e.op.type]) { unreadable++; Store.log('skipped op: ' + JSON.stringify(e.op && e.op.type)); continue; }
-      safeIds(e.op); safeIds(e.inv);
-      try { OPS[e.op.type](this, e.op); } catch (err) { unreadable++; Store.log('op failed: ' + err.message); continue; }
-      this.log.push({ label: e.label || 'Change', inverse: e.inv, time: e.t, by: e.by || 'someone' });
-      fresh.push(e);
+      if (e.op) { safeIds(e.op); safeIds(e.inv); }
     }
+    // What is unconfirmed, oldest first. An open run of typing is the newest of it.
+    const run = this.run;
+    const pending = [...this.ownHist.values()].map(({ entry }) => ({ hid: entry.hid, op: entry.op, inv: entry.inv }));
+    if (run) pending.push({ hid: RUN_HID, op: run.op, inv: run.inverse });
+    const holders = new Map([...this.ownHist.values()].map(({ entry, holder }) => [entry.hid, holder]));
+    const done = Rebase.fold({
+      pending,
+      entries,
+      valid: (op) => !!OPS[op.type],
+      apply: (op) => OPS[op.type](this, op),
+      // The inverse of a change that went back on is relative to the board it now sits on.
+      reapplied: (item, inverse) => {
+        if (item.hid === RUN_HID) { run.inverse = inverse; run.entry.inverse = inverse; return; }
+        const own = this.ownHist.get(item.hid);
+        if (own) own.entry.inv = inverse;
+        const holder = holders.get(item.hid);
+        if (holder) holder.inverse = inverse;
+      },
+    });
+    for (const own of done.confirmed) this.ownHist.delete(own.hid);
+    // Putting changes back on the board selects what they make (createCard does); the selection stays yours.
+    this.sel = sel && (!sel.cardId || this.card(sel.cardId)) ? sel : { cardId: null, cmpId: null };
+    for (const { entry, error } of done.skipped) {
+      // One malformed entry is skipped and counted. The rest of the batch still applies.
+      unreadable++;
+      Store.log(error ? 'op failed: ' + error.message : 'skipped op: ' + JSON.stringify(entry.op && entry.op.type));
+    }
+    for (const e of done.fresh) this.log.push({ label: e.label || 'Change', inverse: e.inv, time: e.t, by: e.by || 'someone' });
     // Remote changes are not a history for this viewer to keep forever.
     if (this.log.length > 300) this.log.splice(0, this.log.length - 300);
     // The snapshot must describe the board as it now stands, with the cursor it stands at.
-    if (!window.READONLY && (fresh.length || echoed)) save();
+    if (!window.READONLY && (done.fresh.length || done.confirmed.length)) save();
     if (unreadable) flash(`${unreadable} change${unreadable === 1 ? '' : 's'} could not be read and ${unreadable === 1 ? 'was' : 'were'} skipped`);
-    if (!fresh.length) return;
-    // Someone else's edit never takes your selection (createCard selects what it makes).
-    this.sel = sel && (!sel.cardId || this.card(sel.cardId)) ? sel : { cardId: null, cmpId: null };
+    if (!done.fresh.length) return;
     pendingReflow = true;
     this.emit();
-    const who = [...new Set(fresh.map((e) => e.by).filter(Boolean))];
-    if (entries.initial !== true) flash(`${fresh.length} change${fresh.length === 1 ? '' : 's'} from ${who.join(', ') || 'someone'}`);
+    const who = [...new Set(done.fresh.map((e) => e.by).filter(Boolean))];
+    if (entries.initial !== true) flash(`${done.fresh.length} change${done.fresh.length === 1 ? '' : 's'} from ${who.join(', ') || 'someone'}`);
+    // Cards made in two canvases at once land in the same place; one of them steps aside.
+    this.makeRoom(done.fresh.filter((e) => e.op.type === 'createCard' && !e.op.parentId && e.op.card?.id).map((e) => e.op.card.id));
+  },
+
+  /** Place our new cards against the merged layout: any we made a moment ago that sit on
+   *  top of a card that has just arrived move to the first clear spot below. Both canvases
+   *  see the same two cards, and only the one with the larger id moves (Rebase.makeRoom). */
+  makeRoom(arrived) {
+    const now = Date.now();
+    for (const [id, at] of this.recentCards) if (now - at > RECENT_CARD_MS) this.recentCards.delete(id);
+    if (!arrived.length || !this.recentCards.size || window.READONLY) return;
+    const theirs = arrived.map((id) => this.card(id)).filter(Boolean);
+    const mine = [...this.recentCards.keys()].map((id) => this.card(id)).filter((c) => c && !arrived.includes(c.id));
+    for (const c of Rebase.makeRoom(mine, theirs, cardsOverlap).sort((a, b) => (a.id < b.id ? -1 : 1))) {
+      const y = clearY(c.x, c.y, c.id);
+      if (y !== c.y) this.apply({ type: 'moveCard', cardId: c.id, x: c.x, y }, { label: 'Make room', reflow: false });
+    }
   },
 
   /** Step the board back to just after log entry `index`. */
@@ -633,6 +705,7 @@ function hydrateHistory(text) {
     .map(e => ({ label: e.label || 'Change', inverse: e.inv, time: e.t || Date.now(), by: e.by || 'user' }));
   Atlas.historyLoaded = entries.length;
   Atlas.ownHist.clear();
+  Atlas.recentCards.clear();
   Atlas.redoStack = [];
 }
 
@@ -2567,7 +2640,7 @@ function selectionPanel() {
     <div class="field" style="margin-top:9px"><div class="grow">
       <select class="b" style="flex:1" data-addsel>
         <option value="">Add component…</option>
-        ${KINDS.map(([v, n]) => `<option value="${v}">${n}</option>`).join('')}
+        ${KINDS.filter(([v]) => v !== 'widget' || Store.widgets !== false).map(([v, n]) => `<option value="${v}">${n}</option>`).join('')}
       </select>
     </div></div>
   </div>
@@ -2961,8 +3034,7 @@ const MENU = {
     const mid = camera.toBoard(visibleCentre().x, visibleCentre().y);
     let x = from ? from.x : mid.x - DEFAULT_W / 2;
     let y = from ? from.y + (from._h || 120) + 24 : mid.y - 40;
-    const hits = (px, py) => Atlas.board.cards.some((c) => px < c.x + (c._w || DEFAULT_W) + 16 && px + DEFAULT_W + 16 > c.x && py < c.y + (c._h || 120) + 16 && py + 120 > c.y);
-    for (let i = 0; i < 60 && hits(x, y); i++) y += 40;
+    y = clearY(x, y);
     const card = blankCard(x, y);
     card.components = [cmp];
     if (bare) card.chrome = { ...card.chrome, background: false, border: false };

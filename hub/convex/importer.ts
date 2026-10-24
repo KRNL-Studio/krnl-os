@@ -3,7 +3,8 @@ import { internalMutation } from './_generated/server';
 import type { MutationCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { fail } from './lib/access';
-import { pickColor, projectKey } from './lib/colors';
+import { pickColor } from './lib/colors';
+import { insertProject } from './lib/projectKeys';
 import { noteReply } from './lib/threads';
 import { defaultChannel } from './runs';
 
@@ -79,25 +80,19 @@ export const workspaceLog = internalMutation({
     if (!owner) fail('bad_request', 'The workspace has no owner');
 
     const existing = await ctx.db.query('projects').withIndex('by_workspaceId_and_order', (q) => q.eq('workspaceId', ws._id)).take(500);
-    let order = existing.reduce((m, p) => Math.max(m, p.order), 0);
     const projectFor = new Map<string, Doc<'projects'>>();
     let madeProjects = 0;
     const ensureProject = async (name: string, status = 'active', notes?: string) => {
       const found = existing.find((p) => p.name.toLowerCase() === name.toLowerCase());
       if (found) return found;
-      const id = await ctx.db.insert('projects', {
+      const p = await insertProject(ctx, {
         workspaceId: ws._id,
         name,
-        key: projectKey(name),
         color: pickColor(name),
         status: (['active', 'paused', 'done', 'archived'].includes(status) ? status : 'active') as Doc<'projects'>['status'],
         description: notes,
-        nextIssueNumber: 1,
-        order: ++order,
       });
-      await ctx.db.insert('channels', { workspaceId: ws._id, projectId: id, name: 'general', topic: `Talk about ${name}` });
       madeProjects++;
-      const p = (await ctx.db.get('projects', id))!;
       existing.push(p);
       return p;
     };
@@ -188,20 +183,9 @@ export const board = internalMutation({
     const owner = humans.find((m) => m.role === 'owner' && !m.removed);
     if (!owner) fail('bad_request', 'The workspace has no owner');
     const projects = await ctx.db.query('projects').withIndex('by_workspaceId_and_order', (q) => q.eq('workspaceId', ws._id)).take(500);
-    let project = projects.find((p) => p.name.toLowerCase() === a.project.toLowerCase());
-    if (!project) {
-      const id = await ctx.db.insert('projects', {
-        workspaceId: ws._id,
-        name: a.project,
-        key: projectKey(a.project),
-        color: pickColor(a.project),
-        status: 'active',
-        nextIssueNumber: 1,
-        order: projects.reduce((m, p) => Math.max(m, p.order), 0) + 1,
-      });
-      await ctx.db.insert('channels', { workspaceId: ws._id, projectId: id, name: 'general', topic: `Talk about ${a.project}` });
-      project = (await ctx.db.get('projects', id))!;
-    }
+    const project =
+      projects.find((p) => p.name.toLowerCase() === a.project.toLowerCase()) ??
+      (await insertProject(ctx, { workspaceId: ws._id, name: a.project, color: pickColor(a.project) }));
     const existing = await ctx.db.query('boards').withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', ws._id).eq('projectId', project._id)).take(500);
     const same = existing.find((b) => b.name === a.name && !b.archived);
     if (same) return { boardId: same._id, created: false };

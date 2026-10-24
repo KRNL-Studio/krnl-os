@@ -35,6 +35,9 @@ Preconditions: `doctor` is healthy; routes `knowledge` and `doc`.
 ## Gotchas
 
 - The body editor is contenteditable: use `keyboard.type`, not `fill`.
-- Saves are debounced. Read back after a pause, or reload and look again.
+- Saves are debounced. Read back after a pause, or reload and look again. The title saves about
+  600 ms after the last keystroke, and at once on blur, Enter, route change and `pagehide`.
+- Editing the body of an Approved page shows a toast ("Editing makes this page a draft again…")
+  the first time the caret goes in it; renaming does not unapprove.
 - "Edited … by Verify Owner" is already there from the seed; it is not proof an edit saved.
 - `/` in the body opens the command menu.

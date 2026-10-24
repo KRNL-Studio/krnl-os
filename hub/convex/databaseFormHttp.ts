@@ -1,16 +1,25 @@
 import { httpAction, type ActionCtx } from './_generated/server';
 import { internal } from './_generated/api';
-import { FORM_BODY_LIMIT, formHtml, type FormFeedback, type PublicForm } from '../shared/databaseFormHtml';
+import {
+  FORM_BODY_LIMIT,
+  TURNSTILE_ORIGIN,
+  formHtml,
+  type FormFeedback,
+  type PublicForm,
+} from '../shared/databaseFormHtml';
 import { BASELINE_HEADERS } from '../shared/securityHeaders';
+import { TURNSTILE_FIELD, challenge, verdict, type Challenge } from './lib/turnstile';
 
-const response = (body: string, status = 200) =>
+// With Turnstile on, the page may load its one script, frame the widget and let it call home. Nothing else.
+const policy = (check: boolean) =>
+  `default-src 'none'; ${check ? `script-src ${TURNSTILE_ORIGIN}; frame-src ${TURNSTILE_ORIGIN}; connect-src ${TURNSTILE_ORIGIN}; ` : ''}style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`;
+const response = (body: string, status = 200, check = false) =>
   new Response(body, {
     status,
     headers: {
       'content-type': 'text/html; charset=utf-8',
       'cache-control': 'no-store',
-      'content-security-policy':
-        "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+      'content-security-policy': policy(check),
       'referrer-policy': 'no-referrer',
       // Not the site-wide policy: a form page's own is narrower (vercel.json leaves /api/forms/ out).
       ...BASELINE_HEADERS,
@@ -64,10 +73,16 @@ async function readValues(req: Request): Promise<Record<string, unknown>> {
 }
 
 /** The form as it stands now, with the answers kept so the respondent can correct and resend. */
-async function rerender(ctx: ActionCtx, token: string, status: number, feedback: FormFeedback) {
+async function rerender(
+  ctx: ActionCtx,
+  token: string,
+  status: number,
+  feedback: FormFeedback,
+  check: Challenge | null,
+) {
   const current = (await ctx.runQuery(internal.databaseForms.publicForm, { token })) as PublicForm | null;
   if (!current) return response(formHtml(null, ''), 404);
-  return response(formHtml(current, token, false, feedback), status);
+  return response(formHtml(current, token, false, feedback, check?.siteKey), status, !!check);
 }
 
 const notice = (answers: Record<string, unknown>, message: string, errors: Record<string, string> = {}) => ({
@@ -85,11 +100,26 @@ function success(form: PublicForm, token: string) {
   return response(formHtml(form, token, true));
 }
 
+const UNREADABLE = 'We could not read your submission. Reload the page and try again.';
+
 export const page = httpAction(async (ctx, req) => {
   const token = new URL(req.url).pathname.split('/').pop() ?? '';
   const form = (await ctx.runQuery(internal.databaseForms.publicForm, { token })) as PublicForm | null;
   if (!form) return response(formHtml(null, '', false), 404);
-  if (req.method === 'GET') return response(formHtml(form, token));
+  const setup = challenge();
+  if (setup === 'incomplete') {
+    console.error(
+      '[forms] Set both TURNSTILE_SITE_KEY and TURNSTILE_SECRET_KEY, or neither. Forms take no answers until then.',
+    );
+    return rerender(
+      ctx,
+      token,
+      503,
+      notice({}, 'This form cannot take responses right now. Please try again later.'),
+      null,
+    );
+  }
+  if (req.method === 'GET') return response(formHtml(form, token, false, undefined, setup?.siteKey), 200, !!setup);
   // A submission is reported as received only after it has been saved. Every other outcome is a visible
   // response. The one deliberate silent success is the honeypot, which exists to fool bots.
   let values: Record<string, unknown>;
@@ -102,9 +132,21 @@ export const page = httpAction(async (ctx, req) => {
         token,
         413,
         notice({}, 'Your answers are too long to submit. Shorten the longest answers and try again.'),
+        setup,
       );
-    return rerender(ctx, token, 400, notice({}, 'We could not read your submission. Reload the page and try again.'));
+    return rerender(ctx, token, 400, notice({}, UNREADABLE), setup);
   }
+  // Bots are sent away before anything is spent: the trap is counted on its own, so a flood of them never
+  // uses up the per-form budget that real people share.
+  if (values._atlas_contact !== undefined && values._atlas_contact !== '') {
+    await ctx.runMutation(internal.databaseForms.trap, { token });
+    return success(form, token);
+  }
+  delete values._atlas_contact;
+  const proof = values[TURNSTILE_FIELD];
+  delete values[TURNSTILE_FIELD];
+  if (setup && (typeof proof !== 'string' || !proof))
+    return rerender(ctx, token, 400, notice(values, 'Complete the check, then submit again.'), setup);
   const allowed = await ctx.runMutation(internal.databaseForms.attempt, { token });
   if (allowed === 'unavailable') return response(formHtml(null, ''), 404);
   if (allowed === 'limited')
@@ -113,22 +155,51 @@ export const page = httpAction(async (ctx, req) => {
       token,
       429,
       notice(values, 'Too many submissions from your network. Wait a minute, then try again.'),
+      setup,
     );
-  if (values._atlas_contact !== undefined && values._atlas_contact !== '') return success(form, token);
-  delete values._atlas_contact;
+  if (setup) {
+    const checked = await verdict(setup.secret, proof as string);
+    if (checked === 'failed')
+      return rerender(ctx, token, 403, notice(values, 'The check did not pass. Try it again, then submit.'), setup);
+    if (checked === 'unavailable')
+      return rerender(
+        ctx,
+        token,
+        503,
+        notice(values, 'We could not run the check. Your answers are still here. Please try again.'),
+        setup,
+      );
+  }
   try {
     const result = await ctx.runMutation(internal.databaseForms.submit, { token, values });
     if (result?.errors)
-      return rerender(ctx, token, 422, notice(values, 'Please check the marked answers and try again.', result.errors));
+      return rerender(
+        ctx,
+        token,
+        422,
+        notice(values, 'Please check the marked answers and try again.', result.errors),
+        setup,
+      );
+    if (result?.invalid) return rerender(ctx, token, 400, notice(values, UNREADABLE), setup);
+    if (result?.full)
+      return rerender(
+        ctx,
+        token,
+        429,
+        notice(values, 'This form has reached its limit for today. Please try again tomorrow.'),
+        setup,
+      );
   } catch (error) {
+    const code = (error as { data?: { code?: unknown } })?.data?.code;
     // The form was disabled or deleted after it loaded: nothing was saved.
-    if ((error as { data?: { code?: unknown } })?.data?.code === 'not_found') return response(formHtml(null, ''), 404);
+    if (code === 'not_found') return response(formHtml(null, ''), 404);
     // Capacity or a failed write: the transaction rolled back, so keep the answers for a retry.
     return rerender(
       ctx,
       token,
       503,
       notice(values, 'We could not save your response. Your answers are still here. Please try again.'),
+      setup,
     );
   }
   return success(form, token);
