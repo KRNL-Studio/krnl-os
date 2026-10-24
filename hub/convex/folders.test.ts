@@ -120,7 +120,7 @@ test('a restricted folder and everything in it is invisible to anyone it does no
 
   // So does an agent that is not on the list, by every route.
   expect(await read('folders')).toEqual([]);
-  expect(await read('issues', { project: 'ResumeGuru' })).toEqual([]);
+  expect(await read('issues', { project: 'ResumeGuru' })).toEqual({ issues: [], nextCursor: null });
   await expect(read('issue', { id: 'RES-1' })).rejects.toThrow(/No issue .*RES-1.*Use a key like VAL-12/);
   expect(await read('docs', { project: 'ResumeGuru' })).toEqual([]);
   await expect(read('doc_read', { id: doc })).rejects.toThrow(/No doc/);
@@ -137,7 +137,7 @@ test('a restricted folder and everything in it is invisible to anyone it does no
   expect(await sam.query(api.docs.get, { docId: child })).not.toBeNull();
   // The mention was never his: he could not see the channel then, so the sender was told instead (collab.test.ts, 5).
   expect((await sam.query(api.inbox.list, { workspaceId: ws })).map((n) => n.n.kind).sort()).toEqual(['assigned']);
-  expect((await read('issues', { project: 'ResumeGuru' }))[0]).toMatchObject({ key: 'RES-1', folder: 'Admin' });
+  expect((await read('issues', { project: 'ResumeGuru' })).issues[0]).toMatchObject({ key: 'RES-1', folder: 'Admin' });
   expect((await read('messages')).map((m: { text: string }) => m.text)).toContain('@Sam salary bands are in');
   expect((await sam.query(api.search.all, { workspaceId: ws, q: 'Salaries' })).map((h) => h.kind)).toEqual(['doc']);
   const feedAfter = await t.query(api.agentLive.feed, { token: key, agent: 'codex@mac', since: 0 });
@@ -211,7 +211,7 @@ test('agents list folders and file things into them', async () => {
   const board = await agent('board_create', { project: 'ResumeGuru', name: 'Funnel', folder: 'Marketing', cards: [{ title: 'Visit' }] });
   expect(board.folder).toBe('Marketing');
   await agent('file', { issue: issue.key, folder: 'Marketing' });
-  expect((await read('issues', { project: 'ResumeGuru', folder: 'Marketing' })).map((i: { key: string }) => i.key)).toEqual(['RES-1']);
+  expect((await read('issues', { project: 'ResumeGuru', folder: 'Marketing' })).issues.map((i: { key: string }) => i.key)).toEqual(['RES-1']);
   await agent('file', { issue: issue.key, folder: '' });
   expect((await read('issue', { id: issue.key })).folder).toBeUndefined();
   expect((await read('folders', { project: 'ResumeGuru' })).map((f: { path: string }) => f.path)).toEqual(['Marketing', 'Marketing / Campaigns']);

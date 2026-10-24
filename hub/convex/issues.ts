@@ -319,7 +319,7 @@ export async function createIssue(ctx: MutationCtx, me: Doc<'members'>, a: Creat
     title,
     description: a.description?.slice(0, 50000),
     status,
-    priority: clampPriority(a.priority ?? 0),
+    priority: validPriority(a.priority ?? 0),
     assigneeId: assignee?._id,
     creatorId: me._id,
     dueDate: validDate(a.dueDate),
@@ -353,10 +353,15 @@ export const create = mutation({
   },
 });
 
-/** 0 (none) to 4 (low). NaN and infinities have no place in that range, so they are refused, not clamped. */
-function clampPriority(p: number) {
-  if (!Number.isFinite(p)) fail('bad_request', 'Priority must be a number from 0 to 4');
-  return Math.max(0, Math.min(4, Math.round(p)));
+/** A refused value, short enough to quote back in an error. */
+export const shown = (x: unknown) => (typeof x === 'string' ? JSON.stringify(x.slice(0, 40)) : String(JSON.stringify(x)).slice(0, 40));
+
+/** 0 (none) to 4 (low), whole numbers. Anything else is refused: bending 9 to 4 or 2.5 to 3 files an
+ *  issue under a priority nobody chose. */
+export function validPriority(p: unknown): number {
+  if (typeof p !== 'number' || !Number.isInteger(p) || p < 0 || p > 4)
+    fail('bad_request', `priority must be a whole number from 0 to 4 (0 none, 1 urgent, 2 high, 3 medium, 4 low); got ${shown(p)}`);
+  return p;
 }
 function validDate(d: string | undefined) {
   if (!d) return undefined;
@@ -424,8 +429,8 @@ export async function updateIssue(ctx: MutationCtx, me: Doc<'members'>, issueId:
     patch.completedAt = a.status === 'done' ? Date.now() : undefined;
     changes.push(`moved it from ${STATUS_LABEL[issue.status]} to ${STATUS_LABEL[a.status]}`);
   }
-  if (a.priority !== undefined && clampPriority(a.priority) !== issue.priority) {
-    patch.priority = clampPriority(a.priority);
+  if (a.priority !== undefined && validPriority(a.priority) !== issue.priority) {
+    patch.priority = a.priority;
     changes.push(`set priority to ${PRIORITY_LABEL[patch.priority]}`);
   }
   let newAssignee: Doc<'members'> | undefined;
