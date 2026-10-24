@@ -24,6 +24,11 @@ export function html(base, site, path) {
 <script>
   // What the app itself hears: dev mode keeps touches from it while pinning.
   window.appTouches = 0;
+  // A single-key shortcut of the app's own, written as KRNL OS writes C: not while typing, not if already handled.
+  window.appC = 0;
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'c' && !e.defaultPrevented && !e.metaKey && !e.ctrlKey && !e.altKey && !/^(INPUT|TEXTAREA|SELECT)$/.test(e.target.tagName)) window.appC++;
+  });
   for (const t of ['touchstart', 'touchend']) document.addEventListener(t, () => window.appTouches++, true);
   document.getElementById('go').onclick = () => { history.pushState({}, '', '/other'); document.title = 'Other page · Test app'; document.querySelector('h1').textContent = 'Other'; };
 </script></body></html>`;
@@ -54,17 +59,29 @@ export default async ({ page: tab, state, shot, rpc, url }) => {
     await tab.locator('#search').fill('');
     await tab.locator('#search').type('acme');
     check((await tab.locator('#search').inputValue()) === 'acme', 'typing in the app field was swallowed');
-    check((await bar().getByRole('button', { name: 'Pin an element (C)' }).getAttribute('aria-pressed')) === 'false', 'C in a field started the pencil');
+    check((await bar().getByRole('button', { name: 'Pin an element' }).getAttribute('aria-pressed')) === 'false', 'C in a field started the pencil');
 
-    // Escape: pencil off. With the box open: box closes, pencil stays.
+    // A bare C is the app's: dev mode leaves it alone, and the app hears it (KOB-19).
     await tab.locator('main h1').click();
     await tab.keyboard.press('c');
-    check((await bar().getByRole('button', { name: 'Pin an element (C)' }).getAttribute('aria-pressed')) === 'true', 'C did not start the pencil');
+    check((await tab.evaluate(() => window.appC)) === 1, 'a bare C did not reach the app');
+    check((await bar().getByRole('button', { name: 'Pin an element' }).getAttribute('aria-pressed')) === 'false', 'a bare C started the pencil');
+
+    // Alt+Shift+P starts pin mode, and the bar says so; Escape ends it.
+    await tab.keyboard.press('Alt+Shift+P');
+    check((await bar().getByRole('button', { name: 'Pin an element' }).getAttribute('aria-pressed')) === 'true', 'Alt+Shift+P did not start the pencil');
+    check(await bar().getByText(/^Pin mode on/).isVisible(), 'the bar does not say pin mode is on');
+    await shot('devmode-edge-01b-pin-mode');
     await tab.keyboard.press('Escape');
-    check((await bar().getByRole('button', { name: 'Pin an element (C)' }).getAttribute('aria-pressed')) === 'false', 'Escape did not stop the pencil');
+    check((await bar().getByRole('button', { name: 'Pin an element' }).getAttribute('aria-pressed')) === 'false', 'Escape did not stop the pencil');
+    check(!(await bar().getByText(/^Pin mode on/).isVisible()), 'the bar still says pin mode is on after Escape');
+    // Alt+Shift+P again, and the same chord ends it.
+    await tab.keyboard.press('Alt+Shift+P');
+    await tab.keyboard.press('Alt+Shift+P');
+    check((await bar().getByRole('button', { name: 'Pin an element' }).getAttribute('aria-pressed')) === 'false', 'Alt+Shift+P twice left pin mode on');
 
     // The pencil on a link does not follow it.
-    await tab.keyboard.press('c');
+    await tab.keyboard.press('Alt+Shift+P');
     await tab.getByTestId('row-2').getByRole('link').click();
     check(new URL(tab.url()).pathname === '/invoices', `pencil click followed the link to ${tab.url()}`);
     const note = tab.getByRole('textbox', { name: 'What is wrong here?' });
@@ -82,7 +99,16 @@ export default async ({ page: tab, state, shot, rpc, url }) => {
     check(await note.isVisible(), 'empty note closed the box');
     await note.press('Escape');
     check(!(await note.isVisible()), 'Escape did not close the box');
-    check((await bar().getByRole('button', { name: 'Pin an element (C)' }).getAttribute('aria-pressed')) === 'true', 'closing the box stopped the pencil');
+    check((await bar().getByRole('button', { name: 'Pin an element' }).getAttribute('aria-pressed')) === 'false', 'Escape in the box left pin mode on');
+    // Cancel is Escape: it ends pin mode too.
+    await tab.keyboard.press('Alt+Shift+P');
+    await tab.getByTestId('row-4').click({ position: { x: 40, y: 12 } });
+    await note.waitFor();
+    await tab.locator('krnl-devmode .box').getByRole('button', { name: 'Cancel' }).click();
+    check(!(await note.isVisible()), 'Cancel did not close the box');
+    check((await bar().getByRole('button', { name: 'Pin an element' }).getAttribute('aria-pressed')) === 'false', 'Cancel left pin mode on');
+    // Armed again for the next pin.
+    await tab.keyboard.press('Alt+Shift+P');
 
     // Scroll down, pin a row under the fixed header, and check the mark follows on scroll.
     await tab.mouse.wheel(0, 900);
@@ -92,6 +118,16 @@ export default async ({ page: tab, state, shot, rpc, url }) => {
     await note.press('Enter');
     const filed = tab.getByRole('status').filter({ hasText: /added/ });
     await filed.waitFor({ timeout: 30_000 });
+    // Pin mode ended with the pin (KOB-2): a click now is the app's, and the bar is back to normal.
+    check((await bar().getByRole('button', { name: 'Pin an element' }).getAttribute('aria-pressed')) === 'false', 'pin mode stayed on after the pin was filed');
+    check(!(await bar().getByText(/^Pin mode on/).isVisible()), 'the bar still says pin mode is on after a pin');
+    const route = tab.url();
+    await tab.locator('#go').click();
+    check((await tab.locator('h1').textContent()) === 'Other', 'the click after a pin was not the app\'s');
+    check(!(await note.isVisible()), 'the click after a pin started another pin');
+    await tab.goBack();
+    await tab.waitForTimeout(1200);
+    check(tab.url() === route, `back to ${tab.url()}`);
     const key = (await filed.textContent()).match(/LAU-\d+/)[0];
     const mine = tab.locator(`krnl-devmode .mark[title^="${key}:"]`);
     await mine.waitFor();

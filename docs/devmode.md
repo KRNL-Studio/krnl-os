@@ -23,8 +23,8 @@ The snippet does nothing until someone opens dev mode in that tab: `#krnl` at th
 ## Using it
 
 - The first time, the toolbar shows **Connect to KRNL OS**. That opens a KRNL OS window that asks the member to approve this browser, for this site, on this address. It lasts 30 days.
-- **C** (or the pencil button) starts pinning. Hover to see what will be picked, click it, write what is wrong, press Enter. Esc cancels. Clicks and taps while the pencil is out never reach the app; a finger still scrolls the page.
-- Each pin is one new issue, labelled `pin`, with the note's first line as its title.
+- **Alt+Shift+P** (Option+Shift+P on a Mac), or the pencil button, starts pin mode: the bar says **Pin mode on** and outlines itself. Hover to see what will be picked, click it, write what is wrong, press Enter. Pin mode ends after each pin, and on Esc or Cancel, so the next click is the app's again. Clicks and taps while pin mode is on never reach the app; a finger still scrolls the page. Dev mode never takes a bare letter from the app: its own shortcuts all use Alt+Shift, so the app's single-key shortcuts keep working.
+- Each pin is one new issue, labelled `pin`. Its title is what you type in **Title** (the field shows the fallback while it is empty), or else the note's first sentence: one line, at most 120 characters, cut between words. The whole note is in the description, followed by where the pin was left. The issue starts with the priority set on the site (**Edit** on the Dev mode page, owners and admins), which is none until someone sets one.
 - Numbered marks show the page's pins: orange open, amber in progress, green done. A dashed mark could not find its element and sits where it was.
 - **Open issues in KRNL OS** and **Disconnect this browser** are in the toolbar's menu.
 

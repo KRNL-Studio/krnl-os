@@ -474,6 +474,7 @@ export default defineSchema({
     origins: v.array(v.string()), // exact origins, no wildcards: "https://app.example.com", "http://localhost:3000"
     folderId: v.optional(v.id('folders')), // where pins are filed; its access decides who sees them
     assigneeId: v.optional(v.id('members')), // who new pins go to, often an agent
+    priority: v.optional(v.number()), // what new pins start at: 1 urgent to 4 low; missing is none (0)
     createdBy: v.id('members'),
     archived: v.optional(v.boolean()),
   }).index('by_projectId', ['projectId']),

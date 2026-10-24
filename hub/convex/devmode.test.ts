@@ -7,7 +7,7 @@ import type { Id } from './_generated/dataModel';
 import { sha256 } from './keys';
 import { setup, signIn } from '../tests/setup';
 import { recordUpload } from '../server/engine/runtime';
-import { browserOf, cleanOrigin } from './lib/devmode';
+import { TITLE_MAX, browserOf, cleanOrigin, pinTitle } from './lib/devmode';
 
 const APP = 'https://app.example.com';
 const LOCAL = 'http://localhost:5173';
@@ -365,4 +365,117 @@ test('a pin names the browser it was left in', () => {
   expect(browserOf('Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) Gecko/20100101 Firefox/140.0')).toBe('Firefox 140 on Windows');
   expect(browserOf('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/141.0.0.0 Safari/537.36 Edg/141.0.0.0')).toBe('Edge 141 on Windows');
   expect(browserOf('curl/8.0')).toBe('A browser');
+});
+
+test('a pin title is the one written, or else the first sentence of the note', () => {
+  // Written: one line, tidy.
+  expect(pinTitle('  Save   does nothing ', 'whatever the note says')).toBe('Save does nothing');
+  expect(pinTitle('Two\nlines here', 'note')).toBe('Two lines here');
+  // Empty: the first sentence, or the first line when nothing ends a sentence sooner.
+  expect(pinTitle('', 'The Save button does nothing. I clicked it twice and no toast appeared.')).toBe('The Save button does nothing');
+  expect(pinTitle(undefined, 'Why does Save do nothing? It fails with a 500.')).toBe('Why does Save do nothing?');
+  expect(pinTitle('   ', 'Save does nothing\nThe request fails with a 500. Nothing is shown.')).toBe('Save does nothing');
+  expect(pinTitle('', '\n\n  Leading blank lines are skipped. Then more.')).toBe('Leading blank lines are skipped');
+  // A full stop inside a number, a version or an abbreviation does not end the sentence.
+  expect(pinTitle('', 'Total shows 1.5 instead of 2 on the invoice')).toBe('Total shows 1.5 instead of 2 on the invoice');
+  expect(pinTitle('', 'e.g. the total is wrong on mobile')).toBe('e.g. the total is wrong on mobile');
+  // Never empty while there is something to say.
+  expect(pinTitle('', '...')).toBe('...');
+  expect(pinTitle('', '   ')).toBe('');
+});
+
+test('a pin title is at most 120 characters, cut between words', () => {
+  expect(TITLE_MAX).toBe(120);
+  const sentence = 'The billing page takes far too long to load the invoice list for accounts with many invoices because it fetches every single page first';
+  expect(sentence.length).toBeGreaterThan(TITLE_MAX);
+  for (const title of [pinTitle('', sentence), pinTitle(sentence, 'note')]) {
+    expect(title.length).toBeLessThanOrEqual(TITLE_MAX);
+    expect(sentence.startsWith(title)).toBe(true);
+    // Whole words only: the next character in the sentence is the space after the last one.
+    expect(sentence[title.length]).toBe(' ');
+  }
+  // Exactly 120 stays whole; a word that ends exactly on the limit is kept.
+  const exact = `${'a'.repeat(59)} ${'b'.repeat(60)}`;
+  expect(exact).toHaveLength(120);
+  expect(pinTitle('', exact)).toBe(exact);
+  expect(pinTitle('', `${exact} more words`)).toBe(exact);
+  // A word that crosses the limit is dropped, with the space and any comma before it.
+  expect(pinTitle('', `${'a'.repeat(59)}, ${'b'.repeat(70)}`)).toBe('a'.repeat(59));
+  // One enormous word can only be cut where it is, without splitting an emoji in two.
+  expect(pinTitle('', 'x'.repeat(300))).toBe('x'.repeat(TITLE_MAX));
+  expect(pinTitle('', `x${'\u{1F600}'.repeat(100)}`)).toBe(`x${'\u{1F600}'.repeat(59)}`);
+});
+
+test('a pin gets the title written for it, or the first sentence of its note, and the whole note is kept', async () => {
+  const { owner, priya, siteId, call } = await world();
+  const token = await priya.mutation(api.devmode.connect, { siteId, origin: APP });
+  const filed = async (over: Record<string, unknown>) => {
+    const r = await call(token, APP, 'file', pin(over));
+    expect(r.status).toBe(200);
+    return (await owner.query(api.issues.get, { issueId: r.result.issueId }))!.issue;
+  };
+  const note = 'Save does nothing when the plan is Pro. I clicked it twice and no toast appeared.';
+
+  const written = await filed({ title: 'Save fails on Pro', note });
+  expect(written.title).toBe('Save fails on Pro');
+  expect(written.description).toContain(note);
+  expect(written.description).toContain('Pinned in dev mode on');
+
+  for (const title of ['', '   ', undefined]) {
+    const derived = await filed({ title, note });
+    expect(derived.title).toBe('Save does nothing when the plan is Pro');
+    expect(derived.description).toContain(note);
+  }
+
+  // An overlay older than the title field sends none, and still files, titled from the note.
+  expect((await filed({ note })).title).toBe('Save does nothing when the plan is Pro');
+
+  // A long first sentence is cut between words, and the note keeps all of it.
+  const long = `${'The settings page keeps reloading itself while I type '.repeat(4)}and then loses what I wrote.`;
+  const cut = await filed({ note: long });
+  expect(cut.title.length).toBeLessThanOrEqual(120);
+  expect(long.startsWith(cut.title)).toBe(true);
+  expect(long[cut.title.length]).toBe(' ');
+  expect(cut.description).toContain(long);
+
+  // A title that is not text is refused like any other pin in the wrong shape.
+  expect((await call(token, APP, 'file', pin({ title: 42 }))).error?.message).toMatch(/expected shape/);
+});
+
+test('a site files its pins with a default priority; only someone who manages sites can set it', async () => {
+  const { owner, res, priya, siteId, call } = await world();
+  const token = await priya.mutation(api.devmode.connect, { siteId, origin: APP });
+  const priorityOfNewPin = async () => {
+    const r = await call(token, APP, 'file', pin());
+    expect(r.status).toBe(200);
+    return (await owner.query(api.issues.get, { issueId: r.result.issueId }))!.issue.priority;
+  };
+  const site = async () => (await owner.query(api.devmode.sites, { projectId: res })).sites.find((s) => s._id === siteId)!;
+  const save = (who: typeof owner, priority?: number) =>
+    who.mutation(api.devmode.saveSite, { projectId: res, siteId, name: 'ResumeGuru app', origins: [APP], ...(priority === undefined ? {} : { priority }) });
+
+  // A site that never set one files with none, as before.
+  expect((await site()).priority).toBeUndefined();
+  expect(await priorityOfNewPin()).toBe(0);
+
+  // Set to High (2), the next pin comes in as High, and the Dev mode page can read it back.
+  await save(owner, 2);
+  expect((await site()).priority).toBe(2);
+  expect(await priorityOfNewPin()).toBe(2);
+
+  // A member who cannot manage sites cannot change it, for this site or a new one.
+  expect(await why(save(priya, 1))).toMatch(/owner or admin/);
+  expect(await why(priya.mutation(api.devmode.saveSite, { projectId: res, name: 'Mine', origins: ['https://mine.example.com'], priority: 1 }))).toMatch(/owner or admin/);
+  expect((await site()).priority).toBe(2);
+  expect(await priorityOfNewPin()).toBe(2);
+  expect((await owner.query(api.devmode.sites, { projectId: res })).sites).toHaveLength(1);
+
+  // Only 0 (none) to 4 (low), whole numbers.
+  for (const bad of [5, -1, 1.5]) expect(await why(save(owner, bad))).toMatch(/Priority/);
+  expect((await site()).priority).toBe(2);
+
+  // Saving without one puts the site back to none.
+  await save(owner);
+  expect((await site()).priority).toBeUndefined();
+  expect(await priorityOfNewPin()).toBe(0);
 });

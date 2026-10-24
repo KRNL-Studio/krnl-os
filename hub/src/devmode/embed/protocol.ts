@@ -20,6 +20,8 @@ export type Config = {
 export type Shot = { role: 'page' | 'element'; blob: Blob };
 
 export type NewPin = {
+  /** Short, one line; KRNL OS fills it from the note's first sentence when it is empty. */
+  title: string;
   note: string;
   url: string;
   target: PinTarget;

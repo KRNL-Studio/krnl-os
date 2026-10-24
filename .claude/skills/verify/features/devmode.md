@@ -11,6 +11,8 @@ finds or makes the project's site for that address first.
 ```
 node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/features/devmode/journey.mjs
 node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/features/devmode/edges.mjs
+node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/features/devmode/overlay.mjs
+node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/features/devmode/overlay.mjs --phone
 node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/features/devmode/phone.mjs --phone
 node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/features/devmode/phone.mjs --dark
 node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/features/devmode/test-panel.mjs
@@ -20,12 +22,21 @@ node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/features/d
 - `journey.mjs`: connect through the popup, pin Save, and read the issue back: title, `pin` label,
   redacted address and token, the failed request, both screenshots (saved to
   `.verify/evidence/devmode/`), the issue page, the mark after a reload, the sites page.
-- `edges.mjs`: keys while typing in the app, Escape at each stage, a pencil click on a link,
-  picking again, a page scrolled under a fixed header, the popover, hiding pins, a route change,
-  status colours, close and Alt+Shift+K, disconnect.
+- `edges.mjs`: keys while typing in the app, a bare C reaching the app's own shortcut, Alt+Shift+P
+  to start and stop pin mode, Escape at each stage, Cancel, a pencil click on a link, pin mode
+  ending after a pin is filed (the next click is the app's), a page scrolled under a fixed header,
+  the popover, hiding pins, a route change, status colours, close and Alt+Shift+K, disconnect.
+- `overlay.mjs`: dev mode on KRNL OS itself, which registers its own address as a site with a
+  default priority of High. A bare C opens New issue (the old overlay took it); Alt+Shift+P (or the
+  pencil, on a phone) starts pin mode; a click on New issue is pinned, not the app's; the Title
+  field previews the title the note would give; the pin is filed and pin mode ends. Then the API
+  read-back (title from the first sentence, the whole note in the description, priority, `pin`
+  label), an explicit title winning, Escape in the note ending pin mode, and the sites page showing
+  and editing the priority.
 - `phone.mjs`: the same by tapping at 390 wide, everything on screen, the project and name in the
-  toolbar, taps kept from the app while a swipe still scrolls, no sideways scroll on the KRNL OS
-  pages, a phone's page shot tall on the issue (at phone width and on a computer), the site form
+  toolbar, pin mode off after a pin, taps kept from the app while a swipe still scrolls, no
+  sideways scroll on the KRNL OS pages, a phone's page shot tall on the issue (at phone width and
+  on a computer), the site form
   editing in place, and the theme recorded from the page.
 
 - `test-panel.mjs`: the Test panel against the real `@krnl/devmode` (bundled from
@@ -36,8 +47,10 @@ node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/features/d
   and disconnecting. With `--phone` it taps, and checks the panel is on screen with no sideways scroll.
 
 Handles: the toolbar is `getByRole('toolbar', { name: 'KRNL OS dev mode' })`; the Connect button
-is inside `frameLocator('iframe[title="KRNL OS dev mode"]')`; the note is
-`getByRole('textbox', { name: 'What is wrong here?' })`; the Test panel is
+is inside `frameLocator('iframe[title="KRNL OS dev mode"]')`; the pencil is
+`getByRole('button', { name: 'Pin an element' })` and its state is `:host([data-pencil])` (the bar
+reads "Pin mode on"); the note is `getByRole('textbox', { name: 'What is wrong here?' })` and the
+optional title under it is `getByRole('textbox', { name: 'Title' })`; the Test panel is
 `getByRole('dialog', { name: 'Test as' })`, opened by the toolbar's `Test as` button, with buttons
 `Sign in as <identity>`, `Run <scenario>`, `Check access` and `Close`, the select
 `Identity for scenarios`, and the table `Access by identity and page`; the approval window is a popup
