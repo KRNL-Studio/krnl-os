@@ -1535,6 +1535,15 @@ export async function copyStoredFile(storageId: string, target: { workspaceId: s
   return recordUpload({ ...copied, workspaceId: target.workspaceId, owner: target.owner, size: source.size, sha256: source.sha256, contentType: source.contentType });
 }
 
+/** Up to `limit` stored files recorded against a workspace, by the `storage_by_workspace` index. For
+ *  deleting a workspace (convex/lib/purge.ts): a file no media row claims is in none of the tables the
+ *  purge walks. Each is then removed with `ctx.storage.delete`, so its bytes go through the blob ledger. */
+export async function storedFilesIn(workspaceId: string, limit: number): Promise<{ id: string; size: number }[]> {
+  const e = current();
+  const rows = (await dbOf(e).unsafe(`select id, doc->>'size' as size from ${D()} where tbl = '_storage' and doc->>'workspaceId' = $1 order by id limit $2::int`, [workspaceId, Math.max(0, Math.floor(limit))])) as unknown as { id: string; size: string | null }[];
+  return rows.map((r) => ({ id: r.id, size: Number(r.size ?? 0) }));
+}
+
 /** Commit upload bytes, storage metadata and its ACL association in one mutation. */
 export async function runStorageMutation(root: Root, handler: (ctx: any, tx: Tx) => Promise<any>): Promise<any> {
   return runInlineMutation(root, (ctx) => handler(ctx, dbOf(current())));

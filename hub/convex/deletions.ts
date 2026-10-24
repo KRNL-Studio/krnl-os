@@ -1,0 +1,47 @@
+import { v } from 'convex/values';
+import { internalMutation } from './_generated/server';
+import { purge, rootOf } from './lib/purge';
+
+/*
+ * Deleting for good, as the rest of the service will call it. Internal only: no client, agent or MCP
+ * tool reaches these yet. The walk and the map of what hangs off what are in lib/purge.ts.
+ */
+
+const progress = v.object({
+  deletionId: v.id('deletions'),
+  done: v.boolean(),
+  removed: v.object({ rows: v.number(), files: v.number(), bytes: v.number() }),
+});
+
+/** Start removing a root: a doc, database, board, channel, message, issue, project, workspace or account. */
+export const start = internalMutation({
+  args: {
+    root: v.union(
+      v.object({ kind: v.literal('doc'), id: v.id('docs') }),
+      v.object({ kind: v.literal('database'), id: v.id('databases') }),
+      v.object({ kind: v.literal('board'), id: v.id('boards') }),
+      v.object({ kind: v.literal('channel'), id: v.id('channels') }),
+      v.object({ kind: v.literal('message'), id: v.id('messages') }),
+      v.object({ kind: v.literal('issue'), id: v.id('issues') }),
+      v.object({ kind: v.literal('project'), id: v.id('projects') }),
+      v.object({ kind: v.literal('workspace'), id: v.id('workspaces') }),
+      v.object({ kind: v.literal('user'), id: v.id('users') }),
+    ),
+    // Who asked: absent when the service started it, as a scheduled deletion does.
+    by: v.optional(v.union(v.id('members'), v.id('users'))),
+  },
+  returns: progress,
+  handler: async (ctx, { root, by }) => await purge(ctx, root, { by }),
+});
+
+/** The next batch of a purge that `start` or an earlier `step` could not finish in one call. */
+export const step = internalMutation({
+  args: { deletionId: v.id('deletions') },
+  returns: progress,
+  handler: async (ctx, { deletionId }) => {
+    const log = await ctx.db.get('deletions', deletionId);
+    const root = log && !log.finishedAt ? rootOf(ctx, log) : null;
+    if (!log || !root) return { deletionId, done: true, removed: { rows: 0, files: 0, bytes: 0 } };
+    return await purge(ctx, root, { deletionId });
+  },
+});
