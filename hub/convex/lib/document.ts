@@ -189,6 +189,41 @@ export function withoutDerivedLinkProps(blocks: unknown[]): unknown[] {
   });
 }
 
+/** The text a block shows itself, without its children, for naming it in an error. */
+function ownText(value: unknown): string {
+  if (typeof value === 'string') return value;
+  if (Array.isArray(value)) return value.map(ownText).join('');
+  if (!object(value)) return '';
+  if (typeof value.text === 'string') return value.text;
+  if (value.content !== undefined) return ownText(value.content);
+  if (Array.isArray(value.rows)) return value.rows.map(ownText).join(' ');
+  if (Array.isArray(value.cells)) return value.cells.map(ownText).join(' | ');
+  return '';
+}
+
+/** Names a block that cannot be stored: its position, its type and the first 80 characters of its text. */
+function blockFailure(value: unknown, position: string) {
+  const block = value as { type: string; content?: unknown };
+  const text = ownText(block.content).replace(/\r?\n/g, ' ');
+  const start = text.length > 80 ? `${text.slice(0, 80)}...` : text;
+  return `Invalid document block content in block ${position} (${block.type})${start ? `: "${start}"` : ''}`;
+}
+
+/** Converts and checks one block and its children, and fails naming the first that cannot be stored.
+ *  A block is named by its position: its index from 1, after its parents' indexes (2.1 is the first
+ *  child of block 2). Only a refused document is checked this way, so valid writes pay for one check. */
+function locateBlock(value: unknown, position: string, s: Schema): void {
+  try {
+    blockToNode(value as never, s as never).check();
+  } catch (error) {
+    if (error instanceof Error && error.name === 'ConvexError') throw error;
+    // A child that cannot be stored names itself; otherwise the block does.
+    for (const [i, child] of ((value as { children?: unknown[] }).children ?? []).entries())
+      locateBlock(child, `${position}.${i + 1}`, s);
+    fail('bad_request', blockFailure(value, position));
+  }
+}
+
 export function blocksNode(blocks: unknown[]): Node {
   validateBlocks(blocks);
   const s = documentSchema();
@@ -205,6 +240,7 @@ export function blocksNode(blocks: unknown[]): Node {
     );
   } catch (error) {
     if (error instanceof Error && error.name === 'ConvexError') throw error;
+    values.forEach((value, i) => locateBlock(value, `${i + 1}`, s));
     fail('bad_request', 'Invalid document block content');
   }
 }
