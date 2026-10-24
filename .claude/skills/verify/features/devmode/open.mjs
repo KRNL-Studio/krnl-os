@@ -5,7 +5,8 @@
 //
 //   cases: a full load with #krnl; a hash-only move; a hash-only move after closing; the shortcut, and again to
 //   close; a redirect that drops the hash (after the overlay arrived, and before); the shortcut pressed on a
-//   page that is about to redirect; the shortcut while a page is still loading; closing forgets it for the tab;
+//   page that is about to redirect; the shortcut while a page is still loading; a page that takes dev mode's
+//   element out of the document; closing forgets it for the tab;
 //   a file that does not arrive, and one that does not match its hash, and asking again; a loader that sent
 //   nothing before it was asked.
 //
@@ -231,6 +232,25 @@ ${tag(false)}
       await t.keyboard.press(KEY);
       await t.waitForURL(`${APP}/p`);
       ok(await shown(t), 'what was asked for before the redirect was lost');
+    });
+
+    await tab('a page that takes dev mode out of the document', async (t, ok) => {
+      // A framework that rebuilds the document (a redirect in a single-page app, a hydration) takes dev mode's element
+      // with it. The old overlay stayed "open" with nothing on the page, and nothing could bring it back.
+      await t.goto(`${APP}/p#krnl`);
+      ok(await shown(t), 'dev mode did not show to start with');
+      await t.evaluate(() => document.querySelector('krnl-devmode').remove());
+      ok(!(await shown(t, 500)), 'removing its element did not remove it');
+      await t.keyboard.press(KEY);
+      ok(await shown(t), 'the shortcut did not bring it back');
+      await t.evaluate(() => document.querySelector('krnl-devmode').remove());
+      await t.evaluate(() => {
+        location.hash = '#elsewhere';
+      });
+      await t.evaluate(() => {
+        location.hash = '#krnl';
+      });
+      ok(await shown(t), 'the address changing to #krnl did not bring it back');
     });
 
     await tab('closing it forgets it for this tab', async (t, ok) => {
