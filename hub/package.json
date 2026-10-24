@@ -17,6 +17,7 @@
     "db:migrate": "tsx scripts/migrate-db.ts",
     "files:migrate-to-r2": "tsx scripts/files-migrate-to-r2.ts",
     "db:import": "tsx scripts/import-convex.ts",
+    "history:rescrub": "tsx scripts/rescrub-history.ts",
     "codegen": "node scripts/codegen.mjs",
     "test:databases:performance": "node scripts/database-benchmark.mjs",
     "test:databases:sheets-live": "tsx scripts/check-google-sheet.ts",
