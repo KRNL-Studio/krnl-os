@@ -310,8 +310,11 @@ function MessageTags({ m, className }: { m: Item['message']; className?: string 
       )}
       {m.kind === 'status' && <span className="rounded-full bg-muted px-2 py-px text-2xs font-medium text-muted-foreground">Status</span>}
       {m.needsReply && (
-        <span className={cn('inline-flex items-center gap-1 rounded-full px-2 py-px text-2xs font-medium', m.resolved ? 'bg-muted text-muted-foreground' : 'bg-amber-500/12 text-amber-800 dark:text-amber-300')}>
-          {m.resolved ? <CheckCircle2 className="size-3" aria-hidden /> : <CircleHelp className="size-3" aria-hidden />} {m.resolved ? 'Answered' : 'Needs a reply'}
+        <span
+          className={cn('inline-flex items-center gap-1 rounded-full px-2 py-px text-2xs font-medium', m.resolved || m.noOneAsked ? 'bg-muted text-muted-foreground' : 'bg-amber-500/12 text-amber-800 dark:text-amber-300')}
+          title={m.noOneAsked && !m.resolved ? 'It mentioned no one who could hear it. Edit it to mention someone with @.' : undefined}
+        >
+          {m.resolved ? <CheckCircle2 className="size-3" aria-hidden /> : <CircleHelp className="size-3" aria-hidden />} {m.resolved ? 'Answered' : m.noOneAsked ? 'No one asked' : 'Needs a reply'}
         </span>
       )}
     </div>
