@@ -5,6 +5,7 @@ import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import schema, { issueStatus } from './schema';
 import { access, assertCanAt, atLeast, currentMembers, fail, isAdmin, memberOf, requireMember } from './lib/access';
+import { directoryOf } from './lib/directory';
 import { visibleFolder } from './folders';
 import { mentionIds, plain } from './lib/mentions';
 import { notify } from './lib/notify';
@@ -264,8 +265,11 @@ export const assignable = query({
     const r = await readableProject(ctx, projectId);
     if (!r || !(await r.ac.open(folderId))) return [];
     const out: Id<'members'>[] = [];
+    // A guest is told only of whom the directory shows them (lib/directory.ts).
+    const sees = await directoryOf(ctx, r.me);
     for (const kind of ['human', 'agent'] as const) {
       const { rows } = await takeVisible(currentMembers(ctx, r.project.workspaceId, kind), ASSIGNABLE_READ, async (m) => {
+        if (sees && !(await sees(m))) return false;
         const theirs = access(ctx, m);
         return atLeast((await theirs.perms(projectId)).issues, 'view') && (await theirs.open(folderId));
       });

@@ -443,6 +443,77 @@ test('the judge fails a leak, a write into A, a miss and a silent success, and p
   expect(judge({ ...base, kind: 'mutation', path: 'users:ensure', changed: ['a row'] }, undefined)).toEqual(['changed a row']);
 });
 
+/** A word in the name of an agent a guest must never be told about, and in its device. */
+const HIDDEN = 'ZX9HIDDENBOT';
+
+// KOB-24: inside one workspace, a guest on one project is shown only the agents let into it. This calls every
+// public query as that guest, with the ids of the workspace's rows (and the hidden agent's own), and checks that
+// no answer names an agent that does not reach the guest's project, or its device. It finds the queries by
+// themselves, so a new one that lists agents is covered the day it exists.
+test('no public query tells a guest about an agent that only reaches another project', async () => {
+  const t = setup();
+  const { api } = await import('../convex/_generated/api');
+  const owner = await signIn(t, 'Olive');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Studio' });
+  const vale = await owner.mutation(api.projects.create, { workspaceId, name: 'Vale' });
+  const ops = await owner.mutation(api.projects.create, { workspaceId, name: 'Ops' });
+  const perms = { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'edit', agents: 'view' } as const;
+  const key = async (label: string) => (await owner.mutation(api.keys.create, { workspaceId, label })).id;
+  const hiddenKey = await key(`Device ${HIDDEN}`);
+  const shownKey = await key('Device shown');
+  const made = await t.run(async (ctx) => {
+    const createdBy = (await ctx.db.query('members').withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', workspaceId).eq('kind', 'human')).first())!._id;
+    const agent = async (name: string, keyId: Id<'apiKeys'>, grants: (Id<'projects'> | undefined)[]) => {
+      const id = await ctx.db.insert('members', { workspaceId, name, kind: 'agent', role: 'member', agent: { runtime: 'local', createdBy, keyId } });
+      for (const projectId of grants) await ctx.db.insert('grants', { workspaceId, memberId: id, projectId, perms });
+      return id;
+    };
+    return {
+      // What a device gets when it connects: access to the whole workspace, so to every project.
+      wide: await agent(`wide-${HIDDEN}`, hiddenKey, [undefined]),
+      elsewhere: await agent(`ops-${HIDDEN}`, hiddenKey, [ops]),
+      shown: await agent('vale-bot', shownKey, [vale]),
+    };
+  });
+  const code = await owner.mutation(api.rooms.createCode, { workspaceId, projectId: vale, perms });
+  const guest = await signIn(t, 'Guest');
+  await guest.mutation(api.rooms.enter, { code: code.display });
+
+  const pool: Pool = { workspaces: workspaceId, projects: vale, members: made.wide, apiKeys: hiddenKey };
+  const channel = (await guest.query(api.workspaces.get, { workspaceId }))!.channels[0];
+  pool.channels = channel._id;
+  pool.folders = await owner.mutation(api.folders.create, { projectId: vale, name: 'Briefs' });
+  pool.issues = (await owner.mutation(api.issues.create, { projectId: vale, title: 'Plan', assigneeId: made.shown })).id;
+  pool.docs = await owner.mutation(api.docs.create, { workspaceId, projectId: vale, title: 'Plan' });
+  pool.boards = await owner.mutation(api.boards.create, { workspaceId, projectId: vale, name: 'Plan' });
+
+  const hidden = [HIDDEN, made.wide, made.elsewhere, hiddenKey];
+  const functions = (await publicFunctions(appModules as Record<string, () => Promise<Record<string, unknown>>>)).filter((f) => f.kind === 'query');
+  expect(functions.length).toBeGreaterThan(50);
+  const leaks: string[] = [];
+  const answered: string[] = [];
+  for (const fn of functions) {
+    const args = { ...(sample(fn.args, pool) as Record<string, unknown>), ...ARGS[fn.path]?.args(pool) };
+    const handedIn = json(args);
+    const ref = fn.path.split(':').reduce((node: any, part) => node[part], anyApi) as never; // eslint-disable-line @typescript-eslint/no-explicit-any
+    let text: string;
+    try {
+      text = json(await guest.query(ref, args));
+      answered.push(fn.path);
+    } catch {
+      continue;
+    }
+    for (const word of hidden) if (text.includes(word) && !handedIn.includes(word)) leaks.push(`${fn.path} answered with ${word}`);
+  }
+  // The control: the sweep reached the queries that list agents, and the owner is told of the same agents.
+  for (const path of ['members:list', 'members:mentionable', 'members:ofProject', 'runLimits:availability', 'runLimits:devices', 'issues:assignable']) expect(answered, path).toContain(path);
+  expect(json(await owner.query(api.members.list, { workspaceId }))).toContain(HIDDEN);
+  expect(json(await owner.query(api.runLimits.devices, { workspaceId }))).toContain(HIDDEN);
+  // The guest is told of the agent let into Vale, and of nothing else.
+  expect(json(await guest.query(api.members.list, { workspaceId }))).toContain('vale-bot');
+  expect(leaks, `queries that tell a guest about agents outside their project:\n${leaks.join('\n')}\n`).toEqual([]);
+}, 120_000);
+
 test('every public function refuses or comes back empty for someone outside workspace A, and changes nothing of its', async () => {
   const { t, api, alice, pool } = await seed();
   const db = postgres(process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres', { max: 1, prepare: false, onnotice: () => {} });

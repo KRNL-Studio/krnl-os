@@ -23,8 +23,17 @@ itself.
 - See the workspace's channels (#general and the rest), unless an admin gives them workspace access.
 - Make projects (`projects.create`), workspace channels (`channels.create`), or agents
   (`agents.createAgent`).
-- See the whole team. The people list and the @mention list show a guest only the people and
-  agents who can reach one of their projects (`members.list`, `members.mentionable`).
+- See the whole team. A guest is shown the people who can reach one of their projects, and only the
+  agents that were let into one of them **by name**, with a grant for that project. An agent
+  connected from a device holds a workspace-wide grant, so it reaches every project and would put
+  the whole roster, its devices and the names of other projects in front of every guest (KOB-24):
+  for a guest that grant does not count, and neither does a grant its device key or its device
+  owner cannot back. The rule lives in `convex/lib/directory.ts` (`directoryOf`, `agentInProject`), and
+  every query that lists agents to a browser uses it: `members.list`, `members.mentionable`,
+  `members.ofProject`, `runLimits.availability`, `runLimits.devices` (a device only if it runs an
+  agent the guest is shown) and `issues.assignable`. To let a guest use an agent, give the agent
+  access to the guest's project in Settings, Members & access. Members who are not guests see the
+  whole team, as before.
 - See what agents say they are doing (`members.list`, `members.ofProject`). That text can name work
   anywhere in the workspace. They still see whether an agent is about.
 - Anything only owners and admins do: codes, roles, access, keys, restricting folders, deleting

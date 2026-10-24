@@ -218,3 +218,94 @@ test('11. a guest sees only the people in their projects', async () => {
   expect(names(await priya.who.query(api.members.list, { workspaceId: w.ws }))).toContain('Sam');
   expect(sam.id).toBeTruthy();
 });
+
+/** A guest on Vale, and five agents on five devices: one let into Vale only, one into Ops only, one into both,
+ *  one with the workspace-wide access a device gets when it connects (so it reaches every project), and one let
+ *  into Vale whose device key allows nothing, so it can do nothing there. */
+async function roster() {
+  const w = await world();
+  const ops = await w.owner.mutation(api.projects.create, { workspaceId: w.ws, name: 'Ops' });
+  const names = ['vale-bot', 'ops-bot', 'both-bot', 'anywhere-bot', 'capped-bot'] as const;
+  const bots = {} as Record<(typeof names)[number], Awaited<ReturnType<typeof agent>>>;
+  for (const name of names) {
+    bots[name] = await agent(w, w.owner, name);
+    // Only anywhere-bot keeps the workspace-wide grant its device gave it.
+    if (name !== 'anywhere-bot') await w.owner.mutation(api.members.setAccess, { memberId: bots[name].id, projectId: undefined, perms: null });
+  }
+  const grant = (name: (typeof names)[number], projectId: Id<'projects'>) => w.owner.mutation(api.members.setAccess, { memberId: bots[name].id, projectId, perms: ALL });
+  await grant('vale-bot', w.vale);
+  await grant('ops-bot', ops);
+  await grant('both-bot', w.vale);
+  await grant('both-bot', ops);
+  await grant('capped-bot', w.vale);
+  await w.t.run(async (ctx: any) => {
+    const capped = await ctx.db.get('members', bots['capped-bot'].id);
+    await ctx.db.patch('apiKeys', capped.agent.keyId, { perms: { chat: 'none', issues: 'none', docs: 'none', boards: 'none', agents: 'none' } });
+  });
+  const guest = await join(w, 'Client', { projectId: w.vale, perms: ALL });
+  const priya = await join(w, 'Priya');
+  const idOf = (name: (typeof names)[number]) => bots[name].id;
+  return { ...w, ops, bots, guest, priya, idOf };
+}
+
+const agentNames = (rows: { member: { name: string; kind: string } }[]) => rows.filter((r) => r.member.kind === 'agent').map((r) => r.member.name).sort();
+
+test('12. a guest sees only the agents let into their project, in the directory, the picker and the project panel', async () => {
+  const r = await roster();
+  const list = (who: typeof r.guest) => who.who.query(api.members.list, { workspaceId: r.ws });
+  const picker = (who: typeof r.guest) => who.who.query(api.members.mentionable, { workspaceId: r.ws });
+  const panel = (who: typeof r.guest, projectId: Id<'projects'>) => who.who.query(api.members.ofProject, { projectId });
+  const guestAgents = ['both-bot', 'vale-bot'];
+
+  expect(agentNames(await list(r.guest))).toEqual(guestAgents);
+  expect((await picker(r.guest)).filter((m) => m.kind === 'agent').map((m) => m.name).sort()).toEqual(guestAgents);
+  expect((await panel(r.guest, r.vale)).filter((p) => p.kind === 'agent').map((p) => p.name).sort()).toEqual(guestAgents);
+  expect(await panel(r.guest, r.ops)).toEqual([]);
+
+  // People are as before: the guest, and the people who reach Vale.
+  expect((await list(r.guest)).filter((m) => m.member.kind === 'human').map((m) => m.member.name).sort()).toEqual(['Client', 'Priya', 'Rohit']);
+
+  // Everyone who is not a guest sees what they saw before, workspace-wide agents and all.
+  const all = ['anywhere-bot', 'both-bot', 'capped-bot', 'ops-bot', 'vale-bot'];
+  for (const who of [r.priya, { who: r.owner }]) {
+    expect(agentNames(await list(who as typeof r.guest))).toEqual(all);
+    expect((await picker(who as typeof r.guest)).filter((m) => m.kind === 'agent').map((m) => m.name).sort()).toEqual(all);
+  }
+  expect((await panel({ who: r.owner } as typeof r.guest, r.vale)).filter((p) => p.kind === 'agent').map((p) => p.name).sort()).toEqual(['anywhere-bot', 'both-bot', 'vale-bot']);
+});
+
+test('13. a guest gets no hidden agent from the run, device and assignee queries either', async () => {
+  const r = await roster();
+  const hidden = ['ops-bot', 'anywhere-bot', 'capped-bot'] as const;
+  const shown = ['vale-bot', 'both-bot'] as const;
+
+  const availability = await r.guest.who.query(api.runLimits.availability, { workspaceId: r.ws });
+  expect(availability.map((a) => a.agentId).sort()).toEqual(shown.map(r.idOf).sort());
+
+  const devices = await r.guest.who.query(api.runLimits.devices, { workspaceId: r.ws });
+  expect(devices.map((d) => d.label).sort()).toEqual(shown.map((n) => `${n} device`).sort());
+
+  const assignable = await r.guest.who.query(api.issues.assignable, { projectId: r.vale });
+  for (const n of shown) expect(assignable).toContain(r.idOf(n));
+  for (const n of hidden) expect(assignable).not.toContain(r.idOf(n));
+
+  // Nothing an answer says names a hidden agent, its device or its id.
+  const answers = JSON.stringify([
+    await r.guest.who.query(api.members.list, { workspaceId: r.ws }),
+    await r.guest.who.query(api.members.mentionable, { workspaceId: r.ws }),
+    await r.guest.who.query(api.members.ofProject, { projectId: r.vale }),
+    availability,
+    devices,
+    assignable,
+    await r.guest.who.query(api.runs.list, { workspaceId: r.ws }),
+    await r.guest.who.query(api.keys.list, { workspaceId: r.ws }),
+  ]);
+  for (const n of hidden) {
+    expect(answers).not.toContain(n);
+    expect(answers).not.toContain(r.idOf(n));
+  }
+
+  // Members still get the whole roster of devices and agents.
+  expect((await r.priya.who.query(api.runLimits.availability, { workspaceId: r.ws })).map((a) => a.agentId)).toEqual(expect.arrayContaining(hidden.map(r.idOf)));
+  expect((await r.priya.who.query(api.runLimits.devices, { workspaceId: r.ws })).map((d) => d.label)).toEqual(expect.arrayContaining(hidden.map((n) => `${n} device`)));
+});
