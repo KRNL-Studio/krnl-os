@@ -3,6 +3,10 @@
     "0.2.0": {
       "integrity": "sha384-lMl+z1ZS1JZRe4Xw0lcXnOCJYsNmHcnYiktMsZno+N6oLPC8sCAPWztkykNtvTNY",
       "builtFrom": "23ba1b84fe440334dcee51d7755caaf4797c6949"
+    },
+    "0.2.1": {
+      "integrity": "sha384-kFH/kYjQqNPFrvPW04nezsDNDObih/EaPjQ7J7vmwnroBrVO7IjhlKqUASHifycf",
+      "builtFrom": "579e84a9e66c0f2c42af2768f41fe2d577da914a"
     }
   }
 }

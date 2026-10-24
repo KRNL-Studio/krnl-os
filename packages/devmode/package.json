@@ -1,6 +1,6 @@
 {
   "name": "@krnl/devmode",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "description": "KRNL OS dev mode for your app: test identities, scenarios and an access check, open only to your team.",
   "type": "module",
