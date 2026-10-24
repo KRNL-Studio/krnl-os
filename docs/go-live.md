@@ -54,6 +54,26 @@ Production and Preview: `ATLAS_DATABASE_URL`, `ATLAS_TOPIC_SECRET`, `CRON_SECRET
 not configured). A cron calls `/api/jobs` every five minutes to run any
 scheduled function that is due.
 
+### Limits on open sign-up (all optional)
+
+Anyone can sign up, so each of these caps what that costs. Set them in Production (and Preview)
+only to change the defaults; a value that is not a whole number is ignored.
+
+| Variable | Default | What it does |
+|---|---|---|
+| `ATLAS_WORKSPACE_CAP` | `3` | Workspaces one account may create. An account already over it keeps its workspaces; only creating another is refused, with a message that names team@krnl.studio. `0` closes workspace creation. Joining workspaces is never limited. |
+| `ATLAS_STORAGE_CEILING_BYTES` | `53687091200` (50 GiB) | Bytes all workspaces together may store. Past it every upload and file copy is refused (507) with "KRNL OS storage is full right now ... Email team@krnl.studio". Each workspace also keeps its own 5 GB limit. The total is read at most every 30 seconds per server instance, never per upload, so the ceiling can be passed by a few uploads, not more. |
+
+Sign-in is limited in code, with no variable (`convex/signInLimits.ts`), because WorkOS alone allows
+about a hundred guesses at each six-digit code. Sending a code: three in ten minutes and ten a day to
+one address, twenty an hour from one network address. Trying a code: five tries per address in a
+quarter of an hour, counted before WorkOS is asked (the sixth is refused even if it is right, until a new code is sent, which starts
+with five tries again), and thirty from one network address. A refusal is a 429 with `Retry-After` and
+"Try again in N minutes". The count is the same for an address with an account and one without, and
+a refused request is not charged to anyone, so one client cannot lock an address's owner out. Shared
+networks (an office, a school) share the network allowance.
+A new index, `workspaces.by_createdBy`, backs the workspace cap: `npm run deploy` creates it.
+
 ## Live updates (Realtime)
 
 Changes are announced on private channels named `atlas-<home>-<hmac>` (`server/engine/runtime.ts`
@@ -93,7 +113,8 @@ What changes once they are set:
 - Downloads still pass through KRNL OS, which checks the signed-in user's access before streaming the
   object (with `Range` support). The bucket is not public and no presigned links are issued.
 - Upload links are single-use and bound to their target, owner and workspace. Each workspace has a
-  5 GB limit; an upload past it is refused with 413.
+  5 GB limit; an upload past it is refused with 413. All workspaces together are held to
+  `ATLAS_STORAGE_CEILING_BYTES` (50 GiB by default; see "Limits on open sign-up").
 - The sweep runs in the existing five-minute `/api/jobs` cron (`CRON_SECRET`). It removes uploads
   not attached within 24 hours, and the bytes of files whose metadata was deleted.
 

@@ -1,7 +1,9 @@
 // Our own sign-in (server/session.ts) against a fake WorkOS: what it sends, the cookies it sets, and
 // what it refuses.
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
-import { handleSession, safeReturn } from '../server/session';
+import { internal } from '../convex/_generated/api';
+import { emailKey, handleSession, safeReturn, waitText, type SignInGate } from '../server/session';
+import { setup } from './setup';
 
 const ORIGIN = 'https://os.krnl.studio';
 const user = {
@@ -13,8 +15,12 @@ const user = {
 };
 let calls: { path: string; body: Record<string, unknown>; auth: string | null }[] = [];
 let reply: (path: string, body: Record<string, unknown>) => Response;
+const open: SignInGate = async () => ({ ok: true });
+/** What counts a code request or attempt: open unless a test closes it. */
+let gate: SignInGate = open;
 
 beforeEach(() => {
+  gate = open;
   vi.stubEnv('WORKOS_API_KEY', 'sk_test_key');
   vi.stubEnv('WORKOS_CLIENT_ID', 'client_main,client_old');
   vi.stubEnv('ATLAS_PUBLIC_URL', ORIGIN);
@@ -31,6 +37,7 @@ beforeEach(() => {
   });
 });
 afterEach(() => {
+  vi.useRealTimers();
   vi.unstubAllEnvs();
   vi.restoreAllMocks();
 });
@@ -42,9 +49,10 @@ const post = (route: string, body: unknown, headers: Record<string, string> = {}
       headers: { 'origin': ORIGIN, 'content-type': 'application/json', ...headers },
       body: JSON.stringify(body),
     }),
+    gate,
   ) as Promise<Response>;
 const get = (path: string, headers: Record<string, string> = {}) =>
-  handleSession(new Request(`${ORIGIN}${path}`, { headers })) as Promise<Response>;
+  handleSession(new Request(`${ORIGIN}${path}`, { headers }), gate) as Promise<Response>;
 const cookies = (res: Response) => res.headers.getSetCookie();
 
 test('an email code is sent through WorkOS with the API key', async () => {
@@ -93,6 +101,7 @@ test('writes from another site, or not as JSON, are refused before WorkOS hears 
       headers: { 'content-type': 'application/json' },
       body: '{}',
     }),
+    gate,
   );
   expect(noOrigin!.status).toBe(403);
   expect(calls).toEqual([]);
@@ -165,7 +174,7 @@ test('the return address stays on this site', () => {
 test('without an API key sign-in says it is not set up, and other paths are left alone', async () => {
   vi.stubEnv('WORKOS_API_KEY', '');
   expect((await post('email', { email: 'asha@example.com' })).status).toBe(503);
-  expect(await handleSession(new Request(`${ORIGIN}/api/rpc`, { method: 'POST' }))).toBeNull();
+  expect(await handleSession(new Request(`${ORIGIN}/api/rpc`, { method: 'POST' }), gate)).toBeNull();
 });
 
 test('signing out revokes the WorkOS session and clears the cookie', async () => {
@@ -175,4 +184,203 @@ test('signing out revokes the WorkOS session and clears the cookie', async () =>
     { path: '/user_management/sessions/revoke', body: { session_id: 'session_9' }, auth: 'Bearer sk_test_key' },
   ]);
   expect(cookies(res)[0]).toMatch(/^krnl_session=; .*Max-Age=0/);
+});
+
+/* KOB-28: open sign-up. Every code sent costs an email and a WorkOS call, and every code tried is a guess,
+   so both are counted (convex/signInLimits.ts) before WorkOS is asked anything. */
+
+test('a refused code request or attempt answers 429 with when to try again, and WorkOS hears nothing', async () => {
+  gate = async () => ({ ok: false, retryAfter: 12 * 60_000, scope: 'address' });
+  const sent = await post('email', { email: 'asha@example.com' });
+  expect(sent.status).toBe(429);
+  expect(sent.headers.get('retry-after')).toBe('720');
+  expect(await sent.json()).toEqual({ error: 'Too many codes have been requested for this address. Try again in 12 minutes.' });
+
+  const tried = await post('verify', { email: 'asha@example.com', code: '123456' });
+  expect(tried.status).toBe(429);
+  expect(await tried.json()).toEqual({ error: 'Too many wrong codes. Send a new code, or try again in 12 minutes.' });
+  expect(cookies(tried)).toEqual([]);
+
+  gate = async () => ({ ok: false, retryAfter: 90_000, scope: 'client' });
+  expect(await (await post('email', { email: 'asha@example.com' })).json()).toEqual({ error: 'Too many codes have been requested from this network. Try again in 2 minutes.' });
+  expect(await (await post('verify', { email: 'asha@example.com', code: '123456' })).json()).toEqual({ error: 'Too many attempts from this network. Try again in 2 minutes.' });
+  expect(calls).toEqual([]);
+});
+
+test('only well-formed requests are counted, and each is counted once, for the address as written in lower case', async () => {
+  const counted: [string, string][] = [];
+  gate = async (action, hash) => (counted.push([action, hash]), { ok: true });
+  await post('email', { email: 'not an email' });
+  await post('verify', { email: 'asha@example.com', code: '12' });
+  expect(counted).toEqual([]);
+  await post('email', { email: ' Asha@Example.com ' });
+  await post('verify', { email: 'ASHA@example.com', code: '123456' });
+  expect(counted).toEqual([
+    ['send', emailKey('asha@example.com')],
+    ['verify', emailKey('asha@example.com')],
+  ]);
+  // The limits see a hash, and a tag after + does not make a new address.
+  expect(counted[0][1]).not.toContain('asha');
+  expect(emailKey('asha+one@example.com')).toBe(emailKey('asha@example.com'));
+  expect(emailKey('asha+two@example.com')).toBe(emailKey('asha@example.com'));
+  expect(emailKey('other@example.com')).not.toBe(emailKey('asha@example.com'));
+});
+
+test('a limit that cannot be counted keeps sign-in closed rather than open', async () => {
+  gate = async () => {
+    throw new Error('database down');
+  };
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  const res = await post('email', { email: 'asha@example.com' });
+  expect(res.status).toBe(502);
+  expect(calls).toEqual([]);
+});
+
+test('waits are said in whole seconds, minutes or hours, rounded up', () => {
+  expect(waitText(400)).toBe('1 second');
+  expect(waitText(45_000)).toBe('45 seconds');
+  expect(waitText(61_000)).toBe('2 minutes');
+  expect(waitText(12 * 60_000)).toBe('12 minutes');
+  expect(waitText(59 * 60_000 + 1)).toBe('1 hour');
+  expect(waitText(61 * 60_000)).toBe('2 hours');
+});
+
+/** The real limits on the real engine, behind the real sign-in routes. */
+function limits() {
+  const t = setup();
+  const as = (ip: string): SignInGate => (action, emailHash) => t.withClient(ip).mutation(internal.signInLimits.take, { action, emailHash }) as ReturnType<SignInGate>;
+  return { as };
+}
+const MINUTE = 60_000;
+const send = (to: string) => post('email', { email: to });
+const verify = (to: string, code = '123456') => post('verify', { email: to, code });
+const wrongCode = (path: string) =>
+  path === '/user_management/authenticate'
+    ? Response.json({ code: 'invalid_one_time_code', message: 'Invalid code' }, { status: 400 })
+    : Response.json({});
+/** Time passes for the limits (and nothing else: timers keep running). */
+const later = (ms: number) => vi.setSystemTime(Date.now() + ms);
+/** How many tries get through before one is refused, and what the refusal said. */
+async function until(go: () => Promise<Response>, max = 60) {
+  for (let n = 0; n < max; n++) {
+    const res = await go();
+    if (res.status === 429) return { allowed: n, status: 429, body: await res.json(), retryAfter: res.headers.get('retry-after') };
+  }
+  throw new Error('never refused');
+}
+
+test('three codes in ten minutes and ten a day go to one address, however the client varies the spelling', async () => {
+  const { as } = limits();
+  vi.useFakeTimers({ toFake: ['Date'] });
+  gate = as('203.0.113.1');
+  for (let i = 0; i < 3; i++) expect((await send(`asha+${i}@example.com`)).status).toBe(200);
+  const fourth = await send('asha@example.com');
+  expect(fourth.status).toBe(429);
+  expect(Number(fourth.headers.get('retry-after'))).toBeGreaterThan(100);
+  expect(Number(fourth.headers.get('retry-after'))).toBeLessThanOrEqual(200);
+  expect(((await fourth.json()) as { error: string }).error).toMatch(/^Too many codes have been requested for this address\. Try again in \d+ minutes\.$/);
+  // Another address is not held up, and WorkOS was only asked three times for this one.
+  expect((await send('priya@example.com')).status).toBe(200);
+  expect(calls.filter((c) => c.path === '/user_management/magic_auth' && c.body.email !== 'priya@example.com')).toHaveLength(3);
+
+  // Waiting ten minutes gives three more, to nine in all; the tenth is the last of the day.
+  for (let round = 0; round < 3; round++) {
+    later(11 * MINUTE);
+    const sent = [];
+    for (let i = 0; i < 3 && sent.length < (round === 2 ? 1 : 3); i++) sent.push((await send('asha@example.com')).status);
+    expect(sent).toEqual(round === 2 ? [200] : [200, 200, 200]);
+  }
+  later(11 * MINUTE);
+  const tenth = await send('asha@example.com');
+  expect(tenth.status).toBe(429);
+  expect(((await tenth.json()) as { error: string }).error).toMatch(/Try again in \d+ hours?\.$/);
+  expect(Number(tenth.headers.get('retry-after'))).toBeGreaterThan(3600);
+});
+
+test('twenty codes an hour go from one client, and another client is not held up', async () => {
+  const { as } = limits();
+  gate = as('203.0.113.2');
+  for (let i = 0; i < 20; i++) expect((await send(`person${i}@example.com`)).status).toBe(200);
+  const refused = await send('person20@example.com');
+  expect(refused.status).toBe(429);
+  expect(((await refused.json()) as { error: string }).error).toMatch(/^Too many codes have been requested from this network\./);
+  gate = as('203.0.113.3');
+  expect((await send('person20@example.com')).status).toBe(200);
+});
+
+test('a code gets five tries, then stops working even if the next is right, until a new code is sent', async () => {
+  const { as } = limits();
+  reply = wrongCode;
+  gate = as('203.0.113.4');
+  expect((await send('asha@example.com')).status).toBe(200);
+  for (let i = 0; i < 5; i++) expect((await verify('asha@example.com')).status).toBe(400);
+  // The sixth is not even asked of WorkOS, whatever it is.
+  const asked = calls.length;
+  const sixth = await verify('asha@example.com', '654321');
+  expect(sixth.status).toBe(429);
+  expect(((await sixth.json()) as { error: string }).error).toMatch(/^Too many wrong codes\. Send a new code, or try again in \d+ minutes\.$/);
+  expect(calls).toHaveLength(asked);
+  // Not even a quarter of an hour of the code's ten minutes brings a try back.
+  vi.useFakeTimers({ toFake: ['Date'] });
+  later(10 * MINUTE);
+  expect((await verify('asha@example.com')).status).toBe(429);
+  // A new code starts with five tries of its own, and the right one signs in.
+  expect((await send('asha@example.com')).status).toBe(200);
+  reply = (path) => (path === '/user_management/authenticate' ? Response.json({ user, access_token: 'a', refresh_token: 'r' }) : Response.json({}));
+  expect((await verify('asha@example.com')).status).toBe(200);
+});
+
+test('thirty attempts in a quarter of an hour from one client, whichever addresses they try', async () => {
+  const { as } = limits();
+  reply = wrongCode;
+  gate = as('203.0.113.5');
+  for (let i = 0; i < 30; i++) expect((await verify(`person${i}@example.com`)).status).toBe(400);
+  const refused = await verify('person30@example.com');
+  expect(refused.status).toBe(429);
+  expect(((await refused.json()) as { error: string }).error).toMatch(/^Too many attempts from this network\. Try again in \d+ (seconds?|minutes?)\.$/);
+  // Another client is not held up, and sending is counted apart from trying.
+  gate = as('203.0.113.6');
+  expect((await verify('person30@example.com')).status).toBe(400);
+  gate = as('203.0.113.5');
+  expect((await send('person30@example.com')).status).toBe(200);
+});
+
+test('a refusal costs the person nothing, so a refused client cannot lock out whoever owns an address', async () => {
+  const { as } = limits();
+  gate = as('203.0.113.7');
+  for (let i = 0; i < 20; i++) await send(`filler${i}@example.com`);
+  // The client is out. Every try at Priya's address is refused, and none of them is charged to her.
+  for (let i = 0; i < 10; i++) expect((await send('priya@example.com')).status).toBe(429);
+  gate = as('203.0.113.8');
+  for (let i = 0; i < 3; i++) expect((await send('priya@example.com')).status).toBe(200);
+  expect((await send('priya@example.com')).status).toBe(429);
+  // And an address that is out does not use up the allowance of the client that asked.
+  gate = as('203.0.113.9');
+  for (let i = 0; i < 10; i++) expect((await send('priya@example.com')).status).toBe(429);
+  for (let i = 0; i < 20; i++) expect((await send(`other${i}@example.com`)).status).toBe(200);
+});
+
+test('a refusal says the same thing whether or not the address has an account', async () => {
+  const { as } = limits();
+  // WorkOS would answer differently for a known and an unknown address; the count comes first and does not look.
+  const known = 'asha@example.com';
+  const unknown = 'nobody-here@example.com';
+  reply = (_path, body) =>
+    body.email === known
+      ? Response.json({ code: 'invalid_one_time_code', message: 'Invalid code' }, { status: 400 })
+      : Response.json({ code: 'user_not_found', message: 'No such user' }, { status: 404 });
+  gate = as('203.0.113.10');
+  const a = await until(() => verify(known));
+  gate = as('203.0.113.11');
+  const b = await until(() => verify(unknown));
+  expect(b).toEqual(a);
+  expect(a.allowed).toBe(5);
+
+  reply = () => Response.json({});
+  gate = as('203.0.113.12');
+  const c = await until(() => send(known));
+  gate = as('203.0.113.13');
+  const d = await until(() => send(unknown));
+  expect(d).toEqual(c);
+  expect(c.allowed).toBe(3);
 });

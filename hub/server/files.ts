@@ -6,7 +6,7 @@ import type { Id } from '../convex/_generated/dataModel';
 import { attachmentName, attachFile, uploadTarget } from '../convex/filesAccess';
 import { MEDIA_TABLES } from '../convex/lib/media';
 import { newRoot, recordUpload, runQuery, runStorageMutation, type Storage, type StorageContext, type Tx, type UploadGrant } from './engine/runtime';
-import { base64OfHex, createBlobs, hexOfBase64, noteBlob, reserveQuota, storedFileOf, type Blobs, type Db, type Source, type StoredFile } from './blobs';
+import { base64OfHex, createBlobs, hexOfBase64, noteBlob, reserveStorage, storedFileOf, type Blobs, type Db, type Source, type StoredFile } from './blobs';
 
 const SMALL_MAX_BYTES = 4 * 1024 * 1024;
 export const ATTACHMENT_CHUNK_BYTES = 1024 * 1024;
@@ -44,7 +44,7 @@ function callerRoot(context: StorageContext) {
 
 /** Errors the file routes answer with a status: `FileError` here, `ConvexError` codes from the engine and blobs. */
 class FileError extends Error { constructor(message: string, readonly status: number) { super(message); } }
-const CODE_STATUS: Record<string, number> = { not_found: 404, bad_request: 400, quota_exceeded: 413, unavailable: 503 };
+const CODE_STATUS: Record<string, number> = { not_found: 404, bad_request: 400, quota_exceeded: 413, storage_full: 507, unavailable: 503 };
 
 /** What an upload capability's signature covers. A grant covers its nonce, target, owner and workspace too. */
 function uploadPayload(exp: string, nonce: string, grant: UploadGrant): string {
@@ -71,7 +71,7 @@ export function fileStorage(sql: Db, schema: string, secret: string, blobs: Blob
       await dropBytes(db, schema, file);
     },
     async copy(db, file, workspaceId) {
-      await reserveQuota(db, schema, workspaceId, file.size, blobs.quotaBytes);
+      await reserveStorage(db, schema, blobs, workspaceId, file.size);
       const target = blobs.driver(blobs.write);
       const fileId = randomUUID(); const key = target.key(fileId, workspaceId);
       const info = { size: file.size, sha256: hexOfBase64(file.sha256), contentType: file.contentType ?? 'application/octet-stream' };
@@ -111,7 +111,7 @@ async function boundedBody(req: Request, limit: number): Promise<Buffer> {
  * noteBlob), so a rollback leaves nothing the sweep cannot find.
  */
 async function storeNew(tx: Tx, sql: Db, schema: string, blobs: Blobs, f: { workspaceId: string; owner: string; size: number; sha256: string; contentType: string; uploadId?: string; grant?: UploadGrant }, source: Source): Promise<string> {
-  await reserveQuota(tx, schema, f.workspaceId, f.size, blobs.quotaBytes, f.uploadId);
+  await reserveStorage(tx, schema, blobs, f.workspaceId, f.size, f.uploadId);
   const driver = blobs.driver(blobs.write);
   const fileId = randomUUID(); const key = driver.key(fileId, f.workspaceId);
   if (driver.store === 'r2') await noteBlob(sql, schema, 'upload', key, fileId, f.workspaceId);
@@ -303,7 +303,7 @@ export async function handleAttachment(req: Request, deps: AttachmentDeps): Prom
         const count = await tx.unsafe(`select count(*)::int as count from ${schema}.file_uploads where owner_hash=$1 and storage_id is null and expires_at > now()`, [ownerHash]) as unknown as { count: number }[];
         if (count[0].count >= 8) throw new FileError('Too many unfinished uploads', 429);
         // Reserve the workspace quota now, so a session that cannot fit is refused before any bytes are sent.
-        await reserveQuota(tx, schema, target.workspaceId, Number(a.size), blobs.quotaBytes);
+        await reserveStorage(tx, schema, blobs, target.workspaceId, Number(a.size));
         await tx.unsafe(`insert into ${schema}.file_uploads(id,key_hash,owner_hash,doc_id,member_id,workspace_id,name,content_type,size,sha256,expires_at) values($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`, [id, digest(key), ownerHash, a.docId as string, target.memberId, target.workspaceId, name, type, a.size as number, hash, new Date(Date.now() + UPLOAD_TTL_MS)]);
       });
       return json({ uploadId: id, uploadKey: key, chunkBytes: ATTACHMENT_CHUNK_BYTES });

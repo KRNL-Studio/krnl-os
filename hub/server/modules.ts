@@ -51,6 +51,7 @@ export const appModules: Record<string, Loader> = {
   runLimits: () => import('../convex/runLimits'),
   runs: () => import('../convex/runs'),
   search: () => import('../convex/search'),
+  signInLimits: () => import('../convex/signInLimits'),
   users: () => import('../convex/users'),
   whatChanged: () => import('../convex/whatChanged'),
   workQueue: () => import('../convex/workQueue'),
