@@ -403,6 +403,9 @@ test('public form revokes with publisher access and never leaks hidden defaults 
   });
   const page = await t.fetch(`/api/forms/${token}`);
   expect(page.headers.get('content-security-policy')).toContain("default-src 'none'");
+  expect(page.headers.get('x-content-type-options')).toBe('nosniff');
+  expect(page.headers.get('permissions-policy')).toContain('camera=()');
+  expect(page.headers.get('strict-transport-security')).toContain('includeSubDomains');
   const html = await page.text();
   expect(html).toContain('&lt;script&gt; text');
   expect(html).not.toContain('<script>');

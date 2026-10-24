@@ -43,10 +43,26 @@
       "headers": [{ "key": "Cache-Control", "value": "public, max-age=300" }]
     },
     {
-      "source": "/((?!api/devmode/frame).*)",
+      "source": "/((?!api/devmode/frame|api/forms/).*)",
       "headers": [
-        { "key": "Content-Security-Policy", "value": "frame-ancestors 'self'" },
-        { "key": "X-Frame-Options", "value": "SAMEORIGIN" }
+        { "key": "Content-Security-Policy", "value": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' https://*.supabase.co wss://*.supabase.co; media-src 'self' blob: data:; frame-src 'self'; worker-src 'self' blob:; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'" },
+        { "key": "X-Frame-Options", "value": "SAMEORIGIN" },
+        { "key": "Referrer-Policy", "value": "strict-origin-when-cross-origin" },
+        { "key": "X-Content-Type-Options", "value": "nosniff" },
+        { "key": "Permissions-Policy", "value": "accelerometer=(), camera=(), display-capture=(), geolocation=(), gyroscope=(), hid=(), magnetometer=(), microphone=(), midi=(), payment=(), serial=(), usb=()" },
+        { "key": "Strict-Transport-Security", "value": "max-age=31536000; includeSubDomains" }
+      ]
+    },
+    {
+      "source": "/((?!api/)[^.]*)",
+      "headers": [
+        { "key": "Access-Control-Allow-Origin", "value": "https://os.krnl.studio" }
+      ]
+    },
+    {
+      "source": "/(agent/join|canvas/index|index)\\.html",
+      "headers": [
+        { "key": "Access-Control-Allow-Origin", "value": "https://os.krnl.studio" }
       ]
     }
   ]

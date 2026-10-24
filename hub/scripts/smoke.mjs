@@ -53,6 +53,25 @@ async function checkKit() {
   }
 }
 
+/** The security headers a deployed site sends (vercel.json, from shared/securityHeaders.ts). */
+async function checkHeaders() {
+  const header = async (pathname, name) => (await fetch(site + pathname, { redirect: 'manual' })).headers.get(name);
+  const policy = (await header('/', 'content-security-policy')) ?? '';
+  check(/(^|; )script-src 'self'(;|$)/.test(policy) && !/unsafe-(inline|eval)/.test(policy.replace(/style-src [^;]*/, '')), "/ has a Content-Security-Policy with script-src 'self' and no inline or eval scripts");
+  check(policy.includes('wss://*.supabase.co') && policy.includes("frame-ancestors 'self'"), '/ lets the app reach Supabase Realtime and be framed by itself only');
+  check((await header('/', 'strict-transport-security')) === 'max-age=31536000; includeSubDomains', '/ has Strict-Transport-Security with includeSubDomains and no preload');
+  check((await header('/', 'x-content-type-options')) === 'nosniff', '/ has X-Content-Type-Options: nosniff');
+  check((await header('/', 'referrer-policy')) === 'strict-origin-when-cross-origin', '/ has Referrer-Policy: strict-origin-when-cross-origin');
+  check(/camera=\(\)/.test((await header('/', 'permissions-policy')) ?? ''), '/ has a restrictive Permissions-Policy');
+  for (const page of ['/', '/w/smoke-check/inbox', '/agent/join.html', '/canvas/index.html']) {
+    const origin = await header(page, 'access-control-allow-origin');
+    check(origin !== '*', `${page} is not readable by any site (access-control-allow-origin is ${origin ?? 'absent'})`);
+  }
+  // Their functions send a narrower policy of their own; a second one would be enforced as well.
+  const frame = await header('/api/devmode/frame?site=smoke-check', 'content-security-policy');
+  check(frame === "default-src 'none'; frame-ancestors 'none'", `/api/devmode/frame sends only its own policy (${frame})`);
+}
+
 async function checkSite() {
   const home = await get('/');
   check(home.status === 200 && home.body.includes('<div id="root">'), '/ serves the app shell');
@@ -62,6 +81,8 @@ async function checkSite() {
 
   const scripts = [...home.body.matchAll(/<script[^>]+src="([^"]+\.js)"/g)].map((m) => m[1]);
   check(scripts.length > 0, 'the app shell links its bundle');
+  // The site's Content-Security-Policy allows scripts from itself only (shared/securityHeaders.ts).
+  check(!/<script(?![^>]*\ssrc=)[^>]*>/i.test(home.body), 'the app shell has no inline script');
   let bundle = '';
   for (const src of scripts) {
     const js = await get(src.startsWith('http') ? new URL(src).pathname : src);
@@ -93,6 +114,7 @@ async function checkSite() {
     check(r.status === 200 && !r.body.includes('<div id="root">'), `/agent/${file} is served as a file`);
   }
   if (!preview) {
+    await checkHeaders();
     // A deployed site: the API is served next to it.
     const health = await get('/api/health');
     check(health.status === 200 && health.body.includes('"ok":true'), '/api/health answers');

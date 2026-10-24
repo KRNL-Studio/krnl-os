@@ -169,14 +169,35 @@ To rotate a provider secret: add a new one at Google or GitHub, store it with
 `vault add Atlas GOOGLE_OAUTH_CLIENT_SECRET` (or `GITHUB_...`), paste it into WorkOS →
 Production → Authentication → Providers, then delete the old one at the provider.
 
+## Security headers
+
+Every page and response carries a Content-Security-Policy (scripts from this site only, no inline
+script), `Strict-Transport-Security` (a year, `includeSubDomains`, no preload), `Referrer-Policy:
+strict-origin-when-cross-origin`, `X-Content-Type-Options: nosniff`, a `Permissions-Policy` that
+switches off camera, microphone, location and the like, and `X-Frame-Options: SAMEORIGIN`. Pages
+also override Vercel's default `access-control-allow-origin: *` with KRNL OS's own address.
+
+The values live in `hub/shared/securityHeaders.ts`. `hub/vercel.json` cannot import it, so it holds
+a copy, and `tests/security-headers.test.ts` fails, printing the rules to paste, when the two differ.
+The verify skill's dev server sends the same headers (`hub/server/vite.ts`), so
+`atlas-verify.mjs run .claude/skills/verify/journeys/csp.mjs` shows any violation before deploy.
+
+- The dev mode frame (`/api/devmode/frame`) and the public form pages (`/api/forms/`) send their own,
+  narrower policy from their functions, so `vercel.json` leaves them out; two policies would both apply.
+- A new place the app loads from (another font host, an embed, an analytics script) needs a line in
+  `contentSecurityPolicy()` or the browser blocks it. Connections go to this site and Supabase Realtime
+  (`*.supabase.co`) only; pictures may come from any https address (link previews, avatars).
+- Vercel's preview toolbar (the comment widget on preview deployments) loads from `vercel.live` and is
+  blocked by this policy. Production does not use it.
+
 ## Check it
 
 ```sh
 node scripts/smoke.mjs https://os.krnl.studio
 ```
 
-It checks the app shell, deep links, the board engine, the agent files, `/api/health` and
-`/api/config`. By hand: sign in, open a chat and send a message, change an issue's status,
+It checks the app shell, deep links, the board engine, the agent files, `/api/health`,
+`/api/config` and the security headers below. By hand: sign in, open a chat and send a message, change an issue's status,
 type in a doc, and mention an agent to start a run on a connected device.
 
 ## Devices

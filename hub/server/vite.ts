@@ -1,8 +1,10 @@
 // `npm run dev`: serve /api from the Vite dev server, through the same handler Vercel runs.
 import type { IncomingMessage, ServerResponse } from 'node:http';
+import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { build } from 'esbuild';
 import type { Plugin } from 'vite';
+import { securityHeadersFor } from '../shared/securityHeaders.ts';
 
 async function toRequest(req: IncomingMessage): Promise<Request> {
   const chunks: Buffer[] = [];
@@ -81,6 +83,37 @@ export function devmodeScripts(): Plugin {
     },
     async generateBundle() {
       for (const [fileName, entry] of Object.entries(DEVMODE_SCRIPTS)) this.emitFile({ type: 'asset', fileName, source: await bundleScript(path.resolve(root, entry)) });
+    },
+  };
+}
+
+/* The verify skill's dev server sends the headers vercel.json sends in production (shared/securityHeaders.ts),
+   so a page checked there meets the Content-Security-Policy it will meet live. Two things differ, and
+   only because a dev server is not a build: React's refresh preamble is an inline script on every page,
+   so its hash is allowed, and Vite's hot-reload socket is a connection to this server. */
+const INLINE_SCRIPT = /<script(?![^>]*\ssrc=)[^>]*>([\s\S]*?)<\/script>/g;
+
+export function securityHeaders(): Plugin {
+  return {
+    name: 'atlas-security-headers',
+    apply: 'serve',
+    configureServer(server) {
+      let hashes: Promise<string[]> | null = null;
+      const inlineScriptHashes = () =>
+        (hashes ??= server.transformIndexHtml('/', '<!doctype html><html><head></head><body></body></html>').then((html) =>
+          [...html.matchAll(INLINE_SCRIPT)].map((m) => `sha256-${createHash('sha256').update(m[1]).digest('base64')}`),
+        ));
+      server.middlewares.use((req: IncomingMessage, res: ServerResponse, next: (error?: unknown) => void) => {
+        const pathname = (req.url ?? '/').split('?')[0];
+        inlineScriptHashes().then(
+          (scriptHashes) => {
+            const headers = securityHeadersFor(pathname, { scriptHashes, connect: req.headers.host ? [`ws://${req.headers.host}`] : [] });
+            for (const [key, value] of Object.entries(headers)) res.setHeader(key, value);
+            next();
+          },
+          (e: unknown) => next(e),
+        );
+      });
     },
   };
 }

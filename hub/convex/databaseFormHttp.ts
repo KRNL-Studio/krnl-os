@@ -1,6 +1,7 @@
 import { httpAction, type ActionCtx } from './_generated/server';
 import { internal } from './_generated/api';
 import { FORM_BODY_LIMIT, formHtml, type FormFeedback, type PublicForm } from '../shared/databaseFormHtml';
+import { BASELINE_HEADERS } from '../shared/securityHeaders';
 
 const response = (body: string, status = 200) =>
   new Response(body, {
@@ -10,8 +11,9 @@ const response = (body: string, status = 200) =>
       'cache-control': 'no-store',
       'content-security-policy':
         "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
-      'x-content-type-options': 'nosniff',
       'referrer-policy': 'no-referrer',
+      // Not the site-wide policy: a form page's own is narrower (vercel.json leaves /api/forms/ out).
+      ...BASELINE_HEADERS,
     },
   });
 class TooLarge extends Error {}

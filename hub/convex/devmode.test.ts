@@ -176,10 +176,15 @@ test('origins are exact, and a token works only from the origin it was approved 
   const frame = await t.fetch(`/api/devmode/frame?site=${siteId}`);
   expect(frame.status).toBe(200);
   expect(frame.headers.get('content-security-policy')).toContain(`frame-ancestors ${APP} ${LOCAL}`);
+  // It leaves the site-wide policy out (vercel.json), so it carries the baseline itself.
+  expect(frame.headers.get('x-content-type-options')).toBe('nosniff');
+  expect(frame.headers.get('permissions-policy')).toContain('camera=()');
+  expect(frame.headers.get('strict-transport-security')).toContain('includeSubDomains');
   expect(await frame.text()).toContain('"name":"ResumeGuru app"');
   const unknown = await t.fetch('/api/devmode/frame?site=nonsense');
   expect(unknown.status).toBe(404);
   expect(unknown.headers.get('content-security-policy')).toContain("frame-ancestors 'none'");
+  expect(unknown.headers.get('x-content-type-options')).toBe('nosniff');
 
   expect(await priya.query(api.devmode.connectInfo, { siteId, origin: 'https://evil.example.com' })).toBeNull();
   expect(await why(priya.mutation(api.devmode.connect, { siteId, origin: 'https://evil.example.com' }))).toMatch(/not set up for that address/);

@@ -6,6 +6,7 @@ import { sha256 } from './keys';
 import { page as formPage } from './databaseFormHttp';
 import { digest, gh, githubConfig, userToken, readState, verifySignature } from './lib/github';
 import { devmodeKeys, mintPass, passIssuer } from './lib/devmodePass';
+import { BASELINE_HEADERS } from '../shared/securityHeaders';
 
 const http = httpRouter();
 http.route({ pathPrefix: '/api/forms/', method: 'GET', handler: formPage });
@@ -264,14 +265,15 @@ http.route({
  * Dev mode's frame: GET /api/devmode/frame?site=<id>
  * The page the dev mode overlay (src/devmode/embed/overlay.ts) embeds to talk to KRNL OS. Only the site's own origins may
  * frame it, so the browser refuses it anywhere else; vercel.json leaves this path out of the
- * site-wide `frame-ancestors 'self'`. Everything it does is in src/devmode/embed/frame.ts.
+ * site-wide policy (shared/securityHeaders.ts), so it carries the baseline headers itself. Everything it does is in
+ * src/devmode/embed/frame.ts.
  */
 http.route({
   path: '/api/devmode/frame',
   method: 'GET',
   handler: httpAction(async (ctx, req) => {
     const site = await ctx.runQuery(internal.devmode.frameSite, { siteId: new URL(req.url).searchParams.get('site') ?? '' });
-    const headers = { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer' };
+    const headers = { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer', ...BASELINE_HEADERS };
     if (!site) return new Response('Dev mode is not set up for this site.', { status: 404, headers: { ...headers, 'content-security-policy': "default-src 'none'; frame-ancestors 'none'" } });
     const data = JSON.stringify(site).replace(/</g, '\\u003c');
     const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="robots" content="noindex"><title>KRNL OS dev mode</title></head><body><script type="application/json" id="krnl-site">${data}</script><script src="/devmode-frame.js"></script></body></html>`;

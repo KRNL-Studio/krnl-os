@@ -60,6 +60,15 @@ a derived synthetic 32-byte encryption key. Ordinary `WHAT_CHANGED_*`, `NODE_EXT
 TLS bypass settings remain stripped. Preview ignores these fixture knobs. Never use service
 credentials or a production CA bundle; the release driver creates and cleans up this fixture.
 
+## Content-Security-Policy
+
+The dev server sends the headers production sends (`hub/shared/securityHeaders.ts`, applied by
+`hub/server/vite.ts`), so a page that loads something the policy forbids shows a console error here
+too. `run .claude/skills/verify/journeys/csp.mjs` (also with `--phone`) visits every named route, the
+editor's menus, the board canvas, the sign-in pages and the agent join page, and fails on any policy
+violation or Permissions-Policy warning. Run it after changing the policy or adding a dependency that
+loads from outside. The one inline script the dev server allows is React's refresh preamble, by hash.
+
 ## Doctor
 
 `node .claude/skills/verify/atlas-verify.mjs doctor` before driving, and again whenever
