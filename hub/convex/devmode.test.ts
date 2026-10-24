@@ -163,6 +163,18 @@ test('a site files where it is told, to whom it is told', async () => {
   expect(await priya.query(api.devmode.sites, { projectId: res })).toMatchObject({ sites: [{ _id: siteId, origins: [APP] }], canManage: false });
 });
 
+test('the sites list is for everyone who can see the issues, and only they; managing is for admins', async () => {
+  const { t, owner, ws, res, client, siteId } = await world();
+  // A guest who can only view issues sees the connected sites, but is not offered editing.
+  expect(await client.query(api.devmode.sites, { projectId: res })).toMatchObject({ sites: [{ _id: siteId, origins: [APP, LOCAL] }], canManage: false });
+  expect(await owner.query(api.devmode.sites, { projectId: res })).toMatchObject({ sites: [{ _id: siteId }], canManage: true });
+  // A guest who cannot see this project's issues gets an empty list, not the sites.
+  const blindCode = await owner.mutation(api.rooms.createCode, { workspaceId: ws, projectId: res, perms: { chat: 'view', issues: 'none', docs: 'view', boards: 'view', agents: 'none' } });
+  const blind = await signIn(t, 'Blind');
+  await blind.mutation(api.rooms.enter, { code: blindCode.display });
+  expect(await blind.query(api.devmode.sites, { projectId: res })).toEqual({ sites: [], canManage: false });
+});
+
 test('http is allowed only on this machine: localhost and any name under .localhost', () => {
   expect(cleanOrigin('http://localhost:5173')).toBe('http://localhost:5173');
   expect(cleanOrigin('http://app.localhost:3000')).toBe('http://app.localhost:3000');

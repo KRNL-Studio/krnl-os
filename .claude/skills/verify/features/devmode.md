@@ -15,6 +15,8 @@ node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/features/d
 node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/features/devmode/phone.mjs --dark
 node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/features/devmode/test-panel.mjs
 node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/features/devmode/test-panel.mjs --phone
+node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/features/devmode/find.mjs
+node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/features/devmode/find.mjs --phone
 ```
 
 - `journey.mjs`: connect through the popup, pin Save, and read the issue back: title, `pin` label,
@@ -27,6 +29,12 @@ node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/features/d
   toolbar, taps kept from the app while a swipe still scrolls, no sideways scroll on the KRNL OS
   pages, a phone's page shot tall on the issue (at phone width and on a computer), the site form
   editing in place, and the theme recorded from the page.
+- `find.mjs`: how a person finds dev mode. The **Dev mode** entry in the project's navigation (right
+  under Releases; on a phone through the Inbox's **Open navigation** drawer), the sites page with
+  each site's **Open with dev mode** link (address plus `#krnl`, new tab, noopener) and the shortcut
+  (Option+Shift+K when `navigator.platform` says Mac), the read-only view when the sites list says
+  `canManage: false` (stubbed: this instance has one user), and the **Pins** filter on the issues
+  list (only the `pin` label, not a title that contains "pin").
 
 - `test-panel.mjs`: the Test panel against the real `@krnl/devmode` (bundled from
   `packages/devmode/src` with the hub's esbuild and jose), mounted in the test app and checking this

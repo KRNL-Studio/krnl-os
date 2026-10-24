@@ -4,7 +4,7 @@ Dev mode puts a pencil on the apps a project builds. A team member opens it on t
 
 ## Setting it up
 
-1. An owner or admin opens the project's settings and chooses **Set up dev mode** (`/w/<workspace>/p/<project>/devmode`).
+1. Open **Dev mode** in the project's navigation, under Releases (`/w/<workspace>/p/<project>/devmode`). Everyone who can see the project's issues can open it and see the connected sites; owners and admins also manage them. Admins can reach it from the project's settings too (**Set up dev mode**).
 2. **Add a site**: a name, the exact addresses it runs at (`https://app.example.com`, `http://localhost:5173`), and optionally a folder and an assignee for its pins. Pins go to the backlog when there is no folder.
 3. Add the snippet to the app's pages:
 
@@ -18,7 +18,7 @@ Dev mode puts a pencil on the apps a project builds. A team member opens it on t
 
    Add `data-build="<commit>"` to record which build a pin was left on. If the app sets a Content-Security-Policy, allow `https://os.krnl.studio` in `script-src` and `frame-src`.
 
-The snippet does nothing until someone opens dev mode in that tab: `#krnl` at the end of the address, or Alt+Shift+K. It stays open for the tab until closed.
+The snippet does nothing until someone opens dev mode in that tab: `#krnl` at the end of the address, or Alt+Shift+K (Option+Shift+K on a Mac). Each site on the Dev mode page has an **Open with dev mode** link that does the first, and shows the shortcut for the viewer's keyboard. It stays open for the tab until closed.
 
 ## Using it
 

@@ -5,6 +5,8 @@ export type PinTarget = Infer<typeof pinTarget>;
 export type PinPage = Infer<typeof pinPage>;
 export type PinEvidence = Infer<typeof pinEvidence>;
 
+/** The label on every issue a pin files; the issues list filters on it. */
+export const PIN_LABEL = 'pin';
 export const ORIGINS_MAX = 20;
 export const CONNECTION_DAYS = 30;
 export const SHOT_MAX_BYTES = 8 * 1024 * 1024;

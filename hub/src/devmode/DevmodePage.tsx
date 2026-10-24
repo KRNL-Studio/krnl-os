@@ -7,6 +7,7 @@ import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { Kbd } from '@/components/ui/kbd';
 import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { PageHeader } from '@/shell/PageHeader';
@@ -17,6 +18,8 @@ import { FolderPicker } from '@/folders/FolderUI';
 import { useFolders } from '@/folders/model';
 import { useMentionables } from '@/chat/Composer';
 import { errorText } from '@/lib/errors';
+import { isMac } from '@/lib/keys';
+import { devmodeShortcut, openWithDevmode } from './open';
 
 type Site = { _id: Id<'sites'>; name: string; origins: string[]; folderId?: Id<'folders'>; assigneeId?: Id<'members'> };
 
@@ -98,6 +101,7 @@ function SiteCard({
   const [copied, setCopied] = useState(false);
   const assignee = people.find((p) => p.id === site.assigneeId);
   const snippet = `<script src="${window.location.origin}/devmode.js" data-site="${site._id}" async></script>`;
+  const shortcut = devmodeShortcut(isMac).join('+');
   const copy = async () => {
     try {
       await navigator.clipboard.writeText(snippet);
@@ -142,15 +146,18 @@ function SiteCard({
             <span className="truncate font-mono text-sm">{origin}</span>
             <a
               className="inline-flex shrink-0 items-center gap-1 text-sm font-medium text-primary hover:underline"
-              href={`${origin}/#krnl`}
+              href={openWithDevmode(origin)}
               target="_blank"
               rel="noopener noreferrer"
             >
-              Open in dev mode <ExternalLink className="size-3.5" aria-hidden />
+              Open with dev mode <ExternalLink className="size-3.5" aria-hidden />
             </a>
           </li>
         ))}
       </ul>
+      <p className="mt-2 text-sm text-muted-foreground">
+        On the app, press <Kbd>{shortcut}</Kbd> to open or close dev mode.
+      </p>
       <div className="mt-4">
         <p className="mb-1 text-sm font-medium">Add this to the app's pages</p>
         <div className="flex items-start gap-2">
@@ -162,7 +169,7 @@ function SiteCard({
           </Button>
         </div>
         <p className="mt-2 text-xs text-muted-foreground">
-          It does nothing until someone opens dev mode with #krnl in the address or Alt+Shift+K. If the app sets a
+          It does nothing until someone opens dev mode with #krnl in the address or {shortcut}. If the app sets a
           Content-Security-Policy, allow {window.location.origin} in script-src and frame-src.
         </p>
       </div>
