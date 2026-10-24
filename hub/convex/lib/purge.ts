@@ -1,0 +1,603 @@
+import { ConvexError } from 'convex/values';
+import { components, internal } from '../_generated/api';
+import type { Doc, Id, TableNames } from '../_generated/dataModel';
+import type { MutationCtx } from '../_generated/server';
+import { storedFilesIn } from '../../server/engine/runtime';
+import { claimsOf } from './media';
+import { takeVisible } from './scan';
+
+/*
+ * Deleting for good. Nothing here is reachable from a client: `purge` runs inside the internal
+ * mutations in convex/deletions.ts, and callers come later.
+ *
+ * Two parts. `cascade` says, for every table in the schema, how its rows hang off a parent. The
+ * walk (`purge`) follows it from one root (a doc, a project, a workspace, an account...) and removes
+ * everything beneath, children before parents, the root last. tests/purge-map.test.ts fails when a
+ * table is missing from the map, when the map names an index or field the schema does not have, and
+ * when a table points at something deletable without saying what happens to it. A new table cannot be
+ * added without saying how it is deleted.
+ */
+
+/** What a purge can start from, and the table that root is a row of. */
+export const ROOTS = {
+  doc: 'docs',
+  database: 'databases',
+  board: 'boards',
+  channel: 'channels',
+  message: 'messages',
+  issue: 'issues',
+  project: 'projects',
+  workspace: 'workspaces',
+  user: 'users',
+} as const satisfies Record<Doc<'deletions'>['kind'], TableNames>;
+export type RootKind = keyof typeof ROOTS;
+export type PurgeRoot = { [K in RootKind]: { kind: K; id: Id<(typeof ROOTS)[K]> } }[RootKind];
+
+/** The most rows (and files) one call removes. A call that stops short schedules the next. */
+export const PURGE_BATCH = 500;
+/** The most children read at once from a table that has none of its own. */
+const READ_BATCH = 100;
+
+/**
+ * How a table's rows are found from a parent. `eq` names the index fields to fix, each with the
+ * parent field that supplies the value (`_id` is the parent's own id), so a link can use the first
+ * fields of any index. `held` is the other direction: the parent holds the child's id in that field
+ * (a database row holds its page). A link with `keep` is followed for reachability only: those rows
+ * stay when the parent goes, and the reason is the text.
+ */
+export type Link =
+  | { parent: TableNames; index: string; eq: Record<string, string>; keep?: string }
+  | { parent: TableNames; held: string };
+
+export type Entry = {
+  /** The kind of purge that can start at this table. */
+  root?: RootKind;
+  /** The ways its rows are found from a parent. Every one is walked, in this order. */
+  parents: Link[];
+  /** Fields that hold a stored file. The file goes with the row, unless another row still claims it. */
+  files?: string[];
+  /** Fields that point at something deletable and are not a link, each with what happens to the pointer. */
+  references?: Record<string, string>;
+  /** Why no root reaches this table: it belongs to no workspace and no person. */
+  unowned?: string;
+};
+
+/** Rows whose `field` holds the parent's id, found through `index`. */
+const under = (parent: TableNames, index: string, field: string): Link => ({ parent, index, eq: { [field]: '_id' } });
+const inWorkspace = (index: string): Link => under('workspaces', index, 'workspaceId');
+/** Rows found through an index that starts with the workspace and then the project. */
+const inProject = (index: string): Link => ({
+  parent: 'projects',
+  index,
+  eq: { workspaceId: 'workspaceId', projectId: '_id' },
+});
+/** Everything filed in a folder stays in its project, so a project's folders reach it too. */
+const inFolder = under('folders', 'by_folderId', 'folderId');
+
+/*
+ * Every table, in the order a walk visits them under one parent. Ways in come first, so a purge
+ * cuts access before it removes what that access led to. Rows are found by index, never by filter.
+ */
+export const cascade: Record<TableNames, Entry> = {
+  // Ways in: keys, connections, codes and grants.
+  apiKeys: { parents: [inWorkspace('by_workspaceId')] },
+  runRefusals: { parents: [under('apiKeys', 'by_deviceKeyId_and_starterId', 'deviceKeyId')] },
+  mcpGrants: { parents: [under('users', 'by_userId', 'userId'), inWorkspace('by_workspaceId')] },
+  mcpCodes: { parents: [under('mcpGrants', 'by_grantId', 'grantId')] },
+  mcpTokens: { parents: [under('mcpGrants', 'by_grantId', 'grantId')] },
+  pairings: { parents: [inWorkspace('by_workspaceId')] },
+  roomCodes: { parents: [inWorkspace('by_workspaceId'), inProject('by_workspaceId_and_projectId')] },
+  grants: { parents: [inWorkspace('by_workspaceId_and_projectId'), inProject('by_workspaceId_and_projectId')] },
+
+  // People and their devices.
+  members: {
+    parents: [
+      inWorkspace('by_workspaceId_and_kind'),
+      {
+        parent: 'users',
+        index: 'by_userId_and_workspaceId',
+        eq: { userId: '_id' },
+        keep: 'what a person wrote stays in a shared workspace; deleting an account anonymises the member instead',
+      },
+    ],
+  },
+  agentStatus: { parents: [inWorkspace('by_workspaceId')] },
+  agentSessions: { parents: [under('members', 'by_agentId_and_conversation_and_audience', 'agentId')] },
+  // The inbox. An item goes with whatever it points at, as well as with the person it was for.
+  notifications: {
+    parents: [
+      under('members', 'by_recipientId_and_doneAt', 'recipientId'),
+      under('messages', 'by_messageId', 'messageId'),
+      under('issues', 'by_issueId', 'issueId'),
+      under('docs', 'by_docId', 'docId'),
+      under('runs', 'by_runId', 'runId'),
+      under('channels', 'by_channelId', 'channelId'),
+    ],
+  },
+
+  // Projects, and the folders that group what is in them.
+  projects: { root: 'project', parents: [inWorkspace('by_workspaceId_and_order')] },
+  folders: {
+    parents: [
+      inWorkspace('by_workspaceId_and_projectId_and_order'),
+      inProject('by_workspaceId_and_projectId_and_order'),
+    ],
+  },
+
+  // Chat.
+  channels: {
+    root: 'channel',
+    parents: [inWorkspace('by_workspaceId_and_projectId'), inProject('by_workspaceId_and_projectId'), inFolder],
+  },
+  messages: {
+    root: 'message',
+    // No link from a thread root to its replies: purging one message must not take other people's
+    // replies with it. A root that still has replies is refused (see `refusalFor`). A channel or a
+    // workspace takes every message, replies included, through its own link.
+    parents: [inWorkspace('by_workspaceId'), under('channels', 'by_channelId', 'channelId')],
+    references: {
+      issueId: 'a chat line about an issue stays in its channel when the issue goes',
+      parentId: 'a root with replies is refused, so no reply is left pointing at a root that went',
+    },
+  },
+
+  // Issues, and what is filed against them.
+  issues: {
+    root: 'issue',
+    parents: [
+      inWorkspace('by_workspaceId'),
+      under('projects', 'by_projectId_and_status_and_rank', 'projectId'),
+      inFolder,
+    ],
+    references: { workQueue: 'it lists the issues it waits on; one that is gone is simply not waited for' },
+  },
+  issueDescriptions: { parents: [under('issues', 'by_issueId_and_revision', 'issueId')] },
+  issueActivity: { parents: [under('issues', 'by_issueId', 'issueId')] },
+  issueMedia: { files: ['storageId'], parents: [under('issues', 'by_issueId', 'issueId')] },
+  sites: { parents: [under('projects', 'by_projectId', 'projectId')] },
+  siteConnections: { parents: [under('sites', 'by_siteId_and_memberId', 'siteId')] },
+  pins: { parents: [under('issues', 'by_issueId', 'issueId'), under('sites', 'by_siteId_and_route', 'siteId')] },
+
+  // GitHub. The installation belongs to the workspace; a repository and its links to a project.
+  githubInstallations: { parents: [inWorkspace('by_workspaceId')] },
+  githubRepos: { parents: [under('projects', 'by_projectId', 'projectId')] },
+  githubLinks: {
+    parents: [
+      under('issues', 'by_issueId', 'issueId'),
+      under('projects', 'by_projectId_and_repoId_and_mergedAt', 'projectId'),
+    ],
+  },
+  changelogEntries: {
+    parents: [under('projects', 'by_projectId_and_publishedAt', 'projectId')],
+    references: { issueIds: 'the issues a release finished; one that is gone is left out of the list when it is read' },
+  },
+  githubDeliveries: { parents: [], unowned: 'webhook deliveries already handled, kept a week; they name no workspace' },
+
+  // Docs. A page is also found from the database row or template that holds it.
+  docs: {
+    root: 'doc',
+    parents: [
+      inWorkspace('by_workspaceId'),
+      inProject('by_workspaceId_and_projectId'),
+      under('docs', 'by_parentId', 'parentId'),
+      inFolder,
+      { parent: 'databaseRows', held: 'pageId' },
+      { parent: 'databaseTemplates', held: 'pageId' },
+    ],
+    references: {
+      archivedWith: 'it names the page it was archived with; a page that is gone is not restored with',
+      supersededBy: 'it names the page that replaced this one; the pointer is left as it was',
+    },
+  },
+  docEdits: { parents: [under('docs', 'by_docId', 'docId')] },
+  docRevisions: { parents: [under('docs', 'by_docId_and_revision', 'docId')] },
+  docLinks: { parents: [under('docs', 'by_fromId', 'fromId'), under('docs', 'by_toId', 'toId')] },
+  docMedia: { files: ['storageId'], parents: [inWorkspace('by_workspaceId'), under('docs', 'by_docId', 'docId')] },
+
+  // Databases.
+  databases: {
+    root: 'database',
+    parents: [inWorkspace('by_workspaceId'), inProject('by_workspaceId_and_projectId'), inFolder],
+  },
+  databaseRows: { parents: [under('databases', 'by_databaseId', 'databaseId')] },
+  databaseComments: { parents: [under('databaseRows', 'by_rowId', 'rowId')] },
+  databaseRelationEdges: {
+    parents: [
+      under('databaseRows', 'by_sourceId_and_propertyId', 'sourceId'),
+      under('databaseRows', 'by_targetId', 'targetId'),
+    ],
+  },
+  databaseViews: { parents: [under('databases', 'by_databaseId', 'databaseId')] },
+  databaseForms: { parents: [under('databases', 'by_databaseId', 'databaseId')] },
+  databaseTemplates: { parents: [under('databases', 'by_databaseId', 'databaseId')] },
+  databaseConfirmations: { parents: [under('databases', 'by_databaseId', 'databaseId')] },
+  databaseChanges: {
+    parents: [under('databases', 'by_databaseId_and_batchId', 'databaseId')],
+    references: {
+      undoDatabaseId:
+        'it can name another database, for a change made here to a row there; that row keeps its own history, as the rest of that database does',
+    },
+  },
+
+  // Boards.
+  boards: {
+    root: 'board',
+    parents: [inWorkspace('by_workspaceId'), inProject('by_workspaceId_and_projectId'), inFolder],
+  },
+  boardOps: { parents: [under('boards', 'by_boardId', 'boardId')] },
+  boardMedia: { files: ['storageId'], parents: [under('boards', 'by_boardId_and_name', 'boardId')] },
+
+  // Runs: found from the workspace, the project, and each thing a run was started from.
+  runs: {
+    parents: [
+      inWorkspace('by_workspaceId_and_status'),
+      under('projects', 'by_projectId', 'projectId'),
+      under('issues', 'by_issueId', 'issueId'),
+      under('channels', 'by_channelId', 'channelId'),
+      under('messages', 'by_threadId', 'threadId'),
+    ],
+  },
+
+  // A person's own History: nothing in it belongs to a workspace.
+  historySessions: { parents: [under('users', 'by_userId_and_endedAt', 'userId')] },
+  historyNodes: {
+    parents: [under('users', 'by_userId_and_endedAt', 'userId'), under('historySessions', 'by_sessionId', 'sessionId')],
+  },
+  historyMessages: { parents: [under('historySessions', 'by_sessionId_and_seq', 'sessionId')] },
+  historyItems: { parents: [under('historySessions', 'by_sessionId', 'sessionId')] },
+
+  // Errors the app reported (KOB-39). One that names a workspace goes with it; the rest name no one.
+  clientErrors: { parents: [inWorkspace('by_workspaceId')] },
+
+  // The log of what was deleted: a workspace's own rows go with it.
+  deletions: {
+    parents: [inWorkspace('by_workspaceId')],
+    references: { by: 'who asked is kept as an id, even once that person or workspace is gone' },
+  },
+
+  // The roots at the top: a workspace, and a person.
+  workspaces: {
+    root: 'workspace',
+    parents: [],
+    references: { createdBy: 'it names the person who made the workspace; the person stays' },
+  },
+  users: {
+    root: 'user',
+    parents: [],
+    references: { lastWorkspaceId: 'a hint about which workspace to open first; sign-in falls back to another' },
+  },
+  mcpClients: {
+    parents: [],
+    unowned: 'apps registered to connect over MCP; a registration names no workspace and no person',
+  },
+};
+
+/**
+ * Tables the engine and its components add to the app's own. The walk does not read these as rows of
+ * its own; the text says what becomes of each. A test keeps this list equal to the engine's.
+ */
+export const engineTables: Record<string, string> = {
+  '_storage': 'stored files: removed with ctx.storage.delete, so the bytes go once the transaction commits',
+  '_scheduled_functions': 'scheduled calls: run, then swept by the jobs sweep',
+  'prosemirrorSync/snapshots': 'the editor text of a page: removed with the page, by the component',
+  'prosemirrorSync/deltas': 'the editor steps of a page: removed with the page, by the component',
+  'rateLimiter/rateLimits': 'counters that expire on their own',
+  'rateLimiter/pendingUpdates': 'counters that expire on their own',
+};
+
+/* ------------------------------------------------------------------ the map as a graph */
+
+type Edge = { child: TableNames; link: Link };
+
+/** What is found under each table: the links that are followed when a parent goes, in map order. */
+const edges = new Map<TableNames, Edge[]>();
+for (const [child, entry] of Object.entries(cascade) as [TableNames, Entry][]) {
+  for (const link of entry.parents) {
+    if ('keep' in link && link.keep) continue;
+    const list = edges.get(link.parent) ?? [];
+    list.push({ child, link });
+    edges.set(link.parent, list);
+  }
+}
+export const edgesOf = (table: TableNames): readonly Edge[] => edges.get(table) ?? [];
+const isLeaf = (table: TableNames) => edgesOf(table).length === 0;
+
+/** Every table a purge from `table` reaches, itself included. */
+export function reachableFrom(table: TableNames): Set<TableNames> {
+  const seen = new Set<TableNames>([table]);
+  for (const t of seen) for (const { child } of edgesOf(t)) seen.add(child);
+  return seen;
+}
+
+/* ------------------------------------------------------------------ the walk */
+
+type Row = { _id: string; [field: string]: any };
+type Counts = { rows: number; files: number; bytes: number };
+/** A row whose children are being removed. `edge` is the next link under it to walk. */
+type Frame = { table: TableNames; id: string; row: Row | null; edge: number };
+
+/*
+ * The cascade names tables and indexes as text, and a test checks every one against the schema, so
+ * the walk reads and deletes through this untyped view. Purge is internal: no member is asking, so
+ * access refuses nothing, and there is no visibility to walk with takeVisible. It reads every row.
+ */
+type Loose = {
+  query(table: string): {
+    withIndex(index: string, range: (q: any) => any): { take(n: number): Promise<Row[]> } & AsyncIterable<Row>;
+  };
+  get(table: string, id: string): Promise<Row | null>;
+  delete(table: string, id: string): Promise<void>;
+};
+const loose = (ctx: MutationCtx) => ctx.db as unknown as Loose;
+
+const cost = (table: TableNames) => 1 + (cascade[table].files?.length ?? 0);
+const keyOf = (table: string, id: string) => `${table}/${id}`;
+
+async function children(
+  db: Loose,
+  table: TableNames,
+  link: Extract<Link, { index: string }>,
+  frame: Frame,
+  take: number,
+) {
+  const fixed: [string, unknown][] = [];
+  for (const [field, from] of Object.entries(link.eq)) {
+    const value = from === '_id' ? frame.id : frame.row?.[from];
+    // The parent row is already gone (a purge started again after its root went): this link needs it.
+    if (value === undefined) return [];
+    fixed.push([field, value]);
+  }
+  return await db
+    .query(table)
+    .withIndex(link.index, (q) => fixed.reduce((range, [field, value]) => range.eq(field, value), q))
+    .take(take);
+}
+
+/** A file goes when the last row that claims it does. */
+async function dropFile(ctx: MutationCtx, storageId: Id<'_storage'>, counts: Counts) {
+  if ((await claimsOf(ctx, storageId)).count > 0) return;
+  const file = await ctx.db.system.get('_storage', storageId);
+  if (!file) return;
+  // The engine's own delete: the metadata goes now, and the bytes once this transaction has committed.
+  await ctx.storage.delete(storageId);
+  counts.files++;
+  counts.bytes += file.size;
+}
+
+async function removeRow(ctx: MutationCtx, table: TableNames, row: Row, counts: Counts) {
+  await loose(ctx).delete(table, row._id);
+  counts.rows++;
+  // The text a page is being edited into is kept by the editor component, apart from the page row.
+  if (table === 'docs') await ctx.runMutation(components.prosemirrorSync.lib.deleteDocument, { id: row._id });
+  for (const field of cascade[table].files ?? [])
+    if (row[field]) await dropFile(ctx, row[field] as Id<'_storage'>, counts);
+}
+
+/**
+ * Files recorded against a workspace that no media row claims: uploaded and never attached. They are
+ * in none of the tables the walk goes through. True when there are none left.
+ */
+async function dropUnclaimedFiles(ctx: MutationCtx, workspaceId: string, counts: Counts, room: number) {
+  const files = await storedFilesIn(workspaceId, room);
+  for (const file of files) {
+    await ctx.storage.delete(file.id as Id<'_storage'>);
+    counts.files++;
+    counts.bytes += file.size;
+  }
+  return files.length < room;
+}
+
+/**
+ * One pass over everything beneath the root: depth first, children before parents, stopping when the
+ * call's room is used up. Nothing is remembered between passes. The data is the cursor: what has gone
+ * is gone, and the next pass walks the same links and finds what is left. So the root is only removed
+ * by a pass that found every link beneath it empty, and a row written under it meanwhile is caught
+ * by the pass that comes after. True when the root has been removed.
+ */
+async function pass(ctx: MutationCtx, root: PurgeRoot, counts: Counts): Promise<boolean> {
+  const db = loose(ctx);
+  const room = () => PURGE_BATCH - counts.rows - counts.files;
+  const rootTable = ROOTS[root.kind];
+  const stack: Frame[] = [{ table: rootTable, id: root.id, row: await db.get(rootTable, root.id), edge: 0 }];
+  // The rows on the stack, so a row that is its own ancestor is walked once rather than for ever.
+  const open = new Set([keyOf(rootTable, root.id)]);
+  const push = (table: TableNames, row: Row) => {
+    stack.push({ table, id: row._id, row, edge: 0 });
+    open.add(keyOf(table, row._id));
+  };
+
+  while (stack.length) {
+    const frame = stack[stack.length - 1];
+    const below = edgesOf(frame.table);
+    if (frame.edge >= below.length) {
+      // Everything beneath is gone: the row goes too.
+      if (room() < cost(frame.table)) return false;
+      if (frame.table === 'workspaces' && frame.row && !(await dropUnclaimedFiles(ctx, frame.id, counts, room() - 1)))
+        return false;
+      if (frame.row) await removeRow(ctx, frame.table, frame.row, counts);
+      open.delete(keyOf(frame.table, frame.id));
+      stack.pop();
+      continue;
+    }
+    if (room() < 1) return false;
+    const { child, link } = below[frame.edge];
+
+    if ('held' in link) {
+      const id = frame.row?.[link.held];
+      const held = typeof id === 'string' ? await db.get(child, id) : null;
+      if (held && !open.has(keyOf(child, held._id))) push(child, held);
+      else frame.edge++;
+      continue;
+    }
+
+    if (isLeaf(child)) {
+      // Nothing hangs off these rows: take a batch and remove it.
+      const rows = await children(
+        db,
+        child,
+        link,
+        frame,
+        Math.max(1, Math.min(READ_BATCH, Math.floor(room() / cost(child)))),
+      );
+      if (!rows.length) {
+        frame.edge++;
+        continue;
+      }
+      for (const row of rows) {
+        if (room() < cost(child)) return false;
+        await removeRow(ctx, child, row, counts);
+      }
+      continue;
+    }
+
+    // Rows with children of their own are walked one at a time. Enough are read that one is not on the stack.
+    const rows = await children(db, child, link, frame, stack.length + 1);
+    const next = rows.find((row) => !open.has(keyOf(child, row._id)));
+    if (next) push(child, next);
+    else frame.edge++;
+  }
+  return true;
+}
+
+/* ------------------------------------------------------------------ what a purge refuses */
+
+/** A run in either of these states is still wanted by a device's runner. */
+const LIVE_RUNS: Doc<'runs'>['status'][] = ['queued', 'running'];
+/** How many live runs are counted before the answer is "that many or more". */
+const LIVE_RUNS_SHOWN = 100;
+
+/**
+ * Whether a row hangs beneath the root. It follows the row's own links upward, through the same map
+ * the walk goes down: a link where the row holds its parent's id in a field. Links that point down
+ * from a parent (held) are not followed. The workspace link is skipped unless the root is a workspace,
+ * since every row is in one.
+ */
+async function isBeneath(db: Loose, table: TableNames, row: Row, root: PurgeRoot, seen = new Set<string>()) {
+  if (seen.has(keyOf(table, row._id))) return false;
+  seen.add(keyOf(table, row._id));
+  for (const link of cascade[table].parents) {
+    if ('held' in link || link.keep) continue;
+    const field = Object.keys(link.eq).find((f) => link.eq[f] === '_id');
+    const id = field ? row[field] : undefined;
+    if (typeof id !== 'string') continue;
+    if (link.parent === ROOTS[root.kind] && id === root.id) return true;
+    if (link.parent === 'workspaces') continue;
+    const parent = await db.get(link.parent, id);
+    if (parent && (await isBeneath(db, link.parent, parent, root, seen))) return true;
+  }
+  return false;
+}
+
+/**
+ * The queued and running runs beneath the root. Purge deletes runs with everything else, and a run
+ * that a device is working on would vanish under its runner. Reading every run of the workspace in
+ * those two states is bounded by what can be live at once; each is then placed under the root or not.
+ */
+async function liveRunsUnder(ctx: MutationCtx, root: PurgeRoot) {
+  const none = { count: 0, more: false };
+  const table = ROOTS[root.kind];
+  // An account, a doc, a database and a board have no run beneath them.
+  if (!reachableFrom(table).has('runs')) return none;
+  const db = loose(ctx);
+  const workspaceId = root.kind === 'workspace' ? root.id : (await db.get(table, root.id))?.workspaceId;
+  // The root is already gone: this purge was started before and checked then.
+  if (typeof workspaceId !== 'string') return none;
+  let count = 0;
+  let more = false;
+  for (const status of LIVE_RUNS) {
+    const found = await takeVisible(
+      db
+        .query('runs')
+        .withIndex('by_workspaceId_and_status', (q) => q.eq('workspaceId', workspaceId).eq('status', status)),
+      LIVE_RUNS_SHOWN - count,
+      (run) => isBeneath(db, 'runs', run, root),
+    );
+    count += found.rows.length;
+    more ||= found.truncated;
+  }
+  return { count, more };
+}
+
+/**
+ * Why this root cannot be purged now, or null. Checked when a purge starts, before anything is
+ * written, so a refusal changes nothing.
+ * - A message with replies: its replies are other people's, and are not taken with it. Step 2 leaves
+ *   an empty "deleted" line there instead. Once the last reply is gone, the message can be purged.
+ * - A live run beneath the root: stop it first.
+ */
+export async function refusalFor(ctx: MutationCtx, root: PurgeRoot): Promise<string | null> {
+  if (root.kind === 'message') {
+    const reply = await loose(ctx)
+      .query('messages')
+      .withIndex('by_parentId', (q) => q.eq('parentId', root.id))
+      .take(1);
+    if (reply.length) return 'This message has replies; step 2 replaces it with a deleted line instead';
+  }
+  const live = await liveRunsUnder(ctx, root);
+  if (live.count) return `Stop the runs on this first (${live.count}${live.more ? '+' : ''} running or queued)`;
+  return null;
+}
+
+/* ------------------------------------------------------------------ calls */
+
+export type PurgeProgress = {
+  deletionId: Id<'deletions'>;
+  /** The root and everything beneath it is gone. */
+  done: boolean;
+  /** What this call removed. */
+  removed: Counts;
+};
+
+/**
+ * Remove a root and everything beneath it, up to PURGE_BATCH rows and files in this call. When more is
+ * left the call schedules the next (internal.deletions.step), which carries on until nothing is. The
+ * first call writes the `deletions` log row; later ones add to it. Nothing about the thing is logged
+ * but its kind and id, who asked, and how much went.
+ */
+export async function purge(
+  ctx: MutationCtx,
+  root: PurgeRoot,
+  options: { by?: Id<'members'> | Id<'users'>; deletionId?: Id<'deletions'> } = {},
+): Promise<PurgeProgress> {
+  let log = options.deletionId ? await ctx.db.get('deletions', options.deletionId) : null;
+  // Its workspace was purged, and took the log row with it: there is nothing left to carry on.
+  if (options.deletionId && !log)
+    return { deletionId: options.deletionId, done: true, removed: { rows: 0, files: 0, bytes: 0 } };
+  if (!log) {
+    const why = await refusalFor(ctx, root);
+    if (why) throw new ConvexError({ code: 'conflict', message: why });
+    const table = ROOTS[root.kind];
+    // A workspace or an account is logged apart from any workspace, so its row outlasts it.
+    const workspaceId =
+      root.kind === 'workspace' || root.kind === 'user'
+        ? undefined
+        : ((await loose(ctx).get(table, root.id))?.workspaceId as Id<'workspaces'> | undefined);
+    const id = await ctx.db.insert('deletions', {
+      kind: root.kind,
+      rootId: root.id,
+      workspaceId,
+      by: options.by,
+      startedAt: Date.now(),
+      rows: 0,
+      files: 0,
+      bytes: 0,
+    });
+    log = (await ctx.db.get('deletions', id))!;
+  }
+  const removed: Counts = { rows: 0, files: 0, bytes: 0 };
+  const done = await pass(ctx, root, removed);
+  await ctx.db.patch('deletions', log._id, {
+    rows: log.rows + removed.rows,
+    files: log.files + removed.files,
+    bytes: log.bytes + removed.bytes,
+    ...(done ? { finishedAt: Date.now() } : {}),
+  });
+  if (!done) await ctx.scheduler.runAfter(0, internal.deletions.step, { deletionId: log._id });
+  return { deletionId: log._id, done, removed };
+}
+
+/** The root a log row started from. */
+export function rootOf(ctx: MutationCtx, log: Doc<'deletions'>): PurgeRoot | null {
+  const id = ctx.db.normalizeId(ROOTS[log.kind], log.rootId);
+  return id ? ({ kind: log.kind, id } as PurgeRoot) : null;
+}

@@ -50,6 +50,19 @@ export const messageKind = v.union(
   v.literal('system'),
 );
 
+// What a purge starts from (lib/purge.ts). The map there keeps this list and its own roots the same.
+export const deletionKind = v.union(
+  v.literal('doc'),
+  v.literal('database'),
+  v.literal('board'),
+  v.literal('channel'),
+  v.literal('message'),
+  v.literal('issue'),
+  v.literal('project'),
+  v.literal('workspace'),
+  v.literal('user'),
+);
+
 export const runStatus = v.union(
   v.literal('queued'),
   v.literal('running'),
@@ -139,7 +152,7 @@ export default defineSchema({
     cursor: v.union(v.string(), v.null()),
     batchId: v.string(),
     expiresAt: v.number(),
-  }),
+  }).index('by_databaseId', ['databaseId']),
   databaseComments: defineTable({
     workspaceId: v.id('workspaces'),
     databaseId: v.id('databases'),
@@ -325,7 +338,9 @@ export default defineSchema({
     revoked: v.boolean(),
   })
     .index('by_code', ['code'])
-    .index('by_workspaceId', ['workspaceId']),
+    .index('by_workspaceId', ['workspaceId'])
+    // The codes of one project, for deleting it (lib/purge.ts).
+    .index('by_workspaceId_and_projectId', ['workspaceId', 'projectId']),
 
   /* Folders group a project's channels, issues, docs and boards (Marketing, Admin, and
      inside them Campaigns, Q4…). Everything in a folder stays in the project: issues keep
@@ -510,7 +525,8 @@ export default defineSchema({
     count: v.number(),
   })
     .index('by_fingerprint', ['fingerprint'])
-    .index('by_lastSeen', ['lastSeen']),
+    .index('by_lastSeen', ['lastSeen'])
+    .index('by_workspaceId', ['workspaceId']),
 
   // Files on an issue, such as a pin's screenshots. Readable by whoever can see the issue.
   issueMedia: defineTable({
@@ -705,7 +721,10 @@ export default defineSchema({
     // Approved as an agent: the connection speaks as this agent, with an invited key made for it.
     agentKeyId: v.optional(v.id('apiKeys')),
     agentName: v.optional(v.string()),
-  }).index('by_userId', ['userId']),
+  })
+    .index('by_userId', ['userId'])
+    // Everything a workspace has granted, for deleting it (lib/purge.ts).
+    .index('by_workspaceId', ['workspaceId']),
   mcpCodes: defineTable({
     codeHash: v.string(),
     grantId: v.id('mcpGrants'),
@@ -715,7 +734,9 @@ export default defineSchema({
     challenge: v.string(),
     expiresAt: v.number(),
     usedAt: v.optional(v.number()),
-  }).index('by_codeHash', ['codeHash']),
+  })
+    .index('by_codeHash', ['codeHash'])
+    .index('by_grantId', ['grantId']),
   mcpTokens: defineTable({
     tokenHash: v.string(),
     grantId: v.id('mcpGrants'),
@@ -726,7 +747,8 @@ export default defineSchema({
     family: v.string(),
   })
     .index('by_tokenHash', ['tokenHash'])
-    .index('by_family', ['family']),
+    .index('by_family', ['family'])
+    .index('by_grantId', ['grantId']),
 
   docRevisions: defineTable({
     docId: v.id('docs'),
@@ -900,7 +922,10 @@ export default defineSchema({
     .index('by_issueId', ['issueId'])
     .index('by_threadId', ['threadId'])
     .index('by_chainRootId', ['chainRootId'])
-    .index('by_requesterKeyId', ['requesterKeyId']),
+    .index('by_requesterKeyId', ['requesterKeyId'])
+    // The runs of one channel and of one project, for deleting them (lib/purge.ts).
+    .index('by_channelId', ['channelId'])
+    .index('by_projectId', ['projectId']),
 
   /* A conversation an agent keeps across runs: a follow-up @mention in the same thread (or about the
      same issue) resumes its CLI session on the device, with its memory, instead of starting fresh.
@@ -964,7 +989,10 @@ export default defineSchema({
     invited: v.optional(v.boolean()), // an invited agent rather than one of the owner's devices
     device: v.optional(v.string()),
     found: v.optional(v.array(v.object({ name: v.string(), ready: v.boolean(), note: v.optional(v.string()) }))),
-  }).index('by_codeHash', ['codeHash']),
+  })
+    .index('by_codeHash', ['codeHash'])
+    // The pairings of one workspace, for deleting it (lib/purge.ts).
+    .index('by_workspaceId', ['workspaceId']),
 
   // The inbox: things a member should look at, each one actionable.
   notifications: defineTable({
@@ -988,7 +1016,14 @@ export default defineSchema({
     channelId: v.optional(v.id('channels')),
     readAt: v.optional(v.number()),
     doneAt: v.optional(v.number()),
-  }).index('by_recipientId_and_doneAt', ['recipientId', 'doneAt']),
+  })
+    .index('by_recipientId_and_doneAt', ['recipientId', 'doneAt'])
+    // One index for each thing an item points at, so deleting it finds the items about it (lib/purge.ts).
+    .index('by_messageId', ['messageId'])
+    .index('by_issueId', ['issueId'])
+    .index('by_docId', ['docId'])
+    .index('by_runId', ['runId'])
+    .index('by_channelId', ['channelId']),
   /* History: a user's own chat transcripts from Claude Code, Codex and the like,
      imported by the local CLI. Private to `userId`: no member of any workspace
      ever reads these, and nothing here is shared. */
@@ -1077,4 +1112,22 @@ export default defineSchema({
     .index('by_sessionId', ['sessionId'])
     .index('by_userId_and_project_and_at', ['userId', 'project', 'at'])
     .searchIndex('search_items', { searchField: 'text', filterFields: ['userId', 'type', 'project'] }),
+
+  /* A record that something was deleted for good (lib/purge.ts): ids and counts only, never a name,
+     a title or any content. One row for each purge, written as it starts and finished with its last
+     batch. `by` is whoever asked, and absent when the service started the purge itself. A purge
+     inside a workspace carries `workspaceId`, so its row goes when the workspace does; the row for
+     a workspace or an account has none, and stays. `rows` counts the app's rows removed, `files` the
+     stored files, and `bytes` their size. */
+  deletions: defineTable({
+    kind: deletionKind,
+    rootId: v.string(),
+    workspaceId: v.optional(v.id('workspaces')),
+    by: v.optional(v.union(v.id('members'), v.id('users'))),
+    startedAt: v.number(),
+    finishedAt: v.optional(v.number()),
+    rows: v.number(),
+    files: v.number(),
+    bytes: v.number(),
+  }).index('by_workspaceId', ['workspaceId']),
 });
