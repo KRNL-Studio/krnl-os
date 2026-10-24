@@ -4,6 +4,7 @@
    the same questions: isLoading, user, getAccessToken, signIn, signOut. */
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { authPost, type User } from './api';
+import { forgetExports } from '../export/staging';
 
 export type { User };
 
@@ -116,6 +117,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     } finally {
       token.current = null;
       setState({ isLoading: false, user: null });
+      await forgetExports();
       window.location.assign('/');
     }
   }, []);

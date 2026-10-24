@@ -98,6 +98,21 @@ const finished = (tx: IDBTransaction) =>
 /** Whether this browser can keep an export between visits. */
 export const canStage = () => typeof indexedDB !== 'undefined';
 
+/** Deletes every export this browser kept, finished or not. Signing out calls it, so a stopped export does not
+ *  leave a workspace's rows behind on a shared computer. It waits a moment at most: the page is about to go. */
+export function forgetExports(): Promise<void> {
+  if (!canStage()) return Promise.resolve();
+  return new Promise((resolve) => {
+    setTimeout(resolve, 1500);
+    try {
+      const request = indexedDB.deleteDatabase(DB);
+      request.onsuccess = request.onerror = request.onblocked = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
 /** Staging in IndexedDB. A chunk is keyed by its run, its path and its number, so a path reads back in order. */
 export function indexedDbStaging(): Staging {
   let opened: Promise<IDBDatabase> | null = null;
