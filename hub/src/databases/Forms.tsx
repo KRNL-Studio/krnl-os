@@ -5,6 +5,7 @@ import { api } from '../../convex/_generated/api';
 import type { Doc, Id } from '../../convex/_generated/dataModel';
 import type { FormField } from '../../convex/databaseForms';
 import { automatic, type Values } from '../../shared/databases';
+import { FORM_DAILY_DEFAULT, FORM_DAILY_MAX } from '../../shared/databaseFormHtml';
 import { DropdownMenuItem } from '@/components/ui/dropdown-menu';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
@@ -97,6 +98,7 @@ function FormBuilder({
   const [defaults, setDefaults] = useState<Values>(form?.defaults ?? {});
   const [thankYou, setThankYou] = useState(form?.thankYou ?? 'Thank you. Your response has been received.');
   const [redirect, setRedirect] = useState(form?.redirect ?? '');
+  const [dailyLimit, setDailyLimit] = useState(String(form?.dailyLimit ?? FORM_DAILY_DEFAULT));
   const [busy, setBusy] = useState(false);
   const save = useMutation(api.databaseForms.save);
   const publish = useMutation(api.databaseForms.publish);
@@ -224,6 +226,25 @@ function FormBuilder({
         value={redirect}
         onChange={(e) => setRedirect(e.target.value)}
       />
+      <div className="space-y-2">
+        <label className="block text-base" htmlFor="form-daily-limit">
+          Responses per day
+        </label>
+        <Input
+          id="form-daily-limit"
+          type="number"
+          inputMode="numeric"
+          min={1}
+          max={FORM_DAILY_MAX}
+          className="max-w-40"
+          aria-describedby="form-daily-limit-help"
+          value={dailyLimit}
+          onChange={(e) => setDailyLimit(e.target.value)}
+        />
+        <p id="form-daily-limit-help" className="text-sm text-muted-foreground">
+          The public link stops taking answers once it has this many in a day. The count starts again every 24 hours.
+        </p>
+      </div>
       <Button
         disabled={busy}
         size="sm"
@@ -237,6 +258,7 @@ function FormBuilder({
               defaults,
               thankYou,
               redirect: redirect || undefined,
+              dailyLimit: dailyLimit.trim() ? Number(dailyLimit) : FORM_DAILY_DEFAULT,
             });
             saved(id);
             toast.success('Form saved');

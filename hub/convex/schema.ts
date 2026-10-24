@@ -126,6 +126,8 @@ export default defineSchema({
     defaults: v.any(),
     thankYou: v.string(),
     redirect: v.optional(v.string()),
+    // Accepted submissions a day; the default is FORM_DAILY_DEFAULT (databaseFormLimits.ts).
+    dailyLimit: v.optional(v.number()),
     enabled: v.boolean(),
     tokenHash: v.optional(v.string()),
     token: v.optional(v.string()),

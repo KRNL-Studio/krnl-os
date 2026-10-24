@@ -6,7 +6,8 @@ import { addFor, databaseFor, ensurePageFor } from './databases';
 import { validateCell, validateValues } from './lib/databaseValues';
 import { parseCell, type Values, type Property } from '../shared/databases';
 import { callerKey, sha256 } from './keys';
-import { formLimiter } from './databaseFormLimits';
+import { formLimiter, roomToday } from './databaseFormLimits';
+import { FORM_DAILY_DEFAULT, FORM_DAILY_MAX, FORM_TEXT_LIMIT } from '../shared/databaseFormHtml';
 import { notify } from './lib/notify';
 import { presetRelations } from './lib/databaseRelations';
 import { validPresets } from './databaseTemplates';
@@ -53,6 +54,7 @@ export const save = mutation({
     defaults: v.any(),
     thankYou: v.string(),
     redirect: v.optional(v.string()),
+    dailyLimit: v.optional(v.number()),
   },
   returns: v.id('databaseForms'),
   handler: async (ctx, a) => {
@@ -84,6 +86,11 @@ export const save = mutation({
         fail('bad_request', 'Use an http or https redirect');
       }
     }
+    if (
+      a.dailyLimit !== undefined &&
+      (!Number.isInteger(a.dailyLimit) || a.dailyLimit < 1 || a.dailyLimit > FORM_DAILY_MAX)
+    )
+      fail('bad_request', `Allow between 1 and ${FORM_DAILY_MAX.toLocaleString('en-GB')} responses a day`);
     const patch = {
       name: a.name.trim(),
       fields: a.fields,
@@ -91,10 +98,12 @@ export const save = mutation({
       thankYou: a.thankYou || 'Thank you. Your response has been received.',
       redirect: a.redirect || undefined,
     };
+    const dailyLimit = a.dailyLimit;
     const forms = await listFormsFor(ctx, me, a.databaseId);
     if (a.formId) {
       const form = forms.find((f) => f._id === a.formId) ?? fail('not_found', 'No such form');
-      await ctx.db.patch('databaseForms', form._id, patch);
+      // Leaving the limit out keeps the one the form has.
+      await ctx.db.patch('databaseForms', form._id, { ...patch, dailyLimit: dailyLimit ?? form.dailyLimit });
       await ctx.db.patch('members', form.actorId, { name: `Form: ${patch.name}` });
       return form._id;
     }
@@ -109,6 +118,7 @@ export const save = mutation({
       workspaceId: me.workspaceId,
       databaseId: a.databaseId,
       ...patch,
+      dailyLimit,
       enabled: false,
       actorId,
     });
@@ -215,6 +225,16 @@ export const publicForm = internalQuery({
     };
   },
 });
+/** A hit on the bot trap. It is counted for the form on its own and never touches the budgets people share. */
+export const trap = internalMutation({
+  args: { token: v.string() },
+  returns: v.null(),
+  handler: async (ctx, a) => {
+    const current = await active(ctx, a.token);
+    if (current) await formLimiter.limit(ctx, 'formTrapped', { key: current.form._id });
+    return null;
+  },
+});
 export const attempt = internalMutation({
   args: { token: v.string() },
   returns: v.union(v.literal('ok'), v.literal('limited'), v.literal('unavailable')),
@@ -237,11 +257,11 @@ export const submit = internalMutation({
     if (!current) fail('not_found', 'This form is no longer available');
     const { form, database, publisher } = current;
     if (!a.values || typeof a.values !== 'object' || Array.isArray(a.values) || Object.keys(a.values).length > 100)
-      fail('bad_request', 'Invalid submission');
+      return { invalid: true as const };
     const values: Values = {};
     const errors: Record<string, string> = {};
-    for (const key of Object.keys(a.values))
-      if (!form.fields.some((f) => f.propertyId === key)) fail('bad_request', 'Unknown field');
+    // Only the form's own questions are read. An answer to one that was removed since the page loaded, or
+    // to a property the form never showed, is left out; it cannot reach a hidden property.
     for (const f of form.fields) {
       const p: Property = database.properties.find((p) => p.id === f.propertyId)!;
       const raw = Object.prototype.hasOwnProperty.call(a.values, f.propertyId) ? a.values[f.propertyId] : undefined;
@@ -253,6 +273,11 @@ export const submit = internalMutation({
         (Array.isArray(raw) && raw.length === 0);
       if (empty && f.required) errors[p.id] = 'Please answer this question.';
       if (empty) continue;
+      const longest = p.type === 'text' ? FORM_TEXT_LIMIT : 2000;
+      if (typeof raw === 'string' && raw.length > longest) {
+        errors[p.id] = `Use at most ${longest.toLocaleString('en-GB')} characters.`;
+        continue;
+      }
       try {
         values[p.id] = validateCell(p, typeof raw === 'string' ? parseCell(raw, p) : raw);
       } catch {
@@ -274,6 +299,10 @@ export const submit = internalMutation({
     if (Object.keys(errors).length) return { errors };
     const defaults = await presetRelations(ctx, publisher, database.properties, form.defaults);
     validateValues(database.properties, { ...values, ...defaults });
+    // The day's allowance is used up only by a response that is saved: anything that throws below rolls
+    // this back with the rest.
+    if (!(await roomToday(ctx, form._id, form.dailyLimit ?? FORM_DAILY_DEFAULT))) return { full: true as const };
+    await formLimiter.limit(ctx, 'formDaily', { key: form._id });
     const result = await addFor(
       ctx,
       publisher,

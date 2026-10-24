@@ -20,6 +20,15 @@ import { parseFormula, formulaDependencies } from '../../shared/databaseFormula'
 import { fail } from './access';
 
 const key = /^[a-zA-Z][a-zA-Z0-9_-]{0,63}$/;
+
+// An email address as people write one: dotted words before the @ (any letter or digit, and the
+// punctuation RFC 5322 allows), then two or more dotted labels of letters, digits and hyphens. Markup,
+// quotes, spaces and commas are refused. The length is checked first, so the pattern never sees a long input.
+const ATOM = "[\\p{L}\\p{N}!#$%&'*+/=?^_`{|}~-]+";
+const LABEL = '[\\p{L}\\p{N}](?:[\\p{L}\\p{N}-]{0,61}[\\p{L}\\p{N}])?';
+const EMAIL = new RegExp(`^${ATOM}(?:\\.${ATOM})*@${LABEL}(?:\\.${LABEL})+$`, 'u');
+export const validEmail = (value: string) => value.length <= 254 && EMAIL.test(value);
+
 export function validateProperties(properties: Property[]) {
   if (
     !Array.isArray(properties) ||
@@ -150,7 +159,7 @@ export function validateCell(p: Property, value: unknown): CellValue {
       fail('bad_request', `${p.name} needs text`);
     if (['select', 'status'].includes(p.type) && !p.settings?.options?.some((o) => o.id === value))
       fail('bad_request', 'Unknown option');
-    if (p.type === 'email' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(value)) fail('bad_request', 'Invalid email');
+    if (p.type === 'email' && !validEmail(value)) fail('bad_request', 'Invalid email');
     if (p.type === 'phone' && !/^\+?[0-9() .-]{5,30}$/.test(value)) fail('bad_request', 'Invalid phone');
     if (p.type === 'url') {
       try {
