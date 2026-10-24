@@ -75,7 +75,7 @@ export function fileStorage(sql: Db, schema: string, secret: string, blobs: Blob
       const target = blobs.driver(blobs.write);
       const fileId = randomUUID(); const key = target.key(fileId, workspaceId);
       const info = { size: file.size, sha256: hexOfBase64(file.sha256), contentType: file.contentType ?? 'application/octet-stream' };
-      if (target.store === 'r2') await noteBlob(sql, schema, 'upload', key, fileId, workspaceId);
+      if (target.store === 'r2') await sql.begin('read write', (tx) => noteBlob(tx, schema, 'upload', key, fileId, workspaceId));
       if (target.store === file.store) await target.copy(db, file.key, key, info);
       else await target.put(db, key, await blobs.driver(file.store).open(file.key, file.size, { start: 0, end: file.size - 1 }), info);
       return { path: fileId, store: target.store, key };
@@ -114,7 +114,7 @@ async function storeNew(tx: Tx, sql: Db, schema: string, blobs: Blobs, f: { work
   await reserveStorage(tx, schema, blobs, f.workspaceId, f.size, f.uploadId);
   const driver = blobs.driver(blobs.write);
   const fileId = randomUUID(); const key = driver.key(fileId, f.workspaceId);
-  if (driver.store === 'r2') await noteBlob(sql, schema, 'upload', key, fileId, f.workspaceId);
+  if (driver.store === 'r2') await sql.begin('read write', (tx) => noteBlob(tx, schema, 'upload', key, fileId, f.workspaceId));
   await driver.put(tx, key, source, { size: f.size, sha256: f.sha256, contentType: f.contentType });
   return recordUpload({
     path: fileId, store: driver.store, key, workspaceId: f.workspaceId, owner: f.owner,
@@ -132,7 +132,7 @@ export async function handleUpload(sql: Db, schema: string, secret: string, req:
     const body = await boundedBody(req, SMALL_MAX_BYTES);
     const contentType = validContentType(req.headers.get('content-type') ?? 'application/octet-stream');
     // Single use. The nonce is claimed before any bytes are written and stays claimed, even if the write fails.
-    const claimed = await sql.unsafe(`insert into ${schema}.file_upload_nonces (nonce) values ($1) on conflict do nothing returning nonce`, [nonce]);
+    const claimed = await sql.begin('read write', (tx) => tx.unsafe(`insert into ${schema}.file_upload_nonces (nonce) values ($1) on conflict do nothing returning nonce`, [nonce]));
     if (!claimed.length) throw new FileError('This upload link has already been used', 403);
     const storageId = await runStorageMutation(newRoot(null), (_ctx, tx) => storeNew(tx, sql, schema, blobs, {
       workspaceId: grant.workspace, owner: grant.owner, size: body.length, sha256: digest(body), contentType, grant,
@@ -214,7 +214,7 @@ export type AttachmentDeps = {
 };
 
 export async function cleanupExpiredUploads(sql: Db, schema: string): Promise<void> {
-  await sql.unsafe(`delete from ${schema}.file_uploads where id in (select id from ${schema}.file_uploads where expires_at <= now() order by expires_at limit 100)`);
+  await sql.begin('read write', (tx) => tx.unsafe(`delete from ${schema}.file_uploads where id in (select id from ${schema}.file_uploads where expires_at <= now() order by expires_at limit 100)`));
 }
 
 /** The chunks of an unfinished upload, one at a time, so a whole file never has to sit in memory. */
@@ -240,7 +240,7 @@ export async function sweepFiles(sql: Db, schema: string, blobs: Blobs, batch = 
   const stale = await sql.unsafe(`select d.id, d.doc from ${schema}.documents d where d.tbl = '_storage' and d.creation_time < $1 and ${unclaimed} order by d.creation_time limit $2`, [cutoff, batch]) as unknown as { id: string; doc: Record<string, any> }[];
   for (const row of stale) {
     try {
-      const done = await sql.begin('isolation level serializable', async (tx) => {
+      const done = await sql.begin('isolation level serializable read write', async (tx) => {
         // Checked again inside the transaction: an attachment may have claimed it since the scan.
         const still = await tx.unsafe(`select d.id from ${schema}.documents d where d.id = $1 and d.tbl = '_storage' and ${unclaimed}`, [row.id]);
         if (!still.length) return false;
@@ -257,7 +257,7 @@ export async function sweepFiles(sql: Db, schema: string, blobs: Blobs, batch = 
   for (const d of deletes) {
     try {
       await blobs.driver('r2').remove(d.object_key);
-      await sql.unsafe(`delete from ${schema}.file_blobs where object_key = $1`, [d.object_key]);
+      await sql.begin('read write', (tx) => tx.unsafe(`delete from ${schema}.file_blobs where object_key = $1`, [d.object_key]));
       objectsRemoved++;
     } catch (e) { console.error('file sweep: could not remove an object', e); }
   }
@@ -268,13 +268,13 @@ export async function sweepFiles(sql: Db, schema: string, blobs: Blobs, batch = 
     try {
       const committed = await sql.unsafe(`select 1 from ${schema}.documents where tbl = '_storage' and doc->>'path' = $1`, [u.file_id]);
       if (!committed.length) { await blobs.driver('r2').remove(u.object_key); objectsRemoved++; }
-      await sql.unsafe(`delete from ${schema}.file_blobs where object_key = $1`, [u.object_key]);
+      await sql.begin('read write', (tx) => tx.unsafe(`delete from ${schema}.file_blobs where object_key = $1`, [u.object_key]));
       intentsCleared++;
     } catch (e) { console.error('file sweep: could not clear an upload', e); }
   }
 
   // 4. Upload links expire after an hour; their nonces are only needed for that long.
-  await sql.unsafe(`delete from ${schema}.file_upload_nonces where created_at < now() - interval '2 hours'`);
+  await sql.begin('read write', (tx) => tx.unsafe(`delete from ${schema}.file_upload_nonces where created_at < now() - interval '2 hours'`));
   return { released, objectsRemoved, intentsCleared };
 }
 
@@ -297,7 +297,7 @@ export async function handleAttachment(req: Request, deps: AttachmentDeps): Prom
       if (!hash) throw new FileError('A SHA-256 digest is required', 400);
       const target = await runQuery(callerRoot(trusted), { component: '', udfPath: 'filesAccess:canUpload' }, { docId: a.docId, ...(trusted.credential ? { credential: trusted.credential } : {}) });
       const id = randomUUID(); const key = randomBytes(32).toString('base64url'); const name = attachmentName(a.name); const type = validContentType(a.contentType);
-      await sql.begin(async tx => {
+      await sql.begin('read write', async tx => {
         // Serialize the bounded per-owner quota, including simultaneous start requests.
         await tx.unsafe('select pg_advisory_xact_lock(hashtext($1))', [ownerHash]);
         const count = await tx.unsafe(`select count(*)::int as count from ${schema}.file_uploads where owner_hash=$1 and storage_id is null and expires_at > now()`, [ownerHash]) as unknown as { count: number }[];

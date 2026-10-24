@@ -150,7 +150,7 @@ function postgresDriver(sql: Db, schema: string): BlobDriver {
       return rows[0] ? { size: Number(rows[0].size), sha256: null } : null;
     },
     async remove(key) {
-      await sql.unsafe(`delete from ${schema}.files where id = $1`, [key]);
+      await sql.begin('read write', (tx) => tx.unsafe(`delete from ${schema}.files where id = $1`, [key]));
     },
   };
 }

@@ -86,10 +86,10 @@ export async function migrateFilesToR2(o: MigrationOptions): Promise<MigrationSu
         if (!back || back.size !== bytes.length || back.sha256 !== digest) throw new Error('the R2 object does not read back intact');
         // Marked only now, after verification. The condition keeps a concurrent upload's own marking intact.
         const patch = { store: 'r2', key, ...(workspaceId ? { workspaceId } : {}) };
-        await sql.unsafe(
+        await sql.begin('read write', (tx) => tx.unsafe(
           `update ${schema}.documents set doc = doc || $2::text::jsonb where id = $1 and tbl = '_storage' and coalesce(doc->>'store', 'postgres') = 'postgres'`,
           [row.storage_id, JSON.stringify(patch)],
-        );
+        ));
       } catch (e) {
         summary.problems++;
         log(`skipped ${row.storage_id}: ${(e as Error).message}`);
@@ -129,7 +129,7 @@ export async function purgePostgres(o: MigrationOptions): Promise<MigrationSumma
           summary.wouldPurge++;
           continue;
         }
-        await sql.unsafe(`delete from ${schema}.files where id = $1`, [row.id]);
+        await sql.begin('read write', (tx) => tx.unsafe(`delete from ${schema}.files where id = $1`, [row.id]));
         summary.purged++;
       } catch (e) {
         summary.problems++;

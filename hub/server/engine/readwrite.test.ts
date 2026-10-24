@@ -2,16 +2,21 @@
 // transaction pooler, stayed on the app's only pooled connection and every write failed for 100
 // seconds. These tests carry that setting on the connection the engine uses and check that writes
 // still commit, because the engine begins every write transaction `read write`.
-import { randomUUID } from 'node:crypto';
+// KOB-58 extends this to the writes outside the engine: uploads, stored bytes, the rate limit and the sweeps.
+import { createHash, randomUUID } from 'node:crypto';
 import { actionGeneric } from 'convex/server';
 import postgres from 'postgres';
 import { afterAll, beforeAll, expect, test } from 'vitest';
 import { api, internal } from '../../convex/_generated/api';
-import { fileStorage } from '../files';
+import { createBlobs } from '../blobs';
+import { startFakeR2 } from '../fake-r2';
+import { cleanupExpiredUploads, fileStorage, handleAttachment, handleUpload, ORPHAN_AFTER_MS, sweepFiles } from '../files';
 import { moduleLoaders } from '../modules';
+import { purgeRpcCalls, takeRpcCalls } from '../rpcLimit';
 import {
   cleanupWriteReceipts,
   configure,
+  copyStoredFile,
   newRoot,
   pathOf,
   purgeJobs,
@@ -170,4 +175,108 @@ test('deleting a stored file outside a transaction commits the metadata and the 
   expect(await other.unsafe(`select 1 from ${schema}.documents where id = $1`, [storageId])).toHaveLength(1);
   await act('probe:drop', { storageId });
   expect(await other.unsafe(`select 1 from ${schema}.documents where id = $1`, [storageId])).toHaveLength(0);
+});
+
+// KOB-58. Writes outside the engine, run while the engine's connection carries the leaked setting.
+const bytesOf = async (storageId: string) => {
+  const rows = await other.unsafe(
+    `select f.content from ${schema}.documents d join ${schema}.files f on f.id = d.doc->>'key' where d.id = $1`,
+    [storageId],
+  );
+  return rows[0] ? Buffer.from(rows[0].content) : null;
+};
+
+/** An upload through the public endpoint, on the leaked connection. */
+async function uploadOnLeak(bytes: Buffer): Promise<string> {
+  const url = await fileStorage(other, schema, secret).uploadUrl({ target: 'doc', owner: 'Rohit', workspace: workspaceId });
+  const res = await handleUpload(leaked, schema, secret, new Request(url, { method: 'POST', headers: { 'content-type': 'text/plain' }, body: new Uint8Array(bytes) }));
+  expect(res.status).toBe(200);
+  return ((await res.json()) as { storageId: string }).storageId;
+}
+
+test('an upload is stored on the leaked connection, nonce and bytes', async () => {
+  const storageId = await uploadOnLeak(Buffer.from('written under the leak'));
+  expect(await bytesOf(storageId)).toEqual(Buffer.from('written under the leak'));
+});
+
+/** A stored file written on the clean connection, so a test of one write does not depend on another. */
+async function seedOnClean(bytes: Buffer): Promise<string> {
+  const key = randomUUID();
+  const storageId = randomUUID();
+  await other.unsafe(`insert into ${schema}.files (id, content, content_type, size) values ($1, $2, 'text/plain', $3)`, [key, bytes, bytes.length]);
+  await other.unsafe(
+    `insert into ${schema}.documents (id, tbl, creation_time, doc) values ($1, '_storage', $2, $3::text::jsonb)`,
+    [storageId, Date.now(), JSON.stringify({ path: key, store: 'postgres', key, workspaceId, owner: 'Rohit', size: bytes.length, sha256: createHash('sha256').update(bytes).digest('base64'), contentType: 'text/plain' })],
+  );
+  return storageId;
+}
+
+test('a stored file is copied on the leaked connection', async () => {
+  const storageId = await seedOnClean(Buffer.from('copied under the leak'));
+  const copy = await runInlineMutation(newRoot(rohit), () => copyStoredFile(storageId, { workspaceId, owner: userId }));
+  expect(await bytesOf(copy)).toEqual(Buffer.from('copied under the leak'));
+});
+
+test('stored bytes are deleted on the leaked connection', async () => {
+  const key = randomUUID();
+  await other.unsafe(`insert into ${schema}.files (id, content, content_type, size) values ($1, $2, 'text/plain', 3)`, [key, Buffer.from('abc')]);
+  await createBlobs(leaked, schema, null).driver('postgres').remove(key);
+  expect(await other.unsafe(`select 1 from ${schema}.files where id = $1`, [key])).toHaveLength(0);
+});
+
+test('an attachment upload starts on the leaked connection', async () => {
+  const docId = await runMutation(newRoot(rohit), pathOf(api.docs.create), { workspaceId, title: 'Notes' });
+  const bytes = Buffer.from('hello');
+  const start = await handleAttachment(
+    new Request('https://krnl.test/api/attachments/start', {
+      method: 'POST',
+      body: JSON.stringify({ docId, name: 'hello.txt', contentType: 'text/plain', size: bytes.length, sha256: createHash('sha256').update(bytes).digest('hex') }),
+    }),
+    { sql: leaked, schema, secret, authenticate: async () => ({ identity: rohit }) },
+  );
+  expect(start?.status).toBe(200);
+  const { uploadId } = (await start!.json()) as { uploadId: string };
+  expect(await other.unsafe(`select 1 from ${schema}.file_uploads where id = $1`, [uploadId])).toHaveLength(1);
+});
+
+test('the rate limit keeps counting on the leaked connection, and its purge runs', async () => {
+  const caller = `u:${randomUUID()}`;
+  const now = Date.now();
+  const allowed: boolean[] = [];
+  for (let i = 0; i < 3; i++) allowed.push((await takeRpcCalls(leaked, schema, caller, 1, now, 2)).ok);
+  expect(allowed).toEqual([true, true, false]);
+  const stale = `${caller}:stale`;
+  await takeRpcCalls(leaked, schema, stale, 1, now - 3 * 60 * 60_000, 2);
+  await purgeRpcCalls(leaked, schema, now);
+  expect(await other.unsafe(`select 1 from ${schema}.rpc_calls where caller = $1`, [stale])).toHaveLength(0);
+  expect(await other.unsafe(`select 1 from ${schema}.rpc_calls where caller = $1`, [caller])).toHaveLength(1);
+});
+
+test('expired uploads are cleared, and the file sweep releases an unclaimed file, on the leaked connection', async () => {
+  await expect(cleanupExpiredUploads(leaked, schema)).resolves.toBeUndefined();
+  // Unclaimed for longer than the orphan window, so the sweep's serializable transaction has to run.
+  const stale = await seedOnClean(Buffer.from('unclaimed'));
+  await other.unsafe(`update ${schema}.documents set creation_time = $2 where id = $1`, [stale, Date.now() - ORPHAN_AFTER_MS - 60_000]);
+  await expect(sweepFiles(leaked, schema, createBlobs(leaked, schema, null))).resolves.toMatchObject({ released: 1 });
+  expect(await other.unsafe(`select 1 from ${schema}.documents where id = $1`, [stale])).toHaveLength(0);
+});
+
+test('an upload to R2 notes its bytes, then stores them, on a pool that defaults to read only', async () => {
+  const fake = await startFakeR2('krnl-readwrite');
+  // Every connection in this pool starts read only, and it has more than one, as the R2 path needs: the note goes on its own connection.
+  const pool = postgres(DB, { max: 3, onnotice: () => {}, prepare: false, connection: { default_transaction_read_only: true } });
+  try {
+    expect((await pool.unsafe('show default_transaction_read_only'))[0].default_transaction_read_only).toBe('on');
+    const blobs = createBlobs(pool, schema, { endpoint: fake.endpoint, bucket: fake.bucket, ...fake.credentials });
+    const url = await fileStorage(other, schema, secret, blobs).uploadUrl({ target: 'doc', owner: 'Rohit', workspace: workspaceId });
+    const res = await handleUpload(pool, schema, secret, new Request(url, { method: 'POST', headers: { 'content-type': 'text/plain' }, body: new Uint8Array(Buffer.from('to R2')) }), blobs);
+    expect(res.status).toBe(200);
+    const { storageId } = (await res.json()) as { storageId: string };
+    const [{ key }] = await other.unsafe(`select doc->>'key' as key from ${schema}.documents where id = $1`, [storageId]);
+    expect(fake.objects.get(key)?.body.toString()).toBe('to R2');
+    expect(await other.unsafe(`select 1 from ${schema}.file_blobs where object_key = $1`, [key])).toHaveLength(1);
+  } finally {
+    await pool.end();
+    await fake.close();
+  }
 });
