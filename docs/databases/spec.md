@@ -116,7 +116,7 @@ All three sources land as normal databases. Re-importing updates matching rows i
 
 | Source | How it works | Phase |
 | --- | --- | --- |
-| CSV | Drop a file; Atlas guesses each column's type (number, date, select, email); you confirm or change the mapping; rows import in batches with progress; a key column turns repeats into updates | 1 |
+| CSV | Drop a file; Atlas guesses each column's type (number, date, select, email); you confirm or change the mapping; the server checks every row, then adds them in batches with progress, as one batch that Undo reverts; a file with a bad row writes nothing and lists each row to fix; a key column turns repeats into updates | 1 |
 | Paste from Sheets | Paste a copied range into a table view; it fills cells and adds rows | 1 |
 | Google Sheets, one-time | Paste a public Sheet link (Anyone with the link → Viewer); Atlas fetches its CSV export, lets you select a tab and imports through the CSV mapping flow. No Google credentials required | 2 |
 | Google Sheets, live sync | A database stays in step with a Sheet both ways, every few minutes | 3 |

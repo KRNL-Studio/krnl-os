@@ -423,3 +423,59 @@ test('a CSV export of titles and options that hold commas imports back whole', a
   const again = await owner.query(api.databaseExport.archivePage, { databaseId: database });
   expect(again.rows.find((r: any) => r._id === two.ids[0])!.values.rel).toEqual([people.ids[2], people.ids[1]]);
 });
+test('agents write plain numbers; ones that read two ways are refused, not guessed (KOB-34)', async () => {
+  const { database, call, read } = await fixture();
+  const fine = ['25', '1.5', '-3', '.5', '7000', '₹1500.50', '1e3', ' 42 ', '50%'];
+  const { ids } = await call('db_rows_add', {
+    database,
+    rows: fine.map((Amount, i) => ({ Name: `Fine ${i}`, Amount })),
+  });
+  const stored = (await read('db_query', { database, sorts: [{ property: 'Name', direction: 'asc' }] })).rows.map(
+    (row: any) => row.values.Amount,
+  );
+  expect(stored).toEqual([25, 1.5, -3, 0.5, 7000, 1500.5, 1000, 42, 0.5]);
+  expect(ids).toHaveLength(fine.length);
+  for (const Amount of ['1,5', '7 000', '1,000', '1,25,000', '1 000.5', '1.2.3', 'abc'])
+    await expect(call('db_rows_add', { database, rows: [{ Name: 'Ambiguous', Amount }] }), Amount).rejects.toThrow(
+      /plain number/,
+    );
+  // The refusal says what to write instead, and nothing was stored.
+  await expect(call('db_rows_add', { database, rows: [{ Name: 'Ambiguous', Amount: '1,5' }] })).rejects.toThrow(
+    /1\.5 or 7000/,
+  );
+  expect((await read('db_query', { database })).total).toBe(fine.length);
+  // Updates and filters read text the same way.
+  await expect(call('db_rows_update', { database, row_ids: [ids[0]], values: { Amount: '7 000' } })).rejects.toThrow(
+    /plain number/,
+  );
+  await expect(
+    read('db_query', { database, filters: { property: 'Amount', op: 'gt', value: '1,5' } }),
+  ).rejects.toThrow(/plain number/);
+});
+
+test('agents cannot write a blank title (KOB-34)', async () => {
+  const { database, call, read } = await fixture();
+  const { ids } = await call('db_rows_add', { database, rows: [{ Name: 'Keep me' }] });
+  for (const Name of ['', '   ', '\n'])
+    await expect(call('db_rows_add', { database, rows: [{ Name, Amount: 1 }] }), JSON.stringify(Name)).rejects.toThrow(
+      /Name is required/,
+    );
+  await expect(call('db_rows_add', { database, rows: [{ Name: null }] })).rejects.toThrow(/required/);
+  await expect(call('db_rows_update', { database, row_ids: [ids[0]], values: { Name: '  ' } })).rejects.toThrow(
+    /Name is required/,
+  );
+  const rows = (await read('db_query', { database })).rows;
+  expect(rows.map((row: any) => row.values.Name)).toEqual(['Keep me']);
+});
+
+test('db_query groups carry option labels, as the rows do (KOB-34)', async () => {
+  const { database, call, read } = await fixture();
+  await call('db_rows_add', {
+    database,
+    rows: [{ Name: 'A', Status: 'New' }, { Name: 'B', Status: 'New' }, { Name: 'C', Status: 'Done' }, { Name: 'D' }],
+  });
+  const result = await read('db_query', { database, group_by: 'Status' });
+  const groups = Object.fromEntries(result.groups.map((g: any) => [String(g.value), g.count]));
+  expect(groups).toEqual({ New: 2, Done: 1, null: 1 });
+  expect(result.rows.find((row: any) => row.values.Name === 'A').values.Status).toBe('New');
+});

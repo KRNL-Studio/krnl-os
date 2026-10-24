@@ -11,7 +11,7 @@ sum(prop("Invoices").prop("Amount"))
 dateBetween(now(), prop("Created"), "days")
 ```
 
-Use quoted text, numbers, `true`, `false`, `null`, and parentheses. Math operators are `+`, `-`, `*`, `/`, `%`, `^`; `+` also joins two text values. Comparisons are `==` (or `=`), `!=`, `>`, `>=`, `<`, `<=`. Values must have compatible types. `and`, `or`, `not` also work as operators; `&&`, `||`, `!` are equivalent. Powers associate to the right. Unary signs bind before powers. Text comparison and `contains` are case-sensitive. Dates compare by time. Division by zero and nonfinite math results are cell errors.
+Use quoted text, numbers, `true`, `false`, `null`, and parentheses. Math operators are `+`, `-`, `*`, `/`, `%`, `^`; `+` also joins two text values. Comparisons are `==` (or `=`), `!=`, `>`, `>=`, `<`, `<=`. Values must have compatible types. A blank number in arithmetic (`+ - * / % ^`, `abs`, `round`, `pow` and the like) gives a blank result, so `prop("Amount") * 1.18` is empty for a row with no amount instead of an error. `and`, `or`, `not` also work as operators; `&&`, `||`, `!` are equivalent. Powers associate to the right. Unary signs bind before powers. Text comparison and `contains` are case-sensitive. Dates compare by time. Division by zero and nonfinite math results are cell errors.
 
 | Function | Meaning |
 | --- | --- |

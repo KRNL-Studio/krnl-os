@@ -59,15 +59,27 @@ async function context(ctx: Ctx, me: Doc<'members'>, a: Args, edit = false) {
     .take(1000);
   return { database, members };
 }
+function strictCell(value: string, property: Property): CellValue {
+  try {
+    return parseCell(value, property, { strict: true });
+  } catch (e) {
+    fail('bad_request', e instanceof Error ? e.message : `${property.name} is not valid`);
+  }
+}
 function valueFor(property: Property, value: unknown, members: Doc<'members'>[]): CellValue {
   const member = (v: string) =>
     members.find((m) => !m.removed && (m._id === v || m.name.toLowerCase() === v.toLowerCase()))?._id ?? v;
   const option = (v: string) =>
     property.settings?.options?.find((o) => o.id === v || o.name.toLowerCase() === v.toLowerCase())?.id ?? v;
   if (value === null) return null;
+  // The title names the row. Text is read as "Untitled" when blank elsewhere, but a program that sends an
+  // empty name has made a mistake, and an unnamed row cannot be found again.
+  if (property.type === 'title' && typeof value === 'string' && !value.trim())
+    fail('bad_request', `${property.name} is required: give the row a title`);
   if (['created_time', 'edited_time'].includes(property.type) && typeof value === 'string') return Date.parse(value);
   if (['created_by', 'edited_by'].includes(property.type) && typeof value === 'string') return member(value);
-  const parsed = typeof value === 'string' ? parseCell(value, property) : (value as CellValue);
+  // Text from an agent is read strictly: a number that could mean two things is refused, not guessed.
+  const parsed = typeof value === 'string' ? strictCell(value, property) : (value as CellValue);
   if (property.type === 'person' && Array.isArray(parsed)) return parsed.map(member);
   if (['select', 'status'].includes(property.type) && typeof parsed === 'string') return option(parsed);
   if (property.type === 'multi_select' && Array.isArray(parsed)) return parsed.map(option);
@@ -181,6 +193,14 @@ function propertyInput(raw: unknown): Property {
       : {}),
   };
 }
+/** A cell as an agent reads it: options by label, everything else as stored. */
+function shown(property: Property | undefined, value: CellValue | undefined): CellValue {
+  if (!property) return value ?? null;
+  const label = (id: string) => property.settings?.options?.find((o) => o.id === id)?.name ?? id;
+  if (['select', 'status'].includes(property.type) && typeof value === 'string') return label(value);
+  if (property.type === 'multi_select' && Array.isArray(value)) return value.map(label);
+  return value ?? null;
+}
 function rowSnapshot(row: Doc<'databaseRows'>) {
   return sha256(
     stableSerialize({
@@ -284,18 +304,14 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
           value,
         ]),
       ),
+      // Groups read like the rows do: an option by its label, never its id (o2).
+      groups: result.groups.map((group) => ({
+        ...group,
+        value: shown(database.properties.find((p) => p.id === request.groupBy), group.value),
+      })),
       rows: result.rows.map((row) => ({
         id: row._id,
-        values: Object.fromEntries(
-          database.properties.map((p: Property) => [
-            p.name,
-            ['select', 'status'].includes(p.type)
-              ? (p.settings?.options?.find((o) => o.id === row.values[p.id])?.name ?? row.values[p.id] ?? null)
-              : p.type === 'multi_select' && Array.isArray(row.values[p.id])
-                ? (row.values[p.id] as string[]).map((id) => p.settings?.options?.find((o) => o.id === id)?.name ?? id)
-                : (row.values[p.id] ?? null),
-          ]),
-        ),
+        values: Object.fromEntries(database.properties.map((p: Property) => [p.name, shown(p, row.values[p.id])])),
         relations: Object.fromEntries(
           Object.entries(row.relations ?? {}).map(([id, value]) => [
             database.properties.find((p) => p.id === id)!.name,

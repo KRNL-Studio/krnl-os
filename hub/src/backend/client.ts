@@ -59,6 +59,8 @@ type Pending = { kind: Kind; name: string; args: any; resolve: (r: Result) => vo
 type Call = { kind: Kind; name: string; args: any; opId?: string };
 
 /** Marks a request that failed in transit, as opposed to an answer from the server. */
+/** Longer than a function may run (a minute), so only a request that has stopped answering is cut off. */
+const REQUEST_TIMEOUT_MS = 90_000;
 const NETWORK = 'network';
 const UNCERTAIN =
   'The connection dropped before the server confirmed this change, so it may or may not have been saved. Check before trying again.';
@@ -216,6 +218,8 @@ export class ConvexReactClient {
         const token = await this.token(attempt > 0);
         const res = await fetch(`${this.base}/api/rpc`, {
           method: 'POST',
+          // A request that never answers would hold up every write behind it, since writes go out one at a time.
+          signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
           headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
           body,
         });

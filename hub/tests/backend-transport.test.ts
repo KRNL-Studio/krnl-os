@@ -128,6 +128,29 @@ test('after a rollback to a server without receipts, a lost write is not sent ag
   await client.close();
 });
 
+test('a request that never answers ends in an error, and the writes behind it still go out (KOB-34)', async () => {
+  const { t, workspaceId, client, serve } = await world();
+  // The first request stalls until its own timeout fires; later ones are answered.
+  const stalled = new AbortController();
+  vi.spyOn(AbortSignal, 'timeout').mockReturnValueOnce(stalled.signal);
+  let first = true;
+  vi.mocked(fetch).mockImplementation((url, init) => {
+    if (!first) return serve(url, init);
+    first = false;
+    return new Promise((_, reject) => init!.signal!.addEventListener('abort', () => reject(init!.signal!.reason)));
+  });
+  const hung = client.mutation(api.channels.create, { workspaceId, name: 'Hung' });
+  const behind = client.mutation(api.channels.create, { workspaceId, name: 'Behind' });
+  await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
+  stalled.abort(new DOMException('The operation timed out.', 'TimeoutError'));
+  await expect(hung).rejects.toThrow(/may or may not/);
+  await behind;
+  const names = await t.run(async (ctx) => (await ctx.db.query('channels').take(10)).map((c) => c.name));
+  expect(names).toContain('behind');
+  expect(names).not.toContain('hung');
+  await client.close();
+});
+
 test('a query that loses one response is sent again', async () => {
   const { projectId, client, serve } = await world();
   let failures = 1;
