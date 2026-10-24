@@ -48,7 +48,10 @@ export const OVERLAY_INTEGRITY = '${release.integrity}';
 }
 
 export type ReleaseOptions = {
+  /** The hub folder the release is written into. */
   hub: string;
+  /** Where the overlay's source is, when not in `hub` (tests). */
+  source?: string;
   version: string;
   /** The commit being built from (the working tree must be clean; the command line checks). */
   commit: string;
@@ -63,7 +66,7 @@ function setVersion(file: string, version: string, count: number) {
 }
 
 /** Builds the overlay once and records it. Refuses a version that exists, or that is not newer. */
-export async function releaseOverlay({ hub, version, commit }: ReleaseOptions) {
+export async function releaseOverlay({ hub, source = hub, version, commit }: ReleaseOptions) {
   if (!VERSION.test(version)) throw new Error(`"${version}" is not a version: use x.y.z, such as 0.2.0`);
   if (!/^[0-9a-f]{40}$/.test(commit)) throw new Error('A release names the commit it is built from');
   const where = layout(hub);
@@ -74,7 +77,7 @@ export async function releaseOverlay({ hub, version, commit }: ReleaseOptions) {
     throw new Error(`Version ${version} is already released and never changes. Release a new version instead.`);
   if (newest && compareVersions(version, newest) <= 0) throw new Error(`Version ${version} is not newer than ${newest}`);
 
-  const { code } = await bundleScript(path.join(hub, OVERLAY_ENTRY));
+  const { code } = await bundleScript(path.join(source, OVERLAY_ENTRY));
   const bad = forbiddenInBundle(code);
   if (bad.length) throw new Error(`The overlay is not self-contained: ${bad.map((v) => `${v.what} at ${v.at}`).join('; ')}`);
 

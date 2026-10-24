@@ -45,8 +45,9 @@ function remember(value: string | null) {
   }
 }
 
-const tell = (message: Reply | Notice) => {
-  if (parentOrigin) window.parent.postMessage({ [TAG]: parentProtocol, ...message }, parentOrigin);
+/** A reply is sent at the version of the request it answers; news, at the version the overlay last spoke. */
+const tell = (message: Reply | Notice, version = parentProtocol) => {
+  if (parentOrigin) window.parent.postMessage({ [TAG]: version, ...message }, parentOrigin);
 };
 
 class CallError extends Error {
@@ -142,7 +143,8 @@ window.addEventListener('message', (e: MessageEvent) => {
     window.parent.postMessage(verdict.refuse, e.origin);
     return;
   }
-  parentProtocol = verdict.serve;
+  const version = verdict.serve;
+  parentProtocol = version;
   if (!parentOrigin) {
     parentOrigin = e.origin;
     token = remembered(parentOrigin);
@@ -150,12 +152,12 @@ window.addEventListener('message', (e: MessageEvent) => {
   }
   if (typeof id !== 'number' || typeof action !== 'string' || !Object.prototype.hasOwnProperty.call(handlers, action)) return;
   handlers[action as Action]((args ?? {}) as Record<string, unknown>).then(
-    (result) => tell({ id, result }),
+    (result) => tell({ id, result }, version),
     (err: unknown) =>
-      tell({
-        id,
-        error: err instanceof CallError ? err.failure : { code: 'error', message: 'KRNL OS could not be reached' },
-      }),
+      tell(
+        { id, error: err instanceof CallError ? err.failure : { code: 'error', message: 'KRNL OS could not be reached' } },
+        version,
+      ),
   );
 });
 

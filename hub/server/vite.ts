@@ -77,6 +77,8 @@ export function devmodeScripts(): Plugin {
           }
           res.setHeader('content-type', 'text/javascript; charset=utf-8');
           res.setHeader('cache-control', PINNED_CACHE_CONTROL);
+          // The page adds it with crossorigin="anonymous", which needs this. Vercel sends it for every static file.
+          res.setHeader('access-control-allow-origin', '*');
           return void res.end(fs.readFileSync(file));
         }
         const entry = DEVMODE_SCRIPTS[pathname.slice(1)];
