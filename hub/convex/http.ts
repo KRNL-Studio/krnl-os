@@ -272,8 +272,14 @@ http.route({
   path: '/api/devmode/frame',
   method: 'GET',
   handler: httpAction(async (ctx, req) => {
-    const site = await ctx.runQuery(internal.devmode.frameSite, { siteId: new URL(req.url).searchParams.get('site') ?? '' });
     const headers = { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store', 'referrer-policy': 'no-referrer', ...BASELINE_HEADERS };
+    const turn = await ctx.runMutation(internal.publicLimits.take, { page: 'devmodeFrame' });
+    if (!turn.ok)
+      return new Response('Too many requests. Wait a minute and try again.', {
+        status: 429,
+        headers: { ...headers, 'content-type': 'text/plain; charset=utf-8', 'content-security-policy': "default-src 'none'; frame-ancestors 'none'", 'retry-after': String(Math.ceil(turn.retryAfter / 1000)) },
+      });
+    const site = await ctx.runQuery(internal.devmode.frameSite, { siteId: new URL(req.url).searchParams.get('site') ?? '' });
     if (!site) return new Response('Dev mode is not set up for this site.', { status: 404, headers: { ...headers, 'content-security-policy': "default-src 'none'; frame-ancestors 'none'" } });
     const data = JSON.stringify(site).replace(/</g, '\\u003c');
     const html = `<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="robots" content="noindex"><title>KRNL OS dev mode</title></head><body><script type="application/json" id="krnl-site">${data}</script><script src="/devmode-frame.js"></script></body></html>`;
