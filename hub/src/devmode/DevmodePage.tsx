@@ -13,7 +13,8 @@ import { Textarea } from '@/components/ui/textarea';
 import { PageHeader } from '@/shell/PageHeader';
 import { homeCrumb } from '@/shell/crumbs';
 import { useProject, useWorkspace } from '@/shell/workspace';
-import { AssigneePicker } from '@/issues/pickers';
+import { AssigneePicker, PriorityPicker } from '@/issues/pickers';
+import { PRIORITIES, priorityOf } from '@/issues/meta';
 import { FolderPicker } from '@/folders/FolderUI';
 import { useFolders } from '@/folders/model';
 import { useMentionables } from '@/chat/Composer';
@@ -21,7 +22,15 @@ import { errorText } from '@/lib/errors';
 import { isMac } from '@/lib/keys';
 import { devmodeShortcut, openWithDevmode } from './open';
 
-type Site = { _id: Id<'sites'>; name: string; origins: string[]; folderId?: Id<'folders'>; assigneeId?: Id<'members'> };
+type Site = {
+  _id: Id<'sites'>;
+  name: string;
+  origins: string[];
+  folderId?: Id<'folders'>;
+  assigneeId?: Id<'members'>;
+  /** What its pins start at: 1 urgent to 4 low. Missing is none. */
+  priority?: number;
+};
 
 /** A project's dev mode sites: where the pencil works, and where its pins go. */
 export function DevmodePage() {
@@ -126,7 +135,8 @@ function SiteCard({
           <h2 className="font-display text-lg font-semibold">{site.name}</h2>
           <p className="text-sm text-muted-foreground">
             Pins go to {site.folderId ? folders.path(site.folderId) : 'the backlog'}
-            {assignee ? `, assigned to ${assignee.name}` : ''}.
+            {assignee ? `, assigned to ${assignee.name}` : ''}
+            {site.priority ? `, ${PRIORITIES[priorityOf(site.priority)].label.toLowerCase()} priority` : ''}.
           </p>
         </div>
         {canManage && (
@@ -184,6 +194,7 @@ function SiteForm({ projectId, site, onDone }: { projectId: Id<'projects'>; site
   const [origins, setOrigins] = useState(site?.origins.join('\n') ?? '');
   const [folderId, setFolderId] = useState<Id<'folders'> | undefined>(site?.folderId);
   const [assigneeId, setAssigneeId] = useState<Id<'members'> | undefined>(site?.assigneeId);
+  const [priority, setPriority] = useState(site?.priority ?? 0);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const who = people.find((p) => p.id === assigneeId);
@@ -199,6 +210,7 @@ function SiteForm({ projectId, site, onDone }: { projectId: Id<'projects'>; site
         origins: origins.split(/[\s,]+/).filter(Boolean),
         folderId,
         assigneeId,
+        priority: priority || undefined,
       });
       onDone();
     } catch (err) {
@@ -253,6 +265,11 @@ function SiteForm({ projectId, site, onDone }: { projectId: Id<'projects'>; site
             value={who ? { _id: who.id, name: who.name, kind: who.kind, avatarUrl: who.avatarUrl } : undefined}
             onChange={(id) => setAssigneeId(id ?? undefined)}
           />
+        </dd>
+        <dt className="text-muted-foreground">Priority</dt>
+        <dd>
+          <PriorityPicker value={priority} onChange={setPriority} />
+          {!priority && <span className="text-sm text-muted-foreground"> Pins start with none</span>}
         </dd>
       </dl>
       {error && (

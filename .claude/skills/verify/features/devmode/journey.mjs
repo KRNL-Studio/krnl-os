@@ -98,16 +98,17 @@ export default async ({ page: tab, state, url, settle, shot, rpc }) => {
     await tab.getByTestId('save').click();
     await tab.waitForTimeout(500);
 
-    // 5. Pencil: C, hover Save, click it, say what is wrong, Enter.
+    // 5. Pencil: Alt+Shift+P, hover Save, click it, say what is wrong, Enter.
     await tab.locator('main h1').click();
-    await tab.keyboard.press('c');
+    await tab.keyboard.press('Alt+Shift+P');
     await tab.getByTestId('save').hover();
     await tab.waitForTimeout(300);
     await shot('devmode-4-pencil-hover');
     await tab.getByTestId('save').click();
     const note = tab.getByRole('textbox', { name: 'What is wrong here?' });
     await note.waitFor();
-    await note.fill('Save does nothing\nThe request fails with a 500 and no message is shown.');
+    await note.fill('The request fails with a 500 and no message is shown.');
+    await tab.getByRole('textbox', { name: 'Title' }).fill('Save does nothing');
     await shot('devmode-5-comment');
     await note.press('Enter');
     const toast = tab.getByRole('status').filter({ hasText: /LAU-\d+ added/ });

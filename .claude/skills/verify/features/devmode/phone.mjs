@@ -34,7 +34,7 @@ export default async ({ page: tab, state, shot, rpc, url, settle }) => {
     await approve.waitFor();
     await popup.screenshot({ path: path.join(process.cwd(), '.verify/evidence/devmode-phone-popup.png') });
     await approve.click();
-    await bar().getByRole('button', { name: 'Pin an element (C)' }).and(tab.locator(':not([disabled])')).waitFor({ timeout: 15_000 }).catch(() => {});
+    await bar().getByRole('button', { name: 'Pin an element' }).and(tab.locator(':not([disabled])')).waitFor({ timeout: 15_000 }).catch(() => {});
     await tab.waitForTimeout(800);
     await onScreen(bar(), 'toolbar');
     check(await bar().getByText('LAU · Verify Owner').isVisible(), 'the toolbar hides the project and name');
@@ -47,7 +47,7 @@ export default async ({ page: tab, state, shot, rpc, url, settle }) => {
       check((await tab.evaluate(() => window.appTouches)) > before, 'the app never hears taps, even without the pencil');
     }
     // Tap the pencil, tap a row, write, add.
-    await press(bar().getByRole('button', { name: 'Pin an element (C)' }));
+    await press(bar().getByRole('button', { name: 'Pin an element' }));
     if (touch) {
       // With the pencil out, a finger still scrolls the page.
       const cdp = await tab.context().newCDPSession(tab);
@@ -79,7 +79,8 @@ export default async ({ page: tab, state, shot, rpc, url, settle }) => {
     await shot('devmode-phone-05-filed');
     const offs = await tab.locator('krnl-devmode .mark').evaluateAll((ms) => ms.filter((m) => !m.hidden).map((m) => m.getBoundingClientRect()).filter((r) => r.right > innerWidth || r.left < 0).length);
     check(offs === 0, `${offs} marks off the side of the screen`);
-    await press(bar().getByRole('button', { name: 'Pin an element (C)' }));
+    // Filing a pin ended pin mode, so the next tap is the app's (KOB-2).
+    check((await bar().getByRole('button', { name: 'Pin an element' }).getAttribute('aria-pressed')) === 'false', 'pin mode stayed on after the pin');
     await press(mark);
     const pop = tab.locator('krnl-devmode .pop');
     await pop.waitFor();
@@ -124,7 +125,7 @@ export default async ({ page: tab, state, shot, rpc, url, settle }) => {
     const overflow2 = await tab.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
     check(overflow2 <= 0, `sites page scrolls sideways by ${overflow2}px`);
     const cards = await tab.getByRole('region', { name: 'Test app' }).count();
-    await tab.getByRole('button', { name: 'Edit' }).first().click();
+    await tab.getByRole('region', { name: 'Test app' }).getByRole('button', { name: 'Edit' }).click();
     await tab.getByRole('heading', { name: 'Edit Test app' }).waitFor();
     check((await tab.getByRole('region', { name: 'Test app' }).count()) === cards - 1, 'the edited site still shows its card next to the form');
     await shot('devmode-phone-10-site-form');

@@ -70,6 +70,7 @@ const siteOut = v.object({
   origins: v.array(v.string()),
   folderId: v.optional(v.id('folders')),
   assigneeId: v.optional(v.id('members')),
+  priority: v.optional(v.number()),
 });
 
 /** A project's sites, for anyone who can see its issues. `canManage` says whether this member may change them. */
@@ -92,6 +93,7 @@ export const sites = query({
       origins: s.origins,
       folderId: s.folderId,
       assigneeId: s.assigneeId,
+      priority: s.priority,
     }));
     return { sites: out, canManage: isAdmin(me) };
   },
@@ -125,10 +127,13 @@ export const saveSite = mutation({
     origins: v.array(v.string()),
     folderId: v.optional(v.id('folders')),
     assigneeId: v.optional(v.id('members')),
+    priority: v.optional(v.number()),
   },
   returns: v.id('sites'),
   handler: async (ctx, a) => {
     const { project, me } = await manager(ctx, a.projectId);
+    if (a.priority !== undefined && !(Number.isInteger(a.priority) && a.priority >= 0 && a.priority <= 4))
+      fail('bad_request', 'Priority must be a whole number from 0 (none) to 4 (low)');
     const name = clip(a.name.trim(), 80);
     if (!name) fail('bad_request', 'Give the site a name');
     const origins: string[] = [];
@@ -160,7 +165,8 @@ export const saveSite = mutation({
       !(await assignee(ctx, project.workspaceId, { projectId: project._id, folderId: a.folderId }, a.assigneeId))
     )
       fail('bad_request', 'That person or agent cannot see issues where this site files them');
-    const fields = { name, origins, folderId: a.folderId, assigneeId: a.assigneeId };
+    // None is the absence of a priority, as on an issue that never had one set.
+    const fields = { name, origins, folderId: a.folderId, assigneeId: a.assigneeId, priority: a.priority || undefined };
     if (!a.siteId)
       return await ctx.db.insert('sites', {
         workspaceId: project.workspaceId,
@@ -386,6 +392,7 @@ export const framePass = internalMutation({
 
 /** A pin as the overlay sends it (src/devmode/embed/overlay.ts). */
 type NewPin = {
+  title?: string;
   note: string;
   url: string;
   target: PinTarget;
@@ -438,11 +445,15 @@ async function file(ctx: MutationCtx, site: Doc<'sites'>, me: Doc<'members'>, or
   if (input.shots.length > 2) fail('bad_request', 'At most two screenshots a pin');
   const shots = [];
   for (const s of input.shots) shots.push({ ...s, meta: await shotFor(ctx, site, me, s.storageId) });
-  const { title, description } = pinIssue(note, { url, route, target: pin.target, page: pin.page, build: pin.build });
+  const { title, description } = pinIssue(
+    { title: input.title, note },
+    { url, route, target: pin.target, page: pin.page, build: pin.build },
+  );
   const who = site.assigneeId ? await assignee(ctx, site.workspaceId, placeOf(site), site.assigneeId) : null;
   const created = await createIssue(ctx, me, {
     projectId: site.projectId,
     folderId: site.folderId,
+    priority: site.priority,
     title,
     description,
     labels: [PIN_LABEL],
@@ -513,6 +524,7 @@ function parsePin(raw: unknown): NewPin {
     list(e.network, (n) => str(n.method) && str(n.url) && num(n.status) && num(n.ms) && num(n.at)) &&
     list(e.steps, (s) => str(s.kind) && str(s.label) && num(s.at)) &&
     optStr(r.build) &&
+    optStr(r.title) &&
     r.shots.every(
       (s) =>
         !!s &&

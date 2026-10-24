@@ -8,6 +8,8 @@ export type PinEvidence = Infer<typeof pinEvidence>;
 /** The label on every issue a pin files; the issues list filters on it. */
 export const PIN_LABEL = 'pin';
 export const ORIGINS_MAX = 20;
+/** The longest issue title a pin files. */
+export const TITLE_MAX = 120;
 export const CONNECTION_DAYS = 30;
 export const SHOT_MAX_BYTES = 8 * 1024 * 1024;
 export const SHOT_TYPES = /^image\/(png|jpeg|webp)$/;
@@ -105,22 +107,56 @@ export function elementLabel(t: PinTarget) {
   return t.css[0] ?? t.tag;
 }
 
-/** The issue a pin files: its title is the note's first line, its description the rest of the note and
- *  where it was left, readable without the pin itself. */
+const oneLine = (s: string) => s.replace(/\s+/g, ' ').trim();
+/** Trailing full stops, commas and the like are not part of a title; kept only when nothing else is left.
+ *  Walked from the end: a pattern ending in `+$` reads a long run of them again from every point in it. */
+function tidy(s: string) {
+  let end = s.length;
+  while (end > 0 && /[\s.,;:]/.test(s[end - 1])) end--;
+  return end ? s.slice(0, end) : s;
+}
+/** Up to the first full stop, question or exclamation mark that ends a sentence: followed by a space and
+ *  a capital or a number, or by the end. "1.5", "v2.0" and "e.g. the" do not end one. */
+const SENTENCE = /^(.*?[.!?]+["')\]]*)(?=\s+[\p{Lu}\p{N}"'([]|\s*$)/u;
+
+function firstSentence(note: string) {
+  // Only the start of the line can become the title, so only the start is read: SENTENCE takes time in the
+  // square of a long run of full stops, and the server reads whatever note a member sends. Twice TITLE_MAX
+  // keeps every title the same, since one longer than that is cut to TITLE_MAX anyway.
+  const line = oneLine(note.trim().split(/\r?\n/, 1)[0] ?? '').slice(0, 2 * TITLE_MAX + 2);
+  return SENTENCE.exec(line)?.[1] ?? line;
+}
+
+/** Whole words only: the last one that fits, or the whole string when it fits. */
+function cutAtWord(s: string, max: number) {
+  if (s.length <= max) return s;
+  const head = s.slice(0, max);
+  // A space right after the limit means the head already ends on a whole word.
+  const space = s[max] === ' ' ? max : head.lastIndexOf(' ');
+  // One word longer than the limit can only be cut where it is, but not through an emoji.
+  return tidy(space > 0 ? head.slice(0, space) : head.replace(/[\uD800-\uDBFF]$/, ''));
+}
+
+/** A pin's issue title: the one the person wrote, or else the first sentence of the note. One line, at
+ *  most TITLE_MAX characters, cut between words. Empty only when both are empty. */
+export function pinTitle(given: string | undefined, note: string): string {
+  const own = tidy(oneLine(given ?? ''));
+  return cutAtWord(own || tidy(oneLine(firstSentence(note))), TITLE_MAX);
+}
+
+/** The issue a pin files: the title (see pinTitle), and the whole note followed by where it was left,
+ *  readable without the pin itself. */
 export function pinIssue(
-  note: string,
+  input: { title?: string; note: string },
   pin: { url: string; route: string; target: PinTarget; page: PinPage; build?: string },
 ) {
-  const [first, ...rest] = note.trim().split('\n');
-  const title = clip(first.trim(), 120) || `Something on ${pin.route}`;
-  const more = [clip(first.trim(), 120) === first.trim() ? '' : first.trim(), rest.join('\n').trim()]
-    .filter(Boolean)
-    .join('\n\n');
+  const note = input.note.trim();
+  const title = pinTitle(input.title, note) || `Something on ${pin.route}`;
   const where = pin.page.title ? `${pin.page.title} (${pin.route})` : pin.route;
   const label = elementLabel(pin.target).replace(/`/g, "'");
   const build = pin.build ? ` Build ${pin.build}.` : '';
   const pinned = `Pinned in dev mode on [${where.replace(/[[\]]/g, '')}](${pin.url}), at \`${label}\`.${build}`;
-  return { title, description: more ? `${more}\n\n${pinned}` : pinned };
+  return { title, description: note ? `${note}\n\n${pinned}` : pinned };
 }
 
 /** "Chrome 153 on macOS", from a user agent, for people and agents reading a pin. */

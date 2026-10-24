@@ -1,5 +1,5 @@
 /* devmode-overlay.js: the dev mode UI on an app's page, loaded by devmode.js once someone opens dev
-   mode in the tab. A toolbar, a pencil (C) to point at an element and say what is wrong, and the
+   mode in the tab. A toolbar, a pencil (Alt+Shift+P) to point at an element and say what is wrong, and the
    page's pins, and the Test panel for the app's own dev mode (panel.ts). Everything that reaches
    KRNL OS goes through the frame (devmode-frame.js), which holds the member's token; this script
    never sees it. It only gets passes for the app's own dev mode, good at this origin for minutes. */
@@ -8,6 +8,9 @@ import { record } from './evidence';
 import { takeShots } from './shots';
 import { appDevmode, passCache } from './app';
 import { PANEL_CSS, testPanel } from './panel';
+import { overlayKey } from './keys';
+import { composing } from '../../lib/keys';
+import { pinTitle } from '../../../convex/lib/devmode';
 import {
   DevmodeError,
   TAG,
@@ -34,17 +37,18 @@ function start(cfg: Config) {
     <form class="box" hidden>
       <div class="what"></div>
       <textarea rows="3" placeholder="What is wrong here?" aria-label="What is wrong here?"></textarea>
-      <div class="row"><span class="hint">Enter to add · Esc to cancel</span><button type="button" class="ghost cancel">Cancel</button><button type="submit">Add issue</button></div>
+      <input class="title" type="text" autocomplete="off" aria-label="Title" placeholder="${TITLE_HINT}">
+      <div class="row"><span class="hint">Enter to add · Esc to stop</span><button type="button" class="ghost cancel">Cancel</button><button type="submit">Add issue</button></div>
     </form>
     <div class="pop" hidden></div>
     <div class="bar" role="toolbar" aria-label="KRNL OS dev mode">
       <span class="logo" aria-hidden="true"></span>
       <span class="status">Dev mode</span>
-      <button type="button" class="pencil" title="Pin an element (C)" aria-pressed="false" disabled>${PENCIL}</button>
+      <button type="button" class="pencil" title="Pin an element (${MOD}+Shift+P)" aria-label="Pin an element" aria-keyshortcuts="Alt+Shift+P" aria-pressed="false" disabled>${PENCIL}</button>
       <button type="button" class="count" title="Pins on this page: show or hide" aria-pressed="true" hidden>${PIN}<span>0</span></button>
       <button type="button" class="test" title="Test as an identity, run a scenario, check access" aria-label="Test as" aria-expanded="false" hidden>${PERSON}</button>
       <button type="button" class="more" title="More" aria-haspopup="menu" aria-expanded="false" hidden>${DOTS}</button>
-      <button type="button" class="close" title="Close dev mode (Alt+Shift+K)">${CROSS}</button>
+      <button type="button" class="close" title="Close dev mode (${MOD}+Shift+K)">${CROSS}</button>
       <div class="menu" role="menu" hidden>
         <a class="issues" role="menuitem" target="_blank" rel="noopener">Open issues in KRNL OS</a>
         <button type="button" class="disconnect" role="menuitem">Disconnect this browser</button>
@@ -62,6 +66,7 @@ function start(cfg: Config) {
     box: $<HTMLFormElement>('.box'),
     what: $<HTMLDivElement>('.box .what'),
     note: $<HTMLTextAreaElement>('.box textarea'),
+    title: $<HTMLInputElement>('.box input.title'),
     submit: $<HTMLButtonElement>('.box button[type=submit]'),
     pop: $<HTMLDivElement>('.pop'),
     status: $<HTMLSpanElement>('.status'),
@@ -125,13 +130,20 @@ function start(cfg: Config) {
   // ---------------------------------------------------------------- connection
   let me: Hello | null = null;
   let shown = true;
+  // What the bar says when pin mode is off; while it is on, the bar says so instead.
+  let idle = 'Dev mode';
+  const pinning = matchMedia('(pointer: coarse)').matches ? 'Pin mode on' : 'Pin mode on · Esc to stop';
+  function showStatus(text = idle) {
+    idle = text;
+    ui.status.textContent = pencil ? pinning : idle;
+  }
 
   async function hello() {
-    ui.status.textContent = 'Connecting…';
+    showStatus('Connecting…');
     try {
       me = await call('hello', {});
       ui.card.classList.add('off');
-      ui.status.textContent = me.canFile ? `${me.project.key} · ${me.me.name}` : `${me.project.key} · view only`;
+      showStatus(me.canFile ? `${me.project.key} · ${me.me.name}` : `${me.project.key} · view only`);
       ui.pencil.disabled = !me.canFile;
       ui.issues.href = `${cfg.base}${me.issues}`;
       host.setAttribute('data-connected', '');
@@ -142,7 +154,7 @@ function start(cfg: Config) {
       await loadPins();
     } catch (e) {
       if ((e as DevmodeError).code === 'unauthorized') signedOut();
-      else ui.status.textContent = (e as DevmodeError).message ?? 'KRNL OS could not be reached';
+      else showStatus((e as DevmodeError).message ?? 'KRNL OS could not be reached');
     }
   }
 
@@ -160,7 +172,7 @@ function start(cfg: Config) {
     ui.menu.hidden = true;
     ui.pop.hidden = true;
     ui.pencil.disabled = true;
-    ui.status.textContent = 'Not connected';
+    showStatus('Not connected');
     host.removeAttribute('data-connected');
     ui.card.classList.remove('off');
   }
@@ -183,6 +195,7 @@ function start(cfg: Config) {
     host.toggleAttribute('data-pencil', pencil);
     document.documentElement.style.cursor = pencil ? 'crosshair' : '';
     if (!pencil && !chosen) ui.hl.hidden = true;
+    showStatus();
   }
 
   function outline(el: Element, text: string) {
@@ -259,7 +272,7 @@ function start(cfg: Config) {
     const r = el.getBoundingClientRect();
     const w = Math.min(360, window.innerWidth - 16);
     const left = Math.min(Math.max(8, r.left), window.innerWidth - w - 8);
-    const below = r.bottom + 12 + 150 < window.innerHeight;
+    const below = r.bottom + 12 + 200 < window.innerHeight;
     Object.assign(ui.box.style, {
       left: `${left}px`,
       width: `${w}px`,
@@ -275,34 +288,51 @@ function start(cfg: Config) {
     ui.box.hidden = true;
     ui.hl.hidden = true;
     ui.submit.disabled = false;
+    ui.title.value = '';
+    ui.title.placeholder = TITLE_HINT;
+  }
+
+  /** Escape, Cancel, or a pin filed: the note goes and pin mode ends, so the next click is the app's. */
+  function stopPinning() {
+    closeBox();
+    setPencil(false);
   }
 
   ui.box.addEventListener('submit', (e) => {
     e.preventDefault();
     void file();
   });
-  ui.note.addEventListener('keydown', (e) => {
-    if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
+  // With the title empty, the placeholder shows what it will be: the note's first sentence.
+  ui.note.addEventListener('input', () => {
+    ui.title.placeholder = ui.note.value.trim() ? pinTitle('', ui.note.value) : TITLE_HINT;
+  });
+  // Keys in the form are the form's: Enter in the note or the title adds the issue, Escape stops.
+  ui.box.addEventListener('keydown', (e) => {
+    const field = e.composedPath()[0];
+    if (e.key === 'Enter' && !e.shiftKey && !composing(e) && (field === ui.note || field === ui.title)) {
       e.preventDefault();
       void file();
     } else if (e.key === 'Escape') {
       e.preventDefault();
       e.stopPropagation();
-      closeBox();
+      stopPinning();
     }
   });
-  $<HTMLButtonElement>('.box .cancel').addEventListener('click', closeBox);
+  $<HTMLButtonElement>('.box .cancel').addEventListener('click', stopPinning);
 
   async function file() {
     if (!chosen || ui.submit.disabled) return;
     const note = ui.note.value.trim();
     if (!note) return ui.note.focus();
+    // The title as written, or the note's first sentence; KRNL OS applies the same rule again.
+    const title = pinTitle(ui.title.value, note);
     ui.submit.disabled = true;
     ui.submit.textContent = 'Adding…';
     const { target: t, shots } = chosen;
     try {
       const timeout = new Promise<Shot[]>((resolve) => setTimeout(() => resolve([]), 8000));
       const filed = await call('file', {
+        title,
         note,
         url: location.href,
         target: t,
@@ -317,7 +347,8 @@ function start(cfg: Config) {
         build: cfg.build ?? document.querySelector<HTMLMetaElement>('meta[name="krnl-build"]')?.content ?? undefined,
         shots: await Promise.race([shots, timeout]),
       });
-      closeBox();
+      // Pin mode ends with the pin, so the next click goes to the app.
+      stopPinning();
       say(`${filed.key} added`, `${cfg.base}${filed.path}`);
       await loadPins();
     } catch (e) {
@@ -525,18 +556,20 @@ function start(cfg: Config) {
   window.addEventListener(
     'keydown',
     (e) => {
-      if (!visible || e.defaultPrevented || typing(e) || e.metaKey || e.ctrlKey || e.altKey) return;
-      if (e.key === 'Escape' && (chosen || pencil || !ui.pop.hidden || !ui.menu.hidden || panel.isOpen)) {
-        e.preventDefault();
-        if (chosen) closeBox();
-        else if (!ui.menu.hidden) ui.menu.hidden = true;
-        else if (!ui.pop.hidden) ui.pop.hidden = true;
-        else if (pencil) setPencil(false);
-        else panel.close();
-      } else if ((e.key === 'c' || e.key === 'C') && !e.shiftKey && me?.canFile) {
-        e.preventDefault();
-        setPencil(!pencil);
-      }
+      if (!visible) return;
+      const action = overlayKey(e, {
+        canFile: !!me?.canFile,
+        open: !!chosen || pencil || !ui.pop.hidden || !ui.menu.hidden || panel.isOpen,
+        typing: typing(e),
+      });
+      if (!action) return;
+      e.preventDefault();
+      if (action === 'pin') setPencil(!pencil);
+      else if (chosen) stopPinning();
+      else if (!ui.menu.hidden) ui.menu.hidden = true;
+      else if (!ui.pop.hidden) ui.pop.hidden = true;
+      else if (pencil) setPencil(false);
+      else panel.close();
     },
     true,
   );
@@ -568,6 +601,10 @@ function start(cfg: Config) {
 
 // ---------------------------------------------------------------- look
 
+/** The key that goes with Shift for dev mode's shortcuts: Option on a Mac, Alt elsewhere. */
+const MOD = /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent) ? 'Option' : 'Alt';
+const TITLE_HINT = 'Title';
+
 const PENCIL =
   '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>';
 const PIN =
@@ -585,7 +622,7 @@ const CSS_TEXT = `
   [hidden] { display: none !important; }
   button, a { -webkit-tap-highlight-color: transparent; }
   button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; }
-  button:focus-visible, a:focus-visible, textarea:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  button:focus-visible, a:focus-visible, textarea:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .bar, .box, .pop, .card, .toast, .menu, .panel { pointer-events: auto; font: 13px/1.4 var(--font); color: var(--ink); background: var(--tile); border: 1px solid var(--line); border-radius: 12px; }
   .bar { position: fixed; right: 16px; bottom: 16px; display: flex; align-items: center; gap: 2px; padding: 4px 4px 4px 10px; border-radius: 999px; }
   .logo { width: 10px; height: 10px; border-radius: 50%; background: #6b6b68; margin-right: 6px; }
@@ -595,6 +632,9 @@ const CSS_TEXT = `
   .bar > button:hover:not(:disabled) { background: #2d2d2b; }
   .bar > button:disabled { opacity: .4; cursor: default; }
   .pencil[aria-pressed=true] { background: var(--accent) !important; color: #fff; }
+  /* Pin mode is on: the whole bar says so, not only the pencil. */
+  :host([data-pencil]) .bar { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+  :host([data-pencil]) .status { color: var(--ink); font-weight: 600; }
   .more[aria-expanded=true], .test[aria-expanded=true] { background: #2d2d2b; }
   .count { gap: 4px; font-weight: 600; font-variant-numeric: tabular-nums; }
   .count[aria-pressed=false] { color: var(--muted); text-decoration: line-through; }
@@ -611,7 +651,8 @@ const CSS_TEXT = `
   :host([data-chosen]) .tag { display: none; }
   .box { position: fixed; padding: 10px; box-shadow: 0 8px 24px rgba(0, 0, 0, .25); }
   .what { color: var(--muted); font-size: 12px; margin-bottom: 6px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-  textarea { width: 100%; resize: vertical; min-height: 64px; padding: 8px; font: 14px/1.4 var(--font); color: var(--ink); background: #2a2a28; border: 1px solid var(--line); border-radius: 8px; }
+  textarea, input.title { width: 100%; resize: vertical; min-height: 64px; padding: 8px; font: 14px/1.4 var(--font); color: var(--ink); background: #2a2a28; border: 1px solid var(--line); border-radius: 8px; }
+  input.title { min-height: 0; margin-top: 6px; }
   .row { display: flex; align-items: center; gap: 6px; margin-top: 8px; }
   .hint { flex: 1; color: var(--muted); font-size: 11px; }
   .row button { padding: 6px 10px; border-radius: 8px; font-weight: 600; background: var(--accent); color: #fff; }
@@ -636,7 +677,7 @@ const CSS_TEXT = `
   .toast { position: fixed; right: 16px; bottom: 62px; padding: 8px 12px; }
   @media (max-width: 480px) { .status { max-width: 34vw; } .card { left: 16px; width: auto; } }
   /* Under 16px, iOS zooms the page in when the note gets focus. */
-  @media (pointer: coarse) { textarea { font-size: 16px; } }
+  @media (pointer: coarse) { textarea, input.title { font-size: 16px; } }
 `;
 
 // Last, so everything above is defined before it runs.
