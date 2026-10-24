@@ -467,6 +467,33 @@ pg_restore --use-list restore.list --dbname "$TARGET_DATABASE_URL" --no-owner --
 Leaving the policies out is for a target without the `atlas_readonly` role. Then point
 `ATLAS_DATABASE_URL` at it, run `npm run db:migrate`, and check with `scripts/smoke.mjs`.
 
+## History saved before secrets were taken out (KOB-62)
+
+KRNL OS takes passwords and keys out of every history message, session title and label as it arrives
+(`hub/public/agent/atlas-redact.mjs`, called from `hub/convex/history.ts`). Text saved before that, or
+before a rule was added, is cleaned by `hub/scripts/rescrub-history.ts`. Run it once after the deploy
+that holds it, and again whenever a rule is added to `atlas-redact.mjs`.
+
+From `hub/`, with `ATLAS_DATABASE_URL` loaded as in [Deploy](#deploy):
+
+```sh
+npm run history:rescrub -- --dry-run     # counts what would change, writes nothing
+npm run history:rescrub                  # cleans it
+```
+
+- It walks sessions (with their titles, labels, decisions and map rows) and then messages, 100 rows a
+  page by default (`--page-size`, at most 200; a page also stops after 4 million characters of text).
+  It prints the database host, counts for each page and totals. It never prints a message, a title or an id.
+- It writes only the rows that change, so a clean row is not touched, and a second run changes nothing.
+  It can be stopped at any point and started again. `--state FILE` also keeps where each table has got
+  to, so a stopped run carries on there instead of from the start.
+- Check the dry run against the database: the scanned totals should equal
+  `select tbl, count(*) from atlas.documents where tbl in ('historySessions', 'historyMessages') group by tbl`.
+  A smaller total means rows were missed; stop and look before running it for real.
+- It does not announce its changes on Realtime. A History page that is open shows the cleaned text when
+  it next loads.
+- It can only take out what the rules recognise (see the note at the top of `atlas-redact.mjs`).
+
 ## Devices
 
 A device paired before the move points at the old Convex address. Once, on that machine:

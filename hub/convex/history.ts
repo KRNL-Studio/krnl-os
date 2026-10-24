@@ -35,6 +35,12 @@ const sessionIn = v.object({
   messages: v.array(v.object({ role, at: v.number(), text: v.string() })),
 });
 
+/** The one way text is cleaned on the server: messages and titles as they arrive (`ingest`), labels as they are
+ *  written, and everything already stored (`rescrub`). Taking a secret out of text that has none changes nothing,
+ *  and doing it twice changes nothing the second time. Cut a label to length after this, never before:
+ *  a cut through the middle of a key leaves a piece too short for any rule to find. */
+const scrub = (text: string) => removeSecrets(text).text;
+
 const projectOf = (cwd?: string) => cwd?.replace(/[\\/]+$/, '').split(/[\\/]/).pop() || 'General';
 
 const nameOf = (s: { title: string; heading?: string }) => s.heading ?? s.title;
@@ -64,8 +70,8 @@ export async function ingest(ctx: MutationCtx, userId: Id<'users'>, received: (t
   // already clean, and everything below, the comparison with what is held included, sees the redacted text.
   const sessions = received.map((s) => ({
     ...s,
-    ...(s.title === undefined ? {} : { title: removeSecrets(s.title).text }),
-    messages: s.messages.map((m) => ({ ...m, text: removeSecrets(m.text).text })),
+    ...(s.title === undefined ? {} : { title: scrub(s.title) }),
+    messages: s.messages.map((m) => ({ ...m, text: scrub(m.text) })),
   }));
   const out: { id: string; count: number; changed?: boolean }[] = [];
   for (const s of sessions) {
@@ -105,7 +111,7 @@ export async function ingest(ctx: MutationCtx, userId: Id<'users'>, received: (t
         .withIndex('by_sessionId_and_seq', (q) => q.eq('sessionId', row._id).gte('seq', s.from))
         .take(shared);
       // What is held may have been saved before a rule existed, so it is compared as it would be saved now.
-      if (held.some((m, i) => m.role !== s.messages[i].role || removeSecrets(m.text).text !== s.messages[i].text)) {
+      if (held.some((m, i) => m.role !== s.messages[i].role || scrub(m.text) !== s.messages[i].text)) {
         out.push({ id: s.id, count: row.messageCount, changed: true });
         continue;
       }
@@ -241,14 +247,14 @@ export async function applyWritten(ctx: MutationCtx, userId: Id<'users'>, result
   for (const r of results) {
     const s = await sessionBy(ctx, userId, r.source, r.id);
     if (!s) continue;
-    const summary = r.summary.slice(0, 600);
-    const topic = r.topic.slice(0, 60);
+    const summary = scrub(r.summary).slice(0, 600);
+    const topic = scrub(r.topic).slice(0, 60);
     await ctx.db.patch('historySessions', s._id, { summary, topic, writtenAt: Date.now(), labeledCount: r.count, searchText: labelText({ ...s, summary, topic, kind: undefined, outcome: undefined }) });
     await syncNode(ctx, s._id);
     for (const old of await ctx.db.query('historyItems').withIndex('by_sessionId', (q) => q.eq('sessionId', s._id)).take(50)) await ctx.db.delete('historyItems', old._id);
     for (const i of r.items.slice(0, 12)) {
       const m = await ctx.db.query('historyMessages').withIndex('by_sessionId_and_seq', (q) => q.eq('sessionId', s._id).eq('seq', i.seq)).unique();
-      await ctx.db.insert('historyItems', { userId, sessionId: s._id, type: i.type, seq: m ? i.seq : 0, text: i.text.slice(0, 400), project: s.project, topic, at: m?.at ?? s.startedAt });
+      await ctx.db.insert('historyItems', { userId, sessionId: s._id, type: i.type, seq: m ? i.seq : 0, text: scrub(i.text).slice(0, 400), project: s.project, topic, at: m?.at ?? s.startedAt });
     }
   }
 }
@@ -258,11 +264,14 @@ export async function applyJudged(ctx: MutationCtx, userId: Id<'users'>, results
     const s = await sessionBy(ctx, userId, r.source, r.id);
     if (!s) continue;
     const flagged = Math.min(r.conf.kind, r.conf.outcome, r.conf.topic) < LOW;
-    await ctx.db.patch('historySessions', s._id, { kind: r.kind, outcome: r.outcome, topic: r.topic.slice(0, 60), conf: r.conf, flagged, judgedAt: Date.now(), searchText: labelText({ ...s, ...r }) });
+    const kind = scrub(r.kind);
+    const outcome = scrub(r.outcome);
+    const topic = scrub(r.topic).slice(0, 60);
+    await ctx.db.patch('historySessions', s._id, { kind, outcome, topic, conf: r.conf, flagged, judgedAt: Date.now(), searchText: labelText({ ...s, kind, outcome, topic }) });
     await syncNode(ctx, s._id);
     for (const i of r.items) {
       const item = await ctx.db.get('historyItems', i.id);
-      if (item && item.userId === userId) await ctx.db.patch('historyItems', i.id, { conf: i.conf, topic: r.topic.slice(0, 60), flagged: i.conf < LOW && !i.state, ...(i.state ? { state: i.state } : {}) });
+      if (item && item.userId === userId) await ctx.db.patch('historyItems', i.id, { conf: i.conf, topic, flagged: i.conf < LOW && !i.state, ...(i.state ? { state: i.state } : {}) });
     }
   }
 }
@@ -285,8 +294,8 @@ export async function applyRetopic(ctx: MutationCtx, userId: Id<'users'>, result
   for (const r of results) {
     const s = await sessionBy(ctx, userId, r.source, r.id);
     if (!s) continue;
-    const topic = r.topic.slice(0, 60);
-    const heading = r.heading?.slice(0, 90) || s.heading;
+    const topic = scrub(r.topic).slice(0, 60);
+    const heading = (r.heading && scrub(r.heading).slice(0, 90)) || s.heading;
     // judgedAt is cleared so the judge picks the topic (and labels) up again.
     // Only a session that moved to another topic goes back to the judge; the rest keep their labels.
     await ctx.db.patch('historySessions', s._id, { topic, heading, clusteredAt: Date.now(), ...(topic !== s.topic ? { judgedAt: undefined } : {}), searchText: labelText({ ...s, heading, topic }) });
@@ -343,6 +352,135 @@ export const labelOp = internalMutation({
     if (a.op === 'reproject') return await reprojectSession(ctx, userId, a.reproject!);
     if (a.op === 'item_states') return await applyItemStates(ctx, userId, a.states ?? []);
     return fail('bad_request', `Unknown op ${a.op}`);
+  },
+});
+
+// ------------------------------------------------------------ re-scrub what was saved before the rules
+// Messages and titles saved before KOB-31 met only the older rules of the importer, if any. This walks what is
+// stored and takes the secrets out with the same `scrub`, a page at a time. Run from scripts/rescrub-history.ts.
+
+/** Most rows one call reads, and most characters of text: a page stops at whichever comes first. */
+export const RESCRUB_ROWS = 200;
+export const RESCRUB_CHARS = 4_000_000;
+/** Rows fetched at a time, so that a page of the largest messages is never held whole. */
+const RESCRUB_READ = 10;
+
+const LABEL_FIELDS = ['title', 'summary', 'topic', 'heading', 'kind', 'outcome'] as const;
+
+/** A session and what hangs off it, cleaned, and only the rows in which something changed: the session
+ *  itself, its decisions, and (through `syncNode`) its row on the map. */
+async function scrubSession(ctx: MutationCtx, s: Doc<'historySessions'>, dryRun: boolean) {
+  let changed = false;
+  for (const item of await ctx.db.query('historyItems').withIndex('by_sessionId', (q) => q.eq('sessionId', s._id)).take(100)) {
+    const text = scrub(item.text);
+    const topic = item.topic === undefined ? undefined : scrub(item.topic);
+    if (text === item.text && topic === item.topic) continue;
+    changed = true;
+    if (!dryRun) await ctx.db.patch('historyItems', item._id, { text, topic });
+  }
+  const patch: Partial<Pick<Doc<'historySessions'>, (typeof LABEL_FIELDS)[number] | 'searchText'>> = {};
+  for (const field of LABEL_FIELDS) {
+    const clean = s[field] === undefined ? undefined : scrub(s[field]);
+    if (clean !== s[field]) patch[field] = clean;
+  }
+  // The text search reads `searchText`, which is made from the fields above, so it follows them.
+  const search = Object.keys(patch).length ? labelText({ ...s, ...patch }) : s.searchText;
+  const cleanSearch = search === undefined ? undefined : scrub(search);
+  if (cleanSearch !== s.searchText) patch.searchText = cleanSearch;
+  if (!Object.keys(patch).length) return changed;
+  if (!dryRun) {
+    await ctx.db.patch('historySessions', s._id, patch);
+    await syncNode(ctx, s._id);
+  }
+  return true;
+}
+
+/** The next `n` rows of a table after a cursor, in the order of an index.
+ *  The index is one whose keys are exact: strings and a whole number. Not `_creationTime`, which a database that
+ *  prints a double with too few digits hands back cut (KOB-61), so that a page skips or repeats rows; and not `_id`,
+ *  which has no index to walk. The cursor holds the keys of the last row seen. The rows after it are the rest of
+ *  its last key, then the rest of the key before that, as a pager would. */
+type Rows<T> = (after: string | null, n: number) => Promise<T[]>;
+
+/** The keys a cursor holds, which this job handed out as JSON in an array. */
+function keysOf(cursor: string, count: number) {
+  try {
+    const keys: unknown = JSON.parse(cursor);
+    if (Array.isArray(keys) && keys.length === count) return keys;
+  } catch {
+    // fall through to the refusal
+  }
+  return fail('bad_request', 'That is not a cursor this job gave out');
+}
+
+const sessionsAfter = (ctx: QueryCtx): Rows<Doc<'historySessions'>> => async (after, n) => {
+  const rows = () => ctx.db.query('historySessions').withIndex('by_userId_and_source_and_sourceId', (q) => q);
+  if (after === null) return rows().take(n);
+  const [userId, source, sourceId] = keysOf(after, 3) as [Id<'users'>, string, string];
+  const out = await ctx.db.query('historySessions').withIndex('by_userId_and_source_and_sourceId', (q) => q.eq('userId', userId).eq('source', source).gt('sourceId', sourceId)).take(n);
+  if (out.length < n) out.push(...(await ctx.db.query('historySessions').withIndex('by_userId_and_source_and_sourceId', (q) => q.eq('userId', userId).gt('source', source)).take(n - out.length)));
+  if (out.length < n) out.push(...(await ctx.db.query('historySessions').withIndex('by_userId_and_source_and_sourceId', (q) => q.gt('userId', userId)).take(n - out.length)));
+  return out;
+};
+const sessionCursor = (s: Doc<'historySessions'>) => JSON.stringify([s.userId, s.source, s.sourceId]);
+
+const messagesAfter = (ctx: QueryCtx): Rows<Doc<'historyMessages'>> => async (after, n) => {
+  if (after === null) return ctx.db.query('historyMessages').withIndex('by_sessionId_and_seq', (q) => q).take(n);
+  const [sessionId, seq] = keysOf(after, 2) as [Id<'historySessions'>, number];
+  const out = await ctx.db.query('historyMessages').withIndex('by_sessionId_and_seq', (q) => q.eq('sessionId', sessionId).gt('seq', seq)).take(n);
+  if (out.length < n) out.push(...(await ctx.db.query('historyMessages').withIndex('by_sessionId_and_seq', (q) => q.gt('sessionId', sessionId)).take(n - out.length)));
+  return out;
+};
+const messageCursor = (m: Doc<'historyMessages'>) => JSON.stringify([m.sessionId, m.seq]);
+
+/** One page of the walk. `read` fetches the next rows after a cursor, `weigh` says how much text a row holds
+ *  and `scrubRow` cleans one, answering whether it had to. A page ends at its row limit or its text limit, and
+ *  always holds at least one row, so a walk always moves on. */
+async function rescrubPage<T>(
+  { cursor, limit }: { cursor: string | null; limit: number },
+  read: Rows<T>,
+  cursorOf: (row: T) => string,
+  weigh: (row: T) => number,
+  scrubRow: (row: T) => Promise<boolean>,
+) {
+  const rows = Math.min(Math.max(Math.floor(limit), 1), RESCRUB_ROWS);
+  let scanned = 0;
+  let changed = 0;
+  let chars = 0;
+  let last = cursor;
+  for (;;) {
+    const want = Math.min(RESCRUB_READ, rows - scanned);
+    const batch = await read(last, want);
+    for (const row of batch) {
+      scanned++;
+      last = cursorOf(row);
+      chars += weigh(row);
+      if (await scrubRow(row)) changed++;
+      if (scanned >= rows || chars >= RESCRUB_CHARS) return { scanned, changed, nextCursor: last };
+    }
+    if (batch.length < want) return { scanned, changed, nextCursor: null };
+  }
+}
+
+/** Takes the secrets out of one page of stored history: every message, and every session's title and labels
+ *  with its decisions. Resumable (the cursor is where the last page ended), idempotent (what is clean is not
+ *  written, so it keeps its row as it was) and bounded (a page is at most RESCRUB_ROWS rows and RESCRUB_CHARS
+ *  characters). It answers with counts and a cursor, never text. With `dryRun` it counts and writes nothing.
+ *  A session counts as changed when the session, its map row or any of its decisions was. */
+export const rescrub = internalMutation({
+  args: { table: v.union(v.literal('historyMessages'), v.literal('historySessions')), cursor: v.union(v.string(), v.null()), limit: v.number(), dryRun: v.optional(v.boolean()) },
+  returns: v.object({ scanned: v.number(), changed: v.number(), nextCursor: v.union(v.string(), v.null()) }),
+  handler: async (ctx, { table, cursor, limit, dryRun }) => {
+    const page = { cursor, limit };
+    const dry = dryRun ?? false;
+    if (table === 'historySessions')
+      return rescrubPage(page, sessionsAfter(ctx), sessionCursor, (s) => LABEL_FIELDS.reduce((n, field) => n + (s[field]?.length ?? 0), s.searchText?.length ?? 0), (s) => scrubSession(ctx, s, dry));
+    return rescrubPage(page, messagesAfter(ctx), messageCursor, (m) => m.text.length, async (m) => {
+      const text = scrub(m.text);
+      if (text === m.text) return false;
+      if (!dry) await ctx.db.patch('historyMessages', m._id, { text });
+      return true;
+    });
   },
 });
 
