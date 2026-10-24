@@ -1,8 +1,14 @@
 import { afterEach, expect, test, vi } from 'vitest';
 import { api, internal } from './_generated/api';
 import { setup, signIn } from '../tests/setup';
+import { validEmail } from './lib/databaseValues';
+import { formLimiter } from './databaseFormLimits';
 
-afterEach(() => vi.restoreAllMocks());
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllEnvs();
+  vi.unstubAllGlobals();
+});
 async function fixture() {
   const t = setup();
   const owner = await signIn(t, 'Owner');
@@ -79,7 +85,7 @@ test('public forms start off, expose only questions, create attributed rows with
     'New response to Contact us',
   );
 });
-test('the honeypot is the only silent success; malformed, oversized and unknown submissions are visible errors', async () => {
+test('the honeypot is the only silent success; malformed and oversized submissions are visible errors', async () => {
   const { publish, post, count } = await fixture();
   const token = await publish();
   const thanks = await (await post(token, { title: 'Bot', email: 'ok@example.com', _atlas_contact: 'bot' })).text();
@@ -91,7 +97,7 @@ test('the honeypot is the only silent success; malformed, oversized and unknown 
     ['{bad', 400, 'could not read your submission'],
     ['x'.repeat(70_000), 400, 'could not read your submission'],
     [{ title: 'Big', email: 'ok@example.com', notes: 'x'.repeat(300_000) }, 413, 'too long to submit'],
-    [{ title: 'Unknown', email: 'ok@example.com', status: 'new' }, 503, 'could not save your response'],
+    [Object.fromEntries(Array.from({ length: 101 }, (_, i) => [`q${i}`, 'x'])), 400, 'could not read your submission'],
   ] as const) {
     const reply = await post(token, input);
     expect(reply.status).toBe(status);
@@ -420,4 +426,320 @@ test('public form revokes with publisher access and never leaks hidden defaults 
   );
   await t.run((ctx) => ctx.db.patch('members', publisher!._id, { removed: true }));
   expect((await t.fetch(`/api/forms/${token}`)).status).toBe(404);
+});
+
+const anotherForm = async (
+  f: Awaited<ReturnType<typeof fixture>>,
+  extra: { dailyLimit?: number; notes?: boolean; fields?: string[] } = {},
+) => {
+  const { owner, databaseId, formId } = f;
+  if (extra.notes)
+    await owner.mutation(api.databases.properties, {
+      databaseId,
+      properties: [
+        { id: 'title', name: 'Name', type: 'title' },
+        { id: 'email', name: 'Email', type: 'email' },
+        { id: 'notes', name: 'Notes', type: 'text' },
+        {
+          id: 'status',
+          name: 'Status',
+          type: 'select',
+          settings: { options: [{ id: 'new', name: 'New', color: 'blue' }] },
+        },
+      ],
+    });
+  return owner.mutation(api.databaseForms.save, {
+    databaseId,
+    formId,
+    name: 'Contact us',
+    fields: (extra.fields ?? ['title', 'email']).map((propertyId) => ({
+      propertyId,
+      label: propertyId,
+      help: '',
+      required: propertyId !== 'notes',
+    })),
+    defaults: { status: 'new' },
+    thankYou: 'We will be in touch.',
+    dailyLimit: extra.dailyLimit,
+  });
+};
+
+test('an answer to a question the form no longer has is dropped, never a reason to refuse the rest', async () => {
+  const { owner, databaseId, publish, post, count } = await fixture();
+  const token = await publish();
+  const reply = await post(token, { title: 'Acme', email: 'lead@example.com', phone: '123', status: 'hacked' });
+  expect(reply.status).toBe(200);
+  expect(await reply.text()).toContain('We will be in touch.');
+  expect(await count()).toBe(1);
+  const row = (await owner.query(api.databases.view, { databaseId, request: {} })).rows[0];
+  expect(row.values).toMatchObject({ title: 'Acme', status: 'new' });
+  expect(Object.keys(row.values)).not.toContain('phone');
+});
+
+test('a bot trap hit is counted on its own and never spends the budgets people share', async () => {
+  const { t, formId, publish, post, count } = await fixture();
+  const token = await publish();
+  vi.spyOn(Date, 'now').mockReturnValue(Date.now());
+  for (let i = 0; i < 120; i++) {
+    const reply = await post(token, { title: 'Bot', email: 'x', _atlas_contact: 'bot' }, '192.0.2.1');
+    expect(reply.status).toBe(200);
+  }
+  for (let i = 0; i < 10; i++)
+    expect((await post(token, { title: `Real ${i}`, email: 'ok@example.com' }, '192.0.2.1')).status).toBe(200);
+  expect(await count()).toBe(10);
+  const trapped = await t.run((ctx) => formLimiter.getValue(ctx, 'formTrapped', { key: formId }));
+  expect(trapped.config.rate - trapped.value).toBe(120);
+  const budget = await t.run((ctx) => formLimiter.getValue(ctx, 'formTotal', { key: formId }));
+  expect(budget.value).toBeGreaterThan(85);
+});
+
+test('a form takes its owner’s number of responses a day, then says so and keeps the answers', async () => {
+  const f = await fixture();
+  const { owner, databaseId, publish, post, count, form } = f;
+  await anotherForm(f, { dailyLimit: 3 });
+  expect((await form()).dailyLimit).toBe(3);
+  const token = await publish();
+  const now = Date.now();
+  vi.spyOn(Date, 'now').mockReturnValue(now);
+  // Refused answers do not use up the day.
+  for (let i = 0; i < 3; i++)
+    expect((await post(token, { title: 'Invalid', email: 'nope' }, '192.0.2.9')).status).toBe(422);
+  for (let i = 0; i < 3; i++)
+    expect((await post(token, { title: `Lead ${i}`, email: 'ok@example.com' }, `192.0.2.${10 + i}`)).status).toBe(200);
+  const full = await post(token, { title: 'Lead 3', email: 'ok@example.com' }, '192.0.2.20');
+  expect(full.status).toBe(429);
+  const html = await full.text();
+  expect(html).toContain('reached its limit for today');
+  expect(html).toContain('value="Lead 3"');
+  expect(html).not.toContain('We will be in touch.');
+  expect(await count()).toBe(3);
+  // A new number applies at once, up or down, to what has already been taken today.
+  await anotherForm(f, { dailyLimit: 4 });
+  expect((await post(token, { title: 'Lead 3', email: 'ok@example.com' }, '192.0.2.20')).status).toBe(200);
+  expect((await post(token, { title: 'Lead 4', email: 'ok@example.com' }, '192.0.2.21')).status).toBe(429);
+  expect(await count()).toBe(4);
+  await anotherForm(f, { dailyLimit: 2 });
+  expect((await post(token, { title: 'Lead 4', email: 'ok@example.com' }, '192.0.2.21')).status).toBe(429);
+  await anotherForm(f, { dailyLimit: 4 });
+  // Saving without a number keeps the one the form has.
+  const kept = await owner.mutation(api.databaseForms.save, {
+    databaseId,
+    formId: f.formId,
+    name: 'Contact us',
+    fields: (await form()).fields,
+    defaults: (await form()).defaults,
+    thankYou: 'Thanks',
+  });
+  expect(kept).toBe(f.formId);
+  expect((await form()).dailyLimit).toBe(4);
+  expect((await post(token, { title: 'Lead 4', email: 'ok@example.com' }, '192.0.2.21')).status).toBe(429);
+  // A new day starts a new count.
+  vi.spyOn(Date, 'now').mockReturnValue(now + 25 * 60 * 60 * 1000);
+  expect((await post(token, { title: 'Lead 4', email: 'ok@example.com' }, '192.0.2.21')).status).toBe(200);
+  expect(await count()).toBe(5);
+});
+
+test('a response that fails to save does not use up the day, and the owner’s number is checked', async () => {
+  const f = await fixture();
+  const { t, owner, databaseId, publish, post, count } = f;
+  await anotherForm(f, { dailyLimit: 1 });
+  const token = await publish();
+  await t.run((ctx) => ctx.db.patch('databases', databaseId, { rowCount: 50_000 }));
+  expect((await post(token, { title: 'Full', email: 'ok@example.com' })).status).toBe(503);
+  await t.run((ctx) => ctx.db.patch('databases', databaseId, { rowCount: 0 }));
+  expect((await post(token, { title: 'Saved', email: 'ok@example.com' })).status).toBe(200);
+  expect(await count()).toBe(1);
+  expect((await post(token, { title: 'Too many', email: 'ok@example.com' })).status).toBe(429);
+  for (const dailyLimit of [0, -1, 1.5, 10_001, Number.NaN])
+    await expect(anotherForm(f, { dailyLimit })).rejects.toThrow();
+  await expect(anotherForm(f, { dailyLimit: 10_000 })).resolves.toBeTruthy();
+  expect((await owner.query(api.databaseForms.list, { databaseId }))[0].dailyLimit).toBe(10_000);
+});
+
+test('a form with no number set takes 500 responses a day', async () => {
+  const f = await fixture();
+  const { t, formId, publish, post, form } = f;
+  const token = await publish();
+  expect((await form()).dailyLimit).toBeUndefined();
+  vi.spyOn(Date, 'now').mockReturnValue(Date.now());
+  // 499 already taken today: one more fits, then the form is full.
+  await t.run((ctx) => formLimiter.limit(ctx, 'formDaily', { key: formId, count: 499 }));
+  expect((await post(token, { title: 'Last', email: 'ok@example.com' })).status).toBe(200);
+  expect((await post(token, { title: 'Over', email: 'ok@example.com' })).status).toBe(429);
+});
+
+test('the server holds answers to the lengths the page promises', async () => {
+  const f = await fixture();
+  const { publish, post, count } = f;
+  await anotherForm(f, { notes: true, fields: ['title', 'email', 'notes'] });
+  const token = await publish();
+  const base = { title: 'Long', email: 'ok@example.com' };
+  const tooLong = await post(token, { ...base, notes: 'x'.repeat(20_001) });
+  expect(tooLong.status).toBe(422);
+  const html = await tooLong.text();
+  expect(html).toContain('Use at most 20,000 characters.');
+  expect(html).toContain('Please check the marked answers');
+  expect((await post(token, { ...base, title: 'x'.repeat(2001) })).status).toBe(422);
+  expect(await count()).toBe(0);
+  expect((await post(token, { ...base, notes: 'x'.repeat(20_000) })).status).toBe(200);
+  expect(await count()).toBe(1);
+});
+
+test('email addresses with markup, spaces or a broken domain are refused; ordinary ones are not', () => {
+  for (const good of [
+    'lead@example.com',
+    'a.b+tag@sub.example.co.uk',
+    "o'neil@example.com",
+    'user@münchen.de',
+    '名前@例え.jp',
+    'x@xn--mnchen-3ya.de',
+  ])
+    expect(validEmail(good), good).toBe(true);
+  for (const bad of [
+    'a@b',
+    'a@b.',
+    'a@.b.com',
+    'a b@example.com',
+    'a@exa mple.com',
+    'a@b.<script>',
+    'a@b.c<img src=x>',
+    'a@b.com>',
+    '<a@b.com>',
+    '"a"@example.com',
+    'a,b@example.com',
+    'a@@b.com',
+    'a..b@example.com',
+    '.a@example.com',
+    'a@-b.com',
+    'a@b-.com',
+    'a@b.com\n',
+    `${'x'.repeat(250)}@b.com`,
+  ])
+    expect(validEmail(bad), JSON.stringify(bad)).toBe(false);
+});
+
+test('the page carries the product’s name, not the old one', async () => {
+  const { t, publish } = await fixture();
+  const token = await publish();
+  const html = await (await t.fetch(`/api/forms/${token}`)).text();
+  expect(html).toContain('<title>Contact us · KRNL OS</title>');
+  expect(html).toContain('<div class="brand">KRNL OS</div>');
+  expect(html.toLowerCase()).not.toContain('atlas</');
+  expect(await (await t.fetch('/api/forms/nope')).text()).toContain('· KRNL OS</title>');
+});
+
+const KEYS = { TURNSTILE_SITE_KEY: 'site-key-for-test', TURNSTILE_SECRET_KEY: 'secret-for-test' } as const;
+const withTurnstile = (answer: () => Response | Promise<Response> = () => Response.json({ success: true })) => {
+  for (const [name, value] of Object.entries(KEYS)) vi.stubEnv(name, value);
+  const calls: { url: string; body: URLSearchParams }[] = [];
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (url: string, init: RequestInit) => {
+      if (!(init.body instanceof URLSearchParams)) throw new Error('siteverify should send form fields');
+      calls.push({ url, body: new URLSearchParams(init.body) });
+      return answer();
+    }),
+  );
+  return calls;
+};
+
+test('without Turnstile keys the page and the rules are as they were', async () => {
+  const { t, publish, post, count } = await fixture();
+  const token = await publish();
+  const spy = vi.fn();
+  vi.stubGlobal('fetch', spy);
+  const page = await t.fetch(`/api/forms/${token}`);
+  const html = await page.text();
+  expect(html).not.toContain('turnstile');
+  expect(html).not.toContain('cloudflare');
+  expect(page.headers.get('content-security-policy')).not.toContain('cloudflare');
+  expect((await post(token, { title: 'Plain', email: 'ok@example.com' })).status).toBe(200);
+  expect(await count()).toBe(1);
+  expect(spy).not.toHaveBeenCalled();
+});
+
+test('with Turnstile keys the page shows the check and answers are saved only after it passes', async () => {
+  const { t, publish, post, count } = await fixture();
+  const token = await publish();
+  const calls = withTurnstile();
+  const page = await t.fetch(`/api/forms/${token}`);
+  const csp = page.headers.get('content-security-policy')!;
+  for (const directive of ['script-src', 'frame-src', 'connect-src'])
+    expect(csp).toContain(`${directive} https://challenges.cloudflare.com`);
+  expect(csp).toContain("default-src 'none'");
+  expect(csp).not.toContain("'unsafe-inline'; script");
+  const html = await page.text();
+  expect(html).toContain('class="cf-turnstile" data-sitekey="site-key-for-test"');
+  expect(html).toContain('<script src="https://challenges.cloudflare.com/turnstile/v0/api.js" async defer></script>');
+  expect(html).not.toContain('secret-for-test');
+
+  const missing = await post(token, { title: 'No check', email: 'ok@example.com' });
+  expect(missing.status).toBe(400);
+  const shown = await missing.text();
+  expect(shown).toContain('Complete the check');
+  expect(shown).toContain('value="No check"');
+  expect(shown).toContain('cf-turnstile');
+  expect(calls).toHaveLength(0);
+  expect(await count()).toBe(0);
+
+  const passed = await post(token, {
+    'title': 'Checked',
+    'email': 'ok@example.com',
+    'cf-turnstile-response': 'proof-1',
+  });
+  expect(passed.status).toBe(200);
+  expect(await passed.text()).toContain('We will be in touch.');
+  expect(calls).toHaveLength(1);
+  expect(calls[0].url).toBe('https://challenges.cloudflare.com/turnstile/v0/siteverify');
+  expect(Object.fromEntries(calls[0].body)).toEqual({ secret: 'secret-for-test', response: 'proof-1' });
+  expect(await count()).toBe(1);
+});
+
+test('a failed or unreachable Turnstile check saves nothing and says so, answers kept', async () => {
+  const { publish, post, count } = await fixture();
+  const token = await publish();
+  let answer: () => Response | Promise<Response> = () =>
+    Response.json({ 'success': false, 'error-codes': ['invalid-input-response'] });
+  withTurnstile(() => answer());
+  const body = { 'title': 'Kept', 'email': 'ok@example.com', 'cf-turnstile-response': 'proof' };
+  const failed = await post(token, body);
+  expect(failed.status).toBe(403);
+  const html = await failed.text();
+  expect(html).toContain('The check did not pass');
+  expect(html).toContain('value="Kept"');
+  expect(html).toContain('cf-turnstile');
+  for (const down of [
+    () => new Response('bad gateway', { status: 502 }),
+    () => Response.json({ 'success': false, 'error-codes': ['internal-error'] }),
+    () => Promise.reject(new Error('network down')),
+    () => new Response('not json'),
+  ]) {
+    answer = down;
+    const reply = await post(token, body, '192.0.2.77');
+    expect(reply.status).toBe(503);
+    expect(await reply.text()).toContain('We could not run the check');
+  }
+  expect(await count()).toBe(0);
+  answer = () => Response.json({ success: true });
+  expect((await post(token, body)).status).toBe(200);
+  expect(await count()).toBe(1);
+});
+
+test('the bot trap does not need the check, and a half-set pair of keys takes no answers', async () => {
+  const { t, publish, post, count } = await fixture();
+  const token = await publish();
+  const calls = withTurnstile();
+  expect((await post(token, { title: 'Bot', email: 'x', _atlas_contact: 'bot' })).status).toBe(200);
+  expect(calls).toHaveLength(0);
+  vi.unstubAllEnvs();
+  vi.stubEnv('TURNSTILE_SECRET_KEY', 'secret-for-test');
+  vi.spyOn(console, 'error').mockImplementation(() => {});
+  const page = await t.fetch(`/api/forms/${token}`);
+  expect(page.status).toBe(503);
+  expect(await page.text()).toContain('cannot take responses right now');
+  const reply = await post(token, { 'title': 'Half', 'email': 'ok@example.com', 'cf-turnstile-response': 'proof' });
+  expect(reply.status).toBe(503);
+  expect(await reply.text()).toContain('cannot take responses right now');
+  expect(calls).toHaveLength(0);
+  expect(await count()).toBe(0);
 });

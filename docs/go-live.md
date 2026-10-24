@@ -105,6 +105,26 @@ a refused request is not charged to anyone, so one client cannot lock an address
 networks (an office, a school) share the network allowance.
 A new index, `workspaces.by_createdBy`, backs the workspace cap: `npm run deploy` creates it.
 
+### Public forms (Turnstile is optional)
+
+A public form link is limited in code: ten submissions a minute from one network address, a hundred a
+minute to one form, and a daily cap on saved responses per form (500 unless its owner sets another number
+under Forms, at most 10,000). Hits on the form's hidden bot trap are counted on their own and never spend
+those budgets.
+
+To put a Cloudflare Turnstile check on every public form, create a Turnstile widget for `os.krnl.studio`
+and set both in Production (and Preview), then redeploy:
+
+| Variable | What it is |
+|---|---|
+| `TURNSTILE_SITE_KEY` | The widget's site key. It is public: the form page carries it. |
+| `TURNSTILE_SECRET_KEY` | The widget's secret key. The server sends it to Cloudflare to check each answer. Store it in Vault OS. |
+
+With neither set, forms behave as before. With both set, the page shows the check, its Content-Security-Policy
+lets in `https://challenges.cloudflare.com` for script, frame and connect, and an answer is saved only after
+Cloudflare passes the token. If Cloudflare cannot be reached the respondent is told to try again; the check is
+never skipped. With only one of the two set, forms take no answers (503) and the server log says why.
+
 ## Live updates (Realtime)
 
 Changes are announced on private channels named `atlas-<home>-<hmac>` (`server/engine/runtime.ts`
