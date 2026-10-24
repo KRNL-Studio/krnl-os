@@ -1,5 +1,6 @@
 import { v } from 'convex/values';
 import { mutation, query } from './_generated/server';
+import type { Doc } from './_generated/dataModel';
 import schema from './schema';
 import {
   access,
@@ -77,6 +78,12 @@ export const mine = query({
   },
 });
 
+/** A project as a browser is given it: without its what changed? link, which holds a sealed token (KOB-67). The
+ *  Releases page asks `whatChanged.status` for what it shows. The engine refuses an answer with a field the
+ *  validator does not list, so handing over the whole document fails here rather than leaking. */
+const shownProject = schema.doc('projects').omit('whatChanged');
+const shown = ({ whatChanged: _link, ...project }: Doc<'projects'>) => project;
+
 /** Everything the shell needs to draw a workspace: who I am here, what I can
  *  do, and the rooms I can see. */
 export const get = query({
@@ -87,7 +94,7 @@ export const get = query({
       workspace: schema.doc('workspaces'),
       me: schema.doc('members'),
       perms: permsV,
-      projects: v.array(v.object({ project: schema.doc('projects'), perms: permsV })),
+      projects: v.array(v.object({ project: shownProject, perms: permsV })),
       channels: v.array(schema.doc('channels')),
       folders: v.array(schema.doc('folders')),
     }),
@@ -98,12 +105,12 @@ export const get = query({
     const workspace = await ctx.db.get('workspaces', workspaceId);
     if (!workspace) return null;
     const visible = await visibleProjectIds(ctx, me);
-    const { rows: shown } = await takeVisible(
+    const { rows: readable } = await takeVisible(
       ctx.db.query('projects').withIndex('by_workspaceId_and_order', (q) => q.eq('workspaceId', workspaceId)),
       500,
       (p) => visible === 'all' || visible.has(p._id),
     );
-    const projects = await Promise.all(shown.map(async (p) => ({ project: p, perms: await permsFor(ctx, me, p._id) })));
+    const projects = await Promise.all(readable.map(async (p) => ({ project: shown(p), perms: await permsFor(ctx, me, p._id) })));
     const wide = await permsFor(ctx, me);
     const ac = access(ctx, me);
     const { rows: channels } = await takeVisible(
