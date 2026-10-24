@@ -396,3 +396,43 @@ test('an invited agent cannot search or open history through the agent API eithe
   expect(await call('history_search', { query: 'invoice' })).toMatchObject({ status: 403, error: { message: HISTORY_INVITED } });
   expect(await call('history_session', { id: sessionId })).toMatchObject({ status: 403, error: { message: HISTORY_INVITED } });
 });
+
+// KOB-31: KRNL OS takes secrets out again when messages arrive, whatever sent them.
+const SECRET_TEXT = ['DB_PASS=hunter2', 'the password is Tr0ub4dor&3', ['ya29', '.a0AfH6SMBx1234567890abcdefghijklmnop'].join(''), '9f86d081884c7d659a2feaa0c55ad015a3bf4f1b'];
+const withSecrets = (over: Record<string, unknown> = {}) =>
+  session({ title: 'Deploy with DB_PASS=hunter2', messages: [msg('user', `Set ${SECRET_TEXT[0]} and ${SECRET_TEXT[1]}`), msg('assistant', `Token ${SECRET_TEXT[2]}, key ${SECRET_TEXT[3]}, then deploy.`)], ...over });
+const everyText = async (t: Awaited<ReturnType<typeof world>>['t']) =>
+  JSON.stringify(await t.run(async (ctx) => [await ctx.db.query('historyMessages').take(50), await ctx.db.query('historySessions').take(50), await ctx.db.query('historyNodes').take(50)]));
+
+test('what a device key sends is saved without its secrets', async () => {
+  const { send, t, rohit } = await world();
+  expect(await send([withSecrets()])).toEqual([{ id: 's1', count: 2 }]);
+  const saved = await everyText(t);
+  for (const secret of ['hunter2', 'Tr0ub4dor', 'a0AfH6SMBx', '9f86d081884c7d659a2f']) expect(saved).not.toContain(secret);
+  expect(saved).toContain('DB_PASS=[redacted]');
+  const list = await rohit.query(api.history.list, { paginationOpts: { numItems: 10, cursor: null } });
+  expect(list.page[0].title).toBe('Deploy with DB_PASS=[redacted]');
+});
+
+test('what you import in the browser is saved without its secrets', async () => {
+  const { t, rohit } = await world();
+  const { source, id, title, startedAt, from, messages } = withSecrets({ source: 'claude.ai', id: 'c1' });
+  await rohit.mutation(api.historyWeb.ingestMine, { sessions: [{ source, id, title, startedAt, from, messages }] });
+  const saved = await everyText(t);
+  for (const secret of ['hunter2', 'Tr0ub4dor', 'a0AfH6SMBx', '9f86d081884c7d659a2f']) expect(saved).not.toContain(secret);
+  expect(saved).toContain('[redacted]');
+});
+
+test('an importer that sent the secrets, again, does not look like a changed conversation', async () => {
+  const { send, t } = await world();
+  await send([withSecrets()]);
+  // The first message was saved before a rule for it existed: the secret is in the row.
+  await t.run(async (ctx) => {
+    const first = await ctx.db.query('historyMessages').first();
+    await ctx.db.patch('historyMessages', first!._id, { text: `Set ${SECRET_TEXT[0]} and ${SECRET_TEXT[1]}` });
+  });
+  // The same conversation, with a new message after it, carries on rather than being refused as changed.
+  const more = withSecrets();
+  more.messages.push(msg('user', 'Ship it'));
+  expect(await send([more])).toEqual([{ id: 's1', count: 3 }]);
+});

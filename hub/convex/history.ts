@@ -15,6 +15,7 @@ import { fail, foreignStarters, HISTORY_CLOSED, requireUser } from './lib/access
 import { internal } from './_generated/api';
 import { limiter } from './agentLimits';
 import { keyFor } from './keys';
+import { removeSecrets } from '../public/agent/atlas-redact.mjs';
 
 const TEXT_MAX = 1024 * 1024;
 const BATCH_MAX = 600;
@@ -51,13 +52,21 @@ async function syncNode(ctx: MutationCtx, id: Id<'historySessions'>) {
 /** Add messages to sessions. Idempotent: a message the server already holds is skipped,
  *  and a batch that starts beyond what the server holds is refused (the client
  *  learns the count and starts again from there). */
-export async function ingest(ctx: MutationCtx, userId: Id<'users'>, sessions: (typeof sessionIn.type)[]) {
-  if (sessions.reduce((n, s) => n + s.messages.length, 0) > BATCH_MAX) fail('bad_request', `At most ${BATCH_MAX} messages per call`);
-  for (const session of sessions) {
+export async function ingest(ctx: MutationCtx, userId: Id<'users'>, received: (typeof sessionIn.type)[]) {
+  if (received.reduce((n, s) => n + s.messages.length, 0) > BATCH_MAX) fail('bad_request', `At most ${BATCH_MAX} messages per call`);
+  for (const session of received) {
     for (const message of session.messages) {
       if (new TextEncoder().encode(message.text).byteLength > TEXT_MAX) fail('bad_request', 'A history message exceeds 1 MiB; split it before importing');
     }
   }
+  // The importer and the browser take secrets out before sending, but this is what keeps one in a database:
+  // an older importer, a new kind of secret, or a caller that skipped both. Redacting again changes nothing
+  // already clean, and everything below, the comparison with what is held included, sees the redacted text.
+  const sessions = received.map((s) => ({
+    ...s,
+    ...(s.title === undefined ? {} : { title: removeSecrets(s.title).text }),
+    messages: s.messages.map((m) => ({ ...m, text: removeSecrets(m.text).text })),
+  }));
   const out: { id: string; count: number; changed?: boolean }[] = [];
   for (const s of sessions) {
     let row = await ctx.db
@@ -95,7 +104,8 @@ export async function ingest(ctx: MutationCtx, userId: Id<'users'>, sessions: (t
         .query('historyMessages')
         .withIndex('by_sessionId_and_seq', (q) => q.eq('sessionId', row._id).gte('seq', s.from))
         .take(shared);
-      if (held.some((m, i) => m.role !== s.messages[i].role || m.text !== s.messages[i].text)) {
+      // What is held may have been saved before a rule existed, so it is compared as it would be saved now.
+      if (held.some((m, i) => m.role !== s.messages[i].role || removeSecrets(m.text).text !== s.messages[i].text)) {
         out.push({ id: s.id, count: row.messageCount, changed: true });
         continue;
       }
