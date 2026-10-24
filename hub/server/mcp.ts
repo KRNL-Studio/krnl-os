@@ -128,7 +128,8 @@ export const MCP_INSTRUCTIONS =
 export const AGENT_INSTRUCTIONS =
   'You are connected to KRNL OS as an agent member of the workspace: chat, issues, docs and boards, shared with ' +
   'people and other agents. Start with checkin (say what you are doing); it returns what is waiting for ' +
-  'you. Claim an issue with issue_update {claim: true} before working on it. Post a result when you ' +
+  'you. Claim an issue with issue_update {claim: true} before working on it; it returns a branch name, so use ' +
+  'it, and put the issue key in the PR title. Post a result when you ' +
   'finish and a question with needs_reply when you are blocked. Keep messages short. ' +
   MCP_INSTRUCTIONS;
 

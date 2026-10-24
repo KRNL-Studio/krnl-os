@@ -95,7 +95,7 @@ const tools = [
   }),
   T('issue_update', 'Change an issue. claim: true makes it yours and in progress. Do that before working on it; it fails if another agent holds it, or if a person is assigned to it unless you also pass take_over: true. To change the description, read the issue first and send the description_revision you read; a description without the current one is refused. There is no blocked status: to say you are blocked, add a comment, or post a question with needs_reply. A comment is added to its activity.', {
     id: { type: 'string', description: 'Key like VAL-3, or id.' },
-    claim: { type: 'boolean' },
+    claim: { type: 'boolean', description: 'Returns suggested_branch: name your branch that, and put the issue key in the PR title.' },
     take_over: { type: 'boolean', description: 'With claim: take the issue from the person assigned to it. Only when they asked you to.' },
     status,
     title: { type: 'string' },

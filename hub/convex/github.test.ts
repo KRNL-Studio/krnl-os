@@ -5,6 +5,7 @@ import { sha256 } from './keys';
 import type { Id } from './_generated/dataModel';
 import { setup, signIn } from '../tests/setup';
 import { digest, issueKeys, readState, signState, verifySignature } from './lib/github';
+import { branchName } from '../shared/branchName';
 
 const SECRET = 'webhook-secret';
 const INSTALLATION = 77;
@@ -148,6 +149,22 @@ test('signatures, state and issue keys', () => {
     { key: 'VAL', number: 40 },
   ]);
   expect(issueKeys('XATLAS-1 is too long a key, ATL-0 is no issue, ATL-1234567890 neither')).toEqual([]);
+});
+
+test('a pull request on the suggested branch links its issue though the title and body forget the key', async () => {
+  const { owner, projectId, connect, send, issue, one, two } = await world();
+  await connect();
+  // A title with things in it that look like other issue keys, which the branch must not carry over.
+  const made = await owner.mutation(api.issues.create, { projectId, title: 'Support 3D models in the v2-3 importer, top 10 first' });
+  const branch = branchName(made.key, 'Support 3D models in the v2-3 importer, top 10 first');
+  expect(branch).toBe('atl-3-support-models-v2-importer');
+  await send('pull_request', pr({ action: 'opened', number: 12, branch, title: 'Add importer support', body: 'No key here.' }));
+  expect((await issue(made.id)).status).toBe('in_progress');
+  expect((await issue(one)).status).toBe('todo');
+  expect((await issue(two)).status).toBe('todo');
+  expect(await owner.query(api.github.issueLinks, { issueId: made.id })).toMatchObject([{ kind: 'pull', number: 12, branch }]);
+  expect(await owner.query(api.github.issueLinks, { issueId: one })).toEqual([]);
+  expect(await owner.query(api.github.issueLinks, { issueId: two })).toEqual([]);
 });
 
 test('payloads Atlas does not use are ignored', () => {

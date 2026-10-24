@@ -20,6 +20,7 @@ import { isAdmin, useProject, useWorkspace } from '@/shell/workspace';
 import { Markdown } from '@/chat/Markdown';
 import { Composer } from '@/chat/Composer';
 import { errorText } from '@/lib/errors';
+import { branchName } from '../../shared/branchName';
 import { AssigneePicker, PriorityPicker, StatusPicker } from './pickers';
 import { SummonDialog } from '@/agents/SummonDialog';
 import { useRunAvailability } from '@/agents/useRunAvailability';
@@ -89,6 +90,16 @@ function IssueDetailView() {
   const { issue, canEdit, canComment } = data;
   const set = (patch: Omit<Parameters<typeof update>[0], 'issueId'>) => update({ issueId: issue._id, ...patch }).catch((e) => toast.error(errorText(e)));
   const canDelete = issue.creatorId === w.me._id || isAdmin(w);
+  // The key at the front of the branch is what lets GitHub link the pull request to this issue.
+  const branch = branchName(data.key, issue.title);
+  const copyBranch = async () => {
+    try {
+      await navigator.clipboard.writeText(branch);
+      toast.success('Branch name copied');
+    } catch {
+      toast.error(`Could not copy. The branch name is ${branch}`);
+    }
+  };
   const editDescription = (text: string) => {
     setDesc(text);
     setDescFrom(issue.descriptionRevision ?? 0);
@@ -168,6 +179,9 @@ function IssueDetailView() {
     <div className="flex h-(--shell-h) flex-col">
       <PageHeader trail={[homeCrumb(w, entry.project._id), { label: 'Issues', to: back }, { label: data.key }]}>
         <Button data-mobile-only className="md:hidden" variant="ghost" size="sm" aria-label="Issue properties" aria-haspopup="dialog" onClick={() => setPropertiesOpen(true)}><SlidersHorizontal /> Details</Button>
+        <Button variant="ghost" size="sm" aria-label="Copy branch name" title={`Copy branch name: ${branch}`} onClick={() => void copyBranch()}>
+          <GitBranch /> <span data-mobile-hide>Copy branch name</span>
+        </Button>
         {atLeast(entry.perms.agents, 'edit') && (
           <Button variant="outline" size="sm" aria-label="Hand to an agent" aria-haspopup="dialog" onClick={() => setRunning(true)} disabled={!runAvailability?.some((a) => a.access.allowed)} title={runAvailability?.some((a) => a.access.allowed) ? 'Hand to an agent' : runAvailability?.[0]?.access.reason ?? 'Checking run access'}>
             <Bot /> <span data-mobile-hide>Hand to an agent</span><span data-mobile-only className="hidden">Agent</span>

@@ -34,6 +34,11 @@ Preconditions: `doctor` is healthy; route `issues` from `info`.
   `Assignee filter` (Everyone, Assigned to me, Assigned to agents, Unassigned).
 - **Views.** Group `View` holds pressed-state buttons `List` and `Board`.
 - **Proof.** `shot('issues-after')` and the `issues:list` read-back.
+- **Copy branch name.** On an issue's page, the header button `Copy branch name` (icon only, same
+  name, on a phone) puts `<key>-<few words of the title>` on the clipboard, for example
+  `lau-1-write-launch-checklist`, and toasts "Branch name copied". Grant the page
+  `clipboard-read` and `clipboard-write` to read it back. An agent's `issue_update {claim: true}`
+  returns the same string as `suggested_branch`.
 
 ## Gotchas
 
