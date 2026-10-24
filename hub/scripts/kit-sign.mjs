@@ -25,6 +25,7 @@ export const KIT_FILES = [
   'atlas-tools.mjs',
   'atlas-knowledge.mjs',
   'atlas-history.mjs',
+  'atlas-redact.mjs',
   'atlas-history-label.mjs',
   'atlas-kit.mjs',
   'atlas-kit-recover.mjs',

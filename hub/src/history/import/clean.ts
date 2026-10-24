@@ -1,34 +1,8 @@
-/** Secret stripping and export normalising, mirroring public/agent/atlas-history.mjs (the CLI).
- *  tests/history-import.test.ts fails if the patterns here drift from that file. */
+/** Export normalising for the browser import. The rules that take secrets out are the CLI's and the server's own
+ *  (public/agent/atlas-redact.mjs): one list, so the three cannot drift. */
+import { SECRETS, TEXT_MAX, clean } from '../../../public/agent/atlas-redact.mjs';
 
-export const TEXT_MAX = 1024 * 1024; // UTF-8 bytes, matching the CLI and server
-
-export const SECRETS: RegExp[] = [
-  /-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g,
-  /\b(?:sk-ant-[A-Za-z0-9_-]{20,}|sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{24,}|sk_(?:live|test)_[A-Za-z0-9]{16,}|rk_live_[A-Za-z0-9]{16,})/g,
-  /\b(?:gh[pousr]_[A-Za-z0-9]{30,}|github_pat_[A-Za-z0-9_]{40,}|glpat-[A-Za-z0-9_-]{16,}|xox[abprs]-[A-Za-z0-9-]{10,}|npm_[A-Za-z0-9]{30,}|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}|hf_[A-Za-z0-9]{30,}|vc[pikra]_[A-Za-z0-9]{20,}|SG\.[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,})\b/g,
-  /\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g, // JWTs
-  /\batlas_[A-Za-z0-9_-]{30,}|\b(?:prod|dev|preview):[a-z0-9-]+\|[A-Za-z0-9+/=_-]{20,}/g, // KRNL OS device keys, Convex deploy keys
-  /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{20,}/g,
-  /([a-z][a-z0-9+.-]*:\/\/[^\s:/@]+:)[^\s@/]{3,}@/gi, // user:password@ in URLs
-  /\b([A-Za-z0-9_]*(?:API_?KEY|SECRET|TOKEN|PASSWORD|PASSWD|PRIVATE_?KEY|ACCESS_?KEY)[A-Za-z0-9_]*\s*["']?\s*[:=]\s*["']?)[^\s"'`,;)}\]]{8,}/gi,
-  /(?<![\w/.-])(?=[\w-]*[A-Z])(?=[\w-]*[a-z])(?=[\w-]*\d)[\w-]{32,}(?![\w/.-])/g, // any long mixed-case token
-];
-export const BLOB = /(?:data:[\w/+.-]+;base64,)?[A-Za-z0-9+/_-]{200,}={0,2}/g;
-
-export function clean(text: string) {
-  let n = 0;
-  let t = text;
-  SECRETS.forEach((re, i) => {
-    t = t.replace(re, (...m: string[]) => {
-      n++;
-      return i === 6 || i === 7 ? `${m[1]}[redacted]${i === 6 ? '@' : ''}` : i === 5 ? `${m[1]} [redacted]` : '[redacted]';
-    });
-  });
-  t = t.replace(BLOB, '[blob]').trim();
-  if (new TextEncoder().encode(t).byteLength > TEXT_MAX) throw new Error('History message exceeds 1 MiB UTF-8; split it before importing');
-  return { text: t, redacted: n };
-}
+export { SECRETS, TEXT_MAX, clean };
 
 export type Msg = { role: 'user' | 'assistant'; at: number; text: string };
 export type Conversation = { source: string; id: string; title: string; project: string; startedAt: number; from: number; messages: Msg[]; redacted: number };
