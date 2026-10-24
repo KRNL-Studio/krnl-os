@@ -19,6 +19,7 @@ node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/features/d
 node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/features/devmode/test-panel.mjs --phone
 node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/features/devmode/find.mjs
 node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/features/devmode/find.mjs --phone
+node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/features/devmode/pinned.mjs
 ```
 
 - `journey.mjs`: connect through the popup, pin Save, and read the issue back: title, `pin` label,
@@ -47,6 +48,13 @@ node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/features/d
   `canManage: false` (stubbed: this instance has one user), and the **Pins** filter on the issues
   list (only the `pin` label, not a title that contains "pin"). On a phone **Pins** is inside the
   **Filter** sheet, so the journey opens the sheet, presses it and closes the sheet again.
+
+- `pinned.mjs`: the released, pinned overlay (`/devmode/v/<version>/overlay.js`, newest version in
+  `hub/src/devmode/releases.json`). The served file is the committed one with the year-long
+  immutable cache; a test page that adds it with its hash, as the package's loader does, gets dev
+  mode and connects; the same page with the wrong hash gets nothing and an integrity error; a config
+  with a path in its origin does not start it; and the frame answers protocol 0 with "Update
+  @krnl/devmode to keep using dev mode", 9 with "newer", and 1 and 2 normally.
 
 - `test-panel.mjs`: the Test panel against the real `@krnl/devmode` (bundled from
   `packages/devmode/src` with the hub's esbuild and jose), mounted in the test app and checking this

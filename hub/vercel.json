@@ -23,6 +23,7 @@
     { "source": "/.well-known/devmode-jwks.json", "destination": "/api/handler?__path=.well-known/devmode-jwks.json" },
     { "source": "/api/:path*", "destination": "/api/handler?__path=:path*" },
     { "source": "/assets/:path*", "destination": "/api/handler?__path=missing-asset" },
+    { "source": "/devmode/v/:path*", "destination": "/api/handler?__path=missing-asset" },
     { "source": "/((?!api/).*)", "destination": "/index.html" }
   ],
   "crons": [{ "path": "/api/jobs", "schedule": "*/5 * * * *" }],
@@ -42,6 +43,10 @@
     {
       "source": "/devmode(-overlay|-frame)?\\.js",
       "headers": [{ "key": "Cache-Control", "value": "public, max-age=300" }]
+    },
+    {
+      "source": "/devmode/v/(.*)",
+      "headers": [{ "key": "Cache-Control", "value": "public, max-age=31536000, immutable" }]
     },
     {
       "source": "/((?!api/devmode/frame|api/forms/|api/auth/sso/).*)",

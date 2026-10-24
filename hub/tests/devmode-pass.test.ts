@@ -92,6 +92,14 @@ test('a connected member gets a pass for exactly the origin they connected on, a
   expect(await verifierFor()(token)).toEqual({ member: priyaId, site: siteId, expiresAt: new Date(expiresAt) });
 });
 
+test('every pass carries its own random jti, so an app can refuse one it has already seen (KOB-7)', async () => {
+  const { pass } = await world();
+  const jtis = (await Promise.all([pass(), pass(), pass()])).map((r) => decodeJwt(r.result!.token).jti);
+  expect(new Set(jtis).size).toBe(3);
+  // A version 4 UUID: 122 random bits, not a counter or a clock.
+  for (const jti of jtis) expect(jti).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+});
+
 test('the app refuses a pass made for another origin, another site, or after 300 seconds', async () => {
   const { owner, ws, pass, verifierFor } = await world();
   const { token } = (await pass()).result!;

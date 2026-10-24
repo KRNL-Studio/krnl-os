@@ -13,6 +13,7 @@
  */
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
+import fs from 'node:fs';
 import path from 'node:path';
 
 const here = path.dirname(new URL(import.meta.url).pathname);
@@ -50,6 +51,27 @@ async function checkKit() {
   for (const [file, hash] of Object.entries(kit.files ?? {})) {
     const body = Buffer.from(await (await fetch(`${site}/agent/${file}`, { cache: 'no-store' })).arrayBuffer());
     check(createHash('sha256').update(body).digest('hex') === hash, `/agent/${file} matches kit.json`);
+  }
+}
+
+/** Every released dev mode overlay is served as committed (src/devmode/releases.json): apps pin its hash. */
+async function checkDevmodeOverlays() {
+  const { versions } = JSON.parse(fs.readFileSync(path.resolve(here, '../src/devmode/releases.json'), 'utf8'));
+  for (const [version, { integrity }] of Object.entries(versions)) {
+    const res = await fetch(`${site}/devmode/v/${version}/overlay.js`, { cache: 'no-store' });
+    const body = Buffer.from(await res.arrayBuffer());
+    check(res.status === 200 && /javascript/.test(res.headers.get('content-type') ?? ''), `/devmode/v/${version}/overlay.js is served as JavaScript`);
+    check(`sha384-${createHash('sha384').update(body).digest('base64')}` === integrity, `/devmode/v/${version}/overlay.js is the released file (its sha384 matches the manifest)`);
+    if (!preview) {
+      check(/immutable/.test(res.headers.get('cache-control') ?? '') && /max-age=31536000/.test(res.headers.get('cache-control') ?? ''), `/devmode/v/${version}/overlay.js is cached for a year, immutable`);
+      check(res.headers.get('access-control-allow-origin') === '*', `/devmode/v/${version}/overlay.js can be added with crossorigin="anonymous"`);
+    }
+  }
+  // A version that was never released is a 404 nobody caches, not the app shell cached for a year
+  // (vercel.json, which `vite preview` does not read).
+  if (!preview) {
+    const missing = await fetch(`${site}/devmode/v/0.0.0/overlay.js`, { cache: 'no-store' });
+    check(missing.status === 404 && !/immutable/.test(missing.headers.get('cache-control') ?? ''), '/devmode/v/0.0.0/overlay.js (never released) is a 404 that is not cached');
   }
 }
 
@@ -102,6 +124,8 @@ async function checkSite() {
     break;
   }
   check(/https:\/\/[a-z0-9-]+\.supabase\.co/.test(bundle), 'the bundle was built with a Realtime address (VITE_SUPABASE_URL)');
+
+  await checkDevmodeOverlays();
 
   const favicon = await get('/favicon.svg');
   check(favicon.status === 200 && favicon.body.includes('<svg'), '/favicon.svg');

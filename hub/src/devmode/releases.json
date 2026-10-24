@@ -1,0 +1,8 @@
+{
+  "versions": {
+    "0.2.0": {
+      "integrity": "sha384-lMl+z1ZS1JZRe4Xw0lcXnOCJYsNmHcnYiktMsZno+N6oLPC8sCAPWztkykNtvTNY",
+      "builtFrom": "23ba1b84fe440334dcee51d7755caaf4797c6949"
+    }
+  }
+}

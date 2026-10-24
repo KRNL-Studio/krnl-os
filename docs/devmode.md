@@ -82,7 +82,24 @@ The app's own scripts never hold a KRNL OS credential.
 - **Access is checked on every call**, as it stands then: filing needs issues edit where the site files; seeing pins needs issues view and folder access, so pins on issues in a folder someone cannot open never show for them. Removing the member, the address or the site stops their tokens at once; losing edit access stops their filing.
 - **Screenshots are bound.** An upload link from the frame is for that site and member only, single use, and a pin takes only images (PNG, JPEG, WebP up to 8 MB) uploaded for it within the hour and not claimed by anything else. Once filed they belong to the issue (`issueMedia`) and are served only to people who can see the issue.
 
+- **The overlay is one fixed file per version.** Each version of `@krnl/devmode` names one file, `https://os.krnl.studio/devmode/v/<version>/overlay.js`. A release builds it once and commits it under `hub/public/devmode/v/<version>/`, with its sha384 hash in the manifest (`hub/src/devmode/releases.json`). Deploys serve that file as committed and never rebuild it, with `cache-control: public, max-age=31536000, immutable`. The package's loader adds it with `integrity` and `crossorigin="anonymous"`, so a file that changed in any way does not run. A bad deploy, or someone with access to our Vercel account, can stop dev mode loading but cannot change what runs on an app's pages. (The old unversioned `/devmode.js` and `/devmode-overlay.js` are still built on every deploy for the apps that have not moved yet.)
+- **The file is self-contained.** No dynamic `import()`, no extra chunks, no `eval` or `new Function`, no worker, no script element and nothing fetched and run later. `tests/devmode-bundle.test.ts` fails on any of them in what the build makes, and the release refuses a bundle that has one.
+- **What the frame sends the overlay is data, never code or markup.** The overlay writes markup only from fixed strings (`innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`); everything else it shows from the frame goes in as text. A link to KRNL OS built from a path the frame sent can only lead to KRNL OS's own origin, and the overlay starts only on a config (`site`, `base`) of the right shape. The same test fails on any markup built from something that is not a literal. The one other place in the bundle that writes markup is the screenshot library copying an SVG sprite the page itself links into a detached copy of the page; the test names it, so an upgrade that adds another is read first.
+- **Messages carry a protocol version.** It is the value of the `krnl-devmode` key in every message (`PROTOCOL` in `src/devmode/embed/protocol.ts`; the unversioned overlay speaks 1, this one 2). The frame serves the current version and the one before it. An overlay older than that is answered with the error "Update @krnl/devmode to keep using dev mode", which its status line shows, not with a broken panel. Raising the number is how a change to the messages reaches overlays that can never change.
+
 **What it cannot stop.** Any script on an approved address, including injected ones, can ask the frame to do what a connected member can: file pins and read the titles of the site's pins. Approve only addresses whose scripts you trust as much as the team, and do not approve third-party preview hosts.
+
+## Releasing the overlay
+
+A version of the overlay is released once and never touched again. From `hub/`, with the source you want to ship committed and the working tree clean:
+
+```sh
+npm run devmode:release -- 0.2.1
+```
+
+That builds the overlay, writes `public/devmode/v/0.2.1/overlay.js`, adds its sha384 hash and the commit to `src/devmode/releases.json`, writes the address and hash into the loader's constants (`packages/devmode/src/pinned.ts`) and sets the package's version to match. Commit those files together and open a PR. The script refuses a version that exists or that is not newer than the last, and a bundle that is not self-contained. It publishes nothing: the overlay is live on os.krnl.studio once the PR is deployed, and only then may the package version be published to npm, so that no app ever pins a file that is not served.
+
+A change to the overlay's source, or to anything it imports, reaches apps only through a new release. The old file keeps working for as long as the frame serves its protocol.
 
 ## Data
 
@@ -98,9 +115,10 @@ The new indexes need `npm run db:migrate`.
 - `hub/convex/devmode.ts`: sites, connecting, the frame's calls, filing, and an issue's pins. `hub/convex/lib/devmode.ts`: origin and address cleaning, limits, how an element is named.
 - `hub/convex/http.ts`: `GET /api/devmode/frame`, `POST /api/devmode/call` (signing passes after `devmode.framePass` checks the member) and `GET /.well-known/devmode-jwks.json`. `hub/convex/lib/devmodePass.ts`: the keys and minting.
 - `hub/src/devmode/embed/`: the three scripts, built by `devmodeScripts()` in `hub/server/vite.ts` to `/devmode.js` (the loader apps include), `/devmode-overlay.js` (toolbar, pencil, pins, evidence, screenshots) and `/devmode-frame.js` (the frame).
+- `hub/public/devmode/v/<version>/overlay.js`: the released overlays, which never change. `hub/src/devmode/releases.json`: every released version with its hash and the commit it was built from. `hub/server/devmodeRelease.ts` and `hub/scripts/devmode-release.ts`: the release. `hub/server/devmodeBundle.ts` and `devmodeCheck.ts`: how the scripts are built, and what a bundle must not contain.
 - `hub/src/devmode/embed/app.ts` and `panel.ts`: the Test panel, and its calls to the app's `@krnl/devmode`.
 - `hub/src/devmode/`: the approval window, the sites page and the issue's pins.
-- Tests: `hub/convex/devmode.test.ts`, `hub/tests/devmode-pass.test.ts` (the pass contract, against the package's own verifier), `hub/tests/devmode-panel.test.ts` (the panel's calls, against the real package), `hub/tests/media-tables.test.ts`, and the sweep in `hub/server/files-r2.test.ts`.
+- Tests: `hub/tests/devmode-bundle.test.ts` (the bundle is self-contained, markup comes only from fixed strings), `hub/tests/devmode-release.test.ts` (each listed file is there and matches its hash, the release script), `hub/tests/devmode-protocol.test.ts`, `hub/convex/devmode.test.ts`, `hub/tests/devmode-pass.test.ts` (the pass contract, against the package's own verifier), `hub/tests/devmode-panel.test.ts` (the panel's calls, against the real package), `hub/tests/media-tables.test.ts`, and the sweep in `hub/server/files-r2.test.ts`.
 - In a real browser: `.claude/skills/verify/features/devmode.md` runs a cross-site test app through connecting, pinning, the edges, phone width, dark mode and the Test panel.
 
 ## Decided (19 October 2026, Rohit)

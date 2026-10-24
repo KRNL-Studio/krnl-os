@@ -1,5 +1,5 @@
-// vercel.json: a missing file under /assets must reach the server (which answers 404, uncached),
-// and not fall into the catch-all that serves the app shell with the year-long cache set for /assets.
+// vercel.json: a missing file under /assets or /devmode/v must reach the server (which answers 404,
+// uncached), and not fall into the catch-all that serves the app shell with the year-long cache set there.
 import { readFileSync } from 'node:fs';
 import { expect, test } from 'vitest';
 
@@ -19,7 +19,32 @@ test('a missing /assets file is sent to the server before the app shell catch-al
   expect(new RegExp(`^${config.rewrites[shell].source}$`).test('/assets/index-abc123.js')).toBe(true);
 });
 
+test('an overlay version that was never released is sent to the server too, not the app shell cached for a year', () => {
+  const at = config.rewrites.findIndex((r) => r.source === '/devmode/v/:path*');
+  const shell = config.rewrites.findIndex((r) => r.destination === '/index.html');
+  expect(at).toBeGreaterThanOrEqual(0);
+  expect(shell).toBeGreaterThan(at);
+  expect(config.rewrites[at].destination).toBe('/api/handler?__path=missing-asset');
+  expect(new RegExp(`^${config.rewrites[shell].source}$`).test('/devmode/v/9.9.9/overlay.js')).toBe(true);
+});
+
 test('existing hashed files are still cached for a year', () => {
   const rule = config.headers.find((h) => h.source === '/assets/(.*)');
   expect(rule?.headers).toContainEqual({ key: 'Cache-Control', value: 'public, max-age=31536000, immutable' });
+});
+
+test('a released dev mode overlay is cached for a year, and nothing else under /devmode is', () => {
+  const rule = config.headers.find((h) => h.source === '/devmode/v/(.*)');
+  expect(rule?.headers).toEqual([{ key: 'Cache-Control', value: 'public, max-age=31536000, immutable' }]);
+  // The rule covers the versioned files and not the scripts that are rebuilt on every deploy.
+  const covers = (pathname: string) => new RegExp(`^${rule!.source}$`).test(pathname);
+  expect(covers('/devmode/v/0.2.0/overlay.js')).toBe(true);
+  for (const unversioned of ['/devmode.js', '/devmode-overlay.js', '/devmode-frame.js']) {
+    expect(covers(unversioned), unversioned).toBe(false);
+    expect(
+      config.headers.find(
+        (h) => new RegExp(`^${h.source}$`).test(unversioned) && h.headers.some((x) => /immutable/.test(x.value)),
+      ),
+    ).toBeUndefined();
+  }
 });

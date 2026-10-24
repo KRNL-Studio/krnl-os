@@ -15,7 +15,9 @@ import {
   vercelHeaderRules,
   type HeaderRule,
 } from '../shared/securityHeaders';
-import { securityHeaders } from '../server/vite';
+import { PINNED_CACHE_CONTROL, devmodeScripts, securityHeaders } from '../server/vite';
+import { layout } from '../server/devmodeBundle';
+import { latestVersion, readManifest } from '../server/devmodeRelease';
 
 const hub = path.join(__dirname, '..');
 const read = (file: string) => fs.readFileSync(path.join(hub, file), 'utf8');
@@ -147,4 +149,44 @@ test('the verify skill sends production headers, plus only what a dev server can
 
   // And it leaves alone what production leaves alone.
   expect((await devServerHeaders('/api/devmode/frame')).sent).toEqual({});
+});
+
+/** The dev server's dev mode scripts, driven without a socket: what it sends for a path. */
+async function devmodeScriptResponse(pathname: string) {
+  let middleware!: (req: unknown, res: unknown, next: () => void) => void;
+  const plugin = devmodeScripts();
+  (plugin.configResolved as (c: { root: string }) => void)({ root: hub });
+  (plugin.configureServer as (s: ViteDevServer) => void)({ middlewares: { use: (fn: typeof middleware) => (middleware = fn) } } as unknown as ViteDevServer);
+  const sent: Record<string, string> = {};
+  const res = { statusCode: 200, setHeader: (k: string, v: string) => (sent[k] = v), end: undefined as unknown as (body?: unknown) => void };
+  return new Promise<{ status: number; headers: Record<string, string>; body?: Buffer | string; passedOn: boolean }>((resolve) => {
+    res.end = (body) => resolve({ status: res.statusCode, headers: sent, body: body as Buffer | string, passedOn: false });
+    middleware({ url: `${pathname}?x=1` }, res, () => resolve({ status: 0, headers: sent, passedOn: true }));
+  });
+}
+
+test('a released dev mode overlay is cached for a year, immutable, in vercel.json and on the dev server alike', async () => {
+  const version = latestVersion(readManifest(hub))!;
+  const rule = vercel.headers.find((r) => r.source === '/devmode/v/(.*)');
+  expect(rule?.headers).toEqual([{ key: 'Cache-Control', value: 'public, max-age=31536000, immutable' }]);
+  expect(PINNED_CACHE_CONTROL).toBe(rule!.headers[0].value);
+
+  const served = await devmodeScriptResponse(`/devmode/v/${version}/overlay.js`);
+  expect(served.headers['cache-control']).toBe(PINNED_CACHE_CONTROL);
+  expect(served.headers['content-type']).toMatch(/^text\/javascript/);
+  // The page adds it with crossorigin="anonymous", which needs the header Vercel sends for every static file.
+  expect(served.headers['access-control-allow-origin']).toBe('*');
+  // Exactly the committed bytes: a hash check in the browser depends on it.
+  expect((served.body as Buffer).equals(fs.readFileSync(layout(hub).file(version)))).toBe(true);
+
+  // Only versions that were released; the path can't reach anything else.
+  for (const bad of ['/devmode/v/9.9.9/overlay.js', '/devmode/v/..%2f..%2fpackage.json/overlay.js', '/devmode/v/../../package.json/overlay.js', '/devmode/v/0.2.0%2f..%2f..%2fx/overlay.js']) {
+    const r = await devmodeScriptResponse(bad);
+    expect(r.status === 404 || r.passedOn, bad).toBe(true);
+    expect(r.headers['cache-control'], bad).toBeUndefined();
+  }
+  // The scripts that are rebuilt on every deploy are never cached like that.
+  expect(PINNED_CACHE_CONTROL).not.toBe('no-store');
+  const loader = await devmodeScriptResponse('/devmode.js');
+  expect(loader.headers['cache-control']).toBe('no-store');
 });
