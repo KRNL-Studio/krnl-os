@@ -524,6 +524,48 @@ test('no public query tells a guest about an agent that only reaches another pro
   expect(leaks, `queries that tell a guest about agents outside their project, or how an agent is set up:\n${leaks.join('\n')}\n`).toEqual([]);
 }, 120_000);
 
+/** A word in every secret part of a project's what changed? link: the sealed token, its id and its workspace. */
+const SEALED = 'ZX9SEALEDLINK';
+
+// KOB-67: a project's what changed? link holds a sealed product token. No public query hands any of it to a
+// browser, not even to the owner, who manages the link: the Releases page asks `whatChanged.status`, which says only
+// whether there is a link and to which product. Like the sweep above, it finds the queries by themselves.
+test('no public query hands anyone the sealed what changed? link of a project', async () => {
+  const t = setup();
+  const { api } = await import('../convex/_generated/api');
+  const owner = await signIn(t, 'Olive');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Studio' });
+  const vale = await owner.mutation(api.projects.create, { workspaceId, name: 'Vale' });
+  const link = { origin: 'https://changes.example', productId: 'product-vale', credential: `${SEALED}-credential`, tokenId: `${SEALED}-token`, workspaceId: `${SEALED}-workspace` };
+  await t.run((ctx) => ctx.db.patch('projects', vale, { whatChanged: link }));
+
+  const pool: Pool = { workspaces: workspaceId, projects: vale };
+  pool.channels = (await owner.query(api.workspaces.get, { workspaceId }))!.channels[0]._id;
+  pool.issues = (await owner.mutation(api.issues.create, { projectId: vale, title: 'Plan' })).id;
+  pool.docs = await owner.mutation(api.docs.create, { workspaceId, projectId: vale, title: 'Plan' });
+  pool.boards = await owner.mutation(api.boards.create, { workspaceId, projectId: vale, name: 'Plan' });
+
+  const functions = (await publicFunctions(appModules as Record<string, () => Promise<Record<string, unknown>>>)).filter((f) => f.kind === 'query');
+  const leaks: string[] = [];
+  const answered: string[] = [];
+  for (const fn of functions) {
+    const args = { ...(sample(fn.args, pool) as Record<string, unknown>), ...ARGS[fn.path]?.args(pool) };
+    const ref = fn.path.split(':').reduce((node: any, part) => node[part], anyApi) as never; // eslint-disable-line @typescript-eslint/no-explicit-any
+    let text: string;
+    try {
+      text = json(await owner.query(ref, args));
+      answered.push(fn.path);
+    } catch {
+      continue;
+    }
+    if (text.includes(SEALED)) leaks.push(fn.path);
+  }
+  // The control: the sweep reached the queries that hand out projects, and the owner is still told of the link.
+  for (const path of ['workspaces:get', 'projects:list', 'whatChanged:status']) if (functions.some((f) => f.path === path)) expect(answered, path).toContain(path);
+  expect(await owner.query(api.whatChanged.status, { projectId: vale })).toMatchObject({ linked: true, productId: 'product-vale' });
+  expect(leaks, `public queries that hand out a project's sealed what changed? link:\n${leaks.join('\n')}\n`).toEqual([]);
+}, 120_000);
+
 test('every public function refuses or comes back empty for someone outside workspace A, and changes nothing of its', async () => {
   const { t, api, alice, pool } = await seed();
   const db = postgres(process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres', { max: 1, prepare: false, onnotice: () => {} });
