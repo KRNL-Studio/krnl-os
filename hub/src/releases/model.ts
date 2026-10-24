@@ -44,6 +44,15 @@ export function draftFrom(entries: Entry[]): { kind: Kind; body: string } {
 /** A link from the linked product, only when it opens a web page. */
 export const webHref = (value?: string | null) => (value && /^https?:\/\//i.test(value) ? value : undefined);
 
+/** The changelog address a project name suggests, made the way what changed? makes one: lowercase letters and digits
+ *  (accents dropped) with single hyphens between, at most 70 long. Empty when the name has none (a person types one then). */
+export function changelogAddress(projectName: string) {
+  const address = projectName.normalize('NFKD').replace(/[\u0300-\u036f]/g, '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 70).replace(/-$/, '');
+  return address.length >= 2 ? address : '';
+}
+/** Whether an address is one what changed? takes: 2 to 71 lowercase letters, digits and hyphens, starting with a letter or digit. */
+export const validAddress = (value: string) => /^[a-z0-9][a-z0-9-]{1,70}$/.test(value);
+
 export class CommandError extends Error {}
 
 /**

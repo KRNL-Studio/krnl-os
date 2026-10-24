@@ -5,7 +5,7 @@ import { createServer } from 'node:https';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { resolveConfig } from 'vite';
-import { serverEnvironment } from '../../.claude/skills/verify/environment.mjs';
+import { fixtureSecret, serverEnvironment } from '../../.claude/skills/verify/environment.mjs';
 
 const settings = { database: 'postgres://postgres:postgres@127.0.0.1:54329/postgres', schema: 'atlas_verify_test', user: 'verify|test', port: 5512, key: 'test' };
 const parent = {
@@ -81,6 +81,24 @@ describe('explicit synthetic what changed? fixture', () => {
     expect(env).not.toHaveProperty('NODE_TLS_REJECT_UNAUTHORIZED');
     expect(env).not.toHaveProperty('ATLAS_VERIFY_WHAT_CHANGED_ORIGIN');
     expect(env).not.toHaveProperty('ATLAS_VERIFY_WHAT_CHANGED_CA');
+  });
+
+  test('Enable releases gets a synthetic shared secret, WorkOS key and address, never the parent\'s', () => {
+    const input = { ...fixture('https://127.0.0.1:3052'), WHAT_CHANGED_SECRET: 'sentinel', WHAT_CHANGED_ORIGIN: 'https://live.invalid' };
+    const env = serverEnvironment(input, settings);
+    expect(env.WHAT_CHANGED_ORIGIN).toBe('https://127.0.0.1:3052');
+    expect(env.WHAT_CHANGED_SECRET).toBe(fixtureSecret('https://127.0.0.1:3052'));
+    expect(env.WHAT_CHANGED_SECRET).toMatch(/^[0-9a-f]{64}$/);
+    expect(fixtureSecret('https://127.0.0.1:3053')).not.toBe(env.WHAT_CHANGED_SECRET);
+    expect(env.WORKOS_API_KEY).not.toBe(parent.WORKOS_API_KEY);
+    expect(env.ATLAS_VERIFY_WORKOS_EMAIL).toBe('verify.owner@example.com');
+    expect(JSON.stringify(env)).not.toContain('sentinel');
+    expect(JSON.stringify(env)).not.toContain('live.invalid');
+  });
+
+  test('without the fixture there is no hand-off to what changed? and no WorkOS stand-in', () => {
+    const env = serverEnvironment({ ...parent, WHAT_CHANGED_SECRET: 'sentinel', WHAT_CHANGED_ORIGIN: 'https://live.invalid' }, settings);
+    for (const name of ['WHAT_CHANGED_ORIGIN', 'WHAT_CHANGED_SECRET', 'WORKOS_API_KEY', 'ATLAS_VERIFY_WORKOS_EMAIL']) expect(env).not.toHaveProperty(name);
   });
 
   test.each([

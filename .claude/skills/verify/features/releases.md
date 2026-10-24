@@ -5,7 +5,8 @@ KRNL OS screens: every read and write goes through the `whatChanged.command` act
 linked product's `/api/integration/krnl` with the encrypted product credential and the member's role.
 Nothing is framed from what changed?.
 
-An owner or admin uses **Link product** (**Manage link** once linked). The HTTPS service origin must be
+An owner or admin uses **Enable releases** where this server can provision (see below), else **Link product**
+(**Manage link** once linked). The HTTPS service origin must be
 in `WHAT_CHANGED_ORIGINS`; set server-only `WHAT_CHANGED_ENCRYPTION_KEY` before linking. Use a
 product-scoped what changed? token with the permissions the team should receive.
 
@@ -76,3 +77,39 @@ node .claude/skills/verify/atlas-verify.mjs down
 ```
 
 The unapproved-origin case uses the next port up, which is never in `WHAT_CHANGED_ORIGINS`.
+
+## Enable releases
+
+Where `WHAT_CHANGED_ORIGIN`, `WHAT_CHANGED_SECRET`, `WORKOS_API_KEY` and `ATLAS_PUBLIC_URL` are all set, the Releases
+page offers **Enable releases** (a dialog with the tabs **New changelog**, **Use an existing product** and
+**Self-hosted what changed?**). `whatChanged:status` carries `provisioning`: the what changed? address it would use,
+or null. The server signs an assertion for the person, calls the what changed? provisioning route, and saves the
+sealed token it returns. **Unlink** revokes that token first.
+
+`features/releases/enable.mjs` drives all of it against a stand-in what changed? that checks the assertion the way the
+real route does (`provision-standin.mjs`, written without sharing code with KRNL OS). The same certificate setup as
+**Link errors** is needed, and `environment.mjs` then also gives the instance a synthetic `WHAT_CHANGED_ORIGIN`,
+`WHAT_CHANGED_SECRET` and `WORKOS_API_KEY`, and `hub/verify/workosStandin.ts` answers the one WorkOS read (the dev
+user, with a verified email) inside the server process; any other WorkOS address fails. Nothing real is contacted.
+
+```bash
+# the certificate and the exports are the ones in Link errors, then:
+node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/features/releases/enable.mjs   # add --phone too
+```
+
+It checks, and screenshots: the address pre-filled from the project name; a taken address with the suggestion as a
+button; what changed? down, with nothing saved; enabling once it is back; **Use an existing product** with the
+workspace picker; the manual form; moving to another product (the old token is revoked); unlink (the token is
+revoked); enabling again (same product, new token); and an unlink whose revoke fails (the link is still dropped and
+the person is told). Each result is cross-checked against `whatChanged:status` and the stand-in's own record.
+
+`features/releases/provision-roundtrip.mjs` runs KRNL OS's real provisioning client against what changed?'s real
+route, commands and database (PGlite) in one process, with only the network hop replaced. It needs a what changed?
+checkout at main with dependencies installed, and runs from there:
+
+```bash
+git -C <what-changed> worktree add --detach .claude/worktrees/roundtrip github/main   # then link or install node_modules
+cd <that worktree> && WHAT_CHANGED_CHECKOUT=$PWD node <krnl-os>/.claude/skills/verify/features/releases/provision-roundtrip.mjs
+```
+
+When `hub/convex/lib/provision.ts` or what changed?'s `lib/server/krnl-provision.ts` changes, run it again.

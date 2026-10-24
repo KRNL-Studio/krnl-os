@@ -1,0 +1,634 @@
+// KOB-8 step 4: Enable releases. KRNL OS makes the product and the token in what changed? for a project, on the
+// real engine, against a stand-in what changed? that checks the assertion the way lib/server/krnl-provision.ts
+// does (.claude/skills/verify/features/releases/provision-standin.mjs). WorkOS is a stand-in too.
+import { ConvexError } from 'convex/values';
+import { decodeJwt, decodeProtectedHeader, jwtVerify } from 'jose';
+import { afterEach, beforeEach, expect, test, vi } from 'vitest';
+import { api } from './_generated/api';
+import type { Id } from './_generated/dataModel';
+import { unseal } from './lib/whatChanged';
+import { setup } from '../tests/setup';
+import { CHANGES, OS, S1, S2, enableEnv, routedFetch, whatChanged, workosStub, type Standin } from '../tests/helpers/provisioning';
+
+beforeEach(() => {
+  vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+  vi.spyOn(console, 'error').mockImplementation(() => undefined);
+});
+afterEach(() => {
+  vi.unstubAllGlobals();
+  vi.unstubAllEnvs();
+  vi.restoreAllMocks();
+});
+
+const key = (secret: string) => new TextEncoder().encode(secret);
+const PEOPLE = {
+  asha: { sub: 'user_01ASHA', name: 'Asha Rao', email: 'asha@example.com' },
+  bea: { sub: 'user_02BEA', name: 'Bea Bose', email: 'bea@example.com' },
+  eli: { sub: 'user_03ELI', name: 'Eli Edit', email: 'eli@example.com' },
+  vic: { sub: 'user_04VIC', name: 'Vic View', email: 'vic@example.com' },
+  ben: { sub: 'user_05BEN', name: 'Ben Blocked', email: 'ben@example.com' },
+  nia: { sub: 'user_06NIA', name: 'Nia Nobody', email: 'nia@example.com' },
+} as const;
+
+/** A KRNL OS that can enable releases, with a project and the people around it:
+ *  asha owns it, bea is an admin, eli can edit, vic can view, ben has no access to issues, nia is in no workspace. */
+async function world(options: { fetch?: Parameters<typeof routedFetch>[0]['before']; secrets?: string[] } = {}) {
+  enableEnv();
+  const t = setup();
+  const workos = workosStub();
+  for (const p of Object.values(PEOPLE)) workos.person(p.sub, { email: p.email, first_name: p.name.split(' ')[0], last_name: p.name.split(' ')[1] });
+  const standin = whatChanged(options.secrets);
+  const fetch = routedFetch({ workos, whatChanged: standin, before: options.fetch });
+  vi.stubGlobal('fetch', fetch);
+  const as = async (who: (typeof PEOPLE)[keyof typeof PEOPLE]) => {
+    const person = t.withIdentity({ name: who.name, email: who.email, tokenIdentifier: `test|${who.sub}`, subject: who.sub });
+    await person.mutation(api.users.ensure, {});
+    return person;
+  };
+  const asha = await as(PEOPLE.asha);
+  const [bea, eli, vic, ben, nia] = [await as(PEOPLE.bea), await as(PEOPLE.eli), await as(PEOPLE.vic), await as(PEOPLE.ben), await as(PEOPLE.nia)];
+  const workspaceId = await asha.mutation(api.workspaces.create, { name: 'Studio' });
+  const projectId: Id<'projects'> = await asha.mutation(api.projects.create, { workspaceId, name: 'Cube Arena' });
+  const memberOf: Record<string, Id<'members'>> = {};
+  await t.run(async (ctx: any) => {
+    for (const [who, role, level] of [
+      [PEOPLE.bea, 'admin', 'edit'],
+      [PEOPLE.eli, 'member', 'edit'],
+      [PEOPLE.vic, 'member', 'view'],
+      [PEOPLE.ben, 'member', 'none'],
+    ] as const) {
+      const user = await ctx.db.query('users').withIndex('by_tokenIdentifier', (q: any) => q.eq('tokenIdentifier', `test|${who.sub}`)).unique();
+      const id = await ctx.db.insert('members', { workspaceId, userId: user._id, name: who.name, kind: 'human', role });
+      memberOf[who.sub] = id;
+      await ctx.db.insert('grants', { workspaceId, memberId: id, projectId, perms: { chat: 'none', issues: level, docs: level, boards: 'none', agents: 'none' } });
+    }
+  });
+  const stored = async () => (await t.run((ctx) => ctx.db.get('projects', projectId)))?.whatChanged;
+  const status = (who = asha) => who.query(api.whatChanged.status, { projectId });
+  const personal = standin.personalId(PEOPLE.asha.email);
+  return { t, workos, standin, fetch, asha, bea, eli, vic, ben, nia, workspaceId, projectId, memberOf, stored, status, personal };
+}
+type World = Awaited<ReturnType<typeof world>>;
+
+/** The ConvexError data of a refusal. */
+async function refusal(promise: Promise<unknown>) {
+  const error = await promise.then(
+    () => {
+      throw new Error('Expected a refusal');
+    },
+    (e: unknown) => e,
+  );
+  expect(error).toBeInstanceOf(ConvexError);
+  return (error as ConvexError<{ code: string; message: string; suggestion?: string }>).data;
+}
+
+const enableArgs = (w: World, over: Record<string, unknown> = {}) => ({ projectId: w.projectId, workspaceId: w.personal, slug: 'cube-arena', ...over });
+/** The provisioning requests what changed? has had. */
+const commands = (s: Standin) => s.calls.filter((c) => c.path === '/api/integration/krnl/provision').map((c) => c.command);
+const jwtOf = (call: { authorization: string | null }) => (call.authorization ?? '').replace(/^KRNL /, '');
+
+/* ---- the assertion ---- */
+
+test('the assertion names the person who pressed the button, for 60 seconds, signed with the first secret', async () => {
+  const w = await world();
+  await w.asha.action(api.whatChanged.products, { projectId: w.projectId });
+  const [call] = w.standin.calls;
+  // what changed? accepted it. Its stand-in checks typ, alg, signature, iss, aud, lifetime and every claim by hand.
+  expect(call.status).toBe(200);
+  expect(call.identity).toMatchObject({ sub: PEOPLE.asha.sub, email: PEOPLE.asha.email });
+  const jwt = jwtOf(call);
+  expect(decodeProtectedHeader(jwt)).toEqual({ alg: 'HS256', typ: 'krnl-provision+jwt' });
+  const claims = decodeJwt(jwt);
+  expect(Object.keys(claims).sort()).toEqual(['aud', 'email', 'email_verified', 'exp', 'iat', 'iss', 'jti', 'name', 'sub']);
+  expect(claims).toMatchObject({ iss: OS, aud: `${CHANGES}/api/integration/krnl/provision`, sub: PEOPLE.asha.sub, email: PEOPLE.asha.email, email_verified: true, name: 'Asha Rao' });
+  expect(claims.exp! - claims.iat!).toBe(60);
+  expect(Math.abs(claims.iat! - Date.now() / 1000)).toBeLessThan(30);
+  await jwtVerify(jwt, key(S1), { algorithms: ['HS256'] });
+  await expect(jwtVerify(jwt, key(S2))).rejects.toThrow();
+});
+
+test('during a rotation the first secret in the list signs, and a what changed? that only knows the second refuses', async () => {
+  const w = await world();
+  vi.stubEnv('WHAT_CHANGED_SECRET', `${S1},${S2}`);
+  await w.asha.action(api.whatChanged.products, { projectId: w.projectId });
+  await jwtVerify(jwtOf(w.standin.calls[0]), key(S1));
+  vi.stubEnv('WHAT_CHANGED_SECRET', `${S2},${S1}`);
+  // The stand-in accepts S1 only (a what changed? that has not taken the new secret yet): the new first secret is refused.
+  const said = await refusal(w.asha.action(api.whatChanged.products, { projectId: w.projectId }));
+  expect(said.code).toBe('provision_rejected');
+  expect(w.standin.calls[1].status).toBe(401);
+});
+
+test('the assertion is made for the caller only: another person\'s request cannot produce it, and nothing in the request can change who it names', async () => {
+  const w = await world();
+  await w.asha.action(api.whatChanged.products, { projectId: w.projectId });
+  await w.bea.action(api.whatChanged.products, { projectId: w.projectId });
+  await w.asha.action(api.whatChanged.products, { projectId: w.projectId });
+  const [first, second, third] = w.standin.calls;
+  expect(first.identity).toMatchObject({ sub: PEOPLE.asha.sub, email: PEOPLE.asha.email });
+  expect(second.identity).toMatchObject({ sub: PEOPLE.bea.sub, email: PEOPLE.bea.email });
+  expect(third.identity).toMatchObject({ sub: PEOPLE.asha.sub });
+  // Bea's own workspace, not Asha's: what changed? acted as Bea.
+  expect(decodeJwt(jwtOf(second)).sub).toBe(PEOPLE.bea.sub);
+  // Never the same assertion twice, and none kept from one request to the next.
+  const ids = [first, second, third].map((c) => decodeJwt(jwtOf(c)).jti);
+  expect(new Set(ids).size).toBe(3);
+  expect(new Set([first, second, third].map(jwtOf)).size).toBe(3);
+  // The arguments cannot name anyone: extra fields are refused before anything runs.
+  const before = w.standin.calls.length;
+  for (const extra of [{ sub: PEOPLE.asha.sub }, { email: PEOPLE.asha.email }, { emailVerified: true }, { email_verified: true }, { assertion: jwtOf(first) }, { authorization: first.authorization }])
+    await expect(w.bea.action(api.whatChanged.enable, { ...enableArgs(w), ...extra })).rejects.toThrow(/ArgumentValidationError|extra field|Object contains extra field/i);
+  expect(w.standin.calls.length).toBe(before);
+});
+
+test('the email and the verified flag are WorkOS\'s, not the sign-in token\'s and not the browser\'s', async () => {
+  const w = await world();
+  // The browser told KRNL OS another address for Bea when she signed in; the token says a third; WorkOS says the truth.
+  await w.bea.mutation(api.users.ensure, { email: 'asha@example.com', name: 'Not Bea' });
+  w.workos.person(PEOPLE.bea.sub, { email: 'bea@real.example', first_name: 'Bea', last_name: 'Bose', email_verified: true });
+  await w.bea.action(api.whatChanged.products, { projectId: w.projectId });
+  expect(w.standin.calls[0].identity).toMatchObject({ sub: PEOPLE.bea.sub, email: 'bea@real.example' });
+  expect(JSON.stringify(decodeJwt(jwtOf(w.standin.calls[0])))).not.toContain('asha@example.com');
+  // WorkOS was asked about the signed-in person's own id and nobody else's.
+  expect(w.workos.calls).toEqual([`GET /user_management/users/${PEOPLE.bea.sub}`]);
+});
+
+test.each([
+  ['false', false],
+  ['missing', undefined],
+  ['the word true', 'true'],
+])('an email WorkOS reports as %s is not vouched for, says so, and makes no call to what changed?', async (_name, flag) => {
+  const w = await world();
+  w.workos.person(PEOPLE.asha.sub, { email: PEOPLE.asha.email, email_verified: flag });
+  for (const call of [
+    () => w.asha.action(api.whatChanged.products, { projectId: w.projectId }),
+    () => w.asha.action(api.whatChanged.enable, enableArgs(w)),
+  ]) {
+    const said = await refusal(call());
+    expect(said.code).toBe('email_unverified');
+    expect(said.message).toContain('has not been verified');
+  }
+  expect(w.standin.calls).toEqual([]);
+  expect((await w.status()).linked).toBe(false);
+});
+
+test('WorkOS unavailable stops the enable with a plain message and no call to what changed?', async () => {
+  const w = await world();
+  w.workos.fail = 503;
+  const said = await refusal(w.asha.action(api.whatChanged.enable, enableArgs(w)));
+  expect(said.code).toBe('account_unavailable');
+  expect(w.standin.calls).toEqual([]);
+  expect(await w.stored()).toBeUndefined();
+});
+
+/* ---- who may enable ---- */
+
+test('a member without link rights is refused before WorkOS or what changed? hear anything', async () => {
+  const w = await world();
+  const refused: [string, typeof w.asha][] = [
+    ['editor', w.eli],
+    ['viewer', w.vic],
+    ['no project access', w.ben],
+    ['not in the workspace', w.nia],
+  ];
+  for (const [who, person] of refused) {
+    for (const call of [
+      () => person.action(api.whatChanged.products, { projectId: w.projectId }),
+      () => person.action(api.whatChanged.enable, enableArgs(w)),
+    ])
+      await expect(call(), who).rejects.toThrow();
+  }
+  expect(w.fetch).not.toHaveBeenCalled();
+  expect(w.standin.calls).toEqual([]);
+  expect(await w.stored()).toBeUndefined();
+  // An owner or admin may; the others can see only that Enable is not theirs.
+  expect(await w.status(w.asha)).toMatchObject({ canManage: true, provisioning: CHANGES });
+  expect(await w.status(w.bea)).toMatchObject({ canManage: true, provisioning: CHANGES });
+  expect(await w.status(w.eli)).toMatchObject({ canManage: false, provisioning: null });
+  expect(await w.status(w.vic)).toMatchObject({ canManage: false, provisioning: null });
+});
+
+test('a removed member and an agent are refused', async () => {
+  const w = await world();
+  await w.t.run((ctx: any) => ctx.db.patch('members', w.memberOf[PEOPLE.bea.sub], { removed: true }));
+  await expect(w.bea.action(api.whatChanged.enable, enableArgs(w))).rejects.toThrow(/not in this workspace/);
+  expect(w.fetch).not.toHaveBeenCalled();
+});
+
+test('it is off, and only the manual form is offered, when this server cannot do it', async () => {
+  for (const over of [
+    { WHAT_CHANGED_ORIGIN: undefined },
+    { WHAT_CHANGED_SECRET: undefined },
+    { WHAT_CHANGED_SECRET: 'too-short' },
+    { WORKOS_API_KEY: undefined },
+    { ATLAS_PUBLIC_URL: undefined },
+  ]) {
+    const w = await world();
+    enableEnv(over);
+    expect(await w.status(), JSON.stringify(over)).toMatchObject({ canManage: true, provisioning: null });
+    const said = await refusal(w.asha.action(api.whatChanged.enable, enableArgs(w)));
+    expect(said.code).toBe('not_configured');
+    await expect(w.asha.action(api.whatChanged.products, { projectId: w.projectId })).rejects.toThrow(/not set up/);
+    expect(w.fetch).not.toHaveBeenCalled();
+    expect(await w.stored()).toBeUndefined();
+  }
+});
+
+/* ---- products.list ---- */
+
+test('the person\'s own workspace comes first, then the others they own, and a product held by another project is marked', async () => {
+  const w = await world();
+  const own = w.standin.addProduct(w.personal, 'Orbit', 'orbit');
+  w.standin.addProduct(w.personal, 'Held', 'held', { krnlProject: { id: 'proj_other', name: 'Someone else\'s secret project', url: `${OS}/x` } });
+  w.standin.addProduct(w.personal, 'Mine', 'mine', { krnlProject: { id: w.projectId, name: 'Cube Arena', url: `${OS}/y` } });
+  w.standin.addWorkspace('ws_shared', 'Shared studio', [PEOPLE.asha.sub]);
+  w.standin.addProduct('ws_shared', 'Harbour', 'harbour');
+  w.standin.addWorkspace('ws_theirs', 'Theirs', [PEOPLE.bea.sub]);
+  w.standin.addProduct('ws_theirs', 'Secret', 'secret');
+  const listed = await w.asha.action(api.whatChanged.products, { projectId: w.projectId });
+  expect(listed.map((x: any) => x.id)).toEqual([w.personal, 'ws_shared']);
+  expect(listed[0].products.map((x: any) => [x.name, x.linkedElsewhere])).toEqual([
+    ['Orbit', false],
+    ['Held', true],
+    ['Mine', false],
+  ]);
+  expect(listed[0].products[0].id).toBe(own.id);
+  const text = JSON.stringify(listed);
+  for (const hidden of ['Secret', 'secret project', 'proj_other', 'krnlProject']) expect(text).not.toContain(hidden);
+});
+
+/* ---- enable ---- */
+
+test('Enable makes the product and token, and saves the link as a manual link is saved, plus the token id', async () => {
+  const w = await world();
+  const made = await w.asha.action(api.whatChanged.enable, enableArgs(w));
+  expect(made).toEqual({ productId: expect.any(String), slug: 'cube-arena', publicUrl: `${CHANGES}/cube-arena`, notice: null });
+  expect(commands(w.standin)).toEqual(['product.enable']);
+  const sent = w.standin.calls[0].args;
+  expect(sent).toEqual({
+    workspaceId: w.personal,
+    krnlProject: { id: w.projectId, name: 'Cube Arena', url: `${OS}/w/${w.workspaceId}/p/${w.projectId}/releases` },
+    slug: 'cube-arena',
+  });
+  const [token] = w.standin.liveTokens();
+  const link = await w.stored();
+  expect(link).toEqual({ origin: CHANGES, productId: made.productId, credential: expect.any(String), tokenId: token.id, workspaceId: w.personal });
+  // Sealed as a manual link is, and bound to the project.
+  expect(link!.credential).not.toContain(token.token);
+  expect(unseal(link!.credential, w.projectId)).toBe(token.token);
+  expect(() => unseal(link!.credential, 'another-project')).toThrow();
+  expect(await w.status()).toMatchObject({ linked: true, origin: CHANGES, productId: made.productId });
+  // The token works through the ordinary dispatcher, with the member's role as a ceiling.
+  const snapshot = await w.eli.action(api.whatChanged.command, { projectId: w.projectId, command: 'workspace.get', args: {} });
+  expect(snapshot.ok).toBe(true);
+  expect((snapshot.data as { products: { id: string }[] }).products[0].id).toBe(made.productId);
+  // The secret and token are nowhere in what the browser can read.
+  expect(JSON.stringify(await w.status())).not.toContain(token.token);
+});
+
+test('the address and workspace come from the person, the project name and address from the project', async () => {
+  const w = await world();
+  await w.t.run((ctx: any) => ctx.db.patch('projects', w.projectId, { name: 'Cube  Arena\n2' }));
+  await w.asha.action(api.whatChanged.enable, { projectId: w.projectId, workspaceId: w.personal });
+  expect(w.standin.calls[0].args).toEqual({
+    workspaceId: w.personal,
+    krnlProject: { id: w.projectId, name: 'Cube Arena 2', url: `${OS}/w/${w.workspaceId}/p/${w.projectId}/releases` },
+  });
+  expect(w.standin.products[0].slug).toBe('cube-arena-2');
+});
+
+test.each([
+  ['an address with capitals', { slug: 'Cube Arena' }],
+  ['an address of one letter', { slug: 'a' }],
+  ['an address with a slash', { slug: 'a/b' }],
+  ['no workspace', { workspaceId: ' ' }],
+  ['a workspace id that is far too long', { workspaceId: 'w'.repeat(201) }],
+  ['a blank product id', { productId: '  ' }],
+])('%s is refused here, and nothing is asked of anyone', async (_name, over) => {
+  const w = await world();
+  const said = await refusal(w.asha.action(api.whatChanged.enable, enableArgs(w, over)));
+  expect(said.code).toBe('bad_request');
+  expect(w.fetch).not.toHaveBeenCalled();
+});
+
+test('without the encryption key nothing is made, because a token that cannot be kept must not exist', async () => {
+  const w = await world();
+  enableEnv({ WHAT_CHANGED_ENCRYPTION_KEY: undefined });
+  const said = await refusal(w.asha.action(api.whatChanged.enable, enableArgs(w)));
+  expect(said.code).toBe('not_configured');
+  expect(w.fetch).not.toHaveBeenCalled();
+});
+
+test('a taken address shows what changed?\'s message and the free address it suggests, and nothing is saved', async () => {
+  const w = await world();
+  w.standin.addWorkspace('ws_theirs', 'Theirs', [PEOPLE.bea.sub]);
+  w.standin.addProduct('ws_theirs', 'Theirs', 'cube-arena');
+  const said = await refusal(w.asha.action(api.whatChanged.enable, enableArgs(w)));
+  expect(said).toEqual({
+    code: 'address_taken',
+    message: 'The address "cube-arena" is taken by another workspace. Try "cube-arena-2".',
+    suggestion: 'cube-arena-2',
+  });
+  expect(await w.stored()).toBeUndefined();
+  expect(w.standin.tokens).toEqual([]);
+  // Taking the suggestion works.
+  const made = await w.asha.action(api.whatChanged.enable, enableArgs(w, { slug: 'cube-arena-2' }));
+  expect(made.slug).toBe('cube-arena-2');
+  // The same in the person's own workspace.
+  const w2 = await world();
+  w2.standin.addProduct(w2.personal, 'Mine already', 'mine');
+  const own = await refusal(w2.asha.action(api.whatChanged.enable, enableArgs(w2, { slug: 'mine' })));
+  expect(own.message).toBe('The address "mine" is already used by another product in this workspace. Try "mine-2".');
+});
+
+/** Ways what changed? can be down or refuse. None may leave a link behind, and none may show its own words. */
+const CANARY = 'LEAK-CANARY';
+const FAILURES: [string, (s: Standin) => void, string][] = [
+  ['down', (s) => (s.override = () => 'drop'), 'service_unreachable'],
+  ['a 401', (s) => (s.override = () => Response.json({ ok: false, error: { code: 'unauthorized', message: CANARY } }, { status: 401 })), 'provision_rejected'],
+  ['a 403', (s) => (s.override = () => Response.json({ ok: false, error: { code: 'forbidden', message: CANARY } }, { status: 403 })), 'not_owner'],
+  ['a 404', (s) => (s.override = () => Response.json({ ok: false, error: { code: 'not_found', message: CANARY } }, { status: 404 })), 'not_set_up'],
+  ['a 409', (s) => (s.override = () => Response.json({ ok: false, error: { code: 'conflict', message: `${CANARY} another KRNL OS project` } }, { status: 409 })), 'product_taken'],
+  ['a 429', (s) => (s.override = () => Response.json({ ok: false, error: { code: 'rate', message: CANARY } }, { status: 429 })), 'service_error'],
+  ['a 500', (s) => (s.override = () => Response.json({ ok: false, error: { code: 'internal', message: CANARY } }, { status: 500 })), 'service_error'],
+  ['a 502 page', (s) => (s.override = () => new Response(`<html>${CANARY}</html>`, { status: 502 })), 'service_unreachable'],
+  ['a 200 with no token', (s) => (s.override = () => Response.json({ ok: true, data: { productId: 'p', slug: 'cube-arena', publicUrl: CANARY, tokenId: 't' } })), 'service_unreachable'],
+  ['a 200 with a bad token', (s) => (s.override = () => Response.json({ ok: true, data: { productId: 'p', slug: 'cube-arena', publicUrl: CANARY, tokenId: 't', token: CANARY } })), 'service_unreachable'],
+  ['a 200 that is not JSON', (s) => (s.override = () => new Response(CANARY)), 'service_unreachable'],
+];
+test.each(FAILURES)('what changed? %s: the dialog says so in our words and nothing is saved', async (_name, break_, code) => {
+  const w = await world();
+  break_(w.standin);
+  const said = await refusal(w.asha.action(api.whatChanged.enable, enableArgs(w)));
+  expect(said.code).toBe(code);
+  expect(JSON.stringify(said)).not.toContain(CANARY);
+  expect(await w.stored()).toBeUndefined();
+  expect((await w.status()).linked).toBe(false);
+  // What it said went nowhere, not even the log; its code and status did.
+  expect(JSON.stringify([...vi.mocked(console.warn).mock.calls, ...vi.mocked(console.error).mock.calls])).not.toContain(CANARY);
+  // And once it is back, the same press works.
+  w.standin.override = null;
+  const made = await w.asha.action(api.whatChanged.enable, enableArgs(w));
+  expect(made.slug).toBe('cube-arena');
+  expect((await w.status()).linked).toBe(true);
+});
+
+test('what changed? timing out saves nothing', async () => {
+  let slow = true;
+  const w = await world({
+    fetch: (request) => {
+      if (slow && new URL(request.url).origin === CHANGES) throw new DOMException('The operation timed out', 'TimeoutError');
+    },
+  });
+  const said = await refusal(w.asha.action(api.whatChanged.enable, enableArgs(w)));
+  expect(said.code).toBe('service_unreachable');
+  expect(said.message).toContain('did not answer in time');
+  expect(await w.stored()).toBeUndefined();
+  slow = false;
+  await w.asha.action(api.whatChanged.enable, enableArgs(w));
+  expect((await w.status()).linked).toBe(true);
+});
+
+test('a failed save after the token was made revokes that token, so none stays live that no one holds', async () => {
+  const w = await world();
+  const original = w.standin.handle;
+  // The moment what changed? answers, the admin loses the rights to link.
+  w.standin.handle = async (request: Request) => {
+    const response = await original(request);
+    if (new URL(request.url).pathname.endsWith('/provision')) await w.t.run((ctx: any) => ctx.db.patch('members', w.memberOf[PEOPLE.bea.sub], { role: 'member' }));
+    return response;
+  };
+  await expect(w.bea.action(api.whatChanged.enable, enableArgs(w, { workspaceId: w.standin.personalId(PEOPLE.bea.email) }))).rejects.toThrow(/owner or admin/);
+  expect(await w.stored()).toBeUndefined();
+  expect(w.standin.tokens).toHaveLength(1);
+  expect(w.standin.liveTokens()).toEqual([]);
+});
+
+test('enabling again returns the same product with a new token, the old one revoked by what changed?, and the stored link updated', async () => {
+  const w = await world();
+  const first = await w.asha.action(api.whatChanged.enable, enableArgs(w));
+  const before = await w.stored();
+  const oldToken = unseal(before!.credential, w.projectId);
+  const second = await w.asha.action(api.whatChanged.enable, enableArgs(w, { productId: first.productId, slug: undefined }));
+  expect(second.productId).toBe(first.productId);
+  expect(second.notice).toBeNull();
+  const after = await w.stored();
+  const newToken = unseal(after!.credential, w.projectId);
+  expect(newToken).not.toBe(oldToken);
+  expect(after!.tokenId).not.toBe(before!.tokenId);
+  expect(after).toMatchObject({ origin: CHANGES, productId: first.productId, workspaceId: w.personal });
+  // The old token is dead in what changed?, the new one is the only live one, and the link works.
+  expect(w.standin.liveTokens().map((t) => t.token)).toEqual([newToken]);
+  expect(w.standin.tokens.find((t) => t.token === oldToken)?.revokedAt).not.toBeNull();
+  expect((await w.asha.action(api.whatChanged.command, { projectId: w.projectId, command: 'workspace.get', args: {} })).ok).toBe(true);
+  // what changed? settled it itself: KRNL OS did not need to ask for the old token to be revoked.
+  expect(commands(w.standin)).toEqual(['product.enable', 'product.enable']);
+  expect(w.standin.products).toHaveLength(1);
+});
+
+test('enabling over a link made by hand revokes the hand-made token, and a failure to is said', async () => {
+  const w = await world();
+  const product = w.standin.addProduct(w.personal, 'Cube Arena', 'cube-arena');
+  const hand = `wc_${'ab'.repeat(32)}`;
+  w.standin.tokens.push({ id: 'tok_hand', workspaceId: w.personal, productId: product.id, token: hand, name: 'By hand', revokedAt: null });
+  await w.asha.action(api.whatChanged.link, { projectId: w.projectId, origin: CHANGES, productId: product.id, token: hand });
+  expect(await w.stored()).toMatchObject({ productId: product.id });
+  expect((await w.stored())!.tokenId).toBeUndefined();
+
+  const made = await w.asha.action(api.whatChanged.enable, enableArgs(w, { productId: product.id }));
+  expect(made).toMatchObject({ productId: product.id, notice: null });
+  // The workspace was found from the product, since a link made by hand does not know it.
+  expect(commands(w.standin)).toEqual(['product.enable', 'products.list', 'token.revoke']);
+  expect(w.standin.calls.at(-1)!.args).toEqual({ workspaceId: w.personal, token: hand });
+  expect(w.standin.tokens.find((t) => t.token === hand)!.revokedAt).not.toBeNull();
+  const link = await w.stored();
+  expect(link).toMatchObject({ productId: product.id, workspaceId: w.personal });
+  expect(link!.tokenId).toBeDefined();
+  expect(w.standin.liveTokens()).toHaveLength(1);
+
+  // The same, but the hand-made token cannot be revoked: the new link is saved and the person is told.
+  const x = await world();
+  const p2 = x.standin.addProduct(x.personal, 'Cube Arena', 'cube-arena');
+  const hand2 = `wc_${'cd'.repeat(32)}`;
+  x.standin.tokens.push({ id: 'tok_hand2', workspaceId: x.personal, productId: p2.id, token: hand2, name: 'By hand', revokedAt: null });
+  await x.asha.action(api.whatChanged.link, { projectId: x.projectId, origin: CHANGES, productId: p2.id, token: hand2 });
+  const original = x.standin.override;
+  x.standin.override = (call) => (call.command === 'token.revoke' ? 'drop' : original?.(call));
+  const kept = await x.asha.action(api.whatChanged.enable, enableArgs(x, { productId: p2.id }));
+  expect(kept.notice).toContain('could not be revoked');
+  expect(kept.notice).toContain('Agents');
+  expect((await x.stored())!.tokenId).toBeDefined();
+  expect(x.standin.tokens.find((t) => t.token === hand2)!.revokedAt).toBeNull();
+});
+
+/* ---- unlink ---- */
+
+test('unlinking revokes the token in what changed?, then drops the link', async () => {
+  const w = await world();
+  await w.asha.action(api.whatChanged.enable, enableArgs(w));
+  const token = unseal((await w.stored())!.credential, w.projectId);
+  let linkedWhenRevoked: boolean | null = null;
+  const original = w.standin.handle;
+  w.standin.handle = async (request: Request) => {
+    const peek = request.clone();
+    const body = await peek.json().catch(() => ({}));
+    if (body.command === 'token.revoke') linkedWhenRevoked = !!(await w.stored());
+    return original(request);
+  };
+  const result = await w.asha.action(api.whatChanged.unlink, { projectId: w.projectId });
+  expect(result).toEqual({ revoked: true, notice: null });
+  expect(linkedWhenRevoked).toBe(true);
+  expect(w.standin.calls.at(-1)).toMatchObject({ command: 'token.revoke', args: { workspaceId: w.personal, token } });
+  expect(w.standin.liveTokens()).toEqual([]);
+  expect(await w.stored()).toBeUndefined();
+  expect((await w.status()).linked).toBe(false);
+  // The assertion for that revoke was Asha's too.
+  expect(w.standin.calls.at(-1)!.identity).toMatchObject({ sub: PEOPLE.asha.sub });
+  // Nothing linked, nothing to do.
+  const again = await w.asha.action(api.whatChanged.unlink, { projectId: w.projectId });
+  expect(again).toEqual({ revoked: false, notice: null });
+  expect(commands(w.standin).filter((c) => c === 'token.revoke')).toHaveLength(1);
+});
+
+test('a link made by hand is revoked the same way, found by its product', async () => {
+  const w = await world();
+  const product = w.standin.addProduct(w.personal, 'Cube Arena', 'cube-arena');
+  const hand = `wc_${'ef'.repeat(32)}`;
+  w.standin.tokens.push({ id: 'tok_hand', workspaceId: w.personal, productId: product.id, token: hand, name: 'By hand', revokedAt: null });
+  await w.asha.action(api.whatChanged.link, { projectId: w.projectId, origin: CHANGES, productId: product.id, token: hand });
+  const result = await w.asha.action(api.whatChanged.unlink, { projectId: w.projectId });
+  expect(result).toEqual({ revoked: true, notice: null });
+  expect(commands(w.standin)).toEqual(['products.list', 'token.revoke']);
+  expect(w.standin.tokens[0].revokedAt).not.toBeNull();
+  expect(await w.stored()).toBeUndefined();
+});
+
+test('a token already revoked in what changed? is as good as revoked', async () => {
+  const w = await world();
+  await w.asha.action(api.whatChanged.enable, enableArgs(w));
+  w.standin.tokens[0].revokedAt = Date.now();
+  expect(await w.asha.action(api.whatChanged.unlink, { projectId: w.projectId })).toEqual({ revoked: true, notice: null });
+  expect(await w.stored()).toBeUndefined();
+});
+
+const NOT_REVOKED: [string, (w: World) => Promise<void> | void][] = [
+  ['what changed? is down', (w) => void (w.standin.override = () => 'drop')],
+  ['what changed? answers 500', (w) => void (w.standin.override = () => Response.json({ ok: false, error: { code: 'internal', message: CANARY } }, { status: 500 }))],
+  ['what changed? answers something else', (w) => void (w.standin.override = () => new Response('<html>no</html>', { status: 502 }))],
+  ['WorkOS is down', (w) => void (w.workos.fail = 500)],
+  ['the email is not verified', (w) => void w.workos.person(PEOPLE.asha.sub, { email: PEOPLE.asha.email, email_verified: false })],
+  ['Enable releases is off on this server', () => enableEnv({ WHAT_CHANGED_SECRET: undefined })],
+];
+test.each(NOT_REVOKED)('%s: the link is still dropped, and the person is told the token could not be revoked and what to do', async (_name, break_) => {
+  const w = await world();
+  await w.asha.action(api.whatChanged.enable, enableArgs(w));
+  await break_(w);
+  const calls = w.standin.calls.length;
+  const result = await w.asha.action(api.whatChanged.unlink, { projectId: w.projectId });
+  expect(result.revoked).toBe(false);
+  expect(result.notice).toContain('could not be revoked');
+  expect(result.notice).toContain('Agents');
+  expect(result.notice).not.toContain(CANARY);
+  expect(await w.stored()).toBeUndefined();
+  expect((await w.status()).linked).toBe(false);
+  // The token is still live in what changed?, which is what the notice is about.
+  expect(w.standin.liveTokens()).toHaveLength(1);
+  expect(w.standin.calls.length).toBeGreaterThanOrEqual(calls);
+});
+
+test('a person who owned the workspace and no longer does can still unlink', async () => {
+  const w = await world();
+  w.standin.addWorkspace('ws_shared', 'Shared studio', [PEOPLE.asha.sub]);
+  await w.asha.action(api.whatChanged.enable, enableArgs(w, { workspaceId: 'ws_shared' }));
+  expect(await w.stored()).toMatchObject({ workspaceId: 'ws_shared' });
+  w.standin.workspaces.get('ws_shared')!.owners.clear();
+  const result = await w.asha.action(api.whatChanged.unlink, { projectId: w.projectId });
+  expect(result.revoked).toBe(false);
+  expect(result.notice).toContain('could not be revoked');
+  expect(await w.stored()).toBeUndefined();
+  expect(w.standin.liveTokens()).toHaveLength(1);
+});
+
+test('what changed? timing out on the revoke still drops the link', async () => {
+  let slow = false;
+  const w = await world({
+    fetch: (request) => {
+      if (slow && new URL(request.url).origin === CHANGES) throw new DOMException('The operation timed out', 'TimeoutError');
+    },
+  });
+  await w.asha.action(api.whatChanged.enable, enableArgs(w));
+  slow = true;
+  const result = await w.asha.action(api.whatChanged.unlink, { projectId: w.projectId });
+  expect(result.revoked).toBe(false);
+  expect(await w.stored()).toBeUndefined();
+});
+
+test('another admin who does not own the workspace can still unlink, and is told the token stays valid', async () => {
+  const w = await world();
+  await w.asha.action(api.whatChanged.enable, enableArgs(w));
+  const result = await w.bea.action(api.whatChanged.unlink, { projectId: w.projectId });
+  expect(result.revoked).toBe(false);
+  expect(result.notice).toContain('could not be revoked');
+  // It was asked as Bea, who is no owner there, and what changed? refused.
+  expect(w.standin.calls.at(-1)).toMatchObject({ command: 'token.revoke', status: 403 });
+  expect(w.standin.calls.at(-1)!.identity).toMatchObject({ sub: PEOPLE.bea.sub });
+  expect(await w.stored()).toBeUndefined();
+  expect(w.standin.liveTokens()).toHaveLength(1);
+});
+
+test('a link to another what changed? is never sent an assertion; it is dropped and the person told', async () => {
+  vi.stubEnv('WHAT_CHANGED_ORIGINS', 'https://changes.example.com');
+  const w = await world();
+  const elsewhere = createElsewhere();
+  vi.stubGlobal('fetch', routedFetch({ workos: w.workos, whatChanged: w.standin, other: elsewhere.handle }));
+  await w.asha.action(api.whatChanged.link, { projectId: w.projectId, origin: 'https://changes.example.com', productId: 'tool-product', token: 'their-token' });
+  expect(await w.stored()).toMatchObject({ origin: 'https://changes.example.com' });
+  const result = await w.asha.action(api.whatChanged.unlink, { projectId: w.projectId });
+  expect(result.revoked).toBe(false);
+  expect(result.notice).toContain('could not be revoked');
+  expect(elsewhere.paths).toEqual(['/api/integration/krnl']);
+  expect(w.standin.calls).toEqual([]);
+  expect(await w.stored()).toBeUndefined();
+});
+
+/** A second what changed?, as a manual link to it sees it. It must never be sent an assertion. */
+function createElsewhere() {
+  const paths: string[] = [];
+  return {
+    paths,
+    handle: async (request: Request) => {
+      paths.push(new URL(request.url).pathname);
+      expect(request.headers.get('authorization')).toBe('Bearer their-token');
+      return Response.json({ ok: true, data: { products: [{ id: 'tool-product' }] } });
+    },
+  };
+}
+
+test('unlinking needs the same rights as linking, and asks nobody anything without them', async () => {
+  const w = await world();
+  await w.asha.action(api.whatChanged.enable, enableArgs(w));
+  const calls = w.fetch.mock.calls.length;
+  for (const person of [w.eli, w.vic, w.ben, w.nia]) await expect(person.action(api.whatChanged.unlink, { projectId: w.projectId })).rejects.toThrow();
+  expect(w.fetch.mock.calls.length).toBe(calls);
+  expect(await w.stored()).toBeDefined();
+});
+
+/* ---- limits ---- */
+
+test('a person who keeps asking is slowed down before WorkOS or what changed? are asked again', async () => {
+  const w = await world();
+  let refused = 0;
+  for (let i = 0; i < 40; i++) {
+    try {
+      await w.asha.action(api.whatChanged.products, { projectId: w.projectId });
+    } catch (e) {
+      expect((e as ConvexError<{ code: string }>).data.code).toBe('rate_limited');
+      refused++;
+    }
+  }
+  expect(refused).toBeGreaterThan(0);
+  expect(w.standin.calls.length).toBe(40 - refused);
+  expect(w.workos.calls.length).toBe(40 - refused);
+  // Someone else is not held up by it.
+  await w.bea.action(api.whatChanged.products, { projectId: w.projectId });
+});

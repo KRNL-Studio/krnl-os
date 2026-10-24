@@ -1,9 +1,25 @@
-import { v } from 'convex/values';
+import { ConvexError, v } from 'convex/values';
+import { MINUTE, RateLimiter } from '@convex-dev/rate-limiter';
 import { action, internalMutation, internalQuery, query } from './_generated/server';
-import { internal } from './_generated/api';
+import { components, internal } from './_generated/api';
 import type { ActionCtx, QueryCtx } from './_generated/server';
-import type { Id } from './_generated/dataModel';
+import type { Doc, Id } from './_generated/dataModel';
 import { access, fail, isAdmin, requireMember } from './lib/access';
+import {
+  PROVISION_MESSAGES,
+  ProvisionError,
+  SLUG,
+  describe,
+  parseEnabled,
+  parseRevoked,
+  parseWorkspaces,
+  provisionCall,
+  provisioning,
+  verifiedPerson,
+  type Command,
+  type Provisioning,
+  type VerifiedPerson,
+} from './lib/provision';
 import {
   boundArgs,
   carriesKrnlSource,
@@ -35,6 +51,9 @@ export const status = query({
     productId: v.union(v.string(), v.null()),
     canManage: v.boolean(),
     role: v.union(v.literal('publisher'), v.literal('editor'), v.literal('viewer')),
+    // The what changed? address Enable releases would use, when this person can enable releases without a pasted
+    // token (they may manage the link and this server is set up for it). Null: only the manual form is offered.
+    provisioning: v.union(v.string(), v.null()),
   }),
   handler: async (ctx, { projectId }) => {
     const r = await rights(ctx, projectId);
@@ -44,6 +63,7 @@ export const status = query({
       productId: r.project.whatChanged?.productId ?? null,
       canManage: r.canManage,
       role: r.role,
+      provisioning: r.canManage ? (provisioning()?.origin ?? null) : null,
     };
   },
 });
@@ -54,7 +74,16 @@ export const authority = internalQuery({
 export const save = internalMutation({
   args: {
     projectId: v.id('projects'),
-    link: v.union(v.null(), v.object({ origin: v.string(), productId: v.string(), credential: v.string() })),
+    link: v.union(
+      v.null(),
+      v.object({
+        origin: v.string(),
+        productId: v.string(),
+        credential: v.string(),
+        tokenId: v.optional(v.string()),
+        workspaceId: v.optional(v.string()),
+      }),
+    ),
   },
   returns: v.null(),
   handler: async (ctx, { projectId, link }) => {
@@ -97,12 +126,202 @@ export const link = action({
     return null;
   },
 });
+
+/* ---- Enable releases: KRNL OS makes the product and the token itself (KOB-8) ---- */
+
+// Every action below that asks what changed? for something is charged here first, for the person, so a loop
+// cannot hammer what changed? or the WorkOS key that sign-in shares.
+const limiter = new RateLimiter(components.rateLimiter, {
+  provisioning: { kind: 'token bucket', rate: 30, period: 10 * MINUTE, capacity: 30 },
+});
+export const spend = internalMutation({
+  args: { projectId: v.id('projects') },
+  returns: v.boolean(),
+  handler: async (ctx, { projectId }) => {
+    const r = await rights(ctx, projectId);
+    return (await limiter.limit(ctx, 'provisioning', { key: r.member.userId })).ok;
+  },
+});
+
+type Link = NonNullable<Doc<'projects'>['whatChanged']>;
+/** One person's one request to what changed?: who they are, as WorkOS says, and the address and secret to call with. */
+type Session = { p: Provisioning; who: VerifiedPerson };
+
+/** The session for the signed-in person, made in the request that uses it. Rights are the caller's business and
+ *  are checked first. A deployment that cannot enable releases says so, and an email WorkOS has not verified is
+ *  refused here, so no call is ever made for it. */
+async function openSession(ctx: ActionCtx, projectId: Id<'projects'>): Promise<Session> {
+  const p = provisioning();
+  if (!p) fail('not_configured', 'Enable releases is not set up on this KRNL OS. Use Self-hosted what changed? instead.');
+  if (!(await ctx.runMutation(internal.whatChanged.spend, { projectId }))) fail('rate_limited', PROVISION_MESSAGES.limited);
+  const identity = await ctx.auth.getUserIdentity();
+  if (!identity) fail('unauthenticated', 'Sign in first');
+  return { p, who: await verifiedPerson(identity.subject) };
+}
+
+/** A command to what changed?, answered with what it says checked, or with an error that tells the person in our words. */
+async function ask<T>(s: Session, command: Command, args: Record<string, unknown>, parse: (data: unknown) => T): Promise<T> {
+  try {
+    return parse(await provisionCall(s.p, s.who, command, args));
+  } catch (e) {
+    throw e instanceof ProvisionError ? describe(e, command) : e;
+  }
+}
+
+/** The what changed? workspace a product is in, among those this person owns. */
+async function workspaceOf(s: Session, productId: string) {
+  const listed = await ask(s, 'products.list', {}, parseWorkspaces);
+  return listed.find((w) => w.products.some((x) => x.id === productId))?.id ?? null;
+}
+
+/** Revokes the token a link holds in what changed?, as the person in `s`. It never throws: a link the person asked
+ *  to remove must go whatever happens here. True when the token is no longer live there (revoked now, or not live
+ *  already), false when that could not be done: no session, the link is to another what changed?, the person does
+ *  not own the workspace, or the service did not answer. */
+async function revokeLinkToken(s: Session | null, link: Link, projectId: Id<'projects'>) {
+  if (!s || link.origin !== s.p.origin) return false;
+  try {
+    const token = unseal(link.credential, projectId);
+    const workspaceId = link.workspaceId ?? (await workspaceOf(s, link.productId));
+    if (!workspaceId) return false;
+    parseRevoked(await provisionCall(s.p, s.who, 'token.revoke', { workspaceId, token }));
+    return true;
+  } catch (e) {
+    if (!(e instanceof ProvisionError) && !(e instanceof ConvexError)) console.error('[provision]', e);
+    return false;
+  }
+}
+
+/** A session for a step that must not stop the one before it, or null if there cannot be one. */
+async function tryOpen(ctx: ActionCtx, projectId: Id<'projects'>) {
+  try {
+    return await openSession(ctx, projectId);
+  } catch (e) {
+    if (!(e instanceof ConvexError)) console.error('[provision]', e);
+    return null;
+  }
+}
+
+/** The what changed? workspaces the person owns, their own first, for the Enable releases dialog. */
+type WorkspaceChoice = {
+  id: string;
+  name: string;
+  products: { id: string; name: string; slug: string; linkedElsewhere: boolean }[];
+};
+type Enabled = { productId: string; slug: string; publicUrl: string; notice: string | null };
+
+export const products = action({
+  args: { projectId: v.id('projects') },
+  returns: v.array(
+    v.object({
+      id: v.string(),
+      name: v.string(),
+      products: v.array(v.object({ id: v.string(), name: v.string(), slug: v.string(), linkedElsewhere: v.boolean() })),
+    }),
+  ),
+  handler: async (ctx, { projectId }): Promise<WorkspaceChoice[]> => {
+    const r = await ctx.runQuery(internal.whatChanged.authority, { projectId });
+    if (!r.canManage) fail('forbidden', 'Only an owner or admin can link a product');
+    const s = await openSession(ctx, projectId);
+    const listed = await ask(s, 'products.list', {}, parseWorkspaces);
+    // A product already linked to another KRNL OS project is shown as taken, without saying which project.
+    return listed.map((w) => ({
+      id: w.id,
+      name: w.name,
+      products: w.products.map(({ id, name, slug, krnlProjectId }) => ({
+        id,
+        name,
+        slug,
+        linkedElsewhere: krnlProjectId !== null && krnlProjectId !== projectId,
+      })),
+    }));
+  },
+});
+
+/** As much of `value` as fits in `units` UTF-16 units, never half of an emoji. */
+function fit(value: string, units: number) {
+  let out = '';
+  for (const character of value) {
+    if (out.length + character.length > units) break;
+    out += character;
+  }
+  return out.trim();
+}
+
+export const enable = action({
+  args: {
+    projectId: v.id('projects'),
+    workspaceId: v.string(),
+    productId: v.optional(v.string()),
+    slug: v.optional(v.string()),
+  },
+  returns: v.object({ productId: v.string(), slug: v.string(), publicUrl: v.string(), notice: v.union(v.string(), v.null()) }),
+  handler: async (ctx, args): Promise<Enabled> => {
+    // Rights first, in this request, before anything is read from WorkOS or sent to what changed?.
+    const r = await ctx.runQuery(internal.whatChanged.authority, { projectId: args.projectId });
+    if (!r.canManage) fail('forbidden', 'Only an owner or admin can link a product');
+    const { projectId, workspaceId } = args;
+    if (!workspaceId.trim() || workspaceId.length > 200 || (args.productId !== undefined && (!args.productId.trim() || args.productId.length > 200)))
+      fail('bad_request', 'Choose a what changed? workspace and product');
+    if (args.slug !== undefined && !SLUG.test(args.slug))
+      fail('bad_request', 'An address is 2 to 71 lowercase letters, numbers and hyphens, and starts with a letter or number');
+    const name = fit(r.project.name.replace(/\s+/g, ' ').trim(), 200);
+    if (!name) fail('bad_request', 'Name the project first');
+    // A token that cannot be stored must not be made: check the encryption key before anything is sent.
+    seal('check', projectId);
+    const s = await openSession(ctx, projectId);
+    const url = new URL(`/w/${r.project.workspaceId}/p/${projectId}/releases`, s.p.issuer).href;
+    const made = await ask(
+      s,
+      'product.enable',
+      {
+        workspaceId,
+        krnlProject: { id: projectId, name, url },
+        ...(args.productId ? { productId: args.productId } : {}),
+        ...(args.slug ? { slug: args.slug } : {}),
+      },
+      parseEnabled,
+    );
+    // Saved only now that what changed? has answered with a token, and as a manual link is saved: sealed.
+    try {
+      await ctx.runMutation(internal.whatChanged.save, {
+        projectId,
+        link: { origin: s.p.origin, productId: made.productId, credential: seal(made.token, projectId), tokenId: made.tokenId, workspaceId },
+      });
+    } catch (e) {
+      // The link could not be kept, so the token it would have held must not stay live with no one holding it.
+      await provisionCall(s.p, s.who, 'token.revoke', { workspaceId, token: made.token }).catch(() => undefined);
+      throw e;
+    }
+    // Enabling the same product again is settled by what changed?, which revokes the token it made before. A token
+    // made by hand, or in another product or workspace, it leaves alone, so the one replaced goes here.
+    const before = r.project.whatChanged;
+    const settled =
+      !before ||
+      (before.tokenId !== undefined && before.origin === s.p.origin && before.workspaceId === workspaceId && before.productId === made.productId);
+    const replaced = settled || (await revokeLinkToken(s, before, projectId));
+    return {
+      productId: made.productId,
+      slug: made.slug,
+      publicUrl: `${s.p.origin}/${made.slug}`,
+      notice: replaced ? null : PROVISION_MESSAGES.replacedNotRevoked,
+    };
+  },
+});
+
 export const unlink = action({
   args: { projectId: v.id('projects') },
-  returns: v.null(),
-  handler: async (ctx, args) => {
+  returns: v.object({ revoked: v.boolean(), notice: v.union(v.string(), v.null()) }),
+  handler: async (ctx, args): Promise<{ revoked: boolean; notice: string | null }> => {
+    const r = await ctx.runQuery(internal.whatChanged.authority, { projectId: args.projectId });
+    if (!r.canManage) fail('forbidden', 'Only an owner or admin can link a product');
+    const link = r.project.whatChanged;
+    if (!link) return { revoked: false, notice: null };
+    // The token is revoked first, so nothing is left live that nothing refers to. If that cannot be done the link
+    // still goes, because leaving a link the person asked to remove is worse, and they are told what to do.
+    const revoked = await revokeLinkToken(await tryOpen(ctx, args.projectId), link, args.projectId);
     await ctx.runMutation(internal.whatChanged.save, { ...args, link: null });
-    return null;
+    return { revoked, notice: revoked ? null : PROVISION_MESSAGES.notRevoked };
   },
 });
 /** The one way a command reaches the linked product: live project rights, the bound product and the sealed credential. */

@@ -3,6 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import base from './vite.config';
 import { securityHeaders } from './server/vite';
+import { workosStandIn } from './verify/workosStandin';
 
 /* The real app and its /api on a local Postgres, signed in without WorkOS: sign-in is swapped for
    a stand-in that sends the token "dev", which the server accepts only when ATLAS_DEV_AS is set and
@@ -16,5 +17,5 @@ export default defineConfig((env) => {
   const allow = [import.meta.dirname, fs.realpathSync(path.join(import.meta.dirname, 'node_modules'))];
   // Vite also loads client env files after this callback. Keep the browser on this local API.
   // The headers production sends, so the pages checked here meet its Content-Security-Policy too.
-  return { ...b, plugins: [...(b.plugins ?? []), securityHeaders()], envDir: false, resolve: { ...b.resolve, alias: [signIn, ...((b.resolve?.alias ?? []) as Alias[])] }, server: { ...b.server, fs: { allow } } };
+  return { ...b, plugins: [...(b.plugins ?? []), securityHeaders(), workosStandIn()], envDir: false, resolve: { ...b.resolve, alias: [signIn, ...((b.resolve?.alias ?? []) as Alias[])] }, server: { ...b.server, fs: { allow } } };
 });
