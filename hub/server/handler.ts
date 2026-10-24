@@ -197,8 +197,14 @@ async function route(req: Request, opts: HandlerOptions): Promise<Response> {
     if (opts.waitUntil) opts.waitUntil(all);
   };
   try {
-    // Sign-in (server/session.ts) needs neither the database nor an identity.
-    const session = await handleSession(req);
+    // Sign-in (server/session.ts) needs no identity. Its code requests and attempts are counted in the
+    // database first (convex/signInLimits.ts), per address and per client, so open sign-up has a ceiling.
+    const session = await handleSession(req, async (action, emailHash) => {
+      const root = newRoot(null, client);
+      const turn = await runMutation(root, { component: '', udfPath: 'signInLimits:take' }, { action, emailHash });
+      later.push(...root.background);
+      return turn;
+    });
     if (session) return session;
     if (path === '/api/mcp' || path.startsWith('/api/mcp/') || path.startsWith('/.well-known/oauth-')) {
       let origin: string;

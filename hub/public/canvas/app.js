@@ -3965,7 +3965,8 @@ async function writeImage(file) {
     r.readAsDataURL(file);
   });
   const ext = (file.type.split('/')[1] || 'png').replace('jpeg', 'jpg');
-  const written = await Store.writeMedia(base64, ext);
+  let written;
+  try { written = await Store.writeMedia(base64, ext); } catch (err) { flash(err?.message || 'Could not import that image'); return null; }
   if (!written?.name) { flash('Could not import that image'); return null; }
   return written.name;
 }

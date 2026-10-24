@@ -70,7 +70,7 @@ The header names the key (`kid`). Apps check passes against `GET /.well-known/de
 - **Screenshots**: the visible page and the element, drawn from the page (modern-screenshot), so there is no permission prompt. What was typed into form fields is replaced by dots, and anything marked `data-krnl-mask` is blanked. They are drawn, not captured: canvas, video and some images from other sites may come out blank, and sticky headers sit where they started rather than where they stuck.
 - **What led up to it**, recorded only while dev mode is open in the tab: the last console errors and warnings (with tokens and keys taken out), the page's requests (method, path without its query, status, time) and the steps taken (clicks, fields changed, pages visited). Never what was typed, never request or response bodies.
 
-Agents get all of it from `atlas_issue`: `pins` (site, page, element, how to find it, viewport, build, console, requests, steps) and `screenshots` (signed links).
+Agents get all of it from `issue`: `pins` (site, page, element, how to find it, viewport, build, console, requests, steps) and `screenshots` (signed links).
 
 ## How it stays safe
 

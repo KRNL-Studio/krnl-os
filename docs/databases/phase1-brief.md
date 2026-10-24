@@ -33,7 +33,7 @@ Build Phase 1 of `docs/databases/spec.md` in this worktree. The spec is the prod
 3. **Board, list, gallery, calendar** views with the spec's behaviour (board drag between and within columns, swimlanes; calendar month and week, drag to reschedule, undated tray).
 4. **Rows as pages:** side panel and full screen, properties header, the docs editor, comments and attachments.
 5. **CSV import and export**, and paste-to-add-rows.
-6. **Agents and search:** `atlas_db_*` tools (spec table) through agentApi and the catalogs above, with the dry-run rule for bulk updates over 50 rows; rows in knowledge search; `docs/remote-mcp.md` and README updated.
+6. **Agents and search:** `db_*` tools (spec table) through agentApi and the catalogs above, with the dry-run rule for bulk updates over 50 rows; rows in knowledge search; `docs/remote-mcp.md` and README updated.
 7. **Performance check:** a seed script for 10,000 rows × 25 properties and a scripted measurement of the spec's budgets that can run locally (Playwright is already a dev dependency). Report the numbers.
 
 ## Bar for every milestone

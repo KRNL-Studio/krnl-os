@@ -55,7 +55,7 @@ export async function onAgentAddressed(
     const restart = new RegExp(`(<@${a.agent._id}>)\\s*/new\\b`);
     fresh = restart.test(m?.body ?? '');
     said = plain((m?.body ?? '').replace(restart, '$1'), names);
-    prompt = `${a.by.name} wrote to you in #${a.channel?.name ?? 'chat'} (thread ${a.rootId}):\n\n${said}\n\nReply in that thread with atlas_post {reply_to: "${a.rootId}"}.`;
+    prompt = `${a.by.name} wrote to you in #${a.channel?.name ?? 'chat'} (thread ${a.rootId}):\n\n${said}\n\nReply in that thread with post {reply_to: "${a.rootId}"}.`;
   } else if (issue) {
     const project = (await ctx.db.get('projects', issue.projectId))!;
     const key = `${project.key}-${issue.number}`;
@@ -67,7 +67,7 @@ export async function onAgentAddressed(
         if (x) names.set(raw, x.name);
       }
       said = plain(a.comment, names);
-      prompt = `${a.by.name} mentioned you in a comment on ${key}: ${issue.title}\n\n${said}\n\nThe issue says:\n${issue.description ?? '(no description)'}\n\nReply with atlas_issue_comment {id: "${key}"}.`;
+      prompt = `${a.by.name} mentioned you in a comment on ${key}: ${issue.title}\n\n${said}\n\nThe issue says:\n${issue.description ?? '(no description)'}\n\nReply with issue_comment {id: "${key}"}.`;
     } else {
       said = `${key}: ${issue.title}`;
       prompt = `${a.by.name} assigned you ${key}: ${issue.title}\n\n${issue.description ?? ''}`.trim();

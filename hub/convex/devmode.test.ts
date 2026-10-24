@@ -7,7 +7,7 @@ import type { Id } from './_generated/dataModel';
 import { sha256 } from './keys';
 import { setup, signIn } from '../tests/setup';
 import { recordUpload } from '../server/engine/runtime';
-import { browserOf } from './lib/devmode';
+import { browserOf, cleanOrigin } from './lib/devmode';
 
 const APP = 'https://app.example.com';
 const LOCAL = 'http://localhost:5173';
@@ -161,6 +161,24 @@ test('a site files where it is told, to whom it is told', async () => {
   expect(await why(priya.mutation(api.devmode.saveSite, { projectId: res, name: 'Mine', origins: [APP] }))).toMatch(/owner or admin/);
   expect(await why(priya.mutation(api.devmode.archiveSite, { siteId }))).toMatch(/owner or admin/);
   expect(await priya.query(api.devmode.sites, { projectId: res })).toMatchObject({ sites: [{ _id: siteId, origins: [APP] }], canManage: false });
+});
+
+test('http is allowed only on this machine: localhost and any name under .localhost', () => {
+  expect(cleanOrigin('http://localhost:5173')).toBe('http://localhost:5173');
+  expect(cleanOrigin('http://app.localhost:3000')).toBe('http://app.localhost:3000');
+  expect(cleanOrigin('http://admin.localhost:3000')).toBe('http://admin.localhost:3000');
+  expect(cleanOrigin('http://a.b.localhost')).toBe('http://a.b.localhost');
+  expect(cleanOrigin('https://app.example.com')).toBe('https://app.example.com');
+  for (const bad of ['http://localhost.evil.com', 'http://evillocalhost:3000', 'http://app.localhost.example.com', 'http://.localhost', 'http://app.example.com'])
+    expect(cleanOrigin(bad)).toBeNull();
+});
+
+test('a site can run on .localhost addresses over http, as it can on localhost', async () => {
+  const { owner, priya, res, call } = await world();
+  const siteId = await owner.mutation(api.devmode.saveSite, { projectId: res, name: 'Subdomains', origins: ['http://app.localhost:3000', 'http://admin.localhost:3000'] });
+  const token = await priya.mutation(api.devmode.connect, { siteId, origin: 'http://app.localhost:3000' });
+  expect((await call(token, 'http://app.localhost:3000', 'hello')).status).toBe(200);
+  expect(await why(owner.mutation(api.devmode.saveSite, { projectId: res, name: 'Nested', origins: ['http://app.localhost.example.com'] }))).toMatch(/is not an origin/);
 });
 
 test('origins are exact, and a token works only from the origin it was approved on', async () => {

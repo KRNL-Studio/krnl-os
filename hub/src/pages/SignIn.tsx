@@ -144,7 +144,7 @@ export function SignIn({ joining = false }: { joining?: boolean }) {
               {busy ? 'Sending…' : 'Email me a code'}
             </Button>
           </form>
-          <p id="signin-error" role="alert" className="mt-3 min-h-5 text-sm text-destructive">
+          <p id="signin-error" role="alert" className="mt-3 mb-2 min-h-5 text-sm text-destructive">
             {error}
           </p>
           <p className="text-xs text-muted-foreground">

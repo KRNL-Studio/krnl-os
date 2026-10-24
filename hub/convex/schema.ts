@@ -257,7 +257,7 @@ export default defineSchema({
     name: v.string(),
     color: v.string(),
     createdBy: v.id('users'),
-  }),
+  }).index('by_createdBy', ['createdBy']), // the per-account cap on creating workspaces
 
   projects: defineTable({
     whatChanged: v.optional(v.object({ origin: v.string(), productId: v.string(), credential: v.string() })),

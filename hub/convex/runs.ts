@@ -15,7 +15,7 @@ import { sessionKey, sessionToResume } from './lib/sessions';
 const DAY = 86_400_000;
 export const TAIL_MAX = 4000;
 
-/* Agents hand work to each other: an agent's @mention, issue assignment or atlas_summon starts a
+/* Agents hand work to each other: an agent's @mention, issue assignment or summon starts a
    run, just as a person's does. A person starts a chain at depth 0. An agent calling with a run's
    token hands off from that run, one deeper; an agent on its device key with no run (a long-lived
    session) is an agent all the same, so what it starts is depth 1. A chain may hand off three
@@ -44,7 +44,7 @@ async function chainFor(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs): Pr
   if (by.kind !== 'agent') return { depth: 0, threadId: a.threadId };
   const parent = sealedRun(ctx, by);
   const depth = (parent?.depth ?? 0) + 1;
-  // A hand-off made with atlas_summon from a run stays in its parent's thread, so the backstop still counts it.
+  // A hand-off made with summon from a run stays in its parent's thread, so the backstop still counts it.
   const threadId = a.threadId ?? parent?.threadId;
   if (depth > MAX_HANDOFFS) return { error: { code: 'forbidden', message: HANDED_OFF } };
   const chainRootId = parent ? (parent.chainRootId ?? parent._id) : undefined;
@@ -76,8 +76,8 @@ function preamble(agent: Doc<'members'>, by: Doc<'members'>, where: string, issu
       : '',
     agent.agent?.instructions ? `Your standing instructions:\n${agent.agent.instructions}\n` : '',
     issueKey ? `It is about issue ${issueKey}.` : '',
-    `Use the KRNL OS tools: call atlas_checkin as "${agent.name}" first${issueKey ? `, claim ${issueKey} with atlas_issue_update {claim: true}` : ''},`,
-    'post a result with atlas_post {kind: "result"} when you finish, or a question with needs_reply if you are blocked.',
+    `Use the KRNL OS tools: call checkin as "${agent.name}" first${issueKey ? `, claim ${issueKey} with issue_update {claim: true}` : ''},`,
+    'post a result with post {kind: "result"} when you finish, or a question with needs_reply if you are blocked.',
   ]
     .filter(Boolean)
     .join('\n') + '\n\n';
@@ -105,7 +105,7 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
   if (agent._id === by._id) fail('bad_request', 'An agent cannot summon itself');
   const issue = a.issueId ? await ctx.db.get('issues', a.issueId) : null;
   if (a.issueId && (!issue || issue.workspaceId !== by.workspaceId || !(await reach(ctx, by).open(issue.folderId)))) fail('not_found', 'No such issue');
-  // A hand-off with atlas_summon from a run carries words only that run has seen. So it stays inside the
+  // A hand-off with summon from a run carries words only that run has seen. So it stays inside the
   // run: the agent it goes to must be let into the run's folders, the new run is filed in the run's
   // channel, and it may not be about an issue more people can see. A mention is already in a channel.
   const parent = by.kind === 'agent' && !a.channelId ? sealedRun(ctx, by) : null;

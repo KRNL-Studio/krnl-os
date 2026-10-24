@@ -16,6 +16,15 @@ import { takeVisible } from './lib/scan';
 import { pickColor } from './lib/colors';
 import { perms as permsV } from './schema';
 
+/** Workspaces one account may create. Sign-up is open, and each workspace may store 5 GB, so this is
+ *  the cost ceiling per account. `ATLAS_WORKSPACE_CAP` sets it (default 3); an unreadable value keeps
+ *  the default. An account already over it keeps what it has: only creating another is refused. */
+export const WORKSPACE_CAP = 3;
+export function workspaceCap(env: string | undefined) {
+  const n = env?.trim() ? Number(env) : NaN;
+  return Number.isInteger(n) && n >= 0 ? n : WORKSPACE_CAP;
+}
+
 export const create = mutation({
   args: { name: v.string() },
   returns: v.id('workspaces'),
@@ -23,6 +32,15 @@ export const create = mutation({
     const user = await requireUser(ctx);
     const clean = name.trim().slice(0, 60);
     if (!clean) fail('bad_request', 'Give the workspace a name');
+    const cap = workspaceCap(process.env.ATLAS_WORKSPACE_CAP);
+    const made = cap ? await ctx.db.query('workspaces').withIndex('by_createdBy', (q) => q.eq('createdBy', user._id)).take(cap) : [];
+    if (made.length >= cap)
+      fail(
+        'limit_reached',
+        cap
+          ? `One account can create up to ${cap} ${cap === 1 ? 'workspace' : 'workspaces'}, and you have ${made.length === 1 ? 'one' : made.length}. To make room for another, email team@krnl.studio. You can still join any workspace you are invited to.`
+          : 'Creating workspaces is closed right now. Email team@krnl.studio, or join a workspace you are invited to.',
+      );
     const workspaceId = await ctx.db.insert('workspaces', { name: clean, color: pickColor(clean), createdBy: user._id });
     await ctx.db.insert('members', { workspaceId, kind: 'human', userId: user._id, name: user.name, role: 'owner' });
     await ctx.db.insert('channels', { workspaceId, name: 'general', topic: 'Everyone in the workspace' });

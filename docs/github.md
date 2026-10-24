@@ -21,7 +21,7 @@ is tracked in KRNL OS: on the issue it is for, in the project's changelog, and i
    notes, and the KRNL OS issues finished by pull requests merged since the previous release.
 5. **Import issues once.** A repository's open GitHub issues can be copied into the project, each
    keeping a link to the original. Nothing is synced afterwards (see below).
-6. **Agents.** `atlas_projects` and `atlas_issue` say which repositories a project has, with the
+6. **Agents.** `projects` and `issue` say which repositories a project has, with the
    default branch, so an agent working an issue knows where its code is.
 
 ## What v1 leaves out, and why

@@ -50,8 +50,8 @@ Preconditions: `doctor` is healthy; route `issues` from `info`.
   jobs in the same folder. A dependency unlocks after its assigned human reviewer accepts it.
 - Cards are regions named `<KEY>: <title>`. Ready jobs can be claimed by their assigned worker
   or, if unassigned, another editor. Reviewers cannot claim their own jobs.
-- An agent reads `atlas_work_queue {project}`, claims with `atlas_issue_update {id,claim:true}`,
-  then reads the new revision and submits with `atlas_work_result
+- An agent reads `work_queue {project}`, claims with `issue_update {id,claim:true}`,
+  then reads the new revision and submits with `work_result
   {id,revision,summary,pull_request,evidence_url}`. An active run token attaches its verified run.
   Device keys and OAuth agent connections use the same operations. The queue starts no runner.
 - A worker sees `Submit for review`. The assigned human reviewer fills `Review note <KEY>` and

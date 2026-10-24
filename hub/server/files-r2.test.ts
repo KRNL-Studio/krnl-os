@@ -3,11 +3,11 @@
 // and the Postgres-to-R2 migration (dry run, idempotency, verified purge).
 import { createHash, randomUUID } from 'node:crypto';
 import postgres from 'postgres';
-import { afterAll, afterEach, beforeAll, beforeEach, expect, test } from 'vitest';
+import { afterAll, afterEach, beforeAll, beforeEach, expect, test, vi } from 'vitest';
 import type { Id } from '../convex/_generated/dataModel';
 import { configure, newRoot, runStorageMutation, type Identity, type StorageContext } from './engine/runtime';
 import { ddl } from './engine/sql';
-import { createBlobs, r2ConfigFromEnv, blobsFromEnv, noteBlob, type Blobs } from './blobs';
+import { createBlobs, r2ConfigFromEnv, blobsFromEnv, ceilingFromEnv, noteBlob, storedFileOf, STORAGE_CEILING_BYTES, STORAGE_FULL, type Blobs, type Db } from './blobs';
 import { fileStorage, byteRange, handleAttachment, handleUpload, serveFile, sweepFiles, ATTACHMENT_CHUNK_BYTES, ORPHAN_AFTER_MS } from './files';
 import { migrateFilesToR2, purgePostgres } from './files-migrate';
 import { moduleLoaders } from './modules';
@@ -29,8 +29,8 @@ const storeDoc = async (storageId: string) => ((await sql.unsafe(`select doc fro
 const count = async (q: string) => Number((await sql.unsafe(q))[0].count);
 
 /** The engine and the file layer on `quotaBytes` of R2 (or Postgres when `r2` is false). */
-function useBlobs(quotaBytes = 1000, r2 = true): Blobs {
-  blobs = createBlobs(sql, schema, r2 ? { endpoint: fake.endpoint, bucket: fake.bucket, ...fake.credentials } : null, { quotaBytes });
+function useBlobs(quotaBytes = 1000, r2 = true, more: { ceilingBytes?: number; totalTtlMs?: number } = {}): Blobs {
+  blobs = createBlobs(sql, schema, r2 ? { endpoint: fake.endpoint, bucket: fake.bucket, ...fake.credentials } : null, { quotaBytes, ...more });
   configure({ sql, schema, modules: modulesFor(), topicSecret: secret, storage: fileStorage(sql, schema, secret, blobs), notify: async () => {} });
   return blobs;
 }
@@ -167,6 +167,87 @@ test('the workspace quota refuses what would exceed it, before any bytes are sen
   const first = await sql.unsafe(`select id from ${schema}.documents where tbl = '_storage' order by creation_time limit 1`);
   await edit(async (ctx) => { await ctx.storage.delete(first[0].id as Id<'_storage'>); return null; });
   expect((await legacyUpload('board-q', Buffer.alloc(600, 3))).status).toBe(200);
+});
+
+/* KOB-28: open sign-up needs a ceiling over every workspace together, or enough accounts add up to an open-ended bill. */
+
+test('the storage ceiling refuses uploads from every workspace once all of them together would pass it', async () => {
+  useBlobs(10 * MB, true, { ceilingBytes: 1000, totalTtlMs: 0 });
+  // A second workspace, as another account's.
+  const other = await edit(async (ctx) => {
+    const user = await ctx.db.insert('users', { tokenIdentifier: 'test|other', name: 'Other' });
+    const w = await ctx.db.insert('workspaces', { name: 'Other', color: 'red', createdBy: user });
+    await ctx.db.insert('members', { workspaceId: w, userId: user, kind: 'human', name: 'Other', role: 'owner' });
+    return w;
+  });
+  const upload = async (workspace: Id<'workspaces'>, bytes: Buffer) => {
+    const url = await fileStorage(sql, schema, secret, blobs).uploadUrl({ target: 'board-c', owner: String(ownerId), workspace: String(workspace) });
+    return handleUpload(sql, schema, secret, new Request(url, { method: 'POST', headers: { 'content-type': 'application/octet-stream' }, body: new Uint8Array(bytes) }), blobs);
+  };
+  const first = await upload(ws, Buffer.alloc(600, 1));
+  expect(first.status).toBe(200);
+  const firstId = ((await first.json()) as { storageId: string }).storageId;
+  const puts = fake.requests.PUT ?? 0;
+
+  // Well inside the other workspace's own 10 MB quota, but the server is full: refused before any bytes go to R2.
+  const refused = await upload(other, Buffer.alloc(500, 2));
+  expect(refused.status).toBe(507);
+  expect(await refused.json()).toEqual({ error: STORAGE_FULL, code: 'storage_full' });
+  expect(STORAGE_FULL).toMatch(/storage is full.*team@krnl\.studio/);
+  expect(fake.requests.PUT ?? 0).toBe(puts);
+
+  // A chunked upload is refused when it starts, so no session is left behind and no bytes are sent.
+  const start = await att('/api/attachments/start', { method: 'POST', body: JSON.stringify({ docId, name: 'big.bin', contentType: 'application/octet-stream', size: 500, sha256: hex(Buffer.alloc(500)) }) });
+  expect(start.status).toBe(507);
+  expect(await count(`select count(*)::int as count from ${schema}.file_uploads`)).toBe(0);
+
+  // Reaching the ceiling exactly is allowed; one byte more is not.
+  expect((await upload(other, Buffer.alloc(400, 3))).status).toBe(200);
+  expect((await upload(other, Buffer.alloc(1, 4))).status).toBe(507);
+  const stored = await storeDoc(firstId);
+
+  // A copy is an upload too.
+  await expect(fileStorage(sql, schema, secret, blobs).copy(sql, storedFileOf(stored), String(other))).rejects.toMatchObject({ data: { code: 'storage_full' } });
+
+  // Deleting a file frees its bytes for everyone.
+  await edit(async (ctx) => { await ctx.storage.delete(firstId); return null; });
+  expect((await upload(other, Buffer.alloc(500, 5))).status).toBe(200);
+});
+
+test('a chunked upload that fitted when it started is not refused when it finishes', async () => {
+  useBlobs(10 * MB, true, { ceilingBytes: 600, totalTtlMs: 0 });
+  const file = await attach(Buffer.alloc(600, 7));
+  expect(file.size).toBe(600);
+  expect((await legacyUpload('board-f', Buffer.alloc(1))).status).toBe(507);
+});
+
+test('the total of stored bytes is read once and not for every upload', async () => {
+  const reads: string[] = [];
+  const db = { unsafe: async (query: string) => (reads.push(query), [{ stored: '900' }]) } as unknown as Db;
+  const small = createBlobs(sql, schema, null, { ceilingBytes: 1000, totalTtlMs: 60_000 });
+  await small.reserveCeiling(db, schema, 50);
+  await small.reserveCeiling(db, schema, 40);
+  // What this process has accepted counts at once, without another read.
+  await expect(small.reserveCeiling(db, schema, 20)).rejects.toMatchObject({ data: { code: 'storage_full' } });
+  expect(reads).toHaveLength(1);
+  expect(reads[0]).toMatch(/sum\(/);
+  // A read per `totalTtlMs`, so deletions elsewhere show up.
+  const fresh = createBlobs(sql, schema, null, { ceilingBytes: 1000, totalTtlMs: 0 });
+  await fresh.reserveCeiling(db, schema, 1);
+  await fresh.reserveCeiling(db, schema, 1);
+  expect(reads).toHaveLength(3);
+});
+
+test('ATLAS_STORAGE_CEILING_BYTES sets the ceiling, 50 GiB without it or with something unreadable', () => {
+  expect(STORAGE_CEILING_BYTES).toBe(50 * 1024 ** 3);
+  expect(ceilingFromEnv(undefined)).toBe(STORAGE_CEILING_BYTES);
+  expect(ceilingFromEnv('1073741824')).toBe(1024 ** 3);
+  expect(ceilingFromEnv(' 2048 ')).toBe(2048);
+  for (const bad of ['', ' ', '50GB', '1e3x', '-5', '1.5', 'NaN', '99999999999999999999']) expect(ceilingFromEnv(bad), bad).toBe(STORAGE_CEILING_BYTES);
+  vi.stubEnv('ATLAS_STORAGE_CEILING_BYTES', '4096');
+  expect(createBlobs(sql, schema, null).ceilingBytes).toBe(4096);
+  vi.unstubAllEnvs();
+  expect(createBlobs(sql, schema, null).ceilingBytes).toBe(STORAGE_CEILING_BYTES);
 });
 
 test('a failed R2 write leaves no metadata, and the sweep clears its note once it is old', async () => {

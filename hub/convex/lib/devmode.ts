@@ -10,7 +10,10 @@ export const CONNECTION_DAYS = 30;
 export const SHOT_MAX_BYTES = 8 * 1024 * 1024;
 export const SHOT_TYPES = /^image\/(png|jpeg|webp)$/;
 
-const LOOPBACK = new Set(['localhost', '127.0.0.1', '[::1]']);
+const LOOPBACK_ADDRESSES = new Set(['127.0.0.1', '[::1]']);
+
+/** `localhost` and any name under it. RFC 6761 reserves `.localhost` for loopback, and browsers resolve it so. */
+const isLoopback = (host: string) => LOOPBACK_ADDRESSES.has(host) || /^(?:[^.]+\.)*localhost$/.test(host);
 
 /** An exact origin dev mode may run on: https anywhere, http only on this machine. Null when it is not one. */
 export function cleanOrigin(value: string): string | null {
@@ -22,7 +25,7 @@ export function cleanOrigin(value: string): string | null {
   }
   if (url.username || url.password || (url.pathname !== '/' && url.pathname !== '') || url.search || url.hash)
     return null;
-  if (url.protocol === 'https:' || (url.protocol === 'http:' && LOOPBACK.has(url.hostname))) return url.origin;
+  if (url.protocol === 'https:' || (url.protocol === 'http:' && isLoopback(url.hostname))) return url.origin;
   return null;
 }
 

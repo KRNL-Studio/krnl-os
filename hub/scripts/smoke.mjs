@@ -109,7 +109,7 @@ async function checkSite() {
   const canvas = await get('/canvas/index.html');
   check(canvas.status === 200 && !canvas.body.includes('<div id="root">'), '/canvas/ serves the board engine, not the app shell');
 
-  for (const file of ['setup.sh', 'setup.ps1', 'install.sh', 'update.sh', 'atlas-runner.mjs', 'atlas-live.mjs', 'atlas-feed.mjs', 'atlas-watch.mjs', 'atlas-mcp.mjs', 'atlas-tools.mjs', 'atlas-knowledge.mjs', 'atlas-history.mjs', 'atlas-history-label.mjs', 'atlas-kit.mjs', 'atlas-kit-recover.mjs']) {
+  for (const file of ['setup.sh', 'setup.ps1', 'install.sh', 'update.sh', 'atlas-runner.mjs', 'atlas-live.mjs', 'atlas-feed.mjs', 'atlas-watch.mjs', 'atlas-mcp.mjs', 'atlas-mcp-register.mjs', 'atlas-tools.mjs', 'atlas-knowledge.mjs', 'atlas-history.mjs', 'atlas-history-label.mjs', 'atlas-kit.mjs', 'atlas-kit-recover.mjs']) {
     const r = await get(`/agent/${file}`);
     check(r.status === 200 && !r.body.includes('<div id="root">'), `/agent/${file} is served as a file`);
   }

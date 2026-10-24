@@ -18,10 +18,10 @@ test('WebMCP only exposes active-page search/open/read/propose and a proposal ne
   };
   const cleanup = registerKnowledgeWebMcp(actions, context);
   expect(registered.map((tool) => tool.name)).toEqual([
-    'atlas_page_search',
-    'atlas_page_open',
-    'atlas_page_read',
-    'atlas_page_propose_edit',
+    'page_search',
+    'page_open',
+    'page_read',
+    'page_propose_edit',
   ]);
   const proposal = registered[3];
   expect(await proposal.execute({ id: 'doc', markdown: 'replacement' })).toMatchObject({

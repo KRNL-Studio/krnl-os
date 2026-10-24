@@ -1,4 +1,5 @@
 import { createCipheriv, createDecipheriv, randomBytes } from 'node:crypto';
+import { fail } from './access';
 
 export type DelegatedRole = 'publisher' | 'editor' | 'viewer';
 const READ = ['workspace.get', 'release.revisions'];
@@ -45,9 +46,25 @@ export function carriesKrnlSource(command: string, args: Record<string, unknown>
     return Array.isArray(args.entries) && args.entries.some(krnl);
   return false;
 }
+/** What a person reads when linking fails. Each is said to them as it is, so say what to do next. */
+export const LINK_MESSAGES = {
+  origin: 'Use an approved what changed? HTTPS origin. This address is not on the list this KRNL OS allows.',
+  tokenRejected: 'what changed? did not accept this token. Check it was copied in full and has not been revoked.',
+  tokenOtherProduct:
+    'This token is for a different product from the product ID you entered. Check the ID, or make a token for this product.',
+  tokenMoreProducts: 'This token reaches more than this one product. Make a token that covers only this product.',
+  unreachable: 'Could not reach what changed? at its service address. Check the service is running, then try again.',
+  timedOut: 'what changed? did not answer in time. Try again in a moment.',
+  notWhatChanged: 'The service address answered, but not like what changed? does. Check the address.',
+} as const;
 /** Only deployment-controlled origins are eligible for server-side requests. No redirects are followed. */
 export function serviceOrigin(input: string) {
-  const url = new URL(input);
+  let url: URL;
+  try {
+    url = new URL(input);
+  } catch {
+    return fail('origin_not_approved', LINK_MESSAGES.origin);
+  }
   const allowed = (process.env.WHAT_CHANGED_ORIGINS ?? '')
     .split(',')
     .map((s) => s.trim())
@@ -61,7 +78,7 @@ export function serviceOrigin(input: string) {
     url.hash ||
     !allowed.includes(url.origin)
   )
-    throw new Error('Use an approved what changed? HTTPS origin');
+    return fail('origin_not_approved', LINK_MESSAGES.origin);
   return url.origin;
 }
 export function boundArgs(args: Record<string, unknown>, productId: string) {
@@ -74,7 +91,7 @@ export function boundArgs(args: Record<string, unknown>, productId: string) {
 }
 function encryptionKey() {
   const key = Buffer.from(process.env.WHAT_CHANGED_ENCRYPTION_KEY ?? '', 'base64');
-  if (key.length !== 32) throw new Error('what changed? encryption is not configured');
+  if (key.length !== 32) fail('not_configured', 'what changed? encryption is not configured on this KRNL OS');
   return key;
 }
 export function seal(token: string, projectId: string) {
@@ -92,18 +109,25 @@ export function unseal(value: string, projectId: string) {
   return Buffer.concat([cipher.update(body), cipher.final()]).toString('utf8');
 }
 export async function remote(origin: string, token: string, body: unknown) {
-  const response = await fetch(`${serviceOrigin(origin)}/api/integration/krnl`, {
-    method: 'POST',
-    redirect: 'error',
-    signal: AbortSignal.timeout(25_000),
-    headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
-    body: JSON.stringify(body),
-  });
-  const result = (await response.json()) as {
+  const url = `${serviceOrigin(origin)}/api/integration/krnl`;
+  let response: Response;
+  try {
+    response = await fetch(url, {
+      method: 'POST',
+      redirect: 'error',
+      signal: AbortSignal.timeout(25_000),
+      headers: { 'Content-Type': 'application/json', 'Authorization': `Bearer ${token}` },
+      body: JSON.stringify(body),
+    });
+  } catch (e) {
+    const timedOut = e instanceof Error && e.name === 'TimeoutError';
+    return fail('service_unreachable', timedOut ? LINK_MESSAGES.timedOut : LINK_MESSAGES.unreachable);
+  }
+  const result = (await response.json().catch(() => null)) as {
     ok: boolean;
     data?: Record<string, unknown> & { products?: Array<{ id: string }> };
     error?: { code: string; message: string };
-  };
-  if (!result || typeof result.ok !== 'boolean') throw new Error('The linked product returned an invalid response');
+  } | null;
+  if (!result || typeof result.ok !== 'boolean') return fail('service_unreachable', LINK_MESSAGES.notWhatChanged);
   return result;
 }

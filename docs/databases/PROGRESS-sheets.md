@@ -5,7 +5,7 @@ Lane: `sol-atlas-sheets@rog`, branch `sol/db-sheets`.
 ## Coordination
 
 - Read the brief and backend instructions before implementation.
-- First attempted `atlas_checkin`, then `atlas_messages` for ROG Coordination. Both returned `MCP tool call requires approval, but approval policy is never`. Board coordination is blocked by the session's tool permissions. No alternate credential or transport was used to bypass this restriction.
+- First attempted `checkin`, then `messages` for ROG Coordination. Both returned `MCP tool call requires approval, but approval policy is never`. Board coordination is blocked by the session's tool permissions. No alternate credential or transport was used to bypass this restriction.
 - Claude repaired the tool approvals; check-in and night-run thread reading now succeeded. Posted lane status and OK for the performance lane's first quiet window. Holding heavy checks until its STOP.
 - No staging, commits, production migration, deployment, push, or vault access.
 

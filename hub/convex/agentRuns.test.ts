@@ -172,7 +172,7 @@ test('6. runs queued on a revoked or silent device are failed, and the requester
   expect(await w3.runOf(live)).toMatchObject({ status: 'queued' });
 });
 
-test('8. atlas_thread returns the newest replies of a long thread', async () => {
+test('8. thread returns the newest replies of a long thread', async () => {
   const w = await world();
   const root = await w.owner.mutation(api.messages.send, { channelId: w.general, body: 'Long one' });
   await w.t.run(async (ctx: any) => {

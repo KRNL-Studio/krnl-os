@@ -14,6 +14,16 @@ export type BlobInfo = { size: number; sha256: string; contentType: string };
 
 /** 5 GiB of stored bytes per workspace, counted from the metadata. */
 export const WORKSPACE_QUOTA_BYTES = 5 * 1024 ** 3;
+/** 50 GiB across every workspace together: what open sign-up may cost in storage. ATLAS_STORAGE_CEILING_BYTES overrides it. */
+export const STORAGE_CEILING_BYTES = 50 * 1024 ** 3;
+/** How old the total of stored bytes may be before it is read again. An upload never scans the files. */
+export const STORED_TOTAL_TTL_MS = 30_000;
+
+/** The ceiling in bytes from the environment: a whole number of bytes, or the default if it is missing or unreadable. */
+export function ceilingFromEnv(value: string | undefined): number {
+  const n = value?.trim() ? Number(value) : NaN;
+  return Number.isSafeInteger(n) && n >= 0 ? n : STORAGE_CEILING_BYTES;
+}
 const READ_CHUNK_BYTES = 1024 * 1024;
 
 export type BlobDriver = {
@@ -34,7 +44,11 @@ export type Blobs = {
   /** The store new bytes are written to. */
   readonly write: StoreName;
   readonly quotaBytes: number;
+  /** Bytes every workspace together may store. */
+  readonly ceilingBytes: number;
   driver(store: StoreName): BlobDriver;
+  /** Refuse `bytes` more when every workspace together would then be over the ceiling. */
+  reserveCeiling(db: Tx, schema: string, bytes: number): Promise<void>;
 };
 
 /** What the engine keeps about one stored file. Missing `store`/`key` mean the legacy Postgres layout. */
@@ -187,17 +201,32 @@ export function r2ConfigFromEnv(env: R2Env): S3Config | null {
   return { endpoint, bucket: values.R2_BUCKET, accessKeyId: values.R2_ACCESS_KEY_ID, secretAccessKey: values.R2_SECRET_ACCESS_KEY };
 }
 
-export function createBlobs(sql: Db, schema: string, r2: S3Config | null, options: { quotaBytes?: number; fetch?: typeof fetch } = {}): Blobs {
+export function createBlobs(sql: Db, schema: string, r2: S3Config | null, options: { quotaBytes?: number; ceilingBytes?: number; totalTtlMs?: number; fetch?: typeof fetch } = {}): Blobs {
   const pg = postgresDriver(sql, schema);
   const client = r2 ? new S3Client(r2, options.fetch) : null;
   const r2Store = client ? r2Driver(client) : null;
+  const ceilingBytes = options.ceilingBytes ?? ceilingFromEnv(process.env.ATLAS_STORAGE_CEILING_BYTES);
+  const ttl = options.totalTtlMs ?? STORED_TOTAL_TTL_MS;
+  // The total of every stored file, read at most once per `ttl` by this process, which adds what it
+  // accepts in between. Other instances' uploads and deletions show up at the next read, so the
+  // ceiling can be passed by a few uploads' worth, never by a workspace's worth.
+  let total: { bytes: number; readAt: number } | null = null;
   return {
     write: r2Store ? 'r2' : 'postgres',
     quotaBytes: options.quotaBytes ?? WORKSPACE_QUOTA_BYTES,
+    ceilingBytes,
     driver(store) {
       if (store === 'postgres') return pg;
       if (!r2Store) throw new ConvexError({ code: 'unavailable', message: 'File storage on R2 is not configured' });
       return r2Store;
+    },
+    async reserveCeiling(db, schemaName, bytes) {
+      if (!total || Date.now() - total.readAt >= ttl) {
+        const [row] = (await db.unsafe(`select coalesce(sum((doc->>'size')::bigint), 0)::bigint as stored from ${schemaName}.documents where tbl = '_storage'`)) as unknown as { stored: string }[];
+        total = { bytes: Number(row.stored), readAt: Date.now() };
+      }
+      if (total.bytes + bytes > ceilingBytes) throw new ConvexError({ code: 'storage_full', message: STORAGE_FULL });
+      total.bytes += bytes;
     },
   };
 }
@@ -205,6 +234,9 @@ export function createBlobs(sql: Db, schema: string, r2: S3Config | null, option
 export function blobsFromEnv(env: R2Env, sql: Db, schema: string): Blobs {
   return createBlobs(sql, schema, r2ConfigFromEnv(env));
 }
+
+/** What a person sees when the ceiling is reached: it is nothing they did, and there is someone to ask. */
+export const STORAGE_FULL = 'KRNL OS storage is full right now, so nothing new can be uploaded. Email team@krnl.studio and we will make room.';
 
 const gb = (bytes: number) => `${Math.round((bytes / 1024 ** 3) * 100) / 100} GB`;
 
@@ -224,6 +256,16 @@ export async function reserveQuota(db: Tx, schema: string, workspaceId: string, 
   if (Number(row.stored) + Number(row.pending) + bytes > quotaBytes) {
     throw new ConvexError({ code: 'quota_exceeded', message: `This workspace has used its ${gb(quotaBytes)} of file storage. Delete some files to upload more.` });
   }
+}
+
+/**
+ * Refuse a write that would take its workspace over its quota, or every workspace over the ceiling.
+ * A chunked upload (`exceptUpload`) reserved both when it started, so finishing it is only checked
+ * against the quota, which skips its own reservation.
+ */
+export async function reserveStorage(db: Tx, schema: string, blobs: Blobs, workspaceId: string, bytes: number, exceptUpload = ''): Promise<void> {
+  await reserveQuota(db, schema, workspaceId, bytes, blobs.quotaBytes, exceptUpload);
+  if (!exceptUpload) await blobs.reserveCeiling(db, schema, bytes);
 }
 
 /**

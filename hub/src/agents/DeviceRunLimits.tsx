@@ -136,7 +136,7 @@ function OwnerLimits({ device, people }: { device: Device; people: Member[] }) {
       <label className="block space-y-1 text-xs">
         <span>Runs agents on {device.label} may start a day</span>
         <Input type="number" min={0} max={1000} step={1} required value={agents} onChange={(e) => setAgents(e.target.value)} aria-label={`Daily limit for agents on ${device.label}`} />
-        <span className="block text-muted-foreground">Every run an agent here starts, by a mention, an issue or atlas_summon, counts, your own agents' too, so a run that goes wrong cannot spend your subscription. A person's mention never counts.{device.agentRuns && ` ${device.agentRuns.used} of ${device.agentRuns.limit} used in the last 24 hours.`}</span>
+        <span className="block text-muted-foreground">Every run an agent here starts, by a mention, an issue or summon, counts, your own agents' too, so a run that goes wrong cannot spend your subscription. A person's mention never counts.{device.agentRuns && ` ${device.agentRuns.used} of ${device.agentRuns.limit} used in the last 24 hours.`}</span>
       </label>
       <Button type="submit" size="sm" disabled={saving}>{saving ? 'Saving…' : 'Save run limits'}</Button>
     </form>

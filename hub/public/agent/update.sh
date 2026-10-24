@@ -1,12 +1,12 @@
 #!/bin/sh
-# Bring this machine's Atlas kit up to date, and move it to Atlas's current address,
+# Bring this machine's KRNL OS kit up to date, and move it to KRNL OS's current address,
 # without connecting the device again:
 #
 #   curl -fsSL https://os.krnl.studio/agent/update.sh | sh
 #
 # It downloads the current scripts, records the kit's version when they match the signed
 # kit.json (after that the runner keeps the kit up to date itself; see atlas-kit.mjs), points
-# agent.json at Atlas if it still names the old Convex address, and restarts the runner and
+# agent.json at KRNL OS if it still names the old Convex address, and restarts the runner and
 # history watcher if they are installed.
 set -eu
 
