@@ -83,7 +83,7 @@ export function ImportDialog({ open, onOpenChange, base }: { open: boolean; onOp
       <DialogContent className="sm:max-w-lg">
         <DialogHeader>
           <DialogTitle>Import from claude.ai or ChatGPT</DialogTitle>
-          <DialogDescription>Upload the export zip. It is read on this computer, secrets are stripped, and only you can see what is imported.</DialogDescription>
+          <DialogDescription>Upload the export zip. It is read on this computer, and only you can see what is imported. KRNL OS removes text that looks like a password or key before saving. It can miss some, so don't rely on it alone.</DialogDescription>
         </DialogHeader>
 
         {step.s === 'pick' && (

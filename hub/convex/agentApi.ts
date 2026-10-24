@@ -28,11 +28,11 @@ import { channelWithin, createFolder, fileItem, visibleFolder, type ItemKind } f
 import { defaultChannel, EXPIRED, failQueued, finish, MAX_HANDOFFS, summon, TAIL_MAX } from './runs';
 import { mentionIds, plain } from './lib/mentions';
 import { notify } from './lib/notify';
-import { pickColor, projectKey } from './lib/colors';
+import { pickColor } from './lib/colors';
 import { takeVisible } from './lib/scan';
 import { openQueueJob } from './lib/workQueueState';
 import { linksOf } from './github';
-import { closestProject, freeKey, projectNamed, workspaceProjects } from './lib/projectKeys';
+import { closestProject, insertProject, projectNamed, workspaceProjects } from './lib/projectKeys';
 import { claimsOf } from './lib/media';
 import { pinsForAgent } from './devmode';
 
@@ -232,18 +232,7 @@ export async function projectFor(ctx: Ctx, me: Doc<'members'>, ref: string | und
     fail('not_found', `No project "${ref}". ${near ? `Did you mean "${near.name}" (${near.key})? ` : ''}The projects tool lists them.`);
   }
   if (me.role === 'guest') fail('forbidden', 'This agent cannot create projects');
-  const last = all.reduce((m, x) => Math.max(m, x.order), 0);
-  const pid = await ctx.db.insert('projects', {
-    workspaceId: me.workspaceId,
-    name: ref.trim().slice(0, 80),
-    key: freeKey(all, projectKey(ref)),
-    color: pickColor(ref),
-    status: 'active',
-    nextIssueNumber: 1,
-    order: last + 1,
-  });
-  await ctx.db.insert('channels', { workspaceId: me.workspaceId, projectId: pid, name: 'general', topic: `Talk about ${ref}` });
-  return (await ctx.db.get('projects', pid))!;
+  return insertProject(ctx, { workspaceId: me.workspaceId, name: ref.trim().slice(0, 80), color: pickColor(ref) });
 }
 
 /** An issue this agent can see, by id or key. One it cannot see is answered exactly as one that does not exist. */

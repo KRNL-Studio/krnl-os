@@ -126,6 +126,8 @@ export default defineSchema({
     defaults: v.any(),
     thankYou: v.string(),
     redirect: v.optional(v.string()),
+    // Accepted submissions a day; the default is FORM_DAILY_DEFAULT (databaseFormLimits.ts).
+    dailyLimit: v.optional(v.number()),
     enabled: v.boolean(),
     tokenHash: v.optional(v.string()),
     token: v.optional(v.string()),
@@ -724,7 +726,9 @@ export default defineSchema({
   })
     .index('by_userId', ['userId'])
     // Everything a workspace has granted, for deleting it (lib/purge.ts).
-    .index('by_workspaceId', ['workspaceId']),
+    .index('by_workspaceId', ['workspaceId'])
+    // Whether anyone has approved a client, for letting an unapproved registration lapse (mcpOAuth.ts).
+    .index('by_clientId', ['clientId']),
   mcpCodes: defineTable({
     codeHash: v.string(),
     grantId: v.id('mcpGrants'),

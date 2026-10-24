@@ -120,6 +120,26 @@ a refused request is not charged to anyone, so one client cannot lock an address
 networks (an office, a school) share the network allowance.
 A new index, `workspaces.by_createdBy`, backs the workspace cap: `npm run deploy` creates it.
 
+### Public forms (Turnstile is optional)
+
+A public form link is limited in code: ten submissions a minute from one network address, a hundred a
+minute to one form, and a daily cap on saved responses per form (500 unless its owner sets another number
+under Forms, at most 10,000). Hits on the form's hidden bot trap are counted on their own and never spend
+those budgets.
+
+To put a Cloudflare Turnstile check on every public form, create a Turnstile widget for `os.krnl.studio`
+and set both in Production (and Preview), then redeploy:
+
+| Variable | What it is |
+|---|---|
+| `TURNSTILE_SITE_KEY` | The widget's site key. It is public: the form page carries it. |
+| `TURNSTILE_SECRET_KEY` | The widget's secret key. The server sends it to Cloudflare to check each answer. Store it in Vault OS. |
+
+With neither set, forms behave as before. With both set, the page shows the check, its Content-Security-Policy
+lets in `https://challenges.cloudflare.com` for script, frame and connect, and an answer is saved only after
+Cloudflare passes the token. If Cloudflare cannot be reached the respondent is told to try again; the check is
+never skipped. With only one of the two set, forms take no answers (503) and the server log says why.
+
 ## Live updates (Realtime)
 
 Changes are announced on private channels named `atlas-<home>-<hmac>` (`server/engine/runtime.ts`
@@ -256,6 +276,23 @@ The verify skill's dev server sends the same headers (`hub/server/vite.ts`), so
   (`*.supabase.co`) only; pictures may come from any https address (link previews, avatars).
 - Vercel's preview toolbar (the comment widget on preview deployments) loads from `vercel.live` and is
   blocked by this policy. Production does not use it.
+
+## Pages anyone can open
+
+Three things answer without a sign-in and cost a database read: a public form page, the dev mode frame
+and, for sending, a form's answers. Each is limited in code, per network address (the one Vercel reports,
+`server/clientAddress.ts`), with no variable:
+
+| Page | Limit | Where |
+|---|---|---|
+| Opening a form (`GET /api/forms/<token>`) | 60 a minute | `convex/publicLimits.ts` |
+| The dev mode frame (`GET /api/devmode/frame`) | 60 a minute | `convex/publicLimits.ts` |
+| Sending a form (`POST /api/forms/<token>`) | 10 a minute from one address, 100 a minute to one form | `convex/databaseFormLimits.ts` |
+
+A refused request is a 429 with `Retry-After`. The limits stop one address from using the database as a
+free service. A flood from many addresses at once is for the platform: turn on Vercel's Attack Challenge
+Mode or add a firewall rule for `/api/forms/` and `/api/devmode/frame` if it ever happens. The public
+changelog is not served from here; it is what changed?, which has its own limits.
 
 ## Check it
 

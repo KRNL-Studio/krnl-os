@@ -1,8 +1,37 @@
+import { ConvexError } from 'convex/values';
 import { expect, test } from 'vitest';
 import { blocksToMarkdown, markdownToBlocks } from './lib/blocknote';
 import { blocksNode, documentBlocks, documentMarkdown } from './lib/document';
 
 const round = (md: string) => blocksToMarkdown(markdownToBlocks(md));
+
+/** The blocks a Markdown document holds once stored, as the document reads them back. */
+function storedBlocks(md: string) {
+  return documentBlocks(blocksNode(markdownToBlocks(md)));
+}
+
+/** A stored document, exported to Markdown and read again: its blocks before and after, IDs included. */
+function readBack(md: string) {
+  const doc = blocksNode(markdownToBlocks(md));
+  return [documentBlocks(doc), documentBlocks(blocksNode(markdownToBlocks(documentMarkdown(doc))))] as const;
+}
+
+/** The content of a document's first block, as the document stores it. */
+function firstContent(md: string) {
+  const [block] = storedBlocks(md) as { content: unknown }[];
+  return block.content;
+}
+
+/** The code and message a failed document write sends to the client. */
+function failureOf(write: () => unknown) {
+  try {
+    write();
+  } catch (error) {
+    expect(error).toBeInstanceOf(ConvexError);
+    return (error as ConvexError<{ code: string; message: string }>).data;
+  }
+  throw new Error('Expected the write to fail');
+}
 
 test('markdown survives a round trip through blocks', () => {
   const md = [
@@ -294,4 +323,123 @@ test('a table cell with an address holding "|" keeps the exact form, not a broke
   );
   expect(md).toContain('atlas-block');
   expect(md).toContain('https://x.test/a|b');
+});
+
+test('code inside bold: the code keeps its own span and the bold text around it stays bold', () => {
+  const md = '**needs `reopen: true`** to claim';
+  expect(firstContent(md)).toEqual([
+    { type: 'text', text: 'needs ', styles: { bold: true } },
+    { type: 'text', text: 'reopen: true', styles: { code: true } },
+    { type: 'text', text: ' to claim', styles: {} },
+  ]);
+  expect(firstContent('Ship **keep `code` bold** now')).toEqual([
+    { type: 'text', text: 'Ship ', styles: {} },
+    { type: 'text', text: 'keep ', styles: { bold: true } },
+    { type: 'text', text: 'code', styles: { code: true } },
+    { type: 'text', text: ' bold', styles: { bold: true } },
+    { type: 'text', text: ' now', styles: {} },
+  ]);
+  const [before, after] = readBack(md);
+  expect(after).toEqual(before);
+});
+
+test('code inside italic: the code keeps its own span and the italic text around it stays italic', () => {
+  expect(firstContent('*italic `code` mid* end')).toEqual([
+    { type: 'text', text: 'italic ', styles: { italic: true } },
+    { type: 'text', text: 'code', styles: { code: true } },
+    { type: 'text', text: ' mid', styles: { italic: true } },
+    { type: 'text', text: ' end', styles: {} },
+  ]);
+});
+
+test('a link around code is one link: the URL stays, and the code is plain text inside it', () => {
+  expect(firstContent('[a `b` c](https://example.com) end')).toEqual([
+    { type: 'link', href: 'https://example.com', content: [{ type: 'text', text: 'a b c', styles: {} }] },
+    { type: 'text', text: ' end', styles: {} },
+  ]);
+  expect(firstContent('[`npm run lint`](https://example.com/lint) before a PR')).toEqual([
+    { type: 'link', href: 'https://example.com/lint', content: [{ type: 'text', text: 'npm run lint', styles: {} }] },
+    { type: 'text', text: ' before a PR', styles: {} },
+  ]);
+});
+
+test('a reference link around code behaves the same way', () => {
+  expect(firstContent('[`npm run lint`][lint] now\n\n[lint]: https://example.com/lint')).toEqual([
+    { type: 'link', href: 'https://example.com/lint', content: [{ type: 'text', text: 'npm run lint', styles: {} }] },
+    { type: 'text', text: ' now', styles: {} },
+  ]);
+  expect(firstContent('[a `b` c][ref] end\n\n[ref]: https://example.com/r')).toEqual([
+    { type: 'link', href: 'https://example.com/r', content: [{ type: 'text', text: 'a b c', styles: {} }] },
+    { type: 'text', text: ' end', styles: {} },
+  ]);
+});
+
+test('a link inside bold keeps its bold, code included', () => {
+  expect(firstContent('**[bold `code` link](https://example.com)**')).toEqual([
+    {
+      type: 'link',
+      href: 'https://example.com',
+      content: [{ type: 'text', text: 'bold code link', styles: { bold: true } }],
+    },
+  ]);
+});
+
+test('code in a table cell keeps its span, with bold text beside it in the same cell', () => {
+  const md = '| Step | Note |\n| --- | --- |\n| Check | **needs `reopen`** to claim |\n| Plain | `code` |\n';
+  const [table] = storedBlocks(md) as { content: { rows: { cells: { content: unknown }[] }[] } }[];
+  expect(table.content.rows[1].cells[1].content).toEqual([
+    { type: 'text', text: 'needs ', styles: { bold: true } },
+    { type: 'text', text: 'reopen', styles: { code: true } },
+    { type: 'text', text: ' to claim', styles: {} },
+  ]);
+  const [before, after] = readBack(md);
+  expect(after).toEqual(before);
+});
+
+test('a block the document cannot hold is named by its position and its first 80 characters', () => {
+  const text = 'Abcdefghij'.repeat(10);
+  const broken = { type: 'text', text, styles: { bold: true, code: true } };
+  expect(
+    failureOf(() =>
+      blocksNode([
+        { type: 'paragraph', content: [{ type: 'text', text: 'Intro', styles: {} }] },
+        { type: 'paragraph', content: [broken] },
+      ]),
+    ),
+  ).toEqual({
+    code: 'bad_request',
+    message: `Invalid document block content in block 2 (paragraph): "${text.slice(0, 80)}..."`,
+  });
+  // Position counts every top-level block, including the ones that convert.
+  const others = [
+    { type: 'divider' },
+    { type: 'image', props: { url: 'https://x.test/a.png' } },
+    { type: 'paragraph', content: [{ type: 'text', text: 'Hi', styles: {} }] },
+  ];
+  expect(
+    failureOf(() =>
+      blocksNode([
+        ...others,
+        { type: 'paragraph', content: [{ type: 'text', text: 'a', styles: { bold: true, code: true } }] },
+      ]),
+    ),
+  ).toMatchObject({ message: 'Invalid document block content in block 4 (paragraph): "a"' });
+});
+
+test('a nested block the document cannot hold is named by its dotted position', () => {
+  const broken = { type: 'text', text: 'needs `reopen`', styles: { bold: true, code: true } };
+  expect(
+    failureOf(() =>
+      blocksNode([
+        {
+          type: 'bulletListItem',
+          content: [{ type: 'text', text: 'Parent', styles: {} }],
+          children: [
+            { type: 'paragraph', content: [{ type: 'text', text: 'Fine', styles: {} }] },
+            { type: 'paragraph', content: [broken] },
+          ],
+        },
+      ]),
+    ),
+  ).toMatchObject({ message: 'Invalid document block content in block 1.2 (paragraph): "needs `reopen`"' });
 });

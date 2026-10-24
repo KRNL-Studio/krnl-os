@@ -128,6 +128,19 @@ test('after a rollback to a server without receipts, a lost write is not sent ag
   await client.close();
 });
 
+test('a write made as the page closes asks the browser to keep the request alive', async () => {
+  const { workspaceId, client, serve } = await world();
+  const kept: (boolean | undefined)[] = [];
+  vi.mocked(fetch).mockImplementation(async (url, init) => {
+    if (JSON.parse(init!.body as string).calls[0].kind === 'mutation') kept.push(init!.keepalive);
+    return serve(url, init);
+  });
+  await client.mutation(api.channels.create, { workspaceId, name: 'Closing' }, { keepalive: true });
+  await client.mutation(api.channels.create, { workspaceId, name: 'Staying' });
+  expect(kept).toEqual([true, undefined]);
+  await client.close();
+});
+
 test('a query that loses one response is sent again', async () => {
   const { projectId, client, serve } = await world();
   let failures = 1;

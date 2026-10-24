@@ -46,7 +46,16 @@ function collectDefinitions(node: { type: string; identifier?: string; url?: str
   for (const child of node.children ?? []) collectDefinitions(child as typeof node);
 }
 
-function inline(nodes: PhrasingContent[], styles: Styles = {}): Inline[] {
+/** A link's text, as one link. The link wins over code: the URL is information, and the code style is
+ *  only looks. So a code span inside a link is plain text there (`inline` gives it no code style), and
+ *  `[`npm run lint`](url)` keeps its URL. Splitting the link around the code would drop that URL. */
+function linked(href: string, items: Inline[]): Link {
+  const content = items.flatMap((c) => (c.type === 'text' ? [c] : c.content));
+  return { type: 'link', href, content: content.length ? content : [{ type: 'text', text: href, styles: {} }] };
+}
+
+/** `inLink` is set for the text of a link. There the link wins: a code span keeps its other styles, without code. */
+function inline(nodes: PhrasingContent[], styles: Styles = {}, inLink = false): Inline[] {
   const out: Inline[] = [];
   for (const n of nodes) {
     switch (n.type) {
@@ -54,15 +63,10 @@ function inline(nodes: PhrasingContent[], styles: Styles = {}): Inline[] {
         // A reference link resolves to its definition; with none, it is plain text, as in CommonMark.
         const href = definitions.get(n.identifier);
         if (href === undefined) {
-          out.push(...inline(n.children, styles));
+          out.push(...inline(n.children, styles, inLink));
           break;
         }
-        const content = inline(n.children, styles).flatMap((c) => (c.type === 'text' ? [c] : c.content));
-        out.push({
-          type: 'link',
-          href,
-          content: content.length ? content : [{ type: 'text', text: href, styles: {} }],
-        });
+        out.push(linked(href, inline(n.children, styles, true)));
         break;
       }
       case 'imageReference': {
@@ -79,36 +83,31 @@ function inline(nodes: PhrasingContent[], styles: Styles = {}): Inline[] {
         out.push({ type: 'text', text: n.value, styles: { ...styles } });
         break;
       case 'strong':
-        out.push(...inline(n.children, { ...styles, bold: true }));
+        out.push(...inline(n.children, { ...styles, bold: true }, inLink));
         break;
       case 'emphasis':
-        out.push(...inline(n.children, { ...styles, italic: true }));
+        out.push(...inline(n.children, { ...styles, italic: true }, inLink));
         break;
       case 'delete':
-        out.push(...inline(n.children, { ...styles, strike: true }));
+        out.push(...inline(n.children, { ...styles, strike: true }, inLink));
         break;
       case 'inlineCode':
-        out.push({ type: 'text', text: n.value, styles: { ...styles, code: true } });
+        // Outside a link, code takes the span alone: the editor's code mark excludes bold, italic and strike.
+        out.push({ type: 'text', text: n.value, styles: inLink ? { ...styles } : { code: true } });
         break;
       case 'break':
         out.push({ type: 'text', text: '\n', styles: { ...styles } });
         break;
-      case 'link': {
-        const content = inline(n.children, styles).flatMap((c) => (c.type === 'text' ? [c] : c.content));
-        out.push({
-          type: 'link',
-          href: n.url,
-          content: content.length ? content : [{ type: 'text', text: n.url, styles: {} }],
-        });
+      case 'link':
+        out.push(linked(n.url, inline(n.children, styles, true)));
         break;
-      }
       case 'image':
         out.push({ type: 'link', href: n.url, content: [{ type: 'text', text: n.alt || n.url, styles: { ...styles } }] });
         break;
       default:
         if ('value' in n && typeof n.value === 'string')
           out.push({ type: 'text', text: n.value, styles: { ...styles } });
-        else if ('children' in n) out.push(...inline(n.children as PhrasingContent[], styles));
+        else if ('children' in n) out.push(...inline(n.children as PhrasingContent[], styles, inLink));
     }
   }
   return out;

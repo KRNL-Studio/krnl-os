@@ -542,3 +542,22 @@ test('a heading that repeats the page title is not written twice, and a page kee
   await owner.mutation(api.docs.update, { docId: page.id, font: 'default' });
   expect((await owner.query(api.docs.get, { docId: page.id }))?.doc.font).toBeUndefined();
 });
+
+test('an agent can write code inside bold, and a block that cannot be stored is named in the refusal', async () => {
+  const { call, create } = await world();
+  const page = await create('Reopen rules', { markdown: '**needs `reopen: true`** to claim' });
+  expect((await call('doc_read', { id: page.id })).result.markdown).toContain('reopen: true');
+  expect(
+    await call('doc_write', {
+      title: 'Broken page',
+      project: 'Knowledge',
+      blocks: [
+        { type: 'paragraph', content: text('Intro') },
+        { type: 'paragraph', content: [{ type: 'text', text: 'needs `reopen`', styles: { bold: true, code: true } }] },
+      ],
+    }),
+  ).toMatchObject({
+    status: 400,
+    error: { code: 'bad_request', message: 'Invalid document block content in block 2 (paragraph): "needs `reopen`"' },
+  });
+});
