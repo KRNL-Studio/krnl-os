@@ -222,6 +222,7 @@ async function seed() {
     thankYou: CANARY,
   });
   await alice.mutation(api.databaseForms.publish, { databaseId, formId, enabled: true });
+  const importId = await alice.mutation(api.databaseImports.start, { databaseId, batchId: `import-${CANARY}`, total: 1, columns: ['title'], newProperties: [] });
   const key = await alice.mutation(api.keys.create, { workspaceId, label: `Device ${CANARY}` });
   const pairing = await alice.mutation(api.keys.startPairing, { workspaceId, label: `Pairing ${CANARY}` });
   const room = await alice.mutation(api.rooms.createCode, { workspaceId, projectId });
@@ -349,6 +350,7 @@ async function seed() {
     databases: databaseId,
     databaseRows: rowId,
     databaseForms: formId,
+    databaseImports: importId,
     apiKeys: key.id,
     pairings: pairing.pairingId,
     roomCodes: room.id,
