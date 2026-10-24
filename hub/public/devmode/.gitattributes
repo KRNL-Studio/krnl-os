@@ -1,0 +1,2 @@
+# A released overlay is checked by hash, byte for byte: git never converts its line endings.
+v/** -text linguist-generated

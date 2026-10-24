@@ -2,9 +2,10 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createHash } from 'node:crypto';
 import path from 'node:path';
-import { build } from 'esbuild';
+import fs from 'node:fs';
 import type { Plugin } from 'vite';
 import { securityHeadersFor } from '../shared/securityHeaders.ts';
+import { VERSION, bundleScript, layout } from './devmodeBundle.ts';
 
 async function toRequest(req: IncomingMessage): Promise<Request> {
   const chunks: Buffer[] = [];
@@ -44,17 +45,18 @@ export function atlasApi(): Plugin {
 
 /* Dev mode's scripts (docs/devmode.md), each one self-contained file at the site root: the loader
    apps include, the overlay it loads, and the script of KRNL OS's frame. Built on request by the dev
-   server, and into dist/ by `vite build`. */
+   server, and into dist/ by `vite build`. The versioned overlays (`/devmode/v/<version>/overlay.js`)
+   are not built: they are committed files, which `vite build` copies from public/ and this server
+   sends as they are, with the year-long cache that an unchanging file can have. */
 const DEVMODE_SCRIPTS: Record<string, string> = {
   'devmode.js': 'src/devmode/embed/loader.ts',
   'devmode-overlay.js': 'src/devmode/embed/overlay.ts',
   'devmode-frame.js': 'src/devmode/embed/frame.ts',
 };
 
-async function bundleScript(entry: string) {
-  const out = await build({ entryPoints: [entry], bundle: true, write: false, format: 'iife', target: 'es2020', minify: true, legalComments: 'none', logLevel: 'silent' });
-  return out.outputFiles[0].text;
-}
+/** vercel.json sends the same for /devmode/v/*. */
+export const PINNED_CACHE_CONTROL = 'public, max-age=31536000, immutable';
+const PINNED_OVERLAY = /^\/devmode\/v\/([^/]+)\/overlay\.js$/;
 
 export function devmodeScripts(): Plugin {
   let root = process.cwd();
@@ -65,13 +67,25 @@ export function devmodeScripts(): Plugin {
     },
     configureServer(server) {
       server.middlewares.use((req: IncomingMessage, res: ServerResponse, next: () => void) => {
-        const entry = DEVMODE_SCRIPTS[(req.url ?? '').split('?')[0].slice(1)];
+        const pathname = (req.url ?? '').split('?')[0];
+        const pinned = PINNED_OVERLAY.exec(pathname)?.[1];
+        if (pinned !== undefined) {
+          const file = VERSION.test(pinned) ? layout(root).file(pinned) : '';
+          if (!file || !fs.existsSync(file)) {
+            res.statusCode = 404;
+            return void res.end('No such dev mode version');
+          }
+          res.setHeader('content-type', 'text/javascript; charset=utf-8');
+          res.setHeader('cache-control', PINNED_CACHE_CONTROL);
+          return void res.end(fs.readFileSync(file));
+        }
+        const entry = DEVMODE_SCRIPTS[pathname.slice(1)];
         if (!entry) return next();
         bundleScript(path.resolve(root, entry)).then(
-          (js) => {
+          ({ code }) => {
             res.setHeader('content-type', 'text/javascript; charset=utf-8');
             res.setHeader('cache-control', 'no-store');
-            res.end(js);
+            res.end(code);
           },
           (e: unknown) => {
             console.error(e);
@@ -82,7 +96,7 @@ export function devmodeScripts(): Plugin {
       });
     },
     async generateBundle() {
-      for (const [fileName, entry] of Object.entries(DEVMODE_SCRIPTS)) this.emitFile({ type: 'asset', fileName, source: await bundleScript(path.resolve(root, entry)) });
+      for (const [fileName, entry] of Object.entries(DEVMODE_SCRIPTS)) this.emitFile({ type: 'asset', fileName, source: (await bundleScript(path.resolve(root, entry))).code });
     },
   };
 }

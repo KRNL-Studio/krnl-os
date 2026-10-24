@@ -13,8 +13,11 @@ import { composing } from '../../lib/keys';
 import { pinTitle } from '../../../convex/lib/devmode';
 import {
   DevmodeError,
+  PROTOCOL,
   TAG,
-  isMessage,
+  isConfig,
+  osUrl,
+  protocolOf,
   type Calls,
   type Config,
   type Hello,
@@ -91,7 +94,7 @@ function start(cfg: Config) {
     const id = nextId++;
     return new Promise((resolve, reject) => {
       pending.set(id, { resolve: resolve as (v: unknown) => void, reject });
-      ui.frame.contentWindow?.postMessage({ [TAG]: 1, id, action, args }, cfg.base);
+      ui.frame.contentWindow?.postMessage({ [TAG]: PROTOCOL, id, action, args }, cfg.base);
       setTimeout(() => {
         if (pending.delete(id)) reject(new DevmodeError('timeout', 'KRNL OS did not answer'));
       }, 60_000);
@@ -99,7 +102,7 @@ function start(cfg: Config) {
   }
 
   window.addEventListener('message', (e: MessageEvent) => {
-    if (e.source !== ui.frame.contentWindow || e.origin !== cfg.base || !isMessage(e.data)) return;
+    if (e.source !== ui.frame.contentWindow || e.origin !== cfg.base || protocolOf(e.data) !== PROTOCOL) return;
     const d = e.data as Partial<Reply> & { event?: Notice['event']; height?: number };
     if (typeof d.id === 'number') {
       const p = pending.get(d.id);
@@ -145,7 +148,7 @@ function start(cfg: Config) {
       ui.card.classList.add('off');
       showStatus(me.canFile ? `${me.project.key} · ${me.me.name}` : `${me.project.key} · view only`);
       ui.pencil.disabled = !me.canFile;
-      ui.issues.href = `${cfg.base}${me.issues}`;
+      setLink(ui.issues, osUrl(cfg.base, me.issues));
       host.setAttribute('data-connected', '');
       ui.count.hidden = false;
       // Passes need edit access, like filing (convex/devmode.ts framePass).
@@ -153,9 +156,20 @@ function start(cfg: Config) {
       ui.more.hidden = false;
       await loadPins();
     } catch (e) {
-      if ((e as DevmodeError).code === 'unauthorized') signedOut();
-      else showStatus((e as DevmodeError).message ?? 'KRNL OS could not be reached');
+      const { code, message } = e as DevmodeError;
+      if (code === 'unauthorized') signedOut();
+      else if (code === 'outdated' || code === 'newer') {
+        // The frame no longer serves this overlay (or not yet): nothing else would work, so say so.
+        showStatus(code === 'outdated' ? 'Update @krnl/devmode' : 'KRNL OS is too old');
+        say(message);
+      } else showStatus(message ?? 'KRNL OS could not be reached');
     }
+  }
+
+  /** A link to KRNL OS, or none at all when the frame sent a path that does not lead there. */
+  function setLink(a: HTMLAnchorElement, href: string | null) {
+    if (href) a.href = href;
+    else a.removeAttribute('href');
   }
 
   function signedOut() {
@@ -349,7 +363,7 @@ function start(cfg: Config) {
       });
       // Pin mode ends with the pin, so the next click goes to the app.
       stopPinning();
-      say(`${filed.key} added`, `${cfg.base}${filed.path}`);
+      say(`${filed.key} added`, osUrl(cfg.base, filed.path) ?? undefined);
       await loadPins();
     } catch (e) {
       say((e as DevmodeError).message ?? 'Could not add the issue');
@@ -401,7 +415,7 @@ function start(cfg: Config) {
       ...pins.map((p) => {
         const b = document.createElement('button');
         b.type = 'button';
-        b.className = `mark ${p.status}`;
+        b.className = `mark ${statusOf(p.status)}`;
         b.textContent = p.key.split('-').pop() ?? '';
         b.title = `${p.key}: ${p.title}`;
         b.addEventListener('click', () => openPop(p, b));
@@ -443,8 +457,6 @@ function start(cfg: Config) {
     });
   }
 
-  const STATUS = { open: 'Open', working: 'In progress', done: 'Done' } as const;
-
   function openPop(p: PagePin, anchor: HTMLElement) {
     const el = (tag: string, cls: string, text = '') =>
       Object.assign(document.createElement(tag), { className: cls, textContent: text });
@@ -455,14 +467,14 @@ function start(cfg: Config) {
     shut.setAttribute('aria-label', 'Close');
     shut.innerHTML = CROSS;
     shut.addEventListener('click', () => (ui.pop.hidden = true));
-    head.append(el('span', `dot ${p.status}`), el('span', '', `${p.key} · ${STATUS[p.status]}`), shut);
+    head.append(el('span', `dot ${statusOf(p.status)}`), el('span', '', `${p.key} · ${STATUS[statusOf(p.status)]}`), shut);
     const where = el(
       'div',
       'by',
       locate(p.target) ? label(p.target) : `${label(p.target)}, not found on this page now`,
     );
     const link = el('a', '', 'Open in KRNL OS') as HTMLAnchorElement;
-    link.href = `${cfg.base}${me?.issues ?? ''}/${p.issueId}`;
+    setLink(link, osUrl(cfg.base, `${me?.issues ?? ''}/${p.issueId}`));
     link.target = '_blank';
     link.rel = 'noopener';
     ui.pop.replaceChildren(head, el('div', 'title', p.title), el('div', 'by', `Pinned by ${p.by}`), where, link);
@@ -574,23 +586,35 @@ function start(cfg: Config) {
     true,
   );
 
+  // Whether dev mode is open in this tab is remembered here, in one place: it is written when dev mode
+  // shows and forgotten when it is closed from the bar, so the next page of the tab (a redirect
+  // that dropped #krnl, say) opens it again, or does not. The loader reads it (devmode-loader.js).
+  const remember = (on: boolean) => {
+    try {
+      if (on) sessionStorage.setItem(REMEMBER, cfg.site);
+      else sessionStorage.removeItem(REMEMBER);
+    } catch {
+      // Private windows may refuse storage; dev mode then lasts until the page reloads.
+    }
+  };
   let visible = true;
   function toggle(on = !visible) {
     visible = on;
+    remember(on);
+    // A page that rebuilds its document can take the host out with it: showing puts it back.
+    if (on && !host.isConnected) document.documentElement.appendChild(host);
     host.style.display = on ? '' : 'none';
     recorder.pause(!on);
     if (!on) {
       setPencil(false);
       closeBox();
       panel.close();
-      try {
-        sessionStorage.removeItem('krnl.devmode');
-      } catch {
-        // Nothing remembered.
-      }
     } else void loadPins();
   }
-  cfg.toggle = () => toggle();
+  remember(true);
+  // With no answer asked for, flip it. But a host the page took out of the document is not showing,
+  // however open dev mode thinks it is: that flips to shown.
+  cfg.toggle = (on) => toggle(on ?? (!visible || !host.isConnected));
   window.addEventListener('pagehide', () => {
     clearInterval(tick);
     clearInterval(refresh);
@@ -604,6 +628,12 @@ function start(cfg: Config) {
 /** The key that goes with Shift for dev mode's shortcuts: Option on a Mac, Alt elsewhere. */
 const MOD = /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent) ? 'Option' : 'Alt';
 const TITLE_HINT = 'Title';
+/** The tab's memory of an open dev mode (sessionStorage), shared with the loader. */
+const REMEMBER = 'krnl.devmode';
+
+const STATUS = { open: 'Open', working: 'In progress', done: 'Done' } as const;
+/** A pin's status from the frame, or open: it is only ever used as one of these three words. */
+const statusOf = (s: unknown): keyof typeof STATUS => (s === 'working' || s === 'done' ? s : 'open');
 
 const PENCIL =
   '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>';
@@ -681,5 +711,7 @@ const CSS_TEXT = `
 `;
 
 // Last, so everything above is defined before it runs.
-const config = (window as Window & { __krnlDevmode?: Config }).__krnlDevmode;
-if (config && !document.querySelector('krnl-devmode')) start(config);
+const config: unknown = (window as Window & { __krnlDevmode?: Config }).__krnlDevmode;
+if (isConfig(config)) {
+  if (!document.querySelector('krnl-devmode')) start(config);
+} else if (config) console.warn('KRNL OS dev mode did not start: the config on the page is not a site id and a KRNL OS origin.');

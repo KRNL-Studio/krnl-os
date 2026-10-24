@@ -7,6 +7,7 @@
    button, which opens KRNL OS's approval popup; the popup sends the token back here. */
 import {
   TAG,
+  gate,
   isMessage,
   type Action,
   type Approval,
@@ -21,6 +22,8 @@ type Site = { id: string; name: string; origins: string[] };
 const site = JSON.parse(document.getElementById('krnl-site')?.textContent ?? 'null') as Site | null;
 const KEY = site ? `atlas.devmode.${site.id}` : '';
 let parentOrigin: string | null = null;
+/** The protocol the embedding overlay speaks: what every message to it carries. */
+let parentProtocol = 0;
 let token: string | null = null;
 let popup: Window | null = null;
 
@@ -43,7 +46,7 @@ function remember(value: string | null) {
 }
 
 const tell = (message: Reply | Notice) => {
-  if (parentOrigin) window.parent.postMessage({ [TAG]: 1, ...message }, parentOrigin);
+  if (parentOrigin) window.parent.postMessage({ [TAG]: parentProtocol, ...message }, parentOrigin);
 };
 
 class CallError extends Error {
@@ -131,13 +134,21 @@ window.addEventListener('message', (e: MessageEvent) => {
   // The page that embeds this frame, on one of the site's origins, and only that page.
   if (!site || e.source !== window.parent || !site.origins.includes(e.origin) || !isMessage(e.data)) return;
   if (parentOrigin && e.origin !== parentOrigin) return;
+  const { id, action, args } = e.data as { id?: unknown; action?: unknown; args?: unknown };
+  // An overlay this frame no longer serves (or does not know yet) is told so, in words its status line shows.
+  const verdict = gate(e.data);
+  if ('ignore' in verdict) return;
+  if ('refuse' in verdict) {
+    window.parent.postMessage(verdict.refuse, e.origin);
+    return;
+  }
+  parentProtocol = verdict.serve;
   if (!parentOrigin) {
     parentOrigin = e.origin;
     token = remembered(parentOrigin);
     render();
   }
-  const { id, action, args } = e.data as { id?: unknown; action?: unknown; args?: unknown };
-  if (typeof id !== 'number' || typeof action !== 'string' || !(action in handlers)) return;
+  if (typeof id !== 'number' || typeof action !== 'string' || !Object.prototype.hasOwnProperty.call(handlers, action)) return;
   handlers[action as Action]((args ?? {}) as Record<string, unknown>).then(
     (result) => tell({ id, result }),
     (err: unknown) =>

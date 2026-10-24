@@ -23,3 +23,15 @@ test('existing hashed files are still cached for a year', () => {
   const rule = config.headers.find((h) => h.source === '/assets/(.*)');
   expect(rule?.headers).toContainEqual({ key: 'Cache-Control', value: 'public, max-age=31536000, immutable' });
 });
+
+test('a released dev mode overlay is cached for a year, and nothing else under /devmode is', () => {
+  const rule = config.headers.find((h) => h.source === '/devmode/v/(.*)');
+  expect(rule?.headers).toEqual([{ key: 'Cache-Control', value: 'public, max-age=31536000, immutable' }]);
+  // The rule covers the versioned files and not the scripts that are rebuilt on every deploy.
+  const covers = (pathname: string) => new RegExp(`^${rule!.source}$`).test(pathname);
+  expect(covers('/devmode/v/0.2.0/overlay.js')).toBe(true);
+  for (const unversioned of ['/devmode.js', '/devmode-overlay.js', '/devmode-frame.js']) {
+    expect(covers(unversioned), unversioned).toBe(false);
+    expect(config.headers.find((h) => new RegExp(`^${h.source}$`).test(unversioned) && h.headers.some((x) => /immutable/.test(x.value)))).toBeUndefined();
+  }
+});
