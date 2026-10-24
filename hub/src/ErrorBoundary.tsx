@@ -1,5 +1,6 @@
 import { Component, ReactNode } from 'react';
 import { isChunkError, reloadForUpdate } from '@/lib/chunkReload';
+import { reportClientError } from '@/lib/reportError';
 
 // NOTE: Once you get WorkOS working you can simplify this error boundary
 // or remove it entirely.
@@ -31,7 +32,9 @@ export class ErrorBoundary extends Component<{ children: ReactNode }, { error: R
     return { error: <p>{errorText}</p> };
   }
 
-  componentDidCatch() {}
+  componentDidCatch(error: unknown) {
+    void reportClientError(error);
+  }
 
   render() {
     if (this.state.error !== null) {

@@ -10,6 +10,7 @@ export const appModules: Record<string, Loader> = {
   agents: () => import('../convex/agents'),
   boards: () => import('../convex/boards'),
   channels: () => import('../convex/channels'),
+  clientErrors: () => import('../convex/clientErrors'),
   databaseAgent: () => import('../convex/databaseAgent'),
   databaseExport: () => import('../convex/databaseExport'),
   databaseFormHttp: () => import('../convex/databaseFormHttp'),

@@ -2,7 +2,7 @@
 // after. Nothing here deploys: the commands the script runs (npx, node) are stand-ins that only note
 // what they were asked to do, and the config check runs with a stand-in for the network.
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterAll, beforeAll, expect, test } from 'vitest';
@@ -25,13 +25,20 @@ beforeAll(() => {
     writeFileSync(join(bin, name), stand);
     chmodSync(join(bin, name), 0o755);
   }
+  // git: a fixed commit, and a clean or changed working tree as STUB_DIRTY says. It is not in the log.
+  writeFileSync(
+    join(bin, 'git'),
+    '#!/bin/sh\ncase "$1" in rev-parse) echo 0123456789abcdef0123456789abcdef01234567;; status) [ -n "$STUB_DIRTY" ] && echo " M src/App.tsx";; esac\nexit 0\n',
+  );
+  chmodSync(join(bin, 'git'), 0o755);
   // The real network is not used: every address answers.
   writeFileSync(join(dir, 'fetch.mjs'), "globalThis.fetch = async () => new Response('ok');\n");
 });
 afterAll(() => rmSync(dir, { recursive: true, force: true }));
 
-function deploy(fail = '-no-such-call-') {
+function deploy(fail = '-no-such-call-', dirty = '') {
   writeFileSync(log, '');
+  rmSync(join(dir, 'work/.build-commit'), { force: true });
   const run = spawnSync(process.execPath, [join(hub, 'scripts/deploy.mjs')], {
     cwd: join(dir, 'work'),
     env: {
@@ -40,6 +47,7 @@ function deploy(fail = '-no-such-call-') {
       ATLAS_PUBLIC_URL: 'https://os.example.com',
       STUB_LOG: log,
       STUB_FAIL: fail,
+      STUB_DIRTY: dirty,
     },
     encoding: 'utf8',
   });
@@ -67,6 +75,17 @@ test('a good deploy checks first, deploys, then asks the running site how it is 
     'node scripts/smoke.mjs https://os.example.com --kit',
     'npx tsx scripts/check-config.ts --live https://os.example.com',
   ]);
+});
+
+test('the commit being deployed is written where the server build reads it, marked when files differ from it', () => {
+  const stamp = join(dir, 'work/.build-commit');
+  expect(deploy().status).toBe(0);
+  expect(readFileSync(stamp, 'utf8')).toBe('0123456789abcdef0123456789abcdef01234567');
+  expect(deploy('-no-such-call-', 'yes').status).toBe(0);
+  expect(readFileSync(stamp, 'utf8')).toBe('0123456789abcdef0123456789abcdef01234567-dirty');
+  // A failed config check stops before anything, the stamp included.
+  expect(deploy('check-config.ts').status).toBe(1);
+  expect(existsSync(stamp)).toBe(false);
 });
 
 test('a site that deploys with a configuration problem fails the deploy, and says so', () => {

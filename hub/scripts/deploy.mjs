@@ -5,7 +5,8 @@
 //   vault inject Atlas .env.deploy --format shell && . ./.env.deploy && rm .env.deploy
 //   npm run deploy      (docs/go-live.md)
 import { spawnSync } from 'node:child_process';
-import { existsSync } from 'node:fs';
+import { existsSync, writeFileSync } from 'node:fs';
+import { STAMP_FILE } from './build-commit.mjs';
 
 // Without a link, `vercel deploy` would quietly create a new project named after this folder.
 if (!existsSync('.vercel/project.json')) {
@@ -34,6 +35,14 @@ const ROTATE = process.argv.includes('--rotate');
 run('node', ['scripts/kit-sign.mjs', ...(ROTATE ? ['--rotate'] : [])]);
 if (process.env.ATLAS_DATABASE_URL) run('npx', ['tsx', 'scripts/migrate-db.ts']);
 else console.warn('ATLAS_DATABASE_URL is not set: skipping the database migration. Run `npm run db:migrate` first if this release adds an index or an engine table (server/engine/sql.ts), or writes that need them fail.');
+// The upload has no .git, so the server build cannot ask which commit it is: say so in a file it reads.
+// "-dirty" means files in hub/ differ from that commit.
+const git = (...args) => spawnSync('git', args, { encoding: 'utf8' });
+const head = git('rev-parse', 'HEAD');
+if (head.status === 0) {
+  const dirty = git('status', '--porcelain', '--', '.').stdout.trim() !== '';
+  writeFileSync(STAMP_FILE, head.stdout.trim() + (dirty ? '-dirty' : ''));
+} else console.warn('Could not read the git commit, so /api/health will not say which commit is live.');
 run('npx', ['vercel', 'deploy', '--prod', '--yes']);
 
 // What every device checks before updating itself: kit.json signed with the pinned key, every file matching.

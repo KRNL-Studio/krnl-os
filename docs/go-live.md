@@ -13,6 +13,7 @@ deployment was disabled for going over the free plan. This is how it runs now.
 | Sign-in | Our own page on WorkOS, **Production** environment of the team Convex created (now signed in with rohit2401a@gmail.com), client `client_01M37P9W1S4GXW1J31BNCCMJ36`. See [Sign-in](#sign-in) |
 | Secrets | Vault OS → **Atlas**: `ATLAS_DATABASE_URL`, `ATLAS_TOPIC_SECRET`, `CRON_SECRET`, `WORKOS_*`, `GOOGLE_OAUTH_CLIENT_*`, `GITHUB_OAUTH_CLIENT_*`, `ATLAS_KIT_SIGNING_KEY`; the first four are also set on Vercel (the kit signing key never is) |
 | Files | Cloudflare R2 bucket (`R2_BUCKET`), with metadata in Postgres. See [File storage](#file-storage-cloudflare-r2) |
+| Watching | GitHub Actions: `uptime.yml` (manual-only until a schedule is turned on) and `backup.yml` (nightly dump to R2, monthly restore check). Errors the app reports are rows in `clientErrors`. See [Watching it](#watching-it) and [Backups](#backups) |
 | The Convex export | `/mnt/rog-data/Media/atlas-migration/` on the ROG (with files: `convex-prod-export-files.zip`) |
 
 Session history was not carried over; it starts fresh. Everything else was imported with its
@@ -55,6 +56,13 @@ answers 503 with the problems in `config`). The same by hand:
 ```sh
 curl -s -H "Authorization: Bearer $CRON_SECRET" 'https://os.krnl.studio/api/health?deep=1'
 ```
+
+`npm run deploy` also stamps the commit it deploys into `hub/.build-commit` (with `-dirty` added when
+the working tree has uncommitted changes), because the CLI upload carries no `.git` and Vercel only
+sets `VERCEL_GIT_COMMIT_SHA` for deployments made from Git. `/api/health` reports it, so the live
+version can always be read: `curl -s https://os.krnl.studio/api/health` gives
+`{"ok":true,"database":"ok","ms":14,"commit":"<sha>"}`. The commit is `null` for a build that had
+neither the variable nor the stamp nor a checkout to ask (a bare `vercel deploy`).
 
 `npm run deploy` refuses to start without `ATLAS_KIT_SIGNING_KEY`: it signs the agent kit
 (`scripts/kit-sign.mjs` writes `public/agent/kit.json` and `kit.sig`, which are not committed),
@@ -240,9 +248,115 @@ The verify skill's dev server sends the same headers (`hub/server/vite.ts`), so
 node scripts/smoke.mjs https://os.krnl.studio
 ```
 
-It checks the app shell, deep links, the board engine, the agent files, `/api/health`,
-`/api/config` and the security headers below. By hand: sign in, open a chat and send a message, change an issue's status,
+It checks the app shell, deep links, the board engine, the agent files, `/api/health` (it must
+name its commit), `/api/config`, that a file under `/assets` that does not exist is a 404 that is not
+cached, not the app shell, and the security headers below. By hand: sign in, open a chat and send a message, change an issue's status,
 type in a doc, and mention an agent to start a run on a connected device.
+
+## Watching it
+
+### Is it up?
+
+`.github/workflows/uptime.yml` asks `https://os.krnl.studio/api/health` and
+`https://changes.krnl.studio` whether they answer (an address that fails is asked again 20 seconds
+later). A run that finds one down fails. When the run before it failed too, it opens an issue labelled
+`outage`, or adds a comment to the one already open when something else has gone down; a run where
+both answer comments "answering again" and closes the issue.
+
+It ships **manual-only**: start it from the Actions tab (Run workflow). The schedule in the file is
+commented out (`*/15 * * * *`) because every run of a private repository bills a whole minute, about
+2,900 minutes a month at that rate, and where it runs is still to be decided. To turn it on, uncomment
+the `schedule:` lines. It needs no secrets and only public addresses, so the file can move unchanged
+to a public status repository, where Actions minutes are free.
+
+### Old tabs and missing files
+
+A file under `/assets` that the build does not have (a tab opened before a deploy asks for the old
+hashed names) is a plain 404 with `cache-control: no-store`. It used to be the app shell, served as
+JavaScript or CSS with the year-long cache that hashed files get, which kept a broken page broken.
+`vercel.json` sends only missing files to the function (Vercel serves the files that exist itself).
+Check it after a deploy:
+
+```sh
+curl -sI https://os.krnl.studio/assets/nope.js | grep -i -E '^(HTTP|cache-control)'
+```
+
+It should say `404` and `cache-control: no-store`. The browser reloads once on its own when a page
+fails to load for this reason (`src/lib/chunkReload.ts`).
+
+### Errors the app reports
+
+The browser's error boundaries (`ErrorBoundary`, `PanelBoundary`) send what they catch to
+`POST /api/client-error`, and an RPC call that fails with a server error (anything but an error a
+function threw on purpose) is recorded by the server. Both land in the table `clientErrors`
+(`convex/clientErrors.ts`):
+
+- One row per error, by fingerprint (source, workspace, page or function, and the message with its
+  numbers flattened), with a count and first and last seen. Only the newest 1000 rows are kept.
+- Only the message (cut to 500 characters) and the page or function path are stored. Both are
+  scrubbed first: addresses, ids and long tokens, query strings, and the value a validation error
+  quotes are replaced. No stack, no page content, no names. `workspaceId` is kept only when the sender is a
+  member of it, so a report cannot name another workspace's id.
+- Limits: 10 reports a minute per person (per address when signed out), 4 KB a report, and a server
+  instance reports the same server error once every 30 seconds, with how many it held back as the
+  count, and at most 30 server errors a minute in all. A stale tab after a deploy and the errors functions throw on purpose are not reported.
+
+Read them in the Supabase SQL editor, or as the read-only role under
+[Read-only checks on production](#read-only-checks-on-production):
+
+```sql
+select to_timestamp((doc->>'lastSeen')::bigint / 1000) as last_seen,
+       doc->>'source' as source, (doc->>'count')::int as times,
+       doc->>'route' as route, doc->>'message' as message
+  from atlas.documents
+ where tbl = 'clientErrors'
+ order by (doc->>'lastSeen')::bigint desc
+ limit 30;
+```
+
+`npm run db:migrate` creates the two indexes of the table (`npm run deploy` runs it). A daily
+digest of these to the owners of the KRNL OS Build workspace is not built yet.
+
+## Backups
+
+`.github/workflows/backup.yml` runs in GitHub Actions:
+
+- **Every night (02:17 UTC)**: `pg_dump --format=custom --schema=atlas` of the production database,
+  checked (not empty, has the documents table), uploaded to R2 as `backups/atlas/atlas-YYYY-MM-DD.dump`
+  with `atlas-YYYY-MM-DD.dump.counts` (rows per table just after the dump) beside it. Copies from
+  before the last 30 days are removed; nothing else in the bucket is touched. A few minutes a night.
+- **On the 1st of each month (03:47 UTC)**: restores the newest copy into a throwaway Postgres in the
+  job, with any error failing it, and checks every table has at least the rows counted after the dump
+  (2% and 5 rows of slack for changes in between). It also fails if the newest copy is more than three
+  days old, which means the nightly run has stopped.
+- A failed run opens an issue labelled `backup`; the next good run closes it. Both can also be run by hand
+  (Actions → Backup → Run workflow, choose `backup` or `restore-check`).
+
+It runs once these Actions secrets exist (repository settings → Secrets and variables → Actions);
+until then each run fails at its first step and names the missing ones:
+
+| Secret | What |
+| --- | --- |
+| `BACKUP_DATABASE_URL` | A Postgres address that can read the `atlas` schema. Use the **direct** or **session-mode** connection, not the transaction pooler, and the `atlas_readonly` role from [Read-only checks on production](#read-only-checks-on-production) rather than `atlas_app`. The dump needs that role's select policies and `--enable-row-security`, which the workflow passes |
+| `R2_BUCKET` | The bucket for the copies, under `backups/atlas/`. A bucket of its own, not the one holding the files |
+| `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY` | An R2 API token with read and write on that bucket and nothing else |
+| `R2_ACCOUNT_ID` | Or `R2_ENDPOINT`, the full `https://` address |
+
+A copy holds everything in the database, sign-in records and linked-service credentials (sealed with
+`WHAT_CHANGED_ENCRYPTION_KEY`) included, so treat the bucket like the database. It does **not** hold
+file bytes that live in R2 (`R2_*` set on Vercel): those stay in the files bucket and are as safe as
+that bucket is (turn on object versioning there if you want deletions to be recoverable).
+
+To restore by hand from a copy (into an empty database, with Postgres 17 tools):
+
+```sh
+aws s3 cp s3://$R2_BUCKET/backups/atlas/atlas-2026-10-24.dump . --endpoint-url "$R2_ENDPOINT"
+pg_restore --list atlas-2026-10-24.dump | grep -v ' POLICY ' > restore.list
+pg_restore --use-list restore.list --dbname "$TARGET_DATABASE_URL" --no-owner --no-privileges --exit-on-error atlas-2026-10-24.dump
+```
+
+Leaving the policies out is for a target without the `atlas_readonly` role. Then point
+`ATLAS_DATABASE_URL` at it, run `npm run db:migrate`, and check with `scripts/smoke.mjs`.
 
 ## Devices
 
