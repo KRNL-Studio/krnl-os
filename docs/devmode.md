@@ -6,19 +6,25 @@ Dev mode puts a pencil on the apps a project builds. A team member opens it on t
 
 1. Open **Dev mode** in the project's navigation, under Releases (`/w/<workspace>/p/<project>/devmode`). Everyone who can see the project's issues can open it and see the connected sites; owners and admins also manage them. Admins can reach it from the project's settings too (**Set up dev mode**).
 2. **Add a site**: a name, the exact addresses it runs at (`https://app.example.com`, `http://localhost:5173`), and optionally a folder and an assignee for its pins. Pins go to the backlog when there is no folder.
-3. Add the snippet to the app's pages:
+3. Add the loader to the app. It is part of `@krnl/devmode`, so the code that runs for every visitor is the version the app installed, and the overlay it adds when dev mode opens is one pinned file (see [How it stays safe](#how-it-stays-safe)). The Dev mode page shows both ways with the site's id in them:
 
-   ```html
-   <script
-     src="https://os.krnl.studio/devmode.js"
-     data-site="SITE_ID"
-     async
-   ></script>
+   ```sh
+   npm install @krnl/devmode
    ```
 
-   Add `data-build="<commit>"` to record which build a pin was left on. If the app sets a Content-Security-Policy, allow `https://os.krnl.studio` in `script-src` and `frame-src`.
+   ```ts
+   import { startDevmode } from '@krnl/devmode/loader';
 
-The snippet does nothing until someone opens dev mode in that tab: `#krnl` at the end of the address, or Alt+Shift+K (Option+Shift+K on a Mac). Each site on the Dev mode page has an **Open with dev mode** link that does the first, and shows the shortcut for the viewer's keyboard. It stays open for the tab until closed.
+   startDevmode({ site: 'SITE_ID' }); // options: build, mount, origin
+   ```
+
+   Or, with no bundler, copy `node_modules/@krnl/devmode/dist/devmode-loader.js` into the public folder and include `<script src="/devmode-loader.js" data-site="SITE_ID"></script>` (`data-build`, `data-mount` and `data-origin` are the options). The old hosted `https://os.krnl.studio/devmode.js` still works for apps that have not moved, and is not pinned.
+
+   If the app sets a Content-Security-Policy, it needs this while dev mode is open, and nothing from KRNL OS while it is closed: `script-src` and `frame-src` for KRNL OS's origin (the one overlay file, and the frame that holds the connection), `connect-src 'self'` (its own `/krnl-devmode` route, for the Test panel), `style-src 'unsafe-inline'` (the toolbar's own styles) and `img-src data:` (screenshots). The Dev mode page shows them (`src/devmode/install.ts`), and `features/devmode/open.mjs` runs a test app with exactly that policy through connecting and filing a pin, failing on any violation.
+
+The loader does nothing until someone opens dev mode in that tab: `#krnl` at the end of the address (on a full load, or when only the hash changes), or Alt+Shift+K (Option+Shift+K on a Mac). It reads nothing from the page and sends nothing before then. Each site on the Dev mode page has an **Open with dev mode** link that does the first, and shows the shortcut for the viewer's keyboard. Dev mode stays open for the tab, even across a redirect that drops the `#krnl`, until it is closed from its bar (or by the shortcut); closing it makes the tab forget it. A file that does not arrive, or does not match its hash, is forgotten too, and asking again tries again.
+
+**KRNL OS on itself.** `src/boot.tsx` starts the same loader, imported from the package's source (`@krnl/devmode/loader` is an alias to `packages/devmode/src/loader.ts` in `vite.config.ts` and `tsconfig.app.json`), with this origin as `origin`. It runs only when the build has `VITE_KRNL_DEVMODE_SITE`, the id of the site whose address is this KRNL OS; without it nothing is added. The id is public, so it goes in the Vercel project's variables, not Vault OS.
 
 ## Using it
 
@@ -114,11 +120,12 @@ The new indexes need `npm run db:migrate`.
 
 - `hub/convex/devmode.ts`: sites, connecting, the frame's calls, filing, and an issue's pins. `hub/convex/lib/devmode.ts`: origin and address cleaning, limits, how an element is named.
 - `hub/convex/http.ts`: `GET /api/devmode/frame`, `POST /api/devmode/call` (signing passes after `devmode.framePass` checks the member) and `GET /.well-known/devmode-jwks.json`. `hub/convex/lib/devmodePass.ts`: the keys and minting.
-- `hub/src/devmode/embed/`: the three scripts, built by `devmodeScripts()` in `hub/server/vite.ts` to `/devmode.js` (the loader apps include), `/devmode-overlay.js` (toolbar, pencil, pins, evidence, screenshots) and `/devmode-frame.js` (the frame).
+- `hub/src/devmode/embed/`: the three scripts, built by `devmodeScripts()` in `hub/server/vite.ts` to `/devmode.js` (the old hosted loader), `/devmode-overlay.js` (toolbar, pencil, pins, evidence, screenshots) and `/devmode-frame.js` (the frame). The overlay is also released as a pinned file (below).
+- `packages/devmode/src/loader.ts` (`startDevmode`) and `script.ts` (the entry of the prebuilt `dist/devmode-loader.js`): the loader apps include. `pinned.ts` holds the overlay's address and hash, written by the release. `hub/src/devmode/install.ts`: what the Dev mode page tells an app to add.
 - `hub/public/devmode/v/<version>/overlay.js`: the released overlays, which never change. `hub/src/devmode/releases.json`: every released version with its hash and the commit it was built from. `hub/server/devmodeRelease.ts` and `hub/scripts/devmode-release.ts`: the release. `hub/server/devmodeBundle.ts` and `devmodeCheck.ts`: how the scripts are built, and what a bundle must not contain.
 - `hub/src/devmode/embed/app.ts` and `panel.ts`: the Test panel, and its calls to the app's `@krnl/devmode`.
 - `hub/src/devmode/`: the approval window, the sites page and the issue's pins.
-- Tests: `hub/tests/devmode-bundle.test.ts` (the bundle is self-contained, markup comes only from fixed strings), `hub/tests/devmode-release.test.ts` (each listed file is there and matches its hash, the release script), `hub/tests/devmode-protocol.test.ts`, `hub/convex/devmode.test.ts`, `hub/tests/devmode-pass.test.ts` (the pass contract, against the package's own verifier), `hub/tests/devmode-panel.test.ts` (the panel's calls, against the real package), `hub/tests/media-tables.test.ts`, and the sweep in `hub/server/files-r2.test.ts`.
+- Tests: `hub/tests/devmode-bundle.test.ts` (the bundle is self-contained, markup comes only from fixed strings), `hub/tests/devmode-release.test.ts` (each listed file is there and matches its hash, the release script), `hub/tests/devmode-protocol.test.ts`, `hub/convex/devmode.test.ts`, `hub/tests/devmode-install.test.ts` (what the Dev mode page tells an app to add, against the package), `packages/devmode/test/loader.test.ts` (when the loader opens, forgets and listens; what it may touch), `hub/tests/devmode-pass.test.ts` (the pass contract, against the package's own verifier), `hub/tests/devmode-panel.test.ts` (the panel's calls, against the real package), `hub/tests/media-tables.test.ts`, and the sweep in `hub/server/files-r2.test.ts`.
 - In a real browser: `.claude/skills/verify/features/devmode.md` runs a cross-site test app through connecting, pinning, the edges, phone width, dark mode and the Test panel.
 
 ## Decided (19 October 2026, Rohit)

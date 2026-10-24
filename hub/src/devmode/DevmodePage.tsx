@@ -20,6 +20,7 @@ import { useFolders } from '@/folders/model';
 import { useMentionables } from '@/chat/Composer';
 import { errorText } from '@/lib/errors';
 import { isMac } from '@/lib/keys';
+import { bundlerSnippet, COPY_LOADER, INSTALL, policy, policyText, scriptSnippet } from './install';
 import { devmodeShortcut, openWithDevmode } from './open';
 
 type Site = {
@@ -88,8 +89,57 @@ export function DevmodePage() {
             ),
           )
         )}
+        {data !== undefined && data.sites.length > 0 && <PolicyCard />}
       </div>
     </>
+  );
+}
+
+/** A snippet with its copy button. `label` says what is copied, for screen readers. */
+function CopyBlock({ text, label }: { text: string; label: string }) {
+  const [copied, setCopied] = useState(false);
+  const copy = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      setTimeout(() => setCopied(false), 1500);
+    } catch {
+      toast.error('Could not copy. Select the text and copy it.');
+    }
+  };
+  return (
+    <div className="flex items-start gap-2">
+      <code className="block min-w-0 flex-1 whitespace-pre-wrap break-all rounded-md bg-muted px-3 py-2 font-mono text-xs">
+        {text}
+      </code>
+      <Button size="sm" variant="outline" onClick={() => void copy()} aria-label={`Copy ${label}`}>
+        {copied ? <Check aria-hidden /> : <Copy aria-hidden />}
+      </Button>
+    </div>
+  );
+}
+
+/** What an app that sets a Content-Security-Policy has to allow while dev mode is open. */
+function PolicyCard() {
+  const os = window.location.origin;
+  return (
+    <section className="rounded-lg border p-4" aria-label="Content-Security-Policy">
+      <h2 className="font-display text-lg font-semibold">If the app sets a Content-Security-Policy</h2>
+      <p className="mt-1 text-sm text-muted-foreground">
+        While dev mode is open, add these to the matching directives. While it is closed, the app needs nothing from{' '}
+        {new URL(os).host}: the loader is the app's own file.
+      </p>
+      <div className="mt-3">
+        <CopyBlock text={policyText(os)} label="the directives" />
+      </div>
+      <ul className="mt-3 space-y-1 text-sm text-muted-foreground">
+        {policy(os).map((p) => (
+          <li key={p.directive}>
+            <code className="font-mono text-xs">{p.directive}</code>: {p.why}.
+          </li>
+        ))}
+      </ul>
+    </section>
   );
 }
 
@@ -107,19 +157,8 @@ function SiteCard({
   const archive = useMutation(api.devmode.archiveSite);
   const folders = useFolders(projectId);
   const people = useMentionables();
-  const [copied, setCopied] = useState(false);
   const assignee = people.find((p) => p.id === site.assigneeId);
-  const snippet = `<script src="${window.location.origin}/devmode.js" data-site="${site._id}" async></script>`;
   const shortcut = devmodeShortcut(isMac).join('+');
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(snippet);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1500);
-    } catch {
-      toast.error('Could not copy. Select the snippet and copy it.');
-    }
-  };
   const remove = async () => {
     if (!confirm(`Remove ${site.name}? Dev mode stops working on it at once. Its issues stay.`)) return;
     try {
@@ -168,19 +207,30 @@ function SiteCard({
       <p className="mt-2 text-sm text-muted-foreground">
         On the app, press <Kbd>{shortcut}</Kbd> to open or close dev mode.
       </p>
-      <div className="mt-4">
-        <p className="mb-1 text-sm font-medium">Add this to the app's pages</p>
-        <div className="flex items-start gap-2">
-          <code className="block min-w-0 flex-1 whitespace-pre-wrap break-all rounded-md bg-muted px-3 py-2 font-mono text-xs">
-            {snippet}
-          </code>
-          <Button size="sm" variant="outline" onClick={() => void copy()} aria-label="Copy the snippet">
-            {copied ? <Check aria-hidden /> : <Copy aria-hidden />}
-          </Button>
+      <div className="mt-4 space-y-3">
+        <div>
+          <p className="mb-1 text-sm font-medium">Add dev mode to the app</p>
+          <p className="mb-2 text-sm text-muted-foreground">
+            The loader is part of the app, so the code every visitor runs is the version the app installed.
+          </p>
+          <CopyBlock text={INSTALL} label="the install command" />
         </div>
-        <p className="mt-2 text-xs text-muted-foreground">
-          It does nothing until someone opens dev mode with #krnl in the address or {shortcut}. If the app sets a
-          Content-Security-Policy, allow {window.location.origin} in script-src and frame-src.
+        <div>
+          <p className="mb-1 text-sm font-medium">With a bundler, where the app starts</p>
+          <CopyBlock text={bundlerSnippet(site._id)} label="the import" />
+        </div>
+        <div>
+          <p className="mb-1 text-sm font-medium">Without one, copy the file and include it</p>
+          <div className="space-y-2">
+            <CopyBlock text={COPY_LOADER} label="the copy command" />
+            <CopyBlock text={scriptSnippet(site._id)} label="the script tag" />
+          </div>
+        </div>
+        <p className="text-xs text-muted-foreground">
+          It does nothing until someone opens dev mode with #krnl in the address or {shortcut}, and sends nothing to
+          KRNL OS before then. Add <code className="font-mono">build</code> (the commit, to record which build a pin was
+          left on) or <code className="font-mono">mount</code> (where the app serves its handler) as options, or as{' '}
+          <code className="font-mono">data-build</code> and <code className="font-mono">data-mount</code> on the script.
         </p>
       </div>
     </section>

@@ -25,6 +25,7 @@
     /* Import paths */
     "paths": {
       "@/*": ["./src/*"],
+      "@krnl/devmode/loader": ["../packages/devmode/src/loader.ts"],
       "convex/react": ["./src/backend/react.tsx"],
       "@convex-dev/presence/react": ["./src/backend/presence.ts"]
     }

@@ -102,7 +102,7 @@ there, the handles to use, and the traps. Then either:
   ```
 
   `page` is Playwright's. `settle()` waits for the network and for "Loading…" and
-  "Opening …" to go. `shot(name)` saves a screenshot. `rpc(kind, fn, args)` calls `/api` as
+  "Opening …" to go. `shot(name)` saves a screenshot (`shot(name, tab)` of another tab a journey opened). `rpc(kind, fn, args)` calls `/api` as
   Verify Owner. A throw fails the run and saves a failure screenshot.
 - **The API alone:** `rpc query issues:list '{"projectId":"…"}'` for setup or a read-back.
 

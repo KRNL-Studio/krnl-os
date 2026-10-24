@@ -1,7 +1,7 @@
 import { defineConfig, type Alias, type ConfigEnv, type UserConfig } from 'vite';
 import fs from 'fs';
 import path from 'path';
-import base from './vite.config';
+import base, { DEVMODE_SRC } from './vite.config';
 
 /* The app with its backend and sign-in swapped for sample data, so every
    screen can be opened and screenshotted without a backend or WorkOS.
@@ -22,7 +22,7 @@ export default defineConfig((env) => {
   ];
   const rest = ((b.resolve?.alias ?? []) as Alias[]).filter((a) => !mocks.some((m) => String(m.find) === String(a.find)));
   // Worktrees often link node_modules to the main checkout's: its fonts must still be served.
-  const allow = [import.meta.dirname, fs.realpathSync(path.join(import.meta.dirname, 'node_modules'))];
+  const allow = [import.meta.dirname, fs.realpathSync(path.join(import.meta.dirname, 'node_modules')), DEVMODE_SRC];
   return {
     ...b,
     // Vite's own client env loading must not expose local credentials to a design preview.

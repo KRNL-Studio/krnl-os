@@ -1,7 +1,7 @@
 import { defineConfig, type Alias, type ConfigEnv, type UserConfig } from 'vite';
 import fs from 'fs';
 import path from 'path';
-import base from './vite.config';
+import base, { DEVMODE_SRC } from './vite.config';
 import { securityHeaders } from './server/vite';
 
 /* The real app and its /api on a local Postgres, signed in without WorkOS: sign-in is swapped for
@@ -13,7 +13,7 @@ export default defineConfig((env) => {
   const b = (base as (e: ConfigEnv) => UserConfig)({ ...env, command: 'build' });
   const signIn: Alias = { find: /^@\/auth$/, replacement: path.resolve(import.meta.dirname, 'verify', 'authkit.tsx') };
   // Worktrees often link node_modules to the main checkout's: its fonts must still be served.
-  const allow = [import.meta.dirname, fs.realpathSync(path.join(import.meta.dirname, 'node_modules'))];
+  const allow = [import.meta.dirname, fs.realpathSync(path.join(import.meta.dirname, 'node_modules')), DEVMODE_SRC];
   // Vite also loads client env files after this callback. Keep the browser on this local API.
   // The headers production sends, so the pages checked here meet its Content-Security-Policy too.
   return { ...b, plugins: [...(b.plugins ?? []), securityHeaders()], envDir: false, resolve: { ...b.resolve, alias: [signIn, ...((b.resolve?.alias ?? []) as Alias[])] }, server: { ...b.server, fs: { allow } } };
