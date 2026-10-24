@@ -1,6 +1,6 @@
 # From an issue to a reviewed release
 
-Choose one KRNL OS project and one what changed? product. Link that product from the project's **Releases** page (**Link a product**). The server needs `WHAT_CHANGED_ENCRYPTION_KEY` and `ATLAS_PUBLIC_URL`. `https://changes.krnl.studio` is approved already; `WHAT_CHANGED_ORIGINS` only adds other addresses. An owner supplies a product-scoped what changed? credential. The credential stays encrypted on the server. Linking grants no broader product access than the current project membership allows.
+Choose one KRNL OS project and one what changed? product. An owner or admin presses **Enable releases** on the project's **Releases** page, and KRNL OS makes the changelog in what changed? (or uses a product the person already owns there) and links it, with no token to paste. Where this KRNL OS is not set up for that ([go-live](go-live.md#enabling-releases-from-krnl-os-kob-8)), the button reads **Link a product** and the person pastes a product token from a what changed? they run themselves (**Self-hosted what changed?** in the Enable dialog does the same). The server needs `WHAT_CHANGED_ENCRYPTION_KEY` and `ATLAS_PUBLIC_URL`. `https://changes.krnl.studio` is approved already; `WHAT_CHANGED_ORIGINS` only adds other addresses. The credential, made by what changed? or pasted, stays encrypted on the server. **Unlink** revokes it in what changed? and then removes the link. Linking grants no broader product access than the current project membership allows.
 
 ## Capture one completed issue
 

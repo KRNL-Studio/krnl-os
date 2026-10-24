@@ -2,6 +2,10 @@ import { createECDH, createHash, X509Certificate } from 'node:crypto';
 import { readFileSync, statSync } from 'node:fs';
 import path from 'node:path';
 
+/** The secret KRNL OS and the fixture what changed? share, made from the fixture's address, so a journey can make the
+ *  same one. 64 hex characters. */
+export const fixtureSecret = (origin) => createHash('sha256').update(`atlas-verify synthetic what-changed secret\n${origin}`).digest('hex');
+
 /** Opt-in trust for the release journey's disposable HTTPS fixture, never a live service. */
 function whatChangedFixture(parent) {
   const origin = parent.ATLAS_VERIFY_WHAT_CHANGED_ORIGIN;
@@ -31,6 +35,13 @@ function whatChangedFixture(parent) {
   }
   return {
     WHAT_CHANGED_ORIGINS: origin,
+    // Enable releases (KOB-8): the same fixture is the what changed? KRNL OS signs people in to and provisions
+    // against, with a synthetic shared secret. WorkOS is answered in the server process for the dev user only
+    // (hub/verify/workosStandin.ts); the key is not one, and nothing is ever sent with it.
+    WHAT_CHANGED_ORIGIN: origin,
+    WHAT_CHANGED_SECRET: fixtureSecret(origin),
+    WORKOS_API_KEY: 'sk_verify_fixture_not_a_key',
+    ATLAS_VERIFY_WORKOS_EMAIL: 'verify.owner@example.com',
     WHAT_CHANGED_ENCRYPTION_KEY: createHash('sha256').update(`atlas-verify synthetic what-changed fixture\n${origin}`).digest('base64'),
     NODE_EXTRA_CA_CERTS: ca,
   };

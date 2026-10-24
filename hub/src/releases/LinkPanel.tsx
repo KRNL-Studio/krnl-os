@@ -10,8 +10,10 @@ import { errorText } from '@/lib/errors';
 /** What the server said when it refused (it writes these for people); our own words only when the call never got an answer. */
 const said = (e: unknown, fallback: string) => (e instanceof ConvexError ? errorText(e) : fallback);
 
-/** Link this project to one what changed? product with a product-scoped credential. Owners and admins only. */
-export function LinkPanel({ projectId, linked, done }: { projectId: Id<'projects'>; linked: boolean; done: () => void }) {
+/** Link this project to one what changed? product with a product-scoped credential. Owners and admins only.
+ *  `done` is called when the panel is finished with, and with a notice when unlinking left something to do. With
+ *  `form`, only the fields and Save link are drawn, for the Self-hosted what changed? tab of the Enable releases dialog. */
+export function LinkPanel({ projectId, linked, done, form = false }: { projectId: Id<'projects'>; linked: boolean; done: (notice?: string | null) => void; form?: boolean }) {
   const link = useAction(api.whatChanged.link);
   const unlink = useAction(api.whatChanged.unlink);
   const [origin, setOrigin] = useState('');
@@ -37,8 +39,8 @@ export function LinkPanel({ projectId, linked, done }: { projectId: Id<'projects
     setBusy(true);
     setError('');
     try {
-      await unlink({ projectId });
-      done();
+      const result = await unlink({ projectId });
+      done(result.notice);
     } catch (e) {
       setError(said(e, 'Could not unlink this product.'));
     } finally {
@@ -46,14 +48,8 @@ export function LinkPanel({ projectId, linked, done }: { projectId: Id<'projects
     }
   }
 
-  return (
-    <section className="animate-rise mx-auto w-full max-w-lg space-y-4 rounded-2xl border border-border bg-card p-6 shadow-raised" aria-label="Link what changed?">
-      <div>
-        <h2 className="font-display text-lg font-bold tracking-[-0.02em]">{linked ? 'Change the linked product' : 'Link a what changed? product'}</h2>
-        <p className="mt-1 text-sm text-muted-foreground">
-          Create a product token in what changed? with publish access, then paste it here. People in this project read and write through their own project access, never more.
-        </p>
-      </div>
+  const fields = (
+    <>
       <label className="block space-y-1.5 text-sm font-medium">
         <span>Service address</span>
         <Input value={origin} onChange={(e) => setOrigin(e.target.value)} placeholder="https://changes.example.com" />
@@ -66,12 +62,36 @@ export function LinkPanel({ projectId, linked, done }: { projectId: Id<'projects
         <span>Product token</span>
         <Input type="password" autoComplete="off" value={token} onChange={(e) => setToken(e.target.value)} />
       </label>
+    </>
+  );
+  const alert = error && <p role="alert" className="text-sm text-destructive">{error}</p>;
+  if (form)
+    return (
+      <div className="space-y-4">
+        <p className="text-sm text-muted-foreground">
+          For a what changed? you run yourself. Create a product token there with publish access, then paste it here. People in this project read and write through their own project access, never more.
+        </p>
+        {fields}
+        {alert}
+        <Button disabled={busy || !origin || !product || !token} onClick={() => void save()}>{busy ? 'Saving…' : 'Save link'}</Button>
+      </div>
+    );
+
+  return (
+    <section className="animate-rise mx-auto w-full max-w-lg space-y-4 rounded-2xl border border-border bg-card p-6 shadow-raised" aria-label="Link what changed?">
+      <div>
+        <h2 className="font-display text-lg font-bold tracking-[-0.02em]">{linked ? 'Change the linked product' : 'Link a what changed? product'}</h2>
+        <p className="mt-1 text-sm text-muted-foreground">
+          Create a product token in what changed? with publish access, then paste it here. People in this project read and write through their own project access, never more.
+        </p>
+      </div>
+      {fields}
       <div className="flex flex-wrap gap-2">
         <Button disabled={busy || !origin || !product || !token} onClick={() => void save()}>{busy ? 'Saving…' : 'Save link'}</Button>
         {linked && <Button variant="outline" disabled={busy} onClick={() => void remove()}>Unlink</Button>}
-        <Button variant="ghost" disabled={busy} onClick={done}>Cancel</Button>
+        <Button variant="ghost" disabled={busy} onClick={() => done()}>Cancel</Button>
       </div>
-      {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
+      {alert}
     </section>
   );
 }

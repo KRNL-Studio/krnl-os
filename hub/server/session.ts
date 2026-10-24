@@ -100,7 +100,14 @@ export function readCookie(req: Request, name: string) {
 
 /** This deployment's public address: the configured one, or the address the request came to. */
 export function origin(req: Request) {
-  return (process.env.ATLAS_PUBLIC_URL ?? new URL(req.url).origin).replace(/\/+$/, '');
+  return configuredOrigin() ?? new URL(req.url).origin;
+}
+
+/** The configured public address alone, for code that has no request to read one from (a Convex action). It
+ *  is the value `origin` gives whenever it is set, so what is signed as the issuer is the same in both. */
+export function configuredOrigin() {
+  const set = process.env.ATLAS_PUBLIC_URL;
+  return set === undefined ? null : set.replace(/\/+$/, '');
 }
 
 /** Writes must come from our own pages: a JSON body and our Origin, which a form on another site cannot send. */

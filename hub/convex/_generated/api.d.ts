@@ -65,6 +65,7 @@ import type * as lib_media from "../lib/media.js";
 import type * as lib_mentions from "../lib/mentions.js";
 import type * as lib_notify from "../lib/notify.js";
 import type * as lib_projectKeys from "../lib/projectKeys.js";
+import type * as lib_provision from "../lib/provision.js";
 import type * as lib_purge from "../lib/purge.js";
 import type * as lib_revisions from "../lib/revisions.js";
 import type * as lib_runPolicy from "../lib/runPolicy.js";
@@ -158,6 +159,7 @@ declare const fullApi: ApiFromModules<{
   "lib/mentions": typeof lib_mentions;
   "lib/notify": typeof lib_notify;
   "lib/projectKeys": typeof lib_projectKeys;
+  "lib/provision": typeof lib_provision;
   "lib/purge": typeof lib_purge;
   "lib/revisions": typeof lib_revisions;
   "lib/runPolicy": typeof lib_runPolicy;

@@ -14,6 +14,7 @@ import { Empty, PageHeader } from '@/shell/PageHeader';
 import { homeCrumb } from '@/shell/crumbs';
 import { useWorkspace } from '@/shell/workspace';
 import { cn } from '@/lib/utils';
+import { EnableDialog } from './EnableDialog';
 import { LinkPanel } from './LinkPanel';
 import { AuthorMark, DestinationLogo } from './logos';
 import { KIND_LABEL, KIND_TONE, KINDS, ago, authorOf, dayLabel, shortDate, useSeen, useWhatChanged, webHref, type Author, type Delivery, type Entry, type Kind, type Release, type WhatChanged } from './model';
@@ -34,7 +35,12 @@ export function ReleasesPage() {
   const [params, setParams] = useSearchParams();
   const tab = (TABS.some((t) => t.key === params.get('tab')) ? params.get('tab') : 'log') as Tab;
   const [managing, setManaging] = useState(false);
+  // What the last unlink or enable left to do, such as a token that could not be revoked. It stays until dismissed.
+  const [notice, setNotice] = useState<string | null>(null);
   const { status, snapshot, product, loadError } = wc;
+  const projectName = w.projects.find((p) => p.project._id === pid)?.project.name ?? '';
+  const finished = (note?: string | null) => { setManaging(false); setNotice(note ?? null); };
+  const connect = status?.provisioning ? 'Enable releases' : 'Link a product';
   const base = `/w/${w.workspace._id}/p/${projectId}/releases`;
   const counts = {
     releases: snapshot?.releases.filter((r) => r.state === 'draft' || r.state === 'approved').length ?? 0,
@@ -50,7 +56,7 @@ export function ReleasesPage() {
           </a>
         )}
         {status?.canManage && (
-          <Button variant="outline" size="sm" onClick={() => setManaging(!managing)}><Link2 /> <span className="max-md:sr-only">{status.linked ? 'Manage link' : 'Link product'}</span></Button>
+          <Button variant="outline" size="sm" onClick={() => setManaging(!managing)}><Link2 /> <span className="max-md:sr-only">{status.linked ? 'Manage link' : status.provisioning ? 'Enable releases' : 'Link product'}</span></Button>
         )}
       </PageHeader>
 
@@ -76,15 +82,25 @@ export function ReleasesPage() {
         </div>
       )}
 
+      {notice && (
+        <div role="status" className="flex items-start gap-3 border-b border-border/70 bg-warning-bg px-4 py-2.5 text-sm text-warning-fg">
+          <AlertTriangle className="mt-0.5 size-4 shrink-0" aria-hidden />
+          <p className="min-w-0 flex-1">{notice}</p>
+          <Button variant="ghost" size="sm" onClick={() => setNotice(null)}>Dismiss</Button>
+        </div>
+      )}
+
       <div className="min-h-0 flex-1 overflow-y-auto">
         {status === undefined ? (
           <p className="p-6 text-base text-muted-foreground" role="status">Loading…</p>
+        ) : managing && status.canManage && status.provisioning ? (
+          <EnableDialog projectId={pid} projectName={projectName} origin={status.provisioning} linkedProductId={status.productId} done={finished} />
         ) : managing && status.canManage ? (
-          <div className="p-6"><LinkPanel projectId={pid} linked={status.linked} done={() => setManaging(false)} /></div>
+          <div className="p-6"><LinkPanel projectId={pid} linked={status.linked} done={finished} /></div>
         ) : !status.linked ? (
           <Empty
             title="Tell people what changed"
-            action={status.canManage && <Button onClick={() => setManaging(true)}><Link2 /> Link a product</Button>}
+            action={status.canManage && <Button onClick={() => setManaging(true)}><Link2 /> {connect}</Button>}
           >
             Link a what changed? product to keep a shared log of finished work, draft releases from it and send them, all from this project.
             {!status.canManage && ' An owner or admin can link one.'}

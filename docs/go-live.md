@@ -100,6 +100,37 @@ To rotate it, list both as `new,old` on each side (KRNL OS signs with the first 
 deploy both apps, then drop the old one. A new table, `ssoCodes`, has an index, so `npm run db:migrate`
 must run before the deploy that carries it (`npm run deploy` does).
 
+### Enabling releases from KRNL OS (KOB-8)
+
+The same two variables, `WHAT_CHANGED_ORIGIN` and `WHAT_CHANGED_SECRET`, also turn on **Enable releases** on a
+project's Releases page. An owner or admin chooses a changelog address, or an existing product, and KRNL OS makes
+or finds the product in what changed? and links it, with no token to paste. Nothing else is set up by hand.
+
+KRNL OS signs a short assertion (HS256, `typ` `krnl-provision+jwt`, 60 seconds) for the person pressing the button
+and sends it to `<WHAT_CHANGED_ORIGIN>/api/integration/krnl/provision`. what changed? acts as that person, and only
+workspace owners there can enable or revoke. Three more settings matter, and each must be right on its own:
+
+| Setting | Why |
+|---|---|
+| `ATLAS_PUBLIC_URL` (KRNL OS) | It is the `iss` of every assertion. It must equal `KRNL_OS_ORIGIN` on what changed?, or every call is refused as an invalid assertion. |
+| `WORKOS_API_KEY` (KRNL OS) | The person's email and whether WorkOS has verified it are read from WorkOS in the same request, never taken from the browser. An unverified email gets a message and no call. |
+| `WHAT_CHANGED_ENCRYPTION_KEY` (KRNL OS) | Seals the token what changed? returns, as for a hand-made link. Enable refuses, before any call, when it is unset. |
+
+On what changed? the matching settings are `KRNL_OS_ORIGIN` (this app's `ATLAS_PUBLIC_URL`), `KRNL_OS_SECRET` (the
+same value as `WHAT_CHANGED_SECRET`) and `PUBLIC_ORIGIN`. When `WHAT_CHANGED_ORIGIN` (approved as above),
+`WHAT_CHANGED_SECRET`, `ATLAS_PUBLIC_URL`, `WORKOS_API_KEY` or `WORKOS_CLIENT_ID` is unset or unusable, the page
+offers only the manual form and the server refuses to enable. The log names the setting, never its value. Secret
+rotation is as above: `new,old` on both sides, then drop the old one.
+
+- A person can enable or revoke 30 times in 10 minutes. After that: "Too many attempts".
+- what changed?'s own error words are never shown. Each failure has a KRNL OS sentence, and the logs hold only the
+  command, the status and the code, never an assertion, a token, an address or an email.
+- Unlinking revokes the token in what changed? first and then drops the link. If the revoke fails, the link is still
+  dropped and the person is told to revoke the token under Agents in what changed?.
+- To move a hand-made link to Enable: open **Manage link**, choose **Use an existing product** (or make a new one).
+  KRNL OS revokes the hand-made token it replaces.
+- Deleting a project does not revoke its token yet. Revoke it with **Unlink** first.
+
 ### Limits on open sign-up (all optional)
 
 Anyone can sign up, so each of these caps what that costs. Set them in Production (and Preview)

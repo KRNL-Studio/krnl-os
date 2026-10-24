@@ -77,6 +77,24 @@ export function isHttpsOrigin(value: string) {
     return false;
   }
 }
+/** The shared secret that the sign-in hand-off and provisioning both use must be at least this long. */
+export const MIN_SECRET_BYTES = 32;
+/** What WHAT_CHANGED_ORIGIN and WHAT_CHANGED_SECRET say: the one what changed? this KRNL OS works with and the
+ *  secrets they share (comma separated during a rotation; the first signs). Unset is `unset`. A value that cannot
+ *  be used names the variable at fault, never its value: a half-working hand-off is worse than a closed one. */
+export function handOff(
+  env: Record<string, string | undefined> = process.env,
+): { ok: true; origin: string; secrets: string[] } | { ok: false; problem: 'unset' | 'origin' | 'secret' } {
+  const origin = env.WHAT_CHANGED_ORIGIN?.trim();
+  const secrets = (env.WHAT_CHANGED_SECRET ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (!origin || !secrets.length) return { ok: false, problem: 'unset' };
+  if (!isHttpsOrigin(origin)) return { ok: false, problem: 'origin' };
+  if (secrets.some((s) => Buffer.byteLength(s) < MIN_SECRET_BYTES)) return { ok: false, problem: 'secret' };
+  return { ok: true, origin, secrets };
+}
 /** Only deployment-controlled origins are eligible for server-side requests. No redirects are followed. */
 export function serviceOrigin(input: string) {
   let url: URL;

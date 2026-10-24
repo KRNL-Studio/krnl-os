@@ -17,7 +17,7 @@
 import { createHash, timingSafeEqual } from 'node:crypto';
 import { SignJWT } from 'jose';
 import { newSecret, sha256 } from '../convex/keys';
-import { isHttpsOrigin } from '../convex/lib/whatChanged';
+import { handOff } from '../convex/lib/whatChanged';
 import { BASELINE_HEADERS } from '../shared/securityHeaders';
 import { SSO_CLIENT_ID, SSO_RESUME_PATH, SSO_TOKEN_SECONDS } from '../shared/sso';
 import {
@@ -103,23 +103,17 @@ function warnOnce(message: string) {
  *  value that cannot be used is the same as none, because a half-working sign-in is worse than a closed one.
  *  The warning names the variable and never its value. */
 function ssoConfig(): Config | null {
-  const base = process.env.WHAT_CHANGED_ORIGIN?.trim();
-  const secrets = (process.env.WHAT_CHANGED_SECRET ?? '')
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
-  if (!base || !secrets.length) return null;
-  if (!isHttpsOrigin(base)) {
-    warnOnce(
-      'WHAT_CHANGED_ORIGIN is not an https origin such as https://changes.krnl.studio, so sign-in to what changed? is off.',
-    );
+  const found = handOff();
+  if (!found.ok) {
+    if (found.problem === 'origin')
+      warnOnce(
+        'WHAT_CHANGED_ORIGIN is not an https origin such as https://changes.krnl.studio, so sign-in to what changed? is off.',
+      );
+    if (found.problem === 'secret')
+      warnOnce('A secret in WHAT_CHANGED_SECRET is shorter than 32 bytes, so sign-in to what changed? is off.');
     return null;
   }
-  if (secrets.some((s) => Buffer.byteLength(s) < 32)) {
-    warnOnce('A secret in WHAT_CHANGED_SECRET is shorter than 32 bytes, so sign-in to what changed? is off.');
-    return null;
-  }
-  return { redirectUri: `${base}/api/auth/krnl/callback`, secrets };
+  return { redirectUri: `${found.origin}/api/auth/krnl/callback`, secrets: found.secrets };
 }
 
 /* ---- responses ---- */
