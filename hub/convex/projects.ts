@@ -1,8 +1,8 @@
 import { v } from 'convex/values';
 import { mutation } from './_generated/server';
 import { fail, isAdmin, requireMember, permsFor } from './lib/access';
-import { pickColor, projectKey } from './lib/colors';
-import { assertKeyFree, freeKey, KEY_MAX, workspaceProjects } from './lib/projectKeys';
+import { pickColor } from './lib/colors';
+import { assertKeyFree, insertProject, KEY_MAX, workspaceProjects } from './lib/projectKeys';
 
 export const create = mutation({
   args: { workspaceId: v.id('workspaces'), name: v.string(), color: v.optional(v.string()) },
@@ -12,22 +12,7 @@ export const create = mutation({
     if (me.role === 'guest') fail('forbidden', 'Guests cannot create projects');
     const clean = name.trim().slice(0, 80);
     if (!clean) fail('bad_request', 'Give the project a name');
-    const last = await ctx.db
-      .query('projects')
-      .withIndex('by_workspaceId_and_order', (q) => q.eq('workspaceId', workspaceId))
-      .order('desc')
-      .first();
-    const projectId = await ctx.db.insert('projects', {
-      workspaceId,
-      name: clean,
-      key: freeKey(await workspaceProjects(ctx, workspaceId), projectKey(clean)),
-      color: color ?? pickColor(clean),
-      status: 'active',
-      nextIssueNumber: 1,
-      order: (last?.order ?? 0) + 1,
-    });
-    await ctx.db.insert('channels', { workspaceId, projectId, name: 'general', topic: `Talk about ${clean}` });
-    return projectId;
+    return (await insertProject(ctx, { workspaceId, name: clean, color: color ?? pickColor(clean) }))._id;
   },
 });
 
