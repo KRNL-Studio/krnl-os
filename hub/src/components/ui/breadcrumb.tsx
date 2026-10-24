@@ -13,7 +13,8 @@ export type Crumb = {
  * `Project › Section › Item`: the one breadcrumb for every sub-page, at every width.
  * The last crumb is the page's heading (an h1), so a title is never shown twice.
  * On a phone only the parent and the heading remain, with the parent as a back arrow.
- * `headless` for pages whose heading is in the body: every crumb is a link, and no h1 is made.
+ * `headless` for pages whose heading is in the body: no h1 is made. Every crumb is a link, except a last one
+ * with no `to`, which is the current page (the issue key) and is plain text.
  */
 export function Breadcrumb({ items, className, headless }: { items: Crumb[]; className?: string; headless?: boolean }) {
   const last = items.length - 1;
@@ -55,6 +56,13 @@ export function Breadcrumb({ items, className, headless }: { items: Crumb[]; cla
                     {c.label}
                   </span>
                 </Link>
+              ) : i === last && headless ? (
+                <span
+                  aria-current="page"
+                  className="truncate text-sm font-semibold tracking-tight text-foreground max-sm:text-md"
+                >
+                  {c.label}
+                </span>
               ) : (
                 <span className="truncate text-muted-foreground">{c.label}</span>
               )}

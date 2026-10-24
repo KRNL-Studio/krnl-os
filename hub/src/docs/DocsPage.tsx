@@ -708,6 +708,7 @@ function DocList({
         {canFile && (
           <FolderPicker
             compact
+            row={doc.title}
             projectId={projectId ?? ''}
             value={doc.folderId}
             onChange={(to) => void fileItem('doc', doc._id, to)}

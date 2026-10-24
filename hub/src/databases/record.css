@@ -34,7 +34,7 @@
   overflow-wrap: anywhere;
 }
 .record-title::placeholder {
-  color: var(--ink-400, #aaa5b5);
+  color: var(--muted-foreground);
 }
 .record-peek .record-title {
   font-size: 26px;

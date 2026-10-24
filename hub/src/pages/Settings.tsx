@@ -25,6 +25,8 @@ import { ExportCard } from '@/export/ExportCard';
 import { errorText } from '@/lib/errors';
 import { useTheme } from '@/lib/theme';
 import { cn } from '@/lib/utils';
+import { rowAction } from '@/lib/labels';
+import { reveal } from '@/lib/reveal';
 
 const TABS = [
   { key: 'general', label: 'General' },
@@ -43,13 +45,10 @@ export function Settings() {
     const link = activeTab.current;
     const nav = link?.parentElement;
     if (!link || !nav) return;
-    const reveal = () => {
-      if (nav.scrollWidth > nav.clientWidth) {
-        link.scrollIntoView({ behavior: 'instant', block: 'nearest', inline: 'nearest' });
-      }
-    };
-    reveal();
-    const observer = new ResizeObserver(reveal);
+    // 16px is the bar's scroll-px-4.
+    const show = () => reveal(link, 16);
+    show();
+    const observer = new ResizeObserver(show);
     observer.observe(nav);
     observer.observe(link);
     return () => observer.disconnect();
@@ -432,7 +431,7 @@ function Codes() {
                 </span>
               </span>
               {!dead && (
-                <Button variant="ghost" size="sm" onClick={() => void revoke({ codeId: c._id }).then(() => toast.success('Code revoked'), (e) => toast.error(errorText(e)))}>
+                <Button variant="ghost" size="sm" aria-label={rowAction('Revoke', `code ${c.display}`)} onClick={() => void revoke({ codeId: c._id }).then(() => toast.success('Code revoked'), (e) => toast.error(errorText(e)))}>
                   Revoke
                 </Button>
               )}
@@ -495,7 +494,7 @@ function AgentKeys() {
                 </span>
               </span>
               {!k.revoked && (
-                <Button variant="ghost" size="sm" onClick={() => void revoke({ keyId: k._id }).then(() => toast.success('Key revoked'), (e) => toast.error(errorText(e)))}>
+                <Button variant="ghost" size="sm" aria-label={rowAction('Revoke', k.label)} onClick={() => void revoke({ keyId: k._id }).then(() => toast.success('Key revoked'), (e) => toast.error(errorText(e)))}>
                   Revoke
                 </Button>
               )}

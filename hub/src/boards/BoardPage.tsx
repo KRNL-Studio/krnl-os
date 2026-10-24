@@ -426,7 +426,7 @@ function BoardPage() {
                 void update({ boardId: id, name }).catch((err) => toast.error(errorText(err)))
               }
               onKeyDown={(e) => e.key === 'Enter' && !composing(e) && e.currentTarget.blur()}
-              className="w-full min-w-0 rounded bg-transparent font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring/40"
+              className="w-full min-w-0 rounded bg-transparent font-medium outline-none focus-visible:ring-2 focus-visible:ring-ring"
             />
               ),
             },

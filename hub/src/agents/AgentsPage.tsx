@@ -26,6 +26,7 @@ import { ConnectDevice } from './ConnectDevice';
 import { NewAgent } from './NewAgent';
 import { DeviceRunLimits } from './DeviceRunLimits';
 import { useQuotaClock, useRunAvailability } from './useRunAvailability';
+import { rowAction } from '@/lib/labels';
 
 const McpConnections = lazy(() => import('./ConnectMcp').then((m) => ({ default: m.McpConnections })));
 
@@ -421,6 +422,8 @@ function RunRow({ r, open, canUse }: { r: Run; open: boolean; canUse: boolean })
   const live = run.status === 'queued' || run.status === 'running';
   const ask = run.prompt.split('\n\n').slice(1).join('\n\n').trim() || run.prompt;
   const stop = () => void cancel({ runId: run._id }).catch((e) => toast.error(errorText(e)));
+  // A run has no title of its own: the agent and what it was asked say which row a button is for.
+  const runName = `${r.agent.name}, ${ask}`;
   return (
     <li
       className={cn(
@@ -491,13 +494,14 @@ function RunRow({ r, open, canUse }: { r: Run; open: boolean; canUse: boolean })
                 className="mt-1 text-xs font-medium text-primary hover:underline"
                 onClick={() => setExpanded((e) => !e)}
                 aria-expanded={expanded}
+                aria-label={rowAction(expanded ? 'Hide output' : 'Show output', runName)}
               >
                 {expanded ? 'Hide output' : 'Show output'}
               </button>
             )}
           </div>
           {canUse && live && (
-            <Button variant="ghost" size="sm" onClick={stop}>
+            <Button variant="ghost" size="sm" onClick={stop} aria-label={rowAction('Stop', runName)}>
               <Square /> Stop
             </Button>
           )}

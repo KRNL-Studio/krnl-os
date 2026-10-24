@@ -70,6 +70,8 @@ import { prefetchFor, prefetchRoute } from '@/lib/prefetch';
 import { SidebarFolders } from '@/folders/SidebarFolders';
 import { PageHeader } from './PageHeader';
 import { PanelBoundary } from './PanelBoundary';
+import { SkipLink } from './SkipLink';
+import { MAIN_ID } from './skipTarget';
 import { projectPages } from './projectPages';
 import { useDropInto } from '@/folders/model';
 import { cn } from '@/lib/utils';
@@ -126,12 +128,14 @@ function ShellFrame({ data }: { data: WorkspaceData }) {
   return (
     <ShellActions.Provider value={actions}>
       <PresenceProvider>
+        <SkipLink />
         <TooltipProvider>
           <SidebarProvider>
             <PanelBoundary label="sidebar">
               <AppSidebar data={data} />
             </PanelBoundary>
-            <SidebarInset className="min-w-0">
+            {/* The skip link's target. It takes focus from the link only, so it draws no ring of its own. */}
+            <SidebarInset id={MAIN_ID} tabIndex={-1} className="min-w-0 outline-none">
               <PanelBoundary label="page" header={<PageHeader title="Page unavailable" />}>
                 <Suspense fallback={<PageLoading />}>
                   <Outlet />

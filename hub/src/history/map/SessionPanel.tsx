@@ -64,7 +64,7 @@ export function SessionPanel({ id, base, onClose, onOpen }: { id: string; base: 
                 <ul className="space-y-1">
                   {data.items.map((i, k) => (
                     <li key={k}>
-                      <button type="button" onClick={() => onOpen(`${base}/${id}?seq=${i.seq}`)} className="group flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left text-base transition-colors hover:bg-muted/70 focus-visible:ring-3 focus-visible:ring-ring/50 focus-visible:outline-none">
+                      <button type="button" onClick={() => onOpen(`${base}/${id}?seq=${i.seq}`)} className="group flex w-full items-start gap-2 rounded-lg px-2 py-1.5 text-left text-base transition-colors hover:bg-muted/70 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none">
                         <span aria-hidden className={cn('mt-1.5 size-2.5 shrink-0', i.type === 'decision' ? 'rotate-45 bg-room-boards' : 'rounded-full border-2 border-room-inbox')} />
                         <span className="min-w-0 flex-1">
                           <span className="block text-2xs text-muted-foreground">{i.type === 'decision' ? 'Decision' : 'Open'}{i.state ? ` · ${i.state}` : ''}</span>

@@ -183,7 +183,7 @@ function LogTab({ wc, projectId, base }: { wc: WhatChanged; projectId: Id<'proje
       {canEdit && <DoneIssues wc={wc} projectId={projectId} />}
 
       {canEdit && (
-        <form onSubmit={(e) => void record(e)} className="flex items-center gap-2 rounded-xl border border-border bg-card p-1.5 shadow-raised focus-within:ring-3 focus-within:ring-ring/40">
+        <form onSubmit={(e) => void record(e)} className="flex items-center gap-2 rounded-xl border border-border bg-card p-1.5 shadow-raised focus-within:ring-2 focus-within:ring-ring">
           <Input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="What changed?" aria-label="What changed?" maxLength={200} className="h-9 border-0 bg-transparent shadow-none focus-visible:ring-0" />
           <NativeSelect aria-label="Type of change" className="w-32 shrink-0" value={kind} onChange={(v) => setKind(v as Kind)} options={KINDS.map((k) => ({ value: k, label: KIND_LABEL[k] }))} />
           <Button type="submit" size="sm" disabled={busy || !title.trim()}>Record</Button>
