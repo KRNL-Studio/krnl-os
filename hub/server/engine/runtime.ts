@@ -989,6 +989,13 @@ const isConflict = (err: unknown) => {
   return !!code && SERIALIZATION.has(code);
 };
 
+/* Every write the engine makes begins its transaction `read write`, never with the connection's
+   default. A pooled connection can carry a session-level `default_transaction_read_only = on` that
+   another client left behind, and only an explicit `read write` overrides it: the incident behind
+   KOB-50 was a leaked setting that failed every write for 100 seconds. Queries begin `read only`. */
+const WRITE = 'read write';
+const SERIALIZABLE_WRITE = 'isolation level serializable read write';
+
 /** Run a query: inside `parent`'s transaction when nested, else in its own snapshot. */
 export async function runQuery(root: Root, path: FunctionPath, args: Record<string, any>, parent?: Exec): Promise<any> {
   const r = await resolve(path, 'query');
@@ -1031,9 +1038,11 @@ export async function runMutation(root: Root, path: FunctionPath, args: Record<s
 
 /** Deletes receipts older than RECEIPT_TTL_MS, a bounded batch per run of the scheduled jobs. */
 export async function cleanupWriteReceipts(sql: Sql<Record<string, never>>, schema: string, batch = 5000): Promise<number> {
-  const rows = await sql.unsafe(
-    `delete from ${schema}.write_receipts where (owner, op_id) in (select owner, op_id from ${schema}.write_receipts where created_at < now() - make_interval(secs => $1) order by created_at limit $2) returning 1`,
-    [RECEIPT_TTL_MS / 1000, batch],
+  const rows = await sql.begin(WRITE, (tx) =>
+    tx.unsafe(
+      `delete from ${schema}.write_receipts where (owner, op_id) in (select owner, op_id from ${schema}.write_receipts where created_at < now() - make_interval(secs => $1) order by created_at limit $2) returning 1`,
+      [RECEIPT_TTL_MS / 1000, batch],
+    ),
   );
   return rows.length;
 }
@@ -1073,7 +1082,7 @@ async function mutate(root: Root, component: string, handler: (ctx: any, args: a
     root.conflict = null;
     const gate: Gate = { open: true, parent: null };
     try {
-      const value = await cfg().sql.begin('isolation level serializable', async (tx) => {
+      const value = await cfg().sql.begin(SERIALIZABLE_WRITE, async (tx) => {
         if (receipt) {
           const [prior] = (await tx.unsafe(`select path, result, writes from ${RECEIPTS()} where owner = $1 and op_id = $2`, [receipt.owner, receipt.opId])) as unknown as {
             path: string;
@@ -1176,7 +1185,7 @@ async function schedule(e: Exec, a: any): Promise<string> {
     await write(dbOf(e));
     e.jobs.push(id);
   } else {
-    await cfg().sql.begin((tx) => write(tx as Tx));
+    await cfg().sql.begin(WRITE, (tx) => write(tx as Tx));
     e.root.background.push(runJob(id));
   }
   return id;
@@ -1194,9 +1203,11 @@ const FINISHED = `doc->'state'->>'kind' in ('success', 'failed', 'canceled')`;
 
 async function setJob(id: string, state: Record<string, unknown>) {
   const done = ['success', 'failed', 'canceled'].includes(String(state.kind));
-  await cfg().sql.unsafe(
-    `update ${D()} set doc = jsonb_set(doc, '{state}', $2::text::jsonb)${done ? ` || jsonb_build_object('completedTime', $3::float8)` : ''} where id = $1`,
-    done ? [id, JSON.stringify(state), Date.now()] : [id, JSON.stringify(state)],
+  await cfg().sql.begin(WRITE, (tx) =>
+    tx.unsafe(
+      `update ${D()} set doc = jsonb_set(doc, '{state}', $2::text::jsonb)${done ? ` || jsonb_build_object('completedTime', $3::float8)` : ''} where id = $1`,
+      done ? [id, JSON.stringify(state), Date.now()] : [id, JSON.stringify(state)],
+    ),
   );
 }
 
@@ -1213,13 +1224,12 @@ export async function runJob(id: string): Promise<void> {
   // The claim is a lease. While the job runs it is renewed; if the instance dies, the sweep finds
   // the lease run out and settles the job (recoverJobs).
   const lease = () => JSON.stringify({ kind: 'inProgress', leaseUntil: Date.now() + JOB_LEASE_MS });
-  const claimed = (await cfg().sql.unsafe(
-    `update ${D()} set doc = jsonb_set(doc, '{state}', $2::text::jsonb) where id = $1 and doc->'state'->>'kind' = 'pending' returning id`,
-    [id, lease()],
+  const claimed = (await cfg().sql.begin(WRITE, (tx) =>
+    tx.unsafe(`update ${D()} set doc = jsonb_set(doc, '{state}', $2::text::jsonb) where id = $1 and doc->'state'->>'kind' = 'pending' returning id`, [id, lease()]),
   )) as unknown as unknown[];
   if (!claimed.length) return;
   const heartbeat = setInterval(() => {
-    cfg().sql.unsafe(`update ${D()} set doc = jsonb_set(doc, '{state}', $2::text::jsonb) where id = $1 and doc->'state'->>'kind' = 'inProgress'`, [id, lease()])
+    cfg().sql.begin(WRITE, (tx) => tx.unsafe(`update ${D()} set doc = jsonb_set(doc, '{state}', $2::text::jsonb) where id = $1 and doc->'state'->>'kind' = 'inProgress'`, [id, lease()]))
       .catch((err) => console.error(`[jobs] heartbeat for ${job.name} failed`, err));
   }, HEARTBEAT_MS);
   heartbeat.unref?.();
@@ -1259,10 +1269,12 @@ export async function recoverJobs(limit = 50): Promise<number> {
     }
     const state = retry ? { kind: 'pending' } : { kind: 'failed', error: 'Interrupted: the job stopped before it finished.' };
     console.warn(`[jobs] ${doc.name} was interrupted (${interrupted}); ${retry ? 'running it again' : 'marked failed'}`);
-    await cfg().sql.unsafe(
-      `update ${D()} set doc = jsonb_set(doc, '{state}', $2::text::jsonb) || jsonb_build_object('interrupted', $3::int${retry ? '' : `, 'completedTime', $4::float8`})
-         where id = $1 and doc->'state'->>'kind' = 'inProgress'`,
-      retry ? [id, JSON.stringify(state), interrupted] : [id, JSON.stringify(state), interrupted, now],
+    await cfg().sql.begin(WRITE, (tx) =>
+      tx.unsafe(
+        `update ${D()} set doc = jsonb_set(doc, '{state}', $2::text::jsonb) || jsonb_build_object('interrupted', $3::int${retry ? '' : `, 'completedTime', $4::float8`})
+           where id = $1 and doc->'state'->>'kind' = 'inProgress'`,
+        retry ? [id, JSON.stringify(state), interrupted] : [id, JSON.stringify(state), interrupted, now],
+      ),
     );
   }
   return rows.length;
@@ -1270,10 +1282,12 @@ export async function recoverJobs(limit = 50): Promise<number> {
 
 /** Delete finished jobs older than the retention, a batch at a time. */
 export async function purgeJobs(limit = 500): Promise<number> {
-  const rows = await cfg().sql.unsafe(
-    `delete from ${D()} where id in (select id from ${D()} where tbl = '_scheduled_functions' and ${FINISHED}
-       and coalesce((doc->>'completedTime')::float8, (doc->>'scheduledTime')::float8) < $1 limit ${limit})`,
-    [Date.now() - JOB_RETENTION_MS],
+  const rows = await cfg().sql.begin(WRITE, (tx) =>
+    tx.unsafe(
+      `delete from ${D()} where id in (select id from ${D()} where tbl = '_scheduled_functions' and ${FINISHED}
+         and coalesce((doc->>'completedTime')::float8, (doc->>'scheduledTime')::float8) < $1 limit ${limit})`,
+      [Date.now() - JOB_RETENTION_MS],
+    ),
   );
   return rows.count;
 }
@@ -1441,7 +1455,7 @@ async function asyncSyscall(op: string, json: string): Promise<string> {
       };
       // The metadata and the bytes' removal commit together, whether or not a transaction is open.
       if (e.tx) await remove(dbOf(e));
-      else await cfg().sql.begin((tx) => remove(tx));
+      else await cfg().sql.begin(WRITE, (tx) => remove(tx as Tx));
       return out({});
     }
     case '1.0/getFunctionMetadata':
