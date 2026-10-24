@@ -87,7 +87,7 @@ or null. The server signs an assertion for the person, calls the what changed? p
 sealed token it returns. **Unlink** revokes that token first.
 
 `features/releases/enable.mjs` drives all of it against a stand-in what changed? that checks the assertion the way the
-real route does (`provision-standin.mjs`, written without sharing code with KRNL OS). The same certificate setup as
+real route does (`hub/tests/helpers/provision-standin.mjs`, written without sharing code with KRNL OS). The same certificate setup as
 **Link errors** is needed, and `environment.mjs` then also gives the instance a synthetic `WHAT_CHANGED_ORIGIN`,
 `WHAT_CHANGED_SECRET` and `WORKOS_API_KEY`, and `hub/verify/workosStandin.ts` answers the one WorkOS read (the dev
 user, with a verified email) inside the server process; any other WorkOS address fails. Nothing real is contacted.

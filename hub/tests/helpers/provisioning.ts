@@ -1,10 +1,10 @@
 // What the Enable releases tests share: the settings of a KRNL OS that can enable releases, a stand-in for
 // WorkOS's user endpoint, and a `fetch` that routes to it and to the what changed? stand-in
-// (.claude/skills/verify/features/releases/provision-standin.mjs, which checks the assertion the way
+// (tests/helpers/provision-standin.mjs, which checks the assertion the way
 // what changed? does, without sharing code with KRNL OS).
 import { randomBytes } from 'node:crypto';
 import { vi } from 'vitest';
-import { createStandin, type Standin } from '../../../.claude/skills/verify/features/releases/provision-standin.mjs';
+import { createStandin, type Standin } from './provision-standin.mjs';
 
 export const OS = 'https://os.krnl.studio';
 export const CHANGES = 'https://changes.krnl.studio';

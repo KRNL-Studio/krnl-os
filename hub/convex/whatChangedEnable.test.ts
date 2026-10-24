@@ -1,6 +1,6 @@
 // KOB-8 step 4: Enable releases. KRNL OS makes the product and the token in what changed? for a project, on the
 // real engine, against a stand-in what changed? that checks the assertion the way lib/server/krnl-provision.ts
-// does (.claude/skills/verify/features/releases/provision-standin.mjs). WorkOS is a stand-in too.
+// does (tests/helpers/provision-standin.mjs). WorkOS is a stand-in too.
 import { ConvexError } from 'convex/values';
 import { decodeJwt, decodeProtectedHeader, jwtVerify } from 'jose';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
