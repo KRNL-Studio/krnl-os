@@ -26,6 +26,17 @@ Preconditions: `doctor` is healthy; routes `boards` and `board`.
   has a board with the new name.
 - **Proof.** `shot('board-renamed')` and the read-back.
 
+## Two pages on one board
+
+`node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/journeys/board-converge.mjs`
+makes a board, opens it in two pages of one browser context (`page.context().newPage()`) and checks
+what the canvas promises when two people edit at once: the same card's text typed in both pages ends
+the same in both and in a page opened afterwards; two "Note" cards made at once do not overlap; the
+"Add component" list has no "HTML widget". The logic is in `hub/public/canvas/rebase.js` (the server's
+order wins; unconfirmed changes go back on top) and `Atlas.receive` in `app.js`. Its unit tests are
+`hub/tests/canvasRebase.test.ts`. Reach the canvas of a page with `p.frames().find((f) => f.url().includes('/canvas/'))`
+and read the model with `frame.evaluate(() => Atlas.component('cardA', 'k1').text)`.
+
 ## Gotchas
 
 - The canvas is an iframe: reach it with `page.frameLocator('iframe')`. Its handles are not

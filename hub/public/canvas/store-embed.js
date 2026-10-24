@@ -39,6 +39,9 @@ const Store = {
   log(text) {
     if (location.hash.includes('debug')) console.debug('[canvas]', text);
   },
+  /** The canvas offers "HTML widget" only where a widget can be made. Here it cannot:
+   *  the files live on the desktop, so a widget added on the web could never show. */
+  widgets: false,
   fileSrc() {
     return null; // local HTML widgets are a desktop feature
   },
