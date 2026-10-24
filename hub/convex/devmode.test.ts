@@ -406,6 +406,22 @@ test('a pin title is at most 120 characters, cut between words', () => {
   expect(pinTitle('', `x${'\u{1F600}'.repeat(100)}`)).toBe(`x${'\u{1F600}'.repeat(59)}`);
 });
 
+test('a long note or title costs time in line with its length', () => {
+  // The server reads the whole note a member sends, so a run built to make a pattern backtrack must not stall it.
+  const size = 200_000;
+  const cases: [string, string | undefined, string][] = [
+    ['full stops in the note', undefined, '.'.repeat(size) + 'x'],
+    ['full stops in the title', '.'.repeat(size) + 'x', 'note'],
+    ['commas and spaces', ', '.repeat(size / 2) + 'x', 'note'],
+    ['short sentences', undefined, 'a. '.repeat(size / 3)],
+  ];
+  for (const [name, title, note] of cases) {
+    const started = performance.now();
+    pinTitle(title, note);
+    expect(performance.now() - started, name).toBeLessThan(500);
+  }
+});
+
 test('a pin gets the title written for it, or the first sentence of its note, and the whole note is kept', async () => {
   const { owner, priya, siteId, call } = await world();
   const token = await priya.mutation(api.devmode.connect, { siteId, origin: APP });

@@ -106,14 +106,22 @@ export function elementLabel(t: PinTarget) {
 }
 
 const oneLine = (s: string) => s.replace(/\s+/g, ' ').trim();
-/** Trailing full stops, commas and the like are not part of a title; kept only when nothing else is left. */
-const tidy = (s: string) => s.replace(/[\s.,;:]+$/, '') || s;
+/** Trailing full stops, commas and the like are not part of a title; kept only when nothing else is left.
+ *  Walked from the end: a pattern ending in `+$` reads a long run of them again from every point in it. */
+function tidy(s: string) {
+  let end = s.length;
+  while (end > 0 && /[\s.,;:]/.test(s[end - 1])) end--;
+  return end ? s.slice(0, end) : s;
+}
 /** Up to the first full stop, question or exclamation mark that ends a sentence: followed by a space and
  *  a capital or a number, or by the end. "1.5", "v2.0" and "e.g. the" do not end one. */
 const SENTENCE = /^(.*?[.!?]+["')\]]*)(?=\s+[\p{Lu}\p{N}"'([]|\s*$)/u;
 
 function firstSentence(note: string) {
-  const line = note.trim().split(/\r?\n/, 1)[0] ?? '';
+  // Only the start of the line can become the title, so only the start is read: SENTENCE takes time in the
+  // square of a long run of full stops, and the server reads whatever note a member sends. Twice TITLE_MAX
+  // keeps every title the same, since one longer than that is cut to TITLE_MAX anyway.
+  const line = oneLine(note.trim().split(/\r?\n/, 1)[0] ?? '').slice(0, 2 * TITLE_MAX + 2);
   return SENTENCE.exec(line)?.[1] ?? line;
 }
 
