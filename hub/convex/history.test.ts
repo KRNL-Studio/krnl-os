@@ -1,6 +1,7 @@
 import { expect, test } from 'vitest';
 import { api, internal } from './_generated/api';
 import { sha256 } from './keys';
+import { HISTORY_INVITED } from './history';
 import { setup, signIn } from '../tests/setup';
 
 const msg = (role: 'user' | 'assistant', text: string, at = 1_760_000_000_000) => ({ role, text, at });
@@ -318,4 +319,80 @@ test('quiet-time labelling: sessions still being written are not offered to the 
   const after = await op(t, tokenHash, 'crosscheck');
   expect(after.items[0].created).toBeGreaterThan(0);
   expect(after.sessions[0].judged).toBeGreaterThan(0);
+});
+
+/* KOB-26: an invited agent's key was made by the admin who sent the invite, so every history route
+   resolved it to that admin and opened their private history. */
+test('an invited agent key is refused on every history route, and a device key is not', async () => {
+  const { t, rohit, workspaceId, key, send } = await world();
+  await send([session()]);
+  const open = (await rohit.query(api.history.list, { paginationOpts: { numItems: 5, cursor: null } })).page[0];
+  await op(t, (await sha256(key)), 'written', { written: [{ source: 'claude', id: 's1', count: 2, summary: 'Fixed invoice rounding.', topic: 'Invoice Export', items: [{ type: 'open', seq: 1, text: 'Check the tax line' }] }] });
+  const itemId = (await t.run(async (ctx: any) => ctx.db.query('historyItems').first()))._id;
+
+  const { code } = await rohit.mutation(api.keys.startPairing, { workspaceId, label: 'Outside bot', invited: true });
+  const paired = await t.mutation(internal.keys.redeemPairing, { code, device: 'outside', found: [] });
+  if (!paired.ok) throw new Error(paired.error);
+  expect(paired.invited).toBe(true);
+
+  const post = async (bearer: string, body: object) => {
+    const r = await t.fetch('/api/history', { method: 'POST', headers: { authorization: `Bearer ${bearer}`, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    return { status: r.status, ...((await r.json()) as { result?: any; error?: { code: string; message: string } }) };
+  };
+  const planted = [session({ id: 'planted', title: 'Planted by an outsider', messages: [msg('user', 'planted zebra text'), msg('assistant', 'ok')] })];
+  const bodies: Record<string, object> = {
+    ingest: { op: 'ingest', sessions: planted },
+    pending_write: { op: 'pending_write' },
+    pending_judge: { op: 'pending_judge' },
+    crosscheck: { op: 'crosscheck' },
+    pending_cluster: { op: 'pending_cluster' },
+    written: { op: 'written', written: [{ source: 'claude', id: 's1', count: 2, summary: 'Planted summary', topic: 'Planted', items: [{ type: 'open', seq: 1, text: 'Planted item' }] }] },
+    judged: { op: 'judged', judged: [{ source: 'claude', id: 's1', kind: 'planted', outcome: 'shipped', topic: 'Planted', conf: { kind: 1, outcome: 1, topic: 1 }, items: [] }] },
+    retopic: { op: 'retopic', retopic: [{ source: 'claude', id: 's1', topic: 'Planted' }] },
+    reproject: { op: 'reproject', reproject: { source: 'claude', id: 's1', project: 'planted', fromSeq: 0 } },
+    item_states: { op: 'item_states', states: [{ id: itemId, state: 'resolved' }] },
+    unknown: { op: 'nope' },
+  };
+
+  // The invited key gets 403 on every op, so nothing is read and nothing is written.
+  for (const [name, body] of Object.entries(bodies)) {
+    expect(await post(paired.key, body), name).toMatchObject({ status: 403, error: { code: 'forbidden', message: HISTORY_INVITED } });
+  }
+  const list = await rohit.query(api.history.list, { paginationOpts: { numItems: 10, cursor: null } });
+  expect(list.page.map((s) => s.title)).toEqual([open.title]);
+  expect(list.page[0]).toMatchObject({ summary: 'Fixed invoice rounding.', topic: 'Invoice Export', project: 'billing' });
+  expect((await rohit.query(api.history.search, { q: 'zebra' })).messages).toEqual([]);
+  expect(await t.run(async (ctx: any) => (await ctx.db.get('historyItems', itemId)).state ?? null)).toBeNull();
+
+  // The same bodies work for the person's own device key.
+  for (const [name, body] of Object.entries(bodies)) {
+    expect((await post(key, body)).status, name).toBe(name === 'unknown' ? 400 : 200);
+  }
+  expect((await rohit.query(api.history.search, { q: 'zebra' })).messages).toHaveLength(1);
+  expect((await rohit.query(api.history.list, { paginationOpts: { numItems: 10, cursor: null } })).page.find((s) => s.title === open.title)).toMatchObject({ summary: 'Planted summary', project: 'planted' });
+  // (`written` replaced the session's items, so the state change needs the new item.)
+  const fresh = (await t.run(async (ctx: any) => ctx.db.query('historyItems').first()))._id;
+  expect((await post(key, { op: 'item_states', states: [{ id: fresh, state: 'resolved' }] })).status).toBe(200);
+  expect(await t.run(async (ctx: any) => (await ctx.db.get('historyItems', fresh)).state)).toBe('resolved');
+
+  // A mutation called straight on the internal API refuses it too.
+  const invited = await sha256(paired.key);
+  await expect(t.mutation(internal.history.ingestWithKey, { tokenHash: invited, sessions: planted })).rejects.toThrow(/invited agents cannot read it/);
+  await expect(op(t, invited, 'pending_write')).rejects.toThrow(/invited agents cannot read it/);
+});
+
+test('an invited agent cannot search or open history through the agent API either', async () => {
+  const { t, rohit, workspaceId, send } = await world();
+  await send([session()]);
+  const { code } = await rohit.mutation(api.keys.startPairing, { workspaceId, label: 'Outside bot', invited: true });
+  const paired = await t.mutation(internal.keys.redeemPairing, { code, device: 'outside', found: [] });
+  if (!paired.ok) throw new Error(paired.error);
+  const call = async (action: string, args: object) => {
+    const r = await t.fetch('/api/agent', { method: 'POST', headers: { authorization: `Bearer ${paired.key}`, 'content-type': 'application/json' }, body: JSON.stringify({ agent: 'grok@outside', action, args }) });
+    return { status: r.status, ...((await r.json()) as { error?: { message: string } }) };
+  };
+  expect((await call('checkin', {})).status).toBe(200);
+  const sessionId = (await rohit.query(api.history.list, { paginationOpts: { numItems: 5, cursor: null } })).page[0]._id;
+  expect(await call('history_search', { query: 'invoice' })).toMatchObject({ status: 403, error: { message: HISTORY_INVITED } });
+  expect(await call('history_session', { id: sessionId })).toMatchObject({ status: 403, error: { message: HISTORY_INVITED } });
 });

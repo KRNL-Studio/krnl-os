@@ -2,8 +2,9 @@
  * History: your own Claude Code / Codex transcripts, imported by the local CLI
  * (public/agent/atlas-history.mjs). Everything here is private to one user. The
  * browser reaches it as the signed-in user; the CLI and the agent tools reach it
- * with a device key, which stands for the person who made the key. No workspace
- * role, grant or room code ever opens another person's history.
+ * with a device key, which stands for the person who made the key, through
+ * `historyOwner` and nowhere else. No workspace role, grant, room code or invited
+ * key ever opens another person's history.
  */
 import { v } from 'convex/values';
 import { paginationOptsValidator } from 'convex/server';
@@ -122,8 +123,17 @@ export async function ingest(ctx: MutationCtx, userId: Id<'users'>, sessions: (t
   return out;
 }
 
-/** The person a device key stands for: whoever made it. */
-export async function keyOwner(ctx: QueryCtx, key: Doc<'apiKeys'>): Promise<Id<'users'>> {
+export const HISTORY_RUN = 'History is private to the device owner; runs cannot read it';
+export const HISTORY_INVITED = "History is private to the owner's own devices; invited agents cannot read it";
+
+/** The one way from a device key to a person's history. Everything that reads or writes history for
+ *  a key (the CLI's /api/history, the agent API's history actions) gets the owner here, so the
+ *  refusals live in one place: a run's token never opens it, an invited agent's key is not one of
+ *  the owner's devices, and a device holding a run someone else started stays closed until it ends. */
+export async function historyOwner(ctx: QueryCtx, key: Doc<'apiKeys'>, run?: Doc<'runs'> | null): Promise<Id<'users'>> {
+  if (run) fail('forbidden', HISTORY_RUN);
+  if (key.invited) fail('forbidden', HISTORY_INVITED);
+  if ((await foreignStarters(ctx, key)).length) fail('forbidden', HISTORY_CLOSED);
   const creator = await ctx.db.get('members', key.createdBy);
   if (!creator?.userId || creator.removed) fail('forbidden', 'This key was not made by a person who can own history');
   return creator.userId;
@@ -135,10 +145,10 @@ export const ingestWithKey = internalMutation({
   handler: async (ctx, { tokenHash, sessions }) => {
     const key = await keyFor(ctx, tokenHash);
     if (!key) fail('unauthorized', 'That key is not valid');
-    if ((await foreignStarters(ctx, key)).length) fail('forbidden', HISTORY_CLOSED);
+    const userId = await historyOwner(ctx, key);
     const { ok, retryAfter } = await limiter.limit(ctx, 'historyIngest', { key: tokenHash });
     if (!ok) fail('rate_limited', `Too many history uploads; try again in ${Math.ceil((retryAfter ?? 1000) / 1000)}s`);
-    return ingest(ctx, await keyOwner(ctx, key), sessions);
+    return ingest(ctx, userId, sessions);
   },
 });
 
@@ -311,8 +321,7 @@ export const labelOp = internalMutation({
   handler: async (ctx, a) => {
     const key = await keyFor(ctx, a.tokenHash);
     if (!key) fail('unauthorized', 'That key is not valid');
-    if ((await foreignStarters(ctx, key)).length) fail('forbidden', HISTORY_CLOSED);
-    const userId = await keyOwner(ctx, key);
+    const userId = await historyOwner(ctx, key);
     const limit = Math.min(a.limit ?? 20, 40);
     if (a.op === 'pending_write') return await pendingWrite(ctx, userId, limit, a.idleMs);
     if (a.op === 'pending_judge') return await pendingJudge(ctx, userId, limit);
