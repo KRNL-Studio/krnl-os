@@ -21,6 +21,7 @@ import { PermsEditor } from '@/shell/PermsEditor';
 import { ConfirmDialog } from '@/databases/Confirm';
 import { FEATURE_LABELS, LEVEL_LABELS, PRESETS, presetOf, type Perms } from '@/shell/access';
 import { isAdmin, useWorkspace } from '@/shell/workspace';
+import { ExportCard } from '@/export/ExportCard';
 import { errorText } from '@/lib/errors';
 import { useTheme } from '@/lib/theme';
 import { cn } from '@/lib/utils';
@@ -30,6 +31,7 @@ const TABS = [
   { key: 'members', label: 'Members & access' },
   { key: 'codes', label: 'Room codes', admin: true },
   { key: 'agents', label: 'Devices', admin: true },
+  { key: 'export', label: 'Export' },
 ];
 
 export function Settings() {
@@ -76,6 +78,7 @@ export function Settings() {
           {tab === 'members' && <Members />}
           {tab === 'codes' && isAdmin(w) && <Codes />}
           {tab === 'agents' && isAdmin(w) && <AgentKeys />}
+          {tab === 'export' && <Exports />}
         </section>
       </div>
     </>
@@ -401,6 +404,31 @@ function Codes() {
       </ul>
       <InviteDialog open={invite} onOpenChange={setInvite} />
     </Section>
+  );
+}
+
+function Exports() {
+  const w = useWorkspace();
+  const userId = w.me.userId;
+  return (
+    <>
+      {isAdmin(w) && (
+        <Section
+          title="Export workspace"
+          desc="A ZIP of this workspace: a JSON file for every table, Markdown for pages, issues and channels, and the attached files. It holds what you can open in the app and no keys or other secrets. Your browser builds the file; nothing is kept on our servers."
+        >
+          <ExportCard target={{ scope: 'workspace', workspaceId: w.workspace._id }} action="Export workspace" />
+        </Section>
+      )}
+      {userId && (
+        <Section
+          title="Export my data"
+          desc="A ZIP of your profile, your places in workspaces, your History, and the messages and comments you wrote where you can still read them."
+        >
+          <ExportCard target={{ scope: 'personal', userId }} action="Export my data" />
+        </Section>
+      )}
+    </>
   );
 }
 

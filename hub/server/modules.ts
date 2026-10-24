@@ -29,6 +29,7 @@ export const appModules: Record<string, Loader> = {
   devmode: () => import('../convex/devmode'),
   docs: () => import('../convex/docs'),
   docsNode: () => import('../convex/docsNode'),
+  exports: () => import('../convex/exports'),
   filesAccess: () => import('../convex/filesAccess'),
   folders: () => import('../convex/folders'),
   github: () => import('../convex/github'),

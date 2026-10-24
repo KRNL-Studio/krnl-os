@@ -4,6 +4,10 @@ import { describe, expect, test } from 'vitest';
 import schema from '../convex/schema';
 import { ROOTS, cascade, edgesOf, engineTables, reachableFrom, type Entry, type Link } from '../convex/lib/purge';
 import { MEDIA_TABLES } from '../convex/lib/media';
+import { exportable, hopsFrom } from '../convex/lib/exportWalk';
+import { readers } from '../convex/lib/exportRows';
+import { HISTORY_EXPORT } from '../convex/history';
+import { NOT_A_SECRET, SECRET_NAME, pathsIn } from './exportSecrets';
 import { allTables } from '../server/engine/registry';
 
 type Validator = { type: string; tableName?: string; value?: unknown };
@@ -246,5 +250,97 @@ describe('what each root takes with it', () => {
 
   test('every root has something beneath it', () => {
     for (const t of rootTables) expect(edgesOf(t as never).length, t).toBeGreaterThan(0);
+  });
+});
+
+const exported = (scope: 'workspace' | 'personal') =>
+  entries.filter(([, e]) => !('skip' in e.export) && e.export.in.includes(scope)).map(([name]) => name);
+
+describe('the cascade map says what an export carries', () => {
+  test('every table is either carried by an export or left out with a reason', () => {
+    for (const [name, e] of entries) {
+      if ('skip' in e.export) expect(e.export.skip.length, `${name}: say why it is left out`).toBeGreaterThan(10);
+      else {
+        expect(e.export.in.length, `${name}: carried by no export`).toBeGreaterThan(0);
+        for (const scope of e.export.in) expect(['workspace', 'personal'], name).toContain(scope);
+      }
+    }
+  });
+
+  test('a field that never leaves is a real field of the table', () => {
+    for (const [name, e] of entries) {
+      if ('skip' in e.export) continue;
+      for (const field of e.export.never) expect(fieldsOf(name)[field], `${name}.${field}`).toBeDefined();
+    }
+  });
+
+  test('a field named like a secret is removed, or its table is left out, or it is on the list of names that are not secrets', () => {
+    const open: string[] = [];
+    for (const [name, e] of entries) {
+      if ('skip' in e.export) continue;
+      for (const { path, top } of pathsIn(tables[name].validator.json)) {
+        const last = path.split('.').pop()!;
+        if (SECRET_NAME.test(last) && !e.export.never.includes(top) && !NOT_A_SECRET[`${name}.${path}`])
+          open.push(`${name}.${path}`);
+      }
+    }
+    expect(open).toEqual([]);
+    // And the list names nothing that is not there.
+    for (const key of Object.keys(NOT_A_SECRET)) {
+      const [table, ...path] = key.split('.');
+      expect(
+        pathsIn(tables[table].validator.json).some((p) => p.path === path.join('.')),
+        key,
+      ).toBe(true);
+    }
+  });
+
+  test('every table a workspace export carries can be walked to from the workspace, without going through one that is left out', () => {
+    const lost = exported('workspace').filter(
+      (t) => t !== 'workspaces' && !hopsFrom('workspaces', t as never, exportable),
+    );
+    expect(lost).toEqual([]);
+  });
+
+  test("a person's own export carries their profile, memberships, History and what they wrote, and nothing more", () => {
+    expect(exported('personal').sort()).toEqual(
+      [
+        'users',
+        'workspaces',
+        'members',
+        'messages',
+        'issueActivity',
+        'databaseComments',
+        'historySessions',
+        'historyMessages',
+        'historyItems',
+      ].sort(),
+    );
+    expect([...HISTORY_EXPORT].sort()).toEqual(['historyItems', 'historyMessages', 'historySessions']);
+    for (const t of HISTORY_EXPORT) expect(hopsFrom('users', t, exportable), t).not.toBeNull();
+  });
+
+  test('what a person wrote is picked out by a check that says which rows are theirs', () => {
+    const wrote = ['messages', 'issueActivity', 'databaseComments'];
+    for (const t of wrote) {
+      expect((readers as Record<string, { mine?: unknown }>)[t]?.mine, t).toBeTypeOf('function');
+      expect(hopsFrom('workspaces', t as never, exportable), t).not.toBeNull();
+    }
+    // Only those: a reader that picks out "mine" on any other table would put rows in a personal export by accident.
+    const picking = Object.entries(readers)
+      .filter(([, r]) => r.mine)
+      .map(([t]) => t)
+      .sort();
+    expect(picking).toEqual([...wrote].sort());
+  });
+
+  test('a reader is for a table an export carries, and only a carried table makes files', () => {
+    for (const [t, r] of Object.entries(readers)) {
+      expect(exportable(t as never), `${t} has a reader but is left out of exports`).toBe(true);
+      if (r.file) expect(MEDIA_TABLES, t).toContain(t);
+    }
+    // Every media table makes its file, so attachments are not forgotten when a table is added.
+    for (const t of MEDIA_TABLES)
+      expect((readers as Record<string, { file?: unknown }>)[t]?.file, t).toBeTypeOf('function');
   });
 });

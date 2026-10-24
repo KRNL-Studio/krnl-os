@@ -16,6 +16,9 @@ import { internal } from './_generated/api';
 import { limiter } from './agentLimits';
 import { keyFor } from './keys';
 import { removeSecrets } from '../public/agent/atlas-redact.mjs';
+import { cascade } from './lib/purge';
+import { decodeCursor, encodeCursor, exportable, hopsFrom, pageOf, walk, type Db } from './lib/exportWalk';
+import { without } from './lib/exportRows';
 
 const TEXT_MAX = 1024 * 1024;
 const BATCH_MAX = 600;
@@ -743,3 +746,30 @@ export const clearBatch = internalMutation({
     return null;
   },
 });
+
+// ------------------------------------------------------------ export my data
+
+/** The History tables a person's own export carries (convex/exports.ts). tests/purge-map.test.ts keeps this
+ *  list equal to the tables the map says go in a personal export and belong to History. */
+export const HISTORY_EXPORT = ['historySessions', 'historyMessages', 'historyItems'] as const;
+export type HistoryExport = (typeof HISTORY_EXPORT)[number];
+export const isHistoryExport = (table: string): table is HistoryExport => (HISTORY_EXPORT as readonly string[]).includes(table);
+
+/**
+ * One page of the signed-in person's own History, for their export. The walk starts at their user row
+ * and goes down through their sessions, so it can only reach rows that are theirs; each row is checked
+ * against their id as well. No workspace role, grant or key comes into it, as everywhere in this file.
+ */
+export async function exportHistoryPage(ctx: QueryCtx, user: Doc<'users'>, table: HistoryExport, cursor: string | null) {
+  const rule = cascade[table].export;
+  const hops = hopsFrom('users', table, exportable);
+  if (!hops || 'skip' in rule) fail('bad_request', 'That table is not exported');
+  const scope = `personal:${user._id}:${table}`;
+  const never = rule.never;
+  const page = await pageOf(walk(ctx.db as unknown as Db, hops, user, decodeCursor(cursor, scope), async () => true), async (step) => {
+    if (step.row.userId !== user._id) return null;
+    const row = without(step.row, never);
+    return { value: row, chars: JSON.stringify(row).length };
+  });
+  return { rows: page.rows.map((r) => r.value), cursor: page.cursor && encodeCursor(scope, page.cursor) };
+}

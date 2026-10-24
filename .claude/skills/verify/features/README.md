@@ -15,6 +15,7 @@ taken from the running app; when one stops matching, fix the file.
 | Agents and runs | [agents.md](agents.md) | `agents` | Renders (empty state) |
 | Error reports | [errors.md](errors.md) | `inbox` (made to fail) | Boundary shown, reported, row read back, recovers |
 | Dev mode: pencil, pins, issue screenshots | [devmode.md](devmode.md) | project `/devmode` | Connect cross-site, pin, read back; edges; phone and dark |
+| Export: workspace and personal ZIP | [export.md](export.md) | `settings` + `/export` | Workspace and personal ZIP, unzipped and checked; cancel; reload and resume; phone |
 
 `atlas-verify.mjs dogfood [--phone]` runs the checked-in issue, named agent/run, chat and
 disconnected changelog journey on a fresh schema, with API read-backs and cleanup. The script
