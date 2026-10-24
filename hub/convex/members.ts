@@ -21,6 +21,15 @@ async function seesAgentWork(ctx: QueryCtx, me: Doc<'members'>) {
   return me.role !== 'guest' && atLeast((await permsFor(ctx, me)).agents, 'view');
 }
 
+/** What a guest is told of a member: who it is, never how an agent is set up. An agent's standing
+ *  instructions can name other projects, repos and people, and its device key and host say where it
+ *  runs (KOB-65). */
+function shownTo(me: Doc<'members'>, m: Doc<'members'>): Doc<'members'> {
+  if (me.role !== 'guest' || !m.agent) return m;
+  const { runtime, createdBy } = m.agent;
+  return { ...m, agent: { runtime, createdBy } };
+}
+
 /** Everyone in the workspace, people and agents. Grants only for admins. */
 export const list = query({
   args: { workspaceId: v.id('workspaces') },
@@ -47,7 +56,7 @@ export const list = query({
             )
           : [];
         out.push({
-          member: m,
+          member: shownTo(me, m),
           avatarUrl: user?.avatarUrl,
           email: admin ? user?.email : undefined,
           // Without leave to see agents' work, only whether the agent is about: not what it is doing, or where.
