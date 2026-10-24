@@ -7,7 +7,8 @@ assignee) in place, and open it to read or comment.
 
 - `issue-create` makes an issue from the list, with the `C` shortcut or a status group's button.
 - `issue-triage` changes status, priority and assignee from a row.
-- `issue-filter` narrows the list by text and assignee.
+- `issue-filter` narrows the list by text, assignee, status, priority and label, orders it, and keeps
+  views (the address holds the view; saved views are private to each person).
 - `issue-views` switches between List and Board.
 - `issue-open` opens the detail page at `/w/<ws>/p/<project>/issues/<id>`.
 
@@ -32,6 +33,25 @@ Preconditions: `doctor` is healthy; route `issues` from `info`.
   `Status: Todo. Change status` and `Unassigned. Assign someone`.
 - **Filter.** `getByRole('textbox', { name: 'Filter issues' })`; assignee is the combobox
   `Assignee filter` (Everyone, Assigned to me, Assigned to agents, Unassigned).
+- **Status, Priority, Label.** Menu buttons in `.issue-filters` named `Status`, `Priority` and `Label`
+  (plus the chosen value, so match `/^Status/`). Their items are `menuitemcheckbox`: `Not done` (every
+  status but Done and Canceled), then each status, priority or label. Several can be ticked: any of
+  them within one menu, all of them across menus. Escape closes the menu; the address gains
+  `?status=todo&priority=2&label=seo`.
+- **Sort.** The `Sort` menu button (named `Sort: Title, A to Z` once chosen). Items are
+  `menuitemradio`: Board order, Priority, Updated, Created, Due date, Title, then the direction
+  (`A to Z`, `Highest first`, `Soonest first`...). Shown on the list only; the board keeps its order.
+  The address gains `sort=title` and `dir=desc` for the second direction.
+- **Views.** The `Views` button opens a popover (role `dialog`) with `Name for the view`, `Save`
+  (`Replace` when the name exists), and for each saved view `Rename <name>` and `Delete <name>` then
+  `Delete` to confirm. Read back with `rpc('query', 'issueViews:list', { projectId })`. Views are
+  private: another person sees none of them.
+- **Phone.** One `Filter` button (named `Filter, 3 on` when filters are set) opens the dialog
+  `Filter and sort`: checkboxes for status, priority and label, `Pins`, the assignee select, two
+  selects `Sort by` and `Sort order`, the saved views, and `Clear` and `Show N issues` pinned at the
+  bottom. Tap with `.tap()`; a menu or the sheet needs Escape to close.
+- **Journey.** `features/issues/filters.mjs` (with and without `--phone`) drives all of the above and
+  checks each result against the address and `issues:list` / `issueViews:list`.
 - **Views.** Group `View` holds pressed-state buttons `List` and `Board`.
 - **Proof.** `shot('issues-after')` and the `issues:list` read-back.
 - **Copy branch name.** On an issue's page, the header button `Copy branch name` (icon only, same
@@ -45,6 +65,12 @@ Preconditions: `doctor` is healthy; route `issues` from `info`.
 - The create toast is not proof; read the issue back through `issues:list`.
 - Keys come from the project (`LAU-<n>`); the seed uses `LAU-1`, so a first new one is `LAU-2`.
 - Press `C` with focus on the page, not in a textbox.
+- After a filter menu closes the focus is on its button: `J`/`K` still move the cursor, but `Enter`
+  acts on the button. Blur it (or click the page) before pressing `Enter` to open an issue.
+- Filter icons are decorative inside the menus; match items by their words (`/^High$/`), not "High High".
+- The router shows an address change a moment late. Wait for the list to change (poll the titles)
+  before reading it; reading straight after a click sees the old order.
+- Done and Canceled stay folded unless the status filter asks for them; then the group opens.
 
 ## Bounded work queue
 

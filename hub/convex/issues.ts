@@ -11,6 +11,8 @@ import { mentionIds, plain } from './lib/mentions';
 import { notify } from './lib/notify';
 import { onAgentAddressed } from './lib/agentHooks';
 import { takeVisible } from './lib/scan';
+import { addActivity } from './lib/issueActivity';
+import { cleanFilter, matchesFilter } from '../shared/issueView';
 import { openQueueJob } from './lib/workQueueState';
 
 export const STATUSES = ['backlog', 'todo', 'in_progress', 'in_review', 'done', 'canceled'] as const;
@@ -54,14 +56,18 @@ async function readableProject(ctx: QueryCtx, projectId: Id<'projects'>) {
 
 /**
  * Walks an index in order and keeps the rows `keep` accepts, up to `limit`. Rows that are refused
- * (closed, or in a folder this member cannot open) do not count towards the limit, so they cannot
- * push visible rows out. `truncated` says whether more visible rows came after the last one kept.
- * With `countTo`, it reads on past the limit to count the visible rows, up to that many (`capped`).
+ * (closed, in a folder this member cannot open, or not matching the filter) do not count towards
+ * the limit, so they cannot push visible rows out. `truncated` says whether more visible rows came
+ * after the last one kept. With `countTo`, it reads on past the limit to count the visible rows, up
+ * to that many (`capped`). `budget` bounds the rows read, so a filter that few rows pass cannot
+ * walk a whole table; running out of it counts as truncated and capped.
  */
-async function collectVisible<T>(rows: AsyncIterable<T>, limit: number, keep: (row: T) => Promise<boolean>, countTo?: number) {
+async function collectVisible<T>(rows: AsyncIterable<T>, limit: number, keep: (row: T) => Promise<boolean>, countTo?: number, budget = Infinity) {
   const out: T[] = [];
   let total = 0;
+  let read = 0;
   for await (const row of rows) {
+    if (read++ >= budget) return { rows: out, truncated: true, total, capped: !!countTo };
     if (!(await keep(row))) continue;
     total++;
     if (out.length < limit) out.push(row);
@@ -76,14 +82,28 @@ export const CLOSED_PAGE = 200;
 /** Closed issues counted per column; past this the count says "at least". */
 const CLOSED_COUNT_MAX = 5000;
 const OPEN_MAX = 1000;
+/** Rows read per status before a listing stops looking, however few of them pass the filter. */
+const READ_MAX = 5000;
+/** Labels offered to filter by. */
+const LABEL_CHOICES = 100;
 const column = v.object({ shown: v.number(), total: v.number(), capped: v.optional(v.boolean()) });
+const listFilter = v.object({
+  labels: v.optional(v.array(v.string())),
+  priorities: v.optional(v.array(v.number())),
+  statuses: v.optional(v.array(issueStatus)),
+});
 
 /**
  * Every issue in a project that I can see, by status and rank. Done and Canceled can grow without
  * end, so they show the most recently closed first, `closedLimit` of them, with how many there are.
+ *
+ * `filter` narrows what is read: the limits and counts are of the issues that pass it, so "label seo,
+ * done" finds the latest done issues labelled seo, not the seo ones among the latest done. An empty
+ * part lets everything through; within a part any value will do. `labels` lists the labels in use
+ * on the statuses read, with or without the filter, so choosing one does not hide the others.
  */
 export const list = query({
-  args: { projectId: v.id('projects'), closedLimit: v.optional(v.number()) },
+  args: { projectId: v.id('projects'), closedLimit: v.optional(v.number()), filter: v.optional(listFilter) },
   returns: v.union(
     v.null(),
     v.object({
@@ -92,12 +112,15 @@ export const list = query({
       canComment: v.boolean(),
       truncated: v.boolean(),
       columns: v.object({ done: column, canceled: column }),
+      labels: v.array(v.object({ label: v.string(), count: v.number() })),
     }),
   ),
-  handler: async (ctx, { projectId, closedLimit }) => {
+  handler: async (ctx, { projectId, closedLimit, filter: asked }) => {
     const r = await readableProject(ctx, projectId);
     if (!r) return null;
+    const filter = cleanFilter(asked);
     const closedShown = Math.max(1, Math.min(CLOSED_COUNT_MAX, Math.floor(closedLimit ?? CLOSED_PAGE)));
+    const inUse = new Map<string, number>();
     const rows = [];
     let truncated = false;
     const columns = { done: { shown: 0, total: 0 }, canceled: { shown: 0, total: 0 } } as Record<
@@ -106,14 +129,23 @@ export const list = query({
     >;
     const people = new Map<string, Awaited<ReturnType<typeof personOf>>>();
     for (const status of STATUSES) {
+      if (filter.statuses.length && !filter.statuses.includes(status)) continue;
       const closed = status === 'done' || status === 'canceled';
       const index = ctx.db
         .query('issues')
         .withIndex('by_projectId_and_status_and_rank', (q) => q.eq('projectId', projectId).eq('status', status));
       // A card moved into a column goes to its end, so the highest ranks in a closed column are the latest closed.
-      const found = await collectVisible(closed ? index.order('desc') : index, closed ? closedShown : OPEN_MAX, (issue) =>
-        r.ac.open(issue.folderId),
+      const found = await collectVisible(
+        closed ? index.order('desc') : index,
+        closed ? closedShown : OPEN_MAX,
+        async (issue) => {
+          if (!(await r.ac.open(issue.folderId))) return false;
+          // Counted before the filter, so the choices of labels stay the same whichever is chosen.
+          for (const label of new Set(issue.labels.map((l) => l.toLowerCase()))) inUse.set(label, (inUse.get(label) ?? 0) + 1);
+          return matchesFilter(issue, filter);
+        },
         closed ? CLOSED_COUNT_MAX : undefined,
+        READ_MAX,
       );
       if (closed) columns[status] = { shown: found.rows.length, total: found.total, ...(found.capped ? { capped: true } : {}) };
       else truncated ||= found.truncated;
@@ -129,6 +161,10 @@ export const list = query({
       canComment: atLeast(r.perms.issues, 'comment'),
       truncated,
       columns,
+      labels: [...inUse]
+        .map(([label, count]) => ({ label, count }))
+        .sort((a, b) => b.count - a.count || a.label.localeCompare(b.label))
+        .slice(0, LABEL_CHOICES),
     };
   },
 });
@@ -456,7 +492,7 @@ export async function updateIssue(ctx: MutationCtx, me: Doc<'members'>, issueId:
   }
   if (!Object.keys(patch).length) return;
   await ctx.db.patch('issues', issueId, patch);
-  for (const c of changes) await ctx.db.insert('issueActivity', { issueId, authorId: me._id, kind: 'change', body: c });
+  for (const c of changes) await addActivity(ctx, issueId, { authorId: me._id, kind: 'change', body: c });
 
   const updated = (await ctx.db.get('issues', issueId))!;
   const key = `${project.key}-${issue.number}`;
@@ -490,8 +526,7 @@ export async function moveFromGitHub(ctx: MutationCtx, issue: Doc<'issues'>, sta
     rank: await nextRank(ctx, issue.projectId, status),
     completedAt: status === 'done' ? Date.now() : undefined,
   });
-  await ctx.db.insert('issueActivity', {
-    issueId: issue._id,
+  await addActivity(ctx, issue._id, {
     github: { login: cause.login, url: cause.url },
     kind: 'change',
     body: `moved it from ${STATUS_LABEL[issue.status]} to ${STATUS_LABEL[status]}: ${cause.what}`,
@@ -654,7 +689,7 @@ export async function commentOn(ctx: MutationCtx, me: Doc<'members'>, issueId: I
   await assertCanAt(ctx, me, issue, 'issues', 'comment', 'issue');
   const text = body.trim().slice(0, 20000);
   if (!text) fail('bad_request', 'Write something first');
-  await ctx.db.insert('issueActivity', { issueId, authorId: me._id, kind: 'comment', body: text });
+  await addActivity(ctx, issueId, { authorId: me._id, kind: 'comment', body: text });
   const project = (await ctx.db.get('projects', issue.projectId))!;
   const key = `${project.key}-${issue.number}`;
   const names = new Map<string, string>();

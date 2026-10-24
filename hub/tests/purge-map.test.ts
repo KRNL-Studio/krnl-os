@@ -163,6 +163,7 @@ describe('what each root takes with it', () => {
       'githubLinks',
       'githubRepos',
       'grants',
+      'issueViews',
       'issues',
       'pins',
       'roomCodes',

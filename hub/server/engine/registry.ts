@@ -86,6 +86,7 @@ export const APP_NUMBERS: Record<string, number> = {
   siteConnections: 10191,
   pins: 10192,
   issueMedia: 10193,
+  issueViews: 10194,
   clientErrors: 10200,
   deletions: 10210,
   ssoCodes: 10220,

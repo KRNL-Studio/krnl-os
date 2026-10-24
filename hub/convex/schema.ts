@@ -1,6 +1,7 @@
 import { defineSchema, defineTable } from 'convex/server';
 import { v } from 'convex/values';
 import { propertyTypes } from '../shared/databases';
+import { SORT_KEYS } from '../shared/issueView';
 
 export const databaseProperty = v.object({
   id: v.string(),
@@ -41,6 +42,18 @@ export const issueStatus = v.union(
   v.literal('done'),
   v.literal('canceled'),
 );
+
+// The filters and sort of a saved issues view: shared/issueView.ts says what each one means.
+export const issueViewShape = v.object({
+  q: v.string(),
+  who: v.union(v.literal('all'), v.literal('me'), v.literal('agents'), v.literal('none')),
+  folder: v.string(),
+  pins: v.boolean(),
+  labels: v.array(v.string()),
+  priorities: v.array(v.number()),
+  statuses: v.array(issueStatus),
+  sort: v.union(v.null(), v.object({ by: v.union(...SORT_KEYS.map((k) => v.literal(k))), dir: v.union(v.literal('asc'), v.literal('desc')) })),
+});
 
 export const messageKind = v.union(
   v.literal('note'),
@@ -484,6 +497,7 @@ export default defineSchema({
     rank: v.number(), // order within a status column
     completedAt: v.optional(v.number()),
     createdAt: v.optional(v.number()), // imported issues keep their original date
+    updatedAt: v.optional(v.number()), // the last line written on its activity; missing on issues nobody has touched since
   })
     .index('by_workspaceId', ['workspaceId'])
     .index('by_projectId_and_status_and_rank', ['projectId', 'status', 'rank'])
@@ -493,6 +507,15 @@ export default defineSchema({
     .index('by_projectId_and_queueState', ['projectId', 'workQueue.state'])
     .index('by_folderId', ['folderId'])
     .searchIndex('search_title', { searchField: 'title', filterFields: ['workspaceId'] }),
+
+  // A person's saved filters and sort for a project's issues. Private: only its owner reads or changes it.
+  issueViews: defineTable({
+    workspaceId: v.id('workspaces'),
+    projectId: v.id('projects'),
+    memberId: v.id('members'),
+    name: v.string(),
+    view: issueViewShape,
+  }).index('by_projectId_and_memberId', ['projectId', 'memberId']),
 
   // Comments and history on an issue, oldest first.
   // Descriptions an issue had before, newest revision last, so an overwrite can be undone.

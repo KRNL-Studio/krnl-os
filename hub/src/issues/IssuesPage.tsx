@@ -1,8 +1,8 @@
-import { useEffect, useMemo, useRef, useState, type Dispatch, type SetStateAction } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useQuery } from 'convex/react';
 import { useMoveIssue, useUpdateIssue } from './optimistic';
 import { Link, useNavigate, useParams } from 'react-router';
-import { ChevronRight, Columns3, List, MapPin, Plus, Search } from 'lucide-react';
+import { ChevronRight, Columns3, List, Plus, Search } from 'lucide-react';
 import { toast } from 'sonner';
 import type { FunctionReturnType } from 'convex/server';
 import { api } from '../../convex/_generated/api';
@@ -22,11 +22,14 @@ import { useIsMobile } from '@/hooks/use-mobile';
 import { DueLabel, PRIORITIES, PriorityIcon, STATUS, STATUSES, StatusIcon, priorityOf, type Status } from './meta';
 import { AssigneePicker, PriorityPicker, StatusPicker } from './pickers';
 import { NewIssueDialog } from './NewIssue';
-import { FolderChip, FolderFilter } from '@/folders/FolderUI';
+import { FolderChip } from '@/folders/FolderUI';
 import { DRAG_TYPE, dragProps, matchesFolder, useFolders, type FolderTree } from '@/folders/model';
 import { modalOpen, onControl, pageKey } from '@/lib/keys';
 import { WorkQueue } from './WorkQueue';
+import { FilterBar, FilterSheet } from './IssueFilters';
+import { useIssueView } from './useIssueView';
 import { PIN_LABEL } from '../../convex/lib/devmode';
+import { filterCount, matchesFilter, sortRows, type IssueView } from '../../shared/issueView';
 
 type Row = NonNullable<FunctionReturnType<typeof api.issues.list>>['rows'][number];
 type Columns = NonNullable<FunctionReturnType<typeof api.issues.list>>['columns'];
@@ -39,41 +42,65 @@ function savedView(): View {
   try { return (localStorage.getItem(VIEW_KEY) as View) || 'list'; } catch { return 'list'; }
 }
 
+/** The last answer while the next one loads, so changing a filter does not blank the list. */
+function useKept<T>(value: T | undefined, key: string): T | undefined {
+  const [kept, setKept] = useState<{ key: string; value: T } | undefined>();
+  if (value !== undefined && (kept?.value !== value || kept.key !== key)) setKept({ key, value });
+  return value ?? (kept?.key === key ? kept.value : undefined);
+}
+
+const CLOSED_STATUSES: readonly Status[] = ['done', 'canceled'];
+
 /** A project's issues, as a list or a board. Keyboard: c new, / search, j k move, Enter open. */
 export function IssuesPage() {
   const { projectId } = useParams();
   const mobile = useIsMobile();
   const w = useWorkspace();
   const [closedLimit, setClosedLimit] = useState(CLOSED_PAGE);
-  const data = useQuery(api.issues.list, { projectId: projectId as Id<'projects'>, closedLimit });
+  const { filters, text, setText, set, replace, clearFilters } = useIssueView();
   const [view, setView] = useState<View>(savedView);
-  const [q, setQ] = useState('');
-  const [who, setWho] = useState('all');
-  const [folder, setFolder] = useState('all');
-  const [pinsOnly, setPinsOnly] = useState(false);
+  // Label, priority and status narrow what the server reads, so Done and Canceled, which load only
+  // their latest issues, are searched in full. The other filters apply to the issues loaded.
+  const narrowed = filters.labels.length > 0 || filters.priorities.length > 0 || filters.statuses.length > 0;
+  const args = { projectId: projectId as Id<'projects'>, closedLimit };
+  const fresh = useQuery(api.issues.list, narrowed && view !== 'queue' ? { ...args, filter: { labels: filters.labels, priorities: filters.priorities, statuses: filters.statuses } } : args);
+  const data = useKept(fresh, projectId ?? '');
   const tree = useFolders(projectId);
   const [creating, setCreating] = useState<Status | null>(null);
   const [cursor, setCursor] = useState(0);
-  // Folded groups hide their rows, so the keyboard only moves through (and opens) rows on screen.
-  const [collapsed, setCollapsed] = useState<Record<string, boolean>>({ done: true, canceled: true });
+  // Done and Canceled start folded, unless the status filter asks for them. A group the reader folds or opens stays so.
+  const [toggled, setToggled] = useState<Record<string, boolean>>({});
   const search = useRef<HTMLInputElement>(null);
   const navigate = useNavigate();
   const base = `/w/${w.workspace._id}/p/${projectId}/issues`;
+  const change = (patch: Partial<IssueView>) => {
+    setCursor(0);
+    set(patch);
+  };
 
   const rows = useMemo(() => {
-    const needle = q.trim().toLowerCase();
+    const needle = filters.q.toLowerCase();
     return (data?.rows ?? []).filter((r) => {
-      if (who === 'me' && r.issue.assigneeId !== w.me._id) return false;
-      if (who === 'none' && r.issue.assigneeId) return false;
-      if (who === 'agents' && r.assignee?.kind !== 'agent') return false;
-      if (!matchesFolder(tree, folder, r.issue.folderId)) return false;
-      if (pinsOnly && !r.issue.labels.includes(PIN_LABEL)) return false;
+      if (!matchesFilter(r.issue, filters)) return false;
+      if (filters.who === 'me' && r.issue.assigneeId !== w.me._id) return false;
+      if (filters.who === 'none' && r.issue.assigneeId) return false;
+      if (filters.who === 'agents' && r.assignee?.kind !== 'agent') return false;
+      if (!matchesFolder(tree, filters.folder, r.issue.folderId)) return false;
+      if (filters.pins && !r.issue.labels.includes(PIN_LABEL)) return false;
       if (needle && !`${r.key} ${r.issue.title} ${r.issue.labels.join(' ')}`.toLowerCase().includes(needle)) return false;
       return true;
     });
-  }, [data, q, who, folder, pinsOnly, tree, w.me._id]);
+  }, [data, filters, tree, w.me._id]);
 
-  const shown = useMemo(() => rows.filter((r) => !collapsed[r.issue.status]), [rows, collapsed]);
+  // The list is ordered by the sort inside each status. The board keeps its own order, which dragging sets.
+  const listRows = useMemo(() => sortRows(rows, filters.sort), [rows, filters.sort]);
+  const folded = useMemo(
+    () => Object.fromEntries(STATUSES.map((s) => [s, toggled[s] ?? (CLOSED_STATUSES.includes(s) && !filters.statuses.includes(s))])) as Record<Status, boolean>,
+    [toggled, filters.statuses],
+  );
+  // The rows on screen, in the order they are drawn: by status, then as sorted. J and K walk this.
+  const shown = useMemo(() => STATUSES.flatMap((s) => (folded[s] ? [] : listRows.filter((r) => r.issue.status === s))), [listRows, folded]);
+  const at = Math.max(0, Math.min(cursor, shown.length - 1));
 
   useEffect(() => {
     try { localStorage.setItem(VIEW_KEY, view); } catch { /* ignore */ }
@@ -87,16 +114,18 @@ export function IssuesPage() {
       const key = e.key.length === 1 && !e.shiftKey ? e.key.toLowerCase() : e.key;
       if (key === 'c' && data?.canEdit) { e.preventDefault(); setCreating('todo'); }
       else if (e.key === '/' && view !== 'queue') { e.preventDefault(); search.current?.focus(); }
-      else if (view === 'list' && (key === 'j' || (e.key === 'ArrowDown' && !control))) { e.preventDefault(); setCursor((c) => Math.min(shown.length - 1, c + 1)); }
-      else if (view === 'list' && (key === 'k' || (e.key === 'ArrowUp' && !control))) { e.preventDefault(); setCursor((c) => Math.max(0, c - 1)); }
-      else if (view === 'list' && e.key === 'Enter' && !control && shown[cursor]) { e.preventDefault(); navigate(`${base}/${shown[cursor].issue._id}`); }
+      else if (view === 'list' && (key === 'j' || (e.key === 'ArrowDown' && !control))) { e.preventDefault(); setCursor(Math.min(shown.length - 1, at + 1)); }
+      else if (view === 'list' && (key === 'k' || (e.key === 'ArrowUp' && !control))) { e.preventDefault(); setCursor(Math.max(0, at - 1)); }
+      else if (view === 'list' && e.key === 'Enter' && !control && shown[at]) { e.preventDefault(); navigate(`${base}/${shown[at].issue._id}`); }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [data?.canEdit, view, shown, cursor, navigate, base]);
+  }, [data?.canEdit, view, shown, at, navigate, base]);
 
   const open = rows.filter((r) => r.issue.status !== 'done' && r.issue.status !== 'canceled').length;
   const more = () => setClosedLimit((n) => n + CLOSED_PAGE);
+  const filtering = filterCount(filters) > 0;
+  const bar = { projectId: projectId as Id<'projects'>, filters, set: change, replace: (next: IssueView) => { setCursor(0); replace(next); }, clearFilters: () => { setCursor(0); clearFilters(); }, labels: data?.labels ?? [], tree, sortable: view === 'list' };
 
   return (
     <div className="flex h-(--shell-h) flex-col">
@@ -111,30 +140,9 @@ export function IssuesPage() {
         {view !== 'queue' && <>
         <div className="relative">
           <Search className="pointer-events-none absolute top-1/2 left-2 size-4 -translate-y-1/2 text-muted-foreground" aria-hidden />
-          <Input ref={search} value={q} onChange={(e) => setQ(e.target.value)} placeholder={mobile ? 'Filter…' : 'Filter issues…'} aria-label="Filter issues" className="h-8 w-56 pl-8" onKeyDown={(e) => e.key === 'Escape' && (setQ(''), e.currentTarget.blur())} />
+          <Input ref={search} value={text} onChange={(e) => { setCursor(0); setText(e.target.value); }} placeholder={mobile ? 'Filter…' : 'Filter issues…'} aria-label="Filter issues" className="h-8 w-56 pl-8" onKeyDown={(e) => e.key === 'Escape' && (setText(''), e.currentTarget.blur())} />
         </div>
-        <NativeSelect
-          className="issue-assignee-filter"
-          aria-label="Assignee filter"
-          value={who}
-          onChange={setWho}
-          options={[
-            { value: 'all', label: 'Everyone' },
-            { value: 'me', label: mobile ? 'Me' : 'Assigned to me' },
-            { value: 'agents', label: mobile ? 'Agents' : 'Assigned to agents' },
-            { value: 'none', label: 'Unassigned' },
-          ]}
-        />
-        <FolderFilter tree={tree} value={folder} onChange={setFolder} />
-        <Button
-          variant="outline"
-          className="issue-pin-filter aria-pressed:border-primary/40 aria-pressed:bg-primary/10 aria-pressed:text-primary"
-          aria-pressed={pinsOnly}
-          title="Only issues pinned in dev mode"
-          onClick={() => setPinsOnly((on) => !on)}
-        >
-          <MapPin aria-hidden /> <span className="max-md:sr-only">Pins</span>
-        </Button>
+        {mobile ? <FilterSheet {...bar} shown={rows.length} /> : <FilterBar {...bar} />}
         <span className="text-base text-muted-foreground">{open} open</span>
         {data?.truncated && <span className="text-xs text-muted-foreground">Open columns show their first 1,000 issues.</span>}
         </>}
@@ -156,6 +164,10 @@ export function IssuesPage() {
         <Empty title="You cannot see issues here" />
       ) : view === 'queue' ? (
         <WorkQueue projectId={projectId as Id<'projects'>} issues={data.rows} canEdit={data.canEdit} base={base} />
+      ) : !rows.length && filtering ? (
+        <Empty title="No issues match" action={<Button variant="outline" onClick={bar.clearFilters}>Clear filters</Button>}>
+          Nothing in this project fits the filters you have chosen.
+        </Empty>
       ) : !data.rows.length ? (
         <Empty
           title="No issues yet"
@@ -164,16 +176,16 @@ export function IssuesPage() {
           Issues are the work: give each one an owner, a person or an agent.
         </Empty>
       ) : view === 'list' ? (
-        <ListView rows={rows} canEdit={data.canEdit} base={base} cursor={cursor} setCursor={setCursor} collapsed={collapsed} setCollapsed={setCollapsed} onAdd={setCreating} tree={tree} columns={data.columns} onMore={more} />
+        <ListView rows={listRows} canEdit={data.canEdit} base={base} cursor={at} setCursor={setCursor} folded={folded} onToggle={(s) => setToggled((t) => ({ ...t, [s]: !folded[s] }))} onAdd={setCreating} tree={tree} columns={data.columns} onMore={more} sorted={!!filters.sort} busy={fresh === undefined} />
       ) : (
-        <BoardView rows={rows} canEdit={data.canEdit} base={base} onAdd={setCreating} tree={tree} columns={data.columns} onMore={more} />
+        <BoardView rows={rows} canEdit={data.canEdit} base={base} onAdd={setCreating} tree={tree} columns={data.columns} onMore={more} busy={fresh === undefined} />
       )}
 
       <NewIssueDialog
         projectId={projectId as Id<'projects'>}
         open={creating !== null}
         onOpenChange={(o) => !o && setCreating(null)}
-        defaults={{ status: creating ?? 'todo', folderId: folder !== 'all' && folder !== 'none' ? (folder as Id<'folders'>) : undefined }}
+        defaults={{ status: creating ?? 'todo', folderId: filters.folder !== 'all' && filters.folder !== 'none' ? (filters.folder as Id<'folders'>) : undefined }}
       />
     </div>
   );
@@ -191,42 +203,49 @@ function ListView({
   base,
   cursor,
   setCursor,
-  collapsed,
-  setCollapsed,
+  folded,
+  onToggle,
   onAdd,
   tree,
   columns,
   onMore,
+  sorted,
+  busy,
 }: {
-  rows: Row[];
+  rows: readonly Row[];
   columns: Columns;
   onMore: () => void;
   canEdit: boolean;
   base: string;
   cursor: number;
   setCursor: (i: number) => void;
-  collapsed: Record<string, boolean>;
-  setCollapsed: Dispatch<SetStateAction<Record<string, boolean>>>;
+  /** Whether each status's group is folded away. */
+  folded: Record<Status, boolean>;
+  onToggle: (s: Status) => void;
   onAdd: (s: Status) => void;
   tree: FolderTree;
+  /** The rows are in a chosen order, not the board's. */
+  sorted: boolean;
+  /** A newer answer is on its way. */
+  busy: boolean;
 }) {
   const act = useIssueActions();
   const navigate = useNavigate();
   const mobile = useIsMobile();
   let index = -1;
   return (
-    <div className="min-h-0 flex-1 overflow-y-auto" role="region" aria-label="Issues">
+    <div className={cn('min-h-0 flex-1 overflow-y-auto transition-opacity', busy && 'opacity-60')} role="region" aria-label="Issues" aria-busy={busy}>
       {STATUSES.map((s) => {
         const group = rows.filter((r) => r.issue.status === s);
         if (!group.length) return null;
-        const isCollapsed = collapsed[s];
+        const isCollapsed = folded[s];
         return (
           <section key={s} aria-label={STATUS[s].label}>
             {mobile ? (
               <div className="phone-issue-group-header sticky top-0 z-[1] flex items-center gap-2 border-b border-border/60 bg-muted/70 px-3 backdrop-blur-md">
                 <StatusIcon status={s} />
                 <h2 className="text-xs font-medium">{STATUS[s].label} <span className="ml-1 font-normal text-muted-foreground">{countOf(s, group.length, columns)}</span></h2>
-                {(s === 'done' || s === 'canceled') && <Button variant="ghost" size="sm" className="ml-auto" aria-expanded={!isCollapsed} onClick={() => setCollapsed((c) => ({ ...c, [s]: !c[s] }))}>{isCollapsed ? 'Show' : 'Hide'}</Button>}
+                {(s === 'done' || s === 'canceled') && <Button variant="ghost" size="sm" className="ml-auto" aria-expanded={!isCollapsed} onClick={() => onToggle(s)}>{isCollapsed ? 'Show' : 'Hide'}</Button>}
               </div>
             ) : (
               <div className="issue-group-header sticky top-0 z-[1] flex h-9 items-center gap-2 border-b border-border/60 bg-muted/70 px-4 backdrop-blur-md">
@@ -234,7 +253,7 @@ function ListView({
                   type="button"
                   className="flex items-center gap-2 text-sm font-medium"
                   aria-expanded={!isCollapsed}
-                  onClick={() => setCollapsed((c) => ({ ...c, [s]: !c[s] }))}
+                  onClick={() => onToggle(s)}
                 >
                   <ChevronRight className={cn('size-4 transition-transform', !isCollapsed && 'rotate-90')} aria-hidden />
                   <StatusIcon status={s} /> {STATUS[s].label}
@@ -290,7 +309,7 @@ function ListView({
                   </div>
                 );
               })}
-            {!isCollapsed && <ClosedMore status={s} columns={columns} onMore={onMore} className="px-4 py-2" />}
+            {!isCollapsed && <ClosedMore status={s} columns={columns} onMore={onMore} sorted={sorted} className="px-4 py-2" />}
           </section>
         );
       })}
@@ -301,7 +320,7 @@ function ListView({
   );
 }
 
-function BoardView({ rows, canEdit, base, onAdd, tree, columns, onMore }: { rows: Row[]; canEdit: boolean; base: string; onAdd: (s: Status) => void; tree: FolderTree; columns: Columns; onMore: () => void }) {
+function BoardView({ rows, canEdit, base, onAdd, tree, columns, onMore, busy }: { rows: Row[]; canEdit: boolean; base: string; onAdd: (s: Status) => void; tree: FolderTree; columns: Columns; onMore: () => void; busy: boolean }) {
   const move = useMoveIssue();
   const navigate = useNavigate();
   const [dragging, setDragging] = useState<Id<'issues'> | null>(null);
@@ -320,7 +339,7 @@ function BoardView({ rows, canEdit, base, onAdd, tree, columns, onMore }: { rows
   };
 
   return (
-    <div className="issue-board flex min-h-0 min-w-0 flex-1 gap-3 overflow-x-auto p-3">
+    <div className={cn('issue-board flex min-h-0 min-w-0 flex-1 gap-3 overflow-x-auto p-3 transition-opacity', busy && 'opacity-60')} aria-busy={busy}>
       {STATUSES.map((s) => {
         const column = rows.filter((r) => r.issue.status === s);
         return (
@@ -414,19 +433,28 @@ function BoardView({ rows, canEdit, base, onAdd, tree, columns, onMore }: { rows
 
 /**
  * Done and Canceled show their most recently closed issues first. When there are more, it says how
- * many are shown of how many, and loads the next ones on request. Filters apply to the shown ones.
+ * many are shown of how many, and loads the next ones on request. Label, priority and status
+ * filters narrow what is counted; the other filters apply to the ones shown.
  */
-function ClosedMore({ status, columns, onMore, className }: { status: Status; columns: Columns; onMore: () => void; className?: string }) {
+function ClosedMore({ status, columns, onMore, sorted, className }: { status: Status; columns: Columns; onMore: () => void; sorted?: boolean; className?: string }) {
   if (status !== 'done' && status !== 'canceled') return null;
   const c = columns[status];
-  if (c.shown >= c.total && !c.capped) return null;
+  const more = c.shown < c.total;
+  if (!more && !c.capped) return null;
   return (
     <p className={cn('flex flex-wrap items-center gap-x-2 text-xs text-muted-foreground', className)}>
-      Showing the latest {c.shown.toLocaleString()} of {c.total.toLocaleString()}
-      {c.capped ? '+' : ''}
-      <Button variant="link" size="xs" className="h-auto p-0" onClick={onMore}>
-        Show {Math.min(CLOSED_PAGE, c.total - c.shown || CLOSED_PAGE).toLocaleString()} more
-      </Button>
+      {more ? (
+        <>
+          Showing the latest {c.shown.toLocaleString()} of {c.total.toLocaleString()}
+          {c.capped ? '+' : ''}
+          <Button variant="link" size="xs" className="h-auto p-0" onClick={onMore}>
+            Show {Math.min(CLOSED_PAGE, c.total - c.shown || CLOSED_PAGE).toLocaleString()} more
+          </Button>
+        </>
+      ) : (
+        <>Showing the latest {c.shown.toLocaleString()}. Older ones are not searched.</>
+      )}
+      {sorted && <>The sort applies to the ones shown.</>}
     </p>
   );
 }
