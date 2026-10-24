@@ -55,3 +55,24 @@ appears in argv, screenshots or output. Then:
 
 Revoke the local token, stop the proxy and always run `atlas-verify.mjs down` after the journey. Never
 use a live Studio key or a production destination as a development check.
+
+## Link errors
+
+The link panel shows what the server said, not a generic message. `features/releases/link-errors.mjs`
+drives each case against a stand-in service (it answers like the real `/api/integration/krnl`: 401 for a
+token it does not know, 403 for a product mismatch) and screenshots them: origin not approved, token
+rejected, token for a different product, token that reaches more than one product, an address that does
+not answer like what changed?, an unreachable service, then a successful link once it is back.
+
+```bash
+D=$(mktemp -d)   # a cert with SANs IP:127.0.0.1 and DNS:localhost, one certificate per file
+openssl req -x509 -newkey rsa:2048 -nodes -keyout $D/key.pem -out $D/cert.pem -days 2 -subj /CN=localhost \
+  -addext "subjectAltName=IP:127.0.0.1,DNS:localhost"
+export ATLAS_VERIFY_WHAT_CHANGED_ORIGIN=https://127.0.0.1:58442 ATLAS_VERIFY_WHAT_CHANGED_CA=$D/cert.pem \
+  ATLAS_VERIFY_FIXTURE_KEY=$D/key.pem
+node .claude/skills/verify/atlas-verify.mjs up
+node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/features/releases/link-errors.mjs   # add --phone too
+node .claude/skills/verify/atlas-verify.mjs down
+```
+
+The unapproved-origin case uses the next port up, which is never in `WHAT_CHANGED_ORIGINS`.

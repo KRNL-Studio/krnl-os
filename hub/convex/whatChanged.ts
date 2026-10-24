@@ -4,7 +4,17 @@ import { internal } from './_generated/api';
 import type { ActionCtx, QueryCtx } from './_generated/server';
 import type { Id } from './_generated/dataModel';
 import { access, fail, isAdmin, requireMember } from './lib/access';
-import { boundArgs, carriesKrnlSource, delegatedRole, permitted, remote, seal, serviceOrigin, unseal } from './lib/whatChanged';
+import {
+  boundArgs,
+  carriesKrnlSource,
+  delegatedRole,
+  LINK_MESSAGES,
+  permitted,
+  remote,
+  seal,
+  serviceOrigin,
+  unseal,
+} from './lib/whatChanged';
 
 async function rights(ctx: QueryCtx, projectId: Id<'projects'>) {
   const project = await ctx.db.get('projects', projectId);
@@ -70,13 +80,16 @@ export const link = action({
       maxRole: 'viewer',
       actor: { id: r.member._id, name: r.member.name },
     });
-    if (
-      !result.ok ||
-      !Array.isArray(result.data?.products) ||
-      result.data.products.length !== 1 ||
-      result.data.products[0].id !== args.productId
-    )
-      fail('bad_request', 'The credential must grant exactly the linked product');
+    if (!result.ok) {
+      // what changed? answers 401 for a token it does not know or has revoked, and 403 for one made for another product.
+      if (result.error?.code === 'unauthorized') fail('token_rejected', LINK_MESSAGES.tokenRejected);
+      if (result.error?.code === 'forbidden') fail('token_scope', LINK_MESSAGES.tokenOtherProduct);
+      fail('service_error', `what changed? could not link this product: ${result.error?.message ?? 'no reason given'}`);
+    }
+    const products = result.data?.products;
+    if (!Array.isArray(products)) fail('service_unreachable', LINK_MESSAGES.notWhatChanged);
+    if (products.length > 1) fail('token_scope', LINK_MESSAGES.tokenMoreProducts);
+    if (products.length !== 1 || products[0].id !== args.productId) fail('token_scope', LINK_MESSAGES.tokenOtherProduct);
     await ctx.runMutation(internal.whatChanged.save, {
       projectId: args.projectId,
       link: { origin, productId: args.productId, credential: seal(args.token, args.projectId) },

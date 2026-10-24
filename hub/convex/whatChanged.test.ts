@@ -1,3 +1,4 @@
+import { ConvexError } from 'convex/values';
 import { afterEach, expect, test, vi } from 'vitest';
 import { api } from './_generated/api';
 import { setup, signIn } from '../tests/setup';
@@ -186,4 +187,139 @@ test('completed issue capture reads saved private source and rejects unfinished,
     args: { title: 'Typed by hand', sources: [{ type: 'manual', id: 'note:1' }] },
   });
   expect(sent).toHaveLength(3);
+});
+
+/** Run a link that should fail and return what the server said: the code and message the client shows. */
+async function linkFailure(promise: Promise<unknown>) {
+  const error = await promise.then(
+    () => {
+      throw new Error('Expected the link to fail');
+    },
+    (e: unknown) => e,
+  );
+  expect(error).toBeInstanceOf(ConvexError);
+  return (error as ConvexError<{ code: string; message: string }>).data;
+}
+
+test('a failed link says which of the four things is wrong and saves nothing', async () => {
+  process.env.WHAT_CHANGED_ORIGINS = 'https://changes.example.com';
+  process.env.WHAT_CHANGED_ENCRYPTION_KEY = Buffer.alloc(32, 8).toString('base64');
+  const t = setup(),
+    owner = await signIn(t, 'LinkOwner');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Link errors' }),
+    projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'Tool' });
+  const answer = vi.fn<(init: RequestInit) => Promise<Response>>();
+  vi.stubGlobal('fetch', (_url: unknown, init: RequestInit) => answer(init));
+  const attempt = (overrides: Partial<{ origin: string; productId: string }> = {}) =>
+    linkFailure(
+      owner.action(api.whatChanged.link, {
+        projectId,
+        origin: 'https://changes.example.com',
+        productId: 'tool-product',
+        token: 'scoped-secret',
+        ...overrides,
+      }),
+    );
+
+  // 1. The origin is not approved: nothing is sent to it.
+  for (const origin of [
+    'https://elsewhere.example.com',
+    'http://changes.example.com',
+    'https://changes.example.com/api',
+    'https://user:pass@changes.example.com',
+    'changes.example.com',
+  ]) {
+    const said = await attempt({ origin });
+    expect(said.code).toBe('origin_not_approved');
+    expect(said.message).toContain('Use an approved what changed? HTTPS origin');
+  }
+  expect(answer).not.toHaveBeenCalled();
+
+  // 2. what changed? does not know the token (or it was revoked).
+  answer.mockResolvedValueOnce(
+    Response.json({ ok: false, error: { code: 'unauthorized', message: 'Invalid API token' } }, { status: 401 }),
+  );
+  const rejected = await attempt();
+  expect(rejected.code).toBe('token_rejected');
+  expect(rejected.message).toContain('did not accept this token');
+
+  // 3. The token is for another product, or reaches more than this one.
+  answer.mockResolvedValueOnce(
+    Response.json({ ok: false, error: { code: 'forbidden', message: 'Product mismatch' } }, { status: 403 }),
+  );
+  const other = await attempt();
+  expect(other.code).toBe('token_scope');
+  expect(other.message).toContain('different product');
+  answer.mockResolvedValueOnce(Response.json({ ok: true, data: { products: [{ id: 'someone-else' }] } }));
+  expect(await attempt()).toEqual(other);
+  answer.mockResolvedValueOnce(Response.json({ ok: true, data: { products: [] } }));
+  expect(await attempt()).toEqual(other);
+  answer.mockResolvedValueOnce(
+    Response.json({ ok: true, data: { products: [{ id: 'tool-product' }, { id: 'second-product' }] } }),
+  );
+  const more = await attempt();
+  expect(more.code).toBe('token_scope');
+  expect(more.message).toContain('more than this one product');
+
+  // 4. The service cannot be reached, is too slow, or is not what changed?.
+  answer.mockRejectedValueOnce(new TypeError('fetch failed'));
+  const unreachable = await attempt();
+  expect(unreachable.code).toBe('service_unreachable');
+  expect(unreachable.message).toContain('Could not reach what changed?');
+  answer.mockRejectedValueOnce(new DOMException('The operation timed out', 'TimeoutError'));
+  const slow = await attempt();
+  expect(slow.code).toBe('service_unreachable');
+  expect(slow.message).toContain('did not answer in time');
+  answer.mockResolvedValueOnce(new Response('<html>Bad gateway</html>', { status: 502 }));
+  const wrongService = await attempt();
+  expect(wrongService.code).toBe('service_unreachable');
+  expect(wrongService.message).toContain('not like what changed? does');
+  expect(new Set([unreachable.message, slow.message, wrongService.message]).size).toBe(3);
+
+  // Any other refusal passes on what the service said.
+  answer.mockResolvedValueOnce(
+    Response.json({ ok: false, error: { code: 'internal', message: 'Request could not be completed' } }, { status: 500 }),
+  );
+  const refused = await attempt();
+  expect(refused.code).toBe('service_error');
+  expect(refused.message).toContain('Request could not be completed');
+
+  // None of it leaked the token or saved a link.
+  for (const said of [rejected, other, more, unreachable, slow, wrongService, refused])
+    expect(JSON.stringify(said)).not.toContain('scoped-secret');
+  expect((await owner.query(api.whatChanged.status, { projectId })).linked).toBe(false);
+  expect((await t.run((ctx) => ctx.db.get('projects', projectId)))!.whatChanged).toBeUndefined();
+
+  // The same credential links once the service accepts it.
+  answer.mockResolvedValueOnce(Response.json({ ok: true, data: { products: [{ id: 'tool-product' }] } }));
+  await owner.action(api.whatChanged.link, {
+    projectId,
+    origin: 'https://changes.example.com',
+    productId: 'tool-product',
+    token: 'scoped-secret',
+  });
+  expect((await owner.query(api.whatChanged.status, { projectId })).linked).toBe(true);
+});
+
+test('a linked product that stops answering says so instead of a server error', async () => {
+  process.env.WHAT_CHANGED_ORIGINS = 'https://changes.example.com';
+  process.env.WHAT_CHANGED_ENCRYPTION_KEY = Buffer.alloc(32, 8).toString('base64');
+  const t = setup(),
+    owner = await signIn(t, 'DownOwner');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Down' }),
+    projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'Tool' });
+  vi.stubGlobal('fetch', async () => Response.json({ ok: true, data: { products: [{ id: 'tool-product' }] } }));
+  await owner.action(api.whatChanged.link, {
+    projectId,
+    origin: 'https://changes.example.com',
+    productId: 'tool-product',
+    token: 'scoped-secret',
+  });
+  vi.stubGlobal('fetch', async () => {
+    throw new TypeError('fetch failed');
+  });
+  const said = await linkFailure(
+    owner.action(api.whatChanged.command, { projectId, command: 'workspace.get', args: {} }),
+  );
+  expect(said.code).toBe('service_unreachable');
 });
