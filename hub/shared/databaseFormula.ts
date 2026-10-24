@@ -253,6 +253,9 @@ const number = (v: FormulaValue): number => {
   if (typeof v !== 'number' || !Number.isFinite(v)) throw new Error('Expected a number');
   return v;
 };
+/** A blank number: arithmetic on it gives a blank result, not an error (null in, null out). */
+const blankNumber = (v: FormulaValue) => v === null;
+const numeric = (v: FormulaValue) => v === null || typeof v === 'number';
 const text = (v: FormulaValue): string => {
   if (isOption(v)) return v.label;
   if (typeof v !== 'string') throw new Error('Expected text');
@@ -306,6 +309,7 @@ export async function evaluateFormula(root: Node, context: FormulaContext): Prom
     if (node.kind === 'related') return safe(await context.related(node.relation, node.property));
     if (node.kind === 'unary') {
       const value = await run(node.arg, depth + 1);
+      if ((node.op === '-' || node.op === '+') && blankNumber(value)) return null;
       return node.op === '!' || node.op === 'not' ? !bool(value) : node.op === '-' ? -number(value) : number(value);
     }
     if (node.kind === 'binary') {
@@ -336,6 +340,8 @@ export async function evaluateFormula(root: Node, context: FormulaContext): Prom
       // Text joins use labels for options, so "Status: " + prop("Status") reads as the label.
       const isText = (v: FormulaValue) => typeof v === 'string' || isOption(v);
       if (node.op === '+' && isText(a) && isText(b)) return safe(text(a) + text(b));
+      // A blank number beside a number (or another blank) leaves nothing to calculate.
+      if ((blankNumber(a) || blankNumber(b)) && numeric(a) && numeric(b)) return null;
       const x = number(a);
       const y = number(b);
       return safe(
@@ -421,19 +427,19 @@ export async function evaluateFormula(root: Node, context: FormulaContext): Prom
       arity(name, args, 2, 3);
       return text(a).slice(number(b), c === undefined ? undefined : number(c));
     }
-    if (name === 'abs') return Math.abs(number(a));
-    if (name === 'floor') return Math.floor(number(a));
-    if (name === 'ceil') return Math.ceil(number(a));
-    if (name === 'sqrt') return safe(Math.sqrt(number(a)));
+    if (name === 'abs') return blankNumber(a) ? null : Math.abs(number(a));
+    if (name === 'floor') return blankNumber(a) ? null : Math.floor(number(a));
+    if (name === 'ceil') return blankNumber(a) ? null : Math.ceil(number(a));
+    if (name === 'sqrt') return blankNumber(a) ? null : safe(Math.sqrt(number(a)));
     if (name === 'pow') {
       arity(name, args, 2);
-      return safe(number(a) ** number(b));
+      return (blankNumber(a) || blankNumber(b)) && numeric(a) && numeric(b) ? null : safe(number(a) ** number(b));
     }
     if (name === 'round') {
       arity(name, args, 1, 2);
       const places = b === undefined ? 0 : number(b);
       if (!Number.isInteger(places) || places < 0 || places > 10) throw new Error('Round uses 0–10 decimal places');
-      return safe(Math.round(number(a) * 10 ** places) / 10 ** places);
+      return blankNumber(a) ? null : safe(Math.round(number(a) * 10 ** places) / 10 ** places);
     }
     if (['sum', 'average', 'min', 'max'].includes(name)) {
       arity(name, args, 1, 100);

@@ -94,3 +94,33 @@ test('formulaInput leaves non-option values untouched', () => {
   expect(formulaInput(plain, undefined)).toBeNull();
   expect(formulaInput(statusProperty, null)).toBeNull();
 });
+
+test('a blank number in arithmetic gives a blank result, as the formula guide says (KOB-34)', async () => {
+  const blank = { Amount: null, Score: null };
+  const filled = { Amount: 100, Score: 0.5 };
+  for (const source of [
+    'prop("Amount") * 0.18',
+    '0.18 * prop("Amount")',
+    'prop("Amount") + 1',
+    'prop("Amount") - prop("Score")',
+    'prop("Score") / (prop("Amount") - prop("Amount"))',
+    'prop("Amount") % 7',
+    'prop("Amount") ^ 2',
+    '-prop("Amount")',
+    'abs(prop("Amount"))',
+    'round(prop("Amount"), 2)',
+    'floor(prop("Amount"))',
+    'ceil(prop("Amount"))',
+    'sqrt(prop("Amount"))',
+    'pow(prop("Amount"), 2)',
+    'pow(2, prop("Amount"))',
+  ])
+    expect(await evaluate(source, blank), source).toBeNull();
+  // A filled number still calculates, and a real mistake is still an error.
+  expect(await evaluate('prop("Amount") * 0.18', filled)).toBeCloseTo(18);
+  await expect(evaluate('prop("Score") / (prop("Amount") - prop("Amount"))', filled)).rejects.toThrow('not finite');
+  await expect(evaluate('prop("Name") + 1', { Name: 'Acme' })).rejects.toThrow('Expected a number');
+  await expect(evaluate('prop("Amount") + true', blank)).rejects.toThrow('Expected a number');
+  // sum and average already skip blanks.
+  expect(await evaluate('sum(prop("Amount"), 5)', blank)).toBe(5);
+});

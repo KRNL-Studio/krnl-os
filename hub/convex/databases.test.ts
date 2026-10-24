@@ -176,6 +176,28 @@ test('row history says how many rows each batch touched, so Undo can name what i
   expect(created).toMatchObject({ batchId: imported.batchId, batchRows: 3, batchMore: false });
   expect(edited).toMatchObject({ batchRows: 1, batchMore: false });
 });
+test('Undo counts and reverts one batch only, and the count follows what is left to revert (KOB-34)', async () => {
+  const { owner, databaseId } = await fixture();
+  const first = await owner.mutation(api.databases.rowsAdd, { databaseId, rows: [{ title: 'A1' }, { title: 'A2' }] });
+  const second = await owner.mutation(api.databases.rowsAdd, {
+    databaseId,
+    rows: [{ title: 'B1' }, { title: 'B2' }, { title: 'B3' }, { title: 'B4' }],
+  });
+  // B2 is edited by a later batch, so Undo keeps it.
+  await owner.mutation(api.databases.rowsUpdate, { databaseId, edits: [{ rowId: second.ids[1], values: { amount: 3 } }] });
+  const created = async (rowId: Id<'databaseRows'>) =>
+    (await owner.query(api.databases.history, { databaseId, rowId })).page.find((c: any) => c.propertyId === '__created');
+  expect(await created(second.ids[0])).toMatchObject({ batchId: second.batchId, batchRows: 4 });
+  expect(await created(first.ids[0])).toMatchObject({ batchId: first.batchId, batchRows: 2 });
+
+  const undone = await owner.mutation(api.databases.undo, { databaseId, batchId: second.batchId, undoId: 'undo-second' });
+  expect(undone).toMatchObject({ restored: 3, conflicts: 1, cursor: null });
+  const titles = (await owner.query(api.databases.view, { databaseId, request: {} })).rows.map((r: any) => r.values.title);
+  expect(titles.sort()).toEqual(['A1', 'A2', 'B2']);
+  // The other batch is untouched, and the kept row now says it is the only one left to revert.
+  expect(await created(first.ids[0])).toMatchObject({ batchRows: 2 });
+  expect(await created(second.ids[1])).toMatchObject({ batchId: second.batchId, batchRows: 1 });
+});
 test('all Phase 1 types validate and untrusted SQL inputs remain parameters', () => {
   expect(propertyTypes.slice(0, 18)).toHaveLength(18);
   const values: Record<string, unknown> = {

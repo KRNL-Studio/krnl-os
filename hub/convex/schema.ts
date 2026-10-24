@@ -215,6 +215,7 @@ export default defineSchema({
   })
     .index('by_databaseId', ['databaseId'])
     .index('by_databaseId_and_parentId', ['databaseId', 'parentId'])
+    .index('by_databaseId_and_sequence', ['databaseId', 'sequence'])
     .searchIndex('search_text', { searchField: 'searchText', filterFields: ['workspaceId', 'databaseId'] }),
   databaseViews: defineTable({
     databaseId: v.id('databases'),
@@ -254,6 +255,40 @@ export default defineSchema({
     .index('by_rowId', ['rowId'])
     .index('by_databaseId_and_batchId', ['databaseId', 'batchId'])
     .index('by_undoDatabaseId_and_batchId', ['undoDatabaseId', 'batchId']),
+  // A CSV or Sheets import that runs on the server (convex/databaseImports.ts). The chunks hold the
+  // uploaded rows until the import ends.
+  databaseImports: defineTable({
+    workspaceId: v.id('workspaces'),
+    databaseId: v.id('databases'),
+    createdBy: v.id('members'),
+    batchId: v.string(),
+    status: v.union(
+      v.literal('uploading'),
+      v.literal('checking'),
+      v.literal('writing'),
+      v.literal('done'),
+      v.literal('failed'),
+    ),
+    total: v.number(),
+    received: v.number(),
+    // Rows checked while `checking`, rows added while `writing`.
+    done: v.number(),
+    columns: v.array(v.union(v.string(), v.null())),
+    keyProperty: v.optional(v.string()),
+    added: v.number(),
+    updated: v.number(),
+    // Row numbers as a spreadsheet counts them (the header is row 1). Only the first are kept.
+    errors: v.array(v.object({ row: v.number(), message: v.string() })),
+    errorCount: v.number(),
+    message: v.optional(v.string()),
+    startedAt: v.number(),
+    finishedAt: v.optional(v.number()),
+  }).index('by_databaseId', ['databaseId']),
+  databaseImportChunks: defineTable({
+    importId: v.id('databaseImports'),
+    offset: v.number(),
+    records: v.array(v.array(v.string())),
+  }).index('by_importId_and_offset', ['importId', 'offset']),
   users: defineTable({
     // Optional so rows made while sign-in ran on Convex Auth still validate;
     // those rows have none and are never matched to a WorkOS session.

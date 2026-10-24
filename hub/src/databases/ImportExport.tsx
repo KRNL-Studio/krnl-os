@@ -1,19 +1,137 @@
-import { useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useAction, useConvex, useMutation, useQuery } from 'convex/react';
 import { useSearchParams } from 'react-router';
 import Papa from 'papaparse';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
-import type { Doc } from '../../convex/_generated/dataModel';
+import type { Doc, Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
 import { Sheet, SheetContent, SheetHeader, SheetTitle, SheetDescription } from '@/components/ui/sheet';
 import { downloadFile } from '@/knowledge/templates';
 import { errorText } from '@/lib/errors';
-import { automatic, localDay, viewerZone, type Property, type Values, type ViewRequest } from '../../shared/databases';
-import { csvCell, csvOptions, csvValues, inferredProperty, readCsv } from '../../shared/databaseCsv';
+import { automatic, localDay, viewerZone, type Property, type ViewRequest } from '../../shared/databases';
+import { csvCell, csvOptions, inferredProperty, readCsv } from '../../shared/databaseCsv';
 import { importMapping } from '../../shared/databaseImport';
 
 type Parsed = ReturnType<typeof readCsv>;
+type ImportJob = Doc<'databaseImports'>;
+
+/** Rows go to the server in chunks of at most this many rows and characters. */
+const CHUNK_ROWS = 500;
+const CHUNK_CHARS = 1_500_000;
+/** The wait for an import that has made no progress, before the dialog stops watching it. */
+const STALL_MS = 120_000;
+const wait = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+/** A problem the dialog words itself: a column left unmapped, or an import it stopped watching. */
+class ImportProblem extends Error {}
+
+function importChunks(records: string[][]): [number, string[][]][] {
+  const chunks: [number, string[][]][] = [];
+  let from = 0;
+  let chars = 0;
+  for (const [i, record] of records.entries()) {
+    const size = record.reduce((sum, cell) => sum + cell.length, 0);
+    if (i > from && (i - from >= CHUNK_ROWS || chars + size > CHUNK_CHARS)) {
+      chunks.push([from, records.slice(from, i)]);
+      from = i;
+      chars = 0;
+    }
+    chars += size;
+  }
+  if (records.length) chunks.push([from, records.slice(from)]);
+  return chunks;
+}
+
+/** Follows an import until the server says how it ended. It stops watching, not the import, if it stalls. */
+async function watchImport(
+  backend: ReturnType<typeof useConvex>,
+  importId: Id<'databaseImports'>,
+  show: (job: ImportJob) => void,
+): Promise<ImportJob> {
+  let mark = '';
+  let since = Date.now();
+  let failures = 0;
+  for (;;) {
+    let job: ImportJob;
+    try {
+      job = await backend.query(api.databaseImports.get, { importId });
+      failures = 0;
+    } catch (error) {
+      // A dropped connection is not the end of the import: ask again a few times.
+      if (++failures > 5) throw error;
+      await wait(1000);
+      continue;
+    }
+    show(job);
+    if (job.status === 'done' || job.status === 'failed') return job;
+    const now = `${job.status}:${job.received}:${job.done}`;
+    if (now !== mark) {
+      mark = now;
+      since = Date.now();
+    } else if (Date.now() - since > STALL_MS)
+      throw new ImportProblem(
+        'The import is taking longer than expected. It carries on in the background; open this window again later to see how it ended.',
+      );
+    await wait(700);
+  }
+}
+
+function statusBody({ job, sending, earlier }: { job?: ImportJob; sending?: { sent: number; total: number }; earlier?: boolean }) {
+  const progress = (label: string, done: number, total: number) => (
+    <div role="status">
+      <progress className="w-full" value={done} max={total} />
+      <p className="text-xs text-muted-foreground">
+        {label} {done.toLocaleString('en-IN')} of {total.toLocaleString('en-IN')}
+      </p>
+    </div>
+  );
+  if (sending) return progress('Sending rows:', sending.sent, sending.total);
+  if (!job) return null;
+  if (job.status === 'uploading') return progress('Sending rows:', job.received, job.total);
+  if (job.status === 'checking') return progress('Checking rows:', job.done, job.total);
+  if (job.status === 'writing') return progress('Adding rows:', job.done, job.total);
+  if (job.status === 'done')
+    return (
+      <p className="text-base" role="status">
+        {earlier ? 'Last import: ' : ''}
+        {(job.added + job.updated).toLocaleString('en-IN')} rows imported
+        {job.updated ? ` (${job.updated.toLocaleString('en-IN')} updated, ${job.added.toLocaleString('en-IN')} new)` : ''}.
+      </p>
+    );
+  return (
+    <div className="space-y-2" role="alert">
+      <p className="text-base text-destructive">
+        {earlier ? 'Last import failed. ' : ''}
+        {job.message}
+      </p>
+      {job.errors.length > 0 && (
+        <ul className="text-xs space-y-1 max-h-48 overflow-y-auto rounded border p-2">
+          {job.errors.map((e) => (
+            <li key={`${e.row}-${e.message}`}>
+              Row {e.row.toLocaleString('en-IN')}: {e.message}
+            </li>
+          ))}
+          {job.errorCount > job.errors.length && (
+            <li className="text-muted-foreground">
+              and {(job.errorCount - job.errors.length).toLocaleString('en-IN')} more rows
+            </li>
+          )}
+        </ul>
+      )}
+    </div>
+  );
+}
+/** The status sits under a long column list, so when an import ends it is scrolled into view. */
+function ImportStatus(props: { job?: ImportJob; sending?: { sent: number; total: number }; earlier?: boolean }) {
+  const end = useRef<HTMLDivElement>(null);
+  const ended = !props.sending && !props.earlier && (props.job?.status === 'done' || props.job?.status === 'failed');
+  useEffect(() => {
+    if (ended) end.current?.scrollIntoView?.({ block: 'nearest' });
+  }, [ended]);
+  const body = statusBody(props);
+  return body ? <div ref={end}>{body}</div> : null;
+}
 export function ImportExport({
   database,
   request,
@@ -38,8 +156,12 @@ export function ImportExport({
   const relatedDatabases = useQuery(api.databaseRelations.targets, { databaseId: database._id });
   const [includeRelated, setIncludeRelated] = useState(true);
   const backend = useConvex();
-  const add = useMutation(api.databases.rowsAdd);
-  const schema = useMutation(api.databases.properties);
+  const begin = useMutation(api.databaseImports.start);
+  const send = useMutation(api.databaseImports.addChunk);
+  const run = useMutation(api.databaseImports.run);
+  const cancel = useMutation(api.databaseImports.cancel);
+  const lastImport = useQuery(api.databaseImports.latest, { databaseId: database._id });
+  const [openedAt] = useState(() => Date.now());
   const [params, setParams] = useSearchParams();
   // Knowledge → New opens the Sheets import with ?import=sheet; the ⋯ menu opens either source.
   const [linkedSheet, setLinkedSheet] = useState(() => editable && params.get('import') === 'sheet');
@@ -65,8 +187,9 @@ export function ImportExport({
   const [mapping, setMapping] = useState<(Property | null)[]>([]);
   const [keyProperty, setKeyProperty] = useState('');
   const [busy, setBusy] = useState(false);
-  const [count, setCount] = useState(0);
-  const [batch, setBatch] = useState<string>();
+  // The import this dialog started: how far it is, and how it ended.
+  const [job, setJob] = useState<Doc<'databaseImports'>>();
+  const [sent, setSent] = useState(0);
   const [notice, setNotice] = useState('');
   const [exporting, setExporting] = useState<string>();
   const prepare = (text: string) => {
@@ -79,8 +202,8 @@ export function ImportExport({
   const reset = () => {
     setNotice('');
     setParsed(undefined);
-    setCount(0);
-    setBatch(undefined);
+    setJob(undefined);
+    setSent(0);
   };
   const load = async (file: File) => {
     reset();
@@ -111,31 +234,48 @@ export function ImportExport({
       setFetching(false);
     }
   };
-  const valuesFor = (record: string[]) => {
-    const current = mapping.map((p) => (p ? (database.properties.find((old) => old.id === p.id) ?? p) : null));
-    return csvValues(record, current, members);
-  };
+  // How the last import ended, for a person who closed the window or reloaded while it ran.
+  const recent = (last: ImportJob | null | undefined) =>
+    last && (last.finishedAt === undefined || openedAt - last.finishedAt < 24 * 60 * 60_000) ? last : undefined;
   const start = async () => {
     if (!parsed) return;
     setBusy(true);
     setNotice('');
-    const batchId = batch ?? crypto.randomUUID();
-    setBatch(batchId);
-    imported(batchId);
+    setJob(undefined);
+    setSent(0);
+    // Set while rows are still being sent: an import that never got all its rows is cancelled.
+    let sending: Id<'databaseImports'> | undefined;
     try {
-      if (!mapping.some((p) => p?.type === 'title')) throw new Error('Map a column to the title property.');
+      if (!mapping.some((p) => p?.type === 'title')) throw new ImportProblem('Map a column to the title property.');
       if (new Set(mapping.filter((p) => !!p).map((p) => p.id)).size !== mapping.filter(Boolean).length)
-        throw new Error('Map each property once.');
+        throw new ImportProblem('Map each property once.');
       const fresh = mapping.flatMap((p) => (p && !database.properties.some((old) => old.id === p.id) ? [p] : []));
-      if (fresh.length) await schema({ databaseId: database._id, properties: [...database.properties, ...fresh] });
-      for (let offset = count; offset < parsed.records.length; offset += 500) {
-        const rows: Values[] = parsed.records.slice(offset, offset + 500).map(valuesFor);
-        await add({ databaseId: database._id, rows, keyProperty: keyProperty || undefined, batchId });
-        setCount(Math.min(offset + 500, parsed.records.length));
+      const batchId = crypto.randomUUID();
+      // The server checks every row, adds them as one batch, and ends the import as done or failed.
+      const importId = await begin({
+        databaseId: database._id,
+        batchId,
+        total: parsed.records.length,
+        columns: mapping.map((p) => p?.id ?? null),
+        newProperties: fresh,
+        ...(keyProperty ? { keyProperty } : {}),
+      });
+      sending = importId;
+      for (const [offset, records] of importChunks(parsed.records)) {
+        await send({ importId, offset, records });
+        setSent(offset + records.length);
       }
-      toast.success(`${parsed.records.length.toLocaleString('en-IN')} rows imported`);
+      await run({ importId });
+      sending = undefined;
+      const ended = await watchImport(backend, importId, setJob);
+      if (ended.status === 'done') {
+        imported(batchId);
+        toast.success(`${(ended.added + ended.updated).toLocaleString('en-IN')} rows imported`);
+      }
     } catch (error) {
-      setNotice(errorText(error));
+      setNotice(error instanceof ImportProblem ? error.message : errorText(error));
+      // Rows that never all arrived are of no use, and would hold up the next import.
+      if (sending) void cancel({ importId: sending }).catch(() => undefined);
     } finally {
       setBusy(false);
     }
@@ -325,7 +465,7 @@ export function ImportExport({
           </SheetHeader>
           <div className="p-5 space-y-4 db-controls">
             {source === 'sheet' ? (
-              <fieldset disabled={busy || fetching || count > 0} className="space-y-3">
+              <fieldset disabled={busy || fetching} className="space-y-3">
                 <label className="block text-base">
                   Google Sheets link
                   <input
@@ -403,7 +543,7 @@ export function ImportExport({
                 <p className="text-base text-muted-foreground">
                   {parsed.records.length.toLocaleString('en-IN')} rows · {parsed.headers.length} columns
                 </p>
-                <fieldset disabled={busy || count > 0} className="space-y-3">
+                <fieldset disabled={busy} className="space-y-3">
                   {parsed.headers.map((name, i) => {
                     const property = mapping[i];
                     const isNew = property && !database.properties.some((p) => p.id === property.id);
@@ -537,23 +677,19 @@ export function ImportExport({
                     </tbody>
                   </table>
                 </div>
-                {count > 0 && (
-                  <div role="status">
-                    <progress className="w-full" value={count} max={parsed.records.length} />
-                    <p className="text-xs text-muted-foreground">
-                      {count.toLocaleString('en-IN')} of {parsed.records.length.toLocaleString('en-IN')} rows
-                    </p>
-                  </div>
-                )}
-                <Button disabled={busy || count === parsed.records.length} onClick={() => void start()}>
-                  {busy ? 'Importing…' : count ? 'Resume import' : 'Import rows'}
+                <Button disabled={busy || job?.status === 'done'} onClick={() => void start()}>
+                  {busy ? 'Importing…' : 'Import rows'}
                 </Button>
               </>
             )}
+            <ImportStatus
+              job={job ?? (parsed || busy ? undefined : recent(lastImport))}
+              earlier={!job && !parsed && !busy}
+              sending={busy && !job && parsed ? { sent, total: parsed.records.length } : undefined}
+            />
             {notice && (
               <p className="text-base text-destructive" role="alert">
                 {notice}
-                {count > 0 ? ' Completed batches are kept. Undo the batch from the database to start over.' : ''}
               </p>
             )}
           </div>
