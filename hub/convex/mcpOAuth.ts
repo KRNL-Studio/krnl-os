@@ -1,13 +1,13 @@
 import { v } from 'convex/values';
-import { RateLimiter, MINUTE } from '@convex-dev/rate-limiter';
-import { components } from './_generated/api';
+import { RateLimiter, HOUR, MINUTE } from '@convex-dev/rate-limiter';
+import { components, internal } from './_generated/api';
 import { mutation, query, internalMutation, internalQuery } from './_generated/server';
 import type { QueryCtx, MutationCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { perms as permsV } from './schema';
 import { ALL_EDIT, isAdmin, requireMember, requireUser, fail } from './lib/access';
 import { callerKey, newSecret, sha256 } from './keys';
-import { knownScopes, mcpResource, sameResource, validRedirect } from '../server/mcpConfig';
+import { knownScopes, mcpResource, sameResource, validRedirect, verifiedApp } from '../server/mcpConfig';
 
 const scopeV = v.union(v.literal('read'), v.literal('write'));
 const requestArgs = {
@@ -27,7 +27,8 @@ const object = (value: unknown): value is Record<string, unknown> =>
 // charged to the caller's address; the `…All` buckets are a generous ceiling over every caller together.
 // A validated exchange is also charged to its grant, so a busy connection is limited on its own.
 const limiter = new RateLimiter(components.rateLimiter, {
-  mcpRegister: { kind: 'token bucket', rate: 30, period: MINUTE, capacity: 30 },
+  // A client registers once per connection: twenty at once and sixty an hour is plenty for one address.
+  mcpRegister: { kind: 'token bucket', rate: 60, period: HOUR, capacity: 20 },
   mcpRegisterAll: { kind: 'token bucket', rate: 300, period: MINUTE, capacity: 300 },
   mcpExchange: { kind: 'token bucket', rate: 120, period: MINUTE, capacity: 120 },
   mcpExchangeAll: { kind: 'token bucket', rate: 1200, period: MINUTE, capacity: 1200 },
@@ -57,6 +58,18 @@ async function clientFor(ctx: QueryCtx | MutationCtx, clientId: string) {
     .withIndex('by_clientId', (q) => q.eq('clientId', clientId))
     .unique();
 }
+/** A client that nobody has approved is a stranger's registration, so it lapses after a day: the connect
+ *  screen refuses it, and `expireClient` removes it. Once someone has approved it, it stays. */
+const CLIENT_TTL = 24 * 60 * MINUTE;
+async function hasGrant(ctx: QueryCtx | MutationCtx, clientId: string) {
+  return !!(await ctx.db
+    .query('mcpGrants')
+    .withIndex('by_clientId', (q) => q.eq('clientId', clientId))
+    .first());
+}
+async function stillOpen(ctx: QueryCtx | MutationCtx, client: Doc<'mcpClients'>) {
+  return Date.now() - client.createdAt < CLIENT_TTL || (await hasGrant(ctx, client.clientId));
+}
 function requestValid(args: AuthorizationRequest, redirects: string[]): boolean {
   return (
     args.responseType === 'code' &&
@@ -74,18 +87,58 @@ export const inspect = query({
   args: requestArgs,
   returns: v.union(
     v.null(),
-    v.object({ name: v.string(), redirectUri: v.string(), resource: v.string(), canWrite: v.boolean() }),
+    v.object({
+      name: v.string(),
+      redirectUri: v.string(),
+      // Where the person is sent back to, and the app KRNL OS knows that address as (null: it does not).
+      host: v.string(),
+      verifiedAs: v.union(v.null(), v.string()),
+      resource: v.string(),
+      canWrite: v.boolean(),
+    }),
   ),
   handler: async (ctx, args) => {
     await requireUser(ctx);
     const client = await clientFor(ctx, args.clientId);
-    if (!client || !requestValid(args, client.redirectUris)) return null;
+    if (!client || !requestValid(args, client.redirectUris) || !(await stillOpen(ctx, client))) return null;
     return {
       name: client.name,
       redirectUri: args.redirectUri,
+      host: new URL(args.redirectUri).hostname,
+      verifiedAs: verifiedApp(args.redirectUri),
       resource: mcpResource(),
       canWrite: requestedScopes(args.requestedScope)!.has('write'),
     };
+  },
+});
+
+/** Removes a registration nobody approved within a day. One that has a grant stays. */
+export const expireClient = internalMutation({
+  args: { clientId: v.string() },
+  returns: v.null(),
+  handler: async (ctx, { clientId }) => {
+    const client = await clientFor(ctx, clientId);
+    if (client && !(await hasGrant(ctx, clientId))) await ctx.db.delete('mcpClients', client._id);
+    return null;
+  },
+});
+
+/** The access the agent called `name` already has here, for the connect screen to start from: an owner or
+ *  admin connecting the same name again is reconnecting that agent, not making a new one. */
+export const existingAgent = query({
+  args: { workspaceId: v.id('workspaces'), name: v.string() },
+  returns: v.union(v.null(), v.object({ perms: permsV })),
+  handler: async (ctx, args) => {
+    const me = await requireMember(ctx, args.workspaceId);
+    if (!isAdmin(me)) return null;
+    const member = await ctx.db
+      .query('members')
+      .withIndex('by_workspaceId_and_name', (q) =>
+        q.eq('workspaceId', args.workspaceId).eq('name', args.name.trim().slice(0, 60)),
+      )
+      .first();
+    const key = member?.agent?.keyId ? await ctx.db.get('apiKeys', member.agent.keyId) : null;
+    return member && !member.removed && key?.invited && !key.revoked ? { perms: key.perms } : null;
   },
 });
 
@@ -101,8 +154,10 @@ async function setConnectionGrant(ctx: MutationCtx, member: Doc<'members'>, perm
 }
 
 /** The invited key a connection approved as an agent speaks with. Approving the same name again (a
- *  reconnect) keeps the same agent and its history; the key gets the access chosen this time. */
-async function agentKeyFor(ctx: MutationCtx, me: Doc<'members'>, raw: string, perms: Doc<'apiKeys'>['perms']) {
+ *  reconnect) keeps the same agent and its history. Its access changes only to what the person chose this
+ *  time: with nothing chosen, the key keeps what it had (a replacement for a revoked key too), and an agent
+ *  with no past starts with edit access. */
+async function agentKeyFor(ctx: MutationCtx, me: Doc<'members'>, raw: string, chosen?: Doc<'apiKeys'>['perms']) {
   const name = raw.trim().slice(0, 60);
   if (!name || /[<>\n]/.test(name)) fail('bad_request', 'Name the agent');
   const existing = await ctx.db
@@ -111,15 +166,20 @@ async function agentKeyFor(ctx: MutationCtx, me: Doc<'members'>, raw: string, pe
     .first();
   if (existing?.kind === 'human') fail('conflict', `"${name}" is a person here; pick another name`);
   if (existing?.removed) fail('forbidden', `${name} was removed from this workspace; pick another name`);
+  let before: Doc<'apiKeys'>['perms'] | undefined;
   if (existing) {
     const key = existing.agent?.keyId ? await ctx.db.get('apiKeys', existing.agent.keyId) : null;
     if (!key?.invited) fail('conflict', `${name} is an agent on one of your devices; pick another name`);
     if (!key.revoked) {
-      await ctx.db.patch('apiKeys', key._id, { perms });
-      await setConnectionGrant(ctx, existing, perms);
+      if (chosen) {
+        await ctx.db.patch('apiKeys', key._id, { perms: chosen });
+        await setConnectionGrant(ctx, existing, chosen);
+      }
       return { keyId: key._id, name };
     }
+    before = key.perms;
   }
+  const perms = chosen ?? before ?? ALL_EDIT;
   // The key's secret is never shown or kept: only this connection's tokens reach it.
   const secret = newSecret('atlas_');
   const keyId = await ctx.db.insert('apiKeys', {
@@ -159,6 +219,7 @@ export const consent = mutation({
     if (
       !client ||
       !requestValid(args, client.redirectUris) ||
+      !(await stillOpen(ctx, client)) ||
       (args.scope === 'write' && !requestedScopes(args.requestedScope)!.has('write'))
     )
       fail('bad_request', 'Invalid OAuth request');
@@ -166,7 +227,7 @@ export const consent = mutation({
     if (args.as === 'agent') {
       if (!isAdmin(member)) fail('forbidden', 'Only an owner or admin can connect an agent');
       if (args.scope !== 'write') fail('bad_request', 'An agent connection needs edit access');
-      agent = await agentKeyFor(ctx, member, args.agentName ?? client.name, args.agentPerms ?? ALL_EDIT);
+      agent = await agentKeyFor(ctx, member, args.agentName ?? client.name, args.agentPerms);
     }
     const resource = mcpResource();
     const grantId = await ctx.db.insert('mcpGrants', {
@@ -330,6 +391,7 @@ export const register = internalMutation({
     const clientId = newSecret('atlas_client_');
     const name = rawName.slice(0, 120) || 'MCP client';
     await ctx.db.insert('mcpClients', { clientId, name, redirectUris: redirects, createdAt: Date.now() });
+    await ctx.scheduler.runAfter(CLIENT_TTL, internal.mcpOAuth.expireClient, { clientId });
     return {
       client_id: clientId,
       client_id_issued_at: Math.floor(Date.now() / 1000),

@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { useMutation, usePaginatedQuery, useQuery } from 'convex/react';
 import { useAuth } from '@/auth';
 import { Link, useLocation } from 'react-router';
-import { ArrowLeft, ChevronDown, Copy, Loader2 } from 'lucide-react';
+import { ArrowLeft, BadgeCheck, ChevronDown, Copy, Loader2, TriangleAlert } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
@@ -10,7 +10,7 @@ import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { Label } from '@/components/ui/label';
 import { Logo } from '@/shell/Logo';
-import { PRESETS } from '@/shell/access';
+import { PRESETS, presetOf, type Perms } from '@/shell/access';
 import { cn } from '@/lib/utils';
 import { errorText } from '@/lib/errors';
 import { mcpCallback, parseMcpAuthorizationRequest, savePendingMcpRequest } from './mcpRequest';
@@ -26,6 +26,10 @@ function McpFrame({ children, className }: { children: ReactNode; className?: st
     </main>
   );
 }
+
+const RANK = { none: 0, view: 1, comment: 2, edit: 3 } as const;
+/** Whether `to` lets an agent do something `from` did not. */
+const widens = (from: Perms, to: Perms) => (Object.keys(from) as (keyof Perms)[]).some((k) => RANK[to[k]] > RANK[from[k]]);
 
 function InvalidRequest() {
   return (
@@ -87,7 +91,7 @@ function ConsentRequest({
   const [scope, setScope] = useState<'read' | 'write'>('read');
   const [as, setAs] = useState<'me' | 'agent'>('me');
   const [agentName, setAgentName] = useState<string | null>(null);
-  const [preset, setPreset] = useState(PRESETS[0].key);
+  const [preset, setPreset] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const live = useRef(true);
@@ -98,6 +102,15 @@ function ConsentRequest({
     };
   }, []);
   const selected = workspaces?.find((workspace) => workspace._id === workspaceId) ?? workspaces?.[0];
+  const wantsAgent =
+    as === 'agent' && !!client?.canWrite && (selected?.role === 'owner' || selected?.role === 'admin');
+  // An agent of this name may be here already: connecting again reconnects it, with the access it has.
+  const existing = useQuery(
+    api.mcpOAuth.existingAgent,
+    wantsAgent && selected && (agentName ?? client?.name ?? '').trim()
+      ? { workspaceId: selected._id, name: (agentName ?? client?.name ?? '').trim() }
+      : 'skip',
+  );
   if (client === null) return <InvalidRequest />;
   if (!client || !workspaces)
     return (
@@ -112,10 +125,28 @@ function ConsentRequest({
   const canAgent = client.canWrite && (selected?.role === 'owner' || selected?.role === 'admin');
   const asAgent = canAgent && as === 'agent';
   const name = (agentName ?? client.name).trim();
+  const choice = preset ?? (existing ? 'current' : PRESETS[0].key);
+  const chosenPerms = choice === 'current' ? undefined : PRESETS.find((p) => p.key === choice)!.perms;
   return (
     <McpFrame>
-      <h1 className="break-words font-display text-xl font-bold">Connect {client.name}</h1>
-      <p className="mt-3 text-base text-muted-foreground">
+      <h1 className="break-words font-display font-bold">
+        <span className="text-xl">Give</span>
+        <span className="block break-all py-1 text-3xl sm:text-4xl">{client.host}</span>
+        <span className="text-xl">access to {selected?.name ?? 'a workspace'}?</span>
+      </h1>
+      {client.verifiedAs ? (
+        <p className="mt-4 flex items-start gap-2 rounded-md bg-success-bg px-3 py-2 text-base text-success-fg">
+          <BadgeCheck className="mt-0.5 size-5 shrink-0" aria-hidden />
+          <span>Verified. KRNL OS recognises this as {client.verifiedAs}.</span>
+        </p>
+      ) : (
+        <p className="mt-4 flex items-start gap-2 rounded-md bg-warning-bg px-3 py-2 text-base text-warning-fg" role="note">
+          <TriangleAlert className="mt-0.5 size-5 shrink-0" aria-hidden />
+          <span>KRNL OS hasn&apos;t verified this app. Only continue if you just asked it to connect.</span>
+        </p>
+      )}
+      <p className="mt-3 break-words text-base text-muted-foreground">It calls itself &ldquo;{client.name}&rdquo;.</p>
+      <p className="mt-1 text-base text-muted-foreground">
         Access is limited to your permissions in the workspace you choose.
       </p>
       <div className="mt-5 space-y-2">
@@ -191,9 +222,14 @@ function ConsentRequest({
               id="mcp-agent-access"
               className="h-10 w-full rounded-md border bg-background px-3 text-base"
               disabled={busy}
-              value={preset}
+              value={choice}
               onChange={(event) => setPreset(event.target.value)}
             >
+              {existing && (
+                <option value="current">
+                  Keep its current access ({PRESETS.find((p) => p.key === presetOf(existing.perms))?.label ?? 'custom'})
+                </option>
+              )}
               {PRESETS.map((p) => (
                 <option key={p.key} value={p.key}>
                   {p.label}
@@ -201,8 +237,16 @@ function ConsentRequest({
               ))}
             </select>
           </div>
+          {existing && chosenPerms && widens(existing.perms, chosenPerms) && (
+            <p className="text-xs font-medium text-warning-fg sm:col-span-2" role="note">
+              This gives {name} more access than it has now.
+            </p>
+          )}
           <p className="text-xs text-muted-foreground sm:col-span-2">
-            Connecting again with the same name keeps the same agent. Remove it any time from Settings → Devices.
+            {existing
+              ? `${name} is already an agent here. Continuing connects ${client.host} to it. `
+              : 'Connecting again with the same name keeps the same agent. '}
+            Remove it any time from Settings → Devices.
           </p>
         </div>
       ) : (
@@ -246,7 +290,7 @@ function ConsentRequest({
       )}
       <details className="group mt-6 border-t pt-4 text-base">
         <summary className="flex cursor-pointer items-center justify-between gap-3 text-muted-foreground">
-          Returns to {callback.host}
+          Full return address
           <ChevronDown className="size-4 shrink-0 transition-transform group-open:rotate-180" aria-hidden />
         </summary>
         <p className="mt-2 break-all text-xs text-muted-foreground">{client.redirectUri}</p>
@@ -275,7 +319,7 @@ function ConsentRequest({
           Cancel
         </Button>
         <Button
-          disabled={busy || !selected || (asAgent && !name)}
+          disabled={busy || !selected || (asAgent && (!name || existing === undefined))}
           onClick={async () => {
             if (!selected || window.location.search !== requestSearch || window.location.pathname !== '/connect/mcp')
               return;
@@ -290,7 +334,7 @@ function ConsentRequest({
                       scope: 'write',
                       as: 'agent',
                       agentName: name,
-                      agentPerms: PRESETS.find((p) => p.key === preset)!.perms,
+                      agentPerms: chosenPerms,
                     }
                   : { ...args, workspaceId: selected._id, scope },
               );
