@@ -116,18 +116,24 @@ function userOf(u: Record<string, unknown>): SessionUser {
   };
 }
 
-/** Plain words for what WorkOS refused. */
-function refusal(code: string | undefined, description: string | undefined) {
+const WRONG_CODE = 'That code did not work. Check it, or send a new one.';
+const FAILED = 'Sign-in failed. Try again.';
+
+/** Plain words for the refusals a person can act on, or null for any other. */
+function refusal(code: string | undefined) {
   if (code === 'invalid_grant' || code === 'magic_auth_code_expired' || code === 'invalid_one_time_code')
-    return 'That code did not work. Check it, or send a new one.';
+    return WRONG_CODE;
   if (code === 'email_verification_required')
     return 'Check your email for a code to confirm your address, then sign in again.';
   if (code === 'organization_selection_required')
     return 'Your account belongs to several organisations. Sign in with Google or GitHub instead.';
-  return description || 'Sign-in failed. Try again.';
+  return null;
 }
 
-async function workos(cfg: Config, path: string, body: Record<string, unknown>) {
+/** Calls WorkOS. Only sentences written in this file ever reach the client: WorkOS's own message can name the
+ *  address or say whether it has an account. A refusal that has no sentence of its own says `otherwise`,
+ *  and its code goes to the server log. */
+async function workos(cfg: Config, path: string, body: Record<string, unknown>, otherwise = FAILED) {
   const res = await fetch(`${API}${path}`, {
     method: 'POST',
     headers: { 'authorization': `Bearer ${cfg.apiKey}`, 'content-type': 'application/json' },
@@ -135,25 +141,34 @@ async function workos(cfg: Config, path: string, body: Record<string, unknown>) 
   });
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
   if (!res.ok) {
-    const code = (data.code ?? data.error) as string | undefined;
-    throw new AuthError(
-      refusal(code, (data.message ?? data.error_description) as string | undefined),
-      res.status >= 500 ? 502 : 400,
-    );
+    const code = text(data.code ?? data.error).slice(0, 80) || undefined;
+    const known = refusal(code);
+    if (!known) console.warn('[auth] WorkOS refused a request', { path, status: res.status, code });
+    throw new AuthError(known ?? (res.status >= 500 ? FAILED : otherwise), res.status >= 500 ? 502 : 400);
   }
   return data;
 }
 
-async function authenticate(cfg: Config, req: Request, grant: Record<string, unknown>): Promise<Authenticated> {
-  const data = await workos(cfg, '/user_management/authenticate', {
-    client_id: cfg.clientId,
-    client_secret: cfg.apiKey,
-    ip_address: req.headers.get('x-real-ip') ?? req.headers.get('x-forwarded-for')?.split(',')[0]?.trim(),
-    user_agent: req.headers.get('user-agent') ?? undefined,
-    ...grant,
-  });
+async function authenticate(
+  cfg: Config,
+  req: Request,
+  grant: Record<string, unknown>,
+  otherwise?: string,
+): Promise<Authenticated> {
+  const data = await workos(
+    cfg,
+    '/user_management/authenticate',
+    {
+      client_id: cfg.clientId,
+      client_secret: cfg.apiKey,
+      ip_address: req.headers.get('x-real-ip') ?? req.headers.get('x-forwarded-for')?.split(',')[0]?.trim(),
+      user_agent: req.headers.get('user-agent') ?? undefined,
+      ...grant,
+    },
+    otherwise,
+  );
   if (typeof data.access_token !== 'string' || typeof data.refresh_token !== 'string' || !data.user)
-    throw new AuthError('Sign-in failed. Try again.', 502);
+    throw new AuthError(FAILED, 502);
   return {
     user: userOf(data.user as Record<string, unknown>),
     accessToken: data.access_token,
@@ -252,8 +267,15 @@ export async function handleSession(req: Request, gate: SignInGate): Promise<Res
         return json({ error: 'Enter the 6-digit code from the email.' }, 400);
       const refused = await limited(gate, 'verify', email);
       if (refused) return refused;
+      // WorkOS answers a wrong code and an address it has no account for in different words. Both are
+      // "that code did not work" here, so the answer never says which addresses have an account.
       return signedIn(
-        await authenticate(cfg, req, { grant_type: 'urn:workos:oauth:grant-type:magic-auth:code', email, code }),
+        await authenticate(
+          cfg,
+          req,
+          { grant_type: 'urn:workos:oauth:grant-type:magic-auth:code', email, code },
+          WRONG_CODE,
+        ),
       );
     }
     if (route === 'token') {
@@ -333,6 +355,6 @@ async function callback(cfg: Config, req: Request) {
     headers.set('location', returnTo);
     return new Response(null, { status: 302, headers });
   } catch (e) {
-    return fail(e instanceof AuthError ? e.message : 'Sign-in failed. Try again.');
+    return fail(e instanceof AuthError ? e.message : FAILED);
   }
 }

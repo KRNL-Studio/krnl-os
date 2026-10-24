@@ -92,6 +92,57 @@ test('a wrong code says so in plain words and sets no cookie', async () => {
   expect(cookies(res)).toEqual([]);
 });
 
+/** What the browser is shown for a request: the status, the words and the cookies, nothing else. */
+const seen = async (res: Response) => ({ status: res.status, body: await res.json(), cookies: cookies(res) });
+
+test('an address with no account is told what a wrong code is told, whatever WorkOS calls the refusal', async () => {
+  reply = () => Response.json({ code: 'invalid_one_time_code', message: 'Invalid code' }, { status: 400 });
+  const wrong = await seen(await post('verify', { email: 'asha@example.com', code: '000000' }));
+  expect(wrong).toEqual({ status: 400, body: { error: 'That code did not work. Check it, or send a new one.' }, cookies: [] });
+
+  // The wording WorkOS gave for an unknown address on production, under the codes it might carry.
+  for (const [code, status] of [['user_not_found', 400], ['entity_not_found', 404], ['not_a_code_we_know', 422], [undefined, 400]] as const) {
+    reply = () => Response.json({ code, message: "User not found: 'nobody@example.com'." }, { status });
+    const unknown = await seen(await post('verify', { email: 'nobody@example.com', code: '000000' }));
+    expect(unknown, String(code)).toEqual(wrong);
+  }
+  // A body that is not JSON at all says the same.
+  reply = () => new Response('Not found', { status: 404 });
+  expect(await seen(await post('verify', { email: 'nobody@example.com', code: '000000' }))).toEqual(wrong);
+});
+
+test('what WorkOS says in its own words never reaches the client', async () => {
+  const leaks = [
+    { code: 'sso_required', message: "asha@example.com must sign in with SSO through Acme's identity provider." },
+    { code: 'weird', error_description: 'The user asha@example.com is locked out.' },
+    { error: 'invalid_client', message: 'Client secret sk_live_abc123 is wrong.' },
+    { message: 'Something about user_01HX and asha@example.com' },
+  ];
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+  for (const leak of leaks) {
+    reply = () => Response.json(leak, { status: 400 });
+    const sent = await post('email', { email: 'asha@example.com' });
+    expect(await seen(sent)).toEqual({ status: 400, body: { error: 'Sign-in failed. Try again.' }, cookies: [] });
+
+    // On the sign-in by link from Google or GitHub the words travel in the address of the redirect.
+    const cookie = 'krnl_oauth=s1.' + Buffer.from('/').toString('base64url');
+    const back = await get('/api/auth/callback?code=c1&state=s1', { cookie });
+    expect(decodeURIComponent(back.headers.get('location')!)).toBe('/signin?error=Sign-in failed. Try again.&return=/');
+  }
+  // The code is logged for the people running the server, and the message, which can hold an address, is not.
+  const logged = JSON.stringify(warn.mock.calls);
+  expect(logged).toContain('sso_required');
+  expect(logged).not.toContain('asha@example.com');
+  expect(logged).not.toContain('sk_live_abc123');
+});
+
+test('a WorkOS outage says so without WorkOS words, and not as a wrong code', async () => {
+  vi.spyOn(console, 'warn').mockImplementation(() => undefined);
+  reply = () => Response.json({ code: 'internal', message: "User not found: 'nobody@example.com'." }, { status: 500 });
+  const res = await seen(await post('verify', { email: 'nobody@example.com', code: '000000' }));
+  expect(res).toEqual({ status: 502, body: { error: 'Sign-in failed. Try again.' }, cookies: [] });
+});
+
 test('writes from another site, or not as JSON, are refused before WorkOS hears of them', async () => {
   expect((await post('email', { email: 'asha@example.com' }, { origin: 'https://evil.example' })).status).toBe(403);
   expect((await post('token', {}, { 'content-type': 'text/plain' })).status).toBe(403);
