@@ -25,12 +25,12 @@ export async function takeRpcCalls(
 ): Promise<{ ok: true } | { ok: false; retryAfter: number }> {
   const window = Math.floor(now / WINDOW_MS) * WINDOW_MS;
   try {
-    const [row] = (await sql.unsafe(
+    const [row] = (await sql.begin('read write', (tx) => tx.unsafe(
       `insert into ${schema}.rpc_calls as r (caller, window_start, calls) values ($1, $2, $3)
          on conflict (caller) do update set calls = case when r.window_start = excluded.window_start then r.calls + excluded.calls else excluded.calls end, window_start = excluded.window_start
          returning calls`,
       [caller, window, calls],
-    )) as unknown as { calls: number }[];
+    ))) as unknown as { calls: number }[];
     if (row.calls <= limit) return { ok: true };
     return { ok: false, retryAfter: Math.max(1, Math.ceil((window + WINDOW_MS - now) / 1000)) };
   } catch (err) {
@@ -41,5 +41,5 @@ export async function takeRpcCalls(
 
 /** Forget callers not seen for an hour (run by the jobs sweep). */
 export async function purgeRpcCalls(sql: Sql<any>, schema: string, now = Date.now()) {
-  await sql.unsafe(`delete from ${schema}.rpc_calls where window_start < $1`, [now - 60 * WINDOW_MS]);
+  await sql.begin('read write', (tx) => tx.unsafe(`delete from ${schema}.rpc_calls where window_start < $1`, [now - 60 * WINDOW_MS]));
 }
