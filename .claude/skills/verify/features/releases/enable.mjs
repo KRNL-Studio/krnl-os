@@ -10,7 +10,7 @@
 import https from 'node:https';
 import fs from 'node:fs';
 import { fixtureSecret } from '../../environment.mjs';
-import { createStandin } from './provision-standin.mjs';
+import { createStandin } from '../../../../../hub/tests/helpers/provision-standin.mjs';
 
 const ORIGIN = process.env.ATLAS_VERIFY_WHAT_CHANGED_ORIGIN;
 const PORT = Number(new URL(ORIGIN).port);
