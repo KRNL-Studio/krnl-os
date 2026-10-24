@@ -211,6 +211,8 @@ export const cascade: Record<TableNames, Entry> = {
   databaseForms: { parents: [under('databases', 'by_databaseId', 'databaseId')] },
   databaseTemplates: { parents: [under('databases', 'by_databaseId', 'databaseId')] },
   databaseConfirmations: { parents: [under('databases', 'by_databaseId', 'databaseId')] },
+  databaseImports: { parents: [under('databases', 'by_databaseId', 'databaseId')] },
+  databaseImportChunks: { parents: [under('databaseImports', 'by_importId_and_offset', 'importId')] },
   databaseChanges: {
     parents: [under('databases', 'by_databaseId_and_batchId', 'databaseId')],
     references: {

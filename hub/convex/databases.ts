@@ -4,6 +4,7 @@ import { internal } from './_generated/api';
 import type { Doc, Id } from './_generated/dataModel';
 import { access, assertCanAt, atLeast, fail, memberOf, requireMember, type Level } from './lib/access';
 import { visibleFolder } from './folders';
+import { takeVisible } from './lib/scan';
 import { databaseProperty } from './schema';
 import {
   validateCell,
@@ -1035,6 +1036,8 @@ export const refreshTimeFormulas = internalMutation({
     return null;
   },
 });
+/** Changes read to count a batch's rows; past it the count shows "N+". */
+const BATCH_COUNT_BUDGET = 5000;
 export const history = query({
   args: { databaseId: v.id('databases'), rowId: v.id('databaseRows'), cursor: v.optional(v.string()) },
   returns: v.any(),
@@ -1048,21 +1051,31 @@ export const history = query({
       .filter((q) => q.neq(q.field('pending'), true))
       .order('desc')
       .paginate({ numItems: 100, cursor: a.cursor ?? null });
-    // How many rows each batch touched, so the row page can say what "Undo" reverts. A sample of
-    // changes is counted; `batchMore` says the batch is larger than the sample shows.
+    // How many rows each batch would still revert, so the row page can say what "Undo" does. Only
+    // the changes Undo acts on count: not ones already undone, derived from another change, still
+    // pending, or written by an undo. A sample is counted; `batchMore` says the batch is larger.
     const batches = new Map<string, { rows: number; more: boolean }>();
+    const revertable = (c: Doc<'databaseChanges'>) => !c.undoneBy && !c.pending && !c.derived && !c.undo;
     for (const batchId of new Set(page.page.map((c) => c.batchId))) {
       // Older changes have no undoDatabaseId; undo reads those by databaseId, and so does this count.
-      let sample = await ctx.db
-        .query('databaseChanges')
-        .withIndex('by_undoDatabaseId_and_batchId', (q) => q.eq('undoDatabaseId', a.databaseId).eq('batchId', batchId))
-        .take(501);
-      if (!sample.length)
-        sample = await ctx.db
+      let sample = await takeVisible(
+        ctx.db
           .query('databaseChanges')
-          .withIndex('by_databaseId_and_batchId', (q) => q.eq('databaseId', a.databaseId).eq('batchId', batchId))
-          .take(501);
-      batches.set(batchId, { rows: new Set(sample.map((c) => c.rowId)).size, more: sample.length > 500 });
+          .withIndex('by_undoDatabaseId_and_batchId', (q) => q.eq('undoDatabaseId', a.databaseId).eq('batchId', batchId)),
+        500,
+        revertable,
+        BATCH_COUNT_BUDGET,
+      );
+      if (!sample.rows.length && !sample.truncated)
+        sample = await takeVisible(
+          ctx.db
+            .query('databaseChanges')
+            .withIndex('by_databaseId_and_batchId', (q) => q.eq('databaseId', a.databaseId).eq('batchId', batchId)),
+          500,
+          revertable,
+          BATCH_COUNT_BUDGET,
+        );
+      batches.set(batchId, { rows: new Set(sample.rows.map((c) => c.rowId)).size, more: sample.truncated });
     }
     return {
       ...page,

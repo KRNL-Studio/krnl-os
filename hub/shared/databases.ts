@@ -245,10 +245,20 @@ export function validDate(s?: string) {
     new Date(`${s.slice(0, 10)}T00:00:00Z`).toISOString().slice(0, 10) === s.slice(0, 10)
   );
 }
-export function parseCell(text: string, property: Property): CellValue {
-  if (computed(property.type)) return parseCell(text, { ...property, type: resultType(property) });
+/**
+ * `strict` is for text typed by a program (an agent's tool call), where nobody can be asked what they
+ * meant. A number that reads two ways is refused instead of guessed: "1,5" is one and a half in some
+ * countries and fifteen in others, and "7 000" is seven thousand or two numbers. Spreadsheets, CSV files
+ * and pasted cells keep their lenient reading, since people write "1,25,000" and exports produce it.
+ */
+export function parseCell(text: string, property: Property, options: { strict?: boolean } = {}): CellValue {
+  if (computed(property.type)) return parseCell(text, { ...property, type: resultType(property) }, options);
   if (!text.trim()) return property.type === 'title' ? 'Untitled' : null;
   if (property.type === 'number') {
+    if (options.strict && !/^[+-]?[₹$]?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?%?$/.test(text.trim()))
+      throw new Error(
+        `${property.name} needs a plain number such as 1.5 or 7000. "${text.trim().slice(0, 40)}" can be read more than one way: use a dot for decimals and no commas or spaces.`,
+      );
     const cleaned = text.replace(/[₹$,%\s]/g, '');
     if (!cleaned) throw new Error(`${property.name} needs a number`);
     const value = Number(cleaned);

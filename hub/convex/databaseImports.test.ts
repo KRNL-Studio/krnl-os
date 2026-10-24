@@ -1,0 +1,157 @@
+import { expect, test } from 'vitest';
+import { api } from './_generated/api';
+import type { Id } from './_generated/dataModel';
+import { setup, signIn } from '../tests/setup';
+import { readCsv } from '../shared/databaseCsv';
+import { importMapping } from '../shared/databaseImport';
+import type { Property } from '../shared/databases';
+
+const option = (id: string, name: string) => ({ id, name, color: 'blue' });
+const properties: Property[] = [
+  { id: 'title', name: 'Name', type: 'title' },
+  { id: 'email', name: 'Email', type: 'email' },
+  { id: 'stage', name: 'Stage', type: 'select', settings: { options: [option('new', 'New'), option('won', 'Won')] } },
+  { id: 'deal', name: 'Deal value', type: 'number' },
+  { id: 'score', name: 'Score', type: 'number' },
+  { id: 'follow', name: 'Follow up on', type: 'date' },
+  { id: 'tags', name: 'Tags', type: 'multi_select', settings: { options: [option('hot', 'hot'), option('cold', 'cold')] } },
+];
+
+async function world() {
+  const t = setup();
+  const owner = await signIn(t, 'Owner');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Imports' });
+  const databaseId = await owner.mutation(api.databases.create, { workspaceId, name: 'Leads', properties });
+  return { t, owner, databaseId, workspaceId };
+}
+type World = Awaited<ReturnType<typeof world>>;
+const propertiesOf = (t: World['t'], databaseId: Id<'databases'>) =>
+  t.run(async (ctx) => (await ctx.db.get('databases', databaseId))!.properties as Property[]);
+
+/** What the import dialog does: map the columns, send the rows in chunks, start the job, wait for it. */
+async function importCsv(
+  { t, owner, databaseId }: Pick<World, 't' | 'owner' | 'databaseId'>,
+  text: string,
+  options: { keyProperty?: string; chunk?: number } = {},
+) {
+  const csv = readCsv(text);
+  let next = 0;
+  const current = await propertiesOf(t, databaseId);
+  const mapping = importMapping(csv, current, () => `p_new${Date.now()}_${next++}`);
+  const newProperties = mapping.filter((p): p is Property => !!p && !current.some((old) => old.id === p.id));
+  const batchId = `batch-${Math.random().toString(36).slice(2)}`;
+  const importId = await owner.mutation(api.databaseImports.start, {
+    databaseId,
+    batchId,
+    total: csv.records.length,
+    columns: mapping.map((p) => p?.id ?? null),
+    newProperties,
+    ...(options.keyProperty ? { keyProperty: options.keyProperty } : {}),
+  });
+  const size = options.chunk ?? 500;
+  for (let offset = 0; offset < csv.records.length; offset += size)
+    await owner.mutation(api.databaseImports.addChunk, { importId, offset, records: csv.records.slice(offset, offset + size) });
+  await owner.mutation(api.databaseImports.run, { importId });
+  await t.finishAllScheduledFunctions(() => {});
+  return { importId, batchId, job: await owner.query(api.databaseImports.get, { importId }) };
+}
+const titles = async (owner: World['owner'], databaseId: Id<'databases'>) =>
+  (await owner.query(api.databases.view, { databaseId, request: { limit: 500 } })).rows.map((r: any) => r.values.title).sort();
+
+// The audit file: 28 rows by 8 columns, with blank follow-up dates and scores.
+const header = 'Name,Email,Stage,Deal value,Score,Follow up on,Tags,Notes';
+function auditFile(rows = 28) {
+  const lines = [header];
+  for (let i = 1; i <= rows; i++)
+    lines.push(`Lead ${i},lead${i}@example.com,${i % 2 ? 'New' : 'Won'},${i * 100},${i % 3 ? '' : '0.5'},${i % 4 ? '' : '2026-12-01'},hot,note ${i}`);
+  return lines.join('\n');
+}
+
+test('a 28 row file with blank dates and scores ends as done, with every row added', async () => {
+  const w = await world();
+  const { job, batchId } = await importCsv(w, auditFile());
+  expect(job).toMatchObject({ status: 'done', total: 28, done: 28, added: 28, updated: 0, errorCount: 0 });
+  expect(await titles(w.owner, w.databaseId)).toHaveLength(28);
+  const rows = (await w.owner.query(api.databases.view, { databaseId: w.databaseId, request: { limit: 500 } })).rows;
+  const first = rows.find((r: any) => r.values.title === 'Lead 1');
+  expect(first?.values).toMatchObject({ deal: 100, score: null, follow: null });
+  // The Notes column was new: it became a property, and the rows carry it.
+  expect((await propertiesOf(w.t, w.databaseId)).map((p) => p.name)).toContain('Notes');
+  // One batch, so Undo reverts the import as a whole.
+  const undone = await w.owner.mutation(api.databases.undo, { databaseId: w.databaseId, batchId, undoId: 'undo-import' });
+  expect(undone).toMatchObject({ restored: 28, conflicts: 0 });
+  expect(await titles(w.owner, w.databaseId)).toHaveLength(0);
+});
+
+test('a file with bad rows ends as failed, names each row and its cell, and writes nothing', async () => {
+  const w = await world();
+  const text = [
+    header,
+    'Fine,fine@example.com,New,100,0.5,2026-11-01,hot,ok',
+    'Bad number,badnum@example.com,New,abc,0.1,2026-11-03,cold,x',
+    'Bad date,baddate@example.com,New,100,0.2,31/12/2026,cold,x',
+    'Unknown stage,stage@example.com,Maybe,100,0.2,2026-11-05,cold,x',
+  ].join('\n');
+  const { job } = await importCsv(w, text);
+  expect(job.status).toBe('failed');
+  expect(job).toMatchObject({ errorCount: 3, added: 0 });
+  expect(job.message).toContain('Nothing was imported');
+  expect(job.errors).toEqual([
+    { row: 3, message: expect.stringContaining('Deal value') },
+    { row: 4, message: expect.stringContaining('Follow up on') },
+    { row: 5, message: expect.stringContaining('Stage') },
+  ]);
+  expect(await titles(w.owner, w.databaseId)).toEqual([]);
+  // The dialog finds the same ending when it opens again.
+  expect(await w.owner.query(api.databaseImports.latest, { databaseId: w.databaseId })).toMatchObject({ status: 'failed', errorCount: 3 });
+});
+
+test('rows go in chunks, and a key column updates the rows an earlier import added', async () => {
+  const w = await world();
+  const first = await importCsv(w, auditFile(1200), { chunk: 400 });
+  expect(first.job).toMatchObject({ status: 'done', added: 1200 });
+  const again = auditFile(1210).replace(/note (\d+)/g, 'again $1');
+  const second = await importCsv(w, again, { keyProperty: 'email' });
+  expect(second.job).toMatchObject({ status: 'done', added: 10, updated: 1200 });
+  expect((await w.t.run((ctx) => ctx.db.get('databases', w.databaseId)))!.rowCount).toBe(1210);
+});
+
+test('a write the check could not foresee ends the import as failed, with the reason', async () => {
+  const w = await world();
+  await w.owner.mutation(api.databases.rowsAdd, {
+    databaseId: w.databaseId,
+    rows: [
+      { title: 'One', email: 'same@example.com' },
+      { title: 'Two', email: 'same@example.com' },
+    ],
+  });
+  const { job } = await importCsv(w, `${header}\nThree,same@example.com,New,1,0.1,,hot,x`, { keyProperty: 'email' });
+  expect(job).toMatchObject({ status: 'failed', added: 0 });
+  expect(job.message).toContain('Key matches several rows');
+  expect(await titles(w.owner, w.databaseId)).toEqual(['One', 'Two']);
+});
+
+test('one import runs at a time, and only its owner can see it or feed it rows', async () => {
+  const w = await world();
+  const other = await signIn(w.t, 'Other');
+  const start = (who: World['owner']) =>
+    who.mutation(api.databaseImports.start, {
+      databaseId: w.databaseId,
+      batchId: 'b',
+      total: 1,
+      columns: ['title'],
+      newProperties: [],
+    });
+  const importId = await start(w.owner);
+  await expect(start(w.owner)).rejects.toThrow(/still running/);
+  await expect(other.query(api.databaseImports.get, { importId })).rejects.toThrow();
+  await expect(other.mutation(api.databaseImports.addChunk, { importId, offset: 0, records: [['x']] })).rejects.toThrow();
+  // Rows must arrive in order, and a chunk sent twice is kept once.
+  await expect(w.owner.mutation(api.databaseImports.addChunk, { importId, offset: 5, records: [['x']] })).rejects.toThrow(/out of order/);
+  await w.owner.mutation(api.databaseImports.addChunk, { importId, offset: 0, records: [['Only']] });
+  expect(await w.owner.mutation(api.databaseImports.addChunk, { importId, offset: 0, records: [['Only']] })).toEqual({ received: 1 });
+  await w.owner.mutation(api.databaseImports.cancel, { importId });
+  expect(await w.owner.query(api.databaseImports.get, { importId })).toMatchObject({ status: 'failed', message: 'The import was cancelled.' });
+  // Cancelled, so the next one may start.
+  await start(w.owner);
+});

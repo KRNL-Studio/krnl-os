@@ -89,6 +89,8 @@ export const APP_NUMBERS: Record<string, number> = {
   clientErrors: 10200,
   deletions: 10210,
   ssoCodes: 10220,
+  databaseImports: 10250,
+  databaseImportChunks: 10251,
 };
 // Tables added to the app's schema after the move get numbers from here up.
 const NEXT_APP_NUMBER = 10100;
