@@ -21,6 +21,7 @@ import { purgeRpcCalls, rpcCaller, takeRpcCalls } from './rpcLimit';
 import { requestIdOf, withRequestId } from './requestLog';
 import { databaseReachable, engineSchema } from './engine/runtime';
 import { configuredMcpOrigin, mcpResource } from './mcpConfig';
+import { checkConfig } from './configCheck';
 import { createTools } from '../public/agent/atlas-tools.mjs';
 import { appModules, moduleLoaders } from './modules';
 
@@ -164,19 +165,32 @@ export async function handle(req: Request, opts: HandlerOptions = {}): Promise<R
   }
 }
 
-/** Health: the function is up and its database answers, within a few seconds. */
-async function health(): Promise<Response> {
+/** The cron secret, as Vercel's cron and the deploy script send it. */
+const isCron = (req: Request) => {
+  const want = process.env.CRON_SECRET;
+  return !!want && req.headers.get('authorization') === `Bearer ${want}`;
+};
+
+/** Health: the function is up and its database answers, within a few seconds. With `?deep=1` (and the
+ *  cron secret) it also checks its own configuration (server/configCheck.ts) and answers 503, naming
+ *  each problem in `config`, when something is missing. */
+async function health(req: Request): Promise<Response> {
+  const deep = new URL(req.url).searchParams.get('deep') === '1';
+  if (deep && !isCron(req)) return json({ error: 'forbidden' }, 403);
   const started = Date.now();
   try {
     await Promise.race([
       databaseReachable(),
       new Promise((_, reject) => setTimeout(() => reject(new Error('timed out')), 3000).unref?.()),
     ]);
-    return json({ ok: true, database: 'ok', ms: Date.now() - started });
   } catch (err) {
     console.error('[health] database check failed', err);
     return json({ ok: false, database: 'unreachable' }, 503);
   }
+  const ms = Date.now() - started;
+  if (!deep) return json({ ok: true, database: 'ok', ms });
+  const config = await checkConfig(process.env);
+  return json({ ok: !config.length, database: 'ok', ms, config }, config.length ? 503 : 200);
 }
 
 async function route(req: Request, opts: HandlerOptions): Promise<Response> {
@@ -313,8 +327,7 @@ async function route(req: Request, opts: HandlerOptions): Promise<Response> {
     if (path === '/api/storage/upload' && req.method === 'POST') return await handleUpload(db, SCHEMA, process.env.ATLAS_TOPIC_SECRET!, req, files);
     if (path.startsWith('/api/storage/') && req.method === 'GET') return await serveFile(db, SCHEMA, decodeURIComponent(path.slice('/api/storage/'.length)), req, process.env.ATLAS_TOPIC_SECRET ?? '', files);
     if (path === '/api/jobs') {
-      const want = process.env.CRON_SECRET;
-      if (!want || req.headers.get('authorization') !== `Bearer ${want}`) return json({ error: 'forbidden' }, 403);
+      if (!isCron(req)) return json({ error: 'forbidden' }, 403);
       await purgeRpcCalls(db, engineSchema()).catch((error) => console.error('rpc limit purge failed', error));
       // Upload and file housekeeping never holds back the scheduled functions.
       await cleanupExpiredUploads(db, SCHEMA).catch((error) => console.error('upload cleanup failed', error));
@@ -322,7 +335,7 @@ async function route(req: Request, opts: HandlerOptions): Promise<Response> {
       await sweepFiles(db, SCHEMA, files).catch((error) => console.error('file sweep failed', error));
       return json({ ran: await runDueJobs() });
     }
-    if (path === '/api/health') return await health();
+    if (path === '/api/health') return await health(req);
     // A pass to listen on Realtime (server/realtime.ts): for the signed-in person, or for the agent
     // kit's device key. It names the workspaces the caller is a member of now.
     if (path === '/api/realtime-token' && req.method === 'POST') {

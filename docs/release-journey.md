@@ -1,6 +1,6 @@
 # From an issue to a reviewed release
 
-Choose one KRNL OS project and one what changed? product. Link that product from the project's **Releases** page (**Link a product**). The server needs `WHAT_CHANGED_ORIGINS`, `WHAT_CHANGED_ENCRYPTION_KEY` and `ATLAS_PUBLIC_URL`. An owner supplies a product-scoped what changed? credential. The credential stays encrypted on the server. Linking grants no broader product access than the current project membership allows.
+Choose one KRNL OS project and one what changed? product. Link that product from the project's **Releases** page (**Link a product**). The server needs `WHAT_CHANGED_ENCRYPTION_KEY` and `ATLAS_PUBLIC_URL`. `https://changes.krnl.studio` is approved already; `WHAT_CHANGED_ORIGINS` only adds other addresses. An owner supplies a product-scoped what changed? credential. The credential stays encrypted on the server. Linking grants no broader product access than the current project membership allows.
 
 ## Capture one completed issue
 
