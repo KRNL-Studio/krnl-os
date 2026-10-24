@@ -1,10 +1,11 @@
 import { v } from 'convex/values';
 import { mutation, query } from './_generated/server';
 import schema, { perms as permsV, role as roleV } from './schema';
-import { atLeast, clearGrants, currentMembers, FEATURES, fail, isAdmin, memberOf, permsFor, requireMember, visibleProjectIds } from './lib/access';
+import { atLeast, clearGrants, currentMembers, FEATURES, fail, isAdmin, keyAgents, memberOf, permsFor, requireMember, visibleProjectIds } from './lib/access';
 import { agentInProject, directoryOf } from './lib/directory';
 import { takeVisible } from './lib/scan';
-import type { QueryCtx } from './_generated/server';
+import { disconnectKey } from './keys';
+import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 
 const memberOut = v.object({
@@ -223,12 +224,112 @@ export const remove = mutation({
       if (!self && me.role !== 'owner') fail('forbidden', 'Only an owner can remove an owner');
       await assertAnotherOwner(ctx, target);
     }
-    // Authorship stays attached to the member row, so it is marked, not deleted.
-    await ctx.db.patch('members', memberId, { removed: true });
-    await clearGrants(ctx, memberId);
+    await endMembership(ctx, target);
     return null;
   },
 });
+
+/** Leave a workspace. A sole owner cannot: they make someone else an owner first. */
+export const leave = mutation({
+  args: { workspaceId: v.id('workspaces') },
+  returns: v.null(),
+  handler: async (ctx, { workspaceId }) => {
+    const me = await requireMember(ctx, workspaceId);
+    if (me.kind !== 'human') fail('forbidden', 'Only a person can leave a workspace');
+    if (me.role === 'owner') await assertAnotherOwner(ctx, me);
+    await endMembership(ctx, me);
+    return null;
+  },
+});
+
+const ASKER_LEFT = 'Not started: whoever asked for it left the workspace.';
+
+/**
+ * Someone stops being a member, by leaving or by being removed. The member row stays, marked, so what
+ * they wrote stays under their name. For a person, everything that acted for them is revoked, not just
+ * refused while they are out, so a person let back in with a room code comes back to none of it:
+ * - the device keys they made, invited agents' keys included, with the agents on them and the runs
+ *   waiting there (runs going there stop with the key);
+ * - codes for connecting a device that were not used, and the room codes they made;
+ * - their MCP connections and their dev mode sign-ins;
+ * - runs they asked for that have not started. A run of theirs already going on someone else's device
+ *   reaches nothing from now on (lib/access.ts partiesFor).
+ * Database forms they published take no answers while they are out (databaseForms.ts `active`).
+ */
+async function endMembership(ctx: MutationCtx, m: Doc<'members'>) {
+  await ctx.db.patch('members', m._id, { removed: true });
+  await clearGrants(ctx, m._id);
+  if (m.kind !== 'human') return;
+  const workspaceId = m.workspaceId;
+  const now = Date.now();
+  // Each loop takes a batch, and changes every row in it so that the next read no longer finds it.
+  for (;;) {
+    const keys = await ctx.db
+      .query('apiKeys')
+      .withIndex('by_workspaceId', (q) => q.eq('workspaceId', workspaceId))
+      .filter((q) => q.and(q.eq(q.field('createdBy'), m._id), q.neq(q.field('revoked'), true)))
+      .take(100);
+    if (!keys.length) break;
+    for (const key of keys) {
+      for (;;) {
+        const agents = await keyAgents(ctx, key._id, workspaceId).take(200);
+        if (!agents.length) break;
+        for (const agent of agents) {
+          await ctx.db.patch('members', agent._id, { removed: true });
+          await clearGrants(ctx, agent._id);
+        }
+      }
+      await disconnectKey(ctx, key);
+    }
+  }
+  for (;;) {
+    const pairings = await ctx.db
+      .query('pairings')
+      .withIndex('by_workspaceId', (q) => q.eq('workspaceId', workspaceId))
+      .filter((q) => q.and(q.eq(q.field('createdBy'), m._id), q.eq(q.field('keyId'), undefined)))
+      .take(200);
+    if (!pairings.length) break;
+    for (const p of pairings) await ctx.db.delete('pairings', p._id);
+  }
+  for (;;) {
+    const codes = await ctx.db
+      .query('roomCodes')
+      .withIndex('by_workspaceId', (q) => q.eq('workspaceId', workspaceId))
+      .filter((q) => q.and(q.eq(q.field('createdBy'), m._id), q.eq(q.field('revoked'), false)))
+      .take(200);
+    if (!codes.length) break;
+    for (const c of codes) await ctx.db.patch('roomCodes', c._id, { revoked: true });
+  }
+  if (m.userId)
+    for (;;) {
+      const grants = await ctx.db
+        .query('mcpGrants')
+        .withIndex('by_userId', (q) => q.eq('userId', m.userId!))
+        .filter((q) => q.and(q.eq(q.field('memberId'), m._id), q.eq(q.field('revokedAt'), undefined)))
+        .take(200);
+      if (!grants.length) break;
+      for (const g of grants) await ctx.db.patch('mcpGrants', g._id, { revokedAt: now });
+    }
+  for (;;) {
+    const signIns = await ctx.db
+      .query('siteConnections')
+      .withIndex('by_memberId', (q) => q.eq('memberId', m._id))
+      .filter((q) => q.eq(q.field('revokedAt'), undefined))
+      .take(200);
+    if (!signIns.length) break;
+    for (const c of signIns) await ctx.db.patch('siteConnections', c._id, { revokedAt: now });
+  }
+  for (;;) {
+    const asked = await ctx.db
+      .query('runs')
+      .withIndex('by_workspaceId_and_status', (q) => q.eq('workspaceId', workspaceId).eq('status', 'queued'))
+      .filter((q) => q.or(q.eq(q.field('requestedBy'), m._id), q.eq(q.field('starterId'), m._id)))
+      .take(200);
+    if (!asked.length) break;
+    // Whoever asked is the one leaving, so there is nobody to tell.
+    for (const run of asked) await ctx.db.patch('runs', run._id, { status: 'failed', endedAt: now, tail: ASKER_LEFT });
+  }
+}
 
 async function assertAnotherOwner(ctx: Parameters<typeof requireMember>[0], target: { _id: Id<'members'>; workspaceId: Id<'workspaces'> }) {
   const humans = await ctx.db

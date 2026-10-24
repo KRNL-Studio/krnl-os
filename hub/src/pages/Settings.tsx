@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
-import { NavLink, useParams } from 'react-router';
+import { NavLink, useNavigate, useParams } from 'react-router';
 import { formatDistanceToNowStrict } from 'date-fns';
 import { Monitor, Moon, Plus, Sun } from 'lucide-react';
 import { toast } from 'sonner';
@@ -128,7 +128,46 @@ function General() {
           </form>
         </Section>
       )}
+      <LeaveWorkspace />
     </>
+  );
+}
+
+function LeaveWorkspace() {
+  const w = useWorkspace();
+  const rows = useQuery(api.members.list, { workspaceId: w.workspace._id });
+  const leave = useMutation(api.members.leave);
+  const navigate = useNavigate();
+  const [asking, setAsking] = useState(false);
+  const name = w.workspace.name;
+  const owners = rows?.filter((r) => r.member.kind === 'human' && r.member.role === 'owner').length ?? 0;
+  const soleOwner = w.me.role === 'owner' && owners <= 1;
+  return (
+    <Section
+      title="Leave workspace"
+      desc={
+        soleOwner
+          ? `You are the only owner of ${name}. Make someone else an owner in Members & access first.`
+          : `You lose access to ${name} and everything in it. What you wrote stays, under your name.`
+      }
+    >
+      <Button variant="outline" aria-haspopup="dialog" disabled={!rows || soleOwner} onClick={() => setAsking(true)}>
+        Leave workspace
+      </Button>
+      <ConfirmDialog
+        open={asking}
+        onOpenChange={setAsking}
+        title={`Leave ${name}?`}
+        description={`You lose access to ${name} and everything in it. Devices you connected to it are disconnected, and their agents leave with you. Your MCP connections and dev mode sign-ins for it stop working, and runs you asked for that have not started are cancelled. What you wrote stays, under your name. To come back, you need a new room code.`}
+        confirmLabel="Leave"
+        destructive
+        onConfirm={async () => {
+          await leave({ workspaceId: w.workspace._id });
+          toast.success(`You left ${name}`);
+          navigate('/', { replace: true });
+        }}
+      />
+    </Section>
   );
 }
 
@@ -354,7 +393,7 @@ function RemoveMember({ row, onRemoved }: { row: Row; onRemoved: () => void }) {
         description={
           kind === 'agent'
             ? `${name} loses access to ${w.workspace.name}. What it wrote stays under its name.`
-            : `${name} loses access to ${w.workspace.name} and everything in it. What they wrote stays under their name. They can come back only with a new room code.`
+            : `${name} loses access to ${w.workspace.name} and everything in it. Devices they connected to it are disconnected, and their agents leave too. What they wrote stays under their name. They can come back only with a new room code.`
         }
         confirmLabel="Remove"
         destructive

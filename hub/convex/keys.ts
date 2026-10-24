@@ -3,6 +3,7 @@ import { RateLimiter, MINUTE } from '@convex-dev/rate-limiter';
 import { components } from './_generated/api';
 import { internalMutation, internalQuery, mutation, query } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
+import type { Doc } from './_generated/dataModel';
 import { perms as permsV } from './schema';
 import { ALL_EDIT, currentMembers, fail, isAdmin, keyAgents, requireMember } from './lib/access';
 import { takeVisible } from './lib/scan';
@@ -201,13 +202,24 @@ export const revoke = mutation({
     if (!k) fail('not_found', 'No such key');
     const me = await requireMember(ctx, k.workspaceId);
     if (!isAdmin(me)) fail('forbidden', 'Only an owner or admin can revoke keys');
-    await ctx.db.patch('apiKeys', keyId, { revoked: true });
-    // Runs waiting for this device will never start: they end now, and whoever asked hears.
-    const waiting = await ctx.db.query('runs').withIndex('by_deviceKeyId_and_status', (q) => q.eq('deviceKeyId', keyId).eq('status', 'queued')).take(200);
-    for (const run of waiting) await failQueued(ctx, run, DISCONNECTED);
+    await disconnectKey(ctx, k);
     return null;
   },
 });
+
+/** A device's key stops working. Runs waiting for the device will never start: they end now, and whoever
+ *  asked hears. Runs going on it stop too, because a run's token works only while its device's key does. */
+export async function disconnectKey(ctx: MutationCtx, key: Doc<'apiKeys'>) {
+  if (!key.revoked) await ctx.db.patch('apiKeys', key._id, { revoked: true });
+  for (;;) {
+    const waiting = await ctx.db
+      .query('runs')
+      .withIndex('by_deviceKeyId_and_status', (q) => q.eq('deviceKeyId', key._id).eq('status', 'queued'))
+      .take(200);
+    if (!waiting.length) return;
+    for (const run of waiting) await failQueued(ctx, run, DISCONNECTED);
+  }
+}
 
 /** The key behind a bearer token, if it is live. */
 export async function keyFor(ctx: QueryCtx | MutationCtx, tokenHash: string) {

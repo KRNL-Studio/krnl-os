@@ -561,7 +561,9 @@ export default defineSchema({
     revokedAt: v.optional(v.number()),
   })
     .index('by_tokenHash', ['tokenHash'])
-    .index('by_siteId_and_memberId', ['siteId', 'memberId']),
+    .index('by_siteId_and_memberId', ['siteId', 'memberId'])
+    // A member's sign-ins on every site, for revoking them when they leave (members.ts endMembership).
+    .index('by_memberId', ['memberId']),
 
   // Where on a site someone pointed. The issue says what is wrong; the pin says where.
   pins: defineTable({
