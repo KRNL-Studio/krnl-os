@@ -35,6 +35,7 @@ import { linksOf } from './github';
 import { closestProject, insertProject, projectNamed, workspaceProjects } from './lib/projectKeys';
 import { claimsOf } from './lib/media';
 import { pinsForAgent } from './devmode';
+import { branchName } from '../shared/branchName';
 
 type Ctx = MutationCtx;
 type Args = Record<string, unknown>;
@@ -975,7 +976,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       ),
       ...(full ? {
         otherAgents: others,
-        howTo: 'Claim an issue before working (issue_update {claim:true}). Post kind "result" when done; a question with needs_reply when blocked. Mark inbox items done with the done tool.',
+        howTo: 'Claim an issue before working (issue_update {claim:true}); it returns a branch name to use. Put the issue key in the PR title. Post kind "result" when done; a question with needs_reply when blocked. Mark inbox items done with the done tool.',
       } : {}),
     };
   },
@@ -1240,7 +1241,10 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     });
     const comment = str(a, 'comment');
     if (comment) await commentOn(ctx, me, i._id, await linkMentions(ctx, me, comment));
-    return issueOut(ctx, (await ctx.db.get('issues', i._id))!, access(ctx, me));
+    const out = await issueOut(ctx, (await ctx.db.get('issues', i._id))!, access(ctx, me));
+    // Claiming is the start of the work, which is when a branch gets named. GitHub links a pull request to
+    // an issue by its key in the branch, title or body, so give the agent a branch that carries it.
+    return a.claim === true ? { ...out, suggested_branch: branchName(out.key, out.title), reminder: `Put ${out.key} in the PR title` } : out;
   },
 
   async work_queue(ctx, me, a) {

@@ -75,7 +75,7 @@ function preamble(agent: Doc<'members'>, by: Doc<'members'>, where: string, issu
       ? `${by.name} is an agent, so this is hand-off ${depth} of ${MAX_HANDOFFS} in a chain of agents. ${depth < MAX_HANDOFFS ? 'Mentioning another agent hands off again.' : 'An agent you mention will not start: tell a person instead.'}`
       : '',
     agent.agent?.instructions ? `Your standing instructions:\n${agent.agent.instructions}\n` : '',
-    issueKey ? `It is about issue ${issueKey}.` : '',
+    issueKey ? `It is about issue ${issueKey}. Put ${issueKey} in the title of any pull request you open.` : '',
     `Use the KRNL OS tools: call checkin as "${agent.name}" first${issueKey ? `, claim ${issueKey} with issue_update {claim: true}` : ''},`,
     'post a result with post {kind: "result"} when you finish, or a question with needs_reply if you are blocked.',
   ]
