@@ -49,7 +49,30 @@ export type Link =
   | { parent: TableNames; index: string; eq: Record<string, string>; keep?: string }
   | { parent: TableNames; held: string };
 
+/**
+ * What an export does with a table (convex/exports.ts). Every table says, so a table cannot be added
+ * without saying whether its rows leave the server, to whom, and which of their fields never do.
+ * - `in` says whose export carries the rows: a workspace's (owners and admins), or a person's own.
+ *   They are read under the exporter's access, so what is exported is never more than the app shows.
+ * - `never` names the fields removed from every row first: hashes, sealed credentials, codes, anything
+ *   that is a secret or is used for sign-in. tests/purge-map.test.ts fails on a secret-looking field
+ *   that is neither here nor in a skipped table.
+ * - `skip` leaves the table out, and says why.
+ */
+export type ExportRule = { in: readonly ('workspace' | 'personal')[]; never: readonly string[] } | { skip: string };
+
+/** Rows that go in a workspace export, and only there. */
+const workspaceRows = (...never: string[]): ExportRule => ({ in: ['workspace'], never });
+/** Rows that go in a person's own export, and only there. */
+const ownRows = (...never: string[]): ExportRule => ({ in: ['personal'], never });
+/** Rows that go in both: a workspace export, and the export of the person they are about or by. */
+const sharedRows = (...never: string[]): ExportRule => ({ in: ['workspace', 'personal'], never });
+/** A table no export carries. */
+const leftOut = (skip: string): ExportRule => ({ skip });
+
 export type Entry = {
+  /** What the export does with this table. */
+  export: ExportRule;
   /** The kind of purge that can start at this table. */
   root?: RootKind;
   /** The ways its rows are found from a parent. Every one is walked, in this order. */
@@ -80,17 +103,41 @@ const inFolder = under('folders', 'by_folderId', 'folderId');
  */
 export const cascade: Record<TableNames, Entry> = {
   // Ways in: keys, connections, codes and grants.
-  apiKeys: { parents: [inWorkspace('by_workspaceId')] },
-  runRefusals: { parents: [under('apiKeys', 'by_deviceKeyId_and_starterId', 'deviceKeyId')] },
-  mcpGrants: { parents: [under('users', 'by_userId', 'userId'), inWorkspace('by_workspaceId')] },
-  mcpCodes: { parents: [under('mcpGrants', 'by_grantId', 'grantId')] },
-  mcpTokens: { parents: [under('mcpGrants', 'by_grantId', 'grantId')] },
-  pairings: { parents: [inWorkspace('by_workspaceId')] },
-  roomCodes: { parents: [inWorkspace('by_workspaceId'), inProject('by_workspaceId_and_projectId')] },
-  grants: { parents: [inWorkspace('by_workspaceId_and_projectId'), inProject('by_workspaceId_and_projectId')] },
+  apiKeys: { export: workspaceRows('tokenHash', 'hint'), parents: [inWorkspace('by_workspaceId')] },
+  runRefusals: {
+    export: leftOut('a receipt that a run was refused for someone; the app shows it nowhere'),
+    parents: [under('apiKeys', 'by_deviceKeyId_and_starterId', 'deviceKeyId')],
+  },
+  mcpGrants: {
+    export: leftOut(
+      'a connection belongs to the person who approved it, and only they see it; its codes and tokens are secrets',
+    ),
+    parents: [under('users', 'by_userId', 'userId'), inWorkspace('by_workspaceId')],
+  },
+  mcpCodes: {
+    export: leftOut('secrets only: hashed one-time codes'),
+    parents: [under('mcpGrants', 'by_grantId', 'grantId')],
+  },
+  mcpTokens: {
+    export: leftOut('secrets only: hashed access and refresh tokens'),
+    parents: [under('mcpGrants', 'by_grantId', 'grantId')],
+  },
+  pairings: {
+    export: leftOut('a one-time device code that lapses in minutes: a hash and a label, no content'),
+    parents: [inWorkspace('by_workspaceId')],
+  },
+  roomCodes: {
+    export: workspaceRows('code', 'display'),
+    parents: [inWorkspace('by_workspaceId'), inProject('by_workspaceId_and_projectId')],
+  },
+  grants: {
+    export: workspaceRows(),
+    parents: [inWorkspace('by_workspaceId_and_projectId'), inProject('by_workspaceId_and_projectId')],
+  },
 
   // People and their devices.
   members: {
+    export: sharedRows(),
     parents: [
       inWorkspace('by_workspaceId_and_kind'),
       {
@@ -101,10 +148,17 @@ export const cascade: Record<TableNames, Entry> = {
       },
     ],
   },
-  agentStatus: { parents: [inWorkspace('by_workspaceId')] },
-  agentSessions: { parents: [under('members', 'by_agentId_and_conversation_and_audience', 'agentId')] },
+  agentStatus: {
+    export: leftOut('what an agent is doing right now; rebuilt when it checks in'),
+    parents: [inWorkspace('by_workspaceId')],
+  },
+  agentSessions: {
+    export: leftOut('the resume ids of agent conversations on a device; the app shows them nowhere'),
+    parents: [under('members', 'by_agentId_and_conversation_and_audience', 'agentId')],
+  },
   // The inbox. An item goes with whatever it points at, as well as with the person it was for.
   notifications: {
+    export: leftOut("each person's inbox: only its recipient sees it"),
     parents: [
       under('members', 'by_recipientId_and_doneAt', 'recipientId'),
       under('messages', 'by_messageId', 'messageId'),
@@ -116,8 +170,13 @@ export const cascade: Record<TableNames, Entry> = {
   },
 
   // Projects, and the folders that group what is in them.
-  projects: { root: 'project', parents: [inWorkspace('by_workspaceId_and_order')] },
+  projects: {
+    export: workspaceRows('whatChanged'),
+    root: 'project',
+    parents: [inWorkspace('by_workspaceId_and_order')],
+  },
   folders: {
+    export: workspaceRows(),
     parents: [
       inWorkspace('by_workspaceId_and_projectId_and_order'),
       inProject('by_workspaceId_and_projectId_and_order'),
@@ -126,10 +185,12 @@ export const cascade: Record<TableNames, Entry> = {
 
   // Chat.
   channels: {
+    export: workspaceRows(),
     root: 'channel',
     parents: [inWorkspace('by_workspaceId_and_projectId'), inProject('by_workspaceId_and_projectId'), inFolder],
   },
   messages: {
+    export: sharedRows(),
     root: 'message',
     // No link from a thread root to its replies: purging one message must not take other people's
     // replies with it. A root that still has replies is refused (see `refusalFor`). A channel or a
@@ -143,6 +204,7 @@ export const cascade: Record<TableNames, Entry> = {
 
   // Issues, and what is filed against them.
   issues: {
+    export: workspaceRows(),
     root: 'issue',
     parents: [
       inWorkspace('by_workspaceId'),
@@ -151,32 +213,48 @@ export const cascade: Record<TableNames, Entry> = {
     ],
     references: { workQueue: 'it lists the issues it waits on; one that is gone is simply not waited for' },
   },
-  issueDescriptions: { parents: [under('issues', 'by_issueId_and_revision', 'issueId')] },
-  issueActivity: { parents: [under('issues', 'by_issueId', 'issueId')] },
-  issueMedia: { files: ['storageId'], parents: [under('issues', 'by_issueId', 'issueId')] },
+  issueDescriptions: { export: workspaceRows(), parents: [under('issues', 'by_issueId_and_revision', 'issueId')] },
+  issueActivity: { export: sharedRows(), parents: [under('issues', 'by_issueId', 'issueId')] },
+  issueMedia: { export: workspaceRows(), files: ['storageId'], parents: [under('issues', 'by_issueId', 'issueId')] },
   // A person's saved filters go with their project; they point at no issue.
-  issueViews: { parents: [under('projects', 'by_projectId_and_memberId', 'projectId')] },
-  sites: { parents: [under('projects', 'by_projectId', 'projectId')] },
-  siteConnections: { parents: [under('sites', 'by_siteId_and_memberId', 'siteId')] },
-  pins: { parents: [under('issues', 'by_issueId', 'issueId'), under('sites', 'by_siteId_and_route', 'siteId')] },
+  issueViews: {
+    export: leftOut("a person's saved filters and sort for a list: settings, private to their owner, with no content"),
+    parents: [under('projects', 'by_projectId_and_memberId', 'projectId')],
+  },
+  sites: { export: workspaceRows(), parents: [under('projects', 'by_projectId', 'projectId')] },
+  siteConnections: {
+    export: leftOut('secrets only: hashed tokens of browsers that may pin on a site'),
+    parents: [under('sites', 'by_siteId_and_memberId', 'siteId')],
+  },
+  pins: {
+    export: workspaceRows(),
+    parents: [under('issues', 'by_issueId', 'issueId'), under('sites', 'by_siteId_and_route', 'siteId')],
+  },
 
   // GitHub. The installation belongs to the workspace; a repository and its links to a project.
-  githubInstallations: { parents: [inWorkspace('by_workspaceId')] },
-  githubRepos: { parents: [under('projects', 'by_projectId', 'projectId')] },
+  githubInstallations: { export: workspaceRows(), parents: [inWorkspace('by_workspaceId')] },
+  githubRepos: { export: workspaceRows(), parents: [under('projects', 'by_projectId', 'projectId')] },
   githubLinks: {
+    export: workspaceRows(),
     parents: [
       under('issues', 'by_issueId', 'issueId'),
       under('projects', 'by_projectId_and_repoId_and_mergedAt', 'projectId'),
     ],
   },
   changelogEntries: {
+    export: workspaceRows(),
     parents: [under('projects', 'by_projectId_and_publishedAt', 'projectId')],
     references: { issueIds: 'the issues a release finished; one that is gone is left out of the list when it is read' },
   },
-  githubDeliveries: { parents: [], unowned: 'webhook deliveries already handled, kept a week; they name no workspace' },
+  githubDeliveries: {
+    export: leftOut('webhook deliveries already handled; they name no workspace'),
+    parents: [],
+    unowned: 'webhook deliveries already handled, kept a week; they name no workspace',
+  },
 
   // Docs. A page is also found from the database row or template that holds it.
   docs: {
+    export: workspaceRows(),
     root: 'doc',
     parents: [
       inWorkspace('by_workspaceId'),
@@ -191,31 +269,56 @@ export const cascade: Record<TableNames, Entry> = {
       supersededBy: 'it names the page that replaced this one; the pointer is left as it was',
     },
   },
-  docEdits: { parents: [under('docs', 'by_docId', 'docId')] },
-  docRevisions: { parents: [under('docs', 'by_docId_and_revision', 'docId')] },
-  docLinks: { parents: [under('docs', 'by_fromId', 'fromId'), under('docs', 'by_toId', 'toId')] },
-  docMedia: { files: ['storageId'], parents: [inWorkspace('by_workspaceId'), under('docs', 'by_docId', 'docId')] },
+  docEdits: {
+    export: leftOut('typing not yet folded into its page; the page already holds it'),
+    parents: [under('docs', 'by_docId', 'docId')],
+  },
+  docRevisions: { export: workspaceRows(), parents: [under('docs', 'by_docId_and_revision', 'docId')] },
+  docLinks: {
+    export: workspaceRows(),
+    parents: [under('docs', 'by_fromId', 'fromId'), under('docs', 'by_toId', 'toId')],
+  },
+  docMedia: {
+    export: workspaceRows(),
+    files: ['storageId'],
+    parents: [inWorkspace('by_workspaceId'), under('docs', 'by_docId', 'docId')],
+  },
 
   // Databases.
   databases: {
+    export: workspaceRows(),
     root: 'database',
     parents: [inWorkspace('by_workspaceId'), inProject('by_workspaceId_and_projectId'), inFolder],
   },
-  databaseRows: { parents: [under('databases', 'by_databaseId', 'databaseId')] },
-  databaseComments: { parents: [under('databaseRows', 'by_rowId', 'rowId')] },
+  databaseRows: { export: workspaceRows(), parents: [under('databases', 'by_databaseId', 'databaseId')] },
+  databaseComments: { export: sharedRows(), parents: [under('databaseRows', 'by_rowId', 'rowId')] },
   databaseRelationEdges: {
+    export: workspaceRows(),
     parents: [
       under('databaseRows', 'by_sourceId_and_propertyId', 'sourceId'),
       under('databaseRows', 'by_targetId', 'targetId'),
     ],
   },
-  databaseViews: { parents: [under('databases', 'by_databaseId', 'databaseId')] },
-  databaseForms: { parents: [under('databases', 'by_databaseId', 'databaseId')] },
-  databaseTemplates: { parents: [under('databases', 'by_databaseId', 'databaseId')] },
-  databaseConfirmations: { parents: [under('databases', 'by_databaseId', 'databaseId')] },
-  databaseImports: { parents: [under('databases', 'by_databaseId', 'databaseId')] },
-  databaseImportChunks: { parents: [under('databaseImports', 'by_importId_and_offset', 'importId')] },
+  databaseViews: { export: workspaceRows(), parents: [under('databases', 'by_databaseId', 'databaseId')] },
+  databaseForms: {
+    export: workspaceRows('token', 'tokenHash'),
+    parents: [under('databases', 'by_databaseId', 'databaseId')],
+  },
+  databaseTemplates: { export: workspaceRows(), parents: [under('databases', 'by_databaseId', 'databaseId')] },
+  databaseConfirmations: {
+    export: leftOut('a bulk edit waiting to be confirmed; it lapses on its own'),
+    parents: [under('databases', 'by_databaseId', 'databaseId')],
+  },
+  databaseImports: {
+    export: leftOut('an import in flight; the rows it added are in the database'),
+    parents: [under('databases', 'by_databaseId', 'databaseId')],
+  },
+  databaseImportChunks: {
+    export: leftOut('the uploaded rows of an import in flight, kept until it ends'),
+    parents: [under('databaseImports', 'by_importId_and_offset', 'importId')],
+  },
   databaseChanges: {
+    export: workspaceRows(),
     parents: [under('databases', 'by_databaseId_and_batchId', 'databaseId')],
     references: {
       undoDatabaseId:
@@ -225,14 +328,20 @@ export const cascade: Record<TableNames, Entry> = {
 
   // Boards.
   boards: {
+    export: workspaceRows(),
     root: 'board',
     parents: [inWorkspace('by_workspaceId'), inProject('by_workspaceId_and_projectId'), inFolder],
   },
-  boardOps: { parents: [under('boards', 'by_boardId', 'boardId')] },
-  boardMedia: { files: ['storageId'], parents: [under('boards', 'by_boardId_and_name', 'boardId')] },
+  boardOps: { export: workspaceRows(), parents: [under('boards', 'by_boardId', 'boardId')] },
+  boardMedia: {
+    export: workspaceRows(),
+    files: ['storageId'],
+    parents: [under('boards', 'by_boardId_and_name', 'boardId')],
+  },
 
   // Runs: found from the workspace, the project, and each thing a run was started from.
   runs: {
+    export: workspaceRows('tokenHash', 'releaseHash', 'claimNonceHash', 'heldOn', 'audience', 'resume'),
     parents: [
       inWorkspace('by_workspaceId_and_status'),
       under('projects', 'by_projectId', 'projectId'),
@@ -243,38 +352,47 @@ export const cascade: Record<TableNames, Entry> = {
   },
 
   // A person's own History: nothing in it belongs to a workspace.
-  historySessions: { parents: [under('users', 'by_userId_and_endedAt', 'userId')] },
+  historySessions: { export: ownRows(), parents: [under('users', 'by_userId_and_endedAt', 'userId')] },
   historyNodes: {
+    export: leftOut('a slim copy of the sessions for the map; rebuilt from them'),
     parents: [under('users', 'by_userId_and_endedAt', 'userId'), under('historySessions', 'by_sessionId', 'sessionId')],
   },
-  historyMessages: { parents: [under('historySessions', 'by_sessionId_and_seq', 'sessionId')] },
-  historyItems: { parents: [under('historySessions', 'by_sessionId', 'sessionId')] },
+  historyMessages: { export: ownRows(), parents: [under('historySessions', 'by_sessionId_and_seq', 'sessionId')] },
+  historyItems: { export: ownRows(), parents: [under('historySessions', 'by_sessionId', 'sessionId')] },
 
   // Errors the app reported (KOB-39). One that names a workspace goes with it; the rest name no one.
-  clientErrors: { parents: [inWorkspace('by_workspaceId')] },
+  clientErrors: {
+    export: leftOut('errors the app reported about itself; they hold no workspace content'),
+    parents: [inWorkspace('by_workspaceId')],
+  },
 
   // The log of what was deleted: a workspace's own rows go with it.
   deletions: {
+    export: leftOut('the log of what was deleted: ids and counts only'),
     parents: [inWorkspace('by_workspaceId')],
     references: { by: 'who asked is kept as an id, even once that person or workspace is gone' },
   },
 
   // The roots at the top: a workspace, and a person.
   workspaces: {
+    export: sharedRows(),
     root: 'workspace',
     parents: [],
     references: { createdBy: 'it names the person who made the workspace; the person stays' },
   },
   users: {
+    export: ownRows('tokenIdentifier', 'previousTokenIdentifier'),
     root: 'user',
     parents: [],
     references: { lastWorkspaceId: 'a hint about which workspace to open first; sign-in falls back to another' },
   },
   mcpClients: {
+    export: leftOut('apps registered to connect over MCP; a registration names no workspace and no person'),
     parents: [],
     unowned: 'apps registered to connect over MCP; a registration names no workspace and no person',
   },
   ssoCodes: {
+    export: leftOut('secrets only: hashed one-time sign-in codes'),
     parents: [],
     unowned: 'one-time sign-in codes for what changed?, gone 60 seconds after they are made; they name no workspace',
   },

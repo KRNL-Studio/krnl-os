@@ -1,0 +1,174 @@
+import type { ExportPlan } from '../../shared/exportFormat';
+
+/*
+ * Where an export waits while it is taken. The server keeps no job and no ZIP, so the pages already fetched
+ * are kept here, in the browser, together with the cursor each stopped at. A tab that is reloaded or closed
+ * picks up from that cursor instead of starting again. Nothing here leaves the browser.
+ */
+
+export type Phase = 'tables' | 'files' | 'building';
+
+/** One export in progress: where it has got to, and what it has fetched so far. */
+export type Run = {
+  /** What it is an export of: `workspace:<id>` or `me:<user id>`. There is one run for each. */
+  key: string;
+  scope: 'workspace' | 'personal';
+  workspaceId?: string;
+  startedAt: number;
+  plan: ExportPlan;
+  phase: Phase;
+  /** The table being read, as an index into `plan.tables`, and the cursor its next page starts at. */
+  table: number;
+  cursor: string | null;
+  counts: Record<string, number>;
+  warnings: string[];
+  /** Warnings beyond the first few hundred, which are counted and not kept. */
+  moreWarnings: number;
+  /** Markdown files made so far, by path. */
+  texts: string[];
+  attachments: { storageId: string; name: string }[];
+  /** Chunks written so far; the next one is numbered with it. */
+  seq: number;
+};
+
+/** A piece of the export: rows of a table, text of a Markdown file, or a whole attachment. */
+export type Chunk = { path: string; seq: number } & ({ kind: 'text'; text: string } | { kind: 'file'; blob: Blob });
+
+export interface Staging {
+  load(key: string): Promise<Run | null>;
+  /** Saves the run and its new chunks together, so a reload never finds the cursor ahead of the data. */
+  save(run: Run, chunks?: Chunk[]): Promise<void>;
+  /** The chunks of one path, in the order they were written. */
+  read(run: Run, path: string): AsyncIterable<Chunk>;
+  /** Whether anything is staged under a path. */
+  has(run: Run, path: string): Promise<boolean>;
+  /** Forgets a run and everything it fetched. */
+  clear(key: string): Promise<void>;
+}
+
+/** Staging in memory, for tests and for a browser that has no IndexedDB. */
+export function memoryStaging(): Staging & { runs: Map<string, Run>; chunks: Map<string, Chunk[]> } {
+  const runs = new Map<string, Run>();
+  const chunks = new Map<string, Chunk[]>();
+  const at = (key: string, path: string) => `${key}\n${path}`;
+  return {
+    runs,
+    chunks,
+    async load(key) {
+      const run = runs.get(key);
+      return run ? structuredClone(run) : null;
+    },
+    async save(run, add = []) {
+      runs.set(run.key, structuredClone(run));
+      for (const c of add) {
+        const k = at(run.key, c.path);
+        chunks.set(k, [...(chunks.get(k) ?? []), c]);
+      }
+    },
+    async *read(run, path) {
+      for (const c of chunks.get(at(run.key, path)) ?? []) yield c;
+    },
+    async has(run, path) {
+      return (chunks.get(at(run.key, path))?.length ?? 0) > 0;
+    },
+    async clear(key) {
+      runs.delete(key);
+      for (const k of [...chunks.keys()]) if (k.startsWith(`${key}\n`)) chunks.delete(k);
+    },
+  };
+}
+
+const DB = 'krnl-os-export';
+const RUNS = 'runs';
+const CHUNKS = 'chunks';
+
+const failed = (e: DOMException | null) => e ?? new Error('The browser could not save the export');
+const done = <T>(request: IDBRequest<T>) =>
+  new Promise<T>((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(failed(request.error));
+  });
+const finished = (tx: IDBTransaction) =>
+  new Promise<void>((resolve, reject) => {
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(failed(tx.error));
+    tx.onabort = () => reject(failed(tx.error));
+  });
+
+/** Whether this browser can keep an export between visits. */
+export const canStage = () => typeof indexedDB !== 'undefined';
+
+/** Deletes every export this browser kept, finished or not. Signing out calls it, so a stopped export does not
+ *  leave a workspace's rows behind on a shared computer. It waits a moment at most: the page is about to go. */
+export function forgetExports(): Promise<void> {
+  if (!canStage()) return Promise.resolve();
+  return new Promise((resolve) => {
+    setTimeout(resolve, 1500);
+    try {
+      const request = indexedDB.deleteDatabase(DB);
+      request.onsuccess = request.onerror = request.onblocked = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
+/** Staging in IndexedDB. A chunk is keyed by its run, its path and its number, so a path reads back in order. */
+export function indexedDbStaging(): Staging {
+  let opened: Promise<IDBDatabase> | null = null;
+  const open = () =>
+    (opened ??= new Promise<IDBDatabase>((resolve, reject) => {
+      const request = indexedDB.open(DB, 1);
+      request.onupgradeneeded = () => {
+        request.result.createObjectStore(RUNS, { keyPath: 'key' });
+        request.result.createObjectStore(CHUNKS, { keyPath: ['key', 'path', 'seq'] });
+      };
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => reject(failed(request.error));
+      request.onblocked = () => reject(new Error('Close the other KRNL OS tabs and try again'));
+    }).catch((e) => {
+      opened = null;
+      throw e;
+    }));
+  return {
+    async load(key) {
+      const db = await open();
+      return ((await done(db.transaction(RUNS).objectStore(RUNS).get(key))) as Run | undefined) ?? null;
+    },
+    async save(run, add = []) {
+      const db = await open();
+      const tx = db.transaction([RUNS, CHUNKS], 'readwrite');
+      for (const c of add) tx.objectStore(CHUNKS).put({ ...c, key: run.key });
+      tx.objectStore(RUNS).put(run);
+      await finished(tx);
+    },
+    async *read(run, path) {
+      const db = await open();
+      // One at a time, in key order, so a long file is never all in memory at once.
+      const range = IDBKeyRange.bound([run.key, path, 0], [run.key, path, Number.MAX_SAFE_INTEGER]);
+      let from: IDBKeyRange = range;
+      for (;;) {
+        const next = await new Promise<Chunk | null>((resolve, reject) => {
+          const request = db.transaction(CHUNKS).objectStore(CHUNKS).openCursor(from);
+          request.onsuccess = () => resolve(request.result ? (request.result.value as Chunk) : null);
+          request.onerror = () => reject(failed(request.error));
+        });
+        if (!next) return;
+        yield next;
+        from = IDBKeyRange.bound([run.key, path, next.seq], [run.key, path, Number.MAX_SAFE_INTEGER], true, false);
+      }
+    },
+    async has(run, path) {
+      const db = await open();
+      const range = IDBKeyRange.bound([run.key, path, 0], [run.key, path, Number.MAX_SAFE_INTEGER]);
+      return (await done(db.transaction(CHUNKS).objectStore(CHUNKS).count(range))) > 0;
+    },
+    async clear(key) {
+      const db = await open();
+      const tx = db.transaction([RUNS, CHUNKS], 'readwrite');
+      tx.objectStore(RUNS).delete(key);
+      tx.objectStore(CHUNKS).delete(IDBKeyRange.bound([key, '', 0], [key, '￿', Number.MAX_SAFE_INTEGER]));
+      await finished(tx);
+    },
+  };
+}
