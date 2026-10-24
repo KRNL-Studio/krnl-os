@@ -25,9 +25,10 @@ test('only the known files touch the history tables', () => {
   const files = sourceFiles(CONVEX)
     .filter((file) => TABLES.test(fs.readFileSync(file, 'utf8')))
     .map((file) => path.relative(CONVEX, file));
+  // lib/purge.ts only says whose history goes when an account is deleted (KOB-35); it opens no way to read it.
   expect(
     files,
     'A new file reads history. Signed-in routes use requireUser (as historyWeb.ts does). Anything that holds a ' +
       'device key must get the owner from historyOwner() in history.ts, never from key.createdBy.',
-  ).toEqual(['agentApi.ts', 'history.ts', 'historyWeb.ts', 'schema.ts']);
+  ).toEqual(['agentApi.ts', 'history.ts', 'historyWeb.ts', 'lib/purge.ts', 'schema.ts']);
 });
