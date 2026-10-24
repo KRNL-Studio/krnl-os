@@ -93,6 +93,45 @@ export { devmode as GET, devmode as POST };
 
 `scenario.run` and `signInAs` only ever receive a `TestAccount`, which only this package can make, after `isTestAccount` says yes on that request.
 
+### More than one origin
+
+`origin` takes a list when the same app runs at more than one address (production, staging, a preview address):
+
+```ts
+origin: ['https://app.example.com', 'https://staging.example.com'],
+```
+
+A pass names one origin, and the handler matches it exactly against each one in the list: no wildcards, no trailing slash, no other port or scheme. A request that changes something (sign in, a scenario) must come from the origin its pass names, and the access check visits that origin's pages. Register each address on the site in KRNL OS too.
+
+### Each pass is used once
+
+KRNL OS gives every pass its own random `jti`, and the handler refuses a `jti` it has already seen until that pass expires (at most 300 seconds). A pass copied from a log or a proxy is worth nothing once the real one has been used, and a pass without a `jti` is refused. The overlay asks for a new pass for every call it makes to your app, so this never gets in its way.
+
+The handler remembers the ids it has seen in a store. The default is this server's memory, which holds at most 10 000 passes that are still valid and refuses the next one when it is full, rather than forget one: a flood can lock dev mode for a few minutes but cannot open a replay.
+
+**If your app runs on more than one server or serverless instance** (Vercel functions, AWS Lambda, Cloudflare Workers), each instance has its own memory, so a pass can be used once on every instance. Give them a store they all share with `replay`. It has one method, `seen(jti, expiresAt)`, which records the id until `expiresAt` and answers `true` if it was already there. Make the check and the write one atomic step. For example, with Redis (Upstash shown):
+
+```ts
+import { Redis } from '@upstash/redis';
+
+const redis = Redis.fromEnv();
+
+createDevmodeHandler({
+  // …
+  replay: {
+    // SET … NX answers null when the key was already there.
+    seen: async (jti, expiresAt) =>
+      (await redis.set(`krnl-devmode:${jti}`, 1, { nx: true, exat: Math.ceil(expiresAt.getTime() / 1000) })) === null,
+  },
+});
+```
+
+A store that throws fails the request with that error. It never lets the pass through.
+
+### The access check
+
+`access.sessionFor(account)` is called once for each test account in a run, and its answer is used for every page. Each page is asked for with `redirect: 'manual'`, and only its status and `Location` are read: the body is never read, and nothing waits on it. `classify` gets that response: read its status and headers, not its body.
+
 ## The pass
 
 KRNL OS signs an ES256 JWT for one member, one site and one exact origin, and the overlay sends it as `Authorization: Bearer …`. The app checks it against `{issuer}/.well-known/devmode-jwks.json` (or `krnl.key`) and holds no KRNL OS secret.
@@ -100,10 +139,11 @@ KRNL OS signs an ES256 JWT for one member, one site and one exact origin, and th
 | Claim | Value |
 | --- | --- |
 | `iss` | the KRNL OS origin |
-| `aud` | the app's origin, exactly |
+| `aud` | the app's origin, exactly (one string, one of your `origin`s) |
 | `sub` | the member's id |
 | `site` | the dev mode site id |
 | `scope` | `devmode` |
+| `jti` | the pass's own random id; a pass without one is refused |
 | `iat`, `exp` | at most 300 seconds apart |
 
-KRNL OS issues them to a member's connected browser (dev mode's site connections), and the overlay's **Test as** panel sends one with every call. It calls the handler at `/krnl-devmode` on the page's origin; if you mount it elsewhere, say so on the snippet with `data-mount="/your/path"`. How KRNL OS signs and rotates its keys: [docs/devmode.md](../../docs/devmode.md#the-pass).
+KRNL OS issues them to a member's connected browser (dev mode's site connections), and the overlay's **Test as** panel asks for a new one for every call it makes. It calls the handler at `/krnl-devmode` on the page's origin; if you mount it elsewhere, say so on the snippet with `data-mount="/your/path"`. How KRNL OS signs and rotates its keys: [docs/devmode.md](../../docs/devmode.md#the-pass).

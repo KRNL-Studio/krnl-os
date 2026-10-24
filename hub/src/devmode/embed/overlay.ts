@@ -6,7 +6,7 @@
 import { describe, label, locate, pick } from './target';
 import { record } from './evidence';
 import { takeShots } from './shots';
-import { appDevmode, passCache } from './app';
+import { appDevmode } from './app';
 import { PANEL_CSS, testPanel } from './panel';
 import { overlayKey } from './keys';
 import { composing } from '../../lib/keys';
@@ -116,14 +116,12 @@ function start(cfg: Config) {
   });
 
   // ---------------------------------------------------------------- the app's own dev mode (Test)
-  // A pass is asked for when the panel needs one, and kept until a minute before it runs out.
-  const newPass = () => passCache(() => call('pass', {}));
-  let pass = newPass();
+  // Every call to the app gets a pass of its own: the app takes each one once, so a kept pass would be refused.
   const panel = testPanel({
     root,
     base: cfg.base,
     site: cfg.site,
-    app: appDevmode({ mount: cfg.mount ?? '', pass: (fresh) => pass(fresh) }),
+    app: appDevmode({ mount: cfg.mount ?? '', pass: async () => (await call('pass', {})).token }),
     reload: () => setTimeout(() => location.reload(), 600),
   });
   new MutationObserver(() => ui.test.setAttribute('aria-expanded', String(panel.isOpen))).observe(panel.element, {
@@ -181,7 +179,6 @@ function start(cfg: Config) {
     ui.count.hidden = true;
     ui.test.hidden = true;
     panel.close();
-    pass = newPass();
     ui.more.hidden = true;
     ui.menu.hidden = true;
     ui.pop.hidden = true;
