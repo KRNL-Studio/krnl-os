@@ -128,7 +128,7 @@ test('depth grows through run tokens, and the fourth hand-off is refused with a 
   await http(parent.token, 'post', { reply_to: first.root, text: '@lead@mac back to you' });
   expect(await w.runsOf(ids.lead)).toHaveLength(before);
   expect(await notes(first.root)).toEqual([`Run not started: ${HANDED_OFF}`]);
-  // The same limit holds for atlas_summon and for assigning an issue.
+  // The same limit holds for summon and for assigning an issue.
   expect(await http(parent.token, 'summon', { to: 'lead@mac', prompt: 'go' })).toMatchObject({ status: 403, error: { code: 'forbidden', message: HANDED_OFF } });
   await http(parent.token, 'issue_update', { id: issue.id, assignee: 'lead@mac' });
   expect(await w.runsOf(ids.lead)).toHaveLength(before);
@@ -150,7 +150,7 @@ test('agents start at most ten runs in one thread a day', async () => {
     expect(run).toMatchObject({ depth: 1, threadId: root, status: 'queued' });
     await owner.mutation(api.runs.cancel, { runId: run._id });
   }
-  // lead's run, in the thread, hands off a tenth time with atlas_summon: it stays in its parent's thread.
+  // lead's run, in the thread, hands off a tenth time with summon: it stays in its parent's thread.
   const summoned = await http(token, 'summon', { to: 'claude-code@mac', prompt: 'part 9' });
   expect(await w.runOf(summoned.result.run)).toMatchObject({ threadId: root, depth: 1 });
   // The eleventh is refused, however it is asked for.
@@ -244,7 +244,7 @@ test("a long-lived session's hand-offs are depth 1, by mention or by assigning a
   // The Agents page shows who handed each run off, and how deep.
   const rows = await owner.query(api.runs.list, { workspaceId: w.ws });
   expect(rows.find((r) => r.run._id === run._id)).toMatchObject({ requestedBy: 'scout@mac', run: { depth: 1 } });
-  // So does atlas_runs, for agents.
+  // So does runs, for agents.
   expect((await scout.call('runs', { to: 'codex@mac' }))[0]).toMatchObject({ handOff: '1 of 3', by: 'scout@mac' });
 });
 
@@ -314,7 +314,7 @@ test("a device's agents start at most its daily cap of runs, the owner's own age
   expect(await devices()).toMatchObject({ settings: { agentDailyLimit: 3 } });
 });
 
-test("a long-lived session's atlas_summon, with no run, thread or issue, counts against its device's cap", async () => {
+test("a long-lived session's summon, with no run, thread or issue, counts against its device's cap", async () => {
   const w = await world();
   const { ids, as, runsOf } = w;
   const scout = as('scout@mac');

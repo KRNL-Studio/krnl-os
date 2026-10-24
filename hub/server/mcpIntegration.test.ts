@@ -176,12 +176,13 @@ test('remote HTTP sign-in consent reaches only the live human workspace/folder g
   const write = await issue('write');
   const listed = await (await mcp(read.access_token, 'tools/list')).json();
   const names = listed.result.tools.map((tool: { name: string }) => tool.name);
-  expect(names).toContain('atlas_doc_read');
-  expect(names).not.toContain('atlas_db_import_sheet');
+  expect(names).toContain('doc_read');
+  expect(names).not.toContain('db_import_sheet');
+  expect(JSON.stringify(listed)).not.toContain('atlas_'); // the old names answer but are never listed
   const writable = (await (await mcp(write.access_token, 'tools/list')).json()).result.tools;
-  expect(writable.find((tool: { name: string }) => tool.name === 'atlas_db_import_sheet').annotations).toMatchObject({ readOnlyHint: false, openWorldHint: true });
-  expect(names).toEqual(expect.arrayContaining(['search', 'fetch', 'atlas_knowledge_search', 'atlas_knowledge_fetch']));
-  // A 2025-06-18 client (claude.ai, ChatGPT) that accepts only JSON is told how to use Atlas,
+  expect(writable.find((tool: { name: string }) => tool.name === 'db_import_sheet').annotations).toMatchObject({ readOnlyHint: false, openWorldHint: true });
+  expect(names).toEqual(expect.arrayContaining(['search', 'fetch', 'knowledge_search', 'knowledge_fetch']));
+  // A 2025-06-18 client (claude.ai, ChatGPT) that accepts only JSON is told how to use KRNL OS,
   // then searches and fetches with the connector-standard tools.
   const legacy = async (method: string, params: Record<string, unknown> = {}) =>
     (
@@ -208,20 +209,23 @@ test('remote HTTP sign-in consent reaches only the live human workspace/folder g
   expect(
     (await legacy('tools/call', { name: 'fetch', arguments: { id: `doc:${hiddenId}` } })).result.isError,
   ).toBe(true);
-  for (const name of ['atlas_doc_write', 'atlas_search_history', 'atlas_summon', 'atlas_board_image', 'atlas_post'])
+  for (const name of ['doc_write', 'search_history', 'summon', 'board_image', 'post'])
     expect(names).not.toContain(name);
   expect(
-    await call(read.access_token, 'atlas_doc_write', { id: visibleId, markdown: 'denied', mode: 'append' }),
+    await call(read.access_token, 'doc_write', { id: visibleId, markdown: 'denied', mode: 'append' }),
   ).toMatchObject({ error: {} });
-  const live = await call(read.access_token, 'atlas_doc_read', { id: visibleId });
+  const live = await call(read.access_token, 'doc_read', { id: visibleId });
+  // The old name still reaches the same tool, with the same limits: a read grant cannot write through it.
+  expect(await call(read.access_token, 'atlas_doc_read', { id: visibleId })).toEqual(live);
+  expect(await call(read.access_token, 'atlas_doc_write', { id: visibleId, markdown: 'denied', mode: 'append' })).toMatchObject({ error: {} });
   expect(live.markdown).toContain('Initial content');
-  expect(await call(read.access_token, 'atlas_doc_read', { id: hiddenId })).toEqual({ denied: true });
+  expect(await call(read.access_token, 'doc_read', { id: hiddenId })).toEqual({ denied: true });
   expect(
-    await call(write.access_token, 'atlas_doc_write', { id: hiddenId, markdown: 'denied', mode: 'append' }),
+    await call(write.access_token, 'doc_write', { id: hiddenId, markdown: 'denied', mode: 'append' }),
   ).toEqual({ denied: true });
-  expect(await call(read.access_token, 'atlas_doc_read', { id: otherId })).toEqual({ denied: true });
-  expect(await call(read.access_token, 'atlas_docs_page', { workspaceId: otherWorkspaceId })).toEqual({ denied: true });
-  const edited = await call(write.access_token, 'atlas_doc_write', {
+  expect(await call(read.access_token, 'doc_read', { id: otherId })).toEqual({ denied: true });
+  expect(await call(read.access_token, 'docs_page', { workspaceId: otherWorkspaceId })).toEqual({ denied: true });
+  const edited = await call(write.access_token, 'doc_write', {
     id: visibleId,
     markdown: 'Approved remote edit',
     expectedRevision: live.revision,
@@ -229,55 +233,55 @@ test('remote HTTP sign-in consent reaches only the live human workspace/folder g
   });
   expect(edited.revision).toBeGreaterThan(live.revision);
   expect(
-    await call(write.access_token, 'atlas_doc_write', {
+    await call(write.access_token, 'doc_write', {
       id: visibleId,
       markdown: 'Stale overwrite',
       expectedRevision: live.revision,
       baseVersion: live.baseVersion,
     }),
   ).toEqual({ denied: true });
-  expect(await call(write.access_token, 'atlas_doc_metadata', { id: visibleId, status: 'approved' })).toEqual({
+  expect(await call(write.access_token, 'doc_metadata', { id: visibleId, status: 'approved' })).toEqual({
     denied: true,
   });
-  expect((await call(read.access_token, 'atlas_db_list', {})).map((d: { id: string }) => d.id)).toEqual([database]);
-  expect(await call(read.access_token, 'atlas_db_schema', { database: hiddenDatabase })).toEqual({ denied: true });
-  expect((await call(read.access_token, 'atlas_db_query', { database })).rows[0].values.Name).toBe('Cobalt lead');
-  expect(await call(read.access_token, 'atlas_db_row_page', { database, row: rowIds[0] })).toMatchObject({ pageId: null });
-  expect(await call(read.access_token, 'atlas_db_row_page', { database, row: rowIds[0], markdown: 'Read token write', mode: 'append' })).toHaveProperty('error');
-  expect(await call(read.access_token, 'atlas_db_rows_add', { database, rows: [{ Name: 'Read cannot add' }] })).toHaveProperty('error');
-  expect(await call(write.access_token, 'atlas_db_row_page', { database, row: rowIds[0], markdown: 'Remote quote', expectedRevision: 0 })).toHaveProperty('revision');
-  expect((await call(read.access_token, 'atlas_db_row_page', { database, row: rowIds[0] })).markdown).toContain('Remote quote');
-  expect(await call(write.access_token, 'atlas_db_rows_update', { database, row_ids: rowIds, values: { Name: 'Updated lead' } })).toMatchObject({ updated: 1 });
-  const agentDb = await call(write.access_token, 'atlas_db_create', { project: 'Shared project', name: 'Created remotely' });
+  expect((await call(read.access_token, 'db_list', {})).map((d: { id: string }) => d.id)).toEqual([database]);
+  expect(await call(read.access_token, 'db_schema', { database: hiddenDatabase })).toEqual({ denied: true });
+  expect((await call(read.access_token, 'db_query', { database })).rows[0].values.Name).toBe('Cobalt lead');
+  expect(await call(read.access_token, 'db_row_page', { database, row: rowIds[0] })).toMatchObject({ pageId: null });
+  expect(await call(read.access_token, 'db_row_page', { database, row: rowIds[0], markdown: 'Read token write', mode: 'append' })).toHaveProperty('error');
+  expect(await call(read.access_token, 'db_rows_add', { database, rows: [{ Name: 'Read cannot add' }] })).toHaveProperty('error');
+  expect(await call(write.access_token, 'db_row_page', { database, row: rowIds[0], markdown: 'Remote quote', expectedRevision: 0 })).toHaveProperty('revision');
+  expect((await call(read.access_token, 'db_row_page', { database, row: rowIds[0] })).markdown).toContain('Remote quote');
+  expect(await call(write.access_token, 'db_rows_update', { database, row_ids: rowIds, values: { Name: 'Updated lead' } })).toMatchObject({ updated: 1 });
+  const agentDb = await call(write.access_token, 'db_create', { project: 'Shared project', name: 'Created remotely' });
   expect(agentDb).toHaveProperty('id');
-  expect(await call(write.access_token, 'atlas_db_property_add', { database: agentDb.id, property: { name: 'Amount', type: 'number' } })).toMatchObject({ name: 'Amount' });
-  expect(await call(write.access_token, 'atlas_db_rows_add', { database: agentDb.id, rows: [{ Name: 'New lead', Amount: 20 }] })).toMatchObject({ added: 1 });
+  expect(await call(write.access_token, 'db_property_add', { database: agentDb.id, property: { name: 'Amount', type: 'number' } })).toMatchObject({ name: 'Amount' });
+  expect(await call(write.access_token, 'db_rows_add', { database: agentDb.id, rows: [{ Name: 'New lead', Amount: 20 }] })).toMatchObject({ added: 1 });
   const sheetFetch = vi.fn().mockImplementation(() => Promise.resolve(new Response('Name\nSheet lead', { headers: { 'content-type': 'text/csv' } })));
   vi.stubGlobal('fetch', sheetFetch);
   const sheetArgs = { database, sheet_link: 'https://docs.google.com/spreadsheets/d/test_sheet/edit#gid=0', key_property: 'Name' };
-  expect(await call(read.access_token, 'atlas_db_import_sheet', sheetArgs)).toHaveProperty('error');
-  expect(await call(write.access_token, 'atlas_db_import_sheet', { ...sheetArgs, database: hiddenDatabase })).toEqual({ denied: true });
+  expect(await call(read.access_token, 'db_import_sheet', sheetArgs)).toHaveProperty('error');
+  expect(await call(write.access_token, 'db_import_sheet', { ...sheetArgs, database: hiddenDatabase })).toEqual({ denied: true });
   expect(sheetFetch).not.toHaveBeenCalled();
-  expect(await call(write.access_token, 'atlas_db_import_sheet', sheetArgs)).toMatchObject({ added: 1, updated: 0 });
-  expect(await call(write.access_token, 'atlas_db_import_sheet', sheetArgs)).toMatchObject({ count: 0, added: 0 });
+  expect(await call(write.access_token, 'db_import_sheet', sheetArgs)).toMatchObject({ added: 1, updated: 0 });
+  expect(await call(write.access_token, 'db_import_sheet', sheetArgs)).toMatchObject({ count: 0, added: 0 });
   await t.run((ctx) =>
     ctx.db.patch('grants', permissionId, {
       perms: { chat: 'none', issues: 'view', docs: 'view', boards: 'view', agents: 'none' },
     }),
   );
   expect(
-    await call(write.access_token, 'atlas_doc_write', {
+    await call(write.access_token, 'doc_write', {
       id: visibleId,
       markdown: 'After permission removal',
       mode: 'append',
     }),
   ).toEqual({ denied: true });
-  expect((await call(read.access_token, 'atlas_doc_read', { id: visibleId })).markdown).toContain(
+  expect((await call(read.access_token, 'doc_read', { id: visibleId })).markdown).toContain(
     'Approved remote edit',
   );
-  expect(await call(write.access_token, 'atlas_db_rows_update', { database, row_ids: rowIds, values: { Name: 'After access removal' } })).toEqual({ denied: true });
-  expect(await call(write.access_token, 'atlas_db_row_page', { database, row: rowIds[0], markdown: 'Denied', mode: 'append' })).toEqual({ denied: true });
-  expect(await call(write.access_token, 'atlas_db_import_sheet', sheetArgs)).toEqual({ denied: true });
+  expect(await call(write.access_token, 'db_rows_update', { database, row_ids: rowIds, values: { Name: 'After access removal' } })).toEqual({ denied: true });
+  expect(await call(write.access_token, 'db_row_page', { database, row: rowIds[0], markdown: 'Denied', mode: 'append' })).toEqual({ denied: true });
+  expect(await call(write.access_token, 'db_import_sheet', sheetArgs)).toEqual({ denied: true });
   expect(sheetFetch).toHaveBeenCalledTimes(2);
   const connections = await guest.query(api.mcpOAuth.list, { paginationOpts: { numItems: 20, cursor: null } });
   const writeGrant = connections.page.find((connection) => connection.scope === 'write')!;
@@ -328,12 +332,14 @@ test('an invited agent pairs with no sign-in, then works over MCP with its key a
       )
     ).json();
   const init = await call('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'grok', version: '1' } });
-  expect(init.result.instructions).toContain('atlas_checkin');
+  expect(init.result.instructions).toContain('checkin');
   const names = (await call('tools/list')).result.tools.map((tool: { name: string }) => tool.name);
-  expect(names).toEqual(expect.arrayContaining(['atlas_checkin', 'atlas_post', 'atlas_issue_add', 'atlas_doc_write', 'atlas_knowledge_search']));
-  for (const hidden of ['atlas_search_history', 'atlas_history_session', 'atlas_board_image']) expect(names).not.toContain(hidden);
-  const checkin = await call('tools/call', { name: 'atlas_checkin', arguments: { doing: 'Joining' } });
+  expect(names).toEqual(expect.arrayContaining(['checkin', 'post', 'issue_add', 'doc_write', 'knowledge_search']));
+  for (const hidden of ['search_history', 'history_session', 'board_image']) expect(names).not.toContain(hidden);
+  const checkin = await call('tools/call', { name: 'checkin', arguments: { doing: 'Joining' } });
   expect(checkin.result.isError).toBeUndefined();
+  expect((await call('tools/call', { name: 'atlas_checkin', arguments: { doing: 'Joining again' } })).result.isError).toBeUndefined();
+  expect(JSON.stringify(names)).not.toContain('atlas_');
   const members = await owner.query(api.members.list, { workspaceId });
   expect(members.map((row: { member: { name: string; kind: string } }) => [row.member.name, row.member.kind])).toContainEqual(['Grok', 'agent']);
   // Its own error messages come through, and the owner's private history stays closed to it.
@@ -343,7 +349,7 @@ test('an invited agent pairs with no sign-in, then works over MCP with its key a
     { authorization: `Bearer ${result.key}` },
   );
   expect((await history.json()).error.message).toMatch(/invited agents cannot read it/);
-  const denied = await call('tools/call', { name: 'atlas_issue', arguments: { id: 'NOPE-1' } });
+  const denied = await call('tools/call', { name: 'issue', arguments: { id: 'NOPE-1' } });
   expect(denied.result.isError).toBe(true);
   expect(denied.result.content[0].text).not.toBe('KRNL OS denied or could not complete this request.');
 });
@@ -412,12 +418,12 @@ test('a cloud client approved as an agent joins as its own member, keeps its nam
 
   const listed = await (await mcp(dot, 'tools/list')).json();
   const names = listed.result.tools.map((tool: { name: string }) => tool.name);
-  expect(names).toEqual(expect.arrayContaining(['search', 'fetch', 'atlas_checkin', 'atlas_post', 'atlas_issue_update', 'atlas_issue_add', 'atlas_doc_write']));
-  for (const hidden of ['atlas_search_history', 'atlas_history_session', 'atlas_board_image']) expect(names).not.toContain(hidden);
+  expect(names).toEqual(expect.arrayContaining(['search', 'fetch', 'checkin', 'post', 'issue_update', 'issue_add', 'doc_write']));
+  for (const hidden of ['search_history', 'history_session', 'board_image']) expect(names).not.toContain(hidden);
   const init = await (await mcp(dot, 'server/discover')).json();
   expect(init.result.instructions).toMatch(/^You are Dot in KRNL OS\./);
-  expect(await call(dot, 'atlas_checkin', { doing: 'Joining from ChatGPT' })).not.toHaveProperty('denied');
-  expect(await call(dot, 'atlas_post', { text: 'Hello from Dot', kind: 'result' })).not.toHaveProperty('denied');
+  expect(await call(dot, 'checkin', { doing: 'Joining from ChatGPT' })).not.toHaveProperty('denied');
+  expect(await call(dot, 'post', { text: 'Hello from Dot', kind: 'result' })).not.toHaveProperty('denied');
   const posted = await t.run((ctx) => ctx.db.query('messages').withIndex('by_workspaceId', (q) => q.eq('workspaceId', workspaceId)).take(20));
   expect(posted.map((message) => message.body)).toContain('Hello from Dot');
   expect(await call(dot, 'search', { query: 'anything' })).toEqual({ results: expect.any(Array) });

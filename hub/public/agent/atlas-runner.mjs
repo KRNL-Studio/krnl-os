@@ -1019,6 +1019,19 @@ function updateRequested(at) {
   void checkKit('Update pressed in KRNL OS', 'pressed');
 }
 
+/** An older kit put its tools into this person's Claude Code and Codex as `atlas`; they are `krnl-os`
+ *  now. Each time the installed kit starts, move its own old entry over, and nothing else: another
+ *  program's `atlas`, or an entry with settings of its own, is left alone (atlas-mcp-register.mjs). It
+ *  does nothing when there is nothing to move, and a CLI that is missing or misbehaving never stops the runner. */
+async function migrateMcp() {
+  try {
+    const { register } = await import('./atlas-mcp-register.mjs');
+    for (const r of await register({ mode: 'migrate' })) for (const line of r.lines) (r.skipped ? log : say)(line);
+  } catch (e) {
+    log(`could not check the KRNL OS tools in Claude Code and Codex: ${e.message}`);
+  }
+}
+
 function scheduleKitChecks() {
   if (!kit) return say('kit updates are off: atlas-kit.mjs is missing; run update.sh once to get it');
   if (!KIT_ON) return say(`kit updates are off: running from ${kit.KIT_DIR}, not ~/.atlas`);
@@ -1120,4 +1133,5 @@ for (let i = 0; replaces && i < 120; i++) {
 
 say(`offering ${Object.keys(MINE).join(', ')} from ${cfg.device}${KIT ? ` (kit ${KIT})` : ''}`);
 if (!ONCE) scheduleKitChecks();
+if (KIT_ON) setTimeout(() => void migrateMcp(), 5_000).unref();
 await loop();

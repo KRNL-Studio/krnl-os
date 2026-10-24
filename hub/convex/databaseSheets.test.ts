@@ -59,7 +59,7 @@ async function fixture() {
 }
 test('agent dispatch maps headers, reports unknown columns and upserts re-imports without changing no-op rows', async () => {
   const f = await fixture();
-  const tool = createTools().find((tool) => tool.name === 'atlas_db_import_sheet')!;
+  const tool = createTools().find((tool) => tool.name === 'db_import_sheet')!;
   expect(tool).toMatchObject({ action: 'db_import_sheet', readOnly: false });
   expect(tool.inputSchema.required).toEqual(['database', 'sheet_link']);
   const first = (await f.call()).result;

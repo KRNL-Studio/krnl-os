@@ -37,8 +37,8 @@ Worktree: `atlas-db-templates`. Test database: `postgres://postgres:postgres@127
 
 ## Milestone 4 — Agents (implementation complete; final gate pending)
 
-- Added read-only `atlas_db_templates` and `atlas_db_forms` throughout device, agent-key HTTP and OAuth MCP catalogs/dispatch. Lists enforce current database permissions, show template names/defaults/body IDs and form questions/public state, and omit link tokens and internal publication metadata.
-- `atlas_db_rows_add` accepts an optional template name. Omission applies the default, an empty name bypasses it, supplied values override presets, and missing templates fail atomically. Agents have no publication action; the publishing mutation also rejects agent principals.
+- Added read-only `db_templates` and `db_forms` throughout device, agent-key HTTP and OAuth MCP catalogs/dispatch. Lists enforce current database permissions, show template names/defaults/body IDs and form questions/public state, and omit link tokens and internal publication metadata.
+- `db_rows_add` accepts an optional template name. Omission applies the default, an empty name bypasses it, supplied values override presets, and missing templates fail atomically. Agents have no publication action; the publishing mutation also rejects agent principals.
 - Added agent tests for catalog read flags, template creation/overrides, read dispatch and rejection of publication; updated README and remote MCP documentation.
 - Desired commit: `feat(databases): expose templates and forms to agent readers`.
 - Focused validation: all 28 final targeted tests passed, including the four database-agent tests and row-level nested live-cache updates without a view refetch. Frozen full-suite/lint/build validation is pending below.

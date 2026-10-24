@@ -40,10 +40,10 @@ test('agent HTTP and catalog expose typed databases, compact paging and guarded 
   const { t, owner, database, call, read } = await fixture();
   expect(
     createTools()
-      .filter((tool) => tool.name.startsWith('atlas_db_'))
+      .filter((tool) => tool.name.startsWith('db_'))
       .map((tool) => tool.name),
   ).toHaveLength(11);
-  expect(createTools().find((tool) => tool.name === 'atlas_db_row_page')!.readOnly).toBe(false);
+  expect(createTools().find((tool) => tool.name === 'db_row_page')!.readOnly).toBe(false);
   const templateId = await owner.mutation(api.databaseTemplates.save, {
     databaseId: database,
     name: 'Agent lead',
@@ -346,7 +346,7 @@ test('agent template creation uses defaults, explicit overrides and the same ACL
     values: { Name: 'Agent lead', Amount: 40, Status: 'New' },
   });
   await expect(call('db_rows_add', { database, template: 'Missing', rows: [{}] })).rejects.toThrow();
-  for (const name of ['atlas_db_templates', 'atlas_db_forms'])
+  for (const name of ['db_templates', 'db_forms'])
     expect(createTools().find((t) => t.name === name)!.readOnly).toBe(true);
 });
 test('a large filtered update confirms when the rows are unchanged, even with a read-time formula', async () => {

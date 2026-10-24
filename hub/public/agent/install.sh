@@ -1,5 +1,5 @@
 #!/bin/sh
-# Keep the Atlas runner (and, if you ask, the history watcher) on: start at login, restart if it stops.
+# Keep the KRNL OS runner (and, if you ask, the history watcher) on: start at login, restart if it stops.
 #
 #   sh ~/.atlas/install.sh            the runner (macOS LaunchAgent, Linux systemd --user)
 #   sh ~/.atlas/install.sh history    the history watcher: imports your Claude Code and Codex chats as they
@@ -9,7 +9,7 @@
 #   sh ~/.atlas/install.sh uninstall  stop and remove both
 #
 # Expects ~/.atlas/agent.json (chmod 600) and the scripts it runs. The history watcher is opt-in: it sends
-# your chat history (secrets stripped) to your own Atlas account, so it is never started by connecting a device.
+# your chat history (secrets stripped) to your own KRNL OS account, so it is never started by connecting a device.
 set -eu
 
 DIR="$HOME/.atlas"

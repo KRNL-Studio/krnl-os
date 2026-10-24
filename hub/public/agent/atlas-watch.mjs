@@ -8,7 +8,7 @@
  *
  * --all prints every other author's post. --digest 15m (or 1h) batches all new messages,
  * with addressed messages still printed immediately; --digest-only suppresses those wakes.
- * Otherwise catch up with atlas_messages at the next check-in. --every is ignored.
+ * Otherwise catch up with messages at the next check-in. --every is ignored.
  * This reads the device's shared feed file, starting atlas-feed.mjs if needed.
  */
 import fs from 'node:fs';

@@ -12,6 +12,7 @@ import { PermsEditor } from '@/shell/PermsEditor';
 import { PRESETS, type Perms } from '@/shell/access';
 import { useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
+import { setupCommand } from './setupCommand';
 
 // The agent API is served from this origin.
 const SITE = import.meta.env.VITE_ATLAS_API_URL || window.location.origin;
@@ -51,12 +52,7 @@ export function ConnectDevice({ onClose }: { onClose: () => void }) {
   const [busy, setBusy] = useState(false);
   const [os, setOs] = useState<'unix' | 'windows'>(/Windows/i.test(navigator.userAgent) ? 'windows' : 'unix');
   const status = useQuery(api.keys.pairing, pairing ? { pairingId: pairing.id } : 'skip');
-  const origin = window.location.origin;
-  const command = !pairing
-    ? ''
-    : os === 'windows'
-      ? `& ([scriptblock]::Create((irm ${origin}/agent/setup.ps1))) ${origin} ${SITE} ${pairing.code}`
-      : `curl -fsSL ${origin}/agent/setup.sh | sh -s -- ${origin} ${SITE} ${pairing.code}`;
+  const command = pairing ? setupCommand({ origin: window.location.origin, api: SITE, code: pairing.code, os }) : '';
   const connected = status?.state === 'connected';
 
   return (

@@ -1,9 +1,11 @@
-# Connect this Windows machine to Atlas. Agents in Atlas then run here through
+# Connect this Windows machine to KRNL OS. Agents in KRNL OS then run here through
 # Claude Code and Codex, signed in with your own subscriptions.
 #
-#   & ([scriptblock]::Create((irm <atlas>/agent/setup.ps1))) <atlas> <atlas api> <code>
+#   & ([scriptblock]::Create((irm <site>/agent/setup.ps1))) <site> <code>
 #
-# Agents -> Connect a device in Atlas shows the command with all three filled in.
+# Agents -> Connect a device in KRNL OS shows the command with both filled in. A site whose API is
+# served from another address (a local build) takes that address between the two:
+# setup.ps1 <site> <api url> <code>.
 #
 # To bring a connected machine's kit up to date (and its scheduled task to the current one,
 # which restarts the runner after the kit updates itself), without connecting it again:
@@ -18,7 +20,11 @@ if ($Update) {
   if (-not (Test-Path $config)) { throw "No $config here. Connect this device from KRNL OS -> Agents -> Connect a device." }
   if (-not $Web) { $Web = (Get-Content -Raw $config | ConvertFrom-Json).url }
   if (-not $Web) { $Web = 'https://os.krnl.studio' }
-} elseif (-not $Web -or -not $Site -or -not $Code) { throw 'usage: setup.ps1 <atlas url> <atlas api url> <code>, or setup.ps1 -Update' }
+} else {
+  # <site> <code> arrives as Web and Site; the site's API is then the site itself.
+  if ($Web -and $Site -and -not $Code) { $Code = $Site; $Site = $Web }
+  if (-not $Web -or -not $Site -or -not $Code) { throw 'usage: setup.ps1 <site url> <code>, or setup.ps1 -Update' }
+}
 $node = (Get-Command node -ErrorAction SilentlyContinue).Source
 if (-not $node) { throw 'KRNL OS needs Node 18+. Install it from https://nodejs.org and run this again.' }
 if ([int](& $node -p 'process.versions.node.split(".")[0]') -lt 18) { throw "Node $(& $node -v) is too old; KRNL OS needs 18+." }
@@ -79,23 +85,15 @@ if ($LASTEXITCODE -ne 0) { throw 'Signed KRNL OS kit installation failed; no ser
 # Live updates need nothing installed: atlas-live.mjs speaks Realtime over Node's own WebSocket.
 Remove-Item -Recurse -Force (Join-Path $dir 'node_modules') -ErrorAction SilentlyContinue
 $runner = Join-Path $dir 'atlas-runner.mjs'
-$mcp = Join-Path $dir 'atlas-mcp.mjs'
 
 if (-not $Update) {
   & $node $runner --pair $Site $Code
   if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-  # The Atlas tools in your own Claude Code and Codex sessions too, not only in runs.
-  if (Get-Command claude -ErrorAction SilentlyContinue) {
-    claude mcp remove --scope user atlas *> $null
-    claude mcp add --scope user atlas -- $node $mcp | Out-Null
-    Write-Host 'OK KRNL OS tools added to Claude Code'
-  }
-  if (Get-Command codex -ErrorAction SilentlyContinue) {
-    codex mcp remove atlas *> $null
-    codex mcp add atlas -- $node $mcp | Out-Null
-    Write-Host 'OK KRNL OS tools added to Codex'
-  }
+  # The KRNL OS tools in your own Claude Code and Codex sessions too, not only in runs. They are added
+  # as "krnl-os"; the "atlas" entry an older setup made is swapped for it, but only when it is ours.
+  # Anything else called "atlas" or "krnl-os" is left alone. This never fails the setup.
+  & $node (Join-Path $dir 'atlas-mcp-register.mjs')
 }
 
 # Keep the runner on: start it at sign-in, hidden, and restart it if it stops. After a kit
