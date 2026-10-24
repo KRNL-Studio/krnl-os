@@ -3,7 +3,7 @@
 // other suites) never see it reset under them.
 import postgres from 'postgres';
 import { createHash, createHmac } from 'node:crypto';
-import { afterAll, beforeAll, expect, test } from 'vitest';
+import { afterAll, beforeAll, expect, test, vi } from 'vitest';
 import { ddl } from './engine/sql';
 
 const DB = process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres';
@@ -545,5 +545,31 @@ test('receipts older than a day are swept, newer ones kept', async () => {
     expect(left.map((r) => r.op_id)).toEqual([fresh]);
   } finally {
     await sql.end();
+  }
+});
+
+test('sign-in codes are counted per address before WorkOS is asked: the fourth in ten minutes is refused, from any client', async () => {
+  vi.stubEnv('WORKOS_API_KEY', 'sk_test_key');
+  const asked: string[] = [];
+  vi.spyOn(globalThis, 'fetch').mockImplementation(async (input) => (asked.push(new URL(input instanceof Request ? input.url : input.toString()).pathname), Response.json({})));
+  try {
+    const email = (to: string, ip: string) =>
+      handle(
+        new Request('https://atlas.test/api/auth/email', {
+          method: 'POST',
+          headers: { 'origin': 'https://atlas.test', 'content-type': 'application/json' },
+          body: JSON.stringify({ email: to }),
+        }),
+        { remoteAddress: ip },
+      );
+    for (let i = 0; i < 3; i++) expect((await email('limit-test@example.com', `198.51.100.${20 + i}`)).status).toBe(200);
+    const refused = await email('limit-test@example.com', '198.51.100.30');
+    expect(refused.status).toBe(429);
+    expect(Number(refused.headers.get('retry-after'))).toBeGreaterThan(0);
+    expect(((await refused.json()) as { error: string }).error).toMatch(/^Too many codes have been requested for this address\. Try again in \d+ minutes\.$/);
+    expect(asked).toEqual(Array(3).fill('/user_management/magic_auth'));
+  } finally {
+    vi.unstubAllEnvs();
+    vi.restoreAllMocks();
   }
 });

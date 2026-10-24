@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { useAction, useConvex, useMutation, useQuery } from 'convex/react';
+import { ConvexError } from 'convex/values';
 import { Link, useNavigate, useParams } from 'react-router';
 import { Archive, MoreHorizontal, Play } from 'lucide-react';
 import { toast } from 'sonner';
@@ -324,7 +325,10 @@ function BoardPage() {
             const type = ext === 'jpg' ? 'image/jpeg' : `image/${ext}`;
             const url = await uploadUrl({ boardId: id });
             const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': type }, body: bytes });
-            const { storageId } = (await res.json()) as { storageId: Id<'_storage'> };
+            const sent = (await res.json().catch(() => ({}))) as { storageId?: Id<'_storage'>; error?: string };
+            // The server's own words (errorText shows a ConvexError's): this workspace is full, or KRNL OS storage is and who to ask.
+            if (!res.ok || !sent.storageId) throw new ConvexError(sent.error ?? 'The image could not be uploaded. Try again.');
+            const { storageId } = sent;
             const served = await addMedia({ boardId: id, name, storageId });
             return reply({ name, url: served });
           }

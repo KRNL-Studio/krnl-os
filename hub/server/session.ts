@@ -5,15 +5,15 @@
 // WorkOS with the API key. The refresh token lives in an HttpOnly cookie on this origin; the
 // browser keeps only the short-lived access token, in memory.
 //
-//   POST /api/auth/email     { email }          sends a sign-in code
-//   POST /api/auth/verify    { email, code }    signs in with that code
+//   POST /api/auth/email     { email }          sends a sign-in code (limited: SignInGate)
+//   POST /api/auth/verify    { email, code }    signs in with that code (limited: SignInGate)
 //   GET  /api/auth/start?provider=google|github&return=/path
 //   GET  /api/auth/callback                     where Google or GitHub (through WorkOS) come back
 //   POST /api/auth/token                        a fresh access token from the cookie
 //   POST /api/auth/adopt     { refreshToken }   moves a session the old AuthKit client kept in
 //                                               localStorage into the cookie, once
 //   POST /api/auth/signout
-import { randomBytes } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { decodeJwt } from 'jose';
 
 const API = 'https://api.workos.com';
@@ -35,6 +35,14 @@ export type SessionUser = {
 };
 type Authenticated = { user: SessionUser; accessToken: string; refreshToken: string };
 type Config = { apiKey: string; clientId: string };
+
+/** Counts one code request or attempt against the limits (convex/signInLimits.ts), for this client and
+ *  this address. `emailHash` is `emailKey(email)`. Refused with how long to wait, in milliseconds, and
+ *  whether it was the address or the client that ran out. */
+export type SignInGate = (
+  action: 'send' | 'verify',
+  emailHash: string,
+) => Promise<{ ok: true } | { ok: false; retryAfter: number; scope: 'address' | 'client' }>;
 
 /** Thrown for a request WorkOS refused, with words a person can act on. */
 class AuthError extends Error {
@@ -178,8 +186,43 @@ async function body(req: Request): Promise<Record<string, unknown>> {
 
 const EMAIL = /^[^\s@]{1,64}@[^\s@]{1,190}\.[^\s@]{2,}$/;
 
+/** What the limits know of an address: a hash, so the address itself goes no further. `me+anything@` is
+ *  counted as `me@`, since both reach one inbox and a tag would otherwise give every try a fresh allowance. */
+export const emailKey = (email: string) =>
+  createHash('sha256').update(`atlas-signin-email:${email.replace(/\+[^@]*@/, '@')}`).digest('hex');
+
+/** "12 minutes", "1 hour": how long until a refused person may try again, rounded up. */
+export function waitText(ms: number) {
+  const seconds = Math.max(1, Math.ceil(ms / 1000));
+  if (seconds < 60) return `${seconds} ${seconds === 1 ? 'second' : 'seconds'}`;
+  const minutes = Math.ceil(seconds / 60);
+  if (minutes < 60) return `${minutes} ${minutes === 1 ? 'minute' : 'minutes'}`;
+  const hours = Math.ceil(minutes / 60);
+  return `${hours} ${hours === 1 ? 'hour' : 'hours'}`;
+}
+
+const REFUSED = {
+  send: {
+    address: (wait: string) => `Too many codes have been requested for this address. Try again in ${wait}.`,
+    client: (wait: string) => `Too many codes have been requested from this network. Try again in ${wait}.`,
+  },
+  verify: {
+    address: (wait: string) => `Too many wrong codes. Send a new code, or try again in ${wait}.`,
+    client: (wait: string) => `Too many attempts from this network. Try again in ${wait}.`,
+  },
+};
+
+/** Charges the limits, and answers 429 when they refuse. The same words for every address, whether or
+ *  not it has an account: the count is taken before WorkOS is asked anything. */
+async function limited(gate: SignInGate, action: 'send' | 'verify', email: string) {
+  const turn = await gate(action, emailKey(email));
+  if (turn.ok) return null;
+  const retryAfter = String(Math.max(1, Math.ceil(turn.retryAfter / 1000)));
+  return json({ error: REFUSED[action][turn.scope](waitText(turn.retryAfter)) }, 429, new Headers({ 'retry-after': retryAfter }));
+}
+
 /** Answers /api/auth/* and returns null for any other path. */
-export async function handleSession(req: Request): Promise<Response | null> {
+export async function handleSession(req: Request, gate: SignInGate): Promise<Response | null> {
   const path = new URL(req.url).pathname.replace(/\/+$/, '');
   if (!path.startsWith('/api/auth/')) return null;
   const route = path.slice('/api/auth/'.length);
@@ -196,6 +239,8 @@ export async function handleSession(req: Request): Promise<Response | null> {
         .trim()
         .toLowerCase();
       if (!EMAIL.test(email)) return json({ error: 'Enter a valid email address.' }, 400);
+      const refused = await limited(gate, 'send', email);
+      if (refused) return refused;
       await workos(cfg, '/user_management/magic_auth', { email });
       return json({ ok: true });
     }
@@ -205,6 +250,8 @@ export async function handleSession(req: Request): Promise<Response | null> {
       const code = text(b.code).replace(/\s/g, '');
       if (!EMAIL.test(email) || !/^\d{6}$/.test(code))
         return json({ error: 'Enter the 6-digit code from the email.' }, 400);
+      const refused = await limited(gate, 'verify', email);
+      if (refused) return refused;
       return signedIn(
         await authenticate(cfg, req, { grant_type: 'urn:workos:oauth:grant-type:magic-auth:code', email, code }),
       );
