@@ -222,7 +222,7 @@ test('the tool list agrees with the server on statuses, priorities and revisions
   expect(tools.issue_update.description).toMatch(/needs_reply/);
   expect(tools.issues.inputSchema.properties.cursor).toMatchObject({ type: 'string' });
   expect(tools.issues.description).toMatch(/nextCursor/);
-  expect(tools.knowledge_export.inputSchema.properties.limit).toMatchObject({ type: 'integer', minimum: 1, maximum: 10 });
+  expect(tools.knowledge_export.inputSchema.properties.limit).toMatchObject({ type: 'integer', minimum: 1 });
   // The old names still answer.
   expect(tools.issue_update.aliases).toEqual(['atlas_issue_update']);
 });

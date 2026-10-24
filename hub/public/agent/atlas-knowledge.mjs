@@ -232,7 +232,7 @@ export function validateArchive(archive) {
 export async function exportArchive(call, options = {}) {
   const documents = [], cursors = new Set(); let cursor;
   for (;;) {
-    const page = await call('knowledge_export', { ...(cursor ? { cursor } : {}), ...(options.project ? { project: options.project } : {}), limit: 50 });
+    const page = await call('knowledge_export', { ...(cursor ? { cursor } : {}), ...(options.project ? { project: options.project } : {}), limit: 10 });
     if (!Array.isArray(page?.documents) || typeof page.isDone !== 'boolean') throw new Error('Invalid export page');
     documents.push(...page.documents);
     if (page.isDone) break;

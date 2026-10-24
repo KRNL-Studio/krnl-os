@@ -463,11 +463,17 @@ test('an export page holds the number of documents asked for, one by default, an
   const wide = await collect({ limit: 10 });
   expect(wide.flat()).toHaveLength(5);
   expect(new Set(wide.flat())).toEqual(everyone);
-  for (const limit of [0, 11, 1.5, -1, '2', true]) {
+  for (const limit of [0, 1.5, -1, '2', true]) {
     const refused = await call('knowledge_export', { limit });
     expect([String(limit), refused.status]).toEqual([String(limit), 400]);
-    expect(refused.error).toMatchObject({ code: 'bad_request', message: 'limit must be a whole number from 1 to 10' });
+    expect(refused.error).toMatchObject({ code: 'bad_request', message: 'limit must be a whole number, 1 or more' });
   }
+  // Installed device kits ask for 50: above the maximum is served at the maximum, not refused.
+  for (let n = 0; n < 9; n++) await create(`More ${n}`);
+  const many = await call('knowledge_export', { limit: 50 });
+  expect(many.status, JSON.stringify(many.error)).toBe(200);
+  expect(many.result.documents).toHaveLength(10);
+  expect(many.result.isDone).toBe(false);
 });
 
 test('exports include owned attachment metadata and canonicalize only recognized live media/link destinations', async () => {
