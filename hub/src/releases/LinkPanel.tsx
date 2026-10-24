@@ -1,9 +1,14 @@
 import { useState } from 'react';
 import { useAction } from 'convex/react';
+import { ConvexError } from 'convex/values';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
+import { errorText } from '@/lib/errors';
+
+/** What the server said when it refused (it writes these for people); our own words only when the call never got an answer. */
+const said = (e: unknown, fallback: string) => (e instanceof ConvexError ? errorText(e) : fallback);
 
 /** Link this project to one what changed? product with a product-scoped credential. Owners and admins only. */
 export function LinkPanel({ projectId, linked, done }: { projectId: Id<'projects'>; linked: boolean; done: () => void }) {
@@ -22,8 +27,8 @@ export function LinkPanel({ projectId, linked, done }: { projectId: Id<'projects
       await link({ projectId, origin, productId: product, token });
       setToken('');
       done();
-    } catch {
-      setError('Could not link this product. Check the approved service address, the product ID and the credential.');
+    } catch (e) {
+      setError(said(e, 'Could not link this product. Check the approved service address, the product ID and the credential.'));
     } finally {
       setBusy(false);
     }
@@ -34,8 +39,8 @@ export function LinkPanel({ projectId, linked, done }: { projectId: Id<'projects
     try {
       await unlink({ projectId });
       done();
-    } catch {
-      setError('Could not unlink this product.');
+    } catch (e) {
+      setError(said(e, 'Could not unlink this product.'));
     } finally {
       setBusy(false);
     }

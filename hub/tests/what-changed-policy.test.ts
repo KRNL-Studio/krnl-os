@@ -46,7 +46,7 @@ describe('what changed? integration policy', () => {
       'https://changes.example.com/api',
       'https://changes.example.com?token=secret',
     ])
-      expect(() => serviceOrigin(url)).toThrow();
+      expect(() => serviceOrigin(url)).toThrow('Use an approved what changed? HTTPS origin');
   });
   it('binds encrypted credentials to their project and detects tampering', () => {
     process.env.WHAT_CHANGED_ENCRYPTION_KEY = Buffer.alloc(32, 7).toString('base64');
