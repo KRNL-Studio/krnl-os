@@ -1,0 +1,130 @@
+/* The security headers KRNL OS sends, in one place.
+
+   vercel.json cannot import anything, so it holds a copy of `vercelHeaderRules()`; the test in
+   tests/security-headers.test.ts fails, and prints the rules to paste, when the two differ. The verify
+   skill's dev server (server/vite.ts) sends the same headers from this module, so a page checked there
+   meets the policy it meets in production.
+
+   Two paths are left out of the site-wide rule because their functions send their own, narrower policy:
+   the dev mode frame (only the site's own addresses may frame it) and the public form pages. They add
+   `BASELINE_HEADERS` themselves. Two copies of a Content-Security-Policy would both be enforced. */
+
+/** KRNL OS's own address, for the one header that has to name an origin. */
+export const APP_ORIGIN = 'https://os.krnl.studio';
+
+/** Paths whose function sends its own Content-Security-Policy (convex/http.ts, convex/databaseFormHttp.ts). */
+const OWN_POLICY = 'api/devmode/frame|api/forms/';
+
+/** What the dev server adds on top of production's policy. Never used in production. */
+export type DevAdditions = {
+  /** `sha256-…` hashes of the inline scripts the dev server puts on every page (React's refresh preamble). */
+  scriptHashes?: string[];
+  /** Extra origins the page may connect to (the dev server's own websocket). */
+  connect?: string[];
+};
+
+/**
+ * The browser's policy for a page of the app.
+ *
+ * Scripts come from this site only: no inline script, no eval, no other host. Styles allow inline
+ * rules because the editor, the board canvas and React's style attributes write them. Pictures,
+ * video and audio may come from any https address, because link previews and avatars name pictures
+ * on other sites and a media block in a document may point at a file anywhere. Media cannot run
+ * script, so this costs nothing in safety.
+ * The one other place the app connects to is Supabase Realtime, whose address is set per
+ * deployment (VITE_SUPABASE_URL), so it is allowed by domain.
+ */
+export function contentSecurityPolicy({ scriptHashes = [], connect = [] }: DevAdditions = {}): string {
+  const directives: [string, string[]][] = [
+    ['default-src', ["'self'"]],
+    ['script-src', ["'self'", ...scriptHashes.map((hash) => `'${hash}'`)]],
+    ['style-src', ["'self'", "'unsafe-inline'"]],
+    ['img-src', ["'self'", 'data:', 'blob:', 'https:']],
+    ['font-src', ["'self'", 'data:']],
+    ['connect-src', ["'self'", 'https://*.supabase.co', 'wss://*.supabase.co', ...connect]],
+    ['media-src', ["'self'", 'blob:', 'data:', 'https:']],
+    ['frame-src', ["'self'"]],
+    ['worker-src', ["'self'", 'blob:']],
+    ['manifest-src', ["'self'"]],
+    ['object-src', ["'none'"]],
+    ['base-uri', ["'self'"]],
+    ['form-action', ["'self'"]],
+    ['frame-ancestors', ["'self'"]],
+  ];
+  return directives.map(([name, sources]) => `${name} ${sources.join(' ')}`).join('; ');
+}
+
+/** Features the app never uses, switched off for the page and everything it embeds. */
+export const PERMISSIONS_POLICY = [
+  'accelerometer',
+  'camera',
+  'display-capture',
+  'geolocation',
+  'gyroscope',
+  'hid',
+  'magnetometer',
+  'microphone',
+  'midi',
+  'payment',
+  'serial',
+  'usb',
+]
+  .map((feature) => `${feature}=()`)
+  .join(', ');
+
+/** One year, every subdomain of the host, and no preload: a browser may be taken off the list again. */
+export const STRICT_TRANSPORT_SECURITY = 'max-age=31536000; includeSubDomains';
+
+/** What every response carries, whatever else it says about itself. */
+export const BASELINE_HEADERS = {
+  'x-content-type-options': 'nosniff',
+  'permissions-policy': PERMISSIONS_POLICY,
+  'strict-transport-security': STRICT_TRANSPORT_SECURITY,
+} as const;
+
+export type HeaderRule = { source: string; headers: { key: string; value: string }[] };
+
+const pair = (key: string, value: string) => ({ key, value });
+
+/** The headers vercel.json carries, in the order it carries them. */
+export function vercelHeaderRules(): HeaderRule[] {
+  return [
+    {
+      source: `/((?!${OWN_POLICY}).*)`,
+      headers: [
+        pair('Content-Security-Policy', contentSecurityPolicy()),
+        pair('X-Frame-Options', 'SAMEORIGIN'),
+        pair('Referrer-Policy', 'strict-origin-when-cross-origin'),
+        pair('X-Content-Type-Options', BASELINE_HEADERS['x-content-type-options']),
+        pair('Permissions-Policy', PERMISSIONS_POLICY),
+        pair('Strict-Transport-Security', STRICT_TRANSPORT_SECURITY),
+      ],
+    },
+    /* Vercel answers every static file with `access-control-allow-origin: *`. A page that any site could
+       read with a script of its own is not wanted, so documents name KRNL OS instead. Scripts, styles,
+       fonts and the keys other sites fetch (/devmode*.js, /.well-known/*) are left alone: they have a
+       dot in their name, and these two sources do not. */
+    { source: '/((?!api/)[^.]*)', headers: [pair('Access-Control-Allow-Origin', APP_ORIGIN)] },
+    { source: '/(agent/join|canvas/index|index)\\.html', headers: [pair('Access-Control-Allow-Origin', APP_ORIGIN)] },
+  ];
+}
+
+/** Every header name those rules set, lower-cased. */
+export const SECURITY_HEADER_NAMES = [...new Set(vercelHeaderRules().flatMap((rule) => rule.headers.map((h) => h.key.toLowerCase())))];
+
+/** Whether a rule's source applies to a path. Vercel's sources used here are plain regular expressions. */
+export function ruleApplies(rule: HeaderRule, pathname: string): boolean {
+  return new RegExp(`^${rule.source}$`).test(pathname);
+}
+
+/** The headers production sends for a path, lower-cased, from the rules above. */
+export function securityHeadersFor(pathname: string, additions: DevAdditions = {}): Record<string, string> {
+  const out: Record<string, string> = {};
+  for (const rule of vercelHeaderRules()) {
+    if (!ruleApplies(rule, pathname)) continue;
+    for (const { key, value } of rule.headers) {
+      out[key.toLowerCase()] = key === 'Content-Security-Policy' ? contentSecurityPolicy(additions) : value;
+    }
+  }
+  return out;
+}
