@@ -179,6 +179,63 @@ It checks the app shell, deep links, the board engine, the agent files, `/api/he
 `/api/config`. By hand: sign in, open a chat and send a message, change an issue's status,
 type in a doc, and mention an agent to start a run on a connected device.
 
+## Read-only checks on production
+
+Never run a session-level `set` through the pooler, and above all never
+`set default_transaction_read_only = on`. The transaction pooler (port 6543) hands the same
+database connection to whoever comes next, so the setting outlives your session. Once it stayed
+on the app's only pooled connection and every write failed with "cannot execute INSERT in a
+read-only transaction" for 100 seconds (KOB-50). The engine now begins every write transaction
+`read write`, which overrides a leaked setting, but do not rely on that.
+
+Two safe ways to look at production data:
+
+1. In one transaction, which ends with your statements and leaves nothing behind:
+
+   ```sql
+   begin read only;
+   select count(*) from atlas.documents;
+   commit;
+   ```
+
+2. As the role `atlas_readonly`, which can read schema `atlas` and nothing else, and is read only
+   by its own definition. Create it once, as `postgres` in the Supabase SQL editor, with a
+   generated password you then keep in the vault next to `ATLAS_DATABASE_URL`:
+
+   ```sql
+   create role atlas_readonly login noinherit password 'SET-A-GENERATED-PASSWORD';
+   alter role atlas_readonly set search_path = atlas;
+   alter role atlas_readonly set default_transaction_read_only = on;
+   alter role atlas_readonly set statement_timeout = '30s';
+   alter role atlas_readonly connection limit 3;
+   grant usage on schema atlas to atlas_readonly;
+   grant select on all tables in schema atlas to atlas_readonly;
+   -- Tables that `npm run db:migrate` adds later (it runs as atlas_app) are readable too.
+   alter default privileges for role atlas_app in schema atlas grant select on tables to atlas_readonly;
+   ```
+
+   Every table in the schema has row level security on and no policy, which shows a role that
+   does not own the tables no rows at all (a count of 0, and `pg_dump` refuses). Give the role a
+   select-only policy on each table. Run this as the owner (`postgres` or `atlas_app`), and again
+   after a deploy adds a table:
+
+   ```sql
+   do $$
+   declare t text;
+   begin
+     for t in select tablename from pg_tables where schemaname = 'atlas' loop
+       execute format('drop policy if exists atlas_readonly_select on atlas.%I', t);
+       execute format('create policy atlas_readonly_select on atlas.%I for select to atlas_readonly using (true)', t);
+     end loop;
+   end $$;
+   ```
+
+   It reads every table in the schema, secrets and sign-in records included, so treat its
+   connection string like `ATLAS_DATABASE_URL`. Use it for queries, `pg_dump` (with
+   `--enable-row-security`, which pg_dump leaves off by default) and anything a person or agent
+   only needs to look at. It can connect through the pooler like any other role, and its
+   read-only default is a setting on the role itself, so it does not leak to anyone else.
+
 ## Devices
 
 A device paired before the move points at the old Convex address. Once, on that machine:
