@@ -16,7 +16,9 @@ export const TEXT_MAX = 1024 * 1024; // UTF-8 bytes; oversized messages fail exp
 const HEX40_CONTEXT =
   /(?:(?:commit|sha1?|rev|revision|merge|tree|blob|tag|head|parent|checkout|cherry-pick|revert|reset|rebase|diff|show|git)[a-z]{0,3}|commits?\/|\.\.\.?)[\s:=/"'`#@(.-]*$/i;
 
-const OP = '\\s*["\']?\\s*[:=]\\s*["\']?';
+// The space before a quote is read once: two \\s* side by side split a long run of spaces every way they can,
+// which takes time in the square of its length on text that has no = or : after it.
+const OP = '\\s*(?:["\']\\s*)?[:=]\\s*["\']?';
 const VALUE = (min) => `(?!\\[redacted\\])([^\\s"'\`,;)}\\]]{${min},})`;
 /** What follows "password:" that is a word of the language, or of the code, and not a password. */
 const NOT_A_PASSWORD = /^(?:true|false|null|none|undefined|string|number|boolean|required|optional|hidden|empty|input|text|field|here|your|the|this|that|and|for|with)$/i;
@@ -63,8 +65,9 @@ export const RULES = [
     ),
     to: () => '[redacted]',
   },
-  // JWTs, signed or not: three parts that begin with the base64 of `{"`.
-  { re: /(?<![A-Za-z0-9])eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{2,}(?:\.[A-Za-z0-9_-]*){1,4}/g, to: () => '[redacted]' },
+  // JWTs, signed or not: three parts that begin with the base64 of `{"`. One begins only where a run of token
+  // characters does, or every eyJ in a long run would start a match that reads to its end.
+  { re: /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{2,}(?:\.[A-Za-z0-9_-]*){1,4}/g, to: () => '[redacted]' },
   // KRNL OS device keys, Convex deploy keys.
   { re: /\batlas_[A-Za-z0-9_-]{30,}|\b(?:prod|dev|preview):[a-z0-9-]+\|[A-Za-z0-9+/=_-]{20,}/g, to: () => '[redacted]' },
   { re: /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{20,}/g, to: (m) => `${m[1]} [redacted]` },

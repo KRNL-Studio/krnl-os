@@ -118,6 +118,12 @@ test('hostile text costs time in line with its length', () => {
     camel: 'aKey'.repeat(size / 4),
     colons: 'key: '.repeat(size / 5),
     tokens: 'eyJabcdef.'.repeat(size / 10),
+    // A name, then a long run of spaces with no = or : after it: the space was split between two \s* every way.
+    spacedKey: 'API_KEY' + ' '.repeat(size) + 'x',
+    spacedPassword: 'DB_PASSWORD' + ' '.repeat(size) + 'x',
+    spacedCamel: 'apiKey' + ' '.repeat(size) + 'x',
+    // eyJ again and again inside one run of token characters: each one started a JWT that ran to the end.
+    dashedTokens: '-eyJ'.repeat(size / 4),
   };
   for (const [name, text] of Object.entries(shapes)) {
     const started = performance.now();
