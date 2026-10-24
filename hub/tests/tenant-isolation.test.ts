@@ -445,6 +445,8 @@ test('the judge fails a leak, a write into A, a miss and a silent success, and p
 
 /** A word in the name of an agent a guest must never be told about, and in its device. */
 const HIDDEN = 'ZX9HIDDENBOT';
+/** A word in the standing instructions of the agent a guest is shown: who it is, never how it is set up (KOB-65). */
+const BRIEF = 'ZX9STANDINGBRIEF';
 
 // KOB-24: inside one workspace, a guest on one project is shown only the agents let into it. This calls every
 // public query as that guest, with the ids of the workspace's rows (and the hidden agent's own), and checks that
@@ -463,8 +465,8 @@ test('no public query tells a guest about an agent that only reaches another pro
   const shownKey = await key('Device shown');
   const made = await t.run(async (ctx) => {
     const createdBy = (await ctx.db.query('members').withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', workspaceId).eq('kind', 'human')).first())!._id;
-    const agent = async (name: string, keyId: Id<'apiKeys'>, grants: (Id<'projects'> | undefined)[]) => {
-      const id = await ctx.db.insert('members', { workspaceId, name, kind: 'agent', role: 'member', agent: { runtime: 'local', createdBy, keyId } });
+    const agent = async (name: string, keyId: Id<'apiKeys'>, grants: (Id<'projects'> | undefined)[], instructions?: string) => {
+      const id = await ctx.db.insert('members', { workspaceId, name, kind: 'agent', role: 'member', agent: { runtime: 'local', createdBy, keyId, instructions } });
       for (const projectId of grants) await ctx.db.insert('grants', { workspaceId, memberId: id, projectId, perms });
       return id;
     };
@@ -472,7 +474,7 @@ test('no public query tells a guest about an agent that only reaches another pro
       // What a device gets when it connects: access to the whole workspace, so to every project.
       wide: await agent(`wide-${HIDDEN}`, hiddenKey, [undefined]),
       elsewhere: await agent(`ops-${HIDDEN}`, hiddenKey, [ops]),
-      shown: await agent('vale-bot', shownKey, [vale]),
+      shown: await agent('vale-bot', shownKey, [vale], `Draft the Vale launch notes. ${BRIEF}`),
     };
   });
   const code = await owner.mutation(api.rooms.createCode, { workspaceId, projectId: vale, perms });
@@ -487,7 +489,7 @@ test('no public query tells a guest about an agent that only reaches another pro
   pool.docs = await owner.mutation(api.docs.create, { workspaceId, projectId: vale, title: 'Plan' });
   pool.boards = await owner.mutation(api.boards.create, { workspaceId, projectId: vale, name: 'Plan' });
 
-  const hidden = [HIDDEN, made.wide, made.elsewhere, hiddenKey];
+  const hidden = [HIDDEN, made.wide, made.elsewhere, hiddenKey, BRIEF];
   const functions = (await publicFunctions(appModules as Record<string, () => Promise<Record<string, unknown>>>)).filter((f) => f.kind === 'query');
   expect(functions.length).toBeGreaterThan(50);
   const leaks: string[] = [];
@@ -509,9 +511,10 @@ test('no public query tells a guest about an agent that only reaches another pro
   for (const path of ['members:list', 'members:mentionable', 'members:ofProject', 'runLimits:availability', 'runLimits:devices', 'issues:assignable']) expect(answered, path).toContain(path);
   expect(json(await owner.query(api.members.list, { workspaceId }))).toContain(HIDDEN);
   expect(json(await owner.query(api.runLimits.devices, { workspaceId }))).toContain(HIDDEN);
+  expect(json(await owner.query(api.members.list, { workspaceId }))).toContain(BRIEF);
   // The guest is told of the agent let into Vale, and of nothing else.
   expect(json(await guest.query(api.members.list, { workspaceId }))).toContain('vale-bot');
-  expect(leaks, `queries that tell a guest about agents outside their project:\n${leaks.join('\n')}\n`).toEqual([]);
+  expect(leaks, `queries that tell a guest about agents outside their project, or how an agent is set up:\n${leaks.join('\n')}\n`).toEqual([]);
 }, 120_000);
 
 test('every public function refuses or comes back empty for someone outside workspace A, and changes nothing of its', async () => {
