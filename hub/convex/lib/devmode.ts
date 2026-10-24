@@ -110,7 +110,7 @@ const oneLine = (s: string) => s.replace(/\s+/g, ' ').trim();
 const tidy = (s: string) => s.replace(/[\s.,;:]+$/, '') || s;
 /** Up to the first full stop, question or exclamation mark that ends a sentence: followed by a space and
  *  a capital or a number, or by the end. "1.5", "v2.0" and "e.g. the" do not end one. */
-const SENTENCE = /^(.*?[.!?]+["')\]]*)(?=\s+[\p{Lu}\p{N}"'(\[]|\s*$)/u;
+const SENTENCE = /^(.*?[.!?]+["')\]]*)(?=\s+[\p{Lu}\p{N}"'([]|\s*$)/u;
 
 function firstSentence(note: string) {
   const line = note.trim().split(/\r?\n/, 1)[0] ?? '';
