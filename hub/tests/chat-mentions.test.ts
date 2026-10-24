@@ -1,6 +1,8 @@
 // Mentions in a chat draft: who a typed "@Name" addresses, and that it stays that way as the draft changes.
 import { expect, test } from 'vitest';
-import { decodeMentions, encodeMentions, shiftMentions, type Mention } from '../src/chat/mentionText';
+import { decodeMentions, encodeMentions, firstLine, mentionedIds, shiftMentions, type Mention } from '../src/chat/mentionText';
+import { agentDevice, agentMatches, agentOwnName, matchMentions, PICKER_LIMITS, type Candidate } from '../src/chat/mentionPicker';
+import { agentsToConfirm, SKIP_KEY, skipAgents, skippedAgents } from '../src/chat/runConfirm';
 
 const ALEX = 'alexid00000000000001';
 const SAM_A = 'samaaa0000000000001';
@@ -48,4 +50,152 @@ test('a stored body round-trips through the editor', () => {
   const { text, mentions } = decodeMentions(body, names);
   expect(text).toBe('@Alex and @Sam please');
   expect(encodeMentions(text, mentions)).toBe(body);
+});
+
+// ---- The @ menu (KOB-36) ----------------------------------------------------------------------
+
+let n = 0;
+const member = (kind: Candidate['kind'], name: string): Candidate => ({ id: `member${String(++n).padStart(12, '0')}`, name, kind });
+const human = (name: string) => member('human', name);
+const agent = (name: string) => member('agent', name);
+
+test('typing a person’s name lists the person and no agent on a machine named after them', () => {
+  const rohit = human('Rohit Goyal');
+  const everyone = [rohit, agent('codex@rohits-macbook-air'), agent('claude-code@rohits-macbook-air'), human('Priya')];
+  expect(matchMentions(everyone, 'rohit')).toEqual({ people: [rohit], agents: [] });
+  expect(matchMentions(everyone, 'Rohit').agents).toEqual([]);
+});
+
+test('an agent matches on its own name: the start of it, or the start of a word in it', () => {
+  const claude = agent('claude-code@rog');
+  const codex = agent('codex@rog');
+  const everyone = [claude, codex];
+  expect(matchMentions(everyone, 'claude').agents).toEqual([claude]);
+  expect(matchMentions(everyone, 'claude-c').agents).toEqual([claude]);
+  expect(matchMentions(everyone, 'code').agents).toEqual([claude, codex]);
+  expect(matchMentions(everyone, 'COD').agents).toEqual([claude, codex]);
+  // The middle of a word is not a word of its own.
+  expect(matchMentions(everyone, 'ode').agents).toEqual([]);
+});
+
+test('the device an agent runs on is never searched', () => {
+  const everyone = [agent('claude-code@rog'), agent('codex@rohits-macbook-air')];
+  for (const typed of ['rog', 'rohit', 'macbook', 'air']) expect(matchMentions(everyone, typed).agents, typed).toEqual([]);
+});
+
+test('an agent whose own name is a person’s name still matches that name, in the agents section', () => {
+  const helper = agent('rohit-helper@mac');
+  const rohit = human('Rohit Goyal');
+  expect(matchMentions([rohit, helper], 'rohit')).toEqual({ people: [rohit], agents: [helper] });
+});
+
+test('an agent with no device matches on its whole name', () => {
+  const grok = agent('Grok');
+  const bot = agent('Outreach Bot');
+  expect(matchMentions([grok, bot], 'bot').agents).toEqual([bot]);
+  expect(matchMentions([grok, bot], 'gro').agents).toEqual([grok]);
+});
+
+test('people are still found anywhere in their name, and never appear as agents', () => {
+  const rohit = human('Rohit Goyal');
+  const samAgent = agent('Sam');
+  const samHuman = human('Sam');
+  expect(matchMentions([rohit], 'goy').people).toEqual([rohit]);
+  expect(matchMentions([samAgent, samHuman], 'sam')).toEqual({ people: [samHuman], agents: [samAgent] });
+});
+
+test('with nothing typed after the @, both sections are offered, each capped', () => {
+  const many = [...Array.from({ length: 9 }, (_, i) => human(`Person ${i}`)), ...Array.from({ length: 12 }, (_, i) => agent(`bot${i}@dev`))];
+  const { people, agents } = matchMentions(many, '');
+  expect(people).toHaveLength(PICKER_LIMITS.people);
+  expect(agents).toHaveLength(PICKER_LIMITS.agents);
+});
+
+test('an agent’s name splits at the first @ into its own name and its device', () => {
+  expect(agentOwnName('claude-code@rog')).toBe('claude-code');
+  expect(agentDevice('claude-code@rog')).toBe('rog');
+  expect(agentOwnName('Grok')).toBe('Grok');
+  expect(agentDevice('Grok')).toBeUndefined();
+  expect(agentOwnName('trailing@')).toBe('trailing');
+  expect(agentDevice('trailing@')).toBeUndefined();
+  // A name that begins with @ has no own name before it, so it is taken whole.
+  expect(agentOwnName('@odd')).toBe('@odd');
+  expect(agentMatches('claude-code@rog', '')).toBe(true);
+});
+
+// ---- Asking before a mention starts a run (KOB-36) ---------------------------------------------
+
+const memoryStore = (initial?: string) => {
+  let value = initial ?? null;
+  return { getItem: () => value, setItem: (_k: string, v: string) => void (value = v), read: () => value };
+};
+
+test('a message names each agent it would start once, in order, and not the people', () => {
+  const rohit = human('Rohit');
+  const claude = agent('claude-code@rog');
+  const codex = agent('codex@rog');
+  const body = `<@${codex.id}> then <@${rohit.id}> and <@${claude.id}> and <@${codex.id}> again`;
+  expect(mentionedIds(body)).toEqual([codex.id, rohit.id, claude.id]);
+  expect(agentsToConfirm(body, [rohit, claude, codex])).toEqual([codex, claude]);
+});
+
+test('typing an agent’s name without picking it addresses nobody, so asks nothing', () => {
+  const claude = agent('claude-code@rog');
+  expect(agentsToConfirm('hello @claude-code@rog', [claude])).toEqual([]);
+});
+
+test('an edit asks only about agents it adds, not ones the message already addressed', () => {
+  const claude = agent('claude-code@rog');
+  const codex = agent('codex@rog');
+  const body = `<@${claude.id}> <@${codex.id}>`;
+  expect(agentsToConfirm(body, [claude, codex], { already: new Set([claude.id]) })).toEqual([codex]);
+});
+
+test('an agent that cannot run is not asked about, because nothing would start', () => {
+  const claude = agent('claude-code@rog');
+  expect(agentsToConfirm(`<@${claude.id}>`, [claude], { unavailable: () => true })).toEqual([]);
+});
+
+test('"Don’t ask again" is remembered per agent, under an atlas. key, and only for the agents ticked', () => {
+  const claude = agent('claude-code@rog');
+  const codex = agent('codex@rog');
+  const store = memoryStore();
+  expect(skippedAgents(store).size).toBe(0);
+  skipAgents([claude.id], store);
+  skipAgents([codex.id, claude.id], store);
+  expect([...skippedAgents(store)].sort()).toEqual([claude.id, codex.id].sort());
+  expect(SKIP_KEY.startsWith('atlas.')).toBe(true);
+  const body = `<@${claude.id}> <@${codex.id}>`;
+  expect(agentsToConfirm(body, [claude, codex], { skipped: skippedAgents(memoryStore(JSON.stringify([claude.id]))) })).toEqual([codex]);
+});
+
+test('a damaged or unavailable store means asking again, never skipping', () => {
+  expect(skippedAgents(memoryStore('not json')).size).toBe(0);
+  expect(skippedAgents(memoryStore('{"a":1}')).size).toBe(0);
+  expect([...skippedAgents(memoryStore('["a",3,null]'))]).toEqual(['a']);
+  expect(skippedAgents(null).size).toBe(0);
+  expect(() => skipAgents(['x'], null)).not.toThrow();
+  const full = { getItem: () => null, setItem: () => { throw new Error('quota'); } };
+  expect(() => skipAgents(['x'], full)).not.toThrow();
+});
+
+// ---- Which message a dialog is about (KOB-36) ---------------------------------------------------
+
+test('the first line of a message is what a dialog shows', () => {
+  expect(firstLine('Deploy is done\nsecond line')).toBe('Deploy is done');
+  expect(firstLine('\n  \n  hello  \nworld')).toBe('hello');
+  expect(firstLine('')).toBe('');
+});
+
+test('a long first line is cut at about 80 characters with an ellipsis', () => {
+  const long = 'x'.repeat(200);
+  expect(firstLine(long)).toBe('x'.repeat(80) + '…');
+  expect(firstLine('y'.repeat(80))).toBe('y'.repeat(80));
+});
+
+test('cutting a line never splits a character a person sees as one', () => {
+  const technologist = '👩🏽‍💻';
+  const cut = firstLine(technologist.repeat(100), 10);
+  expect(cut).toBe(technologist.repeat(10) + '…');
+  expect(firstLine('😀'.repeat(81), 80)).toBe('😀'.repeat(80) + '…');
 });

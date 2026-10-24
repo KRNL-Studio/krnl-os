@@ -1,0 +1,96 @@
+import { useRef, useState } from 'react';
+import { Button } from '@/components/ui/button';
+import { Checkbox } from '@/components/ui/checkbox';
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
+import { composing } from '@/lib/keys';
+import { agentDevice, agentOwnName, type Candidate } from './mentionPicker';
+
+/** A message that mentions an agent starts a run of it on that agent's device. This says so before
+ *  anything is sent, naming each agent and where it runs.
+ *
+ *  Focus starts on the confirm button, so Enter confirms (the Enter that sent the message is already
+ *  spent, and a held key repeating is ignored). Escape and "Back to message" close it with the
+ *  message left exactly as it was. Ticking "Don't ask again for this agent" counts only if the
+ *  message is then sent. */
+export function RunConfirm({
+  open,
+  agents,
+  confirmLabel,
+  onConfirm,
+  onBack,
+}: {
+  open: boolean;
+  agents: Candidate[];
+  /** What confirming does to the message: "Send" or "Save". */
+  confirmLabel: string;
+  onConfirm: (dontAskAgain: string[]) => void;
+  onBack: () => void;
+}) {
+  const [quiet, setQuiet] = useState<Set<string>>(new Set());
+  const confirmButton = useRef<HTMLButtonElement>(null);
+  const confirm = () => onConfirm(agents.filter((a) => quiet.has(a.id)).map((a) => a.id));
+  const many = agents.length > 1;
+
+  return (
+    <Dialog open={open} onOpenChange={(o) => !o && onBack()}>
+      <DialogContent
+        initialFocus={confirmButton}
+        onKeyDown={(e) => {
+          if (e.key !== 'Enter' || composing(e)) return;
+          // Enter on Back or Close does what those buttons say; anywhere else it confirms.
+          if ((e.target as HTMLElement).closest('[data-run-back], [data-slot="dialog-close"]')) return;
+          e.preventDefault();
+          if (!e.repeat) confirm();
+        }}
+      >
+        <DialogHeader>
+          <DialogTitle>{many ? `Start ${agents.length} runs?` : 'Start a run?'}</DialogTitle>
+          <DialogDescription>Nothing is sent until you confirm. Back keeps your message as it is.</DialogDescription>
+        </DialogHeader>
+        <ul className="space-y-3">
+          {agents.map((a) => {
+            const device = agentDevice(a.name);
+            const own = agentOwnName(a.name);
+            return (
+              <li key={a.id} className="space-y-1.5">
+                <p>
+                  This starts a run of <b className="font-semibold">{own}</b>
+                  {device && (
+                    <>
+                      {' '}on <b className="font-semibold">{device}</b>
+                    </>
+                  )}
+                  .
+                </p>
+                <label className="flex cursor-pointer items-center gap-2 text-sm text-muted-foreground">
+                  <Checkbox
+                    checked={quiet.has(a.id)}
+                    onCheckedChange={(on) =>
+                      setQuiet((set) => {
+                        const next = new Set(set);
+                        if (on) next.add(a.id);
+                        else next.delete(a.id);
+                        return next;
+                      })
+                    }
+                  />
+                  <span>
+                    Don’t ask again for this agent<span className="sr-only"> ({own})</span>
+                  </span>
+                </label>
+              </li>
+            );
+          })}
+        </ul>
+        <DialogFooter>
+          <Button type="button" variant="outline" data-run-back onClick={onBack}>
+            Back to message
+          </Button>
+          <Button ref={confirmButton} type="button" onClick={confirm}>
+            {confirmLabel} and start {many ? `${agents.length} runs` : 'run'}
+          </Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  );
+}

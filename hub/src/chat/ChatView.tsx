@@ -19,7 +19,7 @@ import { errorText } from '@/lib/errors';
 import { cn } from '@/lib/utils';
 import { Markdown } from './Markdown';
 import { Composer, type ComposerHandle } from './Composer';
-import { decodeMentions } from './mentionText';
+import { decodeMentions, firstLine } from './mentionText';
 import { useFeedScroll } from './use-feed-scroll';
 import { PanelBoundary } from '@/shell/PanelBoundary';
 
@@ -346,7 +346,10 @@ function Message({
   const remove = useMutation(api.messages.remove);
   const resolve = useMutation(api.messages.resolve);
   const report = useReport();
-  const [confirmDelete, setConfirmDelete] = useState(false);
+  // The message the delete dialog is about, fixed when Delete is chosen: the dialog names it and
+  // deletes it by id, whatever the list does while the dialog is open.
+  const [deleting, setDeleting] = useState<{ id: Id<'messages'>; line: string; open: boolean } | null>(null);
+  const askDelete = () => setDeleting({ id: m._id, line: firstLine(decodeMentions(m.body, names).text), open: true });
   const mine = m.authorId === w.me._id;
   // A deleted root stays for its replies, but there is nothing left in it to change.
   const gone = m.deletedAt !== undefined;
@@ -393,7 +396,7 @@ function Message({
         {!inThread && onThread && <DropdownMenuItem onClick={onThread}><MessageSquareReply />Reply in thread</DropdownMenuItem>}
         {m.needsReply && canWrite && <DropdownMenuItem onClick={() => void act(resolve({ id: m._id, resolved: !m.resolved }))}><CheckCircle2 />{m.resolved ? 'Reopen question' : 'Mark answered'}</DropdownMenuItem>}
         {canEdit && <DropdownMenuItem onClick={onEdit}><Pencil />Edit</DropdownMenuItem>}
-        {canDelete && <DropdownMenuItem variant="destructive" onClick={() => setConfirmDelete(true)}><Trash2 />Delete</DropdownMenuItem>}
+        {canDelete && <DropdownMenuItem variant="destructive" onClick={askDelete}><Trash2 />Delete</DropdownMenuItem>}
       </DropdownMenuContent>
     </DropdownMenu>
   );
@@ -500,7 +503,7 @@ function Message({
                   </DropdownMenuItem>
                 )}
                 {canDelete && (
-                  <DropdownMenuItem variant="destructive" onClick={() => setConfirmDelete(true)}>
+                  <DropdownMenuItem variant="destructive" onClick={askDelete}>
                     <Trash2 /> Delete
                   </DropdownMenuItem>
                 )}
@@ -511,17 +514,20 @@ function Message({
       )}
     </article>
     <ConfirmDialog
-      open={confirmDelete}
-      onOpenChange={setConfirmDelete}
+      open={!!deleting?.open}
+      onOpenChange={(open) => !open && setDeleting((d) => d && { ...d, open: false })}
       title="Delete this message?"
       description={
-        m.replyCount
-          ? 'Its replies stay. The message itself is replaced with a note that it was deleted, for everyone.'
-          : 'It goes for everyone, and this can’t be undone.'
+        <>
+          {deleting?.line && <span className="mb-2 block rounded-md bg-muted px-2.5 py-1.5 break-words text-foreground">“{deleting.line}”</span>}
+          {m.replyCount
+            ? 'Its replies stay. The message itself is replaced with a note that it was deleted, for everyone.'
+            : 'It goes for everyone, and this can’t be undone.'}
+        </>
       }
       confirmLabel="Delete"
       destructive
-      onConfirm={() => remove({ id: m._id })}
+      onConfirm={() => deleting && remove({ id: deleting.id })}
     />
     </>
   );

@@ -8,11 +8,12 @@ import { useWorkspace } from '@/shell/workspace';
 import { cn } from '@/lib/utils';
 import { useRunAvailability } from '@/agents/useRunAvailability';
 import { encodeMentions, shiftMentions, type Mention } from './mentionText';
+import { agentDevice, agentOwnName, matchMentions, type Candidate } from './mentionPicker';
+import { agentsToConfirm, skipAgents, skippedAgents } from './runConfirm';
+import { RunConfirm } from './RunConfirm';
 import { composing } from '@/lib/keys';
 
 export type ComposerHandle = { focus: () => void; setText: (s: string) => void };
-
-type Candidate = { id: string; name: string; kind: 'human' | 'agent'; avatarUrl?: string };
 
 /** Everyone who can be @mentioned in this workspace. */
 export function useMentionables(): Candidate[] {
@@ -44,6 +45,8 @@ export const Composer = forwardRef<
   const [query, setQuery] = useState<{ start: number; q: string } | null>(null);
   const [active, setActive] = useState(0);
   const [unsent, setUnsent] = useState<Unsent[]>([]);
+  // Agents this message would start a run of, while the person is asked. `n` makes each ask a fresh dialog.
+  const [asking, setAsking] = useState<{ agents: Candidate[]; open: boolean; n: number } | null>(null);
   const mentions = useRef<Mention[]>(initial?.mentions ?? []);
   const area = useRef<HTMLTextAreaElement>(null);
   // The text as last rendered, for a send that fails after the box has been reused.
@@ -72,11 +75,9 @@ export const Composer = forwardRef<
     },
   }));
 
-  const matches = useMemo(() => {
-    if (!query) return [];
-    const q = query.q.toLowerCase();
-    return people.filter((p) => p.name.toLowerCase().includes(q)).slice(0, 6);
-  }, [people, query]);
+  // People first, then agents in their own section. One list, so arrow keys walk through both.
+  const found = useMemo(() => (query ? matchMentions(people, query.q) : { people: [], agents: [] }), [people, query]);
+  const matches = useMemo(() => [...found.people, ...found.agents], [found]);
 
   const onChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
     const value = e.target.value;
@@ -106,7 +107,24 @@ export const Composer = forwardRef<
     });
   };
 
+  /** Send what is in the box, asking first if it would start a run of an agent. */
   const send = async () => {
+    const body = encodeMentions(text, mentions.current).trim();
+    if (!body) return;
+    // Editing a message only starts runs for agents it newly names (the server does the same).
+    const agents = agentsToConfirm(body, people, {
+      already: new Set(initial?.mentions.map((m) => m.id)),
+      skipped: skippedAgents(),
+      unavailable: (id) => !!availability?.find((a) => a.agentId === id)?.access.reason,
+    });
+    if (agents.length) {
+      setAsking((a) => ({ agents, open: true, n: (a?.n ?? 0) + 1 }));
+      return;
+    }
+    await deliver();
+  };
+
+  const deliver = async () => {
     const body = encodeMentions(text, mentions.current).trim();
     if (!body) return;
     // Clear at once so the next message can be typed; put it back if sending fails.
@@ -152,25 +170,45 @@ export const Composer = forwardRef<
     <div className={cn('relative rounded-xl bg-card shadow-raised transition-shadow focus-within:ring-2 focus-within:ring-ring/35', compact && 'rounded-md', !onCancel && 'max-md:flex max-md:items-end max-md:rounded-[22px] max-md:p-1')}>
       {query && matches.length > 0 && (
         <ul id={listId} role="listbox" aria-label="Mention someone" className="absolute bottom-full left-0 z-20 mb-1 max-h-[min(280px,45vh)] w-72 max-w-full overflow-y-auto rounded-xl border bg-popover p-1 shadow-raised">
-          {matches.map((c, i) => {
-            const reason = c.kind === 'agent' ? availability?.find((a) => a.agentId === c.id)?.access.reason : undefined;
-            return (
-            <li
-              key={c.id}
-              role="option"
-              aria-selected={i === active}
-              onPointerDown={(e) => { e.preventDefault(); pick(c); }}
-              tabIndex={0}
-              onKeyDown={(e) => { if ((e.key === 'Enter' && !composing(e)) || e.key === ' ') { e.preventDefault(); pick(c); } }}
-              className={cn('flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-base', i === active && 'bg-muted')}
-            >
-              <Avatar name={c.name} url={c.avatarUrl} agent={c.kind === 'agent'} size={20} />
-              <span className="min-w-0 flex-1"><span className="block truncate">{c.name}</span>
-                {reason && <span className="block text-xs text-muted-foreground">Run unavailable: {reason} You can still mention this agent.</span>}
-              </span>
-              {c.kind === 'agent' && !reason && <span className="ml-auto text-xs text-muted-foreground">agent</span>}
-            </li>
-          ); })}
+          {[
+            { key: 'people', title: 'People', rows: found.people, first: 0 },
+            { key: 'agents', title: 'Agents', rows: found.agents, first: found.people.length },
+          ].map(
+            (section) =>
+              section.rows.length > 0 && (
+                <li key={section.key} role="presentation">
+                  <ul role="group" aria-labelledby={`${listId}-${section.key}`}>
+                    <li role="presentation" id={`${listId}-${section.key}`} className="px-2 pt-1.5 pb-0.5 text-2xs font-medium tracking-wide text-muted-foreground uppercase">
+                      {section.title}
+                    </li>
+                    {section.rows.map((c, j) => {
+                      const i = section.first + j;
+                      const agent = c.kind === 'agent';
+                      const reason = agent ? availability?.find((a) => a.agentId === c.id)?.access.reason : undefined;
+                      const device = agent ? agentDevice(c.name) : undefined;
+                      return (
+                        <li
+                          key={c.id}
+                          role="option"
+                          aria-selected={i === active}
+                          onPointerDown={(e) => { e.preventDefault(); pick(c); }}
+                          tabIndex={0}
+                          onKeyDown={(e) => { if ((e.key === 'Enter' && !composing(e)) || e.key === ' ') { e.preventDefault(); pick(c); } }}
+                          className={cn('flex cursor-pointer items-center gap-2 rounded-md px-2 py-1.5 text-base', i === active && 'bg-muted')}
+                        >
+                          <Avatar name={c.name} url={c.avatarUrl} agent={agent} size={20} />
+                          <span className="min-w-0 flex-1">
+                            <span className="block truncate">{agent ? agentOwnName(c.name) : c.name}</span>
+                            {device && <span className="block truncate text-xs text-muted-foreground">on {device}</span>}
+                            {reason && <span className="block text-xs text-muted-foreground">Run unavailable: {reason} You can still mention this agent.</span>}
+                          </span>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </li>
+              ),
+          )}
         </ul>
       )}
       {unsent.length > 0 && (
@@ -249,6 +287,23 @@ export const Composer = forwardRef<
           )}
         </Button>
       </div>
+      {asking && (
+        <RunConfirm
+          key={asking.n}
+          open={asking.open}
+          agents={asking.agents}
+          confirmLabel={onCancel ? 'Save' : 'Send'}
+          onBack={() => {
+            setAsking((a) => a && { ...a, open: false });
+            requestAnimationFrame(() => area.current?.focus());
+          }}
+          onConfirm={(dontAsk) => {
+            skipAgents(dontAsk);
+            setAsking((a) => a && { ...a, open: false });
+            void deliver();
+          }}
+        />
+      )}
     </div>
   );
 });
