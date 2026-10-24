@@ -213,7 +213,7 @@ async function* issueProjects(ctx: Ctx, me: Doc<'members'>, project?: Doc<'proje
   yield* mine.sort((x, y) => x.order - y.order);
 }
 
-/** The project an agent named, by id, name or key. Only atlas_project_add creates one: anywhere else a
+/** The project an agent named, by id, name or key. Only project_add creates one: anywhere else a
  *  typo would make a stray project, so an unknown name is refused with the closest match. */
 export async function projectFor(ctx: Ctx, me: Doc<'members'>, ref: string | undefined, create = false) {
   if (!ref) return undefined;
@@ -230,7 +230,7 @@ export async function projectFor(ctx: Ctx, me: Doc<'members'>, ref: string | und
   }
   if (!create) {
     const near = closestProject(seen, ref);
-    fail('not_found', `No project "${ref}". ${near ? `Did you mean "${near.name}" (${near.key})? ` : ''}atlas_projects lists them.`);
+    fail('not_found', `No project "${ref}". ${near ? `Did you mean "${near.name}" (${near.key})? ` : ''}The projects tool lists them.`);
   }
   if (me.role === 'guest') fail('forbidden', 'This agent cannot create projects');
   const last = all.reduce((m, x) => Math.max(m, x.order), 0);
@@ -288,7 +288,7 @@ async function memberFor(ctx: Ctx, me: Doc<'members'>, ref: string | undefined) 
   // 'owner' or 'me' from an agent means the person who owns the workspace.
   if (lower === 'owner' || lower === 'me') return all.find((m) => m.role === 'owner') ?? fail('not_found', 'No owner');
   const hit = all.find((m) => m.name.toLowerCase() === lower) ?? all.find((m) => m.name.toLowerCase().split(' ')[0] === lower);
-  return hit ?? fail('not_found', `Nobody called "${ref}" here. atlas_members lists who is.`);
+  return hit ?? fail('not_found', `Nobody called "${ref}" here. The members tool lists who is.`);
 }
 
 /** A folder in a project, by id, path ("Marketing / Campaigns") or a name only one folder has. */
@@ -307,7 +307,7 @@ export async function folderFor(ac: Access, project: Doc<'projects'> | undefined
     if (f.name.toLowerCase() === want) hits.push(f);
   }
   if (hits.length === 1) return hits[0];
-  fail('not_found', hits.length ? `More than one folder is called "${ref}"; give its path, like "Marketing / ${ref}"` : `No folder "${ref}" in ${project.name}. atlas_folders lists them.`);
+  fail('not_found', hits.length ? `More than one folder is called "${ref}"; give its path, like "Marketing / ${ref}"` : `No folder "${ref}" in ${project.name}. The folders tool lists them.`);
 }
 
 /** "@Rohit" and "@codex@rog" in an agent's text become real mentions. */
@@ -458,7 +458,7 @@ function cardFrom(spec: CardSpec) {
   const k = (kind: string, rest: Record<string, unknown>) => components.push({ id: rid('k'), kind, ...rest });
   const str = (x: unknown, max = 5000) => (typeof x === 'string' ? x.slice(0, max) : undefined);
   if (spec.image !== undefined) {
-    if (typeof spec.image !== 'string' || !MEDIA_NAME.test(spec.image)) fail('bad_request', 'image must be a board media name from atlas_board_image');
+    if (typeof spec.image !== 'string' || !MEDIA_NAME.test(spec.image)) fail('bad_request', 'image must be a board media name from board_image');
     k('image', { media: spec.image });
   }
   if (str(spec.title)) k('title', { text: str(spec.title, 300) });
@@ -506,9 +506,9 @@ async function assertBoardMedia(ctx: Ctx, boardId: Id<'boards'>, specs: CardSpec
   for (const sp of specs) {
     if (sp.image === undefined) continue;
     const name = String(sp.image);
-    if (!MEDIA_NAME.test(name)) fail('bad_request', 'image must be a board media name from atlas_board_image');
+    if (!MEDIA_NAME.test(name)) fail('bad_request', 'image must be a board media name from board_image');
     const row = await ctx.db.query('boardMedia').withIndex('by_boardId_and_name', (q) => q.eq('boardId', boardId).eq('name', name)).unique();
-    if (!row) fail('bad_request', `No image "${name}" on this board. Upload it with atlas_board_image first.`);
+    if (!row) fail('bad_request', `No image "${name}" on this board. Upload it with the board_image tool first.`);
   }
 }
 
@@ -548,7 +548,7 @@ async function boardFor(ctx: Ctx, me: Doc<'members'>, a: Args, need: 'view' | 'e
       .take(500);
     b = (await filterAsync(rows, async (x) => x.name.toLowerCase() === ref.toLowerCase() && (await sees(x))))[0] ?? null;
   }
-  if (!b || !(await sees(b))) fail('not_found', `No board "${ref}". atlas_boards lists them.`);
+  if (!b || !(await sees(b))) fail('not_found', `No board "${ref}". The boards tool lists them.`);
   if (need === 'edit' && !(await ac.can(b, 'boards', 'edit'))) fail('forbidden', 'This agent cannot edit that board');
   return b;
 }
@@ -804,7 +804,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const doc = await docFor(ctx, me, a);
     const result = await detailsFor(ctx, me, { docId: doc._id });
     if (!result) fail('not_found', 'No such document');
-    // Metadata only: atlas_doc_read returns the content.
+    // Metadata only: doc_read returns the content.
     const { markdown: _markdown, blocks: _blocks, ...metadata } = result.doc;
     return { ...result, doc: metadata };
   },
@@ -902,7 +902,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       ),
       ...(full ? {
         otherAgents: others,
-        howTo: 'Claim an issue before working (atlas_issue_update {claim:true}). Post kind "result" when done; a question with needs_reply when blocked. Mark inbox items done with atlas_done.',
+        howTo: 'Claim an issue before working (issue_update {claim:true}). Post kind "result" when done; a question with needs_reply when blocked. Mark inbox items done with the done tool.',
       } : {}),
     };
   },
@@ -944,7 +944,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       else if (issue) {
         // About an issue: the narrowest suitable channel, never one wider than the issue's folder.
         channelId = await channelWithin(ctx, me.workspaceId, project?._id, [issue.folderId]);
-        if (!channelId) fail('bad_request', 'That issue is in a folder with no channel of its own. Comment on the issue instead (atlas_issue_comment), or name a channel in its folder.');
+        if (!channelId) fail('bad_request', 'That issue is in a folder with no channel of its own. Comment on the issue instead (issue_comment), or name a channel in its folder.');
       } else channelId = await defaultChannel(ctx, me.workspaceId, project?._id);
       if (!channelId) fail('not_found', 'No channel to post in');
     }
@@ -1364,7 +1364,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const folder = await folderFor(access(ctx, me), project, str(a, 'folder', 200));
     await assertCanAt(ctx, me, { projectId: project?._id, folderId: folder?._id }, 'boards', 'edit', 'folder');
     if (Array.isArray(a.cards) && (a.cards as CardSpec[]).some((sp) => sp?.image !== undefined)) {
-      fail('bad_request', 'A new board has no images yet: create it, then add pictures with atlas_board_image');
+      fail('bad_request', 'A new board has no images yet: create it, then add pictures with board_image');
     }
     const { cards, arrows } = buildCards(a);
     const name = need(a, 'name', 120);
@@ -1679,8 +1679,8 @@ export async function docFor(ctx: Ctx, me: Doc<'members'>, a: Args, options: { c
   const ac = access(ctx, me);
   const sees = async (x: Doc<'docs'>) => x.workspaceId === me.workspaceId && atLeast((await ac.at(await ac.docPlace(x))).docs, 'view');
   const id = ctx.db.normalizeId('docs', ref);
-  const missing = () => fail('not_found', `No doc "${ref}". atlas_docs lists them.`);
-  const unresolved = () => fail('bad_request', 'Cannot resolve this title safely; use a document ID from atlas_docs_page.');
+  const missing = () => fail('not_found', `No doc "${ref}". The docs tool lists them.`);
+  const unresolved = () => fail('bad_request', 'Cannot resolve this title safely; use a document ID from docs_page.');
   if (id) {
     const doc = await ctx.db.get('docs', id);
     if (!doc || !(await sees(doc))) return missing();

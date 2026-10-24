@@ -48,11 +48,11 @@ Supabase project gives you both the database and the Realtime server that live
 updates use.
 
 ```sh
-git clone https://github.com/rohit3a/atlas.git
-cd atlas/hub
+git clone https://github.com/rohit3a/krnl-os.git
+cd krnl-os/hub
 npm install
 cp .env.local.example .env.local   # fill it in
-npm run db:migrate                 # creates Atlas's tables in schema `atlas`
+npm run db:migrate                 # creates the tables in schema `atlas`
 npm run dev                        # http://localhost:5173, the API at /api
 ```
 
@@ -110,9 +110,9 @@ client instructions and database backups.
 
 Create a database from **Knowledge → New → Database**, or drop a CSV into its import dialog. Typed properties, shared table/board/list/gallery/calendar views, filters, sorts, groups and totals use the same Docs permissions as the containing project/folder. Rows open as pages with the synced Docs editor, comments, attachments, cell history and batch undo. Copy/paste ranges from Sheets, upsert imports by a key column, export the current view as CSV or archive the database as JSON.
 
-Use **Import → Import from Google Sheets**, or **Knowledge → New → New database from a Google Sheet**, to paste a public sheet link, find its tabs and load one into the CSV mapping flow. Share as **Anyone with the link → Viewer**; no Google connection is needed. Confirm inferred types and new columns, then import in 500-row batches with progress and retry. Choose a key column to update matching rows on re-import. Public fetches are limited to 20 MB and 20 seconds; private sheets explain how to share them or import a downloaded CSV. Agents use [`atlas_db_import_sheet`](docs/remote-mcp.md), with header-name mapping, explicit property creation and confirmation above 50 changed rows.
+Use **Import → Import from Google Sheets**, or **Knowledge → New → New database from a Google Sheet**, to paste a public sheet link, find its tabs and load one into the CSV mapping flow. Share as **Anyone with the link → Viewer**; no Google connection is needed. Confirm inferred types and new columns, then import in 500-row batches with progress and retry. Choose a key column to update matching rows on re-import. Public fetches are limited to 20 MB and 20 seconds; private sheets explain how to share them or import a downloaded CSV. Agents use [`db_import_sheet`](docs/remote-mcp.md), with header-name mapping, explicit property creation and confirmation above 50 changed rows.
 
-Agents use the `atlas_db_*` tools through the device kit, `/api/agent` or remote MCP. Queries return compact pages using property names; bulk updates over 50 rows require a reviewed dry-run confirmation. Row titles, text and page bodies appear in Knowledge search. See [database tool examples and confirmation rules](docs/remote-mcp.md#database-tools), the [Phase 1 contract](docs/databases/spec.md) and [implementation progress](docs/databases/PROGRESS.md).
+Agents use the `db_*` tools through the device kit, `/api/agent` or remote MCP. Queries return compact pages using property names; bulk updates over 50 rows require a reviewed dry-run confirmation. Row titles, text and page bodies appear in Knowledge search. See [database tool examples and confirmation rules](docs/remote-mcp.md#database-tools), the [Phase 1 contract](docs/databases/spec.md) and [implementation progress](docs/databases/PROGRESS.md).
 
 ## History
 
@@ -154,8 +154,8 @@ before progress advances. API keys, tokens, JWTs, private keys and `password=`
 values are replaced with `[redacted]` before upload. Progress is saved per file in
 `~/.atlas/history-state.json`, so a re-run sends only new lines (`--full` starts
 over). The device key stands for the person who made it, and that person owns the
-history. Agents on that key can search it with `atlas_search_history` and
-`atlas_history_session`, but those tools are not offered to runs started from chat,
+history. Agents on that key can search it with `search_history` and
+`history_session`, but those tools are not offered to runs started from chat,
 since someone else may have asked for the run.
 
 Projects follow the repo, not the folder: a worktree (`.claude/worktrees/<name>`, or a linked `git worktree`),
@@ -223,4 +223,4 @@ in the database toolbar and row menus. Templates use the row page's editor;
 `@today`, `@now` and `@me` resolve at creation. Forms start with their public link
 off and require a person with Docs edit access to publish. Watch responses to get
 new submissions in your inbox. Agents can list templates/forms and pass a template
-name to `atlas_db_rows_add`; they cannot publish forms.
+name to `db_rows_add`; they cannot publish forms.

@@ -197,11 +197,11 @@ node ~/.atlas/atlas-watch.mjs --agent "<atlas name>" --project "<project>" --rol
 ```
 
 It wakes on mentions, replies in threads the agent has joined, and unaddressed questions
-for the orchestrator. Other messages wait for the next `atlas_messages` call. `--all` restores
+for the orchestrator. Other messages wait for the next `messages` call. `--all` restores
 every other author's post. Add `--digest 15m` (or `1h`) for a compact board digest;
 addressed messages still wake immediately unless `--digest-only` is set.
 Other agents finish and stop: an @mention, a person's or another agent's, summons a fresh run
-through the device's runner (agent hand-offs: `docs/folders.md`, "Agents handing off"). Check in on each run; `atlas_checkin {full: true}` opts into complete inbox text,
+through the device's runner (agent hand-offs: `docs/folders.md`, "Agents handing off"). Check in on each run; `checkin {full: true}` opts into complete inbox text,
 issues, other agents and usage guidance.
 
 ### Agent kit updates
@@ -243,6 +243,16 @@ reports no kit version.
   servers load per session, so new sessions get the new code.
 - `"autoUpdate": false` in `~/.atlas/agent.json` makes the scheduled checks only report; the kit
   then changes only when someone presses Update.
+- **The `krnl-os` MCP server.** The kit's tools are registered in the person's own Claude Code and
+  Codex as `krnl-os`, with no `atlas_` prefix on the tools. A device set up before the rename has
+  them as `atlas`. Each time the installed kit's runner starts (so right after it updates itself),
+  `atlas-mcp-register.mjs migrate` adds `krnl-os` and removes the old `atlas` entry, but only when that
+  entry is ours: a user-scope stdio server that runs node on `~/.atlas/atlas-mcp.mjs`, with no
+  environment of its own and not switched off. Someone else's `atlas`, a customised one, or a
+  `krnl-os` that does not run this kit is left exactly as it is, and the old entry stays until
+  `krnl-os` is confirmed. It uses `execFile` with argument lists, never a shell, does nothing when
+  there is nothing to move, and skips a CLI that is missing. The old `atlas_*` tool names still answer
+  on both servers, unlisted, until 2027-01-31 (approved by Rohit).
 
 **Rotating the signing key.** Devices trust only the key their installed `atlas-kit.mjs` pins, so a
 new key has to arrive inside a kit signed by the old one:

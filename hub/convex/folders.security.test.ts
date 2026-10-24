@@ -145,7 +145,7 @@ test('someone outside a folder cannot reach it through an agent that is inside',
   // Queued, nothing of it is on the device yet.
   expect((await scout.read('doc_read', { id: 'Salaries', project: 'ResumeGuru' })).title).toBe('Salaries');
   const { release: samRelease } = await scout.call('run_claim', { id: samRun, device: 'mac', hold: true });
-  expect(await why(scout.read('doc_read', { id: 'Salaries', project: 'ResumeGuru' }))).toBe('No doc "Salaries". atlas_docs lists them.');
+  expect(await why(scout.read('doc_read', { id: 'Salaries', project: 'ResumeGuru' }))).toBe('No doc "Salaries". The docs tool lists them.');
   expect(await scout.read('folders')).toEqual([]);
   // checkin says why.
   expect((await scout.call('checkin')).narrowed).toMatch(/runs started by Sam are held/);
@@ -202,7 +202,7 @@ test("an agent reaches no more than its device's owner", async () => {
 
   // Even on the list by other means, it reads nothing Sam cannot.
   await t.run(async (ctx: any) => ctx.db.patch('folders', adminF, { restrictedTo: [ids.priya, ids.scout, botId] }));
-  expect(await why(bot.read('doc_read', { id: doc }))).toBe(`No doc "${doc}". atlas_docs lists them.`);
+  expect(await why(bot.read('doc_read', { id: doc }))).toBe(`No doc "${doc}". The docs tool lists them.`);
   expect(await bot.read('folders')).toEqual([]);
   await expect(owner.action(api.runs.start, { agentId: botId, prompt: 'go', issueId: issue.id })).rejects.toThrow(/sam-bot is not in the folder/);
 

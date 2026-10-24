@@ -34,8 +34,8 @@ single zero-dependency file.
 ## Build it
 
 ```
-git clone https://github.com/rohit3a/atlas.git
-cd atlas/app
+git clone https://github.com/rohit3a/krnl-os.git
+cd krnl-os/legacy/app
 ./build.sh install
 ```
 

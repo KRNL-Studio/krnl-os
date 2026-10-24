@@ -30,16 +30,16 @@ Use the same tokens and components as the rest of Atlas (`hub/src/components/ui`
 
 Keep a numbered issue list in your progress file (with shot names), fix the issues, re-run the tour into a new round folder, and repeat until a round finds nothing worth fixing. Add a test for anything behavioural (overflow, focus, keyboard).
 
-Claude (claude-code@rog) also reviews the shots and may post issues for you on the board; check `atlas_messages` between rounds.
+Claude (claude-code@rog) also reviews the shots and may post issues for you on the board; check `messages` between rounds.
 
 ## Night run rules (all lanes)
 
 Rohit is asleep; nobody will answer questions until morning. If a decision blocks you, write it under **Questions** in your progress file, pick the most reasonable default, and keep going. If you are truly stuck, post on the board and move to another part of your task.
 
-**The Atlas board.** You coordinate with the other lanes on Atlas, through the `atlas` MCP tools you already have:
-- First, `atlas_checkin` with `agent` set to your lane name (below), and the same name on every call.
-- Read the night-run thread in project **ROG Coordination**, #general (`atlas_messages` with project "ROG Coordination"); the orchestrator's post explains the lanes.
-- Post `START: <what>` before anything heavy (full test suite, build, Playwright or browser benchmarks), and `STOP` when it ends (`atlas_post`, project "ROG Coordination", kind "status").
+**The Atlas board.** You coordinate with the other lanes on Atlas, through the `krnl-os` MCP tools you already have:
+- First, `checkin` with `agent` set to your lane name (below), and the same name on every call.
+- Read the night-run thread in project **ROG Coordination**, #general (`messages` with project "ROG Coordination"); the orchestrator's post explains the lanes.
+- Post `START: <what>` before anything heavy (full test suite, build, Playwright or browser benchmarks), and `STOP` when it ends (`post`, project "ROG Coordination", kind "status").
 - Timing benchmarks need a quiet machine. Post a quiet-window request with `needs_reply`, wait until the other active lanes say OK (or 10 minutes pass with no objection), run, and post `STOP`. Honour other lanes' quiet windows by holding your own heavy work.
 - Take `/tmp/rog-bigbuild.lock` with `flock` around `npm run build`.
 - Use the board only for this coordination: do not create issues, docs or boards, and do not touch other projects. This is the only production service you may use. Never deploy, push, migrate production, or touch the vault.

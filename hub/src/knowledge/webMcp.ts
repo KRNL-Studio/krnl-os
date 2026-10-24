@@ -66,7 +66,7 @@ export function registerKnowledgeWebMcp(actions: KnowledgePageActions, context =
     };
   const tools: Tool[] = [
     {
-      name: 'atlas_page_search',
+      name: 'page_search',
       description:
         'Search readable knowledge pages in the active KRNL OS workspace. Returns cited results and a cursor for more pages.',
       inputSchema: schema({ query: { type: 'string', maxLength: 200 }, cursor: { type: 'string', maxLength: 8192 } }, [
@@ -80,21 +80,21 @@ export function registerKnowledgeWebMcp(actions: KnowledgePageActions, context =
       }),
     },
     {
-      name: 'atlas_page_open',
+      name: 'page_open',
       description: 'Open a readable knowledge page in the active KRNL OS workspace by its document id.',
       inputSchema: schema({ id: { type: 'string', maxLength: 100 } }, ['id']),
       annotations: { readOnlyHint: true },
       execute: execute((args) => actions.open(stringArg(args, 'id', 100))),
     },
     {
-      name: 'atlas_page_read',
+      name: 'page_read',
       description: 'Read a knowledge page in the active KRNL OS workspace as Markdown with its current revision.',
       inputSchema: schema({ id: { type: 'string', maxLength: 100 } }, ['id']),
       annotations: { readOnlyHint: true, untrustedContentHint: true },
       execute: execute((args) => actions.read(stringArg(args, 'id', 100))),
     },
     {
-      name: 'atlas_page_propose_edit',
+      name: 'page_propose_edit',
       description:
         'Stage a Markdown replacement for a knowledge page. Shows the current text and proposed text for the person to review and apply; returns an awaiting_confirmation proposal without saving.',
       inputSchema: schema(

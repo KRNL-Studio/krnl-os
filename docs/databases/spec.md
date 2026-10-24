@@ -129,14 +129,14 @@ Agents get databases through the same tools on every connection (device kit, inv
 
 | Tool | Does |
 | --- | --- |
-| atlas_db_list | Databases you can see, with row counts |
-| atlas_db_schema | A database's properties, types and options |
-| atlas_db_query | Rows matching filters and sorts, compact, paged; property names instead of ids |
-| atlas_db_rows_add | Up to 500 rows at once; optional key property turns repeats into updates |
-| atlas_db_import_sheet | Import a public Sheet tab in 500-row pages; map headers, upsert by key, and confirm above 50 changed rows |
-| atlas_db_rows_update | Change values on rows by id or by filter, with a dry-run count first above 50 rows |
-| atlas_db_row_page | Read or write a row's page body, as docs do |
-| atlas_db_create, atlas_db_property_add | Make a database or add a property |
+| db_list | Databases you can see, with row counts |
+| db_schema | A database's properties, types and options |
+| db_query | Rows matching filters and sorts, compact, paged; property names instead of ids |
+| db_rows_add | Up to 500 rows at once; optional key property turns repeats into updates |
+| db_import_sheet | Import a public Sheet tab in 500-row pages; map headers, upsert by key, and confirm above 50 changed rows |
+| db_rows_update | Change values on rows by id or by filter, with a dry-run count first above 50 rows |
+| db_row_page | Read or write a row's page body, as docs do |
+| db_create, db_property_add | Make a database or add a property |
 
 **Workflows this unlocks**
 

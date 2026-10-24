@@ -10,7 +10,8 @@ const principal: McpPrincipal = {
   tokenHash: 'test-hash',
 };
 const tool = (action: string, readOnly = true) => ({
-  name: `atlas_${action}`,
+  name: action,
+  aliases: [`atlas_${action}`],
   description: action,
   inputSchema: { type: 'object' },
   action,
@@ -91,7 +92,7 @@ test('discovery uses the canonical issuer and protected resource metadata', asyn
 test('every MCP request is authenticated; invalid origins stop before authentication or execution', async () => {
   const deps = fixture();
   const hostile = await handleMcp(
-    post(legacy('tools/call', { name: 'atlas_doc_read' }), { origin: 'https://other.test' }),
+    post(legacy('tools/call', { name: 'doc_read' }), { origin: 'https://other.test' }),
     deps,
   );
   expect(hostile!.status).toBe(403);
@@ -117,7 +118,9 @@ test('legacy versions initialize and modern clients discover without a handshake
       post(legacy('initialize', { protocolVersion, clientInfo: { name: 'test', version: '1' }, capabilities: {} })),
       deps,
     );
-    expect(await response!.json()).toMatchObject({ result: { protocolVersion, capabilities: { tools: {} } } });
+    expect(await response!.json()).toMatchObject({
+      result: { protocolVersion, capabilities: { tools: {} }, serverInfo: { name: 'krnl-os', title: 'KRNL OS' } },
+    });
     expect(response!.headers.get('mcp-session-id')).toBeNull();
   }
   const discovered = await handleMcp(modern('server/discover'), deps);
@@ -125,7 +128,7 @@ test('legacy versions initialize and modern clients discover without a handshake
     result: {
       resultType: 'complete',
       supportedVersions: expect.arrayContaining([MCP_VERSION]),
-      _meta: { 'io.modelcontextprotocol/serverInfo': { name: 'KRNL OS knowledge' } },
+      _meta: { 'io.modelcontextprotocol/serverInfo': { name: 'krnl-os', title: 'KRNL OS' } },
     },
   });
 });
@@ -135,14 +138,14 @@ test('modern metadata and mirrored headers are required and must match', async (
   const missing = await handleMcp(post(legacy('tools/list'), { 'mcp-protocol-version': MCP_VERSION }), deps);
   expect(missing!.status).toBe(400);
   expect(await missing!.json()).toMatchObject({ error: { code: -32602 } });
-  const request = modern('tools/call', { name: 'atlas_doc_read' });
-  request.headers.set('mcp-name', 'atlas_doc_write');
+  const request = modern('tools/call', { name: 'doc_read' });
+  request.headers.set('mcp-name', 'doc_write');
   const mismatch = await handleMcp(request, deps);
   expect(mismatch!.status).toBe(400);
   expect(await mismatch!.json()).toMatchObject({ error: { code: -32020 } });
   expect(deps.call).not.toHaveBeenCalled();
-  const encoded = modern('tools/call', { name: 'atlas_doc_read' });
-  encoded.headers.set('mcp-name', `=?base64?${btoa('atlas_doc_read')}?=`);
+  const encoded = modern('tools/call', { name: 'doc_read' });
+  encoded.headers.set('mcp-name', `=?base64?${btoa('doc_read')}?=`);
   expect((await handleMcp(encoded, deps))!.status).toBe(200);
   const unsupported = await handleMcp(modern('tools/list', {}, '2099-01-01'), deps);
   expect(unsupported!.status).toBe(400);
@@ -154,9 +157,9 @@ test('modern metadata and mirrored headers are required and must match', async (
 test('cloud catalog excludes private history, runner and local file image paths, and read grants cannot write', async () => {
   const deps = fixture();
   const response = await handleMcp(modern('tools/list'), deps);
-  expect((await response!.json()).result.tools.map((t: { name: string }) => t.name)).toEqual(['atlas_doc_read']);
+  expect((await response!.json()).result.tools.map((t: { name: string }) => t.name)).toEqual(['doc_read']);
   const forbidden = await handleMcp(
-    modern('tools/call', { name: 'atlas_doc_write', arguments: { markdown: 'no' } }),
+    modern('tools/call', { name: 'doc_write', arguments: { markdown: 'no' } }),
     deps,
   );
   expect(forbidden!.status).toBe(403);
@@ -166,9 +169,26 @@ test('cloud catalog excludes private history, runner and local file image paths,
   const write = fixture({ authenticate: vi.fn(async () => ({ ...principal, scope: 'write' as const })) });
   const allowed = await handleMcp(modern('tools/list'), write);
   expect((await allowed!.json()).result.tools.map((t: { name: string }) => t.name)).toEqual([
-    'atlas_doc_read',
-    'atlas_doc_write',
+    'doc_read',
+    'doc_write',
   ]);
+});
+
+test('old atlas_ names still call their tool but are never listed, and a read grant still cannot write through them', async () => {
+  const deps = fixture();
+  const listed = (await (await handleMcp(modern('tools/list'), deps))!.json()).result.tools;
+  expect(JSON.stringify(listed)).not.toContain('atlas_');
+  expect(listed[0]).not.toHaveProperty('aliases');
+  const old = modern('tools/call', { name: 'atlas_doc_read', arguments: { id: 'A' } });
+  old.headers.set('mcp-name', 'atlas_doc_read');
+  expect((await handleMcp(old, deps))!.status).toBe(200);
+  expect(deps.call).toHaveBeenCalledWith(expect.anything(), 'doc_read', { id: 'A' });
+  vi.mocked(deps.call).mockClear();
+  const blocked = await handleMcp(modern('tools/call', { name: 'atlas_doc_write', arguments: { markdown: 'no' } }), deps);
+  expect(blocked!.status).toBe(403);
+  expect(deps.call).not.toHaveBeenCalled();
+  const unknown = await handleMcp(modern('tools/call', { name: 'atlas_nothing' }), deps);
+  expect(await unknown!.json()).toMatchObject({ error: { code: -32602 } });
 });
 
 test('malformed, oversized and unnegotiated media requests execute no tools', async () => {
@@ -184,12 +204,12 @@ test('malformed, oversized and unnegotiated media requests execute no tools', as
   expect((await handleMcp(post(legacy('ping'), { 'content-type': 'text/plain' }), deps))!.status).toBe(415);
   expect(
     (await handleMcp(
-      post(legacy('tools/call', { name: 'atlas_doc_read', arguments: { markdown: 'x'.repeat(270_000) } })),
+      post(legacy('tools/call', { name: 'doc_read', arguments: { markdown: 'x'.repeat(270_000) } })),
       deps,
     ))!.status,
   ).toBe(413);
   const notification = await handleMcp(
-    post({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'atlas_doc_read' } }),
+    post({ jsonrpc: '2.0', method: 'tools/call', params: { name: 'doc_read' } }),
     deps,
   );
   expect(notification!.status).toBe(202);

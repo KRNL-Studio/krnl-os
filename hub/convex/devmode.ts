@@ -595,7 +595,7 @@ export async function pinsOf(ctx: QueryCtx, issue: Doc<'issues'>) {
   return { pins, shots };
 }
 
-/** An issue's pins as agents read them (atlas_issue): where it is, how to find it again, what led up to
+/** An issue's pins as agents read them (issue): where it is, how to find it again, what led up to
  *  it and links to the screenshots. Nothing when the issue has no pins. */
 export async function pinsForAgent(ctx: QueryCtx, issue: Doc<'issues'>) {
   const { pins, shots } = await pinsOf(ctx, issue);

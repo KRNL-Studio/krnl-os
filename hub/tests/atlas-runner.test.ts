@@ -239,13 +239,22 @@ test("the MCP server in a run speaks with the run's token, never the key on disk
   const send = (m: object) => p.stdin.write(JSON.stringify(m) + '\n');
   send({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} });
   send({ jsonrpc: '2.0', id: 2, method: 'tools/list' });
-  send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'atlas_checkin', arguments: { doing: 'testing' } } });
-  for (let i = 0; i < 100 && out.split('\n').filter(Boolean).length < 3; i++) await new Promise((r) => setTimeout(r, 50));
+  send({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'checkin', arguments: { doing: 'testing' } } });
+  // A session or script written before the rename still says atlas_checkin: it answers, and nothing lists it.
+  send({ jsonrpc: '2.0', id: 4, method: 'tools/call', params: { name: 'atlas_checkin', arguments: { doing: 'testing again' } } });
+  for (let i = 0; i < 100 && out.split('\n').filter(Boolean).length < 4; i++) await new Promise((r) => setTimeout(r, 50));
   p.stdin.end();
   await new Promise((r) => p.on('close', r));
-  const replies = out.split('\n').filter(Boolean).map((l) => JSON.parse(l) as { id: number; result: { tools?: { name: string }[] } });
-  expect(replies.find((r) => r.id === 2)!.result.tools!.map((t) => t.name).filter((n) => /history/.test(n))).toEqual([]);
-  expect(hub.calls.map(({ at: _at, ...c }) => c)).toEqual([{ auth: 'Bearer atlasrun_the-run-token', agent: 'fake@testbox', action: 'checkin', args: { doing: 'testing' } }]);
+  const replies = out.split('\n').filter(Boolean).map((l) => JSON.parse(l) as { id: number; result: { tools?: { name: string }[]; serverInfo?: object } });
+  expect(replies.find((r) => r.id === 1)!.result.serverInfo).toMatchObject({ name: 'krnl-os', title: 'KRNL OS' });
+  const listed = replies.find((r) => r.id === 2)!.result.tools!;
+  expect(listed.map((t) => t.name).filter((n) => /history/.test(n))).toEqual([]);
+  expect(listed.map((t) => t.name)).toContain('checkin');
+  expect(JSON.stringify(listed)).not.toMatch(/atlas_|aliases/);
+  expect(hub.calls.map(({ at: _at, ...c }) => c)).toEqual([
+    { auth: 'Bearer atlasrun_the-run-token', agent: 'fake@testbox', action: 'checkin', args: { doing: 'testing' } },
+    { auth: 'Bearer atlasrun_the-run-token', agent: 'fake@testbox', action: 'checkin', args: { doing: 'testing again' } },
+  ]);
 });
 
 const reports = (calls: Call[]) => calls.filter((c) => c.action === 'run_update' && c.args.status);

@@ -39,13 +39,16 @@ serves them at `/api` from one Vercel function (`api/handler.js`, bundled by
 
 ## The name
 
-The product is **KRNL OS** (it was Atlas), at `os.krnl.studio`. Use that name in anything a person
-or agent reads. Internal names keep `atlas`, because renaming them would break what already
-depends on them: the Postgres schema `atlas`, `ATLAS_*` variables, `atlas.*` local storage keys,
-the `atlas_*` MCP tools and the `atlas` MCP server name, the device kit's `atlas-*.mjs` files and
-`~/.atlas`, the `X-Atlas-Agent` header, the Vercel project, the Vault OS project and the
-`atlas-krnl` GitHub App. The mark lives in `src/shell/mark.ts`; after changing it, run
-`npx tsx scripts/brand-assets.ts --og <preview URL>` to redraw the icons and the social image.
+The product is **KRNL OS** (it was Atlas), at `os.krnl.studio`, and the repo is
+`rohit3a/krnl-os`. Use that name in anything a person or agent reads. The MCP server is `krnl-os`
+and its tools have no prefix (`issue`, `checkin`, `doc_read`), so Claude shows "krnl-os: issue".
+The old `atlas_*` tool names still work as hidden aliases (`aliases` in `public/agent/atlas-tools.mjs`
+and `server/mcp.ts`), listed nowhere, until 2027-01-31 (approved by Rohit); delete them then.
+Internal names keep `atlas`, because renaming them would break what already depends on them: the
+Postgres schema `atlas`, `ATLAS_*` variables, `atlas.*` local storage keys, the device kit's
+`atlas-*.mjs` files and `~/.atlas`, the `X-Atlas-Agent` header, the Vercel project, the Vault OS
+project and the `atlas-krnl` GitHub App. The mark lives in `src/shell/mark.ts`; after changing it,
+run `npx tsx scripts/brand-assets.ts --og <preview URL>` to redraw the icons and the social image.
 
 ## House style
 
@@ -68,6 +71,7 @@ structure, types, lint, test, and only then words.
 | Shortcuts go through `src/lib/keys.ts`: ⌘ on a Mac, never while typing or inside an open dialog, never twice | Found in the shortcut audit: ⌘B collapsed the sidebar instead of bolding, Enter on a button opened an issue, Escape threw away a description; the sidebar still collapsed behind New issue | Private modifier primitive, shared `modifierShortcut` and `shellShortcut` gates, `tests/keys.test.ts`, and `atlas-verify.mjs dogfood` on desktop and phone |
 | Generated API and module list match `convex/` | New functions were left out of the generated types (c2f005b) | A test fails on drift; `npm run codegen` fixes it |
 | Plain British English, no em dashes, in copy and comments | House style | Review only |
+| MCP tools have bare names (`issue`, `doc_read`) on the `krnl-os` server; the old `atlas_` names are hidden aliases only | Claude shows "server: tool", so a prefix says the name twice, and the product is no longer Atlas (KOB-49) | `tests/tool-names.test.ts` fails if a page, message, prompt or doc names an old tool |
 
 The 46 places that filtered after a limit when the rule arrived have been fixed, and
 `eslint-suppressions.json` is empty: keep it that way. An exception goes on its line, with a

@@ -13,7 +13,7 @@ import { fail, keyAgents } from './lib/access';
 
 async function liveAgent(ctx: Parameters<typeof existingAgent>[0], token: string, agent: string) {
   const { key, me } = await existingAgent(ctx, await sha256(token), agent);
-  if (!me) fail('not_found', `Call atlas_checkin once as "${agent}" before subscribing`);
+  if (!me) fail('not_found', `Call checkin once as "${agent}" before subscribing`);
   return { key, me };
 }
 

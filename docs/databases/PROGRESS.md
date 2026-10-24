@@ -58,7 +58,7 @@ Worktree: `atlas-databases`. Local tests use Postgres on `127.0.0.1:54329`. No p
 
 ## Milestone 6 — Agents and search
 
-- Added all eight `atlas_db_*` tools to the shared device/remote catalog, agent API, agent-key HTTP route, and OAuth MCP read/write dispatch. Query values use property names and option labels; creation and property changes use the same typed validation and Docs ACL as the UI.
+- Added all eight `db_*` tools to the shared device/remote catalog, agent API, agent-key HTTP route, and OAuth MCP read/write dispatch. Query values use property names and option labels; creation and property changes use the same typed validation and Docs ACL as the UI.
 - Bulk updates select at most 500 rows per call. Above 50 rows they return a preview with selected/total counts and an expiring, single-use confirmation bound to the caller, schema, exact IDs/values and row-state hashes. Changed rows or changed requests require another preview. A shared batch ID keeps multi-page sweeps undoable together.
 - Row page reads return live Markdown and exact rich blocks; replacements require a prior revision/version, append uses live content, and OAuth read tokens cannot write through the dual-purpose tool.
 - Added canonical row results to Knowledge and command search, including titles, text properties and page bodies. Results respect the database's current folder/project access, deduplicate page/row matches, and link to the full row page. Lazy row documents stay out of the ordinary document library.
@@ -158,6 +158,6 @@ Worktree: `atlas-databases`. Local tests use Postgres on `127.0.0.1:54329`. No p
 
 ### Questions
 
-- Resolved after Claude restarted the session with pre-approved board tools: Atlas coordination was initially unavailable: `atlas_checkin`, `atlas_messages` and the attempted quiet-window/status post all returned “MCP tool call requires approval, but approval policy is never.” No board message was delivered. Check-in and night-thread read now succeed; a short profiling quiet window has been requested. No heavy work ran while coordination was unavailable.
+- Resolved after Claude restarted the session with pre-approved board tools: Atlas coordination was initially unavailable: `checkin`, `messages` and the attempted quiet-window/status post all returned “MCP tool call requires approval, but approval policy is never.” No board message was delivered. Check-in and night-thread read now succeed; a short profiling quiet window has been requested. No heavy work ran while coordination was unavailable.
 
 - Resolved by Claude's direct task steering: import undo is now part of this lane, with a 15,000 ms timing assertion for all 10,000 rows and correctness checks. The separate physical history table is rejected; no backfill or schema/index migration is introduced.

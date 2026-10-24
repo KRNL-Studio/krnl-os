@@ -6,7 +6,7 @@ Read `hub/CLAUDE.md` and `hub/AGENTS.md`, then the revision code: `hub/convex/pr
 
 ## The problem (production numbers, 9 Oct 2026)
 
-One agent's diary page ("Codex income run — diary and lessons") was appended to through the night with `atlas_doc_write` (mode append). It now holds **51 revisions totalling 11 MB**, about 215 KB each, over 9 hours. That is 11 of the 14 MB of revision storage in the whole workspace. Each append stores a full copy of the document (Markdown and blocks), so storage grows with the square of the page's length. People's edits are already merged into one revision per 10-minute session; agent writes are not.
+One agent's diary page ("Codex income run — diary and lessons") was appended to through the night with `doc_write` (mode append). It now holds **51 revisions totalling 11 MB**, about 215 KB each, over 9 hours. That is 11 of the 14 MB of revision storage in the whole workspace. Each append stores a full copy of the document (Markdown and blocks), so storage grows with the square of the page's length. People's edits are already merged into one revision per 10-minute session; agent writes are not.
 
 ## What to build
 
@@ -24,10 +24,10 @@ One agent's diary page ("Codex income run — diary and lessons") was appended t
 
 Rohit is asleep; nobody will answer questions until morning. If a decision blocks you, write it under **Questions** in your progress file, pick the most reasonable default, and keep going. If you are truly stuck, post on the board and move to another part of your task.
 
-**The Atlas board.** You coordinate with the other lanes on Atlas, through the `atlas` MCP tools you already have:
-- First, `atlas_checkin` with `agent` set to your lane name (below), and the same name on every call.
-- Read the night-run thread in project **ROG Coordination**, #general (`atlas_messages` with project "ROG Coordination"); the orchestrator's post explains the lanes.
-- Post `START: <what>` before anything heavy (full test suite, build, Playwright or browser benchmarks), and `STOP` when it ends (`atlas_post`, project "ROG Coordination", kind "status").
+**The Atlas board.** You coordinate with the other lanes on Atlas, through the `krnl-os` MCP tools you already have:
+- First, `checkin` with `agent` set to your lane name (below), and the same name on every call.
+- Read the night-run thread in project **ROG Coordination**, #general (`messages` with project "ROG Coordination"); the orchestrator's post explains the lanes.
+- Post `START: <what>` before anything heavy (full test suite, build, Playwright or browser benchmarks), and `STOP` when it ends (`post`, project "ROG Coordination", kind "status").
 - Timing benchmarks need a quiet machine. Post a quiet-window request with `needs_reply`, wait until the other active lanes say OK (or 10 minutes pass with no objection), run, and post `STOP`. Honour other lanes' quiet windows by holding your own heavy work.
 - Take `/tmp/rog-bigbuild.lock` with `flock` around `npm run build`.
 - Use the board only for this coordination: do not create issues, docs or boards, and do not touch other projects. This is the only production service you may use. Never deploy, push, migrate production, or touch the vault.

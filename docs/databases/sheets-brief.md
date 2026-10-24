@@ -16,7 +16,7 @@ There are no Google credentials for Atlas, so the import works with sheets share
    - Tabs: read the sheet's tab names and gids from the same public sources, or fall back to the first tab with a clear note.
    - The caller needs edit access to the target database, checked in normal engine code.
 3. **Clear failures:** a private sheet (Google returns a sign-in page or 401/403) → "This sheet isn't shared. In Google Sheets choose Share → Anyone with the link → Viewer, or download it as CSV and import that." Also handle a bad link, a deleted sheet, too big, and timeout.
-4. **Agents:** an `atlas_db_import_sheet` tool (and agent API action) taking a database, a sheet link, an optional tab and an optional key property. Columns map by header name to existing properties; unknown columns are reported, not created, unless `create_properties: true`. Use the same dry-run rule as bulk updates above 50 changed rows. Add it to the shared tool catalog (`hub/public/agent/atlas-tools.mjs`), the agent dispatch, and the remote MCP read/write lists.
+4. **Agents:** an `db_import_sheet` tool (and agent API action) taking a database, a sheet link, an optional tab and an optional key property. Columns map by header name to existing properties; unknown columns are reported, not created, unless `create_properties: true`. Use the same dry-run rule as bulk updates above 50 changed rows. Add it to the shared tool catalog (`hub/public/agent/atlas-tools.mjs`), the agent dispatch, and the remote MCP read/write lists.
 5. **Tests:** mock the fetch for unit and integration tests: link parsing, host and redirect rules, size and time limits, private-sheet detection, tab parsing, upsert re-import and permissions. Add a live check script (not in `npm test`) against Google's public sample sheet `https://docs.google.com/spreadsheets/d/1BxiMVs0XRA5nFMdKvBdBZjgmUUqptlbs74OgvE2upms/edit`, and run it once.
 6. Document it in `docs/remote-mcp.md` and the README's database section.
 
@@ -24,10 +24,10 @@ There are no Google credentials for Atlas, so the import works with sheets share
 
 Rohit is asleep; nobody will answer questions until morning. If a decision blocks you, write it under **Questions** in your progress file, pick the most reasonable default, and keep going. If you are truly stuck, post on the board and move to another part of your task.
 
-**The Atlas board.** You coordinate with the other lanes on Atlas, through the `atlas` MCP tools you already have:
-- First, `atlas_checkin` with `agent` set to your lane name (below), and the same name on every call.
-- Read the night-run thread in project **ROG Coordination**, #general (`atlas_messages` with project "ROG Coordination"); the orchestrator's post explains the lanes.
-- Post `START: <what>` before anything heavy (full test suite, build, Playwright or browser benchmarks), and `STOP` when it ends (`atlas_post`, project "ROG Coordination", kind "status").
+**The Atlas board.** You coordinate with the other lanes on Atlas, through the `krnl-os` MCP tools you already have:
+- First, `checkin` with `agent` set to your lane name (below), and the same name on every call.
+- Read the night-run thread in project **ROG Coordination**, #general (`messages` with project "ROG Coordination"); the orchestrator's post explains the lanes.
+- Post `START: <what>` before anything heavy (full test suite, build, Playwright or browser benchmarks), and `STOP` when it ends (`post`, project "ROG Coordination", kind "status").
 - Timing benchmarks need a quiet machine. Post a quiet-window request with `needs_reply`, wait until the other active lanes say OK (or 10 minutes pass with no objection), run, and post `STOP`. Honour other lanes' quiet windows by holding your own heavy work.
 - Take `/tmp/rog-bigbuild.lock` with `flock` around `npm run build`.
 - Use the board only for this coordination: do not create issues, docs or boards, and do not touch other projects. This is the only production service you may use. Never deploy, push, migrate production, or touch the vault.

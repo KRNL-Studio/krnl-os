@@ -473,7 +473,7 @@ test('title lookup resolves exact matches beyond 500 docs and never treats a sat
   expect(reread.markdown).toContain('Guarded replacement');
   for (const title of ['early legacy page', 'beyond scan page', 'Entirely New Page']) {
     await expect(call('doc_write', { title, project, markdown: 'Must not create' })).rejects.toThrow(
-      'use a document ID from atlas_docs_page',
+      'use a document ID from docs_page',
     );
   }
   await expect(call('doc_read', { title: 'Hidden Beyond Scan', project })).rejects.toThrow('No doc');
@@ -484,14 +484,14 @@ test('title lookup resolves exact matches beyond 500 docs and never treats a sat
       markdown: 'Must not duplicate private page',
       expectedRevision: hidden.revision,
     }),
-  ).rejects.toThrow('use a document ID from atlas_docs_page');
+  ).rejects.toThrow('use a document ID from docs_page');
   await expect(
     t.mutation(internal.agentApi.prepareDocWrite, {
       tokenHash,
       agent,
       args: { title: 'Hidden Beyond Scan', project, markdown: 'Legacy duplicate attempt' },
     }),
-  ).rejects.toThrow('use a document ID from atlas_docs_page');
+  ).rejects.toThrow('use a document ID from docs_page');
   const stored = await t.run(async (ctx) => ({
     late: await ctx.db
       .query('docs')
@@ -527,7 +527,7 @@ test('title lookup resolves exact matches beyond 500 docs and never treats a sat
     });
   });
   await expect(call('doc_read', { title: 'Beyond Scan Page', project })).rejects.toThrow(
-    'use a document ID from atlas_docs_page',
+    'use a document ID from docs_page',
   );
   expect((await call('doc_read', { id: late.docId })).id).toBe(late.docId);
   const explicit = await call('doc_write', {

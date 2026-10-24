@@ -189,7 +189,7 @@ test('check-in defaults to a compact personal inbox and issue summaries, with fu
   expect(full.yourIssues[0]).toMatchObject({ ...summary, key: 'VAL-1', description: text, assignee: 'codex@test' });
   expect(full.waiting.find((n: any) => n.issue?.id === issue.id).issue.description).toBe(text);
   expect(full.otherAgents).toContainEqual(expect.objectContaining({ agent: 'claude@test', doing: 'Testing' }));
-  expect(full.howTo).toContain('atlas_done');
+  expect(full.howTo).toContain('done');
 });
 
 test('check-in stops showing assigned issues and mentions once the agent cannot view them (SEC-3)', async () => {
@@ -402,7 +402,7 @@ test('posting, a new board or a new doc in a project that does not exist is refu
     t.mutation(internal.agentApi.prepareDocWrite, { tokenHash, agent: 'codex@test', args: { title: 'Notes', markdown: 'Hi', project: 'Lanch', create: true } }),
   ).rejects.toThrow(/No project .{1,2}Lanch/);
   expect(await projects()).toEqual(before);
-  // atlas_project_add still makes one.
+  // project_add still makes one.
   await call('project_add', { name: 'Lanch' });
   expect(await projects()).toEqual([...before, 'Lanch'].sort());
 });
