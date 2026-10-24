@@ -495,6 +495,23 @@ export default defineSchema({
     .index('by_siteId_and_route', ['siteId', 'route'])
     .index('by_issueId', ['issueId']),
 
+  /* Errors the app reports about itself (KOB-39): a browser's error boundary, or an RPC call that failed
+     with a server error. One row per fingerprint, counted, and only the newest 1000 rows are kept. Only
+     the scrubbed message and the page or function are stored (convex/lib/clientErrors.ts). */
+  clientErrors: defineTable({
+    workspaceId: v.optional(v.id('workspaces')), // only when the reporter is a member of it
+    source: v.union(v.literal('browser'), v.literal('server')),
+    fingerprint: v.string(),
+    message: v.string(), // cut to 500 characters
+    route: v.string(), // the page, with ids as :id, or the function path for a server error
+    commit: v.optional(v.string()), // the server's commit, for a server error
+    firstSeen: v.number(),
+    lastSeen: v.number(),
+    count: v.number(),
+  })
+    .index('by_fingerprint', ['fingerprint'])
+    .index('by_lastSeen', ['lastSeen']),
+
   // Files on an issue, such as a pin's screenshots. Readable by whoever can see the issue.
   issueMedia: defineTable({
     workspaceId: v.id('workspaces'),

@@ -5,6 +5,7 @@ import { useConvex } from 'convex/react';
 import { Button } from '@/components/ui/button';
 import { isChunkError, reloadForUpdate } from '@/lib/chunkReload';
 import { errorText } from '@/lib/errors';
+import { reportClientError } from '@/lib/reportError';
 
 type Props = { children: ReactNode; label: string; header?: ReactNode; resetKey: string; onRetry: () => void };
 type State = { error: unknown; key: string };
@@ -25,6 +26,7 @@ class Boundary extends Component<Props, State> {
 
   componentDidCatch(error: unknown) {
     console.error(`[${this.props.label}]`, error);
+    void reportClientError(error);
   }
 
   retry = () => {

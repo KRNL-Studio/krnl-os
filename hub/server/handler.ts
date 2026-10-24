@@ -5,6 +5,7 @@
 //   POST /api/history      history import     ├ convex/http.ts, unchanged
 //   POST /api/pair         device pairing     ┘
 //   POST /api/storage/upload, GET /api/storage/:id   file storage
+//   POST /api/client-error an error the browser caught (convex/clientErrors.ts)
 //   GET  /api/jobs         run scheduled functions that are due (cron)
 import { convexToJson, jsonToConvex } from 'convex/values';
 import postgres from 'postgres';
@@ -22,6 +23,8 @@ import { requestIdOf, withRequestId } from './requestLog';
 import { databaseReachable, engineSchema } from './engine/runtime';
 import { configuredMcpOrigin, mcpResource } from './mcpConfig';
 import { checkConfig } from './configCheck';
+import { deployedCommit } from './version';
+import { handleClientError, reportServerError } from './clientErrors';
 import { createTools } from '../public/agent/atlas-tools.mjs';
 import { appModules, moduleLoaders } from './modules';
 
@@ -89,6 +92,8 @@ async function runCall(root: Root, call: Call) {
     const value = call.kind === 'query' ? await runQuery(root, path, args) : call.kind === 'mutation' ? await runMutation(root, path, args, undefined, receipt) : await runAction(root, path, args);
     return { status: 'success', value: convexToJson(value as never), deps: call.kind === 'query' ? ([] as { topic: string; tables: string[] }[]) : undefined, writes: call.kind === 'query' ? undefined : await writesOf(root) };
   } catch (e) {
+    // An error the function threw on purpose (ConvexError) is the app talking. Anything else is a bug or an outage.
+    if (!(e && typeof e === 'object' && Symbol.for('ConvexError') in e)) root.background.push(reportServerError(call.path, e));
     return errorBody(e);
   }
 }
@@ -171,9 +176,10 @@ const isCron = (req: Request) => {
   return !!want && req.headers.get('authorization') === `Bearer ${want}`;
 };
 
-/** Health: the function is up and its database answers, within a few seconds. With `?deep=1` (and the
- *  cron secret) it also checks its own configuration (server/configCheck.ts) and answers 503, naming
- *  each problem in `config`, when something is missing. */
+/** Health: the function is up and its database answers, within a few seconds, and which commit it is
+ *  running. With `?deep=1` (and the cron secret) it also checks its own configuration
+ *  (server/configCheck.ts) and answers 503, naming each problem in `config`, when something is
+ *  missing. */
 async function health(req: Request): Promise<Response> {
   const deep = new URL(req.url).searchParams.get('deep') === '1';
   if (deep && !isCron(req)) return json({ error: 'forbidden' }, 403);
@@ -185,12 +191,13 @@ async function health(req: Request): Promise<Response> {
     ]);
   } catch (err) {
     console.error('[health] database check failed', err);
-    return json({ ok: false, database: 'unreachable' }, 503);
+    return json({ ok: false, database: 'unreachable', commit: deployedCommit() }, 503);
   }
   const ms = Date.now() - started;
-  if (!deep) return json({ ok: true, database: 'ok', ms });
+  const commit = deployedCommit();
+  if (!deep) return json({ ok: true, database: 'ok', ms, commit });
   const config = await checkConfig(process.env);
-  return json({ ok: !config.length, database: 'ok', ms, config }, config.length ? 503 : 200);
+  return json({ ok: !config.length, database: 'ok', ms, commit, config }, config.length ? 503 : 200);
 }
 
 async function route(req: Request, opts: HandlerOptions): Promise<Response> {
@@ -200,6 +207,12 @@ async function route(req: Request, opts: HandlerOptions): Promise<Response> {
   url.pathname = path;
   url.searchParams.delete('__path');
   req = new Request(url, req);
+  // A file under /assets that the build does not have: an old tab after a deploy asks for one. Vercel
+  // serves the files that exist itself and sends only the missing ones here (vercel.json). The answer
+  // is a 404 and never the app shell, and never cached, or a missing file would stay missing.
+  if (path === '/api/missing-asset') {
+    return new Response('Not found', { status: 404, headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' } });
+  }
   const db = boot();
   const files = blobs!;
   // Per-client limits (pairing, OAuth) are keyed by this, never by the global bucket alone.
@@ -324,6 +337,7 @@ async function route(req: Request, opts: HandlerOptions): Promise<Response> {
       // `receipts` tells the client it may resend a write with an opId after a lost response.
       return json({ results, receipts: true });
     }
+    if (path === '/api/client-error' && req.method === 'POST') return await handleClientError(req, { sql: db, schema: engineSchema(), ip: client.ip });
     if (path === '/api/storage/upload' && req.method === 'POST') return await handleUpload(db, SCHEMA, process.env.ATLAS_TOPIC_SECRET!, req, files);
     if (path.startsWith('/api/storage/') && req.method === 'GET') return await serveFile(db, SCHEMA, decodeURIComponent(path.slice('/api/storage/'.length)), req, process.env.ATLAS_TOPIC_SECRET ?? '', files);
     if (path === '/api/jobs') {

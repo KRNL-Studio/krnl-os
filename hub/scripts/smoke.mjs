@@ -118,6 +118,10 @@ async function checkSite() {
     // A deployed site: the API is served next to it.
     const health = await get('/api/health');
     check(health.status === 200 && health.body.includes('"ok":true'), '/api/health answers');
+    check(/"commit":"[0-9a-f]{7,40}(-dirty)?"/.test(health.body), '/api/health says which commit is live');
+    // After a deploy, an old tab asks for files that are gone. The shell with a year's cache would keep it broken.
+    const gone = await fetch(`${site}/assets/smoke-missing-${Date.now()}.js`);
+    check(gone.status === 404 && /no-store/.test(gone.headers.get('cache-control') ?? ''), 'a missing /assets file is a 404 that is not cached, not the app shell');
     const config = await get('/api/config');
     check(config.status === 200 && /supabase\.co/.test(config.body), '/api/config names the Realtime server');
     await checkKit();

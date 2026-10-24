@@ -5,6 +5,7 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode } from 'react';
 import { convexToJson, type Value } from 'convex/values';
 import { ConvexReactClient, nameOf, type LocalStore } from './client';
+import { setErrorReportAuth } from '../lib/reportError';
 // Convex's own signatures, so every call site keeps its argument and result types.
 import type * as Convex from '../../node_modules/convex/dist/esm-types/react/index';
 
@@ -39,8 +40,10 @@ export function ConvexProviderWithAuth({ client, useAuth, children }: { client: 
     if (isAuthenticated) {
       setConfirmed(null);
       client.setAuth(fetchAccessToken, (ok) => setConfirmed(ok));
+      setErrorReportAuth(() => fetchAccessToken({ forceRefreshToken: false }));
     } else {
       client.clearAuth();
+      setErrorReportAuth(null);
       setConfirmed(false);
     }
   }, [client, isLoading, isAuthenticated, fetchAccessToken]);

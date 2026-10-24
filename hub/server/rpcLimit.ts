@@ -14,8 +14,15 @@ export function rpcCaller(identity: { tokenIdentifier: string } | null, ip: stri
 }
 
 /** Count `calls` against the caller's window. Fails open: a counting error never blocks the app. */
-export async function takeRpcCalls(sql: Sql<any>, schema: string, caller: string, calls: number, now = Date.now()): Promise<{ ok: true } | { ok: false; retryAfter: number }> {
-  const limit = Number(process.env.ATLAS_RPC_LIMIT) || RPC_CALLS_PER_MINUTE;
+export async function takeRpcCalls(
+  sql: Sql<any>,
+  schema: string,
+  caller: string,
+  calls: number,
+  now = Date.now(),
+  /** Another endpoint's own ceiling, counted under its own caller key. */
+  limit = Number(process.env.ATLAS_RPC_LIMIT) || RPC_CALLS_PER_MINUTE,
+): Promise<{ ok: true } | { ok: false; retryAfter: number }> {
   const window = Math.floor(now / WINDOW_MS) * WINDOW_MS;
   try {
     const [row] = (await sql.unsafe(

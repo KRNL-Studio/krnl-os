@@ -1,0 +1,111 @@
+name: Uptime
+
+# Checks that KRNL OS and the what changed? service answer, and keeps one open issue labelled
+# `outage` while either does not.
+#
+# It ships manual-only: start it from the Actions tab (Run workflow). The schedule is commented out
+# on purpose. On a private repository every run bills a whole minute, and every 15 minutes is about
+# 2,900 minutes a month for this alone, so where it runs is still to be decided. To turn it on, uncomment
+# the schedule below.
+#
+# It needs no secrets, no checkout and only public addresses, so the file can move to a public status
+# repository (where Actions minutes are free) unchanged. It uses only the token GitHub gives each run.
+#
+# How it decides:
+#   - An address that does not answer is asked once more 20 seconds later, so a blip is not a failure.
+#   - A failed check alone does nothing but make this run fail. The next run finding it still down
+#     (two failed runs in a row) opens the issue, or adds to the one already open.
+#   - A run where everything answers comments on the open issue and closes it.
+on:
+  workflow_dispatch:
+  # schedule:
+  #   - cron: '*/15 * * * *'
+
+permissions:
+  issues: write # open, comment on and close the outage issue
+  actions: read # read whether the run before this one failed
+
+# One at a time, so two runs never open the same issue twice.
+concurrency:
+  group: uptime
+  cancel-in-progress: false
+
+jobs:
+  uptime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      # What is checked, one address per line. A 2xx answer (after redirects) counts as up.
+      TARGETS: |
+        https://os.krnl.studio/api/health
+        https://changes.krnl.studio
+    steps:
+      - name: Check the addresses
+        id: probe
+        run: |
+          set -f
+          down=''
+          while read -r url; do
+            [ -n "$url" ] || continue
+            up=''
+            for attempt in 1 2; do
+              if curl --fail --silent --show-error --location --max-time 20 --output /dev/null "$url"; then
+                up=1
+                break
+              fi
+              [ "$attempt" = 1 ] && sleep 20
+            done
+            if [ -n "$up" ]; then echo "up: $url"; else echo "DOWN: $url"; down="${down:+$down,}$url"; fi
+          done <<< "$TARGETS"
+          echo "down=$down" >> "$GITHUB_OUTPUT"
+
+      - name: Open, update or close the outage issue
+        env:
+          DOWN: ${{ steps.probe.outputs.down }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          set -f
+          gh label create outage --color B60205 --description 'KRNL OS or a service it needs is not answering' 2>/dev/null || true
+          open=$(gh issue list --label outage --state open --limit 1 --json number --jq '.[0].number // empty')
+
+          if [ -z "$DOWN" ]; then
+            if [ -n "$open" ]; then
+              gh issue comment "$open" --body "Everything is answering again. Closing. Run: $RUN_URL"
+              gh issue close "$open"
+            fi
+            exit 0
+          fi
+
+          # This run is the second failure in a row when the run before it failed too.
+          # The current run is still in progress, so the newest completed run is the one before.
+          previous=$(gh run list --workflow "$GITHUB_WORKFLOW" --status completed --limit 1 --json conclusion --jq '.[0].conclusion // empty')
+          if [ "$previous" != failure ]; then
+            echo "First failure. If it is still down at the next run, an issue is opened."
+            exit 0
+          fi
+
+          list=$(printf '%s\n' "$DOWN" | tr ',' '\n' | sed 's/^/- /')
+          key=$(printf '%s\n' "$DOWN" | tr ',' '\n' | sort | paste -sd, -)
+          marker="<!-- down: $key -->"
+          body=$(printf 'Not answering for two checks in a row:\n\n%s\n\nRun: %s\n\n%s' "$list" "$RUN_URL" "$marker")
+
+          if [ -z "$open" ]; then
+            gh issue create --label outage --title "Outage from $(date -u +'%Y-%m-%d %H:%M') UTC" --body "$body"
+            exit 0
+          fi
+          # Comment again only when what is down has changed since the last message on the issue.
+          latest=$(gh issue view "$open" --json body,comments --jq '[.body, (.comments[].body)] | last')
+          if [[ "$latest" != *"$marker"* ]]; then
+            gh issue comment "$open" --body "$body"
+          fi
+
+      - name: Fail this run if anything is down
+        if: steps.probe.outputs.down != ''
+        env:
+          DOWN: ${{ steps.probe.outputs.down }}
+        run: |
+          echo "Not answering: $DOWN"
+          exit 1
