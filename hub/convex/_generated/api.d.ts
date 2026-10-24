@@ -80,6 +80,7 @@ import type * as messages from "../messages.js";
 import type * as presence from "../presence.js";
 import type * as projects from "../projects.js";
 import type * as prosemirror from "../prosemirror.js";
+import type * as publicLimits from "../publicLimits.js";
 import type * as revisionMaintenance from "../revisionMaintenance.js";
 import type * as rooms from "../rooms.js";
 import type * as runLimits from "../runLimits.js";
@@ -170,6 +171,7 @@ declare const fullApi: ApiFromModules<{
   presence: typeof presence;
   projects: typeof projects;
   prosemirror: typeof prosemirror;
+  publicLimits: typeof publicLimits;
   revisionMaintenance: typeof revisionMaintenance;
   rooms: typeof rooms;
   runLimits: typeof runLimits;

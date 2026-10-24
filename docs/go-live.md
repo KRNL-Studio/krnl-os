@@ -262,6 +262,23 @@ The verify skill's dev server sends the same headers (`hub/server/vite.ts`), so
 - Vercel's preview toolbar (the comment widget on preview deployments) loads from `vercel.live` and is
   blocked by this policy. Production does not use it.
 
+## Pages anyone can open
+
+Three things answer without a sign-in and cost a database read: a public form page, the dev mode frame
+and, for sending, a form's answers. Each is limited in code, per network address (the one Vercel reports,
+`server/clientAddress.ts`), with no variable:
+
+| Page | Limit | Where |
+|---|---|---|
+| Opening a form (`GET /api/forms/<token>`) | 60 a minute | `convex/publicLimits.ts` |
+| The dev mode frame (`GET /api/devmode/frame`) | 60 a minute | `convex/publicLimits.ts` |
+| Sending a form (`POST /api/forms/<token>`) | 10 a minute from one address, 100 a minute to one form | `convex/databaseFormLimits.ts` |
+
+A refused request is a 429 with `Retry-After`. The limits stop one address from using the database as a
+free service. A flood from many addresses at once is for the platform: turn on Vercel's Attack Challenge
+Mode or add a firewall rule for `/api/forms/` and `/api/devmode/frame` if it ever happens. The public
+changelog is not served from here; it is what changed?, which has its own limits.
+
 ## Check it
 
 ```sh

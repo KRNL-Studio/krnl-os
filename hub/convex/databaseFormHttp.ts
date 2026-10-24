@@ -104,6 +104,18 @@ const UNREADABLE = 'We could not read your submission. Reload the page and try a
 
 export const page = httpAction(async (ctx, req) => {
   const token = new URL(req.url).pathname.split('/').pop() ?? '';
+  if (req.method === 'GET') {
+    // Opening a form is free to anyone, so it is limited per address. Sending one is limited further down.
+    const turn = await ctx.runMutation(internal.publicLimits.take, { page: 'formPage' });
+    if (!turn.ok) {
+      const busy = response(
+        '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><meta name="robots" content="noindex,nofollow"><title>Too many requests</title></head><body><p>Too many requests. Wait a minute, then try again.</p></body></html>',
+        429,
+      );
+      busy.headers.set('retry-after', String(Math.ceil(turn.retryAfter / 1000)));
+      return busy;
+    }
+  }
   const form = (await ctx.runQuery(internal.databaseForms.publicForm, { token })) as PublicForm | null;
   if (!form) return response(formHtml(null, '', false), 404);
   const setup = challenge();

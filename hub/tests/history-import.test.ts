@@ -111,10 +111,13 @@ test('something that is not an export says so', async () => {
   await expect(readExport(zipOf({ 'readme.txt': 'hi' }), () => {})).rejects.toThrow(/conversations\.json/);
 });
 
-test('the secret patterns match the CLI exactly', () => {
-  const block = /const SECRETS = \[\n([\s\S]*?)\n\];/.exec(cli)![1];
-  const theirs = block.split('\n').map((l) => l.trim().replace(/,\s*(\/\/.*)?$/, '')).filter(Boolean);
-  expect(SECRETS.map((r) => r.toString())).toEqual(theirs);
+test('the browser, the CLI and the server take secrets out with one list of rules', async () => {
+  const shared = await import('../public/agent/atlas-redact.mjs');
+  expect(SECRETS).toBe(shared.SECRETS);
+  expect(clean).toBe(shared.clean);
+  // The CLI keeps no patterns of its own.
+  expect(cli).toContain("from './atlas-redact.mjs'");
+  expect(cli).not.toMatch(/const SECRETS\b/);
   expect(clean('password=hunter2hunter2 and ghp_' + 'a'.repeat(36)).text).toBe('password=[redacted] and [redacted]');
 });
 
