@@ -1,6 +1,7 @@
 // The HTTP layer's own limits and checks: per-caller rpc limits, health, and correlation ids.
 // Runs against its own schema in the local test database, named per run, so parallel runs (and the
 // other suites) never see it reset under them.
+import { exportJWK, generateKeyPair } from 'jose';
 import postgres from 'postgres';
 import { afterAll, beforeAll, expect, test, vi } from 'vitest';
 import { ddl } from './engine/sql';
@@ -73,6 +74,64 @@ test('each request carries a correlation id into its response and its log lines'
     spy.mockRestore();
   }
   expect(lines.some((l) => l.startsWith('[req trace-def67890]'))).toBe(true);
+});
+
+test('/api/health?deep=1 needs the cron secret, and names each problem with the configuration', async () => {
+  const keys = [
+    'ATLAS_DEVMODE_KEYS', 'CRON_SECRET', 'WORKOS_API_KEY', 'SUPABASE_URL', 'SUPABASE_PUBLISHABLE_KEY', 'VITE_SUPABASE_URL',
+    'VITE_SUPABASE_PUBLISHABLE_KEY', 'ATLAS_REALTIME_JWT_SECRET', 'WHAT_CHANGED_ENCRYPTION_KEY', 'ATLAS_PUBLIC_URL',
+  ];
+  const before = Object.fromEntries(keys.map((k) => [k, process.env[k]]));
+  const { privateKey } = await generateKeyPair('ES256', { extractable: true });
+  const devmode = JSON.stringify({ keys: [{ ...(await exportJWK(privateKey)), kid: 'k1' }] });
+  vi.stubGlobal('fetch', async () => new Response('home'));
+  const deep = (secret?: string) =>
+    handle(new Request('https://atlas.test/api/health?deep=1', secret ? { headers: { authorization: `Bearer ${secret}` } } : {}));
+  try {
+    for (const k of keys) delete process.env[k];
+    process.env.CRON_SECRET = 'cron-test-secret';
+    // Without the secret, or with the wrong one, nothing is said about the configuration.
+    expect((await deep()).status).toBe(403);
+    expect((await deep('wrong')).status).toBe(403);
+    expect(await (await deep()).json()).toEqual({ error: 'forbidden' });
+    // The plain check stays open and says nothing of it.
+    expect(await (await handle(new Request('https://atlas.test/api/health'))).json()).toMatchObject({ ok: true, database: 'ok' });
+
+    const missing = await deep('cron-test-secret');
+    expect(missing.status).toBe(503);
+    const body = (await missing.json()) as { ok: boolean; database: string; config: string[] };
+    expect(body).toMatchObject({ ok: false, database: 'ok' });
+    expect(body.config).toEqual(
+      expect.arrayContaining([
+        expect.stringMatching(/^ATLAS_DEVMODE_KEYS is not set, so the published key set is empty/),
+        expect.stringMatching(/^WORKOS_API_KEY is not set/),
+        expect.stringMatching(/^WHAT_CHANGED_ENCRYPTION_KEY is not set/),
+      ]),
+    );
+    // No value from the environment is repeated.
+    expect(JSON.stringify(body)).not.toContain('cron-test-secret');
+
+    Object.assign(process.env, {
+      ATLAS_DEVMODE_KEYS: devmode, WORKOS_API_KEY: 'sk', SUPABASE_URL: 'https://p.supabase.co', SUPABASE_PUBLISHABLE_KEY: 'pk',
+      VITE_SUPABASE_URL: 'https://p.supabase.co', VITE_SUPABASE_PUBLISHABLE_KEY: 'pk', ATLAS_REALTIME_JWT_SECRET: 'jwt',
+      WHAT_CHANGED_ENCRYPTION_KEY: Buffer.alloc(32, 1).toString('base64'), ATLAS_PUBLIC_URL: 'https://os.example.com',
+    });
+    const ready = await deep('cron-test-secret');
+    expect(ready.status).toBe(200);
+    expect(await ready.json()).toMatchObject({ ok: true, database: 'ok', config: [] });
+
+    // A what changed? service that is down fails it too.
+    vi.stubGlobal('fetch', async () => new Response('down', { status: 503 }));
+    const down = await deep('cron-test-secret');
+    expect(down.status).toBe(503);
+    expect(((await down.json()) as { config: string[] }).config).toEqual([expect.stringContaining('https://changes.krnl.studio answered 503')]);
+  } finally {
+    vi.unstubAllGlobals();
+    for (const k of keys) {
+      if (before[k] === undefined) delete process.env[k];
+      else process.env[k] = before[k];
+    }
+  }
 });
 
 // Last in the file: it points the engine at a database that is not there.

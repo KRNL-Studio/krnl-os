@@ -1,7 +1,9 @@
-// Ship to production in the right order: sign the agent kit (a bad key stops here, before
-// anything changes), then the database's tables and indexes (the new code may read an index
-// that is new), then the site, its API and the kit, then a check that devices accept the kit.
-//   ATLAS_DATABASE_URL=... ATLAS_KIT_SIGNING_KEY=... npm run deploy      (vault: Atlas)
+// Ship to production in the right order: check the configuration (a missing variable stops
+// here, before anything changes), sign the agent kit (a bad key stops here too), then the
+// database's tables and indexes (the new code may read an index that is new), then the site, its
+// API and the kit, then a check that devices accept the kit and that the site is configured.
+//   vault inject Atlas .env.deploy --format shell && . ./.env.deploy && rm .env.deploy
+//   npm run deploy      (docs/go-live.md)
 import { spawnSync } from 'node:child_process';
 import { existsSync } from 'node:fs';
 
@@ -12,7 +14,7 @@ if (!existsSync('.vercel/project.json')) {
 }
 // Devices update themselves only to a signed kit, so a deploy without the key would leave them behind.
 if (!process.env.ATLAS_KIT_SIGNING_KEY) {
-  console.error('ATLAS_KIT_SIGNING_KEY is not set, so the agent kit cannot be signed. Inject it from the vault:\n  vault inject Atlas .env.deploy --keys ATLAS_DATABASE_URL,ATLAS_KIT_SIGNING_KEY --format shell');
+  console.error('ATLAS_KIT_SIGNING_KEY is not set, so the agent kit cannot be signed. Inject it from the vault:\n  vault inject Atlas .env.deploy --format shell');
   process.exit(1);
 }
 const run = (cmd, args) => {
@@ -23,6 +25,9 @@ const run = (cmd, args) => {
     process.exit(r.status ?? 1);
   }
 };
+
+// A server missing a variable, or holding an unusable dev mode key, fails here and not for people.
+run('npx', ['tsx', 'scripts/check-config.ts']);
 
 // `npm run deploy -- --rotate` ships a kit pinning a new key, signed with the old one (docs/go-live.md).
 const ROTATE = process.argv.includes('--rotate');
@@ -41,4 +46,12 @@ else {
     console.error('\nThe site is deployed, but devices will refuse its agent kit (above). Fix it and deploy again.');
     process.exit(1);
   }
+}
+
+// Vercel's variables are not the vault's: ask the site just deployed what it is running with.
+console.log(`\n> npx tsx scripts/check-config.ts --live ${SITE}`);
+const live = spawnSync('npx', ['tsx', 'scripts/check-config.ts', '--live', SITE], { stdio: 'inherit' });
+if (live.status !== 0) {
+  console.error('\nThe site is deployed, but its own configuration has the problem above. Fix the Vercel environment and deploy again.');
+  process.exit(1);
 }

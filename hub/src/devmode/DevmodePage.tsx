@@ -26,6 +26,7 @@ export function DevmodePage() {
   const { project } = useProject(projectId)!;
   const w = useWorkspace();
   const data = useQuery(api.devmode.sites, { projectId: project._id });
+  const signing = useQuery(api.devmode.signing, {});
   const [editing, setEditing] = useState<Site | 'new' | null>(null);
   const canManage = !!data?.canManage;
   return (
@@ -43,6 +44,12 @@ export function DevmodePage() {
           and it becomes an issue here, with the element, screenshots and what led up to it. Only people who can add
           issues in this project can connect.
         </p>
+        {signing === false && (
+          <p role="status" className="rounded-lg border border-dashed p-4 text-base text-muted-foreground">
+            Signing is not configured on this server. Pins still work, but the Test panel cannot sign anyone in
+            until the server has its dev mode keys.
+          </p>
+        )}
         {editing === 'new' && <SiteForm projectId={project._id} onDone={() => setEditing(null)} />}
         {data === undefined ? (
           <p role="status">Loading…</p>

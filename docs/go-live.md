@@ -32,9 +32,28 @@ before now lives at `app.krnl.studio` (Vercel project `krnl`).
 From `hub/`, with `.vercel/project.json` linked (`vercel link --project atlas --scope rohit-krnl`):
 
 ```sh
-vault inject Atlas .env.deploy --keys ATLAS_DATABASE_URL,ATLAS_KIT_SIGNING_KEY --format shell
+vault inject Atlas .env.deploy --format shell
 . ./.env.deploy && rm .env.deploy
-npm run deploy        # sign the agent kit, db:migrate (tables and indexes), then vercel deploy --prod
+npm run deploy        # check the config, sign the agent kit, db:migrate (tables and indexes), vercel deploy --prod, check the live config
+```
+
+`npm run deploy` first checks that production is configured (`server/configCheck.ts`), on the
+variables in your shell, and stops before changing anything if it is not. That is why the vault
+project Atlas must hold every variable listed under [Vercel environment](#vercel-environment),
+not just the database address and the kit key. It names each problem in one line:
+
+- a required variable is missing, or one that must be an address or a 32-byte key is not;
+- `ATLAS_DEVMODE_KEYS` gives an empty key set, so dev mode could not sign anyone in (the Dev mode
+  page says "Signing is not configured on this server" when a running site is in this state);
+- a what changed? origin does not answer. `https://changes.krnl.studio` is built in and always
+  checked, with any in `WHAT_CHANGED_ORIGINS`.
+
+Vercel's copy of a variable can differ from the vault's, so after deploying the script asks the
+running site, which checks its own variables at `/api/health?deep=1` (it needs the cron secret, and
+answers 503 with the problems in `config`). The same by hand:
+
+```sh
+curl -s -H "Authorization: Bearer $CRON_SECRET" 'https://os.krnl.studio/api/health?deep=1'
 ```
 
 `npm run deploy` refuses to start without `ATLAS_KIT_SIGNING_KEY`: it signs the agent kit
@@ -49,10 +68,14 @@ without a fresh signature, and devices would refuse it until the next signed dep
 Production and Preview: `ATLAS_DATABASE_URL`, `ATLAS_TOPIC_SECRET`, `CRON_SECRET`,
 `WORKOS_CLIENT_ID`, `WORKOS_API_KEY`, `SUPABASE_URL`, `SUPABASE_PUBLISHABLE_KEY`,
 `VITE_SUPABASE_URL`, `VITE_SUPABASE_PUBLISHABLE_KEY`, `ATLAS_REALTIME_JWT_SECRET`. Production also has
-`ATLAS_PUBLIC_URL=https://os.krnl.studio`, `ATLAS_DEVMODE_KEYS` (dev mode passes, [devmode.md](devmode.md#the-pass); Vault OS, project Atlas), and, once the KRNL OS GitHub App exists, its five
+`ATLAS_PUBLIC_URL=https://os.krnl.studio`, `ATLAS_DEVMODE_KEYS` (dev mode passes, [devmode.md](devmode.md#the-pass); Vault OS, project Atlas), `WHAT_CHANGED_ENCRYPTION_KEY` (32 bytes in base64, `openssl rand -base64 32`; it keeps linked what changed? credentials safe), and, once the KRNL OS GitHub App exists, its five
 `GITHUB_APP_*` and `GITHUB_WEBHOOK_SECRET` values ([github.md](github.md); until then GitHub shows as
 not configured). A cron calls `/api/jobs` every five minutes to run any
 scheduled function that is due.
+
+The what changed? service at `https://changes.krnl.studio` is approved by the code, with no
+variable. `WHAT_CHANGED_ORIGINS` (comma separated, https origins) only adds more addresses, for a
+staging copy say.
 
 ### Limits on open sign-up (all optional)
 

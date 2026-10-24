@@ -57,6 +57,17 @@ export const LINK_MESSAGES = {
   timedOut: 'what changed? did not answer in time. Try again in a moment.',
   notWhatChanged: 'The service address answered, but not like what changed? does. Check the address.',
 } as const;
+/** The what changed? service KRNL OS is built to work with. It needs no configuration to be approved. */
+export const DEFAULT_WHAT_CHANGED_ORIGIN = 'https://changes.krnl.studio';
+/** Every origin the server may call: the built-in one, then any a deployment adds in WHAT_CHANGED_ORIGINS
+ *  (comma separated). Adding never takes the built-in one away. */
+export function approvedOrigins(extra = process.env.WHAT_CHANGED_ORIGINS) {
+  const added = (extra ?? '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  return [DEFAULT_WHAT_CHANGED_ORIGIN, ...added.filter((o) => o !== DEFAULT_WHAT_CHANGED_ORIGIN)];
+}
 /** Only deployment-controlled origins are eligible for server-side requests. No redirects are followed. */
 export function serviceOrigin(input: string) {
   let url: URL;
@@ -65,10 +76,7 @@ export function serviceOrigin(input: string) {
   } catch {
     return fail('origin_not_approved', LINK_MESSAGES.origin);
   }
-  const allowed = (process.env.WHAT_CHANGED_ORIGINS ?? '')
-    .split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
+  const allowed = approvedOrigins();
   if (
     url.protocol !== 'https:' ||
     url.username ||

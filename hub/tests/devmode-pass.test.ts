@@ -195,6 +195,23 @@ test('keys that are set but unusable fail loudly without printing them', async (
   }
 });
 
+test('the Dev mode page is told whether this server can sign, so an empty key set is not silent', async () => {
+  const { t } = await world();
+  expect(await t.query(api.devmode.signing, {})).toBe(true);
+  const errors = vi.spyOn(console, 'error').mockImplementation(() => {});
+  try {
+    for (const empty of [undefined, '', JSON.stringify({ keys: [] }), 'not json']) {
+      if (empty === undefined) delete process.env.ATLAS_DEVMODE_KEYS;
+      else process.env.ATLAS_DEVMODE_KEYS = empty;
+      expect(await t.query(api.devmode.signing, {}), JSON.stringify(empty)).toBe(false);
+    }
+  } finally {
+    errors.mockRestore();
+  }
+  useKeys(B);
+  expect(await t.query(api.devmode.signing, {})).toBe(true);
+});
+
 test('keys rotate by kid: the new key signs, old passes last until the old key is dropped', async () => {
   const { pass, verifierFor, servedKeys, siteId } = await world();
   const verify = verifierFor();

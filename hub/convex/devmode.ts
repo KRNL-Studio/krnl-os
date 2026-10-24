@@ -25,6 +25,7 @@ import { createIssue } from './issues';
 import { newSecret, sha256 } from './keys';
 import { takeVisible } from './lib/scan';
 import { claimsOf } from './lib/media';
+import { devmodeKeys } from './lib/devmodePass';
 import { mintUploadUrl } from '../server/engine/runtime';
 import {
   CONNECTION_DAYS,
@@ -92,6 +93,17 @@ export const sites = query({
       assigneeId: s.assigneeId,
     }));
     return { sites: out, canManage: isAdmin(me) };
+  },
+});
+
+/** Whether this server can sign dev mode passes (ATLAS_DEVMODE_KEYS). The key set is public anyway
+ *  (/.well-known/devmode-jwks.json), so anyone may ask. The Dev mode page says so when it cannot. */
+export const signing = query({
+  args: {},
+  returns: v.boolean(),
+  handler: async () => {
+    const keys = await devmodeKeys().catch(() => null);
+    return !!keys?.jwks.keys.length;
   },
 });
 
