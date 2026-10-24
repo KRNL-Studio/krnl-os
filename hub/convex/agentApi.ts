@@ -11,7 +11,7 @@ import { v, ConvexError } from 'convex/values';
 import { internalMutation, internalQuery } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
-import { access, assertCanAt, atLeast, fail, folderPath, foldersOf, foreignRun, foreignStarters, heldRun, heldRuns, HISTORY_CLOSED, currentMembers, keyAgents, liveRun, ownerRuns, heardAt, STALE_OWNER_RUN_MS, STALE_RUN_MS, RUNS_READ, runStarters, sealTo, seesOwn, startersOf, visibleProjectIds, type Access, type Feature, type Place } from './lib/access';
+import { access, assertCanAt, atLeast, fail, folderPath, foldersOf, foreignRun, foreignStarters, heldRun, heldRuns, currentMembers, keyAgents, liveRun, ownerRuns, heardAt, STALE_OWNER_RUN_MS, STALE_RUN_MS, RUNS_READ, runStarters, sealedRun, sealTo, seesOwn, startersOf, visibleProjectIds, type Access, type Feature, type Place } from './lib/access';
 import { deviceFor, refuseMovedRun } from './lib/runPolicy';
 import { keepSession, resumeStillFits } from './lib/sessions';
 import { keyFor, newSecret, sha256 } from './keys';
@@ -20,7 +20,7 @@ import { assertCanWrite, postMessage, removeMessage } from './messages';
 import { commentOn, createIssue, updateIssue } from './issues';
 import { claimWork, listWork, submitWork } from './workQueue';
 import { createDoc } from './docs';
-import { keyOwner, searchHistory, searchLabels, sessionWindow } from './history';
+import { historyOwner, searchHistory, searchLabels, sessionWindow } from './history';
 import { createBoard } from './boards';
 import { mintUploadUrl } from '../server/engine/runtime';
 import { createChannel } from './channels';
@@ -119,16 +119,15 @@ export async function readAgentMember(ctx: QueryCtx, tokenHash: string, name: st
 const VERIFIED_RUN = '__verifiedRun';
 
 const RUNNER_ACTIONS = new Set(['runner_poll', 'run_claim', 'run_update']);
-const HISTORY_ACTIONS = new Set(['history_search', 'history_session']);
 
-/** A run's token never drives the runner or reads history. History is the device owner's, so while
- *  a run someone else started is held on the device, its key does not read it either. */
-async function refuse(ctx: QueryCtx, c: Caller, action: string) {
+/** A run's token never drives the runner. (History has its own gate: `historyOwner`.) */
+function refuse(c: Caller, action: string) {
   if (c.run && RUNNER_ACTIONS.has(action)) fail('forbidden', "Only the device's runner can do that");
-  if (!HISTORY_ACTIONS.has(action)) return;
-  if (c.run) fail('forbidden', 'History is private to the device owner; runs cannot read it');
-  if (c.key.invited) fail('forbidden', "History is private to the owner's own devices; invited agents cannot read it");
-  if ((await foreignStarters(ctx, c.key)).length) fail('forbidden', HISTORY_CLOSED);
+}
+
+/** History is the device owner's, never the workspace's: the only way to its owner is `historyOwner`. */
+async function historyOwnerOf(ctx: QueryCtx, me: Doc<'members'>) {
+  return historyOwner(ctx, (await ctx.db.get('apiKeys', me.agent!.keyId!))!, sealedRun(ctx, me));
 }
 
 export async function agentFor(ctx: Ctx, tokenHash: string, name: string) {
@@ -1221,7 +1220,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
 
   /* History belongs to the person whose key this is, never to the workspace. */
   async history_search(ctx, me, a) {
-    const owner = await keyOwner(ctx, (await ctx.db.get('apiKeys', me.agent!.keyId!))!);
+    const owner = await historyOwnerOf(ctx, me);
     const q = { q: need(a, 'query', 200), project: str(a, 'project', 120) };
     const hits = await searchHistory(ctx, owner, { ...q, source: str(a, 'source', 20), kind: str(a, 'kind', 40), outcome: str(a, 'outcome', 40), topic: str(a, 'topic', 60), limit: Math.min(Number(a.limit) || 10, 25) });
     const found = await searchLabels(ctx, owner, q);
@@ -1233,7 +1232,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   },
 
   async history_session(ctx, me, a) {
-    const owner = await keyOwner(ctx, (await ctx.db.get('apiKeys', me.agent!.keyId!))!);
+    const owner = await historyOwnerOf(ctx, me);
     const id = ctx.db.normalizeId('historySessions', need(a, 'id'));
     const w = id ? await sessionWindow(ctx, owner, id, Number(a.from) || 0, Math.min(Number(a.limit) || 30, 60)) : null;
     if (!w) fail('not_found', 'No such history session');
@@ -1729,7 +1728,7 @@ export async function handleCall(ctx: Ctx, { tokenHash, agent, action, args }: C
   const { ok, retryAfter } = await limiter.limit(ctx, action === 'runner_poll' ? 'runnerPoll' : 'agentWrite', { key: tokenHash });
   if (!ok) fail('rate_limited', `Too many calls; try again in ${Math.ceil((retryAfter ?? 1000) / 1000)}s`);
   const { caller, me } = await agentFor(ctx, tokenHash, agent);
-  await refuse(ctx, caller, action);
+  refuse(caller, action);
   if (action !== 'runner_poll' && action !== 'checkin') await setStatus(ctx, me, {});
   // The run a run's own token speaks for, set from the verified token (never from the arguments): what it
   // posts is recorded against that run.
@@ -1787,7 +1786,7 @@ export async function handleRead(ctx: QueryCtx, { tokenHash, agent, action, args
   const caller = await callerFor(ctx, tokenHash, agent);
   const { me } = caller;
   if (!me) return { needsMember: true as const };
-  await refuse(ctx, caller, action);
+  refuse(caller, action);
   // The read actions share code with the mutations but never write; a query ctx cannot.
   return { result: await ACTIONS[action](ctx as unknown as Ctx, me, (args ?? {}) as Args) };
 }
