@@ -846,6 +846,24 @@ function decodeCursor(c: string): (Value | undefined)[] {
   return (JSON.parse(c) as (string | null)[]).map((k) => (k === null ? undefined : jsonToConvex(JSON.parse(k))));
 }
 
+/* A cursor from before KOB-61 holds its row's creation time cut to 15 digits. Cut upwards, it makes the next
+   page skip the rows between it and the row; cut downwards, it makes the page repeat rows. The cursor's last key
+   is the row's id, so take the time from the row. If the row has been deleted since, only the cut time is left:
+   move it one step of the 15th digit so that the page takes in more rows, not fewer. That can repeat a few
+   rows and never skips one. `bound` says which end of the page the cursor is. */
+async function exactCursor(db: Tx, s: Stream, keys: (Value | undefined)[], bound: 'start' | 'end'): Promise<(Value | undefined)[]> {
+  const place = s.fields.indexOf('_creationTime');
+  const id = keys[s.fields.indexOf('_id')];
+  const saved = keys[place];
+  if (place < 0 || typeof id !== 'string' || typeof saved !== 'number') return keys;
+  const [row] = (await db.unsafe(`select creation_time from ${D()} where id = $1 and tbl = $2`, [id, s.t.key])) as unknown as { creation_time: number }[];
+  const step = 10 ** (Math.floor(Math.log10(Math.abs(saved))) - 14);
+  // Earlier times take in more of an ascending page's start and of a descending page's end.
+  const earlier = (s.order === 'asc') === (bound === 'start');
+  const time = row ? Number(row.creation_time) : saved + (earlier ? -step : step);
+  return keys.map((k, i) => (i === place ? time : k));
+}
+
 async function queryPage(e: Exec, a: { query: Plan; cursor: string | null; endCursor?: string | null; pageSize: number }) {
   if (++e.paginated > 1) throw new Error('Only a single paginated query (`.paginate()`) is allowed per function execution.');
   const s = openStream(e, a.query);
@@ -854,9 +872,10 @@ async function queryPage(e: Exec, a: { query: Plan; cursor: string | null; endCu
   const page: Record<string, any>[] = [];
   let continueCursor = '_end_cursor';
   let isDone = false;
-  let lastKeys: (Value | undefined)[] | null = a.cursor && a.cursor !== '_end_cursor' ? decodeCursor(a.cursor) : null;
   if (a.cursor === '_end_cursor') return { page, isDone: true, continueCursor, splitCursor: null, pageStatus: null };
-  const end = a.endCursor && a.endCursor !== '_end_cursor' ? decodeCursor(a.endCursor) : null;
+  const resume = (cursor: string | null | undefined, bound: 'start' | 'end') => (cursor && cursor !== '_end_cursor' ? exactCursor(db, s, decodeCursor(cursor), bound) : null);
+  const [first, end] = await Promise.all([resume(a.cursor, 'start'), resume(a.endCursor, 'end')]);
+  let lastKeys: (Value | undefined)[] | null = first;
   const scanned: Record<string, any>[] = [];
   for (;;) {
     const p = new Params();
@@ -996,6 +1015,26 @@ const isConflict = (err: unknown) => {
 const WRITE = 'read write';
 const SERIALIZABLE_WRITE = 'isolation level serializable read write';
 
+/* Every transaction the engine opens starts here, and reads doubles exactly (KOB-61). Supabase's configuration
+   file sets `extra_float_digits = 0`. Postgres then prints a double with 15 significant digits, and postgres.js
+   reads results as text, so a creation time such as 1761312345678.123 came back cut. A cursor built from it
+   started the next page on the wrong side of the row the last one ended on. Above 0, Postgres prints the
+   shortest text that reads back as the same double.
+   The setting is made per transaction because Supavisor's transaction pooler gives each transaction a
+   different server connection, so a startup parameter or a session `set` may not reach it. Casting to text
+   does not help, as text follows the setting. Numeric keeps 15 digits whatever it is. */
+const EXACT_FLOATS = 'set local extra_float_digits = 3';
+
+function transact<T>(options: string, run: (tx: Tx) => Promise<T>, sql: Sql<Record<string, never>> = cfg().sql): Promise<T> {
+  return sql.begin(options, (tx) => {
+    // Not awaited: it goes out ahead of the first query on the same connection, so it costs no round
+    // trip. If it fails, the transaction's own queries fail too and report it; caught here, so a dropped
+    // connection is not also an unhandled rejection, which would end the whole process.
+    tx.unsafe(EXACT_FLOATS).execute().catch(() => {});
+    return run(tx);
+  }) as Promise<T>;
+}
+
 /** Run a query: inside `parent`'s transaction when nested, else in its own snapshot. */
 export async function runQuery(root: Root, path: FunctionPath, args: Record<string, any>, parent?: Exec): Promise<any> {
   const r = await resolve(path, 'query');
@@ -1011,7 +1050,7 @@ export async function runQuery(root: Root, path: FunctionPath, args: Record<stri
   const gate: Gate = { open: true, parent: parent?.tx ? parent.gate : null };
   let value;
   try {
-    value = parent?.tx ? await go(dbOf(parent), gate) : await cfg().sql.begin('isolation level repeatable read read only', (tx) => go(tx as Tx, gate));
+    value = parent?.tx ? await go(dbOf(parent), gate) : await transact('isolation level repeatable read read only', (tx) => go(tx, gate));
   } finally {
     gate.open = false;
   }
@@ -1038,11 +1077,12 @@ export async function runMutation(root: Root, path: FunctionPath, args: Record<s
 
 /** Deletes receipts older than RECEIPT_TTL_MS, a bounded batch per run of the scheduled jobs. */
 export async function cleanupWriteReceipts(sql: Sql<Record<string, never>>, schema: string, batch = 5000): Promise<number> {
-  const rows = await sql.begin(WRITE, (tx) =>
+  const rows = await transact(WRITE, (tx) =>
     tx.unsafe(
       `delete from ${schema}.write_receipts where (owner, op_id) in (select owner, op_id from ${schema}.write_receipts where created_at < now() - make_interval(secs => $1) order by created_at limit $2) returning 1`,
       [RECEIPT_TTL_MS / 1000, batch],
     ),
+    sql,
   );
   return rows.length;
 }
@@ -1082,7 +1122,7 @@ async function mutate(root: Root, component: string, handler: (ctx: any, args: a
     root.conflict = null;
     const gate: Gate = { open: true, parent: null };
     try {
-      const value = await cfg().sql.begin(SERIALIZABLE_WRITE, async (tx) => {
+      const value = await transact(SERIALIZABLE_WRITE, async (tx) => {
         if (receipt) {
           const [prior] = (await tx.unsafe(`select path, result, writes from ${RECEIPTS()} where owner = $1 and op_id = $2`, [receipt.owner, receipt.opId])) as unknown as {
             path: string;
@@ -1095,13 +1135,13 @@ async function mutate(root: Root, component: string, handler: (ctx: any, args: a
             return jsonToConvex(prior.result);
           }
         }
-        e = exec(root, 'mutation', component, tx as Tx, gate);
+        e = exec(root, 'mutation', component, tx, gate);
         const v = await invoke(e).catch((err: unknown) => {
           gate.open = false; // before the rollback: nothing more from this attempt may write
           throw err as Error;
         });
         const notify = cfg().notify ?? defaultNotify;
-        for (const { topic, tables } of await topicsOf(e.writes, tx as Tx, root.topicHomes)) await notify(tx as Tx, topic, tables);
+        for (const { topic, tables } of await topicsOf(e.writes, tx, root.topicHomes)) await notify(tx, topic, tables);
         if (receipt) {
           const writes = [...e.writes].map(([s, ts]) => [s, [...ts]]);
           // A copy of this write that commits first makes Postgres fail this insert with a conflict
@@ -1185,7 +1225,7 @@ async function schedule(e: Exec, a: any): Promise<string> {
     await write(dbOf(e));
     e.jobs.push(id);
   } else {
-    await cfg().sql.begin(WRITE, (tx) => write(tx as Tx));
+    await transact(WRITE, write);
     e.root.background.push(runJob(id));
   }
   return id;
@@ -1203,7 +1243,7 @@ const FINISHED = `doc->'state'->>'kind' in ('success', 'failed', 'canceled')`;
 
 async function setJob(id: string, state: Record<string, unknown>) {
   const done = ['success', 'failed', 'canceled'].includes(String(state.kind));
-  await cfg().sql.begin(WRITE, (tx) =>
+  await transact(WRITE, (tx) =>
     tx.unsafe(
       `update ${D()} set doc = jsonb_set(doc, '{state}', $2::text::jsonb)${done ? ` || jsonb_build_object('completedTime', $3::float8)` : ''} where id = $1`,
       done ? [id, JSON.stringify(state), Date.now()] : [id, JSON.stringify(state)],
@@ -1224,12 +1264,12 @@ export async function runJob(id: string): Promise<void> {
   // The claim is a lease. While the job runs it is renewed; if the instance dies, the sweep finds
   // the lease run out and settles the job (recoverJobs).
   const lease = () => JSON.stringify({ kind: 'inProgress', leaseUntil: Date.now() + JOB_LEASE_MS });
-  const claimed = (await cfg().sql.begin(WRITE, (tx) =>
+  const claimed = (await transact(WRITE, (tx) =>
     tx.unsafe(`update ${D()} set doc = jsonb_set(doc, '{state}', $2::text::jsonb) where id = $1 and doc->'state'->>'kind' = 'pending' returning id`, [id, lease()]),
   )) as unknown as unknown[];
   if (!claimed.length) return;
   const heartbeat = setInterval(() => {
-    cfg().sql.begin(WRITE, (tx) => tx.unsafe(`update ${D()} set doc = jsonb_set(doc, '{state}', $2::text::jsonb) where id = $1 and doc->'state'->>'kind' = 'inProgress'`, [id, lease()]))
+    transact(WRITE, (tx) => tx.unsafe(`update ${D()} set doc = jsonb_set(doc, '{state}', $2::text::jsonb) where id = $1 and doc->'state'->>'kind' = 'inProgress'`, [id, lease()]))
       .catch((err) => console.error(`[jobs] heartbeat for ${job.name} failed`, err));
   }, HEARTBEAT_MS);
   heartbeat.unref?.();
@@ -1269,7 +1309,7 @@ export async function recoverJobs(limit = 50): Promise<number> {
     }
     const state = retry ? { kind: 'pending' } : { kind: 'failed', error: 'Interrupted: the job stopped before it finished.' };
     console.warn(`[jobs] ${doc.name} was interrupted (${interrupted}); ${retry ? 'running it again' : 'marked failed'}`);
-    await cfg().sql.begin(WRITE, (tx) =>
+    await transact(WRITE, (tx) =>
       tx.unsafe(
         `update ${D()} set doc = jsonb_set(doc, '{state}', $2::text::jsonb) || jsonb_build_object('interrupted', $3::int${retry ? '' : `, 'completedTime', $4::float8`})
            where id = $1 and doc->'state'->>'kind' = 'inProgress'`,
@@ -1282,7 +1322,7 @@ export async function recoverJobs(limit = 50): Promise<number> {
 
 /** Delete finished jobs older than the retention, a batch at a time. */
 export async function purgeJobs(limit = 500): Promise<number> {
-  const rows = await cfg().sql.begin(WRITE, (tx) =>
+  const rows = await transact(WRITE, (tx) =>
     tx.unsafe(
       `delete from ${D()} where id in (select id from ${D()} where tbl = '_scheduled_functions' and ${FINISHED}
          and coalesce((doc->>'completedTime')::float8, (doc->>'scheduledTime')::float8) < $1 limit ${limit})`,
@@ -1455,7 +1495,7 @@ async function asyncSyscall(op: string, json: string): Promise<string> {
       };
       // The metadata and the bytes' removal commit together, whether or not a transaction is open.
       if (e.tx) await remove(dbOf(e));
-      else await cfg().sql.begin(WRITE, (tx) => remove(tx as Tx));
+      else await transact(WRITE, remove);
       return out({});
     }
     case '1.0/getFunctionMetadata':
