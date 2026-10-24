@@ -13,17 +13,21 @@
 //   POST /api/auth/adopt     { refreshToken }   moves a session the old AuthKit client kept in
 //                                               localStorage into the cookie, once
 //   POST /api/auth/signout
+//
+// /api/auth/sso/* is the other direction, KRNL OS signing people in to what changed? (server/sso.ts). It
+// reuses the helpers exported below.
 import { createHash, randomBytes } from 'node:crypto';
 import { decodeJwt } from 'jose';
+import { SSO_RESUME_PATH } from '../shared/sso';
 
 const API = 'https://api.workos.com';
-const COOKIE = 'krnl_session';
+export const COOKIE = 'krnl_session';
 const STATE_COOKIE = 'krnl_oauth';
 /** A readable "signed in" hint for the whole site, with nothing secret in it. "/" checks it before
  *  any code loads, to boot the app rather than show the landing page (src/lib/session.ts). */
 const HINT_COOKIE = 'krnl_signed_in';
 /** WorkOS ends idle sessions itself; the cookie only needs to outlive them. */
-const SESSION_AGE = 60 * 60 * 24 * 30;
+export const SESSION_AGE = 60 * 60 * 24 * 30;
 const PROVIDERS: Record<string, string> = { google: 'GoogleOAuth', github: 'GitHubOAuth' };
 
 export type SessionUser = {
@@ -33,8 +37,16 @@ export type SessionUser = {
   lastName: string | null;
   profilePictureUrl: string | null;
 };
-type Authenticated = { user: SessionUser; accessToken: string; refreshToken: string };
-type Config = { apiKey: string; clientId: string };
+export type Authenticated = {
+  user: SessionUser;
+  accessToken: string;
+  refreshToken: string;
+  /** Whether WorkOS has verified the user's email. Never sent to the browser: SessionUser is. */
+  emailVerified: boolean;
+  /** The WorkOS session, from the access token. It stays the same across refreshes. */
+  sid: string | null;
+};
+export type Config = { apiKey: string; clientId: string };
 
 /** Counts one code request or attempt against the limits (convex/signInLimits.ts), for this client and
  *  this address. `emailHash` is `emailKey(email)`. Refused with how long to wait, in milliseconds, and
@@ -44,17 +56,20 @@ export type SignInGate = (
   emailHash: string,
 ) => Promise<{ ok: true } | { ok: false; retryAfter: number; scope: 'address' | 'client' }>;
 
-/** Thrown for a request WorkOS refused, with words a person can act on. */
-class AuthError extends Error {
+/** Thrown for a request WorkOS refused, with words a person can act on. `status` is ours to answer with;
+ *  `upstream` is what WorkOS said (0 when it could not be reached), for the callers that must tell
+ *  "no such thing" from "could not ask". */
+export class AuthError extends Error {
   constructor(
     message: string,
     readonly status = 400,
+    readonly upstream = 0,
   ) {
     super(message);
   }
 }
 
-function config(): Config | null {
+export function config(): Config | null {
   const apiKey = process.env.WORKOS_API_KEY;
   // WORKOS_CLIENT_ID may list several clients for token checks (server/auth.ts); sign-in uses the first.
   const clientId = (process.env.WORKOS_CLIENT_ID ?? '').split(',')[0]?.trim();
@@ -67,15 +82,15 @@ const json = (body: unknown, status = 200, headers: Headers = new Headers()) => 
   return new Response(JSON.stringify(body), { status, headers });
 };
 
-function cookie(name: string, value: string, maxAge: number) {
+export function cookie(name: string, value: string, maxAge: number) {
   return `${name}=${value}; Path=/api/auth; Max-Age=${maxAge}; HttpOnly; Secure; SameSite=Lax`;
 }
 
-function hint(on: boolean) {
+export function hint(on: boolean) {
   return `${HINT_COOKIE}=${on ? '1' : ''}; Path=/; Max-Age=${on ? SESSION_AGE : 0}; Secure; SameSite=Lax`;
 }
 
-function readCookie(req: Request, name: string) {
+export function readCookie(req: Request, name: string) {
   for (const part of (req.headers.get('cookie') ?? '').split(';')) {
     const [k, ...v] = part.trim().split('=');
     if (k === name) return v.join('=');
@@ -84,7 +99,7 @@ function readCookie(req: Request, name: string) {
 }
 
 /** This deployment's public address: the configured one, or the address the request came to. */
-function origin(req: Request) {
+export function origin(req: Request) {
   return (process.env.ATLAS_PUBLIC_URL ?? new URL(req.url).origin).replace(/\/+$/, '');
 }
 
@@ -95,8 +110,10 @@ function sameOrigin(req: Request) {
   return !!from && ours.has(from) && (req.headers.get('content-type') ?? '').includes('application/json');
 }
 
-/** Only a path on this site, so the return address can never send someone elsewhere. */
+/** Only a path on this site, so the return address can never send someone elsewhere. Nothing under /api/ is
+ *  allowed but the one address that finishes a hand-off to what changed?, spelt exactly. */
 export function safeReturn(raw: string | null) {
+  if (raw === SSO_RESUME_PATH) return raw;
   if (!raw || !raw.startsWith('/') || raw.startsWith('//') || raw.startsWith('/\\') || raw.startsWith('/api/'))
     return '/';
   return raw.slice(0, 2000);
@@ -133,23 +150,41 @@ function refusal(code: string | undefined) {
 /** Calls WorkOS. Only sentences written in this file ever reach the client: WorkOS's own message can name the
  *  address or say whether it has an account. A refusal that has no sentence of its own says `otherwise`,
  *  and its code goes to the server log. */
-async function workos(cfg: Config, path: string, body: Record<string, unknown>, otherwise = FAILED) {
+async function call(
+  cfg: Config,
+  method: 'GET' | 'POST',
+  path: string,
+  body: Record<string, unknown> | undefined,
+  otherwise: string,
+) {
   const res = await fetch(`${API}${path}`, {
-    method: 'POST',
-    headers: { 'authorization': `Bearer ${cfg.apiKey}`, 'content-type': 'application/json' },
-    body: JSON.stringify(body),
+    method,
+    headers: { 'authorization': `Bearer ${cfg.apiKey}`, ...(body ? { 'content-type': 'application/json' } : {}) },
+    ...(body ? { body: JSON.stringify(body) } : {}),
   });
   const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
   if (!res.ok) {
     const code = text(data.code ?? data.error).slice(0, 80) || undefined;
     const known = refusal(code);
-    if (!known) console.warn('[auth] WorkOS refused a request', { path, status: res.status, code });
-    throw new AuthError(known ?? (res.status >= 500 ? FAILED : otherwise), res.status >= 500 ? 502 : 400);
+    // The route, without the query or the id of whoever it was about.
+    if (!known)
+      console.warn('[auth] WorkOS refused a request', {
+        path: path.split('?')[0].replace(/\/users\/[^/]+/, '/users/{id}'),
+        status: res.status,
+        code,
+      });
+    throw new AuthError(known ?? (res.status >= 500 ? FAILED : otherwise), res.status >= 500 ? 502 : 400, res.status);
   }
   return data;
 }
 
-async function authenticate(
+export const workos = (cfg: Config, path: string, body: Record<string, unknown>, otherwise = FAILED) =>
+  call(cfg, 'POST', path, body, otherwise);
+
+/** A read from WorkOS, with the same rules about what is said to whom. */
+export const workosGet = (cfg: Config, path: string) => call(cfg, 'GET', path, undefined, FAILED);
+
+export async function authenticate(
   cfg: Config,
   req: Request,
   grant: Record<string, unknown>,
@@ -173,7 +208,20 @@ async function authenticate(
     user: userOf(data.user as Record<string, unknown>),
     accessToken: data.access_token,
     refreshToken: data.refresh_token,
+    emailVerified: (data.user as Record<string, unknown>).email_verified === true,
+    sid: sessionOf(data.access_token),
   };
+}
+
+/** The WorkOS session an access token belongs to. The token came from WorkOS itself, in answer to our own
+ *  request, so it is read here and not verified again. */
+function sessionOf(accessToken: string) {
+  try {
+    const { sid } = decodeJwt(accessToken);
+    return typeof sid === 'string' && sid ? sid : null;
+  } catch {
+    return null;
+  }
 }
 
 function signedIn(a: Authenticated) {

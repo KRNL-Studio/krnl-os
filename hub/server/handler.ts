@@ -12,6 +12,7 @@ import postgres from 'postgres';
 import { createHash } from 'node:crypto';
 import { identify } from './auth';
 import { handleSession } from './session';
+import { handleSso, ssoBackend } from './sso';
 import { realtimePass } from './realtime';
 import { agentTopicAccess, authorizedDepsOf, cleanupWriteReceipts, configure, newRoot, topicAccess, type TopicAccess, runAction, runDueJobs, runHttp, runMutation, runQuery, writesOf, type Root } from './engine/runtime';
 import { cleanupExpiredUploads, fileStorage, handleAttachment, handleUpload, serveFile, sweepFiles } from './files';
@@ -224,6 +225,20 @@ async function route(req: Request, opts: HandlerOptions): Promise<Response> {
     if (opts.waitUntil) opts.waitUntil(all);
   };
   try {
+    // KRNL OS signing people in to what changed? (server/sso.ts). It comes first because the sign-in below
+    // answers every other path under /api/auth/.
+    const sso = await handleSso(
+      req,
+      ssoBackend(async (fn, args) => {
+        const root = newRoot(null, client);
+        try {
+          return await runMutation(root, { component: '', udfPath: `sso:${fn}` }, args);
+        } finally {
+          later.push(...root.background);
+        }
+      }),
+    );
+    if (sso) return sso;
     // Sign-in (server/session.ts) needs no identity. Its code requests and attempts are counted in the
     // database first (convex/signInLimits.ts), per address and per client, so open sign-up has a ceiling.
     const session = await handleSession(req, async (action, emailHash) => {

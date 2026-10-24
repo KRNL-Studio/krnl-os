@@ -56,6 +56,7 @@ export const appModules: Record<string, Loader> = {
   runs: () => import('../convex/runs'),
   search: () => import('../convex/search'),
   signInLimits: () => import('../convex/signInLimits'),
+  sso: () => import('../convex/sso'),
   users: () => import('../convex/users'),
   whatChanged: () => import('../convex/whatChanged'),
   workQueue: () => import('../convex/workQueue'),

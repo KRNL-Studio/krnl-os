@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react';
-import { useParams, useSearchParams } from 'react-router';
+import { Navigate, useParams, useSearchParams } from 'react-router';
 import { REGEXP_ONLY_DIGITS } from 'input-otp';
 import { ArrowLeft } from 'lucide-react';
 import { useAuth } from '@/auth';
@@ -11,7 +11,9 @@ import { Label } from '@/components/ui/label';
 import { savePendingCode } from '@/lib/pending';
 import { cn } from '@/lib/utils';
 import { composing } from '@/lib/keys';
+import { SSO_RESUME_PATH } from '../../shared/sso';
 import { AuthFrame } from '@/shell/AuthFrame';
+import { Loading } from '@/shell/Loading';
 import { Logo } from '@/shell/Logo';
 
 /** Seconds before another code can be sent to the same address. */
@@ -23,6 +25,20 @@ function returnPath(params: URLSearchParams) {
   if (asked && asked.startsWith('/') && !asked.startsWith('//')) return asked;
   const here = window.location.pathname;
   return here === '/signin' ? '/' : here + window.location.search;
+}
+
+/** Signing in to another app through KRNL OS ends at a server address, which the browser must load afresh:
+ *  this app's own router has no page there. */
+const endsOnTheServer = (back: string) => back === SSO_RESUME_PATH;
+
+/** /signin for someone who is already signed in: on to the app, or, if another app sent them here, back to it. */
+export function AlreadySignedIn() {
+  const [params] = useSearchParams();
+  const resume = endsOnTheServer(returnPath(params));
+  useEffect(() => {
+    if (resume) window.location.replace(SSO_RESUME_PATH);
+  }, [resume]);
+  return resume ? <Loading /> : <Navigate to="/" replace />;
 }
 
 export function SignIn({ joining = false }: { joining?: boolean }) {
@@ -72,6 +88,11 @@ export function SignIn({ joining = false }: { joining?: boolean }) {
     try {
       const session = await authPost('verify', { email: sentTo, code: value });
       keepRoom();
+      if (endsOnTheServer(back)) {
+        // The session cookie is set. Leave this page for the server's, and stay busy until it unloads.
+        window.location.assign(back);
+        return;
+      }
       if (back !== window.location.pathname + window.location.search) window.history.replaceState(null, '', back);
       accept(session);
     } catch (e) {

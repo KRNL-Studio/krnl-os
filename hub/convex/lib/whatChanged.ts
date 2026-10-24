@@ -68,6 +68,15 @@ export function approvedOrigins(extra = process.env.WHAT_CHANGED_ORIGINS) {
     .filter(Boolean);
   return [DEFAULT_WHAT_CHANGED_ORIGIN, ...added.filter((o) => o !== DEFAULT_WHAT_CHANGED_ORIGIN)];
 }
+/** An https origin and nothing more: no path, no slash on the end, no credentials. */
+export function isHttpsOrigin(value: string) {
+  try {
+    const url = new URL(value);
+    return url.protocol === 'https:' && url.origin === value;
+  } catch {
+    return false;
+  }
+}
 /** Only deployment-controlled origins are eligible for server-side requests. No redirects are followed. */
 export function serviceOrigin(input: string) {
   let url: URL;

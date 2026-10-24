@@ -44,7 +44,7 @@
       "headers": [{ "key": "Cache-Control", "value": "public, max-age=300" }]
     },
     {
-      "source": "/((?!api/devmode/frame|api/forms/).*)",
+      "source": "/((?!api/devmode/frame|api/forms/|api/auth/sso/).*)",
       "headers": [
         { "key": "Content-Security-Policy", "value": "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https:; font-src 'self' data:; connect-src 'self' https://*.supabase.co wss://*.supabase.co; media-src 'self' blob: data: https:; frame-src 'self'; worker-src 'self' blob:; manifest-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'self'" },
         { "key": "X-Frame-Options", "value": "SAMEORIGIN" },

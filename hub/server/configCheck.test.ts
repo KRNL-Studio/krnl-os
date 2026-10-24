@@ -169,3 +169,77 @@ test('a preview deployment is not asked for what only production has', async () 
     expect.stringMatching(/^CRON_SECRET is not set/),
   ]);
 });
+
+/** The names are the point: WHAT_CHANGED_ORIGINS (the origins a project may link to) is a different variable. */
+test('signing in to what changed? needs its origin and its secret together, or neither', async () => {
+  const secret = Buffer.alloc(32, 7).toString('base64');
+  const both = { ...production(), WHAT_CHANGED_ORIGIN: 'https://changes.krnl.studio', WHAT_CHANGED_SECRET: secret };
+  expect(await checkConfig(both, { fetch: up })).toEqual([]);
+  // Two secrets during a rotation, with the spaces people leave.
+  expect(
+    await checkConfig(
+      { ...both, WHAT_CHANGED_SECRET: `${secret} , ${Buffer.alloc(32, 8).toString('base64')}` },
+      { fetch: up },
+    ),
+  ).toEqual([]);
+
+  const onlyOrigin = await checkConfig(
+    { ...production(), WHAT_CHANGED_ORIGIN: 'https://changes.krnl.studio' },
+    { fetch: up },
+  );
+  expect(onlyOrigin).toEqual([expect.stringMatching(/^WHAT_CHANGED_ORIGIN is set but WHAT_CHANGED_SECRET is not\./)]);
+  const onlySecret = await checkConfig({ ...production(), WHAT_CHANGED_SECRET: secret }, { fetch: up });
+  expect(onlySecret).toEqual([expect.stringMatching(/^WHAT_CHANGED_SECRET is set but WHAT_CHANGED_ORIGIN is not\./)]);
+  expect(onlySecret.join('\n')).not.toContain(secret);
+  // Blank is not set.
+  expect(await checkConfig({ ...both, WHAT_CHANGED_ORIGIN: '  ', WHAT_CHANGED_SECRET: '' }, { fetch: up })).toEqual([]);
+});
+
+test('the hand-off origin must be an https origin that is approved', async () => {
+  const secret = Buffer.alloc(32, 7).toString('base64');
+  const check = (origin: string, extra?: string) =>
+    checkConfig(
+      {
+        ...production(),
+        WHAT_CHANGED_ORIGIN: origin,
+        WHAT_CHANGED_SECRET: secret,
+        ...(extra ? { WHAT_CHANGED_ORIGINS: extra } : {}),
+      },
+      { fetch: up },
+    );
+  for (const bad of [
+    'http://leak-marker.example',
+    'https://leak-marker.example/',
+    'https://leak-marker.example/app',
+    'leak-marker.example',
+  ]) {
+    const problems = await check(bad);
+    expect(problems, bad).toEqual([expect.stringMatching(/^WHAT_CHANGED_ORIGIN is not an https origin/)]);
+    expect(problems.join(''), bad).not.toContain('leak-marker');
+  }
+  // Another origin has to be one this deployment may call, as for linking.
+  expect(await check('https://changes.example.com')).toEqual([
+    expect.stringMatching(
+      /^WHAT_CHANGED_ORIGIN is not one of the approved what changed\? origins\. Add it to WHAT_CHANGED_ORIGINS too\./,
+    ),
+  ]);
+  expect(await check('https://changes.example.com', 'https://changes.example.com')).toEqual([]);
+});
+
+test('every listed hand-off secret must be at least 32 bytes, and the check never prints one', async () => {
+  const good = Buffer.alloc(32, 7).toString('base64');
+  const check = (secret: string) =>
+    checkConfig(
+      { ...production(), WHAT_CHANGED_ORIGIN: 'https://changes.krnl.studio', WHAT_CHANGED_SECRET: secret },
+      { fetch: up },
+    );
+  expect(await check('x'.repeat(32))).toEqual([]);
+  const short = await check('x'.repeat(31));
+  expect(short).toEqual([expect.stringMatching(/^WHAT_CHANGED_SECRET is shorter than 32 bytes/)]);
+  expect(short.join('')).not.toContain('xxxxxxxx');
+  const second = await check(`${good},too-short-to-use`);
+  expect(second).toEqual([expect.stringMatching(/^WHAT_CHANGED_SECRET \(the second one\) is shorter than 32 bytes/)]);
+  expect(second.join('')).not.toContain('too-short-to-use');
+  expect(second.join('')).not.toContain(good);
+  expect(await check(' , ')).toEqual([expect.stringMatching(/^WHAT_CHANGED_SECRET has no secret in it/)]);
+});

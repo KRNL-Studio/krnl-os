@@ -788,6 +788,22 @@ export default defineSchema({
     .index('by_tokenHash', ['tokenHash'])
     .index('by_family', ['family'])
     .index('by_grantId', ['grantId']),
+  // Sign-in codes for what changed? (convex/sso.ts). Each lives 60 seconds and is deleted when it is used.
+  // Only the hash of the code is kept: the code itself goes to the other app and nowhere else.
+  ssoCodes: defineTable({
+    codeHash: v.string(),
+    clientId: v.string(),
+    redirectUri: v.string(),
+    challenge: v.string(),
+    nonce: v.string(),
+    // The WorkOS user and session this code vouches for, and what the ID token will say of them.
+    sub: v.string(),
+    email: v.string(),
+    name: v.string(),
+    emailVerified: v.boolean(),
+    sid: v.string(),
+    expiresAt: v.number(),
+  }).index('by_codeHash', ['codeHash']),
 
   docRevisions: defineTable({
     docId: v.id('docs'),

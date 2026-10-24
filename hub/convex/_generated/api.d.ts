@@ -87,6 +87,7 @@ import type * as runLimits from "../runLimits.js";
 import type * as runs from "../runs.js";
 import type * as search from "../search.js";
 import type * as signInLimits from "../signInLimits.js";
+import type * as sso from "../sso.js";
 import type * as users from "../users.js";
 import type * as whatChanged from "../whatChanged.js";
 import type * as workQueue from "../workQueue.js";
@@ -178,6 +179,7 @@ declare const fullApi: ApiFromModules<{
   runs: typeof runs;
   search: typeof search;
   signInLimits: typeof signInLimits;
+  sso: typeof sso;
   users: typeof users;
   whatChanged: typeof whatChanged;
   workQueue: typeof workQueue;

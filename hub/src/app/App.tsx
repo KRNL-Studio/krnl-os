@@ -3,7 +3,7 @@ import { useConvex, useConvexAuth, useMutation, useQuery } from 'convex/react';
 import { Navigate, Route, Routes, useLocation } from 'react-router';
 import { useAuth } from '@/auth';
 import { api } from '../../convex/_generated/api';
-import { SignIn } from '@/pages/SignIn';
+import { AlreadySignedIn, SignIn } from '@/pages/SignIn';
 import { Loading } from '@/shell/Loading';
 import { prefetchData, prefetchRoute } from '@/lib/prefetch';
 import { PanelBoundary } from '@/shell/PanelBoundary';
@@ -120,7 +120,7 @@ function SignedIn() {
       <Suspense fallback={<Loading />}>
         <Routes>
           <Route path="/" element={<Home />} />
-          <Route path="/signin" element={<Navigate to="/" replace />} />
+          <Route path="/signin" element={<AlreadySignedIn />} />
           <Route path="/welcome" element={<Welcome />} />
           <Route path="/join/:code?" element={<Join />} />
           <Route path="/connect/mcp" element={<ConnectMcp />} />
