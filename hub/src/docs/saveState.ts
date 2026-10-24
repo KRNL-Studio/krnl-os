@@ -17,6 +17,20 @@ export function serverTitleChange(draft: string, previous: string, next: string)
   return 'offer';
 }
 
+/** How long the title waits after the last keystroke before it saves. */
+export const TITLE_SAVE_MS = 600;
+
+/**
+ * The server showed `serverTitle`. When it is one of the titles this tab sent (`sent`, oldest
+ * first), returns what is still in flight after it; the earlier ones are acknowledged too, since
+ * writes arrive in order. Returns null when the title did not come from this tab, so a rename by
+ * someone else is never mistaken for an echo of our own save.
+ */
+export function acknowledgeTitle(sent: readonly string[], serverTitle: string): string[] | null {
+  const at = sent.indexOf(normalizeTitle(serverTitle));
+  return at < 0 ? null : sent.slice(at + 1);
+}
+
 /**
  * Resolves once `pending()` is false. Rejects when that takes longer than `timeoutMs`: the
  * edits behind it have not reached the server, so the caller must not discard them.

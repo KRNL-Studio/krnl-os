@@ -56,7 +56,7 @@ class Entry {
 
 type Pending = { kind: Kind; name: string; args: any; resolve: (r: Result) => void };
 /** `opId` names one write, so the server can tell a resend from a new change. */
-type Call = { kind: Kind; name: string; args: any; opId?: string };
+type Call = { kind: Kind; name: string; args: any; opId?: string; keepalive?: boolean };
 
 /** Marks a request that failed in transit, as opposed to an answer from the server. */
 const NETWORK = 'network';
@@ -165,7 +165,7 @@ export class ConvexReactClient {
 
   /* ------------------------------------------------------------ transport */
 
-  private call(kind: Kind, name: string, args: any): Promise<Result> {
+  private call(kind: Kind, name: string, args: any, keepalive = false): Promise<Result> {
     if (kind === 'query') {
       return new Promise((resolve) => {
         this.queue.push({ kind, name, args, resolve });
@@ -178,7 +178,7 @@ export class ConvexReactClient {
     if (kind === 'action') return this.post([{ kind, name, args }], false).then(([r]) => r);
     // One id for every attempt at this write: a resend after a lost response returns the first result.
     const opId = crypto.randomUUID();
-    const send = () => this.post([{ kind, name, args, opId }], false).then(([r]) => r);
+    const send = () => this.post([{ kind, name, args, opId, ...(keepalive ? { keepalive } : {}) }], false).then(([r]) => r);
     // Mutations go out one request at a time, in the order they were made. The server runs the calls
     // of one request concurrently, so a retried earlier write could otherwise commit after a later one.
     const sent = this.mutations.then(send);
@@ -218,6 +218,7 @@ export class ConvexReactClient {
           method: 'POST',
           headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
           body,
+          ...(calls.some((c) => c.keepalive) ? { keepalive: true } : {}),
         });
         if (res.status === 401) {
           if (attempt < 1) continue;
@@ -585,7 +586,11 @@ export class ConvexReactClient {
   async mutation(
     ref: any,
     args?: any,
-    opts?: { optimisticUpdate?: (store: LocalStore, args: any) => void },
+    opts?: {
+      optimisticUpdate?: (store: LocalStore, args: any) => void;
+      /** The request outlives the page, for a write made as the page closes. */
+      keepalive?: boolean;
+    },
   ): Promise<any> {
     const name = nameOf(ref);
     let overlay: { id: number; values: Map<string, any> } | null = null;
@@ -607,7 +612,7 @@ export class ConvexReactClient {
         if (e) this.emit(e);
       }
     };
-    const r = await this.call('mutation', name, args ?? {});
+    const r = await this.call('mutation', name, args ?? {}, opts?.keepalive);
     if (r.status === 'error') {
       drop();
       throw toError(r);

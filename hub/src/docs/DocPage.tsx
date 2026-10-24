@@ -50,7 +50,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog';
 import { DocProperties } from './DocProperties';
-import { normalizeTitle, serverTitleChange } from './saveState';
+import { acknowledgeTitle, normalizeTitle, serverTitleChange, TITLE_SAVE_MS } from './saveState';
 import { DocContextRail, DocToc, type RailTab } from './DocContextRail';
 import type { DocEditorHandle, OutlineItem } from './DocEditor';
 import { composing } from '@/lib/keys';
@@ -131,6 +131,38 @@ function DocumentPage() {
     titleValue.current = value;
     setTitle(value);
   };
+  const approvalWarned = useRef(false);
+  // Titles sent that the server has not shown back yet. Saving while the reader types means an
+  // earlier save can come back after later typing; it is ours, not someone else's rename.
+  const sentTitles = useRef<string[]>([]);
+  const titleTimer = useRef<ReturnType<typeof setTimeout>>(undefined);
+  const saveTitle = useCallback(
+    (closing = false) => {
+      clearTimeout(titleTimer.current);
+      if (known.current === undefined) return;
+      const next = normalizeTitle(titleValue.current);
+      const sent = sentTitles.current;
+      if (next === (sent.length ? sent[sent.length - 1] : known.current)) return;
+      sent.push(next);
+      // A closing page cannot wait for the answer: `keepalive` lets the request outlive it.
+      void backend
+        .mutation(api.docs.update, { docId: docId as Id<'docs'>, title: next }, closing ? { keepalive: true } : undefined)
+        .catch((e: unknown) => {
+          sentTitles.current.splice(sentTitles.current.indexOf(next), 1);
+          toast.error(errorText(e));
+        });
+    },
+    [backend, docId],
+  );
+  // Typing waits for the timer; it is saved at once when the tab closes or the reader leaves the page.
+  useEffect(() => {
+    const closing = () => saveTitle(true);
+    window.addEventListener('pagehide', closing);
+    return () => {
+      window.removeEventListener('pagehide', closing);
+      saveTitle();
+    };
+  }, [saveTitle]);
   const serverTitle = data?.doc.title;
   useEffect(() => {
     if (serverTitle === undefined) return;
@@ -138,6 +170,12 @@ function DocumentPage() {
     known.current = serverTitle;
     if (previous === undefined) {
       setTitleText(serverTitle === 'Untitled' && isNew.current ? '' : serverTitle);
+      return;
+    }
+    const inFlight = acknowledgeTitle(sentTitles.current, serverTitle);
+    if (inFlight) {
+      sentTitles.current = inFlight;
+      if (normalizeTitle(titleValue.current) === normalizeTitle(serverTitle)) setRemoteTitle(null);
       return;
     }
     switch (serverTitleChange(titleValue.current, previous, serverTitle)) {
@@ -151,6 +189,8 @@ function DocumentPage() {
         setRemoteTitle(null);
         return;
       case 'offer':
+        // Nothing saves over their title until the reader types again or leaves the field.
+        clearTimeout(titleTimer.current);
         setRemoteTitle(serverTitle);
     }
   }, [serverTitle]);
@@ -225,10 +265,12 @@ function DocumentPage() {
       </>
     );
   }
-  const saveTitle = () => {
-    const next = normalizeTitle(titleValue.current);
-    if (known.current !== undefined && next !== known.current)
-      void update({ docId: doc._id, title: next }).catch((e) => toast.error(errorText(e)));
+  // Any edit to the body makes an approved page a draft again (a rename does not), so say so
+  // once, as the reader first puts the caret in it.
+  const warnBeforeEdit = () => {
+    if (approvalWarned.current || !canEdit || doc.status !== 'approved') return;
+    approvalWarned.current = true;
+    toast('Editing makes this page a draft again until someone approves it.', { duration: 10_000 });
   };
   const exportMarkdown = async (copy: boolean) => {
     setBusy(true);
@@ -433,8 +475,12 @@ function DocumentPage() {
               value={title}
               readOnly={!canEdit}
               placeholder="Untitled"
-              onChange={(e) => setTitleText(e.target.value)}
-              onBlur={saveTitle}
+              onChange={(e) => {
+                setTitleText(e.target.value);
+                clearTimeout(titleTimer.current);
+                titleTimer.current = setTimeout(() => saveTitle(), TITLE_SAVE_MS);
+              }}
+              onBlur={() => saveTitle()}
               onKeyDown={(e) => {
                 if (e.key === 'Enter' && !composing(e)) {
                   e.preventDefault();
@@ -475,7 +521,7 @@ function DocumentPage() {
                 onSettings={() => setSettingsOpen(true)}
               />
             </div>
-            <div className="mt-6">
+            <div className="mt-6" onFocusCapture={warnBeforeEdit}>
               <Suspense fallback={<p className="px-3 text-base text-muted-foreground sm:px-[54px]">Opening…</p>}>
                 <Editor
                   key={`${doc._id}:${editorGeneration}`}
