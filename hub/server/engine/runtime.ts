@@ -1028,8 +1028,9 @@ const EXACT_FLOATS = 'set local extra_float_digits = 3';
 function transact<T>(options: string, run: (tx: Tx) => Promise<T>, sql: Sql<Record<string, never>> = cfg().sql): Promise<T> {
   return sql.begin(options, (tx) => {
     // Not awaited: it goes out ahead of the first query on the same connection, so it costs no round
-    // trip. postgres.js keeps its error and fails the transaction with it.
-    void tx.unsafe(EXACT_FLOATS).execute();
+    // trip. If it fails, the transaction's own queries fail too and report it; caught here, so a dropped
+    // connection is not also an unhandled rejection, which would end the whole process.
+    tx.unsafe(EXACT_FLOATS).execute().catch(() => {});
     return run(tx);
   }) as Promise<T>;
 }
