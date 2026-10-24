@@ -39,6 +39,28 @@ export function validRedirect(value: unknown): value is string {
   }
 }
 
+/** Apps KRNL OS recognises by where they send the person back to. Exact addresses only: a lookalike or a
+ *  subdomain is not on the list. Being on it means the code goes to that app and nowhere else, not that
+ *  the app's own name is true. */
+const VERIFIED_HOSTS = new Map([
+  ['claude.ai', 'Claude'],
+  // Anthropic documents both for Claude's connector callback.
+  ['claude.com', 'Claude'],
+  ['chatgpt.com', 'ChatGPT'],
+]);
+
+/** The name KRNL OS vouches for, or null when it does not know where this returns to. Claude Code and Codex
+ *  return to a port on the person's own computer, so any such address counts: the code never leaves the device. */
+export function verifiedApp(redirectUri: string): string | null {
+  if (isLoopbackRedirect(redirectUri)) return 'an app on this device, such as Claude Code or Codex';
+  try {
+    const url = new URL(redirectUri);
+    return url.protocol === 'https:' && !url.port ? (VERIFIED_HOSTS.get(url.hostname) ?? null) : null;
+  } catch {
+    return null;
+  }
+}
+
 export const mcpResource = () => `${configuredMcpOrigin()}/api/mcp`;
 
 /** The Atlas scopes in an OAuth request. Scopes Atlas does not define (offline_access,
