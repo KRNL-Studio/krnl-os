@@ -2,6 +2,7 @@ import { v } from 'convex/values';
 import { mutation, query } from './_generated/server';
 import schema, { perms as permsV, role as roleV } from './schema';
 import { atLeast, clearGrants, currentMembers, FEATURES, fail, isAdmin, memberOf, permsFor, requireMember, visibleProjectIds } from './lib/access';
+import { agentInProject, directoryOf } from './lib/directory';
 import { takeVisible } from './lib/scan';
 import type { QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
@@ -18,29 +19,6 @@ const memberOut = v.object({
  *  workspace, so it takes agents access workspace-wide, and guests never see it. */
 async function seesAgentWork(ctx: QueryCtx, me: Doc<'members'>) {
   return me.role !== 'guest' && atLeast((await permsFor(ctx, me)).agents, 'view');
-}
-
-/** Projects a guest's directory is drawn from, at most this many. */
-const GUEST_PROJECTS = 20;
-
-/** Who a member may see in the workspace's directory. A guest came in for a project, so they see
- *  only the people and agents who can reach a project they are in; everyone else sees the whole
- *  workspace. Null means everyone. */
-async function directoryOf(ctx: QueryCtx, me: Doc<'members'>) {
-  if (me.role !== 'guest') return null;
-  const mine = await visibleProjectIds(ctx, me);
-  if (mine === 'all') return null;
-  const projects = [...mine].slice(0, GUEST_PROJECTS);
-  return async (m: Doc<'members'>) => {
-    if (m._id === me._id) return true;
-    for (const p of projects) if (await reaches(ctx, m, p)) return true;
-    return false;
-  };
-}
-
-async function reaches(ctx: QueryCtx, m: Doc<'members'>, projectId: Id<'projects'>) {
-  const perms = await permsFor(ctx, m, projectId);
-  return FEATURES.some((f) => perms[f] !== 'none');
 }
 
 /** Everyone in the workspace, people and agents. Grants only for admins. */
@@ -133,12 +111,16 @@ export const ofProject = query({
     const mine = await visibleProjectIds(ctx, me);
     if (mine !== 'all' && !mine.has(projectId)) return [];
     const admin = isAdmin(me);
+    // A guest who still holds workspace-wide access sees as a member would (directoryOf).
+    const guest = me.role === 'guest' && mine !== 'all';
     const work = await seesAgentWork(ctx, me);
     const out = [];
     for (const kind of ['human', 'agent'] as const) {
       // Members with no access here are passed over without using up the 500.
       const permsOf = new Map<Id<'members'>, Awaited<ReturnType<typeof permsFor>>>();
       const { rows } = await takeVisible(currentMembers(ctx, project.workspaceId, kind), 500, async (m) => {
+        // A guest is shown only the agents let into this project by name (lib/directory.ts).
+        if (guest && kind === 'agent' && !(await agentInProject(ctx, m, projectId))) return false;
         const perms = await permsFor(ctx, m, projectId);
         permsOf.set(m._id, perms);
         return FEATURES.some((f) => perms[f] !== 'none');

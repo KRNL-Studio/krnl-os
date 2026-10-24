@@ -57,6 +57,7 @@ import type * as lib_databaseRelations from "../lib/databaseRelations.js";
 import type * as lib_databaseValues from "../lib/databaseValues.js";
 import type * as lib_devmode from "../lib/devmode.js";
 import type * as lib_devmodePass from "../lib/devmodePass.js";
+import type * as lib_directory from "../lib/directory.js";
 import type * as lib_document from "../lib/document.js";
 import type * as lib_github from "../lib/github.js";
 import type * as lib_knowledge from "../lib/knowledge.js";
@@ -149,6 +150,7 @@ declare const fullApi: ApiFromModules<{
   "lib/databaseValues": typeof lib_databaseValues;
   "lib/devmode": typeof lib_devmode;
   "lib/devmodePass": typeof lib_devmodePass;
+  "lib/directory": typeof lib_directory;
   "lib/document": typeof lib_document;
   "lib/github": typeof lib_github;
   "lib/knowledge": typeof lib_knowledge;

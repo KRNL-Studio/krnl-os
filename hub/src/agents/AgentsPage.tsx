@@ -50,6 +50,12 @@ export function agentState(m: Member, now: number) {
   };
 }
 
+/** " · runs as claude-code@rog": the device agent a named agent works through. A guest is not shown device agents they were not let into, so a missing one is left unsaid for them, not called removed. */
+function runsAs(agents: Member[], hostId: Id<'members'>, guest: boolean) {
+  const host = agents.find((h) => h.member._id === hostId);
+  return host ? ` · runs as ${host.member.name}` : guest ? '' : ' · runs as a removed agent';
+}
+
 /** Why nobody can be started from the header's Start a run, or null when someone can. */
 function whyNoRun(agents: Member[], availability: ReturnType<typeof useRunAvailability>, now: number): string | null {
   if (!availability) return 'Checking run access';
@@ -168,7 +174,7 @@ export function AgentsPage() {
                       <span className="block truncate text-xs text-muted-foreground">
                         {st.label}
                         {m.member.agent?.hostId
-                          ? ` · runs as ${agents.find((h) => h.member._id === m.member.agent!.hostId)?.member.name ?? 'a removed agent'}`
+                          ? runsAs(agents, m.member.agent.hostId, w.me.role === 'guest')
                           : m.status?.runner && ' · can be started'}
                       </span>
                       {st.summonable && access?.reason && (

@@ -18,6 +18,7 @@ import { PageHeader } from '@/shell/PageHeader';
 import { Avatar } from '@/shell/Avatar';
 import { InviteDialog } from '@/shell/InviteDialog';
 import { PermsEditor } from '@/shell/PermsEditor';
+import { ConfirmDialog } from '@/databases/Confirm';
 import { FEATURE_LABELS, LEVEL_LABELS, PRESETS, presetOf, type Perms } from '@/shell/access';
 import { isAdmin, useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
@@ -211,7 +212,6 @@ function AccessDialog({ row, onClose }: { row: Row; onClose: () => void }) {
   const w = useWorkspace();
   const setRole = useMutation(api.members.setRole);
   const setAccess = useMutation(api.members.setAccess);
-  const remove = useMutation(api.members.remove);
   const [role, setRoleState] = useState(row.member.role);
   const [room, setRoom] = useState<string>('workspace');
   const grantFor = (r: string) => row.grants.find((g) => (r === 'workspace' ? !g.projectId : g.projectId === r));
@@ -324,17 +324,44 @@ function AccessDialog({ row, onClose }: { row: Row; onClose: () => void }) {
         </div>
         <DialogFooter className="sm:justify-between">
           {row.member._id !== w.me._id ? (
-            <Button
-              variant="destructive"
-              onClick={() => void run(async () => { await remove({ memberId: row.member._id }); onClose(); }, `${row.member.name} removed`)}
-            >
-              Remove from workspace
-            </Button>
+            <RemoveMember row={row} onRemoved={onClose} />
           ) : <span />}
           <Button variant="ghost" onClick={onClose}>Close</Button>
         </DialogFooter>
       </DialogContent>
     </Dialog>
+  );
+}
+
+/** Removing someone cuts off their access at once, so it asks first, naming who and from what. */
+function RemoveMember({ row, onRemoved }: { row: Row; onRemoved: () => void }) {
+  const w = useWorkspace();
+  const remove = useMutation(api.members.remove);
+  const [asking, setAsking] = useState(false);
+  const { name, kind } = row.member;
+  return (
+    <>
+      <Button variant="destructive" aria-haspopup="dialog" onClick={() => setAsking(true)}>
+        Remove from workspace
+      </Button>
+      <ConfirmDialog
+        open={asking}
+        onOpenChange={setAsking}
+        title={`Remove ${name} from ${w.workspace.name}?`}
+        description={
+          kind === 'agent'
+            ? `${name} loses access to ${w.workspace.name}. What it wrote stays under its name.`
+            : `${name} loses access to ${w.workspace.name} and everything in it. What they wrote stays under their name. They can come back only with a new room code.`
+        }
+        confirmLabel="Remove"
+        destructive
+        onConfirm={async () => {
+          await remove({ memberId: row.member._id });
+          toast.success(`${name} removed`);
+          onRemoved();
+        }}
+      />
+    </>
   );
 }
 

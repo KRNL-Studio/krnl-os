@@ -2,7 +2,8 @@ import { v } from 'convex/values';
 import { mutation, query, type QueryCtx } from './_generated/server';
 import type { Doc } from './_generated/dataModel';
 import { runSettings } from './schema';
-import { assertCan, currentMembers, fail, foreignRun, heardAt, heldRuns, memberOf, requireMember, STALE_RUN_MS } from './lib/access';
+import { assertCan, currentMembers, fail, foreignRun, heardAt, heldRuns, keyAgents, memberOf, requireMember, STALE_RUN_MS } from './lib/access';
+import { directoryOf } from './lib/directory';
 import { takeVisible } from './lib/scan';
 import { accessOut, AGENT_RUNS_DEFAULT, AGENT_RUNS_MAX, agentRunsOn, deviceAccess, deviceFor } from './lib/runPolicy';
 
@@ -13,7 +14,9 @@ export const availability = query({
   handler: async (ctx, { workspaceId }) => {
     const me = await memberOf(ctx, workspaceId);
     if (!me) return [];
-    const agents = await currentMembers(ctx, workspaceId, 'agent').take(500);
+    // A guest is given only the agents let into their projects (lib/directory.ts), so the answer names no others.
+    const sees = await directoryOf(ctx, me);
+    const { rows: agents } = await takeVisible(currentMembers(ctx, workspaceId, 'agent'), 500, async (a) => !sees || (await sees(a)));
     const cache = new Map<string, Awaited<ReturnType<typeof deviceAccess>>>();
     const out = [];
     for (const agent of agents) {
@@ -72,6 +75,13 @@ export const devices = query({
   handler: async (ctx, { workspaceId }) => {
     const me = await memberOf(ctx, workspaceId);
     if (!me) return [];
+    // A guest is shown only the devices that run an agent let into their projects (lib/directory.ts).
+    const sees = await directoryOf(ctx, me);
+    const hostsSeen = async (key: Doc<'apiKeys'>) => {
+      if (!sees) return true;
+      for await (const agent of keyAgents(ctx, key._id, workspaceId)) if (await sees(agent)) return true;
+      return false;
+    };
     // Revoked keys, and keys whose owner has gone, are passed over without using up the 200.
     const owners = new Map<string, Doc<'members'>>();
     const { rows: keys } = await takeVisible(
@@ -80,6 +90,7 @@ export const devices = query({
       async (key) => {
         const owner = await ctx.db.get('members', key.createdBy);
         if (!owner || owner.removed || owner.kind !== 'human' || owner.workspaceId !== workspaceId) return false;
+        if (!(await hostsSeen(key))) return false;
         owners.set(key._id, owner);
         return true;
       },
