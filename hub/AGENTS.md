@@ -67,6 +67,7 @@ structure, types, lint, test, and only then words.
 | Enter never commits while an input method is composing (`composing(e)` from `src/lib/keys.ts`) | Found in the shortcut audit: twelve handlers sent or saved a half-typed word when Enter accepted it in an input method (Hindi, Japanese, Chinese) | `atlas/enter-while-composing` (`eslint/atlas.js`), tested in `tests/lint-rules.test.ts` |
 | Shortcuts go through `src/lib/keys.ts`: ⌘ on a Mac, never while typing or inside an open dialog, never twice | Found in the shortcut audit: ⌘B collapsed the sidebar instead of bolding, Enter on a button opened an issue, Escape threw away a description; the sidebar still collapsed behind New issue | Private modifier primitive, shared `modifierShortcut` and `shellShortcut` gates, `tests/keys.test.ts`, and `atlas-verify.mjs dogfood` on desktop and phone |
 | Generated API and module list match `convex/` | New functions were left out of the generated types (c2f005b) | A test fails on drift; `npm run codegen` fixes it |
+| The repository is private: nothing a visitor reads says open source, MIT, fork or self-hosting, or links the repo | The landing page promised an open source release that was never made (KOB-27) | `tests/public-copy.test.ts` |
 | Plain British English, no em dashes, in copy and comments | House style | Review only |
 
 The 46 places that filtered after a limit when the rule arrived have been fixed, and

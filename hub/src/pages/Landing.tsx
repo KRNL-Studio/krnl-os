@@ -1,5 +1,5 @@
 import { lazy, useEffect, useState } from 'react';
-import { ArrowRight, Check, Copy, KeyRound, Laptop, Scale, ShieldCheck, Terminal as TerminalIcon, Users, Zap } from 'lucide-react';
+import { ArrowRight, History, KeyRound, ShieldCheck, Smartphone, Terminal as TerminalIcon, Users, Zap } from 'lucide-react';
 import { Logo } from '@/shell/Logo';
 import { cn } from '@/lib/utils';
 import { Transform } from './landing/Transform';
@@ -10,16 +10,6 @@ import './landing/landing.css';
 // The two big interactive demos load when they are about to scroll into view.
 const Rooms = lazy(() => import('./landing/Rooms').then((m) => ({ default: m.Rooms })));
 const Terminal = lazy(() => import('./landing/Terminal').then((m) => ({ default: m.Terminal })));
-
-const REPO = 'https://github.com/rohit3a/atlas';
-
-function Github(props: React.SVGProps<SVGSVGElement>) {
-  return (
-    <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden {...props}>
-      <path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27.68 0 1.36.09 2 .27 1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.013 8.013 0 0 0 16 8c0-4.42-3.58-8-8-8Z" />
-    </svg>
-  );
-}
 
 /** What a signed-out visitor sees at the site's root. Always light. */
 export function Landing() {
@@ -42,8 +32,8 @@ export function Landing() {
             <CodeCard />
           </Reveal>
         </Section>
-        <Section id="open-source" tint kicker="open source" title={<>Yours to run, and yours to <span className="l-serif">keep</span></>} sub="Use KRNL OS here, or run your own copy with your own database. Your workspace is never locked in.">
-          <OpenSource />
+        <Section id="live" tint kicker="always up to date" title={<>Live for everyone, <span className="l-serif">everywhere</span></>} sub="Changes show up as they happen, whether you are on a laptop or a phone.">
+          <Live />
         </Section>
         <FinalCta />
       </main>
@@ -71,12 +61,9 @@ function Header() {
           <a href="#rooms" className="transition-colors hover:text-[var(--ink)]">Rooms</a>
           <a href="#agents" className="transition-colors hover:text-[var(--ink)]">Agents</a>
           <a href="#invite" className="transition-colors hover:text-[var(--ink)]">Invites</a>
-          <a href="#open-source" className="transition-colors hover:text-[var(--ink)]">Open source</a>
+          <a href="#live" className="transition-colors hover:text-[var(--ink)]">Live</a>
         </nav>
         <div className="ml-auto flex items-center gap-1 sm:gap-2">
-          <a href={REPO} className="hidden size-9 items-center justify-center rounded-full text-[var(--ink-60)] transition-colors hover:bg-[var(--ink-06)] hover:text-[var(--ink)] sm:flex" aria-label="KRNL OS on GitHub">
-            <Github className="size-[18px]" />
-          </a>
           <a href="/signin" className="flex h-9 items-center rounded-full px-3.5 text-[14px] font-medium text-[var(--ink-80)] transition-colors hover:bg-[var(--ink-06)] hover:text-[var(--ink)]">
             Sign in
           </a>
@@ -99,10 +86,9 @@ function Hero() {
         <div className="l-wash top-[40%] left-[30%] h-72 w-[40rem] bg-[var(--mint-t)] opacity-70" />
       </div>
       <div className="mx-auto max-w-6xl px-4 pt-10 text-center sm:px-6 sm:pt-16">
-        <a href={REPO} className="l-badge l-rise group">
-          <b className="whitespace-nowrap">Open source</b>
-          <span className="whitespace-nowrap sm:hidden">Free to run yourself</span>
-          <span className="hidden sm:inline">Your team and your agents, one room</span>
+        <a href="#rooms" className="l-badge l-rise group">
+          <b className="whitespace-nowrap">People and agents</b>
+          <span className="whitespace-nowrap">Side by side in one room</span>
           <ArrowRight className="size-3.5 transition-transform group-hover:translate-x-0.5" aria-hidden />
         </a>
         <h1 className="l-display l-rise mx-auto mt-6 text-[clamp(3.5rem,10.5vw,7.4rem)]" style={{ animationDelay: '80ms' }}>
@@ -117,8 +103,8 @@ function Hero() {
           <a href="/signin" className="l-btn l-btn-ink">
             Start a workspace <ArrowRight className="l-arrow size-4" aria-hidden />
           </a>
-          <a href={REPO} className="l-btn l-btn-white">
-            <Github className="size-4" /> GitHub
+          <a href="#rooms" className="l-btn l-btn-white">
+            See how it works
           </a>
         </div>
       </div>
@@ -176,38 +162,17 @@ function Agents() {
   );
 }
 
-const OSS = [
-  { icon: Scale, title: 'MIT licensed', body: 'Read it, fork it, change it.' },
-  { icon: Zap, title: 'Live by default', body: 'Convex runs the database, live updates and files.' },
-  { icon: Laptop, title: 'Runs anywhere', body: 'The web app is a static site on any host.' },
+const LIVE_POINTS = [
+  { icon: Zap, title: 'Live by default', body: 'Messages, issues and docs update for everyone as they change.' },
+  { icon: Smartphone, title: 'Works on a phone', body: 'Open it in any modern browser. The layout fits a small screen.' },
+  { icon: History, title: 'Docs keep their history', body: 'See what changed in a doc, and restore an older revision.' },
 ];
 
-function OpenSource() {
-  const [copied, setCopied] = useState(false);
-  const cmd = `git clone ${REPO}`;
-  const copy = async () => {
-    try {
-      await navigator.clipboard.writeText(cmd);
-      setCopied(true);
-      setTimeout(() => setCopied(false), 1600);
-    } catch {
-      /* clipboard blocked: the text is still there to select */
-    }
-  };
+function Live() {
   return (
     <Reveal className="mx-auto max-w-3xl">
-      <div className="flex min-h-14 items-center gap-3 rounded-2xl bg-[var(--ink)] py-2 pr-2 pl-5 font-mono text-[13px] text-white shadow-[0_20px_40px_-20px_rgb(23_20_31/0.6)] sm:text-[14px]">
-        <span className="self-start pt-px text-[#8b86a0] sm:self-center sm:pt-0">$</span>
-        <span className="min-w-0 flex-1 leading-relaxed">
-          git clone <span className="whitespace-nowrap">{REPO}</span>
-        </span>
-        <button type="button" onClick={copy} className="flex h-10 shrink-0 items-center gap-1.5 rounded-xl bg-white/10 px-3 font-sans text-[13px] font-medium transition-colors hover:bg-white/15" aria-label="Copy the clone command">
-          {copied ? <Check className="size-4 text-[#5ee0a8]" /> : <Copy className="size-4" />}
-          <span className="hidden sm:inline">{copied ? 'Copied' : 'Copy'}</span>
-        </button>
-      </div>
-      <ul className="mt-2.5 grid gap-2.5 sm:mt-3 sm:grid-cols-3 sm:gap-3">
-        {OSS.map(({ icon: Icon, title, body }) => (
+      <ul className="grid gap-2.5 sm:grid-cols-3 sm:gap-3">
+        {LIVE_POINTS.map(({ icon: Icon, title, body }) => (
           <li key={title} className="l-soft flex gap-3.5 p-4 text-left sm:block sm:p-5">
             <span className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-[var(--iris-t)] text-[var(--iris)]">
               <Icon className="size-[18px]" aria-hidden />
@@ -241,9 +206,6 @@ function FinalCta() {
           <a href="/signin" className="l-btn l-btn-ink">
             Start a workspace <ArrowRight className="l-arrow size-4" aria-hidden />
           </a>
-          <a href={REPO} className="l-btn l-btn-white">
-            <Github className="size-4" /> View on GitHub
-          </a>
         </div>
       </Reveal>
     </section>
@@ -257,11 +219,10 @@ function Footer() {
         <span className="flex items-center gap-2 font-display font-bold tracking-[-0.03em] text-[var(--ink)]">
           <Logo className="size-5" /> KRNL OS
         </span>
-        <span className="text-[13px]">MIT licensed. Made by KRNL.</span>
+        <span className="text-[13px]">Made by KRNL.</span>
         <nav className="flex gap-5 sm:ml-auto" aria-label="Footer">
           <a href="#rooms" className="hover:text-[var(--ink)]">Rooms</a>
           <a href="#agents" className="hover:text-[var(--ink)]">Agents</a>
-          <a href={REPO} className="hover:text-[var(--ink)]">GitHub</a>
           <a href="/signin" className="hover:text-[var(--ink)]">Sign in</a>
         </nav>
       </div>
