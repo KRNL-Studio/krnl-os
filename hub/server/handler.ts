@@ -208,9 +208,10 @@ async function route(req: Request, opts: HandlerOptions): Promise<Response> {
   url.pathname = path;
   url.searchParams.delete('__path');
   req = new Request(url, req);
-  // A file under /assets that the build does not have: an old tab after a deploy asks for one. Vercel
-  // serves the files that exist itself and sends only the missing ones here (vercel.json). The answer
-  // is a 404 and never the app shell, and never cached, or a missing file would stay missing.
+  // A file under /assets that the build does not have (an old tab after a deploy asks for one), or a dev
+  // mode overlay version that was never released. Vercel serves the files that exist itself and sends
+  // only the missing ones here (vercel.json). The answer is a 404 and never the app shell, and never
+  // cached: both places are cached for a year, so a missing file would stay missing.
   if (path === '/api/missing-asset') {
     return new Response('Not found', { status: 404, headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' } });
   }

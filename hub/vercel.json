@@ -23,6 +23,7 @@
     { "source": "/.well-known/devmode-jwks.json", "destination": "/api/handler?__path=.well-known/devmode-jwks.json" },
     { "source": "/api/:path*", "destination": "/api/handler?__path=:path*" },
     { "source": "/assets/:path*", "destination": "/api/handler?__path=missing-asset" },
+    { "source": "/devmode/v/:path*", "destination": "/api/handler?__path=missing-asset" },
     { "source": "/((?!api/).*)", "destination": "/index.html" }
   ],
   "crons": [{ "path": "/api/jobs", "schedule": "*/5 * * * *" }],

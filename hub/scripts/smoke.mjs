@@ -67,6 +67,9 @@ async function checkDevmodeOverlays() {
       check(res.headers.get('access-control-allow-origin') === '*', `/devmode/v/${version}/overlay.js can be added with crossorigin="anonymous"`);
     }
   }
+  // A version that was never released is a 404 nobody caches, not the app shell cached for a year.
+  const missing = await fetch(`${site}/devmode/v/0.0.0/overlay.js`, { cache: 'no-store' });
+  check(missing.status === 404 && !/immutable/.test(missing.headers.get('cache-control') ?? ''), '/devmode/v/0.0.0/overlay.js (never released) is a 404 that is not cached');
 }
 
 /** The security headers a deployed site sends (vercel.json, from shared/securityHeaders.ts). */
