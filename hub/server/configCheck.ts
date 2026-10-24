@@ -6,7 +6,7 @@
 // Every problem is one plain sentence that names the variable and what to do. A value is never
 // printed: several of these are secrets.
 import { DevmodeKeysError, devmodeKeys } from '../convex/lib/devmodePass';
-import { approvedOrigins } from '../convex/lib/whatChanged';
+import { approvedOrigins, isHttpsOrigin } from '../convex/lib/whatChanged';
 
 type Env = Record<string, string | undefined>;
 
@@ -57,8 +57,50 @@ export async function checkConfig(env: Env, opts: ConfigCheckOptions = {}): Prom
 
   if (production) problems.push(...(await devmodeProblems(env.ATLAS_DEVMODE_KEYS)));
   problems.push(...(await originProblems(env.WHAT_CHANGED_ORIGINS, opts)));
+  problems.push(...handOffProblems(env));
   return problems;
 }
+
+/** Signing people in to what changed? (server/sso.ts) needs its origin and its secret together. Neither is
+ *  fine: there is then no hand-off. One alone, or a value the server would refuse to use, would leave it
+ *  switched off with nothing saying why, so it fails here. Not to be confused with WHAT_CHANGED_ORIGINS above,
+ *  which lists the origins a project may link to. */
+function handOffProblems(env: Env): string[] {
+  const origin = env.WHAT_CHANGED_ORIGIN?.trim();
+  const listed = env.WHAT_CHANGED_SECRET?.trim();
+  if (!origin && !listed) return [];
+  if (!origin)
+    return [
+      'WHAT_CHANGED_SECRET is set but WHAT_CHANGED_ORIGIN is not. Set both, or neither, or people cannot sign in to what changed? through KRNL OS.',
+    ];
+  if (!listed)
+    return [
+      'WHAT_CHANGED_ORIGIN is set but WHAT_CHANGED_SECRET is not. Set both, or neither, or people cannot sign in to what changed? through KRNL OS.',
+    ];
+  const problems: string[] = [];
+  if (!isHttpsOrigin(origin))
+    problems.push(
+      'WHAT_CHANGED_ORIGIN is not an https origin such as https://changes.krnl.studio (no path, and no slash on the end).',
+    );
+  else if (!approvedOrigins(env.WHAT_CHANGED_ORIGINS).includes(origin))
+    problems.push(
+      'WHAT_CHANGED_ORIGIN is not one of the approved what changed? origins. Add it to WHAT_CHANGED_ORIGINS too.',
+    );
+  const secrets = listed
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  if (!secrets.length) problems.push('WHAT_CHANGED_SECRET has no secret in it. Make one with: openssl rand -hex 32');
+  secrets.forEach((secret, i) => {
+    if (Buffer.byteLength(secret) < 32)
+      problems.push(
+        `WHAT_CHANGED_SECRET${secrets.length > 1 ? ` (the ${ordinal(i + 1)} one)` : ''} is shorter than 32 bytes, so anyone could guess it and sign in as anybody. Make one with: openssl rand -hex 32`,
+      );
+  });
+  return problems;
+}
+
+const ordinal = (n: number) => ['first', 'second', 'third'][n - 1] ?? `number ${n}`;
 
 /** Dev mode signs passes with these keys. Without one, /.well-known/devmode-jwks.json is empty and every
  *  app's dev mode refuses its passes. */
@@ -109,15 +151,6 @@ async function answered(origin: string, opts: ConfigCheckOptions): Promise<strin
     return error instanceof Error && error.name === 'TimeoutError'
       ? `did not answer within ${ms / 1000} seconds`
       : 'could not be reached';
-  }
-}
-
-function isHttpsOrigin(value: string) {
-  try {
-    const url = new URL(value);
-    return url.protocol === 'https:' && url.origin === value;
-  } catch {
-    return false;
   }
 }
 

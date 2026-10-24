@@ -68,8 +68,10 @@ test('every page of the app gets the full set, and the pages with their own poli
     expect(headers['strict-transport-security'], pathname).toBe('max-age=31536000; includeSubDomains');
     expect(headers['strict-transport-security'], pathname).not.toContain('preload');
   }
-  // These functions send a Content-Security-Policy of their own, and two would both be enforced.
-  for (const pathname of ['/api/devmode/frame', '/api/forms/abc123']) expect(securityHeadersFor(pathname), pathname).toEqual({});
+  // These functions send headers of their own, and two Content-Security-Policy headers would both be enforced.
+  for (const pathname of ['/api/devmode/frame', '/api/forms/abc123', '/api/auth/sso/authorize', '/api/auth/sso/token']) expect(securityHeadersFor(pathname), pathname).toEqual({});
+  // The rest of /api/auth keeps the site's headers.
+  expect(securityHeadersFor('/api/auth/token')['referrer-policy']).toBe('strict-origin-when-cross-origin');
   // Pages that need it are told by name which origin may read them; scripts other sites load are not.
   for (const pathname of documents) expect(securityHeadersFor(pathname)['access-control-allow-origin'], pathname).toBe(APP_ORIGIN);
   for (const pathname of files) expect(securityHeadersFor(pathname)['access-control-allow-origin'], pathname).toBeUndefined();
@@ -84,6 +86,8 @@ test('a rule source is a plain regular expression that matches whole paths only'
   expect(ruleApplies(rule, '/api/devmode/call')).toBe(true);
   expect(ruleApplies(rule, '/api/forms/x')).toBe(false);
   expect(ruleApplies(rule, '/api/formsx')).toBe(true);
+  expect(ruleApplies(rule, '/api/auth/sso/resume')).toBe(false);
+  expect(ruleApplies(rule, '/api/auth/ssox')).toBe(true);
 });
 
 test('the function-set pages carry the baseline the site-wide rule would have given them', () => {

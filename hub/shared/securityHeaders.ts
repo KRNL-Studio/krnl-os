@@ -5,15 +5,17 @@
    skill's dev server (server/vite.ts) sends the same headers from this module, so a page checked there
    meets the policy it meets in production.
 
-   Two paths are left out of the site-wide rule because their functions send their own, narrower policy:
-   the dev mode frame (only the site's own addresses may frame it) and the public form pages. They add
-   `BASELINE_HEADERS` themselves. Two copies of a Content-Security-Policy would both be enforced. */
+   Three paths are left out of the site-wide rule because their functions send their own, narrower policy:
+   the dev mode frame (only the site's own addresses may frame it), the public form pages, and the sign-in
+   hand-off to what changed? (its responses say Referrer-Policy: no-referrer, where the site says
+   strict-origin-when-cross-origin, and a browser given both takes the last). They add `BASELINE_HEADERS`
+   themselves. Two copies of a Content-Security-Policy would both be enforced. */
 
 /** KRNL OS's own address, for the one header that has to name an origin. */
 export const APP_ORIGIN = 'https://os.krnl.studio';
 
-/** Paths whose function sends its own Content-Security-Policy (convex/http.ts, convex/databaseFormHttp.ts). */
-const OWN_POLICY = 'api/devmode/frame|api/forms/';
+/** Paths whose function sends its own headers (convex/http.ts, convex/databaseFormHttp.ts, server/sso.ts). */
+const OWN_POLICY = 'api/devmode/frame|api/forms/|api/auth/sso/';
 
 /** What the dev server adds on top of production's policy. Never used in production. */
 export type DevAdditions = {

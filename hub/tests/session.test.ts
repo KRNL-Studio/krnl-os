@@ -222,6 +222,23 @@ test('the return address stays on this site', () => {
     expect(safeReturn(bad)).toBe('/');
 });
 
+test('Google and GitHub can come back to the address that finishes a hand-off to another app, and to no other under /api/', async () => {
+  const resume = '/api/auth/sso/resume';
+  const started = await get(`/api/auth/start?provider=google&return=${encodeURIComponent(resume)}`);
+  const stateCookie = cookies(started)[0].split(';')[0];
+  const state = new URL(started.headers.get('location')!).searchParams.get('state')!;
+  const back = await get(`/api/auth/callback?code=c1&state=${state}`, { cookie: stateCookie });
+  expect(back.headers.get('location')).toBe(resume);
+  // A sign-in that fails still remembers where it was going.
+  const failed = await get('/api/auth/callback?error=access_denied', { cookie: stateCookie });
+  expect(failed.headers.get('location')).toBe(`/signin?error=${encodeURIComponent('Sign-in was cancelled. Try again.')}&return=${encodeURIComponent(resume)}`);
+
+  const other = await get(`/api/auth/start?provider=github&return=${encodeURIComponent('/api/auth/signout')}`);
+  const otherCookie = cookies(other)[0].split(';')[0];
+  const otherState = new URL(other.headers.get('location')!).searchParams.get('state')!;
+  expect((await get(`/api/auth/callback?code=c1&state=${otherState}`, { cookie: otherCookie })).headers.get('location')).toBe('/');
+});
+
 test('without an API key sign-in says it is not set up, and other paths are left alone', async () => {
   vi.stubEnv('WORKOS_API_KEY', '');
   expect((await post('email', { email: 'asha@example.com' })).status).toBe(503);

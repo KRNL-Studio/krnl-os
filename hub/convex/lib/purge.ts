@@ -270,6 +270,10 @@ export const cascade: Record<TableNames, Entry> = {
     parents: [],
     unowned: 'apps registered to connect over MCP; a registration names no workspace and no person',
   },
+  ssoCodes: {
+    parents: [],
+    unowned: 'one-time sign-in codes for what changed?, gone 60 seconds after they are made; they name no workspace',
+  },
 };
 
 /**

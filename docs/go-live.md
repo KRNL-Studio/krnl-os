@@ -85,6 +85,21 @@ The what changed? service at `https://changes.krnl.studio` is approved by the co
 variable. `WHAT_CHANGED_ORIGINS` (comma separated, https origins) only adds more addresses, for a
 staging copy say.
 
+### Signing people in to what changed? (KOB-8)
+
+Two more variables turn on `/api/auth/sso/*`, where KRNL OS signs people in to what changed?. They go
+together: with either unset every one of those routes answers 404, and the deploy check
+(`server/configCheck.ts`) fails when only one is set.
+
+| Variable | Value |
+|---|---|
+| `WHAT_CHANGED_ORIGIN` | `https://changes.krnl.studio`. One https origin with no path and no slash on the end, and one that `WHAT_CHANGED_ORIGINS` (or the built-in address) approves. Its callback, `<origin>/api/auth/krnl/callback`, is the only address a code is ever sent to. |
+| `WHAT_CHANGED_SECRET` | 32 random bytes or more, made with `openssl rand -hex 32`, in Vault OS project Atlas. The same value is `KRNL_OS_SECRET` on what changed?. It signs the ID tokens (HS256) and authenticates what changed?'s server calls, so anyone who holds it can sign in as anyone: a shorter one is refused. Hex has only letters and digits, so HTTP Basic carries it as it is; KRNL OS compares the password as written and does not URL-decode it. |
+
+To rotate it, list both as `new,old` on each side (KRNL OS signs with the first and accepts either),
+deploy both apps, then drop the old one. A new table, `ssoCodes`, has an index, so `npm run db:migrate`
+must run before the deploy that carries it (`npm run deploy` does).
+
 ### Limits on open sign-up (all optional)
 
 Anyone can sign up, so each of these caps what that costs. Set them in Production (and Preview)
