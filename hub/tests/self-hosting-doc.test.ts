@@ -6,15 +6,33 @@ import { expect, test } from 'vitest';
 
 const read = (path: string) => readFileSync(new URL(path, import.meta.url), 'utf8');
 const doc = read('../../docs/self-hosting.md');
-const check = read('../server/configCheck.ts');
+
+/** Every name in the source that looks like an environment variable, however it is read (env.X, env['X'],
+ *  a list of names, destructuring), less the constants the file declares itself. */
+function variables(source: string) {
+  const declared = new Set([...source.matchAll(/\bconst ([A-Z][A-Z0-9_]+)\b/g)].map((m) => m[1]));
+  return [...new Set(source.match(/\b[A-Z][A-Z0-9]*_[A-Z0-9_]+\b/g))].filter((name) => !declared.has(name));
+}
 
 test('the self-hosting doc names every variable the config check knows', () => {
-  const known = new Set(
-    [...check.matchAll(/\benv\.([A-Z][A-Z0-9_]+)|'([A-Z][A-Z0-9_]{3,})'/g)].map((m) => m[1] ?? m[2]),
-  );
-  expect(known.size).toBeGreaterThan(10);
-  const missing = [...known].filter((name) => !doc.includes(`\`${name}\``));
+  const known = variables(read('../server/configCheck.ts'));
+  expect(known.length).toBeGreaterThan(10);
+  const missing = known.filter((name) => !doc.includes(`\`${name}\``));
   expect(missing, 'Add these to docs/self-hosting.md').toEqual([]);
+});
+
+test('a variable is found however the check reads it', () => {
+  for (const source of [
+    'env.NEW_VARIABLE',
+    'env?.NEW_VARIABLE',
+    'env["NEW_VARIABLE"]',
+    "env['NEW_VARIABLE']",
+    'const { NEW_VARIABLE } = env',
+    "const REQUIRED = [['NEW_VARIABLE', 'it']]",
+    'const REQUIRED = [["NEW_VARIABLE", "it"]]',
+  ])
+    expect(variables(source), source).toContain('NEW_VARIABLE');
+  expect(variables('const ORIGIN_CHECK_MS = 5000; f(ORIGIN_CHECK_MS)')).toEqual([]);
 });
 
 test('SECURITY.md says where to report a problem', () => {

@@ -11,7 +11,7 @@ problem.
 
 1. We reply to say we have your report, and tell you who is looking at it.
 2. We check it and tell you what we found: whether we can reproduce it, and how serious it is.
-3. We fix it, and tell you when the fix is live.
+3. If it is a real problem, we fix it and tell you when the fix is live.
 4. If you would like credit, we name you when we write about the fix.
 
 ## What counts
