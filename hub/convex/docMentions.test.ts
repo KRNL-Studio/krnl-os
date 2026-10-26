@@ -134,6 +134,34 @@ test('Markdown keeps mentions both ways: an agent names someone, reads it back, 
   expect((await w.owner.action(internal.docsNode.readDocument, { docId: w.docId })).markdown).toBe(renamed.markdown);
 });
 
+test('an agent imports a page that names someone, and export and doc_read give the mention back', async () => {
+  const w = await world();
+  const { key } = await w.owner.mutation(api.keys.create, { workspaceId: w.ws, label: 'Importer' });
+  const call = async (action: string, args: Record<string, unknown>) => {
+    const response = await w.t.fetch('/api/agent', {
+      method: 'POST',
+      headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
+      body: JSON.stringify({ agent: 'scribe@rog', action, args }),
+    });
+    const body = (await response.json()) as { result?: any; error?: { message: string } };
+    expect(body.error).toBeUndefined();
+    return body.result;
+  };
+  const line = `Venue walk-through with [@Priya](mention:${w.priya.id}).`;
+  const imported = await call('knowledge_import', { sourceId: 'wiki:venue', sourceHash: 'v1', title: 'Venue', project: 'Vale', markdown: `${line}\n` });
+  const told = (await w.priya.who.query(api.inbox.list, { workspaceId: w.ws })).filter((i) => i.n.kind === 'mention' && i.n.docId === imported.id);
+  expect(told).toHaveLength(1);
+  expect(told[0].n.preview).toBe('Venue walk-through with @Priya.');
+
+  expect((await call('doc_read', { id: imported.id })).markdown.trim()).toBe(line);
+  const exported = (await call('knowledge_export', { project: 'Vale' })).documents.find((d: { id: string }) => d.id === imported.id);
+  expect(exported.markdown.trim()).toBe(line);
+
+  // Importing the same source again keeps the mention and tells nobody twice.
+  await call('knowledge_import', { sourceId: 'wiki:venue', sourceHash: 'v2', title: 'Venue', project: 'Vale', markdown: `${line} Bring the floor plan.\n`, expectedRevision: imported.revision });
+  expect((await w.priya.who.query(api.inbox.list, { workspaceId: w.ws })).filter((i) => i.n.kind === 'mention' && i.n.docId === imported.id)).toHaveLength(1);
+});
+
 test('a mention must name a member id and nothing else', async () => {
   const w = await world();
   const before = (await w.owner.query(api.docs.get, { docId: w.docId }))!.doc;
