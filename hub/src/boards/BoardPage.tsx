@@ -21,6 +21,8 @@ import { errorText } from '@/lib/errors';
 import { cn } from '@/lib/utils';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { outboxFor, toQueued, type QueuedOp } from '@/boards/outbox';
+import { canvasFonts } from '@/boards/canvasLook';
+import { useTheme } from '@/lib/theme';
 import { composing } from '@/lib/keys';
 
 type Msg = {
@@ -85,6 +87,7 @@ function BoardPage() {
   const addMedia = useMutation(api.boards.addMedia);
   const linkPreview = useAction(api.linkPreview.fetchPreview);
   const navigate = useNavigate();
+  const dark = useTheme().resolvedTheme === 'dark';
 
   const frame = useRef<HTMLIFrameElement>(null);
   const [after, setAfter] = useState<number | null>(null);
@@ -167,6 +170,10 @@ function BoardPage() {
   useEffect(() => {
     if (ready && load) push('readonly', !load.canEdit || mobile);
   }, [ready, load?.canEdit, mobile]); // eslint-disable-line react-hooks/exhaustive-deps
+  // The board follows the app's light or dark mode, also when it changes while open.
+  useEffect(() => {
+    if (ready) push('dark', dark);
+  }, [ready, dark, push]);
 
   // Waiting-to-save count, said only once it is stuck, and retry when the connection returns.
   useEffect(() => {
@@ -298,6 +305,8 @@ function BoardPage() {
               canEdit: !!load?.canEdit && !mobile,
               media: currentMedia ?? {},
               boards: boardsForLinks,
+              dark,
+              fonts: canvasFonts,
             });
           case 'board.read':
             return reply({ board: load?.board, history: '', name: load?.name, path: id, snapshotAt: load?.snapshotAt ?? 0 });
@@ -377,6 +386,7 @@ function BoardPage() {
     navigate,
     base,
     mobile,
+    dark,
   ]);
 
   /* Leaving: the canvas is still mounted while this cleanup runs, so take what it has
@@ -493,7 +503,7 @@ function BoardPage() {
           ref={frame}
           title={`Board: ${load.name}`}
           src="/canvas/index.html"
-          className="min-h-0 w-full flex-1 border-0"
+          className="min-h-0 w-full flex-1 border-0 bg-background"
           onLoad={() => {
             frameWindow.current = frame.current?.contentWindow ?? null;
             frame.current?.focus();

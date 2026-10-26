@@ -15,27 +15,18 @@ const DEFAULT_W = 380;          // every new card starts the same width
 const MIN_W = 180, MIN_H = 60;
 const GAP = 26;                 // breathing room reflow preserves between cards
 
+/* Six note colours, named as they were stored. `ink` is from before there were six and shows grey. */
 const FILLS = {
-  white:  '--fill-white',  paper: '--fill-paper', butter: '--fill-butter',
-  sky:    '--fill-sky',    sage:  '--fill-sage',  blush:  '--fill-blush',
-  ink:    '--fill-ink',
+  white: '--note-white', butter: '--note-yellow', sage: '--note-green',
+  sky: '--note-blue', blush: '--note-pink', paper: '--note-grey', ink: '--note-grey',
 };
-const DARK_FILLS = new Set(['ink']);
+const NOTE_COLOURS = [['white', 'White'], ['butter', 'Yellow'], ['sage', 'Green'], ['sky', 'Blue'], ['blush', 'Pink'], ['paper', 'Grey']];
 
-/* Four fonts, one per job.
- *
- * ui-serif comes first so the real system serif is used even though macOS
- * registers it as the private family ".New York", which CSS cannot name.
- * Bradley Hand over Noteworthy: real letterforms rather than a marker face. */
-const FONTS = {
-  serif: { label: 'Serif',       stack: "ui-serif, 'New York', Georgia, serif" },
-  sans:  { label: 'Sans',        stack: "-apple-system, BlinkMacSystemFont, 'SF Pro Text', system-ui, sans-serif" },
-  hand:  { label: 'Handwritten', stack: "'Bradley Hand', Noteworthy, cursive" },
-  marker:{ label: 'Marker',      stack: "Noteworthy, 'Chalkboard SE', cursive" },
-  mono:  { label: 'Mono',        stack: "ui-monospace, 'SF Mono', Menlo, monospace" },
-};
-
-const FONT_KEYS = Object.keys(FONTS);
+/* Text comes in three sizes, and that is the only choice about type. What a board
+   carries from before (a theme, a font, a weight, a number for a size, a tone, an
+   alignment) stays in it as it was and no longer changes how anything looks. */
+const TEXT_SIZES = [['s', 'S', 'Small'], ['m', 'M', 'Medium'], ['l', 'L', 'Large']];
+const textSize = k => (k.textSize === 's' || k.textSize === 'l' ? k.textSize : 'm');
 
 const KINDS = [
   ['title',     'Title'],
@@ -54,68 +45,8 @@ const KINDS = [
   ['divider',   'Divider'],
 ];
 
-/** The roles a theme sets type for. Every text-bearing component has one. */
-const ROLES = [
-  ['title',     'Title'],
-  ['headline',  'Headline'],
-  ['text',      'Body text'],
-  ['bullets',   'Bullet list'],
-  ['checklist', 'Checklist'],
-  ['toggle',    'Toggle heading'],
-  ['quote',     'Quote'],
-  ['code',      'Code'],
-];
-
 const TEXT_KINDS = new Set(['title', 'headline', 'text', 'bullets', 'checklist', 'quote', 'code', 'accordion', 'toggle']);
 const isTextKind = k => TEXT_KINDS.has(k);
-
-/** component override → board role override → theme role default. */
-function typeOf(k) {
-  const role = Themes.role(k.kind);
-  const board = (Atlas.board?.type || {})[k.kind] || {};
-  const pick = key => k[key] ?? board[key] ?? role[key];
-  // Checked here, once: these values reach style attributes and class names.
-  const family = pick('family');
-  return {
-    family: FONT_KEYS.includes(family) ? family : 'serif',
-    size:   Safe.number(pick('size'), 4, 300, 15),
-    weight: Safe.number(pick('weight'), 100, 900, 400),
-    tone:   Safe.token(pick('tone'), 'ink'),
-    align:  Safe.align(k.align ?? board.align),
-  };
-}
-
-/** What this board sets for a role, falling back to the theme. */
-function roleOf(kind) {
-  return { ...Themes.role(kind), ...((Atlas.board?.type || {})[kind] || {}) };
-}
-
-/* Boards written before typography moved into the theme baked these values into
-   every component. They were defaults, not decisions, so strip them and let the
-   theme speak. Anything the user actually chose is a different number and stays. */
-const LEGACY_DEFAULTS = {
-  headline:  { size: 22, weight: 650, family: 'sans',  tone: 'ink'  },
-  text:      { size: 15, weight: 400, family: 'sans',  tone: 'ink'  },
-  bullets:   { size: 15, weight: 400, family: 'sans',  tone: 'ink'  },
-  quote:     { size: 17, weight: 400, family: 'serif', tone: 'soft' },
-  code:      { size: 13, weight: 400, family: 'mono',  tone: 'ink'  },
-  accordion: { size: 15, weight: 560, family: 'sans',  tone: 'ink'  },
-};
-
-function shedLegacyDefaults(board) {
-  const walk = list => {
-    for (const k of list || []) {
-      const d = LEGACY_DEFAULTS[k.kind];
-      if (d) for (const prop of ['size', 'weight', 'family', 'tone']) {
-        if (k[prop] === d[prop]) delete k[prop];
-      }
-      if (k.align === 'left') delete k.align;
-      if (k.children) walk(k.children);
-    }
-  };
-  const cards = c => { walk(c.components); (c.children || []).forEach(cards); };
-  (board.cards || []).forEach(cards);
-}
 
 // ---------------------------------------------------------------- model
 
@@ -134,8 +65,7 @@ function newCard(o = {}) {
 }
 
 function newComponent(kind) {
-  // No typography baked in. Unset properties resolve through the theme, which is
-  // what makes "headings are handwritten" a decision you make once.
+  // No styling baked in: a new part is medium-sized text.
   const base = { id: nid('k'), kind };
   switch (kind) {
     case 'title':     return { ...base, text: 'Title' };
@@ -189,7 +119,7 @@ function allCmps(card, list = card.components, depth = 0, out = []) {
  * board should be the same gesture as opening a notebook: you are writing. */
 function starterBoard() {
   return {
-    id: nid('b'), name: 'Untitled board', theme: 'brutalist',
+    id: nid('b'), name: 'Untitled board',
     links: [], arrows: [],
     cards: [newCard({ x: 0, y: 0, components: [{ ...newComponent('text'), text: '' }] })],
   };
@@ -534,7 +464,7 @@ const Atlas = {
 const onBoard = () => UI.route.name === 'board' && !!Atlas.board;
 const BOARD_ONLY = new Set(['undo', 'redo', 'delete', 'deleteCard', 'duplicate', 'newCard', 'selectAll',
   'present', 'tidy', 'arrange', 'fit', 'zoomIn', 'zoomOut', 'zoom100', 'toggleSide',
-  'toggleFlow', 'togglePush', 'toggleWrap', 'resetType', 'clearOverrides', 'newWidget', 'reveal']);
+  'toggleFlow', 'togglePush', 'toggleWrap', 'newWidget', 'reveal']);
 const QUIET = new Set(['undo', 'redo', 'delete', 'deleteCard']);
 
 const LABELS = {
@@ -694,10 +624,11 @@ const OPS = {
     if (A.sel.arrowId === op.arrowId) A.sel.arrowId = null;
     return { type: 'createArrow', index: i, arrow: gone };
   },
+  /* Boards had themes once. Old history still replays this, so it is kept as a record
+     on the board; nothing reads it any more. */
   setTheme(A, op) {
     const before = A.board.theme;
     A.board.theme = op.theme;
-    Themes.apply(op.theme);
     return { type: 'setTheme', theme: before };
   },
   setBoard(A, op) {
@@ -765,7 +696,7 @@ async function openBoard(path) {
     r = await Store.readBoard(path);
   } catch (e) {
     // Say so rather than leaving the window on a board that is no longer there.
-    flash('Could not open that board — it may have been moved or deleted');
+    flash('Could not open that board. It may have been moved or archived.');
     Store.log?.('openBoard failed for ' + path + ': ' + (e?.message || e));
     return;
   }
@@ -776,9 +707,6 @@ async function openBoard(path) {
   safeIds(board);
   board.arrows = board.arrows || [];
   board.links = board.links || [];
-  board.type = board.type || {};
-  if (Themes.get(board.theme).id !== board.theme) board.theme = Themes.get(board.theme).id;
-  shedLegacyDefaults(board);
   board.name = r.name || board.name;
 
   Store.path = r.path;
@@ -804,7 +732,6 @@ async function openBoard(path) {
       hydrateHistory(again.history);
     }
   }
-  Themes.apply(board.theme || 'brutalist');
   pendingReflow = true;
   Atlas.emit();
   Store.watch(r.path);
@@ -1197,13 +1124,6 @@ const flowOn = () => Atlas.board?.flow !== false;
  * is long. */
 const wrapOn = () => Atlas.board?.wrap !== false;
 
-/* How strongly arrows draw. Resting arrows sit back so the words stay louder
-   than the lines; the ones on the selected card come up to full. Both are the
-   board's to change, and a theme can set its own. */
-const ARROW_DIM = 0.45, ARROW_LIVE = 1;
-const arrowDim  = () => Atlas.board?.arrowOpacity ?? Themes.active?.arrows?.opacity ?? ARROW_DIM;
-const arrowLive = () => Atlas.board?.arrowActiveOpacity ?? Themes.active?.arrows?.activeOpacity ?? ARROW_LIVE;
-
 /**
  * Place cards that arrived without coordinates.
  *
@@ -1458,14 +1378,11 @@ function tidy() {
   camera.fit();
   const loose = Atlas.board.cards.length - flowedIds().size;
   flash(did || loose
-    ? `Tidied${loose ? ` — ${loose} loose ${loose === 1 ? 'note' : 'notes'} left where ${loose === 1 ? 'it is' : 'they are'}` : ''}`
-    : 'Nothing to tidy yet — connect some cards with arrows');
+    ? `Tidied${loose ? `. ${loose} loose ${loose === 1 ? 'note' : 'notes'} left where ${loose === 1 ? 'it is' : 'they are'}` : ''}`
+    : 'Nothing to tidy yet. Connect some cards with arrows first.');
 }
 
 // ---------------------------------------------------------------- render
-
-/** Stable hash, so a card's tilt never changes between renders. */
-function hashId(id) { let h = 0; for (let i = 0; i < id.length; i++) h = (h * 31 + id.charCodeAt(i)) | 0; return Math.abs(h); }
 
 /* Escapes `"` too: templates put esc() output inside attributes (a link's URL,
    a board's name and path), and a pasted or agent-written value is untrusted. */
@@ -1476,15 +1393,6 @@ const esc = Safe.text;
 /** For values going inside a double-quoted HTML attribute. */
 const attrEsc = Safe.attr;
 
-function typeStyle(k) {
-  if (!isTextKind(k.kind)) return '';
-  const t = typeOf(k);
-  const fam = (FONTS[t.family] || FONTS.serif).stack;
-  const big = t.size >= 26;
-  return `font-family:${fam};font-size:${t.size}px;font-weight:${t.weight};text-align:${t.align};` +
-         `line-height:${big ? 1.16 : 1.5};letter-spacing:${big ? '-.015em' : '0'}`;
-}
-
 /* `editable` is the card's, not the component's. Text on an unselected card is
    not editable at all, so the pointer stays an arrow, the first click lands on
    the card rather than dropping a caret into a sentence, and the card can be
@@ -1493,12 +1401,13 @@ function typeStyle(k) {
    "click a card, then click again inside it" from the start — but permanently
    editable text meant the very first click skipped the card entirely. */
 function componentHTML(k, selected, selectedId, editable = false) {
-  const cls = ['cmp', Safe.token(k.kind, 'unknown'), 'tone-' + typeOf(k).tone, selected ? 'selcmp' : ''].filter(Boolean).join(' ');
-  const attr = `class="${cls}" data-k="${attrEsc(k.id)}" style="${attrEsc(typeStyle(k))}"`;
+  const size = isTextKind(k.kind) ? textSize(k) : 'm';
+  const cls = ['cmp', Safe.token(k.kind, 'unknown'), size === 'm' ? '' : 'sz-' + size, selected ? 'selcmp' : ''].filter(Boolean).join(' ');
+  const attr = `class="${cls}" data-k="${attrEsc(k.id)}"`;
   const ce = editable ? 'contenteditable' : '';
   const grip = `<span class="grip">
-      <button class="draghandle" data-dragcmp="${attrEsc(k.id)}" title="Drag to move">⠿</button>
-      <button data-act="rm" title="Remove">✕</button></span>`;
+      <button class="draghandle" data-dragcmp="${attrEsc(k.id)}" title="Drag to move" aria-label="Drag to move">⠿</button>
+      <button data-act="rm" title="Remove" aria-label="Remove">✕</button></span>`;
 
   switch (k.kind) {
     case 'title': case 'headline': case 'text': case 'quote': case 'code':
@@ -1536,21 +1445,21 @@ function componentHTML(k, selected, selectedId, editable = false) {
         <div class="boardchip">
           <span class="bicon">▦</span>
           <span><b>${esc(target?.name || k.boardName || 'Missing board')}</b>
-          <span>${target ? 'board in your library' : 'not found — it may have been trashed'}</span></span>
+          <span>${target ? 'board in your library' : 'not found, it may have been archived'}</span></span>
         </div>${grip}</div>`;
     }
     case 'widget': {
       const src = k.file ? Store.fileSrc('widgets/' + k.file) : null;
       return `<div ${attr}>${src
         ? `<iframe class="widget" style="height:${Number(k.height) || 260}px" sandbox="allow-scripts" src="${esc(src)}"></iframe>`
-        : '<div class="ph widgetph">HTML widget — no file yet</div>'}${grip}</div>`;
+        : '<div class="ph widgetph">HTML widget, no file yet</div>'}${grip}</div>`;
     }
     case 'toggle':
       return `<div ${attr.replace('class="cmp', `class="cmp${openState(k) ? ' open' : ''}`)}>
         <div class="thead"><button class="tchev" data-toggle="${attrEsc(k.id)}">▶</button><span ${ce} data-edit="text">${esc(k.text)}</span></div>
         <div class="tbody"><div class="tinner">
           ${(k.children || []).map(child => componentHTML(child, selectedId === child.id, selectedId, editable)).join('')
-            || `<button class="tempty" data-fill="${attrEsc(k.id)}">Nothing inside yet — click to write</button>`}
+            || `<button class="tempty" data-fill="${attrEsc(k.id)}">Nothing inside yet. Click to write.</button>`}
         </div></div>${grip}</div>`;
     case 'accordion':
       return `<div ${attr.replace('class="cmp', `class="cmp${openState(k) ? ' open' : ''}`)}>
@@ -1562,26 +1471,17 @@ function componentHTML(k, selected, selectedId, editable = false) {
 
 function cardHTML(c, nested = false, placed = !nested) {
   const chrome = c.chrome.background || c.chrome.border;
-  const dark = c.chrome.background && DARK_FILLS.has(c.chrome.fill);
   const cls = ['card',
     c.chrome.background ? 'bg' : '', c.chrome.border ? 'bd' : '',
-    chrome ? '' : 'bare', dark ? 'dark' : '',
+    chrome ? '' : 'bare',
     Atlas.sel.cardId === c.id ? 'sel' : '',
     Atlas.picked.has(c.id) ? 'picked' : '',
     c.height.mode === 'fixed' ? 'hfixed' : '',
   ].filter(Boolean).join(' ');
 
-  // Placement jitter. Biased away from zero, or half the cards land dead square
-  // and the hand-placed feeling only shows up on some of them.
-  const jit = Themes.active?.jitter || 0;
-  const h = hashId(c.id);
-  const tilt = jit ? (((h & 1) ? 1 : -1) * (0.45 + 0.55 * ((h >> 1) % 1000) / 1000) * jit).toFixed(2) : 0;
-
   const style = [
     placed ? `left:${c.x}px` : '', placed ? `top:${c.y}px` : '',
-    tilt ? `transform:rotate(${tilt}deg)` : '',
     `--fill:var(${FILLS[c.chrome.fill] || FILLS.white})`,
-    `--stroke:${dark ? 'rgba(255,255,255,.16)' : 'var(--line)'}`,
     c.width.mode === 'fixed' ? `width:${c.width.value}px` : 'width:max-content;max-width:760px',
     c.height.mode === 'fixed' ? `height:${c.height.value}px` : '',
   ].filter(Boolean).join(';');
@@ -1634,17 +1534,21 @@ const sizeCache = new Map();   // cardId -> { key, w, h }
 const mountedEls = new Map();  // cardId -> element
 let pinned = new Set();   // cards that must stay mounted regardless of the camera
 
+/** Bump when a stylesheet change moves how big a card measures. */
+const LOOK = 'krnl-1';
+
 /** What a card's measured size depends on. */
 function sizeKey(c) {
   const own = x => [x.width, x.height, x.chrome.background, x.chrome.border,
                     allCmps(x).map(({ cmp }) => [cmp.kind, cmp.text, cmp.items, cmp.done, cmp.open,
-                                                 cmp.size, cmp.family, cmp.weight, cmp.height]),
+                                                 textSize(cmp), cmp.height]),
                     // A card renders its nested children inside itself, so its height
                     // depends on them. Leaving them out left the cache handing back a
                     // stale size forever, and a card with a wrong size is invisible to
                     // the push system.
                     (x.children || []).map(own)];
-  return JSON.stringify([own(c), Atlas.board.theme, Atlas.board.type]);
+  // The look's version: a size measured under an older stylesheet does not count.
+  return JSON.stringify([own(c), LOOK]);
 }
 
 /* The size cache is derived and disposable, but rebuilding it means laying out
@@ -1827,12 +1731,6 @@ function draw() {
     positionAll();
   }
   markClipped();
-  // The theme sets a weight; a board may override it.
-  const root = document.documentElement;
-  root.style.setProperty('--arrow-w',
-    String(Atlas.board.arrowWidth ?? Themes.active?.arrows?.width ?? 1.8));
-  root.style.setProperty('--arrow-dim', String(arrowDim()));
-  root.style.setProperty('--arrow-live', String(arrowLive()));
   // The layout switch lives in the status bar, so it has to say which way it is.
   const fb = document.getElementById('flowBtn');
   if (fb) {
@@ -2148,40 +2046,22 @@ function latticePath(p, q, rects, ownRects) {
   return { pts: out, cost: found.g };
 }
 
-/** Waypoints to an SVG path, in the theme's arrow style. */
+/** Waypoints to an SVG path: right angles, with just enough radius that a corner is not a notch. */
 function wirePath(pts) {
-  const style = Themes.active?.arrows?.style || 'smooth';
   if (!pts || pts.length < 2) return '';
-
-  if (style === 'straight') {
-    // Right angles, with just enough radius that a corner is not a pixel notch.
-    const r = 8;
-    let d = `M ${pts[0].x} ${pts[0].y}`;
-    for (let i = 1; i < pts.length - 1; i++) {
-      const prev = pts[i - 1], cur = pts[i], next = pts[i + 1];
-      const inX = Math.sign(cur.x - prev.x), inY = Math.sign(cur.y - prev.y);
-      const outX = Math.sign(next.x - cur.x), outY = Math.sign(next.y - cur.y);
-      const back = Math.min(r, Math.hypot(cur.x - prev.x, cur.y - prev.y) / 2);
-      const fwd  = Math.min(r, Math.hypot(next.x - cur.x, next.y - cur.y) / 2);
-      d += ` L ${cur.x - inX * back} ${cur.y - inY * back}`;
-      d += ` Q ${cur.x} ${cur.y} ${cur.x + outX * fwd} ${cur.y + outY * fwd}`;
-    }
-    const last = pts[pts.length - 1];
-    return d + ` L ${last.x} ${last.y}`;
-  }
-
-  const wobbleAt = style === 'sketch'
-    ? i => ((Math.sin(i * 12.9898 + pts[0].x * 0.017) * 43758.5453) % 1) * 7 - 3.5
-    : () => 0;
-
+  const r = 8;
   let d = `M ${pts[0].x} ${pts[0].y}`;
-  for (let i = 1; i < pts.length; i++) {
-    const a = pts[i - 1], b = pts[i], w = wobbleAt(i);
-    const cx = (a.x + b.x) / 2 + (Math.abs(a.y - b.y) > 1 ? w : 0);
-    const cy = (a.y + b.y) / 2 + (Math.abs(a.x - b.x) > 1 ? w : 0);
-    d += ` Q ${cx} ${cy} ${b.x} ${b.y}`;
+  for (let i = 1; i < pts.length - 1; i++) {
+    const prev = pts[i - 1], cur = pts[i], next = pts[i + 1];
+    const inX = Math.sign(cur.x - prev.x), inY = Math.sign(cur.y - prev.y);
+    const outX = Math.sign(next.x - cur.x), outY = Math.sign(next.y - cur.y);
+    const back = Math.min(r, Math.hypot(cur.x - prev.x, cur.y - prev.y) / 2);
+    const fwd  = Math.min(r, Math.hypot(next.x - cur.x, next.y - cur.y) / 2);
+    d += ` L ${cur.x - inX * back} ${cur.y - inY * back}`;
+    d += ` Q ${cur.x} ${cur.y} ${cur.x + outX * fwd} ${cur.y + outY * fwd}`;
   }
-  return d;
+  const last = pts[pts.length - 1];
+  return d + ` L ${last.x} ${last.y}`;
 }
 
 function head(q) {
@@ -2315,20 +2195,19 @@ function renderArrows(preview) {
     const isLive = on || (Atlas.sel.cardId &&
                           (a.from.cardId === Atlas.sel.cardId || a.to.cardId === Atlas.sel.cardId));
 
-    /* The markup a route draws as only changes when the route, its emphasis or
-       the theme's arrow style does — never with the camera, and not because some
+    /* The markup a route draws as only changes when the route or its emphasis
+       does — never with the camera, and not because some
        other card moved. Building two thousand path strings a frame, all of them
        identical to last frame's, was the rest of what made dragging on a large
        board slow. Which group it goes in is not part of it: a lane is faded as a
        whole, so moving an arrow between them changes nothing about the arrow. */
-    const style = Themes.active?.arrows?.style || 'smooth';
-    if (route.html === undefined || route.on !== on || route.style !== style || route.label !== a.label) {
+    if (route.html === undefined || route.on !== on || route.label !== a.label) {
       const pts = route.pts, q = pts[pts.length - 1], cls = on ? ' on' : '';
       const mid = pts[Math.floor(pts.length / 2)];
       route.html = `<path d="${wirePath(pts)}" class="wire${cls}" data-arrow="${a.id}"/>`
                  + `<polygon points="${head(q)}" class="wirehead${cls}" data-arrow="${a.id}"/>`
                  + (a.label ? `<text class="wirelabel" x="${mid.x}" y="${mid.y - 6}">${esc(a.label)}</text>` : '');
-      route.on = on; route.style = style; route.label = a.label;
+      route.on = on; route.label = a.label;
     }
     (isLive ? live : rest).push(route.html);
   }
@@ -2492,274 +2371,184 @@ function h(html) { const d = document.createElement('div'); d.innerHTML = html.t
 
 function drawSidebar() {
   const body = document.getElementById('body');
-  document.querySelectorAll('#tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === tab));
+  document.querySelectorAll('#tabs button').forEach(b => {
+    b.classList.toggle('on', b.dataset.tab === tab);
+    b.setAttribute('aria-selected', b.dataset.tab === tab ? 'true' : 'false');
+  });
   body.innerHTML = tab === 'board' ? boardPanel()
     : tab === 'history' ? historyPanel()
-    : tab === 'library' ? libraryPanel()
     : selectionPanel();
   wireSidebar();
 }
 
+const switchHTML = (on, attr, label) =>
+  `<button class="switch" role="switch" aria-checked="${on ? 'true' : 'false'}" aria-label="${attrEsc(label)}" ${attr}></button>`;
+
 function boardPanel() {
   const b = Atlas.board;
   const count = b.cards.length;
-  const cmps = b.cards.reduce((n, c) => n + c.components.length, 0);
+  const parts = b.cards.reduce((n, c) => n + c.components.length, 0);
+  const loose = count - flowedIds().size;
   return `
   <div class="sec">
-    <h3>Present</h3>
-    <button class="b wide primary" data-act="present">Present this board</button>
-    <div class="muted" style="margin-top:8px">The camera walks the arrows, falling back to reading order.
-    Forks pull back to show the choice, then take each branch in turn.
-    → reveals, then travels. Esc stops.</div>
-  </div>
-
-  <div class="sec">
-    <h3>Board</h3>
-    <div class="field"><label>Name</label><div class="grow">
-      <input class="num" style="width:100%" id="boardName" value="${esc(b.name)}"></div></div>
-    <div class="muted">${count} card${count === 1 ? '' : 's'} · ${cmps} component${cmps === 1 ? '' : 's'}</div>
-  </div>
-
-  <div class="sec">
-    <h3>Typography</h3>
-    <div class="muted" style="margin-bottom:10px">Set once here and every card follows. A card only differs where you deliberately overrode it.</div>
-    ${ROLES.map(([kind, label]) => {
-      const r = roleOf(kind);
-      const overridden = !!(b.type || {})[kind];
-      return `<div class="rolerow ${overridden ? 'set' : ''}">
-        <div class="rolename">${esc(label)}</div>
-        <div class="rolectl">
-          <select class="b" data-role-family="${kind}">
-            ${FONT_KEYS.map(f => `<option value="${f}" ${r.family === f ? 'selected' : ''}>${esc(FONTS[f].label)}</option>`).join('')}
-          </select>
-          <input class="num" data-role-size="${kind}" value="${attrEsc(r.size)}" title="Size">
-          <select class="b" data-role-weight="${kind}" title="Weight">
-            ${[[400,'Reg'],[560,'Med'],[650,'Semi'],[750,'Bold']].map(([v,n]) =>
-              `<option value="${v}" ${r.weight === v ? 'selected' : ''}>${n}</option>`).join('')}
-          </select>
-        </div>
-        <div class="rolepreview" style="${attrEsc(`font-family:${(FONTS[r.family]||FONTS.serif).stack};font-weight:${r.weight}`)}">Aa</div>
-      </div>`;
-    }).join('')}
-    ${b.type && Object.keys(b.type).length
-      ? `<button class="b wide" data-act="resetType" style="margin-top:8px">Back to the theme's typography</button>` : ''}
-    <button class="b wide" data-act="clearOverrides" style="margin-top:6px">Clear every card's own overrides</button>
-  </div>
-
-  <div class="sec">
-    <h3>Theme</h3>
-    <div class="themes">
-      ${Themes.all.map(t => `<button class="theme ${b.theme === t.id ? 'on' : ''}" data-theme="${esc(t.id)}">
-        <span class="chip" style="${attrEsc(`background:${t.colors.canvas}`)}">
-          <i style="${attrEsc(`background:${t.colors.paper};box-shadow:0 0 0 ${Math.max(t.shape.border,1)}px ${t.colors.line}`)}"></i></span>
-        <span>${esc(t.name)}</span></button>`).join('')}
-    </div>
-    <button class="b wide" data-act="revealThemes" style="margin-top:9px">Open the themes folder</button>
-    <div class="muted" style="margin-top:6px">A theme is one JSON file holding colour, shape, surface, motion and typography. Duplicate one to try something; delete it to throw it away.</div>
-  </div>
-
-  <div class="sec">
-    <h3>Arrows</h3>
-    <div class="field"><label>Thickness</label><div class="grow">
-      <button class="b ico" data-arrow="-">−</button>
-      <input class="num" data-arrowval value="${(b.arrowWidth ?? Themes.active?.arrows?.width ?? 1.8)}">
-      <button class="b ico" data-arrow="+">+</button>
-      ${b.arrowWidth != null ? '<button class="b" data-arrow="reset">Theme</button>' : ''}
-    </div></div>
-    <div class="field"><label>Resting</label><div class="grow">
-      <input type="range" min="0" max="100" step="5" data-op="rest" value="${Math.round(arrowDim() * 100)}">
-      <span class="b num">${Math.round(arrowDim() * 100)}%</span>
-    </div></div>
-    <div class="field"><label>Selected</label><div class="grow">
-      <input type="range" min="0" max="100" step="5" data-op="live" value="${Math.round(arrowLive() * 100)}">
-      <span class="b num">${Math.round(arrowLive() * 100)}%</span>
-    </div></div>
-    <div class="muted">Arrows route around cards on their own; this is only how they draw. Resting is every arrow on the board; selected is the ones touching the card you have picked.</div>
-    ${(b.arrowOpacity != null || b.arrowActiveOpacity != null)
-      ? '<button class="b wide" data-op="reset" style="margin-top:8px">Back to the theme</button>' : ''}
-  </div>
-
-  <div class="sec">
     <h3>Layout</h3>
-    <button class="b wide ${flowOn() ? 'on' : ''}" data-act="toggleFlow">
-      ${flowOn() ? 'Laid out along the arrows' : 'Free placement'}
-    </button>
-    <div class="muted" style="margin-top:6px">${flowOn()
-      ? `Connected cards hold their place: follow an arrow and you move right, and a fork drops into its own lane. ${
-          (() => { const n = Atlas.board.cards.length - flowedIds().size;
-                   return n ? `The ${n} loose ${n === 1 ? 'note' : 'notes'} with no arrows stay exactly where you put ${n === 1 ? 'it' : 'them'}, and the layout goes around ${n === 1 ? 'it' : 'them'}.`
-                            : 'A card with no arrows on it stays wherever you put it, and the layout goes around it.'; })()}`
-      : 'Nothing moves on its own. The board keeps the shape it had when you turned this off, and you place everything by hand.'}</div>
+    <div class="field"><label for="flowSwitch" class="wide">Arrange along the arrows</label>
+      ${switchHTML(flowOn(), 'id="flowSwitch" data-act="toggleFlow"', 'Arrange along the arrows')}</div>
+    <div class="muted">${flowOn()
+      ? `Connected cards keep their places: an arrow leads right, and a fork gets its own lane. ${loose
+          ? `${loose === 1 ? 'The card' : `The ${loose} cards`} with no arrows ${loose === 1 ? 'stays' : 'stay'} where you put ${loose === 1 ? 'it' : 'them'}.`
+          : 'A card with no arrows stays where you put it.'}`
+      : 'Nothing moves on its own. You place every card.'}</div>
     ${flowOn() ? `
-    <div class="field" style="margin-top:12px"><label>Shape</label><div class="grow">
-      <button class="b ${wrapOn() ? 'on' : ''}" data-act="toggleWrap">Wrap</button>
-      <button class="b ${wrapOn() ? '' : 'on'}" data-act="toggleWrap">One strip</button>
-    </div></div>
-    <div class="muted" style="margin-top:6px">${wrapOn()
-      ? 'A chain runs right for about six columns, then carries on in a band below. Keeps the whole board close to a screen shape, which is what you want for an establishing shot.'
-      : 'The chain never wraps. The board runs right as far as the argument goes, and the camera only ever travels one way — a timeline rather than a page.'}</div>` : ''}
-    ${flowOn() ? '' : `
-    <button class="b wide" data-act="tidy" style="margin-top:10px">Tidy once</button>
-    <div class="muted" style="margin-top:6px">Runs the layout a single time without switching the mode on.</div>`}
-    <button class="b wide ${b.push !== false ? 'on' : ''}" data-act="togglePush" style="margin-top:10px">
-      ${b.push !== false ? 'Cards push each other aside' : 'Cards may overlap'}
-    </button>
-    <div class="muted" style="margin-top:6px">While you drag, neighbours move out of the way. Turn it off to stack cards deliberately.</div>
+    <div class="field" style="margin-top:12px"><label>Long chains</label><div class="grow"><div class="seg">
+      <button class="b ${wrapOn() ? 'on' : ''}" data-wrap="1" aria-pressed="${wrapOn()}">Wrap</button>
+      <button class="b ${wrapOn() ? '' : 'on'}" data-wrap="0" aria-pressed="${!wrapOn()}">One row</button>
+    </div></div></div>` : `
+    <button class="b wide" data-act="tidy">Tidy once</button>`}
   </div>
 
   <div class="sec">
-    <h3>View</h3>
-    <div class="field"><label>Zoom</label><div class="grow">
-      <button class="b ico" data-act="zoomOut">−</button>
-      <span class="b num" id="zoomLabel2">${Math.round(camera.z * 100)}%</span>
-      <button class="b ico" data-act="zoomIn">+</button>
-      <button class="b" data-act="fit">Fit</button>
-    </div></div>
+    <div class="field"><label for="pushSwitch" class="wide">Push cards aside</label>
+      ${switchHTML(b.push !== false, 'id="pushSwitch" data-act="togglePush"', 'Push cards aside')}</div>
+    <div class="muted">While you drag, the cards in the way move. Turn it off to stack cards.</div>
   </div>
 
   <div class="sec">
-    <h3>New</h3>
-    <button class="b wide" data-act="newCard">New card</button>
+    <div class="muted">${count} card${count === 1 ? '' : 's'}, ${parts} part${parts === 1 ? '' : 's'}</div>
   </div>`;
+}
+
+/** Every piece of text on these cards, and on the cards inside them. */
+function textParts(cards) {
+  const out = [];
+  const walk = c => {
+    for (const { cmp } of allCmps(c)) if (isTextKind(cmp.kind)) out.push({ cardId: c.id, cmp });
+    (c.children || []).forEach(walk);
+  };
+  cards.forEach(walk);
+  return out;
+}
+
+/** The text a size applies to: the part being edited, or every part of the selected cards. */
+function sizeTargets() {
+  const k = Atlas.sk;
+  if (k && !Atlas.picked.size && isTextKind(k.kind)) return [{ cardId: Atlas.sc.id, cmp: k }];
+  return textParts(actedOn());
+}
+
+function colourHTML(cards, attr) {
+  const same = cards.every(c => c.chrome.background && c.chrome.fill === cards[0].chrome.fill);
+  const shown = same ? (cards[0].chrome.fill === 'ink' ? 'paper' : cards[0].chrome.fill) : null;
+  return `<div class="sec"><h3>Colour</h3><div class="swrow">${NOTE_COLOURS.map(([f, name]) =>
+    `<button class="sw" ${attr}="${f}" style="--fill:var(${FILLS[f]})" title="${name}" aria-label="${name}" aria-pressed="${shown === f}"></button>`).join('')}
+  </div></div>`;
+}
+
+function borderHTML(cards, attr) {
+  const on = cards.every(c => c.chrome.border);
+  return `<div class="sec"><div class="field"><label for="borderSwitch" class="wide">Border</label>
+    ${switchHTML(on, `id="borderSwitch" ${attr}`, 'Border')}</div></div>`;
+}
+
+function textSizeHTML() {
+  const parts = sizeTargets();
+  if (!parts.length) return '';
+  const sizes = new Set(parts.map(p => textSize(p.cmp)));
+  const one = sizes.size === 1 ? [...sizes][0] : null;
+  const whole = !(Atlas.sk && !Atlas.picked.size && isTextKind(Atlas.sk.kind));
+  return `<div class="sec"><h3>${whole ? 'Text size' : 'Text size of this part'}</h3><div class="seg">${TEXT_SIZES.map(([v, short, name]) =>
+    `<button class="b ${one === v ? 'on' : ''}" data-textsize="${v}" aria-label="${name}" aria-pressed="${one === v}" title="${name}">${short}</button>`).join('')}
+  </div></div>`;
 }
 
 function selectionPanel() {
   const c = Atlas.sc, k = Atlas.sk;
   if (Atlas.picked.size) {
-    const n = Atlas.picked.size;
-    const swatches = Object.keys(FILLS).map(f =>
-      `<button class="sw" data-fillall="${f}" style="background:var(${FILLS[f]})" title="${f}"></button>`).join('');
-    return `<div class="sec"><h3>${n} cards selected</h3>
-      <div class="muted">Drag any of them to move them together. Shift-click adds or removes a card, and Esc lets go of them all.</div></div>
-      <div class="sec"><div class="field"><label>Colour</label><div class="grow swrow">${swatches}</div></div></div>
-      <div class="sec">
-        <h3>Card actions</h3>
-        <div class="field"><div class="grow">
-          <button class="b" style="flex:1" data-act="duplicate">Duplicate</button>
-          <button class="b danger" style="flex:1" data-act="deleteCard">Delete</button>
-        </div></div>
+    const cards = actedOn();
+    return `<div class="sec"><h3 class="title">${cards.length} cards selected</h3>
+      <div class="muted">Drag one to move them all. Shift-click adds or removes a card, and Esc lets go.</div></div>
+      ${colourHTML(cards, 'data-fillall')}
+      ${borderHTML(cards, 'data-borderall')}
+      ${textSizeHTML()}
+      <div class="sec row">
+        <button class="b" data-act="duplicate">Duplicate</button>
+        <button class="b danger" data-act="deleteCard">Delete</button>
       </div>`;
   }
   if (!c) {
-    return `<div class="sec"><h3>Nothing selected</h3>
-      <div class="muted">Click a card to edit it. Click again inside it to select one component.
-      Everything here is also reachable from the card itself.</div></div>
-      <div class="sec"><button class="b wide primary" data-act="newCard">New card</button></div>`;
+    return `<div class="sec"><h3 class="title">Nothing selected</h3>
+      <div class="muted">Click a card to select it, and click again to edit its text. Drag across the canvas to select several cards.</div>
+      <button class="b wide primary" data-act="newCard">New card</button></div>`;
   }
-
-  const fills = Object.keys(FILLS).map(f =>
-    `<button class="sw ${c.chrome.fill === f ? 'on' : ''}" data-fill="${f}"
-             style="background:var(${FILLS[f]})" title="${f}"></button>`).join('');
 
   const sizing = (axis) => {
     const s = c[axis];
+    const measured = Math.round((axis === 'width' ? c._w : c._h) || 0);
     return `<div class="field"><label>${axis === 'width' ? 'Width' : 'Height'}</label><div class="grow">
       <div class="seg">
-        <button class="b ${s.mode === 'hug' ? 'on' : ''}" data-size="${axis}:hug">Hug</button>
-        <button class="b ${s.mode === 'fixed' ? 'on' : ''}" data-size="${axis}:fixed">Fixed</button>
+        <button class="b ${s.mode === 'hug' ? 'on' : ''}" data-size="${axis}:hug" aria-pressed="${s.mode === 'hug'}">Auto</button>
+        <button class="b ${s.mode === 'fixed' ? 'on' : ''}" data-size="${axis}:fixed" aria-pressed="${s.mode === 'fixed'}">Fixed</button>
       </div>
       ${s.mode === 'fixed'
-        ? `<input class="num" data-sizeval="${axis}" value="${Math.round(s.value ?? (axis === 'width' ? c._w : c._h) ?? 0)}">`
-        : `<span class="b num" style="background:none;color:var(--ink-3)">${Math.round((axis === 'width' ? c._w : c._h) || 0)}</span>`}
+        ? `<input class="num" data-sizeval="${axis}" aria-label="${axis === 'width' ? 'Width' : 'Height'} in pixels" value="${Math.round(s.value ?? measured)}">`
+        : `<span class="readout">${measured}</span>`}
     </div></div>`;
   };
 
-  const fontSelect = (value, attr, inherited) => `
-    <select class="b" style="flex:1" ${attr}>
-      ${inherited ? `<option value="">Theme default · ${esc(FONTS[value]?.label || value)}</option>` : ''}
-      ${FONT_KEYS.map(f => `<option value="${f}" ${!inherited && value === f ? 'selected' : ''}>${esc(FONTS[f].label)}</option>`).join('')}
-    </select>`;
-
-  const t = k && isTextKind(k.kind) ? typeOf(k) : null;
-  const own = p => k && k[p] !== undefined;
-
-  const type = t ? `
-  <div class="sec">
-    <h3>Text · ${esc(KINDS.find(x => x[0] === k.kind)?.[1] ?? k.kind)}</h3>
-    <div class="field"><label>Font</label><div class="grow">
-      ${fontSelect(t.family, 'data-type-family', !own('family'))}
-    </div></div>
-    <div class="field"><label>Size</label><div class="grow">
-      <button class="b ico" data-type="size:-1">−</button>
-      <input class="num" data-typeval="size" value="${attrEsc(t.size)}">
-      <button class="b ico" data-type="size:+1">+</button>
-    </div></div>
-    <div class="field"><label>Weight</label><div class="grow"><div class="seg">
-      ${[[400, 'Reg'], [560, 'Med'], [650, 'Semi'], [750, 'Bold']].map(([v, n]) =>
-        `<button class="b ${own('weight') && t.weight === v ? 'on' : ''}" data-type="weight:${v}">${n}</button>`).join('')}
-    </div></div></div>
-    <div class="field"><label>Align</label><div class="grow"><div class="seg">
-      ${[['left', 'Left'], ['center', 'Centre'], ['right', 'Right']].map(([v, n]) =>
-        `<button class="b ${t.align === v ? 'on' : ''}" data-type="align:${v}">${n}</button>`).join('')}
-    </div></div></div>
-    <div class="field"><label>Tone</label><div class="grow"><div class="seg">
-      ${[['ink', 'Ink'], ['soft', 'Soft'], ['accent', 'Accent']].map(([v, n]) =>
-        `<button class="b ${own('tone') && t.tone === v ? 'on' : ''}" data-type="tone:${v}">${n}</button>`).join('')}
-    </div></div></div>
-    ${['family','size','weight','tone','align'].some(own)
-      ? `<button class="b wide" data-type-reset style="margin-top:4px">Use the theme's ${esc((ROLES.find(r=>r[0]===k.kind)||['','text'])[1].toLowerCase())} style</button>`
-      : `<div class="muted">Inheriting this board's ${esc((ROLES.find(r=>r[0]===k.kind)||['','text'])[1].toLowerCase())} style. Change it here to override just this one, or set it for the whole board under Board · Typography.</div>`}
-  </div>` : '';
-
   return `
-  ${type}
-  <div class="sec">
-    <h3>Card</h3>
-    <div class="field"><label>Chrome</label><div class="grow">
-      <button class="b ${c.chrome.background ? 'on' : ''}" data-chrome="background" style="flex:1">Fill</button>
-      <button class="b ${c.chrome.border ? 'on' : ''}" data-chrome="border" style="flex:1">Border</button>
-    </div></div>
-    ${c.chrome.background ? `<div class="field"><label>Colour</label><div class="grow swrow">${fills}</div></div>` : ''}
-  </div>
+  ${colourHTML([c], 'data-fill')}
+  ${borderHTML([c], 'data-border')}
+  ${textSizeHTML()}
 
   <div class="sec">
     <h3>Size</h3>
     ${sizing('width')}
     ${sizing('height')}
-    <div class="muted">Each axis is independent. Hug means the card is exactly as big as its content.</div>
   </div>
 
   <div class="sec">
-    <h3>Components</h3>
+    <h3>Parts</h3>
     <div class="clist">
-      ${allCmps(c).map(({ cmp: x, depth }, i) => `
-        <div class="crow ${Atlas.sel.cmpId === x.id ? 'on' : ''}" data-pick="${attrEsc(x.id)}" style="padding-left:${9 + depth * 14}px">
+      ${allCmps(c).map(({ cmp: x, depth }) => `
+        <div class="crow ${Atlas.sel.cmpId === x.id ? 'on' : ''}" data-pick="${attrEsc(x.id)}" style="padding-left:${8 + depth * 14}px">
           <span class="name">${esc(componentLabel(x))}</span>
-          <span class="kind">${esc(x.kind)}</span>
-          <button data-cmp="up:${attrEsc(x.id)}">↑</button>
-          <button data-cmp="down:${attrEsc(x.id)}">↓</button>
-          <button data-cmp="rm:${attrEsc(x.id)}">✕</button>
+          <span class="kind">${esc(KINDS.find(y => y[0] === x.kind)?.[1] ?? x.kind)}</span>
+          <span class="acts">
+            <button data-cmp="up:${attrEsc(x.id)}" aria-label="Move up" title="Move up">↑</button>
+            <button data-cmp="down:${attrEsc(x.id)}" aria-label="Move down" title="Move down">↓</button>
+            <button data-cmp="rm:${attrEsc(x.id)}" aria-label="Remove" title="Remove">✕</button>
+          </span>
         </div>`).join('') || '<div class="muted">Empty card.</div>'}
     </div>
-    <div class="field" style="margin-top:9px"><div class="grow">
-      <select class="b" style="flex:1" data-addsel>
-        <option value="">Add component…</option>
-        ${KINDS.filter(([v]) => v !== 'widget' || Store.widgets !== false).map(([v, n]) => `<option value="${v}">${n}</option>`).join('')}
-      </select>
-    </div></div>
+    <select class="b wide" data-addsel aria-label="Add a part" style="margin-top:8px">
+      <option value="">Add a part…</option>
+      ${KINDS.filter(([v]) => v !== 'widget' || Store.widgets !== false).map(([v, n]) => `<option value="${v}">${n}</option>`).join('')}
+    </select>
   </div>
 
   ${k ? `
   <div class="sec">
-    <h3>Reveal when presenting</h3>
+    <h3>When presenting</h3>
     ${(k.kind === 'bullets' || k.kind === 'checklist') ? `
-      <button class="b wide ${k.reveal !== false ? 'on' : ''}" data-reveal="bullets">One point at a time</button>
-      <div class="muted" style="margin-top:8px">Each press reveals the next point without moving the camera. Turn it off and the whole list arrives with the card.</div>
+      <div class="field"><label for="revealSwitch" class="wide">One point at a time</label>
+        ${switchHTML(k.reveal !== false, 'id="revealSwitch" data-reveal="bullets"', 'One point at a time')}</div>
+      <div class="muted">Each press shows the next point. Off, the whole list arrives with the card.</div>
     ` : `
-      <button class="b wide ${k.reveal === true ? 'on' : ''}" data-reveal="own">Give this its own step</button>
-      <div class="muted" style="margin-top:8px">On, this waits for a press of its own. Off, it arrives with the card.</div>
+      <div class="field"><label for="revealSwitch" class="wide">Its own step</label>
+        ${switchHTML(k.reveal === true, 'id="revealSwitch" data-reveal="own"', 'Its own step')}</div>
+      <div class="muted">On, this part waits for its own press. Off, it arrives with the card.</div>
     `}
   </div>` : ''}
 
   ${k && k.kind === 'board' ? `
   <div class="sec">
-    <h3>Points at</h3>
-    <select class="b wide" data-pickboard>
+    <h3>Links to</h3>
+    <select class="b wide" data-pickboard aria-label="Board to link to">
       <option value="">Choose a board…</option>
       ${UI.lib.index.filter(b => b.kind !== 'note' && b.path !== Store.path).map(b =>
         `<option value="${esc(b.id)}" ${k.boardId === b.id ? 'selected' : ''}>${esc(b.name)}</option>`).join('')}
     </select>
-    <div class="muted" style="margin-top:8px">Double-click the card to follow the link. Links use the board's id, so renaming or moving it never breaks them.</div>
+    <div class="muted" style="margin-top:8px">Double-click the card to open that board.</div>
   </div>` : ''}
 
   ${k && k.kind === 'widget' ? `
@@ -2767,60 +2556,12 @@ function selectionPanel() {
     <h3>Widget</h3>
     <button class="b wide" data-act="newWidget">${k.file ? 'Replace HTML' : 'Create starter HTML'}</button>
     <div class="field" style="margin-top:8px"><label>Height</label><div class="grow">
-      <input class="num" data-widgeth value="${k.height || 260}"></div></div>
-    <div class="muted">Runs sandboxed with no network access, so it cannot break mid-recording.</div>
+      <input class="num" data-widgeth aria-label="Widget height in pixels" value="${k.height || 260}"></div></div>
   </div>` : ''}
 
-  <div class="sec">
-    <h3>Card actions</h3>
-    <div class="field"><div class="grow">
-      <button class="b" style="flex:1" data-act="duplicate">Duplicate</button>
-      <button class="b danger" style="flex:1" data-act="deleteCard">Delete</button>
-    </div></div>
-  </div>`;
-}
-
-function libraryPanel() {
-  const boards = UI.lib.boards().slice().sort((a, b) => b.modified - a.modified);
-  const when = t => {
-    const s = (Date.now() - t) / 1000;
-    if (s < 90) return 'now';
-    if (s < 3600) return Math.round(s / 60) + 'm';
-    if (s < 86400) return Math.round(s / 3600) + 'h';
-    return Math.round(s / 86400) + 'd';
-  };
-  return `
-  <div class="sec">
-    <h3>This board</h3>
-    <div class="field"><label>Name</label><div class="grow">
-      <input class="num" style="width:100%" id="boardName2" value="${esc(Atlas.board.name)}"></div></div>
-    <div class="field"><div class="grow">
-      <button class="b" style="flex:1" data-act="reveal">Show in Finder</button>
-      <button class="b" style="flex:1" data-libact="dup">Duplicate</button>
-    </div></div>
-  </div>
-  ${backlinks().length ? `<div class="sec">
-    <h3>Linked from</h3>
-    <div class="clist">${backlinks().map(b =>
-      `<div class="crow" data-openboard="${esc(b.path)}"><span class="name">${esc(b.name)}</span><span class="kind">board</span></div>`).join('')}</div>
-  </div>` : ''}
-
-  <div class="sec">
-    <h3>Recent boards</h3>
-    <div class="clist">
-      ${boards.slice(0, 12).map(b => `
-        <div class="crow ${b.path === Store.path ? 'on' : ''}" data-openboard="${esc(b.path)}">
-          <span class="name">${esc(b.name)}</span>
-          <span class="kind">${when(b.modified)}</span>
-        </div>`).join('') || '<div class="muted">No other boards yet.</div>'}
-    </div>
-  </div>
-  <div class="sec">
-    <button class="b wide primary" data-act="library">Open library</button>
-    <div class="field" style="margin-top:8px"><div class="grow">
-      <button class="b" style="flex:1" data-act="newBoard">New board</button>
-      <button class="b" style="flex:1" data-act="newFolder">New folder</button>
-    </div></div>
+  <div class="sec row">
+    <button class="b" data-act="duplicate">Duplicate</button>
+    <button class="b danger" data-act="deleteCard">Delete</button>
   </div>`;
 }
 
@@ -2832,23 +2573,23 @@ function componentLabel(k) {
 }
 
 function historyPanel() {
+  const undoRedo = `<div class="sec row">
+      <button class="b" data-act="undo" ${Atlas.log.length ? '' : 'disabled'}>Undo</button>
+      <button class="b" data-act="redo" ${Atlas.redoStack.length ? '' : 'disabled'}>Redo</button>
+    </div>`;
   if (!Atlas.log.length) {
-    return `<div class="sec"><h3>History</h3><div class="muted">No changes yet. Every edit lands
-      here and you can step the board back to any point.</div></div>`;
+    return `${undoRedo}<div class="sec"><h3 class="title">No changes yet</h3>
+      <div class="muted">Every change lands here, and you can take the board back to any of them.</div></div>`;
   }
   const fmt = t => new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
   const rows = Atlas.log.map((e, i) =>
-    `<div class="hrow ${i === Atlas.log.length - 1 ? 'now' : ''}" data-revert="${i}">
-       <span>${esc(e.label)}</span><span class="when">${fmt(e.time)}</span></div>`).reverse().join('');
-  return `
+    `<button class="hrow ${i === Atlas.log.length - 1 ? 'now' : ''}" data-revert="${i}">
+       <span class="name">${esc(e.label)}</span><span class="when">${fmt(e.time)}</span></button>`).reverse().join('');
+  return `${undoRedo}
   <div class="sec">
-    <h3>History</h3>
-    <div class="field"><div class="grow">
-      <button class="b" style="flex:1" data-act="undo">Undo</button>
-      <button class="b" style="flex:1" data-act="redo" ${Atlas.redoStack.length ? '' : 'disabled'}>Redo</button>
-    </div></div>
-    <div style="margin-top:6px">${rows}</div>
-    <div class="muted" style="margin-top:9px">Click any point to step the board back to it.</div>
+    <h3>Changes</h3>
+    <div class="clist">${rows}</div>
+    <div class="muted" style="margin-top:8px">Click a change to take the board back to it.</div>
   </div>`;
 }
 
@@ -2857,17 +2598,33 @@ function historyPanel() {
 function wireSidebar() {
   const body = document.getElementById('body');
   const c = () => Atlas.sc, k = () => Atlas.sk;
+  /* One change for many cards is one undo step; one change alone keeps its own label. */
+  const applyAll = (ops, label) => {
+    if (!ops.length) return;
+    if (ops.length === 1) Atlas.apply(ops[0], { label });
+    else Atlas.apply({ type: 'batch', ops }, { label });
+  };
 
-  body.querySelectorAll('[data-chrome]').forEach(b => b.onclick = () => {
-    const key = b.dataset.chrome;
-    Atlas.apply({ type: 'setChrome', cardId: c().id, patch: { [key]: !c().chrome[key] } });
-  });
   body.querySelectorAll('[data-fill]').forEach(b => b.onclick = () =>
-    Atlas.apply({ type: 'setChrome', cardId: c().id, patch: { fill: b.dataset.fill } }));
+    Atlas.apply({ type: 'setChrome', cardId: c().id, patch: { background: true, fill: b.dataset.fill } }, { label: 'Card colour' }));
   body.querySelectorAll('[data-fillall]').forEach(b => b.onclick = () =>
     Atlas.apply({ type: 'batch', ops: actedOn().map(card =>
       ({ type: 'setChrome', cardId: card.id, patch: { background: true, fill: b.dataset.fillall } })) },
-    { label: 'Card style' }));
+    { label: 'Card colour' }));
+  const border = body.querySelector('[data-border]');
+  if (border) border.onclick = () =>
+    Atlas.apply({ type: 'setChrome', cardId: c().id, patch: { border: !c().chrome.border } }, { label: 'Card border' });
+  const borderAll = body.querySelector('[data-borderall]');
+  if (borderAll) borderAll.onclick = () => {
+    const cards = actedOn();
+    const on = !cards.every(card => card.chrome.border);
+    applyAll(cards.map(card => ({ type: 'setChrome', cardId: card.id, patch: { border: on } })), 'Card border');
+  };
+  body.querySelectorAll('[data-textsize]').forEach(b => b.onclick = () => {
+    const v = b.dataset.textsize;
+    applyAll(sizeTargets().filter(p => textSize(p.cmp) !== v)
+      .map(p => ({ type: 'patchComponent', cardId: p.cardId, cmpId: p.cmp.id, patch: { textSize: v } })), 'Text size');
+  });
 
   body.querySelectorAll('[data-size]').forEach(b => b.onclick = () => {
     const [axis, mode] = b.dataset.size.split(':');
@@ -2880,25 +2637,6 @@ function wireSidebar() {
     const v = Math.max(axis === 'width' ? MIN_W : MIN_H, parseInt(inp.value, 10) || 0);
     Atlas.apply({ type: 'resizeCard', cardId: c().id, [axis]: { mode: 'fixed', value: v } });
   });
-
-  body.querySelectorAll('[data-type]').forEach(b => b.onclick = () => {
-    const [prop, raw] = b.dataset.type.split(':');
-    let value = raw;
-    if (prop === 'size') value = Math.max(9, Math.min(120, typeOf(k()).size + (raw === '+1' ? 1 : -1)));
-    if (prop === 'weight') value = +raw;
-    Atlas.apply({ type: 'patchComponent', cardId: c().id, cmpId: k().id, patch: { [prop]: value } });
-  });
-  body.querySelectorAll('[data-typeval]').forEach(inp => inp.onchange = () => {
-    const v = Math.max(9, Math.min(120, parseInt(inp.value, 10) || typeOf(k()).size));
-    Atlas.apply({ type: 'patchComponent', cardId: c().id, cmpId: k().id, patch: { size: v } });
-  });
-  const famSel = body.querySelector('[data-type-family]');
-  if (famSel) famSel.onchange = () => Atlas.apply({ type: 'patchComponent', cardId: c().id, cmpId: k().id,
-    patch: { family: famSel.value || undefined } }, { label: 'Font' });
-  const reset = body.querySelector('[data-type-reset]');
-  if (reset) reset.onclick = () => Atlas.apply({ type: 'patchComponent', cardId: c().id, cmpId: k().id,
-    patch: { family: undefined, size: undefined, weight: undefined, tone: undefined, align: undefined } },
-    { label: 'Use theme style' });
 
   body.querySelectorAll('[data-pick]').forEach(r => r.onclick = e => {
     if (e.target.closest('[data-cmp]')) return;
@@ -2917,72 +2655,10 @@ function wireSidebar() {
     Atlas.apply({ type: 'addComponent', cardId: c().id, component: newComponent(addSel.value) });
   };
 
-  const setWidth = v => Atlas.apply({ type: 'setBoard',
-    patch: { arrowWidth: v == null ? null : Math.max(0.5, Math.min(10, Math.round(v * 10) / 10)) } },
-    { label: 'Arrow thickness', reflow: false });
-  body.querySelectorAll('[data-arrow]').forEach(el => el.onclick = () => {
-    const cur = Atlas.board.arrowWidth ?? Themes.active?.arrows?.width ?? 1.8;
-    const a = el.dataset.arrow;
-    setWidth(a === 'reset' ? null : cur + (a === '+' ? 0.5 : -0.5));
-  });
-  const wIn = body.querySelector('[data-arrowval]');
-  if (wIn) wIn.onchange = () => setWidth(parseFloat(wIn.value));
-
-  body.querySelectorAll('[data-op]').forEach(el => {
-    const which = el.dataset.op;
-    if (which === 'reset') {
-      el.onclick = () => Atlas.apply({ type: 'setBoard',
-        patch: { arrowOpacity: null, arrowActiveOpacity: null } },
-        { label: 'Arrow opacity', reflow: false });
-      return;
-    }
-    const key = which === 'rest' ? 'arrowOpacity' : 'arrowActiveOpacity';
-    // Live while dragging so you can judge it, but only one undo step for the
-    // whole gesture.
-    el.oninput = () => {
-      const v = Math.max(0, Math.min(1, el.valueAsNumber / 100));
-      document.documentElement.style.setProperty(
-        which === 'rest' ? '--arrow-dim' : '--arrow-live', String(v));
-      const label = el.parentElement.querySelector('.num');
-      if (label) label.textContent = Math.round(v * 100) + '%';
-    };
-    el.onchange = () => Atlas.apply({ type: 'setBoard',
-      patch: { [key]: Math.max(0, Math.min(1, el.valueAsNumber / 100)) } },
-      { label: 'Arrow opacity', reflow: false, coalesce: 'arrowop:' + key });
+  body.querySelectorAll('[data-wrap]').forEach(b => b.onclick = () => {
+    if (wrapOn() !== (b.dataset.wrap === '1')) MENU.toggleWrap();
   });
 
-  const setRole = (kind, patch) => {
-    const type = { ...(Atlas.board.type || {}) };
-    type[kind] = { ...roleOf(kind), ...type[kind], ...patch };
-    Atlas.apply({ type: 'setBoard', patch: { type } }, { label: 'Typography' });
-  };
-  body.querySelectorAll('[data-role-family]').forEach(el => el.onchange = () =>
-    setRole(el.dataset.roleFamily, { family: el.value }));
-  body.querySelectorAll('[data-role-weight]').forEach(el => el.onchange = () =>
-    setRole(el.dataset.roleWeight, { weight: +el.value }));
-  body.querySelectorAll('[data-role-size]').forEach(el => el.onchange = () =>
-    setRole(el.dataset.roleSize, { size: Math.max(9, Math.min(120, parseInt(el.value, 10) || 16)) }));
-
-  body.querySelectorAll('[data-theme]').forEach(b => b.onclick = () =>
-    Atlas.apply({ type: 'setTheme', theme: b.dataset.theme }));
-
-  const name = body.querySelector('#boardName');
-  if (name) name.onchange = () => Atlas.apply({ type: 'setBoard', patch: { name: name.value } });
-
-  body.querySelectorAll('[data-openboard]').forEach(r => r.onclick = async () => {
-    if (r.dataset.openboard !== Store.path) UI.go('board', { path: r.dataset.openboard });
-  });
-  body.querySelectorAll('[data-libact]').forEach(b => b.onclick = async () => {
-    if (b.dataset.libact === 'dup') { await Store.duplicateBoard(Store.path); await refreshLibrary(); drawSidebar(); flash('Duplicated'); }
-  });
-  const name2 = body.querySelector('#boardName2');
-  if (name2) name2.onchange = async () => {
-    Atlas.apply({ type: 'setBoard', patch: { name: name2.value } });
-    const r = await Store.renameBoard(Store.path, name2.value);
-    Store.path = r.path; Store.name = r.name; Store.setTitle(r.name);
-    settings.lastBoard = r.path; Store.writeSettings(settings);
-    await refreshLibrary();
-  };
   const reveal = body.querySelector('[data-reveal]');
   if (reveal) reveal.onclick = () => {
     const kind = reveal.dataset.reveal;
@@ -3041,22 +2717,6 @@ const MENU = {
 
   undo: () => Atlas.undo(),
   present: () => Present.start(),
-  revealThemes: () => Themes.reveal(),
-  resetType: () => {
-    Atlas.apply({ type: 'setBoard', patch: { type: {} } }, { label: 'Typography' });
-    flash("Back to the theme's typography");
-  },
-  clearOverrides: () => {
-    // Every card goes back to inheriting. What the theme says is what you see.
-    const strip = list => { for (const k of list) {
-      for (const prop of ['family', 'size', 'weight', 'tone', 'align']) delete k[prop];
-      if (k.children) strip(k.children);
-    }};
-    const cards = c => { strip(c.components); (c.children || []).forEach(cards); };
-    Atlas.board.cards.forEach(cards);
-    Atlas.apply({ type: 'setBoard', patch: {} }, { label: 'Clear text overrides' });
-    flash('Every card now follows the board');
-  },
   togglePush: () => {
     Atlas.apply({ type: 'setBoard', patch: { push: Atlas.board.push === false } }, { label: 'Overlap mode' });
     flash(Atlas.board.push !== false ? 'Cards push each other aside' : 'Cards may overlap');
@@ -3065,7 +2725,7 @@ const MENU = {
     const on = !wrapOn();
     Atlas.apply({ type: 'setBoard', patch: { wrap: on } }, { label: 'Wrapping' });
     flash(on ? 'Long chains wrap to a band below'
-             : 'One strip — the board runs right as far as the chain goes');
+             : 'One row: the board runs right as far as the chain goes');
     camera.fit();
   },
   toggleFlow: () => {
@@ -3075,7 +2735,7 @@ const MENU = {
     // the board you keep, and now you can move things.
     Atlas.apply({ type: 'setBoard', patch: { flow: on } }, { label: 'Layout mode' });
     if (on) { measure(); tidy(); }
-    else flash('Free placement — the board stays as it is, and you can move anything');
+    else flash('Free placement. The board stays as it is, and you can move anything.');
   },
   newWidget: async () => {
     const c = Atlas.sc, k = Atlas.sk;
@@ -3951,7 +3611,7 @@ function wire() {
           if (c) { c.x = p.x; c.y = p.y; }
         }
         positionAll(); renderArrows();
-        flash('The layout holds connected cards — switch to free placement to move it');
+        flash('The layout holds connected cards. Switch to free placement to move it.');
       } else {
         const finals = Atlas.board.cards
           .filter(c => startPositions.has(c.id))
@@ -4011,8 +3671,7 @@ function wire() {
      *
      * A contenteditable accepts whatever HTML the clipboard is carrying — another
      * app's fonts, colours, sizes and links — and the card then shows type nobody
-     * chose, in a board whose whole point is that type is a theme decision. The
-     * model has only ever held text, so only text goes in. insertText rather than
+     * chose. The model has only ever held text, so only text goes in. insertText rather than
      * writing the node ourselves, so the browser's own undo stays in step. */
     if (e.target.hasAttribute?.('contenteditable')) {
       e.preventDefault();
@@ -4267,8 +3926,7 @@ function wire() {
     const startX = e.clientX, startW = side.offsetWidth;
     const move = ev => {
       const w = Math.max(260, Math.min(560, startW - (ev.clientX - startX)));
-      side.style.width = w + 'px';
-      document.getElementById('toggleSide').style.right = (w + 16) + 'px';
+      document.documentElement.style.setProperty('--side-w', w + 'px');
     };
     const up = () => { removeEventListener('pointermove', move); removeEventListener('pointerup', up); };
     addEventListener('pointermove', move); addEventListener('pointerup', up);
@@ -4569,6 +4227,29 @@ function setReadonly(on) {
   document.getElementById('readonly').hidden = !on;
 }
 
+/* The app's typefaces, named by the page around the frame: the same files the app
+   uses, so they are usually in the browser's cache already. Cards are measured to
+   lay the board out, so it waits for the text face before it opens, but never long. */
+async function loadFonts(fonts) {
+  const waits = [];
+  for (const f of Array.isArray(fonts) ? fonts : []) {
+    try {
+      const face = new FontFace(String(f.family), `url(${JSON.stringify(String(f.url))})`,
+        { weight: String(f.weight || 'normal'), unicodeRange: String(f.unicodeRange || 'U+0-10FFFF'), display: 'block' });
+      document.fonts.add(face);
+      if (f.wait) waits.push(face.load().catch(() => null));
+    } catch {
+      // A face that cannot be made leaves the system font in its place.
+    }
+  }
+  await Promise.race([Promise.all(waits), new Promise(r => setTimeout(r, 1500))]);
+}
+
+/** Light or dark, as the app is. */
+function setDark(on) {
+  document.documentElement.classList.toggle('dark', !!on);
+}
+
 /* Inside the hub the page around the frame says which board to open, keeps us
    fed with everyone else's ops and the media URLs, and sends commands from its
    header (Present, Undo…). */
@@ -4578,8 +4259,6 @@ async function boot() {
   camera.apply();
   settings = await Store.readSettings();
   UI.settings = settings;
-  await Themes.load();
-  Themes.apply('brutalist');
   paintSidebar(settings.side !== 'open');
   document.getElementById('keys').hidden = false;
   document.getElementById('keysHead').onclick = () => showKeys();
@@ -4602,6 +4281,7 @@ async function boot() {
   Bridge.on('readonly', setReadonly);
   Bridge.on('boards', (list) => { UI.lib.index = list; });
   Bridge.on('flush', () => Atlas.flush());
+  Bridge.on('dark', setDark);
   // What the page needs to store a snapshot with the right cursor, read at the moment the snapshot is taken.
   Store.snapshotMeta = () => ({ at: Atlas.cursor, pending: Atlas.unconfirmed() });
 
@@ -4609,8 +4289,10 @@ async function boot() {
   Object.assign(Store.media, hello.media || {});
   UI.lib.index = hello.boards || [];
   setReadonly(!hello.canEdit);
+  if (typeof hello.dark === 'boolean') setDark(hello.dark);
+  await loadFonts(hello.fonts);
   await openBoard(hello.boardId);
-  Bridge.tell('ready', { theme: Atlas.board?.theme });
+  Bridge.tell('ready', true);
 }
 
 window.Atlas = Atlas;

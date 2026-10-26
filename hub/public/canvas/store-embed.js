@@ -3,14 +3,11 @@
  * against, backed by the page around it (bridge.js) instead of a native shell.
  */
 const Store = {
-  native: true, // themes are built in here; nothing is written to disk
   path: null, // the board id
   name: 'Untitled board',
   media: {}, // media name -> URL, kept current by the page
 
   async call(method, params) {
-    if (method === 'themes.list') return [];
-    if (method === 'themes.write' || method === 'themes.delete' || method === 'themes.reveal') return null;
     return Bridge.call(method, params);
   },
 

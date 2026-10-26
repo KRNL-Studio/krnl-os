@@ -359,7 +359,7 @@ const Present = {
       <span class="pcount">${this.i + 1} / ${total}</span>
       <button class="b ico" data-p="next" aria-label="Next card" title="Forward (→)">›</button>
       ${s?.reveals ? `<span class="pdot">${this.revealed}/${s.reveals} revealed</span>` : ''}
-      ${branches ? `<span class="sep"></span><span class="pdot">${s.back ? 'back at the fork' : 'a fork'} — press ${
+      ${branches ? `<span class="sep"></span><span class="pdot">${s.back ? 'Back at the fork' : 'A fork'}: press ${
         Array.from({ length: branches }, (_, n) => n + 1).join(' or ')} to choose</span>` : ''}
       ${branches ? s.branchStarts.map((_, i) => `<button class="b" data-branch="${i}">Branch ${i + 1}</button>`).join('') : ''}
       <span class="sep"></span>

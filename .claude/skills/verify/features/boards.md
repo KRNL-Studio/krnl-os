@@ -37,6 +37,21 @@ order wins; unconfirmed changes go back on top) and `Atlas.receive` in `app.js`.
 `hub/tests/canvasRebase.test.ts`. Reach the canvas of a page with `p.frames().find((f) => f.url().includes('/canvas/'))`
 and read the model with `frame.evaluate(() => Atlas.component('cardA', 'k1').text)`.
 
+## The look
+
+A board has one look, the app's (KOB-112): Geist, the shadcn tokens, light and dark. There are no
+themes. A card has three choices, all in the sidebar's Selection tab: Colour (six swatches, buttons
+named White, Yellow, Green, Blue, Pink, Grey), a "Border" switch (`getByRole('switch', { name: 'Border' })`)
+and Text size (buttons named Small, Medium, Large; on a selected part it sizes that part, on a card
+every text part). The sidebar starts hidden: click `#toggleSide`. The tokens are copied into
+`hub/public/canvas/style.css`; `hub/tests/canvas-look.test.ts` fails when a copy drifts from
+`src/index.css`. The host pushes dark mode (`push('dark', …)`) and the fonts (`hello.fonts`) into the frame.
+
+`node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/journeys/board-look.mjs`
+opens a board saved with a theme and typography of its own and checks it renders in the app's look
+with those fields untouched, that each choice works and undoes, that `setTheme` still replays and
+changes nothing, and that the board follows the app into dark mode live and after a reload.
+
 ## Gotchas
 
 - The canvas is an iframe: reach it with `page.frameLocator('iframe')`. Its handles are not
