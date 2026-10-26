@@ -62,6 +62,19 @@ test.each(SECRETS)('%s is taken out', (_name, sample, core) => {
   expect(text.endsWith(' after') || text.endsWith(']')).toBe(true);
 });
 
+// KOB-64: a key that ends a sentence or sits in brackets or quotes is still a key.
+test.each(['.', ',', ')', '"', "'", '!', '?', ';', ':', ''])('an AWS secret key followed by %j is taken out', (after) => {
+  const key = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY';
+  const { text } = redact(`the secret is ${key}${after}`);
+  expect(text).toBe(`the secret is [redacted]${after}`);
+  expect(redact(`(${key}${after}) next`).text).not.toContain('K7MDENG');
+});
+
+test('forty base64 characters that carry on past a dot are part of something longer, and stay', () => {
+  for (const text of ['wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY.ts', 'see wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY.d0c here'])
+    expect(redact(text), text).toEqual({ text, redacted: 0 });
+});
+
 test('redacting again changes nothing, so the server can run what the importer already ran', () => {
   for (const [name, sample] of SECRETS) {
     const once = redact(`note: ${sample}\nand ${sample}`);
