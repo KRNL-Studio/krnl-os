@@ -5,7 +5,7 @@ import { ConvexError } from 'convex/values';
 import { decodeJwt, decodeProtectedHeader, jwtVerify } from 'jose';
 import postgres from 'postgres';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
-import { api } from './_generated/api';
+import { api, internal } from './_generated/api';
 import type { Id } from './_generated/dataModel';
 import { seal, unseal } from './lib/whatChanged';
 import { MAX_PRODUCTS, linksOf } from './whatChanged';
@@ -917,6 +917,28 @@ test('once what changed? has been asked, what it did is kept, even if the admin 
   await again;
   // The token what changed? made in place of the old one is the one saved, and the one live.
   expect(w.standin.liveTokens().map((t) => t.token)).toEqual([await tokenOf(w, a.productId)]);
+});
+
+test('a save that changed nothing in what changed? checks the person’s rights in the write itself, as a self-hosted link does', async () => {
+  const w = await world();
+  const bea = w.memberOf[PEOPLE.bea.sub];
+  const put = { origin: CHANGES, productId: 'prod_typed', credential: seal('wc_typed', w.projectId) };
+  const save = (changedThere: boolean) => w.bea.mutation(internal.whatChanged.save, { projectId: w.projectId, lease: 'mine', changedThere, put });
+  await w.t.run((ctx) => ctx.db.patch('projects', w.projectId, { whatChangedLease: { id: 'mine', until: Date.now() + 60_000 } }));
+  // Bea holds the lease, but is made a member, then a guest, then removed before her link is written.
+  for (const lose of [
+    () => w.asha.mutation(api.members.setRole, { memberId: bea, role: 'member' }),
+    () => w.asha.mutation(api.members.setRole, { memberId: bea, role: 'guest' }),
+    () => w.asha.mutation(api.members.remove, { memberId: bea }),
+  ]) {
+    await w.asha.mutation(api.members.setRole, { memberId: bea, role: 'admin' }).catch(() => undefined);
+    await lose();
+    await expect(save(false)).rejects.toThrow();
+    expect(await w.links()).toEqual([]);
+  }
+  // A save after what changed? made or revoked a token keeps that, whoever the person is now.
+  await save(true);
+  expect((await w.links()).map((l) => l.productId)).toEqual(['prod_typed']);
 });
 
 test('a change whose turn was taken while WorkOS answered stops before what changed? is asked, and the newer change keeps its token', async () => {

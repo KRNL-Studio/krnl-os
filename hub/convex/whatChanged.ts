@@ -125,10 +125,10 @@ export const claim = internalMutation({
     return links;
   },
 });
-/** Checked by a change after its slow first steps and just before it changes something: in what changed? (making or
- *  revoking a token) or, for a self-hosted link, in the project. The person must still manage the project, and the
- *  lease must still be theirs with time for what comes next. So someone made a member meanwhile changes nothing, and
- *  a change that outlived its lease stops before it can undo the one that took over. */
+/** Checked by a change after its slow first steps and just before it asks what changed? to make or revoke a token.
+ *  The person must still manage the project, and the lease must still be theirs with time for what comes next. So
+ *  someone made a member meanwhile changes nothing there, and a change that outlived its lease stops before it can
+ *  undo the one that took over. */
 export const proceed = internalQuery({
   args: { projectId: v.id('projects'), lease: v.string() },
   returns: v.null(),
@@ -166,14 +166,23 @@ async function leased<T>(
 }
 
 /** Puts one link in (in place of the one for the same product, so the switcher keeps its order), takes one out, or
- *  both, for the change holding `lease`. A change whose lease ran out and was taken by another saves nothing. Rights
- *  are not checked again: `proceed` checked them just before what changed? was asked, and what it did then is kept,
- *  since the token it replaced or revoked is already gone there. */
+ *  both, for the change holding `lease`. A change whose lease ran out and was taken by another saves nothing.
+ *  `changedThere` says whether what changed? has already made or revoked a token for this save. Then the person's
+ *  rights are not checked again: `proceed` checked them just before, and what was done there is kept, since the token
+ *  it replaced or revoked is already gone. Otherwise they are checked here, in the write. */
 export const save = internalMutation({
-  args: { projectId: v.id('projects'), lease: v.string(), put: v.optional(whatChangedLink), drop: v.optional(v.string()) },
+  args: {
+    projectId: v.id('projects'),
+    lease: v.string(),
+    changedThere: v.boolean(),
+    put: v.optional(whatChangedLink),
+    drop: v.optional(v.string()),
+  },
   returns: v.null(),
-  handler: async (ctx, { projectId, lease, put, drop }) => {
-    const project = await ctx.db.get('projects', projectId);
+  handler: async (ctx, { projectId, lease, changedThere, put, drop }) => {
+    const r = changedThere ? null : await rights(ctx, projectId);
+    if (r && !r.canManage) fail('forbidden', 'Only an owner or admin can link a product');
+    const project = r?.project ?? (await ctx.db.get('projects', projectId));
     if (!project) fail('not_found', 'No such project');
     if (project.whatChangedLease?.id !== lease) fail('conflict', BUSY);
     let links = linksOf(project).filter((l) => l.productId !== drop);
@@ -233,10 +242,11 @@ export const link = action({
       if (!Array.isArray(products)) fail('service_unreachable', LINK_MESSAGES.notWhatChanged);
       if (products.length > 1) fail('token_scope', LINK_MESSAGES.tokenMoreProducts);
       if (products.length !== 1 || products[0].id !== args.productId) fail('token_scope', LINK_MESSAGES.tokenOtherProduct);
-      await ctx.runQuery(internal.whatChanged.proceed, { projectId: args.projectId, lease });
+      // Nothing was changed in what changed?, so the person's rights are checked again in the write.
       await ctx.runMutation(internal.whatChanged.save, {
         projectId: args.projectId,
         lease,
+        changedThere: false,
         put: { origin, productId: args.productId, credential: seal(args.token, args.projectId), ...nameOf(result.data, args.productId) },
       });
       return null;
@@ -435,6 +445,7 @@ export const enable = action({
         await ctx.runMutation(internal.whatChanged.save, {
           projectId,
           lease,
+          changedThere: true,
           put: {
             origin: s.p.origin,
             productId: made.productId,
@@ -482,7 +493,7 @@ export const unlink = action({
       const s = await tryOpen(ctx, args.projectId);
       await ctx.runQuery(internal.whatChanged.proceed, { projectId: args.projectId, lease });
       const revoked = await revokeLinkToken(s, link, args.projectId);
-      await ctx.runMutation(internal.whatChanged.save, { projectId: args.projectId, lease, drop: link.productId });
+      await ctx.runMutation(internal.whatChanged.save, { projectId: args.projectId, lease, changedThere: revoked, drop: link.productId });
       return { revoked, notice: revoked ? null : PROVISION_MESSAGES.notRevoked };
     });
   },
