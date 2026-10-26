@@ -17,7 +17,8 @@ badge. Nothing is deleted.
 - `inbox-mark-all` Mark all as done confirms the count and moves exactly the rows on screen (not snoozed
   or Older ones), with Undo.
 - `inbox-done` lists the ones dealt with; Move back to open returns one.
-- `inbox-item` opens the message, issue, page or run an item points to.
+- `inbox-item` opens the message, issue, page or run an item points to. A mention in a page opens it at
+  the block that names you (`?block=<id>`); `doc-mentions.mjs` in `knowledge.md` drives it.
 - `no-one-asked` a question that mentions nobody who can see it reaches no inbox, and its chip in chat
   says "No one asked" instead of "Needs a reply".
 

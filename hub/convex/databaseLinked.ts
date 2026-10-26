@@ -8,6 +8,7 @@ import { takeVisible } from './lib/scan';
 import { assertComputedVisible, computedReferences, prepareLocalComputed } from './lib/databaseComputed';
 import { cleanConfig, validateConfig } from './lib/databaseValues';
 import { blocksToMarkdown, type Block } from './lib/blocknote';
+import { withCurrentNames } from './lib/docMentions';
 import { requestForView } from '../shared/databaseViewRequest';
 import type { ViewConfig } from '../shared/databases';
 
@@ -162,7 +163,8 @@ export const describe = internalMutation({
       }
       return results;
     };
-    const blocks = await map(a.blocks);
+    // Mentions name people as they are called now (KOB-60), as the page does.
+    const blocks = await withCurrentNames(ctx, me, await map(a.blocks));
     return { blocks, markdown: blocksToMarkdown(blocks) };
   },
 });
