@@ -20,10 +20,6 @@ const HEX40_CONTEXT =
 // which takes time in the square of its length on text that has no = or : after it.
 const OP = '\\s*(?:["\']\\s*)?[:=]\\s*["\']?';
 const VALUE = (min) => `(?!\\[redacted\\])([^\\s"'\`,;)}\\]]{${min},})`;
-// What a rule leaves in place of a secret. Redacting again must change nothing, so a token's edges treat one
-// like the token characters it replaced, and a named value with one in it was already dealt with.
-const LEFT = '\\[(?:redacted|blob)\\]';
-const fresh = (value) => !/\[(?:redacted|blob)/.test(value);
 /** What follows "password:" that is a word of the language, or of the code, and not a password. */
 const NOT_A_PASSWORD = /^(?:true|false|null|none|undefined|string|number|boolean|required|optional|hidden|empty|input|text|field|here|your|the|this|that|and|for|with)$/i;
 /** A value that is code reading a secret from somewhere, not the secret. */
@@ -36,7 +32,7 @@ export const RULES = [
   // Keys and tokens that begin with their provider's name.
   {
     re: new RegExp(
-      `(?<![A-Za-z0-9_-]|${LEFT})(?:` +
+      '(?<![A-Za-z0-9_-])(?:' +
         [
           'sk-ant-[A-Za-z0-9_-]{20,}',
           'sk-(?:proj-|live-|test-|or-v1-)?[A-Za-z0-9_-]{24,}',
@@ -64,14 +60,14 @@ export const RULES = [
           'lin_api_[A-Za-z0-9]{30,}',
           '(?:secret_|ntn_)[A-Za-z0-9]{36,}',
         ].join('|') +
-        `)(?![A-Za-z0-9_-]|${LEFT})`,
+        ')(?![A-Za-z0-9_-])',
       'g',
     ),
     to: () => '[redacted]',
   },
   // JWTs, signed or not: three parts that begin with the base64 of `{"`. One begins only where a run of token
   // characters does, or every eyJ in a long run would start a match that reads to its end.
-  { re: new RegExp(`(?<![A-Za-z0-9_-]|${LEFT})eyJ[A-Za-z0-9_-]{5,}\\.[A-Za-z0-9_-]{2,}(?:\\.[A-Za-z0-9_-]*){1,4}`, 'g'), to: () => '[redacted]' },
+  { re: /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{2,}(?:\.[A-Za-z0-9_-]*){1,4}/g, to: () => '[redacted]' },
   // KRNL OS device keys, Convex deploy keys.
   { re: /\batlas_[A-Za-z0-9_-]{30,}|\b(?:prod|dev|preview):[a-z0-9-]+\|[A-Za-z0-9+/=_-]{20,}/g, to: () => '[redacted]' },
   { re: /\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{20,}/g, to: (m) => `${m[1]} [redacted]` },
@@ -85,54 +81,55 @@ export const RULES = [
       'gi',
     ),
     to: (m) => `${m[1]}[redacted]`,
-    when: (m) => fresh(m[2]) && !NOT_A_PASSWORD.test(m[2]) && (m[1].includes('=') || m[2].length >= 8 || /["']$/.test(m[1]) || /[\d!-/:-@[-`{-~]/.test(m[2])),
+    when: (m) => !NOT_A_PASSWORD.test(m[2]) && (m[1].includes('=') || m[2].length >= 8 || /["']$/.test(m[1]) || /[\d!-/:-@[-`{-~]/.test(m[2])),
   },
   // Anything else named for a secret. Under eight characters it is more likely a label than a secret.
   {
     re: new RegExp(`\\b([A-Za-z0-9_]{0,40}(?:API_?KEY|SECRET|TOKEN|PRIVATE_?KEY|ACCESS_?KEY|CREDENTIALS?)[A-Za-z0-9_]{0,40}${OP})${VALUE(8)}`, 'gi'),
     to: (m) => `${m[1]}[redacted]`,
-    when: (m) => fresh(m[2]) && !CODE.test(m[2]),
+    when: (m) => !CODE.test(m[2]),
   },
   // A name that has KEY as a word of its own (STRIPE_KEY, signing-key, apiKey), but not keyboard or monkey.
   {
     re: new RegExp(`\\b((?:[A-Za-z0-9]{1,20}_){0,4}KEY(?:_[A-Za-z0-9]{1,20}){0,4}${OP})${VALUE(8)}`, 'gi'),
     to: (m) => `${m[1]}[redacted]`,
-    when: (m) => fresh(m[2]) && !CODE.test(m[2]),
+    when: (m) => !CODE.test(m[2]),
   },
   {
     re: new RegExp(`\\b([a-z][A-Za-z0-9]{0,40}Key(?![a-z])${OP})${VALUE(8)}`, 'g'),
     to: (m) => `${m[1]}[redacted]`,
-    when: (m) => fresh(m[2]) && !CODE.test(m[2]),
+    when: (m) => !CODE.test(m[2]),
   },
   // Command-line flags: --password hunter2, --token=abc12345.
   {
     re: /(--(?:password|passwd|pass|passphrase|token|secret|api-?key|access-?key|auth-?token)(?:=|\s+)["']?)(?!\[redacted\])[^\s"'`;|&]{3,}/gi,
     to: (m) => `${m[1]}[redacted]`,
-    when: (m) => fresh(m[0].slice(m[1].length)),
   },
   // "the password is hunter2", "Password: Tr0ub4dor&3". In a sentence a plain word is probably not
   // one ("the password is required"), so an unquoted value needs a digit or a symbol.
   {
     re: /\b((?:pass(?:word|wd|phrase|code)|pwd)\s*(?:is|was|:)\s+)(["'`]?)(?!\[redacted\])([^\s"'`,;]{3,})\2/gi,
     to: (m) => `${m[1]}${m[2]}[redacted]${m[2]}`,
-    when: (m) => fresh(m[3]) && (m[2] !== '' || /[\d!-/:-@[-`{-~]/.test(m[3])),
+    when: (m) => m[2] !== '' || /[\d!-/:-@[-`{-~]/.test(m[3]),
   },
   // An AWS secret access key: forty base64 characters, with a / or a + that a path or a word would not have.
   // A dot after it ends a sentence; a dot with more after it (a file name, a longer token) does not (KOB-64).
+  // Nor does a dot before [redacted] or [blob]: what another rule took out there was more of the same run, and
+  // reading it as the end of a sentence would take the key out only on a second run.
   {
-    re: new RegExp(`(?<![A-Za-z0-9/+=_.-]|${LEFT})[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+=_-]|${LEFT}|\\.(?:[A-Za-z0-9/+=_-]|${LEFT}))`, 'g'),
+    re: /(?<![A-Za-z0-9/+=_.-])[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+=_-]|\.(?:[A-Za-z0-9/+=_-]|\[(?:redacted|blob)\]))/g,
     to: () => '[redacted]',
     when: (m) => /[A-Z]/.test(m[0]) && /[a-z]/.test(m[0]) && /\d/.test(m[0]) && /[/+]/.test(m[0]) && !/[a-z]{7}/.test(m[0]),
   },
   // Forty lowercase hex digits on their own look like a key. A commit id is the same shape, so one that
   // follows a word like "commit" or "sha" is left alone.
   {
-    re: new RegExp(`(?<![A-Za-z0-9_-]|${LEFT})[0-9a-f]{40}(?![A-Za-z0-9_-]|${LEFT})`, 'g'),
+    re: /(?<![A-Za-z0-9_-])[0-9a-f]{40}(?![A-Za-z0-9_-])/g,
     to: () => '[redacted]',
     when: (m, text) => /\d/.test(m[0]) && /[a-f]/.test(m[0]) && new Set(m[0]).size >= 6 && !HEX40_CONTEXT.test(text.slice(Math.max(0, m.index - 24), m.index)),
   },
   // Any long mixed-case token.
-  { re: new RegExp(`(?<![\\w/.-]|${LEFT})(?=[\\w-]*[A-Z])(?=[\\w-]*[a-z])(?=[\\w-]*\\d)[\\w-]{32,}(?![\\w/.-]|${LEFT})`, 'g'), to: () => '[redacted]' },
+  { re: /(?<![\w/.-])(?=[\w-]*[A-Z])(?=[\w-]*[a-z])(?=[\w-]*\d)[\w-]{32,}(?![\w/.-])/g, to: () => '[redacted]' },
 ];
 
 /** The patterns alone, for the places that only need to look. */
