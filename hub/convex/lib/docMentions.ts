@@ -5,6 +5,7 @@ import type { Doc, Id } from '../_generated/dataModel';
 import { access, foldersOf, seesOwn, type Place } from './access';
 import { directoryOf } from './directory';
 import { notify } from './notify';
+import { deviceFor } from './runPolicy';
 
 /** The most people one change can tell. A page that names more at once tells the first ones. */
 export const MENTIONS_TOLD = 50;
@@ -47,22 +48,19 @@ export function mentionsIn(blocks: unknown) {
   return out;
 }
 
-/** A block's words, with each mention as @Name, for the inbox preview. */
+/** A block's words, with each mention as @Name, for the inbox preview. A table's cells are joined with spaces. */
 function blockText(blocks: unknown, blockId: string): string {
-  const text = (value: unknown): string =>
-    Array.isArray(value)
-      ? (value as (Node & { text?: unknown; props?: { name?: unknown } })[])
-          .map((c) =>
-            typeof c === 'string'
-              ? c
-              : c?.type === 'mention'
-                ? `@${typeof c.props?.name === 'string' ? c.props.name : ''}`
-                : typeof c?.text === 'string'
-                  ? c.text
-                  : text(c?.content),
-          )
-          .join('')
-      : '';
+  const text = (value: unknown): string => {
+    if (typeof value === 'string') return value;
+    if (Array.isArray(value)) return value.map(text).join('');
+    if (!value || typeof value !== 'object') return '';
+    const c = value as Node & { text?: unknown; props?: { name?: unknown } };
+    if (c.type === 'mention') return `@${typeof c.props?.name === 'string' ? c.props.name : ''}`;
+    if (typeof c.text === 'string') return c.text;
+    if (Array.isArray(c.rows)) return c.rows.map(text).join(' ');
+    if (Array.isArray(c.cells)) return c.cells.map(text).join(' ');
+    return text(c.content);
+  };
   const find = (value: unknown): string | undefined => {
     if (!Array.isArray(value)) return undefined;
     for (const block of value as Node[]) {
@@ -75,10 +73,20 @@ function blockText(blocks: unknown, blockId: string): string {
   return (find(blocks) ?? '').trim();
 }
 
+/** Whether a member could read the page on their own. An agent reads through its device's owner, so the owner must
+ *  reach it too; runs that narrow the agent come and go, so they don't count here. */
+export async function readsOnOwn(ctx: QueryCtx, folders: Awaited<ReturnType<typeof foldersOf>>, m: Doc<'members'>, place: Place) {
+  if (!(await seesOwn(ctx, folders, m, place, 'docs'))) return false;
+  if (m.kind !== 'agent') return true;
+  const device = await deviceFor(ctx, m);
+  return !!device && (await seesOwn(ctx, folders, device.owner, place, 'docs'));
+}
+
 /** Tell each member a change names more often than the page did before: once, linking to the first
  *  block where they are named more. So a change that keeps a mention, moves it or splits its paragraph
- *  tells nobody again. Only a member who could read the page on their own is told, and notify() never
- *  tells the writer about themselves or an archived agent. */
+ *  tells nobody again; one that names them where the page had stopped naming them tells them again.
+ *  Only a member who could read the page on their own is told, and notify() never tells the writer about
+ *  themselves or an archived agent. A restore calls nothing here (recordDocument). */
 export async function notifyMentions(
   ctx: MutationCtx,
   doc: Doc<'docs'>,
@@ -97,7 +105,7 @@ export async function notifyMentions(
     if (!member || member.workspaceId !== doc.workspaceId || member._id === by) continue;
     // A page that cannot be placed (its database is gone) counts as restricted, and saving it still works.
     place ??= await access(ctx, member).listPlace(doc);
-    if (!(await seesOwn(ctx, await foldersOf(ctx, doc.workspaceId), member, place, 'docs'))) continue;
+    if (!(await readsOnOwn(ctx, await foldersOf(ctx, doc.workspaceId), member, place))) continue;
     if (++told > MENTIONS_TOLD) break;
     const blockId = [...now.blocks].find(([block, n]) => n > (then?.blocks.get(block) ?? 0))?.[0] || undefined;
     await notify(ctx, member._id, {
@@ -113,7 +121,8 @@ export async function notifyMentions(
 }
 
 /** The blocks with each mention showing the member's name now, for a reader who may see them, so a page
- *  read as Markdown names people as the page does after a rename. Others keep the name they were named by. */
+ *  read as Markdown names people as the page does after a rename. Someone who has left, an archived agent,
+ *  or anyone the reader may not see keeps the name they were named by. */
 export async function withCurrentNames<B>(ctx: QueryCtx, me: Doc<'members'>, blocks: B[]): Promise<B[]> {
   const sees = await directoryOf(ctx, me);
   const names = new Map<string, string | null>();
@@ -121,7 +130,9 @@ export async function withCurrentNames<B>(ctx: QueryCtx, me: Doc<'members'>, blo
     if (!names.has(memberId)) {
       const id = ctx.db.normalizeId('members', memberId);
       const m = id ? await ctx.db.get('members', id) : null;
-      names.set(memberId, m && m.workspaceId === me.workspaceId && (!sees || (await sees(m))) ? m.name : null);
+      // As the picker and the page's chips: only a current member, not one who left or an archived agent.
+      const current = m && m.workspaceId === me.workspaceId && !m.removed && m.archivedAt === undefined;
+      names.set(memberId, current && (!sees || (await sees(m))) ? m.name : null);
     }
     return names.get(memberId);
   };

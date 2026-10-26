@@ -4,8 +4,9 @@ import type { MutationCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { internal } from './_generated/api';
 import schema from './schema';
-import { access, assertCanAt, atLeast, currentMembers, fail, foldersOf, memberOf, requireMember, seesOwn, UNRESOLVED, type Place } from './lib/access';
+import { access, assertCanAt, atLeast, currentMembers, fail, foldersOf, memberOf, requireMember, UNRESOLVED, type Place } from './lib/access';
 import { directoryOf } from './lib/directory';
+import { readsOnOwn } from './lib/docMentions';
 import { takeVisible } from './lib/scan';
 import { visibleFolder } from './folders';
 import { revisionContent } from './lib/revisions';
@@ -109,7 +110,7 @@ export const mentionable = query({
       const { rows } = await takeVisible(
         currentMembers(ctx, doc.workspaceId, kind),
         500,
-        async (m) => (!sees || (await sees(m))) && (await seesOwn(ctx, folders, m, place, 'docs')),
+        async (m) => (!sees || (await sees(m))) && (await readsOnOwn(ctx, folders, m, place)),
       );
       for (const m of rows) {
         const user = m.userId ? await ctx.db.get('users', m.userId) : null;

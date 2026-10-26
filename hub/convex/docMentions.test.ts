@@ -162,6 +162,74 @@ test('an agent imports a page that names someone, and export and doc_read give t
   expect((await w.priya.who.query(api.inbox.list, { workspaceId: w.ws })).filter((i) => i.n.kind === 'mention' && i.n.docId === imported.id)).toHaveLength(1);
 });
 
+/** The page's Markdown, written by `who` (the owner unless given) over whatever revision it is at. */
+const writeAs = async (w: Awaited<ReturnType<typeof world>>, markdown: string, who: Who = w.owner) => {
+  const { revision } = (await w.owner.query(api.docs.get, { docId: w.docId }))!.doc;
+  return await who.action(api.docs.write, { docId: w.docId, markdown, expectedRevision: revision });
+};
+
+test('restoring an earlier revision names nobody anew: they were told when it was first written', async () => {
+  const w = await world();
+  await writeAs(w, `[@Priya](mention:${w.priya.id}) please review the venue.\n`);
+  const named = (await w.owner.query(api.docs.get, { docId: w.docId }))!.doc.revision;
+  // Someone else takes the mention out, so the earlier revision is kept apart from this one.
+  await writeAs(w, 'No longer assigned.\n', w.client.who);
+  expect(await w.mentions(w.priya.who)).toHaveLength(1);
+  const { revision } = (await w.owner.query(api.docs.get, { docId: w.docId }))!.doc;
+  await w.owner.action(api.docs.restore, { docId: w.docId, revision: named, expectedRevision: revision });
+  expect((await w.owner.action(internal.docsNode.readDocument, { docId: w.docId })).markdown).toContain(`mention:${w.priya.id}`);
+  expect(await w.mentions(w.priya.who)).toHaveLength(1);
+  // Naming her again by hand, after the page had stopped naming her, is a new mention.
+  await writeAs(w, 'No longer assigned.\n');
+  await writeAs(w, `[@Priya](mention:${w.priya.id}) after all.\n`);
+  expect(await w.mentions(w.priya.who)).toHaveLength(2);
+});
+
+test('someone who has left keeps the name they were named by, in Markdown as on the page', async () => {
+  const w = await world();
+  await writeAs(w, `[@Priya](mention:${w.priya.id}) please review.\n`);
+  await w.owner.mutation(api.members.remove, { memberId: w.priya.id });
+  await w.priya.who.mutation(api.users.rename, { name: 'Private name after leaving' });
+  const read = await w.owner.action(internal.docsNode.readDocument, { docId: w.docId });
+  expect(read.markdown).toBe(`[@Priya](mention:${w.priya.id}) please review.\n`);
+});
+
+test('an agent is offered and told only when its device owner can read the page too', async () => {
+  const w = await world();
+  await w.owner.mutation(api.members.setRole, { memberId: w.priya.id, role: 'admin' });
+  const key = await w.priya.who.mutation(api.keys.create, { workspaceId: w.ws, label: 'Review device' });
+  const call = async (action: string, args: Record<string, unknown> = {}) => {
+    const r = await w.t.fetch('/api/agent', { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${key.key}` }, body: JSON.stringify({ agent: 'review@device', action, args }) });
+    return { status: r.status, ...((await r.json()) as { error?: unknown; result?: any }) };
+  };
+  try {
+    await call('checkin');
+    const agent = (await w.owner.query(api.members.list, { workspaceId: w.ws })).find((x) => x.member.name === 'review@device')!.member;
+    const offered = async () => (await w.owner.query(api.docs.mentionable, { docId: w.docId })).map((c) => c.id);
+    expect(await offered()).toContain(agent._id);
+    // A folder the agent is let into but its owner, no longer an admin, is not.
+    const folder = await w.owner.mutation(api.folders.create, { projectId: w.vale, name: 'Restricted' });
+    await w.owner.mutation(api.folders.setAccess, { folderId: folder, members: [agent._id] });
+    await w.owner.mutation(api.folders.file, { kind: 'doc', id: w.docId, folderId: folder });
+    await w.owner.mutation(api.members.setRole, { memberId: w.priya.id, role: 'member' });
+    expect((await call('doc_read', { id: w.docId })).error).toBeDefined();
+    expect(await offered()).not.toContain(agent._id);
+    await writeAs(w, `[@review](mention:${agent._id}) please check.\n`);
+    const rows = await w.t.run((ctx) => ctx.db.query('notifications').collect());
+    expect(rows.filter((n) => n.docId === w.docId).map((n) => n.recipientId)).toEqual([]);
+  } finally {
+    await w.owner.mutation(api.keys.revoke, { keyId: key.id });
+  }
+});
+
+test('a mention in a table tells them once, with the row as the preview', async () => {
+  const w = await world();
+  await writeAs(w, `| Who | Task |\n| --- | --- |\n| [@Priya](mention:${w.priya.id}) | Review payroll |\n`);
+  const [item, ...more] = await w.mentions(w.priya.who);
+  expect(more).toEqual([]);
+  expect(item.n.preview).toBe('Who Task @Priya Review payroll');
+});
+
 test('a mention must name a member id and nothing else', async () => {
   const w = await world();
   const before = (await w.owner.query(api.docs.get, { docId: w.docId }))!.doc;
