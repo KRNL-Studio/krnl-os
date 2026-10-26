@@ -760,14 +760,101 @@ test('a product linked by hand is added beside the others, and linking it again 
   expect(unseal(links[1].credential, w.projectId)).toBe(second);
 });
 
-test('two products enabled at once are both kept', async () => {
+/** Holds what changed?'s answer to the first `command`, after it has acted on it, until `go` is called. */
+function holdAnswer(w: World, command: string) {
+  let reachedIt!: () => void;
+  let go!: () => void;
+  const reached = new Promise<void>((resolve) => (reachedIt = resolve));
+  const released = new Promise<void>((resolve) => (go = resolve));
+  const handle = w.standin.handle;
+  let held = false;
+  w.standin.handle = async (request: Request) => {
+    const response = await handle(request);
+    if (!held && w.standin.calls.at(-1)?.command === command) {
+      held = true;
+      reachedIt();
+      await released;
+    }
+    return response;
+  };
+  return { reached, go };
+}
+const lease = async (w: World) => (await w.t.run((ctx) => ctx.db.get('projects', w.projectId)))!.whatChangedLease;
+const tokenOf = async (w: World, productId: string) => unseal((await w.links()).find((l) => l.productId === productId)!.credential, w.projectId);
+
+test('one change to a project’s products goes at a time: the next is refused before what changed? is asked, then goes ahead', async () => {
   const w = await world();
-  const [a, b] = await Promise.all([
-    w.asha.action(api.whatChanged.enable, enableArgs(w, { slug: 'usage-meter', name: 'Usage Meter' })),
-    w.asha.action(api.whatChanged.enable, enableArgs(w, { slug: 'clipbubble', name: 'ClipBubble' })),
-  ]);
-  expect((await w.links()).map((l) => l.productId).sort()).toEqual([a.productId, b.productId].sort());
+  const a = await w.asha.action(api.whatChanged.enable, enableArgs(w, { slug: 'usage-meter', name: 'Usage Meter' }));
+  // Enabling Usage Meter again: what changed? has made the new token, and its answer is on the way.
+  const hold = holdAnswer(w, 'product.enable');
+  const again = w.asha.action(api.whatChanged.enable, enableArgs(w, { productId: a.productId }));
+  await hold.reached;
+  const asked = w.standin.calls.length;
+  await expect(w.bea.action(api.whatChanged.enable, enableArgs(w, { productId: a.productId }))).rejects.toThrow(/still going/);
+  await expect(w.bea.action(api.whatChanged.enable, enableArgs(w, { slug: 'clipbubble', name: 'ClipBubble' }))).rejects.toThrow(/still going/);
+  await expect(w.asha.action(api.whatChanged.unlink, { projectId: w.projectId, productId: a.productId })).rejects.toThrow(/still going/);
+  await expect(w.asha.action(api.whatChanged.link, { projectId: w.projectId, origin: CHANGES, productId: a.productId, token: 'wc_typed' })).rejects.toThrow(/still going/);
+  expect(w.standin.calls.length).toBe(asked);
+  hold.go();
+  await again;
+  // The link holds the token what changed? made last, and it is the one live.
+  expect(w.standin.liveTokens().map((t) => t.token)).toEqual([await tokenOf(w, a.productId)]);
+  expect(await lease(w)).toBeUndefined();
+  const b = await w.asha.action(api.whatChanged.enable, enableArgs(w, { slug: 'clipbubble', name: 'ClipBubble' }));
+  expect((await w.links()).map((l) => l.productId)).toEqual([a.productId, b.productId]);
   expect(w.standin.liveTokens()).toHaveLength(2);
+});
+
+test('an unlink going on keeps the product from being enabled again until it is done, so no live token is left unheld', async () => {
+  const w = await world();
+  const a = await w.asha.action(api.whatChanged.enable, enableArgs(w, { slug: 'usage-meter', name: 'Usage Meter' }));
+  const hold = holdAnswer(w, 'token.revoke');
+  const unlinking = w.asha.action(api.whatChanged.unlink, { projectId: w.projectId, productId: a.productId });
+  await hold.reached;
+  await expect(w.bea.action(api.whatChanged.enable, enableArgs(w, { productId: a.productId }))).rejects.toThrow(/still going/);
+  hold.go();
+  expect(await unlinking).toEqual({ revoked: true, notice: null });
+  expect(await w.links()).toEqual([]);
+  expect(w.standin.liveTokens()).toEqual([]);
+  // Then it can be enabled again, with a new token that the link holds.
+  await w.asha.action(api.whatChanged.enable, enableArgs(w, { productId: a.productId }));
+  expect(w.standin.liveTokens().map((t) => t.token)).toEqual([await tokenOf(w, a.productId)]);
+});
+
+test('a product being added counts towards the limit before what changed? is asked to make another', async () => {
+  const w = await world();
+  const seeded = Array.from({ length: MAX_PRODUCTS - 1 }, (_, i) => ({ origin: CHANGES, productId: `prod_seed_${i}`, credential: seal('wc_seed', w.projectId) }));
+  await w.t.run((ctx) => ctx.db.patch('projects', w.projectId, { whatChanged: seeded }));
+  const hold = holdAnswer(w, 'product.enable');
+  const twentieth = w.asha.action(api.whatChanged.enable, enableArgs(w, { slug: 'usage-meter', name: 'Usage Meter' }));
+  await hold.reached;
+  await expect(w.bea.action(api.whatChanged.enable, enableArgs(w, { slug: 'clipbubble', name: 'ClipBubble' }))).rejects.toThrow(/still going/);
+  hold.go();
+  await twentieth;
+  await expect(w.bea.action(api.whatChanged.enable, enableArgs(w, { slug: 'clipbubble', name: 'ClipBubble' }))).rejects.toThrow(/at most 20/);
+  expect(commands(w.standin).filter((c) => c === 'product.enable')).toHaveLength(1);
+  expect(w.standin.products).toHaveLength(1);
+  expect(await w.links()).toHaveLength(MAX_PRODUCTS);
+});
+
+test('a change left behind frees the project after a while, and one whose turn was taken saves nothing and revokes its token', async () => {
+  const w = await world();
+  // A change whose function was stopped never gave the project back. Once its time is up, the next goes ahead.
+  await w.t.run((ctx) => ctx.db.patch('projects', w.projectId, { whatChangedLease: { id: 'stopped', until: Date.now() - 1 } }));
+  const a = await w.asha.action(api.whatChanged.enable, enableArgs(w, { slug: 'usage-meter', name: 'Usage Meter' }));
+  expect(await lease(w)).toBeUndefined();
+  // This one runs so long that its time is up and another change takes the project before it saves.
+  const hold = holdAnswer(w, 'product.enable');
+  const slow = w.asha.action(api.whatChanged.enable, enableArgs(w, { productId: a.productId }));
+  await hold.reached;
+  const made = w.standin.tokens.at(-1)!;
+  await w.t.run((ctx) => ctx.db.patch('projects', w.projectId, { whatChangedLease: { id: 'newer', until: Date.now() + 60_000 } }));
+  hold.go();
+  await expect(slow).rejects.toThrow(/still going/);
+  expect(made.revokedAt).toBeTruthy();
+  expect(await tokenOf(w, a.productId)).not.toBe(made.token);
+  // It did not give back the newer change's turn either.
+  expect((await lease(w))?.id).toBe('newer');
 });
 
 test(`a project links at most ${MAX_PRODUCTS} products, and the next is refused before what changed? is asked`, async () => {

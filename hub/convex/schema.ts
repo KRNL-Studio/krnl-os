@@ -338,8 +338,10 @@ export default defineSchema({
 
   projects: defineTable({
     // The project's what changed? products, one link each (KOB-43). A link saved before a project could hold several
-    // is one object rather than a list; `linksOf` (lib/whatChanged.ts) reads both, and every save writes a list.
+    // is one object rather than a list; `linksOf` (whatChanged.ts) reads both, and every save writes a list.
     whatChanged: v.optional(v.union(whatChangedLink, v.array(whatChangedLink))),
+    // The change to those links going on now, if any (whatChanged.ts claim): one at a time per project.
+    whatChangedLease: v.optional(v.object({ id: v.string(), until: v.number() })),
     workspaceId: v.id('workspaces'),
     name: v.string(),
     key: v.string(), // issue prefix: "VAL" -> VAL-12

@@ -111,6 +111,10 @@ chosen product with its own token, a reload keeping the product, and a new relea
 unlinking one product, then the other (each revokes only its own token); enabling again (same product, new token);
 and an unlink whose revoke fails (the link is still dropped and the person is told).
 
+`features/releases/switch-while-writing.mjs` records a change on one product, holds what changed?'s answer, switches
+to the other product and types there, then lets the answer through: the second product's log and the typed text
+must stay on screen.
+
 Each enable spends the person's provisioning allowance (30 calls in 10 minutes, `whatChanged.ts`). One run of
 this journey uses most of it, so leave about ten minutes before the `--phone` run, or it fails with "Too many
 attempts". Each result is cross-checked against `whatChanged:status` and the stand-in's own record.

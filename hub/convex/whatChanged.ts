@@ -57,8 +57,7 @@ export function linksOf(project: Pick<Doc<'projects'>, 'whatChanged'>): Link[] {
 }
 /** The link a request names. A request that names none means the only one, as every request did before a project
  *  could hold several, and is refused when there are several, so it never reaches a product nobody chose. */
-function linkFor(project: Doc<'projects'>, productId: string | undefined): Link {
-  const links = linksOf(project);
+function linkFor(links: Link[], productId: string | undefined): Link {
   if (productId === undefined) {
     if (links.length > 1) fail('bad_request', 'Choose which product first');
     if (!links[0]) fail('bad_request', 'Link a product first');
@@ -100,14 +99,62 @@ export const authority = internalQuery({
   args: { projectId: v.id('projects') },
   handler: async (ctx, { projectId }) => await rights(ctx, projectId),
 });
-/** Puts one link in (in place of the one for the same product, so the switcher keeps its order), takes one out, or
- *  both. The other links are read again here, so two saves at once never lose one. */
-export const save = internalMutation({
-  args: { projectId: v.id('projects'), put: v.optional(whatChangedLink), drop: v.optional(v.string()) },
-  returns: v.null(),
-  handler: async (ctx, { projectId, put, drop }) => {
+/** How long one change to a project's links may hold it. Longer than the calls a change makes (four at most, each
+ *  given up after 25 seconds), so it runs out only for a change whose function was stopped. */
+const LEASE_MS = 3 * MINUTE;
+const BUSY = 'Another change to this project’s products is still going. Try again in a minute.';
+
+/** Starts a change to the project's links: enabling, linking or unlinking a product. One goes at a time per project,
+ *  so two never ask what changed? about the same product at once, a slower one never saves over a newer one, and a
+ *  product being added is counted before what changed? is asked to make it. Returns the links as they are now, for
+ *  the change to work from; `release` ends it. */
+export const claim = internalMutation({
+  args: { projectId: v.id('projects'), lease: v.string(), adds: v.boolean(), productId: v.optional(v.string()) },
+  returns: v.array(whatChangedLink),
+  handler: async (ctx, { projectId, lease, adds, productId }) => {
     const r = await rights(ctx, projectId);
     if (!r.canManage) fail('forbidden', 'Only an owner or admin can link a product');
+    const now = Date.now();
+    if (r.project.whatChangedLease && r.project.whatChangedLease.until > now) fail('conflict', BUSY);
+    const links = linksOf(r.project);
+    if (adds && links.length >= MAX_PRODUCTS && !links.some((l) => l.productId === productId)) fail('bad_request', TOO_MANY);
+    await ctx.db.patch('projects', projectId, { whatChangedLease: { id: lease, until: now + LEASE_MS } });
+    return links;
+  },
+});
+export const release = internalMutation({
+  args: { projectId: v.id('projects'), lease: v.string() },
+  returns: v.null(),
+  handler: async (ctx, { projectId, lease }) => {
+    const project = await ctx.db.get('projects', projectId);
+    if (project?.whatChangedLease?.id === lease) await ctx.db.patch('projects', projectId, { whatChangedLease: undefined });
+    return null;
+  },
+});
+/** Runs one change to the project's links under its lease, and always gives the lease back. */
+async function leased<T>(
+  ctx: ActionCtx,
+  claim: { projectId: Id<'projects'>; adds: boolean; productId?: string },
+  change: (links: Link[], lease: string) => Promise<T>,
+): Promise<T> {
+  const lease = crypto.randomUUID();
+  const links = await ctx.runMutation(internal.whatChanged.claim, { ...claim, lease });
+  try {
+    return await change(links, lease);
+  } finally {
+    await ctx.runMutation(internal.whatChanged.release, { projectId: claim.projectId, lease });
+  }
+}
+
+/** Puts one link in (in place of the one for the same product, so the switcher keeps its order), takes one out, or
+ *  both, for the change holding `lease`. A change whose lease ran out and was taken by another saves nothing. */
+export const save = internalMutation({
+  args: { projectId: v.id('projects'), lease: v.string(), put: v.optional(whatChangedLink), drop: v.optional(v.string()) },
+  returns: v.null(),
+  handler: async (ctx, { projectId, lease, put, drop }) => {
+    const r = await rights(ctx, projectId);
+    if (!r.canManage) fail('forbidden', 'Only an owner or admin can link a product');
+    if (r.project.whatChangedLease?.id !== lease) fail('conflict', BUSY);
     let links = linksOf(r.project).filter((l) => l.productId !== drop);
     if (put) links = links.some((l) => l.productId === put.productId) ? links.map((l) => (l.productId === put.productId ? put : l)) : [...links, put];
     if (links.length > MAX_PRODUCTS) fail('bad_request', TOO_MANY);
@@ -146,31 +193,32 @@ export const link = action({
     if (!r.canManage) fail('forbidden', 'Only an owner or admin can link a product');
     if (!args.productId.trim() || args.productId.length > 200 || !args.token || args.token.length > 4096)
       fail('bad_request', 'Enter a product and its scoped integration credential');
-    const links = linksOf(r.project);
-    if (links.length >= MAX_PRODUCTS && !links.some((l) => l.productId === args.productId)) fail('bad_request', TOO_MANY);
     const origin = serviceOrigin(args.origin);
-    const result = await remote(origin, args.token, {
-      command: 'workspace.get',
-      args: { productId: args.productId },
-      productId: args.productId,
-      maxRole: 'viewer',
-      actor: { id: r.member._id, name: r.member.name },
+    return await leased(ctx, { projectId: args.projectId, adds: true, productId: args.productId }, async (_links, lease) => {
+      const result = await remote(origin, args.token, {
+        command: 'workspace.get',
+        args: { productId: args.productId },
+        productId: args.productId,
+        maxRole: 'viewer',
+        actor: { id: r.member._id, name: r.member.name },
+      });
+      if (!result.ok) {
+        // what changed? answers 401 for a token it does not know or has revoked, and 403 for one made for another product.
+        if (result.error?.code === 'unauthorized') fail('token_rejected', LINK_MESSAGES.tokenRejected);
+        if (result.error?.code === 'forbidden') fail('token_scope', LINK_MESSAGES.tokenOtherProduct);
+        fail('service_error', `what changed? could not link this product: ${result.error?.message ?? 'no reason given'}`);
+      }
+      const products = result.data?.products;
+      if (!Array.isArray(products)) fail('service_unreachable', LINK_MESSAGES.notWhatChanged);
+      if (products.length > 1) fail('token_scope', LINK_MESSAGES.tokenMoreProducts);
+      if (products.length !== 1 || products[0].id !== args.productId) fail('token_scope', LINK_MESSAGES.tokenOtherProduct);
+      await ctx.runMutation(internal.whatChanged.save, {
+        projectId: args.projectId,
+        lease,
+        put: { origin, productId: args.productId, credential: seal(args.token, args.projectId), ...nameOf(result.data, args.productId) },
+      });
+      return null;
     });
-    if (!result.ok) {
-      // what changed? answers 401 for a token it does not know or has revoked, and 403 for one made for another product.
-      if (result.error?.code === 'unauthorized') fail('token_rejected', LINK_MESSAGES.tokenRejected);
-      if (result.error?.code === 'forbidden') fail('token_scope', LINK_MESSAGES.tokenOtherProduct);
-      fail('service_error', `what changed? could not link this product: ${result.error?.message ?? 'no reason given'}`);
-    }
-    const products = result.data?.products;
-    if (!Array.isArray(products)) fail('service_unreachable', LINK_MESSAGES.notWhatChanged);
-    if (products.length > 1) fail('token_scope', LINK_MESSAGES.tokenMoreProducts);
-    if (products.length !== 1 || products[0].id !== args.productId) fail('token_scope', LINK_MESSAGES.tokenOtherProduct);
-    await ctx.runMutation(internal.whatChanged.save, {
-      projectId: args.projectId,
-      put: { origin, productId: args.productId, credential: seal(args.token, args.projectId), ...nameOf(result.data, args.productId) },
-    });
-    return null;
   },
 });
 
@@ -338,59 +386,60 @@ export const enable = action({
     if (!name) fail('bad_request', 'Name the project first');
     const productName = args.name === undefined ? undefined : fit(args.name.replace(/\s+/g, ' ').trim(), 200);
     if (productName === '') fail('bad_request', 'Name the product');
-    const links = linksOf(r.project);
-    if (links.length >= MAX_PRODUCTS && !links.some((l) => l.productId === args.productId)) fail('bad_request', TOO_MANY);
     const timezone = knownZone(args.timezone);
     // A token that cannot be stored must not be made: check the encryption key before anything is sent.
     seal('check', projectId);
-    const s = await openSession(ctx, projectId);
-    const url = new URL(`/w/${r.project.workspaceId}/p/${projectId}/releases`, s.p.issuer).href;
-    const made = await ask(
-      s,
-      'product.enable',
-      {
-        workspaceId,
-        krnlProject: { id: projectId, name, url },
-        ...(args.productId ? { productId: args.productId } : {}),
-        ...(args.slug ? { slug: args.slug } : {}),
-        ...(productName && !args.productId ? { name: productName } : {}),
-        ...(timezone ? { timezone } : {}),
-      },
-      parseEnabled,
-    );
-    // Saved only now that what changed? has answered with a token, and as a manual link is saved: sealed.
-    try {
-      // A new product is called what it was asked to be; for one that was there, what changed? may say.
-      const called = made.name ?? (args.productId ? undefined : (productName ?? name));
-      await ctx.runMutation(internal.whatChanged.save, {
-        projectId,
-        put: {
-          origin: s.p.origin,
-          productId: made.productId,
-          credential: seal(made.token, projectId),
-          tokenId: made.tokenId,
+    return await leased(ctx, { projectId, adds: true, productId: args.productId }, async (links, lease) => {
+      const s = await openSession(ctx, projectId);
+      const url = new URL(`/w/${r.project.workspaceId}/p/${projectId}/releases`, s.p.issuer).href;
+      const made = await ask(
+        s,
+        'product.enable',
+        {
           workspaceId,
-          slug: made.slug,
-          ...(called ? { name: called } : {}),
+          krnlProject: { id: projectId, name, url },
+          ...(args.productId ? { productId: args.productId } : {}),
+          ...(args.slug ? { slug: args.slug } : {}),
+          ...(productName && !args.productId ? { name: productName } : {}),
+          ...(timezone ? { timezone } : {}),
         },
-      });
-    } catch (e) {
-      // The link could not be kept, so the token it would have held must not stay live with no one holding it.
-      await provisionCall(s.p, s.who, 'token.revoke', { workspaceId, token: made.token }).catch(() => undefined);
-      throw e;
-    }
-    // Enabling a product the project already links is settled by what changed?, which revokes the token it made for
-    // that product before. A token made by hand, or on another what changed? or workspace, it leaves alone, so the one
-    // replaced goes here. The project's other products keep their links and tokens.
-    const before = links.find((l) => l.productId === made.productId);
-    const settled = !before || (before.tokenId !== undefined && before.origin === s.p.origin && before.workspaceId === workspaceId);
-    const replaced = settled || (await revokeLinkToken(s, before, projectId));
-    return {
-      productId: made.productId,
-      slug: made.slug,
-      publicUrl: `${s.p.origin}/${made.slug}`,
-      notice: replaced ? null : PROVISION_MESSAGES.replacedNotRevoked,
-    };
+        parseEnabled,
+      );
+      // Saved only now that what changed? has answered with a token, and as a manual link is saved: sealed.
+      try {
+        // A new product is called what it was asked to be; for one that was there, what changed? may say.
+        const called = made.name ?? (args.productId ? undefined : (productName ?? name));
+        await ctx.runMutation(internal.whatChanged.save, {
+          projectId,
+          lease,
+          put: {
+            origin: s.p.origin,
+            productId: made.productId,
+            credential: seal(made.token, projectId),
+            tokenId: made.tokenId,
+            workspaceId,
+            slug: made.slug,
+            ...(called ? { name: called } : {}),
+          },
+        });
+      } catch (e) {
+        // The link could not be kept, so the token it would have held must not stay live with no one holding it.
+        await provisionCall(s.p, s.who, 'token.revoke', { workspaceId, token: made.token }).catch(() => undefined);
+        throw e;
+      }
+      // Enabling a product the project already links is settled by what changed?, which revokes the token it made for
+      // that product before. A token made by hand, or on another what changed? or workspace, it leaves alone, so the one
+      // replaced goes here. The project's other products keep their links and tokens.
+      const before = links.find((l) => l.productId === made.productId);
+      const settled = !before || (before.tokenId !== undefined && before.origin === s.p.origin && before.workspaceId === workspaceId);
+      const replaced = settled || (await revokeLinkToken(s, before, projectId));
+      return {
+        productId: made.productId,
+        slug: made.slug,
+        publicUrl: `${s.p.origin}/${made.slug}`,
+        notice: replaced ? null : PROVISION_MESSAGES.replacedNotRevoked,
+      };
+    });
   },
 });
 
@@ -402,19 +451,22 @@ export const unlink = action({
     const r = await ctx.runQuery(internal.whatChanged.authority, { projectId: args.projectId });
     if (!r.canManage) fail('forbidden', 'Only an owner or admin can link a product');
     if (!linksOf(r.project).length) return { revoked: false, notice: null };
-    const link = linkFor(r.project, args.productId);
-    // The token is revoked first, so nothing is left live that nothing refers to. If that cannot be done the link
-    // still goes, because leaving a link the person asked to remove is worse, and they are told what to do.
-    const revoked = await revokeLinkToken(await tryOpen(ctx, args.projectId), link, args.projectId);
-    await ctx.runMutation(internal.whatChanged.save, { projectId: args.projectId, drop: link.productId });
-    return { revoked, notice: revoked ? null : PROVISION_MESSAGES.notRevoked };
+    return await leased(ctx, { projectId: args.projectId, adds: false }, async (links, lease) => {
+      if (!links.length) return { revoked: false, notice: null };
+      const link = linkFor(links, args.productId);
+      // The token is revoked first, so nothing is left live that nothing refers to. If that cannot be done the link
+      // still goes, because leaving a link the person asked to remove is worse, and they are told what to do.
+      const revoked = await revokeLinkToken(await tryOpen(ctx, args.projectId), link, args.projectId);
+      await ctx.runMutation(internal.whatChanged.save, { projectId: args.projectId, lease, drop: link.productId });
+      return { revoked, notice: revoked ? null : PROVISION_MESSAGES.notRevoked };
+    });
   },
 });
 /** The one way a command reaches a linked product: live project rights, the product it names (bound into the
  *  arguments) and that product's sealed credential. */
 async function dispatch(ctx: ActionCtx, projectId: Id<'projects'>, productId: string | undefined, command: string, args: unknown) {
   const r = await ctx.runQuery(internal.whatChanged.authority, { projectId });
-  const link = linkFor(r.project, productId);
+  const link = linkFor(linksOf(r.project), productId);
   if (!permitted(command, r.role)) fail('forbidden', 'This operation is not available with your current project access');
   if (!args || typeof args !== 'object' || Array.isArray(args) || JSON.stringify(args).length > 1_000_000)
     fail('bad_request', 'Invalid command arguments');

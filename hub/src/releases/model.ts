@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useAction, useQuery } from 'convex/react';
 import { useSearchParams } from 'react-router';
 import { api } from '../../convex/_generated/api';
@@ -82,6 +82,10 @@ export function useWhatChanged(projectId: Id<'projects'>, base: string) {
   const [loaded, setLoaded] = useState<{ productId: string; snapshot: Snapshot | null; error: string } | null>(null);
   const [busy, setBusy] = useState(false);
   const generation = useRef(0);
+  // The product on screen. A write to another one that finishes after a switch reloads nothing, so it can neither
+  // cancel this product's answer in flight nor put its own over it.
+  const shown = useRef(productId);
+  useLayoutEffect(() => { shown.current = productId; }, [productId]);
 
   const call = useCallback(async <T,>(name: string, args: Record<string, unknown> = {}) => {
     const result = (await command({ projectId, productId, command: name, args })) as Result<T>;
@@ -90,14 +94,15 @@ export function useWhatChanged(projectId: Id<'projects'>, base: string) {
   }, [command, projectId, productId]);
 
   const reload = useCallback(async () => {
-    if (!productId) return;
+    if (!productId || productId !== shown.current) return;
     const mine = ++generation.current;
+    const current = () => mine === generation.current && productId === shown.current;
     try {
       const data = await call<Snapshot>('workspace.get');
-      if (mine === generation.current) setLoaded({ productId, snapshot: data, error: '' });
+      if (current()) setLoaded({ productId, snapshot: data, error: '' });
     } catch (e) {
       const error = e instanceof CommandError ? e.message : 'The linked product did not answer. Check it is available.';
-      if (mine === generation.current) setLoaded((was) => ({ productId, snapshot: was?.productId === productId ? was.snapshot : null, error }));
+      if (current()) setLoaded((was) => ({ productId, snapshot: was?.productId === productId ? was.snapshot : null, error }));
     }
   }, [call, productId]);
 

@@ -171,7 +171,7 @@ export const cascade: Record<TableNames, Entry> = {
 
   // Projects, and the folders that group what is in them.
   projects: {
-    export: workspaceRows('whatChanged'),
+    export: workspaceRows('whatChanged', 'whatChangedLease'),
     root: 'project',
     parents: [inWorkspace('by_workspaceId_and_order')],
   },
