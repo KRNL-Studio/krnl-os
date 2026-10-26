@@ -8,7 +8,8 @@
  *
  * It looks at the shape of text, so it can miss a secret that has no shape (a password that is one
  * ordinary word, a key spelt out in a sentence). The copy people read says so. Running it twice
- * changes nothing the second time, which the server relies on when it compares what it holds.
+ * changes nothing the second time, which the server relies on when it compares what it holds: the
+ * rules run until they change nothing (KOB-74).
  */
 
 export const TEXT_MAX = 1024 * 1024; // UTF-8 bytes; oversized messages fail explicitly
@@ -19,7 +20,9 @@ const HEX40_CONTEXT =
 // The space before a quote is read once: two \\s* side by side split a long run of spaces every way they can,
 // which takes time in the square of its length on text that has no = or : after it.
 const OP = '\\s*(?:["\']\\s*)?[:=]\\s*["\']?';
-const VALUE = (min) => `(?!\\[redacted\\])([^\\s"'\`,;)}\\]]{${min},})`;
+// A value runs to the first ]. When that ] closes a [redacted] or [blob] the value ends in, it goes with the value, so
+// none is left behind with its last bracket.
+const VALUE = (min) => `(?!\\[redacted\\])([^\\s"'\`,;)}\\]]{${min},}(?:(?<=\\[(?:redacted|blob))\\])?)`;
 /** What follows "password:" that is a word of the language, or of the code, and not a password. */
 const NOT_A_PASSWORD = /^(?:true|false|null|none|undefined|string|number|boolean|required|optional|hidden|empty|input|text|field|here|your|the|this|that|and|for|with)$/i;
 /** A value that is code reading a secret from somewhere, not the secret. */
@@ -113,11 +116,10 @@ export const RULES = [
     when: (m) => m[2] !== '' || /[\d!-/:-@[-`{-~]/.test(m[3]),
   },
   // An AWS secret access key: forty base64 characters, with a / or a + that a path or a word would not have.
-  // A dot after it counts only where it ends a sentence: before a space, a closing bracket or quote, or the end
-  // (KOB-64). A dot with anything else after it (a file name, or [redacted] where another rule took more of the
-  // run out) is read as main read every dot, or a second run would read it differently.
+  // A dot after it counts only where it ends a sentence (before a space, a closing bracket or quote, or the end,
+  // KOB-64) or where what came after it was taken out (KOB-74). A dot before anything else is a file name.
   {
-    re: /(?<![A-Za-z0-9/+=_.-])[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+=_-]|\.(?![\s)\]}"'`]|$))/g,
+    re: /(?<![A-Za-z0-9/+=_.-])[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+=_-]|\.(?![\s)\]}"'`]|\[(?:redacted|blob)\]|$))/g,
     to: () => '[redacted]',
     when: (m) => /[A-Z]/.test(m[0]) && /[a-z]/.test(m[0]) && /\d/.test(m[0]) && /[/+]/.test(m[0]) && !/[a-z]{7}/.test(m[0]),
   },
@@ -137,65 +139,150 @@ export const SECRETS = RULES.map((rule) => rule.re);
 
 export const BLOB = /(?:data:[\w/+.-]+;base64,)?[A-Za-z0-9+/_-]{200,}={0,2}/g;
 
-/** Longest certificate, public key or request that counts as one block. */
+/** Longest certificate, public key or request that counts as one block, from its BEGIN to the start of its END. */
 const PEM_MAX = 20000;
-
-/** Any PEM block that begins and ends with the same name. Walks the text once: a header with no end after it
- *  is not looked for again, so a long run of headers costs no more than a long run of anything else. */
-function pemBlocks(text) {
-  let n = 0;
-  let out = '';
-  let from = 0;
-  const noEnd = new Set();
-  for (let i = text.indexOf('-----BEGIN ', from); i !== -1; i = text.indexOf('-----BEGIN ', from)) {
-    const head = /^-----BEGIN ([A-Z0-9 ]{1,40})-----/.exec(text.slice(i, i + 60));
-    const end = head && !noEnd.has(head[1]) ? text.indexOf(`-----END ${head[1]}-----`, i + head[0].length) : -1;
-    if (head && end === -1) noEnd.add(head[1]);
-    if (!head || end === -1 || end - i > PEM_MAX) {
-      out += text.slice(from, i + 11);
-      from = i + 11;
-      continue;
-    }
-    out += text.slice(from, i) + '[redacted]';
-    from = end + `-----END ${head[1]}-----`.length;
-    n++;
-  }
-  return { text: out + text.slice(from), n };
-}
+/** Each run over the text can show the next one something new: a key that ran into another key ends where the
+ *  other one was taken out, or a blob leaves a name with a shorter value. The rules run again until nothing
+ *  changes. Ordinary text takes one run, a secret one more, and a secret inside a secret one more again. */
+const RUNS = 8;
+const MARK = /\[redacted\]/g;
+const marks = (text) => text.match(MARK)?.length ?? 0;
 
 /**
- * Takes secrets out of one piece of text and nothing else. Never throws, and can be run again on its own output.
- * @param {string} text
- * @returns {{ text: string, redacted: number }}
+ * Any PEM block that begins and ends with the same name, in one walk over the text. An END closes the oldest
+ * BEGIN of its name that is within PEM_MAX of it, counting what was already taken out inside as gone, so a block
+ * nested in another goes in the same run as the one around it. A BEGIN with nothing in reach stays open for a later
+ * END. Each header is looked at a bounded number of times and the text is put together once at the end, so a long
+ * run of headers or of blocks costs no more than any other text.
  */
-export function removeSecrets(text) {
-  let n = 0;
-  let t = String(text);
-  const pem = pemBlocks(t);
-  t = pem.text;
-  n += pem.n;
+function pemBlocks(text) {
+  const HEAD = /-----(?=(BEGIN|END) ([A-Z0-9 ]{1,40})-----)/g;
+  /** Blocks taken out, in order: where each starts and ends in `text`. One that closes around others replaces them. */
+  const cut = [];
+  /** How much shorter the blocks in `cut` make the text. */
+  let shorter = 0;
+  /** Open BEGINs, oldest first: where each starts in `text` and in the text as cut so far, and where its header ends. */
+  const open = [];
+  /** The same, by name, for finding the oldest in reach. */
+  const byName = new Map();
+  for (let m = HEAD.exec(text); m; m = HEAD.exec(text)) {
+    const at = m.index;
+    if (cut.length && at < cut[cut.length - 1].end) continue; // inside a block already taken out
+    const [, kind, name] = m;
+    const marker = `-----${kind} ${name}-----`;
+    if (kind === 'BEGIN') {
+      const entry = { name, at, start: at - shorter, headEnd: at + marker.length };
+      open.push(entry);
+      if (!byName.has(name)) byName.set(name, []);
+      byName.get(name).push(entry);
+      continue;
+    }
+    const mine = byName.get(name);
+    if (!mine?.length) continue;
+    // The oldest open BEGIN of this name within reach, whose header ends before this END starts.
+    const reach = at - shorter - PEM_MAX;
+    let lo = 0;
+    let hi = mine.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (mine[mid].start < reach) lo = mid + 1;
+      else hi = mid;
+    }
+    const begin = mine[lo];
+    if (!begin || begin.headEnd > at) continue;
+    while (cut.length && cut[cut.length - 1].start >= begin.at) {
+      const inside = cut.pop();
+      shorter -= inside.end - inside.start - '[redacted]'.length;
+    }
+    cut.push({ start: begin.at, end: at + marker.length });
+    shorter += at + marker.length - begin.at - '[redacted]'.length;
+    // Everything opened since is inside the block, and gone with it.
+    while (open.length && open[open.length - 1].at >= begin.at) byName.get(open.pop().name).pop();
+  }
+  let out = '';
+  let from = 0;
+  for (const block of cut) {
+    out += text.slice(from, block.start) + '[redacted]';
+    from = block.end;
+  }
+  return out + text.slice(from);
+}
+
+/** One run of every rule over the text. */
+function once(text) {
+  let t = pemBlocks(text);
   for (const rule of RULES) {
     t = t.replace(rule.re, (...args) => {
       // The last two arguments are the position and the whole text; the rest are the match and its groups.
       const whole = args[args.length - 1];
       const m = Object.assign(args.slice(0, -2), { index: args[args.length - 2] });
       if (rule.when && !rule.when(m, whole)) return m[0];
-      n++;
       return rule.to(m);
     });
   }
-  return { text: t, redacted: n };
+  return t;
+}
+
+/**
+ * Runs `run` until it changes nothing. Text still changing after RUNS runs is secrets built inside secrets, each one
+ * taken out showing the next, and it goes whole: what comes back is always text the rules leave as it is.
+ */
+function settle(text, run) {
+  let t = text;
+  for (let i = 0; i < RUNS; i++) {
+    const next = run(t);
+    if (next === t) return t;
+    t = next;
+  }
+  return '[redacted]';
+}
+
+/** `once`, noting whether it took anything out. */
+function counted() {
+  const run = (text) => {
+    const next = once(text);
+    if (next !== text) run.took = true;
+    return next;
+  };
+  run.took = false;
+  return run;
+}
+/** How many secrets went: the [redacted] added, and at least one when anything was taken out, even where a rule took
+ *  in a [redacted] the text had already. */
+const tally = (run, before, after) => (run.took ? Math.max(1, marks(after) - marks(before)) : 0);
+
+/**
+ * Takes secrets out of one piece of text and nothing else. Never throws, and running it again on its own output
+ * changes nothing. `redacted` is above zero exactly when something was taken out.
+ * @param {string} text
+ * @returns {{ text: string, redacted: number }}
+ */
+export function removeSecrets(text) {
+  const before = String(text);
+  const run = counted();
+  const t = settle(before, run);
+  return { text: t, redacted: tally(run, before, t) };
 }
 
 /**
  * What the importer and the browser keep of a message: no secrets, no long runs of encoded data, no spaces at
- * either end.
+ * either end. Running it again, or removeSecrets after it, changes nothing.
  * @param {string} text
  * @returns {{ text: string, redacted: number }}
  */
 export function redact(text) {
-  const out = removeSecrets(text);
-  return { text: out.text.replace(BLOB, '[blob]').trim(), redacted: out.redacted };
+  const before = String(text);
+  const run = counted();
+  // Spaces at either end go first. A rule reads them as it reads the start or end of the text, and nothing it takes out
+  // leaves any, so the rules need not run again for them.
+  let t = settle(before.trim(), run);
+  // A blob taken out can leave a name with a shorter value, so the rules run again after it, until neither changes.
+  for (let i = 0; ; i++) {
+    const shorter = t.replace(BLOB, '[blob]');
+    if (shorter === t) break;
+    t = i < RUNS ? settle(shorter, run) : '[redacted]';
+  }
+  return { text: t, redacted: tally(run, before, t) };
 }
 
 /**
