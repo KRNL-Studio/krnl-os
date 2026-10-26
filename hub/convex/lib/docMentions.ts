@@ -11,7 +11,15 @@ import { deviceFor } from './runPolicy';
 export const MENTIONS_TOLD = 50;
 
 type Named = { count: number; blocks: Map<string, number> };
-type Node = { id?: unknown; type?: unknown; props?: { memberId?: unknown }; content?: unknown; rows?: unknown; cells?: unknown; children?: unknown };
+type Node = {
+  id?: unknown;
+  type?: unknown;
+  props?: { memberId?: unknown };
+  content?: unknown;
+  rows?: unknown;
+  cells?: unknown;
+  children?: unknown;
+};
 
 /** Who a page's blocks name, how often, and how often in each block. */
 export function mentionsIn(blocks: unknown) {
@@ -75,7 +83,12 @@ function blockText(blocks: unknown, blockId: string): string {
 
 /** Whether a member could read the page on their own. An agent reads through its device's owner, so the owner must
  *  reach it too; runs that narrow the agent come and go, so they don't count here. */
-export async function readsOnOwn(ctx: QueryCtx, folders: Awaited<ReturnType<typeof foldersOf>>, m: Doc<'members'>, place: Place) {
+export async function readsOnOwn(
+  ctx: QueryCtx,
+  folders: Awaited<ReturnType<typeof foldersOf>>,
+  m: Doc<'members'>,
+  place: Place,
+) {
   if (!(await seesOwn(ctx, folders, m, place, 'docs'))) return false;
   if (m.kind !== 'agent') return true;
   const device = await deviceFor(ctx, m);

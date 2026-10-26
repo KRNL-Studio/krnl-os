@@ -28,7 +28,9 @@ function MentionChip({ memberId, name }: { memberId: string; name: string }) {
 }
 
 export const mention = createReactInlineContentSpec(mentionConfig, {
-  render: ({ inlineContent }) => <MentionChip memberId={inlineContent.props.memberId} name={inlineContent.props.name} />,
+  render: ({ inlineContent }) => (
+    <MentionChip memberId={inlineContent.props.memberId} name={inlineContent.props.name} />
+  ),
   toExternalHTML: ({ inlineContent }) => (
     <span data-mention-id={inlineContent.props.memberId} data-mention-name={inlineContent.props.name}>
       @{inlineContent.props.name}
@@ -36,7 +38,9 @@ export const mention = createReactInlineContentSpec(mentionConfig, {
   ),
   parse: (el) => {
     const memberId = el.getAttribute('data-mention-id');
-    return memberId ? { memberId, name: el.getAttribute('data-mention-name') ?? el.textContent?.replace(/^@/, '') ?? '' } : undefined;
+    return memberId
+      ? { memberId, name: el.getAttribute('data-mention-name') ?? el.textContent?.replace(/^@/, '') ?? '' }
+      : undefined;
   },
 });
 
@@ -59,7 +63,10 @@ export function mentionItems(everyone: Candidate[], typed: string): MentionItem[
 
 /** Puts the picked member in the page where the @ was, then a space to type on. */
 export function insertMention(editor: DocumentEditor, item: MentionItem) {
-  editor.insertInlineContent([{ type: 'mention', props: { memberId: item.candidate.id, name: item.candidate.name } }, ' ']);
+  editor.insertInlineContent([
+    { type: 'mention', props: { memberId: item.candidate.id, name: item.candidate.name } },
+    ' ',
+  ]);
 }
 
 /** BlockNote's menu, keyed by member: two people may share a name. */

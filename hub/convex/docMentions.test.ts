@@ -9,7 +9,10 @@ import { blocksNode, documentSchema, parseDocument } from './lib/document';
 
 const ALL = { chat: 'edit', issues: 'edit', docs: 'edit', boards: 'edit', agents: 'view' } as const;
 type Who = Awaited<ReturnType<typeof signIn>>;
-type Inline = string | { type: 'mention'; props: { memberId: string; name: string } } | { type: 'text'; text: string; styles: object };
+type Inline =
+  | string
+  | { type: 'mention'; props: { memberId: string; name: string } }
+  | { type: 'text'; text: string; styles: object };
 
 async function world() {
   const t = setup();
@@ -63,15 +66,27 @@ const text = (s: string) => ({ type: 'text' as const, text: s, styles: {} });
 
 test('a mention sends one inbox item linking to its block, and a later edit that keeps it sends nothing', async () => {
   const w = await world();
-  await w.type(w.owner, [{ id: 'intro', content: [text('Venue is booked. '), named(w.priya.id, 'Priya'), text(' to confirm catering.')] }]);
+  await w.type(w.owner, [
+    { id: 'intro', content: [text('Venue is booked. '), named(w.priya.id, 'Priya'), text(' to confirm catering.')] },
+  ]);
   const [first, ...rest] = await w.mentions(w.priya.who);
   expect(rest).toEqual([]);
-  expect(first.n).toMatchObject({ kind: 'mention', title: 'Launch plan', blockId: 'intro', preview: 'Venue is booked. @Priya to confirm catering.' });
+  expect(first.n).toMatchObject({
+    kind: 'mention',
+    title: 'Launch plan',
+    blockId: 'intro',
+    preview: 'Venue is booked. @Priya to confirm catering.',
+  });
   expect(first.projectId).toBe(w.vale);
   expect(first.actor?.name).toBe('Rohit');
 
   // More typing around it, then the paragraph split so the mention moves to a new block: still one item.
-  await w.type(w.owner, [{ id: 'intro', content: [text('Venue is booked. '), named(w.priya.id, 'Priya'), text(' to confirm catering by Friday.')] }]);
+  await w.type(w.owner, [
+    {
+      id: 'intro',
+      content: [text('Venue is booked. '), named(w.priya.id, 'Priya'), text(' to confirm catering by Friday.')],
+    },
+  ]);
   await w.type(w.owner, [
     { id: 'intro', content: [text('Venue is booked.')] },
     { id: 'split', content: [named(w.priya.id, 'Priya'), text(' to confirm catering by Friday.')] },
@@ -87,13 +102,16 @@ test('a mention sends one inbox item linking to its block, and a later edit that
   const items = await w.mentions(w.priya.who);
   expect(items.map((i) => i.n.blockId).sort()).toEqual(['budget', 'intro']);
   // The writer is never told about themselves.
-  await w.type(w.owner, [{ id: 'self', content: [named((await w.owner.query(api.workspaces.get, { workspaceId: w.ws }))!.me._id, 'Rohit')] }]);
+  await w.type(w.owner, [
+    { id: 'self', content: [named((await w.owner.query(api.workspaces.get, { workspaceId: w.ws }))!.me._id, 'Rohit')] },
+  ]);
   expect(await w.mentions(w.owner)).toEqual([]);
 });
 
 test('the picker offers only those who can read the page, and a guest who cannot is never told', async () => {
   const w = await world();
-  const offered = async (who: Who) => (await who.query(api.docs.mentionable, { docId: w.docId })).map((c) => c.name).sort();
+  const offered = async (who: Who) =>
+    (await who.query(api.docs.mentionable, { docId: w.docId })).map((c) => c.name).sort();
   // The outsider, a guest of another project, cannot read the page, so nobody is offered them.
   expect(await offered(w.owner)).toEqual(['Client', 'Priya', 'Rohit']);
   expect(await offered(w.client.who)).toEqual(['Client', 'Priya', 'Rohit']);
@@ -101,7 +119,9 @@ test('the picker offers only those who can read the page, and a guest who cannot
   expect(await offered(w.outsider.who)).toEqual([]);
 
   // Named anyway (a page written by an agent can name anyone by id): the outsider is told nothing.
-  await w.type(w.owner, [{ id: 'a', content: [named(w.outsider.id, 'Outsider'), text(' and '), named(w.client.id, 'Client')] }]);
+  await w.type(w.owner, [
+    { id: 'a', content: [named(w.outsider.id, 'Outsider'), text(' and '), named(w.client.id, 'Client')] },
+  ]);
   // Not just hidden from their inbox: no item is written for them at all.
   const rows = await w.t.run((ctx) => ctx.db.query('notifications').collect());
   expect(rows.filter((n) => n.docId === w.docId).map((n) => n.recipientId)).toEqual([w.client.id]);
@@ -112,7 +132,11 @@ test('Markdown keeps mentions both ways: an agent names someone, reads it back, 
   const w = await world();
   const before = (await w.owner.query(api.docs.get, { docId: w.docId }))!.doc;
   const markdown = `Ask [@Priya](mention:${w.priya.id}) about the venue.\n`;
-  await w.owner.action(internal.docsNode.writeDocument, { docId: w.docId, markdown, expectedRevision: before.revision });
+  await w.owner.action(internal.docsNode.writeDocument, {
+    docId: w.docId,
+    markdown,
+    expectedRevision: before.revision,
+  });
   const items = await w.mentions(w.priya.who);
   expect(items).toHaveLength(1);
   expect(items[0].n.preview).toBe('Ask @Priya about the venue.');
@@ -129,7 +153,11 @@ test('Markdown keeps mentions both ways: an agent names someone, reads it back, 
   expect(renamed.markdown).toBe(`Ask [@Priya Shah](mention:${w.priya.id}) about the venue.\n`);
 
   // Written back as read: the mention is kept and nobody hears again.
-  await w.owner.action(internal.docsNode.writeDocument, { docId: w.docId, markdown: renamed.markdown, expectedRevision: renamed.revision });
+  await w.owner.action(internal.docsNode.writeDocument, {
+    docId: w.docId,
+    markdown: renamed.markdown,
+    expectedRevision: renamed.revision,
+  });
   expect(await w.mentions(w.priya.who)).toHaveLength(1);
   expect((await w.owner.action(internal.docsNode.readDocument, { docId: w.docId })).markdown).toBe(renamed.markdown);
 });
@@ -140,7 +168,7 @@ test('an agent imports a page that names someone, and export and doc_read give t
   const call = async (action: string, args: Record<string, unknown>) => {
     const response = await w.t.fetch('/api/agent', {
       method: 'POST',
-      headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
+      headers: { 'authorization': `Bearer ${key}`, 'content-type': 'application/json' },
       body: JSON.stringify({ agent: 'scribe@rog', action, args }),
     });
     const body = (await response.json()) as { result?: any; error?: { message: string } };
@@ -148,18 +176,39 @@ test('an agent imports a page that names someone, and export and doc_read give t
     return body.result;
   };
   const line = `Venue walk-through with [@Priya](mention:${w.priya.id}).`;
-  const imported = await call('knowledge_import', { sourceId: 'wiki:venue', sourceHash: 'v1', title: 'Venue', project: 'Vale', markdown: `${line}\n` });
-  const told = (await w.priya.who.query(api.inbox.list, { workspaceId: w.ws })).filter((i) => i.n.kind === 'mention' && i.n.docId === imported.id);
+  const imported = await call('knowledge_import', {
+    sourceId: 'wiki:venue',
+    sourceHash: 'v1',
+    title: 'Venue',
+    project: 'Vale',
+    markdown: `${line}\n`,
+  });
+  const told = (await w.priya.who.query(api.inbox.list, { workspaceId: w.ws })).filter(
+    (i) => i.n.kind === 'mention' && i.n.docId === imported.id,
+  );
   expect(told).toHaveLength(1);
   expect(told[0].n.preview).toBe('Venue walk-through with @Priya.');
 
   expect((await call('doc_read', { id: imported.id })).markdown.trim()).toBe(line);
-  const exported = (await call('knowledge_export', { project: 'Vale' })).documents.find((d: { id: string }) => d.id === imported.id);
+  const exported = (await call('knowledge_export', { project: 'Vale' })).documents.find(
+    (d: { id: string }) => d.id === imported.id,
+  );
   expect(exported.markdown.trim()).toBe(line);
 
   // Importing the same source again keeps the mention and tells nobody twice.
-  await call('knowledge_import', { sourceId: 'wiki:venue', sourceHash: 'v2', title: 'Venue', project: 'Vale', markdown: `${line} Bring the floor plan.\n`, expectedRevision: imported.revision });
-  expect((await w.priya.who.query(api.inbox.list, { workspaceId: w.ws })).filter((i) => i.n.kind === 'mention' && i.n.docId === imported.id)).toHaveLength(1);
+  await call('knowledge_import', {
+    sourceId: 'wiki:venue',
+    sourceHash: 'v2',
+    title: 'Venue',
+    project: 'Vale',
+    markdown: `${line} Bring the floor plan.\n`,
+    expectedRevision: imported.revision,
+  });
+  expect(
+    (await w.priya.who.query(api.inbox.list, { workspaceId: w.ws })).filter(
+      (i) => i.n.kind === 'mention' && i.n.docId === imported.id,
+    ),
+  ).toHaveLength(1);
 });
 
 /** The page's Markdown, written by `who` (the owner unless given) over whatever revision it is at. */
@@ -177,7 +226,9 @@ test('restoring an earlier revision names nobody anew: they were told when it wa
   expect(await w.mentions(w.priya.who)).toHaveLength(1);
   const { revision } = (await w.owner.query(api.docs.get, { docId: w.docId }))!.doc;
   await w.owner.action(api.docs.restore, { docId: w.docId, revision: named, expectedRevision: revision });
-  expect((await w.owner.action(internal.docsNode.readDocument, { docId: w.docId })).markdown).toContain(`mention:${w.priya.id}`);
+  expect((await w.owner.action(internal.docsNode.readDocument, { docId: w.docId })).markdown).toContain(
+    `mention:${w.priya.id}`,
+  );
   expect(await w.mentions(w.priya.who)).toHaveLength(1);
   // Naming her again by hand, after the page had stopped naming her, is a new mention.
   await writeAs(w, 'No longer assigned.\n');
@@ -199,12 +250,18 @@ test('an agent is offered and told only when its device owner can read the page 
   await w.owner.mutation(api.members.setRole, { memberId: w.priya.id, role: 'admin' });
   const key = await w.priya.who.mutation(api.keys.create, { workspaceId: w.ws, label: 'Review device' });
   const call = async (action: string, args: Record<string, unknown> = {}) => {
-    const r = await w.t.fetch('/api/agent', { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${key.key}` }, body: JSON.stringify({ agent: 'review@device', action, args }) });
+    const r = await w.t.fetch('/api/agent', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', 'authorization': `Bearer ${key.key}` },
+      body: JSON.stringify({ agent: 'review@device', action, args }),
+    });
     return { status: r.status, ...((await r.json()) as { error?: unknown; result?: any }) };
   };
   try {
     await call('checkin');
-    const agent = (await w.owner.query(api.members.list, { workspaceId: w.ws })).find((x) => x.member.name === 'review@device')!.member;
+    const agent = (await w.owner.query(api.members.list, { workspaceId: w.ws })).find(
+      (x) => x.member.name === 'review@device',
+    )!.member;
     const offered = async () => (await w.owner.query(api.docs.mentionable, { docId: w.docId })).map((c) => c.id);
     expect(await offered()).toContain(agent._id);
     // A folder the agent is let into but its owner, no longer an admin, is not.
@@ -239,9 +296,21 @@ test('a mention must name a member id and nothing else', async () => {
       blocks: [{ type: 'paragraph', content }],
       expectedRevision: before.revision,
     });
-  await expect(write([{ type: 'mention', props: { memberId: 'not an id!', name: 'X' } }])).rejects.toThrow(/Invalid mention/);
-  await expect(write([{ type: 'mention', props: { memberId: w.priya.id, name: 'P', role: 'owner' } }])).rejects.toThrow(/Unknown document content field/);
-  await expect(write([{ type: 'link', href: 'https://x.test', content: [{ type: 'mention', props: { memberId: w.priya.id, name: 'P' } }] }])).rejects.toThrow(/Unsupported inline content type/);
+  await expect(write([{ type: 'mention', props: { memberId: 'not an id!', name: 'X' } }])).rejects.toThrow(
+    /Invalid mention/,
+  );
+  await expect(write([{ type: 'mention', props: { memberId: w.priya.id, name: 'P', role: 'owner' } }])).rejects.toThrow(
+    /Unknown document content field/,
+  );
+  await expect(
+    write([
+      {
+        type: 'link',
+        href: 'https://x.test',
+        content: [{ type: 'mention', props: { memberId: w.priya.id, name: 'P' } }],
+      },
+    ]),
+  ).rejects.toThrow(/Unsupported inline content type/);
   expect(await w.mentions(w.priya.who)).toEqual([]);
 });
 
