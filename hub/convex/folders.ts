@@ -47,7 +47,7 @@ export const FEATURE_OF: Record<ItemKind, Feature> = { channel: 'chat', issue: '
 /** Most things filed in one folder that a single folder read or delete will handle. */
 const FOLDER_CONTENTS = 500;
 
-const MAX_DEPTH = 20;
+export const MAX_DEPTH = 20;
 const ASK_AN_ADMIN = 'That would change who can see it, which only an owner or admin can do. Ask an admin.';
 
 /** Anyone who can edit something in a project can organise its folders. */
@@ -248,7 +248,7 @@ export async function channelWithin(
     .query('channels')
     .withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', workspaceId).eq('projectId', projectId))
     .take(200);
-  const fits = (c: Doc<'channels'> | undefined) => !!c && folderIds.every((f) => !widens(all, f, c.folderId));
+  const fits = (c: Doc<'channels'> | undefined) => !!c && !c.archivedAt && folderIds.every((f) => !widens(all, f, c.folderId));
   const candidates = [
     rows.find((c) => c._id === preferred),
     // eslint-disable-next-line atlas/filter-after-limit -- every channel of one project is read: 200 only caps a small set, and nothing is listed (until 2027-04-30, needs Rohit's approval)
@@ -348,7 +348,7 @@ export const contents = query({
     for (const folderId of open) {
       if (p.chat !== 'none') {
         const rows = await ctx.db.query('channels').withIndex('by_folderId', (q) => q.eq('folderId', folderId)).take(FOLDER_CONTENTS);
-        for (const c of rows) out.push({ kind: 'channel', id: c._id, folderId, title: c.name });
+        for (const c of rows) if (!c.archivedAt) out.push({ kind: 'channel', id: c._id, folderId, title: c.name });
       }
       if (p.issues !== 'none') {
         const rows = await ctx.db.query('issues').withIndex('by_folderId', (q) => q.eq('folderId', folderId)).take(FOLDER_CONTENTS);

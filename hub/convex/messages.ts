@@ -10,6 +10,7 @@ import { notify } from './lib/notify';
 import { onAgentAddressed } from './lib/agentHooks';
 import { deviceFor } from './lib/runPolicy';
 import { DELETED_BODY, isDeleted, noteReply } from './lib/threads';
+import { purge } from './lib/purge';
 
 const author = v.object({
   _id: v.id('members'),
@@ -235,6 +236,7 @@ export async function postMessage(ctx: MutationCtx, me: Doc<'members'>, a: PostA
   const channel = await ctx.db.get('channels', a.channelId);
   if (!channel || channel.workspaceId !== me.workspaceId) fail('not_found', 'No such channel');
   await assertCanAt(ctx, me, channel, 'chat', 'comment', 'channel');
+  if (channel.archivedAt) fail('bad_request', `#${channel.name} is archived. An owner or admin can restore it.`);
   // A post about an issue goes nowhere wider than the issue: its words would reach people its folder keeps out.
   if (a.issueId) {
     const issue = await ctx.db.get('issues', a.issueId);
@@ -396,23 +398,34 @@ export const remove = mutation({
     const { m, me } = await own(ctx, id);
     if (m.authorId !== me._id && !isAdmin(me)) fail('forbidden', 'You can only delete your own messages');
     await assertCanWrite(ctx, me, m);
-    await removeMessage(ctx, m);
+    await removeMessage(ctx, m, me);
     return null;
   },
 });
 
-/** Delete a message, as the app and the agent API both do it. A reply goes and its thread's
- *  count drops; a root with replies keeps its thread: the text goes, the place stays, and it is
- *  marked deleted so nobody can edit it back. Inbox items about it go with it (lib/access.ts,
- *  seesNotice), and so does every agent's check-in, which reads the same items. */
-export async function removeMessage(ctx: MutationCtx, m: Doc<'messages'>) {
+/** Delete a message, as the app and the agent API both do it, for good (lib/purge.ts). A reply goes
+ *  and its thread's count drops; a root with replies keeps its thread: the text goes, the place stays,
+ *  and it is marked deleted so nobody can edit it back. That empty line goes too once the last reply
+ *  does (KOB-35). Inbox items about a message go with it, and so does every agent's check-in, which
+ *  reads the same items. */
+export async function removeMessage(ctx: MutationCtx, m: Doc<'messages'>, by: Doc<'members'>) {
   if (m.parentId) {
+    await purge(ctx, { kind: 'message', id: m._id }, { by: by._id });
     const root = await ctx.db.get('messages', m.parentId);
-    if (root) await ctx.db.patch('messages', root._id, { replyCount: Math.max(0, (root.replyCount ?? 1) - 1) });
-    await ctx.db.delete('messages', m._id);
+    if (!root) return;
+    const left = await ctx.db
+      .query('messages')
+      .withIndex('by_parentId', (q) => q.eq('parentId', root._id))
+      .take(1);
+    if (root.deletedAt && !left.length) await purge(ctx, { kind: 'message', id: root._id }, { by: by._id });
+    else await ctx.db.patch('messages', root._id, { replyCount: Math.max(0, (root.replyCount ?? 1) - 1) });
     return;
   }
-  if (m.replyCount) {
+  const replies = await ctx.db
+    .query('messages')
+    .withIndex('by_parentId', (q) => q.eq('parentId', m._id))
+    .take(1);
+  if (replies.length) {
     await ctx.db.patch('messages', m._id, {
       body: DELETED_BODY,
       mentions: [],
@@ -422,7 +435,7 @@ export async function removeMessage(ctx: MutationCtx, m: Doc<'messages'>) {
       noOneAsked: undefined,
       resolved: undefined,
     });
-  } else await ctx.db.delete('messages', m._id);
+  } else await purge(ctx, { kind: 'message', id: m._id }, { by: by._id });
 }
 
 /** Let someone a message mentioned into its channel, and tell them about it. Owners and admins

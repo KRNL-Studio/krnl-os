@@ -4,7 +4,7 @@ import { mutation, query } from './_generated/server';
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import schema, { issueStatus } from './schema';
-import { access, assertCanAt, atLeast, currentMembers, fail, isAdmin, memberOf, requireMember } from './lib/access';
+import { access, assertCanAt, atLeast, currentMembers, fail, memberOf, requireMember } from './lib/access';
 import { directoryOf } from './lib/directory';
 import { visibleFolder } from './folders';
 import { mentionIds, plain } from './lib/mentions';
@@ -14,6 +14,7 @@ import { takeVisible } from './lib/scan';
 import { addActivity } from './lib/issueActivity';
 import { cleanFilter, matchesFilter } from '../shared/issueView';
 import { openQueueJob } from './lib/workQueueState';
+import { deleteAskedFor } from './deleteForever';
 
 export const STATUSES = ['backlog', 'todo', 'in_progress', 'in_review', 'done', 'canceled'] as const;
 type Status = (typeof STATUSES)[number];
@@ -737,25 +738,9 @@ export const remove = mutation({
   handler: async (ctx, { issueId }) => {
     const issue = await ctx.db.get('issues', issueId);
     if (!issue) fail('not_found', 'No such issue');
-    const me = await requireMember(ctx, issue.workspaceId);
-    // Deleting is editing: the issue's current project access and folder decide it, before the creator/admin rule.
-    await assertCanAt(ctx, me, issue, 'issues', 'edit', 'issue');
-    if (issue.creatorId !== me._id && !isAdmin(me)) fail('forbidden', 'Only whoever filed it, or an admin, can delete an issue');
-    // All of it goes, in batches, so no comment or change is left pointing at a deleted issue.
-    for (;;) {
-      const batch = await ctx.db.query('issueActivity').withIndex('by_issueId', (q) => q.eq('issueId', issueId)).take(500);
-      if (!batch.length) break;
-      for (const a of batch) await ctx.db.delete('issueActivity', a._id);
-    }
-    for (;;) {
-      const batch = await ctx.db
-        .query('issueDescriptions')
-        .withIndex('by_issueId_and_revision', (q) => q.eq('issueId', issueId))
-        .take(500);
-      if (!batch.length) break;
-      for (const d of batch) await ctx.db.delete('issueDescriptions', d._id);
-    }
-    await ctx.db.delete('issues', issueId);
+    // Deleting is editing: the issue's current project access and folder decide it, then whoever filed it or an
+    // owner or admin may. Everything filed under it goes too (media, pins, GitHub links, finished runs), in batches.
+    await deleteAskedFor(ctx, await requireMember(ctx, issue.workspaceId), { kind: 'issue', id: issueId });
     return null;
   },
 });

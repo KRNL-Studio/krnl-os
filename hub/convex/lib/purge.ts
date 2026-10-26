@@ -1,7 +1,7 @@
 import { ConvexError } from 'convex/values';
 import { components, internal } from '../_generated/api';
 import type { Doc, Id, TableNames } from '../_generated/dataModel';
-import type { MutationCtx } from '../_generated/server';
+import type { MutationCtx, QueryCtx } from '../_generated/server';
 import { storedFilesIn } from '../../server/engine/runtime';
 import { claimsOf } from './media';
 import { takeVisible } from './scan';
@@ -174,6 +174,9 @@ export const cascade: Record<TableNames, Entry> = {
     export: workspaceRows('whatChanged', 'whatChangedLease'),
     root: 'project',
     parents: [inWorkspace('by_workspaceId_and_order')],
+    references: {
+      moving: 'where its docs, databases and boards are moving (moveKnowledge.ts); neither project can be deleted until they are there',
+    },
   },
   folders: {
     export: workspaceRows(),
@@ -589,6 +592,61 @@ async function pass(ctx: MutationCtx, root: PurgeRoot, counts: Counts): Promise<
     else frame.edge++;
   }
   return true;
+}
+
+/* ------------------------------------------------------------------ what a purge would take */
+
+/** The most rows a census reads before it answers "at least". */
+export const CENSUS_ROWS = 2000;
+/** The page titles a census keeps, for the confirm dialog to name. */
+const CENSUS_PAGES = 10;
+
+export type Census = {
+  /** Rows beneath the root, the root itself left out, by table. */
+  rows: Partial<Record<TableNames, number>>;
+  /** Stored files those rows hold. One another row still claims stays, so this is the most that goes. */
+  files: number;
+  /** The census stopped at CENSUS_ROWS, so there is at least this much. */
+  more: boolean;
+  /** The titles of the first pages beneath the root. */
+  pages: string[];
+};
+
+/**
+ * What a purge from `root` would remove, found through the links the walk takes, with nothing
+ * removed. The confirm dialog reads it, so it stops after CENSUS_ROWS rows and says so.
+ */
+export async function census(ctx: QueryCtx, root: PurgeRoot): Promise<Census> {
+  const db = ctx.db as unknown as Loose;
+  const out: Census = { rows: {}, files: 0, more: false, pages: [] };
+  const rootTable = ROOTS[root.kind];
+  const top = await db.get(rootTable, root.id);
+  if (!top) return out;
+  const seen = new Set([keyOf(rootTable, root.id)]);
+  const files = new Set<string>();
+  const stack: Frame[] = [{ table: rootTable, id: root.id, row: top, edge: 0 }];
+  let read = 0;
+  while (stack.length) {
+    const frame = stack.pop()!;
+    for (const { child, link } of edgesOf(frame.table)) {
+      let found: Row[];
+      if ('held' in link) {
+        const id = frame.row?.[link.held];
+        const held = typeof id === 'string' ? await db.get(child, id) : null;
+        found = held ? [held] : [];
+      } else found = await children(db, child, link, frame, CENSUS_ROWS - read + 1);
+      for (const row of found) {
+        if (seen.has(keyOf(child, row._id))) continue;
+        if (read++ >= CENSUS_ROWS) return { ...out, more: true, files: files.size };
+        seen.add(keyOf(child, row._id));
+        out.rows[child] = (out.rows[child] ?? 0) + 1;
+        for (const field of cascade[child].files ?? []) if (row[field]) files.add(row[field] as string);
+        if (child === 'docs' && out.pages.length < CENSUS_PAGES) out.pages.push(String(row.title ?? ''));
+        if (!isLeaf(child)) stack.push({ table: child, id: row._id, row, edge: 0 });
+      }
+    }
+  }
+  return { ...out, files: files.size };
 }
 
 /* ------------------------------------------------------------------ what a purge refuses */

@@ -353,6 +353,15 @@ export default defineSchema({
     status: v.union(v.literal('active'), v.literal('paused'), v.literal('done'), v.literal('archived')),
     nextIssueNumber: v.number(),
     order: v.number(),
+    // Its docs, databases and boards moving to another project before it is deleted (moveKnowledge.ts): the folder
+    // made for them there, and each of its folders' copies.
+    moving: v.optional(
+      v.object({
+        to: v.id('projects'),
+        top: v.id('folders'),
+        folders: v.array(v.object({ from: v.id('folders'), to: v.id('folders') })),
+      }),
+    ),
   }).index('by_workspaceId_and_order', ['workspaceId', 'order']),
 
   members: defineTable({
@@ -441,6 +450,8 @@ export default defineSchema({
     name: v.string(),
     topic: v.optional(v.string()),
     lastMessageAt: v.optional(v.number()),
+    // Archived by an owner or admin (KOB-35): out of the lists, and nobody posts until it is restored.
+    archivedAt: v.optional(v.number()),
   })
     .index('by_workspaceId_and_projectId', ['workspaceId', 'projectId'])
     .index('by_folderId', ['folderId']),

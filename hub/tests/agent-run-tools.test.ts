@@ -1,14 +1,15 @@
-// What a run's agent may use: every KRNL OS tool but private history, for Codex and Claude Code alike,
+// What a run's agent may use: every KRNL OS tool but private history and deleting for good, for Codex and Claude Code alike,
 // and a shell inside each CLI's own sandbox.
 import { expect, test } from 'vitest';
 import { createTools, runPresets, runTools } from '../public/agent/atlas-tools.mjs';
 
 const presets = runPresets('/kit/atlas-mcp.mjs', '/usr/bin/node');
 
-test('a run gets every KRNL OS tool except the owner’s history', () => {
+test('a run gets every KRNL OS tool except the owner’s history and deleting for good (KOB-35)', () => {
   const all = createTools().map((t) => t.name);
   const tools = runTools();
-  expect(tools).toEqual(all.filter((n) => !n.includes('history')));
+  expect(tools).toEqual(all.filter((n) => !n.includes('history') && n !== 'delete_forever'));
+  expect(all).toContain('delete_forever');
   expect(tools).toEqual(expect.arrayContaining(['summon', 'knowledge_search', 'db_query', 'folders', 'file_read']));
 });
 

@@ -236,7 +236,7 @@ test.each(['active', 'inactive'] as const)('other deletes and archives update %s
   await check(
     api.workspaces.get,
     { workspaceId },
-    () => client.mutation(api.channels.remove, { channelId }),
+    () => client.mutation(api.channels.remove, { channelId, confirm: '#temporary' }),
     (v) => expect(v.channels.some((c: any) => c._id === channelId)).toBe(true),
     (v) => expect(v.channels.some((c: any) => c._id === channelId)).toBe(false),
   );

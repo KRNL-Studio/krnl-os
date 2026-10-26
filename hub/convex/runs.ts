@@ -420,10 +420,11 @@ export async function finish(ctx: MutationCtx, run: Doc<'runs'>, status: Doc<'ru
 }
 
 export async function defaultChannel(ctx: MutationCtx, workspaceId: Id<'workspaces'>, projectId?: Id<'projects'>) {
-  const rows = await ctx.db
-    .query('channels')
-    .withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', workspaceId).eq('projectId', projectId))
-    .take(50);
+  const { rows } = await takeVisible(
+    ctx.db.query('channels').withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', workspaceId).eq('projectId', projectId)),
+    50,
+    (c) => !c.archivedAt,
+  );
   return (rows.find((c) => c.name === 'general') ?? rows[0])?._id;
 }
 

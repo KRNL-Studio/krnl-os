@@ -173,6 +173,7 @@ test('deleting a busy issue removes all of its activity', async () => {
     for (let n = 0; n < 600; n++) await ctx.db.insert('issueActivity', { issueId: i.id, authorId: priyaId, kind: 'comment', body: `Note ${n}` });
   });
   await owner.mutation(api.issues.remove, { issueId: i.id });
+  await t.finishAllScheduledFunctions(() => {});
   const left = await t.run((ctx) => ctx.db.query('issueActivity').withIndex('by_issueId', (q) => q.eq('issueId', i.id)).take(5));
   expect(left).toEqual([]);
 });
