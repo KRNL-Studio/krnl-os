@@ -31,6 +31,12 @@ Preconditions: `doctor` is healthy; route `issues` from `info`.
   title, and the list shows a new row.
 - **Triage.** In the row's group, buttons are named `Priority: High. Change priority`,
   `Status: Todo. Change status` and `Unassigned. Assign someone`.
+- **Assigning an agent asks first.** Picking an agent (in a row, on the issue page, or New issue's
+  Create) opens the dialog `Start a run?` with `Cancel` (`Back to issue` in New issue) and
+  `Assign and start run` (`Create and start run`), plus the checkbox
+  `Don’t ask again for this agent (<own name>)`. Nothing is saved until it is confirmed.
+  `journeys/assign-confirm.mjs` (with and without `--phone`) drives all of it with a disposable
+  device agent.
 - **Filter.** `getByRole('textbox', { name: 'Filter issues' })`; assignee is the combobox
   `Assignee filter` (Everyone, Assigned to me, Assigned to agents, Unassigned).
 - **Status, Priority, Label.** Menu buttons in `.issue-filters` named `Status`, `Priority` and `Label`

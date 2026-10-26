@@ -2,7 +2,7 @@
 import { expect, test } from 'vitest';
 import { decodeMentions, encodeMentions, firstLine, mentionedIds, shiftMentions, type Mention } from '../src/chat/mentionText';
 import { agentDevice, agentMatches, agentOwnName, matchMentions, PICKER_LIMITS, type Candidate } from '../src/chat/mentionPicker';
-import { agentsToConfirm, SKIP_KEY, skipAgents, skippedAgents } from '../src/chat/runConfirm';
+import { agentsToConfirm, askAgainFor, asksBeforeAssigning, SKIP_KEY, skipAgents, skippedAgents } from '../src/chat/runConfirm';
 
 const ALEX = 'alexid00000000000001';
 const SAM_A = 'samaaa0000000000001';
@@ -177,6 +177,48 @@ test('a damaged or unavailable store means asking again, never skipping', () => 
   expect(() => skipAgents(['x'], null)).not.toThrow();
   const full = { getItem: () => null, setItem: () => { throw new Error('quota'); } };
   expect(() => skipAgents(['x'], full)).not.toThrow();
+});
+
+// ---- Assigning an issue to an agent (KOB-66) ------------------------------------------------------
+
+test('assigning an issue to an agent asks first, unless it is the assignee already or was skipped', () => {
+  const claude = agent('claude-code@rog');
+  const sam: Candidate = { id: SAM_A, name: 'Sam', kind: 'human' };
+  const none = new Set<string>();
+  expect(asksBeforeAssigning(claude, undefined, none)).toBe(true);
+  expect(asksBeforeAssigning(claude, SAM_A, none)).toBe(true);
+  // Keeping the same assignee changes nothing on the server, so nothing starts.
+  expect(asksBeforeAssigning(claude, claude.id, none)).toBe(false);
+  expect(asksBeforeAssigning(claude, undefined, new Set([claude.id]))).toBe(false);
+  expect(asksBeforeAssigning(sam, undefined, none)).toBe(false);
+  expect(asksBeforeAssigning(undefined, undefined, none)).toBe(false);
+});
+
+test('one "Don’t ask again" covers mentions and assignments, and "Ask again" turns it back on for that agent only', () => {
+  const claude = agent('claude-code@rog');
+  const codex = agent('codex@rog');
+  const store = memoryStore();
+  skipAgents([claude.id, codex.id], store);
+  expect(asksBeforeAssigning(claude, undefined, skippedAgents(store))).toBe(false);
+  askAgainFor(claude.id, store);
+  expect([...skippedAgents(store)]).toEqual([codex.id]);
+  expect(asksBeforeAssigning(claude, undefined, skippedAgents(store))).toBe(true);
+  expect(agentsToConfirm(`<@${claude.id}> <@${codex.id}>`, [claude, codex], { skipped: skippedAgents(store) })).toEqual([claude]);
+  // Asking again for one that was never skipped, or twice, changes nothing.
+  askAgainFor(claude.id, store);
+  askAgainFor('nobody', store);
+  expect([...skippedAgents(store)]).toEqual([codex.id]);
+  askAgainFor(codex.id, store);
+  expect(skippedAgents(store).size).toBe(0);
+});
+
+test('"Ask again" on a damaged or unavailable store does not throw', () => {
+  expect(() => askAgainFor('x', null)).not.toThrow();
+  const damaged = memoryStore('not json');
+  askAgainFor('x', damaged);
+  expect(skippedAgents(damaged).size).toBe(0);
+  const full = { getItem: () => JSON.stringify(['x']), setItem: () => { throw new Error('quota'); } };
+  expect(() => askAgainFor('x', full)).not.toThrow();
 });
 
 // ---- Which message a dialog is about (KOB-36) ---------------------------------------------------

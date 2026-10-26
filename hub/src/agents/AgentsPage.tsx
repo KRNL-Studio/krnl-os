@@ -2,7 +2,7 @@ import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { Link, useSearchParams } from 'react-router';
 import { formatDistanceToNowStrict } from 'date-fns';
-import { Archive, ArchiveRestore, ChevronRight, Info, Laptop, MoreHorizontal, Play, Plus, RefreshCw, Square, Terminal } from 'lucide-react';
+import { Archive, ArchiveRestore, ChevronRight, Info, Laptop, MoreHorizontal, Play, Plus, RefreshCw, RotateCcw, Square, Terminal } from 'lucide-react';
 import { toast } from 'sonner';
 import type { FunctionReturnType } from 'convex/server';
 import { api } from '../../convex/_generated/api';
@@ -29,6 +29,7 @@ import { DeviceRunLimits } from './DeviceRunLimits';
 import { useQuotaClock, useRunAvailability } from './useRunAvailability';
 import { rowAction } from '@/lib/labels';
 import { foldIdle, IDLE_DAYS } from '../../shared/agents';
+import { askAgainFor, useSkippedAgents } from '@/chat/runConfirm';
 
 const McpConnections = lazy(() => import('./ConnectMcp').then((m) => ({ default: m.McpConnections })));
 
@@ -210,6 +211,7 @@ export function AgentsPage() {
             </>
           )}
           {!!archived?.length && <ArchivedAgents rows={archived} restore={restoreOne} />}
+          <NotAsked agents={agents} />
           <p className="mt-3 text-xs text-muted-foreground">
             Mention an agent in chat or assign it an issue to hand it work. It starts on its device when that device's
             runner is on. Only orchestrator sessions keep a board watcher running; other agents finish and wait to be
@@ -393,6 +395,47 @@ function ArchivedAgents({ rows, restore }: { rows: Archived[]; restore: (id: Id<
               </span>
               <Button variant="outline" size="sm" aria-label={rowAction('Restore', a.name)} onClick={() => restore(a.id, a.name)}>
                 <ArchiveRestore /> <span className="max-sm:sr-only">Restore</span>
+              </Button>
+            </li>
+          ))}
+        </ul>
+      </CollapsibleContent>
+    </Collapsible>
+  );
+}
+
+/** The agents this browser starts runs of without asking first, after "Don't ask again" on a mention
+ *  or an assignment, each with a way to be asked again (KOB-66). */
+function NotAsked({ agents }: { agents: Member[] }) {
+  const [open, setOpen] = useState(false);
+  const skipped = useSkippedAgents();
+  const rows = agents.filter((m) => skipped.has(m.member._id));
+  if (!rows.length) return null;
+  return (
+    <Collapsible open={open} onOpenChange={setOpen} className="mt-3">
+      <CollapsibleTrigger className="flex min-h-8 items-center gap-1.5 rounded-md text-sm font-medium text-muted-foreground hover:text-foreground">
+        <ChevronRight className={cn('size-3.5 transition-transform', open && 'rotate-90')} aria-hidden />
+        Started without asking ({rows.length})
+      </CollapsibleTrigger>
+      <CollapsibleContent>
+        <p className="mt-1 mb-2 text-xs text-muted-foreground">
+          In this browser, mentioning one of these agents or assigning it an issue starts a run straight away.
+        </p>
+        <ul className={LIST}>
+          {rows.map((m) => (
+            <li key={m.member._id} className="flex items-center gap-3 px-3 py-2.5">
+              <Avatar name={m.member.name} agent size={30} />
+              <span className="min-w-0 flex-1 truncate text-base font-medium">{m.member.name}</span>
+              <Button
+                variant="outline"
+                size="sm"
+                aria-label={rowAction('Ask again', m.member.name)}
+                onClick={() => {
+                  askAgainFor(m.member._id);
+                  toast.success(`You will be asked before ${m.member.name} starts a run`);
+                }}
+              >
+                <RotateCcw /> <span className="max-sm:sr-only">Ask again</span>
               </Button>
             </li>
           ))}
