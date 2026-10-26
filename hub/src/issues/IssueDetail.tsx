@@ -312,6 +312,7 @@ function IssueDetailView() {
                 <div className="mt-4">
                   <Composer
                     allowQuestion={false}
+                    projectId={issue.projectId}
                     placeholder="Leave a comment. @mention a person or an agent"
                     onSend={async (body) => {
                       try {

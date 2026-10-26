@@ -5,7 +5,7 @@ Dev mode puts a pencil on the apps a project builds. A team member opens it on t
 ## Setting it up
 
 1. Open **Dev mode** in the project's navigation, under Releases (`/w/<workspace>/p/<project>/devmode`). Everyone who can see the project's issues can open it and see the connected sites; owners and admins also manage them. Admins can reach it from the project's settings too (**Set up dev mode**).
-2. **Add a site**: a name, the exact addresses it runs at (`https://app.example.com`, `http://localhost:5173`), and optionally a folder and an assignee for its pins. Pins go to the backlog when there is no folder.
+2. **Add a site**: a name, the exact addresses it runs at (`https://app.example.com`, `http://localhost:5173`), and optionally a folder and an assignee for its pins. Pins go to the backlog when there is no folder. When the assignee is an agent with a runner, each pin starts a run of it, as the person who adds the pin, and the overlay does not ask first (a released overlay cannot change), so the site says so on this page.
 3. Add the snippet to the app's pages:
 
    ```html

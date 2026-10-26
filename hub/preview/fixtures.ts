@@ -807,6 +807,8 @@ const answers: Record<string, (a: Any) => Any> = {
             remaining: 0,
           }
         : { allowed: true, used: 3, usageCapped: false, limit: null, remaining: null },
+      runner: true,
+      device: 'rog',
     })),
   'keys:list': () => [
     {
