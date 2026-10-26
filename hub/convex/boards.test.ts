@@ -105,3 +105,17 @@ test('a board opens with the changes its snapshot holds as history, and only tho
   const stranger = await signIn(t, 'Stranger');
   expect(await stranger.query(api.boards.history, { boardId, at: Date.now() })).toEqual([]);
 });
+
+test('history leaves out whole a step its limit cuts through, so undo never takes back half a call', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Rohit');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
+  const boardId = await owner.mutation(api.boards.create, { workspaceId, name: 'Plan' });
+  const op = (hid: string) => ({ hid, label: hid, op: '{"type":"noop"}', inv: '{"type":"noop"}' });
+  // An agent's call of ten ops, then 295 single changes: the newest 300 hold only five of the ten.
+  await owner.mutation(api.boards.appendOps, { boardId, ops: Array.from({ length: 10 }, (_, i) => op(`gcall~h${i}`)) });
+  for (let n = 0; n < 295; n += 100) await owner.mutation(api.boards.appendOps, { boardId, ops: Array.from({ length: Math.min(100, 295 - n) }, (_, i) => op(`single${n + i}`)) });
+  const history = await owner.query(api.boards.history, { boardId, at: Number.MAX_SAFE_INTEGER });
+  expect(history).toHaveLength(295);
+  expect(history.some((h) => h.hid.startsWith('gcall~'))).toBe(false);
+});

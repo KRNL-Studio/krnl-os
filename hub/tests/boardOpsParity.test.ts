@@ -332,6 +332,17 @@ describe('the server applies board ops exactly as the canvas does', () => {
     expect(inverse).toEqual({ type: 'patchComponent', cardId: 'c1', cmpId: 'k1', patch: {}, unset: ['textSize'] });
   });
 
+  test('an id the canvas rewrites on opening is rewritten for replay too, and so are the changes naming it', () => {
+    const board = {
+      cards: [{ id: 'c.1', chrome: {}, components: [{ id: 'k 1', kind: 'text', text: 'old' }], children: [] }],
+    };
+    // The canvas opened the board as c_1 and k_1, and a person's edit names those.
+    const out = replayBoard(JSON.stringify(board), [
+      JSON.stringify({ type: 'patchComponent', cardId: 'c_1', cmpId: 'k_1', patch: { text: 'new' } }),
+    ]);
+    expect((out.cards as BoardNode[])[0]).toMatchObject({ id: 'c_1', components: [{ id: 'k_1', text: 'new' }] });
+  });
+
   test('a field named __proto__ stays a field', () => {
     const board = { cards: [{ id: 'c1', chrome: {}, components: [{ id: 'k1', kind: 'text' }], children: [] }] };
     const out = replayBoard(JSON.stringify(board), [

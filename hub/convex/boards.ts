@@ -159,6 +159,9 @@ export const load = query({
   },
 });
 
+/** The group a stored change shares with the rest of its step (the canvas's groupOf). */
+const stepOf = (hid: string) => (hid.includes('~') ? hid.slice(0, hid.indexOf('~')) : null);
+
 /** The changes already in the snapshot, newest 300, oldest first. A board opens with
  *  these as its history, so undo and the History tab survive a reload. */
 export const history = query({
@@ -170,7 +173,12 @@ export const history = query({
       .query('boardOps')
       .withIndex('by_boardId', (q) => q.eq('boardId', boardId).lte('_creationTime', at))
       .order('desc')
-      .take(300);
+      .take(301);
+    // One call or batch is one step: a step the limit cuts through is left out whole.
+    if (rows.length > 300) {
+      const cut = stepOf(rows.pop()!.hid);
+      while (cut && rows.length && stepOf(rows[rows.length - 1].hid) === cut) rows.pop();
+    }
     return rows.reverse().map(({ _creationTime, hid, by, label, op, inv }) => ({ _creationTime, hid, by, label, op, inv }));
   },
 });

@@ -302,6 +302,26 @@ export function applyBoardOp(board: BoardNode, op: BoardNode): BoardOp | null {
 export const MAX_REPLAY_CHARS = 5_000_000;
 
 /** A board as of its snapshot plus the ops since, the same board the canvas builds when it opens. */
+const ID_OK = /^[A-Za-z0-9_-]{1,64}$/;
+/** The canvas's safeIds(): an id it cannot use in a selector is rewritten when the board opens, and
+ *  so are the changes that name it. Replay does the same, or a person's edit to card `c_1` would miss
+ *  the `c.1` the snapshot still holds. */
+export function safeIds<T>(x: T, depth = 0): T {
+  if (depth > 200) fail('bad_request', 'Board nesting is too deep');
+  if (Array.isArray(x)) {
+    for (const v of x) safeIds(v, depth + 1);
+    return x;
+  }
+  if (!isObject(x)) return x;
+  for (const k of Object.keys(x)) {
+    const v = x[k];
+    if (typeof v === 'string' && (k === 'id' || k.endsWith('Id')) && !ID_OK.test(v))
+      setField(x, k, v.replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64) || '_');
+    else if (v && typeof v === 'object') safeIds(v, depth + 1);
+  }
+  return x;
+}
+
 export function replayBoard(snapshot: string, operations: string[]): BoardNode {
   if (snapshot.length + operations.reduce((size, op) => size + op.length, 0) > MAX_REPLAY_CHARS) {
     fail('bad_request', 'Board changes are too large to read; open the board in KRNL OS to save it first');
@@ -315,6 +335,7 @@ export function replayBoard(snapshot: string, operations: string[]): BoardNode {
   if (!isObject(board)) fail('bad_request', 'Invalid board content');
   if (board.cards !== undefined && !Array.isArray(board.cards)) fail('bad_request', 'Invalid board content');
   board.cards = list(board.cards);
+  safeIds(board);
   for (const encoded of operations) {
     let op: unknown;
     try {
@@ -323,7 +344,7 @@ export function replayBoard(snapshot: string, operations: string[]): BoardNode {
       fail('bad_request', 'Invalid board change');
     }
     if (!isObject(op)) fail('bad_request', 'Invalid board change');
-    applyBoardOp(board, op);
+    applyBoardOp(board, safeIds(op));
   }
   return board;
 }

@@ -327,6 +327,9 @@ function BoardPage() {
             seen.current.clear();
             lastSeen.current = at;
             sentInitial.current = false;
+            // Changes the old frame was waiting on are in this snapshot (an agent's write folded them in)
+            // or still in the outbox, and come back as ops after it. Either way, nothing waits on them.
+            pendingOwn.current.clear();
             setAfter(at);
             setOpened((n) => n + 1);
             return reply({ board: load?.board, history: '', name: load?.name, path: id, snapshotAt: at });
