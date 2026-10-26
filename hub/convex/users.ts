@@ -12,6 +12,7 @@ const userDoc = v.object({
   avatarUrl: v.optional(v.string()),
   lastWorkspaceId: v.optional(v.id('workspaces')),
   previousTokenIdentifier: v.optional(v.string()),
+  historyWatch: v.optional(v.object({ at: v.number(), claude: v.boolean(), jev: v.boolean() })),
 });
 
 export const me = query({

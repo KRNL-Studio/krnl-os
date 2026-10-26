@@ -91,6 +91,8 @@ http.route({
       states?: unknown;
       reproject?: unknown;
       retopic?: unknown;
+      claude?: boolean;
+      jev?: boolean;
     };
     try {
       body = (await req.json()) ?? {};
@@ -116,6 +118,8 @@ http.route({
               states: body.states as never,
               reproject: body.reproject as never,
               retopic: body.retopic as never,
+              claude: typeof body.claude === 'boolean' ? body.claude : undefined,
+              jev: typeof body.jev === 'boolean' ? body.jev : undefined,
             });
       return json({ result });
     } catch (e) {

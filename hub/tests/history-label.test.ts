@@ -20,6 +20,54 @@ test('writer answers are parsed from fenced or bare JSON, and message numbers sn
   expect(parseWriter('{"summary":1}', [0])).toBeNull();
 });
 
+test('without Jev the writer also answers kind and outcome, only from the lists Jev chooses from (KOB-57)', () => {
+  expect(writerPrompt(session('a'))).not.toContain('"kind"');
+  const p = writerPrompt(session('a'), [], true);
+  expect(p).toContain('"kind": "what kind of work it mainly was, exactly one of: "feature build" (building something new), "bug fix"');
+  expect(p).toContain('"outcome": "how it ended, exactly one of: "shipped" (the work was finished and delivered)');
+  const answer = (kind: unknown, outcome: unknown) => JSON.stringify({ summary: 's', topic: 'T', kind, outcome, decisions: [], open: [] });
+  expect(parseWriter(answer('bug fix', 'shipped'), [0], true)).toMatchObject({ kind: 'bug fix', outcome: 'shipped' });
+  // Not asked for (Jev judges): not read, even when the model offers them.
+  expect(parseWriter(answer('bug fix', 'shipped'), [0])).not.toHaveProperty('kind');
+  // Only a pair from the lists counts; anything else is left out, for Jev or the next pass.
+  for (const [kind, outcome] of [['bugfix', 'shipped'], ['bug fix', 'done'], ['bug fix', undefined], ['toString', 'shipped'], [{}, 'shipped']]) {
+    const w = parseWriter(answer(kind, outcome), [0], true);
+    expect(w).not.toHaveProperty('kind');
+    expect(w).not.toHaveProperty('outcome');
+  }
+});
+
+test('a round without a key has Claude label kind and outcome; with one, Jev judges and the writer is not asked (KOB-57)', async () => {
+  const world = () => {
+    const sent: Record<string, unknown>[] = [];
+    let pending = [session('a')];
+    const call = async (op: string, body: any) => {
+      if (op === 'pending_write') return { sessions: pending, topics: {} };
+      if (op === 'written') { sent.push(...body.written); pending = []; return; }
+      if (op === 'pending_cluster') return {};
+      if (op === 'pending_judge') return { sessions: [], topics: {} };
+      if (op === 'crosscheck') return { items: [], sessions: [] };
+    };
+    const prompts: string[] = [];
+    const run = async (prompt: string) => (prompts.push(prompt), { text: '{"summary":"s","topic":"T","kind":"bug fix","outcome":"shipped","decisions":[],"open":[]}', usd: 0, tokens: 1, ms: 1 });
+    return { call, run, sent, prompts };
+  };
+  const alone = world();
+  const r = await labelRound({ call: alone.call, idleMs: 0, run: alone.run });
+  expect(alone.prompts[0]).toContain('"kind"');
+  expect(alone.sent[0]).toMatchObject({ id: 'a', kind: 'bug fix', outcome: 'shipped' });
+  expect(roundLine(r)).toContain('no TypeSafe key: kind and outcome from Claude');
+
+  const judged = world();
+  const jev = { stats: { calls: 0, input: 0, output: 0, ms: 0 }, ask: async () => ({}) };
+  await labelRound({ call: judged.call, jevKey: 'k', jev, idleMs: 0, run: judged.run });
+  expect(judged.prompts[0]).not.toContain('"kind"');
+  // Even when the model offers a kind anyway, none is sent: Jev's answer is the one that counts.
+  expect(judged.sent[0]).toMatchObject({ id: 'a' });
+  expect(judged.sent[0]).not.toHaveProperty('kind');
+  expect(judged.sent[0]).not.toHaveProperty('outcome');
+});
+
 test('writing is resumable: results go to the server in batches, failures are skipped not retried forever', async () => {
   const sent: { written: { id: string }[] }[] = [];
   let pending = [session('a'), session('b'), session('c')];

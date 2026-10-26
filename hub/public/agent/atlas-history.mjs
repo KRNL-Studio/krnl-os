@@ -10,7 +10,8 @@
  *   node atlas-history.mjs import --file ~/Downloads/data-export.zip   # claude.ai or ChatGPT export
  *   node atlas-history.mjs watch             # keep importing as new lines arrive, and label sessions once they have been quiet 10 minutes
  *   node atlas-history.mjs reproject         # group worktrees under their repo, for data imported earlier
- *   node atlas-history.mjs label             # summaries (your Claude) and labels (Jev); see atlas-history-label.mjs
+ *   node atlas-history.mjs label             # summaries and labels (your Claude; Jev checks them if you have a key)
+ *   node atlas-history.mjs set-typesafe-key  # reads a TypeSafe key for Jev from stdin into agent.json (mode 600)
  *
  * It streams each transcript line by line and keeps only what a person said and
  * what the assistant answered: no tool calls, tool output, thinking or files.
@@ -479,16 +480,78 @@ const argv = process.argv.slice(2);
 const opt = (f, d) => (argv.includes(`--${f}`) ? argv[argv.indexOf(`--${f}`) + 1] : d);
 const flag = (f) => argv.includes(`--${f}`);
 
+const configPath = () => process.env.ATLAS_CONFIG || path.join(os.homedir(), '.atlas', 'agent.json');
+
 function config() {
   let file = {};
   try {
-    file = JSON.parse(fs.readFileSync(process.env.ATLAS_CONFIG || path.join(os.homedir(), '.atlas', 'agent.json'), 'utf8'));
+    file = JSON.parse(fs.readFileSync(configPath(), 'utf8'));
   } catch {
     /* environment only */
   }
   const url = (process.env.ATLAS_URL || file.url || '').replace(/\/+$/, '');
   const key = process.env.ATLAS_KEY || file.key || '';
   return { url, key, typesafeKey: file.typesafeKey };
+}
+
+/** Jev's key: TYPESAFE_API_KEY, or "typesafeKey" in agent.json. Read afresh each time, so a key set while the watcher runs is used. */
+const jevKey = () => process.env.TYPESAFE_API_KEY || config().typesafeKey || '';
+
+/** A line from stdin. From a terminal nothing typed is shown; piped input is read whole. */
+async function secretFromStdin(prompt) {
+  const input = process.stdin;
+  if (!input.isTTY) {
+    let text = '';
+    for await (const chunk of input) text += chunk;
+    return text;
+  }
+  process.stderr.write(prompt);
+  input.setRawMode(true);
+  input.resume();
+  return await new Promise((resolve, reject) => {
+    let text = '';
+    const done = (fn) => {
+      input.setRawMode(false);
+      input.pause();
+      input.off('data', onData);
+      process.stderr.write('\n');
+      fn();
+    };
+    const onData = (chunk) => {
+      for (const ch of chunk.toString('utf8')) {
+        if (ch === '\r' || ch === '\n' || ch === '\u0004') return done(() => resolve(text));
+        if (ch === '\u0003') return done(() => reject(new Error('Cancelled; nothing changed.')));
+        if (ch === '\u007f' || ch === '\b') text = text.slice(0, -1);
+        else text += ch;
+      }
+    };
+    input.on('data', onData);
+  });
+}
+
+/** Keep your TypeSafe key on this device, for Jev to check labels. It never leaves the machine except to TypeSafe,
+ *  is never an argument (so it stays out of shell history and process lists) and is never printed. */
+export async function setTypesafeKey({ read = () => secretFromStdin('TypeSafe key (not shown): '), file = configPath(), remove = false, log = console.log } = {}) {
+  let current = {};
+  try {
+    current = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw new Error(`Cannot read ${file}: ${error.message}`);
+  }
+  if (remove) {
+    delete current.typesafeKey;
+  } else {
+    const key = String(await read()).trim();
+    if (!key) throw new Error('No key was given; nothing changed.');
+    if (/\s/.test(key) || key.length > 512) throw new Error('That does not look like a TypeSafe key (one line, no spaces); nothing changed.');
+    current.typesafeKey = key;
+  }
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+  const tmp = `${file}.${process.pid}.tmp`;
+  fs.writeFileSync(tmp, JSON.stringify(current, null, 2) + '\n', { mode: 0o600 });
+  fs.chmodSync(tmp, 0o600);
+  fs.renameSync(tmp, file);
+  log(remove ? `Removed the TypeSafe key from ${file}. Labels now come from your Claude alone.` : `Saved your TypeSafe key in ${file} (only you can read it). Jev checks labels from the watcher's next round.`);
 }
 
 async function post(cfg, sessions) {
@@ -582,26 +645,26 @@ export async function run({ sources, limit, since, full, dry, concurrency, cfg, 
   return total;
 }
 
-/** Summaries from your own Claude, labels from Jev (your TypeSafe key in TYPESAFE_API_KEY or "typesafeKey" in agent.json). */
+/** Summaries and labels from your own Claude; with a TypeSafe key (set-typesafe-key, or TYPESAFE_API_KEY) Jev judges them. */
 async function labelCommand() {
   const cfg = config();
   if (!cfg.url || !cfg.key) throw new Error('Not configured: set ATLAS_URL and ATLAS_KEY, or pair this device first.');
   const L = await import('./atlas-history-label.mjs');
   const call = (op, body) => api(cfg, op, body);
   const limit = Number(opt('limit')) || 1e9;
-  const jevKey = process.env.TYPESAFE_API_KEY || config().typesafeKey;
+  const key = flag('no-jev') ? '' : jevKey();
   const t0 = Date.now();
   if (!flag('no-write')) {
-    console.log('Writing summaries with your Claude...');
-    const w = await L.writePhase({ call, limit, concurrency: Number(opt('concurrency')) || 3, run: (p) => L.runClaude(p, { model: opt('model') || 'haiku' }) });
+    console.log(key ? 'Writing summaries with your Claude...' : 'Writing summaries and labels with your Claude...');
+    const w = await L.writePhase({ call, limit, concurrency: Number(opt('concurrency')) || 3, label: !key, run: (p) => L.runClaude(p, { model: opt('model') || 'haiku' }) });
     await L.clusterPhase({ call, run: (p) => L.runClaude(p, { model: opt('model') || 'haiku' }) });
     console.log(`  ${w.done} written, ${w.failed} failed, ${(w.ms / 1000).toFixed(0)}s of Claude time, ${w.tokens} tokens (about $${w.usd.toFixed(2)} at list price; billed to your subscription)`);
   }
-  if (flag('no-jev') || !jevKey) {
-    if (!flag('no-jev')) console.log('No TypeSafe key (TYPESAFE_API_KEY): skipped Jev labels (kind, outcome, topics).');
+  if (!key) {
+    if (!flag('no-jev')) console.log('No TypeSafe key: kind and outcome come from your Claude, unchecked. To have Jev check them: node ~/.atlas/atlas-history.mjs set-typesafe-key');
   } else {
     console.log('Judging with Jev...');
-    const jev = L.jevClient(jevKey);
+    const jev = L.jevClient(key);
     await L.judgePhase({ call, jev, limit });
     await L.crossPhase({ call, jev });
     console.log(`  ${jev.stats.calls} Jev calls, ${jev.stats.input} input and ${jev.stats.output} output tokens, ${jev.stats.calls ? Math.round(jev.stats.ms / jev.stats.calls) : 0} ms per call`);
@@ -612,13 +675,14 @@ async function labelCommand() {
 async function main() {
   const cmd = argv[0];
   if (cmd === 'label') return labelCommand();
+  if (cmd === 'set-typesafe-key') return setTypesafeKey({ remove: flag('remove') });
   if (cmd === 'reproject') {
     const cfg = config();
     if (!cfg.url || !cfg.key) throw new Error('Not configured: set ATLAS_URL and ATLAS_KEY, or pair this device first.');
     return void (await reproject({ cfg, sources: opt('source') ? [opt('source')] : Object.keys(ADAPTERS), dirs: opt('dir') && opt('source') ? { [opt('source')]: opt('dir') } : {} }));
   }
   if (cmd !== 'import' && cmd !== 'watch') {
-    console.log('usage: atlas-history.mjs import [--file export.zip] [--source claude|codex] [--limit N] [--since YYYY-MM-DD] [--full] [--dry-run]\n       atlas-history.mjs watch [--every 30] [--idle 10] [--no-label]\n       atlas-history.mjs reproject   # re-derive projects of already imported sessions from their folders\n       atlas-history.mjs label [--limit N] [--no-write] [--no-jev] [--model haiku]');
+    console.log('usage: atlas-history.mjs import [--file export.zip] [--source claude|codex] [--limit N] [--since YYYY-MM-DD] [--full] [--dry-run]\n       atlas-history.mjs watch [--every 30] [--idle 10] [--no-label]\n       atlas-history.mjs reproject   # re-derive projects of already imported sessions from their folders\n       atlas-history.mjs label [--limit N] [--no-write] [--no-jev] [--model haiku]\n       atlas-history.mjs set-typesafe-key [--remove]   # the key is read from stdin, never an argument');
     process.exit(cmd ? 1 : 0);
   }
   const dry = flag('dry-run');
@@ -666,7 +730,7 @@ async function main() {
     try {
       L ||= await import('./atlas-history-label.mjs');
       const skip = new Set([...fails].filter(([, n]) => n >= 3).map(([id]) => id)); // a session that keeps failing is left alone
-      const r = await L.labelRound({ call: (op, body) => api(cfg, op, body), jevKey: process.env.TYPESAFE_API_KEY || cfg.typesafeKey, idleMs: (Number(opt('idle')) || 10) * 60_000, model: opt('model') || 'haiku', skip });
+      const r = await L.labelRound({ call: (op, body) => api(cfg, op, body), jevKey: jevKey(), idleMs: (Number(opt('idle')) || 10) * 60_000, model: opt('model') || 'haiku', skip });
       for (const id of r.failedIds) fails.set(id, (fails.get(id) || 0) + 1);
       if (r.done || r.failed || r.judged) console.log(`${stamp()}  ${L.roundLine(r)}`);
       worked = !!(r.done || r.judged);
@@ -682,7 +746,22 @@ async function main() {
       busy = false;
     }
   };
+  // Tell KRNL OS a watcher is on, so the History page stops offering to set one up and says who labels: at start,
+  // when a key is added or removed, and every 6 hours. Only two yes/no answers are sent, never the key.
+  let reported = '';
+  let reportedAt = 0;
+  const report = async () => {
+    const said = JSON.stringify({ jev: !!jevKey(), claude: labelling });
+    if (said === reported && Date.now() - reportedAt < 6 * 3600_000) return;
+    try {
+      await api(cfg, 'watching', JSON.parse(said));
+      [reported, reportedAt] = [said, Date.now()];
+    } catch (e) {
+      if (!reportedAt) console.error(`${stamp()}  could not tell KRNL OS the watcher is on: ${e.message} (will retry)`);
+    }
+  };
   for (;;) {
+    await report();
     importing = true;
     try {
       const t = await once();
