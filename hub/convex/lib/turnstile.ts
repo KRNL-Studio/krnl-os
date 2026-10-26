@@ -14,6 +14,25 @@ export function challenge(): Challenge | 'incomplete' | null {
   return siteKey && secret ? { siteKey, secret } : 'incomplete';
 }
 
+/** The codes Cloudflare documents for Siteverify. Only these are logged: anything else it sends is counted, never
+ *  copied, so an answer that echoes the token or the secret leaves no trace of either in the log. */
+const CODES = new Set([
+  'missing-input-secret',
+  'invalid-input-secret',
+  'missing-input-response',
+  'invalid-input-response',
+  'bad-request',
+  'timeout-or-duplicate',
+  'internal-error',
+]);
+
+/** Why Cloudflare said no, safe to log: the documented codes it gave, and how many other things it sent. */
+function reasons(sent: unknown) {
+  const all = Array.isArray(sent) ? sent : [];
+  const known = all.filter((c): c is string => typeof c === 'string' && CODES.has(c));
+  return { codes: [...new Set(known)], others: all.length - known.length };
+}
+
 /** `unavailable` is Cloudflare not answering. It is never taken as a pass. */
 export async function verdict(secret: string, response: string): Promise<'passed' | 'failed' | 'unavailable'> {
   try {
@@ -23,22 +42,28 @@ export async function verdict(secret: string, response: string): Promise<'passed
       body: new URLSearchParams({ secret, response }),
       signal: AbortSignal.timeout(5000),
     });
-    if (!res.ok) return 'unavailable';
-    const body = (await res.json()) as { 'success'?: unknown; 'error-codes'?: unknown };
-    if (body.success === true) return 'passed';
-    // Cloudflare's own codes (invalid-input-response, timeout-or-duplicate and so on), never the token or the secret.
-    const codes = Array.isArray(body['error-codes'])
-      ? body['error-codes'].filter((c): c is string => typeof c === 'string').map((c) => c.slice(0, 40)).slice(0, 5)
-      : [];
-    // A secret Cloudflare does not accept is ours to fix, not the visitor's, so they are not told to try again (KOB-40).
-    if (codes.some((c) => c.endsWith('-secret'))) {
-      console.error('[turnstile] Cloudflare does not accept TURNSTILE_SECRET_KEY', { codes });
+    if (!res.ok) {
+      console.warn('[turnstile] Cloudflare could not run the check', { status: res.status });
       return 'unavailable';
     }
-    if (codes.includes('internal-error')) return 'unavailable';
-    console.warn('[turnstile] the check did not pass', { codes });
+    const body = (await res.json()) as { 'success'?: unknown; 'error-codes'?: unknown };
+    if (body.success === true) return 'passed';
+    // Every code is read in full to decide, whatever is logged.
+    const why = reasons(body['error-codes']);
+    // A secret Cloudflare does not accept is ours to fix, not the visitor's, so they are not told to try again (KOB-40).
+    if (why.codes.some((c) => c.endsWith('-secret'))) {
+      console.error('[turnstile] Cloudflare does not accept TURNSTILE_SECRET_KEY', why);
+      return 'unavailable';
+    }
+    if (why.codes.includes('internal-error')) {
+      console.warn('[turnstile] Cloudflare could not run the check', why);
+      return 'unavailable';
+    }
+    console.warn('[turnstile] the check did not pass', why);
     return 'failed';
-  } catch {
+  } catch (e) {
+    // The kind of failure only: an error's message could carry what was sent.
+    console.warn('[turnstile] Cloudflare could not run the check', { why: e instanceof Error && e.name === 'TimeoutError' ? 'timeout' : 'unreachable or unreadable' });
     return 'unavailable';
   }
 }

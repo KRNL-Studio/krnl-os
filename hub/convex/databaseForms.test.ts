@@ -735,7 +735,7 @@ test('a failed or unreachable Turnstile check saves nothing and says so, answers
   const html = await failed.text();
   expect(html).toContain('The check did not pass');
   // Cloudflare's reason goes to the log, so a refusal can be explained.
-  expect(warn).toHaveBeenCalledWith('[turnstile] the check did not pass', { codes: ['invalid-input-response'] });
+  expect(warn).toHaveBeenCalledWith('[turnstile] the check did not pass', { codes: ['invalid-input-response'], others: 0 });
   expect(html).toContain('value="Kept"');
   expect(html).toContain('cf-turnstile');
   for (const down of [
@@ -765,7 +765,43 @@ test('a secret Cloudflare does not accept is logged loudly, and the visitor is n
   const html = await reply.text();
   expect(html).toContain('We could not run the check');
   expect(html).not.toContain('The check did not pass');
-  expect(error).toHaveBeenCalledWith('[turnstile] Cloudflare does not accept TURNSTILE_SECRET_KEY', { codes: ['invalid-input-secret'] });
+  expect(error).toHaveBeenCalledWith('[turnstile] Cloudflare does not accept TURNSTILE_SECRET_KEY', { codes: ['invalid-input-secret'], others: 0 });
+  expect(await count()).toBe(0);
+});
+
+test('only codes Cloudflare documents reach the log, and every code it sends is read in full to decide', async () => {
+  const { publish, post, count } = await fixture();
+  const token = await publish();
+  let codes: unknown[] = [];
+  withTurnstile(() => Response.json({ 'success': false, 'error-codes': codes }));
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const body = { 'title': 'Kept', 'email': 'ok@example.com', 'cf-turnstile-response': 'SYNTHETIC_TOKEN_DO_NOT_LOG' };
+  const logged = () => JSON.stringify([...warn.mock.calls, ...error.mock.calls]);
+
+  // An answer that echoes what was sent: none of it is copied, only counted.
+  codes = ['secret-for-test', 'SYNTHETIC_TOKEN_DO_NOT_LOG', 'invalid-input-response', 'forged\nline\u001b[31m', 7, null];
+  expect((await post(token, body)).status).toBe(403);
+  expect(warn).toHaveBeenLastCalledWith('[turnstile] the check did not pass', { codes: ['invalid-input-response'], others: 5 });
+  expect(logged()).not.toContain('secret-for-test');
+  expect(logged()).not.toContain('SYNTHETIC');
+  expect(logged()).not.toContain('forged');
+
+  // A rejected secret or Cloudflare's own failure counts wherever it comes in the list.
+  for (const ours of ['invalid-input-secret', 'internal-error']) {
+    codes = [...Array(5).fill('invalid-input-response'), ours];
+    const reply = await post(token, body, '192.0.2.78');
+    expect(reply.status).toBe(503);
+    expect(await reply.text()).toContain('We could not run the check');
+  }
+  expect(error).toHaveBeenLastCalledWith('[turnstile] Cloudflare does not accept TURNSTILE_SECRET_KEY', { codes: ['invalid-input-response', 'invalid-input-secret'], others: 0 });
+  expect(warn).toHaveBeenLastCalledWith('[turnstile] Cloudflare could not run the check', { codes: ['invalid-input-response', 'internal-error'], others: 0 });
+
+  // A made-up code that only looks like one is the visitor's failed check, not a rejected secret.
+  error.mockClear();
+  codes = ['x'.repeat(33) + '-secret-more', 'invalid-input-response'];
+  expect((await post(token, body, '192.0.2.79')).status).toBe(403);
+  expect(error).not.toHaveBeenCalled();
   expect(await count()).toBe(0);
 });
 
