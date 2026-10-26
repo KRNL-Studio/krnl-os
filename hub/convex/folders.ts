@@ -35,6 +35,7 @@ import {
   type Feature,
   type Perms,
 } from './lib/access';
+import { assertFoldersSettled } from './lib/moves';
 import { shownStatus } from '../shared/knowledgeStatus';
 import { deviceFor } from './lib/runPolicy';
 import { takeVisible } from './lib/scan';
@@ -84,6 +85,7 @@ export async function createFolder(ctx: MutationCtx, me: Doc<'members'>, a: { pr
   if (!project || project.workspaceId !== me.workspaceId) fail('not_found', 'No such project');
   const ac = access(ctx, me);
   if (!canOrganise(await ac.perms(project._id))) fail('forbidden', 'You need edit access in this project to add folders');
+  await assertFoldersSettled(ctx, project._id);
   if (a.parentId) await visibleFolder(ac, a.parentId, project._id);
   const all = await ac.folders();
   // Every folder in the workspace is read for access checks, so a new one past the read cap would be invisible.
@@ -117,6 +119,7 @@ async function organisable(ctx: MutationCtx, folderId: Id<'folders'>) {
   const ac = access(ctx, me);
   const f = await visibleFolder(ac, folderId);
   if (!canOrganise(await ac.perms(f.projectId))) fail('forbidden', 'You need edit access in this project to change folders');
+  await assertFoldersSettled(ctx, f.projectId);
   return { f, me, ac, all: await ac.folders() };
 }
 

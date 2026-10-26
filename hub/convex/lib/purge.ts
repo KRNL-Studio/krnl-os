@@ -5,6 +5,7 @@ import type { MutationCtx, QueryCtx } from '../_generated/server';
 import { storedFilesIn } from '../../server/engine/runtime';
 import { claimsOf } from './media';
 import { takeVisible } from './scan';
+import { isDeleted } from './threads';
 
 /*
  * Deleting for good. Nothing here is reachable from a client: `purge` runs inside the internal
@@ -774,6 +775,8 @@ export async function purge(
     });
     log = (await ctx.db.get('deletions', id))!;
   }
+  // A reply's row goes last, in whichever call finishes it; its thread is seen to then (replyGone).
+  const parentId = root.kind === 'message' ? (await ctx.db.get('messages', root.id))?.parentId : undefined;
   const removed: Counts = { rows: 0, files: 0, bytes: 0 };
   const done = await pass(ctx, root, removed);
   await ctx.db.patch('deletions', log._id, {
@@ -783,7 +786,22 @@ export async function purge(
     ...(done ? { finishedAt: Date.now() } : {}),
   });
   if (!done) await ctx.scheduler.runAfter(0, internal.deletions.step, { deletionId: log._id });
+  else if (parentId) await replyGone(ctx, parentId, options.by ?? log.by);
   return { deletionId: log._id, done, removed };
+}
+
+/** A reply has gone for good: its thread counts one fewer, and a deleted root left with no replies goes too (KOB-35). */
+async function replyGone(ctx: MutationCtx, rootId: Id<'messages'>, by: Id<'members'> | Id<'users'> | undefined) {
+  const root = await ctx.db.get('messages', rootId);
+  if (!root) return;
+  const left = await ctx.db
+    .query('messages')
+    .withIndex('by_parentId', (q) => q.eq('parentId', rootId))
+    .take(1);
+  const empty = isDeleted(root) && !left.length;
+  if (empty && !(await refusalFor(ctx, { kind: 'message', id: rootId })))
+    await purge(ctx, { kind: 'message', id: rootId }, { by });
+  else await ctx.db.patch('messages', rootId, { replyCount: Math.max(0, (root.replyCount ?? 1) - 1) });
 }
 
 /** The root a log row started from. */

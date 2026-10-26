@@ -16,8 +16,8 @@ import { deviceFor, refuseMovedRun } from './lib/runPolicy';
 import { keepSession, resumeStillFits } from './lib/sessions';
 import { keyFor, newSecret, sha256 } from './keys';
 import { limiter } from './agentLimits';
-import { assertCanWrite, postMessage, removeMessage } from './messages';
-import { deleteForeverFor } from './deleteForever';
+import { archivedText, assertCanWrite, postMessage, removeMessage } from './messages';
+import { deciderFor, deleteForeverFor } from './deleteForever';
 import type { Target } from './deleteForever';
 import { commentOn, createIssue, shown, updateIssue, validPriority } from './issues';
 import { claimWork, listWork, submitWork } from './workQueue';
@@ -1099,13 +1099,15 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     return Promise.all([top, ...replies].map((m) => messageOut(ctx, m, look)));
   },
 
-  /** Delete one of this agent's own messages (never anyone else's), as the app does. */
+  /** Delete one of this agent's own messages (never anyone else's), as the app does. It goes for good, so never
+   *  from a run (KOB-35). */
   async delete_message(ctx, me, a) {
+    await deciderFor(ctx, me);
     const id = ctx.db.normalizeId('messages', need(a, 'id'));
     const m = id ? await ctx.db.get('messages', id) : null;
     if (!m || m.workspaceId !== me.workspaceId) fail('not_found', 'No such message');
     if (m.authorId !== me._id) fail('forbidden', 'An agent can only delete its own messages');
-    await assertCanWrite(ctx, me, m);
+    await assertCanWrite(ctx, me, m, 'delete');
     await removeMessage(ctx, m, me);
     return { ok: true };
   },
@@ -1126,6 +1128,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const channel = await ctx.db.get('channels', m.channelId);
     if (!channel) fail('not_found', 'No such message');
     await assertCanAt(ctx, me, channel, 'chat', 'comment', 'message');
+    if (channel.archivedAt) fail('bad_request', archivedText(channel));
     await ctx.db.patch('messages', m._id, { resolved: true });
     return { ok: true };
   },

@@ -7,6 +7,7 @@ import type { Id } from './_generated/dataModel';
 import { sha256 } from './keys';
 import { IN_A_RUN } from './deleteForever';
 import { MOVED_PER_CALL } from './moveKnowledge';
+import { PURGE_BATCH } from './lib/purge';
 import { setup, signIn } from '../tests/setup';
 
 async function world() {
@@ -266,10 +267,12 @@ test('a project cannot be deleted while its knowledge is still moving, and the m
   });
   const ridge = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Ridge' });
   await owner.mutation(api.projects.update, { projectId: vale, status: 'archived' });
-  expect(await owner.mutation(api.moveKnowledge.start, { projectId: vale, to: ridge })).toEqual({ done: false });
-  await expect(
-    owner.mutation(api.deleteForever.remove, { target: { kind: 'project', id: vale }, confirm: 'Vale' }),
-  ).rejects.toThrow(/still moving/);
+  await owner.run(async (ctx) => {
+    expect(await ctx.runMutation(api.moveKnowledge.start, { projectId: vale, to: ridge })).toEqual({ done: false });
+    await expect(
+      ctx.runMutation(api.deleteForever.remove, { target: { kind: 'project', id: vale }, confirm: 'Vale' }),
+    ).rejects.toThrow(/still moving/);
+  });
   await settle();
   const left = await t.run((ctx) =>
     ctx.db
@@ -279,7 +282,7 @@ test('a project cannot be deleted while its knowledge is still moving, and the m
   );
   expect(left).toEqual([]);
   await owner.mutation(api.deleteForever.remove, { target: { kind: 'project', id: vale }, confirm: 'Vale' });
-});
+}, 120_000);
 
 test('an agent deletes a doc, database or board for good with the MCP tool, but never from a run', async () => {
   const { t, owner, ws, vale } = await world();
@@ -311,4 +314,219 @@ test('an agent deletes a doc, database or board for good with the MCP tool, but 
   });
   expect(((await r.json()) as { error?: { message: string } }).error?.message).toBe(IN_A_RUN);
   expect(await t.run((ctx) => ctx.db.get('boards', board))).not.toBeNull();
+  // Nor its own chat message, which would go for good too.
+  const inRun = async (action: string, args: Record<string, unknown>) =>
+    (await (
+      await t.fetch('/api/agent', {
+        method: 'POST',
+        headers: { 'authorization': `Bearer ${claimed.token}`, 'content-type': 'application/json' },
+        body: JSON.stringify({ action, args }),
+      })
+    ).json()) as { result?: { id: Id<'messages'> }; error?: { message: string } };
+  const posted = (await inRun('post', { project: 'Vale', text: 'Working on it' })).result!.id;
+  expect((await inRun('delete_message', { id: posted })).error?.message).toBe(IN_A_RUN);
+  expect(await t.run((ctx) => ctx.db.get('messages', posted))).not.toBeNull();
 });
+
+test('nobody who may not delete a project is told what it holds, so a folder that shuts them out stays shut (KOB-35)', async () => {
+  const { t, owner, ws, vale } = await world();
+  const { display } = await owner.mutation(api.rooms.createCode, { workspaceId: ws, projectId: vale });
+  const guest = await signIn(t, 'Guest');
+  await guest.mutation(api.rooms.enter, { code: display });
+  const folder = await owner.mutation(api.folders.create, { projectId: vale, name: 'Private' });
+  await owner.mutation(api.folders.setAccess, { folderId: folder, members: [] });
+  const secret = await owner.mutation(api.docs.create, {
+    workspaceId: ws,
+    projectId: vale,
+    folderId: folder,
+    title: 'Acquisition',
+  });
+  expect(await guest.query(api.docs.get, { docId: secret })).toBeNull();
+  const target = { kind: 'project' as const, id: vale };
+  expect(await guest.query(api.deleteForever.whatGoes, { target })).toEqual({
+    kind: 'project',
+    name: 'Vale',
+    refused: expect.stringMatching(/owner or admin/),
+    goes: [],
+    files: 0,
+    more: false,
+    pages: [],
+    stays: [],
+  });
+  // An owner, who sees every folder, is told once the project can go.
+  await owner.mutation(api.projects.update, { projectId: vale, status: 'archived' });
+  expect((await owner.query(api.deleteForever.whatGoes, { target }))!.pages).toContain('Acquisition');
+});
+
+/** A project with more docs than one call moves, so a move or a purge of it takes more than one call. */
+async function crowded(
+  t: Awaited<ReturnType<typeof world>>['t'],
+  ws: Id<'workspaces'>,
+  projectId: Id<'projects'>,
+  n = MOVED_PER_CALL + 5,
+) {
+  await t.run(async (ctx) => {
+    const me = (await ctx.db.query('members').collect()).find((m) => m.name === 'Rohit')!._id;
+    for (let i = 0; i < n; i++)
+      await ctx.db.insert('docs', {
+        workspaceId: ws,
+        projectId,
+        title: `Page ${i}`,
+        markdown: '',
+        archived: false,
+        createdBy: me,
+        updatedAt: 0,
+        updatedBy: me,
+      });
+  });
+}
+
+test('while a move goes on, neither project’s folders change, and what moves never lands in a wider folder (KOB-35)', async () => {
+  const { t, owner, priya, ws, vale, settle } = await world();
+  const ridge = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Ridge' });
+  const priyaId = (await owner.query(api.members.list, { workspaceId: ws })).find((m) => m.member.name === 'Priya')!
+    .member._id;
+  const kept = await owner.mutation(api.folders.create, { projectId: vale, name: 'Board only' });
+  await owner.mutation(api.folders.setAccess, { folderId: kept, members: [] });
+  await crowded(t, ws, vale);
+  await owner.mutation(api.projects.update, { projectId: vale, status: 'archived' });
+  // In one transaction, so the next batch waits until it ends.
+  const { minutes, late } = await owner.run(async (ctx) => {
+    expect(await ctx.runMutation(api.moveKnowledge.start, { projectId: vale, to: ridge })).toEqual({ done: false });
+    const settled = /moving between projects here/;
+    await expect(ctx.runMutation(api.folders.create, { projectId: vale, name: 'Late' })).rejects.toThrow(settled);
+    await expect(ctx.runMutation(api.folders.setAccess, { folderId: kept, members: null })).rejects.toThrow(settled);
+    const moving = (await ctx.db.get('projects', vale))!.moving!;
+    await expect(ctx.runMutation(api.folders.remove, { folderId: moving.top })).rejects.toThrow(settled);
+    await expect(ctx.runMutation(api.folders.create, { projectId: ridge, name: 'Late' })).rejects.toThrow(settled);
+
+    // Should a copy go anyway, or a folder appear with none, the next batch copies it as it is now.
+    const [still] = await ctx.db
+      .query('docs')
+      .withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', ws).eq('projectId', vale))
+      .take(1);
+    await ctx.db.patch('docs', still._id, { folderId: kept });
+    await ctx.db.delete('folders', moving.folders.find((f) => f.from === kept)!.to);
+    await ctx.db.delete('folders', moving.top);
+    const folderId = await ctx.db.insert('folders', {
+      workspaceId: ws,
+      projectId: vale,
+      name: 'Late',
+      order: 9,
+      restrictedTo: [priyaId],
+    });
+    const { createdBy, updatedBy } = still;
+    const late = await ctx.db.insert('docs', {
+      workspaceId: ws,
+      projectId: vale,
+      folderId,
+      title: 'Late page',
+      markdown: '',
+      archived: false,
+      createdBy,
+      updatedBy,
+      updatedAt: 0,
+    });
+    return { minutes: still._id, late };
+  });
+  await settle();
+  const sam = await signIn(t, 'Sam');
+  for (const id of [minutes, late]) {
+    const doc = (await t.run((ctx) => ctx.db.get('docs', id)))!;
+    expect(doc.projectId).toBe(ridge);
+    expect(await t.run((ctx) => ctx.db.get('folders', doc.folderId!))).toMatchObject({ projectId: ridge });
+    expect(await sam.query(api.docs.get, { docId: id })).toBeNull();
+  }
+  expect(await priya.query(api.docs.get, { docId: minutes })).toBeNull();
+  expect(await priya.query(api.docs.get, { docId: late })).not.toBeNull();
+  // The rest are at the top again, in the folder made in place of the one that went.
+  const top = (await t.run((ctx) => ctx.db.query('folders').collect())).find(
+    (f) => f.projectId === ridge && !f.parentId,
+  )!;
+  expect([top.name, top.restrictedTo]).toEqual(['Vale', undefined]);
+  // Once there, folders change again.
+  await owner.mutation(api.folders.create, { projectId: ridge, name: 'Later' });
+}, 120_000);
+
+test('a project being deleted for good is not restored, moved into or deleted again (KOB-35)', async () => {
+  const { t, owner, ws, vale, settle, gone } = await world();
+  const ridge = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Ridge' });
+  await crowded(t, ws, vale, PURGE_BATCH);
+  await owner.mutation(api.projects.update, { projectId: vale, status: 'archived' });
+  const target = { kind: 'project' as const, id: vale };
+  await owner.mutation(api.projects.update, { projectId: ridge, status: 'archived' });
+  await owner.run(async (ctx) => {
+    expect(await ctx.runMutation(api.deleteForever.remove, { target, confirm: 'Vale' })).toEqual({ done: false });
+    await expect(ctx.runMutation(api.projects.update, { projectId: vale, status: 'active' })).rejects.toThrow(
+      /being deleted/,
+    );
+    await expect(ctx.runMutation(api.deleteForever.remove, { target, confirm: 'Vale' })).rejects.toThrow(
+      /being deleted/,
+    );
+    await expect(ctx.runMutation(api.moveKnowledge.start, { projectId: ridge, to: vale })).rejects.toThrow(
+      /not archived/,
+    );
+  });
+  await settle();
+  expect(await gone('projects', vale)).toBe(true);
+}, 120_000);
+
+test('an archived channel is out of search, and its messages can be deleted but not changed (KOB-35)', async () => {
+  const { owner, priya, ws, vale } = await world();
+  const chan = await owner.mutation(api.channels.create, { workspaceId: ws, projectId: vale, name: 'old-room' });
+  const said = await owner.mutation(api.messages.send, { channelId: chan, body: 'Secretword shortlist' });
+  const asked = await owner.mutation(api.messages.send, { channelId: chan, body: 'Who has the Secretword?' });
+  expect((await priya.query(api.search.all, { workspaceId: ws, q: 'Secretword' })).length).toBe(2);
+  await owner.mutation(api.channels.setArchived, { channelId: chan, archived: true });
+  expect(await priya.query(api.search.all, { workspaceId: ws, q: 'Secretword' })).toEqual([]);
+  expect((await priya.query(api.messages.channel, { channelId: chan }))!.canPost).toBe(false);
+  const priyaId = (await owner.query(api.members.list, { workspaceId: ws })).find((m) => m.member.name === 'Priya')!
+    .member._id;
+  await expect(owner.mutation(api.messages.edit, { id: said, body: `Secretword <@${priyaId}>` })).rejects.toThrow(
+    /#old-room is archived/,
+  );
+  await expect(owner.mutation(api.messages.resolve, { id: asked, resolved: true })).rejects.toThrow(
+    /#old-room is archived/,
+  );
+  expect(await priya.query(api.inbox.list, { workspaceId: ws })).toEqual([]);
+  await owner.mutation(api.messages.remove, { id: said });
+});
+
+test('a deleted root goes once its last reply has, however that reply went (KOB-35)', async () => {
+  const { t, owner, priya, ws, general, settle, gone } = await world();
+  // A root deleted before deletedAt existed is known by its words.
+  const legacy = await priya.mutation(api.messages.send, { channelId: general, body: 'Old question' });
+  const answer = await owner.mutation(api.messages.send, { channelId: general, body: 'Old answer', parentId: legacy });
+  await t.run((ctx) => ctx.db.patch('messages', legacy, { body: '_This message was deleted._', editedAt: 1 }));
+  await owner.mutation(api.messages.remove, { id: answer });
+  expect(await gone('messages', legacy)).toBe(true);
+
+  // A reply that takes more than one call to go: its root goes when it does.
+  const root = await priya.mutation(api.messages.send, { channelId: general, body: 'Root' });
+  const reply = await owner.mutation(api.messages.send, { channelId: general, body: 'Reply', parentId: root });
+  await priya.mutation(api.messages.remove, { id: root });
+  await t.run(async (ctx) => {
+    const actorId = (await ctx.db.query('members').collect()).find((m) => m.name === 'Rohit')!._id;
+    for (let i = 0; i < PURGE_BATCH; i++) {
+      const recipientId = await ctx.db.insert('members', {
+        workspaceId: ws,
+        kind: 'human',
+        name: `Reader ${i}`,
+        role: 'member',
+      });
+      await ctx.db.insert('notifications', {
+        workspaceId: ws,
+        recipientId,
+        kind: 'reply',
+        messageId: reply,
+        channelId: general,
+        actorId,
+        title: 'A reply',
+      });
+    }
+  });
+  await owner.mutation(api.messages.remove, { id: reply });
+  await settle();
+  expect(await gone('messages', reply)).toBe(true);
+  expect(await gone('messages', root)).toBe(true);
+}, 120_000);

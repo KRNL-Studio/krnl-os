@@ -353,6 +353,9 @@ export default defineSchema({
     status: v.union(v.literal('active'), v.literal('paused'), v.literal('done'), v.literal('archived')),
     nextIssueNumber: v.number(),
     order: v.number(),
+    // Set when Delete forever starts on it and the rest goes in the background (deleteForever.ts). Nothing restores
+    // it, moves into it or deletes it again meanwhile.
+    deletingAt: v.optional(v.number()),
     // Its docs, databases and boards moving to another project before it is deleted (moveKnowledge.ts): the folder
     // made for them there, and each of its folders' copies.
     moving: v.optional(

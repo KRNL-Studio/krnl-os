@@ -5,12 +5,14 @@ import type { Doc, Id } from './_generated/dataModel';
 import { internal } from './_generated/api';
 import { access, fail, FOLDER_LIMIT, isAdmin, requireMember, visibleProjectIds } from './lib/access';
 import { MAX_DEPTH } from './folders';
+import { movingThrough } from './lib/moves';
 
 /*
  * Before a project is deleted for good (KOB-35), an owner or admin can move its docs, databases and boards to
  * another project, so they outlive it. The folders they are filed in come too, under one new folder named after
  * the old project, each letting in the same people. Issues, channels and the rest go with the project.
- * While the move goes on, neither project can be deleted for good (deleteForever.ts).
+ * While the move goes on, neither project can be deleted for good (deleteForever.ts) and neither one's folders
+ * can change (lib/moves.ts), and each batch files what it moves by the folder it is in when it moves.
  */
 
 /** Docs, databases and boards moved in one call; the rest are moved by the next call. */
@@ -25,13 +27,17 @@ export const start = mutation({
     const me = await requireMember(ctx, from.workspaceId);
     if (me.kind !== 'human' || !isAdmin(me))
       fail('forbidden', 'Only an owner or admin can move a project’s docs, databases and boards');
+    if (from.deletingAt) fail('bad_request', 'This project is being deleted for good');
     if (from.status !== 'archived') fail('bad_request', 'Archive the project first');
-    if (from.moving) fail('bad_request', 'Its docs, databases and boards are moving already');
+    if (await movingThrough(ctx, from))
+      fail('bad_request', 'Docs, databases and boards are moving out of it or into it already');
     const target = await ctx.db.get('projects', to);
     const visible = await visibleProjectIds(ctx, me);
     if (!target || target.workspaceId !== from.workspaceId || !(visible === 'all' || visible.has(to)))
       fail('not_found', 'No such project to move them to');
-    if (to === projectId || target.status === 'archived') fail('bad_request', 'Choose a project that is not archived');
+    if (to === projectId || target.status === 'archived' || target.deletingAt)
+      fail('bad_request', 'Choose a project that is not archived');
+    if (target.moving) fail('bad_request', 'That project’s own docs are moving to another project. Choose another.');
 
     // Every folder in the workspace is read for access checks, so the copies must fit under the same cap.
     const all = await access(ctx, me).folders();
@@ -78,13 +84,67 @@ export const start = mutation({
   },
 });
 
+/**
+ * Where something filed in `folderId` goes in the project it moves to: the copy of its folder. A folder with no copy
+ * yet, or whose copy has gone, is copied now as it is, so nothing lands in a folder wider than the one it left. One
+ * that cannot be found lets in only owners and admins (lib/access.ts), and so does the folder made for it.
+ */
+function placer(ctx: MutationCtx, from: Doc<'projects'> & { moving: NonNullable<Doc<'projects'>['moving']> }) {
+  const { to } = from.moving;
+  const copies = new Map(from.moving.folders.map((f) => [f.from, f.to]));
+  let top = from.moving.top;
+  let changed = false;
+  const there = async (id: Id<'folders'>) => (await ctx.db.get('folders', id))?.projectId === to;
+  const make = async (f: Pick<Doc<'folders'>, 'name' | 'order' | 'restrictedTo'>, parentId?: Id<'folders'>) => {
+    changed = true;
+    return await ctx.db.insert('folders', {
+      workspaceId: from.workspaceId,
+      projectId: to,
+      ...(parentId ? { parentId } : {}),
+      name: f.name,
+      order: f.order,
+      ...(f.restrictedTo ? { restrictedTo: f.restrictedTo } : {}),
+    });
+  };
+  const place = async (folderId: Id<'folders'> | undefined, depth = 0): Promise<Id<'folders'>> => {
+    if (!folderId) {
+      if (!(await there(top))) {
+        const last = await ctx.db
+          .query('folders')
+          .withIndex('by_workspaceId_and_projectId_and_order', (q) =>
+            q.eq('workspaceId', from.workspaceId).eq('projectId', to),
+          )
+          .order('desc')
+          .first();
+        top = await make({ name: from.name, order: (last?.order ?? 0) + 1 });
+      }
+      return top;
+    }
+    const copy = copies.get(folderId);
+    if (copy && (await there(copy))) return copy;
+    const f = await ctx.db.get('folders', folderId);
+    const made =
+      f && f.projectId === from._id && depth < MAX_DEPTH
+        ? await make(f, await place(f.parentId, depth + 1))
+        : await make({ name: 'Owners and admins only', order: 0, restrictedTo: [] }, await place(undefined));
+    copies.set(folderId, made);
+    return made;
+  };
+  const save = async () => {
+    if (changed)
+      await ctx.db.patch('projects', from._id, {
+        moving: { to, top, folders: [...copies].map(([was, now]) => ({ from: was, to: now })) },
+      });
+  };
+  return { place, save };
+}
+
 /** Moves the next docs, databases and boards, and schedules the rest. True once all of them are moved. */
 async function moveSome(ctx: MutationCtx, projectId: Id<'projects'>) {
   const from = await ctx.db.get('projects', projectId);
   if (!from?.moving) return true;
-  const { to, top } = from.moving;
-  const copies = new Map(from.moving.folders.map((f) => [f.from, f.to]));
-  const place = (folderId: Id<'folders'> | undefined) => (folderId && copies.get(folderId)) || top;
+  const { to } = from.moving;
+  const { place, save } = placer(ctx, { ...from, moving: from.moving });
   const ws = from.workspaceId;
   let moved = 0;
 
@@ -95,7 +155,7 @@ async function moveSome(ctx: MutationCtx, projectId: Id<'projects'>) {
   for (const d of docs) {
     // A child page, and a database's row or template page, goes wherever its parent goes, with no folder of its own.
     const inherits = d.parentId || d.databaseRowId || d.databaseTemplateId;
-    await ctx.db.patch('docs', d._id, { projectId: to, folderId: inherits ? undefined : place(d.folderId) });
+    await ctx.db.patch('docs', d._id, { projectId: to, folderId: inherits ? undefined : await place(d.folderId) });
   }
   moved += docs.length;
   if (moved < MOVED_PER_CALL) {
@@ -103,7 +163,8 @@ async function moveSome(ctx: MutationCtx, projectId: Id<'projects'>) {
       .query('databases')
       .withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', ws).eq('projectId', projectId))
       .take(MOVED_PER_CALL - moved);
-    for (const d of databases) await ctx.db.patch('databases', d._id, { projectId: to, folderId: place(d.folderId) });
+    for (const d of databases)
+      await ctx.db.patch('databases', d._id, { projectId: to, folderId: await place(d.folderId) });
     moved += databases.length;
   }
   if (moved < MOVED_PER_CALL) {
@@ -111,13 +172,14 @@ async function moveSome(ctx: MutationCtx, projectId: Id<'projects'>) {
       .query('boards')
       .withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', ws).eq('projectId', projectId))
       .take(MOVED_PER_CALL - moved);
-    for (const b of boards) await ctx.db.patch('boards', b._id, { projectId: to, folderId: place(b.folderId) });
+    for (const b of boards) await ctx.db.patch('boards', b._id, { projectId: to, folderId: await place(b.folderId) });
     moved += boards.length;
   }
   if (moved < MOVED_PER_CALL) {
     await ctx.db.patch('projects', projectId, { moving: undefined });
     return true;
   }
+  await save();
   await ctx.scheduler.runAfter(0, internal.moveKnowledge.step, { projectId });
   return false;
 }

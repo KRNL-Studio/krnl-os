@@ -341,8 +341,10 @@ return tools.map((tool) => ({ ...tool, readOnly: READ_ACTIONS.has(tool.action) &
  *  hides in a run and the hub refuses there too. Built from the catalogue, so a new tool reaches
  *  every agent's runs, not only some. */
 export function runTools() {
-  // A run never reads History, and never deletes anything for good (the hub refuses it too).
-  return createTools().filter((t) => !/history/.test(t.action) && t.action !== 'delete_forever').map((t) => t.name);
+  // A run never reads History, and never deletes anything for good, a chat message included (the hub refuses it too).
+  return createTools()
+    .filter((t) => !/history/.test(t.action) && t.action !== 'delete_forever' && t.action !== 'delete_message')
+    .map((t) => t.name);
 }
 
 /** The command line for a built-in agent. The KRNL OS MCP server is handed to the CLI for this run

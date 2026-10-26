@@ -112,7 +112,7 @@ export const channel = query({
   returns: v.union(v.null(), v.object({ channel: schema.doc('channels'), canPost: v.boolean() })),
   handler: async (ctx, { channelId }) => {
     const r = await readable(ctx, channelId);
-    return r ? { channel: r.channel, canPost: atLeast(r.perms.chat, 'comment') } : null;
+    return r ? { channel: r.channel, canPost: !r.channel.archivedAt && atLeast(r.perms.chat, 'comment') } : null;
   },
 });
 
@@ -236,7 +236,7 @@ export async function postMessage(ctx: MutationCtx, me: Doc<'members'>, a: PostA
   const channel = await ctx.db.get('channels', a.channelId);
   if (!channel || channel.workspaceId !== me.workspaceId) fail('not_found', 'No such channel');
   await assertCanAt(ctx, me, channel, 'chat', 'comment', 'channel');
-  if (channel.archivedAt) fail('bad_request', `#${channel.name} is archived. An owner or admin can restore it.`);
+  if (channel.archivedAt) fail('bad_request', archivedText(channel));
   // A post about an issue goes nowhere wider than the issue: its words would reach people its folder keeps out.
   if (a.issueId) {
     const issue = await ctx.db.get('issues', a.issueId);
@@ -358,12 +358,17 @@ async function own(ctx: MutationCtx, id: Id<'messages'>) {
   return { m, me, channel };
 }
 
-/** Whether this member may still change a message: they must be able to comment in its channel, where
- *  the channel is filed now. Viewing is not enough. The app and the agent API both check it here. */
-export async function assertCanWrite(ctx: MutationCtx, me: Doc<'members'>, m: Doc<'messages'>) {
+/** Why nothing changes in an archived channel. Its messages can still be deleted. */
+export const archivedText = (channel: Doc<'channels'>) => `#${channel.name} is archived. An owner or admin can restore it.`;
+
+/** Whether this member may still change a message, or delete it: they must be able to comment in its
+ *  channel, where the channel is filed now. Viewing is not enough. In an archived channel a message can
+ *  be deleted and nothing else. The app and the agent API both check it here. */
+export async function assertCanWrite(ctx: MutationCtx, me: Doc<'members'>, m: Doc<'messages'>, to: 'change' | 'delete' = 'change') {
   const channel = await ctx.db.get('channels', m.channelId);
   if (!channel) fail('not_found', 'That message is gone');
   await assertCanAt(ctx, me, channel, 'chat', 'comment', 'message');
+  if (to === 'change' && channel.archivedAt) fail('bad_request', archivedText(channel));
 }
 
 /** Edit your own message. Mentions follow the same rules as a post, and anyone mentioned for the
@@ -397,7 +402,7 @@ export const remove = mutation({
   handler: async (ctx, { id }) => {
     const { m, me } = await own(ctx, id);
     if (m.authorId !== me._id && !isAdmin(me)) fail('forbidden', 'You can only delete your own messages');
-    await assertCanWrite(ctx, me, m);
+    await assertCanWrite(ctx, me, m, 'delete');
     await removeMessage(ctx, m, me);
     return null;
   },
@@ -406,19 +411,12 @@ export const remove = mutation({
 /** Delete a message, as the app and the agent API both do it, for good (lib/purge.ts). A reply goes
  *  and its thread's count drops; a root with replies keeps its thread: the text goes, the place stays,
  *  and it is marked deleted so nobody can edit it back. That empty line goes too once the last reply
- *  does (KOB-35). Inbox items about a message go with it, and so does every agent's check-in, which
+ *  does (KOB-35), whichever way it was deleted. Inbox items about a message go with it, and so does every agent's check-in, which
  *  reads the same items. */
 export async function removeMessage(ctx: MutationCtx, m: Doc<'messages'>, by: Doc<'members'>) {
+  // A reply's thread is seen to once the reply has gone, in whichever call that is (lib/purge.ts, replyGone).
   if (m.parentId) {
     await purge(ctx, { kind: 'message', id: m._id }, { by: by._id });
-    const root = await ctx.db.get('messages', m.parentId);
-    if (!root) return;
-    const left = await ctx.db
-      .query('messages')
-      .withIndex('by_parentId', (q) => q.eq('parentId', root._id))
-      .take(1);
-    if (root.deletedAt && !left.length) await purge(ctx, { kind: 'message', id: root._id }, { by: by._id });
-    else await ctx.db.patch('messages', root._id, { replyCount: Math.max(0, (root.replyCount ?? 1) - 1) });
     return;
   }
   const replies = await ctx.db
@@ -447,6 +445,7 @@ export const shareMention = mutation({
   handler: async (ctx, { messageId, memberId }) => {
     const { m, me, channel } = await own(ctx, messageId);
     if (!isAdmin(me)) fail('forbidden', 'Only an owner or admin can choose who sees a channel');
+    if (channel.archivedAt) fail('bad_request', archivedText(channel));
     if (isDeleted(m) || !m.mentions.includes(memberId)) fail('bad_request', 'That message does not mention them');
     const target = await ctx.db.get('members', memberId);
     if (!target || target.workspaceId !== me.workspaceId || target.removed) fail('not_found', 'That person is not in this workspace');
@@ -486,6 +485,7 @@ export const resolve = mutation({
   handler: async (ctx, { id, resolved }) => {
     const { me, channel } = await own(ctx, id);
     await assertCanAt(ctx, me, channel, 'chat', 'comment', 'message');
+    if (channel.archivedAt) fail('bad_request', archivedText(channel));
     await ctx.db.patch('messages', id, { resolved });
     return null;
   },

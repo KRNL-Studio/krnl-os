@@ -73,9 +73,10 @@ async function itemOf(ctx: QueryCtx, t: Target): Promise<Item | null> {
 
 /**
  * Whose say a deletion takes: a person's own; for an agent, its device owner's. An agent in a run never
- * deletes for good, and neither does one whose device holds a run someone else started.
+ * deletes for good, and neither does one whose device holds a run someone else started. Deleting a chat
+ * message is for good too, so the agent API's delete_message asks here as well.
  */
-async function deciderFor(ctx: QueryCtx, me: Doc<'members'>): Promise<Doc<'members'>> {
+export async function deciderFor(ctx: QueryCtx, me: Doc<'members'>): Promise<Doc<'members'>> {
   if (me.kind === 'human') return me;
   if (sealedRun(ctx, me)) fail('forbidden', IN_A_RUN);
   const [owner, ...starters] = await partiesOf(ctx, me);
@@ -123,6 +124,7 @@ async function rightTo(ctx: QueryCtx, me: Doc<'members'>, t: Target, item: Item)
   if (t.kind === 'project') {
     const project = item.row as Doc<'projects'>;
     if (!admin) fail('forbidden', 'Only an owner or admin can delete a project');
+    if (project.deletingAt) fail('bad_request', 'It is being deleted for good already');
     if (project.status !== 'archived') fail('bad_request', 'Archive the project first. Archiving can be undone.');
     if (project.moving)
       fail(
@@ -221,6 +223,11 @@ export const whatGoes = query({
     } catch (e) {
       refused = (e as { data?: { message?: string } }).data?.message ?? 'You cannot delete this for good';
     }
+    // The count walks beneath the thing whatever folders shut the reader out of, so only someone who may delete
+    // it is told what it holds: an owner or admin for a project, who sees every folder; edit access where it is
+    // for the rest, whose contents are filed where it is.
+    if (refused)
+      return { kind: t.kind, name: item.name, refused, goes: [], files: 0, more: false, pages: [], stays: [] };
     const counted = await census(ctx, t);
     let other = 0;
     const goes: { count: number; words: string }[] = [];
@@ -234,7 +241,6 @@ export const whatGoes = query({
     return {
       kind: t.kind,
       name: item.name,
-      ...(refused ? { refused } : {}),
       goes,
       files: counted.files,
       more: counted.more,
@@ -257,6 +263,8 @@ async function allowed(ctx: MutationCtx, me: Doc<'members'>, t: Target) {
 export async function deleteForeverFor(ctx: MutationCtx, me: Doc<'members'>, t: Target, confirm: string) {
   const item = await allowed(ctx, me, t);
   if (confirm.trim() !== item.name.trim()) fail('bad_request', `Type ${item.name} to delete it for good`);
+  // A project can take more than one call to go. Until it has, nothing restores it or moves anything into it.
+  if (t.kind === 'project') await ctx.db.patch('projects', t.id, { deletingAt: Date.now() });
   const done = await purge(ctx, t, { by: me._id });
   return { done: done.done };
 }
