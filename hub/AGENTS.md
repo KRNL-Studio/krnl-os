@@ -57,8 +57,8 @@ run `npx tsx scripts/brand-assets.ts --og <preview URL>` to redraw the icons and
   accent bars. Check new screens at phone width too (`src/mobile.css`).
 - Before a PR: `npm run lint` (it typechecks), `npm test` and `npm run build`. Don't run
   `npm run format` over the repo; format only the files you touch.
-- `npm run typecheck` runs TypeScript 7 by its path. TypeScript 6, which eslint needs, brings a second `tsc`,
-  and CI linked that one: it took four minutes and ran out of memory.
+- `npm run lint` gives eslint a 4 GB heap. Its type-aware rules passed the 2 GB Node allows on CI's runner
+  (KOB-60), and eslint prints nothing until it ends, so it looked like the typecheck failing.
 
 ## Rules and what enforces them
 
