@@ -34,5 +34,6 @@ Include a short description of the change, how you checked its behavior, and
 screenshots for visible UI changes. Add focused tests for new backend behavior
 and bug fixes. PRs should target `main`.
 
-By submitting a contribution, you agree that it is licensed under the MIT
-License in [LICENSE](LICENSE).
+KRNL OS is closed source, with all rights reserved (see [LICENSE](LICENSE)). By
+submitting a contribution, you agree that it becomes part of KRNL OS on the same
+terms.
