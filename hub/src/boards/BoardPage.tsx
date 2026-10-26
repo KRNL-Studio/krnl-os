@@ -21,6 +21,8 @@ import { errorText } from '@/lib/errors';
 import { cn } from '@/lib/utils';
 import { useIsMobile } from '@/hooks/use-mobile';
 import { outboxFor, toQueued, type QueuedOp } from '@/boards/outbox';
+import { canvasFonts } from '@/boards/canvasLook';
+import { useTheme } from '@/lib/theme';
 import { composing } from '@/lib/keys';
 
 type Msg = {
@@ -85,6 +87,7 @@ function BoardPage() {
   const addMedia = useMutation(api.boards.addMedia);
   const linkPreview = useAction(api.linkPreview.fetchPreview);
   const navigate = useNavigate();
+  const dark = useTheme().resolvedTheme === 'dark';
 
   const frame = useRef<HTMLIFrameElement>(null);
   const [after, setAfter] = useState<number | null>(null);
@@ -110,6 +113,7 @@ function BoardPage() {
   );
   const box = useMemo(() => outboxFor(String(id), sendOps, queueStorage()), [id, sendOps]);
   const [unsaved, setUnsaved] = useState(() => box.pending);
+  const [stuck, setStuck] = useState(() => box.stuckIn() === 0);
   const snapTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const sentInitial = useRef(false);
   const base = `/w/${w.workspace._id}${projectId ? `/p/${projectId}` : ''}/boards`;
@@ -166,9 +170,28 @@ function BoardPage() {
   useEffect(() => {
     if (ready && load) push('readonly', !load.canEdit || mobile);
   }, [ready, load?.canEdit, mobile]); // eslint-disable-line react-hooks/exhaustive-deps
+  // The board follows the app's light or dark mode, also when it changes while open.
+  useEffect(() => {
+    if (ready) push('dark', dark);
+  }, [ready, dark, push]);
 
-  // Waiting-to-save count, and retry when the connection returns.
-  useEffect(() => box.subscribe(() => setUnsaved(box.pending)), [box]);
+  // Waiting-to-save count, said only once it is stuck, and retry when the connection returns.
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const check = () => {
+      clearTimeout(timer);
+      setUnsaved(box.pending);
+      const wait = box.stuckIn();
+      setStuck(wait === 0);
+      if (wait) timer = setTimeout(check, wait);
+    };
+    const off = box.subscribe(check);
+    check();
+    return () => {
+      off();
+      clearTimeout(timer);
+    };
+  }, [box]);
   useEffect(() => {
     const online = () => box.retry();
     window.addEventListener('online', online);
@@ -282,9 +305,29 @@ function BoardPage() {
               canEdit: !!load?.canEdit && !mobile,
               media: currentMedia ?? {},
               boards: boardsForLinks,
+              dark,
+              fonts: canvasFonts,
             });
           case 'board.read':
             return reply({ board: load?.board, history: '', name: load?.name, path: id, snapshotAt: load?.snapshotAt ?? 0 });
+          case 'board.history': {
+            // The changes the snapshot already holds, as the canvas's history; without
+            // them a reload emptied the History tab and undo had nothing to take back.
+            // Asked for once the board is open, so opening never waits on it.
+            let history = '';
+            if (load) {
+              const names = new Map(people.map((p) => [p.id, p.name]));
+              // Up to the snapshot the canvas opened, which a newer one may have replaced since.
+              // If the read fails, undo just starts from here.
+              const at = typeof p.at === 'number' ? p.at : load.snapshotAt;
+              type Row = { hid: string; label: string; op: string; inv: string; by: string; _creationTime: number };
+              const rows: Row[] = await backend.query(api.boards.history, { boardId: id, at }).catch(() => []);
+              history = rows
+                .map((r) => JSON.stringify({ hid: r.hid, label: r.label, op: JSON.parse(r.op), inv: JSON.parse(r.inv), t: r._creationTime, by: names.get(r.by) ?? 'someone' }))
+                .join('\n');
+            }
+            return reply(history);
+          }
           case 'ops.append': {
             // Queued, not awaited: the queue sends them and keeps trying until they are stored.
             const queued = ((p.entries as unknown[]) ?? [])
@@ -361,6 +404,8 @@ function BoardPage() {
     navigate,
     base,
     mobile,
+    dark,
+    people,
   ]);
 
   /* Leaving: the canvas is still mounted while this cleanup runs, so take what it has
@@ -456,7 +501,7 @@ function BoardPage() {
           )}
         </PageHeader>
       )}
-      {unsaved > 0 && !presenting && (
+      {stuck && unsaved > 0 && !presenting && (
         <p role="status" className="flex shrink-0 items-center gap-3 border-b px-3 py-2 text-xs text-muted-foreground">
           {unsaved} {unsaved === 1 ? 'change is' : 'changes are'} not saved yet. They will be sent as soon as the connection allows.
           <Button size="sm" variant="outline" onClick={() => box.retry()}>
@@ -477,7 +522,7 @@ function BoardPage() {
           ref={frame}
           title={`Board: ${load.name}`}
           src="/canvas/index.html"
-          className="min-h-0 w-full flex-1 border-0"
+          className="min-h-0 w-full flex-1 border-0 bg-background"
           onLoad={() => {
             frameWindow.current = frame.current?.contentWindow ?? null;
             frame.current?.focus();

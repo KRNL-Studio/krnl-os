@@ -161,6 +161,22 @@ export const load = query({
   },
 });
 
+/** The changes already in the snapshot, newest 300, oldest first. A board opens with
+ *  these as its history, so undo and the History tab survive a reload. */
+export const history = query({
+  args: { boardId: v.id('boards'), at: v.number() },
+  returns: v.array(v.object({ _creationTime: v.number(), hid: v.string(), by: v.id('members'), label: v.string(), op: v.string(), inv: v.string() })),
+  handler: async (ctx, { boardId, at }) => {
+    if (!(await readable(ctx, boardId))) return [];
+    const rows = await ctx.db
+      .query('boardOps')
+      .withIndex('by_boardId', (q) => q.eq('boardId', boardId).lte('_creationTime', at))
+      .order('desc')
+      .take(300);
+    return rows.reverse().map(({ _creationTime, hid, by, label, op, inv }) => ({ _creationTime, hid, by, label, op, inv }));
+  },
+});
+
 /** Ops after a point, oldest first. The page subscribes and feeds new ones to the canvas. */
 export const ops = query({
   args: { boardId: v.id('boards'), after: v.number() },

@@ -57,9 +57,15 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
       }),
     }));
   /** Until both pages have sent everything and heard everything. */
+  /* The verify app runs without Realtime (ATLAS_REALTIME off), so a page hears of another page's
+     writes only when it writes itself. The last write ("Make room") then never reached the other
+     page, and the journey failed two runs in three on code that is right. In its place, each poll
+     tells both pages they are back online, which refreshes every query they watch. */
+  const refresh = () => Promise.all([pageA, pageB].map((p) => p.evaluate(() => dispatchEvent(new Event('online')))));
   const quiet = async () => {
     let still = 0;
     for (let i = 0; i < 80 && still < 4; i++) {
+      await refresh();
       await pageA.waitForTimeout(500);
       const [a, b] = await Promise.all([look(pageA), look(pageB)]);
       still = a.unconfirmed === 0 && b.unconfirmed === 0 && a.cursor === b.cursor ? still + 1 : 0;

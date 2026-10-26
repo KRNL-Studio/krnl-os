@@ -86,3 +86,22 @@ test('a board can be created with its starting document', async () => {
   const boardId = await owner.mutation(api.boards.create, { workspaceId, name: 'Fresh', board: doc });
   expect((await owner.query(api.boards.load, { boardId }))?.board).toBe(doc);
 });
+
+test('a board opens with the changes its snapshot holds as history, and only those (KOB-112)', async () => {
+  const t = setup();
+  const owner = await signIn(t, 'Rohit');
+  const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Atlas' });
+  const boardId = await owner.mutation(api.boards.create, { workspaceId, name: 'Plan' });
+  const op = (hid: string) => ({ hid, label: hid, op: '{"type":"noop"}', inv: '{"type":"noop"}' });
+  await owner.mutation(api.boards.appendOps, { boardId, ops: [op('first'), op('second')] });
+  const [, second] = await owner.query(api.boards.ops, { boardId, after: 0 });
+  await owner.mutation(api.boards.appendOps, { boardId, ops: [op('after the snapshot')] });
+
+  // Up to the snapshot's cursor: the history. After it: the ops the canvas replays.
+  const history = await owner.query(api.boards.history, { boardId, at: second._creationTime });
+  expect(history.map((h) => h.label)).toEqual(['first', 'second']);
+  expect(history[0]).toEqual({ _creationTime: expect.any(Number), hid: 'first', by: expect.any(String), label: 'first', op: '{"type":"noop"}', inv: '{"type":"noop"}' });
+
+  const stranger = await signIn(t, 'Stranger');
+  expect(await stranger.query(api.boards.history, { boardId, at: Date.now() })).toEqual([]);
+});

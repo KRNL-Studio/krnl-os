@@ -3,19 +3,21 @@
  * against, backed by the page around it (bridge.js) instead of a native shell.
  */
 const Store = {
-  native: true, // themes are built in here; nothing is written to disk
   path: null, // the board id
   name: 'Untitled board',
   media: {}, // media name -> URL, kept current by the page
 
   async call(method, params) {
-    if (method === 'themes.list') return [];
-    if (method === 'themes.write' || method === 'themes.delete' || method === 'themes.reveal') return null;
     return Bridge.call(method, params);
   },
 
   readBoard(path) {
     return Bridge.call('board.read', { path });
+  },
+  /** The changes the board's snapshot already holds, as history lines. Read after the board
+   *  is open, so the board never waits for them. */
+  readHistory(path, at) {
+    return Bridge.call('board.history', { path, at });
   },
   createBoard(_parent, name, board) {
     return Bridge.call('board.create', { name, board: JSON.stringify(board) });
@@ -164,6 +166,8 @@ const Store = {
 addEventListener('pagehide', () => {
   try {
     if (!Store.path) return;
+    // Typing is held as one open run until it pauses; a reload mid-word must not lose it.
+    if (typeof Atlas !== 'undefined') Atlas.settleRun();
     const unsent = Store.takeUnsent();
     if (!unsent.length) return;
     const key = Store._key('outbox.' + Store.path);

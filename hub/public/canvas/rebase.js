@@ -20,12 +20,18 @@
    * apply      (op) => inverse. Changes the board, and throws when the op no longer fits it.
    * reapplied  (item, inverse) => void, told when a pending operation went back on with a new inverse.
    *
-   * Returns { fresh, confirmed, skipped, dropped }: the entries from others that were applied,
-   * our own that the batch confirmed, the entries that could not be applied (with the error), and
-   * our own that no longer fit the board after the others' changes.
+   * Returns { fresh, confirmed, skipped, dropped, inverses }: the entries from others that were
+   * applied, our own that the batch confirmed, the entries that could not be applied (with the
+   * error), our own that no longer fit the board after the others' changes, and the inverse each
+   * applied entry has on this board.
+   *
+   * An entry carries the inverse it had where it was made. Two people replacing one paragraph
+   * each have "put back the original" as theirs, so undoing the second here would throw away the
+   * first as well. What undoes an entry here is what applying it here returned: `inverses` for
+   * others' entries, and `reapplied` for our own confirmed in the server's order.
    */
   function fold({ pending, entries, valid, apply, reapplied }) {
-    const out = { fresh: [], confirmed: [], skipped: [], dropped: [] };
+    const out = { fresh: [], confirmed: [], skipped: [], dropped: [], inverses: new Map() };
     const mine = new Map(pending.map((p) => [p.hid, p]));
     const batch = entries.filter(Boolean);
     const isMine = (e) => !!e.hid && mine.has(e.hid);
@@ -65,8 +71,12 @@
         continue;
       }
       try {
-        apply(op);
-        if (!own) out.fresh.push(e);
+        const inverse = apply(op);
+        if (own) reapplied?.(own, inverse);
+        else {
+          out.fresh.push(e);
+          out.inverses.set(e, inverse);
+        }
       } catch (error) {
         // Ours no longer fitting is no news to the person who made it; someone else's is reported.
         if (!own) out.skipped.push({ entry: e, error });

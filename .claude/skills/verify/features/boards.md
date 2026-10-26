@@ -37,6 +37,59 @@ order wins; unconfirmed changes go back on top) and `Atlas.receive` in `app.js`.
 `hub/tests/canvasRebase.test.ts`. Reach the canvas of a page with `p.frames().find((f) => f.url().includes('/canvas/'))`
 and read the model with `frame.evaluate(() => Atlas.component('cardA', 'k1').text)`.
 
+## The look
+
+A board has one look, the app's (KOB-112): Geist, the shadcn tokens, light and dark. There are no
+themes. A card has three choices, all in the sidebar's Selection tab: Colour (six swatches, buttons
+named White, Yellow, Green, Blue, Pink, Grey), a "Border" switch (`getByRole('switch', { name: 'Border' })`)
+and Text size (buttons named Small, Medium, Large; on a selected part it sizes that part, on a card
+every text part). The sidebar starts hidden: click `#toggleSide`. The tokens are copied into
+`hub/public/canvas/style.css`; `hub/tests/canvas-look.test.ts` fails when a copy drifts from
+`src/index.css`. The host pushes dark mode (`push('dark', …)`) and the fonts (`hello.fonts`) into the frame.
+
+`node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/journeys/board-look.mjs`
+opens a board saved with a theme and typography of its own and checks it renders in the app's look
+with those fields untouched, that each choice works and undoes, that `setTheme` still replays and
+changes nothing, and that the board follows the app into dark mode live and after a reload.
+
+## The bar over the selection
+
+Selecting a card, several cards or an arrow puts a toolbar just above it (`#selbar`, role
+`toolbar`, named "Card", "3 cards" or "Arrow"; `.on` while shown). For cards it has the six
+colours, "Border", a text size group ("Small text", "Medium text", "Large text"; named "Text size
+of this part" while writing in one), "Connect in order" (several cards, joins each to the next
+in reading order), "Duplicate card" / "Duplicate N cards", "Delete card" / "Delete N cards" and
+"Open the inspector". For an arrow, "Reverse arrow" and "Delete arrow". It is outside `#stage`,
+so drive it with `frame.locator('#selbar').getByRole('button', { name, exact: true })`. A press
+keeps the caret in the text being written. It hides while the board scrolls or a card is
+dragged, and never shows on a read-only board. The code is `hub/public/canvas/selbar.js`; the
+choices it shares with the inspector are `setFill`, `toggleBorder` and `setTextSize` in `app.js`.
+
+`node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/journeys/board-selbar.mjs`
+checks every button and its undo, the caret, following the camera, the keyboard and read-only.
+
+## The usability fixes
+
+`node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/journeys/board-fixes.mjs`
+checks the fixes from the Boards audit (KOB-112), each as a person meets it: history and undo
+after a reload (the page reads `boards:history`, the ops the snapshot already holds; a batch is
+one step again, a change undone before the reload stays undone, and a removed text size comes off
+again), undo through two people's edits in the server's order, a view-only
+board (`setReadonly(true)`), a link part's address field and its ↗ anchor, the accordion body, a
+fixed-height card's add row (`.cbody` clips, the card does not), the arrow panel's Reverse,
+Enter on a focused button or tick, Enter splitting a list line at the caret, a highlighted word
+surviving a redraw, dragging a part, resize undo, zoom out below 15%, Tidy undo, a tap on a
+board link (`openTapped`), Layout with an arrow loop, and a group drag pushing a card aside.
+`board-placement.mjs` covers where unplaced and growing cards go.
+
+- A board link names the other board by its key (`boards:list` gives `key`), not its id.
+- The connect dot sits on the middle of a card's right edge, over the resize handle: grab the
+  handle above the dot (`fy` 0.15) to resize.
+- Headless Chromium now and then drops a file chooser the page asked for properly, so
+  `board-shortcuts` also accepts a file input click made with user activation.
+- Wait for a snapshot by polling `boards:load` until it holds the change; it lands about 1.5 to
+  3 seconds after the server confirms the last change.
+
 ## Gotchas
 
 - The canvas is an iframe: reach it with `page.frameLocator('iframe')`. Its handles are not

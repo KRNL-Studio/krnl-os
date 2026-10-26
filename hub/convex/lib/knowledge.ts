@@ -174,11 +174,13 @@ function findBoardNode(
   }
   return null;
 }
-function setBoardFields(target: BoardNode, patch: unknown) {
+function setBoardFields(target: BoardNode, patch: unknown, unset?: unknown) {
   for (const [key, value] of Object.entries(boardObject(patch))) {
     // User supplied JSON keys never affect the server's object prototypes.
     Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
   }
+  // A change that removes a field lists it in `unset` (the canvas's unsetting()).
+  for (const key of Array.isArray(unset) ? unset : []) if (typeof key === 'string' && Object.prototype.hasOwnProperty.call(target, key)) delete target[key];
 }
 function boardInsertion(index: unknown, length: number) {
   return typeof index === 'number' && Number.isFinite(index)
@@ -265,7 +267,7 @@ export function replayBoard(snapshot: string, operations: string[]): BoardNode {
         if (component) component.list.splice(component.index, 1);
         break;
       case 'patchComponent':
-        if (component) setBoardFields(component.node, op.patch);
+        if (component) setBoardFields(component.node, op.patch, op.unset);
         break;
       case 'placeComponent': {
         if (!card || !component) break;
@@ -285,7 +287,7 @@ export function replayBoard(snapshot: string, operations: string[]): BoardNode {
         break;
       }
       case 'setBoard':
-        setBoardFields(board, op.patch);
+        setBoardFields(board, op.patch, op.unset);
         break;
       case 'setChrome':
       case 'moveCards':

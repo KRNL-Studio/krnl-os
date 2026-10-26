@@ -23,7 +23,13 @@ const { Rebase } = sandbox as {
       valid: (op: Op) => boolean;
       apply: (op: Op) => Op;
       reapplied?: (item: Item, inverse: Op) => void;
-    }) => { fresh: Entry[]; confirmed: Item[]; skipped: Array<{ entry: Entry; error: unknown }>; dropped: Item[] };
+    }) => {
+      fresh: Entry[];
+      confirmed: Item[];
+      skipped: Array<{ entry: Entry; error: unknown }>;
+      dropped: Item[];
+      inverses: Map<Entry, Op>;
+    };
     makeRoom: <T extends { id: string }>(mine: T[], theirs: T[], overlaps: (a: T, b: T) => boolean) => T[];
   };
 };
@@ -152,6 +158,46 @@ describe('folding the server order into a canvas with unconfirmed changes', () =
       reapplied: (item, inverse) => told.push([item.hid, inverse]),
     });
     expect(told).toEqual([[mine.hid, set('text', 'B')]]);
+  });
+
+  test('undo here puts back what this board had, not what the other canvas had (KOB-112)', () => {
+    // Both replace the same paragraph. The server keeps a's first, then b's.
+    const a = new Client('a');
+    const b = new Client('b');
+    const mineA = a.make(set('text', 'A'));
+    const theirsB = b.make(set('text', 'B'));
+    expect(b.pending[0].inv).toEqual(set('text', 'start')); // what b would put back
+
+    // On a: b's change goes on top of a's. Undoing it must give back A, not the original.
+    const onA = Rebase.fold({
+      pending: a.pending,
+      entries: [mineA, theirsB],
+      valid: a.board.valid,
+      apply: a.board.apply,
+    });
+    expect(a.board.values.text).toBe('B');
+    expect(onA.inverses.get(onA.fresh[0])).toEqual(set('text', 'A'));
+
+    // On b: its own change is confirmed after a's, so undoing it gives back A as well.
+    const told: Array<[string, Op]> = [];
+    Rebase.fold({
+      pending: b.pending,
+      entries: [mineA, theirsB],
+      valid: b.board.valid,
+      apply: b.board.apply,
+      reapplied: (item, inverse) => told.push([item.hid, inverse]),
+    });
+    expect(b.board.values.text).toBe('B');
+    expect(told).toEqual([[theirsB.hid, set('text', 'A')]]);
+  });
+
+  test('with nothing of ours pending, each change from others gets its inverse on this board', () => {
+    const a = new Client('a');
+    const b = new Client('b');
+    a.board.values.text = 'here';
+    const theirs = b.make(set('text', 'B'));
+    const done = Rebase.fold({ pending: [], entries: [theirs], valid: a.board.valid, apply: a.board.apply });
+    expect(done.inverses.get(done.fresh[0])).toEqual(set('text', 'here'));
   });
 
   test('our own change coming back alone is a receipt: the board is not touched', () => {
