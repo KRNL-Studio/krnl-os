@@ -9,6 +9,11 @@ every time an agent starts, live. MCP clients connect here too.
 - `agents-new` makes a named agent ("New agent").
 - `agents-run` starts a run ("Start a run"; disabled with no device).
 - `agents-mcp` shows the MCP server URL ("Server URL", "Copy server URL").
+- `agents-archive` puts an agent away and brings it back (KOB-3). Owners and admins only: each row
+  has "Agent actions: <name>" with "Archive"; the toast has "Undo". Archived agents are under the
+  "Archived (N)" button, each with "Restore: <name>".
+- `agents-idle` folds agents not about for 7 days under the "Idle (N)" button. A named agent is
+  about when the device agent it runs as is.
 
 ## How to get to it (user POV)
 
@@ -29,6 +34,15 @@ starts its run through the UI and proves exclusive claim and completion through 
 The output survives a reload and agrees with `runs:list`. No actual agent process starts.
 
 ## Gotchas
+
+- Idle needs an agent whose own check-in and whose creation are both over 7 days old. On a verify
+  instance, age one by setting its `documents.creation_time` and its `agentStatus` `lastSeen` in
+  the instance's schema before loading the page (the page reads them live only after a reload).
+- A device for archive checks: `rpc('mutation', 'keys:create', …)`, then `runner_poll` on
+  `/api/agent` with that key names its agents. Revoke the key in `finally`.
+- Archiving the device's first agent does not stop its runner: `runner_poll`, `run_claim`,
+  `run_update` and `agentLive:runnerWatch` still answer under that name and serve the others. Any
+  other action under an archived name is refused with 403.
 
 - The verify instance has no device, so runs cannot start; check run UI against seeded data
   through the API instead, or in `up --preview`.

@@ -10,9 +10,10 @@ import type { Doc } from './_generated/dataModel';
 import { existingAgent, feedMessages } from './agentApi';
 import { sha256 } from './keys';
 import { fail, keyAgents } from './lib/access';
+import { takeVisible } from './lib/scan';
 
-async function liveAgent(ctx: Parameters<typeof existingAgent>[0], token: string, agent: string) {
-  const { key, me } = await existingAgent(ctx, await sha256(token), agent);
+async function liveAgent(ctx: Parameters<typeof existingAgent>[0], token: string, agent: string, runner = false) {
+  const { key, me } = await existingAgent(ctx, await sha256(token), agent, runner);
   if (!me) fail('not_found', `Call checkin once as "${agent}" before subscribing`);
   return { key, me };
 }
@@ -39,14 +40,16 @@ export const runnerWatch = query({
     update: v.union(v.number(), v.null()),
   }),
   handler: async (ctx, a) => {
-    const { key, me } = await liveAgent(ctx, a.token, a.agent);
+    // The runner subscribes under its device's first agent, which may be archived: the device's others carry on.
+    const { key, me } = await liveAgent(ctx, a.token, a.agent, true);
     return await runnerWork(ctx, key, me, a.device);
   },
 });
 
 /** What runnerWatch returns, exported so tests can measure it. */
 export async function runnerWork(ctx: QueryCtx, key: Doc<'apiKeys'>, me: Doc<'members'>, _device: string) {
-    const agents = await keyAgents(ctx, key._id, me.workspaceId).take(200);
+    // Archived agents are offered nothing (agentApi runner_poll), and are passed over without using up the 200.
+    const { rows: agents } = await takeVisible(keyAgents(ctx, key._id, me.workspaceId), 200, (m) => !m.archivedAt);
     // Expired runs are not offered: they can no longer start (agentApi run_claim), and they must not fill the window.
     const now = Date.now();
     const queued = [];

@@ -6,7 +6,7 @@ type Kind = Doc<'notifications'>['kind'];
 /** The longest preview an item keeps. */
 export const PREVIEW_MAX = 280;
 
-/** Drop something in a member's inbox. Never notifies you about yourself, and
+/** Drop something in a member's inbox. Never notifies you about yourself, or an archived agent, and
  *  agents only when a runner will act on it. */
 export async function notify(
   ctx: MutationCtx,
@@ -26,7 +26,8 @@ export async function notify(
 ) {
   if (n.actorId && n.actorId === to) return;
   const target = await ctx.db.get('members', to);
-  if (!target || target.removed || target.workspaceId !== n.workspaceId) return;
+  // An archived agent hears nothing until it is restored, however it was reached: a mention, an assignment or a thread.
+  if (!target || target.removed || target.archivedAt || target.workspaceId !== n.workspaceId) return;
   await ctx.db.insert('notifications', {
     recipientId: to,
     ...n,

@@ -125,14 +125,17 @@ async function filterAsync<T>(rows: T[], keep: (x: T) => Promise<boolean>) {
 const KEY_TOUCH_MS = 10 * 60_000;
 export const HEARTBEAT_MS = 2 * 60_000; // AgentsPage shows "online" for 3 minutes after the last one
 
-/** The calling agent on a device key, read-only: null when the name has never called before. */
-export async function existingAgent(ctx: QueryCtx, tokenHash: string, name: string) {
+/** The calling agent on a device key, read-only: null when the name has never called before. `runner` lets an
+ *  archived name through, for the device's runner only (see agentOnKey). */
+export async function existingAgent(ctx: QueryCtx, tokenHash: string, name: string, runner = false) {
   const key = await keyFor(ctx, tokenHash);
   if (!key) fail('unauthorized', 'That key is not valid');
-  return await agentOnKey(ctx, key, name);
+  return await agentOnKey(ctx, key, name, runner);
 }
 
-async function agentOnKey(ctx: QueryCtx, key: Doc<'apiKeys'>, name: string) {
+/** The agent a device key names. An archived one is refused, except to the device's runner (`runner`): it speaks
+ *  for the whole device under the first agent's name, and archiving that agent must not stop the device's others. */
+async function agentOnKey(ctx: QueryCtx, key: Doc<'apiKeys'>, name: string, runner = false) {
   const clean = name.trim().slice(0, 60);
   if (!clean || /[<>\n]/.test(clean)) fail('bad_request', 'Give your agent a name, like "claude-code@macbook"');
   const existing = await ctx.db
@@ -143,25 +146,28 @@ async function agentOnKey(ctx: QueryCtx, key: Doc<'apiKeys'>, name: string) {
   if (existing) {
     if (existing.removed) fail('forbidden', `${clean} was removed from this workspace`);
     if (existing.agent?.keyId !== key._id) fail('forbidden', `${clean} belongs to another key`);
+    if (existing.archivedAt && !runner) fail('forbidden', ARCHIVED(clean));
   }
   return { key, clean, me: existing ?? null };
 }
 
 type Caller = { key: Doc<'apiKeys'>; clean: string; me: Doc<'members'> | null; run: Doc<'runs'> | null };
+const ARCHIVED = (name: string) => `${name} is archived here. An owner or admin can restore it on the Agents page.`;
 const RUN_OVER = 'This run has ended; its token no longer works';
 
 /** Who is calling: an agent on a device key, by the name it gives, or a run, by its own token. A run's
  *  token speaks only as that run's agent, on the device that claimed it, only while the run is going
  *  and its runner is heard from, and is cut to that run's starters as well (lib/access.ts sealTo). */
-export async function callerFor(ctx: QueryCtx, tokenHash: string, name: string): Promise<Caller> {
+export async function callerFor(ctx: QueryCtx, tokenHash: string, name: string, runner = false): Promise<Caller> {
   const key = await keyFor(ctx, tokenHash);
-  if (key) return { ...(await agentOnKey(ctx, key, name)), run: null };
+  if (key) return { ...(await agentOnKey(ctx, key, name, runner)), run: null };
   const run = await ctx.db.query('runs').withIndex('by_tokenHash', (q) => q.eq('tokenHash', tokenHash)).unique();
   if (!run) fail('unauthorized', 'That key is not valid');
   if (!liveRun(run)) fail('unauthorized', RUN_OVER);
   const me = await ctx.db.get('members', run.agentId);
   const device = me && (await deviceFor(ctx, me));
   if (!me || !device || device.key._id !== run.deviceKeyId) fail('unauthorized', RUN_OVER);
+  if (me.archivedAt) fail('forbidden', ARCHIVED(me.name));
   const clean = name.trim().slice(0, 60);
   if (clean && clean !== me.name) fail('forbidden', `This run is ${me.name}; it cannot act as ${clean}`);
   sealTo(ctx, me, run);
@@ -190,8 +196,8 @@ async function historyOwnerOf(ctx: QueryCtx, me: Doc<'members'>) {
   return historyOwner(ctx, (await ctx.db.get('apiKeys', me.agent!.keyId!))!, sealedRun(ctx, me));
 }
 
-export async function agentFor(ctx: Ctx, tokenHash: string, name: string) {
-  const caller = await callerFor(ctx, tokenHash, name);
+export async function agentFor(ctx: Ctx, tokenHash: string, name: string, runner = false) {
+  const caller = await callerFor(ctx, tokenHash, name, runner);
   const { key, clean, me: existing, run } = caller;
   if (run) {
     // The run has changed something in Atlas (reads go through `read`, and write nothing): a resume
@@ -213,6 +219,8 @@ export async function agentFor(ctx: Ctx, tokenHash: string, name: string) {
 }
 
 async function setStatus(ctx: Ctx, me: Doc<'members'>, patch: { doing?: string; device?: string; runner?: boolean; kit?: string; platform?: string }) {
+  // An archived agent is not about: no heartbeat keeps it listed as one that can be summoned.
+  if (me.archivedAt) return;
   const row = await ctx.db.query('agentStatus').withIndex('by_memberId', (q) => q.eq('memberId', me._id)).unique();
   const now = Date.now();
   if (row) {
@@ -977,9 +985,14 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       .withIndex('by_workspaceId_and_assigneeId', (q) => q.eq('workspaceId', me.workspaceId).eq('assigneeId', me._id))
       .take(100);
     const since = Date.now() - 86_400_000;
+    // Archived agents are passed over without using up the 200: they cannot be summoned.
     const statuses = full
-      ? await ctx.db.query('agentStatus').withIndex('by_workspaceId', (q) => q.eq('workspaceId', me.workspaceId))
-        .filter((q) => q.and(q.neq(q.field('memberId'), me._id), q.gte(q.field('lastSeen'), since))).take(200)
+      ? (await takeVisible(
+          ctx.db.query('agentStatus').withIndex('by_workspaceId', (q) => q.eq('workspaceId', me.workspaceId))
+            .filter((q) => q.and(q.neq(q.field('memberId'), me._id), q.gte(q.field('lastSeen'), since))),
+          200,
+          async (s) => !(await look.member(s.memberId))?.archivedAt,
+        )).rows
       : [];
     const others = [];
     for (const s of statuses) {
@@ -1651,9 +1664,13 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     await releaseUnstarted(ctx, key);
     const out = [];
     for (const name of names) {
-      const { me: host } = await agentFor(ctx, key.tokenHash, name);
+      const { me: host } = await agentFor(ctx, key.tokenHash, name, true);
+      // An archived agent is passed over: it is not about, and nothing is offered to it. The device's others carry on.
+      if (host.archivedAt) continue;
       // Named agents (Scout, Editor…) run as one of this device's agents: only this key's agents are read.
-      const named = await keyAgents(ctx, key._id, me.workspaceId).filter((q) => q.eq(q.field('agent.hostId'), host._id)).take(200);
+      const named = await keyAgents(ctx, key._id, me.workspaceId)
+        .filter((q) => q.and(q.eq(q.field('agent.hostId'), host._id), q.eq(q.field('archivedAt'), undefined)))
+        .take(200);
       for (const agent of [host, ...named]) {
         const busy = await ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', agent._id).eq('status', 'running')).take(10);
         const s = await ctx.db.query('agentStatus').withIndex('by_memberId', (q) => q.eq('memberId', agent._id)).unique();
@@ -1729,6 +1746,11 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       return await reissueClaim(ctx, run, a.hold === true);
     }
     if (run.status !== 'queued') return { won: false, status: run.status };
+    // Archiving cancels an agent's queued runs, a batch at a time. One the batches have not reached yet never starts.
+    if (agent!.archivedAt) {
+      await ctx.db.patch('runs', run._id, { status: 'cancelled', endedAt: Date.now() });
+      return { won: false, status: 'cancelled' };
+    }
     // Checked here as well as in the poll and the watcher: a run whose time is up never starts.
     if (run.expiresAt <= Date.now()) {
       await expireRun(ctx, run);
@@ -1868,7 +1890,7 @@ export async function handleCall(ctx: Ctx, { tokenHash, agent, action, args }: C
   if (!fn) fail('bad_request', `Unknown action "${action}". Known: ${Object.keys(ACTIONS).join(', ')}, doc_write`);
   const { ok, retryAfter } = await limiter.limit(ctx, action === 'runner_poll' ? 'runnerPoll' : 'agentWrite', { key: tokenHash });
   if (!ok) fail('rate_limited', `Too many calls; try again in ${Math.ceil((retryAfter ?? 1000) / 1000)}s`);
-  const { caller, me } = await agentFor(ctx, tokenHash, agent);
+  const { caller, me } = await agentFor(ctx, tokenHash, agent, RUNNER_ACTIONS.has(action));
   refuse(caller, action);
   if (action !== 'runner_poll' && action !== 'checkin') await setStatus(ctx, me, {});
   // The run a run's own token speaks for, set from the verified token (never from the arguments): what it

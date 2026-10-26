@@ -124,7 +124,8 @@ export const redeemPairing = internalMutation({
     // reports is not proof of ownership, so an invited key only ever gets identities of its own.
     if (!p.invited) {
       // Only agents on a key the same person made: two people's machines can share a name.
-      const { rows: hosts } = await takeVisible(currentMembers(ctx, p.workspaceId, 'agent'), 500, async (m) => {
+      // Archived ones too, so one restored later is on the device's new key.
+      const { rows: hosts } = await takeVisible(currentMembers(ctx, p.workspaceId, 'agent', { archived: true }), 500, async (m) => {
         if (!m.agent?.keyId || m.agent.hostId || !m.name.endsWith(`@${device}`)) return false;
         const old = await ctx.db.get('apiKeys', m.agent.keyId);
         return !!old && old.createdBy === p.createdBy && !old.invited;
