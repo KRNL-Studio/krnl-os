@@ -16,7 +16,7 @@ import {
 import type { Feature, Place } from './lib/access';
 import { census, purge } from './lib/purge';
 import { linksOf } from './whatChanged';
-import { workspaceProjects } from './lib/projectKeys';
+import { stalled } from './lib/moves';
 
 /*
  * Delete forever (KOB-35): how a person, or an agent outside a run, removes something for good. Each kind
@@ -124,20 +124,28 @@ async function rightTo(ctx: QueryCtx, me: Doc<'members'>, t: Target, item: Item)
   if (t.kind === 'project') {
     const project = item.row as Doc<'projects'>;
     if (!admin) fail('forbidden', 'Only an owner or admin can delete a project');
-    if (project.deletingAt) fail('bad_request', 'It is being deleted for good already');
+    if (project.deletingAt) {
+      // Asking again carries on a deletion whose next batch failed; one still going is left to finish.
+      const log = project.deletionId && (await ctx.db.get('deletions', project.deletionId));
+      if (log && !log.finishedAt && !(await stalled(ctx, log.next)))
+        fail('bad_request', 'It is being deleted for good already');
+      return;
+    }
     if (project.status !== 'archived') fail('bad_request', 'Archive the project first. Archiving can be undone.');
     if (project.moving)
       fail(
         'bad_request',
         'Its docs, databases and boards are still moving to another project. Try again once they are there.',
       );
-    if ((await workspaceProjects(ctx, project.workspaceId)).some((p) => p.moving?.to === project._id))
+    if (project.movingIn)
       fail(
         'bad_request',
         'Docs, databases and boards are still moving into this project. Try again once they are there.',
       );
     if (linksOf(project).length)
       fail('bad_request', 'Unlink the project’s what changed? products first, so their tokens are revoked');
+    if (project.whatChangedLease && project.whatChangedLease.until > Date.now())
+      fail('bad_request', 'A change to its what changed? products is still going. Try again in a minute.');
     return;
   }
   await assertCanAt(ctx, me, await placeOf(ctx, me, t, item), FEATURE[t.kind], 'edit', t.kind);
@@ -263,8 +271,19 @@ async function allowed(ctx: MutationCtx, me: Doc<'members'>, t: Target) {
 export async function deleteForeverFor(ctx: MutationCtx, me: Doc<'members'>, t: Target, confirm: string) {
   const item = await allowed(ctx, me, t);
   if (confirm.trim() !== item.name.trim()) fail('bad_request', `Type ${item.name} to delete it for good`);
-  // A project can take more than one call to go. Until it has, nothing restores it or moves anything into it.
-  if (t.kind === 'project') await ctx.db.patch('projects', t.id, { deletingAt: Date.now() });
+  if (t.kind === 'project') {
+    // A project can take more than one call to go. Until it has, it is closed to everyone (lib/access.ts) and nothing
+    // restores it or moves into it. Asked again after a batch failed, it carries on from its log.
+    const project = item.row as Doc<'projects'>;
+    const log = project.deletionId && (await ctx.db.get('deletions', project.deletionId));
+    const progress = await purge(ctx, t, { by: me._id, deletionId: log && !log.finishedAt ? log._id : undefined });
+    if (!progress.done)
+      await ctx.db.patch('projects', t.id, {
+        deletingAt: project.deletingAt ?? Date.now(),
+        deletionId: progress.deletionId,
+      });
+    return { done: progress.done };
+  }
   const done = await purge(ctx, t, { by: me._id });
   return { done: done.done };
 }

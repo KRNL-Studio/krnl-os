@@ -5,7 +5,7 @@ import { components, internal } from './_generated/api';
 import type { ActionCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { whatChangedLink } from './schema';
-import { access, fail, isAdmin, requireMember } from './lib/access';
+import { access, fail, isAdmin, liveProject, requireMember } from './lib/access';
 import {
   PROVISION_MESSAGES,
   ProvisionError,
@@ -34,7 +34,7 @@ import {
 } from './lib/whatChanged';
 
 async function rights(ctx: QueryCtx, projectId: Id<'projects'>) {
-  const project = await ctx.db.get('projects', projectId);
+  const project = await liveProject(ctx, projectId);
   if (!project) fail('not_found', 'No such project');
   const member = await requireMember(ctx, project.workspaceId);
   // Agents use their existing agent transport. Never lend them a human integration credential.

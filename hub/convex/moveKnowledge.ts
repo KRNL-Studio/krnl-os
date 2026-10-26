@@ -5,7 +5,7 @@ import type { Doc, Id } from './_generated/dataModel';
 import { internal } from './_generated/api';
 import { access, fail, FOLDER_LIMIT, isAdmin, requireMember, visibleProjectIds } from './lib/access';
 import { MAX_DEPTH } from './folders';
-import { movingThrough } from './lib/moves';
+import { stalled } from './lib/moves';
 
 /*
  * Before a project is deleted for good (KOB-35), an owner or admin can move its docs, databases and boards to
@@ -29,8 +29,14 @@ export const start = mutation({
       fail('forbidden', 'Only an owner or admin can move a project’s docs, databases and boards');
     if (from.deletingAt) fail('bad_request', 'This project is being deleted for good');
     if (from.status !== 'archived') fail('bad_request', 'Archive the project first');
-    if (await movingThrough(ctx, from))
-      fail('bad_request', 'Docs, databases and boards are moving out of it or into it already');
+    if (from.moving) {
+      // A move whose next batch failed carries on from where it stopped, to the same project.
+      if (from.moving.to !== to || !(await stalled(ctx, from.moving.next)))
+        fail('bad_request', 'Its docs, databases and boards are moving already');
+      return { done: await moveSome(ctx, projectId) };
+    }
+    if (from.movingIn)
+      fail('bad_request', 'Another project’s docs, databases and boards are moving into it. Try once they are there.');
     const target = await ctx.db.get('projects', to);
     const visible = await visibleProjectIds(ctx, me);
     if (!target || target.workspaceId !== from.workspaceId || !(visible === 'all' || visible.has(to)))
@@ -38,6 +44,7 @@ export const start = mutation({
     if (to === projectId || target.status === 'archived' || target.deletingAt)
       fail('bad_request', 'Choose a project that is not archived');
     if (target.moving) fail('bad_request', 'That project’s own docs are moving to another project. Choose another.');
+    if (target.movingIn) fail('bad_request', 'Another project’s docs are moving into that one. Try once they are there.');
 
     // Every folder in the workspace is read for access checks, so the copies must fit under the same cap.
     const all = await access(ctx, me).folders();
@@ -80,6 +87,7 @@ export const start = mutation({
     await ctx.db.patch('projects', projectId, {
       moving: { to, top, folders: [...copies].map(([was, now]) => ({ from: was, to: now })) },
     });
+    await ctx.db.patch('projects', to, { movingIn: projectId });
     return { done: await moveSome(ctx, projectId) };
   },
 });
@@ -93,11 +101,9 @@ function placer(ctx: MutationCtx, from: Doc<'projects'> & { moving: NonNullable<
   const { to } = from.moving;
   const copies = new Map(from.moving.folders.map((f) => [f.from, f.to]));
   let top = from.moving.top;
-  let changed = false;
   const there = async (id: Id<'folders'>) => (await ctx.db.get('folders', id))?.projectId === to;
-  const make = async (f: Pick<Doc<'folders'>, 'name' | 'order' | 'restrictedTo'>, parentId?: Id<'folders'>) => {
-    changed = true;
-    return await ctx.db.insert('folders', {
+  const make = async (f: Pick<Doc<'folders'>, 'name' | 'order' | 'restrictedTo'>, parentId?: Id<'folders'>) =>
+    await ctx.db.insert('folders', {
       workspaceId: from.workspaceId,
       projectId: to,
       ...(parentId ? { parentId } : {}),
@@ -105,7 +111,6 @@ function placer(ctx: MutationCtx, from: Doc<'projects'> & { moving: NonNullable<
       order: f.order,
       ...(f.restrictedTo ? { restrictedTo: f.restrictedTo } : {}),
     });
-  };
   const place = async (folderId: Id<'folders'> | undefined, depth = 0): Promise<Id<'folders'>> => {
     if (!folderId) {
       if (!(await there(top))) {
@@ -130,12 +135,10 @@ function placer(ctx: MutationCtx, from: Doc<'projects'> & { moving: NonNullable<
     copies.set(folderId, made);
     return made;
   };
-  const save = async () => {
-    if (changed)
-      await ctx.db.patch('projects', from._id, {
-        moving: { to, top, folders: [...copies].map(([was, now]) => ({ from: was, to: now })) },
-      });
-  };
+  const save = async (next: Id<'_scheduled_functions'>) =>
+    await ctx.db.patch('projects', from._id, {
+      moving: { to, top, folders: [...copies].map(([was, now]) => ({ from: was, to: now })), next },
+    });
   return { place, save };
 }
 
@@ -177,10 +180,11 @@ async function moveSome(ctx: MutationCtx, projectId: Id<'projects'>) {
   }
   if (moved < MOVED_PER_CALL) {
     await ctx.db.patch('projects', projectId, { moving: undefined });
+    if ((await ctx.db.get('projects', to))?.movingIn === projectId)
+      await ctx.db.patch('projects', to, { movingIn: undefined });
     return true;
   }
-  await save();
-  await ctx.scheduler.runAfter(0, internal.moveKnowledge.step, { projectId });
+  await save(await ctx.scheduler.runAfter(0, internal.moveKnowledge.step, { projectId }));
   return false;
 }
 

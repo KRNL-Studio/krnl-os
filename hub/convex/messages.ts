@@ -11,6 +11,7 @@ import { onAgentAddressed } from './lib/agentHooks';
 import { deviceFor } from './lib/runPolicy';
 import { DELETED_BODY, isDeleted, noteReply } from './lib/threads';
 import { purge } from './lib/purge';
+import { assertFoldersSettled } from './lib/moves';
 
 const author = v.object({
   _id: v.id('members'),
@@ -465,6 +466,8 @@ export const shareMention = mutation({
       id = f.parentId;
       if (!f.restrictedTo || f.restrictedTo.includes(memberId)) continue;
       if (f.restrictedTo.length >= 500) fail('bad_request', `${f.name} cannot let in anyone else`);
+      // Opening a folder is changing it, which waits for a move through the project to finish (lib/moves.ts).
+      await assertFoldersSettled(ctx, projectId);
       await ctx.db.patch('folders', f._id, { restrictedTo: [...f.restrictedTo, memberId] });
     }
     const author = await ctx.db.get('members', m.authorId);

@@ -269,9 +269,17 @@ export async function starterFor(ctx: Ctx, by: Doc<'members'>) {
 /** Everything a member can do in a project (or, with no project, workspace-wide). An agent gets
  *  no more than its device owner and its runs' starters could do. */
 export async function permsFor(ctx: Ctx, m: Doc<'members'>, projectId?: Id<'projects'>): Promise<Perms> {
+  if (projectId && !(await liveProject(ctx, projectId))) return NONE;
   let p = await ownPerms(ctx, m, projectId);
   for (const s of await partiesOf(ctx, m)) p = minPerms(p, s ? await ownPerms(ctx, s, projectId) : NONE);
   return p;
+}
+
+/** A project, unless it is gone or being deleted for good (KOB-35). One whose purge has started is closed to everyone:
+ *  nothing in it is read, added to or run while it goes. */
+export async function liveProject(ctx: Ctx, projectId: Id<'projects'>) {
+  const project = await ctx.db.get('projects', projectId);
+  return project && !project.deletingAt ? project : null;
 }
 
 async function ownPerms(ctx: Ctx, m: Doc<'members'>, projectId?: Id<'projects'>): Promise<Perms> {
@@ -561,7 +569,8 @@ export function access(ctx: Ctx, m: Doc<'members'>) {
       }
       if (channelId) {
         const c = await ctx.db.get('channels', channelId);
-        if (!c || !(await a.can({ projectId: c.projectId, folderId: c.folderId }, 'chat', 'view'))) return false;
+        if (!c || c.archivedAt || !(await a.can({ projectId: c.projectId, folderId: c.folderId }, 'chat', 'view')))
+          return false;
       }
       if (n.docId) {
         const d = await ctx.db.get('docs', n.docId);

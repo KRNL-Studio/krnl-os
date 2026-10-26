@@ -9,6 +9,7 @@ import { IN_A_RUN } from './deleteForever';
 import { MOVED_PER_CALL } from './moveKnowledge';
 import { PURGE_BATCH } from './lib/purge';
 import { setup, signIn } from '../tests/setup';
+import { appModules } from '../server/modules';
 
 async function world() {
   const t = setup();
@@ -529,4 +530,107 @@ test('a deleted root goes once its last reply has, however that reply went (KOB-
   await settle();
   expect(await gone('messages', reply)).toBe(true);
   expect(await gone('messages', root)).toBe(true);
+}, 120_000);
+
+test('a move into a project is marked on it, so it is neither deleted nor refiled until the move ends (KOB-35)', async () => {
+  const { t, owner, ws, vale, settle } = await world();
+  const ridge = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Ridge' });
+  const priyaId = (await owner.query(api.members.list, { workspaceId: ws })).find((m) => m.member.name === 'Priya')!
+    .member._id;
+  const shut = await owner.mutation(api.folders.create, { projectId: vale, name: 'Board only' });
+  await owner.mutation(api.folders.setAccess, { folderId: shut, members: [] });
+  await crowded(t, ws, vale);
+  await owner.mutation(api.projects.update, { projectId: vale, status: 'archived' });
+  await owner.run(async (ctx) => {
+    expect(await ctx.runMutation(api.moveKnowledge.start, { projectId: vale, to: ridge })).toEqual({ done: false });
+    expect((await ctx.db.get('projects', ridge))!.movingIn).toBe(vale);
+    // However many projects the workspace has, the destination knows.
+    await ctx.runMutation(api.projects.update, { projectId: ridge, status: 'archived' });
+    await expect(
+      ctx.runMutation(api.deleteForever.remove, { target: { kind: 'project', id: ridge }, confirm: 'Ridge' }),
+    ).rejects.toThrow(/moving into this project/);
+    // Letting someone into a copied folder by sharing a mention changes that folder, so it waits too.
+    const copy = (await ctx.db.get('projects', vale))!.moving!.folders.find((f) => f.from === shut)!.to;
+    const room = await ctx.runMutation(api.channels.create, {
+      workspaceId: ws,
+      projectId: ridge,
+      folderId: copy,
+      name: 'board',
+    });
+    const said = await ctx.runMutation(api.messages.send, { channelId: room, body: `Over to <@${priyaId}>` });
+    await expect(ctx.runMutation(api.messages.shareMention, { messageId: said, memberId: priyaId })).rejects.toThrow(
+      /moving between projects here/,
+    );
+  });
+  await settle();
+  expect((await t.run((ctx) => ctx.db.get('projects', ridge)))!.movingIn).toBeUndefined();
+}, 120_000);
+
+test('a project being deleted is closed: nothing is read from, added to or linked in it (KOB-35)', async () => {
+  const { t, owner, priya, ws, vale } = await world();
+  await crowded(t, ws, vale, PURGE_BATCH);
+  await owner.mutation(api.projects.update, { projectId: vale, status: 'archived' });
+  await owner.run(async (ctx) => {
+    const target = { kind: 'project' as const, id: vale };
+    expect(await ctx.runMutation(api.deleteForever.remove, { target, confirm: 'Vale' })).toEqual({ done: false });
+    await expect(
+      ctx.runMutation(api.docs.create, { workspaceId: ws, projectId: vale, title: 'Late' }),
+    ).rejects.toThrow();
+    await expect(ctx.runMutation(api.issues.create, { projectId: vale, title: 'Late' })).rejects.toThrow();
+    await expect(
+      ctx.runMutation(api.channels.create, { workspaceId: ws, projectId: vale, name: 'late' }),
+    ).rejects.toThrow();
+    await expect(ctx.runQuery(api.whatChanged.status, { projectId: vale })).rejects.toThrow(/No such project/);
+    const w = await ctx.runQuery(api.workspaces.get, { workspaceId: ws });
+    expect(w!.projects.find((p) => p.project._id === vale)!.perms.docs).toBe('none');
+  });
+  expect(await priya.query(api.docs.list, { workspaceId: ws, projectId: vale })).toBeNull();
+}, 120_000);
+
+test('a mention in a channel that is then archived leaves the inbox and the unread count (KOB-35)', async () => {
+  const { owner, priya, ws, vale } = await world();
+  const chan = await owner.mutation(api.channels.create, { workspaceId: ws, projectId: vale, name: 'old-room' });
+  const priyaId = (await owner.query(api.members.list, { workspaceId: ws })).find((m) => m.member.name === 'Priya')!
+    .member._id;
+  await owner.mutation(api.messages.send, { channelId: chan, body: `Over to <@${priyaId}>` });
+  expect(await priya.query(api.inbox.unreadCount, { workspaceId: ws })).toBe(1);
+  await owner.mutation(api.channels.setArchived, { channelId: chan, archived: true });
+  expect(await priya.query(api.inbox.list, { workspaceId: ws })).toEqual([]);
+  expect(await priya.query(api.inbox.unreadCount, { workspaceId: ws })).toBe(0);
+});
+
+test('a project deletion whose next batch failed carries on when asked again, and stays closed meanwhile (KOB-35)', async () => {
+  const { t, owner, ws, vale, settle, gone } = await world();
+  await crowded(t, ws, vale, PURGE_BATCH);
+  await owner.mutation(api.projects.update, { projectId: vale, status: 'archived' });
+  const target = { kind: 'project' as const, id: vale };
+  const real = appModules.deletions;
+  // The real scheduler runs the next batch, which fails once, as a batch can.
+  appModules.deletions = async () => {
+    const module = (await real()) as typeof import('./deletions');
+    const step = new Proxy(module.step, {
+      get: (to, key) =>
+        key === '_handler'
+          ? () => {
+              throw new Error('A batch that failed');
+            }
+          : Reflect.get(to, key),
+    });
+    return { ...module, step };
+  };
+  try {
+    expect(await owner.mutation(api.deleteForever.remove, { target, confirm: 'Vale' })).toEqual({ done: false });
+    await settle();
+  } finally {
+    appModules.deletions = real;
+  }
+  expect(await gone('projects', vale)).toBe(false);
+  await expect(owner.mutation(api.projects.update, { projectId: vale, status: 'active' })).rejects.toThrow(
+    /being deleted/,
+  );
+  // Asking again counts what is left and carries on.
+  expect((await owner.query(api.deleteForever.whatGoes, { target }))!.refused).toBeUndefined();
+  await owner.mutation(api.deleteForever.remove, { target, confirm: 'Vale' });
+  await settle();
+  expect(await gone('projects', vale)).toBe(true);
 }, 120_000);

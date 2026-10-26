@@ -177,6 +177,7 @@ export const cascade: Record<TableNames, Entry> = {
     parents: [inWorkspace('by_workspaceId_and_order')],
     references: {
       moving: 'where its docs, databases and boards are moving (moveKnowledge.ts); neither project can be deleted until they are there',
+      movingIn: 'the project moving its docs, databases and boards into this one; neither can be deleted until they are here',
     },
   },
   folders: {
@@ -779,14 +780,16 @@ export async function purge(
   const parentId = root.kind === 'message' ? (await ctx.db.get('messages', root.id))?.parentId : undefined;
   const removed: Counts = { rows: 0, files: 0, bytes: 0 };
   const done = await pass(ctx, root, removed);
+  // The next batch's job is kept, so asking again can tell a deletion that stopped from one still going.
+  const next = done ? undefined : await ctx.scheduler.runAfter(0, internal.deletions.step, { deletionId: log._id });
   await ctx.db.patch('deletions', log._id, {
     rows: log.rows + removed.rows,
     files: log.files + removed.files,
     bytes: log.bytes + removed.bytes,
+    next,
     ...(done ? { finishedAt: Date.now() } : {}),
   });
-  if (!done) await ctx.scheduler.runAfter(0, internal.deletions.step, { deletionId: log._id });
-  else if (parentId) await replyGone(ctx, parentId, options.by ?? log.by);
+  if (done && parentId) await replyGone(ctx, parentId, options.by ?? log.by);
   return { deletionId: log._id, done, removed };
 }
 

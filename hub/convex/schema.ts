@@ -353,18 +353,23 @@ export default defineSchema({
     status: v.union(v.literal('active'), v.literal('paused'), v.literal('done'), v.literal('archived')),
     nextIssueNumber: v.number(),
     order: v.number(),
-    // Set when Delete forever starts on it and the rest goes in the background (deleteForever.ts). Nothing restores
-    // it, moves into it or deletes it again meanwhile.
+    // Set when Delete forever starts on it and the rest goes in the background (deleteForever.ts), with the log of
+    // that deletion. Meanwhile nobody reads or adds to it, and nothing restores it or moves into it; asking again
+    // carries on a deletion that stopped.
     deletingAt: v.optional(v.number()),
+    deletionId: v.optional(v.id('deletions')),
     // Its docs, databases and boards moving to another project before it is deleted (moveKnowledge.ts): the folder
-    // made for them there, and each of its folders' copies.
+    // made for them there, each of its folders' copies, and the job moving the next batch.
     moving: v.optional(
       v.object({
         to: v.id('projects'),
         top: v.id('folders'),
         folders: v.array(v.object({ from: v.id('folders'), to: v.id('folders') })),
+        next: v.optional(v.id('_scheduled_functions')),
       }),
     ),
+    // The project whose docs, databases and boards are moving into this one.
+    movingIn: v.optional(v.id('projects')),
   }).index('by_workspaceId_and_order', ['workspaceId', 'order']),
 
   members: defineTable({
@@ -1285,5 +1290,7 @@ export default defineSchema({
     rows: v.number(),
     files: v.number(),
     bytes: v.number(),
+    // The job removing the next batch, while one is due.
+    next: v.optional(v.id('_scheduled_functions')),
   }).index('by_workspaceId', ['workspaceId']),
 });

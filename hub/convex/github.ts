@@ -5,7 +5,7 @@ import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { internal } from './_generated/api';
 import { issueStatus } from './schema';
-import { access, atLeast, fail, isAdmin, memberOf, requireMember } from './lib/access';
+import { access, atLeast, fail, isAdmin, liveProject, memberOf, requireMember } from './lib/access';
 import { takeVisible } from './lib/scan';
 import { addActivity } from './lib/issueActivity';
 import { createIssue, moveFromGitHub, LABEL_MAX, LABELS_MAX, type GitHubCause } from './issues';
@@ -20,7 +20,7 @@ const REPOS_PER_PROJECT = 20;
 
 /** A project the signed-in member may connect repositories to: owners and admins. */
 async function managed(ctx: QueryCtx, projectId: Id<'projects'>) {
-  const project = await ctx.db.get('projects', projectId);
+  const project = await liveProject(ctx, projectId);
   if (!project) fail('not_found', 'No such project');
   const me = await requireMember(ctx, project.workspaceId);
   if (!isAdmin(me)) fail('forbidden', 'Only an owner or admin can connect GitHub');
@@ -447,7 +447,7 @@ async function connected(
   );
   const out: Connected[] = [];
   for (const row of rows) {
-    const project = await ctx.db.get('projects', row.projectId);
+    const project = await liveProject(ctx, row.projectId);
     if (!project) continue;
     const patch: Partial<Doc<'githubRepos'>> = {};
     if (row.fullName !== repo.fullName) patch.fullName = repo.fullName;
