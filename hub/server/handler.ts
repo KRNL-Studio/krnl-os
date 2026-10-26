@@ -369,6 +369,10 @@ async function route(req: Request, opts: HandlerOptions): Promise<Response> {
       await cleanupExpiredUploads(db, SCHEMA).catch((error) => console.error('upload cleanup failed', error));
       await cleanupWriteReceipts(db, SCHEMA).catch((error) => console.error('write receipt cleanup failed', error));
       await sweepFiles(db, SCHEMA, files).catch((error) => console.error('file sweep failed', error));
+      // Once a day, owners hear about the errors the app hit (convex/clientErrors.ts); every other run it reads one row.
+      await runMutation(newRoot(null), { component: '', udfPath: 'clientErrors:digest' }, {}).catch((error) =>
+        console.error('error digest failed', error),
+      );
       return json({ ran: await runDueJobs() });
     }
     if (path === '/api/health') return await health(req);

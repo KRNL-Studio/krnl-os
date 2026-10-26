@@ -598,10 +598,18 @@ export default defineSchema({
     firstSeen: v.number(),
     lastSeen: v.number(),
     count: v.number(),
+    digested: v.optional(v.number()), // how much of the count a daily digest has told the owners about
   })
     .index('by_fingerprint', ['fingerprint'])
     .index('by_lastSeen', ['lastSeen'])
     .index('by_workspaceId', ['workspaceId']),
+
+  // The days the error digest has run (convex/clientErrors.ts), so it runs once a day however often the job does.
+  errorDigests: defineTable({
+    day: v.string(), // YYYY-MM-DD in UTC
+    sentAt: v.number(),
+    errors: v.number(), // how many errors it told owners about; 0 on a day without any
+  }).index('by_day', ['day']),
 
   // Files on an issue, such as a pin's screenshots. Readable by whoever can see the issue.
   issueMedia: defineTable({
@@ -1103,6 +1111,8 @@ export default defineSchema({
       v.literal('run'),
       // Someone filled in a public form. Before this kind, these were 'comment' (shared/inbox.ts, formOf).
       v.literal('form_response'),
+      // The daily digest of errors the app hit, for a workspace's owners (convex/clientErrors.ts, KOB-39).
+      v.literal('errors'),
     ),
     actorId: v.optional(v.id('members')),
     title: v.string(),

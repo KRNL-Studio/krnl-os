@@ -365,6 +365,11 @@ export const cascade: Record<TableNames, Entry> = {
     export: leftOut('errors the app reported about itself; they hold no workspace content'),
     parents: [inWorkspace('by_workspaceId')],
   },
+  errorDigests: {
+    export: leftOut('the days the error digest ran: dates and counts only'),
+    parents: [],
+    unowned: 'the days the error digest ran, for every workspace at once; a row names no workspace and no person',
+  },
 
   // The log of what was deleted: a workspace's own rows go with it.
   deletions: {

@@ -454,8 +454,21 @@ select to_timestamp((doc->>'lastSeen')::bigint / 1000) as last_seen,
  limit 30;
 ```
 
-`npm run db:migrate` creates the two indexes of the table (`npm run deploy` runs it). A daily
-digest of these to the owners of the KRNL OS Build workspace is not built yet.
+`npm run db:migrate` creates the indexes of the table (`npm run deploy` runs it).
+
+Once a day, owners hear about them in the inbox (`digest` in `convex/clientErrors.ts`, run by the
+five-minute `/api/jobs` cron at its first run after 03:00 UTC, 08:30 in India):
+
+- Each workspace's owners get one item, **App errors**, about the errors that named their workspace:
+  how many errors and how often since the last digest, and the three most frequent by page or
+  function and message. Admins, members and agents get nothing.
+- Errors that name no workspace (every server error, and a page outside a workspace) go to the
+  owners of the workspace in `ATLAS_ERRORS_WORKSPACE`. On production that is the workspace KRNL OS
+  Build is in. Without it they are only in the table.
+- An error counts as told once a digest has run, sent or not, so a day without new errors sends
+  nothing, and setting `ATLAS_ERRORS_WORKSPACE` later does not bring back old ones.
+- The table `errorDigests` keeps the day each digest ran, for 90 days, so it runs once a day however
+  often the cron does.
 
 ## Backups
 

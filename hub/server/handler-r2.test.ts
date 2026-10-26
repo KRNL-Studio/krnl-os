@@ -2,7 +2,7 @@
 // downloads stream back through the authorized route, and the cron runs the file sweep.
 import postgres from 'postgres';
 import { startFakeR2, type FakeR2 } from './fake-r2';
-import { afterAll, beforeAll, expect, test } from 'vitest';
+import { afterAll, beforeAll, expect, test, vi } from 'vitest';
 import { ddl } from './engine/sql';
 
 const DB = process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres';
@@ -59,10 +59,23 @@ test('with R2 in the environment, an upload is stored in the bucket, not in the 
   }
 });
 
-test('the cron route runs the file sweep, and refuses callers without the secret', async () => {
+test('the cron route runs the file sweep and the error digest, and refuses callers without the secret', async () => {
   const denied = await handle(new Request('https://atlas.test/api/jobs'));
   expect(denied.status).toBe(403);
-  const ran = await handle(new Request('https://atlas.test/api/jobs', { headers: { authorization: 'Bearer cron-test-secret' } }));
-  expect(ran.status).toBe(200);
-  expect(await ran.json()).toHaveProperty('ran');
+  vi.useFakeTimers({ toFake: ['Date'] });
+  vi.setSystemTime(new Date('2030-03-01T03:30:00Z'));
+  try {
+    const ran = await handle(new Request('https://atlas.test/api/jobs', { headers: { authorization: 'Bearer cron-test-secret' } }));
+    expect(ran.status).toBe(200);
+    expect(await ran.json()).toHaveProperty('ran');
+  } finally {
+    vi.useRealTimers();
+  }
+  const sql = postgres(DB, { max: 1, onnotice: () => {} });
+  try {
+    const days = await sql.unsafe(`select doc->>'day' as day from ${SCHEMA}.documents where tbl = 'errorDigests'`);
+    expect(days.map((d) => d.day)).toEqual(['2030-03-01']);
+  } finally {
+    await sql.end();
+  }
 });

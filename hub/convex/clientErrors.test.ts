@@ -1,8 +1,14 @@
-import { expect, test } from 'vitest';
+import { afterEach, expect, test, vi } from 'vitest';
 import { setup, signIn } from '../tests/setup';
 import { api, internal } from './_generated/api';
-import { MAX_CLIENT_ERRORS } from './clientErrors';
+import type { Id } from './_generated/dataModel';
+import { DIGEST_NAMED, MAX_CLIENT_ERRORS, digestItem } from './clientErrors';
 import { cleanMessage, cleanRoute, MESSAGE_LIMIT } from './lib/clientErrors';
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllEnvs();
+});
 
 const rows = (t: ReturnType<typeof setup>) => t.run((ctx) => ctx.db.query('clientErrors').collect());
 const report = (t: ReturnType<typeof setup>, args: Record<string, unknown>) =>
@@ -117,4 +123,153 @@ test('scrubbing', () => {
   expect(cleanMessage('InvalidStateErrorInTheComponent')).toBe('InvalidStateErrorInTheComponent');
   expect(cleanRoute('issues:create')).toBe('issues:create');
   expect(cleanRoute('/w/12345/p/ab12cd34ef56ab12cd34/issues/7')).toBe('/w/:id/p/:id/issues/:id');
+});
+
+// The daily digest (KOB-39).
+
+const at = (when: string) => vi.setSystemTime(new Date(when));
+
+/** A workspace with its owner, and an admin, a member, an agent and a removed owner who never hear about errors. */
+async function digestWorld(t: ReturnType<typeof setup>, name: string) {
+  const owner = await signIn(t, name);
+  const workspaceId = await owner.mutation(api.workspaces.create, { name });
+  await t.run(async (ctx) => {
+    for (const [who, role, extra] of [
+      ['Admin', 'admin', {}],
+      ['Member', 'member', {}],
+      ['Gone', 'owner', { removed: true }],
+    ] as const)
+      await ctx.db.insert('members', { workspaceId, kind: 'human', name: `${name} ${who}`, role, ...extra });
+    await ctx.db.insert('members', {
+      workspaceId,
+      kind: 'agent',
+      name: `${name.toLowerCase()}-bot@rog`,
+      role: 'owner',
+    });
+  });
+  return { owner, workspaceId };
+}
+
+/** Every digest item in a workspace, with who it went to. */
+const digestsIn = (t: ReturnType<typeof setup>, workspaceId: Id<'workspaces'>) =>
+  t.run(async (ctx) => {
+    const items = (await ctx.db.query('notifications').collect()).filter(
+      (n) => n.kind === 'errors' && n.workspaceId === workspaceId,
+    );
+    return Promise.all(
+      items.map(async (n) => ({
+        to: (await ctx.db.get('members', n.recipientId))!.name,
+        title: n.title,
+        preview: n.preview,
+      })),
+    );
+  });
+
+const digest = (t: ReturnType<typeof setup>) => t.mutation(internal.clientErrors.digest, {});
+
+test("owners get one inbox item a day about their workspace's new errors, most frequent first, and nothing on a day without any", async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  at('2030-03-01T01:00:00Z');
+  const t = setup();
+  const { owner, workspaceId } = await digestWorld(t, 'Build');
+  const fault = (route: string, message: string, count = 1) =>
+    owner.mutation(internal.clientErrors.record, { source: 'browser', message, route, workspaceId, count });
+  await fault('/w/x/chat', 'Chat broke');
+  await fault('/w/x/docs', 'Docs broke', 3);
+  await fault('/w/x/docs', 'Docs broke');
+
+  // Before the hour nothing is sent; after it, one item, and a second run that day sends nothing more.
+  at('2030-03-01T02:59:00Z');
+  expect(await digest(t)).toBeNull();
+  expect(await digestsIn(t, workspaceId)).toEqual([]);
+  at('2030-03-01T03:04:00Z');
+  expect(await digest(t)).toEqual({ errors: 2, recipients: 1 });
+  expect(await digestsIn(t, workspaceId)).toEqual([
+    {
+      to: 'Build',
+      title: 'The app hit 2 errors, 5 times in all',
+      preview: '/w/x/docs (4 times): Docs broke · /w/x/chat (once): Chat broke',
+    },
+  ]);
+  const listed = await owner.query(api.inbox.list, { workspaceId });
+  expect(listed.map((i) => i.n.kind)).toEqual(['errors']);
+
+  // Errors after today's digest are tomorrow's, counted from where today's left off.
+  await fault('/w/x/docs', 'Docs broke', 2);
+  at('2030-03-01T23:00:00Z');
+  expect(await digest(t)).toBeNull();
+  at('2030-03-02T03:00:00Z');
+  expect(await digest(t)).toEqual({ errors: 1, recipients: 1 });
+  expect((await digestsIn(t, workspaceId)).map((d) => d.title)).toEqual([
+    'The app hit 2 errors, 5 times in all',
+    'The app hit an error 2 times',
+  ]);
+
+  // A day without new errors sends nothing.
+  at('2030-03-03T03:00:00Z');
+  expect(await digest(t)).toEqual({ errors: 0, recipients: 0 });
+  expect(await digestsIn(t, workspaceId)).toHaveLength(2);
+});
+
+test('errors that name no workspace go to the owners of ATLAS_ERRORS_WORKSPACE, and to nobody when it is not set', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  at('2030-03-01T02:00:00Z');
+  const t = setup();
+  const ops = await digestWorld(t, 'Ops');
+  const other = await digestWorld(t, 'Other');
+  const server = (route: string) =>
+    t.mutation(internal.clientErrors.record, { source: 'server', message: 'TypeError: x is undefined', route });
+  await server('issues:create');
+  await other.owner.mutation(internal.clientErrors.record, {
+    source: 'browser',
+    message: 'Board broke',
+    route: '/w/x/boards',
+    workspaceId: other.workspaceId,
+  });
+
+  // Not set: the server error is counted as told, and no one hears of it.
+  at('2030-03-01T03:00:00Z');
+  expect(await digest(t)).toEqual({ errors: 2, recipients: 1 });
+  expect(await digestsIn(t, ops.workspaceId)).toEqual([]);
+  expect(await digestsIn(t, other.workspaceId)).toEqual([
+    { to: 'Other', title: 'The app hit an error once', preview: '/w/x/boards (once): Board broke' },
+  ]);
+
+  // Set: the owners of that workspace hear of server errors, and the other workspace does not.
+  vi.stubEnv('ATLAS_ERRORS_WORKSPACE', ops.workspaceId);
+  await server('issues:create');
+  await server('docs:save');
+  at('2030-03-02T03:00:00Z');
+  expect(await digest(t)).toEqual({ errors: 2, recipients: 1 });
+  expect(await digestsIn(t, ops.workspaceId)).toEqual([
+    {
+      to: 'Ops',
+      title: 'The app hit 2 errors, 2 times in all',
+      preview: expect.stringMatching(
+        /^(issues:create|docs:save) \(once\): TypeError: x is undefined · (docs:save|issues:create) \(once\): TypeError: x is undefined$/,
+      ),
+    },
+  ]);
+  expect(await digestsIn(t, other.workspaceId)).toHaveLength(1);
+
+  // An address that is not a workspace sends nothing anywhere.
+  vi.stubEnv('ATLAS_ERRORS_WORKSPACE', 'not-a-workspace');
+  await server('issues:create');
+  at('2030-03-03T03:00:00Z');
+  expect(await digest(t)).toEqual({ errors: 1, recipients: 0 });
+});
+
+test('a digest names the most frequent errors and counts the rest', () => {
+  expect(DIGEST_NAMED).toBe(3);
+  const rows = [1, 5, 2, 4, 3].map((times, i) => ({
+    route: `r${i}`,
+    message: `m${i}`,
+    count: 10 + times,
+    digested: 10,
+  }));
+  expect(digestItem(rows)).toEqual({
+    title: 'The app hit 5 errors, 15 times in all',
+    preview: 'r1 (5 times): m1 · r3 (4 times): m3 · r4 (3 times): m4 · and 2 more',
+  });
+  expect(digestItem([{ route: '/', message: 'Big', count: 12345 }]).title).toBe('The app hit an error 12,345 times');
 });
