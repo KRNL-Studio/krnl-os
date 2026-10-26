@@ -5,6 +5,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { expect, test } from 'vitest';
+import { setTypesafeKey } from '../public/agent/atlas-history.mjs';
 
 const cli = path.resolve(__dirname, '../public/agent/atlas-history.mjs');
 const KEY = 'ts_live_9f8e7d6c5b4a39281706f5e4d3c2b1a0';
@@ -112,4 +113,43 @@ test('removing a key that is not there writes nothing', () => {
   expect(r.said).toContain('There is no TypeSafe key');
   expect(fs.readFileSync(d.file, 'utf8')).toBe(before);
   expect(d.mode()).toBe(0o644);
+});
+
+const leftovers = (file: string) => fs.readdirSync(path.dirname(file)).filter((n) => n.endsWith('.tmp'));
+
+test.skipIf(process.platform === 'win32')('a write cut short leaves the settings as they were and says so', () => {
+  const d = device();
+  // Settings bigger than the 512 bytes the shell allows a file below, so the new config cannot be written whole.
+  const before = JSON.stringify({ url: 'https://os.example.test', key: 'atlas_device_key', notes: 'n'.repeat(2000) });
+  fs.writeFileSync(d.file, before);
+  const r = spawnSync(
+    'sh',
+    ['-c', `trap '' XFSZ; ulimit -f 1; exec "$0" "$1" set-typesafe-key`, process.execPath, cli],
+    {
+      input: `${KEY}\n`,
+      encoding: 'utf8',
+      env: { ...process.env, ATLAS_CONFIG: d.file, TYPESAFE_API_KEY: '' },
+    },
+  );
+  expect(r.status).not.toBe(0);
+  expect(`${r.stdout}${r.stderr}`).toContain('Cannot write');
+  expect(`${r.stdout}${r.stderr}`).not.toContain('Saved');
+  expect(fs.readFileSync(d.file, 'utf8')).toBe(before);
+  expect(leftovers(d.file)).toEqual([]);
+});
+
+test('a config replaced while the key is typed is left alone', async () => {
+  const d = device();
+  const other = path.join(path.dirname(d.file), 'other.json');
+  fs.writeFileSync(other, JSON.stringify({ url: 'https://elsewhere.example.test' }));
+  const read = async () => {
+    // Another file takes the config's place between the read and the write.
+    fs.renameSync(other, d.file);
+    return KEY;
+  };
+  await expect(setTypesafeKey({ read, file: d.file, log: () => {} })).rejects.toThrow(
+    'changed while the new settings were written; nothing changed.',
+  );
+  expect(d.saved()).toEqual({ url: 'https://elsewhere.example.test' });
+  expect(leftovers(d.file)).toEqual([]);
 });
