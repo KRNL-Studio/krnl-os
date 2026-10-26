@@ -1,0 +1,148 @@
+import assert from 'node:assert/strict';
+import { execFileSync } from 'node:child_process';
+import path from 'node:path';
+
+/* KOB-60: @mentions in a page. Typing @ in the body offers the people and agents who can read it, people
+   first and agents apart; picking one puts a mention in the page. The person named gets one inbox item
+   linking to the block, and a later edit that keeps it sends nothing more. Naming an agent starts no run:
+   it finds the page in its inbox. An inbox item for a mention opens the page at its block.
+   A second person (../as-person.mts, "Verify Partner") and a disposable device agent stand in; the
+   agent's key stays in memory and is revoked at the end. No CLI or model is started.
+   Run it with and without --phone. */
+
+const skill = path.resolve(import.meta.dirname, '..');
+const hub = path.resolve(skill, '../../../hub');
+
+export default async ({ page, url, state, settle, shot, rpc }) => {
+  assert.equal(state.preview, false, 'needs the real local app');
+  assert.ok(['127.0.0.1', 'localhost', '[::1]'].includes(new URL(state.url).hostname));
+  const phone = (page.viewportSize()?.width ?? 1280) < 768;
+  const tag = phone ? '-phone' : '';
+  const { workspaceId, projectId } = state.ids;
+  const stamp = Date.now().toString(36);
+  const partner = 'Verify Partner';
+  const as = (kind, fn, args = {}) =>
+    JSON.parse(
+      execFileSync(process.execPath, ['--import', 'tsx', path.join(skill, 'as-person.mts'), state.schema, partner, kind, fn, JSON.stringify(args)], {
+        cwd: hub,
+        encoding: 'utf8',
+      })
+        .trim()
+        .split('\n')
+        .at(-1),
+    );
+  const own = `scribe${stamp}`;
+  const device = `verify-${stamp}`;
+  const host = `${own}@${device}`;
+  const credential = await rpc('mutation', 'keys:create', { workspaceId, label: `Doc mentions ${stamp}` });
+  const agent = async (action, args = {}) => {
+    const response = await fetch(url('/api/agent'), {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', authorization: `Bearer ${credential.key}` },
+      body: JSON.stringify({ agent: host, action, args }),
+    });
+    const body = await response.json();
+    assert.ok(response.ok && !body.error, `${action} failed: ${body.error?.message ?? response.status}`);
+    return body.result;
+  };
+  const fits = async () => assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false, 'page overflows the viewport');
+  const still = async (name) => {
+    await page.evaluate(() => Promise.all(document.getAnimations().map((a) => a.finished.catch(() => undefined))));
+    await shot(name);
+  };
+
+  try {
+    /* ---- the second person, the agent, and a long page to name them in */
+    const ws = await rpc('query', 'workspaces:get', { workspaceId });
+    const me = ws.me;
+    if (!(await rpc('query', 'members:list', { workspaceId })).some((m) => m.member.name === partner)) {
+      const { display } = await rpc('mutation', 'rooms:createCode', { workspaceId, role: 'admin' });
+      assert.equal(as('mutation', 'rooms:enter', { code: display }).ok, true, 'the partner could not join');
+    }
+    const members = await rpc('query', 'members:list', { workspaceId });
+    const partnerId = members.find((m) => m.member.name === partner).member._id;
+    await agent('runner_poll', { device, agents: [host], sealed: true, platform: 'linux', kit: 'verify-doc-mentions' });
+    const agentId = (await rpc('query', 'members:list', { workspaceId })).find((m) => m.member.name === host)?.member._id;
+    assert.ok(agentId, 'the device agent did not join');
+    const title = `Mentions ${stamp}`;
+    const docId = await rpc('mutation', 'docs:create', { workspaceId, projectId, title });
+    const filler = Array.from({ length: 40 }, (_, i) => `Paragraph ${i + 1} of the venue notes.`).join('\n\n');
+    await agent('doc_write', { id: docId, markdown: filler, mode: 'append' });
+    const blocks = async () => (await rpc('query', 'docs:get', { docId })).doc.blocks ?? [];
+    const named = (bs) => bs.flatMap((b) => (Array.isArray(b.content) ? b.content : [])).filter((c) => c.type === 'mention');
+    const partnerItems = () => as('query', 'inbox:list', { workspaceId }).filter((i) => i.n.kind === 'mention' && i.n.docId === docId);
+
+    /* ---- typing @ offers people first, then agents apart */
+    await page.goto(url(`/w/${workspaceId}/p/${projectId}/docs/${docId}`));
+    await settle();
+    const body = page.getByRole('textbox', { name: 'Document content' });
+    await body.click();
+    await page.keyboard.press('Control+End');
+    await page.keyboard.press('Enter');
+    await page.keyboard.type('Please review, @Verify P', { delay: 20 });
+    const menu = page.locator('#bn-suggestion-menu');
+    await menu.getByText('People', { exact: true }).waitFor();
+    await menu.getByText(partner, { exact: true }).waitFor();
+    await fits();
+    await still(`doc-mentions-people${tag}`);
+    await page.keyboard.press('Enter');
+    await page.keyboard.type(' and @scribe', { delay: 20 });
+    await menu.getByText('Agents', { exact: true }).waitFor();
+    await menu.getByText(own, { exact: true }).waitFor();
+    await menu.getByText(`On ${device}. Finds the page in its inbox. No run starts.`).waitFor();
+    assert.equal(await menu.getByText('People', { exact: true }).count(), 0, 'no person is called scribe');
+    await fits();
+    await still(`doc-mentions-agents${tag}`);
+    await page.keyboard.press('Enter');
+    await page.keyboard.type('today.', { delay: 20 });
+    await page.locator('[data-mention-id]', { hasText: `@${partner}` }).waitFor();
+
+    /* ---- stored as mention nodes; the partner hears once, the agent finds it in its inbox, no run */
+    await page.waitForTimeout(3000);
+    await settle();
+    assert.deepEqual(named(await blocks()).map((m) => m.props.memberId), [partnerId, agentId], 'the mentions were not saved as nodes');
+    const [item, ...more] = partnerItems();
+    assert.equal(more.length, 0, 'more than one item for one mention');
+    assert.equal(item.n.title, title);
+    assert.ok(item.n.blockId, 'the item does not name its block');
+    assert.match(item.n.preview, new RegExp(`Please review, @${partner} and @${host} today\\.`));
+    const waiting = (await agent('checkin', { doing: 'reading' })).waiting ?? [];
+    assert.ok(waiting.some((w) => w.kind === 'mention' && w.docId === docId), 'the agent was not told');
+    assert.equal((await rpc('query', 'runs:list', { workspaceId })).filter((r) => r.run.agentId === agentId).length, 0, 'naming an agent started a run');
+
+    /* ---- a later edit that keeps the mentions sends nothing more; a reload still shows them */
+    await page.keyboard.type(' Thanks.', { delay: 20 });
+    await page.waitForTimeout(3000);
+    await settle();
+    assert.equal(partnerItems().length, 1, 'an edit that kept the mention sent another item');
+    await page.reload();
+    await settle();
+    await page.locator('[data-mention-id]', { hasText: `@${partner}` }).waitFor();
+    await page.locator('[data-mention-id]', { hasText: `@${host}` }).waitFor();
+
+    /* ---- the agent names Verify Owner; the inbox item opens the page at that block */
+    await agent('doc_write', { id: docId, markdown: `Sign-off: [@${me.name}](mention:${me._id}) please. ${stamp}`, mode: 'append' });
+    const mine = (await rpc('query', 'inbox:list', { workspaceId })).filter((i) => i.n.kind === 'mention' && i.n.docId === docId);
+    assert.equal(mine.length, 1, 'Verify Owner was not told once');
+    await page.goto(url(state.routes.inbox));
+    await settle();
+    await page.getByRole('main').getByRole('button', { name: new RegExp(`Sign-off: @${me.name} please\\. ${stamp}`) }).first().click();
+    await page.waitForURL(new RegExp(`/docs/${docId}`));
+    await settle();
+    const target = page.locator(`[data-id="${mine[0].n.blockId}"]`);
+    await target.waitFor();
+    await page.waitForFunction(
+      (id) => {
+        const r = document.querySelector(`[data-id="${id}"]`)?.getBoundingClientRect();
+        return !!r && r.top >= 0 && r.top < innerHeight;
+      },
+      mine[0].n.blockId,
+      { timeout: 5000 },
+    );
+    await fits();
+    await still(`doc-mentions-opened-at-block${tag}`);
+    return { docId, partnerItem: item.n.blockId, ownerItem: mine[0].n.blockId };
+  } finally {
+    await rpc('mutation', 'keys:revoke', { keyId: credential.id });
+  }
+};

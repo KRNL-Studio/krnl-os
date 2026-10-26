@@ -6,7 +6,7 @@
  * two directions directly: remark's syntax tree in, plain text out. It covers
  * what a doc is made of — headings, paragraphs, lists (nested, numbered,
  * checklists), quotes, code, dividers, images — plus bold, italic, strike,
- * code and links inline. Rich blocks use a reversible atlas-block JSON fence;
+ * code and links inline, and mentions as `[@Name](mention:<member id>)` links. Rich blocks use a reversible atlas-block JSON fence;
  * ordinary blocks remain readable Markdown. Stable IDs are carried by the
  * blocks API, and by fences for rich blocks, rather than cluttering plain text.
  */
@@ -19,7 +19,12 @@ import type { RootContent, PhrasingContent, ListItem, List } from 'mdast';
 type Styles = { bold?: true; italic?: true; strike?: true; code?: true };
 type Text = { type: 'text'; text: string; styles: Styles };
 type Link = { type: 'link'; href: string; content: Text[] };
-type Inline = Text | Link;
+type Mention = { type: 'mention'; props: { memberId: string; name: string } };
+type Inline = Text | Link | Mention;
+
+/** A mention is written as a link to `mention:<member id>` whose text is the name with an @, so
+ *  Markdown readers show "@Name" and a page read and written back keeps who it names (KOB-60). */
+const MENTION_HREF = /^mention:([a-z0-9]{10,64})$/;
 export type Block = {
   id?: string;
   type: string;
@@ -50,7 +55,9 @@ function collectDefinitions(node: { type: string; identifier?: string; url?: str
  *  only looks. So a code span inside a link is plain text there (`inline` gives it no code style), and
  *  `[`npm run lint`](url)` keeps its URL. Splitting the link around the code would drop that URL. */
 function linked(href: string, items: Inline[]): Link {
-  const content = items.flatMap((c) => (c.type === 'text' ? [c] : c.content));
+  const content = items.flatMap((c): Text[] =>
+    c.type === 'text' ? [c] : c.type === 'mention' ? [{ type: 'text', text: `@${c.props.name}`, styles: {} }] : c.content,
+  );
   return { type: 'link', href, content: content.length ? content : [{ type: 'text', text: href, styles: {} }] };
 }
 
@@ -98,9 +105,15 @@ function inline(nodes: PhrasingContent[], styles: Styles = {}, inLink = false): 
       case 'break':
         out.push({ type: 'text', text: '\n', styles: { ...styles } });
         break;
-      case 'link':
-        out.push(linked(n.url, inline(n.children, styles, true)));
+      case 'link': {
+        const content = inline(n.children, styles, true);
+        const memberId = inLink ? null : MENTION_HREF.exec(n.url)?.[1];
+        const text = content.map((c) => (c.type === 'text' ? c.text : '')).join('');
+        if (memberId && text.startsWith('@'))
+          out.push({ type: 'mention', props: { memberId, name: text.slice(1).trim().slice(0, 200) } });
+        else out.push(linked(n.url, content));
         break;
+      }
       case 'image':
         out.push({ type: 'link', href: n.url, content: [{ type: 'text', text: n.alt || n.url, styles: { ...styles } }] });
         break;
@@ -255,6 +268,7 @@ type AnyInline = {
   text?: string;
   styles?: Record<string, unknown>;
   href?: string;
+  props?: { memberId?: unknown; name?: unknown };
   content?: AnyInline[];
 };
 type AnyBlock = {
@@ -315,6 +329,7 @@ function inlineMd(content: unknown): string {
         const href = c.href ?? '';
         return `[${inlineMd(c.content ?? [])}](${/[\s()]/.test(href) ? `<${href}>` : href})`;
       }
+      if (c.type === 'mention') return `[@${escape(propText(c.props?.name))}](mention:${propText(c.props?.memberId)})`;
       if (c.type !== 'text') return '';
       const s = c.styles ?? {};
       let t = s.code ? codeInline(c.text ?? '') : escape(c.text ?? '');
@@ -341,6 +356,13 @@ const ordinaryInline = (content: unknown): boolean =>
     content.every((value: AnyInline) => {
       if (value.type === 'link')
         return typeof value.href === 'string' && !/[<>\n]/.test(value.href) && ordinaryInline(value.content);
+      if (value.type === 'mention')
+        return (
+          typeof value.props?.memberId === 'string' &&
+          MENTION_HREF.test(`mention:${value.props.memberId}`) &&
+          typeof value.props.name === 'string' &&
+          !/[\n\r]/.test(value.props.name)
+        );
       return (
         value.type === 'text' &&
         typeof value.text === 'string' &&

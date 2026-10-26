@@ -1142,6 +1142,8 @@ export default defineSchema({
     messageId: v.optional(v.id('messages')),
     issueId: v.optional(v.id('issues')),
     docId: v.optional(v.id('docs')),
+    // The block of the page a mention is in (KOB-60): the page opens there.
+    blockId: v.optional(v.string()),
     runId: v.optional(v.id('runs')),
     channelId: v.optional(v.id('channels')),
     readAt: v.optional(v.number()),

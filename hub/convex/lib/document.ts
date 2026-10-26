@@ -25,6 +25,20 @@ function inlineContent(value: unknown, links = true) {
       fields(item, ['type', 'href', 'content']);
       if (typeof item.href !== 'string') fail('bad_request', 'Invalid document link');
       inlineContent(item.content, false);
+    } else if (item.type === 'mention' && links) {
+      // A person or agent named with @ (KOB-60): who it is, and what they were called when named.
+      fields(item, ['type', 'props', 'content']);
+      const props = item.props;
+      if (!object(props)) fail('bad_request', 'Invalid mention');
+      fields(props, ['memberId', 'name']);
+      if (
+        typeof props.memberId !== 'string' ||
+        !/^[a-z0-9]{10,64}$/.test(props.memberId) ||
+        typeof props.name !== 'string' ||
+        props.name.length > 200 ||
+        (item.content !== undefined && (!Array.isArray(item.content) || item.content.length))
+      )
+        fail('bad_request', 'Invalid mention');
     } else if (item.type === 'text') {
       fields(item, ['type', 'text', 'styles']);
       if (typeof item.text !== 'string' || (item.styles !== undefined && !object(item.styles)))

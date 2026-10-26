@@ -59,7 +59,11 @@ function useOpenItem() {
   return (item: Item) => {
     const { n, projectId } = item;
     if (n.issueId && projectId) navigate(`${base}/p/${projectId}/issues/${n.issueId}`);
-    else if (n.docId && projectId) navigate(`${base}/p/${projectId}/docs/${n.docId}`);
+    else if (n.docId) {
+      // A mention opens the page at its block (KOB-60). A page outside a project lives at the workspace.
+      const block = n.blockId ? `?block=${encodeURIComponent(n.blockId)}` : '';
+      navigate(`${base}${projectId ? `/p/${projectId}` : ''}/docs/${n.docId}${block}`);
+    }
     else if (n.channelId) {
       // The thread opens at its root, so a reply's notice shows the whole thread, not the reply alone.
       const thread = item.threadId ? `?m=${item.threadId}` : '';
