@@ -213,7 +213,13 @@ async function route(req: Request, opts: HandlerOptions): Promise<Response> {
   // only the missing ones here (vercel.json). The answer is a 404 and never the app shell, and never
   // cached: both places are cached for a year, so a missing file would stay missing.
   if (path === '/api/missing-asset') {
-    return new Response('Not found', { status: 404, headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' } });
+    const body = req.method === 'HEAD' ? null : 'Not found';
+    return new Response(body, { status: 404, headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' } });
+  }
+  // HEAD is answered only above (curl -I on a missing file, KOB-39). Anything else could act on a GET, such
+  // as a sign-in link that is used up when it opens, so a link scanner's HEAD never reaches it.
+  if (req.method === 'HEAD') {
+    return new Response(null, { status: 405, headers: { allow: 'GET, POST, PUT, DELETE, OPTIONS', 'cache-control': 'no-store' } });
   }
   const db = boot();
   const files = blobs!;
