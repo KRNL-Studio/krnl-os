@@ -55,6 +55,8 @@ const str = (a: Args, k: string, max = 20000) => {
   return x.slice(0, max);
 };
 const need = (a: Args, k: string, max?: number) => str(a, k, max) ?? fail('bad_request', `${k} is required`);
+/** The issue a call names: `id` or `key`, each a key like VAL-3 or an id (KOB-72). */
+const issueRef = (a: Args) => str(a, 'id') ?? str(a, 'key') ?? fail('bad_request', 'Pass the issue key or id, e.g. {id: "RES-104"}');
 
 // Fixed-set arguments are checked, never bent into range: a value that is not allowed is refused with
 // the field and what it may be, so the agent can correct it (and nothing reaches the database layer,
@@ -294,7 +296,7 @@ function issueCursor(raw: unknown, scope: string): IssueCursor | undefined {
   }
   if (!c || typeof c !== 'object' || typeof c.scope !== 'string' || typeof c.p !== 'string' || typeof c.i !== 'string') return bad();
   if (!Number.isInteger(c.s) || c.s! < 0 || c.s! >= STATUS.length || !Number.isFinite(c.r) || !Number.isFinite(c.t)) return bad();
-  if (c.scope !== scope) fail('bad_request', 'cursor was made for a different listing. Send the same project, folder, status, assignee and open as before, or start again without it.');
+  if (c.scope !== scope) fail('bad_request', 'cursor was made for a different listing. Send the same project, folder, status, assignee, label and open as before, or start again without it.');
   return c as IssueCursor;
 }
 
@@ -976,7 +978,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       ),
       ...(full ? {
         otherAgents: others,
-        howTo: 'Claim an issue before working (issue_update {claim:true}); it returns a branch name to use. Put the issue key in the PR title. Post kind "result" when done; a question with needs_reply when blocked. Mark inbox items done with the done tool.',
+        howTo: 'Claim an issue before working (issue_update {claim:true}); it returns a branch name to use. Put the issue key in the PR title, and merging closes the issue; for a PR that is only part of it, write "Part of VAL-3" in the title instead. Post kind "result" when done; a question with needs_reply when blocked. Mark inbox items done with the done tool.',
       } : {}),
     };
   },
@@ -1113,15 +1115,19 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const assignee = await memberFor(ctx, me, str(a, 'assignee'));
     const status = statusArg(a);
     const open = flag(a, 'open', true);
+    // Labels are matched whole and in any case.
+    const label = str(a, 'label', 100)?.trim().toLowerCase();
     const ac = access(ctx, me);
     const folder = await folderFor(ac, project, str(a, 'folder', 200));
     // A cursor only means something for the listing it came from.
-    const scope = JSON.stringify([me._id, project?._id ?? null, assignee?._id ?? null, status ?? null, open, folder?._id ?? null]);
+    const scope = JSON.stringify([me._id, project?._id ?? null, assignee?._id ?? null, status ?? null, open, folder?._id ?? null, ...(label ? [label] : [])]);
     const at = issueCursor(a.cursor, scope);
     // Work is bounded however many projects there are: at most this many issue documents are read.
     const READ_LIMIT = 1000;
     const wanted = (i: Doc<'issues'>) =>
-      (status ? i.status === status : !open || (i.status !== 'done' && i.status !== 'canceled')) && (!folder || i.folderId === folder._id);
+      (status ? i.status === status : !open || (i.status !== 'done' && i.status !== 'canceled')) &&
+      (!folder || i.folderId === folder._id) &&
+      (!label || (i.labels ?? []).some((l) => l.toLowerCase() === label));
     // The walk's order, which a cursor resumes: projects in their order, then status, then rank (or, for
     // an assignee, creation order). Rows the cursor has passed are skipped, and the index starts near it.
     const passed = (i: Doc<'issues'>) => i._creationTime < at!.t || (i._creationTime === at!.t && i._id <= at!.i);
@@ -1167,7 +1173,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   },
 
   async issue(ctx, me, a) {
-    const i = await issueFor(ctx, me, need(a, 'id'));
+    const i = await issueFor(ctx, me, issueRef(a));
     const ac = access(ctx, me);
     const activity = await ctx.db.query('issueActivity').withIndex('by_issueId', (q) => q.eq('issueId', i._id)).take(200);
     return {
@@ -1204,7 +1210,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   },
 
   async issue_update(ctx, me, a) {
-    const i = await issueFor(ctx, me, need(a, 'id'));
+    const i = await issueFor(ctx, me, issueRef(a));
     // Everything sent is checked before anything is written, so a refused call changes nothing.
     const claim = flag(a, 'claim');
     const takeOver = flag(a, 'take_over');
@@ -1244,7 +1250,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const out = await issueOut(ctx, (await ctx.db.get('issues', i._id))!, access(ctx, me));
     // Claiming is the start of the work, which is when a branch gets named. GitHub links a pull request to
     // an issue by its key in the branch, title or body, so give the agent a branch that carries it.
-    return a.claim === true ? { ...out, suggested_branch: branchName(out.key, out.title), reminder: `Put ${out.key} in the PR title` } : out;
+    return a.claim === true ? { ...out, suggested_branch: branchName(out.key, out.title), reminder: `Put ${out.key} at the start of the PR title, so merging it closes the issue. If the PR is only part of it, write "Part of ${out.key}" in the title instead.` } : out;
   },
 
   async work_queue(ctx, me, a) {
@@ -1259,7 +1265,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   },
 
   async issue_comment(ctx, me, a) {
-    const i = await issueFor(ctx, me, need(a, 'id'));
+    const i = await issueFor(ctx, me, issueRef(a));
     await commentOn(ctx, me, i._id, await linkMentions(ctx, me, need(a, 'text')));
     return { ok: true };
   },

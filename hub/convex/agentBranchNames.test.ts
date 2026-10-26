@@ -37,7 +37,7 @@ test('claiming an issue returns a branch name that carries its key, and says whe
     key: 'KOB-2',
     status: 'in_progress',
     suggested_branch: 'kob-2-agents-name-issue-key',
-    reminder: 'Put KOB-2 in the PR title',
+    reminder: 'Put KOB-2 at the start of the PR title, so merging it closes the issue. If the PR is only part of it, write "Part of KOB-2" in the title instead.',
   });
 });
 
@@ -52,7 +52,7 @@ test('only a claim brings the branch, and every claim does, whatever else it car
 
   // Claimed with a new title in the same call: the branch is for the title it ends up with.
   const claimed = await call('issue_update', { id: key, claim: true, title: '日本語のタイトル' });
-  expect(claimed.result).toMatchObject({ title: '日本語のタイトル', suggested_branch: 'kob-1', reminder: 'Put KOB-1 in the PR title' });
+  expect(claimed.result).toMatchObject({ title: '日本語のタイトル', suggested_branch: 'kob-1', reminder: expect.stringMatching(/^Put KOB-1 at the start of the PR title/) });
 });
 
 test('the first full check-in tells an agent the same thing', async () => {
@@ -60,6 +60,8 @@ test('the first full check-in tells an agent the same thing', async () => {
   const how = (await call('checkin', { full: true })).result.howTo as string;
   expect(how).toMatch(/returns a branch name to use/);
   expect(how).toMatch(/Put the issue key in the PR title/);
+  // KOB-70: and how to name an issue without closing it.
+  expect(how).toMatch(/for a PR that is only part of it, write "Part of VAL-3" in the title instead/);
 });
 
 test('a run started for an issue is told to put its key in the pull request title', async () => {

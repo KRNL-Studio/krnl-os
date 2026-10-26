@@ -531,13 +531,14 @@ export async function moveFromGitHub(ctx: MutationCtx, issue: Doc<'issues'>, sta
     kind: 'change',
     body: `moved it from ${STATUS_LABEL[issue.status]} to ${STATUS_LABEL[status]}: ${cause.what}`,
   });
-  if (status === 'done') {
+  // Done, or In review because a merge left a "Done when" list to confirm: either way its creator hears.
+  if (status === 'done' || status === 'in_review') {
     const project = (await ctx.db.get('projects', issue.projectId))!;
     await notify(ctx, issue.creatorId, {
       workspaceId: issue.workspaceId,
       kind: 'comment',
       title: `${project.key}-${issue.number} ${issue.title}`,
-      preview: `Done on GitHub: ${cause.what}`,
+      preview: `${STATUS_LABEL[status]} on GitHub: ${cause.what}`,
       issueId: issue._id,
     });
   }

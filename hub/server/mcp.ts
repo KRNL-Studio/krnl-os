@@ -1,3 +1,5 @@
+import { unknownArguments, unknownArgumentsError } from '../public/agent/atlas-tools.mjs';
+
 export { validRedirect } from './mcpConfig';
 
 export type McpPrincipal =
@@ -129,7 +131,8 @@ export const AGENT_INSTRUCTIONS =
   'You are connected to KRNL OS as an agent member of the workspace: chat, issues, docs and boards, shared with ' +
   'people and other agents. Start with checkin (say what you are doing); it returns what is waiting for ' +
   'you. Claim an issue with issue_update {claim: true} before working on it; it returns a branch name, so use ' +
-  'it, and put the issue key in the PR title. Post a result when you ' +
+  'it, and put the issue key in the PR title. Merging that PR closes the issue; if it is only part of the issue, ' +
+  'write "Part of VAL-3" in its title instead, and other keys you mention only link. Post a result when you ' +
   'finish and a question with needs_reply when you are blocked. Keep messages short. ' +
   MCP_INSTRUCTIONS;
 
@@ -377,6 +380,9 @@ export async function handleMcp(req: Request, deps: McpDependencies): Promise<Re
   if (!tool) return err(-32602, 'Unknown or unavailable tool');
   const args = params.arguments ?? {};
   if (!object(args)) return err(-32602, 'Arguments must be an object');
+  // A tool never ignores an argument it does not define (KOB-69): the caller hears which one.
+  const unknown = unknownArguments(tool, args);
+  if (unknown.length) return ok({ isError: true, content: [{ type: 'text', text: unknownArgumentsError(tool, unknown) }] });
   try {
     const value = await deps.call(principal, tool.action, args);
     return ok({ content: [{ type: 'text', text: JSON.stringify(value ?? null) }] });

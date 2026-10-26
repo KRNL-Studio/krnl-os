@@ -8,8 +8,8 @@ import { issueStatus } from './schema';
 import { access, atLeast, fail, isAdmin, memberOf, requireMember } from './lib/access';
 import { takeVisible } from './lib/scan';
 import { addActivity } from './lib/issueActivity';
-import { createIssue, moveFromGitHub, LABEL_MAX, LABELS_MAX } from './issues';
-import { githubConfig, gh, installationToken, issueKeys, signState, type Digest, type GitHubRepo } from './lib/github';
+import { createIssue, moveFromGitHub, LABEL_MAX, LABELS_MAX, type GitHubCause } from './issues';
+import { finishedKeys, githubConfig, gh, hasDoneWhen, installationToken, issueKeys, signState, type Digest, type GitHubRepo } from './lib/github';
 
 /* GitHub in Atlas (docs/github.md): connecting repositories to projects, linking pull requests
    and commits to issues, moving issues along, and the changelog. KRNL OS only reads GitHub. */
@@ -478,6 +478,17 @@ async function named(ctx: MutationCtx, places: Connected[], texts: (string | und
 const OPENED = new Set(['opened', 'reopened', 'ready_for_review']);
 const EARLY = new Set(['backlog', 'todo']);
 
+/**
+ * A merge finishes an issue, unless its description has a "Done when" list: a merge does not prove the
+ * list is met, so the issue goes to In review for someone to confirm it (KOB-71).
+ */
+async function mergedFromGitHub(ctx: MutationCtx, issue: Doc<'issues'>, cause: GitHubCause) {
+  if (!hasDoneWhen(issue.description)) return await moveFromGitHub(ctx, issue, 'done', cause);
+  const review = { ...cause, what: `${cause.what}; confirm its Done when list, then mark it Done` };
+  if (issue.status !== 'in_review') return await moveFromGitHub(ctx, issue, 'in_review', review);
+  await addActivity(ctx, issue._id, { github: { login: cause.login, url: cause.url }, kind: 'change', body: review.what });
+}
+
 async function onPull(ctx: MutationCtx, d: Extract<Digest, { kind: 'pull' }>) {
   const places = await connected(ctx, d.installationId, d.repo);
   if (!places.length) return;
@@ -503,16 +514,25 @@ async function onPull(ctx: MutationCtx, d: Extract<Digest, { kind: 'pull' }>) {
     100,
     (l) => byProject.has(l.projectId),
   );
+  const ref = `${d.repo.fullName}#${d.number}`;
+  // What the pull request says now decides whether it finishes an issue, for links made earlier too.
+  const finishing = finishedKeys(d.branch, d.title, d.body);
+  const finishes = (place: Connected, number: number) => finishing.has(`${place.project.key.toUpperCase()}-${number}`);
   const linked = new Set<Id<'issues'>>();
-  const targets: { issueId: Id<'issues'>; place: Connected; fresh: boolean }[] = [];
+  const targets: { issueId: Id<'issues'>; place: Connected; fresh: boolean; closes: boolean }[] = [];
   for (const l of had) {
-    await ctx.db.patch('githubLinks', l._id, { ...fields, checks: l.headSha === d.headSha ? l.checks : undefined });
+    const issue = await ctx.db.get('issues', l.issueId);
+    if (!issue) continue;
+    const place = byProject.get(l.projectId)!;
+    const closes = finishes(place, issue.number);
+    await ctx.db.patch('githubLinks', l._id, { ...fields, closes, checks: l.headSha === d.headSha ? l.checks : undefined });
     linked.add(l.issueId);
-    targets.push({ issueId: l.issueId, place: byProject.get(l.projectId)!, fresh: false });
+    targets.push({ issueId: l.issueId, place, fresh: false, closes });
   }
   for (const { issue, place } of await named(ctx, places, [d.branch, d.title, d.body])) {
     if (linked.has(issue._id)) continue;
     linked.add(issue._id);
+    const closes = finishes(place, issue.number);
     await ctx.db.insert('githubLinks', {
       workspaceId: issue.workspaceId,
       projectId: issue.projectId,
@@ -521,28 +541,31 @@ async function onPull(ctx: MutationCtx, d: Extract<Digest, { kind: 'pull' }>) {
       kind: 'pull',
       number: d.number,
       ...fields,
+      closes,
     });
     await addActivity(ctx, issue._id, {
       github: { login: d.author, url: d.url },
       kind: 'change',
-      body: `linked pull request ${d.repo.fullName}#${d.number}: ${d.title}`,
+      body: closes
+        ? `linked pull request ${ref}: ${d.title}`
+        : `linked pull request ${ref} (merging it will not close this issue): ${d.title}`,
     });
-    targets.push({ issueId: issue._id, place, fresh: true });
+    targets.push({ issueId: issue._id, place, fresh: true, closes });
   }
 
-  // Forward only: an issue a person has moved on, or back, is left where they put it.
+  // Forward only: an issue a person has moved on, or back, is left where they put it. Only a pull request
+  // that says it finishes an issue moves it.
   for (const t of targets) {
-    if (!t.place.row.automation) continue;
+    if (!t.place.row.automation || !t.closes) continue;
     const issue = await ctx.db.get('issues', t.issueId);
     if (!issue) continue;
-    const ref = `${d.repo.fullName}#${d.number}`;
     if (
       d.state === 'merged' &&
       (d.action === 'closed' || t.fresh) &&
       issue.status !== 'done' &&
       issue.status !== 'canceled'
     )
-      await moveFromGitHub(ctx, issue, 'done', { login: d.author, url: d.url, what: `pull request ${ref} was merged` });
+      await mergedFromGitHub(ctx, issue, { login: d.author, url: d.url, what: `pull request ${ref} was merged` });
     else if (d.state === 'open' && (OPENED.has(d.action) || t.fresh) && EARLY.has(issue.status))
       await moveFromGitHub(ctx, issue, 'in_progress', {
         login: d.author,
@@ -623,16 +646,21 @@ async function onRelease(ctx: MutationCtx, d: Extract<Digest, { kind: 'release' 
       .order('desc')
       .first();
     // Pull requests merged since the release before this one: what this release shipped.
-    const merged = await ctx.db
-      .query('githubLinks')
-      .withIndex('by_projectId_and_repoId_and_mergedAt', (q) =>
-        q
-          .eq('projectId', project._id)
-          .eq('repoId', d.repo.id)
-          .gt('mergedAt', previous?.publishedAt ?? 0)
-          .lte('mergedAt', d.publishedAt),
-      )
-      .take(ISSUES_PER_RELEASE * 2);
+    // Only issues a pull request finished: one that was part of an issue leaves it unfinished (KOB-70).
+    // Links from before that have no `closes` and finished their issue.
+    const { rows: merged } = await takeVisible(
+      ctx.db
+        .query('githubLinks')
+        .withIndex('by_projectId_and_repoId_and_mergedAt', (q) =>
+          q
+            .eq('projectId', project._id)
+            .eq('repoId', d.repo.id)
+            .gt('mergedAt', previous?.publishedAt ?? 0)
+            .lte('mergedAt', d.publishedAt),
+        ),
+      ISSUES_PER_RELEASE * 2,
+      (l) => l.closes !== false,
+    );
     const issueIds = [...new Set(merged.map((l) => l.issueId))].slice(0, ISSUES_PER_RELEASE);
     await ctx.db.insert('changelogEntries', {
       workspaceId: project.workspaceId,

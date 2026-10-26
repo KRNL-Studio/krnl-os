@@ -665,6 +665,9 @@ export default defineSchema({
     headSha: v.optional(v.string()),
     checks: v.optional(v.union(v.literal('pending'), v.literal('success'), v.literal('failure'))),
     mergedAt: v.optional(v.number()),
+    // Pull requests: whether it says it finishes the issue (branch, start of title, "Fixes …"). Unset on
+    // links made before KOB-70, which all did.
+    closes: v.optional(v.boolean()),
     at: v.number(), // when it last changed on GitHub
   })
     .index('by_issueId', ['issueId'])

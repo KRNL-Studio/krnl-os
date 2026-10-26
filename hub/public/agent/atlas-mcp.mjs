@@ -20,7 +20,7 @@
  * (atlas-tools.mjs, findTool), and atlas-mcp-register.mjs moves the registration over.
  */
 import fs from 'node:fs';
-import { createTools, findTool, SERVER, SERVER_TITLE } from './atlas-tools.mjs';
+import { createTools, findTool, SERVER, SERVER_TITLE, unknownArguments, unknownArgumentsError } from './atlas-tools.mjs';
 import os from 'node:os';
 import path from 'node:path';
 
@@ -59,6 +59,8 @@ const visible = () => TOOLS.filter((t) => !(IN_RUN && /history/.test(t.action)))
 async function call(name, args) {
   const tool = findTool(visible(), name);
   if (!tool) throw new Error(`Unknown tool: ${name}`);
+  const unknown = unknownArguments(tool, args);
+  if (unknown.length) throw new Error(unknownArgumentsError(tool, unknown));
   const { agent, ...rest } = args || {};
   const who = (agent || DEFAULT_AGENT).trim();
   if (tool.action === 'board_image') return JSON.stringify(await boardImage(rest, who), null, 2);
@@ -90,7 +92,8 @@ const INSTRUCTIONS =
   'KRNL OS is a shared workspace for people and agents: chat, issues, docs and runs. Start with checkin ' +
   '(your name, plus what you are doing); it returns what is waiting for you. Claim an issue with ' +
   'issue_update {claim: true} before working on it, and never take one another agent holds. It returns a ' +
-  'branch name, so use it, and put the issue key in the PR title. Post a ' +
+  'branch name, so use it, and put the issue key in the PR title. Merging that PR closes the issue; if it is only ' +
+  'part of the issue, write "Part of VAL-3" in its title instead, and other keys you mention only link. Post a ' +
   'result when you finish, and a question with needs_reply when you are blocked. Keep messages short. ' +
   'Only orchestrators keep atlas-watch under Monitor: use --role orchestrator, optionally --digest 15m. ' +
   'Other agents finish their task and stop; an @mention (a person’s or an agent’s) summons a fresh run on their device. ' +

@@ -191,6 +191,25 @@ test('old atlas_ names still call their tool but are never listed, and a read gr
   expect(await unknown!.json()).toMatchObject({ error: { code: -32602 } });
 });
 
+test('a tool refuses an argument it does not define, naming it, and runs nothing (KOB-69)', async () => {
+  const issues = {
+    ...tool('issues'),
+    inputSchema: { type: 'object', properties: { project: { type: 'string' }, label: { type: 'string' }, status: { type: 'string' } } },
+  };
+  const deps = fixture({ tools: [issues] });
+  const misspelt = await handleMcp(modern('tools/call', { name: 'issues', arguments: { project: 'ResumeGuru', labels: 'admin-simplify' } }), deps);
+  expect(await misspelt!.json()).toMatchObject({
+    result: { isError: true, content: [{ type: 'text', text: 'issues does not take "labels". It takes: project, label, status.' }] },
+  });
+  // The old name answers the same way.
+  const old = await handleMcp(modern('tools/call', { name: 'atlas_issues', arguments: { label: 'x', folderz: 'y', sort: 'z' } }), deps);
+  expect((await old!.json()).result.content[0].text).toBe('issues does not take "folderz", "sort". It takes: project, label, status.');
+  expect(deps.call).not.toHaveBeenCalled();
+  // What it defines goes through, and `agent`, which prompts written for the device kit still send.
+  await handleMcp(modern('tools/call', { name: 'issues', arguments: { project: 'ResumeGuru', label: 'admin-simplify', agent: 'claude' } }), deps);
+  expect(deps.call).toHaveBeenCalledWith(expect.anything(), 'issues', { project: 'ResumeGuru', label: 'admin-simplify', agent: 'claude' });
+});
+
 test('malformed, oversized and unnegotiated media requests execute no tools', async () => {
   const deps = fixture();
   expect((await handleMcp(post([], {}), deps))!.status).toBe(400);

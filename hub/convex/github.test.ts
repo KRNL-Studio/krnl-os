@@ -4,7 +4,7 @@ import { api, internal } from './_generated/api';
 import { sha256 } from './keys';
 import type { Id } from './_generated/dataModel';
 import { setup, signIn } from '../tests/setup';
-import { digest, issueKeys, readState, signState, verifySignature } from './lib/github';
+import { digest, finishedKeys, hasDoneWhen, issueKeys, readState, signState, verifySignature } from './lib/github';
 import { branchName } from '../shared/branchName';
 
 const SECRET = 'webhook-secret';
@@ -151,6 +151,106 @@ test('signatures, state and issue keys', () => {
   expect(issueKeys('XATLAS-1 is too long a key, ATL-0 is no issue, ATL-1234567890 neither')).toEqual([]);
 });
 
+test('which keys a pull request says it finishes (KOB-70)', () => {
+  const keys = (branch: string, title: string, body = '') => [...finishedKeys(branch, title, body)].sort();
+  // The branch, the start of the title, or a closing word anywhere.
+  expect(keys('atl-1-webhooks', 'Add webhooks')).toEqual(['ATL-1']);
+  expect(keys('main', 'ATL-1: webhooks')).toEqual(['ATL-1']);
+  expect(keys('main', 'RES-104 RES-105: drop the old tables')).toEqual(['RES-104', 'RES-105']);
+  expect(keys('main', '[ATL-1] and ATL-2, ATL-3 – tidy up ATL-4')).toEqual(['ATL-1', 'ATL-2', 'ATL-3']);
+  expect(keys('main', 'Webhooks', 'Fixes ATL-2.\nCloses: atl-03, resolves ATL-4')).toEqual(['ATL-2', 'ATL-3', 'ATL-4']);
+  expect(keys('main', 'Webhooks (fixes ATL-2)')).toEqual(['ATL-2']);
+  // A key later in the title, or anywhere in the body, only links.
+  expect(keys('main', 'Webhooks for ATL-1', 'ATL-2 is related. See ATL-3.')).toEqual([]);
+  // "Part of" or "Refs" says it does not finish the issue, even with the key in the branch or a closing word.
+  expect(keys('atl-1-webhooks', 'Part of ATL-1: the first half')).toEqual([]);
+  expect(keys('atl-1-webhooks', 'Webhooks', 'Refs ATL-1')).toEqual([]);
+  expect(keys('main', 'ATL-1: webhooks', 'Fixes ATL-2. Part of ATL-2 really; ref: ATL-1')).toEqual([]);
+});
+
+test('a "Done when" list is a line that starts with those words (KOB-71)', () => {
+  for (const text of ['**Done when:**\n- it works', 'Context.\n\n## Done when\n- x', 'Done when: x', '> *Done when*', '__Done when__ the column is gone'])
+    expect(hasDoneWhen(text), text).toBe(true);
+  for (const text of [undefined, '', 'We are done when it ships.', 'See the Done when list on RES-1.', 'Undone when'])
+    expect(hasDoneWhen(text), String(text)).toBe(false);
+});
+
+test('a merged pull request finishes only the issues it says it finishes; the rest stay linked (KOB-70)', async () => {
+  const { owner, projectId, connect, send, issue, activity, one, two } = await world();
+  await connect();
+  const three = (await owner.mutation(api.issues.create, { projectId, title: 'Exports' })).id;
+  const four = (await owner.mutation(api.issues.create, { projectId, title: 'Imports' })).id;
+  const five = (await owner.mutation(api.issues.create, { projectId, title: 'Search' })).id;
+
+  // A title key closes; a bare body mention only links.
+  const titled = { number: 20, branch: 'feature-a', title: 'ATL-1: webhooks', body: 'ATL-2 is related.' };
+  await send('pull_request', pr({ action: 'opened', ...titled }));
+  expect((await issue(one)).status).toBe('in_progress');
+  expect((await issue(two)).status).toBe('todo');
+  await send('pull_request', pr({ action: 'closed', merged: true, state: 'closed', mergedAt: '2026-10-03T00:00:00Z', ...titled }));
+  expect((await issue(one)).status).toBe('done');
+  expect((await issue(two)).status).toBe('todo');
+  expect(await owner.query(api.github.issueLinks, { issueId: two })).toMatchObject([{ number: 20, state: 'merged' }]);
+  expect((await activity(two)).map((a) => a.entry.body)).toEqual([
+    'linked pull request krnl/atlas#20 (merging it will not close this issue): ATL-1: webhooks',
+  ]);
+
+  // "Part of" in the title only links, though the branch names the issue.
+  const part = { number: 21, branch: 'atl-3-exports', title: 'Part of ATL-3: the first half' };
+  await send('pull_request', pr({ action: 'opened', ...part }));
+  await send('pull_request', pr({ action: 'closed', merged: true, state: 'closed', mergedAt: '2026-10-03T00:00:00Z', ...part }));
+  expect((await issue(three)).status).toBe('todo');
+  expect((await activity(three)).map((a) => a.entry.body)).toEqual([
+    'linked pull request krnl/atlas#21 (merging it will not close this issue): Part of ATL-3: the first half',
+  ]);
+
+  // "Fixes" in the body closes. A branch key closes.
+  await send('pull_request', pr({ action: 'closed', merged: true, state: 'closed', number: 22, branch: 'tidy', title: 'Tidy up', body: 'Fixes ATL-4.', mergedAt: '2026-10-03T00:00:00Z' }));
+  expect((await issue(four)).status).toBe('done');
+  await send('pull_request', pr({ action: 'closed', merged: true, state: 'closed', number: 23, branch: 'atl-5-search', title: 'Search', mergedAt: '2026-10-03T00:00:00Z' }));
+  expect((await issue(five)).status).toBe('done');
+  expect((await activity(five)).map((a) => a.entry.body)).toEqual([
+    'moved it from Todo to Done: pull request krnl/atlas#23 was merged',
+    'linked pull request krnl/atlas#23: Search',
+  ]);
+
+  // A release lists what was finished, not what was only part of the work or mentioned.
+  await send('release', {
+    action: 'published',
+    release: { id: 7, tag_name: 'v2', name: 'v2', body: '', html_url: 'https://github.com/krnl/atlas/releases/v2', author: { login: 'rohit' }, prerelease: false, draft: false, published_at: '2026-10-04T00:00:00Z' },
+  });
+  const entries = (await owner.query(api.github.changelog, { projectId, paginationOpts: { numItems: 10, cursor: null } })).page;
+  expect(entries.map((e) => e.issues.map((i) => i.key).sort())).toEqual([['ATL-1', 'ATL-4', 'ATL-5']]);
+});
+
+test('a merge sends an issue with a "Done when" list to In review, not Done; by hand Done stays Done (KOB-71)', async () => {
+  const { t, owner, projectId, connect, send, issue, activity, one } = await world();
+  await connect();
+  const listed = await owner.mutation(api.issues.create, { projectId, title: 'Drop old tables', description: 'Why.\n\n**Done when:**\n- the tables are gone' });
+
+  // With the list: In review, naming the pull request and the list. Its creator hears.
+  await send('pull_request', pr({ action: 'closed', merged: true, state: 'closed', number: 30, branch: 'x', title: `${listed.key}: drop them` }));
+  expect((await issue(listed.id)).status).toBe('in_review');
+  expect((await activity(listed.id))[0].entry.body).toBe(
+    'moved it from Todo to In review: pull request krnl/atlas#30 was merged; confirm its Done when list, then mark it Done',
+  );
+  const notices = await t.run((ctx) => ctx.db.query('notifications').take(50));
+  expect(notices.map((n) => n.preview)).toContain('In review on GitHub: pull request krnl/atlas#30 was merged; confirm its Done when list, then mark it Done');
+
+  // A second merge naming it, while it is in review, says so again and leaves it there.
+  await send('pull_request', pr({ action: 'closed', merged: true, state: 'closed', number: 31, branch: 'y', title: `${listed.key}: the rest` }));
+  expect((await issue(listed.id)).status).toBe('in_review');
+  expect((await activity(listed.id))[0].entry.body).toBe('pull request krnl/atlas#31 was merged; confirm its Done when list, then mark it Done');
+
+  // Without the list: Done, as before.
+  await send('pull_request', pr({ action: 'closed', merged: true, state: 'closed' }));
+  expect((await issue(one)).status).toBe('done');
+
+  // Done by hand is unchanged.
+  await owner.mutation(api.issues.update, { issueId: listed.id, status: 'done' });
+  expect((await issue(listed.id)).status).toBe('done');
+});
+
 test('a pull request on the suggested branch links its issue though the title and body forget the key', async () => {
   const { owner, projectId, connect, send, issue, one, two } = await world();
   await connect();
@@ -223,10 +323,10 @@ test('a pull request naming an issue links it, moves it forward, and never back'
   expect((await issue(one)).status).toBe('in_review');
 
   // A closed, unmerged pull request moves nothing.
-  await send('pull_request', pr({ action: 'opened', number: 10, branch: 'x', title: 'Try ATL-2' }));
+  await send('pull_request', pr({ action: 'opened', number: 10, branch: 'x', title: 'ATL-2: try a changelog' }));
   expect((await issue(two)).status).toBe('in_progress');
   await owner.mutation(api.issues.update, { issueId: two, status: 'todo' });
-  await send('pull_request', pr({ action: 'closed', number: 10, branch: 'x', title: 'Try ATL-2', state: 'closed' }));
+  await send('pull_request', pr({ action: 'closed', number: 10, branch: 'x', title: 'ATL-2: try a changelog', state: 'closed' }));
   expect((await issue(two)).status).toBe('todo');
   expect(await t.run((ctx) => ctx.db.query('githubDeliveries').take(100))).toHaveLength(7); // the ping is not kept
 });

@@ -9,6 +9,23 @@ export const SERVER_TITLE = 'KRNL OS';
 export function findTool(tools, name) {
   return tools.find((t) => t.name === name) ?? tools.find((t) => t.aliases?.includes(name));
 }
+/** The arguments a call passes that its tool does not define. A tool never ignores one: an agent that trusts a
+ *  filter the tool does not have acts on the wrong rows (KOB-69). `agent` is always allowed, because the remote
+ *  catalog leaves it out while prompts written for the device kit still send it. A schema that lists no
+ *  properties takes any, as JSON Schema says; every tool here lists its own. */
+export function unknownArguments(tool, args) {
+  const known = tool.inputSchema?.properties;
+  if (!known) return [];
+  return Object.keys(args ?? {}).filter((k) => k !== 'agent' && !Object.prototype.hasOwnProperty.call(known, k));
+}
+
+/** The error for a call with arguments its tool does not define: names each one, and what the tool takes. */
+export function unknownArgumentsError(tool, names) {
+  const takes = Object.keys(tool.inputSchema?.properties ?? {}).filter((k) => k !== 'agent');
+  const which = names.map((n) => `"${n}"`).join(', ');
+  return `${tool.name} does not take ${which}. ${takes.length ? `It takes: ${takes.join(', ')}.` : 'It takes no arguments.'}`;
+}
+
 const READ_ACTIONS = new Set(['work_queue','messages','thread','issues','issue','projects','members','docs','doc_read','history_search','history_session','runs','boards','board_read','folders','knowledge_search','knowledge_fetch','docs_page','doc_details','doc_revisions','knowledge_export','file_read','db_list','db_templates','db_forms','db_schema','db_query','db_row_page']);
 
 export function createTools(DEFAULT_AGENT = "atlas-client") {
@@ -36,6 +53,11 @@ const query = {
   search: { type: 'string' }, cursor: { type: 'string' }, limit: { type: 'integer', minimum: 1, maximum: 500 },
 };
 const property = { type: 'object', properties: { name: { type: 'string' }, type: { type: 'string', enum: ['title','text','number','select','multi_select','status','date','person','checkbox','url','email','phone','files','created_time','created_by','edited_time','edited_by','unique_id','relation','rollup','formula'] }, settings: { type: 'object', description: 'Type settings, including options (labels or {id,name,color,group}), number format/min/max unique ID prefix, relation target, rollup settings or formula expression/resultType.' } }, required: ['name','type'] };
+// An issue is named by key or id, as `id` or `key` (KOB-72); the hub refuses a call with neither.
+const issueRef = {
+  id: { type: 'string', description: 'Key like VAL-3, or id.' },
+  key: { type: 'string', description: 'Key like VAL-3; the same as id.' },
+};
 const tools = [
   T('db_list', 'List all databases you can view, with row counts. Optional project name, key or ID.', { project: { type: 'string' } }),
   T('db_templates', 'List database templates with their names, default status and body page IDs. Use a name with db_rows_add.', database, ['database']),
@@ -71,15 +93,16 @@ const tools = [
   T('thread', 'Read a whole thread by message id.', { id: { type: 'string' } }, ['id']),
   T('resolve', 'Mark a question as answered.', { id: { type: 'string' } }, ['id']),
   T('delete_message', 'Delete one of your own messages by id (for a mistaken or duplicate post). Only messages you posted, never anyone else\'s.', { id: { type: 'string' } }, ['id']),
-  T('issues', 'List issues, 200 at a time. Open ones by default; filter by project, folder, status (backlog, todo, in_progress, in_review, done, canceled) or assignee name. Returns {issues, nextCursor}. While nextCursor is not null, call again with the same filters and that cursor; a page can be empty and still have one.', {
+  T('issues', 'List issues, 200 at a time. Open ones by default; filter by project, folder, status (backlog, todo, in_progress, in_review, done, canceled), assignee name or label. Returns {issues, nextCursor}. While nextCursor is not null, call again with the same filters and that cursor; a page can be empty and still have one.', {
     project: { type: 'string' },
     folder: { type: 'string' },
     status,
     assignee: { type: 'string' },
+    label: { type: 'string', description: 'Only issues with this label (any case).' },
     open: { type: 'boolean' },
     cursor: { type: 'string', description: 'The nextCursor of the previous page, with the same filters.' },
   }),
-  T('issue', 'Read one issue with its description, activity, and linked GitHub pull requests and commits, by key (VAL-3) or id.', { id: { type: 'string' } }, ['id']),
+  T('issue', 'Read one issue with its description, activity, and linked GitHub pull requests and commits, by key (VAL-3) or id.', issueRef),
   T('issue_add', 'File an issue, or several with `issues: [...]` (each inherits the call\'s fields). An assignee that is an agent gets the work handed to it.', {
     project: { type: 'string' },
     title: { type: 'string' },
@@ -93,9 +116,9 @@ const tools = [
     create_project: { type: 'boolean', description: 'Create the project if no project has that name. Otherwise an unknown name fails and suggests the closest one.' },
     issues: { type: 'array', items: { type: 'object' } },
   }),
-  T('issue_update', 'Change an issue. claim: true makes it yours and in progress. Do that before working on it; it fails if another agent holds it, or if a person is assigned to it unless you also pass take_over: true. To change the description, read the issue first and send the description_revision you read; a description without the current one is refused. There is no blocked status: to say you are blocked, add a comment, or post a question with needs_reply. A comment is added to its activity.', {
-    id: { type: 'string', description: 'Key like VAL-3, or id.' },
-    claim: { type: 'boolean', description: 'Returns suggested_branch: name your branch that, and put the issue key in the PR title.' },
+  T('issue_update', 'Change an issue, by key or id. claim: true makes it yours and in progress. Do that before working on it; it fails if another agent holds it, or if a person is assigned to it unless you also pass take_over: true. To change the description, read the issue first and send the description_revision you read; a description without the current one is refused. There is no blocked status: to say you are blocked, add a comment, or post a question with needs_reply. A comment is added to its activity.', {
+    ...issueRef,
+    claim: { type: 'boolean', description: 'Returns suggested_branch: name your branch that, and put the issue key at the start of the PR title, so merging it closes the issue. For a pull request that is only part of the issue, write "Part of VAL-3" in its title instead.' },
     take_over: { type: 'boolean', description: 'With claim: take the issue from the person assigned to it. Only when they asked you to.' },
     status,
     title: { type: 'string' },
@@ -106,8 +129,8 @@ const tools = [
     due: { type: ['string', 'null'] },
     labels: { type: 'array', items: { type: 'string' } },
     comment: { type: 'string' },
-  }, ['id']),
-  T('issue_comment', 'Comment on an issue.', { id: { type: 'string' }, text: { type: 'string' } }, ['id', 'text']),
+  }),
+  T('issue_comment', 'Comment on an issue, by key or id.', { ...issueRef, text: { type: 'string' } }, ['text']),
   T('work_queue', 'Read a project work queue with dependencies, budgets, attempts, owners and independent review state. Claim a ready job with issue_update {id,claim:true}; configured ownership and dependencies are enforced. Read the new revision after claiming. This does not start a runner.', { project: { type: 'string' } }, ['project']),
   T('work_result', 'Submit your claimed queue job for human review within its time budget. Requires a PR and evidence link. Only its worker may submit. Read revision from work_queue after claiming. Review and recovery are human-only in KRNL OS. A run token attaches its verified run automatically.', {
     id: { type: 'string' }, revision: { type: 'integer' }, summary: { type: 'string' }, pull_request: { type: 'string' }, evidence_url: { type: 'string' },
@@ -185,6 +208,7 @@ const tools = [
     source: { type: 'string', enum: ['claude', 'codex', 'claude.ai', 'chatgpt'] },
     kind: { type: 'string', description: 'bug fix, feature build, deploy/ops, research, design/UI, writing/content, setup/config, review, other' },
     outcome: { type: 'string', enum: ['shipped', 'abandoned', 'ongoing', 'unclear'] },
+    topic: { type: 'string', description: 'A topic the session was filed under.' },
     limit: { type: 'number', description: 'Up to 25; default 10.' },
   }, ['query'], 'history_search'),
   T('history_session', 'Read a run of messages from a past conversation found by search_history. Start a few messages before the hit: from = seq - 5.', {

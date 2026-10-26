@@ -12,13 +12,21 @@ is tracked in KRNL OS: on the issue it is for, in the project's changelog, and i
    branch, title, body or message is linked to that issue. The issue shows its pull requests (state,
    checks, author, branch) and recent commits. A key only links within projects connected to that
    repository, so `LAU-12` in someone else's repository links nothing.
-3. **Move issues along.** Per project, off or on: opening (or marking ready) a linked pull request
-   moves its issue to In progress, and merging it moves the issue to Done. Closing one without a
-   merge changes nothing. Each move is written on the issue's activity, saying it came from GitHub
-   and which pull request did it. A person's later change always wins: KRNL OS never moves an issue
-   back.
+3. **Move issues along.** Per project, off or on, and only for the issues a pull request says it
+   finishes: a key in its branch name, at the start of its title (`LAU-12: …`, `LAU-12 LAU-13 …`), or
+   after "Closes", "Fixes" or "Resolves" in its title or body. Opening (or marking ready) such a pull
+   request moves the issue to In progress, and merging it moves the issue to Done. "Part of LAU-12" or
+   "Refs LAU-12" anywhere, and any other mention, only link it: the activity says merging will not
+   close it, and its status stays. "Part of" wins over the branch, so work on a claimed issue's branch
+   can still land in parts. An issue whose description has a "Done when" list goes to In review on
+   merge instead of Done, since a merge does not prove the list is met; the activity names the pull
+   request and asks for the list to be confirmed, and the issue's creator hears. Closing a pull
+   request without a merge changes nothing. Each move is written on the issue's activity, saying it
+   came from GitHub and which pull request did it. A person's later change always wins: KRNL OS never
+   moves an issue back.
 4. **Changelog.** A published release becomes an entry in the project's changelog: its name, tag,
-   notes, and the KRNL OS issues finished by pull requests merged since the previous release.
+   notes, and the KRNL OS issues finished by pull requests merged since the previous release (not the
+   ones a pull request was only part of, or mentioned).
 5. **Import issues once.** A repository's open GitHub issues can be copied into the project, each
    keeping a link to the original. Nothing is synced afterwards (see below).
 6. **Agents.** `projects` and `issue` say which repositories a project has, with the

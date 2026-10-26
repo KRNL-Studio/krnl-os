@@ -80,6 +80,44 @@ export function issueKeys(...texts: (string | null | undefined)[]) {
   return [...out.values()];
 }
 
+const KEY = `(?<![A-Za-z0-9])[A-Za-z0-9]{1,${KEY_MAX}}-\\d{1,7}(?![0-9])`;
+// Keys at the start of a title, before any other word: "LAU-3: …", "LAU-3 LAU-4 …", "[LAU-3] …", "LAU-3 and LAU-4 …".
+const LEADING = new RegExp(`^[\\s[(]*(${KEY})[\\])]*(?:\\s*(?:,|&|\\+|/|\\band\\b))?`, 'i');
+const CLOSING = new RegExp(`\\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\\b:?\\s+(${KEY})`, 'gi');
+const PARTIAL = new RegExp(`\\b(?:part\\s+of|refs?)\\b:?\\s+(${KEY})`, 'gi');
+// "atl-07" names the same issue as "ATL-7", as in issueKeys.
+const normal = (key: string) => {
+  const [project, number] = key.split('-');
+  return `${project.toUpperCase()}-${Number(number)}`;
+};
+
+/**
+ * The keys a pull request says it finishes (KOB-70): in its branch name, at the start of its title, or
+ * after "closes", "fixes" or "resolves" in its title or body. "Part of LAU-3" or "Refs LAU-3" anywhere
+ * says it does not, even with the key in the branch. Any other mention only links the issue.
+ */
+export function finishedKeys(branch: string | undefined, title: string | undefined, body: string | undefined) {
+  const out = new Set(issueKeys(branch).map((k) => `${k.key}-${k.number}`));
+  let rest = title ?? '';
+  for (let m = LEADING.exec(rest); m; m = LEADING.exec(rest)) {
+    out.add(normal(m[1]));
+    rest = rest.slice(m[0].length);
+  }
+  const said = [title, body].map((text) => (text ?? '').slice(0, 20_000)).join('\n');
+  for (const m of said.matchAll(CLOSING)) out.add(normal(m[1]));
+  for (const m of said.matchAll(PARTIAL)) out.delete(normal(m[1]));
+  return out;
+}
+
+/**
+ * Whether an issue's description has a "Done when" list (a line starting "Done when", as text, bold or a
+ * heading). Merging a pull request does not prove such a list is met, so it sends the issue to In review
+ * (KOB-71).
+ */
+export function hasDoneWhen(description: string | undefined) {
+  return /^[ \t>]*(?:#{1,6}[ \t]+|[*_]{1,2})?done when(?![A-Za-z0-9])/im.test(description ?? '');
+}
+
 /** The App's own JWT (RS256, ten minutes at most), for asking GitHub for installation tokens. */
 export function appJwt(c: Pick<GitHubConfig, 'appId' | 'privateKey'>, now = Date.now()) {
   const enc = (o: object) => Buffer.from(JSON.stringify(o)).toString('base64url');
