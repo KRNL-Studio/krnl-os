@@ -19,6 +19,8 @@ export type McpTool = {
   name: string;
   /** Old names that still call this tool but are never listed (until 2027-01-31, approved by Rohit). */
   aliases?: readonly string[];
+  /** Arguments still accepted from older prompts but no longer listed. */
+  quiet?: readonly string[];
   description: string;
   inputSchema: Record<string, unknown>;
   action: string;
@@ -59,7 +61,7 @@ const READ_ACTIONS = new Set([
   'board_read',
   'db_list', 'db_templates', 'db_forms', 'db_schema', 'db_query', 'db_row_page',
 ]);
-const WRITE_ACTIONS = new Set(['doc_write', 'doc_metadata', 'doc_move', 'doc_restore', 'knowledge_import', 'db_create', 'db_property_add', 'db_rows_add', 'db_rows_update', 'db_row_page', 'db_import_sheet']);
+const WRITE_ACTIONS = new Set(['doc_write', 'doc_metadata', 'doc_move', 'doc_restore', 'knowledge_import', 'db_create', 'db_property_add', 'db_rows_add', 'db_rows_update', 'db_row_page', 'db_import_sheet', 'board_create', 'board_add', 'board_edit']);
 const object = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === 'object' && !Array.isArray(value);
 const implementation = (value: unknown): value is Record<string, unknown> =>
@@ -356,7 +358,7 @@ export async function handleMcp(req: Request, deps: McpDependencies): Promise<Re
   if (body.method === 'tools/list') {
     if (params.cursor !== undefined && params.cursor !== '') return err(-32602, 'Invalid tools cursor');
     return ok({
-      tools: tools.map(({ action, readOnly, aliases: _aliases, ...tool }) => ({
+      tools: tools.map(({ action, readOnly, aliases: _aliases, quiet: _quiet, ...tool }) => ({
         ...tool,
         annotations: {
           readOnlyHint: agent ? readOnly : READ_ACTIONS.has(action) && !WRITE_ACTIONS.has(action),

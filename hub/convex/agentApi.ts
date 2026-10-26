@@ -22,6 +22,8 @@ import { claimWork, listWork, submitWork } from './workQueue';
 import { createDoc } from './docs';
 import { historyOwner, searchHistory, searchLabels, sessionWindow } from './history';
 import { createBoard } from './boards';
+import { replayBoard, type BoardNode } from './lib/boardOps';
+import { applyEdit, arrowsFrom, BoardWriter, CardNames, cardFrom, cardsFrom, MAX_BOARD, newLookups, readBoard, rid, type PartLookups, type NewCard } from './lib/agentBoards';
 import { mintUploadUrl } from '../server/engine/runtime';
 import { createChannel } from './channels';
 import { channelWithin, createFolder, fileItem, visibleFolder, type ItemKind } from './folders';
@@ -502,112 +504,84 @@ async function messageOut(ctx: QueryCtx, m: Doc<'messages'>, look: Lookups = loo
 
 // ------------------------------------------------------------ boards
 
-const FILL = new Set(['white', 'paper', 'butter', 'sky', 'sage', 'blush', 'ink']);
-const rid = (p: string) => p + Math.random().toString(36).slice(2, 12);
-
-type CardSpec = {
-  key?: string;
-  title?: string;
-  headline?: string;
-  text?: string;
-  bullets?: string[];
-  checklist?: string[];
-  quote?: string;
-  code?: string;
-  fill?: string;
-  /** A board media name (from board_image) to show at the top of the card. */
-  image?: string;
-  /** Card width in pixels, 240 to 760 (default 380). */
-  width?: number;
-};
-
-/** Board media is named by its content hash, like images pasted in the canvas. */
-const MEDIA_NAME = /^[a-f0-9]{16,64}\.(png|jpe?g|gif|webp)$/;
 const IMAGE_EXT: Record<string, string> = { 'image/png': 'png', 'image/jpeg': 'jpg', 'image/gif': 'gif', 'image/webp': 'webp' };
 const MAX_IMAGE = 4 * 1024 * 1024;
 const UPLOAD_MAX_AGE = 60 * 60_000;
+/** Ops a board may carry past its snapshot before an agent must stop and have it saved. */
+const MAX_PENDING_OPS = 2000;
+/** Past this many unsaved ops, or this many characters of them, an agent's write ends by folding
+ *  them into the snapshot (see writeBoardOps). Both stay well under what liveBoard can replay. */
+const FOLD_PENDING_OPS = 300;
+const FOLD_PENDING_CHARS = 1_000_000;
 
-/** A card as the canvas engine stores it, with no position: the canvas lays
- *  out cards that arrive without one, the same way Tidy would. */
-function cardFrom(spec: CardSpec) {
-  const components: Record<string, unknown>[] = [];
-  const k = (kind: string, rest: Record<string, unknown>) => components.push({ id: rid('k'), kind, ...rest });
-  const str = (x: unknown, max = 5000) => (typeof x === 'string' ? x.slice(0, max) : undefined);
-  if (spec.image !== undefined) {
-    if (typeof spec.image !== 'string' || !MEDIA_NAME.test(spec.image)) fail('bad_request', 'image must be a board media name from board_image');
-    k('image', { media: spec.image });
-  }
-  if (str(spec.title)) k('title', { text: str(spec.title, 300) });
-  if (str(spec.headline)) k('headline', { text: str(spec.headline, 300) });
-  if (str(spec.text)) k('text', { text: str(spec.text) });
-  if (Array.isArray(spec.bullets)) k('bullets', { items: spec.bullets.slice(0, 50).map((x) => String(x).slice(0, 500)) });
-  if (Array.isArray(spec.checklist)) {
-    const items = spec.checklist.slice(0, 50).map((x) => String(x).slice(0, 500));
-    k('checklist', { items, done: items.map(() => false) });
-  }
-  if (str(spec.quote)) k('quote', { text: str(spec.quote) });
-  if (str(spec.code)) k('code', { text: str(spec.code, 20000) });
-  if (!components.length) fail('bad_request', 'A card needs at least one of image, title, headline, text, bullets, checklist, quote or code');
-  const fill = spec.fill && FILL.has(spec.fill) ? spec.fill : 'white';
-  const width = typeof spec.width === 'number' && Number.isFinite(spec.width) ? Math.round(Math.min(760, Math.max(240, spec.width))) : 380;
-  return {
-    id: rid('c'),
-    width: { mode: 'fixed', value: width },
-    height: { mode: 'hug' },
-    chrome: { background: true, border: true, fill },
-    components,
-    children: [],
-  };
+type LiveBoard = { board: BoardNode; pending: { ops: number; chars: number } };
+
+/** The board as it stands: its snapshot plus every op since, replayed exactly as the canvas replays
+ *  them (lib/boardOps.ts), and how much is waiting past the snapshot. */
+async function liveBoard(ctx: Ctx, b: Doc<'boards'>): Promise<LiveBoard> {
+  const later = await ctx.db.query('boardOps').withIndex('by_boardId', (q) => q.eq('boardId', b._id).gt('_creationTime', b.snapshotAt)).take(MAX_PENDING_OPS + 1);
+  if (later.length > MAX_PENDING_OPS) fail('bad_request', 'This board has too many unsaved changes; open it in KRNL OS to save it');
+  const operations = later.map((o) => o.op);
+  return { board: replayBoard(b.board, operations), pending: { ops: later.length, chars: operations.reduce((n, op) => n + op.length, 0) } };
 }
 
-/** Every card id on a board: the saved snapshot plus cards added by ops since. */
-async function cardIdsOn(ctx: Ctx, b: Doc<'boards'>) {
-  const ids = new Set<string>();
-  try {
-    for (const c of (JSON.parse(b.board) as { cards?: { id: string }[] }).cards ?? []) ids.add(c.id);
-  } catch { /* treat as empty */ }
-  const later = await ctx.db.query('boardOps').withIndex('by_boardId', (q) => q.eq('boardId', b._id).gt('_creationTime', b.snapshotAt)).take(2000);
-  for (const o of later) {
-    try {
-      const op = JSON.parse(o.op) as { type?: string; card?: { id?: string }; cardId?: string };
-      if (op.type === 'createCard' && op.card?.id) ids.add(op.card.id);
-      if (op.type === 'deleteCard' && op.cardId) ids.delete(op.cardId);
-    } catch { /* skip */ }
+/**
+ * Store what a writer did as the board's ops, in order, for every open canvas to apply. When the ops
+ * past the snapshot grow long, the board as it now stands becomes the snapshot, as an open canvas would
+ * save it, so a board only agents touch stays quick to read and search, and one large call never leaves
+ * more behind than the next read can replay. Ops are kept: an open canvas still follows them.
+ *
+ * The ops of one call share a group in their hid (`g…~…`, as the canvas's own batches do), so the
+ * History tab shows the call as one step under one label, and it undoes as one.
+ */
+async function writeBoardOps(ctx: Ctx, me: Doc<'members'>, b: Doc<'boards'>, w: BoardWriter, pending: LiveBoard['pending'], label?: string) {
+  w.checkSize();
+  if (!w.ops.length) return;
+  const labels = new Set(w.ops.map((o) => o.label));
+  const step = label ?? (labels.size === 1 ? w.ops[0].label : 'Edit board');
+  const group = rid('g');
+  let last: Id<'boardOps'> | null = null;
+  for (const o of w.ops) last = await ctx.db.insert('boardOps', { boardId: b._id, hid: `${group}~agent-${rid('')}`, by: me._id, label: step, op: o.op, inv: o.inv });
+  const patch: Partial<Doc<'boards'>> = { updatedAt: Date.now(), updatedBy: me._id };
+  const chars = pending.chars + w.ops.reduce((n, o) => n + o.op.length, 0);
+  if (pending.ops + w.ops.length >= FOLD_PENDING_OPS || chars >= FOLD_PENDING_CHARS) {
+    const snapshot = JSON.stringify(w.board);
+    const stored = last && (await ctx.db.get('boardOps', last));
+    if (stored && snapshot.length <= MAX_BOARD) Object.assign(patch, { board: snapshot, snapshotAt: stored._creationTime });
   }
-  return ids;
+  await ctx.db.patch('boards', b._id, patch);
 }
 
-/** Images named on cards must already be this board's media (uploaded with board_image). */
-async function assertBoardMedia(ctx: Ctx, boardId: Id<'boards'>, specs: CardSpec[]) {
-  for (const sp of specs) {
-    if (sp.image === undefined) continue;
-    const name = String(sp.image);
-    if (!MEDIA_NAME.test(name)) fail('bad_request', 'image must be a board media name from board_image');
-    const row = await ctx.db.query('boardMedia').withIndex('by_boardId_and_name', (q) => q.eq('boardId', boardId).eq('name', name)).unique();
-    if (!row) fail('bad_request', `No image "${name}" on this board. Upload it with the board_image tool first.`);
+/** Images and board links the agent's parts name: the images must be this board's media, and a
+ *  linked board one this agent can see. */
+async function fillLookups(ctx: Ctx, me: Doc<'members'>, b: Doc<'boards'> | null, projectId: Id<'projects'> | undefined, lookups: PartLookups) {
+  for (const m of lookups.media) {
+    if (!b) fail('bad_request', 'A new board has no images yet: create it, then add pictures with board_image');
+    const row = await ctx.db.query('boardMedia').withIndex('by_boardId_and_name', (q) => q.eq('boardId', b._id).eq('name', m.name)).unique();
+    if (!row) fail('bad_request', `${m.where}: no image "${m.name}" on this board. Upload it with the board_image tool first.`);
+  }
+  for (const l of lookups.boards) {
+    const target = await boardFor(ctx, me, { id: l.ref, project: projectId }, 'view');
+    // The canvas opens a linked board from its own project's library, so a link reaches only there.
+    if (target.projectId !== projectId) fail('bad_request', `${l.where}: "${target.name}" is in another project; a board can link only to boards in its own project`);
+    let key = '';
+    try { const id = (JSON.parse(target.board) as { id?: unknown }).id; key = typeof id === 'string' ? id : ''; } catch { /* a board mid-migration */ }
+    if (!key) fail('bad_request', `${l.where}: that board cannot be linked to yet; open it in KRNL OS once first`);
+    Object.assign(l.part, { boardId: key, boardName: target.name });
   }
 }
 
-/** Cards and arrows from an agent's description. Arrows name cards by `key`
- *  (or by position in the list, from 0). */
-function buildCards(a: Args) {
-  const specs = Array.isArray(a.cards) ? (a.cards as CardSpec[]).slice(0, 200) : [];
-  if (!specs.length) fail('bad_request', 'cards is required: [{ title, text, bullets, … }]');
-  const cards = specs.map(cardFrom);
-  const byKey = new Map<string, string>();
-  specs.forEach((sp, i) => {
-    byKey.set(String(i), cards[i].id);
-    if (sp.key) byKey.set(String(sp.key), cards[i].id);
-  });
-  const arrows = (Array.isArray(a.arrows) ? (a.arrows as { from: unknown; to: unknown }[]) : []).slice(0, 400).map((ar) => {
-    const from = byKey.get(String(ar.from));
-    const to = byKey.get(String(ar.to));
-    if (!from || !to) fail('bad_request', `An arrow points at a card that is not in this call: ${String(ar.from)} → ${String(ar.to)}`);
-    return { id: rid('a'), from: { cardId: from }, to: { cardId: to } };
-  });
-  return { cards, arrows };
+/** New cards and arrows into a writer: the cards in order, then each arrow, every end named through
+ *  one CardNames (keys, places in `cards`, or ids of cards on the board). */
+function addCardsAndArrows(w: BoardWriter, fresh: NewCard[], arrows: { from: unknown; to: unknown; where: string }[]) {
+  const names = new CardNames(w.board, fresh);
+  for (const { card } of fresh) w.addCard(card);
+  const made = arrows.map((x) => w.connect(names.resolve(x.from, `${x.where}.from`), names.resolve(x.to, `${x.where}.to`), x.where));
+  return { names, made };
 }
 
+/** The board a call names, by id or by name. A name must be one board: two boards of that name are
+ *  refused, so an agent never writes to the wrong one. */
 async function boardFor(ctx: Ctx, me: Doc<'members'>, a: Args, need: 'view' | 'edit') {
   const ref = str(a, 'id') ?? str(a, 'name', 120) ?? fail('bad_request', 'Give a board id or name');
   const id = ctx.db.normalizeId('boards', ref);
@@ -618,11 +592,17 @@ async function boardFor(ctx: Ctx, me: Doc<'members'>, a: Args, need: 'view' | 'e
   let b = id ? await ctx.db.get('boards', id) : null;
   if (!b) {
     const project = await projectFor(ctx, me, str(a, 'project'));
-    const rows = await ctx.db
-      .query('boards')
-      .withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', me.workspaceId).eq('projectId', project?._id))
-      .take(500);
-    b = (await filterAsync(rows, async (x) => x.name.toLowerCase() === ref.toLowerCase() && (await sees(x))))[0] ?? null;
+    const lower = ref.trim().toLowerCase();
+    const named = await takeVisible(
+      ctx.db.query('boards').withIndex('by_workspaceId_and_projectId_and_archived', (q) => q.eq('workspaceId', me.workspaceId).eq('projectId', project?._id).eq('archived', false)),
+      2,
+      async (x) => x.name.trim().toLowerCase() === lower && (await sees(x)),
+      5000,
+    );
+    if (named.rows.length > 1) fail('bad_request', `More than one board is called "${ref}" (${named.rows.map((x) => x._id).join(', ')}). Give the board's id; the boards tool lists them.`);
+    // Too many boards to read through: a second board of that name may be further on.
+    if (named.truncated) fail('bad_request', `There are too many boards here to find "${ref}" by name. Give the board's id; the boards tool lists them.`);
+    b = named.rows[0] ?? null;
   }
   if (!b || !(await sees(b))) fail('not_found', `No board "${ref}". The boards tool lists them.`);
   if (need === 'edit' && !(await ac.can(b, 'boards', 'edit'))) fail('forbidden', 'This agent cannot edit that board');
@@ -1468,42 +1448,60 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     return rows.map((b) => ({ id: b._id, name: b.name, theme: b.theme, ...(b.folderId ? { folder: folderPath(folders, b.folderId) } : {}), updated: new Date(b.updatedAt).toISOString() }));
   },
 
-  /** A new board from cards and arrows; the canvas lays it out when it opens. */
+  /** A new board from cards and arrows; the canvas lays out cards with no x and y when it opens. */
   async board_create(ctx, me, a) {
     const project = await projectFor(ctx, me, str(a, 'project'));
     const folder = await folderFor(access(ctx, me), project, str(a, 'folder', 200));
     await assertCanAt(ctx, me, { projectId: project?._id, folderId: folder?._id }, 'boards', 'edit', 'folder');
-    if (Array.isArray(a.cards) && (a.cards as CardSpec[]).some((sp) => sp?.image !== undefined)) {
-      fail('bad_request', 'A new board has no images yet: create it, then add pictures with board_image');
-    }
-    const { cards, arrows } = buildCards(a);
     const name = need(a, 'name', 120);
-    const theme = ['brutalist', 'paper', 'editorial', 'marker'].includes(str(a, 'theme', 20) ?? '') ? str(a, 'theme', 20)! : 'paper';
-    const board = JSON.stringify({ id: rid('b'), name, theme, links: [], arrows, cards, type: {} });
-    const id = await createBoard(ctx, me, { projectId: project?._id, folderId: folder?._id, name, board, theme });
-    return { id, name, project: project?.name, ...(folder ? { folder: folderPath(await access(ctx, me).folders(), folder._id) } : {}), cards: cards.length, arrows: arrows.length };
+    const lookups = newLookups();
+    const fresh = cardsFrom(a.cards, lookups, true);
+    const arrows = arrowsFrom(a.arrows, 'arrows', 400);
+    await fillLookups(ctx, me, null, project?._id, lookups);
+    // `theme` is still accepted from older prompts. Boards have no themes now; it is kept as a record only.
+    const theme = str(a, 'theme', 20) ?? 'paper';
+    const w = new BoardWriter({ id: rid('b'), name, theme, links: [], arrows: [], cards: [] });
+    const { names, made } = addCardsAndArrows(w, fresh, arrows);
+    w.checkSize();
+    const id = await createBoard(ctx, me, { projectId: project?._id, folderId: folder?._id, name, board: JSON.stringify(w.board), theme });
+    return {
+      id, name, project: project?.name,
+      ...(folder ? { folder: folderPath(await access(ctx, me).folders(), folder._id) } : {}),
+      cards: fresh.map(({ card }) => card.id), keys: names.keyMap(), arrows: made,
+    };
   },
 
-  /** Add cards (and arrows) to an existing board. Anyone with it open sees them arrive. */
+  /** Add cards and arrows to an existing board. Anyone with it open sees them arrive. */
   async board_add(ctx, me, a) {
     const b = await boardFor(ctx, me, a, 'edit');
-    if (Array.isArray(a.cards)) await assertBoardMedia(ctx, b._id, a.cards as CardSpec[]);
-    const { cards, arrows } = buildCards(a);
-    // Arrows may also join the new cards to cards already on the board (saved or added since), by card id.
-    const known = new Set([...(await cardIdsOn(ctx, b)), ...cards.map((c) => c.id)]);
-    const extra = (Array.isArray(a.link) ? (a.link as { from: string; to: string }[]) : []).slice(0, 200).map((l) => {
-      if (!known.has(l.from) || !known.has(l.to)) fail('bad_request', 'link names a card id that is not on the board');
-      return { id: rid('a'), from: { cardId: l.from }, to: { cardId: l.to } };
-    });
-    const hid = () => 'agent-' + rid('');
-    for (const card of cards) {
-      await ctx.db.insert('boardOps', { boardId: b._id, hid: hid(), by: me._id, label: 'Add card', op: JSON.stringify({ type: 'createCard', parentId: null, card }), inv: JSON.stringify({ type: 'deleteCard', cardId: card.id }) });
-    }
-    for (const arrow of [...arrows, ...extra]) {
-      await ctx.db.insert('boardOps', { boardId: b._id, hid: hid(), by: me._id, label: 'Add arrow', op: JSON.stringify({ type: 'createArrow', arrow }), inv: JSON.stringify({ type: 'deleteArrow', arrowId: arrow.id }) });
-    }
-    await ctx.db.patch('boards', b._id, { updatedAt: Date.now(), updatedBy: me._id });
-    return { id: b._id, added: cards.map((c) => c.id), arrows: arrows.length + extra.length };
+    const lookups = newLookups();
+    const fresh = cardsFrom(a.cards, lookups, false);
+    // `link` is the older name for arrows that join cards already on the board; both read the same way.
+    const arrows = [...arrowsFrom(a.arrows, 'arrows', 400), ...arrowsFrom(a.link, 'link', 400)];
+    if (arrows.length > 400) fail('bad_request', 'arrows and link: at most 400 arrows at once');
+    if (!fresh.length && !arrows.length) fail('bad_request', 'Give cards, arrows or both');
+    await fillLookups(ctx, me, b, b.projectId, lookups);
+    const live = await liveBoard(ctx, b);
+    const w = new BoardWriter(live.board);
+    const { names, made } = addCardsAndArrows(w, fresh, arrows);
+    const label = fresh.length ? `Add ${fresh.length === 1 ? 'a card' : `${fresh.length} cards`}` : made.length === 1 ? 'Add arrow' : 'Add arrows';
+    await writeBoardOps(ctx, me, b, w, live.pending, label);
+    return { id: b._id, added: fresh.map(({ card }) => card.id), keys: names.keyMap(), arrows: made };
+  },
+
+  /** Change what is on a board: words, ticks, colours, sizes, places, parts and arrows, and delete
+   *  cards. Every edit is checked before any is written, so a call changes all or nothing. */
+  async board_edit(ctx, me, a) {
+    const b = await boardFor(ctx, me, a, 'edit');
+    if (!Array.isArray(a.edits) || !a.edits.length) fail('bad_request', 'edits is required: a list like [{op: "text", card, text}]');
+    if (a.edits.length > 200) fail('bad_request', `edits: at most 200 at once (it has ${a.edits.length})`);
+    const live = await liveBoard(ctx, b);
+    const w = new BoardWriter(live.board);
+    const results = [];
+    // In order, each on the board as the edits before it left it.
+    for (const [i, e] of a.edits.entries()) results.push(await applyEdit(w, e, `edits[${i}]`, (lookups) => fillLookups(ctx, me, b, b.projectId, lookups)));
+    await writeBoardOps(ctx, me, b, w, live.pending);
+    return { id: b._id, changes: w.ops.length, edits: results };
   },
 
   /** A signed link to upload one image (4 MB at most) for a board this agent can edit. */
@@ -1516,6 +1514,14 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
    *  arrow from an existing card to it; `link` joins any cards on the board, as in board_add. */
   async board_image(ctx, me, a) {
     const b = await boardFor(ctx, me, a, 'edit');
+    // The caption is checked before the upload is claimed, so a bad field leaves nothing behind.
+    const caption: Args = {};
+    for (const f of ['title', 'headline', 'text', 'bullets', 'fill', 'width', 'x', 'y'] as const) if (a[f] !== undefined) caption[f] = a[f];
+    cardFrom({ ...caption, image: 'a'.repeat(40) + '.png' }, 'board_image', newLookups());
+    const wanted = [
+      ...(typeof a.after === 'string' && a.after ? [{ from: a.after, to: 'new', where: 'after' }] : []),
+      ...arrowsFrom(a.link, 'link', 50),
+    ];
     const storageId = need(a, 'storageId', 100) as Id<'_storage'>;
     const claims = await claimsOf(ctx, storageId);
     if (claims.count !== claims.boardMedia.length) fail('forbidden', 'That upload belongs to a document or an issue');
@@ -1551,56 +1557,20 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       if (claimed) fail('bad_request', 'That upload already belongs to another board');
       await ctx.db.insert('boardMedia', { boardId: b._id, name, storageId });
     }
-    const spec: CardSpec = { image: name };
-    for (const f of ['title', 'headline', 'text', 'quote', 'fill'] as const) if (typeof a[f] === 'string') spec[f] = a[f];
-    if (Array.isArray(a.bullets)) spec.bullets = (a.bullets as unknown[]).map(String);
-    if (typeof a.width === 'number') spec.width = a.width;
-    const card = cardFrom(spec);
-    const known = new Set([...(await cardIdsOn(ctx, b)), card.id]);
-    const wanted = [
-      ...(typeof a.after === 'string' && a.after ? [{ from: a.after, to: card.id }] : []),
-      ...(Array.isArray(a.link) ? (a.link as { from: string; to: string }[]).slice(0, 50) : []),
-    ];
-    const arrows = wanted.map((l) => {
-      const from = l.from === 'new' ? card.id : l.from;
-      const to = l.to === 'new' ? card.id : l.to;
-      if (!known.has(from) || !known.has(to)) fail('bad_request', 'An arrow names a card id that is not on the board (use "new" for this card)');
-      return { id: rid('a'), from: { cardId: from }, to: { cardId: to } };
-    });
-    const hid = () => 'agent-' + rid('');
-    await ctx.db.insert('boardOps', { boardId: b._id, hid: hid(), by: me._id, label: 'Add image', op: JSON.stringify({ type: 'createCard', parentId: null, card }), inv: JSON.stringify({ type: 'deleteCard', cardId: card.id }) });
-    for (const arrow of arrows) {
-      await ctx.db.insert('boardOps', { boardId: b._id, hid: hid(), by: me._id, label: 'Add arrow', op: JSON.stringify({ type: 'createArrow', arrow }), inv: JSON.stringify({ type: 'deleteArrow', arrowId: arrow.id }) });
-    }
-    await ctx.db.patch('boards', b._id, { updatedAt: Date.now(), updatedBy: me._id });
-    return { id: b._id, card: card.id, media: name, arrows: arrows.length };
+    const fresh = cardFrom({ ...caption, key: 'new', image: name }, 'board_image', newLookups());
+    const live = await liveBoard(ctx, b);
+    const w = new BoardWriter(live.board);
+    const { made } = addCardsAndArrows(w, [fresh], wanted);
+    await writeBoardOps(ctx, me, b, w, live.pending, 'Add image');
+    return { id: b._id, card: fresh.card.id, media: name, arrows: made.length };
   },
 
-  /** What is on a board, as text: cards with their words, and the arrows. Includes edits since the last save. */
+  /** A board as an agent needs it to read and to edit: each card's words, and its parts with their
+   *  ids, kinds and content, its colour, size and place; nested cards name their parent; every
+   *  arrow has its id. Includes edits since the last save. */
   async board_read(ctx, me, a) {
     const b = await boardFor(ctx, me, a, 'view');
-    type K = { kind: string; text?: string; title?: string; items?: string[]; done?: boolean[]; url?: string };
-    type C = { id: string; components?: K[]; children?: C[] };
-    type A = { from: { cardId: string }; to: { cardId: string } };
-    const later = await ctx.db.query('boardOps').withIndex('by_boardId', (q) => q.eq('boardId', b._id).gt('_creationTime', b.snapshotAt)).take(1001);
-    if (later.length > 1000) fail('bad_request', 'This board has too many unsaved changes to read; open it in KRNL OS to save it');
-    const { replayBoard } = await import('./lib/knowledge');
-    // Every change since the last save: edits, deletions and moves, not only additions.
-    const board = replayBoard(b.board, later.map((o) => o.op)) as { cards?: C[]; arrows?: A[] };
-    const words = (c: C) => (c.components ?? []).map((k) => {
-      if (k.kind === 'checklist') return (k.items ?? []).map((x, i) => `[${k.done?.[i] ? 'x' : ' '}] ${x}`).join('\n');
-      if (k.items) return k.items.map((x) => '• ' + x).join('\n');
-      return k.text ?? k.title ?? (k.url ? `Link: ${k.url}` : '');
-    }).filter(Boolean).join('\n');
-    const all: C[] = [];
-    const walk = (list: C[] = []) => { for (const c of list) { all.push(c); walk(c.children); } };
-    walk(board.cards);
-    return {
-      id: b._id,
-      name: b.name,
-      cards: all.map((c) => ({ id: c.id, text: words(c) })),
-      arrows: (board.arrows ?? []).map((x) => `${x.from.cardId} → ${x.to.cardId}`),
-    };
+    return { id: b._id, name: b.name, ...readBoard((await liveBoard(ctx, b)).board) };
   },
 
   // ---------------------------------------------------------- the runner
@@ -1862,7 +1832,7 @@ export function databasePageWrite(action: string, args: unknown) {
   return action === 'db_row_page' && !!args && typeof args === 'object' && ('markdown' in args || 'blocks' in args);
 }
 const REMOTE_READ_ACTIONS = new Set(['knowledge_search', 'knowledge_fetch', 'docs_page', 'docs', 'doc_details', 'doc_revisions', 'file_read', 'projects', 'folders', 'issues', 'issue', 'boards', 'board_read', 'db_list', 'db_templates', 'db_forms', 'db_schema', 'db_query', 'db_row_page']);
-const REMOTE_WRITE_ACTIONS = new Set(['doc_metadata', 'doc_move', 'db_create', 'db_property_add', 'db_rows_add', 'db_rows_update', 'db_row_page', 'db_import_sheet']);
+const REMOTE_WRITE_ACTIONS = new Set(['doc_metadata', 'doc_move', 'db_create', 'db_property_add', 'db_rows_add', 'db_rows_update', 'db_row_page', 'db_import_sheet', 'board_create', 'board_add', 'board_edit']);
 export async function remoteMember(ctx: QueryCtx | MutationCtx, tokenHash: string, action: string, args: Args, edit: boolean) {
   const { principalFor } = await import('./mcpOAuth');
   const principal = await principalFor(ctx, tokenHash);

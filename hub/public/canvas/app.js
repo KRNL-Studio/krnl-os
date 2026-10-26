@@ -436,7 +436,9 @@ const Atlas = {
     pendingReflow = true;
     this.emit();
     const who = [...new Set(done.fresh.map((e) => e.by).filter(Boolean))];
-    if (entries.initial !== true) flash(`${done.fresh.length} change${done.fresh.length === 1 ? '' : 's'} from ${who.join(', ') || 'someone'}`);
+    // Counted as the History tab counts them: the parts of one batch, or of one agent's call, are one change.
+    const steps = done.fresh.filter((e, i) => !groupOf(e.hid) || groupOf(e.hid) !== groupOf(done.fresh[i - 1]?.hid)).length;
+    if (entries.initial !== true) flash(`${steps} change${steps === 1 ? '' : 's'} from ${who.join(', ') || 'someone'}`);
     // Cards made in two canvases at once land in the same place; one of them steps aside.
     this.makeRoom(done.fresh.filter((e) => e.op.type === 'createCard' && !e.op.parentId && e.op.card?.id).map((e) => e.op.card.id));
   },

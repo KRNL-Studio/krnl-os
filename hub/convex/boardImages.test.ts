@@ -40,7 +40,7 @@ test('an agent puts a screenshot on a board as a captioned card, joined by an ar
 
   const after = await read('board_read', { id: board.id });
   expect(after.cards.map((c: { text: string }) => c.text)).toContain('Free review result\nScore and fixes');
-  expect(after.arrows).toContain(`${start} → ${placed.card}`);
+  expect(after.arrows).toContainEqual(expect.objectContaining({ from: start, to: placed.card }));
 
   // The same picture again reuses the stored media; a later card can link to the image card.
   const again = await agent('board_image', { id: board.id, storageId: await upload('fake-png-bytes', 'image/png', board.id), title: 'Same screen', after: placed.card });
@@ -58,9 +58,9 @@ test('board images refuse non-images, unknown media, unknown cards and new board
   await expect(agent('board_image', { id: board.id, storageId: await upload('%PDF-1.7', 'application/pdf', board.id) }))
     .rejects.toThrow(/not a PNG, JPEG, GIF or WebP/);
   await expect(agent('board_image', { id: board.id, storageId: await upload('img', 'image/jpeg', board.id), after: 'c-missing' }))
-    .rejects.toThrow(/not on the board/);
+    .rejects.toThrow(/after\.from: no card .{1,2}c-missing/);
   await expect(agent('board_add', { id: board.id, cards: [{ image: 'a'.repeat(40) + '.png' }] }))
-    .rejects.toThrow(/No image/);
+    .rejects.toThrow(/cards\[0\]\.image: no image/);
   await expect(agent('board_add', { id: board.id, cards: [{ image: '../etc/passwd' }] }))
     .rejects.toThrow(/board media name/);
   await expect(agent('board_create', { name: 'Bad', cards: [{ image: 'a'.repeat(40) + '.png' }] }))
@@ -98,7 +98,7 @@ test('an agent reads a board with every unsaved edit, deletion and checklist tic
   });
   const seen = await read('board_read', { id: board.id });
   expect(seen.cards.map((c: { text: string }) => c.text)).toEqual(['Plan\nNew words', '[x] Ship\n[ ] Tell people']);
-  expect(seen.arrows).toEqual([`${plan.id} → ${list.id}`]);
+  expect(seen.arrows).toEqual([expect.objectContaining({ from: plan.id, to: list.id })]);
 });
 
 test('a duplicate picture never deletes the copy another board is using (SEC-1 / BOARD-5)', async () => {

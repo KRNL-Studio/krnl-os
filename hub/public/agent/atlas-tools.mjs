@@ -16,7 +16,8 @@ export function findTool(tools, name) {
 export function unknownArguments(tool, args) {
   const known = tool.inputSchema?.properties;
   if (!known) return [];
-  return Object.keys(args ?? {}).filter((k) => k !== 'agent' && !Object.prototype.hasOwnProperty.call(known, k));
+  // `quiet` arguments are still accepted from older prompts but no longer listed (board_create's theme).
+  return Object.keys(args ?? {}).filter((k) => k !== 'agent' && !Object.prototype.hasOwnProperty.call(known, k) && !tool.quiet?.includes(k));
 }
 
 /** The error for a call with arguments its tool does not define: names each one, and what the tool takes. */
@@ -57,6 +58,78 @@ const property = { type: 'object', properties: { name: { type: 'string' }, type:
 const issueRef = {
   id: { type: 'string', description: 'Key like VAL-3, or id.' },
   key: { type: 'string', description: 'Key like VAL-3; the same as id.' },
+};
+// What a board is made of, for board_create, board_add and board_edit (convex/lib/agentBoards.ts checks
+// the same fields, and names any it refuses). Colours are stored as these names; the canvas shows them as
+// White, Yellow, Green, Blue, Pink and Grey, and those words are accepted too.
+const boardFill = { type: 'string', enum: ['white', 'butter', 'sage', 'sky', 'blush', 'paper'], description: 'white, butter (yellow), sage (green), sky (blue), blush (pink) or paper (grey). Default white.' };
+const textSize = { type: 'string', enum: ['s', 'm', 'l'], description: 'Text size: s, m (the default) or l.' };
+const checkItem = { anyOf: [{ type: 'string' }, { type: 'object', properties: { text: { type: 'string' }, done: { type: 'boolean' } }, required: ['text'], additionalProperties: false }] };
+const cardRef = { type: ['string', 'integer'], description: 'A key from cards, a place in cards (from 0), or a card id from board_read.' };
+const boardArrow = { type: 'object', properties: { from: cardRef, to: cardRef }, required: ['from', 'to'], additionalProperties: false };
+const width = { anyOf: [{ type: 'number', minimum: 180, maximum: 1200 }, { const: 'hug' }], description: 'Pixels, 180 to 1200 (default 380), or "hug" to fit the content.' };
+const partFields = {
+  kind: { type: 'string', enum: ['title', 'headline', 'text', 'quote', 'code', 'bullets', 'checklist', 'link', 'image', 'divider', 'toggle', 'board'] },
+  text: { type: 'string', description: 'title, headline, text, quote, code, toggle.' },
+  items: { type: 'array', maxItems: 50, items: checkItem, description: 'bullets (text) or checklist (text, or {text, done}).' },
+  url: { type: 'string', description: 'link: an http or https address.' },
+  title: { type: 'string', description: 'link: what it shows (default the site).' },
+  description: { type: 'string', description: 'link.' },
+  image: { type: 'string', description: 'image: a media name from board_image or board_read.' },
+  board: { type: 'string', description: 'board: the id or name of a board to link to.' },
+  open: { type: 'boolean', description: 'toggle: open or closed (default open).' },
+  parts: { type: 'array', maxItems: 40, items: { type: 'object' }, description: 'toggle: the parts inside it.' },
+  textSize,
+};
+const boardPart = { type: 'object', properties: partFields, required: ['kind'], additionalProperties: false };
+const boardCard = {
+  type: 'object',
+  properties: {
+    key: { type: 'string', description: 'Your name for the card, for arrows in the same call. Not only digits.' },
+    title: { type: 'string', description: 'At most 300 characters.' },
+    headline: { type: 'string', description: 'At most 300 characters.' },
+    text: { type: 'string', description: 'At most 5000 characters.' },
+    bullets: { type: 'array', maxItems: 50, items: { type: 'string' } },
+    checklist: { type: 'array', maxItems: 50, items: checkItem },
+    quote: { type: 'string' },
+    code: { type: 'string' },
+    link: { anyOf: [{ type: 'string' }, { type: 'object', properties: { url: { type: 'string' }, title: { type: 'string' }, description: { type: 'string' } }, required: ['url'], additionalProperties: false }] },
+    image: { type: 'string', description: 'A media name from board_image, to show at the top of the card.' },
+    parts: { type: 'array', maxItems: 40, items: boardPart, description: 'More parts, in order, after the fields above.' },
+    fill: boardFill,
+    border: { type: 'boolean', description: 'Default true.' },
+    bare: { type: 'boolean', description: 'No background or border: a heading standing on the board.' },
+    textSize,
+    width,
+    x: { type: 'number', description: 'Where the card goes. Give x and y together, or neither and the canvas places it.' },
+    y: { type: 'number' },
+  },
+  additionalProperties: false,
+};
+const boardEdit = {
+  type: 'object',
+  properties: {
+    op: { type: 'string', enum: ['text', 'items', 'tick', 'style', 'resize', 'move', 'delete', 'add_part', 'remove_part', 'move_part', 'connect', 'disconnect'] },
+    card: { type: 'string', description: 'A card id from board_read.' },
+    part: { type: 'string', description: 'A part id from board_read.' },
+    item: { type: ['integer', 'string'], description: 'tick: the item\'s place from 0, or its text.' },
+    done: { type: 'boolean', description: 'tick: false unticks. Default true.' },
+    fill: boardFill,
+    border: { type: 'boolean' },
+    bare: { type: 'boolean' },
+    width,
+    height: { anyOf: [{ type: 'number', minimum: 60, maximum: 4000 }, { const: 'hug' }] },
+    x: { type: 'number' },
+    y: { type: 'number' },
+    index: { type: 'integer', minimum: 0, description: 'add_part, move_part: the place among the card\'s (or the toggle\'s) parts, from 0. add_part defaults to the end.' },
+    inside: { type: 'string', description: 'add_part, move_part: a toggle\'s part id.' },
+    from: { type: 'string', description: 'connect, disconnect: a card id.' },
+    to: { type: 'string', description: 'connect, disconnect: a card id.' },
+    arrow: { type: 'string', description: 'disconnect: an arrow id from board_read.' },
+    ...partFields,
+  },
+  required: ['op'],
+  additionalProperties: false,
 };
 const tools = [
   T('db_list', 'List all databases you can view, with row counts. Optional project name, key or ID.', { project: { type: 'string' } }),
@@ -173,34 +246,50 @@ const tools = [
     mode: { type: 'string', enum: ['replace', 'append'] },
   }, []),
   T('boards', 'List boards (infinite canvases) in a project, optionally in one folder.', { project: { type: 'string' }, folder: { type: 'string' } }),
-  T('board_read', 'Read a board as text: each card\'s words and id, and the arrows.', { id: { type: 'string', description: 'Board id or name.' }, project: { type: 'string' } }, ['id']),
-  T('board_create', 'Make a board from cards and arrows. Give no positions: the canvas lays it out like Tidy does. Cards: {key?, title?, headline?, text?, bullets?, checklist?, quote?, code?, fill? (white|paper|butter|sky|sage|blush|ink)}. Arrows: {from, to} by card key or position in the list. A good board is a chain of short cards that walks through an idea; arrows are the order Present follows.', {
+  T('board_read', 'Read a board to understand it or edit it. Each card has its words as `text`, and its `parts` (id, kind and content: text, items and ticks, links, images, board links, toggles with their own parts), its fill, border, width, height, x and y, and `parent` when it sits inside another card. Each arrow has its id, from and to. Includes changes not yet saved.', { id: { type: 'string', description: 'Board id or name.' }, project: { type: 'string' } }, ['id']),
+  { ...T('board_create', 'Make a board for people to read and edit, from cards and arrows. A good plan board is a chain of short cards that walks through the idea; arrows are the order Present follows. A card shows its fields in this order: image, title, headline, text, bullets, checklist, quote, code, link, then `parts`. Leave out x and y and the canvas lays the cards out along their arrows when the board opens, the way Tidy does. Arrows name cards by key, or by place in cards (from 0). Returns the new card ids, and `keys`: each key with the id it became.', {
     name: { type: 'string' },
     project: { type: 'string' },
     folder: { type: 'string', description: 'Folder path in the project, e.g. "Marketing / Campaigns".' },
-    theme: { type: 'string', enum: ['paper', 'brutalist', 'editorial', 'marker'] },
-    cards: { type: 'array', items: { type: 'object' } },
-    arrows: { type: 'array', items: { type: 'object' } },
-  }, ['name', 'cards']),
-  T('board_add', 'Add cards and arrows to an existing board. People with it open see them arrive. `link` joins cards already on the board (by card id from board_read) to each other or to the new ones.', {
+    cards: { type: 'array', maxItems: 200, items: boardCard },
+    arrows: { type: 'array', maxItems: 400, items: boardArrow },
+  }, ['name', 'cards']), quiet: ['theme'] },
+  T('board_add', 'Add cards, arrows or both to a board. People with it open see them arrive. An arrow end is a key of a card in this call, its place in cards (from 0), or the id of a card already on the board (from board_read or an earlier call), so new cards can join existing ones in one call. Leave out x and y and the canvas places new cards; give them to keep the rest of the board where it is. Returns the new card ids, `keys` (each key with its id) and the arrows.', {
     id: { type: 'string', description: 'Board id or name.' },
     project: { type: 'string' },
-    cards: { type: 'array', items: { type: 'object' } },
-    arrows: { type: 'array', items: { type: 'object' } },
-    link: { type: 'array', items: { type: 'object' } },
-  }, ['id', 'cards']),
-  T('board_image', 'Put a picture (a screenshot, a diagram) on a board as a new card with an optional caption. Give a local file path (PNG, JPEG, GIF or WebP, 4 MB at most). `after` draws an arrow from an existing card id (from board_read or an earlier call) to the new card; `link` joins any cards, and "new" means this card. Returns the new card id.', {
+    cards: { type: 'array', maxItems: 200, items: boardCard },
+    arrows: { type: 'array', maxItems: 400, items: boardArrow },
+    link: { type: 'array', maxItems: 400, items: boardArrow, description: 'The same as arrows; kept for older prompts.' },
+  }, ['id']),
+  T('board_edit', 'Change what is on a board. `edits` is a list of {op, …}, applied in order, all or none:\n' +
+    'text {card, part?, text}: replace a title, headline, text, quote, code or toggle.\n' +
+    'items {card, part?, items}: replace a bullet list or checklist (a checklist item may be {text, done}).\n' +
+    'tick {card, part?, item, done?}: tick (or with done false, untick) a checklist item, by place from 0 or by its text.\n' +
+    'style {card, fill?, border?, bare?, textSize?, part?}: colour, border, a bare heading, text size (part limits textSize to one part).\n' +
+    'resize {card, width?, height?}: pixels, or "hug" to fit the content.\n' +
+    'move {card, x, y}. delete {card}: removes the card and its arrows.\n' +
+    'add_part {card, kind, …its fields, index?, inside?}: add a part, as in a card\'s parts; inside puts it in a toggle.\n' +
+    'remove_part {card, part}. move_part {card, part, index, inside?}.\n' +
+    'connect {from, to}: an arrow between two cards. disconnect {arrow} or {from, to}.\n' +
+    'part may be left out when the card has only one part it could mean. Ids come from board_read. People with the board open see each change and can undo it.', {
+    id: { type: 'string', description: 'Board id or name.' },
+    project: { type: 'string' },
+    edits: { type: 'array', minItems: 1, maxItems: 200, items: boardEdit },
+  }, ['id', 'edits']),
+  T('board_image', 'Put a picture (a screenshot, a diagram) on a board as a new card with an optional caption. Give a local file path (PNG, JPEG, GIF or WebP, 4 MB at most). `after` draws an arrow from an existing card id (from board_read or an earlier call) to the new card; `link` joins any cards, and "new" means this card. Returns the new card id and the image\'s media name, which board_add and board_edit can reuse.', {
     id: { type: 'string', description: 'Board id or name.' },
     project: { type: 'string' },
     path: { type: 'string', description: 'Local path to the image file.' },
     title: { type: 'string' },
     headline: { type: 'string' },
     text: { type: 'string' },
-    bullets: { type: 'array', items: { type: 'string' } },
-    fill: { type: 'string', enum: ['white', 'paper', 'butter', 'sky', 'sage', 'blush', 'ink'] },
-    width: { type: 'number', description: 'Card width in pixels, 240 to 760 (default 380).' },
+    bullets: { type: 'array', maxItems: 50, items: { type: 'string' } },
+    fill: boardFill,
+    width: { type: 'number', minimum: 180, maximum: 1200, description: 'Card width in pixels (default 380).' },
+    x: { type: 'number' },
+    y: { type: 'number' },
     after: { type: 'string', description: 'Card id to draw an arrow from, to the new card.' },
-    link: { type: 'array', items: { type: 'object' } },
+    link: { type: 'array', maxItems: 50, items: boardArrow },
   }, ['id', 'path']),
   T('search_history', 'Search the owner\'s own past Claude Code and Codex conversations (private to them; not the workspace). Returns matching passages, session summaries, and decisions or open work, each with a session id and seq; open one with history_session.', {
     query: { type: 'string', description: 'Words to find.' },

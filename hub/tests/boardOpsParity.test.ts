@@ -1,0 +1,346 @@
+import { readFileSync } from 'node:fs';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { runInNewContext } from 'node:vm';
+import { describe, expect, test } from 'vitest';
+import { applyBoardOp, BOARD_OP_TYPES, replayBoard, type BoardNode } from '../convex/lib/boardOps';
+
+/*
+ * The server replays a board's ops for search, board_read and agents' edits (convex/lib/boardOps.ts).
+ * It must build the board the canvas builds, or an agent reads and edits a board nobody sees. This
+ * runs the canvas's own OPS table, read out of public/canvas/app.js unchanged, next to the server's,
+ * on the same boards and the same ops, and compares the boards and the inverses they return.
+ */
+const here = dirname(fileURLToPath(import.meta.url));
+const app = readFileSync(resolve(here, '../public/canvas/app.js'), 'utf8');
+
+/** The source from `start` to the end of the block it opens, skipping strings and comments. */
+function block(start: string): string {
+  const at = app.indexOf(start);
+  if (at < 0) throw new Error(`app.js no longer has ${start}`);
+  let i = app.indexOf('{', at);
+  let depth = 0;
+  for (; i < app.length; i++) {
+    const c = app[i];
+    if (c === '/' && app[i + 1] === '/') i = app.indexOf('\n', i);
+    else if (c === '/' && app[i + 1] === '*') i = app.indexOf('*/', i) + 1;
+    else if (c === "'" || c === '"' || c === '`') {
+      for (i++; app[i] !== c; i++) if (app[i] === '\\') i++;
+    } else if (c === '{') depth++;
+    else if (c === '}' && --depth === 0) return app.slice(at, i + 1);
+  }
+  throw new Error(`unbalanced ${start}`);
+}
+
+type Op = Record<string, unknown> & { type: string };
+const canvas: {
+  OPS: Record<string, (A: unknown, op: Op) => Op>;
+  Atlas: { board: BoardNode; sel: object; picked: Set<string> };
+} = {} as never;
+runInNewContext(
+  [
+    block('function findCmp('),
+    block('function allCmps('),
+    block('function unsetting('),
+    `const Atlas = { board: null, sel: { cardId: null, cmpId: null, arrowId: null }, picked: new Set(),
+      ${block('  find(id, list = this.board.cards, parent = null) {').trim()},
+      ${block('  card(id) {').trim()},
+      ${block('  component(cardId, cmpId) {').trim()} };`,
+    block('const OPS = {') + ';',
+    'globalThis.OPS = OPS; globalThis.Atlas = Atlas;',
+  ].join('\n'),
+  canvas,
+  { filename: 'app.js (OPS)' },
+);
+
+const copy = <T>(x: T): T => JSON.parse(JSON.stringify(x));
+
+/** Apply one op on each side. Where the canvas throws, its op is skipped (rebase.js), so the server
+ *  must skip it too and leave the board as it was. */
+function both(canvasBoard: BoardNode, serverBoard: BoardNode, op: Op) {
+  canvas.Atlas.board = canvasBoard;
+  canvas.Atlas.sel = { cardId: null, cmpId: null, arrowId: null };
+  canvas.Atlas.picked = new Set();
+  let want: string | null = null;
+  const before = JSON.stringify(canvasBoard);
+  try {
+    want = JSON.stringify(canvas.OPS[op.type](canvas.Atlas, copy(op)));
+  } catch {
+    expect(JSON.stringify(canvasBoard), `canvas changed the board, then threw on ${JSON.stringify(op)}`).toBe(before);
+  }
+  const got = applyBoardOp(serverBoard, copy(op));
+  expect(got === null ? null : JSON.stringify(got), JSON.stringify(op)).toBe(want);
+  expect(JSON.stringify(serverBoard), JSON.stringify(op)).toBe(JSON.stringify(canvasBoard));
+  return got;
+}
+
+// A small seeded generator, so a failure names a seed that repeats.
+function random(seed: number) {
+  let s = seed >>> 0;
+  const next = () => (s = (s * 1664525 + 1013904223) >>> 0) / 2 ** 32;
+  const pick = <T>(xs: readonly T[]): T => xs[Math.floor(next() * xs.length)];
+  return { next, pick, int: (n: number) => Math.floor(next() * n) };
+}
+
+function makeBoard(r: ReturnType<typeof random>) {
+  let n = 0;
+  const part = (depth: number): BoardNode => {
+    const kind = r.pick(depth < 2 ? ['text', 'title', 'bullets', 'checklist', 'toggle'] : ['text', 'title']);
+    const k: BoardNode = { id: `k${n++}`, kind };
+    if (kind === 'bullets' || kind === 'checklist') k.items = ['one', 'two'];
+    if (kind === 'checklist') k.done = [false, true];
+    if (kind === 'toggle') k.children = Array.from({ length: r.int(3) }, () => part(depth + 1));
+    else k.text = `words ${n}`;
+    return k;
+  };
+  const card = (depth: number): BoardNode => {
+    const c: BoardNode = {
+      id: `c${n++}`,
+      width: { mode: 'fixed', value: 380 },
+      height: { mode: 'hug' },
+      components: Array.from({ length: 1 + r.int(3) }, () => part(0)),
+      children: depth < 1 && r.next() < 0.3 ? [card(depth + 1)] : [],
+    };
+    if (r.next() < 0.85) c.chrome = { background: true, border: true, fill: 'white' };
+    if (r.next() < 0.7) Object.assign(c, { x: r.int(900), y: r.int(900) });
+    return c;
+  };
+  const cards = Array.from({ length: 2 + r.int(4) }, () => card(0));
+  const ids = cards.flatMap((c) => [c.id as string, ...(c.children as BoardNode[]).map((k) => k.id as string)]);
+  const arrows = Array.from({ length: r.int(4) }, (_, i) => ({
+    id: `a${i}`,
+    from: { cardId: r.pick(ids) },
+    to: { cardId: r.pick(ids) },
+  }));
+  return { id: 'b1', name: 'Board', links: [], cards, ...(r.next() < 0.8 ? { arrows } : {}) };
+}
+
+function cardIds(board: BoardNode): string[] {
+  const out: string[] = [];
+  const walk = (cards: unknown) => {
+    for (const c of (cards as BoardNode[]) ?? []) {
+      out.push(c.id as string);
+      walk(c.children);
+    }
+  };
+  walk(board.cards);
+  return out;
+}
+function partIds(board: BoardNode): string[] {
+  const out: string[] = [];
+  const walk = (parts: unknown) => {
+    for (const k of (parts as BoardNode[]) ?? []) {
+      out.push(k.id as string);
+      walk(k.children);
+    }
+  };
+  const cards = (c: unknown) => {
+    for (const x of (c as BoardNode[]) ?? []) {
+      walk(x.components);
+      cards(x.children);
+    }
+  };
+  cards(board.cards);
+  return out;
+}
+
+const INDEXES = [undefined, null, -2, -1, 0, 1, 2, 3, 99, '1', 1.5];
+
+function makeOp(r: ReturnType<typeof random>, board: BoardNode, n: number): Op {
+  const card = () => r.pick([...cardIds(board), 'c-gone', null]);
+  const part = () => r.pick([...partIds(board), 'k-gone']);
+  const index = () => r.pick(INDEXES);
+  const fresh = (id: string) => ({ id, kind: 'text', text: `new ${id}` });
+  const arrows = ((board.arrows as BoardNode[]) ?? []).map((a) => a.id);
+  const ops: (() => Op)[] = [
+    () => ({
+      type: 'setChrome',
+      cardId: card(),
+      patch: r.pick([{ fill: 'butter' }, { border: false }, { background: false, border: false }, {}]),
+      ...r.pick([{}, {}, { unset: ['border'] }]),
+    }),
+    () => ({ type: 'moveCard', cardId: card(), x: r.int(500), y: r.int(500) }),
+    () => ({
+      type: 'moveCards',
+      moves: [
+        { cardId: card(), x: 5, y: 6 },
+        { cardId: card(), x: 7, y: 8 },
+      ],
+    }),
+    () => ({
+      type: 'resizeCard',
+      cardId: card(),
+      ...r.pick([
+        { width: { mode: 'fixed', value: 500 } },
+        { height: { mode: 'fixed', value: 200 } },
+        { width: { mode: 'hug' }, height: { mode: 'hug' } },
+        {},
+      ]),
+    }),
+    () => ({
+      type: 'addComponent',
+      cardId: card(),
+      parentCmpId: r.pick([undefined, null, part(), 'k-gone']),
+      index: index(),
+      component: fresh(`kn${n}`),
+    }),
+    () => ({ type: 'removeComponent', cardId: card(), cmpId: part() }),
+    () => ({
+      type: 'placeComponent',
+      cardId: card(),
+      cmpId: part(),
+      parentCmpId: r.pick([null, part(), 'k-gone']),
+      index: index(),
+    }),
+    () => ({ type: 'moveComponent', cardId: card(), cmpId: part(), to: index() }),
+    () => ({
+      type: 'patchComponent',
+      cardId: card(),
+      cmpId: part(),
+      patch: r.pick([{ text: `edit ${n}` }, { items: ['x'], done: [true] }, { textSize: 'l' }, { open: false }, {}]),
+      ...r.pick([{}, {}, { unset: ['textSize'] }]),
+    }),
+    () => ({
+      type: 'createCard',
+      parentId: r.pick([null, null, card()]),
+      index: index(),
+      card: {
+        id: `cn${n}`,
+        width: { mode: 'fixed', value: 380 },
+        height: { mode: 'hug' },
+        chrome: { background: true, border: true, fill: 'sky' },
+        components: [fresh(`kc${n}`)],
+        children: [],
+      },
+    }),
+    () => ({ type: 'deleteCard', cardId: card() }),
+    () => ({
+      type: 'createArrow',
+      index: index(),
+      arrow: { id: `an${n}`, from: { cardId: card() }, to: { cardId: card() } },
+    }),
+    () => ({ type: 'deleteArrow', arrowId: r.pick([...arrows, 'a-gone']) }),
+    () => ({ type: 'setTheme', theme: r.pick(['paper', 'marker']) }),
+    () => ({
+      type: 'setBoard',
+      patch: r.pick([{}, { name: 'Renamed' }, { flow: true }]),
+      ...r.pick([{}, { unset: ['flow'] }]),
+    }),
+    () => ({ type: 'noop' }),
+  ];
+  return r.pick(ops)();
+}
+
+describe('the server applies board ops exactly as the canvas does', () => {
+  test('both sides know the same op types', () => {
+    expect(new Set(Object.keys(canvas.OPS).filter((t) => t !== 'batch'))).toEqual(BOARD_OP_TYPES);
+  });
+
+  test('random boards and op streams, with every inverse applied as well', () => {
+    for (let seed = 1; seed <= 300; seed++) {
+      const r = random(seed);
+      const start = makeBoard(r);
+      const canvasBoard = copy(start) as BoardNode;
+      const serverBoard = copy(start) as BoardNode;
+      const undo: Op[] = [];
+      for (let n = 0; n < 40; n++) {
+        // Now and then undo the last change, so every inverse is checked as an op too.
+        const op = undo.length && r.next() < 0.3 ? undo.pop()! : makeOp(r, serverBoard, n);
+        const inverse = both(canvasBoard, serverBoard, op);
+        if (inverse && inverse.type !== 'noop') undo.push(copy(inverse) as Op);
+      }
+    }
+  });
+
+  test('a missing toggle puts a new part on the card, as the canvas does (knowledge.ts used to drop it)', () => {
+    const board = {
+      cards: [{ id: 'c1', chrome: {}, components: [{ id: 'k1', kind: 'text', text: 'a' }], children: [] }],
+    };
+    const out = replayBoard(JSON.stringify(board), [
+      JSON.stringify({
+        type: 'addComponent',
+        cardId: 'c1',
+        parentCmpId: 'gone',
+        component: { id: 'k2', kind: 'text', text: 'b' },
+      }),
+    ]);
+    expect(((out.cards as BoardNode[])[0].components as BoardNode[]).map((k) => k.id)).toEqual(['k1', 'k2']);
+  });
+
+  test('a negative index counts from the end for a part, and clamps to the start for a card', () => {
+    const board = {
+      cards: [
+        { id: 'c1', components: [{ id: 'k1' }, { id: 'k2' }], children: [] },
+        { id: 'c2', components: [], children: [] },
+      ],
+    };
+    const out = replayBoard(JSON.stringify(board), [
+      JSON.stringify({ type: 'addComponent', cardId: 'c1', index: -1, component: { id: 'k3' } }),
+      JSON.stringify({
+        type: 'createCard',
+        parentId: null,
+        index: -1,
+        card: { id: 'c3', components: [], children: [] },
+      }),
+    ]);
+    const cards = out.cards as BoardNode[];
+    expect((cards[1].components as BoardNode[]).map((k) => k.id)).toEqual(['k1', 'k3', 'k2']);
+    expect(cards.map((c) => c.id)).toEqual(['c3', 'c1', 'c2']);
+  });
+
+  test('moves, sizes and colours are replayed, not ignored', () => {
+    const board = {
+      cards: [
+        {
+          id: 'c1',
+          x: 0,
+          y: 0,
+          width: { mode: 'hug' },
+          height: { mode: 'hug' },
+          chrome: { background: true, border: true, fill: 'white' },
+          components: [],
+          children: [],
+        },
+      ],
+    };
+    const out = replayBoard(JSON.stringify(board), [
+      JSON.stringify({ type: 'moveCard', cardId: 'c1', x: 40, y: 50 }),
+      JSON.stringify({ type: 'resizeCard', cardId: 'c1', width: { mode: 'fixed', value: 520 } }),
+      JSON.stringify({ type: 'setChrome', cardId: 'c1', patch: { fill: 'sage', border: false } }),
+    ]);
+    expect((out.cards as BoardNode[])[0]).toMatchObject({
+      x: 40,
+      y: 50,
+      width: { mode: 'fixed', value: 520 },
+      chrome: { fill: 'sage', border: false },
+    });
+  });
+
+  test('a field an op unsets is removed, and undoing it puts it back', () => {
+    const board = {
+      cards: [
+        { id: 'c1', chrome: { fill: 'sky' }, components: [{ id: 'k1', kind: 'text', textSize: 'l' }], children: [] },
+      ],
+    };
+    const out = replayBoard(JSON.stringify(board), [
+      JSON.stringify({ type: 'patchComponent', cardId: 'c1', cmpId: 'k1', patch: {}, unset: ['textSize'] }),
+    ]);
+    const part = ((out.cards as BoardNode[])[0].components as BoardNode[])[0];
+    expect('textSize' in part).toBe(false);
+    // A size set where there was none undoes by unsetting it, not by writing undefined, which JSON drops.
+    const inverse = applyBoardOp(out, { type: 'patchComponent', cardId: 'c1', cmpId: 'k1', patch: { textSize: 's' } });
+    expect(inverse).toEqual({ type: 'patchComponent', cardId: 'c1', cmpId: 'k1', patch: {}, unset: ['textSize'] });
+  });
+
+  test('a field named __proto__ stays a field', () => {
+    const board = { cards: [{ id: 'c1', chrome: {}, components: [{ id: 'k1', kind: 'text' }], children: [] }] };
+    const out = replayBoard(JSON.stringify(board), [
+      '{"type":"patchComponent","cardId":"c1","cmpId":"k1","patch":{"__proto__":{"polluted":true}}}',
+      '{"type":"setChrome","cardId":"c1","patch":{"__proto__":{"polluted":true}}}',
+    ]);
+    const card = (out.cards as BoardNode[])[0];
+    expect(({} as Record<string, unknown>).polluted).toBeUndefined();
+    expect((card.chrome as Record<string, unknown>).polluted).toBeUndefined();
+    expect(((card.components as BoardNode[])[0] as Record<string, unknown>).polluted).toBeUndefined();
+  });
+});

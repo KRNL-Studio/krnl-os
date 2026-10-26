@@ -307,3 +307,21 @@ test('registered callbacks are exact HTTPS or explicit loopback HTTP URLs', () =
   ])
     expect(validRedirect(value)).toBe(false);
 });
+
+test('a write grant gets the board tools a person can use; a read grant only reads boards', async () => {
+  const create = { ...tool('board_create', false), inputSchema: { type: 'object', properties: { name: { type: 'string' } } }, quiet: ['theme'] };
+  const tools = [tool('boards'), tool('board_read'), create, tool('board_add', false), tool('board_edit', false), tool('board_image', false)];
+  const names = async (scope: 'read' | 'write') => {
+    const listed = (await (await handleMcp(modern('tools/list'), fixture({ tools, authenticate: vi.fn(async () => ({ ...principal, scope })) })))!.json()).result.tools;
+    // An argument kept only for older prompts is accepted but never listed.
+    expect(JSON.stringify(listed)).not.toContain('quiet');
+    return listed.map((t: { name: string }) => t.name);
+  };
+  expect(await names('read')).toEqual(['boards', 'board_read']);
+  // board_image reads a local file, so it stays on the device kit.
+  expect(await names('write')).toEqual(['boards', 'board_read', 'board_create', 'board_add', 'board_edit']);
+  const deps = fixture({ tools, authenticate: vi.fn(async () => ({ ...principal, scope: 'write' as const })) });
+  const old = await handleMcp(modern('tools/call', { name: 'board_create', arguments: { name: 'Plan', theme: 'marker' } }), deps);
+  expect((await old!.json()).result.isError).toBeUndefined();
+  expect(deps.call).toHaveBeenCalledWith(expect.anything(), 'board_create', { name: 'Plan', theme: 'marker' });
+});

@@ -7,9 +7,7 @@ import { visibleFolder } from './folders';
 import { takeVisible } from './lib/scan';
 import { claimsOf } from './lib/media';
 import { mintUploadUrl } from '../server/engine/runtime';
-
-const MAX_OP = 200_000; // one op's JSON; a pasted image is a hash, not bytes
-const MAX_BOARD = 900_000;
+import { BOARD_OP_TYPES, MAX_BOARD, MAX_OP } from './lib/boardOps';
 
 function starter(name: string) {
   return JSON.stringify({ id: 'b' + Math.random().toString(36).slice(2, 10), name, theme: 'paper', links: [], arrows: [], cards: [] });
@@ -191,14 +189,8 @@ export const ops = query({
   },
 });
 
-/** Every operation type the canvas engine applies (its OPS table). Anything else would be
+/** Every op type the canvas applies (lib/boardOps.ts mirrors its OPS table). Anything else would be
  *  stored, then fail to replay for every viewer, so it is refused at the door. */
-const BOARD_OP_TYPES = new Set([
-  'setChrome', 'moveCards', 'moveCard', 'resizeCard', 'addComponent', 'removeComponent', 'placeComponent',
-  'moveComponent', 'patchComponent', 'createCard', 'deleteCard', 'createArrow', 'deleteArrow', 'setTheme',
-  'setBoard', 'noop',
-]);
-
 function checkOpJson(text: string) {
   let parsed: unknown;
   try { parsed = JSON.parse(text); } catch { fail('bad_request', 'That change is not valid JSON'); }
