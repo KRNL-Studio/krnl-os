@@ -71,8 +71,25 @@ test.each(['.', ',', ')', '"', "'", '!', '?', ';', ':', ''])('an AWS secret key 
 });
 
 test('forty base64 characters that carry on past a dot are part of something longer, and stay', () => {
-  for (const text of ['wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY.ts', 'see wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY.d0c here'])
+  for (const text of [
+    'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY.ts',
+    'see wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY.d0c here',
+    'secret = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY.(secret: Abcd1234)',
+  ])
     expect(redact(text), text).toEqual({ text, redacted: 0 });
+});
+
+test('a dot ends the sentence before a space, a new line, a closing bracket or quote, or the end', () => {
+  const key = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY';
+  for (const [text, out] of [
+    [`${key}. Next`, '[redacted]. Next'],
+    [`${key}.\nmore`, '[redacted].\nmore'],
+    [`(${key}.)`, '([redacted].)'],
+    [`"${key}."`, '"[redacted]."'],
+  ]) {
+    expect(redact(text), text).toEqual({ text: out, redacted: 1 });
+    expect(redact(out).text, text).toBe(out);
+  }
 });
 
 test('redacting again changes nothing, so the server can run what the importer already ran', () => {

@@ -113,11 +113,11 @@ export const RULES = [
     when: (m) => m[2] !== '' || /[\d!-/:-@[-`{-~]/.test(m[3]),
   },
   // An AWS secret access key: forty base64 characters, with a / or a + that a path or a word would not have.
-  // A dot after it ends a sentence; a dot with more after it (a file name, a longer token) does not (KOB-64).
-  // Nor does a dot before [redacted] or [blob]: what another rule took out there was more of the same run, and
-  // reading it as the end of a sentence would take the key out only on a second run.
+  // A dot after it counts only where it ends a sentence: before a space, a closing bracket or quote, or the end
+  // (KOB-64). A dot with anything else after it (a file name, or [redacted] where another rule took more of the
+  // run out) is read as main read every dot, or a second run would read it differently.
   {
-    re: /(?<![A-Za-z0-9/+=_.-])[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+=_-]|\.(?:[A-Za-z0-9/+=_-]|\[(?:redacted|blob)\]))/g,
+    re: /(?<![A-Za-z0-9/+=_.-])[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+=_-]|\.(?![\s)\]}"'`]|$))/g,
     to: () => '[redacted]',
     when: (m) => /[A-Z]/.test(m[0]) && /[a-z]/.test(m[0]) && /\d/.test(m[0]) && /[/+]/.test(m[0]) && !/[a-z]{7}/.test(m[0]),
   },
