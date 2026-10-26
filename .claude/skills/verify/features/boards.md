@@ -68,6 +68,28 @@ choices it shares with the inspector are `setFill`, `toggleBorder` and `setTextS
 `node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/journeys/board-selbar.mjs`
 checks every button and its undo, the caret, following the camera, the keyboard and read-only.
 
+## The usability fixes
+
+`node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/journeys/board-fixes.mjs`
+checks the fixes from the Boards audit (KOB-112), each as a person meets it: history and undo
+after a reload (the page reads `boards:history`, the ops the snapshot already holds; a batch is
+one step again, a change undone before the reload stays undone, and a removed text size comes off
+again), undo through two people's edits in the server's order, a view-only
+board (`setReadonly(true)`), a link part's address field and its ↗ anchor, the accordion body, a
+fixed-height card's add row (`.cbody` clips, the card does not), the arrow panel's Reverse,
+Enter on a focused button or tick, Enter splitting a list line at the caret, a highlighted word
+surviving a redraw, dragging a part, resize undo, zoom out below 15%, Tidy undo, a tap on a
+board link (`openTapped`), Layout with an arrow loop, and a group drag pushing a card aside.
+`board-placement.mjs` covers where unplaced and growing cards go.
+
+- A board link names the other board by its key (`boards:list` gives `key`), not its id.
+- The connect dot sits on the middle of a card's right edge, over the resize handle: grab the
+  handle above the dot (`fy` 0.15) to resize.
+- Headless Chromium now and then drops a file chooser the page asked for properly, so
+  `board-shortcuts` also accepts a file input click made with user activation.
+- Wait for a snapshot by polling `boards:load` until it holds the change; it lands about 1.5 to
+  3 seconds after the server confirms the last change.
+
 ## Gotchas
 
 - The canvas is an iframe: reach it with `page.frameLocator('iframe')`. Its handles are not

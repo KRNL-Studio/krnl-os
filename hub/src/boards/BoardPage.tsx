@@ -310,6 +310,24 @@ function BoardPage() {
             });
           case 'board.read':
             return reply({ board: load?.board, history: '', name: load?.name, path: id, snapshotAt: load?.snapshotAt ?? 0 });
+          case 'board.history': {
+            // The changes the snapshot already holds, as the canvas's history; without
+            // them a reload emptied the History tab and undo had nothing to take back.
+            // Asked for once the board is open, so opening never waits on it.
+            let history = '';
+            if (load) {
+              const names = new Map(people.map((p) => [p.id, p.name]));
+              // Up to the snapshot the canvas opened, which a newer one may have replaced since.
+              // If the read fails, undo just starts from here.
+              const at = typeof p.at === 'number' ? p.at : load.snapshotAt;
+              type Row = { hid: string; label: string; op: string; inv: string; by: string; _creationTime: number };
+              const rows: Row[] = await backend.query(api.boards.history, { boardId: id, at }).catch(() => []);
+              history = rows
+                .map((r) => JSON.stringify({ hid: r.hid, label: r.label, op: JSON.parse(r.op), inv: JSON.parse(r.inv), t: r._creationTime, by: names.get(r.by) ?? 'someone' }))
+                .join('\n');
+            }
+            return reply(history);
+          }
           case 'ops.append': {
             // Queued, not awaited: the queue sends them and keeps trying until they are stored.
             const queued = ((p.entries as unknown[]) ?? [])
@@ -387,6 +405,7 @@ function BoardPage() {
     base,
     mobile,
     dark,
+    people,
   ]);
 
   /* Leaving: the canvas is still mounted while this cleanup runs, so take what it has

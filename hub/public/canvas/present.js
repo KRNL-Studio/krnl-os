@@ -187,7 +187,8 @@ function frameFor(cardIds) {
   const padX = phone ? 24 : 120, padY = phone ? 80 : 110;
   const availW = Math.max(innerWidth - sideW - padX * 2, 200);
   const availH = Math.max(innerHeight - padY * 2, 200);
-  const z = Math.min(Math.max(Math.min(availW / w, availH / h), 0.2), 1.8);
+  // No floor: a card taller than the window is shown whole, smaller, rather than cut off.
+  const z = Math.min(availW / w, availH / h, 1.8);
 
   return {
     x: padX + (availW - w * z) / 2 - x0 * z,
@@ -213,6 +214,8 @@ const idle = {
 };
 
 addEventListener('pointermove', () => { if (Present.on) idle.wake(); }, { passive: true, capture: true });
+// A finger never hovers: on a phone a tap is what brings the controls back.
+addEventListener('pointerdown', () => { if (Present.on) idle.wake(); }, { passive: true, capture: true });
 
 // ---------------------------------------------------------------- controller
 
@@ -380,6 +383,8 @@ addEventListener('keydown', e => {
   if (!Present.on) return;
   if (e.target.hasAttribute?.('contenteditable') || e.target.tagName === 'INPUT') return;
   const k = e.key;
+  // A focused button (Stop, Previous, Next) takes Enter and Space itself.
+  if ((k === ' ' || k === 'Enter') && e.target.closest?.('button, a[href]')) return;
   if (k === 'ArrowRight' || k === ' ' || k === 'PageDown') { e.preventDefault(); Present.next(); }
   else if (k === 'ArrowLeft' || k === 'PageUp') { e.preventDefault(); Present.prev(); }
   else if (k === 'Escape') { e.preventDefault(); Present.stop(); }

@@ -100,6 +100,7 @@ export function sample(v: Validator, pool: Pool, field = ''): unknown {
  * access check; the rest are made from the shape as usual.
  */
 const ARGS: Record<string, { why: string; args: (pool: Pool) => Record<string, unknown> }> = {
+  'boards:history': { why: 'wants a time after the board\'s changes', args: (p) => ({ boardId: p.boards, at: Number.MAX_SAFE_INTEGER }) },
   'databases:optionUsage': { why: 'wants a choice property', args: (p) => ({ databaseId: p.databases, propertyId: 'status' }) },
   'devmode:connect': { why: 'wants an origin the site lists', args: (p) => ({ siteId: p.sites, origin: 'https://a.example.com' }) },
   'docs:write': { why: 'wants the revision it replaces', args: (p) => ({ docId: p.docs, markdown: 'x', expectedRevision: 1 }) },

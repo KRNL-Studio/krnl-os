@@ -77,12 +77,14 @@ const Selbar = (() => {
     return [...cards].sort((a, b) => across ? a.x - b.x || a.y - b.y : a.y - b.y || a.x - b.x);
   }
   function unconnected(cards) {
-    const arrows = Atlas.board.arrows || [];
-    const joined = (a, b) => arrows.some(w =>
-      (w.from.cardId === a && w.to.cardId === b) || (w.from.cardId === b && w.to.cardId === a));
+    const pairs = new Set();
+    for (const w of Atlas.board.arrows || []) {
+      pairs.add(w.from.cardId + '\n' + w.to.cardId);
+      pairs.add(w.to.cardId + '\n' + w.from.cardId);
+    }
     const order = inOrder(cards), out = [];
     for (let i = 0; i + 1 < order.length; i++) {
-      if (!joined(order[i].id, order[i + 1].id)) out.push([order[i].id, order[i + 1].id]);
+      if (!pairs.has(order[i].id + '\n' + order[i + 1].id)) out.push([order[i].id, order[i + 1].id]);
     }
     return out;
   }
@@ -106,15 +108,7 @@ const Selbar = (() => {
       Atlas.apply({ type: 'batch', ops: pairs.map(([from, to]) =>
         ({ type: 'createArrow', arrow: { id: nid('a'), from: { cardId: from }, to: { cardId: to } } })) },
       { label: pairs.length === 1 ? 'Connect cards' : `Connect ${pairs.length + 1} cards` });
-    } else if (b.hasAttribute('data-reverse')) {
-      const a = s.arrow, id = nid('a');
-      Atlas.apply({ type: 'batch', ops: [
-        { type: 'deleteArrow', arrowId: a.id },
-        { type: 'createArrow', arrow: { ...JSON.parse(JSON.stringify(a)), id, from: a.to, to: a.from } },
-      ] }, { label: 'Reverse arrow' });
-      Atlas.sel = { cardId: null, cmpId: null, arrowId: id };
-      Atlas.emit();
-    }
+    } else if (b.hasAttribute('data-reverse')) MENU.reverseArrow();
   }
 
   /* Where the selection is on screen. A card on the board is placed from the model
@@ -155,8 +149,10 @@ const Selbar = (() => {
     let top = r.top - h - gap;
     if (top < 8) {
       // No room above: go below, clear of the "add a part" row a selected card shows.
+      // Read off the page, so it is as tall as the zoom makes it.
       const adder = s.cards?.length === 1 ? mountedEls.get(s.cards[0].id)?.querySelector(':scope > .adder') : null;
-      top = Math.min(r.bottom + gap + (adder ? adder.offsetHeight + 8 : 0), innerHeight - h - 8);
+      const below = Math.max(r.bottom, adder ? adder.getBoundingClientRect().bottom : r.bottom);
+      top = Math.min(below + gap, innerHeight - h - 8);
     }
     const x = Math.min(Math.max((r.left + r.right) / 2 - w / 2, left), Math.max(left, right - w));
     bar.style.transform = `translate(${Math.round(x)}px, ${Math.round(Math.max(8, top))}px)`;
@@ -172,7 +168,8 @@ const Selbar = (() => {
     const html = !s ? '' : s.arrow ? arrowHTML() : cardsHTML(s.cards);
     if (html !== shown) {
       // Rebuilding would drop the focus of someone working the bar from the keyboard.
-      const focused = bar.contains(document.activeElement) ? document.activeElement.getAttribute('aria-label') : null;
+      const focused = document.activeElement && bar.contains(document.activeElement)
+        ? document.activeElement.getAttribute('aria-label') : null;
       bar.innerHTML = html;
       shown = html;
       bar.setAttribute('aria-label', s?.arrow ? 'Arrow' : s?.cards.length > 1 ? `${s.cards.length} cards` : 'Card');
@@ -196,11 +193,13 @@ const Selbar = (() => {
     // A press keeps the caret where it is; the click does the work.
     bar.addEventListener('pointerdown', e => e.preventDefault());
     bar.addEventListener('click', act);
-    // Enter and Space press the focused button, as a button should; the canvas's
-    // own keys (Enter edits, Backspace deletes) are for the canvas.
+    // Enter and Space press the focused button (the canvas leaves a focused control's
+    // keys alone); Escape lets go of the selection and the bar with it.
     bar.addEventListener('keydown', e => {
-      if (e.key === 'Escape') { document.activeElement.blur(); Atlas.select(null); return; }
+      if (e.key !== 'Escape') return;
       e.stopPropagation();
+      document.activeElement.blur();
+      Atlas.select(null);
     });
 
     // Panning, zooming and dragging move the board under the bar: it steps aside and comes back.
@@ -223,6 +222,8 @@ const Selbar = (() => {
     new MutationObserver(schedule).observe(document.getElementById('viewport'), { attributes: true, attributeFilter: ['style'] });
     new MutationObserver(update).observe(document.body, { attributes: true, attributeFilter: ['class', 'data-route'] });
     addEventListener('resize', schedule);
+    // The inspector opening, closing or changing width moves the edge the bar keeps clear of.
+    new ResizeObserver(schedule).observe(document.getElementById('side'));
     update();
   }
 

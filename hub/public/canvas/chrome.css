@@ -195,12 +195,13 @@ body:not(.sidehidden) #toggleSide { right: calc(var(--side-w, 320px) + 12px); }
 .sw:hover { border-color: color-mix(in oklch, var(--foreground) 35%, transparent); }
 .sw[aria-pressed="true"] { box-shadow: 0 0 0 2px var(--background), 0 0 0 4px var(--ring); }
 
-#body input.num, #body select.b {
+#body input.num, #body input.url, #body select.b {
   height: 32px; border-radius: 10px; border: 1px solid var(--input); background: var(--field-bg);
   padding: 0 10px; font-size: 13px; font-weight: 400; box-shadow: none;
 }
+#body input.url { width: 100%; -webkit-user-select: text; user-select: text; }
 #body input.num { width: 64px; font-variant-numeric: tabular-nums; -webkit-user-select: text; user-select: text; }
-#body input.num:focus-visible, #body select.b:focus-visible { outline: none; border-color: var(--ring); box-shadow: 0 0 0 2px var(--ring); }
+#body input.num:focus-visible, #body input.url:focus-visible, #body select.b:focus-visible { outline: none; border-color: var(--ring); box-shadow: 0 0 0 2px var(--ring); }
 #body select.b { justify-content: flex-start; }
 #body select.b:hover { background: var(--field-bg); }
 /* Same box as input.num, so a measured size sits where a typed one would. */
