@@ -7,10 +7,17 @@ import { directoryOf } from './lib/directory';
 import { takeVisible } from './lib/scan';
 import { accessOut, AGENT_RUNS_DEFAULT, AGENT_RUNS_MAX, agentRunsOn, deviceAccess, deviceFor } from './lib/runPolicy';
 
-/** Device policy only; project agents:edit is still checked when a run starts. */
+/** The device in an agent's name, after the @ (claude-code@rog runs on rog). */
+function deviceIn(name: string) {
+  const at = name.indexOf('@');
+  return at > 0 && at < name.length - 1 ? name.slice(at + 1) : undefined;
+}
+
+/** Device policy, and whether a run would start: a mention or an assignment starts one only where a runner
+ *  is (lib/agentHooks.ts). Project agents:edit is still checked when a run starts. */
 export const availability = query({
   args: { workspaceId: v.id('workspaces'), refreshAt: v.optional(v.number()) },
-  returns: v.array(v.object({ agentId: v.id('members'), access: accessOut })),
+  returns: v.array(v.object({ agentId: v.id('members'), access: accessOut, runner: v.boolean(), device: v.optional(v.string()) })),
   handler: async (ctx, { workspaceId }) => {
     const me = await memberOf(ctx, workspaceId);
     if (!me) return [];
@@ -28,7 +35,11 @@ export const availability = query({
       } else {
         access = { allowed: false, reason: `${agent.name} has no connected device with an active human owner. Ask its owner to reconnect it on the Agents page.`, used: 0, usageCapped: false, limit: null, remaining: null };
       }
-      out.push({ agentId: agent._id, access });
+      const runsOn = agent.agent?.hostId;
+      const status = await ctx.db.query('agentStatus').withIndex('by_memberId', (q) => q.eq('memberId', runsOn ?? agent._id)).unique();
+      // A named agent runs on its host's device. That is how it is set up, which a guest is not told (KOB-65).
+      const host = runsOn ? (sees ? null : await ctx.db.get('members', runsOn)) : agent;
+      out.push({ agentId: agent._id, access, runner: !!status?.runner, device: host ? deviceIn(host.name) : undefined });
     }
     return out;
   },

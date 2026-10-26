@@ -14,6 +14,7 @@ import { useMentionables } from '@/chat/Composer';
 import type { Candidate } from '@/chat/mentionPicker';
 import { RunConfirm } from '@/chat/RunConfirm';
 import { asksBeforeAssigning, skipAgents, skippedAgents } from '@/chat/runConfirm';
+import { useNoRun } from '@/agents/useRunAvailability';
 import { cn } from '@/lib/utils';
 import { PRIORITIES, PriorityIcon, STATUS, STATUSES, StatusIcon, priorityOf, type Status } from './meta';
 import { rowAction } from '@/lib/labels';
@@ -91,8 +92,10 @@ export function AssigneePicker({
   const allowed = useQuery(api.issues.assignable, open && projectId ? { projectId, folderId } : 'skip');
   const can = allowed ? new Set<string>(allowed) : null;
   const people = can ? everyone.filter((p) => can.has(p.id)) : projectId ? [] : everyone;
+  // Also only while the menu is open; until it answers, picking an agent asks.
+  const noRun = useNoRun(projectId, askBeforeRun && open);
   const pick = (p: Candidate) => {
-    if (askBeforeRun && asksBeforeAssigning(p, value?._id, skippedAgents())) setAsking((a) => ({ agent: p, open: true, n: (a?.n ?? 0) + 1 }));
+    if (askBeforeRun && asksBeforeAssigning(p, value?._id, skippedAgents(), noRun)) setAsking((a) => ({ agent: p, open: true, n: (a?.n ?? 0) + 1 }));
     else onChange(p.id as Id<'members'>);
   };
   return (

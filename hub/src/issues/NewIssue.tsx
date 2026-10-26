@@ -11,6 +11,7 @@ import { Label } from '@/components/ui/label';
 import { useMentionables } from '@/chat/Composer';
 import { RunConfirm } from '@/chat/RunConfirm';
 import { asksBeforeAssigning, skipAgents, skippedAgents } from '@/chat/runConfirm';
+import { useNoRun } from '@/agents/useRunAvailability';
 import { errorText } from '@/lib/errors';
 import { FolderPicker } from '@/folders/FolderUI';
 import { AssigneePicker, PriorityPicker, StatusPicker } from './pickers';
@@ -53,11 +54,14 @@ export function NewIssueDialog({
   }, [open, defaults?.status, defaults?.description, defaults?.title, defaults?.folderId]);
 
   const who = people.find((p) => p.id === assignee);
+  const noRun = useNoRun(projectId, open);
 
   /** Creating an issue assigned to an agent starts a run of it, so that asks first. */
   const submit = () => {
-    if (!title.trim() || busy) return;
-    if (asksBeforeAssigning(who, undefined, skippedAgents())) setAsking((a) => ({ open: true, n: (a?.n ?? 0) + 1 }));
+    // While it asks, the form is not submitted again: an Enter that lands on Create issue before the
+    // question takes focus would otherwise open it afresh.
+    if (!title.trim() || busy || asking?.open) return;
+    if (asksBeforeAssigning(who, undefined, skippedAgents(), noRun)) setAsking((a) => ({ open: true, n: (a?.n ?? 0) + 1 }));
     else void create();
   };
 

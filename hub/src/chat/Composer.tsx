@@ -6,7 +6,7 @@ import { Button } from '@/components/ui/button';
 import { Avatar } from '@/shell/Avatar';
 import { useWorkspace } from '@/shell/workspace';
 import { cn } from '@/lib/utils';
-import { useRunAvailability } from '@/agents/useRunAvailability';
+import { useNoRun, useRunAvailability } from '@/agents/useRunAvailability';
 import { encodeMentions, shiftMentions, type Mention } from './mentionText';
 import { agentDevice, agentOwnName, matchMentions, type Candidate } from './mentionPicker';
 import { agentsToConfirm, skipAgents, skippedAgents } from './runConfirm';
@@ -40,6 +40,7 @@ export const Composer = forwardRef<
 >(function Composer({ placeholder, onSend, disabled, onArrowUpEmpty, allowQuestion = true, initial, onCancel, compact }, ref) {
   const people = useMentionables();
   const availability = useRunAvailability();
+  const noRun = useNoRun();
   const [text, setText] = useState(initial?.text ?? '');
   const [question, setQuestion] = useState(false);
   const [query, setQuery] = useState<{ start: number; q: string } | null>(null);
@@ -110,12 +111,13 @@ export const Composer = forwardRef<
   /** Send what is in the box, asking first if it would start a run of an agent. */
   const send = async () => {
     const body = encodeMentions(text, mentions.current).trim();
-    if (!body) return;
+    // While it asks, an Enter that reaches the box before the question takes focus does not ask again.
+    if (!body || asking?.open) return;
     // Editing a message only starts runs for agents it newly names (the server does the same).
     const agents = agentsToConfirm(body, people, {
       already: new Set(initial?.mentions.map((m) => m.id)),
       skipped: skippedAgents(),
-      unavailable: (id) => !!availability?.find((a) => a.agentId === id)?.access.reason,
+      unavailable: noRun,
     });
     if (agents.length) {
       setAsking((a) => ({ agents, open: true, n: (a?.n ?? 0) + 1 }));
@@ -184,8 +186,9 @@ export const Composer = forwardRef<
                     {section.rows.map((c, j) => {
                       const i = section.first + j;
                       const agent = c.kind === 'agent';
-                      const reason = agent ? availability?.find((a) => a.agentId === c.id)?.access.reason : undefined;
-                      const device = agent ? agentDevice(c.name) : undefined;
+                      const run = agent ? availability?.find((a) => a.agentId === c.id) : undefined;
+                      const reason = run?.access.reason;
+                      const device = agent ? (run?.device ?? agentDevice(c.name)) : undefined;
                       return (
                         <li
                           key={c.id}
@@ -201,6 +204,7 @@ export const Composer = forwardRef<
                             <span className="block truncate">{agent ? agentOwnName(c.name) : c.name}</span>
                             {device && <span className="block truncate text-xs text-muted-foreground">on {device}</span>}
                             {reason && <span className="block text-xs text-muted-foreground">Run unavailable: {reason} You can still mention this agent.</span>}
+                            {run && !run.runner && !reason && <span className="block text-xs text-muted-foreground">No runner connected, so no run starts: it sees this when it next checks in.</span>}
                           </span>
                         </li>
                       );

@@ -82,9 +82,15 @@ export function useSkippedAgents(): Set<string> {
 }
 
 /** Whether picking `next` as an issue's assignee should ask first: it is an agent, it is not the
- *  assignee already (keeping it starts nothing), and this browser was not told to stop asking. */
-export function asksBeforeAssigning(next: Candidate | undefined, current: string | undefined, skipped: Set<string>) {
-  return next?.kind === 'agent' && next.id !== current && !skipped.has(next.id);
+ *  assignee already (keeping it starts nothing), giving it the issue would start a run (one with no
+ *  runner, say, only finds it in its inbox, as a person does), and this browser was not told to stop asking. */
+export function asksBeforeAssigning(
+  next: Candidate | undefined,
+  current: string | undefined,
+  skipped: Set<string>,
+  noRun: (id: string) => boolean = () => false,
+) {
+  return next?.kind === 'agent' && next.id !== current && !skipped.has(next.id) && !noRun(next.id);
 }
 
 /** The agents this message would start a run of, in the order it names them, so they can be

@@ -192,6 +192,9 @@ test('assigning an issue to an agent asks first, unless it is the assignee alrea
   expect(asksBeforeAssigning(claude, undefined, new Set([claude.id]))).toBe(false);
   expect(asksBeforeAssigning(sam, undefined, none)).toBe(false);
   expect(asksBeforeAssigning(undefined, undefined, none)).toBe(false);
+  // An agent that would start no run (no runner, say) only finds the issue in its inbox, as a person does.
+  expect(asksBeforeAssigning(claude, undefined, none, (id) => id === claude.id)).toBe(false);
+  expect(asksBeforeAssigning(claude, undefined, none, (id) => id !== claude.id)).toBe(true);
 });
 
 test('one "Don’t ask again" covers mentions and assignments, and "Ask again" turns it back on for that agent only', () => {

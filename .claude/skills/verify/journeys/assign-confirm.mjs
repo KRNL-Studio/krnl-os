@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 
 /** KOB-66: giving an issue to an agent asks first, on the issue page, in a list row and in New issue. Cancel and
- *  Escape change nothing, "Don't ask again" stops the question, and the Agents page turns it back on. A disposable
- *  device agent stands in; its key stays in memory and is revoked at the end. No CLI or model is ever started. */
+ *  Escape change nothing, "Don't ask again" stops the question, and the Agents page turns it back on. A named agent's
+ *  question names its host's device; an agent with no runner starts nothing, so it is not asked about; a dev mode
+ *  site that gives pins to an agent says each pin starts a run. A disposable device agent stands in; its key stays in
+ *  memory and is revoked at the end. No CLI or model is ever started. */
 export default async ({ page, url, state, settle, shot, rpc }) => {
   assert.equal(state.preview, false, 'this journey needs the real local API');
   assert.ok(['127.0.0.1', 'localhost', '[::1]'].includes(new URL(state.url).hostname));
@@ -21,11 +23,11 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   };
 
   const credential = await rpc('mutation', 'keys:create', { workspaceId, label: `Assign confirm ${stamp}` });
-  const agent = async (action, args = {}) => {
+  const agent = async (action, args = {}, as = host) => {
     const response = await fetch(url('/api/agent'), {
       method: 'POST',
       headers: { 'content-type': 'application/json', 'authorization': `Bearer ${credential.key}` },
-      body: JSON.stringify({ agent: host, action, args }),
+      body: JSON.stringify({ agent: as, action, args }),
     });
     const body = await response.json();
     assert.ok(response.ok && !body.error, `${action} failed: ${body.error?.message ?? response.status}`);
@@ -36,15 +38,15 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     await agent('runner_poll', { device, agents: [host], sealed: true, platform: 'linux', kit: 'verify-assign-confirm' });
     const scout = (await rpc('query', 'members:list', { workspaceId })).find((m) => m.member.name === host);
     assert.ok(scout, 'the device agent did not join');
-    const runsOn = async (issueId) =>
-      (await rpc('query', 'runs:list', { workspaceId })).filter((r) => r.run.agentId === scout.member._id && r.run.issueId === issueId);
+    const runsOn = async (issueId) => (await rpc('query', 'runs:list', { workspaceId })).filter((r) => r.run.issueId === issueId);
     const assignee = async (issueId) => (await rpc('query', 'issues:get', { issueId })).issue.assigneeId;
     const newIssue = (title) => rpc('mutation', 'issues:create', { projectId, title });
     const ask = page.getByRole('dialog', { name: 'Start a run?' });
-    const pickScout = async (where) => {
+    const pick = async (where, name) => {
       await where.getByRole('button', { name: /Assign someone|Change assignee/ }).click();
-      await page.getByRole('menuitem', { name: new RegExp(`^${host}`) }).click();
+      await page.getByRole('menuitem', { name: new RegExp(`^${name}`) }).click();
     };
+    const pickScout = (where) => pick(where, host);
     /** The issue page's properties: beside the issue on a desktop, in a sheet on a phone. */
     const properties = async () => {
       if (!isPhone) return page;
@@ -179,6 +181,48 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     assert.equal(await assignee(e.id), undefined);
     assert.equal((await runsOn(e.id)).length, 0);
     await still('assign-confirm-asks-again');
+
+    // A named agent runs on its host's device, which its name does not say; the question names it.
+    const named = `Scout ${stamp}`;
+    await rpc('mutation', 'agents:createAgent', { workspaceId, name: named, hostId: scout.member._id });
+    const f = await newIssue(`Assign confirm F ${stamp}`);
+    await page.goto(url(`${state.routes.issues}/${f.id}`));
+    await settle();
+    where = await properties();
+    await pick(where, named);
+    await ask.getByText(`This starts a run of ${named} on ${device}.`, { exact: true }).waitFor();
+    await still('assign-confirm-named-agent');
+    await ask.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await ask.waitFor({ state: 'hidden' });
+    if (isPhone) await page.keyboard.press('Escape');
+
+    // An agent with no runner only finds the issue in its inbox, as a person would, so it is given it at once.
+    const inbox = `inbox${stamp}@no-runner`;
+    await agent('checkin', {}, inbox);
+    const inboxId = (await rpc('query', 'members:list', { workspaceId })).find((m) => m.member.name === inbox).member._id;
+    const g = await newIssue(`Assign confirm G ${stamp}`);
+    await page.goto(url(`${state.routes.issues}/${g.id}`));
+    await settle();
+    where = await properties();
+    await pick(where, inbox);
+    await where.getByRole('button', { name: `Assigned to ${inbox}. Change assignee`, exact: true }).waitFor();
+    assert.equal(await ask.count(), 0, 'asked about an agent that starts no run');
+    await settle();
+    assert.equal(await assignee(g.id), inboxId);
+    assert.equal((await runsOn(g.id)).length, 0);
+    if (isPhone) await page.keyboard.press('Escape');
+
+    // Choosing who a dev mode site's pins go to starts nothing, so it does not ask, and says what each pin will do.
+    await page.goto(url(`${state.routes.project}/devmode`));
+    await settle();
+    await page.getByRole('button', { name: 'Add a site', exact: true }).click();
+    const site = page.getByRole('form', { name: 'Add a site', exact: true });
+    await pickScout(site);
+    await site.getByText(`Each pin added here starts a run of ${own} on ${device}, as the person who adds it. Dev mode does not ask first.`, { exact: true }).waitFor();
+    assert.equal(await ask.count(), 0, 'the site form asked as if choosing started a run');
+    await fits();
+    await still('assign-confirm-devmode-site');
+    await site.getByRole('button', { name: 'Cancel', exact: true }).click();
   } finally {
     await rpc('mutation', 'keys:revoke', { keyId: credential.id });
   }

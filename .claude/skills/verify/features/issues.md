@@ -34,7 +34,12 @@ Preconditions: `doctor` is healthy; route `issues` from `info`.
 - **Assigning an agent asks first.** Picking an agent (in a row, on the issue page, or New issue's
   Create) opens the dialog `Start a run?` with `Cancel` (`Back to issue` in New issue) and
   `Assign and start run` (`Create and start run`), plus the checkbox
-  `Don’t ask again for this agent (<own name>)`. Nothing is saved until it is confirmed.
+  `Don’t ask again for this agent (<own name>)`. Nothing is saved until it is confirmed. It names
+  where the agent runs (a named agent's host device, from `runLimits:availability`). It does not ask
+  when nothing would start: a person, the assignee it already has, an agent with no runner (it only
+  finds the issue in its inbox), a device that refuses you, or a project where you may not use agents.
+  The work queue's **Add to queue** names its worker in its own form and starts no run, so it does
+  not ask either. A dev mode site's **Assign to** does not ask; the site says each pin starts a run.
   `journeys/assign-confirm.mjs` (with and without `--phone`) drives all of it with a disposable
   device agent.
 - **Filter.** `getByRole('textbox', { name: 'Filter issues' })`; assignee is the combobox

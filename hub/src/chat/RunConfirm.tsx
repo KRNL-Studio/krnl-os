@@ -4,6 +4,7 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { composing } from '@/lib/keys';
 import { agentDevice, agentOwnName, type Candidate } from './mentionPicker';
+import { useRunAvailability } from '@/agents/useRunAvailability';
 
 /** A message that mentions an agent, or an issue assigned to one, starts a run of it on that agent's
  *  device. This says so before anything is sent or saved, naming each agent and where it runs.
@@ -31,6 +32,8 @@ export function RunConfirm({
 }) {
   const [quiet, setQuiet] = useState<Set<string>>(new Set());
   const confirmButton = useRef<HTMLButtonElement>(null);
+  // Where each agent runs: a named agent's device is its host's, which its name does not say.
+  const availability = useRunAvailability();
   const confirm = () => onConfirm(agents.filter((a) => quiet.has(a.id)).map((a) => a.id));
   const many = agents.length > 1;
 
@@ -52,7 +55,7 @@ export function RunConfirm({
         </DialogHeader>
         <ul className="space-y-3">
           {agents.map((a) => {
-            const device = agentDevice(a.name);
+            const device = availability?.find((x) => x.agentId === a.id)?.device ?? agentDevice(a.name);
             const own = agentOwnName(a.name);
             return (
               <li key={a.id} className="space-y-1.5">
