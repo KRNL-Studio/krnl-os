@@ -443,3 +443,32 @@ test('a nested block the document cannot hold is named by its dotted position', 
     ),
   ).toMatchObject({ message: 'Invalid document block content in block 1.2 (paragraph): "needs `reopen`"' });
 });
+
+test('a mention is a mention:<member id> link both ways, kept by a stored page read back (KOB-60)', () => {
+  const id = 'k17abcdefghijklmnop';
+  const md = `Ask [@Asha \\[ops\\] \\*K\\*](mention:${id}) first.\n`;
+  expect(firstContent(md)).toEqual([
+    { type: 'text', text: 'Ask ', styles: {} },
+    { type: 'mention', props: { memberId: id, name: 'Asha [ops] *K*' } },
+    { type: 'text', text: ' first.', styles: {} },
+  ]);
+  expect(round(md)).toBe(md);
+  const [before, after] = readBack(`- [ ] [@Asha](mention:${id}) books the room\n\n| Who | What |\n| --- | --- |\n| [@Asha](mention:${id}) | Venue |\n`);
+  // Plain blocks get new ids when read from Markdown; everything else, mentions included, is kept.
+  const noIds = (value: unknown) => JSON.parse(JSON.stringify(value, (key, v: unknown) => (key === 'id' ? undefined : v)));
+  expect(noIds(after)).toEqual(noIds(before));
+  expect(JSON.stringify(before).match(/"type":"mention"/g)).toHaveLength(2);
+});
+
+test('only an @name linked to a member id is a mention: other links stay links', () => {
+  const content = (md: string) => markdownToBlocks(md)[0].content;
+  expect(content('[Asha](mention:k17abcdefghijklmnop)')).toEqual([
+    { type: 'link', href: 'mention:k17abcdefghijklmnop', content: [{ type: 'text', text: 'Asha', styles: {} }] },
+  ]);
+  expect(content('[@Asha](mention:not-an-id)')).toEqual([
+    { type: 'link', href: 'mention:not-an-id', content: [{ type: 'text', text: '@Asha', styles: {} }] },
+  ]);
+  expect(content('[@Asha](https://example.com)')).toEqual([
+    { type: 'link', href: 'https://example.com', content: [{ type: 'text', text: '@Asha', styles: {} }] },
+  ]);
+});

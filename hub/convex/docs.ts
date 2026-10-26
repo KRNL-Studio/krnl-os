@@ -4,7 +4,9 @@ import type { MutationCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { internal } from './_generated/api';
 import schema from './schema';
-import { access, assertCanAt, atLeast, fail, memberOf, requireMember, UNRESOLVED, type Place } from './lib/access';
+import { access, assertCanAt, atLeast, currentMembers, fail, foldersOf, memberOf, requireMember, UNRESOLVED, type Place } from './lib/access';
+import { directoryOf } from './lib/directory';
+import { readsOnOwn } from './lib/docMentions';
 import { takeVisible } from './lib/scan';
 import { visibleFolder } from './folders';
 import { revisionContent } from './lib/revisions';
@@ -82,6 +84,40 @@ export const list = query({
     }
     out.sort((a, b) => b.updatedAt - a.updatedAt);
     return { docs: out, canEdit: atLeast(perms.docs, 'edit') };
+  },
+});
+
+/** Who can be named with @ in a page (KOB-60): the people and agents who could read it on their own,
+ *  of those the caller may see (a guest sees only the ones in their projects). Only someone who can
+ *  edit the page is answered. */
+export const mentionable = query({
+  args: { docId: v.id('docs') },
+  returns: v.array(
+    v.object({ id: v.id('members'), name: v.string(), kind: v.union(v.literal('human'), v.literal('agent')), avatarUrl: v.optional(v.string()) }),
+  ),
+  handler: async (ctx, { docId }) => {
+    const doc = await ctx.db.get('docs', docId);
+    const me = doc ? await memberOf(ctx, doc.workspaceId) : null;
+    if (!doc || !me) return [];
+    const ac = access(ctx, me);
+    const place = await ac.listPlace(doc);
+    if (!atLeast((await ac.at(place)).docs, 'edit')) return [];
+    const sees = await directoryOf(ctx, me);
+    const folders = await foldersOf(ctx, doc.workspaceId);
+    const out = [];
+    for (const kind of ['human', 'agent'] as const) {
+      // Members who could not read the page are passed over without using up the 500.
+      const { rows } = await takeVisible(
+        currentMembers(ctx, doc.workspaceId, kind),
+        500,
+        async (m) => (!sees || (await sees(m))) && (await readsOnOwn(ctx, folders, m, place)),
+      );
+      for (const m of rows) {
+        const user = m.userId ? await ctx.db.get('users', m.userId) : null;
+        out.push({ id: m._id, name: m.name, kind, avatarUrl: user?.avatarUrl });
+      }
+    }
+    return out;
   },
 });
 

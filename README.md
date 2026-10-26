@@ -173,30 +173,40 @@ sh ~/.atlas/install.sh history     # `sh ~/.atlas/install.sh uninstall` removes 
 On Linux add `loginctl enable-linger $USER` to keep it running while logged out. `watch` imports new lines every 30 s
 and, when Claude Code is installed, **labels automatically**: a session that is new or has grown a lot and has been
 quiet for 10 minutes (`--idle N`) is summarised by your Claude, its project's topics are regrouped incrementally
-(established topics are kept), Jev judges it (needs `"typesafeKey"` in `~/.atlas/agent.json`, chmod 600, or
-`TYPESAFE_API_KEY`), and the cross-check looks only at what changed. A round handles at most 12 sessions with two
+(established topics are kept), Jev judges it if you have a TypeSafe key (see Labels), and the cross-check looks
+only at what changed. A round handles at most 12 sessions with two
 parallel Claude calls, looks every 2 minutes (one cheap call when nothing is due), backs off up to an hour after
 Claude or Jev errors, and leaves a session alone after three failures. One log line per batch; `--no-label` turns it off.
 
 ### Labels
 
 ```sh
-TYPESAFE_API_KEY=... node ~/.atlas/atlas-history.mjs label   # or "typesafeKey" in ~/.atlas/agent.json
+node ~/.atlas/atlas-history.mjs label              # what watch does in each round, all at once
+node ~/.atlas/atlas-history.mjs set-typesafe-key   # optional: Jev checks the labels (the key is read from stdin)
 ```
+
+`set-typesafe-key` reads the key from stdin (typed without echo, or piped), never as an argument, and
+writes it to `~/.atlas/agent.json` with mode 600; `--remove` takes it out. `TYPESAFE_API_KEY` works too.
+The key never leaves your machine except in calls to TypeSafe. The History page says whether your
+watcher is on and whether Jev checks your labels; the watcher tells KRNL OS only those two yes/no answers.
 
 Run on your machine, in two steps, each resumable (KRNL OS knows which sessions still need it) and
 re-run by `watch`-style use whenever a session has grown:
 
 1. **Writer: your own Claude.** `claude -p` with a small model (`--model`, default `haiku`), no tools,
    no memory files, nothing saved, on your subscription. It writes a 2-3 line summary, a topic name,
-   and the decisions and open work of each session, each linked to the message it came from.
+   and the decisions and open work of each session, each linked to the message it came from. Without
+   a TypeSafe key it also answers kind and outcome from the lists below, with no confidence; the
+   session says "Labelled by your Claude".
 2. **Judge: Jev** (TypeSafe AI, `jev-latest`, your own TypeSafe key; skipped without one). One call of
    typed questions per session: kind (feature build, bug fix, deploy/ops, research, design/UI,
    writing/content, setup/config, review, other), outcome (shipped, abandoned, ongoing, unclear),
    which topic it belongs to, whether each decision is real and each open item still open. Near-duplicate
    topic names are merged, newer decisions mark older ones superseded, and open work a later session
    finished is marked resolved. Jev's confidence is stored; answers under 0.6 are flagged in the app,
-   never hidden.
+   never hidden. Jev's answers replace Claude's, including on sessions Claude labelled before the key
+   was added; the session says "Checked by Jev". Merging near-duplicate topic names, the item checks
+   and the cross-check need Jev: without it, topics are still grouped by your Claude each round.
 
 Only the condensed text of a session (about 12 kB: the first and last messages plus a sample) goes to
 Claude, and summaries plus short excerpts go to Jev. Search covers summaries, labels, decisions and open

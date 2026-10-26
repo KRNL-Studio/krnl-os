@@ -23,6 +23,7 @@ import {
   insertDatabaseBlock,
   type DocumentEditor,
 } from './databaseBlock';
+import { insertMention, MentionMenu, mentionItems, useDocMentionables, type MentionItem } from './mention';
 import './editor.css';
 
 type Editor = DocumentEditor;
@@ -126,6 +127,19 @@ export function BlockNoteRender({
   const instance = editor as Editor;
   const convex = useConvex();
   const context = useContext(DatabaseBlockContext);
+  const mentionables = useDocMentionables(context?.docId, editable);
+  // On a phone a menu keeps clear of the screen's edges and the keyboard.
+  const menuOnPhone = mobile
+    ? {
+        elementProps: {
+          style: {
+            maxWidth: 'calc(100vw - 24px)',
+            maxHeight: 'calc(var(--visual-h, 100dvh) * 0.45)',
+            overflowY: 'auto' as const,
+          },
+        },
+      }
+    : undefined;
   const createDatabase = () => {
     if (!context) return;
     createInlineDatabase(convex, { workspaceId: context.workspaceId, projectId }).then(
@@ -369,20 +383,17 @@ export function BlockNoteRender({
         <SuggestionMenuController
           triggerCharacter="/"
           getItems={async (query) => filterSuggestionItems(documentSlashItems(instance, createDatabase), query)}
-          floatingUIOptions={
-            mobile
-              ? {
-                  elementProps: {
-                    style: {
-                      maxWidth: 'calc(100vw - 24px)',
-                      maxHeight: 'calc(var(--visual-h, 100dvh) * 0.45)',
-                      overflowY: 'auto',
-                    },
-                  },
-                }
-              : undefined
-          }
+          floatingUIOptions={menuOnPhone}
         />
+        {editable && (
+          <SuggestionMenuController<(query: string) => Promise<MentionItem[]>>
+            triggerCharacter="@"
+            getItems={async (query) => mentionItems(mentionables, query)}
+            suggestionMenuComponent={MentionMenu}
+            onItemClick={(item) => insertMention(instance, item)}
+            floatingUIOptions={menuOnPhone}
+          />
+        )}
       </BlockNoteView>
     </div>
   );

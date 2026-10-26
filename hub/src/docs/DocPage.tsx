@@ -114,12 +114,17 @@ function DocumentPage() {
   const [sheetOpen, setSheetOpen] = useState(false);
   const [railTab, setRailTab] = useState<RailTab>('outline');
   const editorHandle = useRef<DocEditorHandle | null>(null);
-  const setHandle = useCallback((handle: DocEditorHandle | null) => {
-    editorHandle.current = handle;
-  }, []);
   const navigate = useNavigate();
   const [params, setParams] = useSearchParams();
   const isNew = useRef(!!params.get('new')); // read once: the flag is dropped from the URL below
+  // A mention in the inbox opens the page at its block (KOB-60), once the editor is there.
+  const openAt = useRef(params.get('block'));
+  const setHandle = useCallback((handle: DocEditorHandle | null) => {
+    editorHandle.current = handle;
+    if (!handle || !openAt.current) return;
+    handle.jump(openAt.current);
+    openAt.current = null;
+  }, []);
   const back = `/w/${w.workspace._id}${projectId ? `/p/${projectId}` : ''}/docs`;
 
   // The title. What the field shows is the local draft; `known` is the last title the server

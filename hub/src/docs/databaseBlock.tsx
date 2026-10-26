@@ -1,6 +1,6 @@
 /* eslint-disable react-refresh/only-export-components -- BlockNote registers the component through the exported schema. */
 import { createContext, useContext, useState } from 'react';
-import { BlockNoteSchema, BlockNoteEditor, defaultBlockSpecs } from '@blocknote/core';
+import { BlockNoteSchema, BlockNoteEditor, defaultBlockSpecs, defaultInlineContentSpecs } from '@blocknote/core';
 import { createReactBlockSpec, type ReactCustomBlockRenderProps } from '@blocknote/react';
 import { useConvex, useMutation, useQuery } from 'convex/react';
 import { ExternalLink, Link2, Plus, RotateCcw, Table2 } from 'lucide-react';
@@ -10,6 +10,7 @@ import type { Id } from '../../convex/_generated/dataModel';
 import { databaseBlockConfig } from '../../shared/databaseBlock';
 import type { ViewConfig } from '../../shared/databases';
 import { LinkedViewBoundary } from './LinkedViewBoundary';
+import { mention } from './mention';
 import { ViewSkeleton } from '@/databases/ViewSkeleton';
 import { DatabaseView, type DatabaseData } from '@/databases/DatabasePage';
 import { Button } from '@/components/ui/button';
@@ -339,6 +340,9 @@ const databaseView = createReactBlockSpec(databaseBlockConfig, {
     </div>
   ),
 })();
-export const atlasDocumentSchema = BlockNoteSchema.create({ blockSpecs: { ...defaultBlockSpecs, databaseView } });
+export const atlasDocumentSchema = BlockNoteSchema.create({
+  blockSpecs: { ...defaultBlockSpecs, databaseView },
+  inlineContentSpecs: { ...defaultInlineContentSpecs, mention },
+});
 // The sync/view libraries accept arbitrary schemas; avoid propagating the full schema type across their boundary.
 export type DocumentEditor = BlockNoteEditor<any, any, any>;

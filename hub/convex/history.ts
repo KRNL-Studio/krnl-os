@@ -176,7 +176,8 @@ export const ingestWithKey = internalMutation({
 // Written by the user's own Claude, judged by Jev, both run by the CLI; see atlas-history-label.mjs.
 
 const itemIn = v.object({ type: v.union(v.literal('decision'), v.literal('open')), seq: v.number(), text: v.string() });
-export const writtenIn = v.object({ source: v.string(), id: v.string(), summary: v.string(), topic: v.string(), count: v.number(), items: v.array(itemIn) });
+// kind and outcome: Claude's answers, sent only when there is no Jev to judge them.
+export const writtenIn = v.object({ source: v.string(), id: v.string(), summary: v.string(), topic: v.string(), kind: v.optional(v.string()), outcome: v.optional(v.string()), count: v.number(), items: v.array(itemIn) });
 export const judgedIn = v.object({
   source: v.string(),
   id: v.string(),
@@ -252,7 +253,12 @@ export async function applyWritten(ctx: MutationCtx, userId: Id<'users'>, result
     if (!s) continue;
     const summary = scrub(r.summary).slice(0, 600);
     const topic = scrub(r.topic).slice(0, 60);
-    await ctx.db.patch('historySessions', s._id, { summary, topic, writtenAt: Date.now(), labeledCount: r.count, searchText: labelText({ ...s, summary, topic, kind: undefined, outcome: undefined }) });
+    // Claude's kind and outcome stand until Jev judges the session (it has no judgedAt, or an older one, so it waits for
+    // Jev), and never replace Jev's: a device with no key, or a writer that answers late, leaves them be. A session
+    // labelled before KOB-57 has no labelledBy, and then only Jev could have set its kind.
+    const jevs = s.labelledBy === 'jev' || (!s.labelledBy && s.kind !== undefined);
+    const label = !jevs && r.kind && r.outcome ? { kind: scrub(r.kind).slice(0, 40), outcome: scrub(r.outcome).slice(0, 40), labelledBy: 'claude' as const, conf: undefined, flagged: undefined } : undefined;
+    await ctx.db.patch('historySessions', s._id, { summary, topic, ...label, writtenAt: Date.now(), labeledCount: r.count, searchText: labelText({ ...s, summary, topic, ...label }) });
     await syncNode(ctx, s._id);
     for (const old of await ctx.db.query('historyItems').withIndex('by_sessionId', (q) => q.eq('sessionId', s._id)).take(50)) await ctx.db.delete('historyItems', old._id);
     for (const i of r.items.slice(0, 12)) {
@@ -270,7 +276,7 @@ export async function applyJudged(ctx: MutationCtx, userId: Id<'users'>, results
     const kind = scrub(r.kind);
     const outcome = scrub(r.outcome);
     const topic = scrub(r.topic).slice(0, 60);
-    await ctx.db.patch('historySessions', s._id, { kind, outcome, topic, conf: r.conf, flagged, judgedAt: Date.now(), searchText: labelText({ ...s, kind, outcome, topic }) });
+    await ctx.db.patch('historySessions', s._id, { kind, outcome, topic, conf: r.conf, flagged, labelledBy: 'jev', judgedAt: Date.now(), searchText: labelText({ ...s, kind, outcome, topic }) });
     await syncNode(ctx, s._id);
     for (const i of r.items) {
       const item = await ctx.db.get('historyItems', i.id);
@@ -336,9 +342,15 @@ export async function reprojectSession(ctx: MutationCtx, userId: Id<'users'>, r:
   return { next: null, changed: true };
 }
 
+/** The watcher says it is on, whether it labels with Claude, and whether it has a key for Jev. */
+async function watching(ctx: MutationCtx, userId: Id<'users'>, said: { claude?: boolean; jev?: boolean }) {
+  await ctx.db.patch('users', userId, { historyWatch: { at: Date.now(), claude: said.claude === true, jev: said.jev === true } });
+  return null;
+}
+
 /** The CLI's calls beyond importing, all under the device key. */
 export const labelOp = internalMutation({
-  args: { tokenHash: v.string(), op: v.string(), limit: v.optional(v.number()), idleMs: v.optional(v.number()), written: v.optional(v.array(writtenIn)), judged: v.optional(v.array(judgedIn)), retopic: v.optional(v.array(v.object({ source: v.string(), id: v.string(), topic: v.string(), heading: v.optional(v.string()) }))), reproject: v.optional(v.object({ source: v.string(), id: v.string(), project: v.string(), fromSeq: v.number() })), states: v.optional(v.array(v.object({ id: v.id('historyItems'), state: v.union(v.literal('superseded'), v.literal('resolved')) }))) },
+  args: { tokenHash: v.string(), op: v.string(), limit: v.optional(v.number()), idleMs: v.optional(v.number()), claude: v.optional(v.boolean()), jev: v.optional(v.boolean()), written: v.optional(v.array(writtenIn)), judged: v.optional(v.array(judgedIn)), retopic: v.optional(v.array(v.object({ source: v.string(), id: v.string(), topic: v.string(), heading: v.optional(v.string()) }))), reproject: v.optional(v.object({ source: v.string(), id: v.string(), project: v.string(), fromSeq: v.number() })), states: v.optional(v.array(v.object({ id: v.id('historyItems'), state: v.union(v.literal('superseded'), v.literal('resolved')) }))) },
   returns: v.any(),
   handler: async (ctx, a) => {
     const key = await keyFor(ctx, a.tokenHash);
@@ -354,6 +366,7 @@ export const labelOp = internalMutation({
     if (a.op === 'retopic') return await applyRetopic(ctx, userId, a.retopic ?? []);
     if (a.op === 'reproject') return await reprojectSession(ctx, userId, a.reproject!);
     if (a.op === 'item_states') return await applyItemStates(ctx, userId, a.states ?? []);
+    if (a.op === 'watching') return await watching(ctx, userId, a);
     return fail('bad_request', `Unknown op ${a.op}`);
   },
 });
@@ -681,6 +694,13 @@ export const mapItems = query({
     const items = await ctx.db.query('historyItems').withIndex('by_userId_and_project_and_at', (q) => q.eq('userId', user._id).eq('project', project)).order('desc').take(1500);
     return items.map((i) => ({ id: i._id, session: i.sessionId, type: i.type, seq: i.seq, text: i.text.slice(0, 140), state: i.state, flagged: i.flagged }));
   },
+});
+
+/** Whether your history watcher has ever said it is on, and who labels your sessions. */
+export const watcher = query({
+  args: {},
+  returns: v.union(v.null(), v.object({ at: v.number(), claude: v.boolean(), jev: v.boolean() })),
+  handler: async (ctx) => (await requireUser(ctx)).historyWatch ?? null,
 });
 
 /** What you can filter by: kinds, outcomes and (within a project) topics, with counts. */
