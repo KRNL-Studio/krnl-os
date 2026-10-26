@@ -115,6 +115,13 @@ test('an RPC call that fails with a server error is recorded, with its function 
   }
 });
 
+test('a path with more than one colon names no function: it is refused and nothing is recorded', async () => {
+  const res = await rpc([{ kind: 'query', path: 'users:me:Acquisition Northwind', args: { surprise: true } }]);
+  const { results } = (await res.json()) as { results: { status: string; errorMessage: string }[] };
+  expect(results).toEqual([expect.objectContaining({ status: 'error', errorMessage: expect.stringContaining('Could not find public function') })]);
+  expect(await saved()).toEqual([]);
+});
+
 test('an error a function throws on purpose is not recorded', async () => {
   const res = await rpc([{ kind: 'mutation', path: 'workspaces:create', args: { name: 'Nobody signed in' } }]);
   const { results } = (await res.json()) as { results: { status: string; errorMessage: string }[] };

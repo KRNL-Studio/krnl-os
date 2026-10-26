@@ -64,7 +64,11 @@ type Call = { kind: 'query' | 'mutation' | 'action'; path: string; args?: unknow
 const OP_ID = /^[A-Za-z0-9_-]{16,64}$/;
 
 async function isPublic(call: Call): Promise<boolean> {
-  const [modulePath, name = 'default'] = call.path.split(':');
+  // `users:me:anything` is not a function: the engine would run users:me, and the whole path would be what
+  // the error digest shows of a failure (KOB-39).
+  const parts = call.path.split(':');
+  if (parts.length > 2) return false;
+  const [modulePath, name = 'default'] = parts;
   const load = (appModules as Record<string, () => Promise<Record<string, any>>>)[modulePath];
   if (!load) return false;
   const fn = (await load())[name];

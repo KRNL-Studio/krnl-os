@@ -283,6 +283,10 @@ test('an error that named no workspace shows only the function of a server error
     title: 'The app hit 4 errors, 5 times in all',
     preview: 'users:me (2 times) · a page outside a workspace (2 times) · /w/:id/docs (once): Docs broke',
   });
+  // A stored path the router would not take (an older row, say) is not shown either.
+  expect(
+    digestItem([{ source: 'server', route: 'users:me:Acquisition Northwind', message: 'x', count: 1 }]).preview,
+  ).toBe('a server function (once)');
 });
 
 test('long messages share the preview, so every named error is in it', () => {
@@ -299,10 +303,10 @@ test('long messages share the preview, so every named error is in it', () => {
   }
 });
 
-test('a burst of new errors pushes out ones owners have heard of before one they have not', async () => {
+test('a new error pushes out the oldest one owners have heard of, however many untold ones are older', async () => {
   const t = setup();
   await t.run(async (ctx) => {
-    const row = (fingerprint: string, lastSeen: number, digested?: number) =>
+    const row = (fingerprint: string, lastSeen: number, told: boolean) =>
       ctx.db.insert('clientErrors', {
         source: 'browser',
         fingerprint,
@@ -311,17 +315,19 @@ test('a burst of new errors pushes out ones owners have heard of before one they
         firstSeen: lastSeen,
         lastSeen,
         count: 1,
-        ...(digested === undefined ? {} : { digested }),
+        told,
+        ...(told ? { digested: 1 } : {}),
       });
-    await row('untold', 0);
-    for (let i = 1; i < MAX_CLIENT_ERRORS; i++) await row(`told-${i}`, i, 1);
+    for (let i = 0; i < 100; i++) await row(`untold-${i}`, i, false);
+    for (let i = 100; i < MAX_CLIENT_ERRORS; i++) await row(`told-${i}`, i, true);
   });
   await report(t, { message: 'brand new' });
   const kept = (await rows(t)).map((r) => r.message);
   expect(kept).toHaveLength(MAX_CLIENT_ERRORS);
-  expect(kept).toContain('untold');
-  expect(kept).not.toContain('told-1');
-  expect(kept).toContain('told-2');
+  expect(kept.filter((m) => m.startsWith('untold-'))).toHaveLength(100);
+  expect(kept).not.toContain('told-100');
+  expect(kept).toContain('told-101');
+  expect(kept).toContain('brand new');
 });
 
 test('every owner hears, and a day with more workspaces than one run tells the rest in the next runs, once each', async () => {
@@ -337,6 +343,14 @@ test('every owner hears, and a day with more workspaces than one run tells the r
         name: `Owner ${i}`,
         role: 'owner',
       });
+    // Let back in with a room code after leaving: still an owner, and hears.
+    await ctx.db.insert('members', {
+      workspaceId: big.workspaceId,
+      kind: 'human',
+      name: 'Back',
+      role: 'owner',
+      removed: false,
+    });
   });
   const spaces = [big];
   for (let i = 1; i <= DIGEST_BATCH + 4; i++) {
@@ -360,17 +374,22 @@ test('every owner hears, and a day with more workspaces than one run tells the r
   const first = await digest(t);
   expect(first).toMatchObject({ errors: DIGEST_BATCH, finished: false });
   expect((await told()).workspaces).toBe(DIGEST_BATCH);
-  // An error seen after today's digest began, in a workspace it has told, waits for tomorrow.
-  const heard = (
-    await Promise.all(spaces.map(async (s) => ((await digestsIn(t, s.workspaceId)).length ? s : null)))
-  ).find(Boolean)!;
+  // An error seen after today's digest began, in a workspace it has told, waits for tomorrow. In one it has not
+  // told yet, it is told with the rest, however late in the day it comes.
+  const byTold = await Promise.all(
+    spaces.map(async (s) => ({ s, told: (await digestsIn(t, s.workspaceId)).length > 0 })),
+  );
+  const heard = byTold.find((x) => x.told)!.s;
+  const waiting = byTold.find((x) => !x.told)!.s;
   at('2030-03-01T03:02:00Z');
   await fault(heard, 'Broke again');
+  await fault(waiting, 'Broke');
 
   at('2030-03-01T03:05:00Z');
   expect(await digest(t)).toMatchObject({ errors: spaces.length - DIGEST_BATCH, finished: true });
-  expect(await told()).toEqual({ workspaces: spaces.length, items: spaces.length + 59 });
-  expect((await digestsIn(t, big.workspaceId)).map((d) => d.to).sort()).toHaveLength(60);
+  expect(await told()).toEqual({ workspaces: spaces.length, items: spaces.length + 60 });
+  expect((await digestsIn(t, big.workspaceId)).map((d) => d.to)).toHaveLength(61);
+  expect((await digestsIn(t, waiting.workspaceId)).map((d) => d.title)).toEqual(['The app hit an error 2 times']);
   at('2030-03-01T03:10:00Z');
   expect(await digest(t)).toBeNull();
 

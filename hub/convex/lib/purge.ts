@@ -368,7 +368,8 @@ export const cascade: Record<TableNames, Entry> = {
   errorDigests: {
     export: leftOut('the days the error digest ran: dates and counts only'),
     parents: [],
-    unowned: 'the days the error digest ran, for every workspace at once; a row names no workspace and no person',
+    unowned: 'the days the error digest ran, for every workspace at once; a row names no person',
+    references: { told: 'the workspaces told that day; one that is gone was told already, and the day goes after 90 days' },
   },
 
   // The log of what was deleted: a workspace's own rows go with it.
