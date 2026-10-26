@@ -1,11 +1,11 @@
 import { ConvexError, v } from 'convex/values';
-import { internalAction, internalMutation, internalQuery, mutation, query } from './_generated/server';
+import { internalAction, internalMutation, mutation, query } from './_generated/server';
 import { internal } from './_generated/api';
 import type { Id } from './_generated/dataModel';
-import type { MutationCtx, QueryCtx } from './_generated/server';
+import type { MutationCtx } from './_generated/server';
 import { fail } from './lib/access';
 import type { Digest } from './lib/github';
-import { dropFeed, QUEUE_MAX, queued } from './lib/releaseFeeds';
+import { dropFeed, FEEDS_PER_REPO, QUEUE_MAX, queued } from './lib/releaseFeeds';
 import { takeVisible } from './lib/scan';
 import { remote, unseal } from './lib/whatChanged';
 import { linksOf, rights } from './whatChanged';
@@ -13,17 +13,20 @@ import { linksOf, rights } from './whatChanged';
 /**
  * What the KRNL OS GitHub App sends to a linked what changed? product (KOB-44): per repository, merged pull requests
  * or pushes to its default branch. what changed? turns them into changes in its log through the same command its own
- * webhook uses, so a change that comes both ways lands once, and it is told which repositories come this way, so their
- * hand-made webhooks capture nothing more.
+ * webhook uses, so a change that comes both ways lands once. A merged pull request carries the commit it left on the
+ * default branch, so a squash merge that one way sends as a pull request and the other as a push lands once too.
  *
  * Each change waits in releaseFeedQueue until what changed? answers. While it cannot be reached the change is tried
- * again, five times over about ten hours; then it stops, and an owner or admin can send it again.
+ * again, five times over about ten hours; then it stops, and an owner or admin can send it again. A try lost with
+ * the server that ran it is sent again by the sweep (`sweep`, from /api/jobs).
  */
 
 const mode = v.union(v.literal('pulls'), v.literal('pushes'));
 const last = v.object({ at: v.number(), ok: v.boolean(), message: v.string() });
-/** Feeds read in one go. A repository that sends to more has the rest queued by a job of its own. */
-const FEEDS_PER_BATCH = 50;
+/** How long one try may take before the sweep counts it lost: far beyond what changed?'s 25 seconds. */
+const LEASE = 15 * 60_000;
+/** Lost tries the sweep sends again at a time. */
+const SWEPT = 50;
 /** How long to wait before each try after the first, while what changed? cannot be reached. */
 const RETRIES = [60_000, 5 * 60_000, 30 * 60_000, 2 * 60 * 60_000, 8 * 60 * 60_000];
 const RETRY_WORDS = ['in a minute', 'in 5 minutes', 'in 30 minutes', 'in 2 hours', 'in 8 hours'];
@@ -102,11 +105,19 @@ export const set = mutation({
       .withIndex('by_githubRepoId_and_productId', (q) => q.eq('githubRepoId', repo._id).eq('productId', a.productId))
       .unique();
     if (a.mode === 'off') {
-      if (had) await dropFeed(ctx, had, repo.fullName);
+      if (had) await dropFeed(ctx, had);
     } else if (had) {
       if (had.mode !== a.mode) await ctx.db.patch('releaseFeeds', had._id, { mode: a.mode, last: undefined });
     } else {
-      const feedId = await ctx.db.insert('releaseFeeds', {
+      // Every change is queued for all of a repository's products at once, so they are counted here.
+      const { rows } = await takeVisible(
+        ctx.db.query('releaseFeeds').withIndex('by_repoId', (q) => q.eq('repoId', repo.repoId)),
+        FEEDS_PER_REPO,
+        (f) => f.workspaceId === r.project.workspaceId,
+      );
+      if (rows.length >= FEEDS_PER_REPO)
+        fail('bad_request', `${repo.fullName} already sends to ${FEEDS_PER_REPO} products. Turn one off first.`);
+      await ctx.db.insert('releaseFeeds', {
         workspaceId: r.project.workspaceId,
         projectId: a.projectId,
         productId: a.productId,
@@ -114,15 +125,6 @@ export const set = mutation({
         repoId: repo.repoId,
         mode: a.mode,
         addedBy: r.member._id,
-      });
-      // From now on what changed? leaves this repository's own webhook out, so nothing is captured twice.
-      await ctx.scheduler.runAfter(0, internal.releaseFeeds.announce, {
-        projectId: a.projectId,
-        productId: a.productId,
-        repository: repo.fullName,
-        on: true,
-        tries: 0,
-        feedId,
       });
     }
     return null;
@@ -133,7 +135,15 @@ type Capture =
   | {
       repository: string;
       event: 'pull';
-      pull: { number: number; title: string; body: string; url: string; mergedAt: number; author?: string };
+      pull: {
+        number: number;
+        title: string;
+        body: string;
+        url: string;
+        mergedAt: number;
+        author?: string;
+        mergeSha?: string;
+      };
     }
   | {
       repository: string;
@@ -157,6 +167,7 @@ function captureOf(d: Extract<Digest, { kind: 'pull' | 'push' }>, defaultBranch:
         url: d.url,
         mergedAt: d.mergedAt ?? d.at,
         ...(d.author ? { author: d.author } : {}),
+        ...(d.mergeSha ? { mergeSha: d.mergeSha } : {}),
       },
     };
   }
@@ -217,17 +228,13 @@ export async function forwardToReleases(ctx: MutationCtx, d: Extract<Digest, { k
     });
 }
 
-type Batch = { installationId: number; repoId: number; want: 'pulls' | 'pushes'; capture: Capture; after?: number };
+type Batch = { installationId: number; repoId: number; want: 'pulls' | 'pushes'; capture: Capture };
 
-/** Queues `capture` for each feed of the repository that wants it, FEEDS_PER_BATCH at a time. */
+/** Queues `capture` for each feed of the repository that wants it: at most FEEDS_PER_REPO, which `set` keeps to. */
 async function queueFeeds(ctx: MutationCtx, a: Batch) {
   const { rows, truncated } = await takeVisible(
-    ctx.db
-      .query('releaseFeeds')
-      .withIndex('by_repoId', (q) =>
-        a.after === undefined ? q.eq('repoId', a.repoId) : q.eq('repoId', a.repoId).gt('_creationTime', a.after),
-      ),
-    FEEDS_PER_BATCH,
+    ctx.db.query('releaseFeeds').withIndex('by_repoId', (q) => q.eq('repoId', a.repoId)),
+    FEEDS_PER_REPO,
     async (feed) => {
       if (feed.mode !== a.want) return false;
       // The same repository can be installed for two workspaces: only the installation that sent it counts.
@@ -235,11 +242,13 @@ async function queueFeeds(ctx: MutationCtx, a: Batch) {
       return !!repo && repo.installationId === a.installationId && repo.repoId === a.repoId;
     },
   );
+  if (truncated) console.error(`[releaseFeeds] repository ${a.repoId} sends to more than ${FEEDS_PER_REPO} products`);
+  const now = Date.now();
   for (const feed of rows) {
     const held = (await queued(ctx, feed._id, 'waiting')).length + (await queued(ctx, feed._id, 'stopped')).length;
     if (held >= QUEUE_MAX) {
       await note(ctx, feed._id, {
-        at: Date.now(),
+        at: now,
         ok: false,
         message: `${QUEUE_MAX} changes are already waiting for what changed?, so this one was not sent. Import it from GitHub in what changed?.`,
       });
@@ -252,57 +261,37 @@ async function queueFeeds(ctx: MutationCtx, a: Batch) {
       capture: a.capture,
       state: 'waiting',
       tries: 0,
+      due: now + LEASE,
     });
     await ctx.scheduler.runAfter(0, internal.releaseFeeds.forward, { queueId });
   }
-  if (truncated)
-    await ctx.scheduler.runAfter(0, internal.releaseFeeds.queueRest, {
-      ...a,
-      after: rows[rows.length - 1]._creationTime,
-    });
 }
-
-/** The feeds a repository sends to beyond the first FEEDS_PER_BATCH. */
-export const queueRest = internalMutation({
-  args: {
-    installationId: v.number(),
-    repoId: v.number(),
-    want: mode,
-    // Built by captureOf above from a signed GitHub delivery.
-    capture: v.any(),
-    after: v.number(),
-  },
-  returns: v.null(),
-  handler: async (ctx, a) => {
-    await queueFeeds(ctx, a as Batch);
-    return null;
-  },
-});
 
 type Link = { projectId: Id<'projects'>; productId: string; origin: string; credential: string };
 
-/** A product's link and its sealed credential, read again each time a change is sent. */
-async function linkOf(ctx: QueryCtx, projectId: Id<'projects'>, productId: string): Promise<Link | null> {
-  const project = await ctx.db.get('projects', projectId);
-  const link = project && linksOf(project).find((l) => l.productId === productId);
-  return link ? { projectId, productId, origin: link.origin, credential: link.credential } : null;
-}
-
-/** One queued change and where it goes: null once it is sent or stopped, `gone` when its feed or link went first. */
-export const target = internalQuery({
+/**
+ * One queued change and where it goes, read again with the product's link and sealed credential each time it is
+ * sent: null once it is sent or stopped, `gone` when its feed or link went first. It gives the try LEASE to answer;
+ * after that the sweep sends it again.
+ */
+export const begin = internalMutation({
   args: { queueId: v.id('releaseFeedQueue') },
   handler: async (ctx, { queueId }) => {
     const row = await ctx.db.get('releaseFeedQueue', queueId);
     if (!row || row.state !== 'waiting') return null;
     const feed = await ctx.db.get('releaseFeeds', row.feedId);
-    const link = feed && (await linkOf(ctx, feed.projectId, feed.productId));
-    return link ? { link, capture: row.capture as Capture } : { gone: true as const };
+    const project = feed && (await ctx.db.get('projects', feed.projectId));
+    const link = project && linksOf(project).find((l) => l.productId === feed.productId);
+    if (!feed || !link) return { gone: true as const };
+    await ctx.db.patch('releaseFeedQueue', row._id, { due: Date.now() + LEASE });
+    const to: Link = {
+      projectId: feed.projectId,
+      productId: feed.productId,
+      origin: link.origin,
+      credential: link.credential,
+    };
+    return { link: to, capture: row.capture as Capture };
   },
-});
-
-export const link = internalQuery({
-  args: { projectId: v.id('projects'), productId: v.string() },
-  handler: (ctx, { projectId, productId }) => linkOf(ctx, projectId, productId),
 });
 
 type Said = { ok: true; data: unknown } | { ok: false; again: boolean; message: string };
@@ -337,7 +326,7 @@ export const forward = internalAction({
   args: { queueId: v.id('releaseFeedQueue') },
   returns: v.null(),
   handler: async (ctx, { queueId }) => {
-    const t = await ctx.runQuery(internal.releaseFeeds.target, { queueId });
+    const t = await ctx.runMutation(internal.releaseFeeds.begin, { queueId });
     if (!t) return null;
     if ('gone' in t) {
       await ctx.runMutation(internal.releaseFeeds.forget, { queueId });
@@ -374,7 +363,10 @@ export const answered = internalMutation({
     let message = a.message;
     if (a.ok) await ctx.db.delete('releaseFeedQueue', row._id);
     else if (a.again && row.tries < RETRIES.length) {
-      await ctx.db.patch('releaseFeedQueue', row._id, { tries: row.tries + 1 });
+      await ctx.db.patch('releaseFeedQueue', row._id, {
+        tries: row.tries + 1,
+        due: Date.now() + RETRIES[row.tries] + LEASE,
+      });
       await ctx.scheduler.runAfter(RETRIES[row.tries], internal.releaseFeeds.forward, { queueId: row._id });
       message = `${a.message} Trying again ${RETRY_WORDS[row.tries]}.`;
     } else await ctx.db.patch('releaseFeedQueue', row._id, { state: 'stopped' });
@@ -399,40 +391,29 @@ export const retry = mutation({
     if (!feed || feed.projectId !== a.projectId) fail('not_found', 'That repository sends nothing to this product');
     const rows = await queued(ctx, feed._id, 'stopped');
     for (const row of rows) {
-      await ctx.db.patch('releaseFeedQueue', row._id, { state: 'waiting', tries: 0 });
+      await ctx.db.patch('releaseFeedQueue', row._id, { state: 'waiting', tries: 0, due: Date.now() + LEASE });
       await ctx.scheduler.runAfter(0, internal.releaseFeeds.forward, { queueId: row._id });
     }
     return rows.length;
   },
 });
 
-/** Tells what changed? that a repository now comes through the App, or no longer does, so its own webhook captures
- *  nothing, or captures again. Tried again like a change while what changed? cannot be reached. */
-export const announce = internalAction({
-  args: {
-    projectId: v.id('projects'),
-    productId: v.string(),
-    repository: v.string(),
-    on: v.boolean(),
-    tries: v.number(),
-    feedId: v.optional(v.id('releaseFeeds')),
-  },
-  returns: v.null(),
-  handler: async (ctx, a) => {
-    const t = await ctx.runQuery(internal.releaseFeeds.link, { projectId: a.projectId, productId: a.productId });
-    if (!t) return null;
-    const said = await call(t, 'github.feed', { repository: a.repository, on: a.on });
-    if (said.ok) return null;
-    if (said.again && a.tries < RETRIES.length)
-      await ctx.scheduler.runAfter(RETRIES[a.tries], internal.releaseFeeds.announce, { ...a, tries: a.tries + 1 });
-    else if (a.feedId)
-      await ctx.runMutation(internal.releaseFeeds.noted, {
-        feedId: a.feedId,
-        at: Date.now(),
-        ok: false,
-        message: `what changed? was not told that ${a.repository} now comes through KRNL OS, so a webhook it still has may capture the same changes: ${said.message}`,
-      });
-    return null;
+/** Sends again the changes whose try was lost: its job failed with the server that ran it, so nothing else will. Each
+ *  goes out once more; what changed? keeps one entry per change, so a try that was only slow lands once. */
+export const sweep = internalMutation({
+  args: {},
+  returns: v.number(),
+  handler: async (ctx) => {
+    const now = Date.now();
+    const lost = await ctx.db
+      .query('releaseFeedQueue')
+      .withIndex('by_state_and_due', (q) => q.eq('state', 'waiting').lt('due', now))
+      .take(SWEPT);
+    for (const row of lost) {
+      await ctx.db.patch('releaseFeedQueue', row._id, { due: now + LEASE });
+      await ctx.scheduler.runAfter(0, internal.releaseFeeds.forward, { queueId: row._id });
+    }
+    return lost.length;
   },
 });
 
@@ -452,12 +433,3 @@ async function note(ctx: MutationCtx, feedId: Id<'releaseFeeds'>, said: { at: nu
   if (feed && (!feed.last || feed.last.at <= said.at))
     await ctx.db.patch('releaseFeeds', feedId, { last: { ...said, message: said.message.slice(0, 500) } });
 }
-
-export const noted = internalMutation({
-  args: { feedId: v.id('releaseFeeds'), at: v.number(), ok: v.boolean(), message: v.string() },
-  returns: v.null(),
-  handler: async (ctx, { feedId, ...said }) => {
-    await note(ctx, feedId, said);
-    return null;
-  },
-});

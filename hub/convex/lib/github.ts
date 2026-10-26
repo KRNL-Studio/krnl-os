@@ -210,6 +210,8 @@ export type Digest =
       headSha: string;
       state: 'open' | 'draft' | 'closed' | 'merged';
       mergedAt?: number;
+      /** The commit the merge left on the base branch: the squash, the merge commit, or the last rebased commit. */
+      mergeSha?: string;
       at: number;
     }
   | {
@@ -299,6 +301,7 @@ export function digest(event: string, p: Any): Digest | null {
       headSha: str(pr.head?.sha, 64),
       state: merged ? 'merged' : pr.state === 'closed' ? 'closed' : pr.draft ? 'draft' : 'open',
       ...(merged ? { mergedAt: time(pr.merged_at) } : {}),
+      ...(merged && str(pr.merge_commit_sha, 64) ? { mergeSha: str(pr.merge_commit_sha, 64) } : {}),
       at: time(pr.updated_at),
     };
   }

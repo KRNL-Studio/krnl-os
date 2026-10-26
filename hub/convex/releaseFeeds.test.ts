@@ -58,21 +58,15 @@ async function world() {
     });
   });
 
-  // what changed?: github.capture answers with `reply`, github.feed with `feedReply`, and a link with the product.
+  // what changed?: github.capture answers with `reply`, and a link with the product. `commands` is every command sent.
   const sent: Sent[] = [];
-  const announced: { productId: string; repository: string; on: boolean }[] = [];
-  const state = {
-    reply: { ok: true, data: { captured: 1, already: 0, bots: 0, skipped: 0 } } as unknown,
-    feedReply: { ok: true, data: { repository: REPO.full_name } } as unknown,
-  };
+  const commands: string[] = [];
+  const state = { reply: { ok: true, data: { captured: 1, already: 0, bots: 0, skipped: 0 } } as unknown };
   vi.stubGlobal('fetch', async (url: unknown, init: RequestInit) => {
     if (!String(url).startsWith('https://changes.example.com/')) throw new Error(`unexpected fetch ${String(url)}`);
     if (typeof init.body !== 'string') throw new Error('Expected JSON request body');
     const body = JSON.parse(init.body);
-    if (body.command === 'github.feed') {
-      announced.push({ productId: body.productId, repository: body.args.repository, on: body.args.on });
-      return Response.json(state.feedReply);
-    }
+    commands.push(body.command);
     if (body.command !== 'github.capture')
       return Response.json({ ok: true, data: { products: [{ id: 'tool-product' }] } });
     expect(new Headers(init.headers).get('authorization')).toBe('Bearer scoped-secret');
@@ -139,7 +133,7 @@ async function world() {
     ownerId,
     repoId,
     sent,
-    announced,
+    commands,
     state,
     send,
     choose,
@@ -182,6 +176,7 @@ const merged = (o: { action?: string; merged?: boolean; number?: number } = {}) 
     draft: false,
     merged: o.merged ?? true,
     merged_at: o.merged === false ? null : '2026-10-10T10:00:00Z',
+    merge_commit_sha: o.merged === false ? null : `squash${o.number ?? 9}`,
     state: 'closed',
     updated_at: '2026-10-10T10:00:00Z',
   },
@@ -232,6 +227,7 @@ test('a repository sends merged pull requests to the product as GitHub, and noth
             url: 'https://github.com/krnl/tool/pull/9',
             mergedAt: Date.parse('2026-10-10T10:00:00Z'),
             author: 'priya',
+            mergeSha: 'squash9',
           },
         },
       },
@@ -414,6 +410,7 @@ test('a feed holds at most 100 changes for what changed?, and says so when it le
         capture: {},
         state: i % 2 ? 'waiting' : 'stopped',
         tries: 0,
+        due: Date.now() + 60 * 60_000,
       });
   });
   await w.send('pull_request', merged());
@@ -425,12 +422,14 @@ test('a feed holds at most 100 changes for what changed?, and says so when it le
   });
 });
 
-test('a repository sends to every product that asks for it, past the first fifty', async () => {
+test('a repository sends to at most fifty products, and each of them gets every change', async () => {
   const w = await world();
-  const products = Array.from({ length: 51 }, (_, i) => `product-${i}`);
+  const products = Array.from({ length: 50 }, (_, i) => `product-${i}`);
   await w.t.run(async (ctx) => {
     const [link] = linksOf((await ctx.db.get('projects', w.projectId))!);
-    await ctx.db.patch('projects', w.projectId, { whatChanged: products.map((productId) => ({ ...link, productId })) });
+    await ctx.db.patch('projects', w.projectId, {
+      whatChanged: [...products, 'one-more'].map((productId) => ({ ...link, productId })),
+    });
     for (const productId of products)
       await ctx.db.insert('releaseFeeds', {
         workspaceId: w.workspaceId,
@@ -442,8 +441,54 @@ test('a repository sends to every product that asks for it, past the first fifty
         addedBy: w.ownerId,
       });
   });
+  await expect(
+    w.owner.mutation(api.releaseFeeds.set, {
+      projectId: w.projectId,
+      productId: 'one-more',
+      githubRepoId: w.repoId,
+      mode: 'pulls',
+    }),
+  ).rejects.toThrow('already sends to 50 products');
   await w.send('pull_request', merged());
   expect(w.sent.map((s) => s.productId).sort()).toEqual([...products].sort());
+});
+
+test('a try lost with the server that ran it is sent again by the sweep, and one still running is left alone', async () => {
+  const w = await world();
+  await w.choose('pulls');
+  w.state.reply = UNREACHABLE;
+  await w.send('pull_request', merged());
+  const [row] = await w.queue();
+  // The retry job died with its server: nothing is left to send the change but the sweep.
+  w.state.reply = CAPTURED;
+  const sweep = () => w.t.mutation(internal.releaseFeeds.sweep, {});
+  expect(await sweep()).toBe(0); // not due yet
+  await w.t.run((ctx) => ctx.db.patch('releaseFeedQueue', row._id, { due: Date.now() - 1 }));
+  expect(await sweep()).toBe(1);
+  await w.finish();
+  expect(w.sent).toHaveLength(2);
+  expect(await w.queue()).toEqual([]);
+
+  // A try that has begun has its lease: the sweep leaves it until that runs out.
+  w.state.reply = UNREACHABLE;
+  await w.send('pull_request', merged({ number: 10 }));
+  const [next] = await w.queue();
+  await w.t.run((ctx) => ctx.db.patch('releaseFeedQueue', next._id, { due: Date.now() - 1 }));
+  await w.t.mutation(internal.releaseFeeds.begin, { queueId: next._id });
+  expect(await sweep()).toBe(0);
+});
+
+test('a merged pull request carries the commit it left on the default branch, and nothing else goes to what changed?', async () => {
+  const w = await world();
+  await w.choose('pulls');
+  await w.choose('pushes');
+  await w.choose('pulls');
+  await w.send('pull_request', merged({ number: 12 }));
+  expect(w.sent[0].args.capture).toMatchObject({ event: 'pull', pull: { number: 12, mergeSha: 'squash12' } });
+  await w.choose('off');
+  await w.owner.mutation(api.github.unlinkRepo, { id: w.repoId });
+  await w.finish();
+  expect(w.commands.filter((c) => c !== 'products.list' && c !== 'workspace.get')).toEqual(['github.capture']);
 });
 
 test('pushes follow the default branch GitHub names in the delivery, so a rename is followed at once', async () => {
@@ -476,42 +521,4 @@ test('a push too big for what changed? has its messages shortened, and one as bi
   expect((w.sent[1].args.capture as { commits: unknown[] }).commits).toHaveLength(100);
   await w.send('push', push('refs/heads/main', 2047));
   expect(w.sent[2].args.capture).not.toHaveProperty('capped');
-});
-
-test('what changed? is told when a repository starts and stops coming through KRNL OS', async () => {
-  const w = await world();
-  const word = (on: boolean) => ({ productId: 'tool-product', repository: 'krnl/tool', on });
-  await w.choose('pulls');
-  await w.finish();
-  expect(w.announced).toEqual([word(true)]);
-  await w.choose('pushes'); // still through KRNL OS: nothing to tell
-  await w.choose('off');
-  await w.finish();
-  expect(w.announced).toEqual([word(true), word(false)]);
-  await w.choose('pulls');
-  await w.owner.mutation(api.github.unlinkRepo, { id: w.repoId });
-  await w.finish();
-  expect(w.announced).toEqual([word(true), word(false), word(true), word(false)]);
-
-  // Unreachable, the word is tried again later; refused, the feed says what that leaves.
-  w.state.feedReply = UNREACHABLE;
-  const again = await repoRow(w);
-  await w.choose('pulls', again);
-  await w.finish();
-  expect(w.announced).toHaveLength(5);
-  expect((await w.feeds())!.repos[0].last).toBeUndefined();
-  await w.choose('off', again);
-  w.state.feedReply = { ok: false, error: { code: 'forbidden', message: 'This key cannot say that.' } };
-  await w.choose('pulls', again);
-  await w.finish();
-  expect((await w.feeds())!.repos[0].last).toMatchObject({
-    ok: false,
-    message: expect.stringContaining('what changed? was not told that krnl/tool now comes through KRNL OS'),
-  });
-
-  // Once the product's link is gone there is nobody to tell.
-  const told = w.announced.length;
-  await w.owner.action(api.whatChanged.unlink, { projectId: w.projectId });
-  await w.finish();
-  expect(w.announced).toHaveLength(told);
 });

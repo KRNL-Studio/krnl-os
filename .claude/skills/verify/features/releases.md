@@ -35,7 +35,8 @@ viewer/editor/publisher ceilings, live membership removal and blocked administra
   trying, with **Send again** (`button "Send again from <owner/repo>"`, owners and admins) that returns how many it
   sent again; and a warning when the product does not list that repository (what changed? refuses it). Each change
   waits in `releaseFeedQueue` until what changed? answers: tried again 5 times over about ten hours while it cannot
-  be reached, stopped at once when it refuses. With no repository, **Connect GitHub** opens
+  be reached, stopped at once when it refuses. Its `due` says when it is next sent; a try lost with the server is
+  sent again by the five-minute sweep (`releaseFeeds:sweep`, from `/api/jobs`) once that passes. With no repository, **Connect GitHub** opens
   `changelog?github=manage`. `releaseFeeds:list` reads it back. What the App forwards is tested in
   `convex/releaseFeeds.test.ts`; `features/releases/github-feeds.mjs` drives the panel (certificate setup as in
   **Link errors**). Connecting a repository needs GitHub, so that journey writes two repositories into the

@@ -23,7 +23,8 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   const standin = createStandin({ origin: ORIGIN, krnlOrigin: new URL(state.url).origin, secrets: [fixtureSecret(ORIGIN)] });
   const personal = standin.personalId('verify.owner@example.com');
   standin.addWorkspace(personal, 'Verify workspace', [sub]);
-  // What the hub sent as GitHub. The stand-in knows neither command, so the proxy answers them as what changed? does.
+  // What the hub sent as GitHub. The stand-in does not know github.capture, so the proxy answers it as what changed? does.
+  // The hub has nothing else to say about a feed: github.feed is recorded only so the journey fails if it is ever sent.
   const said = [];
   const server = https.createServer({ key, cert }, (req, res) => {
     const chunks = [];
@@ -35,7 +36,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
       if (command === 'github.capture' || command === 'github.feed') {
         said.push({ command, args });
         res.writeHead(200, { 'content-type': 'application/json' });
-        res.end(JSON.stringify({ ok: true, data: command === 'github.feed' ? { repository: args.repository } : { captured: 1, already: 0, bots: 0, skipped: 0 } }));
+        res.end(JSON.stringify(command === 'github.feed' ? { ok: false, error: { code: 'unknown_command', message: 'Unknown command' } } : { ok: true, data: { captured: 1, already: 0, bots: 0, skipped: 0 } }));
         return;
       }
       const response = await standin.handle(new Request(`${ORIGIN}${req.url}`, { method: req.method, headers: req.headers, body }));
@@ -100,14 +101,13 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     await region().getByText('2 of 2 repositories send to the log').waitFor();
     await region().getByRole('button', { name: 'Choose' }).click();
     check((await site.inputValue()) === 'pulls' && (await tools.inputValue()) === 'pushes', 'the choices did not survive a reload');
-    const feedWords = () => said.filter((c) => c.command === 'github.feed').map((c) => `${c.args.repository} ${c.args.on}`).sort().join(', ');
-    check(feedWords() === 'krnl/site true, krnl/tools true', `what changed? was told ${feedWords()}`);
 
-    // One change what changed? stopped taking and one on its way, as a long outage leaves them.
+    // One change what changed? stopped taking and one on its way, as a long outage leaves them. The waiting one is not due
+    // yet, so the sweep leaves it be.
     const [feed] = await sql.unsafe(`select id from ${state.schema}.documents where tbl = 'releaseFeeds' and doc->>'githubRepoId' = $1`, [rows[1].id]);
     const capture = { repository: 'krnl/site', event: 'pull', pull: { number: 7, title: 'Faster search', body: '', url: 'https://github.com/krnl/site/pull/7', mergedAt: now } };
     for (const [st, tries] of [['stopped', 5], ['waiting', 1]]) {
-      const r = doc('releaseFeedQueue', { workspaceId, projectId, feedId: feed.id, capture, state: st, tries });
+      const r = doc('releaseFeedQueue', { workspaceId, projectId, feedId: feed.id, capture, state: st, tries, due: now + 60 * 60_000 });
       await sql.unsafe(`insert into ${state.schema}.documents (id, tbl, creation_time, doc) values ($1, $2, $3, $4::text::jsonb)`, [r.id, r.tbl, r.creation_time, JSON.stringify(r.doc)]);
     }
     await page.reload();
@@ -141,8 +141,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     await page.getByText('krnl/tools sends nothing now.').waitFor();
     const after = await rpc('query', 'releaseFeeds:list', { projectId, productId });
     check(after.repos.find((r) => r.fullName === 'krnl/tools').mode === 'off', 'turning a repository off did not save');
-    for (let i = 0; i < 40 && !feedWords().includes('krnl/tools false'); i++) await page.waitForTimeout(250);
-    check(feedWords() === 'krnl/site true, krnl/tools false, krnl/tools true', `what changed? was told ${feedWords()}`);
+    check(!said.some((c) => c.command === 'github.feed'), 'the hub sent github.feed, which what changed? no longer has');
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
     check(overflow <= 0, `the page scrolls sideways by ${overflow}px`);
     await shot('feeds-one-off');

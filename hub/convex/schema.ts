@@ -701,7 +701,12 @@ export default defineSchema({
     capture: v.any(),
     state: v.union(v.literal('waiting'), v.literal('stopped')),
     tries: v.number(),
-  }).index('by_feedId_and_state', ['feedId', 'state']),
+    // When a waiting change is next due to be sent: its try, or its retry, plus time for that try to finish. A try that
+    // was lost (its job failed with the server) is sent again by the sweep once this has passed.
+    due: v.number(),
+  })
+    .index('by_feedId_and_state', ['feedId', 'state'])
+    .index('by_state_and_due', ['state', 'due']),
 
   // A pull request, commit or imported GitHub issue linked to an Atlas issue.
   githubLinks: defineTable({
