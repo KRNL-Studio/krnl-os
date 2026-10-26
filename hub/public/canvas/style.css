@@ -123,6 +123,13 @@ body.dragging .card { transition: none; }
 /* The selected card carries controls that hang outside its edges, so it has to
    sit above its neighbours or they paint over them. */
 .card.sel { outline: max(var(--border), 2px) solid var(--accent); outline-offset: 0; z-index: 5; }
+/* One of several cards selected together: outlined like a selection, with none of the
+   editing handles, since there is no one card to edit. */
+.card.picked { outline: max(var(--border), 2px) solid var(--accent); outline-offset: 0; z-index: 5; }
+#marquee {
+  position: fixed; z-index: 40; pointer-events: none;
+  border: 1px solid var(--accent); background: color-mix(in srgb, var(--accent) 10%, transparent);
+}
 .card.hfixed { overflow: hidden; }
 .card.hfixed.clipped::after {
   content: ""; position: absolute; left: 1px; right: 1px; bottom: 1px; height: 42px;
@@ -501,7 +508,7 @@ body.presenting #keys, body.presenting #hint { display: none !important; }
 body.presenting.idle, body.presenting.idle * { cursor: none !important; }
 body.presenting.idle #presentbar { opacity: 0; pointer-events: none; }
 body.presenting .dot, body.presenting .rz, body.presenting .adder, body.presenting .grip { display: none !important; }
-body.presenting .card.sel { outline: none; }
+body.presenting .card.sel, body.presenting .card.picked { outline: none; }
 
 /* Emphasis: everything else dims back, the focused card lifts, and new content
    arrives rather than appearing. Neighbours fade instead of being cropped at

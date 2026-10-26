@@ -1,5 +1,5 @@
 import { describe, expect, test, vi } from 'vitest';
-import { BoardOutbox, outboxKey, toQueued, type QueuedOp } from '../src/boards/outbox';
+import { BoardOutbox, outboxKey, STUCK_MS, toQueued, type QueuedOp } from '../src/boards/outbox';
 
 function memory(initial: Record<string, string> = {}) {
   const data = new Map(Object.entries(initial));
@@ -101,6 +101,19 @@ describe('board op outbox (BOARD-4, BOARD-7)', () => {
     box.add(Array.from({ length: 250 }, (_, i) => op('h' + i)));
     await vi.waitFor(() => expect(box.pending).toBe(0));
     expect(sizes).toEqual([100, 100, 50]);
+  });
+
+  test('ops count as stuck only after waiting STUCK_MS, so a normal save never shows the banner', async () => {
+    let release = () => {};
+    const box = new BoardOutbox('b1', () => new Promise<void>((resolve) => (release = resolve)), null);
+    expect(box.stuckIn()).toBeNull();
+    const t0 = Date.now();
+    box.add([op('a')]);
+    expect(box.stuckIn(t0)).toBeGreaterThan(STUCK_MS - 100);
+    expect(box.stuckIn(t0 + STUCK_MS + 100)).toBe(0);
+    release();
+    await vi.waitFor(() => expect(box.pending).toBe(0));
+    expect(box.stuckIn(t0 + STUCK_MS + 100)).toBeNull();
   });
 });
 

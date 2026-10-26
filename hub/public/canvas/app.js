@@ -239,6 +239,10 @@ const Atlas = {
   /* Cards this canvas made a moment ago, by id. A card someone else made at the
      same moment lands in the same place, and receive() makes room for one of them. */
   recentCards: new Map(),
+  /* Several cards selected at once, by id: two or more, and then nothing is in `sel`.
+     One card is an ordinary selection, so everything that works on "the selected
+     card" keeps working without knowing this exists. */
+  picked: new Set(),
   listeners: [],
 
   on(fn) { this.listeners.push(fn); },
@@ -267,11 +271,22 @@ const Atlas = {
      piece of text into another land on nothing, and drop whatever was typed next
      onto the canvas as shortcuts. Only the highlight moves. */
   select(cardId, cmpId = null) {
-    if (this.sel.cardId === cardId && this.sel.cmpId === cmpId && !this.sel.arrowId) return;
-    const sameCard = cardId && this.sel.cardId === cardId && !this.sel.arrowId;
+    const many = this.picked.size > 0;
+    this.picked.clear();
+    if (!many && this.sel.cardId === cardId && this.sel.cmpId === cmpId && !this.sel.arrowId) return;
+    const sameCard = !many && cardId && this.sel.cardId === cardId && !this.sel.arrowId;
     this.sel = { cardId, cmpId, arrowId: null };
     if (sameCard && markSelected()) drawSidebar();
     else this.emit();
+  },
+
+  /** Select these cards together. Fewer than two is an ordinary selection. */
+  pick(ids) {
+    const list = [...new Set(ids)].filter(id => this.board.cards.some(c => c.id === id));
+    if (list.length < 2) { this.select(list[0] ?? null, null); return; }
+    this.picked = new Set(list);
+    this.sel = { cardId: null, cmpId: null, arrowId: null };
+    this.emit();
   },
 
   /* `quiet` updates the model and the file but does not redraw.
@@ -382,6 +397,18 @@ const Atlas = {
   /** Send an operation to the record, tagged so receive() knows it when it comes back.
    *  `holder` is the undo or redo entry that carries its inverse. */
   appendOwn(entry, holder) {
+    /* A batch is one undo step here and never reaches the server: its parts are stored
+       as the ordinary operations they are. Each part's inverse lives in the batch's
+       inverse, which runs backwards, so a rebase that rewrites one writes it there. */
+    if (entry.op.type === 'batch') {
+      const n = entry.op.ops.length;
+      entry.op.ops.forEach((op, i) => {
+        const j = n - 1 - i;
+        const slot = { set inverse(v) { holder.inverse.ops[j] = v; } };
+        this.appendOwn({ ...entry, op, inv: entry.inv.ops[j] }, slot);
+      });
+      return;
+    }
     entry.hid = nid('h') + Date.now().toString(36);
     this.ownHist.set(entry.hid, { entry, holder });
     Store.appendHistory(entry);
@@ -408,7 +435,7 @@ const Atlas = {
    *  different order, so two people editing one card's text each saw the other's. */
   receive(entries) {
     let unreadable = 0;
-    const sel = this.sel;
+    const sel = this.sel, picked = [...this.picked];
     for (const e of entries) {
       if (!e) continue;
       // Every entry, ours included, is now folded into the board: the cursor says so.
@@ -437,6 +464,8 @@ const Atlas = {
     for (const own of done.confirmed) this.ownHist.delete(own.hid);
     // Putting changes back on the board selects what they make (createCard does); the selection stays yours.
     this.sel = sel && (!sel.cardId || this.card(sel.cardId)) ? sel : { cardId: null, cmpId: null };
+    this.picked = new Set(picked.filter(id => this.card(id)));
+    if (this.picked.size < 2) this.picked.clear();
     for (const { entry, error } of done.skipped) {
       // One malformed entry is skipped and counted. The rest of the batch still applies.
       unreadable++;
@@ -503,7 +532,7 @@ const Atlas = {
 };
 
 const onBoard = () => UI.route.name === 'board' && !!Atlas.board;
-const BOARD_ONLY = new Set(['undo', 'redo', 'delete', 'deleteCard', 'duplicate', 'newCard',
+const BOARD_ONLY = new Set(['undo', 'redo', 'delete', 'deleteCard', 'duplicate', 'newCard', 'selectAll',
   'present', 'tidy', 'arrange', 'fit', 'zoomIn', 'zoomOut', 'zoom100', 'toggleSide',
   'toggleFlow', 'togglePush', 'toggleWrap', 'resetType', 'clearOverrides', 'newWidget', 'reveal']);
 const QUIET = new Set(['undo', 'redo', 'delete', 'deleteCard']);
@@ -514,6 +543,7 @@ const LABELS = {
   moveComponent: 'Reorder component', placeComponent: 'Move component', patchComponent: 'Edit component',
   createCard: 'New card', deleteCard: 'Delete card', setTheme: 'Theme', setBoard: 'Board',
   createArrow: 'Connect cards', deleteArrow: 'Remove arrow', moveCards: 'Move cards',
+  batch: 'Change cards',
 };
 
 const OPS = {
@@ -554,6 +584,7 @@ const OPS = {
     const list = parent ? (parent.children ||= []) : c.components;
     list.splice(op.index == null ? list.length : op.index, 0, op.component);
     A.sel = { cardId: op.cardId, cmpId: op.component.id };
+    A.picked.clear();
     return { type: 'removeComponent', cardId: op.cardId, cmpId: op.component.id };
   },
   removeComponent(A, op) {
@@ -616,6 +647,7 @@ const OPS = {
       }
     }
     A.sel = { cardId: op.card.id, cmpId: null };
+    A.picked.clear();
     return { type: 'deleteCard', cardId: op.card.id };
   },
   deleteCard(A, op) {
@@ -639,7 +671,12 @@ const OPS = {
     }
     A.board.arrows = arrows;
     if (A.sel.cardId === op.cardId) A.sel = { cardId: null, cmpId: null };
+    A.picked.delete(op.cardId);
     return { type: 'createCard', parentId: f.parent?.id ?? null, index, card: f.card, arrows: orphaned };
+  },
+  /** Several changes as one undo step. Only this canvas sees it whole: appendOwn stores the parts. */
+  batch(A, op) {
+    return { type: 'batch', ops: op.ops.map(o => OPS[o.type](A, o)).reverse() };
   },
   createArrow(A, op) {
     const list = A.board.arrows = A.board.arrows || [];
@@ -754,6 +791,7 @@ async function openBoard(path) {
   forgetRoutes();
   await loadSizes();
   Atlas.sel = { cardId: null, cmpId: null };
+  Atlas.picked.clear();
   hydrateHistory(r.history);
   // Once the log grows past its bound, fold everything older than the recent tail
   // into a single snapshot line. History before that point collapses to "restore
@@ -1522,13 +1560,14 @@ function componentHTML(k, selected, selectedId, editable = false) {
   }
 }
 
-function cardHTML(c, nested = false) {
+function cardHTML(c, nested = false, placed = !nested) {
   const chrome = c.chrome.background || c.chrome.border;
   const dark = c.chrome.background && DARK_FILLS.has(c.chrome.fill);
   const cls = ['card',
     c.chrome.background ? 'bg' : '', c.chrome.border ? 'bd' : '',
     chrome ? '' : 'bare', dark ? 'dark' : '',
     Atlas.sel.cardId === c.id ? 'sel' : '',
+    Atlas.picked.has(c.id) ? 'picked' : '',
     c.height.mode === 'fixed' ? 'hfixed' : '',
   ].filter(Boolean).join(' ');
 
@@ -1539,7 +1578,7 @@ function cardHTML(c, nested = false) {
   const tilt = jit ? (((h & 1) ? 1 : -1) * (0.45 + 0.55 * ((h >> 1) % 1000) / 1000) * jit).toFixed(2) : 0;
 
   const style = [
-    nested ? '' : `left:${c.x}px`, nested ? '' : `top:${c.y}px`,
+    placed ? `left:${c.x}px` : '', placed ? `top:${c.y}px` : '',
     tilt ? `transform:rotate(${tilt}deg)` : '',
     `--fill:var(${FILLS[c.chrome.fill] || FILLS.white})`,
     `--stroke:${dark ? 'rgba(255,255,255,.16)' : 'var(--line)'}`,
@@ -1593,7 +1632,6 @@ const KEEP_MARGIN = 2600;      // and do not unmount until this far out
 const virtualising = () => Atlas.board && Atlas.board.cards.length > VIRTUALISE_ABOVE;
 const sizeCache = new Map();   // cardId -> { key, w, h }
 const mountedEls = new Map();  // cardId -> element
-const elPool = [];
 let pinned = new Set();   // cards that must stay mounted regardless of the camera
 
 /** What a card's measured size depends on. */
@@ -1608,8 +1646,6 @@ function sizeKey(c) {
                     (x.children || []).map(own)];
   return JSON.stringify([own(c), Atlas.board.theme, Atlas.board.type]);
 }
-
-function takeEl() { return elPool.pop() || document.createElement('div'); }
 
 /* The size cache is derived and disposable, but rebuilding it means laying out
    every card on the board, which on 2,000 cards costs three seconds and leaves
@@ -1640,25 +1676,50 @@ function scheduleSizeSave() {
   }, 1500);
 }
 
+/* The markup each mounted card was last built from, without its position.
+   A redraw used to throw away every card and build them all again, so clicking
+   one card to select it rebuilt the whole board. Now a card whose markup has not
+   changed keeps its element and only moves; the ones that changed (the card that
+   was edited, the one losing the selection and the one gaining it) are rebuilt. */
+const mountedHtml = new Map();
+
 function mountCard(c, vp) {
+  const html = cardHTML(c, false, false);
   let el = mountedEls.get(c.id);
-  if (!el) { el = takeEl(); mountedEls.set(c.id, el); vp.appendChild(el); }
-  const html = cardHTML(c);
-  // Replace in place so the pooled node keeps its position in the viewport.
-  const tmp = document.createElement('div');
-  tmp.innerHTML = html;
-  const fresh = tmp.firstElementChild;
-  el.replaceWith(fresh);
-  mountedEls.set(c.id, fresh);
-  return fresh;
+  if (!el || !el.isConnected || mountedHtml.get(c.id) !== html) {
+    const tmp = document.createElement('div');
+    tmp.innerHTML = html;
+    const fresh = tmp.firstElementChild;
+    if (el && el.isConnected) el.replaceWith(fresh);
+    else vp.appendChild(fresh);
+    el = fresh;
+    mountedEls.set(c.id, el);
+    mountedHtml.set(c.id, html);
+  }
+  el.style.left = c.x + 'px';
+  el.style.top = c.y + 'px';
+  return el;
 }
 
 function unmountCard(id) {
   const el = mountedEls.get(id);
+  mountedHtml.delete(id);
   if (!el) return;
   el.remove();
-  if (elPool.length < 80) elPool.push(el);
   mountedEls.delete(id);
+}
+
+/** Cards later in the board draw on top: keep the DOM in the board's order. */
+function orderMounted(vp) {
+  let prev = vp.querySelector(':scope > #wires');
+  for (const c of Atlas.board.cards) {
+    const el = mountedEls.get(c.id);
+    if (!el) continue;
+    if (prev ? prev.nextElementSibling !== el : vp.firstElementChild !== el) {
+      if (prev) prev.after(el); else vp.prepend(el);
+    }
+    prev = el;
+  }
 }
 
 /** Cards whose rectangle falls within a margin of the viewport. */
@@ -1704,8 +1765,10 @@ function measureAll() {
   scheduleSizeSave();
 }
 
-/** Bring the DOM in line with what is actually on screen. */
-function syncMounted() {
+/** Bring the DOM in line with what is actually on screen. A camera move only
+    mounts what came into view; a redraw (`refresh`) also rebuilds cards whose
+    markup changed. */
+function syncMounted(refresh = false) {
   const vp = document.getElementById('viewport');
   if (!vp) return;
   const need = cardsNear(MOUNT_MARGIN);
@@ -1715,16 +1778,34 @@ function syncMounted() {
   for (const id of pinned) { need.add(id); keep.add(id); }
 
   for (const id of [...mountedEls.keys()]) if (!keep.has(id)) unmountCard(id);
-  for (const id of need) {
-    if (mountedEls.has(id)) continue;
+  let added = false;
+  for (const id of refresh ? keep : need) {
+    if (!refresh && mountedEls.has(id)) continue;
+    // A refresh rebuilds what is already mounted, and mounts only what is near.
+    if (refresh && !mountedEls.has(id) && !need.has(id)) continue;
     const c = Atlas.card(id);
-    if (c) mountCard(c, vp);
+    if (!c) continue;
+    if (!mountedEls.has(id)) added = true;
+    mountCard(c, vp);
   }
+  if (added || refresh) orderMounted(vp);
 }
 
 let renderSeq = 0;
 
+/* A redraw can start another one from inside itself: replacing the card whose text
+   has the caret blurs it, the blur saves the text, and saving redraws. The inner one
+   would rebuild the very element the outer one is in the middle of replacing, so it
+   waits and runs once the outer one is done. */
+let rendering = false, renderAgain = false;
 function render() {
+  if (rendering) { renderAgain = true; return; }
+  rendering = true;
+  try { draw(); } finally { rendering = false; }
+  if (renderAgain) { renderAgain = false; render(); }
+}
+
+function draw() {
   /* Nothing to draw with no board, and nothing worth drawing while another
      screen is in front: the stage is `display:none` then, so every card measures
      zero and the size cache would fill up with rubbish. Coming back to a board
@@ -1732,12 +1813,10 @@ function render() {
   if (!Atlas.board || document.body.dataset.route !== 'board') return;
   renderSeq++;
   const vp = document.getElementById('viewport');
-  const caret = editingCaret();   // the rebuild below is about to throw it away
-  vp.innerHTML = '<svg id="wires"></svg>';
-  mountedEls.clear();
-  elPool.length = 0;
+  const caret = editingCaret();   // the card being typed in may be rebuilt below
+  if (!vp.querySelector(':scope > #wires')) vp.insertAdjacentHTML('afterbegin', '<svg id="wires"></svg>');
   measureAll();
-  syncMounted();
+  syncMounted(true);
   if (placeUnpositioned()) { positionAll(); measure(); save(); }
   if (pendingReflow) {
     pendingReflow = false;
@@ -1759,9 +1838,9 @@ function render() {
   if (fb) {
     fb.classList.toggle('on', flowOn());
     fb.textContent = flowOn() ? 'Layout on' : 'Layout off';
-    fb.title = flowOn()
-      ? 'Connected cards are held in the layout. Click to place them freely. (⌥⌘L)'
-      : 'Place cards freely. Click to lay them out along the arrows. (⌥⌘L)';
+    fb.title = (flowOn()
+      ? 'Connected cards are held in the layout. Click to place them freely.'
+      : 'Place cards freely. Click to lay them out along the arrows.') + ` (${shortcutFor('toggleFlow')})`;
   }
   renderArrows();
   drawSidebar();
@@ -2546,6 +2625,21 @@ function boardPanel() {
 
 function selectionPanel() {
   const c = Atlas.sc, k = Atlas.sk;
+  if (Atlas.picked.size) {
+    const n = Atlas.picked.size;
+    const swatches = Object.keys(FILLS).map(f =>
+      `<button class="sw" data-fillall="${f}" style="background:var(${FILLS[f]})" title="${f}"></button>`).join('');
+    return `<div class="sec"><h3>${n} cards selected</h3>
+      <div class="muted">Drag any of them to move them together. Shift-click adds or removes a card, and Esc lets go of them all.</div></div>
+      <div class="sec"><div class="field"><label>Colour</label><div class="grow swrow">${swatches}</div></div></div>
+      <div class="sec">
+        <h3>Card actions</h3>
+        <div class="field"><div class="grow">
+          <button class="b" style="flex:1" data-act="duplicate">Duplicate</button>
+          <button class="b danger" style="flex:1" data-act="deleteCard">Delete</button>
+        </div></div>
+      </div>`;
+  }
   if (!c) {
     return `<div class="sec"><h3>Nothing selected</h3>
       <div class="muted">Click a card to edit it. Click again inside it to select one component.
@@ -2770,6 +2864,10 @@ function wireSidebar() {
   });
   body.querySelectorAll('[data-fill]').forEach(b => b.onclick = () =>
     Atlas.apply({ type: 'setChrome', cardId: c().id, patch: { fill: b.dataset.fill } }));
+  body.querySelectorAll('[data-fillall]').forEach(b => b.onclick = () =>
+    Atlas.apply({ type: 'batch', ops: actedOn().map(card =>
+      ({ type: 'setChrome', cardId: card.id, patch: { background: true, fill: b.dataset.fillall } })) },
+    { label: 'Card style' }));
 
   body.querySelectorAll('[data-size]').forEach(b => b.onclick = () => {
     const [axis, mode] = b.dataset.size.split(':');
@@ -3043,21 +3141,63 @@ const MENU = {
     if (kind === 'image') chooseImageFor(card.id, cmp.id);
     else typeIn(card.id);
   },
+  /* Duplicating several cards copies the arrows between them too, so a group comes
+     out wired the way it went in. The copies are what is selected afterwards. */
   duplicate: () => {
-    const c = Atlas.sc; if (!c) return;
-    const copy = JSON.parse(JSON.stringify(c));
-    const rename = x => { x.id = nid('c'); x.components.forEach(k => k.id = nid('k')); x.children.forEach(rename); };
-    rename(copy); copy.x += 30; copy.y += 30;
-    Atlas.apply({ type: 'createCard', parentId: null, card: copy });
+    const cards = actedOn();
+    if (!cards.length) return;
+    const ids = new Map();
+    const rename = x => {
+      const id = nid('c');
+      ids.set(x.id, id);
+      x.id = id; x.components.forEach(k => k.id = nid('k')); x.children.forEach(rename);
+    };
+    const ops = cards.map(c => {
+      const copy = JSON.parse(JSON.stringify(c));
+      rename(copy); copy.x += 30; copy.y += 30;
+      return { type: 'createCard', parentId: null, card: copy };
+    });
+    for (const a of Atlas.board.arrows || []) {
+      if (ids.has(a.from.cardId) && ids.has(a.to.cardId)) {
+        ops.push({ type: 'createArrow', arrow: { ...JSON.parse(JSON.stringify(a)), id: nid('a'),
+          from: { ...a.from, cardId: ids.get(a.from.cardId) }, to: { ...a.to, cardId: ids.get(a.to.cardId) } } });
+      }
+    }
+    if (ops.length === 1) { Atlas.apply(ops[0], { label: 'Duplicate card' }); return; }
+    Atlas.apply({ type: 'batch', ops }, { label: cards.length === 1 ? 'Duplicate card' : `Duplicate ${cards.length} cards` });
+    Atlas.pick(ops.filter(o => o.type === 'createCard').map(o => o.card.id));
   },
-  deleteCard: () => { const c = Atlas.sc; if (c) Atlas.apply({ type: 'deleteCard', cardId: c.id }); },
+  deleteCard: () => deleteCards(actedOn()),
+  selectAll: () => Atlas.pick(Atlas.board.cards.map(c => c.id)),
   delete: () => {
+    if (Atlas.picked.size) { deleteCards(actedOn()); return; }
     if (Atlas.sel.arrowId) { Atlas.apply({ type: 'deleteArrow', arrowId: Atlas.sel.arrowId }); return; }
     const c = Atlas.sc, k = Atlas.sk;
     if (k) Atlas.apply({ type: 'removeComponent', cardId: c.id, cmpId: k.id });
     else if (c) Atlas.apply({ type: 'deleteCard', cardId: c.id });
   },
 };
+
+/** The cards a command acts on: the ones picked together, or the selected card. */
+function actedOn() {
+  if (Atlas.picked.size) return [...Atlas.picked].map(id => Atlas.card(id)).filter(Boolean);
+  return Atlas.sc ? [Atlas.sc] : [];
+}
+
+/** Delete cards as one undo step. */
+function deleteCards(cards) {
+  if (!cards.length) return;
+  if (cards.length === 1) { Atlas.apply({ type: 'deleteCard', cardId: cards[0].id }); return; }
+  Atlas.apply({ type: 'batch', ops: cards.map(c => ({ type: 'deleteCard', cardId: c.id })) },
+              { label: `Delete ${cards.length} cards` });
+}
+
+/** The card on the board itself that holds this one, which may be the card. */
+function rootCardId(id) {
+  let f = Atlas.find(id);
+  while (f?.parent) f = Atlas.find(f.parent.id);
+  return f?.card.id ?? null;
+}
 
 // ---------------------------------------------------------------- editing
 
@@ -3351,6 +3491,7 @@ function wire() {
   let pushAxis = new Map();
   let pushedNow = new Set();
   let dragCmp = null;
+  let box = null;            // the selection box being drawn: { x, y, base, hits, el }
 
   // A phone is a viewing surface. Touch gestures move the camera and never edit cards.
   const fingers = new Map();
@@ -3369,12 +3510,24 @@ function wire() {
      here, because the touch branch below returns before the mouse logic runs. */
   const taps = new Map();
   stage.addEventListener('pointercancel', e => {
+    if (box) { box.el?.remove(); box = null; mode = null; }
     taps.delete(e.pointerId);
     if (fingers.delete(e.pointerId)) beginGesture();
   });
 
+  /* How many presses in a row this one is. Safari puts it on the pointer event;
+     Chrome always says 0, which left double-click doing nothing there. */
+  let lastPress = { t: -1e9, x: 0, y: 0, n: 0 };
+  const pressCount = e => {
+    const near = Math.hypot(e.clientX - lastPress.x, e.clientY - lastPress.y) < 6;
+    const n = e.detail || (near && e.timeStamp - lastPress.t < 450 ? lastPress.n + 1 : 1);
+    lastPress = { t: e.timeStamp, x: e.clientX, y: e.clientY, n };
+    return n;
+  };
+
   stage.addEventListener('pointerdown', e => {
     if (!onBoard()) return;
+    const presses = e.pointerType === 'touch' ? 1 : pressCount(e);
     if (e.pointerType === 'touch' && matchMedia('(pointer: coarse)').matches) {
       e.preventDefault();
       // A second finger means a gesture, not a tap.
@@ -3388,7 +3541,12 @@ function wire() {
     if (e.target.closest('#side, #status, #toggleSide')) return;
     if (!e.target.hasAttribute('contenteditable')) commitEdit();
 
-    if (spaceHeld) {
+    /* Space, the middle button and the right button all pan, from anywhere, as in
+       every other canvas tool: the left button on empty canvas draws a selection box.
+       Right-clicking into text being written keeps the browser's own menu. */
+    const panButton = e.button === 1 || (e.button === 2 && !e.target.hasAttribute('contenteditable'));
+    if (spaceHeld || panButton) {
+      if (panButton) { e.preventDefault(); stage.classList.add('panning'); }
       mode = 'pan'; start = { x: camera.x, y: camera.y };
       sx = e.clientX; sy = e.clientY;
       stage.setPointerCapture(e.pointerId);
@@ -3418,7 +3576,7 @@ function wire() {
     }
 
     const goBoard = e.target.closest('[data-goboard]');
-    if (goBoard && goBoard.dataset.goboard && e.detail === 2) {
+    if (goBoard && goBoard.dataset.goboard && presses === 2) {
       const target = UI.lib.index.find(b => b.id === goBoard.dataset.goboard);
       if (target) { UI.go('board', { path: target.path }); return; }
       flash('That board is no longer in the library');
@@ -3427,7 +3585,7 @@ function wire() {
 
     // Clicking an arrow selects it, so it can be removed.
     const wire = e.target.closest('[data-arrow]');
-    if (wire) { Atlas.sel = { cardId: null, cmpId: null, arrowId: wire.dataset.arrow }; Atlas.emit(); return; }
+    if (wire) { Atlas.picked.clear(); Atlas.sel = { cardId: null, cmpId: null, arrowId: wire.dataset.arrow }; Atlas.emit(); return; }
 
     if (rz && Atlas.sc) {
       target = Atlas.sc;
@@ -3523,6 +3681,24 @@ function wire() {
 
     if (cardEl) {
       const cardId = cardEl.dataset.c;
+      const top = rootCardId(cardId);
+      // Shift-click adds a card to the selection or takes it out. In text being
+      // written it extends the text selection instead, as it does everywhere.
+      if (e.shiftKey && top && !e.target.hasAttribute('contenteditable')) {
+        const now = new Set(Atlas.picked.size ? Atlas.picked : Atlas.sc ? [rootCardId(Atlas.sc.id)] : []);
+        if (now.has(top)) now.delete(top); else now.add(top);
+        Atlas.pick([...now]);
+        return;
+      }
+      // Pressing on one of several selected cards picks them all up together.
+      if (Atlas.picked.has(top)) {
+        target = Atlas.card(top);
+        startPositions = new Map([...Atlas.picked].map(id => [id, { x: Atlas.card(id).x, y: Atlas.card(id).y }]));
+        mode = 'many';
+        document.body.classList.add('dragging');
+        stage.setPointerCapture(e.pointerId);
+        return;
+      }
       const cmpEl = e.target.closest('[data-k]');
       const already = Atlas.sel.cardId === cardId;
       /* Clicking inside a card that is already selected means "edit this", so the
@@ -3556,7 +3732,7 @@ function wire() {
     /* Double-clicking empty canvas makes a card there, with the caret in it.
        On an infinite canvas the gesture for "something goes here" is pointing at
        where it goes; having to find a button in a bar first is the step. */
-    if (e.detail === 2) {
+    if (presses === 2) {
       const p = camera.toBoard(e.clientX, e.clientY);
       const fresh = blankCard(p.x - DEFAULT_W / 2, p.y - 30);
       Atlas.apply({ type: 'createCard', parentId: null, card: fresh });
@@ -3565,10 +3741,28 @@ function wire() {
       return;
     }
 
-    Atlas.select(null, null);
-    mode = 'pan'; start = { x: camera.x, y: camera.y };
-    stage.classList.add('panning');
+    /* Dragging on empty canvas draws a box, and the cards it touches are selected
+       together; with Shift they join what is already selected. Presenting, and on a
+       board you can only view, the drag still pans: there is nothing to select for. */
+    if (Present.on || window.READONLY) {
+      Atlas.select(null, null);
+      mode = 'pan'; start = { x: camera.x, y: camera.y };
+      stage.classList.add('panning');
+      stage.setPointerCapture(e.pointerId);
+      return;
+    }
+    const base = !e.shiftKey ? [] : Atlas.picked.size ? [...Atlas.picked] : Atlas.sc ? [rootCardId(Atlas.sc.id)] : [];
+    if (!e.shiftKey) Atlas.select(null, null);
+    box = { x: e.clientX, y: e.clientY, base: new Set(base), hits: new Set(base), el: null };
+    mode = 'box';
     stage.setPointerCapture(e.pointerId);
+  });
+
+  // The right button pans, so the browser's menu (Back, Reload, Inspect) stays out
+  // of the way on the canvas. Text keeps it: that is where spelling and paste live.
+  stage.addEventListener('contextmenu', e => {
+    if (!onBoard() || e.target.closest('[contenteditable], input, textarea, select, #side')) return;
+    e.preventDefault();
   });
 
   stage.addEventListener('pointermove', e => {
@@ -3606,6 +3800,34 @@ function wire() {
     }
 
     if (mode === 'pan') { camera.x = start.x + dx; camera.y = start.y + dy; camera.apply(); return; }
+
+    if (mode === 'box') {
+      if (!box.el && Math.hypot(dx, dy) < 4) return;
+      if (!box.el) { box.el = document.createElement('div'); box.el.id = 'marquee'; document.body.appendChild(box.el); }
+      const x0 = Math.min(box.x, e.clientX), y0 = Math.min(box.y, e.clientY);
+      const x1 = Math.max(box.x, e.clientX), y1 = Math.max(box.y, e.clientY);
+      Object.assign(box.el.style, { left: x0 + 'px', top: y0 + 'px', width: x1 - x0 + 'px', height: y1 - y0 + 'px' });
+      const a = camera.toBoard(x0, y0), b = camera.toBoard(x1, y1);
+      const hits = new Set(box.base);
+      for (const c of Atlas.board.cards) {
+        const r = rectOf(c);
+        if (r.x < b.x && r.x + r.w > a.x && r.y < b.y && r.y + r.h > a.y) hits.add(c.id);
+      }
+      // Shown as the box grows, straight on the cards: the model is set once, at the end.
+      for (const id of new Set([...hits, ...box.hits])) mountedEls.get(id)?.classList.toggle('picked', hits.has(id));
+      box.hits = hits;
+      return;
+    }
+
+    if (mode === 'many') {
+      const mx = Math.round(dx / camera.z), my = Math.round(dy / camera.z);
+      for (const [id, p] of startPositions) {
+        const c = Atlas.card(id);
+        if (c) { c.x = p.x + mx; c.y = p.y + my; paintCard(id); }
+      }
+      queueArrows();
+      return;
+    }
 
     if (mode === 'move') {
       target.x = Math.round(start.x + dx / camera.z);
@@ -3688,6 +3910,34 @@ function wire() {
       mode = null; target = null;
       try { stage.releasePointerCapture(e.pointerId); } catch {}
       return;
+    }
+
+    if (mode === 'box') {
+      box.el?.remove();
+      if (box.el) Atlas.pick([...box.hits]);
+      box = null;
+    }
+
+    if (mode === 'many' && target) {
+      const moved = [...startPositions].some(([id, p]) => { const c = Atlas.card(id); return c && (c.x !== p.x || c.y !== p.y); });
+      if (!moved) {
+        // A click on one of them, without dragging, picks that one on its own.
+        Atlas.select(target.id, null);
+      } else {
+        // Nothing is shoved aside: a group lands exactly where it was dropped. With
+        // the layout on, connected cards stay where the layout holds them.
+        const held = flowOn() ? flowedIds() : new Set();
+        const finals = [];
+        for (const [id, p] of startPositions) {
+          const c = Atlas.card(id);
+          if (!c) continue;
+          if (!held.has(id)) finals.push({ cardId: id, x: c.x, y: c.y });
+          c.x = p.x; c.y = p.y;
+        }
+        if (finals.length) Atlas.apply({ type: 'moveCards', moves: finals }, { reflow: flowOn(), label: 'Move cards' });
+        else { positionAll(); renderArrows(); }
+        if (finals.length < startPositions.size) flash('The layout holds connected cards. Switch to free placement to move them.');
+      }
     }
 
     if (mode === 'move' && target) {
@@ -3883,6 +4133,12 @@ function wire() {
     const card = Atlas.sc, cmp = Atlas.sk;
 
     if (meta && e.key.toLowerCase() === 'z') { e.preventDefault(); e.shiftKey ? Atlas.redo() : Atlas.undo(); return; }
+    const bound = bindingFor(e);
+    if (bound) {
+      e.preventDefault();
+      if (!e.repeat) runCommand(bound.cmd);
+      return;
+    }
     // The layout toggle is a menu item like every other command, so the shortcut
     // lives there. Binding it here as well only shadowed it.
 
@@ -3918,6 +4174,18 @@ function wire() {
       const dir = e.key.slice(5).toLowerCase();
       const next = nearestCard(card, dir);
       if (next) { Atlas.select(next.id, null); camera.reveal(next); }
+      return;
+    }
+
+    // Arrow keys nudge several selected cards together, as one undo step per run.
+    if (/^Arrow/.test(e.key) && !meta && Atlas.picked.size) {
+      e.preventDefault();
+      const step = e.shiftKey ? 26 : 1;
+      const dx = (e.key === 'ArrowRight' ? step : e.key === 'ArrowLeft' ? -step : 0);
+      const dy = (e.key === 'ArrowDown' ? step : e.key === 'ArrowUp' ? -step : 0);
+      const cards = actedOn();
+      Atlas.apply({ type: 'moveCards', moves: cards.map(c => ({ cardId: c.id, x: c.x + dx, y: c.y + dy })) },
+                  { reflow: false, label: 'Nudge cards', coalesce: 'nudge:' + cards.map(c => c.id).join(',') });
       return;
     }
 
@@ -4122,14 +4390,82 @@ function clearInsertion() { document.getElementById('insertline')?.remove(); }
  * this — in tooltips, and in a menu bar you have to go looking through — which is
  * the same as not existing: nobody found them, so the whole board was driven by
  * dragging. */
+const MAC = /Mac|iPhone|iPad|iPod/.test(navigator.platform || navigator.userAgent);
+
+/* Every command with a key, once. The key handler, the list of keys and the tooltips
+ * all read this, so a key cannot be shown without working. That had happened: the list
+ * was written for the desktop app's menu bar, and on the web nothing was listening.
+ *
+ * `mod` is ⌘ on a Mac and Ctrl elsewhere. Letters match the character typed, so they
+ * follow the keyboard layout; digits and symbols match the key's place, so ⇧ 1 is still
+ * 1. Keys a browser keeps for itself are avoided: Ctrl+Shift+T reopens a tab and Ctrl+1
+ * switches to one, so tidying and zooming use keys a page is allowed to have. */
+const BINDINGS = [
+  { cmd: 'add:text', key: 'n' },
+  { cmd: 'add:title', key: 'h' },
+  { cmd: 'add:bullets', key: 'l' },
+  { cmd: 'add:checklist', key: 'k' },
+  { cmd: 'add:image', key: 'i' },
+  { cmd: 'newCard', key: 'enter', mod: true },
+  { cmd: 'duplicate', key: 'd', mod: true },
+  { cmd: 'selectAll', key: 'a', mod: true },
+  { cmd: 'zoomIn', code: 'Equal', mod: true },
+  { cmd: 'zoomOut', code: 'Minus', mod: true },
+  { cmd: 'fit', code: 'Digit1', shift: true },
+  { cmd: 'zoom100', code: 'Digit0', shift: true },
+  { cmd: 'tidy', key: 't', shift: true },
+  { cmd: 'toggleFlow', key: 'l', shift: true },
+  { cmd: 'present', key: 'p', mod: true, shift: true },
+  { cmd: 'toggleSide', code: 'Backslash', mod: true },
+];
+
+const bindingFor = e => BINDINGS.find(b =>
+  (b.key ? e.key.toLowerCase() === b.key : e.code === b.code) &&
+  !!b.mod === (e.metaKey || e.ctrlKey) && !!b.shift === e.shiftKey && !e.altKey);
+
+/** How a key is written on this computer: ⌘ ⇧ on a Mac, Ctrl and Shift elsewhere. */
+function keyText(text) {
+  return MAC ? text : text.replace(/⌘ ?/g, 'Ctrl+').replace(/⇧ ?/g, 'Shift+').replace(/⌥ ?/g, 'Alt+');
+}
+function shortcutFor(cmd) {
+  const b = BINDINGS.find(x => x.cmd === cmd);
+  if (!b) return '';
+  const name = b.key === 'enter' ? '↩' : b.key ? b.key.toUpperCase()
+    : { Equal: '=', Minus: '−', Backslash: '\\', Digit0: '0', Digit1: '1' }[b.code];
+  return keyText([b.mod ? '⌘ ' : '', b.shift ? '⇧ ' : '', name].join(''));
+}
+
+/** Run a command by name, from a key or a button. */
+function runCommand(cmd) {
+  if (cmd.startsWith('add:')) MENU.add(cmd.slice(4));
+  else Atlas.menu(cmd);
+}
+
+/* Tooltips say the key from BINDINGS, so they are right on every computer and cannot
+   name a key that does nothing. */
+function labelShortcuts() {
+  const label = (el, cmd) => {
+    const key = shortcutFor(cmd);
+    const base = (el.getAttribute('title') || '').replace(/\s*\([^)]*\)$/, '');
+    if (base) el.setAttribute('title', key ? `${base} (${key})` : base);
+  };
+  document.querySelectorAll('#tools [data-tool]').forEach(el => label(el, 'add:' + el.dataset.tool));
+  document.querySelectorAll('#status [data-act]').forEach(el => label(el, el.dataset.act));
+  const side = document.getElementById('toggleSide');
+  if (side) label(side, 'toggleSide');
+}
+
+// A row's key is a command from BINDINGS, or written out when it is not a single key.
 const KEYS = [
   ['Getting around', [
-    ['Move around the board', 'drag, or Space + drag'],
+    ['Move around the board', 'Space + drag'],
+    ['Or with the mouse', 'right-drag'],
     ['Pan with the keys', '← ↑ → ↓'],
     ['Jump to the next card', '⌥ ← ↑ → ↓'],
-    ['Zoom', '⌘ = / ⌘ −'],
-    ['Fit the whole board', '⌘ 0'],
-    ['Actual size', '⌘ 1'],
+    ['Zoom in', 'zoomIn'],
+    ['Zoom out', 'zoomOut'],
+    ['Fit the whole board', 'fit'],
+    ['Actual size', 'zoom100'],
   ]],
   ['Writing', [
     ['Edit the selected card', '↩'],
@@ -4140,20 +4476,28 @@ const KEYS = [
     ['Stop editing', 'esc'],
   ]],
   ['Building', [
-    ['New card', '⌘ ↩'],
-    ['Duplicate card', '⌘ D'],
-    ['Delete what is selected', '⌘ ⌫'],
-    ['Move the selected card', '← ↑ → ↓'],
-    ['Move it further', '⇧ + arrows'],
+    ['Add a note', 'add:text'],
+    ['Add a heading', 'add:title'],
+    ['Add a list', 'add:bullets'],
+    ['Add a checklist', 'add:checklist'],
+    ['Add an image', 'add:image'],
+    ['New card', 'newCard'],
+    ['Duplicate', 'duplicate'],
+    ['Delete what is selected', '⌫'],
+    ['Delete the part you are writing in', '⌘ ⌫'],
+    ['Select with a box', 'drag on the canvas'],
+    ['Add a card to the selection', '⇧ click'],
+    ['Select every card', 'selectAll'],
+    ['Move the selected cards', '← ↑ → ↓'],
+    ['Move them further', '⇧ + arrows'],
     ['Reorder a part', '⌘ ↑ / ⌘ ↓'],
   ]],
   ['The board', [
     ['Undo / redo', '⌘ Z / ⇧ ⌘ Z'],
-    ['Tidy the board', '⇧ ⌘ T'],
-    ['Layout on or off', '⌥ ⌘ L'],
-    ['Present', '⇧ ⌘ P'],
-    ['Library', '⇧ ⌘ L'],
-    ['Sidebar', '⌘ \\'],
+    ['Tidy the board', 'tidy'],
+    ['Layout on or off', 'toggleFlow'],
+    ['Present', 'present'],
+    ['Sidebar', 'toggleSide'],
     ['This list', '?'],
   ]],
 ];
@@ -4163,7 +4507,7 @@ function drawKeys() {
   if (!body || body.dataset.built) return;
   body.dataset.built = '1';
   body.innerHTML = KEYS.map(([group, rows]) => `<h4>${esc(group)}</h4>` + rows.map(([what, key]) =>
-    `<div class="krow"><span>${esc(what)}</span><kbd>${esc(key)}</kbd></div>`).join('')).join('');
+    `<div class="krow"><span>${esc(what)}</span><kbd>${esc(shortcutFor(key) || keyText(key))}</kbd></div>`).join('')).join('');
 }
 
 function showKeys(on) {
@@ -4241,6 +4585,7 @@ async function boot() {
   document.getElementById('keysHead').onclick = () => showKeys();
   document.getElementById('keysBtn').onclick = () => showKeys();
   document.querySelectorAll('#tools [data-tool]').forEach((b) => { b.onclick = () => MENU.add(b.dataset.tool); });
+  labelShortcuts();
 
   Bridge.on('ops', ({ entries, initial }) => {
     // Each entry is read on its own: one damaged entry must not cost its neighbours.

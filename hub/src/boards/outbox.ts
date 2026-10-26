@@ -19,6 +19,10 @@ export type OutboxStorage = Pick<Storage, 'getItem' | 'setItem' | 'removeItem'>;
 const BATCH = 100; // the server accepts 200 per call; leave headroom
 const RETRY_MIN_MS = 1_000;
 const RETRY_MAX_MS = 60_000;
+/* How long ops wait before the page says so. A change normally lands in a fraction of a
+   second, and announcing every one put a banner above the board for that moment: the
+   board jumped down and back on every edit, and a click aimed at a card hit the canvas. */
+export const STUCK_MS = 3_000;
 
 export const outboxKey = (boardId: string) => `atlas.canvas.outbox.${boardId}`;
 
@@ -40,6 +44,7 @@ export class BoardOutbox {
   private running = false;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private delay = RETRY_MIN_MS;
+  private since: number | null = null;
   lastError: string | null = null;
   private listeners = new Set<() => void>();
 
@@ -57,6 +62,12 @@ export class BoardOutbox {
     return this.queue.length;
   }
 
+  /** Milliseconds until the waiting ops count as stuck: 0 once they are, null when nothing waits. */
+  stuckIn(now = Date.now()): number | null {
+    if (!this.queue.length || this.since === null) return null;
+    return Math.max(0, this.since + STUCK_MS - now);
+  }
+
   subscribe(fn: () => void): () => void {
     this.listeners.add(fn);
     return () => {
@@ -71,6 +82,7 @@ export class BoardOutbox {
   /** Add ops and start sending. An op already queued is not queued twice. */
   add(entries: QueuedOp[]): void {
     let added = 0;
+    if (!this.queue.length) this.since = Date.now();
     for (const e of entries) {
       if (this.known.has(e.hid)) continue;
       this.known.add(e.hid);
@@ -105,6 +117,7 @@ export class BoardOutbox {
           this.queue.push(e);
         }
       }
+      if (this.queue.length) this.since = Date.now();
     } catch {
       // Unreadable storage is not a reason to stop the page working.
     }
@@ -134,6 +147,7 @@ export class BoardOutbox {
           return;
         }
         this.queue.splice(0, batch.length);
+        this.since = this.queue.length ? Date.now() : null;
         for (const e of batch) this.known.delete(e.hid);
         this.lastError = null;
         this.delay = RETRY_MIN_MS;

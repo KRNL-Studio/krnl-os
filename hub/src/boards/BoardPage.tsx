@@ -110,6 +110,7 @@ function BoardPage() {
   );
   const box = useMemo(() => outboxFor(String(id), sendOps, queueStorage()), [id, sendOps]);
   const [unsaved, setUnsaved] = useState(() => box.pending);
+  const [stuck, setStuck] = useState(() => box.stuckIn() === 0);
   const snapTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const sentInitial = useRef(false);
   const base = `/w/${w.workspace._id}${projectId ? `/p/${projectId}` : ''}/boards`;
@@ -167,8 +168,23 @@ function BoardPage() {
     if (ready && load) push('readonly', !load.canEdit || mobile);
   }, [ready, load?.canEdit, mobile]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Waiting-to-save count, and retry when the connection returns.
-  useEffect(() => box.subscribe(() => setUnsaved(box.pending)), [box]);
+  // Waiting-to-save count, said only once it is stuck, and retry when the connection returns.
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const check = () => {
+      clearTimeout(timer);
+      setUnsaved(box.pending);
+      const wait = box.stuckIn();
+      setStuck(wait === 0);
+      if (wait) timer = setTimeout(check, wait);
+    };
+    const off = box.subscribe(check);
+    check();
+    return () => {
+      off();
+      clearTimeout(timer);
+    };
+  }, [box]);
   useEffect(() => {
     const online = () => box.retry();
     window.addEventListener('online', online);
@@ -456,7 +472,7 @@ function BoardPage() {
           )}
         </PageHeader>
       )}
-      {unsaved > 0 && !presenting && (
+      {stuck && unsaved > 0 && !presenting && (
         <p role="status" className="flex shrink-0 items-center gap-3 border-b px-3 py-2 text-xs text-muted-foreground">
           {unsaved} {unsaved === 1 ? 'change is' : 'changes are'} not saved yet. They will be sent as soon as the connection allows.
           <Button size="sm" variant="outline" onClick={() => box.retry()}>
