@@ -214,7 +214,8 @@ async function askees(ctx: MutationCtx, me: Doc<'members'>, channel: Doc<'channe
   const out: Doc<'members'>[] = [];
   for (const id of voices) {
     const x = id === me._id ? null : await ctx.db.get('members', id);
-    if (x && !x.removed && (await hears(ctx, folders, x, channel))) out.push(x);
+    // An archived agent is told nothing (lib/notify.ts), so it is not one the question was asked of.
+    if (x && !x.removed && !x.archivedAt && (await hears(ctx, folders, x, channel))) out.push(x);
   }
   if (out.length || me.kind !== 'agent') return out;
   const run = runId ? await ctx.db.get('runs', runId) : null;

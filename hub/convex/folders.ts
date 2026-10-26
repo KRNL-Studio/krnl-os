@@ -184,6 +184,13 @@ export const setAccess = mutation({
       }
       out.push(id);
     }
+    // Archived agents are not offered in the access dialog, so a save never names them. Those already let in stay
+    // in, and have their access back when they are restored.
+    for (const id of f.restrictedTo ?? []) {
+      if (out.includes(id)) continue;
+      const m = await ctx.db.get('members', id);
+      if (m?.archivedAt && !m.removed) out.push(id);
+    }
     await ctx.db.patch('folders', folderId, { restrictedTo: out.slice(0, 500) });
     return null;
   },

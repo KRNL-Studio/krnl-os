@@ -17,7 +17,8 @@ import {
 } from '../../shared/databases';
 import { composing } from '@/lib/keys';
 
-type Member = { id: string; name: string };
+/** `archived` members name the values they are already in, and are not offered as a choice. */
+type Member = { id: string; name: string; archived?: boolean };
 type DateValue = Extract<CellValue, { start: string }>;
 
 export const Cell = memo(function Cell({
@@ -186,7 +187,8 @@ function OptionCell({
   const [open, setOpen] = useState(false);
   const multiple = ['multi_select', 'person'].includes(property.type);
   const options: { id: string; name: string; color?: string }[] =
-    property.type === 'person' ? members : (property.settings?.options ?? []);
+    property.type === 'person' ? members.filter((m) => !m.archived) : (property.settings?.options ?? []);
+  const named: { id: string; name: string; color?: string }[] = property.type === 'person' ? members : options;
   const selected = Array.isArray(value) ? value : typeof value === 'string' ? [value] : [];
   const [picked, setPicked] = useState<string[]>(selected);
   const change = (next: string[]) => {
@@ -202,7 +204,7 @@ function OptionCell({
     change(picked.includes(id) ? picked.filter((item) => item !== id) : [...picked, id]);
   };
   const pills = selected.map((id) => {
-    const option = options.find((o) => o.id === id);
+    const option = named.find((o) => o.id === id);
     const swatch = optionSwatch(option?.color);
     return (
       <Badge key={id} tone={swatch.tone} className={wrap ? 'max-w-full whitespace-normal' : 'max-w-full'}>

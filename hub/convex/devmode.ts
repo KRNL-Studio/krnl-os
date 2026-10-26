@@ -194,7 +194,8 @@ export const archiveSite = mutation({
   },
 });
 
-/** A member a pin can be given to: in the workspace and able to see issues where the site files them. */
+/** A member a pin can be given to: in the workspace, not archived, and able to see issues where the site files them.
+ *  A site whose assignee has since gone files its pins unassigned. */
 async function assignee(
   ctx: Ctx,
   workspaceId: Id<'workspaces'>,
@@ -202,7 +203,7 @@ async function assignee(
   id: Id<'members'>,
 ) {
   const m = await ctx.db.get('members', id);
-  if (!m || m.removed || m.workspaceId !== workspaceId) return null;
+  if (!m || m.removed || m.archivedAt || m.workspaceId !== workspaceId) return null;
   return (await access(ctx, m).can(place, 'issues', 'view')) ? m : null;
 }
 

@@ -97,6 +97,8 @@ function DocumentPage() {
   const parent = useQuery(api.docs.get, data?.doc.parentId ? { docId: data.doc.parentId } : 'skip');
   const grandparent = useQuery(api.docs.get, parent?.doc.parentId ? { docId: parent.doc.parentId } : 'skip');
   const members = useQuery(api.members.list, { workspaceId: w.workspace._id });
+  // An archived agent is not in members:list, but a page it wrote still names it.
+  const archivedNames = useQuery(api.agents.archivedNames, { workspaceId: w.workspace._id });
   const update = useMutation(api.docs.update);
   const metadata = useMutation(api.knowledge.updateMetadata);
   const exportPage = useAction(api.knowledge.exportPage);
@@ -338,8 +340,9 @@ function DocumentPage() {
   // Project › Knowledge › Folder › Parent › Page. A nested page's folder is its top page's.
   const folderId = doc.folderId ?? parent?.doc.folderId ?? grandparent?.doc.folderId;
   const folder = folderId ? w.folders.find((f) => f._id === folderId) : undefined;
-  const ownerName = members?.find((m) => m.member._id === doc.createdBy)?.member.name;
-  const editorName = members?.find((m) => m.member._id === doc.updatedBy)?.member.name;
+  const nameOf = (id?: string) => members?.find((m) => m.member._id === id)?.member.name ?? archivedNames?.find((a) => a.id === id)?.name;
+  const ownerName = nameOf(doc.createdBy);
+  const editorName = nameOf(doc.updatedBy);
   // The title is the heading below the crumb, so the trail stops at the folder. On a phone the
   // trail shows only the folder, with a back arrow to Knowledge.
   const trail: Crumb[] = [

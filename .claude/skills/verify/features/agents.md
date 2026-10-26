@@ -40,6 +40,9 @@ The output survives a reload and agrees with `runs:list`. No actual agent proces
   the instance's schema before loading the page (the page reads them live only after a reload).
 - A device for archive checks: `rpc('mutation', 'keys:create', …)`, then `runner_poll` on
   `/api/agent` with that key names its agents. Revoke the key in `finally`.
+- Archiving the device's first agent does not stop its runner: `runner_poll`, `run_claim`,
+  `run_update` and `agentLive:runnerWatch` still answer under that name and serve the others. Any
+  other action under an archived name is refused with 403.
 
 - The verify instance has no device, so runs cannot start; check run UI against seeded data
   through the API instead, or in `up --preview`.
