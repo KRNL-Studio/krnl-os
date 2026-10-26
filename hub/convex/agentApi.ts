@@ -48,13 +48,34 @@ const STATUS_ALIASES: Record<string, Status> = { doing: 'in_progress', review: '
 /** How many issues one `issues` call returns; `nextCursor` continues the list. */
 export const ISSUES_PAGE = 200;
 
+// Input over a limit is refused, naming the field and the limit, never cut: a cut title or a dropped
+// issue is saved as if the agent had sent it (KOB-63).
+const count = (n: number) => n.toLocaleString('en-GB');
+const fits = (k: string, x: string, max: number) => {
+  if (x.length > max) fail('bad_request', `${k} is ${count(x.length)} characters; the limit is ${count(max)}`);
+  return x;
+};
+const fewer = <T>(k: string, xs: T[], max: number, hint = '') => {
+  if (xs.length > max) fail('bad_request', `${k} has ${count(xs.length)} items; the limit is ${count(max)}${hint}`);
+  return xs;
+};
+/** A list argument: absent is empty, and anything else that is not a list is refused. */
+const list = <T>(a: Args, k: string, max: number): T[] => {
+  const x = a[k];
+  if (x === undefined || x === null) return [];
+  if (!Array.isArray(x)) fail('bad_request', `${k} must be a list`);
+  return fewer(k, x as T[], max);
+};
 const str = (a: Args, k: string, max = 20000) => {
   const x = a[k];
   if (x === undefined || x === null || x === '') return undefined;
   if (typeof x !== 'string') fail('bad_request', `${k} must be text`);
-  return x.slice(0, max);
+  return fits(k, x, max);
 };
 const need = (a: Args, k: string, max?: number) => str(a, k, max) ?? fail('bad_request', `${k} is required`);
+/** Text the kit fills in by itself (its device name, version, log tail), cut to fit as before: an old
+ *  kit cannot be changed, and refusing a long host name would stop every poll from that runner. */
+const clip = (a: Args, k: string, max: number) => str(a, k, Infinity)?.slice(0, max);
 /** The issue a call names: `id` or `key`, each a key like VAL-3 or an id (KOB-72). */
 const issueRef = (a: Args) => str(a, 'id') ?? str(a, 'key') ?? fail('bad_request', 'Pass the issue key or id, e.g. {id: "RES-104"}');
 
@@ -529,24 +550,25 @@ const UPLOAD_MAX_AGE = 60 * 60_000;
 
 /** A card as the canvas engine stores it, with no position: the canvas lays
  *  out cards that arrive without one, the same way Tidy would. */
-function cardFrom(spec: CardSpec) {
+function cardFrom(spec: CardSpec, at = '') {
   const components: Record<string, unknown>[] = [];
   const k = (kind: string, rest: Record<string, unknown>) => components.push({ id: rid('k'), kind, ...rest });
-  const str = (x: unknown, max = 5000) => (typeof x === 'string' ? x.slice(0, max) : undefined);
+  const str = (f: keyof CardSpec, max = 5000) => (typeof spec[f] === 'string' ? fits(at + f, spec[f], max) : undefined);
+  const items = (f: 'bullets' | 'checklist') => fewer(at + f, spec[f]!, 50).map((x, i) => fits(`${at}${f}[${i}]`, String(x), 500));
   if (spec.image !== undefined) {
     if (typeof spec.image !== 'string' || !MEDIA_NAME.test(spec.image)) fail('bad_request', 'image must be a board media name from board_image');
     k('image', { media: spec.image });
   }
-  if (str(spec.title)) k('title', { text: str(spec.title, 300) });
-  if (str(spec.headline)) k('headline', { text: str(spec.headline, 300) });
-  if (str(spec.text)) k('text', { text: str(spec.text) });
-  if (Array.isArray(spec.bullets)) k('bullets', { items: spec.bullets.slice(0, 50).map((x) => String(x).slice(0, 500)) });
+  if (str('title', 300)) k('title', { text: spec.title });
+  if (str('headline', 300)) k('headline', { text: spec.headline });
+  if (str('text')) k('text', { text: spec.text });
+  if (Array.isArray(spec.bullets)) k('bullets', { items: items('bullets') });
   if (Array.isArray(spec.checklist)) {
-    const items = spec.checklist.slice(0, 50).map((x) => String(x).slice(0, 500));
-    k('checklist', { items, done: items.map(() => false) });
+    const list = items('checklist');
+    k('checklist', { items: list, done: list.map(() => false) });
   }
-  if (str(spec.quote)) k('quote', { text: str(spec.quote) });
-  if (str(spec.code)) k('code', { text: str(spec.code, 20000) });
+  if (str('quote')) k('quote', { text: spec.quote });
+  if (str('code', 20000)) k('code', { text: spec.code });
   if (!components.length) fail('bad_request', 'A card needs at least one of image, title, headline, text, bullets, checklist, quote or code');
   const fill = spec.fill && FILL.has(spec.fill) ? spec.fill : 'white';
   const width = typeof spec.width === 'number' && Number.isFinite(spec.width) ? Math.round(Math.min(760, Math.max(240, spec.width))) : 380;
@@ -591,15 +613,15 @@ async function assertBoardMedia(ctx: Ctx, boardId: Id<'boards'>, specs: CardSpec
 /** Cards and arrows from an agent's description. Arrows name cards by `key`
  *  (or by position in the list, from 0). */
 function buildCards(a: Args) {
-  const specs = Array.isArray(a.cards) ? (a.cards as CardSpec[]).slice(0, 200) : [];
+  const specs = list<CardSpec>(a, 'cards', 200);
   if (!specs.length) fail('bad_request', 'cards is required: [{ title, text, bullets, … }]');
-  const cards = specs.map(cardFrom);
+  const cards = specs.map((sp, i) => cardFrom(sp, `cards[${i}].`));
   const byKey = new Map<string, string>();
   specs.forEach((sp, i) => {
     byKey.set(String(i), cards[i].id);
     if (sp.key) byKey.set(String(sp.key), cards[i].id);
   });
-  const arrows = (Array.isArray(a.arrows) ? (a.arrows as { from: unknown; to: unknown }[]) : []).slice(0, 400).map((ar) => {
+  const arrows = list<{ from: unknown; to: unknown }>(a, 'arrows', 400).map((ar) => {
     const from = byKey.get(String(ar.from));
     const to = byKey.get(String(ar.to));
     if (!from || !to) fail('bad_request', `An arrow points at a card that is not in this call: ${String(ar.from)} → ${String(ar.to)}`);
@@ -1185,26 +1207,34 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   },
 
   async issue_add(ctx, me, a) {
-    const items = Array.isArray(a.issues) ? (a.issues as Args[]) : [a];
+    const batch = Array.isArray(a.issues);
+    const items = batch ? fewer('issues', a.issues as Args[], 50, '. Send them in smaller batches.') : [a];
     const made = [];
-    for (const item of items.slice(0, 50)) {
+    // The whole call is one transaction: a refusal part way through files none of the batch.
+    for (const [n, item] of items.entries()) {
       const merged = { ...a, ...item };
-      // A new project only when asked for: a mistyped name must not become one.
-      const project = (await projectFor(ctx, me, str(merged, 'project') ?? fail('bad_request', 'project is required'), flag(merged, 'create_project')))!;
-      const folder = await folderFor(access(ctx, me), project, str(merged, 'folder', 200));
-      const assignee = await memberFor(ctx, me, str(merged, 'assignee'));
-      const r = await createIssue(ctx, me, {
-        projectId: project._id,
-        folderId: folder?._id,
-        title: need(merged, 'title', 300),
-        description: str(merged, 'description'),
-        status: statusArg(merged),
-        priority: priorityArg(merged),
-        assigneeId: assignee?._id,
-        dueDate: str(merged, 'due', 10),
-        labels: labelsArg(merged),
-      });
-      made.push(r);
+      try {
+        // A new project only when asked for: a mistyped name must not become one.
+        const project = (await projectFor(ctx, me, str(merged, 'project') ?? fail('bad_request', 'project is required'), flag(merged, 'create_project')))!;
+        const folder = await folderFor(access(ctx, me), project, str(merged, 'folder', 200));
+        const assignee = await memberFor(ctx, me, str(merged, 'assignee'));
+        const r = await createIssue(ctx, me, {
+          projectId: project._id,
+          folderId: folder?._id,
+          title: need(merged, 'title', 300),
+          description: str(merged, 'description'),
+          status: statusArg(merged),
+          priority: priorityArg(merged),
+          assigneeId: assignee?._id,
+          dueDate: str(merged, 'due', 10),
+          labels: labelsArg(merged),
+        });
+        made.push(r);
+      } catch (error) {
+        // In a batch, a refusal says which issue it is about.
+        if (batch && error instanceof ConvexError) fail(error.data.code, `issues[${n}]: ${error.data.message}`);
+        throw error;
+      }
     }
     return made;
   },
@@ -1261,7 +1291,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const issue = await issueFor(ctx, me, need(a, 'id'));
     if (typeof a.revision !== 'number' || !Number.isInteger(a.revision)) fail('bad_request', 'revision must be the current job revision');
     const runId = a[VERIFIED_RUN] as Id<'runs'> | undefined;
-    return submitWork(ctx, me, { issueId: issue._id, revision: a.revision, summary: need(a, 'summary', 4001), pullRequest: need(a, 'pull_request', 2001), evidenceUrl: need(a, 'evidence_url', 2001), runId });
+    return submitWork(ctx, me, { issueId: issue._id, revision: a.revision, summary: need(a, 'summary', 4000), pullRequest: need(a, 'pull_request', 2000), evidenceUrl: need(a, 'evidence_url', 2000), runId });
   },
 
   async issue_comment(ctx, me, a) {
@@ -1491,7 +1521,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const { cards, arrows } = buildCards(a);
     // Arrows may also join the new cards to cards already on the board (saved or added since), by card id.
     const known = new Set([...(await cardIdsOn(ctx, b)), ...cards.map((c) => c.id)]);
-    const extra = (Array.isArray(a.link) ? (a.link as { from: string; to: string }[]) : []).slice(0, 200).map((l) => {
+    const extra = list<{ from: string; to: string }>(a, 'link', 200).map((l) => {
       if (!known.has(l.from) || !known.has(l.to)) fail('bad_request', 'link names a card id that is not on the board');
       return { id: rid('a'), from: { cardId: l.from }, to: { cardId: l.to } };
     });
@@ -1559,7 +1589,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const known = new Set([...(await cardIdsOn(ctx, b)), card.id]);
     const wanted = [
       ...(typeof a.after === 'string' && a.after ? [{ from: a.after, to: card.id }] : []),
-      ...(Array.isArray(a.link) ? (a.link as { from: string; to: string }[]).slice(0, 50) : []),
+      ...list<{ from: string; to: string }>(a, 'link', 50),
     ];
     const arrows = wanted.map((l) => {
       const from = l.from === 'new' ? card.id : l.from;
@@ -1611,10 +1641,10 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
    *  Someone else's run goes only to a runner from a kit with sealed runs (`sealed: true`); an older
    *  kit's runner leaves it waiting in the queue, saying why, until the kit updates. */
   async runner_poll(ctx, me, a) {
-    const device = need(a, 'device', 60);
+    const device = clip(a, 'device', 60) ?? fail('bad_request', 'device is required');
     const sealed = a.sealed === true;
-    const kit = str(a, 'kit', 40);
-    const platform = str(a, 'platform', 20);
+    const kit = clip(a, 'kit', 40);
+    const platform = clip(a, 'platform', 20);
     const names = Array.isArray(a.agents) ? (a.agents as string[]).slice(0, 20) : [];
     const key = (await ctx.db.get('apiKeys', me.agent!.keyId!))!;
     await sweepOwnerRuns(ctx, key);
@@ -1729,7 +1759,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       await waitFor(ctx, run, SHARED);
       return { won: false, status: 'queued' };
     }
-    const device = need(a, 'device', 60);
+    const device = clip(a, 'device', 60) ?? fail('bad_request', 'device is required');
     // The run's own token goes to its process instead of the device key. For someone else's run, a
     // runner that asks to hold it also gets a secret it keeps to itself: only its last report lets go
     // of the run, once what the run left going is gone. The owner's own runs narrow nothing, so there
@@ -1739,7 +1769,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const release = a.hold === true && foreignRun(run, key) ? newSecret('atlasrel_') : undefined;
     const now = Date.now();
     await ctx.db.patch('runs', run._id, {
-      status: 'running', device, claimedBy: str(a, 'runner', 80), startedAt: now, heartbeatAt: now, deviceKeyId: key._id, heldOn: foreignRun(run, key) ? key._id : undefined, foreignHold: foreignRun(run, key), waiting: undefined,
+      status: 'running', device, claimedBy: clip(a, 'runner', 80), startedAt: now, heartbeatAt: now, deviceKeyId: key._id, heldOn: foreignRun(run, key) ? key._id : undefined, foreignHold: foreignRun(run, key), waiting: undefined,
       tokenHash: await sha256(token), ...(release ? { releaseHash: await sha256(release) } : {}),
       unstarted: true, claimNonceHash: nonceHash,
     });
@@ -1753,7 +1783,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     if (!run || run.workspaceId !== me.workspaceId) fail('not_found', 'No such run');
     const agent = await ctx.db.get('members', run.agentId);
     if (agent?.agent?.keyId !== me.agent?.keyId || (run.status !== 'running' && run.status !== 'cancelled' && !run.endedAt)) fail('not_found', 'No such run');
-    const tail = str(a, 'tail', TAIL_MAX * 2)?.slice(-TAIL_MAX);
+    const tail = clip(a, 'tail', TAIL_MAX * 2)?.slice(-TAIL_MAX);
     const status = str(a, 'status', 20);
     const now = Date.now();
     // The runner lets go of the run with the secret only it holds, once everything the run started is

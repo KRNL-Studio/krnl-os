@@ -103,7 +103,7 @@ const tools = [
     cursor: { type: 'string', description: 'The nextCursor of the previous page, with the same filters.' },
   }),
   T('issue', 'Read one issue with its description, activity, and linked GitHub pull requests and commits, by key (VAL-3) or id.', issueRef),
-  T('issue_add', 'File an issue, or several with `issues: [...]` (each inherits the call\'s fields). An assignee that is an agent gets the work handed to it.', {
+  T('issue_add', 'File an issue, or up to 50 with `issues: [...]` (each inherits the call\'s fields). A title is up to 300 characters and a description up to 20,000; longer is refused, never cut. An assignee that is an agent gets the work handed to it.', {
     project: { type: 'string' },
     title: { type: 'string' },
     description: { type: 'string' },
