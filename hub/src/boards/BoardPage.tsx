@@ -91,6 +91,10 @@ function BoardPage() {
 
   const frame = useRef<HTMLIFrameElement>(null);
   const [after, setAfter] = useState<number | null>(null);
+  // The snapshot the canvas was last handed. Ops at or before it are already in it, and a canvas that
+  // reads the board again (a reload of the frame) starts over from the newest snapshot.
+  const floor = useRef(0);
+  const [opened, setOpened] = useState(0);
   const ops = useQuery(api.boards.ops, after === null ? 'skip' : { boardId: id, after });
   const [ready, setReady] = useState(false);
   const [presenting, setPresenting] = useState(false);
@@ -146,7 +150,8 @@ function BoardPage() {
     };
   }, [backend, id, media]);
 
-  // Open at the snapshot, then follow the ops after it.
+  // Start fetching the ops after the snapshot; board.read below moves the window to whichever
+  // snapshot the canvas is actually handed.
   useEffect(() => {
     if (load && after === null) {
       setAfter(load.snapshotAt);
@@ -219,6 +224,11 @@ function BoardPage() {
     const names = new Map(people.map((p) => [p.id, p.name]));
     const fresh = [];
     for (const o of ops) {
+      if (o._creationTime <= floor.current) {
+        // Already in the snapshot the canvas holds (a window from before it was handed a newer one).
+        pendingOwn.current.delete(o.hid);
+        continue;
+      }
       if (seen.current.has(o._id)) continue;
       seen.current.set(o._id, o._creationTime);
       lastSeen.current = Math.max(lastSeen.current, o._creationTime);
@@ -245,7 +255,7 @@ function BoardPage() {
       for (const [opId, t] of seen.current) if (t <= start) seen.current.delete(opId);
       setAfter(start);
     }
-  }, [ops, ready, people, push, trySnapshot, after]);
+  }, [ops, ready, people, push, trySnapshot, after, opened]);
 
   // Install before the frame can send hello; a passive effect can miss it.
   useLayoutEffect(() => {
@@ -308,8 +318,22 @@ function BoardPage() {
               dark,
               fonts: canvasFonts,
             });
-          case 'board.read':
-            return reply({ board: load?.board, history: '', name: load?.name, path: id, snapshotAt: load?.snapshotAt ?? 0 });
+          case 'board.read': {
+            // The newest snapshot, and every op after it from scratch: a canvas that reads again (the frame
+            // reloaded) holds nothing it was sent before, and a snapshot newer than the window's start
+            // (another viewer's save, or an agent's write) already holds the ops before it.
+            const at = load?.snapshotAt ?? 0;
+            floor.current = at;
+            seen.current.clear();
+            lastSeen.current = at;
+            sentInitial.current = false;
+            // Changes the old frame was waiting on are in this snapshot (an agent's write folded them in)
+            // or still in the outbox, and come back as ops after it. Either way, nothing waits on them.
+            pendingOwn.current.clear();
+            setAfter(at);
+            setOpened((n) => n + 1);
+            return reply({ board: load?.board, history: '', name: load?.name, path: id, snapshotAt: at });
+          }
           case 'board.history': {
             // The changes the snapshot already holds, as the canvas's history; without
             // them a reload emptied the History tab and undo had nothing to take back.

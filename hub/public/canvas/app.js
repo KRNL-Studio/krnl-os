@@ -436,7 +436,9 @@ const Atlas = {
     pendingReflow = true;
     this.emit();
     const who = [...new Set(done.fresh.map((e) => e.by).filter(Boolean))];
-    if (entries.initial !== true) flash(`${done.fresh.length} change${done.fresh.length === 1 ? '' : 's'} from ${who.join(', ') || 'someone'}`);
+    // Counted as the History tab counts them: the parts of one batch, or of one agent's call, are one change.
+    const steps = done.fresh.filter((e, i) => !groupOf(e.hid) || groupOf(e.hid) !== groupOf(done.fresh[i - 1]?.hid)).length;
+    if (entries.initial !== true) flash(`${steps} change${steps === 1 ? '' : 's'} from ${who.join(', ') || 'someone'}`);
     // Cards made in two canvases at once land in the same place; one of them steps aside.
     this.makeRoom(done.fresh.filter((e) => e.op.type === 'createCard' && !e.op.parentId && e.op.card?.id).map((e) => e.op.card.id));
   },
@@ -765,9 +767,11 @@ function replayedInverses(entries, board) {
 /** Undo steps from a board's durable history, which ends at `board`. */
 function historySteps(text, board) {
   const entries = Store.parseHistory(text);
-  const recent = entries
-    .filter(e => e && e.inv && typeof e.inv === 'object')
-    .slice(-300);         // the file is the record; memory holds the recent tail
+  const usable = entries.filter(e => e && e.inv && typeof e.inv === 'object');
+  const recent = usable.slice(-300);   // the file is the record; memory holds the recent tail
+  // A step the tail cuts through is left out whole, or undo would take back only part of it.
+  const cut = usable.length > recent.length ? groupOf(usable[usable.length - recent.length - 1].hid) : null;
+  while (cut && recent.length && groupOf(recent[0].hid) === cut) recent.shift();
   for (const e of recent) { safeIds(e.inv); if (e.op) safeIds(e.op); }
   const replayed = board && recent.every(e => e.op && typeof e.op === 'object') ? replayedInverses(recent, board) : null;
   const steps = logChanges(recent.map((e, i) =>

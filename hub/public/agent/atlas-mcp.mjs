@@ -130,7 +130,7 @@ function handle(msg) {
   if (method?.startsWith('notifications/')) return;
   if (method === 'ping') return send({ jsonrpc: '2.0', id, result: {} });
   if (method === 'tools/list') {
-    return send({ jsonrpc: '2.0', id, result: { tools: visible().map(({ action: _a, aliases: _aliases, ...t }) => t) } });
+    return send({ jsonrpc: '2.0', id, result: { tools: visible().map(({ action: _a, aliases: _aliases, quiet: _quiet, ...t }) => t) } });
   }
   if (method === 'tools/call') {
     return serial(() => call(params.name, params.arguments || {})).then(

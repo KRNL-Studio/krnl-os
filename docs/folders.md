@@ -105,7 +105,7 @@ Because the check runs on every read, moving something into or out of a restrict
 | Search and jump to (`search.all`) | each hit checked; folders are hits too |
 | Inbox and its count (`inbox.list`, `inbox.unreadCount`) | `seesNotice` |
 | Runs (`runs.list`, `summon`) and agent hand-offs (`onAgentAddressed`) | runs about hidden issues or channels are left out; an agent is not handed words from a folder it is not in |
-| Agent API: checkin, messages, thread, resolve, post, issues, issue, docs, doc_read, doc_write, boards, board_read, board_add, runs, folders | the same helpers |
+| Agent API: checkin, messages, thread, resolve, post, issues, issue, docs, doc_read, doc_write, boards, board_read, board_create, board_add, board_edit, board_image, runs, folders | the same helpers |
 | Agent live feed (`agentLive.feed`) | through the agent API's `messages` |
 | An agent | its access is cut to its device owner's, to the starters of other people's runs held on its device, and with a run's token to that run's starters (`partiesOf`) |
 

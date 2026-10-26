@@ -1,4 +1,7 @@
 import { fail } from './access';
+import { replayBoard } from './boardOps';
+
+export { replayBoard };
 
 export const MAX_LINKS = 500;
 export const MAX_RELATIONS = 100;
@@ -149,158 +152,9 @@ export function richText(value: unknown): string {
   return out.join('\n');
 }
 
-type BoardNode = Record<string, unknown>;
-function boardObject(value: unknown): BoardNode {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) fail('bad_request', 'Invalid board content');
-  return value as BoardNode;
-}
-function boardList(value: unknown): BoardNode[] {
-  if (value === undefined) return [];
-  if (!Array.isArray(value)) fail('bad_request', 'Invalid board content');
-  for (const node of value) boardObject(node);
-  return value as BoardNode[];
-}
-function findBoardNode(
-  list: BoardNode[],
-  id: unknown,
-  depth = 0,
-): { node: BoardNode; list: BoardNode[]; index: number } | null {
-  if (depth > 100) fail('bad_request', 'Board nesting is too deep to search');
-  for (let index = 0; index < list.length; index++) {
-    const node = list[index];
-    if (node.id === id) return { node, list, index };
-    const found = findBoardNode(boardList(node.children), id, depth + 1);
-    if (found) return found;
-  }
-  return null;
-}
-function setBoardFields(target: BoardNode, patch: unknown, unset?: unknown) {
-  for (const [key, value] of Object.entries(boardObject(patch))) {
-    // User supplied JSON keys never affect the server's object prototypes.
-    Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
-  }
-  // A change that removes a field lists it in `unset` (the canvas's unsetting()).
-  for (const key of Array.isArray(unset) ? unset : []) if (typeof key === 'string' && Object.prototype.hasOwnProperty.call(target, key)) delete target[key];
-}
-function boardInsertion(index: unknown, length: number) {
-  return typeof index === 'number' && Number.isFinite(index)
-    ? Math.max(0, Math.min(Math.trunc(index), length))
-    : length;
-}
-
 /** The board's text, with the changes made since its last snapshot. */
 export function boardText(snapshot: string, operations: string[]) {
   return richText(replayBoard(snapshot, operations));
-}
-
-/** Mirrors the canvas's operations on cards, their components and arrows, so
- *  search and agents see additions, edits and deletions not yet in a snapshot. */
-export function replayBoard(snapshot: string, operations: string[]): BoardNode {
-  if (snapshot.length + operations.reduce((size, op) => size + op.length, 0) > 5_000_000) {
-    fail('bad_request', 'Board changes are too large to search; save a board snapshot first');
-  }
-  let board: BoardNode;
-  try {
-    board = boardObject(JSON.parse(snapshot));
-  } catch {
-    fail('bad_request', 'Invalid board snapshot');
-  }
-  board.cards = boardList(board.cards);
-  for (const encoded of operations) {
-    let op: BoardNode;
-    try {
-      op = boardObject(JSON.parse(encoded));
-    } catch {
-      fail('bad_request', 'Invalid board change');
-    }
-    const cards = boardList(board.cards);
-    const card = typeof op.cardId === 'string' ? findBoardNode(cards, op.cardId)?.node : undefined;
-    if (card) card.components = boardList(card.components);
-    const component = card && typeof op.cmpId === 'string' ? findBoardNode(boardList(card.components), op.cmpId) : null;
-    switch (op.type) {
-      case 'createCard': {
-        const parent = op.parentId ? findBoardNode(cards, op.parentId)?.node : board;
-        if (!parent) break;
-        const key = op.parentId ? 'children' : 'cards';
-        const list = boardList(parent[key]);
-        list.splice(boardInsertion(op.index, list.length), 0, boardObject(op.card));
-        parent[key] = list;
-        // Undoing a deletion gives back the arrows that went with the card.
-        const arrows = boardList(board.arrows);
-        for (const entry of boardList(op.arrows)) {
-          const restored = boardObject(entry);
-          if (restored.arrow) arrows.splice(boardInsertion(restored.index, arrows.length), 0, boardObject(restored.arrow));
-          else arrows.push(restored);
-        }
-        board.arrows = arrows;
-        break;
-      }
-      case 'deleteCard': {
-        const found = findBoardNode(cards, op.cardId);
-        if (found) found.list.splice(found.index, 1);
-        const end = (arrow: BoardNode, side: 'from' | 'to') => boardObject(arrow[side]).cardId;
-        board.arrows = boardList(board.arrows).filter(
-          (arrow) => end(boardObject(arrow), 'from') !== op.cardId && end(boardObject(arrow), 'to') !== op.cardId,
-        );
-        break;
-      }
-      case 'createArrow': {
-        const arrows = boardList(board.arrows);
-        arrows.splice(boardInsertion(op.index ?? arrows.length, arrows.length), 0, boardObject(op.arrow));
-        board.arrows = arrows;
-        break;
-      }
-      case 'deleteArrow':
-        board.arrows = boardList(board.arrows).filter((arrow) => boardObject(arrow).id !== op.arrowId);
-        break;
-      case 'addComponent': {
-        if (!card) break;
-        const parent = op.parentCmpId ? findBoardNode(boardList(card.components), op.parentCmpId)?.node : card;
-        if (!parent) break;
-        const key = op.parentCmpId ? 'children' : 'components';
-        const list = boardList(parent[key]);
-        list.splice(boardInsertion(op.index, list.length), 0, boardObject(op.component));
-        parent[key] = list;
-        break;
-      }
-      case 'removeComponent':
-        if (component) component.list.splice(component.index, 1);
-        break;
-      case 'patchComponent':
-        if (component) setBoardFields(component.node, op.patch, op.unset);
-        break;
-      case 'placeComponent': {
-        if (!card || !component) break;
-        component.list.splice(component.index, 1);
-        const parent = op.parentCmpId ? findBoardNode(boardList(card.components), op.parentCmpId)?.node : null;
-        const target = parent ?? card,
-          key = parent ? 'children' : 'components';
-        const list = boardList(target[key]);
-        list.splice(boardInsertion(op.index, list.length), 0, component.node);
-        target[key] = list;
-        break;
-      }
-      case 'moveComponent': {
-        if (!component) break;
-        component.list.splice(component.index, 1);
-        component.list.splice(boardInsertion(op.to, component.list.length), 0, component.node);
-        break;
-      }
-      case 'setBoard':
-        setBoardFields(board, op.patch, op.unset);
-        break;
-      case 'setChrome':
-      case 'moveCards':
-      case 'moveCard':
-      case 'resizeCard':
-      case 'setTheme':
-      case 'noop':
-        break;
-      default:
-        fail('bad_request', 'Unsupported board change; save a board snapshot before searching');
-    }
-  }
-  return board;
 }
 
 export function markdownText(markdown: string) {

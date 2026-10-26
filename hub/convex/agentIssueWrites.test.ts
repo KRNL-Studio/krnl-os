@@ -510,7 +510,7 @@ test('a board card over a limit is refused, naming the card, the field and the l
   }
   expect((await call('boards')).result).toEqual([]);
   const fits = await card({ checklist: Array.from({ length: 50 }, () => 'x'.repeat(500)) });
-  expect(fits.result).toMatchObject({ name: 'Plan', cards: 2 });
-  const tooMany = await call('board_add', { id: fits.result.id, cards: [{ title: 'More' }], link: Array.from({ length: 201 }, () => ({ from: 'a', to: 'b' })) });
-  expect(tooMany.error!.message).toBe('link has 201 items; the limit is 200');
+  expect(fits.result).toMatchObject({ name: 'Plan', cards: [expect.any(String), expect.any(String)] });
+  const tooMany = await call('board_add', { id: fits.result.id, cards: [{ title: 'More' }], link: Array.from({ length: 401 }, () => ({ from: 'a', to: 'b' })) });
+  expect(tooMany.error!.message).toBe('link has 401 items; the limit is 400');
 });

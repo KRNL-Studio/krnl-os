@@ -90,6 +90,20 @@ board link (`openTapped`), Layout with an arrow loop, and a group drag pushing a
 - Wait for a snapshot by polling `boards:load` until it holds the change; it lands about 1.5 to
   3 seconds after the server confirms the last change.
 
+## Agents on a board
+
+Agents build and change boards through the MCP tools `board_create`, `board_add`, `board_edit`,
+`board_read` and `board_image` (KOB-116). The server turns each call into the canvas's own ops
+(`hub/convex/lib/boardOps.ts`, a copy of `OPS` in `app.js` that `tests/boardOpsParity.test.ts`
+keeps equal), checks every field (`hub/convex/lib/agentBoards.ts`) and stores the ops of one call
+under one group, so the History tab shows the call as one step. Cards without x and y are placed
+by the canvas when it draws them. `hub/convex/agentBoards.test.ts` covers the tools.
+
+`node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/journeys/board-agent.mjs`
+runs the device kit's MCP server (`hub/public/agent/atlas-mcp.mjs`) as Claude Code does, builds a
+plan board, opens it, edits it while it is open, and checks the canvas, a reload and `board_read`
+agree. The verify app has no Realtime: dispatch `online` on the page to make it refetch the ops.
+
 ## Gotchas
 
 - The canvas is an iframe: reach it with `page.frameLocator('iframe')`. Its handles are not

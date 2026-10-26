@@ -79,3 +79,16 @@ test("the device kit's MCP server refuses an argument a tool does not define, na
     content: [{ text: expect.stringMatching(/KRNL OS is not configured/) }],
   });
 });
+
+test('board tools describe their cards and edits, list neither theme nor ink, and still take a theme', () => {
+  const boards = createTools().filter((t) => t.name.startsWith('board'));
+  expect(JSON.stringify(boards.map((t) => t.inputSchema))).not.toMatch(/"ink"|"theme"/);
+  expect(unknownArguments(tools.board_create, { name: 'Plan', cards: [], theme: 'marker' })).toEqual([]);
+  expect(unknownArguments(tools.board_edit, { id: 'b', edits: [], theme: 'marker' })).toEqual(['theme']);
+  const card = (tools.board_create.inputSchema.properties as Record<string, { items: { properties: Record<string, unknown>; additionalProperties: boolean } }>).cards.items;
+  expect(card.additionalProperties).toBe(false);
+  expect(Object.keys(card.properties)).toEqual(expect.arrayContaining(['key', 'checklist', 'parts', 'fill', 'bare', 'textSize', 'x', 'y']));
+  const edit = (tools.board_edit.inputSchema.properties as Record<string, { items: { properties: { op: { enum: string[] } } } }>).edits.items;
+  expect(edit.properties.op.enum).toEqual(['text', 'items', 'tick', 'style', 'resize', 'move', 'delete', 'add_part', 'remove_part', 'move_part', 'connect', 'disconnect']);
+  expect(tools.board_add.inputSchema.required).toEqual(['id']);
+});
