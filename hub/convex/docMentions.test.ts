@@ -220,7 +220,7 @@ const writeAs = async (w: Awaited<ReturnType<typeof world>>, markdown: string, w
 test('restoring an earlier revision names nobody anew: they were told when it was first written', async () => {
   const w = await world();
   await writeAs(w, `[@Priya](mention:${w.priya.id}) please review the venue.\n`);
-  const named = (await w.owner.query(api.docs.get, { docId: w.docId }))!.doc.revision;
+  const named = (await w.owner.query(api.docs.get, { docId: w.docId }))!.doc.revision!;
   // Someone else takes the mention out, so the earlier revision is kept apart from this one.
   await writeAs(w, 'No longer assigned.\n', w.client.who);
   expect(await w.mentions(w.priya.who)).toHaveLength(1);
