@@ -303,11 +303,19 @@ test('a new product starts in the zone the browser sent, and one this server doe
   expect(w.standin.calls[0].args).toMatchObject({ slug: 'cube-arena', timezone: 'Asia/Kolkata' });
   expect(w.standin.products[0].timezone).toBe('Asia/Kolkata');
 
-  const odd = await world();
-  const made = await odd.asha.action(api.whatChanged.enable, enableArgs(odd, { timezone: 'Mars/Olympus' }));
-  expect(made.slug).toBe('cube-arena');
-  expect(odd.standin.calls[0].args).not.toHaveProperty('timezone');
-  expect(odd.standin.products[0].timezone).toBe('UTC');
+  // A zone with no place in it, or none Intl knows, is not sent, and the product is in UTC.
+  for (const timezone of ['Mars/Olympus', '+05:30', 'CET', 'GMT', 'EST', ' ', 'Europe/' + 'x'.repeat(100)]) {
+    const odd = await world();
+    const made = await odd.asha.action(api.whatChanged.enable, enableArgs(odd, { timezone }));
+    expect(made.slug, timezone).toBe('cube-arena');
+    expect(odd.standin.calls[0].args, timezone).not.toHaveProperty('timezone');
+    expect(odd.standin.products[0].timezone, timezone).toBe('UTC');
+  }
+  // One it knows by an old name is sent as the browser named it, and what changed? spells it as listed.
+  const old = await world();
+  await old.asha.action(api.whatChanged.enable, enableArgs(old, { timezone: 'Asia/Calcutta' }));
+  expect(old.standin.calls[0].args).toMatchObject({ timezone: 'Asia/Calcutta' });
+  expect(old.standin.products[0].timezone).toBe('Asia/Kolkata');
 });
 
 test.each([

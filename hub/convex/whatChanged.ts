@@ -238,12 +238,17 @@ export const products = action({
   },
 });
 
-/** The zone as the browser named it, when this server's Intl knows it. Intl would rename some (Asia/Kolkata to
- *  Asia/Calcutta), so only its check is used. One it does not know is left out rather than refused, so enabling
- *  never fails over a browser's zone: the product starts in UTC, as it did before, and its owner can change it in
- *  what changed? (KOB-53). */
-function knownZone(zone: string | undefined): string | undefined {
-  if (!zone || zone.length > 100) return undefined;
+/** A zone as what changed? reads one (lib/dates.ts parseZone): a place such as Asia/Kolkata, or UTC. Offsets and
+ *  abbreviations name no place, and it refuses them. */
+const ZONE = /^[A-Za-z][A-Za-z0-9_+-]*(?:\/[A-Za-z0-9_+-]+){1,2}$/;
+
+/** The zone as the browser named it, when it has that shape and this server's Intl knows it. Intl would rename some
+ *  (Asia/Kolkata to Asia/Calcutta), so only its check is used, and what changed? settles the spelling. One that fails
+ *  is left out rather than refused, as what changed? leaves out one it cannot read, so enabling never fails over a
+ *  browser's zone: the product starts in UTC, as it did before, and its owner can change it there (KOB-53). */
+function knownZone(raw: string | undefined): string | undefined {
+  const zone = raw?.trim();
+  if (!zone || zone.length > 100 || !(ZONE.test(zone) || zone.toLowerCase() === 'utc')) return undefined;
   try {
     new Intl.DateTimeFormat('en-GB', { timeZone: zone });
     return zone;
