@@ -510,6 +510,8 @@ test('unlinking revokes the token in what changed?, then drops the link', async 
   const result = await w.asha.action(api.whatChanged.unlink, { projectId: w.projectId });
   expect(result).toEqual({ revoked: true, notice: null });
   expect(linkedWhenRevoked).toBe(true);
+  // A link Enable made knows its workspace, so nothing asks what changed? to list every product first (KOB-68).
+  expect(commands(w.standin)).toEqual(['product.enable', 'token.revoke']);
   expect(w.standin.calls.at(-1)).toMatchObject({ command: 'token.revoke', args: { workspaceId: w.personal, token } });
   expect(w.standin.liveTokens()).toEqual([]);
   expect(await w.stored()).toBeUndefined();
