@@ -12,6 +12,9 @@ every time an agent starts, live. MCP clients connect here too.
 - `agents-archive` puts an agent away and brings it back (KOB-3). Owners and admins only: each row
   has "Agent actions: <name>" with "Archive"; the toast has "Undo". Archived agents are under the
   "Archived (N)" button, each with "Restore: <name>".
+- `agents-ask-again` lists the agents this browser no longer asks about before a run (KOB-66), under the
+  "Started without asking (N)" button, each with "Ask again: <name>". The list is local storage
+  (`atlas.runConfirm.skip`), so it is per browser, and it is hidden when empty.
 - `agents-idle` folds agents not about for 7 days under the "Idle (N)" button. A named agent is
   about when the device agent it runs as is.
 

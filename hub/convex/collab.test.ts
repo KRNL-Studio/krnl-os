@@ -328,3 +328,29 @@ test('13. a guest gets no hidden agent from the run, device and assignee queries
   expect((await r.priya.who.query(api.runLimits.availability, { workspaceId: r.ws })).map((a) => a.agentId)).toEqual(expect.arrayContaining(hidden.map(r.idOf)));
   expect((await r.priya.who.query(api.runLimits.devices, { workspaceId: r.ws })).map((d) => d.label)).toEqual(expect.arrayContaining(hidden.map((n) => `${n} device`)));
 });
+
+test('14. run availability says where an agent runs and whether a run would start, and never tells a guest a named agent’s host', async () => {
+  const w = await world();
+  const guest = await join(w, 'Client', { projectId: w.vale, perms: ALL });
+  const priya = await join(w, 'Priya');
+  const host = await agent(w, w.owner, 'claude-code@rog');
+  await host.call('runner_poll', { agents: ['claude-code@rog'], device: 'rog' });
+  const scout = await w.owner.mutation(api.agents.createAgent, { workspaceId: w.ws, name: 'Scout', hostId: host.id });
+  await w.owner.mutation(api.members.setAccess, { memberId: scout, projectId: w.vale, perms: ALL });
+  // Checked in, with no runner: a mention or an assignment only reaches its inbox (lib/agentHooks.ts).
+  const inboxOnly = await agent(w, w.owner, 'cloud@inbox');
+  const of = async (who: typeof priya.who, id: string) => (await who.query(api.runLimits.availability, { workspaceId: w.ws })).find((a) => a.agentId === id);
+
+  expect(await of(priya.who, host.id)).toMatchObject({ runner: true, device: 'rog' });
+  expect(await of(priya.who, scout)).toMatchObject({ runner: true, device: 'rog' });
+  expect(await of(priya.who, inboxOnly.id)).toMatchObject({ runner: false, device: 'inbox' });
+  const seen = await of(guest.who, scout);
+  expect(seen).toMatchObject({ runner: true });
+  expect(seen?.device).toBeUndefined();
+  // A guest who still holds workspace-wide access sees every agent, as a member does, and still not the host.
+  await w.owner.mutation(api.members.setAccess, { memberId: guest.id, perms: ALL });
+  const wide = await of(guest.who, scout);
+  expect(wide).toMatchObject({ runner: true });
+  expect(wide?.device).toBeUndefined();
+  expect((await guest.who.query(api.members.list, { workspaceId: w.ws })).find((m) => m.member._id === scout)?.member.agent).not.toHaveProperty('hostId');
+});

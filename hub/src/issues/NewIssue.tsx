@@ -9,6 +9,9 @@ import { Input } from '@/components/ui/input';
 import { Textarea } from '@/components/ui/textarea';
 import { Label } from '@/components/ui/label';
 import { useMentionables } from '@/chat/Composer';
+import { RunConfirm } from '@/chat/RunConfirm';
+import { asksBeforeAssigning, skipAgents, skippedAgents } from '@/chat/runConfirm';
+import { useNoRun } from '@/agents/useRunAvailability';
 import { errorText } from '@/lib/errors';
 import { FolderPicker } from '@/folders/FolderUI';
 import { AssigneePicker, PriorityPicker, StatusPicker } from './pickers';
@@ -26,7 +29,7 @@ export function NewIssueDialog({
   onOpenChange: (o: boolean) => void;
   defaults?: { status?: Status; description?: string; title?: string; folderId?: Id<'folders'> };
 }) {
-  const create = useMutation(api.issues.create);
+  const createIssue = useMutation(api.issues.create);
   const people = useMentionables();
   const [title, setTitle] = useState('');
   const [description, setDescription] = useState('');
@@ -37,6 +40,7 @@ export function NewIssueDialog({
   const [folderId, setFolderId] = useState<Id<'folders'> | null>(null);
   const [more, setMore] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [asking, setAsking] = useState<{ open: boolean; n: number } | null>(null);
 
   useEffect(() => {
     if (!open) return;
@@ -50,12 +54,22 @@ export function NewIssueDialog({
   }, [open, defaults?.status, defaults?.description, defaults?.title, defaults?.folderId]);
 
   const who = people.find((p) => p.id === assignee);
+  const noRun = useNoRun(projectId, open);
 
-  const submit = async () => {
+  /** Creating an issue assigned to an agent starts a run of it, so that asks first. */
+  const submit = () => {
+    // While it asks, the form is not submitted again: an Enter that lands on Create issue before the
+    // question takes focus would otherwise open it afresh.
+    if (!title.trim() || busy || asking?.open) return;
+    if (asksBeforeAssigning(who, undefined, skippedAgents(), noRun)) setAsking((a) => ({ open: true, n: (a?.n ?? 0) + 1 }));
+    else void create();
+  };
+
+  const create = async () => {
     if (!title.trim() || busy) return;
     setBusy(true);
     try {
-      const r = await create({
+      const r = await createIssue({
         projectId,
         folderId: folderId ?? undefined,
         title,
@@ -83,12 +97,12 @@ export function NewIssueDialog({
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            void submit();
+            submit();
           }}
           onKeyDown={(e) => {
             if (e.key === 'Enter' && (e.metaKey || e.ctrlKey) && !composing(e)) {
               e.preventDefault();
-              void submit();
+              submit();
             }
           }}
         >
@@ -104,7 +118,7 @@ export function NewIssueDialog({
             <div className="flex flex-wrap items-center gap-1 rounded-md border p-1">
               <StatusPicker value={status} onChange={setStatus} />
               <PriorityPicker value={priority} onChange={setPriority} />
-              <AssigneePicker projectId={projectId} folderId={folderId ?? undefined} value={who ? { _id: who.id, name: who.name, kind: who.kind, avatarUrl: who.avatarUrl } : undefined} onChange={setAssignee} />
+              <AssigneePicker askBeforeRun={false} projectId={projectId} folderId={folderId ?? undefined} value={who ? { _id: who.id, name: who.name, kind: who.kind, avatarUrl: who.avatarUrl } : undefined} onChange={setAssignee} />
               <label className="inline-flex h-7 items-center gap-1.5 rounded-md px-1.5 text-base hover:bg-muted">
                 <span className="text-muted-foreground">Due</span>
                 <input type="date" value={due} onChange={(e) => setDue(e.target.value)} className="rounded-sm bg-transparent text-base" aria-label="Due date" />
@@ -127,6 +141,23 @@ export function NewIssueDialog({
             </div>
           </DialogFooter>
         </form>
+        {/* Inside this dialog, so it opens as a nested one, and outside the form, so its keys are its own. */}
+        {asking && who && (
+          <RunConfirm
+            key={asking.n}
+            open={asking.open}
+            agents={[who]}
+            confirmLabel="Create"
+            backLabel="Back to issue"
+            description="Nothing is created until you confirm. Back keeps the issue as you wrote it."
+            onBack={() => setAsking((a) => a && { ...a, open: false })}
+            onConfirm={(dontAsk) => {
+              skipAgents(dontAsk);
+              setAsking((a) => a && { ...a, open: false });
+              void create();
+            }}
+          />
+        )}
       </DialogContent>
     </Dialog>
   );

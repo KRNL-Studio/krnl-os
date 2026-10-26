@@ -18,6 +18,8 @@ import { PRIORITIES, priorityOf } from '@/issues/meta';
 import { FolderPicker } from '@/folders/FolderUI';
 import { useFolders } from '@/folders/model';
 import { useMentionables } from '@/chat/Composer';
+import { agentDevice, agentOwnName, type Candidate } from '@/chat/mentionPicker';
+import { useRunAvailability } from '@/agents/useRunAvailability';
 import { errorText } from '@/lib/errors';
 import { isMac } from '@/lib/keys';
 import { devmodeShortcut, openWithDevmode } from './open';
@@ -138,6 +140,7 @@ function SiteCard({
             {assignee ? `, assigned to ${assignee.name}` : ''}
             {site.priority ? `, ${PRIORITIES[priorityOf(site.priority)].label.toLowerCase()} priority` : ''}.
           </p>
+          {assignee?.kind === 'agent' && <PinsStartRuns agent={assignee} />}
         </div>
         {canManage && (
           <div className="flex gap-1">
@@ -187,6 +190,21 @@ function SiteCard({
   );
 }
 
+/** Pins assigned to an agent each start a run of it as whoever adds them, and the overlay on the site
+ *  asks nothing (it is a released file that cannot change), so the site says so here (KOB-66). */
+function PinsStartRuns({ agent }: { agent: Candidate }) {
+  const run = useRunAvailability()?.find((a) => a.agentId === agent.id);
+  const own = agentOwnName(agent.name);
+  const device = run?.device ?? agentDevice(agent.name);
+  return (
+    <p className="text-sm text-muted-foreground">
+      {run && !run.runner
+        ? `${own} has no runner connected, so no run starts: it finds each pin in its inbox.`
+        : `Each pin added here starts a run of ${own}${device ? ` on ${device}` : ''}, as the person who adds it. Dev mode does not ask first.`}
+    </p>
+  );
+}
+
 function SiteForm({ projectId, site, onDone }: { projectId: Id<'projects'>; site?: Site; onDone: () => void }) {
   const save = useMutation(api.devmode.saveSite);
   const people = useMentionables();
@@ -219,7 +237,7 @@ function SiteForm({ projectId, site, onDone }: { projectId: Id<'projects'>; site
     }
   };
   return (
-    <form onSubmit={(e) => void submit(e)} className="space-y-4 rounded-lg border p-4">
+    <form onSubmit={(e) => void submit(e)} aria-label={site ? `Edit ${site.name}` : 'Add a site'} className="space-y-4 rounded-lg border p-4">
       <h2 className="font-display text-lg font-semibold">{site ? `Edit ${site.name}` : 'Add a site'}</h2>
       <div className="space-y-1.5">
         <Label htmlFor="devmode-name">Name</Label>
@@ -259,12 +277,15 @@ function SiteForm({ projectId, site, onDone }: { projectId: Id<'projects'>; site
         </dd>
         <dt className="text-muted-foreground">Assign to</dt>
         <dd>
+          {/* Choosing who pins go to starts nothing, so it does not ask; the line below says what each pin will do. */}
           <AssigneePicker
+            askBeforeRun={false}
             projectId={projectId}
             folderId={folderId}
             value={who ? { _id: who.id, name: who.name, kind: who.kind, avatarUrl: who.avatarUrl } : undefined}
             onChange={(id) => setAssigneeId(id ?? undefined)}
           />
+          {who?.kind === 'agent' && <PinsStartRuns agent={who} />}
         </dd>
         <dt className="text-muted-foreground">Priority</dt>
         <dd>

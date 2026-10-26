@@ -4,30 +4,36 @@ import { Checkbox } from '@/components/ui/checkbox';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { composing } from '@/lib/keys';
 import { agentDevice, agentOwnName, type Candidate } from './mentionPicker';
+import { useRunAvailability } from '@/agents/useRunAvailability';
 
-/** A message that mentions an agent starts a run of it on that agent's device. This says so before
- *  anything is sent, naming each agent and where it runs.
+/** A message that mentions an agent, or an issue assigned to one, starts a run of it on that agent's
+ *  device. This says so before anything is sent or saved, naming each agent and where it runs.
  *
  *  Focus starts on the confirm button, so Enter confirms (the Enter that sent the message is already
- *  spent, and a held key repeating is ignored). Escape and "Back to message" close it with the
- *  message left exactly as it was. Ticking "Don't ask again for this agent" counts only if the
- *  message is then sent. */
+ *  spent, and a held key repeating is ignored). Escape and the back button close it with nothing
+ *  changed. Ticking "Don't ask again for this agent" counts only if it is then confirmed. */
 export function RunConfirm({
   open,
   agents,
   confirmLabel,
+  backLabel = 'Back to message',
+  description = 'Nothing is sent until you confirm. Back keeps your message as it is.',
   onConfirm,
   onBack,
 }: {
   open: boolean;
   agents: Candidate[];
-  /** What confirming does to the message: "Send" or "Save". */
+  /** What confirming does: "Send", "Save", "Assign" or "Create". */
   confirmLabel: string;
+  backLabel?: string;
+  description?: string;
   onConfirm: (dontAskAgain: string[]) => void;
   onBack: () => void;
 }) {
   const [quiet, setQuiet] = useState<Set<string>>(new Set());
   const confirmButton = useRef<HTMLButtonElement>(null);
+  // Where each agent runs: a named agent's device is its host's, which its name does not say.
+  const availability = useRunAvailability();
   const confirm = () => onConfirm(agents.filter((a) => quiet.has(a.id)).map((a) => a.id));
   const many = agents.length > 1;
 
@@ -45,11 +51,11 @@ export function RunConfirm({
       >
         <DialogHeader>
           <DialogTitle>{many ? `Start ${agents.length} runs?` : 'Start a run?'}</DialogTitle>
-          <DialogDescription>Nothing is sent until you confirm. Back keeps your message as it is.</DialogDescription>
+          <DialogDescription>{description}</DialogDescription>
         </DialogHeader>
         <ul className="space-y-3">
           {agents.map((a) => {
-            const device = agentDevice(a.name);
+            const device = availability?.find((x) => x.agentId === a.id)?.device ?? agentDevice(a.name);
             const own = agentOwnName(a.name);
             return (
               <li key={a.id} className="space-y-1.5">
@@ -84,7 +90,7 @@ export function RunConfirm({
         </ul>
         <DialogFooter>
           <Button type="button" variant="outline" data-run-back onClick={onBack}>
-            Back to message
+            {backLabel}
           </Button>
           <Button ref={confirmButton} type="button" onClick={confirm}>
             {confirmLabel} and start {many ? `${agents.length} runs` : 'run'}

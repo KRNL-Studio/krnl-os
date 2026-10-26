@@ -155,6 +155,7 @@ export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
                   item={r}
                   grouped={grouped && !newDay}
                   canWrite={canPost}
+                  projectId={info?.channel.projectId}
                   editing={editing === r.message._id}
                   onEdit={() => setEditing(r.message._id)}
                   onDoneEditing={() => setEditing(null)}
@@ -178,6 +179,7 @@ export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
       <div className={cn('chat-composer shrink-0 px-2 pb-3 sm:px-4', editing && 'phone-editing')}>
         <Composer
           ref={composer}
+          projectId={info?.channel.projectId}
           placeholder={`Message #${info?.channel.name ?? ''}`}
           disabled={!canPost}
           onArrowUpEmpty={() => canPost && mineLast && setEditing(mineLast.message._id)}
@@ -208,7 +210,7 @@ export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
                   <SheetTitle className="text-md font-semibold tracking-tight">Thread</SheetTitle>
                 </div>
               </SheetHeader>
-              <PanelBoundary label="thread"><Thread key={threadId} rootId={threadId} canPost={canPost} /></PanelBoundary>
+              <PanelBoundary label="thread"><Thread key={threadId} rootId={threadId} canPost={canPost} projectId={info?.channel.projectId} /></PanelBoundary>
             </SheetContent>
           </Sheet>
         ) : (
@@ -219,7 +221,7 @@ export function ChatView({ channelId }: { channelId: Id<'channels'> }) {
                 <X />
               </Button>
             </div>
-            <PanelBoundary label="thread"><Thread key={threadId} rootId={threadId} canPost={canPost} /></PanelBoundary>
+            <PanelBoundary label="thread"><Thread key={threadId} rootId={threadId} canPost={canPost} projectId={info?.channel.projectId} /></PanelBoundary>
           </aside>
         ))}
     </div>
@@ -240,7 +242,7 @@ function DayDivider({ t }: { t: number }) {
 /** How many replies a thread shows at first, and how many more each "load earlier" adds. */
 const REPLY_PAGE = 200;
 
-function Thread({ rootId, canPost }: { rootId: Id<'messages'>; canPost: boolean }) {
+function Thread({ rootId, canPost, projectId }: { rootId: Id<'messages'>; canPost: boolean; projectId?: string }) {
   const [shown, setShown] = useState(REPLY_PAGE);
   const t = useQuery(api.messages.thread, { rootId, limit: shown });
   const send = useSend();
@@ -254,7 +256,7 @@ function Thread({ rootId, canPost }: { rootId: Id<'messages'>; canPost: boolean 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       <div ref={feedRef} onScroll={onFeedScroll} className="feed-scroll min-h-0 min-w-0 flex-1 overflow-y-auto overscroll-contain py-2 max-md:px-2"><div>
-        <Message item={t.root} grouped={false} inThread canWrite={canPost} editing={editing === t.root.message._id} onEdit={() => setEditing(t.root.message._id)} onDoneEditing={() => setEditing(null)} />
+        <Message item={t.root} grouped={false} inThread canWrite={canPost} projectId={projectId} editing={editing === t.root.message._id} onEdit={() => setEditing(t.root.message._id)} onDoneEditing={() => setEditing(null)} />
         <div className="mx-4 my-2 flex items-center gap-2 text-xs text-muted-foreground">
           {total} {total === 1 ? 'reply' : 'replies'}
           <span className="h-px flex-1 bg-border" />
@@ -270,6 +272,7 @@ function Thread({ rootId, canPost }: { rootId: Id<'messages'>; canPost: boolean 
             item={r}
             inThread
             canWrite={canPost}
+            projectId={projectId}
             grouped={i > 0 && t.replies[i - 1].message.authorId === r.message.authorId}
             editing={editing === r.message._id}
             onEdit={() => setEditing(r.message._id)}
@@ -282,6 +285,7 @@ function Thread({ rootId, canPost }: { rootId: Id<'messages'>; canPost: boolean 
         <Composer
           compact
           allowQuestion={false}
+          projectId={projectId}
           placeholder="Reply in thread"
           disabled={!canPost}
           onSend={async (body) => {
@@ -327,6 +331,7 @@ function Message({
   grouped,
   inThread = false,
   canWrite,
+  projectId,
   editing,
   onEdit,
   onDoneEditing,
@@ -338,6 +343,8 @@ function Message({
   inThread?: boolean;
   /** The member can comment here: only then may they edit, delete or resolve (the server checks the same). */
   canWrite: boolean;
+  /** The channel's project, whose agents access decides whether a mention in an edit starts a run. */
+  projectId?: string;
   editing: boolean;
   onEdit: () => void;
   onDoneEditing: () => void;
@@ -448,6 +455,7 @@ function Message({
             <Composer
               compact
               allowQuestion={false}
+              projectId={projectId}
               placeholder="Edit message"
               initial={decodeMentions(m.body, names)}
               onCancel={onDoneEditing}
