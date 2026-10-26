@@ -75,9 +75,12 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     /* ---- typing @ offers people first, then agents apart */
     await page.goto(url(`/w/${workspaceId}/p/${projectId}/docs/${docId}`));
     await settle();
-    const body = page.getByRole('textbox', { name: 'Document content' });
-    await body.click();
-    await page.keyboard.press('Control+End');
+    // The caret goes after the last paragraph, as a person puts it there: a tap just past its end.
+    const last = page.getByRole('textbox', { name: 'Document content' }).getByText('Paragraph 40 of the venue notes.');
+    const box = await last.boundingBox();
+    await last.click({ position: { x: box.width - 2, y: box.height / 2 } });
+    await page.waitForTimeout(200);
+    await page.keyboard.press('End');
     await page.keyboard.press('Enter');
     await page.keyboard.type('Please review, @Verify P', { delay: 20 });
     const menu = page.locator('#bn-suggestion-menu');
@@ -86,7 +89,8 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     await fits();
     await still(`doc-mentions-people${tag}`);
     await page.keyboard.press('Enter');
-    await page.keyboard.type(' and @scribe', { delay: 20 });
+    // Picking puts a space after the mention, so the next word follows it.
+    await page.keyboard.type('and @scribe', { delay: 20 });
     await menu.getByText('Agents', { exact: true }).waitFor();
     await menu.getByText(own, { exact: true }).waitFor();
     await menu.getByText(`On ${device}. Finds the page in its inbox. No run starts.`).waitFor();
@@ -101,6 +105,8 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     await page.waitForTimeout(3000);
     await settle();
     assert.deepEqual(named(await blocks()).map((m) => m.props.memberId), [partnerId, agentId], 'the mentions were not saved as nodes');
+    const saved = (await rpc('query', 'docs:get', { docId })).doc.markdown.trim().split('\n\n');
+    assert.equal(saved.at(-1), `Please review, [@${partner}](mention:${partnerId}) and [@${host}](mention:${agentId}) today.`, 'the page does not end with the typed paragraph');
     const [item, ...more] = partnerItems();
     assert.equal(more.length, 0, 'more than one item for one mention');
     assert.equal(item.n.title, title);
@@ -126,18 +132,26 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     assert.equal(mine.length, 1, 'Verify Owner was not told once');
     await page.goto(url(state.routes.inbox));
     await settle();
-    await page.getByRole('main').getByRole('button', { name: new RegExp(`Sign-off: @${me.name} please\\. ${stamp}`) }).first().click();
+    // The row is the page's title; a phone shows who named you under it instead of the words.
+    await page.getByRole('main').getByRole('button', { name: new RegExp(title) }).first().click();
     await page.waitForURL(new RegExp(`/docs/${docId}`));
     await settle();
-    const target = page.locator(`[data-id="${mine[0].n.blockId}"]`);
+    const target = page.locator(`[data-id="${mine[0].n.blockId}"]`).first();
     await target.waitFor();
+    // The page glides there: wait until it has stopped with the whole block in sight, below the header
+    // and above the phone's page tools.
     await page.waitForFunction(
       (id) => {
         const r = document.querySelector(`[data-id="${id}"]`)?.getBoundingClientRect();
-        return !!r && r.top >= 0 && r.top < innerHeight;
+        const header = document.querySelector('header')?.getBoundingClientRect().bottom ?? 0;
+        const tools = document.querySelector('nav[aria-label="Page tools"]')?.getBoundingClientRect().top ?? innerHeight;
+        const at = `${Math.round(r?.top ?? -1)}`;
+        const still = window.__blockAt === at;
+        window.__blockAt = at;
+        return still && !!r && r.top >= header && r.bottom <= tools;
       },
       mine[0].n.blockId,
-      { timeout: 5000 },
+      { timeout: 5000, polling: 250 },
     );
     await fits();
     await still(`doc-mentions-opened-at-block${tag}`);
