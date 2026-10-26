@@ -5,8 +5,9 @@
 // fails here as it would there. The verify instance answers WorkOS for its one dev user (hub/verify/workosStandin.ts).
 //
 // Shows: Enable with the address pre-filled, a taken address with its suggestion, what changed? being down, enabling
-// once it is back, "Use an existing product" with the workspace picker, the Self-hosted form, unlinking (the token is
-// revoked), enabling again (same product, new token), and an unlink whose revoke fails (the person is told).
+// once it is back, adding a second product from "Use an existing product" with the workspace picker, the product
+// switcher and the capture that asks which product (KOB-43), the Self-hosted form, unlinking one product (only its
+// token is revoked), enabling again (same product, new token), and an unlink whose revoke fails (the person is told).
 import https from 'node:https';
 import fs from 'node:fs';
 import { fixtureSecret } from '../../environment.mjs';
@@ -73,8 +74,9 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
 
   let server = await serve(standin);
   try {
-    // A clean start: nothing linked from an earlier run.
-    if ((await status()).linked) await rpc('action', 'whatChanged:unlink', { projectId });
+    // A clean start: nothing linked from an earlier run, and a finished issue to capture.
+    for (const p of (await status()).products) await rpc('action', 'whatChanged:unlink', { projectId, productId: p.productId });
+    await rpc('mutation', 'issues:create', { projectId, title: 'Shorter release notes', status: 'done' });
     const before = await status();
     check(before.provisioning === ORIGIN, 'the instance is not set up to enable releases (is the fixture set before up?)');
     check(before.linked === false, 'a link was left behind');
@@ -127,20 +129,26 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     await page.getByRole('tab', { name: /Log/ }).waitFor({ timeout: 20_000 });
     await look('5-enabled');
     const enabled = await status();
-    check(enabled.linked && enabled.origin === ORIGIN, 'enable did not save the link');
+    check(enabled.linked && enabled.products.length === 1 && enabled.products[0].origin === ORIGIN, 'enable did not save the link');
+    check(enabled.products[0].name === 'Launch' && enabled.products[0].slug === 'launch-2', `the link is called ${JSON.stringify(enabled.products[0])}`);
     check(standin.liveTokens().length === 1, `expected one live token, found ${standin.liveTokens().length}`);
     const token = standin.liveTokens()[0];
     check(!JSON.stringify(enabled).includes(token.token), 'the token came back to the browser');
-    check(enabled.productId === token.productId, 'the saved product is not the one the token is for');
+    check(enabled.products[0].productId === token.productId, 'the saved product is not the one the token is for');
+    check((await page.getByRole('combobox', { name: 'Product' }).count()) === 0, 'one product showed a switcher');
     check(lastEnable().args.slug === 'launch-2' && lastEnable().args.workspaceId === personal, 'enable asked for the wrong address or workspace');
     const link = page.getByRole('link', { name: /Public changelog/ });
     if (await link.count()) check((await link.getAttribute('href')) === `${ORIGIN}/launch-2`, 'the public changelog link is wrong');
 
-    // 5. Use an existing product, in another workspace. The old token is revoked in what changed?.
-    await page.getByRole('button', { name: 'Manage link' }).click();
+    // 5. Add a second product: an existing one, in another workspace. The first keeps its link and token.
+    await page.getByRole('button', { name: 'Manage products' }).click();
+    await dialog.getByLabel('Product name').waitFor();
+    check(/Add a product/.test(await dialog.getByRole('heading').first().innerText()), 'the linked dialog has the wrong title');
+    check((await dialog.getByLabel('Product name').inputValue()) === '', 'a second changelog was named after the project');
+    await dialog.getByRole('tab', { name: 'Use an existing product' }).click();
     await dialog.getByRole('radio').first().waitFor();
-    check(/Change the linked product/.test(await dialog.getByRole('heading').first().innerText()), 'the linked dialog has the wrong title');
-    check((await dialog.getByRole('tab', { name: 'New changelog' }).count()) === 0, 'a linked project offered a new changelog');
+    const here = dialog.locator('label', { hasText: 'linked here' });
+    check((await here.count()) === 1 && (await here.getByRole('radio').isDisabled()), 'the product linked here was offered again');
     await noOverflow('existing');
     await look('6-use-existing-product');
     await dialog.getByLabel('what changed? workspace').selectOption('ws_studio');
@@ -158,23 +166,64 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     await dialog.locator('label', { hasText: 'Mobile app' }).click();
     await dialog.getByRole('button', { name: 'Use this product' }).click();
     await dialog.waitFor({ state: 'detached', timeout: 20_000 });
-    const moved = await status();
-    check(moved.linked && moved.productId !== enabled.productId, 'the link did not move to the chosen product');
-    check(standin.liveTokens().length === 1 && standin.liveTokens()[0].workspaceId === 'ws_studio', 'the old token is still live, or the new one is in the wrong workspace');
-    check(calls('token.revoke').length === 1, 'the replaced token was not revoked');
-    await look('9-moved-to-another-product');
+    const both = await status();
+    check(both.products.map((p) => p.name).join() === 'Launch,Mobile app', `the links are ${JSON.stringify(both.products)}`);
+    check(standin.liveTokens().length === 2 && standin.liveTokens().some((t) => t.workspaceId === 'ws_studio'), 'both products should hold a live token');
+    check(calls('token.revoke').length === 0, 'adding a product revoked a token');
+    const mobile = both.products[1].productId;
 
-    // 7. Unlink revokes the token, then drops the link.
-    await page.getByRole('button', { name: 'Manage link' }).click();
-    await dialog.getByRole('button', { name: 'Unlink' }).click();
+    // 7. The switcher: it opens Mobile app, the address keeps it, and a capture asks which product.
+    const switcher = page.getByRole('combobox', { name: 'Product' });
+    await switcher.waitFor();
+    check((await switcher.inputValue()) === enabled.products[0].productId, 'the switcher did not start on the first product');
+    await switcher.selectOption(mobile);
+    await page.waitForURL((u) => u.searchParams.get('product') === mobile);
+    await settle();
+    await page.getByText('Finished, not in Mobile app’s log yet').waitFor();
+    const captureTo = page.getByRole('combobox', { name: 'Capture to' });
+    check((await captureTo.inputValue()) === mobile, 'the capture does not go to the product on screen');
+    await noOverflow('switcher');
+    await look('9-two-products-switcher');
+    const sent = standin.calls.length;
+    await page.getByRole('button', { name: /^Capture LAU-\d+ to Mobile app$/ }).first().click();
+    await page.getByText(/in Mobile app’s log, privately/).waitFor();
+    const captured = standin.calls.slice(sent).find((c) => c.command === 'entry.create');
+    const mobileToken = standin.liveTokens().find((t) => t.productId === mobile);
+    check(captured?.authorization === `Bearer ${mobileToken.token}` && captured.args.productId === mobile, 'the capture did not go to Mobile app with its token');
+    await page.reload();
+    await settle();
+    check((await page.getByRole('combobox', { name: 'Product' }).inputValue()) === mobile, 'a reload lost the product');
+    // A new release is written for Mobile app, says so, and its trail leads back to Mobile app's board.
+    await page.getByRole('tab', { name: /Releases/ }).click();
+    await page.getByRole('button', { name: 'Write a release' }).click();
+    await page.waitForURL((u) => u.pathname.endsWith('/releases/new') && u.searchParams.get('product') === mobile);
+    await settle();
+    const back = page.getByRole('navigation', { name: 'Breadcrumb' }).getByRole('link', { name: 'Mobile app releases' });
+    check((await back.getAttribute('href'))?.includes(`product=${mobile}`), 'the trail does not lead back to Mobile app');
+    await look('9b-new-release-names-product');
+    await back.click();
+    await page.waitForURL((u) => u.searchParams.get('tab') === 'releases');
+    await settle();
+    check((await page.getByRole('combobox', { name: 'Product' }).inputValue()) === mobile, 'back on the board, the product changed');
+
+    // 8. Unlink takes out the product on screen, revoking only its token.
+    await page.getByRole('button', { name: 'Manage products' }).click();
+    await dialog.getByRole('button', { name: 'Unlink Mobile app' }).click();
+    await dialog.waitFor({ state: 'detached', timeout: 20_000 });
+    const one = await status();
+    check(one.products.length === 1 && one.products[0].productId === enabled.products[0].productId, 'unlink took out the wrong product');
+    check(standin.liveTokens().length === 1 && standin.liveTokens()[0].productId === enabled.products[0].productId, 'unlink revoked the wrong token');
+    check(calls('token.revoke').length === 1, 'unlink did not call revoke');
+    await look('10-unlinked-one-product');
+    await page.getByRole('button', { name: 'Manage products' }).click();
+    await dialog.getByRole('button', { name: 'Unlink Launch' }).click();
     await dialog.waitFor({ state: 'detached', timeout: 20_000 });
     await page.getByRole('button', { name: 'Enable releases' }).first().waitFor();
     check(!(await status()).linked, 'unlink left the link');
     check(standin.liveTokens().length === 0, 'unlink left a live token in what changed?');
     check(calls('token.revoke').length === 2, 'unlink did not call revoke');
-    await look('10-unlinked-token-revoked');
 
-    // 8. Enabling again gives back the same product with a new token.
+    // 9. Enabling again gives back the same product with a new token.
     const product = standin.products.find((p) => p.krnlProject?.id === projectId && p.workspaceId === personal);
     await page.getByRole('button', { name: 'Enable releases' }).first().click();
     await dialog.getByLabel('Changelog address').waitFor();
@@ -182,13 +231,13 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     await dialog.getByRole('button', { name: 'Enable', exact: true }).click();
     await page.getByRole('tab', { name: /Log/ }).waitFor({ timeout: 20_000 });
     const again = await status();
-    check(again.productId === product.id, 'enabling again made another product');
+    check(again.products.length === 1 && again.products[0].productId === product.id, 'enabling again made another product');
     check(standin.liveTokens().length === 1 && standin.liveTokens()[0].id !== token.id, 'enabling again did not give a new token');
 
-    // 9. An unlink whose revoke fails still drops the link and tells the person what to do.
+    // 10. An unlink whose revoke fails still drops the link and tells the person what to do.
     standin.override = (call) => (call.command === 'token.revoke' ? 'drop' : undefined);
-    await page.getByRole('button', { name: 'Manage link' }).click();
-    await dialog.getByRole('button', { name: 'Unlink' }).click();
+    await page.getByRole('button', { name: 'Manage products' }).click();
+    await dialog.getByRole('button', { name: 'Unlink Launch' }).click();
     await dialog.waitFor({ state: 'detached', timeout: 20_000 });
     const notice = page.getByRole('status').filter({ hasText: 'could not be revoked' });
     await notice.waitFor();
@@ -210,7 +259,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     say(JSON.stringify(standin.calls.filter((x) => x.path.endsWith('/provision')).map((c) => `${c.command} ${c.status}`)));
   } finally {
     standin.override = null;
-    if ((await status().catch(() => ({ linked: false }))).linked) await rpc('action', 'whatChanged:unlink', { projectId }).catch(() => {});
+    for (const p of (await status().catch(() => ({ products: [] }))).products) await rpc('action', 'whatChanged:unlink', { projectId, productId: p.productId }).catch(() => {});
     if (server) await stop(server);
   }
 };

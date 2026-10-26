@@ -257,14 +257,16 @@ export function parseWorkspaces(data: unknown): ListedWorkspace[] {
   });
 }
 
-export type Enabled = { productId: string; slug: string; token: string; tokenId: string };
+export type Enabled = { productId: string; name?: string; slug: string; token: string; tokenId: string };
 
-/** `product.enable`: only an answer with a well-formed token counts. Anything less saves nothing. */
+/** `product.enable`: only an answer with a well-formed token counts. Anything less saves nothing. The product's
+ *  name is kept when it comes; a what changed? from before KOB-43 does not send it. */
 export function parseEnabled(data: unknown): Enabled {
   if (!isRecord(data)) throw garbled();
   if (typeof data.token !== 'string' || !TOKEN.test(data.token)) throw garbled();
   if (typeof data.slug !== 'string' || !SLUG.test(data.slug)) throw garbled();
-  return { productId: short(data.productId), slug: data.slug, token: data.token, tokenId: short(data.tokenId) };
+  const name = data.name === undefined ? undefined : short(data.name);
+  return { productId: short(data.productId), ...(name ? { name } : {}), slug: data.slug, token: data.token, tokenId: short(data.tokenId) };
 }
 
 /** `token.revoke`: whether a live token was revoked. False is a token that is not live there. */

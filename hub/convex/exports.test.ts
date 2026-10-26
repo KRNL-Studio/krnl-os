@@ -376,7 +376,10 @@ async function world() {
     await ctx.db.patch('apiKeys', key.id, { hint: SECRET.hint });
     await ctx.db.patch('roomCodes', room.id, { display: SECRET.display });
     await ctx.db.patch('projects', P1, {
-      whatChanged: { origin: 'https://wc.example.com', productId: 'prod', credential: SECRET.whatChanged },
+      whatChanged: [
+        { origin: 'https://wc.example.com', productId: 'prod', credential: 'other-sealed-credential' },
+        { origin: 'https://wc.example.com', productId: 'prod-2', credential: SECRET.whatChanged },
+      ],
     });
     const runId = await ctx.db.insert('runs', {
       workspaceId: W,

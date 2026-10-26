@@ -6,14 +6,16 @@ import type { Id } from '../../convex/_generated/dataModel';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/input';
 import { errorText } from '@/lib/errors';
+import { productLabel, type LinkedProduct } from './model';
 
 /** What the server said when it refused (it writes these for people); our own words only when the call never got an answer. */
 const said = (e: unknown, fallback: string) => (e instanceof ConvexError ? errorText(e) : fallback);
 
-/** Link this project to one what changed? product with a product-scoped credential. Owners and admins only.
- *  `done` is called when the panel is finished with, and with a notice when unlinking left something to do. With
- *  `form`, only the fields and Save link are drawn, for the Self-hosted what changed? tab of the Enable releases dialog. */
-export function LinkPanel({ projectId, linked, done, form = false }: { projectId: Id<'projects'>; linked: boolean; done: (notice?: string | null) => void; form?: boolean }) {
+/** Link a what changed? product to this project with a product-scoped credential: another one, or a new token for one
+ *  it links already. Owners and admins only. `current` is the product on screen, which Unlink removes. `done` is
+ *  called when the panel is finished with, and with a notice when unlinking left something to do. With `form`, only
+ *  the fields and Save link are drawn, for the Self-hosted what changed? tab of the Enable releases dialog. */
+export function LinkPanel({ projectId, current, done, form = false }: { projectId: Id<'projects'>; current: LinkedProduct | null; done: (notice?: string | null) => void; form?: boolean }) {
   const link = useAction(api.whatChanged.link);
   const unlink = useAction(api.whatChanged.unlink);
   const [origin, setOrigin] = useState('');
@@ -36,10 +38,11 @@ export function LinkPanel({ projectId, linked, done, form = false }: { projectId
     }
   }
   async function remove() {
+    if (!current) return;
     setBusy(true);
     setError('');
     try {
-      const result = await unlink({ projectId });
+      const result = await unlink({ projectId, productId: current.productId });
       done(result.notice);
     } catch (e) {
       setError(said(e, 'Could not unlink this product.'));
@@ -80,15 +83,15 @@ export function LinkPanel({ projectId, linked, done, form = false }: { projectId
   return (
     <section className="animate-rise mx-auto w-full max-w-lg space-y-4 rounded-2xl border border-border bg-card p-6 shadow-raised" aria-label="Link what changed?">
       <div>
-        <h2 className="font-display text-lg font-bold tracking-[-0.02em]">{linked ? 'Change the linked product' : 'Link a what changed? product'}</h2>
+        <h2 className="font-display text-lg font-bold tracking-[-0.02em]">{current ? 'Link another product' : 'Link a what changed? product'}</h2>
         <p className="mt-1 text-sm text-muted-foreground">
-          Create a product token in what changed? with publish access, then paste it here. People in this project read and write through their own project access, never more.
+          Create a product token in what changed? with publish access, then paste it here.{current && ' Each product keeps its own changelog. Link one again to replace its token.'} People in this project read and write through their own project access, never more.
         </p>
       </div>
       {fields}
       <div className="flex flex-wrap gap-2">
         <Button disabled={busy || !origin || !product || !token} onClick={() => void save()}>{busy ? 'Saving…' : 'Save link'}</Button>
-        {linked && <Button variant="outline" disabled={busy} onClick={() => void remove()}>Unlink</Button>}
+        {current && <Button variant="outline" disabled={busy} onClick={() => void remove()}>Unlink {productLabel(current)}</Button>}
         <Button variant="ghost" disabled={busy} onClick={() => done()}>Cancel</Button>
       </div>
       {alert}

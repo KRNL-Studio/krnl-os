@@ -105,12 +105,15 @@ export function createStandin({ origin, krnlOrigin, secrets, enabled = true }) {
     return w;
   };
   const liveIn = (workspaceId) => products.filter((p) => p.workspaceId === workspaceId && !p.archived);
+  // As what changed?'s held(): a product belongs to the KRNL OS project it names only while a token enable made for
+  // that project on it is live.
+  const held = (p) => !!p.krnlProject && tokens.some((t) => t.productId === p.id && t.krnlProject === p.krnlProject.id && !t.revokedAt);
 
   function list(who) {
     const personal = ensurePersonal(who);
     const mine = [...workspaces.values()].filter((w) => w.owners.has(who.sub))
       .sort((a, b) => Number(b.id === personal) - Number(a.id === personal) || a.name.localeCompare(b.name));
-    return { workspaces: mine.map((w) => ({ id: w.id, name: w.name, products: liveIn(w.id).map((p) => ({ id: p.id, name: p.name, slug: p.slug, ...(p.krnlProject ? { krnlProject: p.krnlProject } : {}) })) })) };
+    return { workspaces: mine.map((w) => ({ id: w.id, name: w.name, products: liveIn(w.id).map((p) => ({ id: p.id, name: p.name, slug: p.slug, ...(held(p) ? { krnlProject: p.krnlProject } : {}) })) })) };
   }
 
   // As what changed?'s parseZone (lib/dates.ts): a place such as Asia/Kolkata, or UTC, spelt as the platform lists
@@ -147,35 +150,35 @@ export function createStandin({ origin, krnlOrigin, secrets, enabled = true }) {
     ensurePersonal(who);
     owned(who, workspaceId);
     const live = liveIn(workspaceId);
-    const linked = live.filter((p) => p.krnlProject?.id === krnlProject.id).sort((x, y) => x.createdAt - y.createdAt);
-    let existing;
+    // A project can hold several products (KOB-43): with productId, that one, and without, a new one. The others keep
+    // their links and tokens.
+    let product;
     if (productId) {
-      existing = live.find((p) => p.id === productId);
-      if (!existing) refuse('not_found', 'product not found', 404);
-      if (existing.krnlProject && existing.krnlProject.id !== krnlProject.id) refuse('conflict', 'This product is already linked to another KRNL OS project.', 409);
-    } else existing = linked[0];
-    for (const other of linked.filter((p) => p.id !== existing?.id)) delete other.krnlProject;
-
-    let product = existing;
-    if (!product) {
+      product = live.find((p) => p.id === productId);
+      if (!product) refuse('not_found', 'product not found', 404);
+      if (product.krnlProject && product.krnlProject.id !== krnlProject.id && held(product)) refuse('conflict', 'This product is already linked to another KRNL OS project.', 409);
+    } else {
       const wanted = a.slug ?? slugOf(name ?? krnlProject.name);
       if (!/^[a-z0-9][a-z0-9-]{1,70}$/.test(wanted) || RESERVED.has(wanted)) refuse('invalid_arguments', 'slug: This address is reserved', 400);
       const holder = products.find((p) => p.slug === wanted);
-      if (holder) {
+      // A retry of an enable that made this address (a lost answer, two presses at once) settles on that product.
+      if (holder && holder.workspaceId === workspaceId && !holder.archived && holder.krnlProject?.id === krnlProject.id) product = holder;
+      else if (holder) {
         const candidates = Array.from({ length: 49 }, (_, i) => `${wanted.slice(0, 71 - `-${i + 2}`.length).replace(/-+$/, '')}-${i + 2}`);
         const free = candidates.find((c) => !products.some((p) => p.slug === c));
         const who2 = holder.workspaceId === workspaceId ? 'is already used by another product in this workspace' : 'is taken by another workspace';
         refuse('conflict', `The address "${wanted}" ${who2}.${free ? ` Try "${free}".` : ''}`, 400);
+      } else {
+        product = { id: `prod_${randomBytes(6).toString('hex')}`, workspaceId, name: name ?? krnlProject.name, slug: wanted, timezone: (a.timezone === undefined ? null : parseZone(a.timezone)) ?? 'UTC', createdAt: Date.now() + products.length };
+        products.push(product);
       }
-      product = { id: `prod_${randomBytes(6).toString('hex')}`, workspaceId, name: name ?? krnlProject.name, slug: wanted, timezone: (a.timezone === undefined ? null : parseZone(a.timezone)) ?? 'UTC', createdAt: Date.now() + products.length };
-      products.push(product);
     }
     product.krnlProject = krnlProject;
 
     const made = { id: `tok_${randomBytes(6).toString('hex')}`, workspaceId, productId: product.id, token: `wc_${randomBytes(32).toString('hex')}`, name: `KRNL OS: ${krnlProject.name}`, krnlProject: krnlProject.id, revokedAt: null };
-    for (const earlier of tokens.filter((t) => t.workspaceId === workspaceId && t.krnlProject === krnlProject.id && !t.revokedAt)) earlier.revokedAt = Date.now();
+    for (const earlier of tokens.filter((t) => t.workspaceId === workspaceId && t.krnlProject === krnlProject.id && t.productId === product.id && !t.revokedAt)) earlier.revokedAt = Date.now();
     tokens.push(made);
-    return { productId: product.id, slug: product.slug, publicUrl: `${origin}/${product.slug}`, token: made.token, tokenId: made.id };
+    return { productId: product.id, name: product.name, slug: product.slug, publicUrl: `${origin}/${product.slug}`, token: made.token, tokenId: made.id };
   }
 
   function revoke(who, input) {

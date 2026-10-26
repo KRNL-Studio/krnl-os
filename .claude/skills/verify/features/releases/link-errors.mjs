@@ -46,7 +46,15 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   try {
     await page.goto(url(`${state.routes.project}/releases`));
     await settle();
-    await page.getByRole('button', { name: 'Link a product' }).click();
+    // Where this server can enable releases, the manual form is the dialog's Self-hosted tab.
+    const enable = page.getByRole('button', { name: 'Enable releases' }).first();
+    if (await enable.count()) {
+      await enable.click();
+      await page.getByRole('tab', { name: 'Self-hosted what changed?' }).click();
+      // Opening it asked the provisioning route for the person's products. Only the link's own calls count below.
+      await settle();
+      seen.length = 0;
+    } else await page.getByRole('button', { name: 'Link a product' }).click();
     const origin = page.getByLabel('Service address');
     const product = page.getByLabel('Product ID');
     const token = page.getByLabel('Product token');

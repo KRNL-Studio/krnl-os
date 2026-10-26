@@ -122,6 +122,20 @@ export const pinEvidence = v.object({
   steps: v.array(v.object({ kind: v.string(), label: v.string(), at: v.number() })),
 });
 
+/** One linked what changed? product. `tokenId` and `workspaceId` are there when KRNL OS made the product and token
+ *  itself (Enable releases): the token's id, and the what changed? workspace it lives in, which revoking it needs.
+ *  Links made by hand have neither. `name` and `slug` are what what changed? last said, for the product switcher;
+ *  links saved before KOB-43 have neither until the product is next opened. */
+export const whatChangedLink = v.object({
+  origin: v.string(),
+  productId: v.string(),
+  credential: v.string(),
+  tokenId: v.optional(v.string()),
+  workspaceId: v.optional(v.string()),
+  name: v.optional(v.string()),
+  slug: v.optional(v.string()),
+});
+
 export default defineSchema({
   databaseRelationEdges: defineTable({
     sourceId: v.id('databaseRows'),
@@ -323,17 +337,9 @@ export default defineSchema({
   }).index('by_createdBy', ['createdBy']), // the per-account cap on creating workspaces
 
   projects: defineTable({
-    // `tokenId` and `workspaceId` are there when KRNL OS made the product and token itself (Enable releases): the
-    // token's id, and the what changed? workspace it lives in, which revoking it needs. Links made by hand have neither.
-    whatChanged: v.optional(
-      v.object({
-        origin: v.string(),
-        productId: v.string(),
-        credential: v.string(),
-        tokenId: v.optional(v.string()),
-        workspaceId: v.optional(v.string()),
-      }),
-    ),
+    // The project's what changed? products, one link each (KOB-43). A link saved before a project could hold several
+    // is one object rather than a list; `linksOf` (lib/whatChanged.ts) reads both, and every save writes a list.
+    whatChanged: v.optional(v.union(whatChangedLink, v.array(whatChangedLink))),
     workspaceId: v.id('workspaces'),
     name: v.string(),
     key: v.string(), // issue prefix: "VAL" -> VAL-12

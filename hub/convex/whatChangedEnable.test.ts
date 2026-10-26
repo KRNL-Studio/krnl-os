@@ -6,7 +6,8 @@ import { decodeJwt, decodeProtectedHeader, jwtVerify } from 'jose';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { api } from './_generated/api';
 import type { Id } from './_generated/dataModel';
-import { unseal } from './lib/whatChanged';
+import { seal, unseal } from './lib/whatChanged';
+import { MAX_PRODUCTS, linksOf } from './whatChanged';
 import { setup } from '../tests/setup';
 import { CHANGES, OS, S1, S2, enableEnv, routedFetch, whatChanged, workosStub, type Standin } from '../tests/helpers/provisioning';
 
@@ -63,10 +64,16 @@ async function world(options: { fetch?: Parameters<typeof routedFetch>[0]['befor
       await ctx.db.insert('grants', { workspaceId, memberId: id, projectId, perms: { chat: 'none', issues: level, docs: level, boards: 'none', agents: 'none' } });
     }
   });
-  const stored = async () => (await t.run((ctx) => ctx.db.get('projects', projectId)))?.whatChanged;
+  const links = async () => linksOf((await t.run((ctx) => ctx.db.get('projects', projectId)))!);
+  /** The project's one link, for the tests of a project with one product at most. */
+  const stored = async () => {
+    const all = await links();
+    if (all.length > 1) throw new Error(`Expected one link, found ${all.length}`);
+    return all[0];
+  };
   const status = (who = asha) => who.query(api.whatChanged.status, { projectId });
   const personal = standin.personalId(PEOPLE.asha.email);
-  return { t, workos, standin, fetch, asha, bea, eli, vic, ben, nia, workspaceId, projectId, memberOf, stored, status, personal };
+  return { t, workos, standin, fetch, asha, bea, eli, vic, ben, nia, workspaceId, projectId, memberOf, links, stored, status, personal };
 }
 type World = Awaited<ReturnType<typeof world>>;
 
@@ -239,7 +246,9 @@ test('it is off, and only the manual form is offered, when this server cannot do
 test('the person\'s own workspace comes first, then the others they own, and a product held by another project is marked', async () => {
   const w = await world();
   const own = w.standin.addProduct(w.personal, 'Orbit', 'orbit');
-  w.standin.addProduct(w.personal, 'Held', 'held', { krnlProject: { id: 'proj_other', name: 'Someone else\'s secret project', url: `${OS}/x` } });
+  const held = w.standin.addProduct(w.personal, 'Held', 'held', { krnlProject: { id: 'proj_other', name: 'Someone else\'s secret project', url: `${OS}/x` } });
+  // Held while a token enable made for that project is live, as what changed? counts it.
+  w.standin.tokens.push({ id: 'tok_other', workspaceId: w.personal, productId: held.id, token: `wc_${'0f'.repeat(32)}`, name: 'KRNL OS: x', krnlProject: 'proj_other', revokedAt: null });
   w.standin.addProduct(w.personal, 'Mine', 'mine', { krnlProject: { id: w.projectId, name: 'Cube Arena', url: `${OS}/y` } });
   w.standin.addWorkspace('ws_shared', 'Shared studio', [PEOPLE.asha.sub]);
   w.standin.addProduct('ws_shared', 'Harbour', 'harbour');
@@ -272,12 +281,12 @@ test('Enable makes the product and token, and saves the link as a manual link is
   });
   const [token] = w.standin.liveTokens();
   const link = await w.stored();
-  expect(link).toEqual({ origin: CHANGES, productId: made.productId, credential: expect.any(String), tokenId: token.id, workspaceId: w.personal });
+  expect(link).toEqual({ origin: CHANGES, productId: made.productId, credential: expect.any(String), tokenId: token.id, workspaceId: w.personal, name: 'Cube Arena', slug: 'cube-arena' });
   // Sealed as a manual link is, and bound to the project.
-  expect(link!.credential).not.toContain(token.token);
-  expect(unseal(link!.credential, w.projectId)).toBe(token.token);
-  expect(() => unseal(link!.credential, 'another-project')).toThrow();
-  expect(await w.status()).toMatchObject({ linked: true, origin: CHANGES, productId: made.productId });
+  expect(link.credential).not.toContain(token.token);
+  expect(unseal(link.credential, w.projectId)).toBe(token.token);
+  expect(() => unseal(link.credential, 'another-project')).toThrow();
+  expect(await w.status()).toMatchObject({ linked: true, products: [{ origin: CHANGES, productId: made.productId, name: 'Cube Arena', slug: 'cube-arena' }] });
   // The token works through the ordinary dispatcher, with the member's role as a ceiling.
   const snapshot = await w.eli.action(api.whatChanged.command, { projectId: w.projectId, command: 'workspace.get', args: {} });
   expect(snapshot.ok).toBe(true);
@@ -429,14 +438,14 @@ test('enabling again returns the same product with a new token, the old one revo
   const w = await world();
   const first = await w.asha.action(api.whatChanged.enable, enableArgs(w));
   const before = await w.stored();
-  const oldToken = unseal(before!.credential, w.projectId);
+  const oldToken = unseal(before.credential, w.projectId);
   const second = await w.asha.action(api.whatChanged.enable, enableArgs(w, { productId: first.productId, slug: undefined }));
   expect(second.productId).toBe(first.productId);
   expect(second.notice).toBeNull();
   const after = await w.stored();
-  const newToken = unseal(after!.credential, w.projectId);
+  const newToken = unseal(after.credential, w.projectId);
   expect(newToken).not.toBe(oldToken);
-  expect(after!.tokenId).not.toBe(before!.tokenId);
+  expect(after.tokenId).not.toBe(before.tokenId);
   expect(after).toMatchObject({ origin: CHANGES, productId: first.productId, workspaceId: w.personal });
   // The old token is dead in what changed?, the new one is the only live one, and the link works.
   expect(w.standin.liveTokens().map((t) => t.token)).toEqual([newToken]);
@@ -454,7 +463,7 @@ test('enabling over a link made by hand revokes the hand-made token, and a failu
   w.standin.tokens.push({ id: 'tok_hand', workspaceId: w.personal, productId: product.id, token: hand, name: 'By hand', revokedAt: null });
   await w.asha.action(api.whatChanged.link, { projectId: w.projectId, origin: CHANGES, productId: product.id, token: hand });
   expect(await w.stored()).toMatchObject({ productId: product.id });
-  expect((await w.stored())!.tokenId).toBeUndefined();
+  expect((await w.stored()).tokenId).toBeUndefined();
 
   const made = await w.asha.action(api.whatChanged.enable, enableArgs(w, { productId: product.id }));
   expect(made).toMatchObject({ productId: product.id, notice: null });
@@ -464,7 +473,7 @@ test('enabling over a link made by hand revokes the hand-made token, and a failu
   expect(w.standin.tokens.find((t) => t.token === hand)!.revokedAt).not.toBeNull();
   const link = await w.stored();
   expect(link).toMatchObject({ productId: product.id, workspaceId: w.personal });
-  expect(link!.tokenId).toBeDefined();
+  expect(link.tokenId).toBeDefined();
   expect(w.standin.liveTokens()).toHaveLength(1);
 
   // The same, but the hand-made token cannot be revoked: the new link is saved and the person is told.
@@ -478,7 +487,7 @@ test('enabling over a link made by hand revokes the hand-made token, and a failu
   const kept = await x.asha.action(api.whatChanged.enable, enableArgs(x, { productId: p2.id }));
   expect(kept.notice).toContain('could not be revoked');
   expect(kept.notice).toContain('Agents');
-  expect((await x.stored())!.tokenId).toBeDefined();
+  expect((await x.stored()).tokenId).toBeDefined();
   expect(x.standin.tokens.find((t) => t.token === hand2)!.revokedAt).toBeNull();
 });
 
@@ -487,7 +496,7 @@ test('enabling over a link made by hand revokes the hand-made token, and a failu
 test('unlinking revokes the token in what changed?, then drops the link', async () => {
   const w = await world();
   await w.asha.action(api.whatChanged.enable, enableArgs(w));
-  const token = unseal((await w.stored())!.credential, w.projectId);
+  const token = unseal((await w.stored()).credential, w.projectId);
   let linkedWhenRevoked: boolean | null = null;
   const original = w.standin.handle;
   w.standin.handle = async (request: Request) => {
@@ -632,6 +641,147 @@ test('unlinking needs the same rights as linking, and asks nobody anything witho
   for (const person of [w.eli, w.vic, w.ben, w.nia]) await expect(person.action(api.whatChanged.unlink, { projectId: w.projectId })).rejects.toThrow();
   expect(w.fetch.mock.calls.length).toBe(calls);
   expect(await w.stored()).toBeDefined();
+});
+
+/* ---- several products (KOB-43) ---- */
+
+/** The calls a linked product's token made, as what changed? saw them: which token, which command, which product. */
+const productCalls = (s: Standin) =>
+  s.calls.filter((c) => c.path === '/api/integration/krnl').map((c) => ({ token: (c.authorization ?? '').replace(/^Bearer /, ''), command: c.command, productId: (c.args as { productId?: string } | undefined)?.productId }));
+
+test('a project links two products, each with its own token, a capture goes to the one chosen, and unlinking one revokes only its token', async () => {
+  const w = await world();
+  const meter = await w.asha.action(api.whatChanged.enable, enableArgs(w, { slug: 'usage-meter', name: 'Usage Meter' }));
+  const bubble = await w.asha.action(api.whatChanged.enable, enableArgs(w, { slug: 'clipbubble', name: 'ClipBubble' }));
+  expect(meter.productId).not.toBe(bubble.productId);
+  // Both kept, in the order they were linked, each with its own sealed token and name.
+  const [a, b] = await w.links();
+  expect([a.productId, b.productId]).toEqual([meter.productId, bubble.productId]);
+  const tokenOf = { [meter.productId]: unseal(a.credential, w.projectId), [bubble.productId]: unseal(b.credential, w.projectId) };
+  expect(tokenOf[meter.productId]).not.toBe(tokenOf[bubble.productId]);
+  expect(w.standin.liveTokens().map((t) => t.token).sort()).toEqual(Object.values(tokenOf).sort());
+  expect((await w.status()).products).toEqual([
+    { productId: meter.productId, origin: CHANGES, name: 'Usage Meter', slug: 'usage-meter' },
+    { productId: bubble.productId, origin: CHANGES, name: 'ClipBubble', slug: 'clipbubble' },
+  ]);
+  // Each new product was named as asked, and enabling the second left the first alone.
+  expect(w.standin.products.map((p) => [p.name, p.krnlProject?.id])).toEqual([['Usage Meter', w.projectId], ['ClipBubble', w.projectId]]);
+
+  // Reads and captures go to the product they name, with that product's token. Naming none is refused now there are two.
+  for (const product of [meter, bubble]) {
+    const read = await w.eli.action(api.whatChanged.command, { projectId: w.projectId, productId: product.productId, command: 'workspace.get', args: {} });
+    expect((read.data as { products: { id: string }[] }).products[0].id).toBe(product.productId);
+  }
+  await expect(w.eli.action(api.whatChanged.command, { projectId: w.projectId, command: 'workspace.get', args: {} })).rejects.toThrow(/Choose which product/);
+  await expect(w.eli.action(api.whatChanged.command, { projectId: w.projectId, productId: 'prod_elsewhere', command: 'workspace.get', args: {} })).rejects.toThrow(/not linked to this project/);
+  // A command cannot name a product other than the one it is sent to.
+  await expect(w.eli.action(api.whatChanged.command, { projectId: w.projectId, productId: meter.productId, command: 'workspace.get', args: { productId: bubble.productId } })).rejects.toThrow();
+  const done = async (title: string) => (await w.asha.mutation(api.issues.create, { projectId: w.projectId, title, status: 'done' })).id;
+  const [one, two] = [await done('Meter shows tokens'), await done('Bubble pastes images')];
+  const before = w.standin.calls.length;
+  expect((await w.eli.action(api.whatChanged.captureIssue, { projectId: w.projectId, issueId: one, productId: meter.productId })).ok).toBe(true);
+  expect((await w.eli.action(api.whatChanged.captureIssue, { projectId: w.projectId, issueId: two, productId: bubble.productId })).ok).toBe(true);
+  await expect(w.eli.action(api.whatChanged.captureIssue, { projectId: w.projectId, issueId: one })).rejects.toThrow(/Choose which product/);
+  w.standin.calls.splice(0, before);
+  expect(productCalls(w.standin)).toEqual([
+    { token: tokenOf[meter.productId], command: 'entry.create', productId: meter.productId },
+    { token: tokenOf[bubble.productId], command: 'entry.create', productId: bubble.productId },
+  ]);
+
+  // Enabling one again replaces only its token.
+  const again = await w.asha.action(api.whatChanged.enable, enableArgs(w, { productId: meter.productId, slug: undefined }));
+  expect(again).toMatchObject({ productId: meter.productId, notice: null });
+  const renewed = unseal((await w.links())[0].credential, w.projectId);
+  expect(w.standin.liveTokens().map((t) => t.token).sort()).toEqual([renewed, tokenOf[bubble.productId]].sort());
+  expect((await w.links()).map((l) => l.productId)).toEqual([meter.productId, bubble.productId]);
+
+  // Unlinking one revokes its token and keeps the other link, which still works.
+  expect(await w.asha.action(api.whatChanged.unlink, { projectId: w.projectId, productId: meter.productId })).toEqual({ revoked: true, notice: null });
+  expect(w.standin.calls.at(-1)).toMatchObject({ command: 'token.revoke', args: { token: renewed } });
+  expect(w.standin.liveTokens().map((t) => t.token)).toEqual([tokenOf[bubble.productId]]);
+  expect((await w.links()).map((l) => l.productId)).toEqual([bubble.productId]);
+  expect((await w.eli.action(api.whatChanged.command, { projectId: w.projectId, productId: bubble.productId, command: 'workspace.get', args: {} })).ok).toBe(true);
+  await expect(w.eli.action(api.whatChanged.command, { projectId: w.projectId, productId: meter.productId, command: 'workspace.get', args: {} })).rejects.toThrow(/not linked/);
+  // With one left, a request that names none means it, as before.
+  expect((await w.eli.action(api.whatChanged.command, { projectId: w.projectId, command: 'workspace.get', args: {} })).ok).toBe(true);
+});
+
+test('unlinking needs a product named when there are several, and leaves every link alone when none is', async () => {
+  const w = await world();
+  await w.asha.action(api.whatChanged.enable, enableArgs(w, { slug: 'usage-meter', name: 'Usage Meter' }));
+  await w.asha.action(api.whatChanged.enable, enableArgs(w, { slug: 'clipbubble', name: 'ClipBubble' }));
+  const calls = w.standin.calls.length;
+  await expect(w.asha.action(api.whatChanged.unlink, { projectId: w.projectId })).rejects.toThrow(/Choose which product/);
+  expect(await w.links()).toHaveLength(2);
+  expect(w.standin.liveTokens()).toHaveLength(2);
+  expect(w.standin.calls.length).toBe(calls);
+});
+
+test('a link saved before a project could hold several keeps working with no step by hand, and another can be added beside it', async () => {
+  const w = await world();
+  // The old shape: one object, made by hand, with no name.
+  const product = w.standin.addProduct(w.personal, 'Update pls', 'update-pls');
+  const hand = `wc_${'12'.repeat(32)}`;
+  w.standin.tokens.push({ id: 'tok_hand', workspaceId: w.personal, productId: product.id, token: hand, name: 'By hand', revokedAt: null });
+  await w.t.run((ctx) => ctx.db.patch('projects', w.projectId, { whatChanged: { origin: CHANGES, productId: product.id, credential: seal(hand, w.projectId) } }));
+  expect((await w.status()).products).toEqual([{ productId: product.id, origin: CHANGES, name: null, slug: null }]);
+
+  // It is read and written to as it was, naming no product, and opening it keeps its name for the switcher.
+  const read = await w.eli.action(api.whatChanged.command, { projectId: w.projectId, command: 'workspace.get', args: {} });
+  expect((read.data as { products: { id: string }[] }).products[0].id).toBe(product.id);
+  expect((await w.status()).products).toEqual([{ productId: product.id, origin: CHANGES, name: 'Update pls', slug: 'update-pls' }]);
+  const issue = await w.asha.mutation(api.issues.create, { projectId: w.projectId, title: 'Shorter prompts', status: 'done' });
+  expect((await w.eli.action(api.whatChanged.captureIssue, { projectId: w.projectId, issueId: issue.id })).ok).toBe(true);
+  expect(productCalls(w.standin).at(-1)).toEqual({ token: hand, command: 'entry.create', productId: product.id });
+
+  // Adding a product keeps the old link first, with its token, beside the new one.
+  const meter = await w.asha.action(api.whatChanged.enable, enableArgs(w, { slug: 'usage-meter', name: 'Usage Meter' }));
+  const links = await w.links();
+  expect(links.map((l) => [l.productId, l.name])).toEqual([[product.id, 'Update pls'], [meter.productId, 'Usage Meter']]);
+  expect(unseal(links[0].credential, w.projectId)).toBe(hand);
+  expect(w.standin.tokens.find((t) => t.token === hand)!.revokedAt).toBeNull();
+  // And it unlinks by itself, its token revoked and the new one left.
+  expect(await w.asha.action(api.whatChanged.unlink, { projectId: w.projectId, productId: product.id })).toEqual({ revoked: true, notice: null });
+  expect((await w.links()).map((l) => l.productId)).toEqual([meter.productId]);
+  expect(w.standin.liveTokens()).toHaveLength(1);
+});
+
+test('a product linked by hand is added beside the others, and linking it again replaces only its token', async () => {
+  const w = await world();
+  const meter = await w.asha.action(api.whatChanged.enable, enableArgs(w, { slug: 'usage-meter', name: 'Usage Meter' }));
+  const product = w.standin.addProduct(w.personal, 'Permit', 'permit');
+  const [first, second] = [`wc_${'34'.repeat(32)}`, `wc_${'56'.repeat(32)}`];
+  for (const [i, token] of [first, second].entries()) w.standin.tokens.push({ id: `tok_hand${i}`, workspaceId: w.personal, productId: product.id, token, name: 'By hand', revokedAt: null });
+  await w.asha.action(api.whatChanged.link, { projectId: w.projectId, origin: CHANGES, productId: product.id, token: first });
+  expect((await w.links()).map((l) => [l.productId, l.name, l.slug])).toEqual([[meter.productId, 'Usage Meter', 'usage-meter'], [product.id, 'Permit', 'permit']]);
+  await w.asha.action(api.whatChanged.link, { projectId: w.projectId, origin: CHANGES, productId: product.id, token: second });
+  const links = await w.links();
+  expect(links.map((l) => l.productId)).toEqual([meter.productId, product.id]);
+  expect(unseal(links[1].credential, w.projectId)).toBe(second);
+});
+
+test('two products enabled at once are both kept', async () => {
+  const w = await world();
+  const [a, b] = await Promise.all([
+    w.asha.action(api.whatChanged.enable, enableArgs(w, { slug: 'usage-meter', name: 'Usage Meter' })),
+    w.asha.action(api.whatChanged.enable, enableArgs(w, { slug: 'clipbubble', name: 'ClipBubble' })),
+  ]);
+  expect((await w.links()).map((l) => l.productId).sort()).toEqual([a.productId, b.productId].sort());
+  expect(w.standin.liveTokens()).toHaveLength(2);
+});
+
+test(`a project links at most ${MAX_PRODUCTS} products, and the next is refused before what changed? is asked`, async () => {
+  const w = await world();
+  const full = Array.from({ length: MAX_PRODUCTS }, (_, i) => ({ origin: CHANGES, productId: `prod_${i}`, credential: seal(`wc_${'78'.repeat(32)}`, w.projectId), name: `Tool ${i}`, slug: `tool-${i}` }));
+  await w.t.run((ctx) => ctx.db.patch('projects', w.projectId, { whatChanged: full }));
+  const said = await refusal(w.asha.action(api.whatChanged.enable, enableArgs(w, { slug: 'one-more', name: 'One more' })));
+  expect(said.message).toMatch(/at most 20 products/);
+  expect(w.standin.calls).toEqual([]);
+  // One it links already can still be enabled again: it takes no new place.
+  w.standin.addProduct(w.personal, 'Tool 0', 'tool-0');
+  w.standin.products[0].id = 'prod_0';
+  await w.asha.action(api.whatChanged.enable, enableArgs(w, { productId: 'prod_0', slug: undefined }));
+  expect(await w.links()).toHaveLength(MAX_PRODUCTS);
 });
 
 /* ---- limits ---- */

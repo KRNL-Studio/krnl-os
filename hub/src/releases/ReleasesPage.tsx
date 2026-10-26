@@ -17,7 +17,7 @@ import { cn } from '@/lib/utils';
 import { EnableDialog } from './EnableDialog';
 import { LinkPanel } from './LinkPanel';
 import { AuthorMark, DestinationLogo } from './logos';
-import { KIND_LABEL, KIND_TONE, KINDS, ago, authorOf, dayLabel, shortDate, useSeen, useWhatChanged, webHref, type Author, type Delivery, type Entry, type Kind, type Release, type WhatChanged } from './model';
+import { KIND_LABEL, KIND_TONE, KINDS, PRODUCT_PARAM, ago, authorOf, dayLabel, productLabel, shortDate, useSeen, useWhatChanged, webHref, type Author, type Delivery, type Entry, type Kind, type Release, type WhatChanged } from './model';
 
 type Tab = 'log' | 'releases' | 'deliveries';
 const TABS: { key: Tab; label: string; Icon: typeof Inbox }[] = [
@@ -31,9 +31,14 @@ export function ReleasesPage() {
   const { projectId } = useParams();
   const pid = projectId as Id<'projects'>;
   const w = useWorkspace();
-  const wc = useWhatChanged(pid);
+  const base = `/w/${w.workspace._id}/p/${projectId}/releases`;
+  const wc = useWhatChanged(pid, base);
   const [params, setParams] = useSearchParams();
   const tab = (TABS.some((t) => t.key === params.get('tab')) ? params.get('tab') : 'log') as Tab;
+  const several = wc.linkedProducts.length > 1;
+  /** A tab of one product. The product stays in the address when there is a choice, so a reload or a shared link opens it. */
+  const show = (next: Tab, productId = wc.current?.productId) =>
+    setParams({ ...(next === 'log' ? {} : { tab: next }), ...(several && productId ? { [PRODUCT_PARAM]: productId } : {}) });
   const [managing, setManaging] = useState(false);
   // What the last unlink or enable left to do, such as a token that could not be revoked. It stays until dismissed.
   const [notice, setNotice] = useState<string | null>(null);
@@ -41,7 +46,6 @@ export function ReleasesPage() {
   const projectName = w.projects.find((p) => p.project._id === pid)?.project.name ?? '';
   const finished = (note?: string | null) => { setManaging(false); setNotice(note ?? null); };
   const connect = status?.provisioning ? 'Enable releases' : 'Link a product';
-  const base = `/w/${w.workspace._id}/p/${projectId}/releases`;
   const counts = {
     releases: snapshot?.releases.filter((r) => r.state === 'draft' || r.state === 'approved').length ?? 0,
     deliveries: snapshot?.deliveries.filter((d) => d.state === 'failed' || d.state === 'needs_check').length ?? 0,
@@ -50,18 +54,19 @@ export function ReleasesPage() {
   return (
     <div className="flex h-(--shell-h) flex-col">
       <PageHeader trail={[homeCrumb(w, projectId), { label: 'Releases' }]}>
-        {status?.linked && product && (
-          <a className="hidden items-center gap-1 text-sm text-muted-foreground hover:text-foreground sm:inline-flex" href={`${status.origin}/${product.slug}`} target="_blank" rel="noreferrer">
+        {wc.current && product && (
+          <a className="hidden items-center gap-1 text-sm text-muted-foreground hover:text-foreground sm:inline-flex" href={`${wc.current.origin}/${product.slug}`} target="_blank" rel="noreferrer">
             Public changelog <ArrowUpRight className="size-3.5" aria-hidden />
           </a>
         )}
         {status?.canManage && (
-          <Button variant="outline" size="sm" onClick={() => setManaging(!managing)}><Link2 /> <span className="max-md:sr-only">{status.linked ? 'Manage link' : status.provisioning ? 'Enable releases' : 'Link product'}</span></Button>
+          <Button variant="outline" size="sm" onClick={() => setManaging(!managing)}><Link2 /> <span className="max-md:sr-only">{status.linked ? 'Manage products' : status.provisioning ? 'Enable releases' : 'Link product'}</span></Button>
         )}
       </PageHeader>
 
       {status?.linked && !managing && (
-        <div className="flex items-center gap-1 border-b border-border/70 px-4 py-1.5" role="tablist" aria-label="Releases">
+        <div className="flex flex-wrap items-center gap-1 border-b border-border/70 px-4 py-1.5">
+          <div className="flex items-center gap-1" role="tablist" aria-label="Releases">
           {TABS.map(({ key, label, Icon }) => {
             const badge = key === 'releases' ? counts.releases : key === 'deliveries' ? counts.deliveries : 0;
             return (
@@ -70,7 +75,7 @@ export function ReleasesPage() {
                 type="button"
                 role="tab"
                 aria-selected={tab === key}
-                onClick={() => setParams(key === 'log' ? {} : { tab: key })}
+                onClick={() => show(key)}
                 className={cn('inline-flex h-8 items-center gap-2 rounded-md px-2.5 text-sm font-medium text-muted-foreground transition-colors hover:bg-muted hover:text-foreground', tab === key && 'bg-muted text-foreground')}
               >
                 <Icon className="size-4" aria-hidden /> {label}
@@ -78,7 +83,18 @@ export function ReleasesPage() {
               </button>
             );
           })}
-          {product && <span className="ml-auto truncate pl-3 text-xs text-muted-foreground">{product.name}</span>}
+          </div>
+          {several && wc.current ? (
+            <NativeSelect
+              aria-label="Product"
+              className="ml-auto w-48 max-w-full"
+              value={wc.current.productId}
+              onChange={(id) => show(tab, id)}
+              options={wc.linkedProducts.map((p) => ({ value: p.productId, label: productLabel(p) }))}
+            />
+          ) : (
+            product && <span className="ml-auto truncate pl-3 text-xs text-muted-foreground">{product.name}</span>
+          )}
         </div>
       )}
 
@@ -94,9 +110,9 @@ export function ReleasesPage() {
         {status === undefined ? (
           <p className="p-6 text-base text-muted-foreground" role="status">Loading…</p>
         ) : managing && status.canManage && status.provisioning ? (
-          <EnableDialog projectId={pid} projectName={projectName} origin={status.provisioning} linkedProductId={status.productId} done={finished} />
+          <EnableDialog projectId={pid} projectName={projectName} origin={status.provisioning} linked={wc.linkedProducts} current={wc.current ?? null} done={finished} />
         ) : managing && status.canManage ? (
-          <div className="p-6"><LinkPanel projectId={pid} linked={status.linked} done={finished} /></div>
+          <div className="p-6"><LinkPanel projectId={pid} current={wc.current ?? null} done={finished} /></div>
         ) : !status.linked ? (
           <Empty
             title="Tell people what changed"
@@ -110,11 +126,11 @@ export function ReleasesPage() {
         ) : !snapshot ? (
           <p className="p-6 text-base text-muted-foreground" role="status">Opening the log…</p>
         ) : tab === 'log' ? (
-          <LogTab wc={wc} projectId={pid} base={base} />
+          <LogTab wc={wc} projectId={pid} choose={(id) => show(tab, id)} />
         ) : tab === 'releases' ? (
-          <BoardTab wc={wc} base={base} />
+          <BoardTab wc={wc} />
         ) : (
-          <DeliveriesTab wc={wc} base={base} />
+          <DeliveriesTab wc={wc} />
         )}
       </div>
     </div>
@@ -125,7 +141,7 @@ function KindBadge({ kind }: { kind: Kind }) {
   return <Badge tone={KIND_TONE[kind]}>{kind === 'internal' && <Lock aria-hidden />}{KIND_LABEL[kind]}</Badge>;
 }
 
-function LogTab({ wc, projectId, base }: { wc: WhatChanged; projectId: Id<'projects'>; base: string }) {
+function LogTab({ wc, projectId, choose }: { wc: WhatChanged; projectId: Id<'projects'>; choose: (productId: string) => void }) {
   const { snapshot, status, run, busy } = wc;
   const navigate = useNavigate();
   const canEdit = status?.role !== 'viewer';
@@ -180,7 +196,7 @@ function LogTab({ wc, projectId, base }: { wc: WhatChanged; projectId: Id<'proje
         <p className="inline-flex items-center gap-2 rounded-lg bg-status-done-bg px-3 py-1.5 text-sm font-medium text-status-done-fg"><CheckCircle2 className="size-4" aria-hidden /> You’re caught up{seen ? `. Last checked ${ago(seen)}.` : '.'}</p>
       ))}
 
-      {canEdit && <DoneIssues wc={wc} projectId={projectId} />}
+      {canEdit && <DoneIssues wc={wc} projectId={projectId} choose={choose} />}
 
       {canEdit && (
         <form onSubmit={(e) => void record(e)} className="flex items-center gap-2 rounded-xl border border-border bg-card p-1.5 shadow-raised focus-within:ring-2 focus-within:ring-ring">
@@ -209,7 +225,7 @@ function LogTab({ wc, projectId, base }: { wc: WhatChanged; projectId: Id<'proje
             <section key={label} aria-label={label}>
               <h2 className="sticky top-0 z-[1] bg-background/90 py-2 text-xs font-semibold text-muted-foreground backdrop-blur">{label} <span className="font-normal">{items.length}</span></h2>
               <ol className="overflow-hidden rounded-xl border border-border bg-card">
-                {items.map((e) => <EntryRow key={e.id} entry={e} wc={wc} fresh={e.createdAt > seen} chosen={chosen.includes(e.id)} canEdit={canEdit} toggle={() => setChosen(chosen.includes(e.id) ? chosen.filter((x) => x !== e.id) : [...chosen, e.id])} base={base} />)}
+                {items.map((e) => <EntryRow key={e.id} entry={e} wc={wc} fresh={e.createdAt > seen} chosen={chosen.includes(e.id)} canEdit={canEdit} toggle={() => setChosen(chosen.includes(e.id) ? chosen.filter((x) => x !== e.id) : [...chosen, e.id])} />)}
               </ol>
             </section>
           ))}
@@ -222,14 +238,14 @@ function LogTab({ wc, projectId, base }: { wc: WhatChanged; projectId: Id<'proje
           <span className="grid min-w-6 place-items-center rounded-md bg-orange-500 px-1.5 py-0.5 font-bold tabular-nums text-white">{chosen.length}</span>
           {chosen.length === 1 ? 'change' : 'changes'} chosen
           <Button variant="ghost" size="sm" className="text-background/70 hover:bg-background/10 hover:text-background" onClick={() => setChosen([])}>Clear</Button>
-          <Button size="sm" variant="secondary" onClick={() => navigate(`${base}/new?entries=${chosen.join(',')}`)}>Draft a release</Button>
+          <Button size="sm" variant="secondary" onClick={() => navigate(wc.href('/new', { entries: chosen.join(',') }))}>Draft a release</Button>
         </div>
       )}
     </div>
   );
 }
 
-function EntryRow({ entry: e, wc, fresh, chosen, canEdit, toggle, base }: { entry: Entry; wc: WhatChanged; fresh: boolean; chosen: boolean; canEdit: boolean; toggle: () => void; base: string }) {
+function EntryRow({ entry: e, wc, fresh, chosen, canEdit, toggle }: { entry: Entry; wc: WhatChanged; fresh: boolean; chosen: boolean; canEdit: boolean; toggle: () => void }) {
   const a = authorOf(e);
   const release = e.releaseId ? wc.snapshot?.releases.find((r) => r.id === e.releaseId) : undefined;
   const internal = e.kind === 'internal';
@@ -245,7 +261,7 @@ function EntryRow({ entry: e, wc, fresh, chosen, canEdit, toggle, base }: { entr
           <span className="font-medium text-foreground/80">{a.name}</span>
           <span>{ago(e.createdAt)}</span>
           {e.sources.filter((s) => webHref(s.url)).slice(0, 2).map((s) => <a key={s.id} href={webHref(s.url)} className="inline-flex items-center gap-0.5 hover:text-foreground" target={s.type === 'krnl' ? undefined : '_blank'} rel="noreferrer">{s.label || s.type}<ArrowUpRight className="size-3" aria-hidden /></a>)}
-          {release && <Link to={`${base}/${release.id}`} className="rounded-full bg-muted px-2 py-0.5 hover:text-foreground">In {release.title || 'a release'}</Link>}
+          {release && <Link to={wc.href(`/${release.id}`)} className="rounded-full bg-muted px-2 py-0.5 hover:text-foreground">In {release.title || 'a release'}</Link>}
         </p>
       </div>
       <div className="flex shrink-0 flex-col items-end gap-1">
@@ -257,40 +273,58 @@ function EntryRow({ entry: e, wc, fresh, chosen, canEdit, toggle, base }: { entr
   );
 }
 
-/** Finished issues that aren't in the log yet. Capture re-reads each issue on the server, so the source can be trusted. */
-function DoneIssues({ wc, projectId }: { wc: WhatChanged; projectId: Id<'projects'> }) {
+/** Finished issues that aren't in the log yet. Capture re-reads each issue on the server, so the source can be trusted.
+ *  With several products it asks which one the issues go to: choosing one shows that product, so the list is of the
+ *  issues not yet in its log. */
+function DoneIssues({ wc, projectId, choose }: { wc: WhatChanged; projectId: Id<'projects'>; choose: (productId: string) => void }) {
   const issues = useQuery(api.issues.list, { projectId, closedLimit: 30 });
   const captureIssue = useAction(api.whatChanged.captureIssue);
   const [working, setWorking] = useState<string[]>([]);
   const [hidden, setHidden] = useState(false);
   const captured = new Set(wc.snapshot?.entries.flatMap((e) => e.sources.filter((s) => s.type === 'krnl').map((s) => s.id)) ?? []);
   const waiting = (issues?.rows ?? []).filter((r) => r.issue.status === 'done' && !captured.has(`issue:${r.issue._id}`)).slice(0, 6);
-  if (hidden || !waiting.length) return null;
+  const target = wc.current;
+  if (hidden || !waiting.length || !target) return null;
+  const several = wc.linkedProducts.length > 1;
+  const log = several ? `${productLabel(target)}’s log` : 'the log';
   async function capture(rows: typeof waiting) {
+    if (!target) return;
     setWorking(rows.map((r) => r.issue._id));
     let ok = 0;
     for (const row of rows) {
-      try { const result = (await captureIssue({ projectId, issueId: row.issue._id })) as { ok: boolean }; if (result.ok) ok++; } catch { /* reported below */ }
+      try { const result = (await captureIssue({ projectId, issueId: row.issue._id, productId: target.productId })) as { ok: boolean }; if (result.ok) ok++; } catch { /* reported below */ }
     }
     setWorking([]);
     await wc.reload();
-    if (ok === rows.length) toast.success(rows.length === 1 ? `${rows[0].key} is in the log, privately.` : `${ok} issues are in the log, privately.`);
-    else toast.error(`${rows.length - ok} could not be captured. Check the log before trying again.`);
+    if (ok === rows.length) toast.success(rows.length === 1 ? `${rows[0].key} is in ${log}, privately.` : `${ok} issues are in ${log}, privately.`);
+    else toast.error(`${rows.length - ok} could not be captured. Check ${log} before trying again.`);
   }
   return (
     <section className="animate-rise rounded-xl border border-dashed border-border bg-card/60 p-3" aria-label="Finished issues">
-      <div className="flex items-center gap-2 px-1 pb-2">
+      <div className="flex flex-wrap items-center gap-2 px-1 pb-2">
         <CheckCircle2 className="size-4 text-status-done-fg" aria-hidden />
-        <h2 className="text-sm font-semibold">Finished, not in the log yet</h2>
+        <h2 className="text-sm font-semibold">Finished, not in {log} yet</h2>
         <Button variant="ghost" size="xs" className="ml-auto" disabled={working.length > 0} onClick={() => void capture(waiting)}>Capture all {waiting.length}</Button>
         <Button variant="ghost" size="xs" onClick={() => setHidden(true)}>Hide</Button>
       </div>
+      {several && (
+        <label className="flex flex-wrap items-center gap-2 px-1 pb-2 text-sm text-muted-foreground">
+          Capture to
+          <NativeSelect
+            className="w-48 max-w-full"
+            value={target.productId}
+            disabled={working.length > 0}
+            onChange={choose}
+            options={wc.linkedProducts.map((p) => ({ value: p.productId, label: productLabel(p) }))}
+          />
+        </label>
+      )}
       <ul className="space-y-1">
         {waiting.map((row) => (
           <li key={row.issue._id} className="flex items-center gap-3 rounded-lg px-2 py-1.5 hover:bg-muted/50">
             <span className="w-14 shrink-0 font-mono text-xs text-muted-foreground tabular-nums">{row.key}</span>
             <span className="min-w-0 flex-1 truncate text-sm">{row.issue.title}</span>
-            <Button size="xs" variant="outline" disabled={working.length > 0} onClick={() => void capture([row])}>{working.includes(row.issue._id) ? <Loader2 className="animate-spin" /> : <Plus />} Capture</Button>
+            <Button size="xs" variant="outline" disabled={working.length > 0} aria-label={several ? `Capture ${row.key} to ${productLabel(target)}` : undefined} onClick={() => void capture([row])}>{working.includes(row.issue._id) ? <Loader2 className="animate-spin" /> : <Plus />} Capture</Button>
           </li>
         ))}
       </ul>
@@ -305,18 +339,18 @@ const COLUMNS: { key: string; label: string; states: Release['state'][]; dot: st
   { key: 'published', label: 'Sent', states: ['published'], dot: 'bg-status-done-fg' },
 ];
 
-function BoardTab({ wc, base }: { wc: WhatChanged; base: string }) {
+function BoardTab({ wc }: { wc: WhatChanged }) {
   const releases = [...(wc.snapshot?.releases ?? [])].sort((a, b) => (b.publishedAt || b.updatedAt) - (a.publishedAt || a.updatedAt));
   const canEdit = wc.status?.role !== 'viewer';
   const navigate = useNavigate();
   if (!releases.length) {
-    return <Empty title="No releases yet" action={canEdit && <Button onClick={() => navigate(`${base}/new`)}><Plus /> Write a release</Button>}>Choose changes in the log, draft a release from them, approve the exact revision and send it.</Empty>;
+    return <Empty title="No releases yet" action={canEdit && <Button onClick={() => navigate(wc.href('/new'))}><Plus /> Write a release</Button>}>Choose changes in the log, draft a release from them, approve the exact revision and send it.</Empty>;
   }
   return (
     <div className="px-4 py-5 sm:px-6">
       <div className="mb-4 flex items-center justify-between gap-3">
         <p className="text-sm text-muted-foreground">Each approval covers one exact revision. Editing after approval needs a new one.</p>
-        {canEdit && <Button size="sm" onClick={() => navigate(`${base}/new`)}><Plus /> New release</Button>}
+        {canEdit && <Button size="sm" onClick={() => navigate(wc.href('/new'))}><Plus /> New release</Button>}
       </div>
       <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
         {COLUMNS.map((column) => {
@@ -325,7 +359,7 @@ function BoardTab({ wc, base }: { wc: WhatChanged; base: string }) {
             <section key={column.key} className="min-w-0 rounded-xl bg-muted/50 p-2" aria-label={column.label}>
               <h2 className="flex items-center gap-2 px-1.5 pt-0.5 pb-2 text-sm font-semibold"><span className={cn('size-2 rounded-full', column.dot)} aria-hidden />{column.label}<span className="ml-auto text-xs font-normal text-muted-foreground">{items.length}</span></h2>
               {items.length ? (
-                <ul className="space-y-2">{items.map((r) => <li key={r.id}><ReleaseCard release={r} wc={wc} to={`${base}/${r.id}`} /></li>)}</ul>
+                <ul className="space-y-2">{items.map((r) => <li key={r.id}><ReleaseCard release={r} wc={wc} to={wc.href(`/${r.id}`)} /></li>)}</ul>
               ) : <p className="rounded-lg border border-dashed border-border px-3 py-5 text-center text-xs text-muted-foreground">Nothing here</p>}
             </section>
           );
@@ -365,7 +399,7 @@ const DELIVERY: Record<Delivery['state'], { label: string; tone: 'done' | 'block
   processing: { label: 'Sending', tone: 'neutral' },
 };
 
-function DeliveriesTab({ wc, base }: { wc: WhatChanged; base: string }) {
+function DeliveriesTab({ wc }: { wc: WhatChanged }) {
   const { snapshot, status, run, busy } = wc;
   const canPublish = status?.role === 'publisher';
   const deliveries = [...(snapshot?.deliveries ?? [])].sort((a, b) => b.updatedAt - a.updatedAt);
@@ -392,7 +426,7 @@ function DeliveriesTab({ wc, base }: { wc: WhatChanged; base: string }) {
                   <DestinationLogo kind={destination?.kind ?? 'webhook'} size={32} />
                   <div className="min-w-0 flex-1">
                     <p className="text-sm font-semibold">{destination?.name ?? 'A removed destination'}</p>
-                    <p className="truncate text-xs text-muted-foreground">{release ? <Link to={`${base}/${release.id}`} className="hover:text-foreground">{release.title || 'Untitled release'}</Link> : 'A removed release'}, revision {d.revision} · {ago(d.updatedAt)}</p>
+                    <p className="truncate text-xs text-muted-foreground">{release ? <Link to={wc.href(`/${release.id}`)} className="hover:text-foreground">{release.title || 'Untitled release'}</Link> : 'A removed release'}, revision {d.revision} · {ago(d.updatedAt)}</p>
                     {d.error && <p className="mt-1 text-xs text-status-blocked-fg">{d.error}</p>}
                   </div>
                   <Badge tone={DELIVERY[d.state].tone}>{DELIVERY[d.state].label}</Badge>
