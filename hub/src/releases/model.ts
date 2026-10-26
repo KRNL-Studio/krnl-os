@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { useAction, useQuery } from 'convex/react';
+import { useSearchParams } from 'react-router';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
 
@@ -55,37 +56,58 @@ export const validAddress = (value: string) => /^[a-z0-9][a-z0-9-]{1,70}$/.test(
 
 export class CommandError extends Error {}
 
+/** A product this project links, as `whatChanged.status` lists it. */
+export type LinkedProduct = { productId: string; origin: string; name: string | null; slug: string | null };
+/** What a linked product is called: its name, else its address, until what changed? has said. */
+export const productLabel = (p: { name: string | null; slug: string | null }) => p.name ?? p.slug ?? 'Linked product';
+
+/** Which linked product a screen shows: the one `?product=` names, else the first. */
+export const PRODUCT_PARAM = 'product';
+
 /**
- * The linked product's workspace, read through the project's own permissions.
+ * One linked product's workspace, read through the project's own permissions. A project can link several (KOB-43):
+ * `?product=` picks one, and links between these screens keep it.
  * Every write goes through the same Convex action, then the snapshot reloads so the screen shows what the service saved.
  */
-export function useWhatChanged(projectId: Id<'projects'>) {
+export function useWhatChanged(projectId: Id<'projects'>, base: string) {
   const status = useQuery(api.whatChanged.status, { projectId });
   const command = useAction(api.whatChanged.command);
-  const [snapshot, setSnapshot] = useState<Snapshot | null>(null);
-  const [loadError, setLoadError] = useState('');
+  const [params] = useSearchParams();
+  const asked = params.get(PRODUCT_PARAM);
+  const linkedProducts = status?.products ?? [];
+  const current = linkedProducts.find((p) => p.productId === asked) ?? linkedProducts[0];
+  const productId = current?.productId;
+  const several = linkedProducts.length > 1;
+  // Each answer is kept with the product it is for, so a switch never shows one product under another's name.
+  const [loaded, setLoaded] = useState<{ productId: string; snapshot: Snapshot | null; error: string } | null>(null);
   const [busy, setBusy] = useState(false);
-  const linked = !!status?.linked;
   const generation = useRef(0);
+  // The product on screen. A write to another one that finishes after a switch reloads nothing, so it can neither
+  // cancel this product's answer in flight nor put its own over it.
+  const shown = useRef(productId);
+  useLayoutEffect(() => { shown.current = productId; }, [productId]);
 
   const call = useCallback(async <T,>(name: string, args: Record<string, unknown> = {}) => {
-    const result = (await command({ projectId, command: name, args })) as Result<T>;
+    const result = (await command({ projectId, productId, command: name, args })) as Result<T>;
     if (!result.ok) throw new CommandError(result.error?.message || 'The linked product refused that request.');
     return result.data as T;
-  }, [command, projectId]);
+  }, [command, projectId, productId]);
 
   const reload = useCallback(async () => {
+    if (!productId || productId !== shown.current) return;
     const mine = ++generation.current;
+    const current = () => mine === generation.current && productId === shown.current;
     try {
       const data = await call<Snapshot>('workspace.get');
-      if (mine === generation.current) { setSnapshot(data); setLoadError(''); }
+      if (current()) setLoaded({ productId, snapshot: data, error: '' });
     } catch (e) {
-      if (mine === generation.current) setLoadError(e instanceof CommandError ? e.message : 'The linked product did not answer. Check it is available.');
+      const error = e instanceof CommandError ? e.message : 'The linked product did not answer. Check it is available.';
+      if (current()) setLoaded((was) => ({ productId, snapshot: was?.productId === productId ? was.snapshot : null, error }));
     }
-  }, [call]);
+  }, [call, productId]);
 
   useEffect(() => {
-    if (!linked) return;
+    if (!productId) return;
     const latest = generation;
     const onFocus = () => { if (document.visibilityState === 'visible') void reload(); };
     const first = setTimeout(() => void reload(), 0);
@@ -93,7 +115,7 @@ export function useWhatChanged(projectId: Id<'projects'>) {
     const timer = setInterval(onFocus, 30_000);
     // Moving on invalidates any answer still in flight.
     return () => { clearTimeout(first); document.removeEventListener('visibilitychange', onFocus); clearInterval(timer); latest.current++; };
-  }, [linked, status?.productId, reload]);
+  }, [productId, reload]);
 
   /** Run one command, then reload. Throws a readable error for the caller to show. */
   const run = useCallback(async <T,>(name: string, args: Record<string, unknown> = {}) => {
@@ -107,8 +129,15 @@ export function useWhatChanged(projectId: Id<'projects'>) {
     } finally { setBusy(false); }
   }, [call, reload]);
 
-  const product = snapshot?.products.find((p) => p.id === status?.productId) ?? snapshot?.products[0];
-  return { status, snapshot, product, loadError, busy, run, call, reload };
+  const mine = loaded?.productId === productId ? loaded : null;
+  const snapshot = mine?.snapshot ?? null;
+  const product = snapshot?.products.find((p) => p.id === productId) ?? snapshot?.products[0];
+  /** A link to `path` under these screens, for the product on screen when there is a choice. */
+  const href = useCallback((path = '', query: Record<string, string> = {}) => {
+    const search = new URLSearchParams({ ...query, ...(several && productId ? { [PRODUCT_PARAM]: productId } : {}) }).toString();
+    return `${base}${path}${search ? `?${search}` : ''}`;
+  }, [base, several, productId]);
+  return { status, linkedProducts, current, snapshot, product, loadError: mine?.error ?? '', busy, run, call, reload, href };
 }
 export type WhatChanged = ReturnType<typeof useWhatChanged>;
 

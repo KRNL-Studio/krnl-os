@@ -278,6 +278,7 @@ async function world() {
     hint: 'HINTSECRET1234',
     display: 'DISPLAYSECRET-1234',
     whatChanged: 'WHATCHANGEDSECRET1234',
+    whatChangedLease: 'WHATCHANGEDLEASE1234',
     runToken: 'RUNTOKENHASH-0123456789',
     runRelease: 'RUNRELEASEHASH-0123456789',
     runClaim: 'RUNCLAIMNONCEHASH-0123456789',
@@ -376,7 +377,11 @@ async function world() {
     await ctx.db.patch('apiKeys', key.id, { hint: SECRET.hint });
     await ctx.db.patch('roomCodes', room.id, { display: SECRET.display });
     await ctx.db.patch('projects', P1, {
-      whatChanged: { origin: 'https://wc.example.com', productId: 'prod', credential: SECRET.whatChanged },
+      whatChanged: [
+        { origin: 'https://wc.example.com', productId: 'prod', credential: 'other-sealed-credential' },
+        { origin: 'https://wc.example.com', productId: 'prod-2', credential: SECRET.whatChanged },
+      ],
+      whatChangedLease: { id: SECRET.whatChangedLease, until: Date.now() + 60_000 },
     });
     const runId = await ctx.db.insert('runs', {
       workspaceId: W,

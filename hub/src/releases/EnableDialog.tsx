@@ -14,7 +14,7 @@ import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs';
 import { NativeSelect } from '@/components/NativeSelect';
 import { errorText } from '@/lib/errors';
 import { LinkPanel } from './LinkPanel';
-import { changelogAddress, validAddress } from './model';
+import { changelogAddress, productLabel, validAddress, type LinkedProduct } from './model';
 
 type Choice = { id: string; name: string; products: { id: string; name: string; slug: string; linkedElsewhere: boolean }[] };
 type Mode = 'new' | 'existing' | 'manual';
@@ -29,31 +29,41 @@ function problem(e: unknown, fallback: string): { message: string; suggestion?: 
   return { message: errorText(e), ...(typeof data === 'object' && typeof data?.suggestion === 'string' ? { suggestion: data.suggestion } : {}) };
 }
 
-/** Enable releases: KRNL OS makes the changelog in what changed? and links it, with no token to paste. Owners and
- *  admins only, and only where this KRNL OS is set up for it (the page offers the manual form otherwise). */
+/** Enable releases: KRNL OS makes the changelog in what changed? and links it, with no token to paste. A project can
+ *  link several products, each with its own changelog and credential (KOB-43), so once one is linked this adds
+ *  another. Owners and admins only, and only where this KRNL OS is set up for it (the page offers the manual form
+ *  otherwise). */
 export function EnableDialog({
   projectId,
   projectName,
   origin,
-  linkedProductId,
+  linked,
+  current,
   done,
 }: {
   projectId: Id<'projects'>;
   projectName: string;
   /** The what changed? address that Enable releases uses, which the public changelog is under. */
   origin: string;
-  linkedProductId: string | null;
+  /** The products this project links already. */
+  linked: LinkedProduct[];
+  /** The product on screen, which Unlink removes. */
+  current: LinkedProduct | null;
   done: (notice?: string | null) => void;
 }) {
   const list = useAction(api.whatChanged.products);
   const enable = useAction(api.whatChanged.enable);
   const unlink = useAction(api.whatChanged.unlink);
-  const linked = !!linkedProductId;
-  const [mode, setMode] = useState<Mode>(linked ? 'existing' : 'new');
+  const adding = linked.length > 0;
+  const here = new Set(linked.map((p) => p.productId));
+  const [mode, setMode] = useState<Mode>('new');
   const [choices, setChoices] = useState<Choice[] | null>(null);
   const [loadError, setLoadError] = useState('');
   const [workspaceId, setWorkspaceId] = useState('');
-  const [address, setAddress] = useState(() => changelogAddress(projectName));
+  // The first changelog is named after the project. Another one needs a name of its own.
+  const [name, setName] = useState(adding ? '' : projectName);
+  const [address, setAddress] = useState(() => (adding ? '' : changelogAddress(projectName)));
+  const [addressTyped, setAddressTyped] = useState(false);
   const [productId, setProductId] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<{ message: string; suggestion?: string } | null>(null);
@@ -65,10 +75,9 @@ export function EnableDialog({
     try {
       const found = (await list({ projectId })) as Choice[];
       setChoices(found);
-      // The linked product's workspace if it is one of theirs, else their own, which comes first.
-      const home = found.find((w) => w.products.some((p) => p.id === linkedProductId)) ?? found[0];
+      // The workspace of a product linked here if one is theirs, else their own, which comes first.
+      const home = found.find((w) => w.products.some((p) => here.has(p.id))) ?? found[0];
       setWorkspaceId(home?.id ?? '');
-      if (home?.products.some((p) => p.id === linkedProductId)) setProductId(linkedProductId ?? '');
     } catch (e) {
       setLoadError(problem(e, 'what changed? could not be reached. Try again in a moment.').message);
     }
@@ -84,7 +93,7 @@ export function EnableDialog({
   const workspace = choices?.find((w) => w.id === workspaceId);
   const host = origin.replace(/^https?:\/\//, '');
 
-  async function run(args: { productId?: string; slug?: string }) {
+  async function run(args: { productId?: string; slug?: string; name?: string }) {
     setBusy(true);
     setError(null);
     try {
@@ -100,10 +109,11 @@ export function EnableDialog({
     }
   }
   async function remove() {
+    if (!current) return;
     setBusy(true);
     setError(null);
     try {
-      const result = await unlink({ projectId });
+      const result = await unlink({ projectId, productId: current.productId });
       done(result.notice);
     } catch (e) {
       setError(problem(e, 'Could not unlink this product.'));
@@ -130,20 +140,21 @@ export function EnableDialog({
   );
   const waiting = !choices && !loadError;
   const addressOk = validAddress(address);
+  const nameOk = !!name.trim();
 
   return (
     <Dialog open onOpenChange={(open) => !open && !busy && done()}>
       <DialogContent className="max-h-[calc(100dvh-2rem)] grid-cols-[minmax(0,1fr)] overflow-y-auto sm:max-w-xl">
         <DialogHeader>
-          <DialogTitle>{linked ? 'Change the linked product' : 'Enable releases'}</DialogTitle>
+          <DialogTitle>{adding ? 'Add a product' : 'Enable releases'}</DialogTitle>
           <DialogDescription>
-            KRNL OS sets up the changelog in what changed? and links it for you, so there is nothing to copy or paste. People in this project read and write through their own project access, never more.
+            KRNL OS sets up the changelog in what changed? and links it for you, so there is nothing to copy or paste.{adding && ' Each product keeps its own changelog, and the Releases page switches between them.'} People in this project read and write through their own project access, never more.
           </DialogDescription>
         </DialogHeader>
 
         <Tabs value={mode} onValueChange={(value) => { setMode(value as Mode); setError(null); }}>
           <TabsList className="w-full max-sm:h-auto! max-sm:flex-col">
-            {!linked && <TabsTrigger value="new" className={TAB}>New changelog</TabsTrigger>}
+            <TabsTrigger value="new" className={TAB}>New changelog</TabsTrigger>
             <TabsTrigger value="existing" className={TAB}>Use an existing product</TabsTrigger>
             <TabsTrigger value="manual" className={TAB}>Self-hosted what changed?</TabsTrigger>
           </TabsList>
@@ -158,11 +169,25 @@ export function EnableDialog({
             </div>
           )}
 
-          {!linked && (
-            <TabsContent value="new" className="mt-4 space-y-4">
+          <TabsContent value="new" className="mt-4 space-y-4">
               {choices && (
                 <>
                   {picker}
+                  <div className="space-y-1.5">
+                    <Label htmlFor="enable-name">Product name</Label>
+                    <Input
+                      id="enable-name"
+                      value={name}
+                      maxLength={200}
+                      autoComplete="off"
+                      onChange={(e) => {
+                        setName(e.target.value);
+                        // The address follows the name until it is typed in.
+                        if (!addressTyped) setAddress(changelogAddress(e.target.value));
+                        setError(null);
+                      }}
+                    />
+                  </div>
                   <div className="space-y-1.5">
                     <Label htmlFor="enable-address">Changelog address</Label>
                     <div className="flex items-center overflow-hidden rounded-md border border-input bg-background focus-within:ring-3 focus-within:ring-ring">
@@ -175,6 +200,7 @@ export function EnableDialog({
                         spellCheck={false}
                         onChange={(e) => {
                           setAddress(e.target.value.toLowerCase());
+                          setAddressTyped(true);
                           setError(null);
                         }}
                       />
@@ -183,26 +209,25 @@ export function EnableDialog({
                   </div>
                 </>
               )}
-            </TabsContent>
-          )}
+          </TabsContent>
 
           <TabsContent value="existing" className="mt-4 space-y-4">
             {choices && (
               <>
                 {picker}
                 {workspace && workspace.products.length === 0 ? (
-                  <p className="text-sm text-muted-foreground">{workspace.name} has no products yet.{!linked && ' Make a new changelog instead.'}</p>
+                  <p className="text-sm text-muted-foreground">{workspace.name} has no products yet. Make a new changelog instead.</p>
                 ) : (
                   <RadioGroup value={productId} onValueChange={(id) => { setProductId(String(id)); setError(null); }} aria-label="Product">
                     {workspace?.products.map((p) => (
                       <label key={p.id} className="flex items-center gap-3 rounded-lg border border-border px-3 py-2 text-sm has-data-checked:border-primary has-disabled:opacity-60">
-                        <RadioGroupItem value={p.id} disabled={p.linkedElsewhere} />
+                        <RadioGroupItem value={p.id} disabled={p.linkedElsewhere || here.has(p.id)} />
                         <span className="min-w-0 flex-1">
                           <span className="block truncate font-medium">{p.name}</span>
                           <span className="block truncate text-xs text-muted-foreground">
                             {host}/{p.slug}
-                            {p.id === linkedProductId && ' · linked now'}
-                            {p.linkedElsewhere && ' · used by another KRNL OS project'}
+                            {here.has(p.id) && ' · linked here'}
+                            {p.linkedElsewhere && !here.has(p.id) && ' · used by another KRNL OS project'}
                           </span>
                         </span>
                       </label>
@@ -214,7 +239,7 @@ export function EnableDialog({
           </TabsContent>
 
           <TabsContent value="manual" className="mt-4">
-            <LinkPanel form projectId={projectId} linked={linked} done={done} />
+            <LinkPanel form projectId={projectId} current={current} done={done} />
           </TabsContent>
         </Tabs>
 
@@ -222,16 +247,16 @@ export function EnableDialog({
           <div role="alert" className="space-y-2 text-sm text-destructive">
             <p>{error.message}</p>
             {error.suggestion && mode === 'new' && (
-              <Button variant="outline" size="sm" onClick={() => { setAddress(error.suggestion ?? ''); setError(null); }}>Use {error.suggestion}</Button>
+              <Button variant="outline" size="sm" onClick={() => { setAddress(error.suggestion ?? ''); setAddressTyped(true); setError(null); }}>Use {error.suggestion}</Button>
             )}
           </div>
         )}
 
         <DialogFooter>
-          {linked && <Button variant="outline" className="sm:mr-auto" disabled={busy} onClick={() => void remove()}>Unlink</Button>}
+          {current && <Button variant="outline" className="sm:mr-auto" disabled={busy} onClick={() => void remove()}>Unlink {productLabel(current)}</Button>}
           <Button variant="ghost" disabled={busy} onClick={() => done()}>Cancel</Button>
-          {mode === 'new' && !linked && (
-            <Button disabled={busy || !choices || !workspaceId || !addressOk} onClick={() => void run({ slug: address })}>{busy ? 'Enabling…' : 'Enable'}</Button>
+          {mode === 'new' && (
+            <Button disabled={busy || !choices || !workspaceId || !addressOk || !nameOk} onClick={() => void run({ slug: address, name: name.trim() })}>{busy ? 'Enabling…' : adding ? 'Add' : 'Enable'}</Button>
           )}
           {mode === 'existing' && (
             <Button disabled={busy || !choices || !workspaceId || !productId} onClick={() => void run({ productId })}>{busy ? 'Saving…' : 'Use this product'}</Button>

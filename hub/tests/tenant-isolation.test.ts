@@ -552,8 +552,9 @@ test('no public query hands anyone the sealed what changed? link of a project', 
   const owner = await signIn(t, 'Olive');
   const workspaceId = await owner.mutation(api.workspaces.create, { name: 'Studio' });
   const vale = await owner.mutation(api.projects.create, { workspaceId, name: 'Vale' });
-  const link = { origin: 'https://changes.example', productId: 'product-vale', credential: `${SEALED}-credential`, tokenId: `${SEALED}-token`, workspaceId: `${SEALED}-workspace` };
-  await t.run((ctx) => ctx.db.patch('projects', vale, { whatChanged: link }));
+  // Two products, as a project can link several (KOB-43).
+  const link = (productId: string) => ({ origin: 'https://changes.example', productId, credential: `${SEALED}-credential`, tokenId: `${SEALED}-token`, workspaceId: `${SEALED}-workspace`, name: 'Vale', slug: 'vale' });
+  await t.run((ctx) => ctx.db.patch('projects', vale, { whatChanged: [link('product-vale'), link('product-dale')] }));
 
   const pool: Pool = { workspaces: workspaceId, projects: vale };
   pool.channels = (await owner.query(api.workspaces.get, { workspaceId }))!.channels[0]._id;
@@ -578,7 +579,7 @@ test('no public query hands anyone the sealed what changed? link of a project', 
   }
   // The control: the sweep reached the queries that hand out projects, and the owner is still told of the link.
   for (const path of ['workspaces:get', 'projects:list', 'whatChanged:status']) if (functions.some((f) => f.path === path)) expect(answered, path).toContain(path);
-  expect(await owner.query(api.whatChanged.status, { projectId: vale })).toMatchObject({ linked: true, productId: 'product-vale' });
+  expect(await owner.query(api.whatChanged.status, { projectId: vale })).toMatchObject({ linked: true, products: [{ productId: 'product-vale' }, { productId: 'product-dale' }] });
   expect(leaks, `public queries that hand out a project's sealed what changed? link:\n${leaks.join('\n')}\n`).toEqual([]);
 }, 120_000);
 

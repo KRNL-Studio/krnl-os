@@ -6,7 +6,7 @@ linked product's `/api/integration/krnl` with the encrypted product credential a
 Nothing is framed from what changed?.
 
 An owner or admin uses **Enable releases** where this server can provision (see below), else **Link product**
-(**Manage link** once linked). The HTTPS service origin must be
+(**Manage products** once linked). The HTTPS service origin must be
 in `WHAT_CHANGED_ORIGINS`; set server-only `WHAT_CHANGED_ENCRYPTION_KEY` before linking. Use a
 product-scoped what changed? token with the permissions the team should receive.
 
@@ -21,6 +21,12 @@ viewer/editor/publisher ceilings, live membership removal and blocked administra
   (`textbox "What changed?"`, `combobox "Type of change"`, **Record**), the filter and type chips, and
   day groups of entries. Each entry row has a checkbox; choosing any shows `region "Chosen changes"`
   with **Draft a release**, which opens `releases/new?entries=…` with a list of them as the body.
+- **Several products** (KOB-43): a project links up to 20. With two or more, the tab bar gains
+  `combobox "Product"`, the address carries `?product=<id>` (every tab, release page and the trail back keep it,
+  and an id that is not linked opens the first product), the finished-issues region asks `combobox "Capture to"`
+  (each row's button reads **Capture LAU-n to <name>**), and a release page's trail reads **<name> releases**.
+  **Manage products** opens **Add a product**; its footer unlinks only the product on screen
+  (**Unlink <name>**), revoking only that product's token. One product shows none of this.
 - **Releases** (`?tab=releases`): Drafts, Approved, On the way, Sent columns of release cards.
 - **Deliveries** (`?tab=deliveries`): receipts grouped Needs a look / On the way / Delivered, with
   **Retry**, **It was posted** and **It never arrived** for publishers.
@@ -99,9 +105,19 @@ node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/features/r
 
 It checks, and screenshots: the address pre-filled from the project name; a taken address with the suggestion as a
 button; what changed? down, with nothing saved; enabling once it is back; **Use an existing product** with the
-workspace picker; the manual form; moving to another product (the old token is revoked); unlink (the token is
-revoked); enabling again (same product, new token); and an unlink whose revoke fails (the link is still dropped and
-the person is told). Each result is cross-checked against `whatChanged:status` and the stand-in's own record.
+workspace picker (products already linked here are marked and disabled); the manual form; adding a second product
+beside the first (no token is revoked); the switcher, `?product=`, **Capture to** sending the capture to the
+chosen product with its own token, a reload keeping the product, and a new release's trail leading back to it;
+unlinking one product, then the other (each revokes only its own token); enabling again (same product, new token);
+and an unlink whose revoke fails (the link is still dropped and the person is told).
+
+`features/releases/switch-while-writing.mjs` records a change on one product, holds what changed?'s answer, switches
+to the other product and types there, then lets the answer through: the second product's log and the typed text
+must stay on screen.
+
+Each enable spends the person's provisioning allowance (30 calls in 10 minutes, `whatChanged.ts`). One run of
+this journey uses most of it, so leave about ten minutes before the `--phone` run, or it fails with "Too many
+attempts". Each result is cross-checked against `whatChanged:status` and the stand-in's own record.
 
 `features/releases/provision-roundtrip.mjs` runs KRNL OS's real provisioning client against what changed?'s real
 route, commands and database (PGlite) in one process, with only the network hop replaced. It needs a what changed?

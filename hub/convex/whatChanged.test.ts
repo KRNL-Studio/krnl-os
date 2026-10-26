@@ -1,6 +1,7 @@
 import { ConvexError } from 'convex/values';
 import { afterEach, expect, test, vi } from 'vitest';
 import { api } from './_generated/api';
+import { linksOf } from './whatChanged';
 import { setup, signIn } from '../tests/setup';
 const previousOrigins = process.env.WHAT_CHANGED_ORIGINS,
   previousKey = process.env.WHAT_CHANGED_ENCRYPTION_KEY;
@@ -64,7 +65,7 @@ test('native integration encrypts links, narrows live rights and refuses removed
     token: 'scoped-secret',
   });
   const stored = await t.run((ctx) => ctx.db.get('projects', projectId));
-  expect(stored!.whatChanged!.credential).not.toContain('scoped-secret');
+  expect(linksOf(stored!)[0].credential).not.toContain('scoped-secret');
   const publicStatus = await viewer.query(api.whatChanged.status, { projectId });
   expect(publicStatus).toMatchObject({ linked: true, role: 'viewer', canManage: false });
   expect(JSON.stringify(publicStatus)).not.toContain('credential');

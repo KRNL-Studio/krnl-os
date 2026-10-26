@@ -142,6 +142,7 @@ function userOf(u: Record<string, unknown>): SessionUser {
 
 const WRONG_CODE = 'That code did not work. Check it, or send a new one.';
 const FAILED = 'Sign-in failed. Try again.';
+const WORKOS_TIMEOUT_MS = 15_000;
 
 /** Plain words for the refusals a person can act on, or null for any other. */
 function refusal(code: string | undefined) {
@@ -164,12 +165,19 @@ async function call(
   body: Record<string, unknown> | undefined,
   otherwise: string,
 ) {
+  // Given up after 15 seconds, body and all, so a slow WorkOS cannot hold a sign-in or a change to a project's
+  // products (whatChanged.ts) for longer than it has.
+  const signal = AbortSignal.timeout(WORKOS_TIMEOUT_MS);
   const res = await fetch(`${API}${path}`, {
     method,
     headers: { 'authorization': `Bearer ${cfg.apiKey}`, ...(body ? { 'content-type': 'application/json' } : {}) },
     ...(body ? { body: JSON.stringify(body) } : {}),
+    signal,
   });
-  const data = (await res.json().catch(() => ({}))) as Record<string, unknown>;
+  const data = (await res.json().catch((e: unknown) => {
+    if (signal.aborted) throw e;
+    return {};
+  })) as Record<string, unknown>;
   if (!res.ok) {
     const code = text(data.code ?? data.error).slice(0, 80) || undefined;
     const known = refusal(code);

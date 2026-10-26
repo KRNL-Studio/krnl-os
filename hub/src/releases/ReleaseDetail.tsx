@@ -16,7 +16,7 @@ import { Markdown } from '@/chat/Markdown';
 import { cn } from '@/lib/utils';
 import { composing } from '@/lib/keys';
 import { AuthorMark, DestinationLogo } from './logos';
-import { KIND_LABEL, KINDS, ago, authorOf, draftFrom, shortDate, useWhatChanged, webHref, type Delivery, type Kind, type Release, type WhatChanged } from './model';
+import { KIND_LABEL, KINDS, ago, authorOf, draftFrom, productLabel, shortDate, useWhatChanged, webHref, type Delivery, type Kind, type Release, type WhatChanged } from './model';
 
 const zone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
 const RECEIPT: Record<Delivery['state'], { label: string; tone: 'done' | 'blocked' | 'progress' | 'neutral' }> = {
@@ -27,10 +27,12 @@ const RECEIPT: Record<Delivery['state'], { label: string; tone: 'done' | 'blocke
 export function ReleaseDetail() {
   const { projectId, releaseId } = useParams();
   const w = useWorkspace();
-  const wc = useWhatChanged(projectId as Id<'projects'>);
-  const base = `/w/${w.workspace._id}/p/${projectId}/releases`;
+  const wc = useWhatChanged(projectId as Id<'projects'>, `/w/${w.workspace._id}/p/${projectId}/releases`);
   const release = releaseId === 'new' ? null : wc.snapshot?.releases.find((r) => r.id === releaseId);
-  const trail = [homeCrumb(w, projectId), { label: 'Releases', to: `${base}?tab=releases` }, { label: release?.title || (releaseId === 'new' ? 'New release' : 'Release') }];
+  const board = wc.href('', { tab: 'releases' });
+  // With several products the trail names the one this release belongs to.
+  const releases = wc.linkedProducts.length > 1 && wc.current ? `${productLabel(wc.current)} releases` : 'Releases';
+  const trail = [homeCrumb(w, projectId), { label: releases, to: board }, { label: release?.title || (releaseId === 'new' ? 'New release' : 'Release') }];
   return (
     <div className="flex h-(--shell-h) flex-col">
       <PageHeader trail={trail} />
@@ -38,20 +40,20 @@ export function ReleaseDetail() {
         {wc.status === undefined || (wc.status.linked && !wc.snapshot && !wc.loadError) ? (
           <p className="p-6 text-base text-muted-foreground" role="status">Loading…</p>
         ) : !wc.status.linked ? (
-          <Empty title="No product linked" action={<Button variant="outline" render={<Link to={base} />}>Back to releases</Button>} />
+          <Empty title="No product linked" action={<Button variant="outline" render={<Link to={wc.href()} />}>Back to releases</Button>} />
         ) : !wc.snapshot ? (
           <Empty title="The linked product didn’t answer">{wc.loadError}</Empty>
         ) : releaseId !== 'new' && !release ? (
-          <Empty title="That release isn’t here" action={<Button variant="outline" render={<Link to={`${base}?tab=releases`} />}>Back to releases</Button>}>It may have been removed, or it belongs to another product.</Empty>
+          <Empty title="That release isn’t here" action={<Button variant="outline" render={<Link to={board} />}>Back to releases</Button>}>It may have been removed, or it belongs to another product.</Empty>
         ) : (
-          <Editor key={release?.id ?? 'new'} wc={wc} release={release ?? null} base={base} />
+          <Editor key={release?.id ?? 'new'} wc={wc} release={release ?? null} />
         )}
       </div>
     </div>
   );
 }
 
-function Editor({ wc, release, base }: { wc: WhatChanged; release: Release | null; base: string }) {
+function Editor({ wc, release }: { wc: WhatChanged; release: Release | null }) {
   const { snapshot, status, run, busy, product } = wc;
   const navigate = useNavigate();
   const [params] = useSearchParams();
@@ -106,7 +108,7 @@ function Editor({ wc, release, base }: { wc: WhatChanged; release: Release | nul
     if (!result) return;
     setDirty(false);
     const saved = 'release' in result ? result.release : result;
-    if (!release) navigate(`${base}/${saved.id}`, { replace: true });
+    if (!release) navigate(wc.href(`/${saved.id}`), { replace: true });
   }
   async function approve() {
     if (!release) return;
@@ -126,7 +128,7 @@ function Editor({ wc, release, base }: { wc: WhatChanged; release: Release | nul
   return (
     <div className="mx-auto w-full max-w-6xl px-4 pb-8 sm:px-6">
       <div className="sticky top-0 z-10 -mx-4 mb-4 flex flex-wrap items-center gap-2 border-b border-transparent bg-background/90 px-4 py-3 backdrop-blur sm:-mx-6 sm:px-6">
-        <Button variant="ghost" size="sm" className="max-sm:hidden" render={<Link to={`${base}?tab=releases`} />}><ArrowLeft /> Releases</Button>
+        <Button variant="ghost" size="sm" className="max-sm:hidden" render={<Link to={wc.href('', { tab: 'releases' })} />}><ArrowLeft /> Releases</Button>
         {release ? <Badge tone={published ? 'done' : sending || scheduled ? 'info' : approved ? 'accent' : 'neutral'}>{published ? 'Sent' : sending ? 'Sending' : scheduled ? 'Scheduled' : approved ? 'Approved' : 'Draft'}</Badge> : <Badge>New draft</Badge>}
         {release && <span className="text-xs text-muted-foreground">Revision {release.revision}</span>}
         {dirty && <span className="inline-flex items-center gap-1.5 text-xs font-medium text-status-progress-fg"><span className="size-1.5 rounded-full bg-current" />Unsaved</span>}
@@ -257,7 +259,7 @@ function Editor({ wc, release, base }: { wc: WhatChanged; release: Release | nul
           {published && canEdit && (
             <section className="rounded-xl border border-border bg-card p-4" aria-label="Correct it">
               <p className="text-sm text-muted-foreground">Sent. To fix something, create a correction. The original keeps its history and receipts.</p>
-              <Button className="mt-2" size="sm" variant="outline" disabled={busy} onClick={() => void (async () => { const result = await attempt<Release>('release.correct', { id: release.id, title, summary, body, version, kind, audience, entryIds }, 'Correction drafted. Approve it to send the fix.'); if (result) navigate(`${base}/${result.id}`); })()}>Create a correction</Button>
+              <Button className="mt-2" size="sm" variant="outline" disabled={busy} onClick={() => void (async () => { const result = await attempt<Release>('release.correct', { id: release.id, title, summary, body, version, kind, audience, entryIds }, 'Correction drafted. Approve it to send the fix.'); if (result) navigate(wc.href(`/${result.id}`)); })()}>Create a correction</Button>
             </section>
           )}
 

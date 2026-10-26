@@ -143,6 +143,34 @@ test('a WorkOS outage says so without WorkOS words, and not as a wrong code', as
   expect(res).toEqual({ status: 502, body: { error: 'Sign-in failed. Try again.' }, cookies: [] });
 });
 
+test.each([
+  ['does not answer', (signal: AbortSignal) => new Promise<Response>((_, reject) => signal.addEventListener('abort', () => reject(signal.reason)))],
+  [
+    'stops part way through its answer',
+    (signal: AbortSignal) =>
+      Promise.resolve(
+        new Response(
+          new ReadableStream({
+            start: (c) => {
+              c.enqueue(new TextEncoder().encode('{"user":'));
+              signal.addEventListener('abort', () => c.error(signal.reason));
+            },
+          }),
+        ),
+      ),
+  ],
+])('a WorkOS that %s is given up after 15 seconds, as an outage', async (_name, answer) => {
+  vi.spyOn(console, 'error').mockImplementation(() => undefined);
+  const clock = new AbortController();
+  const timeout = vi.spyOn(AbortSignal, 'timeout').mockReturnValue(clock.signal);
+  vi.mocked(fetch).mockImplementation((_input, init) => answer(init!.signal!));
+  const res = post('verify', { email: 'asha@example.com', code: '123456' });
+  await vi.waitFor(() => expect(fetch).toHaveBeenCalled());
+  expect(timeout).toHaveBeenCalledWith(15_000);
+  clock.abort(new DOMException('The operation timed out.', 'TimeoutError'));
+  expect(await seen(await res)).toEqual({ status: 502, body: { error: 'Sign-in is unavailable right now. Try again in a minute.' }, cookies: [] });
+});
+
 test('writes from another site, or not as JSON, are refused before WorkOS hears of them', async () => {
   expect((await post('email', { email: 'asha@example.com' }, { origin: 'https://evil.example' })).status).toBe(403);
   expect((await post('token', {}, { 'content-type': 'text/plain' })).status).toBe(403);
