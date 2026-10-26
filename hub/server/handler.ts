@@ -64,7 +64,11 @@ type Call = { kind: 'query' | 'mutation' | 'action'; path: string; args?: unknow
 const OP_ID = /^[A-Za-z0-9_-]{16,64}$/;
 
 async function isPublic(call: Call): Promise<boolean> {
-  const [modulePath, name = 'default'] = call.path.split(':');
+  // `users:me:anything` is not a function: the engine would run users:me, and the whole path would be what
+  // the error digest shows of a failure (KOB-39).
+  const parts = call.path.split(':');
+  if (parts.length > 2) return false;
+  const [modulePath, name = 'default'] = parts;
   const load = (appModules as Record<string, () => Promise<Record<string, any>>>)[modulePath];
   if (!load) return false;
   const fn = (await load())[name];
@@ -369,7 +373,13 @@ async function route(req: Request, opts: HandlerOptions): Promise<Response> {
       await cleanupExpiredUploads(db, SCHEMA).catch((error) => console.error('upload cleanup failed', error));
       await cleanupWriteReceipts(db, SCHEMA).catch((error) => console.error('write receipt cleanup failed', error));
       await sweepFiles(db, SCHEMA, files).catch((error) => console.error('file sweep failed', error));
-      return json({ ran: await runDueJobs() });
+      const ran = await runDueJobs();
+      // Once a day, owners hear about the errors the app hit (convex/clientErrors.ts); most runs read one row. After
+      // the scheduled functions, so a long digest never holds them back.
+      await runMutation(newRoot(null), { component: '', udfPath: 'clientErrors:digest' }, {}).catch((error) =>
+        console.error('error digest failed', error),
+      );
+      return json({ ran });
     }
     if (path === '/api/health') return await health(req);
     // A pass to listen on Realtime (server/realtime.ts): for the signed-in person, or for the agent

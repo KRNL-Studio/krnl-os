@@ -15,6 +15,7 @@ import {
   MoreHorizontal,
   Play,
   Reply,
+  TriangleAlert,
   Undo2,
 } from 'lucide-react';
 import { api } from '../../convex/_generated/api';
@@ -44,6 +45,7 @@ const KIND: Record<Doc<'notifications'>['kind'], { icon: typeof AtSign; label: s
   comment: { icon: MessageSquare, label: 'Commented' },
   run: { icon: Play, label: 'Agent run' },
   form_response: { icon: ClipboardList, label: 'New response' },
+  errors: { icon: TriangleAlert, label: 'App errors' },
 };
 
 /** Which list a row is in: it decides what its buttons do. */

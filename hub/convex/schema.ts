@@ -365,6 +365,8 @@ export default defineSchema({
     removed: v.optional(v.boolean()),
   })
     .index('by_workspaceId_and_kind', ['workspaceId', 'kind'])
+    // A workspace's owners, for the daily error digest (convex/clientErrors.ts).
+    .index('by_workspaceId_and_role_and_kind_and_removed', ['workspaceId', 'role', 'kind', 'removed'])
     .index('by_workspaceId_and_name', ['workspaceId', 'name'])
     // The agents that run on one device key (its own agents and the named agents they host).
     .index('by_agentKeyId', ['agent.keyId'])
@@ -598,10 +600,24 @@ export default defineSchema({
     firstSeen: v.number(),
     lastSeen: v.number(),
     count: v.number(),
+    digested: v.optional(v.number()), // how much of the count a daily digest has told the owners about
+    told: v.optional(v.boolean()), // whether a digest has told all of the count, so it can go first when the table is full
   })
     .index('by_fingerprint', ['fingerprint'])
     .index('by_lastSeen', ['lastSeen'])
+    .index('by_told_and_lastSeen', ['told', 'lastSeen'])
     .index('by_workspaceId', ['workspaceId']),
+
+  // The days the error digest has run (convex/clientErrors.ts), so it runs once a day however often the job does.
+  errorDigests: defineTable({
+    day: v.string(), // YYYY-MM-DD in UTC
+    startedAt: v.number(),
+    finishedAt: v.optional(v.number()), // set once every workspace with errors has been told
+    errors: v.number(), // how many errors it has told owners about; 0 on a day without any
+    // The workspaces told today, each once: one with new errors after it was told hears tomorrow. It grows by
+    // up to 25 a run (DIGEST_BATCH) while the day's digest is going, and stops when the day is done.
+    told: v.array(v.id('workspaces')),
+  }).index('by_day', ['day']),
 
   // Files on an issue, such as a pin's screenshots. Readable by whoever can see the issue.
   issueMedia: defineTable({
@@ -1103,6 +1119,8 @@ export default defineSchema({
       v.literal('run'),
       // Someone filled in a public form. Before this kind, these were 'comment' (shared/inbox.ts, formOf).
       v.literal('form_response'),
+      // The daily digest of errors the app hit, for a workspace's owners (convex/clientErrors.ts, KOB-39).
+      v.literal('errors'),
     ),
     actorId: v.optional(v.id('members')),
     title: v.string(),
