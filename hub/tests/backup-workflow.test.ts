@@ -3,11 +3,20 @@
 // they were asked, so nothing reaches Postgres, R2 or GitHub. (The real pg_dump and pg_restore commands were
 // run against a real Postgres when this was written; see the pull request.)
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterAll, beforeAll, beforeEach, expect, test } from 'vitest';
-import { GH_STAND_IN, stepScript, workflowText } from './workflowSteps';
+import { GH_STAND_IN, stepScript, workflowPath, workflowText } from './workflowSteps';
 
 const FILE = 'backup.yml';
 const RUN_URL = 'https://github.com/krnl/atlas/actions/runs/7';
@@ -29,13 +38,14 @@ beforeAll(() => {
     chmodSync(join(dir, 'bin', name), 0o755);
   };
   stand('gh', GH_STAND_IN);
-  // Notes the call, and answers like the Postgres tools in the image would.
+  // Notes the call, and answers like the Postgres tools in the image would. Docker passes a container's output
+  // on in pieces as they come, so a listing can arrive in two parts (catalogue, then catalogue.later).
   stand(
     'docker',
     `printf '%s\\0' "$@" | jq -Rsc 'split("\\u0000")[:-1]' >> "$STATE/docker"
 case " $* " in
   *" pg_dump "* | *"pg_dump --dbname"*) head -c "\${DUMP_BYTES:-20000}" /dev/zero | tr '\\0' x ;;
-  *"pg_restore --list"*) cat "$STATE/catalogue" ;;
+  *"pg_restore --list"*) cat "$STATE/catalogue"; if [ -s "$STATE/catalogue.later" ]; then sleep 0.3; cat "$STATE/catalogue.later"; fi ;;
   *"psql "*) case "$*" in *BACKUP_DATABASE_URL*) cat "$STATE/live_counts" ;; *) cat "$STATE/restored_counts" ;; esac ;;
   *"pg_restore "*) exit "\${RESTORE_STATUS:-0}" ;;
 esac`,
@@ -58,6 +68,7 @@ beforeEach(() => {
   put('body', '');
   put('comments', '[]');
   put('catalogue', '3671; 0 110243 TABLE DATA atlas documents postgres\n');
+  put('catalogue.later', '');
   put('live_counts', 'users|120\nworkspaces|4\n');
   put('restored_counts', 'users|120\nworkspaces|4\n');
   put('objects.json', '{}');
@@ -170,6 +181,28 @@ test('backup: an empty dump, or one with no documents in it, is a failure and no
   put('catalogue', '3671; 0 110243 TABLE DATA atlas documents postgres\n');
   put('live_counts', '');
   expect(run('backup', 'Dump the database').out).toContain('Could not count the rows.');
+});
+
+// KOB-73: on 26 Oct the listing named the documents table, grep -q stopped reading at that match, and the rest of
+// the listing hit a closed pipe. pipefail failed the step, so a good dump was reported as having no documents table.
+test('backup: a listing that arrives in parts, with the documents table first, is still a backup', () => {
+  const rest = Array.from(
+    { length: 2000 },
+    (_, i) => `${4000 + i}; 1259 ${200000 + i} INDEX atlas by_field_${i} postgres`,
+  );
+  put('catalogue.later', [...rest, ''].join('\n'));
+  const result = run('backup', 'Dump the database');
+  expect(result.out).not.toContain('The dump has no documents table in it.');
+  expect(result.status).toBe(0);
+  const file = `atlas-${day(0)}.dump`;
+  rmSync(join(work, file), { force: true });
+  rmSync(join(work, `${file}.counts`), { force: true });
+  rmSync(join(work, `${file}.list`), { force: true });
+});
+
+test('no workflow pipes into grep -q, which stops reading and fails the writer under pipefail', () => {
+  for (const file of readdirSync(dirname(workflowPath(FILE))).filter((f) => /\.ya?ml$/.test(f)))
+    expect(workflowText(file), file).not.toMatch(/\|\s*grep\s+(-\w*q|--quiet)/);
 });
 
 test('backup: uploads the dump and its counts under the prefix, to the account address or the full one', () => {
