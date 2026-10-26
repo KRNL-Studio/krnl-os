@@ -19,7 +19,7 @@
   --tab-on-bg: color-mix(in oklch, var(--input) 30%, transparent); --tab-on-border: var(--input); --tab-on-shadow: none;
   --field-bg: color-mix(in oklch, var(--input) 30%, transparent);
 }
-.panel, #tools, #status, #toggleSide, #keys, #presentbar, .adder, .grip {
+.panel, #tools, #status, #toggleSide, #keys, #presentbar, #selbar, .adder, .grip {
   background: var(--popover); color: var(--foreground);
   border-radius: 10px; box-shadow: var(--elev-1);
 }
@@ -231,6 +231,39 @@ body:not(.sidehidden) #toggleSide { right: calc(var(--side-w, 320px) + 12px); }
 .crow button:hover { background: color-mix(in oklch, var(--foreground) 8%, transparent); color: var(--foreground); }
 .crow:hover .name, .crow.on .name, .crow:focus-within .name { margin-right: 76px; }
 .hrow { padding-right: 8px; }
+
+/* ---------------------------------------------------------------- the bar over the selection */
+
+#selbar {
+  position: fixed; left: 0; top: 0; z-index: 25;
+  display: flex; align-items: center; gap: 2px; height: 40px; padding: 4px;
+  opacity: 0; visibility: hidden; pointer-events: none;
+  transition: opacity var(--t-fast) linear, visibility 0s linear var(--t-fast);
+}
+#selbar.on { opacity: 1; visibility: visible; pointer-events: auto; transition: opacity var(--t-fast) linear; }
+#selbar:empty { display: none; }
+#selbar .grp { display: flex; align-items: center; gap: 4px; padding: 0 4px; }
+#selbar .sw { width: 20px; height: 20px; border-radius: 6px; }
+#selbar .sw[aria-pressed="true"] { box-shadow: 0 0 0 2px var(--popover), 0 0 0 3.5px var(--ring); }
+#selbar .sep { flex: none; width: 1px; height: 20px; margin: 0 4px; background: var(--border); }
+#selbar .ico {
+  width: 32px; height: 32px; border-radius: 8px; flex: none;
+  display: inline-flex; align-items: center; justify-content: center; color: var(--muted-foreground);
+  transition: background var(--t-fast) linear, color var(--t-fast) linear;
+}
+#selbar .ico:hover { background: var(--muted); color: var(--foreground); }
+#selbar .ico[aria-pressed="true"] { background: var(--accent); color: var(--accent-foreground); }
+#selbar .ico.danger:hover { background: color-mix(in oklch, var(--destructive) 12%, transparent); color: var(--destructive); }
+#selbar svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width: 1.75; stroke-linecap: round; stroke-linejoin: round; }
+#selbar .seg { flex: none; height: 32px; gap: 2px; margin-left: 2px; }
+#selbar .seg button {
+  width: 28px; height: 26px; border-radius: 7px; font-size: 12px; font-weight: 500; color: var(--muted-foreground);
+  border: 1px solid transparent;
+}
+#selbar .seg button:hover { color: var(--foreground); }
+#selbar .seg button[aria-pressed="true"] { background: var(--tab-on-bg); border-color: var(--tab-on-border); color: var(--foreground); box-shadow: var(--tab-on-shadow); }
+#selbar button:focus-visible { outline: 2px solid var(--ring); outline-offset: 1px; }
+body.dragging #selbar { opacity: 0; pointer-events: none; }
 
 /* ---------------------------------------------------------------- keys */
 

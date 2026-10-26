@@ -130,7 +130,7 @@ export default async ({ page, url, state, rpc, shot }) => {
   await page.waitForTimeout(300);
   const side = f.locator('#body');
   expect(await side.getByText('4 cards selected').count() === 1, 'the sidebar says 4 cards are selected');
-  await side.locator('[data-fillall="sky"]').click();
+  await side.locator('[data-fill="sky"]').click();
   await page.waitForTimeout(150);
   m = await model();
   expect(Object.values(m.cards).every((x) => x.fill === 'sky'), 'one colour click recolours all four', m.cards);

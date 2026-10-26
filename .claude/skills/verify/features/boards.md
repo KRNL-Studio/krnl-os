@@ -52,6 +52,22 @@ opens a board saved with a theme and typography of its own and checks it renders
 with those fields untouched, that each choice works and undoes, that `setTheme` still replays and
 changes nothing, and that the board follows the app into dark mode live and after a reload.
 
+## The bar over the selection
+
+Selecting a card, several cards or an arrow puts a toolbar just above it (`#selbar`, role
+`toolbar`, named "Card", "3 cards" or "Arrow"; `.on` while shown). For cards it has the six
+colours, "Border", a text size group ("Small text", "Medium text", "Large text"; named "Text size
+of this part" while writing in one), "Connect in order" (several cards, joins each to the next
+in reading order), "Duplicate card" / "Duplicate N cards", "Delete card" / "Delete N cards" and
+"Open the inspector". For an arrow, "Reverse arrow" and "Delete arrow". It is outside `#stage`,
+so drive it with `frame.locator('#selbar').getByRole('button', { name, exact: true })`. A press
+keeps the caret in the text being written. It hides while the board scrolls or a card is
+dragged, and never shows on a read-only board. The code is `hub/public/canvas/selbar.js`; the
+choices it shares with the inspector are `setFill`, `toggleBorder` and `setTextSize` in `app.js`.
+
+`node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/journeys/board-selbar.mjs`
+checks every button and its undo, the caret, following the camera, the keyboard and read-only.
+
 ## Gotchas
 
 - The canvas is an iframe: reach it with `page.frameLocator('iframe')`. Its handles are not

@@ -2379,6 +2379,7 @@ function drawSidebar() {
     : tab === 'history' ? historyPanel()
     : selectionPanel();
   wireSidebar();
+  if (typeof Selbar !== 'undefined') Selbar.update();
 }
 
 const switchHTML = (on, attr, label) =>
@@ -2436,18 +2437,18 @@ function sizeTargets() {
   return textParts(actedOn());
 }
 
-function colourHTML(cards, attr) {
+function colourHTML(cards) {
   const same = cards.every(c => c.chrome.background && c.chrome.fill === cards[0].chrome.fill);
   const shown = same ? (cards[0].chrome.fill === 'ink' ? 'paper' : cards[0].chrome.fill) : null;
   return `<div class="sec"><h3>Colour</h3><div class="swrow">${NOTE_COLOURS.map(([f, name]) =>
-    `<button class="sw" ${attr}="${f}" style="--fill:var(${FILLS[f]})" title="${name}" aria-label="${name}" aria-pressed="${shown === f}"></button>`).join('')}
+    `<button class="sw" data-fill="${f}" style="--fill:var(${FILLS[f]})" title="${name}" aria-label="${name}" aria-pressed="${shown === f}"></button>`).join('')}
   </div></div>`;
 }
 
-function borderHTML(cards, attr) {
+function borderHTML(cards) {
   const on = cards.every(c => c.chrome.border);
   return `<div class="sec"><div class="field"><label for="borderSwitch" class="wide">Border</label>
-    ${switchHTML(on, `id="borderSwitch" ${attr}`, 'Border')}</div></div>`;
+    ${switchHTML(on, 'id="borderSwitch" data-border', 'Border')}</div></div>`;
 }
 
 function textSizeHTML() {
@@ -2461,14 +2462,34 @@ function textSizeHTML() {
   </div></div>`;
 }
 
+/* The three choices, for whatever is selected. The inspector and the bar over the
+   selection both call these. One change for many cards is one undo step. */
+function applyOps(ops, label) {
+  if (!ops.length) return;
+  if (ops.length === 1) Atlas.apply(ops[0], { label });
+  else Atlas.apply({ type: 'batch', ops }, { label });
+}
+function setFill(fill) {
+  applyOps(actedOn().map(card => ({ type: 'setChrome', cardId: card.id, patch: { background: true, fill } })), 'Card colour');
+}
+function toggleBorder() {
+  const cards = actedOn();
+  const on = !cards.every(card => card.chrome.border);
+  applyOps(cards.map(card => ({ type: 'setChrome', cardId: card.id, patch: { border: on } })), 'Card border');
+}
+function setTextSize(v) {
+  applyOps(sizeTargets().filter(p => textSize(p.cmp) !== v)
+    .map(p => ({ type: 'patchComponent', cardId: p.cardId, cmpId: p.cmp.id, patch: { textSize: v } })), 'Text size');
+}
+
 function selectionPanel() {
   const c = Atlas.sc, k = Atlas.sk;
   if (Atlas.picked.size) {
     const cards = actedOn();
     return `<div class="sec"><h3 class="title">${cards.length} cards selected</h3>
       <div class="muted">Drag one to move them all. Shift-click adds or removes a card, and Esc lets go.</div></div>
-      ${colourHTML(cards, 'data-fillall')}
-      ${borderHTML(cards, 'data-borderall')}
+      ${colourHTML(cards)}
+      ${borderHTML(cards)}
       ${textSizeHTML()}
       <div class="sec row">
         <button class="b" data-act="duplicate">Duplicate</button>
@@ -2496,8 +2517,8 @@ function selectionPanel() {
   };
 
   return `
-  ${colourHTML([c], 'data-fill')}
-  ${borderHTML([c], 'data-border')}
+  ${colourHTML([c])}
+  ${borderHTML([c])}
   ${textSizeHTML()}
 
   <div class="sec">
@@ -2598,33 +2619,10 @@ function historyPanel() {
 function wireSidebar() {
   const body = document.getElementById('body');
   const c = () => Atlas.sc, k = () => Atlas.sk;
-  /* One change for many cards is one undo step; one change alone keeps its own label. */
-  const applyAll = (ops, label) => {
-    if (!ops.length) return;
-    if (ops.length === 1) Atlas.apply(ops[0], { label });
-    else Atlas.apply({ type: 'batch', ops }, { label });
-  };
-
-  body.querySelectorAll('[data-fill]').forEach(b => b.onclick = () =>
-    Atlas.apply({ type: 'setChrome', cardId: c().id, patch: { background: true, fill: b.dataset.fill } }, { label: 'Card colour' }));
-  body.querySelectorAll('[data-fillall]').forEach(b => b.onclick = () =>
-    Atlas.apply({ type: 'batch', ops: actedOn().map(card =>
-      ({ type: 'setChrome', cardId: card.id, patch: { background: true, fill: b.dataset.fillall } })) },
-    { label: 'Card colour' }));
+  body.querySelectorAll('[data-fill]').forEach(b => b.onclick = () => setFill(b.dataset.fill));
   const border = body.querySelector('[data-border]');
-  if (border) border.onclick = () =>
-    Atlas.apply({ type: 'setChrome', cardId: c().id, patch: { border: !c().chrome.border } }, { label: 'Card border' });
-  const borderAll = body.querySelector('[data-borderall]');
-  if (borderAll) borderAll.onclick = () => {
-    const cards = actedOn();
-    const on = !cards.every(card => card.chrome.border);
-    applyAll(cards.map(card => ({ type: 'setChrome', cardId: card.id, patch: { border: on } })), 'Card border');
-  };
-  body.querySelectorAll('[data-textsize]').forEach(b => b.onclick = () => {
-    const v = b.dataset.textsize;
-    applyAll(sizeTargets().filter(p => textSize(p.cmp) !== v)
-      .map(p => ({ type: 'patchComponent', cardId: p.cardId, cmpId: p.cmp.id, patch: { textSize: v } })), 'Text size');
-  });
+  if (border) border.onclick = toggleBorder;
+  body.querySelectorAll('[data-textsize]').forEach(b => b.onclick = () => setTextSize(b.dataset.textsize));
 
   body.querySelectorAll('[data-size]').forEach(b => b.onclick = () => {
     const [axis, mode] = b.dataset.size.split(':');
@@ -2759,6 +2757,13 @@ const MENU = {
     flash('Widget created in widgets/' + r.name);
   },
   toggleSide: () => setSidebar(!sidebarHidden()),
+  /** The inspector, on what is selected; again to close it. */
+  inspect: () => {
+    if (!sidebarHidden() && tab === 'selection') { setSidebar(true); drawSidebar(); return; }
+    tab = 'selection';
+    setSidebar(false);
+    drawSidebar();
+  },
   keys: () => showKeys(),
   reveal: () => Store.revealInFinder(Store.path),
   redo: () => Atlas.redo(),
