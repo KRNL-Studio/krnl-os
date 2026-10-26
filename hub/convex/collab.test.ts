@@ -347,4 +347,10 @@ test('14. run availability says where an agent runs and whether a run would star
   const seen = await of(guest.who, scout);
   expect(seen).toMatchObject({ runner: true });
   expect(seen?.device).toBeUndefined();
+  // A guest who still holds workspace-wide access sees every agent, as a member does, and still not the host.
+  await w.owner.mutation(api.members.setAccess, { memberId: guest.id, perms: ALL });
+  const wide = await of(guest.who, scout);
+  expect(wide).toMatchObject({ runner: true });
+  expect(wide?.device).toBeUndefined();
+  expect((await guest.who.query(api.members.list, { workspaceId: w.ws })).find((m) => m.member._id === scout)?.member.agent).not.toHaveProperty('hostId');
 });

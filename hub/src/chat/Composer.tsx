@@ -36,11 +36,13 @@ export const Composer = forwardRef<
     initial?: { text: string; mentions: Mention[] };
     onCancel?: () => void;
     compact?: boolean;
+    /** The project of the channel or issue, whose agents access decides whether a mention starts a run. */
+    projectId?: string;
   }
->(function Composer({ placeholder, onSend, disabled, onArrowUpEmpty, allowQuestion = true, initial, onCancel, compact }, ref) {
+>(function Composer({ placeholder, onSend, disabled, onArrowUpEmpty, allowQuestion = true, initial, onCancel, compact, projectId }, ref) {
   const people = useMentionables();
   const availability = useRunAvailability();
-  const noRun = useNoRun();
+  const noRun = useNoRun(projectId);
   const [text, setText] = useState(initial?.text ?? '');
   const [question, setQuestion] = useState(false);
   const [query, setQuery] = useState<{ start: number; q: string } | null>(null);

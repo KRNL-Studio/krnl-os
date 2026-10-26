@@ -26,8 +26,11 @@ export function useRunAvailability(active = true) {
  *  in the project. Until that is known it counts as starting one, so the question is asked. */
 export function useNoRun(projectId?: string, active = true) {
   const availability = useRunAvailability(active);
+  const w = useWorkspace();
   const project = useProject(projectId);
-  const mayStart = !project || atLeast(project.perms.agents, 'edit');
+  // As the server checks it: the project's agents access, or the workspace's for chat outside a project.
+  const perms = projectId ? project?.perms : w.perms;
+  const mayStart = !perms || atLeast(perms.agents, 'edit');
   return useCallback(
     (id: string) => {
       if (!mayStart) return true;

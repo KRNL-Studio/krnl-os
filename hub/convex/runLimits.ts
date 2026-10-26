@@ -37,8 +37,9 @@ export const availability = query({
       }
       const runsOn = agent.agent?.hostId;
       const status = await ctx.db.query('agentStatus').withIndex('by_memberId', (q) => q.eq('memberId', runsOn ?? agent._id)).unique();
-      // A named agent runs on its host's device. That is how it is set up, which a guest is not told (KOB-65).
-      const host = runsOn ? (sees ? null : await ctx.db.get('members', runsOn)) : agent;
+      // A named agent runs on its host's device. That is how it is set up, which a guest is not told (KOB-65),
+      // even one who still holds workspace-wide access: members.list hides the host from them too.
+      const host = runsOn ? (me.role === 'guest' ? null : await ctx.db.get('members', runsOn)) : agent;
       out.push({ agentId: agent._id, access, runner: !!status?.runner, device: host ? deviceIn(host.name) : undefined });
     }
     return out;
