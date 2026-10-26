@@ -80,8 +80,11 @@ export function parseWriter(text, seqs, label = false) {
   if (typeof o.summary !== 'string' || typeof o.topic !== 'string') return null;
   const near = (n) => seqs.reduce((b, s) => (Math.abs(s - n) < Math.abs(b - n) ? s : b), seqs[0] ?? 0);
   const items = (a, type) => (Array.isArray(a) ? a : []).filter((x) => typeof x?.text === 'string').slice(0, 5).map((x) => ({ type, seq: near(Number(x.n) || 0), text: x.text }));
-  // Kind and outcome only as a pair, and only from the lists: anything else is left for Jev or the next pass.
-  const labels = label && Object.hasOwn(KINDS, o.kind) && Object.hasOwn(OUTCOMES, o.outcome) ? { kind: o.kind, outcome: o.outcome } : {};
+  // Kind and outcome only as a pair, and only from the lists. Asked for and not given, the answer fails, so the session
+  // is asked again next round rather than saved with no labels and never picked up again.
+  const paired = Object.hasOwn(KINDS, o.kind) && Object.hasOwn(OUTCOMES, o.outcome);
+  if (label && !paired) return null;
+  const labels = label ? { kind: o.kind, outcome: o.outcome } : {};
   return { summary: o.summary.trim(), topic: o.topic.trim().replace(/^["']|["']$/g, ''), ...labels, items: [...items(o.decisions, 'decision'), ...items(o.open, 'open')] };
 }
 
@@ -116,6 +119,17 @@ export function runClaude(prompt, { model = 'haiku', bin = 'claude' } = {}) {
 }
 
 /** `label`: Claude answers kind and outcome too (when there is no Jev). */
+/** A hub from before KOB-57 refuses kind and outcome in `written`, and would drop the summaries with them: when it says
+ *  so, they are sent again without. */
+export async function sendWritten(call, written) {
+  try {
+    return await call('written', { written });
+  } catch (e) {
+    if (!written.some((w) => w.kind) || !/no field "(kind|outcome)"/.test(String(e?.message))) throw e;
+    return await call('written', { written: written.map((w) => Object.fromEntries(Object.entries(w).filter(([k]) => k !== 'kind' && k !== 'outcome'))) });
+  }
+}
+
 export async function writePhase({ call, limit = 1e9, concurrency = 3, run = runClaude, idleMs = 0, skip = new Set(), label = false, log = console.log }) {
   const stat = { done: 0, failed: 0, usd: 0, tokens: 0, ms: 0, failedIds: [] };
   const tried = new Set();
@@ -129,7 +143,7 @@ export async function writePhase({ call, limit = 1e9, concurrency = 3, run = run
       try {
         const r = await run(writerPrompt(s, topics[s.project] || [], label));
         const w = parseWriter(r.text, s.messages.map((m) => m.seq), label);
-        if (!w) throw new Error('unparseable answer');
+        if (!w) throw new Error(label ? 'no summary, or no kind and outcome from the lists' : 'unparseable answer');
         written.push({ source: s.source, id: s.id, count: s.count, ...w });
         Object.assign(stat, { done: stat.done + 1, usd: stat.usd + r.usd, tokens: stat.tokens + r.tokens, ms: stat.ms + r.ms });
       } catch (e) {
@@ -138,7 +152,7 @@ export async function writePhase({ call, limit = 1e9, concurrency = 3, run = run
         log(`  writer skipped "${s.title.slice(0, 40)}": ${e.message}`);
       }
     });
-    if (written.length) await call('written', { written });
+    if (written.length) await sendWritten(call, written);
     log(`  wrote ${stat.done} summaries${stat.failed ? `, ${stat.failed} failed` : ''}`);
   }
   return stat;

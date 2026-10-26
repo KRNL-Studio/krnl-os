@@ -29,6 +29,7 @@ import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
 import { spawnSync } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import { clean, TEXT_MAX } from './atlas-redact.mjs';
 
 export { clean, TEXT_MAX };
@@ -505,15 +506,15 @@ async function secretFromStdin(prompt) {
     for await (const chunk of input) text += chunk;
     return text;
   }
-  process.stderr.write(prompt);
+  // Echo goes off and the reader is listening before the prompt shows, so a key typed or pasted the moment it
+  // appears is never echoed.
   input.setRawMode(true);
-  input.resume();
   return await new Promise((resolve, reject) => {
     let text = '';
     const done = (fn) => {
+      input.off('data', onData);
       input.setRawMode(false);
       input.pause();
-      input.off('data', onData);
       process.stderr.write('\n');
       fn();
     };
@@ -526,19 +527,39 @@ async function secretFromStdin(prompt) {
       }
     };
     input.on('data', onData);
+    input.resume();
+    process.stderr.write(prompt);
   });
 }
 
-/** Keep your TypeSafe key on this device, for Jev to check labels. It never leaves the machine except to TypeSafe,
- *  is never an argument (so it stays out of shell history and process lists) and is never printed. */
-export async function setTypesafeKey({ read = () => secretFromStdin('TypeSafe key (not shown): '), file = configPath(), remove = false, log = console.log } = {}) {
-  let current = {};
+/** The config as an object, or an error that names the file and never quotes it: it may hold keys. */
+function readConfig(file) {
+  let text;
   try {
-    current = JSON.parse(fs.readFileSync(file, 'utf8'));
+    if (fs.lstatSync(file).isSymbolicLink())
+      throw new Error(`${file} is a link. Point ATLAS_CONFIG at the file itself; nothing changed.`);
+    text = fs.readFileSync(file, 'utf8');
   } catch (error) {
-    if (error.code !== 'ENOENT') throw new Error(`Cannot read ${file}: ${error.message}`);
+    if (error.code === 'ENOENT') return {};
+    throw error.code ? new Error(`Cannot read ${file} (${error.code}); nothing changed.`) : error;
   }
+  let value;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    throw new Error(`${file} is not valid JSON; nothing changed.`);
+  }
+  if (!value || typeof value !== 'object' || Array.isArray(value)) throw new Error(`${file} does not hold a settings object; nothing changed.`);
+  return value;
+}
+
+/** Keep your TypeSafe key on this device, for Jev to check labels. It never leaves the machine except to TypeSafe,
+ *  is never an argument (so it stays out of shell history and process lists) and is never printed. The new config is
+ *  written to a file only this call can have made, readable by you alone from the start, then renamed into place. */
+export async function setTypesafeKey({ read = () => secretFromStdin('TypeSafe key (not shown): '), file = configPath(), remove = false, log = console.log } = {}) {
+  const current = readConfig(file);
   if (remove) {
+    if (!('typesafeKey' in current)) return log(`There is no TypeSafe key in ${file}; nothing changed.`);
     delete current.typesafeKey;
   } else {
     const key = String(await read()).trim();
@@ -547,10 +568,18 @@ export async function setTypesafeKey({ read = () => secretFromStdin('TypeSafe ke
     current.typesafeKey = key;
   }
   fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
-  const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, JSON.stringify(current, null, 2) + '\n', { mode: 0o600 });
-  fs.chmodSync(tmp, 0o600);
-  fs.renameSync(tmp, file);
+  const tmp = path.join(path.dirname(file), `.${path.basename(file)}.${randomBytes(8).toString('hex')}.tmp`);
+  const fd = fs.openSync(tmp, 'wx', 0o600);
+  try {
+    fs.writeSync(fd, JSON.stringify(current, null, 2) + '\n');
+    fs.fsyncSync(fd);
+    fs.closeSync(fd);
+    fs.renameSync(tmp, file);
+  } catch (error) {
+    try { fs.closeSync(fd); } catch { /* already closed */ }
+    fs.rmSync(tmp, { force: true });
+    throw new Error(`Cannot write ${file} (${error.code ?? 'error'}); nothing changed.`);
+  }
   log(remove ? `Removed the TypeSafe key from ${file}. Labels now come from your Claude alone.` : `Saved your TypeSafe key in ${file} (only you can read it). Jev checks labels from the watcher's next round.`);
 }
 
@@ -748,16 +777,19 @@ async function main() {
   };
   // Tell KRNL OS a watcher is on, so the History page stops offering to set one up and says who labels: at start,
   // when a key is added or removed, and every 6 hours. Only two yes/no answers are sent, never the key.
+  // A report that fails, say to a hub from before KOB-57 that has no such report, is tried again in 15 minutes.
   let reported = '';
   let reportedAt = 0;
+  let retryAt = 0;
   const report = async () => {
     const said = JSON.stringify({ jev: !!jevKey(), claude: labelling });
-    if (said === reported && Date.now() - reportedAt < 6 * 3600_000) return;
+    if ((said === reported && Date.now() - reportedAt < 6 * 3600_000) || Date.now() < retryAt) return;
     try {
       await api(cfg, 'watching', JSON.parse(said));
-      [reported, reportedAt] = [said, Date.now()];
+      [reported, reportedAt, retryAt] = [said, Date.now(), 0];
     } catch (e) {
-      if (!reportedAt) console.error(`${stamp()}  could not tell KRNL OS the watcher is on: ${e.message} (will retry)`);
+      if (!retryAt) console.error(`${stamp()}  could not tell KRNL OS the watcher is on: ${e.message} (will retry)`);
+      retryAt = Date.now() + 15 * 60_000;
     }
   };
   for (;;) {

@@ -274,15 +274,30 @@ test('without Jev, your Claude labels kind and outcome, the filters find them, a
   expect(await s1()).toMatchObject({ kind: 'feature build', outcome: 'ongoing', labelledBy: 'jev', flagged: true, conf: { kind: 0.9, outcome: 0.5, topic: 0.9 } });
   expect((await op(t, tokenHash, 'pending_judge')).sessions).toEqual([]);
 
-  // Written again with Jev there, the writer sends no kind: Jev's labels stay until Jev judges again.
-  await claude();
-  expect(await s1()).toMatchObject({ kind: 'feature build', labelledBy: 'jev' });
-  // The key removed: Claude's answers replace them, and Jev's confidence goes with them.
-  await claude({ kind: 'bug fix', outcome: 'shipped' });
-  const again = await s1();
-  expect(again).toMatchObject({ kind: 'bug fix', outcome: 'shipped', labelledBy: 'claude' });
-  expect(again.conf).toBeUndefined();
-  expect(again.flagged).toBeUndefined();
+  // Written again with Jev there, the writer sends no kind: Jev's labels stay until Jev judges again, and search still
+  // finds them.
+  await claude({ summary: 'Rounded after tax.' });
+  expect(await s1()).toMatchObject({ summary: 'Rounded after tax.', kind: 'feature build', labelledBy: 'jev' });
+  expect((await rohit.query(api.history.search, { q: 'ongoing' })).sessions.map((x) => x.title)).toEqual(['Fix the invoice export']);
+  // A device with no key, or a writer that answers late, never replaces Jev's answers: the summary changes, the labels don't.
+  await claude({ summary: 'Rounded after tax, again.', kind: 'bug fix', outcome: 'shipped' });
+  expect(await s1()).toMatchObject({ summary: 'Rounded after tax, again.', kind: 'feature build', outcome: 'ongoing', labelledBy: 'jev', conf: { kind: 0.9, outcome: 0.5, topic: 0.9 } });
+});
+
+test('a session Jev labelled before labels said who answered keeps its labels when Claude writes again (KOB-57)', async () => {
+  const { t, send, tokenHash, rohit } = await world();
+  await send([session()]);
+  await op(t, tokenHash, 'written', { written: [{ source: 'claude', id: 's1', count: 2, summary: 'Fixed invoice rounding.', topic: 'Invoice Export', items: [] }] });
+  await op(t, tokenHash, 'judged', { judged: [{ source: 'claude', id: 's1', kind: 'feature build', outcome: 'ongoing', topic: 'Invoice Export', conf: { kind: 0.9, outcome: 0.9, topic: 0.9 }, items: [] }] });
+  // As Jev's labels were stored before KOB-57: no labelledBy.
+  await t.run(async (ctx: any) => {
+    const row = await ctx.db.query('historySessions').first();
+    await ctx.db.patch('historySessions', row._id, { labelledBy: undefined });
+  });
+  await op(t, tokenHash, 'written', { written: [{ source: 'claude', id: 's1', count: 2, summary: 'Fixed invoice rounding.', topic: 'Invoice Export', kind: 'bug fix', outcome: 'shipped', items: [] }] });
+  const s1 = (await rohit.query(api.history.list, { paginationOpts: { numItems: 5, cursor: null } })).page[0];
+  expect(s1).toMatchObject({ kind: 'feature build', outcome: 'ongoing' });
+  expect(s1.labelledBy).toBeUndefined();
 });
 
 test('the History page knows once your watcher has said it is on, and whether Jev checks your labels; nobody else does (KOB-57)', async () => {

@@ -253,9 +253,12 @@ export async function applyWritten(ctx: MutationCtx, userId: Id<'users'>, result
     if (!s) continue;
     const summary = scrub(r.summary).slice(0, 600);
     const topic = scrub(r.topic).slice(0, 60);
-    // Claude's kind and outcome stand until Jev judges the session (it has no judgedAt, or an older one, so it waits for Jev).
-    const label = r.kind && r.outcome ? { kind: scrub(r.kind).slice(0, 40), outcome: scrub(r.outcome).slice(0, 40), labelledBy: 'claude' as const, conf: undefined, flagged: undefined } : undefined;
-    await ctx.db.patch('historySessions', s._id, { summary, topic, ...label, writtenAt: Date.now(), labeledCount: r.count, searchText: labelText({ ...s, summary, topic, kind: label?.kind, outcome: label?.outcome }) });
+    // Claude's kind and outcome stand until Jev judges the session (it has no judgedAt, or an older one, so it waits for
+    // Jev), and never replace Jev's: a device with no key, or a writer that answers late, leaves them be. A session
+    // labelled before KOB-57 has no labelledBy, and then only Jev could have set its kind.
+    const jevs = s.labelledBy === 'jev' || (!s.labelledBy && s.kind !== undefined);
+    const label = !jevs && r.kind && r.outcome ? { kind: scrub(r.kind).slice(0, 40), outcome: scrub(r.outcome).slice(0, 40), labelledBy: 'claude' as const, conf: undefined, flagged: undefined } : undefined;
+    await ctx.db.patch('historySessions', s._id, { summary, topic, ...label, writtenAt: Date.now(), labeledCount: r.count, searchText: labelText({ ...s, summary, topic, ...label }) });
     await syncNode(ctx, s._id);
     for (const old of await ctx.db.query('historyItems').withIndex('by_sessionId', (q) => q.eq('sessionId', s._id)).take(50)) await ctx.db.delete('historyItems', old._id);
     for (const i of r.items.slice(0, 12)) {

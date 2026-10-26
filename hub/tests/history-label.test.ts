@@ -2,7 +2,7 @@
 // The label pipeline with invented sessions, a fake Claude and a fake Jev.
 import { expect, test } from 'vitest';
 // @ts-expect-error plain JS module served to users
-import { MARK, labelRound, roundLine, canonicalTopics, clusterPhase, clusterPrompt, parseCluster, crossPhase, judgePhase, judgeQuestions, parseWriter, writePhase, writerPrompt } from '../public/agent/atlas-history-label.mjs';
+import { MARK, labelRound, roundLine, canonicalTopics, clusterPhase, clusterPrompt, parseCluster, crossPhase, judgePhase, judgeQuestions, parseWriter, sendWritten, writePhase, writerPrompt } from '../public/agent/atlas-history-label.mjs';
 
 const session = (id: string, over = {}) => ({ source: 'claude', id, project: 'shop', title: `Session ${id}`, count: 6, messages: [{ seq: 0, role: 'user', text: 'Checkout hangs on coupons' }, { seq: 1, role: 'assistant', text: 'The coupon lookup retries forever.' }, { seq: 5, role: 'assistant', text: 'Fixed by capping retries.' }], ...over });
 
@@ -29,12 +29,39 @@ test('without Jev the writer also answers kind and outcome, only from the lists 
   expect(parseWriter(answer('bug fix', 'shipped'), [0], true)).toMatchObject({ kind: 'bug fix', outcome: 'shipped' });
   // Not asked for (Jev judges): not read, even when the model offers them.
   expect(parseWriter(answer('bug fix', 'shipped'), [0])).not.toHaveProperty('kind');
-  // Only a pair from the lists counts; anything else is left out, for Jev or the next pass.
-  for (const [kind, outcome] of [['bugfix', 'shipped'], ['bug fix', 'done'], ['bug fix', undefined], ['toString', 'shipped'], [{}, 'shipped']]) {
-    const w = parseWriter(answer(kind, outcome), [0], true);
-    expect(w).not.toHaveProperty('kind');
-    expect(w).not.toHaveProperty('outcome');
-  }
+  // Only a pair from the lists counts. Asked for and not given, the answer fails, so the session is asked again.
+  for (const [kind, outcome] of [['bugfix', 'shipped'], ['bug fix', 'done'], ['bug fix', undefined], ['toString', 'shipped'], [{}, 'shipped']])
+    expect(parseWriter(answer(kind, outcome), [0], true)).toBeNull();
+});
+
+test('a writer that answers no kind fails the session, which is asked again next round and saved once it answers (KOB-57)', async () => {
+  const sent: Record<string, unknown>[] = [];
+  let pending = [session('a')];
+  const call = async (op: string, body: any) => {
+    if (op === 'pending_write') return { sessions: pending, topics: {} };
+    if (op === 'written') { sent.push(...body.written); pending = []; }
+  };
+  const answers = ['{"summary":"s","topic":"T","kind":"bugfix","outcome":"done"}', '{"summary":"s","topic":"T","kind":"bug fix","outcome":"shipped"}'];
+  const run = async () => ({ text: answers.shift()!, usd: 0, tokens: 1, ms: 1 });
+  const first = await writePhase({ call, run, label: true, log: () => {} });
+  expect(first).toMatchObject({ done: 0, failed: 1, failedIds: ['a'] });
+  expect(sent).toEqual([]);
+  const second = await writePhase({ call, run, label: true, log: () => {} });
+  expect(second).toMatchObject({ done: 1, failed: 0 });
+  expect(sent).toMatchObject([{ id: 'a', kind: 'bug fix', outcome: 'shipped' }]);
+});
+
+test('a hub from before KOB-57 refuses kind and outcome; the summaries go again without them (KOB-57)', async () => {
+  const calls: Record<string, unknown>[][] = [];
+  const call = async (_op: string, body: any) => {
+    calls.push(body.written);
+    if (body.written.some((w: Record<string, unknown>) => 'kind' in w)) throw new Error('ArgumentValidationError: no field "kind"');
+  };
+  await sendWritten(call, [{ id: 'a', summary: 's', kind: 'bug fix', outcome: 'shipped' }]);
+  await sendWritten(call, [{ id: 'b', summary: 't', kind: 'review', outcome: 'unclear' }]);
+  expect(calls).toEqual([[{ id: 'a', summary: 's', kind: 'bug fix', outcome: 'shipped' }], [{ id: 'a', summary: 's' }], [{ id: 'b', summary: 't', kind: 'review', outcome: 'unclear' }], [{ id: 'b', summary: 't' }]]);
+  // Any other refusal is not hidden.
+  await expect(sendWritten(async () => { throw new Error('HTTP 500'); }, [{ id: 'c', summary: 'u' }])).rejects.toThrow('HTTP 500');
 });
 
 test('a round without a key has Claude label kind and outcome; with one, Jev judges and the writer is not asked (KOB-57)', async () => {
