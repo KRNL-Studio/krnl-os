@@ -60,7 +60,7 @@ export function GitHubFeeds({
       <div className="flex flex-wrap items-center gap-2 px-1">
         <GitBranch className="size-4 text-muted-foreground" aria-hidden />
         <h2 className="text-sm font-semibold">From GitHub</h2>
-        <span className="min-w-0 flex-1 truncate text-sm text-muted-foreground">
+        <span className="min-w-0 flex-1 text-sm text-muted-foreground">
           {sending.length
             ? `${sending.length} of ${feeds.repos.length} ${feeds.repos.length === 1 ? 'repository sends' : 'repositories send'} to ${log}`
             : `Nothing sent to ${log} yet`}
@@ -89,7 +89,7 @@ export function GitHubFeeds({
                 const unlisted = r.mode !== 'off' && !listed(wc.product?.repository, r.fullName);
                 return (
                   <li key={r.githubRepoId} className="flex flex-wrap items-center gap-x-3 gap-y-1 px-3 py-2">
-                    <div className="min-w-0 flex-1">
+                    <div className="min-w-48 flex-1">
                       <p className="truncate font-mono text-sm">{r.fullName}</p>
                       {r.last ? (
                         <p className={cn('text-xs', r.last.ok ? 'text-muted-foreground' : 'text-status-blocked-fg')}>
@@ -110,7 +110,7 @@ export function GitHubFeeds({
                     </div>
                     <NativeSelect
                       aria-label={`What ${r.fullName} sends`}
-                      className="w-56 max-w-full"
+                      className="w-full sm:w-56"
                       value={r.mode}
                       disabled={!feeds.canManage || saving !== null}
                       onChange={(mode) => void choose(r.githubRepoId, r.fullName, mode as Mode)}

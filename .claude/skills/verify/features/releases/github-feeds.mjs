@@ -64,7 +64,7 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
       doc('githubRepos', { workspaceId, projectId, installationId: 4242, repoId: 9001, fullName: 'krnl/site', defaultBranch: 'main', private: true, automation: false, addedBy: ownerId }),
       doc('githubRepos', { workspaceId, projectId, installationId: 4242, repoId: 9002, fullName: 'krnl/tools', defaultBranch: 'trunk', private: false, automation: false, addedBy: ownerId }),
     ];
-    for (const r of rows) await sql.unsafe(`insert into ${state.schema}.documents (id, tbl, creation_time, doc) values ($1, $2, $3, $4::jsonb)`, [r.id, r.tbl, r.creation_time, JSON.stringify(r.doc)]);
+    for (const r of rows) await sql.unsafe(`insert into ${state.schema}.documents (id, tbl, creation_time, doc) values ($1, $2, $3, $4::text::jsonb)`, [r.id, r.tbl, r.creation_time, JSON.stringify(r.doc)]);
 
     await page.reload();
     await settle();
@@ -85,7 +85,8 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
 
     // A second view agrees: the server and a reload.
     const listed = await rpc('query', 'releaseFeeds:list', { projectId, productId });
-    check(JSON.stringify(listed.repos.map((r) => [r.fullName, r.mode])) === JSON.stringify([['krnl/site', 'pulls'], ['krnl/tools', 'pushes']]), `server says ${JSON.stringify(listed)}`);
+    const modes = Object.fromEntries(listed.repos.map((r) => [r.fullName, r.mode]));
+    check(modes['krnl/site'] === 'pulls' && modes['krnl/tools'] === 'pushes' && listed.repos.length === 2, `server says ${JSON.stringify(listed)}`);
     await page.reload();
     await settle();
     await region().getByText('2 of 2 repositories send to the log').waitFor();
