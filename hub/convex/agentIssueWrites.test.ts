@@ -236,7 +236,7 @@ async function seed(
   t: ReturnType<typeof setup>,
   base: { workspaceId: Id<'workspaces'>; ownerId: Id<'members'> },
   project: Id<'projects'>,
-  rows: { n: number; status: string; rank: number; folderId?: Id<'folders'>; assigneeId?: Id<'members'> }[],
+  rows: { n: number; status: string; rank: number; folderId?: Id<'folders'>; assigneeId?: Id<'members'>; labels?: string[] }[],
 ): Promise<Seeded[]> {
   return t.run(async (ctx: any) => {
     const out: Seeded[] = [];
@@ -244,7 +244,7 @@ async function seed(
       const title = `${r.status} ${r.rank} #${r.n}`;
       const id = await ctx.db.insert('issues', {
         workspaceId: base.workspaceId, projectId: project, number: r.n, title, status: r.status, priority: 0,
-        creatorId: base.ownerId, labels: [], rank: r.rank, folderId: r.folderId, assigneeId: r.assigneeId,
+        creatorId: base.ownerId, labels: r.labels ?? [], rank: r.rank, folderId: r.folderId, assigneeId: r.assigneeId,
       });
       out.push({ id, title });
     }
@@ -399,4 +399,56 @@ test('a cursor from another caller does not read for this one', async () => {
     body: JSON.stringify({ agent: 'claude@other', action: 'issues', args: { project: 'Vale', cursor } }),
   });
   expect(response.status).toBe(400);
+});
+
+// ------------------------------------------------------------ labels and keys
+
+test('issues filters by label, with a status and across pages, and a cursor keeps its label (KOB-69)', async () => {
+  const { t, workspaceId, vale, call, ownerId } = await world();
+  const base = { workspaceId, ownerId };
+  let n = 1;
+  // As in the report: open issues without the label, and the label only on finished ones.
+  const plain = await seed(t, base, vale, [1, 2, 3, 4].map((rank) => ({ n: n++, status: 'todo', rank })));
+  const labelled = await seed(t, base, vale, [
+    { n: n++, status: 'done', rank: 1, labels: ['admin-simplify'] },
+    { n: n++, status: 'done', rank: 2, labels: ['ops', 'Admin-Simplify'] },
+  ]);
+  await seed(t, base, vale, [{ n: n++, status: 'done', rank: 3, labels: ['ops'] }]);
+  const ids = (r: Reply) => (expect(r.status, JSON.stringify(r.error)).toBe(200), r.result.issues.map((i: { id: string }) => i.id).sort());
+  const sorted = (rows: Seeded[]) => rows.map((r) => r.id).sort();
+  expect(ids(await call('issues', { project: 'Vale', label: 'admin-simplify', status: 'todo' }))).toEqual([]);
+  expect(ids(await call('issues', { project: 'Vale', label: 'admin-simplify' }))).toEqual([]);
+  expect(ids(await call('issues', { project: 'Vale', label: 'admin-simplify', status: 'done' }))).toEqual(sorted(labelled));
+  expect(ids(await call('issues', { project: 'Vale', label: ' ADMIN-SIMPLIFY ', open: false }))).toEqual(sorted(labelled));
+  expect(ids(await call('issues', { project: 'Vale', status: 'todo' }))).toEqual(sorted(plain));
+
+  // More labelled rows than a page holds, among rows without the label: each comes exactly once.
+  const many = await seed(t, base, vale, Array.from({ length: ISSUES_PAGE + 150 }, (_, i) => ({ n: n++, status: 'in_progress', rank: i + 1, labels: i % 3 === 2 ? [] : ['bulk'] })));
+  const pages = await walk(call, { project: 'Vale', label: 'bulk' });
+  const got = pages.flatMap((p) => p.ids);
+  expect(pages.length).toBeGreaterThan(1);
+  expect(new Set(got).size).toBe(got.length);
+  expect(got.sort()).toEqual(sorted(many.filter((_, i) => i % 3 !== 2)));
+  // A cursor made for one label reads for no other listing.
+  const cursor = pages[0].nextCursor!;
+  for (const other of [{ label: 'ops' }, {}]) {
+    const r = await call('issues', { project: 'Vale', ...other, cursor });
+    expect(r).toMatchObject(refusal());
+    expect(r.error!.message).toMatch(/label/);
+  }
+});
+
+test('an issue is named by key or id, as id or as key, and naming neither says how (KOB-72)', async () => {
+  const { owner, vale, call } = await world();
+  const made = await owner.mutation(api.issues.create, { projectId: vale, title: 'Keys' });
+  for (const args of [{ key: made.key }, { id: made.key }, { id: made.id }, { key: made.id }])
+    expect((await call('issue', args)).result, JSON.stringify(args)).toMatchObject({ key: made.key, title: 'Keys' });
+  expect((await call('issue_update', { key: made.key, priority: 2 })).result).toMatchObject({ key: made.key, priority: 2 });
+  expect((await call('issue_comment', { key: made.key, text: 'Named by key' })).status).toBe(200);
+  expect((await call('issue', { key: made.key })).result.activity.map((a: { text: string }) => a.text)).toContain('Named by key');
+  for (const [action, args] of [['issue', {}], ['issue_update', { priority: 1 }], ['issue_comment', { text: 'x' }]] as const) {
+    const r = await call(action, args);
+    expect(r, action).toMatchObject(refusal());
+    expect(r.error!.message).toBe('Pass the issue key or id, e.g. {id: "RES-104"}');
+  }
 });

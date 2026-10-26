@@ -1,11 +1,13 @@
 // KOB-22: every place that tells an agent how to work in KRNL OS says to put the issue key in the PR
-// title and to use the branch that claiming an issue returns.
+// title and to use the branch that claiming an issue returns. KOB-70: and that merging closes the issue,
+// unless the title says "Part of".
 import { spawnSync } from 'node:child_process';
 import path from 'node:path';
 import { expect, test } from 'vitest';
 import { AGENT_INSTRUCTIONS } from '../server/mcp';
 
-const words = /returns a branch name, so use it, and put the issue key in the PR title/;
+// KOB-70: merging closes the issue, so they also say how to name one without closing it.
+const words = /returns a branch name, so use it, and put the issue key in the PR title\. Merging that PR closes the issue; if it is only part of the issue, write "Part of VAL-3" in its title instead/;
 
 test('the remote MCP instructions for an agent say so', () => {
   expect(AGENT_INSTRUCTIONS).toMatch(words);
