@@ -26,9 +26,18 @@ export async function verdict(secret: string, response: string): Promise<'passed
     if (!res.ok) return 'unavailable';
     const body = (await res.json()) as { 'success'?: unknown; 'error-codes'?: unknown };
     if (body.success === true) return 'passed';
-    return Array.isArray(body['error-codes']) && body['error-codes'].includes('internal-error')
-      ? 'unavailable'
-      : 'failed';
+    // Cloudflare's own codes (invalid-input-response, timeout-or-duplicate and so on), never the token or the secret.
+    const codes = Array.isArray(body['error-codes'])
+      ? body['error-codes'].filter((c): c is string => typeof c === 'string').map((c) => c.slice(0, 40)).slice(0, 5)
+      : [];
+    // A secret Cloudflare does not accept is ours to fix, not the visitor's, so they are not told to try again (KOB-40).
+    if (codes.some((c) => c.endsWith('-secret'))) {
+      console.error('[turnstile] Cloudflare does not accept TURNSTILE_SECRET_KEY', { codes });
+      return 'unavailable';
+    }
+    if (codes.includes('internal-error')) return 'unavailable';
+    console.warn('[turnstile] the check did not pass', { codes });
+    return 'failed';
   } catch {
     return 'unavailable';
   }

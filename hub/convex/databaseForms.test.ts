@@ -728,11 +728,14 @@ test('a failed or unreachable Turnstile check saves nothing and says so, answers
   let answer: () => Response | Promise<Response> = () =>
     Response.json({ 'success': false, 'error-codes': ['invalid-input-response'] });
   withTurnstile(() => answer());
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
   const body = { 'title': 'Kept', 'email': 'ok@example.com', 'cf-turnstile-response': 'proof' };
   const failed = await post(token, body);
   expect(failed.status).toBe(403);
   const html = await failed.text();
   expect(html).toContain('The check did not pass');
+  // Cloudflare's reason goes to the log, so a refusal can be explained.
+  expect(warn).toHaveBeenCalledWith('[turnstile] the check did not pass', { codes: ['invalid-input-response'] });
   expect(html).toContain('value="Kept"');
   expect(html).toContain('cf-turnstile');
   for (const down of [
@@ -750,6 +753,20 @@ test('a failed or unreachable Turnstile check saves nothing and says so, answers
   answer = () => Response.json({ success: true });
   expect((await post(token, body)).status).toBe(200);
   expect(await count()).toBe(1);
+});
+
+test('a secret Cloudflare does not accept is logged loudly, and the visitor is not told their check failed', async () => {
+  const { publish, post, count } = await fixture();
+  const token = await publish();
+  withTurnstile(() => Response.json({ 'success': false, 'error-codes': ['invalid-input-secret'] }));
+  const error = vi.spyOn(console, 'error').mockImplementation(() => {});
+  const reply = await post(token, { 'title': 'Kept', 'email': 'ok@example.com', 'cf-turnstile-response': 'proof' });
+  expect(reply.status).toBe(503);
+  const html = await reply.text();
+  expect(html).toContain('We could not run the check');
+  expect(html).not.toContain('The check did not pass');
+  expect(error).toHaveBeenCalledWith('[turnstile] Cloudflare does not accept TURNSTILE_SECRET_KEY', { codes: ['invalid-input-secret'] });
+  expect(await count()).toBe(0);
 });
 
 test('the bot trap does not need the check, and a half-set pair of keys takes no answers', async () => {
