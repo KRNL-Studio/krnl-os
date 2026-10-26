@@ -87,8 +87,11 @@ jobs:
           # asked, which a role that does not own the tables is refused (the read-only role).
           # A dump that is empty, or has no documents in it, is a failure and not a backup.
           [ "$(stat -c %s "$file")" -gt 10000 ] || { echo "The dump is only $(stat -c %s "$file") bytes."; exit 1; }
-          docker run --rm -i "$PG_IMAGE" pg_restore --list < "$file" | grep -q 'TABLE DATA atlas documents' \
-            || { echo "The dump has no documents table in it."; exit 1; }
+          # The listing goes to a file first: grep -q stops reading at its match, and under pipefail the rest
+          # of the listing hitting a closed pipe failed good dumps (KOB-73).
+          docker run --rm -i "$PG_IMAGE" pg_restore --list < "$file" > "$file.list"
+          grep -q 'TABLE DATA atlas documents' "$file.list" || { echo "The dump has no documents table in it."; exit 1; }
+          rm "$file.list"
           # Rows per table just after the dump, for the monthly restore check to compare with.
           docker run --rm -e BACKUP_DATABASE_URL "$PG_IMAGE" \
             sh -c 'psql "$BACKUP_DATABASE_URL" --no-psqlrc --quiet --tuples-only --no-align --command "select tbl, count(*) from atlas.documents group by tbl order by tbl"' > "$file.counts"

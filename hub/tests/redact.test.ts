@@ -62,6 +62,36 @@ test.each(SECRETS)('%s is taken out', (_name, sample, core) => {
   expect(text.endsWith(' after') || text.endsWith(']')).toBe(true);
 });
 
+// KOB-64: a key that ends a sentence or sits in brackets or quotes is still a key.
+test.each(['.', ',', ')', '"', "'", '!', '?', ';', ':', ''])('an AWS secret key followed by %j is taken out', (after) => {
+  const key = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY';
+  const { text } = redact(`the secret is ${key}${after}`);
+  expect(text).toBe(`the secret is [redacted]${after}`);
+  expect(redact(`(${key}${after}) next`).text).not.toContain('K7MDENG');
+});
+
+test('forty base64 characters that carry on past a dot are part of something longer, and stay', () => {
+  for (const text of [
+    'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY.ts',
+    'see wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY.d0c here',
+    'secret = wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY.(secret: Abcd1234)',
+  ])
+    expect(redact(text), text).toEqual({ text, redacted: 0 });
+});
+
+test('a dot ends the sentence before a space, a new line, a closing bracket or quote, or the end', () => {
+  const key = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY';
+  for (const [text, out] of [
+    [`${key}. Next`, '[redacted]. Next'],
+    [`${key}.\nmore`, '[redacted].\nmore'],
+    [`(${key}.)`, '([redacted].)'],
+    [`"${key}."`, '"[redacted]."'],
+  ]) {
+    expect(redact(text), text).toEqual({ text: out, redacted: 1 });
+    expect(redact(out).text, text).toBe(out);
+  }
+});
+
 test('redacting again changes nothing, so the server can run what the importer already ran', () => {
   for (const [name, sample] of SECRETS) {
     const once = redact(`note: ${sample}\nand ${sample}`);
@@ -72,6 +102,20 @@ test('redacting again changes nothing, so the server can run what the importer a
   }
   const mixed = SECRETS.map(([, s]) => s).join('\n');
   expect(redact(redact(mixed).text).text).toBe(redact(mixed).text);
+});
+
+test('a key before a dot and something another rule takes out is read the same way the second time', () => {
+  // The dot is not the end of a sentence there, so the key stays, as it does before any dot on main. Reading the
+  // [redacted] left by the hex or access key rule as an ending took the key out only on a second run.
+  const key = 'wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY';
+  for (const after of ['9f86d081884c7d659a2feaa0c55ad015a3bf4f1b', join('AKIA', 'ABCDEFGHIJKLMNOP'), 'QUJD'.repeat(60)]) {
+    const once = redact(`${key}.${after}`);
+    expect(once.text, after).toMatch(/^wJalr.*\.\[(redacted|blob)\]$/);
+    expect(redact(once.text), after).toEqual({ text: once.text, redacted: 0 });
+    expect(removeSecrets(once.text), after).toEqual({ text: once.text, redacted: 0 });
+    const server = removeSecrets(`${key}.${after}`).text;
+    expect(removeSecrets(server).text, after).toBe(server);
+  }
 });
 
 test('ordinary text, code, paths and commit ids are left alone', () => {

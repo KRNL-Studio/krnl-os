@@ -452,3 +452,65 @@ test('an issue is named by key or id, as id or as key, and naming neither says h
     expect(r.error!.message).toBe('Pass the issue key or id, e.g. {id: "RES-104"}');
   }
 });
+
+// ------------------------------------------------------------ limits (KOB-63)
+
+test('text over its limit is refused, naming the field and the limit, and nothing is saved', async () => {
+  const { owner, vale, call } = await world();
+  const { id } = await owner.mutation(api.issues.create, { projectId: vale, title: 'Limits', description: 'v0' });
+  const long = await call('issue_add', { project: 'Vale', title: 'x'.repeat(301) });
+  expect(long).toMatchObject(refusal());
+  expect(long.error!.message).toBe('title is 301 characters; the limit is 300');
+  const description = await call('issue_add', { project: 'Vale', title: 'Long', description: 'x'.repeat(20_001) });
+  expect(description.error!.message).toBe('description is 20,001 characters; the limit is 20,000');
+  const update = await call('issue_update', { id, description: 'y'.repeat(20_001), description_revision: 0 });
+  expect(update.error!.message).toBe('description is 20,001 characters; the limit is 20,000');
+  const comment = await call('issue_comment', { id, text: 'z'.repeat(20_001) });
+  expect(comment.error!.message).toBe('text is 20,001 characters; the limit is 20,000');
+  const read = (await call('issue', { id })).result;
+  expect(read).toMatchObject({ title: 'Limits', description: 'v0', description_revision: 0 });
+  expect(read.activity.some((a: { text: string }) => a.text?.startsWith('zzz'))).toBe(false);
+  expect((await walk(call, { project: 'Vale' })).flatMap((p) => p.ids)).toEqual([id]);
+  // At the limit is fine.
+  const fits = await call('issue_add', { project: 'Vale', title: 'x'.repeat(300), description: 'x'.repeat(20_000) });
+  expect(fits.status).toBe(200);
+  expect((await call('issue', { id: fits.result[0].key })).result.title).toHaveLength(300);
+});
+
+test('a batch of more than 50 issues files none of them and says the limit', async () => {
+  const { call } = await world();
+  const issues = (n: number) => Array.from({ length: n }, (_, i) => ({ title: `Batch ${i + 1}` }));
+  const over = await call('issue_add', { project: 'Vale', issues: issues(51) });
+  expect(over).toMatchObject(refusal());
+  expect(over.error!.message).toBe('issues has 51 items; the limit is 50. Send them in smaller batches.');
+  expect((await walk(call, { project: 'Vale' })).flatMap((p) => p.ids)).toEqual([]);
+  // A batch is filed whole or not at all: one bad issue in it files none.
+  const bad = await call('issue_add', { project: 'Vale', issues: [...issues(3), { title: 'y'.repeat(301) }] });
+  expect(bad.error!.message).toBe('issues[3]: title is 301 characters; the limit is 300');
+  expect((await walk(call, { project: 'Vale' })).flatMap((p) => p.ids)).toEqual([]);
+  const ok = await call('issue_add', { project: 'Vale', issues: issues(50) });
+  expect(ok.result).toHaveLength(50);
+});
+
+test('a board card over a limit is refused, naming the card, the field and the limit', async () => {
+  const { call } = await world();
+  const card = (spec: Record<string, unknown>) => call('board_create', { name: 'Plan', cards: [{ title: 'First' }, spec] });
+  const cases: [Record<string, unknown>, string][] = [
+    [{ checklist: Array.from({ length: 51 }, (_, i) => `Step ${i}`) }, 'cards[1].checklist has 51 items; the limit is 50'],
+    [{ bullets: Array.from({ length: 51 }, (_, i) => `Point ${i}`) }, 'cards[1].bullets has 51 items; the limit is 50'],
+    [{ checklist: ['Fine', 'x'.repeat(501)] }, 'cards[1].checklist[1] is 501 characters; the limit is 500'],
+    [{ title: 'x'.repeat(301) }, 'cards[1].title is 301 characters; the limit is 300'],
+    [{ text: 'x'.repeat(5001) }, 'cards[1].text is 5,001 characters; the limit is 5,000'],
+    [{ code: 'x'.repeat(20_001) }, 'cards[1].code is 20,001 characters; the limit is 20,000'],
+  ];
+  for (const [spec, message] of cases) {
+    const r = await card(spec);
+    expect(r, message).toMatchObject(refusal());
+    expect(r.error!.message).toBe(message);
+  }
+  expect((await call('boards')).result).toEqual([]);
+  const fits = await card({ checklist: Array.from({ length: 50 }, () => 'x'.repeat(500)) });
+  expect(fits.result).toMatchObject({ name: 'Plan', cards: 2 });
+  const tooMany = await call('board_add', { id: fits.result.id, cards: [{ title: 'More' }], link: Array.from({ length: 201 }, () => ({ from: 'a', to: 'b' })) });
+  expect(tooMany.error!.message).toBe('link has 201 items; the limit is 200');
+});

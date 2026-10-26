@@ -48,3 +48,8 @@ test('a released dev mode overlay is cached for a year, and nothing else under /
     ).toBeUndefined();
   }
 });
+
+test('the function answers HEAD, so a missing file is a 404 to curl -I as well (KOB-39)', () => {
+  const entry = readFileSync(new URL('../api/handler.js', import.meta.url), 'utf8');
+  expect(entry).toMatch(/^export const HEAD = run;$/m);
+});
