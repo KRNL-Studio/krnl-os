@@ -461,12 +461,19 @@ five-minute `/api/jobs` cron at its first run after 03:00 UTC, 08:30 in India):
 
 - Each workspace's owners get one item, **App errors**, about the errors that named their workspace:
   how many errors and how often since the last digest, and the three most frequent by page or
-  function and message. Admins, members and agents get nothing.
+  function and message, each cut short so all three fit the preview. Every owner who is a person
+  and still a member gets it, up to 200 a workspace. Admins, members and agents get nothing.
 - Errors that name no workspace (every server error, and a page outside a workspace) go to the
   owners of the workspace in `ATLAS_ERRORS_WORKSPACE`. On production that is the workspace KRNL OS
-  Build is in. Without it they are only in the table.
+  Build is in. Without it they are only in the table. Their text can come from anyone, signed in or
+  not, so the item names only the function for a server error and says "a page outside a
+  workspace" for the rest, with no message. Read the message in the table.
+- One run tells at most 25 workspaces. The next runs of the cron, five minutes apart, tell the rest
+  of that day's, and an error seen after the day's digest began waits for the next day.
 - An error counts as told once a digest has run, sent or not, so a day without new errors sends
   nothing, and setting `ATLAS_ERRORS_WORKSPACE` later does not bring back old ones.
+- The table keeps 1,000 errors. When a new one pushes one out, it is the oldest one already told if
+  one of the oldest 100 is, so a burst of new errors does not take one owners have not heard of yet.
 - The table `errorDigests` keeps the day each digest ran, for 90 days, so it runs once a day however
   often the cron does.
 

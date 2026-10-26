@@ -365,6 +365,8 @@ export default defineSchema({
     removed: v.optional(v.boolean()),
   })
     .index('by_workspaceId_and_kind', ['workspaceId', 'kind'])
+    // A workspace's owners, for the daily error digest (convex/clientErrors.ts).
+    .index('by_workspaceId_and_role', ['workspaceId', 'role'])
     .index('by_workspaceId_and_name', ['workspaceId', 'name'])
     // The agents that run on one device key (its own agents and the named agents they host).
     .index('by_agentKeyId', ['agent.keyId'])
@@ -607,8 +609,9 @@ export default defineSchema({
   // The days the error digest has run (convex/clientErrors.ts), so it runs once a day however often the job does.
   errorDigests: defineTable({
     day: v.string(), // YYYY-MM-DD in UTC
-    sentAt: v.number(),
-    errors: v.number(), // how many errors it told owners about; 0 on a day without any
+    startedAt: v.number(), // the day's digest covers errors seen before this
+    finishedAt: v.optional(v.number()), // set once every workspace with errors has been told
+    errors: v.number(), // how many errors it has told owners about; 0 on a day without any
   }).index('by_day', ['day']),
 
   // Files on an issue, such as a pin's screenshots. Readable by whoever can see the issue.

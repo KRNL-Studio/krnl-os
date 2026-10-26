@@ -7,18 +7,23 @@ import { internalMutation } from './_generated/server';
 import type { MutationCtx } from './_generated/server';
 import { memberOf } from './lib/access';
 import { cleanMessage, cleanRoute, fingerprintOf } from './lib/clientErrors';
-import { notify } from './lib/notify';
+import { notify, PREVIEW_MAX } from './lib/notify';
 import { takeVisible } from './lib/scan';
 
 /** Only the newest rows by last seen are kept. */
 export const MAX_CLIENT_ERRORS = 1000;
 
+/** When the table is full, how many of its oldest rows are looked at for one a digest has already told. */
+const EVICT_LOOK = 100;
+
 /** The digest goes out once a day, at the first job run after this hour in UTC (08:30 in India). */
 export const DIGEST_HOUR_UTC = 3;
 /** How many errors a digest names in its preview. Its title counts them all. */
 export const DIGEST_NAMED = 3;
-/** The most owners of one workspace a digest goes to. */
-const DIGEST_OWNERS = 50;
+/** How many workspaces one run tells. When more have errors, the next runs that day tell the rest, five minutes apart. */
+export const DIGEST_BATCH = 25;
+/** The most owners of one workspace a digest goes to: more than any workspace has had. */
+const DIGEST_OWNERS = 200;
 /** How long the record of each day's digest is kept. */
 const DIGEST_KEPT_DAYS = 90;
 
@@ -65,33 +70,81 @@ export const record = internalMutation({
       lastSeen: now,
       count,
     });
-    // A new row can only push the table one over, so this is one read of the cap and at most a few deletes.
+    // A new row can only push the table one over, so this is one read of the cap and one delete. The row to go is
+    // the oldest one a digest has already told owners about, so a burst of new errors cannot push out one nobody has
+    // heard of yet. Only when none of the oldest few has been told does the oldest go regardless.
     const newest = await ctx.db
       .query('clientErrors')
       .withIndex('by_lastSeen')
       .order('desc')
       .take(MAX_CLIENT_ERRORS + 1);
-    for (const old of newest.slice(MAX_CLIENT_ERRORS)) await ctx.db.delete('clientErrors', old._id);
+    if (newest.length > MAX_CLIENT_ERRORS) {
+      const { rows: told } = await takeVisible(
+        ctx.db.query('clientErrors').withIndex('by_lastSeen').order('asc'),
+        1,
+        (row) => row.count <= (row.digested ?? 0),
+        EVICT_LOOK,
+      );
+      await ctx.db.delete('clientErrors', (told[0] ?? newest[MAX_CLIENT_ERRORS])._id);
+    }
     return null;
   },
 });
 
-type Digested = Pick<Doc<'clientErrors'>, 'route' | 'message' | 'count' | 'digested'>;
+type Digested = Pick<Doc<'clientErrors'>, 'workspaceId' | 'source' | 'route' | 'message' | 'count' | 'digested'>;
+
+const SEPARATOR = ' · ';
+const often = (n: number) => (n === 1 ? 'once' : `${n.toLocaleString('en-GB')} times`);
+
+/** As much of `text` as fits in `units` UTF-16 units, ending in an ellipsis when cut, never half of an emoji. */
+function clip(text: string, units: number) {
+  if (text.length <= units) return text;
+  let out = '';
+  for (const character of text) {
+    if (out.length + character.length > units - 1) break;
+    out += character;
+  }
+  return `${out}…`;
+}
+
+/**
+ * What a digest says about an error. One that named a workspace was reported by a member of it, and its owners
+ * see the page or function and the message. One that named none may come from anyone, signed in or not, and both
+ * its message and a page's address are theirs to write, so it shows only what the app names itself: the function,
+ * for a server error. The message of an error that named no workspace is in the table, for whoever runs KRNL OS.
+ */
+const lineOf = (row: Digested): { key: string; head: string; message?: string } =>
+  row.workspaceId
+    ? { key: `${row.route}\n${row.message}`, head: row.route, message: row.message }
+    : row.source === 'server'
+      ? { key: `server\n${row.route}`, head: row.route }
+      : { key: 'page', head: 'a page outside a workspace' };
 
 /** One workspace's inbox item: how many errors and how often, and the most frequent ones by name. */
 export function digestItem(rows: Digested[]): { title: string; preview: string } {
-  const errors = rows
-    .map((row) => ({ route: row.route, message: row.message, times: row.count - (row.digested ?? 0) }))
-    .sort((a, b) => b.times - a.times);
-  const times = errors.reduce((n, e) => n + e.times, 0);
-  const often = (n: number) => (n === 1 ? 'once' : `${n.toLocaleString('en-GB')} times`);
+  const lines = new Map<string, { head: string; message?: string; times: number }>();
+  for (const row of rows) {
+    const { key, head, message } = lineOf(row);
+    const line = lines.get(key) ?? { head, message, times: 0 };
+    line.times += row.count - (row.digested ?? 0);
+    lines.set(key, line);
+  }
+  const sorted = [...lines.values()].sort((a, b) => b.times - a.times);
+  const times = sorted.reduce((n, l) => n + l.times, 0);
   const title =
-    errors.length === 1
+    rows.length === 1
       ? `The app hit an error ${often(times)}`
-      : `The app hit ${errors.length.toLocaleString('en-GB')} errors, ${often(times)} in all`;
-  const named = errors.slice(0, DIGEST_NAMED).map((e) => `${e.route} (${often(e.times)}): ${e.message}`);
-  const rest = errors.length - named.length;
-  return { title, preview: [...named, ...(rest ? [`and ${rest.toLocaleString('en-GB')} more`] : [])].join(' · ') };
+      : `The app hit ${rows.length.toLocaleString('en-GB')} errors, ${often(times)} in all`;
+  // The preview keeps PREVIEW_MAX characters, shared between the errors it names, so a long message cannot push
+  // out the others.
+  const named = sorted.slice(0, DIGEST_NAMED);
+  const rest = sorted.length - named.length ? `and ${(sorted.length - named.length).toLocaleString('en-GB')} more` : '';
+  const room = PREVIEW_MAX - (rest ? rest.length + SEPARATOR.length : 0) - SEPARATOR.length * (named.length - 1);
+  const each = Math.floor(room / named.length);
+  const parts = named.map((l) =>
+    clip(`${l.head} (${often(l.times)})${l.message === undefined ? '' : `: ${l.message}`}`, each),
+  );
+  return { title, preview: [...parts, ...(rest ? [rest] : [])].join(SEPARATOR) };
 }
 
 /** Where errors that name no workspace go: every server error, and a page outside a workspace. */
@@ -104,62 +157,77 @@ function unownedTo(ctx: MutationCtx): Id<'workspaces'> | null {
  * Tell each workspace's owners about the errors the app hit since the last digest, in one inbox item:
  * each error (one fingerprint) once, with how often it happened since. Errors that name no workspace
  * go to the owners of ATLAS_ERRORS_WORKSPACE, when it is set, and are only in the table when it is not.
- * A day without new errors sends nothing. The job calls this every five minutes (/api/jobs); it does
- * its work at the first call after DIGEST_HOUR_UTC each day, and returns null on every other.
+ * A day without new errors sends nothing.
+ *
+ * The job calls this every five minutes (/api/jobs). The first call after DIGEST_HOUR_UTC each day starts
+ * the day's digest and tells up to DIGEST_BATCH workspaces; the calls after it tell the rest, and once
+ * every workspace is told it returns null until the next day. The day's digest covers errors seen before
+ * it began: one seen again since waits for tomorrow, whole, so no workspace is told twice in a day.
  */
 export const digest = internalMutation({
   args: {},
-  returns: v.union(v.null(), v.object({ errors: v.number(), recipients: v.number() })),
+  returns: v.union(v.null(), v.object({ errors: v.number(), recipients: v.number(), finished: v.boolean() })),
   handler: async (ctx) => {
     const now = Date.now();
     if (new Date(now).getUTCHours() < DIGEST_HOUR_UTC) return null;
     const day = new Date(now).toISOString().slice(0, 10);
-    if (
-      await ctx.db
-        .query('errorDigests')
-        .withIndex('by_day', (q) => q.eq('day', day))
-        .first()
-    )
-      return null;
+    const run = await ctx.db
+      .query('errorDigests')
+      .withIndex('by_day', (q) => q.eq('day', day))
+      .first();
+    if (run?.finishedAt !== undefined) return null;
+    const startedAt = run?.startedAt ?? now;
 
-    // The table never holds more than MAX_CLIENT_ERRORS rows, so this reads it whole, once a day.
+    // The table never holds more than MAX_CLIENT_ERRORS rows, so this reads at most all of it.
     const { rows: fresh } = await takeVisible(
-      ctx.db.query('clientErrors').withIndex('by_lastSeen').order('desc'),
+      ctx.db
+        .query('clientErrors')
+        .withIndex('by_lastSeen', (q) => q.lte('lastSeen', startedAt))
+        .order('desc'),
       MAX_CLIENT_ERRORS,
       (row) => row.count > (row.digested ?? 0),
     );
     const unowned = unownedTo(ctx);
     const byWorkspace = new Map<Id<'workspaces'>, Doc<'clientErrors'>[]>();
+    // With no one to tell, an error still counts as told, so setting ATLAS_ERRORS_WORKSPACE later does not
+    // bring back months of old ones as if they were new.
+    const told: Doc<'clientErrors'>[] = [];
     for (const row of fresh) {
       const to = row.workspaceId ?? unowned;
       if (to) byWorkspace.set(to, [...(byWorkspace.get(to) ?? []), row]);
+      else told.push(row);
     }
 
     let recipients = 0;
-    for (const [workspaceId, rows] of byWorkspace) {
+    for (const [workspaceId, rows] of [...byWorkspace].slice(0, DIGEST_BATCH)) {
+      told.push(...rows);
       if (!(await ctx.db.get('workspaces', workspaceId))) continue;
       const { rows: owners } = await takeVisible(
         ctx.db
           .query('members')
-          .withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', workspaceId).eq('kind', 'human')),
+          .withIndex('by_workspaceId_and_role', (q) => q.eq('workspaceId', workspaceId).eq('role', 'owner')),
         DIGEST_OWNERS,
-        (m) => m.role === 'owner' && !m.removed,
+        (m) => m.kind === 'human' && !m.removed,
       );
       const item = digestItem(rows);
       for (const owner of owners) await notify(ctx, owner._id, { workspaceId, kind: 'errors', ...item });
       recipients += owners.length;
     }
+    for (const row of told) await ctx.db.patch('clientErrors', row._id, { digested: row.count });
 
-    // Every error counts as told, sent or not, so setting ATLAS_ERRORS_WORKSPACE later does not bring
-    // back months of old ones as if they were new.
-    for (const row of fresh) await ctx.db.patch('clientErrors', row._id, { digested: row.count });
-    await ctx.db.insert('errorDigests', { day, sentAt: now, errors: fresh.length });
-    const kept = new Date(now - DIGEST_KEPT_DAYS * 24 * 60 * 60_000).toISOString().slice(0, 10);
-    const old = await ctx.db
-      .query('errorDigests')
-      .withIndex('by_day', (q) => q.lt('day', kept))
-      .take(10);
-    for (const row of old) await ctx.db.delete('errorDigests', row._id);
-    return { errors: fresh.length, recipients };
+    const finished = byWorkspace.size <= DIGEST_BATCH;
+    const errors = (run?.errors ?? 0) + told.length;
+    const done = finished ? { finishedAt: now } : {};
+    if (run) await ctx.db.patch('errorDigests', run._id, { errors, ...done });
+    else {
+      await ctx.db.insert('errorDigests', { day, startedAt, errors, ...done });
+      const kept = new Date(now - DIGEST_KEPT_DAYS * 24 * 60 * 60_000).toISOString().slice(0, 10);
+      const old = await ctx.db
+        .query('errorDigests')
+        .withIndex('by_day', (q) => q.lt('day', kept))
+        .take(10);
+      for (const row of old) await ctx.db.delete('errorDigests', row._id);
+    }
+    return { errors: told.length, recipients, finished };
   },
 });
