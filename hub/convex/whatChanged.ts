@@ -300,21 +300,34 @@ async function workspaceOf(s: Session, productId: string) {
   return listed.find((w) => w.products.some((x) => x.id === productId))?.id ?? null;
 }
 
+/** What asking what changed? to revoke a link's token came to:
+ *  - `revoked`: the token is no longer live there (revoked now, or not live already);
+ *  - `kept`: nothing was revoked: there was no session, the link is to another what changed?, or it refused;
+ *  - `unknown`: the revoke was sent but its answer was lost or could not be read, so it may have been done. */
+type Revoke = 'revoked' | 'kept' | 'unknown';
+
 /** Revokes the token a link holds in what changed?, as the person in `s`. It never throws: a link the person asked
- *  to remove must go whatever happens here. True when the token is no longer live there (revoked now, or not live
- *  already), false when that could not be done: no session, the link is to another what changed?, the person does
- *  not own the workspace, or the service did not answer. */
-async function revokeLinkToken(s: Session | null, link: Link, projectId: Id<'projects'>) {
-  if (!s || link.origin !== s.p.origin) return false;
+ *  to remove must go whatever happens here. */
+async function revokeLinkToken(s: Session | null, link: Link, projectId: Id<'projects'>): Promise<Revoke> {
+  if (!s || link.origin !== s.p.origin) return 'kept';
+  let request: { workspaceId: string; token: string };
   try {
-    const token = unseal(link.credential, projectId);
     const workspaceId = link.workspaceId ?? (await workspaceOf(s, link.productId));
-    if (!workspaceId) return false;
-    parseRevoked(await provisionCall(s.p, s.who, 'token.revoke', { workspaceId, token }));
-    return true;
+    if (!workspaceId) return 'kept';
+    request = { workspaceId, token: unseal(link.credential, projectId) };
   } catch (e) {
     if (!(e instanceof ProvisionError) && !(e instanceof ConvexError)) console.error('[provision]', e);
-    return false;
+    return 'kept';
+  }
+  try {
+    parseRevoked(await provisionCall(s.p, s.who, 'token.revoke', request));
+    return 'revoked';
+  } catch (e) {
+    // A refusal it answered clearly applied nothing. A lost, cut off or unreadable answer, or a server error, may
+    // have come after the token was revoked.
+    if (e instanceof ProvisionError && e.kind === 'refused' && e.status < 500) return 'kept';
+    if (!(e instanceof ProvisionError)) console.error('[provision]', e);
+    return 'unknown';
   }
 }
 
@@ -466,7 +479,7 @@ export const enable = action({
       // replaced goes here. The project's other products keep their links and tokens.
       const before = links.find((l) => l.productId === made.productId);
       const settled = !before || (before.tokenId !== undefined && before.origin === s.p.origin && before.workspaceId === workspaceId);
-      const replaced = settled || (await revokeLinkToken(s, before, projectId));
+      const replaced = settled || (await revokeLinkToken(s, before, projectId)) === 'revoked';
       return {
         productId: made.productId,
         slug: made.slug,
@@ -492,8 +505,11 @@ export const unlink = action({
       // still goes, because leaving a link the person asked to remove is worse, and they are told what to do.
       const s = await tryOpen(ctx, args.projectId);
       await ctx.runQuery(internal.whatChanged.proceed, { projectId: args.projectId, lease });
-      const revoked = await revokeLinkToken(s, link, args.projectId);
-      await ctx.runMutation(internal.whatChanged.save, { projectId: args.projectId, lease, changedThere: revoked, drop: link.productId });
+      const outcome = await revokeLinkToken(s, link, args.projectId);
+      // Once the token may be revoked, the link goes whatever the person's rights are now, so it never holds a dead
+      // token. Only when nothing was revoked are their rights checked again in the write.
+      await ctx.runMutation(internal.whatChanged.save, { projectId: args.projectId, lease, changedThere: outcome !== 'kept', drop: link.productId });
+      const revoked = outcome === 'revoked';
       return { revoked, notice: revoked ? null : PROVISION_MESSAGES.notRevoked };
     });
   },

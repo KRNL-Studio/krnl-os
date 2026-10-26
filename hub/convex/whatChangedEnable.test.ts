@@ -763,7 +763,9 @@ test('a product linked by hand is added beside the others, and linking it again 
 });
 
 /** Holds what changed?'s answer to the first `command`, after it has acted on it, until `go` is called. */
-function holdAnswer(w: World, command: string) {
+/** Holds what changed?'s answer to `command` after it has done it, until `go` is called. `instead` answers in its
+ *  place, or throws to lose the answer as a dropped connection would. */
+function holdAnswer(w: World, command: string, instead?: () => Response) {
   let reachedIt!: () => void;
   let go!: () => void;
   const reached = new Promise<void>((resolve) => (reachedIt = resolve));
@@ -776,6 +778,7 @@ function holdAnswer(w: World, command: string) {
       held = true;
       reachedIt();
       await released;
+      if (instead) return instead();
     }
     return response;
   };
@@ -939,6 +942,50 @@ test('a save that changed nothing in what changed? checks the person’s rights 
   // A save after what changed? made or revoked a token keeps that, whoever the person is now.
   await save(true);
   expect((await w.links()).map((l) => l.productId)).toEqual(['prod_typed']);
+});
+
+const LOST: [string, () => Response][] = [
+  ['the connection drops', () => { throw new TypeError('fetch failed'); }],
+  ['the answer is cut off', () => new Response('{"ok":true,"data":{"rev', { status: 200 })],
+  ['the answer is not one KRNL OS reads', () => Response.json({ ok: true, data: { revoked: 'yes' } })],
+  ['what changed? fails part way', () => Response.json({ ok: false, error: { code: 'internal', message: CANARY } }, { status: 500 })],
+];
+test.each(LOST)('%s after the token is revoked, while the admin is made a member: the link still goes, so it never holds a dead token', async (_name, instead) => {
+  const w = await world();
+  const mine = enableArgs(w, { workspaceId: w.standin.personalId(PEOPLE.bea.email) });
+  const a = await w.bea.action(api.whatChanged.enable, { ...mine, slug: 'usage-meter', name: 'Usage Meter' });
+  const hold = holdAnswer(w, 'token.revoke', instead);
+  const going = w.bea.action(api.whatChanged.unlink, { projectId: w.projectId, productId: a.productId });
+  await hold.reached;
+  await demote(w, PEOPLE.bea.sub);
+  hold.go();
+  const result = await going;
+  expect(result.revoked).toBe(false);
+  expect(result.notice).toContain('could not be revoked');
+  expect(result.notice).not.toContain(CANARY);
+  expect(w.standin.liveTokens()).toEqual([]);
+  expect(await w.links()).toEqual([]);
+  expect(await lease(w)).toBeUndefined();
+});
+
+test('a revoke what changed? clearly refused leaves a working link alone once the person is no longer an admin', async () => {
+  const w = await world();
+  const mine = enableArgs(w, { workspaceId: w.standin.personalId(PEOPLE.bea.email) });
+  const a = await w.bea.action(api.whatChanged.enable, { ...mine, slug: 'usage-meter', name: 'Usage Meter' });
+  const token = await tokenOf(w, a.productId);
+  w.standin.override = (call) => {
+    if (call.command !== 'token.revoke') return undefined;
+    return Response.json({ ok: false, error: { code: 'forbidden', message: 'not an owner' } }, { status: 403 });
+  };
+  const hold = holdAnswer(w, 'token.revoke');
+  const going = w.bea.action(api.whatChanged.unlink, { projectId: w.projectId, productId: a.productId });
+  await hold.reached;
+  await demote(w, PEOPLE.bea.sub);
+  hold.go();
+  expect((await refusal(going)).code).toBe('forbidden');
+  expect(await tokenOf(w, a.productId)).toBe(token);
+  expect(w.standin.liveTokens().map((t) => t.token)).toEqual([token]);
+  expect(await lease(w)).toBeUndefined();
 });
 
 test('a change whose turn was taken while WorkOS answered stops before what changed? is asked, and the newer change keeps its token', async () => {
