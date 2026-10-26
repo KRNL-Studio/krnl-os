@@ -3,6 +3,9 @@ import type { Doc, Id } from '../_generated/dataModel';
 
 type Kind = Doc<'notifications'>['kind'];
 
+/** The longest preview an item keeps. */
+export const PREVIEW_MAX = 280;
+
 /** Drop something in a member's inbox. Never notifies you about yourself, or an archived agent, and
  *  agents only when a runner will act on it. */
 export async function notify(
@@ -28,6 +31,6 @@ export async function notify(
   await ctx.db.insert('notifications', {
     recipientId: to,
     ...n,
-    preview: n.preview ? n.preview.slice(0, 280) : undefined,
+    preview: n.preview ? n.preview.slice(0, PREVIEW_MAX) : undefined,
   });
 }

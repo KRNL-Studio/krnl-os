@@ -88,7 +88,9 @@ export function EnableDialog({
     setBusy(true);
     setError(null);
     try {
-      const made = await enable({ projectId, workspaceId, ...args });
+      // A new product publishes in the person's own zone, as one made in what changed? does (KOB-53).
+      const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      const made = await enable({ projectId, workspaceId, timezone, ...args });
       toast.success(`Releases are on. The changelog is at ${host}/${made.slug}.`);
       done(made.notice);
     } catch (e) {

@@ -62,6 +62,7 @@ Production is any deploy where `VERCEL_ENV`, which Vercel sets, is neither `prev
 | `TURNSTILE_SITE_KEY`, `TURNSTILE_SECRET_KEY` | A Turnstile check on every public form. Set both or neither: with one, forms take no answers |
 | `ATLAS_WORKSPACE_CAP` | Workspaces one account may create (3) |
 | `ATLAS_STORAGE_CEILING_BYTES` | Bytes all workspaces together may store (50 GiB) |
+| `ATLAS_ERRORS_WORKSPACE` | The id of the workspace whose owners get the daily digest of errors that name no workspace, such as every server error. Without it they are only in the `clientErrors` table |
 | `ATLAS_RPC_LIMIT` | Calls to `/api/rpc` a minute (1,200), per signed-in account or, signed out, per network address. Each call in a batch counts. It does not cover agents or MCP |
 
 ### Only where you deploy from

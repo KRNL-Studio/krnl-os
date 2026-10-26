@@ -113,8 +113,26 @@ export function createStandin({ origin, krnlOrigin, secrets, enabled = true }) {
     return { workspaces: mine.map((w) => ({ id: w.id, name: w.name, products: liveIn(w.id).map((p) => ({ id: p.id, name: p.name, slug: p.slug, ...(p.krnlProject ? { krnlProject: p.krnlProject } : {}) })) })) };
   }
 
+  // As what changed?'s parseZone (lib/dates.ts): a place such as Asia/Kolkata, or UTC, spelt as the platform lists
+  // it, with the renames ICU still reports by their old names. An offset or an abbreviation names none.
+  const RENAMED = { 'asia/calcutta': 'Asia/Kolkata', 'asia/katmandu': 'Asia/Kathmandu', 'asia/rangoon': 'Asia/Yangon', 'asia/saigon': 'Asia/Ho_Chi_Minh', 'america/buenos_aires': 'America/Argentina/Buenos_Aires' };
+  const listed = new Map([...Intl.supportedValuesOf('timeZone'), 'UTC'].map((name) => [name.toLowerCase(), name]));
+  const parseZone = (value) => {
+    if (typeof value !== 'string') return null;
+    const name = value.trim();
+    if (!/^[A-Za-z][A-Za-z0-9_+-]*(?:\/[A-Za-z0-9_+-]+){1,2}$/.test(name) && name.toLowerCase() !== 'utc') return null;
+    const zone = RENAMED[name.toLowerCase()] ?? listed.get(name.toLowerCase());
+    if (zone) return zone;
+    try {
+      new Intl.DateTimeFormat('en-GB', { timeZone: name });
+      return name;
+    } catch {
+      return null;
+    }
+  };
+
   function enable(who, input) {
-    const a = only(input, ['workspaceId', 'krnlProject', 'productId', 'name', 'slug']);
+    const a = only(input, ['workspaceId', 'krnlProject', 'productId', 'name', 'slug', 'timezone']);
     const project = only(a.krnlProject, ['id', 'name', 'url']);
     const krnlProject = { id: text200(project.id, 'krnlProject.id'), name: text200(project.name, 'krnlProject.name'), url: project.url };
     let urlOrigin = null;
@@ -124,6 +142,8 @@ export function createStandin({ origin, krnlOrigin, secrets, enabled = true }) {
     const productId = a.productId === undefined ? undefined : text200(a.productId, 'productId');
     const name = a.name === undefined ? undefined : text200(a.name, 'name');
     if (a.slug !== undefined && (typeof a.slug !== 'string' || a.slug.length > 100)) refuse('invalid_arguments', 'slug: invalid', 400);
+    // A zone is text of at most 100 characters; a new product is made in it if it names one, and in UTC if not (KOB-53).
+    if (a.timezone !== undefined && (typeof a.timezone !== 'string' || a.timezone.length > 100)) refuse('invalid_arguments', 'timezone: invalid', 400);
     ensurePersonal(who);
     owned(who, workspaceId);
     const live = liveIn(workspaceId);
@@ -147,7 +167,7 @@ export function createStandin({ origin, krnlOrigin, secrets, enabled = true }) {
         const who2 = holder.workspaceId === workspaceId ? 'is already used by another product in this workspace' : 'is taken by another workspace';
         refuse('conflict', `The address "${wanted}" ${who2}.${free ? ` Try "${free}".` : ''}`, 400);
       }
-      product = { id: `prod_${randomBytes(6).toString('hex')}`, workspaceId, name: name ?? krnlProject.name, slug: wanted, createdAt: Date.now() + products.length };
+      product = { id: `prod_${randomBytes(6).toString('hex')}`, workspaceId, name: name ?? krnlProject.name, slug: wanted, timezone: (a.timezone === undefined ? null : parseZone(a.timezone)) ?? 'UTC', createdAt: Date.now() + products.length };
       products.push(product);
     }
     product.krnlProject = krnlProject;
@@ -189,7 +209,7 @@ export function createStandin({ origin, krnlOrigin, secrets, enabled = true }) {
     if (row.revokedAt) refuse('unauthorized', 'Token revoked', 401);
     if (body?.productId !== row.productId) refuse('forbidden', 'Product mismatch', 403);
     const product = products.find((p) => p.id === row.productId);
-    return { products: [{ id: product.id, name: product.name, slug: product.slug, timezone: 'UTC', autoPublishOnDeploy: false }], entries: [], releases: [], destinations: [], deliveries: [], audiences: [] };
+    return { products: [{ id: product.id, name: product.name, slug: product.slug, timezone: product.timezone ?? 'UTC', autoPublishOnDeploy: false }], entries: [], releases: [], destinations: [], deliveries: [], audiences: [] };
   }
 
   async function handle(request) {
