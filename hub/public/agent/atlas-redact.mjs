@@ -161,14 +161,10 @@ function pemBlocks(text) {
   return { text: out + text.slice(from), n };
 }
 
-/**
- * Takes secrets out of one piece of text and nothing else. Never throws, and can be run again on its own output.
- * @param {string} text
- * @returns {{ text: string, redacted: number }}
- */
-export function removeSecrets(text) {
+/** One pass of every rule, in order. */
+function pass(text) {
   let n = 0;
-  let t = String(text);
+  let t = text;
   const pem = pemBlocks(t);
   t = pem.text;
   n += pem.n;
@@ -182,7 +178,33 @@ export function removeSecrets(text) {
       return rule.to(m);
     });
   }
+  return { text: t, n };
+}
+
+/** Most passes over one text. A rule can stop at the edge of something another rule then replaces (a key, a
+ *  dot, then forty hex digits), and the next pass finds it, so passes repeat until nothing changes. That is
+ *  what lets redacting again change nothing. The cap keeps hostile text in time with its length. */
+const PASSES = 8;
+
+function settle(text, step) {
+  let t = String(text);
+  let n = 0;
+  for (let i = 0; i < PASSES; i++) {
+    const out = step(t);
+    if (out.text === t) break;
+    t = out.text;
+    n += out.n;
+  }
   return { text: t, redacted: n };
+}
+
+/**
+ * Takes secrets out of one piece of text and nothing else. Never throws, and can be run again on its own output.
+ * @param {string} text
+ * @returns {{ text: string, redacted: number }}
+ */
+export function removeSecrets(text) {
+  return settle(text, pass);
 }
 
 /**
@@ -192,8 +214,10 @@ export function removeSecrets(text) {
  * @returns {{ text: string, redacted: number }}
  */
 export function redact(text) {
-  const out = removeSecrets(text);
-  return { text: out.text.replace(BLOB, '[blob]').trim(), redacted: out.redacted };
+  return settle(text, (t) => {
+    const out = pass(t);
+    return { text: out.text.replace(BLOB, '[blob]').trim(), n: out.n };
+  });
 }
 
 /**

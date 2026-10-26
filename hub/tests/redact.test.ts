@@ -87,6 +87,27 @@ test('redacting again changes nothing, so the server can run what the importer a
   expect(redact(redact(mixed).text).text).toBe(redact(mixed).text);
 });
 
+test('redacting again changes nothing when one secret runs into another', () => {
+  // One rule stopped at the edge of something a later rule replaced, and the next run found it.
+  const cases: [string, string][] = [
+    ['wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY.9f86d081884c7d659a2feaa0c55ad015a3bf4f1b', '[redacted].[redacted]'],
+    [join('xoxb', '-1234567890-abcdefghijklmnop-atlas', '_') + rep('Zm9vYmFy', 5), '[redacted][redacted]'],
+  ];
+  for (const [text, out] of cases) {
+    expect(redact(text), text).toEqual({ text: out, redacted: 2 });
+    expect(redact(out), text).toEqual({ text: out, redacted: 0 });
+    expect(removeSecrets(text), text).toEqual({ text: out, redacted: 2 });
+  }
+  for (const [a, x] of SECRETS)
+    for (const [b, y] of SECRETS)
+      for (const j of ['', '.', '-', '/', ' ']) {
+        const once = redact(x + j + y).text;
+        expect(redact(once).text, `${a} ${JSON.stringify(j)} ${b}`).toBe(once);
+        const server = removeSecrets(x + j + y).text;
+        expect(removeSecrets(server).text, `${a} ${JSON.stringify(j)} ${b}`).toBe(server);
+      }
+}, 30_000);
+
 test('ordinary text, code, paths and commit ids are left alone', () => {
   const fine = [
     'Commit 3e012c8a1b2c3d4e5f60718293a4b5c6d7e8f901 touched /home/dev/shop/src/checkout/CouponStep.tsx and the max_tokens limit.',
