@@ -99,9 +99,12 @@ export const authority = internalQuery({
   args: { projectId: v.id('projects') },
   handler: async (ctx, { projectId }) => await rights(ctx, projectId),
 });
-/** How long one change to a project's links may hold it. Longer than the calls a change makes (four at most, each
- *  given up after 25 seconds), so it runs out only for a change whose function was stopped. */
+/** How long one change to a project's links may hold it. Longer than the calls a change makes (WorkOS, given up
+ *  after 15 seconds, and at most three to what changed?, each given up after 25), so it runs out only for a change
+ *  whose function was stopped. */
 const LEASE_MS = 3 * MINUTE;
+/** What a change must have left of its lease to ask what changed? to change something: two calls and the save. */
+const CALLS_MS = MINUTE;
 const BUSY = 'Another change to this project’s products is still going. Try again in a minute.';
 
 /** Starts a change to the project's links: enabling, linking or unlinking a product. One goes at a time per project,
@@ -122,6 +125,21 @@ export const claim = internalMutation({
     return links;
   },
 });
+/** Checked by a change after its slow first steps and just before it changes something: in what changed? (making or
+ *  revoking a token) or, for a self-hosted link, in the project. The person must still manage the project, and the
+ *  lease must still be theirs with time for what comes next. So someone made a member meanwhile changes nothing, and
+ *  a change that outlived its lease stops before it can undo the one that took over. */
+export const proceed = internalQuery({
+  args: { projectId: v.id('projects'), lease: v.string() },
+  returns: v.null(),
+  handler: async (ctx, { projectId, lease }) => {
+    const r = await rights(ctx, projectId);
+    if (!r.canManage) fail('forbidden', 'Only an owner or admin can link a product');
+    const held = r.project.whatChangedLease;
+    if (held?.id !== lease || held.until < Date.now() + CALLS_MS) fail('conflict', BUSY);
+    return null;
+  },
+});
 export const release = internalMutation({
   args: { projectId: v.id('projects'), lease: v.string() },
   returns: v.null(),
@@ -131,7 +149,8 @@ export const release = internalMutation({
     return null;
   },
 });
-/** Runs one change to the project's links under its lease, and always gives the lease back. */
+/** Runs one change to the project's links under its lease, and gives the lease back. The change's own answer or
+ *  error is what the person hears: a lease that could not be given back runs out instead. */
 async function leased<T>(
   ctx: ActionCtx,
   claim: { projectId: Id<'projects'>; adds: boolean; productId?: string },
@@ -142,20 +161,22 @@ async function leased<T>(
   try {
     return await change(links, lease);
   } finally {
-    await ctx.runMutation(internal.whatChanged.release, { projectId: claim.projectId, lease });
+    await ctx.runMutation(internal.whatChanged.release, { projectId: claim.projectId, lease }).catch((e) => console.error('[whatChanged] lease', e));
   }
 }
 
 /** Puts one link in (in place of the one for the same product, so the switcher keeps its order), takes one out, or
- *  both, for the change holding `lease`. A change whose lease ran out and was taken by another saves nothing. */
+ *  both, for the change holding `lease`. A change whose lease ran out and was taken by another saves nothing. Rights
+ *  are not checked again: `proceed` checked them just before what changed? was asked, and what it did then is kept,
+ *  since the token it replaced or revoked is already gone there. */
 export const save = internalMutation({
   args: { projectId: v.id('projects'), lease: v.string(), put: v.optional(whatChangedLink), drop: v.optional(v.string()) },
   returns: v.null(),
   handler: async (ctx, { projectId, lease, put, drop }) => {
-    const r = await rights(ctx, projectId);
-    if (!r.canManage) fail('forbidden', 'Only an owner or admin can link a product');
-    if (r.project.whatChangedLease?.id !== lease) fail('conflict', BUSY);
-    let links = linksOf(r.project).filter((l) => l.productId !== drop);
+    const project = await ctx.db.get('projects', projectId);
+    if (!project) fail('not_found', 'No such project');
+    if (project.whatChangedLease?.id !== lease) fail('conflict', BUSY);
+    let links = linksOf(project).filter((l) => l.productId !== drop);
     if (put) links = links.some((l) => l.productId === put.productId) ? links.map((l) => (l.productId === put.productId ? put : l)) : [...links, put];
     if (links.length > MAX_PRODUCTS) fail('bad_request', TOO_MANY);
     await ctx.db.patch('projects', projectId, { whatChanged: links.length ? links : undefined });
@@ -212,6 +233,7 @@ export const link = action({
       if (!Array.isArray(products)) fail('service_unreachable', LINK_MESSAGES.notWhatChanged);
       if (products.length > 1) fail('token_scope', LINK_MESSAGES.tokenMoreProducts);
       if (products.length !== 1 || products[0].id !== args.productId) fail('token_scope', LINK_MESSAGES.tokenOtherProduct);
+      await ctx.runQuery(internal.whatChanged.proceed, { projectId: args.projectId, lease });
       await ctx.runMutation(internal.whatChanged.save, {
         projectId: args.projectId,
         lease,
@@ -391,6 +413,7 @@ export const enable = action({
     seal('check', projectId);
     return await leased(ctx, { projectId, adds: true, productId: args.productId }, async (links, lease) => {
       const s = await openSession(ctx, projectId);
+      await ctx.runQuery(internal.whatChanged.proceed, { projectId, lease });
       const url = new URL(`/w/${r.project.workspaceId}/p/${projectId}/releases`, s.p.issuer).href;
       const made = await ask(
         s,
@@ -456,7 +479,9 @@ export const unlink = action({
       const link = linkFor(links, args.productId);
       // The token is revoked first, so nothing is left live that nothing refers to. If that cannot be done the link
       // still goes, because leaving a link the person asked to remove is worse, and they are told what to do.
-      const revoked = await revokeLinkToken(await tryOpen(ctx, args.projectId), link, args.projectId);
+      const s = await tryOpen(ctx, args.projectId);
+      await ctx.runQuery(internal.whatChanged.proceed, { projectId: args.projectId, lease });
+      const revoked = await revokeLinkToken(s, link, args.projectId);
       await ctx.runMutation(internal.whatChanged.save, { projectId: args.projectId, lease, drop: link.productId });
       return { revoked, notice: revoked ? null : PROVISION_MESSAGES.notRevoked };
     });

@@ -3,6 +3,7 @@
 // does (tests/helpers/provision-standin.mjs). WorkOS is a stand-in too.
 import { ConvexError } from 'convex/values';
 import { decodeJwt, decodeProtectedHeader, jwtVerify } from 'jose';
+import postgres from 'postgres';
 import { afterEach, beforeEach, expect, test, vi } from 'vitest';
 import { api } from './_generated/api';
 import type { Id } from './_generated/dataModel';
@@ -422,13 +423,14 @@ test('what changed? timing out saves nothing', async () => {
 test('a failed save after the token was made revokes that token, so none stays live that no one holds', async () => {
   const w = await world();
   const original = w.standin.handle;
-  // The moment what changed? answers, the admin loses the rights to link.
+  // The moment what changed? answers, the change's time is up and another takes the project, so the link cannot be kept.
   w.standin.handle = async (request: Request) => {
     const response = await original(request);
-    if (new URL(request.url).pathname.endsWith('/provision')) await w.t.run((ctx: any) => ctx.db.patch('members', w.memberOf[PEOPLE.bea.sub], { role: 'member' }));
+    if (new URL(request.url).pathname.endsWith('/provision'))
+      await w.t.run((ctx) => ctx.db.patch('projects', w.projectId, { whatChangedLease: { id: 'newer', until: Date.now() + 60_000 } }));
     return response;
   };
-  await expect(w.bea.action(api.whatChanged.enable, enableArgs(w, { workspaceId: w.standin.personalId(PEOPLE.bea.email) }))).rejects.toThrow(/owner or admin/);
+  await expect(w.bea.action(api.whatChanged.enable, enableArgs(w, { workspaceId: w.standin.personalId(PEOPLE.bea.email) }))).rejects.toThrow(/still going/);
   expect(await w.stored()).toBeUndefined();
   expect(w.standin.tokens).toHaveLength(1);
   expect(w.standin.liveTokens()).toEqual([]);
@@ -855,6 +857,116 @@ test('a change left behind frees the project after a while, and one whose turn w
   expect(await tokenOf(w, a.productId)).not.toBe(made.token);
   // It did not give back the newer change's turn either.
   expect((await lease(w))?.id).toBe('newer');
+});
+
+/** Holds requests to WorkOS: pass `before` to world(), then `hold()` holds the next one until `go` is called. */
+function workosGate() {
+  let armed: { reach: () => void; released: Promise<void> } | null = null;
+  return {
+    before: async (request: Request) => {
+      if (!armed || new URL(request.url).origin !== 'https://api.workos.com') return;
+      const { reach, released } = armed;
+      armed = null;
+      reach();
+      await released;
+    },
+    hold() {
+      let go!: () => void;
+      const released = new Promise<void>((resolve) => (go = resolve));
+      const reached = new Promise<void>((reach) => (armed = { reach, released }));
+      return { reached, go };
+    },
+  };
+}
+const demote = (w: World, sub: string) => w.asha.mutation(api.members.setRole, { memberId: w.memberOf[sub], role: 'member' });
+
+test('an admin made a member while WorkOS answers changes nothing in what changed?, and the product keeps its working token', async () => {
+  const gate = workosGate();
+  const w = await world({ fetch: gate.before });
+  const mine = enableArgs(w, { workspaceId: w.standin.personalId(PEOPLE.bea.email) });
+  const a = await w.bea.action(api.whatChanged.enable, { ...mine, slug: 'usage-meter', name: 'Usage Meter' });
+  const token = await tokenOf(w, a.productId);
+  // Enabling again and then unlinking: each time Bea stops being an admin while WorkOS is asked about her.
+  for (const start of [
+    () => w.bea.action(api.whatChanged.enable, { ...mine, slug: undefined, productId: a.productId }),
+    () => w.bea.action(api.whatChanged.unlink, { projectId: w.projectId, productId: a.productId }),
+  ]) {
+    await w.asha.mutation(api.members.setRole, { memberId: w.memberOf[PEOPLE.bea.sub], role: 'admin' });
+    const hold = gate.hold();
+    const going = start();
+    await hold.reached;
+    await demote(w, PEOPLE.bea.sub);
+    hold.go();
+    expect((await refusal(going)).code).toBe('forbidden');
+    expect(commands(w.standin)).toEqual(['product.enable']);
+    expect(await tokenOf(w, a.productId)).toBe(token);
+    expect(w.standin.liveTokens().map((t) => t.token)).toEqual([token]);
+    expect(await lease(w)).toBeUndefined();
+  }
+});
+
+test('once what changed? has been asked, what it did is kept, even if the admin was made a member meanwhile', async () => {
+  const w = await world();
+  const mine = enableArgs(w, { workspaceId: w.standin.personalId(PEOPLE.bea.email) });
+  const a = await w.bea.action(api.whatChanged.enable, { ...mine, slug: 'usage-meter', name: 'Usage Meter' });
+  const hold = holdAnswer(w, 'product.enable');
+  const again = w.bea.action(api.whatChanged.enable, { ...mine, slug: undefined, productId: a.productId });
+  await hold.reached;
+  await demote(w, PEOPLE.bea.sub);
+  hold.go();
+  await again;
+  // The token what changed? made in place of the old one is the one saved, and the one live.
+  expect(w.standin.liveTokens().map((t) => t.token)).toEqual([await tokenOf(w, a.productId)]);
+});
+
+test('a change whose turn was taken while WorkOS answered stops before what changed? is asked, and the newer change keeps its token', async () => {
+  const gate = workosGate();
+  const w = await world({ fetch: gate.before });
+  const a = await w.asha.action(api.whatChanged.enable, enableArgs(w, { slug: 'usage-meter', name: 'Usage Meter' }));
+  const token = await tokenOf(w, a.productId);
+  for (const [why, taken] of [
+    ['its time ran out and another took the project', { id: 'newer', until: Date.now() + 60_000 }],
+    ['too little of its time is left for what comes next', null],
+  ] as const) {
+    await w.t.run((ctx) => ctx.db.patch('projects', w.projectId, { whatChangedLease: undefined }));
+    const hold = gate.hold();
+    const slow = w.asha.action(api.whatChanged.enable, enableArgs(w, { productId: a.productId }));
+    await hold.reached;
+    const held = (await lease(w))!;
+    await w.t.run((ctx) => ctx.db.patch('projects', w.projectId, { whatChangedLease: taken ?? { id: held.id, until: Date.now() + 1_000 } }));
+    hold.go();
+    expect((await refusal(slow)).code, why).toBe('conflict');
+    expect(commands(w.standin), why).toEqual(['product.enable']);
+    expect(w.standin.liveTokens().map((t) => t.token), why).toEqual([token]);
+    expect(await tokenOf(w, a.productId), why).toBe(token);
+    // The newer change still holds the project; a change that only ran short gave it back.
+    expect(await lease(w), why).toEqual(taken ?? undefined);
+  }
+});
+
+test('a lease that cannot be given back does not turn a saved change into a failure, and runs out instead', async () => {
+  const w = await world();
+  const sql = postgres(process.env.ATLAS_TEST_DATABASE_URL!, { max: 1, onnotice: () => {} });
+  try {
+    // Postgres refuses only the write that gives the lease back.
+    await sql.unsafe(`create function ${w.t.schema}.keep_lease() returns trigger language plpgsql as $$ begin
+      if new.tbl = 'projects' and old.doc ? 'whatChangedLease' and not (new.doc ? 'whatChangedLease') then
+        raise exception 'the lease cannot be given back';
+      end if;
+      return new;
+    end $$`);
+    await sql.unsafe(`create trigger keep_lease before update on ${w.t.schema}.documents for each row execute function ${w.t.schema}.keep_lease()`);
+    const a = await w.asha.action(api.whatChanged.enable, enableArgs(w, { slug: 'usage-meter', name: 'Usage Meter' }));
+    expect(console.error).toHaveBeenCalledWith('[whatChanged] lease', expect.anything());
+    expect(w.standin.liveTokens().map((t) => t.token)).toEqual([await tokenOf(w, a.productId)]);
+    await expect(w.asha.action(api.whatChanged.enable, enableArgs(w, { slug: 'clipbubble', name: 'ClipBubble' }))).rejects.toThrow(/still going/);
+    await sql.unsafe(`drop trigger keep_lease on ${w.t.schema}.documents`);
+    await w.t.run((ctx) => ctx.db.patch('projects', w.projectId, { whatChangedLease: { id: 'run out', until: Date.now() - 1 } }));
+    await w.asha.action(api.whatChanged.enable, enableArgs(w, { slug: 'clipbubble', name: 'ClipBubble' }));
+    expect(await w.links()).toHaveLength(2);
+  } finally {
+    await sql.end();
+  }
 });
 
 test(`a project links at most ${MAX_PRODUCTS} products, and the next is refused before what changed? is asked`, async () => {
