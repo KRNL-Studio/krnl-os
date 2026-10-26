@@ -72,6 +72,8 @@ async function checkDevmodeOverlays() {
   if (!preview) {
     const missing = await fetch(`${site}/devmode/v/0.0.0/overlay.js`, { cache: 'no-store' });
     check(missing.status === 404 && !/immutable/.test(missing.headers.get('cache-control') ?? ''), '/devmode/v/0.0.0/overlay.js (never released) is a 404 that is not cached');
+    const head = await fetch(`${site}/devmode/v/0.0.0/overlay.js`, { method: 'HEAD', cache: 'no-store' });
+    check(head.status === 404 && head.headers.get('cache-control') === 'no-store', 'HEAD /devmode/v/0.0.0/overlay.js is the same uncached 404');
   }
 }
 
@@ -146,6 +148,8 @@ async function checkSite() {
     // After a deploy, an old tab asks for files that are gone. The shell with a year's cache would keep it broken.
     const gone = await fetch(`${site}/assets/smoke-missing-${Date.now()}.js`);
     check(gone.status === 404 && /no-store/.test(gone.headers.get('cache-control') ?? ''), 'a missing /assets file is a 404 that is not cached, not the app shell');
+    const goneHead = await fetch(`${site}/assets/smoke-missing-${Date.now()}.js`, { method: 'HEAD' });
+    check(goneHead.status === 404 && goneHead.headers.get('cache-control') === 'no-store', 'HEAD for a missing /assets file is the same uncached 404');
     const config = await get('/api/config');
     check(config.status === 200 && /supabase\.co/.test(config.body), '/api/config names the Realtime server');
     await checkKit();

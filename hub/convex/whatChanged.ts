@@ -238,6 +238,25 @@ export const products = action({
   },
 });
 
+/** A zone as what changed? reads one (lib/dates.ts parseZone): a place such as Asia/Kolkata, or UTC. Offsets and
+ *  abbreviations name no place, and it refuses them. */
+const ZONE = /^[A-Za-z][A-Za-z0-9_+-]*(?:\/[A-Za-z0-9_+-]+){1,2}$/;
+
+/** The zone as the browser named it, when it has that shape and this server's Intl knows it. Intl would rename some
+ *  (Asia/Kolkata to Asia/Calcutta), so only its check is used, and what changed? settles the spelling. One that fails
+ *  is left out rather than refused, as what changed? leaves out one it cannot read, so enabling never fails over a
+ *  browser's zone: the product starts in UTC, as it did before, and its owner can change it there (KOB-53). */
+function knownZone(raw: string | undefined): string | undefined {
+  const zone = raw?.trim();
+  if (!zone || zone.length > 100 || !(ZONE.test(zone) || zone.toLowerCase() === 'utc')) return undefined;
+  try {
+    new Intl.DateTimeFormat('en-GB', { timeZone: zone });
+    return zone;
+  } catch {
+    return undefined;
+  }
+}
+
 /** As much of `value` as fits in `units` UTF-16 units, never half of an emoji. */
 function fit(value: string, units: number) {
   let out = '';
@@ -254,6 +273,8 @@ export const enable = action({
     workspaceId: v.string(),
     productId: v.optional(v.string()),
     slug: v.optional(v.string()),
+    /** The person's zone, from their browser. A product made here starts in it. */
+    timezone: v.optional(v.string()),
   },
   returns: v.object({ productId: v.string(), slug: v.string(), publicUrl: v.string(), notice: v.union(v.string(), v.null()) }),
   handler: async (ctx, args): Promise<Enabled> => {
@@ -267,6 +288,7 @@ export const enable = action({
       fail('bad_request', 'An address is 2 to 71 lowercase letters, numbers and hyphens, and starts with a letter or number');
     const name = fit(r.project.name.replace(/\s+/g, ' ').trim(), 200);
     if (!name) fail('bad_request', 'Name the project first');
+    const timezone = knownZone(args.timezone);
     // A token that cannot be stored must not be made: check the encryption key before anything is sent.
     seal('check', projectId);
     const s = await openSession(ctx, projectId);
@@ -279,6 +301,7 @@ export const enable = action({
         krnlProject: { id: projectId, name, url },
         ...(args.productId ? { productId: args.productId } : {}),
         ...(args.slug ? { slug: args.slug } : {}),
+        ...(timezone ? { timezone } : {}),
       },
       parseEnabled,
     );

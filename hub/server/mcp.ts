@@ -66,6 +66,11 @@ const object = (value: unknown): value is Record<string, unknown> =>
   !!value && typeof value === 'object' && !Array.isArray(value);
 const implementation = (value: unknown): value is Record<string, unknown> =>
   object(value) && typeof value.name === 'string' && typeof value.version === 'string';
+/** Why the caller's input was refused, when the error is a bad_request (`fail` in convex/lib/access.ts). */
+const refusedInput = (error: unknown) => {
+  const data = object(error) ? error.data : undefined;
+  return object(data) && data.code === 'bad_request' && typeof data.message === 'string' && data.message ? data.message : undefined;
+};
 const reply = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
   new Response(body === null ? null : JSON.stringify(body), {
     status,
@@ -389,11 +394,13 @@ export async function handleMcp(req: Request, deps: McpDependencies): Promise<Re
     const value = await deps.call(principal, tool.action, args);
     return ok({ content: [{ type: 'text', text: JSON.stringify(value ?? null) }] });
   } catch (error) {
-    // An agent acts with its own key and needs the reason (check in first, a stale revision…).
+    // An agent acts with its own key and needs the reason (check in first, a stale revision…). Anyone
+    // else is told only why their own input was refused, which says nothing about what they cannot see
+    // (KOB-63).
     const text =
       agent && error instanceof Error && error.message
         ? error.message
-        : 'KRNL OS denied or could not complete this request.';
+        : refusedInput(error) ?? 'KRNL OS denied or could not complete this request.';
     return ok({ isError: true, content: [{ type: 'text', text }] });
   }
 }

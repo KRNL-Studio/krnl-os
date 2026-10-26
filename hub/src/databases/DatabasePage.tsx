@@ -538,7 +538,12 @@ export function DatabaseView({
   const undo = useMutation(api.databases.undo);
   const databaseId = data.database._id;
   const membersData = useQuery(api.members.list, { workspaceId: data.database.workspaceId });
-  const members = (membersData ?? []).map((m) => ({ id: m.member._id, name: m.member.name }));
+  const archivedNames = useQuery(api.agents.archivedNames, { workspaceId: data.database.workspaceId });
+  // Archived agents still name the cells they are in, but no picker offers them (Cell.tsx, BulkActions.tsx).
+  const members = [
+    ...(membersData ?? []).map((m) => ({ id: m.member._id, name: m.member.name })),
+    ...(archivedNames ?? []).map((a) => ({ ...a, archived: true })),
+  ];
   const update = useMutation(api.databases.rowsUpdate).withOptimisticUpdate((store, args) => {
     for (const query of store.getAllQueries(api.databases.view)) {
       if (query.args.databaseId !== args.databaseId || !query.value) continue;

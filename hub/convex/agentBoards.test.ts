@@ -282,10 +282,10 @@ test('cards are checked field by field: nothing is cut short, dropped or turned 
   const make = (cards: unknown[]) => agent('board_create', { name: 'Checks', cards });
   await expect(make([{ title: 'One' }, null])).rejects.toThrow(/cards\[1\]: must be an object, not null/);
   await expect(make([{ title: 'x'.repeat(301) }])).rejects.toThrow(
-    /cards\[0\]\.title: at most 300 characters \(it has 301\)/,
+    /cards\[0\]\.title is 301 characters; the limit is 300/,
   );
   await expect(make([{ bullets: Array.from({ length: 51 }, () => 'b') }])).rejects.toThrow(
-    /cards\[0\]\.bullets: at most 50/,
+    /cards\[0\]\.bullets has 51 items; the limit is 50/,
   );
   await expect(make([{ checklist: [{ label: 'x' }] }])).rejects.toThrow(
     /cards\[0\]\.checklist\[0\]\.label: not a field here/,
@@ -299,7 +299,7 @@ test('cards are checked field by field: nothing is cut short, dropped or turned 
   await expect(make([{ parts: [{ kind: 'toggle', text: 't', parts: [{ kind: 'text' }] }] }])).rejects.toThrow(
     /cards\[0\]\.parts\[0\]\.parts\[0\]\.text: is required/,
   );
-  await expect(make(Array.from({ length: 201 }, () => ({ title: 'x' })))).rejects.toThrow(/at most 200 cards/);
+  await expect(make(Array.from({ length: 201 }, () => ({ title: 'x' })))).rejects.toThrow(/cards has 201 items; the limit is 200\. Add the rest with board_add/);
   // Checklist items given as objects keep their text and ticks.
   const ok = await make([{ checklist: ['a', { text: 'b', done: true }] }]);
   expect(ok.cards).toHaveLength(1);

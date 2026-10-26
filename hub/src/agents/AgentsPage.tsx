@@ -2,7 +2,7 @@ import { lazy, Suspense, useEffect, useMemo, useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
 import { Link, useSearchParams } from 'react-router';
 import { formatDistanceToNowStrict } from 'date-fns';
-import { Info, Laptop, MoreHorizontal, Play, Plus, RefreshCw, Square, Terminal } from 'lucide-react';
+import { Archive, ArchiveRestore, ChevronRight, Info, Laptop, MoreHorizontal, Play, Plus, RefreshCw, Square, Terminal } from 'lucide-react';
 import { toast } from 'sonner';
 import type { FunctionReturnType } from 'convex/server';
 import { api } from '../../convex/_generated/api';
@@ -15,6 +15,7 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { Badge, type BadgeTone } from '@/components/ui/badge';
+import { Collapsible, CollapsibleContent, CollapsibleTrigger } from '@/components/ui/collapsible';
 import { Empty, PageHeader } from '@/shell/PageHeader';
 import { Avatar } from '@/shell/Avatar';
 import { atLeast, isAdmin, useWorkspace } from '@/shell/workspace';
@@ -27,11 +28,13 @@ import { NewAgent } from './NewAgent';
 import { DeviceRunLimits } from './DeviceRunLimits';
 import { useQuotaClock, useRunAvailability } from './useRunAvailability';
 import { rowAction } from '@/lib/labels';
+import { foldIdle, IDLE_DAYS } from '../../shared/agents';
 
 const McpConnections = lazy(() => import('./ConnectMcp').then((m) => ({ default: m.McpConnections })));
 
 type Member = FunctionReturnType<typeof api.members.list>[number];
 type Run = FunctionReturnType<typeof api.runs.list>[number];
+type Archived = FunctionReturnType<typeof api.agents.archived>[number];
 
 const ONLINE_MS = 3 * 60_000;
 // How long "Updating…" shows after Update is pressed, if the device never reports the new kit.
@@ -89,6 +92,38 @@ export function AgentsPage() {
   const devices = useMemo(() => devicesOf(agents), [agents]);
   const latestKit = useLatestKit();
   const runBlocked = whyNoRun(agents, availability, now);
+  const { active, idle } = useMemo(() => foldIdle(agents, now), [agents, now]);
+  const [idleOpen, setIdleOpen] = useState(false);
+  const admin = isAdmin(w);
+  const archived = useQuery(api.agents.archived, admin ? { workspaceId: w.workspace._id } : 'skip');
+  const archive = useMutation(api.agents.archiveAgent);
+  const restore = useMutation(api.agents.restoreAgent);
+  const restoreOne = (id: Id<'members'>, name: string) =>
+    void restore({ memberId: id }).then(
+      () => toast.success(`${name} is back on the Agents page`),
+      (e) => toast.error(errorText(e)),
+    );
+  const archiveOne = (m: Member) =>
+    void archive({ memberId: m.member._id }).then(
+      () =>
+        toast.success(`${m.member.name} is archived`, {
+          action: { label: 'Undo', onClick: () => restoreOne(m.member._id, m.member.name) },
+        }),
+      (e) => toast.error(errorText(e)),
+    );
+  const row = (m: Member) => (
+    <AgentRow
+      key={m.member._id}
+      m={m}
+      agents={agents}
+      now={now}
+      guest={w.me.role === 'guest'}
+      canUse={canUse}
+      access={availability?.find((a) => a.agentId === m.member._id)?.access}
+      onSummon={() => setSummon(m.member._id)}
+      onArchive={admin ? () => archiveOne(m) : undefined}
+    />
+  );
 
   return (
     <>
@@ -153,57 +188,28 @@ export function AgentsPage() {
               </p>
             </div>
           ) : (
-            <ul className="animate-rise divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised">
-              {agents.map((m) => {
-                const st = agentState(m, now);
-                const access = availability?.find((a) => a.agentId === m.member._id)?.access;
-                return (
-                  <li key={m.member._id} className="agent-list-row flex items-center gap-3 px-3 py-2.5">
-                    <span className="relative">
-                      <Avatar name={m.member.name} agent size={30} />
-                      <span
-                        className={cn(
-                          'absolute -right-0.5 -bottom-0.5 size-2.5 rounded-full ring-2 ring-background',
-                          st.online ? 'bg-emerald-500' : 'bg-muted-foreground/40',
-                        )}
-                        role="img"
-                        aria-label={st.online ? 'online' : 'offline'}
-                      />
-                    </span>
-                    <span className="min-w-0 flex-1">
-                      <span className="agent-list-title block truncate text-base font-medium">{m.member.name}</span>
-                      <span className="block truncate text-xs text-muted-foreground">
-                        {st.label}
-                        {m.member.agent?.hostId
-                          ? runsAs(agents, m.member.agent.hostId, w.me.role === 'guest')
-                          : m.status?.runner && ' · can be started'}
-                      </span>
-                      {st.summonable && access?.reason && (
-                        <span className="mt-1 block text-xs text-muted-foreground">{access.reason}</span>
-                      )}
-                    </span>
-                    {canUse && st.summonable && (
-                      <Button
-                        className="phone-agent-run"
-                        variant="ghost"
-                        size="icon-sm"
-                        aria-label={`Start a run with ${m.member.name}`}
-                        title={access?.reason ?? 'Start a run'}
-                        disabled={!access?.allowed}
-                        aria-haspopup="dialog"
-                        onClick={() => setSummon(m.member._id)}
-                      >
-                        <Play />
-                        <span data-mobile-only className="hidden">
-                          Run
-                        </span>
-                      </Button>
-                    )}
-                  </li>
-                );
-              })}
-            </ul>
+            <>
+              {active.length > 0 && <ul className={LIST}>{active.map(row)}</ul>}
+              {members && !active.length && (
+                <p className="rounded-xl bg-card p-4 text-base text-muted-foreground shadow-raised">
+                  No agent has been about in the last {IDLE_DAYS} days.
+                </p>
+              )}
+              {idle.length > 0 && (
+                <Collapsible open={idleOpen} onOpenChange={setIdleOpen} className="mt-3">
+                  <CollapsibleTrigger className="flex min-h-8 items-center gap-1.5 rounded-md text-sm font-medium text-muted-foreground hover:text-foreground">
+                    <ChevronRight className={cn('size-3.5 transition-transform', idleOpen && 'rotate-90')} aria-hidden />
+                    Idle ({idle.length})
+                  </CollapsibleTrigger>
+                  <CollapsibleContent>
+                    <p className="mt-1 mb-2 text-xs text-muted-foreground">Not about in the last {IDLE_DAYS} days.</p>
+                    <ul className={LIST}>{idle.map(row)}</ul>
+                  </CollapsibleContent>
+                </Collapsible>
+              )}
+            </>
           )}
+          {!!archived?.length && <ArchivedAgents rows={archived} restore={restoreOne} />}
           <p className="mt-3 text-xs text-muted-foreground">
             Mention an agent in chat or assign it an issue to hand it work. It starts on its device when that device's
             runner is on. Only orchestrator sessions keep a board watcher running; other agents finish and wait to be
@@ -276,6 +282,123 @@ export function AgentsPage() {
         />
       )}
     </>
+  );
+}
+
+const LIST = 'animate-rise divide-y divide-border/70 overflow-hidden rounded-xl bg-card shadow-raised';
+
+function AgentRow({
+  m,
+  agents,
+  now,
+  guest,
+  canUse,
+  access,
+  onSummon,
+  onArchive,
+}: {
+  m: Member;
+  agents: Member[];
+  now: number;
+  guest: boolean;
+  canUse: boolean;
+  access: { allowed: boolean; reason?: string } | undefined;
+  onSummon: () => void;
+  /** Owners and admins only. */
+  onArchive?: () => void;
+}) {
+  const st = agentState(m, now);
+  return (
+    <li className="agent-list-row flex items-center gap-3 px-3 py-2.5">
+      <span className="relative">
+        <Avatar name={m.member.name} agent size={30} />
+        <span
+          className={cn(
+            'absolute -right-0.5 -bottom-0.5 size-2.5 rounded-full ring-2 ring-background',
+            st.online ? 'bg-emerald-500' : 'bg-muted-foreground/40',
+          )}
+          role="img"
+          aria-label={st.online ? 'online' : 'offline'}
+        />
+      </span>
+      <span className="min-w-0 flex-1">
+        <span className="agent-list-title block truncate text-base font-medium">{m.member.name}</span>
+        <span className="block truncate text-xs text-muted-foreground">
+          {st.label}
+          {m.member.agent?.hostId
+            ? runsAs(agents, m.member.agent.hostId, guest)
+            : m.status?.runner && ' · can be started'}
+        </span>
+        {st.summonable && access?.reason && (
+          <span className="mt-1 block text-xs text-muted-foreground">{access.reason}</span>
+        )}
+      </span>
+      {canUse && st.summonable && (
+        <Button
+          className="phone-agent-run"
+          variant="ghost"
+          size="icon-sm"
+          aria-label={`Start a run with ${m.member.name}`}
+          title={access?.reason ?? 'Start a run'}
+          disabled={!access?.allowed}
+          aria-haspopup="dialog"
+          onClick={onSummon}
+        >
+          <Play />
+          <span data-mobile-only className="hidden">
+            Run
+          </span>
+        </Button>
+      )}
+      {onArchive && (
+        <DropdownMenu>
+          <DropdownMenuTrigger render={<Button variant="ghost" size="icon-sm" aria-label={rowAction('Agent actions', m.member.name)} />}>
+            <MoreHorizontal />
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align="end">
+            <DropdownMenuItem onClick={onArchive}>
+              <Archive /> Archive
+            </DropdownMenuItem>
+          </DropdownMenuContent>
+        </DropdownMenu>
+      )}
+    </li>
+  );
+}
+
+/** Archived agents, for owners and admins to bring back. Folded away until opened. */
+function ArchivedAgents({ rows, restore }: { rows: Archived[]; restore: (id: Id<'members'>, name: string) => void }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <Collapsible open={open} onOpenChange={setOpen} className="mt-3">
+      <CollapsibleTrigger className="flex min-h-8 items-center gap-1.5 rounded-md text-sm font-medium text-muted-foreground hover:text-foreground">
+        <ChevronRight className={cn('size-3.5 transition-transform', open && 'rotate-90')} aria-hidden />
+        Archived ({rows.length})
+      </CollapsibleTrigger>
+      <CollapsibleContent>
+        <p className="mt-1 mb-2 text-xs text-muted-foreground">
+          Off the pickers, and a device calling with one of these names is refused. Their posts keep their names.
+        </p>
+        <ul className={LIST}>
+          {rows.map((a) => (
+            <li key={a.id} className="flex items-center gap-3 px-3 py-2.5">
+              <Avatar name={a.name} agent size={30} />
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-base font-medium">{a.name}</span>
+                <span className="block truncate text-xs text-muted-foreground">
+                  Archived {formatDistanceToNowStrict(a.archivedAt, { addSuffix: true })}
+                  {a.by && ` by ${a.by}`}
+                  {a.runsAs && ` · runs as ${a.runsAs}`}
+                </span>
+              </span>
+              <Button variant="outline" size="sm" aria-label={rowAction('Restore', a.name)} onClick={() => restore(a.id, a.name)}>
+                <ArchiveRestore /> <span className="max-sm:sr-only">Restore</span>
+              </Button>
+            </li>
+          ))}
+        </ul>
+      </CollapsibleContent>
+    </Collapsible>
   );
 }
 

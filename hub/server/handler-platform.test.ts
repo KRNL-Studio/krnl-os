@@ -85,6 +85,23 @@ test('a missing /assets file is a 404 that is never cached, not the app shell', 
   expect(await res.text()).not.toContain('<div id="root">');
 });
 
+test('HEAD for a missing file is the same uncached 404, and HEAD anywhere else is refused (KOB-39)', async () => {
+  // curl -I and link checkers ask with HEAD. Without an answer here Vercel said 405, and vercel.json's
+  // year-long cache rule for /assets went on that.
+  const missing = await handle(new Request('https://atlas.test/api/handler?__path=missing-asset', { method: 'HEAD' }));
+  expect(missing.status).toBe(404);
+  expect(missing.headers.get('cache-control')).toBe('no-store');
+  expect(await missing.text()).toBe('');
+  // Anything else could act on a GET, such as a sign-in link that is used up when it opens, so a link
+  // scanner's HEAD must not reach it.
+  for (const path of ['health', 'auth/callback?code=abc', 'oauth/authorize?client_id=x']) {
+    const other = await handle(new Request(`https://atlas.test/api/handler?__path=${path}`, { method: 'HEAD' }));
+    expect(other.status, path).toBe(405);
+    expect(other.headers.get('cache-control'), path).toBe('no-store');
+    expect(other.headers.get('allow'), path).toBe('GET, POST, PUT, DELETE, OPTIONS');
+  }
+});
+
 test('/api/health?deep=1 needs the cron secret, and names each problem with the configuration', async () => {
   const keys = [
     'ATLAS_DEVMODE_KEYS', 'CRON_SECRET', 'WORKOS_API_KEY', 'SUPABASE_URL', 'SUPABASE_PUBLISHABLE_KEY', 'VITE_SUPABASE_URL',

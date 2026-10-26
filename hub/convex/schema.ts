@@ -363,8 +363,14 @@ export default defineSchema({
       }),
     ),
     removed: v.optional(v.boolean()),
+    // An agent an owner or admin put away (KOB-3): off the Agents page and the pickers, refused when a key
+    // calls with its name, its name kept on what it wrote. Restoring it clears both.
+    archivedAt: v.optional(v.number()),
+    archivedBy: v.optional(v.id('members')),
   })
     .index('by_workspaceId_and_kind', ['workspaceId', 'kind'])
+    // A workspace's owners, for the daily error digest (convex/clientErrors.ts).
+    .index('by_workspaceId_and_role_and_kind_and_removed', ['workspaceId', 'role', 'kind', 'removed'])
     .index('by_workspaceId_and_name', ['workspaceId', 'name'])
     // The agents that run on one device key (its own agents and the named agents they host).
     .index('by_agentKeyId', ['agent.keyId'])
@@ -598,10 +604,24 @@ export default defineSchema({
     firstSeen: v.number(),
     lastSeen: v.number(),
     count: v.number(),
+    digested: v.optional(v.number()), // how much of the count a daily digest has told the owners about
+    told: v.optional(v.boolean()), // whether a digest has told all of the count, so it can go first when the table is full
   })
     .index('by_fingerprint', ['fingerprint'])
     .index('by_lastSeen', ['lastSeen'])
+    .index('by_told_and_lastSeen', ['told', 'lastSeen'])
     .index('by_workspaceId', ['workspaceId']),
+
+  // The days the error digest has run (convex/clientErrors.ts), so it runs once a day however often the job does.
+  errorDigests: defineTable({
+    day: v.string(), // YYYY-MM-DD in UTC
+    startedAt: v.number(),
+    finishedAt: v.optional(v.number()), // set once every workspace with errors has been told
+    errors: v.number(), // how many errors it has told owners about; 0 on a day without any
+    // The workspaces told today, each once: one with new errors after it was told hears tomorrow. It grows by
+    // up to 25 a run (DIGEST_BATCH) while the day's digest is going, and stops when the day is done.
+    told: v.array(v.id('workspaces')),
+  }).index('by_day', ['day']),
 
   // Files on an issue, such as a pin's screenshots. Readable by whoever can see the issue.
   issueMedia: defineTable({
@@ -1000,6 +1020,8 @@ export default defineSchema({
     // A runner asks only for its own device's cancelled runs.
     .index('by_workspaceId_and_status_and_device', ['workspaceId', 'status', 'device'])
     .index('by_agentId_and_status', ['agentId', 'status'])
+    // The runs of an agent that hold its device, whichever key they were claimed with (agents.ts holdsRun).
+    .index('by_agentId_and_releasedAt_and_releaseHash_and_status_and_endedAt', ['agentId', 'releasedAt', 'releaseHash', 'status', 'endedAt'])
     .index('by_deviceKeyId_and_starterId', ['deviceKeyId', 'starterId'])
     // The runs a device is held to (lib/access.ts heldRuns): marked from their claim, and running ones
     // claimed before the mark existed.
@@ -1103,6 +1125,8 @@ export default defineSchema({
       v.literal('run'),
       // Someone filled in a public form. Before this kind, these were 'comment' (shared/inbox.ts, formOf).
       v.literal('form_response'),
+      // The daily digest of errors the app hit, for a workspace's owners (convex/clientErrors.ts, KOB-39).
+      v.literal('errors'),
     ),
     actorId: v.optional(v.id('members')),
     title: v.string(),

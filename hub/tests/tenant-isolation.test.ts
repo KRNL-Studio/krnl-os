@@ -254,6 +254,16 @@ async function seed() {
       role: 'member',
       agent: { runtime: 'local', createdBy: hostId, hostId: deviceId, keyId: key.id },
     });
+    // Archived, so the Agents page's Archived list has something of A's to keep from others (KOB-3).
+    await ctx.db.insert('members', {
+      workspaceId,
+      name: `Archived agent ${CANARY}`,
+      kind: 'agent',
+      role: 'member',
+      agent: { runtime: 'local', createdBy: hostId, keyId: key.id },
+      archivedAt: Date.now(),
+      archivedBy: hostId,
+    });
     const stored = async (name: string) =>
       (await recordUpload({ path: name, store: 'postgres', key: name, workspaceId, owner: hostId, size: 3, sha256: 'test', contentType: 'image/png' })) as Id<'_storage'>;
     const storageId = await stored(`file-${CANARY}`);

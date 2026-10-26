@@ -99,6 +99,10 @@ export const rid = (prefix: string) => prefix + Math.random().toString(36).slice
 type Obj = Record<string, unknown>;
 const isObject = (x: unknown): x is Obj => !!x && typeof x === 'object' && !Array.isArray(x);
 const bad = (where: string, message: string): never => fail('bad_request', `${where}: ${message}`);
+/** Over a limit, in the words every agent tool uses (KOB-63): `cards[1].title is 301 characters; the limit is 300`. */
+const count = (n: number) => n.toLocaleString('en-GB');
+const tooLong = (where: string, length: number, max: number): never => fail('bad_request', `${where} is ${count(length)} characters; the limit is ${count(max)}`);
+const tooMany = (where: string, length: number, max: number, hint = ''): never => fail('bad_request', `${where} has ${count(length)} items; the limit is ${count(max)}${hint}`);
 /** A value from the board or the agent, as text for a message. */
 const plain = (x: unknown): string =>
   typeof x === 'string' ? x : typeof x === 'number' || typeof x === 'boolean' ? String(x) : (JSON.stringify(x) ?? '');
@@ -119,7 +123,7 @@ function textAt(o: Obj, k: string, where: string, max: number): string | undefin
   if (!has(o, k)) return undefined;
   const x = o[k];
   if (typeof x !== 'string') bad(`${where}.${k}`, `must be text, not ${shown(x)}`);
-  if ((x as string).length > max) bad(`${where}.${k}`, `at most ${max} characters (it has ${(x as string).length})`);
+  if ((x as string).length > max) tooLong(`${where}.${k}`, (x as string).length, max);
   return x as string;
 }
 function boolAt(o: Obj, k: string, where: string): boolean | undefined {
@@ -139,7 +143,7 @@ function listAt(o: Obj, k: string, where: string, max: number): unknown[] | unde
   if (!has(o, k)) return undefined;
   if (!Array.isArray(o[k])) bad(`${where}.${k}`, `must be a list, not ${shown(o[k])}`);
   const items = o[k] as unknown[];
-  if (items.length > max) bad(`${where}.${k}`, `at most ${max} at once (it has ${items.length})`);
+  if (items.length > max) tooMany(`${where}.${k}`, items.length, max);
   return items;
 }
 function fillAt(o: Obj, k: string, where: string): string | undefined {
@@ -179,7 +183,7 @@ function itemsAt(
   raw.forEach((x, i) => {
     const at = `${where}.${k}[${i}]`;
     if (typeof x === 'string') {
-      if (x.length > LIMITS.item) bad(at, `at most ${LIMITS.item} characters (it has ${x.length})`);
+      if (x.length > LIMITS.item) tooLong(at, x.length, LIMITS.item);
       items.push(x);
       done.push(undefined);
       return;
@@ -412,7 +416,7 @@ export function cardsFrom(raw: unknown, lookups: PartLookups, required: boolean)
   if (!Array.isArray(raw)) bad('cards', `must be a list, not ${shown(raw)}`);
   const list = raw as unknown[];
   if (list.length > LIMITS.cards)
-    bad('cards', `at most ${LIMITS.cards} cards at once (it has ${list.length}); add the rest with board_add`);
+    tooMany('cards', list.length, LIMITS.cards, '. Add the rest with board_add');
   if (required && !list.length) bad('cards', 'needs at least one card');
   const out = list.map((spec, i) => cardFrom(objectAt(spec, `cards[${i}]`), `cards[${i}]`, lookups));
   const seen = new Set<string>();
@@ -544,7 +548,7 @@ export function arrowsFrom(raw: unknown, field: string, max: number): { from: un
   if (raw === undefined || raw === null) return [];
   if (!Array.isArray(raw)) bad(field, `must be a list of {from, to}, not ${shown(raw)}`);
   const list = raw as unknown[];
-  if (list.length > max) bad(field, `at most ${max} at once (it has ${list.length})`);
+  if (list.length > max) tooMany(field, list.length, max);
   return list.map((x, i) => {
     const where = `${field}[${i}]`;
     const arrow = objectAt(x, where);

@@ -111,6 +111,11 @@ function Manage({ projectId }: { projectId: Id<'projects'> }) {
                 ))}
               </ul>
             )}
+            <p className="text-xs text-muted-foreground">
+              GitHub asks to let KRNL OS read your code (Contents). It needs that to hear about pushes and releases, for
+              commit links and the changelog. Choose <span className="font-medium">Only select repositories</span> and
+              pick the ones this project uses.
+            </p>
             <Button variant="outline" size="sm" onClick={() => void connect()} disabled={connecting}>
               <Plus />{' '}
               {connecting

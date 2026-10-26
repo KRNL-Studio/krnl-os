@@ -257,7 +257,7 @@ export function FolderAccessDialog({ folderId, onClose }: { folderId: Id<'folder
                       <Avatar name={p.name} url={p.avatarUrl} agent={p.kind === 'agent'} size={22} />
                       <span className="min-w-0 flex-1 truncate">{p.name}</span>
                       <span className="shrink-0 text-xs text-muted-foreground">
-                        {p.always ? p.role : waits ? `needs ${p.ownerName}` : p.kind === 'agent' ? 'agent' : p.role === 'guest' ? 'guest' : ''}
+                        {p.always ? p.role : waits ? `needs ${p.ownerName}` : p.archived ? 'archived agent' : p.kind === 'agent' ? 'agent' : p.role === 'guest' ? 'guest' : ''}
                       </span>
                     </label>
                   </li>

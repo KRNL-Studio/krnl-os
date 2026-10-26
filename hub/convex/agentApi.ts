@@ -50,13 +50,27 @@ const STATUS_ALIASES: Record<string, Status> = { doing: 'in_progress', review: '
 /** How many issues one `issues` call returns; `nextCursor` continues the list. */
 export const ISSUES_PAGE = 200;
 
+// Input over a limit is refused, naming the field and the limit, never cut: a cut title or a dropped
+// issue is saved as if the agent had sent it (KOB-63).
+const count = (n: number) => n.toLocaleString('en-GB');
+const fits = (k: string, x: string, max: number) => {
+  if (x.length > max) fail('bad_request', `${k} is ${count(x.length)} characters; the limit is ${count(max)}`);
+  return x;
+};
+const fewer = <T>(k: string, xs: T[], max: number, hint = '') => {
+  if (xs.length > max) fail('bad_request', `${k} has ${count(xs.length)} items; the limit is ${count(max)}${hint}`);
+  return xs;
+};
 const str = (a: Args, k: string, max = 20000) => {
   const x = a[k];
   if (x === undefined || x === null || x === '') return undefined;
   if (typeof x !== 'string') fail('bad_request', `${k} must be text`);
-  return x.slice(0, max);
+  return fits(k, x, max);
 };
 const need = (a: Args, k: string, max?: number) => str(a, k, max) ?? fail('bad_request', `${k} is required`);
+/** Text the kit fills in by itself (its device name, version, log tail), cut to fit as before: an old
+ *  kit cannot be changed, and refusing a long host name would stop every poll from that runner. */
+const clip = (a: Args, k: string, max: number) => str(a, k, Infinity)?.slice(0, max);
 /** The issue a call names: `id` or `key`, each a key like VAL-3 or an id (KOB-72). */
 const issueRef = (a: Args) => str(a, 'id') ?? str(a, 'key') ?? fail('bad_request', 'Pass the issue key or id, e.g. {id: "RES-104"}');
 
@@ -106,14 +120,17 @@ async function filterAsync<T>(rows: T[], keep: (x: T) => Promise<boolean>) {
 const KEY_TOUCH_MS = 10 * 60_000;
 export const HEARTBEAT_MS = 2 * 60_000; // AgentsPage shows "online" for 3 minutes after the last one
 
-/** The calling agent on a device key, read-only: null when the name has never called before. */
-export async function existingAgent(ctx: QueryCtx, tokenHash: string, name: string) {
+/** The calling agent on a device key, read-only: null when the name has never called before. `runner` lets an
+ *  archived name through, for the device's runner only (see agentOnKey). */
+export async function existingAgent(ctx: QueryCtx, tokenHash: string, name: string, runner = false) {
   const key = await keyFor(ctx, tokenHash);
   if (!key) fail('unauthorized', 'That key is not valid');
-  return await agentOnKey(ctx, key, name);
+  return await agentOnKey(ctx, key, name, runner);
 }
 
-async function agentOnKey(ctx: QueryCtx, key: Doc<'apiKeys'>, name: string) {
+/** The agent a device key names. An archived one is refused, except to the device's runner (`runner`): it speaks
+ *  for the whole device under the first agent's name, and archiving that agent must not stop the device's others. */
+async function agentOnKey(ctx: QueryCtx, key: Doc<'apiKeys'>, name: string, runner = false) {
   const clean = name.trim().slice(0, 60);
   if (!clean || /[<>\n]/.test(clean)) fail('bad_request', 'Give your agent a name, like "claude-code@macbook"');
   const existing = await ctx.db
@@ -124,25 +141,28 @@ async function agentOnKey(ctx: QueryCtx, key: Doc<'apiKeys'>, name: string) {
   if (existing) {
     if (existing.removed) fail('forbidden', `${clean} was removed from this workspace`);
     if (existing.agent?.keyId !== key._id) fail('forbidden', `${clean} belongs to another key`);
+    if (existing.archivedAt && !runner) fail('forbidden', ARCHIVED(clean));
   }
   return { key, clean, me: existing ?? null };
 }
 
 type Caller = { key: Doc<'apiKeys'>; clean: string; me: Doc<'members'> | null; run: Doc<'runs'> | null };
+const ARCHIVED = (name: string) => `${name} is archived here. An owner or admin can restore it on the Agents page.`;
 const RUN_OVER = 'This run has ended; its token no longer works';
 
 /** Who is calling: an agent on a device key, by the name it gives, or a run, by its own token. A run's
  *  token speaks only as that run's agent, on the device that claimed it, only while the run is going
  *  and its runner is heard from, and is cut to that run's starters as well (lib/access.ts sealTo). */
-export async function callerFor(ctx: QueryCtx, tokenHash: string, name: string): Promise<Caller> {
+export async function callerFor(ctx: QueryCtx, tokenHash: string, name: string, runner = false): Promise<Caller> {
   const key = await keyFor(ctx, tokenHash);
-  if (key) return { ...(await agentOnKey(ctx, key, name)), run: null };
+  if (key) return { ...(await agentOnKey(ctx, key, name, runner)), run: null };
   const run = await ctx.db.query('runs').withIndex('by_tokenHash', (q) => q.eq('tokenHash', tokenHash)).unique();
   if (!run) fail('unauthorized', 'That key is not valid');
   if (!liveRun(run)) fail('unauthorized', RUN_OVER);
   const me = await ctx.db.get('members', run.agentId);
   const device = me && (await deviceFor(ctx, me));
   if (!me || !device || device.key._id !== run.deviceKeyId) fail('unauthorized', RUN_OVER);
+  if (me.archivedAt) fail('forbidden', ARCHIVED(me.name));
   const clean = name.trim().slice(0, 60);
   if (clean && clean !== me.name) fail('forbidden', `This run is ${me.name}; it cannot act as ${clean}`);
   sealTo(ctx, me, run);
@@ -171,8 +191,8 @@ async function historyOwnerOf(ctx: QueryCtx, me: Doc<'members'>) {
   return historyOwner(ctx, (await ctx.db.get('apiKeys', me.agent!.keyId!))!, sealedRun(ctx, me));
 }
 
-export async function agentFor(ctx: Ctx, tokenHash: string, name: string) {
-  const caller = await callerFor(ctx, tokenHash, name);
+export async function agentFor(ctx: Ctx, tokenHash: string, name: string, runner = false) {
+  const caller = await callerFor(ctx, tokenHash, name, runner);
   const { key, clean, me: existing, run } = caller;
   if (run) {
     // The run has changed something in Atlas (reads go through `read`, and write nothing): a resume
@@ -194,6 +214,8 @@ export async function agentFor(ctx: Ctx, tokenHash: string, name: string) {
 }
 
 async function setStatus(ctx: Ctx, me: Doc<'members'>, patch: { doing?: string; device?: string; runner?: boolean; kit?: string; platform?: string }) {
+  // An archived agent is not about: no heartbeat keeps it listed as one that can be summoned.
+  if (me.archivedAt) return;
   const row = await ctx.db.query('agentStatus').withIndex('by_memberId', (q) => q.eq('memberId', me._id)).unique();
   const now = Date.now();
   if (row) {
@@ -935,9 +957,14 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       .withIndex('by_workspaceId_and_assigneeId', (q) => q.eq('workspaceId', me.workspaceId).eq('assigneeId', me._id))
       .take(100);
     const since = Date.now() - 86_400_000;
+    // Archived agents are passed over without using up the 200: they cannot be summoned.
     const statuses = full
-      ? await ctx.db.query('agentStatus').withIndex('by_workspaceId', (q) => q.eq('workspaceId', me.workspaceId))
-        .filter((q) => q.and(q.neq(q.field('memberId'), me._id), q.gte(q.field('lastSeen'), since))).take(200)
+      ? (await takeVisible(
+          ctx.db.query('agentStatus').withIndex('by_workspaceId', (q) => q.eq('workspaceId', me.workspaceId))
+            .filter((q) => q.and(q.neq(q.field('memberId'), me._id), q.gte(q.field('lastSeen'), since))),
+          200,
+          async (s) => !(await look.member(s.memberId))?.archivedAt,
+        )).rows
       : [];
     const others = [];
     for (const s of statuses) {
@@ -1165,26 +1192,34 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   },
 
   async issue_add(ctx, me, a) {
-    const items = Array.isArray(a.issues) ? (a.issues as Args[]) : [a];
+    const batch = Array.isArray(a.issues);
+    const items = batch ? fewer('issues', a.issues as Args[], 50, '. Send them in smaller batches.') : [a];
     const made = [];
-    for (const item of items.slice(0, 50)) {
+    // The whole call is one transaction: a refusal part way through files none of the batch.
+    for (const [n, item] of items.entries()) {
       const merged = { ...a, ...item };
-      // A new project only when asked for: a mistyped name must not become one.
-      const project = (await projectFor(ctx, me, str(merged, 'project') ?? fail('bad_request', 'project is required'), flag(merged, 'create_project')))!;
-      const folder = await folderFor(access(ctx, me), project, str(merged, 'folder', 200));
-      const assignee = await memberFor(ctx, me, str(merged, 'assignee'));
-      const r = await createIssue(ctx, me, {
-        projectId: project._id,
-        folderId: folder?._id,
-        title: need(merged, 'title', 300),
-        description: str(merged, 'description'),
-        status: statusArg(merged),
-        priority: priorityArg(merged),
-        assigneeId: assignee?._id,
-        dueDate: str(merged, 'due', 10),
-        labels: labelsArg(merged),
-      });
-      made.push(r);
+      try {
+        // A new project only when asked for: a mistyped name must not become one.
+        const project = (await projectFor(ctx, me, str(merged, 'project') ?? fail('bad_request', 'project is required'), flag(merged, 'create_project')))!;
+        const folder = await folderFor(access(ctx, me), project, str(merged, 'folder', 200));
+        const assignee = await memberFor(ctx, me, str(merged, 'assignee'));
+        const r = await createIssue(ctx, me, {
+          projectId: project._id,
+          folderId: folder?._id,
+          title: need(merged, 'title', 300),
+          description: str(merged, 'description'),
+          status: statusArg(merged),
+          priority: priorityArg(merged),
+          assigneeId: assignee?._id,
+          dueDate: str(merged, 'due', 10),
+          labels: labelsArg(merged),
+        });
+        made.push(r);
+      } catch (error) {
+        // In a batch, a refusal says which issue it is about.
+        if (batch && error instanceof ConvexError) fail(error.data.code, `issues[${n}]: ${error.data.message}`);
+        throw error;
+      }
     }
     return made;
   },
@@ -1241,7 +1276,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const issue = await issueFor(ctx, me, need(a, 'id'));
     if (typeof a.revision !== 'number' || !Number.isInteger(a.revision)) fail('bad_request', 'revision must be the current job revision');
     const runId = a[VERIFIED_RUN] as Id<'runs'> | undefined;
-    return submitWork(ctx, me, { issueId: issue._id, revision: a.revision, summary: need(a, 'summary', 4001), pullRequest: need(a, 'pull_request', 2001), evidenceUrl: need(a, 'evidence_url', 2001), runId });
+    return submitWork(ctx, me, { issueId: issue._id, revision: a.revision, summary: need(a, 'summary', 4000), pullRequest: need(a, 'pull_request', 2000), evidenceUrl: need(a, 'evidence_url', 2000), runId });
   },
 
   async issue_comment(ctx, me, a) {
@@ -1478,7 +1513,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const fresh = cardsFrom(a.cards, lookups, false);
     // `link` is the older name for arrows that join cards already on the board; both read the same way.
     const arrows = [...arrowsFrom(a.arrows, 'arrows', 400), ...arrowsFrom(a.link, 'link', 400)];
-    if (arrows.length > 400) fail('bad_request', 'arrows and link: at most 400 arrows at once');
+    if (arrows.length > 400) fail('bad_request', `arrows and link have ${arrows.length} items together; the limit is 400`);
     if (!fresh.length && !arrows.length) fail('bad_request', 'Give cards, arrows or both');
     await fillLookups(ctx, me, b, b.projectId, lookups);
     const live = await liveBoard(ctx, b);
@@ -1494,7 +1529,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   async board_edit(ctx, me, a) {
     const b = await boardFor(ctx, me, a, 'edit');
     if (!Array.isArray(a.edits) || !a.edits.length) fail('bad_request', 'edits is required: a list like [{op: "text", card, text}]');
-    if (a.edits.length > 200) fail('bad_request', `edits: at most 200 at once (it has ${a.edits.length})`);
+    if (a.edits.length > 200) fail('bad_request', `edits has ${a.edits.length} items; the limit is 200`);
     const live = await liveBoard(ctx, b);
     const w = new BoardWriter(live.board);
     const results = [];
@@ -1581,19 +1616,23 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
    *  Someone else's run goes only to a runner from a kit with sealed runs (`sealed: true`); an older
    *  kit's runner leaves it waiting in the queue, saying why, until the kit updates. */
   async runner_poll(ctx, me, a) {
-    const device = need(a, 'device', 60);
+    const device = clip(a, 'device', 60) ?? fail('bad_request', 'device is required');
     const sealed = a.sealed === true;
-    const kit = str(a, 'kit', 40);
-    const platform = str(a, 'platform', 20);
+    const kit = clip(a, 'kit', 40);
+    const platform = clip(a, 'platform', 20);
     const names = Array.isArray(a.agents) ? (a.agents as string[]).slice(0, 20) : [];
     const key = (await ctx.db.get('apiKeys', me.agent!.keyId!))!;
     await sweepOwnerRuns(ctx, key);
     await releaseUnstarted(ctx, key);
     const out = [];
     for (const name of names) {
-      const { me: host } = await agentFor(ctx, key.tokenHash, name);
+      const { me: host } = await agentFor(ctx, key.tokenHash, name, true);
+      // An archived agent is passed over: it is not about, and nothing is offered to it. The device's others carry on.
+      if (host.archivedAt) continue;
       // Named agents (Scout, Editor…) run as one of this device's agents: only this key's agents are read.
-      const named = await keyAgents(ctx, key._id, me.workspaceId).filter((q) => q.eq(q.field('agent.hostId'), host._id)).take(200);
+      const named = await keyAgents(ctx, key._id, me.workspaceId)
+        .filter((q) => q.and(q.eq(q.field('agent.hostId'), host._id), q.eq(q.field('archivedAt'), undefined)))
+        .take(200);
       for (const agent of [host, ...named]) {
         const busy = await ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', agent._id).eq('status', 'running')).take(10);
         const s = await ctx.db.query('agentStatus').withIndex('by_memberId', (q) => q.eq('memberId', agent._id)).unique();
@@ -1669,6 +1708,11 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       return await reissueClaim(ctx, run, a.hold === true);
     }
     if (run.status !== 'queued') return { won: false, status: run.status };
+    // Archiving cancels an agent's queued runs, a batch at a time. One the batches have not reached yet never starts.
+    if (agent!.archivedAt) {
+      await ctx.db.patch('runs', run._id, { status: 'cancelled', endedAt: Date.now() });
+      return { won: false, status: 'cancelled' };
+    }
     // Checked here as well as in the poll and the watcher: a run whose time is up never starts.
     if (run.expiresAt <= Date.now()) {
       await expireRun(ctx, run);
@@ -1699,7 +1743,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       await waitFor(ctx, run, SHARED);
       return { won: false, status: 'queued' };
     }
-    const device = need(a, 'device', 60);
+    const device = clip(a, 'device', 60) ?? fail('bad_request', 'device is required');
     // The run's own token goes to its process instead of the device key. For someone else's run, a
     // runner that asks to hold it also gets a secret it keeps to itself: only its last report lets go
     // of the run, once what the run left going is gone. The owner's own runs narrow nothing, so there
@@ -1709,7 +1753,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const release = a.hold === true && foreignRun(run, key) ? newSecret('atlasrel_') : undefined;
     const now = Date.now();
     await ctx.db.patch('runs', run._id, {
-      status: 'running', device, claimedBy: str(a, 'runner', 80), startedAt: now, heartbeatAt: now, deviceKeyId: key._id, heldOn: foreignRun(run, key) ? key._id : undefined, foreignHold: foreignRun(run, key), waiting: undefined,
+      status: 'running', device, claimedBy: clip(a, 'runner', 80), startedAt: now, heartbeatAt: now, deviceKeyId: key._id, heldOn: foreignRun(run, key) ? key._id : undefined, foreignHold: foreignRun(run, key), waiting: undefined,
       tokenHash: await sha256(token), ...(release ? { releaseHash: await sha256(release) } : {}),
       unstarted: true, claimNonceHash: nonceHash,
     });
@@ -1723,7 +1767,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     if (!run || run.workspaceId !== me.workspaceId) fail('not_found', 'No such run');
     const agent = await ctx.db.get('members', run.agentId);
     if (agent?.agent?.keyId !== me.agent?.keyId || (run.status !== 'running' && run.status !== 'cancelled' && !run.endedAt)) fail('not_found', 'No such run');
-    const tail = str(a, 'tail', TAIL_MAX * 2)?.slice(-TAIL_MAX);
+    const tail = clip(a, 'tail', TAIL_MAX * 2)?.slice(-TAIL_MAX);
     const status = str(a, 'status', 20);
     const now = Date.now();
     // The runner lets go of the run with the secret only it holds, once everything the run started is
@@ -1808,7 +1852,7 @@ export async function handleCall(ctx: Ctx, { tokenHash, agent, action, args }: C
   if (!fn) fail('bad_request', `Unknown action "${action}". Known: ${Object.keys(ACTIONS).join(', ')}, doc_write`);
   const { ok, retryAfter } = await limiter.limit(ctx, action === 'runner_poll' ? 'runnerPoll' : 'agentWrite', { key: tokenHash });
   if (!ok) fail('rate_limited', `Too many calls; try again in ${Math.ceil((retryAfter ?? 1000) / 1000)}s`);
-  const { caller, me } = await agentFor(ctx, tokenHash, agent);
+  const { caller, me } = await agentFor(ctx, tokenHash, agent, RUNNER_ACTIONS.has(action));
   refuse(caller, action);
   if (action !== 'runner_poll' && action !== 'checkin') await setStatus(ctx, me, {});
   // The run a run's own token speaks for, set from the verified token (never from the arguments): what it

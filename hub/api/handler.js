@@ -8,4 +8,6 @@ export const GET = run;
 export const POST = run;
 export const PUT = run;
 export const DELETE = run;
+// Only a missing file answers HEAD; the server refuses it everywhere else (server/handler.ts).
+export const HEAD = run;
 export const OPTIONS = () => new Response(null, { status: 204 });

@@ -17,7 +17,8 @@ import {
 } from '../../shared/databases';
 import { composing } from '@/lib/keys';
 
-type Member = { id: string; name: string };
+/** `archived` members name the values they are already in, and are offered only there, to be taken out. */
+type Member = { id: string; name: string; archived?: boolean };
 type DateValue = Extract<CellValue, { start: string }>;
 
 export const Cell = memo(function Cell({
@@ -185,10 +186,14 @@ function OptionCell({
 }) {
   const [open, setOpen] = useState(false);
   const multiple = ['multi_select', 'person'].includes(property.type);
-  const options: { id: string; name: string; color?: string }[] =
-    property.type === 'person' ? members : (property.settings?.options ?? []);
   const selected = Array.isArray(value) ? value : typeof value === 'string' ? [value] : [];
   const [picked, setPicked] = useState<string[]>(selected);
+  // An archived agent is offered only where it is chosen already, so it can be taken out but not put in.
+  const options: { id: string; name: string; color?: string }[] =
+    property.type === 'person'
+      ? members.filter((m) => !m.archived || selected.includes(m.id) || picked.includes(m.id)).map((m) => (m.archived ? { ...m, name: `${m.name} (archived)` } : m))
+      : (property.settings?.options ?? []);
+  const named: { id: string; name: string; color?: string }[] = property.type === 'person' ? members : options;
   const change = (next: string[]) => {
     setPicked(next);
     commit(multiple ? next : (next[0] ?? null));
@@ -202,7 +207,7 @@ function OptionCell({
     change(picked.includes(id) ? picked.filter((item) => item !== id) : [...picked, id]);
   };
   const pills = selected.map((id) => {
-    const option = options.find((o) => o.id === id);
+    const option = named.find((o) => o.id === id);
     const swatch = optionSwatch(option?.color);
     return (
       <Badge key={id} tone={swatch.tone} className={wrap ? 'max-w-full whitespace-normal' : 'max-w-full'}>

@@ -1,4 +1,5 @@
 import { afterEach, expect, test, vi } from 'vitest';
+import { ConvexError } from 'convex/values';
 import { handleMcp, MCP_VERSION, type McpDependencies, type McpPrincipal } from './mcp';
 import { configuredMcpOrigin, validRedirect } from './mcpConfig';
 
@@ -208,6 +209,20 @@ test('a tool refuses an argument it does not define, naming it, and runs nothing
   // What it defines goes through, and `agent`, which prompts written for the device kit still send.
   await handleMcp(modern('tools/call', { name: 'issues', arguments: { project: 'ResumeGuru', label: 'admin-simplify', agent: 'claude' } }), deps);
   expect(deps.call).toHaveBeenCalledWith(expect.anything(), 'issues', { project: 'ResumeGuru', label: 'admin-simplify', agent: 'claude' });
+});
+
+test('a person connected with OAuth sees why their input was refused, and nothing more about other errors (KOB-63)', async () => {
+  const refused = (data: { code: string; message: string }) =>
+    fixture({ call: vi.fn(async () => { throw new ConvexError(data); }) });
+  const call = (deps: McpDependencies) => handleMcp(modern('tools/call', { name: 'doc_read', arguments: {} }), deps).then((r) => r!.json());
+  const bad = await call(refused({ code: 'bad_request', message: 'title is 301 characters; the limit is 300' }));
+  expect(bad.result).toMatchObject({ isError: true, content: [{ type: 'text', text: 'title is 301 characters; the limit is 300' }] });
+  for (const code of ['forbidden', 'not_found', 'conflict']) {
+    const other = await call(refused({ code, message: 'That doc is in a folder you cannot see' }));
+    expect(other.result.content[0].text, code).toBe('KRNL OS denied or could not complete this request.');
+  }
+  const crash = await call(fixture({ call: vi.fn(async () => { throw new Error('connection reset by db.internal'); }) }));
+  expect(crash.result.content[0].text).toBe('KRNL OS denied or could not complete this request.');
 });
 
 test('malformed, oversized and unnegotiated media requests execute no tools', async () => {
