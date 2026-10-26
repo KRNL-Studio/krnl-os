@@ -18,6 +18,9 @@ export type StandinProduct = {
   workspaceId: string;
   name: string;
   slug: string;
+  /** The zone it publishes in: the one enable sent, as what changed? spells it, or UTC when it sent none or one that
+   *  names no zone. Products made by hand in a test may leave it out. */
+  timezone?: string;
   createdAt: number;
   archived?: boolean;
   krnlProject?: { id: string; name: string; url: string };
