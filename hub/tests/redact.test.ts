@@ -184,6 +184,86 @@ test('any two samples side by side read the same the second time, and keep no se
   expect(kept).toEqual([]);
 }, 60_000);
 
+test('a sample between code and taken-out text keeps no secret the old rules took out', () => {
+  // A rule that takes in a [redacted] another rule left must decide on the rest as it did before: a value that runs
+  // into code after the marker was kept, and the password before it with it (Sol's review of KOB-74).
+  const kept: string[] = [];
+  for (const [name, sample, core] of SECRETS)
+    for (const prefix of [
+      'KEY=abcdefgh/',
+      'TOKEN=abcdefgh/',
+      'apiKey=abcdefgh/',
+      'KEY=',
+      'KEY=(hello)/',
+      'password=',
+      'const apiKey = "',
+    ])
+      for (const suffix of [
+        '',
+        '(hello)',
+        '(KEY=abcdefgh)',
+        '=>function',
+        'process.env.VALUE',
+        '[0]',
+        '[redacted]',
+        '[redacted](hello)',
+      ]) {
+        const text = prefix + sample + suffix;
+        for (const run of ['redact', 'removeSecrets'] as const) {
+          const out = { redact, removeSecrets }[run](text).text;
+          const was = before[run](text).text;
+          if (out !== { redact, removeSecrets }[run](out).text) kept.push(`unstable ${run}: ${name}: ${text}`);
+          for (const c of [core, 'abcdefgh'])
+            if (out.includes(c) && !was.includes(c)) kept.push(`${run}: ${name}: ${text}: ${c}`);
+        }
+      }
+  expect(kept).toEqual([]);
+  for (const run of [redact, removeSecrets])
+    expect(run(`KEY=hunter2/${join('AKIA', 'ABCDEFGHIJKLMNOP')}(hello)`).text).toBe('KEY=[redacted](hello)');
+}, 60_000);
+
+test('secrets built inside secrets, each one uncovering the next, go whole and read the same the second time', () => {
+  // Each certificate fits in PEM_MAX only once the AWS key before the one inside it is taken out, so every run takes
+  // out one more. Past RUNS runs the message goes whole rather than come back still changing.
+  const [begin, end] = ['-----BEGIN CERTIFICATE-----', '-----END CERTIFICATE-----'];
+  for (const [fill, depth] of [
+    [19950, 3],
+    [19950, 12],
+    [19898, 8],
+  ] as const) {
+    let text = `${begin}inner${end}`;
+    for (let i = 0; i < depth; i++) text = begin + '!'.repeat(fill) + AWS + '.' + text + end;
+    for (const run of [redact, removeSecrets]) {
+      const once = run(text);
+      expect(once.text, `${fill} ${depth}`).not.toContain('K7MDENG');
+      expect(once.redacted).toBeGreaterThan(0);
+      expect(run(once.text)).toEqual({ text: once.text, redacted: 0 });
+      expect(removeSecrets(once.text).text).toBe(once.text);
+    }
+  }
+});
+
+test('a certificate counts as one block up to 20,000 characters from its BEGIN to the start of its END, as before', () => {
+  const [begin, end] = ['-----BEGIN CERTIFICATE-----', '-----END CERTIFICATE-----'];
+  const cert = (at: number) => begin + rep(rep('QUJD', 16) + '\n', 400).slice(0, at - begin.length) + end;
+  for (const run of [redact, removeSecrets]) {
+    expect(run(cert(20000)).text).toBe('[redacted]');
+    expect(run(cert(20001)).text).toBe(before[run === redact ? 'redact' : 'removeSecrets'](cert(20001)).text);
+  }
+});
+
+test('the count is above zero whenever a secret was taken out, even where a rule took in a [redacted] already there', () => {
+  for (const run of [redact, removeSecrets]) {
+    const out = run('http://u:abc[redacted][redacted]@ password=hunter2');
+    expect(out.text).toBe('http://u:[redacted]@ password=[redacted]');
+    expect(out.redacted).toBeGreaterThan(0);
+  }
+  for (const [, sample] of SECRETS) {
+    const out = removeSecrets(`note: ${sample}`);
+    expect(out.redacted > 0, sample).toBe(out.text !== `note: ${sample}`);
+  }
+});
+
 test('ordinary text, code, paths and commit ids are left alone', () => {
   const fine = [
     'Commit 3e012c8a1b2c3d4e5f60718293a4b5c6d7e8f901 touched /home/dev/shop/src/checkout/CouponStep.tsx and the max_tokens limit.',
@@ -201,6 +281,8 @@ test('ordinary text, code, paths and commit ids are left alone', () => {
     'src/components/utils/formatter/index/ok.ts and Users/rohit/Projects/KrnlOs/src',
     'Press the key to continue. The key is on the left.',
     'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa',
+    // Forty characters an AWS key could be, before a dot and a bracket that no rule left.
+    'import page from "src/ui/Logo2/v3/foo4/bar5/qux6/route7999.[id].tsx";',
     'a'.repeat(9000).replace(/(.{40})/g, '$1 ').trim(),
   ];
   for (const text of fine) expect(redact(text), text.slice(0, 60)).toEqual({ text, redacted: 0 });
@@ -239,6 +321,13 @@ test('hostile text costs time in line with its length', () => {
     // A value made of [redacted] read whole, and half of one again and again.
     markedValues: 'KEY=a[redacted]'.repeat(size / 15),
     halfMarks: 'KEY=a' + '[redacted'.repeat(size / 9),
+    // One small block after another: each one taken out used to copy all the text before it again.
+    adjacentBlocks: '-----BEGIN X-----x-----END X-----!'.repeat(size / 34),
+    // Secrets inside secrets that change on every run, until the message goes whole.
+    uncovering: Array.from({ length: 12 }).reduce<string>(
+      (x) => '-----BEGIN CERTIFICATE-----' + '!'.repeat(19950) + AWS + '.' + x + '-----END CERTIFICATE-----',
+      '-----BEGIN CERTIFICATE-----inner-----END CERTIFICATE-----',
+    ),
   };
   for (const [name, text] of Object.entries(shapes)) {
     const started = performance.now();
