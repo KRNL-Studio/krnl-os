@@ -297,6 +297,19 @@ test('the address and workspace come from the person, the project name and addre
   expect(w.standin.products[0].slug).toBe('cube-arena-2');
 });
 
+test('a new product starts in the zone the browser sent, and one this server does not know is left out (KOB-53)', async () => {
+  const w = await world();
+  await w.asha.action(api.whatChanged.enable, enableArgs(w, { timezone: 'Asia/Kolkata' }));
+  expect(w.standin.calls[0].args).toMatchObject({ slug: 'cube-arena', timezone: 'Asia/Kolkata' });
+  expect(w.standin.products[0].timezone).toBe('Asia/Kolkata');
+
+  const odd = await world();
+  const made = await odd.asha.action(api.whatChanged.enable, enableArgs(odd, { timezone: 'Mars/Olympus' }));
+  expect(made.slug).toBe('cube-arena');
+  expect(odd.standin.calls[0].args).not.toHaveProperty('timezone');
+  expect(odd.standin.products[0].timezone).toBe('UTC');
+});
+
 test.each([
   ['an address with capitals', { slug: 'Cube Arena' }],
   ['an address of one letter', { slug: 'a' }],

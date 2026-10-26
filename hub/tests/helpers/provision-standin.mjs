@@ -113,8 +113,18 @@ export function createStandin({ origin, krnlOrigin, secrets, enabled = true }) {
     return { workspaces: mine.map((w) => ({ id: w.id, name: w.name, products: liveIn(w.id).map((p) => ({ id: p.id, name: p.name, slug: p.slug, ...(p.krnlProject ? { krnlProject: p.krnlProject } : {}) })) })) };
   }
 
+  const knownZone = (zone) => {
+    if (typeof zone !== 'string' || zone.length > 100) return false;
+    try {
+      new Intl.DateTimeFormat('en-GB', { timeZone: zone });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
   function enable(who, input) {
-    const a = only(input, ['workspaceId', 'krnlProject', 'productId', 'name', 'slug']);
+    const a = only(input, ['workspaceId', 'krnlProject', 'productId', 'name', 'slug', 'timezone']);
     const project = only(a.krnlProject, ['id', 'name', 'url']);
     const krnlProject = { id: text200(project.id, 'krnlProject.id'), name: text200(project.name, 'krnlProject.name'), url: project.url };
     let urlOrigin = null;
@@ -124,6 +134,8 @@ export function createStandin({ origin, krnlOrigin, secrets, enabled = true }) {
     const productId = a.productId === undefined ? undefined : text200(a.productId, 'productId');
     const name = a.name === undefined ? undefined : text200(a.name, 'name');
     if (a.slug !== undefined && (typeof a.slug !== 'string' || a.slug.length > 100)) refuse('invalid_arguments', 'slug: invalid', 400);
+    // As product.create does: a zone it does not know is refused, and none is UTC (KOB-53).
+    if (a.timezone !== undefined && !knownZone(a.timezone)) refuse('invalid_arguments', 'data.timezone: Use a timezone such as Asia/Kolkata or Europe/London, or UTC', 400);
     ensurePersonal(who);
     owned(who, workspaceId);
     const live = liveIn(workspaceId);
@@ -147,7 +159,7 @@ export function createStandin({ origin, krnlOrigin, secrets, enabled = true }) {
         const who2 = holder.workspaceId === workspaceId ? 'is already used by another product in this workspace' : 'is taken by another workspace';
         refuse('conflict', `The address "${wanted}" ${who2}.${free ? ` Try "${free}".` : ''}`, 400);
       }
-      product = { id: `prod_${randomBytes(6).toString('hex')}`, workspaceId, name: name ?? krnlProject.name, slug: wanted, createdAt: Date.now() + products.length };
+      product = { id: `prod_${randomBytes(6).toString('hex')}`, workspaceId, name: name ?? krnlProject.name, slug: wanted, timezone: a.timezone ?? 'UTC', createdAt: Date.now() + products.length };
       products.push(product);
     }
     product.krnlProject = krnlProject;
@@ -189,7 +201,7 @@ export function createStandin({ origin, krnlOrigin, secrets, enabled = true }) {
     if (row.revokedAt) refuse('unauthorized', 'Token revoked', 401);
     if (body?.productId !== row.productId) refuse('forbidden', 'Product mismatch', 403);
     const product = products.find((p) => p.id === row.productId);
-    return { products: [{ id: product.id, name: product.name, slug: product.slug, timezone: 'UTC', autoPublishOnDeploy: false }], entries: [], releases: [], destinations: [], deliveries: [], audiences: [] };
+    return { products: [{ id: product.id, name: product.name, slug: product.slug, timezone: product.timezone ?? 'UTC', autoPublishOnDeploy: false }], entries: [], releases: [], destinations: [], deliveries: [], audiences: [] };
   }
 
   async function handle(request) {
