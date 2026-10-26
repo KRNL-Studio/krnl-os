@@ -285,6 +285,7 @@ async function validAssignee(ctx: QueryCtx, project: Doc<'projects'>, folderId: 
   if (!id) return undefined;
   const m = await ctx.db.get('members', id);
   if (!m || m.workspaceId !== project.workspaceId || m.removed) fail('bad_request', 'That person is not in this workspace');
+  if (m.archivedAt) fail('bad_request', `${m.name} is archived. Restore it on the Agents page to give it work.`);
   const theirs = access(ctx, m);
   if (!atLeast((await theirs.perms(project._id)).issues, 'view') || !(await theirs.open(folderId)))
     fail('bad_request', `${m.name} cannot see issues in ${project.name}${folderId ? ' in that folder' : ''}. Give them access first.`);
@@ -700,7 +701,8 @@ export async function commentOn(ctx: MutationCtx, me: Doc<'members'>, issueId: I
     const m = id ? await ctx.db.get('members', id) : null;
     if (m && m.workspaceId === issue.workspaceId) {
       names.set(m._id, m.name);
-      mentioned.push(m);
+      // An archived agent keeps its name in the comment and is told nothing (KOB-3).
+      if (!m.archivedAt) mentioned.push(m);
     }
   }
   const preview = plain(text, names);

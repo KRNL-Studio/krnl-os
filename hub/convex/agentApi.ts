@@ -143,11 +143,13 @@ async function agentOnKey(ctx: QueryCtx, key: Doc<'apiKeys'>, name: string) {
   if (existing) {
     if (existing.removed) fail('forbidden', `${clean} was removed from this workspace`);
     if (existing.agent?.keyId !== key._id) fail('forbidden', `${clean} belongs to another key`);
+    if (existing.archivedAt) fail('forbidden', ARCHIVED(clean));
   }
   return { key, clean, me: existing ?? null };
 }
 
 type Caller = { key: Doc<'apiKeys'>; clean: string; me: Doc<'members'> | null; run: Doc<'runs'> | null };
+const ARCHIVED = (name: string) => `${name} is archived here. An owner or admin can restore it on the Agents page.`;
 const RUN_OVER = 'This run has ended; its token no longer works';
 
 /** Who is calling: an agent on a device key, by the name it gives, or a run, by its own token. A run's
@@ -162,6 +164,7 @@ export async function callerFor(ctx: QueryCtx, tokenHash: string, name: string):
   const me = await ctx.db.get('members', run.agentId);
   const device = me && (await deviceFor(ctx, me));
   if (!me || !device || device.key._id !== run.deviceKeyId) fail('unauthorized', RUN_OVER);
+  if (me.archivedAt) fail('forbidden', ARCHIVED(me.name));
   const clean = name.trim().slice(0, 60);
   if (clean && clean !== me.name) fail('forbidden', `This run is ${me.name}; it cannot act as ${clean}`);
   sealTo(ctx, me, run);

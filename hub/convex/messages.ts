@@ -154,6 +154,8 @@ async function mentionsIn(ctx: MutationCtx, me: Doc<'members'>, channel: Doc<'ch
     if (!m || m.workspaceId !== me.workspaceId || m.removed) continue;
     out.mentions.push(m._id);
     out.names.set(m._id, m.name);
+    // An archived agent keeps its name in the text and is told nothing (KOB-3).
+    if (m.archivedAt) continue;
     if (await hears(ctx, folders, m, channel)) out.hear.push(m);
     else out.notTold.push({ id: m._id, name: m.name, canShare: canShare(me, m, channel) });
   }

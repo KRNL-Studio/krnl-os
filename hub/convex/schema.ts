@@ -363,6 +363,10 @@ export default defineSchema({
       }),
     ),
     removed: v.optional(v.boolean()),
+    // An agent an owner or admin put away (KOB-3): off the Agents page and the pickers, refused when a key
+    // calls with its name, its name kept on what it wrote. Restoring it clears both.
+    archivedAt: v.optional(v.number()),
+    archivedBy: v.optional(v.id('members')),
   })
     .index('by_workspaceId_and_kind', ['workspaceId', 'kind'])
     .index('by_workspaceId_and_name', ['workspaceId', 'name'])
