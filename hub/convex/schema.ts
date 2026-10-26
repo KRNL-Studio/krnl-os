@@ -614,8 +614,8 @@ export default defineSchema({
     startedAt: v.number(),
     finishedAt: v.optional(v.number()), // set once every workspace with errors has been told
     errors: v.number(), // how many errors it has told owners about; 0 on a day without any
-    // The workspaces told today, each at most once: one with new errors after it was told hears tomorrow.
-    // At most one a row of clientErrors, so at most MAX_CLIENT_ERRORS.
+    // The workspaces told today, each once: one with new errors after it was told hears tomorrow. It grows by
+    // up to 25 a run (DIGEST_BATCH) while the day's digest is going, and stops when the day is done.
     told: v.array(v.id('workspaces')),
   }).index('by_day', ['day']),
 

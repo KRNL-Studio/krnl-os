@@ -174,7 +174,8 @@ async function* ownersOf(ctx: MutationCtx, workspaceId: Id<'workspaces'>) {
  *
  * The job calls this every five minutes (/api/jobs). From the first call after DIGEST_HOUR_UTC each day,
  * each call tells up to DIGEST_BATCH workspaces that have errors waiting and have not been told today, and
- * the day's record keeps which have. Once none is left it returns null until the next day. A workspace is
+ * the day's record keeps which have. Once a call finds none left beyond its batch, the day is done and calls
+ * return null until the next day: a daily digest, so errors after that wait for tomorrow's. A workspace is
  * told at most once a day: errors it has after that wait for tomorrow's digest, whole.
  */
 export const digest = internalMutation({

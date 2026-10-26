@@ -432,10 +432,12 @@ function threw on purpose) is recorded by the server. Both land in the table `cl
 (`convex/clientErrors.ts`):
 
 - One row per error, by fingerprint (source, workspace, page or function, and the message with its
-  numbers flattened), with a count and first and last seen. Only the newest 1000 rows are kept.
+  numbers flattened), with a count and first and last seen. At most 1,000 rows are kept (which one
+  goes is below, under the digest).
 - Only the message (cut to 500 characters) and the page or function path are stored. Both are
   scrubbed first: addresses, ids and long tokens, query strings, and the value a validation error
-  quotes are replaced. No stack, no page content, no names. `workspaceId` is kept only when the sender is a
+  quotes are replaced. No stack and no page content, but a name in the message itself is kept: the
+  rules cannot tell one from other words. `workspaceId` is kept only when the sender is a
   member of it, so a report cannot name another workspace's id.
 - Limits: 10 reports a minute per person (per address when signed out), 4 KB a report, and a server
   instance reports the same server error once every 30 seconds, with how many it held back as the
@@ -471,15 +473,18 @@ five-minute `/api/jobs` cron at its first run after 03:00 UTC, 08:30 in India):
   Read the message in the table.
 - One run tells at most 25 workspaces. The next runs of the cron, five minutes apart, tell the rest.
   The day's row in `errorDigests` keeps which workspaces have been told, so each is told at most once a
-  day: errors it has after that wait for the next day. One not told yet is told in the next run,
-  however late in the day its errors come.
+  day: errors it has after that wait for the next day. Errors in one not told yet are picked up by the
+  next run while the day's digest is still going. Once a run finds nobody left to tell, the day is
+  done, and errors after that wait for the next day.
 - An error counts as told once a digest has run, sent or not, so a day without new errors sends
   nothing, and setting `ATLAS_ERRORS_WORKSPACE` later does not bring back old ones.
 - The table keeps 1,000 errors. When a new one pushes one out, it is the oldest one owners have heard
-  all of. Only when all 1,000 are waiting for a digest (a thousand new kinds of error in a day) does
-  the oldest go regardless.
-- The table `errorDigests` keeps the day each digest ran, for 90 days, so it runs once a day however
-  often the cron does.
+  all of. Only when every row has something untold (a new error, or one seen again since its digest)
+  does the oldest go regardless.
+- The first digest after this was turned on covers every error still in the table, with its whole
+  count.
+- The table `errorDigests` keeps each day the digest ran, with how many errors it told and the ids of
+  the workspaces it told, for 90 days.
 
 ## Backups
 

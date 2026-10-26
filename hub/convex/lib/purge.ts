@@ -366,7 +366,7 @@ export const cascade: Record<TableNames, Entry> = {
     parents: [inWorkspace('by_workspaceId')],
   },
   errorDigests: {
-    export: leftOut('the days the error digest ran: dates and counts only'),
+    export: leftOut('the days the error digest ran: dates, counts and the ids of the workspaces told'),
     parents: [],
     unowned: 'the days the error digest ran, for every workspace at once; a row names no person',
     references: { told: 'the workspaces told that day; one that is gone was told already, and the day goes after 90 days' },
