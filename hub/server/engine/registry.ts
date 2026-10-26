@@ -94,6 +94,7 @@ export const APP_NUMBERS: Record<string, number> = {
   databaseImports: 10250,
   databaseImportChunks: 10251,
   releaseFeeds: 10260,
+  releaseFeedQueue: 10261,
 };
 // Tables added to the app's schema after the move get numbers from here up.
 const NEXT_APP_NUMBER = 10100;

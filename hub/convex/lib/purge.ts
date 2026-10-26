@@ -239,6 +239,10 @@ export const cascade: Record<TableNames, Entry> = {
     export: workspaceRows(),
     parents: [under('projects', 'by_projectId_and_productId', 'projectId'), under('githubRepos', 'by_githubRepoId_and_productId', 'githubRepoId')],
   },
+  releaseFeedQueue: {
+    export: leftOut('changes on their way to what changed?, which GitHub and what changed? both keep'),
+    parents: [under('releaseFeeds', 'by_feedId_and_state', 'feedId')],
+  },
   githubLinks: {
     export: workspaceRows(),
     parents: [

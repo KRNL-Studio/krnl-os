@@ -14,7 +14,7 @@ const key = fs.readFileSync(process.env.ATLAS_VERIFY_FIXTURE_KEY);
 const cert = fs.readFileSync(process.env.ATLAS_VERIFY_WHAT_CHANGED_CA);
 const DB = process.env.ATLAS_TEST_DATABASE_URL ?? 'postgres://postgres:postgres@127.0.0.1:54329/postgres';
 // Their table numbers, from hub/server/engine/registry.ts.
-const NUMBERS = { githubInstallations: 10180, githubRepos: 10181 };
+const NUMBERS = { githubInstallations: 10180, githubRepos: 10181, releaseFeedQueue: 10261 };
 
 export default async ({ page, url, state, settle, shot, rpc }) => {
   const { projectId, workspaceId } = state.ids;
@@ -23,13 +23,21 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
   const standin = createStandin({ origin: ORIGIN, krnlOrigin: new URL(state.url).origin, secrets: [fixtureSecret(ORIGIN)] });
   const personal = standin.personalId('verify.owner@example.com');
   standin.addWorkspace(personal, 'Verify workspace', [sub]);
+  // What the hub sent as GitHub. The stand-in knows neither command, so the proxy answers them as what changed? does.
+  const said = [];
   const server = https.createServer({ key, cert }, (req, res) => {
     const chunks = [];
     req.on('data', (c) => chunks.push(c));
     req.on('end', async () => {
       const body = Buffer.concat(chunks);
-      let command;
-      try { command = JSON.parse(body.toString()).command; } catch {}
+      let command, args;
+      try { ({ command, args } = JSON.parse(body.toString())); } catch {}
+      if (command === 'github.capture' || command === 'github.feed') {
+        said.push({ command, args });
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true, data: command === 'github.feed' ? { repository: args.repository } : { captured: 1, already: 0, bots: 0, skipped: 0 } }));
+        return;
+      }
       const response = await standin.handle(new Request(`${ORIGIN}${req.url}`, { method: req.method, headers: req.headers, body }));
       let text = await response.text();
       // The product lists one of the two repositories, so the other shows the hint.
@@ -92,18 +100,56 @@ export default async ({ page, url, state, settle, shot, rpc }) => {
     await region().getByText('2 of 2 repositories send to the log').waitFor();
     await region().getByRole('button', { name: 'Choose' }).click();
     check((await site.inputValue()) === 'pulls' && (await tools.inputValue()) === 'pushes', 'the choices did not survive a reload');
+    const feedWords = () => said.filter((c) => c.command === 'github.feed').map((c) => `${c.args.repository} ${c.args.on}`).sort().join(', ');
+    check(feedWords() === 'krnl/site true, krnl/tools true', `what changed? was told ${feedWords()}`);
+
+    // One change what changed? stopped taking and one on its way, as a long outage leaves them.
+    const [feed] = await sql.unsafe(`select id from ${state.schema}.documents where tbl = 'releaseFeeds' and doc->>'githubRepoId' = $1`, [rows[1].id]);
+    const capture = { repository: 'krnl/site', event: 'pull', pull: { number: 7, title: 'Faster search', body: '', url: 'https://github.com/krnl/site/pull/7', mergedAt: now } };
+    for (const [st, tries] of [['stopped', 5], ['waiting', 1]]) {
+      const r = doc('releaseFeedQueue', { workspaceId, projectId, feedId: feed.id, capture, state: st, tries });
+      await sql.unsafe(`insert into ${state.schema}.documents (id, tbl, creation_time, doc) values ($1, $2, $3, $4::text::jsonb)`, [r.id, r.tbl, r.creation_time, JSON.stringify(r.doc)]);
+    }
+    await page.reload();
+    await settle();
+    await region().getByRole('button', { name: 'Choose' }).click();
+    await region().getByText('One change on the way.').waitFor();
+    await region().getByText('One change wasn’t sent.').waitFor();
+    const sendAgain = region().getByRole('button', { name: 'Send again from krnl/site' });
+    await sendAgain.waitFor();
+    check((await region().getByRole('button', { name: /^Send again/ }).count()) === 1, 'only krnl/site has a change to send again');
+    await shot('feeds-stopped');
+    await sendAgain.click();
+    await page.getByText('One change from krnl/site on the way again.').waitFor();
+    let sent;
+    for (let i = 0; i < 40 && !sent; i++) {
+      const cur = (await rpc('query', 'releaseFeeds:list', { projectId, productId })).repos.find((r) => r.fullName === 'krnl/site');
+      if (cur.stopped === 0 && cur.last?.ok) sent = cur;
+      else await page.waitForTimeout(250);
+    }
+    check(sent && sent.waiting === 1 && sent.last.message === '1 captured.', `after Send again the server says ${JSON.stringify(sent)}`);
+    const captured = said.filter((c) => c.command === 'github.capture');
+    check(captured.length === 1 && captured[0].args.capture.pull.number === 7, `what changed? got ${JSON.stringify(captured)}`);
+    await page.reload();
+    await settle();
+    await region().getByRole('button', { name: 'Choose' }).click();
+    await region().getByText(/Last sent .*: 1 captured\./).waitFor();
+    check((await region().getByText('One change wasn’t sent.').count()) === 0, 'the stopped change is still shown after Send again');
+    await shot('feeds-sent-again');
 
     await tools.selectOption('off');
     await page.getByText('krnl/tools sends nothing now.').waitFor();
     const after = await rpc('query', 'releaseFeeds:list', { projectId, productId });
     check(after.repos.find((r) => r.fullName === 'krnl/tools').mode === 'off', 'turning a repository off did not save');
+    for (let i = 0; i < 40 && !feedWords().includes('krnl/tools false'); i++) await page.waitForTimeout(250);
+    check(feedWords() === 'krnl/site true, krnl/tools false, krnl/tools true', `what changed? was told ${feedWords()}`);
     const overflow = await page.evaluate(() => document.documentElement.scrollWidth - window.innerWidth);
     check(overflow <= 0, `the page scrolls sideways by ${overflow}px`);
     await shot('feeds-one-off');
     console.error('feeds journey ok');
   } finally {
     for (const p of (await rpc('query', 'whatChanged:status', { projectId })).products) await rpc('action', 'whatChanged:unlink', { projectId, productId: p.productId }).catch(() => {});
-    await sql.unsafe(`delete from ${state.schema}.documents where tbl in ('githubRepos', 'githubInstallations', 'releaseFeeds')`).catch(() => {});
+    await sql.unsafe(`delete from ${state.schema}.documents where tbl in ('githubRepos', 'githubInstallations', 'releaseFeeds', 'releaseFeedQueue')`).catch(() => {});
     await sql.end();
     await new Promise((r) => { server.closeAllConnections?.(); server.close(r); });
   }

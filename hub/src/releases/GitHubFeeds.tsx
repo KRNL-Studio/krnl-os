@@ -32,6 +32,7 @@ export function GitHubFeeds({
   const target = wc.current;
   const feeds = useQuery(api.releaseFeeds.list, target ? { projectId, productId: target.productId } : 'skip');
   const setFeed = useMutation(api.releaseFeeds.set);
+  const retry = useMutation(api.releaseFeeds.retry);
   const [saving, setSaving] = useState<string | null>(null);
   const [open, setOpen] = useState(false);
   if (!target || !feeds || (!feeds.repos.length && !feeds.canManage)) return null;
@@ -48,6 +49,19 @@ export function GitHubFeeds({
           ? `${fullName} sends nothing now.`
           : `${fullName} sends ${mode === 'pulls' ? 'merged pull requests' : 'pushes'} to ${log}.`,
       );
+    } catch (e) {
+      toast.error((e as Error).message);
+    } finally {
+      setSaving(null);
+    }
+  }
+
+  async function sendAgain(githubRepoId: Id<'githubRepos'>, fullName: string) {
+    if (!target) return;
+    setSaving(githubRepoId);
+    try {
+      const n = await retry({ projectId, productId: target.productId, githubRepoId });
+      toast.success(`${n === 1 ? 'One change' : `${n} changes`} from ${fullName} on the way again.`);
     } catch (e) {
       toast.error((e as Error).message);
     } finally {
@@ -93,14 +107,37 @@ export function GitHubFeeds({
                       <p className="truncate font-mono text-sm">{r.fullName}</p>
                       {r.last ? (
                         <p className={cn('text-xs', r.last.ok ? 'text-muted-foreground' : 'text-status-blocked-fg')}>
-                          {r.last.ok ? 'Last sent' : 'Refused'} {ago(r.last.at)}: {r.last.message}
+                          {r.last.ok ? 'Last sent' : 'Not sent'} {ago(r.last.at)}: {r.last.message}
                         </p>
-                      ) : r.mode !== 'off' ? (
+                      ) : r.mode !== 'off' && !r.waiting && !r.stopped ? (
                         <p className="text-xs text-muted-foreground">
                           Nothing sent yet. The next {r.mode === 'pulls' ? 'merge' : `push to ${r.defaultBranch}`} goes
                           to {log}.
                         </p>
                       ) : null}
+                      {r.waiting > 0 && (
+                        <p className="text-xs text-muted-foreground">
+                          {r.waiting === 1 ? 'One change' : `${r.waiting} changes`} on the way.
+                        </p>
+                      )}
+                      {r.stopped > 0 && (
+                        <p className="flex flex-wrap items-center gap-x-2 text-xs">
+                          <span className="text-status-blocked-fg">
+                            {r.stopped === 1 ? 'One change wasn’t sent.' : `${r.stopped} changes weren’t sent.`}
+                          </span>
+                          {feeds.canManage && (
+                            <Button
+                              variant="outline"
+                              size="xs"
+                              aria-label={`Send again from ${r.fullName}`}
+                              disabled={saving !== null}
+                              onClick={() => void sendAgain(r.githubRepoId, r.fullName)}
+                            >
+                              Send again
+                            </Button>
+                          )}
+                        </p>
+                      )}
                       {unlisted && (
                         <p className="text-xs text-warning-fg">
                           {productLabel(target)} doesn’t list this repository, so it refuses what it sends. Add it to

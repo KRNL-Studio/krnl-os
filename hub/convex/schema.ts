@@ -691,6 +691,18 @@ export default defineSchema({
     .index('by_projectId_and_productId', ['projectId', 'productId'])
     .index('by_githubRepoId_and_productId', ['githubRepoId', 'productId']),
 
+  // A change on its way from the GitHub App to a what changed? product (KOB-44). Tried again when what changed? could not
+  // be reached, and kept once it stops, for Send again.
+  releaseFeedQueue: defineTable({
+    workspaceId: v.id('workspaces'),
+    projectId: v.id('projects'),
+    feedId: v.id('releaseFeeds'),
+    // what changed?'s capture shape, built by releaseFeeds.captureOf from a signed GitHub delivery.
+    capture: v.any(),
+    state: v.union(v.literal('waiting'), v.literal('stopped')),
+    tries: v.number(),
+  }).index('by_feedId_and_state', ['feedId', 'state']),
+
   // A pull request, commit or imported GitHub issue linked to an Atlas issue.
   githubLinks: defineTable({
     workspaceId: v.id('workspaces'),

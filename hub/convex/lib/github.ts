@@ -220,6 +220,8 @@ export type Digest =
       commits: { sha: string; message: string; url: string; author?: string; at: number }[];
       /** Commits the push had beyond the ones kept here. */
       dropped?: number;
+      /** GitHub sent as many commits as it ever puts in one push, so there may have been more that it never counted. */
+      capped?: boolean;
     }
   | {
       kind: 'release';
@@ -238,6 +240,9 @@ export type Digest =
   | { kind: 'checks'; installationId: number; repo: RepoRef; headSha: string; checks: Checks; pulls: number[] }
   | { kind: 'installation'; installationId: number; action: 'deleted' | 'suspend' | 'unsuspend' }
   | { kind: 'repos'; installationId: number; removed: number[] };
+
+/** The most commits GitHub puts in one push delivery. */
+const GITHUB_PUSH_MAX = 2048;
 
 type Any = Record<string, any>; // a webhook payload, checked field by field below
 const str = (x: unknown, max = 500) => (typeof x === 'string' ? x.slice(0, max) : '');
@@ -315,6 +320,7 @@ export function digest(event: string, p: Any): Digest | null {
       branch: ref.slice('refs/heads/'.length),
       commits: commits.filter((c: { sha: string }) => c.sha),
       ...(all > commits.length ? { dropped: all - commits.length } : {}),
+      ...(all >= GITHUB_PUSH_MAX ? { capped: true } : {}),
     };
   }
   if (event === 'release') {

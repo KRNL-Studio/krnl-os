@@ -116,6 +116,7 @@ const ARGS: Record<string, { why: string; args: (pool: Pool) => Record<string, u
   'presence:room': { why: 'takes a workspace id as the room name', args: (p) => ({ roomId: p.workspaces }) },
   'releaseFeeds:list': { why: 'wants a product the project links', args: (p) => ({ projectId: p.projects, productId: FEED_PRODUCT }) },
   'releaseFeeds:set': { why: 'wants a product the project links', args: (p) => ({ projectId: p.projects, productId: FEED_PRODUCT, githubRepoId: p.githubRepos, mode: 'pushes' }) },
+  'releaseFeeds:retry': { why: 'wants a repository that sends to a product the project links', args: (p) => ({ projectId: p.projects, productId: FEED_PRODUCT, githubRepoId: p.githubRepos }) },
 };
 
 /** What a call left behind or brought back, for `judge`. */

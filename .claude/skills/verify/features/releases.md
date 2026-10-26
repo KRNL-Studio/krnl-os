@@ -30,8 +30,12 @@ viewer/editor/publisher ceilings, live membership removal and blocked administra
 - **From GitHub** (KOB-44), on the Log tab: `region "From GitHub"` with a summary ("2 of 2 repositories send to
   the log") and **Choose** (**Show** for someone who is not an owner or admin, with the choices disabled). Each of
   the project's GitHub repositories has `combobox "What <owner/repo> sends"`: Nothing, Merged pull requests, or
-  Pushes to <its default branch>. Under it: what was last sent or refused, or what goes next, and a warning when the
-  product does not list that repository (what changed? refuses it). With no repository, **Connect GitHub** opens
+  Pushes to <its default branch>. Under it: what was last sent ("Last sent …") or not ("Not sent …"), or what goes
+  next; "N changes on the way." while what changed? is being tried again; "N changes weren't sent." once it stopped
+  trying, with **Send again** (`button "Send again from <owner/repo>"`, owners and admins) that returns how many it
+  sent again; and a warning when the product does not list that repository (what changed? refuses it). Each change
+  waits in `releaseFeedQueue` until what changed? answers: tried again 5 times over about ten hours while it cannot
+  be reached, stopped at once when it refuses. With no repository, **Connect GitHub** opens
   `changelog?github=manage`. `releaseFeeds:list` reads it back. What the App forwards is tested in
   `convex/releaseFeeds.test.ts`; `features/releases/github-feeds.mjs` drives the panel (certificate setup as in
   **Link errors**). Connecting a repository needs GitHub, so that journey writes two repositories into the

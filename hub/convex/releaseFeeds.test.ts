@@ -1,8 +1,9 @@
 import { createHmac } from 'node:crypto';
 import { afterEach, expect, test, vi } from 'vitest';
-import { api } from './_generated/api';
+import { api, internal } from './_generated/api';
 import type { Id } from './_generated/dataModel';
 import { setup, signIn } from '../tests/setup';
+import { linksOf } from './whatChanged';
 
 // What the KRNL OS GitHub App hands on to a linked what changed? product (KOB-44).
 
@@ -57,13 +58,21 @@ async function world() {
     });
   });
 
-  // what changed?: links answer with the product; github.capture answers with `reply`.
+  // what changed?: github.capture answers with `reply`, github.feed with `feedReply`, and a link with the product.
   const sent: Sent[] = [];
-  const state = { reply: { ok: true, data: { captured: 1, already: 0, bots: 0, skipped: 0 } } as unknown };
+  const announced: { productId: string; repository: string; on: boolean }[] = [];
+  const state = {
+    reply: { ok: true, data: { captured: 1, already: 0, bots: 0, skipped: 0 } } as unknown,
+    feedReply: { ok: true, data: { repository: REPO.full_name } } as unknown,
+  };
   vi.stubGlobal('fetch', async (url: unknown, init: RequestInit) => {
     if (!String(url).startsWith('https://changes.example.com/')) throw new Error(`unexpected fetch ${String(url)}`);
     if (typeof init.body !== 'string') throw new Error('Expected JSON request body');
     const body = JSON.parse(init.body);
+    if (body.command === 'github.feed') {
+      announced.push({ productId: body.productId, repository: body.args.repository, on: body.args.on });
+      return Response.json(state.feedReply);
+    }
     if (body.command !== 'github.capture')
       return Response.json({ ok: true, data: { products: [{ id: 'tool-product' }] } });
     expect(new Headers(init.headers).get('authorization')).toBe('Bearer scoped-secret');
@@ -116,8 +125,50 @@ async function world() {
   const choose = (mode: 'off' | 'pulls' | 'pushes', id: Id<'githubRepos'> = repoId) =>
     owner.mutation(api.releaseFeeds.set, { projectId, productId: 'tool-product', githubRepoId: id, mode });
   const feeds = () => owner.query(api.releaseFeeds.list, { projectId, productId: 'tool-product' });
-  return { t, owner, editor, outsider, workspaceId, projectId, ownerId, repoId, sent, state, send, choose, feeds };
+  const queue = () => t.run((ctx) => ctx.db.query('releaseFeedQueue').take(200));
+  /** The job a retry left for later, run now. */
+  const tryAgain = (queueId: Id<'releaseFeedQueue'>) => owner.action(internal.releaseFeeds.forward, { queueId });
+  const finish = () => t.finishAllScheduledFunctions(() => {});
+  return {
+    t,
+    owner,
+    editor,
+    outsider,
+    workspaceId,
+    projectId,
+    ownerId,
+    repoId,
+    sent,
+    announced,
+    state,
+    send,
+    choose,
+    feeds,
+    queue,
+    tryAgain,
+    finish,
+  };
 }
+
+const UNREACHABLE = {
+  ok: false,
+  error: { code: 'service_unreachable', message: 'what changed? could not be reached.' },
+};
+const CAPTURED = { ok: true, data: { captured: 1, already: 0, bots: 0, skipped: 0 } };
+const repoRow = (w: Awaited<ReturnType<typeof world>>, projectId = w.projectId, repoId = REPO.id) =>
+  w.t.run((ctx) =>
+    ctx.db.insert('githubRepos', {
+      workspaceId: w.workspaceId,
+      projectId,
+      installationId: INSTALLATION,
+      repoId,
+      fullName: repoId === REPO.id ? REPO.full_name : `krnl/repo-${repoId}`,
+      defaultBranch: 'main',
+      private: true,
+      automation: false,
+      addedBy: w.ownerId,
+    }),
+  );
 
 const merged = (o: { action?: string; merged?: boolean; number?: number } = {}) => ({
   action: o.action ?? 'closed',
@@ -194,10 +245,12 @@ test('a repository sends merged pull requests to the product as GitHub, and noth
     error: { code: 'forbidden', message: 'krnl/tool is not one of this product’s repositories.' },
   };
   await w.send('pull_request', merged({ number: 10 }));
-  expect((await w.feeds())!.repos[0].last).toMatchObject({
-    ok: false,
-    message: 'krnl/tool is not one of this product’s repositories.',
+  expect((await w.feeds())!.repos[0]).toMatchObject({
+    waiting: 0,
+    stopped: 1,
+    last: { ok: false, message: 'krnl/tool is not one of this product’s repositories.' },
   });
+  expect(await w.queue()).toMatchObject([{ state: 'stopped', tries: 0 }]);
 });
 
 test('pushes go only from the default branch, with how many commits GitHub left out', async () => {
@@ -252,19 +305,7 @@ test('only owners and admins choose; members see; outsiders and other products g
 
   // A repository of another project cannot be pointed at this product.
   const otherProject = await w.owner.mutation(api.projects.create, { workspaceId: w.workspaceId, name: 'Other' });
-  const elsewhere = await w.t.run((ctx) =>
-    ctx.db.insert('githubRepos', {
-      workspaceId: w.workspaceId,
-      projectId: otherProject,
-      installationId: INSTALLATION,
-      repoId: 502,
-      fullName: 'krnl/other',
-      defaultBranch: 'main',
-      private: true,
-      automation: false,
-      addedBy: w.ownerId,
-    }),
-  );
+  const elsewhere = await repoRow(w, otherProject, 502);
   await expect(w.choose('pulls', elsewhere)).rejects.toThrow('not connected to this project');
 });
 
@@ -275,49 +316,202 @@ test('the same repository installed for another account sends nothing here', asy
   expect(w.sent).toHaveLength(0);
 });
 
-test('a feed goes with its repository, its product link and its installation', async () => {
+test('a feed goes with its repository, its product link and its installation, with the changes it holds', async () => {
   const w = await world();
-  const count = () => w.t.run(async (ctx) => (await ctx.db.query('releaseFeeds').take(10)).length);
+  const count = () =>
+    w.t.run(async (ctx) => [
+      (await ctx.db.query('releaseFeeds').take(10)).length,
+      (await ctx.db.query('releaseFeedQueue').take(10)).length,
+    ]);
+  /** One change what changed? keeps refusing, so it stays with the feed. */
+  const stall = async () => {
+    w.state.reply = { ok: false, error: { code: 'forbidden', message: 'Not today.' } };
+    await w.send('pull_request', merged());
+    expect(await count()).toEqual([1, 1]);
+  };
 
   await w.choose('pulls');
+  await stall();
   await w.choose('off');
-  expect(await count()).toBe(0);
+  expect(await count()).toEqual([0, 0]);
 
+  await w.choose('pulls');
+  await stall();
+  await w.owner.mutation(api.github.unlinkRepo, { id: w.repoId });
+  expect(await count()).toEqual([0, 0]);
+
+  await w.choose('pulls', await repoRow(w));
+  await stall();
+  await w.send('installation_repositories', { action: 'removed', repositories_removed: [{ id: REPO.id }] });
+  expect(await count()).toEqual([0, 0]);
+
+  await w.choose('pulls', await repoRow(w));
+  await stall();
+  await w.owner.action(api.whatChanged.unlink, { projectId: w.projectId });
+  expect(await count()).toEqual([0, 0]);
+});
+
+test('a change what changed? cannot take yet waits, is tried five more times, then waits for Send again', async () => {
+  const w = await world();
+  await w.choose('pulls');
+  w.state.reply = UNREACHABLE;
+  await w.send('pull_request', merged());
+  const [row] = await w.queue();
+  expect(row).toMatchObject({ state: 'waiting', tries: 1 });
+  expect((await w.feeds())!.repos[0]).toMatchObject({
+    waiting: 1,
+    stopped: 0,
+    last: { ok: false, message: 'what changed? could not be reached. Trying again in a minute.' },
+  });
+
+  // The next try gets through.
+  w.state.reply = CAPTURED;
+  await w.tryAgain(row._id);
+  expect(await w.queue()).toEqual([]);
+  expect(w.sent).toHaveLength(2);
+  expect((await w.feeds())!.repos[0]).toMatchObject({
+    waiting: 0,
+    stopped: 0,
+    last: { ok: true, message: '1 captured.' },
+  });
+
+  // One that never gets through stops after the first try and five more.
+  w.state.reply = UNREACHABLE;
+  await w.send('pull_request', merged({ number: 10 }));
+  const [next] = await w.queue();
+  for (let i = 0; i < 5; i++) await w.tryAgain(next._id);
+  expect(await w.queue()).toMatchObject([{ state: 'stopped', tries: 5 }]);
+  expect(w.sent).toHaveLength(8);
+  await w.tryAgain(next._id); // a job left over from before it stopped sends nothing
+  expect(w.sent).toHaveLength(8);
+  expect((await w.feeds())!.repos[0]).toMatchObject({
+    waiting: 0,
+    stopped: 1,
+    last: { ok: false, message: 'what changed? could not be reached.' },
+  });
+
+  const again = { projectId: w.projectId, productId: 'tool-product', githubRepoId: w.repoId };
+  await expect(w.editor.mutation(api.releaseFeeds.retry, again)).rejects.toThrow('Only an owner or admin');
+  w.state.reply = CAPTURED;
+  expect(await w.owner.mutation(api.releaseFeeds.retry, again)).toBe(1);
+  await w.finish();
+  expect(w.sent).toHaveLength(9);
+  expect(w.sent[8].args.capture).toMatchObject({ event: 'pull', pull: { number: 10 } });
+  expect(await w.queue()).toEqual([]);
+  expect((await w.feeds())!.repos[0]).toMatchObject({ waiting: 0, stopped: 0 });
+});
+
+test('a feed holds at most 100 changes for what changed?, and says so when it leaves one out', async () => {
+  const w = await world();
+  await w.choose('pulls');
+  await w.t.run(async (ctx) => {
+    const feed = (await ctx.db.query('releaseFeeds').take(1))[0];
+    for (let i = 0; i < 100; i++)
+      await ctx.db.insert('releaseFeedQueue', {
+        workspaceId: w.workspaceId,
+        projectId: w.projectId,
+        feedId: feed._id,
+        capture: {},
+        state: i % 2 ? 'waiting' : 'stopped',
+        tries: 0,
+      });
+  });
+  await w.send('pull_request', merged());
+  expect(w.sent).toHaveLength(0);
+  expect((await w.feeds())!.repos[0]).toMatchObject({
+    waiting: 50,
+    stopped: 50,
+    last: { ok: false, message: expect.stringContaining('100 changes are already waiting for what changed?') },
+  });
+});
+
+test('a repository sends to every product that asks for it, past the first fifty', async () => {
+  const w = await world();
+  const products = Array.from({ length: 51 }, (_, i) => `product-${i}`);
+  await w.t.run(async (ctx) => {
+    const [link] = linksOf((await ctx.db.get('projects', w.projectId))!);
+    await ctx.db.patch('projects', w.projectId, { whatChanged: products.map((productId) => ({ ...link, productId })) });
+    for (const productId of products)
+      await ctx.db.insert('releaseFeeds', {
+        workspaceId: w.workspaceId,
+        projectId: w.projectId,
+        productId,
+        githubRepoId: w.repoId,
+        repoId: REPO.id,
+        mode: 'pulls',
+        addedBy: w.ownerId,
+      });
+  });
+  await w.send('pull_request', merged());
+  expect(w.sent.map((s) => s.productId).sort()).toEqual([...products].sort());
+});
+
+test('pushes follow the default branch GitHub names in the delivery, so a rename is followed at once', async () => {
+  const w = await world();
+  await w.choose('pushes');
+  const renamed = { ...REPO, default_branch: 'trunk' };
+  await w.send('push', { ...push('refs/heads/main', 1), repository: renamed });
+  expect(w.sent).toHaveLength(0);
+  await w.send('push', { ...push('refs/heads/trunk', 1), repository: renamed });
+  expect(w.sent).toHaveLength(1);
+  expect((await w.feeds())!.repos[0].defaultBranch).toBe('trunk');
+});
+
+test('a push too big for what changed? has its messages shortened, and one as big as GitHub sends says so', async () => {
+  const w = await world();
+  await w.choose('pushes');
+  const long = push('refs/heads/main', 100);
+  for (const c of long.commits) c.message = '😀'.repeat(2500);
+  await w.send('push', long);
+  const capture = w.sent[0].args.capture as { commits: { sha: string; message: string }[] };
+  expect(new TextEncoder().encode(JSON.stringify(capture)).length).toBeLessThanOrEqual(200 * 1024);
+  expect(capture.commits).toHaveLength(100);
+  for (const c of capture.commits) {
+    expect(c.message.length).toBeGreaterThan(100);
+    expect(c.message).not.toMatch(/[\uD800-\uDBFF](?![\uDC00-\uDFFF])|(?<![\uD800-\uDBFF])[\uDC00-\uDFFF]/); // no half character
+  }
+
+  await w.send('push', push('refs/heads/main', 2048));
+  expect(w.sent[1].args.capture).toMatchObject({ dropped: 1948, capped: true });
+  expect((w.sent[1].args.capture as { commits: unknown[] }).commits).toHaveLength(100);
+  await w.send('push', push('refs/heads/main', 2047));
+  expect(w.sent[2].args.capture).not.toHaveProperty('capped');
+});
+
+test('what changed? is told when a repository starts and stops coming through KRNL OS', async () => {
+  const w = await world();
+  const word = (on: boolean) => ({ productId: 'tool-product', repository: 'krnl/tool', on });
+  await w.choose('pulls');
+  await w.finish();
+  expect(w.announced).toEqual([word(true)]);
+  await w.choose('pushes'); // still through KRNL OS: nothing to tell
+  await w.choose('off');
+  await w.finish();
+  expect(w.announced).toEqual([word(true), word(false)]);
   await w.choose('pulls');
   await w.owner.mutation(api.github.unlinkRepo, { id: w.repoId });
-  expect(await count()).toBe(0);
+  await w.finish();
+  expect(w.announced).toEqual([word(true), word(false), word(true), word(false)]);
 
-  const again = await w.t.run((ctx) =>
-    ctx.db.insert('githubRepos', {
-      workspaceId: w.workspaceId,
-      projectId: w.projectId,
-      installationId: INSTALLATION,
-      repoId: REPO.id,
-      fullName: REPO.full_name,
-      defaultBranch: 'main',
-      private: true,
-      automation: false,
-      addedBy: w.ownerId,
-    }),
-  );
+  // Unreachable, the word is tried again later; refused, the feed says what that leaves.
+  w.state.feedReply = UNREACHABLE;
+  const again = await repoRow(w);
   await w.choose('pulls', again);
-  await w.send('installation_repositories', { action: 'removed', repositories_removed: [{ id: REPO.id }] });
-  expect(await count()).toBe(0);
+  await w.finish();
+  expect(w.announced).toHaveLength(5);
+  expect((await w.feeds())!.repos[0].last).toBeUndefined();
+  await w.choose('off', again);
+  w.state.feedReply = { ok: false, error: { code: 'forbidden', message: 'This key cannot say that.' } };
+  await w.choose('pulls', again);
+  await w.finish();
+  expect((await w.feeds())!.repos[0].last).toMatchObject({
+    ok: false,
+    message: expect.stringContaining('what changed? was not told that krnl/tool now comes through KRNL OS'),
+  });
 
-  const third = await w.t.run((ctx) =>
-    ctx.db.insert('githubRepos', {
-      workspaceId: w.workspaceId,
-      projectId: w.projectId,
-      installationId: INSTALLATION,
-      repoId: REPO.id,
-      fullName: REPO.full_name,
-      defaultBranch: 'main',
-      private: true,
-      automation: false,
-      addedBy: w.ownerId,
-    }),
-  );
-  await w.choose('pulls', third);
+  // Once the product's link is gone there is nobody to tell.
+  const told = w.announced.length;
   await w.owner.action(api.whatChanged.unlink, { projectId: w.projectId });
-  expect(await count()).toBe(0);
+  await w.finish();
+  expect(w.announced).toHaveLength(told);
 });
