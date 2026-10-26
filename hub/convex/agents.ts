@@ -21,21 +21,23 @@ async function hostFor(ctx: MutationCtx, workspaceId: Id<'workspaces'>, hostId: 
 /** How many of an agent's runs are read, at most, to tell that none still holds its device. */
 const HOLD_SCAN = 1000;
 
-/** Whether a run of this agent still holds its device (`heldRun`): running, stopped but not yet stopped there, or
- *  ended with its processes still going. The first two are the runs not yet ended or let go of, read straight from
- *  an index, so however many runs ended before cannot hide one. The last are someone else's runs, which keep the
- *  device they hold in `heldOn` until they are let go of. Should the device hold more of other agents' runs than the
- *  read can check, it says it could not tell. */
+/** Whether a run of this agent still holds its device (`heldRun`). A held run is one not let go of that either has a
+ *  release secret (its runner lets go of it, however long ago it ended and whichever key it was claimed with), or
+ *  has not ended (running, or stopped but not yet stopped there). Each is read straight from an index by agent, so
+ *  however many runs ended before cannot hide one, and pairing the device again or moving the agent does not either.
+ *  Every row the reads reach is held, so the scan cap is only a guard: past it, it says it could not tell. */
 async function holdsRun(ctx: MutationCtx, agent: Doc<'members'>): Promise<'held' | 'free' | 'unknown'> {
-  const open = (status: 'running' | 'cancelled') =>
-    ctx.db
-      .query('runs')
-      .withIndex('by_agentId_and_status_and_endedAt_and_releasedAt', (q) =>
-        q.eq('agentId', agent._id).eq('status', status).eq('endedAt', undefined).eq('releasedAt', undefined),
-      );
-  const reads = [open('running'), open('cancelled'), ...(agent.agent?.keyId ? [ctx.db.query('runs').withIndex('by_heldOn', (q) => q.eq('heldOn', agent.agent!.keyId))] : [])];
+  const index = 'by_agentId_and_releasedAt_and_releaseHash_and_status_and_endedAt';
+  const reads = [
+    ctx.db.query('runs').withIndex(index, (q) => q.eq('agentId', agent._id).eq('releasedAt', undefined).gt('releaseHash', undefined)),
+    ...(['running', 'cancelled'] as const).map((status) =>
+      ctx.db
+        .query('runs')
+        .withIndex(index, (q) => q.eq('agentId', agent._id).eq('releasedAt', undefined).eq('releaseHash', undefined).eq('status', status).eq('endedAt', undefined)),
+    ),
+  ];
   for (const read of reads) {
-    const { rows, truncated } = await takeVisible(read, 1, (r) => r.agentId === agent._id && heldRun(r), HOLD_SCAN);
+    const { rows, truncated } = await takeVisible(read, 1, heldRun, HOLD_SCAN);
     if (rows.length) return 'held';
     if (truncated) return 'unknown';
   }

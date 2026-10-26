@@ -15,7 +15,7 @@ async function world() {
   const owner = await signIn(t, 'Rohit');
   const ws = await owner.mutation(api.workspaces.create, { name: 'KRNL' });
   const projectId = await owner.mutation(api.projects.create, { workspaceId: ws, name: 'Site' });
-  const { key } = await owner.mutation(api.keys.create, { workspaceId: ws, label: 'MacBook' });
+  const { id: keyId, key } = await owner.mutation(api.keys.create, { workspaceId: ws, label: 'MacBook' });
   const tokenHash = await sha256(key);
   const as = (agent: string, action: string, args: Record<string, unknown> = {}) =>
     t.mutation(internal.agentApi.call, { tokenHash, agent, action, args }) as Promise<any>;
@@ -47,7 +47,18 @@ async function world() {
         .withIndex('by_recipientId_and_doneAt', (q) => q.eq('recipientId', memberId))
         .take(100),
     );
-  return { t, owner, ws, projectId, key, as, listed, idOf, host, scout, general, runsOf, inboxOf };
+  // Another device's agent, for moving Scout off the MacBook.
+  const elsewhere = async () => {
+    const other = await owner.mutation(api.keys.create, { workspaceId: ws, label: 'Studio' });
+    await t.mutation(internal.agentApi.call, {
+      tokenHash: await sha256(other.key),
+      agent: 'codex@studio',
+      action: 'checkin',
+      args: {},
+    });
+    return await idOf('codex@studio');
+  };
+  return { t, owner, ws, projectId, keyId, key, as, listed, idOf, host, scout, general, runsOf, inboxOf, elsewhere };
 }
 
 test('an archived agent leaves the lists, is refused on its key, starts nothing, and comes back as it was', async () => {
@@ -252,6 +263,62 @@ test('any number of old cancelled runs neither hide a cancelled run that is stil
   await w.owner.mutation(api.agents.archiveAgent, { memberId: w.scout });
 });
 
+test('a run its runner has not let go of keeps the agent from archive and from moving, after the device is paired again too', async () => {
+  const w = await world();
+  const { display } = await w.owner.mutation(api.rooms.createCode, { workspaceId: w.ws });
+  const sam = await signIn(w.t, 'Sam');
+  await sam.mutation(api.rooms.enter, { code: display });
+  const samId = await w.idOf('Sam');
+  await w.owner.mutation(api.runLimits.update, {
+    keyId: w.keyId,
+    settings: { allowed: [samId], dailyLimit: 20, overrides: [] },
+  });
+  // Sam's run, so the runner holds a secret to let go of it with once everything it started is gone.
+  const runId = await sam.action(api.runs.start, { agentId: w.scout, prompt: 'Leave a process to clean up' });
+  expect(
+    (await w.as('claude-code@mac', 'run_claim', { id: runId, device: 'mac', runner: 'r1', hold: true })).release,
+  ).toBeTruthy();
+  await w.owner.mutation(api.runs.cancel, { runId });
+  // Its process has ended; what it started may not have.
+  await w.as('claude-code@mac', 'run_update', { id: runId, status: 'cancelled' });
+  await expect(w.owner.mutation(api.agents.archiveAgent, { memberId: w.scout })).rejects.toThrow(/Scout is running/);
+  // The MacBook is paired again, so Scout now runs with a new key. The run is still held on the old one.
+  const { code } = await w.owner.mutation(api.keys.startPairing, { workspaceId: w.ws, label: 'MacBook again' });
+  expect(await w.t.mutation(internal.keys.redeemPairing, { code, device: 'mac', found: [] })).toMatchObject({
+    ok: true,
+  });
+  expect((await w.t.run((ctx) => ctx.db.get('members', w.scout)))!.agent!.keyId).not.toBe(w.keyId);
+  await expect(w.owner.mutation(api.agents.archiveAgent, { memberId: w.scout })).rejects.toThrow(/Scout is running/);
+  await expect(
+    w.owner.mutation(api.agents.updateAgent, { memberId: w.scout, hostId: await w.elsewhere() }),
+  ).rejects.toThrow(/still running/);
+  // Once the device's owner lets go of it, Scout can go.
+  await w.owner.mutation(api.runs.release, { runId });
+  await w.owner.mutation(api.agents.archiveAgent, { memberId: w.scout });
+});
+
+test.each(['done', 'failed', 'cancelled'] as const)(
+  'a %s run with a release secret from before runs were marked held still keeps the agent from archive and from moving',
+  async (status) => {
+    const w = await world();
+    const runId = await w.owner.action(api.runs.start, { agentId: w.scout, prompt: 'Claimed on an older hub' });
+    await w.as('claude-code@mac', 'run_claim', { id: runId, device: 'mac', runner: 'r1' });
+    // The first sealed-runs hub gave every run a release secret and marked none with heldOn.
+    await w.t.run((ctx) =>
+      ctx.db.patch('runs', runId, { releaseHash: 'older-hub-release-hash', heldOn: undefined, foreignHold: undefined }),
+    );
+    await w.as('claude-code@mac', 'run_update', { id: runId, status });
+    const ended = (await w.t.run((ctx) => ctx.db.get('runs', runId)))!;
+    expect([ended.endedAt, ended.heldOn, ended.releasedAt]).toEqual([expect.any(Number), undefined, undefined]);
+    await expect(w.owner.mutation(api.agents.archiveAgent, { memberId: w.scout })).rejects.toThrow(/Scout is running/);
+    await expect(
+      w.owner.mutation(api.agents.updateAgent, { memberId: w.scout, hostId: await w.elsewhere() }),
+    ).rejects.toThrow(/still running/);
+    await w.owner.mutation(api.runs.release, { runId });
+    await w.owner.mutation(api.agents.archiveAgent, { memberId: w.scout });
+  },
+);
+
 test('an archived device agent cannot be given a named agent', async () => {
   const w = await world();
   const codex = await w.idOf('codex@mac');
@@ -284,9 +351,13 @@ test("a folder's access lists an archived agent it lets in, so a save keeps it o
   await w.owner.mutation(api.folders.setAccess, { folderId, members: [] });
   expect((await w.owner.query(api.folders.audience, { folderId }))!.people.some((p) => p._id === w.scout)).toBe(false);
   // And an archived agent cannot be let in afresh.
-  await expect(w.owner.mutation(api.folders.setAccess, { folderId, members: [w.scout] })).rejects.toThrow(/Scout is archived/);
+  await expect(w.owner.mutation(api.folders.setAccess, { folderId, members: [w.scout] })).rejects.toThrow(
+    /Scout is archived/,
+  );
   await w.owner.mutation(api.agents.restoreAgent, { memberId: w.scout });
-  expect((await w.owner.query(api.folders.audience, { folderId }))!.people.find((p) => p._id === w.scout)?.chosen).toBe(false);
+  expect((await w.owner.query(api.folders.audience, { folderId }))!.people.find((p) => p._id === w.scout)?.chosen).toBe(
+    false,
+  );
 });
 
 test('an archived agent hears nothing through an assignment or a thread either', async () => {
