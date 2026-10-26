@@ -363,6 +363,10 @@ export default defineSchema({
       }),
     ),
     removed: v.optional(v.boolean()),
+    // An agent an owner or admin put away (KOB-3): off the Agents page and the pickers, refused when a key
+    // calls with its name, its name kept on what it wrote. Restoring it clears both.
+    archivedAt: v.optional(v.number()),
+    archivedBy: v.optional(v.id('members')),
   })
     .index('by_workspaceId_and_kind', ['workspaceId', 'kind'])
     // A workspace's owners, for the daily error digest (convex/clientErrors.ts).
@@ -1016,6 +1020,8 @@ export default defineSchema({
     // A runner asks only for its own device's cancelled runs.
     .index('by_workspaceId_and_status_and_device', ['workspaceId', 'status', 'device'])
     .index('by_agentId_and_status', ['agentId', 'status'])
+    // The runs of an agent that hold its device, whichever key they were claimed with (agents.ts holdsRun).
+    .index('by_agentId_and_releasedAt_and_releaseHash_and_status_and_endedAt', ['agentId', 'releasedAt', 'releaseHash', 'status', 'endedAt'])
     .index('by_deviceKeyId_and_starterId', ['deviceKeyId', 'starterId'])
     // The runs a device is held to (lib/access.ts heldRuns): marked from their claim, and running ones
     // claimed before the mark existed.

@@ -103,6 +103,7 @@ export async function summon(ctx: MutationCtx, by: Doc<'members'>, a: SummonArgs
   const agent = await ctx.db.get('members', a.agentId);
   if (!agent || agent.kind !== 'agent' || agent.removed || agent.workspaceId !== by.workspaceId) fail('not_found', 'No such agent');
   if (agent._id === by._id) fail('bad_request', 'An agent cannot summon itself');
+  if (agent.archivedAt) fail('forbidden', `${agent.name} is archived. Restore it on the Agents page to start a run.`);
   const issue = a.issueId ? await ctx.db.get('issues', a.issueId) : null;
   if (a.issueId && (!issue || issue.workspaceId !== by.workspaceId || !(await reach(ctx, by).open(issue.folderId)))) fail('not_found', 'No such issue');
   // A hand-off with summon from a run carries words only that run has seen. So it stays inside the

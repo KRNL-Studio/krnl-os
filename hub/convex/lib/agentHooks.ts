@@ -28,6 +28,8 @@ export async function onAgentAddressed(
   // An agent mentioning itself never starts a run. Another agent's mention does, as a hand-off,
   // and summon refuses a chain that has handed off too often (runs.ts, chainFor).
   if (a.by._id === a.agent._id) return;
+  // An archived agent hears nothing new and starts nothing, wherever its name still comes up.
+  if (a.agent.archivedAt) return;
   const issue = a.issueId ? await ctx.db.get('issues', a.issueId) : null;
   const projectId = a.channel?.projectId ?? issue?.projectId;
   if (!atLeast((await permsFor(ctx, a.by, projectId)).agents, 'edit')) return;

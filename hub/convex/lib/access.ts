@@ -75,13 +75,13 @@ export async function requireMember(ctx: Ctx, workspaceId: Id<'workspaces'>): Pr
   return m;
 }
 
-/** A workspace's people or agents, without removed ones. They are left out by the read itself,
- *  so however many have been removed they never use up a limit. */
-export function currentMembers(ctx: Ctx, workspaceId: Id<'workspaces'>, kind: 'human' | 'agent') {
+/** A workspace's people or agents, without removed ones, and without archived agents unless `archived` asks for
+ *  them too. They are left out by the read itself, so however many have gone they never use up a limit. */
+export function currentMembers(ctx: Ctx, workspaceId: Id<'workspaces'>, kind: 'human' | 'agent', o: { archived?: boolean } = {}) {
   return ctx.db
     .query('members')
     .withIndex('by_workspaceId_and_kind', (q) => q.eq('workspaceId', workspaceId).eq('kind', kind))
-    .filter((q) => q.neq(q.field('removed'), true));
+    .filter((q) => (o.archived ? q.neq(q.field('removed'), true) : q.and(q.neq(q.field('removed'), true), q.eq(q.field('archivedAt'), undefined))));
 }
 
 /** The agents in a workspace that run on one device key (its own and the named agents they host), without removed ones. */
