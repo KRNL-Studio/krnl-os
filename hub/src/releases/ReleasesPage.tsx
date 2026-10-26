@@ -15,6 +15,7 @@ import { homeCrumb } from '@/shell/crumbs';
 import { useWorkspace } from '@/shell/workspace';
 import { cn } from '@/lib/utils';
 import { EnableDialog } from './EnableDialog';
+import { GitHubFeeds } from './GitHubFeeds';
 import { LinkPanel } from './LinkPanel';
 import { AuthorMark, DestinationLogo } from './logos';
 import { KIND_LABEL, KIND_TONE, KINDS, PRODUCT_PARAM, ago, authorOf, dayLabel, productLabel, shortDate, useSeen, useWhatChanged, webHref, type Author, type Delivery, type Entry, type Kind, type Release, type WhatChanged } from './model';
@@ -126,7 +127,7 @@ export function ReleasesPage() {
         ) : !snapshot ? (
           <p className="p-6 text-base text-muted-foreground" role="status">Opening the log…</p>
         ) : tab === 'log' ? (
-          <LogTab wc={wc} projectId={pid} choose={(id) => show(tab, id)} />
+          <LogTab wc={wc} projectId={pid} changelog={`/w/${w.workspace._id}/p/${projectId}/changelog`} choose={(id) => show(tab, id)} />
         ) : tab === 'releases' ? (
           <BoardTab wc={wc} />
         ) : (
@@ -141,7 +142,7 @@ function KindBadge({ kind }: { kind: Kind }) {
   return <Badge tone={KIND_TONE[kind]}>{kind === 'internal' && <Lock aria-hidden />}{KIND_LABEL[kind]}</Badge>;
 }
 
-function LogTab({ wc, projectId, choose }: { wc: WhatChanged; projectId: Id<'projects'>; choose: (productId: string) => void }) {
+function LogTab({ wc, projectId, changelog, choose }: { wc: WhatChanged; projectId: Id<'projects'>; changelog: string; choose: (productId: string) => void }) {
   const { snapshot, status, run, busy } = wc;
   const navigate = useNavigate();
   const canEdit = status?.role !== 'viewer';
@@ -197,6 +198,8 @@ function LogTab({ wc, projectId, choose }: { wc: WhatChanged; projectId: Id<'pro
       ))}
 
       {canEdit && <DoneIssues wc={wc} projectId={projectId} choose={choose} />}
+
+      <GitHubFeeds wc={wc} projectId={projectId} changelog={changelog} />
 
       {canEdit && (
         <form onSubmit={(e) => void record(e)} className="flex items-center gap-2 rounded-xl border border-border bg-card p-1.5 shadow-raised focus-within:ring-2 focus-within:ring-ring">

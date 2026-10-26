@@ -170,6 +170,7 @@ describe('what each root takes with it', () => {
       'issueViews',
       'issues',
       'pins',
+      'releaseFeeds',
       'roomCodes',
       'runs',
       'sites',

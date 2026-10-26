@@ -675,6 +675,22 @@ export default defineSchema({
     .index('by_projectId', ['projectId'])
     .index('by_installationId', ['installationId']),
 
+  // What a connected repository sends to one of its project's what changed? products, through the GitHub App (KOB-44):
+  // its merged pull requests or its pushes. `last` is how the latest one went, for the Releases page.
+  releaseFeeds: defineTable({
+    workspaceId: v.id('workspaces'),
+    projectId: v.id('projects'),
+    productId: v.string(),
+    githubRepoId: v.id('githubRepos'),
+    repoId: v.number(),
+    mode: v.union(v.literal('pulls'), v.literal('pushes')),
+    addedBy: v.id('members'),
+    last: v.optional(v.object({ at: v.number(), ok: v.boolean(), message: v.string() })),
+  })
+    .index('by_repoId', ['repoId'])
+    .index('by_projectId_and_productId', ['projectId', 'productId'])
+    .index('by_githubRepoId_and_productId', ['githubRepoId', 'productId']),
+
   // A pull request, commit or imported GitHub issue linked to an Atlas issue.
   githubLinks: defineTable({
     workspaceId: v.id('workspaces'),

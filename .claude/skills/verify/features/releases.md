@@ -27,6 +27,15 @@ viewer/editor/publisher ceilings, live membership removal and blocked administra
   (each row's button reads **Capture LAU-n to <name>**), and a release page's trail reads **<name> releases**.
   **Manage products** opens **Add a product**; its footer unlinks only the product on screen
   (**Unlink <name>**), revoking only that product's token. One product shows none of this.
+- **From GitHub** (KOB-44), on the Log tab: `region "From GitHub"` with a summary ("2 of 2 repositories send to
+  the log") and **Choose** (**Show** for someone who is not an owner or admin, with the choices disabled). Each of
+  the project's GitHub repositories has `combobox "What <owner/repo> sends"`: Nothing, Merged pull requests, or
+  Pushes to <its default branch>. Under it: what was last sent or refused, or what goes next, and a warning when the
+  product does not list that repository (what changed? refuses it). With no repository, **Connect GitHub** opens
+  `changelog?github=manage`. `releaseFeeds:list` reads it back. What the App forwards is tested in
+  `convex/releaseFeeds.test.ts`; `features/releases/github-feeds.mjs` drives the panel (certificate setup as in
+  **Link errors**). Connecting a repository needs GitHub, so that journey writes two repositories into the
+  instance's own schema.
 - **Releases** (`?tab=releases`): Drafts, Approved, On the way, Sent columns of release cards.
 - **Deliveries** (`?tab=deliveries`): receipts grouped Needs a look / On the way / Delivered, with
   **Retry**, **It was posted** and **It never arrived** for publishers.

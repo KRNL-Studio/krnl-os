@@ -32,8 +32,9 @@ import {
   serviceOrigin,
   unseal,
 } from './lib/whatChanged';
+import { dropProductFeeds } from './lib/releaseFeeds';
 
-async function rights(ctx: QueryCtx, projectId: Id<'projects'>) {
+export async function rights(ctx: QueryCtx, projectId: Id<'projects'>) {
   const project = await ctx.db.get('projects', projectId);
   if (!project) fail('not_found', 'No such project');
   const member = await requireMember(ctx, project.workspaceId);
@@ -189,6 +190,7 @@ export const save = internalMutation({
     if (put) links = links.some((l) => l.productId === put.productId) ? links.map((l) => (l.productId === put.productId ? put : l)) : [...links, put];
     if (links.length > MAX_PRODUCTS) fail('bad_request', TOO_MANY);
     await ctx.db.patch('projects', projectId, { whatChanged: links.length ? links : undefined });
+    if (drop && !links.some((l) => l.productId === drop)) await dropProductFeeds(ctx, projectId, drop);
     return null;
   },
 });

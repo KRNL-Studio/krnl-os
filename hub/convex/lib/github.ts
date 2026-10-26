@@ -218,6 +218,8 @@ export type Digest =
       repo: RepoRef;
       branch?: string;
       commits: { sha: string; message: string; url: string; author?: string; at: number }[];
+      /** Commits the push had beyond the ones kept here. */
+      dropped?: number;
     }
   | {
       kind: 'release';
@@ -305,12 +307,14 @@ export function digest(event: string, p: Any): Digest | null {
       author: str(c?.author?.username, 100) || str(c?.author?.name, 100) || undefined,
       at: time(c?.timestamp),
     }));
+    const all = Array.isArray(p.commits) ? p.commits.length : 0;
     return {
       kind: 'push',
       installationId,
       repo,
       branch: ref.slice('refs/heads/'.length),
       commits: commits.filter((c: { sha: string }) => c.sha),
+      ...(all > commits.length ? { dropped: all - commits.length } : {}),
     };
   }
   if (event === 'release') {
