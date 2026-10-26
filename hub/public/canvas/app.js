@@ -900,12 +900,38 @@ function flowedIds() {
   return out;
 }
 
+/* Loose cards, the ones with no arrows, are furniture: the flow steers round them
+   and never moves them. One that grows, as a picture loads or as you write in it,
+   would grow over the loose card beneath it, so those, and only those, are pushed
+   down, the way growth pushes on a board with the layout off. Nothing moves for a
+   card that has not grown since the last layout, and nothing moves at all on a
+   board where cards may overlap. */
+const laidHeight = new WeakMap();
+function settleLoose(pinned) {
+  const grown = pinned.filter(c => laidHeight.has(c) && (c._h || 0) > laidHeight.get(c));
+  if (grown.length && Atlas.board.push !== false) {
+    const overlapX = (a, b) => a.x < b.x + (b._w || 0) && a.x + (a._w || 0) > b.x;
+    const queue = [...grown];
+    for (let guard = 0; queue.length && guard < pinned.length * 4; guard++) {
+      const a = queue.shift();
+      const floor = a.y + (a._h || 0) + GAP;
+      for (const b of pinned) {
+        if (b === a || b.y < a.y || b.y >= floor || !overlapX(a, b)) continue;
+        b.y = Math.round(floor);
+        queue.push(b);
+      }
+    }
+  }
+  for (const c of pinned) laidHeight.set(c, c._h || 0);
+}
+
 function flowLayout() {
   const cards = Atlas.board.cards;
   const arrows = Atlas.board.arrows || [];
   const flowedSet = flowedIds();
   const flowed = cards.filter(c => flowedSet.has(c.id));
   const pinned = cards.filter(c => !flowedSet.has(c.id));
+  settleLoose(pinned);
   if (flowed.length < 2) return false;
 
   const kids = new Map(flowed.map(c => [c.id, []]));
@@ -1166,22 +1192,26 @@ function arrange(ids) {
     columns.get(d).push(c);
   }
 
-  const colW = DEFAULT_W + 120;
+  // Each column is as wide as its widest card, so a wide card never runs into the next column.
+  const colGap = 120;
   // Wrap once the strip is wider than it is tall, aiming at a frame-shaped board.
   const perRow = Math.max(1, Math.min(columns.size, Math.ceil(Math.sqrt(columns.size * 1.9))));
   const originX = 60, originY = 60;
-  let rowTop = originY;
+  let rowTop = originY, x = originX;
   let rowIndex = 0, rowMaxH = 0;
 
   for (const key of [...columns.keys()].sort((a, b) => a - b)) {
     const col = rowIndex % perRow;
     if (col === 0 && rowIndex > 0) { rowTop += rowMaxH + 90; rowMaxH = 0; }
+    if (col === 0) x = originX;
+    const list = columns.get(key);
     let y = rowTop;
-    for (const c of columns.get(key)) {
-      c.x = originX + col * colW;
+    for (const c of list) {
+      c.x = Math.round(x);
       c.y = Math.round(y);
       y += (c._h || 180) + GAP;
     }
+    x += Math.max(...list.map(c => c._w || DEFAULT_W)) + colGap;
     rowMaxH = Math.max(rowMaxH, y - rowTop);
     rowIndex++;
   }
@@ -1307,7 +1337,18 @@ function placeUnpositioned() {
   // Agent-written cards arrive with no coordinates at all, so this is the first
   // and often only layout the board ever gets. It has to be the same one the
   // Tidy button gives, or a board looks different depending on who built it.
-  if (!flowOn()) { arrange(null); return true; }
+  if (!flowOn()) {
+    // A board of new cards gets the Tidy layout. New cards on a board someone has
+    // already arranged are laid out among themselves and set below it: the cards
+    // that were there stay exactly where they were put.
+    const settled = Atlas.board.cards.filter(c => !fresh.has(c.id));
+    if (!settled.length) { arrange(null); return true; }
+    arrange([...fresh]);
+    const dx = Math.min(...settled.map(c => c.x)) - Math.min(...need.map(c => c.x));
+    const dy = Math.max(...settled.map(c => c.y + (c._h || 0))) + 120 - Math.min(...need.map(c => c.y));
+    for (const c of need) { c.x = Math.round(c.x + dx); c.y = Math.round(c.y + dy); }
+    return true;
+  }
 
   /* Loose cards get a position before the flow runs. The rule that a card with
      no arrows is furniture, never to be moved, is about respecting where you put
