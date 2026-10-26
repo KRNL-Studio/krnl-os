@@ -14,6 +14,7 @@ import { Empty, PageHeader } from '@/shell/PageHeader';
 import { useWorkspace } from '@/shell/workspace';
 import { cn } from '@/lib/utils';
 import { useIsMobile } from '@/hooks/use-mobile';
+import { HistorySetup, LabelledBy } from './HistorySetup';
 
 const PAGE = 60;
 const ImportDialog = lazy(() => import('./import/ImportDialog').then((m) => ({ default: m.ImportDialog })));
@@ -88,6 +89,7 @@ function Browse({ base }: { base: string }) {
       </PageHeader>
       {importing && <Suspense fallback={null}><ImportDialog open onOpenChange={setImporting} base={base} /></Suspense>}
       <div className="mx-auto w-full max-w-3xl px-4 py-5">
+        <HistorySetup />
         {empty ? (
           <Empty title="No history yet" action={<Button aria-haspopup="dialog" onClick={() => setImporting(true)}><Upload /> Import from claude.ai / ChatGPT</Button>}>Upload an account export here, or run the importer on your computer for Claude Code and Codex. Only what you and the assistant said is kept, and only you can see it. KRNL OS removes text that looks like a password or key before saving. It can miss some, so don't rely on it alone.</Empty>
         ) : (
@@ -223,6 +225,7 @@ function Session({ id, base }: { id: Id<'historySessions'>; base: string }) {
               {data.session.automated && <Badge>agent run</Badge>}
               {data.parent && <Link to={`${base}/${data.parent.id}`} className="text-xs underline underline-offset-2">spawned by {data.parent.title}</Link>}
               <Labels s={data.session} />
+              <LabelledBy by={data.session.labelledBy} />
             </div>
             {!!data.children.length && (
               <p className="mb-3 text-xs text-muted-foreground">Agent runs it started: {data.children.map((c, i) => <span key={c.id}>{i > 0 && ', '}<Link to={`${base}/${c.id}`} className="underline underline-offset-2">{c.title.slice(0, 40)}</Link></span>)}</p>

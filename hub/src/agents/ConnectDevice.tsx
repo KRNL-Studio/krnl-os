@@ -1,9 +1,10 @@
 import { useState } from 'react';
 import { useMutation, useQuery } from 'convex/react';
-import { Check, CircleAlert, Copy, Loader2 } from 'lucide-react';
+import { Check, CircleAlert, Loader2 } from 'lucide-react';
 import { toast } from 'sonner';
 import { api } from '../../convex/_generated/api';
 import type { Id } from '../../convex/_generated/dataModel';
+import { Copyable } from '@/components/Copyable';
 import { Button } from '@/components/ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { Input } from '@/components/ui/input';
@@ -16,30 +17,6 @@ import { setupCommand } from './setupCommand';
 
 // The agent API is served from this origin.
 const SITE = import.meta.env.VITE_ATLAS_API_URL || window.location.origin;
-
-function Copyable({ text, label }: { text: string; label: string }) {
-  const [done, setDone] = useState(false);
-  return (
-    <div className="relative">
-      <pre className="overflow-x-auto rounded-md border bg-muted/50 p-3 pr-12 font-mono text-xs leading-relaxed whitespace-pre-wrap break-all" aria-label={label}>
-        {text}
-      </pre>
-      <Button
-        variant="ghost"
-        size="icon-sm"
-        className="absolute top-1.5 right-1.5"
-        aria-label={`Copy ${label}`}
-        onClick={() => {
-          void navigator.clipboard.writeText(text);
-          setDone(true);
-          setTimeout(() => setDone(false), 1500);
-        }}
-      >
-        {done ? <Check /> : <Copy />}
-      </Button>
-    </div>
-  );
-}
 
 /** Connect a machine in one command. Its agents run on the Claude Code and
  *  Codex installed there, signed in with that person's own subscription. */

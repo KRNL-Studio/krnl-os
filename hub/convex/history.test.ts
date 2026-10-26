@@ -250,6 +250,75 @@ test('labels: written, judged and cross-checked results are searchable and filte
   expect(agent.decisionsAndOpenWork[0]).toMatchObject({ type: 'open' });
 });
 
+test('without Jev, your Claude labels kind and outcome, the filters find them, and Jev judges them once there is a key (KOB-57)', async () => {
+  const { t, send, tokenHash, rohit } = await world();
+  await send([session()]);
+  const claude = (extra: Record<string, unknown> = {}) =>
+    op(t, tokenHash, 'written', { written: [{ source: 'claude', id: 's1', count: 2, summary: 'Fixed invoice rounding.', topic: 'Invoice Export', items: [], ...extra }] });
+  const s1 = async () => (await rohit.query(api.history.list, { paginationOpts: { numItems: 5, cursor: null } })).page[0];
+
+  // Claude's answers, with no confidence: nothing is flagged as unsure.
+  await claude({ kind: 'bug fix', outcome: 'shipped' });
+  const labelled = await s1();
+  expect(labelled).toMatchObject({ kind: 'bug fix', outcome: 'shipped', labelledBy: 'claude' });
+  expect(labelled.conf).toBeUndefined();
+  expect(labelled.flagged).toBeUndefined();
+  expect(await rohit.query(api.history.facets, {})).toMatchObject({ kinds: ['bug fix'], outcomes: ['shipped'] });
+  expect((await rohit.query(api.history.list, { paginationOpts: { numItems: 5, cursor: null }, kind: 'bug fix', outcome: 'shipped' })).page.map((p) => p.sourceId)).toEqual(['s1']);
+  expect((await rohit.query(api.history.search, { q: 'rounding', kind: 'bug fix' })).sessions.map((x) => x.title)).toEqual(['Fix the invoice export']);
+
+  // A key added later: the session is still waiting for Jev, and Jev's answers win.
+  const waiting = (await op(t, tokenHash, 'pending_judge')).sessions;
+  expect(waiting.map((x: { id: string }) => x.id)).toEqual(['s1']);
+  await op(t, tokenHash, 'judged', { judged: [{ source: 'claude', id: 's1', kind: 'feature build', outcome: 'ongoing', topic: 'Invoice Export', conf: { kind: 0.9, outcome: 0.5, topic: 0.9 }, items: [] }] });
+  expect(await s1()).toMatchObject({ kind: 'feature build', outcome: 'ongoing', labelledBy: 'jev', flagged: true, conf: { kind: 0.9, outcome: 0.5, topic: 0.9 } });
+  expect((await op(t, tokenHash, 'pending_judge')).sessions).toEqual([]);
+
+  // Written again with Jev there, the writer sends no kind: Jev's labels stay until Jev judges again, and search still
+  // finds them.
+  await claude({ summary: 'Rounded after tax.' });
+  expect(await s1()).toMatchObject({ summary: 'Rounded after tax.', kind: 'feature build', labelledBy: 'jev' });
+  expect((await rohit.query(api.history.search, { q: 'ongoing' })).sessions.map((x) => x.title)).toEqual(['Fix the invoice export']);
+  // A device with no key, or a writer that answers late, never replaces Jev's answers: the summary changes, the labels don't.
+  await claude({ summary: 'Rounded after tax, again.', kind: 'bug fix', outcome: 'shipped' });
+  expect(await s1()).toMatchObject({ summary: 'Rounded after tax, again.', kind: 'feature build', outcome: 'ongoing', labelledBy: 'jev', conf: { kind: 0.9, outcome: 0.5, topic: 0.9 } });
+});
+
+test('a session Jev labelled before labels said who answered keeps its labels when Claude writes again (KOB-57)', async () => {
+  const { t, send, tokenHash, rohit } = await world();
+  await send([session()]);
+  await op(t, tokenHash, 'written', { written: [{ source: 'claude', id: 's1', count: 2, summary: 'Fixed invoice rounding.', topic: 'Invoice Export', items: [] }] });
+  await op(t, tokenHash, 'judged', { judged: [{ source: 'claude', id: 's1', kind: 'feature build', outcome: 'ongoing', topic: 'Invoice Export', conf: { kind: 0.9, outcome: 0.9, topic: 0.9 }, items: [] }] });
+  // As Jev's labels were stored before KOB-57: no labelledBy.
+  await t.run(async (ctx: any) => {
+    const row = await ctx.db.query('historySessions').first();
+    await ctx.db.patch('historySessions', row._id, { labelledBy: undefined });
+  });
+  await op(t, tokenHash, 'written', { written: [{ source: 'claude', id: 's1', count: 2, summary: 'Fixed invoice rounding.', topic: 'Invoice Export', kind: 'bug fix', outcome: 'shipped', items: [] }] });
+  const s1 = (await rohit.query(api.history.list, { paginationOpts: { numItems: 5, cursor: null } })).page[0];
+  expect(s1).toMatchObject({ kind: 'feature build', outcome: 'ongoing' });
+  expect(s1.labelledBy).toBeUndefined();
+});
+
+test('the History page knows once your watcher has said it is on, and whether Jev checks your labels; nobody else does (KOB-57)', async () => {
+  const { t, key, rohit, priya } = await world();
+  expect(await rohit.query(api.history.watcher, {})).toBeNull();
+  const say = async (body: Record<string, unknown>) => {
+    const res = await t.fetch('/api/history', { method: 'POST', headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' }, body: JSON.stringify({ op: 'watching', ...body }) });
+    expect(res.status).toBe(200);
+  };
+  await say({ claude: true, jev: false });
+  expect(await rohit.query(api.history.watcher, {})).toMatchObject({ claude: true, jev: false, at: expect.any(Number) });
+  await say({ claude: true, jev: true });
+  expect(await rohit.query(api.history.watcher, {})).toMatchObject({ claude: true, jev: true });
+  // Anything but a yes counts as no.
+  await say({ claude: 'yes', jev: 1 });
+  expect(await rohit.query(api.history.watcher, {})).toMatchObject({ claude: false, jev: false });
+  // Their account still reads as before, and another member is not told.
+  expect(await rohit.query(api.users.me, {})).toMatchObject({ name: 'Rohit', historyWatch: { claude: false, jev: false } });
+  expect(await priya.query(api.history.watcher, {})).toBeNull();
+});
+
 test('helper threads are kept and searchable but stay out of the list, map and filters; the parent links to them', async () => {
   const { send, rohit } = await world();
   await send([

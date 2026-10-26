@@ -140,6 +140,7 @@ const EXPECTED: Record<string, { why: string; refused?: RegExp }> = {
   'devmode:signing': { why: 'says whether this server can sign dev mode passes; takes no id, and the key set it reflects is public anyway (/.well-known/devmode-jwks.json)' },
   'devmode:connectInfo': { why: "describes the caller's own dev mode connection and takes no id" },
   'history:clear': { why: "clears the caller's own history only; the sweep checks that A's rows are untouched" },
+  'history:watcher': { why: "says whether the caller's own history watcher is on; takes no id and reads only the caller's user row" },
   'historyWeb:ingestMine': { why: "writes the caller's own history; the sweep checks that nothing lands in A's" },
   'linkPreview:fetchPreview': {
     why: 'checks the board first and throws a plain error when it is not the caller\'s; the sweep checks that the network is never reached',
