@@ -171,10 +171,14 @@ export const setAccess = mutation({
       return null;
     }
     const above = audienceOf(all, f.parentId);
+    const before = new Set(f.restrictedTo ?? []);
     const out: Id<'members'>[] = [];
     for (const id of new Set(members)) {
       const m = await ctx.db.get('members', id);
       if (!m || m.workspaceId !== f.workspaceId || m.removed) fail('bad_request', 'That person is not in this workspace');
+      // An archived agent keeps the access it had until a save leaves it out (the dialog lists it, marked archived),
+      // and is never let in afresh.
+      if (m.archivedAt && !before.has(id)) fail('bad_request', `${m.name} is archived. Restore it on the Agents page first.`);
       if (above !== 'all' && !above.has(id) && !isAdmin(m)) fail('bad_request', `${m.name} cannot see the folder this one is in`);
       // An agent sees only what its device owner can too (the owner holds its key), so the owner comes first.
       if (m.kind === 'agent') {
@@ -183,13 +187,6 @@ export const setAccess = mutation({
         if (!isAdmin(owner) && !members.includes(owner._id)) fail('bad_request', `Add ${owner.name} first, or pick an agent on a device they own`);
       }
       out.push(id);
-    }
-    // Archived agents are not offered in the access dialog, so a save never names them. Those already let in stay
-    // in, and have their access back when they are restored.
-    for (const id of f.restrictedTo ?? []) {
-      if (out.includes(id)) continue;
-      const m = await ctx.db.get('members', id);
-      if (m?.archivedAt && !m.removed) out.push(id);
     }
     await ctx.db.patch('folders', folderId, { restrictedTo: out.slice(0, 500) });
     return null;
@@ -393,6 +390,8 @@ export const audience = query({
           // An agent's device owner: it can be let in only with them (or when they are an owner or admin).
           ownerId: v.optional(v.id('members')),
           ownerName: v.optional(v.string()),
+          // An archived agent already let in. It is listed so a save can take it out, and is never offered afresh.
+          archived: v.optional(v.boolean()),
         }),
       ),
     }),
@@ -405,7 +404,7 @@ export const audience = query({
     const ac = access(ctx, me);
     const all = await ac.folders();
     const above = audienceOf(all, row.parentId);
-    const people = [];
+    const people: { _id: Id<'members'>; name: string; kind: Doc<'members'>['kind']; role: string; avatarUrl?: string; always: boolean; chosen: boolean; ownerId?: Id<'members'>; ownerName?: string; archived?: boolean }[] = [];
     const eligible = new Set<Id<'members'>>();
     const owners = new Map<Id<'members'>, Doc<'members'>>();
     for (const kind of ['human', 'agent'] as const) {
@@ -437,6 +436,21 @@ export const audience = query({
           ...(owner && !isAdmin(owner) ? { ownerId: owner._id, ownerName: owner.name } : {}),
         });
       }
+    }
+    for (const id of row.restrictedTo ?? []) {
+      const m = await ctx.db.get('members', id);
+      if (!m || m.removed || !m.archivedAt || m.workspaceId !== row.workspaceId) continue;
+      const owner = (await deviceFor(ctx, m))?.owner;
+      people.push({
+        _id: m._id,
+        name: m.name,
+        kind: m.kind,
+        role: m.role,
+        always: false,
+        chosen: true,
+        archived: true,
+        ...(owner && !isAdmin(owner) ? { ownerId: owner._id, ownerName: owner.name } : {}),
+      });
     }
     return { folder: row, inherited: above !== 'all', people };
   },

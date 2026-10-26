@@ -21,19 +21,19 @@ async function hostFor(ctx: MutationCtx, workspaceId: Id<'workspaces'>, hostId: 
 /** How many of an agent's runs are read, at most, to tell that none still holds its device. */
 const HOLD_SCAN = 1000;
 
-/** Whether a run of this agent still holds its device: running, stopped but not yet stopped there, or ended with
- *  its processes still going. Runs that do not are passed over without using up the read, so any number of old
- *  cancelled runs cannot hide a held one. When there are more than the read can check, it says it could not tell. */
+/** Whether a run of this agent still holds its device (`heldRun`): running, stopped but not yet stopped there, or
+ *  ended with its processes still going. The first two are the runs not yet ended or let go of, read straight from
+ *  an index, so however many runs ended before cannot hide one. The last are someone else's runs, which keep the
+ *  device they hold in `heldOn` until they are let go of. Should the device hold more of other agents' runs than the
+ *  read can check, it says it could not tell. */
 async function holdsRun(ctx: MutationCtx, agent: Doc<'members'>): Promise<'held' | 'free' | 'unknown'> {
-  const byStatus = (status: 'running' | 'cancelled') =>
-    ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', agent._id).eq('status', status));
-  const reads = [
-    byStatus('running'),
-    byStatus('cancelled'),
-    // A run that has ended but whose runner has not let go of it yet (its processes are still going) is still held
-    // on the device too. Those are read by the device they are held on, whatever their status.
-    ...(agent.agent?.keyId ? [ctx.db.query('runs').withIndex('by_heldOn', (q) => q.eq('heldOn', agent.agent!.keyId))] : []),
-  ];
+  const open = (status: 'running' | 'cancelled') =>
+    ctx.db
+      .query('runs')
+      .withIndex('by_agentId_and_status_and_endedAt_and_releasedAt', (q) =>
+        q.eq('agentId', agent._id).eq('status', status).eq('endedAt', undefined).eq('releasedAt', undefined),
+      );
+  const reads = [open('running'), open('cancelled'), ...(agent.agent?.keyId ? [ctx.db.query('runs').withIndex('by_heldOn', (q) => q.eq('heldOn', agent.agent!.keyId))] : [])];
   for (const read of reads) {
     const { rows, truncated } = await takeVisible(read, 1, (r) => r.agentId === agent._id && heldRun(r), HOLD_SCAN);
     if (rows.length) return 'held';
@@ -174,7 +174,7 @@ export const archiveAgent = mutation({
     }
     const held = await holdsRun(ctx, agent);
     if (held === 'held') fail('conflict', `${agent.name} is running. Stop its run, or let it end, before archiving it.`);
-    if (held === 'unknown') fail('conflict', `${agent.name} has more stopped runs than KRNL OS can check at once, so it cannot tell that none is still going.`);
+    if (held === 'unknown') fail('conflict', `${agent.name}'s device holds more runs than KRNL OS can check at once, so it cannot tell that none of ${agent.name}'s is still going. Try again once some have ended.`);
     const now = Date.now();
     await ctx.db.patch('members', agent._id, { archivedAt: now, archivedBy: me._id });
     await retireQueued(ctx, { ...agent, archivedAt: now });

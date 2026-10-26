@@ -230,14 +230,17 @@ test('restoring stops the batches still to come', async () => {
   expect((await w.t.run((ctx) => ctx.db.get('runs', fresh)))!.status).toBe('queued');
 });
 
-test('old cancelled runs do not hide a cancelled run that is still going', async () => {
+test('any number of old cancelled runs neither hide a cancelled run that is still going nor keep an agent from archive', async () => {
   const w = await world();
   const exemplar = await w.owner.action(api.runs.start, { agentId: w.scout, prompt: 'Old cancelled task' });
+  // More than holdsRun reads at once, so only the index it reads can tell the old ones apart.
   await w.t.run(async (ctx) => {
     const { _id, _creationTime, ...run } = (await ctx.db.get('runs', exemplar))!;
     await ctx.db.patch('runs', _id, { status: 'cancelled', endedAt: Date.now() });
-    for (let i = 0; i < 50; i++) await ctx.db.insert('runs', { ...run, status: 'cancelled', endedAt: Date.now() });
+    for (let i = 0; i < 1100; i++) await ctx.db.insert('runs', { ...run, status: 'cancelled', endedAt: Date.now() });
   });
+  await w.owner.mutation(api.agents.archiveAgent, { memberId: w.scout });
+  await w.owner.mutation(api.agents.restoreAgent, { memberId: w.scout });
   const live = await w.owner.action(api.runs.start, { agentId: w.scout, prompt: 'Still running' });
   expect(await w.as('claude-code@mac', 'run_claim', { id: live, device: 'mac', runner: 'r1' })).toMatchObject({
     won: true,
@@ -261,22 +264,29 @@ test('an archived device agent cannot be given a named agent', async () => {
   );
 });
 
-test("saving a folder's access unchanged keeps an archived agent in it, for when it is restored", async () => {
+test("a folder's access lists an archived agent it lets in, so a save keeps it or takes it out, and never adds one afresh", async () => {
   const w = await world();
   const folderId = await w.owner.mutation(api.folders.create, { projectId: w.projectId, name: 'Private' });
   await w.owner.mutation(api.folders.setAccess, { folderId, members: [w.scout] });
   await w.owner.mutation(api.agents.archiveAgent, { memberId: w.scout });
   const data = (await w.owner.query(api.folders.audience, { folderId }))!;
-  expect(data.people.some((p) => p._id === w.scout)).toBe(false);
-  // What the access dialog sends when it is saved unchanged.
-  await w.owner.mutation(api.folders.setAccess, {
-    folderId,
-    members: data.people.filter((p) => p.chosen && !p.always).map((p) => p._id),
-  });
+  expect(data.people.find((p) => p._id === w.scout)).toMatchObject({ name: 'Scout', chosen: true, archived: true });
+  // What the access dialog sends when it is saved unchanged: Scout stays in, for when it is restored.
+  const unchanged = data.people.filter((p) => p.chosen && !p.always).map((p) => p._id);
+  await w.owner.mutation(api.folders.setAccess, { folderId, members: unchanged });
   await w.owner.mutation(api.agents.restoreAgent, { memberId: w.scout });
-  expect((await w.owner.query(api.folders.audience, { folderId }))!.people.find((p) => p._id === w.scout)?.chosen).toBe(
-    true,
-  );
+  const back = (await w.owner.query(api.folders.audience, { folderId }))!.people.find((p) => p._id === w.scout);
+  expect(back).toMatchObject({ chosen: true });
+  expect(back?.archived).toBeUndefined();
+
+  // Taken out while archived, it stays out once restored.
+  await w.owner.mutation(api.agents.archiveAgent, { memberId: w.scout });
+  await w.owner.mutation(api.folders.setAccess, { folderId, members: [] });
+  expect((await w.owner.query(api.folders.audience, { folderId }))!.people.some((p) => p._id === w.scout)).toBe(false);
+  // And an archived agent cannot be let in afresh.
+  await expect(w.owner.mutation(api.folders.setAccess, { folderId, members: [w.scout] })).rejects.toThrow(/Scout is archived/);
+  await w.owner.mutation(api.agents.restoreAgent, { memberId: w.scout });
+  expect((await w.owner.query(api.folders.audience, { folderId }))!.people.find((p) => p._id === w.scout)?.chosen).toBe(false);
 });
 
 test('an archived agent hears nothing through an assignment or a thread either', async () => {

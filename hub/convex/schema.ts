@@ -1020,6 +1020,8 @@ export default defineSchema({
     // A runner asks only for its own device's cancelled runs.
     .index('by_workspaceId_and_status_and_device', ['workspaceId', 'status', 'device'])
     .index('by_agentId_and_status', ['agentId', 'status'])
+    // The runs of an agent not yet ended or let go of: with heldOn, every run that holds its device (agents.ts holdsRun).
+    .index('by_agentId_and_status_and_endedAt_and_releasedAt', ['agentId', 'status', 'endedAt', 'releasedAt'])
     .index('by_deviceKeyId_and_starterId', ['deviceKeyId', 'starterId'])
     // The runs a device is held to (lib/access.ts heldRuns): marked from their claim, and running ones
     // claimed before the mark existed.
