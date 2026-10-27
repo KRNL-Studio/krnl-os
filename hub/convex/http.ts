@@ -3,6 +3,7 @@ import { ConvexError } from 'convex/values';
 import { httpAction } from './_generated/server';
 import { internal } from './_generated/api';
 import { sha256 } from './keys';
+import type { SessionRef } from './liveSessions';
 import { page as formPage } from './databaseFormHttp';
 import { digest, gh, githubConfig, userToken, readState, verifySignature } from './lib/github';
 import { devmodeKeys, mintPass, passIssuer } from './lib/devmodePass';
@@ -24,10 +25,21 @@ const STATUS: Record<string, number> = {
 const json = (body: unknown, status = 200, headers: Record<string, string> = {}) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
 
+/** The calling session (liveSessions.ts): undefined when none is sent, false when it is malformed. */
+function sessionOf(raw: unknown): SessionRef | undefined | false {
+  if (raw === undefined || raw === null) return undefined;
+  const s = raw as Record<string, unknown>;
+  if (typeof raw !== 'object' || Array.isArray(raw) || Object.keys(s).some((k) => !['cli', 'id', 'cwd'].includes(k))) return false;
+  if ((s.cli !== 'claude' && s.cli !== 'codex') || typeof s.id !== 'string') return false;
+  if (s.cwd !== undefined && typeof s.cwd !== 'string') return false;
+  return { cli: s.cli, id: s.id, ...(typeof s.cwd === 'string' ? { cwd: s.cwd.slice(0, 500) } : {}) };
+}
+
 /**
  * The agent API: POST /api/agent
  *   Authorization: Bearer <key from Settings → Agents, or a run's own token>
  *   { "agent": "claude-code@macbook", "action": "checkin", "args": { ... } }
+ * The MCP server on a device adds "session": { "cli": "claude", "id": "<Claude Code's session id>", "cwd" }.
  * A run's token speaks only as its run's agent, so "agent" may be left out with one.
  * Answers { result } or { error: { code, message } }.
  */
@@ -45,11 +57,14 @@ http.route({
     } catch {
       return json({ error: { code: 'bad_request', message: 'Body must be JSON' } }, 400);
     }
-    const b = (body ?? {}) as { agent?: unknown; action?: unknown; args?: unknown };
+    const b = (body ?? {}) as { agent?: unknown; action?: unknown; args?: unknown; session?: unknown };
     // A run's own token is its agent, so it may leave the name out; a device key must give one.
     if ((b.agent !== undefined && typeof b.agent !== 'string') || typeof b.action !== 'string') {
       return json({ error: { code: 'bad_request', message: 'Send { agent, action, args }' } }, 400);
     }
+    const session = sessionOf(b.session);
+    if (session === false)
+      return json({ error: { code: 'bad_request', message: 'session must be { cli: "claude" or "codex", id, cwd? }' } }, 400);
     const agent = typeof b.agent === 'string' ? b.agent : '';
     const tokenHash = await sha256(token);
     try {
@@ -58,6 +73,7 @@ http.route({
         agent,
         action: b.action,
         args: b.args ?? {},
+        ...(session ? { session } : {}),
       });
       if ('error' in r)
         return json({ error: r.error }, r.status, r.retryAfter ? { 'Retry-After': String(r.retryAfter) } : {});

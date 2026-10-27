@@ -96,6 +96,7 @@ export const APP_NUMBERS: Record<string, number> = {
   releaseFeeds: 10260,
   releaseFeedQueue: 10261,
   releaseSends: 10262,
+  liveSessions: 10280,
 };
 // Tables added to the app's schema after the move get numbers from here up.
 const NEXT_APP_NUMBER = 10100;

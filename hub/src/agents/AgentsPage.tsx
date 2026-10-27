@@ -36,6 +36,7 @@ const McpConnections = lazy(() => import('./ConnectMcp').then((m) => ({ default:
 type Member = FunctionReturnType<typeof api.members.list>[number];
 type Run = FunctionReturnType<typeof api.runs.list>[number];
 type Archived = FunctionReturnType<typeof api.agents.archived>[number];
+type Session = FunctionReturnType<typeof api.liveSessions.mine>[number];
 
 const ONLINE_MS = 3 * 60_000;
 // How long "Updating…" shows after Update is pressed, if the device never reports the new kit.
@@ -97,6 +98,8 @@ export function AgentsPage() {
   const [idleOpen, setIdleOpen] = useState(false);
   const admin = isAdmin(w);
   const archived = useQuery(api.agents.archived, admin ? { workspaceId: w.workspace._id } : 'skip');
+  // Your own devices' Claude Code and Codex sessions, under the agent they run as (KOB-13). Nobody else's are shown.
+  const sessions = useQuery(api.liveSessions.mine, { workspaceId: w.workspace._id });
   const archive = useMutation(api.agents.archiveAgent);
   const restore = useMutation(api.agents.restoreAgent);
   const restoreOne = (id: Id<'members'>, name: string) =>
@@ -121,6 +124,7 @@ export function AgentsPage() {
       guest={w.me.role === 'guest'}
       canUse={canUse}
       access={availability?.find((a) => a.agentId === m.member._id)?.access}
+      sessions={sessions?.filter((x) => x.agentId === m.member._id) ?? []}
       onSummon={() => setSummon(m.member._id)}
       onArchive={admin ? () => archiveOne(m) : undefined}
     />
@@ -296,6 +300,7 @@ function AgentRow({
   guest,
   canUse,
   access,
+  sessions,
   onSummon,
   onArchive,
 }: {
@@ -305,6 +310,7 @@ function AgentRow({
   guest: boolean;
   canUse: boolean;
   access: { allowed: boolean; reason?: string } | undefined;
+  sessions: Session[];
   onSummon: () => void;
   /** Owners and admins only. */
   onArchive?: () => void;
@@ -334,6 +340,7 @@ function AgentRow({
         {st.summonable && access?.reason && (
           <span className="mt-1 block text-xs text-muted-foreground">{access.reason}</span>
         )}
+        {sessions.length > 0 && <Sessions agent={m.member.name} sessions={sessions} now={now} />}
       </span>
       {canUse && st.summonable && (
         <Button
@@ -365,6 +372,27 @@ function AgentRow({
         </DropdownMenu>
       )}
     </li>
+  );
+}
+
+const SHOWN_SESSIONS = 5;
+
+/** A device agent's sessions this week, newest first: claude-code@rog#7f3a, the folder it is in, and when it last called. */
+function Sessions({ agent, sessions, now }: { agent: string; sessions: Session[]; now: number }) {
+  const shown = sessions.slice(0, SHOWN_SESSIONS);
+  return (
+    <ul className="mt-1.5 space-y-0.5 text-xs text-muted-foreground" aria-label={`Sessions of ${agent}`}>
+      {shown.map((x) => (
+        <li key={x._id} className="flex min-w-0 items-center gap-1.5">
+          <span className="font-mono text-foreground">#{x.handle}</span>
+          {x.cwd && <span className="truncate">{x.cwd}</span>}
+          <span className="shrink-0">
+            · {now - x.lastSeenAt < ONLINE_MS ? 'active' : `seen ${formatDistanceToNowStrict(x.lastSeenAt, { addSuffix: true })}`}
+          </span>
+        </li>
+      ))}
+      {sessions.length > shown.length && <li>and {sessions.length - shown.length} more this week</li>}
+    </ul>
   );
 }
 

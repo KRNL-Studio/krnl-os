@@ -87,6 +87,7 @@ import type * as lib_turnstile from "../lib/turnstile.js";
 import type * as lib_whatChanged from "../lib/whatChanged.js";
 import type * as lib_workQueueState from "../lib/workQueueState.js";
 import type * as linkPreview from "../linkPreview.js";
+import type * as liveSessions from "../liveSessions.js";
 import type * as mcpOAuth from "../mcpOAuth.js";
 import type * as members from "../members.js";
 import type * as messages from "../messages.js";
@@ -194,6 +195,7 @@ declare const fullApi: ApiFromModules<{
   "lib/whatChanged": typeof lib_whatChanged;
   "lib/workQueueState": typeof lib_workQueueState;
   linkPreview: typeof linkPreview;
+  liveSessions: typeof liveSessions;
   mcpOAuth: typeof mcpOAuth;
   members: typeof members;
   messages: typeof messages;
