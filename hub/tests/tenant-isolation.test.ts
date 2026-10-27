@@ -263,6 +263,19 @@ async function seed() {
       role: 'member',
       agent: { runtime: 'local', createdBy: hostId, hostId: deviceId, keyId: key.id },
     });
+    // A Claude Code session on A's device, listed only to the device's owner (KOB-13).
+    await ctx.db.insert('liveSessions', {
+      workspaceId,
+      agentId: deviceId,
+      keyId: key.id,
+      ownerId: hostId,
+      cli: 'claude',
+      cliSessionId: '7f3a91c2-0d4e-4b6a-9c1f-2e5d8a7b6c40',
+      handle: '7f3a',
+      cwd: `folder-${CANARY}`,
+      startedAt: Date.now(),
+      lastSeenAt: Date.now(),
+    });
     // Archived, so the Agents page's Archived list has something of A's to keep from others (KOB-3).
     await ctx.db.insert('members', {
       workspaceId,

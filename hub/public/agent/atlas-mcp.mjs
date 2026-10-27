@@ -35,12 +35,22 @@ const URL_ = (process.env.ATLAS_URL || file.url || '').replace(/\/+$/, '');
 const KEY = process.env.ATLAS_RUN_TOKEN || process.env.ATLAS_KEY || file.key || '';
 const DEFAULT_AGENT = process.env.ATLAS_AGENT || file.agent || `agent@${os.hostname().split('.')[0]}`;
 
+// Which Claude Code session this server belongs to: Claude Code starts one MCP server per session and passes it the
+// session's id. The hub lists the session under its device agent, so two sessions on one device are told apart
+// (KOB-13). A run has its own token and identity, and the ChatGPT app shares one server across threads: neither
+// sends one.
+const IN_RUN = !!(process.env.ATLAS_RUN_ID || process.env.ATLAS_RUN_TOKEN);
+const SESSION =
+  !IN_RUN && /^[A-Za-z0-9-]{8,100}$/.test(process.env.CLAUDE_CODE_SESSION_ID || '')
+    ? { cli: 'claude', id: process.env.CLAUDE_CODE_SESSION_ID, cwd: path.basename(process.env.CLAUDE_PROJECT_DIR || process.cwd()) }
+    : undefined;
+
 async function api(action, args, agent) {
   if (!URL_ || !KEY) throw new Error(`KRNL OS is not configured: set ATLAS_URL and ATLAS_KEY, or write ${CONFIG_PATH}`);
   const res = await fetch(`${URL_}/api/agent`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: `Bearer ${KEY}` },
-    body: JSON.stringify({ agent, action, args }),
+    body: JSON.stringify({ agent, action, args, ...(SESSION ? { session: SESSION } : {}) }),
     signal: AbortSignal.timeout(60_000),
   });
   const data = await res.json().catch(() => ({}));
@@ -53,7 +63,6 @@ async function api(action, args, agent) {
 const TOOLS = createTools(DEFAULT_AGENT);
 
 // A run is started by whoever asked in chat, so history stays out of reach there (the hub refuses it too).
-const IN_RUN = !!(process.env.ATLAS_RUN_ID || process.env.ATLAS_RUN_TOKEN);
 const visible = () => TOOLS.filter((t) => !(IN_RUN && /history/.test(t.action)));
 
 async function call(name, args) {

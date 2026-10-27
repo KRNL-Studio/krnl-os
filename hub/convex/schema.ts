@@ -1187,6 +1187,26 @@ export default defineSchema({
     turns: v.number(),
   }).index('by_agentId_and_conversation_and_audience', ['agentId', 'conversation', 'audience']),
 
+  // An interactive Claude Code or Codex session on a device, under its device agent (KOB-13). Sessions share the
+  // agent's member, so everything kept by member still works; a session only keeps two sessions on one key apart,
+  // in claims and inboxes. It is for coordination, not security: every session on a device holds the same key.
+  liveSessions: defineTable({
+    workspaceId: v.id('workspaces'),
+    agentId: v.id('members'), // the device agent, e.g. claude-code@rog
+    keyId: v.id('apiKeys'),
+    ownerId: v.id('members'), // who made the key: the only person shown the session
+    cli: v.union(v.literal('claude'), v.literal('codex')),
+    cliSessionId: v.string(), // the CLI's own id: Claude Code's session UUID, Codex's thread id
+    handle: v.string(), // 4 to 8 characters of that id, unique among the agent's sessions: claude-code@rog#7f3a
+    cwd: v.optional(v.string()), // the folder's name only, never its path
+    startedAt: v.number(),
+    lastSeenAt: v.number(),
+    endedAt: v.optional(v.number()),
+  })
+    .index('by_agentId_and_cliSessionId', ['agentId', 'cliSessionId'])
+    .index('by_agentId_and_handle', ['agentId', 'handle'])
+    .index('by_ownerId_and_lastSeenAt', ['ownerId', 'lastSeenAt']),
+
   /* Keys for agents outside the browser: the MCP server and the runner on a
      device. A key is not an agent. Whoever holds it checks in under a name
      ("claude-code@macbook"), and that name becomes an agent member of the

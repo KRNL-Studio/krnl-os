@@ -98,6 +98,7 @@ export const APP_NUMBERS: Record<string, number> = {
   releaseSends: 10262,
   issueMoves: 10270,
   runIssues: 10271,
+  liveSessions: 10280,
   retiredKeys: 10290,
 };
 // Tables added to the app's schema after the move get numbers from here up.

@@ -4,6 +4,7 @@ import { internal } from './_generated/api';
 import { READ_ACTIONS, readThatWrites } from './agentApi';
 import { limiter } from './agentLimits';
 import { REVOKED_CONNECTION } from './lib/access';
+import { SESSION } from './liveSessions';
 import { createTools, unknownApiArguments, unknownArgumentsError } from '../public/agent/atlas-tools.mjs';
 
 export const AGENT_STATUS: Record<string, number> = {
@@ -37,9 +38,17 @@ const limited = (retryAfter: number | undefined, reads: boolean): Reply => {
  * through here, so every agent gets the same rules and the same per-key limits.
  */
 export const dispatch = internalAction({
-  args: { tokenHash: v.string(), agent: v.string(), action: v.string(), args: v.any(), grantTokenHash: v.optional(v.string()) },
+  args: {
+    tokenHash: v.string(),
+    agent: v.string(),
+    action: v.string(),
+    args: v.any(),
+    grantTokenHash: v.optional(v.string()),
+    // The Claude Code or Codex session calling, sent by the MCP server on a device (liveSessions.ts).
+    session: v.optional(SESSION),
+  },
   returns: v.any(),
-  handler: async (ctx, { tokenHash, agent, action, args, grantTokenHash }): Promise<Reply> => {
+  handler: async (ctx, { tokenHash, agent, action, args, grantTokenHash, session }): Promise<Reply> => {
     try {
       // An agent acting through an OAuth connection: the connection must still be live for every call.
       if (grantTokenHash !== undefined && !(await ctx.runQuery(internal.mcpOAuth.agentGrant, { grantTokenHash, keyTokenHash: tokenHash }))) {
@@ -50,6 +59,7 @@ export const dispatch = internalAction({
       const tool = TOOL_OF.get(action);
       const unknown = tool && args && typeof args === 'object' && !Array.isArray(args) ? unknownApiArguments(tool, args) : [];
       if (tool && unknown.length) return { error: { code: 'bad_request', message: unknownArgumentsError(tool, unknown) }, status: 400 };
+      if (session) await ctx.runMutation(internal.liveSessions.seen, { tokenHash, agent, session });
       if (action === 'db_import_sheet') {
         const { ok, retryAfter } = await limiter.limit(ctx, 'agentWrite', { key: tokenHash });
         if (!ok) return limited(retryAfter, false);

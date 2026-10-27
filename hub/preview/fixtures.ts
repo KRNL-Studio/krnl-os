@@ -792,6 +792,10 @@ const answers: Record<string, (a: Any) => Any> = {
   'boards:ops': () => [],
   'boards:media': () => ({}),
   'runs:list': () => runs,
+  'liveSessions:mine': () => [
+    { _id: 'ls1', agentId: 'mclaude000', cli: 'claude', handle: '7f3a', cwd: 'krnl-os', startedAt: NOW - 50 * 60_000, lastSeenAt: NOW - 30_000 },
+    { _id: 'ls2', agentId: 'mclaude000', cli: 'claude', handle: '9b2c', cwd: 'what-changed', startedAt: NOW - 5 * 3600_000, lastSeenAt: NOW - 2 * 3600_000 },
+  ],
   // Add ?runs=limit to the URL to see the Agents page when every run limit is used up.
   'runLimits:availability': () =>
     ['mclaude000', 'mscout0000'].map((agentId) => ({
