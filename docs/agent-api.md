@@ -16,6 +16,9 @@ owner's history.
 | --- | --- | --- | --- |
 | [`db_list`](#db_list) | reads | read | yes |
 | [`db_templates`](#db_templates) | reads | read | yes |
+| [`db_property_update`](#db_property_update) | writes | no | yes |
+| [`db_property_remove`](#db_property_remove) | writes | no | yes |
+| [`db_properties_order`](#db_properties_order) | writes | no | yes |
 | [`db_template_save`](#db_template_save) | writes | no | yes |
 | [`db_template_duplicate`](#db_template_duplicate) | writes | no | yes |
 | [`db_template_delete`](#db_template_delete) | writes | no | yes |
@@ -101,6 +104,35 @@ List database templates with their names, default status and body page IDs. Use 
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |
 | `database` | string | yes | Database ID from db_list. |
+
+## db_property_update
+
+Rename a property, or change its settings (merged over the ones it has). An option given by name, or as {id, name} to rename it, keeps its id, so rows keep their choices; an option left out of the list is cleared from every row. Its type is not changed here. Needs edit access to docs.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `database` | string | yes | Database ID from db_list. |
+| `property` | string | yes | Property name or ID from db_schema. |
+| `name` | string | no |  |
+| `settings` | object | no |  |
+
+## db_property_remove
+
+Remove a property and its values from every row. The title property stays.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `database` | string | yes | Database ID from db_list. |
+| `property` | string | yes | Property name or ID from db_schema. |
+
+## db_properties_order
+
+Put a database's properties in a new order: every property once, by name or ID.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `database` | string | yes | Database ID from db_list. |
+| `order` | list of string | yes |  |
 
 ## db_template_save
 

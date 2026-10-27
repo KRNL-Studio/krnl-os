@@ -42,7 +42,7 @@ test('agent HTTP and catalog expose typed databases, compact paging and guarded 
     createTools()
       .filter((tool) => tool.name.startsWith('db_'))
       .map((tool) => tool.name),
-  ).toHaveLength(20);
+  ).toHaveLength(23);
   expect(createTools().find((tool) => tool.name === 'db_row_page')!.readOnly).toBe(false);
   const templateId = await owner.mutation(api.databaseTemplates.save, {
     databaseId: database,

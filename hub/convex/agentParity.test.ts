@@ -385,3 +385,76 @@ test('an agent makes, changes, copies, orders and deletes database templates, wi
   await expect(call('codex@test', 'db_template_delete', { database, template: 'Idea' })).rejects.toThrow(/edit access to docs/);
   await expect(call('codex@test', 'db_templates_set', { database, default: null })).rejects.toThrow(/edit access to docs/);
 });
+
+test('an agent renames, reconfigures, orders and removes database properties, and rows keep their choices', async () => {
+  const t = setup();
+  const { owner, workspaceId, call, memberId } = await workspace(t, 'Rohit', 'KRNL');
+  const database = await owner.mutation(api.databases.create, { workspaceId, name: 'Bugs' });
+  await call('codex@test', 'db_property_add', {
+    database,
+    property: { name: 'Stage', type: 'select', settings: { options: ['Open', 'Closed'] } },
+  });
+  await call('codex@test', 'db_property_add', { database, property: { name: 'Notes', type: 'text' } });
+  const {
+    ids: [open, closed],
+  } = await call('codex@test', 'db_rows_add', {
+    database,
+    rows: [
+      { Name: 'Crash', Stage: 'Open', Notes: 'On save' },
+      { Name: 'Typo', Stage: 'Closed' },
+    ],
+  });
+  const props = async () => (await t.run(async (ctx: any) => ctx.db.get('databases', database))).properties;
+  const row = async (id: string) => (await t.run(async (ctx: any) => ctx.db.get('databaseRows', id))).values;
+  const stage = (await props()).find((p: any) => p.name === 'Stage');
+
+  // Renamed, with Closed dropped and a new option added: Open keeps its id, so Crash keeps its choice.
+  const renamed = await call('codex@test', 'db_property_update', {
+    database,
+    property: 'Stage',
+    name: 'Status',
+    settings: { options: ['Open', { name: 'Won’t fix', color: '#ef4444' }] },
+  });
+  const status = renamed.find((p: any) => p.id === stage.id);
+  expect(status.name).toBe('Status');
+  expect(status.settings.options.map((o: any) => o.name)).toEqual(['Open', 'Won’t fix']);
+  expect(status.settings.options[0].id).toBe(stage.settings.options[0].id);
+  expect(status.settings.options[1]).toMatchObject({ id: expect.stringMatching(/^o_/), color: '#ef4444' });
+  expect((await row(open))[stage.id]).toBe(stage.settings.options[0].id);
+  expect((await row(closed))[stage.id]).toBeNull();
+  const [first] = (
+    await call('codex@test', 'db_property_update', {
+      database,
+      property: 'Status',
+      settings: { options: [{ id: status.settings.options[0].id, name: 'To do' }, 'Won’t fix'] },
+    })
+  ).find((p: any) => p.id === stage.id).settings.options;
+  expect(first).toMatchObject({ id: stage.settings.options[0].id, name: 'To do' });
+  await expect(
+    call('codex@test', 'db_property_update', { database, property: 'Status', type: 'text' }),
+  ).rejects.toThrow(/type cannot be changed/);
+  await expect(call('codex@test', 'db_property_update', { database, property: 'Missing', name: 'X' })).rejects.toThrow(
+    /No property Missing/,
+  );
+
+  const order = await call('codex@test', 'db_properties_order', { database, order: ['Notes', 'Name', 'Status'] });
+  expect(order.map((p: any) => p.name)).toEqual(['Notes', 'Name', 'Status']);
+  await expect(call('codex@test', 'db_properties_order', { database, order: ['Notes', 'Name'] })).rejects.toThrow(
+    /every property once/,
+  );
+  await expect(call('codex@test', 'db_property_remove', { database, property: 'Name' })).rejects.toThrow(/title property/);
+  const notes = (await props()).find((p: any) => p.name === 'Notes');
+  expect((await call('codex@test', 'db_property_remove', { database, property: 'Notes' })).map((p: any) => p.name)).toEqual([
+    'Name',
+    'Status',
+  ]);
+  expect((await row(open))[notes.id]).toBeUndefined();
+
+  await owner.mutation(api.members.setAccess, {
+    memberId: await memberId('codex@test'),
+    perms: { chat: 'edit', issues: 'edit', docs: 'comment', boards: 'edit', agents: 'edit' },
+  });
+  await expect(call('codex@test', 'db_property_update', { database, property: 'Status', name: 'S' })).rejects.toThrow(
+    /edit access to docs/,
+  );
+});

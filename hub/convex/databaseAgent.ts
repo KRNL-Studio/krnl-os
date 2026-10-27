@@ -211,6 +211,48 @@ function propertyInput(raw: unknown): Property {
       : {}),
   };
 }
+/** A property with an agent's changes: a new name, or settings merged over its own. An option given by name, or by
+ *  id to rename it, keeps the id it has, so rows that chose it still do; an option left out is cleared from every row. */
+function changedProperty(p: Property, a: Args): Property {
+  if (a.type !== undefined && a.type !== p.type) fail('bad_request', 'A property’s type cannot be changed here');
+  if (a.name === undefined && a.settings === undefined) fail('bad_request', 'Give a new name or settings');
+  const settings = a.settings === undefined ? undefined : object(a.settings);
+  const options = settings?.options;
+  if (options !== undefined && !Array.isArray(options)) fail('bad_request', 'options must be a list');
+  const had = p.settings?.options ?? [];
+  return {
+    ...p,
+    ...(a.name === undefined ? {} : { name: text(a.name, 'Property name') }),
+    ...(settings
+      ? {
+          settings: {
+            ...p.settings,
+            ...settings,
+            ...(options
+              ? {
+                  options: options.map((o) => {
+                    const given = typeof o === 'string' ? { name: o } : object(o);
+                    const name = text(given.name, 'Option name');
+                    const same =
+                      had.find((x) => x.id === given.id) ?? had.find((x) => x.name.toLowerCase() === name.toLowerCase());
+                    return {
+                      ...(same ?? {
+                        id: `o_${crypto.randomUUID().replace(/-/g, '')}`,
+                        color: '#3b82f6',
+                        ...(p.type === 'status' ? { group: 'todo' } : {}),
+                      }),
+                      ...given,
+                      name,
+                      ...(same ? { id: same.id } : {}),
+                    };
+                  }),
+                }
+              : {}),
+          },
+        }
+      : {}),
+  } as Property;
+}
 /** A cell as an agent reads it: options by label, everything else as stored. */
 function shown(property: Property | undefined, value: CellValue | undefined): CellValue {
   if (!property) return value ?? null;
@@ -268,7 +310,7 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
     };
   }
   const write =
-    ['db_update', 'db_rows_add', 'db_rows_update', 'db_row_move', 'db_property_add', 'db_template_save', 'db_template_duplicate', 'db_template_delete', 'db_templates_set'].includes(action) ||
+    ['db_update', 'db_rows_add', 'db_rows_update', 'db_row_move', 'db_property_add', 'db_property_update', 'db_property_remove', 'db_properties_order', 'db_template_save', 'db_template_duplicate', 'db_template_delete', 'db_templates_set'].includes(action) ||
     (action === 'db_row_page' && (a.markdown !== undefined || a.blocks !== undefined));
   const { database, members } = await context(ctx, me, a, write);
   if (action === 'db_templates') {
@@ -416,6 +458,24 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
     });
     const after = (await ctx.db.get('databases', database._id))!;
     return { id: after._id, name: after.name, icon: after.icon ?? null, description: after.description };
+  }
+  if (action === 'db_property_update' || action === 'db_property_remove' || action === 'db_properties_order') {
+    const all = database.properties;
+    let next: Property[];
+    if (action === 'db_properties_order') {
+      if (!Array.isArray(a.order)) fail('bad_request', 'order must be a list of property names');
+      next = a.order.map((ref) => propertyFor(all, ref));
+      if (next.length !== all.length || new Set(next.map((p) => p.id)).size !== all.length)
+        fail('bad_request', 'Order every property once');
+    } else {
+      const target = propertyFor(all, a.property);
+      if (action === 'db_property_remove') {
+        if (target.type === 'title') fail('bad_request', 'Keep the title property');
+        next = all.filter((p) => p.id !== target.id);
+      } else next = all.map((p) => (p.id === target.id ? changedProperty(p, a) : p));
+    }
+    await propertiesFor(ctx, me, database._id, next);
+    return (await ctx.db.get('databases', database._id))!.properties;
   }
   if (action === 'db_property_add') {
     const property = propertyInput(a.property);
