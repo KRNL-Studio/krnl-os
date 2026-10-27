@@ -23,6 +23,9 @@ owner's history.
 | [`db_import_sheet`](#db_import_sheet) | writes | write | yes |
 | [`db_rows_update`](#db_rows_update) | writes | write | yes |
 | [`db_row_page`](#db_row_page) | writes | write | yes |
+| [`db_row_comments`](#db_row_comments) | reads | no | yes |
+| [`db_row_comment`](#db_row_comment) | writes | no | yes |
+| [`db_row_comment_delete`](#db_row_comment_delete) | writes | no | yes |
 | [`db_create`](#db_create) | writes | write | yes |
 | [`db_property_add`](#db_property_add) | writes | write | yes |
 | [`db_update`](#db_update) | writes | no | yes |
@@ -187,6 +190,34 @@ Read the row page body and revision/baseVersion. Supplying markdown or exact blo
 | `expectedRevision` | number | no |  |
 | `baseVersion` | number | no |  |
 | `mode` | `replace` or `append` | no |  |
+
+## db_row_comments
+
+Read the comments on a database row, newest first, 50 a call; nextCursor reads on.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `database` | string | yes | Database ID from db_list. |
+| `row` | string | yes | Row ID from db_query. |
+| `cursor` | string | no |  |
+
+## db_row_comment
+
+Comment on a database row. Needs comment access to docs where the database is.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `database` | string | yes | Database ID from db_list. |
+| `row` | string | yes | Row ID from db_query. |
+| `text` | string | yes |  |
+
+## db_row_comment_delete
+
+Delete a comment on a database row: your own, or anyone's with edit access to docs where the database is.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `id` | string | yes | Comment ID from db_row_comments. |
 
 ## db_create
 

@@ -392,6 +392,10 @@ async function memberFor(ctx: Ctx, me: Doc<'members'>, ref: string | undefined) 
 }
 
 /** A folder in a project, by id, path ("Marketing / Campaigns") or a name only one folder has. */
+/** The database and row a call names by id; one in another workspace is checked, and refused, by rowFor. */
+const databaseRef = (ctx: Ctx, a: Args) => ctx.db.normalizeId('databases', need(a, 'database')) ?? fail('not_found', 'No such database');
+const rowRef = (ctx: Ctx, a: Args) => ctx.db.normalizeId('databaseRows', need(a, 'row')) ?? fail('not_found', 'No such row');
+
 export async function folderFor(ac: Access, project: Doc<'projects'> | undefined, ref: string | undefined) {
   if (!ref) return undefined;
   const all = await ac.folders();
@@ -1442,6 +1446,31 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     return { id, path: folderPath(new Map([...(await ac.folders()), [id, (await ctx.db.get('folders', id))!]]), id), project: project.name };
   },
 
+  async db_row_comments(ctx, me, a) {
+    const { rowFor, rowComments } = await import('./databasePages');
+    const { database, row } = await rowFor(ctx, me, databaseRef(ctx, a), rowRef(ctx, a));
+    const page = await rowComments(ctx, me, database, row._id, str(a, 'cursor'));
+    return {
+      comments: page.page.map((c) => ({ id: c._id, author: c.author, text: c.body, at: c._creationTime, canRemove: c.canRemove })),
+      nextCursor: page.isDone ? null : page.continueCursor,
+    };
+  },
+
+  async db_row_comment(ctx, me, a) {
+    const { rowFor, commentOnRow } = await import('./databasePages');
+    const { row } = await rowFor(ctx, me, databaseRef(ctx, a), rowRef(ctx, a), 'comment');
+    return { id: await commentOnRow(ctx, me, row, need(a, 'text', 10_000)) };
+  },
+
+  async db_row_comment_delete(ctx, me, a) {
+    const { removeRowComment } = await import('./databasePages');
+    const id = ctx.db.normalizeId('databaseComments', need(a, 'id'));
+    const c = id ? await ctx.db.get('databaseComments', id) : null;
+    if (!c || c.workspaceId !== me.workspaceId) fail('not_found', 'No such comment');
+    await removeRowComment(ctx, me, c);
+    return { ok: true };
+  },
+
   /** Rename a folder, or move it: into another (parent), to the top of its project (parent ""), or before a sibling. */
   async folder_update(ctx, me, a) {
     const project = (await projectFor(ctx, me, need(a, 'project')))!;
@@ -1942,7 +1971,7 @@ export async function feedMessages(ctx: QueryCtx, me: Doc<'members'>, a: { proje
   return (await ACTIONS.messages(ctx as unknown as Ctx, me, { project: a.project, since: String(a.since), limit: a.limit, max_text: a.maxText })) as Awaited<ReturnType<typeof messageOut>>[];
 }
 
-export const READ_ACTIONS = new Set(['work_queue', 'messages', 'thread', 'issues', 'issue', 'projects', 'members', 'docs', 'doc_read', 'history_search', 'history_session', 'runs', 'boards', 'board_read', 'folders', 'knowledge_search', 'knowledge_fetch', 'docs_page', 'doc_details', 'doc_revisions', 'file_read', 'db_list', 'db_templates', 'db_forms', 'db_schema', 'db_query', 'db_row_page']);
+export const READ_ACTIONS = new Set(['work_queue', 'messages', 'thread', 'issues', 'issue', 'projects', 'members', 'docs', 'doc_read', 'history_search', 'history_session', 'runs', 'boards', 'board_read', 'folders', 'knowledge_search', 'knowledge_fetch', 'docs_page', 'doc_details', 'doc_revisions', 'file_read', 'db_list', 'db_templates', 'db_forms', 'db_schema', 'db_query', 'db_row_page', 'db_row_comments']);
 
 // Remote OAuth calls carry the current human's grants. They never create a device/agent,
 // access private history, drive a runner, or obtain human review authority from MCP.

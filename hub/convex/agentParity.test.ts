@@ -249,3 +249,48 @@ test('an agent renames, moves and deletes folders, and never changes who can see
   await expect(call('claude@test', 'folder_delete', { project: 'Launch', folder: hidden.id })).rejects.toThrow(/No folder/);
   expect(await folder(hidden.id)).not.toBeNull();
 });
+
+test('an agent reads, writes and deletes comments on a database row, as a person with the same access may', async () => {
+  const t = setup();
+  const { owner, workspaceId, call, memberId } = await workspace(t, 'Rohit', 'KRNL');
+  const database = await owner.mutation(api.databases.create, { workspaceId, name: 'Launches' });
+  const {
+    ids: [row],
+  } = await call('codex@test', 'db_rows_add', { database, rows: [{ Name: 'Spring launch' }] });
+  const theirs = await owner.mutation(api.databasePages.comment, { databaseId: database, rowId: row, body: 'Needs a date' });
+
+  const { id: mine } = await call('codex@test', 'db_row_comment', { database, row, text: '  The date is 3 March  ' });
+  const read = await call('codex@test', 'db_row_comments', { database, row });
+  expect(read.comments.map((c: any) => [c.author, c.text, c.canRemove])).toEqual([
+    ['codex@test', 'The date is 3 March', true],
+    ['Rohit', 'Needs a date', true],
+  ]);
+  expect(read.nextCursor).toBeNull();
+  await expect(call('codex@test', 'db_row_comment', { database, row, text: '   ' })).rejects.toThrow(/10,000 characters or less/);
+
+  // Commenting needs comment access; removing someone else's comment needs edit access.
+  await owner.mutation(api.members.setAccess, {
+    memberId: await memberId('codex@test'),
+    perms: { chat: 'edit', issues: 'edit', docs: 'comment', boards: 'edit', agents: 'edit' },
+  });
+  await expect(call('codex@test', 'db_row_comment_delete', { id: theirs })).rejects.toThrow(/only remove your own/);
+  expect(await call('codex@test', 'db_row_comment_delete', { id: mine })).toEqual({ ok: true });
+  await owner.mutation(api.members.setAccess, {
+    memberId: await memberId('codex@test'),
+    perms: { chat: 'edit', issues: 'edit', docs: 'view', boards: 'edit', agents: 'edit' },
+  });
+  await expect(call('codex@test', 'db_row_comment', { database, row, text: 'Again' })).rejects.toThrow(/comment access to docs/);
+  expect((await call('codex@test', 'db_row_comments', { database, row })).comments.map((c: any) => c.text)).toEqual(['Needs a date']);
+  expect(await call('claude@test', 'db_row_comment_delete', { id: theirs })).toEqual({ ok: true });
+
+  const elsewhere = await workspace(t, 'Priya', 'Private');
+  const hiddenDb = await elsewhere.owner.mutation(api.databases.create, { workspaceId: elsewhere.workspaceId, name: 'Private' });
+  const {
+    ids: [hiddenRow],
+  } = await elsewhere.call('codex@priya', 'db_rows_add', { database: hiddenDb, rows: [{ Name: 'Secret' }] });
+  const hidden = await elsewhere.owner.mutation(api.databasePages.comment, { databaseId: hiddenDb, rowId: hiddenRow, body: 'Private' });
+  await expect(call('claude@test', 'db_row_comments', { database: hiddenDb, row: hiddenRow })).rejects.toThrow(/No such database/);
+  await expect(call('claude@test', 'db_row_comment', { database: hiddenDb, row: hiddenRow, text: 'Hi' })).rejects.toThrow(/No such database/);
+  await expect(call('claude@test', 'db_row_comment_delete', { id: hidden })).rejects.toThrow(/No such comment/);
+  await expect(call('claude@test', 'db_row_comment', { database, row: hiddenRow, text: 'Hi' })).rejects.toThrow(/No such row/);
+});

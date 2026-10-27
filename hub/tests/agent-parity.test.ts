@@ -38,6 +38,8 @@ const AGENT: Record<string, string> = {
   'databases.ensurePage': 'db_row_page',
   'databases.rowsAdd': 'db_rows_add',
   'databases.rowsUpdate': 'db_rows_update',
+  'databasePages.comment': 'db_row_comment',
+  'databasePages.removeComment': 'db_row_comment_delete',
   'databaseSheets.load': 'db_import_sheet',
   'databases.update': 'db_update',
   'docs.create': 'doc_write',
@@ -146,8 +148,6 @@ const PEOPLE: Record<string, string> = {
 const TO_BUILD: Record<string, string> = {
   'databaseForms.remove': 'delete a form',
   'databaseForms.save': 'make and change a form',
-  'databasePages.comment': 'comment on a database row',
-  'databasePages.removeComment': 'delete a comment on a database row',
   'databaseSubitems.add': 'add a sub-item under a row',
   'databaseSubitems.setParent': 'move a row under another, or to the top',
   'databaseTemplates.configure': "set a database's default template",
