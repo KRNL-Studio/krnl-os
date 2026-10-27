@@ -47,6 +47,7 @@ export const appModules: Record<string, Loader> = {
   knowledgeRestore: () => import('../convex/knowledgeRestore'),
   knowledgeTransport: () => import('../convex/knowledgeTransport'),
   linkPreview: () => import('../convex/linkPreview'),
+  liveSessions: () => import('../convex/liveSessions'),
   mcpOAuth: () => import('../convex/mcpOAuth'),
   members: () => import('../convex/members'),
   messages: () => import('../convex/messages'),

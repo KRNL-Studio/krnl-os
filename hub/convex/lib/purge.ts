@@ -157,6 +157,10 @@ export const cascade: Record<TableNames, Entry> = {
     export: leftOut('the resume ids of agent conversations on a device; the app shows them nowhere'),
     parents: [under('members', 'by_agentId_and_conversation_and_audience', 'agentId')],
   },
+  liveSessions: {
+    export: leftOut('which Claude Code and Codex sessions a device has open; only the device owner sees them'),
+    parents: [under('members', 'by_agentId_and_cliSessionId', 'agentId')],
+  },
   // The inbox. An item goes with whatever it points at, as well as with the person it was for.
   notifications: {
     export: leftOut("each person's inbox: only its recipient sees it"),
