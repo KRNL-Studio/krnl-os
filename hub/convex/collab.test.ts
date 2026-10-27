@@ -203,7 +203,7 @@ test('8. #general cannot be renamed or deleted, and no other channel can take it
   const w = await world();
   await expect(w.owner.mutation(api.channels.update, { channelId: w.general, name: 'lobby' })).rejects.toThrow(/general/);
   await expect(w.owner.mutation(api.channels.update, { channelId: w.valeChat, name: 'renamed' })).rejects.toThrow(/general/);
-  await expect(w.owner.mutation(api.channels.remove, { channelId: w.general })).rejects.toThrow(/general/);
+  await expect(w.owner.mutation(api.channels.remove, { channelId: w.general, confirm: '#general' })).rejects.toThrow(/general/);
   const other = await w.owner.mutation(api.channels.create, { workspaceId: w.ws, name: 'random' });
   await expect(w.owner.mutation(api.channels.update, { channelId: other, name: 'General' })).rejects.toThrow(/already exists/);
   // Its topic can still change.

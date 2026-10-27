@@ -5,7 +5,7 @@ import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { internal } from './_generated/api';
 import { issueStatus } from './schema';
-import { access, atLeast, fail, isAdmin, memberOf, requireMember } from './lib/access';
+import { access, atLeast, fail, isAdmin, liveProject, memberOf, requireMember } from './lib/access';
 import { takeVisible } from './lib/scan';
 import { dropRepo } from './lib/releaseFeeds';
 import { forwardToReleases } from './releaseFeeds';
@@ -22,7 +22,7 @@ const REPOS_PER_PROJECT = 20;
 
 /** A project the signed-in member may connect repositories to: owners and admins. */
 async function managed(ctx: QueryCtx, projectId: Id<'projects'>) {
-  const project = await ctx.db.get('projects', projectId);
+  const project = await liveProject(ctx, projectId);
   if (!project) fail('not_found', 'No such project');
   const me = await requireMember(ctx, project.workspaceId);
   if (!isAdmin(me)) fail('forbidden', 'Only an owner or admin can connect GitHub');
@@ -442,15 +442,15 @@ async function connected(
   installationId: number,
   repo: { id: number; fullName: string; defaultBranch?: string; private?: boolean },
 ) {
+  // A project being deleted is passed over while walking, so it never takes the place of one still here (KOB-35).
   const { rows } = await takeVisible(
     ctx.db.query('githubRepos').withIndex('by_repoId', (q) => q.eq('repoId', repo.id)),
     50,
-    (r) => r.installationId === installationId,
+    async (r) => r.installationId === installationId && !!(await liveProject(ctx, r.projectId)),
   );
   const out: Connected[] = [];
   for (const row of rows) {
-    const project = await ctx.db.get('projects', row.projectId);
-    if (!project) continue;
+    const project = (await liveProject(ctx, row.projectId))!;
     const patch: Partial<Doc<'githubRepos'>> = {};
     if (row.fullName !== repo.fullName) patch.fullName = repo.fullName;
     if (repo.defaultBranch && row.defaultBranch !== repo.defaultBranch) patch.defaultBranch = repo.defaultBranch;
@@ -618,10 +618,12 @@ const ISSUES_PER_RELEASE = 200;
 
 async function onRelease(ctx: MutationCtx, d: Extract<Digest, { kind: 'release' }>) {
   const places = await connected(ctx, d.installationId, d.repo);
-  const entries = await ctx.db
-    .query('changelogEntries')
-    .withIndex('by_releaseId', (q) => q.eq('releaseId', d.id))
-    .take(50);
+  // A project being deleted takes nothing more (KOB-35): its entries go with it.
+  const { rows: entries } = await takeVisible(
+    ctx.db.query('changelogEntries').withIndex('by_releaseId', (q) => q.eq('releaseId', d.id)),
+    50,
+    async (e) => !!(await liveProject(ctx, e.projectId)),
+  );
   if (d.action === 'deleted') {
     for (const e of entries) await ctx.db.delete('changelogEntries', e._id);
     return;

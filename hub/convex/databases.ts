@@ -2,7 +2,7 @@ import { v } from 'convex/values';
 import { internalMutation, mutation, query, type MutationCtx, type QueryCtx } from './_generated/server';
 import { internal } from './_generated/api';
 import type { Doc, Id } from './_generated/dataModel';
-import { access, assertCanAt, atLeast, fail, memberOf, requireMember, type Level } from './lib/access';
+import { access, assertCanAt, atLeast, fail, liveProject, memberOf, requireMember, type Level } from './lib/access';
 import { visibleFolder } from './folders';
 import { takeVisible } from './lib/scan';
 import { databaseProperty } from './schema';
@@ -76,7 +76,14 @@ export const viewsOf = (ctx: Ctx, databaseId: Id<'databases'>) =>
   ctx.db.query('databaseViews').withIndex('by_databaseId', (q) => q.eq('databaseId', databaseId)).take(MAX_VIEWS);
 export async function databaseFor(ctx: Ctx, me: Doc<'members'>, id: Id<'databases'>, need: Level = 'view') {
   const database = await ctx.db.get('databases', id);
-  if (!database || database.archived || me.removed || database.workspaceId !== me.workspaceId)
+  // One whose project is being deleted for good is going too (KOB-35).
+  if (
+    !database ||
+    database.archived ||
+    me.removed ||
+    database.workspaceId !== me.workspaceId ||
+    (database.projectId && !(await liveProject(ctx, database.projectId)))
+  )
     fail('not_found', 'No such database');
   await assertCanAt(ctx, me, database, 'docs', need, 'database');
   return database;

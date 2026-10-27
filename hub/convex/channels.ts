@@ -1,9 +1,10 @@
 import { v } from 'convex/values';
-import { internalMutation, mutation } from './_generated/server';
+import { mutation, query } from './_generated/server';
 import type { MutationCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
-import { internal } from './_generated/api';
 import { access, assertCanAt, fail, isAdmin, requireMember } from './lib/access';
+import { takeVisible } from './lib/scan';
+import { deleteForeverFor } from './deleteForever';
 import { visibleFolder } from './folders';
 
 const clean = (name: string) =>
@@ -47,15 +48,18 @@ export async function createChannel(
 const GENERAL = 'general';
 
 /** A room's channel names are its own. Only names you can see clash: a channel in a folder you are
- *  not in may share one, and is never revealed. #general always clashes, as every room has one. */
-async function assertNameFree(ctx: MutationCtx, me: Doc<'members'>, projectId: Id<'projects'> | undefined, n: string) {
+ *  not in may share one, and is never revealed, and so may an archived one, which is in no list.
+ *  #general always clashes, as every room has one. `self` is the channel being named. */
+async function assertNameFree(ctx: MutationCtx, me: Doc<'members'>, projectId: Id<'projects'> | undefined, n: string, self?: Id<'channels'>) {
   if (n === GENERAL) fail('conflict', `#${n} already exists here`);
   const siblings = await ctx.db
     .query('channels')
     .withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', me.workspaceId).eq('projectId', projectId))
     .take(200);
   const ac = access(ctx, me);
-  for (const c of siblings) if (c.name === n && (await ac.open(c.folderId))) fail('conflict', `#${n} already exists here`);
+  for (const c of siblings)
+    if (c.name === n && c._id !== self && !c.archivedAt && (await ac.open(c.folderId)))
+      fail('conflict', `#${n} already exists here. Rename one of them first.`);
 }
 
 export const update = mutation({
@@ -80,42 +84,54 @@ export const update = mutation({
   },
 });
 
-/** Messages deleted per transaction: a channel can hold far more than one transaction may write. */
-const CLEAR_BATCH = 500;
-
-/** Delete the next batch of a channel's messages. True when the channel has none left. */
-async function clearBatch(ctx: MutationCtx, channelId: Id<'channels'>) {
-  const batch = await ctx.db.query('messages').withIndex('by_channelId_and_parentId', (q) => q.eq('channelId', channelId)).take(CLEAR_BATCH);
-  for (const m of batch) await ctx.db.delete('messages', m._id);
-  return batch.length < CLEAR_BATCH;
-}
-
-/** Delete a channel and everything said in it. Admins only; general stays. A large channel is
- *  emptied in batches, each committed as it goes, and the channel goes once it is empty. */
+/** Delete a channel and everything said in it, for good. Owners and admins only; general stays. The
+ *  purge (lib/purge.ts) takes a large channel in batches, and the channel goes once it is empty. */
 export const remove = mutation({
-  args: { channelId: v.id('channels') },
+  args: { channelId: v.id('channels'), confirm: v.string() },
   returns: v.null(),
-  handler: async (ctx, { channelId }) => {
+  handler: async (ctx, { channelId, confirm }) => {
     const c = await ctx.db.get('channels', channelId);
     if (!c) fail('not_found', 'No such channel');
-    const me = await requireMember(ctx, c.workspaceId);
-    if (!isAdmin(me)) fail('forbidden', 'Only an owner or admin can delete channels');
-    await assertCanAt(ctx, me, c, 'chat', 'view', 'channel');
-    if (c.name === GENERAL) fail('bad_request', 'Every room keeps its general channel');
-    if (await clearBatch(ctx, channelId)) await ctx.db.delete('channels', channelId);
-    else await ctx.scheduler.runAfter(0, internal.channels.finishRemoval, { channelId });
+    await deleteForeverFor(ctx, await requireMember(ctx, c.workspaceId), { kind: 'channel', id: channelId }, confirm);
     return null;
   },
 });
 
-/** Keeps emptying a channel that `remove` started, batch by batch, then deletes the channel. */
-export const finishRemoval = internalMutation({
-  args: { channelId: v.id('channels') },
+/** Archive a channel, or restore it. Owners and admins only; general stays. An archived channel is out of
+ *  every list, keeps what was said, and takes no new messages until it is restored. */
+export const setArchived = mutation({
+  args: { channelId: v.id('channels'), archived: v.boolean() },
   returns: v.null(),
-  handler: async (ctx, { channelId }) => {
-    if (!(await ctx.db.get('channels', channelId))) return null;
-    if (await clearBatch(ctx, channelId)) await ctx.db.delete('channels', channelId);
-    else await ctx.scheduler.runAfter(0, internal.channels.finishRemoval, { channelId });
+  handler: async (ctx, { channelId, archived }) => {
+    const c = await ctx.db.get('channels', channelId);
+    if (!c) fail('not_found', 'No such channel');
+    const me = await requireMember(ctx, c.workspaceId);
+    await assertCanAt(ctx, me, c, 'chat', 'view', 'channel');
+    if (!isAdmin(me)) fail('forbidden', 'Only an owner or admin can archive a channel');
+    if (c.name === GENERAL) fail('bad_request', 'Every room keeps its general channel');
+    if (!archived) await assertNameFree(ctx, me, c.projectId, c.name, c._id);
+    await ctx.db.patch('channels', channelId, { archivedAt: archived ? Date.now() : undefined });
     return null;
+  },
+});
+
+/** The workspace's archived channels an owner or admin can see, newest archived first. */
+export const archived = query({
+  args: { workspaceId: v.id('workspaces') },
+  returns: v.array(
+    v.object({ _id: v.id('channels'), name: v.string(), projectId: v.optional(v.id('projects')), archivedAt: v.number() }),
+  ),
+  handler: async (ctx, { workspaceId }) => {
+    const me = await requireMember(ctx, workspaceId);
+    if (!isAdmin(me)) return [];
+    const ac = access(ctx, me);
+    const { rows } = await takeVisible(
+      ctx.db.query('channels').withIndex('by_workspaceId_and_projectId', (q) => q.eq('workspaceId', workspaceId)),
+      200,
+      async (c) => !!c.archivedAt && (await ac.open(c.folderId)),
+    );
+    return rows
+      .map((c) => ({ _id: c._id, name: c.name, projectId: c.projectId, archivedAt: c.archivedAt! }))
+      .sort((a, b) => b.archivedAt - a.archivedAt);
   },
 });

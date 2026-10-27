@@ -19,7 +19,7 @@ import { internalMutation, internalQuery, mutation, query } from './_generated/s
 import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { pinEvidence, pinPage, pinTarget } from './schema';
-import { access, atLeast, fail, isAdmin, memberOf, requireMember } from './lib/access';
+import { access, atLeast, fail, isAdmin, liveProject, memberOf, requireMember } from './lib/access';
 import { visibleFolder } from './folders';
 import { createIssue } from './issues';
 import { newSecret, sha256 } from './keys';
@@ -111,7 +111,7 @@ export const signing = query({
 });
 
 async function manager(ctx: MutationCtx, projectId: Id<'projects'>) {
-  const project = await ctx.db.get('projects', projectId);
+  const project = await liveProject(ctx, projectId);
   if (!project) fail('not_found', 'No such project');
   const me = await requireMember(ctx, project.workspaceId);
   if (!isAdmin(me)) fail('forbidden', 'Only an owner or admin can manage dev mode sites');

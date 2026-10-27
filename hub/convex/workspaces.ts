@@ -118,7 +118,7 @@ export const get = query({
       1000,
       async (c) => {
         const p = c.projectId ? projects.find((x) => x.project._id === c.projectId)?.perms : wide;
-        return !!p && p.chat !== 'none' && (await ac.open(c.folderId));
+        return !c.archivedAt && !!p && p.chat !== 'none' && (await ac.open(c.folderId));
       },
     );
     // The folders under each project in the sidebar: those in projects I can see, that let me in.

@@ -75,7 +75,7 @@ test("an agent never gets more than its device key allows", async () => {
   await expect(as('claude-code@macbook', 'issue_add', { title: 'Nope', project: 'Site' })).rejects.toThrow(/edit access to issues/);
 });
 
-test('a run whose issue was deleted still ends and is released (AG-10)', async () => {
+test('an issue with a run going is not deleted until the run ends, and then takes the run with it (AG-10, KOB-35)', async () => {
   const { t, owner, workspaceId, as } = await paired();
   await as('claude-code@macbook', 'checkin', {});
   const host = (await owner.query(api.members.list, { workspaceId })).find((m) => m.member.name === 'claude-code@macbook')!.member._id;
@@ -83,9 +83,12 @@ test('a run whose issue was deleted still ends and is released (AG-10)', async (
   const { id: issueId } = await owner.mutation(api.issues.create, { projectId, title: 'Gone soon' });
   const runId = await owner.action(api.runs.start, { agentId: host, prompt: 'Work on it', issueId, projectId });
   expect(await as('claude-code@macbook', 'run_claim', { id: runId, device: 'macbook', runner: 'r1' })).toMatchObject({ won: true });
-  await owner.mutation(api.issues.remove, { issueId });
+  await expect(owner.mutation(api.issues.remove, { issueId })).rejects.toThrow(/Stop the runs on this first/);
   await expect(as('claude-code@macbook', 'run_update', { id: runId, status: 'done', exit: 0 })).resolves.toMatchObject({ status: 'done' });
   expect(await t.run((ctx) => ctx.db.get('runs', runId))).toMatchObject({ status: 'done', releasedAt: expect.any(Number) });
+  await owner.mutation(api.issues.remove, { issueId });
+  await t.finishAllScheduledFunctions(() => {});
+  expect(await t.run((ctx) => ctx.db.get('runs', runId))).toBeNull();
 });
 
 test('catching up on the feed never skips messages across channels (AG-12)', async () => {

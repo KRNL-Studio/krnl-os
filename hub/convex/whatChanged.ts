@@ -5,7 +5,7 @@ import { components, internal } from './_generated/api';
 import type { ActionCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { whatChangedLink } from './schema';
-import { access, fail, isAdmin, requireMember } from './lib/access';
+import { access, fail, isAdmin, liveProject, requireMember } from './lib/access';
 import {
   PROVISION_MESSAGES,
   ProvisionError,
@@ -35,7 +35,7 @@ import {
 import { dropProductFeeds } from './lib/releaseFeeds';
 
 export async function rights(ctx: QueryCtx, projectId: Id<'projects'>) {
-  const project = await ctx.db.get('projects', projectId);
+  const project = await liveProject(ctx, projectId);
   if (!project) fail('not_found', 'No such project');
   const member = await requireMember(ctx, project.workspaceId);
   // Agents use their existing agent transport. Never lend them a human integration credential.
@@ -122,7 +122,7 @@ export const claim = internalMutation({
     if (r.project.whatChangedLease && r.project.whatChangedLease.until > now) fail('conflict', BUSY);
     const links = linksOf(r.project);
     if (adds && links.length >= MAX_PRODUCTS && !links.some((l) => l.productId === productId)) fail('bad_request', TOO_MANY);
-    await ctx.db.patch('projects', projectId, { whatChangedLease: { id: lease, until: now + LEASE_MS } });
+    await ctx.db.patch('projects', projectId, { whatChangedLease: { id: lease, until: now + LEASE_MS, productId } });
     return links;
   },
 });
@@ -183,11 +183,14 @@ export const save = internalMutation({
   handler: async (ctx, { projectId, lease, changedThere, put, drop }) => {
     const r = changedThere ? null : await rights(ctx, projectId);
     if (r && !r.canManage) fail('forbidden', 'Only an owner or admin can link a product');
-    const project = r?.project ?? (await ctx.db.get('projects', projectId));
+    // A project being deleted takes no link, so a token made for it is revoked: enable does that when this fails.
+    const project = r?.project ?? (await liveProject(ctx, projectId));
     if (!project) fail('not_found', 'No such project');
-    if (project.whatChangedLease?.id !== lease) fail('conflict', BUSY);
+    const held = project.whatChangedLease;
+    if (held?.id !== lease || held.until <= Date.now()) fail('conflict', BUSY);
     let links = linksOf(project).filter((l) => l.productId !== drop);
-    if (put) links = links.some((l) => l.productId === put.productId) ? links.map((l) => (l.productId === put.productId ? put : l)) : [...links, put];
+    const saved = put && { ...put, change: lease };
+    if (saved) links = links.some((l) => l.productId === saved.productId) ? links.map((l) => (l.productId === saved.productId ? saved : l)) : [...links, saved];
     if (links.length > MAX_PRODUCTS) fail('bad_request', TOO_MANY);
     await ctx.db.patch('projects', projectId, { whatChanged: links.length ? links : undefined });
     if (drop && !links.some((l) => l.productId === drop)) await dropProductFeeds(ctx, projectId, drop);

@@ -172,6 +172,7 @@ describe('what each root takes with it', () => {
       'pins',
       'releaseFeedQueue',
       'releaseFeeds',
+      'releaseSends',
       'roomCodes',
       'runs',
       'sites',
