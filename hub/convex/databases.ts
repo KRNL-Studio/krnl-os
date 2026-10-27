@@ -661,64 +661,80 @@ export const appendFiles = mutation({
     return { batchId };
   },
 });
+const viewType = v.union(
+  v.literal('table'),
+  v.literal('board'),
+  v.literal('list'),
+  v.literal('gallery'),
+  v.literal('calendar'),
+  v.literal('timeline'),
+);
 export const saveView = mutation({
   args: {
     databaseId: v.id('databases'),
     viewId: v.optional(v.id('databaseViews')),
     name: v.string(),
-    type: v.union(
-      v.literal('table'),
-      v.literal('board'),
-      v.literal('list'),
-      v.literal('gallery'),
-      v.literal('calendar'),
-      v.literal('timeline'),
-    ),
+    type: viewType,
     config: v.any(),
     visibility: v.optional(v.union(v.literal('shared'), v.literal('personal'))),
   },
   returns: v.id('databaseViews'),
-  handler: async (ctx, a) => {
-    const { me, database } = await signed(ctx, a.databaseId);
-    validateConfig(database.properties, a.config as ViewConfig);
-    if (a.config.filters)
-      a.config = { ...a.config, filters: await resolveRelationFilters(ctx, me, database.properties, a.config.filters) };
-    const views = await viewsOf(ctx, a.databaseId);
-    if (a.viewId) {
-      const existing = views.find((view) => view._id === a.viewId && visibleView(view, me));
-      if (!existing) fail('not_found', 'No such view');
-      const visibility = a.visibility ?? existing.visibility ?? 'shared';
-      if (existing.visibility !== 'personal' || visibility !== 'personal')
-        await assertCanAt(ctx, me, database, 'docs', 'edit', 'shared view');
-      await assertComputedVisible(ctx, me, database, computedReferences(database.properties, a.config), false);
-      await storeComputed(ctx, database, computedReferences(database.properties, a.config));
-      await ctx.db.patch('databaseViews', a.viewId, {
-        name: a.name.slice(0, 100),
-        type: a.type,
-        config: a.config,
-        visibility,
-        createdBy: existing.createdBy ?? me._id,
-      });
-      await syncStoredComputed(ctx, a.databaseId);
-      return a.viewId;
-    }
-    const visibility = a.visibility ?? 'shared';
-    if (visibility === 'shared') await assertCanAt(ctx, me, database, 'docs', 'edit', 'shared view');
-    if (views.length >= MAX_VIEWS) fail('bad_request', `Use at most ${MAX_VIEWS} views`);
+  handler: async (ctx, { databaseId, ...view }) => {
+    const { me, database } = await signed(ctx, databaseId);
+    return saveViewFor(ctx, me, database, view);
+  },
+});
+/** Makes or changes a view. Anyone who can see the database keeps personal views; shared ones need edit access. */
+export async function saveViewFor(
+  ctx: MutationCtx,
+  me: Doc<'members'>,
+  database: Doc<'databases'>,
+  a: {
+    viewId?: Id<'databaseViews'>;
+    name: string;
+    type: Doc<'databaseViews'>['type'];
+    config: ViewConfig;
+    visibility?: 'shared' | 'personal';
+  },
+) {
+  validateConfig(database.properties, a.config);
+  if (a.config.filters)
+    a.config = { ...a.config, filters: await resolveRelationFilters(ctx, me, database.properties, a.config.filters) };
+  const views = await viewsOf(ctx, database._id);
+  if (a.viewId) {
+    const existing = views.find((view) => view._id === a.viewId && visibleView(view, me));
+    if (!existing) fail('not_found', 'No such view');
+    const visibility = a.visibility ?? existing.visibility ?? 'shared';
+    if (existing.visibility !== 'personal' || visibility !== 'personal')
+      await assertCanAt(ctx, me, database, 'docs', 'edit', 'shared view');
     await assertComputedVisible(ctx, me, database, computedReferences(database.properties, a.config), false);
     await storeComputed(ctx, database, computedReferences(database.properties, a.config));
-    return ctx.db.insert('databaseViews', {
-      databaseId: a.databaseId,
-      workspaceId: database.workspaceId,
-      name: a.name.slice(0, 100) || a.type,
+    await ctx.db.patch('databaseViews', a.viewId, {
+      name: a.name.slice(0, 100),
       type: a.type,
       config: a.config,
       visibility,
-      createdBy: me._id,
-      order: views.length,
+      createdBy: existing.createdBy ?? me._id,
     });
-  },
-});
+    await syncStoredComputed(ctx, database._id);
+    return a.viewId;
+  }
+  const visibility = a.visibility ?? 'shared';
+  if (visibility === 'shared') await assertCanAt(ctx, me, database, 'docs', 'edit', 'shared view');
+  if (views.length >= MAX_VIEWS) fail('bad_request', `Use at most ${MAX_VIEWS} views`);
+  await assertComputedVisible(ctx, me, database, computedReferences(database.properties, a.config), false);
+  await storeComputed(ctx, database, computedReferences(database.properties, a.config));
+  return ctx.db.insert('databaseViews', {
+    databaseId: database._id,
+    workspaceId: database.workspaceId,
+    name: a.name.slice(0, 100) || a.type,
+    type: a.type,
+    config: a.config,
+    visibility,
+    createdBy: me._id,
+    order: views.length,
+  });
+}
 const choiceTypes = ['select', 'status', 'multi_select'];
 /** The option ids that a schema change removes, by property. */
 function removedOptions(before: Property[], after: Property[]) {
@@ -1297,19 +1313,26 @@ export const deleteView = mutation({
   returns: v.null(),
   handler: async (ctx, a) => {
     const { me, database } = await signed(ctx, a.databaseId);
-    const views = await viewsOf(ctx, a.databaseId);
-    const view = views.find((v) => v._id === a.viewId && visibleView(v, me));
-    if (!view) fail('not_found', 'No such view');
-    if (view.visibility !== 'personal') {
-      await assertCanAt(ctx, me, database, 'docs', 'edit', 'shared view');
-      if (views.filter((v) => v.visibility !== 'personal').length < 2)
-        fail('bad_request', 'Keep at least one shared view');
-    }
-    await ctx.db.delete('databaseViews', a.viewId);
-    await syncStoredComputed(ctx, a.databaseId);
+    await deleteViewFor(ctx, me, database, a.viewId);
     return null;
   },
 });
+export async function deleteViewFor(
+  ctx: MutationCtx,
+  me: Doc<'members'>,
+  database: Doc<'databases'>,
+  viewId: Id<'databaseViews'>,
+) {
+  const views = await viewsOf(ctx, database._id);
+  const view = views.find((v) => v._id === viewId && visibleView(v, me));
+  if (!view) fail('not_found', 'No such view');
+  if (view.visibility !== 'personal') {
+    await assertCanAt(ctx, me, database, 'docs', 'edit', 'shared view');
+    if (views.filter((v) => v.visibility !== 'personal').length < 2) fail('bad_request', 'Keep at least one shared view');
+  }
+  await ctx.db.delete('databaseViews', viewId);
+  await syncStoredComputed(ctx, database._id);
+}
 
 export const open = query({
   args: { databaseId: v.id('databases') },

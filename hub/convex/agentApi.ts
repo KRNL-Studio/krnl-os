@@ -837,7 +837,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const folder = await folderFor(access(ctx, me), project, knowledgeText(a, 'folder', 200));
     return databaseAction(ctx, me, 'db_create', { ...a, projectId: project?._id, folderId: folder?._id });
   },
-  ...Object.fromEntries(['db_templates', 'db_forms', 'db_schema', 'db_query', 'db_update', 'db_rows_add', 'db_rows_update', 'db_row_move', 'db_row_page', 'db_property_add', 'db_property_update', 'db_property_remove', 'db_properties_order', 'db_template_save', 'db_template_duplicate', 'db_template_delete', 'db_templates_set'].map((action) => [action, async (ctx: Ctx, me: Doc<'members'>, a: Args) => {
+  ...Object.fromEntries(['db_templates', 'db_forms', 'db_schema', 'db_query', 'db_update', 'db_rows_add', 'db_rows_update', 'db_row_move', 'db_row_page', 'db_property_add', 'db_property_update', 'db_property_remove', 'db_properties_order', 'db_view_save', 'db_view_delete', 'db_template_save', 'db_template_duplicate', 'db_template_delete', 'db_templates_set'].map((action) => [action, async (ctx: Ctx, me: Doc<'members'>, a: Args) => {
     const { databaseAction } = await import('./databaseAgent');
     return databaseAction(ctx, me, action, a);
   }])),

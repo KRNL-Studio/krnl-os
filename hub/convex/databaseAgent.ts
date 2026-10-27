@@ -18,6 +18,8 @@ import {
   updateFor,
   viewsOf,
   visibleView,
+  saveViewFor,
+  deleteViewFor,
 } from './databases';
 import { resolveRelations } from './lib/databaseRelations';
 import { setParentFor } from './databaseSubitems';
@@ -30,6 +32,7 @@ import {
   type Filter,
   type Property,
   type Values,
+  type ViewConfig,
   type ViewRequest,
 } from '../shared/databases';
 import { blocksNode, documentBlocks, documentMarkdown } from './lib/document';
@@ -185,6 +188,49 @@ function requestFor(properties: Property[], a: Args, members: Doc<'members'>[]):
     limit: a.limit === undefined ? 100 : Number(a.limit),
   };
 }
+const VIEW_TYPES = ['table', 'board', 'list', 'gallery', 'calendar', 'timeline'] as const;
+/** Settings that name a property. An agent names it, or gives its ID. */
+const PROPERTY_SETTINGS = ['swimlane', 'dateProperty', 'coverProperty', 'endDateProperty'];
+/** A saved view's settings from an agent's call, laid over the ones it has. Properties go by name or ID, filters and
+ *  sorts as db_query takes them, and null clears a setting. */
+function viewConfigFor(properties: Property[], a: Args, members: Doc<'members'>[], base: ViewConfig): ViewConfig {
+  const given = (key: string) => a[key] !== undefined && a[key] !== null;
+  const request = requestFor(
+    properties,
+    { filters: a.filters ?? undefined, sorts: a.sorts ?? undefined, totals: a.totals ?? undefined, group_by: a.group_by ?? undefined },
+    members,
+  );
+  const config: ViewConfig = { ...base };
+  const set = <K extends keyof ViewConfig>(arg: string, key: K, value: () => ViewConfig[K]) => {
+    if (a[arg] === null) delete config[key];
+    else if (given(arg)) config[key] = value();
+  };
+  set('filters', 'filters', () => request.filters);
+  set('sorts', 'sorts', () => request.sorts);
+  set('totals', 'totals', () => request.totals);
+  set('group_by', 'groupBy', () => request.groupBy);
+  set('properties', 'visibleProperties', () =>
+    (Array.isArray(a.properties) ? a.properties : fail('bad_request', 'properties must be a list')).map(
+      (ref) => propertyFor(properties, ref).id,
+    ),
+  );
+  set('frozen', 'frozen', () => Number(a.frozen));
+  if (given('settings')) {
+    const settings: Record<string, unknown> = { ...base.settings };
+    for (const [key, value] of Object.entries(object(a.settings)))
+      if (value === null) delete settings[key];
+      else settings[key] = PROPERTY_SETTINGS.includes(key) ? propertyFor(properties, value).id : value;
+    config.settings = settings as ViewConfig['settings'];
+  }
+  return config;
+}
+const viewShown = (view: Doc<'databaseViews'>) => ({
+  id: view._id,
+  name: view.name,
+  type: view.type,
+  config: view.config,
+  visibility: view.visibility ?? 'shared',
+});
 function propertyInput(raw: unknown): Property {
   const p = object(raw);
   const settings = p.settings === undefined ? undefined : object(p.settings);
@@ -376,15 +422,7 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
       name: database.name,
       properties: database.properties,
       rowCount: database.rowCount,
-      views: views
-        .filter((view) => visibleView(view, me))
-        .map((view) => ({
-          id: view._id,
-          name: view.name,
-          type: view.type,
-          config: view.config,
-          visibility: view.visibility ?? 'shared',
-        })),
+      views: views.filter((view) => visibleView(view, me)).map(viewShown),
     };
   }
   if (action === 'db_query') {
@@ -458,6 +496,34 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
     });
     const after = (await ctx.db.get('databases', database._id))!;
     return { id: after._id, name: after.name, icon: after.icon ?? null, description: after.description };
+  }
+  if (action === 'db_view_save' || action === 'db_view_delete') {
+    const views = (await viewsOf(ctx, database._id)).filter((view) => visibleView(view, me));
+    const ref = a.view === undefined ? undefined : text(a.view, 'View');
+    const view =
+      ref === undefined
+        ? undefined
+        : (views.find((x) => x._id === ref) ??
+          views.find((x) => x.name.toLowerCase() === ref.toLowerCase()) ??
+          fail('not_found', `No view ${ref}`));
+    if (action === 'db_view_delete') {
+      if (!view) fail('bad_request', 'Name the view to delete');
+      await deleteViewFor(ctx, me, database, view._id);
+      return { ok: true };
+    }
+    const type = a.type === undefined ? (view?.type ?? 'table') : text(a.type, 'View type');
+    if (!VIEW_TYPES.includes(type as (typeof VIEW_TYPES)[number]))
+      fail('bad_request', `A view is one of ${VIEW_TYPES.join(', ')}`);
+    if (a.visibility !== undefined && a.visibility !== 'shared' && a.visibility !== 'personal')
+      fail('bad_request', 'visibility is shared or personal');
+    const id = await saveViewFor(ctx, me, database, {
+      viewId: view?._id,
+      name: a.name === undefined ? (view?.name ?? type) : text(a.name, 'View name'),
+      type: type as (typeof VIEW_TYPES)[number],
+      config: viewConfigFor(database.properties, a, members, (view?.config ?? {}) as ViewConfig),
+      visibility: a.visibility,
+    });
+    return viewShown((await ctx.db.get('databaseViews', id))!);
   }
   if (action === 'db_property_update' || action === 'db_property_remove' || action === 'db_properties_order') {
     const all = database.properties;

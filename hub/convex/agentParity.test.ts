@@ -458,3 +458,80 @@ test('an agent renames, reconfigures, orders and removes database properties, an
     /edit access to docs/,
   );
 });
+
+test('an agent saves, changes and deletes database views, with properties by name, and keeps personal ones to itself', async () => {
+  const t = setup();
+  const { owner, workspaceId, call, memberId } = await workspace(t, 'Rohit', 'KRNL');
+  const database = await owner.mutation(api.databases.create, { workspaceId, name: 'Bugs' });
+  await call('codex@test', 'db_property_add', {
+    database,
+    property: { name: 'Stage', type: 'select', settings: { options: ['Open', 'Closed'] } },
+  });
+  await call('codex@test', 'db_property_add', { database, property: { name: 'Due', type: 'date' } });
+  const props = (await t.run(async (ctx: any) => ctx.db.get('databases', database))).properties;
+  const id = (name: string) => props.find((p: any) => p.name === name).id;
+  const open = props.find((p: any) => p.name === 'Stage').settings.options[0].id;
+
+  const board = await call('codex@test', 'db_view_save', {
+    database,
+    name: 'Open by stage',
+    type: 'board',
+    filters: { property: 'Stage', op: 'equals', value: 'Open' },
+    sorts: [{ property: 'Due', direction: 'asc' }],
+    group_by: 'Stage',
+    properties: ['Name', 'Due'],
+    settings: { cardSize: 'large', dateProperty: 'Due' },
+  });
+  expect(board).toMatchObject({
+    name: 'Open by stage',
+    type: 'board',
+    visibility: 'shared',
+    config: {
+      filters: { propertyId: id('Stage'), op: 'equals', value: open },
+      sorts: [{ propertyId: id('Due'), direction: 'asc' }],
+      groupBy: id('Stage'),
+      visibleProperties: [id('Name'), id('Due')],
+      settings: { cardSize: 'large', dateProperty: id('Due') },
+    },
+  });
+
+  // A change keeps what it does not name, and null clears a setting.
+  const changed = await call('codex@test', 'db_view_save', {
+    database,
+    view: 'open by stage',
+    name: 'Open',
+    group_by: null,
+    settings: { cardSize: 'small' },
+  });
+  expect(changed.id).toBe(board.id);
+  expect(changed.config.groupBy).toBeUndefined();
+  expect(changed.config.sorts).toEqual([{ propertyId: id('Due'), direction: 'asc' }]);
+  expect(changed.config.settings).toEqual({ cardSize: 'small', dateProperty: id('Due') });
+  const app = await owner.query(api.databases.open, { databaseId: database });
+  expect(app.views.find((v: any) => v._id === board.id).name).toBe('Open');
+
+  await expect(call('codex@test', 'db_view_save', { database, type: 'map' })).rejects.toThrow(/one of table/);
+  await expect(call('codex@test', 'db_view_save', { database, view: 'Nope' })).rejects.toThrow(/No view Nope/);
+  await expect(call('codex@test', 'db_view_save', { database, group_by: 'Missing' })).rejects.toThrow(/No property Missing/);
+
+  // With comment access a personal view is still the agent's to make and keep; a shared one is not.
+  await owner.mutation(api.members.setAccess, {
+    memberId: await memberId('codex@test'),
+    perms: { chat: 'edit', issues: 'edit', docs: 'comment', boards: 'edit', agents: 'edit' },
+  });
+  const mine = await call('codex@test', 'db_view_save', { database, name: 'Mine', visibility: 'personal' });
+  expect(mine.visibility).toBe('personal');
+  const seen = async (person: string) =>
+    (await call(person, 'db_schema', { database })).views.map((v: any) => v.name);
+  expect(await seen('claude@test')).not.toContain('Mine');
+  expect(await seen('codex@test')).toContain('Mine');
+  await expect(call('codex@test', 'db_view_save', { database, view: 'Open', name: 'Closed' })).rejects.toThrow(
+    /edit access to docs/,
+  );
+  await expect(call('codex@test', 'db_view_delete', { database, view: 'Open' })).rejects.toThrow(/edit access to docs/);
+  expect(await call('codex@test', 'db_view_delete', { database, view: 'Mine' })).toEqual({ ok: true });
+  expect(await seen('codex@test')).not.toContain('Mine');
+  expect(await call('claude@test', 'db_view_delete', { database, view: 'Open' })).toEqual({ ok: true });
+  const [last] = (await call('claude@test', 'db_schema', { database })).views;
+  await expect(call('claude@test', 'db_view_delete', { database, view: last.id })).rejects.toThrow(/at least one shared view/);
+});

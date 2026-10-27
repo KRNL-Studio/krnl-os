@@ -19,6 +19,8 @@ owner's history.
 | [`db_property_update`](#db_property_update) | writes | no | yes |
 | [`db_property_remove`](#db_property_remove) | writes | no | yes |
 | [`db_properties_order`](#db_properties_order) | writes | no | yes |
+| [`db_view_save`](#db_view_save) | writes | no | yes |
+| [`db_view_delete`](#db_view_delete) | writes | no | yes |
 | [`db_template_save`](#db_template_save) | writes | no | yes |
 | [`db_template_duplicate`](#db_template_duplicate) | writes | no | yes |
 | [`db_template_delete`](#db_template_delete) | writes | no | yes |
@@ -133,6 +135,34 @@ Put a database's properties in a new order: every property once, by name or ID.
 | --- | --- | --- | --- |
 | `database` | string | yes | Database ID from db_list. |
 | `order` | list of string | yes |  |
+
+## db_view_save
+
+Make a saved view of a database, or change one (name or ID in view): what is given is laid over what it has, and null clears a setting. Filters, sorts, totals and group_by are as db_query takes them; properties lists the visible ones in order. Settings name properties for swimlane, dateProperty, coverProperty and endDateProperty, and take cardSize, calendarMode, timelineZoom and timelineTable. Personal views are yours alone; shared views need edit access to docs. Saving a view that filters or sorts on a computed property lets db_query do the same.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `database` | string | yes | Database ID from db_list. |
+| `view` | string | no | Name or ID from db_schema, to change it. |
+| `name` | string | no |  |
+| `type` | `table` or `board` or `list` or `gallery` or `calendar` or `timeline` | no |  |
+| `visibility` | `shared` or `personal` | no |  |
+| `filters` | object or null | no | Nested {op:"and"\|"or",filters:[...]} or {property,op,value}. property accepts name or ID. Operators: equals, not_equals, contains, not_contains, gt, gte, lt, lte, empty, not_empty. Select/status values accept labels; people and relation filters accept titles or IDs. |
+| `sorts` | array or null | no |  |
+| `totals` | object or null | no | Property name → count, sum, average, min, max. |
+| `group_by` | string or null | no |  |
+| `properties` | array or null | no |  |
+| `frozen` | number or null | no |  |
+| `settings` | object | no |  |
+
+## db_view_delete
+
+Delete a saved view by name or ID. A database keeps at least one shared view.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `database` | string | yes | Database ID from db_list. |
+| `view` | string | yes |  |
 
 ## db_template_save
 
