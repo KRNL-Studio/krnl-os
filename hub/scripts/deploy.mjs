@@ -6,6 +6,7 @@
 //   npm run deploy      (docs/go-live.md)
 import { spawnSync } from 'node:child_process';
 import { existsSync, writeFileSync } from 'node:fs';
+import { setTimeout as sleep } from 'node:timers/promises';
 import { STAMP_FILE } from './build-commit.mjs';
 
 // Without a link, `vercel deploy` would quietly create a new project named after this folder.
@@ -45,22 +46,33 @@ if (head.status === 0) {
 } else console.warn('Could not read the git commit, so /api/health will not say which commit is live.');
 run('npx', ['vercel', 'deploy', '--prod', '--yes']);
 
-// What every device checks before updating itself: kit.json signed with the pinned key, every file matching.
+// What every device checks before updating itself: kit.json signed with the pinned key, every file matching. Just
+// after promotion the edge can serve the old kit.json beside the new kit.sig for a few seconds (KOB-121). A device
+// that sees that tries again at its next poll, so the check is tried again too, for about 90 seconds.
 const SITE = process.env.ATLAS_PUBLIC_URL || 'https://os.krnl.studio';
+const KIT_TRIES = 10;
+const KIT_GAP_MS = Number(process.env.ATLAS_DEPLOY_KIT_GAP_MS ?? 10_000);
+let kitOk = true;
 if (ROTATE) console.log(`\nRotating: not checking the kit, which is signed with the previous key (node scripts/smoke.mjs ${SITE} --kit)`);
 else {
-  console.log(`\n> node scripts/smoke.mjs ${SITE} --kit`);
-  const r = spawnSync('node', ['scripts/smoke.mjs', SITE, '--kit'], { stdio: 'inherit' });
-  if (r.status !== 0) {
-    console.error('\nThe site is deployed, but devices will refuse its agent kit (above). Fix it and deploy again.');
-    process.exit(1);
+  kitOk = false;
+  let tries = 0;
+  while (!kitOk && tries < KIT_TRIES) {
+    if (tries++) {
+      console.log(`\nThe edge may still be serving the old kit. Trying again in ${KIT_GAP_MS / 1000} seconds (try ${tries} of ${KIT_TRIES}).`);
+      await sleep(KIT_GAP_MS);
+    }
+    console.log(`\n> node scripts/smoke.mjs ${SITE} --kit`);
+    kitOk = spawnSync('node', ['scripts/smoke.mjs', SITE, '--kit'], { stdio: 'inherit' }).status === 0;
   }
+  if (kitOk && tries > 1) console.log(`\nThe kit checked out on try ${tries}.`);
 }
 
-// Vercel's variables are not the vault's: ask the site just deployed what it is running with.
+// Vercel's variables are not the vault's: ask the site just deployed what it is running with, whatever the kit did.
 console.log(`\n> npx tsx scripts/check-config.ts --live ${SITE}`);
 const live = spawnSync('npx', ['tsx', 'scripts/check-config.ts', '--live', SITE], { stdio: 'inherit' });
-if (live.status !== 0) {
+if (!kitOk)
+  console.error(`\nThe site is deployed, but devices will refuse its agent kit (above), after ${KIT_TRIES} tries. Fix it and deploy again.`);
+if (live.status !== 0)
   console.error('\nThe site is deployed, but its own configuration has the problem above. Fix the Vercel environment and deploy again.');
-  process.exit(1);
-}
+if (!kitOk || live.status !== 0) process.exit(1);
