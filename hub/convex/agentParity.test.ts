@@ -432,7 +432,7 @@ test('an agent renames, reconfigures, orders and removes database properties, an
   expect(first).toMatchObject({ id: stage.settings.options[0].id, name: 'To do' });
   await expect(
     call('codex@test', 'db_property_update', { database, property: 'Status', type: 'text' }),
-  ).rejects.toThrow(/type cannot be changed/);
+  ).rejects.toThrow(/changed with db_property_convert/);
   await expect(call('codex@test', 'db_property_update', { database, property: 'Missing', name: 'X' })).rejects.toThrow(
     /No property Missing/,
   );
@@ -508,7 +508,7 @@ test('an agent saves, changes and deletes database views, with properties by nam
   expect(changed.config.sorts).toEqual([{ propertyId: id('Due'), direction: 'asc' }]);
   expect(changed.config.settings).toEqual({ cardSize: 'small', dateProperty: id('Due') });
   const app = await owner.query(api.databases.open, { databaseId: database });
-  expect(app.views.find((v: any) => v._id === board.id).name).toBe('Open');
+  expect(app.views.find((v: any) => v._id === board.id)?.name).toBe('Open');
 
   await expect(call('codex@test', 'db_view_save', { database, type: 'map' })).rejects.toThrow(/one of table/);
   await expect(call('codex@test', 'db_view_save', { database, view: 'Nope' })).rejects.toThrow(/No view Nope/);
@@ -534,4 +534,71 @@ test('an agent saves, changes and deletes database views, with properties by nam
   expect(await call('claude@test', 'db_view_delete', { database, view: 'Open' })).toEqual({ ok: true });
   const [last] = (await call('claude@test', 'db_schema', { database })).views;
   await expect(call('claude@test', 'db_view_delete', { database, view: last.id })).rejects.toThrow(/at least one shared view/);
+});
+
+test('an agent converts a property to a new type a page at a time, and can stop one part way', async () => {
+  const t = setup();
+  const { owner, workspaceId, call, memberId } = await workspace(t, 'Rohit', 'KRNL');
+  const database = await owner.mutation(api.databases.create, { workspaceId, name: 'Bugs' });
+  await call('codex@test', 'db_property_add', { database, property: { name: 'Stage', type: 'text' } });
+  await call('codex@test', 'db_rows_add', {
+    database,
+    rows: Array.from({ length: 150 }, (_, i) => ({ Name: `Bug ${i}`, Stage: i % 3 ? 'Open' : 'Stuck' })),
+  });
+  const schema = () => call('codex@test', 'db_schema', { database });
+  const stage = async () => (await schema()).properties.find((p: any) => p.name === 'Stage');
+
+  const first = await call('codex@test', 'db_property_convert', {
+    database,
+    property: 'Stage',
+    type: 'select',
+    settings: { options: ['Open', 'Closed'] },
+  });
+  expect(first).toMatchObject({ done: false, cursor: expect.any(String), batch_id: expect.any(String) });
+  // While it goes, db_schema says where it is, and the database takes no other property change.
+  expect((await schema()).conversion).toEqual({
+    property: 'Stage',
+    type: 'select',
+    batch_id: first.batch_id,
+    cursor: first.cursor,
+  });
+  await expect(call('codex@test', 'db_property_update', { database, property: 'Stage', name: 'S' })).rejects.toThrow(
+    /conver/i,
+  );
+  await expect(
+    call('codex@test', 'db_property_convert', { database, batch_id: 'another', cursor: first.cursor }),
+  ).rejects.toThrow(/No such conversion/);
+  const last = await call('codex@test', 'db_property_convert', { database, batch_id: first.batch_id, cursor: first.cursor });
+  expect(last).toMatchObject({ done: true, cursor: null });
+  // A value that matches no option is cleared.
+  expect(first.cleared + last.cleared).toBe(50);
+  expect((await stage()).type).toBe('select');
+  expect((await schema()).conversion).toBeUndefined();
+  const open = await call('codex@test', 'db_query', {
+    database,
+    filters: { property: 'Stage', op: 'equals', value: 'Open' },
+    limit: 500,
+  });
+  expect(open.total).toBe(100);
+  await expect(call('codex@test', 'db_property_convert', { database, property: 'Stage', type: 'select' })).rejects.toThrow(
+    /select property already/,
+  );
+
+  // Stopped part way, it keeps its old type and every value.
+  const partway = await call('codex@test', 'db_property_convert', { database, property: 'Stage', type: 'text' });
+  expect(partway.done).toBe(false);
+  expect(await call('codex@test', 'db_property_convert_cancel', { database })).toEqual({ ok: true, cancelled: true });
+  expect((await stage()).type).toBe('select');
+  expect((await schema()).conversion).toBeUndefined();
+  expect((await call('codex@test', 'db_query', { database, filters: { property: 'Stage', op: 'equals', value: 'Open' } })).total).toBe(100);
+  expect(await call('codex@test', 'db_property_convert_cancel', { database })).toEqual({ ok: true, cancelled: false });
+
+  await owner.mutation(api.members.setAccess, {
+    memberId: await memberId('codex@test'),
+    perms: { chat: 'edit', issues: 'edit', docs: 'comment', boards: 'edit', agents: 'edit' },
+  });
+  await expect(call('codex@test', 'db_property_convert', { database, property: 'Stage', type: 'text' })).rejects.toThrow(
+    /edit access to docs/,
+  );
+  await expect(call('codex@test', 'db_property_convert_cancel', { database })).rejects.toThrow(/edit access to docs/);
 });

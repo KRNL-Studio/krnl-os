@@ -20,6 +20,8 @@ import {
   visibleView,
   saveViewFor,
   deleteViewFor,
+  convertPropertyFor,
+  cancelConversionFor,
 } from './databases';
 import { resolveRelations } from './lib/databaseRelations';
 import { setParentFor } from './databaseSubitems';
@@ -260,7 +262,8 @@ function propertyInput(raw: unknown): Property {
 /** A property with an agent's changes: a new name, or settings merged over its own. An option given by name, or by
  *  id to rename it, keeps the id it has, so rows that chose it still do; an option left out is cleared from every row. */
 function changedProperty(p: Property, a: Args): Property {
-  if (a.type !== undefined && a.type !== p.type) fail('bad_request', 'A property’s type cannot be changed here');
+  if (a.type !== undefined && a.type !== p.type)
+    fail('bad_request', 'A property’s type is changed with db_property_convert, which converts its values');
   if (a.name === undefined && a.settings === undefined) fail('bad_request', 'Give a new name or settings');
   const settings = a.settings === undefined ? undefined : object(a.settings);
   const options = settings?.options;
@@ -356,7 +359,7 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
     };
   }
   const write =
-    ['db_update', 'db_rows_add', 'db_rows_update', 'db_row_move', 'db_property_add', 'db_property_update', 'db_property_remove', 'db_properties_order', 'db_template_save', 'db_template_duplicate', 'db_template_delete', 'db_templates_set'].includes(action) ||
+    ['db_update', 'db_rows_add', 'db_rows_update', 'db_row_move', 'db_property_add', 'db_property_update', 'db_property_remove', 'db_properties_order', 'db_property_convert', 'db_property_convert_cancel', 'db_template_save', 'db_template_duplicate', 'db_template_delete', 'db_templates_set'].includes(action) ||
     (action === 'db_row_page' && (a.markdown !== undefined || a.blocks !== undefined));
   const { database, members } = await context(ctx, me, a, write);
   if (action === 'db_templates') {
@@ -423,6 +426,13 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
       properties: database.properties,
       rowCount: database.rowCount,
       views: views.filter((view) => visibleView(view, me)).map(viewShown),
+      // A type change part way through: db_property_convert carries it on, or db_property_convert_cancel stops it.
+      conversion: database.conversion && {
+        property: database.properties.find((p) => p.id === database.conversion!.propertyId)?.name,
+        type: database.conversion.target.type,
+        batch_id: database.conversion.batchId,
+        cursor: database.conversion.cursor,
+      },
     };
   }
   if (action === 'db_query') {
@@ -496,6 +506,34 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
     });
     const after = (await ctx.db.get('databases', database._id))!;
     return { id: after._id, name: after.name, icon: after.icon ?? null, description: after.description };
+  }
+  if (action === 'db_property_convert') {
+    const going = database.conversion;
+    let target: Property;
+    let batchId: string;
+    if (a.cursor !== undefined) {
+      if (!going || going.batchId !== a.batch_id) fail('conflict', 'No such conversion is going; start it again');
+      target = going.target as Property;
+      batchId = going.batchId;
+    } else {
+      const old = propertyFor(database.properties, a.property);
+      const type = text(a.type, 'Property type') as Property['type'];
+      if (type === old.type) fail('bad_request', `${old.name} is a ${type} property already`);
+      const typed = { ...old, type };
+      target = a.name === undefined && a.settings === undefined ? typed : changedProperty(typed, { ...a, type: undefined });
+      batchId = crypto.randomUUID();
+    }
+    const page = await convertPropertyFor(ctx, me, database, {
+      property: target,
+      cursor: a.cursor === undefined ? undefined : text(a.cursor, 'Cursor'),
+      batchId,
+    });
+    return { done: page.cursor === null, cursor: page.cursor, batch_id: batchId, cleared: page.cleared };
+  }
+  if (action === 'db_property_convert_cancel') {
+    if (!database.conversion) return { ok: true, cancelled: false };
+    await cancelConversionFor(ctx, database);
+    return { ok: true, cancelled: true };
   }
   if (action === 'db_view_save' || action === 'db_view_delete') {
     const views = (await viewsOf(ctx, database._id)).filter((view) => visibleView(view, me));

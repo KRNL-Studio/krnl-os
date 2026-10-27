@@ -19,6 +19,8 @@ owner's history.
 | [`db_property_update`](#db_property_update) | writes | no | yes |
 | [`db_property_remove`](#db_property_remove) | writes | no | yes |
 | [`db_properties_order`](#db_properties_order) | writes | no | yes |
+| [`db_property_convert`](#db_property_convert) | writes | no | yes |
+| [`db_property_convert_cancel`](#db_property_convert_cancel) | writes | no | yes |
 | [`db_view_save`](#db_view_save) | writes | no | yes |
 | [`db_view_delete`](#db_view_delete) | writes | no | yes |
 | [`db_template_save`](#db_template_save) | writes | no | yes |
@@ -135,6 +137,28 @@ Put a database's properties in a new order: every property once, by name or ID.
 | --- | --- | --- | --- |
 | `database` | string | yes | Database ID from db_list. |
 | `order` | list of string | yes |  |
+
+## db_property_convert
+
+Change a property's type and convert its values, a hundred rows a call. While done is false, call again with the batch_id and cursor it gave (nothing else is needed); the database takes no other property change until it is done or cancelled. A value that does not fit the new type is cleared and counted in cleared. To a select, multi-select or status, give the options in settings, or values that match none are cleared. Title and relation properties are not converted. Needs edit access to docs.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `database` | string | yes | Database ID from db_list. |
+| `property` | string | no | Property name or ID from db_schema. |
+| `type` | string | no |  |
+| `name` | string | no |  |
+| `settings` | object | no |  |
+| `batch_id` | string | no |  |
+| `cursor` | string | no |  |
+
+## db_property_convert_cancel
+
+Stop a type change part way through. The property keeps its old type and every value. db_schema shows a conversion that is going.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `database` | string | yes | Database ID from db_list. |
 
 ## db_view_save
 

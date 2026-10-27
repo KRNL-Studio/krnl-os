@@ -878,104 +878,114 @@ export const convertProperty = mutation({
     batchId: v.string(),
   },
   returns: v.any(),
-  handler: async (ctx, a) => {
-    const { me, database } = await signed(ctx, a.databaseId, 'edit');
-    const old = database.properties.find((p) => p.id === a.property.id);
-    if (!old || old.type === 'title' || old.type === 'relation' || a.property.type === 'relation')
-      fail('bad_request', 'Cannot convert this property');
-    const nextProperties = database.properties.map((p) => (p.id === old.id ? a.property : p));
-    validateProperties(nextProperties);
-    await validateComputed(ctx, me, { ...database, properties: nextProperties });
-    if (
-      database.conversion &&
-      (database.conversion.batchId !== a.batchId ||
-        database.conversion.cursor !== (a.cursor ?? null) ||
-        stableSerialize(database.conversion.target) !== stableSerialize(a.property))
-    )
-      fail('conflict', 'Another conversion is in progress');
-    if (!database.conversion && a.cursor) fail('conflict', 'Conversion has not started');
-    const page = await ctx.db
-      .query('databaseRows')
-      .withIndex('by_databaseId', (q) => q.eq('databaseId', a.databaseId))
-      .paginate({ numItems: 100, cursor: a.cursor ?? null });
-    let cleared = 0;
-    const changes: Record<string, unknown>[] = [];
-    const rows: Record<string, unknown>[] = [];
-    const convertedRows = computed(old.type) ? await computeRows(ctx, me, database, page.page) : page.page;
-    for (const row of convertedRows) {
-      const before = row.values[old.id] ?? null;
-      let after: unknown = null;
-      if (computed(a.property.type)) after = null;
-      else if (automatic(a.property.type))
-        after = automaticValues({ ...database, properties: [a.property] }, row, {})[old.id];
-      else if (before !== null) {
-        try {
-          after = validateCell(a.property, parseCell(displayValue(before, old), a.property));
-        } catch {
-          cleared++;
-        }
-        // A converted person or file must pass the checks an ordinary write makes, or it is cleared.
-        if (after !== null)
-          try {
-            await references(
-              ctx,
-              me,
-              [a.property],
-              { [a.property.id]: after } as Values,
-              row.pageId as Id<'docs'> | undefined,
-            );
-          } catch (error) {
-            // Only a validation failure clears a value; any other fault must not drop data silently.
-            if (!(error && typeof error === 'object' && Symbol.for('ConvexError') in error)) throw error;
-            after = null;
-            cleared++;
-          }
-      }
-      const values = { ...row.values, [old.id]: after };
-      rows.push({
-        ...page.page.find((original) => original._id === row._id)!,
-        pendingConversion: {
-          propertyId: old.id,
-          batchId: a.batchId,
-          value: after,
-          searchText: searchText(nextProperties, values),
-        },
-      });
-      changes.push({
-        workspaceId: me.workspaceId,
-        databaseId: database._id,
-        rowId: row._id,
-        propertyId: old.id,
-        before,
-        after,
-        by: me._id,
-        at: Date.now(),
-        batchId: a.batchId,
-        pending: true,
-      });
-    }
-    await replaceDocuments('databaseRows', rows);
-    await insertDocuments('databaseChanges', changes);
-    if (page.isDone) {
-      await finishPropertyConversion(database._id, a.batchId, old.id, me._id, nextProperties);
-      await syncViews(ctx, database._id, nextProperties);
-      const { prunePresets } = await import('./databaseTemplates');
-      await prunePresets(ctx, me, database._id, nextProperties);
-      await ctx.db.patch('databases', database._id, {
-        properties: nextProperties,
-        computedRelations: computedRelations(nextProperties),
-        conversion: undefined,
-      });
-      if (computed(a.property.type)) await clearDatabaseComputed(database._id, [a.property.id]);
-      await syncStoredComputed(ctx, database._id);
-      await refreshDatabaseComputed(ctx, database._id);
-    } else
-      await ctx.db.patch('databases', database._id, {
-        conversion: { propertyId: old.id, target: a.property, batchId: a.batchId, cursor: page.continueCursor },
-      });
-    return { cursor: page.isDone ? null : page.continueCursor, cleared };
+  handler: async (ctx, { databaseId, ...a }) => {
+    const { me, database } = await signed(ctx, databaseId, 'edit');
+    return convertPropertyFor(ctx, me, database, a);
   },
 });
+/** Converts the next hundred rows of a property to its new type. The database stays locked to other property changes
+ *  until the last page, or until the conversion is cancelled. Needs edit access, which the caller has checked. */
+export async function convertPropertyFor(
+  ctx: MutationCtx,
+  me: Doc<'members'>,
+  database: Doc<'databases'>,
+  a: { property: Property; cursor?: string; batchId: string },
+) {
+  const old = database.properties.find((p) => p.id === a.property.id);
+  if (!old || old.type === 'title' || old.type === 'relation' || a.property.type === 'relation')
+    fail('bad_request', 'Cannot convert this property');
+  const nextProperties = database.properties.map((p) => (p.id === old.id ? a.property : p));
+  validateProperties(nextProperties);
+  await validateComputed(ctx, me, { ...database, properties: nextProperties });
+  if (
+    database.conversion &&
+    (database.conversion.batchId !== a.batchId ||
+      database.conversion.cursor !== (a.cursor ?? null) ||
+      stableSerialize(database.conversion.target) !== stableSerialize(a.property))
+  )
+    fail('conflict', 'Another conversion is in progress');
+  if (!database.conversion && a.cursor) fail('conflict', 'Conversion has not started');
+  const page = await ctx.db
+    .query('databaseRows')
+    .withIndex('by_databaseId', (q) => q.eq('databaseId', database._id))
+    .paginate({ numItems: 100, cursor: a.cursor ?? null });
+  let cleared = 0;
+  const changes: Record<string, unknown>[] = [];
+  const rows: Record<string, unknown>[] = [];
+  const convertedRows = computed(old.type) ? await computeRows(ctx, me, database, page.page) : page.page;
+  for (const row of convertedRows) {
+    const before = row.values[old.id] ?? null;
+    let after: unknown = null;
+    if (computed(a.property.type)) after = null;
+    else if (automatic(a.property.type))
+      after = automaticValues({ ...database, properties: [a.property] }, row, {})[old.id];
+    else if (before !== null) {
+      try {
+        after = validateCell(a.property, parseCell(displayValue(before, old), a.property));
+      } catch {
+        cleared++;
+      }
+      // A converted person or file must pass the checks an ordinary write makes, or it is cleared.
+      if (after !== null)
+        try {
+          await references(
+            ctx,
+            me,
+            [a.property],
+            { [a.property.id]: after } as Values,
+            row.pageId as Id<'docs'> | undefined,
+          );
+        } catch (error) {
+          // Only a validation failure clears a value; any other fault must not drop data silently.
+          if (!(error && typeof error === 'object' && Symbol.for('ConvexError') in error)) throw error;
+          after = null;
+          cleared++;
+        }
+    }
+    const values = { ...row.values, [old.id]: after };
+    rows.push({
+      ...page.page.find((original) => original._id === row._id)!,
+      pendingConversion: {
+        propertyId: old.id,
+        batchId: a.batchId,
+        value: after,
+        searchText: searchText(nextProperties, values),
+      },
+    });
+    changes.push({
+      workspaceId: me.workspaceId,
+      databaseId: database._id,
+      rowId: row._id,
+      propertyId: old.id,
+      before,
+      after,
+      by: me._id,
+      at: Date.now(),
+      batchId: a.batchId,
+      pending: true,
+    });
+  }
+  await replaceDocuments('databaseRows', rows);
+  await insertDocuments('databaseChanges', changes);
+  if (page.isDone) {
+    await finishPropertyConversion(database._id, a.batchId, old.id, me._id, nextProperties);
+    await syncViews(ctx, database._id, nextProperties);
+    const { prunePresets } = await import('./databaseTemplates');
+    await prunePresets(ctx, me, database._id, nextProperties);
+    await ctx.db.patch('databases', database._id, {
+      properties: nextProperties,
+      computedRelations: computedRelations(nextProperties),
+      conversion: undefined,
+    });
+    if (computed(a.property.type)) await clearDatabaseComputed(database._id, [a.property.id]);
+    await syncStoredComputed(ctx, database._id);
+    await refreshDatabaseComputed(ctx, database._id);
+  } else
+    await ctx.db.patch('databases', database._id, {
+      conversion: { propertyId: old.id, target: a.property, batchId: a.batchId, cursor: page.continueCursor },
+    });
+  return { cursor: page.isDone ? null : page.continueCursor, cleared };
+}
 /**
  * Stops a paused or failing conversion. The property keeps its old type and every value, and the database
  * unlocks at once. The values staged for the conversion are cleared in the background.
@@ -985,15 +995,18 @@ export const cancelConversion = mutation({
   returns: v.null(),
   handler: async (ctx, a) => {
     const { database } = await signed(ctx, a.databaseId, 'edit');
-    if (!database.conversion) return null;
-    await ctx.db.patch('databases', database._id, { conversion: undefined });
-    await ctx.scheduler.runAfter(0, internal.databases.discardConversion, {
-      databaseId: database._id,
-      batchId: database.conversion.batchId,
-    });
+    await cancelConversionFor(ctx, database);
     return null;
   },
 });
+export async function cancelConversionFor(ctx: MutationCtx, database: Doc<'databases'>) {
+  if (!database.conversion) return;
+  await ctx.db.patch('databases', database._id, { conversion: undefined });
+  await ctx.scheduler.runAfter(0, internal.databases.discardConversion, {
+    databaseId: database._id,
+    batchId: database.conversion.batchId,
+  });
+}
 /** Clears what a cancelled conversion staged, a page at a time: first its pending changes, then its rows. */
 export const discardConversion = internalMutation({
   args: { databaseId: v.id('databases'), batchId: v.string(), rows: v.optional(v.boolean()), cursor: v.optional(v.string()) },
