@@ -549,9 +549,17 @@ export function access(ctx: Ctx, m: Doc<'members'>) {
       }
       return true;
     },
-    /** Whether this member may see a run: agents access to its project, and its sources open to them. The
+    /** Whether this member may see a run: agents access to its project and to the projects its issue and channel
+     *  are in (a run asked for from a channel names no project of its own), and its sources open to them. The
      *  browser and the agent API both ask this, so they cannot disagree. */
-    runVisible: async (run: Doc<'runs'>) => (await a.can({ projectId: run.projectId }, 'agents', 'view')) && (await a.runFoldersOpen(run)),
+    runVisible: async (run: Doc<'runs'>) => {
+      const issue = run.issueId ? await ctx.db.get('issues', run.issueId) : null;
+      const channel = run.channelId ? await ctx.db.get('channels', run.channelId) : null;
+      const projects = new Set([run.projectId, issue?.projectId, channel?.projectId].filter((p) => p !== undefined));
+      for (const projectId of projects.size ? projects : [undefined])
+        if (!(await a.can({ projectId }, 'agents', 'view'))) return false;
+      return await a.runFoldersOpen(run);
+    },
     /** Whether an inbox item still points at something this member can see now: each thing it names, in its
      *  own feature and folder. A thing that cannot be found fails closed. */
     seesNotice: async (n: Doc<'notifications'>) => {

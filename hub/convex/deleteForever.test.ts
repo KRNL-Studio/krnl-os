@@ -360,6 +360,38 @@ test('nobody who may not delete a project is told what it holds, so a folder tha
 });
 
 /** A project with more docs than one call moves, so a move or a purge of it takes more than one call. */
+/** Deletes Vale for good with its next batch failing, as a batch can, so the deletion stops part way and the project
+ *  stays, marked as being deleted. */
+async function deleteStoppingPartWay(
+  owner: Awaited<ReturnType<typeof world>>['owner'],
+  vale: Id<'projects'>,
+  settle: () => Promise<void>,
+) {
+  const real = appModules.deletions;
+  appModules.deletions = async () => {
+    const module = (await real()) as typeof import('./deletions');
+    const step = new Proxy(module.step, {
+      get: (to, key) =>
+        key === '_handler'
+          ? () => {
+              throw new Error('A batch that failed');
+            }
+          : Reflect.get(to, key),
+    });
+    return { ...module, step };
+  };
+  try {
+    expect(
+      await owner.mutation(api.deleteForever.remove, { target: { kind: 'project', id: vale }, confirm: 'Vale' }),
+    ).toEqual({
+      done: false,
+    });
+    await settle();
+  } finally {
+    appModules.deletions = real;
+  }
+}
+
 async function crowded(
   t: Awaited<ReturnType<typeof world>>['t'],
   ws: Id<'workspaces'>,
@@ -608,26 +640,7 @@ test('a project being deleted takes no run, even one asked for by its channel al
   });
   await owner.mutation(api.projects.update, { projectId: vale, status: 'archived' });
   const target = { kind: 'project' as const, id: vale };
-  const real = appModules.deletions;
-  // The next batch fails, so the deletion stops part way, with the project still there.
-  appModules.deletions = async () => {
-    const module = (await real()) as typeof import('./deletions');
-    const step = new Proxy(module.step, {
-      get: (to, key) =>
-        key === '_handler'
-          ? () => {
-              throw new Error('A batch that failed');
-            }
-          : Reflect.get(to, key),
-    });
-    return { ...module, step };
-  };
-  try {
-    expect(await owner.mutation(api.deleteForever.remove, { target, confirm: 'Vale' })).toEqual({ done: false });
-    await settle();
-  } finally {
-    appModules.deletions = real;
-  }
+  await deleteStoppingPartWay(owner, vale, settle);
   expect(await gone('channels', general)).toBe(false);
   await expect(
     owner.action(api.runs.start, { agentId, channelId: general, prompt: 'Sum up the channel' }),
@@ -635,6 +648,49 @@ test('a project being deleted takes no run, even one asked for by its channel al
   await owner.mutation(api.deleteForever.remove, { target, confirm: 'Vale' });
   await settle();
   expect(await gone('projects', vale)).toBe(true);
+}, 120_000);
+
+test('a finished run asked for from a channel alone, and a database, show nothing once their project is being deleted (KOB-35)', async () => {
+  const { t, owner, ws, vale, general, settle, gone } = await world();
+  const { key } = await owner.mutation(api.keys.create, { workspaceId: ws, label: 'Laptop' });
+  const tokenHash = await sha256(key);
+  const agent = 'claude-code@laptop';
+  const call = (action: string, args: Record<string, unknown> = {}) =>
+    t.mutation(internal.agentApi.call, { tokenHash, agent, action, args });
+  await call('checkin');
+  const agentId = (await owner.query(api.members.list, { workspaceId: ws })).find((m) => m.member.name === agent)!
+    .member._id;
+  const runId = await owner.action(api.runs.start, { agentId, channelId: general, prompt: 'Sum up the channel' });
+  expect(await call('run_claim', { id: runId, device: 'laptop', runner: 'r1', hold: true })).toMatchObject({
+    won: true,
+  });
+  await call('run_update', { id: runId, status: 'done', tail: 'What the channel said' });
+  const databaseId = await owner.mutation(api.databases.create, {
+    workspaceId: ws,
+    projectId: vale,
+    name: 'Suppliers',
+  });
+  // Enough beneath #general that it, and the run filed in it, outlast the first batch.
+  await t.run(async (ctx) => {
+    const me = (await ctx.db.query('members').collect()).find((m) => m.name === 'Rohit')!._id;
+    for (let i = 0; i < PURGE_BATCH + 1; i++)
+      await ctx.db.insert('notifications', {
+        workspaceId: ws,
+        recipientId: me,
+        kind: 'mention',
+        channelId: general,
+        title: `Note ${i}`,
+      });
+  });
+  await owner.mutation(api.projects.update, { projectId: vale, status: 'archived' });
+  await deleteStoppingPartWay(owner, vale, settle);
+  expect(await gone('runs' as never, runId)).toBe(false);
+  expect((await owner.query(api.runs.list, { workspaceId: ws })).some((r) => r.run._id === runId)).toBe(false);
+  expect(((await call('runs')) as { id: string }[]).some((r) => r.id === runId)).toBe(false);
+  const exported = await owner.query(api.exports.page, { workspaceId: ws, table: 'runs', cursor: null });
+  expect(exported.rows.some((r: { _id: string }) => r._id === runId)).toBe(false);
+  if (!(await gone('databases', databaseId)))
+    await expect(owner.query(api.databases.open, { databaseId })).rejects.toThrow(/No such database/);
 }, 120_000);
 
 test('a mention in a channel that is then archived leaves the inbox and the unread count (KOB-35)', async () => {
@@ -654,26 +710,8 @@ test('a project deletion whose next batch failed carries on when asked again, an
   await crowded(t, ws, vale, PURGE_BATCH);
   await owner.mutation(api.projects.update, { projectId: vale, status: 'archived' });
   const target = { kind: 'project' as const, id: vale };
-  const real = appModules.deletions;
-  // The real scheduler runs the next batch, which fails once, as a batch can.
-  appModules.deletions = async () => {
-    const module = (await real()) as typeof import('./deletions');
-    const step = new Proxy(module.step, {
-      get: (to, key) =>
-        key === '_handler'
-          ? () => {
-              throw new Error('A batch that failed');
-            }
-          : Reflect.get(to, key),
-    });
-    return { ...module, step };
-  };
-  try {
-    expect(await owner.mutation(api.deleteForever.remove, { target, confirm: 'Vale' })).toEqual({ done: false });
-    await settle();
-  } finally {
-    appModules.deletions = real;
-  }
+  // The real scheduler runs the next batch, which fails once.
+  await deleteStoppingPartWay(owner, vale, settle);
   expect(await gone('projects', vale)).toBe(false);
   await expect(owner.mutation(api.projects.update, { projectId: vale, status: 'active' })).rejects.toThrow(
     /being deleted/,
