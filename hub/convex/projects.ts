@@ -44,6 +44,7 @@ export type ProjectPatch = {
 /** The one place a project's key changes (KOB-54). Owners, admins and anyone who can edit its issues may change it. */
 export async function updateProjectFor(ctx: MutationCtx, me: Doc<'members'>, project: Doc<'projects'>, patch: ProjectPatch) {
   const projectId = project._id;
+  if (project.deletingAt) fail('bad_request', 'This project is being deleted for good');
   const p = await permsFor(ctx, me, projectId);
   if (!isAdmin(me) && p.issues !== 'edit') fail('forbidden', 'You cannot change this project');
   const out: ProjectPatch = {};

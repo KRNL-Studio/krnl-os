@@ -3,11 +3,12 @@ import { internalAction, internalMutation, mutation, query } from './_generated/
 import { internal } from './_generated/api';
 import type { Id } from './_generated/dataModel';
 import type { MutationCtx } from './_generated/server';
-import { fail } from './lib/access';
+import { fail, liveProject } from './lib/access';
 import type { Digest } from './lib/github';
-import { dropFeed, FEEDS_PER_REPO, QUEUE_MAX, queued } from './lib/releaseFeeds';
+import { dropFeed, FEEDS_PER_REPO, QUEUE_MAX, queued, SENDING_MS } from './lib/releaseFeeds';
 import { takeVisible } from './lib/scan';
 import { remote, unseal } from './lib/whatChanged';
+import { sha256 } from './keys';
 import { linksOf, rights } from './whatChanged';
 
 /**
@@ -27,6 +28,10 @@ const last = v.object({ at: v.number(), ok: v.boolean(), message: v.string() });
 const LEASE = 15 * 60_000;
 /** Lost tries the sweep sends again at a time. */
 const SWEPT = 50;
+/** Finished tries the sweep forgets at a time: far more than five minutes of sending leaves. */
+const SENDS_SWEPT = 1000;
+/** How many times one change goes again because its product's token was being replaced. */
+const RELINKS = 3;
 /** How long to wait before each try after the first, while what changed? cannot be reached. */
 const RETRIES = [60_000, 5 * 60_000, 30 * 60_000, 2 * 60 * 60_000, 8 * 60 * 60_000];
 const RETRY_WORDS = ['in a minute', 'in 5 minutes', 'in 30 minutes', 'in 2 hours', 'in 8 hours'];
@@ -211,13 +216,15 @@ export async function forwardToReleases(ctx: MutationCtx, d: Extract<Digest, { k
   // The default branch GitHub signed into this delivery, which already follows a rename. The one saved here is
   // updated only after this delivery (github.onPush), so it is the fallback.
   let branch = d.repo.defaultBranch;
-  if (!branch && d.kind === 'push')
-    branch = (
-      await ctx.db
-        .query('githubRepos')
-        .withIndex('by_repoId', (q) => q.eq('repoId', d.repo.id))
-        .first()
-    )?.defaultBranch;
+  if (!branch && d.kind === 'push') {
+    // Saved by the installation that sent it, for a project still here: one being deleted is no longer kept current.
+    const { rows } = await takeVisible(
+      ctx.db.query('githubRepos').withIndex('by_repoId', (q) => q.eq('repoId', d.repo.id)),
+      1,
+      async (r) => r.installationId === d.installationId && !!(await liveProject(ctx, r.projectId)),
+    );
+    branch = rows[0]?.defaultBranch;
+  }
   const capture = captureOf(d, branch ?? '');
   if (capture)
     await queueFeeds(ctx, {
@@ -237,6 +244,8 @@ async function queueFeeds(ctx: MutationCtx, a: Batch) {
     FEEDS_PER_REPO,
     async (feed) => {
       if (feed.mode !== a.want) return false;
+      // A project being deleted for good takes nothing more (KOB-35).
+      if (!(await liveProject(ctx, feed.projectId))) return false;
       // The same repository can be installed for two workspaces: only the installation that sent it counts.
       const repo = await ctx.db.get('githubRepos', feed.githubRepoId);
       return !!repo && repo.installationId === a.installationId && repo.repoId === a.repoId;
@@ -272,7 +281,8 @@ type Link = { projectId: Id<'projects'>; productId: string; origin: string; cred
 /**
  * One queued change and where it goes, read again with the product's link and sealed credential each time it is
  * sent: null once it is sent or stopped, `gone` when its feed or link went first. It gives the try LEASE to answer;
- * after that the sweep sends it again.
+ * after that the sweep sends it again. The try is kept as on its way until it is answered, so the project is not
+ * deleted while it may still arrive.
  */
 export const begin = internalMutation({
   args: { queueId: v.id('releaseFeedQueue') },
@@ -280,26 +290,47 @@ export const begin = internalMutation({
     const row = await ctx.db.get('releaseFeedQueue', queueId);
     if (!row || row.state !== 'waiting') return null;
     const feed = await ctx.db.get('releaseFeeds', row.feedId);
-    const project = feed && (await ctx.db.get('projects', feed.projectId));
+    // A project being deleted sends nothing more: its changes are forgotten with it (KOB-35).
+    const project = feed && (await liveProject(ctx, feed.projectId));
     const link = project && linksOf(project).find((l) => l.productId === feed.productId);
     if (!feed || !link) return { gone: true as const };
-    await ctx.db.patch('releaseFeedQueue', row._id, { due: Date.now() + LEASE });
+    const now = Date.now();
+    const sendId = await ctx.db.insert('releaseSends', {
+      workspaceId: row.workspaceId,
+      projectId: feed.projectId,
+      until: now + SENDING_MS,
+    });
+    await ctx.db.patch('releaseFeedQueue', row._id, { due: now + LEASE, sendId });
     const to: Link = {
       projectId: feed.projectId,
       productId: feed.productId,
       origin: link.origin,
       credential: link.credential,
     };
-    return { link: to, capture: row.capture as Capture };
+    return { link: to, capture: row.capture as Capture, sendId };
   },
 });
 
 type Said = { ok: true; data: unknown } | { ok: false; again: boolean; message: string };
 
-/** One command to the product's what changed?, as GitHub, and what it said. */
-async function call(t: Link, command: string, args: Record<string, unknown>): Promise<Said> {
+/** The product's token, or why it cannot be read: the encryption key is missing or was changed, or the credential is
+ *  sealed for another project. */
+function opened(credential: string, projectId: string): { token: string } | { message: string } {
   try {
-    const result = await remote(t.origin, unseal(t.credential, t.projectId), {
+    return { token: unseal(credential, projectId) };
+  } catch (e) {
+    const said = e instanceof ConvexError ? (e.data as { message?: string }) : undefined;
+    return { message: said?.message ?? 'KRNL OS could not read its link to what changed?. Link the product again.' };
+  }
+}
+
+/** Where a try went, as one hash of the product's address and token. */
+const destination = (origin: string, token: string) => sha256(`${origin}\n${token}`);
+
+/** One command to the product's what changed?, as GitHub, and what it said. */
+async function call(t: Link, token: string, command: string, args: Record<string, unknown>): Promise<Said> {
+  try {
+    const result = await remote(t.origin, token, {
       command,
       args: { ...args, productId: t.productId },
       productId: t.productId,
@@ -332,9 +363,17 @@ export const forward = internalAction({
       await ctx.runMutation(internal.releaseFeeds.forget, { queueId });
       return null;
     }
-    const said = await call(t.link, 'github.capture', { capture: t.capture });
+    // A token that cannot be read is not sent, and nothing left waiting would read it any better.
+    const open = opened(t.link.credential, t.link.projectId);
+    const said: Said =
+      'token' in open
+        ? await call(t.link, open.token, 'github.capture', { capture: t.capture })
+        : { ok: false, again: false, message: open.message };
     await ctx.runMutation(internal.releaseFeeds.answered, {
       queueId,
+      sendId: t.sendId,
+      // Where it went, so a refusal from a link since replaced is sent again with the new one.
+      used: 'token' in open ? await destination(t.link.origin, open.token) : '',
       at: Date.now(),
       ...(said.ok
         ? { ok: true, message: delivered(said.data), again: false }
@@ -355,14 +394,51 @@ export const forget = internalMutation({
 
 /** What what changed? said about one change: sent, tried again later, or stopped. */
 export const answered = internalMutation({
-  args: { queueId: v.id('releaseFeedQueue'), at: v.number(), ok: v.boolean(), message: v.string(), again: v.boolean() },
+  args: {
+    queueId: v.id('releaseFeedQueue'),
+    sendId: v.id('releaseSends'),
+    used: v.string(),
+    at: v.number(),
+    ok: v.boolean(),
+    message: v.string(),
+    again: v.boolean(),
+  },
   returns: v.null(),
   handler: async (ctx, a) => {
+    // An answer, either way, means what changed? is done with it. A try that timed out or could not connect may still
+    // be going there, so it stays on its way until SENDING_MS has passed.
+    if ((a.ok || !a.again) && (await ctx.db.get('releaseSends', a.sendId)))
+      await ctx.db.delete('releaseSends', a.sendId);
     const row = await ctx.db.get('releaseFeedQueue', a.queueId);
-    if (!row || row.state !== 'waiting') return null;
+    if (!row) return null;
+    // A change that got there is done with, whichever try took it, even after a newer try's refusal stopped it.
+    if (a.ok) {
+      await ctx.db.delete('releaseFeedQueue', row._id);
+      await note(ctx, row.feedId, { at: a.at, ok: true, message: a.message });
+      return null;
+    }
+    if (row.state !== 'waiting') return null;
+    // A try a newer one followed is done with once it answers: the newer one's answer decides.
+    if (row.sendId && row.sendId !== a.sendId) return null;
     let message = a.message;
-    if (a.ok) await ctx.db.delete('releaseFeedQueue', row._id);
-    else if (a.again && row.tries < RETRIES.length) {
+    const relinks = row.relinks ?? 0;
+    const changing = a.again ? undefined : await linkChanging(ctx, row.feedId, a.used);
+    if (changing && changing.change === row.relinkedFor) {
+      // Another try refused during a change to the link it already goes again for, such as a late job begun after the
+      // sweep's: that change counts once, and it still goes again once the change is done.
+      await ctx.db.patch('releaseFeedQueue', row._id, { due: Date.now() + changing.wait + LEASE });
+      message = `${a.message} Its link to what changed? was changing, so it goes again with the new one.`;
+    } else if (changing && relinks < RELINKS) {
+      // Refused while its product's token was being replaced, or with a token since replaced: re-enabling a product
+      // revokes its old token before saving the new one. It goes again with the new one and counts as no try.
+      await ctx.db.patch('releaseFeedQueue', row._id, {
+        due: Date.now() + changing.wait + LEASE,
+        relinks: relinks + 1,
+        relinkedFor: changing.change,
+      });
+      await ctx.scheduler.runAfter(changing.wait, internal.releaseFeeds.forward, { queueId: row._id });
+      message = `${a.message} Its link to what changed? was changing, so it goes again with the new one.`;
+    } else if (a.again && row.tries < RETRIES.length) {
       await ctx.db.patch('releaseFeedQueue', row._id, {
         tries: row.tries + 1,
         due: Date.now() + RETRIES[row.tries] + LEASE,
@@ -370,10 +446,36 @@ export const answered = internalMutation({
       await ctx.scheduler.runAfter(RETRIES[row.tries], internal.releaseFeeds.forward, { queueId: row._id });
       message = `${a.message} Trying again ${RETRY_WORDS[row.tries]}.`;
     } else await ctx.db.patch('releaseFeedQueue', row._id, { state: 'stopped' });
-    await note(ctx, row.feedId, { at: a.at, ok: a.ok, message });
+    await note(ctx, row.feedId, { at: a.at, ok: false, message });
     return null;
   },
 });
+
+/** How long until a change can go again with its product's link as it now is, when that link is being replaced or
+ *  was replaced after the try began, and which change to the link that is: until the change is done, or now.
+ *  Undefined when it is the same link, or one that cannot be read. */
+async function linkChanging(
+  ctx: MutationCtx,
+  feedId: Id<'releaseFeeds'>,
+  used: string,
+): Promise<{ wait: number; change: string } | undefined> {
+  const feed = await ctx.db.get('releaseFeeds', feedId);
+  const project = feed && (await liveProject(ctx, feed.projectId));
+  if (!feed || !project) return undefined;
+  // A lease names the product whose link it changes. One that names none may still replace this one's: an enable that
+  // finds the product by its address, or one an earlier version began.
+  const held = project.whatChangedLease;
+  if (held && held.until > Date.now() && (!held.productId || held.productId === feed.productId))
+    return { wait: held.until - Date.now(), change: held.id };
+  const link = linksOf(project).find((l) => l.productId === feed.productId);
+  const open = link && opened(link.credential, project._id);
+  if (!open || !('token' in open)) return undefined;
+  const now = await destination(link.origin, open.token);
+  // A saved link is named by the change that saved it, as that change was named while it went on, so the two are one
+  // change, and a link back to an earlier address is a new one. A link saved before changes were named goes by where
+  // it goes.
+  return now !== used ? { wait: 0, change: link.change ?? `link ${now}` } : undefined;
+}
 
 /** Sends again every change a repository stopped trying to send to the product. Owners and admins only. */
 export const retry = mutation({
@@ -391,7 +493,13 @@ export const retry = mutation({
     if (!feed || feed.projectId !== a.projectId) fail('not_found', 'That repository sends nothing to this product');
     const rows = await queued(ctx, feed._id, 'stopped');
     for (const row of rows) {
-      await ctx.db.patch('releaseFeedQueue', row._id, { state: 'waiting', tries: 0, due: Date.now() + LEASE });
+      await ctx.db.patch('releaseFeedQueue', row._id, {
+        state: 'waiting',
+        tries: 0,
+        relinks: 0,
+        relinkedFor: undefined,
+        due: Date.now() + LEASE,
+      });
       await ctx.scheduler.runAfter(0, internal.releaseFeeds.forward, { queueId: row._id });
     }
     return rows.length;
@@ -413,6 +521,11 @@ export const sweep = internalMutation({
       await ctx.db.patch('releaseFeedQueue', row._id, { due: now + LEASE });
       await ctx.scheduler.runAfter(0, internal.releaseFeeds.forward, { queueId: row._id });
     }
+    for (const send of await ctx.db
+      .query('releaseSends')
+      .withIndex('by_until', (q) => q.lt('until', now))
+      .take(SENDS_SWEPT))
+      await ctx.db.delete('releaseSends', send._id);
     return lost.length;
   },
 });

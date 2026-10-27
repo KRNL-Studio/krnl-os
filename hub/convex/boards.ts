@@ -92,6 +92,32 @@ export const list = query({
   },
 });
 
+/** A project's archived boards, for its Archive page, last changed first. */
+export const archived = query({
+  args: { workspaceId: v.id('workspaces'), projectId: v.optional(v.id('projects')) },
+  returns: v.array(
+    v.object({ _id: v.id('boards'), name: v.string(), updatedAt: v.number(), createdBy: v.id('members'), canEdit: v.boolean() }),
+  ),
+  handler: async (ctx, { workspaceId, projectId }) => {
+    const me = await memberOf(ctx, workspaceId);
+    if (!me) return [];
+    const ac = access(ctx, me);
+    const { rows } = await takeVisible(
+      ctx.db
+        .query('boards')
+        .withIndex('by_workspaceId_and_projectId_and_archived', (q) =>
+          q.eq('workspaceId', workspaceId).eq('projectId', projectId).eq('archived', true),
+        ),
+      200,
+      (b) => ac.can(b, 'boards', 'view'),
+    );
+    const out = [];
+    for (const b of rows)
+      out.push({ _id: b._id, name: b.name, updatedAt: b.updatedAt, createdBy: b.createdBy, canEdit: await ac.can(b, 'boards', 'edit') });
+    return out.sort((a, b) => b.updatedAt - a.updatedAt);
+  },
+});
+
 export async function createBoard(
   ctx: MutationCtx,
   me: Doc<'members'>,

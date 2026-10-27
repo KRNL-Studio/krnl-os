@@ -51,7 +51,7 @@ owner's history.
 | [`messages`](#messages) | reads | no | yes |
 | [`thread`](#thread) | reads | no | yes |
 | [`resolve`](#resolve) | writes | no | yes |
-| [`delete_message`](#delete_message) | writes | no | yes |
+| [`delete_message`](#delete_message) | writes | no | no |
 | [`message_edit`](#message_edit) | writes | no | yes |
 | [`issues`](#issues) | reads | read | yes |
 | [`issue`](#issue) | reads | read | yes |
@@ -90,6 +90,7 @@ owner's history.
 | [`doc_metadata`](#doc_metadata) | writes | write | yes |
 | [`doc_move`](#doc_move) | writes | write | yes |
 | [`doc_update`](#doc_update) | writes | no | yes |
+| [`delete_forever`](#delete_forever) | writes | no | no |
 | [`doc_revisions`](#doc_revisions) | reads | read | yes |
 | [`doc_restore`](#doc_restore) | writes | write | yes |
 | [`knowledge_import`](#knowledge_import) | writes | write | yes |
@@ -958,6 +959,16 @@ Rename a page, set its icon or font, or archive or restore it. Archiving takes i
 | `icon` | string or null | no | An emoji; null removes it. |
 | `font` | `default` or `sans` or `serif` | no |  |
 | `archived` | boolean | no |  |
+
+## delete_forever
+
+Delete a doc, database or board for good, with everything in it: pages beneath it, rows, revisions and files. It cannot be undone; archiving can. Give its exact title or name as confirm. You need edit access where it is, and must have made it unless your device owner is an owner or admin. Never available in a run.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `kind` | `doc` or `database` or `board` | yes |  |
+| `id` | string | yes | Its id, from docs, db_list or boards. |
+| `confirm` | string | yes | Its exact title or name. |
 
 ## doc_revisions
 

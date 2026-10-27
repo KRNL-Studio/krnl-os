@@ -134,6 +134,9 @@ export const whatChangedLink = v.object({
   workspaceId: v.optional(v.string()),
   name: v.optional(v.string()),
   slug: v.optional(v.string()),
+  // The change to the project's links that saved this one (its lease id), so a try refused while it was being
+  // replaced counts that change once, before and after it is saved (releaseFeeds.ts, KOB-35).
+  change: v.optional(v.string()),
 });
 
 export default defineSchema({
@@ -344,7 +347,8 @@ export default defineSchema({
     // is one object rather than a list; `linksOf` (whatChanged.ts) reads both, and every save writes a list.
     whatChanged: v.optional(v.union(whatChangedLink, v.array(whatChangedLink))),
     // The change to those links going on now, if any (whatChanged.ts claim): one at a time per project.
-    whatChangedLease: v.optional(v.object({ id: v.string(), until: v.number() })),
+    // `productId` is the product it changes, when that is one the project has already (KOB-35).
+    whatChangedLease: v.optional(v.object({ id: v.string(), until: v.number(), productId: v.optional(v.string()) })),
     workspaceId: v.id('workspaces'),
     name: v.string(),
     key: v.string(), // issue prefix: "VAL" -> VAL-12
@@ -353,6 +357,23 @@ export default defineSchema({
     status: v.union(v.literal('active'), v.literal('paused'), v.literal('done'), v.literal('archived')),
     nextIssueNumber: v.number(),
     order: v.number(),
+    // Set when Delete forever starts on it and the rest goes in the background (deleteForever.ts), with the log of
+    // that deletion. Meanwhile nobody reads or adds to it, and nothing restores it or moves into it; asking again
+    // carries on a deletion that stopped.
+    deletingAt: v.optional(v.number()),
+    deletionId: v.optional(v.id('deletions')),
+    // Its docs, databases and boards moving to another project before it is deleted (moveKnowledge.ts): the folder
+    // made for them there, each of its folders' copies, and the job moving the next batch.
+    moving: v.optional(
+      v.object({
+        to: v.id('projects'),
+        top: v.id('folders'),
+        folders: v.array(v.object({ from: v.id('folders'), to: v.id('folders') })),
+        next: v.optional(v.id('_scheduled_functions')),
+      }),
+    ),
+    // The project whose docs, databases and boards are moving into this one.
+    movingIn: v.optional(v.id('projects')),
   }).index('by_workspaceId_and_order', ['workspaceId', 'order']),
 
   members: defineTable({
@@ -441,6 +462,8 @@ export default defineSchema({
     name: v.string(),
     topic: v.optional(v.string()),
     lastMessageAt: v.optional(v.number()),
+    // Archived by an owner or admin (KOB-35): out of the lists, and nobody posts until it is restored.
+    archivedAt: v.optional(v.number()),
   })
     .index('by_workspaceId_and_projectId', ['workspaceId', 'projectId'])
     .index('by_folderId', ['folderId']),
@@ -707,9 +730,27 @@ export default defineSchema({
     // When a waiting change is next due to be sent: its try, or its retry, plus time for that try to finish. A try that
     // was lost (its job failed with the server) is sent again by the sweep once this has passed.
     due: v.number(),
+    // How many times it went again because its product's token was being replaced (KOB-35), at most RELINKS, and the
+    // change to the link it last went again for, so that change counts once however many tries it refused.
+    relinks: v.optional(v.number()),
+    relinkedFor: v.optional(v.string()),
+    // Its latest try. A late job and the sweep's try in its place can both be on their way, and only the latest one's
+    // refusal decides what happens next.
+    sendId: v.optional(v.id('releaseSends')),
   })
     .index('by_feedId_and_state', ['feedId', 'state'])
     .index('by_state_and_due', ['state', 'due']),
+
+  // A try on its way to what changed? (KOB-35), until what changed? answers it or `until` passes. Unlinking a product
+  // does not stop one, so a project is not deleted while it has one. Kept apart from the queue, whose rows go with
+  // their feed whatever is still on its way.
+  releaseSends: defineTable({
+    workspaceId: v.id('workspaces'),
+    projectId: v.id('projects'),
+    until: v.number(),
+  })
+    .index('by_projectId_and_until', ['projectId', 'until'])
+    .index('by_until', ['until']),
 
   // A pull request, commit or imported GitHub issue linked to an Atlas issue.
   githubLinks: defineTable({
@@ -1304,5 +1345,7 @@ export default defineSchema({
     rows: v.number(),
     files: v.number(),
     bytes: v.number(),
+    // The job removing the next batch, while one is due.
+    next: v.optional(v.id('_scheduled_functions')),
   }).index('by_workspaceId', ['workspaceId']),
 });

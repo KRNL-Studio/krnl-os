@@ -274,8 +274,15 @@ export async function permsFor(ctx: Ctx, m: Doc<'members'>, projectId?: Id<'proj
   return p;
 }
 
+/** A project, unless it is gone or being deleted for good (KOB-35). One whose purge has started is closed to everyone:
+ *  nothing in it is read, added to or run while it goes. */
+export async function liveProject(ctx: Ctx, projectId: Id<'projects'>) {
+  const project = await ctx.db.get('projects', projectId);
+  return project && !project.deletingAt ? project : null;
+}
+
 async function ownPerms(ctx: Ctx, m: Doc<'members'>, projectId?: Id<'projects'>): Promise<Perms> {
-  if (m.removed) return NONE;
+  if (m.removed || (projectId && !(await liveProject(ctx, projectId)))) return NONE;
   // An agent never gets more than its device key allows, whatever its grants say.
   if (m.agent?.keyId) {
     const key = await ctx.db.get('apiKeys', m.agent.keyId);
@@ -449,6 +456,16 @@ export function folderPath(folders: Map<Id<'folders'>, Doc<'folders'>>, folderId
  *  workspace's folders are read once, however many things are checked. */
 export function access(ctx: Ctx, m: Doc<'members'>) {
   const perms = new Map<string, Promise<Perms>>();
+  // The issues and channels runs come from, each read once however many runs name it.
+  const sources = new Map<string, Promise<Doc<'issues'> | Doc<'channels'> | null>>();
+  /** A run's issue or channel: undefined when it names none, null when it has gone. */
+  const source = (run: Doc<'runs'>, kind: 'issue' | 'channel') => {
+    const id = kind === 'issue' ? run.issueId : run.channelId;
+    if (!id) return Promise.resolve(undefined);
+    let got = sources.get(id);
+    if (!got) sources.set(id, (got = kind === 'issue' ? ctx.db.get('issues', run.issueId!) : ctx.db.get('channels', run.channelId!)));
+    return got;
+  };
   let folders: ReturnType<typeof foldersOf> | null = null;
   let closed: Promise<{ all: boolean; ids: Set<Id<'folders'>> }> | null = null;
   const a = {
@@ -532,19 +549,25 @@ export function access(ctx: Ctx, m: Doc<'members'>) {
      *  shut out of a folder, so they keep seeing (and stopping) such runs. */
     runFoldersOpen: async (run: Doc<'runs'>) => {
       if ((await a.closed()).all) return true;
-      if (run.issueId) {
-        const i = await ctx.db.get('issues', run.issueId);
-        if (!i || !(await a.open(i.folderId))) return false;
-      }
-      if (run.channelId) {
-        const c = await ctx.db.get('channels', run.channelId);
-        if (!c || !(await a.open(c.folderId))) return false;
+      for (const kind of ['issue', 'channel'] as const) {
+        const from = await source(run, kind);
+        if (from === null || (from && !(await a.open(from.folderId)))) return false;
       }
       return true;
     },
-    /** Whether this member may see a run: agents access to its project, and its sources open to them. The
+    /** Whether this member may see a run: agents access to its project and to the projects its issue and channel
+     *  are in (a run asked for from a channel names no project of its own), and its sources open to them. The
      *  browser and the agent API both ask this, so they cannot disagree. */
-    runVisible: async (run: Doc<'runs'>) => (await a.can({ projectId: run.projectId }, 'agents', 'view')) && (await a.runFoldersOpen(run)),
+    runVisible: async (run: Doc<'runs'>) => {
+      // Its own project first, which settles most refusals without reading where the run came from.
+      if (run.projectId && !(await a.can({ projectId: run.projectId }, 'agents', 'view'))) return false;
+      const issue = await source(run, 'issue');
+      const channel = await source(run, 'channel');
+      const projects = new Set([run.projectId, issue?.projectId, channel?.projectId].filter((p) => p !== undefined));
+      for (const projectId of projects.size ? projects : [undefined])
+        if (!(await a.can({ projectId }, 'agents', 'view'))) return false;
+      return await a.runFoldersOpen(run);
+    },
     /** Whether an inbox item still points at something this member can see now: each thing it names, in its
      *  own feature and folder. A thing that cannot be found fails closed. */
     seesNotice: async (n: Doc<'notifications'>) => {
@@ -561,7 +584,8 @@ export function access(ctx: Ctx, m: Doc<'members'>) {
       }
       if (channelId) {
         const c = await ctx.db.get('channels', channelId);
-        if (!c || !(await a.can({ projectId: c.projectId, folderId: c.folderId }, 'chat', 'view'))) return false;
+        if (!c || c.archivedAt || !(await a.can({ projectId: c.projectId, folderId: c.folderId }, 'chat', 'view')))
+          return false;
       }
       if (n.docId) {
         const d = await ctx.db.get('docs', n.docId);

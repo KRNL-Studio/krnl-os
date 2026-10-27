@@ -354,6 +354,11 @@ const tools = [
   T('doc_metadata', 'Update document type, tags, source URL or review workflow. A human must approve knowledge; source edits return it to draft. Status changes save a checkpoint and advance revision. Supply expectedRevision to reject stale review decisions.', { id: { type: 'string' }, project: { type: 'string' }, docType: { type: 'string', enum: ['note','brief','decision','procedure','reference'] }, status: { type: 'string', enum: ['draft','in_review','approved','superseded'] }, tags: { type: 'array', items: { type: 'string' } }, sourceUrl: { type: ['string','null'] }, reviewDueAt: { type: ['number','null'] }, supersededBy: { type: ['string','null'] }, expectedRevision: { type: 'number' } }, ['id'], 'doc_metadata'),
   T('doc_move', 'Move a page under an accessible parent, or to a project folder. Cycles are refused.', { id: { type: 'string' }, project: { type: 'string' }, parentId: { type: ['string','null'] }, folder: { type: 'string' } }, ['id','parentId'], 'doc_move'),
   T('doc_update', 'Rename a page, set its icon or font, or archive or restore it. Archiving takes its open subpages with it, and restoring brings back those that went with it. A database row page renames or archives its row; restore an archived row with db_rows_update {edits: [{id, archived: false}]}. Find an archived page by its id. Its text is doc_write\'s.', { id: { type: 'string', description: 'Document id, or title for a page that is not archived.' }, project: { type: 'string' }, title: { type: 'string', maxLength: 2000, description: 'At most 200 characters, or 2000 for a database row\'s page.' }, icon: { type: ['string', 'null'], maxLength: 32, description: 'An emoji; null removes it.' }, font: { type: 'string', enum: ['default', 'sans', 'serif'] }, archived: { type: 'boolean' } }, ['id']),
+  T('delete_forever', 'Delete a doc, database or board for good, with everything in it: pages beneath it, rows, revisions and files. It cannot be undone; archiving can. Give its exact title or name as confirm. You need edit access where it is, and must have made it unless your device owner is an owner or admin. Never available in a run.', {
+    kind: { type: 'string', enum: ['doc', 'database', 'board'] },
+    id: { type: 'string', description: 'Its id, from docs, db_list or boards.' },
+    confirm: { type: 'string', description: 'Its exact title or name.' },
+  }, ['kind', 'id', 'confirm']),
   T('doc_revisions', 'Read paginated revision summaries. Set revision to read one retained full snapshot. Revision advances on every accepted edit or status change. Same-author edits within a fixed 10-minute window share the latest snapshot, so history has gaps. Restores start a new snapshot.', { id: { type: 'string' }, project: { type: 'string' }, cursor: { type: 'string' }, limit: { type: 'number' }, revision: { type: 'number' } }, ['id'], 'doc_revisions'),
   T('doc_restore', 'Restore an earlier document revision after reading the current document. Refuses stale expectedRevision/baseVersion.', { id: { type: 'string' }, project: { type: 'string' }, revision: { type: 'number' }, expectedRevision: { type: 'number' }, baseVersion: { type: 'number' } }, ['id','revision','expectedRevision','baseVersion'], 'doc_restore'),
   T('knowledge_import', 'Import a source document idempotently. Supply exactly one of markdown or blocks. Re-imports require the baseline revision/version and refuse replacing manual edits.', { sourceId: { type: 'string' }, sourceHash: { type: 'string' }, title: { type: 'string' }, markdown: { type: 'string' }, blocks: { type: 'array', items: { type: 'object' } }, sourceUrl: { type: 'string' }, project: { type: 'string' }, folder: { type: 'string' }, expectedRevision: { type: 'number' }, baseVersion: { type: 'number' } }, ['sourceId','sourceHash','title'], 'knowledge_import'),
@@ -378,7 +383,10 @@ return tools.map((tool) => ({ ...tool, readOnly: READ_ACTIONS.has(tool.action) &
  *  hides in a run and the hub refuses there too. Built from the catalogue, so a new tool reaches
  *  every agent's runs, not only some. */
 export function runTools() {
-  return createTools().filter((t) => !/history/.test(t.action)).map((t) => t.name);
+  // A run never reads History, and never deletes anything for good, a chat message included (the hub refuses it too).
+  return createTools()
+    .filter((t) => !/history/.test(t.action) && t.action !== 'delete_forever' && t.action !== 'delete_message')
+    .map((t) => t.name);
 }
 
 /** The command line for a built-in agent. The KRNL OS MCP server is handed to the CLI for this run

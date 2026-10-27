@@ -17,6 +17,7 @@ import { useCan, useProject, useWorkspace } from '@/shell/workspace';
 import { errorText } from '@/lib/errors';
 import { cn } from '@/lib/utils';
 import { ChatView } from './ChatView';
+import { ChannelSettings } from './ChannelSettings';
 import { useMentionables } from './Composer';
 import { FolderChip, FolderFilter, FolderPicker } from '@/folders/FolderUI';
 import { dragProps, matchesFolder, useFileItem, useFolders } from '@/folders/model';
@@ -48,11 +49,13 @@ export function WorkspaceChat() {
   const w = useWorkspace();
   const channel = w.channels.find((c) => c._id === channelId && !c.projectId);
   const siblings = w.channels.filter((c) => !c.projectId);
+  const general = siblings.find((c) => c.name === 'general');
   if (!channel) return <Navigate to={`/w/${w.workspace._id}/inbox`} replace />;
   return (
     <div className="flex h-(--shell-h) flex-col">
       <PageHeader title={<ChannelTitle channels={siblings} current={channel._id} base={`/w/${w.workspace._id}/chat`} />}>
         <Online />
+        <ChannelSettings channel={channel} leaveTo={general ? `/w/${w.workspace._id}/chat/${general._id}` : `/w/${w.workspace._id}/inbox`} />
       </PageHeader>
       <ChannelTabs channels={siblings} current={channel._id} base={`/w/${w.workspace._id}/chat`} />
       <ChatView key={channel._id} channelId={channel._id} />
@@ -78,6 +81,7 @@ export function ProjectChat() {
         ]}
       >
         <Online />
+        <ChannelSettings channel={channel} projectId={projectId as Id<'projects'>} leaveTo={`/w/${w.workspace._id}/p/${projectId}/chat`} />
       </PageHeader>
       <ChannelTabs channels={channels} current={channel._id} base={`/w/${w.workspace._id}/p/${projectId}/chat`} projectId={projectId as Id<'projects'>} context={entry.project.name} />
       <ChatView key={channel._id} channelId={channel._id} />

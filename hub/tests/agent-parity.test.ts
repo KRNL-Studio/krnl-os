@@ -140,6 +140,8 @@ const PEOPLE: Record<string, string> = {
   'mcpOAuth.revoke':
     "Disconnecting a remote MCP client is the person's own choice, made where they can see which client it is.",
   'members.leave': 'A person leaves a workspace for themselves. Nobody, agents included, leaves on their behalf.',
+  'moveKnowledge.start':
+    "Moving a project's docs, databases and boards out is the first step of deleting the project for good, which an owner or admin does in person.",
   'rooms.enter': 'A person joins a workspace with a room code. An agent already belongs to its workspace.',
   'runLimits.update':
     "A device's owner sets who may start runs on it and how many. An agent changing them could raise its own limits.",
@@ -163,6 +165,9 @@ const PEOPLE: Record<string, string> = {
 
 /** What KOB-9 has still to give agents. Each entry says what is missing. */
 const TO_BUILD: Record<string, string> = {
+  'channels.setArchived': 'Chat: archive or restore a channel (owners and admins)',
+  'channels.update': 'Chat: rename a channel or set its topic',
+  'deleteForever.remove': 'Delete forever: issues and channels too (delete_forever takes docs, databases and boards)',
   'devmode.archiveSite': 'Dev mode sites: remove one',
   'devmode.saveSite': 'Dev mode sites: add and change one',
   'folders.setAccess': 'restrict a folder to some members',
@@ -170,7 +175,6 @@ const TO_BUILD: Record<string, string> = {
   'github.importIssues': "GitHub: copy a repository's open issues into a project",
   'github.linkRepo': 'GitHub: connect a repository to a project',
   'github.setAutomation': 'GitHub: set what pull requests do to issues',
-  'issues.remove': 'delete an issue (KOB-35 brings delete_forever, which takes docs, databases and boards)',
   'github.unlinkRepo': 'GitHub: disconnect a repository',
   'members.remove': 'Roles: remove someone from the workspace',
   'members.setAccess': 'Roles: set what someone can reach in a project',

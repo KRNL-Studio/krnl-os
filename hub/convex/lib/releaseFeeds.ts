@@ -14,10 +14,35 @@ export const queued = (ctx: QueryCtx, feedId: Id<'releaseFeeds'>, state: 'waitin
     .withIndex('by_feedId_and_state', (q) => q.eq('feedId', feedId).eq('state', state))
     .take(QUEUE_MAX);
 
+/** How long after a try began it may still reach what changed? when nothing answered it. Our call gives up after 25
+ *  seconds, but what changed?'s server goes on with it after that, for as long as its function may run. Its receiver
+ *  sets no limit of its own, so its project's default applies, and Vercel allows that 800 seconds at most. */
+export const SENDING_MS = 15 * 60_000;
+
+/** Until when a change may still be on its way to one of the project's products (KOB-35): undefined once none can. */
+export async function sending(ctx: QueryCtx, projectId: Id<'projects'>) {
+  const now = Date.now();
+  const last = await ctx.db
+    .query('releaseSends')
+    .withIndex('by_projectId_and_until', (q) => q.eq('projectId', projectId).gt('until', now))
+    .order('desc')
+    .first();
+  return last?.until;
+}
+
 /** Stops one feed, with the changes it had on their way. */
 export async function dropFeed(ctx: MutationCtx, feed: Doc<'releaseFeeds'>) {
-  for (const state of ['waiting', 'stopped'] as const)
-    for (const row of await queued(ctx, feed._id, state)) await ctx.db.delete('releaseFeedQueue', row._id);
+  const waiting = await queued(ctx, feed._id, 'waiting');
+  for (const row of [...waiting, ...(await queued(ctx, feed._id, 'stopped'))])
+    await ctx.db.delete('releaseFeedQueue', row._id);
+  // A waiting change may be on its way now. Its try has a record of its own unless an earlier version began it, so a
+  // waiting change holds the project's deletion as long as a try would.
+  if (waiting.length)
+    await ctx.db.insert('releaseSends', {
+      workspaceId: feed.workspaceId,
+      projectId: feed.projectId,
+      until: Date.now() + SENDING_MS,
+    });
   await ctx.db.delete('releaseFeeds', feed._id);
 }
 

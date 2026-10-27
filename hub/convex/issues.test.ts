@@ -61,7 +61,7 @@ test('comments notify assignee and creator; view-only cannot comment or edit', a
   expect(seen).toMatchObject({ canEdit: false, canComment: false });
   await expect(client.mutation(api.issues.comment, { issueId: i.id, body: 'x' })).rejects.toThrow(/comment access to issues/);
   await expect(client.mutation(api.issues.update, { issueId: i.id, title: 'x' })).rejects.toThrow(/edit access to issues/);
-  await expect(client.mutation(api.issues.remove, { issueId: i.id })).rejects.toThrow(/edit access to issues/);
+  await expect(client.mutation(api.deleteForever.remove, { target: { kind: 'issue', id: i.id }, confirm: i.key })).rejects.toThrow(/edit access to issues/);
 });
 
 test('a creator whose issue access is revoked cannot delete the issue (ISSUE-1)', async () => {
@@ -71,12 +71,12 @@ test('a creator whose issue access is revoked cannot delete the issue (ISSUE-1)'
   const members = await owner.query(api.members.list, { workspaceId: ws });
   const priyaId = members.find((m) => m.member.name === 'Priya')!.member._id;
   await owner.mutation(api.members.setAccess, { memberId: priyaId, perms: view });
-  await expect(priya.mutation(api.issues.remove, { issueId: mine.id })).rejects.toThrow(/edit access to issues/);
+  await expect(priya.mutation(api.deleteForever.remove, { target: { kind: 'issue', id: mine.id }, confirm: mine.key })).rejects.toThrow(/edit access to issues/);
   expect(await owner.query(api.issues.get, { issueId: mine.id })).not.toBeNull();
   // The creator still can, once it can edit again.
   await owner.mutation(api.members.setAccess, { memberId: priyaId, perms: null });
   await owner.mutation(api.members.setAccess, { memberId: priyaId, projectId: vale, perms: { ...view, issues: 'edit' } });
-  await priya.mutation(api.issues.remove, { issueId: mine.id });
+  await priya.mutation(api.deleteForever.remove, { target: { kind: 'issue', id: mine.id }, confirm: mine.key });
   expect(await owner.query(api.issues.get, { issueId: mine.id })).toBeNull();
 });
 
@@ -172,7 +172,8 @@ test('deleting a busy issue removes all of its activity', async () => {
   await t.run(async (ctx) => {
     for (let n = 0; n < 600; n++) await ctx.db.insert('issueActivity', { issueId: i.id, authorId: priyaId, kind: 'comment', body: `Note ${n}` });
   });
-  await owner.mutation(api.issues.remove, { issueId: i.id });
+  await owner.mutation(api.deleteForever.remove, { target: { kind: 'issue', id: i.id }, confirm: i.key });
+  await t.finishAllScheduledFunctions(() => {});
   const left = await t.run((ctx) => ctx.db.query('issueActivity').withIndex('by_issueId', (q) => q.eq('issueId', i.id)).take(5));
   expect(left).toEqual([]);
 });
