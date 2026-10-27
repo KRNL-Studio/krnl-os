@@ -572,6 +572,16 @@ export default defineSchema({
     .index('by_projectId_and_number', ['projectId', 'number'])
     .index('by_issueId', ['issueId']),
 
+  // A key a project used to have (KOB-123). It stays that project's, so VAL-12 written before Vale became VLE still
+  // names Vale's issue 12, and no other project can take VAL. Deleting the project for good frees it.
+  retiredKeys: defineTable({
+    workspaceId: v.id('workspaces'),
+    projectId: v.id('projects'),
+    key: v.string(), // upper case, as project keys are
+  })
+    .index('by_workspaceId_and_key', ['workspaceId', 'key'])
+    .index('by_projectId_and_key', ['projectId', 'key']),
+
   // Comments and history on an issue, oldest first.
   // Descriptions an issue had before, newest revision last, so an overwrite can be undone.
   issueDescriptions: defineTable({

@@ -174,6 +174,7 @@ describe('what each root takes with it', () => {
       'releaseFeedQueue',
       'releaseFeeds',
       'releaseSends',
+      'retiredKeys',
       'roomCodes',
       'runs',
       'sites',

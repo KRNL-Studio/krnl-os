@@ -5,7 +5,7 @@ import { BrowserRouter } from 'react-router';
 import { ThemeProvider } from '@/lib/theme';
 import { ConvexProviderWithAuthKit } from './ConvexProviderWithAuthKit';
 import { ErrorBoundary } from './ErrorBoundary';
-import { Toaster } from '@/components/ui/sonner';
+import { AppToaster } from '@/shell/AppToaster';
 import { App } from './app/App';
 
 export function boot() {
@@ -20,7 +20,7 @@ export function boot() {
           <ConvexProviderWithAuthKit client={convex} useAuth={useAuth}>
             <BrowserRouter>
               <App />
-              <Toaster position="bottom-right" />
+              <AppToaster />
             </BrowserRouter>
           </ConvexProviderWithAuthKit>
         </AuthProvider>

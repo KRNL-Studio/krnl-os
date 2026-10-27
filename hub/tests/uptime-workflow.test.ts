@@ -74,10 +74,22 @@ const flag = (call: string[], name: string) => call[call.indexOf(name) + 1];
 
 test('it ships manual-only, with the schedule commented out and the reason given', () => {
   const text = workflowText(FILE);
-  expect(text).toMatch(/^on:\n {2}workflow_dispatch:\n {2}# schedule:\n {2}# {3}- cron: '\*\/15 \* \* \* \*'\n/m);
+  expect(text).toMatch(/^on:\n {2}workflow_dispatch:\n(?: {4}.*\n)+ {2}# schedule:\n {2}# {3}- cron: '\*\/15 \* \* \* \*'\n/m);
   expect(text).not.toMatch(/^\s*schedule:/m);
   expect(text).not.toMatch(/^\s*-\s*cron:/m);
   expect(text).toMatch(/Actions minutes/);
+});
+
+test('a run started by hand can check one more address, to prove an outage opens the issue (KOB-39)', () => {
+  const text = workflowText(FILE);
+  expect(text).toMatch(/^ {4}inputs:\n {6}also_check:\n(?: {8}.*\n)*? {8}required: false\n/m);
+  expect(text).toContain(`${HEALTH}\n        ${CHANGES}\n        \${{ inputs.also_check }}\n`);
+  // The address the input adds is checked like the others, and an empty one (a run without it) is skipped.
+  const dead = 'https://dead.example.invalid';
+  const extra = run('Check the addresses', { TARGETS: `${HEALTH}\n${CHANGES}\n${dead}\n`, FAILING: dead });
+  expect(extra.output).toBe(`down=${dead}`);
+  const none = run('Check the addresses', { TARGETS: `${HEALTH}\n${CHANGES}\n\n`, FAILING: '' });
+  expect(none.output).toBe('down=');
 });
 
 test('it needs no secrets, no checkout and nothing but the two public addresses', () => {

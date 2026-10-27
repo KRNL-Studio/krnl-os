@@ -972,7 +972,7 @@ const requestContext = (e: Exec) => ({
 function checkArgs(validator: any, args: any, path: FunctionPath) {
   if (validator.type === 'any') return;
   try {
-    validate(validator, args);
+    validate(validator, args, '', true);
   } catch (err) {
     throw new Error(`ArgumentValidationError: ${(err as Error).message} (in ${path.udfPath})`);
   }
