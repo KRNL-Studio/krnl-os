@@ -3,14 +3,17 @@
  *
  *   1. Writer: your own Claude (`claude -p`, on your subscription; a small model, no tools,
  *      nothing saved) reads a condensed session and writes a 2-3 line summary, a topic name,
- *      and the decisions and open work with the message each came from.
+ *      and the decisions and open work with the message each came from. Without Jev it also
+ *      answers kind and outcome, so those filters work for everyone.
  *   2. Judge: Jev (TypeSafe AI, your own key) answers typed questions in one ~200 ms call per
  *      session: kind, outcome, which topic it belongs to, whether each decision is real and
- *      each open item still open. Near-duplicate topic names are merged the same way.
+ *      each open item still open. Near-duplicate topic names are merged the same way. With a
+ *      key Jev's answers replace Claude's, including on sessions Claude labelled earlier.
  *   3. Cross-check: a newer decision that replaces an older one, and open work a later
- *      session finished.
+ *      session finished. Only with Jev.
  *
- * Answers carry Jev's confidence. Unsure ones are flagged in Atlas, never hidden.
+ * Jev's answers carry a confidence. Unsure ones are flagged in KRNL OS, never hidden. Claude's
+ * carry none.
  * Each step is resumable: the server knows which sessions still need it.
  */
 import fs from 'node:fs';
@@ -47,11 +50,16 @@ const overlap = (a, b) => {
 
 // ------------------------------------------------------------ the writer: your own Claude
 
-export function writerPrompt(s, topics = []) {
+const choices = (o) => Object.entries(o).map(([k, d]) => (d ? `"${k}" (${d})` : `"${k}"`)).join(', ');
+
+/** `label`: also ask for kind and outcome, from the lists Jev chooses from, when there is no Jev to judge them. */
+export function writerPrompt(s, topics = [], label = false) {
   return `${MARK}
 Below is a condensed coding-assistant conversation from project "${s.project}" (${s.count} messages; the ones shown are numbered). Write for a personal search index. Reply with ONLY a JSON object:
 {"summary": "2-3 short lines: what it was about and how it ended",
- "topic": "a 2-4 word Title Case topic name",
+ "topic": "a 2-4 word Title Case topic name",${label ? `
+ "kind": "what kind of work it mainly was, exactly one of: ${choices(KINDS)}",
+ "outcome": "how it ended, exactly one of: ${choices(OUTCOMES)}",` : ''}
  "decisions": [{"n": <number of the message where it was decided>, "text": "the decision, one sentence"}],
  "open": [{"n": <number>, "text": "work explicitly left undone or for later, one sentence"}]}
 At most 5 decisions and 5 open items; empty arrays when there are none. Never invent anything.
@@ -59,7 +67,8 @@ ${topics.length ? `Topics already in use in this project: ${topics.join('; ')}. 
 ${s.messages.map((m) => `[${m.seq}] ${m.role}: ${m.text.replace(/\s+/g, ' ')}`).join('\n')}`;
 }
 
-export function parseWriter(text, seqs) {
+/** `label`: read kind and outcome too. Only when they were asked for, so Claude's never stand in for Jev's. */
+export function parseWriter(text, seqs, label = false) {
   const raw = /\{[\s\S]*\}/.exec(text)?.[0];
   if (!raw) return null;
   let o;
@@ -71,7 +80,12 @@ export function parseWriter(text, seqs) {
   if (typeof o.summary !== 'string' || typeof o.topic !== 'string') return null;
   const near = (n) => seqs.reduce((b, s) => (Math.abs(s - n) < Math.abs(b - n) ? s : b), seqs[0] ?? 0);
   const items = (a, type) => (Array.isArray(a) ? a : []).filter((x) => typeof x?.text === 'string').slice(0, 5).map((x) => ({ type, seq: near(Number(x.n) || 0), text: x.text }));
-  return { summary: o.summary.trim(), topic: o.topic.trim().replace(/^["']|["']$/g, ''), items: [...items(o.decisions, 'decision'), ...items(o.open, 'open')] };
+  // Kind and outcome only as a pair, and only from the lists. Asked for and not given, the answer fails, so the session
+  // is asked again next round rather than saved with no labels and never picked up again.
+  const paired = Object.hasOwn(KINDS, o.kind) && Object.hasOwn(OUTCOMES, o.outcome);
+  if (label && !paired) return null;
+  const labels = label ? { kind: o.kind, outcome: o.outcome } : {};
+  return { summary: o.summary.trim(), topic: o.topic.trim().replace(/^["']|["']$/g, ''), ...labels, items: [...items(o.decisions, 'decision'), ...items(o.open, 'open')] };
 }
 
 /** One call to `claude -p`: small model, thinking off, no tools, no MCP, no memory files, nothing persisted. */
@@ -104,7 +118,19 @@ export function runClaude(prompt, { model = 'haiku', bin = 'claude' } = {}) {
   });
 }
 
-export async function writePhase({ call, limit = 1e9, concurrency = 3, run = runClaude, idleMs = 0, skip = new Set(), log = console.log }) {
+/** `label`: Claude answers kind and outcome too (when there is no Jev). */
+/** A hub from before KOB-57 refuses kind and outcome in `written`, and would drop the summaries with them: when it says
+ *  so, they are sent again without. */
+export async function sendWritten(call, written) {
+  try {
+    return await call('written', { written });
+  } catch (e) {
+    if (!written.some((w) => w.kind) || !/no field "(kind|outcome)"/.test(String(e?.message))) throw e;
+    return await call('written', { written: written.map((w) => Object.fromEntries(Object.entries(w).filter(([k]) => k !== 'kind' && k !== 'outcome'))) });
+  }
+}
+
+export async function writePhase({ call, limit = 1e9, concurrency = 3, run = runClaude, idleMs = 0, skip = new Set(), label = false, log = console.log }) {
   const stat = { done: 0, failed: 0, usd: 0, tokens: 0, ms: 0, failedIds: [] };
   const tried = new Set();
   while (stat.done + stat.failed < limit) {
@@ -115,9 +141,9 @@ export async function writePhase({ call, limit = 1e9, concurrency = 3, run = run
     await pool(batch, concurrency, async (s) => {
       tried.add(s.id);
       try {
-        const r = await run(writerPrompt(s, topics[s.project] || []));
-        const w = parseWriter(r.text, s.messages.map((m) => m.seq));
-        if (!w) throw new Error('unparseable answer');
+        const r = await run(writerPrompt(s, topics[s.project] || [], label));
+        const w = parseWriter(r.text, s.messages.map((m) => m.seq), label);
+        if (!w) throw new Error(label ? 'no summary, or no kind and outcome from the lists' : 'unparseable answer');
         written.push({ source: s.source, id: s.id, count: s.count, ...w });
         Object.assign(stat, { done: stat.done + 1, usd: stat.usd + r.usd, tokens: stat.tokens + r.tokens, ms: stat.ms + r.ms });
       } catch (e) {
@@ -126,7 +152,7 @@ export async function writePhase({ call, limit = 1e9, concurrency = 3, run = run
         log(`  writer skipped "${s.title.slice(0, 40)}": ${e.message}`);
       }
     });
-    if (written.length) await call('written', { written });
+    if (written.length) await sendWritten(call, written);
     log(`  wrote ${stat.done} summaries${stat.failed ? `, ${stat.failed} failed` : ''}`);
   }
   return stat;
@@ -318,7 +344,7 @@ export async function crossPhase({ call, jev, since = 0, log = console.log }) {
 export async function labelRound({ call, jevKey, idleMs, model = 'haiku', batch = 12, skip = new Set(), run = (p) => runClaude(p, { model }), jev = jevKey && jevClient(jevKey) }) {
   const t0 = Date.now();
   const quiet = () => {};
-  const w = await writePhase({ call, limit: batch, concurrency: 2, run, idleMs, skip, log: quiet });
+  const w = await writePhase({ call, limit: batch, concurrency: 2, run, idleMs, skip, label: !jev, log: quiet });
   const g = w.done ? await clusterPhase({ call, run, concurrency: 2, log: quiet }) : { projects: 0, sessions: 0 };
   let judged = 0;
   let cross = { pairs: 0, changed: 0 };
@@ -331,5 +357,5 @@ export async function labelRound({ call, jevKey, idleMs, model = 'haiku', batch 
 
 export const roundLine = (r) =>
   `labelled ${r.done} new or grown sessions: Claude ${Math.round(r.ms / 1000)}s ${r.tokens} tokens (~$${r.usd.toFixed(3)} list)${r.failed ? `, ${r.failed} failed` : ''}; ${r.grouped} regrouped; ` +
-  (r.jev ? `Jev ${r.jev.calls} calls ${r.jev.input + r.jev.output} tokens ${r.jev.calls ? Math.round(r.jev.ms / r.jev.calls) : 0} ms each, ${r.judged} judged, ${r.cross.pairs} pairs checked (${r.cross.changed} changed)` : 'no TypeSafe key, Jev skipped') +
+  (r.jev ? `Jev ${r.jev.calls} calls ${r.jev.input + r.jev.output} tokens ${r.jev.calls ? Math.round(r.jev.ms / r.jev.calls) : 0} ms each, ${r.judged} judged, ${r.cross.pairs} pairs checked (${r.cross.changed} changed)` : 'no TypeSafe key: kind and outcome from Claude, Jev skipped') +
   `; ${r.seconds.toFixed(0)}s`;

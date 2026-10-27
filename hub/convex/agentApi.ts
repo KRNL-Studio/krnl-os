@@ -950,6 +950,8 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
         ...(full || !m ? { text: n.preview } : {}),
         message: m ? await messageOut(ctx, m, look, full ? undefined : 400) : undefined,
         issue: n.issueId ? (await issueFor(ctx, me, n.issueId).then((i) => full ? issueOut(ctx, i, ac) : issueSummary(i)).catch(() => undefined)) : undefined,
+        // A page that names this agent (KOB-60): which one, for doc_read, and the block that names it.
+        ...(n.docId ? { docId: n.docId, blockId: n.blockId } : {}),
       });
     }
     const assigned = await ctx.db

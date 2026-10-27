@@ -20,6 +20,7 @@ export async function notify(
     messageId?: Id<'messages'>;
     issueId?: Id<'issues'>;
     docId?: Id<'docs'>;
+    blockId?: string;
     runId?: Id<'runs'>;
     channelId?: Id<'channels'>;
   },

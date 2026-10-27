@@ -326,6 +326,9 @@ export default defineSchema({
     lastWorkspaceId: v.optional(v.id('workspaces')),
     // The sign-in this account used before it moved to another WorkOS environment.
     previousTokenIdentifier: v.optional(v.string()),
+    // When this person's history watcher last said it was on (atlas-history.mjs watch), and whether it labels with
+    // their Claude and has a TypeSafe key for Jev to check the labels. Never the key itself.
+    historyWatch: v.optional(v.object({ at: v.number(), claude: v.boolean(), jev: v.boolean() })),
   })
     .index('by_tokenIdentifier', ['tokenIdentifier'])
     .index('by_email', ['email']),
@@ -1175,6 +1178,8 @@ export default defineSchema({
     messageId: v.optional(v.id('messages')),
     issueId: v.optional(v.id('issues')),
     docId: v.optional(v.id('docs')),
+    // The block of the page a mention is in (KOB-60): the page opens there.
+    blockId: v.optional(v.string()),
     runId: v.optional(v.id('runs')),
     channelId: v.optional(v.id('channels')),
     readAt: v.optional(v.number()),
@@ -1209,7 +1214,8 @@ export default defineSchema({
     // A helper thread (subagent, `codex exec`) rather than a conversation you had: kept, tagged, tied to its parent's sourceId.
     automated: v.optional(v.boolean()),
     parent: v.optional(v.string()),
-    // Labels, written by the user's own Claude and judged by Jev (see atlas-history-label.mjs).
+    // Labels, written by the user's own Claude and judged by Jev (see atlas-history-label.mjs). Without Jev, Claude
+    // answers kind and outcome too, with no confidence.
     summary: v.optional(v.string()),
     heading: v.optional(v.string()), // a short name from the writer, shown instead of the first message
     clusteredAt: v.optional(v.number()), // when the project's topics were last grouped
@@ -1218,6 +1224,7 @@ export default defineSchema({
     outcome: v.optional(v.string()),
     conf: v.optional(v.object({ kind: v.number(), outcome: v.number(), topic: v.number() })),
     flagged: v.optional(v.boolean()), // a label Jev was unsure of
+    labelledBy: v.optional(v.union(v.literal('claude'), v.literal('jev'))), // who answered kind and outcome
     writtenAt: v.optional(v.number()),
     labeledCount: v.optional(v.number()), // messageCount when the summary was written
     judgedAt: v.optional(v.number()),

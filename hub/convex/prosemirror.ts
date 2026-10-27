@@ -15,6 +15,7 @@ import schema from './schema';
 import { checkDocument, documentSchema, documentBlocks, documentMarkdown, parseDocument } from './lib/document';
 import { EDIT_SESSION_MS, RECENT_HISTORY_MS, type RevisionKind } from './lib/revisions';
 import { searchTail } from './lib/knowledge';
+import { notifyMentions } from './lib/docMentions';
 export { EDIT_SESSION_MS } from './lib/revisions';
 
 export const prosemirrorSync = new ProsemirrorSync<string>(components.prosemirrorSync);
@@ -105,6 +106,9 @@ export async function recordDocument(
   const doc = accepted ?? (await liveDocument(ctx, docId)).doc;
   const markdown = documentMarkdown(doc);
   const blocks = documentBlocks(doc);
+  // Whoever this change names with @ more often than before hears of it once (KOB-60). A restore puts back what was
+  // written before, so it names nobody anew: those people were told when it was first written.
+  if (options.kind !== 'restore') await notifyMentions(ctx, row, row.blocks, blocks, createdBy);
   // The revision number still advances on every change, so expectedRevision guards stay exact.
   const revision = (row.revision ?? 0) + 1;
   const now = Date.now();

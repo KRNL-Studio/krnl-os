@@ -27,7 +27,7 @@ const BlockNoteRender = lazy(() => import('./BlockNoteRender').then((m) => ({ de
 export type DocEditorHandle = {
   /** Resolves once every local edit has been acknowledged by the server; rejects if that takes too long. */
   flush: () => Promise<void>;
-  /** Scrolls a heading block into view. */
+  /** Scrolls a block into view: a heading from the outline, or a mention's block from the inbox. */
   jump: (blockId: string) => void;
   /** Puts the caret in the page body. */
   focus: () => void;
@@ -305,7 +305,9 @@ function inlineText(content: unknown): string {
     .trim();
 }
 
-function scrollToBlock(editor: DocumentEditor, blockId: string) {
+/** Scrolls to a block. The editor's view loads after it, so a page opened at a block waits for it a little. */
+function scrollToBlock(editor: DocumentEditor, blockId: string, tries = 180) {
   const element = editor.domElement?.querySelector<HTMLElement>(`[data-id="${CSS.escape(blockId)}"]`);
-  glideIntoView(element, { block: 'start' });
+  if (element) glideIntoView(element, { block: 'start' });
+  else if (tries > 0) requestAnimationFrame(() => scrollToBlock(editor, blockId, tries - 1));
 }

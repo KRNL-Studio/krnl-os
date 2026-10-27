@@ -16,6 +16,7 @@ taken from the running app; when one stops matching, fix the file.
 | Error reports | [errors.md](errors.md) | `inbox` (made to fail) | Boundary shown, reported, row read back, recovers |
 | Dev mode: pencil, pins, issue screenshots | [devmode.md](devmode.md) | project `/devmode` | Connect cross-site, pin, read back; edges; phone and dark |
 | Export: workspace and personal ZIP | [export.md](export.md) | `settings` + `/export` | Workspace and personal ZIP, unzipped and checked; cancel; reload and resume; phone |
+| History | [history.md](history.md) | `history` | Setup until the watcher reports; Claude's labels found by the filters; "Labelled by your Claude" and "Checked by Jev"; phone |
 | Leave a workspace | [leave.md](leave.md) | `settings` | Sole owner stopped; co-owner added; leave through the dialog; key revoked and message kept, read back as both people; phone |
 
 `atlas-verify.mjs dogfood [--phone]` runs the checked-in issue, named agent/run, chat and
