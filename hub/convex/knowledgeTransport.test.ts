@@ -268,9 +268,14 @@ test('public rich calls reject another supplied workspace, invalid metadata, and
     'knowledge_export',
     'knowledge_restore',
   ]) {
-    expect(
-      await call(action, { id: page.id, workspaceId: foreign, markdown: 'Denied', expectedRevision: page.revision }),
-    ).toMatchObject({ status: 404, error: { code: 'not_found' } });
+    // Each with only fields it takes: one it does not take is refused before anything else (KOB-9).
+    const takes = ['doc_read', 'doc_write', 'doc_restore', 'knowledge_restore'].includes(action) ? { id: page.id } : {};
+    const writes = ['doc_write', 'knowledge_import', 'knowledge_restore'].includes(action) ? { markdown: 'Denied' } : {};
+    const revision = ['doc_write', 'doc_restore', 'knowledge_restore'].includes(action) ? { expectedRevision: page.revision } : {};
+    expect(await call(action, { workspaceId: foreign, ...takes, ...writes, ...revision })).toMatchObject({
+      status: 404,
+      error: { code: 'not_found' },
+    });
   }
   expect(await call('doc_write', { id: page.id, markdown: 'Denied', expectedRevision: -1 })).toMatchObject({
     status: 400,

@@ -25,7 +25,7 @@ import {
 } from './rowLayout';
 import { PropertyIcon } from './PropertyIcon';
 import { BulkBar } from './BulkActions';
-import { toggleChecked } from './bulk';
+import { useChecked } from '@/lib/selection';
 import {
   automatic,
   displayValue,
@@ -119,8 +119,7 @@ export function TableGrid({
   const [resizeWidths, setResizeWidths] = useState<Record<string, number>>({});
   // No cell is active until the grid is clicked or reached by keyboard, so a fresh table shows no controls.
   const [engaged, setEngaged] = useState(false);
-  const [checked, setChecked] = useState<Set<string>>(new Set());
-  const checkAnchor = useRef<number | null>(null);
+  const { checked, toggle, all, clear: clearChecked } = useChecked();
   const resizing = useRef(false);
   // Titles are measured in the loaded font, so the layout is redone once the fonts arrive.
   const [fontEpoch, setFontEpoch] = useState(0);
@@ -246,17 +245,12 @@ export function TableGrid({
   // Checked rows that are still loaded; an archived row drops out of the count by itself.
   const checkable = rows.filter((r) => !r.contextOnly);
   const checkedRows = checkable.filter((r) => checked.has(r._id));
-  const toggleCheck = (index: number, range: boolean) => {
-    // Read the anchor now: the state updater runs later, after the anchor has moved to this row.
-    const anchor = checkAnchor.current;
-    const ids = rows.map((r) => (r.contextOnly ? '' : r._id));
-    setChecked((current) => toggleChecked(current, ids, index, anchor, range));
-    checkAnchor.current = index;
-  };
-  const clearChecked = () => {
-    setChecked(new Set());
-    checkAnchor.current = null;
-  };
+  const toggleCheck = (index: number, range: boolean) =>
+    toggle(
+      rows.map((r) => (r.contextOnly ? '' : r._id)),
+      index,
+      range,
+    );
   const allChecked = checkable.length > 0 && checkedRows.length === checkable.length;
   const bulkBar = checkedRows.length > 0 && (
     <BulkBar
@@ -504,7 +498,7 @@ export function TableGrid({
                       ref={(input) => {
                         if (input) input.indeterminate = checkedRows.length > 0 && !allChecked;
                       }}
-                      onChange={() => (allChecked ? clearChecked() : setChecked(new Set(checkable.map((r) => r._id))))}
+                      onChange={() => (allChecked ? clearChecked() : all(checkable.map((r) => r._id)))}
                     />
                   </label>
                 )}

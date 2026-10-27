@@ -100,6 +100,8 @@ async function describe(look: ReturnType<typeof lookups>, n: Doc<'notifications'
   if (issue) projectId = issue.projectId;
   else if (channel) projectId = channel.projectId;
   else if (doc) projectId = doc.projectId;
+  // A notice for several issues (KOB-52) opens where the first is; its reader can see each (seesNotice).
+  else if (n.issueIds?.length) projectId = (await look.issue(n.issueIds[0]))?.projectId;
   return {
     n,
     actor: actor ? { name: actor.name, kind: actor.kind } : undefined,
@@ -222,17 +224,23 @@ async function moveToDone(ctx: MutationCtx, n: Doc<'notifications'>, at: number)
 export const markManyDone = mutation({
   args: { workspaceId: v.id('workspaces'), ids: v.array(v.id('notifications')) },
   returns: v.number(),
-  handler: async (ctx, { workspaceId, ids }) => {
-    const me = await requireMember(ctx, workspaceId);
-    if (ids.length > BULK_LIMIT) fail('bad_request', `At most ${BULK_LIMIT} items at once`);
-    const now = Date.now();
-    for (const id of ids) {
-      const n = await ctx.db.get('notifications', id);
-      if (n && n.recipientId === me._id && !n.doneAt) await moveToDone(ctx, n, now);
-    }
-    return now;
-  },
+  handler: async (ctx, { workspaceId, ids }) => (await markManyDoneFor(ctx, await requireMember(ctx, workspaceId), ids)).at,
 });
+
+/** markManyDone for the app and the agent API's done: the stamp to undo it by, and how many moved. */
+export async function markManyDoneFor(ctx: MutationCtx, me: Doc<'members'>, ids: Id<'notifications'>[]) {
+  if (ids.length > BULK_LIMIT) fail('bad_request', `At most ${BULK_LIMIT} items at once`);
+  const at = Date.now();
+  let moved = 0;
+  for (const id of ids) {
+    const n = await ctx.db.get('notifications', id);
+    if (n && n.recipientId === me._id && !n.doneAt) {
+      await moveToDone(ctx, n, at);
+      moved++;
+    }
+  }
+  return { at, moved };
+}
 
 /** Mark up to 200 of the caller's items read at once. */
 export const markManyRead = mutation({

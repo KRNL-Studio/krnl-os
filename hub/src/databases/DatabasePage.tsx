@@ -56,6 +56,7 @@ import {
   type ViewRequest,
   type ViewResult,
   type ViewType,
+  DATABASE_NAME_MAX,
 } from '../../shared/databases';
 import './databases.css';
 import './tableViews.css';
@@ -478,6 +479,7 @@ function DatabaseName({ databaseId, name, readOnly }: { databaseId: Id<'database
       aria-label="Database name"
       className="db-title"
       value={draft}
+      maxLength={DATABASE_NAME_MAX}
       readOnly={readOnly}
       onFocus={() => {
         editing.current = true;

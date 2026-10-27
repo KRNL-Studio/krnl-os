@@ -19,29 +19,6 @@ export function bulkBatches<Row extends string>(rowIds: readonly Row[], edit: Bu
   return batches;
 }
 
-/**
- * Checks or unchecks the row at `index`. With `range` (Shift), every row from the last one clicked
- * to this one takes this row's new state, as in a file list.
- */
-export function toggleChecked(
-  checked: ReadonlySet<string>,
-  ids: readonly string[],
-  index: number,
-  anchor: number | null,
-  range: boolean,
-): Set<string> {
-  const next = new Set(checked);
-  const on = !checked.has(ids[index]);
-  const from = range && anchor !== null ? Math.min(anchor, index) : index;
-  const to = range && anchor !== null ? Math.max(anchor, index) : index;
-  for (let i = from; i <= to; i++) {
-    if (ids[i] === undefined) continue;
-    if (on) next.add(ids[i]);
-    else next.delete(ids[i]);
-  }
-  return next;
-}
-
 /** Properties a bulk edit can set: typed values, not the title, automatic ones, files or relations. */
 export const bulkEditable = (property: Property) =>
   property.type !== 'title' && !automatic(property.type) && !['files', 'relation'].includes(property.type);

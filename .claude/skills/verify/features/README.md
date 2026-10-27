@@ -7,7 +7,7 @@ taken from the running app; when one stops matching, fix the file.
 | Feature | File | Named route | Journey proven |
 |---|---|---|---|
 | Product releases | [releases.md](releases.md) | project `/releases` | Link, capture, draft, approve, send, receipts |
-| Issues: create, triage, open, filter, sort, saved views | [issues.md](issues.md) | `issues` | Create from the list; filters, sort and saved views (`issues/filters.mjs`, desktop and phone) |
+| Issues: create, triage, open, filter, sort, saved views, bulk changes | [issues.md](issues.md) | `issues` | Create from the list; filters, sort and saved views (`issues/filters.mjs`, desktop and phone); changing many at once (`issues/bulk.mjs`, desktop and phone) |
 | Project chat | [chat.md](chat.md) | `chat` | Send a message |
 | Knowledge pages | [knowledge.md](knowledge.md) | `knowledge`, `doc` | Edit a page body |
 | Boards | [boards.md](boards.md) | `boards`, `board` | Rename a board |

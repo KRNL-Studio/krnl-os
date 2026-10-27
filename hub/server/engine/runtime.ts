@@ -442,7 +442,8 @@ async function announce(tx: Tx | null) {
 }
 
 /** Scoped batch lookup after the app has checked the database ACL and validated keys. */
-export async function databaseRowsFor(databaseId: string, properties: Property[], selector: { rowIds?: string[]; keyProperty?: string; keyValues?: unknown[] }) {
+/** Live rows of a database, by id or by a key property. `withArchived` also finds archived ones, to restore them. */
+export async function databaseRowsFor(databaseId: string, properties: Property[], selector: { rowIds?: string[]; keyProperty?: string; keyValues?: unknown[]; withArchived?: boolean }) {
   const e = current();
   const values: any[] = [databaseId];
   let selection: string;
@@ -452,7 +453,7 @@ export async function databaseRowsFor(databaseId: string, properties: Property[]
     selection = `(doc->'values'->$2::text) = any(select value from jsonb_array_elements($3::text::jsonb))`;
   } else throw new Error('Invalid row lookup');
   addTo(e.root.reads, `id:${databaseId}`, 'databaseRows');
-  const rows = await dbOf(e).unsafe(`select id, creation_time, doc from ${D()} where tbl = 'databaseRows' and doc->>'databaseId' = $1 and doc->'archived' = 'false'::jsonb and ${selection} limit 1001`, values);
+  const rows = await dbOf(e).unsafe(`select id, creation_time, doc from ${D()} where tbl = 'databaseRows' and doc->>'databaseId' = $1 ${selector.withArchived ? '' : `and doc->'archived' = 'false'::jsonb`} and ${selection} limit 1001`, values);
   if (rows.length > 1000) throw new Error('Key matches too many rows');
   return rows.map((r) => ({ ...r.doc, _id: r.id, _creationTime: Number(r.creation_time) }));
 }

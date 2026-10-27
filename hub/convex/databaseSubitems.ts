@@ -37,6 +37,8 @@ export async function setParentFor(
   batchId: string,
 ) {
   const database = await databaseFor(ctx, me, databaseId, 'edit');
+  // A move sets the row's edited time and by, which a conversion may have staged already, as an edit does.
+  if (database.conversion) fail('conflict', 'A property is being converted. Try again when it finishes.');
   const row = await ctx.db.get('databaseRows', rowId);
   if (!row || row.archived || row.databaseId !== databaseId) fail('not_found', 'No such row');
   const parent = parentId ? await ctx.db.get('databaseRows', parentId) : null;

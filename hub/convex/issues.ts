@@ -9,9 +9,9 @@ import { directoryOf } from './lib/directory';
 import { visibleFolder } from './folders';
 import { mentionIds, plain } from './lib/mentions';
 import { notify } from './lib/notify';
-import { onAgentAddressed } from './lib/agentHooks';
+import { onAgentAddressed, onAgentGivenIssues } from './lib/agentHooks';
 import { takeVisible } from './lib/scan';
-import { addActivity } from './lib/issueActivity';
+import { addActivity, touchIssue } from './lib/issueActivity';
 import { cleanFilter, matchesFilter } from '../shared/issueView';
 import { openQueueJob } from './lib/workQueueState';
 
@@ -271,7 +271,7 @@ export const activity = query({
   },
 });
 
-async function nextRank(ctx: QueryCtx, projectId: Id<'projects'>, status: Status) {
+export async function nextRank(ctx: QueryCtx, projectId: Id<'projects'>, status: Status) {
   const last = await ctx.db
     .query('issues')
     .withIndex('by_projectId_and_status_and_rank', (q) => q.eq('projectId', projectId).eq('status', status))
@@ -281,7 +281,7 @@ async function nextRank(ctx: QueryCtx, projectId: Id<'projects'>, status: Status
 }
 
 /** Someone an issue can be given to: in the workspace, and able to see the issue where it is filed. */
-async function validAssignee(ctx: QueryCtx, project: Doc<'projects'>, folderId: Id<'folders'> | undefined, id: Id<'members'> | undefined) {
+export async function validAssignee(ctx: QueryCtx, project: Doc<'projects'>, folderId: Id<'folders'> | undefined, id: Id<'members'> | undefined) {
   if (!id) return undefined;
   const m = await ctx.db.get('members', id);
   if (!m || m.workspaceId !== project.workspaceId || m.removed) fail('bad_request', 'That person is not in this workspace');
@@ -316,7 +316,87 @@ export const assignable = query({
   },
 });
 
-async function tellAssignee(ctx: MutationCtx, me: Doc<'members'>, issue: Doc<'issues'>, key: string, assignee: Doc<'members'>) {
+/** What a change to many issues at once tells people. `tellAll` sends it when the change is done: one item each,
+ *  rather than one an issue (KOB-52). */
+export type Told = {
+  assigned: { assignee: Doc<'members'>; issue: Doc<'issues'>; key: string }[];
+  done: { issue: Doc<'issues'>; key: string }[];
+};
+
+/** `items` by `key`, each group in the order it came. */
+function grouped<T, K>(items: T[], key: (t: T) => K) {
+  const out = new Map<K, T[]>();
+  for (const t of items) out.set(key(t), [...(out.get(key(t)) ?? []), t]);
+  return out;
+}
+
+/** How many issues one item names by key; the rest are counted. */
+const KEYS_NAMED = 10;
+
+/** Keys to quote in one item: the first ten, and how many more. */
+function keysText(keys: string[]) {
+  return keys.length > KEYS_NAMED
+    ? `${keys.slice(0, KEYS_NAMED).join(', ')} and ${keys.length - KEYS_NAMED} more`
+    : keys.join(', ');
+}
+
+/** The issues an item names by key, so the inbox shows it only to someone who can still see each (access.ts, seesNotice). */
+const named = (items: { issue: Doc<'issues'> }[]) => items.slice(0, KEYS_NAMED).map((t) => t.issue._id);
+
+/** How many runs `tellAll` starts: one for each place an agent's newly given issues are in (onAgentGivenIssues). */
+export function runsToStart(me: Doc<'members'>, told: Told) {
+  const given = told.assigned.filter((t) => t.assignee.kind === 'agent' && t.assignee._id !== me._id && !openQueueJob(t.issue));
+  return new Set(given.map((t) => `${t.assignee._id}/${t.issue.projectId}/${t.issue.folderId ?? ''}`)).size;
+}
+
+/** Each person given issues hears once, and an agent given several gets one run for them (onAgentGivenIssues).
+ *  Whoever filed issues now done hears once. One issue is told as it is when changed alone. With `runs` false
+ *  (an Undo), an agent given its issues back is told in its inbox and starts no run nobody asked for. */
+export async function tellAll(ctx: MutationCtx, me: Doc<'members'>, told: Told, runs = true) {
+  const assigned = grouped(told.assigned, (t) => t.assignee._id);
+  for (const given of assigned.values()) {
+    const { assignee } = given[0];
+    if (given.length === 1) {
+      await tellAssignee(ctx, me, given[0].issue, given[0].key, assignee, runs);
+      continue;
+    }
+    await notify(ctx, assignee._id, {
+      workspaceId: me.workspaceId,
+      kind: 'assigned',
+      actorId: me._id,
+      title: `${given.length} issues`,
+      preview: `${me.name} assigned ${assignee._id === me._id ? 'themselves' : 'you'} ${keysText(given.map((t) => t.key))}`,
+      issueIds: named(given),
+    });
+    if (runs && assignee.kind === 'agent' && assignee._id !== me._id)
+      await onAgentGivenIssues(ctx, { agent: assignee, by: me, issues: given.map((t) => t.issue).filter((i) => !openQueueJob(i)) });
+  }
+  const done = grouped(
+    told.done.filter((t) => t.issue.creatorId !== me._id),
+    (t) => t.issue.creatorId,
+  );
+  for (const [creatorId, all] of done) {
+    const creator = await ctx.db.get('members', creatorId);
+    if (!creator || creator.removed) continue;
+    // Only the issues they can still see are counted: a count must not tell of one they cannot.
+    const theirs = access(ctx, creator);
+    const finished: typeof all = [];
+    for (const t of all) if (await theirs.can(t.issue, 'issues', 'view')) finished.push(t);
+    if (!finished.length) continue;
+    const one = finished.length === 1 ? finished[0] : null;
+    await notify(ctx, creatorId, {
+      workspaceId: me.workspaceId,
+      kind: 'comment',
+      actorId: me._id,
+      title: one ? `${one.key} ${one.issue.title}` : `${finished.length} of your issues are done`,
+      preview: one ? `${me.name} marked it done` : `${me.name} marked ${keysText(finished.map((t) => t.key))} done`,
+      issueId: one?.issue._id,
+      issueIds: one ? undefined : named(finished),
+    });
+  }
+}
+
+async function tellAssignee(ctx: MutationCtx, me: Doc<'members'>, issue: Doc<'issues'>, key: string, assignee: Doc<'members'>, runs = true) {
   await notify(ctx, assignee._id, {
     workspaceId: issue.workspaceId,
     kind: 'assigned',
@@ -325,7 +405,7 @@ async function tellAssignee(ctx: MutationCtx, me: Doc<'members'>, issue: Doc<'is
     preview: `${me.name} assigned this to ${assignee._id === me._id ? 'themselves' : 'you'}`,
     issueId: issue._id,
   });
-  if (assignee.kind === 'agent' && assignee._id !== me._id && !openQueueJob(issue)) await onAgentAddressed(ctx, { agent: assignee, by: me, issueId: issue._id });
+  if (runs && assignee.kind === 'agent' && assignee._id !== me._id && !openQueueJob(issue)) await onAgentAddressed(ctx, { agent: assignee, by: me, issueId: issue._id });
 }
 
 export type CreateIssueArgs = {
@@ -432,8 +512,16 @@ export type UpdateIssueArgs = {
   labels?: string[];
 };
 
-/** Change an issue as a member. Each visible change is written to the activity. */
-export async function updateIssue(ctx: MutationCtx, me: Doc<'members'>, issueId: Id<'issues'>, a: UpdateIssueArgs, fromQueue = false) {
+/** Change an issue as a member. Each visible change is written to the activity. With `told`, whoever should hear of it
+ *  is noted there for `tellAll`, so a change to many issues tells each person once. */
+export async function updateIssue(
+  ctx: MutationCtx,
+  me: Doc<'members'>,
+  issueId: Id<'issues'>,
+  a: UpdateIssueArgs,
+  fromQueue = false,
+  told?: Told,
+) {
   const issue = await ctx.db.get('issues', issueId);
   if (!issue || issue.workspaceId !== me.workspaceId) fail('not_found', 'No such issue');
   await assertCanAt(ctx, me, issue, 'issues', 'edit', 'issue');
@@ -486,7 +574,7 @@ export async function updateIssue(ctx: MutationCtx, me: Doc<'members'>, issueId:
   }
   if (a.labels !== undefined) {
     const next = cleanLabels(a.labels);
-    if (next.join() !== issue.labels.join()) {
+    if (next.length !== issue.labels.length || next.some((l, i) => l !== issue.labels[i])) {
       patch.labels = next;
       changes.push(next.length ? `set labels to ${next.join(', ')}` : 'removed the labels');
     }
@@ -497,6 +585,11 @@ export async function updateIssue(ctx: MutationCtx, me: Doc<'members'>, issueId:
 
   const updated = (await ctx.db.get('issues', issueId))!;
   const key = `${project.key}-${issue.number}`;
+  if (told) {
+    if (newAssignee) told.assigned.push({ assignee: newAssignee, issue: updated, key });
+    if (patch.status === 'done') told.done.push({ issue: updated, key });
+    return;
+  }
   if (newAssignee) await tellAssignee(ctx, me, updated, key, newAssignee);
   // Whoever filed it hears when it is finished.
   if (patch.status === 'done' && issue.creatorId !== me._id) {
@@ -663,27 +756,43 @@ export const move = mutation({
   handler: async (ctx, { issueId, status, before, after }) => {
     const issue = await ctx.db.get('issues', issueId);
     if (!issue) fail('not_found', 'No such issue');
-    const me = await requireMember(ctx, issue.workspaceId);
-    await assertCanAt(ctx, me, issue, 'issues', 'edit', 'issue');
-    const above = before ? await beside(ctx, issue, before, status) : null;
-    const below = after ? await beside(ctx, issue, after, status) : null;
-    if (status !== issue.status) await updateIssue(ctx, me, issueId, { status });
-    // A filtered board shows only some cards, so the cards dropped between may have hidden ones
-    // between them. The card goes right after the one above (or right before the one below), between
-    // it and its real neighbour, so it never lands on a hidden card's rank.
-    const [upper, lower] = above
-      ? [above, await neighbour(ctx, issue, above, true)]
-      : below
-        ? [await neighbour(ctx, issue, below, false), below]
-        : [null, null];
-    if (!upper && !lower) return null;
-    const rank = !upper ? lower.rank - 1024 : !lower ? upper.rank + 1024 : (upper.rank + lower.rank) / 2;
-    // Halving runs out of floating-point room after about 40 drops into one gap. Then the column is renumbered.
-    if ((!upper || upper.rank < rank) && (!lower || rank < lower.rank)) await ctx.db.patch('issues', issueId, { rank });
-    else await reorder(ctx, issue, status, upper);
+    await moveIssueFor(ctx, await requireMember(ctx, issue.workspaceId), issue, status, before, after);
     return null;
   },
 });
+
+/** Puts an issue in a column, just below the card `before` or just above the card `after`, as a drag on
+ *  the board does. The app and the agent API both move cards with it. */
+export async function moveIssueFor(
+  ctx: MutationCtx,
+  me: Doc<'members'>,
+  issue: Doc<'issues'>,
+  status: Status,
+  before?: Id<'issues'>,
+  after?: Id<'issues'>,
+) {
+  const issueId = issue._id;
+  await assertCanAt(ctx, me, issue, 'issues', 'edit', 'issue');
+  const above = before ? await beside(ctx, issue, before, status) : null;
+  const below = after ? await beside(ctx, issue, after, status) : null;
+  if (status !== issue.status) await updateIssue(ctx, me, issueId, { status });
+  // A filtered board shows only some cards, so the cards dropped between may have hidden ones
+  // between them. The card goes right after the one above (or right before the one below), between
+  // it and its real neighbour, so it never lands on a hidden card's rank.
+  const [upper, lower] = above
+    ? [above, await neighbour(ctx, issue, above, true)]
+    : below
+      ? [await neighbour(ctx, issue, below, false), below]
+      : [null, null];
+  if (!upper && !lower) return;
+  // Dropped back where it was: nothing has changed, so nothing is recorded, and an Undo from before still applies.
+  if (status === issue.status && (!upper || upper.rank < issue.rank) && (!lower || issue.rank < lower.rank)) return;
+  const rank = !upper ? lower.rank - 1024 : !lower ? upper.rank + 1024 : (upper.rank + lower.rank) / 2;
+  // Halving runs out of floating-point room after about 40 drops into one gap. Then the column is renumbered.
+  if ((!upper || upper.rank < rank) && (!lower || rank < lower.rank)) await ctx.db.patch('issues', issueId, { rank });
+  else await reorder(ctx, issue, status, upper);
+  await touchIssue(ctx, issueId);
+}
 
 export async function commentOn(ctx: MutationCtx, me: Doc<'members'>, issueId: Id<'issues'>, body: string) {
   const issue = await ctx.db.get('issues', issueId);
