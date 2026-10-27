@@ -410,22 +410,33 @@ export const answered = internalMutation({
     if ((a.ok || !a.again) && (await ctx.db.get('releaseSends', a.sendId)))
       await ctx.db.delete('releaseSends', a.sendId);
     const row = await ctx.db.get('releaseFeedQueue', a.queueId);
-    if (!row || row.state !== 'waiting') return null;
-    // A try a newer one followed is done with once it answers, unless it got the change there: the newer one's answer
-    // decides, so two tries refused during one change to the link count once and cannot stop it between them.
-    if (!a.ok && row.sendId && row.sendId !== a.sendId) return null;
+    if (!row) return null;
+    // A change that got there is done with, whichever try took it, even after a newer try's refusal stopped it.
+    if (a.ok) {
+      await ctx.db.delete('releaseFeedQueue', row._id);
+      await note(ctx, row.feedId, { at: a.at, ok: true, message: a.message });
+      return null;
+    }
+    if (row.state !== 'waiting') return null;
+    // A try a newer one followed is done with once it answers: the newer one's answer decides.
+    if (row.sendId && row.sendId !== a.sendId) return null;
     let message = a.message;
     const relinks = row.relinks ?? 0;
-    const changing = a.ok || a.again || relinks >= RELINKS ? undefined : await linkChanging(ctx, row.feedId, a.used);
-    if (a.ok) await ctx.db.delete('releaseFeedQueue', row._id);
-    else if (changing !== undefined) {
+    const changing = a.again ? undefined : await linkChanging(ctx, row.feedId, a.used);
+    if (changing && changing.change === row.relinkedFor) {
+      // Another try refused during a change to the link it already goes again for, such as a late job begun after the
+      // sweep's: that change counts once, and it still goes again once the change is done.
+      await ctx.db.patch('releaseFeedQueue', row._id, { due: Date.now() + changing.wait + LEASE });
+      message = `${a.message} Its link to what changed? was changing, so it goes again with the new one.`;
+    } else if (changing && relinks < RELINKS) {
       // Refused while its product's token was being replaced, or with a token since replaced: re-enabling a product
       // revokes its old token before saving the new one. It goes again with the new one and counts as no try.
       await ctx.db.patch('releaseFeedQueue', row._id, {
-        due: Date.now() + changing + LEASE,
+        due: Date.now() + changing.wait + LEASE,
         relinks: relinks + 1,
+        relinkedFor: changing.change,
       });
-      await ctx.scheduler.runAfter(changing, internal.releaseFeeds.forward, { queueId: row._id });
+      await ctx.scheduler.runAfter(changing.wait, internal.releaseFeeds.forward, { queueId: row._id });
       message = `${a.message} Its link to what changed? was changing, so it goes again with the new one.`;
     } else if (a.again && row.tries < RETRIES.length) {
       await ctx.db.patch('releaseFeedQueue', row._id, {
@@ -435,15 +446,19 @@ export const answered = internalMutation({
       await ctx.scheduler.runAfter(RETRIES[row.tries], internal.releaseFeeds.forward, { queueId: row._id });
       message = `${a.message} Trying again ${RETRY_WORDS[row.tries]}.`;
     } else await ctx.db.patch('releaseFeedQueue', row._id, { state: 'stopped' });
-    await note(ctx, row.feedId, { at: a.at, ok: a.ok, message });
+    await note(ctx, row.feedId, { at: a.at, ok: false, message });
     return null;
   },
 });
 
 /** How long until a change can go again with its product's link as it now is, when that link is being replaced or
- *  was replaced after the try began: until the change to it is done, or now. Undefined when it is the same link, or
- *  one that cannot be read. */
-async function linkChanging(ctx: MutationCtx, feedId: Id<'releaseFeeds'>, used: string) {
+ *  was replaced after the try began, and which change to the link that is: until the change is done, or now.
+ *  Undefined when it is the same link, or one that cannot be read. */
+async function linkChanging(
+  ctx: MutationCtx,
+  feedId: Id<'releaseFeeds'>,
+  used: string,
+): Promise<{ wait: number; change: string } | undefined> {
   const feed = await ctx.db.get('releaseFeeds', feedId);
   const project = feed && (await liveProject(ctx, feed.projectId));
   if (!feed || !project) return undefined;
@@ -451,10 +466,12 @@ async function linkChanging(ctx: MutationCtx, feedId: Id<'releaseFeeds'>, used: 
   // finds the product by its address, or one an earlier version began.
   const held = project.whatChangedLease;
   if (held && held.until > Date.now() && (!held.productId || held.productId === feed.productId))
-    return held.until - Date.now();
+    return { wait: held.until - Date.now(), change: `lease ${held.id}` };
   const link = linksOf(project).find((l) => l.productId === feed.productId);
   const open = link && opened(link.credential, project._id);
-  return open && 'token' in open && (await destination(link.origin, open.token)) !== used ? 0 : undefined;
+  if (!open || !('token' in open)) return undefined;
+  const now = await destination(link.origin, open.token);
+  return now !== used ? { wait: 0, change: `link ${now}` } : undefined;
 }
 
 /** Sends again every change a repository stopped trying to send to the product. Owners and admins only. */
@@ -477,6 +494,7 @@ export const retry = mutation({
         state: 'waiting',
         tries: 0,
         relinks: 0,
+        relinkedFor: undefined,
         due: Date.now() + LEASE,
       });
       await ctx.scheduler.runAfter(0, internal.releaseFeeds.forward, { queueId: row._id });

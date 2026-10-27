@@ -727,8 +727,10 @@ export default defineSchema({
     // When a waiting change is next due to be sent: its try, or its retry, plus time for that try to finish. A try that
     // was lost (its job failed with the server) is sent again by the sweep once this has passed.
     due: v.number(),
-    // How many times it went again because its product's token was being replaced (KOB-35), at most RELINKS.
+    // How many times it went again because its product's token was being replaced (KOB-35), at most RELINKS, and the
+    // change to the link it last went again for, so that change counts once however many tries it refused.
     relinks: v.optional(v.number()),
+    relinkedFor: v.optional(v.string()),
     // Its latest try. A late job and the sweep's try in its place can both be on their way, and only the latest one's
     // refusal decides what happens next.
     sendId: v.optional(v.id('releaseSends')),
