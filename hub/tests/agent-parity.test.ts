@@ -1,0 +1,215 @@
+// Everything a person does in the app, an agent can do through the agent API and its MCP tools (KOB-9). On
+// 24 Oct no step of connecting 15 repositories to what changed? could be done by an agent: each needed a form
+// filled in Rohit's own browser. So every mutation and action the browser calls is listed here once:
+// - AGENT: the MCP tool that does the same;
+// - PEOPLE: kept to people on purpose, with the reason;
+// - TO_BUILD: what KOB-9 still has to add. It only shrinks, and KOB-9 is done when it is empty.
+// A new call in src/ fails here until it is put in one of them.
+import fs from 'node:fs';
+import path from 'node:path';
+import { expect, test } from 'vitest';
+import { createTools } from '../public/agent/atlas-tools.mjs';
+
+const SRC = path.join(__dirname, '..', 'src');
+const files = (dir: string): string[] =>
+  fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) return files(p);
+    return /\.tsx?$/.test(e.name) && !/\.test\.tsx?$/.test(e.name) ? [p] : [];
+  });
+/** Every `module.function` the browser runs: through the hooks, or a client's own mutation or action call. */
+const called = new Set(
+  files(SRC).flatMap((f) =>
+    [
+      ...fs.readFileSync(f, 'utf8').matchAll(/(?:use(?:Mutation|Action)|\.(?:mutation|action))\(\s*api\.(\w+)\.(\w+)/g),
+    ].map((m) => `${m[1]}.${m[2]}`),
+  ),
+);
+
+/** The tool an agent uses for the same thing. */
+const AGENT: Record<string, string> = {
+  'boards.addMedia': 'board_image',
+  'boards.appendOps': 'board_edit',
+  'boards.create': 'board_create',
+  'boards.uploadUrl': 'board_image',
+  'channels.create': 'channel_add',
+  'databases.create': 'db_create',
+  'databases.ensurePage': 'db_row_page',
+  'databases.rowsAdd': 'db_rows_add',
+  'databases.rowsUpdate': 'db_rows_update',
+  'databaseSheets.load': 'db_import_sheet',
+  'docs.create': 'doc_write',
+  'docs.restore': 'doc_restore',
+  'docs.write': 'doc_write',
+  'folders.create': 'folder_add',
+  'folders.file': 'file',
+  'inbox.markManyDone': 'done',
+  'inbox.setDone': 'done',
+  'issues.comment': 'issue_comment',
+  'issues.create': 'issue_add',
+  'issues.move': 'issue_update',
+  'issues.update': 'issue_update',
+  'knowledge.exportPage': 'knowledge_export',
+  'knowledge.importDocument': 'knowledge_import',
+  'knowledge.move': 'doc_move',
+  'knowledge.updateMetadata': 'doc_metadata',
+  'messages.deliver': 'post',
+  'messages.remove': 'delete_message',
+  'messages.resolve': 'resolve',
+  'projects.create': 'project_add',
+  'runs.start': 'summon',
+  'workQueue.claim': 'issue_update',
+  'workQueue.submit': 'work_result',
+};
+
+/** Kept to people on purpose. Each reason says why an agent should not, or need not, do it. */
+const PEOPLE: Record<string, string> = {
+  'agents.archiveAgent':
+    "Who may act in a workspace is a person's choice. An agent that could archive, restore or make agents could change who it works alongside, or make itself another name.",
+  'agents.createAgent':
+    "Who may act in a workspace is a person's choice. An agent that could make agents could give itself another name with other instructions.",
+  'agents.requestKitUpdate': "Asks a device's owner to update its kit; the kit on that device does the update itself.",
+  'agents.restoreAgent':
+    "Who may act in a workspace is a person's choice. Restoring an agent an owner put away is that owner's decision.",
+  'boards.saveSnapshot':
+    "The browser folds the operations it has already drawn into the board's snapshot so boards open quickly. Agents send operations, and the next browser to open the board folds them in.",
+  'databaseForms.publish':
+    "Turning on a form's public link puts it on the open web, which a person decides. db_forms lists forms and says so.",
+  'databaseForms.watch': 'Whether a person hears about new responses is their own notification setting.',
+  'databaseImports.addChunk':
+    'The browser sends a file import in chunks. Agents add rows directly, 500 a call, with db_rows_add, or import a sheet with db_import_sheet.',
+  'databaseImports.cancel': 'Stops a file import a person started in their browser.',
+  'databaseImports.run': 'Runs a file import a person started in their browser. Agents add rows with db_rows_add.',
+  'databaseImports.start':
+    "Starts a file import from a person's browser. Agents add rows with db_rows_add or import a sheet with db_import_sheet.",
+  'databases.undo':
+    "Undoes a batch from the toast that follows it. An agent's writes share one undo batch that a person can undo.",
+  'devmode.connect':
+    "Approves one person's browser to pin on one site and gives its token once. The browser being trusted is the person's own.",
+  'github.connectUrl':
+    "Installing the GitHub App on a GitHub account happens on GitHub, signed in as that account's owner.",
+  'historyWeb.ingestMine':
+    "A person uploads their own history from their browser. A device uploads its own with the kit's history import.",
+  'inbox.markManyRead':
+    'Read and unread are how a person works through their inbox. An agent marks what it handled with done.',
+  'inbox.markRead':
+    'Read and unread are how a person works through their inbox. An agent marks what it handled with done.',
+  'inbox.restoreDone': "Undoes a person's own “mark all done” from its toast.",
+  'inbox.snooze':
+    'Snoozing is a person putting an item off until later. An agent leaves an item open, or marks it done.',
+  'inbox.unsnooze':
+    'Snoozing is a person putting an item off until later. An agent leaves an item open, or marks it done.',
+  'issueViews.remove': "A person's own saved filters for the issues page. Agents pass filters to issues on each call.",
+  'issueViews.rename': "A person's own saved filters for the issues page. Agents pass filters to issues on each call.",
+  'issueViews.save': "A person's own saved filters for the issues page. Agents pass filters to issues on each call.",
+  'keys.revoke':
+    'Revoking a key cuts a device off. A person does that where they can see which device it is, and an agent cannot cut off others or keep its own key alive.',
+  'keys.startPairing':
+    'Connecting a device makes a key. The person runs setup on the device; an agent that could mint keys could widen its own reach.',
+  'linkPreview.fetchPreview':
+    "Fetches a link's title and picture for the editor's preview card. Agents read links themselves.",
+  'mcpOAuth.consent':
+    "Connecting a remote MCP client is the person's own consent. An agent must never grant itself access.",
+  'mcpOAuth.revoke':
+    "Disconnecting a remote MCP client is the person's own choice, made where they can see which client it is.",
+  'members.leave': 'A person leaves a workspace for themselves. Nobody, agents included, leaves on their behalf.',
+  'rooms.enter': 'A person joins a workspace with a room code. An agent already belongs to its workspace.',
+  'runLimits.update':
+    "A device's owner sets who may start runs on it and how many. An agent changing them could raise its own limits.",
+  'runs.release':
+    "The device's owner lets go of a run stuck on their device. The runner releases its own runs with run_update.",
+  'runs.releaseDevice':
+    "The device's owner lets go of every run stuck on their device. The runner releases its own runs with run_update.",
+  'users.ensure':
+    "Creates or refreshes the signed-in person's user record from their browser session. Agents sign in with keys.",
+  'users.rename': "A person's own name is theirs to set. An agent's name comes from its device or the Agents page.",
+  'whatChanged.command':
+    "The Releases page's way through to what changed?, approving and publishing included. Agents get named tools instead and never approve or publish a release.",
+  'workQueue.configure':
+    "A project's queue rules (owners, budgets, dependencies) are a person's to set. An agent could otherwise widen its own budget.",
+  'workQueue.recover': 'Recovering a queue job is human-only by design: work_result says so.',
+  'workQueue.review':
+    "Reviewing a queue job is human-only by design: an agent never reviews work, its own or another's.",
+  'workspaces.create': 'A person makes a workspace and becomes its owner. An agent belongs to one.',
+  'workspaces.visit': "Remembers the page a person's browser was last on, so the app reopens there.",
+};
+
+/** What KOB-9 has still to give agents. Each entry says what is missing. */
+const TO_BUILD: Record<string, string> = {
+  'boards.update': 'rename, archive and restore a board',
+  'databaseForms.remove': 'delete a form',
+  'databaseForms.save': 'make and change a form',
+  'databasePages.comment': 'comment on a database row',
+  'databasePages.removeComment': 'delete a comment on a database row',
+  'databaseSubitems.add': 'add a sub-item under a row',
+  'databaseSubitems.setParent': 'move a row under another, or to the top',
+  'databaseTemplates.configure': "set a database's default template",
+  'databaseTemplates.duplicate': 'duplicate a template',
+  'databaseTemplates.remove': 'delete a template',
+  'databaseTemplates.save': 'make and change a template',
+  'databases.appendFiles': 'attach files to a row',
+  'databases.cancelConversion': "stop a property's type change",
+  'databases.convertProperty': "change a property's type",
+  'databases.deleteView': 'delete a saved view',
+  'databases.prepareView': 'make and change a saved view',
+  'databases.properties': 'rename, reorder and remove properties (db_property_add only adds)',
+  'databases.saveView': 'make and change a saved view',
+  'databases.update': 'rename, archive and restore a database',
+  'devmode.archiveSite': 'Dev mode sites: remove one',
+  'devmode.saveSite': 'Dev mode sites: add and change one',
+  'docs.update': 'rename, archive and restore a doc, and set its icon and font',
+  'filesAccess.detach': 'remove an attachment from a doc',
+  'folders.move': 'move a folder',
+  'folders.remove': 'delete a folder',
+  'folders.rename': 'rename a folder',
+  'folders.setAccess': 'restrict a folder to some members',
+  'github.availableRepos': 'GitHub: list the repositories the installation can reach',
+  'github.importIssues': "GitHub: copy a repository's open issues into a project",
+  'github.linkRepo': 'GitHub: connect a repository to a project',
+  'github.setAutomation': 'GitHub: set what pull requests do to issues',
+  'issues.remove': 'delete an issue (KOB-35 brings delete_forever, which takes docs, databases and boards)',
+  'github.unlinkRepo': 'GitHub: disconnect a repository',
+  'members.remove': 'Roles: remove someone from the workspace',
+  'members.setAccess': 'Roles: set what someone can reach in a project',
+  'members.setRole': "Roles: change someone's role",
+  'messages.edit': 'edit one of its own messages',
+  'messages.shareMention': 'let someone a message mentioned into its channel',
+  'projects.update': 'rename, archive and restore a project, and change its key',
+  'rooms.createCode': 'Invites: make a room code',
+  'rooms.revokeCode': 'Invites: revoke a room code',
+  'runs.cancel': 'cancel a queued or running run it started',
+  'whatChanged.captureIssue': 'Releases: capture a finished issue for the changelog',
+  'whatChanged.enable': 'Releases: turn on releases for a project',
+  'whatChanged.link': 'Releases: link a project to an existing product',
+  'whatChanged.products': 'Releases: list the products a project could link to',
+  'whatChanged.unlink': 'Releases: unlink a project',
+  'workspaces.update': 'Workspace settings: change them',
+};
+
+const lists = { AGENT, PEOPLE, TO_BUILD };
+
+test('every mutation and action the app calls is listed exactly once', () => {
+  const unlisted = [...called].filter((f) => !Object.values(lists).some((l) => f in l)).sort();
+  expect(unlisted, 'Put each in AGENT (with the tool that does it), PEOPLE (with why) or TO_BUILD').toEqual([]);
+  const twice = [...called].filter((f) => Object.values(lists).filter((l) => f in l).length > 1);
+  expect(twice).toEqual([]);
+});
+
+test('nothing is listed that the app no longer calls', () => {
+  const stale = Object.values(lists)
+    .flatMap((l) => Object.keys(l))
+    .filter((f) => !called.has(f))
+    .sort();
+  expect(stale, 'Remove these: the app no longer calls them').toEqual([]);
+});
+
+test('each tool named in AGENT is in the MCP catalogue', () => {
+  const tools = new Set(createTools().map((t: { action: string }) => t.action));
+  const missing = Object.entries(AGENT).filter(([, tool]) => !tools.has(tool));
+  expect(missing).toEqual([]);
+});
+
+test('each reason says why', () => {
+  const thin = Object.entries(PEOPLE).filter(([, why]) => why.length < 40 || !why.endsWith('.'));
+  expect(thin).toEqual([]);
+});
