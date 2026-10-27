@@ -29,6 +29,10 @@ const LABEL = '[\\p{L}\\p{N}](?:[\\p{L}\\p{N}-]{0,61}[\\p{L}\\p{N}])?';
 const EMAIL = new RegExp(`^${ATOM}(?:\\.${ATOM})*@${LABEL}(?:\\.${LABEL})+$`, 'u');
 export const validEmail = (value: string) => value.length <= 254 && EMAIL.test(value);
 
+/** A formula's bindings: names to property ids, every one text. */
+const textIds = (x: unknown) =>
+  x == null || (typeof x === 'object' && !Array.isArray(x) && Object.values(x).every((id) => typeof id === 'string'));
+
 export function validateProperties(properties: Property[]) {
   if (
     !Array.isArray(properties) ||
@@ -54,6 +58,8 @@ export function validateProperties(properties: Property[]) {
     if (p.type === 'formula') {
       if (!s?.formula || !['number', 'text', 'date', 'checkbox'].includes(s.formula.resultType))
         fail('bad_request', 'Choose a formula result type');
+      if (typeof s.formula.expression !== 'string' || !textIds(s.formula.bindings) || !textIds(s.formula.relatedBindings))
+        fail('bad_request', 'Invalid formula');
       try {
         const dependencies = formulaDependencies(parseFormula(s.formula.expression));
         if (
@@ -70,10 +76,16 @@ export function validateProperties(properties: Property[]) {
       p.type === 'rollup' &&
       (!s?.rollup ||
         !rollupOperations.includes(s.rollup.operation) ||
+        (s.rollup.propertyId != null && typeof s.rollup.propertyId !== 'string') ||
         !properties.some((q) => q.id === s.rollup?.relationId && q.type === 'relation'))
     )
       fail('bad_request', 'Choose a relation and rollup operation');
-    if (p.type === 'relation' && (!s?.relation || typeof s.relation.databaseId !== 'string'))
+    if (
+      p.type === 'relation' &&
+      (!s?.relation ||
+        typeof s.relation.databaseId !== 'string' ||
+        (s.relation.pairedPropertyId != null && typeof s.relation.pairedPropertyId !== 'string'))
+    )
       fail('bad_request', 'Choose a relation database');
     if (s?.format && !['plain', 'comma', 'currency', 'percent'].includes(s.format))
       fail('bad_request', 'Invalid number format');
@@ -84,6 +96,13 @@ export function validateProperties(properties: Property[]) {
       (s?.min != null && s.max != null && s.min > s.max)
     )
       fail('bad_request', 'Invalid number bounds');
+    // A flag that is not true or false can read as the opposite of what it says: the text "false" is true.
+    for (const flag of ['relative', 'hideWhenEmpty', 'pinned']) {
+      const value = (s as Record<string, unknown> | undefined)?.[flag];
+      if (value != null && typeof value !== 'boolean') fail('bad_request', `${flag} is true or false`);
+    }
+    if (s?.relation?.twoWay != null && typeof s.relation.twoWay !== 'boolean') fail('bad_request', 'twoWay is true or false');
+    if (s?.prefix != null && typeof s.prefix !== 'string') fail('bad_request', 'An ID prefix is text');
     if (s?.prefix && s.prefix.length > 30) fail('bad_request', 'ID prefix is too long');
     if (s?.options) {
       if (
@@ -308,9 +327,10 @@ export function validateConfig(properties: Property[], config: ViewConfig & { to
     if (id && property(id).type !== 'date') fail('bad_request', 'Choose a date property');
   if (config.settings?.dateProperty && config.settings.dateProperty === config.settings.endDateProperty)
     fail('bad_request', 'Choose different start and end properties');
-  if (config.settings?.timelineZoom && !['day', 'week', 'month', 'quarter'].includes(config.settings.timelineZoom))
+  // Null is a setting left unset, as the app reads it, so a view saved with one still saves. Anything else,
+  // false or an empty text included, is checked: a timeline zoomed to false drew at NaN.
+  if (config.settings?.timelineZoom != null && !['day', 'week', 'month', 'quarter'].includes(config.settings.timelineZoom))
     fail('bad_request', 'Invalid timeline zoom');
-  // Null is a setting left unset, as the app reads it, so a view saved with one still saves.
   if (config.settings?.timelineTable != null && typeof config.settings.timelineTable !== 'boolean')
     fail('bad_request', 'Invalid timeline table');
   // A gallery with another card size worked out its columns as NaN.

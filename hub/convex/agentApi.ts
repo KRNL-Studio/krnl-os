@@ -1979,6 +1979,8 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
 
   async board_update(ctx, me, a) {
     const archived = bool(a, 'archived');
+    // Read here too, as boardFor reads it: a restore by id never reaches boardFor.
+    str(a, 'project');
     // An archived board is found by its id alone, to restore it, and only where this agent could see it.
     const id = ctx.db.normalizeId('boards', need(a, 'id'));
     const shelved = id && archived === false ? await ctx.db.get('boards', id) : null;

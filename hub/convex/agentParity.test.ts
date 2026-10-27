@@ -1468,6 +1468,22 @@ test('a misspelt property setting, a second thing to file, an option id another 
   expect(await schema()).toEqual(before);
   await call('codex@test', 'db_property_add', { database, property: { name: 'Stage', type: 'status', settings: { options: ['Open'], pinned: true } } });
   await expect(call('codex@test', 'db_property_update', { database, property: 'Stage', settings: { hideWhenEmty: false } })).rejects.toThrow(/not hideWhenEmty/);
+  // A flag is true or false, for a person as for an agent: the text "false" read as true.
+  await expect(call('codex@test', 'db_property_update', { database, property: 'Stage', settings: { hideWhenEmpty: 'false' } })).rejects.toThrow(
+    /hideWhenEmpty is true or false/,
+  );
+  await expect(call('codex@test', 'db_property_add', { database, property: { name: 'Due', type: 'date', settings: { relative: 'false' } } })).rejects.toThrow(
+    /relative is true or false/,
+  );
+  await expect(
+    owner.mutation(api.databases.properties, {
+      databaseId: database,
+      properties: [...(await schema()).map((p: any) => (p.name === 'Stage' ? { ...p, settings: { ...p.settings, pinned: 1 } } : p))],
+    }),
+  ).rejects.toThrow(/pinned is true or false/);
+  await expect(
+    call('codex@test', 'db_property_add', { database, property: { name: 'Total', type: 'formula', settings: { formula: { expression: '1', resultType: 'number', bindings: { x: 5 } } } } }),
+  ).rejects.toThrow(/Invalid formula/);
   expect(await call('codex@test', 'db_property_update', { database, property: 'Stage', settings: { hideWhenEmpty: false } })).toEqual(
     expect.arrayContaining([expect.objectContaining({ name: 'Stage', settings: expect.objectContaining({ hideWhenEmpty: false, pinned: true }) })]),
   );
@@ -1496,6 +1512,11 @@ test('a misspelt property setting, a second thing to file, an option id another 
   const board = await owner.mutation(api.boards.create, { workspaceId, name: 'Map' });
   await expect(call('codex@test', 'doc_update', { id: page, project: false, title: 'Renamed' })).rejects.toThrow(/project must be text/);
   await expect(call('codex@test', 'board_update', { id: board, project: {}, name: 'Renamed' })).rejects.toThrow(/project must be text/);
+  // A restore finds an archived board by its id alone, and still reads project first.
+  await call('codex@test', 'board_update', { id: board, archived: true });
+  await expect(call('codex@test', 'board_update', { id: board, archived: false, project: { unknown: true } })).rejects.toThrow(/project must be text/);
+  expect(await t.run(async (ctx: any) => (await ctx.db.get('boards', board)).archived)).toBe(true);
+  await call('codex@test', 'board_update', { id: board, archived: false });
   expect(await t.run(async (ctx: any) => [(await ctx.db.get('docs', page)).title, (await ctx.db.get('boards', board)).name])).toEqual(['Plan', 'Map']);
 });
 
@@ -1511,12 +1532,43 @@ test('a view saved with a setting left null still saves, a filter page takes its
     await ctx.db.patch('databaseViews', view, { config: { ...saved.config, settings: { cardSize: null, calendarMode: null, timelineTable: null, showEmptyGroups: null } } });
   });
   expect(await call('codex@test', 'db_view_save', { database, view: 'Cards', name: 'All cards' })).toMatchObject({ name: 'All cards' });
+  // Anything else is checked: a timeline zoomed to false drew at NaN.
+  await expect(call('codex@test', 'db_view_save', { database, name: 'Plan', type: 'timeline', settings: { timelineZoom: false } })).rejects.toThrow(/Invalid timeline zoom/);
+  // A condition a filter does not have is refused, not left out to show more than was asked for.
+  await expect(
+    call('codex@test', 'db_view_save', {
+      database,
+      name: 'Open',
+      filters: { op: 'and', filters: [{ property: 'Name', op: 'not_empty' }], exclude: { property: 'Name', op: 'equals', value: 'Secret' } },
+    }),
+  ).rejects.toThrow(/A filter group takes op, filters; not exclude/);
+  await expect(call('codex@test', 'db_query', { database, filters: { property: 'Name', op: 'equals', value: 'x', negate: true } })).rejects.toThrow(
+    /A filter takes property, propertyId, op, value; not negate/,
+  );
+  await expect(call('codex@test', 'db_query', { database, sorts: [{ property: 'Name', direction: 'asc', nulls: 'last' }] })).rejects.toThrow(/not nulls/);
+  expect((await t.run(async (ctx: any) => ctx.db.query('databaseViews').collect())).map((v: any) => v.name)).not.toEqual(
+    expect.arrayContaining(['Open']),
+  );
 
   await call('codex@test', 'db_rows_add', { database, rows: [{ Name: 'One' }, { Name: 'Two' }, { Name: 'Three' }] });
   const page = await call('codex@test', 'db_rows_update', { database, filters: { property: 'Name', op: 'not_empty' }, values: { Name: 'Seen' }, limit: 2 });
   expect(page.cursor).toEqual(expect.any(String));
   const names = await t.run(async (ctx: any) => (await ctx.db.query('databaseRows').collect()).filter((r: any) => r.databaseId === database).map((r: any) => Object.values(r.values)[0]));
   expect(names.filter((n: unknown) => n === 'Seen')).toHaveLength(2);
+  // Every update changes edited time, so pages sorted by it would visit a row again: more than a page is refused.
+  await call('codex@test', 'db_property_add', { database, property: { name: 'Edited', type: 'edited_time' } });
+  await expect(
+    call('codex@test', 'db_rows_update', { database, filters: { property: 'Name', op: 'not_empty' }, sorts: [{ property: 'Edited', direction: 'asc' }], values: { Name: 'Again' }, limit: 1 }),
+  ).rejects.toThrow(/changes the sort of more rows than one page holds/);
+
+  // A row is not moved while a property is converted: the move sets what the conversion staged.
+  await call('codex@test', 'db_property_add', { database, property: { name: 'Kind', type: 'text' } });
+  await call('codex@test', 'db_rows_add', { database, rows: Array.from({ length: 101 }, (_, i) => ({ Name: `Bug ${i}` })) });
+  const [parent, child] = (await call('codex@test', 'db_rows_add', { database, rows: [{ Name: 'Parent' }, { Name: 'Child' }] })).ids;
+  const going = await call('codex@test', 'db_property_convert', { database, property: 'Kind', type: 'select' });
+  expect(going.done).toBe(false);
+  await expect(call('codex@test', 'db_row_move', { database, row: child, parent })).rejects.toThrow(/A property is being converted/);
+  await call('codex@test', 'db_property_convert_cancel', { database });
 
   await owner.mutation(api.projects.create, { workspaceId, name: 'Launch' });
   const add = (name: string, parent?: string) => call('codex@test', 'folder_add', { project: 'Launch', name, parent });

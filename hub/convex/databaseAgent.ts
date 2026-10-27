@@ -157,10 +157,13 @@ function choiceFor(property: Property, entry: unknown, members: Doc<'members'>[]
 function filterFor(properties: Property[], raw: unknown, members: Doc<'members'>[], depth = 0): Filter {
   if (depth > 8) fail('bad_request', 'Too many filter groups');
   const filter = object(raw);
+  // A misspelt or unknown condition is refused: left out, it widened what a view shows and an update reaches.
   if (filter.op === 'and' || filter.op === 'or') {
+    onlyKnown(filter, 'A filter group', ['op', 'filters']);
     if (!Array.isArray(filter.filters) || filter.filters.length > 100) fail('bad_request', 'Invalid filter group');
     return { op: filter.op, filters: filter.filters.map((f) => filterFor(properties, f, members, depth + 1)) };
   }
+  onlyKnown(filter, 'A filter', ['property', 'propertyId', 'op', 'value']);
   const property = propertyFor(properties, filter.property ?? filter.propertyId);
   const op = text(filter.op, 'Filter condition') as Exclude<Filter, { filters: Filter[] }>['op'];
   if (op === 'any_of' || op === 'none_of') {
@@ -185,7 +188,7 @@ function requestFor(properties: Property[], a: Args, members: Doc<'members'>[]):
       ? undefined
       : (Array.isArray(a.sorts) && a.sorts.length <= 10 ? a.sorts : fail('bad_request', 'Use at most ten sorts')).map(
           (s) => {
-            const sort = object(s);
+            const sort = onlyKnown(s, 'A sort', ['property', 'propertyId', 'direction']);
             return {
               propertyId: propertyFor(properties, sort.property ?? sort.propertyId).id,
               direction: text(sort.direction, 'Sort direction') as 'asc' | 'desc',
@@ -937,8 +940,12 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
     : await queryFor(ctx, me, database._id, request!);
   if (ids && page.rows.length !== ids.length) fail('not_found', 'A row is unavailable in this database');
   // Later pages are found by sort position. An update that moves rows along the sort would make the
-  // next page revisit or skip rows, so a multi-page selection cannot change its own sort property.
-  if (request && page.cursor !== null && Object.keys(common ?? {}).some((id) => request.sorts?.some((s) => s.propertyId === id)))
+  // next page revisit or skip rows, so a multi-page selection cannot change its own sort property: one it
+  // sets, or one every update changes by itself (edited time and by), or a formula or rollup that may read either.
+  const moves = (id: string) =>
+    id in (common ?? {}) ||
+    ['edited_time', 'edited_by', 'formula', 'rollup'].includes(database.properties.find((p) => p.id === id)?.type ?? '');
+  if (request && page.cursor !== null && request.sorts?.some((s) => moves(s.propertyId)))
     fail('bad_request', 'This update changes the sort of more rows than one page holds. Sort by another property or update fewer rows.');
   const batchId = a.batch_id === undefined ? crypto.randomUUID() : text(a.batch_id, 'Batch ID');
   if (dryRun || page.rows.length > 50) {
