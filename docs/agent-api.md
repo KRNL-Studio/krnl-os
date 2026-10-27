@@ -16,6 +16,10 @@ owner's history.
 | --- | --- | --- | --- |
 | [`db_list`](#db_list) | reads | read | yes |
 | [`db_templates`](#db_templates) | reads | read | yes |
+| [`db_template_save`](#db_template_save) | writes | no | yes |
+| [`db_template_duplicate`](#db_template_duplicate) | writes | no | yes |
+| [`db_template_delete`](#db_template_delete) | writes | no | yes |
+| [`db_templates_set`](#db_templates_set) | writes | no | yes |
 | [`db_forms`](#db_forms) | reads | read | yes |
 | [`db_schema`](#db_schema) | reads | read | yes |
 | [`db_query`](#db_query) | reads | read | yes |
@@ -97,6 +101,45 @@ List database templates with their names, default status and body page IDs. Use 
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |
 | `database` | string | yes | Database ID from db_list. |
+
+## db_template_save
+
+Make a database template, or change one (template). name and values are its presets as {propertyName:value}, read as db_rows_add reads row values; @today, @now and @me are filled in when it is used. Write its page with doc_write and the pageId from db_templates. Needs edit access to docs.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `database` | string | yes | Database ID from db_list. |
+| `template` | string | no | Template name or ID from db_templates. |
+| `name` | string | no |  |
+| `values` | object | no |  |
+
+## db_template_duplicate
+
+Copy a database template, with its page and the files on it.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `database` | string | yes | Database ID from db_list. |
+| `template` | string | yes | Template name or ID from db_templates. |
+
+## db_template_delete
+
+Delete a database template. Rows made from it stay as they are.
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `database` | string | yes | Database ID from db_list. |
+| `template` | string | yes | Template name or ID from db_templates. |
+
+## db_templates_set
+
+Set the template new rows start from (default; null for none), or the order templates are listed in (order: every template once).
+
+| Argument | Type | Required | What it is |
+| --- | --- | --- | --- |
+| `database` | string | yes | Database ID from db_list. |
+| `default` | string or null | no | Template name or ID, or null. |
+| `order` | list of string | no |  |
 
 ## db_forms
 

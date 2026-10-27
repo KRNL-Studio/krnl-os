@@ -331,3 +331,57 @@ test('an agent adds rows under another and moves rows between levels, as sub-ite
   await expect(call('codex@test', 'db_row_move', { database, row: venue, parent: null })).rejects.toThrow(/edit access to docs/);
   expect(await parentOf(venue)).toBe(launch);
 });
+
+test('an agent makes, changes, copies, orders and deletes database templates, with presets by property name', async () => {
+  const t = setup();
+  const { owner, workspaceId, call, memberId } = await workspace(t, 'Rohit', 'KRNL');
+  const database = await owner.mutation(api.databases.create, { workspaceId, name: 'Bugs' });
+  await call('codex@test', 'db_property_add', { database, property: { name: 'Due', type: 'date' } });
+  await call('codex@test', 'db_property_add', { database, property: { name: 'Owner', type: 'person' } });
+
+  const { id: bug } = await call('codex@test', 'db_template_save', {
+    database,
+    name: 'Bug report',
+    values: { Name: 'Bug: ', Due: '@today', Owner: '@me' },
+  });
+  await call('codex@test', 'db_template_save', { database, name: 'Idea', values: {} });
+  const listed = await call('codex@test', 'db_templates', { database });
+  expect(listed.map((x: any) => [x.name, x.presets])).toEqual([
+    ['Bug report', { Name: 'Bug: ', Due: { start: '@today' }, Owner: ['@me'] }],
+    ['Idea', {}],
+  ]);
+
+  // A row made from it fills in the tokens for whoever makes it.
+  await call('codex@test', 'db_templates_set', { database, default: 'Bug report', order: ['Idea', 'Bug report'] });
+  const {
+    ids: [row],
+  } = await call('claude@test', 'db_rows_add', { database, rows: [{}] });
+  const values = (await t.run(async (ctx: any) => ctx.db.get('databaseRows', row))).values;
+  const props = (await t.run(async (ctx: any) => ctx.db.get('databases', database))).properties;
+  const id = (name: string) => props.find((p: any) => p.name === name).id;
+  expect(values[id('Owner')]).toEqual([await memberId('claude@test')]);
+  expect(values[id('Due')]).toEqual({ start: new Date().toISOString().slice(0, 10) });
+  expect((await call('codex@test', 'db_templates', { database })).map((x: any) => [x.name, x.default])).toEqual([
+    ['Idea', false],
+    ['Bug report', true],
+  ]);
+
+  expect(await call('codex@test', 'db_template_save', { database, template: bug, name: 'Bug' })).toEqual({ id: bug });
+  const copy = await call('codex@test', 'db_template_duplicate', { database, template: 'Bug' });
+  expect(copy.name).toBe('Bug copy');
+  await expect(call('codex@test', 'db_template_save', { database, name: 'Idea' })).rejects.toThrow(/unique template name/);
+  await expect(call('codex@test', 'db_templates_set', { database, order: ['Idea'] })).rejects.toThrow(/every template once/);
+  await expect(call('codex@test', 'db_template_save', { database, name: 'Auto', values: { Missing: 1 } })).rejects.toThrow(
+    /No property Missing/,
+  );
+  expect(await call('codex@test', 'db_template_delete', { database, template: 'Bug' })).toEqual({ ok: true });
+  expect((await call('codex@test', 'db_templates', { database })).map((x: any) => x.name)).toEqual(['Idea', 'Bug copy']);
+  expect((await t.run(async (ctx: any) => ctx.db.get('databases', database))).defaultTemplateId).toBeUndefined();
+
+  await owner.mutation(api.members.setAccess, {
+    memberId: await memberId('codex@test'),
+    perms: { chat: 'edit', issues: 'edit', docs: 'comment', boards: 'edit', agents: 'edit' },
+  });
+  await expect(call('codex@test', 'db_template_delete', { database, template: 'Idea' })).rejects.toThrow(/edit access to docs/);
+  await expect(call('codex@test', 'db_templates_set', { database, default: null })).rejects.toThrow(/edit access to docs/);
+});

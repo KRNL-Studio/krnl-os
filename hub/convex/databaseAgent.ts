@@ -98,6 +98,20 @@ function valuesFor(properties: Property[], input: unknown, members: Doc<'members
   }
   return validateValues(properties, values);
 }
+/** A template's presets from {propertyName: value}, read as row values are. @today, @now and @me stay as written, for
+ *  the template to fill in when it is used, in the shape the app's template editor saves them. */
+function presetsFor(properties: Property[], input: unknown, members: Doc<'members'>[], hasToken: (text: string) => boolean): Values {
+  const values: Values = {};
+  for (const [name, value] of Object.entries(object(input))) {
+    const property = propertyFor(properties, name);
+    if (automatic(property.type)) fail('bad_request', 'Automatic properties cannot be preset');
+    if (typeof value === 'string' && hasToken(value))
+      values[property.id] =
+        property.type === 'date' ? { start: value.trim() } : property.type === 'person' && value.trim() === '@me' ? ['@me'] : value;
+    else values[property.id] = valueFor(property, value, members);
+  }
+  return values;
+}
 function choiceFor(property: Property, entry: unknown, members: Doc<'members'>[]): string {
   const name = text(entry, 'Filter value').trim();
   if (['person', 'created_by', 'edited_by'].includes(property.type))
@@ -254,17 +268,51 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
     };
   }
   const write =
-    ['db_update', 'db_rows_add', 'db_rows_update', 'db_row_move', 'db_property_add'].includes(action) ||
+    ['db_update', 'db_rows_add', 'db_rows_update', 'db_row_move', 'db_property_add', 'db_template_save', 'db_template_duplicate', 'db_template_delete', 'db_templates_set'].includes(action) ||
     (action === 'db_row_page' && (a.markdown !== undefined || a.blocks !== undefined));
   const { database, members } = await context(ctx, me, a, write);
   if (action === 'db_templates') {
     const { listTemplatesFor } = await import('./databaseTemplates');
+    const named = (id: string) => database.properties.find((p) => p.id === id)?.name ?? id;
     return (await listTemplatesFor(ctx, me, database._id)).map((t) => ({
       id: t._id,
       name: t.name,
       default: database.defaultTemplateId === t._id,
       pageId: t.pageId,
+      presets: Object.fromEntries(Object.entries((t.values ?? {}) as Values).map(([id, value]) => [named(id), value])),
     }));
+  }
+  if (['db_template_save', 'db_template_duplicate', 'db_template_delete', 'db_templates_set'].includes(action)) {
+    const templates = await import('./databaseTemplates');
+    const rows = await templates.listTemplatesFor(ctx, me, database._id);
+    const pick = (ref: unknown) => {
+      const name = text(ref, 'Template');
+      return rows.find((t) => t._id === name || t.name === name) ?? fail('not_found', `No template ${name}`);
+    };
+    if (action === 'db_template_save') {
+      const existing = a.template === undefined ? undefined : pick(a.template);
+      const values =
+        a.values === undefined
+          ? ((existing?.values ?? {}) as Values)
+          : presetsFor(database.properties, a.values, members, templates.hasToken);
+      const name = a.name === undefined ? (existing?.name ?? fail('bad_request', 'Give the template a name')) : text(a.name, 'Name');
+      return { id: await templates.saveTemplateFor(ctx, me, database, { templateId: existing?._id, name, values }) };
+    }
+    if (action === 'db_template_duplicate') {
+      const id = await templates.duplicateTemplateFor(ctx, me, database, pick(a.template)._id);
+      const copy = (await ctx.db.get('databaseTemplates', id))!;
+      return { id, name: copy.name, pageId: copy.pageId };
+    }
+    if (action === 'db_template_delete') {
+      await templates.removeTemplateFor(ctx, me, database, pick(a.template)._id);
+      return { ok: true };
+    }
+    const defaultId = a.default === undefined ? undefined : a.default === null ? null : pick(a.default)._id;
+    if (a.order !== undefined && !Array.isArray(a.order)) fail('bad_request', 'order must be a list of template names');
+    const order = a.order?.map((ref) => pick(ref)._id);
+    if (defaultId === undefined && !order) fail('bad_request', 'Give default or order');
+    await templates.configureTemplatesFor(ctx, me, database, { defaultId, order });
+    return { ok: true };
   }
   if (action === 'db_forms') {
     const { listFormsFor } = await import('./databaseForms');
