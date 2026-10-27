@@ -167,7 +167,8 @@ const PEOPLE: Record<string, string> = {
 const TO_BUILD: Record<string, string> = {
   'channels.setArchived': 'Chat: archive or restore a channel (owners and admins)',
   'channels.update': 'Chat: rename a channel or set its topic',
-  'deleteForever.remove': 'Delete forever: issues and channels too (delete_forever takes docs, databases and boards)',
+  'deleteForever.remove':
+    'Delete forever: issues, channels and archived projects too (delete_forever takes docs, databases and boards)',
   'devmode.archiveSite': 'Dev mode sites: remove one',
   'devmode.saveSite': 'Dev mode sites: add and change one',
   'folders.setAccess': 'restrict a folder to some members',

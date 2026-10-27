@@ -283,9 +283,10 @@ export const cancel = mutation({
 /** Cancel a queued or running run, as the app and the agent API both do it. Returns whether it was going. */
 export async function cancelRun(ctx: MutationCtx, me: Doc<'members'>, run: Doc<'runs'>) {
   const key = run.deviceKeyId ? await ctx.db.get('apiKeys', run.deviceKeyId) : null;
-  // A run about something in a folder I cannot open is not there for me, whatever my project access. The
-  // device's owner keeps the recovery authority it has in `release`.
-  if (key?.createdBy !== me._id && !(await reach(ctx, me).runFoldersOpen(run))) fail('not_found', 'No such run');
+  // A run I could not see in the list is not there for me: one about something in a folder I cannot open, or in a
+  // project I cannot reach, such as a channel's project being deleted for good. The device's owner keeps the
+  // recovery authority it has in `release`.
+  if (key?.createdBy !== me._id && !(await reach(ctx, me).runVisible(run))) fail('not_found', 'No such run');
   await assertCan(ctx, me, run.projectId, 'agents', 'edit');
   if (run.status !== 'queued' && run.status !== 'running') return false;
   // The runner sees `cancelled`, stops the process, and adds the tail. A run claimed before runs were

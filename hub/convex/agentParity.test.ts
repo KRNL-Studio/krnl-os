@@ -1191,3 +1191,138 @@ test('null, the wrong type and an over-long value are refused before anything ch
   const title = (await t.run(async (ctx: any) => ctx.db.get('databases', database))).properties.find((p: any) => p.type === 'title').id;
   expect((await t.run(async (ctx: any) => ctx.db.get('databaseRows', rowId))).values[title]).toBe(long);
 });
+
+test('rows named by ID change in the order given, and a misspelt field or a dry run with a confirmation is refused', async () => {
+  const t = setup();
+  const { owner, workspaceId, call } = await workspace(t, 'Rohit', 'KRNL');
+  const database = await owner.mutation(api.databases.create, { workspaceId, name: 'Tasks' });
+  const row = (id: string) => t.run(async (ctx: any) => ctx.db.get('databaseRows', id));
+  const family = async () => {
+    const [parent, child] = (await call('codex@test', 'db_rows_add', { database, rows: [{ Name: 'Parent' }, { Name: 'Child' }] })).ids;
+    await owner.mutation(api.databaseSubitems.setParent, { databaseId: database, rowId: child, parentId: parent });
+    return { parent, child };
+  };
+  // The child, then its parent, as a person would one at a time: the child stays under it.
+  let { parent, child } = await family();
+  const childFirst = (children: boolean) => ({
+    database,
+    edits: [
+      { id: child, archived: true, archive_children: children },
+      { id: parent, archived: true, archive_children: children },
+    ],
+  });
+  await call('codex@test', 'db_rows_update', childFirst(false));
+  expect(await row(child)).toMatchObject({ archived: true, parentId: parent });
+  ({ parent, child } = await family());
+  await call('codex@test', 'db_rows_update', childFirst(true));
+  expect(await row(child)).toMatchObject({ archived: true, parentId: parent });
+  expect((await row(parent)).archived).toBe(true);
+
+  ({ parent, child } = await family());
+  await expect(
+    call('codex@test', 'db_rows_update', { database, edits: [{ id: child, archive: true }] }),
+  ).rejects.toThrow(/An edit takes id, values, order, archived, archive_children; not archive/);
+  await expect(
+    call('codex@test', 'db_form_save', { database, name: 'Intake', questions: [{ property: 'Name', requred: true }] }),
+  ).rejects.toThrow(/A question takes property, label, help, required; not requred/);
+  expect(await call('codex@test', 'db_forms', { database })).toEqual([]);
+  await expect(
+    call('codex@test', 'db_rows_update', { database, row_ids: [child], values: { Name: 'X' }, dry_run: true, confirmation: 'x' }),
+  ).rejects.toThrow(/dry_run previews and confirmation applies/);
+  expect((await row(child)).archived).toBe(false);
+});
+
+test('null is never a default, nothing is cut, and the app and an agent hold the same limits', async () => {
+  const t = setup();
+  const { owner, workspaceId, call, memberId } = await workspace(t, 'Rohit', 'KRNL');
+  const board = await owner.mutation(api.boards.create, { workspaceId, name: 'Board' });
+  const doc = await owner.mutation(api.docs.create, { workspaceId, title: 'Document' });
+  await expect(call('codex@test', 'board_update', { id: board, name: 'Renamed', archived: null })).rejects.toThrow(
+    /archived must be true or false; got null/,
+  );
+  expect((await t.run(async (ctx: any) => ctx.db.get('boards', board))).name).toBe('Board');
+  await expect(call('codex@test', 'doc_update', { id: doc, title: 'Renamed', archived: null })).rejects.toThrow(
+    /archived must be true or false; got null/,
+  );
+  expect((await t.run(async (ctx: any) => ctx.db.get('docs', doc))).title).toBe('Document');
+
+  await call('codex@test', 'checkin');
+  const agent = await memberId('codex@test');
+  const notice = (title: string) =>
+    t.run(async (ctx: any) => ctx.db.insert('notifications', { workspaceId, recipientId: agent, kind: 'mention', title }));
+  const one = await notice('One');
+  await expect(call('codex@test', 'done', { id: one, done: null })).rejects.toThrow(/done must be true or false; got null/);
+  expect((await t.run(async (ctx: any) => ctx.db.get('notifications', one))).doneAt).toBeUndefined();
+  // Many at once, as the app's "mark all done": only the agent's own open items move.
+  const two = await notice('Two');
+  const rohits = await t.run(async (ctx: any) =>
+    ctx.db.insert('notifications', { workspaceId, recipientId: await memberId('Rohit'), kind: 'mention', title: 'Not yours' }),
+  );
+  expect(await call('codex@test', 'done', { ids: [one, two, rohits] })).toEqual({ ok: true, done: 2 });
+  expect((await t.run(async (ctx: any) => ctx.db.get('notifications', rohits))).doneAt).toBeUndefined();
+  await expect(call('codex@test', 'done', { ids: [one], done: false })).rejects.toThrow(/ids marks items done/);
+  await expect(call('codex@test', 'done', { ids: Array(201).fill(one) })).rejects.toThrow(/At most 200 items at once/);
+
+  const projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'Project' });
+  await expect(
+    call('codex@test', 'project_update', { project: projectId, description: `${' '.repeat(2000)}Plan` }),
+  ).rejects.toThrow(/description is 2,004 characters; the limit is 2,000/);
+  await expect(call('codex@test', 'project_update', { project: projectId, key: 'Straße' })).rejects.toThrow(
+    /key has more than 5 letters and digits/,
+  );
+  expect((await t.run(async (ctx: any) => ctx.db.get('projects', projectId))).description).toBeUndefined();
+
+  // A message is trimmed before its limit counts, as in the app.
+  const posted = await call('codex@test', 'post', { text: 'Draft' });
+  expect(await call('codex@test', 'message_edit', { id: posted.id, text: `  ${'m'.repeat(20000)}  ` })).toEqual({ ok: true });
+  // The icon limit is the app's too.
+  const database = await owner.mutation(api.databases.create, { workspaceId, name: 'Database' });
+  await expect(call('codex@test', 'db_update', { database, icon: 'i'.repeat(33) })).rejects.toThrow(
+    /A database icon is at most 32 characters/,
+  );
+  await expect(owner.mutation(api.databases.update, { databaseId: database, icon: 'i'.repeat(33) })).rejects.toThrow(
+    /A database icon is at most 32 characters/,
+  );
+});
+
+test('db_list finds every database it may show, however many archived ones come first', async () => {
+  const t = setup();
+  const { owner, workspaceId, call } = await workspace(t, 'Rohit', 'KRNL');
+  const first = await owner.mutation(api.databases.create, { workspaceId, name: 'First' });
+  await t.run(async (ctx: any) => {
+    const { _id: _, _creationTime: __, ...copy } = await ctx.db.get('databases', first);
+    for (let i = 0; i < 1000; i++) await ctx.db.insert('databases', { ...copy, name: `Old ${i}`, archived: true });
+  });
+  const last = await owner.mutation(api.databases.create, { workspaceId, name: 'Last' });
+  expect((await call('codex@test', 'db_list')).map((d: any) => d.id)).toEqual([first, last]);
+});
+
+test('a run from a channel in a project being deleted for good cannot be cancelled by its id', async () => {
+  const t = setup();
+  const { owner, workspaceId, call, memberId } = await workspace(t, 'Rohit', 'KRNL');
+  await call('claude@test', 'checkin');
+  const projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'Going' });
+  const channelId = await owner.mutation(api.channels.create, { workspaceId, projectId, name: 'plans' });
+  const run = await owner.action(api.runs.start, { agentId: await memberId('claude@test'), prompt: 'Plan it', channelId });
+  await t.run(async (ctx: any) => ctx.db.patch('projects', projectId, { deletingAt: Date.now() }));
+  expect((await call('codex@test', 'runs')).map((r: any) => r.id)).not.toContain(run);
+  await expect(call('codex@test', 'run_cancel', { id: run })).rejects.toThrow(/No such run/);
+  expect((await t.run(async (ctx: any) => ctx.db.get('runs', run))).status).toBe('queued');
+});
+
+test('runs an agent cannot see never push one it can out of its list', async () => {
+  const t = setup();
+  const { owner, workspaceId, call, memberId } = await workspace(t, 'Rohit', 'KRNL');
+  await call('claude@test', 'checkin');
+  await call('codex@test', 'checkin');
+  const runner = await memberId('claude@test');
+  const projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'Launch' });
+  const shut = await owner.mutation(api.folders.create, { projectId, name: 'Private' });
+  await owner.mutation(api.folders.setAccess, { folderId: shut, members: [await memberId('Rohit'), runner] });
+  const seen = await owner.action(api.runs.start, { agentId: runner, prompt: 'Open to all', projectId });
+  const hidden = await owner.mutation(api.issues.create, { projectId, folderId: shut, title: 'Private work' });
+  for (let i = 0; i < 21; i++)
+    await owner.action(api.runs.start, { agentId: runner, prompt: `Private ${i}`, projectId, issueId: hidden.id });
+  const listed = (await call('codex@test', 'runs')).map((r: any) => r.id);
+  expect(listed).toEqual([seen]);
+});

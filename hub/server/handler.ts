@@ -151,7 +151,20 @@ function agentTools(): McpTool[] {
  *  its device `agent` name. Built once per instance. */
 let remoteCatalog: McpTool[] | null = null;
 function remoteTools(): McpTool[] {
-  return (remoteCatalog ??= [...KNOWLEDGE_PAIR, ...createTools().map(withoutAgentArg)]);
+  return (remoteCatalog ??= [...KNOWLEDGE_PAIR, ...createTools().map(withoutAgentArg).map(withoutPrepare)]);
+}
+
+/** A person's connection cannot store a query's formula and rollup values (agentApi.ts, remoteMember), so its
+ *  db_query neither takes prepare nor suggests it, and says to open such a view in KRNL OS instead. */
+function withoutPrepare(tool: McpTool): McpTool {
+  if (tool.action !== 'db_query') return tool;
+  const { prepare: _prepare, ...properties } = tool.inputSchema.properties as Record<string, unknown>;
+  const [before] = tool.description.split(' To filter, sort, group or total on a formula or rollup');
+  return {
+    ...tool,
+    description: `${before} To filter, sort, group or total on a formula or rollup, open a view with that filter in KRNL OS once, which stores those values.`,
+    inputSchema: { ...tool.inputSchema, properties },
+  };
 }
 
 /** ChatGPT's knowledge connectors expect search → {results:[{id,title,url}]} and fetch → one full result. */

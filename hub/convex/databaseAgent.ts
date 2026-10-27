@@ -5,6 +5,7 @@ import type { MutationCtx, QueryCtx } from './_generated/server';
 import type { Doc, Id } from './_generated/dataModel';
 import { internal } from './_generated/api';
 import { access, fail } from './lib/access';
+import { takeVisible } from './lib/scan';
 import { sha256 } from './keys';
 import { validateValues } from './lib/databaseValues';
 import {
@@ -64,6 +65,13 @@ const object = (value: unknown): Record<string, unknown> =>
   value && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
     : fail('bad_request', 'Expected an object');
+/** An object whose fields are all known: a misspelt one is refused, never left out unsaid. */
+function onlyKnown(value: unknown, what: string, known: readonly string[]) {
+  const o = object(value);
+  const odd = Object.keys(o).filter((k) => !known.includes(k));
+  if (odd.length) fail('bad_request', `${what} takes ${known.join(', ')}; not ${odd.join(', ')}`);
+  return o;
+}
 function propertyFor(properties: Property[], ref: unknown) {
   const name = text(ref, 'Property');
   return (
@@ -393,22 +401,18 @@ async function targetSnapshot(row: Doc<'databaseRows'>, reachesSubitems: boolean
 export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, action: string, a: Args): Promise<unknown> {
   if (action === 'db_list') {
     const ac = access(ctx, me);
-    const rows = a.projectId
-      ? await ctx.db
-          .query('databases')
-          .withIndex('by_workspaceId_and_projectId', (q) =>
-            q.eq('workspaceId', me.workspaceId).eq('projectId', a.projectId as Id<'projects'>),
-          )
-          .take(1000)
-      : await ctx.db
-          .query('databases')
-          .withIndex('by_workspaceId', (q) => q.eq('workspaceId', me.workspaceId))
-          .take(1000);
-    const out = [];
-    for (const d of rows)
-      if (!d.archived && (await ac.can(d, 'docs', 'view')))
-        out.push({ id: d._id, name: d.name, rowCount: d.rowCount, projectId: d.projectId, folderId: d.folderId });
-    return out;
+    const { rows } = await takeVisible(
+      a.projectId
+        ? ctx.db
+            .query('databases')
+            .withIndex('by_workspaceId_and_projectId', (q) =>
+              q.eq('workspaceId', me.workspaceId).eq('projectId', a.projectId as Id<'projects'>),
+            )
+        : ctx.db.query('databases').withIndex('by_workspaceId', (q) => q.eq('workspaceId', me.workspaceId)),
+      1000,
+      async (d) => !d.archived && (await ac.can(d, 'docs', 'view')),
+    );
+    return rows.map((d) => ({ id: d._id, name: d.name, rowCount: d.rowCount, projectId: d.projectId, folderId: d.folderId }));
   }
   if (action === 'db_create') {
     const properties =
@@ -494,7 +498,7 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
       a.questions === undefined
         ? form!.fields
         : (Array.isArray(a.questions) ? a.questions : fail('bad_request', 'questions must be a list')).map((q) => {
-            const question = typeof q === 'string' ? { property: q } : object(q);
+            const question = typeof q === 'string' ? { property: q } : onlyKnown(q, 'A question', ['property', 'label', 'help', 'required']);
             const property = propertyFor(database.properties, question.property);
             return {
               propertyId: property.id,
@@ -543,7 +547,15 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
     else {
       const unstored = computedReferences(database.properties, request).filter((id) => !database.storedComputed?.includes(id));
       if (unstored.length)
-        fail('bad_request', `${unstored.map((id) => database.properties.find((p) => p.id === id)!.name).join(', ')} must be stored before a query can use it. Call db_query again with prepare: true.`);
+        fail(
+          'bad_request',
+          `${unstored.map((id) => database.properties.find((p) => p.id === id)!.name).join(', ')} must be stored before a query can use it. ${
+            // Remote MCP acts as a person and cannot store them (agentApi.ts, remoteMember); a device's agent can.
+            me.kind === 'human'
+              ? 'Open a view with this filter in KRNL OS once, which stores them.'
+              : 'Call db_query again with prepare: true.'
+          }`,
+        );
     }
     const result = await queryFor(ctx, me, database._id, request);
     return {
@@ -602,17 +614,15 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
     return { batchId };
   }
   if (action === 'db_update') {
-    // updateDatabase holds the name and description limits the app has, after trimming the name as the app does.
+    // updateDatabase holds the name, icon and description limits the app has, after trimming the name as the app does.
     const optional = (key: string, label: string) => {
       const value = a[key];
       if (value === undefined) return undefined;
       return typeof value === 'string' ? value : fail('bad_request', `${label} must be text`);
     };
-    const icon = optional('icon', 'Icon');
-    if (icon !== undefined && icon.length > 32) fail('bad_request', 'Icon must be at most 32 characters');
     await updateDatabase(ctx, me, database, {
       name: optional('name', 'Name'),
-      icon,
+      icon: optional('icon', 'Icon'),
       description: optional('description', 'Description'),
     });
     const after = (await ctx.db.get('databases', database._id))!;
@@ -768,12 +778,13 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
   }
   if (action !== 'db_rows_update') fail('bad_request', 'Unknown database action');
   const dryRun = a.dry_run !== undefined && yesNo(a.dry_run, 'dry_run');
+  if (dryRun && a.confirmation !== undefined) fail('bad_request', 'dry_run previews and confirmation applies; give one of them');
   const perRow =
     a.edits === undefined
       ? undefined
       : (Array.isArray(a.edits) && a.edits.length <= 500 ? a.edits : fail('bad_request', 'Edit up to 500 rows')).map(
           (e) => {
-            const edit = object(e);
+            const edit = onlyKnown(e, 'An edit', ['id', 'values', 'order', 'archived', 'archive_children']);
             const id = ctx.db.normalizeId('databaseRows', text(edit.id, 'Row ID'));
             if (!id) fail('bad_request', 'Invalid row ID');
             const order = edit.order === undefined ? undefined : typeof edit.order === 'number' ? edit.order : fail('bad_request', 'order must be a number');
@@ -813,8 +824,12 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
     const e = edit(rowId);
     return e?.archived === true || e?.order !== undefined;
   };
+  // Rows named by ID change in the order given, as one by one in the app: archiving a child, then its parent, is not
+  // the same as the other way round. Rows found by filters change in the query's order.
+  const position = new Map<string, number>(ids?.map((id, i) => [id, i]));
   /** Makes the change to each row, and lists the sub-items an archive took with it so they can be restored by ID. */
-  const apply = async (rows: { _id: string }[], batchId: string) => {
+  const apply = async (found: { _id: string }[], batchId: string) => {
+    const rows = ids ? [...found].sort((x, y) => position.get(x._id)! - position.get(y._id)!) : found;
     const archivedSubitems: string[] = [];
     for (const row of rows) {
       const e = edit(row._id);

@@ -71,12 +71,13 @@ const str = (a: Args, k: string, max = 20000) => {
 };
 const need = (a: Args, k: string, max?: number) => str(a, k, max) ?? fail('bad_request', `${k} is required`);
 /** Text a call sets a field to. Empty text is passed on (the app makes it the default, or refuses it), null and
- *  other types are refused as the app refuses them, and the limit counts what is left once trimmed, as the app does. */
-const newText = (a: Args, k: string, max: number) => {
+ *  other types are refused as the app refuses them, and the limit counts what the app keeps: by default what is left
+ *  once trimmed, or what `kept` makes of it for a field the app cleans another way. */
+const newText = (a: Args, k: string, max: number, kept = (x: string) => x.trim()) => {
   const x = a[k];
   if (x === undefined) return undefined;
   if (typeof x !== 'string') fail('bad_request', `${k} must be text`);
-  fits(k, x.trim(), max);
+  fits(k, kept(x), max);
   return x;
 };
 /** Text the kit fills in by itself (its device name, version, log tail), cut to fit as before: an old
@@ -111,6 +112,13 @@ function labelsArg(a: Args): string[] | undefined {
   return a.labels;
 }
 
+/** A true or false a call may leave out. Null is refused, so a field sent empty never reads as its default. */
+function bool(a: Args, k: string): boolean | undefined {
+  const x = a[k];
+  if (x === undefined) return undefined;
+  if (typeof x !== 'boolean') fail('bad_request', `${k} must be true or false; got ${shown(x)}`);
+  return x;
+}
 function flag(a: Args, k: string, otherwise = false): boolean {
   const x = a[k];
   if (x === undefined || x === null) return otherwise;
@@ -1020,6 +1028,17 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   },
 
   async done(ctx, me, a) {
+    const done = bool(a, 'done') ?? true;
+    if (a.ids !== undefined) {
+      // Many at once, as the app's "mark all done" does: only your own items that are still open move.
+      if (a.id !== undefined) fail('bad_request', 'Give id or ids, not both');
+      if (!done) fail('bad_request', 'ids marks items done. Put one back with id and done: false.');
+      const ids = (Array.isArray(a.ids) ? a.ids : fail('bad_request', 'ids must be a list of inbox item IDs')).map(
+        (x) => (typeof x === 'string' && ctx.db.normalizeId('notifications', x)) || fail('bad_request', `No such inbox item: ${shown(x)}`),
+      );
+      const { markManyDoneFor } = await import('./inbox');
+      return { ok: true, done: (await markManyDoneFor(ctx, me, ids)).moved };
+    }
     const id = ctx.db.normalizeId('notifications', need(a, 'id'));
     const n = id ? await ctx.db.get('notifications', id) : null;
     if (!n || n.recipientId !== me._id) fail('not_found', 'No such inbox item');
@@ -1027,7 +1046,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     await ctx.db.patch(
       'notifications',
       n._id,
-      flag(a, 'done', true) ? { doneAt: Date.now(), readAt: Date.now(), snoozedUntil: undefined } : { doneAt: undefined },
+      done ? { doneAt: Date.now(), readAt: Date.now(), snoozedUntil: undefined } : { doneAt: undefined },
     );
     return { ok: true };
   },
@@ -1364,15 +1383,16 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const project = (await projectFor(ctx, me, need(a, 'project', 200)))!;
     if (['name', 'key', 'color', 'description', 'status'].every((f) => a[f] === undefined))
       fail('bad_request', 'Give a name, key, color, description or status');
-    // The app's own limits, so nothing is cut without saying. A key keeps only its letters and digits there.
+    // The app's own limits, so nothing is cut without saying. A key keeps only its letters and digits there, once in
+    // capitals (ß becomes SS), and a description is kept as it is, spaces and all.
     const key = newText(a, 'key', 50);
-    if (key !== undefined && key.replace(/[^A-Za-z0-9]/g, '').length > KEY_MAX)
+    if (key !== undefined && key.toUpperCase().replace(/[^A-Z0-9]/g, '').length > KEY_MAX)
       fail('bad_request', `key has more than ${KEY_MAX} letters and digits; the limit is ${KEY_MAX}`);
     await updateProjectFor(ctx, me, project, {
       name: newText(a, 'name', 80),
       key,
       color: newText(a, 'color', 20),
-      description: newText(a, 'description', 2000),
+      description: newText(a, 'description', 2000, (x) => x),
       status: knowledgeEnum(a, 'status', ['active', 'paused', 'done', 'archived'] as const),
     });
     const now = (await ctx.db.get('projects', project._id))!;
@@ -1469,18 +1489,18 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   async runs(ctx, me, a) {
     const to = await memberFor(ctx, me, str(a, 'to'));
     const statusIn = str(a, 'status', 20);
-    const rows: Doc<'runs'>[] = [];
+    // Only runs this agent may see: agents access to their project, and what they are about open to it (lib/access.ts
+    // runVisible). Runs it cannot see are passed over without using up the 20, as runs.list does.
+    const ac = access(ctx, me);
+    const seen: Doc<'runs'>[] = [];
     for (const s of ['queued', 'running', 'done', 'failed', 'cancelled'] as const) {
       if (statusIn && statusIn !== s) continue;
       // Asking for one agent reads that agent's runs, so other agents' newer runs cannot push them out of the limit.
       const newest = to
         ? ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', to._id).eq('status', s))
         : ctx.db.query('runs').withIndex('by_workspaceId_and_status', (q) => q.eq('workspaceId', me.workspaceId).eq('status', s));
-      rows.push(...(await newest.order('desc').take(20)));
+      seen.push(...(await takeVisible(newest.order('desc'), 20, (r) => ac.runVisible(r), 500)).rows);
     }
-    // Only runs this agent may see: agents access to their project, and what they are about open to it (lib/access.ts runVisible).
-    const ac = access(ctx, me);
-    const seen = await filterAsync(rows, (r) => ac.runVisible(r));
     return Promise.all(
       seen
         .filter((r) => !to || r.agentId === to._id)
@@ -1549,7 +1569,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const project = (await projectFor(ctx, me, need(a, 'project')))!;
     const ac = access(ctx, me);
     const folder = (await folderFor(ac, project, need(a, 'folder', 200)))!;
-    const name = newText(a, 'name', 60);
+    const name = newText(a, 'name', 60, (x) => x.trim().replace(/\s+/g, ' '));
     const moving = a.parent !== undefined || given(a.before);
     if (name === undefined && !moving) fail('bad_request', 'Give a new name, a parent or before');
     if (name !== undefined) await renameFolder(ctx, me, folder._id, name);
@@ -1933,7 +1953,8 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const m = id ? await ctx.db.get('messages', id) : null;
     const channel = m && m.workspaceId === me.workspaceId ? await ctx.db.get('channels', m.channelId) : null;
     if (!m || !channel) fail('not_found', 'No such message');
-    const { notTold } = await editMessage(ctx, me, m, channel, await linkMentions(ctx, me, need(a, 'text')));
+    // editMessage trims, then holds the app's limit.
+    const { notTold } = await editMessage(ctx, me, m, channel, await linkMentions(ctx, me, need(a, 'text', Infinity)));
     return {
       ok: true,
       ...(notTold.length ? { notTold: notTold.map((x) => x.name), notToldWhy: 'They cannot see this channel, so they were not told.' } : {}),
@@ -1948,7 +1969,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   },
 
   async board_update(ctx, me, a) {
-    const archived = given(a.archived) ? flag(a, 'archived') : undefined;
+    const archived = bool(a, 'archived');
     // An archived board is found by its id alone, to restore it, and only where this agent could see it.
     const id = ctx.db.normalizeId('boards', need(a, 'id'));
     const shelved = id && archived === false ? await ctx.db.get('boards', id) : null;
@@ -1968,7 +1989,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       // A database row's page names its row, which takes a longer title than a page does.
       title: newText(a, 'title', doc.databaseRowId ? 2000 : 200),
       icon: a.icon === null ? null : str(a, 'icon', 32),
-      archived: given(a.archived) ? flag(a, 'archived') : undefined,
+      archived: bool(a, 'archived'),
       font: knowledgeEnum(a, 'font', ['default', 'sans', 'serif'] as const),
     });
     const after = (await ctx.db.get('docs', doc._id))!;
