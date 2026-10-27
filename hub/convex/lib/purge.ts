@@ -228,6 +228,7 @@ export const cascade: Record<TableNames, Entry> = {
   // An old key of an issue that moved goes with the issue alone. The project the key was in may go first, and the key
   // still holds a pull request that only refers to it (github.ts).
   issueMoves: { export: workspaceRows(), parents: [under('issues', 'by_issueId', 'issueId')] },
+  retiredKeys: { export: workspaceRows(), parents: [under('projects', 'by_projectId_and_key', 'projectId')] },
   // A person's saved filters go with their project; they point at no issue.
   issueViews: {
     export: leftOut("a person's saved filters and sort for a list: settings, private to their owner, with no content"),

@@ -507,13 +507,13 @@ test('a pull request keeps its links up to date after the issue moves, and its o
   await w.t.mutation(internal.github.ingest, { delivery: 'more-open', event: more });
   await w.t.mutation(internal.github.ingest, { delivery: 'more-merge', event: { ...more, ...merged } });
   expect((await w.issue(renamed)).issue.status).not.toBe('done');
-  // Once another project takes that key, it names that project's issues, as everywhere else, and holds this one back no more.
+  // No other project can take that key while Vale is there (KOB-123), so it keeps holding the issue back.
   const valley = await w.owner.mutation(api.projects.create, { workspaceId: w.ws, name: 'Valley' });
-  await w.owner.mutation(api.projects.update, { projectId: valley, key: 'VAL' });
+  await expect(w.owner.mutation(api.projects.update, { projectId: valley, key: 'VAL' })).rejects.toThrow(/VAL was the key of Vale/);
   const all = { ...pull(501, 'acme/app', 14, 'All of it'), body: `Refs ${was}`, branch: `${there.toLowerCase()}-done` };
   await w.t.mutation(internal.github.ingest, { delivery: 'all-open', event: all });
   await w.t.mutation(internal.github.ingest, { delivery: 'all-merge', event: { ...all, ...merged } });
-  expect((await w.issue(renamed)).issue.status).toBe('done');
+  expect((await w.issue(renamed)).issue.status).not.toBe('done');
 
   // A move takes at most 1000 links with its issues, counted before anything moves.
   const busy = (await w.file('Linked a lot')).id;
@@ -527,7 +527,6 @@ test('a pull request keeps its links up to date after the issue moves, and its o
   expect((await w.issue(busy)).issue.projectId).toBe(w.vale);
 
   // An old key goes with its issue alone: deleting the project it was in for good leaves it holding the issue back.
-  await w.owner.mutation(api.projects.update, { projectId: valley, key: 'VLY' });
   await w.owner.mutation(api.projects.update, { projectId: w.vale, status: 'archived' });
   await w.owner.mutation(api.deleteForever.remove, { target: { kind: 'project', id: w.vale }, confirm: 'Vale' });
   await w.t.finishAllScheduledFunctions(() => {});
@@ -536,6 +535,8 @@ test('a pull request keeps its links up to date after the issue moves, and its o
   await w.t.mutation(internal.github.ingest, { delivery: 'last-open', event: last });
   await w.t.mutation(internal.github.ingest, { delivery: 'last-merge', event: { ...last, ...merged } });
   expect((await w.issue(later)).issue.status).not.toBe('done');
+  // With Vale gone for good, its keys are free again.
+  await w.owner.mutation(api.projects.update, { projectId: valley, key: 'VAL' });
 });
 
 test('an assignment that would start more runs than the person agreed to is refused, and changes nothing', async () => {

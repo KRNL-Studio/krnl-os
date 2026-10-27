@@ -500,6 +500,7 @@ async function world() {
       at: 1,
     });
     await ctx.db.insert('issueMoves', { workspaceId: W, projectId: P1, number: 900, issueId: issue1.id });
+    await ctx.db.insert('retiredKeys', { workspaceId: W, projectId: P1, key: 'OLD' });
     await ctx.db.insert('changelogEntries', {
       workspaceId: W,
       projectId: P1,

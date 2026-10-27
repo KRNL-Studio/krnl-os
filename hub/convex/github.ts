@@ -11,7 +11,7 @@ import { dropRepo } from './lib/releaseFeeds';
 import { forwardToReleases } from './releaseFeeds';
 import { addActivity } from './lib/issueActivity';
 import { issueAt } from './lib/issueKeys';
-import { workspaceProjects } from './lib/projectKeys';
+import { hadKey, workspaceProjects } from './lib/projectKeys';
 import { createIssue, moveFromGitHub, LABEL_MAX, LABELS_MAX, type GitHubCause } from './issues';
 import { githubConfig, gh, hasDoneWhen, installationToken, issueKeys, pullKeys, signState, type Digest, type GitHubRepo } from './lib/github';
 
@@ -469,7 +469,7 @@ async function named(ctx: MutationCtx, places: Connected[], texts: (string | und
   const out: { issue: Doc<'issues'>; place: Connected }[] = [];
   for (const { key, number } of issueKeys(...texts)) {
     for (const place of places) {
-      if (place.project.key !== key) continue;
+      if (!(await hadKey(ctx, place.project, key))) continue;
       const issue = await issueAt(ctx, place.project._id, number);
       const now = issue && places.find((p) => p.project._id === issue.projectId);
       if (issue && now && !out.some((o) => o.issue._id === issue._id)) out.push({ issue, place: now });
@@ -526,7 +526,7 @@ async function onPull(ctx: MutationCtx, d: Extract<Digest, { kind: 'pull' }>) {
     for (const k of keys) {
       const [, key, number] = /^(.+)-(\d+)$/.exec(k) ?? [];
       for (const project of projects) {
-        const issue = project.key.toUpperCase() === key ? await issueAt(ctx, project._id, Number(number)) : null;
+        const issue = (await hadKey(ctx, project, key)) ? await issueAt(ctx, project._id, Number(number)) : null;
         if (issue) out.add(issue._id);
       }
     }

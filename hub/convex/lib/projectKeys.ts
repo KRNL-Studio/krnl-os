@@ -13,9 +13,40 @@ export function workspaceProjects(ctx: QueryCtx, workspaceId: Id<'workspaces'>) 
     .take(500);
 }
 
-/** `base`, or `base` with a number on the end, whichever no other project in the workspace uses. */
-export function freeKey(projects: Doc<'projects'>[], base: string) {
-  const taken = new Set(projects.map((p) => p.key.toUpperCase()));
+/** The keys projects in a workspace used to have (KOB-123). */
+export function retiredKeys(ctx: QueryCtx, workspaceId: Id<'workspaces'>) {
+  return ctx.db
+    .query('retiredKeys')
+    .withIndex('by_workspaceId_and_key', (q) => q.eq('workspaceId', workspaceId))
+    .take(1000);
+}
+
+/** Whether a key names this project: its key now, or one it used to have. */
+export async function hadKey(ctx: QueryCtx, project: Doc<'projects'>, key: string) {
+  const upper = key.toUpperCase();
+  if (project.key.toUpperCase() === upper) return true;
+  const old = await ctx.db
+    .query('retiredKeys')
+    .withIndex('by_projectId_and_key', (q) => q.eq('projectId', project._id).eq('key', upper))
+    .first();
+  return old !== null;
+}
+
+/** The projects a key names: those that have it now, else the one that used to. */
+export async function projectsWithKey(ctx: QueryCtx, projects: Doc<'projects'>[], key: string) {
+  const upper = key.toUpperCase();
+  const now = projects.filter((p) => p.key.toUpperCase() === upper);
+  if (now.length || !projects.length) return now;
+  const old = await ctx.db
+    .query('retiredKeys')
+    .withIndex('by_workspaceId_and_key', (q) => q.eq('workspaceId', projects[0].workspaceId).eq('key', upper))
+    .take(10);
+  return projects.filter((p) => old.some((r) => r.projectId === p._id));
+}
+
+/** `base`, or `base` with a number on the end, whichever no project in the workspace has or used to have. */
+export function freeKey(projects: Doc<'projects'>[], base: string, retired: Doc<'retiredKeys'>[] = []) {
+  const taken = new Set([...projects.map((p) => p.key.toUpperCase()), ...retired.map((r) => r.key)]);
   if (!taken.has(base)) return base;
   for (let n = 2; ; n++) {
     const key = base.slice(0, KEY_MAX - String(n).length) + n;
@@ -41,6 +72,7 @@ export async function insertProject(
   },
 ) {
   const projects = await workspaceProjects(ctx, p.workspaceId);
+  const retired = await retiredKeys(ctx, p.workspaceId);
   const last = await ctx.db
     .query('projects')
     .withIndex('by_workspaceId_and_order', (q) => q.eq('workspaceId', p.workspaceId))
@@ -49,7 +81,7 @@ export async function insertProject(
   const id = await ctx.db.insert('projects', {
     workspaceId: p.workspaceId,
     name: p.name,
-    key: freeKey(projects, projectKey(p.name)),
+    key: freeKey(projects, projectKey(p.name), retired),
     color: p.color,
     status: p.status ?? 'active',
     ...(p.description !== undefined ? { description: p.description } : {}),
@@ -65,10 +97,33 @@ export async function insertProject(
   return (await ctx.db.get('projects', id))!;
 }
 
-/** Refuses a key another project in the workspace already has. */
-export function assertKeyFree(projects: Doc<'projects'>[], key: string, projectId: Id<'projects'>) {
+/** Refuses a key another project in the workspace has, or used to have: its old issue keys still name its issues. */
+export async function assertKeyFree(ctx: QueryCtx, project: Doc<'projects'>, projects: Doc<'projects'>[], key: string) {
+  const projectId = project._id;
   const other = projects.find((p) => p._id !== projectId && p.key.toUpperCase() === key);
   if (other) fail('conflict', `${key} is already the key of ${other.name}. Pick another key.`);
+  const old = await ctx.db
+    .query('retiredKeys')
+    .withIndex('by_workspaceId_and_key', (q) => q.eq('workspaceId', project.workspaceId).eq('key', key))
+    .take(10);
+  const had = old.map((r) => projects.find((p) => p._id === r.projectId)).find((p) => p && p._id !== projectId);
+  if (had)
+    fail('conflict', `${key} was the key of ${had.name}, and its old issue keys still name its issues. Pick another key.`);
+}
+
+/** Keep a project's old key as its own when the key changes, so issue keys written under it still find its issues. */
+export async function retireKey(ctx: MutationCtx, project: Doc<'projects'>, next: string) {
+  const old = project.key.toUpperCase();
+  if (old === next) return;
+  const kept = (key: string) =>
+    ctx.db
+      .query('retiredKeys')
+      .withIndex('by_projectId_and_key', (q) => q.eq('projectId', project._id).eq('key', key))
+      .first();
+  // Taking back a key it used to have: that key is its own again, not retired.
+  const back = await kept(next);
+  if (back) await ctx.db.delete('retiredKeys', back._id);
+  if (!(await kept(old))) await ctx.db.insert('retiredKeys', { workspaceId: project.workspaceId, projectId: project._id, key: old });
 }
 
 /**

@@ -36,7 +36,7 @@ import { pickColor } from './lib/colors';
 import { takeVisible } from './lib/scan';
 import { openQueueJob } from './lib/workQueueState';
 import { linksOf } from './github';
-import { closestProject, insertProject, KEY_MAX, projectNamed, workspaceProjects } from './lib/projectKeys';
+import { closestProject, insertProject, KEY_MAX, projectNamed, projectsWithKey, workspaceProjects } from './lib/projectKeys';
 import { claimsOf } from './lib/media';
 import { pinsForAgent } from './devmode';
 import { branchName } from '../shared/branchName';
@@ -395,8 +395,8 @@ async function findIssue(ctx: Ctx, me: Doc<'members'>, ref: string) {
   }
   const m = /^([A-Za-z0-9]+)-(\d+)$/.exec(ref.trim());
   if (m) {
-    const projects = await workspaceProjects(ctx, me.workspaceId);
-    const sharing = projects.filter((x) => x.key.toLowerCase() === m[1].toLowerCase());
+    // A key the project has now, or one it used to have (KOB-123): VAL-12 still names Vale's issue after it became VLE.
+    const sharing = await projectsWithKey(ctx, await workspaceProjects(ctx, me.workspaceId), m[1]);
     if (sharing.length > 1)
       fail('conflict', `${m[1].toUpperCase()} is the key of more than one project: ${sharing.map((x) => x.name).join(', ')}. Use the issue's id, or rename a key in project settings.`);
     const p = sharing[0];
