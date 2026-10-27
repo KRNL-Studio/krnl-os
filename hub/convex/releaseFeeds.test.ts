@@ -602,10 +602,11 @@ test('a refusal goes again only for its own product’s new token, and only thre
   const w = await world();
   await w.choose('pulls');
   w.state.reply = { ok: false, error: { code: 'unauthorized', message: 'That token was revoked.' } };
+  let leases = 0;
   const lease = (productId?: string) =>
     w.t.run((ctx) =>
       ctx.db.patch('projects', w.projectId, {
-        whatChangedLease: { id: 'other', until: Date.now() + 60_000, productId },
+        whatChangedLease: { id: `change-${++leases}`, until: Date.now() + 60_000, productId },
       }),
     );
   const once = async () => {
@@ -629,9 +630,11 @@ test('a refusal goes again only for its own product’s new token, and only thre
   });
   expect(await once()).toMatchObject({ state: 'stopped' });
   // Its own product's token being replaced, again and again, sends it again three times at most.
-  await lease('tool-product');
   const queueId = await waiting(w);
-  for (let i = 0; i < 4; i++) await w.tryAgain(queueId);
+  for (let i = 0; i < 4; i++) {
+    await lease('tool-product');
+    await w.tryAgain(queueId);
+  }
   expect(await w.t.run((ctx) => ctx.db.get('releaseFeedQueue', queueId))).toMatchObject({
     state: 'stopped',
     tries: 0,
@@ -679,6 +682,55 @@ test('tries that overlap answer once between them, and one that got the change t
   await begun(w, queueId);
   await answer(w, queueId, next, { ok: true, again: false });
   expect(await row(queueId)).toBeNull();
+});
+
+test('one change to the link counts once, however many tries it refuses, even at the cap (KOB-35)', async () => {
+  const w = await world();
+  await w.choose('pulls');
+  const row = (queueId: Id<'releaseFeedQueue'>) => w.t.run((ctx) => ctx.db.get('releaseFeedQueue', queueId));
+  const enabling = (id: string) =>
+    w.t.run((ctx) =>
+      ctx.db.patch('projects', w.projectId, {
+        whatChangedLease: { id, until: Date.now() + 60_000, productId: id === 'unnamed' ? undefined : 'tool-product' },
+      }),
+    );
+  for (const lease of ['named', 'unnamed']) {
+    await enabling(lease);
+    const queueId = await waiting(w);
+    // Two earlier changes have used two of its three.
+    await w.t.run((ctx) => ctx.db.patch('releaseFeedQueue', queueId, { relinks: 2 }));
+    // The sweep's try is refused, then a late job begins after it and is refused during the same change.
+    await answer(w, queueId, await begun(w, queueId), { ok: false, again: false });
+    expect(await row(queueId)).toMatchObject({ state: 'waiting', relinks: 3 });
+    await answer(w, queueId, await begun(w, queueId), { ok: false, again: false });
+    expect(await row(queueId)).toMatchObject({ state: 'waiting', relinks: 3 });
+    // The change is done, and the try it was waiting for goes with the new token.
+    await w.t.run((ctx) => ctx.db.patch('projects', w.projectId, { whatChangedLease: undefined }));
+    await w.tryAgain(queueId);
+    expect(await row(queueId)).toBeNull();
+  }
+});
+
+test('a change that got there is settled even after a newer try stopped it (KOB-35)', async () => {
+  const w = await world();
+  await w.choose('pulls');
+  const queueId = await waiting(w);
+  const late = await begun(w, queueId);
+  const latest = await begun(w, queueId);
+  // Refused with the link as it is, so it stops.
+  await w.t.mutation(internal.releaseFeeds.answered, {
+    queueId,
+    sendId: latest,
+    used: await sha256('https://changes.example.com\nscoped-secret'),
+    at: Date.now(),
+    ok: false,
+    again: false,
+    message: 'krnl/tool is not one of this product’s repositories.',
+  });
+  expect(await w.t.run((ctx) => ctx.db.get('releaseFeedQueue', queueId))).toMatchObject({ state: 'stopped' });
+  await answer(w, queueId, late, { ok: true, again: false });
+  expect(await w.t.run((ctx) => ctx.db.get('releaseFeedQueue', queueId))).toBeNull();
+  expect((await w.feeds())!.repos[0].last).toMatchObject({ ok: true });
 });
 
 test('a change whose link cannot be read stops and says why, and is not left for the sweep (KOB-35)', async () => {
