@@ -53,14 +53,27 @@ const words = (value: unknown, label: string) =>
   typeof value === 'string' ? value : fail('bad_request', `${label} must be text`);
 const yesNo = (value: unknown, label: string) =>
   typeof value === 'boolean' ? value : fail('bad_request', `${label} must be true or false`);
-/** The one of `all` that `ref` names, by id or by name. A name more than one has is refused, never guessed. */
-function named<T extends { _id: string; name: string }>(all: T[], ref: string, what: string, list: string): T {
-  const byId = all.find((x) => x._id === ref);
-  if (byId) return byId;
-  const matches = all.filter((x) => x.name.toLowerCase() === ref.toLowerCase());
-  if (matches.length > 1) fail('bad_request', `${matches.length} ${what}s are called ${ref}. Use its ID from ${list}.`);
-  return matches[0] ?? fail('not_found', `No ${what} ${ref}`);
+/** The one of `all` that `ref` names, by ID or by name. A name more than one has, or a name that is another one's ID,
+ *  is refused, never guessed: a template renamed to another's ID once had the other deleted in its place. */
+function byRef<T extends { name: string }>(all: T[], ref: string, idOf: (x: T) => string, what: string, list: string): T {
+  return findRef(all, ref, idOf, what, list) ?? fail('not_found', `No ${what} ${ref}`);
 }
+/** As `byRef`, but nothing for a ref that names none, for a caller that reads it another way. */
+function findRef<T extends { name: string }>(all: T[], ref: string, idOf: (x: T) => string, what: string, list: string) {
+  const byId = all.find((x) => idOf(x) === ref);
+  const byName = all.filter((x) => x.name.toLowerCase() === ref.toLowerCase());
+  if (byId && byName.some((x) => x !== byId))
+    fail('bad_request', `${ref} is the ID of ${byId.name} and the name of another ${what}. Use ${byId.name}'s name, or the other's ID from ${list}.`);
+  if (byName.length > 1 && !byId) fail('bad_request', `${byName.length} ${what}s are called ${ref}. Use its ID from ${list}.`);
+  return byId ?? byName[0];
+}
+/** A person or an option of `property` a value names, by ID or name, as `findRef` finds one. */
+const personRef = (members: Doc<'members'>[], ref: string) =>
+  findRef(members.filter((m) => !m.removed), ref, (m) => m._id, 'person', 'members')?._id;
+const optionRef = (property: Property, ref: string) =>
+  findRef(property.settings?.options ?? [], ref, (o) => o.id, `option of ${property.name}`, 'db_schema')?.id;
+const named = <T extends { _id: string; name: string }>(all: T[], ref: string, what: string, list: string) =>
+  byRef(all, ref, (x) => x._id, what, list);
 const object = (value: unknown): Record<string, unknown> =>
   value && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -72,22 +85,16 @@ function onlyKnown(value: unknown, what: string, known: readonly string[]) {
   if (odd.length) fail('bad_request', `${what} takes ${known.join(', ')}; not ${odd.join(', ')}`);
   return o;
 }
-/** A property by its ID, or else by its name. The ID comes first, so a name that is another property's ID never
- *  reaches the wrong one: removing a property by an ID once removed whichever came first with that name. */
-function propertyFor(properties: Property[], ref: unknown) {
-  const name = text(ref, 'Property');
-  return (
-    properties.find((p) => p.id === name) ??
-    properties.find((p) => p.name.toLowerCase() === name.toLowerCase()) ??
-    fail('bad_request', `No property ${name}`)
-  );
-}
+/** A property by its name or its ID, as `byRef` finds one: in a row's values, a filter or a removal alike. */
+const propertyFor = (properties: Property[], ref: unknown) =>
+  byRef(properties, text(ref, 'Property'), (p) => p.id, 'property', 'db_schema');
 /** The property a filter or sort names, by `property` (name or ID) or `propertyId` (ID only). Both must name the same
  *  one: otherwise one is quietly ignored, and a view shows rows the caller meant to leave out. */
 function selectedProperty(properties: Property[], o: Record<string, unknown>, what: string) {
-  const id = o.propertyId == null ? undefined : text(o.propertyId, 'Property ID');
+  if (o.property === null || o.propertyId === null) fail('bad_request', `${what}: property and propertyId are text; leave one out rather than null`);
+  const id = o.propertyId === undefined ? undefined : text(o.propertyId, 'Property ID');
   const byId = id === undefined ? undefined : (properties.find((p) => p.id === id) ?? fail('bad_request', `No property with the ID ${id}`));
-  const property = o.property == null ? byId : propertyFor(properties, o.property);
+  const property = o.property === undefined ? byId : propertyFor(properties, o.property);
   if (!property) return fail('bad_request', `${what} needs property or propertyId`);
   if (byId && byId.id !== property.id)
     fail('bad_request', `${what} names two properties: ${text(o.property, 'Property')} and ${byId.id}`);
@@ -113,10 +120,8 @@ function strictCell(value: string, property: Property): CellValue {
   }
 }
 function valueFor(property: Property, value: unknown, members: Doc<'members'>[]): CellValue {
-  const member = (v: string) =>
-    members.find((m) => !m.removed && (m._id === v || m.name.toLowerCase() === v.toLowerCase()))?._id ?? v;
-  const option = (v: string) =>
-    property.settings?.options?.find((o) => o.id === v || o.name.toLowerCase() === v.toLowerCase())?.id ?? v;
+  const member = (v: string) => personRef(members, v) ?? v;
+  const option = (v: string) => optionRef(property, v) ?? v;
   if (value === null) return null;
   // The title names the row. Text is read as "Untitled" when blank elsewhere, but a program that sends an
   // empty name has made a mistake, and an unnamed row cannot be found again.
@@ -124,6 +129,10 @@ function valueFor(property: Property, value: unknown, members: Doc<'members'>[])
     fail('bad_request', `${property.name} is required: give the row a title`);
   if (['created_time', 'edited_time'].includes(property.type) && typeof value === 'string') return Date.parse(value);
   if (['created_by', 'edited_by'].includes(property.type) && typeof value === 'string') return member(value);
+  // An option named in text is looked for as optionRef looks before the text is read, which takes a name first, so a
+  // name that is another option's ID is refused rather than read as either.
+  if (['select', 'status', 'multi_select'].includes(property.type) && typeof value === 'string')
+    for (const piece of property.type === 'multi_select' ? value.split(',') : [value]) optionRef(property, piece.trim());
   // Text from an agent is read strictly: a number that could mean two things is refused, not guessed.
   const parsed = typeof value === 'string' ? strictCell(value, property) : (value as CellValue);
   if (property.type === 'person' && Array.isArray(parsed)) return parsed.map(member);
@@ -157,15 +166,9 @@ function presetsFor(properties: Property[], input: unknown, members: Doc<'member
 function choiceFor(property: Property, entry: unknown, members: Doc<'members'>[]): string {
   const name = text(entry, 'Filter value').trim();
   if (['person', 'created_by', 'edited_by'].includes(property.type))
-    return (
-      members.find((m) => !m.removed && (m._id === name || m.name.toLowerCase() === name.toLowerCase()))?._id ??
-      fail('bad_request', `No person ${name}`)
-    );
+    return personRef(members, name) ?? fail('bad_request', `No person ${name}`);
   if (['select', 'status', 'multi_select'].includes(property.type))
-    return (
-      property.settings?.options?.find((o) => o.id === name || o.name.toLowerCase() === name.toLowerCase())?.id ??
-      fail('bad_request', `No option ${name} in ${property.name}`)
-    );
+    return optionRef(property, name) ?? fail('bad_request', `No option ${name} in ${property.name}`);
   return name;
 }
 function filterFor(properties: Property[], raw: unknown, members: Doc<'members'>[], depth = 0): Filter {
@@ -500,10 +503,7 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
   if (['db_template_save', 'db_template_duplicate', 'db_template_delete', 'db_templates_set'].includes(action)) {
     const templates = await import('./databaseTemplates');
     const rows = await templates.listTemplatesFor(ctx, me, database._id);
-    const pick = (ref: unknown) => {
-      const name = text(ref, 'Template');
-      return rows.find((t) => t._id === name || t.name === name) ?? fail('not_found', `No template ${name}`);
-    };
+    const pick = (ref: unknown) => named(rows, text(ref, 'Template'), 'template', 'db_templates');
     if (action === 'db_template_save') {
       const existing = a.template === undefined ? undefined : pick(a.template);
       const values =

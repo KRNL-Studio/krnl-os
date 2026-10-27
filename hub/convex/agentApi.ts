@@ -72,7 +72,15 @@ const str = (a: Args, k: string, max = 20000) => {
 const need = (a: Args, k: string, max?: number) => str(a, k, max) ?? fail('bad_request', `${k} is required`);
 /** The project a call names beside an item. Null is refused, not read as none: the item would be found anyway, in
  *  whatever project it is. */
-const projectArg = (a: Args) => (a.project === null ? fail('bad_request', 'project must be text; leave it out to name none') : str(a, 'project'));
+/** Something a call may leave out to name nothing. Given, it names one: null and empty text are refused, never read
+ *  as left out (KOB-9: a project or before of null or "" was dropped unsaid). */
+const optionalRef = (a: Args, k: string, max = 20000) => {
+  const x = a[k];
+  if (x === undefined) return undefined;
+  if (typeof x !== 'string' || !x) fail('bad_request', `${k} must name one; leave it out to name none`);
+  return fits(k, x, max);
+};
+const projectArg = (a: Args) => optionalRef(a, 'project');
 /** Text a call sets a field to. Empty text is passed on (the app makes it the default, or refuses it), null and
  *  other types are refused as the app refuses them, and the limit counts what the app keeps: by default what is left
  *  once trimmed, or what `kept` makes of it for a field the app cleans another way. */
@@ -829,7 +837,7 @@ function knowledgeText(a: Args, key: string, max: number, required = false): str
 function knowledgeEnum<T extends string>(a: Args, key: string, values: readonly T[]): T | undefined {
   const value = a[key];
   if (value === undefined) return undefined;
-  if (typeof value !== 'string' || !values.includes(value as T)) fail('bad_request', `Invalid ${key}`);
+  if (typeof value !== 'string' || !values.includes(value as T)) fail('bad_request', `Invalid ${key}: use ${values.join(', ')}`);
   return value as T;
 }
 function knowledgePagination(a: Args) {
@@ -1587,13 +1595,13 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const ac = access(ctx, me);
     const folder = (await folderFor(ac, project, need(a, 'folder', 200)))!;
     const name = newText(a, 'name', 60, (x) => x.trim().replace(/\s+/g, ' '));
-    const moving = a.parent !== undefined || given(a.before);
+    const moving = a.parent !== undefined || a.before !== undefined;
     if (name === undefined && !moving) fail('bad_request', 'Give a new name, a parent or before');
     if (name !== undefined) await renameFolder(ctx, me, folder._id, name);
     if (moving) {
       const parent =
         a.parent === undefined ? (folder.parentId ?? null) : a.parent === null || a.parent === '' ? null : (await folderFor(ac, project, need(a, 'parent', 200)))!._id;
-      const before = await folderFor(ac, project, str(a, 'before', 200));
+      const before = await folderFor(ac, project, optionalRef(a, 'before', 200));
       await moveFolder(ctx, me, folder._id, parent, before?._id);
     }
     // The folder list is read once a request, so the folder as it is now goes over it.
@@ -1608,8 +1616,10 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     return await removeFolder(ctx, me, folder._id);
   },
 
-  /** File an issue, doc, board, channel or database in a folder of its project; folder "" (or none) takes it out. */
+  /** File an issue, doc, board, channel or database in a folder of its project; folder "" takes it out. */
   async file(ctx, me, a) {
+    // Left out, a folder once took the item out of its folder. Taking it out is said with "".
+    if (typeof a.folder !== 'string') fail('bad_request', 'Give folder: a folder of its project, or "" to take it out');
     const kinds: ItemKind[] = ['issue', 'doc', 'board', 'channel', 'database'];
     const given = kinds.filter((k) => str(a, k));
     // One thing a call: a second would be left where it is, unsaid.

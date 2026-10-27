@@ -1511,11 +1511,11 @@ test('a misspelt property setting, a second thing to file, an option id another 
   await expect(call('codex@test', 'file', { doc: page, database: venues, folder: 'Research' })).rejects.toThrow(/File one thing a call; not doc and database/);
   expect(await t.run(async (ctx: any) => [(await ctx.db.get('docs', page)).folderId ?? null, (await ctx.db.get('databases', venues)).folderId ?? null])).toEqual([null, null]);
   const board = await owner.mutation(api.boards.create, { workspaceId, name: 'Map' });
-  await expect(call('codex@test', 'doc_update', { id: page, project: false, title: 'Renamed' })).rejects.toThrow(/project must be text/);
-  await expect(call('codex@test', 'board_update', { id: board, project: {}, name: 'Renamed' })).rejects.toThrow(/project must be text/);
+  await expect(call('codex@test', 'doc_update', { id: page, project: false, title: 'Renamed' })).rejects.toThrow(/project must name one/);
+  await expect(call('codex@test', 'board_update', { id: board, project: {}, name: 'Renamed' })).rejects.toThrow(/project must name one/);
   // A restore finds an archived board by its id alone, and still reads project first.
   await call('codex@test', 'board_update', { id: board, archived: true });
-  await expect(call('codex@test', 'board_update', { id: board, archived: false, project: { unknown: true } })).rejects.toThrow(/project must be text/);
+  await expect(call('codex@test', 'board_update', { id: board, archived: false, project: { unknown: true } })).rejects.toThrow(/project must name one/);
   expect(await t.run(async (ctx: any) => (await ctx.db.get('boards', board)).archived)).toBe(true);
   await call('codex@test', 'board_update', { id: board, archived: false });
   expect(await t.run(async (ctx: any) => [(await ctx.db.get('docs', page)).title, (await ctx.db.get('boards', board)).name])).toEqual(['Plan', 'Map']);
@@ -1674,7 +1674,7 @@ test('a project named beside an id must be the item’s own', async () => {
   expect(await call('codex@test', 'board_update', { id: board, archived: false, project: 'Vale' })).toMatchObject({ archived: false, name: 'Map' });
 });
 
-test('a channel it cannot see is missing whatever project is named, and a property is found by its ID first', async () => {
+test('a channel it cannot see is missing whatever project is named, and a property name that is another’s ID names neither', async () => {
   const t = setup();
   const { owner, workspaceId, call } = await workspace(t, 'Rohit', 'KRNL');
   await owner.mutation(api.projects.create, { workspaceId, name: 'Launch' });
@@ -1686,19 +1686,25 @@ test('a channel it cannot see is missing whatever project is named, and a proper
   expect(refusal).toMatch(/No channel/);
   expect(refusal).not.toMatch(/Secret/);
 
-  // A name that is another property's ID reaches the property with that ID.
+  // A name that is another property's ID names neither, whatever it is used for: one was written or removed in the
+  // other's place.
   const database = await owner.mutation(api.databases.create, { workspaceId, name: 'Deals' });
   await call('codex@test', 'db_property_add', { database, property: { id: 'alpha', name: 'State', type: 'text' } });
   await call('codex@test', 'db_property_add', { database, property: { id: 'State', name: 'Confidential', type: 'text' } });
-  await expect(call('codex@test', 'db_query', { database, filters: { property: 'State', propertyId: 'alpha', op: 'empty' } })).rejects.toThrow(
-    /A filter names two properties: State and alpha/,
+  const both = /State is the ID of Confidential and the name of another property/;
+  await expect(call('codex@test', 'db_query', { database, filters: { property: 'State', op: 'empty' } })).rejects.toThrow(both);
+  await expect(call('codex@test', 'db_rows_add', { database, rows: [{ Name: 'Example', State: 'Open' }] })).rejects.toThrow(both);
+  await expect(call('codex@test', 'db_property_remove', { database, property: 'State' })).rejects.toThrow(both);
+  // Each is still reached another way.
+  const [row] = (await call('codex@test', 'db_rows_add', { database, rows: [{ Name: 'Example', alpha: 'Open', Confidential: 'Hidden' }] })).ids;
+  expect(await t.run(async (ctx: any) => (await ctx.db.get('databaseRows', row)).values)).toMatchObject({ alpha: 'Open', State: 'Hidden' });
+  await expect(call('codex@test', 'db_query', { database, filters: { property: 'Confidential', propertyId: 'alpha', op: 'empty' } })).rejects.toThrow(
+    /A filter names two properties: Confidential and alpha/,
   );
-  await call('codex@test', 'db_property_remove', { database, property: 'State' });
-  const left = (await call('codex@test', 'db_schema', { database })).properties.map((p: any) => [p.id, p.name]);
-  expect(left).toContainEqual(['alpha', 'State']);
-  expect(left.map(([id]: string[]) => id)).not.toContain('State');
-  // propertyId is an ID only: State is now a name, and no property has it as its ID.
-  await expect(call('codex@test', 'db_query', { database, filters: { propertyId: 'State', op: 'empty' } })).rejects.toThrow(/No property with the ID State/);
+  await call('codex@test', 'db_property_remove', { database, property: 'alpha' });
+  expect((await call('codex@test', 'db_schema', { database })).properties.map((p: any) => p.id)).not.toContain('alpha');
+  // propertyId is an ID only.
+  await expect(call('codex@test', 'db_query', { database, filters: { propertyId: 'Confidential', op: 'empty' } })).rejects.toThrow(/No property with the ID Confidential/);
 });
 
 test('a successor by ID may be in another project, null names no project, and widths and a relation take no null', async () => {
@@ -1709,13 +1715,13 @@ test('a successor by ID may be in another project, null names no project, and wi
   const next = await owner.mutation(api.docs.create, { workspaceId, projectId: ops, title: 'New plan' });
   expect(await call('codex@test', 'doc_metadata', { id: old, project: 'Vale', supersededBy: next })).toMatchObject({ ok: true });
   // Null is refused rather than read as no project, which let an item in any project through.
-  await expect(call('codex@test', 'doc_update', { id: old, project: null, title: 'Renamed' })).rejects.toThrow(/project must be text/);
-  await expect(call('codex@test', 'file', { doc: old, project: null, folder: '' })).rejects.toThrow(/project must be text/);
+  await expect(call('codex@test', 'doc_update', { id: old, project: null, title: 'Renamed' })).rejects.toThrow(/project must name one/);
+  await expect(call('codex@test', 'file', { doc: old, project: null, folder: '' })).rejects.toThrow(/project must name one/);
   const board = await owner.mutation(api.boards.create, { workspaceId, projectId: vale, name: 'Map' });
-  await expect(call('codex@test', 'board_update', { id: board, project: null, name: 'Renamed' })).rejects.toThrow(/project must be text/);
-  await expect(call('codex@test', 'board_read', { id: board, project: null })).rejects.toThrow(/project must be text/);
+  await expect(call('codex@test', 'board_update', { id: board, project: null, name: 'Renamed' })).rejects.toThrow(/project must name one/);
+  await expect(call('codex@test', 'board_read', { id: board, project: null })).rejects.toThrow(/project must name one/);
   await call('codex@test', 'board_update', { id: board, archived: true });
-  await expect(call('codex@test', 'board_update', { id: board, project: null, archived: false })).rejects.toThrow(/project must be text/);
+  await expect(call('codex@test', 'board_update', { id: board, project: null, archived: false })).rejects.toThrow(/project must name one/);
   expect(await t.run(async (ctx: any) => (await ctx.db.get('boards', board)).archived)).toBe(true);
 
   // The tool says widths is an object, as db_view_save takes it; null on one width still resets it.
@@ -1729,4 +1735,53 @@ test('a successor by ID may be in another project, null names no project, and wi
   // group_by and totals go with filters, as the rest of a query does.
   const [row] = (await call('codex@test', 'db_rows_add', { database, rows: [{ Name: 'One' }] })).ids;
   await expect(call('codex@test', 'db_rows_update', { database, row_ids: [row], values: { Name: 'Two' }, group_by: 'Nope' })).rejects.toThrow(/group_by goes with filters/);
+});
+
+test('a template or option named by another’s ID is refused, and a supplied selector is never dropped unsaid', async () => {
+  const t = setup();
+  const { owner, workspaceId, call } = await workspace(t, 'Rohit', 'KRNL');
+  const vale = await owner.mutation(api.projects.create, { workspaceId, name: 'Vale' });
+  // Template A renamed to B's ID: deleting by that ID once deleted A.
+  const database = await owner.mutation(api.databases.create, { workspaceId, projectId: vale, name: 'Bugs' });
+  const { id: a } = await call('codex@test', 'db_template_save', { database, name: 'A', values: {} });
+  const { id: b } = await call('codex@test', 'db_template_save', { database, name: 'B', values: {} });
+  await call('codex@test', 'db_template_save', { database, template: a, name: b });
+  await expect(call('codex@test', 'db_template_delete', { database, template: b })).rejects.toThrow(
+    new RegExp(`${b} is the ID of B and the name of another template`),
+  );
+  expect((await call('codex@test', 'db_templates', { database })).map((x: any) => x.id).sort()).toEqual([a, b].sort());
+  await call('codex@test', 'db_template_delete', { database, template: 'B' });
+  expect((await call('codex@test', 'db_templates', { database })).map((x: any) => x.id)).toEqual([a]);
+  // An option whose name is another option's ID.
+  await call('codex@test', 'db_property_add', { database, property: { name: 'Stage', type: 'select', settings: { options: [{ id: 'o_done', name: 'o_open', color: 'gray' }, { id: 'o_open', name: 'Open', color: 'blue' }] } } });
+  await expect(call('codex@test', 'db_rows_add', { database, rows: [{ Name: 'One', Stage: 'o_open' }] })).rejects.toThrow(
+    /o_open is the ID of Open and the name of another option of Stage/,
+  );
+  await expect(call('codex@test', 'db_query', { database, filters: { property: 'Stage', op: 'equals', value: 'o_open' } })).rejects.toThrow(
+    /o_open is the ID of Open and the name of another option of Stage/,
+  );
+  // A null selector is refused, not read as the other.
+  await expect(call('codex@test', 'db_query', { database, filters: { property: 'Name', propertyId: null, op: 'empty' } })).rejects.toThrow(
+    /leave one out rather than null/,
+  );
+  await expect(call('codex@test', 'db_query', { database, sorts: [{ property: null, propertyId: 'title' }] })).rejects.toThrow(/leave one out rather than null/);
+
+  // Empty text beside an item names no project, so it is refused like null.
+  const board = await owner.mutation(api.boards.create, { workspaceId, projectId: vale, name: 'Map' });
+  await expect(call('codex@test', 'board_update', { id: board, project: '', name: 'Changed' })).rejects.toThrow(/project must name one/);
+  const page = await owner.mutation(api.docs.create, { workspaceId, projectId: vale, title: 'Plan' });
+  await expect(call('codex@test', 'doc_update', { id: page, project: '', title: 'Changed' })).rejects.toThrow(/project must name one/);
+  // A before of null is refused, and nothing changes.
+  await call('codex@test', 'folder_add', { project: 'Vale', name: 'First' });
+  await call('codex@test', 'folder_add', { project: 'Vale', name: 'Second' });
+  await expect(call('codex@test', 'folder_update', { project: 'Vale', folder: 'Second', name: 'Renamed', before: null })).rejects.toThrow(/before must name one/);
+  expect((await call('codex@test', 'folders', { project: 'Vale' })).map((f: any) => f.path ?? f.name)).toContain('Second');
+  // file needs a folder: "" takes an item out, and leaving it out moves nothing.
+  await call('codex@test', 'file', { doc: page, folder: 'First' });
+  await expect(call('codex@test', 'file', { doc: page })).rejects.toThrow(/Give folder/);
+  await expect(call('codex@test', 'file', { doc: page, folder: null })).rejects.toThrow(/Give folder/);
+  expect(await t.run(async (ctx: any) => (await ctx.db.get('docs', page)).folderId)).toBeDefined();
+  // A choice it does not know names those it does.
+  await expect(call('codex@test', 'project_update', { project: 'Vale', status: 'closed' })).rejects.toThrow(/Invalid status: use active, paused, done, archived/);
+  await expect(call('codex@test', 'doc_update', { id: page, font: 'mono' })).rejects.toThrow(/Invalid font: use default, sans, serif/);
 });
