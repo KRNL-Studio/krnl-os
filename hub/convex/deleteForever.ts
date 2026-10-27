@@ -312,8 +312,14 @@ export async function deleteForeverFor(ctx: MutationCtx, me: Doc<'members'>, t: 
     const project = item.row as Doc<'projects'>;
     // Unlinking a product does not stop a change GitHub sent it a moment before, and it must not reach what changed?
     // once the project is going. Its links are gone by now, so nothing new starts.
-    if (!project.deletingAt && (await sending(ctx, project._id)))
-      fail('bad_request', 'A change from GitHub may still be on its way to what changed?. Try again in a minute.');
+    const until = !project.deletingAt && (await sending(ctx, project._id));
+    if (until) {
+      const minutes = Math.ceil((until - Date.now()) / 60_000);
+      fail(
+        'bad_request',
+        `A change from GitHub may still be on its way to what changed?. Try again in ${minutes === 1 ? 'a minute' : `${minutes} minutes`}.`,
+      );
+    }
     const log = project.deletionId && (await ctx.db.get('deletions', project.deletionId));
     const progress = await purge(ctx, t, { by: me._id, deletionId: log && !log.finishedAt ? log._id : undefined });
     if (!progress.done)

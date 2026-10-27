@@ -15,16 +15,19 @@ export const queued = (ctx: QueryCtx, feedId: Id<'releaseFeeds'>, state: 'waitin
     .take(QUEUE_MAX);
 
 /** How long after a try began it may still reach what changed? when nothing answered it. Our call gives up after 25
- *  seconds, but what changed?'s server may go on with it after that, for up to its own limit of 60. */
-export const SENDING_MS = 90_000;
+ *  seconds, but what changed?'s server goes on with it after that, for as long as its function may run. Its receiver
+ *  sets no limit of its own, so its project's default applies, and Vercel allows that 800 seconds at most. */
+export const SENDING_MS = 15 * 60_000;
 
-/** Whether a change may still be on its way to one of the project's products (KOB-35). */
+/** Until when a change may still be on its way to one of the project's products (KOB-35): undefined once none can. */
 export async function sending(ctx: QueryCtx, projectId: Id<'projects'>) {
   const now = Date.now();
-  return !!(await ctx.db
+  const last = await ctx.db
     .query('releaseSends')
     .withIndex('by_projectId_and_until', (q) => q.eq('projectId', projectId).gt('until', now))
-    .first());
+    .order('desc')
+    .first();
+  return last?.until;
 }
 
 /** Stops one feed, with the changes it had on their way. */
