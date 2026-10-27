@@ -269,7 +269,7 @@ export default async ({ page, url, state, rpc, shot }) => {
       await page.keyboard.press('Escape');
       await page.waitForTimeout(200);
     }
-    r.createToCaretMs = { median: median(creates.filter((x) => x >= 0)), failed: creates.filter((x) => x < 0).length };
+    r.createToCaretMs = { median: median(creates.filter((x) => x >= 0)), failed: creates.filter((x) => x < 0).length, each: creates };
 
     await shot(`board-bench-${n}`);
   }

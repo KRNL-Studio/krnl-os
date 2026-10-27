@@ -307,9 +307,10 @@ export default async ({ page, url, state, rpc, shot }) => {
   }
   expect(JSON.stringify(await places(f)) === JSON.stringify(settled), 'a loop with a branch into it stays put too', { settled, now: await places(f) });
 
-  // 17. Two cards dragged together push the card they land on aside.
+  // 17. On a board that asks for it ("Dragging pushes cards aside"), two cards dragged together push the card they
+  // land on aside. By default a drag moves only the cards picked (KOB-82, journeys/boards-drag.mjs).
   const groupId = await make({
-    id: 'fx3', name: 'Group', flow: false, links: [], arrows: [],
+    id: 'fx3', name: 'Group', flow: false, push: true, links: [], arrows: [],
     cards: [card('M', 0, 0, [text('km', 'One')]), card('N', 0, 200, [text('kn', 'Two')]), card('O', 700, 20, [text('ko', 'Three')])],
   });
   f = await open(groupId);

@@ -68,6 +68,20 @@ choices it shares with the inspector are `setFill`, `toggleBorder` and `setTextS
 `node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/journeys/board-selbar.mjs`
 checks every button and its undo, the caret, following the camera, the keyboard and read-only.
 
+## Dragging
+
+A drag moves only the cards picked, and a dropped card stays where it was dropped (KOB-81, KOB-82).
+Cards may overlap: only a card that grows pushes the ones under it down (`reflow`, `settleLoose`).
+A board can turn on "Dragging pushes cards aside" in its settings (`push: true`). With the layout
+on, dropping a connected card turns the layout off in the same undo step (`dropCards`), so nothing
+jumps back. Double-click counts presses itself, because Chrome reports `detail` 0 on pointer events
+(`pressCount`, KOB-79).
+
+`node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/journeys/boards-drag.mjs`
+drags with the mouse and reads back what the canvas saved: a drag over neighbours, a connected
+card dropped with the layout on (and its undo), connecting two cards, and double-clicking a board
+link. `board-bench.mjs` reports `createToCaretMs.failed`, which should be 0.
+
 ## The usability fixes
 
 `node .claude/skills/verify/atlas-verify.mjs run .claude/skills/verify/journeys/board-fixes.mjs`
