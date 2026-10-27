@@ -618,10 +618,12 @@ const ISSUES_PER_RELEASE = 200;
 
 async function onRelease(ctx: MutationCtx, d: Extract<Digest, { kind: 'release' }>) {
   const places = await connected(ctx, d.installationId, d.repo);
-  const entries = await ctx.db
-    .query('changelogEntries')
-    .withIndex('by_releaseId', (q) => q.eq('releaseId', d.id))
-    .take(50);
+  // A project being deleted takes nothing more (KOB-35): its entries go with it.
+  const { rows: entries } = await takeVisible(
+    ctx.db.query('changelogEntries').withIndex('by_releaseId', (q) => q.eq('releaseId', d.id)),
+    50,
+    async (e) => !!(await liveProject(ctx, e.projectId)),
+  );
   if (d.action === 'deleted') {
     for (const e of entries) await ctx.db.delete('changelogEntries', e._id);
     return;

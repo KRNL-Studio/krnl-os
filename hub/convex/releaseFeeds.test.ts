@@ -4,6 +4,7 @@ import { api, internal } from './_generated/api';
 import type { Id } from './_generated/dataModel';
 import { setup, signIn } from '../tests/setup';
 import { linksOf } from './whatChanged';
+import { seal } from './lib/whatChanged';
 
 // What the KRNL OS GitHub App hands on to a linked what changed? product (KOB-44).
 
@@ -418,6 +419,147 @@ test('a project being deleted for good queues and sends nothing more (KOB-35)', 
   await w.tryAgain(queueId);
   expect(w.sent).toHaveLength(0);
   expect(await w.queue()).toEqual([]);
+});
+
+/** A change waiting for its try, as queueFeeds leaves it. */
+const waiting = (w: Awaited<ReturnType<typeof world>>) =>
+  w.t.run(async (ctx) => {
+    const feed = (await ctx.db.query('releaseFeeds').take(1))[0];
+    return await ctx.db.insert('releaseFeedQueue', {
+      workspaceId: w.workspaceId,
+      projectId: w.projectId,
+      feedId: feed._id,
+      capture: { event: 'pull' },
+      state: 'waiting',
+      tries: 0,
+      due: Date.now(),
+    });
+  });
+
+test('an unlink waits for a change already on its way, so nothing arrives after a project goes (KOB-35)', async () => {
+  const w = await world();
+  await w.choose('pulls');
+  const unlink = () => w.owner.action(api.whatChanged.unlink, { projectId: w.projectId, productId: 'tool-product' });
+  const linked = async () => linksOf((await w.t.run((ctx) => ctx.db.get('projects', w.projectId)))!).length;
+
+  // Its try has begun: revoking the token would not stop it.
+  const queueId = await waiting(w);
+  expect(await w.t.mutation(internal.releaseFeeds.begin, { queueId })).toMatchObject({ capture: { event: 'pull' } });
+  await expect(unlink()).rejects.toThrow(/on its way to what changed\? now/);
+  expect(await linked()).toBe(1);
+
+  // Once it has arrived, or could no longer, the unlink goes ahead.
+  await w.t.run((ctx) => ctx.db.patch('releaseFeedQueue', queueId, { sentAt: Date.now() - 61_000 }));
+  await unlink();
+  expect(await linked()).toBe(0);
+});
+
+test("nothing starts on its way to what changed? while the project's products are being changed (KOB-35)", async () => {
+  const w = await world();
+  await w.choose('pulls');
+  const until = Date.now() + 60_000;
+  await w.t.run((ctx) => ctx.db.patch('projects', w.projectId, { whatChangedLease: { id: 'unlinking', until } }));
+  const queueId = await waiting(w);
+  await w.tryAgain(queueId);
+  expect(w.sent).toHaveLength(0);
+  // It waits for the change to be done, then the sweep sends it.
+  expect(await w.t.run((ctx) => ctx.db.get('releaseFeedQueue', queueId))).toMatchObject({
+    state: 'waiting',
+    due: until,
+  });
+  await w.t.run((ctx) => ctx.db.patch('projects', w.projectId, { whatChangedLease: undefined }));
+  await w.tryAgain(queueId);
+  expect(w.sent).toHaveLength(1);
+});
+
+test('a link saved after its lease ran out, or into a project being deleted, is refused (KOB-35)', async () => {
+  const w = await world();
+  const save = () =>
+    w.t.mutation(internal.whatChanged.save, {
+      projectId: w.projectId,
+      lease: 'late',
+      changedThere: true,
+      put: {
+        origin: 'https://changes.example.com',
+        productId: 'late-product',
+        credential: seal('wc_late', w.projectId),
+      },
+    });
+  await w.t.run((ctx) =>
+    ctx.db.patch('projects', w.projectId, { whatChangedLease: { id: 'late', until: Date.now() - 1 } }),
+  );
+  await expect(save()).rejects.toThrow(/still going/);
+  await w.t.run((ctx) =>
+    ctx.db.patch('projects', w.projectId, {
+      whatChangedLease: { id: 'late', until: Date.now() + 60_000 },
+      deletingAt: Date.now(),
+    }),
+  );
+  await expect(save()).rejects.toThrow(/No such project/);
+  const project = await w.t.run((ctx) => ctx.db.get('projects', w.projectId));
+  expect(linksOf(project!).map((l) => l.productId)).toEqual(['tool-product']);
+});
+
+test('a push with no default branch reads the one this installation saved for a project still here (KOB-35)', async () => {
+  const w = await world();
+  // The first row for the repository is a project being deleted, whose branch is no longer kept current.
+  const old = await w.owner.mutation(api.projects.create, { workspaceId: w.workspaceId, name: 'Old' });
+  await w.t.run(async (ctx) => {
+    await ctx.db.patch('githubRepos', w.repoId, { projectId: old, defaultBranch: 'master' });
+    await ctx.db.patch('projects', old, { status: 'archived', deletingAt: Date.now() });
+  });
+  await w.choose('pushes', await repoRow(w));
+  const { default_branch: _, ...unnamed } = REPO;
+  await w.send('push', { ...push('refs/heads/main', 1), repository: unnamed });
+  expect(w.sent).toHaveLength(1);
+});
+
+test('an edited or deleted release leaves a project being deleted alone (KOB-35)', async () => {
+  const w = await world();
+  const old = await w.owner.mutation(api.projects.create, { workspaceId: w.workspaceId, name: 'Old' });
+  const entry = (projectId: Id<'projects'>) =>
+    w.t.run((ctx) =>
+      ctx.db.insert('changelogEntries', {
+        workspaceId: w.workspaceId,
+        projectId,
+        repoId: REPO.id,
+        repo: REPO.full_name,
+        releaseId: 42,
+        tag: 'v1.0',
+        name: 'First',
+        notes: '',
+        url: 'https://github.com/krnl/tool/releases/v1.0',
+        prerelease: false,
+        publishedAt: 1,
+        issueIds: [],
+      }),
+    );
+  const live = await entry(w.projectId);
+  const going = await entry(old);
+  await w.t.run((ctx) => ctx.db.patch('projects', old, { status: 'archived', deletingAt: Date.now() }));
+  const release = (action: string) => ({
+    action,
+    release: {
+      id: 42,
+      tag_name: 'v1.0.1',
+      name: 'Renamed',
+      body: 'New notes',
+      html_url: 'https://github.com/krnl/tool/releases/v1.0.1',
+      author: { login: 'priya' },
+      prerelease: false,
+      draft: false,
+      published_at: '2026-10-02T00:00:00Z',
+    },
+  });
+  await w.send('release', release('edited'));
+  const tags = () =>
+    w.t.run(async (ctx) => [
+      (await ctx.db.get('changelogEntries', live))?.tag ?? null,
+      (await ctx.db.get('changelogEntries', going))?.tag ?? null,
+    ]);
+  expect(await tags()).toEqual(['v1.0.1', 'v1.0']);
+  await w.send('release', release('deleted'));
+  expect(await tags()).toEqual([null, 'v1.0']);
 });
 
 test('a feed holds at most 100 changes for what changed?, and says so when it leaves one out', async () => {
