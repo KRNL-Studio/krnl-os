@@ -622,6 +622,7 @@ test('a project’s preview lists its what changed? links to owners and admins o
   const refused = await priya.query(api.deleteForever.whatGoes, { target });
   expect(refused!.refused).toMatch(/Only an owner or admin/);
   expect(refused!.links).toBeUndefined();
+  expect(refused!.deleting).toBeUndefined();
 });
 
 test('a project being deleted is closed: nothing is read from, added to or linked in it (KOB-35)', async () => {

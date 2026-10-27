@@ -206,7 +206,7 @@ const preview = v.object({
   pages: v.array(v.string()),
   /** What stays, said plainly. */
   stays: v.array(v.string()),
-  /** A project's what changed? links, for an owner or admin to unlink first. Only they are told. */
+  /** A project's what changed? links, for an owner or admin to unlink first. Only they are told this and `deleting`. */
   links: v.optional(
     v.array(
       v.object({ productId: v.string(), name: v.union(v.string(), v.null()), slug: v.union(v.string(), v.null()) }),
@@ -240,22 +240,20 @@ export const whatGoes = query({
       refused = (e as { data?: { message?: string } }).data?.message ?? 'You cannot delete this for good';
     }
     // A project's dialog settles its links first, and stops offering to once it is going. It reads them here, from a
-    // query that says so rather than failing when another tab starts the deletion.
+    // query that says so rather than failing when another tab starts the deletion. Only an owner or admin, who may
+    // delete a project, is told either.
     const project = t.kind === 'project' ? (item.row as Doc<'projects'>) : undefined;
-    const settle = project
-      ? {
-          deleting: project.deletingAt !== undefined,
-          ...(isAdmin(await deciderFor(ctx, me))
-            ? {
-                links: linksOf(project).map((l) => ({
-                  productId: l.productId,
-                  name: l.name ?? null,
-                  slug: l.slug ?? null,
-                })),
-              }
-            : {}),
-        }
-      : {};
+    const settle =
+      project && isAdmin(await deciderFor(ctx, me))
+        ? {
+            deleting: project.deletingAt !== undefined,
+            links: linksOf(project).map((l) => ({
+              productId: l.productId,
+              name: l.name ?? null,
+              slug: l.slug ?? null,
+            })),
+          }
+        : {};
     // The count walks beneath the thing whatever folders shut the reader out of, so only someone who may delete
     // it is told what it holds: an owner or admin for a project, who sees every folder; edit access where it is
     // for the rest, whose contents are filed where it is.
