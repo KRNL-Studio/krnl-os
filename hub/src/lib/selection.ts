@@ -25,19 +25,21 @@ export function toggleChecked(
   return next;
 }
 
-/** A list's checked rows, with the row last clicked as the start of a Shift range. */
+/** A list's checked rows, with the row last clicked as the start of a Shift range. That row is kept by its id, so
+ *  a range still starts from it after the list is sorted again or shows another view; one gone from it starts none. */
 export function useChecked() {
   const [checked, setChecked] = useState<ReadonlySet<string>>(new Set());
-  const anchor = useRef<number | null>(null);
+  const anchor = useRef<string | null>(null);
   // The same functions every render, so a key handler that uses them is not bound again each time.
   const act = useMemo(
     () => ({
       /** Checks or unchecks the row at `index` of `ids` (an empty id is a row that cannot be checked). */
       toggle: (ids: readonly string[], index: number, range: boolean) => {
         // Read the anchor now: the state updater runs later, after the anchor has moved to this row.
-        const from = anchor.current;
+        const at = anchor.current === null ? -1 : ids.indexOf(anchor.current);
+        const from = at < 0 ? null : at;
         setChecked((current) => toggleChecked(current, ids, index, from, range));
-        anchor.current = index;
+        anchor.current = ids[index] || null;
       },
       all: (ids: readonly string[]) => setChecked(new Set(ids)),
       clear: () => {

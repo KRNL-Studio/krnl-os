@@ -6,6 +6,7 @@ import { summon } from '../runs';
 import { channelWithin } from '../folders';
 import { notify } from './notify';
 import { noteReply } from './threads';
+import { takeVisible } from './scan';
 
 /** An agent was mentioned or given an issue. Put it to work:
  *  - if its device runs a runner (for a named agent, the device of the agent
@@ -86,19 +87,22 @@ export async function onAgentAddressed(
   // One run at a time per agent per conversation. A mention while one waits to start joins it; one
   // while it is running waits for it, as a follow-up run. Either way, whoever mentioned it hears.
   const same = (r: Doc<'runs'>) => (a.issueId && r.issueId === a.issueId) || (a.rootId && (r.threadId === a.rootId || (r.channelId === a.channel?._id && r.prompt.includes(a.rootId))));
-  const queued = (await ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', a.agent._id).eq('status', 'queued')).take(50)).find(same);
+  // The newest, so a run made because one was too full to join is the one that grows next, and runs keep their order.
+  const { rows: waiting } = await takeVisible(ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', a.agent._id).eq('status', 'queued')), 50, (r) => !!same(r), 50);
+  const queued: Doc<'runs'> | undefined = waiting[waiting.length - 1];
   const running = (await ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', a.agent._id).eq('status', 'running')).take(50)).find(same);
   const heard = (runId: Id<'runs'>, preview: string) =>
     notify(ctx, a.by._id, { workspaceId: a.by.workspaceId, kind: 'run', actorId: a.agent._id, title: `${a.agent.name} has your message`, preview, runId, issueId: a.issueId, channelId: a.channel?._id, messageId: a.messageId });
   // What a waiting run would say with this added. One too long for it gets a run of its own, so nothing is cut.
   const joined = queued && said && !queued.prompt.endsWith(said) ? `${queued.prompt}\n\n${a.by.name} added:\n\n${said}` : queued?.prompt;
-  if (queued && joined!.length <= JOINED_MAX) {
+  if (queued && joined !== undefined && joined.length <= JOINED_MAX) {
     if (joined !== queued.prompt) await ctx.db.patch('runs', queued._id, { prompt: joined });
     await heard(queued._id, 'It was added to the run waiting to start.');
     return;
   }
   if (!prompt) return;
-  const result = await summon(ctx, a.by, { agentId: a.agent._id, prompt, projectId, issueId: a.issueId, channelId: a.channel?._id, threadId: a.rootId, fresh, afterRunId: running?._id });
+  // It waits for the run before it in this conversation: the one too full to join, or the one running.
+  const result = await summon(ctx, a.by, { agentId: a.agent._id, prompt, projectId, issueId: a.issueId, channelId: a.channel?._id, threadId: a.rootId, fresh, afterRunId: queued?._id ?? running?._id });
   if (running && typeof result === 'string') await heard(result, 'It is busy here, so it picks this up when its current run ends.');
   if (typeof result !== 'string') {
     // Never wider than the issue it is about (see folders.ts, channelWithin).

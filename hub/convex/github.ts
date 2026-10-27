@@ -11,6 +11,7 @@ import { dropRepo } from './lib/releaseFeeds';
 import { forwardToReleases } from './releaseFeeds';
 import { addActivity } from './lib/issueActivity';
 import { issueAt } from './lib/issueKeys';
+import { workspaceProjects } from './lib/projectKeys';
 import { createIssue, moveFromGitHub, LABEL_MAX, LABELS_MAX, type GitHubCause } from './issues';
 import { githubConfig, gh, hasDoneWhen, installationToken, issueKeys, pullKeys, signState, type Digest, type GitHubRepo } from './lib/github';
 
@@ -520,20 +521,23 @@ async function onPull(ctx: MutationCtx, d: Extract<Digest, { kind: 'pull' }>) {
   // What the pull request says now decides whether it finishes an issue, for links made earlier too. A key names the
   // issue it was given to, so an issue that has moved (KOB-52) is found by its old key and its new one alike, and
   // "Refs" by either rules out "Fixes" by the other.
-  const issuesOf = async (keys: Set<string>) => {
+  const issuesOf = async (keys: Set<string>, projects: Doc<'projects'>[]) => {
     const out = new Set<Id<'issues'>>();
     for (const k of keys) {
       const [, key, number] = /^(.+)-(\d+)$/.exec(k) ?? [];
-      for (const place of places) {
-        const issue = place.project.key.toUpperCase() === key ? await issueAt(ctx, place.project._id, Number(number)) : null;
+      for (const project of projects) {
+        const issue = project.key.toUpperCase() === key ? await issueAt(ctx, project._id, Number(number)) : null;
         if (issue) out.add(issue._id);
       }
     }
     return out;
   };
   const { finishes, partOf } = pullKeys(d.branch, d.title, d.body);
-  const only = await issuesOf(partOf);
-  const finishing = new Set([...(await issuesOf(finishes))].filter((id) => !only.has(id)));
+  // "Refs" by any key an issue has had holds it back, even one from a project no longer connected here: it can only
+  // ever stop an issue finishing. Finishing needs a connected project.
+  const everywhere = await Promise.all([...new Set(places.map((p) => p.project.workspaceId))].map((w) => workspaceProjects(ctx, w)));
+  const only = await issuesOf(partOf, everywhere.flat());
+  const finishing = new Set([...(await issuesOf(finishes, places.map((p) => p.project)))].filter((id) => !only.has(id)));
   const linked = new Set<Id<'issues'>>();
   const targets: { issueId: Id<'issues'>; place: Connected; fresh: boolean; closes: boolean }[] = [];
   for (const l of had) {

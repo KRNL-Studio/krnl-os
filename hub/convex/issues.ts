@@ -11,7 +11,7 @@ import { mentionIds, plain } from './lib/mentions';
 import { notify } from './lib/notify';
 import { onAgentAddressed, onAgentGivenIssues } from './lib/agentHooks';
 import { takeVisible } from './lib/scan';
-import { addActivity } from './lib/issueActivity';
+import { addActivity, touchIssue } from './lib/issueActivity';
 import { cleanFilter, matchesFilter } from '../shared/issueView';
 import { openQueueJob } from './lib/workQueueState';
 
@@ -342,6 +342,12 @@ function keysText(keys: string[]) {
 
 /** The issues an item names by key, so the inbox shows it only to someone who can still see each (access.ts, seesNotice). */
 const named = (items: { issue: Doc<'issues'> }[]) => items.slice(0, KEYS_NAMED).map((t) => t.issue._id);
+
+/** How many runs `tellAll` starts: one for each place an agent's newly given issues are in (onAgentGivenIssues). */
+export function runsToStart(me: Doc<'members'>, told: Told) {
+  const given = told.assigned.filter((t) => t.assignee.kind === 'agent' && t.assignee._id !== me._id && !openQueueJob(t.issue));
+  return new Set(given.map((t) => `${t.assignee._id}/${t.issue.projectId}/${t.issue.folderId ?? ''}`)).size;
+}
 
 /** Each person given issues hears once, and an agent given several gets one run for them (onAgentGivenIssues).
  *  Whoever filed issues now done hears once. One issue is told as it is when changed alone. */
@@ -760,6 +766,7 @@ export const move = mutation({
     // Halving runs out of floating-point room after about 40 drops into one gap. Then the column is renumbered.
     if ((!upper || upper.rank < rank) && (!lower || rank < lower.rank)) await ctx.db.patch('issues', issueId, { rank });
     else await reorder(ctx, issue, status, upper);
+    await touchIssue(ctx, issueId);
     return null;
   },
 });

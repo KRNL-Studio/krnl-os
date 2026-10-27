@@ -148,7 +148,7 @@ export function IssueBulkBar({
         projectId={projectId}
         runsFor={runsFor}
         disabled={busy}
-        onChange={(assigneeId) => void run({ assigneeId })}
+        onChange={(assigneeId) => void run({ assigneeId, runs: assigneeId ? runsFor(assigneeId) : undefined })}
       />
       <DueDate disabled={busy} onSet={(dueDate) => run({ dueDate })} />
       <Labels disabled={busy} labels={labels} onSet={(change) => run(change)} />

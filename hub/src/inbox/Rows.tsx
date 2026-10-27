@@ -72,8 +72,9 @@ function useOpenItem() {
       );
     } else if (n.runId) navigate(`${base}/agents?run=${n.runId}`);
     else if (n.kind === 'run') navigate(`${base}/agents`);
-    // Several issues given at once (KOB-52) are listed together on My issues.
+    // Several issues given at once (KOB-52) are listed together on My issues, and several done in their project.
     else if (n.kind === 'assigned') navigate(`${base}/my-issues`);
+    else if (n.issueIds?.length && projectId) navigate(`${base}/p/${projectId}/issues`);
   };
 }
 

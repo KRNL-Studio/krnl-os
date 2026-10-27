@@ -18,14 +18,14 @@ export function RunConfirm({
   confirmLabel,
   backLabel = 'Back to message',
   description = 'Nothing is sent until you confirm. Back keeps your message as it is.',
-  runsEach = 1,
+  runsEach,
   onConfirm,
   onBack,
 }: {
   open: boolean;
   agents: Candidate[];
-  /** Runs each agent may start: one per folder, for issues in several folders given at once (KOB-52). An issue
-   *  that cannot be changed starts none, so more than one is said as "up to". */
+  /** Runs each agent may start, for issues given at once (KOB-52): one per folder. An issue that cannot be changed,
+   *  or that the agent cannot see, starts none, so this is said as "at most". */
   runsEach?: number;
   /** What confirming does: "Send", "Save", "Assign" or "Create". */
   confirmLabel: string;
@@ -39,8 +39,9 @@ export function RunConfirm({
   // Where each agent runs: a named agent's device is its host's, which its name does not say.
   const availability = useRunAvailability();
   const confirm = () => onConfirm(agents.filter((a) => quiet.has(a.id)).map((a) => a.id));
-  const runs = agents.length * runsEach;
-  const upTo = runsEach > 1 ? 'up to ' : '';
+  const each = runsEach ?? 1;
+  const runs = agents.length * each;
+  const upTo = each > 1 ? 'up to ' : '';
 
   return (
     <Dialog open={open} onOpenChange={(o) => !o && onBack()}>
@@ -65,13 +66,15 @@ export function RunConfirm({
             return (
               <li key={a.id} className="space-y-1.5">
                 <p>
-                  This starts {runsEach > 1 ? `up to ${runsEach} runs` : 'a run'} of <b className="font-semibold">{own}</b>
+                  This starts{' '}
+                  {runsEach === undefined ? 'a run' : each > 1 ? `up to ${each} runs` : 'at most one run'} of{' '}
+                  <b className="font-semibold">{own}</b>
                   {device && (
                     <>
                       {' '}on <b className="font-semibold">{device}</b>
                     </>
                   )}
-                  {runsEach > 1 && ', one for each folder the issues are in'}.
+                  {each > 1 && ', one for each folder the issues are in'}.
                 </p>
                 <label className="flex cursor-pointer items-center gap-2 text-sm text-muted-foreground">
                   <Checkbox

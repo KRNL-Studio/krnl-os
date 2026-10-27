@@ -19,7 +19,7 @@ import {
 import { visibleFolder } from './folders';
 import { addActivity } from './lib/issueActivity';
 import { queueHolds } from './lib/workQueueState';
-import { nextRank, tellAll, updateIssue, validAssignee, type Told, type UpdateIssueArgs } from './issues';
+import { nextRank, runsToStart, tellAll, updateIssue, validAssignee, type Told, type UpdateIssueArgs } from './issues';
 import { BULK_MAX } from '../shared/bulk';
 
 // Changing many issues at once (KOB-52). Each issue is changed as it would be alone, with its own checks and its own
@@ -78,13 +78,15 @@ export const update = mutation({
     dueDate: v.optional(v.union(v.string(), v.null())),
     addLabels: v.optional(v.array(v.string())),
     removeLabels: v.optional(v.array(v.string())),
+    // The most runs the person agreed to start (RunConfirm). Issues filed elsewhere since would start more.
+    runs: v.optional(v.number()),
   },
   returns: v.object({
     updated: v.number(),
     skipped: v.array(skip),
     undo: v.array(undoItem),
   }),
-  handler: async (ctx, { workspaceId, issueIds, addLabels, removeLabels, ...set }) => {
+  handler: async (ctx, { workspaceId, issueIds, addLabels, removeLabels, runs, ...set }) => {
     const me = await requireMember(ctx, workspaceId);
     if (Object.values(set).every((x) => x === undefined) && !addLabels?.length && !removeLabels?.length)
       fail('bad_request', 'Choose what to change');
@@ -108,9 +110,11 @@ export const update = mutation({
       const after = fieldsOf(now);
       if (FIELDS.some((f) => !same(before[f], after[f]))) undo.push({ issueId, before, after, seen: 0 });
     }
+    if (runs !== undefined && runsToStart(me, told) > runs)
+      fail('conflict', 'Some of these issues are in other folders now, so this would start more runs. Look again.');
     await tellAll(ctx, me, told);
     // Read once everything this change does is done: an assignment's run can write on an issue's activity too.
-    for (const item of undo) item.seen = (await ctx.db.get('issues', item.issueId))!.activityCount ?? 0;
+    for (const item of undo) item.seen = (await ctx.db.get('issues', item.issueId))!.revision ?? 0;
     return { updated: undo.length, skipped, undo };
   },
 });
@@ -141,7 +145,7 @@ export const undo = mutation({
       }
       const changed = FIELDS.filter((f) => !same(before[f], after[f]));
       // A field changed away and back again looks untouched, so any later activity on the issue keeps all of it.
-      if ((issue.activityCount ?? 0) !== seen || changed.some((f) => !same(fieldsOf(issue)[f], after[f]))) {
+      if ((issue.revision ?? 0) !== seen || changed.some((f) => !same(fieldsOf(issue)[f], after[f]))) {
         kept += changed.length;
         continue;
       }
@@ -199,6 +203,9 @@ function audiences(ctx: QueryCtx, workspaceId: Id<'workspaces'>) {
 
 const WIDER = 'More people would see it there, which only an owner or admin can allow. Ask an admin.';
 
+/** The most GitHub links one move takes with its issues. At 5000, 500 issues took longer than a request may. */
+const LINKS_MOVED = 1000;
+
 /** Moves one issue to `folderId` in `project`, as `me`, whose rights there are checked already. It takes the
  *  project's next number, and its old key keeps finding it (lib/issueKeys.ts). Its activity, description history and
  *  files go with it, and so do its GitHub links where that project is connected to their repository. An assignee who
@@ -210,6 +217,7 @@ async function moveIssue(
   projectId: Id<'projects'>,
   folderId: Id<'folders'> | undefined,
   audience: ReturnType<typeof audiences>,
+  repos: Doc<'githubRepos'>[],
 ) {
   const issue = await ctx.db.get('issues', issueId);
   if (!issue || issue.workspaceId !== me.workspaceId) fail('not_found', 'No such issue');
@@ -258,15 +266,13 @@ async function moveIssue(
     rank: await nextRank(ctx, project._id, issue.status),
     assigneeId,
   });
-  // A pull request's link goes with it where the new project is connected to that repository, so its releases count
-  // the issue. Elsewhere the link stays with the connection that made it, which keeps it up to date (github.ts).
-  const repos = await ctx.db
-    .query('githubRepos')
-    .withIndex('by_projectId', (q) => q.eq('projectId', project._id))
-    .take(100);
-  for await (const link of ctx.db.query('githubLinks').withIndex('by_issueId', (q) => q.eq('issueId', issue._id)))
-    if (repos.some((r) => r.repoId === link.repoId))
-      await ctx.db.patch('githubLinks', link._id, { projectId: project._id });
+  // A pull request's link goes with it where the new project is connected to that repository (`repos`), so its
+  // releases count the issue. Elsewhere the link stays with the connection that made it, which keeps it up to date
+  // (github.ts). `move` has counted them.
+  if (repos.length)
+    for await (const link of ctx.db.query('githubLinks').withIndex('by_issueId', (q) => q.eq('issueId', issue._id)))
+      if (repos.some((r) => r.repoId === link.repoId))
+        await ctx.db.patch('githubLinks', link._id, { projectId: project._id });
   await addActivity(ctx, issue._id, {
     authorId: me._id,
     kind: 'change',
@@ -295,11 +301,35 @@ export const move = mutation({
     if (folderId) await visibleFolder(access(ctx, me), folderId, project._id);
     await assertCanAt(ctx, me, { projectId, folderId }, 'issues', 'edit');
     const audience = audiences(ctx, me.workspaceId);
+    const repos = await ctx.db
+      .query('githubRepos')
+      .withIndex('by_projectId', (q) => q.eq('projectId', projectId))
+      .take(100);
+    // Each link that goes with its issue is written, so a move takes at most so many, counted before anything moves.
+    // Only issues the person may move are counted, so the answer says nothing of one they cannot see.
+    if (repos.length) {
+      const ac = access(ctx, me);
+      let links = 0;
+      for (const issueId of idsOf(issueIds)) {
+        const issue = await ctx.db.get('issues', issueId);
+        if (!issue || issue.workspaceId !== me.workspaceId || !(await ac.can(issue, 'issues', 'edit'))) continue;
+        const rows = await ctx.db
+          .query('githubLinks')
+          .withIndex('by_issueId', (q) => q.eq('issueId', issueId))
+          .take(LINKS_MOVED + 1 - links);
+        links += rows.length;
+        if (links > LINKS_MOVED)
+          fail(
+            'bad_request',
+            `These issues have more than ${LINKS_MOVED} GitHub links between them. Move fewer at once.`,
+          );
+      }
+    }
     const moved: { issueId: Id<'issues'>; key: string }[] = [];
     const skipped: Skip[] = [];
     for (const issueId of idsOf(issueIds)) {
       try {
-        moved.push({ issueId, key: await moveIssue(ctx, me, issueId, projectId, folderId, audience) });
+        moved.push({ issueId, key: await moveIssue(ctx, me, issueId, projectId, folderId, audience, repos) });
       } catch (e) {
         skipped.push({ issueId, reason: reason(e) });
       }

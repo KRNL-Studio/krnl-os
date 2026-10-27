@@ -285,6 +285,14 @@ test('Undo keeps an issue anyone has touched since, even back to the same value 
     await ctx.db.patch('issues', c.id, { updatedAt: set.undo[0].seen });
   });
   expect(await w.owner.mutation(api.issueBulk.undo, { workspaceId: w.ws, items: set.undo })).toMatchObject({ restored: 0, kept: 1 });
+
+  // Filing an issue or moving it in its column writes no activity line, and is a change since all the same.
+  const [d, e] = [await w.file('Filed since'), await w.file('Moved since')];
+  const both = await w.owner.mutation(api.issueBulk.update, { workspaceId: w.ws, issueIds: [d.id, e.id], priority: 3 });
+  const shelf = await w.owner.mutation(api.folders.create, { projectId: w.vale, name: 'Shelf' });
+  await w.priya.mutation(api.folders.file, { kind: 'issue', id: d.id, folderId: shelf });
+  await w.priya.mutation(api.issues.move, { issueId: e.id, status: 'todo', after: d.id });
+  expect(await w.owner.mutation(api.issueBulk.undo, { workspaceId: w.ws, items: both.undo })).toMatchObject({ restored: 0, kept: 2 });
 });
 
 test('Undo says the same of an issue someone cannot see as of one that is gone, whatever they guess', async () => {
@@ -349,7 +357,15 @@ test('a run for many issues names every one, by key alone, and one too long to a
   const runs = await w.runsOf(w.ids.lead);
   expect(runs).toHaveLength(2);
   expect(runs.find((r) => r._id === run._id)!.prompt).toBe(full);
-  expect(runs.find((r) => r._id !== run._id)!.prompt).toContain('Rohit assigned you 3 issues in Vale: VAL-1, VAL-2, VAL-3.');
+  const second = runs.find((r) => r._id !== run._id)!;
+  expect(second.prompt).toContain('Rohit assigned you 3 issues in Vale: VAL-1, VAL-2, VAL-3.');
+  // It waits for the full one, so the agent never works VAL-1 in two runs at once, and the next to come joins it.
+  expect(second.afterRunId).toBe(run._id);
+  await w.owner.mutation(api.issueBulk.update, { workspaceId: w.ws, issueIds: issueIds.slice(0, 3), assigneeId: w.ids.priya });
+  await w.owner.mutation(api.issueBulk.update, { workspaceId: w.ws, issueIds: issueIds.slice(0, 3), assigneeId: w.ids.lead });
+  const after = await w.runsOf(w.ids.lead);
+  expect(after).toHaveLength(2);
+  expect(after.find((r) => r._id === second._id)!.prompt).toContain('Rohit added:');
 });
 
 test('who may see a moved issue is decided by lasting access, not by a run that narrows an agent for now', async () => {
@@ -458,4 +474,42 @@ test('a pull request keeps its links up to date after the issue moves, and its o
   await w.t.mutation(internal.github.ingest, { delivery: 'release', event: release });
   const entries = await w.t.run((ctx) => ctx.db.query('changelogEntries').withIndex('by_projectId_and_repoId_and_publishedAt', (q) => q.eq('projectId', w.ops).eq('repoId', 501)).take(5));
   expect(entries.map((e) => e.issueIds)).toEqual([[both]]);
+
+  // "Refs" by an old key holds the issue back after its old project lets go of the repository too.
+  const later = (await w.file('Moved, then Vale let go')).id;
+  const [{ key: now }] = (await w.owner.mutation(api.issueBulk.move, { issueIds: [later], projectId: w.ops })).moved;
+  const old = `VAL-${(await w.t.run((ctx) => ctx.db.query('issueMoves').withIndex('by_issueId', (q) => q.eq('issueId', later)).unique()))!.number}`;
+  await w.t.run(async (ctx) => {
+    for (const r of await ctx.db.query('githubRepos').withIndex('by_projectId', (q) => q.eq('projectId', w.vale)).take(10))
+      if (r.repoId === 501) await ctx.db.delete('githubRepos', r._id);
+  });
+  const refs = { ...pull(501, 'acme/app', 12, 'More of it'), body: `Refs ${old}`, branch: `${now.toLowerCase()}-work` };
+  await w.t.mutation(internal.github.ingest, { delivery: 'refs-open', event: refs });
+  await w.t.mutation(internal.github.ingest, { delivery: 'refs-merge', event: { ...refs, ...merged } });
+  expect((await w.issue(later)).issue.status).not.toBe('done');
+
+  // A move takes at most 1000 links with its issues, counted before anything moves.
+  const busy = (await w.file('Linked a lot')).id;
+  const { _id: _, _creationTime: __, ...link } = await linkOf(both);
+  await w.t.run(async (ctx) => {
+    for (let n = 0; n < 1001; n++) await ctx.db.insert('githubLinks', { ...link, issueId: busy, projectId: w.vale, number: 1000 + n });
+  });
+  await expect(w.owner.mutation(api.issueBulk.move, { issueIds: [busy], projectId: w.ops })).rejects.toThrow(
+    /more than 1000 GitHub links between them. Move fewer at once/,
+  );
+  expect((await w.issue(busy)).issue.projectId).toBe(w.vale);
+});
+
+test('an assignment that would start more runs than the person agreed to is refused, and changes nothing', async () => {
+  const w = await world();
+  const shelf = await w.owner.mutation(api.folders.create, { projectId: w.vale, name: 'Shelf' });
+  const [here, there] = [await w.file('Here'), await w.file('There', { folderId: shelf })];
+  const assign = (runs: number) =>
+    w.owner.mutation(api.issueBulk.update, { workspaceId: w.ws, issueIds: [here.id, there.id], assigneeId: w.ids.lead, runs });
+  // One was filed in Shelf after the person was told one run would start.
+  await expect(assign(1)).rejects.toThrow(/in other folders now, so this would start more runs/);
+  expect((await w.issue(here.id)).issue.assigneeId).toBeFalsy();
+  expect(await w.runsOf(w.ids.lead)).toHaveLength(0);
+  expect(await assign(2)).toMatchObject({ updated: 2 });
+  expect(await w.runsOf(w.ids.lead)).toHaveLength(2);
 });
