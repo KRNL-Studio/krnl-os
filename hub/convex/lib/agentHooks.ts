@@ -73,11 +73,10 @@ export async function onAgentAddressed(
       said = plain(a.comment, names);
       prompt = `${a.by.name} mentioned you in a comment on ${key}: ${issue.title}\n\n${said}\n\nThe issue says:\n${issue.description ?? '(no description)'}\n\nReply with issue_comment {id: "${key}"}.`;
     } else if (a.batch) {
-      // Every issue reaches the run: with its title while they all fit in a prompt (runs.ts keeps 20,000 characters),
-      // by key alone when they would not.
-      const titled = a.batch.map((i) => `${project.key}-${i.number}: ${i.title}`).join('\n');
-      said = titled.length <= BATCH_TEXT ? titled : a.batch.map((i) => `${project.key}-${i.number}`).join(', ');
-      prompt = `${a.by.name} assigned you ${a.batch.length} issues in ${project.name}:\n\n${said}\n\nRead each with issue {id: "${key}"}, and work through them.`;
+      // By key alone: the agent reads each with issue, which checks what it may see then. A title in the prompt would
+      // stay there for anyone who can see the run, after its issue is moved somewhere they cannot see.
+      said = a.batch.map((i) => `${project.key}-${i.number}`).join(', ');
+      prompt = `${a.by.name} assigned you ${a.batch.length} issues in ${project.name}: ${said}.\n\nRead each with issue {id: "${key}"}, and work through them.`;
     } else {
       said = `${key}: ${issue.title}`;
       prompt = `${a.by.name} assigned you ${key}: ${issue.title}\n\n${issue.description ?? ''}`.trim();
@@ -91,15 +90,15 @@ export async function onAgentAddressed(
   const running = (await ctx.db.query('runs').withIndex('by_agentId_and_status', (q) => q.eq('agentId', a.agent._id).eq('status', 'running')).take(50)).find(same);
   const heard = (runId: Id<'runs'>, preview: string) =>
     notify(ctx, a.by._id, { workspaceId: a.by.workspaceId, kind: 'run', actorId: a.agent._id, title: `${a.agent.name} has your message`, preview, runId, issueId: a.issueId, channelId: a.channel?._id, messageId: a.messageId });
-  if (queued) {
-    // Issues added to a waiting run are named in it, so they decide who can see it too (access.ts, runVisible).
-    const issueIds = a.batch ? [...new Set([...(queued.issueIds ?? (queued.issueId ? [queued.issueId] : [])), ...a.batch.map((i) => i._id)])] : queued.issueIds;
-    if (said && !queued.prompt.endsWith(said)) await ctx.db.patch('runs', queued._id, { prompt: `${queued.prompt}\n\n${a.by.name} added:\n\n${said}`.slice(0, 40000), issueIds });
+  // What a waiting run would say with this added. One too long for it gets a run of its own, so nothing is cut.
+  const joined = queued && said && !queued.prompt.endsWith(said) ? `${queued.prompt}\n\n${a.by.name} added:\n\n${said}` : queued?.prompt;
+  if (queued && joined!.length <= JOINED_MAX) {
+    if (joined !== queued.prompt) await ctx.db.patch('runs', queued._id, { prompt: joined });
     await heard(queued._id, 'It was added to the run waiting to start.');
     return;
   }
   if (!prompt) return;
-  const result = await summon(ctx, a.by, { agentId: a.agent._id, prompt, projectId, issueId: a.issueId, issueIds: a.batch?.map((i) => i._id), channelId: a.channel?._id, threadId: a.rootId, fresh, afterRunId: running?._id });
+  const result = await summon(ctx, a.by, { agentId: a.agent._id, prompt, projectId, issueId: a.issueId, channelId: a.channel?._id, threadId: a.rootId, fresh, afterRunId: running?._id });
   if (running && typeof result === 'string') await heard(result, 'It is busy here, so it picks this up when its current run ends.');
   if (typeof result !== 'string') {
     // Never wider than the issue it is about (see folders.ts, channelWithin).
@@ -120,13 +119,12 @@ export async function onAgentAddressed(
   }
 }
 
-/** The most text a run for several issues gives their titles; above it, they are listed by key. */
-const BATCH_TEXT = 15_000;
+/** The longest prompt a waiting run grows to as more is added to it. */
+const JOINED_MAX = 40_000;
 
 /** An agent was given several issues at once (KOB-52). It gets one run for the issues in each project and folder,
- *  listing them all, so a run never carries what one folder's audience can see into another's. Each run is about the
- *  first issue of its folder and names the rest, and only someone who can see every one of them can see the run, even
- *  after one moves. One issue alone is addressed as usual. */
+ *  naming them all by key, so a run never carries what one folder's audience can see into another's. Each run is
+ *  about the first issue of its folder, which decides who can see the run. One issue alone is addressed as usual. */
 export async function onAgentGivenIssues(ctx: MutationCtx, a: { agent: Doc<'members'>; by: Doc<'members'>; issues: Doc<'issues'>[] }) {
   const places = new Map<string, Doc<'issues'>[]>();
   for (const i of a.issues) {

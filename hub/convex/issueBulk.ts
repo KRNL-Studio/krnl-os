@@ -47,8 +47,8 @@ const fieldsOf = (i: Doc<'issues'>): Fields => ({
 });
 const same = (a: Fields[keyof Fields], b: Fields[keyof Fields]) =>
   Array.isArray(a) && Array.isArray(b) ? a.length === b.length && a.every((x, i) => x === b[i]) : a === b;
-/** One issue's part of a bulk change, for Undo: its fields before and after, and when it was last updated after. */
-const undoItem = v.object({ issueId: v.id('issues'), before: fields, after: fields, at: v.number() });
+/** One issue's part of a bulk change, for Undo: its fields before and after, and how many activity lines it had after. */
+const undoItem = v.object({ issueId: v.id('issues'), before: fields, after: fields, seen: v.number() });
 type UndoItem = typeof undoItem.type;
 
 /** Why one issue of many was left as it was: what changing it alone would have said, though never more than that
@@ -106,11 +106,11 @@ export const update = mutation({
       const now = (await ctx.db.get('issues', issueId))!;
       const before = fieldsOf(was!);
       const after = fieldsOf(now);
-      if (FIELDS.some((f) => !same(before[f], after[f]))) undo.push({ issueId, before, after, at: 0 });
+      if (FIELDS.some((f) => !same(before[f], after[f]))) undo.push({ issueId, before, after, seen: 0 });
     }
     await tellAll(ctx, me, told);
     // Read once everything this change does is done: an assignment's run can write on an issue's activity too.
-    for (const item of undo) item.at = (await ctx.db.get('issues', item.issueId))!.updatedAt ?? 0;
+    for (const item of undo) item.seen = (await ctx.db.get('issues', item.issueId))!.activityCount ?? 0;
     return { updated: undo.length, skipped, undo };
   },
 });
@@ -131,7 +131,7 @@ export const undo = mutation({
     let restored = 0;
     let kept = 0;
     const ac = access(ctx, me);
-    for (const { issueId, before, after, at } of items) {
+    for (const { issueId, before, after, seen } of items) {
       const issue = await ctx.db.get('issues', issueId);
       // Nothing about an issue is read before the person is known to be able to change it, and a missing issue is
       // refused in the same words, so Undo says nothing about one they cannot see.
@@ -141,7 +141,7 @@ export const undo = mutation({
       }
       const changed = FIELDS.filter((f) => !same(before[f], after[f]));
       // A field changed away and back again looks untouched, so any later activity on the issue keeps all of it.
-      if ((issue.updatedAt ?? 0) !== at || changed.some((f) => !same(fieldsOf(issue)[f], after[f]))) {
+      if ((issue.activityCount ?? 0) !== seen || changed.some((f) => !same(fieldsOf(issue)[f], after[f]))) {
         kept += changed.length;
         continue;
       }
@@ -160,8 +160,9 @@ export const undo = mutation({
 });
 
 /** The most members, people and agents together, whose access a move compares. A workspace bigger than this moves
- *  issues across projects only through an owner or admin. */
-const VIEWERS_READ = 2000;
+ *  issues across projects only through an owner or admin. Each one's access is worked out for both places, which is
+ *  most of a move's time: at 2000 a move took close to a minute on a test machine, beyond what a request may take. */
+const VIEWERS_READ = 500;
 
 /** Who can see issues filed at a place, for each place one move compares, from one read of the members: by their
  *  lasting access, with no run counted, since a run narrows an agent only while it lasts and a moved issue stays
@@ -200,8 +201,8 @@ const WIDER = 'More people would see it there, which only an owner or admin can 
 
 /** Moves one issue to `folderId` in `project`, as `me`, whose rights there are checked already. It takes the
  *  project's next number, and its old key keeps finding it (lib/issueKeys.ts). Its activity, description history and
- *  files go with it; its GitHub links stay with the repository connection they came through, which keeps them up to
- *  date (github.ts). An assignee who cannot see it there is taken off. `audience` says who can see issues at a place. */
+ *  files go with it, and so do its GitHub links where that project is connected to their repository. An assignee who
+ *  cannot see it there is taken off. `audience` says who can see issues at a place. */
 async function moveIssue(
   ctx: MutationCtx,
   me: Doc<'members'>,
@@ -257,6 +258,15 @@ async function moveIssue(
     rank: await nextRank(ctx, project._id, issue.status),
     assigneeId,
   });
+  // A pull request's link goes with it where the new project is connected to that repository, so its releases count
+  // the issue. Elsewhere the link stays with the connection that made it, which keeps it up to date (github.ts).
+  const repos = await ctx.db
+    .query('githubRepos')
+    .withIndex('by_projectId', (q) => q.eq('projectId', project._id))
+    .take(100);
+  for await (const link of ctx.db.query('githubLinks').withIndex('by_issueId', (q) => q.eq('issueId', issue._id)))
+    if (repos.some((r) => r.repoId === link.repoId))
+      await ctx.db.patch('githubLinks', link._id, { projectId: project._id });
   await addActivity(ctx, issue._id, {
     authorId: me._id,
     kind: 'change',

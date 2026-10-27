@@ -25,7 +25,7 @@ import { AssigneePicker } from './pickers';
 type Change = Omit<FunctionArgs<typeof api.issueBulk.update>, 'workspaceId' | 'issueIds'>;
 type Undo = FunctionReturnType<typeof api.issueBulk.update>['undo'];
 type Skipped = FunctionReturnType<typeof api.issueBulk.update>['skipped'];
-type Checked = { id: Id<'issues'>; key: string; folderId?: Id<'folders'> };
+type Checked = { id: Id<'issues'>; key: string; folderId?: Id<'folders'>; assigneeId?: Id<'members'> };
 
 const issues = (n: number) => `${n.toLocaleString('en-IN')} ${n === 1 ? 'issue' : 'issues'}`;
 
@@ -65,8 +65,10 @@ export function IssueBulkBar({
   const busy = working || tooMany;
   const keys = new Map<string, string>(checked.map((c) => [c.id, c.key]));
   const issueIds = checked.map((c) => c.id);
-  // An agent given issues in several folders starts a run in each (lib/agentHooks.ts, onAgentGivenIssues).
-  const folders = new Set(checked.map((c) => c.folderId ?? '')).size;
+  // An agent given issues in several folders starts a run in each (lib/agentHooks.ts, onAgentGivenIssues). One it
+  // has already starts none.
+  const runsFor = (agentId: string) =>
+    new Set(checked.filter((c) => c.assigneeId !== agentId).map((c) => c.folderId ?? '')).size;
 
   const putBack = async (items: Undo) => {
     const { kept, skipped } = await undo({ workspaceId: w.workspace._id, items });
@@ -144,7 +146,7 @@ export function IssueBulkBar({
         label="Assignee"
         value={undefined}
         projectId={projectId}
-        runs={folders}
+        runsFor={runsFor}
         disabled={busy}
         onChange={(assigneeId) => void run({ assigneeId })}
       />

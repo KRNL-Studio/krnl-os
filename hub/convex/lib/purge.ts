@@ -376,10 +376,6 @@ export const cascade: Record<TableNames, Entry> = {
       under('channels', 'by_channelId', 'channelId'),
       under('messages', 'by_threadId', 'threadId'),
     ],
-    references: {
-      issueIds:
-        'the other issues a run about several names (KOB-52); one that is gone hides the run (access.ts, runVisible), and it goes with its first, issueId',
-    },
   },
 
   // A person's own History: nothing in it belongs to a workspace.

@@ -540,6 +540,7 @@ export default defineSchema({
     completedAt: v.optional(v.number()),
     createdAt: v.optional(v.number()), // imported issues keep their original date
     updatedAt: v.optional(v.number()), // the last line written on its activity; missing on issues nobody has touched since
+    activityCount: v.optional(v.number()), // lines written on its activity: Undo keeps an issue with any since (issueBulk.ts)
   })
     .index('by_workspaceId', ['workspaceId'])
     .index('by_projectId_and_status_and_rank', ['projectId', 'status', 'rank'])
@@ -1074,8 +1075,6 @@ export default defineSchema({
     prompt: v.string(),
     projectId: v.optional(v.id('projects')),
     issueId: v.optional(v.id('issues')),
-    // Every issue a run for several at once names (KOB-52), issueId among them; it is seen only by who can see each.
-    issueIds: v.optional(v.array(v.id('issues'))),
     channelId: v.optional(v.id('channels')),
     cwd: v.optional(v.string()),
     // Hand-offs between agents (runs.ts, chainFor): the run whose agent started this one, how many

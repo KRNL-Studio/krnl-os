@@ -74,7 +74,7 @@ export function AssigneePicker({
   row,
   askBeforeRun = true,
   label,
-  runs,
+  runsFor,
 }: {
   value: { _id: string; name: string; kind: 'human' | 'agent'; avatarUrl?: string } | undefined;
   /** The issue this picker is on, when it repeats down a list. */
@@ -89,8 +89,9 @@ export function AssigneePicker({
   askBeforeRun?: boolean;
   /** Shown on the trigger instead of the assignee, for many issues at once (KOB-52): nothing is ticked. */
   label?: string;
-  /** How many runs picking an agent starts, for many issues at once: one per folder they are in. */
-  runs?: number;
+  /** How many runs picking this agent may start, for many issues at once: one per folder they are in, not counting
+   *  ones it has already. None means nothing to ask. */
+  runsFor?: (agentId: string) => number;
 }) {
   const [open, setOpen] = useState(false);
   const [asking, setAsking] = useState<{ agent: Candidate; open: boolean; n: number } | null>(null);
@@ -102,7 +103,7 @@ export function AssigneePicker({
   // Also only while the menu is open; until it answers, picking an agent asks.
   const noRun = useNoRun(projectId, askBeforeRun && open);
   const pick = (p: Candidate) => {
-    if (askBeforeRun && asksBeforeAssigning(p, value?._id, skippedAgents(), noRun)) setAsking((a) => ({ agent: p, open: true, n: (a?.n ?? 0) + 1 }));
+    if (askBeforeRun && (runsFor?.(p.id) ?? 1) > 0 && asksBeforeAssigning(p, value?._id, skippedAgents(), noRun)) setAsking((a) => ({ agent: p, open: true, n: (a?.n ?? 0) + 1 }));
     else onChange(p.id as Id<'members'>);
   };
   return (
@@ -139,7 +140,7 @@ export function AssigneePicker({
           key={asking.n}
           open={asking.open}
           agents={[asking.agent]}
-          runsEach={runs}
+          runsEach={runsFor?.(asking.agent.id)}
           confirmLabel="Assign"
           backLabel="Cancel"
           description={label ? 'Nothing changes until you confirm. Cancel leaves the issues as they are.' : `Nothing changes until you confirm. Cancel leaves the issue ${value ? `with ${value.name}` : 'unassigned'}.`}

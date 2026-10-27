@@ -476,17 +476,6 @@ export function access(ctx: Ctx, m: Doc<'members'>) {
     if (!got) sources.set(id, (got = kind === 'issue' ? ctx.db.get('issues', run.issueId!) : ctx.db.get('channels', run.channelId!)));
     return got;
   };
-  /** The other issues a run about several names, each read once; one that is gone is null. */
-  const batchOf = (run: Doc<'runs'>) =>
-    Promise.all(
-      (run.issueIds ?? [])
-        .filter((id) => id !== run.issueId)
-        .map((id) => {
-          let got = sources.get(id) as Promise<Doc<'issues'> | null> | undefined;
-          if (!got) sources.set(id, (got = ctx.db.get('issues', id)));
-          return got;
-        }),
-    );
   let folders: ReturnType<typeof foldersOf> | null = null;
   let closed: Promise<{ all: boolean; ids: Set<Id<'folders'>> }> | null = null;
   const a = {
@@ -574,7 +563,6 @@ export function access(ctx: Ctx, m: Doc<'members'>) {
         const from = await source(run, kind);
         if (from === null || (from && !(await a.open(from.folderId)))) return false;
       }
-      for (const issue of await batchOf(run)) if (!issue || !(await a.open(issue.folderId))) return false;
       return true;
     },
     /** Whether this member may see a run: agents access to its project and to the projects its issue and channel
@@ -585,9 +573,7 @@ export function access(ctx: Ctx, m: Doc<'members'>) {
       if (run.projectId && !(await a.can({ projectId: run.projectId }, 'agents', 'view'))) return false;
       const issue = await source(run, 'issue');
       const channel = await source(run, 'channel');
-      // A run about several issues names each in its prompt, so each one's project counts, wherever it is now.
-      const batch = (await batchOf(run)).map((i) => i?.projectId);
-      const projects = new Set([run.projectId, issue?.projectId, channel?.projectId, ...batch].filter((p) => p !== undefined));
+      const projects = new Set([run.projectId, issue?.projectId, channel?.projectId].filter((p) => p !== undefined));
       for (const projectId of projects.size ? projects : [undefined])
         if (!(await a.can({ projectId }, 'agents', 'view'))) return false;
       return await a.runFoldersOpen(run);

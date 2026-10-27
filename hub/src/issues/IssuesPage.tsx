@@ -204,7 +204,7 @@ export function IssuesPage() {
       {data?.canEdit && view !== 'queue' && checkedRows.length > 0 && (
         <IssueBulkBar
           projectId={projectId as Id<'projects'>}
-          checked={checkedRows.map((r) => ({ id: r.issue._id, key: r.key, folderId: r.issue.folderId }))}
+          checked={checkedRows.map((r) => ({ id: r.issue._id, key: r.key, folderId: r.issue.folderId, assigneeId: r.issue.assigneeId }))}
           labels={data.labels.map((l) => l.label)}
           onClear={stopSelecting}
         />

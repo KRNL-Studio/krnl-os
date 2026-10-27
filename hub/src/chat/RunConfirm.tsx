@@ -24,7 +24,8 @@ export function RunConfirm({
 }: {
   open: boolean;
   agents: Candidate[];
-  /** Runs each agent starts: one per folder, for issues in several folders given at once (KOB-52). */
+  /** Runs each agent may start: one per folder, for issues in several folders given at once (KOB-52). An issue
+   *  that cannot be changed starts none, so more than one is said as "up to". */
   runsEach?: number;
   /** What confirming does: "Send", "Save", "Assign" or "Create". */
   confirmLabel: string;
@@ -39,6 +40,7 @@ export function RunConfirm({
   const availability = useRunAvailability();
   const confirm = () => onConfirm(agents.filter((a) => quiet.has(a.id)).map((a) => a.id));
   const runs = agents.length * runsEach;
+  const upTo = runsEach > 1 ? 'up to ' : '';
 
   return (
     <Dialog open={open} onOpenChange={(o) => !o && onBack()}>
@@ -53,7 +55,7 @@ export function RunConfirm({
         }}
       >
         <DialogHeader>
-          <DialogTitle>{runs > 1 ? `Start ${runs} runs?` : 'Start a run?'}</DialogTitle>
+          <DialogTitle>{runs > 1 ? `Start ${upTo}${runs} runs?` : 'Start a run?'}</DialogTitle>
           <DialogDescription>{description}</DialogDescription>
         </DialogHeader>
         <ul className="space-y-3">
@@ -63,7 +65,7 @@ export function RunConfirm({
             return (
               <li key={a.id} className="space-y-1.5">
                 <p>
-                  This starts {runsEach > 1 ? `${runsEach} runs` : 'a run'} of <b className="font-semibold">{own}</b>
+                  This starts {runsEach > 1 ? `up to ${runsEach} runs` : 'a run'} of <b className="font-semibold">{own}</b>
                   {device && (
                     <>
                       {' '}on <b className="font-semibold">{device}</b>
@@ -96,7 +98,7 @@ export function RunConfirm({
             {backLabel}
           </Button>
           <Button ref={confirmButton} type="button" onClick={confirm}>
-            {confirmLabel} and start {runs > 1 ? `${runs} runs` : 'run'}
+            {confirmLabel} and start {runs > 1 ? `${upTo}${runs} runs` : 'run'}
           </Button>
         </DialogFooter>
       </DialogContent>

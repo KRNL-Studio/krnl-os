@@ -12,7 +12,7 @@ import { forwardToReleases } from './releaseFeeds';
 import { addActivity } from './lib/issueActivity';
 import { issueAt } from './lib/issueKeys';
 import { createIssue, moveFromGitHub, LABEL_MAX, LABELS_MAX, type GitHubCause } from './issues';
-import { finishedKeys, githubConfig, gh, hasDoneWhen, installationToken, issueKeys, signState, type Digest, type GitHubRepo } from './lib/github';
+import { githubConfig, gh, hasDoneWhen, installationToken, issueKeys, pullKeys, signState, type Digest, type GitHubRepo } from './lib/github';
 
 /* GitHub in Atlas (docs/github.md): connecting repositories to projects, linking pull requests
    and commits to issues, moving issues along, and the changelog. KRNL OS only reads GitHub. */
@@ -518,15 +518,22 @@ async function onPull(ctx: MutationCtx, d: Extract<Digest, { kind: 'pull' }>) {
   );
   const ref = `${d.repo.fullName}#${d.number}`;
   // What the pull request says now decides whether it finishes an issue, for links made earlier too. A key names the
-  // issue it was given to, so the old key of an issue that has moved (KOB-52) finishes it where it is now.
-  const finishing = new Set<Id<'issues'>>();
-  for (const k of finishedKeys(d.branch, d.title, d.body)) {
-    const [, key, number] = /^(.+)-(\d+)$/.exec(k) ?? [];
-    for (const place of places) {
-      const issue = place.project.key.toUpperCase() === key ? await issueAt(ctx, place.project._id, Number(number)) : null;
-      if (issue) finishing.add(issue._id);
+  // issue it was given to, so an issue that has moved (KOB-52) is found by its old key and its new one alike, and
+  // "Refs" by either rules out "Fixes" by the other.
+  const issuesOf = async (keys: Set<string>) => {
+    const out = new Set<Id<'issues'>>();
+    for (const k of keys) {
+      const [, key, number] = /^(.+)-(\d+)$/.exec(k) ?? [];
+      for (const place of places) {
+        const issue = place.project.key.toUpperCase() === key ? await issueAt(ctx, place.project._id, Number(number)) : null;
+        if (issue) out.add(issue._id);
+      }
     }
-  }
+    return out;
+  };
+  const { finishes, partOf } = pullKeys(d.branch, d.title, d.body);
+  const only = await issuesOf(partOf);
+  const finishing = new Set([...(await issuesOf(finishes))].filter((id) => !only.has(id)));
   const linked = new Set<Id<'issues'>>();
   const targets: { issueId: Id<'issues'>; place: Connected; fresh: boolean; closes: boolean }[] = [];
   for (const l of had) {

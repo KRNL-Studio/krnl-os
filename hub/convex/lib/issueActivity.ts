@@ -6,10 +6,12 @@ export type ActivityLine = Pick<Doc<'issueActivity'>, 'kind' | 'body' | 'authorI
 
 /**
  * The one way to write on an issue's activity. It also stamps the issue as updated now, so "sort by
- * updated" agrees with the "Updated" line on the issue's page, which is its latest activity.
+ * updated" agrees with the "Updated" line on the issue's page, which is its latest activity, and counts the
+ * line, which a time cannot do for two lines in the same millisecond (Undo, issueBulk.ts).
  * tests/issue-activity-gate.test.ts fails when another file writes the activity directly.
  */
 export async function addActivity(ctx: MutationCtx, issueId: Id<'issues'>, line: ActivityLine) {
   await ctx.db.insert('issueActivity', { issueId, ...line });
-  await ctx.db.patch('issues', issueId, { updatedAt: Date.now() });
+  const issue = await ctx.db.get('issues', issueId);
+  await ctx.db.patch('issues', issueId, { updatedAt: Date.now(), activityCount: (issue?.activityCount ?? 0) + 1 });
 }
