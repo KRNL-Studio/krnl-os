@@ -176,6 +176,8 @@ export type ViewResult = {
 };
 /** The longest name a database may have. */
 export const DATABASE_NAME_MAX = 200;
+/** The longest description a database may have. */
+export const DATABASE_DESCRIPTION_MAX = 5000;
 /** Group metadata is capped at this many groups per view response. */
 export const groupLimit = 200;
 /** Text in a group key, and each text in a list key, is cut to this many characters (code points). */

@@ -17,7 +17,7 @@ import { keepSession, resumeStillFits } from './lib/sessions';
 import { keyFor, newSecret, sha256 } from './keys';
 import { limiter } from './agentLimits';
 import { assertCanWrite, editMessage, postMessage, removeMessage } from './messages';
-import { commentOn, createIssue, shown, updateIssue, validPriority } from './issues';
+import { commentOn, createIssue, moveIssueFor, shown, updateIssue, validPriority } from './issues';
 import { claimWork, listWork, submitWork } from './workQueue';
 import { createDoc, updateDoc } from './docs';
 import { historyOwner, searchHistory, searchLabels, sessionWindow } from './history';
@@ -34,7 +34,7 @@ import { pickColor } from './lib/colors';
 import { takeVisible } from './lib/scan';
 import { openQueueJob } from './lib/workQueueState';
 import { linksOf } from './github';
-import { closestProject, insertProject, projectNamed, workspaceProjects } from './lib/projectKeys';
+import { closestProject, insertProject, KEY_MAX, projectNamed, workspaceProjects } from './lib/projectKeys';
 import { claimsOf } from './lib/media';
 import { pinsForAgent } from './devmode';
 import { branchName } from '../shared/branchName';
@@ -68,6 +68,15 @@ const str = (a: Args, k: string, max = 20000) => {
   return fits(k, x, max);
 };
 const need = (a: Args, k: string, max?: number) => str(a, k, max) ?? fail('bad_request', `${k} is required`);
+/** Text a call sets a field to. Empty text is passed on (the app makes it the default, or refuses it), null and
+ *  other types are refused as the app refuses them, and the limit counts what is left once trimmed, as the app does. */
+const newText = (a: Args, k: string, max: number) => {
+  const x = a[k];
+  if (x === undefined) return undefined;
+  if (typeof x !== 'string') fail('bad_request', `${k} must be text`);
+  fits(k, x.trim(), max);
+  return x;
+};
 /** Text the kit fills in by itself (its device name, version, log tail), cut to fit as before: an old
  *  kit cannot be changed, and refusing a long host name would stop every poll from that runner. */
 const clip = (a: Args, k: string, max: number) => str(a, k, Infinity)?.slice(0, max);
@@ -1012,7 +1021,12 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const id = ctx.db.normalizeId('notifications', need(a, 'id'));
     const n = id ? await ctx.db.get('notifications', id) : null;
     if (!n || n.recipientId !== me._id) fail('not_found', 'No such inbox item');
-    await ctx.db.patch('notifications', n._id, { doneAt: Date.now(), readAt: Date.now() });
+    // done: false puts a handled item back in the inbox, as the app's Reopen does.
+    await ctx.db.patch(
+      'notifications',
+      n._id,
+      flag(a, 'done', true) ? { doneAt: Date.now(), readAt: Date.now(), snoozedUntil: undefined } : { doneAt: undefined },
+    );
     return { ok: true };
   },
 
@@ -1252,6 +1266,10 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const labels = labelsArg(a);
     const description = str(a, 'description');
     const descriptionRevision = descriptionGuard(a, i, description, await issueKey(ctx, i));
+    // Its place in its column, as a drag on the board sets it: right after one issue there, or right before one.
+    const after = given(a.after) ? await issueFor(ctx, me, need(a, 'after', 200)) : undefined;
+    const before = given(a.before) ? await issueFor(ctx, me, need(a, 'before', 200)) : undefined;
+    if (after && before) fail('bad_request', 'Give after or before, not both');
     if (claim) {
       if (openQueueJob(i)) await claimWork(ctx, me, i._id);
       else {
@@ -1278,6 +1296,14 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
       dueDate: a.due === null ? null : str(a, 'due', 10),
       labels,
     });
+    const beside = after ?? before;
+    if (beside) {
+      const now = (await ctx.db.get('issues', i._id))!;
+      if (beside.projectId !== now.projectId || beside.status !== now.status)
+        fail('bad_request', `${(await issueOut(ctx, beside, access(ctx, me))).key} is in another column. Place an issue beside one with the same status.`);
+      // moveIssueFor takes the card that ends up above it, or the one below.
+      await moveIssueFor(ctx, me, now, now.status, after?._id, before?._id);
+    }
     const comment = str(a, 'comment');
     if (comment) await commentOn(ctx, me, i._id, await linkMentions(ctx, me, comment));
     const out = await issueOut(ctx, (await ctx.db.get('issues', i._id))!, access(ctx, me));
@@ -1324,14 +1350,15 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const project = (await projectFor(ctx, me, need(a, 'project', 200)))!;
     if (['name', 'key', 'color', 'description', 'status'].every((f) => a[f] === undefined))
       fail('bad_request', 'Give a name, key, color, description or status');
-    // Empty text is passed on as given, so an empty name or key is refused as the app refuses it.
-    const given = (k: string, max: number) => (a[k] === undefined ? undefined : (str(a, k, max) ?? ''));
+    // The app's own limits, so nothing is cut without saying. A key keeps only its letters and digits there.
+    const key = newText(a, 'key', 50);
+    if (key !== undefined && key.replace(/[^A-Za-z0-9]/g, '').length > KEY_MAX)
+      fail('bad_request', `key has more than ${KEY_MAX} letters and digits; the limit is ${KEY_MAX}`);
     await updateProjectFor(ctx, me, project, {
-      // The app's own limits, so nothing is cut without saying.
-      name: given('name', 80),
-      key: given('key', 50),
-      color: given('color', 20),
-      description: given('description', 2000),
+      name: newText(a, 'name', 80),
+      key,
+      color: newText(a, 'color', 20),
+      description: newText(a, 'description', 2000),
       status: knowledgeEnum(a, 'status', ['active', 'paused', 'done', 'archived'] as const),
     });
     const now = (await ctx.db.get('projects', project._id))!;
@@ -1508,7 +1535,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
     const project = (await projectFor(ctx, me, need(a, 'project')))!;
     const ac = access(ctx, me);
     const folder = (await folderFor(ac, project, need(a, 'folder', 200)))!;
-    const name = str(a, 'name', 60);
+    const name = newText(a, 'name', 60);
     const moving = a.parent !== undefined || given(a.before);
     if (name === undefined && !moving) fail('bad_request', 'Give a new name, a parent or before');
     if (name !== undefined) await renameFolder(ctx, me, folder._id, name);
@@ -1916,7 +1943,7 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
         ? shelved
         : await boardFor(ctx, me, a, 'edit');
     // An empty name is passed on, and becomes the default name as it does in the app.
-    await updateBoard(ctx, me, board, { name: a.name === undefined ? undefined : (str(a, 'name', 120) ?? ''), archived });
+    await updateBoard(ctx, me, board, { name: newText(a, 'name', 120), archived });
     const after = (await ctx.db.get('boards', board._id))!;
     return { id: after._id, name: after.name, archived: after.archived };
   },
@@ -1924,7 +1951,8 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   async doc_update(ctx, me, a) {
     const doc = await docFor(ctx, me, a);
     await updateDoc(ctx, me, doc, {
-      title: a.title === undefined ? undefined : (str(a, 'title', 200) ?? ''),
+      // A database row's page names its row, which takes a longer title than a page does.
+      title: newText(a, 'title', doc.databaseRowId ? 2000 : 200),
       icon: a.icon === null ? null : str(a, 'icon', 32),
       archived: given(a.archived) ? flag(a, 'archived') : undefined,
       font: knowledgeEnum(a, 'font', ['default', 'sans', 'serif'] as const),
@@ -2008,8 +2036,12 @@ export const READ_ACTIONS = new Set(['work_queue', 'messages', 'thread', 'issues
 
 // Remote OAuth calls carry the current human's grants. They never create a device/agent,
 // access private history, drive a runner, or obtain human review authority from MCP.
-export function databasePageWrite(action: string, args: unknown) {
-  return action === 'db_row_page' && !!args && typeof args === 'object' && ('markdown' in args || 'blocks' in args);
+/** A read action whose call writes, so it goes the write path: a row page's new body, or a query that stores
+ *  formula and rollup values first. */
+export function readThatWrites(action: string, args: unknown) {
+  if (!args || typeof args !== 'object') return false;
+  if (action === 'db_row_page') return 'markdown' in args || 'blocks' in args;
+  return action === 'db_query' && (args as Args).prepare === true;
 }
 const REMOTE_READ_ACTIONS = new Set(['knowledge_search', 'knowledge_fetch', 'docs_page', 'docs', 'doc_details', 'doc_revisions', 'file_read', 'projects', 'folders', 'issues', 'issue', 'boards', 'board_read', 'db_list', 'db_templates', 'db_forms', 'db_schema', 'db_query', 'db_row_page']);
 const REMOTE_WRITE_ACTIONS = new Set(['doc_metadata', 'doc_move', 'db_create', 'db_property_add', 'db_rows_add', 'db_rows_update', 'db_row_page', 'db_import_sheet', 'board_create', 'board_add', 'board_edit']);
@@ -2018,7 +2050,8 @@ export async function remoteMember(ctx: QueryCtx | MutationCtx, tokenHash: strin
   const principal = await principalFor(ctx, tokenHash);
   if (!principal) fail('unauthorized', 'OAuth access token is invalid or expired');
   if (args.workspaceId !== undefined && args.workspaceId !== principal.workspaceId) fail('forbidden', 'This OAuth token belongs to another workspace');
-  if (!edit && databasePageWrite(action, args)) fail('forbidden', 'Page writes require the write path');
+  if (!edit && readThatWrites(action, args))
+    fail('forbidden', action === 'db_query' ? 'Remote MCP cannot prepare a query. Save a view with this filter in the app.' : 'Page writes require the write path');
   if (!(edit ? REMOTE_WRITE_ACTIONS : REMOTE_READ_ACTIONS).has(action)) fail('forbidden', 'This operation is unavailable through remote MCP');
   if (edit && principal.scope !== 'write') fail('forbidden', 'OAuth write scope is required');
   if (action === 'doc_metadata' && args.status === 'approved') fail('forbidden', 'A person must approve knowledge in KRNL OS');
@@ -2043,7 +2076,7 @@ export const remoteCall = internalMutation({
 
 /** The body of `read`: null when the agent has not called before (then `call` creates it). */
 export async function handleRead(ctx: QueryCtx, { tokenHash, agent, action, args }: CallArgs) {
-  if (!READ_ACTIONS.has(action) || databasePageWrite(action, args)) fail('bad_request', `"${action}" is not a read`);
+  if (!READ_ACTIONS.has(action) || readThatWrites(action, args)) fail('bad_request', `"${action}" is not a read`);
   const caller = await callerFor(ctx, tokenHash, agent);
   const { me } = caller;
   if (!me) return { needsMember: true as const };

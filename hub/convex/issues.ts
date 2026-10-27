@@ -663,27 +663,40 @@ export const move = mutation({
   handler: async (ctx, { issueId, status, before, after }) => {
     const issue = await ctx.db.get('issues', issueId);
     if (!issue) fail('not_found', 'No such issue');
-    const me = await requireMember(ctx, issue.workspaceId);
-    await assertCanAt(ctx, me, issue, 'issues', 'edit', 'issue');
-    const above = before ? await beside(ctx, issue, before, status) : null;
-    const below = after ? await beside(ctx, issue, after, status) : null;
-    if (status !== issue.status) await updateIssue(ctx, me, issueId, { status });
-    // A filtered board shows only some cards, so the cards dropped between may have hidden ones
-    // between them. The card goes right after the one above (or right before the one below), between
-    // it and its real neighbour, so it never lands on a hidden card's rank.
-    const [upper, lower] = above
-      ? [above, await neighbour(ctx, issue, above, true)]
-      : below
-        ? [await neighbour(ctx, issue, below, false), below]
-        : [null, null];
-    if (!upper && !lower) return null;
-    const rank = !upper ? lower.rank - 1024 : !lower ? upper.rank + 1024 : (upper.rank + lower.rank) / 2;
-    // Halving runs out of floating-point room after about 40 drops into one gap. Then the column is renumbered.
-    if ((!upper || upper.rank < rank) && (!lower || rank < lower.rank)) await ctx.db.patch('issues', issueId, { rank });
-    else await reorder(ctx, issue, status, upper);
+    await moveIssueFor(ctx, await requireMember(ctx, issue.workspaceId), issue, status, before, after);
     return null;
   },
 });
+
+/** Puts an issue in a column, just below the card `before` or just above the card `after`, as a drag on
+ *  the board does. The app and the agent API both move cards with it. */
+export async function moveIssueFor(
+  ctx: MutationCtx,
+  me: Doc<'members'>,
+  issue: Doc<'issues'>,
+  status: Status,
+  before?: Id<'issues'>,
+  after?: Id<'issues'>,
+) {
+  const issueId = issue._id;
+  await assertCanAt(ctx, me, issue, 'issues', 'edit', 'issue');
+  const above = before ? await beside(ctx, issue, before, status) : null;
+  const below = after ? await beside(ctx, issue, after, status) : null;
+  if (status !== issue.status) await updateIssue(ctx, me, issueId, { status });
+  // A filtered board shows only some cards, so the cards dropped between may have hidden ones
+  // between them. The card goes right after the one above (or right before the one below), between
+  // it and its real neighbour, so it never lands on a hidden card's rank.
+  const [upper, lower] = above
+    ? [above, await neighbour(ctx, issue, above, true)]
+    : below
+      ? [await neighbour(ctx, issue, below, false), below]
+      : [null, null];
+  if (!upper && !lower) return;
+  const rank = !upper ? lower.rank - 1024 : !lower ? upper.rank + 1024 : (upper.rank + lower.rank) / 2;
+  // Halving runs out of floating-point room after about 40 drops into one gap. Then the column is renumbered.
+  if ((!upper || upper.rank < rank) && (!lower || rank < lower.rank)) await ctx.db.patch('issues', issueId, { rank });
+  else await reorder(ctx, issue, status, upper);
+}
 
 export async function commentOn(ctx: MutationCtx, me: Doc<'members'>, issueId: Id<'issues'>, body: string) {
   const issue = await ctx.db.get('issues', issueId);

@@ -1,7 +1,7 @@
 import { v, ConvexError } from 'convex/values';
 import { internalAction } from './_generated/server';
 import { internal } from './_generated/api';
-import { READ_ACTIONS, databasePageWrite } from './agentApi';
+import { READ_ACTIONS, readThatWrites } from './agentApi';
 import { limiter } from './agentLimits';
 import { REVOKED_CONNECTION } from './lib/access';
 
@@ -52,7 +52,7 @@ export const dispatch = internalAction({
         return { result: await ctx.runAction(internal.knowledgeTransport.call, { tokenHash, agent, action, args: args ?? {}, ...(grantTokenHash !== undefined ? { grantTokenHash } : {}) }) };
       }
       const call = { tokenHash, agent, action, args: args ?? {} };
-      if (READ_ACTIONS.has(action) && !databasePageWrite(action, args)) {
+      if (READ_ACTIONS.has(action) && !readThatWrites(action, args)) {
         // Reads run as a query (no writes). Throttled per key, so a runaway poll loop cannot eat the plan.
         const { ok, retryAfter } = await limiter.limit(ctx, 'agentRead', { key: tokenHash });
         if (!ok) return limited(retryAfter, true);

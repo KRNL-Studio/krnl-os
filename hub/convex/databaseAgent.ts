@@ -24,9 +24,10 @@ import {
   cancelConversionFor,
   appendFilesFor,
 } from './databases';
+import { computedReferences, prepareLocalComputed } from './lib/databaseComputed';
 import { resolveRelations } from './lib/databaseRelations';
 import { setParentFor } from './databaseSubitems';
-import { databaseRowsFor } from '../server/engine/runtime';
+import { databaseDescendants, databaseRowsFor } from '../server/engine/runtime';
 import {
   automatic,
   parseCell,
@@ -230,7 +231,17 @@ function viewConfigFor(properties: Property[], a: Args, members: Doc<'members'>[
       (ref) => propertyFor(properties, ref).id,
     ),
   );
-  set('frozen', 'frozen', () => Number(a.frozen));
+  set('frozen', 'frozen', () => (typeof a.frozen === 'number' ? a.frozen : fail('bad_request', 'frozen must be a number')));
+  // Widths are merged into the view's, by property name; null on one goes back to its default width.
+  set('widths', 'widths', () => {
+    const widths = { ...base.widths };
+    for (const [ref, width] of Object.entries(object(a.widths))) {
+      const id = propertyFor(properties, ref).id;
+      if (width === null) delete widths[id];
+      else widths[id] = typeof width === 'number' ? width : fail('bad_request', 'A column width is a number of pixels');
+    }
+    return widths;
+  });
   if (given('settings')) {
     const settings: Record<string, unknown> = { ...base.settings };
     for (const [key, value] of Object.entries(object(a.settings)))
@@ -239,6 +250,11 @@ function viewConfigFor(properties: Property[], a: Args, members: Doc<'members'>[
     config.settings = settings;
   }
   return config;
+}
+/** The app keeps the first 100 characters of a view's name. An agent is told instead. */
+function viewName(value: unknown) {
+  const name = words(value, 'View name');
+  return name.length > 100 ? fail('bad_request', `A view name is at most 100 characters; this one is ${name.length}`) : name;
 }
 /** A form as an agent reads it: questions by property name. Publishing one is a person's to do. */
 const formShown = (database: Doc<'databases'>, f: Doc<'databaseForms'>) => ({
@@ -356,6 +372,23 @@ function rowSnapshot(row: Doc<'databaseRows'>) {
     }),
   );
 }
+/** A row as a confirmation binds it. An edit that reaches its sub-items (archiving or reordering it) binds
+ *  them too, so a row added under it, or one changed, after the preview makes the confirmation fail. */
+async function targetSnapshot(row: Doc<'databaseRows'>, reachesSubitems: boolean) {
+  if (!reachesSubitems) return rowSnapshot(row);
+  const below = (await databaseDescendants(row.databaseId, row._id)) as Doc<'databaseRows'>[];
+  return sha256(
+    stableSerialize({
+      row: await rowSnapshot(row),
+      parentId: row.parentId ?? null,
+      below: await Promise.all(
+        below
+          .sort((x, y) => (x._id < y._id ? -1 : 1))
+          .map(async (r) => [r._id, r.parentId ?? null, await rowSnapshot(r)]),
+      ),
+    }),
+  );
+}
 
 export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, action: string, a: Args): Promise<unknown> {
   if (action === 'db_list') {
@@ -394,8 +427,10 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
     };
   }
   const write =
-    ['db_update', 'db_rows_add', 'db_rows_update', 'db_row_move', 'db_property_add', 'db_property_update', 'db_property_remove', 'db_properties_order', 'db_property_convert', 'db_property_convert_cancel', 'db_row_files', 'db_form_save', 'db_form_delete', 'db_template_save', 'db_template_duplicate', 'db_template_delete', 'db_templates_set'].includes(action) ||
-    (action === 'db_row_page' && (a.markdown !== undefined || a.blocks !== undefined));
+    ['db_update', 'db_rows_add', 'db_rows_update', 'db_row_move', 'db_property_add', 'db_property_update', 'db_property_remove', 'db_properties_order', 'db_property_convert', 'db_property_convert_cancel', 'db_form_save', 'db_form_delete', 'db_template_save', 'db_template_duplicate', 'db_template_delete', 'db_templates_set'].includes(action) ||
+    (action === 'db_row_page' && (a.markdown !== undefined || a.blocks !== undefined)) ||
+    // Making a row's page needs only view access, as in the app; attaching files needs edit.
+    (action === 'db_row_files' && a.files !== undefined);
   const { database, members } = await context(ctx, me, a, write);
   if (action === 'db_templates') {
     const { listTemplatesFor } = await import('./databaseTemplates');
@@ -502,6 +537,14 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
   }
   if (action === 'db_query') {
     const request = requestFor(database.properties, a, members);
+    // A formula or rollup is filtered, sorted, grouped or totalled on in SQL, so its values are stored first, as
+    // the app's prepareView does. That writes, so it runs only when asked for, on the write path.
+    if (a.prepare !== undefined && yesNo(a.prepare, 'prepare')) await prepareLocalComputed(ctx, me, database, request);
+    else {
+      const unstored = computedReferences(database.properties, request).filter((id) => !database.storedComputed?.includes(id));
+      if (unstored.length)
+        fail('bad_request', `${unstored.map((id) => database.properties.find((p) => p.id === id)!.name).join(', ')} must be stored before a query can use it. Call db_query again with prepare: true.`);
+    }
     const result = await queryFor(ctx, me, database._id, request);
     return {
       ...result,
@@ -559,15 +602,18 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
     return { batchId };
   }
   if (action === 'db_update') {
-    const optional = (key: string, label: string, max: number) => {
+    // updateDatabase holds the name and description limits the app has, after trimming the name as the app does.
+    const optional = (key: string, label: string) => {
       const value = a[key];
       if (value === undefined) return undefined;
-      return typeof value === 'string' && value.length <= max ? value : fail('bad_request', `${label} must be text, at most ${max} characters`);
+      return typeof value === 'string' ? value : fail('bad_request', `${label} must be text`);
     };
+    const icon = optional('icon', 'Icon');
+    if (icon !== undefined && icon.length > 32) fail('bad_request', 'Icon must be at most 32 characters');
     await updateDatabase(ctx, me, database, {
-      name: optional('name', 'Name', 200),
-      icon: optional('icon', 'Icon', 32),
-      description: optional('description', 'Description', 5000),
+      name: optional('name', 'Name'),
+      icon,
+      description: optional('description', 'Description'),
     });
     const after = (await ctx.db.get('databases', database._id))!;
     return { id: after._id, name: after.name, icon: after.icon ?? null, description: after.description };
@@ -643,7 +689,7 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
       fail('bad_request', 'visibility is shared or personal');
     const id = await saveViewFor(ctx, me, database, {
       viewId: view?._id,
-      name: a.name === undefined ? (view?.name ?? type) : text(a.name, 'View name'),
+      name: a.name === undefined ? (view?.name ?? type) : viewName(a.name),
       type: type as (typeof VIEW_TYPES)[number],
       config: viewConfigFor(database.properties, a, members, (view?.config ?? {}) as ViewConfig),
       visibility: a.visibility,
@@ -721,6 +767,7 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
     return { pageId, ...result };
   }
   if (action !== 'db_rows_update') fail('bad_request', 'Unknown database action');
+  const dryRun = a.dry_run !== undefined && yesNo(a.dry_run, 'dry_run');
   const perRow =
     a.edits === undefined
       ? undefined
@@ -730,11 +777,15 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
             const id = ctx.db.normalizeId('databaseRows', text(edit.id, 'Row ID'));
             if (!id) fail('bad_request', 'Invalid row ID');
             const order = edit.order === undefined ? undefined : typeof edit.order === 'number' ? edit.order : fail('bad_request', 'order must be a number');
+            const archived = edit.archived === undefined ? undefined : yesNo(edit.archived, 'archived');
+            // Restoring brings back only the row, as it does in the app; its sub-items are restored by their IDs.
+            if (edit.archive_children !== undefined && archived !== true)
+              fail('bad_request', 'archive_children goes with archived: true. Restore each sub-item by its ID.');
             return {
               id,
               values: edit.values === undefined ? {} : valuesFor(database.properties, edit.values, members),
               order,
-              archived: edit.archived === undefined ? undefined : yesNo(edit.archived, 'archived'),
+              archived,
               archiveChildren: edit.archive_children === undefined ? undefined : yesNo(edit.archive_children, 'archive_children'),
             };
           },
@@ -758,6 +809,23 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
   // A restore names archived rows; updateFor refuses any other change to one.
   const withArchived = perRow?.some((e) => e.archived === false);
   const edit = (rowId: string) => perRow?.find((e) => e.id === rowId);
+  const reachesSubitems = (rowId: string) => {
+    const e = edit(rowId);
+    return e?.archived === true || e?.order !== undefined;
+  };
+  /** Makes the change to each row, and lists the sub-items an archive took with it so they can be restored by ID. */
+  const apply = async (rows: { _id: string }[], batchId: string) => {
+    const archivedSubitems: string[] = [];
+    for (const row of rows) {
+      const e = edit(row._id);
+      if (e?.archived && e.archiveChildren)
+        archivedSubitems.push(
+          ...(await databaseDescendants(database._id, row._id)).filter((r) => !r.archived).map((r) => r._id),
+        );
+      await updateFor(ctx, me, database, row._id as Id<'databaseRows'>, e?.values ?? common!, batchId, e?.order, e?.archived, e?.archiveChildren);
+    }
+    return archivedSubitems.length ? { archivedSubitems } : {};
+  };
   if (!ids && a.filters === undefined) fail('bad_request', 'Choose row_ids, edits, or filters');
   const request = ids ? undefined : { ...requestFor(database.properties, a, members), limit: 500 };
   const signature = await sha256(
@@ -787,33 +855,26 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
       withArchived,
     })) as Doc<'databaseRows'>[];
     const snapshots = new Map(
-      await Promise.all(current.map(async (row) => [row._id, await rowSnapshot(row)] as const)),
+      await Promise.all(
+        current.map(async (row) => [row._id, await targetSnapshot(row, reachesSubitems(row._id))] as const),
+      ),
     );
     if (
       current.length !== approval.targets.length ||
       approval.targets.some((t) => snapshots.get(t.rowId) !== t.snapshot)
     )
       fail('conflict', 'Rows changed after the preview; preview again');
-    for (const row of current)
-      await updateFor(
-        ctx,
-        me,
-        database,
-        row._id,
-        edit(row._id)?.values ?? common!,
-        approval.batchId,
-        edit(row._id)?.order,
-        edit(row._id)?.archived,
-        edit(row._id)?.archiveChildren,
-      );
+    const subitems = await apply(current, approval.batchId);
     await ctx.db.delete('databaseConfirmations', approval._id);
     return {
       updated: current.length,
       batchId: approval.batchId,
       cursor: approval.cursor,
       totalMatched: approval.totalMatched,
+      ...subitems,
     };
   }
+  if (request) await prepareLocalComputed(ctx, me, database, request);
   const page = ids
     ? {
         rows: (await databaseRowsFor(database._id, database.properties, { rowIds: ids, withArchived })) as Doc<'databaseRows'>[],
@@ -827,7 +888,7 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
   if (request && page.cursor !== null && Object.keys(common ?? {}).some((id) => request.sorts?.some((s) => s.propertyId === id)))
     fail('bad_request', 'This update changes the sort of more rows than one page holds. Sort by another property or update fewer rows.');
   const batchId = a.batch_id === undefined ? crypto.randomUUID() : text(a.batch_id, 'Batch ID');
-  if (a.dry_run === true || page.rows.length > 50) {
+  if (dryRun || page.rows.length > 50) {
     const expiresAt = Date.now() + 15 * 60_000;
     // Snapshot the stored rows, as confirmation reads them. Page rows carry computed values that are not stored.
     const stored = new Map(
@@ -847,7 +908,7 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
         page.rows.map(async (row) => {
           const raw = stored.get(row._id as Id<'databaseRows'>);
           if (!raw) fail('not_found', 'A row is unavailable in this database');
-          return { rowId: row._id as Id<'databaseRows'>, snapshot: await rowSnapshot(raw) };
+          return { rowId: row._id as Id<'databaseRows'>, snapshot: await targetSnapshot(raw, reachesSubitems(row._id)) };
         }),
       ),
       totalMatched: page.total,
@@ -865,19 +926,8 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
       expiresAt,
     };
   }
-  for (const row of page.rows)
-    await updateFor(
-      ctx,
-      me,
-      database,
-      row._id as Id<'databaseRows'>,
-      edit(row._id)?.values ?? common!,
-      batchId,
-      edit(row._id)?.order,
-      edit(row._id)?.archived,
-      edit(row._id)?.archiveChildren,
-    );
-  return { updated: page.rows.length, totalMatched: page.total, cursor: page.cursor, batchId };
+  const subitems = await apply(page.rows, batchId);
+  return { updated: page.rows.length, totalMatched: page.total, cursor: page.cursor, batchId, ...subitems };
 }
 
 export const expire = internalMutation({

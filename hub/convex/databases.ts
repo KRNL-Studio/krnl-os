@@ -24,6 +24,7 @@ import {
   type Values,
   type ViewConfig,
   type ViewRequest,
+  DATABASE_DESCRIPTION_MAX,
   DATABASE_NAME_MAX,
 } from '../shared/databases';
 import {
@@ -1331,7 +1332,11 @@ export async function updateDatabase(
     patch.name = name.trim() || 'Untitled database';
   }
   if (icon !== undefined) patch.icon = icon;
-  if (description !== undefined) patch.description = description;
+  if (description !== undefined) {
+    if (description.length > DATABASE_DESCRIPTION_MAX)
+      fail('bad_request', `A database description is at most ${DATABASE_DESCRIPTION_MAX} characters`);
+    patch.description = description;
+  }
   await ctx.db.patch('databases', database._id, patch);
 }
 export const deleteView = mutation({

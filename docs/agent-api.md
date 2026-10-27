@@ -179,7 +179,7 @@ Attach a local file (100 MB at most) to a row, at the end of one of its files pr
 
 ## db_row_files
 
-Add files already uploaded to a row's page to one of its files properties, in order. Called without files, it makes the row's page and gives its pageId to upload to. db_row_file does both for a local file.
+Add files already uploaded to a row's page to one of its files properties, in order. Called without files, it makes the row's page and gives its pageId to upload to; that needs only view access, as opening the row does. db_row_file does both for a local file.
 
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |
@@ -214,7 +214,7 @@ Delete a form by name or ID. Rows it added stay.
 
 ## db_view_save
 
-Make a saved view of a database, or change one (name or ID in view): what is given is laid over what it has, and null clears a setting. Filters, sorts, totals and group_by are as db_query takes them; properties lists the visible ones in order. Settings name properties for swimlane, dateProperty, coverProperty and endDateProperty, and take cardSize, calendarMode, timelineZoom and timelineTable. Personal views are yours alone; shared views need edit access to docs. Saving a view that filters or sorts on a computed property lets db_query do the same.
+Make a saved view of a database, or change one (name or ID in view): what is given is laid over what it has, and null clears a setting. Filters, sorts, totals and group_by are as db_query takes them; properties lists the visible ones in order. Settings name properties for swimlane, dateProperty, coverProperty and endDateProperty, and take cardSize, calendarMode, timelineZoom and timelineTable. widths sets column widths in pixels (60 to 1000) by property name, laid over those it has; null on one resets it. Personal views are yours alone; shared views need edit access to docs.
 
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |
@@ -228,7 +228,8 @@ Make a saved view of a database, or change one (name or ID in view): what is giv
 | `totals` | object or null | no | Property name → count, sum, average, min, max. |
 | `group_by` | string or null | no |  |
 | `properties` | array or null | no |  |
-| `frozen` | number or null | no |  |
+| `frozen` | integer or null | no | How many columns stay in place when the table scrolls sideways. |
+| `widths` | object or null | no |  |
 | `settings` | object | no |  |
 
 ## db_view_delete
@@ -297,7 +298,7 @@ Read properties, types, settings, options and accessible saved views (IDs/config
 
 ## db_query
 
-Query compact rows with property names and option labels. Up to 500 rows per page; follow cursor with the same filters/sorts. Includes total, groups, aggregates, relation titles/IDs and computed rollup/formula values with cell errors. Computed filters/sorts use properties already stored by a saved view.
+Query compact rows with property names and option labels. Up to 500 rows per page; follow cursor with the same filters/sorts. Includes total, groups, aggregates, relation titles/IDs and computed rollup/formula values with cell errors. To filter, sort, group or total on a formula or rollup, pass prepare: true the first time: it stores those values, as opening such a view in the app does.
 
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |
@@ -309,6 +310,7 @@ Query compact rows with property names and option labels. Up to 500 rows per pag
 | `search` | string | no |  |
 | `cursor` | string | no |  |
 | `limit` | integer | no |  |
+| `prepare` | boolean | no | Store the formula and rollup values this query uses first. Needs only view access. |
 
 ## db_rows_add
 
@@ -439,7 +441,7 @@ Rename a database, or set its icon or description. Needs edit access to docs whe
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |
 | `database` | string | yes | Database ID from db_list. |
-| `name` | string | no |  |
+| `name` | string | no | At most 200 characters, not counting spaces at either end. |
 | `icon` | string | no | An emoji. |
 | `description` | string | no |  |
 
@@ -454,11 +456,12 @@ Call this first, and again after a long gap. Says who you are and what you are d
 
 ## done
 
-Mark an inbox item from checkin as handled.
+Mark an inbox item from checkin as handled, or with done: false put a handled one back.
 
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |
 | `id` | string | yes |  |
+| `done` | boolean | no | false puts the item back in the inbox. Default true. |
 
 ## post
 
@@ -577,6 +580,8 @@ Change an issue, by key or id. claim: true makes it yours and in progress. Do th
 | `priority` | integer | no | 0 none, 1 urgent, 2 high, 3 medium, 4 low |
 | `due` | string or null | no |  |
 | `labels` | list of string | no |  |
+| `after` | string | no | Place it right after (below) this issue in its board column. The two share a status. |
+| `before` | string | no | Place it right before (above) this issue in its board column. |
 | `comment` | string | no |  |
 
 ## issue_comment
@@ -625,7 +630,7 @@ Rename a project, or change its key, colour or description, or set its status. A
 | --- | --- | --- | --- |
 | `project` | string | yes | Project name, key or ID. |
 | `name` | string | no |  |
-| `key` | string | no | Letters and digits; no two projects share one. |
+| `key` | string | no | Up to 5 letters and digits; no two projects share one. |
 | `color` | string | no | A hex colour like #4f46e5. |
 | `description` | string | no |  |
 | `status` | `active` or `paused` or `done` or `archived` | no |  |
@@ -797,6 +802,7 @@ move {card, x, y}. delete {card}: removes the card and its arrows.
 add_part {card, kind, …its fields, index?, inside?}: add a part, as in a card's parts; inside puts it in a toggle.
 remove_part {card, part}. move_part {card, part, index, inside?}.
 connect {from, to}: an arrow between two cards. disconnect {arrow} or {from, to}.
+board {wrap?, overlap?}: the board's Wrapping and Overlap mode.
 part may be left out when the card has only one part it could mean. Ids come from board_read. People with the board open see each change and can undo it.
 
 | Argument | Type | Required | What it is |
@@ -948,7 +954,7 @@ Rename a page, set its icon or font, or archive or restore it. Archiving takes i
 | --- | --- | --- | --- |
 | `id` | string | yes | Document id, or title for a page that is not archived. |
 | `project` | string | no |  |
-| `title` | string | no |  |
+| `title` | string | no | At most 200 characters, or 2000 for a database row's page. |
 | `icon` | string or null | no | An emoji; null removes it. |
 | `font` | `default` or `sans` or `serif` | no |  |
 | `archived` | boolean | no |  |

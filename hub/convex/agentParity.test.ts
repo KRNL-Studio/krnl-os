@@ -673,7 +673,12 @@ test("an agent adds files on a row's page to its files property, and only those"
       memberId: creator,
       perms: { chat: 'edit', issues: 'edit', docs: 'comment', boards: 'edit', agents: 'edit' },
     });
-    await expect(call('codex@test', 'db_row_files', { database, row })).rejects.toThrow(/edit access to docs/);
+    // Making a row's page needs only view access, as opening the row does in the app; attaching needs edit.
+    const [third] = (await owner.mutation(api.databases.rowsAdd, { databaseId: database, rows: [{}] })).ids as string[];
+    expect((await call('codex@test', 'db_row_files', { database, row: third })).pageId).toEqual(expect.any(String));
+    await expect(
+      call('codex@test', 'db_row_files', { database, row, property: 'Screens', files: [first] }),
+    ).rejects.toThrow(/edit access to docs/);
   } finally {
     await sql.end();
   }
@@ -1018,4 +1023,171 @@ test("db_row_files checks the property before the page is made, so a refused upl
     /Choose a files property/,
   );
   expect((await t.run(async (ctx: any) => ctx.db.get('databaseRows', row))).pageId).toBeUndefined();
+});
+
+test('a confirmed archive takes only the sub-items the preview saw, says which, and a restore brings back the row alone', async () => {
+  const t = setup();
+  const { owner, workspaceId, call } = await workspace(t, 'Rohit', 'KRNL');
+  const database = await owner.mutation(api.databases.create, { workspaceId, name: 'Tasks' });
+  const parents = (await call('codex@test', 'db_rows_add', { database, rows: Array.from({ length: 51 }, (_, i) => ({ Name: `Parent ${i}` })) })).ids;
+  const [child, late] = (await call('codex@test', 'db_rows_add', { database, rows: [{ Name: 'Child' }, { Name: 'Late' }] })).ids;
+  await owner.mutation(api.databaseSubitems.setParent, { databaseId: database, rowId: child, parentId: parents[0] });
+  const update = { database, edits: parents.map((id: string) => ({ id, archived: true, archive_children: true })) };
+  const row = (id: string) => t.run(async (ctx: any) => ctx.db.get('databaseRows', id));
+
+  // A row put under a selected parent after the preview was never shown, so the confirmation fails.
+  let preview = await call('codex@test', 'db_rows_update', update);
+  expect(preview).toMatchObject({ dryRun: true, count: 51 });
+  await owner.mutation(api.databaseSubitems.setParent, { databaseId: database, rowId: late, parentId: parents[0] });
+  await expect(call('codex@test', 'db_rows_update', { ...update, confirmation: preview.confirmation })).rejects.toThrow(
+    /Rows changed after the preview/,
+  );
+  expect((await row(late)).archived).toBe(false);
+
+  preview = await call('codex@test', 'db_rows_update', update);
+  const done = await call('codex@test', 'db_rows_update', { ...update, confirmation: preview.confirmation });
+  expect(done.updated).toBe(51);
+  expect([...done.archivedSubitems].sort()).toEqual([child, late].sort());
+  expect((await row(late)).archived).toBe(true);
+
+  await expect(
+    call('codex@test', 'db_rows_update', { database, edits: [{ id: parents[0], archived: false, archive_children: true }] }),
+  ).rejects.toThrow(/archive_children goes with archived: true/);
+  await call('codex@test', 'db_rows_update', { database, edits: [{ id: parents[0], archived: false }] });
+  expect((await row(parents[0])).archived).toBe(false);
+  expect((await row(child)).archived).toBe(true);
+  await call('codex@test', 'db_rows_update', { database, edits: [{ id: child, archived: false }] });
+  expect((await row(child)).archived).toBe(false);
+  await expect(
+    call('codex@test', 'db_rows_update', { database, row_ids: [child], values: {}, dry_run: 'true' }),
+  ).rejects.toThrow(/dry_run must be true or false/);
+});
+
+test('a viewer makes a row page, and a formula is filtered on once a query prepares it, as the app does', async () => {
+  const t = setup();
+  const { owner, workspaceId, call, memberId } = await workspace(t, 'Rohit', 'KRNL');
+  const database = await owner.mutation(api.databases.create, { workspaceId, name: 'Scores' });
+  await call('codex@test', 'db_property_add', { database, property: { id: 'points', name: 'Points', type: 'number' } });
+  await call('codex@test', 'db_property_add', {
+    database,
+    property: { name: 'Double', type: 'formula', settings: { formula: { expression: 'prop("Points") * 2', resultType: 'number' } } },
+  });
+  const [low, high] = (await call('codex@test', 'db_rows_add', { database, rows: [{ Name: 'Low', Points: 1 }, { Name: 'High', Points: 5 }] })).ids;
+  const filter = { database, filters: { property: 'Double', op: 'gt', value: 4 } };
+  await expect(call('codex@test', 'db_query', filter)).rejects.toThrow(/Double must be stored before a query can use it\. Call db_query again with prepare: true/);
+  expect((await call('codex@test', 'db_query', { ...filter, prepare: true })).rows.map((r: any) => r.id)).toEqual([high]);
+  // Stored now, the same query works without prepare.
+  expect((await call('codex@test', 'db_query', filter)).rows.map((r: any) => r.id)).toEqual([high]);
+
+  await owner.mutation(api.members.setAccess, {
+    memberId: await memberId('codex@test'),
+    perms: { chat: 'edit', issues: 'edit', docs: 'view', boards: 'edit', agents: 'edit' },
+  });
+  expect((await call('codex@test', 'db_row_files', { database, row: low })).pageId).toEqual(expect.any(String));
+  await expect(call('codex@test', 'db_rows_update', { database, row_ids: [low], values: { Points: 2 } })).rejects.toThrow(
+    /edit access to docs/,
+  );
+});
+
+test('an agent sets view widths, board wrapping, a card’s place in its column and an inbox item back to open', async () => {
+  const t = setup();
+  const { owner, workspaceId, call, memberId } = await workspace(t, 'Rohit', 'KRNL');
+  const database = await owner.mutation(api.databases.create, { workspaceId, name: 'Widths' });
+  const view = await call('codex@test', 'db_view_save', { database, name: 'Wide', widths: { Name: 350 } });
+  expect(view.config.widths).toEqual({ title: 350 });
+  expect((await call('codex@test', 'db_view_save', { database, view: view.id, widths: { Name: null } })).config.widths).toEqual({});
+  await expect(call('codex@test', 'db_view_save', { database, view: view.id, widths: { Name: 20 } })).rejects.toThrow(
+    /Invalid column width/,
+  );
+
+  const board = await owner.mutation(api.boards.create, { workspaceId, name: 'Map' });
+  await call('codex@test', 'board_edit', { id: board, edits: [{ op: 'board', wrap: false, overlap: true }] });
+  // Agents append ops, as the canvas does; the next browser to open the board folds them in.
+  const written = await t.run(async (ctx: any) =>
+    ctx.db.query('boardOps').withIndex('by_boardId', (q: any) => q.eq('boardId', board)).take(10),
+  );
+  expect(written.map((o: any) => JSON.parse(o.op))).toEqual([{ type: 'setBoard', patch: { wrap: false, push: false } }]);
+  expect(JSON.parse(written[0].inv)).toMatchObject({ type: 'setBoard' });
+  await expect(call('codex@test', 'board_edit', { id: board, edits: [{ op: 'board' }] })).rejects.toThrow(
+    /give wrap, overlap or both/,
+  );
+
+  await owner.mutation(api.projects.create, { workspaceId, name: 'Launch' });
+  const key: Record<string, string> = {};
+  for (const title of ['First', 'Second', 'Third'])
+    key[title] = (await call('codex@test', 'issue_add', { project: 'Launch', title }))[0].key;
+  const order = () =>
+    t.run(async (ctx: any) =>
+      (await ctx.db.query('issues').collect()).sort((x: any, y: any) => x.rank - y.rank).map((i: any) => i.title),
+    );
+  const [top, middle, bottom] = await order();
+  await call('codex@test', 'issue_update', { id: key[bottom], before: key[top] });
+  expect(await order()).toEqual([bottom, top, middle]);
+  await call('codex@test', 'issue_update', { id: key[bottom], after: key[middle] });
+  expect(await order()).toEqual([top, middle, bottom]);
+  await expect(
+    call('codex@test', 'issue_update', { id: key[bottom], after: key[top], before: key[middle] }),
+  ).rejects.toThrow(/after or before, not both/);
+  await call('codex@test', 'issue_update', { id: key[top], status: 'done' });
+  await expect(call('codex@test', 'issue_update', { id: key[bottom], after: key[top] })).rejects.toThrow(
+    /in another column/,
+  );
+
+  const agent = await memberId('codex@test');
+  const notice = await t.run(async (ctx: any) =>
+    ctx.db.insert('notifications', { workspaceId, recipientId: agent, kind: 'mention', title: 'You were mentioned' }),
+  );
+  await call('codex@test', 'done', { id: notice });
+  expect((await t.run(async (ctx: any) => ctx.db.get('notifications', notice))).doneAt).toBeGreaterThan(0);
+  await call('codex@test', 'done', { id: notice, done: false });
+  expect((await t.run(async (ctx: any) => ctx.db.get('notifications', notice))).doneAt).toBeUndefined();
+});
+
+test('null, the wrong type and an over-long value are refused before anything changes, and nothing is cut', async () => {
+  const t = setup();
+  const { owner, workspaceId, call } = await workspace(t, 'Rohit', 'KRNL');
+  const board = await owner.mutation(api.boards.create, { workspaceId, name: 'Board' });
+  const doc = await owner.mutation(api.docs.create, { workspaceId, title: 'Document' });
+  const projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'Project' });
+  await call('codex@test', 'project_update', { project: projectId, description: 'Kept' });
+  await expect(call('codex@test', 'board_update', { id: board, name: null })).rejects.toThrow(/name must be text/);
+  await expect(call('codex@test', 'doc_update', { id: doc, title: null })).rejects.toThrow(/title must be text/);
+  await expect(call('codex@test', 'project_update', { project: projectId, description: null })).rejects.toThrow(
+    /description must be text/,
+  );
+  await expect(call('codex@test', 'project_update', { project: projectId, key: 'LAUNCH2026' })).rejects.toThrow(
+    /key has more than 5 letters and digits/,
+  );
+  const project = await t.run(async (ctx: any) => ctx.db.get('projects', projectId));
+  expect(project).toMatchObject({ name: 'Project', description: 'Kept' });
+  expect((await call('codex@test', 'project_update', { project: projectId, key: 'ln-26' })).key).toBe('LN26');
+
+  await call('codex@test', 'folder_add', { project: 'Project', name: 'Plans' });
+  await call('codex@test', 'folder_add', { project: 'Project', name: 'Archive' });
+  await expect(
+    call('codex@test', 'folder_update', { project: 'Project', folder: 'Plans', name: '', parent: 'Archive' }),
+  ).rejects.toThrow(/Give the folder a name/);
+  expect((await call('codex@test', 'folders', { project: 'Project' })).map((f: any) => f.path).sort()).toEqual(['Archive', 'Plans']);
+
+  const database = await owner.mutation(api.databases.create, { workspaceId, name: 'Database' });
+  await expect(call('codex@test', 'db_view_save', { database, name: 'v'.repeat(150) })).rejects.toThrow(
+    /A view name is at most 100 characters; this one is 150/,
+  );
+  await expect(call('codex@test', 'db_view_save', { database, name: 'Frozen', frozen: true })).rejects.toThrow(
+    /frozen must be a number/,
+  );
+  // The app's limits, counted as the app counts them.
+  expect((await call('codex@test', 'db_update', { database, name: `  ${'n'.repeat(200)}  ` })).name).toBe('n'.repeat(200));
+  await expect(call('codex@test', 'db_update', { database, description: 'd'.repeat(5001) })).rejects.toThrow(
+    /description is at most 5000 characters/,
+  );
+  await expect(owner.mutation(api.databases.update, { databaseId: database, description: 'd'.repeat(5001) })).rejects.toThrow(
+    /description is at most 5000 characters/,
+  );
+  const [rowId] = (await call('codex@test', 'db_rows_add', { database, rows: [{ Name: 'Row' }] })).ids;
+  const { pageId } = await call('codex@test', 'db_row_files', { database, row: rowId });
+  const long = 'r'.repeat(300);
+  expect((await call('codex@test', 'doc_update', { id: pageId, title: long })).title).toBe(long);
+  const title = (await t.run(async (ctx: any) => ctx.db.get('databases', database))).properties.find((p: any) => p.type === 'title').id;
+  expect((await t.run(async (ctx: any) => ctx.db.get('databaseRows', rowId))).values[title]).toBe(long);
 });

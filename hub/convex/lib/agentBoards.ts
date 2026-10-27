@@ -573,6 +573,7 @@ export const EDIT_OPS = [
   'move_part',
   'connect',
   'disconnect',
+  'board',
 ] as const;
 const EDIT_FIELDS: Record<string, string[]> = {
   text: ['card', 'part', 'text'],
@@ -587,6 +588,7 @@ const EDIT_FIELDS: Record<string, string[]> = {
   move_part: ['card', 'part', 'index', 'inside'],
   connect: ['from', 'to'],
   disconnect: ['arrow', 'from', 'to'],
+  board: ['wrap', 'overlap'],
 };
 
 type PartHit = { cmp: Obj; list: Obj[]; index: number };
@@ -897,6 +899,17 @@ export async function applyEdit(
       }
       for (const id of gone) w.apply({ type: 'deleteArrow', arrowId: id });
       return { op, arrows: gone };
+    }
+    case 'board': {
+      // The canvas toolbar's Wrapping and Overlap mode. Overlap off is the board's `push`: cards push each other aside.
+      const wrap = boolAt(e, 'wrap', where);
+      const overlap = boolAt(e, 'overlap', where);
+      if (wrap === undefined && overlap === undefined) bad(where, 'give wrap, overlap or both');
+      const patch: Obj = {};
+      if (wrap !== undefined) patch.wrap = wrap;
+      if (overlap !== undefined) patch.push = !overlap;
+      w.apply({ type: 'setBoard', patch }, wrap !== undefined && overlap === undefined ? 'Wrapping' : 'Overlap mode');
+      return { op };
     }
   }
   return null as never;
