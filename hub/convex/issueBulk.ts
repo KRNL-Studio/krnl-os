@@ -282,10 +282,11 @@ async function moveIssue(
   // A pull request's link goes with it where the new project is connected to that repository (`repos`), so its
   // releases count the issue. Elsewhere the link stays with the connection that made it, which keeps it up to date
   // (github.ts). `move` has counted them.
-  if (repos.length)
-    for await (const link of ctx.db.query('githubLinks').withIndex('by_issueId', (q) => q.eq('issueId', issue._id)))
-      if (repos.some((r) => r.repoId === link.repoId))
-        await ctx.db.patch('githubLinks', link._id, { projectId: project._id });
+  for (const repoId of new Set(repos.map((r) => r.repoId)))
+    for await (const link of ctx.db
+      .query('githubLinks')
+      .withIndex('by_issueId_and_repoId', (q) => q.eq('issueId', issue._id).eq('repoId', repoId)))
+      await ctx.db.patch('githubLinks', link._id, { projectId: project._id });
   await addActivity(ctx, issue._id, {
     authorId: me._id,
     kind: 'change',
@@ -331,21 +332,18 @@ export const move = mutation({
       }
     }
     // Each link that goes with its issue is written, so a move takes at most so many, counted before anything moves.
-    if (repos.length) {
-      let links = 0;
-      for (const issue of going) {
+    // Only links to a repository the project is connected to go; the rest stay and count for nothing.
+    let links = 0;
+    for (const issue of going)
+      for (const repoId of new Set(repos.map((r) => r.repoId))) {
         const rows = await ctx.db
           .query('githubLinks')
-          .withIndex('by_issueId', (q) => q.eq('issueId', issue._id))
+          .withIndex('by_issueId_and_repoId', (q) => q.eq('issueId', issue._id).eq('repoId', repoId))
           .take(LINKS_MOVED + 1 - links);
         links += rows.length;
         if (links > LINKS_MOVED)
-          fail(
-            'bad_request',
-            `These issues have more than ${LINKS_MOVED} GitHub links between them. Move fewer at once.`,
-          );
+          fail('bad_request', `These issues have more than ${LINKS_MOVED} GitHub links between them. Move fewer at once.`);
       }
-    }
     const moved: { issueId: Id<'issues'>; key: string }[] = [];
     for (const issue of going) {
       try {

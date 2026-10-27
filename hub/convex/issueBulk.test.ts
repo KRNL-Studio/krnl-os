@@ -497,6 +497,15 @@ test('a pull request keeps its links up to date after the issue moves, and its o
   await w.t.mutation(internal.github.ingest, { delivery: 'rest-open', event: rest });
   await w.t.mutation(internal.github.ingest, { delivery: 'rest-merge', event: { ...rest, ...merged } });
   expect((await w.issue(renamed)).issue.status).not.toBe('done');
+  // A project with that key in another workspace on the same repository names its own issues, not this one's.
+  const elsewhere = await w.owner.mutation(api.workspaces.create, { name: 'Elsewhere' });
+  const vane = await w.owner.mutation(api.projects.create, { workspaceId: elsewhere, name: 'Vane' });
+  await w.owner.mutation(api.projects.update, { projectId: vane, key: 'VAL' });
+  await w.t.run((ctx) => ctx.db.insert('githubRepos', { ...repo(501, 'acme/app'), workspaceId: elsewhere, projectId: vane }));
+  const more = { ...pull(501, 'acme/app', 15, 'More again'), body: `Refs ${was}`, branch: `${there.toLowerCase()}-more` };
+  await w.t.mutation(internal.github.ingest, { delivery: 'more-open', event: more });
+  await w.t.mutation(internal.github.ingest, { delivery: 'more-merge', event: { ...more, ...merged } });
+  expect((await w.issue(renamed)).issue.status).not.toBe('done');
   // Once another project takes that key, it names that project's issues, as everywhere else, and holds this one back no more.
   const valley = await w.owner.mutation(api.projects.create, { workspaceId: w.ws, name: 'Valley' });
   await w.owner.mutation(api.projects.update, { projectId: valley, key: 'VAL' });
@@ -515,6 +524,17 @@ test('a pull request keeps its links up to date after the issue moves, and its o
     /more than 1000 GitHub links between them. Move fewer at once/,
   );
   expect((await w.issue(busy)).issue.projectId).toBe(w.vale);
+
+  // An old key goes with its issue alone: deleting the project it was in for good leaves it holding the issue back.
+  await w.owner.mutation(api.projects.update, { projectId: valley, key: 'VLY' });
+  await w.owner.mutation(api.projects.update, { projectId: w.vale, status: 'archived' });
+  await w.owner.mutation(api.deleteForever.remove, { target: { kind: 'project', id: w.vale }, confirm: 'Vale' });
+  await w.t.finishAllScheduledFunctions(() => {});
+  expect(await w.t.run((ctx) => ctx.db.get('projects', w.vale))).toBeNull();
+  const last = { ...pull(501, 'acme/app', 16, 'Last of it'), body: `Refs ${old}`, branch: `${now.toLowerCase()}-last` };
+  await w.t.mutation(internal.github.ingest, { delivery: 'last-open', event: last });
+  await w.t.mutation(internal.github.ingest, { delivery: 'last-merge', event: { ...last, ...merged } });
+  expect((await w.issue(later)).issue.status).not.toBe('done');
 });
 
 test('an assignment that would start more runs than the person agreed to is refused, and changes nothing', async () => {
@@ -602,6 +622,10 @@ test('a run never starts while another run of its agent is on one of its issues,
   expect((await runOf(both._id))!.waiting).toBe('Waiting for another run of this agent on the same issue to end.');
 
   // A run on B waits for an older one waiting on B, found past any number of rows of runs that have ended.
+  await w.t.run(async (ctx) => {
+    await ctx.db.patch('runs', both._id, { status: 'cancelled', endedAt: Date.now() });
+    await ctx.db.patch('runs', forA._id, { status: 'done', endedAt: Date.now() });
+  });
   const ended = await w.t.run(async (ctx) => {
     const { _id: _, _creationTime: __, ...rest } = forB;
     return ctx.db.insert('runs', { ...rest, status: 'cancelled', endedAt: Date.now() });
@@ -609,33 +633,59 @@ test('a run never starts while another run of its agent is on one of its issues,
   await w.t.run(async (ctx) => {
     for (let n = 0; n < 501; n++) await ctx.db.insert('runIssues', { workspaceId: w.ws, runId: ended, agentId: w.ids.lead, issueId: b });
   });
-  await w.t.run((ctx) => ctx.db.patch('runs', forA._id, { status: 'done', endedAt: Date.now() }));
+  await w.owner.mutation(api.issueBulk.update, { workspaceId: w.ws, issueIds: [a, b], assigneeId: w.ids.priya });
+  await w.owner.mutation(api.issueBulk.update, { workspaceId: w.ws, issueIds: [a, b], assigneeId: w.ids.lead });
+  const [again] = await w.runsOf(w.ids.lead);
   await w.owner.mutation(api.issueBulk.update, { workspaceId: w.ws, issueIds: [b], assigneeId: w.ids.priya });
   await w.owner.mutation(api.issueBulk.update, { workspaceId: w.ws, issueIds: [b], assigneeId: w.ids.lead });
-  const later = (await w.runsOf(w.ids.lead)).find((r) => r._id !== both._id)!;
+  const later = (await w.runsOf(w.ids.lead)).find((r) => r._id !== again._id)!;
   await w.t.run((ctx) => ctx.db.patch('runs', later._id, { afterRunId: undefined }));
   // The rows read before the budget runs out are cleared, so the next check gets to the batch.
   for (let n = 0; n < 2; n++) expect(await claim(later._id)).toMatchObject({ won: false, status: 'queued' });
   expect(await w.t.run((ctx) => ctx.db.query('runIssues').withIndex('by_runId', (q) => q.eq('runId', ended)).take(10))).toEqual([]);
   // Once the batch has ended, it starts.
-  await w.t.run((ctx) => ctx.db.patch('runs', both._id, { status: 'cancelled', endedAt: Date.now() }));
+  await w.t.run((ctx) => ctx.db.patch('runs', again._id, { status: 'cancelled', endedAt: Date.now() }));
   expect(await claim(later._id)).toMatchObject({ won: true });
 });
 
 test('a batch run that cannot start for its first issue tells whoever gave it which others are left', async () => {
   const w = await world();
+  await w.owner.mutation(api.runLimits.update, { keyId: w.keyId, settings: { allowed: [w.ids.priya], dailyLimit: 20, overrides: [] } });
   const shut = await w.owner.mutation(api.folders.create, { projectId: w.vale, name: 'Private' });
   await w.owner.mutation(api.folders.setAccess, { folderId: shut, members: [w.ids.rohit] });
-  const [a, b] = [(await w.file('A')).id, (await w.file('B')).id];
-  await w.owner.mutation(api.issueBulk.update, { workspaceId: w.ws, issueIds: [a, b], assigneeId: w.ids.lead });
+  const [a, b, c] = [(await w.file('A')).id, (await w.file('B')).id, (await w.file('C')).id];
+  await w.priya.mutation(api.issueBulk.update, { workspaceId: w.ws, issueIds: [a, b, c], assigneeId: w.ids.lead });
   const [batch] = await w.runsOf(w.ids.lead);
+  // Words about C get a run of their own, which waits for the batch.
+  await w.priya.mutation(api.issues.comment, { issueId: c, body: `<@${w.ids.lead}> C first` });
   await w.owner.mutation(api.folders.file, { kind: 'issue', id: a, folderId: shut });
   await w.agent('lead@mac', 'runner_poll', { device: 'mac', agents: ['lead@mac'], sealed: true });
   expect((await w.t.run((ctx) => ctx.db.get('runs', batch._id)))!.status).toBe('failed');
-  // No run starts that nobody confirmed: Rohit is told, and gives B again if he wants.
-  expect(await w.runsOf(w.ids.lead)).toEqual([]);
-  const told = (await w.inbox(w.owner)).map((i) => i.n).find((n) => n.title === 'lead@mac did not start')!;
-  expect(told.preview).toContain('VAL-2 is still assigned to it with no run: assign it again to start one.');
+  // No run starts that nobody confirmed. Priya cannot see the run, which follows A, but hears that B has none. C has.
+  expect((await w.runsOf(w.ids.lead)).map((r) => r.issueId)).toEqual([c]);
+  const told = (await w.inbox(w.priya)).map((i) => i.n);
+  expect(told.map((n) => n.title)).not.toContain('lead@mac did not start');
+  expect(told.find((n) => n.title === 'lead@mac has no run for VAL-2')!.preview).toBe(
+    'To start one, unassign it and assign it again: VAL-2',
+  );
+  // Doing so starts one.
+  await w.priya.mutation(api.issues.update, { issueId: b, assigneeId: null });
+  await w.priya.mutation(api.issues.update, { issueId: b, assigneeId: w.ids.lead });
+  expect((await w.runsOf(w.ids.lead)).map((r) => r.issueId).sort()).toEqual([b, c].sort());
+});
+
+test('a run is never held back by newer runs on its issues, however many', async () => {
+  const w = await world();
+  const [a, b] = [(await w.file('A')).id, (await w.file('B')).id];
+  await w.owner.mutation(api.issueBulk.update, { workspaceId: w.ws, issueIds: [a, b], assigneeId: w.ids.lead });
+  const [batch] = await w.runsOf(w.ids.lead);
+  // A newer run waits on B, and so do 500 more as other issues of their batches.
+  await w.t.run(async (ctx) => {
+    const { _id: _, _creationTime: __, ...rest } = batch;
+    const newer = await ctx.db.insert('runs', { ...rest, issueId: b });
+    for (let n = 0; n < 501; n++) await ctx.db.insert('runIssues', { workspaceId: w.ws, runId: newer, agentId: w.ids.lead, issueId: b });
+  });
+  expect(await w.agent('lead@mac', 'run_claim', { id: batch._id, device: 'mac', runner: 'r1', hold: true })).toMatchObject({ won: true });
 });
 
 test('a batch withheld when its giver can no longer see its issues names none of them, and the poll goes on', async () => {
@@ -656,7 +706,8 @@ test('a batch withheld when its giver can no longer see its issues names none of
       .withIndex('by_recipientId_and_doneAt', (q) => q.eq('recipientId', w.ids.priya))
       .take(10),
   );
-  expect(told.find((n) => n.title === 'lead@mac did not start')!.preview).not.toContain('VAL-');
+  expect(told.map((n) => n.title)).toEqual(['lead@mac did not start']);
+  expect(told[0].preview).not.toContain('VAL-');
 });
 
 test('a run waiting behind a full one is found however many other runs its agent has waiting', async () => {
@@ -700,6 +751,13 @@ test('a held issue with many links is skipped, and the rest still move', async (
     moved: [{ issueId: free, key: 'OPS-1' }],
     skipped: [{ issueId: held, reason: 'it is part of open Work queue jobs' }],
   });
+  // Links to a repository Ops is not connected to stay where they are, so they count for nothing.
+  const other = (await w.file('Linked elsewhere')).id;
+  await w.t.run(async (ctx) => {
+    const link = { workspaceId: w.ws, projectId: w.vale, issueId: other, repoId: 600, repo: 'acme/other', kind: 'pull' as const, state: 'open' as const, title: 'Linked', url: 'https://github.com/acme/other/pull/1', at: Date.now() };
+    for (let n = 0; n < 1001; n++) await ctx.db.insert('githubLinks', { ...link, number: n + 1 });
+  });
+  expect((await w.owner.mutation(api.issueBulk.move, { issueIds: [other], projectId: w.ops })).moved).toHaveLength(1);
 });
 
 test('dropping a card back where it was keeps Undo, and so does a hundred at a time', async () => {

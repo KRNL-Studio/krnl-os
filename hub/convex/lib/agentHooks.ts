@@ -214,28 +214,50 @@ export async function onIssueOfAnother(ctx: MutationCtx, run: Doc<'runs'>) {
         .first();
       if (ahead(first)) return true;
     }
-    const { rows, truncated } = await takeVisible(
-      ctx.db.query('runIssues').withIndex('by_issueId_and_agentId', (q) => q.eq('issueId', issueId).eq('agentId', run.agentId)),
-      1,
-      async (x) => ahead(await liveRunOf(ctx, x)),
-      500,
-    );
-    // Rows of ended runs are removed as they are read, so one that runs out of budget is cleared by the next check.
-    if (rows.length || truncated) return true;
+    // Only rows older than this run are read: a newer run on the issue waits for this one, not this for it, however
+    // many there are. Rows of ended runs are removed as they are passed, so a walk that runs out of budget waits, and
+    // the next check goes further.
+    let read = 0;
+    for await (const x of ctx.db.query('runIssues').withIndex('by_issueId_and_agentId', (q) => q.eq('issueId', issueId).eq('agentId', run.agentId))) {
+      if (x._creationTime > run._creationTime) break;
+      if (ahead(await liveRunOf(ctx, x)) || ++read >= 500) return true;
+    }
   }
   return false;
 }
 
-/** The issues a run about several was given besides its first, still its agent's, that its requester can see. */
+/** The issues a run about several was given besides its first that are left with no run: still its agent's, on no
+ *  other run of it, and seen by its requester. Called once the run has ended. */
 export async function batchLeft(ctx: MutationCtx, run: Doc<'runs'>, by: Doc<'members'>): Promise<Doc<'issues'>[]> {
-  const rows = await ctx.db.query('runIssues').withIndex('by_runId', (q) => q.eq('runId', run._id)).take(BULK_MAX);
   const theirs = access(ctx, by);
   const out: Doc<'issues'>[] = [];
-  for (const x of rows) {
+  // Every row is read: a run is given at most BULK_MAX issues (cover).
+  for await (const x of ctx.db.query('runIssues').withIndex('by_runId', (q) => q.eq('runId', run._id))) {
     const issue = await ctx.db.get('issues', x.issueId);
-    if (issue && issue.assigneeId === run.agentId && issue._id !== run.issueId && (await theirs.can(issue, 'issues', 'view'))) out.push(issue);
+    if (!issue || issue.assigneeId !== run.agentId || issue._id === run.issueId) continue;
+    if (!(await theirs.can(issue, 'issues', 'view')) || (await onAnyRun(ctx, run.agentId, issue._id))) continue;
+    out.push(issue);
   }
   return out;
+}
+
+/** Whether a run of this agent waits or goes on this issue, as its first or another of a batch. */
+async function onAnyRun(ctx: MutationCtx, agentId: Id<'members'>, issueId: Id<'issues'>) {
+  for (const status of ['queued', 'running'] as const)
+    if (
+      await ctx.db
+        .query('runs')
+        .withIndex('by_issueId_and_agentId_and_status', (q) => q.eq('issueId', issueId).eq('agentId', agentId).eq('status', status))
+        .first()
+    )
+      return true;
+  const { rows, truncated } = await takeVisible(
+    ctx.db.query('runIssues').withIndex('by_issueId_and_agentId', (q) => q.eq('issueId', issueId).eq('agentId', agentId)),
+    1,
+    async (x) => !!(await liveRunOf(ctx, x)),
+    500,
+  );
+  return rows.length > 0 || truncated;
 }
 
 /** An agent was given several issues at once (KOB-52). It gets one run for the issues in each project and folder,

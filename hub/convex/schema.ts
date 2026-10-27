@@ -570,8 +570,7 @@ export default defineSchema({
     key: v.optional(v.string()), // the key it had there, as it was then (VAL-1), so a later key change there loses nothing
   })
     .index('by_projectId_and_number', ['projectId', 'number'])
-    .index('by_issueId', ['issueId'])
-    .index('by_workspaceId_and_key', ['workspaceId', 'key']),
+    .index('by_issueId', ['issueId']),
 
   // Comments and history on an issue, oldest first.
   // Descriptions an issue had before, newest revision last, so an overwrite can be undone.
@@ -790,6 +789,7 @@ export default defineSchema({
     at: v.number(), // when it last changed on GitHub
   })
     .index('by_issueId', ['issueId'])
+    .index('by_issueId_and_repoId', ['issueId', 'repoId'])
     .index('by_repoId_and_kind_and_number', ['repoId', 'kind', 'number'])
     .index('by_repoId_and_sha', ['repoId', 'sha'])
     .index('by_projectId_and_repoId_and_mergedAt', ['projectId', 'repoId', 'mergedAt']),
