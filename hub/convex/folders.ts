@@ -176,6 +176,8 @@ export async function moveFolder(
   }
   const list = siblings(all, f.projectId, to).filter((x) => x._id !== f._id);
   const at = before ? list.findIndex((x) => x._id === before) : -1;
+  // Another folder than one beside where it goes used to put it last, unsaid.
+  if (before && at < 0) fail('bad_request', 'before names another folder in the parent it goes to');
   list.splice(at < 0 ? list.length : at, 0, { ...f, parentId: to });
   for (const [i, x] of list.entries()) {
     if (x._id === f._id) await ctx.db.patch('folders', f._id, { parentId: to, order: i + 1 });

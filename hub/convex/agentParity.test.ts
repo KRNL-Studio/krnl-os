@@ -1447,3 +1447,84 @@ test('rows are chosen one way at a time, and per-row edits carry their own value
   ).rejects.toThrow(/Each edit has its own values/);
   expect(JSON.stringify([await name(one), await name(two)])).not.toContain('Changed');
 });
+
+test('a misspelt property setting, a second thing to file, an option id another has and a project that is not text are refused', async () => {
+  const t = setup();
+  const { owner, workspaceId, call } = await workspace(t, 'Rohit', 'KRNL');
+  const database = await owner.mutation(api.databases.create, { workspaceId, name: 'Bugs' });
+  const schema = async () => (await call('codex@test', 'db_schema', { database })).properties;
+  const before = await schema();
+
+  // Every key of a property and its settings is one the app reads, nested ones too.
+  await expect(call('codex@test', 'db_property_add', { database, property: { name: 'Score', type: 'number', settings: { minn: 0 } } })).rejects.toThrow(
+    /settings takes .*min.*; not minn/,
+  );
+  await expect(
+    call('codex@test', 'db_property_add', { database, property: { name: 'Total', type: 'formula', settings: { formula: { expresion: '1', resultType: 'number' } } } }),
+  ).rejects.toThrow(/settings.formula takes expression, resultType, bindings, relatedBindings; not expresion/);
+  await expect(call('codex@test', 'db_property_add', { database, property: { name: 'Notes', type: 'text', setings: {} } })).rejects.toThrow(
+    /A property takes id, name, type, settings; not setings/,
+  );
+  expect(await schema()).toEqual(before);
+  await call('codex@test', 'db_property_add', { database, property: { name: 'Stage', type: 'status', settings: { options: ['Open'], pinned: true } } });
+  await expect(call('codex@test', 'db_property_update', { database, property: 'Stage', settings: { hideWhenEmty: false } })).rejects.toThrow(/not hideWhenEmty/);
+  expect(await call('codex@test', 'db_property_update', { database, property: 'Stage', settings: { hideWhenEmpty: false } })).toEqual(
+    expect.arrayContaining([expect.objectContaining({ name: 'Stage', settings: expect.objectContaining({ hideWhenEmpty: false, pinned: true }) })]),
+  );
+
+  // An id that names no option, given with a name another option has, is refused rather than read as that one.
+  const open = (await schema()).find((p: any) => p.name === 'Stage').settings.options[0].id;
+  await expect(call('codex@test', 'db_property_update', { database, property: 'Stage', settings: { options: [{ id: 'o_mine', name: 'Open' }] } })).rejects.toThrow(
+    `The option Open has the id ${open}, not o_mine`,
+  );
+  await call('codex@test', 'db_property_add', { database, property: { name: 'Kind', type: 'text' } });
+  await call('codex@test', 'db_rows_add', { database, rows: Array.from({ length: 101 }, (_, i) => ({ Name: `Bug ${i}`, Kind: 'Crash' })) });
+  const asked = { database, property: 'Kind', type: 'select', settings: { options: ['Crash'] } };
+  const first = await call('codex@test', 'db_property_convert', asked);
+  await expect(
+    call('codex@test', 'db_property_convert', { ...asked, settings: { options: [{ id: 'o_mine', name: 'Crash' }] }, cursor: first.cursor, batch_id: first.batch_id }),
+  ).rejects.toThrow(/The option Crash has the id .*, not o_mine/);
+  expect(await call('codex@test', 'db_property_convert', { ...asked, cursor: first.cursor, batch_id: first.batch_id })).toMatchObject({ done: true });
+
+  // One thing a call is filed, and a project that is not text is refused even when the id finds what it names.
+  const projectId = await owner.mutation(api.projects.create, { workspaceId, name: 'Launch' });
+  await call('codex@test', 'folder_add', { project: 'Launch', name: 'Research' });
+  const page = await owner.mutation(api.docs.create, { workspaceId, projectId, title: 'Plan' });
+  const venues = await owner.mutation(api.databases.create, { workspaceId, projectId, name: 'Venues' });
+  await expect(call('codex@test', 'file', { doc: page, database: venues, folder: 'Research' })).rejects.toThrow(/File one thing a call; not doc and database/);
+  expect(await t.run(async (ctx: any) => [(await ctx.db.get('docs', page)).folderId ?? null, (await ctx.db.get('databases', venues)).folderId ?? null])).toEqual([null, null]);
+  const board = await owner.mutation(api.boards.create, { workspaceId, name: 'Map' });
+  await expect(call('codex@test', 'doc_update', { id: page, project: false, title: 'Renamed' })).rejects.toThrow(/project must be text/);
+  await expect(call('codex@test', 'board_update', { id: board, project: {}, name: 'Renamed' })).rejects.toThrow(/project must be text/);
+  expect(await t.run(async (ctx: any) => [(await ctx.db.get('docs', page)).title, (await ctx.db.get('boards', board)).name])).toEqual(['Plan', 'Map']);
+});
+
+test('a view saved with a setting left null still saves, a filter page takes its limit, and a folder goes only before one beside it', async () => {
+  const t = setup();
+  const { owner, workspaceId, call } = await workspace(t, 'Rohit', 'KRNL');
+  const database = await owner.mutation(api.databases.create, { workspaceId, name: 'Bugs' });
+
+  // Null is what an older view kept for a setting it never had; the app reads it as unset.
+  const { id: view } = await call('codex@test', 'db_view_save', { database, name: 'Cards', type: 'gallery' });
+  await t.run(async (ctx: any) => {
+    const saved = await ctx.db.get('databaseViews', view);
+    await ctx.db.patch('databaseViews', view, { config: { ...saved.config, settings: { cardSize: null, calendarMode: null, timelineTable: null, showEmptyGroups: null } } });
+  });
+  expect(await call('codex@test', 'db_view_save', { database, view: 'Cards', name: 'All cards' })).toMatchObject({ name: 'All cards' });
+
+  await call('codex@test', 'db_rows_add', { database, rows: [{ Name: 'One' }, { Name: 'Two' }, { Name: 'Three' }] });
+  const page = await call('codex@test', 'db_rows_update', { database, filters: { property: 'Name', op: 'not_empty' }, values: { Name: 'Seen' }, limit: 2 });
+  expect(page.cursor).toEqual(expect.any(String));
+  const names = await t.run(async (ctx: any) => (await ctx.db.query('databaseRows').collect()).filter((r: any) => r.databaseId === database).map((r: any) => Object.values(r.values)[0]));
+  expect(names.filter((n: unknown) => n === 'Seen')).toHaveLength(2);
+
+  await owner.mutation(api.projects.create, { workspaceId, name: 'Launch' });
+  const add = (name: string, parent?: string) => call('codex@test', 'folder_add', { project: 'Launch', name, parent });
+  await add('Research');
+  await add('Notes', 'Research');
+  const ideas = await add('Ideas');
+  await expect(call('codex@test', 'folder_update', { project: 'Launch', folder: 'Ideas', before: 'Research / Notes' })).rejects.toThrow(
+    /before names another folder in the parent it goes to/,
+  );
+  expect(await t.run(async (ctx: any) => (await ctx.db.get('folders', ideas.id)).parentId ?? null)).toBeNull();
+});

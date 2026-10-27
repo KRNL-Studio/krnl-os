@@ -629,6 +629,8 @@ function addCardsAndArrows(w: BoardWriter, fresh: NewCard[], arrows: { from: unk
  *  refused, so an agent never writes to the wrong one. */
 async function boardFor(ctx: Ctx, me: Doc<'members'>, a: Args, need: 'view' | 'edit') {
   const ref = str(a, 'id') ?? str(a, 'name', 120) ?? fail('bad_request', 'Give a board id or name');
+  // Read first, so a project that is not text is refused when the id finds the board too.
+  const projectRef = str(a, 'project');
   const id = ctx.db.normalizeId('boards', ref);
   const ac = access(ctx, me);
   // One it cannot see is answered exactly as one that does not exist.
@@ -636,7 +638,7 @@ async function boardFor(ctx: Ctx, me: Doc<'members'>, a: Args, need: 'view' | 'e
     !!x && x.workspaceId === me.workspaceId && !x.archived && (await ac.can(x, 'boards', 'view'));
   let b = id ? await ctx.db.get('boards', id) : null;
   if (!b) {
-    const project = await projectFor(ctx, me, str(a, 'project'));
+    const project = await projectFor(ctx, me, projectRef);
     const lower = ref.trim().toLowerCase();
     const named = await takeVisible(
       ctx.db.query('boards').withIndex('by_workspaceId_and_projectId_and_archived', (q) => q.eq('workspaceId', me.workspaceId).eq('projectId', project?._id).eq('archived', false)),
@@ -1594,7 +1596,10 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
   /** File an issue, doc, board, channel or database in a folder of its project; folder "" (or none) takes it out. */
   async file(ctx, me, a) {
     const kinds: ItemKind[] = ['issue', 'doc', 'board', 'channel', 'database'];
-    const kind = kinds.find((k) => str(a, k)) ?? fail('bad_request', 'Give one of issue, doc, board, channel or database');
+    const given = kinds.filter((k) => str(a, k));
+    // One thing a call: a second would be left where it is, unsaid.
+    if (given.length > 1) fail('bad_request', `File one thing a call; not ${given.join(' and ')}`);
+    const kind = given[0] ?? fail('bad_request', 'Give one of issue, doc, board, channel or database');
     const ref = str(a, kind, 200)!;
     const project = await projectFor(ctx, me, str(a, 'project'));
     let id: string;
@@ -2003,6 +2008,8 @@ const ACTIONS: Record<string, (ctx: Ctx, me: Doc<'members'>, a: Args) => Promise
 
 export async function docFor(ctx: Ctx, me: Doc<'members'>, a: Args, options: { creating?: boolean } = {}): Promise<Doc<'docs'>> {
   const ref = need(a, 'id');
+  // Read first, so a project that is not text is refused when the id finds the doc too.
+  const projectRef = str(a, 'project');
   const ac = access(ctx, me);
   const sees = async (x: Doc<'docs'>) => x.workspaceId === me.workspaceId && atLeast((await ac.at(await ac.docPlace(x))).docs, 'view');
   const id = ctx.db.normalizeId('docs', ref);
@@ -2013,7 +2020,7 @@ export async function docFor(ctx: Ctx, me: Doc<'members'>, a: Args, options: { c
     if (!doc || !(await sees(doc))) return missing();
     return doc;
   }
-  const project = await projectFor(ctx, me, str(a, 'project'));
+  const project = await projectFor(ctx, me, projectRef);
   const choose = async (rows: Doc<'docs'>[]) => {
     const matches = rows.filter((doc) => doc.projectId === project?._id);
     const visible = await filterAsync(matches, async (doc) => !doc.archived && await sees(doc));

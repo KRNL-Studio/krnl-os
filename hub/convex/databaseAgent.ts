@@ -220,6 +220,20 @@ const VIEW_SETTINGS = [...PROPERTY_SETTINGS, 'cardSize', 'calendarMode', 'timeli
 /** What a choice option has. A misspelt one (`gruop`) is refused, so an option never lands in the wrong group. */
 const OPTION_KEYS = ['id', 'name', 'color', 'group'];
 type Option = NonNullable<NonNullable<Property['settings']>['options']>[number];
+/** What a property's settings hold (Property in shared/databases.ts), with the keys of the ones that are objects.
+ *  `pinned` is the record page's (src/databases/presentation.ts). A misspelt key (`minn`) is refused, never saved unread. */
+const SETTINGS_WITHIN = {
+  formula: ['expression', 'resultType', 'bindings', 'relatedBindings'],
+  rollup: ['relationId', 'propertyId', 'operation'],
+  relation: ['databaseId', 'pairedPropertyId', 'twoWay'],
+} as const;
+const SETTING_KEYS = [...Object.keys(SETTINGS_WITHIN), 'format', 'currency', 'min', 'max', 'prefix', 'relative', 'hideWhenEmpty', 'options', 'pinned'];
+function settingsInput(value: unknown) {
+  const settings = onlyKnown(value, 'settings', SETTING_KEYS);
+  for (const [key, known] of Object.entries(SETTINGS_WITHIN))
+    if (settings[key] != null) onlyKnown(settings[key], `settings.${key}`, known);
+  return settings;
+}
 /** A saved view's settings from an agent's call, laid over the ones it has. Properties go by name or ID, filters and
  *  sorts as db_query takes them, and null clears a setting. */
 function viewConfigFor(properties: Property[], a: Args, members: Doc<'members'>[], base: ViewConfig): ViewConfig {
@@ -297,8 +311,8 @@ const viewShown = (view: Doc<'databaseViews'>) => ({
   visibility: view.visibility ?? 'shared',
 });
 function propertyInput(raw: unknown): Property {
-  const p = object(raw);
-  const settings = p.settings === undefined ? undefined : object(p.settings);
+  const p = onlyKnown(raw, 'A property', ['id', 'name', 'type', 'settings']);
+  const settings = p.settings === undefined ? undefined : settingsInput(p.settings);
   const options = settings?.options;
   return {
     id: p.id === undefined ? `p_${crypto.randomUUID().replace(/-/g, '')}` : text(p.id, 'Property ID'),
@@ -328,7 +342,7 @@ function changedProperty(p: Property, a: Args): Property {
   if (a.type !== undefined && a.type !== p.type)
     fail('bad_request', 'A property’s type is changed with db_property_convert, which converts its values');
   if (a.name === undefined && a.settings === undefined) fail('bad_request', 'Give a new name or settings');
-  const settings = a.settings === undefined ? undefined : object(a.settings);
+  const settings = a.settings === undefined ? undefined : settingsInput(a.settings);
   const options = settings?.options;
   if (options !== undefined && !Array.isArray(options)) fail('bad_request', 'options must be a list');
   const had = p.settings?.options ?? [];
@@ -345,8 +359,12 @@ function changedProperty(p: Property, a: Args): Property {
                   options: options.map((o) => {
                     const given = typeof o === 'string' ? { name: o } : onlyKnown(o, 'An option', OPTION_KEYS);
                     const name = text(given.name, 'Option name');
+                    const id = given.id === undefined ? undefined : text(given.id, 'Option ID');
                     const same =
-                      had.find((x) => x.id === given.id) ?? had.find((x) => x.name.toLowerCase() === name.toLowerCase());
+                      had.find((x) => x.id === id) ?? had.find((x) => x.name.toLowerCase() === name.toLowerCase());
+                    // An id that names no option, on a name another option has, is a mistake, not a rename.
+                    if (id !== undefined && same && same.id !== id)
+                      fail('bad_request', `The option ${same.name} has the id ${same.id}, not ${id}`);
                     return {
                       ...(same ?? {
                         id: `o_${crypto.randomUUID().replace(/-/g, '')}`,
@@ -421,7 +439,8 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
       LIST_READ,
     );
     // Archived and hidden databases are read too, so a long-lived workspace could make a list as slow as it likes.
-    if (truncated && rows.length < 1000)
+    // A list that stops short, at 1000 or at what it reads, says so: one left out is never taken as missing.
+    if (truncated)
       fail('bad_request', 'There are too many databases here to list them all at once. Give a project to list its own.');
     return rows.map((d) => ({ id: d._id, name: d.name, rowCount: d.rowCount, projectId: d.projectId, folderId: d.folderId }));
   }
@@ -860,7 +879,8 @@ export async function databaseAction(ctx: MutationCtx, me: Doc<'members'>, actio
     return archivedSubitems.length ? { archivedSubitems } : {};
   };
   if (!ids && a.filters === undefined) fail('bad_request', 'Choose row_ids, edits, or filters');
-  const request = ids ? undefined : { ...requestFor(database.properties, a, members), limit: 500 };
+  // A filter page is 500 rows, or the fewer that limit asks for.
+  const request = ids ? undefined : { ...requestFor(database.properties, a, members), ...(a.limit === undefined ? { limit: 500 } : {}) };
   const signature = await sha256(
     stableSerialize({
       databaseId: database._id,

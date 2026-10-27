@@ -367,7 +367,8 @@ export async function handleMcp(req: Request, deps: McpDependencies): Promise<Re
         ...tool,
         annotations: {
           readOnlyHint: agent ? readOnly : READ_ACTIONS.has(action) && !WRITE_ACTIONS.has(action),
-          destructiveHint: agent ? false : WRITE_ACTIONS.has(action),
+          // An agent's tools that write include ones that remove (db_property_remove, delete_forever), so none says it only adds.
+          destructiveHint: agent ? !readOnly : WRITE_ACTIONS.has(action),
           openWorldHint: action === 'db_import_sheet',
         },
       })),

@@ -34,7 +34,7 @@ files or the owner's history. A run gets every tool except those that read the d
 | [`db_templates_set`](#db_templates_set) | writes | no | yes |
 | [`db_forms`](#db_forms) | reads | read | yes |
 | [`db_schema`](#db_schema) | reads | read | yes |
-| [`db_query`](#db_query) | reads | read | yes |
+| [`db_query`](#db_query) | writes | read | yes |
 | [`db_rows_add`](#db_rows_add) | writes | write | yes |
 | [`db_import_sheet`](#db_import_sheet) | writes | write | yes |
 | [`db_rows_update`](#db_rows_update) | writes | write | yes |
@@ -345,7 +345,7 @@ Import a public Google Sheet through CSV. Maps headers by property name; reports
 
 ## db_rows_update
 
-Update IDs, individual edits, or a filter page (up to 500). Above 50 selected rows this returns a dry-run count and confirmation, without changing rows. Review count/totalMatched and resend the exact selection and values with confirmation within 15 minutes. The token binds the caller, schema, IDs, values and row state; it is consumed once. Follow returned cursor for further pages, previewing each. batch_id groups pages for undo.
+Update IDs, individual edits, or a filter page of up to 500 rows (limit asks for fewer). Above 50 selected rows this returns a dry-run count and confirmation, without changing rows. Review count/totalMatched and resend the exact selection and values with confirmation within 15 minutes. The token binds the caller, schema, IDs, values and row state; it is consumed once. Follow returned cursor for further pages, previewing each. batch_id groups pages for undo.
 
 | Argument | Type | Required | What it is |
 | --- | --- | --- | --- |

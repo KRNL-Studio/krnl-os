@@ -310,15 +310,16 @@ export function validateConfig(properties: Property[], config: ViewConfig & { to
     fail('bad_request', 'Choose different start and end properties');
   if (config.settings?.timelineZoom && !['day', 'week', 'month', 'quarter'].includes(config.settings.timelineZoom))
     fail('bad_request', 'Invalid timeline zoom');
-  if (config.settings?.timelineTable !== undefined && typeof config.settings.timelineTable !== 'boolean')
+  // Null is a setting left unset, as the app reads it, so a view saved with one still saves.
+  if (config.settings?.timelineTable != null && typeof config.settings.timelineTable !== 'boolean')
     fail('bad_request', 'Invalid timeline table');
   // A gallery with another card size worked out its columns as NaN.
-  if (config.settings?.cardSize !== undefined && !['small', 'medium', 'large'].includes(config.settings.cardSize))
+  if (config.settings?.cardSize != null && !['small', 'medium', 'large'].includes(config.settings.cardSize))
     fail('bad_request', 'Invalid card size');
-  if (config.settings?.calendarMode !== undefined && !['month', 'week'].includes(config.settings.calendarMode))
+  if (config.settings?.calendarMode != null && !['month', 'week'].includes(config.settings.calendarMode))
     fail('bad_request', 'Invalid calendar mode');
   const showEmpty = (config.settings as { showEmptyGroups?: unknown } | undefined)?.showEmptyGroups;
-  if (showEmpty !== undefined && typeof showEmpty !== 'boolean') fail('bad_request', 'Invalid empty group setting');
+  if (showEmpty != null && typeof showEmpty !== 'boolean') fail('bad_request', 'Invalid empty group setting');
 }
 
 export function cleanConfig(properties: Property[], config: ViewConfig): ViewConfig {
